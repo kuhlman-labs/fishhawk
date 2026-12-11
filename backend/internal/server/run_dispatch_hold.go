@@ -92,6 +92,11 @@ const (
 	holdEvidencePathMaxBytes = 512
 )
 
+// runDispatchHeldRedactedMessage is the marker's run_dispatch_held message
+// for an inherited hold whose ancestor is outside the caller's visibility: it
+// names no ancestor id and carries no free text (#6198).
+const runDispatchHeldRedactedMessage = "an operator dispatch hold inherited from an ancestor run outside your visibility parks new host dispatches of this run; in-flight stages continue. It can be cleared only on that ancestor, by a caller who can see it; there is no per-dispatch override"
+
 // Hold response codes.
 const (
 	runDispatchHoldCodeHeld        = "run_dispatch_held"
@@ -120,6 +125,10 @@ const (
 // block's dispatch_hold. The MCP mirror (mcpserver RunDispatchHold) decodes
 // it; the json tags MUST byte-match.
 //
+// Every render site projects it through forViewer (#6198): an inherited hold
+// from an ancestor the caller could not GET renders redacted, as exactly
+// {"held":true,"inherited":true} (run_dispatch_hold_redact.go).
+//
 // until_merged (each target's evaluated state) and until_merged_unsatisfiable
 // (the unsatisfiable subset) are present only on an until_merged hold.
 // until_merged_satisfied is true only when a release was due but not
@@ -140,6 +149,13 @@ type runDispatchHoldPayload struct {
 	Setter        *dispatchHoldSetter `json:"setter,omitempty"`
 	ExpiresAt     *time.Time          `json:"expires_at,omitempty"`
 	EvidencePaths []string            `json:"evidence_paths,omitempty"`
+	// heldRun is the run whose own episode the walk found (the run itself, or
+	// the held ancestor); forViewer decides an inherited hold's visibility on
+	// it. redacted marks the redacted inherited shape, which MarshalJSON
+	// renders as exactly {"held":true,"inherited":true}
+	// (run_dispatch_hold_redact.go). Neither is ever serialized.
+	heldRun  *run.Run `json:"-"`
+	redacted bool     `json:"-"`
 }
 
 // runDispatchHoldAuditPayload is the payload of both audit rows: this run's
@@ -424,6 +440,7 @@ func (s *Server) walkRunDispatchHold(ctx context.Context, runRow *run.Run, write
 			}
 			if !skip {
 				hold.Inherited = cur.ID != runRow.ID
+				hold.heldRun = cur
 				return hold, nil
 			}
 		}
@@ -459,6 +476,11 @@ func (s *Server) walkRunDispatchHold(ctx context.Context, runRow *run.Run, write
 // With an effective hold (own or inherited) it refuses 409
 // run_dispatch_held for every stage type; a resolver read error answers 500
 // dependency_check_failed (fail closed). nil admits.
+//
+// The refusal is projected through forViewer with the request's rule
+// (#6198): an inherited hold from an ancestor the caller could not GET is
+// still refused, with details exactly {run_id, stage_id, held, inherited}
+// and a message that names no ancestor and no free text.
 func (s *Server) guardRunDispatchHold(ctx context.Context, runRow *run.Run, stage *run.Stage) *campaignSourceRefusal {
 	hold, err := s.resolveRunDispatchHold(ctx, runRow)
 	if err != nil {
@@ -469,8 +491,22 @@ func (s *Server) guardRunDispatchHold(ctx context.Context, runRow *run.Run, stag
 			Details: map[string]any{"run_id": runRow.ID.String(), "stage_id": stage.ID.String(), internalCauseKey: err.Error()},
 		}
 	}
+	hold = hold.forViewer(s.requestHoldViewer(ctx))
 	if hold == nil {
 		return nil
+	}
+	if hold.redacted {
+		return &campaignSourceRefusal{
+			Status:  http.StatusConflict,
+			Code:    runDispatchHoldCodeHeld,
+			Message: runDispatchHeldRedactedMessage,
+			Details: map[string]any{
+				"run_id":    runRow.ID.String(),
+				"stage_id":  stage.ID.String(),
+				"held":      true,
+				"inherited": true,
+			},
+		}
 	}
 	whose := "this run"
 	if hold.Inherited {
@@ -836,7 +872,9 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 			slog.String("run_id", runID.String()), slog.String("error", err.Error()))
 		resp.DispatchHoldUnavailable = true
 	} else {
-		resp.DispatchHold = effective
+		// Projected like GET /v0/runs/{id} (#6198): an inherited hold from an
+		// ancestor the caller could not GET renders redacted.
+		resp.DispatchHold = effective.forViewer(s.requestHoldViewer(ctx))
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
