@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
@@ -3689,4 +3690,265 @@ func TestWithholdScopeOverlapFromRunBound_CampaignDependenciesDroppedWithheld(t 
 			}
 		}
 	})
+}
+
+// --- untenanted all-stop read policy (#6185, ADR-151 D5) --------------------
+
+const untenantedAllStopRepo = "kuhlman-labs/allstop-read"
+
+// untenantedAllStopWatchSubject is a watch seat token subject
+// (watchseat.SubjectPrefix + repository), written as a literal so these
+// tests need no symbol beyond the pre-feature tree.
+const untenantedAllStopWatchSubject = "watch/" + untenantedAllStopRepo
+
+// accountScopedListAll mirrors audit.ListAll's account contract (ADR-057 /
+// #1830): an untenanted caller (empty AccountID) reads every row, and a
+// tenanted caller reads its own account's rows PLUS every untenanted
+// (AccountID nil) row. The category filter is applied as the repository
+// does. So without a handler-side withhold an untenanted all-stop row
+// reaches a tenanted caller, exactly as it does on Postgres.
+func accountScopedListAll(rows []*audit.Entry) func(audit.ListAllParams) ([]*audit.Entry, error) {
+	return func(p audit.ListAllParams) ([]*audit.Entry, error) {
+		var out []*audit.Entry
+		for _, e := range rows {
+			if p.Category != nil && e.Category != *p.Category {
+				continue
+			}
+			if p.AccountID != "" && e.AccountID != nil && e.AccountID.String() != p.AccountID {
+				continue
+			}
+			out = append(out, e)
+		}
+		return out, nil
+	}
+}
+
+func untenantedAllStopRow(seq int64, category, actor string, kind audit.ActorKind, account *uuid.UUID, payload string) *audit.Entry {
+	return &audit.Entry{
+		ID: uuid.New(), Sequence: seq, AccountID: account,
+		Timestamp:    time.Date(2026, 12, 11, 12, 0, int(seq), 0, time.UTC),
+		Category:     category,
+		ActorKind:    &kind,
+		ActorSubject: &actor,
+		Payload:      json.RawMessage(payload),
+		EntryHash:    fmt.Sprintf("hash-allstop-%d", seq),
+	}
+}
+
+func readGlobalAuditAs(t *testing.T, s *Server, id Identity, query string) (string, []auditEntryResponse) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v0/audit"+query, nil)
+	w := httptest.NewRecorder()
+	s.handleListGlobalAudit(w, withIdentity(req, id))
+	return w.Body.String(), readAuditItems(t, w)
+}
+
+func auditItemsHaveID(items []auditEntryResponse, id uuid.UUID) bool {
+	for _, it := range items {
+		if it.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TestListGlobalAudit_TenantCannotReadUntenantedAllStopRows pins
+// withholdUntenantedAllStopFromTenanted on GET /v0/audit: an account-B
+// tenanted read:audit caller never reads an UNTENANTED repository all stop
+// row, on the plain read or on a read that names either category, and never
+// learns the account-A run id the row names. Three cases, each its own
+// fixture so each is isolated: a watch-actor engaged row (notice_runs), a
+// watch-actor released row, and a HUMAN-actor released row (actor
+// github:captain) whose stop_reason, copied from the stop, names A's run.
+//
+// MECHANISM: the fake honours ListAll's account contract, which keeps
+// NULL-account rows visible to a tenanted caller, so without the withhold
+// all three rows (and A's run id) are in B's body; the untenanted control
+// read below proves the fixture delivers each row. Counterfactual: deleting
+// the call site turns all three cases RED; re-adding an actor gate
+// (`&& watchseat.IsSubject(subject)`) to the predicate turns only the
+// human-release case RED (#6185 constraint 1).
+func TestListGlobalAudit_TenantCannotReadUntenantedAllStopRows(t *testing.T) {
+	acctB := uuid.New()
+	runA := uuid.New()
+	cases := []struct {
+		name, category, actor string
+		kind                  audit.ActorKind
+		payload               string
+	}{
+		{"watch engaged", allstop.CategoryEngaged, untenantedAllStopWatchSubject, audit.ActorAgent,
+			`{"repo":"` + untenantedAllStopRepo + `","stop_id":"stop-1","reason":"halt for ` + runA.String() + `","seat_id":"seat-1","seat_generation":1,"notice_runs":["` + runA.String() + `"]}`},
+		{"watch released", allstop.CategoryReleased, untenantedAllStopWatchSubject, audit.ActorAgent,
+			`{"repo":"` + untenantedAllStopRepo + `","stop_id":"stop-1","stop_reason":"halt for ` + runA.String() + `","seat_id":"seat-1","seat_generation":1,"notice_runs":["` + runA.String() + `"]}`},
+		{"human released", allstop.CategoryReleased, "github:captain", audit.ActorUser,
+			`{"repo":"` + untenantedAllStopRepo + `","stop_id":"stop-1","stop_reason":"halt for ` + runA.String() + `","acknowledgment":"ack: understood","release_basis":"captain"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stopRow := untenantedAllStopRow(1, tc.category, tc.actor, tc.kind, nil, tc.payload)
+			bRow := untenantedAllStopRow(2, "installation_token_issued", "github:b", audit.ActorUser, &acctB, `{}`)
+			a := newAuditReadFake()
+			a.listAllFn = accountScopedListAll([]*audit.Entry{stopRow, bRow})
+			s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+			// Control: the fixture delivers the row to an untenanted reader.
+			root := Identity{Subject: "github:root", TokenID: "tok-root", Scopes: []string{scopeGateViewRead}}
+			if _, items := readGlobalAuditAs(t, s, root, ""); !auditItemsHaveID(items, stopRow.ID) {
+				t.Fatalf("untenanted control read lacks the %s row; the fixture does not reach a reader", tc.name)
+			}
+
+			tenantB := Identity{Subject: "github:b", TokenID: "tok-b", AccountID: acctB.String(), Scopes: []string{scopeGateViewRead}}
+			for _, q := range []string{"", "?category=" + allstop.CategoryEngaged, "?category=" + allstop.CategoryReleased} {
+				body, items := readGlobalAuditAs(t, s, tenantB, q)
+				if auditItemsHaveID(items, stopRow.ID) {
+					t.Fatalf("tenanted B read %q returned the untenanted %s row: withholdUntenantedAllStopFromTenanted is missing or actor-keyed\n%s", q, tc.name, body)
+				}
+				if strings.Contains(body, runA.String()) {
+					t.Fatalf("tenanted B read %q leaks account A's run id %s:\n%s", q, runA, body)
+				}
+				if q == "" && !auditItemsHaveID(items, bRow.ID) {
+					t.Fatalf("tenanted B read lost its own row (the withhold must drop only untenanted all-stop rows):\n%s", body)
+				}
+			}
+		})
+	}
+}
+
+// TestListGlobalAudit_UntenantedAllStopWithholdScope pins what the withhold
+// leaves alone and the stated behaviour change: an untenanted caller still
+// reads every untenanted all-stop row (human and watch); a tenanted caller
+// (bearer or cookie session) still reads TENANTED all-stop rows of its own
+// account, human and watch; and a tenanted caller no longer reads an
+// untenanted HUMAN engaged row (the #6185 behaviour change).
+func TestListGlobalAudit_UntenantedAllStopWithholdScope(t *testing.T) {
+	acctB := uuid.New()
+	repo := `{"repo":"` + untenantedAllStopRepo + `"}`
+	untWatchEngaged := untenantedAllStopRow(1, allstop.CategoryEngaged, untenantedAllStopWatchSubject, audit.ActorAgent, nil, repo)
+	untWatchReleased := untenantedAllStopRow(2, allstop.CategoryReleased, untenantedAllStopWatchSubject, audit.ActorAgent, nil, repo)
+	untHumanReleased := untenantedAllStopRow(3, allstop.CategoryReleased, "github:captain", audit.ActorUser, nil, repo)
+	untHumanEngaged := untenantedAllStopRow(4, allstop.CategoryEngaged, "github:root", audit.ActorUser, nil, repo)
+	bHumanEngaged := untenantedAllStopRow(5, allstop.CategoryEngaged, "github:b", audit.ActorUser, &acctB, repo)
+	bWatchEngaged := untenantedAllStopRow(6, allstop.CategoryEngaged, untenantedAllStopWatchSubject, audit.ActorAgent, &acctB, repo)
+	bHumanReleased := untenantedAllStopRow(7, allstop.CategoryReleased, "github:b", audit.ActorUser, &acctB, repo)
+	untenanted := []*audit.Entry{untWatchEngaged, untWatchReleased, untHumanReleased, untHumanEngaged}
+	tenanted := []*audit.Entry{bHumanEngaged, bWatchEngaged, bHumanReleased}
+	a := newAuditReadFake()
+	a.listAllFn = accountScopedListAll(append(append([]*audit.Entry{}, untenanted...), tenanted...))
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	root := Identity{Subject: "github:root", TokenID: "tok-root", Scopes: []string{scopeGateViewRead}}
+	_, items := readGlobalAuditAs(t, s, root, "")
+	for _, e := range untenanted {
+		if !auditItemsHaveID(items, e.ID) {
+			t.Fatalf("untenanted caller lost untenanted all-stop row %d (%s by %s): the withhold must not apply to it", e.Sequence, e.Category, *e.ActorSubject)
+		}
+	}
+
+	bearerB := Identity{Subject: "github:b", TokenID: "tok-b", AccountID: acctB.String(), Scopes: []string{scopeGateViewRead}}
+	cookieB := Identity{Subject: "github:b", UserID: "u-b", SessionID: "sess-b", AccountID: acctB.String()}
+	for name, id := range map[string]Identity{"bearer": bearerB, "cookie": cookieB} {
+		for _, q := range []string{"", "?category=" + allstop.CategoryEngaged} {
+			_, items := readGlobalAuditAs(t, s, id, q)
+			for _, e := range tenanted {
+				if q != "" && e.Category != allstop.CategoryEngaged {
+					continue
+				}
+				if !auditItemsHaveID(items, e.ID) {
+					t.Fatalf("%s tenanted caller (read %q) lost its own account's all-stop row %d (%s by %s)", name, q, e.Sequence, e.Category, *e.ActorSubject)
+				}
+			}
+			if auditItemsHaveID(items, untHumanEngaged.ID) {
+				t.Fatalf("%s tenanted caller (read %q) still reads the untenanted HUMAN engaged row: the #6185 behaviour change is not in effect", name, q)
+			}
+			for _, e := range untenanted {
+				if auditItemsHaveID(items, e.ID) {
+					t.Fatalf("%s tenanted caller (read %q) reads untenanted all-stop row %d (%s by %s)", name, q, e.Sequence, e.Category, *e.ActorSubject)
+				}
+			}
+		}
+	}
+}
+
+// TestListGlobalAudit_RunBoundWithholdsWatchAllStopRows pins that a
+// run-bound token never reads a watch all-stop act row or its notice, on
+// the global feed (plain and category-named) or on the recipient run's own
+// per-run read. The all-stop rows sit in the bearer's OWN account partition,
+// so withholdUntenantedAllStopFromTenanted cannot be what drops them: the
+// run-bound deny-lists (withholdScopeOverlapFromRunBound for both all-stop
+// categories, withholdDispatchHoldDetailFromRunBound for watch_act_notice)
+// are. An operator of the same account reads every row (the fixture reaches
+// a reader).
+func TestListGlobalAudit_RunBoundWithholdsWatchAllStopRows(t *testing.T) {
+	acct := uuid.MustParse(testOperatorAccountID)
+	recipient := uuid.New()
+	other := uuid.New()
+	notices := `"notice_runs":["` + recipient.String() + `","` + other.String() + `"]`
+	engaged := untenantedAllStopRow(1, allstop.CategoryEngaged, untenantedAllStopWatchSubject, audit.ActorAgent, &acct,
+		`{"repo":"`+untenantedAllStopRepo+`","seat_id":"seat-1","seat_generation":1,`+notices+`}`)
+	released := untenantedAllStopRow(2, allstop.CategoryReleased, untenantedAllStopWatchSubject, audit.ActorAgent, &acct,
+		`{"repo":"`+untenantedAllStopRepo+`","seat_id":"seat-1","seat_generation":1,`+notices+`}`)
+	notice := untenantedAllStopRow(3, CategoryWatchActNotice, "system", audit.ActorSystem, &acct, `{"act_sequence":1}`)
+	notice.RunID = &recipient
+	ordinary := untenantedAllStopRow(4, "plan_generated", "system", audit.ActorSystem, &acct, `{}`)
+	ordinary.RunID = &recipient
+	au := newAuditFake()
+	au.seeded = []*audit.Entry{engaged, released, notice, ordinary}
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: chainReadingAudit{au}})
+	withheld := []*audit.Entry{engaged, released, notice}
+
+	op := Identity{Subject: "github:op", TokenID: "tok-op", AccountID: acct.String(), Scopes: []string{scopeGateViewRead}}
+	if _, items := readGlobalAuditAs(t, s, op, ""); len(items) != 4 {
+		t.Fatalf("operator read %d rows, want 4 (the fixture must reach a reader)", len(items))
+	}
+
+	runBound := Identity{Subject: "mcp:run:" + recipient.String(), TokenID: "tok-run", AccountID: acct.String(), Scopes: []string{"mcp:read", scopeGateViewRead}}
+	for _, q := range []string{"", "?category=" + allstop.CategoryEngaged, "?category=" + allstop.CategoryReleased, "?category=" + CategoryWatchActNotice} {
+		body, items := readGlobalAuditAs(t, s, runBound, q)
+		for _, e := range withheld {
+			if auditItemsHaveID(items, e.ID) {
+				t.Fatalf("run-bound global read %q returned %s row %d:\n%s", q, e.Category, e.Sequence, body)
+			}
+		}
+		if strings.Contains(body, other.String()) {
+			t.Fatalf("run-bound global read %q leaks another run's id:\n%s", q, body)
+		}
+		if q == "" && !auditItemsHaveID(items, ordinary.ID) {
+			t.Fatalf("run-bound global read lost its run's ordinary row:\n%s", body)
+		}
+	}
+	for _, q := range []string{"", "?category=" + CategoryWatchActNotice} {
+		req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+recipient.String()+"/audit"+q, nil)
+		req.SetPathValue("run_id", recipient.String())
+		w := httptest.NewRecorder()
+		s.handleListRunAudit(w, withIdentity(req, runBound))
+		items := readAuditItems(t, w)
+		for _, e := range withheld {
+			if auditItemsHaveID(items, e.ID) {
+				t.Fatalf("run-bound per-run read %q returned %s row %d:\n%s", q, e.Category, e.Sequence, w.Body.String())
+			}
+		}
+		if q == "" && !auditItemsHaveID(items, ordinary.ID) {
+			t.Fatalf("run-bound per-run read lost its run's ordinary row:\n%s", w.Body.String())
+		}
+	}
+}
+
+// TestWithholdScopeOverlap_WatchSeatDropsAllStopRows pins that a watch seat
+// subject is withheld both all-stop categories by
+// withholdScopeOverlapFromRunBound, called directly (GET /v0/audit is not on
+// the watch allow-list, the watch_seat_identity_test.go precedent), and that
+// a human subject keeps them.
+func TestWithholdScopeOverlap_WatchSeatDropsAllStopRows(t *testing.T) {
+	entries := []*audit.Entry{
+		{Sequence: 1, Category: allstop.CategoryEngaged},
+		{Sequence: 2, Category: allstop.CategoryReleased},
+		{Sequence: 3, Category: "stage_started"},
+	}
+	out := withholdScopeOverlapFromRunBound(entries, untenantedAllStopWatchSubject)
+	if len(out) != 1 || out[0].Category != "stage_started" {
+		t.Fatalf("watch seat kept %d rows, want only stage_started", len(out))
+	}
+	if kept := withholdScopeOverlapFromRunBound(entries, "github:octo"); len(kept) != len(entries) {
+		t.Fatalf("human subject kept %d rows, want %d (unchanged)", len(kept), len(entries))
+	}
 }
