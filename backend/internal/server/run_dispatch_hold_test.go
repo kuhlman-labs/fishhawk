@@ -960,7 +960,7 @@ var runDispatchHoldDocumentedCodes = []string{
 }
 
 // TestOpenAPI_RunDispatchHoldRouteDocumented pins the route, its refusal
-// codes, the RunDispatchHold schema, the run fields, the awaiting block field
+// codes, the RunDispatchHoldFull schema, the run fields, the awaiting block field
 // and reason, and run_dispatch_held on the host-dispatch marker.
 func TestOpenAPI_RunDispatchHoldRouteDocumented(t *testing.T) {
 	doc, _ := escapeOpenAPIDoc(t)
@@ -975,10 +975,12 @@ func TestOpenAPI_RunDispatchHoldRouteDocumented(t *testing.T) {
 		}
 	}
 	schemas := escapeMapAt(t, doc, "components", "schemas")
-	hold := escapeMapAt(t, schemas, "RunDispatchHold", "properties")
+	// RunDispatchHold is a oneOf since #6198; the visible payload's fields
+	// live on its RunDispatchHoldFull branch.
+	hold := escapeMapAt(t, schemas, "RunDispatchHoldFull", "properties")
 	for _, field := range []string{"held_run_id", "inherited", "reason", "held_by", "held_at", "audit_sequence"} {
 		if _, ok := hold[field]; !ok {
-			t.Errorf("docs/api/v0.openapi.yaml RunDispatchHold is missing %q (runDispatchHoldPayload)", field)
+			t.Errorf("docs/api/v0.openapi.yaml RunDispatchHoldFull is missing %q (runDispatchHoldPayload)", field)
 		}
 	}
 	req := escapeMapAt(t, schemas, "RunDispatchHoldRequest")

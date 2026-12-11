@@ -1535,8 +1535,11 @@ func TestTick_RunDispatchHoldParksChildrenUntilCleared(t *testing.T) {
 	if !ok || ref.Code != hdRefuseRunDispatchHeld || ref.StageID != child.Stages[0].ID {
 		t.Fatalf("run_refusals entry = %+v (present %v); want %s for the child's implement stage", ref, ok, hdRefuseRunDispatchHeld)
 	}
-	if strings.Contains(ref.Detail, hdHoldReason) || !strings.Contains(ref.Detail, parent.ID) {
-		t.Fatalf("run_refusals detail %q; want the held parent named and no hold reason", ref.Detail)
+	// E116.46 / #6198 (D78 condition 1): the heartbeat's run_refusals detail
+	// is re-served to readers who may not see the ancestor, so an inherited
+	// hold's detail names neither the parent nor the reason.
+	if strings.Contains(ref.Detail, hdHoldReason) || strings.Contains(ref.Detail, parent.ID) {
+		t.Fatalf("run_refusals detail %q; want neither the held parent nor the hold reason named", ref.Detail)
 	}
 
 	lh.b.mu.Lock()

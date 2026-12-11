@@ -270,14 +270,20 @@ same tick its predecessor integrates.
   the depth bound stops the walk with a WARN naming the run and decides on the
   runs read so far (a hold is only ever placed through a readable run, and
   failing closed would wedge a broken lineage with no remedy). Any other read
-  error is returned. With no `AuditRepo` the resolver is inert.
+  error is returned. With no `AuditRepo` the resolver is inert. The walk reads
+  every ancestor whatever the caller can see, and records the held run on the
+  payload (`heldRun`, never serialized) so each render site can redact
+  (**Visibility**, below); visibility never changes the walk or the decision.
 - **Marker placement.** `guardRunDispatchHold` runs right after the marker's
   state switch (the idempotent `dispatched` arm is exempt, so in-flight work is
   never touched) and BEFORE the fan-in verify hold, the superseded-pass
   settle, the host memory hold, the campaign dispatch hold and the CAS / slot
   admission, for every stage type. A hold answers a plain `409
   run_dispatch_held` (details `run_id, stage_id, held_run_id, inherited,
-  reason, held_by, held_at, audit_sequence`), so an MCP slot waiter re-POSTing
+  reason, held_by, held_at, audit_sequence`; for an inherited hold whose
+  ancestor the caller could not GET, exactly `run_id, stage_id, held,
+  inherited` with `runDispatchHeldRedactedMessage`, which names no ancestor
+  and carries no reason), so an MCP slot waiter re-POSTing
   the marker stops (#4826) and its stale queue row stops counting after
   `concurrency.QueueTTL`. A resolver read error answers `500
   dependency_check_failed` (fail closed).
@@ -285,8 +291,9 @@ same tick its predecessor integrates.
   the explicit operator override, so every bypass is on the chain.
 - **Reads.** `GET /v0/runs/{run_id}` projects `dispatch_hold` (own or
   inherited) for a non-terminal run, or `dispatch_hold_unavailable` on a read
-  error (the read still answers 200; the marker re-checks fail closed). For a
-  run-bound `mcp:run:` caller an INHERITED hold's `reason` and `held_by` are
+  error (the read still answers 200; the marker re-checks fail closed). The
+  hold is projected through `forViewer` first (**Visibility**, below). For a
+  run-bound `mcp:run:` caller a VISIBLE INHERITED hold's `reason` and `held_by` are
   emptied (they come from another run's chain), and `until_merged` /
   `until_merged_unsatisfiable` are emptied on an own or inherited hold (they
   name other runs). `run_dispatch_hold_set` and
@@ -301,6 +308,50 @@ same tick its predecessor integrates.
   campaign status `awaiting` block attaches it for a readable caller and reads
   `human`/`dispatch_held` for a block waiting on a dispatch or on its
   children; a running stage keeps `in_flight`.
+- **Visibility (#6198, `run_dispatch_hold_redact.go`).** Each render site
+  passes the walked hold through `forViewer(visible)`. An own hold, and an
+  inherited hold whose held run `visible` admits, render byte-for-byte as
+  before; any other inherited hold (a hidden ancestor, or an unknown held run)
+  renders as exactly `{"held":true,"inherited":true}`
+  (`redactedInheritedDispatchHold`, OpenAPI `RunDispatchHoldRedacted`).
+  `forViewer` never returns nil for a non-nil hold, so redaction never drops
+  the hold. The rule is "could this caller GET the ancestor directly"
+  (`requestHoldViewer`): a watch seat needs the EXACT account (an untenanted
+  ancestor is not the seat's) and the seat's repository, as `fenceWatchRun`
+  decides, and a watch subject with no seat sees nothing; every other caller
+  needs `enforceAccount` ownership (`watchRowVisible`) plus the request's
+  repository filter, resolved lazily once per viewer, and a resolution or
+  evaluation fault reads hidden. Surface inventory:
+  - `GET /v0/runs/{run_id}` `dispatch_hold`, the marker's 409
+    `run_dispatch_held` details and message, the hold verb's post-act 200
+    `dispatch_hold`, and the campaign status `awaiting.dispatch_hold`
+    (`campaignItemAwaitingForStatus`, one viewer per request): the request
+    rule above.
+  - Watch status `runs[].dispatch_hold` and `items[].awaiting.dispatch_hold`:
+    the watch composer's `runRowVisible` (the same rule for a seat). The
+    `dispatch_hold_until_merged` `unavailable` entries come from the
+    PROJECTED hold on both watch paths, so a hidden ancestor's unknown target
+    names nothing. A redacted hold is still a hold: the run never reads
+    stranded.
+  - Watch `plan_gate`: presence only. It keeps the UNREDACTED hold to decide
+    suppression and renders no hold field.
+  - Campaign and watch `awaiting`: a redacted hold leaves the classification
+    alone (a `gate_approval` or `in_flight` block keeps its reason, and
+    `plan_gate` stays suppressed); a `dispatch_held` block's `next_step` is
+    the inherited-hold wording, which names no ancestor.
+  - Host dispatcher refusal detail (stored in the heartbeat's `run_refusals`
+    and re-served by the watch status) and the MCP overlay's `next_step`:
+    never name an inherited hold's ancestor, reason or holder, whatever the
+    dispatcher can see; a legacy or unrecognized detail is rendered with the
+    generic inherited wording (`backend/internal/mcpserver/README.md`).
+  - Hold verb refusals: they concern the run's own chain and render no
+    ancestor hold field.
+  - `GET /v0/runs` (the list): no hold read. Run-anchored hold notices: the
+    held run's own chain only.
+  - Residuals, NOT redacted (#6201): the `decomposed_from` / `parent_run_id`
+    lineage fields of `GET /v0/runs/{run_id}` still name the ancestor, and
+    the watch composer's `latestHoldClear` folds a hidden ancestor's newest
+    `run_dispatch_hold_cleared` timestamp into a stranded stage's `since`.
 - **Untrusted text.** The reason is operator free text. It is rendered only as
   a data field (`details.reason`, `dispatch_hold.reason`); no message and no
   `next_step` embeds it.
@@ -323,6 +374,15 @@ same tick its predecessor integrates.
   pure projection); `TestRunDispatchHoldPG_*` (`run_dispatch_hold_pg_test.go`,
   the real run-row lock); `TestGetRun_DispatchHold` (`runs_get_test.go`);
   `TestCampaignItemAwaiting_DispatchHeld` (`campaign_item_awaiting_test.go`).
+  Visibility (#6198): `TestRunDispatchHoldRedaction_*` and
+  `TestRequestHoldViewer_*` (`run_dispatch_hold_redact_test.go`: one per
+  hidden mode, account, repository, visibility fault, seat account, seat
+  repository, run-bound, plus the visible and own-hold no-over-redaction
+  cases on GET, the marker and the verb); the watch and campaign surfaces in
+  `watch_status_dispatch_hold_redact_test.go` and
+  `campaign_item_awaiting_test.go`; the OpenAPI oneOf in
+  `TestOpenAPI_RunDispatchHoldRedactedShapeDocumented`
+  (`run_dispatch_hold_openapi_test.go`).
 
 ### Watch-set holds, expiry, renew and supersede (E116.5 / [#5714](https://github.com/kuhlman-labs/fishhawk/issues/5714), ADR-151 D2(a))
 

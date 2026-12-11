@@ -519,11 +519,21 @@ import "sort"
 // per (set_sequence, target) notice that an until_merged target can no longer
 // merge: an INTERNAL page-class marker (issuecomment/ping.go projects it),
 // system actor system:dispatch-hold, WITHHELD from run-bound readers (its
-// payload names the target run and PR). The one cross-run projection is GET
-// /v0/runs/{id}'s dispatch_hold, which can be an ANCESTOR's hold (inherited
-// true, held_run_id the ancestor): for a run-bound mcp:run: caller
-// handleGetRun empties that inherited block's reason and held_by, so no other
-// run's operator text or actor reaches it. This comment is an INTERIM
+// payload names the target run and PR). The cross-run projections of the set
+// row are the dispatch_hold blocks that can carry an ANCESTOR's hold
+// (inherited true, held_run_id the ancestor): GET /v0/runs/{id}, the
+// host-dispatch marker's 409 run_dispatch_held details, the hold verb's
+// post-act 200, the campaign status awaiting block, and the watch status
+// runs[] and items[].awaiting blocks. Each is projected through the
+// server's forViewer (#6198): an inherited hold whose held ancestor the
+// caller could not GET directly (a watch seat: exact account and the seat's
+// repository; any other caller: account ownership plus repository
+// visibility, a fault reads hidden) renders as exactly
+// {"held":true,"inherited":true}, naming no ancestor, reason or holder. The
+// host dispatcher's refusal detail never names an inherited hold's ancestor.
+// For a run-bound mcp:run: caller handleGetRun still empties a VISIBLE
+// inherited block's reason and held_by, so no other run's operator text or
+// actor reaches it. This comment is an INTERIM
 // registration under ADR-106's existing audit-category mechanism, not ADR-106
 // registry option B; all three take the mandatory run-bound flag when #4599 /
 // E89 #4537 lands.

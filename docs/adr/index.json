@@ -417,6 +417,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-164"
+      ],
       "applies_to": []
     },
     {
@@ -560,7 +563,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-132"
+        "ADR-132",
+        "ADR-166"
       ],
       "applies_to": []
     },
@@ -893,6 +897,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-164"
+      ],
       "applies_to": []
     },
     {
@@ -933,7 +940,8 @@
         "ADR-130",
         "ADR-151",
         "ADR-153",
-        "ADR-155"
+        "ADR-155",
+        "ADR-163"
       ],
       "applies_to": []
     },
@@ -2091,6 +2099,9 @@
       "amends": [
         "ADR-019"
       ],
+      "amended_by": [
+        "ADR-166"
+      ],
       "applies_to": []
     },
     {
@@ -2129,6 +2140,70 @@
         "ADR-050"
       ],
       "applies_to": []
+    },
+    {
+      "id": "ADR-163",
+      "title": "Alpha exits on six demonstrated responsibilities and a fresh-operator recovery test, not seats",
+      "path": "docs/adr/163-alpha-exit-responsibilities-and-recovery-test.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-164",
+      "title": "Operator actions carry receipts, and one revision-bound read says what is true now",
+      "path": "docs/adr/164-operator-action-receipts-and-situation-read.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-037",
+        "ADR-077"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-165",
+      "title": "A working agent can report that the approved plan is wrong, with evidence",
+      "path": "docs/adr/165-plan-defect-reports.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-166",
+      "title": "A behaviour choice is settled by one example; acceptance must show it rejects the wrong behaviour",
+      "path": "docs/adr/166-behaviour-choices-settled-by-example.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-049",
+        "ADR-159"
+      ],
+      "applies_to": [
+        "docs/spec/plan-standard-v1.*",
+        "docs/spec/clarification-request-v1.*",
+        "backend/internal/server/acceptance.go",
+        "backend/internal/server/clarification_answer.go"
+      ]
+    },
+    {
+      "id": "ADR-167",
+      "title": "Stage prompts carry a context manifest; the driver sees capped hazard notes for touched paths",
+      "path": "docs/adr/167-stage-prompt-context-manifest-and-hazard-notes.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "backend/internal/prompt/**",
+        "backend/internal/server/prompt.go"
+      ]
     }
   ]
 }
