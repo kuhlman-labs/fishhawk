@@ -974,8 +974,8 @@ func watchCrossingFrom(e *audit.Entry, now time.Time) *watchThresholdCrossing {
 // JSON over the snapshot's coarse classes only, never ages: runner states,
 // dispatcher health, admission held, the latest crossing's sequence, the
 // stranded and dispatcher-blocked stage ids, the pending amendment ids, the
-// cross_campaign_overlap classes (pairs, non-plan_absent unknown entries and
-// scan_truncated; transient unknown evidence such as scope_read_failed after
+// cross_campaign_overlap classes (pairs, non-plan_absent unknown entries,
+// scan_truncated and pairs_truncated; transient unknown evidence such as scope_read_failed after
 // a read error can flip snapshot_changed) and the snapshot-side unavailable
 // source names.
 func watchSnapshotFingerprint(snap *watchSnapshots, unavail []watchUnavailable) string {
@@ -989,8 +989,8 @@ func watchSnapshotFingerprint(snap *watchSnapshots, unavail []watchUnavailable) 
 		Amendments  []string `json:"amendments"`
 		Unavailable []string `json:"unavailable"`
 		// Overlaps is the cross_campaign_overlap classes: pair:<a>|<b>|<class>,
-		// unknown:<id>|<evidence> for every evidence except plan_absent, and
-		// scan_truncated. omitempty keeps an empty fingerprint byte-identical.
+		// unknown:<id>|<evidence> for every evidence except plan_absent,
+		// scan_truncated and pairs_truncated. omitempty keeps an empty fingerprint byte-identical.
 		Overlaps []string `json:"overlaps,omitempty"`
 	}
 	k := classes{Runners: []string{}, Dispatchers: []string{}, Stranded: []string{}, Blocked: []string{},
@@ -1038,6 +1038,9 @@ func watchSnapshotFingerprint(snap *watchSnapshots, unavail []watchUnavailable) 
 			}
 			if ov.ScanTruncated {
 				k.Overlaps = append(k.Overlaps, watchClearanceEvidenceScanTruncated)
+			}
+			if ov.PairsTruncated {
+				k.Overlaps = append(k.Overlaps, "pairs_truncated")
 			}
 		}
 	}

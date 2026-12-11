@@ -1018,7 +1018,8 @@ func TestGetWatchStatus_WireRoundTrip_OverlapPair(t *testing.T) {
 
 // wsmOverlapSection is a populated section in its REST shape: a code pair
 // with both campaign ids, a docs_only pair whose campaigns are unlisted (both
-// ids omitted), every evidence the section emits, and scan_truncated.
+// ids omitted), every evidence the section emits, scan_truncated and
+// pairs_truncated.
 func wsmOverlapSection() map[string]any {
 	env := func(s string) string {
 		return wsmOverlapEnvelopeBegin + "\n| " + s + "\n<<<END UNTRUSTED WATCH TEXT>>>"
@@ -1040,8 +1041,9 @@ func wsmOverlapSection() map[string]any {
 			map[string]any{"run_id": ids[8], "evidence": "lineage_unresolved"},
 			map[string]any{"run_id": ids[9], "evidence": "scan_truncated"},
 		},
-		"scanned_runs":   float64(50),
-		"scan_truncated": true,
+		"scanned_runs":    float64(50),
+		"scan_truncated":  true,
+		"pairs_truncated": true,
 	}
 }
 
@@ -1099,7 +1101,8 @@ func TestGetWatchStatus_DescriptionNamesOverlapSection(t *testing.T) {
 	}
 	flat := strings.Join(strings.Fields(desc), " ")
 	for _, want := range []string{
-		"cross_campaign_overlap: {pairs[], unknown[], scanned_runs, scan_truncated}",
+		"cross_campaign_overlap: {pairs[], unknown[], scanned_runs, scan_truncated, pairs_truncated}",
+		"when pairs_truncated is true the section is incomplete and must be read as unknown, never as clear.",
 		"Runs outside the seat's visibility are not assessed by this section.",
 		"At most 50 runs are resolved per read, the oldest listed",
 		"When runs_truncated is true, scan_truncated is true and the section must be read as unknown, never as clear.",

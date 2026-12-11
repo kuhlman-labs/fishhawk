@@ -14,12 +14,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -37,6 +39,42 @@ func (r *watchClearanceStatusBoundsTForeignRuns) ListRuns(ctx context.Context, f
 		rows = append(rows, r.foreign)
 	}
 	return rows, err
+}
+
+// watchClearanceStatusBoundsTItems counts, while armed, the run ids
+// ListCampaignItemsForRun (the campaign-ancestry read) is asked for.
+type watchClearanceStatusBoundsTItems struct {
+	campaign.Repository
+	mu    sync.Mutex
+	armed bool
+	ids   map[uuid.UUID]int
+}
+
+func (c *watchClearanceStatusBoundsTItems) ListCampaignItemsForRun(ctx context.Context, id uuid.UUID) ([]*campaign.Item, error) {
+	c.mu.Lock()
+	if c.armed {
+		c.ids[id]++
+	}
+	c.mu.Unlock()
+	return c.Repository.ListCampaignItemsForRun(ctx, id)
+}
+
+// watchClearanceStatusBoundsTApprovals counts, while armed, the run ids an
+// approval_submitted read is asked for.
+type watchClearanceStatusBoundsTApprovals struct {
+	audit.Repository
+	mu    sync.Mutex
+	armed bool
+	ids   map[uuid.UUID]int
+}
+
+func (a *watchClearanceStatusBoundsTApprovals) ListForRunByCategory(ctx context.Context, id uuid.UUID, cat string) ([]*audit.Entry, error) {
+	a.mu.Lock()
+	if a.armed && cat == "approval_submitted" {
+		a.ids[id]++
+	}
+	a.mu.Unlock()
+	return a.Repository.ListForRunByCategory(ctx, id, cat)
 }
 
 // watchClearanceStatusBoundsTPair is a pair's identity (run_a < run_b).
@@ -143,8 +181,11 @@ func TestWatchStatus_OverlapHiddenUntenantedNeverCounted(t *testing.T) {
 
 // TestWatchStatus_OverlapResolveCapFifty (CF2): 52 live runs stay under the
 // 100-row list bound (runs_truncated false, so the cap is isolated). The 50
-// oldest are resolved; runs 51-52 are unknown scan_truncated and their plan
-// artifacts are never read by the section.
+// oldest are resolved; runs 51-52 are unknown scan_truncated, and inside the
+// watchClearanceStatusObserve bracket the section makes no plan-artifact,
+// campaign-ancestry (ListCampaignItemsForRun) or approval_submitted read for
+// either of them (D72 item 4). Each resolved run's reads are observed, so the
+// recorders are live.
 func TestWatchStatus_OverlapResolveCapFifty(t *testing.T) {
 	f := newWatchStatusFixture(t)
 	type seeded struct {
@@ -158,8 +199,20 @@ func TestWatchStatus_OverlapResolveCapFifty(t *testing.T) {
 		all = append(all, seeded{r, plan})
 	}
 	arts := newWstCountingArtifactRepo(f.art)
-	f.cfg.ArtifactRepo = arts
+	items := &watchClearanceStatusBoundsTItems{Repository: f.cfg.CampaignRepo, ids: map[uuid.UUID]int{}}
+	approvals := &watchClearanceStatusBoundsTApprovals{Repository: f.cfg.AuditRepo, ids: map[uuid.UUID]int{}}
+	f.cfg.ArtifactRepo, f.cfg.CampaignRepo, f.cfg.AuditRepo = arts, items, approvals
 	wstObserveOverlap(t, nil, arts)
+	armArts := watchClearanceStatusObserve
+	watchClearanceStatusObserve = func(active bool) {
+		armArts(active)
+		items.mu.Lock()
+		items.armed = active
+		items.mu.Unlock()
+		approvals.mu.Lock()
+		approvals.armed = active
+		approvals.mu.Unlock()
+	}
 
 	sec, _, m := f.watchClearanceStatusBoundsTSection(wstIdentity(""), false)
 	if m["runs_truncated"] != false {
@@ -174,17 +227,77 @@ func TestWatchStatus_OverlapResolveCapFifty(t *testing.T) {
 	}
 	arts.mu.Lock()
 	defer arts.mu.Unlock()
+	items.mu.Lock()
+	defer items.mu.Unlock()
+	approvals.mu.Lock()
+	defer approvals.mu.Unlock()
 	for i, s := range all {
 		late := i >= watchClearanceStatusResolveCap
+		plan, anc, appr := arts.list[s.plan.ID], items.ids[s.r.ID], approvals.ids[s.r.ID]
 		switch {
-		case late && (ev[s.r.ID] != watchClearanceEvidenceScanTruncated || arts.list[s.plan.ID] != 0):
-			t.Errorf("run %d (%s): evidence %q, plan reads %d; want scan_truncated and no read", i+1, s.r.ID, ev[s.r.ID], arts.list[s.plan.ID])
-		case !late && (ev[s.r.ID] != "" || arts.list[s.plan.ID] != 1):
-			t.Errorf("run %d (%s): evidence %q, plan reads %d; want resolved with one read", i+1, s.r.ID, ev[s.r.ID], arts.list[s.plan.ID])
+		case late && (ev[s.r.ID] != watchClearanceEvidenceScanTruncated || plan != 0 || anc != 0 || appr != 0):
+			t.Errorf("run %d (%s): evidence %q, plan reads %d, ListCampaignItemsForRun %d, approval_submitted %d; want scan_truncated and no read",
+				i+1, s.r.ID, ev[s.r.ID], plan, anc, appr)
+		case !late && (ev[s.r.ID] != "" || plan != 1 || anc == 0 || appr == 0):
+			t.Errorf("run %d (%s): evidence %q, plan reads %d, ListCampaignItemsForRun %d, approval_submitted %d; want resolved with one plan read and the ancestry and approval reads observed",
+				i+1, s.r.ID, ev[s.r.ID], plan, anc, appr)
 		}
 	}
 	if len(sec.Unknown) != 2 {
 		t.Errorf("unknown = %+v, want exactly runs 51-52", sec.Unknown)
+	}
+}
+
+// TestWatchStatus_OverlapRenderedPairBound (D72 item 2): the sorted pairs are
+// cut at the rendered bound (lowered through the t.Cleanup-restored seam), the
+// kept pairs are the sorted list's prefix, pairs_truncated is set and the
+// snapshot fingerprint moves with it. A bound exactly at the total keeps every
+// pair untruncated. Four unrelated runs share backend/x.go (six code pairs,
+// 12 listed path bytes each).
+func TestWatchStatus_OverlapRenderedPairBound(t *testing.T) {
+	const pathBytes = len("backend/x.go")
+	for _, tc := range []struct {
+		name          string
+		pairs, bytes  int
+		keep          int
+		wantTruncated bool
+	}{
+		{"pair_count_cut", 4, 1 << 20, 4, true},
+		{"pair_count_at_total", 6, 1 << 20, 6, false},
+		{"path_bytes_cut", 100, 3*pathBytes + pathBytes - 1, 3, true},
+		{"path_bytes_at_total", 100, 6 * pathBytes, 6, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchStatusFixture(t)
+			for i := 0; i < 4; i++ {
+				f.wstPlanRun("", run.StateRunning, wsNow.Add(-time.Duration(10-i)*time.Hour), "backend/x.go")
+			}
+			full, _, _ := f.watchClearanceStatusBoundsTSection(wstIdentity(""), false)
+			if len(full.Pairs) != 6 || full.PairsTruncated {
+				t.Fatalf("fixture invalid: default bound gives %d pairs, pairs_truncated %v; want 6 false", len(full.Pairs), full.PairsTruncated)
+			}
+			wstSetPairBound(t, tc.pairs, tc.bytes)
+			sec, _, _ := f.watchClearanceStatusBoundsTSection(wstIdentity(""), false)
+			if len(sec.Pairs) != tc.keep || sec.PairsTruncated != tc.wantTruncated {
+				t.Errorf("pairs %d pairs_truncated %v, want %d %v", len(sec.Pairs), sec.PairsTruncated, tc.keep, tc.wantTruncated)
+			}
+			for i := range min(len(sec.Pairs), len(full.Pairs)) {
+				if sec.Pairs[i].RunA != full.Pairs[i].RunA || sec.Pairs[i].RunB != full.Pairs[i].RunB {
+					t.Errorf("pair %d = %s|%s, want the sorted list's %s|%s", i, sec.Pairs[i].RunA, sec.Pairs[i].RunB, full.Pairs[i].RunA, full.Pairs[i].RunB)
+				}
+			}
+			snap, _ := f.server().watchEventSnapshots(context.Background(), watchReadScope{caller: "", repo: wstRepo}, wsNow)
+			if snap == nil || snap.CrossCampaignOverlap == nil || snap.CrossCampaignOverlap.PairsTruncated != tc.wantTruncated {
+				t.Fatalf("snapshot section = %+v, want pairs_truncated %v", snap, tc.wantTruncated)
+			}
+			cleared := *snap
+			ov := *snap.CrossCampaignOverlap
+			ov.PairsTruncated = false
+			cleared.CrossCampaignOverlap = &ov
+			if moved := watchSnapshotFingerprint(snap, nil) != watchSnapshotFingerprint(&cleared, nil); moved != tc.wantTruncated {
+				t.Errorf("pairs_truncated moves the fingerprint = %v, want %v", moved, tc.wantTruncated)
+			}
+		})
 	}
 }
 

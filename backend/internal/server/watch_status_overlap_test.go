@@ -479,7 +479,7 @@ func TestWatchStatus_OverlapReaderParity(t *testing.T) {
 			bad.ID: watchClearanceEvidenceScopeReadFailed, artFail.ID: watchClearanceEvidenceScopeReadFailed,
 			audFail.ID: watchClearanceEvidenceScopeReadFailed, itemFail.ID: ""}
 		for _, r := range []*run.Run{ok1, kid, own, absent, bad, artFail, audFail, itemFail} {
-			reads.current = r.ID
+			reads.scan(r.ID)
 			rk, rev := rd.watchClearanceCampaignKey(ctx, r)
 			dk, dev := direct.watchClearanceCampaignKey(ctx, r)
 			if rk != dk || rev != dev {
@@ -518,7 +518,7 @@ func TestWatchStatus_OverlapReaderParity(t *testing.T) {
 		rd, reads := c.watchClearanceStatusReader(watchClearanceStatusArtifactBudget)
 		direct := &Server{cfg: f.cfg}
 		for _, r := range []*run.Run{other, qo, qh} {
-			reads.current = r.ID
+			reads.scan(r.ID)
 			rp, rev := rd.clearanceResolveScope(ctx, r)
 			dp, dev := direct.clearanceResolveScope(ctx, r)
 			if r == other {

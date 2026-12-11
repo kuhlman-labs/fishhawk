@@ -4405,7 +4405,9 @@ components:
         evidence `scan_truncated` and is never read. When `runs_truncated` is
         true, `scan_truncated` is true: live runs past the list bound are not
         listed, so the section is incomplete and must be read as unknown,
-        never as clear.
+        never as clear. When `pairs_truncated` is true, the rendered pair
+        bound (100 pairs or 256 KiB of listed path bytes) cut the pairs: the
+        section is incomplete and must be read as unknown, never as clear.
 
         A run whose plan or lineage would be read through a run outside the
         caller's visibility is in `unknown` with `lineage_unresolved` or
@@ -4415,12 +4417,13 @@ components:
         `unavailable` (source `cross_campaign_overlap`, reason
         `unconfigured`) and every scanned run is `scope_unresolved`. An
         unknown run is never clear and is never in a pair.
-      required: [pairs, unknown, scanned_runs, scan_truncated]
+      required: [pairs, unknown, scanned_runs, scan_truncated, pairs_truncated]
       properties:
         pairs: { type: array, items: { $ref: '#/components/schemas/WatchOverlapPair' } }
         unknown: { type: array, items: { $ref: '#/components/schemas/WatchOverlapUnknown' } }
         scanned_runs: { type: integer, description: 'Distinct runs resolved (at most 50).' }
         scan_truncated: { type: boolean, description: 'A listed run was past the cap, or `runs_truncated` is true.' }
+        pairs_truncated: { type: boolean, description: 'The sorted pairs were cut at 100 pairs or 256 KiB of listed path bytes; the section is incomplete (unknown, never clear).' }
 
     WatchOverlapPair:
       type: object
@@ -4717,7 +4720,7 @@ components:
             First 16 hex of a hash over the snapshot classes (never ages). The
             classes include `cross_campaign_overlap`: each pair (runs and
             class), each unknown run with its evidence except `plan_absent`,
-            and `scan_truncated`. Transient unknown evidence (for example
+            `scan_truncated` and `pairs_truncated`. Transient unknown evidence (for example
             `scope_read_failed` after a read error) can flip
             `snapshot_changed`.
         snapshot_changed: { type: boolean, description: 'The request cursor carried a different fingerprint.' }

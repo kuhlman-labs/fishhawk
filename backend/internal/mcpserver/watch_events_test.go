@@ -699,7 +699,8 @@ func TestAwaitWatchEvents_SeatShapedRoundTrip(t *testing.T) {
 
 // TestAwaitWatchEvents_OverlapSnapshotRoundTrip (#6187): a canned events
 // body whose snapshots carry a populated cross_campaign_overlap section
-// (pairs with and without campaign ids, every evidence, scan_truncated)
+// (pairs with and without campaign ids, every evidence, scan_truncated and
+// pairs_truncated)
 // passes through the snapshots mirror field for field.
 func TestAwaitWatchEvents_OverlapSnapshotRoundTrip(t *testing.T) {
 	var body map[string]any
@@ -747,7 +748,7 @@ func TestAwaitWatchEvents_DescriptionNamesOverlapSnapshot(t *testing.T) {
 	flat := strings.Join(strings.Fields(desc), " ")
 	for _, want := range []string{
 		"snapshots.cross_campaign_overlap is the watch status read's overlap section",
-		"its unknown runs (except plan_absent) and scan_truncated move snapshot_fingerprint",
+		"its unknown runs (except plan_absent), scan_truncated and pairs_truncated move snapshot_fingerprint",
 		"transient unknown evidence can flip snapshot_changed",
 	} {
 		if !strings.Contains(flat, want) {

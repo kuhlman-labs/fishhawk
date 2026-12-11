@@ -1006,8 +1006,8 @@ repository answers `503 watch_status_unconfigured` before composition
 (`TestWatchStatus_NilCampaignRepoIs503OverHTTP`).
 
 **Cross-campaign overlap (#6187, `watch_status_overlap.go`).**
-`cross_campaign_overlap` `{pairs[], unknown[], scanned_runs, scan_truncated}`
-lists visible live runs in DIFFERENT campaigns or lineages whose effective
+`cross_campaign_overlap` `{pairs[], unknown[], scanned_runs, scan_truncated,
+pairs_truncated}` lists visible live runs in DIFFERENT campaigns or lineages whose effective
 scopes share paths. Runs outside the seat's visibility are not assessed by this section.
 Each scanned run is resolved by the UNCHANGED watch clearance resolver
 (`clearanceResolveScope`, the strict effective scope) and keyed by
@@ -1029,6 +1029,15 @@ unknown run is never clear.
   list bound are not listed, so the section is incomplete and must be read as
   unknown, never as clear. The section is fed `runs_truncated`, never the
   campaign list's truncation.
+- Rendered bound: pairs grow quadratically with the scan (50 runs sharing a
+  path are 1,225 pairs, each repeating up to 20 paths), so the SORTED pairs
+  are cut at `watchClearanceStatusPairCap` (100) pairs or
+  `watchClearanceStatusPathBytesCap` (256 KiB) of summed listed path bytes
+  (before containment), whichever comes first; code pairs are kept first
+  (`TestWatchStatus_OverlapRenderedPairBound`). When `pairs_truncated` is
+  true, the rendered pair bound (100 pairs or 256 KiB of listed path bytes)
+  cut the pairs: the section is incomplete and must be read as unknown, never
+  as clear.
 - Reader (`watchClearanceStatusReader`): a copy of the server config whose
   run and artifact repositories are wrapped for this composition. GetRun and
   ListStagesForRun go through the composer's caches and are confined: a run
@@ -1037,7 +1046,10 @@ unknown run is never clear.
   would be read through it is `scope_unresolved` or `lineage_unresolved`.
   ListForStage reads only a stage a confined ListStagesForRun listed. GetStage
   (an approval entry's stage) is refused unless the stage is on the scanned
-  run or a confined ancestor (`scope_unresolved`). GetRun and
+  run or a confined ancestor that run's own walk reached (`scope_unresolved`;
+  the admitted set is per scanned run, so an ancestor an earlier run's walk
+  read never admits a later, unrelated run's approval stage,
+  `TestWatchStatus_OverlapAncestorsPerScannedRun`). GetRun and
   ListStagesForRun are memoized per run and ListForStage per stage for the
   composition, SUCCESS AND FAILURE (refusals, store errors and the budget
   error), so a failed read is issued at most once per composition.
@@ -1345,8 +1357,8 @@ over the coarse classes only, never ages: runner states, dispatcher health,
 admission held, the latest crossing's sequence, the stranded and
 dispatcher-blocked stage ids, the pending amendment ids, the
 `cross_campaign_overlap` classes (`pair:<a>|<b>|<class>`,
-`unknown:<id>|<evidence>` for every evidence except `plan_absent`, and
-`scan_truncated`; an `omitempty` key, so an empty section keeps the
+`unknown:<id>|<evidence>` for every evidence except `plan_absent`,
+`scan_truncated` and `pairs_truncated`; an `omitempty` key, so an empty section keeps the
 fingerprint byte-identical) and the snapshot-side unavailable source names.
 Transient unknown evidence (for example `scope_read_failed` after a read error
 that heals on the next poll) can flip `snapshot_changed`. An age-only change

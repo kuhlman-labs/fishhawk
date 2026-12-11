@@ -522,6 +522,17 @@ const watchClearanceStatusDocsTVisibility = "Runs outside the seat's visibility 
 const watchClearanceStatusDocsTTruncated = "When `runs_truncated` is true, `scan_truncated` is true: live runs past the list bound are not listed, " +
 	"so the section is incomplete and must be read as unknown, never as clear."
 
+// watchClearanceStatusDocsTPairsTruncated is the rendered pair bound's rule
+// (D72 item 2): a cut section is read as unknown, never as clear.
+const watchClearanceStatusDocsTPairsTruncated = "When `pairs_truncated` is true, the rendered pair bound (100 pairs or 256 KiB " +
+	"of listed path bytes) cut the pairs: the section is incomplete and must be read as unknown, never as clear."
+
+// watchClearanceStatusDocsTNilStore is v0.md's nil-store exception (C6, D72
+// item 3): the section is still rendered, every scanned run unknown.
+const watchClearanceStatusDocsTNilStore = "With no artifact, audit or scope amendment repository wired, the store is named in " +
+	"`unavailable` (source `cross_campaign_overlap`, reason `unconfigured`) and every scanned run is `scope_unresolved`; " +
+	"the section is still rendered."
+
 // watchClearanceStatusDocsTFlat collapses every whitespace run to one space,
 // so a wrapped sentence matches its one-line form.
 func watchClearanceStatusDocsTFlat(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -596,7 +607,8 @@ func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
 }
 
 // TestDocs_OverlapVisibilitySentenceConstant pins the constant visibility
-// sentence and the list-bound read-as-unknown sentence, verbatim, on every
+// sentence, the list-bound read-as-unknown sentence and the rendered pair
+// bound's pairs_truncated sentence, verbatim, on every
 // documented copy of the section: the OpenAPI WatchCrossCampaignOverlap
 // description, endpoints.md's "Cross-campaign overlap" paragraph and v0.md's
 // watch status section.
@@ -610,7 +622,7 @@ func TestDocs_OverlapVisibilitySentenceConstant(t *testing.T) {
 		{watchDocsV0mdPath + " \"Cross-campaign overlap\"", v0[strings.Index(v0, "**Cross-campaign overlap**"):]},
 	} {
 		flat := watchClearanceStatusDocsTFlat(c.text)
-		for _, s := range []string{watchClearanceStatusDocsTVisibility, watchClearanceStatusDocsTTruncated} {
+		for _, s := range []string{watchClearanceStatusDocsTVisibility, watchClearanceStatusDocsTTruncated, watchClearanceStatusDocsTPairsTruncated} {
 			if !strings.Contains(flat, s) {
 				t.Errorf("%s does not carry the sentence %q verbatim", c.where, s)
 			}
@@ -677,8 +689,10 @@ func TestOpenAPI_WatchOverlapSchemasMatchWire(t *testing.T) {
 
 // TestV0md_WatchStatusOverlapDocumented pins v0.md's overlap bullet to the
 // code's vocabulary: the section key, every pair class, every evidence the
-// section emits, the enveloped path inventory entry, the unavailable source
-// and the snapshot fingerprint's plan_absent exception.
+// section emits, the enveloped path inventory entry, the unavailable source,
+// the nil-store exception sentence (the section is still rendered, every
+// scanned run scope_unresolved) and the snapshot fingerprint's plan_absent
+// exception.
 func TestV0md_WatchStatusOverlapDocumented(t *testing.T) {
 	text := watchDocsRead(t, watchDocsV0mdPath)
 	start := strings.Index(text, "## Watch status read (`GET /v0/repos/{owner}/{name}/watch-status`)")
@@ -696,6 +710,9 @@ func TestV0md_WatchStatusOverlapDocumented(t *testing.T) {
 		if !strings.Contains(section, "`"+tok+"`") {
 			t.Errorf("docs/api/v0.md \"## Watch status read\" does not name `%s`", tok)
 		}
+	}
+	if !strings.Contains(watchClearanceStatusDocsTFlat(section), watchClearanceStatusDocsTNilStore) {
+		t.Errorf("docs/api/v0.md \"## Watch status read\" does not state the nil-store exception verbatim: %q", watchClearanceStatusDocsTNilStore)
 	}
 	if !strings.Contains(watchClearanceStatusDocsTFlat(section), "`503 watch_status_unconfigured`") {
 		t.Errorf("docs/api/v0.md \"## Watch status read\" does not name `503 watch_status_unconfigured` (a nil campaign or run repository)")

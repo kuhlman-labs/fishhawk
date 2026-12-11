@@ -56,17 +56,18 @@ type watchStatus struct {
 	StrandedAfterSeconds    *int64                               `json:"stranded_after_seconds,omitempty" jsonschema:"the quiet period after which an undispatched, unexcluded stage reads stranded (600)"`
 	StrandedStages          *[]watchStatusStrandedStage          `json:"stranded_stages,omitempty" jsonschema:"active stages of auto_dispatch local runs that nothing is dispatching; omitted (with dispatcher_blocked_stages) when any concurrency, heartbeat, dispatch-hold or live-run stage input is unavailable"`
 	DispatcherBlockedStages *[]watchStatusDispatcherBlockedStage `json:"dispatcher_blocked_stages,omitempty" jsonschema:"stages that would read stranded but for a fresh dispatcher that is paused, failing its tick or at its daily cap (the cause); a watch seat keeps these for its own stages"`
-	CrossCampaignOverlap    *watchStatusCrossCampaignOverlap     `json:"cross_campaign_overlap,omitempty" jsonschema:"visible live runs in different campaigns or lineages whose effective scopes share paths; runs outside the seat's visibility are not assessed by this section; when scan_truncated is true the section is incomplete and must be read as unknown, never as clear"`
+	CrossCampaignOverlap    *watchStatusCrossCampaignOverlap     `json:"cross_campaign_overlap,omitempty" jsonschema:"visible live runs in different campaigns or lineages whose effective scopes share paths; runs outside the seat's visibility are not assessed by this section; when scan_truncated or pairs_truncated is true the section is incomplete and must be read as unknown, never as clear"`
 	Unavailable             []watchStatusUnavailable             `json:"unavailable" jsonschema:"every source the read could not use and why; a section derived from one is omitted, never rendered empty"`
 }
 
 // watchStatusCrossCampaignOverlap mirrors the server's
 // watchClearanceStatusSection (json tags byte-match).
 type watchStatusCrossCampaignOverlap struct {
-	Pairs         []watchStatusOverlapPair    `json:"pairs" jsonschema:"run pairs sharing paths, code first"`
-	Unknown       []watchStatusOverlapUnknown `json:"unknown" jsonschema:"runs the section could not assess; an unknown run is never clear"`
-	ScannedRuns   int                         `json:"scanned_runs" jsonschema:"distinct runs resolved (at most 50, the oldest listed)"`
-	ScanTruncated bool                        `json:"scan_truncated" jsonschema:"a listed run was past the cap, or runs_truncated is true; read the section as unknown, never as clear"`
+	Pairs          []watchStatusOverlapPair    `json:"pairs" jsonschema:"run pairs sharing paths, code first"`
+	Unknown        []watchStatusOverlapUnknown `json:"unknown" jsonschema:"runs the section could not assess; an unknown run is never clear"`
+	ScannedRuns    int                         `json:"scanned_runs" jsonschema:"distinct runs resolved (at most 50, the oldest listed)"`
+	ScanTruncated  bool                        `json:"scan_truncated" jsonschema:"a listed run was past the cap, or runs_truncated is true; read the section as unknown, never as clear"`
+	PairsTruncated bool                        `json:"pairs_truncated" jsonschema:"the sorted pairs were cut at 100 pairs or 256 KiB of listed path bytes; read the section as unknown, never as clear"`
 }
 
 // watchStatusOverlapPair mirrors the server's watchClearanceStatusPair.
@@ -383,14 +384,17 @@ It reports, for one repository:
     dispatching them) and dispatcher_blocked_stages[] (held back by a fresh
     paused, tick-failing or capped dispatcher; cause names which).
   - cross_campaign_overlap: {pairs[], unknown[], scanned_runs,
-    scan_truncated}. Runs outside the seat's visibility are not assessed by this section.
+    scan_truncated, pairs_truncated}. Runs outside the seat's visibility are not assessed by this section.
     A pair is two visible live runs in different campaigns or lineages whose
     effective scopes share paths: class code or docs_only, path_count (the
     total) and paths (the first 20). campaign_a / campaign_b appear only for
     a campaign listed in campaigns[]. At most 50 runs are resolved per read,
     the oldest listed; a listed run past the cap is in unknown[] with
     scan_truncated. When runs_truncated is true, scan_truncated is true and
-    the section must be read as unknown, never as clear. An unknown run
+    the section must be read as unknown, never as clear. The sorted pairs
+    are cut at 100 pairs or 256 KiB of listed path bytes: when
+    pairs_truncated is true the section is incomplete and must be read as
+    unknown, never as clear. An unknown run
     (plan_absent, scope_read_failed, scope_unresolved, lineage_unresolved,
     scan_truncated) is never clear and never in a pair.
 

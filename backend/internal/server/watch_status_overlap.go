@@ -22,6 +22,12 @@ package server
 // neither runs[] nor the scan, so a truncated section reads as unknown, never
 // as clear (coordinator D68 item 1).
 //
+// Rendered bound. Pairs grow quadratically with the scan (50 runs sharing a
+// path are 1,225 pairs), so the sorted pairs are cut at
+// watchClearanceStatusPairCap pairs or watchClearanceStatusPathBytesCap listed
+// path bytes, whichever comes first. A cut sets pairs_truncated: the section
+// is then INCOMPLETE and reads as unknown, never as clear.
+//
 // Visibility. Runs outside the seat's visibility are not assessed by this
 // section: only listLiveRuns' visible rows are scanned, and the reader
 // confines every link-following read (watchClearanceStatusRunReads).
@@ -30,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -42,11 +49,22 @@ import (
 
 // watchClearanceStatusResolveCap bounds the runs resolved per read and
 // watchClearanceStatusPathCap the paths listed per pair (path_count is the
-// total).
+// total). watchClearanceStatusPairCap and watchClearanceStatusPathBytesCap
+// bound the rendered pairs per composition: the pair count, and the summed
+// bytes of every listed path (before containment envelopes them).
 const (
-	watchClearanceStatusResolveCap = 50
-	watchClearanceStatusPathCap    = 20
+	watchClearanceStatusResolveCap   = 50
+	watchClearanceStatusPathCap      = 20
+	watchClearanceStatusPairCap      = 100
+	watchClearanceStatusPathBytesCap = 256 << 10
 )
+
+// watchClearanceStatusPairBound is the rendered bound the section applies. It
+// is a test seam like watchClearanceStatusArtifactBudget: production uses the
+// constants; a test lowers it only under a t.Cleanup restore in a
+// non-parallel test.
+var watchClearanceStatusPairBound = struct{ pairs, pathBytes int }{
+	watchClearanceStatusPairCap, watchClearanceStatusPathBytesCap}
 
 // The pair classes.
 const (
@@ -75,12 +93,14 @@ var watchClearanceStatusObserve func(active bool)
 var errWatchClearanceStatusArtifactBudget = errors.New("watch status: plan artifact byte budget exceeded")
 
 // watchClearanceStatusSection is the cross_campaign_overlap section. Pairs and
-// Unknown are never nil.
+// Unknown are never nil. PairsTruncated reports the rendered bound cut pairs
+// (the section is then incomplete: unknown, never clear).
 type watchClearanceStatusSection struct {
-	Pairs         []watchClearanceStatusPair    `json:"pairs"`
-	Unknown       []watchClearanceStatusUnknown `json:"unknown"`
-	ScannedRuns   int                           `json:"scanned_runs"`
-	ScanTruncated bool                          `json:"scan_truncated"`
+	Pairs          []watchClearanceStatusPair    `json:"pairs"`
+	Unknown        []watchClearanceStatusUnknown `json:"unknown"`
+	ScannedRuns    int                           `json:"scanned_runs"`
+	ScanTruncated  bool                          `json:"scan_truncated"`
+	PairsTruncated bool                          `json:"pairs_truncated"`
 }
 
 // watchClearanceStatusPair is two runs in different campaigns or lineages
@@ -166,7 +186,7 @@ func (c *watchComposer) watchClearanceStatusOverlap(live []*run.Run, runsTruncat
 	}
 	resolved := make([]watchClearanceStatusResolved, 0, len(scan))
 	for _, r := range scan {
-		reads.current = r.ID
+		reads.scan(r.ID)
 		key, ev := rd.watchClearanceCampaignKey(c.ctx, r)
 		if ev != "" {
 			unknown(r.ID, ev)
@@ -185,7 +205,7 @@ func (c *watchComposer) watchClearanceStatusOverlap(live []*run.Run, runsTruncat
 		}
 		resolved = append(resolved, res)
 	}
-	reads.current = uuid.Nil
+	reads.scan(uuid.Nil)
 
 	for i := range resolved {
 		for j := i + 1; j < len(resolved); j++ {
@@ -220,7 +240,28 @@ func (c *watchComposer) watchClearanceStatusOverlap(live []*run.Run, runsTruncat
 		}
 	}
 	watchClearanceStatusSort(sec)
+	watchClearanceStatusBoundPairs(sec)
 	return sec
+}
+
+// watchClearanceStatusBoundPairs applies watchClearanceStatusPairBound to the
+// SORTED pairs (so the cut is deterministic and keeps code pairs first): the
+// first pair that would exceed the pair count or the summed listed-path bytes
+// is dropped with every later pair, and pairs_truncated is set.
+func watchClearanceStatusBoundPairs(sec *watchClearanceStatusSection) {
+	listed := 0
+	for i, p := range sec.Pairs {
+		n := 0
+		for _, path := range p.Paths {
+			n += len(path)
+		}
+		if i >= watchClearanceStatusPairBound.pairs || listed+n > watchClearanceStatusPairBound.pathBytes {
+			sec.Pairs = slices.Clip(sec.Pairs[:i])
+			sec.PairsTruncated = true
+			return
+		}
+		listed += n
+	}
 }
 
 // watchClearanceStatusDistinct dedupes live by run id (C2): listLiveRuns reads
@@ -275,8 +316,10 @@ func watchClearanceStatusSort(sec *watchClearanceStatusSection) {
 // the caller's visibility (accountVisible and this repository) and refused
 // with errClearanceScopeUnresolved otherwise; GetStage reads a stage id from
 // the scanned run's own approval row, its result is refused unless the stage
-// belongs to the scanned run or a confined ancestor, and it yields only a
-// plan/not-plan bit.
+// belongs to the scanned run or a confined ancestor OF THAT RUN (the admitted
+// set is per scanned run: scan empties it, so an ancestor an earlier run's
+// walk reached never admits a later run's approval stage), and it yields only
+// a plan/not-plan bit.
 //
 // MEMO. GetRun and ListStagesForRun are memoized per run id and ListForStage
 // per stage id for the composition, SUCCESS AND FAILURE (a refusal, a store
@@ -318,7 +361,8 @@ type watchClearanceStatusRunReads struct {
 	runs   map[uuid.UUID]watchClearanceStatusRunMemo
 	stages map[uuid.UUID]watchClearanceStatusStagesMemo
 	// ancestors holds every run other than the scanned one that the confined
-	// GetRun returned (the scanned run's confined ancestors).
+	// GetRun returned WHILE THIS RUN WAS SCANNED (its confined ancestors). scan
+	// empties it; a memo hit re-admits.
 	ancestors map[uuid.UUID]bool
 	// stageRun maps a stage listed by a confined ListStagesForRun to its run.
 	stageRun map[uuid.UUID]uuid.UUID
@@ -326,12 +370,20 @@ type watchClearanceStatusRunReads struct {
 	current uuid.UUID
 }
 
+// scan makes id the scanned run and empties the admitted-ancestor set (C7):
+// GetStage admits only the scanned run and the ancestors ITS OWN walk reaches.
+func (r *watchClearanceStatusRunReads) scan(id uuid.UUID) {
+	r.current = id
+	clear(r.ancestors)
+}
+
 func watchClearanceStatusRefused(id uuid.UUID) error {
 	return fmt.Errorf("%w: run %s is outside the caller's visibility", errClearanceScopeUnresolved, id)
 }
 
 // GetRun reads through the composer's cache and refuses a run that is not
-// the caller's (accountVisible) or not in this repository.
+// the caller's (accountVisible) or not in this repository. A success, memo hit
+// included, admits id as an ancestor of the scanned run.
 func (r *watchClearanceStatusRunReads) GetRun(_ context.Context, id uuid.UUID) (*run.Run, error) {
 	m, ok := r.runs[id]
 	if !ok {
@@ -350,12 +402,14 @@ func (r *watchClearanceStatusRunReads) GetRun(_ context.Context, id uuid.UUID) (
 
 // ListStagesForRun lists a confined run's stages through the composer's
 // cache (warm for every live run); a refused run's stages are never read.
+// The memoized GetRun runs first even on a stages memo hit, so the scanned
+// run's walk re-admits id as its ancestor.
 func (r *watchClearanceStatusRunReads) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	_, err := r.GetRun(ctx, id)
 	if m, ok := r.stages[id]; ok {
 		return m.stages, m.err
 	}
 	var st []*run.Stage
-	_, err := r.GetRun(ctx, id)
 	if err == nil {
 		st, err = r.c.listStages(id)
 	}
@@ -371,8 +425,8 @@ func (r *watchClearanceStatusRunReads) ListStagesForRun(ctx context.Context, id 
 }
 
 // GetStage reads the stage and refuses it unless it belongs to the scanned
-// run or a confined ancestor (C7); the caller maps the refusal to
-// scope_unresolved.
+// run or a confined ancestor that run's own walk reached (C7, per scanned
+// run); the caller maps the refusal to scope_unresolved.
 func (r *watchClearanceStatusRunReads) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
 	st, err := r.Repository.GetStage(ctx, id)
 	if err != nil {

@@ -82,7 +82,7 @@ type watchEventsSnapshots struct {
 	StrandedStages          *[]watchStatusStrandedStage          `json:"stranded_stages,omitempty" jsonschema:"snapshot-only: a strand that appears and clears between polls is not observed"`
 	DispatcherBlockedStages *[]watchStatusDispatcherBlockedStage `json:"dispatcher_blocked_stages,omitempty"`
 	PendingAmendments       *[]watchStatusPendingAmendment       `json:"pending_amendments,omitempty"`
-	CrossCampaignOverlap    *watchStatusCrossCampaignOverlap     `json:"cross_campaign_overlap,omitempty" jsonschema:"the watch status read's cross-campaign overlap section; a pair or a non-plan_absent unknown entry moves snapshot_fingerprint"`
+	CrossCampaignOverlap    *watchStatusCrossCampaignOverlap     `json:"cross_campaign_overlap,omitempty" jsonschema:"the watch status read's cross-campaign overlap section; a pair, a non-plan_absent unknown entry, scan_truncated or pairs_truncated moves snapshot_fingerprint"`
 }
 
 // watchEventsRunner mirrors the server's watchRunnerSnapshot.
@@ -241,7 +241,8 @@ dispatcher_blocked_stages, pending_amendments) are current state with
 observed_at, age_seconds and fresh: they are NEVER replayed, so a strand that
 appears and clears between polls is not observed. snapshots.cross_campaign_overlap
 is the watch status read's overlap section; its pairs, its unknown runs
-(except plan_absent) and scan_truncated move snapshot_fingerprint, so
+(except plan_absent), scan_truncated and pairs_truncated move
+snapshot_fingerprint, so
 transient unknown evidence can flip snapshot_changed.
 
 UNTRUSTED TEXT: every free-text value (event fields such as reason,
