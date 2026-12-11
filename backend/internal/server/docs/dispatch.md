@@ -465,8 +465,9 @@ INTERNAL categories only.
   or refused, or before its `retry_at`), SEND only after a winning claim and
   under the claim's ABSOLUTE lease-derived deadline (`noticeSendDeadline`:
   stamp + lease - 30 s margin, applied with `context.WithDeadline`, so a pause
-  before the send shortens it and never moves its end; below 10 s left a
-  `failed` `lease_short` row is written instead), OUTCOME (`sent`; `refused` for `message_invalid`, logged at ERROR
+  before the send shortens it and never moves its end; below 10 s left, checked
+  again immediately before the mailbox call, a `failed` `lease_short` row is
+  written instead and the mailbox is not called), OUTCOME (`sent`; `refused` for `message_invalid`, logged at ERROR
   and never retried; else `failed` with `retry_at`). RETRY SPACING (#5714
   concern 0a59b183, capped by #6184): a failed attempt n admits the next
   claim from its claim time + `noticeRetryBackoff(n)` (30 s, 1 m, 2 m, 4 m,
@@ -486,9 +487,13 @@ INTERNAL categories only.
   (`scheduleNotices`, 100 fresh + 100 retry shares, 200 per tick, 45 s wall
   budget after discovery) delivers it, and a failed pre-read or claim append
   parks the obligation in the sweep's in-memory park cache (kept while its
-  run's evaluation or read fails; cached and parked deadlines never pass the
-  earliest instant the obligation could become due, and a newer row
-  overrides them). Every obligation read also returns the newest `exhausted`
+  run's evaluation or read fails). A deadline derived from the rows (a
+  durable backoff, an outcome-less claim) never passes the earliest instant
+  the obligation could become due. A failure-ladder park (30 s doubling to
+  30 min) is independent of that instant; it is overridden only when a tick
+  reads a newer row of the obligation (discovery or the settle read), and
+  the durable state then decides. A run cached past such a row waits at most
+  the park's due, bounded by the 30-minute cap. Every obligation read also returns the newest `exhausted`
   and `failed` rows outside its 32-row window, so bounded and full reads fold
   the legacy rule the same. RESIDUALS: the lease is
   stamp-relative on the claimant's clock, so a replica whose clock leads by

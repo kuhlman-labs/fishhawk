@@ -35,9 +35,9 @@ package server
 //     the ABSOLUTE noticeSendDeadline(claim stamp): the deadline derives from
 //     the claim's stamp plus the lease, so a lock wait or any later pause
 //     shortens the send, never the lease.
-//     Below noticeMinSendWindow a failed lease_short row (with retry_at) is
-//     written instead of sending. A *crewmessage.ProjectionError counts as
-//     sent.
+//     Below noticeMinSendWindow, checked again immediately before the
+//     mailbox call, a failed lease_short row (with retry_at) is written
+//     instead of sending. A *crewmessage.ProjectionError counts as sent.
 //  4. OUTCOME: phase sent (crew_sequence); phase refused for message_invalid
 //     (logged at ERROR, never retried); phase failed (error_class, retry_at =
 //     stamp + noticeRetryBackoff(attempt)) for every other failure, which stays
@@ -81,7 +81,11 @@ package server
 //     row's retry_at, recorded with deferUntil, approval condition C1) and not
 //     yet due, so neither pins the floor. When every owed pair of every open
 //     act is waiting, the bulk read is SKIPPED. A waiting pair, once due, is a
-//     retry candidate read per obligation (the limit-32 pre-read).
+//     retry candidate read per obligation (the limit-32 pre-read). A parked
+//     pair below the floor whose newer rows the bulk read returns (another
+//     caller claimed or failed it since it was parked) is read with its
+//     bounded read, never folded from the partial bulk slice, and its park
+//     entry is refreshed, so its durable retry_at decides (D74 pass 2 item 2).
 //   - Classification: terminal (sent or refused, remembered in memory); FRESH
 //     when never claimed and past watchActNoticeSweepGrace (younger acts are
 //     the inline delivery's turn); RETRY when claimed or parked and due.
@@ -460,6 +464,12 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, act watchAct, rcpt u
 		switch {
 		case class == "":
 			out.Phase, out.CrewSequence = holdNoticePhaseSent, crewSeq
+		case class == noticeErrorClassLeaseShort:
+			// The window fell below noticeMinSendWindow after the first check
+			// (a pause): the mailbox was not called; recorded as lease_short.
+			retry := stamp.Add(noticeRetryBackoff(attempt))
+			out.Phase, out.ErrorClass, out.RetryAt = holdNoticePhaseFailed, noticeErrorClassLeaseShort, &retry
+			d.LeaseShort = true
 		case noticeErrorTerminal(class):
 			out.Phase, out.ErrorClass = noticePhaseRefused, class
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelError, "watch act notice: the notice is invalid; the obligation is refused and never retried",
@@ -490,6 +500,15 @@ func (s *Server) deliverWatchActNotice(ctx context.Context, act watchAct, rcpt u
 	return d
 }
 
+// watchActNoticeBoundedRead is one pair's bounded per-obligation read (the
+// pre-read's query: the newest noticeObligationReadLimit rows plus the pinned
+// phases) under its own noticeClaimTimeout context.
+func (s *Server) watchActNoticeBoundedRead(ctx context.Context, rcpt uuid.UUID, seq int64) ([]*audit.Entry, error) {
+	rctx, cancel := context.WithTimeout(ctx, noticeClaimTimeout)
+	defer cancel()
+	return s.noticeRows(rctx, watchActNoticeQuery(rcpt, seq))
+}
+
 // watchActRecipientMissing classifies a failed claim append by error
 // IDENTITY: true only when the run store answers run.ErrNotFound for rcpt.
 // A run store error, or no run store, is not proof the run is gone.
@@ -510,6 +529,10 @@ func (s *Server) sendWatchActNotice(ctx context.Context, act watchAct, rcpt uuid
 	}
 	sctx, cancel := s.noticeDeadlineContext(ctx, deadline)
 	defer cancel()
+	// Re-checked IMMEDIATELY before the mailbox call (D74 pass 2 item 3).
+	if !noticeSendWindowOpen(deadline, s.nowFunc()) {
+		return 0, noticeErrorClassLeaseShort, errNoticeSendWindowShort
+	}
 	crewSeq, err := watchCrewSend(s, sctx, crewmessage.SendParams{
 		RawMessage: raw, Actor: crewmessage.Actor{Kind: actorKindForSubject(act.actor), Subject: act.actor},
 	})
@@ -780,20 +803,39 @@ func (s *Server) sweepWatchActNotices(ctx context.Context, st *watchActSweepStat
 	// due retry (claimed, or parked and due). A waiting pair is skipped. A pair
 	// at or above the floor is COVERED: the bulk read returned its whole
 	// history, and a row newer than its park entry drops the entry (refresh,
-	// D74 item iii). Every unparked pair is covered (it pins the floor).
+	// D74 item iii). Every unparked pair is covered (it pins the floor). A
+	// parked pair BELOW the floor is not covered, but the bulk read still
+	// returns its rows above the floor: when one is newer than its park entry
+	// (another caller claimed or failed it since), the pair's FULL state is
+	// read with its bounded per-obligation read (never folded from the partial
+	// bulk slice) and refreshes the entry, so its durable retry_at decides
+	// (D74 pass 2 item 2). That read runs at most once per newer row: the
+	// entry it leaves records the row.
 	var cands []noticeCandidate[watchActPair]
 	for _, act := range open {
 		seq := act.entry.Sequence
-		covered := floor != 0 && seq >= floor
+		actCovered := floor != 0 && seq >= floor
 		for _, rcpt := range act.recipients {
 			k := watchActPairKey{act: seq, recipient: rcpt}
 			if st.terminal[k] {
 				continue
 			}
 			key := watchActNoticeKey(seq, rcpt)
+			covered := actCovered
 			var ps noticeState
 			if covered {
 				ps = watchActNoticeStateOf(byPair[k], seq)
+				st.park.refresh(key, ps.newest)
+			} else if e, parked := st.park.lookup(key); parked && noticeNewestSequence(byPair[k]) > e.seen {
+				rows, err := s.watchActNoticeBoundedRead(ctx, rcpt, seq)
+				if err != nil {
+					st.park.parkFailure(ctx, s.cfg.Logger, key, noticeParkReadFailed, now, err,
+						slog.String("run_id", rcpt.String()), slog.Int64("act_sequence", seq))
+					st.park.see(key, noticeNewestSequence(byPair[k]))
+					tick.Parked++
+					continue
+				}
+				ps, covered = watchActNoticeStateOf(rows, seq), true
 				st.park.refresh(key, ps.newest)
 			}
 			park := st.park

@@ -493,6 +493,60 @@ func TestHoldSweep_NewerRowOverridesLaterPark(t *testing.T) {
 	}
 }
 
+// D74 pass 2 item 1 (hold settle, concern 40027ba6): a pre-read failure parks
+// the obligation for minutes (its fourth consecutive failure: due +4 m); an
+// inline caller then claims and fails it BEFORE the tick's settle, so the
+// settle read returns that failure (retry_at +30 s). The run is cached only
+// until that retry_at, not the park's due, and the first tick at it delivers.
+// Without the control the settle keeps the later park due: the run is cached
+// until +4 m and the tick at +30 s skips it. Counterfactual: holdNoticesOwedParked
+// uses park.lookup (keep the later park due) -> cached until +4 m: RED.
+func TestHoldSweep_SettleReadOverridesLaterPark(t *testing.T) {
+	f := newHoldNoticeFixture(t)
+	r := f.newRun()
+	set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+	// Notice reads per tick: 1 the candidates, 2 the pre-read (fails), 3 the
+	// settle.
+	f.fault(holdFaultOnCall(CategoryRunDispatchHoldNotice, 2), nil)
+	holdSweepStubEvaluate(t, nil)
+	st := newHoldSweepState()
+	key := holdNoticeKey(r.ID, set.Sequence, holdNoticeRecipientOperator)
+	// Three earlier pre-read failures, BY CONSTRUCTION: the entry is due now
+	// and the next failure is the ladder's fourth step (4 m).
+	st.park.entries[key] = noticeParkEntry{due: f.clock(), failures: 3}
+	st.parkOwner[key] = r.ID
+	t0 := f.clock()
+	retry := t0.Add(noticeRetryBackoff(1))
+	inline := false
+	prev := holdSweepAfterDeliver
+	holdSweepAfterDeliver = func(context.Context, uuid.UUID) {
+		if inline {
+			return
+		}
+		inline = true
+		c := f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, t0, runDispatchHoldSystemActor,
+			dispatchHoldNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1})
+		f.aud.seed(t, r.ID, CategoryRunDispatchHoldNotice, t0, runDispatchHoldSystemActor,
+			dispatchHoldNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: set.Sequence, Recipient: holdNoticeRecipientOperator, Attempt: 1,
+				ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend, RetryAt: &retry})
+	}
+	t.Cleanup(func() { holdSweepAfterDeliver = prev })
+	if tick := f.s.sweepWatchHolds(context.Background(), st); tick.Parked != 1 || tick.Claims != 0 {
+		t.Fatalf("tick 1 = %+v, want the pre-read failure parked", tick)
+	}
+	if e, ok := st.park.lookup(key); !ok || e.failures != 4 || !e.due.Equal(t0.Add(noticeRetryBackoff(4))) {
+		t.Fatalf("park entry = %+v %v, want the fourth failure due %v (later than the inline retry_at)", e, ok, t0.Add(noticeRetryBackoff(4)))
+	}
+	if c, ok := st.runs[r.ID]; !ok || !c.until.Equal(retry) {
+		t.Fatalf("run cache = %+v %v, want cached only until the settle read's retry_at %v (not the park due)", c, ok, retry)
+	}
+	f.advance(noticeRetryBackoff(1)) // the first eligible tick: at the durable retry_at
+	tick := f.s.sweepWatchHolds(context.Background(), st)
+	if tick.RunsEvaluated != 1 || tick.Claims != 1 || len(f.sender.all()) != 1 {
+		t.Fatalf("tick at the retry_at = %+v, sends %d; want the run re-evaluated and the notice delivered", tick, len(f.sender.all()))
+	}
+}
+
 // D74 item iv: a run whose evaluation fails for one tick keeps its park
 // entries. The obligation's claim append fails (parked: 1 failure, due +30 s);
 // at +10 s the run's evaluation fails; at +20 s the entry still holds its
@@ -866,9 +920,19 @@ func TestHoldSweep_FreshNotStarvedByFailingClaims(t *testing.T) {
 		t.Error("a run owing a deferred fresh notice was cached")
 	}
 	f.advance(WatchHoldSweepInterval)
+	// Each lookup is keyed by the run's OWN set sequence (the fixture numbers
+	// rows globally) and the entry must exist: a missing key is not "due".
 	due := 0
 	for _, id := range older[:200] {
-		if !st.park.waiting(holdNoticeKey(id, 1, holdNoticeRecipientOperator), f.clock()) {
+		sets := f.aud.rows(id, CategoryRunDispatchHoldSet)
+		if len(sets) != 1 {
+			t.Fatalf("run %s has %d set rows, want 1", id, len(sets))
+		}
+		e, ok := st.park.lookup(holdNoticeKey(id, sets[0].Sequence, holdNoticeRecipientOperator))
+		if !ok {
+			t.Fatalf("run %s (set %d) has no park entry, want it parked at tick 1", id, sets[0].Sequence)
+		}
+		if !f.clock().Before(e.due) {
 			due++
 		}
 	}

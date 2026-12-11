@@ -550,6 +550,79 @@ func TestNoticeSendDeadline_AbsoluteAcrossPause(t *testing.T) {
 	})
 }
 
+// noticeLeaseShortRows counts entries' failed rows of error class lease_short.
+func noticeLeaseShortRows(entries []*audit.Entry) int {
+	n := 0
+	for _, e := range entries {
+		var p noticeRowPayload
+		if json.Unmarshal(e.Payload, &p) == nil && p.Phase == holdNoticePhaseFailed && p.ErrorClass == noticeErrorClassLeaseShort {
+			n++
+		}
+	}
+	return n
+}
+
+// TestNoticeSendWindow_RecheckedAtSend decides D74 pass 2 item 3 (concern
+// f6320c02) on both engines: the claim leaves 90 s of send window (its stamp
+// is now), so the first check passes; noticeAfterSendDeadline then pauses
+// 85 s, leaving 5 s, under noticeMinSendWindow. The window is checked again
+// immediately before the mailbox call: zero mailbox calls, and the outcome is
+// a failed lease_short row with its retry_at. Without the control the mailbox
+// is called with about 5 s left. Counterfactual: drop the second check in
+// sendHoldNotice / sendWatchActNotice -> one mailbox call: RED.
+func TestNoticeSendWindow_RecheckedAtSend(t *testing.T) {
+	const pause = 85 * time.Second
+	t.Run("hold", func(t *testing.T) {
+		f := newHoldNoticeFixture(t)
+		r := f.newRun()
+		set := f.aud.seed(t, r.ID, CategoryRunDispatchHoldSet, f.clock(), "watch/o/r", holdNoticeWatchSet("r", "", 0, nil))
+		stamp := f.clock()
+		if budget, ok := noticeSendBudget(stamp, stamp); !ok || budget != 90*time.Second {
+			t.Fatalf("initial budget %v ok=%v, want 90 s", budget, ok)
+		}
+		prev := noticeAfterSendDeadline
+		noticeAfterSendDeadline = func(context.Context, string) { f.advance(pause) }
+		t.Cleanup(func() { noticeAfterSendDeadline = prev })
+		ds := &deadlineSender{inner: f.sender, clock: f.clock}
+		d := f.s.deliverHoldNotice(context.Background(), ds, r, holdNoticeObligations([]*audit.Entry{set}, nil, nil)[0])
+		if len(ds.ends) != 0 {
+			t.Fatalf("mailbox called %d times with %v of window left, want 0", len(ds.ends), noticeSendDeadline(stamp).Sub(f.clock()))
+		}
+		if !d.Won || !d.LeaseShort || d.Phase != holdNoticePhaseFailed || !d.Due.Equal(stamp.Add(noticeRetryBackoff(1))) {
+			t.Fatalf("delivery %+v, want a won claim recorded lease_short, due stamp + backoff(1)", d)
+		}
+		if n := noticeLeaseShortRows(f.aud.rows(r.ID, CategoryRunDispatchHoldNotice)); n != 1 {
+			t.Fatalf("lease_short rows = %d, want 1", n)
+		}
+	})
+	t.Run("watch", func(t *testing.T) {
+		w := newWatchActFixture(t)
+		r := w.newRun()
+		act := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", r.ID, w.clock(), "r", []uuid.UUID{r.ID})
+		prev := noticeAfterSendDeadline
+		noticeAfterSendDeadline = func(context.Context, string) { w.advance(pause) }
+		t.Cleanup(func() { noticeAfterSendDeadline = prev })
+		calls := 0
+		w.setSend(func(ctx context.Context, p crewmessage.SendParams) (int64, error) {
+			calls++
+			return w.fakeSend(ctx, p)
+		})
+		rep, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+		if err != nil || len(rep.Deliveries) != 1 {
+			t.Fatalf("rep %+v err %v, want one delivery", rep, err)
+		}
+		if calls != 0 {
+			t.Fatalf("mailbox called %d times, want 0", calls)
+		}
+		if d := rep.Deliveries[0]; !d.Won || !d.LeaseShort || d.Phase != holdNoticePhaseFailed {
+			t.Fatalf("delivery %+v, want a won claim recorded lease_short", d)
+		}
+		if n := noticeLeaseShortRows(w.aud.rows(r.ID, CategoryWatchActNotice)); n != 1 {
+			t.Fatalf("lease_short rows = %d, want 1", n)
+		}
+	})
+}
+
 func TestNoticeSendBudgetAndOutcomeDeadline(t *testing.T) {
 	stamp := noticeT0
 	for _, tc := range []struct {

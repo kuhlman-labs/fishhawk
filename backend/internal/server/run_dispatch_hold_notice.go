@@ -29,8 +29,9 @@ package server
 //     run-row lock and refuses a sent, refused or not-yet-due obligation
 //     (noticeClaimAdmits); there is no attempt-count bound.
 //  3. SEND: only after a winning claim, under the ABSOLUTE
-//     noticeSendDeadline(claim stamp); below noticeMinSendWindow a failed
-//     lease_short row (with retry_at) is written instead. A
+//     noticeSendDeadline(claim stamp); below noticeMinSendWindow, checked
+//     again immediately before the mailbox call, a failed lease_short row
+//     (with retry_at) is written instead. A
 //     *crewmessage.ProjectionError counts as sent (the chain entry committed;
 //     re-sending would record it twice).
 //  4. OUTCOME: phase sent (crew_sequence); phase refused for message_invalid
@@ -438,7 +439,11 @@ func holdNoticesOwed(sets, clears, renewals, notices []*audit.Entry, now time.Ti
 // parked obligation not yet due is due at its park entry's due. With a park
 // cache (the sweep's settle) due is a CACHE deadline, so it counts each
 // obligation from its wakeAt, never its lease: an outcome-less claim's failed
-// outcome may land after this read (D74 item iii).
+// outcome may land after this read (D74 item iii). A park entry counts only
+// while it is current (noticeParkCache.current): when this read returned a
+// row newer than the entry was recorded at (another caller claimed or failed
+// it since), the read's wakeAt decides, so an earlier durable retry_at is
+// never hidden behind a later park due (D74 pass 2 item 1).
 func holdNoticesOwedParked(runID uuid.UUID, sets, clears, renewals, notices []*audit.Entry, now time.Time, park *noticeParkCache) (owed bool, due time.Time) {
 	for _, ob := range holdNoticeObligations(sets, clears, renewals) {
 		st := holdNoticeStateOf(notices, ob.ActSequence, ob.Recipient)
@@ -454,7 +459,7 @@ func holdNoticesOwedParked(runID uuid.UUID, sets, clears, renewals, notices []*a
 			at = next
 		}
 		if park != nil {
-			if e, ok := park.lookup(holdNoticeKey(runID, ob.ActSequence, ob.Recipient)); ok && e.due.After(at) {
+			if e, ok := park.current(holdNoticeKey(runID, ob.ActSequence, ob.Recipient), st.newest); ok && e.due.After(at) {
 				at = e.due
 			}
 		}
@@ -679,6 +684,12 @@ func (s *Server) deliverHoldNotice(ctx context.Context, sender holdNoticeSender,
 		switch {
 		case class == "":
 			out.Phase, out.CrewSequence = holdNoticePhaseSent, crewSeq
+		case class == noticeErrorClassLeaseShort:
+			// The window fell below noticeMinSendWindow after the first check
+			// (a pause): the mailbox was not called; recorded as lease_short.
+			retry := stamp.Add(noticeRetryBackoff(attempt))
+			out.Phase, out.ErrorClass, out.RetryAt = holdNoticePhaseFailed, noticeErrorClassLeaseShort, &retry
+			d.LeaseShort = true
 		case noticeErrorTerminal(class):
 			out.Phase, out.ErrorClass = noticePhaseRefused, class
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelError, "dispatch hold notice: the notice is invalid; the obligation is refused and never retried",
@@ -742,6 +753,10 @@ func (s *Server) sendHoldNotice(ctx context.Context, sender holdNoticeSender, he
 	}
 	sctx, cancel := s.noticeDeadlineContext(ctx, deadline)
 	defer cancel()
+	// Re-checked IMMEDIATELY before the mailbox call (D74 pass 2 item 3).
+	if !noticeSendWindowOpen(deadline, s.nowFunc()) {
+		return 0, noticeErrorClassLeaseShort, errNoticeSendWindowShort
+	}
 	row, err := sender.Send(sctx, crewmessage.SendParams{RawMessage: raw, Actor: holdNoticeMailboxActor(ob.ActorSubject), AccountID: account})
 	var pe *crewmessage.ProjectionError
 	switch {

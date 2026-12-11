@@ -44,8 +44,10 @@ package server
 // deadline - now. A sender whose
 // budget is below noticeMinSendWindow (10 s: a send shorter than that is
 // more likely to time out after the mailbox committed than to deliver)
-// writes a failed lease_short row and does not send. A lock wait therefore
-// shortens the send, never the lease.
+// writes a failed lease_short row and does not send. The window is checked
+// again immediately before the mailbox call (noticeSendWindowOpen), so a
+// pause after the first check cannot start a send shorter than the minimum.
+// A lock wait therefore shortens the send, never the lease.
 //
 // ATTEMPT UNDER THE LOCK. noticeClaim derives the attempt from the LOCKED
 // read through audit.GuardedStampAppender: the persisted attempt is the
@@ -102,16 +104,34 @@ package server
 // way, without logging, so an obligation inside its backoff does not pin a
 // bulk-read floor (#6184 approval condition C1).
 //
-// CACHE DEADLINES (D74 item iii). A cached or parked deadline never runs past
-// the obligation's wakeAt: an outcome-less claim is cached only until stamp +
-// backoff(attempt), the earliest it could become due if its failed outcome
-// lands after the read, never until stamp + lease. An outcome-less claim
-// whose wakeAt has passed while its lease still runs is not cached at all: it
-// is folded again next tick (at most the lease, 2 minutes). Each entry records
-// the newest row it was derived from (see); a later fold that returns a newer
-// row drops it (refresh), so a returned row with an earlier retry_at
-// overrides a later cached or parked deadline. A run or pair the tick does
-// not read returns no rows; its cached deadline is already at most wakeAt.
+// CACHE DEADLINES (D74 item iii, pass 2 item 5). There are two kinds.
+//
+//   - A DURABLE deadline is derived from the obligation's rows: a watch
+//     deferUntil entry, and the wakeAt term of a hold run's settle cache. It
+//     never runs past the obligation's wakeAt: an outcome-less claim counts
+//     only until stamp + backoff(attempt), the earliest it could become due
+//     if its failed outcome lands after the read, never until stamp + lease.
+//     An outcome-less claim whose wakeAt has passed while its lease still
+//     runs is not cached at all: it is folded again next tick (at most the
+//     lease, 2 minutes).
+//   - A FAILURE-LADDER park (parkFailure, parkUntil: a failed pre-read or
+//     claim append, lease_short, a missing recipient) is due at now +
+//     noticeRetryBackoff(failures), up to the 30-minute cap, INDEPENDENT of
+//     wakeAt; the hold settle caches the run until the later of the park due
+//     and wakeAt.
+//
+// Each entry records the newest row it was derived from (see). A
+// failure-ladder park is overridden only when a tick READS a newer row of the
+// obligation (another caller claimed, failed or sent it since); the durable
+// state then decides. The hold discovery and the watch covered pairs drop the
+// entry (refresh); the hold settle skips it (current); a watch pair parked
+// below the bulk-read floor whose newer rows the bulk read returns is read
+// with its bounded read and refreshed. A run the hold sweep skips as cached
+// reads no rows. The same holds for a parked watch pair whose newer rows the
+// tick does not read: the bulk read is skipped, or the rows lie below the
+// floor. In those cases an earlier durable retry_at waits for the park's
+// due. That delay is bounded by the 30-minute cap. A hold walk that reads the
+// run (retryHoldNoticesIfOwed) still retries at the durable due.
 //
 // DETACHED DRAIN BOUND (approval condition C4). An outcome append runs on its
 // own context (noticeOutcomeContext), detached from the caller's cancel and
@@ -236,6 +256,17 @@ type noticeRowPayload struct {
 	DedupeKey     string     `json:"dedupe_key"`
 }
 
+// noticeNewestSequence is the highest sequence among entries (zero: none).
+func noticeNewestSequence(entries []*audit.Entry) int64 {
+	var n int64
+	for _, e := range entries {
+		if e != nil && e.Sequence > n {
+			n = e.Sequence
+		}
+	}
+	return n
+}
+
 // noticeRowsOf normalizes the rows of category for (actSequence, recipient),
 // ascending by sequence. recipient "" matches a payload with no recipient (a
 // watch act notice, whose recipient is the row's own run).
@@ -276,8 +307,9 @@ type noticeState struct {
 	retryAt time.Time
 	// wakeAt is the earliest instant the obligation COULD become claimable:
 	// retryAt with each outcome-less claim counted from stamp +
-	// backoff(attempt), because its failed outcome may still land. A cache or
-	// park deadline never runs past it (#6184 D74 item iii).
+	// backoff(attempt), because its failed outcome may still land. A DURABLE
+	// cache deadline never runs past it (#6184 D74 item iii); a failure-ladder
+	// park may, until a newer row is read (see CACHE DEADLINES).
 	wakeAt time.Time
 	// newest is the highest row sequence folded: a cache entry recorded at a
 	// lower one is stale once a fold returns a newer row.
@@ -379,6 +411,21 @@ func noticeSendBudget(stamp, now time.Time) (time.Duration, bool) {
 	d := noticeSendDeadline(stamp).Sub(now)
 	return d, d >= noticeMinSendWindow
 }
+
+// noticeSendWindowOpen reports whether a send may start at now against its
+// absolute deadline: deadline - now >= noticeMinSendWindow. Both engines
+// check it again IMMEDIATELY before the mailbox call (after the message is
+// built and the send context exists), so a pause after noticeSendBudget's
+// check cannot start a send with less than the minimum window; below it the
+// mailbox is not called and lease_short is recorded (#6184 D74 pass 2 item
+// 3).
+func noticeSendWindowOpen(deadline, now time.Time) bool {
+	return deadline.Sub(now) >= noticeMinSendWindow
+}
+
+// errNoticeSendWindowShort: the send window fell below noticeMinSendWindow
+// between the budget check and the mailbox call. Nothing was sent.
+var errNoticeSendWindowShort = errors.New("notice obligation: send window below the minimum at send time; the mailbox was not called")
 
 // noticeSendDeadline is the send's ABSOLUTE deadline, stamp + lease -
 // noticeSendMargin. The send context is bounded by this instant
@@ -661,6 +708,18 @@ func (c *noticeParkCache) refresh(key string, newest int64) bool {
 func (c *noticeParkCache) lookup(key string) (noticeParkEntry, bool) {
 	e, ok := c.entries[key]
 	return e, ok
+}
+
+// current returns key's entry only while it is CURRENT for a read whose
+// newest row of the obligation is newest: an entry recorded before a newer
+// row landed is stale and is not returned, so the read's durable state
+// decides (the refresh rule, without mutating the cache; #6184 D74 item iii).
+func (c *noticeParkCache) current(key string, newest int64) (noticeParkEntry, bool) {
+	e, ok := c.entries[key]
+	if !ok || newest > e.seen {
+		return noticeParkEntry{}, false
+	}
+	return e, true
 }
 
 // waiting reports whether key is parked (or deferred) and not yet due: such

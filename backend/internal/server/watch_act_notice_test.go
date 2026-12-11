@@ -1796,6 +1796,115 @@ func TestWatchActNoticeSweep_NewerRowOverridesLaterPark(t *testing.T) {
 	}
 }
 
+// D74 pass 2 item 2 (watch, concern 5d50ac31): an OLDER act A's pair is
+// parked until +30 m having seen no rows; a NEWER act B's unparked pair
+// (inside its grace) pins the bulk-read floor at B; AFTER B, an inline caller
+// claims A's pair and fails it (retry_at +30 s), so the bulk read above B
+// returns A's new rows although A is below the floor. Tick 1 (+10 s) reads
+// A's full state with its bounded read (limit 32, never the bulk slice),
+// drops the stale park and defers A only until its durable retry_at; tick 2
+// (+31 s, the first after that retry_at, B still in its grace and still the
+// floor) attempts and sends A. Without the control A keeps the +30 m park.
+// Counterfactual: classify A without the refresh (no bounded read for a
+// below-floor parked pair) -> A's entry stays due +30 m: RED.
+func TestWatchActNoticeSweep_BelowFloorParkedActRefreshedFromBoundedRead(t *testing.T) {
+	w := newWatchActFixture(t)
+	stamped := useNoticeStampAudit(w.holdNoticeFixture)
+	pA, pB := w.newRun(), w.newRun()
+	a1 := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", pA.ID, w.clock().Add(-time.Hour), "r", []uuid.UUID{pA.ID})
+	st := newWatchActSweepState()
+	keyA := watchActNoticeKey(a1.Sequence, pA.ID)
+	st.park.parkUntil(context.Background(), nil, keyA, noticeParkClaimAppendFailed, w.clock().Add(30*time.Minute), nil)
+	st.park.see(keyA, 0)
+	a2 := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", pB.ID, w.clock(), "r", []uuid.UUID{pB.ID})
+	t0 := w.clock()
+	retry := t0.Add(noticeRetryBackoff(1))
+	c := w.seedNotice(t, pA.ID, t0, watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: a1.Sequence, Attempt: 1})
+	w.seedNotice(t, pA.ID, t0, watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: a1.Sequence, Attempt: 1,
+		ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend, RetryAt: &retry})
+	afters := w.bulkAfters()
+	w.advance(10 * time.Second)
+	tick := w.sweepOnce(st)
+	if len(*afters) != 1 || (*afters)[0] != a2.Sequence-1 {
+		t.Fatalf("tick 1 bulk read Afters = %v, want B's floor [%d]", *afters, a2.Sequence-1)
+	}
+	if tick.Attempts != 0 {
+		t.Fatalf("tick 1 = %+v, want no attempt inside A's backoff (and B inside its grace)", tick)
+	}
+	if e, ok := st.park.lookup(keyA); !ok || !e.due.Equal(retry) {
+		t.Fatalf("A's entry = %+v %v, want it refreshed to its durable retry_at %v", e, ok, retry)
+	}
+	boundedRead := false
+	for _, q := range stamped.obligationReads() {
+		if q.RunID == pA.ID && q.ActSequence == a1.Sequence && q.Limit == noticeObligationReadLimit {
+			boundedRead = true
+		}
+	}
+	if !boundedRead {
+		t.Fatal("A's state was not read with its bounded per-obligation read")
+	}
+	w.advance(21 * time.Second) // t0 + 31 s: the first tick after A's retry_at
+	tick = w.sweepOnce(st)
+	if len(*afters) != 2 || (*afters)[1] != a2.Sequence-1 {
+		t.Fatalf("tick 2 bulk read Afters = %v, want B still the floor", *afters)
+	}
+	if ph := w.phases(pA.ID, a1.Sequence); ph[holdNoticePhaseSent] != 1 || tick.Claims != 1 {
+		t.Fatalf("tick 2 = %+v, A phases %v; want A attempted and sent on the first tick after its retry_at", tick, ph)
+	}
+}
+
+// watchFailReadAudit fails (and counts) every watch_act_notice read of one
+// run's chain: the fallback per-obligation read path.
+type watchFailReadAudit struct {
+	*holdNoticeAudit
+	fail  uuid.UUID
+	reads *int
+}
+
+func (a watchFailReadAudit) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*audit.Entry, error) {
+	if category == CategoryWatchActNotice && runID == a.fail {
+		*a.reads++
+		return nil, errHoldFault
+	}
+	return a.holdNoticeAudit.ListForRunByCategory(ctx, runID, category)
+}
+
+// D74 pass 2 item 2, the bounded read's failure: a below-floor parked pair
+// with a newer bulk row whose bounded read FAILS is parked on the failure
+// ladder (read_failed) and records the newer row, so the next tick, with no
+// newer row, does not read it again. Counterfactual: drop the see after the
+// failed read -> tick 2 reads it again (2 reads): RED.
+func TestWatchActNoticeSweep_BelowFloorBoundedReadFailureParks(t *testing.T) {
+	w := newWatchActFixture(t)
+	reads := 0
+	pA, pB := w.newRun(), w.newRun()
+	w.s.cfg.AuditRepo = watchFailReadAudit{holdNoticeAudit: w.aud, fail: pA.ID, reads: &reads}
+	a1 := w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", pA.ID, w.clock().Add(-time.Hour), "r", []uuid.UUID{pA.ID})
+	st := newWatchActSweepState()
+	keyA := watchActNoticeKey(a1.Sequence, pA.ID)
+	st.park.parkUntil(context.Background(), nil, keyA, noticeParkClaimAppendFailed, w.clock().Add(30*time.Minute), nil)
+	st.park.see(keyA, 0)
+	w.seedAct(t, CategoryMergeQueuePromoted, "watch/o/r", pB.ID, w.clock(), "r", []uuid.UUID{pB.ID})
+	c := w.seedNotice(t, pA.ID, w.clock(), watchActNoticePayload{Phase: holdNoticePhaseClaimed, ActSequence: a1.Sequence, Attempt: 1})
+	failed := w.seedNotice(t, pA.ID, w.clock(), watchActNoticePayload{Phase: holdNoticePhaseFailed, ActSequence: a1.Sequence, Attempt: 1,
+		ClaimSequence: c.Sequence, ErrorClass: holdNoticeErrorClassSend})
+	w.advance(10 * time.Second)
+	if tick := w.sweepOnce(st); tick.Parked != 1 || reads != 1 {
+		t.Fatalf("tick 1 = %+v, reads %d; want A's failed bounded read parked", tick, reads)
+	}
+	if e, _ := st.park.lookup(keyA); e.failures != 2 || e.seen != failed.Sequence || !e.due.Equal(w.clock().Add(noticeRetryBackoff(2))) {
+		t.Fatalf("A's entry = %+v, want the ladder's second step recording row %d", e, failed.Sequence)
+	}
+	if !strings.Contains(w.log.String(), "reason=read_failed") {
+		t.Errorf("want a read_failed park line:\n%s", w.log.String())
+	}
+	w.advance(10 * time.Second)
+	w.sweepOnce(st)
+	if reads != 1 {
+		t.Fatalf("tick 2 read A %d times in all, want 1: no newer row, so no second bounded read", reads)
+	}
+}
+
 // watchSlowReadAudit fails the notice read of the runs in fail after
 // advancing the fixture clock by noticeClaimTimeout: a pre-read that times
 // out, on the clock the tick's wall budget reads (no real sleep).

@@ -62,7 +62,10 @@ package server
 // claimed (including one the tick's budget deferred), or one past its retryAt
 // and not parked (holdNoticesOwedParked). An owed notice inside its backoff,
 // lease or park makes that end a deadline: the run is cached only until then
-// (#5714 concern 0a59b183). The owed checks read the chain AFTER delivery, so
+// (#5714 concern 0a59b183). A park entry counts only while no newer row of
+// its obligation has been read: when the settle read returns one, its wakeAt
+// decides, so an earlier durable retry_at is not hidden behind a later park
+// due (D74 pass 2 item 1). The owed checks read the chain AFTER delivery, so
 // an act committed between delivery's read and the sweep's own read keeps the
 // run unsettled (#5714 da0b0c67). Projected crossings assume every open
 // episode keeps running, so a clear or an expiry only makes the real crossing

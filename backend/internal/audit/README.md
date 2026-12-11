@@ -666,7 +666,9 @@ open act with an owed pair that is not waiting in its in-memory park cache
 or inside a durable `retry_at` backoff). A waiting pair is read per
 obligation once due (the bounded obligation read below), so neither a
 recipient with no run row nor a long backoff pins the floor, and when every
-owed pair is waiting the bulk read is skipped. Every claim-append failure (a
+owed pair is waiting the bulk read is skipped. A parked pair below the floor
+whose newer rows the bulk read returns is read per obligation at once, never
+folded from the partial bulk slice. Every claim-append failure (a
 write outage, a timeout, a read-only failover) stays owed and is retried on
 the park ladder once the writes recover (`server/notice_obligation.go`).
 
