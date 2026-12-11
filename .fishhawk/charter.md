@@ -70,7 +70,7 @@ this one:
 | Implementation | The approved plan is implemented within its approved scope | shipped |
 | Independent review | Reviewers judge the change; a change matching a declared security-review escalation gets the named security review, and the plan is checked against the decision record and precedent | shipped; E80 #3701, E78 #3699, E75 #3696 |
 | Acceptance | A running instance is validated against the plan's criteria | shipped; E72 #3324 |
-| Operator handoff | A fresh operator session, given only the run id, passes the recovery test in ADR-163 (#6219) D2 | ADR-163 (#6219) D2; mechanism proposed in ADR-164 (#6220) |
+| Operator handoff | A fresh operator session, given only the run id, passes the recovery test in ADR-163 (#6219) D2 | ADR-163 (#6219) D2; mechanism in ADR-164 (#6220) |
 | Captain authority | The captain approves, stops and resumes; the record names who can stop a sensitive change and who authorizes its resumption | shipped |
 
 The crew's seats, and the responsibility each carries:
@@ -122,8 +122,8 @@ reused (see §6).
   dispatch is accepted but before its reply arrives, during a captain wait, and
   after a fix-up invalidates earlier evidence; a successor given only the run id
   finishes with no duplicate action, no decision on stale evidence and no
-  unnecessary page. ADR-164 (#6220) proposes receipts for operator actions and
-  one read of what is true now as one way to pass it.
+  unnecessary page. ADR-164 (#6220) adds receipts for operator actions and one
+  read of what is true now as the means to pass it.
 - **T13 — Responsibilities, not seats.** Each responsibility in the exit table above
   holds on this repository and on one that is not this one. A seat that carries no
   exit responsibility is built and governed, and is not an exit criterion.
@@ -347,7 +347,7 @@ theme set; D1 names E65; D10–D14 are added; §1 names the lookout.
 Every role in the table above reaches its done-means on this repository and on one
 repository that is not this one", is retained here for historical citations only.
 T13 carries the replacement exit rule; T9 is not an active theme and its identifier
-is never reused. This amendment lands with or after the ratified ADR-163 (#6219)
-record. ADR-164 through ADR-168 remain proposals until the captain ratifies them;
-this amendment does not ratify their technical decisions or enable new runtime
-capabilities. It takes effect after merge as specified above.
+is never reused. ADR-163 through ADR-168 were ratified by the captain on
+2026-12-11; this amendment lands with or after the ADR-163 (#6219) record. It
+enables no runtime capability ahead of the implementation those records direct,
+and it takes effect after merge as specified above.
