@@ -252,10 +252,11 @@ func TestWatchStatus_OverlapResolveCapFifty(t *testing.T) {
 // cut at the rendered bound (lowered through the t.Cleanup-restored seam), the
 // kept pairs are the sorted list's prefix, pairs_truncated is set and the
 // snapshot fingerprint moves with it. A bound exactly at the total keeps every
-// pair untruncated. Four unrelated runs share backend/x.go (six code pairs,
-// 12 listed path bytes each).
+// pair untruncated. Four unrelated runs share backend/x.go and its coupled
+// backend/x_test.go (#6192 sibling fold): six code pairs, 12+17 listed path
+// bytes each.
 func TestWatchStatus_OverlapRenderedPairBound(t *testing.T) {
-	const pathBytes = len("backend/x.go")
+	const pathBytes = len("backend/x.go") + len("backend/x_test.go")
 	for _, tc := range []struct {
 		name          string
 		pairs, bytes  int

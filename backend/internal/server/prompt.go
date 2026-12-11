@@ -8371,8 +8371,11 @@ func (s *Server) resolveApprovalBindingAssertions(ctx context.Context, runRow *r
 // lookup that cannot be verified folds the approval entry. The clearance must
 // never read "no scope" or "path removed" from a failed read, because either
 // can turn an overlap into a clearance. The clearance* loaders below mirror the
-// legacy scans exactly but return an error on every degraded branch;
-// clearanceResolveScope (scope_overlap.go) maps the error to evidence. The
+// legacy scans but return an error on every degraded branch;
+// clearanceResolveScope (scope_overlap.go) maps the error to evidence. The plan
+// walk takes the run ROW and admits each parent through clearanceInheritedRun
+// (same tenant and repository), and the four approval scope channels come from
+// ONE strict approval_submitted read, clearanceLoadApprovalScope (#6192). The
 // legacy loaders are unchanged, so the prompt path is byte-identical.
 var (
 	// errClearanceScopeUnresolved: a repository the read needs is not wired
@@ -8394,33 +8397,36 @@ var (
 )
 
 // clearanceLoadApprovedPlanForRun is loadApprovedPlanForRun's strict twin: the
-// same ParentRunID walk bounded by retryPlanChainDepth, but a nil ArtifactRepo
-// or RunRepo and a depth cap are errClearanceScopeUnresolved, a malformed plan
-// is errClearancePlanMalformed (never a walk to the parent), and a GetRun
-// error is returned. (nil, nil) means no plan anywhere on the walk.
-func (s *Server) clearanceLoadApprovedPlanForRun(ctx context.Context, runID uuid.UUID) (*plan.Plan, error) {
+// same ParentRunID walk bounded by retryPlanChainDepth, starting at the run
+// ROW, but every hop to a parent first passes clearanceInheritedRun against
+// the ORIGIN run (same tenant under overlapSameTenant, same repository), so a
+// foreign parent's stages and plan are never read (#6192). A nil ArtifactRepo
+// or RunRepo, a refused parent and a depth cap are errClearanceScopeUnresolved,
+// a malformed plan is errClearancePlanMalformed (never a walk to the parent),
+// and a GetRun error is returned. (nil, nil) means no plan anywhere on the walk.
+func (s *Server) clearanceLoadApprovedPlanForRun(ctx context.Context, runRow *run.Run) (*plan.Plan, error) {
 	if s.cfg.ArtifactRepo == nil || s.cfg.RunRepo == nil {
 		return nil, errClearanceScopeUnresolved
 	}
-	current := runID
+	current := runRow
 	for depth := 0; depth < retryPlanChainDepth; depth++ {
-		p, found, err := s.clearanceTryLoadPlanForRun(ctx, current)
+		p, found, err := s.clearanceTryLoadPlanForRun(ctx, current.ID)
 		if err != nil {
 			return nil, err
 		}
 		if found {
 			return p, nil
 		}
-		runRow, err := s.cfg.RunRepo.GetRun(ctx, current)
-		if err != nil {
-			return nil, fmt.Errorf("get run for parent walk: %w", err)
-		}
-		if runRow.ParentRunID == nil {
+		if current.ParentRunID == nil {
 			return nil, nil
 		}
-		current = *runRow.ParentRunID
+		parent, err := s.clearanceInheritedRun(ctx, runRow, *current.ParentRunID)
+		if err != nil {
+			return nil, fmt.Errorf("parent walk: %w", err)
+		}
+		current = parent
 	}
-	return nil, fmt.Errorf("%w: parent walk from run %s hit depth cap %d", errClearanceScopeUnresolved, runID, retryPlanChainDepth)
+	return nil, fmt.Errorf("%w: parent walk from run %s hit depth cap %d", errClearanceScopeUnresolved, runRow.ID, retryPlanChainDepth)
 }
 
 // clearanceTryLoadPlanForRun is tryLoadPlanForRun's strict twin: it picks the
@@ -8495,56 +8501,77 @@ func (s *Server) clearanceApprovalEntryStageIsPlan(ctx context.Context, entry *a
 	return stage.Type == run.StageTypePlan, nil
 }
 
-// clearanceLoadApprovalAddScopeFiles is loadApprovalAddScopeFiles' strict
-// twin; see clearanceLoadApprovalScopeField.
-func (s *Server) clearanceLoadApprovalAddScopeFiles(ctx context.Context, runID uuid.UUID) ([]string, error) {
-	return s.clearanceLoadApprovalScopeField(ctx, runID, false)
+// clearanceApprovalScope is the four scope channels one approval_submitted
+// read yields: the flat add_scope_files and remove_scope_files, and the
+// per-slice add_scope_files_to_slice and move_scope_files_to_slice maps.
+type clearanceApprovalScope struct {
+	add, remove         []string
+	sliceAdd, sliceMove map[string][]string
 }
 
-// clearanceLoadApprovalRemoveScopeFiles is loadApprovalRemoveScopeFiles'
-// strict twin; see clearanceLoadApprovalScopeField.
-func (s *Server) clearanceLoadApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UUID) ([]string, error) {
-	return s.clearanceLoadApprovalScopeField(ctx, runID, true)
-}
-
-// clearanceLoadApprovalScopeField runs the legacy newest-first scan for the
-// first approve entry with a non-empty add_scope_files (remove false) or
-// remove_scope_files (remove true) recorded on a plan stage. A nil AuditRepo
-// is errClearanceScopeUnresolved, a list error is returned wrapped, an
-// undecodable payload is errClearanceApprovalUndecodable and an unverifiable
-// stage is errClearanceStageUnverifiable; none of them is "no paths".
-func (s *Server) clearanceLoadApprovalScopeField(ctx context.Context, runID uuid.UUID, remove bool) ([]string, error) {
+// clearanceLoadApprovalScope is the strict twin of loadApprovalAddScopeFiles,
+// loadApprovalRemoveScopeFiles, loadApprovalSliceAddScopeFiles and
+// loadApprovalSliceMoveScopeFiles in ONE read (#6192): one
+// ListForRunByCategory(approval_submitted), scanned newest-first. Each channel
+// takes the first decision=approve entry carrying it non-empty whose stage
+// clearanceApprovalEntryStageIsPlan confirms (the legacy per-channel rule).
+// The stage is verified once per entry, and only when the entry carries a
+// still-unresolved channel; the scan stops once all four resolve. A nil
+// AuditRepo is errClearanceScopeUnresolved, a list error is returned wrapped,
+// an undecodable payload met before every channel resolves is
+// errClearanceApprovalUndecodable (so an older undecodable row past one
+// channel's first match still fails the read) and an unverifiable stage is
+// errClearanceStageUnverifiable; none of them is "no paths".
+func (s *Server) clearanceLoadApprovalScope(ctx context.Context, runID uuid.UUID) (clearanceApprovalScope, error) {
+	var out clearanceApprovalScope
 	if s.cfg.AuditRepo == nil {
-		return nil, fmt.Errorf("%w: no audit repository", errClearanceScopeUnresolved)
+		return out, fmt.Errorf("%w: no audit repository", errClearanceScopeUnresolved)
 	}
 	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
 	if err != nil {
-		return nil, fmt.Errorf("list approval_submitted for run %s: %w", runID, err)
+		return out, fmt.Errorf("list approval_submitted for run %s: %w", runID, err)
 	}
-	for i := len(entries) - 1; i >= 0; i-- {
+	var addDone, removeDone, sliceAddDone, sliceMoveDone bool
+	for i := len(entries) - 1; i >= 0 && (!addDone || !removeDone || !sliceAddDone || !sliceMoveDone); i-- {
 		var payload struct {
-			Decision         string   `json:"decision"`
-			AddScopeFiles    []string `json:"add_scope_files"`
-			RemoveScopeFiles []string `json:"remove_scope_files"`
+			Decision              string              `json:"decision"`
+			AddScopeFiles         []string            `json:"add_scope_files"`
+			RemoveScopeFiles      []string            `json:"remove_scope_files"`
+			AddScopeFilesToSlice  map[string][]string `json:"add_scope_files_to_slice"`
+			MoveScopeFilesToSlice map[string][]string `json:"move_scope_files_to_slice"`
 		}
 		if err := json.Unmarshal(entries[i].Payload, &payload); err != nil {
-			return nil, fmt.Errorf("%w: entry %s: %v", errClearanceApprovalUndecodable, entries[i].ID, err)
+			return clearanceApprovalScope{}, fmt.Errorf("%w: entry %s: %v", errClearanceApprovalUndecodable, entries[i].ID, err)
 		}
-		paths := payload.AddScopeFiles
-		if remove {
-			paths = payload.RemoveScopeFiles
+		if payload.Decision != "approve" {
+			continue
 		}
-		if payload.Decision != "approve" || len(paths) == 0 {
+		takeAdd := !addDone && len(payload.AddScopeFiles) > 0
+		takeRemove := !removeDone && len(payload.RemoveScopeFiles) > 0
+		takeSliceAdd := !sliceAddDone && len(payload.AddScopeFilesToSlice) > 0
+		takeSliceMove := !sliceMoveDone && len(payload.MoveScopeFilesToSlice) > 0
+		if !takeAdd && !takeRemove && !takeSliceAdd && !takeSliceMove {
 			continue
 		}
 		isPlan, err := s.clearanceApprovalEntryStageIsPlan(ctx, entries[i])
 		if err != nil {
-			return nil, err
+			return clearanceApprovalScope{}, err
 		}
 		if !isPlan {
 			continue
 		}
-		return paths, nil
+		if takeAdd {
+			out.add, addDone = payload.AddScopeFiles, true
+		}
+		if takeRemove {
+			out.remove, removeDone = payload.RemoveScopeFiles, true
+		}
+		if takeSliceAdd {
+			out.sliceAdd, sliceAddDone = payload.AddScopeFilesToSlice, true
+		}
+		if takeSliceMove {
+			out.sliceMove, sliceMoveDone = payload.MoveScopeFilesToSlice, true
+		}
 	}
-	return nil, nil
+	return out, nil
 }

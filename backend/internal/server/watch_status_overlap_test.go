@@ -147,8 +147,8 @@ func TestWatchStatus_OverlapCodePairListed(t *testing.T) {
 		t.Fatalf("pairs = %+v, want %+v", got, want)
 	}
 	p := sec.Pairs[0]
-	if p.PathCount != 1 || !slices.Equal(p.Paths, []string{watchEnvelope("backend/x.go")}) {
-		t.Errorf("path_count %d paths %q, want 1 [enveloped backend/x.go]", p.PathCount, p.Paths)
+	if p.PathCount != 2 || !slices.Equal(p.Paths, []string{watchEnvelope("backend/x.go"), watchEnvelope("backend/x_test.go")}) {
+		t.Errorf("path_count %d paths %q, want 2 [enveloped backend/x.go, its coupled backend/x_test.go (#6192)]", p.PathCount, p.Paths)
 	}
 	campOf := map[uuid.UUID]uuid.UUID{a.ID: ca, b.ID: cb}
 	if p.CampaignA == nil || *p.CampaignA != campOf[p.RunA] || p.CampaignB == nil || *p.CampaignB != campOf[p.RunB] {
@@ -193,8 +193,8 @@ func TestWatchStatus_OverlapDocsOnlyPair(t *testing.T) {
 	if p := sec.Pairs[1]; p.PathCount != 2 || !slices.Equal(p.Paths, []string{watchEnvelope("README.md"), watchEnvelope("docs/a.md")}) {
 		t.Errorf("docs_only pair path_count %d paths %q, want 2 [README.md docs/a.md]", p.PathCount, p.Paths)
 	}
-	if p := sec.Pairs[0]; p.PathCount != 2 {
-		t.Errorf("mixed pair path_count %d, want 2", p.PathCount)
+	if p := sec.Pairs[0]; p.PathCount != 3 {
+		t.Errorf("mixed pair path_count %d, want 3 (docs/m.md, backend/m.go and its coupled backend/m_test.go)", p.PathCount)
 	}
 }
 
@@ -356,8 +356,8 @@ func TestWatchStatus_OverlapUnknownContract(t *testing.T) {
 	}
 }
 
-// TestWatchStatus_OverlapPathCapTwenty: a share of 25 paths reports
-// path_count 25 and lists only the first watchClearanceStatusPathCap sorted
+// TestWatchStatus_OverlapPathCapTwenty: a share of 25 .go paths and their 25
+// coupled *_test.go siblings reports path_count 50 and lists only the first watchClearanceStatusPathCap sorted
 // paths, enveloped.
 func TestWatchStatus_OverlapPathCapTwenty(t *testing.T) {
 	f := newWatchStatusFixture(t)
@@ -374,14 +374,19 @@ func TestWatchStatus_OverlapPathCapTwenty(t *testing.T) {
 	if len(sec.Pairs) != 1 {
 		t.Fatalf("pairs = %+v, want one", sec.Pairs)
 	}
+	// Each shared .go path brings its coupled *_test.go sibling (#6192), so
+	// the share is 50 paths.
+	for i := 0; i < 25; i++ {
+		shared = append(shared, fmt.Sprintf("backend/cap/f%02d_test.go", i))
+	}
 	sort.Strings(shared)
 	var want []string
 	for _, p := range shared[:watchClearanceStatusPathCap] {
 		want = append(want, watchEnvelope(p))
 	}
 	p := sec.Pairs[0]
-	if p.PathCount != 25 {
-		t.Errorf("path_count = %d, want 25 (the total)", p.PathCount)
+	if p.PathCount != 50 {
+		t.Errorf("path_count = %d, want 50 (the total)", p.PathCount)
 	}
 	if len(p.Paths) != watchClearanceStatusPathCap || !slices.Equal(p.Paths, want) {
 		t.Errorf("paths (%d) = %q\nwant the first %d sorted %q", len(p.Paths), p.Paths, watchClearanceStatusPathCap, want)
@@ -497,10 +502,10 @@ func TestWatchStatus_OverlapReaderParity(t *testing.T) {
 		if _, ev := direct.watchClearanceCampaignKey(ctx, itemFail); ev != watchClearanceEvidenceLineageUnresolved {
 			t.Errorf("campaign-items branch not reached: evidence %q", ev)
 		}
-		if p, _ := direct.clearanceResolveScope(ctx, own); !maps.Equal(p, map[string]struct{}{"backend/o.go": {}, "backend/added.go": {}}) {
+		if p, _ := direct.clearanceResolveScope(ctx, own); !maps.Equal(p, map[string]struct{}{"backend/o.go": {}, "backend/o_test.go": {}, "backend/added.go": {}, "backend/added_test.go": {}}) {
 			t.Errorf("own-stage approval branch not reached: scope %v", p)
 		}
-		if p, _ := direct.clearanceResolveScope(ctx, kid); !maps.Equal(p, map[string]struct{}{"backend/p.go": {}}) {
+		if p, _ := direct.clearanceResolveScope(ctx, kid); !maps.Equal(p, map[string]struct{}{"backend/p.go": {}, "backend/p_test.go": {}}) {
 			t.Errorf("inherited-plan branch not reached: scope %v", p)
 		}
 	})
@@ -527,7 +532,7 @@ func TestWatchStatus_OverlapReaderParity(t *testing.T) {
 				}
 				continue
 			}
-			if dev != "" || !maps.Equal(dp, map[string]struct{}{"backend/q.go": {}, "backend/widened.go": {}}) {
+			if dev != "" || !maps.Equal(dp, map[string]struct{}{"backend/q.go": {}, "backend/q_test.go": {}, "backend/widened.go": {}, "backend/widened_test.go": {}}) {
 				t.Errorf("run %s: unconfined resolver (%v, %q), want the widened scope (fixture validity)", r.ID, dp, dev)
 			}
 			if rev != watchClearanceEvidenceScopeUnresolved || rp != nil {
