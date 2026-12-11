@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,18 @@ type overlapRunRepo struct {
 	// failGetRun, when set, fails GetRun for that run only: a CI-retry
 	// child's parent read in classifyOverlapEntry (#5584).
 	failGetRun uuid.UUID
+	// failListRuns fails ListRuns; listRunsCalls counts the calls (#6192
+	// fan-out parent children read).
+	failListRuns  bool
+	listRunsCalls int
+}
+
+func (r *overlapRunRepo) ListRuns(ctx context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
+	r.listRunsCalls++
+	if r.failListRuns {
+		return nil, errors.New("injected list runs failure")
+	}
+	return r.orchestratorRepo.ListRuns(ctx, f)
 }
 
 func (r *overlapRunRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
@@ -1417,9 +1430,10 @@ func TestScopeOverlap_ClosedUndecidedOnStageReadFailure(t *testing.T) {
 // --- Strict clearance scope (E5717.1 / #6036 R1, S2, V11, Y4) ---
 
 // clearanceApprovalCallAudit fails the failCall-th (1-based)
-// approval_submitted read for one run: clearanceResolveScope reads the add
-// channel first (call 1) and the remove channel last (call 2), so each strict
-// loader's failure is isolated from the other's.
+// approval_submitted read for one run. clearanceResolveScope reads every
+// approval channel in ONE read (clearanceLoadApprovalScope, #6192), so call 1
+// fails both the add and the remove shape; each test keeps its own shape (the
+// peer's only shared path rides the add, or the remove would drop it).
 type clearanceApprovalCallAudit struct {
 	*overlapClassAuditFake
 	failRun  uuid.UUID
@@ -1481,7 +1495,7 @@ func TestClearanceResolveScope_Resolves(t *testing.T) {
 	f.seedAmendment(t, r.ID, scopeamendment.StatusApproved, "amended.go")
 	f.seedAmendment(t, r.ID, scopeamendment.StatusPending, "pending.go")
 	set, ev := f.s.clearanceResolveScope(context.Background(), r)
-	assertClearanceScope(t, set, ev, "", "a.go", "added.go", "amended.go")
+	assertClearanceScope(t, set, ev, "", "a.go", "a_test.go", "added.go", "added_test.go", "amended.go", "amended_test.go")
 }
 
 // The peer's ONLY path matching the subject comes from the approval add
@@ -1500,7 +1514,7 @@ func TestClearanceResolveScope_ApprovalRemoveReadFails_Unknown(t *testing.T) {
 	f := newOverlapFixture(t)
 	peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
 	f.seedClearanceApproval(t, peer.ID, f.planStageID(t, peer.ID).String(), "remove_scope_files", "shared.go")
-	f.s.cfg.AuditRepo = &clearanceApprovalCallAudit{overlapClassAuditFake: f.oa, failRun: peer.ID, failCall: 2}
+	f.s.cfg.AuditRepo = &clearanceApprovalCallAudit{overlapClassAuditFake: f.oa, failRun: peer.ID, failCall: 1}
 	set, ev := f.s.clearanceResolveScope(context.Background(), peer)
 	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
 }
@@ -1552,9 +1566,9 @@ func TestClearanceResolveScope_StageLookupDegraded_Unknown(t *testing.T) {
 		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go"))
 		f.seedClearanceApproval(t, peer.ID, f.planStageID(t, peer.ID).String(), "remove_scope_files", "shared.go")
 		f.s.cfg.RunRepo = nil
-		paths, err := f.s.clearanceLoadApprovalRemoveScopeFiles(context.Background(), peer.ID)
-		if !errors.Is(err, errClearanceStageUnverifiable) || paths != nil {
-			t.Fatalf("paths, err = %v, %v; want nil, errClearanceStageUnverifiable", paths, err)
+		got, err := f.s.clearanceLoadApprovalScope(context.Background(), peer.ID)
+		if !errors.Is(err, errClearanceStageUnverifiable) || got.remove != nil {
+			t.Fatalf("remove, err = %v, %v; want nil, errClearanceStageUnverifiable", got.remove, err)
 		}
 		if got := clearanceScopeEvidence(err); got != watchClearanceEvidenceScopeUnresolved {
 			t.Fatalf("evidence = %q, want scope_unresolved", got)
@@ -1567,7 +1581,7 @@ func TestClearanceResolveScope_StageLookupDegraded_Unknown(t *testing.T) {
 		peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("shared.go", "keep.go"))
 		f.seedClearanceApproval(t, peer.ID, f.planStageID(t, peer.ID).String(), "remove_scope_files", "shared.go")
 		set, ev := f.s.clearanceResolveScope(context.Background(), peer)
-		assertClearanceScope(t, set, ev, "", "keep.go")
+		assertClearanceScope(t, set, ev, "", "keep.go", "keep_test.go")
 	})
 	t.Run("non-plan stage skipped", func(t *testing.T) {
 		f := newOverlapFixture(t)
@@ -1578,7 +1592,7 @@ func TestClearanceResolveScope_StageLookupDegraded_Unknown(t *testing.T) {
 		f.rr.mu.Unlock()
 		f.seedClearanceApproval(t, peer.ID, st.ID.String(), "remove_scope_files", "shared.go")
 		set, ev := f.s.clearanceResolveScope(context.Background(), peer)
-		assertClearanceScope(t, set, ev, "", "shared.go")
+		assertClearanceScope(t, set, ev, "", "shared.go", "shared_test.go")
 	})
 }
 
@@ -1654,7 +1668,7 @@ func TestClearanceResolveScope_MalformedPlanNotParent(t *testing.T) {
 		retry.ParentRunID = &parent.ID
 		g.rr.mu.Unlock()
 		set, ev := g.s.clearanceResolveScope(context.Background(), retry)
-		assertClearanceScope(t, set, ev, "", "parent.go")
+		assertClearanceScope(t, set, ev, "", "parent.go", "parent_test.go")
 	})
 }
 
@@ -1723,4 +1737,449 @@ func TestClearanceResolveScope_ParentWalkDepthCap(t *testing.T) {
 	}
 	set, ev := f.s.clearanceResolveScope(context.Background(), start)
 	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+}
+
+// --- #6192: the resolver matches implement's effective scope ---
+
+// seedClearanceApprovalBody appends an approve entry on the run's plan stage
+// carrying body's channels.
+func (f *overlapFixture) seedClearanceApprovalBody(t *testing.T, runID uuid.UUID, body map[string]any) {
+	t.Helper()
+	body["decision"] = "approve"
+	body["stage_id"] = f.planStageID(t, runID).String()
+	payload, _ := json.Marshal(body)
+	if _, err := f.au.AppendChained(context.Background(), audit.ChainAppendParams{RunID: runID, Category: "approval_submitted", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// clearanceScopePlan builds a plan whose top-level scope is top and whose
+// sub_plans are subs (nil subs: no decomposition). Each path is modify unless
+// it carries a "delete:" prefix.
+func clearanceScopePlan(top []string, subs ...[]string) *plan.Plan {
+	files := func(paths []string) []plan.ScopeFile {
+		var out []plan.ScopeFile
+		for _, p := range paths {
+			op := plan.FileOperation("modify")
+			if strings.HasPrefix(p, "delete:") {
+				p, op = strings.TrimPrefix(p, "delete:"), "delete"
+			}
+			out = append(out, plan.ScopeFile{Path: p, Operation: op})
+		}
+		return out
+	}
+	p := &plan.Plan{Scope: plan.Scope{Files: files(top)}}
+	if len(subs) > 0 {
+		p.Decomposition = &plan.Decomposition{}
+		for i, sub := range subs {
+			sp := plan.SubPlanSummary{Title: fmt.Sprintf("s%d", i)}
+			if sub != nil {
+				sp.Scope = &plan.Scope{Files: files(sub)}
+			}
+			p.Decomposition.SubPlans = append(p.Decomposition.SubPlans, sp)
+		}
+	}
+	return p
+}
+
+// clearanceSliceChild seeds a slice child of parent (DecomposedFrom,
+// ParentRunID and SliceIndex set, no plan stage).
+func (f *overlapFixture) clearanceSliceChild(t *testing.T, parent *run.Run, idx int) *run.Run {
+	t.Helper()
+	c := f.seedPlannedRun(t, run.StateRunning, nil)
+	f.rr.mu.Lock()
+	c.DecomposedFrom, c.ParentRunID, c.SliceIndex, c.AccountID = &parent.ID, &parent.ID, &idx, parent.AccountID
+	f.rr.mu.Unlock()
+	return c
+}
+
+// clearanceRetryChild seeds a ParentRunID-only child of parent (no plan
+// stage).
+func (f *overlapFixture) clearanceRetryChild(t *testing.T, parent *run.Run) *run.Run {
+	t.Helper()
+	c := f.seedPlannedRun(t, run.StateRunning, nil)
+	f.rr.mu.Lock()
+	c.ParentRunID, c.AccountID = &parent.ID, parent.AccountID
+	f.rr.mu.Unlock()
+	return c
+}
+
+func (f *overlapFixture) resolve(t *testing.T, r *run.Run) (map[string]struct{}, string) {
+	t.Helper()
+	return f.s.clearanceResolveScope(context.Background(), r)
+}
+
+// A1: the child's only path shared with a peer (non-Go, so no sibling is
+// shared) is removed only on the PARENT's approval row.
+func TestClearanceResolveScope_ParentRemoveFallback(t *testing.T) {
+	t.Run("retry child inherits the parent's removal", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		parent := f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("pkg/shared/config.yaml", "pkg/k/keep.yaml"))
+		f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"remove_scope_files": []string{"pkg/shared/config.yaml"}})
+		set, ev := f.resolve(t, f.clearanceRetryChild(t, parent))
+		assertClearanceScope(t, set, ev, "", "pkg/k/keep.yaml")
+	})
+	t.Run("slice child inherits the parent's removal", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"},
+			[]string{"pkg/shared/config.yaml", "pkg/k/keep.yaml"}, []string{"pkg/b/b.yaml"}))
+		f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"remove_scope_files": []string{"pkg/shared/config.yaml"}})
+		set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+		assertClearanceScope(t, set, ev, "", "pkg/k/keep.yaml")
+	})
+	t.Run("add falls back too", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		parent := f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("pkg/k/keep.yaml"))
+		f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"add_scope_files": []string{"pkg/add/add.yaml"}})
+		set, ev := f.resolve(t, f.clearanceRetryChild(t, parent))
+		assertClearanceScope(t, set, ev, "", "pkg/add/add.yaml", "pkg/k/keep.yaml")
+	})
+	t.Run("own channel wins over the parent's", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		parent := f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("pkg/a.yaml", "pkg/b.yaml", "pkg/c.yaml"))
+		f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"remove_scope_files": []string{"pkg/a.yaml"}})
+		child := f.clearanceRetryChild(t, parent)
+		child.State = run.StateRunning
+		st := f.rr.seedStage(child.ID, 0, run.StageStateSucceeded)
+		f.seedClearanceApproval(t, child.ID, st.ID.String(), "remove_scope_files", "pkg/b.yaml")
+		set, ev := f.resolve(t, child)
+		assertClearanceScope(t, set, ev, "", "pkg/a.yaml", "pkg/c.yaml")
+	})
+	t.Run("parent approval read failure is unknown", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		parent := f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("pkg/k/keep.yaml"))
+		child := f.clearanceRetryChild(t, parent)
+		f.s.cfg.AuditRepo = &clearanceApprovalCallAudit{overlapClassAuditFake: f.oa, failRun: parent.ID, failCall: 1}
+		set, ev := f.resolve(t, child)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+	})
+}
+
+// A3: a FLAT run has no slice fold, so f_test.go comes only from the final
+// sibling fold.
+func TestClearanceResolveScope_FinalSiblingFold(t *testing.T) {
+	f := newOverlapFixture(t)
+	r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/f/f.go"))
+	set, ev := f.resolve(t, r)
+	assertClearanceScope(t, set, ev, "", "pkg/f/f.go", "pkg/f/f_test.go")
+}
+
+// Condition 1: a path declared delete on one channel and modify on another
+// derives its sibling (a create or modify wins).
+func TestClearanceResolveScope_OperationInsensitiveSiblings(t *testing.T) {
+	t.Run("sub-plan delete plus flat add", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"}, []string{"delete:pkg/x/x.go"}))
+		f.seedClearanceApprovalBody(t, r.ID, map[string]any{"add_scope_files": []string{"pkg/x/x.go"}})
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, "", "pkg/top/top.yaml", "pkg/x/x.go", "pkg/x/x_test.go")
+	})
+	t.Run("delete-only path derives no sibling", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml", "delete:pkg/x/x.go"}))
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, "", "pkg/top/top.yaml", "pkg/x/x.go")
+	})
+	t.Run("cross-stage delete then modify amendment", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/y/keep.yaml"))
+		f.seedClearanceAmendmentOp(t, r.ID, "pkg/y/y.go", "delete")
+		f.seedClearanceAmendmentOp(t, r.ID, "pkg/y/y.go", "modify")
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, "", "pkg/y/keep.yaml", "pkg/y/y.go", "pkg/y/y_test.go")
+	})
+	t.Run("delete amendment on a gate-removed path", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/r/keep.yaml", "pkg/r/r.go"))
+		f.seedClearanceApprovalBody(t, r.ID, map[string]any{"remove_scope_files": []string{"pkg/r/r.go"}})
+		f.seedClearanceAmendmentOp(t, r.ID, "pkg/r/r.go", "delete")
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, "", "pkg/r/keep.yaml", "pkg/r/r.go", "pkg/r/r_test.go")
+	})
+}
+
+// seedClearanceAmendmentOp seeds an APPROVED amendment on its own stage
+// declaring path with op (the fake's Create validates the operation, so the
+// entry is set directly).
+func (f *overlapFixture) seedClearanceAmendmentOp(t *testing.T, runID uuid.UUID, path, op string) {
+	t.Helper()
+	a, err := f.sa.Create(context.Background(), scopeamendment.CreateParams{RunID: runID, StageID: uuid.New(),
+		Paths: []scopeamendment.PathEntry{{Path: path, Operation: "modify"}}, Reason: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sa.mu.Lock()
+	f.sa.rows[a.ID].Paths = []scopeamendment.PathEntry{{Path: path, Operation: op}}
+	f.sa.rows[a.ID].Status = scopeamendment.StatusApproved
+	f.sa.mu.Unlock()
+}
+
+// A4: a decomposed child whose slice does not resolve is scope_unresolved,
+// never the parent's full union.
+func TestClearanceResolveScope_UnresolvedSlice(t *testing.T) {
+	seed := func(t *testing.T) (*overlapFixture, *run.Run) {
+		f := newOverlapFixture(t)
+		parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"},
+			[]string{"pkg/a/a.yaml"}, nil))
+		return f, parent
+	}
+	t.Run("index out of range", func(t *testing.T) {
+		f, parent := seed(t)
+		set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 5))
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	})
+	t.Run("nil-scope sub-plan", func(t *testing.T) {
+		f, parent := seed(t)
+		set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 1))
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	})
+	t.Run("slice emptied by moves", func(t *testing.T) {
+		f, parent := seed(t)
+		f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"move_scope_files_to_slice": map[string][]string{"1": {"pkg/a/a.yaml"}}})
+		set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	})
+	t.Run("control: in-range slice resolves", func(t *testing.T) {
+		f, parent := seed(t)
+		set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+		assertClearanceScope(t, set, ev, "", "pkg/a/a.yaml")
+	})
+}
+
+// A5: pkg/g/grant.yaml is in no plan scope or amendment, only in the parent's
+// add_scope_files_to_slice {0}; A7: m.go moved from slice 0 to 1.
+func TestClearanceResolveScope_SliceGrantFold(t *testing.T) {
+	f := newOverlapFixture(t)
+	parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"},
+		[]string{"pkg/a/a.yaml", "pkg/m/m.go"}, []string{"pkg/b/b.yaml"}))
+	f.seedClearanceApprovalBody(t, parent.ID, map[string]any{
+		"add_scope_files_to_slice":  map[string][]string{"0": {"pkg/g/grant.yaml"}},
+		"move_scope_files_to_slice": map[string][]string{"1": {"pkg/m/m.go"}},
+	})
+	set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+	assertClearanceScope(t, set, ev, "", "pkg/a/a.yaml", "pkg/g/grant.yaml")
+	set, ev = f.resolve(t, f.clearanceSliceChild(t, parent, 1))
+	assertClearanceScope(t, set, ev, "", "pkg/b/b.yaml", "pkg/m/m.go", "pkg/m/m_test.go")
+	// The fan-out parent folds every slice's grant (#4338).
+	set, ev = f.resolve(t, parent)
+	assertClearanceScope(t, set, ev, "", "pkg/a/a.yaml", "pkg/b/b.yaml", "pkg/g/grant.yaml", "pkg/m/m.go", "pkg/m/m_test.go", "pkg/top/top.yaml")
+}
+
+// Condition 2: the would-empty guard is judged on the set implement judges it
+// on. For a non-slice run that is the top-level scope plus the flat add (every
+// non-slice pass, including merge-candidate verify, conflict resolution and
+// the split_proposal backstop, which skip decomposedParentFixupScope), not
+// the full-plan union: a parent whose top-level is a.yaml and whose sub-plan
+// is b.yaml, removing a.yaml, keeps a.yaml.
+func TestClearanceResolveScope_WouldEmptyGuard(t *testing.T) {
+	t.Run("non-slice: top-level emptied, sub-plan not", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/w/a.yaml"}, []string{"pkg/w/b.yaml"}))
+		f.seedClearanceApprovalBody(t, r.ID, map[string]any{"remove_scope_files": []string{"pkg/w/a.yaml"}})
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, "", "pkg/w/a.yaml", "pkg/w/b.yaml")
+	})
+	t.Run("control: a partial removal applies", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/w/a.yaml", "pkg/w/c.yaml"))
+		f.seedClearanceApprovalBody(t, r.ID, map[string]any{"remove_scope_files": []string{"pkg/w/a.yaml"}})
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, "", "pkg/w/c.yaml")
+	})
+}
+
+// A8 (D75 item 3): the child's slice is only a.yaml, the parent removes it,
+// and ANOTHER implement stage's approved amendment adds b.yaml. Implement's
+// per-stage guard judges the amendment-free set, so the stage without the
+// amendment serves a.yaml; subtracting after the amendment fold would leave
+// {b.yaml}, skip the guard and lose a.yaml.
+func TestClearanceResolveScope_WouldEmptyOrdering(t *testing.T) {
+	f := newOverlapFixture(t)
+	parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/q/q.yaml"},
+		[]string{"pkg/w/a.yaml"}, []string{"pkg/w/z.yaml"}))
+	f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"remove_scope_files": []string{"pkg/w/a.yaml"}})
+	child := f.clearanceSliceChild(t, parent, 0)
+	f.seedAmendment(t, child.ID, scopeamendment.StatusApproved, "pkg/w/b.yaml")
+	set, ev := f.resolve(t, child)
+	assertClearanceScope(t, set, ev, "", "pkg/w/a.yaml", "pkg/w/b.yaml")
+}
+
+// A2 (isolation): the parent removes the slice's pkg/s/s.go, so s_test.go
+// exists only through the slice's own pre-removal sibling fold
+// (resolveDecomposedScopeFiles); the final fold cannot re-add it.
+func TestClearanceResolveScope_CoupledSiblingPair(t *testing.T) {
+	f := newOverlapFixture(t)
+	parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"},
+		[]string{"pkg/s/s.go", "pkg/x/x.yaml"}, []string{"pkg/b/b.yaml"}))
+	f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"remove_scope_files": []string{"pkg/s/s.go"}})
+	set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+	assertClearanceScope(t, set, ev, "", "pkg/s/s_test.go", "pkg/x/x.yaml")
+}
+
+// A7: m.go moved from slice 0 to slice 1 is subtracted from slice 0 BEFORE
+// its sibling fold, so slice 0 holds neither m.go nor m_test.go.
+func TestClearanceResolveScope_MoveLostBeforeSiblings(t *testing.T) {
+	f := newOverlapFixture(t)
+	parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"},
+		[]string{"pkg/a/a.yaml", "pkg/m/m.go"}, []string{"pkg/b/b.yaml"}))
+	f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"move_scope_files_to_slice": map[string][]string{"1": {"pkg/m/m.go"}}})
+	set, ev := f.resolve(t, f.clearanceSliceChild(t, parent, 0))
+	assertClearanceScope(t, set, ev, "", "pkg/a/a.yaml")
+}
+
+// A9: an approved amendment re-adds a gate-removed path.
+func TestClearanceResolveScope_RemovedThenAmended(t *testing.T) {
+	f := newOverlapFixture(t)
+	r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/r/keep.yaml", "pkg/r/r.yaml"))
+	f.seedClearanceApprovalBody(t, r.ID, map[string]any{"remove_scope_files": []string{"pkg/r/r.yaml"}})
+	f.seedAmendment(t, r.ID, scopeamendment.StatusApproved, "pkg/r/r.yaml")
+	set, ev := f.resolve(t, r)
+	assertClearanceScope(t, set, ev, "", "pkg/r/keep.yaml", "pkg/r/r.yaml")
+}
+
+func (f *overlapFixture) seedFixupTriggered(t *testing.T, runID uuid.UUID, payload []byte) {
+	t.Helper()
+	sid := uuid.New()
+	if _, err := f.au.AppendChained(context.Background(), audit.ChainAppendParams{RunID: runID, StageID: &sid, Category: CategoryStageFixupTriggered, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A10: pkg/n/new.go appears only in a stage_fixup_triggered allow_create.
+func TestClearanceResolveScope_FixupAllowCreate(t *testing.T) {
+	t.Run("allow_create folds with its sibling", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/n/keep.yaml"))
+		f.seedFixupTriggered(t, r.ID, []byte(`{"allow_create":["pkg/n/new.go"]}`))
+		f.seedFixupTriggered(t, r.ID, []byte(`{"allow_create":[]}`))
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, "", "pkg/n/keep.yaml", "pkg/n/new.go", "pkg/n/new_test.go")
+	})
+	t.Run("list error", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/n/keep.yaml"))
+		f.oa.failCategory[r.ID] = map[string]bool{CategoryStageFixupTriggered: true}
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+	})
+	t.Run("undecodable payload", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/n/keep.yaml"))
+		f.seedFixupTriggered(t, r.ID, []byte(`{"allow_create":"pkg/n/new.go"}`))
+		set, ev := f.resolve(t, r)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+	})
+}
+
+// A11: pkg/c/child.yaml appears only in a fan-out child's approved amendment.
+func TestClearanceResolveScope_ParentChildAmendments(t *testing.T) {
+	seed := func(t *testing.T) (*overlapFixture, *run.Run, *run.Run) {
+		f := newOverlapFixture(t)
+		parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"}, []string{"pkg/a/a.yaml"}))
+		child := f.clearanceSliceChild(t, parent, 0)
+		f.seedAmendment(t, child.ID, scopeamendment.StatusApproved, "pkg/c/child.yaml")
+		f.seedAmendment(t, child.ID, scopeamendment.StatusPending, "pkg/c/pending.yaml")
+		return f, parent, child
+	}
+	t.Run("child amendment folds", func(t *testing.T) {
+		f, parent, _ := seed(t)
+		set, ev := f.resolve(t, parent)
+		assertClearanceScope(t, set, ev, "", "pkg/a/a.yaml", "pkg/c/child.yaml", "pkg/top/top.yaml")
+	})
+	t.Run("children list error", func(t *testing.T) {
+		f, parent, _ := seed(t)
+		f.rr.failListRuns = true
+		set, ev := f.resolve(t, parent)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+	})
+	t.Run("child amendment list error", func(t *testing.T) {
+		f, parent, child := seed(t)
+		f.sa.failRun = child.ID
+		set, ev := f.resolve(t, parent)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+	})
+	t.Run("nil repositories", func(t *testing.T) {
+		f, parent, _ := seed(t)
+		f.s.cfg.RunRepo = nil
+		if _, err := f.s.clearanceChildAmendments(context.Background(), parent); !errors.Is(err, errClearanceScopeUnresolved) {
+			t.Fatalf("err = %v, want errClearanceScopeUnresolved", err)
+		}
+	})
+	t.Run("an ordinary plan issues no ListRuns", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		r := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/o/o.yaml"))
+		if _, ev := f.resolve(t, r); ev != "" || f.rr.listRunsCalls != 0 {
+			t.Fatalf("evidence %q, ListRuns calls %d; want resolved with none", ev, f.rr.listRunsCalls)
+		}
+	})
+}
+
+// A6: an inherited plan, approval or child amendment is read only from a run
+// in the same tenant (overlapSameTenant) and repository.
+func TestClearanceResolveScope_InheritedVisibility(t *testing.T) {
+	cases := []struct {
+		name      string
+		acct, rep string
+		wantEv    string
+	}{
+		{"foreign tenant", "acct-b", "x/y", watchClearanceEvidenceScopeUnresolved},
+		{"foreign repository", "acct-a", "other/repo", watchClearanceEvidenceScopeUnresolved},
+		{"control: same tenant", "acct-a", "x/y", ""},
+		{"control: untenanted parent (overlapSameTenant)", "", "x/y", ""},
+	}
+	for _, tc := range cases {
+		t.Run("plan walk/"+tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			parent := f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("pkg/p/p.yaml"))
+			child := f.clearanceRetryChild(t, parent)
+			f.rr.mu.Lock()
+			parent.AccountID, parent.Repo, child.AccountID = tc.acct, tc.rep, "acct-a"
+			f.rr.mu.Unlock()
+			set, ev := f.resolve(t, child)
+			assertClearanceScope(t, set, ev, tc.wantEv, "pkg/p/p.yaml")
+		})
+		t.Run("approval fallback/"+tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			parent := f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("pkg/p/p.yaml"))
+			f.seedClearanceApprovalBody(t, parent.ID, map[string]any{"add_scope_files": []string{"pkg/p/add.yaml"}})
+			child := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/c/c.yaml"))
+			f.rr.mu.Lock()
+			child.ParentRunID = &parent.ID
+			parent.AccountID, parent.Repo, child.AccountID = tc.acct, tc.rep, "acct-a"
+			f.rr.mu.Unlock()
+			set, ev := f.resolve(t, child)
+			assertClearanceScope(t, set, ev, tc.wantEv, "pkg/c/c.yaml", "pkg/p/add.yaml")
+		})
+		t.Run("fan-out child/"+tc.name, func(t *testing.T) {
+			f := newOverlapFixture(t)
+			parent := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/top/top.yaml"}, []string{"pkg/a/a.yaml"}))
+			child := f.clearanceSliceChild(t, parent, 0)
+			f.seedAmendment(t, child.ID, scopeamendment.StatusApproved, "pkg/c/child.yaml")
+			f.rr.mu.Lock()
+			parent.AccountID, child.AccountID, child.Repo = "acct-a", tc.acct, tc.rep
+			f.rr.mu.Unlock()
+			set, ev := f.resolve(t, parent)
+			assertClearanceScope(t, set, ev, tc.wantEv, "pkg/a/a.yaml", "pkg/c/child.yaml", "pkg/top/top.yaml")
+		})
+	}
+	t.Run("parent GetRun error", func(t *testing.T) {
+		f := newOverlapFixture(t)
+		parent := f.seedPlannedRun(t, run.StateSucceeded, overlapPlan("pkg/p/p.yaml"))
+		child := f.clearanceRetryChild(t, parent)
+		f.rr.failGetRun = parent.ID
+		set, ev := f.resolve(t, child)
+		assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeReadFailed)
+	})
+}
+
+// A12: implement's base for a non-slice run is the top-level scope; an empty
+// one is served unbounded, so the resolver cannot bound it.
+func TestClearanceResolveScope_EmptyTopLevelScope(t *testing.T) {
+	f := newOverlapFixture(t)
+	r := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan(nil, []string{"pkg/e/e.yaml"}))
+	set, ev := f.resolve(t, r)
+	assertClearanceScope(t, set, ev, watchClearanceEvidenceScopeUnresolved)
+	ok := f.seedPlannedRun(t, run.StateRunning, clearanceScopePlan([]string{"pkg/e/top.yaml"}, []string{"pkg/e/e.yaml"}))
+	set, ev = f.resolve(t, ok)
+	assertClearanceScope(t, set, ev, "", "pkg/e/e.yaml", "pkg/e/top.yaml")
 }
