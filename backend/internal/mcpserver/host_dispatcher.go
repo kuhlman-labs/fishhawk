@@ -439,24 +439,52 @@ func hdLineageLockHeldDetail(lock hostDispatchLineageLock) string {
 		lock.HolderPID, holderRun, lock.LockPath)
 }
 
-// hdRunDispatchHeldDetail is the run_dispatch_held refusal detail: the held
-// run, whether the hold is inherited, who set it and the clear remedy. It is
-// bounded and carries NO hold reason: the reason is operator free text and is
+// hdRunDispatchHeldInheritedDetail is the run_dispatch_held refusal detail
+// for EVERY inherited hold (E116.46 / #6198), whatever this dispatcher can
+// see: the detail is stored in the heartbeat, which watch status and the
+// campaign overlay re-serve to readers who may not see the ancestor, so it
+// names no ancestor id, reason or holder. It must stay within
+// hostDispatchTextMax: the overlay recognizes it by exact equality.
+const hdRunDispatchHeldInheritedDetail = "an operator dispatch hold inherited from an ancestor run parks this run's new dispatches; the ancestor is not named (it may be outside the reader's visibility) and must be cleared there by a caller who can see it; the stage spawns on the next tick after it is cleared"
+
+// hdRunDispatchHeldOwnPrefix and hdRunDispatchHeldOwnMarker are the fixed
+// parts of an OWN hold's detail, which hdRunDispatchHeldDetailIsOwn reads to
+// recognize it.
+const (
+	hdRunDispatchHeldOwnPrefix = "an operator dispatch hold on this run (held_run_id "
+	hdRunDispatchHeldOwnMarker = ", inherited false, held_by "
+)
+
+// hdRunDispatchHeldDetail is the run_dispatch_held refusal detail. An
+// inherited hold (redacted or visible) is hdRunDispatchHeldInheritedDetail;
+// an own hold names this run, its holder and the clear remedy. It is bounded
+// and carries NO hold reason: the reason is operator free text and is
 // rendered only as the run.dispatch_hold.reason data field.
 func hdRunDispatchHeldDetail(hold *RunDispatchHold) string {
-	whose := "this run"
-	if hold.Inherited {
-		whose = "ancestor run " + boundHostDispatchText(hold.HeldRunID)
+	if hold.Inherited || hold.redacted() {
+		return hdRunDispatchHeldInheritedDetail
 	}
-	return fmt.Sprintf("an operator dispatch hold on %s (held_run_id %s, inherited %t, held_by %s) parks this run's new dispatches; clear it with fishhawk_hold_dispatch run_id %s action clear, and the stage spawns on the next tick",
-		whose, boundHostDispatchText(hold.HeldRunID), hold.Inherited, boundHostDispatchText(hold.HeldBy), boundHostDispatchText(hold.HeldRunID))
+	return fmt.Sprintf(hdRunDispatchHeldOwnPrefix+"%s"+hdRunDispatchHeldOwnMarker+"%s) parks this run's new dispatches; clear it with fishhawk_hold_dispatch run_id %s action clear, and the stage spawns on the next tick",
+		boundHostDispatchText(hold.HeldRunID), boundHostDispatchText(hold.HeldBy), boundHostDispatchText(hold.HeldRunID))
+}
+
+// hdRunDispatchHeldDetailIsOwn reports a detail hdRunDispatchHeldDetail
+// rendered for an OWN hold (this dispatcher's, or a pre-#6198 one's: the own
+// form is unchanged). Any other run_dispatch_held detail, including the legacy
+// inherited form a pre-upgrade dispatcher wrote (it names the ancestor), is
+// not an own hold: the overlay never directs a clear on this run for it and
+// never echoes it.
+func hdRunDispatchHeldDetailIsOwn(detail string) bool {
+	return strings.HasPrefix(detail, hdRunDispatchHeldOwnPrefix) && strings.Contains(detail, hdRunDispatchHeldOwnMarker)
 }
 
 // runDispatchHoldFromDetails reads a marker 409 run_dispatch_held refusal's
 // details into the fields hdRunDispatchHeldDetail renders (held_run_id,
-// inherited, held_by). It never reads details.reason.
+// inherited, held_by, and held for the redacted shape's fidelity). It never
+// reads details.reason.
 func runDispatchHoldFromDetails(details map[string]any) *RunDispatchHold {
 	hold := &RunDispatchHold{}
+	hold.Held, _ = details["held"].(bool)
 	hold.HeldRunID, _ = details["held_run_id"].(string)
 	hold.Inherited, _ = details["inherited"].(bool)
 	hold.HeldBy, _ = details["held_by"].(string)
