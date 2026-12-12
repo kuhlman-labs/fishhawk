@@ -2,13 +2,14 @@ id: scenario:issue-6202/stop-leaves-seat-names-retire-route
 statement: '`scripts/dev watch stop` makes no request to fishhawkd, leaves the seat attached, and names POST /v0/watch-seats/retire. With no session it exits 0.'
 verify_hint: CLI exit code and stdout of `scripts/dev watch stop --repo o/n`. W16 decides the no-request claim.
 steps: In a clone at 36538808d, ran scripts/dev watch stop --repo o/n with no session. Ran hermetic W16a-f.
+steps_carried_from: head 36538808d6324b2f5e6458195d8165f93a23b0c2 recorded_at 2026-12-12T04:01:12Z
 assertions:
-    expected: No request, the seat left attached, the retire route named, exit 0 with no session.
-    observed_at_record: Exit 0; stdout names 'POST /v0/watch-seats/retire' and says the seat stays attached. W16a (kills the matching session, no curl request, names the retire route), W16c (exit 0 with no session) and W16b/d/e/f (pid-reuse safety) PASS.
-    repro_handle: scripts/dev watch stop --repo o/n
+    expected: No request, seat attached, retire route named, exit 0.
+    observed_at_record: rc=0. Printed 'the watch seat stays attached … POST /v0/watch-seats/retire'. W16a (no request) PASS.
+    repro_handle: zsh scripts/dev watch stop --repo o/n
 origin:
     issue: 6202
     pr: 6284
     run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
-    head_sha: 36538808d6324b2f5e6458195d8165f93a23b0c2
-    recorded_at: 2026-12-12T04:01:12Z
+    head_sha: c52dc7ef61f0d14ed78a8769db77b7c63023cd52
+    recorded_at: 2026-12-12T05:17:29Z

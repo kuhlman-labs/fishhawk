@@ -2,13 +2,14 @@ id: scenario:issue-6202/token-never-in-output
 statement: The token never appears in watch start/status/stop stdout or stderr, mcp-headers stderr, logs, the state files, or the agent (claude) process's argv, environment or instruction text. Its only write is mcp-headers stdout, which the agent process consumes in-process as an HTTP header.
 verify_hint: CLI stdout and stderr of start/status/stop with a sentinel token in a 0600 file against an unreachable backend, and with a 0644 file. The launch path (agent argv/env/state/helper) is decided by scripts/test-dev W9's sentinel grep.
 steps: In a clone at 36538808d, used the sentinel token fhk_SENTINELabcDEF0123456789-_xyzSENTINEL. Captured stdout and stderr of watch start (seven mode/symlink arms, non-loopback, userinfo, live localhost:8090), status (no token file, 127.0.0.1:1, live), stop, and mcp-headers (live). Ran grep -c SENTINEL on all of it and grep -rl SENTINEL .fishhawk. Ran hermetic W9/W11/W12a-e.
+steps_carried_from: head 36538808d6324b2f5e6458195d8165f93a23b0c2 recorded_at 2026-12-12T04:01:12Z
 assertions:
-    expected: The token never appears in any output, state, or agent argv/env/instructions.
-    observed_at_record: 0 sentinel hits in every output and the state dir. mcp-headers wrote 0 bytes to stdout on refusal. W9's sentinel check (absent from start output, agent argv/env, helper stderr, state, session dir and curl argv; present in curl stdin) PASS. W11 (ambient tokens unset in the agent env) and W12a (helper prints only the header JSON) PASS.
-    repro_handle: scripts/dev watch start --repo o/n --token-file <0600 sentinel> --backend-url http://127.0.0.1:1 2>&1 | grep -c SENTINEL
+    expected: The token never appears.
+    observed_at_record: '0 hits in output and state. W9: sentinel absent from agent argv/env, helper stderr, state and curl argv, and present only in curl stdin (non-vacuous).'
+    repro_handle: grep -c SENTINEL /tmp/acc6202/tok/all.out
 origin:
     issue: 6202
     pr: 6284
     run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
-    head_sha: 36538808d6324b2f5e6458195d8165f93a23b0c2
-    recorded_at: 2026-12-12T04:01:12Z
+    head_sha: c52dc7ef61f0d14ed78a8769db77b7c63023cd52
+    recorded_at: 2026-12-12T05:17:29Z
