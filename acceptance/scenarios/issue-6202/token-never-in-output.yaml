@@ -1,0 +1,13 @@
+id: scenario:issue-6202/token-never-in-output
+statement: The token never appears in watch start/status/stop stdout or stderr, mcp-headers stderr, logs, the state files, or the agent (claude) process's argv, environment or instruction text. Its only write is mcp-headers stdout, which the agent process consumes in-process as an HTTP header.
+verify_hint: CLI stdout and stderr of start/status/stop with a sentinel token in a 0600 file against an unreachable backend, and with a 0644 file. The launch path (agent argv/env/state/helper) is decided by scripts/test-dev W9's sentinel grep.
+steps: Captured stdout+stderr of scripts/dev watch start (0600, 0400, 0640, 0604, 0700, 0644, symlink, non-loopback, userinfo, live-target arms), status (with/without --token-file, live target) and stop for a sentinel token fhk_SENTINEL...; grep -F the sentinel and 'SENTINEL'. Ran W9/W11/W12a hermetic rows for the launch path.
+assertions:
+    expected: Token never in outputs, state, agent argv/env/instructions.
+    observed_at_record: 0 hits across all captured outputs. W9 'sentinel absent from start output, agent argv/env, helper stderr, state, session dir and curl argv; present in curl stdin (non-vacuous)' PASS; W12a PASS; W11 PASS.
+origin:
+    issue: 6202
+    pr: 6284
+    run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
+    head_sha: 0788b56c3ece6e45ecf7927f3aa5021845cdce30
+    recorded_at: 2026-12-12T00:25:24Z

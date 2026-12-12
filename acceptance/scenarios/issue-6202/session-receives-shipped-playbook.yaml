@@ -1,0 +1,13 @@
+id: scenario:issue-6202/session-receives-shipped-playbook
+statement: start prints `role playbook sha256 <hex>`, equal to the sha256 of the committed backend/internal/operatorrole/defaults/watch-role-default.yaml. It refuses, with a remedy, a working-tree copy that differs from HEAD or from docs/spec/watch-role-default.yaml. The session's appended system prompt carries exactly those bytes.
+verify_hint: 'CLI stdout of `scripts/dev watch start --repo o/n --token-file <0600 sentinel file> --backend-url http://127.0.0.1:1`: the sha256 line is printed before the unreachable-backend refusal and matches the committed file''s sha256. The dirty and mismatch arms and the system-prompt bytes are decided by scripts/test-dev W14 and W9.'
+steps: scripts/dev watch start --repo o/n --token-file <0600 sentinel> --backend-url http://127.0.0.1:1; compared with shasum -a 256 of backend/internal/operatorrole/defaults/watch-role-default.yaml, docs/spec/watch-role-default.yaml and git show HEAD:<path>. Appended a line to the playbook in the clone and re-ran start, then restored. Ran W9/W14 hermetic rows.
+assertions:
+    expected: Printed sha equals committed file; dirty/mismatch refused; prompt carries exact bytes.
+    observed_at_record: 'stdout ''watch: role playbook sha256 b84e12a7eb0505e5788c8ca23ff4d36ae9acd0228a78997e24ec794ebfa6eaff (HEAD 0788b56c3)'' before the unreachable-backend refusal; all three hashes equal b84e12a7…. Dirty copy: rc=1 ''has an uncommitted change (it differs from HEAD); git checkout -- … or commit it''. W9 (role bytes in --append-system-prompt) and W14a/b/c PASS.'
+origin:
+    issue: 6202
+    pr: 6284
+    run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
+    head_sha: 0788b56c3ece6e45ecf7927f3aa5021845cdce30
+    recorded_at: 2026-12-12T00:25:24Z
