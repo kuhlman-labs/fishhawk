@@ -435,7 +435,7 @@ func TestDocumentInjectionErrorDetails_NamesPathAndSite(t *testing.T) {
 // caller that logged the error and proceeded would return the same error.
 func TestGetStagePrompt_AttributionFailure_DocumentNotInjected(t *testing.T) {
 	ar := newStoringAuditRepo()
-	ar.listErr = errors.New("audit: chain append failed")
+	ar.appendErr = errors.New("audit: chain append failed")
 	s, runID, stageID, priv := newInjectionServer(t, ar,
 		&repodoc.Resolver{Fetcher: newInjFetcher(), Commits: &injCommits{sha: injPinnedCommit}}, injDeclarations)
 

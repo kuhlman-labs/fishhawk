@@ -4424,6 +4424,11 @@ components:
         `unavailable` (source `cross_campaign_overlap`, reason
         `unconfigured`) and every scanned run is `scope_unresolved`. An
         unknown run is never clear and is never in a pair.
+        `scope_unresolved` also covers a decomposed child whose slice does
+        not resolve, any other run whose top-level plan scope is empty, and
+        a parent or child in another account or repository; and the
+        effective scope includes coupled `*_test.go` siblings, so a run
+        planning `foo.go` pairs with one planning `foo_test.go`.
       required: [pairs, unknown, scanned_runs, scan_truncated, pairs_truncated]
       properties:
         pairs: { type: array, items: { $ref: '#/components/schemas/WatchOverlapPair' } }
@@ -31726,6 +31731,14 @@ paths:
           description: |
             Backend wiring incomplete (run or signing repo unconfigured). A missing GitHub client no longer refuses the prompt (#3461):
             issue context on a github-family run degrades to an issue_context_unresolved audit row instead.
+            On an implement stage, `scope_approval_unreadable` (`details.retryable` true, no
+            `scope_files`, #6192 D92): an approval read feeding the scope failed (add_scope_files,
+            remove_scope_files, add_scope_files_to_slice, move_scope_files_to_slice, or a candidate
+            row's stage lookup) on the run or on the DecomposedFrom / ParentRunID parent it inherits
+            from, or a decomposed parent fix-up's slice-grant read (D96), so the scope is refused
+            rather than served from a partial read. The message names
+            the failed read. `scope_removal_unreadable` is a documented alias; treat the two alike.
+            Retry the fetch. A run with no recorded approval channel is served normally.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -32243,7 +32256,10 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: Backend wiring incomplete (run repo unconfigured); a missing GitHub client does not refuse (#3461).
+          description: |
+            Backend wiring incomplete (run repo unconfigured); a missing GitHub client does not refuse (#3461).
+            On an implement stage, the same retryable `scope_approval_unreadable` refusal (alias
+            `scope_removal_unreadable`) as `GET /v0/stages/{stage_id}/prompt` (#6192).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

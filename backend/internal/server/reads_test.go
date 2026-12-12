@@ -3600,11 +3600,11 @@ func TestPromptResponse_AcceptanceStageEnvironment(t *testing.T) {
 	// neither surface carries the key.
 	t.Run("opted-in workflow, non-acceptance stage: served, key absent", func(t *testing.T) {
 		s, priv, logBuf := newServer(t, true)
-		planStage, err := s.cfg.RunRepo.GetStage(context.Background(), stageEnvGoldenPlanStageID)
+		_, err := s.cfg.RunRepo.GetStage(context.Background(), stageEnvGoldenPlanStageID)
 		if err != nil {
 			t.Fatalf("GetStage: %v", err)
 		}
-		planStage.State = run.StageStateRunning
+		s.cfg.RunRepo.(*promptRunRepo).getStages[stageEnvGoldenPlanStageID].State = run.StageStateRunning
 		for name, w := range map[string]*httptest.ResponseRecorder{
 			"/prompt plan":        promptRequest(t, s, stageEnvGoldenRunID, stageEnvGoldenPlanStageID, priv, ""),
 			"/prompt-render plan": promptRenderRequest(t, s, stageEnvGoldenPlanStageID),

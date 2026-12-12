@@ -578,7 +578,7 @@ Stage-type gating in main.go: this whole chain only fires when the prompt respon
 
 The implement-stage commit is bounded to the approved plan's `scope.files` instead of `git add -A`, so stray dirty files (dev `.pid` artifacts, editor scratch, unrelated local edits) can't leak into a Fishhawk-attributed commit.
 
-- **Backend**: `backend/internal/server/prompt.go` echoes the approved plan's `scope.files` into the prompt response's `scope_files` field (array of `{path, operation}`) on implement stages via `scopeFilesFromPlan`; omitted when no approved plan is available (`plan_missing_for_implement`).
+- **Backend**: `backend/internal/server/prompt.go` echoes the approved plan's `scope.files` into the prompt response's `scope_files` field (array of `{path, operation}`) on implement stages via `scopeFilesFromPlan`; omitted when no approved plan is available (`plan_missing_for_implement`). A failed approval read feeding that scope (`add_scope_files`, `remove_scope_files`, `add_scope_files_to_slice`, `move_scope_files_to_slice`, or a candidate row's stage lookup, on the run or its inherited parent, or a decomposed parent fix-up's slice-grant read) refuses the implement prompt with a retryable 503 `scope_approval_unreadable` and no `scope_files`; `scope_removal_unreadable` is its documented alias (#6192 D92, `dispatch.md` § "Watch clearance effective scope").
 - **Runner**: `FetchedPrompt.ScopeFiles` (`runner/internal/upload/upload.go`) carries it; `runner/cmd/fishhawk-runner/main.go` threads it onto `cfg.scopeFiles`, writes the resolved list to `/tmp/fishhawk-scope.json` (handoff format `{files:[{path,operation}]}`) for the out-of-process CLI auto-PR path, and passes the paths into both `computeAndEmitDiff` (so the policy diff sees the identical scoped index the commit will) and `gitops.CommitAndPushArgs.ScopeFiles`.
 - `gitops.Pusher.StageScoped` (`runner/internal/gitops/commit.go`) reads `git status --porcelain`, stages exactly the declared dirty paths via `git add -A -- <paths>` (per-path `-A` covers create/modify/delete), and returns dirty-but-undeclared paths as `CommitAndPushResult.ScopeDrift` — excluded (never staged) and surfaced as a `scope_drift` log line + `policy_event` rather than blocking the commit (flag-only treatment per ADR-027).
 - Empty scope → fallback to `git add -A`; all-out-of-scope dirt → `NoChanges` short-circuit.
@@ -1009,17 +1009,23 @@ repository answers `503 watch_status_unconfigured` before composition
 `cross_campaign_overlap` `{pairs[], unknown[], scanned_runs, scan_truncated,
 pairs_truncated}` lists visible live runs in DIFFERENT campaigns or lineages whose effective
 scopes share paths. Runs outside the seat's visibility are not assessed by this section.
-Each scanned run is resolved by the UNCHANGED watch clearance resolver
-(`clearanceResolveScope`, the strict effective scope) and keyed by
-`watchClearanceCampaignKey` (its campaign, else its lineage root); runs with
-one key, and `isOverlapLineage` pairs, are never paired. A pair is `code`, or
-`docs_only` when every shared path is documentation; `run_a` < `run_b`;
+Each scanned run is resolved by the watch clearance resolver
+(`clearanceResolveScope`, the strict effective scope: `dispatch.md` § "Watch
+clearance effective scope") and keyed by `watchClearanceCampaignKey` (its
+campaign, else its lineage root); runs with one key, and `isOverlapLineage`
+pairs, are never paired. The resolver may report a lifetime superset of
+served scope; it is never narrower. The effective scope includes coupled
+`*_test.go` siblings, so a run planning `foo.go` pairs with one planning
+`foo_test.go`. A pair is `code`, or `docs_only` when every shared path is
+documentation; `run_a` < `run_b`;
 `path_count` is the total and `paths` the first 20 sorted, enveloped
 (`cross_campaign_overlap.pairs[].paths[]`). `campaign_a` / `campaign_b`
 appear only for a campaign listed in this read's `campaigns[]`. A run that
 does not resolve is in `unknown[]` with `plan_absent`, `scope_read_failed`,
 `scope_unresolved` or `lineage_unresolved`, and is never in a pair: an
-unknown run is never clear.
+unknown run is never clear. `scope_unresolved` also covers a decomposed child
+whose slice does not resolve, any other run whose top-level plan scope is
+empty, and a parent or child in another account or repository.
 
 - Bound: listLiveRuns' rows are deduped by run id (a run listed by both the
   pending and running reads counts once, its running row wins). At most 50
@@ -1029,6 +1035,11 @@ unknown run is never clear.
   list bound are not listed, so the section is incomplete and must be read as
   unknown, never as clear. The section is fed `runs_truncated`, never the
   campaign list's truncation.
+- Per-run composition: the indexed folds are linear in the run's declared
+  scope entries (one path index per fold chain, and no full-plan fold for a
+  slice child, #6192 H2). The slice-grant keys and lost paths are sorted, and
+  a slice child's move filter is slice entries x lost paths comparisons
+  (`dispatch.md` § "Watch clearance effective scope").
 - Rendered bound: pairs grow quadratically with the scan (50 runs sharing a
   path are 1,225 pairs, each repeating up to 20 paths), so the SORTED pairs
   are cut at `watchClearanceStatusPairCap` (100) pairs or
@@ -1053,6 +1064,24 @@ unknown run is never clear.
   ListStagesForRun are memoized per run and ListForStage per stage for the
   composition, SUCCESS AND FAILURE (refusals, store errors and the budget
   error), so a failed read is issued at most once per composition.
+  ScopeAmendmentRepo.ListByRun is memoized per run the same way, so a fan-out
+  child that is also scanned has its amendments read once
+  (`TestWatchStatus_OverlapChildAmendmentReadOnce`).
+- Reader provenance (#6192): AuditRepo.ListForRunByCategory receives the
+  scanned run's own id (`approval_submitted` and `stage_fixup_triggered`)
+  and an inheriting parent's id (`approval_submitted` only, read when the run
+  leaves a channel empty, after the confined GetRun admitted the parent and
+  `clearanceInheritedRun` accepted it: same tenant under
+  `overlapSameTenant` and same repository). ScopeAmendmentRepo.ListByRun
+  receives the scanned run's id and, for a scanned fan-out parent, each
+  child's id only after the same two checks. RunRepo.ListRuns passes through
+  and is called only with `DecomposedFrom` = the scanned run's id; each listed
+  id is re-read through the confined GetRun before any amendment read, so a
+  foreign child's id never reaches ListByRun and the parent reads
+  `scope_unresolved` (`TestWatchStatus_OverlapInheritedReadProvenance`). On a
+  seat's read the confined GetRun's exact account match refuses an untenanted
+  parent that `overlapSameTenant` alone would admit
+  (`TestWatchStatus_OverlapSeatRefusesUntenantedParent`).
 - Byte budget: retained plan-artifact bytes are capped at 8 MiB per
   composition. The read that crosses it is dropped, and it and every later
   uncached ListForStage return a budget error without reading the store; the
@@ -1069,9 +1098,14 @@ unknown run is never clear.
   most 50 x 8 distinct ancestors, `retryPlanChainDepth` =
   `maxCampaignAncestorDepth` = 8), and ListForStage at most once per distinct
   plan stage (at most 450). Unmemoized: ListCampaignItemsForRun (at most 9
-  per scanned run), and per resolved run two `approval_submitted`
-  ListForRunByCategory reads, one GetStage per candidate approve entry and one
-  ScopeAmendmentRepo.ListByRun. Nothing is cached across requests;
+  per scanned run), and per resolved run one `approval_submitted` and one
+  `stage_fixup_triggered` ListForRunByCategory read, at most one
+  `approval_submitted` read for its inheriting parent, and one GetStage per
+  candidate approve entry; for a resolved fan-out parent (a plan with
+  non-empty `decomposition.sub_plans`), one paged children ListRuns (100 per
+  page); an ordinary run issues no ListRuns. Memoized per run: the resolved
+  run's ScopeAmendmentRepo.ListByRun and, for a fan-out parent, one GetRun and
+  one ListByRun per child. Nothing is cached across requests;
   `fishhawk_await_watch_events` polls every 3 s, so the cost repeats about 20
   times a minute per waiting session.
 
