@@ -5,11 +5,14 @@ Model-pricing tables and the community-dataset drift alarm.
 The Codex estimates use OpenAI standard short-context prices and the
 30-minute retention rate for cache writes. Fishhawk pins GPT-6.2 Astra
 for Codex reviews. GPT-6.2 Sol and GPT-6.1 Terra are also priced for
-workflows that select them. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+workflows that select them. GPT-6.3 Astra is priced at $8 / $40 / $0.40 cache
+read / $10 30-minute cache write per 1M tokens for workflows that select it
+([model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)).
+[OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
 
 ## Pricing vintage and vendor sources
 
-`pricing.AsOf` is currently **`2026-12-05`**, reconciled against published
+`pricing.AsOf` is currently **`2026-12-11`**, reconciled against published
 standard paid-tier list prices from:
 
 - **Anthropic** (`claude-*`): Anthropic API pricing (5-minute prompt-cache TTL
@@ -26,6 +29,9 @@ standard paid-tier list prices from:
   cached reads at 0.1x input with no separate cache-write fee.
 
 ## Long-context surcharge (documented, not implemented)
+
+GPT-6.3 Astra is priced at its standard short-context base rate only; any
+long-context tier is not modeled (same limitation as the surcharge below).
 
 GPT-6 Astra bills any request whose input exceeds **272K tokens** at 2x
 the input/cache rates and 1.5x the output rate, applied to the full
