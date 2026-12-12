@@ -27,6 +27,7 @@ const fixtureNoDrift = `{
   "gpt-5.6-sol":       {"input_cost_per_token": 5e-6, "output_cost_per_token": 30e-6, "cache_read_input_token_cost": 0.5e-6, "cache_creation_input_token_cost": 6.25e-6},
   "gpt-5.6-terra":     {"input_cost_per_token": 2e-6, "output_cost_per_token": 12e-6, "cache_read_input_token_cost": 0.2e-6, "cache_creation_input_token_cost": 2.5e-6},
   "gpt-5.6-luna":      {"input_cost_per_token": 0.2e-6, "output_cost_per_token": 1.2e-6, "cache_read_input_token_cost": 0.02e-6, "cache_creation_input_token_cost": 0.25e-6},
+  "gpt-6.3-astra": {"input_cost_per_token": 8e-6, "output_cost_per_token": 40e-6, "cache_read_input_token_cost": 0.4e-6, "cache_creation_input_token_cost": 10e-6},
   "gpt-6.2-astra": {"input_cost_per_token": 8e-6, "output_cost_per_token": 40e-6, "cache_read_input_token_cost": 0.4e-6, "cache_creation_input_token_cost": 10e-6},
   "gpt-6.2-sol": {"input_cost_per_token": 2e-6, "output_cost_per_token": 10e-6, "cache_read_input_token_cost": 0.1e-6, "cache_creation_input_token_cost": 2.5e-6},
   "gpt-6.1-terra": {"input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6, "cache_read_input_token_cost": 0.05e-6, "cache_creation_input_token_cost": 1.25e-6},
@@ -148,6 +149,57 @@ func TestCheckDrift_NoReferenceWhenIDAbsent(t *testing.T) {
 			t.Errorf("expected a whole-family no_reference finding for %q (id absent from dataset)", fam)
 		}
 	}
+}
+
+// TestCheckDrift_GPT63AstraCovered proves gpt-6.3-astra is cross-checked
+// field-by-field against its LiteLLM reference id: matching rates yield no
+// finding and exactly its four fields counted OK (every other family is
+// absent from the single-entry dataset and reports a whole-family
+// no_reference, which is not a checked field), and a drifted output is
+// reported high / ours_lower under the reference id.
+func TestCheckDrift_GPT63AstraCovered(t *testing.T) {
+	const matching = `{"gpt-6.3-astra": {"input_cost_per_token": 8e-6, "output_cost_per_token": 40e-6, "cache_read_input_token_cost": 0.4e-6, "cache_creation_input_token_cost": 10e-6}}`
+	const drifted = `{"gpt-6.3-astra": {"input_cost_per_token": 8e-6, "output_cost_per_token": 48e-6, "cache_read_input_token_cost": 0.4e-6, "cache_creation_input_token_cost": 10e-6}}`
+
+	t.Run("matching rates", func(t *testing.T) {
+		r, err := CheckDrift([]byte(matching), "sha", "t")
+		if err != nil {
+			t.Fatalf("CheckDrift: %v", err)
+		}
+		for _, f := range r.Findings {
+			if f.Family == "gpt-6.3-astra" {
+				t.Errorf("unexpected gpt-6.3-astra finding: %+v", f)
+			}
+		}
+		if r.OKFields != 4 {
+			t.Errorf("OKFields = %d, want 4 (gpt-6.3-astra input/output/cache_read/cache_write cross-checked)", r.OKFields)
+		}
+	})
+
+	t.Run("drifted output", func(t *testing.T) {
+		r, err := CheckDrift([]byte(drifted), "sha", "t")
+		if err != nil {
+			t.Fatalf("CheckDrift: %v", err)
+		}
+		var found *DriftFinding
+		for i, f := range r.Findings {
+			if f.Family == "gpt-6.3-astra" && f.Field == "output" {
+				found = &r.Findings[i]
+			}
+		}
+		if found == nil {
+			t.Fatal("missing gpt-6.3-astra/output finding")
+		}
+		if found.Severity != SeverityHigh {
+			t.Errorf("severity = %q, want high (Δ=%.2f%%)", found.Severity, found.PctDelta)
+		}
+		if found.Direction != "ours_lower" {
+			t.Errorf("direction = %q, want ours_lower", found.Direction)
+		}
+		if found.LiteLLMID != "gpt-6.3-astra" {
+			t.Errorf("LiteLLMID = %q, want gpt-6.3-astra", found.LiteLLMID)
+		}
+	})
 }
 
 func TestCheckDrift_BadJSON(t *testing.T) {
