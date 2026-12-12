@@ -5,6 +5,7 @@
 # responder read through repodoc (which cannot list a directory).
 #
 # Usage: scripts/check-adr [ADR_DIR]                (default <repo>/docs/adr)
+#        scripts/check-adr --records-table [ADR_DIR]  include README.md
 #        scripts/check-adr --write-index [ADR_DIR]  regenerate ADR_DIR/index.json
 #   scripts/test-adr injects fixture dirs so the harness never depends on the
 #   committed records.
@@ -68,9 +69,23 @@
 #                    disagrees with the record's front matter; an optional
 #                    field reads absent = [] on BOTH sides)
 #
-# --write-index runs every record check (all but C-index); on any violation it
-# refuses with exit 1 and writes NOTHING. Otherwise it writes index.json
-# (records sorted by id) via a temp file + rename. The optional amends /
+#   C-table         README.md has one exact '## Records' through the next
+#                   level-1/2 heading or EOF. First non-empty line HEADER,
+#                   then DELIM, contiguous rows, then only empty lines.
+#                   Each row has outer pipes and four non-empty cells padded
+#                   by one space each: ID link, escaped title (table_title),
+#                   backticked status, HTTPS issue link (shape only).
+#                   Duplicate paths are invalid. Order is immaterial.
+#   C-table-missing index path has no row (key = docs/adr/ + ID link target)
+#   C-table-extra   row path has no entry
+#   C-table-stale   link text, escaped title or status disagrees with index
+#
+# Compare the table only after clean records and index, by default for the
+# repo and only with --records-table for an explicit ADR_DIR.
+# --write-index checks records only, never reads README.md and skips C-index.
+# On any record violation it refuses with exit 1 and writes NOTHING.
+# Otherwise it writes index.json (records sorted by id) via a temp file
+# + rename. The optional amends /
 # amended_by fields are written only when non-empty, between superseded_by and
 # applies_to, so the 86-odd records without an amendment cost the index no
 # bytes against its 48 KiB index budget.
@@ -78,14 +93,15 @@
 # EXIT CODES (mirroring scripts/check-site-ia): 0 = consistent, or a documented
 # fail-open with a printed reason (ADR_DIR does not exist; ADR_DIR holds no *.md
 # besides README.md and no index.json). 1 = violations. 2 = a FAILED enumeration,
-# read or write (ADR_DIR naming a regular file, an unreadable record) — distinct
-# from 1, so the gate never reports a clean tree it did not read.
+# read or write (including an unreadable or non-regular README.md in table
+# mode), or bad usage (unknown, repeated or combined flags, extra arguments).
 #
 # Stdlib only (no PyYAML), python 3.8-compatible.
 import datetime
 import json
 import os
 import re
+import stat
 import sys
 
 KNOWN_KEYS = ("id", "title", "status", "date", "issue",
@@ -305,7 +321,7 @@ def stem_bounded(stem, body):
 
 
 def check_records(records):
-    """Every record check except C-index. Returns a list of violations."""
+    """Record checks only. The index and Records table are checked separately."""
     out = []
     for rec in records:
         out.extend(rec["errors"])
@@ -501,7 +517,7 @@ def check_index(index_path, records):
                         "index.json is missing but %d record(s) exist "
                         "(regenerate with scripts/check-adr --write-index)"
                         % len(records)))
-        return out
+        return out, {}
     try:
         with open(index_path, encoding="utf-8") as fh:
             raw = fh.read()
@@ -510,12 +526,12 @@ def check_index(index_path, records):
     try:
         doc = json.loads(raw)
     except ValueError as exc:
-        return [(index_path, "C-index", "not valid JSON: %s" % exc)]
+        return [(index_path, "C-index", "not valid JSON: %s" % exc)], {}
     if not isinstance(doc, dict) or doc.get("schema_version") != INDEX_SCHEMA \
             or not isinstance(doc.get("records"), list):
         return [(index_path, "C-index",
                  "expected an object with schema_version '%s' and a records "
-                 "list" % INDEX_SCHEMA)]
+                 "list" % INDEX_SCHEMA)], {}
     entries = {}
     for n, entry in enumerate(doc["records"]):
         if not isinstance(entry, dict) or not entry_keys_ok(entry) \
@@ -564,6 +580,145 @@ def check_index(index_path, records):
                             % (path, field,
                                json.dumps(have, ensure_ascii=False),
                                json.dumps(want, ensure_ascii=False))))
+    return out, entries
+
+
+HEADER = "| ID | Title | Status | Issue |"
+DELIM = "|---|---|---|---|"
+ROW = "| [ADR-NNN](NNN-slug.md) | Title | `status` | [#N](https://...) |"
+
+
+def table_title(title):
+    r"""Reversible single-line spelling of the exact index string.
+
+    Empty is \e. Escape \ and | as \\ and \|. Use lowercase \uXXXX for
+    first/last spaces, all other whitespace except interior ASCII spaces,
+    controls and lone surrogates. Literal escape sequences thus stay distinct.
+    """
+    result = []
+    for i, ch in enumerate(title):
+        if ch in "\\|":
+            result.append("\\" + ch)
+        elif (ch.isspace() and (ch != " " or i in (0, len(title) - 1))
+              or ord(ch) < 32 or 127 <= ord(ch) <= 159
+              or 0xd800 <= ord(ch) <= 0xdfff):
+            result.append("\\u%04x" % ord(ch))
+        else:
+            result.append(ch)
+    return "".join(result) or r"\e"
+
+
+def parse_row(line):
+    parts = re.split(r"(?<!\\)\|", line)
+    if len(parts) != 6 or parts[0] or parts[-1]:
+        raise ValueError(r"expected four cells between outer pipes (escape | as \|)")
+    cells = []
+    for cell in parts[1:-1]:
+        inner = cell.strip()
+        if not inner or cell != " " + inner + " ":
+            raise ValueError("each non-empty cell needs exactly one space on each side")
+        cells.append(inner)
+    link = re.fullmatch(r"\[([^\[\]]+)\]\(([^()\s]+)\)", cells[0])
+    if not link:
+        raise ValueError("expected an ID link")
+    status = re.fullmatch(r"`([^`\s]+)`", cells[2])
+    if not status:
+        raise ValueError("expected a backticked status")
+    if not re.fullmatch(r"\[#[1-9][0-9]*\]\(https://[^()\s]+\)", cells[3]):
+        raise ValueError("expected an HTTPS Issue link with a positive issue number")
+    return "docs/adr/" + link[2], link[1], cells[1], status[1]
+
+
+def read_table(readme_path):
+    # Validate the opened descriptor, then read that same file. Even opening
+    # a FIFO must not block. Preserve CRs for the exact line comparisons.
+    fd = os.open(readme_path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        with os.fdopen(fd, encoding="utf-8", newline="", closefd=False) as fh:
+            return fh.read().split("\n")
+    finally:
+        os.close(fd)
+
+
+def check_table(readme_path, entries):
+    out = []
+
+    def error(message, cls="C-table"):
+        out.append((readme_path, cls, message + "; edit the Records row in README.md "
+                    "to match index.json, which is generated from the records "
+                    "and never from the table"))
+
+    try:
+        lines = read_table(readme_path)
+    except (OSError, UnicodeDecodeError) as exc:
+        if isinstance(exc, FileNotFoundError) and not os.path.lexists(readme_path):
+            error("README.md is missing and must carry the '## Records' table")
+            return out
+        raise ReadFailure("reading %s FAILED: %s" % (readme_path, exc))
+
+    headings = [i for i, line in enumerate(lines) if line == "## Records"]
+    if not headings:
+        error("missing '## Records' heading")
+        return out
+    if len(headings) > 1:
+        error("repeated '## Records' heading on lines %s"
+              % ", ".join(str(i + 1) for i in headings))
+        return out
+
+    start = headings[0] + 1
+    end = next((i for i in range(start, len(lines))
+                if re.match(r"^ {0,3}#{1,2}(?:[ \t]|$)", lines[i])), len(lines))
+    while start < end and lines[start] == "":
+        start += 1
+    if start == end:
+        error("'## Records' holds no table, expected header " + HEADER)
+        return out
+    if lines[start] != HEADER:
+        error("line %d: expected header %s" % (start + 1, HEADER))
+        return out
+    if start + 1 == end or lines[start + 1] != DELIM:
+        error("line %d: expected delimiter %s" % (start + 2, DELIM))
+        return out
+
+    seen = {}
+    ended = False
+    for i in range(start + 2, end):
+        line = lines[i]
+        n = i + 1
+        if line == "":
+            ended = True
+            continue
+        if ended:
+            error("line %d: unexpected content after the Records table "
+                  "(the section holds only the table, ended by a blank line)" % n)
+            continue
+        try:
+            path, rid, title, status = parse_row(line)
+        except ValueError as exc:
+            error("line %d: %s, expected %s" % (n, exc, ROW))
+            continue
+        if path in seen:
+            error("line %d: duplicate row for %s (first on line %d)"
+                  % (n, path, seen[path]))
+            continue
+        seen[path] = n
+        if path not in entries:
+            error("line %d: no index entry for %s" % (n, path), "C-table-extra")
+            continue
+        entry = entries[path]
+        for field, have, want in (("id", rid, entry["id"]),
+                                  ("title", title, table_title(entry["title"])),
+                                  ("status", status, entry["status"])):
+            if have != want:
+                error("line %d: %s field '%s' is %s but expected %s"
+                      % (n, path, field, json.dumps(have), json.dumps(want)),
+                      "C-table-stale")
+
+    for path, entry in entries.items():
+        if path not in seen:
+            error("missing row for %s (%s)" % (path, entry["id"]), "C-table-missing")
     return out
 
 
@@ -573,15 +728,19 @@ def report(violations):
 
 
 def main(argv):
-    write = False
-    args = list(argv)
-    if args and args[0] == "--write-index":
-        write = True
-        args = args[1:]
-    if len(args) > 1:
-        print("usage: scripts/check-adr [--write-index] [ADR_DIR]",
+    flags = []
+    for arg in argv:
+        if not arg.startswith("--"):
+            break
+        flags.append(arg)
+    args = argv[len(flags):]
+    if (len(args) > 1 or len(flags) > 1
+            or any(flag not in ("--write-index", "--records-table") for flag in flags)):
+        print("usage: scripts/check-adr [--write-index | --records-table] [ADR_DIR]",
               file=sys.stderr)
         return 2
+    write = "--write-index" in flags
+    table_mode = "--records-table" in flags or not args
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     adr_dir = args[0] if args else os.path.join(repo, "docs", "adr")
     index_path = os.path.join(adr_dir, "index.json")
@@ -648,7 +807,13 @@ def main(argv):
         return 0
 
     try:
-        violations.extend(check_index(index_path, records))
+        index_errors, entries = check_index(index_path, records)
+        violations.extend(index_errors)
+        readme_path = os.path.join(adr_dir, "README.md")
+        table_errors = None
+        if table_mode and not violations:
+            table_errors = check_table(readme_path, entries)
+            violations.extend(table_errors)
     except ReadFailure as exc:
         print("check-adr: %s — refusing to report a clean tree" % exc,
               file=sys.stderr)
@@ -656,11 +821,19 @@ def main(argv):
 
     if violations:
         report(violations)
-        print("check-adr: %d violation(s) in %s" % (len(violations), adr_dir),
-              file=sys.stderr)
+        summary = "check-adr: %d violation(s) in %s" % (len(violations), adr_dir)
+        if table_mode and table_errors is None:
+            summary += ("; the Records table was not compared (it is compared once "
+                        "the record and index checks pass)")
+        print(summary, file=sys.stderr)
         return 1
-    print("check-adr: %d record(s) consistent with %s"
-          % (len(records), index_path))
+    summary = "check-adr: %d record(s) consistent with %s" % (len(records), index_path)
+    if table_errors is not None:
+        summary += "; the Records table in %s agrees (%d row(s))" % (readme_path, len(entries))
+    else:
+        summary += ("; the Records table was not compared (pass --records-table "
+                    "to compare it for an explicit ADR_DIR)")
+    print(summary)
     return 0
 
 

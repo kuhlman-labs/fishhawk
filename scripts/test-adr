@@ -16,7 +16,7 @@
 # stripped as an italic placeholder), and applies_to ["infra/terraform/**"]
 # whose stem its body names. index.json is a HAND-WRITTEN literal, never one
 # produced by --write-index, so a broken writer and a broken checker cannot
-# agree. Every mutation goes through `subst`, which FAILS the harness when the
+# agree. Literal substitutions go through `subst`, which FAILS the harness when the
 # text it replaces is absent, so a mutation that did not land is a setup
 # failure and never a silent false PASS.
 #
@@ -152,10 +152,59 @@
 #        locale and LC_ALL=C.
 #   CF50 `len(title) > TITLE_MAX_CHARS` → `>=` → h49 RED (exactly 100 code
 #        points is then refused).
-#   Not counterfactual-run: the unterminated-front-matter branch (deleting it
+#   Earlier cases not counterfactual-run: unterminated front matter (deleting it
 #   crashes on close=None rather than greening — h16a still RED via no tag),
 #   the index not-JSON and entry-shape branches (h30a/h30c assert them), and
 #   the write-failure branch (h31b asserts it).
+#   E97.52 / #5061 Records table. Each mutation ran the full harness on
+#   a scratch copy, restored with cmp. The two good rows remain in place
+#   for malformed extras, so a skipped line cannot trigger a missing row.
+#   CF51 omit status comparison → h51 RED, exit 0 (only alpha's cell says
+#        accepted, both authoritative values say superseded).
+#   CF52 omit title comparison → h52 RED, exit 0 (only beta's cell is plural).
+#   CF53 omit ID comparison → h53 RED, exit 0 (ADR-009 still targets alpha).
+#   CF54 drop missing check → h54a RED, exit 0 (only beta's row removed).
+#   CF55 drop extra diagnostic → h54b RED, exit 0 (canonical ghost).
+#   CF56 allow overwrite → h55 RED, exit 0 (identical beta copy).
+#   CF57 skip non-pipe lines → h56b/h56d RED, exit 0 (ghost and duplicate
+#        beta each lack the opening pipe).
+#   CF58 strip lines → h56a/h56c RED, C-table-extra (leading/trailing
+#        whitespace lost, ghost now keyed).
+#   CF59 ignore padding → h56e RED, C-table-extra (double-padded ghost).
+#   CF60 allow bare status → h56f RED, C-table-extra (unquoted ghost status).
+#   CF61 split every pipe → h50 RED, C-table and C-table-missing (escaped
+#        title pipe split beta's row).
+#   CF62 omit pipe escaping → h50 RED, C-table-stale (Beta \| decision
+#        compared with Beta | decision).
+#   CF63 ignore trailing content → h56h RED, exit 0 (ghost after blank).
+#   CF64 read through EOF → h1t RED, four unexpected lines from Status unknown.
+#   CF65 use first pipe line → h1t RED, header error on Field semantics.
+#   CF66 omit header check → h58 RED, exit 0 (columns reordered).
+#   CF67 skip to first pipe → h58c RED, exit 0 (intervening prose).
+#   CF68 omit delimiter check → h58b RED, exit 0 (spaced delimiter).
+#   CF69 ignore absent heading → h57 RED, exit 0 (renamed Records).
+#   CF70 take first heading → h57b RED, exit 0 (second table outside it).
+#   CF71 ignore missing README → h59 RED, exit 0 (records and index intact).
+#   CF72 swallow read errors → h60a/h60b RED, exit 0 (directory, bad UTF-8).
+#   CF73 omit regular-file check → h60c RED, exit 1 (FIFO read as empty).
+#   CF74 remove isolation → h9t/h10t/h11t/h29t/h30at–h30dt/h43t/h44t
+#        RED, table tags and no skip (rejected beta or unkeyed rows
+#        alongside each index failure).
+#   CF75 isolate only index errors → h47t RED, C-table-stale and no skip
+#        (long ADR-119 title, clean index, rejected beta).
+#   CF76 delete table call → h1t RED (no agrees), h51–h59 RED (isolated
+#        README defects all exited 0).
+#   CF77 force table mode → h1n RED, exit 1 (stale beta, explicit dir).
+#   CF78 require flag → h64 RED, exit 0 (stale beta, no arguments).
+#   CF79 make writer check regenerated entries → h61a RED, exit 1 (beta
+#        rejected vs proposed before writing and accepted after regeneration).
+#   CF80 add blocking read open in writer → h61b RED, watchdog 124 on FIFO.
+#        This does not rule out an ignored nonblocking open.
+#   CF81 parse unknown flag as directory → h63b RED, exit 0 (typo absent).
+#   CF82 allow combined flags → h63a RED, exit 0 and changed index bytes
+#        (hand-written index differs in layout from writer output).
+#   CF83 drop Issue shape → h56i RED, C-table-extra (plain #3 on ghost).
+#   CF84 skip unlinked ID → h56j RED, exit 0 (plain ADR-003 on ghost).
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
@@ -184,7 +233,7 @@ run_check() {
 }
 
 # run_check_bounded <args> — run_check under a 5s watchdog, for the timing
-# guards (h36/h36b). python3's subprocess.run(timeout=...) KILLS the child and
+# guards and FIFO cases. python3's subprocess.run(timeout=...) KILLS the child and
 # waits for it on expiry; the watchdog then prints a reason and exits 124, so a
 # pathological regex fails the case instead of hanging the harness. The bound
 # is >1000x the passing runtime (loaded-host headroom), so it is not a
@@ -290,15 +339,52 @@ write_index() {
 EOF
 }
 
-# fixture <name> — build the valid base fixture into $tmproot/<name>, echo it.
+header='| ID | Title | Status | Issue |'
+delim='|---|---|---|---|'
+alpha='| [ADR-001](001-alpha.md) | Alpha decision | `superseded` | [#1](https://example.invalid/issues/1) |'
+beta='| [ADR-002](002-beta.md) | Beta decision | `accepted` | [#2](https://example.invalid/issues/2) |'
+ghost='| [ADR-003](003-ghost.md) | Ghost | `accepted` | [#3](https://example.invalid/issues/3) |'
+
+# fixture <name> — the Records heading is line 9, data lines 13 and 14.
+# The unrelated tables on both sides pin the section boundaries.
 fixture() {
   local d="$tmproot/$1"
   mkdir -p "$d"
-  echo "# Fixture README — exempt from the stray-file check" > "$d/README.md"
+  cat > "$d/README.md" <<END
+# Fixture README — exempt from the stray-file check
+
+## Field semantics
+
+| Key | Meaning |
+|---|---|
+| id | Record identifier |
+
+## Records
+
+$header
+$delim
+$alpha
+$beta
+
+## Status unknown
+
+$header
+$delim
+$ghost
+END
   write_alpha "$d"
   write_beta "$d"
   write_index "$d"
   printf '%s' "$d"
+}
+
+insert_row() {
+  local anchor='[#2](https://example.invalid/issues/2) |'$'\n'
+  subst "$1/README.md" "$anchor" "$anchor$2"$'\n'
+}
+
+plant_stale_row() {
+  subst "$1/README.md" '`accepted` | [#2]' '`rejected` | [#2]'
 }
 
 # A standalone third record (no supersede links) plus its index entry, for
@@ -324,6 +410,7 @@ EOF
   subst "$1/index.json" '"applies_to": ["infra/terraform/**"]}' \
     '"applies_to": ["infra/terraform/**"]},
     {"id": "'"$2"'", "title": "Gamma decision", "path": "docs/adr/003-gamma.md", "status": "accepted", "supersedes": [], "superseded_by": [], "applies_to": []}'
+  insert_row "$1" "| [$2](003-gamma.md) | Gamma decision | \`accepted\` | [#3](https://example.invalid/issues/3) |"
 }
 
 # add_numbered <dir> <NNN> <title> — a standalone record <NNN>-delta.md (id
@@ -353,6 +440,7 @@ EOF
   subst "$1/index.json" '"applies_to": ["infra/terraform/**"]}' \
     '"applies_to": ["infra/terraform/**"]},
     {"id": "ADR-'"$2"'", "title": "'"$3"'", "path": "docs/adr/'"$2"'-delta.md", "status": "accepted", "supersedes": [], "superseded_by": [], "applies_to": []}'
+  insert_row "$1" "| [ADR-$2]($2-delta.md) | $3 | \`accepted\` | [#$2](https://example.invalid/issues/$2) |"
 }
 
 # expect_only <case> <class> <needle>... — exit 1, ONLY [<class>] tags in the
@@ -376,14 +464,50 @@ expect_only() {
   pass "$c"
 }
 
-# expect_has <case> <class> <needle> — exit 1 and a [<class>] line naming the
-# needle, other classes TOLERATED (for a malformed index entry, which is by
-# construction unkeyed and so also leaves its record without an entry).
-expect_has() {
+# An unkeyed malformed entry can also cause C-index-missing. No other
+# family of diagnostics is allowed, even alongside the requested needle.
+expect_index_only() {
   if [ "$status" -ne 1 ]; then
     fail "$1: exited $status (expected 1); output: $out"
+  elif printf '%s\n' "$out" | grep -oE '\[C-[a-z-]+\]' | grep_q -Ev '^\[C-index(-(missing|extra|stale))?\]$'; then
+    fail "$1: non-index diagnostic; output: $out"
   elif ! printf '%s\n' "$out" | grep -F -- "[$2]" | grep_q -F -- "$3"; then
     fail "$1: no [$2] line names '$3'; output: $out"
+  else
+    pass "$1"
+  fi
+}
+
+# expect_tags <case> '<sorted tags>' <needle>... — exact multi-class set.
+expect_tags() {
+  local c="$1" expected="$2" tags n; shift 2
+  tags="$(printf '%s\n' "$out" | grep -oE '\[C-[a-z-]+\]' | LC_ALL=C sort -u | tr '\n' ' ')"
+  if [ "$status" -ne 1 ] || [ "$tags" != "$expected " ]; then
+    fail "$c: expected exit 1 and $expected, got $status and $tags; output: $out"; return
+  fi
+  for n in "$@"; do
+    if ! printf '%s\n' "$out" | grep_q -F -- "$n"; then
+      fail "$c: output lacks '$n'; output: $out"; return
+    fi
+  done
+  pass "$c"
+}
+
+# Reuse the failed fixture with a competing table defect. Check both the
+# original diagnostics and the explicit skip, including record-only h47t.
+isolation() {
+  local c="$1" assertion="$2"; shift 2
+  plant_stale_row "$d"
+  run_check --records-table "$d"
+  "$assertion" "$c: isolated diagnostics" "$@"
+  if ! printf '%s\n' "$out" | grep_q -F 'Records table was not compared'; then
+    fail "$c: missing table skip; output: $out"
+  fi
+}
+
+expect_error() {
+  if [ "$status" -ne 2 ] || ! printf '%s\n' "$out" | grep_q -F -- "$2"; then
+    fail "$1: expected exit 2 and '$2', got $status; output: $out"
   else
     pass "$1"
   fi
@@ -403,6 +527,17 @@ expect_ok() {
 # --- h1: the valid fixture -----------------------------------------------------
 d="$(fixture h1)"; run_check "$d"
 expect_ok "h1: valid fixture exits 0 and names 2 records" "2 record(s) consistent"
+
+d="$(fixture h1t)"; run_check --records-table "$d"
+expect_ok "h1t: only the Records table counts" "agrees (2 row(s))"
+d="$(fixture h1u)"
+subst "$d/README.md" "$alpha"$'\n'"$beta" "$beta"$'\n'"$alpha"
+subst "$d/README.md" '[#1](https://example.invalid/issues/1)' '[#42](https://other.invalid/example)'
+subst "$d/README.md" '## Status unknown' '   # Status unknown'
+run_check --records-table "$d"
+expect_ok "h1u: reordered rows, unrelated Issue URL and level-1 boundary" "agrees (2 row(s))"
+d="$(fixture h1n)"; plant_stale_row "$d"; run_check "$d"
+expect_ok "h1n: explicit directory keeps the old contract" "Records table was not compared"
 
 # --- h2: missing status (C-status-present) -------------------------------------
 d="$(fixture h2)"; subst "$d/001-alpha.md" $'status: superseded\n' ''
@@ -454,6 +589,7 @@ d="$(fixture h9)"
 subst "$d/index.json" ',
     {"id": "ADR-002", "title": "Beta decision", "path": "docs/adr/002-beta.md", "status": "accepted", "supersedes": ["ADR-001"], "superseded_by": [], "applies_to": ["infra/terraform/**"]}' ''
 run_check "$d"; expect_only "h9: index omits a record" C-index-missing "index.json" "002-beta.md"
+isolation h9t expect_only C-index-missing "index.json" "002-beta.md"
 
 # --- h10: index lists a missing file (C-index-extra) ----------------------------
 d="$(fixture h10)"
@@ -461,11 +597,13 @@ subst "$d/index.json" '"applies_to": ["infra/terraform/**"]}' \
   '"applies_to": ["infra/terraform/**"]},
     {"id": "ADR-003", "title": "Ghost", "path": "docs/adr/003-ghost.md", "status": "accepted", "supersedes": [], "superseded_by": [], "applies_to": []}'
 run_check "$d"; expect_only "h10: index lists a missing file" C-index-extra "index.json" "003-ghost.md"
+isolation h10t expect_only C-index-extra "index.json" "003-ghost.md"
 
 # --- h11: index disagrees on status (C-index-stale) -----------------------------
 d="$(fixture h11)"
 subst "$d/index.json" '"path": "docs/adr/002-beta.md", "status": "accepted"' '"path": "docs/adr/002-beta.md", "status": "proposed"'
 run_check "$d"; expect_only "h11: index stale on status" C-index-stale "002-beta.md" "'status'"
+isolation h11t expect_only C-index-stale "002-beta.md" "'status'"
 
 # --- h12: accepted with a placeholder-only Decision (C-accepted) ----------------
 d="$(fixture h12)"; subst "$d/002-beta.md" '**Accepted 2026-05-01.** Y replaces ADR-001.' '_To be recorded._'
@@ -601,20 +739,25 @@ run_check "$d"; expect_ok "h28: acceptance in a SECOND Decision section passes" 
 # --- h29: index.json missing while records exist (C-index-missing) -------------
 d="$(fixture h29)"; rm "$d/index.json"
 run_check "$d"; expect_only "h29: missing index.json" C-index-missing "index.json is missing"
+isolation h29t expect_only C-index-missing "index.json is missing"
 
 # --- h30: malformed index.json (C-index) ----------------------------------------
 d="$(fixture h30a)"; printf '{ not json' > "$d/index.json"
 run_check "$d"; expect_only "h30a: index.json not JSON" C-index "not valid JSON"
+isolation h30at expect_only C-index "not valid JSON"
 d="$(fixture h30b)"; subst "$d/index.json" '"adr-index-v1"' '"adr-index-v0"'
 run_check "$d"; expect_only "h30b: wrong schema_version" C-index "schema_version"
+isolation h30bt expect_only C-index "schema_version"
 d="$(fixture h30c)"; subst "$d/index.json" '{"id": "ADR-001", "title": "Alpha decision", ' '{"id": "ADR-001", '
 # A malformed entry is unkeyed, so its record ALSO reports C-index-missing.
-run_check "$d"; expect_has "h30c: entry missing a field" C-index "records[0]"
+run_check "$d"; expect_index_only "h30c: entry missing a field" C-index "records[0]"
+isolation h30ct expect_index_only C-index "records[0]"
 d="$(fixture h30d)"
 subst "$d/index.json" '"applies_to": ["infra/terraform/**"]}' \
   '"applies_to": ["infra/terraform/**"]},
     {"id": "ADR-002", "title": "Beta decision", "path": "docs/adr/002-beta.md", "status": "accepted", "supersedes": ["ADR-001"], "superseded_by": [], "applies_to": ["infra/terraform/**"]}'
 run_check "$d"; expect_only "h30d: duplicate path entry" C-index "duplicate entry"
+isolation h30dt expect_only C-index "duplicate entry"
 
 # --- h31: unreadable / unwritable index.json -> exit 2 --------------------------
 d="$(fixture h31)"; rm "$d/index.json"; mkdir "$d/index.json"
@@ -792,13 +935,15 @@ run_check "$d"; expect_only "h42: amends given a scalar" C-grammar "003-gamma.md
 d="$(amend_fixture h43)"
 subst "$d/index.json" '"superseded_by": [], "amends": ["ADR-002"], "applies_to": []}' '"superseded_by": [], "applies_to": []}'
 run_check "$d"; expect_only "h43: index entry omits a record's amends" C-index-stale "003-gamma.md" "'amends'"
+isolation h43t expect_only C-index-stale "003-gamma.md" "'amends'"
 
 # h44: an index entry carrying an unknown key beside the optional ones
 # (C-index key-set check). A malformed entry is unkeyed, so its record ALSO
 # reports C-index-missing (the h30c shape).
 d="$(amend_fixture h44)"
 subst "$d/index.json" '"amends": ["ADR-002"], "applies_to": []}' '"amends": ["ADR-002"], "owner": "someone", "applies_to": []}'
-run_check "$d"; expect_has "h44: index entry with an unknown key beside amends" C-index "plus optionally amends, amended_by"
+run_check "$d"; expect_index_only "h44: index entry with an unknown key beside amends" C-index "plus optionally amends, amended_by"
+isolation h44t expect_index_only C-index "plus optionally amends, amended_by"
 
 # h45: a valid reciprocal amendment, index keys only on the two linked entries.
 d="$(amend_fixture h45)"; run_check "$d"
@@ -841,6 +986,7 @@ repeat_str() { local i=0 r=""; while [ "$i" -lt "$2" ]; do r="$r$1"; i=$((i + 1)
 # title. Its index entry matches, so only the title rule can fire.
 d="$(fixture h47)"; add_numbered "$d" 119 "$(repeat_str a 101)"
 run_check "$d"; expect_only "h47: ADR-119 with a 101-character title" C-title-length "119-delta.md" "101 characters"
+isolation h47t expect_only C-title-length "119-delta.md" "101 characters"
 
 # h48: ADR-118 (the last grandfathered record) with a 249-character title.
 d="$(fixture h48)"; add_numbered "$d" 118 "$(repeat_str a 249)"
@@ -850,6 +996,183 @@ run_check "$d"; expect_ok "h48: grandfathered ADR-118 with a 249-character title
 # pins both the inclusive boundary and code-point (not byte) counting.
 d="$(fixture h49)"; add_numbered "$d" 119 "$(repeat_str é 100)"
 run_check "$d"; expect_ok "h49: ADR-119 with exactly 100 'é' (200 bytes) passes" "3 record(s) consistent"
+
+# --- h50: independent JSON inputs, canonical single-line cells and near misses.
+# Backslashes in the record and index are JSON escapes. In the table, \e
+# denotes empty, \\ and \| denote literals, and \uXXXX uses lowercase hex.
+title_case() {
+  local d
+  d="$(fixture "$1")"
+  subst "$d/002-beta.md" '"Beta decision"' "$2"
+  subst "$d/index.json" '"Beta decision"' "$2"
+  subst "$d/README.md" 'Beta decision' "$3"
+  run_check --records-table "$d"
+  expect_ok "$1: exact title spelling" "agrees (2 row(s))"
+  subst "$d/README.md" "$3" "$4"
+  run_check --records-table "$d"
+  expect_only "$1: stale spelling" C-table-stale "002-beta.md" "'title'"
+}
+title_case h50  '"Beta | decision"' 'Beta \| decision' 'Beta \\\| decision'
+title_case h50a '" Beta "' '\u0020Beta\u0020' 'Beta'
+title_case h50b '"B\r\ne\nt\ra"' 'B\u000d\u000ae\u000at\u000da' 'B\\u000d\u000ae\u000at\u000da'
+title_case h50c '"\\u000a\\|\\e\\"' '\\u000a\\\|\\e\\' '\u000a\\\|\\e\\'
+title_case h50d '""' '\e' '\\e'
+title_case h50e '"\tA\u00a0B\u2028C\u3000"' '\u0009A\u00a0B\u2028C\u3000' '\u0009A\u00a0B\u2028C'
+title_case h50f '"A\u0000\u007f\ud800"' 'A\u0000\u007f\ud800' 'A\u0000\u007f'
+
+# h51-h55: only the README changes. Key on link target, never link text.
+d="$(fixture h51)"; subst "$d/README.md" '`superseded`' '`accepted`'
+run_check --records-table "$d"
+expect_only "h51: ADR-001 stale status" C-table-stale README.md 'line 13' 001-alpha.md "'status'" '"accepted"' '"superseded"' 'edit the Records row'
+
+d="$(fixture h52)"; subst "$d/README.md" 'Beta decision' 'Beta decisions'
+run_check --records-table "$d"
+expect_only "h52: stale title" C-table-stale 002-beta.md "'title'" '"Beta decisions"' '"Beta decision"'
+
+d="$(fixture h53)"; subst "$d/README.md" '[ADR-001]' '[ADR-009]'
+run_check --records-table "$d"
+expect_only "h53: stale link text" C-table-stale 001-alpha.md "'id'" '"ADR-009"' '"ADR-001"'
+
+d="$(fixture h54a)"; subst "$d/README.md" "$beta"$'\n' ''
+run_check --records-table "$d"
+expect_only "h54a: missing row" C-table-missing 002-beta.md ADR-002
+d="$(fixture h54b)"; insert_row "$d" "$ghost"
+run_check --records-table "$d"
+expect_only "h54b: extra row" C-table-extra 'line 15' 003-ghost.md
+d="$(fixture h54c)"; subst "$d/README.md" 001-alpha.md 001-alfa.md
+run_check --records-table "$d"
+expect_tags "h54c: wrong link target" '[C-table-extra] [C-table-missing]' \
+  '[C-table-extra] line 13: no index entry for docs/adr/001-alfa.md' \
+  '[C-table-missing] missing row for docs/adr/001-alpha.md'
+
+d="$(fixture h55)"; insert_row "$d" "$beta"
+run_check --records-table "$d"
+expect_only "h55: repeated path" C-table duplicate 'line 14' 'line 15' 002-beta.md
+
+d="$(fixture h55b)"; insert_row "$d" "${beta/Beta decision/Different}"
+run_check --records-table "$d"
+expect_only "h55b: duplicate is never compared twice" C-table duplicate 'line 14' 'line 15'
+
+# h56: leave both valid rows in place. Skipping a malformed line would
+# succeed, accepting a malformed ghost would report C-table-extra.
+bad_row() {
+  local d
+  d="$(fixture "$1")"; insert_row "$d" "$2"
+  run_check --records-table "$d"
+  expect_only "$1: malformed data row" C-table 'line 15:' "$3" '[ADR-NNN](NNN-slug.md)'
+}
+bad_row h56a "  $ghost" 'outer pipes'
+bad_row h56b "${ghost#|}" 'outer pipes'
+bad_row h56c "$ghost " 'outer pipes'
+bad_row h56d "${beta#|}" 'outer pipes'
+bad_row h56e "${ghost/Ghost/ Ghost}" 'one space'
+bad_row h56f "${ghost/\`accepted\`/accepted}" 'backticked status'
+bad_row h56g "${ghost/Ghost/Gho|st}" 'escape |'
+d="$(fixture h56h)"; insert_row "$d" $'\n'"$ghost"
+run_check --records-table "$d"
+expect_only "h56h: after blank line" C-table 'line 16:' 'unexpected content'
+bad_row h56i '| [ADR-003](003-ghost.md) | Ghost | `accepted` | #3 |' 'Issue link'
+bad_row h56j "${ghost/\[ADR-003\](003-ghost.md)/ADR-003}" 'ID link'
+bad_row h56k "$ghost"$'\r' 'outer pipes'  # only this data row has CRLF
+bad_row h56l "${ghost%|}" 'outer pipes'
+bad_row h56m "${ghost/Ghost/}" 'non-empty'
+bad_row h56n "${ghost/ Ghost/Ghost}" 'one space'
+
+d="$(fixture h56o)"; insert_row "$d" '### Nested'
+run_check --records-table "$d"
+expect_only 'h56o: level-3 heading inside body' C-table 'line 15:' 'outer pipes'
+
+# h57-h59: malformed section structure, header, delimiter and missing file.
+table_error() {
+  run_check --records-table "$d"
+  expect_only "$1" C-table README.md "${@:2}"
+}
+d="$(fixture h57)"; subst "$d/README.md" '## Records' '## Record list'
+table_error 'h57: missing heading' '## Records'
+d="$(fixture h57b)"
+printf '\n## Records\n\n%s\n%s\n%s\n' "$header" "$delim" "$ghost" >> "$d/README.md"
+table_error 'h57b: repeated heading' '## Records' 'lines 9, 22'
+d="$(fixture h57c)"
+table="$header"$'\n'"$delim"$'\n'"$alpha"$'\n'"$beta"
+subst "$d/README.md" "$table" ''
+table_error 'h57c: empty section' 'holds no table' "$header"
+d="$(fixture h58)"; subst "$d/README.md" "$table" "${table/$header/| ID | Status | Title | Issue |}"
+table_error 'h58: reordered header' 'line 11' header "$header"
+d="$(fixture h58b)"; subst "$d/README.md" "$delim"$'\n'"$alpha" '| --- | --- | --- | --- |'$'\n'"$alpha"
+table_error 'h58b: noncanonical delimiter' 'line 12' delimiter "$delim"
+d="$(fixture h58c)"; subst "$d/README.md" '## Records' $'## Records\nProse'
+table_error 'h58c: intervening prose' 'line 10' header "$header"
+d="$(fixture h58d)"; subst "$d/README.md" "$table"$'\n\n' "$header"$'\n'
+table_error 'h58d: section ends at header' 'line 12' delimiter "$delim"
+d="$(fixture h59)"; rm "$d/README.md"
+table_error 'h59: absent README' 'README.md is missing' '## Records'
+
+# h60: read failures are distinct from table violations.
+d="$(fixture h60a)"; rm "$d/README.md"; mkdir "$d/README.md"
+run_check --records-table "$d"; expect_error 'h60a: directory' 'FAILED: not a regular file'
+d="$(fixture h60b)"; printf '\xff\xfe' > "$d/README.md"
+run_check --records-table "$d"; expect_error 'h60b: invalid UTF-8' 'FAILED:'
+d="$(fixture h60c)"; rm "$d/README.md"; mkfifo "$d/README.md" || exit 3
+run_check_bounded --records-table "$d"; expect_error 'h60c: FIFO' 'not a regular file'
+d="$(fixture h60d)"; rm "$d/README.md"; ln -s absent "$d/README.md" || exit 3
+run_check --records-table "$d"; expect_error 'h60d: dangling symlink' 'FAILED:'
+
+# Replace the pathname at fstat. The opened file still has the stale row,
+# but a second open would silently read the clean replacement.
+d="$(fixture h60e)"; cp "$d/README.md" "$d/clean"; plant_stale_row "$d"
+out="$(python3 -I - "$CHECK" "$d" 2>&1 <<'PY'
+import os, runpy, sys
+main = runpy.run_path(sys.argv[1])["main"]
+directory = sys.argv[2]
+path = os.path.join(directory, "README.md")
+original = os.stat(path)
+fstat = os.fstat
+
+def swap(fd):
+    info = fstat(fd)
+    if os.path.samestat(info, original) and os.path.exists(os.path.join(directory, "clean")):
+        os.replace(os.path.join(directory, "clean"), path)
+    return info
+
+os.fstat = swap
+sys.exit(main(["--records-table", directory]))
+PY
+)"
+status=$?
+if [ -e "$d/clean" ]; then fail "h60e: README descriptor never checked"; fi
+expect_only 'h60e: read validated descriptor' C-table-stale 002-beta.md '"rejected"'
+
+# h61a: disagreement with BOTH old and new index, bytes unchanged.
+d="$(fixture h61a)"; plant_stale_row "$d"
+subst "$d/index.json" '"status": "accepted"' '"status": "proposed"'
+cp "$d/README.md" "$d/before"
+run_check --write-index "$d"; expect_ok 'h61a: writer accepts disagreement' wrote
+cmp -s "$d/before" "$d/README.md" || fail 'h61a: README bytes changed'
+run_check "$d"; expect_ok 'h61a: regenerated index agrees' consistent
+run_check --records-table "$d"
+expect_only 'h61a: row stays stale' C-table-stale 002-beta.md "'status'" '"rejected"' '"accepted"'
+
+# h61b proves bounded success without blocking or refusing on a FIFO.
+# It cannot detect a nonblocking open that ignores the result.
+d="$(fixture h61b)"; rm "$d/README.md"; mkfifo "$d/README.md" || exit 3
+run_check_bounded --write-index "$d"; expect_ok 'h61b: writer succeeds with FIFO' wrote
+run_check "$d"; expect_ok 'h61b: index agrees' consistent
+
+# h63: reject invalid invocations before any fail-open or index write.
+usage='usage: scripts/check-adr [--write-index | --records-table] [ADR_DIR]'
+d="$(fixture h63a)"; cp "$d/index.json" "$d/before"
+run_check --write-index --records-table "$d"; expect_error 'h63a: conflicting flags' "$usage"
+cmp -s "$d/before" "$d/index.json" || fail 'h63a: index bytes changed'
+run_check --records-tabel; expect_error 'h63b: unknown flag' "$usage"
+run_check --records-table --records-table "$d"; expect_error 'h63c: repeated table flag' "$usage"
+run_check --write-index --write-index "$d"; expect_error 'h63d: repeated writer flag' "$usage"
+run_check "$d" "$d"; expect_error 'h63e: extra directory' "$usage"
+
+# h64: no arguments must check the table relative to the script itself.
+d="$(fixture h64/docs/adr)"; plant_stale_row "$d"
+mkdir -p "$tmproot/h64/scripts"; cp "$CHECK" "$tmproot/h64/scripts/check-adr"
+CHECK="$tmproot/h64/scripts/check-adr" run_check
+expect_only "h64: default table comparison" C-table-stale 002-beta.md "'status'" '"rejected"'
 
 echo
 echo "scripts/test-adr: $PASS passed, $FAIL failed"
