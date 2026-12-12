@@ -387,21 +387,50 @@ same tick its predecessor integrates.
     `toRunResponse` has exactly one caller. `GET
     /v0/runs/{run_id}/scope-amendments` replaces every run uuid the viewer
     rejects in `reason` / `decision_reason` with `[redacted run]` (the
-    recovery reasons embed the parent id).
+    recovery reasons embed the parent id); watch status
+    `pending_amendments` and the campaign pending-amendments read (and so
+    campaign status) project `reason` the same way (D108 R3). That text
+    projection is BOUNDED: more than 8 distinct foreign uuids in one text
+    redact them all unread, a response spends at most 32 memo-miss reads on
+    text, and one unverifiable id (a read error or the spent budget) redacts
+    every foreign uuid of that text. A watch-set `setter.delay_key` is
+    projected ONLY in its `lineage:<root run id>` form, through the
+    request's viewer at every hold render (GET run, the hold verb echo, the
+    host-dispatch hold guard, watch status, campaign status), so a visible
+    root reads the same everywhere; `campaign:<campaign id>` is verbatim and
+    never looked up (D108 R1).
   - Audit read-time projection (`run_lineage_audit_redact.go`): the non-chain
     `GET /v0/runs/{run_id}/audit` and every `GET /v0/audit` page (the MCP
-    `recent_audit` read) rewrite response copies, never stored rows. A uuid
-    under a lineage key (`parent_run_id`, `decomposed_from`,
-    `decomposed_from_run_id`, root / lineage / ancestor ids, `delay_key`;
-    case-insensitive) is kept only when the viewer admits THAT id, so a
-    deleted parent, a grand-ancestor or a root is judged on its own; an exact
-    value becomes `<key>_redacted: true` (`plan_reused_from.parent_run_id` →
-    `parent_run_id_redacted: true`), and a hidden id inside other text
-    becomes `[redacted run]`. This covers the `plan_reused_from`,
+    `recent_audit` read) rewrite response copies, never stored rows, PER
+    ENTRY (D108 R2): no entry's answer depends on another row of the page,
+    so a category filter or a page boundary cannot change it. One helper
+    (`resolveLineage`: visible / hidden / deleted / unverifiable) decides
+    every id. A uuid under a lineage key (`parent_run_id`, `decomposed_from`,
+    `decomposed_from_run_id`, root / lineage / ancestor ids, a
+    `lineage:`-form `delay_key`; case-insensitive) is kept only when the
+    viewer admits THAT id, the entry's own run included, so a deleted
+    parent, a grand-ancestor or a root is judged on its own; an exact value
+    becomes `<key>_redacted: true` (`plan_reused_from.parent_run_id` →
+    `parent_run_id_redacted: true`). A uuid in PROSE is kept only when the
+    viewer admits it as a run (the bounded text rule above), so a deleted
+    parent named only in a reason redacts on its own page; a non-run uuid in
+    prose (a stage or concern id) also reads `[redacted run]` there. An
+    exact-uuid value under any other key is redacted when it is a hidden
+    ancestor of the entry's run. This covers the `plan_reused_from`,
     `ci_failure_retry_dispatched` and child-cancel rows that copy the parent
-    id onto the child's chain. An unloadable entry run, an undecodable
-    payload or a re-marshal failure yields the fixed envelope
-    `{"redacted":true,"reason":"lineage_unverifiable"}`, never the original.
+    id onto the child's chain. The fixed envelope
+    `{"redacted":true,"reason":"lineage_unverifiable"}` replaces the payload
+    (whatever it names, a uuid-free one included) when the entry's run
+    cannot be loaded, when the ancestor walk meets any read error but
+    not-found (a deleted ancestor is a terminal hidden link) or still has a
+    frontier at 16 hops, when a lineage-key id is unverifiable, and on an
+    undecodable payload or a re-marshal failure; never the original. Each
+    distinct entry run costs one `GetRun` per response, shared with the
+    global feed's repository filter.
+  - Host dispatcher `parent_unreadable` (D108 R4): the refusal detail is
+    the code only, never the parent id (the dispatcher may see a parent its
+    readers cannot). The MCP overlay and REST watch status also replace a
+    pre-upgrade dispatcher's detail with the code.
     Named residuals: `chain=true` (behind `read:audit`, refused to run-bound
     subjects) and the JSON export `GET /v0/audit/export` stay byte-complete
     for hash verification; a projected payload no longer hashes to its

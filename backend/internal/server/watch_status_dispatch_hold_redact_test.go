@@ -332,9 +332,9 @@ func TestWatchStatusDispatchHoldRedaction_StrandedSinceIgnoresHiddenAncestorClea
 // C1, the watch-status render): C (account A, live) carries its OWN
 // watch-set hold whose setter.delay_key is "lineage:<P>" with P, C's
 // decomposition parent, in account B. An own hold passes forViewer's
-// visibility check intact; the composer passes no lineage admits, so the
-// setter projection keeps only C's own id and renders P as the redacted
-// token. Mechanism: mutating projectHoldSetter to return h unchanged puts
+// visibility check intact; the composer's lineage admits (D108 R1, on
+// runRowVisible) rejects P, so the setter projection renders P as the
+// redacted token. Mechanism: mutating projectHoldSetter to return h unchanged puts
 // "lineage:<P>" in runs[C].dispatch_hold (RED on the delay_key and the
 // raw-body assertion).
 func TestWatchStatusDispatchHoldRedaction_OwnHoldDelayKeyHiddenAncestor(t *testing.T) {

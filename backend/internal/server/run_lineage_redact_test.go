@@ -22,10 +22,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 )
@@ -531,4 +534,311 @@ func TestRunLineageRedaction_ScopeAmendmentReason(t *testing.T) {
 			t.Fatalf("reason = %q, decision_reason = %q; want both redacted", got, gotDec)
 		}
 	})
+}
+
+// r1Case is one D108 R1 delay_key arm: the stored key for parent P (and a
+// campaign id), the key the caller must read, and whether P must be absent.
+type r1Case struct {
+	name       string
+	parentAcct string
+	key        func(p, cid uuid.UUID) string
+	want       func(p, cid uuid.UUID) string
+	hidden     bool
+}
+
+func r1Cases() []r1Case {
+	return []r1Case{
+		{"hidden lineage root", redactAcctB,
+			func(p, _ uuid.UUID) string { return "lineage:" + p.String() },
+			func(uuid.UUID, uuid.UUID) string { return "lineage:" + redactedRunToken }, true},
+		{"visible lineage root", redactAcctA,
+			func(p, _ uuid.UUID) string { return "lineage:" + p.String() },
+			func(p, _ uuid.UUID) string { return "lineage:" + p.String() }, false},
+		{"campaign key", redactAcctB,
+			func(_, cid uuid.UUID) string { return "campaign:" + cid.String() },
+			func(_, cid uuid.UUID) string { return "campaign:" + cid.String() }, false},
+	}
+}
+
+func r1OwnHold(key string) runDispatchHoldAuditPayload {
+	return runDispatchHoldAuditPayload{
+		Action: runDispatchHoldActionSet, Reason: "own watch hold", Actor: "watch:seat",
+		dispatchHoldSetFields: dispatchHoldSetFields{Setter: &dispatchHoldSetter{
+			Kind: dispatchHoldSetterWatch, SeatID: "seat-1", DelayKey: key,
+		}},
+	}
+}
+
+// TestRunLineageRedaction_HoldDelayKeyEverySurface (D108 R1, 024fbc19,
+// cd50c310): the SAME caller reads the same own watch-set hold on GET run
+// and on the hold-verb echo. A visible lineage root renders verbatim on both
+// (every site passes the request viewer's admits), a hidden root renders as
+// the token, and a campaign key renders verbatim with no GetRun of the
+// campaign id. Dropping admits at the verb echo over-redacts the visible
+// root there (RED); dropping the lineage: prefix check rewrites the campaign
+// key (RED).
+func TestRunLineageRedaction_HoldDelayKeyEverySurface(t *testing.T) {
+	for _, tc := range r1Cases() {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRedactFixture(t, tc.parentAcct, redactRepo, nil)
+			counting := &lineageCountingRunRepo{orchestratorRepo: f.rr, calls: map[uuid.UUID]int{}}
+			f.s.cfg.RunRepo = counting
+			cid := uuid.New()
+			f.aud.untilMergedSeedPayload(t, f.child.ID, CategoryRunDispatchHoldSet, r1OwnHold(tc.key(f.parent.ID, cid)))
+			want := tc.want(f.parent.ID, cid)
+			body, hold := getRunAs(t, f.s, f.child.ID, redactCtx(redactTokenA(), nil))
+			if setter, _ := hold["setter"].(map[string]any); setter == nil || setter["delay_key"] != want {
+				t.Fatalf("GET run setter = %v; want delay_key %q", hold["setter"], want)
+			}
+			w := f.postHold(t, f.child.ID.String(), `{"action":"clear","reason":"stale episode","episode_sequence":999999}`, redactCtx(redactTokenA(), nil))
+			echo := rdhHoldObject(t, w)
+			if setter, _ := echo["setter"].(map[string]any); setter == nil || setter["delay_key"] != want {
+				t.Fatalf("hold echo setter = %v; want delay_key %q (%s)", echo["setter"], want, w.Body.String())
+			}
+			if tc.hidden {
+				assertNoRunID(t, body, f.parent.ID)
+				assertNoRunID(t, w.Body.String(), f.parent.ID)
+			}
+			if n := counting.count(cid); n != 0 {
+				t.Fatalf("GetRun(campaign id) = %d; a campaign id is never looked up as a run", n)
+			}
+		})
+	}
+}
+
+// TestRunLineageRedaction_HoldDelayKeyWatchStatus (D108 R1): the watch
+// status read of the same own hold answers like GET run. Passing no admits
+// at the watch site over-redacts the visible root (RED).
+func TestRunLineageRedaction_HoldDelayKeyWatchStatus(t *testing.T) {
+	for _, tc := range r1Cases() {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchStatusFixture(t)
+			acct := wstAcctB
+			if tc.parentAcct == redactAcctA {
+				acct = wstAcctA
+			}
+			p := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateRunning, wsNow.Add(-2*time.Hour))
+			p.AccountID = acct
+			c, _ := f.run(wstAcctA, true)
+			f.runs.mu.Lock()
+			c.DecomposedFrom = &p.ID
+			f.runs.mu.Unlock()
+			cid := uuid.New()
+			untilMergedWstSeed(f.aud, c.ID, CategoryRunDispatchHoldSet, 5, r1OwnHold(tc.key(p.ID, cid)))
+			raw, m := f.body(wstIdentity(wstAcctA))
+			h := untilMergedWstRunHold(t, m, c.ID)
+			want := tc.want(p.ID, cid)
+			if setter, _ := h["setter"].(map[string]any); setter == nil || setter["delay_key"] != want {
+				t.Fatalf("watch setter = %v; want delay_key %q", h["setter"], want)
+			}
+			if tc.hidden && strings.Contains(strings.ToLower(raw), p.ID.String()) {
+				t.Fatalf("watch body names the hidden root %s", p.ID)
+			}
+		})
+	}
+}
+
+// TestRunLineageRedaction_HoldDelayKeyCampaignStatus (D108 R1): the campaign
+// status read of the item run's own hold answers like GET run. Passing no
+// admits at campaign_item_awaiting over-redacts the visible root (RED).
+func TestRunLineageRedaction_HoldDelayKeyCampaignStatus(t *testing.T) {
+	caller := gateViewReadIdentity()
+	caller.AccountID = cadrAcctA
+	for _, tc := range r1Cases() {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAwaitingFixture(t)
+			acct := cadrAcctB
+			if tc.parentAcct == redactAcctA {
+				acct = cadrAcctA
+			}
+			root := seedPARun(f.rr.pendingAmendRunRepo, cadrVisible, nil, nil)
+			root.AccountID = acct
+			h := seedPARun(f.rr.pendingAmendRunRepo, cadrVisible, nil, nil)
+			h.AccountID = cadrAcctA
+			h.AutoDispatch, h.RunnerKind = true, run.RunnerKindLocal
+			f.rr.seedStage(h.ID, 1, run.StageStatePending)
+			cid := uuid.New()
+			body, err := json.Marshal(r1OwnHold(tc.key(root.ID, cid)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.au.mu.Lock()
+			f.au.rows[h.ID] = append(f.au.rows[h.ID], &audit.Entry{Sequence: 9, Category: CategoryRunDispatchHoldSet,
+				Timestamp: time.Unix(1_700_000_100, 0).UTC(), Payload: body})
+			f.au.mu.Unlock()
+			c := f.s.cfg.CampaignRepo.(*holdCampaignRepo).seedCampaignWithItems(cadrVisible, "issue:70", []*campaign.Item{
+				{IssueRef: "issue:71", State: campaign.ItemStateRunning, RunID: idp(h.ID), Position: 0},
+			})
+			w := callCampaignStatusAs(f.s, c.ID, caller)
+			blk := cadrRawAwaiting(t, w)["issue:71"]
+			hold, _ := blk["dispatch_hold"].(map[string]any)
+			want := tc.want(root.ID, cid)
+			if setter, _ := hold["setter"].(map[string]any); setter == nil || setter["delay_key"] != want {
+				t.Fatalf("campaign status setter = %v; want delay_key %q (%s)", hold["setter"], want, w.Body.String())
+			}
+			if tc.hidden {
+				assertNoRunID(t, w.Body.String(), root.ID)
+			}
+		})
+	}
+}
+
+// r3Viewer builds a viewer for redactTokenA over a counting repo seeded with
+// a visible run V (account A) and a run F whose GetRun fails.
+func r3Viewer(t *testing.T) (*runLineageViewer, *lineageCountingRunRepo, uuid.UUID, uuid.UUID) {
+	t.Helper()
+	rr := newOrchestratorRepo()
+	v, fl := rr.seedRun(), rr.seedRun()
+	rr.mu.Lock()
+	v.AccountID, v.Repo = redactAcctA, redactRepo
+	fl.AccountID, fl.Repo = redactAcctA, redactRepo
+	rr.mu.Unlock()
+	counting := &lineageCountingRunRepo{orchestratorRepo: rr, calls: map[uuid.UUID]int{}, failID: fl.ID}
+	s := New(Config{Addr: "127.0.0.1:0", RunRepo: counting})
+	ctx := context.WithValue(context.Background(), ctxKeyIdentity, redactTokenA())
+	return s.newRunLineageViewer(ctx), counting, v.ID, fl.ID
+}
+
+// TestRunLineageRedaction_ProjectTextPartialFailure (50af09d6): a text naming
+// a VISIBLE run and a run whose read FAILS redacts BOTH foreign ids, in
+// either order, and keeps the read run's own id. Deciding each id on its own
+// keeps the visible one (RED).
+func TestRunLineageRedaction_ProjectTextPartialFailure(t *testing.T) {
+	self := uuid.New()
+	for _, order := range []string{"visible first", "failing first"} {
+		t.Run(order, func(t *testing.T) {
+			viewer, _, vis, fail := r3Viewer(t)
+			a, b := vis, fail
+			if order == "failing first" {
+				a, b = fail, vis
+			}
+			got := viewer.projectText("x "+a.String()+" y "+b.String()+" self "+self.String(), self)
+			want := "x " + redactedRunToken + " y " + redactedRunToken + " self " + self.String()
+			if got != want {
+				t.Fatalf("projectText = %q; want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestRunLineageRedaction_ProjectTextBounded (1e08ae31, D108 R3): a text
+// naming more than lineageTextMaxIDs distinct foreign ids redacts them all
+// with ZERO reads; across texts a response spends at most
+// lineageTextMaxLoads memo-miss reads, and an id past that budget redacts.
+// Removing the per-text cap reads every id (RED on the zero count); removing
+// the budget reads every id of every text (RED on the total).
+func TestRunLineageRedaction_ProjectTextBounded(t *testing.T) {
+	total := func(c *lineageCountingRunRepo) int {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		n := 0
+		for _, k := range c.calls {
+			n += k
+		}
+		return n
+	}
+	t.Run("per-text cap", func(t *testing.T) {
+		viewer, counting, _, _ := r3Viewer(t)
+		var parts []string
+		for i := 0; i <= lineageTextMaxIDs; i++ {
+			parts = append(parts, uuid.NewString())
+		}
+		got := viewer.projectText(strings.Join(parts, " "), uuid.Nil)
+		if strings.Count(got, redactedRunToken) != lineageTextMaxIDs+1 {
+			t.Fatalf("over-cap text = %q; want every foreign id redacted", got)
+		}
+		if n := total(counting); n != 0 {
+			t.Fatalf("over-cap text spent %d GetRun; want 0", n)
+		}
+	})
+	t.Run("per-response budget", func(t *testing.T) {
+		viewer, counting, _, _ := r3Viewer(t)
+		for i := 0; i < 2*lineageTextMaxLoads/lineageTextMaxIDs+1; i++ {
+			var parts []string
+			for j := 0; j < lineageTextMaxIDs; j++ {
+				parts = append(parts, uuid.NewString())
+			}
+			viewer.projectText(strings.Join(parts, " "), uuid.Nil)
+		}
+		if n := total(counting); n > lineageTextMaxLoads {
+			t.Fatalf("one response spent %d GetRun on text; want at most %d", n, lineageTextMaxLoads)
+		}
+	})
+}
+
+// TestRunLineageRedaction_PendingAmendmentReasonReads (D108 R3): the reason
+// on watch status pending_amendments and on the campaign pending-amendments
+// read is projected like GET scope-amendments: a run id the caller cannot
+// GET (a deleted parent) reads as the token, the row's own id is kept.
+// Deleting either projection serializes the hidden id (RED).
+func TestRunLineageRedaction_PendingAmendmentReasonReads(t *testing.T) {
+	gone := uuid.New()
+	t.Run("watch status", func(t *testing.T) {
+		f := newWatchStatusFixture(t)
+		c, impl := f.run("", true)
+		f.amendment(c.ID, impl.ID, "a/b.go", "recovery of run "+gone.String()+" for "+c.ID.String())
+		raw, _ := f.body(wstIdentity(""))
+		if strings.Contains(raw, gone.String()) {
+			t.Fatalf("watch pending reason names the hidden run:\n%s", raw)
+		}
+		if !strings.Contains(raw, "recovery of run "+redactedRunToken+" for "+c.ID.String()) {
+			t.Fatalf("watch pending reason not projected (own id kept):\n%s", raw)
+		}
+	})
+	t.Run("campaign pending amendments", func(t *testing.T) {
+		s, rr, cr, ar := newPendingAmendServer()
+		item := seedPARun(rr, "acme/widgets", nil, nil)
+		st := seedPAImplement(rr, item.ID, run.StageStateRunning)
+		if _, err := ar.Create(context.Background(), scopeamendment.CreateParams{
+			RunID: item.ID, StageID: st.ID, Reason: "inherited from parent run " + gone.String(),
+			Paths: []scopeamendment.PathEntry{{Path: "a/b.go", Operation: scopeamendment.OperationModify}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cr.seedCampaignWithItems("acme/widgets", "issue:10", []*campaign.Item{
+			{IssueRef: "issue:3", State: campaign.ItemStateRunning, RunID: idp(item.ID)},
+		})
+		w := callCampaignPendingAmendments(s, item.ID.String(), gateViewReadIdentity())
+		got := decodePendingAmendments(t, w)
+		if len(got.Items) != 1 || got.Items[0].Amendment.Reason != "inherited from parent run "+redactedRunToken {
+			t.Fatalf("campaign pending items = %+v; want the reason projected", got.Items)
+		}
+		if strings.Contains(w.Body.String(), gone.String()) {
+			t.Fatalf("campaign pending body names the hidden run: %s", w.Body.String())
+		}
+	})
+}
+
+// TestRunLineageRedaction_SliceDependsOnWithheld (R6 / 28e805ca): a fan-out
+// child C (slice 1, account A) of parent P whose APPROVED plan declares
+// slice 1 depends on slice 0. With P visible slice_depends_on is [0]; with
+// P hidden (account B) it is withheld. Deleting the DecomposedFromRedacted
+// guard in handleGetRun (and project's clear) renders [0] on the hidden arm
+// (RED); the visible arm proves the fixture resolves.
+func TestRunLineageRedaction_SliceDependsOnWithheld(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		parentAcct string
+		want       bool
+	}{{"hidden", redactAcctB, false}, {"visible", redactAcctA, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rr, art := newGuardServer(t)
+			parentID := seedParentDecompPlan(t, rr, art, [][]int{nil, {0}})
+			child := seedGuardChild(rr, parentID, 1, run.StateRunning)
+			rr.mu.Lock()
+			rr.runs[parentID].AccountID, rr.runs[parentID].Repo = tc.parentAcct, redactRepo
+			rr.runs[child.ID].AccountID, rr.runs[child.ID].Repo = redactAcctA, redactRepo
+			rr.mu.Unlock()
+			code, body := lineageGet(t, s, child.ID, "", redactCtx(redactTokenA(), nil))
+			if code != http.StatusOK {
+				t.Fatalf("GET = %d %s", code, body)
+			}
+			if got := strings.Contains(body, `"slice_depends_on":[0]`); got != tc.want {
+				t.Fatalf("slice_depends_on present = %v; want %v: %s", got, tc.want, body)
+			}
+			if !tc.want {
+				assertNoRunID(t, body, parentID)
+			}
+		})
+	}
 }

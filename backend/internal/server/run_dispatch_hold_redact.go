@@ -56,7 +56,9 @@ func (h runDispatchHoldPayload) MarshalJSON() ([]byte, error) {
 // child can name a hidden root. The id is kept only when it is the held
 // run's own id or the optional admits (the request's runLineageViewer)
 // admits it; otherwise it renders as "[redacted run]". A render site that
-// passes no admits keeps only the held run's own id (fail closed).
+// passes no admits keeps only the held run's own id (fail closed); every
+// production render site passes the request viewer's admits (D108 R1). Only
+// the "lineage:" form is projected; "campaign:<campaign id>" is verbatim.
 func (h *runDispatchHoldPayload) forViewer(visible func(*run.Run) bool, admits ...func(uuid.UUID) bool) *runDispatchHoldPayload {
 	if h == nil {
 		return h

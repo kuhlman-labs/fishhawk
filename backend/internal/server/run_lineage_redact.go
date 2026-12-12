@@ -20,6 +20,7 @@ import (
 	"errors"
 	"log/slog"
 	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -66,7 +67,36 @@ type runLineageViewer struct {
 
 	mu   sync.Mutex
 	memo map[uuid.UUID]lineageLoad
+	// textLoads counts the memo-miss loads free text has spent
+	// (lineageTextMaxLoads bounds them per response).
+	textLoads int
 }
+
+// lineageVerdict is resolveLineage's answer for one lineage id.
+type lineageVerdict int
+
+const (
+	// lineageVisible: the run loaded and the caller could GET it directly.
+	lineageVisible lineageVerdict = iota
+	// lineageHidden: the run loaded and the predicate rejects it.
+	lineageHidden
+	// lineageDeleted: the run does not exist (run.ErrNotFound); a deleted
+	// link is a terminal, hidden link.
+	lineageDeleted
+	// lineageUnverifiable: the read failed (any error but ErrNotFound), or
+	// the per-response text lookup bound was reached. Fail closed.
+	lineageUnverifiable
+)
+
+// lineageTextMaxIDs caps the distinct foreign uuids projectText resolves in
+// ONE text; a text naming more redacts every foreign uuid unread.
+// lineageTextMaxLoads caps the memo-miss loads free text spends per response
+// (per viewer); past it an unmemoized id is unverifiable. Together they bound
+// the GetRun work agent-supplied text (a scope-amendment reason) can induce.
+const (
+	lineageTextMaxIDs   = 8
+	lineageTextMaxLoads = 32
+)
 
 // newRunLineageViewer builds the request's lineage viewer on
 // requestRunViewer, with its own warn line for a visibility fault.
@@ -79,6 +109,16 @@ func (s *Server) newRunLineageViewer(ctx context.Context) *runLineageViewer {
 		probe: probe,
 		memo:  make(map[uuid.UUID]lineageLoad),
 	}
+}
+
+// newRunLineageViewerWith builds a lineage viewer on pred instead of
+// requestRunViewer: a surface with its own row predicate (the watch
+// composer's runRowVisible) decides lineage ids with the SAME predicate it
+// decides rows with.
+func (s *Server) newRunLineageViewerWith(ctx context.Context, pred func(*run.Run) bool) *runLineageViewer {
+	v := s.newRunLineageViewer(ctx)
+	v.pred = pred
+	return v
 }
 
 // seed pre-fills the memo with rows the request already loaded (a list
@@ -119,15 +159,47 @@ func (v *runLineageViewer) load(id uuid.UUID) (*run.Run, error) {
 	return l.r, l.err
 }
 
+// resolveLineage is THE lineage visibility helper (E116.48 / #6201, D108
+// R2): every projection site (GET run links, hold setters, amendment text,
+// the audit feeds' ancestor walk, lineage keys and prose) decides an id
+// through it. One memoized load per distinct id per viewer.
+func (v *runLineageViewer) resolveLineage(id uuid.UUID) lineageVerdict {
+	r, err := v.load(id)
+	switch {
+	case err == nil && r != nil:
+		if v.pred(r) {
+			return lineageVisible
+		}
+		return lineageHidden
+	case errors.Is(err, run.ErrNotFound):
+		return lineageDeleted
+	default:
+		return lineageUnverifiable
+	}
+}
+
+// resolveLineageText is resolveLineage for an id found in free text: a memo
+// hit is free; a miss spends one of the response's lineageTextMaxLoads, and
+// past that bound the id is unverifiable (fail closed).
+func (v *runLineageViewer) resolveLineageText(id uuid.UUID) lineageVerdict {
+	v.mu.Lock()
+	_, hit := v.memo[id]
+	if !hit {
+		if v.textLoads >= lineageTextMaxLoads {
+			v.mu.Unlock()
+			return lineageUnverifiable
+		}
+		v.textLoads++
+	}
+	v.mu.Unlock()
+	return v.resolveLineage(id)
+}
+
 // admits reports whether the caller could GET run id directly: the run loads
 // AND the predicate admits it. A missing or unreadable run is not admitted
 // (fail closed).
 func (v *runLineageViewer) admits(id uuid.UUID) bool {
-	r, err := v.load(id)
-	if err != nil || r == nil {
-		return false
-	}
-	return v.pred(r)
+	return v.resolveLineage(id) == lineageVisible
 }
 
 // project redacts resp's lineage links in place: each non-nil link is
@@ -159,22 +231,53 @@ func (v *runLineageViewer) response(r *run.Run) runResponse {
 
 // projectText replaces every UUID substring of text (either case) that the
 // viewer does not admit with redactedRunToken. self (the read run's own id)
-// is always kept and is never looked up. A viewer error redacts (fail
-// closed).
+// is always kept and is never looked up. The work is BOUNDED (D108 R3): a
+// text naming more than lineageTextMaxIDs distinct foreign ids, and a text
+// any of whose foreign ids is unverifiable (a read error, or the response's
+// lineageTextMaxLoads spent), redacts EVERY foreign id, so a partial store
+// failure never leaves one foreign id standing beside an unreadable one.
 func (v *runLineageViewer) projectText(text string, self uuid.UUID) string {
+	out, _ := v.projectTextChanged(text, self)
+	return out
+}
+
+// projectTextChanged is projectText reporting whether anything changed.
+func (v *runLineageViewer) projectTextChanged(text string, self uuid.UUID) (string, bool) {
 	if text == "" || !runIDPattern.MatchString(text) {
-		return text
+		return text, false
 	}
-	return runIDPattern.ReplaceAllStringFunc(text, func(m string) string {
-		id, err := uuid.Parse(m)
-		if err != nil {
-			return redactedRunToken
+	var foreign []uuid.UUID
+	seen := map[uuid.UUID]bool{}
+	for _, m := range runIDPattern.FindAllString(text, -1) {
+		if id, err := uuid.Parse(m); err == nil && id != self && !seen[id] {
+			seen[id] = true
+			foreign = append(foreign, id)
 		}
-		if id == self || v.admits(id) {
+	}
+	if len(foreign) == 0 {
+		return text, false
+	}
+	keep := map[uuid.UUID]bool{}
+	if len(foreign) <= lineageTextMaxIDs {
+		for _, id := range foreign {
+			verdict := v.resolveLineageText(id)
+			if verdict == lineageUnverifiable {
+				keep = map[uuid.UUID]bool{}
+				break
+			}
+			keep[id] = verdict == lineageVisible
+		}
+	}
+	changed := false
+	out := runIDPattern.ReplaceAllStringFunc(text, func(m string) string {
+		id, err := uuid.Parse(m)
+		if err == nil && (id == self || keep[id]) {
 			return m
 		}
+		changed = true
 		return redactedRunToken
 	})
+	return out, changed
 }
 
 // runResponseForViewer renders r through a fresh per-request viewer: the
@@ -185,16 +288,24 @@ func (s *Server) runResponseForViewer(ctx context.Context, r *run.Run) runRespon
 }
 
 // projectHoldSetter returns h with a watch-set setter's delay_key projected
-// through admits: a "lineage:<run id>" key naming a run other than the held
-// run is kept only when admits(that id); otherwise the id is replaced by
-// redactedRunToken. It copies before it changes, so a walked hold is never
-// mutated, and leaves a nil, redacted or setter-less hold as is. A nil
-// admits redacts every id but the held run's own (fail closed).
+// through admits: ONLY a "lineage:<run id>" key is projected, and its id is
+// kept when it is the held run's own or admits(that id); otherwise it is
+// replaced by redactedRunToken. A "campaign:<id>" key (and any other form)
+// renders verbatim with no lookup. It copies before it changes, so a walked
+// hold is never mutated, and leaves a nil, redacted or setter-less hold as
+// is. A nil admits redacts every id but the held run's own (fail closed);
+// every render site passes the request viewer's admits, so a visible root
+// reads the same on every surface.
 func (h *runDispatchHoldPayload) projectHoldSetter(admits func(uuid.UUID) bool) *runDispatchHoldPayload {
 	if h == nil || h.redacted || h.Setter == nil || h.Setter.DelayKey == "" {
 		return h
 	}
 	key := h.Setter.DelayKey
+	// holdDelayKeyLineagePrefix names a RUN (the lineage root); the
+	// "campaign:<campaign id>" form names a campaign (D108 R1).
+	if !strings.HasPrefix(key, holdDelayKeyLineagePrefix) {
+		return h
+	}
 	projected := runIDPattern.ReplaceAllStringFunc(key, func(m string) string {
 		id, err := uuid.Parse(m)
 		if err != nil {

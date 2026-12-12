@@ -335,9 +335,10 @@ the same rows as before and projects each row's links.
 `GET /v0/runs/{run_id}/audit` (without `chain=true`) and `GET /v0/audit`
 apply the same rule inside audit payloads when they are read. A hidden id
 under a lineage key becomes the `<key>_redacted: true` marker (for
-example `parent_run_id_redacted`), and a hidden id inside other text
-becomes `[redacted run]`. If the entry's run cannot be loaded, or a
-payload naming another run cannot be decoded, the payload is replaced by
+example `parent_run_id_redacted`), and an id inside other text that is not
+a run the caller can read becomes `[redacted run]`. If the entry's run or
+its ancestry cannot be read, or the payload cannot be decoded, the payload
+is replaced by
 `{"redacted": true, "reason": "lineage_unverifiable"}`. A projected
 payload no longer matches its `entry_hash`: verify hashes with
 `chain=true` or the JSON `GET /v0/audit/export`. The CSV export truncates

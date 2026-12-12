@@ -23521,12 +23521,15 @@ paths:
         is redacted. An exact id value is replaced by the
         `<key>_redacted: true` marker (`plan_reused_from`'s
         `parent_run_id` becomes `parent_run_id_redacted: true`); an id
-        inside other text, and any occurrence of a hidden ancestor of the
-        entry's run elsewhere in the payload, becomes `[redacted run]`.
-        When the entry's run cannot be loaded, or a payload naming another
-        run id cannot be decoded or re-encoded, the payload is replaced by
+        inside other text that is not a run the caller could GET, and any
+        occurrence of a hidden ancestor of the entry's run elsewhere in the
+        payload, becomes `[redacted run]`. Each entry is projected on its
+        own, so a filter or a page boundary never changes its answer. When
+        the entry's run cannot be loaded, its ancestry cannot be fully
+        read (a read error, or more than 16 generations), or its payload
+        cannot be decoded or re-encoded, the payload is replaced by
         `{"redacted": true, "reason": "lineage_unverifiable"}` (fail
-        closed). A projected payload no longer hashes to its `entry_hash`:
+        closed), whatever it names. A projected payload no longer hashes to its `entry_hash`:
         verify with `chain=true` or the JSON export `GET /v0/audit/export`,
         both left byte-complete (`GET /v0/audit/export.csv` truncates its
         `payload_summary`, so it is not hash-complete).
@@ -24155,8 +24158,8 @@ paths:
         `recent_audit` makes): a run id under a lineage key is kept only
         when the caller could GET that run directly, otherwise the
         `<key>_redacted: true` marker or `[redacted run]` stands in for it,
-        and an entry whose run cannot be loaded, or whose payload naming
-        another run id cannot be decoded or re-encoded, carries
+        and an entry whose run or ancestry cannot be read, or whose payload
+        cannot be decoded or re-encoded, carries
         `{"redacted": true, "reason": "lineage_unverifiable"}`. A projected
         payload no longer hashes to its `entry_hash`; the JSON export
         `GET /v0/audit/export` stays byte-complete.

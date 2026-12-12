@@ -1487,6 +1487,29 @@ func TestObserveHostDispatch_RunDispatchHeld(t *testing.T) {
 	})
 }
 
+// TestObserveHostDispatch_ParentUnreadableNoUUID (E116.48 / #6201, D108 R4):
+// a parent_unreadable refusal whose detail names the parent uuid (a
+// pre-upgrade dispatcher that saw the parent but failed its GET) reads back
+// as the reason code only, for a reader whose own run has the parent
+// redacted. Echoing ref.Detail serializes the parent uuid (RED).
+func TestObserveHostDispatch_ParentUnreadableNoUUID(t *testing.T) {
+	runID, stageID, parentID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	st := hdoStatus()
+	st.RunRefusals = map[string]hostDispatchRunRefusal{runID: {RunID: runID, StageID: stageID, Code: hdRefuseParentUnreadable,
+		Detail: "read parent run " + parentID + ": GET /v0/runs/" + parentID + ": 500", FirstAt: hdoNow.Add(-time.Minute), LastAt: hdoNow.Add(-10 * time.Second)}}
+	obs, v := observeHostDispatch(hostDispatchProbe{found: true, dir: "/state", st: st}, runID, stageID, hdoNow)
+	if obs.RefusalCode != hdRefuseParentUnreadable || obs.RefusalDetail != hdRefuseParentUnreadable {
+		t.Fatalf("refusal = %q / %q; want parent_unreadable with the code as its detail", obs.RefusalCode, obs.RefusalDetail)
+	}
+	raw, _ := json.Marshal(struct {
+		O any
+		V any
+	}{obs, v})
+	if strings.Contains(strings.ToLower(string(raw)), parentID) {
+		t.Fatalf("overlay names the parent uuid: %s", raw)
+	}
+}
+
 // TestObserveHostDispatch_RunDispatchHeldInheritedNextStep (E116.46 / #6198,
 // D78 condition 2): only a recognized OWN-hold detail directs a clear on
 // this run. The inherited constant reads the inherited wording; a legacy

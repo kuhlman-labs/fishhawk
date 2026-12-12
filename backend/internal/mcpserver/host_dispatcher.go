@@ -728,7 +728,11 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	}
 	ok, why, eerr := h.eligible(ctx, run)
 	if eerr != nil {
-		return h.refuse(o, hdRefuseParentUnreadable, eerr.Error())
+		// E116.48 / #6201 (D108 R4): the refusal carries the REASON CODE
+		// only. eerr can name the parent run (and a transport error its
+		// URL); the detail reaches the heartbeat, the MCP overlay and REST
+		// watch status, read by callers who may not see that parent.
+		return h.refuse(o, hdRefuseParentUnreadable, hdRefuseParentUnreadable)
 	}
 	if !ok {
 		return h.refuse(o, hdRefuseNotEligible, why)

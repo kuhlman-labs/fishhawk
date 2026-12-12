@@ -412,7 +412,10 @@ func runRunnerStart(args []string, stdout, stderr io.Writer) int {
 		// fan-in reads, so the auto-PR is skipped with the remedy on stderr (no
 		// ancestor id is known, so none is printed). The exit status is
 		// unchanged and the status comment below still posts.
-		skipAutoPR := fetchErr == nil && runRow.DecomposedFromRedacted
+		// Fail closed on EITHER answer (D108 R5): a pre-spawn read (row) that
+		// already said decomposed_from_redacted keeps the skip even when this
+		// post-spawn refresh fails or answers differently.
+		skipAutoPR := (row != nil && row.DecomposedFromRedacted) || (fetchErr == nil && runRow.DecomposedFromRedacted)
 		var autoErr error
 		if skipAutoPR {
 			_, _ = fmt.Fprintln(stderr, runnerAutoPRSkippedRedactedParent)

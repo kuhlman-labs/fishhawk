@@ -315,15 +315,177 @@ func TestRunLineageAuditRedaction_FailClosed(t *testing.T) {
 		code, body := auditRead(t, f.s.handleListRunAudit, "/v0/runs/"+f.child.ID.String()+"/audit", &f.child.ID, redactTokenA())
 		assertEnveloped(t, f, code, body, "plan_reused_from", "stage_fixup_triggered")
 	})
-	t.Run("own-id-only payload is untouched with no read", func(t *testing.T) {
+	// cda8cc09: an unloadable entry run envelopes EVERY payload of the
+	// entry, one naming no uuid and one naming only its own run included,
+	// on both feeds. Restoring the skip-when-no-foreign-uuid shortcut
+	// returns the stored bytes (RED).
+	for _, feed := range []string{"run feed", "global feed"} {
+		t.Run("own-id-only and uuid-free payloads/"+feed, func(t *testing.T) {
+			f := newAuditLineageFixture(t, redactAcctA)
+			f.runs.failID = f.child.ID
+			f.seed(t, f.child.ID, "run_started", map[string]any{"run_id": f.child.ID.String()})
+			f.seed(t, f.child.ID, "cost_recorded", map[string]any{"usd": "0.10"})
+			var code int
+			var body string
+			if feed == "run feed" {
+				code, body = auditRead(t, f.s.handleListRunAudit, "/v0/runs/"+f.child.ID.String()+"/audit", &f.child.ID, redactTokenA())
+			} else {
+				code, body = auditRead(t, f.s.handleListGlobalAudit, "/v0/audit?run_id="+f.child.ID.String(), nil, redactTokenA())
+			}
+			assertEnveloped(t, f, code, body, "run_started", "cost_recorded")
+		})
+	}
+}
+
+// TestRunLineageAuditRedaction_AncestorWalkFailsClosed (D108 R2): the
+// ancestor walk envelopes the entry when it cannot finish.
+//   - hop>=1 load error: root R (account B, hidden) <- M (account A, its
+//     GetRun fails) <- C. C's row names R as an exact value under a
+//     NON-lineage key, which only the walk's hidden set catches. Restoring
+//     "skip the failed ancestor" never reaches R and serializes it (RED).
+//   - hop cap: C sits under auditLineageMaxHops+1 visible ancestors. Deleting
+//     the cap check walks to the top and returns the stored bytes (RED).
+func TestRunLineageAuditRedaction_AncestorWalkFailsClosed(t *testing.T) {
+	t.Run("hop>=1 ancestor load error", func(t *testing.T) {
 		f := newAuditLineageFixture(t, redactAcctA)
-		f.runs.failID = f.child.ID
-		f.seed(t, f.child.ID, "run_started", map[string]any{"run_id": f.child.ID.String()})
-		_, body := auditRead(t, f.s.handleListRunAudit, "/v0/runs/"+f.child.ID.String()+"/audit", &f.child.ID, redactTokenA())
-		if got := auditPayloads(t, body)["run_started"]; string(got) != string(f.payload["run_started"]) {
-			t.Fatalf("own-id payload = %s; want the stored bytes", got)
+		root := f.rr.seedRun()
+		f.rr.mu.Lock()
+		root.AccountID, root.Repo = redactAcctB, redactRepo
+		rid := root.ID
+		f.parent.DecomposedFrom = &rid
+		f.rr.mu.Unlock()
+		f.runs.failID = f.parent.ID
+		f.seed(t, f.child.ID, "lineage_hold_probe", map[string]any{"held_runs": []string{root.ID.String()}})
+		for _, feed := range []string{"run feed", "global feed"} {
+			t.Run(feed, func(t *testing.T) {
+				var code int
+				var body string
+				if feed == "run feed" {
+					code, body = auditRead(t, f.s.handleListRunAudit, "/v0/runs/"+f.child.ID.String()+"/audit", &f.child.ID, redactTokenA())
+				} else {
+					code, body = auditRead(t, f.s.handleListGlobalAudit, "/v0/audit?run_id="+f.child.ID.String(), nil, redactTokenA())
+				}
+				if code != http.StatusOK {
+					t.Fatalf("read = %d %s", code, body)
+				}
+				assertNoRunID(t, body, root.ID)
+				if got := auditPayloads(t, body)["lineage_hold_probe"]; string(got) != string(auditLineageEnvelope) {
+					t.Fatalf("hop>=1 load error payload = %s; want the envelope", got)
+				}
+			})
 		}
 	})
+	t.Run("hop cap", func(t *testing.T) {
+		f := newAuditLineageFixture(t, redactAcctA)
+		f.rr.mu.Lock()
+		cur := f.parent
+		for i := 0; i < auditLineageMaxHops+1; i++ {
+			up := &run.Run{ID: uuid.New(), AccountID: redactAcctA, Repo: redactRepo, State: run.StateRunning}
+			f.rr.runs[up.ID] = up
+			uid := up.ID
+			cur.DecomposedFrom = &uid
+			cur = up
+		}
+		f.rr.mu.Unlock()
+		f.seed(t, f.child.ID, "cost_recorded", map[string]any{"usd": "0.10"})
+		code, body := auditRead(t, f.s.handleListRunAudit, "/v0/runs/"+f.child.ID.String()+"/audit", &f.child.ID, redactTokenA())
+		if code != http.StatusOK {
+			t.Fatalf("read = %d %s", code, body)
+		}
+		if got := auditPayloads(t, body)["cost_recorded"]; string(got) != string(auditLineageEnvelope) {
+			t.Fatalf("frontier left at the hop cap: payload = %s; want the envelope", got)
+		}
+	})
+}
+
+// TestRunLineageAuditRedaction_DeletedParentOwnPage (D108 R2, 3b0befc3): the
+// deleted parent's uuid in C's stage_fixup_triggered prose redacts when that
+// row is read ALONE (a category filter, and a one-row page), so no other
+// row's lineage key supplies the id. The old page-wide set keeps the prose
+// uuid on a page without plan_reused_from (RED).
+func TestRunLineageAuditRedaction_DeletedParentOwnPage(t *testing.T) {
+	f := newAuditLineageFixture(t, redactAcctA)
+	f.rr.mu.Lock()
+	f.child.ParentRunID = nil
+	delete(f.rr.runs, f.parent.ID)
+	f.rr.mu.Unlock()
+	for name, read := range map[string]func() (int, string){
+		"run feed category filter": func() (int, string) {
+			return auditRead(t, f.s.handleListRunAudit, "/v0/runs/"+f.child.ID.String()+"/audit?category=stage_fixup_triggered", &f.child.ID, redactTokenA())
+		},
+		"global feed category filter": func() (int, string) {
+			return auditRead(t, f.s.handleListGlobalAudit, "/v0/audit?run_id="+f.child.ID.String()+"&category=stage_fixup_triggered", nil, redactTokenA())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, body := read()
+			if code != http.StatusOK {
+				t.Fatalf("read = %d %s", code, body)
+			}
+			got := auditPayloads(t, body)
+			if _, ok := got["plan_reused_from"]; ok {
+				t.Fatalf("filter returned plan_reused_from; the arm needs the prose row alone: %s", body)
+			}
+			assertNoRunID(t, body, f.parent.ID)
+			if fx := asObj(t, got["stage_fixup_triggered"]); fx["reason"] != "recovered from "+redactedRunToken+" after a failure" {
+				t.Fatalf("prose reason on its own page = %v", fx["reason"])
+			}
+		})
+	}
+}
+
+// TestRunLineageAuditRedaction_OwnLineageValueFollowsVisibility (655dd2cf):
+// on the global feed an ACCOUNT-LESS bearer receives a tenanted root's entry,
+// but cannot GET that root directly, so the root's own lineage delay_key is
+// redacted. Restoring the self exemption for lineage keys keeps it (RED). An
+// account-A caller who can GET the root keeps the stored bytes.
+func TestRunLineageAuditRedaction_OwnLineageValueFollowsVisibility(t *testing.T) {
+	f := newAuditLineageFixture(t, redactAcctA)
+	root := f.child
+	f.seed(t, root.ID, "lineage_hold_probe", map[string]any{"setter": map[string]any{"delay_key": "lineage:" + root.ID.String()}})
+	accountless := Identity{Subject: "github:ops", TokenID: "tok-accountless", Scopes: []string{"read:runs", "read:audit"}}
+	_, body := auditRead(t, f.s.handleListGlobalAudit, "/v0/audit?category=lineage_hold_probe", nil, accountless)
+	got := auditPayloads(t, body)["lineage_hold_probe"]
+	if got == nil {
+		t.Fatalf("account-less bearer did not receive the tenanted entry: %s", body)
+	}
+	if strings.Contains(strings.ToLower(string(got)), root.ID.String()) {
+		t.Fatalf("account-less bearer read the root's own lineage delay_key: %s", got)
+	}
+	_, body = auditRead(t, f.s.handleListGlobalAudit, "/v0/audit?category=lineage_hold_probe", nil, redactTokenA())
+	if got := auditPayloads(t, body)["lineage_hold_probe"]; string(got) != string(f.payload["lineage_hold_probe"]) {
+		t.Fatalf("visible root's own delay_key = %s; want the stored bytes", got)
+	}
+}
+
+// TestRunLineageAuditRedaction_CampaignDelayKeyVerbatim (D108 R1): a
+// campaign-keyed hold row ("campaign:<campaign id>" with campaign_id beside
+// it) is byte-identical on both feeds and the campaign id is never looked up
+// as a run. Dropping the lineage: prefix check rewrites delay_key to
+// campaign:[redacted run] and campaign_id to campaign_id_redacted (RED).
+func TestRunLineageAuditRedaction_CampaignDelayKeyVerbatim(t *testing.T) {
+	f := newAuditLineageFixture(t, redactAcctB)
+	cid := uuid.New()
+	f.seed(t, f.child.ID, "lineage_hold_probe", map[string]any{"campaign_id": cid.String(),
+		"setter": map[string]any{"delay_key": "campaign:" + cid.String(), "campaign_id": cid.String()}})
+	for name, read := range map[string]func() (int, string){
+		"run feed": func() (int, string) {
+			return auditRead(t, f.s.handleListRunAudit, "/v0/runs/"+f.child.ID.String()+"/audit", &f.child.ID, redactTokenA())
+		},
+		"global feed": func() (int, string) {
+			return auditRead(t, f.s.handleListGlobalAudit, "/v0/audit", nil, redactTokenA())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, body := read()
+			if got := auditPayloads(t, body)["lineage_hold_probe"]; string(got) != string(f.payload["lineage_hold_probe"]) {
+				t.Fatalf("campaign hold row = %s; want the stored bytes %s", got, f.payload["lineage_hold_probe"])
+			}
+		})
+	}
+	if n := f.runs.count(cid); n != 0 {
+		t.Fatalf("GetRun(campaign id) = %d; a campaign id is never looked up as a run", n)
+	}
 }
 
 // TestRunLineageAuditRedaction_ValueBasedKeys (C3): the hidden set is judged

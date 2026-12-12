@@ -621,8 +621,8 @@ func TestRunDispatchHoldRedaction_RoutedRoleFaultRedacts(t *testing.T) {
 // setter.delay_key is "lineage:<P>" with P in account B. An operator clear
 // naming a STALE episode_sequence answers 200 changed:false and renders C's
 // own hold. An own hold passes forViewer's visibility check intact, so only
-// the setter projection (projectHoldSetter) keeps P out: the verb passes no
-// lineage admits, so every id but C's own renders as the redacted token.
+// the setter projection (projectHoldSetter) keeps P out: the verb's lineage
+// admits (D108 R1) rejects P, so P renders as the redacted token.
 // Mechanism: mutating projectHoldSetter to return h unchanged puts
 // "lineage:<P>" in the echo (RED on assertNoRunID).
 func TestRunDispatchHoldRedaction_VerbEchoOwnHoldDelayKeyHidden(t *testing.T) {

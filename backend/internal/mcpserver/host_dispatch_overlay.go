@@ -540,6 +540,12 @@ func observeHostDispatch(p hostDispatchProbe, runID, stageID string, now time.Ti
 	if ref, ok := st.RunRefusals[runID]; ok {
 		obs.RefusalCode = boundHostDispatchText(ref.Code)
 		obs.RefusalDetail = boundHostDispatchText(ref.Detail)
+		if ref.Code == hdRefuseParentUnreadable {
+			// E116.48 / #6201 (D108 R4): a parent_unreadable detail is the
+			// reason code only; a pre-upgrade dispatcher wrote the parent
+			// run id there, so it is never echoed.
+			obs.RefusalDetail = hdRefuseParentUnreadable
+		}
 		if ref.Code == hdRefuseRunDispatchHeld && !hdRunDispatchHeldDetailIsOwn(ref.Detail, runID) {
 			// E116.46 / #6198 (D78, D85): a run_dispatch_held detail that is
 			// not a recognized own hold ON THIS RUN (the inherited constant,

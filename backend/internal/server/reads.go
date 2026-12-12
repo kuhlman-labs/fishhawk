@@ -920,8 +920,26 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// repoOf memoizes run→repo for the life of THIS page, so a run with fifty
 	// entries on the page costs one lookup, not fifty.
 	repoOf := make(map[uuid.UUID]string, 8)
+	// ONE lineage viewer for the page (E116.48 / #6201, C3 bound): the repo
+	// filter's run lookup goes through the viewer's memo, so a filtered
+	// caller's entry run costs one GetRun, shared with the projection below.
+	viewer := s.newRunLineageViewer(r.Context())
 	items := make([]auditEntryResponse, 0, len(page))
 	for _, e := range page {
+		if filter != nil && e.RunID != nil && s.cfg.RunRepo != nil {
+			if _, hit := repoOf[*e.RunID]; !hit {
+				rr, lerr := viewer.load(*e.RunID)
+				switch {
+				case errors.Is(lerr, run.ErrNotFound):
+					repoOf[*e.RunID] = ""
+				case lerr != nil:
+					s.writeRepoFilterUnavailable(w, r)
+					return
+				default:
+					repoOf[*e.RunID] = rr.Repo
+				}
+			}
+		}
 		visible, ferr := s.auditEntryVisible(r.Context(), filter, e, repoOf)
 		if ferr != nil {
 			s.writeRepoFilterUnavailable(w, r)
@@ -937,7 +955,7 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// viewer per request (run_lineage_audit_redact.go). This is the read the
 	// MCP recent_audit makes, so it inherits the projection with no client
 	// change. GET /v0/audit/export stays byte-complete.
-	projectAuditLineage(s.newRunLineageViewer(r.Context()), items)
+	projectAuditLineage(viewer, items)
 	s.writeJSON(w, r, http.StatusOK, map[string]any{
 		"items":       items,
 		"next_cursor": nextCursor,

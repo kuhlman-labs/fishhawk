@@ -775,9 +775,14 @@ type watchHostDispatcher struct {
 	RunRefusals        []hostdispatcher.RunRefusal `json:"run_refusals"`
 }
 
+// watchRefusalParentUnreadable is the host dispatcher's parent_unreadable
+// refusal code (mcpserver hdRefuseParentUnreadable).
+const watchRefusalParentUnreadable = "parent_unreadable"
+
 // watchHostDispatchers projects the caller's listed heartbeats. A record the
 // caller may not see (watchRowVisible on its account) is dropped, and so is
 // every refusal whose run is not in local (an unparseable run id included).
+// A parent_unreadable refusal's detail is replaced by its code (#6201).
 func watchHostDispatchers(caller string, records []dispatcherheartbeat.Record, local map[uuid.UUID]bool, now time.Time) []watchHostDispatcher {
 	out := make([]watchHostDispatcher, 0, len(records))
 	for _, rec := range records {
@@ -797,6 +802,11 @@ func watchHostDispatchers(caller string, records []dispatcherheartbeat.Record, l
 		}
 		for _, ref := range hb.RunRefusals {
 			if id, err := uuid.Parse(ref.RunID); err == nil && local[id] {
+				if ref.Code == watchRefusalParentUnreadable {
+					// E116.48 / #6201 (D108 R4): reason code only; a
+					// pre-upgrade dispatcher wrote the parent run id here.
+					ref.Detail = watchRefusalParentUnreadable
+				}
 				d.RunRefusals = append(d.RunRefusals, ref)
 			}
 		}

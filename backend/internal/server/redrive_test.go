@@ -273,3 +273,36 @@ func TestRedriveChild_AnonymousReturns401(t *testing.T) {
 		t.Errorf("status = %d, want 401", w.Code)
 	}
 }
+
+// TestRedriveChild_EchoRedactsHiddenParent (#6201, R6): the redrive write
+// echo renders the re-opened child through the request's lineage viewer. The
+// caller's token is in account A with the child; the parent is in account
+// B, so decomposed_from is omitted, decomposed_from_redacted is true and the
+// parent's uuid is absent from the raw body. Rendering the echo with
+// toRunResponse directly serializes the parent (RED).
+func TestRedriveChild_EchoRedactsHiddenParent(t *testing.T) {
+	f := newRedriveFixture(t, run.FailureC, "runner OOM")
+	f.repo.mu.Lock()
+	f.parent.AccountID, f.parent.Repo = redactAcctB, redactRepo
+	f.child.AccountID, f.child.Repo = redactAcctA, redactRepo
+	f.repo.mu.Unlock()
+	w := postRedrive(t, f.s, f.child.ID, func(req *http.Request) *http.Request {
+		id := redactTokenA()
+		id.Scopes = append(id.Scopes, "write:stages")
+		return req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, id))
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("redrive = %d %s", w.Code, w.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["decomposed_from_redacted"] != true {
+		t.Fatalf("echo decomposed_from_redacted = %v; want true: %s", body["decomposed_from_redacted"], w.Body.String())
+	}
+	if _, ok := body["decomposed_from"]; ok {
+		t.Fatalf("echo still carries decomposed_from: %s", w.Body.String())
+	}
+	assertNoRunID(t, w.Body.String(), f.parent.ID)
+}

@@ -120,12 +120,15 @@ const (
 // stage list is fixtureStageID with an empty executor ref, so a case
 // that is not about the provider keeps its flagless argv.
 type runRowBackend struct {
-	srv          *httptest.Server
-	getCalls     atomic.Int64
-	stageCalls   atomic.Int64
-	status       int
-	stagesStatus int
-	stages       []httpclient.Stage
+	// failAfterGets > 0 answers 500 to every run GET after the first
+	// failAfterGets (a refresh that fails after a successful read).
+	failAfterGets int64
+	srv           *httptest.Server
+	getCalls      atomic.Int64
+	stageCalls    atomic.Int64
+	status        int
+	stagesStatus  int
+	stages        []httpclient.Stage
 }
 
 // fixtureStage returns a stage row with the given id and executor.
@@ -148,9 +151,9 @@ func newRunRowBackend(t *testing.T, row httpclient.Run) *runRowBackend {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v0/runs/{run_id}", func(w http.ResponseWriter, _ *http.Request) {
-		fb.getCalls.Add(1)
+		n := fb.getCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		if fb.status != http.StatusOK {
+		if fb.status != http.StatusOK || (fb.failAfterGets > 0 && n > fb.failAfterGets) {
 			w.WriteHeader(fb.status)
 			_, _ = w.Write([]byte(`{"error":{"code":"internal_error","message":"boom"}}`))
 			return
@@ -1353,11 +1356,17 @@ func TestRunnerStart_NonUUIDRunID_RefusesSpawn(t *testing.T) {
 // arm's count non-zero and drops the skip line: RED on both assertions.
 func TestRunnerStart_RedactedParentSkipsAutoPR(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		redacted bool
+		name         string
+		redacted     bool
+		refreshFails bool
 	}{
 		{name: "hidden parent skips the auto-PR", redacted: true},
 		{name: "visible baseline reaches autoOpenPR", redacted: false},
+		// D108 R5 (5a7b9b56): the pre-spawn GET says redacted, the
+		// post-spawn refresh FAILS. Dropping the pre-spawn answer falls to
+		// autoOpenPR with a nil parent (standalone branch): RED on the git
+		// count.
+		{name: "pre-spawn redacted, post-spawn read fails", redacted: true, refreshFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withFakeRunnerSpawn(t)
@@ -1378,6 +1387,9 @@ func TestRunnerStart_RedactedParentSkipsAutoPR(t *testing.T) {
 				State: "running", RunnerKind: "local", Forge: forgeGitHub,
 				DecomposedFromRedacted: tc.redacted, ParentRunIDRedacted: tc.redacted,
 			})
+			if tc.refreshFails {
+				fb.failAfterGets = 1
+			}
 			withFakeHTTPClient(t, fb.srv)
 
 			var stdout, stderr strings.Builder
