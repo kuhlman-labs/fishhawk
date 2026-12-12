@@ -1,14 +1,14 @@
 id: scenario:issue-6202/token-file-group-world-readable-refused
 statement: '`scripts/dev watch start` exits non-zero, with stderr naming `chmod 600 <path>` or the ownership rule, for a token file with any group or other bit, any execute bit (e.g. 0640, 0604, 0700), a symlink, or one not owned by the caller. No session launches. 0600 and 0400 files owned by the caller pass the check.'
 verify_hint: 'CLI exit code and stderr of `scripts/dev watch start --repo o/n --token-file <f> --backend-url http://127.0.0.1:1` for 0640, 0604, 0700 (refused, naming chmod 600) and 0600/0400 (past the mode check: the refusal names the unreachable backend instead). No fishhawkd needed. The owner arm is decided by scripts/test-dev W1.'
-steps: In a clean clone at 0788b56c3 (target sha), wrote a sentinel fhk_ token to files of mode 0640, 0604, 0700, 0644, 0600, 0400 plus a symlink to the 0600 file; ran scripts/dev watch start --repo o/n --token-file <f> --backend-url http://127.0.0.1:1 for each. Ran the scripts/test-dev W section (W1 rows incl. owner arm).
+steps: In a git clone of the sanctioned checkout at 36538808d (= target git_sha), wrote fhk_SENTINEL… to files of mode 0640, 0604, 0700, 0644, 0600 and 0400 plus a symlink. Ran scripts/dev watch start --repo o/n --token-file <f> --backend-url http://127.0.0.1:1 for each. Ran the W section of scripts/test-dev (W1 rows, including the owner arm).
 assertions:
-    expected: Refusals naming chmod 600 / ownership; 0600/0400 pass.
-    observed_at_record: '0640/0604/0700/0644: rc=1, stderr ''has mode NNN; any group/other or execute bit is refused ...: chmod 600 <path>''. Symlink: rc=1 ''cannot open the token file ... without following a symlink ...; chmod 600 it''. 0600 and 0400: past the mode check, refusal names unreachable backend. W1 (0610, directory, other-uid owner, 0400 accepted) all PASS. No session launched.'
-    repro_handle: scripts/dev watch start --repo o/n --token-file /tmp/fhw/t640 --backend-url http://127.0.0.1:1
+    expected: Non-zero exit naming chmod 600 or ownership; no session; 0600/0400 pass.
+    observed_at_record: '0640/0604/0700/0644 exit 1, stderr ''…has mode NNN; any group/other or execute bit is refused (0600 and 0400 are accepted): chmod 600 <path>''. The symlink exits 1 (''cannot open … without following a symlink … chmod 600 it''). 0600 and 0400 print the playbook sha and are refused only for the unreachable backend. W1 rows (0610, directory, symlink, other-uid owner, 0400) all PASS with no curl and no agent.'
+    repro_handle: chmod 640 f && scripts/dev watch start --repo o/n --token-file f --backend-url http://127.0.0.1:1
 origin:
     issue: 6202
     pr: 6284
     run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
-    head_sha: 0788b56c3ece6e45ecf7927f3aa5021845cdce30
-    recorded_at: 2026-12-12T00:25:24Z
+    head_sha: 36538808d6324b2f5e6458195d8165f93a23b0c2
+    recorded_at: 2026-12-12T04:01:12Z

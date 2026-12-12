@@ -1,14 +1,14 @@
 id: scenario:issue-6202/status-reports-session-state
 statement: '`scripts/dev watch status` reports whether a session runs, shows the seat as unread without a token file, and never prints a token.'
 verify_hint: CLI exit code and stdout of `scripts/dev watch status --repo o/n`. W15 decides the running/stale arms.
-steps: scripts/dev watch status --repo o/n; W15a-c hermetic rows.
+steps: In a clone at 36538808d, ran scripts/dev watch status --repo o/n. Ran hermetic W15a-f.
 assertions:
-    expected: Reports session state, seat unread without token file, no token.
-    observed_at_record: 'rc=0; ''session: none for o/n'' / ''seat: unread (pass --token-file)''; no token. W15a/b/c PASS (running and stale arms).'
+    expected: Reports the session state, shows the seat as unread without a token file, prints no token.
+    observed_at_record: 'Exit 0: ''session: none for o/n'' and ''seat: unread (pass --token-file)'', no token. W15a-f (running and stale arms, TZ pinning, ps failure) PASS.'
     repro_handle: scripts/dev watch status --repo o/n
 origin:
     issue: 6202
     pr: 6284
     run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
-    head_sha: 0788b56c3ece6e45ecf7927f3aa5021845cdce30
-    recorded_at: 2026-12-12T00:25:24Z
+    head_sha: 36538808d6324b2f5e6458195d8165f93a23b0c2
+    recorded_at: 2026-12-12T04:01:12Z
