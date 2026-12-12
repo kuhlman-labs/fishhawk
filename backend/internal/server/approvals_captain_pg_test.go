@@ -207,18 +207,42 @@ func TestDelegatedApprove_DegradesToToday(t *testing.T) {
 	}
 }
 
-// TestDelegatedApprove_ReadsRunAccountPartition: the captain is read in the
-// RUN's account partition. The seat exists ONLY in acct's partition, so a
-// read of the untenanted partition would report vacant and write nothing.
-func TestDelegatedApprove_ReadsRunAccountPartition(t *testing.T) {
+// TestDelegatedApprove_ReadsRepositoryPartition: the captain is read in the
+// REPOSITORY's partition (#6207, Captain ruling D89), mapped here to acct.
+// The seat exists ONLY in acct's partition, so a read of the untenanted
+// partition would report vacant and write nothing.
+func TestDelegatedApprove_ReadsRepositoryPartition(t *testing.T) {
 	f := newCaptainApprovalFixture(t, true, 1)
 	acct := uuid.New()
+	f.srv.cfg.RepoPartitions = staticRepoPartitions{captainTestRepo: {AccountID: &acct, Basis: captainPartitionBasisInstallationAccount}}
 	f.cap.seedAccountCaptain(t, acct, captainTestRepo, "github:alice")
 	f.rr.runs[f.stage.RunID].AccountID = acct.String()
 
 	p := f.approve(t, agentDriverIdentity(), "rule-a")
 	if p["on_behalf_of"] != "github:alice" {
 		t.Errorf("on_behalf_of = %v, want github:alice from the run's account partition", p["on_behalf_of"])
+	}
+}
+
+// TestDelegatedApprove_RepositoryPartitionNeedsNoRunLookup (#6207 F3): the
+// repository partition comes from the repo -> installation -> account
+// mapping, never a run listing. The fake's ListRuns still errors, so a
+// resolver that listed runs would leave on_behalf_of empty or count a call.
+func TestDelegatedApprove_RepositoryPartitionNeedsNoRunLookup(t *testing.T) {
+	f := newCaptainApprovalFixture(t, true, 1)
+	acct := uuid.New()
+	f.srv.cfg.RepoPartitions = staticRepoPartitions{captainTestRepo: {AccountID: &acct, Basis: captainPartitionBasisInstallationAccount}}
+	f.cap.seedAccountCaptain(t, acct, captainTestRepo, "github:alice")
+
+	p := f.approve(t, agentDriverIdentity(), "rule-a")
+	if p["on_behalf_of"] != "github:alice" {
+		t.Errorf("on_behalf_of = %v, want github:alice from the repository partition", p["on_behalf_of"])
+	}
+	f.rr.mu.Lock()
+	calls := f.rr.listRunsCalls
+	f.rr.mu.Unlock()
+	if calls != 0 {
+		t.Errorf("ListRuns called %d times, want 0: the repository partition needs no run lookup", calls)
 	}
 }
 
