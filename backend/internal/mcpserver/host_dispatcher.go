@@ -356,6 +356,17 @@ func hostDispatchRunnerEnv(env []string, bearer string) []string {
 	return out
 }
 
+// hdIneligibleRedactedParent is eligible()'s reason for an unmarked child
+// whose parent links are redacted (E116.48 / #6201). It names the remedy and
+// no run id: the parent id is exactly what the server withheld.
+const hdIneligibleRedactedParent = "the child's parent is outside this dispatcher token's visibility; run fishhawk-mcp with a token that can read the parent"
+
+// hdLineageLockRedactedParentDetail is the lineage_lock_probe_failed detail
+// for a run whose decomposition parent is redacted (E116.48 / #6201): the
+// lineage lock root is derived from decomposed_from, so it cannot be computed.
+// It names the token remedy and no ancestor id.
+const hdLineageLockRedactedParentDetail = "the run's decomposition parent is outside this dispatcher token's visibility (decomposed_from_redacted), so the lineage lock root cannot be computed; run fishhawk-mcp with an API token that can read the parent run"
+
 func (*hostDispatcher) refuse(o hostDispatchOutcome, code, detail string) hostDispatchOutcome {
 	o.Refusal = code
 	o.Detail = detail
@@ -365,7 +376,11 @@ func (*hostDispatcher) refuse(o hostDispatchOutcome, code, detail string) hostDi
 // eligible reports whether run carries the mark, or is a decomposition child
 // whose parent does. A parent read error refuses (fail closed). A verify-only
 // re-open is eligible only through the same mark: an unmarked run is never
-// spawned, whatever re-opened it.
+// spawned, whatever re-opened it. An unmarked child whose parent links the
+// server REDACTED (decomposed_from_redacted / parent_run_id_redacted, E116.48 /
+// #6201: the parent is outside this dispatcher token's visibility) is
+// ineligible with hdIneligibleRedactedParent, fail closed: its parent's mark
+// cannot be read, and reporting "no parent reference" would misname the cause.
 func (h *hostDispatcher) eligible(ctx context.Context, run *Run) (bool, string, error) {
 	if run.AutoDispatch {
 		return true, "", nil
@@ -379,6 +394,8 @@ func (h *hostDispatcher) eligible(ctx context.Context, run *Run) (bool, string, 
 		parentID = *run.DecomposedFrom
 	case run.ParentRunID != nil && *run.ParentRunID != "":
 		parentID = *run.ParentRunID
+	case run.DecomposedFromRedacted || run.ParentRunIDRedacted:
+		return false, hdIneligibleRedactedParent, nil
 	default:
 		return false, "child carries no parent reference", nil
 	}
@@ -906,6 +923,19 @@ func (h *hostDispatcher) evaluate(ctx context.Context, runID uuid.UUID) hostDisp
 	// follows; a new candidate counts against the per-tick cap (CampaignRefused),
 	// and the stage spawns on the first tick that evaluates it after the lock
 	// frees.
+	//
+	// A run whose decomposed_from the server REDACTED (E116.48 / #6201: the
+	// parent is outside this dispatcher token's visibility) refuses here,
+	// BEFORE the probe: the probe would compute the lock root from an empty
+	// decomposed_from, i.e. the wrong lineage, and could report "free" while
+	// the shared lineage is held. Fail closed with the token remedy; no
+	// ancestor id is known, so none is printed. It reuses
+	// lineage_lock_probe_failed (an undecidable lock), so the refusal-code set
+	// is unchanged.
+	if run.DecomposedFromRedacted {
+		o.CampaignRefused = true
+		return h.refuse(o, hdRefuseLineageLockProbeFailed, hdLineageLockRedactedParentDetail)
+	}
 	if h.lineageLock == nil {
 		o.CampaignRefused = true
 		return h.refuse(o, hdRefuseLineageLockProbeFailed, "no lineage lock probe is configured; deploy a fishhawk-runner that supports lineage-lock-status beside fishhawk-mcp")

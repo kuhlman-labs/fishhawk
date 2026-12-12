@@ -86,11 +86,14 @@ func (r *runResolver) guardHostDispatch(ctx context.Context, runUUID uuid.UUID) 
 //     process may start: the runner-side L1 refusal (main.go, immediately after
 //     the prompt fetch and before any worktree or agent work) is the backstop,
 //     so no AGENT PASS is burned even here.
-//   - DecomposedFrom == nil: allow. The STANDALONE E22.8/#406 commit-yourself
+//   - not a decomposition child (isDecompositionChild: decomposed_from absent
+//     AND no decomposed_from_redacted flag, E116.48 / #6201): allow. The STANDALONE E22.8/#406 commit-yourself
 //     flow is supported and must keep working — its trace upload settles the
 //     stage because it stamps none of the three forward-gate flags.
 //   - a decomposition child: BLOCK, naming fishhawk_run_children (which spawns
-//     the identical child WITHOUT the flag).
+//     the identical child WITHOUT the flag). A child whose parent is outside
+//     this token's visibility blocks the same way; its message renders
+//     decomposedFromLabel, so no ancestor id is printed.
 //
 // COST: on the implement + push_and_open_pr=false path this guard performs ONE
 // ADDITIONAL GetRun beyond the run reads the callers already do. That read is
@@ -125,12 +128,12 @@ func (r *runResolver) guardNoPRImplement(ctx context.Context, runUUID uuid.UUID,
 			"push_and_open_pr=false decomposition-child guard skipped (could not read run %s: %v); proceeding — the runner-side refusal remains the backstop and fires before the agent is invoked",
 			runUUID, err)}, nil
 	}
-	if got.DecomposedFrom == nil {
+	if !got.isDecompositionChild() {
 		return nil, nil
 	}
 	return nil, fmt.Errorf(
-		"refusing to dispatch the implement stage of run %s with push_and_open_pr=false: it is a decomposition CHILD of parent run %s, and a child's implement stage settles on its push onto the shared parent branch (push_to_shared_branch, #771) — push_and_open_pr=false suppresses that push, so the backend defers the stage's terminal transition onto a /pull-request report that is never sent and the stage sits in 'running' until the reaper sweeps it. Use fishhawk_run_children to dispatch this child: it spawns the identical child WITHOUT the flag",
-		runUUID, *got.DecomposedFrom)
+		"refusing to dispatch the implement stage of run %s with push_and_open_pr=false: it is a decomposition CHILD of %s, and a child's implement stage settles on its push onto the shared parent branch (push_to_shared_branch, #771) — push_and_open_pr=false suppresses that push, so the backend defers the stage's terminal transition onto a /pull-request report that is never sent and the stage sits in 'running' until the reaper sweeps it. Use fishhawk_run_children to dispatch this child: it spawns the identical child WITHOUT the flag",
+		runUUID, got.decomposedFromLabel())
 }
 
 // guardSiblingStageInFlight is the sibling-in-flight host-dispatch admission

@@ -401,20 +401,34 @@ func runRunnerStart(args []string, stdout, stderr io.Writer) int {
 		// Fetch the run to resolve DecomposedFrom for shared-branch routing.
 		// Best-effort: if the fetch fails, fall back to standalone branch naming.
 		var decomposedFrom *uuid.UUID
-		if runRow, fetchErr := client.GetRun(clientCtx, parsedRunID); fetchErr == nil {
+		runRow, fetchErr := client.GetRun(clientCtx, parsedRunID)
+		if fetchErr == nil {
 			decomposedFrom = runRow.DecomposedFrom
 		}
-		_, autoErr := autoOpenPR(clientCtx, client, autoOpenPRArgs{
-			WorkingDir:     *workingDir,
-			RunID:          parsedRunID,
-			StageID:        parsedStageID,
-			GitHubRepo:     repo,
-			BaseBranch:     *baseBranch,
-			DecomposedFrom: decomposedFrom,
-		})
+		// E116.48 / #6201: a run whose decomposition parent is outside this
+		// token's visibility IS a child, but the server omitted the parent id,
+		// so the shared parent branch cannot be derived. Falling through to
+		// standalone branch naming would push the child's work to a branch no
+		// fan-in reads, so the auto-PR is skipped with the remedy on stderr (no
+		// ancestor id is known, so none is printed). The exit status is
+		// unchanged and the status comment below still posts.
+		skipAutoPR := fetchErr == nil && runRow.DecomposedFromRedacted
+		var autoErr error
+		if skipAutoPR {
+			_, _ = fmt.Fprintln(stderr, runnerAutoPRSkippedRedactedParent)
+		} else {
+			_, autoErr = autoOpenPR(clientCtx, client, autoOpenPRArgs{
+				WorkingDir:     *workingDir,
+				RunID:          parsedRunID,
+				StageID:        parsedStageID,
+				GitHubRepo:     repo,
+				BaseBranch:     *baseBranch,
+				DecomposedFrom: decomposedFrom,
+			})
+		}
 		if autoErr != nil {
 			_, _ = fmt.Fprintf(stderr, "fishhawk runner start: auto-PR warning: %v\n", autoErr)
-		} else {
+		} else if !skipAutoPR {
 			if r := fetchRunForComment(clientCtx, client, parsedRunID); r != nil && r.RunnerKind == "local" && r.IssueContext != nil {
 				if err := postOrEditStatusComment(*cf.backendURL, client.Token, r.ID.String(), r.Repo, r.IssueContext.Number); err != nil && !errors.Is(err, ghcomment.ErrGhNotInstalled) {
 					_, _ = fmt.Fprintf(stderr, "fishhawk runner start: comment on issue #%d: %v\n", r.IssueContext.Number, err)
@@ -434,6 +448,12 @@ func runRunnerStart(args []string, stdout, stderr io.Writer) int {
 	}
 	return exitOK
 }
+
+// runnerAutoPRSkippedRedactedParent is the stderr line `runner start` prints
+// when the implement auto-PR is skipped because the run's decomposition parent
+// is outside the token's visibility (decomposed_from_redacted, E116.48 /
+// #6201). It names no run id: the parent id is exactly what was withheld.
+const runnerAutoPRSkippedRedactedParent = "fishhawk runner start: auto-PR skipped: the run's decomposition parent is outside this token's visibility, so the shared branch cannot be derived; open the PR with a token that can read the parent"
 
 // The executor values resolveStageRunnerAgent maps. This is a hand mirror of
 // stageRunnerAgent in backend/internal/mcpserver/run_stage.go and the runner's
