@@ -3382,6 +3382,10 @@ func (f *feedbackAuditRepo) ChainsByParent(_ context.Context, _ uuid.UUID, _ boo
 // are inherited from feedbackAuditRepo.
 type storingAuditRepo struct {
 	*feedbackAuditRepo
+	// appendErr fails AppendChained alone, leaving every read intact (listErr
+	// fails both), so a fixture can isolate an append failure from the
+	// implement prompt's fail-closed remove_scope_files read (#6192).
+	appendErr error
 }
 
 func newStoringAuditRepo() *storingAuditRepo {
@@ -3392,6 +3396,9 @@ func newStoringAuditRepo() *storingAuditRepo {
 // fake returns it. This is the only override; every other audit.Repository
 // method is the embedded feedbackAuditRepo's.
 func (a *storingAuditRepo) AppendChained(_ context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	if a.appendErr != nil {
+		return nil, a.appendErr
+	}
 	if a.listErr != nil {
 		return nil, a.listErr
 	}
@@ -10575,10 +10582,14 @@ type exemptAuditFake struct {
 	auditCapture
 	entries []*audit.Entry
 	listErr error
+	// listErrSpares names a category listErr does NOT fail, so a fixture can
+	// fail the gate's reads while another fail-closed read on the same handler
+	// path still succeeds.
+	listErrSpares string
 }
 
 func (a *exemptAuditFake) ListForRunByCategory(_ context.Context, _ uuid.UUID, category string) ([]*audit.Entry, error) {
-	if a.listErr != nil {
+	if a.listErr != nil && category != a.listErrSpares {
 		return nil, a.listErr
 	}
 	var out []*audit.Entry
@@ -10605,10 +10616,13 @@ func scopeDecisionEntryPayload(stageID uuid.UUID, category string, seq int64, pa
 
 // exemptPromptCase drives the REAL /prompt handler for an implement stage in
 // the given park/audit state and returns the marshalled body's top-level keys.
+// A listErr fails every audit read EXCEPT approval_submitted: the implement
+// scope's approval reads refuse the whole prompt on their own failure (503
+// scope_approval_unreadable, #6192), which would mask the gate under test.
 func exemptPromptKeys(t *testing.T, park *run.ScopeCompletenessPark, entries []*audit.Entry, listErr error) map[string]json.RawMessage {
 	t.Helper()
 	return exemptPromptKeysWithAudit(t, park, func(stageID uuid.UUID) audit.Repository {
-		au := &exemptAuditFake{listErr: listErr}
+		au := &exemptAuditFake{listErr: listErr, listErrSpares: "approval_submitted"}
 		for _, e := range entries {
 			id := stageID
 			e.StageID = &id
@@ -11819,7 +11833,10 @@ func TestLoadApprovalRemoveScopeFiles_NonPlanStageEntry_NotFolded(t *testing.T) 
 		withApprovalStageID(t, makeApproveWithRemoveScopeFilesEntry(runID, []string{"backend/everything.go"}), implStage.ID),
 	}, runID, planStage, implStage)
 
-	got := s.loadApprovalRemoveScopeFiles(context.Background(), runID)
+	got, err := s.loadApprovalRemoveScopeFiles(context.Background(), runID)
+	if err != nil {
+		t.Fatalf("loadApprovalRemoveScopeFiles: %v", err)
+	}
 	if !reflect.DeepEqual(got, planPaths) {
 		t.Errorf("loadApprovalRemoveScopeFiles = %v, want %v — the newer IMPLEMENT-stage row must be skipped and the older plan-stage row must still fold", got, planPaths)
 	}
@@ -12736,6 +12753,46 @@ func TestRenderStagePrompt_Acceptance_ContestedContextAndRetiredCriterion(t *tes
 	}
 	if strings.Contains(resp.Prompt, "GET /widgets lists widgets") {
 		t.Errorf("retired criterion still renders in the rendered live checklist\n---\n%s", resp.Prompt)
+	}
+}
+
+// TestAcceptancePrompt_ApprovalReadFailsOpen is #6192 D92 item 2 (concern
+// a28298a3): the acceptance prompt's dropped paths are advisory verdict
+// context, not served scope, so they keep the fail-open removal read
+// (loadApprovalRemoveScopeFilesFailOpen). With every approval_submitted read
+// failing, both acceptance surfaces still answer 200, with no dropped-path
+// block (no removal applied). Counterfactual: route the dropped paths through
+// the strict read, refusing on its error, and both surfaces answer 503.
+func TestAcceptancePrompt_ApprovalReadFailsOpen(t *testing.T) {
+	s, runID, acceptanceStageID, priv, _ := newAcceptancePromptServer(t)
+	seedAcceptanceRetirement(t, s, runID, "")
+	au := s.cfg.AuditRepo.(*auditFake)
+
+	serve := func() map[string]*httptest.ResponseRecorder {
+		return map[string]*httptest.ResponseRecorder{
+			"dispatch": promptRequest(t, s, runID, acceptanceStageID, priv, ""),
+			"render":   promptRenderRequest(t, s, acceptanceStageID),
+		}
+	}
+	for surface, w := range serve() {
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "backend/internal/server/widgets_list.go") {
+			t.Fatalf("fixture: healthy %s acceptance prompt status %d, want 200 naming the dropped path:\n%s", surface, w.Code, w.Body.String())
+		}
+	}
+
+	au.listByCategoryErrCategory = "approval_submitted"
+	for surface, w := range serve() {
+		if w.Code != http.StatusOK {
+			t.Errorf("%s acceptance prompt on a failed approval read: status %d, want 200 (fail-open):\n%s", surface, w.Code, w.Body.String())
+			continue
+		}
+		var resp promptResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s decode: %v", surface, err)
+		}
+		if strings.Contains(resp.Prompt, "Paths DROPPED from scope") || strings.Contains(resp.Prompt, "widgets_list.go") {
+			t.Errorf("%s acceptance prompt on a failed approval read renders a removal, want none:\n%s", surface, resp.Prompt)
+		}
 	}
 }
 

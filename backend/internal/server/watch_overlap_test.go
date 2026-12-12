@@ -11,6 +11,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
@@ -72,8 +73,8 @@ func TestWatchClearancePairs_CrossCampaignCode(t *testing.T) {
 
 	got := f.pairs(t, subject)
 	p := pairFor(got, peer.ID)
-	if p == nil || p.Class != watchClearancePairCode || strings.Join(p.Paths, ",") != "shared.go" {
-		t.Fatalf("pair = %+v, want code [shared.go]; pairs %+v", p, got)
+	if p == nil || p.Class != watchClearancePairCode || strings.Join(p.Paths, ",") != "shared.go,shared_test.go" {
+		t.Fatalf("pair = %+v, want code [shared.go shared_test.go] (coupled sibling, #6192); pairs %+v", p, got)
 	}
 	if got.Unknown() || len(got.Evidence) != 0 || len(got.Pairs) != 1 {
 		t.Fatalf("pairs = %+v, want exactly one code pair and no evidence", got)
@@ -391,5 +392,23 @@ func TestWatchClearanceVocabulary_Closed(t *testing.T) {
 	}
 	if !errors.Is(errWatchClearanceNoGrant, errWatchClearanceNoGrant) || errWatchClearanceNoGrant.Error() == "" {
 		t.Error("errWatchClearanceNoGrant must be a sentinel")
+	}
+}
+
+// #6192 condition 11: the resolver may report a lifetime superset of served
+// scope; it is never narrower. A path only an earlier stage's approved
+// amendment holds (not served on the peer's current dispatch) is still in the
+// peer's resolved scope, so it yields an overlap pair, never a clear.
+func TestWatchClearancePairs_SupersetOnlyPathPairs(t *testing.T) {
+	f := newWatchClearanceFixture(t)
+	subject := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/s/shared.yaml", "pkg/s/a.yaml"))
+	peer := f.seedPlannedRun(t, run.StateRunning, overlapPlan("pkg/s/b.yaml"))
+	f.seedAmendment(t, peer.ID, scopeamendment.StatusApproved, "pkg/s/shared.yaml")
+	f.link(subject.ID, uuid.New(), false)
+	f.link(peer.ID, uuid.New(), false)
+
+	got := f.pairs(t, subject)
+	if p := pairFor(got, peer.ID); p == nil || p.Class != watchClearancePairCode || strings.Join(p.Paths, ",") != "pkg/s/shared.yaml" {
+		t.Fatalf("pair = %+v, want code [pkg/s/shared.yaml] from the peer's other-stage amendment; pairs %+v", p, got)
 	}
 }
