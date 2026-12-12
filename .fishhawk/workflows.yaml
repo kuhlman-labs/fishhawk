@@ -641,18 +641,11 @@ workflows:
         concurrency:
           limit: 3
         executor:
-          agent: claude-code
-          # Pinned so the implement model is reproducible and priced rather
-          # than whatever the host's claude CLI defaults to. A plan
-          # model_recommendation or an operator override at the gate still
-          # takes precedence over this pin.
-          model: claude-opus-5-5
-          # `xhigh` is Anthropic's recommended level for agentic coding and
-          # the claude CLI's documented default, so this pin should make
-          # today's effective effort explicit rather than change it. If
-          # runtime_observed keeps running long against the 60m budget, drop
-          # to `high` before raising the budget.
-          reasoning_effort: xhigh
+          agent: codex
+          # Hotfixes inherit this default. A compatible plan recommendation
+          # or an operator decision at the plan gate can override the model.
+          model: gpt-6.3-astra
+          reasoning_effort: high
           # Execution-grounded verifier. After the agent exits, run the
           # project's test command against the committed, scope-only tree
           # (not the working tree). On failure, feed the captured output
@@ -1094,8 +1087,8 @@ workflows:
         concurrency:
           limit: 3
         executor:
-          agent: claude-code
-          model: claude-opus-5-5
+          agent: codex
+          model: gpt-6.3-astra
           # Narrow routine work uses medium effort.
           reasoning_effort: medium
           verify:
