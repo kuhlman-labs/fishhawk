@@ -952,7 +952,8 @@ func wsmOverlapPlanRun(t *testing.T, w *wsmWorld, arts *wsmOverlapArtifacts, now
 // MCP round trip with an ArtifactRepo wired and campaign links answered from
 // the seeded items: the populated world plus two runs in two listed
 // campaigns whose plans share one code path. The REST body's section carries
-// that one pair with BOTH campaign ids and the server-enveloped path, the
+// that one pair with BOTH campaign ids and the server-enveloped path plus its
+// coupled _test.go sibling (#6192), the
 // world's plan-less runs are unknown plan_absent, and the tool's structured
 // output deep-equals the REST body.
 func TestGetWatchStatus_WireRoundTrip_OverlapPair(t *testing.T) {
@@ -991,11 +992,16 @@ func TestGetWatchStatus_WireRoundTrip_OverlapPair(t *testing.T) {
 	p := pairs[0].(map[string]any)
 	paths, _ := p["paths"].([]any)
 	if p["run_a"] != lo.String() || p["run_b"] != hi.String() || p["campaign_a"] != clo.String() || p["campaign_b"] != chi.String() ||
-		p["class"] != "code" || p["path_count"] != float64(1) || len(paths) != 1 {
-		t.Fatalf("pair = %v, want %s|%s code with campaigns %s %s and one path", p, lo, hi, clo, chi)
+		p["class"] != "code" || p["path_count"] != float64(2) || len(paths) != 2 {
+		t.Fatalf("pair = %v, want %s|%s code with campaigns %s %s and two paths (backend/shared.go and its coupled backend/shared_test.go, #6192)", p, lo, hi, clo, chi)
 	}
-	if path, _ := paths[0].(string); !strings.HasPrefix(path, wsmOverlapEnvelopeBegin) || !strings.Contains(path, "backend/shared.go") {
-		t.Errorf("paths[0] = %q, want the server-enveloped backend/shared.go", path)
+	env := func(s string) string {
+		return wsmOverlapEnvelopeBegin + "\n| " + s + "\n<<<END UNTRUSTED WATCH TEXT>>>"
+	}
+	for i, want := range []string{env("backend/shared.go"), env("backend/shared_test.go")} {
+		if path, _ := paths[i].(string); path != want {
+			t.Errorf("paths[%d] = %q, want %q", i, path, want)
+		}
 	}
 	unknown, _ := sec["unknown"].([]any)
 	planAbsent := 0

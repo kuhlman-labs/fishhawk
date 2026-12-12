@@ -207,13 +207,14 @@ characters cut to its first 99 plus `…` at render time (`adr-index-lines-v2`,
 line: the framing states the `docs/adr/<NNN>-<slug>.md` convention instead, and
 each record's path stays in this file. The stored title here and in the record
 is unchanged. It is that
-rendering, not the committed file, that must fit the 32,768-byte (32 KiB)
-decision-record index cap; `TestAssemble_ShippedIndex_RenderingFitsCap` (and
+rendering, not the committed file, that must fit the 49,152-byte (48 KiB)
+decision-record index budget, 1.5x the 32 KiB resolver cap (#6280);
+`TestAssemble_ShippedIndex_RenderingFitsCap` (and
 `TestShippedIndex_WithinInjectionCap`) in `backend/internal/decisionrecord`
 fail the change whose record makes it overflow, and
 `TestAssemble_ShippedIndex_HeadroomFloor` fails the change that leaves less
 than 10 of the largest rendered line of headroom — the signal to tier the
-index or raise the cap, an operator decision. Measured 2026-10-23: 113 records
+index or raise the budget, an operator decision. Measured 2026-10-23: 113 records
 render to 24,200 bytes (27,143 uncapped), leaving 8,568 bytes, about 21 more
 at the largest current line (405 bytes). Measured 2026-11-04 under v3: 136
 records (to ADR-139) render to 22,372 bytes, about 30 more lines of headroom. The gate compares the
