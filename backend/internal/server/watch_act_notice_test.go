@@ -2210,7 +2210,9 @@ const (
 )
 
 // allStopNoticeExpiry is the stop's (original) expiry the fixtures record.
-var allStopNoticeExpiry = time.Date(2026, 12, 3, 9, 30, 0, 0, time.UTC)
+// It carries fractional seconds (6bd0f1e6): a whole-second render would
+// drop them, and the parsed notice expiry would no longer equal it.
+var allStopNoticeExpiry = time.Date(2026, 12, 3, 9, 30, 0, 750_000_000, time.UTC)
 
 // seedAllStopAct appends an all-stop act BY CONSTRUCTION as a RUN-LESS
 // global-chain row: the payload is the real allstop.Event.Payload() shape
@@ -2361,10 +2363,21 @@ func assertAllStopNotice(t *testing.T, s holdNoticeSent, act *audit.Entry, rcpt 
 	if m.Payload.Summary != summary {
 		t.Fatalf("summary = %q\nwant %q", m.Payload.Summary, summary)
 	}
+	// The recipient-parsed expiry equals the persisted instant (engage:
+	// expires_at; release: the original stop_expires_at), to the nanosecond.
+	var shown string
+	for _, line := range strings.Split(m.Payload.Detail, "\n") {
+		if v, ok := strings.CutPrefix(line, "expires_at: "); ok {
+			shown = v
+		}
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, shown); err != nil || !parsed.Equal(allStopNoticeExpiry) {
+		t.Fatalf("notice expires_at %q parses to %v (%v), want the persisted instant %v", shown, parsed, err, allStopNoticeExpiry.Format(time.RFC3339Nano))
+	}
 	want := "actor: " + allStopNoticeActor +
 		"\nreason: by reference: read audit entry " + holdNoticeItoa(act.Sequence) +
 		"\nstop_id: " + allStopNoticeStopID +
-		"\nexpires_at: " + allStopNoticeExpiry.Format(time.RFC3339) +
+		"\nexpires_at: " + allStopNoticeExpiry.Format(time.RFC3339Nano) +
 		"\nrelease_rule: " + rule +
 		"\ndedupe_key: " + watchActNoticeKey(act.Sequence, rcpt)
 	if m.Payload.Detail != want {

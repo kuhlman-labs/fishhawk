@@ -1224,9 +1224,11 @@ func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.
 // flag MUST carry this tenant-partition rule (withhold an untenanted row of
 // these two categories from a tenanted reader) when it lands; a category-only
 // flag cannot express it. This withhold OUTLIVES a revert of #6185: rows
-// written while it was live outlive the revert, so a revert keeps this
-// function, its call site and the audit/categories.go lines. Guarded by
-// TestListGlobalAudit_TenantCannotReadUntenantedAllStopRows and
+// written while it was live outlive the revert, so a revert keeps five
+// files: this function and its call site (reads.go), its tests
+// (reads_test.go), the docs/endpoints.md bullet, the audit/categories.go
+// lines and audit/categories_test.go (TestKnownCategories_AllStopWatch).
+// Guarded by TestListGlobalAudit_TenantCannotReadUntenantedAllStopRows and
 // TestListGlobalAudit_UntenantedAllStopWithholdScope.
 //
 // It returns a NEW slice and never filters in place: the input may be a

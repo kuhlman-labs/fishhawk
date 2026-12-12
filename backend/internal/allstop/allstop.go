@@ -122,7 +122,10 @@ var (
 // (ErrWatchExpiryRequired), a bound that is not positive
 // (ErrWatchBoundInvalid, fail closed), an expiry not after now
 // (ErrExpiryNotFuture) and an expiry more than max after now
-// (ErrWatchExpiryTooFar). An expiry exactly max after now is admitted.
+// (ErrWatchExpiryTooFar). An expiry exactly max after now is admitted. The
+// horizon is compared as an instant (now.Add(max)), never as a Sub: Sub
+// saturates at the largest time.Duration, so with that bound an expiry
+// beyond the horizon would compare equal to it.
 func CheckWatchExpiry(expiresAt *time.Time, now time.Time, max time.Duration) error {
 	if expiresAt == nil {
 		return ErrWatchExpiryRequired
@@ -133,7 +136,7 @@ func CheckWatchExpiry(expiresAt *time.Time, now time.Time, max time.Duration) er
 	if !expiresAt.After(now) {
 		return ErrExpiryNotFuture
 	}
-	if expiresAt.Sub(now) > max {
+	if expiresAt.After(now.Add(max)) {
 		return fmt.Errorf("%w: expires_at %s is more than %s after %s", ErrWatchExpiryTooFar,
 			expiresAt.UTC().Format(time.RFC3339), max, now.UTC().Format(time.RFC3339))
 	}

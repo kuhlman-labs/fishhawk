@@ -23,8 +23,9 @@ import (
 //
 // Fail closed: when the audience cannot be shown complete (no transaction,
 // a tenanted transaction not scoped to the stop's partition, an untenanted
-// stop read by a role row-level security would filter, any read error, or
-// the scan deadline) the call returns errWatchAudienceUnverifiable, Apply
+// stop read by a role row-level security would filter, any read error, the
+// scan deadline, or a savepoint rollback / row_security restore that cannot
+// be shown to have succeeded) the call returns errWatchAudienceUnverifiable, Apply
 // rolls back with nothing appended, and the handler answers 503
 // watch_notice_audience_unverifiable.
 //
@@ -85,6 +86,10 @@ var (
 	// watchAudienceTenantGUC reads the transaction's app.account_id ("" when
 	// unset or empty).
 	watchAudienceTenantGUC = readWatchAudienceTenantGUC
+	// watchAudienceRowSecurity reads the transaction's row_security setting:
+	// an untenanted scan reads it before its savepoint and again after the
+	// rollback, and refuses unless the two agree.
+	watchAudienceRowSecurity = readWatchAudienceRowSecurity
 	// watchAudienceListRunsTx reads one page of the NonTerminal scan.
 	watchAudienceListRunsTx = run.ListRunsTx
 	// watchAudienceLiveIDsTx is the decision-point statement: every in-scope
@@ -93,11 +98,25 @@ var (
 	// watchAudienceAfterPage is a test hook run after each page is read;
 	// last is true for the final (short) page.
 	watchAudienceAfterPage func(ctx context.Context, page int, last bool)
+	// watchAudienceCheckEvery is how many ids reconciliation processes
+	// between two checks of the scan deadline (the first id included).
+	watchAudienceCheckEvery = 256
 )
 
 // watchAudienceGUCSQL reads the tenant setting; NULL when never defined on
 // the session.
 const watchAudienceGUCSQL = `SELECT current_setting('` + postgres.TenantGUC + `', true)`
+
+// watchAudienceRowSecuritySQL reads the transaction's row_security.
+const watchAudienceRowSecuritySQL = `SELECT current_setting('row_security')`
+
+func readWatchAudienceRowSecurity(ctx context.Context, tx pgx.Tx) (string, error) {
+	var v string
+	if err := tx.QueryRow(ctx, watchAudienceRowSecuritySQL).Scan(&v); err != nil {
+		return "", err
+	}
+	return v, nil
+}
 
 func readWatchAudienceTenantGUC(ctx context.Context, tx pgx.Tx) (string, error) {
 	var guc *string
@@ -122,11 +141,18 @@ func readWatchAudienceTenantGUC(ctx context.Context, tx pgx.Tx) (string, error) 
 // with the transaction's prior row_security. The record lock was taken
 // before this savepoint, so rolling it back keeps the lock.
 //
+// The cleanup is checked, not assumed: a savepoint rollback that fails, or
+// (untenanted stop) a row_security read after it that fails or differs from
+// the value read before the savepoint, turns a successful scan into
+// errWatchAudienceUnverifiable, so Apply never calls decide and the handler
+// answers 503. A scan that already failed keeps its own refusal.
+//
 // Steps: (1) scope check, fail closed; (2) a paged NonTerminal scan, the
 // terminal filter applied in SQL before LIMIT/OFFSET; (3) ONE decision-point
 // statement listing the in-scope non-terminal set L, which drops paged runs
-// absent from L and rescues runs of L no page saw. Runs equals L.
-func watchAllStopAudienceTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, repo string) (watchAudience, error) {
+// absent from L and rescues runs of L no page saw. Runs equals L. The
+// reconciliation in (3) checks the scan deadline while it walks the ids.
+func watchAllStopAudienceTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, repo string) (aud watchAudience, err error) {
 	if tx == nil {
 		return watchAudience{}, fmt.Errorf("%w: no transaction", errWatchAudienceUnverifiable)
 	}
@@ -136,6 +162,12 @@ func watchAllStopAudienceTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID
 	ctx, cancel := context.WithTimeout(ctx, watchAllStopAudienceTimeout)
 	defer cancel()
 
+	priorRowSecurity := ""
+	if partition == nil {
+		if priorRowSecurity, err = watchAudienceRowSecurity(ctx, tx); err != nil {
+			return watchAudience{}, watchAudienceRefusal(ctx, "read row_security before the scan", err)
+		}
+	}
 	sp, err := watchAudienceBeginSavepoint(ctx, tx)
 	if err != nil {
 		return watchAudience{}, watchAudienceRefusal(ctx, "open the audience savepoint", err)
@@ -143,7 +175,23 @@ func watchAllStopAudienceTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID
 	defer func() {
 		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), watchAudienceCleanupTimeout)
 		defer done()
-		_ = sp.Rollback(cleanup)
+		rbErr := sp.Rollback(cleanup)
+		if err != nil {
+			return
+		}
+		if rbErr != nil {
+			aud, err = watchAudience{}, fmt.Errorf("%w: roll back the audience savepoint (row_security not restored): %w", errWatchAudienceUnverifiable, rbErr)
+			return
+		}
+		if partition == nil {
+			got, rsErr := watchAudienceRowSecurity(cleanup, tx)
+			switch {
+			case rsErr != nil:
+				aud, err = watchAudience{}, fmt.Errorf("%w: read row_security after the rollback: %w", errWatchAudienceUnverifiable, rsErr)
+			case got != priorRowSecurity:
+				aud, err = watchAudience{}, fmt.Errorf("%w: row_security is %q after the rollback, want %q", errWatchAudienceUnverifiable, got, priorRowSecurity)
+			}
+		}
 	}()
 
 	acct, err := watchAudienceScope(ctx, sp, partition)
@@ -161,10 +209,39 @@ func watchAllStopAudienceTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID
 		return watchAudience{}, watchAudienceRefusal(ctx, "decision-point statement", err)
 	}
 
-	kept := keepLive(paged, live)
-	rescued := rescueUnseen(paged, live)
-	audience := append(kept, rescued...)
-	return watchAudience{Runs: audience, Rescued: rescued, Dropped: missingFrom(paged, kept)}, nil
+	aud, err = reconcileAudience(ctx, paged, live)
+	if err != nil {
+		return watchAudience{}, watchAudienceRefusal(ctx, "reconcile", err)
+	}
+	return aud, nil
+}
+
+// reconcileAudience is step (3) after the statement: Runs is the paged runs
+// L still lists (page order), then the runs of L no page saw. It checks the
+// scan deadline every watchAudienceCheckEvery ids, so an expiry while it
+// walks a large audience stops the work with ctx.Err().
+func reconcileAudience(ctx context.Context, paged, live []uuid.UUID) (watchAudience, error) {
+	step := 0
+	tick := func() error {
+		defer func() { step++ }()
+		if step%watchAudienceCheckEvery == 0 {
+			return ctx.Err()
+		}
+		return nil
+	}
+	kept, err := keepLive(paged, live, tick)
+	if err != nil {
+		return watchAudience{}, err
+	}
+	rescued, err := rescueUnseen(paged, live, tick)
+	if err != nil {
+		return watchAudience{}, err
+	}
+	dropped, err := missingFrom(paged, kept, tick)
+	if err != nil {
+		return watchAudience{}, err
+	}
+	return watchAudience{Runs: append(kept, rescued...), Rescued: rescued, Dropped: dropped}, nil
 }
 
 // watchAudienceScope checks that sp can read every run the stop binds and
@@ -224,54 +301,73 @@ func watchAudiencePages(ctx context.Context, sp pgx.Tx, repo, acct string) ([]uu
 }
 
 // keepLive keeps the paged runs the decision-point statement still lists, in
-// page order. The rest turned terminal (or are gone) since their page.
-func keepLive(paged, live []uuid.UUID) []uuid.UUID {
+// page order. The rest turned terminal (or are gone) since their page. tick
+// runs once per id walked; its error stops the walk.
+func keepLive(paged, live []uuid.UUID, tick func() error) ([]uuid.UUID, error) {
 	in := make(map[uuid.UUID]bool, len(live))
 	for _, id := range live {
+		if err := tick(); err != nil {
+			return nil, err
+		}
 		in[id] = true
 	}
 	kept := make([]uuid.UUID, 0, len(paged))
 	for _, id := range paged {
+		if err := tick(); err != nil {
+			return nil, err
+		}
 		if in[id] {
 			kept = append(kept, id)
 		}
 	}
-	return kept
+	return kept, nil
 }
 
 // missingFrom returns the ids of all that are not in kept, in order: the
 // paged runs the decision-point filter dropped.
-func missingFrom(all, kept []uuid.UUID) []uuid.UUID {
+func missingFrom(all, kept []uuid.UUID, tick func() error) ([]uuid.UUID, error) {
 	in := make(map[uuid.UUID]bool, len(kept))
 	for _, id := range kept {
+		if err := tick(); err != nil {
+			return nil, err
+		}
 		in[id] = true
 	}
 	var out []uuid.UUID
 	for _, id := range all {
+		if err := tick(); err != nil {
+			return nil, err
+		}
 		if !in[id] {
 			out = append(out, id)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // rescueUnseen returns the decision-point runs no page saw (created before
 // the statement after their page was read, or skipped by an OFFSET shift),
 // in statement order, deduplicated.
-func rescueUnseen(paged, live []uuid.UUID) []uuid.UUID {
+func rescueUnseen(paged, live []uuid.UUID, tick func() error) ([]uuid.UUID, error) {
 	seen := make(map[uuid.UUID]bool, len(paged)+len(live))
 	for _, id := range paged {
+		if err := tick(); err != nil {
+			return nil, err
+		}
 		seen[id] = true
 	}
 	var rescued []uuid.UUID
 	for _, id := range live {
+		if err := tick(); err != nil {
+			return nil, err
+		}
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
 		rescued = append(rescued, id)
 	}
-	return rescued
+	return rescued, nil
 }
 
 // watchAudienceRefusal wraps a scan failure in errWatchAudienceUnverifiable,

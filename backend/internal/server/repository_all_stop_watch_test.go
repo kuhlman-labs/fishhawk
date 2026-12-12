@@ -16,6 +16,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
@@ -409,32 +410,75 @@ func releaseAsCaptainForTest(t *testing.T, store AllStopStore, stopID string) {
 	}
 }
 
-// TestWatchAllStopRefusalWriter_FallbackAndSkips (constraint 2): an
-// undecodable (non-writeError) refusal body still writes exactly one row with
-// the fallback code; a 403 (the hook's) and a success write none.
+// TestWatchAllStopRefusalWriter_FallbackAndSkips (constraint 2, 43b78c89):
+// every refusal makes exactly ONE append attempt. An undecodable
+// (non-writeError) refusal body, a 403 included, gets one attempt with the
+// fallback code from the writer; a writeError 403 gets one attempt, made by
+// writeError's hook and not repeated by the writer; a writeError envelope cut
+// at the capture limit keeps its code; a success makes none. Counterfactual:
+// skip every 403 in record -> the raw 403 row makes no attempt; drop the
+// envelope check on a 403 -> the writeError 403 makes two.
 func TestWatchAllStopRefusalWriter_FallbackAndSkips(t *testing.T) {
+	long := strings.Repeat("x", watchAllStopRefusalBodyLimit)
 	for _, tc := range []struct {
 		name  string
-		write func(w http.ResponseWriter)
+		write func(f *watchAllStopFixture, w http.ResponseWriter, r *http.Request)
 		want  []string
 	}{
-		{"plain-text 500", func(w http.ResponseWriter) { http.Error(w, "boom", http.StatusInternalServerError) }, []string{watchAllStopRefusalFallbackCode}},
-		{"empty 502", func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) }, []string{watchAllStopRefusalFallbackCode}},
-		{"403 is the hook's", func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }, nil},
-		{"200", func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{}`)) }, nil},
+		{"plain-text 500", func(_ *watchAllStopFixture, w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}, []string{watchAllStopRefusalFallbackCode}},
+		{"empty 502", func(_ *watchAllStopFixture, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+		}, []string{watchAllStopRefusalFallbackCode}},
+		{"raw 403 (not writeError) gets the fallback", func(_ *watchAllStopFixture, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}, []string{watchAllStopRefusalFallbackCode}},
+		{"writeError 403 is the hook's, once", func(f *watchAllStopFixture, w http.ResponseWriter, r *http.Request) {
+			f.s.writeError(w, r, http.StatusForbidden, "watch_repository_mismatch", "m", nil)
+		}, []string{"watch_repository_mismatch"}},
+		{"writeError 400 cut at the capture limit keeps its code", func(f *watchAllStopFixture, w http.ResponseWriter, r *http.Request) {
+			f.s.writeError(w, r, http.StatusBadRequest, "validation_failed", long, nil)
+		}, []string{"validation_failed"}},
+		{"200", func(_ *watchAllStopFixture, w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{}`)) }, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWatchAllStopFixture(t)
 			req := httptest.NewRequest(http.MethodGet, "/v0/all-stop", nil)
 			req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, f.watchID()))
 			ww, rec := f.s.watchAllStopRefusals(httptest.NewRecorder(), req, f.seat)
-			tc.write(ww)
+			tc.write(f, ww, req)
 			rec.record()
 			got := f.refusalRows(t)
 			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
 				t.Fatalf("rows = %v; want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestAllStopWatch_RefusalCodeBeyondCaptureLimit (c809d2a5): an engage body
+// within the 16 KiB request limit whose unknown field name the decoder echoes
+// into a 400 envelope LONGER than the writer's capture (each '<' is escaped
+// to \u003c on the wire). The persisted row's code equals the code of the
+// complete wire envelope. Counterfactual: decode only a complete captured
+// body (json.Unmarshal) -> the row says unclassified_refusal.
+func TestAllStopWatch_RefusalCodeBeyondCaptureLimit(t *testing.T) {
+	f := newWatchAllStopFixture(t)
+	body := `{"` + strings.Repeat("<", 4000) + `":1}`
+	if len(body) > allStopBodyLimit {
+		t.Fatalf("setup: request body %d bytes exceeds the %d limit", len(body), allStopBodyLimit)
+	}
+	w := f.serve(t, http.MethodPost, "/v0/all-stop/engage", body, false)
+	if w.Body.Len() <= watchAllStopRefusalBodyLimit {
+		t.Fatalf("setup: the wire envelope is %d bytes, want more than the %d capture", w.Body.Len(), watchAllStopRefusalBodyLimit)
+	}
+	wire := allStopErrCode(t, w)
+	if w.Code != http.StatusBadRequest || wire != "validation_failed" {
+		t.Fatalf("= %d %.200s; want 400 validation_failed", w.Code, w.Body.String())
+	}
+	if got := f.refusalRows(t); len(got) != 1 || got[0] != wire {
+		t.Fatalf("refusal rows = %v; want exactly [%s], the complete envelope's code", got, wire)
 	}
 }
 
@@ -525,8 +569,9 @@ func TestAllStopEngage_WatchExactBoundAdmitted(t *testing.T) {
 // one refusal row, nothing appended.
 func TestAllStopEngage_WatchAudienceDeadline503(t *testing.T) {
 	f := newWatchAllStopFixture(t)
-	prevTimeout, prevBegin := watchAllStopAudienceTimeout, watchAudienceBeginSavepoint
+	stubAudienceSeams(t)
 	watchAllStopAudienceTimeout = 50 * time.Millisecond
+	watchAudienceRowSecurity = func(context.Context, pgx.Tx) (string, error) { return "on", nil }
 	watchAudienceBeginSavepoint = func(ctx context.Context, _ pgx.Tx) (pgx.Tx, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -534,7 +579,6 @@ func TestAllStopEngage_WatchAudienceDeadline503(t *testing.T) {
 	watchAllStopAudience = func(ctx context.Context, _ pgx.Tx, p *uuid.UUID, repo string) (watchAudience, error) {
 		return watchAllStopAudienceTx(ctx, &fakeAudienceTx{}, p, repo)
 	}
-	t.Cleanup(func() { watchAllStopAudienceTimeout, watchAudienceBeginSavepoint = prevTimeout, prevBegin })
 	start := time.Now()
 	w := f.serve(t, http.MethodPost, "/v0/all-stop/engage", watchEngageBody(allStopVerbRepo, inHours(1)), false)
 	if w.Code != http.StatusServiceUnavailable || allStopErrCode(t, w) != "watch_notice_audience_unverifiable" {
@@ -653,6 +697,78 @@ func TestAllStopReleaseForbidden_ReleaseByUsesTargetVisibility(t *testing.T) {
 			_ = json.Unmarshal(w.Body.Bytes(), &env)
 			if w.Code != http.StatusForbidden || env.Error.Details.ReleaseBy.Rule != tc.rule {
 				t.Fatalf("= %d %s; want rule %q", w.Code, w.Body.String(), tc.rule)
+			}
+		})
+	}
+}
+
+// TestAllStopRelease_ForbiddenOwnerGatedOnRepoVisibility (93161a7f): on the
+// live human release route, a same-account cookie session that is not the
+// engager and holds no captain tier is refused 403
+// all_stop_release_forbidden whatever the mirror says (the mirror never
+// decides a mutation), and the stop stays engaged. Where the mirror denies
+// the repository (so GET would be 403 repo_forbidden) or faults, the refusal's
+// release_by is the withheld rule with no owner_subjects and the body never
+// names the engager; where it allows, the engager is named. Counterfactual:
+// pass idsOnly=false regardless of the mirror -> the denied caller reads
+// github:owner.
+func TestAllStopRelease_ForbiddenOwnerGatedOnRepoVisibility(t *testing.T) {
+	acct := uuid.MustParse(testOperatorAccountID)
+	for name, mirror := range map[string]struct {
+		allowed  bool
+		err      error
+		rolesErr error
+	}{
+		"mirror denies":      {},
+		"mirror faults":      {err: errors.New("mirror store down")},
+		"role lookup faults": {allowed: true, rolesErr: errors.New("roles store down")},
+		"mirror allows":      {allowed: true},
+	} {
+		allowed := mirror.allowed && mirror.rolesErr == nil
+		t.Run(name, func(t *testing.T) {
+			f := newAllStopPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
+			f.seedAccount(t, acct)
+			f.seedRunIn(t, allStopVerbRepo, &acct, captainApprovalSpec([2]string{"admin", ""}))
+			s, fake := f.srv, f.store
+			vis := newFakeRepoVisibility(map[string]bool{allStopVerbRepo: mirror.allowed})
+			vis.err = mirror.err
+			s.cfg.RepoVisibility = vis
+			s.cfg.AccountRoles = nil // no workspace-admin bypass: the mirror decides the read
+			if mirror.rolesErr != nil {
+				// The filter cannot be resolved at all (GET answers 503): the
+				// mirror would allow, so only the resolution error withholds.
+				s.cfg.AccountRoles = fakeAccountRoles{err: mirror.rolesErr}
+			}
+			stop := engageAllStopForTest(t, fake, &acct, allStopVerbRepo, "github:owner", "maintenance")
+			member := memberIdentity()
+			get := serveAllStop(t, s, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", member)
+			if (get.Code == http.StatusOK) != allowed {
+				t.Fatalf("setup: GET = %d %s; want the mirror to allow = %v", get.Code, get.Body.String(), allowed)
+			}
+			w := serveAllStop(t, s, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), member)
+			if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_release_forbidden" {
+				t.Fatalf("release = %d %s; want 403 all_stop_release_forbidden", w.Code, w.Body.String())
+			}
+			if got := allStopEngagedIn(t, fake, &acct, allStopVerbRepo); len(got) != 1 {
+				t.Fatalf("engaged stops after the refused release = %d, want 1", len(got))
+			}
+			var env struct {
+				Error struct {
+					Details struct {
+						ReleaseBy allStopReleaseBy `json:"release_by"`
+					} `json:"details"`
+				} `json:"error"`
+			}
+			_ = json.Unmarshal(w.Body.Bytes(), &env)
+			rb := env.Error.Details.ReleaseBy
+			if allowed {
+				if fmt.Sprint(rb.OwnerSubjects) != "[github:owner]" || rb.Rule != allStopReleaseRule {
+					t.Fatalf("visible release_by = %+v; want the human rule naming github:owner", rb)
+				}
+				return
+			}
+			if rb.Rule != allStopReleaseRuleOwnerWithheld || len(rb.OwnerSubjects) != 0 || strings.Contains(w.Body.String(), "github:owner") {
+				t.Fatalf("mirror-denied refusal = %s; want the withheld rule and no owner identity", w.Body.String())
 			}
 		})
 	}

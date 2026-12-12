@@ -56,15 +56,18 @@ A fishhawkd flag and its `FISHHAWKD_*` twin are one row.
 |---|---|---|---|
 | Repository demand (A1) | 20 | 20 | none |
 | Tenant entitlement candidates (A2) | 8 | 8 | none |
-| Runner supply | 25 | 24 | `FISHHAWK_FORGE_WRITES` added: the runner honours `deny` from its own environment, a restriction under D1 test 2. |
-| Server configuration | 150 | 143 | Six names were added after Appendix A: the five Antigravity reviewer names (#6110) and `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` (#6185). Appendix A's per-name list is not committed, so the remaining one-name difference cannot be attributed. |
+| Runner supply | 26 | 24 | `FISHHAWK_FORGE_WRITES` added: the runner honours `deny` from its own environment, a restriction under D1 test 2. `FISHHAWK_ANTIGRAVITY_BIN` was added after Appendix A (#6125). |
+| Server configuration | 150 | 143 | Six names were added after Appendix A: five Antigravity reviewer names (`FISHHAWKD_ANTIGRAVITY_BINARY`, `FISHHAWKD_ANTIGRAVITY_MODEL`, `FISHHAWKD_ANTIGRAVITY_REASONING_EFFORT`, `FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER` and `FISHHAWKD_GEMINI_API_KEY`, #6110) and `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` (#6185). Appendix A's per-name list is not committed, so the remaining one-name difference cannot be attributed. |
 | Client configuration | 4 | 4 | none |
 | Secret | 4 | 1 | `FISHHAWK_RUNNER_ATTEST_TOKEN`, `FISHHAWK_GITHUB_TOKEN` and `FISHHAWKD_ANTHROPIC_AUTH_TOKEN` are credentials (D1 "Secret values"), including a name Go handles only to keep its value out of an output. |
 | Plumbing, test hooks, development toggles | 35 | 45 | Four names moved to supply and secret above. The rest cannot be attributed without Appendix A's per-name list. |
 | Excluded fragments | 24 | 23 | The pattern matches 267 strings at `e1754a9c6`, against 268. |
 
-The three prefix-family rows each cover a prefix and its named members: 240 rows,
-plus 3 named family members and 24 fragments, account for all 267 strings.
+The three prefix-family rows each cover a prefix and its named members: at
+`e1754a9c6`, 240 rows, plus 3 named family members and 24 fragments, accounted
+for all 267 strings. The seven names added since (six Server configuration,
+one Runner supply, above) bring the tables to 247 rows, the sum of the This
+table column.
 
 ## Repository demand (table A1)
 

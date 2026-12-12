@@ -131,6 +131,20 @@ func (s *Server) decodeAllStopBody(w http.ResponseWriter, r *http.Request, into 
 	return true
 }
 
+// allStopOwnerRepoVisible reports whether the repository-visibility mirror
+// shows repo to the caller, writing nothing; a mirror fault reads as not
+// visible (fail closed). It only withholds owner identity from a refusal's
+// details: the mirror never decides a mutation (repovisibility.go), so the
+// release's own authorization answer does not depend on it.
+func (s *Server) allStopOwnerRepoVisible(r *http.Request, repo string) bool {
+	f, err := s.repoFilterFor(r.Context())
+	if err != nil {
+		return false
+	}
+	ok, err := f.allows(r.Context(), repo)
+	return err == nil && ok
+}
+
 func (s *Server) writeAllStopRepoInvalid(w http.ResponseWriter, r *http.Request) {
 	s.writeError(w, r, http.StatusBadRequest, "validation_failed",
 		"repo is required as owner/name or group/sub/project", map[string]any{"field": "repo"})
@@ -174,8 +188,10 @@ type allStopStatusResponse struct {
 //
 // A watch subject (#6185) reads only with a seat holding all_stop
 // (allStopWatchSeat), only its own repository (watchAllStopRepoBound), in the
-// seat's partition, and every non-403 refusal it receives writes its ONE
-// watch_action_refused row through watchAllStopRefusalWriter.
+// seat's partition, and every refusal it receives makes its ONE
+// watch_action_refused append attempt: a writeError 403 through writeError's
+// hook, any other refusal (a non-writeError 403 included) through
+// watchAllStopRefusalWriter.
 // release_by (present when frozen) is allStopReleaseByFor over every listed
 // stop.
 func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
@@ -672,7 +688,10 @@ func (s *Server) resumeMergeQueueAfterAllStopRelease(ctx context.Context, repo s
 // writeAllStopVerbError maps an allstop verb error to its wire answer. Free
 // text never enters a message string. target, when known, is the stop a
 // release named: all_stop_release_forbidden's release_by is
-// allStopReleaseByFor over it, under the caller's visibility.
+// allStopReleaseByFor over it, under the caller's visibility, and names its
+// owner only when the repository-visibility mirror shows repo to the caller
+// (allStopOwnerRepoVisible): a caller the mirror denies GET reads the
+// withheld rule and no owner_subjects. The 403 itself is unchanged.
 func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, repo string, err error, predicateBasis string, target *allstop.Stop) {
 	if s.writeWatchAllStopExpiryRefusal(w, r, err, time.Now().UTC()) {
 		return
@@ -681,7 +700,8 @@ func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, r
 	case errors.Is(err, allstop.ErrReleaseForbidden):
 		rb := allStopReleaseBy{Rule: allStopReleaseRule, Verb: allStopReleaseVerb}
 		if target != nil {
-			rb = allStopReleaseByFor(IdentityFrom(r.Context()), []allstop.Stop{*target}, false)
+			idsOnly := !s.allStopOwnerRepoVisible(r, repo)
+			rb = allStopReleaseByFor(IdentityFrom(r.Context()), []allstop.Stop{*target}, idsOnly)
 		}
 		s.writeError(w, r, http.StatusForbidden, "all_stop_release_forbidden",
 			"releasing a stop you did not engage needs captain tier in your own partition",

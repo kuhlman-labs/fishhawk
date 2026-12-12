@@ -645,31 +645,166 @@ func allStopRowsIn(t *testing.T, name, body string) int {
 	return n
 }
 
-// assertNoticeAsB reads recipient B's persisted crew message for the act at
-// actSeq AS B (GET /v0/crew-messages/{sequence}) and asserts the stop id,
-// the expiry and the release rule are present, and no foreign run id and no
-// reason are.
-func (f *watchAllStopE2E) assertNoticeAsB(bTok string, runB, runA uuid.UUID, actSeq int64, stopID, expires, reason string) {
+// noticeRowHash is the entry_hash of recipient's SENT watch_act_notice row
+// for the act at actSeq ("" when there is none): one specific persisted row
+// of the recipient's chain.
+func (f *watchAllStopE2E) noticeRowHash(recipient uuid.UUID, actSeq int64) string {
 	f.t.Helper()
-	crewSeq := f.noticeCrewSequence(runB, actSeq)
-	if crewSeq == 0 {
-		f.t.Fatalf("recipient B (run %s) has no SENT notice for act %d: the real Mailbox.Send did not deliver", runB, actSeq)
+	var hash string
+	err := f.pool.QueryRow(context.Background(), `SELECT COALESCE(MAX(entry_hash), '') FROM audit_entries
+		WHERE run_id = $1 AND category = $2 AND payload->>'phase' = 'sent' AND (payload->>'act_sequence')::bigint = $3`,
+		recipient, CategoryWatchActNotice, actSeq).Scan(&hash)
+	if err != nil {
+		f.t.Fatalf("read notice row: %v", err)
 	}
-	w := f.get("/v0/crew-messages/"+strconv.FormatInt(crewSeq, 10), bTok)
-	if w.Code != http.StatusOK {
-		f.t.Fatalf("reader B GET /v0/crew-messages/%d = %d %s; want 200", crewSeq, w.Code, w.Body.String())
+	return hash
+}
+
+// exportCarriesRow reports whether an export body (JSON, or CSV when name
+// ends in .csv) carries the row of runID whose entry_hash is hash.
+func exportCarriesRow(t *testing.T, name, body string, runID uuid.UUID, hash string) bool {
+	t.Helper()
+	if hash == "" {
+		t.Fatalf("%s: no row hash to look for", name)
 	}
-	body := w.Body.String()
-	for _, want := range []string{stopID, expires, "release_rule: ", "by reference: read audit entry " + strconv.FormatInt(actSeq, 10)} {
-		if !strings.Contains(body, want) {
-			f.t.Errorf("B's persisted notice misses %q: %s", want, body)
+	if strings.HasSuffix(name, ".csv") {
+		recs, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+		if err != nil || len(recs) == 0 {
+			t.Fatalf("%s: parse CSV: %v", name, err)
+		}
+		runCol, hashCol := slices.Index(recs[0], "run_id"), slices.Index(recs[0], "entry_hash")
+		if runCol < 0 || hashCol < 0 {
+			t.Fatalf("%s: no run_id/entry_hash column in %v", name, recs[0])
+		}
+		for _, rec := range recs[1:] {
+			if rec[runCol] == runID.String() && rec[hashCol] == hash {
+				return true
+			}
+		}
+		return false
+	}
+	var doc any
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("%s: parse JSON: %v", name, err)
+	}
+	found := false
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if x["entry_hash"] == hash && x["run_id"] == runID.String() {
+				found = true
+			}
+			for _, child := range x {
+				walk(child)
+			}
+		case []any:
+			for _, child := range x {
+				walk(child)
+			}
 		}
 	}
-	if strings.Contains(body, runA.String()) || strings.Contains(body, reason) {
-		f.t.Errorf("B's persisted notice names A's run or the reason: %s", body)
+	walk(doc)
+	return found
+}
+
+// assertExportsCarry fails unless both of reader B's exports carry each
+// named persisted row of runID (a 200 with no entries, or a CSV with only
+// its header, carries none).
+func (r e2eTenantReads) assertExportsCarry(t *testing.T, when string, runID uuid.UUID, hashes map[string]string) {
+	t.Helper()
+	for name, body := range map[string]string{"export.json": r.exportJSON, "export.csv": r.exportCSV} {
+		for what, hash := range hashes {
+			if !exportCarriesRow(t, name, body, runID, hash) {
+				t.Errorf("%s: reader B's %s misses %s (run %s, entry_hash %s): %s", when, name, what, runID, hash, body)
+			}
+		}
+	}
+}
+
+// noticeDetailLine returns the value of the "<label>: " line of a crew
+// message as GET /v0/crew-messages/{sequence} serves it to the recipient:
+// the persisted message's rendered form, whose text lines are quoted "| "
+// ("" when absent).
+func noticeDetailLine(t *testing.T, body, label string) string {
+	t.Helper()
+	var msg crewMessageGetResponse
+	if err := json.Unmarshal([]byte(body), &msg); err != nil {
+		t.Fatalf("decode crew message: %v: %s", err, body)
+	}
+	for _, line := range strings.Split(msg.Rendered, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "|"))
+		if v, ok := strings.CutPrefix(line, label+": "); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// assertNoticeAs reads recipient rcpt's persisted crew message for the act at
+// actSeq AS that recipient's account (tok; GET /v0/crew-messages/{sequence})
+// and asserts the stop id, the expiry (parsed, equal to the persisted
+// instant), the EXACT release rule this act selects (watchAllStopNoticeText:
+// allStopReleaseRuleWatch for an engage, watchAllStopReleasedRule for a
+// release) and the by-reference pointer, and no foreign run id and no
+// reason.
+func (f *watchAllStopE2E) assertNoticeAs(tok string, rcpt, foreign uuid.UUID, actSeq int64, stopID string, expires time.Time, rule, reason string) {
+	f.t.Helper()
+	crewSeq := f.noticeCrewSequence(rcpt, actSeq)
+	if crewSeq == 0 {
+		f.t.Fatalf("recipient run %s has no SENT notice for act %d: the real Mailbox.Send did not deliver", rcpt, actSeq)
+	}
+	w := f.get("/v0/crew-messages/"+strconv.FormatInt(crewSeq, 10), tok)
+	if w.Code != http.StatusOK {
+		f.t.Fatalf("recipient of run %s: GET /v0/crew-messages/%d = %d %s; want 200", rcpt, crewSeq, w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if got := noticeDetailLine(f.t, body, "stop_id"); got != stopID {
+		f.t.Errorf("run %s notice stop_id = %q, want %q: %s", rcpt, got, stopID, body)
+	}
+	shown := noticeDetailLine(f.t, body, "expires_at")
+	if parsed, err := time.Parse(time.RFC3339Nano, shown); err != nil || !parsed.Equal(expires) {
+		f.t.Errorf("run %s notice expires_at = %q (%v), want the persisted instant %s", rcpt, shown, err, expires.Format(time.RFC3339Nano))
+	}
+	if got := noticeDetailLine(f.t, body, "release_rule"); got != rule {
+		f.t.Errorf("run %s notice release_rule = %q, want %q", rcpt, got, rule)
+	}
+	if got := noticeDetailLine(f.t, body, "reason"); got != "by reference: read audit entry "+strconv.FormatInt(actSeq, 10) {
+		f.t.Errorf("run %s notice reason line = %q, want the by-reference pointer to act %d", rcpt, got, actSeq)
+	}
+	if strings.Contains(body, foreign.String()) || strings.Contains(body, reason) {
+		f.t.Errorf("run %s notice names the other account's run or the reason: %s", rcpt, body)
 	}
 	if f.t.Failed() {
 		f.t.FailNow()
+	}
+}
+
+// assertRunBlock checks reader B's own run all_stop block during the engage:
+// the one stop by id, its ORIGINAL expiry, no owner on the stop, the
+// OwnerWithheld rule and an empty owner list.
+func assertRunBlock(t *testing.T, raw map[string]json.RawMessage, stopID string, expires time.Time, seatSubject string) {
+	t.Helper()
+	enc, _ := json.Marshal(raw)
+	var blk allStopBlock
+	if err := json.Unmarshal(enc, &blk); err != nil {
+		t.Fatalf("decode B's run all_stop block %s: %v", enc, err)
+	}
+	if len(blk.Stops) != 1 || blk.Stops[0].StopID != stopID {
+		t.Fatalf("B's run all_stop block stops = %+v; want exactly stop %s", blk.Stops, stopID)
+	}
+	st := blk.Stops[0]
+	if st.ExpiresAt == nil || !st.ExpiresAt.Equal(expires) {
+		t.Fatalf("B's run all_stop block expires_at = %v; want the original expiry %s", st.ExpiresAt, expires.Format(time.RFC3339Nano))
+	}
+	if st.OwnerSubject != "" || st.OwnerKind != "" || st.Reason != "" {
+		t.Fatalf("B's run all_stop block stop = %+v; want no owner and no reason", st)
+	}
+	if blk.ReleaseBy.Rule != allStopReleaseRuleOwnerWithheld || len(blk.ReleaseBy.OwnerSubjects) != 0 {
+		t.Fatalf("B's run all_stop block release_by = %+v; want the OwnerWithheld rule and no owners", blk.ReleaseBy)
+	}
+	if strings.Contains(string(enc), seatSubject) {
+		t.Fatalf("B's run all_stop block names the seat subject: %s", enc)
 	}
 }
 
@@ -682,13 +817,18 @@ func (f *watchAllStopE2E) assertNoticeAsB(bTok string, runB, runA uuid.UUID, act
 //     B's run's all_stop block show stop_id and expires_at, no reason, no
 //     owner, release_by the OwnerWithheld rule; GET /v0/audit (plain and
 //     category-named), both exports and B's per-run audit carry no untenanted
-//     all-stop row and no A run id; the exports carry a known B row (B's
-//     run's notice row); B's notice, read back AS B from the real mailbox,
-//     carries stop id, expiry and rule.
+//     all-stop row and no A run id; both exports carry a specific persisted B
+//     row (B's SENT engage-notice row, by entry_hash); B's run block carries
+//     the original expiry, the OwnerWithheld rule and no owner. Each watch
+//     act's notice is delivered by the real Mailbox.Send to BOTH recipients
+//     (A's and B's runs), each read back as its own account, with the stop
+//     id, the parsed expiry and the exact rule the act selects.
 //   - After the release (a watch release, or a captain-tier HUMAN release
-//     whose row copies the reason), the block is gone, and no surface
-//     carries the release row or A's run id. The human releaser's own POST
-//     response carries stop_reason by design: not a B observation.
+//     whose row copies the reason), the block is gone, no surface carries the
+//     release row or A's run id, and both exports still carry the specific B
+//     rows (the engage notice, plus the release notice after a watch
+//     release). The human releaser's own POST response carries stop_reason
+//     by design: not a B observation.
 func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 	for _, releaser := range []string{"watch", "human"} {
 		t.Run(releaser+"_release", func(t *testing.T) {
@@ -707,6 +847,7 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 				}
 			}
 			bTok := f.bearer("github:bob", &b, "read:runs", "read:audit")
+			aTok := f.bearer("github:alice", &a, "read:runs", "read:audit")
 			bExportTok := f.bearer("github:bob", &b, "read:audit-export")
 			reason := "run " + runA.String() + " is wedged"
 
@@ -726,23 +867,19 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 			if during.status.ReleaseBy == nil || during.status.ReleaseBy.Rule != allStopReleaseRuleOwnerWithheld || len(during.status.ReleaseBy.OwnerSubjects) != 0 {
 				t.Fatalf("during engage, B's release_by = %+v; want the OwnerWithheld rule and no owners", during.status.ReleaseBy)
 			}
-			rb, _ := json.Marshal(during.runBlock)
-			if !strings.Contains(string(rb), stopID) || strings.Contains(string(rb), seat.Subject()) {
-				t.Fatalf("during engage, B's run all_stop block = %s; want the stop id and no owner", rb)
-			}
+			assertRunBlock(t, during.runBlock, stopID, exp, seat.Subject())
 			during.assertNoForeign(t, "during engage", runA, "is wedged")
 			if !strings.Contains(during.runAudit, `"act_sequence":`+strconv.FormatInt(engSeq, 10)) {
 				t.Fatalf("B's per-run audit misses its notice naming act %d: %s", engSeq, during.runAudit)
 			}
-			for name, body := range map[string]string{"export.json": during.exportJSON, "export.csv": during.exportCSV} {
-				if !strings.Contains(body, runB.String()) || !strings.Contains(body, CategoryWatchActNotice) {
-					t.Fatalf("B's %s misses the known B row (B's run notice): %s", name, body)
-				}
-			}
+			engNoticeB := f.noticeRowHash(runB, engSeq)
+			during.assertExportsCarry(t, "during engage", runB, map[string]string{"B's engage-notice row": engNoticeB})
 			if t.Failed() {
 				t.FailNow()
 			}
-			f.assertNoticeAsB(bTok, runB, runA, engSeq, stopID, exp.Format(time.RFC3339), "is wedged")
+			// The real mailbox delivered the engage to BOTH recipients.
+			f.assertNoticeAs(bTok, runB, runA, engSeq, stopID, exp, allStopReleaseRuleWatch, "is wedged")
+			f.assertNoticeAs(aTok, runA, runB, engSeq, stopID, exp, allStopReleaseRuleWatch, "is wedged")
 
 			// The release.
 			if releaser == "watch" {
@@ -768,13 +905,26 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 				t.Fatalf("after release, B still sees the stop: status %+v, run block %v", after.status, after.runBlock)
 			}
 			after.assertNoForeign(t, "after release", runA, "is wedged")
+			wantRows := map[string]string{"B's engage-notice row": engNoticeB}
+			if releaser == "watch" {
+				wantRows["B's release-notice row"] = f.noticeRowHash(runB, relSeq)
+			}
+			after.assertExportsCarry(t, "after release", runB, wantRows)
 			if t.Failed() {
 				t.FailNow()
 			}
 			if releaser == "watch" {
-				f.assertNoticeAsB(bTok, runB, runA, relSeq, stopID, exp.Format(time.RFC3339), "is wedged")
-			} else if seq := f.noticeCrewSequence(runB, relSeq); seq != 0 {
-				t.Fatalf("a human release sent B a notice (crew %d); a human release owes none", seq)
+				// The real mailbox delivered the release to BOTH recipients,
+				// with the release rule (not the engage rule) and the ORIGINAL
+				// expiry.
+				f.assertNoticeAs(bTok, runB, runA, relSeq, stopID, exp, watchAllStopReleasedRule, "is wedged")
+				f.assertNoticeAs(aTok, runA, runB, relSeq, stopID, exp, watchAllStopReleasedRule, "is wedged")
+			} else {
+				for _, rcpt := range []uuid.UUID{runA, runB} {
+					if seq := f.noticeCrewSequence(rcpt, relSeq); seq != 0 {
+						t.Fatalf("a human release sent run %s a notice (crew %d); a human release owes none", rcpt, seq)
+					}
+				}
 			}
 		})
 	}

@@ -58,7 +58,9 @@ const watchAllStopSetting = "FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY (--watch-all-st
 const watchAllStopRefusalFallbackCode = "unclassified_refusal"
 
 // watchAllStopRefusalBodyLimit bounds the refusal body the writer keeps to
-// decode the code from.
+// read the code from. A longer envelope (a validation message that echoes a
+// long unknown field name) is cut here; refusalEnvelopeCode still reads its
+// code, because errorBody marshals code before message and details.
 const watchAllStopRefusalBodyLimit = 16 << 10
 
 // errWatchAllStopSeatRetired: the seat retired (or vanished) before the act
@@ -132,9 +134,10 @@ func (s *Server) watchAllStopRepoBound(w http.ResponseWriter, r *http.Request, s
 }
 
 // watchAllStopRefusalWriter captures the status and body a watch all-stop
-// request is answered with, so record can write the request's ONE
-// watch_action_refused row for every refusal that is not a 403 (a 403 is
-// recorded by writeError's hook).
+// request is answered with, so record can make the request's ONE
+// watch_action_refused append attempt for every refusal writeError's 403
+// hook does not already record: every non-403 refusal, and a 403 whose body
+// is not a writeError envelope.
 type watchAllStopRefusalWriter struct {
 	http.ResponseWriter
 	s       *Server
@@ -170,21 +173,90 @@ func (rw *watchAllStopRefusalWriter) Write(p []byte) (int, error) {
 	return rw.ResponseWriter.Write(p)
 }
 
-// record writes the ONE watch_action_refused row for a non-403 refusal: the
-// code decoded from the writeError envelope, or
-// watchAllStopRefusalFallbackCode when the body carries none. A success, a
-// 403 (the hook's) and a request answered nothing write no row.
+// record makes the ONE watch_action_refused append attempt a refusal owes,
+// unless writeError's 403 hook made it: the code read from the writeError
+// envelope, or watchAllStopRefusalFallbackCode when the body carries none.
+// A 403 carrying a writeError envelope is the hook's (writeError appends
+// every 403 served to a watch subject); a 403 without one (a raw
+// WriteHeader, an undecodable body) gets the fallback attempt here. A
+// success and a request answered nothing make no attempt.
 func (rw *watchAllStopRefusalWriter) record() {
-	if rw.status < 400 || rw.status == http.StatusForbidden {
+	if rw.status < 400 {
 		return
 	}
-	code := watchAllStopRefusalFallbackCode
-	var env errorEnvelope
-	if json.Unmarshal(bytes.TrimSpace(rw.body.Bytes()), &env) == nil && env.Error.Code != "" {
-		code = env.Error.Code
+	code := refusalEnvelopeCode(rw.body.Bytes())
+	if rw.status == http.StatusForbidden && code != "" {
+		return
+	}
+	if code == "" {
+		code = watchAllStopRefusalFallbackCode
 	}
 	seat := rw.seat
 	rw.s.appendWatchRefusal(rw.r, rw.subject, &seat, seat.AccountID, code, nil)
+}
+
+// refusalEnvelopeCode reads error.code from a writeError envelope by
+// streaming its tokens, so a body cut at watchAllStopRefusalBodyLimit still
+// yields the code it opened with (errorBody marshals code first). It returns
+// "" for a body that is not such an envelope or whose code is cut.
+func refusalEnvelopeCode(body []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if !jsonOpens(dec) {
+		return ""
+	}
+	for dec.More() {
+		key, ok := jsonKey(dec)
+		if !ok {
+			return ""
+		}
+		if key != "error" {
+			if !jsonSkip(dec) {
+				return ""
+			}
+			continue
+		}
+		if !jsonOpens(dec) {
+			return ""
+		}
+		for dec.More() {
+			k, ok := jsonKey(dec)
+			if !ok {
+				return ""
+			}
+			if k == "code" {
+				v, ok := jsonKey(dec)
+				if !ok {
+					return ""
+				}
+				return v
+			}
+			if !jsonSkip(dec) {
+				return ""
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+// jsonOpens consumes one '{'.
+func jsonOpens(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	d, ok := tok.(json.Delim)
+	return err == nil && ok && d == '{'
+}
+
+// jsonKey consumes one string token (an object key or a string value).
+func jsonKey(dec *json.Decoder) (string, bool) {
+	tok, err := dec.Token()
+	v, ok := tok.(string)
+	return v, err == nil && ok
+}
+
+// jsonSkip consumes one whole value.
+func jsonSkip(dec *json.Decoder) bool {
+	var skip json.RawMessage
+	return dec.Decode(&skip) == nil
 }
 
 // writeWatchAllStopExpiryRefusal answers a watch engage whose expires_at

@@ -132,10 +132,14 @@ The server enables these verbs only through its PENDING allow-list entries.
   decide; the watch verbs compute their notice audience there. An `InLock`
   error rolls back with nothing appended and is returned wrapped (`errors.Is`
   finds it), and it wins over a failing savepoint rollback (a connection pgx
-  closed at a deadline). `InLock` may open its own nested savepoint on the tx it
-  is given; rolling that back keeps the record lock, which was taken before
-  it. `Apply` sets no deadline of its own: the record-lock wait and `InLock`
-  are bounded only by the caller's context.
+  closed at a deadline). On the `Tx` path that rollback runs on a context
+  detached from the caller's cancellation with its own short deadline
+  (`applyCleanupTimeout`, 5s), so a PostgreSQL that stops answering cannot hold
+  the caller, or the record lock, past it. `InLock` may open its own nested
+  savepoint on the tx it is given; rolling that back keeps the record lock,
+  which was taken before it. Apart from that cleanup bound, `Apply` sets no
+  deadline of its own: the record-lock wait and `InLock` are bounded only by
+  the caller's context.
 - `Read(partition, repo)`: one partition, lock-free.
 - `ReadAdmission(AdmissionScope)`: backs every admission point. A tenanted scope
   reads its own partition plus NULL inside `WithTenant`. An untenanted scope

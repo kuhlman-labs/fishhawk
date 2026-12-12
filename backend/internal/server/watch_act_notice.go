@@ -661,7 +661,9 @@ func watchActNoticeText(act watchAct, rcpt uuid.UUID) (summary, detail string) {
 // that may name another account's run. The detail carries the stop id, its
 // expiry (a release's ORIGINAL stop_expires_at) and the release rule, which a
 // tenanted recipient of an untenanted stop cannot read from the withheld act
-// row (crew.md, the accepted residual).
+// row (crew.md, the accepted residual). The expiry is RFC 3339 with its full
+// fractional seconds, so the instant a recipient parses equals the persisted
+// one.
 func watchAllStopNoticeText(act watchAct, ref string) (summary, detail string) {
 	seat := ""
 	if act.seatID != "" {
@@ -669,7 +671,7 @@ func watchAllStopNoticeText(act watchAct, ref string) (summary, detail string) {
 	}
 	expires := "none recorded"
 	if act.expiresAt != nil {
-		expires = act.expiresAt.UTC().Format(time.RFC3339)
+		expires = act.expiresAt.UTC().Format(time.RFC3339Nano)
 	}
 	rule := allStopReleaseRuleWatch
 	if act.entry.Category == allstop.CategoryReleased {

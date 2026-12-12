@@ -352,12 +352,21 @@ func (s *Store) Apply(ctx context.Context, p ApplyParams, decide func(State) (Ev
 // setting was never defined on the session.
 const txTenantSQL = `SELECT current_setting('` + postgres.TenantGUC + `', true)`
 
+// applyCleanupTimeout bounds applyInTx's savepoint rollback after a body
+// error. The rollback runs on a context detached from the caller's
+// cancellation (a body that failed at the caller's deadline still rolls
+// back) that carries this short deadline of its own, so a PostgreSQL that
+// stops answering cannot hold the caller, and the record lock its
+// transaction holds, past it. A package variable so tests can shorten it.
+var applyCleanupTimeout = 5 * time.Second
+
 // applyInTx runs body in a savepoint of the caller's transaction after
 // checking that the transaction is scoped to partition: app.account_id
 // equal to the partition, or unset (empty or NULL) for the untenanted
-// partition. A body error rolls the savepoint back and is returned as is,
-// winning over a failing savepoint rollback (a connection closed at a
-// deadline), so errors.Is still finds it.
+// partition. A body error rolls the savepoint back (bounded by
+// applyCleanupTimeout) and is returned as is, winning over a failing or
+// timed-out savepoint rollback (a connection closed at a deadline), so
+// errors.Is still finds it.
 func applyInTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, body func(pgx.Tx) error) error {
 	var guc *string
 	if err := tx.QueryRow(ctx, txTenantSQL).Scan(&guc); err != nil {
@@ -375,7 +384,9 @@ func applyInTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, body func(p
 		return fmt.Errorf("allstop: savepoint: %w", err)
 	}
 	if err := body(sp); err != nil {
-		if rbErr := sp.Rollback(context.WithoutCancel(ctx)); rbErr != nil {
+		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), applyCleanupTimeout)
+		defer done()
+		if rbErr := sp.Rollback(cleanup); rbErr != nil {
 			return fmt.Errorf("%w (savepoint rollback also failed: %v)", err, rbErr)
 		}
 		return err

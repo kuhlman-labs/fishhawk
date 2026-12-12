@@ -44,6 +44,9 @@ type fakeAudienceTx struct {
 	rollbackCtxErr  error
 	rollbackHasDL   bool
 	rollbackDLAfter time.Duration
+	// rollbackErr is what Rollback returns (a closed connection, a cleanup
+	// deadline): the cleanup was ATTEMPTED but did not succeed.
+	rollbackErr error
 }
 
 func (f *fakeAudienceTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
@@ -58,7 +61,7 @@ func (f *fakeAudienceTx) Rollback(ctx context.Context) error {
 		f.rollbackHasDL = true
 		f.rollbackDLAfter = time.Until(dl)
 	}
-	return nil
+	return f.rollbackErr
 }
 
 func (f *fakeAudienceTx) Commit(context.Context) error {
@@ -69,11 +72,13 @@ func (f *fakeAudienceTx) Commit(context.Context) error {
 // stubAudienceSeams restores every audience seam and bound when t ends.
 func stubAudienceSeams(t *testing.T) {
 	t.Helper()
-	timeout, cleanup, limit := watchAllStopAudienceTimeout, watchAudienceCleanupTimeout, watchAudiencePageLimit
+	timeout, cleanup, limit, every := watchAllStopAudienceTimeout, watchAudienceCleanupTimeout, watchAudiencePageLimit, watchAudienceCheckEvery
 	begin, guc, list, live, after := watchAudienceBeginSavepoint, watchAudienceTenantGUC, watchAudienceListRunsTx, watchAudienceLiveIDsTx, watchAudienceAfterPage
+	rowSecurity := watchAudienceRowSecurity
 	t.Cleanup(func() {
-		watchAllStopAudienceTimeout, watchAudienceCleanupTimeout, watchAudiencePageLimit = timeout, cleanup, limit
+		watchAllStopAudienceTimeout, watchAudienceCleanupTimeout, watchAudiencePageLimit, watchAudienceCheckEvery = timeout, cleanup, limit, every
 		watchAudienceBeginSavepoint, watchAudienceTenantGUC, watchAudienceListRunsTx, watchAudienceLiveIDsTx, watchAudienceAfterPage = begin, guc, list, live, after
+		watchAudienceRowSecurity = rowSecurity
 	})
 }
 
@@ -88,6 +93,11 @@ type audienceUnit struct {
 	liveAcct  []string
 	gucCalls  int
 	hooks     []string
+	// rowSecurity is what the row_security reads answer, in call order (the
+	// last value repeats); rowSecurityReads counts the reads.
+	rowSecurity      []string
+	rowSecurityErr   error
+	rowSecurityReads int
 }
 
 func newAudienceUnit(t *testing.T, src, live []uuid.UUID) *audienceUnit {
@@ -120,6 +130,15 @@ func newAudienceUnit(t *testing.T, src, live []uuid.UUID) *audienceUnit {
 	}
 	watchAudienceAfterPage = func(_ context.Context, page int, last bool) {
 		u.hooks = append(u.hooks, fmt.Sprintf("%d:%v", page, last))
+	}
+	u.rowSecurity = []string{"on"}
+	watchAudienceRowSecurity = func(context.Context, pgx.Tx) (string, error) {
+		i := min(u.rowSecurityReads, len(u.rowSecurity)-1)
+		u.rowSecurityReads++
+		if u.rowSecurityErr != nil && u.rowSecurityReads > 1 {
+			return "", u.rowSecurityErr
+		}
+		return u.rowSecurity[i], nil
 	}
 	return u
 }
@@ -360,6 +379,91 @@ func TestWatchAudience_DeadlineRefuses(t *testing.T) {
 	}
 	if !u.sp.rollbackHasDL || u.sp.rollbackDLAfter > watchAudienceCleanupTimeout {
 		t.Fatalf("rollback ctx deadline set = %v (in %v), want a deadline within the %v cleanup bound", u.sp.rollbackHasDL, u.sp.rollbackDLAfter, watchAudienceCleanupTimeout)
+	}
+}
+
+// TestWatchAudience_FailedCleanupRefuses (6be6c2e9): after every read
+// succeeded, a savepoint rollback that fails, or (untenanted) a row_security
+// read after it that fails or does not match the value before the scan,
+// refuses with errWatchAudienceUnverifiable and no audience. A clean cleanup
+// still succeeds, and a tenanted scan never reads row_security.
+// Counterfactual: discard the rollback error (`_ = sp.Rollback`) -> the
+// "rollback fails" row returns a full audience; drop the comparison -> the
+// "row_security not restored" row does.
+func TestWatchAudience_FailedCleanupRefuses(t *testing.T) {
+	ids := newIDs(3)
+	cause := errors.New("conn closed during savepoint rollback")
+	for _, tc := range []struct {
+		name   string
+		setup  func(u *audienceUnit)
+		refuse bool
+		cause  error
+	}{
+		{name: "clean cleanup", setup: func(*audienceUnit) {}},
+		{name: "rollback fails", setup: func(u *audienceUnit) { u.sp.rollbackErr = cause }, refuse: true, cause: cause},
+		{name: "row_security not restored", setup: func(u *audienceUnit) { u.rowSecurity = []string{"on", "off"} }, refuse: true},
+		{name: "row_security read fails", setup: func(u *audienceUnit) { u.rowSecurityErr = cause }, refuse: true, cause: cause},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newAudienceUnit(t, ids, ids)
+			tc.setup(u)
+			aud, err := watchAllStopAudienceTx(context.Background(), u.outer, nil, audienceTestRepo)
+			if u.sp.rollbacks != 1 || u.liveCalls != 1 {
+				t.Fatalf("setup: rollbacks = %d, live statements = %d; want 1 and 1 (every read succeeded)", u.sp.rollbacks, u.liveCalls)
+			}
+			if !tc.refuse {
+				if err != nil || len(aud.Runs) != len(ids) || u.rowSecurityReads != 2 {
+					t.Fatalf("aud = %v, err = %v, row_security reads = %d; want %d runs, nil, 2 reads", aud.Runs, err, u.rowSecurityReads, len(ids))
+				}
+				return
+			}
+			if !errors.Is(err, errWatchAudienceUnverifiable) || len(aud.Runs) != 0 {
+				t.Fatalf("aud = %v, err = %v; want errWatchAudienceUnverifiable and no audience", aud.Runs, err)
+			}
+			if tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Fatalf("err = %v, want it to wrap %v", err, tc.cause)
+			}
+		})
+	}
+	t.Run("tenanted scan reads no row_security", func(t *testing.T) {
+		u := newAudienceUnit(t, ids, ids)
+		part := uuid.New()
+		watchAudienceTenantGUC = func(context.Context, pgx.Tx) (string, error) { return part.String(), nil }
+		if _, err := watchAllStopAudienceTx(context.Background(), u.outer, &part, audienceTestRepo); err != nil || u.rowSecurityReads != 0 {
+			t.Fatalf("err = %v, row_security reads = %d; want nil and 0", err, u.rowSecurityReads)
+		}
+		u.sp.rollbackErr = cause
+		if _, err := watchAllStopAudienceTx(context.Background(), u.outer, &part, audienceTestRepo); !errors.Is(err, errWatchAudienceUnverifiable) || !errors.Is(err, cause) {
+			t.Fatalf("tenanted rollback failure: err = %v, want errWatchAudienceUnverifiable wrapping it", err)
+		}
+	})
+}
+
+// TestWatchAudience_DeadlineDuringReconcileRefuses (0a2a2ef0): the scan
+// deadline expires after the decision-point statement returned its rows, so
+// only the reconciliation walk is left to observe it. It stops and refuses
+// with errWatchAudienceUnverifiable wrapping context.DeadlineExceeded.
+// Counterfactual: make tick return nil -> a full audience comes back after
+// the deadline.
+func TestWatchAudience_DeadlineDuringReconcileRefuses(t *testing.T) {
+	ids := newIDs(10)
+	u := newAudienceUnit(t, ids, ids)
+	watchAllStopAudienceTimeout = 50 * time.Millisecond
+	watchAudienceCheckEvery = 4
+	watchAudienceLiveIDsTx = func(ctx context.Context, _ pgx.Tx, _ string, _ string) ([]uuid.UUID, error) {
+		u.liveCalls++
+		<-ctx.Done() // the statement returns its rows just as the deadline fires
+		return slices.Clone(ids), nil
+	}
+	aud, err := watchAllStopAudienceTx(context.Background(), u.outer, nil, audienceTestRepo)
+	if u.liveCalls != 1 {
+		t.Fatalf("setup: live statements = %d, want 1", u.liveCalls)
+	}
+	if !errors.Is(err, errWatchAudienceUnverifiable) || !errors.Is(err, context.DeadlineExceeded) || len(aud.Runs) != 0 {
+		t.Fatalf("aud = %v, err = %v; want errWatchAudienceUnverifiable wrapping context.DeadlineExceeded and no audience", aud.Runs, err)
+	}
+	if !strings.Contains(err.Error(), "reconcile") {
+		t.Fatalf("err = %v, want the refusal to name the reconcile step", err)
 	}
 }
 
@@ -920,6 +1024,81 @@ func TestWatchAudiencePG_SavepointRestoresRowSecurity(t *testing.T) {
 			t.Fatalf("row_security on the act transaction after Apply = %q, want on", after)
 		}
 	})
+}
+
+// rollbackFailsTx is a real savepoint whose Rollback DOES roll back (the act
+// transaction stays usable) and then reports err, as a cleanup that timed
+// out after the server applied it would.
+type rollbackFailsTx struct {
+	pgx.Tx
+	err error
+}
+
+func (r *rollbackFailsTx) Rollback(ctx context.Context) error {
+	_ = r.Tx.Rollback(ctx)
+	return r.err
+}
+
+// TestWatchAudiencePG_FailedCleanupNeverDecides (6be6c2e9): on a real act
+// transaction through allstop.Store.Apply, every audience read succeeds,
+// then the audience savepoint's rollback reports an error (or row_security
+// reads back changed). Apply returns errWatchAudienceUnverifiable, decide
+// never runs, and the committed act transaction holds no engage row.
+// Counterfactual: discard the rollback error -> decide runs and the engage
+// is appended.
+func TestWatchAudiencePG_FailedCleanupNeverDecides(t *testing.T) {
+	stubAudienceSeams(t)
+	f := newAudiencePGOn(t, pgtest.NewPool(t))
+	f.createRuns(t, 2, nil, run.StateRunning)
+	cause := errors.New("savepoint rollback: conn closed")
+	for name, inject := range map[string]func(){
+		"rollback fails": func() {
+			watchAudienceBeginSavepoint = func(ctx context.Context, tx pgx.Tx) (pgx.Tx, error) {
+				sp, err := tx.Begin(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return &rollbackFailsTx{Tx: sp, err: cause}, nil
+			}
+		},
+		"row_security not restored": func() {
+			reads := 0
+			watchAudienceRowSecurity = func(ctx context.Context, tx pgx.Tx) (string, error) {
+				reads++
+				if reads > 1 {
+					return "off", nil
+				}
+				return readWatchAudienceRowSecurity(ctx, tx)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stubAudienceSeams(t)
+			inject()
+			tx := actTx(t, f.pool, nil)
+			decided := 0
+			_, err := allstop.NewStore(f.pool).Apply(f.ctx, audienceApplyParams(nil, f.repo, tx, func(ctx context.Context, ltx pgx.Tx) error {
+				_, aerr := watchAllStopAudienceTx(ctx, ltx, nil, f.repo)
+				return aerr
+			}), func(st allstop.State) (allstop.Event, error) {
+				decided++
+				return audienceEngage(nil, f.repo)(st)
+			})
+			if !errors.Is(err, errWatchAudienceUnverifiable) || decided != 0 {
+				t.Fatalf("Apply err = %v, decide calls = %d; want errWatchAudienceUnverifiable and 0", err, decided)
+			}
+			if err := tx.Commit(f.ctx); err != nil {
+				t.Fatalf("commit the act transaction: %v", err)
+			}
+			var n int
+			if err := f.pool.QueryRow(f.ctx, `SELECT count(*) FROM audit_entries WHERE category = $1`, allstop.CategoryEngaged).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 0 {
+				t.Fatalf("engage rows after a refused cleanup = %d, want 0", n)
+			}
+		})
+	}
 }
 
 // advisoryWaiters counts ungranted advisory locks in this test's database.

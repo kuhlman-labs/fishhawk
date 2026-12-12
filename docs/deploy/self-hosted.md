@@ -423,13 +423,29 @@ empty value is treated as unset. The watch all-stop routes stay pending until
 #6186, so the bound does not yet act in production. Contract:
 `backend/cmd/fishhawkd/README.md`.
 
-Run the runtime database role as configured today (a superuser role). Under an
-RLS-enforced runtime role (NOSUPERUSER NOBYPASSRLS), known residual H2
-(#6191) applies: watch-notice delivery for a tenanted act stays owed, and a
-tenanted watch refusal, including an expiry refusal, may write no
-`watch_action_refused` audit row (it is logged only). Under such a role an
-untenanted watch engage or release is refused `503` with nothing recorded,
-because the act cannot read every account's runs to build its notice audience.
+What the watch all-stop verbs do depends on the runtime database role. This
+section describes the outcomes; it does not ask you to change the role.
+
+- A role that row-level security does not filter (fishhawkd's runtime role
+  today, see `backend/internal/postgres/tenant.go`): an untenanted watch
+  engage or release reads every account's runs for its notice audience and
+  proceeds.
+- An RLS-enforced role (NOSUPERUSER NOBYPASSRLS): known residual H2 (#6191)
+  applies. Watch-notice delivery for a tenanted act stays owed, and a tenanted
+  watch refusal, including an expiry refusal, may write no
+  `watch_action_refused` audit row (it is logged only). An untenanted watch
+  engage is refused `503 watch_notice_audience_unverifiable` with nothing
+  recorded, because the act cannot read every account's runs to build its
+  notice audience. An untenanted watch release on fishhawkd's single database
+  pool (the shipped configuration, `backend/cmd/fishhawkd/serve.go`) is refused
+  earlier, `503 repository_all_stop_unavailable` from the stop's admission
+  read, also with nothing recorded. Only a deployment that reads admission on
+  a separate, unrestricted pool sees `watch_notice_audience_unverifiable` on
+  release.
+
+Both refusals fail closed by design. Granting the runtime role SUPERUSER or
+BYPASSRLS to avoid them widens every query the server runs and is not a
+remedy this guide offers.
 
 ## What stays untenanted
 

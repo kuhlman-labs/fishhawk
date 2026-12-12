@@ -744,6 +744,9 @@ func watchReleaseIn(id string, partition *uuid.UUID, gen int) ReleaseInput {
 		Partition: partition, Acknowledgment: "ack", Watch: watchOwner(gen)}
 }
 
+// maxDuration is the largest representable time.Duration.
+const maxDuration = time.Duration(1<<63 - 1)
+
 func TestEngage_WatchExpiryBound(t *testing.T) {
 	max := DefaultWatchMaxExpiry
 	cases := []struct {
@@ -761,6 +764,10 @@ func TestEngage_WatchExpiryBound(t *testing.T) {
 		{"max plus 1s", tp(t0.Add(max + time.Second)), max, ErrWatchExpiryTooFar},
 		{"30h under default", tp(t0.Add(30 * time.Hour)), max, ErrWatchExpiryTooFar},
 		{"30h under a non-default 48h", tp(t0.Add(30 * time.Hour)), 48 * time.Hour, nil},
+		// f6457650: the largest time.Duration bound. Time.Sub saturates at it,
+		// so only an instant comparison refuses one nanosecond beyond.
+		{"exactly the maximum Duration horizon", tp(t0.Add(maxDuration)), maxDuration, nil},
+		{"one ns beyond the maximum Duration horizon", tp(t0.Add(maxDuration).Add(time.Nanosecond)), maxDuration, ErrWatchExpiryTooFar},
 	}
 	for _, c := range cases {
 		err := CheckWatchExpiry(c.exp, t0, c.max)
@@ -1202,17 +1209,118 @@ func TestStoreApply_InLockErrorRollsBack(t *testing.T) {
 	}
 }
 
+// recordLockWaitersSQL counts ungranted advisory locks on ONE bigint key in
+// THIS test's database: pgtest gives each test its own database in one
+// shared cluster, and pg_locks is cluster-wide. pg_advisory_xact_lock(bigint)
+// shows the key's high half as classid, its low half as objid, objsubid 1.
+const recordLockWaitersSQL = `SELECT count(*) FROM pg_locks
+ WHERE locktype = 'advisory' AND NOT granted
+   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+   AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1`
+
+func recordLockWaiters(ctx context.Context, pool *pgxpool.Pool, key int64) (int, error) {
+	var n int
+	err := pool.QueryRow(ctx, recordLockWaitersSQL, int64(uint64(key)>>32), int64(uint64(key)&0xffffffff)).Scan(&n)
+	return n, err
+}
+
+// startAdvisoryDecoy parks n UNGRANTED waiters on key in the database
+// dbURL names, on a pool of its own (so the test's pool keeps its
+// connections): a holder takes the session lock and n connections wait on
+// it. It returns once all n show in pg_locks; t.Cleanup cancels the waiters,
+// unlocks the holder and closes the decoy pool.
+func startAdvisoryDecoy(t *testing.T, dbURL string, key int64, n int) {
+	t.Helper()
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = int32(n + 2) //nolint:gosec // a handful of test connections
+	dp, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dp.Close)
+	holder, err := dp.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(ctx, "SELECT pg_advisory_lock($1)", key); err != nil {
+		holder.Release()
+		t.Fatal(err)
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	var waiters sync.WaitGroup
+	for range n {
+		waiters.Add(1)
+		go func() {
+			defer waiters.Done()
+			if c, err := dp.Acquire(wctx); err == nil {
+				_, _ = c.Exec(wctx, "SELECT pg_advisory_lock($1)", key)
+				c.Release()
+			}
+		}()
+	}
+	t.Cleanup(func() {
+		cancel()
+		waiters.Wait()
+		_, _ = holder.Exec(ctx, "SELECT pg_advisory_unlock($1)", key)
+		holder.Release()
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got, err := recordLockWaiters(ctx, dp, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("setup: %d decoy waiters showed in pg_locks, want %d", got, n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestStoreApply_InLockRunsUnderRecordLock: a second Apply on the same
+// record waits on the record lock while the first holds it inside InLock,
+// so its InLock runs only after the first commits. The wait is observed in
+// pg_locks for THIS test's database and THIS record's key only (8c522f77,
+// 4a6591ff): decoys are parked first, two waiters on the same key in
+// another pgtest database of the shared cluster and two on another key in
+// this database, so a count that drops either filter reads at least 2 and
+// never 1. Every exit releases the first worker and waits for both
+// (t.Cleanup), so a failure never leaves an Apply holding a pooled
+// connection at pool close. Counterfactual: drop the database or the key
+// filter -> the bounded wait fails (waiters >= 2).
 func TestStoreApply_InLockRunsUnderRecordLock(t *testing.T) {
 	pool := pgtest.NewPool(t)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	a := makeAccount(t, pool)
 	st := NewStore(pool)
+	key := allStopLockKey(a, testRepo)
+	startAdvisoryDecoy(t, pgtest.NewURL(t), key, 2)             // same key, another database
+	startAdvisoryDecoy(t, pool.Config().ConnString(), key^1, 2) // this database, another key
 
 	entered1 := make(chan struct{})
 	release1 := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFirst := func() { releaseOnce.Do(func() { close(release1) }) }
 	var second atomic.Bool
+	var workers sync.WaitGroup
 	errs := make(chan error, 2)
+	// Registered after the pools, so it runs first (LIFO): release the first
+	// worker, cancel both Applies, and wait for every worker to return.
+	t.Cleanup(func() {
+		releaseFirst()
+		cancel()
+		workers.Wait()
+	})
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		_, err := st.Apply(ctx, watchEngageApplyParams(a, nil, func(context.Context, pgx.Tx) error {
 			close(entered1)
 			<-release1
@@ -1220,34 +1328,42 @@ func TestStoreApply_InLockRunsUnderRecordLock(t *testing.T) {
 		}), humanEngage(a))
 		errs <- err
 	}()
-	<-entered1
+	select {
+	case <-entered1:
+	case err := <-errs:
+		t.Fatalf("the first Apply returned before its InLock: %v", err)
+	case <-ctx.Done():
+		t.Fatal("the first Apply never reached its InLock")
+	}
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		_, err := st.Apply(ctx, watchEngageApplyParams(a, nil, func(context.Context, pgx.Tx) error {
 			second.Store(true)
 			return nil
 		}), humanEngage(a))
 		errs <- err
 	}()
-	// Deterministic: wait until the second Apply is WAITING on an advisory
-	// lock (pg_locks), not on a timer.
-	deadline := time.Now().Add(30 * time.Second)
+	// Deterministic: wait until the second Apply is WAITING on this record's
+	// lock in this database (pg_locks), not on a timer; bounded.
+	deadline := time.Now().Add(10 * time.Second)
 	for {
-		var waiting int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiting); err != nil {
+		waiting, err := recordLockWaiters(ctx, pool, key)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if waiting == 1 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the second Apply never waited on the record lock")
+			t.Fatalf("the second Apply never showed as the one waiter on the record lock (waiters = %d)", waiting)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	if second.Load() {
 		t.Fatal("the second Apply's InLock ran while the first held the record lock")
 	}
-	close(release1)
+	releaseFirst()
 	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
@@ -1255,5 +1371,64 @@ func TestStoreApply_InLockRunsUnderRecordLock(t *testing.T) {
 	}
 	if !second.Load() {
 		t.Fatal("the second Apply's InLock never ran")
+	}
+}
+
+// stallingTx is a pgx.Tx double for applyInTx's caller transaction and its
+// savepoint: QueryRow answers an unset tenant, Begin returns sp, and
+// Rollback stalls (a PostgreSQL that stopped answering) until its context
+// ends or a 3s safety timer fires. Anything else panics.
+type stallingTx struct {
+	pgx.Tx
+	sp            *stallingTx
+	rollbackCtxOK bool // the rollback context was live on entry
+	rollbackDL    bool // the rollback context carried a deadline
+}
+
+type unsetTenantRow struct{}
+
+func (unsetTenantRow) Scan(dest ...any) error {
+	*(dest[0].(**string)) = nil
+	return nil
+}
+
+func (f *stallingTx) QueryRow(context.Context, string, ...any) pgx.Row { return unsetTenantRow{} }
+func (f *stallingTx) Begin(context.Context) (pgx.Tx, error)            { return f.sp, nil }
+func (f *stallingTx) Rollback(ctx context.Context) error {
+	f.rollbackCtxOK = ctx.Err() == nil
+	_, f.rollbackDL = ctx.Deadline()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(3 * time.Second):
+		return errors.New("rollback stalled until the test's safety timer")
+	}
+}
+
+// TestApplyInTx_StalledRollbackBounded (a178da2b): after an InLock failure
+// on the caller-transaction path, a savepoint rollback that never answers
+// returns within applyCleanupTimeout, and the InLock error survives it. The
+// rollback context is detached from a caller context that has already
+// ended (it is live on entry) yet carries its own deadline.
+// Counterfactual: roll back on context.WithoutCancel(ctx) alone -> Apply
+// waits for the 3s safety timer.
+func TestApplyInTx_StalledRollbackBounded(t *testing.T) {
+	prev := applyCleanupTimeout
+	applyCleanupTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { applyCleanupTimeout = prev })
+	caller, cancel := context.WithCancel(context.Background())
+	cancel() // the body failed at the caller's deadline
+	sp := &stallingTx{}
+	start := time.Now()
+	err := applyInTx(caller, &stallingTx{sp: sp}, nil, func(pgx.Tx) error { return errInLockTest })
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("applyInTx returned after %v, want within 1s of its %v cleanup bound", elapsed, applyCleanupTimeout)
+	}
+	if !errors.Is(err, errInLockTest) || !strings.Contains(err.Error(), "savepoint rollback also failed") {
+		t.Fatalf("err = %v, want errInLockTest with the timed-out rollback named", err)
+	}
+	if !sp.rollbackCtxOK || !sp.rollbackDL {
+		t.Fatalf("rollback context live on entry = %v, deadline set = %v; want a detached context with its own deadline", sp.rollbackCtxOK, sp.rollbackDL)
 	}
 }

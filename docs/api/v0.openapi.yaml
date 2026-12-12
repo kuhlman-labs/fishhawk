@@ -35212,7 +35212,10 @@ paths:
         audience (`notice_runs`, every non-terminal run the stop binds, never
         capped) under the record lock. A non-positive server bound is `500
         watch_all_stop_bound_invalid`. Every refusal a watch request
-        receives makes exactly one `watch_action_refused` append attempt.
+        receives makes exactly one `watch_action_refused` append attempt; the
+        row persists whenever the audit store accepts it (a nil audit store
+        and the RLS-enforced-role case, residual H2 #6191, log only). A
+        refused act records no stop event.
       tags: [runs]
       requestBody:
         required: true
@@ -35232,12 +35235,12 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden` (a run-bound subject), `insufficient_scope` (no `write:runs`), `all_stop_agent_forbidden` (an operator-agent, first-officer seat or host-dispatcher subject, or a watch subject with no resolved seat), or `account_unresolved` (a cookie session with no resolved account). An officer-of-the-watch seat (#6185; pending until #6186): `watch_grant_not_held`, `watch_repository_mismatch`. Nothing was written.'
+          description: '`run_token_forbidden` (a run-bound subject), `insufficient_scope` (no `write:runs`), `all_stop_agent_forbidden` (an operator-agent, first-officer seat or host-dispatcher subject, or a watch subject with no resolved seat), or `account_unresolved` (a cookie session with no resolved account). An officer-of-the-watch seat (#6185; pending until #6186): `watch_grant_not_held`, `watch_repository_mismatch`. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope. Nothing was written.'
+          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35296,7 +35299,10 @@ paths:
         audience (`notice_runs`, every non-terminal run the stop binds, never
         capped) under the record lock. A non-positive server bound is `500
         watch_all_stop_bound_invalid`. Every refusal a watch request
-        receives makes exactly one `watch_action_refused` append attempt.
+        receives makes exactly one `watch_action_refused` append attempt; the
+        row persists whenever the audit store accepts it (a nil audit store
+        and the RLS-enforced-role case, residual H2 #6191, log only). A
+        refused act records no stop event.
       tags: [runs]
       requestBody:
         required: true
@@ -35316,7 +35322,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden`, `insufficient_scope`, `all_stop_agent_forbidden` or `account_unresolved` (as on engage), or `all_stop_release_forbidden` — the caller neither engaged the stop nor holds captain tier in its own partition (`details.predicate_basis`, `details.release_by`, `details.next_step`). An officer-of-the-watch seat (#6185; pending until #6186): `watch_grant_not_held`, `watch_repository_mismatch`, or `watch_all_stop_not_owned` — the stop was not engaged by this seat''s current grant generation (a human-owned stop included; the watch never uses the captain tier). Nothing was written.'
+          description: '`run_token_forbidden`, `insufficient_scope`, `all_stop_agent_forbidden` or `account_unresolved` (as on engage), or `all_stop_release_forbidden` — the caller neither engaged the stop nor holds captain tier in its own partition (`details.predicate_basis`, `details.release_by`, `details.next_step`). An officer-of-the-watch seat (#6185; pending until #6186): `watch_grant_not_held`, `watch_repository_mismatch`, or `watch_all_stop_not_owned` — the stop was not engaged by this seat''s current grant generation (a human-owned stop included; the watch never uses the captain tier). No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35331,7 +35337,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record, the captain basis or the strictest-gate predicate could not be read, or no all stop store is wired. `watch_notice_audience_unverifiable` (an officer-of-the-watch release, #6185) — the decision-point notice audience could not read every account in scope. Nothing was written.'
+          description: '`repository_all_stop_unavailable` — the stop record, the captain basis or the strictest-gate predicate could not be read, or no all stop store is wired. `watch_notice_audience_unverifiable` (an officer-of-the-watch release, #6185) — the decision-point notice audience could not read every account in scope. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
