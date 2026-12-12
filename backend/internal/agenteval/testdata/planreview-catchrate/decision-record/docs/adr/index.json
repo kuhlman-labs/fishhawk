@@ -217,7 +217,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-148"
+        "ADR-148",
+        "ADR-159"
       ],
       "applies_to": []
     },
@@ -416,6 +417,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-164"
+      ],
       "applies_to": []
     },
     {
@@ -559,7 +563,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-132"
+        "ADR-132",
+        "ADR-166"
       ],
       "applies_to": []
     },
@@ -571,7 +576,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-103"
+        "ADR-103",
+        "ADR-162"
       ],
       "applies_to": []
     },
@@ -725,7 +731,8 @@
       "superseded_by": [],
       "amended_by": [
         "ADR-115",
-        "ADR-149"
+        "ADR-149",
+        "ADR-161"
       ],
       "applies_to": []
     },
@@ -890,6 +897,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-164"
+      ],
       "applies_to": []
     },
     {
@@ -930,7 +940,8 @@
         "ADR-130",
         "ADR-151",
         "ADR-153",
-        "ADR-155"
+        "ADR-155",
+        "ADR-163"
       ],
       "applies_to": []
     },
@@ -1007,6 +1018,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-160"
+      ],
       "applies_to": []
     },
     {
@@ -1063,7 +1077,8 @@
       "amended_by": [
         "ADR-142",
         "ADR-150",
-        "ADR-152"
+        "ADR-152",
+        "ADR-157"
       ],
       "applies_to": []
     },
@@ -1093,7 +1108,8 @@
       ],
       "amended_by": [
         "ADR-115",
-        "ADR-150"
+        "ADR-150",
+        "ADR-157"
       ],
       "applies_to": []
     },
@@ -1113,7 +1129,8 @@
         "ADR-115",
         "ADR-150",
         "ADR-151",
-        "ADR-152"
+        "ADR-152",
+        "ADR-157"
       ],
       "applies_to": []
     },
@@ -1377,7 +1394,8 @@
       "amended_by": [
         "ADR-115",
         "ADR-121",
-        "ADR-150"
+        "ADR-150",
+        "ADR-157"
       ],
       "applies_to": []
     },
@@ -2021,6 +2039,9 @@
       "amends": [
         "ADR-094"
       ],
+      "amended_by": [
+        "ADR-161"
+      ],
       "applies_to": []
     },
     {
@@ -2038,6 +2059,9 @@
         "ADR-099",
         "ADR-153"
       ],
+      "amended_by": [
+        "ADR-168"
+      ],
       "applies_to": []
     },
     {
@@ -2050,6 +2074,149 @@
       "amends": [
         "ADR-150",
         "ADR-152"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-157",
+      "title": "Declared forge checks can satisfy a clean base-advance merge candidate, shadow first",
+      "path": "docs/adr/157-forge-checks-satisfy-merge-candidate.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-090",
+        "ADR-092",
+        "ADR-093",
+        "ADR-112"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-159",
+      "title": "Captain requests: typed asks with an ID, a state, blockers and one reply, in one inbox",
+      "path": "docs/adr/159-captain-requests.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-019"
+      ],
+      "amended_by": [
+        "ADR-166"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-160",
+      "title": "Spec-declared acceptance provisioners, with server entitlement and runner supply",
+      "path": "docs/adr/160-spec-declared-acceptance-provisioners.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-086"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-161",
+      "title": "Configuration ownership: repository demand in the spec, runner supply, tenant entitlement",
+      "path": "docs/adr/161-configuration-ownership.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-063",
+        "ADR-154"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-162",
+      "title": "Antigravity (agy) harness: identity, credentials, confinement and instruction paths",
+      "path": "docs/adr/162-antigravity-harness.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-050"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-163",
+      "title": "Alpha exits on six demonstrated responsibilities and a fresh-operator recovery test, not seats",
+      "path": "docs/adr/163-alpha-exit-responsibilities-and-recovery-test.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-080"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-164",
+      "title": "Operator actions carry receipts, and one revision-bound read says what is true now",
+      "path": "docs/adr/164-operator-action-receipts-and-situation-read.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-037",
+        "ADR-077"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-165",
+      "title": "A working agent can report that the approved plan is wrong, with evidence",
+      "path": "docs/adr/165-plan-defect-reports.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-166",
+      "title": "A behaviour choice is settled by one example; acceptance must show it rejects the wrong behaviour",
+      "path": "docs/adr/166-behaviour-choices-settled-by-example.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-049",
+        "ADR-159"
+      ],
+      "applies_to": [
+        "docs/spec/plan-standard-v1.*",
+        "docs/spec/clarification-request-v1.*",
+        "backend/internal/server/acceptance.go",
+        "backend/internal/server/clarification_answer.go"
+      ]
+    },
+    {
+      "id": "ADR-167",
+      "title": "Stage prompts carry a context manifest; the driver sees capped hazard notes for touched paths",
+      "path": "docs/adr/167-stage-prompt-context-manifest-and-hazard-notes.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": [
+        "backend/internal/prompt/**",
+        "backend/internal/server/prompt.go"
+      ]
+    },
+    {
+      "id": "ADR-168",
+      "title": "MCP lists only the tools a caller may call, and the lookout's identifiers move to lookout",
+      "path": "docs/adr/168-projected-tool-lists-and-lookout-identifiers.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-155"
       ],
       "applies_to": []
     }
