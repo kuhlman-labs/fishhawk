@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -631,6 +632,205 @@ func TestOpenAPI_RunLineageRedactionDocumented(t *testing.T) {
 	for _, want := range []string{"parent_run_id_redacted", "decomposed_from_redacted", "<key>_redacted: true"} {
 		if !strings.Contains(hand, want) {
 			t.Errorf("site api.md hand-written section does not name %q", want)
+		}
+	}
+}
+
+// auditFeedReads returns the run-feed and global-feed reads of runID's chain
+// filtered to category ("" for no filter).
+func auditFeedReads(t *testing.T, s *Server, runID uuid.UUID, category string) map[string]func() (int, string) {
+	t.Helper()
+	q := ""
+	if category != "" {
+		q = "allow_unknown=true&category=" + category
+	}
+	return map[string]func() (int, string){
+		"run feed": func() (int, string) {
+			target := "/v0/runs/" + runID.String() + "/audit"
+			if q != "" {
+				target += "?" + q
+			}
+			return auditRead(t, s.handleListRunAudit, target, &runID, redactTokenA())
+		},
+		"global feed": func() (int, string) {
+			target := "/v0/audit?run_id=" + runID.String()
+			if q != "" {
+				target += "&" + q
+			}
+			return auditRead(t, s.handleListGlobalAudit, target, nil, redactTokenA())
+		},
+	}
+}
+
+// TestRunLineageAuditRedaction_DeletedParentBareUUIDReason (90c222df, D108
+// F3): a reason that is ONLY the deleted parent's uuid, read ALONE by a
+// category filter on both feeds, reads as the token. The old whole-uuid
+// shortcut judged it by the entry's hidden set only, which no longer holds
+// the parent once its link is nulled (RED naming the parent).
+func TestRunLineageAuditRedaction_DeletedParentBareUUIDReason(t *testing.T) {
+	f := newAuditLineageFixture(t, redactAcctA)
+	f.seed(t, f.child.ID, "scope_amendment_requested", map[string]any{"reason": f.parent.ID.String()})
+	f.rr.mu.Lock()
+	f.child.ParentRunID = nil
+	delete(f.rr.runs, f.parent.ID)
+	f.rr.mu.Unlock()
+	for name, read := range auditFeedReads(t, f.s, f.child.ID, "scope_amendment_requested") {
+		t.Run(name, func(t *testing.T) {
+			code, body := read()
+			if code != http.StatusOK {
+				t.Fatalf("read = %d %s", code, body)
+			}
+			assertNoRunID(t, body, f.parent.ID)
+			if got := asObj(t, auditPayloads(t, body)["scope_amendment_requested"]); got["reason"] != redactedRunToken {
+				t.Fatalf("bare-uuid reason = %v; want %q", got["reason"], redactedRunToken)
+			}
+		})
+	}
+}
+
+// TestRunLineageAuditRedaction_MalformedUUIDFreePayload (daca3bff, D108 F4):
+// after a SUCCESSFUL ancestor walk (P visible), a malformed payload holding
+// no uuid gets the fixed envelope on both feeds. Returning the stored bytes
+// before decoding leaves invalid JSON in the response (RED: the body is not
+// the envelope).
+func TestRunLineageAuditRedaction_MalformedUUIDFreePayload(t *testing.T) {
+	f := newAuditLineageFixture(t, redactAcctA)
+	f.seedRaw(t, f.child.ID, "malformed_row", []byte(`{"note": "no id here"`))
+	for name, read := range auditFeedReads(t, f.s, f.child.ID, "malformed_row") {
+		t.Run(name, func(t *testing.T) {
+			code, body := read()
+			if code != http.StatusOK {
+				t.Fatalf("read = %d %s", code, body)
+			}
+			if !strings.Contains(body, `"items"`) {
+				t.Fatalf("body is not a feed page (malformed payload escaped the envelope): %q", body)
+			}
+			if got := auditPayloads(t, body)["malformed_row"]; string(got) != string(auditLineageEnvelope) {
+				t.Fatalf("malformed uuid-free payload = %s; want the envelope %s", got, auditLineageEnvelope)
+			}
+		})
+	}
+}
+
+// TestRunLineageAuditRedaction_BudgetCrossEntry (51691c63, D108 F5): the
+// response-wide text lookup budget is spent MID-PAGE. Run S's chain holds
+// e1 (prose naming visible V1 and hidden H1), five rows of eight unknown
+// uuids each (40 lookups), and e9 (prose naming visible V2 and hidden H2).
+// The entry projected BEFORE the budget is spent keeps its visible id; the
+// entry projected AFTER redacts it (budget-dependent retention); both hidden
+// ids redact in either position (per-entry confidentiality). Making an
+// exhausted budget reveal (lineageVisible) serializes the late hidden id
+// (RED naming it); removing the budget keeps the late visible id (RED).
+func TestRunLineageAuditRedaction_BudgetCrossEntry(t *testing.T) {
+	f := newAuditLineageFixture(t, redactAcctA)
+	mk := func(acct string) *run.Run {
+		r := f.rr.seedRun()
+		f.rr.mu.Lock()
+		r.AccountID, r.Repo = acct, redactRepo
+		f.rr.mu.Unlock()
+		return r
+	}
+	s, v1, v2, h1, h2 := mk(redactAcctA), mk(redactAcctA), mk(redactAcctA), mk(redactAcctB), mk(redactAcctB)
+	f.seed(t, s.ID, "e1", map[string]any{"reason": "see " + v1.ID.String() + " and " + h1.ID.String()})
+	for i := 0; i < 5; i++ {
+		var parts []string
+		for j := 0; j < lineageTextMaxIDs; j++ {
+			parts = append(parts, uuid.NewString())
+		}
+		f.seed(t, s.ID, fmt.Sprintf("f%d", i), map[string]any{"reason": "names " + strings.Join(parts, " ")})
+	}
+	f.seed(t, s.ID, "e9", map[string]any{"reason": "see " + v2.ID.String() + " and " + h2.ID.String()})
+	for name, read := range auditFeedReads(t, f.s, s.ID, "") {
+		t.Run(name, func(t *testing.T) {
+			code, body := read()
+			if code != http.StatusOK {
+				t.Fatalf("read = %d %s", code, body)
+			}
+			assertNoRunID(t, body, h1.ID)
+			assertNoRunID(t, body, h2.ID)
+			var resp struct {
+				Items []struct {
+					Category string `json:"category"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal([]byte(body), &resp); err != nil {
+				t.Fatal(err)
+			}
+			pos := map[string]int{}
+			for i, it := range resp.Items {
+				pos[it.Category] = i
+			}
+			first, late := "e1", "e9"
+			early, lateVis := v1.ID, v2.ID
+			if pos["e9"] < pos["e1"] {
+				first, late, early, lateVis = "e9", "e1", v2.ID, v1.ID
+			}
+			got := auditPayloads(t, body)
+			if r := asObj(t, got[first])["reason"]; r != "see "+early.String()+" and "+redactedRunToken {
+				t.Fatalf("%s (before the budget is spent) reason = %v; want the visible id kept, the hidden one redacted", first, r)
+			}
+			if r := asObj(t, got[late])["reason"]; r != "see "+redactedRunToken+" and "+redactedRunToken {
+				t.Fatalf("%s (after the budget is spent) reason = %v; want every foreign id redacted", late, r)
+			}
+			assertNoRunID(t, body, lateVis)
+		})
+	}
+}
+
+// TestRunLineageAuditRedaction_IdentifierKeysKeepHiddenSetRule (D108 F3
+// scope): only a FREE-TEXT key value-checks a bare uuid. On both feeds, a
+// concern id under duplicate_of and a non-ancestor run id under a nested
+// run_id (a watch-clearance code_overlaps peer) stay verbatim, a hidden
+// ancestor under stage_id is still redacted, and the same non-run uuid under
+// reason reads as the token. Value-checking every key but a non-run *_id
+// rewrites duplicate_of and run_id to the token (RED).
+func TestRunLineageAuditRedaction_IdentifierKeysKeepHiddenSetRule(t *testing.T) {
+	f := newAuditLineageFixture(t, redactAcctB)
+	concernID, peerID := uuid.New(), uuid.New()
+	f.seed(t, f.child.ID, "identifier_fields", map[string]any{
+		"duplicate_of":  concernID.String(),
+		"code_overlaps": []any{map[string]any{"run_id": peerID.String(), "path_count": 2}},
+		"stage_id":      f.parent.ID.String(),
+		"reason":        concernID.String(),
+	})
+	for name, read := range auditFeedReads(t, f.s, f.child.ID, "identifier_fields") {
+		t.Run(name, func(t *testing.T) {
+			code, body := read()
+			if code != http.StatusOK {
+				t.Fatalf("read = %d %s", code, body)
+			}
+			assertNoRunID(t, body, f.parent.ID)
+			got := asObj(t, auditPayloads(t, body)["identifier_fields"])
+			if got["duplicate_of"] != concernID.String() {
+				t.Fatalf("duplicate_of = %v; want the concern id %s verbatim", got["duplicate_of"], concernID)
+			}
+			overlaps, _ := got["code_overlaps"].([]any)
+			if len(overlaps) != 1 {
+				t.Fatalf("code_overlaps = %v", got["code_overlaps"])
+			}
+			if o, _ := overlaps[0].(map[string]any); o["run_id"] != peerID.String() {
+				t.Fatalf("code_overlaps[0].run_id = %v; want %s verbatim", o["run_id"], peerID)
+			}
+			if got["stage_id_redacted"] != true {
+				t.Fatalf("hidden ancestor under stage_id not redacted: %v", got)
+			}
+			if got["reason"] != redactedRunToken {
+				t.Fatalf("bare-uuid reason = %v; want %q", got["reason"], redactedRunToken)
+			}
+		})
+	}
+}
+
+// TestAuditFreeTextKey pins the free-text key matcher.
+func TestAuditFreeTextKey(t *testing.T) {
+	for k, want := range map[string]bool{
+		"": true, "reason": true, "Reason": true, "decision_reason": true, "reasons": true,
+		"details": true, "error": true, "operator_note": true, "summary": true,
+		"run_id": false, "stage_id": false, "duplicate_of": false, "concern_ids": false,
+		"id": false, "excluded_targets": false, "treason": false,
+	} {
+		if got := auditFreeTextKey(k); got != want {
+			t.Errorf("auditFreeTextKey(%q) = %v; want %v", k, got, want)
 		}
 	}
 }

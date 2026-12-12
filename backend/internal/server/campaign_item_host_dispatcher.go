@@ -208,6 +208,12 @@ func hostDispatcherRecordVerdict(rec dispatcherheartbeat.Record, runID, stageID 
 			// refusing (and, defensively, anything ingest let through).
 			obs.State = hostDispatcherStateRefusing
 			obs.RefusalDetail = ref.Detail
+			if ref.Code == watchRefusalParentUnreadable {
+				// E116.48 / #6201 (D108 F1): reason code only, whatever the
+				// writer's version; a pre-upgrade dispatcher wrote the
+				// parent run id here.
+				obs.RefusalDetail = watchRefusalParentUnreadable
+			}
 			return hostDispatcherHuman(awaitingReasonHostDispatchRefused, "", obs), hostDispatcherRankHostBlock
 		}
 	}

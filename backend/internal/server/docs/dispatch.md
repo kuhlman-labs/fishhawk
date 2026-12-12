@@ -392,8 +392,11 @@ same tick its predecessor integrates.
     campaign status) project `reason` the same way (D108 R3). That text
     projection is BOUNDED: more than 8 distinct foreign uuids in one text
     redact them all unread, a response spends at most 32 memo-miss reads on
-    text, and one unverifiable id (a read error or the spent budget) redacts
-    every foreign uuid of that text. A watch-set `setter.delay_key` is
+    text (ONE viewer per response: watch status shares its viewer across the
+    top-level `pending_amendments` and every campaign's, D108 F6), and one
+    unverifiable id (a run read error, a repository-visibility or role
+    store error, D108 F2, or the spent budget) redacts every foreign uuid of
+    that text. A watch-set `setter.delay_key` is
     projected ONLY in its `lineage:<root run id>` form, through the
     request's viewer at every hold render (GET run, the hold verb echo, the
     host-dispatch hold guard, watch status, campaign status), so a visible
@@ -401,9 +404,14 @@ same tick its predecessor integrates.
     never looked up (D108 R1).
   - Audit read-time projection (`run_lineage_audit_redact.go`): the non-chain
     `GET /v0/runs/{run_id}/audit` and every `GET /v0/audit` page (the MCP
-    `recent_audit` read) rewrite response copies, never stored rows, PER
-    ENTRY (D108 R2): no entry's answer depends on another row of the page,
-    so a category filter or a page boundary cannot change it. One helper
+    `recent_audit` read) rewrite response copies, never stored rows.
+    Hidden-id CONFIDENTIALITY is per entry and never page-dependent (D108
+    R2): no hidden id's redaction depends on another row of the page, so a
+    category filter or a page boundary cannot reveal one. RETENTION of a
+    visible non-ancestor run id in prose is budget-dependent (D108 F5): the
+    response shares one text lookup budget (32 memo-miss reads), and once
+    it is spent an unchecked id reads `[redacted run]` (over-redaction);
+    exhaustion always redacts and never reveals. One helper
     (`resolveLineage`: visible / hidden / deleted / unverifiable) decides
     every id. A uuid under a lineage key (`parent_run_id`, `decomposed_from`,
     `decomposed_from_run_id`, root / lineage / ancestor ids, a
@@ -414,9 +422,14 @@ same tick its predecessor integrates.
     `parent_run_id_redacted: true`). A uuid in PROSE is kept only when the
     viewer admits it as a run (the bounded text rule above), so a deleted
     parent named only in a reason redacts on its own page; a non-run uuid in
-    prose (a stage or concern id) also reads `[redacted run]` there. An
-    exact-uuid value under any other key is redacted when it is a hidden
-    ancestor of the entry's run. This covers the `plan_reused_from`,
+    prose (a stage or concern id) also reads `[redacted run]` there. A
+    BARE uuid value under a free-text key (`reason`, `detail`, `message`,
+    `note`, `error`, `summary`, ...) takes the same value check as prose
+    (D108 F3: a reason that is only a deleted parent's id redacts read
+    alone). Under an identifier key (`stage_id`, `run_id`, `duplicate_of`,
+    `concern_ids`, ...) it is redacted only when it is a hidden ancestor of
+    the entry's run, so consumers still correlate by id. This covers the
+    `plan_reused_from`,
     `ci_failure_retry_dispatched` and child-cancel rows that copy the parent
     id onto the child's chain. The fixed envelope
     `{"redacted":true,"reason":"lineage_unverifiable"}` replaces the payload
@@ -424,7 +437,9 @@ same tick its predecessor integrates.
     cannot be loaded, when the ancestor walk meets any read error but
     not-found (a deleted ancestor is a terminal hidden link) or still has a
     frontier at 16 hops, when a lineage-key id is unverifiable, and on an
-    undecodable payload or a re-marshal failure; never the original. Each
+    undecodable payload (decoded before any uuid check, so a malformed
+    uuid-free payload too, D108 F4) or a re-marshal failure; never the
+    original. Each
     distinct entry run costs one `GetRun` per response, shared with the
     global feed's repository filter.
   - Host dispatcher `parent_unreadable` (D108 R4): the refusal detail is

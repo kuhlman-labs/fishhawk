@@ -60,9 +60,11 @@ type lineageLoad struct {
 // request (newRunLineageViewer) and reuse it across every row the request
 // renders. Safe for concurrent use.
 type runLineageViewer struct {
-	s     *Server
-	ctx   context.Context
-	pred  func(*run.Run) bool
+	s   *Server
+	ctx context.Context
+	// pred is the direct-GET predicate; a non-nil error is a visibility
+	// FAULT (a store or role-filter error), which reads unverifiable.
+	pred  func(*run.Run) (bool, error)
 	probe func(uuid.UUID)
 
 	mu   sync.Mutex
@@ -83,8 +85,10 @@ const (
 	// lineageDeleted: the run does not exist (run.ErrNotFound); a deleted
 	// link is a terminal, hidden link.
 	lineageDeleted
-	// lineageUnverifiable: the read failed (any error but ErrNotFound), or
-	// the per-response text lookup bound was reached. Fail closed.
+	// lineageUnverifiable: the read failed (any error but ErrNotFound), the
+	// visibility predicate faulted (a repository-visibility store or role
+	// error, D108 F2), or the per-response text lookup bound was reached.
+	// Fail closed.
 	lineageUnverifiable
 )
 
@@ -105,7 +109,7 @@ func (s *Server) newRunLineageViewer(ctx context.Context) *runLineageViewer {
 	return &runLineageViewer{
 		s:     s,
 		ctx:   ctx,
-		pred:  s.requestRunViewer(ctx, s.logLineageViewerFault),
+		pred:  s.requestRunViewerErr(ctx, s.logLineageViewerFault),
 		probe: probe,
 		memo:  make(map[uuid.UUID]lineageLoad),
 	}
@@ -115,7 +119,7 @@ func (s *Server) newRunLineageViewer(ctx context.Context) *runLineageViewer {
 // requestRunViewer: a surface with its own row predicate (the watch
 // composer's runRowVisible) decides lineage ids with the SAME predicate it
 // decides rows with.
-func (s *Server) newRunLineageViewerWith(ctx context.Context, pred func(*run.Run) bool) *runLineageViewer {
+func (s *Server) newRunLineageViewerWith(ctx context.Context, pred func(*run.Run) (bool, error)) *runLineageViewer {
 	v := s.newRunLineageViewer(ctx)
 	v.pred = pred
 	return v
@@ -167,10 +171,15 @@ func (v *runLineageViewer) resolveLineage(id uuid.UUID) lineageVerdict {
 	r, err := v.load(id)
 	switch {
 	case err == nil && r != nil:
-		if v.pred(r) {
+		ok, perr := v.pred(r)
+		switch {
+		case perr != nil:
+			return lineageUnverifiable
+		case ok:
 			return lineageVisible
+		default:
+			return lineageHidden
 		}
-		return lineageHidden
 	case errors.Is(err, run.ErrNotFound):
 		return lineageDeleted
 	default:

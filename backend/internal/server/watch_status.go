@@ -341,7 +341,7 @@ func (c *watchComposer) runVisible(id uuid.UUID) (bool, error) {
 // runRowVisible.
 func (c *watchComposer) lineageViewer() *runLineageViewer {
 	if c.lineage == nil {
-		c.lineage = c.s.newRunLineageViewerWith(c.ctx, c.runRowVisible)
+		c.lineage = c.s.newRunLineageViewerWith(c.ctx, c.runRowVisibleErr)
 	}
 	return c.lineage
 }
@@ -357,19 +357,27 @@ func (c *watchComposer) lineageAdmits(id uuid.UUID) bool { return c.lineageViewe
 // and repository_visibility is named read_failed (without the run or its
 // repository, either of which would name a row the caller may not see).
 func (c *watchComposer) runRowVisible(r *run.Run) bool {
+	ok, err := c.runRowVisibleErr(r)
+	return ok && err == nil
+}
+
+// runRowVisibleErr is runRowVisible reporting a repository-visibility store
+// error instead of collapsing it to hidden: the lineage viewer classifies it
+// unverifiable (E116.48 / #6201, D108 F2).
+func (c *watchComposer) runRowVisibleErr(r *run.Run) (bool, error) {
 	if !c.accountVisible(r.AccountID) {
-		return false
+		return false, nil
 	}
 	if r.Repo == c.repo {
-		return true
+		return true, nil
 	}
 	ok, err := c.filter.allows(c.ctx, r.Repo)
 	if err != nil {
 		c.addUnavailable(watchUnavailable{Source: watchSourceRepositoryVisibility, Reason: watchReasonReadFailed,
 			Detail: "a referenced run's repository visibility could not be resolved; its data is omitted"})
-		return false
+		return false, err
 	}
-	return ok
+	return ok, nil
 }
 
 // accountVisible is the row-ownership predicate for a run or campaign row:
@@ -847,7 +855,9 @@ func (c *watchComposer) campaignPendingAmendments(cp *campaign.Campaign, seeds [
 		c.addUnavailable(watchUnavailableFor(watchSourceScopeAmendments, errWatchSourceUnconfigured))
 		return nil
 	}
-	payload, err := c.s.campaignPendingAmendments(c.ctx, seeds)
+	// The watch read's ONE lineage viewer (D108 F6): the top-level
+	// pending_amendments and every campaign's share one lookup budget.
+	payload, err := c.s.campaignPendingAmendmentsWith(c.ctx, c.lineageViewer(), seeds)
 	if err != nil {
 		c.addUnavailable(watchUnavailable{Source: watchSourceScopeAmendments, Reason: watchReasonReadFailed, CampaignID: cp.ID.String()})
 		return nil

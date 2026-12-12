@@ -6,10 +6,15 @@ package server
 // (GET /v0/runs/{run_id}/audit without chain=true) and the global feed
 // (GET /v0/audit, the read behind the MCP recent_audit), never a stored row.
 //
-// The rule, PER ENTRY (D108 R2: nothing depends on another row of the page,
-// so a category filter or a page boundary cannot change an entry's answer),
-// through ONE request's runLineageViewer (one memoized RunRepo.GetRun per
-// distinct id per response) and its single helper, resolveLineage:
+// The rule, through ONE request's runLineageViewer (one memoized
+// RunRepo.GetRun per distinct id per response) and its single helper,
+// resolveLineage. Hidden-id CONFIDENTIALITY is PER ENTRY and never
+// page-dependent (D108 R2): no hidden id's redaction depends on another row
+// of the page, so a category filter or a page boundary cannot reveal one.
+// RETENTION of a visible non-ancestor run id in text is budget-dependent
+// (D108 F5): text lookups share the response's lineageTextMaxLoads budget,
+// and once it is spent an unmemoized id is unverifiable, so it redacts
+// (over-redaction). Exhaustion always redacts and never reveals.
 //
 //   - FAIL CLOSED (approval condition C2): a run-anchored entry whose run
 //     cannot be loaded, whose ancestor walk meets a read error at ANY hop
@@ -33,13 +38,20 @@ package server
 //     unverifiable id, or too many ids, redacts every foreign uuid of that
 //     string). A non-run uuid in prose (a stage or concern id) therefore
 //     reads as redactedRunToken on these feeds; chain=true keeps it.
-//   - An exact-uuid value under any other key, a slice element and a map key
-//     are redacted when they name one of the entry run's hidden ancestors or
-//     a lineage-key value this entry rejected.
+//   - A BARE uuid value under a FREE-TEXT key (auditFreeTextKey: reason,
+//     detail, message, note, error, summary, ...; a slice element under that
+//     key; a top-level value) takes the same value-checked path as prose
+//     (D108 F3: a reason that is only a deleted parent's id). A bare uuid
+//     under any other key is a server-authored identifier field (stage_id,
+//     run_id, duplicate_of, concern_ids, ...): it and every map key are
+//     redacted when they name one of the entry run's hidden ancestors or a
+//     lineage-key value this entry rejected, so audit consumers still
+//     correlate runs, stages and concerns by id.
 //
-// A payload with no uuid substring keeps its stored bytes after the entry's
-// run load and ancestor walk, and a payload with nothing to redact keeps its
-// stored bytes. A projected payload no longer hashes to its entry_hash: hash
+// Every non-empty payload is DECODED first (D108 F4): an undecodable one,
+// uuid-free or not, gets the envelope. A decodable payload with no uuid
+// substring keeps its stored bytes after the entry's run load and ancestor
+// walk, and a payload with nothing to redact keeps its stored bytes. A projected payload no longer hashes to its entry_hash: hash
 // verification reads the complete feeds (chain=true, the JSON export
 // GET /v0/audit/export), which this projection does not touch.
 
@@ -92,12 +104,17 @@ func (v *runLineageViewer) projectAuditPayload(runID *uuid.UUID, payload json.Ra
 	if runID != nil && !v.collectHiddenAncestors(self, hidden) {
 		return auditLineageEnvelope
 	}
-	if !runIDPattern.Match(payload) {
+	if len(payload) == 0 {
 		return payload
 	}
+	// Decode BEFORE the uuid shortcut (D108 F4): any undecodable payload,
+	// uuid-free or not, gets the envelope.
 	doc, ok := decodeAuditPayload(payload)
 	if !ok {
 		return auditLineageEnvelope
+	}
+	if !runIDPattern.Match(payload) {
+		return payload
 	}
 	p := &auditLineageProjector{v: v, self: self, hidden: hidden}
 	p.collectLineageValues(doc)
@@ -289,10 +306,13 @@ func (p *auditLineageProjector) projectProse(s string) (string, bool) {
 	return out2, changed || c2
 }
 
-// projectString projects one string value under key k ("" for a slice
-// element): a lineage value through hidden (its ids were judged by
-// collectLineageValues), a verbatim non-lineage delay_key, a whole-uuid value
-// through hidden, and prose through projectProse.
+// projectString projects one string value under key k (a slice element
+// carries its parent key; "" at the top level): a lineage value through
+// hidden (its ids were judged by collectLineageValues), a verbatim
+// non-lineage delay_key, a whole-uuid value under an identifier key (not
+// auditFreeTextKey) through hidden, and EVERY other string, a bare uuid
+// under a free-text key included (D108 F3: a reason that is only a deleted
+// parent's uuid), through projectProse's value check.
 func (p *auditLineageProjector) projectString(k, s string) (string, bool) {
 	if k != "" && isLineageKey(k) {
 		if !lineageKeyValue(k, s) {
@@ -300,7 +320,7 @@ func (p *auditLineageProjector) projectString(k, s string) (string, bool) {
 		}
 		return p.redactString(s)
 	}
-	if len(s) == 36 {
+	if len(s) == 36 && !auditFreeTextKey(k) {
 		if _, err := uuid.Parse(s); err == nil {
 			return p.redactString(s)
 		}
@@ -308,10 +328,42 @@ func (p *auditLineageProjector) projectString(k, s string) (string, bool) {
 	return p.projectProse(s)
 }
 
+// auditFreeTextWords name the payload keys that carry FREE TEXT (lower case,
+// singular): a key equal to one, or ending in "_" plus one, optionally
+// plural ("decision_reason", "details").
+var auditFreeTextWords = []string{
+	"reason", "detail", "message", "note", "error", "summary",
+	"description", "comment", "text", "rationale", "explanation", "hint",
+}
+
+// auditFreeTextKey reports whether a bare uuid under k is free text that
+// takes projectProse's value check (D108 F3). "" (a top-level value, or an
+// element of a slice under a lineage key) is free text. Every other key is
+// an identifier field (stage_id, run_id, duplicate_of, ...) whose bare uuid
+// keeps the hidden-set rule.
+func auditFreeTextKey(k string) bool {
+	lk := strings.TrimSuffix(strings.ToLower(k), "s")
+	if lk == "" {
+		return true
+	}
+	for _, w := range auditFreeTextWords {
+		if lk == w || strings.HasSuffix(lk, "_"+w) {
+			return true
+		}
+	}
+	return false
+}
+
 // walk returns node projected and whether anything changed. It builds new
 // containers for every changed level, so the decoded input is the only
 // thing it touches.
 func (p *auditLineageProjector) walk(node any) (any, bool) {
+	return p.walkKeyed("", node)
+}
+
+// walkKeyed is walk for a node held under key k: a slice's string elements
+// are projected under k (D108 F3).
+func (p *auditLineageProjector) walkKeyed(k string, node any) (any, bool) {
 	switch n := node.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(n))
@@ -334,7 +386,7 @@ func (p *auditLineageProjector) walk(node any) (any, bool) {
 				}
 				continue
 			}
-			nv, c := p.walk(val)
+			nv, c := p.walkKeyed(k, val)
 			if c {
 				changed = true
 			}
@@ -346,6 +398,12 @@ func (p *auditLineageProjector) walk(node any) (any, bool) {
 	case []any:
 		out := make([]any, len(n))
 		changed := false
+		// An element of a slice under a lineage key was not judged by
+		// collectLineageValues: it takes the value check (key "").
+		ek := k
+		if isLineageKey(k) {
+			ek = ""
+		}
 		for i, el := range n {
 			if s, ok := el.(string); ok {
 				if p.isHidden(s) {
@@ -353,18 +411,18 @@ func (p *auditLineageProjector) walk(node any) (any, bool) {
 					changed = true
 					continue
 				}
-				ns, c := p.projectString("", s)
+				ns, c := p.projectString(ek, s)
 				out[i] = ns
 				changed = changed || c
 				continue
 			}
-			nv, c := p.walk(el)
+			nv, c := p.walkKeyed(ek, el)
 			out[i] = nv
 			changed = changed || c
 		}
 		return out, changed
 	case string:
-		return p.projectString("", n)
+		return p.projectString(k, n)
 	default:
 		return node, false
 	}

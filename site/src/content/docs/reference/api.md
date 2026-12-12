@@ -336,7 +336,10 @@ the same rows as before and projects each row's links.
 apply the same rule inside audit payloads when they are read. A hidden id
 under a lineage key becomes the `<key>_redacted: true` marker (for
 example `parent_run_id_redacted`), and an id inside other text that is not
-a run the caller can read becomes `[redacted run]`. If the entry's run or
+a run the caller can read becomes `[redacted run]`. Hidden ids are
+redacted per entry, whatever the page or filter. A visible run id found in
+text is kept only while the response's bounded lookup budget lasts; after
+that it also reads `[redacted run]`. If the entry's run or
 its ancestry cannot be read, or the payload cannot be decoded, the payload
 is replaced by
 `{"redacted": true, "reason": "lineage_unverifiable"}`. A projected

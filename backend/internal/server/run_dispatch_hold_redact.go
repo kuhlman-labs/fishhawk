@@ -104,14 +104,27 @@ func (s *Server) requestHoldViewer(ctx context.Context) func(*run.Run) bool {
 // A nil run is hidden. The predicate is safe for concurrent use. Build it once
 // per request and reuse it across every hold or link the request renders.
 func (s *Server) requestRunViewer(ctx context.Context, onFault func(context.Context, *run.Run, error)) func(*run.Run) bool {
+	pred := s.requestRunViewerErr(ctx, onFault)
+	return func(r *run.Run) bool {
+		ok, err := pred(r)
+		return ok && err == nil
+	}
+}
+
+// requestRunViewerErr is requestRunViewer reporting a visibility FAULT (a
+// role-filter resolution error or a repository-visibility store error) as
+// an error instead of collapsing it to hidden, so the lineage viewer can
+// classify it unverifiable (E116.48 / #6201, D108 F2). onFault still sees
+// every fault.
+func (s *Server) requestRunViewerErr(ctx context.Context, onFault func(context.Context, *run.Run, error)) func(*run.Run) (bool, error) {
 	id := IdentityFrom(ctx)
 	if watchseat.IsSubject(id.Subject) {
 		seat, ok := watchSeatFrom(ctx)
-		return func(r *run.Run) bool {
+		return func(r *run.Run) (bool, error) {
 			if r == nil || !ok {
-				return false
+				return false, nil
 			}
-			return r.AccountID == seat.AccountID && r.Repo == seat.Repository
+			return r.AccountID == seat.AccountID && r.Repo == seat.Repository, nil
 		}
 	}
 	var (
@@ -120,9 +133,9 @@ func (s *Server) requestRunViewer(ctx context.Context, onFault func(context.Cont
 		filter   *repoFilter
 		ferr     error
 	)
-	return func(r *run.Run) bool {
+	return func(r *run.Run) (bool, error) {
 		if r == nil || !watchRowVisible(id.AccountID, r.AccountID) {
-			return false
+			return false, nil
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -132,14 +145,14 @@ func (s *Server) requestRunViewer(ctx context.Context, onFault func(context.Cont
 		}
 		if ferr != nil {
 			onFault(ctx, r, ferr)
-			return false
+			return false, ferr
 		}
 		ok, err := filter.allows(ctx, r.Repo)
 		if err != nil {
 			onFault(ctx, r, err)
-			return false
+			return false, err
 		}
-		return ok
+		return ok, nil
 	}
 }
 

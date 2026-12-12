@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -840,5 +841,116 @@ func TestRunLineageRedaction_SliceDependsOnWithheld(t *testing.T) {
 				assertNoRunID(t, body, parentID)
 			}
 		})
+	}
+}
+
+// TestRunLineageRedaction_ProjectTextVisibilityStoreError (50af09d6, D108
+// F2): a COOKIE caller whose repository-visibility store FAILS for one
+// foreign run's repository: a text naming that run and a run in an allowed
+// repository redacts BOTH foreign ids, in either order, and keeps the read
+// run's own id. Collapsing the store error to hidden (lineageHidden) keeps
+// the allowed run's id (RED).
+func TestRunLineageRedaction_ProjectTextVisibilityStoreError(t *testing.T) {
+	for _, order := range []string{"visible first", "failing first"} {
+		t.Run(order, func(t *testing.T) {
+			rr := newOrchestratorRepo()
+			vis, fail, self := rr.seedRun(), rr.seedRun(), rr.seedRun()
+			rr.mu.Lock()
+			vis.AccountID, vis.Repo = redactAcctA, redactRepo
+			fail.AccountID, fail.Repo = redactAcctA, redactHiddenRepo
+			self.AccountID, self.Repo = redactAcctA, redactRepo
+			rr.mu.Unlock()
+			s := New(Config{Addr: "127.0.0.1:0", RunRepo: rr,
+				AccountRoles:   fakeAccountRoles{role: account.RoleMember},
+				RepoVisibility: fakeErrOnRepoVisibility{allowed: redactRepo, failing: redactHiddenRepo}})
+			ctx := context.WithValue(context.Background(), ctxKeyIdentity, redactCookieA())
+			viewer := s.newRunLineageViewer(ctx)
+			a, b := vis.ID, fail.ID
+			if order == "failing first" {
+				a, b = fail.ID, vis.ID
+			}
+			got := viewer.projectText("x "+a.String()+" y "+b.String()+" self "+self.ID.String(), self.ID)
+			for _, id := range []uuid.UUID{vis.ID, fail.ID} {
+				if strings.Contains(got, id.String()) {
+					t.Fatalf("projectText = %q names foreign run %s beside a visibility store error", got, id)
+				}
+			}
+			if want := "x " + redactedRunToken + " y " + redactedRunToken + " self " + self.ID.String(); got != want {
+				t.Fatalf("projectText = %q; want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestRunLineageRedaction_WatchStatusSharesOneViewer (1e08ae31, D108 F6):
+// ONE watch-status response shares one lineage viewer (one lookup budget)
+// across the top-level pending_amendments and every campaign's pending
+// amendments. Three campaigns each hold a run whose two pending reasons name
+// 16 distinct unknown uuids (48 in all): the response's viewer lookups stay
+// within lineageTextMaxLoads. A per-campaign viewer spends 16 per campaign
+// on top of the top-level budget (RED on the total).
+func TestRunLineageRedaction_WatchStatusSharesOneViewer(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	for i := 0; i < 3; i++ {
+		r, impl := f.run("", true)
+		for j := 0; j < 2; j++ {
+			var parts []string
+			for k := 0; k < lineageTextMaxIDs; k++ {
+				parts = append(parts, uuid.NewString())
+			}
+			f.amendment(r.ID, impl.ID, fmt.Sprintf("a/f%d_%d.go", i, j), "names "+strings.Join(parts, " "))
+		}
+		rid := r.ID
+		f.campaign("", campaign.StateRunning, &campaign.Item{IssueRef: fmt.Sprintf("issue:%d", 80+i), State: campaign.ItemStateRunning, RunID: &rid})
+	}
+	var mu sync.Mutex
+	loads := 0
+	owner, name, _ := strings.Cut(wstRepo, "/")
+	req := httptest.NewRequest(http.MethodGet, "/v0/repos/"+wstRepo+"/watch-status", nil)
+	req.SetPathValue("owner", owner)
+	req.SetPathValue("name", name)
+	req = withIdentity(req, wstIdentity(""))
+	req = req.WithContext(withLineageViewerProbe(req.Context(), func(uuid.UUID) {
+		mu.Lock()
+		loads++
+		mu.Unlock()
+	}))
+	w := httptest.NewRecorder()
+	f.server().handleGetWatchStatus(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("watch status = %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"pending_amendments"`) || strings.Count(w.Body.String(), redactedRunToken) == 0 {
+		t.Fatalf("fixture did not render projected pending amendments:\n%s", w.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if loads > lineageTextMaxLoads {
+		t.Fatalf("one watch-status response spent %d viewer GetRun lookups across 3 campaigns; want at most %d (one shared budget)", loads, lineageTextMaxLoads)
+	}
+}
+
+// TestRunLineageRedaction_WatchPendingReasonVisibilityStoreError (D108 F2,
+// watch composer): a cookie caller whose repository-visibility store FAILS
+// for one foreign run's repository reads a pending reason naming that run
+// and a visible run with BOTH redacted, the row's own id kept. Collapsing
+// runRowVisibleErr's store error to hidden keeps the visible id (RED).
+func TestRunLineageRedaction_WatchPendingReasonVisibilityStoreError(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	f.cfg.RepoVisibility = fakeErrOnRepoVisibility{allowed: wstRepo, failing: "o/failing"}
+	c, impl := f.run("", true)
+	vis := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateSucceeded, wsNow.Add(-3*time.Hour))
+	fail := seedRun(f.runs.fakeRepo, "o/failing", "feature_change", run.StateSucceeded, wsNow.Add(-3*time.Hour))
+	f.amendment(c.ID, impl.ID, "a/b.go", "see "+vis.ID.String()+" and "+fail.ID.String()+" for "+c.ID.String())
+	cookie := Identity{Subject: "github:alice", UserID: "00000000-0000-0000-0000-0000000000a1",
+		SessionID: "00000000-0000-0000-0000-0000000000a2"}
+	raw, _ := f.body(cookie)
+	for _, id := range []uuid.UUID{vis.ID, fail.ID} {
+		if strings.Contains(raw, id.String()) {
+			t.Fatalf("watch pending reason names foreign run %s beside a visibility store error:\n%s", id, raw)
+		}
+	}
+	if !strings.Contains(raw, "see "+redactedRunToken+" and "+redactedRunToken+" for "+c.ID.String()) {
+		t.Fatalf("watch pending reason not projected (own id kept, both foreign redacted):\n%s", raw)
 	}
 }
