@@ -796,6 +796,14 @@ func (s *Server) handleListRunAudit(w http.ResponseWriter, r *http.Request) {
 	for _, e := range page {
 		items = append(items, toAuditEntryResponse(e))
 	}
+	// Run lineage ids (E116.48 / #6201): projected out of the response
+	// copies at READ time on the non-chain feed only, through one memoized
+	// viewer per request (run_lineage_audit_redact.go). chain=true stays
+	// byte-complete for hash-chain verification (read:audit, refused to
+	// run-bound subjects above).
+	if !chain {
+		projectAuditLineage(s.newRunLineageViewer(r.Context()), items)
+	}
 	s.writeJSON(w, r, http.StatusOK, map[string]any{
 		"items":       items,
 		"next_cursor": nextCursor,
@@ -918,6 +926,12 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, toAuditEntryResponse(e))
 	}
+	// Run lineage ids (E116.48 / #6201): projected out of the visible page's
+	// response copies at READ time for every caller, through one memoized
+	// viewer per request (run_lineage_audit_redact.go). This is the read the
+	// MCP recent_audit makes, so it inherits the projection with no client
+	// change. GET /v0/audit/export stays byte-complete.
+	projectAuditLineage(s.newRunLineageViewer(r.Context()), items)
 	s.writeJSON(w, r, http.StatusOK, map[string]any{
 		"items":       items,
 		"next_cursor": nextCursor,
