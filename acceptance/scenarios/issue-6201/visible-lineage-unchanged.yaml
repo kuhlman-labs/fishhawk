@@ -1,14 +1,14 @@
 id: scenario:issue-6201/visible-lineage-unchanged
 statement: GET /v0/runs/{run_id} and GET /v0/runs return 200 and render parent_run_id / decomposed_from exactly as stored, with no parent_run_id_redacted or decomposed_from_redacted key, for a run whose lineage targets the caller can read and for a run with no lineage.
 verify_hint: 'On the localhost preview create a run with POST /v0/runs (and, where the preview allows it, a recovery or decomposition child in the same account), then GET /v0/runs/{run_id} and GET /v0/runs?repo=...: the HTTP 200 bodies carry the stored ids and none of the *_redacted keys.'
-steps: 'Tried POST /v0/runs from the sandbox: 403, egress-denied as a run-minting verb. Instead, seeded all 9 catalog scenarios via POST http://localhost:8090/v0/dev/fixtures, which gave 16 runs. Called GET /v0/runs/{id}?include=campaign_link,dispatch_budget on each run, then GET /v0/runs?repo=kuhlman-labs/fishhawk&limit=50 and GET /v0/runs?limit=200. Checked parent_run_id, decomposed_from and every *_redacted key. As supplementary Posture B evidence, ran TestRunLineageRedaction_GetRunVisibleAncestor in the sanctioned checkout bb2b7c682.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures for each of the 9 catalog scenarios, collecting the 16 run_ids from the 201 bodies. GET /v0/runs/{id}?include=campaign_link,dispatch_budget for each. GET /v0/runs?repo=kuhlman-labs/fishhawk&limit=50 and GET /v0/runs?limit=200. Checked parent_run_id, decomposed_from and any ''_redacted'' key. The preview cannot construct a run with a visible lineage target: no fixture carries lineage, and POST /v0/runs is 403 egress-denied. So the visible-ancestor arm was checked supplementarily in the sanctioned checkout: server.test (built from backend/internal/server) with -test.run ''TestRunLineageRedaction_GetRunVisibleAncestor|TestRunLineageAuditRedaction_VisibleAncestorUnchanged'' -test.v.'
 assertions:
-    expected: 200, stored lineage rendered, no *_redacted key, for visible-lineage and no-lineage runs
-    observed_at_record: All reads returned 200. Every run's lineage fields render null, matching stored no-lineage, and no *_redacted key appears in any single-run or list body. The hermetic visible-ancestor test PASS.
-    repro_handle: curl -s 'localhost:8090/v0/runs/<id>?include=campaign_link,dispatch_budget'; curl -s 'localhost:8090/v0/runs?limit=200'
+    expected: 200; stored lineage rendered exactly; no parent_run_id_redacted / decomposed_from_redacted key for visible-lineage and no-lineage runs.
+    observed_at_record: 'Live: all reads 200. Every run renders parent_run_id/decomposed_from null as stored, with no *_redacted key in any single-run or list body (14 and 16 list rows). Posture B: TestRunLineageRedaction_GetRunVisibleAncestor PASS, and TestRunLineageAuditRedaction_VisibleAncestorUnchanged PASS (run_feed and global_feed).'
+    repro_handle: curl -s 'localhost:8090/v0/runs?limit=200' | grep -c _redacted
 origin:
     issue: 6201
     pr: 6318
     run_id: 01203bf6-d6e5-437a-9853-60448a5b5f3b
-    head_sha: bb2b7c682c86e51ddb111583628cdd3fdd5ed081
-    recorded_at: 2026-12-12T09:30:06Z
+    head_sha: 39cbf8b07e7bdfbfbba5dafbc7c7d0024e967c0e
+    recorded_at: 2026-12-12T11:55:38Z
