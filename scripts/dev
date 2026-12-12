@@ -6857,7 +6857,7 @@ typeset -g _WATCH_TOKEN="" _WATCH_BACKEND="" _WATCH_LOCK_FD=""
 typeset -g _WATCH_HTTP_CODE="" _WATCH_HTTP_ERR="" _WATCH_HTTP_BODY=""
 typeset -g _WATCH_SEAT_ID="" _WATCH_SEAT_GEN="" _WATCH_SEAT_GRANT="" _WATCH_SEAT_ATTACHED_AT=""
 typeset -g _WATCH_ROLE_BYTES="" _WATCH_ROLE_SHA=""
-typeset -g _WATCH_LADDER_IDENTITY_LOST=0
+typeset -g _WATCH_LADDER_IDENTITY_LOST=0 _WATCH_LADDER_UNCONFIRMED=0
 typeset -gA _WATCH_STATE
 
 _watch_refuse() { print -u2 -r -- "error: watch: $*"; return 0 }
@@ -6905,6 +6905,17 @@ _watch_repo_ok() {
     return 1
   fi
   return 0
+}
+
+# _watch_token_path <path>: print the absolute token path, validated AFTER
+# ${path:a} as well as before, so a relative path whose working directory holds
+# a space or a newline is refused before it reaches state, JSON or a shell.
+_watch_token_path() {
+  local p="$1"
+  _watch_value_ok "token file path" "$p" || return 1
+  p="${p:a}"
+  _watch_value_ok "token file path" "$p" || return 1
+  print -r -- "$p"
 }
 
 # _watch_backend_url_ok <url>: https, or http only to a loopback host
@@ -7241,21 +7252,29 @@ _watch_unlock() {
 }
 
 # _watch_lstart <pid>: the process start time; execve keeps it (and the pid).
+# TZ=UTC and LC_ALL=C pin the rendering, so start, status and stop compare the
+# same string whatever TZ each runs under.
 _watch_lstart() {
   local out=""
-  out="$(LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null)" || return 1
+  out="$(TZ=UTC LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null)" || return 1
   out="${${out##[[:space:]]#}%%[[:space:]]#}"
   [[ -n "$out" ]] || return 1
   print -r -- "$out"
 }
 
-# _watch_identity_ok <pid> <lstart>: the pid is live AND still the recorded
-# process (same start time), not a reuse.
+# _watch_identity_ok <pid> <lstart>: 0 when the pid is live AND still the
+# recorded process (same start time); 1 when it is gone or confirmed replaced (a
+# different start time); 2 when it is live but its start time cannot be read
+# (ps failed or printed nothing). 2 is unconfirmed, never stale: like
+# _host_dispatch_running, a live pid is never cleared on a failed ps.
 _watch_identity_ok() {
   local cur=""
   [[ -n "$2" ]] || return 1
   _pid_alive "$1" || return 1
-  cur="$(_watch_lstart "$1")" || return 1
+  if ! cur="$(_watch_lstart "$1")"; then
+    _pid_alive "$1" && return 2
+    return 1
+  fi
   [[ "$cur" == "$2" ]]
 }
 
@@ -7299,30 +7318,38 @@ _watch_state_remove_if() {
 # _watch_kill_ladder <pid> <lstart>: a watch-local TERM -> KILL ladder that
 # re-checks the lstart identity before EVERY signal (the shared
 # _term_kill_ladder is untouched). An identity change after TERM sends no KILL
-# and sets _WATCH_LADDER_IDENTITY_LOST=1. Sets _LADDER_KILLED/_LADDER_REFUSED/
-# _LADDER_ERR like _term_kill_ladder. Always returns 0.
+# and sets _WATCH_LADDER_IDENTITY_LOST=1; a live pid whose start time cannot be
+# read gets no (further) signal and sets _WATCH_LADDER_UNCONFIRMED=1. Sets
+# _LADDER_KILLED/_LADDER_REFUSED/_LADDER_ERR like _term_kill_ladder. Always
+# returns 0.
 _watch_kill_ladder() {
-  local pid="$1" lstart="$2" out="" i=0
-  _LADDER_KILLED=0 _LADDER_REFUSED=0 _LADDER_ERR="" _WATCH_LADDER_IDENTITY_LOST=0
-  if ! _watch_identity_ok "$pid" "$lstart"; then
-    _WATCH_LADDER_IDENTITY_LOST=1
-    return 0
-  fi
+  local pid="$1" lstart="$2" out="" i=0 id=0
+  _LADDER_KILLED=0 _LADDER_REFUSED=0 _LADDER_ERR="" _WATCH_LADDER_IDENTITY_LOST=0 _WATCH_LADDER_UNCONFIRMED=0
+  _watch_identity_ok "$pid" "$lstart" || id=$?
+  case "$id" in
+    1) _WATCH_LADDER_IDENTITY_LOST=1; return 0 ;;
+    2) _WATCH_LADDER_UNCONFIRMED=1; return 0 ;;
+  esac
   if ! out="$(export LC_ALL=C; kill -TERM "$pid" 2>&1)"; then
     if _pid_alive "$pid"; then
       _LADDER_REFUSED=1 _LADDER_ERR="$out"
     fi
     return 0
   fi
-  while _watch_identity_ok "$pid" "$lstart" && (( i < _WATCH_TERM_POLLS )); do
+  while (( i < _WATCH_TERM_POLLS )); do
+    id=0
+    _watch_identity_ok "$pid" "$lstart" || id=$?
+    (( id == 0 )) || break
     sleep 0.2
     (( ++i ))
   done
   _pid_alive "$pid" || return 0
-  if ! _watch_identity_ok "$pid" "$lstart"; then
-    _WATCH_LADDER_IDENTITY_LOST=1
-    return 0
-  fi
+  id=0
+  _watch_identity_ok "$pid" "$lstart" || id=$?
+  case "$id" in
+    1) _WATCH_LADDER_IDENTITY_LOST=1; return 0 ;;
+    2) _WATCH_LADDER_UNCONFIRMED=1; return 0 ;;
+  esac
   _LADDER_KILLED=1
   if ! out="$(export LC_ALL=C; kill -KILL "$pid" 2>&1)"; then
     if _pid_alive "$pid"; then
@@ -7333,19 +7360,29 @@ _watch_kill_ladder() {
 }
 
 # _watch_session_running <repo> <dir>: 0 when the recorded session is live (pid
-# alive AND lstart matching); a stale record is removed (never signalled). The
-# caller holds the lock. Returns 2 on a recorded-repository refusal.
+# alive AND lstart matching); a stale record is removed (never signalled) and
+# returns 3. Returns 4, keeping the record, when the pid is live but its start
+# time cannot be read (unconfirmed, never stale). The caller holds the lock.
+# Returns 1 with no state, 2 on a recorded-repository refusal.
 _watch_session_running() {
-  local rc=0
+  local rc=0 id=0
   _watch_state_read "$1" "$2" || rc=$?
   if (( rc == 2 || rc == 1 )); then
     return "$rc"
   fi
-  if _watch_identity_ok "${_WATCH_STATE[pid]:-}" "${_WATCH_STATE[lstart]:-}"; then
-    return 0
-  fi
+  _watch_identity_ok "${_WATCH_STATE[pid]:-}" "${_WATCH_STATE[lstart]:-}" || id=$?
+  case "$id" in
+    0) return 0 ;;
+    2) return 4 ;;
+  esac
   _watch_state_remove_if "$2" "${_WATCH_STATE[pid]:-}" "${_WATCH_STATE[lstart]:-}"
   return 3
+}
+
+# _watch_unconfirmed_note <repo> <dir>: the refusal for a live recorded pid whose
+# start time cannot be read.
+_watch_unconfirmed_note() {
+  _watch_refuse "the recorded watch session pid ${_WATCH_STATE[pid]:-?} for $1 is alive but its start time cannot be read (ps -o lstart= failed), so it cannot be confirmed or ruled out; ${2}/session.state is kept and no (further) signal is sent. Retry where ps works, or check the pid yourself."
 }
 
 # _watch_helper_command <dev> <repo> <token_file> <url> <generation> <seat_id>:
@@ -7386,14 +7423,15 @@ _watch_start() {
   _watch_require_zsh || exit 1
   _watch_repo_ok "$repo" || exit 1
   [[ -n "$tokf" ]] || { _watch_refuse "--token-file is required"; exit 1 }
-  _watch_value_ok "token file path" "$tokf" || exit 1
-  tokf="${tokf:a}"
+  tokf="$(_watch_token_path "$tokf")" || exit 1
   _watch_token_read "$tokf" || exit 1
   url="${url:-${FISHHAWK_BACKEND_URL:-http://localhost:$(_healthz_port)}}"
   url="${url%/}"
   _watch_backend_url_ok "$url" || exit 1
   _WATCH_BACKEND="$url"
-  if [[ -n "$model" && ! "$model" =~ '^[A-Za-z0-9._:\[\]-]+$' ]]; then
+  # ERE bracket: a leading ] and [ are literal (a backslash is not an escape
+  # there), so claude-opus-4-8 and claude-opus-4-8[1m] pass unchanged.
+  if [[ -n "$model" && ! "$model" =~ '^[][A-Za-z0-9._:-]+$' ]]; then
     _watch_refuse "--model ${(q)model} has a character outside [A-Za-z0-9._:[]-]"
     exit 1
   fi
@@ -7408,6 +7446,10 @@ _watch_start() {
   rc=0
   _watch_session_running "$repo" "$dir" || rc=$?
   if (( rc == 2 )); then
+    exit 1
+  fi
+  if (( rc == 4 )); then
+    _watch_unconfirmed_note "$repo" "$dir"
     exit 1
   fi
   if (( rc == 0 )); then
@@ -7442,7 +7484,12 @@ ${_WATCH_ROLE_BYTES}"
     agent_args+=( --model "$model" )
   fi
   lstart="$(_watch_lstart $$)" || { _watch_refuse "cannot read this process's start time (ps -o lstart=)"; exit 1 }
-  st_tmp="${dir}/session.state.tmp"
+  # A fresh mktemp name (O_EXCL, 0600) in the state dir: never a predictable
+  # path a planted symlink could redirect.
+  st_tmp="$(mktemp "${dir}/.session.state.XXXXXX" 2>/dev/null)" || {
+    _watch_refuse "cannot create a temporary file in ${dir}"
+    exit 1
+  }
   {
     print -r -- "repository=${repo}"
     print -r -- "pid=$$"
@@ -7454,7 +7501,8 @@ ${_WATCH_ROLE_BYTES}"
     print -r -- "generation=${_WATCH_SEAT_GEN}"
     print -r -- "role_sha256=${_WATCH_ROLE_SHA}"
     print -r -- "session_dir=${sess}"
-  } > "$st_tmp" && mv -f -- "$st_tmp" "${dir}/session.state" || {
+  } >| "$st_tmp" && mv -f -- "$st_tmp" "${dir}/session.state" || {
+    rm -f -- "$st_tmp"
     _watch_refuse "cannot write ${dir}/session.state"
     exit 1
   }
@@ -7532,6 +7580,7 @@ _watch_status() {
       print -r -- "session: running pid ${_WATCH_STATE[pid]} started_at ${_WATCH_STATE[started_at]:-?} seat_id ${_WATCH_STATE[seat_id]:-?} generation ${_WATCH_STATE[generation]:-?} role_sha256 ${_WATCH_STATE[role_sha256]:-?} session_dir ${_WATCH_STATE[session_dir]:-?}" ;;
     1) print -r -- "session: none for ${repo}" ;;
     2) _watch_unlock; exit 1 ;;
+    4) _watch_unconfirmed_note "$repo" "$dir"; _watch_unlock; exit 1 ;;
     *) print -r -- "session: none for ${repo} (the recorded pid ${_WATCH_STATE[pid]:-?} is no longer the session; stale state cleared, nothing signalled)" ;;
   esac
   _watch_unlock
@@ -7543,8 +7592,7 @@ _watch_status() {
     print -r -- "seat: unread (pass --token-file)"
     return 0
   fi
-  _watch_value_ok "token file path" "$tokf" || exit 1
-  tokf="${tokf:a}"
+  tokf="$(_watch_token_path "$tokf")" || exit 1
   _watch_token_read "$tokf" || exit 1
   url="${url:-${FISHHAWK_BACKEND_URL:-http://localhost:$(_healthz_port)}}"
   url="${url%/}"
@@ -7584,6 +7632,11 @@ _watch_stop() {
   _watch_kill_ladder "$pid" "$lstart"
   if (( _LADDER_REFUSED )); then
     _stop_refused "watch session" "$pid" "${dir}/session.state" "$_LADDER_ERR"
+    _watch_unlock
+    exit 1
+  fi
+  if (( _WATCH_LADDER_UNCONFIRMED )); then
+    _watch_unconfirmed_note "$repo" "$dir"
     _watch_unlock
     exit 1
   fi

@@ -4961,28 +4961,33 @@ creates no new authority: it neither attaches nor retires a seat.
 ### `start`, in order
 
 1. Parse the flags. Check the repository shape (`owner/name`, each segment
-   `[A-Za-z0-9._-]`) and the token-file path's charset.
+   `[A-Za-z0-9._-]`) and the token-file path's charset, both as given and
+   after it is made absolute (`${path:a}`), so a relative path under a working
+   directory with a space or a newline is refused before any state.
 2. Read the token file (see the token-handling contract below).
 3. Resolve the backend URL (`--backend-url`, then `FISHHAWK_BACKEND_URL`, then
    `http://localhost:<healthz port>`) and check it before any curl: `https://`,
    or `http://` only to `localhost`, `127.0.0.0/8` or `[::1]`, with no userinfo
    and a non-empty host.
-4. Check `--model` against `[A-Za-z0-9._:[]-]`.
+4. Check `--model` against `[A-Za-z0-9._:[]-]`. A model name such as
+   `claude-opus-4-8` or `claude-opus-4-8[1m]` reaches the agent unchanged.
 5. Load the playbook once: its bytes must hash to its HEAD blob
    (`git hash-object --stdin` against `git rev-parse HEAD:<path>`) and equal the
    `docs/spec` sync source byte for byte. `start` prints
    `watch: role playbook sha256 <hex> (HEAD <short sha>)`.
 6. Check that the agent binary exists.
 7. Take the per-repository lock (`zsystem flock -t 0`; a contended lock is
-   refused at once). Refuse when a session already runs. A stale record is
-   removed, never signalled.
+   refused at once). Refuse when a session already runs, or when the recorded
+   pid is alive but its start time cannot be read. A stale record is removed,
+   never signalled.
 8. Read the seat (`GET /v0/watch-seats?repository=`) under the token, then
    probe the identity (`GET /v0/runs` must answer 403 `watch_route_forbidden`).
 9. Preflight `/mcp`: a `POST <backend>/mcp` `initialize` under the seat bearer
    with `Mcp-Protocol-Version: 2026-07-28` and `Mcp-Method: initialize`. Any
    non-2xx is refused.
 10. Build the MCP config and the prompts. Write `session.state` atomically
-    (temporary file, then `mv`), recording `$$` and its `lstart`. Unset every
+    (a fresh `mktemp` file in the state directory, never a predictable
+    temporary path, then `mv`), recording `$$` and its `lstart`. Unset every
     `FISHHAWK_*TOKEN*` variable and the token global, `cd` to the session
     directory, and `exec` the agent. `execve` keeps the pid and the start time.
     The lock fd is close-on-exec, so the lock releases at the exec, after the
@@ -5042,15 +5047,16 @@ Every refusal is `error: watch: <reason and remedy>` on stderr with exit 1.
 |---|---|---|---|
 | zsh floor | zsh below 5.8, or a missing module or builtin | install a current zsh | W24 |
 | repository | not `owner/name` | pass the seat's repository | W3 |
-| value charset | empty, a newline, or a byte outside the charset | a path or URL without spaces, quotes or shell metacharacters | W22a-c |
+| value charset | empty, a newline, or a byte outside the charset (the token path also after `${path:a}`) | a path or URL without spaces, quotes or shell metacharacters | W22a-c, W22e-f |
 | token file | symlink, missing or unreadable; not a regular file; any group, other or execute bit; another owner; over 4096 bytes | `chmod 600 <path>`, or recreate it as yourself | W1, W12d, W25e |
 | token shape | empty, no `fhk_`, not one line of the charset | write only the seat token | W2 |
 | backend URL | not https, plain http off loopback, userinfo, empty host | `https://`, or `http://` to loopback | W20a |
-| `--model` | a byte outside its charset | | W25h |
+| `--model` | a byte outside its charset (real model names pass, W25j) | | W25h |
 | playbook | missing; differs from HEAD; differs from the sync source | `git checkout -- <path>`, or commit it; `scripts/sync-schemas` | W14a-c |
 | agent | `FISHHAWK_WATCH_AGENT_BIN` not on PATH | install Claude Code, or set the variable | W25d |
 | lock | another `start`, `status` or `stop` holds it | retry when it finishes | W13a, W23a |
 | session | one already runs | `scripts/dev watch stop --repo <r>` | W13c |
+| session | the recorded pid is alive but its start time cannot be read (`status` and `stop` too; the record is kept, nothing signalled) | retry where `ps` works, or check the pid | W13d, W15f, W16e |
 | state | the record names another repository | remove `<state dir>` | W19b |
 | seat read | unreachable | `scripts/dev up`, or `--backend-url` | W8, W25i |
 | seat read | 200 `attached:false` | a human attaches a seat (`POST /v0/watch-seats`) | W4 |
@@ -5087,21 +5093,28 @@ repositories never share a directory (`a__b/c` and `a/b__c` differ).
   Every read refuses a record whose `repository` differs from `--repo`.
 
 A session is running only when its pid is alive and its `ps -o lstart=` start
-time equals the recorded `lstart`. Under the lock, a stale record is removed
-only when it still records exactly the stale pid and `lstart`. A record that a
+time equals the recorded `lstart`. `_watch_lstart` runs `ps` under `TZ=UTC`
+and `LC_ALL=C`, so invocations under different time zones compare the same
+string. A record is stale only when its pid is gone or its start time differs.
+A live pid whose start time cannot be read (`ps` fails or prints nothing) is
+unconfirmed: the record is kept and nothing is signalled, like
+`_host_dispatch_running`. Under the lock, a stale record is removed only when
+it still records exactly the stale pid and `lstart`. A record that a
 newer `start` wrote is kept, with a note on stderr.
 
 ### `status` and `stop`
 
 `status` prints `session: running ...`, `session: none ...`, or the stale
-clear (`stale state cleared, nothing signalled`). It then reads the seat with
+clear (`stale state cleared, nothing signalled`). An unconfirmed record is a
+refusal with exit 1, and the record is kept. It then reads the seat with
 `--token-file`, or with the running session's recorded `token_file` and
 `backend_url`, and prints its repository, `seat_id`, grant, generation and
 `attached_at`. With neither, it prints `seat: unread (pass --token-file)`.
 
 `stop` uses the watch-local `_watch_kill_ladder`, which re-checks the lstart
 identity before TERM and again before KILL, and sends no KILL when the identity
-changed after TERM. The shared `_term_kill_ladder` is untouched. An EPERM kill
+changed after TERM. When the start time cannot be read, before TERM or after
+it, `stop` sends no (further) signal, keeps the record and exits 1. The shared `_term_kill_ladder` is untouched. An EPERM kill
 fails through `_stop_refused`. `stop` makes no HTTP request. It exits 0 with no
 session, and always prints that the seat stays attached and that a human
 retires it with `POST /v0/watch-seats/retire`.
@@ -5143,14 +5156,18 @@ and answers per route and per bearer from fixture files. A fake agent dumps its
 argv, environment and `$$`, then runs the `headersHelper` the way Claude Code
 does (`CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL` in its
 environment, `sh -c "$helper"`, stdout captured). A fake `ps` answers a stable
-per-pid start time.
+per-pid start time rendered in the caller's `TZ`, and fails or answers nothing
+on demand (`W_PS_FAIL`, optionally for one pid).
 
 - W1, W2: the token file (modes, a directory, a symlink, the owner, 0400
   accepted) and its shape, each refused before any curl, with no content
   echoed.
-- W3, W19, W22: repository shape, the injective state key, the recorded
-  repository check, and the value charset (a space, a quote and `$(` in the
-  token path and URL are refused; the helper command's quoting is inert).
+- W3, W19, W22: repository shape, the injective state key (derived through
+  the launcher's own `_watch_state_dir`, so the legacy `__` key fails W19a),
+  the recorded repository check, and the value charset (a space, a quote and
+  `$(` in the token path and URL are refused; the helper command's quoting is
+  inert; a relative token path under a directory with a space or a newline is
+  refused at `start` and `status`).
 - W4 to W8, W25a-b: one refusal and remedy per seat outcome.
 - W9, W11, W18, W20c, W21d: the end-to-end happy path. The agent argv, the
   exact MCP config with no stdio `command`, the `--allowedTools` set equal to
@@ -5165,13 +5182,16 @@ per-pid start time.
   refusal leaves stdout empty.
 - W13, W15, W16, W23: the lock, `status` and `stop`. The `stop` rows include
   the lstart mismatch, the identity change after TERM (no KILL), and a newer
-  record that stale cleanup keeps.
+  record that stale cleanup keeps. W13d, W15f, W16e and W16f keep the record
+  and signal nothing when `ps` fails on a live pid. W15e reads a session
+  started under one `TZ` from another. W23c plants a symlink at the old
+  `session.state.tmp` path and checks its target is unchanged.
 - W14, W17: playbook provenance (an uncommitted change with the pair still
   identical, a drifted sync source, a missing file) and the role path ratchet
   against `defaultWatchRolePath`.
 - W20a-b, W21a-c, W24, W25d-e, W25g-h: the backend URL, the `/mcp` preflight
   refusals, the zsh floor, the agent preflight, an oversized token file, and
-  argument parsing.
+  argument parsing. W25j passes real model names and checks the exact argv.
 
 ## Docs-site voice gate (E12.1 / [#2261](https://github.com/kuhlman-labs/fishhawk/issues/2261))
 

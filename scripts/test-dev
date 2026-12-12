@@ -12542,13 +12542,20 @@ exit 0
 STUB
 # Fake ps: `ps -o lstart= -p <pid>` answers a stable per-pid start time for a
 # live pid (or $W_PS_DIR/<pid> when a row plants one), so the lstart guard is
-# exercised even where a confined shell may not exec the setuid ps (#4858).
+# exercised even where a confined shell may not exec the setuid ps (#4858). Like
+# the real ps it renders in the caller's TZ (the tz= suffix). W_PS_FAIL=fail
+# makes it fail on a live pid, W_PS_FAIL=empty answer nothing; W_PS_FAIL_PID
+# narrows either to that one pid.
 cat > "$w_bin/ps" <<'STUB'
 #!/bin/sh
 pid=""
 while [ $# -gt 0 ]; do case "$1" in -p) pid="$2"; shift 2 ;; *) shift ;; esac; done
 kill -0 "$pid" 2>/dev/null || exit 1
-if [ -f "$W_PS_DIR/$pid" ]; then cat "$W_PS_DIR/$pid"; else echo "Fri Dec 11 00:00:00 2026 #$pid"; fi
+if [ -n "${W_PS_FAIL:-}" ] && { [ -z "${W_PS_FAIL_PID:-}" ] || [ "$W_PS_FAIL_PID" = "$pid" ]; }; then
+  [ "$W_PS_FAIL" = empty ] && exit 0
+  exit 1
+fi
+if [ -f "$W_PS_DIR/$pid" ]; then cat "$W_PS_DIR/$pid"; else echo "Fri Dec 11 00:00:00 2026 #$pid tz=${TZ-local}"; fi
 STUB
 cat > "$w_bin/argdump" <<'STUB'
 #!/bin/sh
@@ -12860,7 +12867,7 @@ else
   fail "W23a: status rc=${w_rc1} stop rc=${w_rc2} err=$(cat "$w_err")"
 fi
 zsystem flock -u "$w_lfd"
-( export W_AGENT_HOLD=1; _w_dev "${w_args[@]}" ) &
+( export W_AGENT_HOLD=1 TZ=America/New_York; _w_dev "${w_args[@]}" ) &
 w_bg=$!
 if _w_await_ready; then
   w_fpid="$(cat "$w_alog/pid")"
@@ -12874,6 +12881,44 @@ if _w_await_ready; then
     pass "W13c a second start while the session lives is refused; one agent invocation"
   else
     fail "W13c: rc=${w_rc} err=$(cat "${w_tmp}/err2")"
+  fi
+  w_st0="$(cat "$w_sd/session.state")"
+  # W13d / W15f / W16e (P2): a live pid whose start time cannot be read (ps
+  # fails, or answers nothing) is unconfirmed, never stale: the record is kept,
+  # nothing is signalled, and start refuses a duplicate.
+  # Only the recorded pid's ps fails, so start's own lstart read still works:
+  # the duplicate is refused by the unconfirmed check, not by a later failure.
+  ( export W_PS_FAIL=fail W_PS_FAIL_PID="$w_fpid"; _w_dev "${w_args[@]}" ); w_rc=$?
+  if (( w_rc != 0 )) && _w_err_has "is alive but its start time cannot be read" \
+     && [[ "$(cat "$w_sd/session.state" 2>/dev/null)" == "$w_st0" ]] \
+     && [[ "$(wc -l < "$w_alog/invocations" | tr -d ' ')" == 1 ]]; then
+    pass "W13d a failing ps on the live recorded pid: start refuses a duplicate; record kept; one agent invocation"
+  else
+    fail "W13d: rc=${w_rc} invocations=$(wc -l < "$w_alog/invocations") err=$(cat "$w_err")"
+  fi
+  for w_pf in fail empty; do
+    ( export W_PS_FAIL="$w_pf"; _w_dev status --repo o/r ); w_rc=$?
+    if (( w_rc != 0 )) && _w_err_has "is alive but its start time cannot be read" && ! _w_out_has "stale state cleared" \
+       && [[ "$(cat "$w_sd/session.state" 2>/dev/null)" == "$w_st0" ]] && kill -0 "$w_fpid" 2>/dev/null; then
+      pass "W15f status with ps=${w_pf} on the live pid keeps the record and exits non-zero"
+    else
+      fail "W15f ps=${w_pf}: rc=${w_rc} out=$(cat "$w_out") err=$(cat "$w_err") state=$(cat "$w_sd/session.state" 2>&1)"
+    fi
+  done
+  ( export W_PS_FAIL=fail; _w_dev stop --repo o/r ); w_rc=$?
+  sleep 0.3
+  if (( w_rc != 0 )) && ! _w_out_has "stopped" && ! _w_out_has "state cleared" && _w_err_has "is alive but its start time cannot be read" \
+     && [[ "$(cat "$w_sd/session.state" 2>/dev/null)" == "$w_st0" ]] && kill -0 "$w_fpid" 2>/dev/null; then
+    pass "W16e stop with a failing ps on the live pid sends no signal, keeps the record, exits non-zero, says no 'stopped'"
+  else
+    fail "W16e: rc=${w_rc} alive=$(kill -0 "$w_fpid" 2>/dev/null && print yes || print no) out=$(cat "$w_out") err=$(cat "$w_err")"
+  fi
+  # W15e (P2): lstart is rendered in UTC whatever TZ each invocation runs under.
+  ( export TZ=Asia/Tokyo; _w_dev status --repo o/r ); w_rc=$?
+  if (( w_rc == 0 )) && _w_out_has "session: running pid ${w_fpid}" && grep -qx "lstart=Fri Dec 11 00:00:00 2026 #${w_fpid} tz=UTC" "$w_sd/session.state"; then
+    pass "W15e a session started under TZ=America/New_York reads as running from TZ=Asia/Tokyo (lstart pinned to UTC)"
+  else
+    fail "W15e: rc=${w_rc} out=$(cat "$w_out") state=$(cat "$w_sd/session.state" 2>&1)"
   fi
   w_n0="$(_w_ncurl)"
   _w_dev status --repo o/r; w_rc=$?
@@ -12958,6 +13003,22 @@ else
 fi
 kill -KILL "$w_tp" 2>/dev/null; wait "$w_tp" 2>/dev/null
 
+# W16f (P2): ps fails after TERM on a still-live pid -> unconfirmed, no KILL.
+zsh -c 'trap "" TERM; exec sleep 30' &
+w_tp=$!
+sleep 0.2
+w_tl="Fri Dec 11 00:00:00 2026 #${w_tp} tz=UTC"
+rm -f "$w_cnt"
+_w_lib '_watch_lstart() { local n=$(( $(cat "'"$w_cnt"'" 2>/dev/null || print 0) + 1 )); print -r -- "$n" > "'"$w_cnt"'"; if (( n == 1 )); then print -r -- "'"$w_tl"'"; else return 1; fi }
+_watch_kill_ladder '"$w_tp"' "'"$w_tl"'"; print -r -- "killed=${_LADDER_KILLED} lost=${_WATCH_LADDER_IDENTITY_LOST} unconfirmed=${_WATCH_LADDER_UNCONFIRMED}"'
+sleep 0.2
+if _w_out_has "killed=0 lost=0 unconfirmed=1" && kill -0 "$w_tp" 2>/dev/null && [[ "$(cat "$w_cnt")" -ge 2 ]]; then
+  pass "W16f a start time unreadable after TERM sends no KILL and reports the pid unconfirmed"
+else
+  fail "W16f: out=$(cat "$w_out") alive=$(kill -0 "$w_tp" 2>/dev/null && print yes || print no)"
+fi
+kill -KILL "$w_tp" 2>/dev/null; wait "$w_tp" 2>/dev/null
+
 # W23b (C4): stale cleanup preserves a record a newer start wrote.
 _w_reset; _w_plant "$w_sd" o/r 424242 "Fri Dec 11 10:00:00 2026"
 _w_lib '_watch_state_remove_if "'"$w_sd"'" 111 "Thu Jan  1 00:00:00 1970"'
@@ -12966,6 +13027,22 @@ if grep -qx "pid=424242" "$w_sd/session.state" 2>/dev/null; then
 else
   fail "W23b newer record removed by stale cleanup"
 fi
+
+# W23c (P3): session.state is written through a fresh mktemp, never a
+# predictable tmp path: a symlink planted at the old session.state.tmp leaves
+# its target byte-identical.
+_w_reset; mkdir -p "$w_sd"
+print -rn -- "VICTIM-BYTES-unchanged" > "${w_tmp}/victim"
+ln -s "${w_tmp}/victim" "$w_sd/session.state.tmp"
+_w_dev "${w_args[@]}"; w_rc=$?
+w23c_left=( "$w_sd"/.session.state.*(N) )
+if (( w_rc == 0 )) && [[ "$(cat "${w_tmp}/victim")" == "VICTIM-BYTES-unchanged" ]] && [[ -f "$w_sd/session.state" && ! -L "$w_sd/session.state" ]] \
+   && grep -qx "repository=o/r" "$w_sd/session.state" && (( ${#w23c_left} == 0 )); then
+  pass "W23c a symlink planted at session.state.tmp leaves its target byte-identical; state written via mktemp, no temp left"
+else
+  fail "W23c: rc=${w_rc} victim=$(cat "${w_tmp}/victim") state=$(ls -l "$w_sd" 2>&1) err=$(cat "$w_err")"
+fi
+rm -f "${w_tmp}/victim"
 
 # --- W14 role provenance ------------------------------------------------------
 _w_reset
@@ -13028,15 +13105,19 @@ fi
 # --- W19 injective state key ----------------------------------------------------
 sleep 30 &
 w_sp=$!
-w_spl="Fri Dec 11 00:00:00 2026 #${w_sp}"
-w19_d1="${w_fxr}/.fishhawk/cache/watch/$(print -rn -- a__b/c | shasum -a 256 | cut -d' ' -f1)"
-w19_d2="${w_fxr}/.fishhawk/cache/watch/$(print -rn -- a/b | shasum -a 256 | cut -d' ' -f1)"
+w_spl="Fri Dec 11 00:00:00 2026 #${w_sp} tz=UTC"
+# The state dirs come from the launcher's own key function (never a hash this
+# test computes), so a regression to the legacy "/" -> "__" key collides here.
+_w_key() { ( _w_env; DEV_LIB_ONLY=1 source "${w_fx}/scripts/dev"; _watch_state_dir "$1" ) 2>/dev/null }
+w19_d1="$(_w_key a__b/c)" w19_d1b="$(_w_key a/b__c)" w19_d2="$(_w_key a/b)"
 _w_reset; _w_plant "$w19_d1" a__b/c "$w_sp" "$w_spl"
+w19_st="$(cat "$w19_d1/session.state")"
 _w_dev status --repo a/b__c; w_rc=$?
-if (( w_rc == 0 )) && _w_out_has "session: none for a/b__c" && [[ -f "$w19_d1/session.state" ]]; then
-  pass "W19a a__b/c's live session is not a/b__c's (distinct sha256 state dirs)"
+if [[ -n "$w19_d1" && -n "$w19_d1b" && "$w19_d1" != "$w19_d1b" && "$w19_d1" == "${w_fxr}/.fishhawk/cache/watch/"* ]] \
+   && (( w_rc == 0 )) && _w_out_has "session: none for a/b__c" && [[ "$(cat "$w19_d1/session.state" 2>/dev/null)" == "$w19_st" ]]; then
+  pass "W19a a__b/c's live session is not a/b__c's (the launcher's state keys differ; the record is untouched)"
 else
-  fail "W19a: rc=${w_rc} out=$(cat "$w_out") err=$(cat "$w_err")"
+  fail "W19a: d1=${w19_d1} d1b=${w19_d1b} rc=${w_rc} out=$(cat "$w_out") err=$(cat "$w_err")"
 fi
 _w_plant "$w19_d2" x/y "$w_sp" "$w_spl"
 _w_dev status --repo a/b; w_rc1=$?
@@ -13116,6 +13197,27 @@ if [[ "$w22_got" == "$w22_want" && ! -e "${w_tmp}/PWNED" ]]; then
 else
   fail "W22d helper quoting (got: ${w22_got})"
 fi
+# W22e / W22f (P4): a RELATIVE token path is re-checked after ${path:a}, so a
+# working directory with a space or a newline is refused at start, before state.
+w22e_dir="${w_tmp}/sp ace"
+w22f_dir="${w_tmp}/nl"$'\n'"dir"
+for w_d w_lbl w_msg in "$w22e_dir" "a space" "has a character outside [A-Za-z0-9._/:@-]" "$w22f_dir" "a newline" "contains a newline"; do
+  mkdir -p "$w_d"; rm -f "$w_d/seat.token"; print -r -- "$w_s1" > "$w_d/seat.token"; chmod 600 "$w_d/seat.token"
+  _w_reset
+  ( cd "$w_d" && _w_env && "${w_fx}/scripts/dev" watch start --repo o/r --token-file seat.token --backend-url "$w_url" ) > "$w_out" 2> "$w_err"; w_rc=$?
+  if (( w_rc != 0 )) && [[ "$(_w_ncurl)" == 0 ]] && _w_no_agent && _w_no_state && _w_err_has "$w_msg"; then
+    pass "W22e start with a relative token path under a directory with ${w_lbl} is refused before any curl or state"
+  else
+    fail "W22e ${w_lbl}: rc=${w_rc} curl=$(_w_ncurl) state=$(cat "$w_sd/session.state" 2>&1) err=$(cat "$w_err")"
+  fi
+done
+_w_reset
+( cd "$w22e_dir" && _w_env && "${w_fx}/scripts/dev" watch status --repo o/r --token-file seat.token --backend-url "$w_url" ) > "$w_out" 2> "$w_err"; w_rc=$?
+if (( w_rc != 0 )) && [[ "$(_w_ncurl)" == 0 ]] && _w_err_has "has a character outside"; then
+  pass "W22f status --token-file re-checks the absolutized path too (space in the working directory refused)"
+else
+  fail "W22f: rc=${w_rc} curl=$(_w_ncurl) err=$(cat "$w_err")"
+fi
 
 # --- W24 zsh floor (C10) -----------------------------------------------------------
 _w_lib '_WATCH_MIN_ZSH=99; _watch_require_zsh; print -r -- "rc=$?"'
@@ -13126,6 +13228,21 @@ else
 fi
 
 # --- W25 remaining refusal branches ---------------------------------------------
+# W25j (P1): real model names reach the agent unchanged: the argv equals the
+# no --model argv plus exactly `--model <name>`.
+_w_argv() {
+  local i n="$(cat "$w_alog/argc" 2>/dev/null || print 0)"
+  for (( i = 1; i <= n; i++ )); do cat "$w_alog/arg.$i"; print -rn -- $'\x1f'; done
+}
+_w_reset; _w_dev "${w_args[@]}"; w25j_base="$(_w_argv)"
+for w_m in claude-opus-4-8 claude-sonnet-4-6 'claude-opus-4-8[1m]'; do
+  _w_reset; _w_dev "${w_args[@]}" --model "$w_m"; w_rc=$?
+  if (( w_rc == 0 )) && [[ -n "$w25j_base" && "$(_w_argv)" == "${w25j_base}--model"$'\x1f'"${w_m}"$'\x1f' ]]; then
+    pass "W25j --model ${w_m} is accepted and reaches the agent as exactly --model ${w_m}"
+  else
+    fail "W25j --model ${w_m}: rc=${w_rc} tail=$(_w_arg_after --model) err=$(cat "$w_err")"
+  fi
+done
 _w_reset; _w_seat_body seat-1 7 x/y > "$w_fix/seat.body"
 _w_dev "${w_args[@]}"; w_rc=$?
 if (( w_rc != 0 )) && _w_no_agent && _w_err_has "the seat answers for repository 'x/y', not o/r"; then
