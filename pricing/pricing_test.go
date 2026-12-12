@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func approx(t *testing.T, got, want float64) {
@@ -106,6 +107,20 @@ func TestCost_KnownTiers(t *testing.T) {
 			input:  1_000_000,
 			output: 1_000_000,
 			want:   0.1 + 0.5,
+		},
+		{
+			name:   "gpt-6.3-astra exact family id",
+			model:  "gpt-6.3-astra",
+			input:  1_000_000,
+			output: 1_000_000,
+			want:   8 + 40, // $8 input + $40 output per 1M
+		},
+		{
+			name:   "gpt-6.3-astra dated point release inherits family rate",
+			model:  "gpt-6.3-astra-20261211",
+			input:  2_000_000,
+			output: 1_000_000,
+			want:   2*8 + 1*40,
 		},
 		{
 			name:   "gpt-6-astra exact family id",
@@ -323,6 +338,7 @@ func TestCost_PricesLiveModelIDs(t *testing.T) {
 		"gpt-5.6-terra",
 		"gpt-6-astra",
 		"gpt-6.1-sol",
+		"gpt-6.3-astra",
 		"gpt-6.2-astra",
 		"gpt-6.2-sol",
 		"gpt-6.1-terra",
@@ -417,6 +433,8 @@ func TestCacheRates_Multipliers(t *testing.T) {
 		{family: "gpt-6-sol", wantReadMultiplier: 0.1, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 2.5 / 1_000_000},
 		{family: "gpt-6.1-sol", wantReadMultiplier: 0.05, wantReadPerToken: 0.1 / 1_000_000, wantWritePerToken: 2.5 / 1_000_000},
 		{family: "gpt-6-luna", wantReadMultiplier: 0.1, wantReadPerToken: 0.01 / 1_000_000, wantWritePerToken: 0.125 / 1_000_000},
+		// gpt-6.3-astra: read = $0.40/1M (0.05x its $8/1M input), write = $10/1M (1.25x).
+		{family: "gpt-6.3-astra", wantReadMultiplier: 0.05, wantReadPerToken: 0.4 / 1_000_000, wantWritePerToken: 10.0 / 1_000_000},
 		// gpt-6-astra: read = $1/1M (0.1x its $10/1M input), write = $12.50/1M (1.25x).
 		{family: "gpt-6-astra", wantReadMultiplier: 0.1, wantReadPerToken: 1.0 / 1_000_000, wantWritePerToken: 12.5 / 1_000_000},
 		// Gemini 4 & orchestrator aliases: implicit caching at 0.05x input, no cache-write fee.
@@ -449,7 +467,7 @@ func TestCacheRates_Multipliers(t *testing.T) {
 	// Anthropic write is 1.25x input; pin the multiplier directly too.
 	// The whole gpt-5.6 family and gpt-6-astra carry the same 1.25x write
 	// premium (unlike gpt-5.5).
-	for _, family := range []string{"claude-opus", "claude-opus-5-5", "claude-fable", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2", "claude-sonnet", "claude-sonnet-5", "claude-haiku", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"} {
+	for _, family := range []string{"claude-opus", "claude-opus-5-5", "claude-fable", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2", "claude-sonnet", "claude-sonnet-5", "claude-haiku", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"} {
 		r := familyRates[family]
 		approx(t, r.cacheWritePerToken, 1.25*r.inputPerToken)
 	}
@@ -460,7 +478,7 @@ func TestCacheRates_Multipliers(t *testing.T) {
 // for every live model id, so a non-cache-aware caller routed through the new
 // entry point is unaffected.
 func TestCostWithCache_ReducesToCost(t *testing.T) {
-	for _, model := range []string{"claude-opus-4-8", "claude-opus-5-5", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-sonnet-4-6", "claude-sonnet-5-5", "claude-haiku-4-5", "gpt-5.5", "gpt-5.6-terra", "gpt-6-astra", "gemini-4-neon-high", "gemini-4-carbon-low", "gemini-4-hydrogen-medium", "gemini-pro-orchestrator-neon", "gemini-2.5-pro"} {
+	for _, model := range []string{"claude-opus-4-8", "claude-opus-5-5", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-sonnet-4-6", "claude-sonnet-5-5", "claude-haiku-4-5", "gpt-5.5", "gpt-5.6-terra", "gpt-6-astra", "gpt-6.3-astra", "gemini-4-neon-high", "gemini-4-carbon-low", "gemini-4-hydrogen-medium", "gemini-pro-orchestrator-neon", "gemini-2.5-pro"} {
 		t.Run(model, func(t *testing.T) {
 			wantUSD, wantOK := Cost(model, 1_234_567, 89_012)
 			gotUSD, gotOK := CostWithCache(model, 1_234_567, 0, 0, 89_012)
@@ -497,6 +515,115 @@ func TestCostWithCache_PricesAllFour(t *testing.T) {
 		t.Fatal("ok = false for known model gemini-4-neon-high")
 	}
 	approx(t, got, 3+2*0.15+0.5*15) // = 10.8
+}
+
+// costOneDimension prices 1M tokens in exactly ONE of the four
+// CostWithCache dimensions (0 fresh, 1 cache read, 2 cache write, 3 output),
+// so each published rate is observable on its own.
+func costOneDimension(model string, dim int) (float64, bool) {
+	var args [4]int
+	args[dim] = 1_000_000
+	return CostWithCache(model, args[0], args[1], args[2], args[3])
+}
+
+// TestCostWithCache_GPT63AstraRatesIndividually pins each of the four
+// published GPT-6.3 Astra standard short-context rates in isolation, so a
+// wrong single rate cannot be hidden by the sum of the others.
+func TestCostWithCache_GPT63AstraRatesIndividually(t *testing.T) {
+	tests := []struct {
+		name string
+		dim  int
+		want float64
+	}{
+		{"fresh input", 0, 8},
+		{"cache read", 1, 0.4},
+		{"cache write", 2, 10},
+		{"output", 3, 40},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := costOneDimension("gpt-6.3-astra", tc.dim)
+			if !ok {
+				t.Fatal("ok = false for gpt-6.3-astra, want priced")
+			}
+			approx(t, got, tc.want)
+		})
+	}
+}
+
+// TestCost_GPT62StillResolves is the regression guard for the GPT-6.2 tiers:
+// adding the 6.3 key must not change how 6.2 ids price. GPT-6.2 Astra's price
+// equals GPT-6.3 Astra's, so it is asserted by observable cost; GPT-6.2 Sol
+// has its own rates and additionally resolves to its own family entry.
+func TestCost_GPT62StillResolves(t *testing.T) {
+	tests := []struct {
+		model string
+		want  [4]float64 // fresh, cache read, cache write, output per 1M
+	}{
+		{"gpt-6.2-astra", [4]float64{8, 0.4, 10, 40}},
+		{"gpt-6.2-astra-20261205", [4]float64{8, 0.4, 10, 40}},
+		{"gpt-6.2-sol", [4]float64{2, 0.1, 2.5, 10}},
+	}
+	for _, tc := range tests {
+		for dim, want := range tc.want {
+			got, ok := costOneDimension(tc.model, dim)
+			if !ok {
+				t.Fatalf("%s dim %d: ok = false, want priced", tc.model, dim)
+			}
+			if math.Abs(got-want) > 1e-12 {
+				t.Errorf("%s dim %d: usd = %v, want %v", tc.model, dim, got, want)
+			}
+		}
+	}
+	r, ok := lookup("gpt-6.2-sol")
+	if !ok {
+		t.Fatal("gpt-6.2-sol not found")
+	}
+	if r != familyRates["gpt-6.2-sol"] {
+		t.Errorf("gpt-6.2-sol resolved rate = %+v, want the gpt-6.2-sol family rate", r)
+	}
+	if r == familyRates["gpt-6.3-astra"] {
+		t.Errorf("gpt-6.2-sol resolved to the gpt-6.3-astra rate %+v", r)
+	}
+}
+
+// TestCost_GPT63UnpublishedSiblingsUnpriced pins the full-tier-ID key
+// convention: only gpt-6.3-astra is published, so unpublished GPT-6.3
+// siblings and the bare family id stay unpriced rather than inheriting the
+// Astra flagship rate through a broader prefix.
+func TestCost_GPT63UnpublishedSiblingsUnpriced(t *testing.T) {
+	for _, model := range []string{"gpt-6.3", "gpt-6.3-sol", "gpt-6.3-terra", "gpt-6.3-luna", "gpt-6.3-mini"} {
+		t.Run(model, func(t *testing.T) {
+			if got, ok := Cost(model, 1_000_000, 1_000_000); ok || got != 0 {
+				t.Errorf("Cost(%q) = (%v, %v), want (0, false)", model, got, ok)
+			}
+			if got, ok := CostWithCache(model, 1_000_000, 1_000_000, 1_000_000, 1_000_000); ok || got != 0 {
+				t.Errorf("CostWithCache(%q) = (%v, %v), want (0, false)", model, got, ok)
+			}
+		})
+	}
+}
+
+// TestAsOf_VintageCoversGPT63Astra pins that the price vintage is not older
+// than the GPT-6.3 Astra release the table prices, and that the README's
+// documented vintage is the constant — so the two cannot drift apart.
+func TestAsOf_VintageCoversGPT63Astra(t *testing.T) {
+	asOf, err := time.Parse("2006-01-02", AsOf)
+	if err != nil {
+		t.Fatalf("AsOf %q is not a 2006-01-02 date: %v", AsOf, err)
+	}
+	release := time.Date(2026, time.December, 11, 0, 0, 0, 0, time.UTC)
+	if asOf.Before(release) {
+		t.Errorf("AsOf %s predates the GPT-6.3 Astra release %s the table prices", AsOf, release.Format("2006-01-02"))
+	}
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("read README.md: %v", err)
+	}
+	want := "`pricing.AsOf` is currently **`" + AsOf + "`**"
+	if !strings.Contains(string(readme), want) {
+		t.Errorf("README.md does not state %q — update the vintage line when AsOf moves", want)
+	}
 }
 
 // TestCostWithCache_NegativeClamped pins the per-arg defensive clamp: each of
