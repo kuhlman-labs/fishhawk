@@ -1338,3 +1338,80 @@ func TestRunnerStart_NonUUIDRunID_RefusesSpawn(t *testing.T) {
 	assertRefusedBeforeSpawn(t, got, cap, stderr.String(),
 		`--run-id "not-a-uuid" is not a UUID`, fixtureStageID, "fishhawk-runner directly with --agent", "not spawning")
 }
+
+// TestRunnerStart_RedactedParentSkipsAutoPR pins the E116.48 / #6201 auto-PR
+// skip: when the implement run row carries decomposed_from_redacted (the run
+// IS a decomposition child, but its parent is outside the token's
+// visibility, so the server omitted decomposed_from), `runner start` must
+// NOT fall through to standalone branch naming. It skips autoOpenPR, prints
+// runnerAutoPRSkippedRedactedParent on stderr and keeps exit status 0.
+//
+// Mechanism: a valid keyed PR description is written and the git/gh seams
+// COUNT their invocations, so autoOpenPR, if reached, parses the description
+// and issues its branch commands (the visible baseline arm proves the count
+// is > 0 when the skip does not apply). Deleting the skip makes the hidden
+// arm's count non-zero and drops the skip line: RED on both assertions.
+func TestRunnerStart_RedactedParentSkipsAutoPR(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		redacted bool
+	}{
+		{name: "hidden parent skips the auto-PR", redacted: true},
+		{name: "visible baseline reaches autoOpenPR", redacted: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFakeRunnerSpawn(t)
+			withFakeGitRemote(t, "https://github.com/x/y.git", nil)
+			writePRDescriptionKeyed(t, fixtureRunID, fixtureStageID,
+				"feat(cli): a change\n\n## Summary\n- a change\n\n## Test plan\n- [ ] run tests\n")
+			var gitCalls atomic.Int64
+			origGit, origGh := autoGitCommand, autoGhCommand
+			count := func(_ string, _ ...string) *exec.Cmd {
+				gitCalls.Add(1)
+				return exec.Command("/usr/bin/false")
+			}
+			autoGitCommand, autoGhCommand = count, count
+			t.Cleanup(func() { autoGitCommand, autoGhCommand = origGit, origGh })
+
+			fb := newRunRowBackend(t, httpclient.Run{
+				ID: uuid.MustParse(fixtureRunID), Repo: "x/y", WorkflowID: "w",
+				State: "running", RunnerKind: "local", Forge: forgeGitHub,
+				DecomposedFromRedacted: tc.redacted, ParentRunIDRedacted: tc.redacted,
+			})
+			withFakeHTTPClient(t, fb.srv)
+
+			var stdout, stderr strings.Builder
+			got := run([]string{
+				"runner", "start",
+				"--run-id", fixtureRunID,
+				"--stage-id", fixtureStageID,
+				"--workflow", "feature_change",
+				"--stage", "implement",
+				"--backend-url", fb.srv.URL,
+				"--github-repo", "x/y",
+			}, &stdout, &stderr)
+			if got != exitOK {
+				t.Fatalf("exit = %d, want exitOK (the skip must not change the exit status):\n%s", got, stderr.String())
+			}
+			skipped := strings.Contains(stderr.String(), runnerAutoPRSkippedRedactedParent)
+			if !tc.redacted {
+				if gitCalls.Load() == 0 {
+					t.Fatalf("visible baseline: autoOpenPR issued no git/gh command, so the hidden arm's zero count would be vacuous; stderr:\n%s", stderr.String())
+				}
+				if skipped {
+					t.Errorf("visible baseline printed the redacted-parent skip line:\n%s", stderr.String())
+				}
+				return
+			}
+			if n := gitCalls.Load(); n != 0 {
+				t.Errorf("hidden parent: autoOpenPR issued %d git/gh commands, want 0 (it must not fall to standalone branch naming)", n)
+			}
+			if !skipped {
+				t.Errorf("hidden parent: stderr lacks the skip line %q:\n%s", runnerAutoPRSkippedRedactedParent, stderr.String())
+			}
+			if strings.Contains(stderr.String(), "auto-PR warning") {
+				t.Errorf("hidden parent: autoOpenPR ran (auto-PR warning on stderr):\n%s", stderr.String())
+			}
+		})
+	}
+}

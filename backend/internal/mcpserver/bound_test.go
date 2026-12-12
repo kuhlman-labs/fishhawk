@@ -77,6 +77,10 @@ func maximalRunStatusOutput(runID string) GetRunStatusOutput {
 			},
 			WorkingDir: "/tmp/checkout",
 			CreatedAt:  now, UpdatedAt: now,
+			// E116.48 / #6201: both lineage redaction flags set, so the
+			// floor-size pins (TestBound_ConvergesAtAnyBudget) measure the
+			// floor WITH them present.
+			ParentRunIDRedacted: true, DecomposedFromRedacted: true,
 		},
 		ImplementReviewMergeHint: "the implement review is still pending",
 		Budget:                   &BudgetStatus{Tier: "ok"},
@@ -416,7 +420,7 @@ func TestFloor_IsConstantSizeUnderAdversarialInput(t *testing.T) {
 		{"html + separators", strings.Repeat("<&> ", 4096), "failed"},
 	}
 	for _, tc := range cases {
-		out, err := minimalRunStatusFrom(uuid.NewString(), tc.state, "implement", tc.state, tc.category, true, fixedBudget(8))
+		out, err := minimalRunStatusFrom(uuid.NewString(), tc.state, "implement", tc.state, tc.category, true, true, true, fixedBudget(8))
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}

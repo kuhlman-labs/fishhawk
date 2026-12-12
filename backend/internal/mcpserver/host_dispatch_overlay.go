@@ -619,7 +619,11 @@ func observeHostDispatch(p hostDispatchProbe, runID, stageID string, now time.Ti
 			// lock. The dispatcher re-evaluates on its own, so the read waits;
 			// past hostDispatchLineageLockStuckAfter the holder may be wedged.
 			// lineage_lock_probe_failed stays on the default refusing arm: an
-			// operator must fix the runner binary.
+			// operator must fix the runner binary. The runner-binary remedy
+			// does NOT apply to the redacted-parent case (E116.48 / #6201,
+			// decomposed_from_redacted): that refusal's detail
+			// (hdLineageLockRedactedParentDetail) names its own remedy, a
+			// fishhawk-mcp token that can read the parent run.
 			if now.Sub(ref.FirstAt) <= hostDispatchLineageLockStuckAfter {
 				provisional = hostDispatchStateWaiting
 				provisionalVerdict = hostDispatchVerdict{

@@ -269,6 +269,19 @@ type Run struct {
 	// or the field silently decodes to nil (the #371 hand-maintained-wire-
 	// mirror trap).
 	DecomposedFrom *string `json:"decomposed_from,omitempty"`
+	// ParentRunIDRedacted / DecomposedFromRedacted mirror the backend
+	// runResponse flags (E116.48 / #6201): the run HAS that link, but its
+	// target is outside this token's visibility, so the server omitted the id
+	// (and withheld slice_depends_on / lineage_complete with a redacted
+	// decomposed_from). Three states per link: absent (no link), the id (a
+	// visible link), the flag (a hidden link). Every lineage-keyed GUARD reads
+	// isDecompositionChild(), never DecomposedFrom alone, so a hidden link
+	// refuses exactly as a visible one. The json tags MUST byte-match the
+	// backend or a hidden link decodes as "no link" and the guards open (the
+	// #371 wire-mirror trap). Both are tierNever: small scalars every bound
+	// tier and the floor keep.
+	ParentRunIDRedacted    bool `json:"parent_run_id_redacted,omitempty" jsonschema:"true when the run has a parent_run_id link whose target is outside this token's visibility; the id is omitted"`
+	DecomposedFromRedacted bool `json:"decomposed_from_redacted,omitempty" jsonschema:"true when the run is a decomposition child whose parent is outside this token's visibility; decomposed_from is omitted"`
 	// SliceIndex mirrors the backend runResponse.slice_index: the decomposed
 	// child's 0-based sub_plan position (E24.1 / #1141, surfaced by #2546).
 	// nil for a non-child run. A *int so slice 0 is not confused with absent.
@@ -675,6 +688,32 @@ type runCompletionBlocked struct {
 	Recovery   string `json:"recovery" jsonschema:"'reconcile-merge' when POST /v0/runs/{run_id}/reconcile-merge can supersede this stage and complete the run (a merge-supersedable park on an observably merged PR); 'record-merge-observation' when the run's PR merge has not been observed yet — POST /v0/runs/{run_id}/record-merge-observation records it off the forge, after which recovery flips to reconcile-merge; otherwise 'none' — no verb applies and reason says what the stage needs instead"`
 }
 
+// isDecompositionChild reports whether the run is a decomposition child:
+// decomposed_from is present OR the server redacted it because the parent is
+// outside this token's visibility (E116.48 / #6201). Every lineage-keyed
+// guard reads this, never DecomposedFrom alone, so a redacted child is
+// refused exactly as a visible one rather than read as a non-child.
+func (r *Run) isDecompositionChild() bool {
+	if r == nil {
+		return false
+	}
+	return (r.DecomposedFrom != nil && *r.DecomposedFrom != "") || r.DecomposedFromRedacted
+}
+
+// decomposedFromRunPhrase is decomposedFromLabel's rendering of a redacted
+// parent. It names no run id: the id is exactly what the server withheld.
+const decomposedFromRunPhrase = "a parent outside this token's visibility (decomposed_from_redacted)"
+
+// decomposedFromLabel renders the decomposition parent for a guard message:
+// "parent run <id>" when the id is visible, or decomposedFromRunPhrase when
+// the server redacted it, so no guard prints an ancestor id it was not given.
+func (r *Run) decomposedFromLabel() string {
+	if r != nil && r.DecomposedFrom != nil && *r.DecomposedFrom != "" {
+		return "parent run " + *r.DecomposedFrom
+	}
+	return decomposedFromRunPhrase
+}
+
 // init classifies the decomposition-lineage Run fields this change adds
 // (decomposed_from / slice_index / slice_depends_on, E48.99 / #2546) in
 // runStatusPathTable — the ONE source the byte-budget ladder, the floor's
@@ -690,6 +729,12 @@ type runCompletionBlocked struct {
 func init() {
 	runStatusPathTable = append(runStatusPathTable,
 		pathClassification{Path: "run.decomposed_from", Tier: "skeleton", Class: classStored, Surfaces: restRun},
+		// The lineage redaction flags (E116.48 / #6201). Small constant-size
+		// scalars that tell a caller a link EXISTS but is outside its
+		// visibility; a tier that dropped them would read as "no lineage", so
+		// they are tierNever and retained by the skeleton and the floor.
+		pathClassification{Path: "run.parent_run_id_redacted", Tier: tierNever},
+		pathClassification{Path: "run.decomposed_from_redacted", Tier: tierNever},
 		pathClassification{Path: "run.slice_index", Tier: "skeleton", Class: classStored, Surfaces: restRun},
 		pathClassification{Path: "run.slice_depends_on", Tier: "skeleton", Class: classStored, Surfaces: restRun},
 		// The completion-refusal projection (E64.2 / #3083). Derived by the
@@ -5661,7 +5706,11 @@ type runDispatchHoldSetter struct {
 	SeatGeneration        int    `json:"seat_generation,omitempty" jsonschema:"watch only: the seat generation; only the same seat generation may clear or renew the hold as the watch"`
 	DelayThresholdMinutes int    `json:"delay_threshold_minutes,omitempty" jsonschema:"watch only: the seat's delay threshold at set time; each multiple of it the delay key's summed watch-hold time crosses escalates to the captain once"`
 	CampaignID            string `json:"campaign_id,omitempty" jsonschema:"watch only: the nearest campaign the held run's lineage reaches, when any"`
-	DelayKey              string `json:"delay_key,omitempty" jsonschema:"watch only: the bounded-delay key, campaign:<campaign id> or lineage:<root run id> for a run outside every campaign"`
+	// DelayKey is passed through as the server rendered it: the server
+	// projects a lineage:<root run id> key through the request's lineage
+	// viewer (E116.48 / #6201 C1), so a root outside this token's visibility
+	// arrives as "lineage:[redacted run]". The MCP side never parses it.
+	DelayKey string `json:"delay_key,omitempty" jsonschema:"watch only: the bounded-delay key, campaign:<campaign id> or lineage:<root run id> for a run outside every campaign; a root run outside this token's visibility renders as lineage:[redacted run]"`
 }
 
 // RunDispatchHoldTarget mirrors the backend's untilMergedTargetState
