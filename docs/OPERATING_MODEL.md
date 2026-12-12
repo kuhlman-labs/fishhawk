@@ -43,7 +43,7 @@ Authority sits with the captain; the operator's autonomy tier (docs/METHODOLOGY.
 **Who may attach.** Attaching is a captain act, and REST only (no MCP verb or CLI command wraps it on this base).
 
 - The caller needs `write:approvals` and a human identity. An agent caller of any kind is refused before the anchor is even read.
-- While a captain is sitting for the anchor's repository, only that subject may attach; with the captain seat vacant or unreadable, any human holding `write:approvals` may, and the basis is recorded on the attach row.
+- While a captain is sitting for the anchor's repository, only that subject may attach; with the captain seat vacant, any human holding `write:approvals` may, and the basis is recorded on the attach row. When a captain store is wired, an unreadable captain record refuses the attach with 503 `captain_partition_unavailable` (`authorizeSeatCaptainAct`, #6207).
 - One seat per anchor. Concurrent attaches converge to the oldest token; a loser is refused.
 
 **Routes** (contract: `docs/api/v0.md` § "First-officer seats"; server behavior: `backend/internal/server/README.md` § "First-officer seat"):

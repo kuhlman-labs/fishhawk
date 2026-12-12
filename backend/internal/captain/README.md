@@ -12,12 +12,14 @@ read. Nothing here is read by approval quorum or eligibility (ADR-083 rule 1).
 |---|---|
 | `captain.go` | The five categories, `Event` + `Payload()`, `ChainEntry`, `Record`, `HandoverOffer`, `State`, the pure fold `Derive`, `IdentityVerified` |
 | `transition.go` | The five pure verbs `Offer`/`Withdraw`/`Accept`/`Relinquish`/`Claim`, the `PredicateOutcome` enum, one sentinel per refusal mode |
-| `store.go` | `Store.Apply` (the atomic write path), `Store.Read`/`Entries` (the lock-free read path) |
+| `store.go` | `Store.Apply` (the atomic write path), `Store.Read`/`Entries` (the lock-free read path), `Store.Partitions` (the cross-partition summary) |
 
 ## Events
 
 Each verb appends exactly one run-less (global-chain, `run_id IS NULL`) entry to
-the acting account's partition, keyed by `payload.repo`:
+the partition `ApplyParams.AccountID` names, keyed by `payload.repo`. The
+server always passes the REPOSITORY's partition and refuses a caller of any
+other partition first (§ Repository partition):
 
 | Category | Written by | Payload keys beyond `repo`, `subject`, `identity_verified` |
 |---|---|---|
@@ -54,28 +56,110 @@ page the previous captain; delivery is E77.6 #3740 / E60.3 #2292.
 ## Consumers: the current-captain read contract (E76.3 / #3766)
 
 Every surface that is ENRICHED by the captain (ADR-083 rule 6) reads it through
-ONE server helper, `(*server.Server).currentCaptain(ctx, accountID, repo)
+ONE server helper, `(*server.Server).currentCaptain(ctx, tenancy, repo)
 (subject, identityVerified, basis)` in `backend/internal/server/captain.go`,
-which wraps `Store.Read` and folds the outcome into a trichotomy every consumer
+which reads the REPOSITORY's partition through `repoCaptainReader` (§
+Repository partition) and folds the outcome into a trichotomy every consumer
 branches on identically:
 
 | `basis` | Meaning | Consumer obligation |
 |---|---|---|
 | `captain` | a seat is held; `subject` / `identityVerified` are the derived `Record`'s | use it |
 | `vacant` | the read succeeded and `State.Current` is nil | STATE the vacancy; do not imply it |
-| `unavailable` | `CaptainStore` not wired, or the read failed (logged at WARN) | degrade to the pre-E76.3 behaviour; never report it as a vacancy |
+| `unavailable` | `CaptainStore` not wired, the repository partition could not be resolved or is not visible to `tenancy`, or the read failed (logged at WARN) | degrade to the pre-E76.3 behaviour; never report it as a vacancy, and never admit a captain-gated write on it |
 
 It never returns an error: every consumer is a best-effort enrichment that must
-not fail its request. `accountID` is EXPLICIT: a request handler passes
-`identityAccountID(ctx)`; the issue-comment notifier passes the RUN's account
-(`run.Run.AccountID`, through `issueCommentCaptainResolver`, which maps an
-unparseable non-empty id to `unavailable` rather than the untenanted partition)
+not fail its request. `tenancy` is the READER's account and is used ONLY for
+visibility; it never picks the partition. A request handler passes the
+caller's identity account; where a run is in hand its repo picks the
+partition, and the issue-comment notifier passes the RUN's account as the
+reader (`run.Run.AccountID`, through `issueCommentCaptainResolver`, which maps
+an unparseable non-empty id to `unavailable` rather than an untenanted reader)
 because it fires from transition hooks whose ctx carries no request identity.
+A captain-gated WRITE (the first-officer seat gate, the dispatch-hold clear
+authority) reads `readCurrentCaptain`, which keeps the cause, and refuses on a
+resolution failure rather than admitting on `unavailable`.
 The result is never an input to approval quorum or eligibility (ADR-083 rule 1).
 The notifier consumes it through the narrow `issuecomment.CaptainResolver` seam
 (nil = today's surfaces byte-for-byte); see `docs/issue-comment-surfaces.md`.
 Later consumers — the push channel's page delivery (E60.3 #2292) and crew-message
 paging (E77.6 #3740) — call the same helper rather than reading the store.
+
+## Repository partition (#6207, Captain ruling D89)
+
+`Store.Read` and `Store.Apply` are strict single-partition primitives: the
+caller names the partition (`accountID`, nil = untenanted) and nothing else is
+read or written. WHICH partition a repository's record lives in is the
+server's rule, in `backend/internal/server/captain_partition.go`:
+
+- **Keying.** The record is keyed by the REPOSITORY's partition: the workspace
+  account of the installation that maps the repository, else untenanted.
+  Never the newest run's account and never the caller's.
+- **Resolution order** (`installationRepoPartitions`), each result carrying a
+  basis:
+  1. No installation registry wired (`Config.InstallationAccounts` nil, a
+     database-less deployment): untenanted, `mapping_unwired`, no lookup.
+  2. A registered GitLab project whose `project_path` equals the repo: its
+     installation's account (`installation_account`), or untenanted
+     `installation_unregistered` when that installation has none. More than
+     one registered installation for the project is an ERROR, never a
+     fall-through to GitHub (`ResolveGitLabProjectStrict`).
+  3. Otherwise GitHub `GET /repos/{owner}/{repo}/installation` (an App-JWT
+     call), then the installations table: a registered installation's account
+     (`installation_account`), untenanted `installation_unregistered` when it
+     is not registered, untenanted `app_not_installed` when GitHub answers 404
+     (`forge.ErrNotInstalled`, genuinely unmapped).
+  A wired registry with no GitHub client, a repo that is not exactly
+  `owner/name`, a non-UUID account, and any forge or registry error are
+  ERRORS, never untenanted.
+- **Cache and forge dependency.** Successful resolutions (untenanted included)
+  are cached per repository for 5 minutes (`captainPartitionCacheTTL`), so a
+  newly registered or re-registered installation moves a repository's
+  partition within at most that window. The cache is bounded
+  (`captainPartitionCacheMax` = 1024; a full cache first drops entries past the
+  stale grace, then the oldest), and concurrent misses for one repository
+  share one resolution (singleflight). Errors are never cached. A refresh that
+  errors serves the previous value for at most one more TTL
+  (`captainPartitionStaleGrace`) with a WARN; past that the error stands. So
+  the record's partition depends on the forge being reachable at least once
+  per 10 minutes per repository.
+- **Fail closed.** A resolution error is 503 `captain_partition_unavailable`
+  (fixed message, no detail) on `GET /v0/captain` and on every captain-gated
+  write: the five verbs, delegation confirm and lower, the watch-seat attach,
+  the first-officer seat attach and retire, and the dispatch-hold clear
+  authority. A read reports `unavailable`, never vacant and never another
+  partition.
+- **Read visibility.** The `ListRuns` rule (`captainPartitionVisible`): an
+  untenanted reader sees every partition; a tenanted reader sees its own
+  account's and the untenanted one. A tenanted caller of another account gets
+  403 `account_forbidden` on `GET /v0/captain` and the delegation
+  confirmation GET, `unavailable` from `currentCaptain`, and no captain block
+  on the gate view.
+- **Write refusal.** A verb, delegation confirm or lower, or watch-seat attach
+  whose caller partition differs from the repository's is refused 409
+  `captain_partition_mismatch` BEFORE any predicate, brief, filing or append.
+  Its details carry no account id, and its remedy names the credential that
+  writes in the repository's partition. No cross-partition write remains.
+- **Strays.** `Store.Partitions(ctx, repo)` returns one `PartitionSummary`
+  `{AccountID, Entries, LastSequence}` per partition holding captain entries
+  for the repo, newest last sequence first. It is ONE read-only, lock-free
+  query: `SELECT account_id, count(*), max(sequence) ... GROUP BY account_id`
+  over the same filter as `Read` without the account predicate. The GET lists
+  every partition other than the record's that the caller may see as a stray.
+  A stray is surfacing only: it is NEVER the captain, the chain is never
+  mutated to reconcile it, and claiming in the repository partition is the
+  reconciliation. Its account id, captain and agreement reach only an
+  untenanted credential or one in that account; anyone else sees them
+  redacted.
+- **RLS.** `Read` and `Partitions` query the pool directly, outside
+  `WithTenant`, so their cross-partition reads (the repository's partition
+  when it is not the caller's, and every stray) rely on the runtime database
+  role bypassing row-level security. Under an RLS-enforced role they
+  would read empty: the record would read vacant and no stray would surface.
+  #6191 owns that migration. `Apply` always runs `WithTenant(P)` with P equal
+  to the caller's partition, so writes are unaffected.
+- **Not keyed this way.** All-stop release authority stays on the caller's
+  partition (ruling V3); the follow-up is #6211.
 
 ## Derive
 
