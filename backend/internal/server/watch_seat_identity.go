@@ -35,15 +35,26 @@ const (
 	auditWatchActionRefused = "watch_action_refused"
 )
 
-// watchCaptainReader reads the repository's sitting captain record in one
-// account partition: nil when the seat is vacant, an error when unreadable.
-// It is the seam the seat tests substitute; New defaults it to
-// Config.CaptainStore.
+// watchCaptainReader reads the repository's sitting captain record: nil when
+// the seat is vacant, an error when unreadable. accountID is the READER's
+// account, used only for visibility; the record read is the REPOSITORY
+// partition's (#6207 / Captain ruling D89, captain_partition.go). A
+// resolution failure is an error wrapping errCaptainPartitionUnavailable and
+// a partition another account owns is errCaptainPartitionNotVisible, never
+// vacant. It is the seam the seat tests substitute; New defaults it to
+// repoCaptainReader when Config.CaptainStore is wired.
 type watchCaptainReader func(ctx context.Context, accountID *uuid.UUID, repo string) (*captain.Record, error)
 
-// newWatchCaptainReader adapts a captain.Store to the reader seam, or returns
-// nil (watch seats unverifiable) when the store is not wired.
-func newWatchCaptainReader(store *captain.Store) watchCaptainReader {
+// captainSnapshotReader is captain.Store.Read's method set, which
+// repoCaptainReader implements over the repository partition.
+type captainSnapshotReader interface {
+	Read(ctx context.Context, accountID *uuid.UUID, repo string) (*captain.Snapshot, error)
+}
+
+// newWatchCaptainReader adapts a snapshot reader (repoCaptainReader in
+// production) to the reader seam, or returns nil (watch seats unverifiable)
+// when none is wired.
+func newWatchCaptainReader(store captainSnapshotReader) watchCaptainReader {
 	if store == nil {
 		return nil
 	}

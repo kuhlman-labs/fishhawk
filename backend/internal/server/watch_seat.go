@@ -160,7 +160,10 @@ func (s *Server) watchMemberWrite(w http.ResponseWriter, r *http.Request) bool {
 // handleAttachWatchSeat serves POST /v0/watch-seats. Only the sitting
 // captain's own human write:approvals BEARER attaches (the interim path,
 // recorded unproven); a cookie session is refused until ADR-148 Direction
-// (e). This is the ADR-143 D2 watch_seat_attach site.
+// (e). The bearer's partition must be the repository's captain partition
+// (409 captain_partition_mismatch otherwise; 503
+// captain_partition_unavailable when it cannot be resolved; #6207). This is
+// the ADR-143 D2 watch_seat_attach site.
 func (s *Server) handleAttachWatchSeat(w http.ResponseWriter, r *http.Request) {
 	if !s.requireWriteScope(w, r, scopeCaptainWrite) {
 		return
@@ -220,6 +223,21 @@ func (s *Server) handleAttachWatchSeat(w http.ResponseWriter, r *http.Request) {
 	if id.TokenID == "" {
 		s.writeError(w, r, http.StatusForbidden, "watch_attach_session_not_enabled",
 			"a watch seat is attached with the captain's own write:approvals api token; Web UI session attach is not enabled until ADR-148 Direction (e)", nil)
+		return
+	}
+	// The captain record lives in the REPOSITORY's partition (#6207 / Captain
+	// ruling D89). Refused before any read or write: a resolution failure
+	// never authorizes (503, condition C2), and an attacher whose partition
+	// is not the repository's is refused 409 captain_partition_mismatch (C6 /
+	// D2), so no seat lands in a partition the repository's captain record
+	// and runs are not in.
+	part, perr := s.captainRepoPartition(ctx, req.Repository)
+	if perr != nil {
+		s.writeCaptainPartitionUnavailable(w, r, req.Repository, perr)
+		return
+	}
+	if !captainCallerPartitionSame(id.AccountID, part.AccountID) {
+		s.writeCaptainPartitionMismatch(w, r, "watch_seat_attach", req.Repository, id.AccountID, part)
 		return
 	}
 	acct := parseAccountUUID(id.AccountID)
