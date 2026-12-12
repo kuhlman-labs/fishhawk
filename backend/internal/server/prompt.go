@@ -1969,6 +1969,10 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		if runRow.DecomposedFrom != nil && approvedPlan != nil &&
 			(runRow.SliceIndex != nil || approvedPlan.Decomposition != nil) {
 			childScope, childConstraint, scopeErr := s.requireDecomposedScope(r.Context(), runRow, approvedPlan)
+			if errors.Is(scopeErr, errApprovalScopeUnreadable) {
+				s.writeScopeApprovalUnreadable(w, r, runRow.ID, scopeErr)
+				return
+			}
 			if scopeErr != nil {
 				s.writeDecomposedScopeUnresolved(w, r, scopeErr)
 				return
@@ -2016,7 +2020,16 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// category-B burn). ApprovalConditions are still injected as #558
 		// binding instructions; only the scope-mutation consumption is gone.
 		// No-op on an empty scope (keeps the runner's git add -A fallback).
-		scopeFiles = s.mergeStructuredScopeFiles(r.Context(), scopeFiles, s.resolveApprovalAddScopeFiles(r.Context(), runRow))
+		// The add read is strict (#6192 D92): a failed read refuses the prompt
+		// (503 scope_approval_unreadable) rather than serve a scope missing the
+		// additions, which the removal's would-empty guard below can turn into a
+		// WIDER serve than a later successful clearance read reports.
+		approvalAdds, err := s.resolveApprovalAddScopeFilesStrict(r.Context(), runRow)
+		if err != nil {
+			s.writeScopeApprovalUnreadable(w, r, runRow.ID, err)
+			return
+		}
+		scopeFiles = s.mergeStructuredScopeFiles(r.Context(), scopeFiles, approvalAdds)
 		// Surface the operator's approval-time add_scope_files additions AND the
 		// stage's approved mid-stage scope amendments in the implement prompt TEXT
 		// (#1406 / #2095 gap #2). The folds above already put both channels in the
@@ -2051,7 +2064,14 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// across the decomposition fan-out boundary so removals reach
 		// implement-only decomposed and recovery children. No-op on an empty
 		// removal set (audit prompt-hash replay stability).
-		removedScopeFiles := s.resolveApprovalRemoveScopeFiles(r.Context(), runRow)
+		// A failed removal read REFUSES the prompt (#6192 H1, D92: 503
+		// scope_approval_unreadable) rather than serve the removal unsubtracted; a
+		// genuinely absent removal is an empty one.
+		removedScopeFiles, err := s.resolveApprovalRemoveScopeFilesStrict(r.Context(), runRow)
+		if err != nil {
+			s.writeScopeApprovalUnreadable(w, r, runRow.ID, err)
+			return
+		}
 		scopeFiles = s.subtractScopePaths(r.Context(), scopeFiles, removedScopeFiles, "approval-remove-scope-files")
 		trigger.RemovedScopeFiles = removedScopeFiles
 		// Fix-up pass (#762): when the operator routed implement-review
@@ -2092,6 +2112,15 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 			conflictResolution = s.resolveConflictResolutionTrigger(r.Context(), runRow.ID, stage.ID)
 		}
 		if rendered := s.resolveFixupConcerns(r.Context(), runRow.ID, stage.ID); mergeCandidate == nil && len(rendered) > 0 {
+			// The decomposed-parent union reads its slice grants strictly
+			// (#6192 D96): a failed read REFUSES before this serve writes the
+			// obligations anchor below, rather than serve a union composed from
+			// a row whose stage lookup failed.
+			parentScope, err := s.decomposedParentFixupScope(r.Context(), runRow, approvedPlan, scopeFiles, removedScopeFiles)
+			if err != nil {
+				s.writeScopeApprovalUnreadable(w, r, runRow.ID, err)
+				return
+			}
 			trigger.FixupConcerns = rendered
 			// Routed reporting obligations (#2737) ride the same trigger, derived
 			// from the SAME newest stage-bound trigger entry — and this serve PINS
@@ -2101,8 +2130,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 			obligations, triggerSeq := s.resolveFixupReportObligations(r.Context(), runRow.ID, stage.ID, 0)
 			trigger.FixupReportObligations = fixupReportObligationsForPrompt(obligations)
 			s.recordFixupReportObligationsDeclared(r.Context(), runRow.ID, stage.ID, triggerSeq, obligations)
-			scopeFiles = s.decomposedParentFixupScope(r.Context(), runRow, approvedPlan, scopeFiles, removedScopeFiles)
-			scopeFiles = s.effectiveFixupScope(r.Context(), scopeFiles,
+			scopeFiles = s.effectiveFixupScope(r.Context(), parentScope,
 				s.resolveFixupAllowCreate(r.Context(), runRow.ID, stage.ID),
 				s.resolveApprovedScopeAmendments(r.Context(), runRow.ID, stage.ID))
 			// Inject the prior implement commit's diff (#1163) so the slim
@@ -2165,7 +2193,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// seam; it FAILS OPEN (both fields nil -> the FULL plan criteria set
 		// renders), so a degraded audit read can never silence a criterion.
 		trigger.ApprovalConditions = s.resolveApprovalConditions(r.Context(), runRow)
-		trigger.AcceptanceDroppedScopePaths = s.loadApprovalRemoveScopeFiles(r.Context(), runRow.ID)
+		trigger.AcceptanceDroppedScopePaths = s.loadApprovalRemoveScopeFilesFailOpen(r.Context(), runRow.ID)
 		trigger.AcceptanceCriteriaEffective, trigger.AcceptanceCriteriaRetired, trigger.AcceptanceCriteriaOperatorAdded =
 			s.resolveAcceptancePromptCriteria(r.Context(), runRow.ID, approvedPlan)
 	}
@@ -2886,6 +2914,10 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		if runRow.DecomposedFrom != nil && approvedPlan != nil &&
 			(runRow.SliceIndex != nil || approvedPlan.Decomposition != nil) {
 			childScope, childConstraint, scopeErr := s.requireDecomposedScope(r.Context(), runRow, approvedPlan)
+			if errors.Is(scopeErr, errApprovalScopeUnreadable) {
+				s.writeScopeApprovalUnreadable(w, r, runRow.ID, scopeErr)
+				return
+			}
 			if scopeErr != nil {
 				s.writeDecomposedScopeUnresolved(w, r, scopeErr)
 				return
@@ -2924,7 +2956,16 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		// tokens scraped from the operator's free-text reason/comment no longer
 		// mutate scope. No-op on an empty scope (keeps the runner's git add -A
 		// fallback).
-		scopeFiles = s.mergeStructuredScopeFiles(r.Context(), scopeFiles, s.resolveApprovalAddScopeFiles(r.Context(), runRow))
+		// The add read is strict (#6192 D92): a failed read refuses the prompt
+		// (503 scope_approval_unreadable) rather than serve a scope missing the
+		// additions, which the removal's would-empty guard below can turn into a
+		// WIDER serve than a later successful clearance read reports.
+		approvalAdds, err := s.resolveApprovalAddScopeFilesStrict(r.Context(), runRow)
+		if err != nil {
+			s.writeScopeApprovalUnreadable(w, r, runRow.ID, err)
+			return
+		}
+		scopeFiles = s.mergeStructuredScopeFiles(r.Context(), scopeFiles, approvalAdds)
 		// Surface the operator's approval-time add_scope_files additions AND the
 		// stage's approved mid-stage scope amendments in the rendered (SPA-readable)
 		// implement prompt TEXT (#1406 / #2095 gap #2), the SAME derivation as the
@@ -2936,8 +2977,13 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		scopeFiles = s.mergeApprovedScopeAmendments(r.Context(), scopeFiles, runRow.ID, stage.ID)
 		// Subtract the operator's gate-time remove_scope_files (#1726), the same
 		// derivation as the dispatch path so the rendered (SPA-readable) view
-		// stays byte-for-byte consistent with the runner-facing prompt.
-		removedScopeFiles := s.resolveApprovalRemoveScopeFiles(r.Context(), runRow)
+		// stays byte-for-byte consistent with the runner-facing prompt, and
+		// refuses identically on a failed removal read (#6192 H1, D92).
+		removedScopeFiles, err := s.resolveApprovalRemoveScopeFilesStrict(r.Context(), runRow)
+		if err != nil {
+			s.writeScopeApprovalUnreadable(w, r, runRow.ID, err)
+			return
+		}
 		scopeFiles = s.subtractScopePaths(r.Context(), scopeFiles, removedScopeFiles, "approval-remove-scope-files")
 		trigger.RemovedScopeFiles = removedScopeFiles
 		// Fix-up pass (#762): when the operator routed implement-review
@@ -2985,8 +3031,14 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 			// only the runner-facing serve pins the entry a review joins against.
 			obligations, _ := s.resolveFixupReportObligations(r.Context(), runRow.ID, stage.ID, 0)
 			trigger.FixupReportObligations = fixupReportObligationsForPrompt(obligations)
-			scopeFiles = s.decomposedParentFixupScope(r.Context(), runRow, approvedPlan, scopeFiles, removedScopeFiles)
-			scopeFiles = s.effectiveFixupScope(r.Context(), scopeFiles,
+			// The same strict decomposed-parent union as the dispatch path
+			// (#6192 D96): a failed slice-grant read refuses.
+			parentScope, err := s.decomposedParentFixupScope(r.Context(), runRow, approvedPlan, scopeFiles, removedScopeFiles)
+			if err != nil {
+				s.writeScopeApprovalUnreadable(w, r, runRow.ID, err)
+				return
+			}
+			scopeFiles = s.effectiveFixupScope(r.Context(), parentScope,
 				s.resolveFixupAllowCreate(r.Context(), runRow.ID, stage.ID),
 				s.resolveApprovedScopeAmendments(r.Context(), runRow.ID, stage.ID))
 			// Inject the prior implement commit's diff (#1163), identical
@@ -3044,7 +3096,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		// seam; it FAILS OPEN (both fields nil -> the FULL plan criteria set
 		// renders), so a degraded audit read can never silence a criterion.
 		trigger.ApprovalConditions = s.resolveApprovalConditions(r.Context(), runRow)
-		trigger.AcceptanceDroppedScopePaths = s.loadApprovalRemoveScopeFiles(r.Context(), runRow.ID)
+		trigger.AcceptanceDroppedScopePaths = s.loadApprovalRemoveScopeFilesFailOpen(r.Context(), runRow.ID)
 		trigger.AcceptanceCriteriaEffective, trigger.AcceptanceCriteriaRetired, trigger.AcceptanceCriteriaOperatorAdded =
 			s.resolveAcceptancePromptCriteria(r.Context(), runRow.ID, approvedPlan)
 	}
@@ -7001,7 +7053,9 @@ func (e *decomposedScopeError) Error() string {
 // returns a *decomposedScopeError naming the child, its slice index, and the
 // parent. On success it returns the slice's own scope.files (with coupled
 // *_test.go siblings folded, matching the narrowing) plus the per-slice
-// ScopeConstraint.
+// ScopeConstraint. A failed move read (#6192 D92) returns the
+// *approvalScopeReadError instead, which the callers render as 503
+// scope_approval_unreadable rather than the 409.
 //
 // Callers MUST invoke this only for a decomposed child (runRow.DecomposedFrom
 // != nil); a non-decomposed run keeps the parent plan's full scope and a nil
@@ -7037,7 +7091,15 @@ func (s *Server) requireDecomposedScope(ctx context.Context, runRow *run.Run, pa
 	// ABSENT from the narrowing the agent reads. The gate's
 	// move_would_empty_source_slice refusal keeps the empty-scope 409 below
 	// unreachable via this channel.
-	gained, lost := s.resolveApprovalSliceMoves(ctx, runRow)
+	//
+	// The move read is strict (#6192 D92): a failed read on the child or its
+	// parent returns the *approvalScopeReadError and the caller refuses 503
+	// scope_approval_unreadable, so a moved-away path and its *_test.go sibling
+	// are never served to the source slice.
+	gained, lost, err := s.resolveApprovalSliceMoves(ctx, runRow, true)
+	if err != nil {
+		return nil, nil, err
+	}
 	if len(lost) > 0 {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
 			"prompt: subtracted moved-away paths from decomposed child slice",
@@ -7844,13 +7906,40 @@ func appendRecoveryResumeReason(conditions, recoveryReason *string) *string {
 // synthetic rows in practice: writeApprovalAudit (and its slash-command sibling
 // writeSlashApprovalAudit) stamp stage_id unconditionally on every row the
 // server writes, so for a real approve this filter is decisive.
+//
+// The implement prompt's scope reads, including a decomposed parent's fix-up
+// slice-grant read, use approvalEntryStageIsPlanStrict instead (#6192 D92,
+// D96), which refuses on a GetStage error. This fail-open form serves no
+// scope: its callers are readApprovalScopeChannel's fail-open reads and the acceptance
+// amendment fold (acceptance_amendments.go), a verdict input.
 func (s *Server) approvalEntryStageIsPlan(ctx context.Context, entry *audit.Entry) bool {
+	isPlan, err := s.approvalEntryStageIsPlanStrict(ctx, entry)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"prompt: approval stage-type filter degraded, stage lookup failed — folding",
+			slog.String("audit_entry_id", entry.ID.String()),
+			slog.String("error", err.Error()),
+		)
+		return true
+	}
+	return isPlan
+}
+
+// approvalEntryStageIsPlanStrict is approvalEntryStageIsPlan for the implement
+// prompt's scope reads (#6192 D92): a GetStage error is returned, so the row is
+// never counted as a plan row on a failed lookup and the prompt refuses
+// (scope_approval_unreadable). Every other degrade branch folds as
+// approvalEntryStageIsPlan does, and so does a stage the store reports as not
+// found (run.ErrNotFound) or a nil stage: those are answers a retry cannot
+// change, and the watch clearance reads the same row as unknown evidence
+// (clearanceApprovalEntryStageIsPlan), never as a narrower set.
+func (s *Server) approvalEntryStageIsPlanStrict(ctx context.Context, entry *audit.Entry) (bool, error) {
 	if s.cfg.RunRepo == nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"prompt: approval stage-type filter degraded, no run repo — folding",
 			slog.String("audit_entry_id", entry.ID.String()),
 		)
-		return true
+		return true, nil
 	}
 	var payload struct {
 		StageID string `json:"stage_id"`
@@ -7860,7 +7949,7 @@ func (s *Server) approvalEntryStageIsPlan(ctx context.Context, entry *audit.Entr
 			"prompt: approval stage-type filter degraded, no stage_id on payload — folding",
 			slog.String("audit_entry_id", entry.ID.String()),
 		)
-		return true
+		return true, nil
 	}
 	stageID, err := uuid.Parse(payload.StageID)
 	if err != nil {
@@ -7869,16 +7958,19 @@ func (s *Server) approvalEntryStageIsPlan(ctx context.Context, entry *audit.Entr
 			slog.String("audit_entry_id", entry.ID.String()),
 			slog.String("stage_id", payload.StageID),
 		)
-		return true
+		return true, nil
 	}
 	stage, err := s.cfg.RunRepo.GetStage(ctx, stageID)
-	if err != nil || stage == nil {
+	if err != nil && !errors.Is(err, run.ErrNotFound) {
+		return false, fmt.Errorf("entry %s stage %s lookup: %w", entry.ID, stageID, err)
+	}
+	if stage == nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"prompt: approval stage-type filter degraded, stage lookup failed — folding",
 			slog.String("audit_entry_id", entry.ID.String()),
 			slog.String("stage_id", stageID.String()),
 		)
-		return true
+		return true, nil
 	}
 	if stage.Type == "" {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
@@ -7886,7 +7978,7 @@ func (s *Server) approvalEntryStageIsPlan(ctx context.Context, entry *audit.Entr
 			slog.String("audit_entry_id", entry.ID.String()),
 			slog.String("stage_id", stageID.String()),
 		)
-		return true
+		return true, nil
 	}
 	if stage.Type != run.StageTypePlan {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
@@ -7895,56 +7987,177 @@ func (s *Server) approvalEntryStageIsPlan(ctx context.Context, entry *audit.Entr
 			slog.String("stage_id", stageID.String()),
 			slog.String("stage_type", string(stage.Type)),
 		)
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
+}
+
+// errApprovalScopeUnreadable marks a failed approval_submitted read feeding
+// the implement prompt's scope (#6192 H1, D92): the add_scope_files,
+// remove_scope_files, add_scope_files_to_slice or move_scope_files_to_slice
+// read, on the run or on the DecomposedFrom / ParentRunID parent it inherits
+// from, a decomposed parent's fix-up slice-grant read (D96,
+// parentSliceGrantRecords), or a failed GetStage lookup of a candidate row's
+// stage. Both prompt
+// endpoints refuse an implement stage on it (503 scope_approval_unreadable,
+// writeScopeApprovalUnreadable) rather than serve a scope composed from a
+// partial read: a missing removal, move or (through the would-empty guard)
+// addition serves a WIDER scope that a later successful clearance read
+// narrows, leaving the runner holding a path the watch clearance no longer
+// reports (D75: the clearance is never narrower than served scope).
+var errApprovalScopeUnreadable = errors.New("approval scope unreadable")
+
+// approvalStageLookupChannel names a failed GetStage lookup of a candidate
+// approval row's stage in an approvalScopeReadError.
+const approvalStageLookupChannel = "approval_stage_lookup"
+
+// approvalScopeReadError is one failed strict approval scope read: channel is
+// the approval_submitted field the read resolves (or
+// approvalStageLookupChannel), runID the run whose rows it read.
+type approvalScopeReadError struct {
+	channel string
+	runID   uuid.UUID
+	err     error
+}
+
+func (e *approvalScopeReadError) Error() string {
+	return fmt.Sprintf("approval %s read for run %s: %v", e.channel, e.runID, e.err)
+}
+
+func (e *approvalScopeReadError) Unwrap() error { return e.err }
+
+func (*approvalScopeReadError) Is(target error) bool { return target == errApprovalScopeUnreadable }
+
+// readApprovalScopeChannel scans runID's approval_submitted entries
+// newest-first for the first one pick accepts (decision approve, channel
+// non-empty) whose recording stage is a plan stage (#2598), and returns pick's
+// value. A run with no such row, or no audit repository, is the zero value
+// with no error.
+//
+// strict is the implement prompt's read (#6192 D92): a list error or a failed
+// stage lookup (approvalEntryStageIsPlanStrict) is an *approvalScopeReadError
+// naming channel. Fail-open (every other consumer) WARN-logs a list error and
+// returns the zero value, and folds a row whose stage lookup failed
+// (approvalEntryStageIsPlan).
+func readApprovalScopeChannel[T any](s *Server, ctx context.Context, runID uuid.UUID, channel string, strict bool, pick func(payload []byte) (T, bool)) (T, error) {
+	var zero T
+	if s.cfg.AuditRepo == nil {
+		return zero, nil
+	}
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
+	if err != nil {
+		if strict {
+			return zero, &approvalScopeReadError{channel: channel, runID: runID, err: err}
+		}
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "prompt: list approval_submitted for "+channel+" failed",
+			slog.String("run_id", runID.String()),
+			slog.String("error", err.Error()),
+		)
+		return zero, nil
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		v, ok := pick(entries[i].Payload)
+		if !ok {
+			continue
+		}
+		var isPlan bool
+		if strict {
+			isPlan, err = s.approvalEntryStageIsPlanStrict(ctx, entries[i])
+			if err != nil {
+				return zero, &approvalScopeReadError{channel: approvalStageLookupChannel, runID: runID, err: err}
+			}
+		} else {
+			isPlan = s.approvalEntryStageIsPlan(ctx, entries[i])
+		}
+		if !isPlan {
+			continue
+		}
+		return v, nil
+	}
+	return zero, nil
+}
+
+// walkApprovalScopePaths is the own-then-parent walk the flat path channels
+// (add_scope_files, remove_scope_files) share: the run's own read first; for a
+// decomposed child with no row of its own, its DecomposedFrom parent's, else a
+// retry/recovery child's ParentRunID parent's. read is one run's read; its
+// error is returned (only a strict read returns one).
+func (s *Server) walkApprovalScopePaths(ctx context.Context, runRow *run.Run, channel string, read func(uuid.UUID) ([]string, error)) ([]string, error) {
+	if paths, err := read(runRow.ID); err != nil || len(paths) > 0 {
+		return paths, err
+	}
+	if runRow.DecomposedFrom != nil {
+		paths, err := read(*runRow.DecomposedFrom)
+		if err != nil {
+			return nil, err
+		}
+		if len(paths) > 0 {
+			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
+				"prompt: inherited "+channel+" from decomposition parent",
+				slog.String("child_run_id", runRow.ID.String()),
+				slog.String("parent_run_id", runRow.DecomposedFrom.String()),
+			)
+		}
+		return paths, nil
+	}
+	if runRow.ParentRunID == nil {
+		return nil, nil
+	}
+	paths, err := read(*runRow.ParentRunID)
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) > 0 {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
+			"prompt: inherited "+channel+" from retry/recovery parent",
+			slog.String("child_run_id", runRow.ID.String()),
+			slog.String("parent_run_id", runRow.ParentRunID.String()),
+		)
+	}
+	return paths, nil
 }
 
 // loadApprovalAddScopeFiles scans the run's approval_submitted audit entries
 // (newest-first) for the first entry where decision=="approve" and returns its
 // structured add_scope_files slice (#824). Returns nil when none is found.
-// Best-effort: WARN-logs and returns nil on any error.
+// Best-effort: WARN-logs and returns nil on any error. The implement prompt
+// reads the strict form (readApprovalAddScopeFiles, #6192 D92).
 //
 // A candidate row recorded off a PLAN stage is skipped (#2598,
 // approvalEntryStageIsPlan) and the scan continues to an older legitimate row.
 func (s *Server) loadApprovalAddScopeFiles(ctx context.Context, runID uuid.UUID) []string {
-	if s.cfg.AuditRepo == nil {
-		return nil
-	}
-	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
-	if err != nil {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "prompt: list approval_submitted for add_scope_files failed",
-			slog.String("run_id", runID.String()),
-			slog.String("error", err.Error()),
-		)
-		return nil
-	}
-	for i := len(entries) - 1; i >= 0; i-- {
+	paths, _ := s.readApprovalAddScopeFiles(ctx, runID, false)
+	return paths
+}
+
+// readApprovalAddScopeFiles is loadApprovalAddScopeFiles with the strict
+// selector (readApprovalScopeChannel): strict, a failed read is an
+// *approvalScopeReadError.
+func (s *Server) readApprovalAddScopeFiles(ctx context.Context, runID uuid.UUID, strict bool) ([]string, error) {
+	paths, err := readApprovalScopeChannel(s, ctx, runID, "add_scope_files", strict, func(raw []byte) ([]string, bool) {
 		var payload struct {
 			Decision      string   `json:"decision"`
 			AddScopeFiles []string `json:"add_scope_files"`
 		}
-		if err := json.Unmarshal(entries[i].Payload, &payload); err != nil {
-			continue
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return nil, false
 		}
-		if payload.Decision == "approve" && len(payload.AddScopeFiles) > 0 {
-			if !s.approvalEntryStageIsPlan(ctx, entries[i]) {
-				continue
-			}
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
-				"prompt: loaded structured add_scope_files for implement scope",
-				slog.String("run_id", runID.String()),
-				slog.Int("count", len(payload.AddScopeFiles)),
-			)
-			return payload.AddScopeFiles
-		}
+		return payload.AddScopeFiles, payload.Decision == "approve" && len(payload.AddScopeFiles) > 0
+	})
+	if len(paths) > 0 {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
+			"prompt: loaded structured add_scope_files for implement scope",
+			slog.String("run_id", runID.String()),
+			slog.Int("count", len(paths)),
+		)
 	}
-	return nil
+	return paths, err
 }
 
 // resolveApprovalAddScopeFiles is the SOLE fold source for approve-time
 // scope.files additions. Every consumer reads it: the enforced implement scope
-// (mergeStructuredScopeFiles, on both the dispatch and render prompt paths),
+// (mergeStructuredScopeFiles, on both the dispatch and render prompt paths,
+// through its strict form resolveApprovalAddScopeFilesStrict),
 // the agent-facing shown set (shownScopeFilesForPrompt), the reviewer drift
 // baseline (amendedScopeFilesForReview), and trace.go's
 // operator-deliberate-add provenance sets. It returns the FLAT add_scope_files
@@ -7952,19 +8165,46 @@ func (s *Server) loadApprovalAddScopeFiles(ctx context.Context, runID uuid.UUID)
 // THIS run's own slice — routing the per-slice channel through this one
 // function is what makes every consumer inherit it with no new call site to
 // miss. A run with no SliceIndex, or a slice with no recorded entry, unions
-// nothing and returns the identical result as before #2515.
+// nothing and returns the identical result as before #2515. Every read is
+// fail-open here: its callers (the shown set, the review baselines and trace
+// provenance) display or judge scope and serve none (#6192 D96).
 func (s *Server) resolveApprovalAddScopeFiles(ctx context.Context, runRow *run.Run) []string {
-	flat := s.resolveApprovalFlatAddScopeFiles(ctx, runRow)
-	slicePaths := s.resolveApprovalSliceAddScopeFiles(ctx, runRow)
+	paths, _ := s.composeApprovalAddScopeFiles(ctx, runRow, false)
+	return paths
+}
+
+// resolveApprovalAddScopeFilesStrict is resolveApprovalAddScopeFiles for the
+// implement prompt's enforced scope (#6192 D92): a failed flat add, slice
+// grant or slice move read (or a parent fallback read, or a stage lookup) is
+// an *approvalScopeReadError, and both prompt endpoints refuse on it. A
+// missing addition can serve a WIDER scope: subtractScopePaths keeps every
+// path when the removal would empty the add-less scope.
+func (s *Server) resolveApprovalAddScopeFilesStrict(ctx context.Context, runRow *run.Run) ([]string, error) {
+	return s.composeApprovalAddScopeFiles(ctx, runRow, true)
+}
+
+// composeApprovalAddScopeFiles is the shared body of the two add resolvers.
+func (s *Server) composeApprovalAddScopeFiles(ctx context.Context, runRow *run.Run, strict bool) ([]string, error) {
+	flat, err := s.resolveApprovalFlatAddScopeFiles(ctx, runRow, strict)
+	if err != nil {
+		return nil, err
+	}
+	slicePaths, err := s.readResolvedSliceAddScopeFiles(ctx, runRow, strict)
+	if err != nil {
+		return nil, err
+	}
 	// Destination side of the per-slice MOVE channel (#2596): the paths moved
 	// INTO this child's own slice. Routing them through THIS sole fold source is
 	// what makes every consumer — enforced scope, shown set, reviewer drift
 	// baseline, trace provenance — inherit the move's destination side with no new
 	// call site. gained is empty for a child that is not the destination of any
 	// recorded move, so a no-move run returns the identical result as before.
-	gained, _ := s.resolveApprovalSliceMoves(ctx, runRow)
+	gained, _, err := s.resolveApprovalSliceMoves(ctx, runRow, strict)
+	if err != nil {
+		return nil, err
+	}
 	if len(slicePaths) == 0 && len(gained) == 0 {
-		return flat
+		return flat, nil
 	}
 	seen := make(map[string]struct{}, len(flat)+len(slicePaths)+len(gained))
 	out := make([]string, 0, len(flat)+len(slicePaths)+len(gained))
@@ -7980,7 +8220,7 @@ func (s *Server) resolveApprovalAddScopeFiles(ctx context.Context, runRow *run.R
 	add(flat)
 	add(slicePaths)
 	add(gained)
-	return out
+	return out, nil
 }
 
 // resolveApprovalFlatAddScopeFiles returns the structured FLAT add_scope_files
@@ -7996,34 +8236,12 @@ func (s *Server) resolveApprovalAddScopeFiles(ctx context.Context, runRow *run.R
 // recovery implement stage too.
 //
 // Split out of resolveApprovalAddScopeFiles when the per-slice channel (#2515)
-// joined the fold; the walk itself is unchanged.
-func (s *Server) resolveApprovalFlatAddScopeFiles(ctx context.Context, runRow *run.Run) []string {
-	if paths := s.loadApprovalAddScopeFiles(ctx, runRow.ID); len(paths) > 0 {
-		return paths
-	}
-	if runRow.DecomposedFrom != nil {
-		paths := s.loadApprovalAddScopeFiles(ctx, *runRow.DecomposedFrom)
-		if len(paths) > 0 {
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
-				"prompt: inherited add_scope_files from decomposition parent",
-				slog.String("child_run_id", runRow.ID.String()),
-				slog.String("parent_run_id", runRow.DecomposedFrom.String()),
-			)
-		}
-		return paths
-	}
-	if runRow.ParentRunID == nil {
-		return nil
-	}
-	paths := s.loadApprovalAddScopeFiles(ctx, *runRow.ParentRunID)
-	if len(paths) > 0 {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
-			"prompt: inherited add_scope_files from retry/recovery parent",
-			slog.String("child_run_id", runRow.ID.String()),
-			slog.String("parent_run_id", runRow.ParentRunID.String()),
-		)
-	}
-	return paths
+// joined the fold; the walk is walkApprovalScopePaths. strict (#6192 D92)
+// returns a failed own or parent read; fail-open, each read degrades to none.
+func (s *Server) resolveApprovalFlatAddScopeFiles(ctx context.Context, runRow *run.Run, strict bool) ([]string, error) {
+	return s.walkApprovalScopePaths(ctx, runRow, "add_scope_files", func(id uuid.UUID) ([]string, error) {
+		return s.readApprovalAddScopeFiles(ctx, id, strict)
+	})
 }
 
 // loadApprovalSliceAddScopeFiles scans the run's approval_submitted audit
@@ -8031,43 +8249,41 @@ func (s *Server) resolveApprovalFlatAddScopeFiles(ctx context.Context, runRow *r
 // add_scope_files_to_slice map and returns it (#2515). The per-slice mirror of
 // loadApprovalAddScopeFiles; the map is CANONICAL index-keyed form (the gate
 // canonicalises before recording), so the key is strconv.Itoa(slice_index).
-// Best-effort: WARN-logs and returns nil on any error.
+// Best-effort: WARN-logs and returns nil on any error. The implement prompt
+// reads the strict form (readApprovalSliceAddScopeFiles, #6192 D92), and so
+// does a decomposed parent's fix-up union (parentSliceGrantRecords strict,
+// D96). Its one remaining caller, the approve-time cap gate's
+// effectiveScopePathSet, counts headroom and serves no scope, so it stays
+// fail-open.
 //
 // A candidate row recorded off a PLAN stage is skipped (#2598,
 // approvalEntryStageIsPlan) and the scan continues to an older legitimate row.
 func (s *Server) loadApprovalSliceAddScopeFiles(ctx context.Context, runID uuid.UUID) map[string][]string {
-	if s.cfg.AuditRepo == nil {
-		return nil
-	}
-	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
-	if err != nil {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "prompt: list approval_submitted for add_scope_files_to_slice failed",
-			slog.String("run_id", runID.String()),
-			slog.String("error", err.Error()),
-		)
-		return nil
-	}
-	for i := len(entries) - 1; i >= 0; i-- {
+	m, _ := s.readApprovalSliceAddScopeFiles(ctx, runID, false)
+	return m
+}
+
+// readApprovalSliceAddScopeFiles is loadApprovalSliceAddScopeFiles with the
+// strict selector (readApprovalScopeChannel).
+func (s *Server) readApprovalSliceAddScopeFiles(ctx context.Context, runID uuid.UUID, strict bool) (map[string][]string, error) {
+	m, err := readApprovalScopeChannel(s, ctx, runID, "add_scope_files_to_slice", strict, func(raw []byte) (map[string][]string, bool) {
 		var payload struct {
 			Decision             string              `json:"decision"`
 			AddScopeFilesToSlice map[string][]string `json:"add_scope_files_to_slice"`
 		}
-		if err := json.Unmarshal(entries[i].Payload, &payload); err != nil {
-			continue
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return nil, false
 		}
-		if payload.Decision == "approve" && len(payload.AddScopeFilesToSlice) > 0 {
-			if !s.approvalEntryStageIsPlan(ctx, entries[i]) {
-				continue
-			}
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
-				"prompt: loaded per-slice add_scope_files for implement scope",
-				slog.String("run_id", runID.String()),
-				slog.Int("slice_count", len(payload.AddScopeFilesToSlice)),
-			)
-			return payload.AddScopeFilesToSlice
-		}
+		return payload.AddScopeFilesToSlice, payload.Decision == "approve" && len(payload.AddScopeFilesToSlice) > 0
+	})
+	if len(m) > 0 {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
+			"prompt: loaded per-slice add_scope_files for implement scope",
+			slog.String("run_id", runID.String()),
+			slog.Int("slice_count", len(m)),
+		)
 	}
-	return nil
+	return m, err
 }
 
 // resolveApprovalSliceAddScopeFiles returns the per-slice add_scope_files paths
@@ -8089,21 +8305,34 @@ func (s *Server) loadApprovalSliceAddScopeFiles(ctx context.Context, runID uuid.
 // FULL declared scope, and folding the union there would widen its scope beyond
 // what any single slice was granted. An out-of-range persisted SliceIndex
 // likewise folds nothing (no such key) rather than falling back to another
-// slice's paths.
+// slice's paths. Fail-open; the implement prompt reads it strictly through
+// resolveApprovalAddScopeFilesStrict (#6192 D92).
 func (s *Server) resolveApprovalSliceAddScopeFiles(ctx context.Context, runRow *run.Run) []string {
+	paths, _ := s.readResolvedSliceAddScopeFiles(ctx, runRow, false)
+	return paths
+}
+
+// readResolvedSliceAddScopeFiles is resolveApprovalSliceAddScopeFiles' body;
+// strict, a failed own or parent read is returned.
+func (s *Server) readResolvedSliceAddScopeFiles(ctx context.Context, runRow *run.Run, strict bool) ([]string, error) {
 	if runRow.DecomposedFrom == nil || runRow.SliceIndex == nil {
-		return nil
+		return nil, nil
 	}
-	m := s.loadApprovalSliceAddScopeFiles(ctx, runRow.ID)
-	if len(m) == 0 {
-		m = s.loadApprovalSliceAddScopeFiles(ctx, *runRow.DecomposedFrom)
+	m, err := s.readApprovalSliceAddScopeFiles(ctx, runRow.ID, strict)
+	if err != nil {
+		return nil, err
 	}
 	if len(m) == 0 {
-		return nil
+		if m, err = s.readApprovalSliceAddScopeFiles(ctx, *runRow.DecomposedFrom, strict); err != nil {
+			return nil, err
+		}
+	}
+	if len(m) == 0 {
+		return nil, nil
 	}
 	paths := m[strconv.Itoa(*runRow.SliceIndex)]
 	if len(paths) == 0 {
-		return nil
+		return nil, nil
 	}
 	s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
 		"prompt: folded per-slice add_scope_files for this child's own slice",
@@ -8111,7 +8340,7 @@ func (s *Server) resolveApprovalSliceAddScopeFiles(ctx context.Context, runRow *
 		slog.Int("slice_index", *runRow.SliceIndex),
 		slog.Int("count", len(paths)),
 	)
-	return paths
+	return paths, nil
 }
 
 // loadApprovalSliceMoveScopeFiles scans the run's approval_submitted audit
@@ -8121,43 +8350,38 @@ func (s *Server) resolveApprovalSliceAddScopeFiles(ctx context.Context, runRow *
 // DESTINATION form (the gate canonicalises before recording), so the key is
 // strconv.Itoa(destination_slice_index). Best-effort: WARN-logs and returns nil
 // on any error. A second approve carrying a non-empty map SUPERSEDES an earlier
-// one (newest-first, first-wins), matching every sibling channel.
+// one (newest-first, first-wins), matching every sibling channel. The
+// implement prompt reads the strict form (readApprovalSliceMoveScopeFiles,
+// #6192 D92).
 //
 // A candidate row recorded off a PLAN stage is skipped (#2598,
 // approvalEntryStageIsPlan) and the scan continues to an older legitimate row.
 func (s *Server) loadApprovalSliceMoveScopeFiles(ctx context.Context, runID uuid.UUID) map[string][]string {
-	if s.cfg.AuditRepo == nil {
-		return nil
-	}
-	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
-	if err != nil {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "prompt: list approval_submitted for move_scope_files_to_slice failed",
-			slog.String("run_id", runID.String()),
-			slog.String("error", err.Error()),
-		)
-		return nil
-	}
-	for i := len(entries) - 1; i >= 0; i-- {
+	m, _ := s.readApprovalSliceMoveScopeFiles(ctx, runID, false)
+	return m
+}
+
+// readApprovalSliceMoveScopeFiles is loadApprovalSliceMoveScopeFiles with the
+// strict selector (readApprovalScopeChannel).
+func (s *Server) readApprovalSliceMoveScopeFiles(ctx context.Context, runID uuid.UUID, strict bool) (map[string][]string, error) {
+	m, err := readApprovalScopeChannel(s, ctx, runID, "move_scope_files_to_slice", strict, func(raw []byte) (map[string][]string, bool) {
 		var payload struct {
 			Decision              string              `json:"decision"`
 			MoveScopeFilesToSlice map[string][]string `json:"move_scope_files_to_slice"`
 		}
-		if err := json.Unmarshal(entries[i].Payload, &payload); err != nil {
-			continue
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return nil, false
 		}
-		if payload.Decision == "approve" && len(payload.MoveScopeFilesToSlice) > 0 {
-			if !s.approvalEntryStageIsPlan(ctx, entries[i]) {
-				continue
-			}
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
-				"prompt: loaded per-slice move_scope_files for implement scope",
-				slog.String("run_id", runID.String()),
-				slog.Int("slice_count", len(payload.MoveScopeFilesToSlice)),
-			)
-			return payload.MoveScopeFilesToSlice
-		}
+		return payload.MoveScopeFilesToSlice, payload.Decision == "approve" && len(payload.MoveScopeFilesToSlice) > 0
+	})
+	if len(m) > 0 {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
+			"prompt: loaded per-slice move_scope_files for implement scope",
+			slog.String("run_id", runID.String()),
+			slog.Int("slice_count", len(m)),
+		)
 	}
-	return nil
+	return m, err
 }
 
 // resolveApprovalSliceMoves returns the two sides of the per-slice MOVE channel
@@ -8175,16 +8399,27 @@ func (s *Server) loadApprovalSliceMoveScopeFiles(ctx context.Context, runID uuid
 // key. lost is deliberately NOT filtered against this slice's declared scope:
 // subtracting a path this slice never owned is a harmless no-op on a set
 // difference, so no plan re-read is needed to compute it.
-func (s *Server) resolveApprovalSliceMoves(ctx context.Context, runRow *run.Run) (gained, lost []string) {
+//
+// The implement prompt reads both sides strictly (#6192 D92):
+// requireDecomposedScope for lost and resolveApprovalAddScopeFilesStrict for
+// gained, because a missing lost side would serve the moved-away path and its
+// *_test.go sibling to the source slice. strict returns a failed own or parent
+// read; fail-open (resolveApprovalAddScopeFiles), each read degrades to none.
+func (s *Server) resolveApprovalSliceMoves(ctx context.Context, runRow *run.Run, strict bool) (gained, lost []string, err error) {
 	if runRow.DecomposedFrom == nil || runRow.SliceIndex == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	m := s.loadApprovalSliceMoveScopeFiles(ctx, runRow.ID)
-	if len(m) == 0 {
-		m = s.loadApprovalSliceMoveScopeFiles(ctx, *runRow.DecomposedFrom)
+	m, err := s.readApprovalSliceMoveScopeFiles(ctx, runRow.ID, strict)
+	if err != nil {
+		return nil, nil, err
 	}
 	if len(m) == 0 {
-		return nil, nil
+		if m, err = s.readApprovalSliceMoveScopeFiles(ctx, *runRow.DecomposedFrom, strict); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(m) == 0 {
+		return nil, nil, nil
 	}
 	ownKey := strconv.Itoa(*runRow.SliceIndex)
 	gained = m[ownKey]
@@ -8206,87 +8441,106 @@ func (s *Server) resolveApprovalSliceMoves(ctx context.Context, runRow *run.Run)
 			slog.Int("lost", len(lost)),
 		)
 	}
-	return gained, lost
+	return gained, lost, nil
+}
+
+// loadApprovalRemoveScopeFilesFailOpen is loadApprovalRemoveScopeFiles'
+// fail-open form for the consumers that are not the implement scope: the
+// acceptance prompt's dropped-path context, the advisory overlayOverlapScope
+// and the review baseline's walk (resolveApprovalRemoveScopeFiles). It
+// WARN-logs and returns nil on a read error, and folds a row whose stage
+// lookup failed (approvalEntryStageIsPlan).
+func (s *Server) loadApprovalRemoveScopeFilesFailOpen(ctx context.Context, runID uuid.UUID) []string {
+	paths, _ := s.readApprovalRemoveScopeFiles(ctx, runID, false)
+	return paths
 }
 
 // loadApprovalRemoveScopeFiles scans the run's approval_submitted audit
 // entries (newest-first) for the first approve carrying remove_scope_files and
 // returns its paths (#1726). The inverse of loadApprovalAddScopeFiles: the
-// prompt builder subtracts these from the effective scope. Best-effort:
-// WARN-logs and returns nil on any error.
+// prompt builder subtracts these from the effective scope. It is the strict
+// read (#6192 H1, D92): a list error or a failed stage lookup is an
+// *approvalScopeReadError (errApprovalScopeUnreadable); a genuinely absent
+// removal (no matching row, or no audit repository) is nil with no error.
 //
 // A candidate row recorded off a PLAN stage is skipped (#2598,
-// approvalEntryStageIsPlan) and the scan continues to an older legitimate row.
-func (s *Server) loadApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UUID) []string {
-	if s.cfg.AuditRepo == nil {
-		return nil
-	}
-	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
-	if err != nil {
-		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "prompt: list approval_submitted for remove_scope_files failed",
-			slog.String("run_id", runID.String()),
-			slog.String("error", err.Error()),
-		)
-		return nil
-	}
-	for i := len(entries) - 1; i >= 0; i-- {
+// approvalEntryStageIsPlanStrict) and the scan continues to an older legitimate row.
+func (s *Server) loadApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UUID) ([]string, error) {
+	return s.readApprovalRemoveScopeFiles(ctx, runID, true)
+}
+
+// readApprovalRemoveScopeFiles is the remove_scope_files read with the strict
+// selector (readApprovalScopeChannel).
+func (s *Server) readApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UUID, strict bool) ([]string, error) {
+	paths, err := readApprovalScopeChannel(s, ctx, runID, "remove_scope_files", strict, func(raw []byte) ([]string, bool) {
 		var payload struct {
 			Decision         string   `json:"decision"`
 			RemoveScopeFiles []string `json:"remove_scope_files"`
 		}
-		if err := json.Unmarshal(entries[i].Payload, &payload); err != nil {
-			continue
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return nil, false
 		}
-		if payload.Decision == "approve" && len(payload.RemoveScopeFiles) > 0 {
-			if !s.approvalEntryStageIsPlan(ctx, entries[i]) {
-				continue
-			}
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
-				"prompt: loaded structured remove_scope_files for implement scope",
-				slog.String("run_id", runID.String()),
-				slog.Int("count", len(payload.RemoveScopeFiles)),
-			)
-			return payload.RemoveScopeFiles
-		}
-	}
-	return nil
-}
-
-// resolveApprovalRemoveScopeFiles returns the structured remove_scope_files
-// paths for an implement-stage prompt, resolving across the decomposition
-// fan-out boundary (#1726, mirroring resolveApprovalAddScopeFiles / #824). It
-// reads the run's own approval_submitted entries first; for a decomposed child
-// with no gate of its own that yields nil, so it falls back to the PARENT
-// run's paths so removals reach implement-only decomposed children. CI-retry /
-// category-B recovery children carry ParentRunID and get the same single-level
-// fallback.
-func (s *Server) resolveApprovalRemoveScopeFiles(ctx context.Context, runRow *run.Run) []string {
-	if paths := s.loadApprovalRemoveScopeFiles(ctx, runRow.ID); len(paths) > 0 {
-		return paths
-	}
-	if runRow.DecomposedFrom != nil {
-		paths := s.loadApprovalRemoveScopeFiles(ctx, *runRow.DecomposedFrom)
-		if len(paths) > 0 {
-			s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
-				"prompt: inherited remove_scope_files from decomposition parent",
-				slog.String("child_run_id", runRow.ID.String()),
-				slog.String("parent_run_id", runRow.DecomposedFrom.String()),
-			)
-		}
-		return paths
-	}
-	if runRow.ParentRunID == nil {
-		return nil
-	}
-	paths := s.loadApprovalRemoveScopeFiles(ctx, *runRow.ParentRunID)
+		return payload.RemoveScopeFiles, payload.Decision == "approve" && len(payload.RemoveScopeFiles) > 0
+	})
 	if len(paths) > 0 {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo,
-			"prompt: inherited remove_scope_files from retry/recovery parent",
-			slog.String("child_run_id", runRow.ID.String()),
-			slog.String("parent_run_id", runRow.ParentRunID.String()),
+			"prompt: loaded structured remove_scope_files for implement scope",
+			slog.String("run_id", runID.String()),
+			slog.Int("count", len(paths)),
 		)
 	}
+	return paths, err
+}
+
+// resolveApprovalRemoveScopeFiles is resolveApprovalRemoveScopeFilesStrict's
+// fail-open form for the review baseline (parentFanOutScopeForReview): each
+// read degrades to no removal, as before #6192 H1. The implement prompt never
+// reads it.
+func (s *Server) resolveApprovalRemoveScopeFiles(ctx context.Context, runRow *run.Run) []string {
+	paths, _ := s.walkApprovalScopePaths(ctx, runRow, "remove_scope_files", func(id uuid.UUID) ([]string, error) {
+		return s.loadApprovalRemoveScopeFilesFailOpen(ctx, id), nil
+	})
 	return paths
+}
+
+// resolveApprovalRemoveScopeFilesStrict returns the structured
+// remove_scope_files paths for an implement-stage prompt, resolving across the
+// decomposition fan-out boundary (#1726, mirroring resolveApprovalAddScopeFiles
+// / #824). It reads the run's own approval_submitted entries first; for a
+// decomposed child with no gate of its own that yields nil, so it falls back to
+// the PARENT run's paths so removals reach implement-only decomposed children.
+// CI-retry / category-B recovery children carry ParentRunID and get the same
+// single-level fallback. A failed read on the run or on that parent is an
+// *approvalScopeReadError (#6192 H1): both prompt endpoints refuse on it
+// rather than serve the removal unsubtracted.
+func (s *Server) resolveApprovalRemoveScopeFilesStrict(ctx context.Context, runRow *run.Run) ([]string, error) {
+	return s.walkApprovalScopePaths(ctx, runRow, "remove_scope_files", func(id uuid.UUID) ([]string, error) {
+		return s.loadApprovalRemoveScopeFiles(ctx, id)
+	})
+}
+
+// writeScopeApprovalUnreadable is both prompt endpoints' refusal when an
+// approval read feeding the implement scope fails (#6192 H1, D92: the
+// add_scope_files, remove_scope_files, add_scope_files_to_slice or
+// move_scope_files_to_slice read, on the run or its inherited parent, or a
+// candidate row's stage lookup): 503 scope_approval_unreadable, retryable (the
+// runner's FetchPrompt retries a 5xx); the message names the failed read (the
+// channel, or the stage lookup), never its cause. scope_removal_unreadable,
+// the code the removal-only refusal carried, is a documented alias of this
+// code. No scope set is served. The read cause rides internalCauseKey
+// (operator log only).
+func (s *Server) writeScopeApprovalUnreadable(w http.ResponseWriter, r *http.Request, runID uuid.UUID, err error) {
+	read := "an approval_submitted read"
+	var readErr *approvalScopeReadError
+	if errors.As(err, &readErr) {
+		read = "the approval_submitted " + readErr.channel + " read"
+		if readErr.channel == approvalStageLookupChannel {
+			read = "an approval_submitted row's stage lookup"
+		}
+	}
+	s.writeError(w, r, http.StatusServiceUnavailable, "scope_approval_unreadable",
+		read+" failed, so the implement scope is not served; retry the prompt fetch",
+		map[string]any{"run_id": runID.String(), "retryable": true, internalCauseKey: err.Error()})
 }
 
 // loadApprovalBindingAssertions scans the run's approval_submitted audit
@@ -8366,14 +8620,17 @@ func (s *Server) resolveApprovalBindingAssertions(ctx context.Context, runRow *r
 }
 
 // Strict scope evidence for the watch clearance (E5717.1, #6036 R1, S2, V11).
-// The legacy loaders above are best-effort for the prompt path: a read failure
-// logs and yields nothing, a malformed plan walks to the parent, and a stage
-// lookup that cannot be verified folds the approval entry. The clearance must
-// never read "no scope" or "path removed" from a failed read, because either
-// can turn an overlap into a clearance. The clearance* loaders below mirror the
-// legacy scans exactly but return an error on every degraded branch;
-// clearanceResolveScope (scope_overlap.go) maps the error to evidence. The
-// legacy loaders are unchanged, so the prompt path is byte-identical.
+// The legacy plan loader above is best-effort for the prompt path (a malformed
+// plan walks to the parent). The prompt's approval scope reads fail closed on a
+// list error or a failed stage lookup (readApprovalScopeChannel, #6192 D92)
+// but still fold a row whose stage is missing or has no stage_id. The
+// clearance must never read "no scope" or "path removed" from a failed read,
+// because either can turn an overlap into a clearance. The clearance* loaders
+// below mirror those scans but return an error on every degraded branch;
+// clearanceResolveScope (scope_overlap.go) maps the error to evidence. The plan
+// walk takes the run ROW and admits each parent through clearanceInheritedRun
+// (same tenant and repository), and the four approval scope channels come from
+// ONE strict approval_submitted read, clearanceLoadApprovalScope (#6192).
 var (
 	// errClearanceScopeUnresolved: a repository the read needs is not wired
 	// (nil ArtifactRepo, RunRepo or AuditRepo) or the parent walk hit its
@@ -8394,33 +8651,36 @@ var (
 )
 
 // clearanceLoadApprovedPlanForRun is loadApprovedPlanForRun's strict twin: the
-// same ParentRunID walk bounded by retryPlanChainDepth, but a nil ArtifactRepo
-// or RunRepo and a depth cap are errClearanceScopeUnresolved, a malformed plan
-// is errClearancePlanMalformed (never a walk to the parent), and a GetRun
-// error is returned. (nil, nil) means no plan anywhere on the walk.
-func (s *Server) clearanceLoadApprovedPlanForRun(ctx context.Context, runID uuid.UUID) (*plan.Plan, error) {
+// same ParentRunID walk bounded by retryPlanChainDepth, starting at the run
+// ROW, but every hop to a parent first passes clearanceInheritedRun against
+// the ORIGIN run (same tenant under overlapSameTenant, same repository), so a
+// foreign parent's stages and plan are never read (#6192). A nil ArtifactRepo
+// or RunRepo, a refused parent and a depth cap are errClearanceScopeUnresolved,
+// a malformed plan is errClearancePlanMalformed (never a walk to the parent),
+// and a GetRun error is returned. (nil, nil) means no plan anywhere on the walk.
+func (s *Server) clearanceLoadApprovedPlanForRun(ctx context.Context, runRow *run.Run) (*plan.Plan, error) {
 	if s.cfg.ArtifactRepo == nil || s.cfg.RunRepo == nil {
 		return nil, errClearanceScopeUnresolved
 	}
-	current := runID
+	current := runRow
 	for depth := 0; depth < retryPlanChainDepth; depth++ {
-		p, found, err := s.clearanceTryLoadPlanForRun(ctx, current)
+		p, found, err := s.clearanceTryLoadPlanForRun(ctx, current.ID)
 		if err != nil {
 			return nil, err
 		}
 		if found {
 			return p, nil
 		}
-		runRow, err := s.cfg.RunRepo.GetRun(ctx, current)
-		if err != nil {
-			return nil, fmt.Errorf("get run for parent walk: %w", err)
-		}
-		if runRow.ParentRunID == nil {
+		if current.ParentRunID == nil {
 			return nil, nil
 		}
-		current = *runRow.ParentRunID
+		parent, err := s.clearanceInheritedRun(ctx, runRow, *current.ParentRunID)
+		if err != nil {
+			return nil, fmt.Errorf("parent walk: %w", err)
+		}
+		current = parent
 	}
-	return nil, fmt.Errorf("%w: parent walk from run %s hit depth cap %d", errClearanceScopeUnresolved, runID, retryPlanChainDepth)
+	return nil, fmt.Errorf("%w: parent walk from run %s hit depth cap %d", errClearanceScopeUnresolved, runRow.ID, retryPlanChainDepth)
 }
 
 // clearanceTryLoadPlanForRun is tryLoadPlanForRun's strict twin: it picks the
@@ -8495,56 +8755,77 @@ func (s *Server) clearanceApprovalEntryStageIsPlan(ctx context.Context, entry *a
 	return stage.Type == run.StageTypePlan, nil
 }
 
-// clearanceLoadApprovalAddScopeFiles is loadApprovalAddScopeFiles' strict
-// twin; see clearanceLoadApprovalScopeField.
-func (s *Server) clearanceLoadApprovalAddScopeFiles(ctx context.Context, runID uuid.UUID) ([]string, error) {
-	return s.clearanceLoadApprovalScopeField(ctx, runID, false)
+// clearanceApprovalScope is the four scope channels one approval_submitted
+// read yields: the flat add_scope_files and remove_scope_files, and the
+// per-slice add_scope_files_to_slice and move_scope_files_to_slice maps.
+type clearanceApprovalScope struct {
+	add, remove         []string
+	sliceAdd, sliceMove map[string][]string
 }
 
-// clearanceLoadApprovalRemoveScopeFiles is loadApprovalRemoveScopeFiles'
-// strict twin; see clearanceLoadApprovalScopeField.
-func (s *Server) clearanceLoadApprovalRemoveScopeFiles(ctx context.Context, runID uuid.UUID) ([]string, error) {
-	return s.clearanceLoadApprovalScopeField(ctx, runID, true)
-}
-
-// clearanceLoadApprovalScopeField runs the legacy newest-first scan for the
-// first approve entry with a non-empty add_scope_files (remove false) or
-// remove_scope_files (remove true) recorded on a plan stage. A nil AuditRepo
-// is errClearanceScopeUnresolved, a list error is returned wrapped, an
-// undecodable payload is errClearanceApprovalUndecodable and an unverifiable
-// stage is errClearanceStageUnverifiable; none of them is "no paths".
-func (s *Server) clearanceLoadApprovalScopeField(ctx context.Context, runID uuid.UUID, remove bool) ([]string, error) {
+// clearanceLoadApprovalScope is the strict twin of loadApprovalAddScopeFiles,
+// loadApprovalRemoveScopeFiles, loadApprovalSliceAddScopeFiles and
+// loadApprovalSliceMoveScopeFiles in ONE read (#6192): one
+// ListForRunByCategory(approval_submitted), scanned newest-first. Each channel
+// takes the first decision=approve entry carrying it non-empty whose stage
+// clearanceApprovalEntryStageIsPlan confirms (the legacy per-channel rule).
+// The stage is verified once per entry, and only when the entry carries a
+// still-unresolved channel; the scan stops once all four resolve. A nil
+// AuditRepo is errClearanceScopeUnresolved, a list error is returned wrapped,
+// an undecodable payload met before every channel resolves is
+// errClearanceApprovalUndecodable (so an older undecodable row past one
+// channel's first match still fails the read) and an unverifiable stage is
+// errClearanceStageUnverifiable; none of them is "no paths".
+func (s *Server) clearanceLoadApprovalScope(ctx context.Context, runID uuid.UUID) (clearanceApprovalScope, error) {
+	var out clearanceApprovalScope
 	if s.cfg.AuditRepo == nil {
-		return nil, fmt.Errorf("%w: no audit repository", errClearanceScopeUnresolved)
+		return out, fmt.Errorf("%w: no audit repository", errClearanceScopeUnresolved)
 	}
 	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "approval_submitted")
 	if err != nil {
-		return nil, fmt.Errorf("list approval_submitted for run %s: %w", runID, err)
+		return out, fmt.Errorf("list approval_submitted for run %s: %w", runID, err)
 	}
-	for i := len(entries) - 1; i >= 0; i-- {
+	var addDone, removeDone, sliceAddDone, sliceMoveDone bool
+	for i := len(entries) - 1; i >= 0 && (!addDone || !removeDone || !sliceAddDone || !sliceMoveDone); i-- {
 		var payload struct {
-			Decision         string   `json:"decision"`
-			AddScopeFiles    []string `json:"add_scope_files"`
-			RemoveScopeFiles []string `json:"remove_scope_files"`
+			Decision              string              `json:"decision"`
+			AddScopeFiles         []string            `json:"add_scope_files"`
+			RemoveScopeFiles      []string            `json:"remove_scope_files"`
+			AddScopeFilesToSlice  map[string][]string `json:"add_scope_files_to_slice"`
+			MoveScopeFilesToSlice map[string][]string `json:"move_scope_files_to_slice"`
 		}
 		if err := json.Unmarshal(entries[i].Payload, &payload); err != nil {
-			return nil, fmt.Errorf("%w: entry %s: %v", errClearanceApprovalUndecodable, entries[i].ID, err)
+			return clearanceApprovalScope{}, fmt.Errorf("%w: entry %s: %v", errClearanceApprovalUndecodable, entries[i].ID, err)
 		}
-		paths := payload.AddScopeFiles
-		if remove {
-			paths = payload.RemoveScopeFiles
+		if payload.Decision != "approve" {
+			continue
 		}
-		if payload.Decision != "approve" || len(paths) == 0 {
+		takeAdd := !addDone && len(payload.AddScopeFiles) > 0
+		takeRemove := !removeDone && len(payload.RemoveScopeFiles) > 0
+		takeSliceAdd := !sliceAddDone && len(payload.AddScopeFilesToSlice) > 0
+		takeSliceMove := !sliceMoveDone && len(payload.MoveScopeFilesToSlice) > 0
+		if !takeAdd && !takeRemove && !takeSliceAdd && !takeSliceMove {
 			continue
 		}
 		isPlan, err := s.clearanceApprovalEntryStageIsPlan(ctx, entries[i])
 		if err != nil {
-			return nil, err
+			return clearanceApprovalScope{}, err
 		}
 		if !isPlan {
 			continue
 		}
-		return paths, nil
+		if takeAdd {
+			out.add, addDone = payload.AddScopeFiles, true
+		}
+		if takeRemove {
+			out.remove, removeDone = payload.RemoveScopeFiles, true
+		}
+		if takeSliceAdd {
+			out.sliceAdd, sliceAddDone = payload.AddScopeFilesToSlice, true
+		}
+		if takeSliceMove {
+			out.sliceMove, sliceMoveDone = payload.MoveScopeFilesToSlice, true
+		}
 	}
-	return nil, nil
+	return out, nil
 }

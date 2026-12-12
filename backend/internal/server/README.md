@@ -138,6 +138,7 @@ This README is an INDEX (split 2026-10-29). Each section below lives, verbatim, 
 - Per-wave integration guard + `base_branch` derivation (`decomposition_dispatch_guard.go`, E50.13 / #2363)
 - Decomposed-parent fix-up policy increment (#4391)
 - Decomposed-parent review scope baseline (#4425)
+- Watch clearance effective scope (`scope_overlap.go::clearanceResolveScope`, [#6192](https://github.com/kuhlman-labs/fishhawk/issues/6192)): the strict, read-only lifetime copy of implement's scope composition behind the watch clearance and the watch-status `cross_campaign_overlap` section; never narrower than served scope, unknown where it cannot mirror implement
 - Concurrency-group promote (`stage_concurrency_promote.go`, E83.81 / [#4191](https://github.com/kuhlman-labs/fishhawk/issues/4191))
 - Head-of-line admission (`stage_concurrency_head_of_line.go`, ADR-094 A7 / [#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683))
 - Stage terminal-wait long-poll (#1252, E24.X)
