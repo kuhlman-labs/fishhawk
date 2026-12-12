@@ -182,8 +182,14 @@ func (s *Server) loadSeatAnchor(w http.ResponseWriter, r *http.Request, a firsto
 // or a seat) is refused 403 first_officer_attach_requires_human; a delegated
 // operator-agent attach waits for an operator_agent grant. While the anchor
 // repository has a SITTING captain only that subject may act (403
-// first_officer_attach_not_captain); a vacant or unreadable seat admits any
-// human write:approvals holder, and the basis is recorded on the audit row.
+// first_officer_attach_not_captain); a vacant seat admits any human
+// write:approvals holder, and the basis is recorded on the audit row. The
+// record is the REPOSITORY partition's (#6207). With a CaptainStore wired, an
+// unavailable record NEVER admits (C2): a partition-resolution failure or an
+// unreadable record is 503 captain_partition_unavailable, and a repository
+// partition not visible to the anchor's account is 403 account_forbidden,
+// both before any token or audit row. Only a deployment with no captain
+// record surface at all (no CaptainStore) admits on basis unavailable.
 func (s *Server) authorizeSeatCaptainAct(w http.ResponseWriter, r *http.Request, rec *seatAnchorRecord) (string, bool) {
 	caller := IdentityFrom(r.Context()).Subject
 	if isAgentSubject(caller) {
@@ -192,7 +198,16 @@ func (s *Server) authorizeSeatCaptainAct(w http.ResponseWriter, r *http.Request,
 			map[string]any{"subject": caller})
 		return "", false
 	}
-	captainSubject, _, basis := s.currentCaptain(r.Context(), parseAccountUUID(rec.accountID), rec.repo)
+	captainSubject, _, basis, err := s.readCurrentCaptain(r.Context(), parseAccountUUID(rec.accountID), rec.repo)
+	if basis == captainBasisUnavailable && !errors.Is(err, errCaptainStoreUnwired) {
+		if errors.Is(err, errCaptainPartitionNotVisible) {
+			s.writeError(w, r, http.StatusForbidden, "account_forbidden",
+				"this repository's captain record belongs to a different workspace account", nil)
+			return "", false
+		}
+		s.writeCaptainPartitionUnavailable(w, r, rec.repo, err)
+		return "", false
+	}
 	if basis == captainBasisCaptain && captainSubject != caller {
 		s.writeError(w, r, http.StatusForbidden, "first_officer_attach_not_captain",
 			"a captain is seated on this repository; only the captain may attach or retire its first-officer seat",

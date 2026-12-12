@@ -75,6 +75,40 @@ type CaptainState struct {
 	History        []CaptainHistoryEntry `json:"history" jsonschema:"the newest captain chain entries, ascending"`
 	HistoryTotal   int                   `json:"history_total" jsonschema:"how many captain entries the chain holds for this repo"`
 	SkippedEntries int                   `json:"skipped_entries"`
+	Partition      *CaptainPartition     `json:"partition,omitempty" jsonschema:"the repository partition the record above is read from, and the captain records for this repository in OTHER partitions (strays). Absent only against a backend predating #6207"`
+}
+
+// CaptainPartition mirrors the GET /v0/captain partition block (#6207,
+// Captain ruling D89): the captain record is keyed by the REPOSITORY's
+// partition — the workspace account of the installation that maps the
+// repository, else untenanted — never by the caller's account or the newest
+// run. Strays are SURFACING ONLY: the backend never folds them into the record
+// and never mutates the audit chain to reconcile them.
+type CaptainPartition struct {
+	Record    string                  `json:"record" jsonschema:"the repository partition the record is read from: untenanted or account"`
+	AccountID string                  `json:"account_id,omitempty" jsonschema:"the workspace account UUID of the repository partition; present only when record is account"`
+	Basis     string                  `json:"basis" jsonschema:"how the repository partition was resolved: installation_account (a registered installation maps the repository to an account), installation_unregistered (the installation is not registered to an account), app_not_installed (no installation maps the repository) or mapping_unwired (this server resolves no installation mapping, so every repository is untenanted)"`
+	Strays    []CaptainPartitionStray `json:"strays" jsonschema:"captain records for this repository in OTHER partitions the caller may see, newest last_sequence first. A stray is NEVER the captain: re-claim in the repository partition to reconcile. Every stray is counted; at the floor tier up to 3 are listed and elisions names the exact number dropped"`
+}
+
+// CaptainPartitionStray mirrors one stray: a captain record for the repository
+// in a partition OTHER than the repository's (#6207). It is NEVER the
+// captain. Approval condition C8: the partition kind, entry count and last
+// sequence reach every caller the backend admits; account_id and the derived
+// captain subject reach only a caller in that partition's account or an
+// operator-scoped token, and are otherwise withheld with redacted=true and a
+// redaction_note naming the credential that can read them. agrees_with_record
+// is withheld with them, because agreement with a known record captain would
+// disclose the withheld subject.
+type CaptainPartitionStray struct {
+	Partition        string  `json:"partition" jsonschema:"the stray's partition: untenanted or account"`
+	AccountID        string  `json:"account_id,omitempty" jsonschema:"the stray partition's workspace account UUID; present only when partition is account and the caller may read it"`
+	Captain          *string `json:"captain" jsonschema:"the captain subject derived from the stray partition's chain — NEVER the repository's captain; null when that partition's seat is vacant or the value is redacted"`
+	Entries          int     `json:"entries" jsonschema:"how many captain chain entries the stray partition holds for this repository"`
+	LastSequence     int64   `json:"last_sequence" jsonschema:"the audit sequence of the stray partition's newest captain entry"`
+	AgreesWithRecord *bool   `json:"agrees_with_record" jsonschema:"true when the stray's captain subject equals the record's (both vacant counts as agreement); null when redacted"`
+	Redacted         bool    `json:"redacted,omitempty" jsonschema:"true when account_id, captain and agrees_with_record are withheld from this caller (approval condition C8)"`
+	RedactionNote    string  `json:"redaction_note,omitempty" jsonschema:"set only when redacted: names the credential that can read the withheld fields"`
 }
 
 // CaptainVerbResult mirrors every POST verb's 200 body.
@@ -108,7 +142,8 @@ action needs write:approvals and is REFUSED for agent and delegated identities
 hand over or claim the seat.
 
 Actions (each appends exactly ONE audit chain entry, atomically):
-  - read (default): current captain, pending offer, last captain, history.
+  - read (default): current captain, pending offer, last captain, history,
+    and the partition block with its strays.
   - offer (+successor): the sitting captain offers the seat.
   - withdraw: the captain who made the offer withdraws it.
   - accept: the named successor accepts and becomes captain.
@@ -123,14 +158,28 @@ identity_verified and claim_verified are separate: the first says the subject
 is provider-qualified, the second says a claim was checked against a real
 predicate.
 
+PARTITION (#6207): the record is keyed by the REPOSITORY's partition (the
+workspace account of the installation that maps the repository, else
+untenanted), never by your credential's account. read returns partition
+{record, account_id, basis, strays[]}: strays are captain records for this
+repository in OTHER partitions. A stray is NEVER the captain; re-claim in the
+repository partition to reconcile. A stray's account_id and captain are
+redacted (redacted=true, redaction_note names the credential that can read
+them) unless your credential is in that account or operator-scoped. Every
+stray is counted; up to 3 are listed when the result is reduced to the floor.
+
 Tool errors: repo missing; unknown action; successor on a non-offer action;
 authentication_required (401); insufficient_scope (403);
 captain_agent_identity_refused / captain_not_captain / captain_not_offerer /
 captain_offer_successor_mismatch / captain_predicate_rejected (403);
-captain_no_captain / captain_no_offer / captain_exists /
-captain_self_handover (409); captain_successor_required /
+account_forbidden (403, read: the record belongs to another workspace
+account); captain_no_captain / captain_no_offer / captain_exists /
+captain_self_handover (409); captain_partition_mismatch (409, a verb: your
+credential's partition differs from the repository's; details.remedy names
+the credential to retry with — nothing was recorded); captain_successor_required /
 validation_failed (400); captain_predicate_undeterminable (422);
-captain_unconfigured (501).
+captain_unconfigured (501); captain_partition_unavailable (503, the
+repository partition could not be resolved; nothing was recorded).
 `),
 	}, resolver.captain)
 }
@@ -185,7 +234,10 @@ func (r *runResolver) captain(ctx context.Context, req *mcp.CallToolRequest, in 
 //	      entries — the ones nearest the current record.
 //	FLOOR history and the verb event's payload dropped, every retained
 //	      string capped: the current captain, pending offer and last captain
-//	      are what the record is FOR, and are always kept.
+//	      are what the record is FOR, and are always kept. The partition
+//	      block is kept too (#6207): a stray must never vanish silently, so
+//	      the floor lists the newest captainFloorStrayCap strays and names the
+//	      exact number dropped. B1 never touches the partition block.
 func boundCaptainOutput(out CaptainOutput, repo string, budget responseBudget) (CaptainOutput, error) {
 	set := func(o *CaptainOutput, e *Elisions) { o.Elisions = e }
 	n, err := marshalledLen(out)
@@ -218,11 +270,17 @@ func boundCaptainOutput(out CaptainOutput, repo string, budget responseBudget) (
 	return captainFloor(out, pointer, budget)
 }
 
-// captainFloor keeps the record's identity fields with every string capped
-// and every unbounded part (history, event payload) dropped under one
-// aggregate elision.
+// captainFloorStrayCap is how many partition strays the floor lists (#6207,
+// approval condition C8): every stray is counted, up to this many are listed,
+// and the elisions name the exact number dropped.
+const captainFloorStrayCap = 3
+
+// captainFloor keeps the record's identity fields and its partition block with
+// every string capped, lists at most captainFloorStrayCap strays, and drops
+// every unbounded part (history, event payload) under one aggregate elision.
 func captainFloor(out CaptainOutput, pointer unboundedPointer, budget responseBudget) (CaptainOutput, error) {
 	floor := CaptainOutput{}
+	droppedStrays := 0
 	if out.Record != nil {
 		st := *out.Record
 		st.Repo = capJSONString(st.Repo, floorFieldCap)
@@ -233,6 +291,7 @@ func captainFloor(out CaptainOutput, pointer unboundedPointer, budget responseBu
 			st.LastCaptain = &v
 		}
 		st.History = []CaptainHistoryEntry{}
+		st.Partition, droppedStrays = capCaptainPartition(st.Partition)
 		floor.Record = &st
 	}
 	if out.Result != nil {
@@ -245,10 +304,21 @@ func captainFloor(out CaptainOutput, pointer unboundedPointer, budget responseBu
 		floor.Result = &res
 	}
 	led := &elisionLedger{budget: budget.bytes, source: budget.source, tier: floorTierName,
-		note: "reduced to the constant-size floor: the current captain, pending offer and last captain with every string capped. The entry below is an AGGREGATE — the floor tier's explicit exception to per-field itemisation"}
+		note: "reduced to the constant-size floor: the current captain, pending offer, last captain and partition block with every string capped. The \"*\" entry below is an AGGREGATE — the floor tier's explicit exception to per-field itemisation"}
+	strays := ""
+	if droppedStrays > 0 {
+		strays = fmt.Sprintf(", %d partition strays beyond the newest %d were omitted", droppedStrays, captainFloorStrayCap)
+	}
 	led.add(aggregateStoredElision("*", fmt.Sprintf(
-		"the history list and the event payload were omitted and every retained string was capped to %d bytes; the surface below returns the full record", floorFieldCap),
+		"the history list and the event payload were omitted%s and every retained string was capped to %d bytes; the surface below returns the full record", strays, floorFieldCap),
 		[]string{pointer.String()}))
+	if droppedStrays > 0 {
+		// Every stray is counted: the exact number dropped rides omitted_count
+		// so a stray never vanishes silently (approval condition C8).
+		led.add(newStoredElision("record.partition.strays", fmt.Sprintf(
+			"%d strays beyond the newest %d were omitted; a stray is never the captain. The surface below returns every stray",
+			droppedStrays, captainFloorStrayCap), pointer.retrievalPointer, droppedStrays))
+	}
 	w, err := led.wire()
 	if err != nil {
 		return out, err
@@ -266,6 +336,38 @@ func capCaptainRecord(c *CaptainRecord) *CaptainRecord {
 	v.Basis = capJSONString(v.Basis, floorFieldCap)
 	v.AssignedEntryHash = capJSONString(v.AssignedEntryHash, floorFieldCap)
 	return &v
+}
+
+// capCaptainPartition caps every string in the partition block and lists at
+// most captainFloorStrayCap strays (the newest: the backend orders them by
+// last_sequence descending), returning how many it dropped. strays stays a
+// non-nil slice so the floor never renders a listed-nothing as null.
+func capCaptainPartition(p *CaptainPartition) (*CaptainPartition, int) {
+	if p == nil {
+		return nil, 0
+	}
+	v := *p
+	v.Record = capJSONString(v.Record, floorFieldCap)
+	v.AccountID = capJSONString(v.AccountID, floorFieldCap)
+	v.Basis = capJSONString(v.Basis, floorFieldCap)
+	dropped := 0
+	kept := p.Strays
+	if len(kept) > captainFloorStrayCap {
+		dropped = len(kept) - captainFloorStrayCap
+		kept = kept[:captainFloorStrayCap]
+	}
+	v.Strays = make([]CaptainPartitionStray, 0, len(kept))
+	for _, s := range kept {
+		s.Partition = capJSONString(s.Partition, floorFieldCap)
+		s.AccountID = capJSONString(s.AccountID, floorFieldCap)
+		if s.Captain != nil {
+			c := capJSONString(*s.Captain, floorFieldCap)
+			s.Captain = &c
+		}
+		s.RedactionNote = capJSONString(s.RedactionNote, floorFieldCap)
+		v.Strays = append(v.Strays, s)
+	}
+	return &v, dropped
 }
 
 func capCaptainOffer(o *CaptainOffer) *CaptainOffer {

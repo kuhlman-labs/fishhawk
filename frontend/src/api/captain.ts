@@ -83,6 +83,60 @@ export interface CaptainDelegationUnconfirmed {
   unavailable?: 'chain_read_failed';
 }
 
+/** A captain-record partition: the untenanted partition or a workspace account's. */
+export type CaptainPartitionKind = 'untenanted' | 'account';
+
+/**
+ * How the server resolved the repository partition (#6207):
+ * `installation_account` (a registered installation maps the repository to an
+ * account), `installation_unregistered` (the installation is not registered to
+ * an account), `app_not_installed` (no installation maps the repository) or
+ * `mapping_unwired` (the server resolves no mapping, so every repository is
+ * untenanted).
+ */
+export type CaptainPartitionBasis =
+  'installation_account' | 'installation_unregistered' | 'app_not_installed' | 'mapping_unwired';
+
+/**
+ * Mirrors `CaptainPartitionStray` (#6207): a captain record for the repository
+ * in a partition OTHER than the repository's. A stray is NEVER the captain;
+ * re-claiming in the repository partition reconciles it.
+ *
+ * Approval condition C8: `partition`, `entries` and `last_sequence` reach every
+ * admitted caller. `account_id`, `captain` and `agrees_with_record` reach only a
+ * caller in that account or an operator-scoped token; otherwise `redacted` is
+ * true, `captain` and `agrees_with_record` are null, `account_id` is absent and
+ * `redaction_note` names the credential that can read them.
+ */
+export interface CaptainPartitionStray {
+  partition: CaptainPartitionKind;
+  /** Present only when `partition` is `account` and the caller may read it. */
+  account_id?: string;
+  /** The stray partition's derived captain; null when vacant or redacted. */
+  captain: string | null;
+  entries: number;
+  last_sequence: number;
+  /** True when the stray's captain equals the record's (both vacant agree); null when redacted. */
+  agrees_with_record: boolean | null;
+  redacted?: boolean;
+  /** Set only when `redacted`: the credential that can read the withheld fields. */
+  redaction_note?: string;
+}
+
+/**
+ * Mirrors `CaptainPartition` (#6207, Captain ruling D89): the record is keyed
+ * by the REPOSITORY's partition, never the caller's account. `strays` lists
+ * the repository's captain records in other partitions the caller may see,
+ * newest `last_sequence` first; it is empty, never absent, when there are none.
+ */
+export interface CaptainPartition {
+  record: CaptainPartitionKind;
+  /** Present only when `record` is `account`. */
+  account_id?: string;
+  basis: CaptainPartitionBasis;
+  strays: CaptainPartitionStray[];
+}
+
 /** Mirrors `CaptainResponse` — the GET /v0/captain body. */
 export interface CaptainResponse {
   repo: string;
@@ -95,6 +149,11 @@ export interface CaptainResponse {
   skipped_entries: number;
   /** Present only when the delegation-confirmation store is wired. */
   delegation_unconfirmed?: CaptainDelegationUnconfirmed;
+  /**
+   * The repository partition and its strays (#6207). Optional because a
+   * server predating #6207 omits it; the Web UI does not render it yet.
+   */
+  partition?: CaptainPartition;
 }
 
 /**

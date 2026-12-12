@@ -84,8 +84,8 @@ func (f *gateCaptainPG) seedApproval(t *testing.T, runID uuid.UUID, decision, ap
 	}
 }
 
-// view reads the gate view with an identity carrying NO account, so the
-// captain can only be resolved through the RUN's account.
+// view reads the gate view with an identity carrying NO account (an
+// untenanted reader, which sees every repository partition).
 func (f *gateCaptainPG) view(t *testing.T, runID uuid.UUID) (gateViewResponse, string) {
 	t.Helper()
 	w := callGateView(f.srv, runID, "", gateViewReadIdentity())
@@ -175,15 +175,17 @@ func TestGateViewCaptain_VacantSeat(t *testing.T) {
 	}
 }
 
-// TestGateViewCaptain_ResolvesInRunAccount (approval condition 4): the
-// captain is seated ONLY in the run's account partition and the request
-// identity carries no account, so only a run-account read finds it.
-func TestGateViewCaptain_ResolvesInRunAccount(t *testing.T) {
+// TestGateViewCaptain_ResolvesInRepositoryPartition (approval condition 4;
+// #6207): the captain is seated ONLY in the repository's partition (mapped
+// to acct) and the request identity carries no account, so only a
+// repository-partition read finds it.
+func TestGateViewCaptain_ResolvesInRepositoryPartition(t *testing.T) {
 	f := newGateCaptainPG(t)
 	acct := uuid.New()
 	if _, err := f.pool.Exec(context.Background(), `INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, acct, "acct-"+acct.String()[:8]); err != nil {
 		t.Fatalf("seed account: %v", err)
 	}
+	f.srv.cfg.RepoPartitions = staticRepoPartitions{gateCaptainRepo: {AccountID: &acct, Basis: captainPartitionBasisInstallationAccount}}
 	runID := f.seedRun(t, &acct)
 	f.seedCaptain(t, &acct, captain.CategoryAssigned, "github:alice")
 	f.seedApproval(t, runID, "approve", "github:bob")

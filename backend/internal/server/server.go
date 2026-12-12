@@ -742,6 +742,23 @@ type Config struct {
 	// rather than minting an unattributed run the runner cannot push from.
 	GitLabInstallations GitLabInstallationResolver
 
+	// InstallationAccounts maps a GitHub App installation id to the workspace
+	// account that registered it (the installations table). It backs the
+	// captain repository-partition resolver (#6207, Captain ruling D89 = C;
+	// captain_partition.go): a repository's captain record lives in the
+	// account of the installation that maps it, else untenanted. Satisfied
+	// by *account.InstallationAccounts. NIL (no database) leaves every
+	// repository untenanted with NO forge or registry lookup; when wired, a
+	// missing GitHub client or an unresolvable mapping fails closed (503
+	// captain_partition_unavailable), never untenanted.
+	InstallationAccounts webhook.InstallationAccountLookup
+
+	// RepoPartitions overrides the production captain repository-partition
+	// resolver built in New from GitHub, GitLabInstallations and
+	// InstallationAccounts (#6207 / D89). A test or override seam; nil
+	// selects the production resolver.
+	RepoPartitions RepoPartitionResolver
+
 	// GitLabBaseURL is the deployment-level GitLab instance root
 	// (FISHHAWKD_GITLAB_BASE_URL). Consulted ONLY as the forge_base_url
 	// fallback on GET /v0/runs/{id} for a gitlab run whose installation row
@@ -1367,8 +1384,14 @@ type Server struct {
 	http *http.Server
 
 	// watchCaptainRead is the watch seat's captain-record seam (ADR-151 D1,
-	// watch_seat_identity.go), defaulted from cfg.CaptainStore in New.
+	// watch_seat_identity.go), defaulted in New to the repository-partition
+	// read (repoCaptainReader) when cfg.CaptainStore is wired.
 	watchCaptainRead watchCaptainReader
+
+	// repoPartitions is the production captain repository-partition resolver
+	// (#6207 / D89, captain_partition.go), built in New and consulted unless
+	// cfg.RepoPartitions overrides it.
+	repoPartitions *installationRepoPartitions
 
 	// promptIssueGetterOverride lets tests substitute a stub for
 	// the GitHub issue lookup the prompt handler depends on without
@@ -1785,7 +1808,14 @@ func New(cfg Config) *Server {
 	s := &Server{cfg: cfg, p95Cache: map[string]p95CacheEntry{}, transferSem: make(chan struct{}, 1),
 		mergeQueueBootAt: cfg.MergeQueueBootAt, mergeInFlight: newMergeInFlightRegistry(),
 		mergeQueueGateHolds: newMergeQueueGateHoldRegistry()}
-	s.watchCaptainRead = newWatchCaptainReader(cfg.CaptainStore)
+	// The repository-partition resolver reads the clock through a CLOSURE over
+	// s.nowFunc (defaulted below), so a test that reassigns it after New
+	// drives the cache TTL. The watch seat reads the captain record in the
+	// REPOSITORY's partition (#6207 / D89), and only when the store is wired.
+	s.repoPartitions = newInstallationRepoPartitions(cfg, func() time.Time { return s.nowFunc() })
+	if cfg.CaptainStore != nil {
+		s.watchCaptainRead = newWatchCaptainReader(repoCaptainReader{s: s})
+	}
 	s.mergeWindows, s.mergeWindowWiringErr = resolveMergeWindowCapability(cfg)
 	if s.mergeWindowWiringErr != nil {
 		cfg.Logger.Error("fishhawkd refuses to start: operator merge-window wiring is invalid",

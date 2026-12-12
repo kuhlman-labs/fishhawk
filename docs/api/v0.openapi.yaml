@@ -4082,7 +4082,8 @@ components:
           description: |
             The audit categories that failed to read, when `history_incomplete`
             is true. The captain block adds `captain_record` (the captain read
-            failed) or `approval_submitted` (the run's approvals could not be
+            failed, or the repository's captain partition could not be
+            resolved or is not visible to the caller, #6207) or `approval_submitted` (the run's approvals could not be
             read) when it is omitted for that reason; the crew block adds
             `crew_messages` when the crew-message read failed, and the consults
             block adds `crew_consults` when any of its reads failed. The gate
@@ -6045,15 +6046,18 @@ components:
       type: object
       description: |
         ADR-083 rule 4's non-captain approval note (E76.3 / #3766): the
-        repository's current captain, resolved in the RUN's workspace
-        account, and every human approver on this run who is not that
-        captain. INFORMATIONAL only — an approval by someone other than the
-        captain stays valid and counted; nothing here reaches eligibility,
-        quorum or the advance decision (ADR-083 rule 1). Absent when the
-        captain record is not wired on this instance; absent with a
+        repository's current captain, read from the REPOSITORY's captain
+        partition (#6207, see `GET /v0/captain`) and visibility-checked
+        against the CALLER's account, and every human approver on this run
+        who is not that captain. INFORMATIONAL only — an approval by someone
+        other than the captain stays valid and counted; nothing here reaches
+        eligibility, quorum or the advance decision (ADR-083 rule 1). Absent
+        when the captain record is not wired on this instance; absent with a
         `history_gaps` entry (`captain_record` / `approval_submitted`) when
-        the captain read or the approval read fails, so the block is never
-        built from a partial read.
+        the captain read or the approval read fails, the repository's
+        partition cannot be resolved, or it belongs to a workspace account the
+        caller may not see, so the block is never built from a partial read
+        and never discloses another account's captain.
       required: [identity_verified, vacant, non_captain_approvers]
       properties:
         subject:
@@ -15336,8 +15340,11 @@ components:
 
     CaptainResponse:
       type: object
-      description: GET /v0/captain body (E76.2 / #3765).
-      required: [repo, captain, pending_offer, last_captain, history, history_total, skipped_entries]
+      description: |
+        GET /v0/captain body (E76.2 / #3765). The record is read from the
+        REPOSITORY's partition (#6207, Captain ruling D89), named by
+        `partition`.
+      required: [repo, captain, pending_offer, last_captain, history, history_total, skipped_entries, partition]
       properties:
         repo: { type: string }
         captain:
@@ -15363,6 +15370,98 @@ components:
           type: integer
           description: Entries the fold could not use (undecodable, another repo) — skipped, never guessed at.
         delegation_unconfirmed: { $ref: '#/components/schemas/CaptainDelegationUnconfirmed' }
+        partition: { $ref: '#/components/schemas/CaptainPartition' }
+
+    CaptainPartition:
+      type: object
+      description: |
+        #6207 (Captain ruling D89). Which partition the captain record above is
+        read from, and the repository's captain records in OTHER partitions the
+        caller may see. The record is keyed by the REPOSITORY's partition: the
+        workspace account of the installation that maps the repository (a
+        registered GitLab project whose `project_path` equals the repo, else
+        the GitHub App installation GitHub reports for `owner/name`, looked up
+        in the installations table), else untenanted. Never the newest run's
+        account and never the caller's. The resolution is cached per
+        repository for 5 minutes, so a newly registered installation moves a
+        repository's partition within that window.
+      required: [record, basis, strays]
+      properties:
+        record:
+          type: string
+          enum: [untenanted, account]
+          description: The repository partition the record is read from.
+        account_id:
+          type: string
+          format: uuid
+          description: The repository partition's workspace account. Present only when `record` is `account`.
+        basis:
+          type: string
+          enum: [installation_account, installation_unregistered, app_not_installed, mapping_unwired]
+          description: |
+            Why the repository resolved to `record`.
+            `installation_account` — a registered installation maps the
+            repository to a workspace account. `installation_unregistered` —
+            an installation maps it but no installations row registers that
+            installation to an account. `app_not_installed` — the GitHub App
+            is not installed on the repository (GitHub answered 404).
+            `mapping_unwired` — this server resolves no installation mapping
+            (no database), so every repository is untenanted and no lookup is
+            made.
+        strays:
+          type: array
+          description: |
+            The repository's captain records in partitions OTHER than
+            `record` that the caller may see (the `GET /v0/runs` visibility
+            rule: an untenanted caller sees every partition, a tenanted caller
+            its own account's and the untenanted one, never another tenant's),
+            newest `last_sequence` first. EMPTY, never absent, when there are
+            none. A stray is NEVER the captain and is surfacing only: claiming
+            in the repository partition reconciles it, and the chain is never
+            mutated.
+          items: { $ref: '#/components/schemas/CaptainPartitionStray' }
+
+    CaptainPartitionStray:
+      type: object
+      description: |
+        One captain record for the repository in a partition other than the
+        repository's (#6207). It is NEVER the captain. `partition`, `entries`
+        and `last_sequence` reach every caller admitted to the GET.
+        `account_id`, `captain` and `agrees_with_record` reach only an
+        untenanted (operator) credential or a credential in the stray
+        partition's account; any other caller gets `redacted: true`, `captain`
+        and `agrees_with_record` null, no `account_id`, and a
+        `redaction_note` naming the credential that can read them.
+        `agrees_with_record` is withheld with `captain` because agreement
+        with the known record captain would disclose the subject.
+      required: [partition, captain, entries, last_sequence, agrees_with_record]
+      properties:
+        partition:
+          type: string
+          enum: [untenanted, account]
+        account_id:
+          type: string
+          format: uuid
+          description: The stray partition's workspace account. Present only when `partition` is `account` and the stray is not redacted.
+        captain:
+          type: [string, "null"]
+          description: The captain subject derived from the stray partition's own chain entries — NEVER the repository's captain. Null when that partition's seat is vacant or the stray is redacted.
+        entries:
+          type: integer
+          description: How many captain chain entries the stray partition holds for this repository.
+        last_sequence:
+          type: integer
+          format: int64
+          description: The audit sequence of the stray partition's newest captain entry.
+        agrees_with_record:
+          type: [boolean, "null"]
+          description: True when the stray's captain subject equals the record's (both vacant counts as agreement). Null when redacted.
+        redacted:
+          type: boolean
+          description: True when `account_id`, `captain` and `agrees_with_record` are withheld from this caller. Absent otherwise.
+        redaction_note:
+          type: string
+          description: Set only when `redacted`. Names the credential that can read the withheld fields.
 
     CaptainDelegationUnconfirmed:
       type: object
@@ -25079,11 +25178,24 @@ paths:
         E76.2 / #3765 (ADR-083 #3751 rules 2-5). The current captain, any
         pending handover offer, the last captain to leave the seat, and the
         newest 50 captain chain entries — all DERIVED on every read from the
-        repository's run-less (global-chain) captain entries in the caller's
-        account partition. The chain is the sole authority: there is no derived
-        table. Retrieval never writes. `claim_verified` is rendered separately
-        from `identity_verified`. Nothing here is read by approval quorum or
-        eligibility. Long-form contract: `backend/internal/captain/README.md`.
+        repository's run-less (global-chain) captain entries in the
+        REPOSITORY's partition. The chain is the sole authority: there is no
+        derived table. Retrieval never writes. `claim_verified` is rendered
+        separately from `identity_verified`. Nothing here is read by approval
+        quorum or eligibility. Long-form contract:
+        `backend/internal/captain/README.md`.
+
+        **Repository partition (#6207, Captain ruling D89).** The record is
+        keyed by the account of the installation that maps the repository,
+        else untenanted; never the newest run's account and never the
+        caller's. `partition` names it and lists `strays`: the repository's
+        captain records in other partitions the caller may see. A stray is
+        never the captain. A tenanted caller of a DIFFERENT account than the
+        repository's is refused 403 `account_forbidden`; an untenanted caller
+        reads every partition. A resolution failure (forge, installation
+        registry, an ambiguous GitLab registration, or missing configuration)
+        is 503 `captain_partition_unavailable` and is never reported as a
+        vacant seat.
 
         **Unconfirmed delegation (E76.5 / #3768).** When the
         delegation-confirmation store is wired the body (and every verb's 200
@@ -25114,7 +25226,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`insufficient_scope` (lacks `read:audit`) or `repo_forbidden`.'
+          description: '`insufficient_scope` (lacks `read:audit`), `repo_forbidden`, or `account_forbidden` (the repository''s captain record belongs to a different workspace account than the caller''s).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25125,6 +25237,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '501':
           description: '`captain_unconfigured` — no captain store on this instance.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_partition_unavailable` — the repository''s captain partition could not be resolved (forge, installation registry, an ambiguous GitLab registration, or missing configuration). A fixed message with no detail; retry shortly.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25151,6 +25268,12 @@ paths:
         transaction (read -> derive -> validate -> append); a refusal appends
         nothing. **Auth.** The existing `write:approvals` scope; agent and
         delegated identities are refused by the single domain guard.
+
+        **Repository partition (#6207).** The entry is appended in the
+        REPOSITORY's captain partition. A caller whose own partition differs
+        is refused 409 `captain_partition_mismatch` before any predicate,
+        brief or chain read; an unresolvable partition is 503
+        `captain_partition_unavailable`. Neither appends anything.
       tags: [audit]
       requestBody:
         required: true
@@ -25182,6 +25305,12 @@ paths:
         '409':
           description: |
             `captain_no_captain` (the seat is vacant) or `captain_self_handover` (the successor is the caller).
+            `captain_partition_mismatch` — the caller's partition is not the
+            repository's captain partition. `details` carries `verb`, `repo`,
+            `caller_partition` and `repository_partition` (each `untenanted` or
+            `account`), `repository_partition_basis` and `remedy`, the
+            credential to retry with; it carries no account id. Nothing is
+            appended.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25192,6 +25321,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '501':
           description: '`captain_unconfigured` — no captain store on this instance.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_partition_unavailable` — the repository''s captain partition could not be resolved; nothing is appended. A fixed message with no detail; retry shortly.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25208,6 +25342,12 @@ paths:
         transaction (read -> derive -> validate -> append); a refusal appends
         nothing. **Auth.** The existing `write:approvals` scope; agent and
         delegated identities are refused by the single domain guard.
+
+        **Repository partition (#6207).** The entry is appended in the
+        REPOSITORY's captain partition. A caller whose own partition differs
+        is refused 409 `captain_partition_mismatch` before any predicate,
+        brief or chain read; an unresolvable partition is 503
+        `captain_partition_unavailable`. Neither appends anything.
       tags: [audit]
       requestBody:
         required: true
@@ -25238,6 +25378,12 @@ paths:
         '409':
           description: |
             `captain_no_offer` — no handover offer is pending.
+            `captain_partition_mismatch` — the caller's partition is not the
+            repository's captain partition. `details` carries `verb`, `repo`,
+            `caller_partition` and `repository_partition` (each `untenanted` or
+            `account`), `repository_partition_basis` and `remedy`, the
+            credential to retry with; it carries no account id. Nothing is
+            appended.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25248,6 +25394,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '501':
           description: '`captain_unconfigured` — no captain store on this instance.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_partition_unavailable` — the repository''s captain partition could not be resolved; nothing is appended. A fixed message with no detail; retry shortly.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25264,6 +25415,12 @@ paths:
         transaction (read -> derive -> validate -> append); a refusal appends
         nothing. **Auth.** The existing `write:approvals` scope; agent and
         delegated identities are refused by the single domain guard.
+
+        **Repository partition (#6207).** The entry is appended in the
+        REPOSITORY's captain partition. A caller whose own partition differs
+        is refused 409 `captain_partition_mismatch` before any predicate,
+        brief or chain read; an unresolvable partition is 503
+        `captain_partition_unavailable`. Neither appends anything.
       tags: [audit]
       requestBody:
         required: true
@@ -25294,6 +25451,12 @@ paths:
         '409':
           description: |
             `captain_no_offer` — no handover offer is pending (e.g. it was withdrawn).
+            `captain_partition_mismatch` — the caller's partition is not the
+            repository's captain partition. `details` carries `verb`, `repo`,
+            `caller_partition` and `repository_partition` (each `untenanted` or
+            `account`), `repository_partition_basis` and `remedy`, the
+            credential to retry with; it carries no account id. Nothing is
+            appended.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25304,6 +25467,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '501':
           description: '`captain_unconfigured` — no captain store on this instance.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_partition_unavailable` — the repository''s captain partition could not be resolved; nothing is appended. A fixed message with no detail; retry shortly.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25320,6 +25488,12 @@ paths:
         transaction (read -> derive -> validate -> append); a refusal appends
         nothing. **Auth.** The existing `write:approvals` scope; agent and
         delegated identities are refused by the single domain guard.
+
+        **Repository partition (#6207).** The entry is appended in the
+        REPOSITORY's captain partition. A caller whose own partition differs
+        is refused 409 `captain_partition_mismatch` before any predicate,
+        brief or chain read; an unresolvable partition is 503
+        `captain_partition_unavailable`. Neither appends anything.
       tags: [audit]
       requestBody:
         required: true
@@ -25350,6 +25524,12 @@ paths:
         '409':
           description: |
             `captain_no_captain` — the seat is already vacant.
+            `captain_partition_mismatch` — the caller's partition is not the
+            repository's captain partition. `details` carries `verb`, `repo`,
+            `caller_partition` and `repository_partition` (each `untenanted` or
+            `account`), `repository_partition_basis` and `remedy`, the
+            credential to retry with; it carries no account id. Nothing is
+            appended.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25360,6 +25540,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '501':
           description: '`captain_unconfigured` — no captain store on this instance.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_partition_unavailable` — the repository''s captain partition could not be resolved; nothing is appended. A fixed message with no detail; retry shortly.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25384,6 +25569,12 @@ paths:
         transaction (read -> derive -> validate -> append); a refusal appends
         nothing. **Auth.** The existing `write:approvals` scope; agent and
         delegated identities are refused by the single domain guard.
+
+        **Repository partition (#6207).** The entry is appended in the
+        REPOSITORY's captain partition. A caller whose own partition differs
+        is refused 409 `captain_partition_mismatch` before any predicate,
+        brief or chain read; an unresolvable partition is 503
+        `captain_partition_unavailable`. Neither appends anything.
       tags: [audit]
       requestBody:
         required: true
@@ -25414,6 +25605,12 @@ paths:
         '409':
           description: |
             `captain_exists` — the seat is held.
+            `captain_partition_mismatch` — the caller's partition is not the
+            repository's captain partition. `details` carries `verb`, `repo`,
+            `caller_partition` and `repository_partition` (each `untenanted` or
+            `account`), `repository_partition_basis` and `remedy`, the
+            credential to retry with; it carries no account id. Nothing is
+            appended.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25434,6 +25631,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '501':
           description: '`captain_unconfigured` — no captain store on this instance.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_partition_unavailable` — the repository''s captain partition could not be resolved; nothing is appended. A fixed message with no detail; retry shortly.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25951,9 +26153,15 @@ paths:
         (operator-agent, run-bound, seat) is refused
         `first_officer_attach_requires_human`. While the anchor repository
         has a sitting captain, only that subject may attach
-        (`first_officer_attach_not_captain`); a vacant or unreadable captain
-        seat admits any human `write:approvals` holder, and the basis is
-        recorded. One seat per anchor: an active seat token is
+        (`first_officer_attach_not_captain`); a vacant captain seat admits
+        any human `write:approvals` holder, and the basis is recorded. The
+        captain record is the anchor repository's REPOSITORY partition
+        (#6207). With a captain store wired an unreadable record never
+        admits: a partition that cannot be resolved, or a record that cannot
+        be read, is `503 captain_partition_unavailable`, and a repository
+        partition the anchor's account may not see is `403
+        account_forbidden`, both before any token or audit row. Only an
+        instance with no captain store admits on basis `unavailable`. One seat per anchor: an active seat token is
         `409 first_officer_seat_exists`, and a post-issue convergence keeps
         the OLDEST active token and revokes the rest (a losing concurrent
         attach answers 409). Appends `first_officer_seat_attached`
@@ -25979,7 +26187,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`insufficient_scope` (no `write:approvals`), `first_officer_attach_requires_human` or `first_officer_attach_not_captain`.'
+          description: '`insufficient_scope` (no `write:approvals`), `first_officer_attach_requires_human`, `first_officer_attach_not_captain`, or `account_forbidden` (the repository''s captain record belongs to a workspace account other than the anchor''s).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -25999,7 +26207,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`first_officer_seats_unconfigured` — the token, audit, run or campaign repository is not wired; a store read failure is `service_unavailable`.'
+          description: '`first_officer_seats_unconfigured` — the token, audit, run or campaign repository is not wired; a store read failure is `service_unavailable`; `captain_partition_unavailable` — the repository''s captain partition could not be resolved or its record could not be read, so nothing is issued or appended (#6207).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -26079,7 +26287,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`insufficient_scope`, `first_officer_attach_requires_human` or `first_officer_attach_not_captain`.'
+          description: '`insufficient_scope`, `first_officer_attach_requires_human`, `first_officer_attach_not_captain`, or `account_forbidden` (the repository''s captain record belongs to a workspace account other than the anchor''s).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -26094,7 +26302,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`first_officer_seats_unconfigured`, or `service_unavailable` on an anchor read failure.'
+          description: '`first_officer_seats_unconfigured`, `service_unavailable` on an anchor read failure, or `captain_partition_unavailable` (the repository''s captain partition or record could not be read; nothing is revoked or appended, #6207).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -26121,7 +26329,13 @@ paths:
         captain's OWN human api token. An agent identity is refused
         `watch_attach_requires_human` before any read; a cookie session is
         refused `watch_attach_session_not_enabled` until ADR-148 Direction
-        (e); a session with no account is `account_unresolved`. A vacant seat
+        (e); a session with no account is `account_unresolved`. The
+        bearer's partition must be the repository's captain partition
+        (#6207, Captain ruling D89; see `GET /v0/captain`): otherwise `409
+        captain_partition_mismatch` (its remedy names the credential to use),
+        and an unresolvable partition is `503 captain_partition_unavailable`,
+        both before any captain read or write, so no seat lands in a
+        partition the repository's record and runs are not in. A vacant seat
         is `watch_attach_requires_captain`, another subject
         `watch_attach_not_captain`, an unreadable captain record `503
         watch_attach_captain_unverifiable`. The seat is recorded
@@ -26173,7 +26387,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`watch_seat_exists` (a live seat, or a concurrent attach won) or `watch_attach_captain_changed`.'
+          description: '`watch_seat_exists` (a live seat, or a concurrent attach won), `watch_attach_captain_changed`, or `captain_partition_mismatch` (the bearer''s partition is not the repository''s captain partition; nothing is written).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -26183,7 +26397,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`watch_seats_unconfigured`, `watch_attach_captain_unverifiable` or `watch_seat_unverifiable`.'
+          description: '`watch_seats_unconfigured`, `watch_attach_captain_unverifiable`, `watch_seat_unverifiable`, or `captain_partition_unavailable` (the repository''s captain partition could not be resolved; nothing is written).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -29743,6 +29957,13 @@ paths:
         visibility is enforced (403 `repo_forbidden`). Also the `read` action of
         the `fishhawk_delegation_confirm` MCP tool. Long-form contract:
         `backend/internal/delegationconfirm/README.md`.
+
+        **Repository partition (#6207, Captain ruling D89).** The chain folds
+        the captain record, so it is read in the REPOSITORY's captain
+        partition (see `GET /v0/captain`), resolved before any spec read. A
+        tenanted caller of a different account than the repository's is 403
+        `account_forbidden`; a resolution failure is 503
+        `captain_partition_unavailable`.
       tags: [repos]
       parameters:
         - { name: owner, in: path, required: true, schema: { type: string }, description: Repository owner (first `owner/name` segment). }
@@ -29766,7 +29987,11 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/RepoForbidden' }
+        '403':
+          description: "`repo_forbidden` (see the `RepoForbidden` response), or `account_forbidden` — the repository's captain record belongs to a different workspace account than the caller's."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: "`workflow_spec_not_found` — no spec at the ref, or no run carries a cached spec."
           content:
@@ -29793,7 +30018,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: "`github_unconfigured` — `source=ref` with no GitHub App configured (the message names `run_cache`); `run_repo_unconfigured`; or `service_unavailable` — repository visibility could not be resolved."
+          description: "`github_unconfigured` — `source=ref` with no GitHub App configured (the message names `run_cache`); `run_repo_unconfigured`; `service_unavailable` — repository visibility could not be resolved; or `captain_partition_unavailable` — the repository's captain partition could not be resolved (a fixed message with no detail; nothing is read, filed or appended)."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -29809,7 +30034,11 @@ paths:
         `delegation_hash_stale` and nothing is recorded — so a later spec edit
         that changes the hash flips the workflow back to `unconfirmed`.
 
-        Refusal order: scope, store, repo prelude, body shape, then the ONE
+        Refusal order: scope, store, repo prelude, the repository's captain
+        partition (#6207: 503 `captain_partition_unavailable` when it cannot be
+        resolved, 409 `captain_partition_mismatch` when the caller's partition
+        is not the repository's, so nothing is appended across partitions),
+        body shape, then the ONE
         agent / run-bound (`mcp:run:*`) / delegated identity refusal (before any
         spec read), the spec read, the workflow lookup, the hash binding, and
         finally the captain check — which runs on state read UNDER the captain
@@ -29854,7 +30083,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: "`delegation_hash_stale` — `content_hash` is not the workflow's current hash (`details.current_content_hash` names it); or `delegation_no_captain` — the seat is vacant."
+          description: "`delegation_hash_stale` — `content_hash` is not the workflow's current hash (`details.current_content_hash` names it); `delegation_no_captain` — the seat is vacant; or `captain_partition_mismatch` — the caller's partition is not the repository's captain partition (`details`: `verb` `delegation_confirm`, `repo`, `caller_partition`, `repository_partition`, `repository_partition_basis`, `remedy`; no account id). Nothing is recorded."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -29879,7 +30108,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: "`github_unconfigured` — `source=ref` with no GitHub App configured (the message names `run_cache`); `run_repo_unconfigured`; or `service_unavailable` — repository visibility could not be resolved."
+          description: "`github_unconfigured` — `source=ref` with no GitHub App configured (the message names `run_cache`); `run_repo_unconfigured`; `service_unavailable` — repository visibility could not be resolved; or `captain_partition_unavailable` — the repository's captain partition could not be resolved (a fixed message with no detail; nothing is read, filed or appended)."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -29902,7 +30131,10 @@ paths:
         `max_autonomy` must be at or below the effective proposed tier; an
         undeclared current tier admits nothing (fail closed).
 
-        Refusal order is load-bearing: the identity refusal, the workflow
+        Refusal order is load-bearing: the repository's captain partition
+        (#6207: 503 `captain_partition_unavailable`, or 409
+        `captain_partition_mismatch` when the caller's partition is not the
+        repository's), the identity refusal, the workflow
         lookup, the lower validation and a captain pre-check all run BEFORE the
         filing, so a refused proposal files nothing. The captain is re-checked
         under the captain record's lock at the append; a filing failure
@@ -29946,7 +30178,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: "`delegation_no_captain` — the seat is vacant."
+          description: "`delegation_no_captain` — the seat is vacant; or `captain_partition_mismatch` — the caller's partition is not the repository's captain partition (`details`: `verb` `delegation_lower`, `repo`, `caller_partition`, `repository_partition`, `repository_partition_basis`, `remedy`; no account id). Each files and appends nothing."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -29971,7 +30203,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: "`github_unconfigured` — `source=ref` with no GitHub App configured (the message names `run_cache`); `run_repo_unconfigured`; or `service_unavailable` — repository visibility could not be resolved."
+          description: "`github_unconfigured` — `source=ref` with no GitHub App configured (the message names `run_cache`); `run_repo_unconfigured`; `service_unavailable` — repository visibility could not be resolved; or `captain_partition_unavailable` — the repository's captain partition could not be resolved (a fixed message with no detail; nothing is read, filed or appended)."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -34991,14 +35223,19 @@ paths:
         seat_generation, delay_threshold_minutes, campaign_id?, delay_key}`.
         A watch-PROTECTED episode (a watch set, or a set that superseded one)
         is cleared or renewed by another caller only with the clear
-        authority: the forge-verified sitting captain, a human meeting every
+        authority: the forge-verified sitting captain (the captain record of
+        the run's REPOSITORY partition, #6207, read visibility-checked against
+        the caller's account), a human meeting every
         leg of one of the run's approval gates (`not: author` included), or a
         captain-tier human, each on a `write:approvals` token or a browser
         session; an agent never. A refused act is 403
         `dispatch_hold_clear_forbidden` / `dispatch_hold_renew_forbidden`
         with one deduplicated `run_dispatch_hold_clear_refused` row per
         (set sequence, actor, code); an unevaluable one is 503
-        `dispatch_hold_clear_unevaluable` (nothing recorded). A non-watch set
+        `dispatch_hold_clear_unevaluable` (nothing recorded), and one whose
+        repository captain partition cannot be resolved is 503
+        `captain_partition_unavailable` before any other leg (nothing
+        recorded; a resolution failure never authorizes). A non-watch set
         over an active watch-protected episode SUPERSEDES it: a new set row
         `{supersedes_watch_set_sequence}` and a system
         `{release: superseded, superseded_by_set_sequence}` clear of the old
@@ -35098,7 +35335,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`dispatch_hold_unavailable` — no run or audit repository is configured, or the audit repository lacks the atomic guarded append (`details.missing`); set and clear fail closed rather than append unguarded. `dispatch_hold_clear_unevaluable` — no clear-authority leg admitted the caller and one could not be evaluated (retry). `watch_hold_lineage_unavailable` / `watch_seat_unverifiable` — a watch seat set whose lineage or seat threshold cannot be read. Nothing was written.'
+          description: '`dispatch_hold_unavailable` — no run or audit repository is configured, or the audit repository lacks the atomic guarded append (`details.missing`); set and clear fail closed rather than append unguarded. `dispatch_hold_clear_unevaluable` — no clear-authority leg admitted the caller and one could not be evaluated (retry). `captain_partition_unavailable` — the clear authority was needed and the repository''s captain partition could not be resolved (#6207; retry). `watch_hold_lineage_unavailable` / `watch_seat_unverifiable` — a watch seat set whose lineage or seat threshold cannot be read. Nothing was written.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

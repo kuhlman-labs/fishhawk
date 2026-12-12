@@ -114,6 +114,11 @@ type approvalRunRepo struct {
 	transitionRunEnabled bool
 	transitionRunErr     error
 	runTransitions       []run.State
+
+	// listRunsCalls counts ListRuns calls (#6207 F3). ListRuns still answers
+	// "not used": the captain repository-partition resolver must never read
+	// runs, so a ListRuns-based resolver stays RED here.
+	listRunsCalls int
 }
 
 type approvalTransition struct {
@@ -308,6 +313,9 @@ func (r *approvalRunRepo) GetRunByIdempotencyKey(context.Context, string, string
 	return nil, run.ErrNotFound
 }
 func (r *approvalRunRepo) ListRuns(context.Context, run.ListRunsFilter) ([]*run.Run, error) {
+	r.mu.Lock()
+	r.listRunsCalls++
+	r.mu.Unlock()
 	return nil, errors.New("not used")
 }
 func (r *approvalRunRepo) TransitionRun(_ context.Context, id uuid.UUID, to run.State) (*run.Run, error) {

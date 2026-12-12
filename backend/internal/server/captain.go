@@ -25,6 +25,15 @@ package server
 // 501 captain_unconfigured. Nothing here is read by approval quorum or
 // eligibility (ADR-083 rule 1).
 //
+// The record is keyed by the REPOSITORY's partition (#6207, Captain ruling
+// D89; captain_partition.go): the GET reads it visibility-checked (403
+// account_forbidden for a tenanted caller of another account) and carries a
+// partition block listing strays; a verb whose caller partition differs from
+// the repository's is refused 409 captain_partition_mismatch; a resolution
+// failure is 503 captain_partition_unavailable on both. Where a run is in
+// hand, its repo picks the partition. All-stop is NOT keyed this way (ruling
+// V3, #6211).
+//
 // The GET body and every verb's 200 body carry a delegation_unconfirmed
 // block (E76.5 / #3768, ADR-083 rule 7) when the delegation-confirmation
 // store is wired: the workflows with no counted confirmation since the latest
@@ -105,38 +114,77 @@ const (
 //   - captainBasisCaptain — a seat is held; subject and identityVerified are
 //     the derived record's.
 //   - captainBasisVacant — the record read fine and State.Current is nil.
-//   - captainBasisUnavailable — CaptainStore is not wired, or the read
-//     failed (logged at WARN, never returned). An unavailable read is never
-//     reported as a vacancy.
+//   - captainBasisUnavailable — CaptainStore is not wired, the repository
+//     partition could not be resolved, the partition is not visible to
+//     tenancy, or the read failed (logged at WARN, never returned). An
+//     unavailable read is never reported as a vacancy.
 //
-// accountID is EXPLICIT (nil = the untenanted partition): a caller serving
-// a request passes identityAccountID(ctx), while the notifier passes the
-// RUN's account, because it fires from transition hooks whose ctx carries no
-// request identity. It never errors — every consumer is a best-effort
-// enrichment that must degrade to its pre-E76.3 behaviour, never fail. The
-// result is NEVER an input to approval quorum or eligibility (ADR-083 rule 1).
-func (s *Server) currentCaptain(ctx context.Context, accountID *uuid.UUID, repo string) (subject string, identityVerified bool, basis string) {
-	if s.cfg.CaptainStore == nil {
-		return "", false, captainBasisUnavailable
-	}
-	snap, err := s.cfg.CaptainStore.Read(ctx, accountID, repo)
+// The record is read from the REPOSITORY's partition (#6207, Captain ruling
+// D89): the account of the installation that maps repo, else untenanted,
+// resolved through repoCaptainReader. tenancy is the READER's tenancy (nil =
+// an untenanted reader) and is used ONLY for visibility (the ListRuns rule):
+// it never picks the partition. A caller serving a request passes its own
+// identity's account; where a run is in hand its repo picks the partition and
+// the notifier passes the RUN's account as the reader, because it fires from
+// transition hooks whose ctx carries no request identity. It never errors —
+// every consumer is a best-effort enrichment that must degrade to its
+// pre-E76.3 behaviour, never fail. The result is NEVER an input to approval
+// quorum or eligibility (ADR-083 rule 1). A captain-gated WRITE must not
+// admit on unavailable: it reads readCurrentCaptain and refuses (C2).
+func (s *Server) currentCaptain(ctx context.Context, tenancy *uuid.UUID, repo string) (subject string, identityVerified bool, basis string) {
+	subject, identityVerified, basis, err := s.readCurrentCaptain(ctx, tenancy, repo)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "captain: current-captain read failed; consumer degrades to unaddressed",
 			slog.String("repo", repo), slog.String("error", err.Error()))
-		return "", false, captainBasisUnavailable
+	}
+	return subject, identityVerified, basis
+}
+
+// errCaptainStoreUnwired is readCurrentCaptain's cause when no CaptainStore
+// is wired: the deployment has no captain record surface at all.
+var errCaptainStoreUnwired = errors.New("captain store not configured")
+
+// readCurrentCaptain is currentCaptain with the cause of an unavailable
+// basis kept: errCaptainStoreUnwired, an error wrapping
+// errCaptainPartitionUnavailable, errCaptainPartitionNotVisible, or the
+// store's read error. err is nil exactly when basis is captain or vacant.
+func (s *Server) readCurrentCaptain(ctx context.Context, tenancy *uuid.UUID, repo string) (subject string, identityVerified bool, basis string, err error) {
+	if s.cfg.CaptainStore == nil {
+		return "", false, captainBasisUnavailable, errCaptainStoreUnwired
+	}
+	snap, err := repoCaptainReader{s: s}.Read(ctx, tenancy, repo)
+	if err != nil {
+		return "", false, captainBasisUnavailable, err
 	}
 	if snap == nil || snap.State.Current == nil {
-		return "", false, captainBasisVacant
+		return "", false, captainBasisVacant, nil
 	}
-	return snap.State.Current.Subject, snap.State.Current.IdentityVerified, captainBasisCaptain
+	return snap.State.Current.Subject, snap.State.Current.IdentityVerified, captainBasisCaptain, nil
+}
+
+// callerCaptainTenancy is the request identity's account as a captain-record
+// reader: nil for an untenanted caller. ok is false for a non-empty account
+// that is not a UUID, which is never read as untenanted (it would see every
+// partition).
+func callerCaptainTenancy(ctx context.Context) (tenancy *uuid.UUID, ok bool) {
+	raw := IdentityFrom(ctx).AccountID
+	if raw == "" {
+		return nil, true
+	}
+	u, err := uuid.Parse(raw)
+	if err != nil {
+		return nil, false
+	}
+	return &u, true
 }
 
 // issueCommentCaptainResolver adapts currentCaptain to the issuecomment
 // notifier's CaptainResolver seam, or returns nil when CaptainStore is not
 // wired so the notifier is constructed exactly as before E76.3. The run's
-// account id arrives as a string: "" is the untenanted partition, and a
-// non-empty value that is not a UUID resolves UNAVAILABLE rather than
-// silently reading the untenanted partition.
+// account id arrives as a string and is the READER's tenancy (visibility
+// only): where a run is in hand, its repo picks the partition (#6207). ""
+// is an untenanted reader, and a non-empty value that is not a UUID resolves
+// UNAVAILABLE rather than silently reading as untenanted.
 func (s *Server) issueCommentCaptainResolver() issuecomment.CaptainResolver {
 	if s.cfg.CaptainStore == nil {
 		return nil
@@ -258,7 +306,45 @@ type captainResponse struct {
 	// DelegationUnconfirmed is absent when the delegation-confirmation store
 	// is not wired (never an empty list that would read as "all confirmed").
 	DelegationUnconfirmed *captainDelegationUnconfirmed `json:"delegation_unconfirmed,omitempty"`
+	// Partition names the repository partition the record above is read from
+	// and lists the captain records for this repository in OTHER partitions
+	// the caller may see (#6207, Captain ruling D89).
+	Partition captainPartitionResponse `json:"partition"`
 }
+
+// captainPartitionResponse is GET /v0/captain's partition block. Record is
+// "untenanted" or "account"; AccountID is set only for "account"; Basis is
+// one of the captainPartitionBasis* values. Strays is never null.
+type captainPartitionResponse struct {
+	Record    string                 `json:"record"`
+	AccountID string                 `json:"account_id,omitempty"`
+	Basis     string                 `json:"basis"`
+	Strays    []captainStrayResponse `json:"strays"`
+}
+
+// captainStrayResponse is one stray: a captain record for the repository in
+// a partition OTHER than the repository's. It is NEVER the captain (surfacing
+// only; the chain is never mutated to reconcile it). Approval condition C8:
+// Partition, Entries and LastSequence reach every visibility-admitted caller;
+// AccountID, Captain and AgreesWithRecord reach only a caller in that
+// partition's account or an operator (untenanted) credential, and are
+// otherwise withheld with Redacted and a RedactionNote naming the credential
+// that can read them. AgreesWithRecord is withheld with Captain because
+// agreement with the known record captain would disclose the subject.
+type captainStrayResponse struct {
+	Partition        string  `json:"partition"`
+	AccountID        string  `json:"account_id,omitempty"`
+	Captain          *string `json:"captain"`
+	Entries          int     `json:"entries"`
+	LastSequence     int64   `json:"last_sequence"`
+	AgreesWithRecord *bool   `json:"agrees_with_record"`
+	Redacted         bool    `json:"redacted,omitempty"`
+	RedactionNote    string  `json:"redaction_note,omitempty"`
+}
+
+// captainStrayRedactionNote names the credential that reads a redacted
+// stray's withheld fields.
+const captainStrayRedactionNote = "account_id, captain and agrees_with_record are withheld from this credential; read them with an untenanted api token (an operator credential minted without a workspace account) or a credential bound to the stray partition's workspace account"
 
 // captainVerbResponse is every POST verb's 200 body: the recorded event and
 // the record re-derived with it folded in.
@@ -314,15 +400,16 @@ type captainDelegationUnconfirmed struct {
 	Unavailable           string     `json:"unavailable,omitempty"`
 }
 
-// captainDelegationUnconfirmed builds the block for repo, or nil when the
-// delegation-confirmation store is not wired. It never fails the caller: a
-// chain or inventory read failure is reported IN the block.
-func (s *Server) captainDelegationUnconfirmed(ctx context.Context, repo string) *captainDelegationUnconfirmed {
+// captainDelegationUnconfirmed builds the block for repo, read in the
+// repository's partition (#6207), or nil when the delegation-confirmation
+// store is not wired. It never fails the caller: a chain or inventory read
+// failure is reported IN the block.
+func (s *Server) captainDelegationUnconfirmed(ctx context.Context, repo string, partition *uuid.UUID) *captainDelegationUnconfirmed {
 	if s.cfg.DelegationConfirmStore == nil {
 		return nil
 	}
 	out := &captainDelegationUnconfirmed{Source: delegationSourceRunCache, Workflows: []string{}}
-	snap, err := s.cfg.DelegationConfirmStore.Read(ctx, identityAccountID(ctx), repo)
+	snap, err := s.cfg.DelegationConfirmStore.Read(ctx, partition, repo)
 	if err != nil {
 		// A fixed reason, not err.Error(): the block rides a 200 body.
 		out.Unavailable = captainDelegationChainReadFailed
@@ -430,7 +517,11 @@ func renderCaptainSnapshot(repo string, snap *captain.Snapshot) captainResponse 
 	return out
 }
 
-// handleGetCaptain serves GET /v0/captain?repo=.
+// handleGetCaptain serves GET /v0/captain?repo=. The record is read from the
+// REPOSITORY's partition (#6207, Captain ruling D89): a resolution failure is
+// 503 captain_partition_unavailable, and a tenanted caller of a DIFFERENT
+// account than the repository's is 403 account_forbidden (the ListRuns
+// visibility rule). The partition block lists the strays.
 func (s *Server) handleGetCaptain(w http.ResponseWriter, r *http.Request) {
 	if !s.requireWriteScope(w, r, scopeCaptainRead) {
 		return
@@ -447,14 +538,90 @@ func (s *Server) handleGetCaptain(w http.ResponseWriter, r *http.Request) {
 	if !s.enforceRepoVisibility(w, r, repo) {
 		return
 	}
-	snap, err := s.cfg.CaptainStore.Read(r.Context(), identityAccountID(r.Context()), repo)
+	ctx := r.Context()
+	p, err := s.captainRepoPartition(ctx, repo)
+	if err != nil {
+		s.writeCaptainPartitionUnavailable(w, r, repo, err)
+		return
+	}
+	tenancy, ok := callerCaptainTenancy(ctx)
+	if !ok || !captainPartitionVisible(tenancy, p.AccountID) {
+		s.writeError(w, r, http.StatusForbidden, "account_forbidden",
+			"this repository's captain record belongs to a different workspace account", nil)
+		return
+	}
+	snap, err := s.cfg.CaptainStore.Read(ctx, p.AccountID, repo)
 	if err != nil {
 		s.writeCaptainError(w, r, err, nil)
 		return
 	}
 	out := renderCaptainSnapshot(repo, snap)
-	out.DelegationUnconfirmed = s.captainDelegationUnconfirmed(r.Context(), repo)
+	strays, err := s.captainPartitionStrays(ctx, tenancy, p, repo, snap.State.Current)
+	if err != nil {
+		s.writeCaptainPartitionUnavailable(w, r, repo, err)
+		return
+	}
+	out.Partition = captainPartitionResponse{
+		Record: captainPartitionKind(p.AccountID != nil), Basis: p.Basis, Strays: strays,
+	}
+	if p.AccountID != nil {
+		out.Partition.AccountID = p.AccountID.String()
+	}
+	out.DelegationUnconfirmed = s.captainDelegationUnconfirmed(ctx, repo, p.AccountID)
 	s.writeJSON(w, r, http.StatusOK, out)
+}
+
+// captainPartitionStrays lists repo's captain records in partitions OTHER
+// than p that tenancy may see, newest last_sequence first (Store.Partitions'
+// order), each with its derived captain and whether it agrees with current
+// (the record's seat; both vacant agree). An untenanted reader sees every
+// other partition; a tenanted reader only its own account and the untenanted
+// one, never another tenant. The result is never nil. C8 redacts the
+// account id, captain and agreement of a stray the reader is neither an
+// operator (untenanted) credential for nor in the account of.
+func (s *Server) captainPartitionStrays(ctx context.Context, tenancy *uuid.UUID, p RepoPartition, repo string, current *captain.Record) ([]captainStrayResponse, error) {
+	sums, err := s.cfg.CaptainStore.Partitions(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	out := []captainStrayResponse{}
+	for _, sum := range sums {
+		if captainPartitionSame(sum.AccountID, p.AccountID) || !captainPartitionVisible(tenancy, sum.AccountID) {
+			continue
+		}
+		stray := captainStrayResponse{
+			Partition:    captainPartitionKind(sum.AccountID != nil),
+			Entries:      sum.Entries,
+			LastSequence: sum.LastSequence,
+		}
+		disclosed := tenancy == nil || (sum.AccountID != nil && *sum.AccountID == *tenancy)
+		if !disclosed {
+			stray.Redacted = true
+			stray.RedactionNote = captainStrayRedactionNote
+			out = append(out, stray)
+			continue
+		}
+		snap, err := s.cfg.CaptainStore.Read(ctx, sum.AccountID, repo)
+		if err != nil {
+			return nil, err
+		}
+		if sum.AccountID != nil {
+			stray.AccountID = sum.AccountID.String()
+		}
+		var strayCaptain string
+		if snap.State.Current != nil {
+			strayCaptain = snap.State.Current.Subject
+			stray.Captain = &strayCaptain
+		}
+		var recordCaptain string
+		if current != nil {
+			recordCaptain = current.Subject
+		}
+		agrees := (snap.State.Current == nil) == (current == nil) && strayCaptain == recordCaptain
+		stray.AgreesWithRecord = &agrees
+		out = append(out, stray)
+	}
+	return out, nil
 }
 
 // captainVerbRequest is every POST verb's body. Successor is accepted only
@@ -536,6 +703,21 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 	// Writes are NOT visibility-filtered (#2071): the repo-ACL mirror is a
 	// read filter, and the digest mark-read precedent leaves writes to scope.
 	ctx := r.Context()
+	// The record lives in the REPOSITORY's partition (#6207, Captain ruling
+	// D89): a resolution failure never authorizes (503), and a caller whose
+	// own partition differs is refused 409 with the credential to use, BEFORE
+	// any predicate read, brief composition or chain write. No cross-
+	// partition write remains.
+	p, err := s.captainRepoPartition(ctx, req.Repo)
+	if err != nil {
+		s.writeCaptainPartitionUnavailable(w, r, req.Repo, err)
+		return
+	}
+	callerAccount := IdentityFrom(ctx).AccountID
+	if !captainCallerPartitionSame(callerAccount, p.AccountID) {
+		s.writeCaptainPartitionMismatch(w, r, verb.name, req.Repo, callerAccount, p)
+		return
+	}
 	subject := IdentityFrom(ctx).Subject
 	// The two actor booleans are COMPUTED here and REFUSED only in the
 	// captain package's guardActor — the single authoritative check.
@@ -557,7 +739,7 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 		params.Brief = s.composeOfferBrief(ctx, req.Repo, subject, req.Successor)
 	}
 	applied, err := s.cfg.CaptainStore.Apply(ctx, captain.ApplyParams{
-		AccountID: identityAccountID(ctx),
+		AccountID: p.AccountID,
 		Repo:      req.Repo,
 		Actor:     subject,
 		ActorKind: actorKindForSubject(subject),
@@ -573,7 +755,9 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 		s.writeCaptainError(w, r, err, details)
 		return
 	}
-	// A captain change retires the repository's watch seat (ADR-151 D1).
+	// A captain change retires the repository's watch seat (ADR-151 D1). It
+	// stays keyed by the caller's account, which the refusal above made equal
+	// to the repository partition.
 	s.retireWatchSeatOnCaptainChange(ctx, IdentityFrom(ctx).AccountID, req.Repo, applied.Entry.Category, applied.Entry.Sequence)
 	s.writeJSON(w, r, http.StatusOK, captainVerbResponse{
 		Repo: req.Repo,
@@ -583,7 +767,7 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 		},
 		Captain:               renderCaptainRecord(applied.State.Current),
 		PendingOffer:          renderCaptainOffer(applied.State.PendingOffer),
-		DelegationUnconfirmed: s.captainDelegationUnconfirmed(ctx, req.Repo),
+		DelegationUnconfirmed: s.captainDelegationUnconfirmed(ctx, req.Repo, p.AccountID),
 	})
 }
 
