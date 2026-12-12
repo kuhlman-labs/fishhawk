@@ -84,20 +84,28 @@ type errorEnvelope struct {
 // Run is the CLI-side projection of the OpenAPI Run schema. Field
 // names + types match the wire shape verbatim.
 type Run struct {
-	ID                 uuid.UUID  `json:"id"`
-	Repo               string     `json:"repo"`
-	WorkflowID         string     `json:"workflow_id"`
-	WorkflowSHA        string     `json:"workflow_sha"`
-	TriggerSource      string     `json:"trigger_source"`
-	TriggerRef         *string    `json:"trigger_ref"`
-	State              string     `json:"state"`
-	ParentRunID        *uuid.UUID `json:"parent_run_id"`
-	UpstreamRunID      *uuid.UUID `json:"upstream_run_id,omitempty"`
-	DecomposedFrom     *uuid.UUID `json:"decomposed_from,omitempty"`
-	PullRequestURL     *string    `json:"pull_request_url"`
-	RetryAttempt       int        `json:"retry_attempt"`
-	MaxRetriesSnapshot int        `json:"max_retries_snapshot"`
-	RunnerKind         string     `json:"runner_kind"`
+	ID             uuid.UUID  `json:"id"`
+	Repo           string     `json:"repo"`
+	WorkflowID     string     `json:"workflow_id"`
+	WorkflowSHA    string     `json:"workflow_sha"`
+	TriggerSource  string     `json:"trigger_source"`
+	TriggerRef     *string    `json:"trigger_ref"`
+	State          string     `json:"state"`
+	ParentRunID    *uuid.UUID `json:"parent_run_id"`
+	UpstreamRunID  *uuid.UUID `json:"upstream_run_id,omitempty"`
+	DecomposedFrom *uuid.UUID `json:"decomposed_from,omitempty"`
+	// ParentRunIDRedacted / DecomposedFromRedacted mirror the backend
+	// runResponse flags (E116.48 / #6201): the run HAS that link, but its
+	// target is outside this token's visibility, so the server omitted the
+	// id. Three states per link: absent (no link), the id (a visible link),
+	// the flag (a hidden link). The json tags MUST byte-match the backend or
+	// a hidden link decodes as "no link" (the #371 wire-mirror trap).
+	ParentRunIDRedacted    bool    `json:"parent_run_id_redacted,omitempty"`
+	DecomposedFromRedacted bool    `json:"decomposed_from_redacted,omitempty"`
+	PullRequestURL         *string `json:"pull_request_url"`
+	RetryAttempt           int     `json:"retry_attempt"`
+	MaxRetriesSnapshot     int     `json:"max_retries_snapshot"`
+	RunnerKind             string  `json:"runner_kind"`
 	// Forge is the run's forge id (`github` | `gitlab`), always present
 	// on a backend since E45.46 / #3463; empty from an older backend
 	// (consumers default it to github). Tag MUST byte-match the

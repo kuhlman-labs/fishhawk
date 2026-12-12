@@ -416,7 +416,7 @@ func (s *Server) campaignItemAwaiting(ctx context.Context, c *campaign.Campaign,
 			s.cfg.Logger.Warn("campaign status: dispatch hold read failed; awaiting decision unavailable",
 				"campaign_id", c.ID.String(), "run_id", runID.String(), "error", herr.Error())
 		}
-		blk = applyAwaitingDispatchHold(blk, hold.forViewer(visible), herr)
+		blk = applyAwaitingDispatchHold(blk, hold.forViewer(visible, s.newRunLineageViewer(ctx).admits), herr)
 		// The dispatchers' server heartbeats (#5489): read AFTER the hold, so
 		// an operator hold (server truth) wins as dispatch_held and triggers
 		// no heartbeat read.

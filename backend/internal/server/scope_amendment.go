@@ -548,6 +548,21 @@ func (s *Server) handleListScopeAmendments(w http.ResponseWriter, r *http.Reques
 		items = s.awaitScopeAmendmentDecision(r, runID, pending, wait, items)
 	}
 
+	// Lineage projection (#6201 C5): a recovery-folded amendment's reason
+	// embeds the PARENT run's id (recover.go "... recovery of run <id>",
+	// "inherited ... from parent run <id>"). ONE runLineageViewer per request
+	// replaces every UUID in reason and decision_reason that the viewer does
+	// not admit with "[redacted run]"; the read run's own id is kept and never
+	// looked up. A viewer error (an unreadable run) redacts (fail closed).
+	viewer := s.newRunLineageViewer(r.Context())
+	for i := range items {
+		items[i].Reason = viewer.projectText(items[i].Reason, runID)
+		if items[i].DecisionReason != nil {
+			dr := viewer.projectText(*items[i].DecisionReason, runID)
+			items[i].DecisionReason = &dr
+		}
+	}
+
 	s.writeJSON(w, r, http.StatusOK, scopeAmendmentListResponse{Items: items})
 }
 

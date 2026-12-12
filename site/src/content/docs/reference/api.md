@@ -322,6 +322,31 @@ them, and it cannot declare `{group: capacity, scope: host}`. Upgrade
 fishhawkd before setting `FISHHAWK_HOST_CAPACITY`: an older daemon refuses
 the field with 400.
 
+## Run lineage visibility
+
+A run's `parent_run_id` and `decomposed_from` are returned only when you
+could read the linked run directly. Otherwise the id is left out and
+`parent_run_id_redacted` or `decomposed_from_redacted` is `true`; treat
+either flag as a present link. With a hidden decomposition parent,
+`slice_depends_on`, `lineage_complete` and a `dispatch_budget`
+`override_run_id` naming that parent are also withheld. The list returns
+the same rows as before and projects each row's links.
+
+`GET /v0/runs/{run_id}/audit` (without `chain=true`) and `GET /v0/audit`
+apply the same rule inside audit payloads when they are read. A hidden id
+under a lineage key becomes the `<key>_redacted: true` marker (for
+example `parent_run_id_redacted`), and an id inside other text that is not
+a run the caller can read becomes `[redacted run]`. Hidden ids are
+redacted per entry, whatever the page or filter. A visible run id found in
+text is kept only while the response's bounded lookup budget lasts; after
+that it also reads `[redacted run]`. If the entry's run or
+its ancestry cannot be read, or the payload cannot be decoded, the payload
+is replaced by
+`{"redacted": true, "reason": "lineage_unverifiable"}`. A projected
+payload no longer matches its `entry_hash`: verify hashes with
+`chain=true` or the JSON `GET /v0/audit/export`. The CSV export truncates
+payloads and is not hash-complete.
+
 ## Generated operation reference
 
 <!-- BEGIN GENERATED api -->

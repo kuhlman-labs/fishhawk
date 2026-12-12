@@ -34,7 +34,10 @@ package server
 // predicate is exactly {held, inherited} (E116.46 / #6198); plan_gate keeps
 // the unredacted hold for its presence decision only, and every
 // dispatch_hold_until_merged unavailable entry is derived from the projected
-// hold. Every concurrency block
+// hold. The stranded since folds an ancestor's run_dispatch_hold_cleared
+// rows only when runRowVisible admits that ancestor (latestHoldClear, #6201),
+// so a hidden ancestor's clear time neither renders nor moves since. Every
+// concurrency block
 // passes watchRedactConcurrency, so a holder outside this repository's
 // visible live runs is a count, never an id.
 //
@@ -279,10 +282,14 @@ func watchStatusSubjectRestricted(subject string) bool {
 
 // watchComposer carries one read's shared state.
 type watchComposer struct {
-	s      *Server
-	ctx    context.Context
-	caller string
-	repo   string
+	s   *Server
+	ctx context.Context
+	// lineage is the request's run-lineage viewer on runRowVisible (built
+	// on first use by lineageAdmits; E116.48 / #6201): hold setters and
+	// amendment reasons are projected through it.
+	lineage *runLineageViewer
+	caller  string
+	repo    string
 	// filter is the request's repository-visibility filter (nil when
 	// filtering does not apply: allows then admits every repository).
 	filter *repoFilter
@@ -330,6 +337,19 @@ func (c *watchComposer) runVisible(id uuid.UUID) (bool, error) {
 	return c.runRowVisible(r), nil
 }
 
+// lineageViewer returns the request's lineage viewer, built once on
+// runRowVisible.
+func (c *watchComposer) lineageViewer() *runLineageViewer {
+	if c.lineage == nil {
+		c.lineage = c.s.newRunLineageViewerWith(c.ctx, c.runRowVisibleErr)
+	}
+	return c.lineage
+}
+
+// lineageAdmits is the watch read's lineage predicate for hold setters
+// (D108 R1): the same answer GET run gives this caller for a lineage root.
+func (c *watchComposer) lineageAdmits(id uuid.UUID) bool { return c.lineageViewer().admits(id) }
+
 // runRowVisible is requireRunAccount readAccess for a referenced run:
 // enforceAccount's ownership predicate (watchRowVisible) and, for a run in
 // another repository, the same repoFilter decision the handler applied to the
@@ -337,19 +357,27 @@ func (c *watchComposer) runVisible(id uuid.UUID) (bool, error) {
 // and repository_visibility is named read_failed (without the run or its
 // repository, either of which would name a row the caller may not see).
 func (c *watchComposer) runRowVisible(r *run.Run) bool {
+	ok, err := c.runRowVisibleErr(r)
+	return ok && err == nil
+}
+
+// runRowVisibleErr is runRowVisible reporting a repository-visibility store
+// error instead of collapsing it to hidden: the lineage viewer classifies it
+// unverifiable (E116.48 / #6201, D108 F2).
+func (c *watchComposer) runRowVisibleErr(r *run.Run) (bool, error) {
 	if !c.accountVisible(r.AccountID) {
-		return false
+		return false, nil
 	}
 	if r.Repo == c.repo {
-		return true
+		return true, nil
 	}
 	ok, err := c.filter.allows(c.ctx, r.Repo)
 	if err != nil {
 		c.addUnavailable(watchUnavailable{Source: watchSourceRepositoryVisibility, Reason: watchReasonReadFailed,
 			Detail: "a referenced run's repository visibility could not be resolved; its data is omitted"})
-		return false
+		return false, err
 	}
-	return ok
+	return ok, nil
 }
 
 // accountVisible is the row-ownership predicate for a run or campaign row:
@@ -450,7 +478,7 @@ func (s *Server) composeWatchStatus(ctx context.Context, sc watchReadScope) (*wa
 			// (runRowVisible) renders redacted as {held, inherited}. It is
 			// never nil for a held run, so the stranded classifier below
 			// still sees the run as held.
-			projected := hold.forViewer(c.runRowVisible)
+			projected := hold.forViewer(c.runRowVisible, c.lineageAdmits)
 			// An unknown until_merged target keeps the hold (fails toward
 			// held), so the stranded lists stay evaluable: addUnavailable,
 			// not failHold. Derived from the PROJECTED hold, so a hidden
@@ -805,7 +833,7 @@ func (c *watchComposer) itemPlanGate(r *run.Run) *watchPlanGate {
 		// until_merged unavailable entries come from the VIEWER's projection
 		// (E116.46 / #6198), so a hidden ancestor's unknown target names
 		// nothing.
-		if u := watchUntilMergedUnavailable(r.ID, hold.forViewer(c.runRowVisible)); u != nil {
+		if u := watchUntilMergedUnavailable(r.ID, hold.forViewer(c.runRowVisible, c.lineageAdmits)); u != nil {
 			c.addUnavailable(*u)
 		}
 	}
@@ -827,7 +855,9 @@ func (c *watchComposer) campaignPendingAmendments(cp *campaign.Campaign, seeds [
 		c.addUnavailable(watchUnavailableFor(watchSourceScopeAmendments, errWatchSourceUnconfigured))
 		return nil
 	}
-	payload, err := c.s.campaignPendingAmendments(c.ctx, seeds)
+	// The watch read's ONE lineage viewer (D108 F6): the top-level
+	// pending_amendments and every campaign's share one lookup budget.
+	payload, err := c.s.campaignPendingAmendmentsWith(c.ctx, c.lineageViewer(), seeds)
 	if err != nil {
 		c.addUnavailable(watchUnavailable{Source: watchSourceScopeAmendments, Reason: watchReasonReadFailed, CampaignID: cp.ID.String()})
 		return nil
@@ -891,18 +921,29 @@ func (c *watchComposer) amendmentLineageVisible(e campaignPendingAmendmentPayloa
 // latestHoldClear is the newest run_dispatch_hold_cleared on r and its
 // ancestors (runParentID, at most maxCampaignAncestorDepth hops, stopping at
 // a missing parent or a cycle like resolveRunDispatchHold).
+//
+// An ancestor's clears are folded only when the caller could GET that
+// ancestor directly (runRowVisible, #6201): the stranded since is rendered,
+// so a hidden ancestor's clear time would otherwise disclose activity on a
+// run outside the caller's visibility (and pull since forward on its
+// account). The run itself is always folded (the handler already admitted
+// it). The walk does not stop at a hidden ancestor: a VISIBLE
+// grand-ancestor's clear still counts, and the hop limit, cycle and
+// not-found handling are unchanged.
 func (c *watchComposer) latestHoldClear(r *run.Run) (time.Time, error) {
 	var latest time.Time
 	cur := r
 	seen := map[uuid.UUID]bool{cur.ID: true}
 	for hops := 0; ; hops++ {
-		rows, err := c.s.cfg.AuditRepo.ListForRunByCategory(c.ctx, cur.ID, CategoryRunDispatchHoldCleared)
-		if err != nil {
-			return time.Time{}, err
-		}
-		for _, e := range rows {
-			if e != nil && e.Timestamp.After(latest) {
-				latest = e.Timestamp
+		if hops == 0 || c.runRowVisible(cur) {
+			rows, err := c.s.cfg.AuditRepo.ListForRunByCategory(c.ctx, cur.ID, CategoryRunDispatchHoldCleared)
+			if err != nil {
+				return time.Time{}, err
+			}
+			for _, e := range rows {
+				if e != nil && e.Timestamp.After(latest) {
+					latest = e.Timestamp
+				}
 			}
 		}
 		parent := runParentID(cur)
@@ -1089,6 +1130,9 @@ func (c *watchComposer) pendingAmendments(live []*run.Run) *[]watchPendingAmendm
 		}
 		for _, a := range rows {
 			if a.Status == string(scopeamendment.StatusPending) {
+				// D108 R3 (#6201): the reason is projected through the
+				// request's lineage viewer (bounded lookups, own id kept).
+				a.Reason = c.lineageViewer().projectText(a.Reason, r.ID)
 				out = append(out, watchPendingAmendment(a, c.now))
 			}
 		}

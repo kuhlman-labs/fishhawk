@@ -344,14 +344,145 @@ same tick its predecessor integrates.
     never name an inherited hold's ancestor, reason or holder, whatever the
     dispatcher can see; a legacy or unrecognized detail is rendered with the
     generic inherited wording (`backend/internal/mcpserver/README.md`).
-  - Hold verb refusals: they concern the run's own chain and render no
-    ancestor hold field.
+  - Hold verb refusals render no ancestor hold field, but not every one is
+    confined to the run's own chain: a watch `set` / `renew` consults the
+    run's campaign ancestry (`watchHoldLineage`,
+    `run_dispatch_hold_watch_policy.go`), so its `watch_hold_hotfix_item`
+    refusal returns the `campaign_item_id` of a hotfix item found on an
+    ANCESTOR's campaign link; the `until_merged` `decomposition_child`
+    target refusal's remedy names the target's parent run
+    (`run_dispatch_hold_until_merged.go`). Both are named residuals below.
+    The campaign hotfix's host-dispatch refusal (`campaign_dispatch_hold.go`)
+    names the holding campaign's hotfix item and the refused item under the
+    campaign-account rule, never a run id.
   - `GET /v0/runs` (the list): no hold read. Run-anchored hold notices: the
     held run's own chain only.
-  - Residuals, NOT redacted (#6201): the `decomposed_from` / `parent_run_id`
-    lineage fields of `GET /v0/runs/{run_id}` still name the ancestor, and
-    the watch composer's `latestHoldClear` folds a hidden ancestor's newest
-    `run_dispatch_hold_cleared` timestamp into a stranded stage's `since`.
+  - Watch-set `setter.delay_key` (#6201 C1): outside a campaign it is
+    `lineage:<topmost ancestor run id>`, so an OWN hold of a visible run can
+    name a hidden root. `forViewer` projects it on every hold it passes
+    through (`projectHoldSetter`, `run_lineage_redact.go`): an id other than
+    the held run's own is kept only when the request's lineage viewer admits
+    it, else it renders as `[redacted run]`. `GET /v0/runs/{run_id}` passes
+    its viewer; the watch status, campaign status and hold-verb echo pass
+    none and keep only the held run's own id (fail closed; a visible root
+    over-redacts there). The MCP mirror renders the server's projected value.
+- **Run lineage visibility (#6201).** The run's own lineage links use the
+  same direct-GET rule (`requestRunViewer`, which `requestHoldViewer` wraps,
+  so the two cannot drift):
+  - Lineage projection (`runLineageViewer`, `run_lineage_redact.go`):
+    `parent_run_id` and `decomposed_from` are serialized only when the viewer
+    admits the linked run; a rejected, missing or unreadable target is
+    omitted and flagged `parent_run_id_redacted` / `decomposed_from_redacted`
+    (absent = no link, id = visible link, flag = link outside visibility).
+    A redacted `decomposed_from` also withholds `slice_depends_on` and
+    `lineage_complete`. `include=dispatch_budget` blanks `override_run_id`
+    when it names another run the viewer rejects (status stays exempt). A
+    visibility REJECTION on a successful read answers 200 redacted; an
+    ancestor read ERROR that reaches `include=campaign_link` keeps its
+    fail-closed 503 (C4). The list projects links per row with page
+    membership unchanged (a listed row can be another row's redacted link),
+    one memoized `GetRun` per distinct off-page ancestor. Every `runResponse`
+    site goes through the viewer: GET, the list, and the create / replay,
+    cancel, recover (three), redrive, revive and campaign start-item echoes;
+    `toRunResponse` has exactly one caller. `GET
+    /v0/runs/{run_id}/scope-amendments` replaces every run uuid the viewer
+    rejects in `reason` / `decision_reason` with `[redacted run]` (the
+    recovery reasons embed the parent id); watch status
+    `pending_amendments` and the campaign pending-amendments read (and so
+    campaign status) project `reason` the same way (D108 R3). That text
+    projection is BOUNDED: more than 8 distinct foreign uuids in one text
+    redact them all unread, a response spends at most 32 memo-miss reads on
+    text (ONE viewer per response: watch status shares its viewer across the
+    top-level `pending_amendments` and every campaign's, D108 F6), and one
+    unverifiable id (a run read error, a repository-visibility or role
+    store error, D108 F2, or the spent budget) redacts every foreign uuid of
+    that text. A watch-set `setter.delay_key` is
+    projected ONLY in its `lineage:<root run id>` form, through the
+    request's viewer at every hold render (GET run, the hold verb echo, the
+    host-dispatch hold guard, watch status, campaign status), so a visible
+    root reads the same everywhere; `campaign:<campaign id>` is verbatim and
+    never looked up (D108 R1).
+  - Audit read-time projection (`run_lineage_audit_redact.go`): the non-chain
+    `GET /v0/runs/{run_id}/audit` and every `GET /v0/audit` page (the MCP
+    `recent_audit` read) rewrite response copies, never stored rows.
+    Hidden-id CONFIDENTIALITY is per entry and never page-dependent (D108
+    R2): no hidden id's redaction depends on another row of the page, so a
+    category filter or a page boundary cannot reveal one. RETENTION of a
+    visible non-ancestor run id in prose is budget-dependent (D108 F5): the
+    response shares one text lookup budget (32 memo-miss reads), and once
+    it is spent an unchecked id reads `[redacted run]` (over-redaction);
+    exhaustion always redacts and never reveals. One helper
+    (`resolveLineage`: visible / hidden / deleted / unverifiable) decides
+    every id. A uuid under a lineage key (`parent_run_id`, `decomposed_from`,
+    `decomposed_from_run_id`, root / lineage / ancestor ids, a
+    `lineage:`-form `delay_key`; case-insensitive) is kept only when the
+    viewer admits THAT id, the entry's own run included, so a deleted
+    parent, a grand-ancestor or a root is judged on its own; an exact value
+    becomes `<key>_redacted: true` (`plan_reused_from.parent_run_id` →
+    `parent_run_id_redacted: true`). A uuid in PROSE is kept only when the
+    viewer admits it as a run (the bounded text rule above), so a deleted
+    parent named only in a reason redacts on its own page; a non-run uuid in
+    prose (a stage or concern id) also reads `[redacted run]` there. A
+    BARE uuid value under a free-text key (`reason`, `detail`, `message`,
+    `note`, `error`, `summary`, ...) takes the same value check as prose
+    (D108 F3: a reason that is only a deleted parent's id redacts read
+    alone). Under an identifier key (`stage_id`, `run_id`, `duplicate_of`,
+    `concern_ids`, ...) it is redacted only when it is a hidden ancestor of
+    the entry's run, so consumers still correlate by id. This covers the
+    `plan_reused_from`,
+    `ci_failure_retry_dispatched` and child-cancel rows that copy the parent
+    id onto the child's chain. The fixed envelope
+    `{"redacted":true,"reason":"lineage_unverifiable"}` replaces the payload
+    (whatever it names, a uuid-free one included) when the entry's run
+    cannot be loaded, when the ancestor walk meets any read error but
+    not-found (a deleted ancestor is a terminal hidden link) or still has a
+    frontier at 16 hops, when a lineage-key id is unverifiable, and on an
+    undecodable payload (decoded before any uuid check, so a malformed
+    uuid-free payload too, D108 F4) or a re-marshal failure; never the
+    original. Each
+    distinct entry run costs one `GetRun` per response, shared with the
+    global feed's repository filter.
+  - Host dispatcher `parent_unreadable` (D108 R4): the refusal detail is
+    the code only, never the parent id (the dispatcher may see a parent its
+    readers cannot). The MCP overlay and REST watch status also replace a
+    pre-upgrade dispatcher's detail with the code.
+    Named residuals: `chain=true` (behind `read:audit`, refused to run-bound
+    subjects) and the JSON export `GET /v0/audit/export` stay byte-complete
+    for hash verification; a projected payload no longer hashes to its
+    `entry_hash`. `export.csv` truncates `payload_summary`, so it is not
+    hash-complete either.
+  - Watch stranded `since`: `latestHoldClear` folds an ancestor's
+    `run_dispatch_hold_cleared` rows only when `runRowVisible` admits that
+    ancestor; the walk continues past a hidden one, so a visible
+    grand-ancestor's clear still counts.
+  - Other surfaces carrying lineage, with their disposition:
+    `restartBlocker.parent_run_id` (`restart_blockers.go`, `GET
+    /v0/restart-blockers`): account-filtered on the child, the parent is the
+    actionable `run_children` target; cross-account case is a residual.
+    `merge_candidate_pass.go` `headOfLineWireRefusalBlocker`,
+    `merge_overlap_guard.go` `mergeOverlapBlocker` and `scope_overlap.go`:
+    blocker payloads naming OTHER runs and their `decomposed_from` under
+    their own contracts (withheld from run-bound subjects, operator-gated);
+    unchanged. Consolidate and integrate-wave `not_a_decomposed_parent`
+    refusals (`consolidate.go`) return `details.decomposed_from`, and the
+    `until_merged` `decomposition_child` remedy names the target's parent:
+    residuals (the caller names the run itself, but its parent may still be
+    outside the caller's visibility). The watch-set hotfix refusal
+    above is a residual of the same kind. Watch-status rows carry no lineage
+    field. The run-bound prompt's `decomposed_from_run_id` is the runner's
+    own stage. `campaign_link` names campaign and item ids under the
+    campaign-account rule, never a run id. These residuals are for one
+    operator-filed follow-up (restart blockers, refusal details, the
+    mixed-version guard).
+  - MIXED VERSIONS, a deploy-ordering GATE: an older `fishhawk-mcp` or CLI
+    ignores `*_redacted`, so its lineage-keyed guards (cancel decomposition
+    refusal, unbound-local-child refusal, no-PR implement guard, lineage-lock
+    probe, CLI shared-branch routing) see "no lineage" and open. Before
+    serving tenanted runs from the new server, rebuild `fishhawk-mcp` and the
+    CLI with it (`scripts/dev`), reconnect every MCP session, and confirm the
+    running version with `scripts/dev`'s version check (a version-returning
+    tool call reports the new GitSHA). In the default local deployment the
+    runs and the operator token are untenanted, so no link redacts there.
 - **Untrusted text.** The reason is operator free text. It is rendered only as
   a data field (`details.reason`, `dispatch_hold.reason`); no message and no
   `next_step` embeds it.
@@ -382,7 +513,20 @@ same tick its predecessor integrates.
   `watch_status_dispatch_hold_redact_test.go` and
   `campaign_item_awaiting_test.go`; the OpenAPI oneOf in
   `TestOpenAPI_RunDispatchHoldRedactedShapeDocumented`
-  (`run_dispatch_hold_openapi_test.go`).
+  (`run_dispatch_hold_openapi_test.go`). Carried into #6201:
+  `TestRunDispatchHoldRedaction_VerbSeatPostActUntenantedAncestor` (a seat
+  holding `write:runs` reaches the post-act render),
+  `TestRunDispatchHoldRedaction_RoutedRoleFaultRedacts` (through
+  `s.Handler()` with a session cookie), the strengthened
+  `TestRunDispatchHeldRefusal_ReadBackThroughWatchStatus` and the isolated
+  own-detail arms of `TestObserveHostDispatch_RunDispatchHeldInheritedNextStep`
+  (`backend/internal/mcpserver`). Lineage (#6201): `TestRunLineageRedaction_*`
+  (`run_lineage_redact_test.go`), `TestRunLineageAuditRedaction_*` and
+  `TestOpenAPI_RunLineageRedactionDocumented`
+  (`run_lineage_audit_redact_test.go`),
+  `TestWatchStatusDispatchHoldRedaction_StrandedSinceIgnoresHiddenAncestorClear`
+  and `_OwnHoldDelayKeyHiddenAncestor`, and
+  `TestRunDispatchHoldRedaction_VerbEchoOwnHoldDelayKeyHidden`.
 
 ### Watch-set holds, expiry, renew and supersede (E116.5 / [#5714](https://github.com/kuhlman-labs/fishhawk/issues/5714), ADR-151 D2(a))
 

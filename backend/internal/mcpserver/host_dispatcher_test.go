@@ -740,7 +740,8 @@ func TestHostDispatcher_ChildEligibility(t *testing.T) {
 	}
 	ok := h.addRun(child(markedParent.ID))
 	no := h.addRun(child(unmarkedParent.ID))
-	missing := h.addRun(child(uuid.NewString()))
+	missingParent := uuid.NewString()
+	missing := h.addRun(child(missingParent))
 	if o := h.eval(t, ok); !o.Spawned {
 		t.Fatalf("child of marked parent = %+v; want spawned", o)
 	}
@@ -750,6 +751,11 @@ func TestHostDispatcher_ChildEligibility(t *testing.T) {
 	h.b.parentCode = 500
 	if o := h.eval(t, missing); o.Spawned || o.Refusal != hdRefuseParentUnreadable {
 		t.Fatalf("child with unreadable parent = %+v; want parent_unreadable", o)
+	} else if o.Detail != hdRefuseParentUnreadable || strings.Contains(strings.ToLower(o.Detail), missingParent) {
+		// E116.48 / #6201 (D108 R4): the dispatcher SAW the parent link but
+		// its GET failed; the refusal detail is the reason code only, never
+		// the parent uuid the heartbeat would carry to other readers.
+		t.Fatalf("parent_unreadable detail = %q; want the reason code only, no parent uuid", o.Detail)
 	}
 	if h.spawner.n() != 1 {
 		t.Fatalf("spawns = %d; want 1", h.spawner.n())

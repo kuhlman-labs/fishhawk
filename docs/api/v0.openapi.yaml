@@ -2420,6 +2420,14 @@ components:
             existed for the same `(repo, trigger_ref)` at create
             time (#216). Lets the SPA render "follow-up to
             <short-id>" + a thread of related runs.
+
+            **Lineage visibility (#6201).** Serialized only when the caller
+            could GET the linked run directly (the same direct-GET predicate
+            as the dispatch-hold projection: account ownership, repository
+            visibility, and the watch-seat EXACT account match). A link
+            whose target the caller could not GET directly (a missing target
+            and an undecidable visibility included) is omitted and flagged
+            with `parent_run_id_redacted: true`.
         decomposed_from:
           type: [string, "null"]
           format: uuid
@@ -2430,6 +2438,33 @@ components:
             semantic — both can be non-nil on a child whose CI failed
             and re-dispatched. SPA breadcrumb: "decomposed sub-plan of
             <parent short id>".
+
+            **Lineage visibility (#6201).** Serialized only when the caller
+            could GET the parent run directly; a link whose target the
+            caller could not GET directly (a missing target and an
+            undecidable visibility included) is omitted and flagged with
+            `decomposed_from_redacted: true`, and the fields derived from
+            that parent (`slice_depends_on`, `lineage_complete`) are
+            withheld with it.
+        parent_run_id_redacted:
+          type: boolean
+          description: |
+            Present and `true` only when the run HAS a `parent_run_id` link
+            whose target the caller could not GET directly (#6201): the id
+            is omitted and this flag stands in for it. Three states: absent
+            with no `parent_run_id` = no link; `parent_run_id` set = a
+            visible link; this flag = a link outside the caller's
+            visibility. A client guard keyed on the link must treat the flag
+            as a present link.
+        decomposed_from_redacted:
+          type: boolean
+          description: |
+            Present and `true` only when the run IS a decomposition child
+            whose parent the caller could not GET directly (#6201): the
+            `decomposed_from` id is omitted, and `slice_depends_on` and
+            `lineage_complete` are withheld with it. Three states as for
+            `parent_run_id_redacted`; a client guard keyed on
+            `decomposed_from` must treat the flag as a decomposition child.
         slice_index:
           type: [integer, "null"]
           description: |
@@ -2453,7 +2488,8 @@ components:
             the list endpoint deliberately omits it (no per-row plan load,
             the no-N+1 split). Omitted when the run is not a resolvable
             fan-out child, when the slice declares no dependencies, or
-            best-effort when the plan resolve fails.
+            best-effort when the plan resolve fails. Withheld when
+            `decomposed_from_redacted` is set (#6201).
         upstream_run_id:
           type: [string, "null"]
           format: uuid
@@ -2861,7 +2897,8 @@ components:
             `GET /v0/runs/{run_id}` ONLY (a per-run child-graph query, same
             single-read posture as `concerns`); omitted on the list
             endpoint and whenever the graph can't be read (no run repo /
-            read failure).
+            read failure). Withheld when `decomposed_from_redacted` is set
+            (#6201): the lineage root is outside the caller's visibility.
         fixup_model:
           $ref: '#/components/schemas/RunFixupModel'
           description: |
@@ -3771,7 +3808,12 @@ components:
         override_run_id:
           type: string
           format: uuid
-          description: The run whose `run_budget_override_bound` row exempts this run (itself or a `decomposed_from` ancestor).
+          description: |
+            The run whose `run_budget_override_bound` row exempts this run
+            (itself or a `decomposed_from` ancestor). Lineage visibility
+            (#6201): an ancestor the caller could not GET directly is never
+            named; `override_run_id` is blanked and `status: exempt` with
+            `exempt_reason: budget_override` stays.
         budget:
           type: object
           description: The offending blocking budget; present on `blocked` only.
@@ -23469,6 +23511,37 @@ paths:
         Cursor-paginated, sequence-ascending. Used by the run-detail UI
         and (eventually) the compliance export.
 
+        **Run lineage projection (#6201).** On the non-chain read, each
+        payload is projected at READ time; stored rows are never rewritten.
+        A run id under a lineage key (`parent_run_id`, `decomposed_from`,
+        `decomposed_from_run_id`, `root_run_id`, `lineage_root`,
+        `lineage_root_run_id`, `ancestor_run_id`, `delay_key`; keys and ids
+        matched case-insensitively) is kept only when the caller could GET
+        THAT run directly; a deleted, unreadable or out-of-visibility run
+        is redacted. An exact id value is replaced by the
+        `<key>_redacted: true` marker (`plan_reused_from`'s
+        `parent_run_id` becomes `parent_run_id_redacted: true`); an id
+        inside other text that is not a run the caller could GET, and any
+        occurrence of a hidden ancestor of the entry's run elsewhere in the
+        payload, becomes `[redacted run]`; a value that is only an id
+        under a free-text key (a reason naming one run) is checked the
+        same way, while one under an identifier key such as `stage_id` or
+        `run_id` is redacted only as a hidden ancestor. Hidden-id confidentiality is per
+        entry: a filter or a page boundary never reveals a hidden id.
+        Keeping a visible run id found in text is budget-dependent: the
+        response shares one bounded lookup budget, and once it is spent
+        such an id reads `[redacted run]` (over-redaction, never a
+        reveal). When
+        the entry's run cannot be loaded, its ancestry cannot be fully
+        read (a read error, or more than 16 generations), or its payload
+        cannot be decoded (with or without an id in it) or re-encoded, the
+        payload is replaced by
+        `{"redacted": true, "reason": "lineage_unverifiable"}` (fail
+        closed), whatever it names. A projected payload no longer hashes to its `entry_hash`:
+        verify with `chain=true` or the JSON export `GET /v0/audit/export`,
+        both left byte-complete (`GET /v0/audit/export.csv` truncates its
+        `payload_summary`, so it is not hash-complete).
+
         **Withheld category (E82.1 / #3778, ADR-085 rule 4).** Entries of
         category `delegation_shadow_evaluated` (the record-only, blind
         delegation shadow stamp) are OMITTED from every read that does not
@@ -24086,6 +24159,20 @@ paths:
         scoped to one run, used by the run-detail audit list and the
         per-run verifier path). The global-chain partition specifically
         is the verifier's input — not exposed over HTTP for now.
+
+        **Run lineage projection (#6201).** Every caller's page is
+        projected at READ time with the same rule as the non-chain
+        `GET /v0/runs/{run_id}/audit` read (this is the read the MCP
+        `recent_audit` makes): a run id under a lineage key is kept only
+        when the caller could GET that run directly, otherwise the
+        `<key>_redacted: true` marker or `[redacted run]` stands in for it
+        (hidden ids per entry; a visible id in text is kept only while the
+        response's lookup budget lasts, then redacted, never revealed),
+        and an entry whose run or ancestry cannot be read, or whose payload
+        cannot be decoded or re-encoded, carries
+        `{"redacted": true, "reason": "lineage_unverifiable"}`. A projected
+        payload no longer hashes to its `entry_hash`; the JSON export
+        `GET /v0/audit/export` stays byte-complete.
 
         **Repo-scoped visibility (ADR-057 Amendment A2 / #2071).** For a
         non-admin cookie-session caller, entries are narrowed to those whose
@@ -26796,7 +26883,8 @@ paths:
         `sequence` is a base-10 integer; `payload_summary` is the
         compacted payload JSON bounded at 256 runes (rune-boundary safe)
         with a `...(truncated)` suffix when cut. Full payloads remain
-        JSON-export-only.
+        JSON-export-only, so the CSV is NOT hash-complete: verify an
+        `entry_hash` against the JSON export (#6201).
 
         **Entry-level filters (CSV-only).** `approver` keeps only
         `approval_submitted` entries whose `actor_subject` equals the

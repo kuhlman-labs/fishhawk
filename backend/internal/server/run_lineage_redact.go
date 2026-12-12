@@ -1,0 +1,362 @@
+package server
+
+// run_lineage_redact.go confines the run's LINEAGE fields to the caller's
+// visibility (E116.48 / #6201). A run's parent_run_id and decomposed_from are
+// SERIALIZED ONLY WHEN the request's direct-GET predicate (requestRunViewer:
+// could this caller GET the target run directly) admits the target run. A
+// link whose target the predicate rejects, whose target is missing, or whose
+// visibility could not be decided is omitted and flagged with the matching
+// *_redacted boolean, and the fields derived from the decomposition parent
+// (slice_depends_on, lineage_complete) are withheld with it. Every server
+// side decision keeps reading the stored row: the projection changes what a
+// response SAYS about lineage, never dispatch, hold inheritance or any walk.
+//
+// toRunResponse is called from exactly one function, runLineageViewer.response
+// (TestRunLineageRedaction_EveryRunResponseProjected pins it), so a new run
+// render site cannot skip the projection.
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"regexp"
+	"strings"
+	"sync"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+)
+
+// redactedRunToken replaces a run id the viewer does not admit inside free
+// text (a scope-amendment reason, a watch-set delay_key).
+const redactedRunToken = "[redacted run]"
+
+// runIDPattern matches a canonical UUID substring in either case.
+var runIDPattern = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+
+// lineageViewerProbeKey carries an optional test probe on the request
+// context: a func(uuid.UUID) the viewer calls once per id it actually LOADS
+// (a memo miss). It lets a test observe which ids the projection consulted
+// (the self-bound override arm asserts the read run's own id is never
+// looked up). Absent in production.
+type lineageViewerProbeKey struct{}
+
+// withLineageViewerProbe returns ctx carrying probe (tests only).
+func withLineageViewerProbe(ctx context.Context, probe func(uuid.UUID)) context.Context {
+	return context.WithValue(ctx, lineageViewerProbeKey{}, probe)
+}
+
+// lineageLoad is one memoized viewer lookup: the run, or the error that
+// made it unreadable (run.ErrNotFound included).
+type lineageLoad struct {
+	r   *run.Run
+	err error
+}
+
+// runLineageViewer is ONE request's lineage projection: the request's
+// direct-GET predicate plus a memo of the target runs it loaded, so a
+// response pays at most one RunRepo.GetRun per distinct id. Build it once per
+// request (newRunLineageViewer) and reuse it across every row the request
+// renders. Safe for concurrent use.
+type runLineageViewer struct {
+	s   *Server
+	ctx context.Context
+	// pred is the direct-GET predicate; a non-nil error is a visibility
+	// FAULT (a store or role-filter error), which reads unverifiable.
+	pred  func(*run.Run) (bool, error)
+	probe func(uuid.UUID)
+
+	mu   sync.Mutex
+	memo map[uuid.UUID]lineageLoad
+	// textLoads counts the memo-miss loads free text has spent
+	// (lineageTextMaxLoads bounds them per response).
+	textLoads int
+}
+
+// lineageVerdict is resolveLineage's answer for one lineage id.
+type lineageVerdict int
+
+const (
+	// lineageVisible: the run loaded and the caller could GET it directly.
+	lineageVisible lineageVerdict = iota
+	// lineageHidden: the run loaded and the predicate rejects it.
+	lineageHidden
+	// lineageDeleted: the run does not exist (run.ErrNotFound); a deleted
+	// link is a terminal, hidden link.
+	lineageDeleted
+	// lineageUnverifiable: the read failed (any error but ErrNotFound), the
+	// visibility predicate faulted (a repository-visibility store or role
+	// error, D108 F2), or the per-response text lookup bound was reached.
+	// Fail closed.
+	lineageUnverifiable
+)
+
+// lineageTextMaxIDs caps the distinct foreign uuids projectText resolves in
+// ONE text; a text naming more redacts every foreign uuid unread.
+// lineageTextMaxLoads caps the memo-miss loads free text spends per response
+// (per viewer); past it an unmemoized id is unverifiable. Together they bound
+// the GetRun work agent-supplied text (a scope-amendment reason) can induce.
+const (
+	lineageTextMaxIDs   = 8
+	lineageTextMaxLoads = 32
+)
+
+// newRunLineageViewer builds the request's lineage viewer on
+// requestRunViewer, with its own warn line for a visibility fault.
+func (s *Server) newRunLineageViewer(ctx context.Context) *runLineageViewer {
+	probe, _ := ctx.Value(lineageViewerProbeKey{}).(func(uuid.UUID))
+	return &runLineageViewer{
+		s:     s,
+		ctx:   ctx,
+		pred:  s.requestRunViewerErr(ctx, s.logLineageViewerFault),
+		probe: probe,
+		memo:  make(map[uuid.UUID]lineageLoad),
+	}
+}
+
+// newRunLineageViewerWith builds a lineage viewer on pred instead of
+// requestRunViewer: a surface with its own row predicate (the watch
+// composer's runRowVisible) decides lineage ids with the SAME predicate it
+// decides rows with.
+func (s *Server) newRunLineageViewerWith(ctx context.Context, pred func(*run.Run) (bool, error)) *runLineageViewer {
+	v := s.newRunLineageViewer(ctx)
+	v.pred = pred
+	return v
+}
+
+// seed pre-fills the memo with rows the request already loaded (a list
+// page), so a link to an on-page row costs no read. A seeded row is NOT
+// thereby visible: admits still asks the predicate.
+func (v *runLineageViewer) seed(rows []*run.Run) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, r := range rows {
+		if r != nil {
+			v.memo[r.ID] = lineageLoad{r: r}
+		}
+	}
+}
+
+// load reads id once per request; a missing run and any read error memoize
+// as unreadable.
+func (v *runLineageViewer) load(id uuid.UUID) (*run.Run, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if l, ok := v.memo[id]; ok {
+		return l.r, l.err
+	}
+	if v.probe != nil {
+		v.probe(id)
+	}
+	var l lineageLoad
+	if v.s.cfg.RunRepo == nil {
+		l.err = errLineageRunRepoUnconfigured
+	} else {
+		l.r, l.err = v.s.cfg.RunRepo.GetRun(v.ctx, id)
+		if l.err != nil {
+			l.r = nil
+			v.s.logLineageViewerFault(v.ctx, &run.Run{ID: id}, l.err)
+		}
+	}
+	v.memo[id] = l
+	return l.r, l.err
+}
+
+// resolveLineage is THE lineage visibility helper (E116.48 / #6201, D108
+// R2): every projection site (GET run links, hold setters, amendment text,
+// the audit feeds' ancestor walk, lineage keys and prose) decides an id
+// through it. One memoized load per distinct id per viewer.
+func (v *runLineageViewer) resolveLineage(id uuid.UUID) lineageVerdict {
+	r, err := v.load(id)
+	switch {
+	case err == nil && r != nil:
+		ok, perr := v.pred(r)
+		switch {
+		case perr != nil:
+			return lineageUnverifiable
+		case ok:
+			return lineageVisible
+		default:
+			return lineageHidden
+		}
+	case errors.Is(err, run.ErrNotFound):
+		return lineageDeleted
+	default:
+		return lineageUnverifiable
+	}
+}
+
+// resolveLineageText is resolveLineage for an id found in free text: a memo
+// hit is free; a miss spends one of the response's lineageTextMaxLoads, and
+// past that bound the id is unverifiable (fail closed).
+func (v *runLineageViewer) resolveLineageText(id uuid.UUID) lineageVerdict {
+	v.mu.Lock()
+	_, hit := v.memo[id]
+	if !hit {
+		if v.textLoads >= lineageTextMaxLoads {
+			v.mu.Unlock()
+			return lineageUnverifiable
+		}
+		v.textLoads++
+	}
+	v.mu.Unlock()
+	return v.resolveLineage(id)
+}
+
+// admits reports whether the caller could GET run id directly: the run loads
+// AND the predicate admits it. A missing or unreadable run is not admitted
+// (fail closed).
+func (v *runLineageViewer) admits(id uuid.UUID) bool {
+	return v.resolveLineage(id) == lineageVisible
+}
+
+// project redacts resp's lineage links in place: each non-nil link is
+// serialized only when admits(target); otherwise the id is cleared and the
+// matching *_redacted flag set. A redacted decomposed_from also withholds the
+// fields derived from that parent (slice_depends_on, lineage_complete).
+func (v *runLineageViewer) project(resp *runResponse) {
+	if resp.ParentRunID != nil && !v.admits(*resp.ParentRunID) {
+		resp.ParentRunID = nil
+		resp.ParentRunIDRedacted = true
+	}
+	if resp.DecomposedFrom != nil && !v.admits(*resp.DecomposedFrom) {
+		resp.DecomposedFrom = nil
+		resp.DecomposedFromRedacted = true
+	}
+	if resp.DecomposedFromRedacted {
+		resp.SliceDependsOn = nil
+		resp.LineageComplete = nil
+	}
+}
+
+// response renders r through the projection. It is the ONLY caller of
+// toRunResponse.
+func (v *runLineageViewer) response(r *run.Run) runResponse {
+	resp := toRunResponse(r)
+	v.project(&resp)
+	return resp
+}
+
+// projectText replaces every UUID substring of text (either case) that the
+// viewer does not admit with redactedRunToken. self (the read run's own id)
+// is always kept and is never looked up. The work is BOUNDED (D108 R3): a
+// text naming more than lineageTextMaxIDs distinct foreign ids, and a text
+// any of whose foreign ids is unverifiable (a read error, or the response's
+// lineageTextMaxLoads spent), redacts EVERY foreign id, so a partial store
+// failure never leaves one foreign id standing beside an unreadable one.
+func (v *runLineageViewer) projectText(text string, self uuid.UUID) string {
+	out, _ := v.projectTextChanged(text, self)
+	return out
+}
+
+// projectTextChanged is projectText reporting whether anything changed.
+func (v *runLineageViewer) projectTextChanged(text string, self uuid.UUID) (string, bool) {
+	if text == "" || !runIDPattern.MatchString(text) {
+		return text, false
+	}
+	var foreign []uuid.UUID
+	seen := map[uuid.UUID]bool{}
+	for _, m := range runIDPattern.FindAllString(text, -1) {
+		if id, err := uuid.Parse(m); err == nil && id != self && !seen[id] {
+			seen[id] = true
+			foreign = append(foreign, id)
+		}
+	}
+	if len(foreign) == 0 {
+		return text, false
+	}
+	keep := map[uuid.UUID]bool{}
+	if len(foreign) <= lineageTextMaxIDs {
+		for _, id := range foreign {
+			verdict := v.resolveLineageText(id)
+			if verdict == lineageUnverifiable {
+				keep = map[uuid.UUID]bool{}
+				break
+			}
+			keep[id] = verdict == lineageVisible
+		}
+	}
+	changed := false
+	out := runIDPattern.ReplaceAllStringFunc(text, func(m string) string {
+		id, err := uuid.Parse(m)
+		if err == nil && (id == self || keep[id]) {
+			return m
+		}
+		changed = true
+		return redactedRunToken
+	})
+	return out, changed
+}
+
+// runResponseForViewer renders r through a fresh per-request viewer: the
+// single-run write echoes (create, cancel, recover, redrive, revive,
+// campaign start-item).
+func (s *Server) runResponseForViewer(ctx context.Context, r *run.Run) runResponse {
+	return s.newRunLineageViewer(ctx).response(r)
+}
+
+// projectHoldSetter returns h with a watch-set setter's delay_key projected
+// through admits: ONLY a "lineage:<run id>" key is projected, and its id is
+// kept when it is the held run's own or admits(that id); otherwise it is
+// replaced by redactedRunToken. A "campaign:<id>" key (and any other form)
+// renders verbatim with no lookup. It copies before it changes, so a walked
+// hold is never mutated, and leaves a nil, redacted or setter-less hold as
+// is. A nil admits redacts every id but the held run's own (fail closed);
+// every render site passes the request viewer's admits, so a visible root
+// reads the same on every surface.
+func (h *runDispatchHoldPayload) projectHoldSetter(admits func(uuid.UUID) bool) *runDispatchHoldPayload {
+	if h == nil || h.redacted || h.Setter == nil || h.Setter.DelayKey == "" {
+		return h
+	}
+	key := h.Setter.DelayKey
+	// holdDelayKeyLineagePrefix names a RUN (the lineage root); the
+	// "campaign:<campaign id>" form names a campaign (D108 R1).
+	if !strings.HasPrefix(key, holdDelayKeyLineagePrefix) {
+		return h
+	}
+	projected := runIDPattern.ReplaceAllStringFunc(key, func(m string) string {
+		id, err := uuid.Parse(m)
+		if err != nil {
+			return redactedRunToken
+		}
+		if h.heldRun != nil && id == h.heldRun.ID {
+			return m
+		}
+		if admits != nil && admits(id) {
+			return m
+		}
+		return redactedRunToken
+	})
+	if projected == key {
+		return h
+	}
+	cp := *h
+	setter := *h.Setter
+	setter.DelayKey = projected
+	cp.Setter = &setter
+	return &cp
+}
+
+// errLineageRunRepoUnconfigured makes a viewer with no run repository read
+// every target as unreadable.
+var errLineageRunRepoUnconfigured = lineageViewerError("run repository unconfigured")
+
+type lineageViewerError string
+
+func (e lineageViewerError) Error() string { return string(e) }
+
+// logLineageViewerFault warn-logs a lineage target whose visibility could not
+// be resolved (a read error, or a role-filter fault), naming only the target
+// run id and the error, never the target's fields.
+func (s *Server) logLineageViewerFault(ctx context.Context, r *run.Run, err error) {
+	if s.cfg.Logger == nil || r == nil {
+		return
+	}
+	if errors.Is(err, run.ErrNotFound) {
+		return
+	}
+	s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+		"run lineage: the linked run's visibility could not be resolved; rendering the link redacted",
+		slog.String("linked_run_id", r.ID.String()), slog.String("error", err.Error()))
+}

@@ -491,7 +491,7 @@ func (s *Server) guardRunDispatchHold(ctx context.Context, runRow *run.Run, stag
 			Details: map[string]any{"run_id": runRow.ID.String(), "stage_id": stage.ID.String(), internalCauseKey: err.Error()},
 		}
 	}
-	hold = hold.forViewer(s.requestHoldViewer(ctx))
+	hold = hold.forViewer(s.requestHoldViewer(ctx), s.newRunLineageViewer(ctx).admits)
 	if hold == nil {
 		return nil
 	}
@@ -874,7 +874,7 @@ func (s *Server) handleRunDispatchHold(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Projected like GET /v0/runs/{id} (#6198): an inherited hold from an
 		// ancestor the caller could not GET renders redacted.
-		resp.DispatchHold = effective.forViewer(s.requestHoldViewer(ctx))
+		resp.DispatchHold = effective.forViewer(s.requestHoldViewer(ctx), s.newRunLineageViewer(ctx).admits)
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }

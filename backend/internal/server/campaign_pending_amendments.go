@@ -88,6 +88,14 @@ type campaignRunNode struct {
 // campaignPendingAmendmentsMaxRuns. ANY read error returns the error: there is
 // no partial result.
 func (s *Server) campaignPendingAmendments(ctx context.Context, items []*campaign.Item) (campaignPendingAmendmentsPayload, error) {
+	return s.campaignPendingAmendmentsWith(ctx, s.newRunLineageViewer(ctx), items)
+}
+
+// campaignPendingAmendmentsWith is campaignPendingAmendments projecting
+// reasons through the CALLER's viewer: a read that renders several
+// campaigns (watch status) passes its one request viewer, so the whole
+// response shares one lookup budget (D108 F6).
+func (s *Server) campaignPendingAmendmentsWith(ctx context.Context, viewer *runLineageViewer, items []*campaign.Item) (campaignPendingAmendmentsPayload, error) {
 	out := campaignPendingAmendmentsPayload{Items: []campaignPendingAmendmentPayload{}}
 	seen := map[uuid.UUID]bool{}
 	var nodes []campaignRunNode
@@ -126,6 +134,11 @@ func (s *Server) campaignPendingAmendments(ctx context.Context, items []*campaig
 			}
 		}
 	}
+	// Lineage projection (E116.48 / #6201, D108 R3): a pending reason can
+	// name a run outside the caller's visibility (a recovery-folded reason
+	// names the parent; an agent can quote one). ONE viewer per read (the
+	// caller's), with projectText's bounded lookups; the row's own run id is
+	// kept.
 	for _, n := range nodes {
 		rows, _, err := s.buildScopeAmendmentItems(ctx, n.id)
 		if err != nil {
@@ -135,6 +148,7 @@ func (s *Server) campaignPendingAmendments(ctx context.Context, items []*campaig
 			if row.Status != string(scopeamendment.StatusPending) {
 				continue
 			}
+			row.Reason = viewer.projectText(row.Reason, n.id)
 			stage, err := s.cfg.RunRepo.GetStage(ctx, row.StageID)
 			if err != nil {
 				return campaignPendingAmendmentsPayload{}, err

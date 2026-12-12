@@ -271,7 +271,8 @@ type watchStrandedCandidate struct {
 	// Hold is the run's EFFECTIVE dispatch hold (own or inherited); nil none.
 	Hold *runDispatchHoldPayload
 	// LatestHoldClear is the newest run_dispatch_hold_cleared on the run and
-	// its ancestors; zero with none.
+	// its VISIBLE ancestors (#6201: the composer skips an ancestor the caller
+	// could not GET); zero with none.
 	LatestHoldClear time.Time
 	Now             time.Time
 	Bound           time.Duration
@@ -379,9 +380,9 @@ func watchRecordNewer(a, b dispatcherheartbeat.Record) bool {
 
 // watchStageSince is the newest observable activity bearing on the active
 // stage: its own UpdatedAt and every earlier-sequence stage's, the run's
-// CreatedAt, the newest hold clear on the run or an ancestor, and the
-// ReceivedAt of every listed heartbeat (fresh or stale) whose run_refusals
-// names the run. A queued slot row's end is not observable once the row goes
+// CreatedAt, the newest hold clear on the run or a VISIBLE ancestor (#6201),
+// and the ReceivedAt of every listed heartbeat (fresh or stale) whose
+// run_refusals names the run. A queued slot row's end is not observable once the row goes
 // inactive, so a stage whose slot wait ended recently can read stranded up to
 // one bound early (the documented approximation).
 func watchStageSince(c watchStrandedCandidate, active *run.Stage) time.Time {
@@ -774,9 +775,14 @@ type watchHostDispatcher struct {
 	RunRefusals        []hostdispatcher.RunRefusal `json:"run_refusals"`
 }
 
+// watchRefusalParentUnreadable is the host dispatcher's parent_unreadable
+// refusal code (mcpserver hdRefuseParentUnreadable).
+const watchRefusalParentUnreadable = "parent_unreadable"
+
 // watchHostDispatchers projects the caller's listed heartbeats. A record the
 // caller may not see (watchRowVisible on its account) is dropped, and so is
 // every refusal whose run is not in local (an unparseable run id included).
+// A parent_unreadable refusal's detail is replaced by its code (#6201).
 func watchHostDispatchers(caller string, records []dispatcherheartbeat.Record, local map[uuid.UUID]bool, now time.Time) []watchHostDispatcher {
 	out := make([]watchHostDispatcher, 0, len(records))
 	for _, rec := range records {
@@ -796,6 +802,11 @@ func watchHostDispatchers(caller string, records []dispatcherheartbeat.Record, l
 		}
 		for _, ref := range hb.RunRefusals {
 			if id, err := uuid.Parse(ref.RunID); err == nil && local[id] {
+				if ref.Code == watchRefusalParentUnreadable {
+					// E116.48 / #6201 (D108 R4): reason code only; a
+					// pre-upgrade dispatcher wrote the parent run id here.
+					ref.Detail = watchRefusalParentUnreadable
+				}
 				d.RunRefusals = append(d.RunRefusals, ref)
 			}
 		}
