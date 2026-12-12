@@ -22,8 +22,13 @@ const SelectionName = "decision_record"
 // (32 KiB). A resolver override scales it. The records keep the resolver's cap
 // itself as their separate budget (#4399), so the index's size can never starve
 // the record bodies. It saturates at math.MaxInt instead of overflowing, because
-// the resolver accepts any positive cap.
+// the resolver accepts any positive cap. A non-positive resolverCap is not a
+// valid cap (Resolver.CapBytes never returns one) and yields a zero budget,
+// never an unbounded one.
 func IndexMaxBytes(resolverCap int) int {
+	if resolverCap <= 0 {
+		return 0
+	}
 	if resolverCap > math.MaxInt-resolverCap/2 {
 		return math.MaxInt
 	}

@@ -544,10 +544,15 @@ func TestAssemble_IndexNearCapDoesNotStarveRecords(t *testing.T) {
 // TestIndexMaxBytes_IsOneAndAHalfTimesResolverCap pins the index budget (#6280).
 // 49,152 (48 KiB) at the default cap is a LITERAL, not derived from
 // repodoc.DefaultMaxBytes, so a changed default or multiplier fails here; the
-// override rows pin that a resolver override scales the budget. The last rows
-// pin the saturation: the resolver accepts any positive cap, and cap + cap/2
-// must not wrap negative.
+// override rows pin that a resolver override scales the budget. The saturation
+// rows pin the overflow boundary: the resolver accepts any positive cap, and
+// cap + cap/2 must not wrap negative. With q = math.MaxInt/3, math.MaxInt is
+// 3q+1 on 32- and 64-bit Go, so 2q+1 is the last input whose 1.5x
+// ((2q+1) + (2q+1)/2 = 3q+1) fits, and 2q+2 is the first that saturates. The
+// zero and negative rows pin the non-positive contract: a zero budget, never
+// the saturated one a wrapped cap/2 would produce.
 func TestIndexMaxBytes_IsOneAndAHalfTimesResolverCap(t *testing.T) {
+	const q = math.MaxInt / 3
 	for _, tc := range []struct {
 		name        string
 		resolverCap int
@@ -556,9 +561,14 @@ func TestIndexMaxBytes_IsOneAndAHalfTimesResolverCap(t *testing.T) {
 		{"default resolver cap", repodoc.DefaultMaxBytes, 49152},
 		{"override 1024", 1024, 1536},
 		{"override 2048", 2048, 3072},
-		{"largest cap whose 1.5x fits an int", math.MaxInt / 3 * 2, math.MaxInt / 3 * 3},
-		{"one above it saturates", math.MaxInt/3*2 + 2, math.MaxInt},
+		{"2q fits", 2 * q, 3 * q},
+		{"2q+1 is the last input that fits", 2*q + 1, 2*q + 1 + q},
+		{"2q+2 is the first input that saturates", 2*q + 2, math.MaxInt},
 		{"max int saturates", math.MaxInt, math.MaxInt},
+		{"zero is a zero budget", 0, 0},
+		{"minus one is a zero budget", -1, 0},
+		{"minus two is a zero budget, not saturated", -2, 0},
+		{"min int is a zero budget", math.MinInt, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IndexMaxBytes(tc.resolverCap); got != tc.want {
@@ -670,9 +680,10 @@ func TestAssemble_IndexBudget_OverrideScales(t *testing.T) {
 
 // TestAssemble_IndexBudget_FittingIndexChangesOnlyCap (#6280): an index that
 // fits the old 32 KiB cap is shown exactly as before the change. Its Document
-// differs from the pre-change one (the same fetch, derived under the old cap) in
-// CapBytes alone, and its document_injected audit row carries no cap_bytes, so
-// the persisted payload is identical.
+// differs from the pre-change one (a second fetch of the same request, derived
+// under the old cap) in CapBytes alone, and its document_injected audit row
+// carries no cap_bytes, so the persisted payload is identical except
+// injection_set_id, which each AttributeSet call mints fresh.
 func TestAssemble_IndexBudget_FittingIndexChangesOnlyCap(t *testing.T) {
 	t.Run("synthetic index", func(t *testing.T) {
 		ff := newFetcher()
@@ -687,10 +698,14 @@ func TestAssemble_IndexBudget_FittingIndexChangesOnlyCap(t *testing.T) {
 }
 
 // assertFittingIndexChangesOnlyCap assembles req under r and compares the
-// index against the document the pre-#6280 budget produced: the same fetch
-// (so DeclarationSite and BaseSource match what Assemble used), derived under
-// repodoc.DefaultMaxBytes. shipped selects Skipf over Fatalf when the rendering
-// is past that old cap, where the comparison no longer applies.
+// index against the document the pre-#6280 budget produced. The reference comes
+// from a SECOND r.Fetch with the same request shape Assemble uses (the same
+// repo, scope, admission commit and declaration, with BaseSourceRunAdmission),
+// derived under repodoc.DefaultMaxBytes; it does not reuse Assemble's own
+// *repodoc.Fetched. The test asserts DeclarationSite, BaseSource and every other
+// field of the two documents equal except CapBytes. shipped selects Skipf over
+// Fatalf when the rendering is past that old cap, where the comparison no longer
+// applies.
 func assertFittingIndexChangesOnlyCap(t *testing.T, r *repodoc.Resolver, req Request, shipped bool) {
 	t.Helper()
 	ctx := context.Background()
