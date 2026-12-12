@@ -107,7 +107,10 @@ type dispatchBudgetPayload struct {
 	// ExemptReason is budget_override on an exempt verdict.
 	ExemptReason string `json:"exempt_reason,omitempty"`
 	// OverrideRunID is the run whose run_budget_override_bound row exempts
-	// this run: itself, or a DecomposedFrom ancestor.
+	// this run: itself, or a DecomposedFrom ancestor. On GET /v0/runs/{id}
+	// it is blanked when it names ANOTHER run the request's runLineageViewer
+	// does not admit (#6201); status stays exempt and exempt_reason
+	// budget_override.
 	OverrideRunID string `json:"override_run_id,omitempty"`
 	// Budget is the offending blocking budget on a blocked verdict.
 	Budget *dispatchBudgetDetail `json:"budget,omitempty"`

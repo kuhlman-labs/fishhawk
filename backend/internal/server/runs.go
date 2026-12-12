@@ -100,15 +100,25 @@ type runSliceIntegration struct {
 }
 
 type runResponse struct {
-	ID             uuid.UUID  `json:"id"`
-	Repo           string     `json:"repo"`
-	WorkflowID     string     `json:"workflow_id"`
-	WorkflowSHA    string     `json:"workflow_sha"`
-	TriggerSource  string     `json:"trigger_source"`
-	TriggerRef     *string    `json:"trigger_ref"`
-	State          string     `json:"state"`
-	ParentRunID    *uuid.UUID `json:"parent_run_id,omitempty"`
-	DecomposedFrom *uuid.UUID `json:"decomposed_from,omitempty"`
+	ID            uuid.UUID `json:"id"`
+	Repo          string    `json:"repo"`
+	WorkflowID    string    `json:"workflow_id"`
+	WorkflowSHA   string    `json:"workflow_sha"`
+	TriggerSource string    `json:"trigger_source"`
+	TriggerRef    *string   `json:"trigger_ref"`
+	State         string    `json:"state"`
+	// ParentRunID and DecomposedFrom are the run's lineage links. Each is
+	// SERIALIZED ONLY WHEN the request's direct-GET predicate admits its
+	// target run (runLineageViewer, #6201): THREE states — absent means no
+	// link, an id means a link the caller could GET directly, and the
+	// matching *Redacted flag means a link whose target is outside the
+	// caller's visibility (a rejected, missing or undecidable target; the id
+	// is omitted). The MCP and CLI client mirrors decode both flags; the
+	// json tags MUST byte-match their counterparts.
+	ParentRunID            *uuid.UUID `json:"parent_run_id,omitempty"`
+	DecomposedFrom         *uuid.UUID `json:"decomposed_from,omitempty"`
+	ParentRunIDRedacted    bool       `json:"parent_run_id_redacted,omitempty"`
+	DecomposedFromRedacted bool       `json:"decomposed_from_redacted,omitempty"`
 	// SliceIndex is the decomposed child's 0-based sub_plan position
 	// (E24.1 / #1141), persisted since migration 0034 but only surfaced now
 	// (E48.99 / #2546). Set for a fan-out child, omitted (omitempty, a *int so
@@ -125,8 +135,10 @@ type runResponse struct {
 	// Concerns / DerivedStatus / Delegation): the list endpoint deliberately
 	// never pays the per-row plan load, so there is no N+1. Omitted when the
 	// run is not a resolvable fan-out child, when the slice declares no
-	// dependencies, or best-effort when the plan resolve fails. The MCP client
-	// mirror decodes it; the json tag MUST byte-match its counterpart.
+	// dependencies, or best-effort when the plan resolve fails, and WITHHELD
+	// when decomposed_from is redacted (#6201: it is read from the parent's
+	// plan). The MCP client mirror decodes it; the json tag MUST byte-match
+	// its counterpart.
 	SliceDependsOn []int `json:"slice_depends_on,omitempty"`
 	// UpstreamRunID echoes the run's deploy-gate cross-run reference
 	// (E23.11 / #1417): the upstream feature_change run whose ci_green /
@@ -1863,7 +1875,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 			// 200 is the idempotency convention — clients that
 			// react to "201 Created" by, e.g., posting a Slack
 			// notification get a chance to no-op on the replay.
-			s.writeJSON(w, r, http.StatusOK, toRunResponse(existing))
+			s.writeJSON(w, r, http.StatusOK, s.runResponseForViewer(r.Context(), existing))
 			return
 		case errors.Is(err, run.ErrNotFound):
 			// First call with this key — fall through to create.
@@ -2102,7 +2114,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	// POST-REPLAY like the gate above, so a replayed Idempotency-Key binds
 	// nothing twice. A failed append is surfaced (recorded:false + remedy),
 	// never fatal: the run stays admitted and unbound, which is fail-safe.
-	resp := toRunResponse(created)
+	resp := s.runResponseForViewer(r.Context(), created)
 	binding := s.bindBudgetOverride(r.Context(), created.ID, budgetGrant, "create")
 	resp.BudgetOverrideBinding = binding
 	s.writeJSON(w, r, http.StatusCreated, resp)
@@ -2635,7 +2647,15 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := toRunResponse(got)
+	// Lineage projection (#6201): ONE viewer per request renders the links
+	// through the request's direct-GET predicate. A visibility REJECTION (or a
+	// missing / unreadable target) yields 200 with the link omitted and
+	// flagged; a persistent ancestor read error that reaches the
+	// campaign_link or dispatch_budget include below keeps that include's
+	// fail-closed 503, whose body names only the read run. Every decision
+	// below keeps reading the stored row got.
+	viewer := s.newRunLineageViewer(r.Context())
+	resp := viewer.response(got)
 	if includes.campaignLink {
 		// Opt-in and FAIL CLOSED: unlike the best-effort blocks below, a read
 		// error answers 503 rather than omitting the block, because the host
@@ -2680,6 +2700,15 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 				"could not decide the run's blocking-budget dispatch verdict; retry the read",
 				details)
 			return
+		}
+		// override_run_id (#6201) names the binder run; it is blanked when
+		// it names ANOTHER run the viewer does not admit (a hidden ancestor's
+		// binding). The read run's own id is never looked up. The verdict
+		// (exempt, budget_override) is unchanged.
+		if verdict != nil && verdict.OverrideRunID != "" && verdict.OverrideRunID != got.ID.String() {
+			if oid, perr := uuid.Parse(verdict.OverrideRunID); perr != nil || !viewer.admits(oid) {
+				verdict.OverrideRunID = ""
+			}
 		}
 		resp.DispatchBudget = verdict
 	}
@@ -2729,7 +2758,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 				"run_id", runID.String(), "error", herr.Error())
 			resp.DispatchHoldUnavailable = true
 		} else {
-			hold = hold.forViewer(s.requestHoldViewer(r.Context()))
+			hold = hold.forViewer(s.requestHoldViewer(r.Context()), viewer.admits)
 			if hold != nil && isRunBoundSubject(id.Subject) {
 				if hold.Inherited {
 					hold.Reason, hold.HeldBy = "", ""
@@ -2885,11 +2914,15 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// no-N+1 split). Best-effort, same posture as Concerns / Delegation: a
 	// resolve error warn-logs and omits the field rather than failing the read;
 	// a run that is not a resolvable fan-out child leaves it nil.
-	if deps, resolved, derr := s.resolveSliceDependencies(r.Context(), got); derr != nil {
-		s.cfg.Logger.Warn("resolve slice dependencies failed; omitting slice_depends_on",
-			"run_id", runID.String(), "error", derr.Error())
-	} else if resolved {
-		resp.SliceDependsOn = deps
+	// Withheld when decomposed_from is redacted (#6201): the indices are read
+	// from the hidden parent's plan.
+	if !resp.DecomposedFromRedacted {
+		if deps, resolved, derr := s.resolveSliceDependencies(r.Context(), got); derr != nil {
+			s.cfg.Logger.Warn("resolve slice dependencies failed; omitting slice_depends_on",
+				"run_id", runID.String(), "error", derr.Error())
+		} else if resolved {
+			resp.SliceDependsOn = deps
+		}
 	}
 	// Escalations surface (E53.4 / #2227): single-run read ONLY, same posture
 	// as Delegation. Omitted (nil) when the workflow declares no escalations
@@ -2907,7 +2940,11 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// Lineage-completion signal (E22.X / #1137): single-run read ONLY,
 	// same posture as Concerns. Omitted (nil) when no run repo is wired
 	// or the child-graph read fails (best-effort).
-	resp.LineageComplete = s.lineageComplete(r.Context(), got)
+	// Withheld when decomposed_from is redacted (#6201): it is derived from the
+	// hidden parent's child graph.
+	if !resp.DecomposedFromRedacted {
+		resp.LineageComplete = s.lineageComplete(r.Context(), got)
+	}
 	// Fix-up model surface (#1164): single-run read ONLY (same posture as
 	// Concerns — no per-row audit query on the list endpoint). Distilled from
 	// the run's newest stage_fixup_triggered entry's pinned model; nil (field
@@ -4202,10 +4239,20 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	// visible row exactly once (runs_list_test.go pins that), which is the
 	// property clients need; a page-fill loop would need an enumerable
 	// allowed-repo set the mirror cannot supply.
+	//
+	// Lineage links (#6201) are projected PER ROW through ONE viewer per
+	// request, seeded with the page rows; page membership (the account and
+	// repo filters above) is unchanged. So a row the direct-GET predicate
+	// rejects can still be listed (the list's own membership rule admits
+	// it) while another row's link to it is redacted. Cost: one memoized
+	// GetRun per distinct OFF-page ancestor, bounded by the page size; an
+	// on-page ancestor costs no read.
 	filter, ok := s.requestRepoFilter(w, r)
 	if !ok {
 		return
 	}
+	viewer := s.newRunLineageViewer(r.Context())
+	viewer.seed(rows)
 	items := make([]runResponse, 0, len(rows))
 	for _, ru := range rows {
 		allowed, ferr := filter.allows(r.Context(), ru.Repo)
@@ -4216,7 +4263,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		if !allowed {
 			continue
 		}
-		items = append(items, toRunResponse(ru))
+		items = append(items, viewer.response(ru))
 	}
 	if wantPass {
 		s.headOfLineWirePassBlocks(r.Context(), items)
@@ -4299,7 +4346,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	// re-entry finds no active entry and does nothing.
 	s.releaseMergeCandidateQueueForRun(context.WithoutCancel(r.Context()), runID, mergeCandidateQueueReasonRunCancelled)
 
-	s.writeJSON(w, r, http.StatusOK, toRunResponse(got))
+	s.writeJSON(w, r, http.StatusOK, s.runResponseForViewer(r.Context(), got))
 
 	// E68.67 / #3562: delete the cancelled run's Fishhawk-owned branches.
 	// AFTER the response, on a detached bounded goroutine, so the cancel
