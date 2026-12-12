@@ -992,6 +992,18 @@ A page-only ticker. It pages the operator when a failed stage, or a dispatchable
 
 `scripts/dev up` does not derive it from `FISHHAWK_HOST_IMPLEMENT_LIMIT`; set `FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` in `.env` (sourced by `up`) to reach fishhawkd. Tests: `TestResolveDefaultHostImplementLimit`, `TestServe_InvalidDefaultHostImplementLimitRefusesStart` and `TestServe_ValidDefaultHostImplementLimitBoots` in `serve_test.go`; the ladder in `TestHostImplementDefault_*` and `TestResolveHostLimits_ImplementDefault` (`backend/internal/server/host_capacity_declaration_test.go`).
 
+## Watch all-stop expiry bound: `serve --watch-all-stop-max-expiry` (ADR-151 D5 / #6185)
+
+`--watch-all-stop-max-expiry` (`FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY`, a Go duration, default `24h` = `allstop.DefaultWatchMaxExpiry`) bounds how far ahead an officer-of-the-watch seat holding `all_stop` may set a repository all stop's `expires_at`. It sets `server.Config.WatchAllStopMaxExpiry`; the serving contract is in `backend/internal/allstop/README.md` and `docs/api/v0.md` § "Repository all stop".
+
+- **Refused, never clamped (Captain D23 A).** A watch engage with no `expires_at` is `400 watch_all_stop_expiry_required`; one beyond the bound is `400 watch_all_stop_expiry_too_far`. Each message and `details.setting` name both the variable and the flag, and `details` carries `max_expiry` and `latest_expires_at`. Exactly the bound is admitted. A human engage is not bounded by it.
+- **Start-up.** An unparseable or non-positive value **refuses startup** before any database dial (`invalid watch all-stop max expiry`), naming the flag, the variable and the value; there is no fallback to the default. An explicitly empty `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` is treated as unset (the `envOr` convention), so the default applies. The flag beats the variable. Read once at start-up; restart fishhawkd to apply a change.
+- **Seam.** `server.RegisterWatchAllStopMaxExpiry` / `Resolve` / `Apply` (`backend/internal/server/watch_all_stop_bound_flag.go`); `serve.go` calls exactly those three and does no parsing of its own.
+- **Pending.** The watch all-stop routes stay PENDING on the watch allow-list until #6186, so in production no watch token reaches this bound yet.
+- **Revert.** An older fishhawkd refuses the unknown flag at parse; the variable form is ignored. Remove the flag before reverting.
+
+Tests: `TestServe_WatchAllStopMaxExpiryStartup` and the supplementary source pin `TestServeGo_WiresWatchAllStopMaxExpiry` in `serve_test.go`; the flag/env to HTTP answer chain in `TestWatchAllStopBound_FlagOrEnvChangesHTTPAnswer` and `TestWatchAllStopBound_ResolveRefusals` (`backend/internal/server/watch_all_stop_bound_flag_test.go`).
+
 ## Spec-declared acceptance provisioner entitlement: `serve --acceptance-spec-provisioner-repos` (ADR-160 D3 / #5989)
 
 `--acceptance-spec-provisioner-repos` (`FISHHAWKD_ACCEPTANCE_SPEC_PROVISIONER_REPOS`, unset by default) lists the `owner/name` repositories whose acceptance stages may run a spec-declared provisioner (`target.provision`). It sets `server.Config.AcceptanceSpecProvisionerRepos`; the serving and refusal contract is in `backend/internal/server/docs/acceptance.md` § "Spec-declared acceptance provisioner serving".

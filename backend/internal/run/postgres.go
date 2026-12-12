@@ -300,13 +300,31 @@ func (r *postgresRepo) GetRunAccountID(ctx context.Context, id uuid.UUID) (strin
 }
 
 func (r *postgresRepo) ListRuns(ctx context.Context, f ListRunsFilter) ([]*Run, error) {
+	return listRuns(ctx, rundb.New(r.pool), f)
+}
+
+// ListRunsTx is ListRuns on the caller's open transaction: the same query,
+// filter validation and ordering, read at the statement's snapshot with the
+// transaction's settings (app.account_id, row_security) in force. The
+// all-stop watch verbs page their notice audience with it under the record
+// lock (#6185). A pool read (ListRuns) carries no app.account_id.
+func ListRunsTx(ctx context.Context, tx pgx.Tx, f ListRunsFilter) ([]*Run, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("list runs: a transaction is required")
+	}
+	return listRuns(ctx, rundb.New(tx), f)
+}
+
+// listRuns is the one ListRuns body shared by the pool and transaction
+// reads, so both validate Limit/Offset and apply NonTerminal in SQL before
+// LIMIT/OFFSET (#5225) identically.
+func listRuns(ctx context.Context, q *rundb.Queries, f ListRunsFilter) ([]*Run, error) {
 	if f.Limit <= 0 {
 		return nil, fmt.Errorf("list runs: limit must be > 0")
 	}
 	if f.Offset < 0 {
 		return nil, fmt.Errorf("list runs: offset must be >= 0")
 	}
-	q := rundb.New(r.pool)
 	rows, err := q.ListRuns(ctx, rundb.ListRunsParams{
 		Repo:           f.Repo,
 		WorkflowID:     f.WorkflowID,
@@ -329,6 +347,48 @@ func (r *postgresRepo) ListRuns(ctx context.Context, f ListRunsFilter) ([]*Run, 
 		out = append(out, rowToRun(row))
 	}
 	return out, nil
+}
+
+// nonTerminalRunIDsSQL is the all-stop watch audience's decision-point
+// statement: every non-terminal run of repo, in one statement and one
+// snapshot, with NO LIMIT. $2 NULL spans every account; a set $2 keeps that
+// account's runs plus the untenanted (NULL-account) runs, exactly the runs a
+// stop in that partition binds (allstop.Binds). The state literal set
+// mirrors the sqlc non_terminal clause of ListRuns and State.IsTerminal,
+// pinned by TestNonTerminalLiteralTracksIsTerminal.
+const nonTerminalRunIDsSQL = `SELECT id FROM runs WHERE repo = $1 AND ($2::uuid IS NULL OR account_id = $2 OR account_id IS NULL) AND state NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY created_at DESC, id DESC`
+
+// ListNonTerminalRunIDsTx returns the ids of every non-terminal run of repo
+// visible in scope, on the caller's open transaction, in ONE statement with
+// no limit (created_at DESC, id DESC). accountID "" spans every account; a
+// non-empty accountID must be a UUID and keeps that account's runs plus the
+// untenanted ones. A malformed accountID or an empty repo is refused rather
+// than widened to every account. Rows the transaction's row-level security
+// hides are not returned (or the read raises, under row_security = off).
+func ListNonTerminalRunIDsTx(ctx context.Context, tx pgx.Tx, repo, accountID string) ([]uuid.UUID, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("list non-terminal run ids: a transaction is required")
+	}
+	if repo == "" {
+		return nil, fmt.Errorf("list non-terminal run ids: repo is required")
+	}
+	var acct *uuid.UUID
+	if accountID != "" {
+		id, err := uuid.Parse(accountID)
+		if err != nil {
+			return nil, fmt.Errorf("list non-terminal run ids: account id %q is not a UUID: %w", accountID, err)
+		}
+		acct = &id
+	}
+	rows, err := tx.Query(ctx, nonTerminalRunIDsSQL, repo, acct)
+	if err != nil {
+		return nil, fmt.Errorf("list non-terminal run ids: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return nil, fmt.Errorf("list non-terminal run ids: %w", err)
+	}
+	return ids, nil
 }
 
 func (r *postgresRepo) TransitionRun(ctx context.Context, id uuid.UUID, to State) (*Run, error) {

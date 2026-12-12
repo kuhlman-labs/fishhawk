@@ -1430,10 +1430,10 @@ func TestWatchEvents_SnapshotCarriesOverlap(t *testing.T) {
 	if b.ID.String() < a.ID.String() {
 		lo, hi, clo, chi = b, a, cb, ca
 	}
-	if p.RunA != lo.ID || p.RunB != hi.ID || p.Class != watchClearanceStatusClassCode || p.PathCount != 1 ||
-		len(p.Paths) != 1 || p.Paths[0] != watchEnvelope("backend/x.go") ||
+	if p.RunA != lo.ID || p.RunB != hi.ID || p.Class != watchClearanceStatusClassCode || p.PathCount != 2 ||
+		len(p.Paths) != 2 || p.Paths[0] != watchEnvelope("backend/x.go") || p.Paths[1] != watchEnvelope("backend/x_test.go") ||
 		p.CampaignA == nil || *p.CampaignA != clo.ID || p.CampaignB == nil || *p.CampaignB != chi.ID {
-		t.Errorf("pair = %+v, want %s|%s code with campaigns %s %s and one enveloped backend/x.go", p, lo.ID, hi.ID, clo.ID, chi.ID)
+		t.Errorf("pair = %+v, want %s|%s code with campaigns %s %s and enveloped backend/x.go, backend/x_test.go (coupled sibling, #6192)", p, lo.ID, hi.ID, clo.ID, chi.ID)
 	}
 	if len(got.Unknown) != 1 || got.Unknown[0].RunID != bare.ID || got.Unknown[0].Evidence != watchClearanceEvidencePlanAbsent {
 		t.Errorf("unknown = %+v, want only %s plan_absent", got.Unknown, bare.ID)

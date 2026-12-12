@@ -73,7 +73,7 @@
 # (records sorted by id) via a temp file + rename. The optional amends /
 # amended_by fields are written only when non-empty, between superseded_by and
 # applies_to, so the 86-odd records without an amendment cost the index no
-# bytes against its 32 KiB injection cap.
+# bytes against its 48 KiB index budget.
 #
 # EXIT CODES (mirroring scripts/check-site-ia): 0 = consistent, or a documented
 # fail-open with a printed reason (ADR_DIR does not exist; ADR_DIR holds no *.md

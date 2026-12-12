@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -390,7 +391,7 @@ func (s *Server) overlayOverlapScope(ctx context.Context, runRow *run.Run, p *pl
 			set[path] = struct{}{}
 		}
 	}
-	for _, path := range s.loadApprovalRemoveScopeFiles(ctx, runRow.ID) {
+	for _, path := range s.loadApprovalRemoveScopeFilesFailOpen(ctx, runRow.ID) {
 		delete(set, path)
 	}
 	return set, true
@@ -412,64 +413,573 @@ func approvedAmendmentPaths(items []*scopeamendment.Amendment) []string {
 }
 
 // clearanceResolveScope is the watch clearance's STRICT effective scope
-// (E5717.1, #6036 R1, S2, V11): the same set resolveOverlapScope builds (the
-// slice or full-union base, plus the approval add_scope_files, plus APPROVED
-// amendments, minus the approval remove_scope_files), but every degraded read
-// is evidence instead of a smaller set. evidence is "" on success, else one
-// watchClearanceEvidence* value and a nil set:
+// (E5717.1, #6036 R1, S2, V11; #6192): a read-only COPY of the implement
+// stage's scope composition over the run's whole lifetime. Contract (D77):
+// the resolver may report a lifetime superset of served scope; it is never narrower.
+// Where it cannot mirror implement exactly it returns unknown evidence, never
+// a narrower set (coordinator D75). It reuses the pure helpers
+// (matchDecomposedSubPlan, scopeFilesFromScope, pathIsLost,
+// coupledTestSiblings) and never logs (the watch read polls).
+//
+// Composition, in order:
+//  1. plan: clearanceLoadApprovedPlanForRun, the ParentRunID walk with every
+//     hop admitted by clearanceInheritedRun.
+//  2. approval channels: ONE strict read of the run's own approval_submitted
+//     (clearanceLoadApprovalScope). A channel the run leaves empty falls back
+//     to the parent (DecomposedFrom, else ParentRunID), read only after
+//     clearanceInheritedRun admits it: add and remove for every run, the
+//     slice grant and slice move only for a slice child (DecomposedFrom and
+//     SliceIndex set), as the resolveApproval* walks do.
+//  3. base: a decomposed child under implement's narrowing predicate
+//     (DecomposedFrom and SliceIndex or a decomposed plan) takes its slice,
+//     the approved moves' lost paths subtracted BEFORE the slice's coupled
+//     *_test.go fold (resolveDecomposedScopeFiles); any other run takes the
+//     full plan union (top-level plus every sub_plan: the recovery child and
+//     decomposed-parent fix-up shapes, a deliberate superset).
+//  4. pre: base plus the flat add, the slice's grant, the moves it gained
+//     and, for a fan-out parent, every slice's grant (ascending numeric key,
+//     #4338).
+//  5. removal: remove_scope_files are subtracted under the would-empty guard
+//     (subtractScopePaths), judged on the set implement judges it on and
+//     before any amendment: a slice child's pre, and for any other run the
+//     top-level scope plus the flat add (prompt.go, approval-remove-scope-
+//     files). A removal that would empty that set keeps every path.
+//  6. lifetime re-folds, AFTER the subtraction (a fix-up serves an amended
+//     path the gate removed): every stage's approved amendments, the union of
+//     every stage_fixup_triggered allow_create and, for a fan-out parent,
+//     every child's approved amendments.
+//  7. the final coupled *_test.go sibling fold (#1214), operation-insensitive:
+//     a path any channel declares create or modify (an own amendment counts as
+//     modify, because the fix-up re-folds it through foldScopePaths) derives
+//     its sibling even when another channel declared it delete or rename.
+//
+// Superset argument: for every implement stage, served = guard(base' + adds +
+// that stage's amendments) plus the fix-up folds. Every base' is inside the
+// full union or the slice, the guard here fires whenever implement's
+// amendment-free guard fires (and a stage's amendments only make implement's
+// guard fire less), and every amendment, allow_create path and child
+// amendment is folded after the subtraction, so each served set is inside
+// the resolved one. The argument needs EVERY approval read implement composes
+// its scope from to succeed, not only the removal: a missing removal or move
+// leaves a path this resolver subtracts, a missing add or slice grant can trip
+// implement's would-empty guard on a set this resolver's guard does not judge
+// empty, and a failed stage lookup would count a non-plan row. Both prompt
+// endpoints refuse an implement stage when any of them fails (503
+// scope_approval_unreadable, #6192 H1, D92), so no runner holds a scope
+// composed from a partial approval read.
+//
+// Cost: each fold chain folds into one clearanceScopeIndex, so the indexed
+// folds are linear in the declared entries, and a slice child never computes
+// the full-plan fold (#6192 H2). clearanceWorkObserved counts those folds
+// only. Outside them, the slice-grant keys and the lost paths are sorted, and
+// the slice's move filter (pathIsLost in clearanceSliceFiles) compares every
+// slice entry with every lost path: slice entries x lost paths comparisons.
+//
+// evidence is "" on success, else one watchClearanceEvidence* value and a nil
+// set:
 //   - plan_absent: no plan on the run or its ParentRunID walk;
 //   - scope_unresolved: a nil ArtifactRepo, RunRepo, AuditRepo or
-//     ScopeAmendmentRepo, a depth-capped walk, or an approval entry whose
-//     plan stage cannot be verified (a nil ScopeAmendmentRepo is NOT read as
-//     "no amendments": an unwired store cannot prove the absence);
+//     ScopeAmendmentRepo, a depth-capped walk, an approval entry whose plan
+//     stage cannot be verified, a parent or fan-out child in another account
+//     or repository (clearanceInheritedRun), a decomposed child whose slice
+//     does not resolve (requireDecomposedScope's 409), or a non-slice run whose
+//     top-level scope is empty (implement serves it unbounded);
 //   - scope_read_failed: any read error, a malformed plan (never a walk to the
-//     parent) or an undecodable approval payload.
+//     parent), or an undecodable approval or stage_fixup_triggered payload.
+//
+// Residuals: (i) writeApprovalAudit logs and returns on an append failure
+// (approvals.go), so an empty approval read cannot prove that no grant
+// exists; implement shares that blind spot and the resolver mirrors it.
+// (ii) The combined approval scan reads past a channel's first match, so an
+// older undecodable approval row yields scope_read_failed where implement
+// would ignore it.
 //
 // resolveOverlapScope and overlayOverlapScope are unchanged (advisory,
 // fail-open).
 func (s *Server) clearanceResolveScope(ctx context.Context, runRow *run.Run) (map[string]struct{}, string) {
-	p, err := s.clearanceLoadApprovedPlanForRun(ctx, runRow.ID)
+	p, err := s.clearanceLoadApprovedPlanForRun(ctx, runRow)
 	if err != nil {
 		return nil, clearanceScopeEvidence(err)
 	}
 	if p == nil {
 		return nil, watchClearanceEvidencePlanAbsent
 	}
-	set := map[string]struct{}{}
-	if sub, _ := matchDecomposedSubPlan(runRow, p); sub != nil && sub.Scope != nil && len(sub.Scope.Files) > 0 {
-		for _, f := range sub.Scope.Files {
-			set[f.Path] = struct{}{}
-		}
-	} else {
-		for _, f := range scopeFilesFromApprovedPlanFull(p) {
-			set[f.Path] = struct{}{}
-		}
-	}
-	added, err := s.clearanceLoadApprovalAddScopeFiles(ctx, runRow.ID)
+	own, err := s.clearanceLoadApprovalScope(ctx, runRow.ID)
 	if err != nil {
 		return nil, clearanceScopeEvidence(err)
 	}
-	for _, path := range added {
-		set[path] = struct{}{}
+	eff, err := s.clearanceEffectiveApproval(ctx, runRow, own)
+	if err != nil {
+		return nil, clearanceScopeEvidence(err)
 	}
-	if s.cfg.ScopeAmendmentRepo == nil {
+	sliceKey := ""
+	if runRow.DecomposedFrom != nil && runRow.SliceIndex != nil {
+		sliceKey = strconv.Itoa(*runRow.SliceIndex)
+	}
+	gained, lost := clearanceSliceMoves(eff.sliceMove, sliceKey)
+	fanOutParent := runRow.DecomposedFrom == nil && p.Decomposition != nil && len(p.Decomposition.SubPlans) > 0
+	amended, err := s.clearanceRunAmendments(ctx, runRow.ID)
+	if err != nil {
+		return nil, clearanceScopeEvidence(err)
+	}
+	allowCreate, err := s.clearanceLoadFixupAllowCreate(ctx, runRow.ID)
+	if err != nil {
+		return nil, clearanceScopeEvidence(err)
+	}
+	var childAmended []scopeamendment.PathEntry
+	if fanOutParent {
+		if childAmended, err = s.clearanceChildAmendments(ctx, runRow); err != nil {
+			return nil, clearanceScopeEvidence(err)
+		}
+	}
+
+	// A slice child's base is its slice alone: the full-plan fold is never
+	// computed for it (#6192 H2), since its result would be discarded.
+	var base []scopeFile
+	sliceBase := runRow.DecomposedFrom != nil && (runRow.SliceIndex != nil || p.Decomposition != nil)
+	if sliceBase {
+		base = clearanceSliceFiles(runRow, p, lost)
+	} else {
+		if len(scopeFilesFromPlan(p)) == 0 {
+			return nil, watchClearanceEvidenceScopeUnresolved
+		}
+		base = clearancePlanFiles(p)
+	}
+	if len(base) == 0 {
 		return nil, watchClearanceEvidenceScopeUnresolved
 	}
-	items, err := s.cfg.ScopeAmendmentRepo.ListByRun(ctx, runRow.ID)
-	if err != nil {
-		return nil, watchClearanceEvidenceScopeReadFailed
+	// Each fold chain folds into ONE path index (#6192 H2), so a fan-out
+	// parent's per-slice grants cost their own size, not a copy of the union
+	// per slice key.
+	pre := newClearanceScopeIndex(base)
+	pre.foldPaths(eff.add)
+	pre.foldPaths(eff.sliceAdd[sliceKey])
+	pre.foldPaths(gained)
+	if fanOutParent {
+		for _, k := range clearanceSliceKeys(own.sliceAdd) {
+			pre.foldPaths(own.sliceAdd[k])
+		}
 	}
-	for _, path := range approvedAmendmentPaths(items) {
-		set[path] = struct{}{}
+	// guard is the amendment-free set implement's would-empty guard judges:
+	// the slice child's pre, else the top-level scope plus the flat add.
+	guard := pre.files
+	if !sliceBase {
+		guard = clearanceFoldPaths(scopeFilesFromPlan(p), eff.add)
 	}
-	removed, err := s.clearanceLoadApprovalRemoveScopeFiles(ctx, runRow.ID)
-	if err != nil {
-		return nil, clearanceScopeEvidence(err)
-	}
-	for _, path := range removed {
-		delete(set, path)
+	scope := newClearanceScopeIndex(clearanceSubtract(pre.files, guard, eff.remove))
+	scope.foldEntries(amended)
+	scope.foldPaths(allowCreate)
+	scope.foldEntries(childAmended)
+	scope.foldPaths(coupledTestSiblings(scope.files))
+	set := make(map[string]struct{}, len(scope.files))
+	for _, f := range scope.files {
+		set[f.Path] = struct{}{}
 	}
 	return set, ""
+}
+
+// clearanceInheritedRun reads run id for an inherited or child read of
+// runRow (the ORIGIN run on every hop) and admits it only when it is in the
+// same tenant (overlapSameTenant: an untenanted row stays visible, so an
+// untenanted parent in the same repository is read, a conservative widening
+// for clearance) and the same repository. A GetRun error is returned wrapped
+// (scope_read_failed, or scope_unresolved when it wraps
+// errClearanceScopeUnresolved, as the watch-status confined reader's refusal
+// does); a nil, foreign-tenant or foreign-repository row is
+// errClearanceScopeUnresolved, so its stages, plan, approval and amendments
+// are never read.
+func (s *Server) clearanceInheritedRun(ctx context.Context, runRow *run.Run, id uuid.UUID) (*run.Run, error) {
+	if s.cfg.RunRepo == nil {
+		return nil, fmt.Errorf("%w: no run repository", errClearanceScopeUnresolved)
+	}
+	parent, err := s.cfg.RunRepo.GetRun(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("get inherited run %s: %w", id, err)
+	}
+	if parent == nil || !overlapSameTenant(runRow.AccountID, parent.AccountID) || parent.Repo != runRow.Repo {
+		return nil, fmt.Errorf("%w: run %s is outside run %s's tenant or repository", errClearanceScopeUnresolved, id, runRow.ID)
+	}
+	return parent, nil
+}
+
+// clearanceEffectiveApproval fills each approval channel the run leaves empty
+// from its parent (DecomposedFrom, else ParentRunID): add and remove for
+// every run (resolveApprovalFlatAddScopeFiles, resolveApprovalRemoveScopeFiles),
+// the slice grant and move only for a slice child (resolveApprovalSlice*,
+// which read DecomposedFrom). A non-slice run carries no slice channels. The
+// parent is admitted by clearanceInheritedRun before its approval is read.
+func (s *Server) clearanceEffectiveApproval(ctx context.Context, runRow *run.Run, own clearanceApprovalScope) (clearanceApprovalScope, error) {
+	eff := own
+	sliceChild := runRow.DecomposedFrom != nil && runRow.SliceIndex != nil
+	if !sliceChild {
+		eff.sliceAdd, eff.sliceMove = nil, nil
+	}
+	parentID := runRow.DecomposedFrom
+	if parentID == nil {
+		parentID = runRow.ParentRunID
+	}
+	needsParent := len(eff.add) == 0 || len(eff.remove) == 0 ||
+		(sliceChild && (len(eff.sliceAdd) == 0 || len(eff.sliceMove) == 0))
+	if parentID == nil || !needsParent {
+		return eff, nil
+	}
+	if _, err := s.clearanceInheritedRun(ctx, runRow, *parentID); err != nil {
+		return clearanceApprovalScope{}, err
+	}
+	parent, err := s.clearanceLoadApprovalScope(ctx, *parentID)
+	if err != nil {
+		return clearanceApprovalScope{}, err
+	}
+	if len(eff.add) == 0 {
+		eff.add = parent.add
+	}
+	if len(eff.remove) == 0 {
+		eff.remove = parent.remove
+	}
+	if sliceChild {
+		if len(eff.sliceAdd) == 0 {
+			eff.sliceAdd = parent.sliceAdd
+		}
+		if len(eff.sliceMove) == 0 {
+			eff.sliceMove = parent.sliceMove
+		}
+	}
+	return eff, nil
+}
+
+// clearanceSliceMoves splits an approved move_scope_files_to_slice map for
+// the slice keyed sliceKey (resolveApprovalSliceMoves): gained is its own
+// key's paths, lost every other key's, sorted. Empty for a non-slice run.
+func clearanceSliceMoves(moves map[string][]string, sliceKey string) (gained, lost []string) {
+	if sliceKey == "" || len(moves) == 0 {
+		return nil, nil
+	}
+	gained = moves[sliceKey]
+	for k, paths := range moves {
+		if k != sliceKey {
+			lost = append(lost, paths...)
+		}
+	}
+	sort.Strings(lost)
+	return gained, lost
+}
+
+// clearanceSliceKeys orders a slice-grant map's keys as parentSliceGrantRecords
+// does: numeric keys ascending, then non-numeric keys lexically.
+func clearanceSliceKeys(m map[string][]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ai, aerr := strconv.Atoi(keys[i])
+		bi, berr := strconv.Atoi(keys[j])
+		switch {
+		case aerr == nil && berr == nil && ai != bi:
+			return ai < bi
+		case aerr == nil && berr == nil:
+		case aerr == nil:
+			return true
+		case berr == nil:
+			return false
+		}
+		return keys[i] < keys[j]
+	})
+	return keys
+}
+
+// clearanceRunAmendments returns every APPROVED amendment of EVERY stage of
+// the run (implement folds only the serving stage's; the lifetime union is a
+// superset). A create keeps its operation; every other operation reads as
+// modify, because a fix-up re-folds the stage's amendment paths through
+// foldScopePaths (effectiveFixupScope) and a create or modify wins for the
+// sibling fold. The path set is unchanged. A nil ScopeAmendmentRepo is
+// errClearanceScopeUnresolved (an unwired store cannot prove the absence); a
+// list error is returned wrapped.
+func (s *Server) clearanceRunAmendments(ctx context.Context, runID uuid.UUID) ([]scopeamendment.PathEntry, error) {
+	if s.cfg.ScopeAmendmentRepo == nil {
+		return nil, fmt.Errorf("%w: no scope amendment repository", errClearanceScopeUnresolved)
+	}
+	items, err := s.cfg.ScopeAmendmentRepo.ListByRun(ctx, runID)
+	if err != nil {
+		return nil, fmt.Errorf("list scope amendments for run %s: %w", runID, err)
+	}
+	var out []scopeamendment.PathEntry
+	for _, e := range clearanceApprovedEntries(items) {
+		if e.Operation != scopeamendment.OperationCreate {
+			e.Operation = scopeamendment.OperationModify
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// clearanceApprovedEntries returns the {path, operation} entries of the
+// APPROVED amendments only, operation preserved.
+func clearanceApprovedEntries(items []*scopeamendment.Amendment) []scopeamendment.PathEntry {
+	var out []scopeamendment.PathEntry
+	for _, a := range items {
+		if a == nil || a.Status != scopeamendment.StatusApproved {
+			continue
+		}
+		out = append(out, a.Paths...)
+	}
+	return out
+}
+
+// clearanceLoadFixupAllowCreate is resolveFixupAllowCreate's strict lifetime
+// twin: it reads the run's OWN stage_fixup_triggered rows and returns the
+// union of every entry's allow_create, a superset of the newest-per-stage
+// read the fix-up serves. A nil AuditRepo is errClearanceScopeUnresolved; a
+// list error or an undecodable payload is returned (scope_read_failed).
+func (s *Server) clearanceLoadFixupAllowCreate(ctx context.Context, runID uuid.UUID) ([]string, error) {
+	if s.cfg.AuditRepo == nil {
+		return nil, fmt.Errorf("%w: no audit repository", errClearanceScopeUnresolved)
+	}
+	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, CategoryStageFixupTriggered)
+	if err != nil {
+		return nil, fmt.Errorf("list %s for run %s: %w", CategoryStageFixupTriggered, runID, err)
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	for _, e := range entries {
+		var payload struct {
+			AllowCreate []string `json:"allow_create"`
+		}
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("decode %s entry %s: %w", CategoryStageFixupTriggered, e.ID, err)
+		}
+		for _, p := range payload.AllowCreate {
+			if _, dup := seen[p]; !dup {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	return out, nil
+}
+
+// clearanceChildAmendments is childApprovedAmendmentEntries' strict twin for a
+// fan-out parent: it pages ListRuns{DecomposedFrom: the run} as
+// listAllDecomposedChildren does and, for each distinct child, admits it
+// through clearanceInheritedRun BEFORE reading its amendments, so a foreign
+// child's id never reaches ScopeAmendmentRepo.ListByRun. Each child's
+// amendments are read once per composition. APPROVED entries keep their
+// operation. A nil RunRepo or ScopeAmendmentRepo and a refused child are
+// errClearanceScopeUnresolved; a list or read error is returned wrapped.
+func (s *Server) clearanceChildAmendments(ctx context.Context, runRow *run.Run) ([]scopeamendment.PathEntry, error) {
+	if s.cfg.RunRepo == nil || s.cfg.ScopeAmendmentRepo == nil {
+		return nil, fmt.Errorf("%w: no run or scope amendment repository", errClearanceScopeUnresolved)
+	}
+	const pageSize = 100
+	read := map[uuid.UUID]struct{}{}
+	var out []scopeamendment.PathEntry
+	for offset := 0; ; offset += pageSize {
+		page, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{DecomposedFrom: &runRow.ID, Limit: pageSize, Offset: offset})
+		if err != nil {
+			return nil, fmt.Errorf("list decomposition children of run %s: %w", runRow.ID, err)
+		}
+		for _, listed := range page {
+			if listed == nil {
+				continue
+			}
+			if _, done := read[listed.ID]; done {
+				continue
+			}
+			read[listed.ID] = struct{}{}
+			child, err := s.clearanceInheritedRun(ctx, runRow, listed.ID)
+			if err != nil {
+				return nil, err
+			}
+			items, err := s.cfg.ScopeAmendmentRepo.ListByRun(ctx, child.ID)
+			if err != nil {
+				return nil, fmt.Errorf("list scope amendments for child run %s: %w", child.ID, err)
+			}
+			out = append(out, clearanceApprovedEntries(items)...)
+		}
+		if len(page) < pageSize {
+			return out, nil
+		}
+	}
+}
+
+// clearancePlanFiles is the plan's full declared scope (top-level, then every
+// sub_plan) with every sub_plan's entries folded into ONE path index, so a
+// path declared create or modify anywhere reads as code for the sibling fold.
+// Linear in the plan's declared entries (#6192 H2): the union is indexed once
+// and each sub_plan folds only its own entries, in order, so the first-seen
+// order and operation precedence are those of folding each sub_plan into the
+// previous result.
+func clearancePlanFiles(p *plan.Plan) []scopeFile {
+	if clearanceWorkObserved != nil {
+		clearanceWorkObserved(clearanceWorkPlan, 1)
+	}
+	x := newClearanceScopeIndex(scopeFilesFromApprovedPlanFull(p))
+	if p == nil || p.Decomposition == nil {
+		return x.files
+	}
+	for i := range p.Decomposition.SubPlans {
+		x.foldEntries(clearanceScopeEntries(scopeFilesFromScope(p.Decomposition.SubPlans[i].Scope)))
+	}
+	return x.files
+}
+
+// clearanceWorkObserved, when non-nil, is told the work of each clearance
+// composition step: clearanceWorkIndex with the entries a new path index
+// copied and indexed, clearanceWorkFold with the entries folded into one, and
+// clearanceWorkPlan once per full-plan fold (clearancePlanFiles). It is the
+// bounded-work test seam (#6192 H2); nil in production. It does not count the
+// key and lost-path sorts or the move filter's comparisons.
+var clearanceWorkObserved func(kind string, n int)
+
+const (
+	clearanceWorkIndex = "index"
+	clearanceWorkFold  = "fold"
+	clearanceWorkPlan  = "plan"
+)
+
+// clearanceScopeIndex is foldScopeEntries' pure twin as an incremental fold
+// target: an order-preserving scope list and its path index, built once and
+// folded into. A missing path keeps its operation (empty reads as modify); a
+// present path with a non-code operation (delete, rename, empty) takes a
+// create or modify, so a create or modify on any channel wins for the sibling
+// fold.
+type clearanceScopeIndex struct {
+	files []scopeFile
+	at    map[string]int
+}
+
+// newClearanceScopeIndex copies files once and indexes them; it never mutates
+// files.
+func newClearanceScopeIndex(files []scopeFile) *clearanceScopeIndex {
+	if clearanceWorkObserved != nil {
+		clearanceWorkObserved(clearanceWorkIndex, len(files))
+	}
+	x := &clearanceScopeIndex{files: append([]scopeFile(nil), files...), at: make(map[string]int, len(files))}
+	for i, f := range x.files {
+		x.at[f.Path] = i
+	}
+	return x
+}
+
+// foldEntries folds entries in order.
+func (x *clearanceScopeIndex) foldEntries(entries []scopeamendment.PathEntry) {
+	if clearanceWorkObserved != nil {
+		clearanceWorkObserved(clearanceWorkFold, len(entries))
+	}
+	for _, e := range entries {
+		x.fold(e.Path, e.Operation)
+	}
+}
+
+// foldPaths folds each path as modify (foldScopePaths' operation).
+func (x *clearanceScopeIndex) foldPaths(paths []string) {
+	if clearanceWorkObserved != nil {
+		clearanceWorkObserved(clearanceWorkFold, len(paths))
+	}
+	for _, p := range paths {
+		x.fold(p, scopeamendment.OperationModify)
+	}
+}
+
+func (x *clearanceScopeIndex) fold(path, op string) {
+	if op == "" {
+		op = scopeamendment.OperationModify
+	}
+	if i, ok := x.at[path]; ok {
+		if !clearanceIsCode(x.files[i].Operation) && clearanceIsCode(op) {
+			x.files[i].Operation = op
+		}
+		return
+	}
+	x.at[path] = len(x.files)
+	x.files = append(x.files, scopeFile{Path: path, Operation: op})
+}
+
+// clearanceScopeEntries converts scope files to amendment path entries.
+func clearanceScopeEntries(files []scopeFile) []scopeamendment.PathEntry {
+	out := make([]scopeamendment.PathEntry, 0, len(files))
+	for _, f := range files {
+		out = append(out, scopeamendment.PathEntry{Path: f.Path, Operation: f.Operation})
+	}
+	return out
+}
+
+// clearanceSliceFiles is resolveDecomposedScopeFiles' pure twin: the linked
+// sub_plan's scope with every lost (moved-away) path dropped, then its coupled
+// *_test.go siblings folded. nil when no sub_plan links, its scope is nil, or
+// nothing survives the moves (requireDecomposedScope's 409).
+func clearanceSliceFiles(runRow *run.Run, p *plan.Plan, lost []string) []scopeFile {
+	matched, _ := matchDecomposedSubPlan(runRow, p)
+	if matched == nil || matched.Scope == nil {
+		return nil
+	}
+	var files []scopeFile
+	for _, f := range scopeFilesFromScope(matched.Scope) {
+		if pathIsLost(f.Path, lost) {
+			continue
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	return clearanceFoldSiblings(files)
+}
+
+// clearanceIsCode reports whether an operation is one coupledTestSiblings
+// derives a sibling from.
+func clearanceIsCode(op string) bool {
+	return op == scopeamendment.OperationCreate || op == scopeamendment.OperationModify
+}
+
+// clearanceFoldPaths is foldScopePaths' pure twin for a one-shot fold: it
+// appends each missing path as modify (first-seen wins). A path already
+// present with a non-code operation (delete, rename) is upgraded to modify, so
+// a create or modify on any channel wins for the sibling fold. It never
+// mutates files. A fold chain uses one clearanceScopeIndex instead.
+func clearanceFoldPaths(files []scopeFile, paths []string) []scopeFile {
+	x := newClearanceScopeIndex(files)
+	x.foldPaths(paths)
+	return x.files
+}
+
+// clearanceFoldSiblings folds each code path's coupled *_test.go sibling
+// (coupledTestSiblings, #1214) as modify.
+func clearanceFoldSiblings(files []scopeFile) []scopeFile {
+	return clearanceFoldPaths(files, coupledTestSiblings(files))
+}
+
+// clearanceSubtract is subtractScopePaths' pure twin with implement's
+// would-empty guard judged on guard, the amendment-free set implement's guard
+// sees (files is a superset of guard): when removing paths would leave guard
+// empty, files is returned unchanged; otherwise every entry whose Path is in
+// paths is dropped. It never mutates files.
+func clearanceSubtract(files, guard []scopeFile, paths []string) []scopeFile {
+	if len(paths) == 0 {
+		return files
+	}
+	drop := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		drop[p] = struct{}{}
+	}
+	survives := false
+	for _, f := range guard {
+		if _, gone := drop[f.Path]; !gone {
+			survives = true
+			break
+		}
+	}
+	if !survives {
+		return files
+	}
+	var out []scopeFile
+	for _, f := range files {
+		if _, gone := drop[f.Path]; !gone {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // clearanceScopeEvidence maps a strict loader error to evidence: an unwired

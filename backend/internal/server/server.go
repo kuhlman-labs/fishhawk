@@ -984,6 +984,17 @@ type Config struct {
 	// refuses every watch token 503 watch_seat_unverifiable.
 	WatchSeatRepo watchseat.Repository
 
+	// WatchAllStopMaxExpiry bounds how far ahead an officer-of-the-watch
+	// repository all stop may set expires_at (ADR-151 D5, #6185): a watch
+	// engage beyond it is REFUSED 400 watch_all_stop_expiry_too_far, never
+	// clamped (Captain D23 A). The zero value is allstop.DefaultWatchMaxExpiry
+	// (embedders, tests); a negative value is passed through and refused 500
+	// watch_all_stop_bound_invalid by allstop.CheckWatchExpiry (fail closed).
+	// fishhawkd sets it from --watch-all-stop-max-expiry /
+	// FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY. Resolved by watchAllStopMaxExpiry
+	// (repository_all_stop_watch.go).
+	WatchAllStopMaxExpiry time.Duration
+
 	// UserReportCursors is the E81.1 user-report cursor store (#3771): the
 	// per-repository, per-source watermark over the forge's user-report
 	// feed. The comms gather (#3775 phase 4) reads it through a deferring

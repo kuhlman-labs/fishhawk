@@ -126,6 +126,7 @@ func TestWatchClearanceAnswered_WithheldFromRunBound(t *testing.T) {
 // untenanted peer instead of counting it (its id appears: RED).
 func TestWatchClearanceAnswered_SeatReadableNoPathsNoUntenanted(t *testing.T) {
 	const secret = "secret/clearance-shared.go"
+	const secretTest = "secret/clearance-shared_test.go"
 	f := newWatchClearanceFixture(t)
 	subject := f.seedPlannedRun(t, run.StateRunning, overlapPlan(secret, "a.go"))
 	subject.AccountID = "acct-a"
@@ -134,8 +135,10 @@ func TestWatchClearanceAnswered_SeatReadableNoPathsNoUntenanted(t *testing.T) {
 	untenanted := f.seedPlannedRun(t, run.StateRunning, overlapPlan(secret))
 
 	pairs := f.pairs(t, subject)
-	if p := pairFor(pairs, peer.ID); p == nil || p.Class != watchClearancePairCode || len(p.Paths) != 1 || p.Paths[0] != secret {
-		t.Fatalf("fixture: pairs = %+v; want a code pair with the tenanted peer sharing %s", pairs, secret)
+	// The coupled *_test.go sibling joins the shared set (#6192 final sibling
+	// fold), so the pair carries two paths.
+	if p := pairFor(pairs, peer.ID); p == nil || p.Class != watchClearancePairCode || strings.Join(p.Paths, ",") != secret+","+secretTest {
+		t.Fatalf("fixture: pairs = %+v; want a code pair with the tenanted peer sharing %s and %s", pairs, secret, secretTest)
 	}
 	decision := watchClearanceDecision{
 		Action: watchClearanceActionNone, Outcome: watchClearanceOutcomeHoldRecommended, Reason: watchClearanceReasonNoGrant,
@@ -159,14 +162,14 @@ func TestWatchClearanceAnswered_SeatReadableNoPathsNoUntenanted(t *testing.T) {
 	if len(items) != 1 || items[0].Category != CategoryWatchClearanceAnswered {
 		t.Fatalf("seat read = %s; want the one answer row", body)
 	}
-	if strings.Contains(body, secret) {
-		t.Fatalf("seat read = %s; leaks the shared path %q", body, secret)
+	if strings.Contains(body, secret) || strings.Contains(body, secretTest) {
+		t.Fatalf("seat read = %s; leaks the shared path %q or %q", body, secret, secretTest)
 	}
 	if strings.Contains(body, untenanted.ID.String()) {
 		t.Fatalf("seat read = %s; leaks the untenanted peer id %s", body, untenanted.ID)
 	}
-	if !strings.Contains(body, peer.ID.String()) || !strings.Contains(body, `"path_count":1`) || !strings.Contains(body, `"untenanted_peers":1`) {
-		t.Fatalf("seat read = %s; want the tenanted peer with path_count 1 and untenanted_peers 1", body)
+	if !strings.Contains(body, peer.ID.String()) || !strings.Contains(body, `"path_count":2`) || !strings.Contains(body, `"untenanted_peers":1`) {
+		t.Fatalf("seat read = %s; want the tenanted peer with path_count 2 and untenanted_peers 1", body)
 	}
 
 	items = watchClearanceAuditItems(t, watchClearanceAuditRead(t, f.s, watchClearanceRunBoundOf(subject.ID), path, subject.ID, ""))

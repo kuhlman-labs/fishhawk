@@ -1,0 +1,14 @@
+id: scenario:issue-6192/slice-grant-yields-code-pair
+statement: On GET /v0/repos/{owner}/{name}/watch-status, a fan-out child whose only path shared with another campaign's live run came from a slice grant recorded on its parent's plan approval appears in cross_campaign_overlap.pairs as a code pair naming that path.
+verify_hint: 'Decided through the in-repository HTTP harness: run TestWatchStatus_OverlapInheritedScope in backend/internal/server/scope_overlap_parity_test.go (go test, hermetic same-process httptest built with newWatchStatusFixture), which issues GET /v0/repos/{owner}/{name}/watch-status and checks the response body''s cross_campaign_overlap.pairs[] for a class code pair of the child and the peer with paths [pkg/g/grant.yaml].'
+steps: 'Live: POST http://localhost:8090/v0/dev/fixtures {"scenario":"plan-gate-parked"}. Minted a run-bound fhm_ token: POST /v0/runs/{run}/signing-key, then POST /v0/dev/sign over ''{}'' with X-Fishhawk-Dev-Private-Key, then POST /v0/runs/{run}/mcp-token. GET /v0/repos/kuhlman-labs/fishhawk/watch-status answered 403 run_token_forbidden, and 401 without a token; no operator credential can be minted. Posture B as the verify_hint sanctions, in the sanctioned checkout at a03631e6d (equal to the target /healthz git_sha): cd backend && go test -c ./internal/server, then from backend/internal/server ran the test binary with -test.run ''TestClearanceResolveScope|TestWatchStatus_OverlapInheritedScope'' -test.v -test.count=1.'
+assertions:
+    expected: cross_campaign_overlap.pairs contains a code pair of the child and the peer naming pkg/g/grant.yaml.
+    observed_at_record: TestWatchStatus_OverlapInheritedScope PASS. It issues GET watch-status through newWatchStatusFixture and requires that cross_campaign_overlap.pairs contains the class code pair (K0 slice-0 child, Z peer of campaign B) with paths exactly [pkg/g/grant.yaml]. That path reaches K0 only through the parent's add_scope_files_to_slice {0:[pkg/g/grant.yaml]} approval grant. TestClearanceResolveScope_SliceGrantFold also passed.
+    repro_handle: cd backend/internal/server && go test . -count=1 -v -run TestWatchStatus_OverlapInheritedScope
+origin:
+    issue: 6192
+    pr: 6209
+    run_id: f10a76c2-26de-429a-ba71-6388c3bde180
+    head_sha: a03631e6d0a5d066f5608d805c6d196e17e018d9
+    recorded_at: 2026-12-11T22:18:19Z

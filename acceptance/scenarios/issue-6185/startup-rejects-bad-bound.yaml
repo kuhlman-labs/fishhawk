@@ -1,0 +1,15 @@
+id: scenario:issue-6185/startup-rejects-bad-bound
+statement: fishhawkd serve refuses to start, exiting 1 before any database dial, when --watch-all-stop-max-expiry or FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY is not a Go duration or is not positive, with stderr naming both the flag and the env var; the default is 24h.
+verify_hint: 'CLI: env -i PATH=/usr/bin:/bin fishhawkd serve --addr 127.0.0.1:0 --watch-all-stop-max-expiry=0s; echo $? (expect 1, stderr names --watch-all-stop-max-expiry and FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY); then env -i PATH=/usr/bin:/bin FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY=abc fishhawkd serve --addr 127.0.0.1:0; echo $? (expect 1, same naming); fishhawkd serve --help lists the 24h0m0s default. Deciding tests: backend/cmd/fishhawkd/serve_test.go TestResolveWatchAllStopMaxExpiry and TestWatchAllStopBound_FlagAndEnvReachConfig.'
+steps: 'Built fishhawkd from the sanctioned checkout. Ran env -i PATH=/usr/bin:/bin fishhawkd serve --addr 127.0.0.1:0 with --watch-all-stop-max-expiry=0s, -5m and abc, and with FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY=abc, 0s and -1h. Ran serve --help. Supplementary: go test ./cmd/fishhawkd -run ''TestServe_WatchAllStopMaxExpiryStartup|TestServeGo_WiresWatchAllStopMaxExpiry''. The test names in the hint do not exist; these are the equivalents.'
+steps_carried_from: head cfa601b0c772940ded3e4bf0c249f56802b5779d recorded_at 2026-12-11T23:13:48Z
+assertions:
+    expected: Exit 1 before any database dial, naming the flag and the env var; the default is 24h.
+    observed_at_record: Every bad value exits 1 with one ERROR, 'invalid watch all-stop max expiry'. Its error names '--watch-all-stop-max-expiry / FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY' and says 'must be a positive duration' or 'is not a Go duration'. No database is dialled. --help lists the flag with default "24h0m0s".
+    repro_handle: env -i PATH=/usr/bin:/bin fishhawkd serve --addr 127.0.0.1:0 --watch-all-stop-max-expiry=0s; echo $?
+origin:
+    issue: 6185
+    pr: 6279
+    run_id: 8602c460-0812-46a8-b594-7f6d9f49c94a
+    head_sha: a60b2fc417dc7bb3f2367ef6f9493c92b46b9f1a
+    recorded_at: 2026-12-12T05:41:48Z

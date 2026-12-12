@@ -2056,9 +2056,9 @@ func TestWatchStatus_CrossCampaignOverlapSmoke(t *testing.T) {
 		lo, hi = b, a
 	}
 	campOf := map[uuid.UUID]uuid.UUID{a.ID: c1.ID, b.ID: c2.ID}
-	if p.RunA != lo.ID || p.RunB != hi.ID || p.Class != watchClearanceStatusClassCode || p.PathCount != 1 ||
-		len(p.Paths) != 1 || p.Paths[0] != watchEnvelope("backend/x.go") {
-		t.Errorf("pair = %+v, want %s|%s code, one enveloped backend/x.go", p, lo.ID, hi.ID)
+	if p.RunA != lo.ID || p.RunB != hi.ID || p.Class != watchClearanceStatusClassCode || p.PathCount != 2 ||
+		len(p.Paths) != 2 || p.Paths[0] != watchEnvelope("backend/x.go") || p.Paths[1] != watchEnvelope("backend/x_test.go") {
+		t.Errorf("pair = %+v, want %s|%s code, enveloped backend/x.go and its coupled backend/x_test.go (#6192)", p, lo.ID, hi.ID)
 	}
 	if p.CampaignA == nil || *p.CampaignA != campOf[lo.ID] || p.CampaignB == nil || *p.CampaignB != campOf[hi.ID] {
 		t.Errorf("campaign ids = %v %v, want %s %s", p.CampaignA, p.CampaignB, campOf[lo.ID], campOf[hi.ID])
@@ -2232,9 +2232,10 @@ func TestWatchStatus_OverlapS0PairClassesAndOrder(t *testing.T) {
 			t.Errorf("a same-campaign run is in a pair: %+v", p)
 		}
 		if w := wstS0PairOf(w1, w2, ""); p.RunA == w.a && p.RunB == w.b &&
-			(p.PathCount != watchClearanceStatusPathCap+5 || len(p.Paths) != watchClearanceStatusPathCap) {
+			(p.PathCount != 2*(watchClearanceStatusPathCap+5) || len(p.Paths) != watchClearanceStatusPathCap) {
+			// Each .go path brings its coupled *_test.go sibling (#6192).
 			t.Errorf("wide pair path_count %d paths %d, want %d %d", p.PathCount, len(p.Paths),
-				watchClearanceStatusPathCap+5, watchClearanceStatusPathCap)
+				2*(watchClearanceStatusPathCap+5), watchClearanceStatusPathCap)
 		}
 	}
 	if !slices.Equal(got, want) {

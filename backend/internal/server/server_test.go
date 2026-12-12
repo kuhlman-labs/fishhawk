@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/drive"
@@ -2399,6 +2400,21 @@ func TestObserveParkedReview_ReviewCoverageReadError_SkipsAdvance(t *testing.T) 
 	for _, a := range coverageObserverAdvances(t, h.au) {
 		if a.Rule == drive.RuleChecksGreenAwaitingMerge || a.Rule == drive.RuleReviewCoverageIncomplete {
 			t.Fatalf("stamped %s on a coverage read error, want no merge-path advance", a.Rule)
+		}
+	}
+}
+
+// TestNew_WatchAllStopMaxExpiryDefault (#6185): a zero
+// Config.WatchAllStopMaxExpiry resolves to allstop.DefaultWatchMaxExpiry; a
+// configured value (a negative one included, refused later by
+// allstop.CheckWatchExpiry) is passed through unchanged.
+func TestNew_WatchAllStopMaxExpiryDefault(t *testing.T) {
+	if got := New(Config{Addr: "127.0.0.1:0"}).watchAllStopMaxExpiry(); got != allstop.DefaultWatchMaxExpiry {
+		t.Fatalf("zero bound resolves to %s; want allstop.DefaultWatchMaxExpiry (24h)", got)
+	}
+	for _, d := range []time.Duration{48 * time.Hour, -time.Hour} {
+		if got := New(Config{Addr: "127.0.0.1:0", WatchAllStopMaxExpiry: d}).watchAllStopMaxExpiry(); got != d {
+			t.Fatalf("configured %s resolves to %s", d, got)
 		}
 	}
 }

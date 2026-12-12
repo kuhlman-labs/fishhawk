@@ -477,11 +477,11 @@ func TestPromptResponse_AcceptanceProvision(t *testing.T) {
 	// served only because of the type gate.
 	t.Run("provision workflow, plan stage without the token: served", func(t *testing.T) {
 		h := newProvisionPromptHarness(t, provisionTargetBlock, nil)
-		planStage, err := h.s.cfg.RunRepo.GetStage(context.Background(), provisionGoldenPlanStageID)
+		_, err := h.s.cfg.RunRepo.GetStage(context.Background(), provisionGoldenPlanStageID)
 		if err != nil {
 			t.Fatalf("GetStage: %v", err)
 		}
-		planStage.State = run.StageStateRunning
+		h.repo.getStages[provisionGoldenPlanStageID].State = run.StageStateRunning
 		served := provisionServed(t, "/prompt plan", h.fetch(t, provisionGoldenPlanStageID, ""))
 		if got, ok := served["acceptance_provision"]; ok {
 			t.Errorf("plan stage carries acceptance_provision = %s, want absent", got)
