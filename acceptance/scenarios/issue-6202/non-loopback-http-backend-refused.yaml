@@ -1,0 +1,15 @@
+id: scenario:issue-6202/non-loopback-http-backend-refused
+statement: start refuses, before any request, a backend URL that is http to a non-loopback host or carries userinfo, naming the https-or-loopback rule.
+verify_hint: CLI exit code and stderr of `scripts/dev watch start --repo o/n --token-file <0600 sentinel file> --backend-url http://example.test:8080`. The zero-request claim is decided by scripts/test-dev W20.
+steps: In a clone at 36538808d, ran scripts/dev watch start --repo o/n --token-file <0600 sentinel> --backend-url http://example.test:8080, and with https://u:p@example.test. Ran hermetic W20a/b/c.
+steps_carried_from: head 36538808d6324b2f5e6458195d8165f93a23b0c2 recorded_at 2026-12-12T04:01:12Z
+assertions:
+    expected: Refused before any request, naming the rule.
+    observed_at_record: All exit 1 before any request (no sha line). The messages name the https-or-loopback rule, or userinfo (redacted). W20 confirms zero curl calls.
+    repro_handle: zsh scripts/dev watch start --repo o/n --token-file /tmp/acc6202/tok/t0600 --backend-url http://example.test:8080
+origin:
+    issue: 6202
+    pr: 6284
+    run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
+    head_sha: c52dc7ef61f0d14ed78a8769db77b7c63023cd52
+    recorded_at: 2026-12-12T05:17:29Z

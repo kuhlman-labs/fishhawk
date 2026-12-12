@@ -1,0 +1,14 @@
+id: scenario:issue-6202/token-file-group-world-readable-refused
+statement: '`scripts/dev watch start` exits non-zero, with stderr naming `chmod 600 <path>` or the ownership rule, for a token file with any group or other bit, any execute bit (e.g. 0640, 0604, 0700), a symlink, or one not owned by the caller. No session launches. 0600 and 0400 files owned by the caller pass the check.'
+verify_hint: 'CLI exit code and stderr of `scripts/dev watch start --repo o/n --token-file <f> --backend-url http://127.0.0.1:1` for 0640, 0604, 0700 (refused, naming chmod 600) and 0600/0400 (past the mode check: the refusal names the unreachable backend instead). No fishhawkd needed. The owner arm is decided by scripts/test-dev W1.'
+steps: In a git clone of the sanctioned checkout at c52dc7ef6, with FISHHAWK_WATCH_AGENT_BIN=/usr/bin/true, wrote a sentinel token to files of mode 0640, 0604, 0700, 0644, 0600 and 0400 plus a symlink. Ran zsh scripts/dev watch start --repo o/n --token-file <f> --backend-url http://127.0.0.1:1 for each. Ran the W section of scripts/test-dev (114/114 PASS).
+assertions:
+    expected: Non-zero exit naming chmod 600 or ownership; 0600/0400 pass.
+    observed_at_record: '0640/0604/0700/0644 exit 1 with ''any group/other or execute bit is refused …: chmod 600 <path>''. The symlink exits 1 with the nofollow refusal. 0600/0400 got past the check (unreachable-backend refusal). W1 owner, directory and 0610 arms PASS.'
+    repro_handle: zsh scripts/dev watch start --repo o/n --token-file /tmp/acc6202/tok/t0640 --backend-url http://127.0.0.1:1
+origin:
+    issue: 6202
+    pr: 6284
+    run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
+    head_sha: c52dc7ef61f0d14ed78a8769db77b7c63023cd52
+    recorded_at: 2026-12-12T05:17:29Z

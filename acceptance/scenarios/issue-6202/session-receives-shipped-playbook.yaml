@@ -1,0 +1,15 @@
+id: scenario:issue-6202/session-receives-shipped-playbook
+statement: start prints `role playbook sha256 <hex>`, equal to the sha256 of the committed backend/internal/operatorrole/defaults/watch-role-default.yaml. It refuses, with a remedy, a working-tree copy that differs from HEAD or from docs/spec/watch-role-default.yaml. The session's appended system prompt carries exactly those bytes.
+verify_hint: 'CLI stdout of `scripts/dev watch start --repo o/n --token-file <0600 sentinel file> --backend-url http://127.0.0.1:1`: the sha256 line is printed before the unreachable-backend refusal and matches the committed file''s sha256. The dirty and mismatch arms and the system-prompt bytes are decided by scripts/test-dev W14 and W9.'
+steps: In a clone at 36538808d, ran scripts/dev watch start --repo o/n --token-file <0600 sentinel> --backend-url http://127.0.0.1:1. Compared with shasum -a 256 of the committed backend/internal/operatorrole/defaults/watch-role-default.yaml, docs/spec/watch-role-default.yaml and git show HEAD:<path>. Appended a line to the playbook, re-ran start, then restored it. Ran hermetic W9/W14/W17.
+steps_carried_from: head 36538808d6324b2f5e6458195d8165f93a23b0c2 recorded_at 2026-12-12T04:01:12Z
+assertions:
+    expected: sha matches; dirty copies refused; exact bytes in the prompt.
+    observed_at_record: '''role playbook sha256 b84e12a7eb0505e5788c8ca23ff4d36ae9acd0228a78997e24ec794ebfa6eaff'' (all three shasums equal), printed before the unreachable refusal. Both dirty arms were refused with a remedy. W9 role bytes in the prompt PASS.'
+    repro_handle: zsh scripts/dev watch start --repo o/n --token-file /tmp/acc6202/tok/t0600 --backend-url http://127.0.0.1:1
+origin:
+    issue: 6202
+    pr: 6284
+    run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
+    head_sha: c52dc7ef61f0d14ed78a8769db77b7c63023cd52
+    recorded_at: 2026-12-12T05:17:29Z
