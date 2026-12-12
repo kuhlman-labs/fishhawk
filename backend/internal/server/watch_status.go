@@ -34,7 +34,10 @@ package server
 // predicate is exactly {held, inherited} (E116.46 / #6198); plan_gate keeps
 // the unredacted hold for its presence decision only, and every
 // dispatch_hold_until_merged unavailable entry is derived from the projected
-// hold. Every concurrency block
+// hold. The stranded since folds an ancestor's run_dispatch_hold_cleared
+// rows only when runRowVisible admits that ancestor (latestHoldClear, #6201),
+// so a hidden ancestor's clear time neither renders nor moves since. Every
+// concurrency block
 // passes watchRedactConcurrency, so a holder outside this repository's
 // visible live runs is a count, never an id.
 //
@@ -891,18 +894,29 @@ func (c *watchComposer) amendmentLineageVisible(e campaignPendingAmendmentPayloa
 // latestHoldClear is the newest run_dispatch_hold_cleared on r and its
 // ancestors (runParentID, at most maxCampaignAncestorDepth hops, stopping at
 // a missing parent or a cycle like resolveRunDispatchHold).
+//
+// An ancestor's clears are folded only when the caller could GET that
+// ancestor directly (runRowVisible, #6201): the stranded since is rendered,
+// so a hidden ancestor's clear time would otherwise disclose activity on a
+// run outside the caller's visibility (and pull since forward on its
+// account). The run itself is always folded (the handler already admitted
+// it). The walk does not stop at a hidden ancestor: a VISIBLE
+// grand-ancestor's clear still counts, and the hop limit, cycle and
+// not-found handling are unchanged.
 func (c *watchComposer) latestHoldClear(r *run.Run) (time.Time, error) {
 	var latest time.Time
 	cur := r
 	seen := map[uuid.UUID]bool{cur.ID: true}
 	for hops := 0; ; hops++ {
-		rows, err := c.s.cfg.AuditRepo.ListForRunByCategory(c.ctx, cur.ID, CategoryRunDispatchHoldCleared)
-		if err != nil {
-			return time.Time{}, err
-		}
-		for _, e := range rows {
-			if e != nil && e.Timestamp.After(latest) {
-				latest = e.Timestamp
+		if hops == 0 || c.runRowVisible(cur) {
+			rows, err := c.s.cfg.AuditRepo.ListForRunByCategory(c.ctx, cur.ID, CategoryRunDispatchHoldCleared)
+			if err != nil {
+				return time.Time{}, err
+			}
+			for _, e := range rows {
+				if e != nil && e.Timestamp.After(latest) {
+					latest = e.Timestamp
+				}
 			}
 		}
 		parent := runParentID(cur)

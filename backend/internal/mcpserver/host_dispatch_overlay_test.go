@@ -1517,6 +1517,13 @@ func TestObserveHostDispatch_RunDispatchHeldInheritedNextStep(t *testing.T) {
 		{"mismatched own-form detail", hdRunDispatchHeldDetail(&RunDispatchHold{HeldRunID: foreign, HeldBy: "github:hidden-holder"}), hostDispatchRunHeldMaybeInheritedNextStep},
 		{"own-form detail with an unparseable id", hdRunDispatchHeldOwnPrefix + "not-a-run" + hdRunDispatchHeldOwnMarker + "github:hidden-holder) parks this run's new dispatches", hostDispatchRunHeldMaybeInheritedNextStep},
 		{"own-form detail with no id", hdRunDispatchHeldOwnPrefix + hdRunDispatchHeldOwnMarker + "github:hidden-holder) parks this run's new dispatches", hostDispatchRunHeldMaybeInheritedNextStep},
+		// Carried #6198 item 6a, isolating the MARKER check: the own prefix
+		// followed by EXACTLY this run's uuid, nothing after (no ", inherited
+		// false, held_by " marker). With nothing trailing, the whole rest
+		// parses as this run's uuid, so only the marker check in
+		// hdRunDispatchHeldDetailIsOwn rejects it; deleting that check
+		// classifies it own and renders the own wording (RED).
+		{"own prefix and this run's uuid with no marker", hdRunDispatchHeldOwnPrefix + runID, hostDispatchRunHeldMaybeInheritedNextStep},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1533,6 +1540,45 @@ func TestObserveHostDispatch_RunDispatchHeldInheritedNextStep(t *testing.T) {
 			hdoContainsAll(t, "next_step", v.NextStep, "ancestor", "can see", "fishhawk_hold_dispatch action clear", "Do not dispatch past the hold")
 			hdoContainsNone(t, "next_step", v.NextStep, parent, foreign, "github:hidden-holder", "held_run_id", "on this run when")
 			hdoContainsNone(t, "refusal_detail", obs.RefusalDetail, parent, foreign, "github:hidden-holder", "held_run_id")
+		})
+	}
+	// Carried #6198 items 6b and 6c isolate the two uuid-parse checks in
+	// hdRunDispatchHeldDetailIsOwn. Each rests on google/uuid's Parse
+	// returning the ZERO uuid (with an invalid-length error) for the
+	// 10-character "not-a-uuid", which equals the NIL uuid
+	// 00000000-0000-0000-0000-000000000000 the other side parses to:
+	//   - 6b, the OBSERVED-id check: the detail names the nil uuid with the
+	//     marker and a holder, and the observed run id is "not-a-uuid".
+	//     The held id parses; only `err == nil &&` on the observed id rejects
+	//     it. Dropping it makes held (nil) == run (zero): own wording (RED).
+	//   - 6c, the HELD-id check: the detail names "not-a-uuid" with the
+	//     marker, and the observed run id is the nil uuid. The observed id
+	//     parses; only the held-id parse check rejects it. Deleting it makes
+	//     the held zero uuid equal the observed nil uuid: own wording (RED).
+	// The existing unparseable-id row above cannot isolate 6c: its observed
+	// id is a random uuid, so a zero held id differs from it anyway.
+	const nilUUID = "00000000-0000-0000-0000-000000000000"
+	for _, tc := range []struct{ name, observed, detail string }{
+		{"6b own-form nil-uuid detail, unparseable observed run id", "not-a-uuid",
+			hdRunDispatchHeldOwnPrefix + nilUUID + hdRunDispatchHeldOwnMarker + "github:hidden-holder) parks this run's new dispatches"},
+		{"6c own-form unparseable held id, nil-uuid observed run id", nilUUID,
+			hdRunDispatchHeldOwnPrefix + "not-a-uuid" + hdRunDispatchHeldOwnMarker + "github:hidden-holder) parks this run's new dispatches"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := hdoStatus()
+			st.RunRefusals = map[string]hostDispatchRunRefusal{tc.observed: {RunID: tc.observed, StageID: stageID, Code: hdRefuseRunDispatchHeld,
+				Detail: tc.detail, FirstAt: hdoNow.Add(-time.Minute), LastAt: hdoNow.Add(-10 * time.Second)}}
+			obs, v := observeHostDispatch(hostDispatchProbe{found: true, dir: "/state", st: st}, tc.observed, stageID, hdoNow)
+			if obs.State != hostDispatchStateHeld {
+				t.Fatalf("state %q; want held (fixture validity: the refusal must be read)", obs.State)
+			}
+			if v.NextStep != hostDispatchRunHeldMaybeInheritedNextStep {
+				t.Fatalf("next_step %q; want the generic may-be-inherited wording (the detail is not this run's own hold)", v.NextStep)
+			}
+			if obs.RefusalDetail != hdRunDispatchHeldInheritedDetail {
+				t.Fatalf("refusal_detail %q; want the inherited constant", obs.RefusalDetail)
+			}
+			hdoContainsNone(t, "next_step", v.NextStep, "github:hidden-holder", "on this run when")
 		})
 	}
 	// The control: a genuine own detail (and the same id in another
