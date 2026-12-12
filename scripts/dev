@@ -6852,8 +6852,10 @@ typeset -g _WATCH_MIN_ZSH="5.8"
 typeset -g _WATCH_EXPECTED_UID="$EUID"
 typeset -g _WATCH_TERM_POLLS=25
 # Process state. _WATCH_TOKEN is never exported and never printed except as the
-# mcp-headers JSON.
-typeset -g _WATCH_TOKEN="" _WATCH_BACKEND="" _WATCH_LOCK_FD=""
+# mcp-headers JSON. +x strips an export attribute an incoming environment gave
+# it (a plain typeset -g keeps one), so no subprocess inherits the bearer.
+typeset -g +x _WATCH_TOKEN=""
+typeset -g _WATCH_BACKEND="" _WATCH_BACKEND_HOST="" _WATCH_LOCK_FD=""
 typeset -g _WATCH_HTTP_CODE="" _WATCH_HTTP_ERR="" _WATCH_HTTP_BODY=""
 typeset -g _WATCH_SEAT_ID="" _WATCH_SEAT_GEN="" _WATCH_SEAT_GRANT="" _WATCH_SEAT_ATTACHED_AT=""
 typeset -g _WATCH_ROLE_BYTES="" _WATCH_ROLE_SHA=""
@@ -6892,11 +6894,29 @@ _watch_value_ok() {
   fi
   if [[ "$kind" == url ]]; then
     [[ "$value" =~ '^[][A-Za-z0-9._/:@-]+$' ]] && return 0
-  else
-    [[ "$value" =~ '^[A-Za-z0-9._/:@-]+$' ]] && return 0
+    value="$(_watch_url_redact "$value")"
+    _watch_refuse "${label} ${(q+)value} has a character outside [A-Za-z0-9._/:@-]; use a URL without spaces, quotes or shell metacharacters"
+    return 1
   fi
+  [[ "$value" =~ '^[A-Za-z0-9._/:@-]+$' ]] && return 0
   _watch_refuse "${label} ${(q)value} has a character outside [A-Za-z0-9._/:@-]; use a path or URL without spaces, quotes or shell metacharacters"
   return 1
+}
+
+# _watch_url_redact <url>: the URL with everything between the scheme and the
+# LAST '@' replaced by ***, so no refusal echoes userinfo, even a password
+# holding a '/' (over-redacting a path's '@' is harmless in a refusal).
+_watch_url_redact() {
+  local url="$1" scheme="" rest=""
+  if [[ "$url" == *://* ]]; then
+    scheme="${url%%://*}://" rest="${url#*://}"
+  else
+    rest="$url"
+  fi
+  if [[ "$rest" == *@* ]]; then
+    rest="***@${rest##*@}"
+  fi
+  print -r -- "${scheme}${rest}"
 }
 
 _watch_repo_ok() {
@@ -6923,17 +6943,18 @@ _watch_token_path() {
 # before any curl.
 _watch_backend_url_ok() {
   local url="$1" scheme="" rest="" authority="" host=""
+  _WATCH_BACKEND_HOST=""
   _watch_value_ok "backend URL" "$url" url || return 1
   case "$url" in
     https://*) scheme=https rest="${url#https://}" ;;
     http://*)  scheme=http rest="${url#http://}" ;;
     *)
-      _watch_refuse "backend URL ${url} must be https://, or http:// to a loopback host (localhost, 127.0.0.0/8, [::1])"
+      _watch_refuse "backend URL $(_watch_url_redact "$url") must be https://, or http:// to a loopback host (localhost, 127.0.0.0/8, [::1])"
       return 1 ;;
   esac
   authority="${rest%%/*}"
   if [[ "$authority" == *@* ]]; then
-    _watch_refuse "backend URL ${url} carries userinfo (an '@' in the host part); refused: pass the bare scheme://host:port"
+    _watch_refuse "backend URL $(_watch_url_redact "$url") carries userinfo (an '@' in the host part; redacted here); refused: pass the bare scheme://host:port"
     return 1
   fi
   if [[ "$authority" == \[* ]]; then
@@ -6942,7 +6963,7 @@ _watch_backend_url_ok() {
     host="${authority%%:*}"
   fi
   if [[ -z "$host" || "$host" == "]" ]]; then
-    _watch_refuse "backend URL ${url} has an empty host"
+    _watch_refuse "backend URL $(_watch_url_redact "$url") has an empty host"
     return 1
   fi
   if [[ "$scheme" == http ]]; then
@@ -6950,19 +6971,21 @@ _watch_backend_url_ok() {
       localhost|"[::1]") ;;
       *)
         if [[ ! "$host" =~ '^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' ]]; then
-          _watch_refuse "backend URL ${url} is plain http to a non-loopback host; the seat bearer would cross the network in clear. Use https://, or http:// to localhost / 127.0.0.0/8 / [::1]"
+          _watch_refuse "backend URL $(_watch_url_redact "$url") is plain http to a non-loopback host; the seat bearer would cross the network in clear. Use https://, or http:// to localhost / 127.0.0.0/8 / [::1]"
           return 1
         fi ;;
     esac
   fi
+  _WATCH_BACKEND_HOST="$host"
   return 0
 }
 
 # _watch_sha256: hex sha256 of stdin (shasum, falling back to sha256sum).
+# LC_ALL=C: shasum is perl, which warns on stderr under an uninstalled locale.
 _watch_sha256() {
   local out=""
   if command -v shasum >/dev/null 2>&1; then
-    out="$(shasum -a 256)" || return 1
+    out="$(LC_ALL=C shasum -a 256)" || return 1
   elif command -v sha256sum >/dev/null 2>&1; then
     out="$(sha256sum)" || return 1
   else
@@ -7045,6 +7068,7 @@ _watch_token_read() {
     _watch_refuse "the token file ${tf} must hold exactly one line: fhk_ then URL-safe base64 (A-Z a-z 0-9 _ -), with at most one final newline"
     return 1
   fi
+  typeset -g +x _WATCH_TOKEN
   _WATCH_TOKEN="$tok"
   return 0
 }
@@ -7053,7 +7077,8 @@ _watch_token_read() {
 # validated URL. Sets _WATCH_HTTP_CODE, _WATCH_HTTP_ERR (the envelope's
 # error.code) and _WATCH_HTTP_BODY. Returns 2 when the backend is unreachable.
 # curl -q is argv[1] so no ~/.curlrc loads; the bearer goes in on stdin (-K -);
-# proxies are disabled so a loopback bearer never leaves the host; no redirect
+# proxies are disabled (--noproxy '*', the proxy variables unset and
+# NO_PROXY=no_proxy='*') so a loopback bearer never leaves the host; no redirect
 # is followed (no -L), so the validated URL is the only target.
 _watch_http() {
   local method="$1" url="$2" bodyf="" code="" rc=0
@@ -7062,6 +7087,7 @@ _watch_http() {
   bodyf="$(mktemp "${TMPDIR:-/tmp}/fishhawk-watch-body.XXXXXX")" || return 2
   code="$(
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy
+    export NO_PROXY='*' no_proxy='*'
     print -r -- "header = \"Authorization: Bearer ${_WATCH_TOKEN}\"" \
       | curl -q --noproxy '*' -sS --max-time 10 -K - -X "$method" -o "$bodyf" -w '%{http_code}' "$@" "$url" 2>/dev/null
   )" || rc=$?
@@ -7318,8 +7344,10 @@ _watch_state_remove_if() {
 # _watch_kill_ladder <pid> <lstart>: a watch-local TERM -> KILL ladder that
 # re-checks the lstart identity before EVERY signal (the shared
 # _term_kill_ladder is untouched). An identity change after TERM sends no KILL
-# and sets _WATCH_LADDER_IDENTITY_LOST=1; a live pid whose start time cannot be
-# read gets no (further) signal and sets _WATCH_LADDER_UNCONFIRMED=1. Sets
+# and sets _WATCH_LADDER_IDENTITY_LOST=1. A live pid whose start time cannot be
+# read gets no (further) signal and sets _WATCH_LADDER_UNCONFIRMED=1: after
+# TERM, ANY single unconfirmed read ends the ladder there, even when a later
+# read would succeed, so stop keeps the record and exits non-zero. Sets
 # _LADDER_KILLED/_LADDER_REFUSED/_LADDER_ERR like _term_kill_ladder. Always
 # returns 0.
 _watch_kill_ladder() {
@@ -7336,20 +7364,24 @@ _watch_kill_ladder() {
     fi
     return 0
   fi
-  while (( i < _WATCH_TERM_POLLS )); do
+  # i == _WATCH_TERM_POLLS is the final identity check right before KILL; every
+  # read, that one included, ends the ladder on anything but a confirmed match.
+  while :; do
     id=0
     _watch_identity_ok "$pid" "$lstart" || id=$?
-    (( id == 0 )) || break
+    case "$id" in
+      1)
+        # Gone (TERM worked), or alive under another start time (reused).
+        if _pid_alive "$pid"; then
+          _WATCH_LADDER_IDENTITY_LOST=1
+        fi
+        return 0 ;;
+      2) _WATCH_LADDER_UNCONFIRMED=1; return 0 ;;
+    esac
+    (( i < _WATCH_TERM_POLLS )) || break
     sleep 0.2
     (( ++i ))
   done
-  _pid_alive "$pid" || return 0
-  id=0
-  _watch_identity_ok "$pid" "$lstart" || id=$?
-  case "$id" in
-    1) _WATCH_LADDER_IDENTITY_LOST=1; return 0 ;;
-    2) _WATCH_LADDER_UNCONFIRMED=1; return 0 ;;
-  esac
   _LADDER_KILLED=1
   if ! out="$(export LC_ALL=C; kill -KILL "$pid" 2>&1)"; then
     if _pid_alive "$pid"; then
@@ -7385,10 +7417,28 @@ _watch_unconfirmed_note() {
   _watch_refuse "the recorded watch session pid ${_WATCH_STATE[pid]:-?} for $1 is alive but its start time cannot be read (ps -o lstart= failed), so it cannot be confirmed or ruled out; ${2}/session.state is kept and no (further) signal is sent. Retry where ps works, or check the pid yourself."
 }
 
-# _watch_helper_command <dev> <repo> <token_file> <url> <generation> <seat_id>:
-# the headersHelper shell command, every interpolated argument (q)-quoted.
+# _watch_helper_command <dev> <dev_sha256> <repo> <token_file> <url>
+# <generation> <seat_id>: the headersHelper shell command (POSIX sh, one line),
+# every interpolated argument (q)-quoted. It pins the code identity start
+# trusted: <dev> must still be the same physical path (a regular file, no
+# symlink, its directory unmoved), and the bytes it runs are a private mktemp
+# copy whose sha256 must equal <dev_sha256>; the copy, never <dev>, is what
+# zsh runs (no hash-then-reread window). A mismatch refuses on stderr, runs
+# nothing, and tells the operator to restart the watch. shasum runs under
+# LC_ALL=C so perl's locale warnings never reach the helper's stderr. Every
+# argument comes from start, never from session.state.
 _watch_helper_command() {
-  print -r -- "${(q)1} watch mcp-headers --repo ${(q)2} --token-file ${(q)3} --backend-url ${(q)4} --generation ${(q)5} --seat-id ${(q)6}"
+  local tail="the helper does not run it. Restart the watch: scripts/dev watch stop --repo \$r, then scripts/dev watch start"
+  local -a body=(
+    'if [ ! -f "$d" ] || [ -L "$d" ] || [ "$(cd -P -- "${d%/*}" 2>/dev/null && pwd -P)" != "${d%/*}" ]; then'
+    "echo \"error: watch: \$d is no longer the file the watch started from (missing, a symlink, or under a moved directory); ${tail}\" >&2; exit 1; fi;"
+    't=$(mktemp "${TMPDIR:-/tmp}/fishhawk-watch-dev.XXXXXX") || exit 1;'
+    'cat -- "$d" > "$t" || { rm -f -- "$t"; exit 1; };'
+    'if command -v shasum >/dev/null 2>&1; then h=$(LC_ALL=C shasum -a 256 < "$t"); else h=$(sha256sum < "$t"); fi;'
+    'if [ "${h%% *}" != "$s" ]; then rm -f -- "$t";'
+    "echo \"error: watch: \$d changed since the watch started (its sha256 is not the one recorded at start); ${tail}\" >&2; exit 1; fi;"
+  )
+  print -r -- "d=${(q)1}; s=${(q)2}; r=${(q)3}; ${(j: :)body} zsh \"\$t\" watch mcp-headers --repo \"\$r\" --token-file ${(q)4} --backend-url ${(q)5} --generation ${(q)6} --seat-id ${(q)7}; c=\$?; rm -f -- \"\$t\"; exit \$c"
 }
 
 _watch_json_escape() {
@@ -7402,9 +7452,39 @@ _watch_seat_note() {
   print -r -- "watch: the watch seat stays attached; stopping a session revokes nothing. A human retires the seat with POST /v0/watch-seats/retire."
 }
 
+# _watch_session_dir_ok <dir>: <dir> is the PHYSICAL path of the session
+# directory (pwd -P after cd). Refuse it inside the checkout, or at or under a
+# directory holding CLAUDE.md, CLAUDE.local.md or .claude, which Claude Code
+# would load into the session as instructions. The walk runs up to /; the
+# operator's own ~/.claude (user configuration) is its one exemption.
+_watch_session_dir_ok() {
+  local d="$1" p="$1" n="" home=""
+  if [[ -n "${HOME:-}" ]]; then
+    home="${HOME:A}"
+  fi
+  if [[ "$d" == "$REPO_ROOT" || "$d" == "$REPO_ROOT"/* ]]; then
+    _watch_refuse "the session directory ${d} (physically resolved) is inside the checkout ${REPO_ROOT}, so the repository's instructions would load into the watch session; set FISHHAWK_WATCH_SESSION_DIR (or TMPDIR) to a directory outside the checkout"
+    return 1
+  fi
+  while :; do
+    for n in CLAUDE.md CLAUDE.local.md .claude; do
+      if [[ "$n" == .claude && -n "$home" && "$p" == "$home" ]]; then
+        continue
+      fi
+      if [[ -e "${p%/}/${n}" || -L "${p%/}/${n}" ]]; then
+        _watch_refuse "${p%/}/${n} is at or above the session directory ${d}; Claude Code would load it into the watch session as instructions. Remove it, or set FISHHAWK_WATCH_SESSION_DIR (or TMPDIR) to a directory with no CLAUDE.md, CLAUDE.local.md or .claude at or above it"
+        return 1
+      fi
+    done
+    [[ "$p" != / ]] || break
+    p="${p:h}"
+  done
+  return 0
+}
+
 _watch_start() {
   local repo="" tokf="" url="" model="" dir="" sess="" agent="${FISHHAWK_WATCH_AGENT_BIN:-claude}" agent_path=""
-  local lstart="" helper="" json="" sys="" kick="" rc=0 v="" st_tmp=""
+  local lstart="" helper="" json="" sys="" kick="" rc=0 v="" st_tmp="" dev="" dev_sha="" made=0 np=""
   local -a allowed agent_args
   while (( $# )); do
     case "$1" in
@@ -7436,6 +7516,12 @@ _watch_start() {
     exit 1
   fi
   _watch_role_load || exit 1
+  # The code identity every headersHelper run must keep: scripts/dev's physical
+  # path and the sha256 of its bytes now (see _watch_helper_command).
+  dev="${REPO_ROOT}/scripts/dev"
+  dev="${dev:A}"
+  _watch_value_ok "scripts/dev path" "$dev" || exit 1
+  dev_sha="$(_watch_sha256 < "$dev")" || { _watch_refuse "cannot hash ${dev} (no shasum or sha256sum)"; exit 1 }
   agent_path="$(command -v -- "$agent" 2>/dev/null)" || agent_path=""
   if [[ -z "$agent_path" || ! -x "$agent_path" ]]; then
     _watch_refuse "the watch agent '${agent}' is not on PATH; install Claude Code, or point FISHHAWK_WATCH_AGENT_BIN at it"
@@ -7462,12 +7548,22 @@ _watch_start() {
   sess="${FISHHAWK_WATCH_SESSION_DIR:-}"
   if [[ -z "$sess" ]]; then
     sess="$(mktemp -d "${TMPDIR:-/tmp}/fishhawk-watch.XXXXXX")" || { _watch_refuse "cannot create a session directory"; exit 1 }
+    made=1
   else
     mkdir -p -- "$sess" || { _watch_refuse "cannot create the session directory ${sess}"; exit 1 }
   fi
-  sess="${sess:a}"
-  _watch_value_ok "session directory" "$sess" || exit 1
-  helper="$(_watch_helper_command "${REPO_ROOT}/scripts/dev" "$repo" "$tokf" "$url" "$_WATCH_SEAT_GEN" "$_WATCH_SEAT_ID")"
+  # Enter it first, then validate the PHYSICAL path of the directory actually
+  # entered (pwd -P resolves every symlink alias): the cwd the agent is exec'd
+  # in is exactly the directory checked.
+  cd -- "$sess" || { _watch_refuse "cannot enter the session directory ${sess}"; exit 1 }
+  sess="$(pwd -P)" || { _watch_refuse "cannot resolve the session directory"; exit 1 }
+  if ! _watch_value_ok "session directory" "$sess" || ! _watch_session_dir_ok "$sess"; then
+    if (( made )); then
+      cd / && rmdir -- "$sess" 2>/dev/null || true
+    fi
+    exit 1
+  fi
+  helper="$(_watch_helper_command "$dev" "$dev_sha" "$repo" "$tokf" "$url" "$_WATCH_SEAT_GEN" "$_WATCH_SEAT_ID")"
   json='{"mcpServers":{"fishhawk":{"type":"http","url":"'"$(_watch_json_escape "${url}/mcp")"'","headersHelper":"'"$(_watch_json_escape "$helper")"'"}}}'
   allowed=( "mcp__fishhawk__${^WATCH_ALLOWED_TOOLS[@]}" )
   sys="You are standing the officer-of-the-watch for the repository ${repo} under its watch seat (ADR-151).
@@ -7500,6 +7596,8 @@ ${_WATCH_ROLE_BYTES}"
     print -r -- "seat_id=${_WATCH_SEAT_ID}"
     print -r -- "generation=${_WATCH_SEAT_GEN}"
     print -r -- "role_sha256=${_WATCH_ROLE_SHA}"
+    print -r -- "dev_path=${dev}"
+    print -r -- "dev_sha256=${dev_sha}"
     print -r -- "session_dir=${sess}"
   } >| "$st_tmp" && mv -f -- "$st_tmp" "${dir}/session.state" || {
     rm -f -- "$st_tmp"
@@ -7511,7 +7609,14 @@ ${_WATCH_ROLE_BYTES}"
     unset "$v"
   done
   _WATCH_TOKEN=""
-  cd -- "$sess" || { _watch_refuse "cannot enter the session directory ${sess}"; exit 1 }
+  # The agent's MCP connection carries the bearer: exempt the backend host from
+  # any ambient proxy, as _watch_http does for every launcher request.
+  np="${_WATCH_BACKEND_HOST#\[}"
+  np="${np%\]}"
+  if [[ "$np" != "$_WATCH_BACKEND_HOST" ]]; then
+    np+=",${_WATCH_BACKEND_HOST}"
+  fi
+  export NO_PROXY="${np}${NO_PROXY:+,${NO_PROXY}}" no_proxy="${np}${no_proxy:+,${no_proxy}}"
   exec "$agent_path" "${agent_args[@]}"
 }
 
@@ -7584,19 +7689,22 @@ _watch_status() {
     *) print -r -- "session: none for ${repo} (the recorded pid ${_WATCH_STATE[pid]:-?} is no longer the session; stale state cleared, nothing signalled)" ;;
   esac
   _watch_unlock
-  if [[ -z "$tokf" && "$running" == 1 ]]; then
-    tokf="${_WATCH_STATE[token_file]:-}"
-    url="${url:-${_WATCH_STATE[backend_url]:-}}"
-  fi
+  # The token file and backend come ONLY from this invocation's flags and the
+  # trusted defaults, never from session.state, which records them for display
+  # and for this cross-check alone.
   if [[ -z "$tokf" ]]; then
     print -r -- "seat: unread (pass --token-file)"
     return 0
   fi
   tokf="$(_watch_token_path "$tokf")" || exit 1
-  _watch_token_read "$tokf" || exit 1
   url="${url:-${FISHHAWK_BACKEND_URL:-http://localhost:$(_healthz_port)}}"
   url="${url%/}"
   _watch_backend_url_ok "$url" || exit 1
+  if (( running )) && [[ "${_WATCH_STATE[token_file]:-}" != "$tokf" || "${_WATCH_STATE[backend_url]:-}" != "$url" ]]; then
+    _watch_refuse "the running session's record names token_file ${(q)${_WATCH_STATE[token_file]:-}} and backend_url ${(q)$(_watch_url_redact "${_WATCH_STATE[backend_url]:-}")}, but this status resolves ${tokf} and ${url}; refused, no request sent. Pass the --token-file and --backend-url the session was started with. If those are what you passed, ${dir}/session.state was edited after start: stop the session (scripts/dev watch stop --repo ${repo}) and start a new one."
+    exit 1
+  fi
+  _watch_token_read "$tokf" || exit 1
   _WATCH_BACKEND="$url"
   _watch_seat_check "$repo" || exit 1
   _WATCH_TOKEN=""
