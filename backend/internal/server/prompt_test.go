@@ -83,6 +83,12 @@ type promptRunRepo struct {
 	// best-effort: this drives the fail-open path where the transition
 	// errors yet the full prompt is still served.
 	transitionStageErr error
+	// stateMu guards the stage state TransitionStage mutates and GetStage
+	// reads (a getStages entry's State, r.stage, transitionStageCalls) when
+	// handler goroutines run concurrently (#6225). It covers only
+	// TransitionStage and GetStage: run pointers and the stage pointers
+	// ListStagesForRun and CreateStage hand out stay shared and unguarded.
+	stateMu sync.Mutex
 }
 
 type promptTransitionStageCall struct {
@@ -107,13 +113,24 @@ func (r *promptRunRepo) GetStage(_ context.Context, id uuid.UUID) (*run.Stage, e
 	if r.stageErr != nil {
 		return nil, r.stageErr
 	}
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
 	if s, ok := r.getStages[id]; ok {
-		return s, nil
+		return promptStageCopy(s), nil
 	}
 	if r.stage != nil && r.stage.ID == id {
-		return r.stage, nil
+		return promptStageCopy(r.stage), nil
 	}
 	return nil, run.ErrNotFound
+}
+
+// promptStageCopy returns a shallow copy of st, or nil for nil (#6225). State is a value field, so the copy isolates it from a concurrent TransitionStage.
+func promptStageCopy(st *run.Stage) *run.Stage {
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	return &cp
 }
 
 func (r *promptRunRepo) GetRun(_ context.Context, id uuid.UUID) (*run.Run, error) {
@@ -270,6 +287,8 @@ func (r *promptRunRepo) RetryStage(context.Context, uuid.UUID, run.StageState) (
 	return nil, errors.New("not used")
 }
 func (r *promptRunRepo) TransitionStage(_ context.Context, id uuid.UUID, to run.StageState, c *run.StageCompletion) (*run.Stage, error) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
 	if r.onTransitionStage != nil {
 		r.onTransitionStage(id, to)
 	}
@@ -286,6 +305,107 @@ func (r *promptRunRepo) TransitionStage(_ context.Context, id uuid.UUID, to run.
 		return st, nil
 	}
 	return &run.Stage{ID: id, State: to}, nil
+}
+
+// TestPromptRunRepo_GetStageReturnsCopyRaceFree pins the #6225 fix: GetStage
+// hands out a copy so a handler reading stage.State cannot race a concurrent
+// TransitionStage writer on the stored pointer.
+func TestPromptRunRepo_GetStageReturnsCopyRaceFree(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("copy semantics: returned pointer is not the stored one", func(t *testing.T) {
+		r := newPromptRunRepo()
+		id := uuid.New()
+		stored := &run.Stage{ID: id, State: run.StageStatePending}
+		r.getStages[id] = stored
+		got, err := r.GetStage(ctx, id)
+		if err != nil {
+			t.Fatalf("GetStage: %v", err)
+		}
+		if got == stored {
+			t.Fatal("GetStage returned the stored pointer, want a copy")
+		}
+		got.State = run.StageStateRunning
+		if stored.State != run.StageStatePending {
+			t.Errorf("stored State = %q after mutating the returned copy, want %q", stored.State, run.StageStatePending)
+		}
+	})
+
+	t.Run("r.stage fallback returns a copy", func(t *testing.T) {
+		r := newPromptRunRepo()
+		id := uuid.New()
+		r.stage = &run.Stage{ID: id, State: run.StageStatePending}
+		got, err := r.GetStage(ctx, id)
+		if err != nil {
+			t.Fatalf("GetStage: %v", err)
+		}
+		if got == r.stage {
+			t.Fatal("GetStage returned r.stage itself, want a copy")
+		}
+		if got.ID != r.stage.ID || got.State != r.stage.State {
+			t.Errorf("copy = {%v %q}, want {%v %q}", got.ID, got.State, r.stage.ID, r.stage.State)
+		}
+		got.State = run.StageStateRunning
+		if r.stage.State != run.StageStatePending {
+			t.Errorf("r.stage.State = %q after mutating the returned copy, want %q", r.stage.State, run.StageStatePending)
+		}
+	})
+
+	t.Run("present key with a nil value returns (nil, nil)", func(t *testing.T) {
+		r := newPromptRunRepo()
+		id := uuid.New()
+		r.getStages[id] = nil
+		got, err := r.GetStage(ctx, id)
+		if got != nil || err != nil {
+			t.Errorf("GetStage = (%v, %v), want (nil, nil)", got, err)
+		}
+	})
+
+	t.Run("concurrent TransitionStage and GetStage are race-free", func(t *testing.T) {
+		const workers, iters = 4, 500
+		r := newPromptRunRepo()
+		id := uuid.New()
+		r.getStages[id] = &run.Stage{ID: id, State: run.StageStatePending}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < iters; i++ {
+					to := run.StageStateRunning
+					if i%2 == 1 {
+						to = run.StageStateSucceeded
+					}
+					if _, err := r.TransitionStage(ctx, id, to, nil); err != nil {
+						t.Errorf("TransitionStage: %v", err)
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < iters; i++ {
+					got, err := r.GetStage(ctx, id)
+					if err != nil {
+						t.Errorf("GetStage: %v", err)
+						return
+					}
+					_ = got.State
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if n := len(r.transitionStageCalls); n != workers*iters {
+			t.Errorf("transitionStageCalls = %d, want %d", n, workers*iters)
+		}
+		if s := r.getStages[id].State; s != run.StageStateRunning && s != run.StageStateSucceeded {
+			t.Errorf("stored State = %q, want running or succeeded", s)
+		}
+	})
 }
 
 // stubIssueGetter records calls and returns canned issues.
