@@ -624,14 +624,17 @@ func TestCurrentCaptain_Trichotomy(t *testing.T) {
 	})
 }
 
-// TestIssueCommentCaptainResolver_UsesRunAccountNotCtx pins approval
-// condition 4: the notifier's resolver reads the partition named by the
-// account id it is GIVEN (the run's), from a context carrying NO request
-// identity. The seat exists only in acct's partition, so resolving from ctx
-// (which names no account → the untenanted partition) would report vacant.
-func TestIssueCommentCaptainResolver_UsesRunAccountNotCtx(t *testing.T) {
+// TestIssueCommentCaptainResolver_ReadsRepositoryPartition pins approval
+// condition 4 under #6207 (Captain ruling D89): the notifier's resolver reads
+// the REPOSITORY's partition (mapped here to acct), from a context carrying
+// NO request identity; the run account it is GIVEN is only the reader's
+// tenancy for visibility. So an untenanted run ("") also reads acct's seat,
+// another account's run is refused (unavailable, never vacant), and an
+// unparseable run account is unavailable.
+func TestIssueCommentCaptainResolver_ReadsRepositoryPartition(t *testing.T) {
 	f := newCaptainPG(t, nil)
 	acct := uuid.New()
+	f.srv.cfg.RepoPartitions = staticRepoPartitions{"acme/tenant": {AccountID: &acct, Basis: captainPartitionBasisInstallationAccount}}
 	f.seedAccountCaptain(t, acct, "acme/tenant", "github:alice")
 	resolve := f.srv.issueCommentCaptainResolver()
 	if resolve == nil {
@@ -644,10 +647,13 @@ func TestIssueCommentCaptainResolver_UsesRunAccountNotCtx(t *testing.T) {
 
 	got := resolve(ctx, acct.String(), "acme/tenant")
 	if got.Basis != captainBasisCaptain || got.Subject != "github:alice" || !got.IdentityVerified {
-		t.Errorf("run-account read = %+v, want the seated github:alice", got)
+		t.Errorf("same-account run read = %+v, want the seated github:alice", got)
 	}
-	if other := resolve(ctx, "", "acme/tenant"); other.Basis != captainBasisVacant {
-		t.Errorf("the untenanted partition holds no seat; got %+v", other)
+	if untenanted := resolve(ctx, "", "acme/tenant"); untenanted.Basis != captainBasisCaptain || untenanted.Subject != "github:alice" {
+		t.Errorf("an untenanted run reads the repository partition; got %+v, want github:alice", untenanted)
+	}
+	if other := resolve(ctx, uuid.NewString(), "acme/tenant"); other.Basis != captainBasisUnavailable || other.Subject != "" {
+		t.Errorf("another account's run must not see the repository's record; got %+v, want unavailable", other)
 	}
 	if bad := resolve(ctx, "not-a-uuid", "acme/tenant"); bad.Basis != captainBasisUnavailable {
 		t.Errorf("an unparseable run account must be unavailable, never the untenanted read; got %+v", bad)

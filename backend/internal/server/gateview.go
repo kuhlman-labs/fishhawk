@@ -1676,14 +1676,20 @@ func (s *Server) gateViewCrewMessagesFor(ctx context.Context, runID uuid.UUID, r
 }
 
 // gateViewCaptainFor builds the captain block (E76.3 / #3766, ADR-083 rule
-// 4) for ru, resolved in the RUN's account partition. The resolution
-// trichotomy maps as:
+// 4) for ru. The captain record is read from the REPOSITORY's partition
+// through the partition resolver (#6207, Captain ruling D89; where a run is
+// in hand, its repo picks the partition), visibility-checked against the
+// CALLER's tenancy exactly as GET /v0/captain is (C1): never the run's
+// account, so a tenanted caller reading an untenanted run of a repository
+// mapped to another account learns nothing of that account's captain. The
+// resolution trichotomy maps as:
 //
 //   - CaptainStore not wired -> nil, no gap (the pre-E76.3 response,
 //     byte-for-byte).
-//   - unavailable (the read failed, or the run's account id is not a UUID)
-//     -> nil plus a captain_record gap: an unreadable record is never
-//     reported as a vacancy.
+//   - unavailable (the partition could not be resolved or is not visible to
+//     the caller, the read failed, or the run's or caller's account id is
+//     not a UUID) -> nil plus a captain_record gap: an unreadable record is
+//     never reported as a vacancy.
 //   - vacant -> {vacant: true}, no approval read, no note.
 //   - captain -> the run's approval_submitted rows are read; a read failure
 //     omits the block with an approval_submitted gap. The note is composed
@@ -1699,17 +1705,19 @@ func (s *Server) gateViewCaptainFor(ctx context.Context, ru *run.Run, resp *gate
 		resp.HistoryGaps = append(resp.HistoryGaps, name)
 		return nil
 	}
-	var acct *uuid.UUID
 	if ru.AccountID != "" {
-		u, err := uuid.Parse(ru.AccountID)
-		if err != nil {
+		// A malformed run row fails closed rather than reading anything.
+		if _, err := uuid.Parse(ru.AccountID); err != nil {
 			s.cfg.Logger.Warn("gate-view: run account id is not a UUID; omitting captain block",
 				"run_id", ru.ID.String(), "error", err.Error())
 			return gap(gateViewGapCaptainRecord)
 		}
-		acct = &u
 	}
-	subject, verified, basis := s.currentCaptain(ctx, acct, ru.Repo)
+	tenancy, ok := callerCaptainTenancy(ctx)
+	if !ok {
+		return gap(gateViewGapCaptainRecord)
+	}
+	subject, verified, basis := s.currentCaptain(ctx, tenancy, ru.Repo)
 	switch basis {
 	case captainBasisVacant:
 		return &gateViewCaptain{Vacant: true, NonCaptainApprovers: []string{}}

@@ -2926,7 +2926,9 @@ type captainPrincipal struct {
 
 // delegatedCaptainPrincipal resolves the captain enrichment for a delegated
 // approval whose (pre-existing) on_behalf_of is onBehalfOf. The captain is
-// read in the RUN's account partition. A vacant seat, an unwired store, a
+// read in the REPOSITORY's partition (#6207, Captain ruling D89: where a run
+// is in hand, its repo picks the partition); the run's account is only the
+// reader's tenancy for visibility. A vacant seat, an unwired store, a
 // failed read, an unreadable run row or a non-UUID account all return the
 // zero value — no key invented, the row byte-identical to before E76.3.
 // Nothing here reaches quorum or eligibility (ADR-083 rule 1): it runs after
