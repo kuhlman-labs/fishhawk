@@ -8766,10 +8766,20 @@ components:
         Who can release the stops (ADR-151 D5): the human who engaged a stop,
         from the stop's own partition, or a captain-tier human (the sitting
         captain, or a human meeting the repository's strictest human gate
-        predicate) in a partition the stop binds. `owner_subjects` lists only
-        the owner subjects this same render shows as a stop's
-        `owner_subject`, so a render that withholds `owner_subject` carries no
-        subject here either.
+        predicate) in a partition the stop binds. `rule` is one of three
+        server-authored texts naming no subject (#6185): the human rule; the
+        WATCH rule, used when a prose-visible stop was engaged by the officer
+        of the watch (the human rule plus "for a stop the officer of the
+        watch engaged: the watch seat whose current grant generation engaged
+        it, from the stop's own partition, in place of the human who engaged
+        it"); and the OWNER-WITHHELD rule ("the owner who engaged the stop,
+        from the stop's own partition (a human, or the watch seat whose
+        current grant generation engaged it); or a captain-tier human ... in
+        a partition the stop binds"), used whenever the render withholds any
+        stop's owner, the same text for a human and a watch stop.
+        `owner_subjects` lists only the owner subjects this same render shows
+        as a stop's `owner_subject`, in stop order, so a render that
+        withholds `owner_subject` carries no subject here either.
       required: [rule, verb]
       properties:
         rule:
@@ -8862,6 +8872,9 @@ components:
         frozen:
           type: boolean
           description: True when any listed stop binds a run the caller can see.
+        release_by:
+          $ref: '#/components/schemas/AllStopReleaseBy'
+          description: Present while `frozen` (#6185), over every listed stop; the rule follows `AllStopReleaseBy`.
         stops:
           type: array
           items: { $ref: '#/components/schemas/AllStopVisibleStop' }
@@ -8883,7 +8896,7 @@ components:
       properties:
         repo:
           type: string
-          description: The repository to freeze (`owner/name`). Keys are exact text (no ADR-105 case folding).
+          description: The repository to freeze (`owner/name`, or a nested `group/sub/project`, #6185). Keys are exact text (no ADR-105 case folding). A two-segment input keeps the `owner/name` rule (`group/..` is admitted, as before); three or more segments follow the watch-seat repository grammar (no empty, `.` or `..` segment).
         reason:
           type: string
           minLength: 1
@@ -8892,7 +8905,7 @@ components:
         expires_at:
           type: string
           format: date-time
-          description: Optional; must be in the future. Advisory only, the stop binds until released.
+          description: Optional for a human; must be in the future. Advisory only, the stop binds until released. Required for an officer-of-the-watch seat (#6185) and at most the server's bound `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` / `--watch-all-stop-max-expiry` (default 24h) ahead; beyond it the engage is refused, never clamped.
 
     AllStopReleaseRequest:
       type: object
@@ -24114,7 +24127,14 @@ paths:
         reason, its owner and the release acknowledgment). They are omitted
         for a run-bound `mcp:run:` caller and for an anonymous caller, even
         when the request names the category, BEFORE pagination. A human
-        caller still sees them.
+        caller still sees them, except that every UNTENANTED all-stop row
+        (any actor, human engage and release rows included) is omitted for a
+        tenanted caller (#6185, a behaviour change; interim under ADR-106,
+        and #4599 must carry this tenant-partition rule into the registry
+        flag). A tenant still reads each stop that binds it from its runs'
+        `all_stop` block and `GET /v0/all-stop`. Watch rows add `seat_id`,
+        `seat_generation` and `notice_runs`; a watch release row adds
+        `stop_expires_at`.
 
         **Captain-request rows are contained (ADR-159 D6, E119.4 / #5936).**
         For EVERY caller, category-named reads included, an entry of
@@ -35147,7 +35167,7 @@ paths:
           in: query
           required: true
           schema: { type: string }
-          description: The repository, `owner/name`.
+          description: The repository, `owner/name` or `group/sub/project` (#6185).
       responses:
         '200':
           description: The stops and notices visible to the caller.
@@ -35155,13 +35175,13 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AllStopStatus' }
         '400':
-          description: '`validation_failed` — `repo` is missing or not `owner/name`.'
+          description: '`validation_failed` — `repo` is missing or not `owner/name` or `group/sub/project`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden` (a run-bound `mcp:run:` subject), `insufficient_scope` (no `read:runs`), or the repository-visibility mirror''s refusal for a repository the caller cannot read.'
+          description: '`run_token_forbidden` (a run-bound `mcp:run:` subject), `insufficient_scope` (no `read:runs`), or the repository-visibility mirror''s refusal for a repository the caller cannot read. An officer-of-the-watch seat (#6185; the route is pending until #6186, so a watch token is refused `watch_verb_unavailable` or `watch_grant_not_held` first): `all_stop_agent_forbidden` (no resolved seat), `watch_grant_not_held`, `watch_repository_mismatch` (not the seat''s repository).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35196,6 +35216,22 @@ paths:
 
         **Race.** Admission reads are lock-free. An admission already past its
         stop read when the engage commits can still complete.
+
+        **Officer of the watch (ADR-151 D2(b)/D5, #6185).** The route is
+        PENDING on the watch allow-list until #6186. The arm it will enable:
+        a watch seat holding `all_stop` acts on its own repository only. An
+        engage needs `expires_at` within `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY`
+        (default 24h); a release needs a stop this seat's grant generation
+        engaged. The act runs on the seat's transaction (`401
+        watch_seat_retired` when the seat retired before commit, `401
+        watch_seat_invalid` for an invalid owner) and computes its notice
+        audience (`notice_runs`, every non-terminal run the stop binds, never
+        capped) under the record lock. A non-positive server bound is `500
+        watch_all_stop_bound_invalid`. Every refusal a watch request
+        receives makes exactly one `watch_action_refused` append attempt; the
+        row persists whenever the audit store accepts it (a nil audit store
+        and the RLS-enforced-role case, residual H2 #6191, log only). A
+        refused act records no stop event.
       tags: [runs]
       requestBody:
         required: true
@@ -35209,18 +35245,18 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AllStopVerbResponse' }
         '400':
-          description: '`validation_failed` — a body that is not exactly `{repo, reason, expires_at?}` (unknown keys are refused), a `repo` that is not `owner/name`, a reason empty after trimming or over 1000 bytes, or an `expires_at` not in the future (`details.field`).'
+          description: '`validation_failed` — a body that is not exactly `{repo, reason, expires_at?}` (unknown keys are refused), a `repo` that is not `owner/name` or `group/sub/project`, a reason empty after trimming or over 1000 bytes, or an `expires_at` not in the future (`details.field`). For an officer-of-the-watch seat (#6185): `watch_all_stop_expiry_required` (no `expires_at`) or `watch_all_stop_expiry_too_far` (beyond the server''s bound; refused, never clamped). Each message and `details.setting` name `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` and `--watch-all-stop-max-expiry`; `details` also carries `max_expiry` and `latest_expires_at`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden` (a run-bound subject), `insufficient_scope` (no `write:runs`), `all_stop_agent_forbidden` (an operator-agent, first-officer seat or host-dispatcher subject), or `account_unresolved` (a cookie session with no resolved account). Nothing was written.'
+          description: '`run_token_forbidden` (a run-bound subject), `insufficient_scope` (no `write:runs`), `all_stop_agent_forbidden` (an operator-agent, first-officer seat or host-dispatcher subject, or a watch subject with no resolved seat), or `account_unresolved` (a cookie session with no resolved account). An officer-of-the-watch seat (#6185; pending until #6186): `watch_grant_not_held`, `watch_repository_mismatch`. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. Nothing was written.'
+          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35267,6 +35303,22 @@ paths:
         them. Parked local stages are re-posted by the host dispatcher on its
         next tick; a slot waiter or `drive_run` does not retry, so anything
         else is a manual re-dispatch.
+
+        **Officer of the watch (ADR-151 D2(b)/D5, #6185).** The route is
+        PENDING on the watch allow-list until #6186. The arm it will enable:
+        a watch seat holding `all_stop` acts on its own repository only. An
+        engage needs `expires_at` within `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY`
+        (default 24h); a release needs a stop this seat's grant generation
+        engaged. The act runs on the seat's transaction (`401
+        watch_seat_retired` when the seat retired before commit, `401
+        watch_seat_invalid` for an invalid owner) and computes its notice
+        audience (`notice_runs`, every non-terminal run the stop binds, never
+        capped) under the record lock. A non-positive server bound is `500
+        watch_all_stop_bound_invalid`. Every refusal a watch request
+        receives makes exactly one `watch_action_refused` append attempt; the
+        row persists whenever the audit store accepts it (a nil audit store
+        and the RLS-enforced-role case, residual H2 #6191, log only). A
+        refused act records no stop event.
       tags: [runs]
       requestBody:
         required: true
@@ -35280,13 +35332,13 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AllStopVerbResponse' }
         '400':
-          description: '`validation_failed` — a body that is not exactly `{repo, stop_id, acknowledgment}`, a `repo` that is not `owner/name`, a malformed `stop_id`, or an acknowledgment empty after trimming or over 1000 bytes (`details.field`).'
+          description: '`validation_failed` — a body that is not exactly `{repo, stop_id, acknowledgment}`, a `repo` that is not `owner/name` or `group/sub/project`, a malformed `stop_id`, or an acknowledgment empty after trimming or over 1000 bytes (`details.field`).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: '`run_token_forbidden`, `insufficient_scope`, `all_stop_agent_forbidden` or `account_unresolved` (as on engage), or `all_stop_release_forbidden` — the caller neither engaged the stop nor holds captain tier in its own partition (`details.predicate_basis`, `details.release_by`, `details.next_step`). Nothing was written.'
+          description: '`run_token_forbidden`, `insufficient_scope`, `all_stop_agent_forbidden` or `account_unresolved` (as on engage), or `all_stop_release_forbidden` — the caller neither engaged the stop nor holds captain tier in its own partition (`details.predicate_basis`, `details.release_by`, `details.next_step`). An officer-of-the-watch seat (#6185; pending until #6186): `watch_grant_not_held`, `watch_repository_mismatch`, or `watch_all_stop_not_owned` — the stop was not engaged by this seat''s current grant generation (a human-owned stop included; the watch never uses the captain tier). No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35296,12 +35348,12 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`all_stop_already_released` — the stop was already released.'
+          description: '`all_stop_already_released` — the stop was already released (including a release lost to a concurrent winner under the record lock).'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record, the captain basis or the strictest-gate predicate could not be read, or no all stop store is wired. Nothing was written.'
+          description: '`repository_all_stop_unavailable` — the stop record, the captain basis or the strictest-gate predicate could not be read, or no all stop store is wired. `watch_notice_audience_unverifiable` (an officer-of-the-watch release, #6185) — the decision-point notice audience could not read every account in scope. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
