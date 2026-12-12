@@ -180,20 +180,29 @@ line says `shown as its adr-index-lines-v3 rendering, not verbatim`.
 
 ## Byte budget (`Assemble`)
 
-**Two budgets (#4399).** The index and the records are budgeted SEPARATELY,
-each at the resolver's effective cap, `repodoc.Resolver.CapBytes()`
-(`DefaultMaxBytes` = 32768 unless overridden), so the index's size can never
-starve the record bodies. Before #4399 one budget counted both, and the
-shipped index alone (~31 KiB) left no room for any record: the architect
-persona reviewed from index titles only.
+**Two budgets (#4399, #6280).** The index and the records are budgeted
+SEPARATELY, so the index's size can never starve the record bodies. Before
+#4399 one budget counted both, and the shipped index alone (~31 KiB) left no
+room for any record: the architect persona reviewed from index titles only.
+The **record budget** is the resolver's effective cap,
+`repodoc.Resolver.CapBytes()` (`DefaultMaxBytes` = 32768 unless overridden).
+The **index budget** is `IndexMaxBytes(resolver cap)` = 1.5x that cap: 49,152
+bytes (48 KiB) at the default, scaled by a resolver override (#6280, the
+Captain's decision of 2026-12-11). The 49,152-byte index budget is the
+emergency bridge ADR-120 keeps, within its 64 KB allowance
+(`docs/adr/120-decision-record-scaling.md`, lines 57 and 149), adopted by the
+Captain on 2026-12-11 (#6280); tiering under ADR-120 D1 to D3 remains the
+strategy.
 
-- **Index** — its compact rendering, shaped under its own per-document cap, the
-  resolver's cap (shrink-to-fit, below). Its own `document_injected` (and, when cut, its
-  per-document `document_truncated`) split its numbers: `document_injected`
-  carries `rendered_bytes` and `truncated` but no `cap_bytes`; only the
-  per-document `document_truncated` carries `cap_bytes`. That `cap_bytes` is
-  the cap it was actually cut under, so it is below the resolver's cap
-  whenever the index was reshaped.
+- **Index** — its compact rendering, shaped under its own per-document budget,
+  `IndexMaxBytes(resolver cap)` (shrink-to-fit, below). Its own
+  `document_injected` (and, when cut, its per-document `document_truncated`)
+  split its numbers: `document_injected` carries `rendered_bytes` and
+  `truncated` but no `cap_bytes`, so an index that fits shows the same
+  `document_injected` row under either budget; only the per-document
+  `document_truncated` carries `cap_bytes`. That `cap_bytes` is the cap it was
+  actually cut under, so it is below the index budget whenever the index was
+  reshaped. A whole index's `Document.CapBytes` is the index budget itself.
 - **Records** — fitted, in rank order, whole and then as Decision-section
   excerpts (#4489), against a separate **record budget** = the resolver's cap.
   `Selection.CapBytes` is that record budget and `Selection.IncludedBytes` the
@@ -205,33 +214,34 @@ persona reviewed from index titles only.
 **Two `cap_bytes` on one injection set (#3930).**
 
 1. When the index is cut, its per-document `document_truncated` `cap_bytes` is
-   the shrunk **cut cap**: below the resolver cap, and equal to the cap named
+   the shrunk **cut cap**: below the index budget, and equal to the cap named
    by the body's `at the <c>-byte cap` marker and the `TRUNCATED at <c> bytes`
    Source line.
 2. When a record is dropped, the selection-level `document_truncated`
    `cap_bytes` is the **record budget** (`Selection.CapBytes`).
-3. For an over-cap index that also drops a record, the two therefore differ by
-   design and must not be compared as one budget.
-4. Stamping the resolver cap onto the index Document was rejected: it would
+3. For an over-budget index that also drops a record, the two therefore differ
+   by design and must not be compared as one budget.
+4. Stamping the index budget onto a reshaped index Document was rejected: it would
    desync the marker and the Source line (both derive from the cut) from the
    audit row, and break `repodoc.Document.CapBytes`'s contract (the effective
    cap the document was resolved under).
 
 Pinned by `TestAssemble_IndexOverCap` (exact cut cap, marker, Source line) and
-`TestAssemble_IndexOverCap_AttributionCapBytes` (both persisted rows).
+`TestAssemble_IndexOverCap_AttributionCapBytes` (both persisted rows), both at
+the scaled budget `IndexMaxBytes(1024)` = 1,536.
 
 Bytes are `repodoc.Document.RenderedBytes`, the shown body between the
 delimiters, recorded as `rendered_bytes` on each `document_injected`. **The
 persona remit and all fixed system framing (headings, preambles, trust notes,
 the data clause, Source lines, the dropped-records notice) are OUTSIDE both
 budgets**: the remit is its own repodoc document under its own cap. The
-decision-record injection is therefore at most twice the cap (index <= cap,
-records <= cap), in the persona prompt only.
+decision-record injection is therefore at most 2.5x the resolver cap (index <=
+1.5x the cap, records <= the cap), in the persona prompt only.
 
 1. **The index is always included.** Its compact rendering is shaped under
-   its own cap; when its rendered size (including repodoc's truncation marker,
-   which is appended AFTER the cut) exceeds the cap, it is reshaped under a cap
-   reduced by the overflow.
+   its own budget, `IndexMaxBytes(resolver cap)`; when its rendered size
+   (including repodoc's truncation marker, which is appended AFTER the cut)
+   exceeds that budget, it is reshaped under a cap reduced by the overflow.
    The loop is bounded (`maxIndexShrinkSteps`), the cap is clamped at zero and
    never negative, and an index that does not fit even at a zero-byte cut (a
    budget smaller than the marker) fails the assembly (`ErrUnresolvable`).
@@ -464,11 +474,13 @@ Any failure fails the WHOLE assembly: no partial `Selection` is returned.
 | successor of an unselected record | not selected | `TestSelect_FollowsSupersessionToSuccessors` |
 | matches exceed the record budget | strict prefix included, rest dropped and named | `TestAssemble_FitsTheCap`, `TestAssemble_StrictPrefix` |
 | record larger than the remaining record budget / the whole budget | dropped whole, never truncated | `TestAssemble_OversizedRecordDroppedNeverTruncated` |
-| index rendering over the cap | index shown truncated within its own cap (the cut, marker and per-document `document_truncated` count rendering bytes and carry `rendering` / `rendering_bytes`); records still shown under the record budget | `TestAssemble_IndexOverCap`, `TestAssemble_IndexOverCap_AttributionCapBytes` |
-| raw index over the cap, rendering under it | the rendering shown whole; hash and `original_bytes` the raw file's | `TestAssemble_IndexShownAsCompactRendering` |
-| index rendering fills >= 95% of the cap | every record that fits the record budget still shown | `TestAssemble_IndexNearCapDoesNotStarveRecords` |
-| shipped index rendering past the production cap, or below the measured record-count floor | verify fails naming the overflow | `TestAssemble_ShippedIndex_RenderingFitsCap`, `TestShippedIndex_WithinInjectionCap`; the check's RED is pinned by `TestAssemble_IndexRenderingOverflow_IsCaught` |
-| shipped rendering's headroom under the production cap below `minHeadroomLines` = 10 of its largest line (#4699 AC4) | verify fails naming the numbers and the tiering remedy | `TestAssemble_ShippedIndex_HeadroomFloor`; its RED (floor one line above the available headroom) is pinned by `TestAssemble_HeadroomFloor_IsCaught` |
+| index rendering over the index budget (1.5x the resolver cap) | index shown truncated within its own budget (the cut, marker and per-document `document_truncated` count rendering bytes and carry `rendering` / `rendering_bytes`); records still shown under the record budget | `TestAssemble_IndexOverCap`, `TestAssemble_IndexOverCap_AttributionCapBytes` |
+| index budget not 1.5x the resolver cap (49,152 at the default, scaled by an override, saturating instead of overflowing), or the record budget no longer the resolver cap | verify fails | `TestIndexMaxBytes_IsOneAndAHalfTimesResolverCap`, `TestAssemble_IndexBudget_DefaultShowsIndexOverResolverCapWhole`, `TestAssemble_IndexBudget_OverrideScales`, `TestAssemble_FitsTheCap` |
+| index that fits the old 32 KiB cap | the same document apart from `CapBytes`, and an identical `document_injected` row | `TestAssemble_IndexBudget_FittingIndexChangesOnlyCap` |
+| raw index over the budget, rendering under it | the rendering shown whole; hash and `original_bytes` the raw file's | `TestAssemble_IndexShownAsCompactRendering` |
+| index rendering fills >= 95% of the resolver cap | every record that fits the record budget still shown | `TestAssemble_IndexNearCapDoesNotStarveRecords` |
+| shipped index rendering past its production budget (`IndexMaxBytes(repodoc.DefaultMaxBytes)` = 49,152), or below the measured record-count floor | verify fails naming the overflow | `TestAssemble_ShippedIndex_RenderingFitsCap`, `TestShippedIndex_WithinInjectionCap`; the check's RED is pinned by `TestAssemble_IndexRenderingOverflow_IsCaught` |
+| shipped rendering's headroom under its production index budget below `minHeadroomLines` = 10 of its largest line (#4699 AC4) | verify fails naming the numbers and the tiering remedy | `TestAssemble_ShippedIndex_HeadroomFloor`; its RED (floor one line above the available headroom) is pinned by `TestAssemble_HeadroomFloor_IsCaught` |
 | title over / exactly at the cap (ASCII and 2-byte runes), a cut next to `\n` / NEL | cut to 99 code points plus a raw `…`, exact-100 unchanged, valid UTF-8, one line break per record, strict decode to `RenderedTitle` | `TestRenderIndex_CapsLongTitles`, `TestRenderedTitle` |
 | shipped index: a rendered title other than `RenderedTitle(stored)`, or the cap saving under `minTitleCapSavings` = 2,500 bytes (#4699 AC2, summed per title from `RenderIndex`'s own output) | verify fails | `TestShippedIndex_TitleCapShrinksRendering` |
 | `MaxRenderedTitleChars` and `scripts/check-adr`'s `TITLE_MAX_CHARS` / `TITLE_RULE_FROM` drift apart | verify fails | `TestTitleCapMatchesCheckADR` |
@@ -511,14 +523,18 @@ Any failure fails the WHOLE assembly: no partial `Selection` is returned.
   uncapped), leaving 13,060 bytes under the 32 KiB cap, 38 more lines at the
   largest current line (338 bytes). With ADR-127 to ADR-139 applied (136 records,
   numbered to 139), 22,372 bytes render, leaving 10,396 bytes, 30 lines at the
-  same 338-byte largest line.
+  same 338-byte largest line. Measured 2026-12-11 (#6280) at 166 records, the
+  rendering is 29,084 bytes: 20,068 bytes of headroom under the 49,152-byte
+  index budget, 57 lines at the 351-byte largest line (the old 32 KiB cap left
+  3,684 bytes, 10 lines, the floor the next record would have crossed, which is
+  why the budget moved).
   `TestAssemble_ShippedIndex_HeadroomFloor` fails the ADR landing that leaves
-  fewer than 10 such lines (#4699 AC4): the early warning to tier the index
-  (collapse superseded or older records), which #4699 deferred until about 150
-  ADRs and ADR-120 D3 designs, or to raise the cap — an operator decision, not a
-  flake.
+  fewer than 10 such lines under the index budget (#4699 AC4): the early
+  warning to tier the index (collapse superseded or older records), which #4699
+  deferred until about 150 ADRs and ADR-120 D3 designs, or to raise the budget
+  — an operator decision, not a flake.
   `TestAssemble_ShippedIndex_RenderingFitsCap` still fails the change whose
-  record makes the rendering overflow the cap (and keeps its 2026-10-16
+  record makes the rendering overflow the index budget (and keeps its 2026-10-16
   record-count floor: 25 more records at 428 bytes beyond the 95 measured then),
   as does `TestShippedIndex_WithinInjectionCap`. Concurrent ADR merges can still
   overflow on main between their verifies, as with any shared-file budget. The

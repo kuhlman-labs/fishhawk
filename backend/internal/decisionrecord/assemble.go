@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -15,6 +16,19 @@ import (
 // SelectionName is the "selection" value on the selection-level
 // document_truncated entry this package's Attribution produces.
 const SelectionName = "decision_record"
+
+// IndexMaxBytes is the index's own budget (#6280): 1.5x the repo-document
+// resolver's effective cap, so 49,152 bytes (48 KiB) at repodoc.DefaultMaxBytes
+// (32 KiB). A resolver override scales it. The records keep the resolver's cap
+// itself as their separate budget (#4399), so the index's size can never starve
+// the record bodies. It saturates at math.MaxInt instead of overflowing, because
+// the resolver accepts any positive cap.
+func IndexMaxBytes(resolverCap int) int {
+	if resolverCap > math.MaxInt-resolverCap/2 {
+		return math.MaxInt
+	}
+	return resolverCap + resolverCap/2
+}
 
 // maxIndexShrinkSteps bounds the index shrink-to-fit loop. Each step removes
 // at least the previous overflow, so ordinary content converges in one or two
@@ -55,11 +69,11 @@ type Included struct {
 // matches left out by the record budget.
 type Selection struct {
 	// Index is the index document, always included. It is shaped under its
-	// OWN per-document cap, separate from the record budget: the resolver's
-	// effective cap when it fits whole, otherwise the smaller cap it was cut
-	// under (shown with the loud truncation marker). Index.CapBytes records
-	// the cap it was actually cut under, so it equals the resolver's cap only
-	// when the index fit whole.
+	// OWN per-document cap, separate from the record budget: the index budget
+	// (IndexMaxBytes of the resolver's effective cap, #6280) when it fits whole,
+	// otherwise the smaller cap it was cut under (shown with the loud truncation
+	// marker). Index.CapBytes records the cap it was actually cut under, so it
+	// equals IndexMaxBytes(the resolver's cap) only when the index fit whole.
 	Index repodoc.Document
 	// TotalRecords is how many records the index lists.
 	TotalRecords int
@@ -95,7 +109,8 @@ type Selection struct {
 	Dropped []Match
 	// CapBytes is the RECORD budget: the resolver's effective cap, applied to
 	// the included records alone. The index is not counted against it; it is
-	// shaped under its own cap, recorded on Index.CapBytes.
+	// shaped under its own, larger budget (IndexMaxBytes), recorded on
+	// Index.CapBytes.
 	CapBytes int
 	// IncludedBytes is the sum of the rendered bytes of every record document
 	// shown, whole or excerpt (the index excluded); always <= CapBytes.
@@ -103,17 +118,17 @@ type Selection struct {
 }
 
 // Assemble fetches the index at req.Commit, parses it strictly, selects and
-// ranks the matching records, and fits them under TWO separate budgets, each
-// r's effective cap, so the index's size can never starve the record bodies:
+// ranks the matching records, and fits them under TWO separate budgets, so the
+// index's size can never starve the record bodies:
 //
 //   - the index is ALWAYS included, shown as its compact rendering
 //     (RenderIndex, derived under IndexRendering, so its hash stays the
-//     fetched file's), under its own per-document cap; when the rendering's
-//     size exceeds the cap it is reshaped under a smaller cap until it fits
-//     (bounded, and never under a negative cap), shown with repodoc's loud
-//     truncation marker;
-//   - the matched records share a separate record budget, which the index
-//     does not draw on. Each match, in rank order, is fetched at the SAME
+//     fetched file's), under its own per-document budget, IndexMaxBytes of r's
+//     effective cap (1.5x, #6280); when the rendering's size exceeds that
+//     budget it is reshaped under a smaller cap until it fits (bounded, and
+//     never under a negative cap), shown with repodoc's loud truncation marker;
+//   - the matched records share a separate record budget, r's effective cap
+//     itself, which the index does not draw on. Each match, in rank order, is fetched at the SAME
 //     commit and shaped under a cap at least its raw size (so its untruncated
 //     rendered size is what is measured), and is included WHOLE only when
 //     that size fits what remains of the record budget;
@@ -174,12 +189,12 @@ func Assemble(ctx context.Context, r *repodoc.Resolver, req Request) (*Selection
 	if err != nil {
 		return nil, fmt.Errorf("%w: index %s at commit %s: %w", ErrUnresolvable, req.IndexPath, idxF.Commit, err)
 	}
-	idxDoc, err := fitIndex(idxF, rendered, r.CapBytes())
+	idxDoc, err := fitIndex(idxF, rendered, IndexMaxBytes(r.CapBytes()))
 	if err != nil {
 		return nil, err
 	}
-	// The records' own budget: the index above was shaped under its own cap
-	// and does not draw on this one.
+	// The records' own budget: the index above was shaped under its own,
+	// larger budget and does not draw on this one.
 	recordBudget := r.CapBytes()
 	sel := &Selection{
 		Index:                idxDoc,

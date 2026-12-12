@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -304,26 +305,28 @@ func indexRenderingOf(t *testing.T, raw string) []byte {
 
 // overCapIndex builds an index over recs whose first record carries a second
 // applies_to glob, matching no change path, long enough that the index's
-// RENDERING exceeds capBytes, so Assemble must reshape it. The padding is not
-// in the title, because a rendered title is capped at MaxRenderedTitleChars
+// RENDERING exceeds the index budget at the resolver cap capBytes
+// (IndexMaxBytes(capBytes), #6280), so Assemble must reshape it. The padding is
+// not in the title, because a rendered title is capped at MaxRenderedTitleChars
 // (#4699).
 func overCapIndex(t *testing.T, capBytes int, recs ...map[string]any) string {
 	t.Helper()
 	recs[0]["applies_to"] = append(slices.Clone(recs[0]["applies_to"].([]string)), "docs/over-cap-padding/"+strings.Repeat("x", 3300)+"/**")
 	raw := string(indexJSON(t, recs...))
-	if n := len(indexRenderingOf(t, raw)); n <= capBytes {
-		t.Fatalf("fixture index rendering is %d bytes, want > %d", n, capBytes)
+	if n := len(indexRenderingOf(t, raw)); n <= IndexMaxBytes(capBytes) {
+		t.Fatalf("fixture index rendering is %d bytes, want > the %d-byte index budget", n, IndexMaxBytes(capBytes))
 	}
 	return raw
 }
 
-// replayIndexCut computes, independently of fitIndex, the cap an over-cap index
-// is cut under: one shrink step from the budget by the first render's overflow.
+// replayIndexCut computes, independently of fitIndex, the cap an over-budget
+// index is cut under: one shrink step from the budget by the first render's
+// overflow. budget is the index budget (IndexMaxBytes of the resolver cap).
 // It derives the index's rendering through the same Path and Commit Assemble
 // does, because the truncation marker embeds both and its length depends on
 // them. The fixture must converge in that one step, or the replay is not the
 // production answer.
-func replayIndexCut(t *testing.T, raw string, capBytes int) int {
+func replayIndexCut(t *testing.T, raw string, budget int) int {
 	t.Helper()
 	fetched := &repodoc.Fetched{Path: indexPath, Commit: admissionSHA, Content: []byte(raw)}
 	rendering := indexRenderingOf(t, raw)
@@ -334,32 +337,33 @@ func replayIndexCut(t *testing.T, raw string, capBytes int) int {
 		}
 		return doc
 	}
-	first := derive(capBytes)
-	wantCut := capBytes - (first.RenderedBytes - capBytes)
-	if wantCut >= capBytes || derive(wantCut).RenderedBytes > capBytes {
-		t.Fatalf("fixture does not converge in one shrink step: first render %d bytes under cap %d, replayed cut %d renders %d bytes",
-			first.RenderedBytes, capBytes, wantCut, derive(wantCut).RenderedBytes)
+	first := derive(budget)
+	wantCut := budget - (first.RenderedBytes - budget)
+	if wantCut >= budget || derive(wantCut).RenderedBytes > budget {
+		t.Fatalf("fixture does not converge in one shrink step: first render %d bytes under budget %d, replayed cut %d renders %d bytes",
+			first.RenderedBytes, budget, wantCut, derive(wantCut).RenderedBytes)
 	}
 	return wantCut
 }
 
-// TestAssemble_IndexOverCap: the index's rendering alone exceeds the cap. It is
-// still included, cut with its loud marker, and its rendered size (marker included)
-// fits its own cap. The records have their own budget, so both small matches
-// are still shown in full (#4399 — before it, every match was dropped).
+// TestAssemble_IndexOverCap: the index's rendering alone exceeds the index
+// budget (IndexMaxBytes of the resolver cap, #6280). It is still included, cut
+// with its loud marker, and its rendered size (marker included) fits its own
+// cap. The records have their own budget, so both small matches are still shown
+// in full (#4399 — before it, every match was dropped).
 //
 // #3930: the cut cap the index's Document records is pinned EXACTLY, replayed
 // independently of fitIndex, and the in-body marker and the rendered Source
-// line must name that same cap. It is below the resolver cap by design — the
-// resolver cap is never stamped onto the index, or the marker, the Source line
-// and the per-document document_truncated cap_bytes would stop agreeing.
+// line must name that same cap. It is below the index budget by design — the
+// budget is never stamped onto a reshaped index, or the marker, the Source
+// line and the per-document document_truncated cap_bytes would stop agreeing.
 func TestAssemble_IndexOverCap(t *testing.T) {
 	const capBytes = 1024
 	raw := overCapIndex(t, capBytes,
 		rec("ADR-001", "docs/adr/001.md", "accepted", "backend/internal/audit/**"),
 		rec("ADR-002", "docs/adr/002.md", "accepted", "backend/internal/audit/**"),
 	)
-	wantCut := replayIndexCut(t, raw, capBytes)
+	wantCut := replayIndexCut(t, raw, IndexMaxBytes(capBytes))
 	ff := newFetcher()
 	ff.seed(admissionSHA, map[string]string{indexPath: raw, "docs/adr/001.md": body("R1", 200), "docs/adr/002.md": body("R2", 200)})
 	sel, err := Assemble(context.Background(), resolver(ff, capBytes), request(admissionSHA))
@@ -369,14 +373,14 @@ func TestAssemble_IndexOverCap(t *testing.T) {
 	if !sel.Index.Truncated || !strings.Contains(sel.Index.Content, "[TRUNCATED") {
 		t.Fatalf("index not shown truncated: truncated=%v", sel.Index.Truncated)
 	}
-	if sel.Index.RenderedBytes > capBytes {
-		t.Fatalf("index rendered %d bytes, want <= cap %d", sel.Index.RenderedBytes, capBytes)
+	if sel.Index.RenderedBytes > IndexMaxBytes(capBytes) {
+		t.Fatalf("index rendered %d bytes, want <= the %d-byte index budget", sel.Index.RenderedBytes, IndexMaxBytes(capBytes))
 	}
 	if got := includedIDs(sel); !reflect.DeepEqual(got, []string{"ADR-002", "ADR-001"}) || len(sel.Dropped) != 0 {
 		t.Fatalf("included %v dropped %v, want both records shown under the separate record budget", got, ids(sel.Dropped))
 	}
 	if sel.Index.CapBytes != wantCut {
-		t.Errorf("index CapBytes = %d, want the cut cap %d (the resolver cap %d shrunk by the first render's overflow; #3930)", sel.Index.CapBytes, wantCut, capBytes)
+		t.Errorf("index CapBytes = %d, want the cut cap %d (the index budget %d shrunk by the first render's overflow; #3930)", sel.Index.CapBytes, wantCut, IndexMaxBytes(capBytes))
 	}
 	if want := fmt.Sprintf("at the %d-byte cap", wantCut); !strings.Contains(sel.Index.Content, want) {
 		t.Errorf("index truncation marker does not name the cut cap %q:\n%s", want, sel.Index.Content)
@@ -404,7 +408,7 @@ func (a *recordingAppender) AppendChained(_ context.Context, p audit.ChainAppend
 	return &audit.Entry{ID: uuid.New(), Category: p.Category, Payload: p.Payload}, nil
 }
 
-// TestAssemble_IndexOverCap_AttributionCapBytes (#3930): an over-cap index that
+// TestAssemble_IndexOverCap_AttributionCapBytes (#3930): an over-budget index that
 // also drops a record writes TWO document_truncated rows on one injection set,
 // and their cap_bytes measure different things by design — the per-document
 // row carries the index's CUT cap, the selection row the RECORD budget. The
@@ -416,7 +420,7 @@ func TestAssemble_IndexOverCap_AttributionCapBytes(t *testing.T) {
 		rec("ADR-002", "docs/adr/002.md", "accepted", "backend/internal/audit/**"),
 		rec("ADR-003", "docs/adr/003.md", "accepted", "backend/internal/audit/**"),
 	)
-	wantCut := replayIndexCut(t, raw, capBytes)
+	wantCut := replayIndexCut(t, raw, IndexMaxBytes(capBytes))
 	ff := newFetcher()
 	ff.seed(admissionSHA, map[string]string{
 		indexPath:         raw,
@@ -429,7 +433,7 @@ func TestAssemble_IndexOverCap_AttributionCapBytes(t *testing.T) {
 		t.Fatalf("Assemble: %v", err)
 	}
 	if !sel.Index.Truncated {
-		t.Fatalf("fixture precondition: index not truncated, want an over-cap index cut under %d (< %d)", wantCut, capBytes)
+		t.Fatalf("fixture precondition: index not truncated, want an over-budget index cut under %d (< %d)", wantCut, IndexMaxBytes(capBytes))
 	}
 	if got := ids(sel.Dropped); !reflect.DeepEqual(got, []string{"ADR-001"}) {
 		t.Fatalf("fixture precondition: dropped %v, want exactly [ADR-001] so a selection row is written", got)
@@ -535,6 +539,239 @@ func TestAssemble_IndexNearCapDoesNotStarveRecords(t *testing.T) {
 	if sel.Index.RenderedBytes+sel.IncludedBytes <= sel.CapBytes {
 		t.Errorf("premise: index %d + records %d fit the %d-byte cap together, so a shared budget would also have held them", sel.Index.RenderedBytes, sel.IncludedBytes, sel.CapBytes)
 	}
+}
+
+// TestIndexMaxBytes_IsOneAndAHalfTimesResolverCap pins the index budget (#6280).
+// 49,152 (48 KiB) at the default cap is a LITERAL, not derived from
+// repodoc.DefaultMaxBytes, so a changed default or multiplier fails here; the
+// override rows pin that a resolver override scales the budget. The last rows
+// pin the saturation: the resolver accepts any positive cap, and cap + cap/2
+// must not wrap negative.
+func TestIndexMaxBytes_IsOneAndAHalfTimesResolverCap(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		resolverCap int
+		want        int
+	}{
+		{"default resolver cap", repodoc.DefaultMaxBytes, 49152},
+		{"override 1024", 1024, 1536},
+		{"override 2048", 2048, 3072},
+		{"largest cap whose 1.5x fits an int", math.MaxInt / 3 * 2, math.MaxInt / 3 * 3},
+		{"one above it saturates", math.MaxInt/3*2 + 2, math.MaxInt},
+		{"max int saturates", math.MaxInt, math.MaxInt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IndexMaxBytes(tc.resolverCap); got != tc.want {
+				t.Errorf("IndexMaxBytes(%d) = %d, want %d", tc.resolverCap, got, tc.want)
+			}
+		})
+	}
+	if got := IndexMaxBytes(math.MaxInt); got < 0 {
+		t.Errorf("IndexMaxBytes(math.MaxInt) = %d, want a non-negative budget (no overflow)", got)
+	}
+}
+
+// paddedIndex builds an index of one accepted record governing the audit
+// package, plus a second applies_to glob matching no change path, padded so the
+// index's RENDERING is target bytes (each 'x' adds one rendered byte; the
+// padding is not in the title because a rendered title is capped at
+// MaxRenderedTitleChars, #4699).
+func paddedIndex(t *testing.T, target int) string {
+	t.Helper()
+	r := rec("ADR-001", "docs/adr/001.md", "accepted", "backend/internal/audit/**")
+	pad := func(n int) string {
+		r["applies_to"] = []string{"backend/internal/audit/**", "docs/index-budget-padding/" + strings.Repeat("x", n) + "/**"}
+		return string(indexJSON(t, r))
+	}
+	raw := pad(target - len(indexRenderingOf(t, pad(0))))
+	if got := len(indexRenderingOf(t, raw)); got != target {
+		t.Fatalf("premise: padded index rendering is %d bytes, want exactly %d", got, target)
+	}
+	return raw
+}
+
+// TestAssemble_IndexBudget_DefaultShowsIndexOverResolverCapWhole (#6280): an
+// index whose rendering is over the resolver's 32 KiB cap but under the
+// index's own 48 KiB budget is shown WHOLE, while the record budget stays the
+// resolver cap. Before #6280 the same index was cut at 32 KiB.
+func TestAssemble_IndexBudget_DefaultShowsIndexOverResolverCapWhole(t *testing.T) {
+	raw := paddedIndex(t, 40000)
+	rendering := indexRenderingOf(t, raw)
+	if len(rendering) <= repodoc.DefaultMaxBytes || len(rendering) >= 49152 {
+		t.Fatalf("premise: index rendering is %d bytes, want over the resolver cap %d and under the 49152-byte index budget", len(rendering), repodoc.DefaultMaxBytes)
+	}
+	ff := newFetcher()
+	ff.seed(admissionSHA, map[string]string{indexPath: raw, "docs/adr/001.md": body("R1", 200)})
+	sel, err := Assemble(context.Background(), resolver(ff, 0), request(admissionSHA))
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	if sel.Index.Truncated || sel.Index.DroppedBytes != 0 {
+		t.Fatalf("index truncated = %v (dropped %d bytes), want the %d-byte rendering shown whole under the 49152-byte index budget", sel.Index.Truncated, sel.Index.DroppedBytes, len(rendering))
+	}
+	if sel.Index.Content != string(rendering) {
+		t.Errorf("index content (%d bytes) is not the whole %d-byte rendering", len(sel.Index.Content), len(rendering))
+	}
+	if sel.Index.CapBytes != 49152 {
+		t.Errorf("index CapBytes = %d, want the 49152-byte index budget", sel.Index.CapBytes)
+	}
+	if sel.CapBytes != repodoc.DefaultMaxBytes {
+		t.Errorf("selection CapBytes = %d, want the record budget %d, still the resolver cap", sel.CapBytes, repodoc.DefaultMaxBytes)
+	}
+	if got := includedIDs(sel); !reflect.DeepEqual(got, []string{"ADR-001"}) {
+		t.Errorf("included %v, want [ADR-001]", got)
+	}
+}
+
+// TestAssemble_IndexBudget_OverrideScales (#6280): a resolver override scales
+// the index budget with it (1.5x), and past that budget the index is still cut.
+func TestAssemble_IndexBudget_OverrideScales(t *testing.T) {
+	const capBytes = 2048
+	t.Run("between the cap and 1.5x of it: shown whole", func(t *testing.T) {
+		raw := paddedIndex(t, 2600)
+		if n := len(indexRenderingOf(t, raw)); n <= capBytes || n >= 3072 {
+			t.Fatalf("premise: rendering %d bytes, want over the %d-byte resolver cap and under the 3072-byte index budget", n, capBytes)
+		}
+		ff := newFetcher()
+		ff.seed(admissionSHA, map[string]string{indexPath: raw, "docs/adr/001.md": body("R1", 200)})
+		sel, err := Assemble(context.Background(), resolver(ff, capBytes), request(admissionSHA))
+		if err != nil {
+			t.Fatalf("Assemble: %v", err)
+		}
+		if sel.Index.Truncated {
+			t.Fatalf("index truncated (cap %d), want the 2600-byte rendering whole under the 3072-byte budget", sel.Index.CapBytes)
+		}
+		if sel.Index.CapBytes != 3072 || sel.CapBytes != capBytes {
+			t.Errorf("index CapBytes = %d, selection CapBytes = %d, want 3072 and the record budget %d", sel.Index.CapBytes, sel.CapBytes, capBytes)
+		}
+	})
+	t.Run("over 1.5x of the cap: cut to the budget", func(t *testing.T) {
+		raw := paddedIndex(t, 3400)
+		if n := len(indexRenderingOf(t, raw)); n <= 3072 {
+			t.Fatalf("premise: rendering %d bytes, want over the 3072-byte index budget", n)
+		}
+		ff := newFetcher()
+		ff.seed(admissionSHA, map[string]string{indexPath: raw, "docs/adr/001.md": body("R1", 200)})
+		sel, err := Assemble(context.Background(), resolver(ff, capBytes), request(admissionSHA))
+		if err != nil {
+			t.Fatalf("Assemble: %v", err)
+		}
+		if !sel.Index.Truncated || !strings.Contains(sel.Index.Content, "[TRUNCATED") {
+			t.Fatalf("index not shown truncated (truncated=%v), want a 3400-byte rendering cut under the 3072-byte budget", sel.Index.Truncated)
+		}
+		if sel.Index.RenderedBytes > 3072 || sel.Index.CapBytes >= 3072 {
+			t.Errorf("index rendered %d bytes under cut cap %d, want <= 3072 bytes under a cap below the budget", sel.Index.RenderedBytes, sel.Index.CapBytes)
+		}
+		if sel.CapBytes != capBytes {
+			t.Errorf("selection CapBytes = %d, want the record budget %d", sel.CapBytes, capBytes)
+		}
+	})
+}
+
+// TestAssemble_IndexBudget_FittingIndexChangesOnlyCap (#6280): an index that
+// fits the old 32 KiB cap is shown exactly as before the change. Its Document
+// differs from the pre-change one (the same fetch, derived under the old cap) in
+// CapBytes alone, and its document_injected audit row carries no cap_bytes, so
+// the persisted payload is identical.
+func TestAssemble_IndexBudget_FittingIndexChangesOnlyCap(t *testing.T) {
+	t.Run("synthetic index", func(t *testing.T) {
+		ff := newFetcher()
+		ff.seed(admissionSHA, map[string]string{indexPath: string(indexJSON(t, baseRecords()...)), "docs/adr/001-a.md": body("R1", 200)})
+		assertFittingIndexChangesOnlyCap(t, resolver(ff, 0), request(admissionSHA), false)
+	})
+	t.Run("shipped docs/adr", func(t *testing.T) {
+		req := request(admissionSHA)
+		req.ChangePaths = nil
+		assertFittingIndexChangesOnlyCap(t, &repodoc.Resolver{Fetcher: diskFetcher{root: filepath.Join("..", "..", "..")}}, req, true)
+	})
+}
+
+// assertFittingIndexChangesOnlyCap assembles req under r and compares the
+// index against the document the pre-#6280 budget produced: the same fetch
+// (so DeclarationSite and BaseSource match what Assemble used), derived under
+// repodoc.DefaultMaxBytes. shipped selects Skipf over Fatalf when the rendering
+// is past that old cap, where the comparison no longer applies.
+func assertFittingIndexChangesOnlyCap(t *testing.T, r *repodoc.Resolver, req Request, shipped bool) {
+	t.Helper()
+	ctx := context.Background()
+	fetched, err := r.Fetch(ctx, repodoc.Request{
+		Repo:    req.Repo,
+		Scope:   req.Scope,
+		BaseRef: req.Commit,
+		Declaration: repodoc.Declaration{
+			Path:            req.IndexPath,
+			DeclarationSite: req.DeclarationSite,
+			Base:            repodoc.BaseSourceRunAdmission,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	rendering := indexRenderingOf(t, string(fetched.Content))
+	if len(rendering) > repodoc.DefaultMaxBytes {
+		if shipped {
+			t.Skipf("the shipped %s rendering is %d bytes, past the pre-#6280 %d-byte cap, so a comparison against the old budget no longer applies (#6280)", indexPath, len(rendering), repodoc.DefaultMaxBytes)
+		}
+		t.Fatalf("premise: rendering is %d bytes, want it to fit the old %d-byte cap", len(rendering), repodoc.DefaultMaxBytes)
+	}
+	sel, err := Assemble(ctx, r, req)
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	old, err := fetched.Derive(IndexRendering, rendering, repodoc.DefaultMaxBytes)
+	if err != nil {
+		t.Fatalf("Derive under the old cap: %v", err)
+	}
+	if old.Truncated || sel.Index.Truncated {
+		t.Fatalf("premise: truncated old=%v new=%v, want both whole", old.Truncated, sel.Index.Truncated)
+	}
+	if sel.Index.CapBytes != 49152 || old.CapBytes != repodoc.DefaultMaxBytes {
+		t.Fatalf("cap bytes new=%d old=%d, want the 49152-byte index budget against the old %d", sel.Index.CapBytes, old.CapBytes, repodoc.DefaultMaxBytes)
+	}
+	// Every field but CapBytes: align the one field that must differ, then
+	// compare the whole document.
+	old.CapBytes = sel.Index.CapBytes
+	if !reflect.DeepEqual(sel.Index, old) {
+		t.Errorf("index document differs from the pre-#6280 one in more than CapBytes:\n new %+v\n old %+v", sel.Index, old)
+	}
+
+	// The audit rows: one single-document set per document, so document_index
+	// and document_count match, compared field by field without injection_set_id
+	// (a fresh UUID per AttributeSet call).
+	oldDoc := old
+	oldDoc.CapBytes = repodoc.DefaultMaxBytes
+	newPayload, oldPayload := injectedPayload(t, sel.Index), injectedPayload(t, oldDoc)
+	for _, p := range []map[string]any{newPayload, oldPayload} {
+		if _, ok := p["cap_bytes"]; ok {
+			t.Errorf("document_injected payload carries cap_bytes: %v", p)
+		}
+	}
+	if !reflect.DeepEqual(newPayload, oldPayload) {
+		t.Errorf("document_injected payloads differ:\n new %v\n old %v", newPayload, oldPayload)
+	}
+}
+
+// injectedPayload persists doc as a single-document injection set through
+// repodoc.AttributeSet and returns its one document_injected payload without
+// the per-call injection_set_id.
+func injectedPayload(t *testing.T, doc repodoc.Document) map[string]any {
+	t.Helper()
+	app := &recordingAppender{}
+	if err := repodoc.AttributeSet(context.Background(), app, uuid.New(), uuid.New(), repodoc.InjectionSet{Documents: []repodoc.Document{doc}}); err != nil {
+		t.Fatalf("AttributeSet: %v", err)
+	}
+	if len(app.appended) != 1 || app.appended[0].Category != "document_injected" {
+		t.Fatalf("appended %d entries, want exactly one document_injected", len(app.appended))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(app.appended[0].Payload, &payload); err != nil {
+		t.Fatalf("decode document_injected payload: %v", err)
+	}
+	if _, ok := payload["injection_set_id"]; !ok {
+		t.Fatalf("document_injected payload has no injection_set_id: %v", payload)
+	}
+	delete(payload, "injection_set_id")
+	return payload
 }
 
 // minTypicalRecordBodies is #4399's "at least N bodies for a typical scope"
@@ -677,19 +914,22 @@ func TestAssemble_IndexShownAsCompactRendering(t *testing.T) {
 
 // indexFitError is the done-means check of #4478: nil when the index's
 // rendering reached the prompt whole, otherwise an error naming the rendered
-// bytes, the cut cap, the resolver cap and the overflow.
+// bytes, the cut cap, the index budget (IndexMaxBytes of the resolver cap,
+// #6280) and the overflow.
 func indexFitError(sel *Selection) error {
 	if !sel.Index.Truncated {
 		return nil
 	}
-	return fmt.Errorf("the %s rendering of %s is %d bytes, %d over the %d-byte resolver cap, so it was injected CUT under a %d-byte cap and the persona loses the newest records; shrinking the rendering or raising the cap is an operator decision",
-		IndexRendering, sel.Index.Path, sel.Index.RenderingBytes, sel.Index.RenderingBytes-sel.CapBytes, sel.CapBytes, sel.Index.CapBytes)
+	budget := IndexMaxBytes(sel.CapBytes)
+	return fmt.Errorf("the %s rendering of %s is %d bytes, %d over the %d-byte index budget, so it was injected CUT under a %d-byte cap and the persona loses the newest records; shrinking the rendering or raising the cap is an operator decision",
+		IndexRendering, sel.Index.Path, sel.Index.RenderingBytes, sel.Index.RenderingBytes-budget, budget, sel.Index.CapBytes)
 }
 
 // The shipped rendering's measured headroom (#4478, 2026-10-16): at
 // measuredShippedRecords records the largest rendered line was
 // measuredLargestIndexLine bytes, and the rendering left room for at least
-// minHeadroomRecords more such lines under repodoc.DefaultMaxBytes (approval
+// minHeadroomRecords more such lines under the index budget (then
+// repodoc.DefaultMaxBytes; IndexMaxBytes of it since #6280; approval
 // condition 4). The floor is anchored to the record count AT MEASUREMENT, so
 // it holds the rendering format to that capacity without failing the ADRs that
 // spend the headroom; the fit check itself is indexFitError.
@@ -701,8 +941,9 @@ const (
 
 // TestAssemble_ShippedIndex_RenderingFitsCap (#4478) assembles the SHIPPED
 // docs/adr at the production cap and requires the index's rendering to reach
-// the prompt whole, plus the measured headroom floor. It fails the change
-// whose record makes the rendering overflow the cap.
+// the prompt whole under the index budget (IndexMaxBytes, #6280), plus the
+// measured headroom floor. It fails the change whose record makes the
+// rendering overflow that budget.
 func TestAssemble_ShippedIndex_RenderingFitsCap(t *testing.T) {
 	r := &repodoc.Resolver{Fetcher: diskFetcher{root: filepath.Join("..", "..", "..")}}
 	req := request(admissionSHA)
@@ -718,7 +959,7 @@ func TestAssemble_ShippedIndex_RenderingFitsCap(t *testing.T) {
 	for _, line := range strings.SplitAfter(sel.Index.Content, "\n") {
 		largest = max(largest, len(line))
 	}
-	headroom := repodoc.DefaultMaxBytes - sel.Index.RenderingBytes
+	headroom := IndexMaxBytes(repodoc.DefaultMaxBytes) - sel.Index.RenderingBytes
 	t.Logf("shipped %s: %d raw bytes, %d records, rendering %d bytes, headroom %d bytes = %d more records at the largest line (%d bytes; measured %d) = %d at the measured largest",
 		indexPath, sel.Index.OriginalBytes, sel.TotalRecords, sel.Index.RenderingBytes, headroom, headroom/max(largest, 1), largest, measuredLargestIndexLine, headroom/measuredLargestIndexLine)
 	if capacity, floor := sel.TotalRecords+headroom/measuredLargestIndexLine, measuredShippedRecords+minHeadroomRecords; capacity < floor {
@@ -728,7 +969,8 @@ func TestAssemble_ShippedIndex_RenderingFitsCap(t *testing.T) {
 }
 
 // minHeadroomLines is the headroom floor of #4699 AC4: the shipped index
-// rendering must leave room under repodoc.DefaultMaxBytes for at least this many
+// rendering must leave room under its index budget, IndexMaxBytes of
+// repodoc.DefaultMaxBytes (#6280), for at least this many
 // more lines the size of its largest rendered line. Unlike the record-count
 // floor above it is measured on the CURRENT rendering, so it fails the ADR
 // landing that spends the headroom: the early warning to tier the index.
@@ -772,18 +1014,20 @@ func largestLine(rendering string) int {
 }
 
 // TestAssemble_ShippedIndex_HeadroomFloor is #4699 AC4: the shipped index
-// rendering leaves at least minHeadroomLines of its largest line under
-// repodoc.DefaultMaxBytes. A failure is the signal to tier the index.
+// rendering leaves at least minHeadroomLines of its largest line under the
+// index budget, IndexMaxBytes(repodoc.DefaultMaxBytes) (#6280). A failure is
+// the signal to tier the index.
 func TestAssemble_ShippedIndex_HeadroomFloor(t *testing.T) {
 	sel := shippedSelection(t)
+	budget := IndexMaxBytes(repodoc.DefaultMaxBytes)
 	largest := largestLine(sel.Index.Content)
-	headroom := repodoc.DefaultMaxBytes - len(sel.Index.Content)
-	t.Logf("shipped %s %s rendering: %d bytes, cap %d, headroom %d bytes, largest line %d bytes, %d lines available, floor %d lines",
-		indexPath, IndexRendering, len(sel.Index.Content), repodoc.DefaultMaxBytes, headroom, largest, headroom/max(largest, 1), minHeadroomLines)
+	headroom := budget - len(sel.Index.Content)
+	t.Logf("shipped %s %s rendering: %d bytes, index budget %d, headroom %d bytes, largest line %d bytes, %d lines available, floor %d lines",
+		indexPath, IndexRendering, len(sel.Index.Content), budget, headroom, largest, headroom/max(largest, 1), minHeadroomLines)
 	if sel.Index.Truncated {
 		t.Fatalf("premise: the shipped index rendering was injected truncated: %v", indexFitError(sel))
 	}
-	if err := headroomFloorError(sel.Index.Content, repodoc.DefaultMaxBytes, minHeadroomLines); err != nil {
+	if err := headroomFloorError(sel.Index.Content, budget, minHeadroomLines); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -817,22 +1061,23 @@ func TestAssemble_HeadroomFloor_IsCaught(t *testing.T) {
 	sel := shippedSelection(t)
 	rendering := sel.Index.Content
 	largest := largestLine(rendering)
-	headroom := repodoc.DefaultMaxBytes - len(rendering)
+	budget := IndexMaxBytes(repodoc.DefaultMaxBytes)
+	headroom := budget - len(rendering)
 	if largest == 0 || headroom <= 0 {
-		t.Fatalf("premise: shipped rendering %d bytes, largest line %d, headroom %d; want a non-empty rendering under the cap", len(rendering), largest, headroom)
+		t.Fatalf("premise: shipped rendering %d bytes, largest line %d, headroom %d; want a non-empty rendering under the index budget", len(rendering), largest, headroom)
 	}
 	available := headroom / largest
 	t.Logf("shipped rendering %d bytes, headroom %d bytes, largest line %d bytes: %d lines available", len(rendering), headroom, largest, available)
-	if err := headroomFloorError(rendering, repodoc.DefaultMaxBytes, available); err != nil {
+	if err := headroomFloorError(rendering, budget, available); err != nil {
 		t.Errorf("floor = %d lines available: headroomFloorError = %v, want nil (the largest floor that fits)", available, err)
 	}
-	err := headroomFloorError(rendering, repodoc.DefaultMaxBytes, available+1)
+	err := headroomFloorError(rendering, budget, available+1)
 	if err == nil {
 		t.Fatalf("floor = %d lines, one above the %d available: headroomFloorError = nil, want an error", available+1, available)
 	}
 	for _, want := range []string{
 		"#4699", "tier the index",
-		fmt.Sprintf("%d bytes under a %d-byte cap", len(rendering), repodoc.DefaultMaxBytes),
+		fmt.Sprintf("%d bytes under a %d-byte cap", len(rendering), budget),
 		fmt.Sprintf("%d bytes of headroom = %d lines at its largest line (%d bytes)", headroom, available, largest),
 		fmt.Sprintf("below the %d-line floor", available+1),
 	} {
@@ -845,8 +1090,8 @@ func TestAssemble_HeadroomFloor_IsCaught(t *testing.T) {
 // TestAssemble_IndexRenderingOverflow_IsCaught is the permanent proof that
 // TestAssemble_ShippedIndex_RenderingFitsCap's check can go RED: synthetic
 // records with realistic titles are appended to the SHIPPED index until its
-// rendering exceeds repodoc.DefaultMaxBytes, and indexFitError must refuse the
-// assembly.
+// rendering exceeds the index budget, IndexMaxBytes(repodoc.DefaultMaxBytes)
+// (#6280), and indexFitError must refuse the assembly.
 func TestAssemble_IndexRenderingOverflow_IsCaught(t *testing.T) {
 	_, raw := shippedIndex(t)
 	var doc map[string]any
@@ -855,6 +1100,7 @@ func TestAssemble_IndexRenderingOverflow_IsCaught(t *testing.T) {
 	}
 	recs, _ := doc["records"].([]any)
 	title := strings.TrimSpace(strings.Repeat("Synthetic overflow record proving the shipped-index fit check reddens ", 4))[:230]
+	budget := IndexMaxBytes(repodoc.DefaultMaxBytes)
 	var grown string
 	for n := 9001; ; n++ {
 		r := rec(fmt.Sprintf("ADR-%d", n), fmt.Sprintf("docs/adr/%d-synthetic-overflow-record.md", n), "accepted")
@@ -866,11 +1112,11 @@ func TestAssemble_IndexRenderingOverflow_IsCaught(t *testing.T) {
 			t.Fatalf("marshal grown index: %v", err)
 		}
 		grown = string(b)
-		if len(indexRenderingOf(t, grown)) > repodoc.DefaultMaxBytes {
+		if len(indexRenderingOf(t, grown)) > budget {
 			break
 		}
 		if n > 9500 {
-			t.Fatalf("the rendering never exceeded the cap")
+			t.Fatalf("the rendering never exceeded the %d-byte index budget", budget)
 		}
 	}
 	ff := newFetcher()
@@ -883,9 +1129,9 @@ func TestAssemble_IndexRenderingOverflow_IsCaught(t *testing.T) {
 	}
 	err = indexFitError(sel)
 	if err == nil {
-		t.Fatalf("indexFitError = nil for a %d-byte rendering over the %d-byte cap", sel.Index.RenderingBytes, repodoc.DefaultMaxBytes)
+		t.Fatalf("indexFitError = nil for a %d-byte rendering over the %d-byte index budget", sel.Index.RenderingBytes, budget)
 	}
-	if want := fmt.Sprintf("%d over the %d-byte resolver cap", sel.Index.RenderingBytes-repodoc.DefaultMaxBytes, repodoc.DefaultMaxBytes); !strings.Contains(err.Error(), want) {
+	if want := fmt.Sprintf("%d over the %d-byte index budget", sel.Index.RenderingBytes-budget, budget); !strings.Contains(err.Error(), want) {
 		t.Errorf("indexFitError = %v, want it to name the overflow %q", err, want)
 	}
 }

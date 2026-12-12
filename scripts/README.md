@@ -5343,9 +5343,9 @@ violation it refuses with exit 1 and writes NOTHING; otherwise it writes
 through a temp file + rename (a failed write exits 2 and removes the temp).
 The optional `amends` / `amended_by` fields are written only when non-empty,
 between `superseded_by` and `applies_to` (omit-empty): always-present keys
-would add ~4 KB and push the index past its 32,768-byte injection cap, which
-`backend/internal/decisionrecord`'s `TestShippedIndex_WithinInjectionCap`
-asserts.
+would add ~4 KB to the index, spent against its 48 KiB (49,152-byte) index
+budget (1.5x the 32 KiB resolver cap), which `backend/internal/decisionrecord`'s
+`TestShippedIndex_WithinInjectionCap` asserts.
 
 ### Testing
 
