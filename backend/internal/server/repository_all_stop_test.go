@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"gopkg.in/yaml.v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
@@ -28,9 +30,11 @@ import (
 // a test seeds a stop by appending a chain entry, never by poking a derived
 // field.
 type fakeAllStopStore struct {
-	mu      sync.Mutex
-	entries []allstop.ChainEntry
-	seq     int64
+	// recordMu is the fake's record lock: Apply holds it for its whole body.
+	recordMu sync.Mutex
+	mu       sync.Mutex
+	entries  []allstop.ChainEntry
+	seq      int64
 
 	// readErr fails Read, ReadAdmission and ReadVisible.
 	readErr error
@@ -108,14 +112,32 @@ func (f *fakeAllStopStore) Related(context.Context, *uuid.UUID, string) (bool, e
 	return f.related, f.relatedErr
 }
 
-func (f *fakeAllStopStore) Apply(_ context.Context, p allstop.ApplyParams, decide func(allstop.State) (allstop.Event, error)) (*allstop.Applied, error) {
+// Apply mirrors the postgres Store's order under the record lock (recordMu,
+// which serializes every Apply as the advisory lock does): fold, then
+// p.InLock (called with a nil tx: the fake has no transaction), then decide
+// on the state folded BEFORE InLock, then append. An InLock error is returned
+// wrapped, as the Store does, with nothing appended. InLock runs without
+// f.mu held, so it may read the fake (Read, ReadAdmission) without
+// deadlocking.
+func (f *fakeAllStopStore) Apply(ctx context.Context, p allstop.ApplyParams, decide func(allstop.State) (allstop.Event, error)) (*allstop.Applied, error) {
+	f.recordMu.Lock()
+	defer f.recordMu.Unlock()
+	inPartition := func(e allstop.ChainEntry) bool { return allstop.SamePartition(e.AccountID, p.Partition) }
+	f.mu.Lock()
+	applyErr := f.applyErr
+	st := allstop.Derive(p.Repo, f.filtered(inPartition))
+	f.mu.Unlock()
+	if applyErr != nil {
+		return nil, applyErr
+	}
+	if p.InLock != nil {
+		if err := p.InLock(ctx, nil); err != nil {
+			return nil, fmt.Errorf("allstop: in-lock step: %w", err)
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.applyErr != nil {
-		return nil, f.applyErr
-	}
-	inPartition := func(e allstop.ChainEntry) bool { return allstop.SamePartition(e.AccountID, p.Partition) }
-	ev, err := decide(allstop.Derive(p.Repo, f.filtered(inPartition)))
+	ev, err := decide(st)
 	if err != nil {
 		return nil, err
 	}
@@ -762,5 +784,195 @@ func TestOpenAPI_RepositoryAllStopDocumented(t *testing.T) {
 				t.Errorf("docs/api/v0.openapi.yaml POST %s does not name %q", path, code)
 			}
 		}
+	}
+}
+
+// --- release_by rules (#6185) -----------------------------------------------
+
+const allStopTestWatchOwner = "watch/o/r"
+
+// seededWatchStop engages a watch-owned stop on o/r in partition through the
+// fake store and the real allstop.Engage watch arm.
+func seededWatchStop(t *testing.T, store AllStopStore, partition *uuid.UUID) allstop.Stop {
+	t.Helper()
+	now := time.Now().UTC()
+	exp := now.Add(time.Hour)
+	applied, err := store.Apply(context.Background(), allstop.ApplyParams{
+		Partition: partition, Repo: "o/r", Actor: allStopTestWatchOwner, ActorKind: audit.ActorAgent, Timestamp: now,
+	}, func(st allstop.State) (allstop.Event, error) {
+		return allstop.Engage(st, allstop.EngageInput{
+			Repo: "o/r", Actor: allStopTestWatchOwner, ActorKind: string(audit.ActorAgent), Agent: true, Partition: partition,
+			Reason: allStopTestReason, ExpiresAt: &exp, Now: now,
+			Watch: &allstop.WatchOwner{SeatID: "seat-1", Generation: 1}, WatchMaxExpiry: allstop.DefaultWatchMaxExpiry,
+		})
+	})
+	if err != nil {
+		t.Fatalf("watch engage: %v", err)
+	}
+	for _, s := range applied.State.Engaged {
+		if s.StopID == applied.Event.StopID {
+			if !s.WatchOwned() {
+				t.Fatalf("seeded watch stop folds as not watch-owned: %+v", s)
+			}
+			return s
+		}
+	}
+	t.Fatalf("engaged watch stop %s not in the folded state", applied.Event.StopID)
+	return allstop.Stop{}
+}
+
+// TestRenderAllStopBlock_ReleaseByRules (#6185 step 7): the rule is
+// OwnerWithheld when the render is ids-only or ANY stop's prose is withheld,
+// else Watch when any visible stop is watch-owned, else the human rule
+// (byte-identical to before). owner_subjects lists only visible owners, in
+// stop order, in BOTH stop orders. Counterfactual (h): gate the withheld arm
+// on idsOnly alone -> the visible-human + withheld-watch rows read the Watch
+// rule and name the withheld watch owner; let a visible watch stop win over
+// a withheld one -> the visible-watch + withheld-human rows read the Watch
+// rule.
+func TestRenderAllStopBlock_ReleaseByRules(t *testing.T) {
+	store := newFakeAllStopStore()
+	humanA := engageAllStopForTest(t, store, uuidPtr(allStopAccountA), "o/r", allStopTestOwner, allStopTestReason)
+	watchA := seededWatchStop(t, store, uuidPtr(allStopAccountA))
+	watchNull := seededWatchStop(t, newFakeAllStopStore(), nil)
+	humanNull := seededStop(t, nil)
+	callerA := humanIn(allStopAccountA.String())
+	cases := []struct {
+		name     string
+		id       Identity
+		stops    []allstop.Stop
+		opts     []allStopRenderOption
+		rule     string
+		subjects []string
+	}{
+		{"visible human only", callerA, []allstop.Stop{humanA}, nil, allStopReleaseRule, []string{allStopTestOwner}},
+		{"visible watch only", callerA, []allstop.Stop{watchA}, nil, allStopReleaseRuleWatch, []string{allStopTestWatchOwner}},
+		{"visible human then watch", callerA, []allstop.Stop{humanA, watchA}, nil, allStopReleaseRuleWatch, []string{allStopTestOwner, allStopTestWatchOwner}},
+		{"visible watch then human", callerA, []allstop.Stop{watchA, humanA}, nil, allStopReleaseRuleWatch, []string{allStopTestWatchOwner, allStopTestOwner}},
+		{"visible human then withheld watch", callerA, []allstop.Stop{humanA, watchNull}, nil, allStopReleaseRuleOwnerWithheld, []string{allStopTestOwner}},
+		{"withheld watch then visible human", callerA, []allstop.Stop{watchNull, humanA}, nil, allStopReleaseRuleOwnerWithheld, []string{allStopTestOwner}},
+		{"visible watch then withheld human", callerA, []allstop.Stop{watchA, humanNull}, nil, allStopReleaseRuleOwnerWithheld, []string{allStopTestWatchOwner}},
+		{"withheld human then visible watch", callerA, []allstop.Stop{humanNull, watchA}, nil, allStopReleaseRuleOwnerWithheld, []string{allStopTestWatchOwner}},
+		{"ids-only watch", callerA, []allstop.Stop{watchA}, []allStopRenderOption{renderIDsOnly}, allStopReleaseRuleOwnerWithheld, nil},
+		{"ids-only human", callerA, []allstop.Stop{humanA}, []allStopRenderOption{renderIDsOnly}, allStopReleaseRuleOwnerWithheld, nil},
+		{"withheld human only", callerA, []allstop.Stop{humanNull}, nil, allStopReleaseRuleOwnerWithheld, nil},
+		{"run-bound caller", Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok"}, []allstop.Stop{watchNull}, nil, allStopReleaseRuleOwnerWithheld, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := renderAllStopBlock(tc.id, "o/r", tc.stops, time.Now(), tc.opts...)
+			if b.ReleaseBy.Rule != tc.rule {
+				t.Fatalf("rule = %q\nwant %q", b.ReleaseBy.Rule, tc.rule)
+			}
+			if b.ReleaseBy.Verb != allStopReleaseVerb {
+				t.Fatalf("verb = %q, want %q", b.ReleaseBy.Verb, allStopReleaseVerb)
+			}
+			if !reflect.DeepEqual(b.ReleaseBy.OwnerSubjects, tc.subjects) {
+				t.Fatalf("owner_subjects = %v, want %v", b.ReleaseBy.OwnerSubjects, tc.subjects)
+			}
+			if got := allStopReleaseByFor(tc.id, tc.stops, len(tc.opts) > 0); !reflect.DeepEqual(got, b.ReleaseBy) {
+				t.Fatalf("allStopReleaseByFor = %+v, render = %+v; want the same", got, b.ReleaseBy)
+			}
+		})
+	}
+	// A prose-visible human-only render is byte-identical to the pre-#6185
+	// release_by (the literal shape the MCP mirror decodes).
+	got := renderJSON(t, renderAllStopBlock(callerA, "o/r", []allstop.Stop{humanA}, time.Now()).ReleaseBy)
+	want := `{"rule":"the human who engaged the stop, from the stop's own partition; or a captain-tier human (the sitting captain, or a human meeting the repository's strictest human gate predicate) in a partition the stop binds","verb":"fishhawk_all_stop action=release (POST /v0/all-stop/release) with the stop_id and an acknowledgment of its reason","owner_subjects":["` + allStopTestOwner + `"]}`
+	if got != want {
+		t.Fatalf("visible human release_by changed:\n got %s\nwant %s", got, want)
+	}
+}
+
+// TestRenderAllStopBlock_WithheldRuleDisclosesNoOwnerKind: a caller who may
+// not read a stop's prose gets a byte-identical release_by and stop shape
+// for a withheld HUMAN stop and a withheld WATCH stop, so neither the rule
+// nor the block reveals the owner kind. Counterfactual: pick the Watch rule
+// before the withheld check -> the two renders differ.
+func TestRenderAllStopBlock_WithheldRuleDisclosesNoOwnerKind(t *testing.T) {
+	human := seededStop(t, nil)
+	watch := seededWatchStop(t, newFakeAllStopStore(), nil)
+	for _, id := range []Identity{humanIn(allStopAccountB.String()), {}, {Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok"}} {
+		hb := renderAllStopBlock(id, "o/r", []allstop.Stop{human}, time.Now())
+		wb := renderAllStopBlock(id, "o/r", []allstop.Stop{watch}, time.Now())
+		if h, w := renderJSON(t, hb.ReleaseBy), renderJSON(t, wb.ReleaseBy); h != w {
+			t.Fatalf("caller %q: withheld release_by differs by owner kind:\nhuman %s\nwatch %s", id.Subject, h, w)
+		}
+		raw := renderJSON(t, wb)
+		if strings.Contains(raw, allStopTestWatchOwner) || strings.Contains(raw, `"owner_kind"`) || strings.Contains(raw, allStopTestReason) {
+			t.Fatalf("caller %q: withheld watch render discloses its owner: %s", id.Subject, raw)
+		}
+		if hb.ReleaseBy.Rule != allStopReleaseRuleOwnerWithheld {
+			t.Fatalf("caller %q: rule = %q, want the owner-withheld rule", id.Subject, hb.ReleaseBy.Rule)
+		}
+	}
+}
+
+// TestAllStopReleaseRules_NameNoSubject: the three server-authored rules are
+// distinct and name no subject or owner kind token a render withholds.
+func TestAllStopReleaseRules_NameNoSubject(t *testing.T) {
+	rules := []string{allStopReleaseRule, allStopReleaseRuleWatch, allStopReleaseRuleOwnerWithheld}
+	seen := map[string]bool{}
+	for _, r := range rules {
+		if seen[r] {
+			t.Fatalf("release rules are not distinct: %q", r)
+		}
+		seen[r] = true
+		for _, bad := range []string{"watch/", "github:", "mcp:run:", "owner_kind"} {
+			if strings.Contains(r, bad) {
+				t.Fatalf("rule %q names %q", r, bad)
+			}
+		}
+	}
+	if !strings.HasPrefix(allStopReleaseRuleWatch, allStopReleaseRule+"; ") {
+		t.Fatalf("the watch rule must extend the human rule: %q", allStopReleaseRuleWatch)
+	}
+}
+
+// TestFakeAllStopStore_ApplyHonoursInLock (#6185 step 7): the fake runs
+// InLock under its record lock after the fold and before decide; an InLock
+// error is returned wrapped (errors.Is finds it) with decide never called and
+// nothing appended. Counterfactual: drop the InLock call -> the error case
+// appends a stop and the order case records no in_lock step.
+func TestFakeAllStopStore_ApplyHonoursInLock(t *testing.T) {
+	store := newFakeAllStopStore()
+	sentinel := errors.New("audience unverifiable")
+	decided := false
+	_, err := store.Apply(context.Background(), allstop.ApplyParams{
+		Repo: "o/r", Actor: allStopTestOwner, ActorKind: audit.ActorUser,
+		InLock: func(context.Context, pgx.Tx) error { return sentinel },
+	}, func(st allstop.State) (allstop.Event, error) {
+		decided = true
+		return allstop.Engage(st, allstop.EngageInput{Repo: "o/r", Actor: allStopTestOwner, Reason: allStopTestReason, Now: time.Now()})
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("Apply err = %v, want the InLock error wrapped", err)
+	}
+	if decided {
+		t.Fatal("decide ran after an InLock error")
+	}
+	if st, _ := store.Read(context.Background(), nil, "o/r"); len(st.Engaged) != 0 || len(store.entries) != 0 {
+		t.Fatalf("an InLock error appended: engaged=%v entries=%d", st.Engaged, len(store.entries))
+	}
+	var order []string
+	applied, err := store.Apply(context.Background(), allstop.ApplyParams{
+		Repo: "o/r", Actor: allStopTestOwner, ActorKind: audit.ActorUser,
+		InLock: func(ctx context.Context, tx pgx.Tx) error {
+			order = append(order, "in_lock")
+			// InLock may read the store (it runs without the fake's data lock).
+			if _, rerr := store.ReadAdmission(ctx, allstop.AdmissionScope{Repo: "o/r"}); rerr != nil {
+				return rerr
+			}
+			return nil
+		},
+	}, func(st allstop.State) (allstop.Event, error) {
+		order = append(order, "decide")
+		return allstop.Engage(st, allstop.EngageInput{Repo: "o/r", Actor: allStopTestOwner, Reason: allStopTestReason, Now: time.Now()})
+	})
+	if err != nil || applied == nil {
+		t.Fatalf("Apply = %v, %v; want the engage applied", applied, err)
+	}
+	if !reflect.DeepEqual(order, []string{"in_lock", "decide"}) {
+		t.Fatalf("order = %v, want [in_lock decide]", order)
 	}
 }

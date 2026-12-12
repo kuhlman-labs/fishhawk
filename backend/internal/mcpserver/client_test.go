@@ -6086,3 +6086,47 @@ func TestRunMergeCandidateQueue_HeadOfLineWireFieldsDecode(t *testing.T) {
 	check("entries[]", e.VerifyStageID, e.VerifyQueueGroup, e.VerifyQueueStatus, e.VerifyQueuePosition, e.VerifyNextStep, e.MergeRefusal)
 	check("head_of_line", h.VerifyStageID, h.VerifyQueueGroup, h.VerifyQueueStatus, h.VerifyQueuePosition, h.VerifyNextStep, h.MergeRefusal)
 }
+
+// TestClient_AllStopStatusDecodesReleaseBy (#6185, approval condition 13 of
+// the plan's round 1): GetAllStop decodes the GET /v0/all-stop 200 body's
+// release_by with the backend's literal wire names (rule, verb,
+// owner_subjects), owner_subjects in the order sent, and leaves it nil when
+// the body carries none (an unfrozen read, or an older backend). A renamed
+// json tag decodes to zero and fails here (the #371-class wire-mirror trap).
+func TestClient_AllStopStatusDecodesReleaseBy(t *testing.T) {
+	const frozen = `{"repo":"group/sub/project","frozen":true,"stops":[` +
+		`{"stop_id":"6f0c2b1a-6c3e-4a51-9d0e-0b5f1f2c7a11","engaged_at":"2026-12-01T10:00:00Z","expired":false,"binds_account":true,"binds_untenanted":true}],` +
+		`"release_by":{"rule":"RULE-watch","verb":"VERB-1","owner_subjects":["watch/group/sub/project","github:alice"]},"notices":[]}`
+	var gotQuery string
+	c := releaseTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v0/all-stop" {
+			t.Errorf("request = %s %s, want GET /v0/all-stop", r.Method, r.URL.Path)
+		}
+		gotQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(frozen))
+	})
+	res, err := c.GetAllStop(context.Background(), "group/sub/project")
+	if err != nil {
+		t.Fatalf("GetAllStop: %v", err)
+	}
+	if gotQuery != "repo=group%2Fsub%2Fproject" {
+		t.Errorf("query = %q, want the escaped nested coordinate", gotQuery)
+	}
+	if res.ReleaseBy == nil || res.ReleaseBy.Rule != "RULE-watch" || res.ReleaseBy.Verb != "VERB-1" ||
+		!reflect.DeepEqual(res.ReleaseBy.OwnerSubjects, []string{"watch/group/sub/project", "github:alice"}) {
+		t.Fatalf("release_by = %+v, want rule, verb and owner_subjects in the order sent", res.ReleaseBy)
+	}
+
+	c = releaseTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"repo":"acme/widgets","frozen":false,"stops":[],"notices":[]}`))
+	})
+	res, err = c.GetAllStop(context.Background(), "acme/widgets")
+	if err != nil {
+		t.Fatalf("GetAllStop (unfrozen): %v", err)
+	}
+	if res.ReleaseBy != nil {
+		t.Fatalf("release_by = %+v on an unfrozen read, want nil", res.ReleaseBy)
+	}
+}

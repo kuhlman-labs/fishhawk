@@ -30,6 +30,13 @@ import (
 //
 // The engage reason and the release acknowledgment are operator free text.
 // They ride only data fields; no next_step or message embeds them.
+//
+// The officer of the watch (#6185, ADR-151 D2(b)/D5) reaches this tool under
+// a watch seat holding all_stop once #6186 flips its allow-list entries live;
+// until then the tool and its three routes are PENDING (watchseat.Tools,
+// watchseat.Routes) and a watch token is refused watch_verb_unavailable. The
+// server decides every watch rule; this tool relays release_by and names the
+// watch refusals' remedies.
 
 // The tool's actions and its text bound (allstop.MaxTextBytes, re-checked
 // server-side).
@@ -43,9 +50,9 @@ const (
 // AllStopInput is the fishhawk_all_stop input schema.
 type AllStopInput struct {
 	Action         string `json:"action" jsonschema:"required: status (read the stops binding the repository and your release notices), engage (freeze the repository) or release (lift one stop)"`
-	Repo           string `json:"repo" jsonschema:"required: the repository as owner/name, compared as exact text (no case folding)"`
+	Repo           string `json:"repo" jsonschema:"required: the repository as owner/name, or a GitLab nested group/sub/project, compared as exact text (no case folding)"`
 	Reason         string `json:"reason,omitempty" jsonschema:"engage only, required: why the repository is frozen. Recorded on the audit row and shown to whoever releases it; at most 1000 bytes after trimming"`
-	ExpiresAt      string `json:"expires_at,omitempty" jsonschema:"engage only, optional: an RFC 3339 time in the future. Advisory: an expired stop is marked expired but still binds until released"`
+	ExpiresAt      string `json:"expires_at,omitempty" jsonschema:"engage only: an RFC 3339 time in the future. Optional for a human; REQUIRED for the officer of the watch, within the server's bound (FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY, default 24h; beyond it refused, never clamped). Advisory: an expired stop is marked expired but still binds until released"`
 	StopID         string `json:"stop_id,omitempty" jsonschema:"release only, required: the UUID of the stop to release (from action status or a 409 repository_all_stop)"`
 	Acknowledgment string `json:"acknowledgment,omitempty" jsonschema:"release only, required: your acknowledgment of the stop's reason. Recorded on the release row and sent to the engager as a notice; at most 1000 bytes after trimming"`
 }
@@ -64,7 +71,10 @@ type AllStopOutput struct {
 	// release.
 	RemainingStops []AllStopStop   `json:"remaining_stops,omitempty" jsonschema:"engage and release: the stops still binding your admission scope after the act"`
 	Notices        []allStopNotice `json:"notices,omitempty" jsonschema:"status: releases of stops you engaged, newest first (who released, on what basis, and their acknowledgment)"`
-	AuditSequence  int64           `json:"audit_sequence,omitempty" jsonschema:"engage and release: the sequence of the recorded repository_all_stop_engaged / repository_all_stop_released row"`
+	// ReleaseBy is the status read's release_by, relayed exactly as the
+	// backend sent it (rule, verb and owner_subjects in its order).
+	ReleaseBy     *AllStopReleaseBy `json:"release_by,omitempty" jsonschema:"status, when frozen: who may release the listed stops (the backend's rule, verb and the owners you may see, in stop order)"`
+	AuditSequence int64             `json:"audit_sequence,omitempty" jsonschema:"engage and release: the sequence of the recorded repository_all_stop_engaged / repository_all_stop_released row"`
 
 	// The release outcome. Absent on status and engage.
 	StopReason         string `json:"stop_reason,omitempty" jsonschema:"release: the released stop's reason, copied from its engage row; always present on a successful release, cross-partition included"`
@@ -120,6 +130,17 @@ ELIGIBILITY (each refusal is decided before anything is written):
   - engage: any human credential the route accepts may engage, on any
     repository name (ADR-151 D5; residual tracked by #5742). The stop is
     recorded in your account's partition
+  - officer of the watch: a watch seat token holding the all_stop grant.
+    PENDING: refused watch_verb_unavailable until #6186 enables it. Only the
+    seat's own repository (watch_repository_mismatch). Engage needs an
+    expires_at within the server's bound (FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY,
+    default 24h): missing is watch_all_stop_expiry_required, beyond it
+    watch_all_stop_expiry_too_far, never clamped. Release only a stop the
+    seat's current grant generation engaged (watch_all_stop_not_owned).
+    Each act notifies the operator of every run the stop binds, the reason
+    by reference; a tenanted recipient of an untenanted watch stop reads the
+    stop id, expiry and release rule from that notice and its run's all_stop
+    block, never the act's audit row
   - release: the human who engaged the stop, from the same partition, may
     release it. Anyone else needs captain tier in their OWN partition: the
     sitting captain, or a human meeting the repository's strictest human gate
@@ -129,18 +150,22 @@ ELIGIBILITY (each refusal is decided before anything is written):
     partition holds no run or campaign of the repository). The stop must bind
     your partition (else 404 all_stop_not_found). A successful release always
     shows the stop's reason and sends the engager a notice; status shows a
-    stop's reason only for a stop in your own partition
+    stop's reason only for a stop in your own partition. A watch-engaged
+    stop's owner is the watch seat of the engaging grant generation: that
+    seat, or a captain-tier human, releases it. status names the rule in
+    release_by
 
 Input:
   - action (required) — status, engage or release.
-  - repo (required) — owner/name.
+  - repo (required) — owner/name, or a GitLab nested group/sub/project.
   - reason (engage, required) — why; at most 1000 bytes.
-  - expires_at (engage, optional) — RFC 3339, in the future; advisory.
+  - expires_at (engage; optional for a human, required for the watch) —
+    RFC 3339, in the future; advisory.
   - stop_id (release, required) — the stop's UUID.
   - acknowledgment (release, required) — at most 1000 bytes.
 
 Response: {action, repo, frozen, stop, stops, remaining_stops, notices,
-audit_sequence, stop_reason, acknowledgment, release_basis,
+release_by, audit_sequence, stop_reason, acknowledgment, release_basis,
 identity_verified, cross_partition, notice_to, queue_resume_started,
 next_step}. After the LAST binding stop is released the host dispatcher posts
 parked stages on its next tick and the release resumes held merge-queue
@@ -148,7 +173,8 @@ admissions; drive_run and the slot waiters do NOT retry, so re-dispatch a
 stage a hand verb was refused with fishhawk_dispatch_stage.
 
 Tool errors (the backend refusal verbatim, plus a remedy hint):
-  - an unknown action, a repo that is not owner/name, a missing or over-long
+  - an unknown action, a repo that is not owner/name or group/sub/project
+    (no empty, '.' or '..' segment past the second), a missing or over-long
     reason or acknowledgment, an expires_at that is not a future RFC 3339
     time, a stop_id that is not a UUID, or a field on the wrong action
     (caught before the HTTP hop)
@@ -157,6 +183,13 @@ Tool errors (the backend refusal verbatim, plus a remedy hint):
   - all_stop_release_forbidden (403 — not the owner and no captain tier)
   - all_stop_not_found (404) / all_stop_already_released (409)
   - repository_all_stop_unavailable (503 — nothing recorded)
+  - the watch's own (each with one watch_action_refused row, nothing
+    recorded): watch_verb_unavailable / watch_grant_not_held /
+    watch_repository_mismatch / watch_all_stop_not_owned (403),
+    watch_all_stop_expiry_required / watch_all_stop_expiry_too_far (400),
+    watch_seat_invalid / watch_seat_retired (401),
+    watch_all_stop_bound_invalid (500 — a server configuration fault),
+    watch_notice_audience_unverifiable / watch_seat_unverifiable (503)
 `),
 	}, resolver.allStop)
 }
@@ -185,7 +218,7 @@ func validateAllStopInput(in AllStopInput, now time.Time) (allStopRequest, error
 		return allStopRequest{}, fmt.Errorf("action %q is not valid: use status, engage or release", in.Action)
 	}
 	if !allStopRepoValid(req.repo) {
-		return allStopRequest{}, fmt.Errorf("repo %q is not valid: name the repository as owner/name", in.Repo)
+		return allStopRequest{}, fmt.Errorf("repo %q is not valid: name the repository as owner/name or group/sub/project (no empty, '.' or '..' segment)", in.Repo)
 	}
 	engageFields := in.Reason != "" || in.ExpiresAt != ""
 	releaseFields := in.StopID != "" || in.Acknowledgment != ""
@@ -244,14 +277,53 @@ func allStopText(field, v, why string) (string, error) {
 	return t, nil
 }
 
-// allStopRepoValid mirrors the backend's allStopValidRepo: exactly one
-// owner/name coordinate, both parts non-empty and free of whitespace.
+// allStopRepoValid mirrors the backend's allStopValidRepo
+// (server/repository_all_stop_verbs.go), decided per input shape. A
+// TWO-segment input is decided by the owner/name rule: both parts non-empty
+// and free of whitespace, so `group/..` is admitted as the backend admits it
+// (owner "group", name ".."). Every other input is decided by
+// allStopNestedRepoValid, the watch-seat grammar, which admits
+// group/sub/project and refuses any empty, '.' or '..' segment (`a/b/..`,
+// `a//b`, `a/./b`). The grammar is mirrored locally, never imported
+// (approval condition 14 of #6185); TestAllStopRepoValid_MirrorsBackend pins
+// its parity with watchseat.ValidateRepository from the test side. This
+// owner/name rule refuses interior whitespace the backend's exact-text rule
+// admits, so it never admits what the backend refuses.
 func allStopRepoValid(repo string) bool {
 	owner, name, ok := strings.Cut(repo, "/")
-	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+	if ok && owner != "" && name != "" && !strings.Contains(name, "/") {
+		return !strings.ContainsAny(repo, " \t\r\n")
+	}
+	return allStopNestedRepoValid(repo)
+}
+
+// allStopNestedRepoMaxLen mirrors watchseat.MaxRepositoryLen.
+const allStopNestedRepoMaxLen = 255
+
+// allStopNestedRepoValid mirrors watchseat.ValidateRepository: two or more
+// '/'-separated segments of [A-Za-z0-9._-], none empty, '.' or '..', at most
+// allStopNestedRepoMaxLen bytes.
+func allStopNestedRepoValid(repo string) bool {
+	if repo == "" || len(repo) > allStopNestedRepoMaxLen {
 		return false
 	}
-	return !strings.ContainsAny(repo, " \t\r\n")
+	segs := strings.Split(repo, "/")
+	if len(segs) < 2 {
+		return false
+	}
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		for _, r := range seg {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // allStop is the tool handler.
@@ -270,6 +342,7 @@ func (r *runResolver) allStop(ctx context.Context, _ *mcp.CallToolRequest, in Al
 		out.Frozen = res.Frozen
 		out.Stops = res.Stops
 		out.Notices = res.Notices
+		out.ReleaseBy = res.ReleaseBy
 	case allStopActionEngage:
 		res, err := r.api.EngageAllStop(ctx, req.repo, req.reason, req.expiresAt)
 		if err != nil {
@@ -338,8 +411,14 @@ func allStopNextStep(out AllStopOutput) string {
 		for _, s := range out.Stops {
 			visible = append(visible, s.AllStopStop)
 		}
-		return fmt.Sprintf("%d stop(s) bind %s (%s): nothing new is admitted until each is released. Release one with fishhawk_all_stop action release, its stop_id and an acknowledgment of its reason: the human who engaged it, or a captain-tier human in a partition it binds.",
-			len(visible), out.Repo, allStopStopIDs(visible))
+		who := "the human who engaged it, or a captain-tier human in a partition it binds"
+		if out.ReleaseBy != nil && out.ReleaseBy.Rule != "" {
+			// The rule is server-authored and names no subject; owner_subjects
+			// stay in the data field.
+			who = "release_by.rule: " + out.ReleaseBy.Rule
+		}
+		return fmt.Sprintf("%d stop(s) bind %s (%s): nothing new is admitted until each is released. Release one with fishhawk_all_stop action release, its stop_id and an acknowledgment of its reason. Who may release (%s).",
+			len(visible), out.Repo, allStopStopIDs(visible), who)
 	case allStopActionEngage:
 		id := ""
 		if out.Stop != nil {
@@ -381,17 +460,27 @@ func allStopRefusalHint(code string) string {
 	case "insufficient_scope":
 		return "the token lacks the scope: status needs read:runs, engage and release need write:runs"
 	case "all_stop_agent_forbidden":
-		return "an agent token (operator-agent, first-officer seat or host dispatcher) cannot engage or release a stop (ADR-151 D5); use a human credential"
+		return "an agent token (operator-agent, first-officer seat or host dispatcher, or a watch token with no resolved seat) cannot engage or release a stop (ADR-151 D5); use a human credential, or the officer of the watch's seat token holding all_stop"
 	case "account_unresolved":
 		return "this session has no resolved workspace account; sign in again (or use a human API token) and retry"
 	case "all_stop_release_forbidden":
-		return "only the human who engaged the stop, or a captain-tier human in your own partition (the sitting captain, or a human meeting the repository's strictest human gate predicate), may release it; details.release_by names who may, and details.predicate_basis why you do not qualify"
+		return "only the owner who engaged the stop (the human, or for a watch-engaged stop the watch seat whose current grant generation engaged it), or a captain-tier human in your own partition (the sitting captain, or a human meeting the repository's strictest human gate predicate), may release it; details.release_by names who may, and details.predicate_basis why you do not qualify"
 	case "all_stop_not_found":
 		return "no engaged stop with that id binds your partition on this repository; read the stops with fishhawk_all_stop action status"
 	case "all_stop_already_released":
 		return "the stop is already released; read what still binds with fishhawk_all_stop action status"
 	case "validation_failed":
-		return "repo must be owner/name, reason and acknowledgment 1..1000 bytes after trimming, expires_at a future RFC 3339 time and stop_id a UUID"
+		return "repo must be owner/name or group/sub/project, reason and acknowledgment 1..1000 bytes after trimming, expires_at a future RFC 3339 time and stop_id a UUID"
+	case "watch_all_stop_expiry_required":
+		return "the officer of the watch must give expires_at within the server's bound (details.max_expiry, setting FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY / --watch-all-stop-max-expiry); add one no later than details.latest_expires_at and retry"
+	case "watch_all_stop_expiry_too_far":
+		return "expires_at is beyond the server's officer-of-the-watch bound and is refused, never clamped; retry with an expires_at no later than details.latest_expires_at, or escalate to the captain for a longer stop"
+	case "watch_all_stop_not_owned":
+		return "the watch releases only a stop its seat's current grant generation engaged; a human-engaged stop, or one an earlier seat generation engaged, needs its owner or a captain-tier human: send the captain an escalation naming the stop_id"
+	case "watch_notice_audience_unverifiable":
+		return "the server could not read every run the stop binds, so it cannot notify them all and recorded nothing; retry, and escalate to the captain if it keeps failing"
+	case "watch_all_stop_bound_invalid":
+		return "the server's watch all-stop expiry bound (FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY / --watch-all-stop-max-expiry) is not a positive duration, so nothing was recorded; the host operator must fix the setting"
 	case allStopUnavailableRefusalCode:
 		return "the backend could not read or write the all stop record, so nothing was recorded; retry, and if it keeps failing read the backend log"
 	}

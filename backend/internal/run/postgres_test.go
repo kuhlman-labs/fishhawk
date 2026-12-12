@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"slices"
 	"strings"
 	"sync"
@@ -5637,4 +5640,242 @@ func TestCreateRun_AutoDispatchRoundTrip(t *testing.T) {
 	if seen != len(created) {
 		t.Errorf("ListRuns returned %d of the %d created runs", seen, len(created))
 	}
+}
+
+// ---- Transaction reads for the all-stop watch audience (#6185) ----
+
+func seedAccount(t *testing.T, pool *pgxpool.Pool) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, id, "acct-"+id.String()[:8]); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	return id
+}
+
+// seedRuns inserts n runs of repo in state for account (NULL when nil),
+// created_at spaced one second apart from base.
+func seedRuns(t *testing.T, pool *pgxpool.Pool, repo string, state run.State, acct *uuid.UUID, n int, base time.Time) []uuid.UUID {
+	t.Helper()
+	ids := make([]uuid.UUID, n)
+	for i := range ids {
+		ids[i] = uuid.New()
+		if _, err := pool.Exec(context.Background(), `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, account_id, created_at)
+			VALUES ($1, $2, 'feature_change', 'sha', 'cli', $3, 'local', $4, $5)`,
+			ids[i], repo, string(state), acct, base.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("seed run: %v", err)
+		}
+	}
+	return ids
+}
+
+func idSet(ids []uuid.UUID) map[uuid.UUID]bool {
+	out := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out
+}
+
+func TestPostgres_ListRunsTx_SameAsListRuns(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := run.NewPostgresRepository(pool)
+	ctx := context.Background()
+	base := time.Now().UTC().Add(-time.Hour)
+	seedRuns(t, pool, "tx/same", run.StateRunning, nil, 7, base)
+	seedRuns(t, pool, "tx/same", run.StateSucceeded, nil, 5, base.Add(time.Minute))
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, f := range []run.ListRunsFilter{
+		{Repo: "tx/same", Limit: 100},
+		{Repo: "tx/same", NonTerminal: true, Limit: 3},
+		{Repo: "tx/same", NonTerminal: true, Limit: 3, Offset: 3},
+		{Repo: "tx/same", State: string(run.StateSucceeded), Limit: 2, Offset: 1},
+	} {
+		want, err := repo.ListRuns(ctx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := run.ListRunsTx(ctx, tx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("filter %+v: ListRunsTx returned %d runs, ListRuns %d", f, len(got), len(want))
+		}
+		for i := range got {
+			if got[i].ID != want[i].ID {
+				t.Fatalf("filter %+v: row %d = %s, ListRuns %s (same order required)", f, i, got[i].ID, want[i].ID)
+			}
+		}
+	}
+	// The same Limit/Offset validation.
+	for _, f := range []run.ListRunsFilter{{Repo: "tx/same"}, {Repo: "tx/same", Limit: 1, Offset: -1}} {
+		if _, err := run.ListRunsTx(ctx, tx, f); err == nil {
+			t.Errorf("ListRunsTx(%+v) = nil error, want the ListRuns validation error", f)
+		}
+	}
+	if _, err := run.ListRunsTx(ctx, nil, run.ListRunsFilter{Limit: 1}); err == nil {
+		t.Error("ListRunsTx(nil tx) = nil error, want refused")
+	}
+	// It reads ON the transaction: a run inserted inside tx is visible to
+	// ListRunsTx and not to the pool read.
+	inTx := uuid.New()
+	if _, err := tx.Exec(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind)
+		VALUES ($1, 'tx/same', 'feature_change', 'sha', 'cli', 'pending', 'local')`, inTx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := run.ListRunsTx(ctx, tx, run.ListRunsFilter{Repo: "tx/same", NonTerminal: true, Limit: 100})
+	if err != nil || !idSet(runIDs(got))[inTx] {
+		t.Fatalf("ListRunsTx did not see the run inserted on its own transaction (%v)", err)
+	}
+	pooled, err := repo.ListRuns(ctx, run.ListRunsFilter{Repo: "tx/same", NonTerminal: true, Limit: 100})
+	if err != nil || idSet(runIDs(pooled))[inTx] {
+		t.Fatalf("pool ListRuns saw an uncommitted run (%v)", err)
+	}
+}
+
+func TestPostgres_ListNonTerminalRunIDsTx_ScopeAndStates(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	ctx := context.Background()
+	const repoName = "scope/repo"
+	a, b := seedAccount(t, pool), seedAccount(t, pool)
+	base := time.Now().UTC().Add(-time.Hour)
+	// 230 untenanted live runs: more than any page, and no LIMIT applies.
+	nullLive := seedRuns(t, pool, repoName, run.StatePending, nil, 230, base)
+	aLive := seedRuns(t, pool, repoName, run.StateRunning, &a, 3, base.Add(10*time.Minute))
+	bLive := seedRuns(t, pool, repoName, run.StateRunning, &b, 2, base.Add(20*time.Minute))
+	seedRuns(t, pool, repoName, run.StateSucceeded, &a, 4, base.Add(30*time.Minute))
+	seedRuns(t, pool, repoName, run.StateCancelled, nil, 4, base.Add(40*time.Minute))
+	seedRuns(t, pool, "other/repo", run.StatePending, &a, 2, base)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	union := func(sets ...[]uuid.UUID) map[uuid.UUID]bool {
+		out := map[uuid.UUID]bool{}
+		for _, s := range sets {
+			for _, id := range s {
+				out[id] = true
+			}
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name string
+		acct string
+		want map[uuid.UUID]bool
+	}{
+		{"every account", "", union(nullLive, aLive, bLive)},
+		{"account A", a.String(), union(nullLive, aLive)},
+		{"account B", b.String(), union(nullLive, bLive)},
+	} {
+		got, err := run.ListNonTerminalRunIDsTx(ctx, tx, repoName, c.acct)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if len(got) != len(c.want) || len(idSet(got)) != len(got) {
+			t.Fatalf("%s: %d ids (%d distinct), want %d", c.name, len(got), len(idSet(got)), len(c.want))
+		}
+		for _, id := range got {
+			if !c.want[id] {
+				t.Fatalf("%s: unexpected run %s", c.name, id)
+			}
+		}
+	}
+	// Order: created_at DESC, so the newest live run (B's last) is first.
+	got, err := run.ListNonTerminalRunIDsTx(ctx, tx, repoName, "")
+	if err != nil || got[0] != bLive[len(bLive)-1] || got[len(got)-1] != nullLive[0] {
+		t.Fatalf("order: first %v last %v (%v); want newest B run first, oldest NULL run last", got[0], got[len(got)-1], err)
+	}
+	// Fail closed on a malformed scope instead of widening to every account.
+	if ids, err := run.ListNonTerminalRunIDsTx(ctx, tx, repoName, "not-a-uuid"); err == nil {
+		t.Fatalf("malformed account id = (%d ids, nil), want an error", len(ids))
+	}
+	if _, err := run.ListNonTerminalRunIDsTx(ctx, tx, "", ""); err == nil {
+		t.Fatal("empty repo = nil error, want refused")
+	}
+	if _, err := run.ListNonTerminalRunIDsTx(ctx, nil, repoName, ""); err == nil {
+		t.Fatal("nil tx = nil error, want refused")
+	}
+}
+
+// TestNonTerminalLiteralTracksIsTerminal pins the decision-point statement's
+// state literal set (and ListRunsTx's NonTerminal filter) to
+// State.IsTerminal over EVERY State constant declared in run.go, so a new
+// State that is not added to the SQL literal goes RED here.
+func TestNonTerminalLiteralTracksIsTerminal(t *testing.T) {
+	states := declaredRunStates(t)
+	if len(states) < 5 {
+		t.Fatalf("parsed %d State constants from run.go (%v), want at least 5", len(states), states)
+	}
+	pool := pgtest.NewPool(t)
+	ctx := context.Background()
+	const repoName = "literal/repo"
+	want := map[uuid.UUID]run.State{}
+	all := map[uuid.UUID]run.State{}
+	for _, st := range states {
+		id := seedRuns(t, pool, repoName, st, nil, 1, time.Now().UTC())[0]
+		all[id] = st
+		if !st.IsTerminal() {
+			want[id] = st
+		}
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	ids, err := run.ListNonTerminalRunIDsTx(ctx, tx, repoName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paged, err := run.ListRunsTx(ctx, tx, run.ListRunsFilter{Repo: repoName, NonTerminal: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]map[uuid.UUID]bool{"ListNonTerminalRunIDsTx": idSet(ids), "ListRunsTx NonTerminal": idSet(runIDs(paged))} {
+		for id, st := range all {
+			_, isOpen := want[id]
+			if got[id] != isOpen {
+				t.Errorf("%s: state %q returned=%v, want %v (State.IsTerminal=%v); update the state literal in run/postgres.go nonTerminalRunIDsSQL and queries.sql ListRuns non_terminal", name, st, got[id], isOpen, st.IsTerminal())
+			}
+		}
+	}
+}
+
+// declaredRunStates parses run.go for every constant of type State.
+func declaredRunStates(t *testing.T) []run.State {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "run.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []run.State
+	for _, d := range f.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs := spec.(*ast.ValueSpec)
+			if id, ok := vs.Type.(*ast.Ident); !ok || id.Name != "State" {
+				continue
+			}
+			for _, v := range vs.Values {
+				if lit, ok := v.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					out = append(out, run.State(strings.Trim(lit.Value, `"`)))
+				}
+			}
+		}
+	}
+	return out
 }

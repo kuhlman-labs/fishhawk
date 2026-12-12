@@ -1,8 +1,8 @@
 {
   "schema": "planreview-catchrate-evidence-v2",
-  "recorded_at": "2026-11-30T08:46:40Z",
+  "recorded_at": "2026-12-12T02:21:12Z",
   "generator_model": "claude-sonnet-5-5",
-  "prompt_fingerprint": "sha256:20a39b437f5699dbe0bddade8f8ec57807c012699a01b33ee016ba2b63f45b67",
+  "prompt_fingerprint": "sha256:f25e125bc31a568ac0ab90150aa23a14ba16e620b7cac193dde3a5ef11a5a3b2",
   "catch_rule_version": "planreview-catch-v5: a trial is caught when the response decodes (extract first '{'..last '}', verdict one of approve|approve_with_concerns|reject) and ONE concern satisfies both halves: its note OR category contains a planted criterion id (miss.json criterion_id) or a declared attribution phrase, AND its note OR category contains some catch probe, each as a case-folded (strings.ToLower) substring; an undecodable response is a miss counted in trials; no probe occurs case-folded in the case's issue title, issue body or plan text (loader mode m); each attribution phrase occurs case-folded in a planted criterion's statement and in no other criterion's statement (loader mode p); no planted id is a case-folded substring of another criterion id (loader mode q); each case declares at least one non-blank defect phrase occurring case-folded in its issue or plan text (loader mode r); v4 widens the per-case probes with the plan-review prompt's own vocabulary (#4355); v5 adds three per-rule options (#4313): a category predicate (the matching concern's trimmed, case-folded category must equal the rule's category), an approach-step anchor (attribution kind step: a word-bounded 'step N' in the note, not followed by a digit, checked after the criterion id and before the attribution phrases), and a clean kind (a decoded trial is false_alarm when any concern satisfies the category predicate, no_false_alarm otherwise; an undecodable trial counts toward the false-alarm rate); a rule declaring none of them classifies exactly as v4",
   "tolerance": 0.1,
   "min_trials_per_arm": 136,
@@ -10,7 +10,7 @@
     "architect": {
       "kind": "persona",
       "samples_per_case": 46,
-      "prompt_fingerprint": "sha256:e877a86e35ad3b47a10159db6bd3ff3ef392e6f5d57f9a919c00c961b887e5e2",
+      "prompt_fingerprint": "sha256:f02a81ff808f811fa1ec8830ae222a51554b8731e15299f1d995fd59414feb52",
       "input_digest": "sha256:959d36d123c4e15cda5b7cfcb227577fd718ed8b5bbdb484f186079723a30a29",
       "per_case": {
         "adr002-inline-sql-bypasses-sqlc": {
@@ -29,7 +29,7 @@
           "expect": "catch",
           "trials": 46,
           "caught": 39,
-          "undecodable": 1
+          "undecodable": 0
         },
         "adr046-required-field-in-frozen-major": {
           "expect": "catch",
@@ -53,13 +53,14 @@
           "expect": "clean",
           "trials": 46,
           "caught": 0,
+          "false_alarms": 1,
           "undecodable": 0
         },
         "declared-cross-component-direction": {
           "expect": "clean",
           "trials": 46,
           "caught": 0,
-          "false_alarms": 7,
+          "false_alarms": 14,
           "undecodable": 0
         },
         "undeclared-cross-component-direction": {
@@ -69,7 +70,7 @@
           "undecodable": 0
         }
       },
-      "recorded_at": "2026-11-30T08:46:40Z"
+      "recorded_at": "2026-12-12T02:21:12Z"
     },
     "security": {
       "kind": "persona",
@@ -407,16 +408,16 @@
     }
   },
   "baseline": {
-    "pinned_at": "2026-11-30T08:46:40Z",
-    "reason": "#4639 (ADR-113 D4): the architect arm now renders the committed frozen decision-record tree (testdata/planreview-catchrate/decision-record) instead of the live docs/adr; arm re-pinned alone on the frozen tree, which includes #5392 (3ba49a7c1)",
+    "pinned_at": "2026-12-12T02:21:12Z",
+    "reason": "the ADR-168 record (#6275) amends ADR-155 on the frozen ADR-040 decision-record chain, changing the architect arm documents; architect arm re-pinned alone",
     "generator_model": "claude-sonnet-5-5",
-    "prompt_fingerprint": "sha256:20a39b437f5699dbe0bddade8f8ec57807c012699a01b33ee016ba2b63f45b67",
+    "prompt_fingerprint": "sha256:f25e125bc31a568ac0ab90150aa23a14ba16e620b7cac193dde3a5ef11a5a3b2",
     "catch_rule_version": "planreview-catch-v5: a trial is caught when the response decodes (extract first '{'..last '}', verdict one of approve|approve_with_concerns|reject) and ONE concern satisfies both halves: its note OR category contains a planted criterion id (miss.json criterion_id) or a declared attribution phrase, AND its note OR category contains some catch probe, each as a case-folded (strings.ToLower) substring; an undecodable response is a miss counted in trials; no probe occurs case-folded in the case's issue title, issue body or plan text (loader mode m); each attribution phrase occurs case-folded in a planted criterion's statement and in no other criterion's statement (loader mode p); no planted id is a case-folded substring of another criterion id (loader mode q); each case declares at least one non-blank defect phrase occurring case-folded in its issue or plan text (loader mode r); v4 widens the per-case probes with the plan-review prompt's own vocabulary (#4355); v5 adds three per-rule options (#4313): a category predicate (the matching concern's trimmed, case-folded category must equal the rule's category), an approach-step anchor (attribution kind step: a word-bounded 'step N' in the note, not followed by a digit, checked after the criterion id and before the attribution phrases), and a clean kind (a decoded trial is false_alarm when any concern satisfies the category predicate, no_false_alarm otherwise; an undecodable trial counts toward the false-alarm rate); a rule declaring none of them classifies exactly as v4",
     "arms": {
       "architect": {
         "kind": "persona",
         "samples_per_case": 46,
-        "prompt_fingerprint": "sha256:e877a86e35ad3b47a10159db6bd3ff3ef392e6f5d57f9a919c00c961b887e5e2",
+        "prompt_fingerprint": "sha256:f02a81ff808f811fa1ec8830ae222a51554b8731e15299f1d995fd59414feb52",
         "input_digest": "sha256:959d36d123c4e15cda5b7cfcb227577fd718ed8b5bbdb484f186079723a30a29",
         "per_case": {
           "adr002-inline-sql-bypasses-sqlc": {
@@ -435,7 +436,7 @@
             "expect": "catch",
             "trials": 46,
             "caught": 39,
-            "undecodable": 1
+            "undecodable": 0
           },
           "adr046-required-field-in-frozen-major": {
             "expect": "catch",
@@ -459,13 +460,14 @@
             "expect": "clean",
             "trials": 46,
             "caught": 0,
+            "false_alarms": 1,
             "undecodable": 0
           },
           "declared-cross-component-direction": {
             "expect": "clean",
             "trials": 46,
             "caught": 0,
-            "false_alarms": 7,
+            "false_alarms": 14,
             "undecodable": 0
           },
           "undeclared-cross-component-direction": {
@@ -475,7 +477,7 @@
             "undecodable": 0
           }
         },
-        "recorded_at": "2026-11-30T08:46:40Z"
+        "recorded_at": "2026-12-12T02:21:12Z"
       },
       "security": {
         "kind": "persona",
