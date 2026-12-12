@@ -5,8 +5,10 @@ package server
 // set on the fake run rows directly, and the parent P's set row carries a
 // unique reason marker and held_by github:hidden-holder. GET assertions are
 // scoped to the dispatch_hold OBJECT plus the absence of the marker and the
-// holder from the raw body: toRunResponse serializes decomposed_from (P's id)
-// independently, which is out of this issue's scope.
+// holder from the raw body. Since #6201 decomposed_from (P's id) is projected
+// by the lineage viewer (run_lineage_redact.go, its arms in
+// run_lineage_redact_test.go), so the #6201 arms below (seat verb, routed
+// fault, own-hold delay_key) also assert P's uuid is absent from the raw body.
 
 import (
 	"context"
@@ -22,6 +24,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
@@ -517,4 +520,130 @@ func TestRunDispatchHoldRedaction_ForViewerAndMarshal(t *testing.T) {
 			t.Fatalf("visible payload marshals to %s, want the plain field tags' %s", got, want)
 		}
 	}
+}
+
+// rdhSeatWriter is redactSeatA's watch identity holding write:runs, so the
+// hold verb's scope gate admits it (#6201 C6: the seat-verb arm must reach
+// the post-act render).
+func rdhSeatWriter(t *testing.T) (Identity, watchseat.Seat) {
+	t.Helper()
+	id, seat := redactSeatA(t)
+	id.Scopes = []string{"read:runs", "write:runs"}
+	return id, seat
+}
+
+// rdhHoldObject decodes the verb response's dispatch_hold object (nil when
+// absent).
+func rdhHoldObject(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	var hold map[string]any
+	if h, ok := raw["dispatch_hold"]; ok {
+		if err := json.Unmarshal(h, &hold); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return hold
+}
+
+// TestRunDispatchHoldRedaction_VerbSeatPostActUntenantedAncestor (carried
+// #6198 item 1): a watch seat {A, o/app} holding write:runs clears C with a
+// POSITIVE episode_sequence (a watch clear must name one), so the verb passes
+// parse and the seat's episode check and, with C holding no own episode,
+// answers 200 changed:false through the post-act render. C's held ancestor P
+// is UNTENANTED in the seat's own repository: the seat rule's exact account
+// match hides it, so dispatch_hold is exactly {held:true, inherited:true}.
+// Mechanism: removing the verb's post-act forViewer call (rendering
+// `effective` as is) gives the seat P's full hold, naming P, the reason
+// marker and the holder (RED).
+func TestRunDispatchHoldRedaction_VerbSeatPostActUntenantedAncestor(t *testing.T) {
+	f := newRedactFixture(t, "", redactRepo, nil)
+	id, seat := rdhSeatWriter(t)
+	w := f.postHold(t, f.child.ID.String(), `{"action":"clear","reason":"seat redaction check","episode_sequence":1}`, redactCtx(id, &seat))
+	if w.Code != http.StatusOK {
+		t.Fatalf("seat clear = %d %s; want 200 (write:runs and a positive episode_sequence reach the post-act render)", w.Code, w.Body.String())
+	}
+	resp := decodeHoldResponse(t, w)
+	if resp.Changed {
+		t.Fatalf("seat clear changed = true; C has no own episode: %s", w.Body.String())
+	}
+	assertRedactedHold(t, w.Body.String(), rdhHoldObject(t, w))
+	assertNoRunID(t, w.Body.String(), f.parent.ID)
+}
+
+// TestRunDispatchHoldRedaction_RoutedRoleFaultRedacts (carried #6198 item 3):
+// the GET is ROUTED through s.Handler() with a real session cookie, so
+// requireRunAccount's readAccess runs: the session's account owns C and its
+// repository visibility admits C's repository, so the read is admitted. The
+// same filter ERRORS on P's repository, so the ancestor evaluation fails
+// inside requestRunViewer: the read still answers 200 with the redacted hold
+// (a visibility fault on a successful read redacts, #6201 C4) and the body
+// names neither P nor its hold. Mechanism: mutating requestRunViewer to
+// return true on a filter evaluation error renders P's full hold (RED on
+// assertRedactedHold) and serializes P as decomposed_from (RED on
+// assertNoRunID).
+func TestRunDispatchHoldRedaction_RoutedRoleFaultRedacts(t *testing.T) {
+	authRepo := newFakeAuthRepo()
+	_, sess, err := authRepo.SignIn(context.Background(), "github", auth.GitHubProfile{ID: 4242, Login: "routed-member", Name: "r"},
+		uuid.MustParse(redactAcctA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRedactFixture(t, redactAcctA, redactHiddenRepo, func(c *Config) {
+		c.AuthRepo = authRepo
+		c.AccountRoles = fakeAccountRoles{role: account.RoleMember}
+		c.RepoVisibility = fakeErrOnRepoVisibility{allowed: redactRepo, failing: redactHiddenRepo}
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+f.child.ID.String(), nil)
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: sess.PlainText})
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("routed GET = %d %s; want 200 (the child is readable, only the ancestor evaluation faults)", w.Code, w.Body.String())
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	var hold map[string]any
+	if h, ok := raw["dispatch_hold"]; ok {
+		_ = json.Unmarshal(h, &hold)
+	}
+	assertRedactedHold(t, w.Body.String(), hold)
+	assertNoRunID(t, w.Body.String(), f.parent.ID)
+}
+
+// TestRunDispatchHoldRedaction_VerbEchoOwnHoldDelayKeyHidden (#6201 C1, the
+// hold-verb echo): C (account A) carries its OWN watch-set hold whose
+// setter.delay_key is "lineage:<P>" with P in account B. An operator clear
+// naming a STALE episode_sequence answers 200 changed:false and renders C's
+// own hold. An own hold passes forViewer's visibility check intact, so only
+// the setter projection (projectHoldSetter) keeps P out: the verb passes no
+// lineage admits, so every id but C's own renders as the redacted token.
+// Mechanism: mutating projectHoldSetter to return h unchanged puts
+// "lineage:<P>" in the echo (RED on assertNoRunID).
+func TestRunDispatchHoldRedaction_VerbEchoOwnHoldDelayKeyHidden(t *testing.T) {
+	f := newRedactFixture(t, redactAcctB, redactRepo, nil)
+	f.aud.untilMergedSeedPayload(t, f.child.ID, CategoryRunDispatchHoldSet, runDispatchHoldAuditPayload{
+		Action: runDispatchHoldActionSet, Reason: "own watch hold", Actor: "watch:seat",
+		dispatchHoldSetFields: dispatchHoldSetFields{Setter: &dispatchHoldSetter{
+			Kind: dispatchHoldSetterWatch, SeatID: "seat-1", DelayKey: "lineage:" + f.parent.ID.String(),
+		}},
+	})
+	w := f.postHold(t, f.child.ID.String(), `{"action":"clear","reason":"stale episode","episode_sequence":999999}`, redactCtx(redactTokenA(), nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear = %d %s", w.Code, w.Body.String())
+	}
+	hold := rdhHoldObject(t, w)
+	if hold == nil || hold["inherited"] != false || hold["held_run_id"] != f.child.ID.String() {
+		t.Fatalf("echo dispatch_hold = %v; want C's OWN hold", hold)
+	}
+	setter, _ := hold["setter"].(map[string]any)
+	if setter == nil || setter["delay_key"] != "lineage:"+redactedRunToken {
+		t.Fatalf("echo setter = %v; want delay_key %q", setter, "lineage:"+redactedRunToken)
+	}
+	assertNoRunID(t, w.Body.String(), f.parent.ID)
 }
