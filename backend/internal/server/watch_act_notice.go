@@ -12,6 +12,14 @@ package server
 // payload's notice_runs, the COMPLETE list of affected run ids (never capped
 // or truncated), plus the act's own run.
 //
+// REPOSITORY ALL-STOP ACTS (#6185, ADR-151 D5). A watch engage or release
+// (allstop.CategoryEngaged / CategoryReleased) is a RUN-LESS row on the
+// global chain; watchActFrom admits a run-less row for these two categories
+// only. Its recipients are notice_runs only (the decision-point audience the
+// verb recorded under the record lock), each with role bound. A HUMAN all-stop
+// row, including a human release of a watch-engaged stop, is not a watch act
+// and owes nothing (crew.md).
+//
 // Obligations are DERIVED from the act rows, never queued: a crash, a failed
 // send or a missed trigger loses nothing, because the sweep finds the act
 // again. Per (act_category, act_sequence, recipient run) the SHARED
@@ -61,6 +69,9 @@ package server
 // act sequence}, {run: recipient}]: no other run id enters a notice, and the
 // cross-run detail is read by reference through the act row, which reads.go
 // withholds from run-bound readers and from callers lacking read:audit.
+// An all-stop act's notice (watchAllStopNoticeText) carries its reason BY
+// REFERENCE for EVERY recipient, plus the stop id, the stop's expiry (a
+// release's original stop_expires_at) and the release rule.
 //
 // DELIVERY PATHS. Inline: startWatchActNoticeDelivery, DETACHED on a
 // bgWatchActNotices goroutine: one pass per committed act with a
@@ -116,6 +127,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -129,22 +141,37 @@ import (
 const CategoryWatchActNotice = "watch_act_notice"
 
 // watchActCategories is the registry of watch act categories: a row of one of
-// these written by a watch subject owes notices. Phase 2 (#6020) appends the
-// all-stop categories.
-var watchActCategories = []string{CategoryMergeQueuePromoted, CategoryStageConcurrencyPromoted}
+// these written by a watch subject owes notices. The two all-stop categories
+// (#6185, ADR-151 D5) are RUN-LESS acts on the global chain: their recipients
+// are notice_runs only (watchActFrom).
+var watchActCategories = []string{CategoryMergeQueuePromoted, CategoryStageConcurrencyPromoted, allstop.CategoryEngaged, allstop.CategoryReleased}
 
 // watchActTokens maps each registered category to its closed-vocabulary act
 // token.
 var watchActTokens = map[string]string{
 	CategoryMergeQueuePromoted:       "watch_promote_merge_queue",
 	CategoryStageConcurrencyPromoted: "watch_promote_stage",
+	allstop.CategoryEngaged:          "watch_all_stop_engage",
+	allstop.CategoryReleased:         "watch_all_stop_release",
 }
 
-// Notice roles: the recipient run was the one promoted, or one passed.
+// watchActAllStop reports whether category is a repository all-stop act: the
+// only categories whose act row may be run-less.
+func watchActAllStop(category string) bool {
+	return category == allstop.CategoryEngaged || category == allstop.CategoryReleased
+}
+
+// Notice roles: the recipient run was the one promoted, or one passed; for an
+// all-stop act every recipient is a run the stop binds.
 const (
 	watchActRolePromoted = "promoted"
 	watchActRolePassed   = "passed"
+	watchActRoleBound    = "bound"
 )
+
+// watchAllStopReleasedRule is the release notice's closed-vocabulary
+// statement of what the release changes.
+const watchAllStopReleasedRule = "new work is admitted once no other stop binds the repository"
 
 // Engine constants (#6019 plan step 3).
 const (
@@ -215,10 +242,15 @@ type watchActNoticePayload struct {
 }
 
 // watchActPayload is the subset of an act row's payload the engine reads.
+// stop_id, expires_at and stop_expires_at are an all-stop act's (the release
+// row records the stop's ORIGINAL expiry as stop_expires_at).
 type watchActPayload struct {
-	Reason     string   `json:"reason"`
-	SeatID     string   `json:"seat_id"`
-	NoticeRuns []string `json:"notice_runs"`
+	Reason        string     `json:"reason"`
+	SeatID        string     `json:"seat_id"`
+	NoticeRuns    []string   `json:"notice_runs"`
+	StopID        string     `json:"stop_id"`
+	ExpiresAt     *time.Time `json:"expires_at"`
+	StopExpiresAt *time.Time `json:"stop_expires_at"`
 }
 
 // watchAct is one decoded watch act.
@@ -229,29 +261,54 @@ type watchAct struct {
 	reason   string
 	seatID   string
 	promoted uuid.UUID
-	// recipients is every affected run: the act's own run first, then
-	// notice_runs in order, deduplicated. Never capped.
+	// allStop marks a repository all-stop act: every recipient's role is
+	// bound, no reason is ever inlined, and stopID / expiresAt (the stop's
+	// expiry; for a release its ORIGINAL expiry) feed the notice.
+	allStop   bool
+	stopID    string
+	expiresAt *time.Time
+	// recipients is every affected run: for a promotion the act's own run
+	// first, then notice_runs in order; for an all-stop act notice_runs only.
+	// Deduplicated, never capped.
 	recipients []uuid.UUID
 	// invalid counts notice_runs entries that are not run ids.
 	invalid int
 }
 
-// watchActFrom decodes e as a watch act. ok is false for a nil row, a
-// run-less row, an unregistered category or a non-watch actor: such a row
-// owes no watch notice.
+// watchActFrom decodes e as a watch act. ok is false for a nil row, an
+// unregistered category, a non-watch actor, or a run-less row of a
+// category other than the two all-stop ones: such a row owes no watch
+// notice. watchseat.IsSubject is the single watch gate, so a human all-stop
+// row (a human engage, or a human release of a watch-engaged stop) owes
+// nothing here.
 func watchActFrom(e *audit.Entry) (watchAct, bool) {
-	if e == nil || e.RunID == nil || e.ActorSubject == nil {
+	if e == nil || e.ActorSubject == nil {
 		return watchAct{}, false
 	}
 	token, registered := watchActTokens[e.Category]
 	if !registered || !watchseat.IsSubject(*e.ActorSubject) {
 		return watchAct{}, false
 	}
+	allStop := watchActAllStop(e.Category)
+	if e.RunID == nil && !allStop {
+		return watchAct{}, false
+	}
 	var p watchActPayload
 	_ = json.Unmarshal(e.Payload, &p)
-	act := watchAct{entry: e, token: token, actor: *e.ActorSubject, reason: p.Reason, seatID: p.SeatID, promoted: *e.RunID}
-	seen := map[uuid.UUID]bool{*e.RunID: true}
-	act.recipients = append(act.recipients, *e.RunID)
+	act := watchAct{entry: e, token: token, actor: *e.ActorSubject, seatID: p.SeatID}
+	seen := map[uuid.UUID]bool{}
+	if allStop {
+		// Recipients are notice_runs only: an all-stop act names no run of
+		// its own, and its reason never enters a notice.
+		act.allStop, act.stopID, act.expiresAt = true, p.StopID, p.ExpiresAt
+		if e.Category == allstop.CategoryReleased {
+			act.expiresAt = p.StopExpiresAt
+		}
+	} else {
+		act.reason, act.promoted = p.Reason, *e.RunID
+		seen[*e.RunID] = true
+		act.recipients = append(act.recipients, *e.RunID)
+	}
 	for _, raw := range p.NoticeRuns {
 		id, err := uuid.Parse(raw)
 		if err != nil {
@@ -266,9 +323,13 @@ func watchActFrom(e *audit.Entry) (watchAct, bool) {
 	return act, true
 }
 
-// role is the recipient's role in the act.
+// role is the recipient's role in the act. Every recipient of an all-stop
+// act is bound (checked first, so no recipient id can make it promoted).
 func (a watchAct) role(recipient uuid.UUID) string {
-	if recipient == a.promoted {
+	switch {
+	case a.allStop:
+		return watchActRoleBound
+	case recipient == a.promoted:
 		return watchActRolePromoted
 	}
 	return watchActRolePassed
@@ -552,18 +613,11 @@ func (s *Server) sendWatchActNotice(ctx context.Context, act watchAct, rcpt uuid
 }
 
 // watchActNoticeMessage builds the crew-message-v1 notice for rcpt. Only the
-// promoted run's notice carries the reason inline (approval condition T4).
-// The detail's last line is the obligation's dedupe_key.
+// promoted run's notice carries the reason inline (approval condition T4); an
+// all-stop act's notice never does (watchAllStopNoticeText). The detail's
+// last line is the obligation's dedupe_key.
 func watchActNoticeMessage(act watchAct, rcpt uuid.UUID) ([]byte, error) {
-	role := act.role(rcpt)
-	summary := fmt.Sprintf("watch act %s: this run was %s", act.token, role)
-	if act.seatID != "" {
-		summary += " (seat " + act.seatID + ")"
-	}
-	reason := "by reference: read audit entry " + strconv.FormatInt(act.entry.Sequence, 10)
-	if role == watchActRolePromoted {
-		reason = act.reason
-	}
+	summary, detail := watchActNoticeText(act, rcpt)
 	msg := crewmessage.Message{
 		SchemaVersion: crewmessage.SchemaVersion,
 		Type:          crewmessage.TypeNotice,
@@ -572,7 +626,7 @@ func watchActNoticeMessage(act watchAct, rcpt uuid.UUID) ([]byte, error) {
 		Anchor:        crewmessage.Anchor{RunID: rcpt.String()},
 		Payload: crewmessage.Payload{
 			Summary: summary,
-			Detail:  noticeDetailWithKey("actor: "+act.actor+"\nreason: "+reason, watchActNoticeKey(act.entry.Sequence, rcpt)),
+			Detail:  noticeDetailWithKey(detail, watchActNoticeKey(act.entry.Sequence, rcpt)),
 		},
 		Evidence: []crewmessage.EvidenceReference{
 			{Kind: crewmessage.EvidenceAuditEntry, Ref: strconv.FormatInt(act.entry.Sequence, 10)},
@@ -580,6 +634,55 @@ func watchActNoticeMessage(act watchAct, rcpt uuid.UUID) ([]byte, error) {
 		},
 	}
 	return json.Marshal(msg)
+}
+
+// watchActNoticeText composes a notice's summary and detail (before the
+// dedupe_key line) from the act row alone, so the sweep rebuilds the same
+// text after a restart.
+func watchActNoticeText(act watchAct, rcpt uuid.UUID) (summary, detail string) {
+	ref := "by reference: read audit entry " + strconv.FormatInt(act.entry.Sequence, 10)
+	if act.allStop {
+		return watchAllStopNoticeText(act, ref)
+	}
+	role := act.role(rcpt)
+	summary = fmt.Sprintf("watch act %s: this run was %s", act.token, role)
+	if act.seatID != "" {
+		summary += " (seat " + act.seatID + ")"
+	}
+	reason := ref
+	if role == watchActRolePromoted {
+		reason = act.reason
+	}
+	return summary, "actor: " + act.actor + "\nreason: " + reason
+}
+
+// watchAllStopNoticeText is an all-stop act's closed-vocabulary content. The
+// reason is BY REFERENCE for every recipient (V4, #6019 T4): it is free text
+// that may name another account's run. The detail carries the stop id, its
+// expiry (a release's ORIGINAL stop_expires_at) and the release rule, which a
+// tenanted recipient of an untenanted stop cannot read from the withheld act
+// row (crew.md, the accepted residual). The expiry is RFC 3339 with its full
+// fractional seconds, so the instant a recipient parses equals the persisted
+// one.
+func watchAllStopNoticeText(act watchAct, ref string) (summary, detail string) {
+	seat := ""
+	if act.seatID != "" {
+		seat = " (seat " + act.seatID + ")"
+	}
+	expires := "none recorded"
+	if act.expiresAt != nil {
+		expires = act.expiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	rule := allStopReleaseRuleWatch
+	if act.entry.Category == allstop.CategoryReleased {
+		summary = fmt.Sprintf("watch act %s: repository all stop %s was released by the watch%s", act.token, act.stopID, seat)
+		rule = watchAllStopReleasedRule
+	} else {
+		summary = fmt.Sprintf("watch act %s: repository all stop %s binds this run's repository%s", act.token, act.stopID, seat)
+	}
+	detail = "actor: " + act.actor + "\nreason: " + ref + "\nstop_id: " + act.stopID +
+		"\nexpires_at: " + expires + "\nrelease_rule: " + rule
+	return summary, detail
 }
 
 // appendWatchActNoticeRow appends one outcome row on rcpt's chain as the

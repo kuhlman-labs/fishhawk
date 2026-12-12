@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // The server-shaped bodies below use the LITERAL wire field names the
@@ -92,7 +94,8 @@ func TestAllStopTool_ValidationBeforeHTTP(t *testing.T) {
 		{"bad action", AllStopInput{Action: "freeze", Repo: "acme/widgets"}, "is not valid"},
 		{"missing repo", AllStopInput{Action: "status"}, "owner/name"},
 		{"repo without owner", AllStopInput{Action: "status", Repo: "widgets"}, "owner/name"},
-		{"repo with three parts", AllStopInput{Action: "status", Repo: "a/b/c"}, "owner/name"},
+		{"repo with a dot-dot nested segment", AllStopInput{Action: "status", Repo: "a/b/.."}, "owner/name or group/sub/project"},
+		{"repo with an empty nested segment", AllStopInput{Action: "status", Repo: "a//b"}, "owner/name or group/sub/project"},
 		{"status with reason", AllStopInput{Action: "status", Repo: "acme/widgets", Reason: "r"}, "takes only repo"},
 		{"engage missing reason", AllStopInput{Action: "engage", Repo: "acme/widgets"}, "reason is required"},
 		{"engage blank reason", AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "   "}, "reason is required"},
@@ -465,5 +468,210 @@ func TestAllStopNextStep_NeverCarriesFreeText(t *testing.T) {
 				t.Fatalf("next_step %q carries free text %q", ns, marker)
 			}
 		}
+	}
+}
+
+// The three server-authored release_by rules (backend
+// server/repository_all_stop.go allStopReleaseRule, allStopReleaseRuleWatch,
+// allStopReleaseRuleOwnerWithheld), copied verbatim: the MCP relays whichever
+// the backend sends, unchanged.
+const (
+	allStopTestRuleHuman = "the human who engaged the stop, from the stop's own partition; " +
+		"or a captain-tier human (the sitting captain, or a human meeting the repository's " +
+		"strictest human gate predicate) in a partition the stop binds"
+	allStopTestRuleWatch = allStopTestRuleHuman + "; for a stop the officer of the watch engaged: " +
+		"the watch seat whose current grant generation engaged it, from the stop's own partition, " +
+		"in place of the human who engaged it"
+	allStopTestRuleOwnerWithheld = "the owner who engaged the stop, from the stop's own partition " +
+		"(a human, or the watch seat whose current grant generation engaged it); " +
+		"or a captain-tier human (the sitting captain, or a human meeting the repository's " +
+		"strictest human gate predicate) in a partition the stop binds"
+)
+
+// TestAllStopTool_StatusRelaysReleaseBy (#6185): the status result carries
+// release_by exactly as the backend sent it, for each of the three rules:
+// the rule text, the verb and owner_subjects in the backend's order (a
+// reversed order stays reversed; a withheld render names only the visible
+// owner). An unfrozen body carries no release_by and the result has none.
+// Counterfactual: dropping the out.ReleaseBy relay turns every frozen case
+// RED.
+func TestAllStopTool_StatusRelaysReleaseBy(t *testing.T) {
+	stopA, stopB := uuid.NewString(), uuid.NewString()
+	stops := `[{"stop_id":"` + stopA + `","engaged_at":"2026-12-01T10:00:00Z","expired":false,"binds_account":true,"binds_untenanted":true},` +
+		`{"stop_id":"` + stopB + `","engaged_at":"2026-12-01T11:00:00Z","expired":false,"binds_account":false,"binds_untenanted":true}]`
+	for _, tc := range []struct {
+		name   string
+		rule   string
+		owners []string
+	}{
+		{"human rule", allStopTestRuleHuman, []string{"github:alice"}},
+		{"watch rule, human then watch", allStopTestRuleWatch, []string{"github:alice", "watch/acme/widgets"}},
+		{"watch rule, watch then human", allStopTestRuleWatch, []string{"watch/acme/widgets", "github:alice"}},
+		{"owner withheld, only the visible human", allStopTestRuleOwnerWithheld, []string{"github:alice"}},
+		{"owner withheld, no visible owner", allStopTestRuleOwnerWithheld, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The backend's allStopReleaseBy field order: rule, verb,
+			// owner_subjects (omitempty).
+			const verb = "fishhawk_all_stop action=release (POST /v0/all-stop/release) with the stop_id and an acknowledgment of its reason"
+			rbJSON, _ := json.Marshal(struct {
+				Rule          string   `json:"rule"`
+				Verb          string   `json:"verb"`
+				OwnerSubjects []string `json:"owner_subjects,omitempty"`
+			}{tc.rule, verb, tc.owners})
+			body := `{"repo":"acme/widgets","frozen":true,"stops":` + stops + `,"release_by":` + string(rbJSON) + `,"notices":[]}`
+			_, r := newAllStopFakeBackend(t, http.StatusOK, body)
+			_, out, err := r.allStop(context.Background(), nil, AllStopInput{Action: "status", Repo: "acme/widgets"})
+			if err != nil {
+				t.Fatalf("allStop status: %v", err)
+			}
+			if out.ReleaseBy == nil {
+				t.Fatalf("release_by = nil, want the backend's %s", rbJSON)
+			}
+			if out.ReleaseBy.Rule != tc.rule || out.ReleaseBy.Verb != verb || !slicesEqualStrings(out.ReleaseBy.OwnerSubjects, tc.owners) {
+				t.Fatalf("release_by = %+v, want exactly %s", out.ReleaseBy, rbJSON)
+			}
+			got, _ := json.Marshal(out.ReleaseBy)
+			if string(got) != string(rbJSON) {
+				t.Fatalf("release_by re-encodes as %s, want the backend's bytes %s", got, rbJSON)
+			}
+		})
+	}
+	t.Run("not frozen", func(t *testing.T) {
+		_, r := newAllStopFakeBackend(t, http.StatusOK, `{"repo":"acme/widgets","frozen":false,"stops":[],"notices":[]}`)
+		_, out, err := r.allStop(context.Background(), nil, AllStopInput{Action: "status", Repo: "acme/widgets"})
+		if err != nil {
+			t.Fatalf("allStop status: %v", err)
+		}
+		if out.ReleaseBy != nil {
+			t.Fatalf("release_by = %+v on an unfrozen read, want absent", out.ReleaseBy)
+		}
+		if b, _ := json.Marshal(out); strings.Contains(string(b), "release_by") {
+			t.Fatalf("output %s carries release_by on an unfrozen read", b)
+		}
+	})
+}
+
+// slicesEqualStrings is slices.Equal treating nil and empty alike.
+func slicesEqualStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestAllStopNextStep_NamesReleaseRule (#6185): a frozen status next_step
+// names release_by.rule (server-authored, naming no subject) and never an
+// owner subject; without release_by (an older backend) it keeps the human
+// rule. Counterfactual: dropping the release_by branch turns the watch and
+// withheld cases RED.
+func TestAllStopNextStep_NamesReleaseRule(t *testing.T) {
+	stop := allStopVisibleStop{AllStopStop: AllStopStop{StopID: allStopTestStopID}}
+	for _, rule := range []string{allStopTestRuleHuman, allStopTestRuleWatch, allStopTestRuleOwnerWithheld} {
+		ns := allStopNextStep(AllStopOutput{
+			Action: "status", Repo: "acme/widgets", Frozen: true, Stops: []allStopVisibleStop{stop},
+			ReleaseBy: &AllStopReleaseBy{Rule: rule, Verb: "v", OwnerSubjects: []string{"OWN-91ab"}},
+		})
+		if !strings.Contains(ns, "release_by.rule: "+rule) {
+			t.Errorf("next_step = %q, want it to name release_by.rule %q", ns, rule)
+		}
+		if strings.Contains(ns, "OWN-91ab") {
+			t.Errorf("next_step = %q carries an owner subject", ns)
+		}
+	}
+	legacy := allStopNextStep(AllStopOutput{Action: "status", Repo: "acme/widgets", Frozen: true, Stops: []allStopVisibleStop{stop}})
+	if !strings.Contains(legacy, "the human who engaged it, or a captain-tier human") || strings.Contains(legacy, "release_by.rule") {
+		t.Errorf("next_step without release_by = %q, want the human rule", legacy)
+	}
+}
+
+// TestAllStopRepoValid_MirrorsBackend (#6185, approval conditions 7 and 14):
+// allStopRepoValid answers the backend's per-input-shape table
+// (server/repository_all_stop_verbs.go allStopValidRepo): a TWO-segment input
+// is decided by the owner/name rule, so `group/..` stays admitted; every
+// other input by the watch-seat grammar, so group/sub/project is admitted and
+// `a/b/..`, `a//b`, `a/./b` are refused. The production code mirrors the
+// grammar locally (no watchseat import); this test pins
+// allStopNestedRepoValid to watchseat.ValidateRepository over a corpus, so a
+// grammar change on either side fails here. Counterfactuals: replacing the
+// nested rule with a segment count (`strings.Count(repo, "/") >= 2`) admits
+// `a/b/..` (RED); dropping the '..' segment check from the mirror diverges
+// from watchseat (RED).
+func TestAllStopRepoValid_MirrorsBackend(t *testing.T) {
+	for _, tc := range []struct {
+		repo string
+		want bool
+	}{
+		{"acme/widgets", true},
+		{"group/sub/project", true},
+		{"group/sub/deeper/project", true},
+		{"Group.1/sub_2/pro-ject", true},
+		{"group/..", true}, // two segments: the owner/name rule decides, as today
+		{"group/.", true},
+		{"../x", true},
+		{"a/b/..", false},
+		{"a/../b", false},
+		{"a//b", false},
+		{"a/./b", false},
+		{"a/b/", false},
+		{"/a/b", false},
+		{"a/b c/d", false},
+		{"a/b/c d", false},
+		{"widgets", false},
+		{"", false},
+		{"/", false},
+		{"a/", false},
+		{"/b", false},
+		{"ac me/widgets", false}, // stricter than the backend's exact-text rule: never wider
+		{"a/" + strings.Repeat("b", 254) + "/c", false},
+	} {
+		if got := allStopRepoValid(tc.repo); got != tc.want {
+			t.Errorf("allStopRepoValid(%q) = %v, want %v", tc.repo, got, tc.want)
+		}
+	}
+	corpus := []string{
+		"", "a", "a/b", "a/b/c", "a/b/c/d", "a//b", "a/b/", "/a/b", "a/./b", "a/../b", "a/b/..", "a/b/.",
+		"./a/b", "../a/b", "group/..", "a/.../b", "a/..b/c", "a/b./c", "a/b c/d", "a/b\tc/d", "a/b+c/d",
+		"a/b%2Fc/d", "a/é/b", "A-Z/0-9/._-", "a/b/c/" + strings.Repeat("x", 249), "a/b/c/" + strings.Repeat("x", 250),
+		strings.Repeat("a/", 127) + "a", strings.Repeat("a/", 128) + "a",
+	}
+	for _, repo := range corpus {
+		if got, want := allStopNestedRepoValid(repo), watchseat.ValidateRepository(repo) == nil; got != want {
+			t.Errorf("allStopNestedRepoValid(%q) = %v, watchseat.ValidateRepository admits = %v: the local mirror drifted from the backend grammar", repo, got, want)
+		}
+	}
+	if allStopNestedRepoMaxLen != watchseat.MaxRepositoryLen {
+		t.Errorf("allStopNestedRepoMaxLen = %d, want watchseat.MaxRepositoryLen %d", allStopNestedRepoMaxLen, watchseat.MaxRepositoryLen)
+	}
+}
+
+// TestAllStopRefusalHint_WatchCodes (#6185): every watch all-stop refusal
+// the backend serves has a remedy hint, and all_stop_release_forbidden names
+// the watch owner path. Counterfactual: deleting any case returns "" (RED).
+func TestAllStopRefusalHint_WatchCodes(t *testing.T) {
+	for code, want := range map[string]string{
+		"watch_all_stop_expiry_required":     "details.latest_expires_at",
+		"watch_all_stop_expiry_too_far":      "never clamped",
+		"watch_all_stop_not_owned":           "current grant generation",
+		"watch_notice_audience_unverifiable": "recorded nothing",
+		"watch_all_stop_bound_invalid":       "FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY",
+		"all_stop_release_forbidden":         "the watch seat whose current grant generation engaged it",
+		"validation_failed":                  "group/sub/project",
+	} {
+		if hint := allStopRefusalHint(code); !strings.Contains(hint, want) {
+			t.Errorf("allStopRefusalHint(%q) = %q, want it to contain %q", code, hint, want)
+		}
+	}
+	// Each reaches the caller through the tool error.
+	_, r := newAllStopFakeBackend(t, http.StatusBadRequest, `{"error":{"code":"watch_all_stop_expiry_too_far","message":"refused"}}`)
+	_, _, err := r.allStop(context.Background(), nil, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r", ExpiresAt: time.Now().Add(72 * time.Hour).UTC().Format(time.RFC3339)})
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.Code != "watch_all_stop_expiry_too_far" || !strings.Contains(err.Error(), "never clamped") {
+		t.Fatalf("err = %v, want the 400 watch_all_stop_expiry_too_far with its hint", err)
 	}
 }

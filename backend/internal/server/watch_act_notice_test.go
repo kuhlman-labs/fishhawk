@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -59,12 +60,24 @@ func (r *watchActSeqReader) ReadAfterSequence(_ context.Context, p audit.Sequenc
 		if p.ActorSubjectPrefix != "" && (e.ActorSubject == nil || !strings.HasPrefix(*e.ActorSubject, p.ActorSubjectPrefix)) {
 			continue
 		}
-		out = append(out, e)
+		out = append(out, runlessView(e))
 		if len(out) == p.Limit {
 			break
 		}
 	}
 	return out, nil
+}
+
+// runlessView returns e as the Postgres reader returns a GLOBAL-chain row:
+// a row seeded on the uuid.Nil chain (seedAllStopAct) reads back with a nil
+// RunID. Every other row is returned as is.
+func runlessView(e *audit.Entry) *audit.Entry {
+	if e.RunID == nil || *e.RunID != uuid.Nil {
+		return e
+	}
+	c := *e
+	c.RunID = nil
+	return &c
 }
 
 // watchActLog captures the server's log records.
@@ -2186,5 +2199,446 @@ func TestWatchActNoticeSweep_DurableBackoffDoesNotPinFloor(t *testing.T) {
 		if q.RunID == p && q.ActSequence != a1.Sequence {
 			t.Fatalf("p's read floored on %d, want %d", q.ActSequence, a1.Sequence)
 		}
+	}
+}
+
+// --- repository all-stop acts (#6185, ADR-151 D5) ---------------------------
+
+const (
+	allStopNoticeStopID = "5d1c0a7e-6185-4c2b-9a11-0000000000a1"
+	allStopNoticeActor  = "watch/o/r"
+)
+
+// allStopNoticeExpiry is the stop's (original) expiry the fixtures record.
+// It carries fractional seconds (6bd0f1e6): a whole-second render would
+// drop them, and the parsed notice expiry would no longer equal it.
+var allStopNoticeExpiry = time.Date(2026, 12, 3, 9, 30, 0, 750_000_000, time.UTC)
+
+// seedAllStopAct appends an all-stop act BY CONSTRUCTION as a RUN-LESS
+// global-chain row: the payload is the real allstop.Event.Payload() shape
+// (watch fields set only when watch is true), seeded on the uuid.Nil chain so
+// the in-memory sequence reader returns it with a nil RunID (runlessView).
+// It returns the run-less view of the row.
+func (w *watchActFixture) seedAllStopAct(t *testing.T, category, actor string, ts time.Time, reason string, watch bool, noticeRuns []uuid.UUID) *audit.Entry {
+	t.Helper()
+	exp := allStopNoticeExpiry
+	ev := allstop.Event{Kind: category, Repo: "o/r", StopID: allStopNoticeStopID}
+	switch category {
+	case allstop.CategoryEngaged:
+		ev.Reason, ev.OwnerSubject, ev.OwnerKind, ev.ExpiresAt = reason, actor, string(actorKindForSubject(actor)), &exp
+	case allstop.CategoryReleased:
+		ev.ReleaserSubject, ev.ReleaserKind, ev.ReleaseBasis = actor, string(actorKindForSubject(actor)), allstop.BasisOwner
+		ev.StopReason, ev.Acknowledgment = reason, "ack "+reason
+		if watch {
+			ev.StopExpiresAt = &exp
+		}
+	}
+	if watch {
+		ev.SeatID, ev.SeatGeneration, ev.NoticeRuns = "seat-7", 3, noticeRuns
+	}
+	raw, err := ev.Payload()
+	if err != nil {
+		t.Fatalf("all-stop payload: %v", err)
+	}
+	if !watch && len(noticeRuns) > 0 {
+		// A human row carries no notice_runs; inject them to prove the actor
+		// gate, not the payload, decides.
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		runs := make([]string, 0, len(noticeRuns))
+		for _, id := range noticeRuns {
+			runs = append(runs, id.String())
+		}
+		m["notice_runs"] = runs
+		raw, _ = json.Marshal(m)
+	}
+	return runlessView(w.aud.seed(t, uuid.Nil, category, ts, actor, json.RawMessage(raw)))
+}
+
+// noticeRoles returns rcpt's watch_act_notice roles for act.
+func (w *watchActFixture) noticeRoles(rcpt uuid.UUID, actSeq int64) map[string]int {
+	out := map[string]int{}
+	for _, e := range w.aud.rows(rcpt, CategoryWatchActNotice) {
+		var p watchActNoticePayload
+		if json.Unmarshal(e.Payload, &p) == nil && p.ActSequence == actSeq {
+			out[p.Role]++
+		}
+	}
+	return out
+}
+
+// detailBody is a notice detail without its dedupe_key line (the only line
+// that differs between recipients).
+func detailBody(detail string) string {
+	if i := strings.LastIndex(detail, "\ndedupe_key: "); i >= 0 {
+		return detail[:i]
+	}
+	return detail
+}
+
+// TestWatchActFrom_AllStopRunlessActs (#6185 step 6): a RUN-LESS row is a
+// watch act only for the two all-stop categories by a watch actor; its
+// recipients are notice_runs only (deduplicated, invalid ids skipped, never
+// capped) with role bound for EVERY recipient, the nil uuid included. A
+// run-less promotion row, a human engage and a HUMAN release of a
+// watch-engaged stop owe nothing (crew.md: only a watch actor's act is a
+// watch act). Counterfactuals: drop the all-stop arm of the run-less check ->
+// the watch rows are refused; drop the all-stop role case -> the nil-uuid
+// recipient reads promoted.
+func TestWatchActFrom_AllStopRunlessActs(t *testing.T) {
+	w := newWatchActFixture(t)
+	a, b := uuid.New(), uuid.New()
+	runs := []uuid.UUID{a, b, a, uuid.Nil}
+	for _, cat := range []string{allstop.CategoryEngaged, allstop.CategoryReleased} {
+		e := w.seedAllStopAct(t, cat, allStopNoticeActor, w.clock(), "stop it", true, runs)
+		var m map[string]any
+		_ = json.Unmarshal(e.Payload, &m)
+		m["notice_runs"] = append(m["notice_runs"].([]any), "not-a-run-id")
+		e.Payload, _ = json.Marshal(m)
+		act, ok := watchActFrom(e)
+		if !ok {
+			t.Fatalf("%s: a run-less watch all-stop row is not a watch act", cat)
+		}
+		if want := []uuid.UUID{a, b, uuid.Nil}; !reflectEqualIDs(act.recipients, want) {
+			t.Fatalf("%s: recipients = %v, want notice_runs deduplicated %v", cat, act.recipients, want)
+		}
+		if act.invalid != 1 {
+			t.Fatalf("%s: invalid = %d, want 1", cat, act.invalid)
+		}
+		for _, r := range act.recipients {
+			if got := act.role(r); got != watchActRoleBound {
+				t.Fatalf("%s: role(%s) = %q, want bound", cat, r, got)
+			}
+		}
+		if act.stopID != allStopNoticeStopID || act.expiresAt == nil || !act.expiresAt.Equal(allStopNoticeExpiry) {
+			t.Fatalf("%s: stop_id=%q expires=%v, want %s and the stop's original expiry", cat, act.stopID, act.expiresAt, allStopNoticeStopID)
+		}
+		if act.reason != "" {
+			t.Fatalf("%s: an all-stop act decoded its reason %q; it must never be carried", cat, act.reason)
+		}
+	}
+	// A run-less promotion row by a watch actor owes nothing.
+	promo := runlessView(w.aud.seed(t, uuid.Nil, CategoryMergeQueuePromoted, w.clock(), allStopNoticeActor,
+		map[string]any{"notice_runs": []string{a.String()}, "seat_id": "seat-7"}))
+	if _, ok := watchActFrom(promo); ok {
+		t.Fatal("a run-less promotion row was admitted as a watch act")
+	}
+	// A human engage and a human release of a watch-engaged stop owe nothing.
+	for _, cat := range []string{allstop.CategoryEngaged, allstop.CategoryReleased} {
+		e := w.seedAllStopAct(t, cat, "github:captain", w.clock(), "stop it", false, []uuid.UUID{a, b})
+		if _, ok := watchActFrom(e); ok {
+			t.Fatalf("a human %s row was admitted as a watch act", cat)
+		}
+		if _, err := w.s.deliverWatchActNotices(context.Background(), e, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(w.sender.all()); n != 0 || len(w.aud.rows(a, CategoryWatchActNotice)) != 0 {
+		t.Fatalf("human all-stop rows owed notices: sends = %d", n)
+	}
+}
+
+func reflectEqualIDs(got, want []uuid.UUID) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// assertAllStopNotice checks one all-stop notice: the closed-vocabulary
+// summary, the reason BY REFERENCE, stop_id, the expiry, the rule, the
+// dedupe_key last line, evidence exactly [act, recipient], no other run id
+// and no reason text.
+func assertAllStopNotice(t *testing.T, s holdNoticeSent, act *audit.Entry, rcpt uuid.UUID, summary, rule, reason string, others []uuid.UUID) {
+	t.Helper()
+	m := s.msg
+	if m.Type != crewmessage.TypeNotice || m.SenderRole != crewmessage.RoleWatch || m.RecipientRole != crewmessage.RoleOperator || m.Anchor.RunID != rcpt.String() {
+		t.Fatalf("notice to %s: type/roles/anchor = %s/%s/%s/%s", rcpt, m.Type, m.SenderRole, m.RecipientRole, m.Anchor.RunID)
+	}
+	if m.Payload.Summary != summary {
+		t.Fatalf("summary = %q\nwant %q", m.Payload.Summary, summary)
+	}
+	// The recipient-parsed expiry equals the persisted instant (engage:
+	// expires_at; release: the original stop_expires_at), to the nanosecond.
+	var shown string
+	for _, line := range strings.Split(m.Payload.Detail, "\n") {
+		if v, ok := strings.CutPrefix(line, "expires_at: "); ok {
+			shown = v
+		}
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, shown); err != nil || !parsed.Equal(allStopNoticeExpiry) {
+		t.Fatalf("notice expires_at %q parses to %v (%v), want the persisted instant %v", shown, parsed, err, allStopNoticeExpiry.Format(time.RFC3339Nano))
+	}
+	want := "actor: " + allStopNoticeActor +
+		"\nreason: by reference: read audit entry " + holdNoticeItoa(act.Sequence) +
+		"\nstop_id: " + allStopNoticeStopID +
+		"\nexpires_at: " + allStopNoticeExpiry.Format(time.RFC3339Nano) +
+		"\nrelease_rule: " + rule +
+		"\ndedupe_key: " + watchActNoticeKey(act.Sequence, rcpt)
+	if m.Payload.Detail != want {
+		t.Fatalf("detail =\n%s\nwant\n%s", m.Payload.Detail, want)
+	}
+	if len(m.Evidence) != 2 || m.Evidence[0].Kind != crewmessage.EvidenceAuditEntry || m.Evidence[0].Ref != holdNoticeItoa(act.Sequence) ||
+		m.Evidence[1].Kind != crewmessage.EvidenceRun || m.Evidence[1].Ref != rcpt.String() {
+		t.Fatalf("evidence = %+v, want [audit_entry %d, run %s]", m.Evidence, act.Sequence, rcpt)
+	}
+	if strings.Contains(s.raw, reason) {
+		t.Fatalf("notice to %s carries the reason inline: %s", rcpt, s.raw)
+	}
+	for _, o := range others {
+		if o != rcpt && strings.Contains(s.raw, o.String()) {
+			t.Fatalf("notice to %s names another run %s: %s", rcpt, o, s.raw)
+		}
+	}
+	if s.params.Actor.Subject != allStopNoticeActor {
+		t.Fatalf("mailbox actor = %+v, want the seat subject", s.params.Actor)
+	}
+}
+
+// TestWatchActNotice_AllStopEngageContent (#6185 step 6, V4 / #6019 T4): every
+// bound run's engage notice carries the reason BY REFERENCE, never inline
+// (the reason names a foreign run), plus stop_id, expires_at and the watch
+// release rule; evidence is exactly [act, recipient]; each claim row records
+// role bound. Counterfactual: route all-stop acts through the promotion text
+// -> no stop_id, expiry or rule.
+func TestWatchActNotice_AllStopEngageContent(t *testing.T) {
+	w := newWatchActFixture(t)
+	foreign := uuid.New()
+	bound := newRunIDs(3)
+	reason := "SECRET-REASON freeze while run " + foreign.String() + " is investigated"
+	act := w.seedAllStopAct(t, allstop.CategoryEngaged, allStopNoticeActor, w.clock(), reason, true, bound)
+	if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := w.sentTo()
+	if len(got) != len(bound) {
+		t.Fatalf("notices reached %d runs, want %d", len(got), len(bound))
+	}
+	summary := "watch act watch_all_stop_engage: repository all stop " + allStopNoticeStopID + " binds this run's repository (seat seat-7)"
+	for _, rcpt := range bound {
+		if len(got[rcpt.String()]) != 1 {
+			t.Fatalf("run %s got %d notices, want 1", rcpt, len(got[rcpt.String()]))
+		}
+		assertAllStopNotice(t, got[rcpt.String()][0], act, rcpt, summary, allStopReleaseRuleWatch, "SECRET-REASON", append([]uuid.UUID{foreign}, bound...))
+		if roles := w.noticeRoles(rcpt, act.Sequence); roles[watchActRoleBound] != 2 || len(roles) != 1 {
+			t.Fatalf("run %s notice rows roles = %v, want claimed + sent with role bound", rcpt, roles)
+		}
+	}
+}
+
+// TestWatchActNotice_AllStopReleaseContent: a watch release's notice carries
+// the stop's ORIGINAL expiry (stop_expires_at; the release row has no
+// expires_at) and the release statement, reason by reference.
+// Counterfactual: read the release's expiry from expires_at -> "none
+// recorded".
+func TestWatchActNotice_AllStopReleaseContent(t *testing.T) {
+	w := newWatchActFixture(t)
+	bound := newRunIDs(2)
+	act := w.seedAllStopAct(t, allstop.CategoryReleased, allStopNoticeActor, w.clock(), "SECRET-REASON thaw", true, bound)
+	if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := w.sentTo()
+	summary := "watch act watch_all_stop_release: repository all stop " + allStopNoticeStopID + " was released by the watch (seat seat-7)"
+	for _, rcpt := range bound {
+		if len(got[rcpt.String()]) != 1 {
+			t.Fatalf("run %s got %d notices, want 1", rcpt, len(got[rcpt.String()]))
+		}
+		assertAllStopNotice(t, got[rcpt.String()][0], act, rcpt, summary, watchAllStopReleasedRule, "SECRET-REASON", bound)
+	}
+}
+
+// TestWatchActNotice_AllStopEveryRecipient: 250 bound runs each get exactly
+// one notice in one inline pass: the audience is never capped.
+func TestWatchActNotice_AllStopEveryRecipient(t *testing.T) {
+	w := newWatchActFixture(t)
+	bound := newRunIDs(250)
+	act := w.seedAllStopAct(t, allstop.CategoryEngaged, allStopNoticeActor, w.clock(), "r", true, bound)
+	rep, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := w.sentTo()
+	if len(got) != 250 || rep.Claims != 250 {
+		t.Fatalf("notices reached %d runs (claims %d), want 250", len(got), rep.Claims)
+	}
+	for _, rcpt := range bound {
+		if len(got[rcpt.String()]) != 1 {
+			t.Fatalf("run %s got %d notices, want exactly 1", rcpt, len(got[rcpt.String()]))
+		}
+	}
+}
+
+// TestWatchActNoticeSweep_AllStopActRebuiltAfterRestart: the inline pass
+// fails one recipient's send; a FRESH sweep state (a restart: nothing in
+// memory) derives the owed pair from the run-less act row alone and sends it
+// with the same summary and detail (bar the dedupe_key line) the inline pass
+// sent the others. Counterfactual: leave the all-stop categories out of
+// watchActCategories -> the sweep never reads the act and the pair stays owed.
+func TestWatchActNoticeSweep_AllStopActRebuiltAfterRestart(t *testing.T) {
+	w := newWatchActFixture(t)
+	bound := newRunIDs(3)
+	act := w.seedAllStopAct(t, allstop.CategoryEngaged, allStopNoticeActor, w.clock(), "r", true, bound)
+	w.sender.fail = 1
+	if _, err := w.s.deliverWatchActNotices(context.Background(), act, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	sent := w.sentTo()
+	var owed uuid.UUID
+	for _, r := range bound {
+		if len(sent[r.String()]) == 0 {
+			owed = r
+		}
+	}
+	if owed == uuid.Nil || len(sent) != 2 {
+		t.Fatalf("inline pass sent %d, want 2 with one owed", len(sent))
+	}
+	w.advance(10 * time.Minute)
+	tick := w.sweepOnce(newWatchActSweepState())
+	got := w.sentTo()[owed.String()]
+	if len(got) != 1 || tick.Claims != 1 {
+		t.Fatalf("restarted sweep: owed run got %d notices (claims %d), want 1", len(got), tick.Claims)
+	}
+	ref := w.sentTo()[bound[0].String()][0]
+	if owed == bound[0] {
+		ref = w.sentTo()[bound[1].String()][0]
+	}
+	if got[0].msg.Payload.Summary != ref.msg.Payload.Summary || detailBody(got[0].msg.Payload.Detail) != detailBody(ref.msg.Payload.Detail) {
+		t.Fatalf("rebuilt notice differs:\n%q / %q\nwant\n%q / %q", got[0].msg.Payload.Summary, got[0].msg.Payload.Detail,
+			ref.msg.Payload.Summary, ref.msg.Payload.Detail)
+	}
+	if ph := w.phases(owed, act.Sequence); ph[holdNoticePhaseSent] != 1 {
+		t.Fatalf("owed run phases = %v, want sent", ph)
+	}
+}
+
+// watchActSeqRecorder records every sequence read's params.
+type watchActSeqRecorder struct {
+	inner  audit.SequenceReader
+	mu     sync.Mutex
+	params []audit.SequenceReadParams
+}
+
+func (r *watchActSeqRecorder) ReadAfterSequence(ctx context.Context, p audit.SequenceReadParams) ([]*audit.Entry, error) {
+	r.mu.Lock()
+	r.params = append(r.params, p)
+	r.mu.Unlock()
+	return r.inner.ReadAfterSequence(ctx, p)
+}
+
+// TestWatchActNoticeSweep_AllStopOldActBeyondAnyWindow (C2): an all-stop act
+// a year old, followed by more than one page of other audit rows, is still
+// owed: the act read starts at sequence 0 with every registered category,
+// both all-stop ones included, and no lookback. Counterfactual: leave the
+// all-stop categories out of the registry -> the old act is never seen.
+func TestWatchActNoticeSweep_AllStopOldActBeyondAnyWindow(t *testing.T) {
+	w := newWatchActFixture(t)
+	rec := &watchActSeqRecorder{inner: w.seq}
+	w.s.cfg.AuditSequence = rec
+	old := uuid.New()
+	act := w.seedAllStopAct(t, allstop.CategoryEngaged, allStopNoticeActor, w.clock().Add(-365*24*time.Hour), "r", true, []uuid.UUID{old})
+	for i := 0; i < watchActNoticeSweepPageLimit+5; i++ {
+		p := uuid.New()
+		w.seedNotice(t, p, w.clock(), watchActNoticePayload{Phase: holdNoticePhaseSent, ActSequence: 1 << 40, CrewSequence: 1})
+		w.aud.seed(t, p, CategoryMergeQueuePromoted, w.clock(), "user:alice", map[string]any{"notice_runs": []string{}})
+	}
+	w.sweepOnce(newWatchActSweepState())
+	if got := w.sentTo()[old.String()]; len(got) != 1 {
+		t.Fatalf("the year-old all-stop act's recipient got %d notices, want 1", len(got))
+	}
+	if ph := w.phases(old, act.Sequence); ph[holdNoticePhaseSent] != 1 {
+		t.Fatalf("phases = %v, want sent", ph)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	first := rec.params[0]
+	cats := map[string]bool{}
+	for _, c := range first.Categories {
+		cats[c] = true
+	}
+	if first.After != 0 || !cats[allstop.CategoryEngaged] || !cats[allstop.CategoryReleased] {
+		t.Fatalf("first act read = %+v, want After 0 with both all-stop categories", first)
+	}
+}
+
+// TestWatchActNotice_AllStopInventoryFold (approval condition 6): the
+// rollback NOTICE INVENTORY classifies each (act, recipient) with the
+// engine's own fold over the WHOLE history: SENT and REFUSED are terminal,
+// everything else is OWED (no row, a live claim, an expired lease, a failed
+// row). A refused obligation stays refused even when a later failed row
+// follows. The manual-send list is exactly the owed set.
+func TestWatchActNotice_AllStopInventoryFold(t *testing.T) {
+	w := newWatchActFixture(t)
+	t0 := w.clock().Add(-time.Hour)
+	cases := []struct {
+		name string
+		rows []watchActNoticePayload
+		at   []time.Time
+		want string
+	}{
+		{name: "no row", want: "owed"},
+		{name: "claimed, lease live", rows: []watchActNoticePayload{{Phase: holdNoticePhaseClaimed, Attempt: 1}}, at: []time.Time{w.clock()}, want: "owed"},
+		{name: "claimed, lease expired", rows: []watchActNoticePayload{{Phase: holdNoticePhaseClaimed, Attempt: 1}}, at: []time.Time{t0}, want: "owed"},
+		{name: "failed", rows: []watchActNoticePayload{{Phase: holdNoticePhaseClaimed, Attempt: 1}, {Phase: holdNoticePhaseFailed, Attempt: 1, ErrorClass: holdNoticeErrorClassSend}},
+			at: []time.Time{t0, t0}, want: "owed"},
+		{name: "failed then sent", rows: []watchActNoticePayload{{Phase: holdNoticePhaseClaimed, Attempt: 1}, {Phase: holdNoticePhaseFailed, Attempt: 1, ErrorClass: holdNoticeErrorClassSend},
+			{Phase: holdNoticePhaseClaimed, Attempt: 2}, {Phase: holdNoticePhaseSent, Attempt: 2, CrewSequence: 9}},
+			at: []time.Time{t0, t0, t0.Add(time.Minute), t0.Add(time.Minute)}, want: "sent"},
+		{name: "sent", rows: []watchActNoticePayload{{Phase: holdNoticePhaseClaimed, Attempt: 1}, {Phase: holdNoticePhaseSent, Attempt: 1, CrewSequence: 3}},
+			at: []time.Time{t0, t0}, want: "sent"},
+		{name: "refused", rows: []watchActNoticePayload{{Phase: holdNoticePhaseClaimed, Attempt: 1}, {Phase: noticePhaseRefused, Attempt: 1, ErrorClass: holdNoticeErrorClassInvalid}},
+			at: []time.Time{t0, t0}, want: "refused"},
+		{name: "refused then latest failed", rows: []watchActNoticePayload{{Phase: holdNoticePhaseClaimed, Attempt: 1}, {Phase: noticePhaseRefused, Attempt: 1, ErrorClass: holdNoticeErrorClassInvalid},
+			{Phase: holdNoticePhaseClaimed, Attempt: 2}, {Phase: holdNoticePhaseFailed, Attempt: 2, ErrorClass: holdNoticeErrorClassSend}},
+			at: []time.Time{t0, t0, t0.Add(time.Minute), t0.Add(time.Minute)}, want: "refused"},
+	}
+	recipients := newRunIDs(len(cases))
+	act := w.seedAllStopAct(t, allstop.CategoryEngaged, allStopNoticeActor, t0.Add(-time.Minute), "r", true, recipients)
+	var wantOwed []uuid.UUID
+	for i, tc := range cases {
+		var claim int64
+		for j, p := range tc.rows {
+			p.ActSequence, p.ActCategory = act.Sequence, allstop.CategoryEngaged
+			if p.Phase != holdNoticePhaseClaimed {
+				p.ClaimSequence = claim
+			}
+			e := w.seedNotice(t, recipients[i], tc.at[j], p)
+			if p.Phase == holdNoticePhaseClaimed {
+				claim = e.Sequence
+			}
+		}
+		if tc.want == "owed" {
+			wantOwed = append(wantOwed, recipients[i])
+		}
+	}
+	inventory := func(rcpt uuid.UUID) string {
+		st := watchActNoticeStateOf(w.aud.rows(rcpt, CategoryWatchActNotice), act.Sequence)
+		switch {
+		case st.sent:
+			return "sent"
+		case st.refused:
+			return "refused"
+		case st.owed():
+			return "owed"
+		}
+		return "?"
+	}
+	var manual []uuid.UUID
+	for i, tc := range cases {
+		got := inventory(recipients[i])
+		if got != tc.want {
+			t.Fatalf("%s: inventory = %s, want %s", tc.name, got, tc.want)
+		}
+		if got == "owed" {
+			manual = append(manual, recipients[i])
+		}
+	}
+	if !reflectEqualIDs(manual, wantOwed) {
+		t.Fatalf("manual-send list = %v, want exactly the owed set %v", manual, wantOwed)
 	}
 }

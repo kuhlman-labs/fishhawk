@@ -211,6 +211,9 @@ var wantRoutes = []Route{
 	{"POST", "/v0/runs/{run_id}/dispatch-hold", "hold_dispatch", StatusLive, BindingRunPath},
 	{"POST", "/v0/stages/{stage_id}/concurrency/promote", "promotion", StatusLive, BindingPayload},
 	{"POST", "/v0/runs/{run_id}/merge-queue/promote", "promotion", StatusLive, BindingRunPath},
+	{"GET", "/v0/all-stop", "all_stop", StatusPending, BindingPayload},
+	{"POST", "/v0/all-stop/engage", "all_stop", StatusPending, BindingPayload},
+	{"POST", "/v0/all-stop/release", "all_stop", StatusPending, BindingPayload},
 	{"POST", "/v0/specialist-jobs", "verification_jobs", StatusPending, BindingPayload},
 }
 
@@ -223,6 +226,7 @@ var wantTools = []Tool{
 	{"fishhawk_hold_dispatch", "hold_dispatch", StatusLive},
 	{"fishhawk_promote_queued_stage", "promotion", StatusLive},
 	{"fishhawk_promote_merge_queue_entry", "promotion", StatusLive},
+	{"fishhawk_all_stop", "all_stop", StatusPending},
 }
 
 func TestAllowLists_Pinned(t *testing.T) {
@@ -565,6 +569,32 @@ func TestMatchRoute_PromotionLiveUnderGrantOnly(t *testing.T) {
 	}
 }
 
+// TestMatchRoute_AllStopPendingUnderGrant pins the watch all-stop entries
+// (#6185, ADR-151 D2(b)/D5): the three routes and fishhawk_all_stop are
+// PENDING under all_stop and payload bound (the handlers' watch arm binds the
+// repo to the seat's repository), so a watch seat is refused
+// watch_verb_unavailable (watch_grant_not_held without the grant) until #6186
+// flips them live together. A neighbouring path never matches. Counterfactual:
+// flipping any of the four entries to StatusLive turns this RED.
+func TestMatchRoute_AllStopPendingUnderGrant(t *testing.T) {
+	for _, rq := range []string{"GET /v0/all-stop", "POST /v0/all-stop/engage", "POST /v0/all-stop/release"} {
+		method, path, _ := strings.Cut(rq, " ")
+		m, ok := MatchRoute(method, path)
+		if !ok || m.Route.Status != StatusPending || m.Route.Grant != GrantAllStop || m.Route.Binding != BindingPayload {
+			t.Errorf("MatchRoute(%s) = %+v, %v; want pending under all_stop, payload bound", rq, m.Route, ok)
+		}
+	}
+	for _, rq := range []string{"POST /v0/all-stop", "GET /v0/all-stop/engage", "GET /v0/all-stop/release", "POST /v0/all-stop/engage/", "DELETE /v0/all-stop"} {
+		method, path, _ := strings.Cut(rq, " ")
+		if m, ok := MatchRoute(method, path); ok {
+			t.Errorf("MatchRoute(%s) matched %s; want refused watch_route_forbidden", rq, m.Route)
+		}
+	}
+	if tool, ok := MatchTool("fishhawk_all_stop"); !ok || tool.Status != StatusPending || tool.Grant != GrantAllStop {
+		t.Errorf("MatchTool(fishhawk_all_stop) = %+v, %v; want pending under all_stop", tool, ok)
+	}
+}
+
 // TestPresentPendingToolForTest (approval condition L1): the seam presents a
 // PENDING grant-tagged tool through Tools() and MatchTool until restore, and
 // refuses an unknown grant, an empty name and a name already listed (so it
@@ -591,6 +621,7 @@ func TestPresentPendingToolForTest(t *testing.T) {
 	for _, c := range []struct{ name, grant string }{
 		{"fishhawk_hold_dispatch", GrantHoldDispatch}, // already listed: would shadow a live entry
 		{"fishhawk_list_audit", GrantAllStop},
+		{"fishhawk_all_stop", GrantAllStop}, // already listed pending: never re-presented
 		{name, "no_such_grant"},
 		{name, ""},
 		{"", GrantAllStop},

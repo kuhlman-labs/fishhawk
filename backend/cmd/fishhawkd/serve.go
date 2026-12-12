@@ -2243,6 +2243,10 @@ func runServe(args []string, logSink io.Writer) int {
 	mergeWindowOpenBound := fs.String("merge-window-open-bound",
 		envOr("FISHHAWKD_MERGE_WINDOW_OPEN_BOUND", server.DefaultMergeWindowOpenBound.String()),
 		"ADR-156 operator merge window open bound (#5753): how long a window may stay in effect before the server closes it open_bound_expired and admission resumes. A Go duration; default 15m. A per-request open_bound_seconds (60..86400) overrides it. A non-positive or unparseable value fails startup. Contract: backend/README.md.")
+	// ADR-151 D5 watch all-stop expiry bound (#6185): the register / resolve /
+	// apply seam lives in the server package (watch_all_stop_bound_flag.go)
+	// so a server test drives the same chain into server.New.
+	watchAllStopMaxExpiry := server.RegisterWatchAllStopMaxExpiry(fs, os.Getenv)
 	enableInvariantMonitor := fs.Bool("enable-invariant-monitor",
 		envOr("FISHHAWKD_ENABLE_INVARIANT_MONITOR", "false") == "true",
 		"start the self-consistency invariant monitor (#764); periodically auto-reconciles the safe {all stages terminal, run non-terminal} class and surfaces (audit + WARN log) the unrecoverable {review awaiting_approval, null pull_request_url on a push-and-open-pr run} class. Off by default to match the other tickers' dev-loop posture.")
@@ -2626,6 +2630,13 @@ func runServe(args []string, logSink io.Writer) int {
 		logger.Error("invalid merge-window open bound", slog.String("error", err.Error()))
 		return exitFailure
 	}
+	// ADR-151 D5 watch all-stop expiry bound (#6185), resolved before any
+	// database dial: an unparseable or non-positive bound refuses startup
+	// naming the flag, the env var and the value; never a silent default.
+	if _, err := watchAllStopMaxExpiry.Resolve(); err != nil {
+		logger.Error("invalid watch all-stop max expiry", slog.String("error", err.Error()))
+		return exitFailure
+	}
 
 	// OAuth token-mint authz minimum (E39.3 / #1708). Fail closed on an
 	// unrecognized tier rather than silently defaulting — a typo must not
@@ -2795,6 +2806,7 @@ func runServe(args []string, logSink io.Writer) int {
 	cfg.MergeQueueGateWait = gateWait
 	cfg.MergeWindowWaitBound = windowWaitBound
 	cfg.MergeWindowOpenBound = windowOpenBound
+	watchAllStopMaxExpiry.Apply(&cfg)
 	cfg.AcceptanceSpecProvisionerRepos = specProvisionerRepos
 
 	// Wire the MCP tool registry into the /mcp route (ADR-076 / #2390). The

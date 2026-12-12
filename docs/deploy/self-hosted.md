@@ -411,6 +411,42 @@ Cause and fix: E51.26 / [#4046](https://github.com/kuhlman-labs/fishhawk/issues/
 
 Owner: `runner/internal/gateiso/README.md` § "Runtime CLI credentials"; `runner/README.md` § "Gate isolation" (Runtime CLI credentials); `deploy/gate-image/README.md` for the default gate image.
 
+## Officer-of-the-watch all-stop expiry bound
+
+`FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` (flag `--watch-all-stop-max-expiry`,
+default `24h`) bounds how far ahead an officer-of-the-watch seat may set a
+repository all stop's `expires_at` (ADR-151 D5). A watch engage beyond it is
+refused `400 watch_all_stop_expiry_too_far`, never clamped; one without an
+`expires_at` is refused `400 watch_all_stop_expiry_required`. Human stops are
+not bounded by it. A non-positive or unparseable value refuses startup; an
+empty value is treated as unset. The watch all-stop routes stay pending until
+#6186, so the bound does not yet act in production. Contract:
+`backend/cmd/fishhawkd/README.md`.
+
+What the watch all-stop verbs do depends on the runtime database role. This
+section describes the outcomes; it does not ask you to change the role.
+
+- A role that row-level security does not filter (fishhawkd's runtime role
+  today, see `backend/internal/postgres/tenant.go`): an untenanted watch
+  engage or release reads every account's runs for its notice audience and
+  proceeds.
+- An RLS-enforced role (NOSUPERUSER NOBYPASSRLS): known residual H2 (#6191)
+  applies. Watch-notice delivery for a tenanted act stays owed, and a tenanted
+  watch refusal, including an expiry refusal, may write no
+  `watch_action_refused` audit row (it is logged only). An untenanted watch
+  engage is refused `503 watch_notice_audience_unverifiable` with nothing
+  recorded, because the act cannot read every account's runs to build its
+  notice audience. An untenanted watch release on fishhawkd's single database
+  pool (the shipped configuration, `backend/cmd/fishhawkd/serve.go`) is refused
+  earlier, `503 repository_all_stop_unavailable` from the stop's admission
+  read, also with nothing recorded. Only a deployment that reads admission on
+  a separate, unrestricted pool sees `watch_notice_audience_unverifiable` on
+  release.
+
+Both refusals fail closed by design. Granting the runtime role SUPERUSER or
+BYPASSRLS to avoid them widens every query the server runs and is not a
+remedy this guide offers.
+
 ## What stays untenanted
 
 CLI / bearer-token runs are not bound to an account: the account-scoped authz

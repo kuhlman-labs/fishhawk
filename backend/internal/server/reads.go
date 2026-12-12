@@ -898,6 +898,12 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
 	// anonymous caller, category-named read included.
 	entries = withholdAllStopFromAnonymous(entries, id)
+	// Untenanted repository all stop rows (#6185, ADR-151 D5; interim under
+	// ADR-106, #4599 registry flag follow-up): withheld from a TENANTED
+	// caller, whoever the actor, category-named read included. A behaviour
+	// change: a tenanted read:audit caller no longer reads untenanted HUMAN
+	// all-stop rows either.
+	entries = withholdUntenantedAllStopFromTenanted(entries, id)
 	entries = containCaptainRequestAuditEntries(entries) // ADR-159 D6 (#5936): captain_request_* payloads enveloped for every caller (captainrequest_audit.go)
 
 	page, nextCursor := pageOffset(entries, offset, limit)
@@ -1197,6 +1203,57 @@ func withholdAllStopFromAnonymous(entries []*audit.Entry, id Identity) []*audit.
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
 		if e != nil && (e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// withholdUntenantedAllStopFromTenanted drops EVERY untenanted (AccountID
+// nil) `repository_all_stop_engaged` and `repository_all_stop_released`
+// entry for a TENANTED caller (non-empty Identity.AccountID), whoever the
+// actor (#6185, ADR-151 D5). It keys on category and partition only: no
+// payload is decoded and no actor is tested, so a malformed row cannot leak
+// (fail closed). Why not actor-keyed: allstop.Release copies the stop's
+// reason into the release row's stop_reason, so a HUMAN release of an
+// untenanted watch-engaged stop writes a human-actor row carrying the
+// watch's reason, which may name another account's run; a watch-actor
+// predicate would hand that reason to a tenanted read:audit reader. It is
+// the audit-feed twin of allStopProseVisible, which already withholds an
+// untenanted stop's prose from every tenanted render.
+//
+// BEHAVIOUR CHANGE: a tenanted read:audit caller no longer reads untenanted
+// HUMAN all-stop rows on GET /v0/audit. It still learns each stop that
+// binds it (stop id, expiry, release rule) from its runs' all_stop block and
+// GET /v0/all-stop, whose prose was already withheld cross-partition. An
+// untenanted caller, and a tenanted caller's own partition, are unchanged.
+// The row is simply absent (no refusal), before pagination. The other audit
+// reads need no twin: GET /v0/audit/export and /v0/audit/export.csv list a
+// tenanted caller's run-less rows from its own account partition only
+// (callerRunlessScope), and GET /v0/runs/{id}/audit never carries a
+// run-less row.
+//
+// interim under ADR-106 (#4599 registry flag follow-up): the #4599 registry
+// flag MUST carry this tenant-partition rule (withhold an untenanted row of
+// these two categories from a tenanted reader) when it lands; a category-only
+// flag cannot express it. This withhold OUTLIVES a revert of #6185: rows
+// written while it was live outlive the revert, so a revert keeps five
+// files: this function and its call site (reads.go), its tests
+// (reads_test.go), the docs/endpoints.md bullet, the audit/categories.go
+// lines and audit/categories_test.go (TestKnownCategories_AllStopWatch).
+// Guarded by TestListGlobalAudit_TenantCannotReadUntenantedAllStopRows and
+// TestListGlobalAudit_UntenantedAllStopWithholdScope.
+//
+// It returns a NEW slice and never filters in place: the input may be a
+// repository's shared backing array.
+func withholdUntenantedAllStopFromTenanted(entries []*audit.Entry, id Identity) []*audit.Entry {
+	if id.AccountID == "" {
+		return entries
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if e != nil && e.AccountID == nil && (e.Category == allstop.CategoryEngaged || e.Category == allstop.CategoryReleased) {
 			continue
 		}
 		out = append(out, e)
