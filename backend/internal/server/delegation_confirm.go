@@ -20,6 +20,15 @@ package server
 // source contract (source=ref|run_cache, echoed, never silently switched) is
 // the delegation read's own (delegation_view.go).
 //
+// The confirmation chain folds the captain record, so all three routes key it
+// by the REPOSITORY's captain partition (#6207, Captain ruling D89), resolved
+// by captainRepoPartition before any spec read or filing: a resolution failure
+// is 503 captain_partition_unavailable; the GET refuses a tenanted caller of
+// another account with 403 account_forbidden (the ListRuns visibility rule);
+// confirm and lower refuse a caller whose partition differs from the
+// repository's with 409 captain_partition_mismatch, so no entry is appended
+// and no work item is filed across partitions.
+//
 // Long-form contract: backend/internal/server/README.md § "Delegation
 // confirmation".
 
@@ -225,6 +234,18 @@ func (s *Server) handleGetDelegationConfirmation(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
+	// The chain is read in the REPOSITORY's partition, and only by a caller
+	// that may see it: before any spec read, so a refusal costs no forge call.
+	part, err := s.captainRepoPartition(r.Context(), repo)
+	if err != nil {
+		s.writeCaptainPartitionUnavailable(w, r, repo, err)
+		return
+	}
+	if !captainPartitionVisible(identityAccountID(r.Context()), part.AccountID) {
+		s.writeError(w, r, http.StatusForbidden, "account_forbidden",
+			"this repository's captain record belongs to a different workspace account", nil)
+		return
+	}
 	q := r.URL.Query()
 	source, ok := s.normalizeDelegationSource(w, r, q.Get("source"))
 	if !ok {
@@ -235,7 +256,7 @@ func (s *Server) handleGetDelegationConfirmation(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	snap, err := s.cfg.DelegationConfirmStore.Read(r.Context(), identityAccountID(r.Context()), repo)
+	snap, err := s.cfg.DelegationConfirmStore.Read(r.Context(), part.AccountID, repo)
 	if err != nil {
 		s.writeDelegationConfirmError(w, r, err, nil)
 		return
@@ -316,16 +337,34 @@ func (s *Server) decodeDelegationBody(w http.ResponseWriter, r *http.Request, ds
 }
 
 // delegationWritePrelude is the shared head of both write verbs: scope, store,
-// repo prelude.
-func (s *Server) delegationWritePrelude(w http.ResponseWriter, r *http.Request) (string, bool) {
+// repo prelude, then the repository's captain partition (#6207, D89). A
+// resolution failure is 503 captain_partition_unavailable and a caller whose
+// partition is not the repository's is 409 captain_partition_mismatch (verb
+// names the refused verb in the remedy). Both refusals land BEFORE any spec
+// read, filing or append, so neither verb writes across partitions or on an
+// unresolved partition.
+func (s *Server) delegationWritePrelude(w http.ResponseWriter, r *http.Request, verb string) (string, RepoPartition, bool) {
 	if !s.requireWriteScope(w, r, scopeDelegationConfirmWrite) {
-		return "", false
+		return "", RepoPartition{}, false
 	}
 	if !s.delegationConfirmConfigured(w, r) {
-		return "", false
+		return "", RepoPartition{}, false
 	}
 	repo, _, ok := s.repoDashPrelude(w, r, false, false)
-	return repo, ok
+	if !ok {
+		return "", RepoPartition{}, false
+	}
+	part, err := s.captainRepoPartition(r.Context(), repo)
+	if err != nil {
+		s.writeCaptainPartitionUnavailable(w, r, repo, err)
+		return "", RepoPartition{}, false
+	}
+	caller := IdentityFrom(r.Context()).AccountID
+	if !captainCallerPartitionSame(caller, part.AccountID) {
+		s.writeCaptainPartitionMismatch(w, r, verb, repo, caller, part)
+		return "", RepoPartition{}, false
+	}
+	return repo, part, true
 }
 
 // handleDelegationConfirm serves POST .../delegation/confirm.
@@ -334,9 +373,11 @@ func (s *Server) delegationWritePrelude(w http.ResponseWriter, r *http.Request) 
 // identity (403 delegation_agent_identity_refused), not the captain (403
 // delegation_not_captain), vacant seat (409 delegation_no_captain), unknown
 // workflow (404 workflow_not_found), hash no longer current (409
-// delegation_hash_stale), and the store unwired (501).
+// delegation_hash_stale), the caller's partition not the repository's (409
+// captain_partition_mismatch), the partition unresolvable (503
+// captain_partition_unavailable), and the store unwired (501).
 func (s *Server) handleDelegationConfirm(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.delegationWritePrelude(w, r)
+	repo, part, ok := s.delegationWritePrelude(w, r, "delegation_confirm")
 	if !ok {
 		return
 	}
@@ -388,7 +429,7 @@ func (s *Server) handleDelegationConfirm(w http.ResponseWriter, r *http.Request)
 	}
 	params.WorkflowSHA = workflowSHA
 	applied, err := s.cfg.DelegationConfirmStore.Append(ctx, delegationconfirm.AppendParams{
-		AccountID: identityAccountID(ctx), Repo: repo, Actor: subject,
+		AccountID: part.AccountID, Repo: repo, Actor: subject,
 		ActorKind: actorKindForSubject(subject), Timestamp: time.Now().UTC(),
 	}, func(st delegationconfirm.State) (delegationconfirm.Event, error) {
 		return delegationconfirm.Confirm(st, params)
@@ -413,13 +454,13 @@ func delegationEvent(a *delegationconfirm.Applied) delegationEventItem {
 
 // handleDelegationLower serves POST .../delegation/lower.
 //
-// Order is load-bearing: the agent guard, the workflow lookup, ValidateLower
-// and the captain PRE-check all run BEFORE the filing, so a refused proposal
-// files nothing. The captain is re-checked under the captain record's lock
+// Order is load-bearing: the partition refusals (delegationWritePrelude), the
+// agent guard, the workflow lookup, ValidateLower and the captain PRE-check
+// all run BEFORE the filing, so a refused proposal files nothing. The captain is re-checked under the captain record's lock
 // when the delegation_lower_proposed entry is appended; a filing failure
 // appends nothing.
 func (s *Server) handleDelegationLower(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.delegationWritePrelude(w, r)
+	repo, part, ok := s.delegationWritePrelude(w, r, "delegation_lower")
 	if !ok {
 		return
 	}
@@ -468,7 +509,7 @@ func (s *Server) handleDelegationLower(w http.ResponseWriter, r *http.Request) {
 			"workflow": req.Workflow, "current_tier": wf.Autonomy, "proposed_tier": lower.ProposedTier})
 		return
 	}
-	snap, err := s.cfg.DelegationConfirmStore.Read(ctx, identityAccountID(ctx), repo)
+	snap, err := s.cfg.DelegationConfirmStore.Read(ctx, part.AccountID, repo)
 	if err != nil {
 		s.writeDelegationConfirmError(w, r, err, nil)
 		return
@@ -485,7 +526,7 @@ func (s *Server) handleDelegationLower(w http.ResponseWriter, r *http.Request) {
 	}
 	params.FiledRef = created.URL
 	applied, err := s.cfg.DelegationConfirmStore.Append(ctx, delegationconfirm.AppendParams{
-		AccountID: identityAccountID(ctx), Repo: repo, Actor: subject,
+		AccountID: part.AccountID, Repo: repo, Actor: subject,
 		ActorKind: actorKindForSubject(subject), Timestamp: time.Now().UTC(),
 	}, func(st delegationconfirm.State) (delegationconfirm.Event, error) {
 		return delegationconfirm.ProposeLower(st, params)

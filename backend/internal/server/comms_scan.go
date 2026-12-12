@@ -352,10 +352,15 @@ func (s *Server) commsScanReports(ctx context.Context, st *commsGatherState, run
 		Logger: s.cfg.Logger,
 	}
 	if s.cfg.CaptainStore != nil {
-		// Set only when non-nil: a nil *captain.Store in the interface would
-		// be a typed nil Scan dereferences instead of naming
-		// captain_unavailable.
-		params.Captain = s.cfg.CaptainStore
+		// Set only when the store is wired: an unwired store must leave the
+		// interface nil so Scan names captain_unavailable instead of reading
+		// through a typed nil. The record is read from the REPOSITORY's
+		// partition (#6207, Captain ruling D89), with the run's account used
+		// only for visibility: an untenanted run of an account-mapped
+		// repository classifies its captain's items as internal. A
+		// resolution failure or a partition the run may not see is a read
+		// error, which Scan names captain_unavailable (never vacant).
+		params.Captain = repoCaptainReader{s: s}
 	}
 	if _, err := userreport.Scan(ctx, params); err != nil {
 		reason := commsDegradeScanFailed

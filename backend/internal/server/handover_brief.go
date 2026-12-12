@@ -69,12 +69,20 @@ func (s *Server) handoverBriefConfigured(w http.ResponseWriter, r *http.Request)
 }
 
 // handoverBriefDeps assembles Compose's collaborators. Every nil check is
-// explicit so a nil interface never becomes a typed-nil lister, and a nil
-// *captain.Store never becomes a non-nil SnapshotReader.
+// explicit so a nil interface never becomes a typed-nil lister, and an
+// unwired captain store never becomes a non-nil SnapshotReader.
+//
+// The captain record is read from the REPOSITORY's partition (#6207, Captain
+// ruling D89): repoCaptainReader resolves it and uses the request's account
+// only for visibility, so a tenanted reader of an untenanted repository sees
+// the seat its captain holds. A resolution failure or a partition the reader
+// may not see is a captain-read error, which Compose reports as an
+// unestablishable brief, never as a vacant seat. The digest and in-flight
+// reads keep the caller's account.
 func (s *Server) handoverBriefDeps(ctx context.Context, repo string) handoverbrief.Deps {
 	deps := handoverbrief.Deps{Digest: digest.Deps{Store: s.cfg.DigestStore, Index: s.cfg.DigestIndex}}
 	if s.cfg.CaptainStore != nil {
-		deps.Captain = s.cfg.CaptainStore
+		deps.Captain = repoCaptainReader{s: s}
 	}
 	var campaigns handoverbrief.CampaignLister
 	if s.cfg.CampaignRepo != nil {

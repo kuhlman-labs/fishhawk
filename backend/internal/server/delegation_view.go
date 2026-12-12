@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"go.yaml.in/yaml/v3"
@@ -178,6 +179,12 @@ func (s *Server) handleGetRepoDelegation(w http.ResponseWriter, r *http.Request)
 // verdict's hash half compares against the hashes this very response reports.
 // A nil store leaves every block absent; a read failure reports
 // confirmation.unavailable and leaves the per-workflow blocks absent.
+//
+// The chain is read in the REPOSITORY's captain partition (#6207, Captain
+// ruling D89). A partition that cannot be resolved, or one the caller may not
+// see (the ListRuns visibility rule), OMITS every confirmation block exactly
+// as an unwired store does: the declaration is still served, but no captain
+// or verdict of another account's record (or of a guessed partition) is.
 func (s *Server) withDelegationConfirmation(r *http.Request, repo string, v delegationview.View) delegationResponse {
 	resp := delegationResponse{Workflows: make([]delegationWorkflowResponse, 0, len(v.Workflows))}
 	for _, wf := range v.Workflows {
@@ -189,7 +196,16 @@ func (s *Server) withDelegationConfirmation(r *http.Request, repo string, v dele
 	if s.cfg.DelegationConfirmStore == nil {
 		return resp
 	}
-	snap, err := s.cfg.DelegationConfirmStore.Read(r.Context(), identityAccountID(r.Context()), repo)
+	part, err := s.captainRepoPartition(r.Context(), repo)
+	if err != nil {
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "delegation read: captain partition unavailable; confirmation omitted",
+			slog.String("repo", repo), slog.String("error", err.Error()))
+		return resp
+	}
+	if !captainPartitionVisible(identityAccountID(r.Context()), part.AccountID) {
+		return resp
+	}
+	snap, err := s.cfg.DelegationConfirmStore.Read(r.Context(), part.AccountID, repo)
 	if err != nil {
 		// A fixed reason, not err.Error(): the block rides a 200 body, so a raw
 		// chain-read error (which can carry connection/host/DSN detail) must not
