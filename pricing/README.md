@@ -3,9 +3,11 @@
 Model-pricing tables and the community-dataset drift alarm.
 
 The Codex estimates use OpenAI standard short-context prices and the
-30-minute retention rate for cache writes. Fishhawk pins GPT-6.2 Astra
-for Codex reviews. GPT-6.2 Sol and GPT-6.1 Terra are also priced for
-workflows that select them. GPT-6.3 Astra is priced at $8 / $40 / $0.40 cache
+30-minute retention rate for cache writes. Fishhawk uses GPT-6.3 Astra
+with high reasoning effort for Codex reviews. GPT-6.2 Sol and GPT-6.1 Terra
+are also priced for workflows that select them.
+
+GPT-6.3 Astra is priced at $8 / $40 / $0.40 cache
 read / $10 30-minute cache write per 1M tokens for workflows that select it
 ([model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)).
 [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)

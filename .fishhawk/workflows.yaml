@@ -577,7 +577,7 @@ workflows:
               model: claude-fable-5-2
               reasoning_effort: high
             - provider: codex
-              model: gpt-6.2-astra
+              model: gpt-6.3-astra
               reasoning_effort: high
             - provider: antigravity
               model: gemini-4-carbon
@@ -694,7 +694,7 @@ workflows:
               model: claude-fable-5-2
               reasoning_effort: high
             - provider: codex
-              model: gpt-6.2-astra
+              model: gpt-6.3-astra
               reasoning_effort: high
             - provider: antigravity
               model: gemini-4-carbon
@@ -1109,7 +1109,7 @@ workflows:
               model: claude-fable-5-2
               reasoning_effort: high
             - provider: codex
-              model: gpt-6.2-astra
+              model: gpt-6.3-astra
               reasoning_effort: high
         produces:
           - artifact: pull_request
