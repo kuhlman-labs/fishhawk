@@ -170,7 +170,7 @@ func (s *Server) handleReviveRun(w http.ResponseWriter, r *http.Request) {
 	s.notifyStatusUpdate(r.Context(), runID, "run_revive")
 
 	s.writeJSON(w, r, http.StatusOK, reviveResponse{
-		Run:            toRunResponse(dec.Run),
+		Run:            s.runResponseForViewer(r.Context(), dec.Run),
 		RestoredStages: restored,
 		Resumed:        dec.Resumed,
 		AuditWarning:   auditWarning,

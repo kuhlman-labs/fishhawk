@@ -472,6 +472,27 @@ func TestWatchConcurrencyGroups_RedactsOtherRepositories(t *testing.T) {
 	}
 }
 
+// TestWatchHostDispatchers_ParentUnreadableNoUUID (E116.48 / #6201, D108
+// R4): REST watch status keeps a parent_unreadable refusal for the reader's
+// visible run but replaces its detail with the code, so a pre-upgrade
+// dispatcher's "read parent run <uuid>" never reaches a reader who cannot see
+// the parent. Copying the refusal verbatim leaks the uuid (RED).
+func TestWatchHostDispatchers_ParentUnreadableNoUUID(t *testing.T) {
+	child, parent := uuid.New(), uuid.New()
+	rec := wsRecord("h-1", 10*time.Second, func(hb *hostdispatcher.Heartbeat) {
+		hb.RunRefusals = []hostdispatcher.RunRefusal{{RunID: child.String(), Code: "parent_unreadable",
+			Detail: "read parent run " + parent.String() + ": 500", FirstAt: wsNow.Add(-time.Minute), LastAt: wsNow}}
+	})
+	got := watchHostDispatchers("", []dispatcherheartbeat.Record{rec}, map[uuid.UUID]bool{child: true}, wsNow)
+	if len(got) != 1 || len(got[0].RunRefusals) != 1 || got[0].RunRefusals[0].Code != "parent_unreadable" {
+		t.Fatalf("dispatchers = %+v; want the child's parent_unreadable refusal kept", got)
+	}
+	raw, _ := json.Marshal(got)
+	if strings.Contains(string(raw), parent.String()) || got[0].RunRefusals[0].Detail != "parent_unreadable" {
+		t.Fatalf("watch refusal = %s; want detail parent_unreadable, no parent uuid", raw)
+	}
+}
+
 func TestWatchHostDispatchers_FiltersRefusals(t *testing.T) {
 	visible, hidden := uuid.New(), uuid.New()
 	local := map[uuid.UUID]bool{visible: true}

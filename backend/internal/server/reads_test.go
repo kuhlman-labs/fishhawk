@@ -2297,8 +2297,11 @@ func TestListGlobalAudit_NoMirror_Unfiltered(t *testing.T) {
 	if code != http.StatusOK || len(items) != 4 {
 		t.Fatalf("status = %d items = %d, want 200 / 4 (untenanted-allow)", code, len(items))
 	}
-	if runRepo.getCount() != 0 {
-		t.Errorf("nil filter resolved %d run repos, want 0", runRepo.getCount())
+	// No repo is resolved for the nil filter; the run-lineage projection
+	// (E116.48 / #6201, C2) loads each distinct entry run ONCE to decide
+	// whether its lineage is verifiable: two runs, two reads.
+	if runRepo.getCount() != 2 {
+		t.Errorf("nil filter + lineage projection read %d runs, want 2 (one per distinct entry run)", runRepo.getCount())
 	}
 }
 

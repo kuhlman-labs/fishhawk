@@ -20875,3 +20875,97 @@ func TestDriveRun_CrossBoundary_RealServerExclusivityRefused(t *testing.T) {
 		t.Errorf("drive_run lead action = %q, want fishhawk_get_run_status", lead)
 	}
 }
+
+// --- E116.48 / #6201: redacted lineage links keep the guards closed ---------
+//
+// The server omits decomposed_from (and flags decomposed_from_redacted) when
+// the child's parent is outside the caller's visibility. Each lineage-keyed
+// guard below reads isDecompositionChild(), so a redacted child is refused
+// exactly as a visible one and the message names no ancestor id. Every fixture
+// row carries decomposed_from ABSENT and the flag SET, so reverting a guard to
+// its pre-#6201 `DecomposedFrom == nil` check reads the row as a non-child and
+// lets the mutation / fallback proceed (RED on the refusal assertion).
+
+// seedRedactedChildRow seeds a run row whose decomposed_from the server
+// redacted: no id, both flags set.
+func seedRedactedChildRow(fb *fakeBackend, runID uuid.UUID, runnerKind string) {
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	row := Run{
+		ID: runID.String(), State: "running", Repo: "x/y", RunnerKind: runnerKind,
+		ParentRunIDRedacted: true, DecomposedFromRedacted: true,
+	}
+	fb.getRunByID[runID] = row
+	cancelled := row
+	cancelled.State = "cancelled"
+	fb.cancelResp[runID] = cancelled
+}
+
+// TestCancelRun_RedactedDecomposedChildRefused: the cancel guard refuses a
+// child whose parent is redacted, issues no backend cancel, and renders the
+// fixed visibility phrase instead of a parent id. Mechanism: decomposed_from
+// is absent, so only the decomposed_from_redacted arm of isDecompositionChild
+// classifies the row as a child.
+func TestCancelRun_RedactedDecomposedChildRefused(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	r := newResolver(srv, nil)
+	child := uuid.New()
+	seedRedactedChildRow(fb, child, "")
+
+	_, _, err := r.cancelRun(context.Background(), nil, CancelRunInput{RunID: child.String()})
+	if err == nil {
+		t.Fatal("cancelling a decomposition child with a redacted parent must be refused without the override")
+	}
+	if !strings.Contains(err.Error(), decomposedFromRunPhrase) {
+		t.Errorf("refusal must render the redacted-parent phrase %q: %v", decomposedFromRunPhrase, err)
+	}
+	if strings.Contains(err.Error(), "parent run ") {
+		t.Errorf("refusal must name no parent run id for a redacted link: %v", err)
+	}
+	if got := cancelCalls(fb, child); got != 0 {
+		t.Errorf("backend cancel called %d times, want 0 — the refusal must short-circuit the mutation", got)
+	}
+}
+
+// TestResolveWorkingDirForRun_RedactedLocalChildRefused: rung 3 refuses an
+// unbound LOCAL child whose parent is redacted rather than defaulting to the
+// process cwd (#1866). Stdio transport, so a read-error fail-close cannot
+// mask the guard: only refuseUnboundLocalDecompositionChild refuses here.
+func TestResolveWorkingDirForRun_RedactedLocalChildRefused(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	r := newResolver(srv, nil)
+	runID := uuid.New()
+	seedRedactedChildRow(fb, runID, "local")
+
+	got, err := r.resolveWorkingDirForRun(context.Background(), runID, "")
+	if err == nil {
+		t.Fatalf("an unbound local child with a redacted parent must be refused, got working_dir %q", got)
+	}
+	if !strings.Contains(err.Error(), "carries no bound working_dir") || !strings.Contains(err.Error(), decomposedFromRunPhrase) {
+		t.Errorf("refusal = %v; want the rung-3 refusal rendering %q", err, decomposedFromRunPhrase)
+	}
+}
+
+// TestHostDispatcherEligible_RedactedParentIneligible: an UNMARKED child whose
+// parent links are redacted is ineligible with the token remedy, never "child
+// carries no parent reference", and eligible() reads no parent (it has no id
+// to read). Mechanism: SliceIndex set, both links absent, both flags set, so
+// without the redacted arm the switch falls to the no-parent-reference
+// default (RED on the reason).
+func TestHostDispatcherEligible_RedactedParentIneligible(t *testing.T) {
+	zero := 0
+	h := &hostDispatcher{}
+	ok, reason, err := h.eligible(context.Background(), &Run{
+		ID: uuid.NewString(), SliceIndex: &zero,
+		ParentRunIDRedacted: true, DecomposedFromRedacted: true,
+	})
+	if err != nil {
+		t.Fatalf("eligible: %v", err)
+	}
+	if ok {
+		t.Fatal("an unmarked child with a redacted parent must be ineligible (fail closed)")
+	}
+	if reason != hdIneligibleRedactedParent {
+		t.Errorf("reason = %q, want %q", reason, hdIneligibleRedactedParent)
+	}
+}

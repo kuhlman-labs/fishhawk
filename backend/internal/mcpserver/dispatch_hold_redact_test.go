@@ -36,7 +36,9 @@ const dhrHolder = "github:hidden-holder"
 // see the ancestor) and for full 409 details carrying a reason marker, stored
 // as run_refusals of a visible live run's heartbeat, reach neither the REST
 // watch body nor the fishhawk_get_watch_status structured output with the
-// ancestor id, its holder or the marker.
+// ancestor id, its holder or the marker. Both surfaces must also carry each
+// refusal's run id and stage id together with the inherited detail, so the
+// absence checks cannot pass on a read that dropped the refusals.
 func TestRunDispatchHeldRefusal_ReadBackThroughWatchStatus(t *testing.T) {
 	now := time.Now().UTC()
 	w := seedWatchWorld(now)
@@ -75,7 +77,60 @@ func TestRunDispatchHeldRefusal_ReadBackThroughWatchStatus(t *testing.T) {
 				t.Errorf("%s names %q", name, bad)
 			}
 		}
+		// Read-back strength (carried #6198 item 2): the absence checks
+		// above hold vacuously if the watch overlay stops re-serving
+		// run_refusals. Each seeded refusal must therefore come back as ONE
+		// object naming its run id and stage id together with the inherited
+		// detail, on both surfaces; dropping the re-serve (or rewriting the
+		// detail) leaves no such object (RED).
+		for _, id := range []uuid.UUID{heldRun, blockedRun} {
+			if !dhrHasRefusal(t, body, id.String(), stageOf(id), hdRunDispatchHeldInheritedDetail) {
+				t.Errorf("%s carries no object naming run %s and stage %s with the inherited detail: %s", name, id, stageOf(id), body)
+			}
+		}
 	}
+}
+
+// dhrHasRefusal reports whether body holds one JSON object (at any depth)
+// with a string value equal to runID, a string value equal to stageID, and
+// detail somewhere inside it (a watch text envelope may wrap the detail).
+func dhrHasRefusal(t *testing.T, body, runID, stageID, detail string) bool {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	var walk func(any) bool
+	walk = func(n any) bool {
+		switch x := n.(type) {
+		case map[string]any:
+			hasRun, hasStage := false, false
+			for _, val := range x {
+				if sv, ok := val.(string); ok {
+					hasRun = hasRun || sv == runID
+					hasStage = hasStage || sv == stageID
+				}
+			}
+			if hasRun && hasStage {
+				if b, err := json.Marshal(x); err == nil && strings.Contains(string(b), detail) {
+					return true
+				}
+			}
+			for _, val := range x {
+				if walk(val) {
+					return true
+				}
+			}
+		case []any:
+			for _, val := range x {
+				if walk(val) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(v)
 }
 
 // TestWatchStatusMirror_HiddenAncestorRedacted: a live child of a held parent

@@ -1212,8 +1212,12 @@ var skeletonRetainedPaths = map[string]struct{}{
 	"host_dispatch":                 {},
 	"run.dispatch_hold":             {},
 	"run.dispatch_hold_unavailable": {},
-	"next_actions.state":            {},
-	"elisions":                      {},
+	// The lineage redaction flags (E116.48 / #6201) are retained: a skeleton
+	// that dropped them would read a redacted child as "no lineage".
+	"run.parent_run_id_redacted":   {},
+	"run.decomposed_from_redacted": {},
+	"next_actions.state":           {},
+	"elisions":                     {},
 	// run.concerns.open_implement is deliberately NOT retained here (#3043),
 	// and neither is run.concerns.superseded_implement (E45.83 / #3618):
 	// skeletonRunStatus builds its projection by hand and never copies
@@ -1243,6 +1247,11 @@ func skeletonRunStatus(out GetRunStatusOutput, runID string, budget responseBudg
 			// host_dispatch: it is why a held run dispatches nothing.
 			DispatchHold:            out.Run.DispatchHold,
 			DispatchHoldUnavailable: out.Run.DispatchHoldUnavailable,
+			// The lineage redaction flags (E116.48 / #6201): a link exists
+			// but is outside the token's visibility. Dropping them would
+			// turn a hidden child into "no lineage" for every reader.
+			ParentRunIDRedacted:    out.Run.ParentRunIDRedacted,
+			DecomposedFromRedacted: out.Run.DecomposedFromRedacted,
 		},
 		PlanStageWaitStatus:       out.PlanStageWaitStatus,
 		ImplementStageWaitStatus:  out.ImplementStageWaitStatus,
@@ -1289,14 +1298,15 @@ func skeletonRunStatus(out GetRunStatusOutput, runID string, budget responseBudg
 // ---------------------------------------------------------------------------
 
 // minimalRunStatus returns a CONSTANT-SIZE output pinned under
-// minimalRunStatusMaxBytes for ANY input: run id + state, one stage row for the
-// failing stage, a next_actions presence marker, and EXACTLY TWO aggregate
+// minimalRunStatusMaxBytes for ANY input: run id + state, the two lineage
+// redaction flags (E116.48 / #6201; constant-size booleans), one stage row for
+// the failing stage, a next_actions presence marker, and EXACTLY TWO aggregate
 // elisions — one STORED whose pointer names the UNION of every surface its
 // members would have named individually (derived from runStatusPathTable, so it
 // cannot drift from the tiers), one COMPUTED carrying NO pointer.
 func minimalRunStatus(out GetRunStatusOutput, runID string, budget responseBudget) (GetRunStatusOutput, error) {
 	failingType, failingState, failureCategory := diagnosisCore(out)
-	return minimalRunStatusFrom(runID, out.Run.State, failingType, failingState, failureCategory, out.NextActions != nil, budget)
+	return minimalRunStatusFrom(runID, out.Run.State, failingType, failingState, failureCategory, out.NextActions != nil, out.Run.ParentRunIDRedacted, out.Run.DecomposedFromRedacted, budget)
 }
 
 // diagnosisCore picks the stage an operator needs: the first failed stage, else
@@ -1319,12 +1329,17 @@ func diagnosisCore(out GetRunStatusOutput) (stageType, stageState, failureCatego
 	return pick.Type, pick.State, fc
 }
 
-func minimalRunStatusFrom(runID, runState, failingStageType, failingStageState, failureCategory string, hasNextActions bool, budget responseBudget) (GetRunStatusOutput, error) {
+func minimalRunStatusFrom(runID, runState, failingStageType, failingStageState, failureCategory string, hasNextActions, parentRunIDRedacted, decomposedFromRedacted bool, budget responseBudget) (GetRunStatusOutput, error) {
 	fc := capJSONString(failureCategory, floorFieldCap)
 	sk := GetRunStatusOutput{
 		Run: Run{
 			ID:    capJSONString(runID, floorFieldCap),
 			State: capJSONString(runState, floorFieldCap),
+			// Constant-size booleans the floor keeps (E116.48 / #6201): a
+			// floor that dropped them would read a redacted child as a
+			// non-child.
+			ParentRunIDRedacted:    parentRunIDRedacted,
+			DecomposedFromRedacted: decomposedFromRedacted,
 		},
 	}
 	if failingStageType != "" || failingStageState != "" || fc != "" {

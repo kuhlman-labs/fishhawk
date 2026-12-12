@@ -769,3 +769,102 @@ func TestRunBudgetOverrideBound_WithheldFromRunBoundAuditRead(t *testing.T) {
 		t.Errorf("operator audit read omitted %s:\n%s", CategoryRunBudgetOverrideBound, body)
 	}
 }
+
+// TestRunLineageRedaction_DispatchBudgetOverride (#6201, R6 / 28e805ca /
+// 61c3c2d9; C4, C6): GET /v0/runs/{id}?include=dispatch_budget on a child C
+// (account A) whose decomposition root R holds the run_budget_override_bound
+// row. The caller is an account-A token.
+//   - hidden: R in account B. override_run_id is blanked and R's uuid is
+//     absent from the raw body (include=campaign_link,dispatch_budget too);
+//     the verdict stays exempt. Deleting the runs.go blanking block
+//     serializes R (RED).
+//   - visible: R in account A keeps override_run_id = R.
+//   - self-bound: the binding is on C itself; override_run_id = C and the
+//     viewer NEVER looks C up (probe count 0). Dropping the `!= got.ID`
+//     exemption looks C up (RED on the count).
+//   - 503 (C4): R's read FAILS persistently and a blocking budget is over:
+//     the include answers 503 budget_check_failed and the body never names R.
+func TestRunLineageRedaction_DispatchBudgetOverride(t *testing.T) {
+	asA := func(probe func(uuid.UUID)) func(*http.Request) *http.Request {
+		return func(req *http.Request) *http.Request {
+			ctx := context.WithValue(req.Context(), ctxKeyIdentity, redactTokenA())
+			if probe != nil {
+				ctx = withLineageViewerProbe(ctx, probe)
+			}
+			return req.WithContext(ctx)
+		}
+	}
+	world := func(t *testing.T, rootAcct string) (*dbFixture, *run.Run, *run.Run) {
+		f := newDBFixture(t, dbSpec(dbBlocking(10)), dbOpts{})
+		f.spent(15)
+		root := f.seedRun(dbSpec(dbBlocking(10)), func(r *run.Run) { r.AccountID = rootAcct })
+		child := f.seedRun(dbSpec(dbBlocking(10)), func(r *run.Run) {
+			id := root.ID
+			r.DecomposedFrom = &id
+			r.AccountID = redactAcctA
+		})
+		return f, root, child
+	}
+	budget := func(t *testing.T, body string) map[string]any {
+		t.Helper()
+		var resp map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatalf("decode %s: %v", body, err)
+		}
+		var b map[string]any
+		_ = json.Unmarshal(resp["dispatch_budget"], &b)
+		return b
+	}
+	t.Run("hidden", func(t *testing.T) {
+		f, root, child := world(t, redactAcctB)
+		f.bind(root.ID, root.Repo, root.WorkflowID)
+		f.s.cfg.CampaignRepo = newFakeCampaignRepo() // include=campaign_link resolves (unlinked)
+		for _, q := range []string{"include=dispatch_budget", "include=campaign_link,dispatch_budget"} {
+			code, body := lineageGet(t, f.s, child.ID, q, asA(nil))
+			if code != http.StatusOK {
+				t.Fatalf("%s = %d %s", q, code, body)
+			}
+			b := budget(t, body)
+			if b["status"] != dispatchBudgetExempt || b["override_run_id"] != nil {
+				t.Fatalf("%s dispatch_budget = %v; want exempt with override_run_id blanked", q, b)
+			}
+			assertNoRunID(t, body, root.ID)
+		}
+	})
+	t.Run("visible", func(t *testing.T) {
+		f, root, child := world(t, redactAcctA)
+		f.bind(root.ID, root.Repo, root.WorkflowID)
+		code, body := lineageGet(t, f.s, child.ID, "include=dispatch_budget", asA(nil))
+		if b := budget(t, body); code != http.StatusOK || b["override_run_id"] != root.ID.String() {
+			t.Fatalf("visible = %d %v; want override_run_id %s", code, b, root.ID)
+		}
+	})
+	t.Run("self-bound", func(t *testing.T) {
+		f, root, child := world(t, redactAcctB)
+		_ = root
+		f.bind(child.ID, child.Repo, child.WorkflowID)
+		var mu sync.Mutex
+		looked := map[uuid.UUID]int{}
+		probe := func(id uuid.UUID) { mu.Lock(); looked[id]++; mu.Unlock() }
+		code, body := lineageGet(t, f.s, child.ID, "include=dispatch_budget", asA(probe))
+		if b := budget(t, body); code != http.StatusOK || b["override_run_id"] != child.ID.String() {
+			t.Fatalf("self-bound = %d %v; want override_run_id %s", code, b, child.ID)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if looked[child.ID] != 0 {
+			t.Fatalf("the read run's own id was looked up %d times; want 0", looked[child.ID])
+		}
+	})
+	t.Run("503 on a persistent ancestor read error", func(t *testing.T) {
+		f, root, child := world(t, redactAcctA)
+		f.repo.mu.Lock()
+		f.repo.getRunErr = map[uuid.UUID]error{root.ID: errors.New("ancestor store unavailable")}
+		f.repo.mu.Unlock()
+		code, body := lineageGet(t, f.s, child.ID, "include=dispatch_budget", asA(nil))
+		if code != http.StatusServiceUnavailable || !strings.Contains(body, budgetCheckFailedCode) {
+			t.Fatalf("read = %d %s; want 503 %s", code, body, budgetCheckFailedCode)
+		}
+		assertNoRunID(t, body, root.ID)
+	})
+}

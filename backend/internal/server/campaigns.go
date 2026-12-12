@@ -3132,7 +3132,7 @@ func (s *Server) handleStartCampaignItemRun(w http.ResponseWriter, r *http.Reque
 	}
 
 	s.writeJSON(w, r, http.StatusCreated, map[string]any{
-		"run":  toRunResponse(runRow),
+		"run":  s.runResponseForViewer(r.Context(), runRow),
 		"item": toCampaignItemResponse(updatedItem),
 		// The applied runner kind and its source (#4485), so a caller that
 		// omitted runner_kind sees which rung of the ladder decided it.

@@ -301,12 +301,16 @@ func (r *runResolver) resolveWorkingDirForRun(ctx context.Context, runUUID uuid.
 // process's own directory (#1866). It returns nil for every other shape — a
 // non-child run, a child on a non-local backend, or a run we could not read.
 func refuseUnboundLocalDecompositionChild(runUUID uuid.UUID, runObj *Run) error {
-	if runObj == nil || runObj.DecomposedFrom == nil || runObj.RunnerKind != driveRunnerKindLocal {
+	// isDecompositionChild, not DecomposedFrom alone (E116.48 / #6201): a
+	// child whose parent is outside this token's visibility arrives with
+	// decomposed_from omitted and decomposed_from_redacted set, and must be
+	// refused exactly as a visible one rather than default to the process cwd.
+	if runObj == nil || !runObj.isDecompositionChild() || runObj.RunnerKind != driveRunnerKindLocal {
 		return nil
 	}
 	return fmt.Errorf(
-		"run %s is a local decomposition child of run %s and carries no bound working_dir, so its checkout cannot be resolved by inheritance; refusing rather than defaulting to this process's own directory (#1866). Pass working_dir explicitly as an absolute path for this call; children minted after E48.100 / #2547 inherit the parent's binding at mint and need no per-call value",
-		runUUID, *runObj.DecomposedFrom)
+		"run %s is a local decomposition child of %s and carries no bound working_dir, so its checkout cannot be resolved by inheritance; refusing rather than defaulting to this process's own directory (#1866). Pass working_dir explicitly as an absolute path for this call; children minted after E48.100 / #2547 inherit the parent's binding at mint and need no per-call value",
+		runUUID, runObj.decomposedFromLabel())
 }
 
 // runForWorkingDir reads the run backing the working_dir ladder (E66.42 /
@@ -1942,7 +1946,7 @@ type GetRunStatusInput struct {
 	// values with a marker pointing at fishhawk_list_audit, where the full
 	// shape always remains available. verdict/severity/category keys are
 	// retained regardless of this flag.
-	IncludeAuditHashes bool `json:"include_audit_hashes,omitempty" jsonschema:"include each recent_audit entry's verifier-only hash-chain fields (entry_hash + prev_hash) AND its full untruncated payload string values; both are dropped/truncated by default to stay within the tool-result token budget. The full shape always remains available on fishhawk_list_audit. verdict/severity/category keys are present regardless of this flag"`
+	IncludeAuditHashes bool `json:"include_audit_hashes,omitempty" jsonschema:"include each recent_audit entry's verifier-only hash-chain fields (entry_hash + prev_hash) AND its full untruncated payload string values; both are dropped/truncated by default to stay within the tool-result token budget. The full shape always remains available on fishhawk_list_audit, but a payload the server projected for run-lineage visibility (a <key>_redacted marker or [redacted run]) no longer hashes to its entry_hash: verify with fishhawk_verify_run (chain=true) or the JSON export. verdict/severity/category keys are present regardless of this flag"`
 	// IncludeCacheStages restores cache_efficiency.stages[] — the per-stage
 	// (plan_review / implement_review / agent) breakdown. Defaults false: the
 	// compact default collapses it to the run-level rollup scalars.
@@ -2259,7 +2263,8 @@ include_audit_hashes=true to restore the recent_audit hash-chain fields
 AND the untruncated payload values together (one flag, not split), and
 include_cache_stages=true to restore the cache_efficiency per-stage
 breakdown. The full audit/hash shape always remains available on
-fishhawk_list_audit.
+fishhawk_list_audit; a payload projected for run-lineage visibility no
+longer hashes to its entry_hash (verify with fishhawk_verify_run).
 
 Also returns plan_stage_wait_status + implement_stage_wait_status — each a
 StageWaitStatus whose status is one of
@@ -4225,8 +4230,12 @@ func (r *runResolver) cancelRun(ctx context.Context, req *mcp.CallToolRequest, i
 //     flag, not an unrecoverable parent.
 //   - GetRun error + override     -> proceed with a warning naming the run and
 //     the read error.
-//   - DecomposedFrom == nil       -> proceed unchanged, no warning. The common
-//     non-child path; the cost is one extra read.
+//   - not a child                 -> proceed unchanged, no warning. The common
+//     non-child path; the cost is one extra read. "Child" is
+//     isDecompositionChild: decomposed_from present OR decomposed_from_redacted
+//     (E116.48 / #6201), so a child whose parent is outside this token's
+//     visibility is refused like a visible one and its message names no
+//     ancestor id (decomposedFromLabel).
 //   - a child + no override       -> REFUSE naming the parent run id and the
 //     override.
 //   - a child + override          -> proceed with a warning naming the parent
@@ -4246,17 +4255,17 @@ func (r *runResolver) guardDecompositionChildCancel(ctx context.Context, runID u
 			"orphan_parent_ok overrode the fail-closed decomposition-child guard: run %s's parentage could not be read (%v), so if this run IS a decomposition child its parent is now permanently unconsolidatable",
 			runID, err)}, nil
 	}
-	if got.DecomposedFrom == nil {
+	if !got.isDecompositionChild() {
 		return nil, nil
 	}
 	if !orphanParentOK {
 		return nil, fmt.Errorf(
-			"refusing to cancel run %s: it is a decomposition CHILD of parent run %s, and cancelling it permanently wedges that parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can, and no verb un-cancels a run. To clear a stage stranded in dispatched/running use fishhawk_reap_stage then fishhawk_retry_stage; to abandon the whole decomposition cancel the PARENT run. Pass orphan_parent_ok:true to cancel this child anyway",
-			runID, *got.DecomposedFrom)
+			"refusing to cancel run %s: it is a decomposition CHILD of %s, and cancelling it permanently wedges that parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can, and no verb un-cancels a run. To clear a stage stranded in dispatched/running use fishhawk_reap_stage then fishhawk_retry_stage; to abandon the whole decomposition cancel the PARENT run. Pass orphan_parent_ok:true to cancel this child anyway",
+			runID, got.decomposedFromLabel())
 	}
 	return []string{fmt.Sprintf(
-		"orphan_parent_ok overrode the decomposition-child guard: run %s is a child of parent run %s, which is now permanently unconsolidatable — fishhawk_consolidate_slices can never complete for it because a cancelled child can never be SUCCEEDED",
-		runID, *got.DecomposedFrom)}, nil
+		"orphan_parent_ok overrode the decomposition-child guard: run %s is a child of %s, which is now permanently unconsolidatable — fishhawk_consolidate_slices can never complete for it because a cancelled child can never be SUCCEEDED",
+		runID, got.decomposedFromLabel())}, nil
 }
 
 // runStateProbe reads a run's live state for the detached registry's cancel

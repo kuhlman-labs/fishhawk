@@ -298,7 +298,7 @@ func (s *Server) handleRecoverRun(w http.ResponseWriter, r *http.Request) {
 		existing, err := s.cfg.RunRepo.GetRunByIdempotencyKey(r.Context(), parent.Repo, idempKey)
 		switch {
 		case err == nil:
-			s.writeJSON(w, r, http.StatusOK, toRunResponse(existing))
+			s.writeJSON(w, r, http.StatusOK, s.runResponseForViewer(r.Context(), existing))
 			return
 		case errors.Is(err, run.ErrNotFound):
 			// First call with this key — fall through to create.
@@ -421,7 +421,7 @@ func (s *Server) handleRecoverRun(w http.ResponseWriter, r *http.Request) {
 	// A1). The recovery is a ParentRunID child, so it never inherits its
 	// parent's exemption (ruling C2): only its own grant exempts it. A failed
 	// append is surfaced as recorded:false with a remedy, never fatal.
-	resp := toRunResponse(child)
+	resp := s.runResponseForViewer(r.Context(), child)
 	binding := s.bindBudgetOverride(r.Context(), child.ID, budgetGrant, "recover")
 	resp.BudgetOverrideBinding = binding
 	s.writeJSON(w, r, http.StatusCreated, resp)
@@ -767,7 +767,7 @@ func (s *Server) handleRecoverDecompositionChild(w http.ResponseWriter, r *http.
 			"get re-opened child failed", map[string]any{"error": err.Error()})
 		return
 	}
-	s.writeJSON(w, r, http.StatusCreated, toRunResponse(updated))
+	s.writeJSON(w, r, http.StatusCreated, s.runResponseForViewer(r.Context(), updated))
 }
 
 // recordDriveDecompositionChildRecovery stamps the drive engine's
