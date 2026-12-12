@@ -360,12 +360,19 @@ same tick its predecessor integrates.
   - Watch-set `setter.delay_key` (#6201 C1): outside a campaign it is
     `lineage:<topmost ancestor run id>`, so an OWN hold of a visible run can
     name a hidden root. `forViewer` projects it on every hold it passes
-    through (`projectHoldSetter`, `run_lineage_redact.go`): an id other than
-    the held run's own is kept only when the request's lineage viewer admits
-    it, else it renders as `[redacted run]`. `GET /v0/runs/{run_id}` passes
-    its viewer; the watch status, campaign status and hold-verb echo pass
-    none and keep only the held run's own id (fail closed; a visible root
-    over-redacts there). The MCP mirror renders the server's projected value.
+    through (`projectHoldLineage` / `projectHoldSetter`,
+    `run_lineage_redact.go`): an id other than the held run's own is kept
+    only when the request's lineage viewer admits it, else it renders as
+    `[redacted run]`. Every hold render passes the request's viewer (D108
+    R1): GET run, the hold-verb echo, the host-dispatch hold guard, watch
+    status and campaign status, so a visible root reads the same everywhere;
+    a site passing no viewer would keep only the held run's own id (fail
+    closed). The MCP mirror renders the server's projected value.
+  - The operator-typed hold `reason` (D115 H1) and the scope-amendment
+    decision echo (D115 H2: the decision's 200 `reason` / `decision_reason`
+    and the 409 `amendment_lapsed` `details.decision_reason`) are projected
+    through the request viewer's text rule (`projectText`, keyed to the
+    held / amendment run's own id; `projectAmendmentText` for amendments).
 - **Run lineage visibility (#6201).** The run's own lineage links use the
   same direct-GET rule (`requestRunViewer`, which `requestHoldViewer` wraps,
   so the two cannot drift):

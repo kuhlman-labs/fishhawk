@@ -2758,7 +2758,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 				"run_id", runID.String(), "error", herr.Error())
 			resp.DispatchHoldUnavailable = true
 		} else {
-			hold = hold.forViewer(s.requestHoldViewer(r.Context()), viewer.admits)
+			hold = hold.forViewer(s.requestHoldViewer(r.Context()), viewer)
 			if hold != nil && isRunBoundSubject(id.Subject) {
 				if hold.Inherited {
 					hold.Reason, hold.HeldBy = "", ""

@@ -17,8 +17,6 @@ import (
 	"log/slog"
 	"sync"
 
-	"github.com/google/uuid"
-
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
@@ -51,27 +49,30 @@ func (h runDispatchHoldPayload) MarshalJSON() ([]byte, error) {
 // learns the run is held). A nil visible, or an unknown held run, redacts.
 //
 // A hold it passes through (own, or inherited from a visible ancestor) then
-// has its watch-set setter.delay_key projected (#6201 C1): outside a campaign
-// the key is "lineage:<topmost ancestor run id>", so an OWN hold of a visible
-// child can name a hidden root. The id is kept only when it is the held
-// run's own id or the optional admits (the request's runLineageViewer)
+// has its run ids projected through the optional viewer (the request's
+// runLineageViewer, projectHoldLineage): the watch-set setter.delay_key
+// (#6201 C1; outside a campaign the key is "lineage:<topmost ancestor run
+// id>", so an OWN hold of a visible child can name a hidden root) and the
+// operator-typed reason (D115 H1; an operator can name an ancestor run in
+// it). An id is kept only when it is the held run's own id or the viewer
 // admits it; otherwise it renders as "[redacted run]". A render site that
-// passes no admits keeps only the held run's own id (fail closed); every
-// production render site passes the request viewer's admits (D108 R1). Only
-// the "lineage:" form is projected; "campaign:<campaign id>" is verbatim.
-func (h *runDispatchHoldPayload) forViewer(visible func(*run.Run) bool, admits ...func(uuid.UUID) bool) *runDispatchHoldPayload {
+// passes no viewer keeps only the held run's own id (fail closed); every
+// production render site passes the request's viewer (D108 R1). Only the
+// "lineage:" delay_key form is projected; "campaign:<campaign id>" is
+// verbatim.
+func (h *runDispatchHoldPayload) forViewer(visible func(*run.Run) bool, viewers ...*runLineageViewer) *runDispatchHoldPayload {
 	if h == nil {
 		return h
 	}
-	var admit func(uuid.UUID) bool
-	if len(admits) > 0 {
-		admit = admits[0]
+	var viewer *runLineageViewer
+	if len(viewers) > 0 {
+		viewer = viewers[0]
 	}
 	if !h.Inherited {
-		return h.projectHoldSetter(admit)
+		return h.projectHoldLineage(viewer)
 	}
 	if h.heldRun != nil && visible != nil && visible(h.heldRun) {
-		return h.projectHoldSetter(admit)
+		return h.projectHoldLineage(viewer)
 	}
 	return redactedInheritedDispatchHold()
 }

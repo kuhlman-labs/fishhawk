@@ -338,6 +338,50 @@ func (h *runDispatchHoldPayload) projectHoldSetter(admits func(uuid.UUID) bool) 
 	return &cp
 }
 
+// projectHoldLineage projects every run id a passed-through hold carries
+// (D108 R1, D115 H1): the watch-set setter.delay_key (projectHoldSetter, on
+// v's admits) and the operator-typed reason (v's projectText, keyed to the
+// held run's own id, the rule GET scope-amendments applies to amendment
+// reasons). A nil v keeps only the held run's own id in either (fail
+// closed). It copies before it changes, so a walked hold is never mutated,
+// and leaves a nil or redacted hold as is.
+func (h *runDispatchHoldPayload) projectHoldLineage(v *runLineageViewer) *runDispatchHoldPayload {
+	if h == nil || h.redacted {
+		return h
+	}
+	var admits func(uuid.UUID) bool
+	if v != nil {
+		admits = v.admits
+	}
+	out := h.projectHoldSetter(admits)
+	self := uuid.Nil
+	if h.heldRun != nil {
+		self = h.heldRun.ID
+	} else if id, err := uuid.Parse(h.HeldRunID); err == nil {
+		self = id
+	}
+	reason := h.Reason
+	if v != nil {
+		reason = v.projectText(reason, self)
+	} else {
+		reason = runIDPattern.ReplaceAllStringFunc(reason, func(m string) string {
+			if id, err := uuid.Parse(m); err == nil && id == self {
+				return m
+			}
+			return redactedRunToken
+		})
+	}
+	if reason == out.Reason {
+		return out
+	}
+	if out == h {
+		cp := *h
+		out = &cp
+	}
+	out.Reason = reason
+	return out
+}
+
 // errLineageRunRepoUnconfigured makes a viewer with no run repository read
 // every target as unreadable.
 var errLineageRunRepoUnconfigured = lineageViewerError("run repository unconfigured")

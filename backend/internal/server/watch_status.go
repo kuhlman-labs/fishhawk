@@ -285,8 +285,8 @@ type watchComposer struct {
 	s   *Server
 	ctx context.Context
 	// lineage is the request's run-lineage viewer on runRowVisible (built
-	// on first use by lineageAdmits; E116.48 / #6201): hold setters and
-	// amendment reasons are projected through it.
+	// on first use by lineageViewer; E116.48 / #6201): hold setters, hold
+	// reasons and amendment reasons are projected through it.
 	lineage *runLineageViewer
 	caller  string
 	repo    string
@@ -345,10 +345,6 @@ func (c *watchComposer) lineageViewer() *runLineageViewer {
 	}
 	return c.lineage
 }
-
-// lineageAdmits is the watch read's lineage predicate for hold setters
-// (D108 R1): the same answer GET run gives this caller for a lineage root.
-func (c *watchComposer) lineageAdmits(id uuid.UUID) bool { return c.lineageViewer().admits(id) }
 
 // runRowVisible is requireRunAccount readAccess for a referenced run:
 // enforceAccount's ownership predicate (watchRowVisible) and, for a run in
@@ -478,7 +474,7 @@ func (s *Server) composeWatchStatus(ctx context.Context, sc watchReadScope) (*wa
 			// (runRowVisible) renders redacted as {held, inherited}. It is
 			// never nil for a held run, so the stranded classifier below
 			// still sees the run as held.
-			projected := hold.forViewer(c.runRowVisible, c.lineageAdmits)
+			projected := hold.forViewer(c.runRowVisible, c.lineageViewer())
 			// An unknown until_merged target keeps the hold (fails toward
 			// held), so the stranded lists stay evaluable: addUnavailable,
 			// not failHold. Derived from the PROJECTED hold, so a hidden
@@ -833,7 +829,7 @@ func (c *watchComposer) itemPlanGate(r *run.Run) *watchPlanGate {
 		// until_merged unavailable entries come from the VIEWER's projection
 		// (E116.46 / #6198), so a hidden ancestor's unknown target names
 		// nothing.
-		if u := watchUntilMergedUnavailable(r.ID, hold.forViewer(c.runRowVisible, c.lineageAdmits)); u != nil {
+		if u := watchUntilMergedUnavailable(r.ID, hold.forViewer(c.runRowVisible, c.lineageViewer())); u != nil {
 			c.addUnavailable(*u)
 		}
 	}

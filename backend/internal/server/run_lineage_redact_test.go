@@ -954,3 +954,269 @@ func TestRunLineageRedaction_WatchPendingReasonVisibilityStoreError(t *testing.T
 		t.Fatalf("watch pending reason not projected (own id kept, both foreign redacted):\n%s", raw)
 	}
 }
+
+// --- D115: free-text echoes of an ancestor run id ---
+
+// d115Case is one D115 arm: the parent's account and whether the parent is
+// hidden from redactTokenA.
+type d115Case struct {
+	name       string
+	parentAcct string
+	hidden     bool
+}
+
+func d115Cases() []d115Case {
+	return []d115Case{{"hidden parent", redactAcctB, true}, {"visible parent", redactAcctA, false}}
+}
+
+// d115Want is text with p replaced by the redacted token on a hidden arm and
+// verbatim on a visible one.
+func d115Want(text string, p uuid.UUID, hidden bool) string {
+	if hidden {
+		return strings.ReplaceAll(text, p.String(), redactedRunToken)
+	}
+	return text
+}
+
+// TestRunLineageRedaction_OwnHoldReasonNamesAncestor (D115 H1): C carries
+// its OWN watch-set hold whose operator-typed reason AND setter.delay_key
+// both name its parent P. GET run, the hold-verb echo (a stale clear, and a
+// fresh set whose typed reason names P) and the host-dispatch hold guard all
+// render the reason through the request viewer: a hidden P reads as the
+// redacted token with the surrounding text kept, a visible P verbatim.
+// Mechanism: skipping the reason projection in projectHoldLineage leaves P
+// in dispatch_hold.reason (and the guard's details.reason) on the hidden arm
+// while the delay_key projection still redacts the setter (RED).
+func TestRunLineageRedaction_OwnHoldReasonNamesAncestor(t *testing.T) {
+	for _, tc := range d115Cases() {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRedactFixture(t, tc.parentAcct, redactRepo, nil)
+			reason := "parked until parent run " + f.parent.ID.String() + " lands"
+			want := d115Want(reason, f.parent.ID, tc.hidden)
+			payload := r1OwnHold("lineage:" + f.parent.ID.String())
+			payload.Reason = reason
+			f.aud.untilMergedSeedPayload(t, f.child.ID, CategoryRunDispatchHoldSet, payload)
+
+			body, hold := getRunAs(t, f.s, f.child.ID, redactCtx(redactTokenA(), nil))
+			if hold == nil || hold["inherited"] != false || hold["reason"] != want {
+				t.Fatalf("GET run dispatch_hold = %v; want C's own hold with reason %q", hold, want)
+			}
+			w := f.postHold(t, f.child.ID.String(), `{"action":"clear","reason":"stale episode","episode_sequence":999999}`, redactCtx(redactTokenA(), nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("clear = %d %s", w.Code, w.Body.String())
+			}
+			if echo := rdhHoldObject(t, w); echo == nil || echo["reason"] != want {
+				t.Fatalf("hold echo dispatch_hold = %v; want reason %q", echo, want)
+			}
+			req := redactCtx(redactTokenA(), nil)(httptest.NewRequest(http.MethodPost, "/", nil))
+			ref := f.s.guardRunDispatchHold(req.Context(), f.child, f.stage)
+			if ref == nil || ref.Details["reason"] != want {
+				t.Fatalf("host-dispatch guard = %+v; want details.reason %q", ref, want)
+			}
+			guard, err := json.Marshal(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.hidden {
+				assertNoRunID(t, body, f.parent.ID)
+				assertNoRunID(t, w.Body.String(), f.parent.ID)
+				assertNoRunID(t, string(guard), f.parent.ID)
+			}
+
+			// A fresh operator set whose typed reason names P echoes it the
+			// same way.
+			g := newRedactFixture(t, tc.parentAcct, redactRepo, nil)
+			typed := "hold: parent run " + g.parent.ID.String() + " is mid-migration"
+			setBody, err := json.Marshal(map[string]string{"action": "set", "reason": typed})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sw := g.postHold(t, g.child.ID.String(), string(setBody), redactCtx(redactTokenA(), nil))
+			if sw.Code != http.StatusOK {
+				t.Fatalf("set = %d %s", sw.Code, sw.Body.String())
+			}
+			if echo := rdhHoldObject(t, sw); echo == nil || echo["inherited"] != false ||
+				echo["reason"] != d115Want(typed, g.parent.ID, tc.hidden) {
+				t.Fatalf("set echo dispatch_hold = %v; want reason %q", echo, d115Want(typed, g.parent.ID, tc.hidden))
+			}
+			if tc.hidden {
+				assertNoRunID(t, sw.Body.String(), g.parent.ID)
+			}
+		})
+	}
+}
+
+// TestRunLineageRedaction_OwnHoldReasonWatchAndCampaignStatus (D115 H1): the
+// watch status runs[].dispatch_hold and the campaign status awaiting block
+// render the same own-hold reason through their request viewer. Skipping
+// the reason projection in projectHoldLineage leaves the hidden root in the
+// body (RED).
+func TestRunLineageRedaction_OwnHoldReasonWatchAndCampaignStatus(t *testing.T) {
+	for _, tc := range d115Cases() {
+		t.Run("watch status/"+tc.name, func(t *testing.T) {
+			f := newWatchStatusFixture(t)
+			acct := wstAcctB
+			if !tc.hidden {
+				acct = wstAcctA
+			}
+			p := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateRunning, wsNow.Add(-2*time.Hour))
+			p.AccountID = acct
+			c, _ := f.run(wstAcctA, true)
+			f.runs.mu.Lock()
+			c.DecomposedFrom = &p.ID
+			f.runs.mu.Unlock()
+			payload := r1OwnHold("lineage:" + p.ID.String())
+			payload.Reason = "parked until parent run " + p.ID.String() + " lands"
+			untilMergedWstSeed(f.aud, c.ID, CategoryRunDispatchHoldSet, 5, payload)
+			raw, m := f.body(wstIdentity(wstAcctA))
+			h := untilMergedWstRunHold(t, m, c.ID)
+			// The watch status envelopes the reason as untrusted text.
+			if got, _ := h["reason"].(string); !strings.Contains(got, "\n| "+d115Want(payload.Reason, p.ID, tc.hidden)+"\n") {
+				t.Fatalf("watch dispatch_hold reason = %q; want the enveloped %q", got, d115Want(payload.Reason, p.ID, tc.hidden))
+			}
+			if tc.hidden && strings.Contains(strings.ToLower(raw), p.ID.String()) {
+				t.Fatalf("watch body names the hidden root %s", p.ID)
+			}
+		})
+		t.Run("campaign status/"+tc.name, func(t *testing.T) {
+			caller := gateViewReadIdentity()
+			caller.AccountID = cadrAcctA
+			f := newAwaitingFixture(t)
+			acct := cadrAcctB
+			if !tc.hidden {
+				acct = cadrAcctA
+			}
+			root := seedPARun(f.rr.pendingAmendRunRepo, cadrVisible, nil, nil)
+			root.AccountID = acct
+			h := seedPARun(f.rr.pendingAmendRunRepo, cadrVisible, nil, nil)
+			h.AccountID = cadrAcctA
+			h.AutoDispatch, h.RunnerKind = true, run.RunnerKindLocal
+			f.rr.seedStage(h.ID, 1, run.StageStatePending)
+			payload := r1OwnHold("lineage:" + root.ID.String())
+			payload.Reason = "parked until parent run " + root.ID.String() + " lands"
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.au.mu.Lock()
+			f.au.rows[h.ID] = append(f.au.rows[h.ID], &audit.Entry{Sequence: 9, Category: CategoryRunDispatchHoldSet,
+				Timestamp: time.Unix(1_700_000_100, 0).UTC(), Payload: body})
+			f.au.mu.Unlock()
+			c := f.s.cfg.CampaignRepo.(*holdCampaignRepo).seedCampaignWithItems(cadrVisible, "issue:70", []*campaign.Item{
+				{IssueRef: "issue:71", State: campaign.ItemStateRunning, RunID: idp(h.ID), Position: 0},
+			})
+			w := callCampaignStatusAs(f.s, c.ID, caller)
+			hold, _ := cadrRawAwaiting(t, w)["issue:71"]["dispatch_hold"].(map[string]any)
+			if want := d115Want(payload.Reason, root.ID, tc.hidden); hold == nil || hold["reason"] != want {
+				t.Fatalf("campaign status dispatch_hold = %v; want reason %q (%s)", hold, want, w.Body.String())
+			}
+			if tc.hidden {
+				assertNoRunID(t, w.Body.String(), root.ID)
+			}
+		})
+	}
+}
+
+// d115DecideIdentity is redactTokenA holding write:stages (the decide verb's
+// scope).
+func d115DecideIdentity() Identity {
+	id := redactTokenA()
+	id.Scopes = append(id.Scopes, "write:stages")
+	return id
+}
+
+// TestRunLineageRedaction_AmendmentDecisionEcho (D115 H2): a pending
+// amendment on C whose stored reason names P, denied with a decision reason
+// naming P. The 200 decision echo projects reason and decision_reason like
+// GET scope-amendments does (projectAmendmentText): a hidden P reads as the
+// token with the text kept, a visible P verbatim. Removing the projection at
+// the decide 200 leaves P in the body on the hidden arm (RED).
+func TestRunLineageRedaction_AmendmentDecisionEcho(t *testing.T) {
+	for _, tc := range d115Cases() {
+		t.Run(tc.name, func(t *testing.T) {
+			ar := newFakeScopeAmendmentRepo()
+			f := newRedactFixture(t, tc.parentAcct, redactRepo, func(c *Config) { c.ScopeAmendmentRepo = ar })
+			reason := "needs a/b.go; inherited from parent run " + f.parent.ID.String()
+			a, err := ar.Create(context.Background(), scopeamendment.CreateParams{
+				RunID: f.child.ID, StageID: f.stage.ID, Reason: reason,
+				Paths: []scopeamendment.PathEntry{{Path: "a/b.go", Operation: "modify"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			decision := "denied; parent run " + f.parent.ID.String() + " owns a/b.go"
+			reqBody, err := json.Marshal(map[string]string{"decision": "deny", "reason": decision})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := postDecision(t, f.s, f.child.ID, a.ID, string(reqBody), redactCtx(d115DecideIdentity(), nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("decide = %d %s", w.Code, w.Body.String())
+			}
+			var resp struct {
+				Status         string  `json:"status"`
+				Reason         string  `json:"reason"`
+				DecisionReason *string `json:"decision_reason"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Status != string(scopeamendment.StatusDenied) {
+				t.Fatalf("status = %q; want denied (the decision result stands): %s", resp.Status, w.Body.String())
+			}
+			if want := d115Want(reason, f.parent.ID, tc.hidden); resp.Reason != want {
+				t.Fatalf("reason = %q; want %q", resp.Reason, want)
+			}
+			if want := d115Want(decision, f.parent.ID, tc.hidden); resp.DecisionReason == nil || *resp.DecisionReason != want {
+				t.Fatalf("decision_reason = %v; want %q", resp.DecisionReason, want)
+			}
+			if tc.hidden {
+				assertNoRunID(t, w.Body.String(), f.parent.ID)
+			}
+		})
+	}
+}
+
+// TestRunLineageRedaction_AmendmentLapsedDetails (D115 H2): a lapsed
+// amendment whose decision_reason names P answers 409 amendment_lapsed with
+// details.decision_reason projected (projectAmendmentText). Removing the
+// projection from lapsedDecisionReason leaves P in the details on the hidden
+// arm (RED).
+func TestRunLineageRedaction_AmendmentLapsedDetails(t *testing.T) {
+	for _, tc := range d115Cases() {
+		t.Run(tc.name, func(t *testing.T) {
+			ar := newFakeScopeAmendmentRepo()
+			f := newRedactFixture(t, tc.parentAcct, redactRepo, func(c *Config) { c.ScopeAmendmentRepo = ar })
+			a, err := ar.Create(context.Background(), scopeamendment.CreateParams{
+				RunID: f.child.ID, StageID: f.stage.ID, Reason: "needs a/b.go",
+				Paths: []scopeamendment.PathEntry{{Path: "a/b.go", Operation: "modify"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lapsed := "lapsed undecided: superseded by parent run " + f.parent.ID.String()
+			ar.mu.Lock()
+			ar.rows[a.ID].Status = scopeamendment.StatusLapsed
+			ar.rows[a.ID].DecisionReason = &lapsed
+			ar.mu.Unlock()
+			w := postDecision(t, f.s, f.child.ID, a.ID, `{"decision":"deny","reason":"late"}`, redactCtx(d115DecideIdentity(), nil))
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "amendment_lapsed") {
+				t.Fatalf("decide = %d %s; want 409 amendment_lapsed", w.Code, w.Body.String())
+			}
+			var body struct {
+				Error struct {
+					Details map[string]any `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if want := d115Want(lapsed, f.parent.ID, tc.hidden); body.Error.Details["decision_reason"] != want {
+				t.Fatalf("details.decision_reason = %v; want %q", body.Error.Details["decision_reason"], want)
+			}
+			if tc.hidden {
+				assertNoRunID(t, w.Body.String(), f.parent.ID)
+			}
+		})
+	}
+}
