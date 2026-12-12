@@ -57,7 +57,11 @@ func newWatchFixture(t *testing.T) *watchFixture {
 // build (re)creates the server; zero fields of over take the fixture's fakes.
 func (f *watchFixture) build(over Config) {
 	cfg := Config{Addr: "127.0.0.1:8080", APITokenRepo: f.tokens, RunRepo: watchRunRepo{f.runs}, AuditRepo: f.aud,
-		WatchSeatRepo: f.seats, MCPServerFactory: f.mcp.factory, AccountRoles: fakeAccountRoles{role: account.RoleAdmin}}
+		WatchSeatRepo: f.seats, MCPServerFactory: f.mcp.factory, AccountRoles: fakeAccountRoles{role: account.RoleAdmin},
+		// The fixture's attacher (testOperatorAccountID) is in the repository's
+		// captain partition (#6207 / D89), so attach is not a mismatch.
+		RepoPartitions: staticRepoPartitions{watchTestRepo: {AccountID: parseAccountUUID(testOperatorAccountID),
+			Basis: captainPartitionBasisInstallationAccount}}}
 	if over.WatchSeatRepo != nil {
 		cfg.WatchSeatRepo = over.WatchSeatRepo
 	}

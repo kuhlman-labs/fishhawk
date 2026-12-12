@@ -3908,6 +3908,11 @@ func runServe(args []string, logSink io.Writer) int {
 		// Same pool gate as RepoProviders — without a database the create
 		// path refuses a gitlab run 503 gitlab_unconfigured.
 		cfg.GitLabInstallations = account.NewGitLabProjectResolver(accountdb.New(pool))
+		// Captain repository partition (#6207 / Captain ruling D89): the
+		// installation id -> workspace account map the server's resolver
+		// keys a repository's captain record by. Same pool gate: without a
+		// database every repository is untenanted with no lookup.
+		cfg.InstallationAccounts = account.NewInstallationAccounts(accountdb.New(pool))
 		cfg.GitLabBaseURL = *gitlabBaseURL
 		cfg.RepoVisibility = resolveRepoVisibility(
 			repoacl.NewPostgresStore(pool), cfg.IdentityProvider, *repoACLTTL, logger)
@@ -3916,6 +3921,16 @@ func runServe(args []string, logSink io.Writer) int {
 		slog.Bool("installation_registry", cfg.GitLabInstallations != nil),
 		slog.String("gitlab_base_url_fallback", cfg.GitLabBaseURL),
 		slog.String("ref", "#3463"))
+	logger.Info("captain repository partition resolver",
+		slog.Bool("installation_accounts", cfg.InstallationAccounts != nil),
+		slog.Bool("github_client", cfg.GitHub != nil),
+		slog.Bool("gitlab_registry", cfg.GitLabInstallations != nil),
+		slog.Duration("cache_ttl", 5*time.Minute),
+		slog.String("ref", "#6207"))
+	if cfg.InstallationAccounts != nil && cfg.GitHub == nil {
+		logger.Warn("captain repository partition: the installation registry is wired but no GitHub client is configured; every repository not registered as a GitLab project answers 503 captain_partition_unavailable on captain reads and writes",
+			slog.String("ref", "#6207"))
+	}
 	if cfg.RepoVisibility != nil {
 		logger.Info("repo-scoped read filtering enabled (non-admin workspace members see only repos they hold forge read on)",
 			slog.Duration("ttl", *repoACLTTL),

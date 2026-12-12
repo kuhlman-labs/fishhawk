@@ -585,3 +585,142 @@ func TestWatchSeat_ReadsOverMCPHTTPCrewRoundTrip(t *testing.T) {
 		t.Fatalf("the /mcp crew round trip appended %d watch_action_refused rows for the seat, want 0", n)
 	}
 }
+
+// --- Captain repository partition (#6207, Captain ruling D89 = C).
+
+// seedPartitionAccount inserts a workspace account row and returns its id.
+func (f *watchPG) seedPartitionAccount() uuid.UUID {
+	f.t.Helper()
+	acct := uuid.New()
+	f.exec(`INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, acct, "watch-"+acct.String()[:8])
+	return acct
+}
+
+// seedPartitionRun inserts a trivial-spec run of watchPGRepo in acct's
+// partition (nil = untenanted), the claim predicate's input.
+func (f *watchPG) seedPartitionRun(acct *uuid.UUID) uuid.UUID {
+	f.t.Helper()
+	id := uuid.New()
+	f.exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec, account_id)
+		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'running', 'local', $3, $4)`, id, watchPGRepo, trivialSpec, acct)
+	return id
+}
+
+func (f *watchPG) tenantedBearer(subject string, acct uuid.UUID, scopes ...string) string {
+	f.t.Helper()
+	tok, err := f.tokens.IssueForAccount(context.Background(), subject, scopes, acct.String())
+	if err != nil {
+		f.t.Fatalf("issue for account: %v", err)
+	}
+	return tok.PlainText
+}
+
+// requireNoWatchSeatWritten asserts, from the database, that no seat row, no
+// watch_seat_attached row and no active watch token exist for watchPGRepo.
+func (f *watchPG) requireNoWatchSeatWritten() {
+	f.t.Helper()
+	ctx := context.Background()
+	var seats, attached int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM watch_seats WHERE repository = $1`, watchPGRepo).Scan(&seats); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE category = $1 AND payload->>'repository' = $2`,
+		auditWatchSeatAttached, watchPGRepo).Scan(&attached); err != nil {
+		f.t.Fatal(err)
+	}
+	subj, _ := watchseat.SubjectFor(watchPGRepo)
+	toks, err := f.tokens.ListForSubject(ctx, subj)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if seats != 0 || attached != 0 || len(toks) != 0 {
+		f.t.Fatalf("a refused attach wrote: %d watch_seats rows, %d watch_seat_attached rows, %d watch tokens; want 0, 0, 0", seats, attached, len(toks))
+	}
+}
+
+// TestWatchSeatPG_AttachByRepositoryPartitionCaptainWithTenantedToken (C6 /
+// D2): the repository is untenanted and github:captain sits there (claimed
+// with an untenanted bearer). The SAME subject's TENANTED bearer is refused
+// 409 captain_partition_mismatch, so no seat lands in the attacher's
+// partition. The attacher's partition holds no captain entry, but the
+// repository-partition read WOULD find the captain, so only the partition
+// refusal stops the attach.
+func TestWatchSeatPG_AttachByRepositoryPartitionCaptainWithTenantedToken(t *testing.T) {
+	f := newWatchPG(t)
+	f.srv.cfg.RepoPartitions = staticRepoPartitions{watchPGRepo: {Basis: captainPartitionBasisAppNotInstalled}}
+	acct := f.seedPartitionAccount()
+	f.seedPartitionRun(nil)
+	capU := f.bearer("github:captain", "write:approvals", "write:runs", "read:runs")
+	f.mustStatus(f.do("POST", "/v0/captain/claim", capU, `{"repo":"`+watchPGRepo+`"}`), http.StatusOK, "untenanted claim")
+
+	capA := f.tenantedBearer("github:captain", acct, "write:approvals", "write:runs", "read:runs")
+	w := f.do("POST", "/v0/watch-seats", capA, `{"repository":"`+watchPGRepo+`","grant":[]}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"captain_partition_mismatch"`) ||
+		!strings.Contains(w.Body.String(), `"caller_partition":"account"`) || !strings.Contains(w.Body.String(), `"repository_partition":"untenanted"`) {
+		t.Fatalf("tenanted attach on an untenanted repository = %d %s, want 409 captain_partition_mismatch", w.Code, w.Body.String())
+	}
+	f.requireNoWatchSeatWritten()
+}
+
+// TestWatchSeatPG_AttachInRepositoryPartitionReachesRuns (C6 positive arm,
+// D3): the repository is mapped to account A, the captain claims there with
+// an A bearer, and the same A bearer attaches. The minted watch token reads
+// the repository's runs.
+func TestWatchSeatPG_AttachInRepositoryPartitionReachesRuns(t *testing.T) {
+	f := newWatchPG(t)
+	acct := f.seedPartitionAccount()
+	f.srv.cfg.RepoPartitions = staticRepoPartitions{watchPGRepo: {AccountID: &acct, Basis: captainPartitionBasisInstallationAccount}}
+	runA := f.seedPartitionRun(&acct)
+	capA := f.tenantedBearer("github:captain", acct, "write:approvals", "write:runs", "read:runs")
+	f.mustStatus(f.do("POST", "/v0/captain/claim", capA, `{"repo":"`+watchPGRepo+`"}`), http.StatusOK, "account claim")
+
+	seat := f.attach(capA, `{"repository":"`+watchPGRepo+`","grant":[]}`)
+	var seatAcct *uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `SELECT account_id FROM watch_seats WHERE id = $1`, seat.Seat.SeatID).Scan(&seatAcct); err != nil {
+		t.Fatal(err)
+	}
+	if seatAcct == nil || *seatAcct != acct || seat.Seat.CaptainSubject != "github:captain" {
+		t.Fatalf("seat account %v captain %q, want %s and github:captain", seatAcct, seat.Seat.CaptainSubject, acct)
+	}
+	f.mustStatus(f.do("GET", "/v0/runs/"+runA.String(), seat.Token, ""), http.StatusOK, "watch reads the repository's run")
+	if reason, _, _, _ := f.row(seat.Seat.SeatID); reason != nil {
+		t.Fatalf("seat retired (%s) after reading a run; the identity check lost the captain", *reason)
+	}
+}
+
+// TestWatchSeatPG_IdentityReadsRepositoryPartitionCaptain: the watch
+// identity reads the captain record in the REPOSITORY's partition, not the
+// seat's. A seat in account A, seeded by construction, was attached under the
+// captain who sits in the untenanted repository partition; A's own partition
+// holds no captain entry. A reader of the seat's partition would find the
+// seat vacant and retire it (401); the repository-partition read keeps it.
+func TestWatchSeatPG_IdentityReadsRepositoryPartitionCaptain(t *testing.T) {
+	f := newWatchPG(t)
+	ctx := context.Background()
+	f.srv.cfg.RepoPartitions = staticRepoPartitions{watchPGRepo: {Basis: captainPartitionBasisAppNotInstalled}}
+	acct := f.seedPartitionAccount()
+	f.seedPartitionRun(nil)
+	runA := f.seedPartitionRun(&acct)
+	capU := f.bearer("github:captain", "write:approvals", "write:runs", "read:runs")
+	f.mustStatus(f.do("POST", "/v0/captain/claim", capU, `{"repo":"`+watchPGRepo+`"}`), http.StatusOK, "untenanted claim")
+	snap, err := f.srv.cfg.CaptainStore.Read(ctx, nil, watchPGRepo)
+	if err != nil || snap.State.Current == nil {
+		t.Fatalf("untenanted captain = %v, %v", snap, err)
+	}
+
+	subj, _ := watchseat.SubjectFor(watchPGRepo)
+	tok, err := f.tokens.IssueForAccount(ctx, subj, watchseat.Scopes(), acct.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seat, err := f.seats.Attach(ctx, watchseat.AttachParams{AccountID: acct.String(), Repository: watchPGRepo, Grants: []string{},
+		TokenID: tok.ID.String(), AttachedBy: "github:captain", CaptainSubject: "github:captain",
+		CaptainSequence: snap.State.Current.AssignedSequence, Unproven: true, ProofBasis: watchseat.ProofBasisInterimCaptainCredential})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mustStatus(f.do("GET", "/v0/runs/"+runA.String(), tok.PlainText, ""), http.StatusOK, "watch reads its run")
+	if reason, _, _, _ := f.row(seat.ID); reason != nil {
+		t.Fatalf("seat retired (%s): the identity read the seat's partition, not the repository's", *reason)
+	}
+}

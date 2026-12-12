@@ -403,9 +403,11 @@ func (o clearLegOutcome) String() string {
 // dispatch_hold_clear_forbidden naming required_scope. Legs, in order, the
 // first met one admitting:
 //
-//  1. Sitting captain: the repository's captain record names id.Subject,
-//     identity-verified, and id presents a forge-verified credential. A nil
-//     captain reader marks the leg unavailable (permanent, not met).
+//  1. Sitting captain: the repository's captain record (read in the
+//     repository's partition, #6207) names id.Subject, identity-verified,
+//     and id presents a forge-verified credential. A nil captain reader marks
+//     the leg unavailable (permanent, not met); a partition-resolution
+//     failure refuses 503 captain_partition_unavailable outright.
 //  2. Each approval gate of runRow's cached workflow: met only when EVERY
 //     declared leg passes (members with the forge-verified credential leg,
 //     min_permission and member_of, the legacy approvers list, and not:
@@ -444,13 +446,22 @@ func (s *Server) dispatchHoldClearAuthority(ctx context.Context, id Identity, ru
 	}
 	forgeVerified := identity.ForgeVerifiedCredential(approvalCredentialKind(id))
 
-	// 1. Sitting captain.
+	// 1. Sitting captain. The record is read in the REPOSITORY's partition
+	// (#6207 / Captain ruling D89), visibility-checked against the CALLER's
+	// account. A partition-resolution failure never authorizes and is never
+	// read as vacant: it refuses 503 captain_partition_unavailable before any
+	// other leg (condition C2). A partition another account owns is not met.
 	if s.watchCaptainRead == nil {
 		note(dispatchHoldAuthoritySittingCaptain, clearLegNotMet, "unavailable:captain_store_unconfigured")
 	} else {
-		acct := parseAccountUUID(runRow.AccountID)
-		rec, err := s.watchCaptainRead(ctx, acct, runRow.Repo)
+		rec, err := s.watchCaptainRead(ctx, parseAccountUUID(id.AccountID), runRow.Repo)
 		switch {
+		case errors.Is(err, errCaptainPartitionUnavailable):
+			return nil, &watchHoldRefusal{Status: http.StatusServiceUnavailable, Code: "captain_partition_unavailable",
+				Message: "the repository's captain partition could not be resolved; retry shortly",
+				Details: map[string]any{"run_id": runRow.ID.String(), "retryable": true}}
+		case errors.Is(err, errCaptainPartitionNotVisible):
+			note(dispatchHoldAuthoritySittingCaptain, clearLegNotMet, "captain_partition_not_visible")
 		case err != nil:
 			note(dispatchHoldAuthoritySittingCaptain, clearLegTransient, "captain_read_failed")
 		case rec != nil && rec.Subject == id.Subject && rec.IdentityVerified && forgeVerified:
