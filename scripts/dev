@@ -6825,7 +6825,8 @@ cmd_sweep() {
 # (-K -). State lives under .fishhawk/cache/watch/<sha256(repository)>/; every
 # state read or removal holds that directory's start.lock (zsystem flock).
 
-# The 8 tools of watchseat.Tools() (backend/internal/watchseat/watchseat.go).
+# The 9 tools of watchseat.Tools() (backend/internal/watchseat/watchseat.go).
+# fishhawk_all_stop is StatusPending, so the server answers a watch seat watch_verb_unavailable until #6186 flips it live; pre-approving it client-side grants nothing the server's allow-list does not.
 # scripts/test-dev W18 ratchets this list against the Go table.
 WATCH_ALLOWED_TOOLS=(
   fishhawk_list_audit
@@ -6836,6 +6837,7 @@ WATCH_ALLOWED_TOOLS=(
   fishhawk_hold_dispatch
   fishhawk_promote_queued_stage
   fishhawk_promote_merge_queue_entry
+  fishhawk_all_stop
 )
 # The shipped watch playbook (operatorrole defaultWatchRolePath under its
 # go:embed; W17 ratchets it) and its sync source. Resolved against REPO_ROOT at

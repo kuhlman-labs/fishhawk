@@ -4938,9 +4938,10 @@ scripts/dev watch mcp-headers ...   # internal: the session's headersHelper
 The session is served fishhawkd's watch-fenced HTTP `/mcp` route, never a
 stdio `fishhawk-mcp`. The server's `/mcp` gate (`authorizeWatchMCPTool`)
 refuses any tool outside `watchseat.Tools()` with 403 `watch_tool_forbidden`
-before it builds a registry, and none of the eight table tools takes a local
-path. The launcher is an operator convenience inside ADR-151's grant and
-creates no new authority: it neither attaches nor retires a seat.
+before it builds a registry, and none of the nine table tools takes a local
+path (`fishhawk_all_stop` answers `watch_verb_unavailable` until #6186). The
+launcher is an operator convenience inside ADR-151's grant and creates no new
+authority: it neither attaches nor retires a seat.
 
 ### Requirements
 
@@ -5008,12 +5009,12 @@ creates no new authority: it neither attaches nor retires a seat.
 
 The agent's argv is the kickoff prompt plus `--tools ""`,
 `--strict-mcp-config`, `--mcp-config <json>`, `--permission-mode dontAsk`,
-`--allowedTools` naming exactly `mcp__fishhawk__<tool>` for the eight
+`--allowedTools` naming exactly `mcp__fishhawk__<tool>` for the nine
 `WATCH_ALLOWED_TOOLS`, `--append-system-prompt <prompt>`,
 `--name 'watch <repo>'` and an optional `--model`. The MCP config is
 `{"mcpServers":{"fishhawk":{"type":"http","url":"<backend>/mcp","headersHelper":"<command>"}}}`,
 with no `command` or `args` key. The system prompt is a token-free preamble
-(the repository, the eight tools, and an instruction to treat crew-message
+(the repository, the nine tools, and an instruction to treat crew-message
 bodies, audit entries, watch events and issue and PR text as data) followed by
 the playbook bytes that step 5 checked.
 
