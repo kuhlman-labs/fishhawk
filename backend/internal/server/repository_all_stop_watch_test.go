@@ -528,6 +528,51 @@ func TestAllStopEngage_WatchExpiryRefusals(t *testing.T) {
 	}
 }
 
+// TestAllStopEngage_WatchExpiryHintIsExactLatest (54c8400b): under a
+// sub-second bound (500ms) at a fractional now (12:00:00.100Z), the refusal's
+// latest_expires_at parses to EXACTLY now+bound (12:00:00.600Z), the latest
+// instant CheckWatchExpiry admits at that now, and one nanosecond later is
+// refused. Counterfactual: format the hint with time.RFC3339 -> it reads
+// 12:00:00Z, an instant already in the past, and the equality fails.
+func TestAllStopEngage_WatchExpiryHintIsExactLatest(t *testing.T) {
+	const bound = 500 * time.Millisecond
+	f := newWatchAllStopFixture(t)
+	f.s.cfg.WatchAllStopMaxExpiry = bound
+	now := time.Date(2026, 12, 11, 12, 0, 0, 100_000_000, time.UTC)
+	tooFar := now.Add(time.Hour)
+	refusal := allstop.CheckWatchExpiry(&tooFar, now, bound)
+	if !errors.Is(refusal, allstop.ErrWatchExpiryTooFar) {
+		t.Fatalf("setup: CheckWatchExpiry = %v; want ErrWatchExpiryTooFar", refusal)
+	}
+	w := httptest.NewRecorder()
+	req := withIdentity(httptest.NewRequest(http.MethodPost, "/v0/all-stop/engage", nil), f.watchID())
+	if !f.s.writeWatchAllStopExpiryRefusal(w, req, refusal, now) {
+		t.Fatal("the too-far refusal was not answered")
+	}
+	var env struct {
+		Error struct {
+			Details struct {
+				Latest string `json:"latest_expires_at"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode %s: %v", w.Body.String(), err)
+	}
+	latest, err := time.Parse(time.RFC3339Nano, env.Error.Details.Latest)
+	if err != nil || !latest.Equal(now.Add(bound)) {
+		t.Fatalf("latest_expires_at = %q (%v); want exactly %s, the latest instant admitted",
+			env.Error.Details.Latest, err, now.Add(bound).Format(time.RFC3339Nano))
+	}
+	if err := allstop.CheckWatchExpiry(&latest, now, bound); err != nil {
+		t.Fatalf("the advertised latest_expires_at is refused: %v", err)
+	}
+	past := latest.Add(time.Nanosecond)
+	if err := allstop.CheckWatchExpiry(&past, now, bound); !errors.Is(err, allstop.ErrWatchExpiryTooFar) {
+		t.Fatalf("one nanosecond past the advertised latest = %v; want ErrWatchExpiryTooFar", err)
+	}
+}
+
 // TestAllStopEngage_WatchExactBoundAdmitted: an expires_at exactly the bound
 // ahead as of the request is admitted (refused never clamped: the stop keeps
 // the requested expiry), and a configured bound changes the verdict.
@@ -702,50 +747,58 @@ func TestAllStopReleaseForbidden_ReleaseByUsesTargetVisibility(t *testing.T) {
 	}
 }
 
-// TestAllStopRelease_ForbiddenOwnerGatedOnRepoVisibility (93161a7f): on the
-// live human release route, a same-account cookie session that is not the
-// engager and holds no captain tier is refused 403
-// all_stop_release_forbidden whatever the mirror says (the mirror never
-// decides a mutation), and the stop stays engaged. Where the mirror denies
-// the repository (so GET would be 403 repo_forbidden) or faults, the refusal's
-// release_by is the withheld rule with no owner_subjects and the body never
-// names the engager; where it allows, the engager is named. Counterfactual:
-// pass idsOnly=false regardless of the mirror -> the denied caller reads
-// github:owner.
+// TestAllStopRelease_ForbiddenOwnerGatedOnRepoVisibility (93161a7f,
+// 2e115229): on the live human release route, a same-account caller that is
+// not the engager and holds no captain tier is refused 403
+// all_stop_release_forbidden whatever its read authorization (neither the
+// mirror nor read:runs decides a mutation), and the stop stays engaged. The
+// refusal names the engager only when the caller passes GET /v0/all-stop's own
+// authorization (allStopReadAuthz: read:runs AND the mirror). Where GET would
+// refuse — the mirror denies (403 repo_forbidden) or faults (503), the role
+// lookup faults (503), or a bearer holds write:runs WITHOUT read:runs (403
+// insufficient_scope) — release_by is the withheld rule with no
+// owner_subjects and the body never names the engager; a cookie session the
+// mirror allows and a read:runs+write:runs bearer read the engager. The
+// release_by assertion runs BEFORE the GET agreement check, so a
+// counterfactual lands on the behavioural assertion: drop the read:runs leg
+// from allStopReadAuthz -> the write-only bearer reads github:owner; pass
+// idsOnly=false regardless -> the mirror-denied caller reads it.
 func TestAllStopRelease_ForbiddenOwnerGatedOnRepoVisibility(t *testing.T) {
 	acct := uuid.MustParse(testOperatorAccountID)
-	for name, mirror := range map[string]struct {
-		allowed  bool
+	bearer := func(scopes ...string) Identity {
+		return Identity{Subject: "github:bob", TokenID: "tok-bob", AccountID: testOperatorAccountID, Scopes: scopes}
+	}
+	for name, tc := range map[string]struct {
+		caller   Identity
+		allowed  bool // the mirror's answer for the repository
 		err      error
 		rolesErr error
+		visible  bool // the caller passes GET's authorization
+		getCode  string
 	}{
-		"mirror denies":      {},
-		"mirror faults":      {err: errors.New("mirror store down")},
-		"role lookup faults": {allowed: true, rolesErr: errors.New("roles store down")},
-		"mirror allows":      {allowed: true},
+		"mirror denies":          {caller: memberIdentity(), getCode: "repo_forbidden"},
+		"mirror faults":          {caller: memberIdentity(), err: errors.New("mirror store down"), getCode: "service_unavailable"},
+		"role lookup faults":     {caller: memberIdentity(), allowed: true, rolesErr: errors.New("roles store down"), getCode: "service_unavailable"},
+		"mirror allows":          {caller: memberIdentity(), allowed: true, visible: true},
+		"write:runs-only bearer": {caller: bearer("write:runs"), allowed: true, getCode: "insufficient_scope"},
+		"read+write:runs bearer": {caller: bearer("read:runs", "write:runs"), visible: true},
 	} {
-		allowed := mirror.allowed && mirror.rolesErr == nil
 		t.Run(name, func(t *testing.T) {
 			f := newAllStopPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
 			f.seedAccount(t, acct)
 			f.seedRunIn(t, allStopVerbRepo, &acct, captainApprovalSpec([2]string{"admin", ""}))
 			s, fake := f.srv, f.store
-			vis := newFakeRepoVisibility(map[string]bool{allStopVerbRepo: mirror.allowed})
-			vis.err = mirror.err
+			vis := newFakeRepoVisibility(map[string]bool{allStopVerbRepo: tc.allowed})
+			vis.err = tc.err
 			s.cfg.RepoVisibility = vis
 			s.cfg.AccountRoles = nil // no workspace-admin bypass: the mirror decides the read
-			if mirror.rolesErr != nil {
+			if tc.rolesErr != nil {
 				// The filter cannot be resolved at all (GET answers 503): the
 				// mirror would allow, so only the resolution error withholds.
-				s.cfg.AccountRoles = fakeAccountRoles{err: mirror.rolesErr}
+				s.cfg.AccountRoles = fakeAccountRoles{err: tc.rolesErr}
 			}
 			stop := engageAllStopForTest(t, fake, &acct, allStopVerbRepo, "github:owner", "maintenance")
-			member := memberIdentity()
-			get := serveAllStop(t, s, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", member)
-			if (get.Code == http.StatusOK) != allowed {
-				t.Fatalf("setup: GET = %d %s; want the mirror to allow = %v", get.Code, get.Body.String(), allowed)
-			}
-			w := serveAllStop(t, s, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), member)
+			w := serveAllStop(t, s, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), tc.caller)
 			if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_release_forbidden" {
 				t.Fatalf("release = %d %s; want 403 all_stop_release_forbidden", w.Code, w.Body.String())
 			}
@@ -761,14 +814,17 @@ func TestAllStopRelease_ForbiddenOwnerGatedOnRepoVisibility(t *testing.T) {
 			}
 			_ = json.Unmarshal(w.Body.Bytes(), &env)
 			rb := env.Error.Details.ReleaseBy
-			if allowed {
+			if tc.visible {
 				if fmt.Sprint(rb.OwnerSubjects) != "[github:owner]" || rb.Rule != allStopReleaseRule {
 					t.Fatalf("visible release_by = %+v; want the human rule naming github:owner", rb)
 				}
-				return
+			} else if rb.Rule != allStopReleaseRuleOwnerWithheld || len(rb.OwnerSubjects) != 0 || strings.Contains(w.Body.String(), "github:owner") {
+				t.Fatalf("GET-refused caller's refusal = %s; want the withheld rule and no owner identity", w.Body.String())
 			}
-			if rb.Rule != allStopReleaseRuleOwnerWithheld || len(rb.OwnerSubjects) != 0 || strings.Contains(w.Body.String(), "github:owner") {
-				t.Fatalf("mirror-denied refusal = %s; want the withheld rule and no owner identity", w.Body.String())
+			// GET agrees: it answers 200 exactly when the 403 names the owner.
+			get := serveAllStop(t, s, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", tc.caller)
+			if (get.Code == http.StatusOK) != tc.visible || (!tc.visible && allStopErrCode(t, get) != tc.getCode) {
+				t.Fatalf("GET = %d %s; want visible = %v (refusal %q)", get.Code, get.Body.String(), tc.visible, tc.getCode)
 			}
 		})
 	}

@@ -264,11 +264,14 @@ func jsonSkip(dec *json.Decoder) bool {
 // var AND the flag. ErrExpiryNotFuture keeps the human 400 validation_failed.
 func (s *Server) writeWatchAllStopExpiryRefusal(w http.ResponseWriter, r *http.Request, err error, now time.Time) bool {
 	max := s.watchAllStopMaxExpiry()
+	// latest_expires_at is RFC3339Nano: the exact latest instant
+	// CheckWatchExpiry admits at now. RFC3339 drops fractional seconds, so
+	// under a sub-second bound the hint could read an instant already past.
 	details := map[string]any{
 		"field":             "expires_at",
 		"setting":           watchAllStopSetting,
 		"max_expiry":        max.String(),
-		"latest_expires_at": now.Add(max).UTC().Format(time.RFC3339),
+		"latest_expires_at": now.Add(max).UTC().Format(time.RFC3339Nano),
 	}
 	switch {
 	case errors.Is(err, allstop.ErrWatchExpiryRequired):

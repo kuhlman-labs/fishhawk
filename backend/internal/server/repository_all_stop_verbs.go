@@ -131,18 +131,65 @@ func (s *Server) decodeAllStopBody(w http.ResponseWriter, r *http.Request, into 
 	return true
 }
 
-// allStopOwnerRepoVisible reports whether the repository-visibility mirror
-// shows repo to the caller, writing nothing; a mirror fault reads as not
-// visible (fail closed). It only withholds owner identity from a refusal's
-// details: the mirror never decides a mutation (repovisibility.go), so the
-// release's own authorization answer does not depend on it.
-func (s *Server) allStopOwnerRepoVisible(r *http.Request, repo string) bool {
+// allStopReadScope is the scope GET /v0/all-stop requires.
+const allStopReadScope = "read:runs"
+
+// allStopReadVerdict is allStopReadAuthz's answer: granted, or the first leg
+// that refused.
+type allStopReadVerdict uint8
+
+const (
+	allStopReadGranted        allStopReadVerdict = iota
+	allStopReadScopeMissing                      // anonymous, or a bearer without read:runs
+	allStopReadRepoHidden                        // the repository-visibility mirror denies repo
+	allStopReadRepoUnresolved                    // the mirror or its role lookup faulted
+)
+
+// allStopReadAuthz is the ONE read authorization of a repository's all-stop
+// record, writing nothing: the read:runs scope (requireWriteScope's rule: a
+// cookie session carries no scope list), then, when repo is non-empty, the
+// repository-visibility mirror. handleGetAllStop answers its refusals
+// (writeAllStopReadRefusal); writeAllStopVerbError names a release
+// refusal's owner only on allStopReadGranted, so a caller GET refuses (a
+// write:runs-only bearer, a mirror-denied session, a mirror fault) never
+// learns the engager from the 403 (#6185). The mirror never decides a
+// mutation (repovisibility.go): the release's own answer does not depend on
+// this verdict.
+func (s *Server) allStopReadAuthz(r *http.Request, repo string) allStopReadVerdict {
+	id := IdentityFrom(r.Context())
+	if id.IsAnonymous() || (id.TokenID != "" && !hasScope(id, allStopReadScope)) {
+		return allStopReadScopeMissing
+	}
+	if repo == "" {
+		return allStopReadGranted
+	}
 	f, err := s.repoFilterFor(r.Context())
 	if err != nil {
-		return false
+		return allStopReadRepoUnresolved
 	}
 	ok, err := f.allows(r.Context(), repo)
-	return err == nil && ok
+	switch {
+	case err != nil:
+		return allStopReadRepoUnresolved
+	case !ok:
+		return allStopReadRepoHidden
+	}
+	return allStopReadGranted
+}
+
+// writeAllStopReadRefusal writes GET's answer to a refusing verdict through
+// the canonical writers: requireWriteScope's 401/403 and the point read's
+// 403 repo_forbidden (repoVisibleOr403 over a deny-all filter, which asks
+// nothing) or 503.
+func (s *Server) writeAllStopReadRefusal(w http.ResponseWriter, r *http.Request, repo string, v allStopReadVerdict) {
+	switch v {
+	case allStopReadScopeMissing:
+		s.requireWriteScope(w, r, allStopReadScope)
+	case allStopReadRepoHidden:
+		s.repoVisibleOr403(w, r, &repoFilter{denyAll: true}, repo)
+	case allStopReadRepoUnresolved:
+		s.writeRepoFilterUnavailable(w, r)
+	}
 }
 
 func (s *Server) writeAllStopRepoInvalid(w http.ResponseWriter, r *http.Request) {
@@ -201,7 +248,11 @@ func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
 			"a run-bound token cannot read the repository all stop record", nil)
 		return
 	}
-	if !s.requireWriteScope(w, r, "read:runs") {
+	// The scope leg first (repo is not yet validated), the mirror leg below:
+	// both through allStopReadAuthz, the authorization the release refusal's
+	// owner naming also applies.
+	if v := s.allStopReadAuthz(r, ""); v != allStopReadGranted {
+		s.writeAllStopReadRefusal(w, r, "", v)
 		return
 	}
 	var seat *watchseat.Seat
@@ -222,7 +273,8 @@ func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
 	if !s.watchAllStopRepoBound(w, r, seat, repo) {
 		return
 	}
-	if !s.enforceRepoVisibility(w, r, repo) {
+	if v := s.allStopReadAuthz(r, repo); v != allStopReadGranted {
+		s.writeAllStopReadRefusal(w, r, repo, v)
 		return
 	}
 	if !s.allStopStoreOr503(w, r, repo) {
@@ -689,9 +741,10 @@ func (s *Server) resumeMergeQueueAfterAllStopRelease(ctx context.Context, repo s
 // text never enters a message string. target, when known, is the stop a
 // release named: all_stop_release_forbidden's release_by is
 // allStopReleaseByFor over it, under the caller's visibility, and names its
-// owner only when the repository-visibility mirror shows repo to the caller
-// (allStopOwnerRepoVisible): a caller the mirror denies GET reads the
-// withheld rule and no owner_subjects. The 403 itself is unchanged.
+// owner only when the caller passes GET /v0/all-stop's own authorization
+// (allStopReadAuthz: read:runs AND the repository-visibility mirror): a
+// caller GET refuses (a write:runs-only bearer, a mirror denial or fault)
+// reads the withheld rule and no owner_subjects. The 403 itself is unchanged.
 func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, repo string, err error, predicateBasis string, target *allstop.Stop) {
 	if s.writeWatchAllStopExpiryRefusal(w, r, err, time.Now().UTC()) {
 		return
@@ -700,7 +753,7 @@ func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, r
 	case errors.Is(err, allstop.ErrReleaseForbidden):
 		rb := allStopReleaseBy{Rule: allStopReleaseRule, Verb: allStopReleaseVerb}
 		if target != nil {
-			idsOnly := !s.allStopOwnerRepoVisible(r, repo)
+			idsOnly := s.allStopReadAuthz(r, repo) != allStopReadGranted
 			rb = allStopReleaseByFor(IdentityFrom(r.Context()), []allstop.Stop{*target}, idsOnly)
 		}
 		s.writeError(w, r, http.StatusForbidden, "all_stop_release_forbidden",
