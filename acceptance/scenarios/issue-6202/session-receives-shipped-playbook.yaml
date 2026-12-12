@@ -1,0 +1,14 @@
+id: scenario:issue-6202/session-receives-shipped-playbook
+statement: start prints `role playbook sha256 <hex>`, equal to the sha256 of the committed backend/internal/operatorrole/defaults/watch-role-default.yaml. It refuses, with a remedy, a working-tree copy that differs from HEAD or from docs/spec/watch-role-default.yaml. The session's appended system prompt carries exactly those bytes.
+verify_hint: 'CLI stdout of `scripts/dev watch start --repo o/n --token-file <0600 sentinel file> --backend-url http://127.0.0.1:1`: the sha256 line is printed before the unreachable-backend refusal and matches the committed file''s sha256. The dirty and mismatch arms and the system-prompt bytes are decided by scripts/test-dev W14 and W9.'
+steps: 'Posture B: in a clone at a0a127358, ran zsh scripts/dev watch start --repo o/n --token-file <0600 sentinel file> --backend-url http://127.0.0.1:1 and compared the hash with shasum -a 256 of the committed backend/internal/operatorrole/defaults/watch-role-default.yaml, of docs/spec/watch-role-default.yaml, and of git show HEAD:<path>. Then appended a line to the defaults copy and re-ran, restored it, appended to the docs/spec copy and re-ran, and restored it. Ran the W section of scripts/test-dev.'
+assertions:
+    expected: The hash matches the committed file, dirty or mismatched copies are refused, and the prompt carries the exact bytes.
+    observed_at_record: '''watch: role playbook sha256 b84e12a7eb0505e5788c8ca23ff4d36ae9acd0228a78997e24ec794ebfa6eaff (HEAD a0a127358)'' is printed before the unreachable-backend refusal, and all three hashes match it. The dirty copy was refused: ''has an uncommitted change (it differs from HEAD); git checkout -- <path>, or commit it''. The docs/spec drift was refused: ''out of sync with its sync source ...; run scripts/sync-schemas''. W9 (role bytes plus data preamble in the agent argv, printed sha equals shasum) and W14a-c pass.'
+    repro_handle: zsh scripts/dev watch start --repo o/n --token-file <f> --backend-url http://127.0.0.1:1
+origin:
+    issue: 6202
+    pr: 6284
+    run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
+    head_sha: a0a12735877652dcb458ef7c18a3758404b81d86
+    recorded_at: 2026-12-12T13:32:01Z

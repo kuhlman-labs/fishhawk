@@ -1,0 +1,14 @@
+id: scenario:issue-6202/token-file-group-world-readable-refused
+statement: '`scripts/dev watch start` exits non-zero, with stderr naming `chmod 600 <path>` or the ownership rule, for a token file with any group or other bit, any execute bit (e.g. 0640, 0604, 0700), a symlink, or one not owned by the caller. No session launches. 0600 and 0400 files owned by the caller pass the check.'
+verify_hint: 'CLI exit code and stderr of `scripts/dev watch start --repo o/n --token-file <f> --backend-url http://127.0.0.1:1` for 0640, 0604, 0700 (refused, naming chmod 600) and 0600/0400 (past the mode check: the refusal names the unreachable backend instead). No fishhawkd needed. The owner arm is decided by scripts/test-dev W1.'
+steps: 'Posture B: in a git clone of the sanctioned checkout at a0a127358 (equal to the target git_sha), with FISHHAWK_WATCH_AGENT_BIN=/usr/bin/true, wrote the sentinel token fhk_SENTINELabcDEF0123456789-_xyzSENTINEL to files of mode 0640, 0604, 0700, 0644, 0600 and 0400, plus a symlink to the 0600 file. Ran zsh scripts/dev watch start --repo o/n --token-file <f> --backend-url http://127.0.0.1:1 for each. Then extracted and ran the W section of scripts/test-dev.'
+assertions:
+    expected: Refused naming chmod 600 or ownership; 0600 and 0400 pass.
+    observed_at_record: '0640, 0604, 0700 and 0644 give rc=1: ''the token file <p> has mode NNN; any group/other or execute bit is refused (0600 and 0400 are accepted): chmod 600 <p>''. The symlink gives rc=1: ''cannot open ... without following a symlink ... chmod 600 it''. 0600 and 0400 pass the mode check and are refused for the unreachable backend. W1 rows pass, including another-uid ownership, a directory and 0610, with no curl and no agent.'
+    repro_handle: chmod 640 f && zsh scripts/dev watch start --repo o/n --token-file f --backend-url http://127.0.0.1:1
+origin:
+    issue: 6202
+    pr: 6284
+    run_id: 4a67ab28-763e-40fb-bbf0-1f2e3bd533d8
+    head_sha: a0a12735877652dcb458ef7c18a3758404b81d86
+    recorded_at: 2026-12-12T13:32:01Z

@@ -22,7 +22,7 @@ import "strings"
 // AsOf is the date the price table was last reconciled against
 // published vendor pricing. Surfaced alongside any rolled cost so
 // consumers can label the figure as an estimate of a known vintage.
-const AsOf = "2026-12-05"
+const AsOf = "2026-12-11"
 
 // rate is the per-token price for a single model family, in US
 // dollars. Vendors publish per-million-token prices; we store the
@@ -92,6 +92,7 @@ func perMillionCache(input, output, cacheRead, cacheWrite float64) rate {
 //	gpt-5.6-sol   5   / 30  / 0.5  / 6.25   (OpenAI 5.6 flagship)
 //	gpt-5.6-terra 2   / 12  / 0.2  / 2.5    (OpenAI 5.6 balanced)
 //	gpt-5.6-luna  0.2 / 1.2 / 0.02 / 0.25   (OpenAI 5.6 cost-optimized)
+//	gpt-6.3-astra 8   / 40  / 0.4  / 10     (OpenAI 6.3 flagship)
 //	gpt-6.2-astra 8   / 40  / 0.4  / 10     (OpenAI 6.2 flagship)
 //	gpt-6.2-sol   2   / 10  / 0.1  / 2.5    (OpenAI 6.2 balanced)
 //	gpt-6.1-terra 1   / 5   / 0.05 / 1.25   (OpenAI 6.1)
@@ -129,9 +130,13 @@ func perMillionCache(input, output, cacheRead, cacheWrite float64) rate {
 // discount ($1/1M against $10/1M input) and its cache WRITE the 1.25x
 // premium ($12.50/1M). Either way the codex adapter maps cache writes
 // to 0, so every gpt cacheWrite rate is effectively unexercised in the
-// reviewer path. GPT-6.1 Terra and Sol and both GPT-6.2 tiers use
-// a 0.05x cache read rate and the standard 30-minute cache write rate.
-// Source: https://developers.openai.com/api/docs/pricing
+// reviewer path. GPT-6.1 Terra and Sol, both GPT-6.2 tiers and GPT-6.3
+// Astra use a 0.05x cache read rate and the standard 30-minute cache
+// write rate (1.25x input).
+// Sources: https://developers.openai.com/api/docs/pricing and
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+// The GPT-6.3 Astra rate is the standard short-context base rate only; no
+// long-context tier is modeled.
 //
 // Family-key convention: Anthropic keys are the tier stem (claude-opus,
 // claude-fable) so every dated point release inherits the tier price; a
@@ -173,6 +178,7 @@ var familyRates = map[string]rate{
 	"gpt-5.6-sol":                  perMillionCache(5, 30, 0.5, 6.25),
 	"gpt-5.6-terra":                perMillionCache(2, 12, 0.2, 2.5),
 	"gpt-5.6-luna":                 perMillionCache(0.2, 1.2, 0.02, 0.25),
+	"gpt-6.3-astra":                perMillionCache(8, 40, 0.4, 10),
 	"gpt-6.2-astra":                perMillionCache(8, 40, 0.4, 10),
 	"gpt-6.2-sol":                  perMillionCache(2, 10, 0.1, 2.5),
 	"gpt-6.1-terra":                perMillionCache(1, 5, 0.05, 1.25),
