@@ -30,7 +30,14 @@ Glyphs, labels, separators, IDs (built from the typed reference), option keys (`
 3. **The command.** The command is preserved byte-for-byte because raise refuses backticks and delimiter runs. Its code span fence is one backtick longer than the longest backtick run in the command. The command is space-padded when it begins or ends with a backtick, or begins and ends with a space, since CommonMark strips one space from each side. A constructed command carrying backticks therefore still yields exactly one code span. Only `neutralizeInline` can alter a command, and only for characters raise refuses (the D1 text rules). The delimiter-run rule (`delimiter_run`: three or more `<` or `>`) exists because the envelope neutralizes such runs.
 4. **The repository.** A repository matching the grammar is written verbatim in the text form. In markdown only `.` and `_` are escaped, because they are the two grammar characters that can open a construct (a `www.` autolink, `_` emphasis). A repository outside the grammar is an ordinary value.
 
-The text form has no escaping. A value may spell `Reply: …` or a header, and it is told apart by line position: line 1 is the header, and the reply or outcome line is the block's last line. The text form is delivered only inside the envelope.
+### Header and decision options
+
+Only the writer supplies the ` · ` separators in the header and decision options, and the double quotes around a self-declared seat label. The renderer makes two substitutions before inline neutralization and Markdown escaping.
+
+- `segmentValue` replaces **every** middle dot (U+00B7), even without spaces, with the visible six characters `\u00B7` in each option label and header value.
+- `headerValue` also replaces every ASCII double quote with `\u0022` in the repository, formatted or shortened block refs, authenticated subject and seat label.
+
+Markdown source contains `\\u00B7` and `\\u0022` so one backslash remains on display. A Markdown backslash before a quote alone would disappear. The substitutions preserve the real blocks, attribution and optional stale mark in order, and the positional option keys, recommendation and reply tokens. They apply at render time, including to existing requests. They leave stored values, prose elsewhere and command bytes alone.
 
 ## Golden files
 
@@ -46,6 +53,9 @@ go test ./backend/internal/captainrequest/ -run TestRender_Golden -update
 |---|---|---|
 | markdown escaping | `TestRender_Forgery` | `escapeMarkdown` returns its input |
 | inline neutralization | `TestRender_Forgery` | `neutralizeInline` returns its input |
+| header boundaries | `TestRender_Forgery` | bypass the quote or dot substitution separately, or skip `headerValue` on the repository, block ref, subject or seat label |
+| option boundaries | `TestRender_Forgery` | skip `segmentValue` on a label and a fake C appears alongside A and B |
+| expanded positions | `TestRender_Forgery` | swap topic and supersedes or omit their labels |
 | `detail:` prefix | `TestRender_Forgery` (absolute, not twin-relative) | write detail lines without the prefix |
 | detail split before neutralizing | `TestRender_ValuesOutsideTheirGrammar` | neutralize the whole detail as one line |
 | command fence and padding | `TestRender_CommandBytesPreserved` | fence fixed at one backtick; no padding; escape the command |
@@ -56,18 +66,17 @@ go test ./backend/internal/captainrequest/ -run TestRender_Golden -update
 | repository grammar fallback, unknown kind word | `TestRender_ValuesOutsideTheirGrammar` | write every repository verbatim; use the raw kind as the word |
 | `command` delimiter-run raise rule | `TestParseRaise_RefusesCommandDelimiterRun` | `hasDelimiterRun` returns false |
 
-`TestRender_Forgery` feeds each payload into each field and checks the block and the expanded view, in markdown and in text. The payloads are a forged header and a forged reply line (markdown-spelled and text-spelled), a markdown link with bare and `www.` URLs, bidirectional and line-separator runes, and an envelope delimiter. The fields are question, step, each option label, command, detail, seat label, raised-by subject, answer other-text, answer reason and close note. Each case asserts the following:
+`TestRender_Forgery` feeds each payload into each field and checks the block and the expanded view, in markdown and in text. It covers forged headers and replies in both spellings, links and URLs, bidi and line separators, an envelope delimiter, and separate attempts to close the label, insert a second attribution, add blocks or stale, or invent an option. The fields are question, step, each option label, command, detail, seat label, subject, repository, issue ref, topic, supersedes, answer other-text and reason, withdrawal and dismissal notes, superseding ID and closing actor. The test checks the following.
 
-- the line count equals the count for a benign twin with the same `\n` structure;
-- there is one header glyph, and it is on line 1;
-- the reply or outcome line is the block's last line;
-- only the field's own lines differ from the twin, so a question or step payload stays on line 2;
-- detail is never inside the block, and every detail line keeps its prefix;
-- no raw `Cc`, `Cf` or line-separator rune survives;
-- in markdown, no unescaped `](`, `<http`, `://` or `www.` occurs outside the command code span, and the label and emphasized kind word each occur once there. The span's contents are exempt: their bytes are unchanged (D6), and CommonMark parses no link inside a code span.
+- Header and option segments match exactly in order after removing writer markup and one layer of Markdown punctuation escapes. The test also counts all middle dots and quotes and checks the source escapes. It covers fresh and stale headers, an unlabeled action, and two real options with a fake third.
+- Expanded-only fields stay out of the block. In the complete fixture, zero-based indices `blockLen` through `blockLen+3` hold the single `retires when:` line, `topic:`, `supersedes:` and `raised:` respectively. Detail starts at `blockLen+4`. Each displayed payload must change its own line or lines compared with the benign twin.
+- The line count matches a benign twin with the same `\n` structure. Only the field's own lines may differ. The only header glyph is on line 1, the question or step stays on line 2 and the reply or outcome ends the block. Every detail line keeps its prefix.
+- No raw `Cc`, `Cf` or line-separator rune survives.
+- In Markdown, no unescaped `](`, `<http`, `://` or `www.` occurs outside the command code span. The label and emphasized kind word each occur once there. CommonMark parses no link inside the span, which preserves raise-valid command bytes.
 
 ## Residuals
 
 - **GFM extended autolinks.** [GFM's autolink extension](https://github.github.com/gfm/#autolinks-extension-) is renderer-specific post-processing over text that has already been unescaped, so its behaviour on escaped text varies by implementation. The shipped guarantee is the source-level property the forgery test asserts: no unescaped `://`, `www.`, `](` or `<http` comes from a value.
 - **Invisible runes outside `Cc` and `Cf`.** Characters such as U+3164 are not escaped. This is the same residual as the D1 text rules in the package README.
-- **Text-form look-alikes.** A text-form value can spell a label. Line position, the envelope and its framing are the boundary.
+- **Look-alikes.** Values can still spell words such as `from` or `Reply:`, resemble separators with other Unicode characters or contain literal escape text. Identify the header and reply by line position. Treat the entire envelope body as untrusted data.
+- **Closed requests.** In both text and Markdown, `outcomeLine` still allows writer-like segments in answer text, reasons, close notes and actor text. For example, a note can include ` · closed by someone`. The CLI (#5939) and Web UI (#5940) must not parse outcome separators as trusted attribution.
