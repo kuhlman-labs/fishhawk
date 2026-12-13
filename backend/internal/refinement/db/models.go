@@ -100,15 +100,16 @@ type RefinementDecision struct {
 }
 
 type RefinementDraft struct {
-	ID        uuid.UUID          `json:"id"`
-	SessionID uuid.UUID          `json:"session_id"`
-	Brief     string             `json:"brief"`
-	Draft     []byte             `json:"draft"`
-	Model     *string            `json:"model"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
-	Origin    string             `json:"origin"`
-	AccountID *uuid.UUID         `json:"account_id"`
-	Repo      *string            `json:"repo"`
+	ID           uuid.UUID          `json:"id"`
+	SessionID    uuid.UUID          `json:"session_id"`
+	Brief        string             `json:"brief"`
+	Draft        []byte             `json:"draft"`
+	Model        *string            `json:"model"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	Origin       string             `json:"origin"`
+	AccountID    *uuid.UUID         `json:"account_id"`
+	Repo         *string            `json:"repo"`
+	RepositoryID *uuid.UUID         `json:"repository_id"`
 }
 
 type RefinementFiledItem struct {
@@ -121,11 +122,12 @@ type RefinementFiledItem struct {
 }
 
 type RefinementFilingSession struct {
-	DraftID     uuid.UUID          `json:"draft_id"`
-	SessionID   uuid.UUID          `json:"session_id"`
-	Repo        string             `json:"repo"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-	CompletedAt pgtype.Timestamptz `json:"completed_at"`
+	DraftID      uuid.UUID          `json:"draft_id"`
+	SessionID    uuid.UUID          `json:"session_id"`
+	Repo         string             `json:"repo"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	CompletedAt  pgtype.Timestamptz `json:"completed_at"`
+	RepositoryID *uuid.UUID         `json:"repository_id"`
 }
 
 type ReviewConcern struct {

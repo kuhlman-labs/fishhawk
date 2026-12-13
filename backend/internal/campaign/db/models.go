@@ -67,6 +67,7 @@ type Campaign struct {
 	WorkingDir     string             `json:"working_dir"`
 	GroomingSource []byte             `json:"grooming_source"`
 	RunnerKind     string             `json:"runner_kind"`
+	RepositoryID   *uuid.UUID         `json:"repository_id"`
 }
 
 type CampaignItem struct {
