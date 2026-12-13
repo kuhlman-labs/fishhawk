@@ -1,0 +1,14 @@
+id: scenario:issue-5061/write-index-contract-preserved
+statement: scripts/check-adr --write-index <copy> on an unmutated temporary copy writes an index.json byte-identical to the committed one. Take a second copy where ADR-002's index.json status is proposed and its Records row status is rejected, so the row disagrees with both the old and the regenerated index. On that copy --write-index exits 0, README.md is byte-identical before and after, the regenerated index.json equals the committed one, and a following scripts/check-adr --records-table <copy> exits 1 with only a [C-table-stale] status line naming "rejected" and "accepted". The criterion covers the writer's observable contract only. With README.md replaced by a FIFO with no writer, the bounded --write-index invocation exits 0 without blocking, prints its success line and leaves a consistent index.
+verify_hint: 'CLI: run scripts/check-adr --write-index <copy> and cmp the copy''s index.json with docs/adr/index.json; on the second copy cmp README.md before and after --write-index, then run scripts/check-adr --records-table <copy> and observe exit 1 with the single [C-table-stale] line.'
+steps: 'Posture B: made temp copies of docs/adr from the sanctioned checkout. (a) Ran scripts/check-adr --write-index <copy> and compared index.json with the committed one. (b) On a second copy, set ADR-002''s index status to "proposed" and its row status to `rejected`; read README.md''s bytes, ran --write-index, re-read README.md, compared index.json with the committed one, then ran scripts/check-adr --records-table <copy>. (c) On a third copy, replaced README.md with a FIFO that had no writer and ran --write-index under a 20 s timeout; then compared index.json and ran scripts/check-adr <copy>.'
+assertions:
+    expected: A byte-identical index, README untouched, a single stale status line afterwards, and a bounded success on the FIFO
+    observed_at_record: '(a) rc=0 with ''wrote .../index.json (167 record(s))''; the output is byte-identical to the committed index. (b) rc=0; README.md bytes unchanged; index.json equal to the committed one. The following --records-table run exited rc=1 with the single line ''[C-table-stale] line 584: ... field ''status'' is "rejected" but expected "accepted"''. (c) rc=0 in 0.04 s with the success line; index.json equal to the committed one; the follow-up check exited rc=0.'
+    repro_handle: scripts/check-adr --write-index <copy>; cmp <copy>/index.json docs/adr/index.json
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

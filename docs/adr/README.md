@@ -228,6 +228,55 @@ scripts/check-adr --write-index
 
 which refuses (exit 1, writes nothing) while any record check fails.
 
+## Records table check
+
+`scripts/check-adr` compares the [Records](#records) table with `index.json`
+by default, including during `scripts/test verify`. With an explicit directory,
+use `scripts/check-adr --records-table ADR_DIR` to include the table. A record
+or index violation stops the comparison. In table mode the gate prints
+`Records table was not compared` on stderr and emits no table diagnostics.
+
+Exactly one line must read `## Records`. The section ends at the next level-1
+or level-2 heading or at EOF. Start with the exact header and delimiter shown
+below, allowing only empty lines before the header. Every subsequent line is
+a row until the first empty line or the section ends. After that empty line,
+only empty lines may follow within the section. Use LF endings. A CR from a
+CRLF row remains part of the row and makes it invalid.
+
+```markdown
+| ID | Title | Status | Issue |
+|---|---|---|---|
+| [ADR-999](999-example.md) | Alpha \| beta | `accepted` | [#1](https://example.invalid/issues/1) |
+```
+
+Put the outer pipes at the line edges and exactly one space on each side of
+each non-empty cell. Link the ID to the record filename and put the status
+in backticks. The gate checks only the shape of the Issue link (a positive
+`#N` with no leading zero and an HTTPS target). It ignores row order.
+
+Spell the exact indexed title on one line, without trimming or normalizing it.
+Use `\e` for an empty title. For each character, write a literal backslash as
+`\\` and a pipe as `\|`. Keep interior ASCII spaces. Encode all other
+whitespace (including a space in the first or last position), C0 and C1
+controls, DEL and lone surrogates as `\u` followed by four lowercase hex
+digits. Copy all remaining characters unchanged. A line feed becomes
+`\u000a`, while the literal text `\u000a` becomes `\\u000a`.
+
+The key is `docs/adr/` plus the ID link target. Fix table violations in
+`README.md` to match the generated index. Never hand-edit `index.json`.
+
+- `C-table` flags a missing README, malformed section or row, or duplicate path.
+- `C-table-missing` means an index entry has no canonical row.
+- `C-table-extra` means a row has no index entry. A mistyped target can cause
+  both an extra row and a missing row.
+- `C-table-stale` reports each difference in ID link text, escaped title or status.
+
+`--write-index` generates the index from the records without opening
+`README.md`. In `scripts/test-adr`, h61a checks that a disagreeing row stays
+stale and the README bytes stay unchanged. h61b checks that the writer
+succeeds within the timeout with a FIFO at that path. It cannot rule out
+an ignored nonblocking open.
+
 ## Batch plan
 
 - **Batch 1 (E78.1 / #3722):** ADR-001 – ADR-025.
@@ -286,7 +335,9 @@ one, never in batches:
   --write-index`), adds the row under "Records" below and, when the new ADR
   states a supersession, edits the superseded record's `superseded_by` — or,
   when it states an amendment and no supersession, the amended record's
-  `amended_by` — (front matter only) in the same change.
+  `amended_by` — (front matter only) in the same change. `scripts/check-adr`
+  compares the row with `index.json`. See
+  [Records table check](#records-table-check).
 - A record whose status the inference rule leaves `unknown` adds a bullet to
   "Status unknown" below, quoting its source verbatim.
 - Until its record lands, an ADR is read from the tracker (`gh issue list

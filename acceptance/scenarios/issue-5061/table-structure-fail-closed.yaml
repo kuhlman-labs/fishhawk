@@ -1,0 +1,14 @@
+id: scenario:issue-5061/table-structure-fail-closed
+statement: On temporary copies of docs/adr, renaming the '## Records' heading, reordering the header row's columns, or deleting README.md each make scripts/check-adr --records-table <copy> exit 1 with a [C-table] stdout line naming '## Records', the header, or README.md respectively. The unmutated copy, whose other sections carry their own tables (Field semantics), exits 0, so tables outside the Records section are not read as rows.
+verify_hint: 'CLI: run scripts/check-adr --records-table on each mutated copy and on the unmutated copy; observe exit 1 with the named [C-table] stdout line for each mutation and exit 0 with the ''agrees'' line for the unmutated copy.'
+steps: 'Posture B: made separate temp copies of docs/adr from the sanctioned checkout. Renamed the ''## Records'' line to ''## Record list''. Changed the Records header on line 581 to ''| Title | ID | Status | Issue |'' (and, separately, ''| ID | Status | Title | Issue |''). Deleted README.md. Ran scripts/check-adr --records-table on each mutated copy and on an unmutated copy. Also mutated only the identical example header at line 247.'
+assertions:
+    expected: exit 1 with the named [C-table] line for each mutation; exit 0 with the agrees line for the unmutated copy
+    observed_at_record: 'Renamed heading: rc=1 with "[C-table] missing ''## Records'' heading". Reordered header: rc=1 with ''[C-table] line 581: expected header | ID | Title | Status | Issue |'' for both orders. Deleted README: rc=1 with "[C-table] README.md is missing and must carry the ''## Records'' table". Unmutated copy: rc=0 with ''agrees (167 row(s))''. The line-247 example mutation also exited rc=0, so tables outside the Records section are not read.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

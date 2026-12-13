@@ -5560,7 +5560,12 @@ the gate contract.
 Two scripts, same shape as the IA gate:
 
 - **`scripts/check-adr [ADR_DIR]`** — the gate (python3, stdlib only, no
-  PyYAML, 3.8-compatible). `ADR_DIR` defaults to `<repo>/docs/adr`.
+  PyYAML, 3.8-compatible). With no arguments it checks the records, index
+  and README Records table in `<repo>/docs/adr`. An explicit `ADR_DIR`
+  selects just the record and index checks. The success line reports the
+  matching row count or says the table was not compared.
+- **`scripts/check-adr --records-table [ADR_DIR]`** — include the table even
+  with an explicit directory.
 - **`scripts/check-adr --write-index [ADR_DIR]`** — regenerates `index.json`.
 - **`scripts/test-adr`** — the bash harness that pins it, driving the real
   script against temp-dir fixtures with a HAND-WRITTEN `index.json` (never one
@@ -5571,7 +5576,8 @@ Two scripts, same shape as the IA gate:
 
 Records are every non-recursive `*.md` in `ADR_DIR` except `README.md`. Every
 violation prints as `check-adr: <file>: [<class>] <message>` before one
-non-zero exit — never first-hit-and-stop. Each class is a separate branch:
+non-zero exit. The gate collects record and index violations before deciding
+whether to check the table.
 
 - **C-frontmatter** — line 1 is `---` and a closing `---` line exists.
 - **C-grammar** — every front-matter line is `key: value`; the key is known;
@@ -5659,17 +5665,52 @@ non-zero exit — never first-hit-and-stop. Each class is a separate branch:
   Comparison is semantic, list order significant; a required field the record
   fails to declare is left to C-required / C-grammar, and an optional field
   reads absent = `[]` on BOTH sides.
+- **C-table / C-table-missing / C-table-extra / C-table-stale** (#5061) —
+  compare only after all record and index checks pass. Otherwise table mode
+  prints `Records table was not compared` on stderr with no table diagnostics.
+  - C-table covers an absent `README.md`, invalid structure or rows, and
+    duplicate paths. Exactly one line must equal `## Records`. Stop before
+    the next level-1 or level-2 ATX heading (up to three leading spaces) or
+    at EOF. The first non-empty line must be `| ID | Title | Status | Issue |`,
+    immediately followed by `|---|---|---|---|`. Every line thereafter is a
+    row until an empty line or section end. Only empty lines may follow in
+    that section. Split on LF alone, preserving CR even on a single CRLF row.
+  - Each row starts and ends with a pipe and has four non-empty cells padded
+    with exactly one space per side. Use `[ADR-NNN](NNN-slug.md)`, the escaped
+    title, a backticked status token and an Issue link of the form `[#N](https://…)`
+    (positive decimal without leading zeros, shape only). Link targets
+    exclude whitespace and parentheses. Row order and Issue values are
+    never compared.
+  - Render the exact indexed title with the reversible
+    [Records table spelling](../docs/adr/README.md#records-table-check).
+    Empty is `\e`, backslash is `\\` and pipe is `\|`. Keep interior ASCII
+    spaces. Use lowercase `\uXXXX` for a space in the first or last position,
+    all non-space whitespace, controls and lone surrogates. Preserve every
+    other character.
+  - Key canonical rows by `docs/adr/` plus the ID link target. Skip comparison
+    of a duplicate after reporting it. An entry without a row is
+    C-table-missing, a row without an entry is C-table-extra, and each
+    differing ID link text, escaped title or status is C-table-stale.
+    Edit the README row to match `index.json`.
 
 ### Exit codes, fail-opens, `--write-index`
 
-**0** = consistent, or a documented fail-open with a printed reason (`ADR_DIR`
-does not exist; `ADR_DIR` holds no `*.md` besides `README.md` and no
-`index.json`). **1** = violations. **2** = a FAILED enumeration, read or write
-(`ADR_DIR` naming a regular file, an unreadable record or index) — distinct
-from 1, so the gate never reports a clean tree it did not read.
+- **0** means consistent. Both fail-opens still print a reason and exit 0,
+  even in table mode, if `ADR_DIR` is absent or contains neither records
+  nor `index.json`.
+- **1** means violations, including a missing README in table mode.
+- **2** means enumeration, read or write failure. This includes a regular
+  file as `ADR_DIR`, an unreadable record or index, or a table read that
+  encounters invalid UTF-8, a dangling symlink, a non-regular file or another
+  I/O error. The reader opens `README.md` in nonblocking mode, checks the
+  opened descriptor with `fstat` and reads that same descriptor.
+  Usage errors also exit 2 before any write. The gate prints usage on stderr
+  for an unknown leading `--` flag, a repeated flag, `--write-index` combined
+  with `--records-table` or more than one directory.
 
-`--write-index` runs every record check (all but the index checks). On any
-violation it refuses with exit 1 and writes NOTHING; otherwise it writes
+`--write-index` runs every record check, skips index and table checks and
+never opens `README.md`. On any record violation it refuses with exit 1 and
+writes nothing. Otherwise it writes
 `json.dumps(obj, indent=2, ensure_ascii=False)` + newline, records sorted by id,
 through a temp file + rename (a failed write exits 2 and removes the temp).
 The optional `amends` / `amended_by` fields are written only when non-empty,
@@ -5736,6 +5777,37 @@ title (ONLY C-title-length, naming the file and the length); h48 the
 grandfathered ADR-118 with a 249-character title → 0; h49 ADR-119 with exactly
 100 `é` (200 bytes) → 0, pinning the inclusive boundary and code-point
 counting.
+
+The Records fixture (#5061) puts a Field semantics table before Records and
+a Records-shaped ghost table under Status unknown after it. The `test-adr`
+header records the fixture, mutation and observed failure for CF51–CF84.
+
+- h1t checks both section boundaries. h1u reorders rows, changes the Issue
+  link and ends the section with an indented level-1 heading. A stale row
+  passes with an explicit directory (h1n) and fails with no arguments (h64).
+- h50–h50f each check matching and stale spellings for pipes, edge spaces,
+  line breaks, literal escapes and backslashes, empty titles, Unicode
+  whitespace, controls and lone surrogates. h51–h53 isolate stale status,
+  title and ID. h54a–c cover missing, extra and mistargeted rows. h55/h55b
+  reject identical and conflicting duplicates.
+- h56a–o keep both valid rows while inserting a malformed row or content
+  after an empty line. h56k gives just one data row a CRLF ending.
+  h57–h59 cover absent, repeated and empty sections, bad or displaced headers,
+  bad or missing delimiters and a missing README.
+- h60a–d require exit 2 for a directory, invalid UTF-8, a FIFO under the
+  watchdog and a dangling symlink. h60e swaps the path at `fstat` and still
+  expects the stale row from the original descriptor.
+- h61a checks that the writer preserves README bytes when the row disagrees
+  with both the old and regenerated indexes. A plain check then passes and
+  table mode still reports the stale status. h61b checks bounded success
+  without blocking or refusing on a FIFO. It cannot detect an ignored
+  nonblocking open. h63a–e reject combined, unknown and repeated flags and
+  an extra directory. h63a also compares the index bytes before and after.
+- h30c and h44 use `expect_index_only` in place of `expect_has` to exclude
+  every non-index tag. h9t, h10t, h11t, h29t, h30at–h30dt, h43t and h44t
+  rerun the index failures with `--records-table` and a stale beta row.
+  h47t does the same with a clean index and only C-title-length. Every
+  rerun requires the skip message and excludes table diagnostics.
 
 `scripts/test verify` runs BOTH: `test-adr` in `_verify_gate_harnesses`, and
 `check-adr` itself via `_verify_adr_records` (immediately after

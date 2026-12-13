@@ -1,0 +1,14 @@
+id: scenario:issue-5061/usage-errors-refused
+statement: scripts/check-adr --write-index --records-table <copy> exits 2 with the usage line on stderr and leaves the copy's index.json byte-identical. scripts/check-adr --records-tabel (a mistyped flag) exits 2 with the usage line instead of reporting a missing ADR_DIR.
+verify_hint: 'CLI: run both commands; observe exit 2 and ''usage: scripts/check-adr'' on stderr, and cmp the copy''s index.json before and after the first.'
+steps: 'Posture B: copied docs/adr from the sanctioned checkout to a temp dir. Ran scripts/check-adr --write-index --records-table <copy>, comparing index.json bytes before and after. Ran scripts/check-adr --records-tabel and scripts/check-adr --records-tabel <copy>.'
+assertions:
+    expected: exit 2 with the usage line, and index.json unchanged
+    observed_at_record: 'All three exited rc=2 with empty stdout and stderr ''usage: scripts/check-adr [--write-index | --records-table] [ADR_DIR]''. index.json was byte-identical afterwards.'
+    repro_handle: scripts/check-adr --write-index --records-table <copy>; scripts/check-adr --records-tabel
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

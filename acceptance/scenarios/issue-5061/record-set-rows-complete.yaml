@@ -1,0 +1,14 @@
+id: scenario:issue-5061/record-set-rows-complete
+statement: On a temporary copy of docs/adr, deleting one record's Records row makes scripts/check-adr --records-table <copy> exit 1 with a [C-table-missing] line naming that record. Adding a canonical row inside the table for a file that has no record makes it exit 1 with a [C-table-extra] line naming that file.
+verify_hint: 'CLI: two temp copies of docs/adr, one with a row deleted and one with an extra canonical row inserted inside the table; run scripts/check-adr --records-table on each and observe exit 1 with the named [C-table-missing] / [C-table-extra] stdout line.'
+steps: 'Posture B: made two copies of docs/adr from the sanctioned checkout in temp dirs. (a) Deleted the ADR-003 row. (b) Inserted ''| [ADR-169](169-no-such-record.md) | A record that does not exist | `accepted` | [#9999](https://github.com/kuhlman-labs/fishhawk/issues/9999) |'' directly after the ADR-168 row, inside the table. Ran scripts/check-adr --records-table on each.'
+assertions:
+    expected: exit 1 with the named [C-table-missing] or [C-table-extra] line
+    observed_at_record: '(a) rc=1 with ''[C-table-missing] missing row for docs/adr/003-object-storage-choice-dev-loop-strategy.md (ADR-003)''. (b) rc=1 with ''[C-table-extra] line 750: no index entry for docs/adr/169-no-such-record.md''.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z
