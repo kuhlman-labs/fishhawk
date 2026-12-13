@@ -22,8 +22,8 @@ import (
 // verify_run at refs/fishhawk/checkpoints/<run>/<stage>-verify, a sibling of the
 // #4079 held-commit and stash pins (same LOCAL-ONLY namespace, shared by every
 // worktree of the repository), and render the clause that names it in the
-// failure reason. The reverify resume (reverifyresume.go) re-verifies that
-// pinned commit instead of re-running the agent.
+// failure reason. Only an eligible agent-pass pin can also supply a
+// reverify checkpoint (reverifyresume.go).
 
 // checkpointVerifySuffix distinguishes the verify-head pin from the held-commit
 // and stash pins: a leaf SUFFIX (like checkpointStashSuffix), so the three refs
@@ -38,9 +38,8 @@ func checkpointVerifyRef(runID, stageID string) string {
 
 // lastVerifyRunHead returns the head_sha and tree_sha of the LAST verify_run
 // event that carries a non-empty head_sha, or two empty strings when none does.
-// The last one wins because the verify-fix loop's final iteration (the full-form
-// re-verify, or the iteration whose failure ended the loop) is the one that
-// judged the tree the stage failed on. Events with an empty head — the
+// This is the last committed attempt, even if a later fix never reached
+// verify. Events with an empty head — the
 // working-tree gate and the pre-commit skip paths — never commit anything, so
 // they are skipped rather than allowed to blank out an earlier real head.
 func lastVerifyRunHead(events []agent.Event) (headSHA, treeSHA string) {
@@ -78,28 +77,13 @@ func firstVerifyRunHead(events []agent.Event) string {
 	return ""
 }
 
-// verifyHeadNotAgentPass returns why the last verify_run head must NOT be
-// pinned, or "" when it may be. Only a head whose change is exactly the
-// git_diff already shipped in the trace may be pinned and armed as a reverify
-// checkpoint: that git_diff is emitted from the agent pass's tree and is
-// re-emitted only on a PASSING stage, and the reverify consume ships no trace,
-// so any edit made after the agent pass would reach the PR without backend
-// policy evaluation or the trace-time implement review. Two ways the head can
-// diverge, both refused:
-//
-//   - scopeFolded: a scope amendment was folded (at agent exit or mid-loop),
-//     so the committed tree carries paths the shipped git_diff omits;
-//   - the last head's tree differs from the FIRST committed verify's tree: a
-//     fix iteration (or the auto-format absorb) changed what is committed.
-//
-// A no-op fix iteration (#4036's flake re-run) leaves the tree byte-identical,
-// so its head is still the agent pass's change and stays pinnable. A tree that
-// cannot be resolved FAILS CLOSED (not pinned). No verify_run head at all
-// returns "" so pinVerifyHead logs its own no_verify_run_head skip.
-func verifyHeadNotAgentPass(ctx context.Context, repoDir string, events []agent.Event, scopeFolded bool) string {
-	if scopeFolded {
-		return "scope_amendment_folded"
-	}
+const verifyHeadTreeChanged = "tree_changed_after_agent_pass"
+
+// verifyHeadNotAgentPass compares the original and final committed attempts.
+// Resolve distinct heads in Git, independent of event tree hints and scope
+// folds. A no-op recommit is still the same change. An unresolved comparison
+// proves neither equality nor a change. Let pinVerifyHead log a missing head.
+func verifyHeadNotAgentPass(ctx context.Context, repoDir string, events []agent.Event) string {
 	first := firstVerifyRunHead(events)
 	last, _ := lastVerifyRunHead(events)
 	if first == "" || last == "" || first == last {
@@ -111,7 +95,7 @@ func verifyHeadNotAgentPass(ctx context.Context, repoDir string, events []agent.
 		return "verify_tree_unresolvable"
 	}
 	if firstTree != lastTree {
-		return "tree_changed_after_agent_pass"
+		return verifyHeadTreeChanged
 	}
 	return ""
 }
@@ -124,6 +108,46 @@ type verifyHeadPin struct {
 	headSHA string
 	baseSHA string
 	treeSHA string
+}
+
+// pinFailedVerifyHead returns the failure clause and, separately, a possible
+// reverify checkpoint. A failed stage ships the original git_diff. Reverify
+// ships no replacement trace, so a fix or auto-format edit could bypass policy
+// and review. Preserve a proven change for inspection even across a scope fold,
+// a later plumbing failure (#5172) or an expired amendment wait (#5412).
+func pinFailedVerifyHead(ctx context.Context, cfg config, repoDir string, events []agent.Event, scopeFolded, waitExpired bool, logSink io.Writer) (string, *verifyHeadPin) {
+	why := verifyHeadNotAgentPass(ctx, repoDir, events)
+	inspectionOnly := why == verifyHeadTreeChanged
+	if scopeFolded {
+		why = "scope_amendment_folded"
+	}
+	if why == "" && verifyHeadJudgedRedThenUnjudged(events) {
+		why = verifyPinSkipRedHeadUnjudged
+	}
+	if why == "" && waitExpired {
+		why = verifyPinSkipAmendmentWaitExpired
+	}
+	if why != "" && !inspectionOnly {
+		_, _ = fmt.Fprintf(logSink,
+			`{"event":"verify_head_pin_skipped","run_id":%q,"stage_id":%q,"reason":%q}`+"\n",
+			cfg.runID, cfg.stageID, why)
+		return "", nil
+	}
+	pin, ok := pinVerifyHead(ctx, cfg, repoDir, events, logSink)
+	if !ok {
+		return "", nil
+	}
+	if inspectionOnly {
+		clause := verifyHeadInspectionSuffix(pin.headSHA, pin.ref)
+		return clause, nil
+	}
+	return verifyHeadFailureSuffix(pin.headSHA, pin.ref), &pin
+}
+
+const verifyInspectionLead = "; inspection-only verify head "
+
+func verifyHeadInspectionSuffix(headSHA, ref string) string {
+	return verifyInspectionLead + headSHA + " pinned at " + ref
 }
 
 // pinVerifyHead pins the head of the last verify_run in events at
@@ -290,7 +314,11 @@ func manifestFailureReasons(scrubbed string) (raw, redacted string, hits []redac
 	max := upload.MaxFailureReportReasonBytes
 	if len(scrubbed) > max && backendInfraFlakeSignature(scrubbed) {
 		head, clause := scrubbed, ""
-		if i := strings.LastIndex(scrubbed, "; verified head "); i >= 0 &&
+		i := strings.LastIndex(scrubbed, "; verified head ")
+		if j := strings.LastIndex(scrubbed, verifyInspectionLead); j > i {
+			i = j
+		}
+		if i >= 0 &&
 			strings.Contains(scrubbed[i:], " pinned at "+checkpointRefNamespace) && !strings.ContainsAny(scrubbed[i:], "\n") {
 			head, clause = scrubbed[:i], scrubbed[i:]
 		}
