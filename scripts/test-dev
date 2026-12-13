@@ -10657,6 +10657,26 @@ else
   fail "HD-u7 cmd_up ordering (await=${hd_up_await} up=${hd_up_hd} banner=${hd_up_banner})"
 fi
 
+# ADR-172: simulate an overlay after startup. Only an exact host opt-in
+# survives. Removing the startup snapshot would invert the first two rows.
+for hd_row in '1|0||1' '0|1||' '|1||' 'true|1||' '1|1|true|'; do
+  hd_parts=("${(@s:|:)hd_row}")
+  hd_got="$(env -u GITHUB_ACTIONS -u GITHUB_RUN_ID -u GITLAB_CI -u CI_PIPELINE_ID \
+    CI="$hd_parts[3]" FISHHAWK_ACCEPTANCE_CODEX_CHATGPT="$hd_parts[1]" \
+    zsh -fc '
+      DEV_LIB_ONLY=1 source "$1"
+      FISHHAWK_ACCEPTANCE_CODEX_CHATGPT="$2"
+      DEV_LIB_ONLY=1 source "$1"
+      _host_dispatch_env hd-token
+      print -r -- "${(j:|:)${(@M)_HD_ENV:#FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=*}}"
+    ' -- "${REPO_ROOT}/scripts/dev" "$hd_parts[2]")" || hd_got=error
+  if [[ "$hd_got" == "${hd_parts[4]:+FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1}" ]]; then
+    pass "HD Codex acceptance launch environment $hd_row"
+  else
+    fail "HD Codex acceptance launch environment $hd_row (got=$hd_got)"
+  fi
+done
+
 # HD-e3a (ADR-104 A3 item 2) library mode, no ps needed (the stub rows below
 # SKIP on a ps-confined host): FISHHAWK_HOST_IMPLEMENT_LIMIT is in
 # _HD_ENV_PASSTHROUGH, so _host_dispatch_env carries it when set and omits it

@@ -2,6 +2,18 @@
 # scripts/dev — start/stop the local Fishhawk dev stack
 set -euo pipefail
 
+# ADR-172: only the operator's launch environment can opt in. Capture before
+# loading checkout configuration. The dispatcher otherwise drops CI markers.
+# Library callers may source this file again. Keep the first snapshot.
+if [[ "${parameters[_HD_CODEX_CHATGPT]:-}" != *readonly* ]]; then
+  if [[ "${FISHHAWK_ACCEPTANCE_CODEX_CHATGPT:-}" == 1 &&
+        -z "${CI:-}${GITHUB_ACTIONS:-}${GITHUB_RUN_ID:-}${GITLAB_CI:-}${CI_PIPELINE_ID:-}" ]]; then
+    typeset -gr _HD_CODEX_CHATGPT=1
+  else
+    typeset -gr _HD_CODEX_CHATGPT=0
+  fi
+fi
+
 REPO_ROOT="${0:A:h:h}"
 PID_FILE="${REPO_ROOT}/.fishhawk/dev.pid"
 NONCE_FILE="${REPO_ROOT}/.fishhawk/dev.nonce"
@@ -3160,6 +3172,9 @@ _host_dispatch_env() {
       _HD_ENV+=("${name}=${(P)name}")
     fi
   done
+  if [[ "$_HD_CODEX_CHATGPT" == 1 ]]; then
+    _HD_ENV+=(FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1)
+  fi
   # #5804: default each unset registration pair (see _HD_PROVISIONER_DEFAULTS).
   for cmd_var teardown_var in "${_HD_PROVISIONER_DEFAULTS[@]}"; do
     [[ -n "${(P)cmd_var:-}" ]] && continue
