@@ -1494,6 +1494,14 @@ func (s *Server) resolveCreateGitLabInstallation(w http.ResponseWriter, r *http.
 	return &ref, true
 }
 
+// writeRunKeyConflict attributes the conflict in writeError's server-only
+// cause field. Never echo the key or expose the other run to the caller.
+func (s *Server) writeRunKeyConflict(w http.ResponseWriter, r *http.Request, occupantID uuid.UUID) {
+	s.writeError(w, r, http.StatusConflict, "idempotency_key_conflict",
+		"Idempotency-Key is already in use. Retry the original operation and target or choose a fresh key.",
+		map[string]any{internalCauseKey: "occupant_run_id=" + occupantID.String()})
+}
+
 // handleCreateRun implements POST /v0/runs. Validates the request
 // body, calls into the run repository, and returns the canonical
 // Run JSON. The state machine starts every new run in
@@ -1835,10 +1843,9 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Idempotency-Key (E8.2 / #40). When set, a previously-created
-	// run with the same (repo, key) is returned 200 instead of
-	// fresh-creating + dispatching a duplicate. Empty header is
-	// equivalent to "not idempotent" — every call mints a new run.
+	// Idempotency-Key (ADR-164 D1). Among keyed runs, only recoveries
+	// have a parent. Replay a prior start in this repo, regardless of
+	// payload. An empty header skips the lookup.
 	//
 	// The lookup sits HERE, between validation and admission, and that
 	// seam is load-bearing (#2366). Everything ABOVE it is REQUEST AND
@@ -1871,6 +1878,10 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		existing, err := s.cfg.RunRepo.GetRunByIdempotencyKey(r.Context(), req.Repo, idempKey)
 		switch {
 		case err == nil:
+			if existing.ParentRunID != nil {
+				s.writeRunKeyConflict(w, r, existing.ID)
+				return
+			}
 			// Replay: return the prior run with 200 (not 201).
 			// 200 is the idempotency convention — clients that
 			// react to "201 Created" by, e.g., posting a Slack

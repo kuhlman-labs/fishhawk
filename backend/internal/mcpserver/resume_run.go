@@ -30,7 +30,7 @@ type ResumeRunInput struct {
 	// BudgetOverride forces the recovery past a blocking periodic cost
 	// budget that is over its limit for the current period.
 	BudgetOverride bool   `json:"budget_override,omitempty" jsonschema:"force the recovery past a blocking periodic cost budget that is over its limit; ignored when no blocking budget is over"`
-	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"idempotency token; a second call with the same (repo, key) returns the existing recovery run with Idempotent=true instead of fresh-creating"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Retry a flat recovery in the same repository for the same immediate parent with this key for Idempotent=true. A start or another parent causes 409 idempotency_key_conflict. Use a fresh key for a new recovery. An in-place decomposition child re-drive neither checks nor stores this key."`
 }
 
 // ResumeRunOutput mirrors StartRunOutput: the canonical child Run row
@@ -74,7 +74,7 @@ Two target shapes, auto-detected from parent_run_id:
     still consolidate. Eligibility: the child's own implement stage
     FAILED category-B and its plan resolves via the parent walk. Point
     parent_run_id at the failed child's own id (next_actions surfaces
-    it); pointing it at the parent run replans from scratch instead.
+    it). The decomposed parent itself is refused as described below.
 
 A top-level DECOMPOSED run is refused, never flattened: when its
 approved plan (resolved through the parent walk, so a recovery of a
@@ -105,9 +105,12 @@ rows) cannot recover — start a fresh run instead. Drive the recovered
 run like any local run: fishhawk_run_stage executes the implement stage
 directly — no plan stage exists, no plan approval is needed.
 
-Idempotency: pass idempotency_key to make re-calls safe after a
-network hiccup; a replay returns the existing recovery run with
-Idempotent=true.
+Retry a flat recovery with the same repository, idempotency_key and
+immediate parent_run_id to get the original child with Idempotent=true,
+even if the reason changed. A key used for a start or a different
+immediate parent returns 409 idempotency_key_conflict. Use a fresh key
+for a new recovery. An in-place decomposition child re-drive neither
+checks nor stores this key.
 `),
 	}, resolver.resumeRun)
 }
