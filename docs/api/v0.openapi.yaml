@@ -21464,11 +21464,11 @@ paths:
         FAILED and whose deterministic triage paged the human had no blessed
         path: the acceptance gate mapped ANY recorded `failed` verdict to
         `acceptance_triage`, `POST /v0/runs/{run_id}/merge` refused it with
-        `409 acceptance_gate_not_passed`, and the acceptance-reopen arm of
-        `POST /v0/stages/{stage_id}/retry` requires NO recorded verdict — so
-        the operator the product told to "arbitrate before merging" could only
-        leave the loop and hand-merge, losing the `merge_verdict_recorded`
-        audit entry.
+        `409 acceptance_gate_not_passed`. The acceptance-reopen arm of
+        `POST /v0/stages/{stage_id}/retry` is a revalidation and recovery
+        route. A recorded failed verdict at the current comparison head
+        with no live unshipped marker requires arbitration to discharge
+        the page for merge.
 
         It appends ONE chained `acceptance_triage_arbitrated` audit entry
         carrying the operator's `reason` and — load bearing — the
@@ -33924,7 +33924,7 @@ paths:
   /v0/stages/{stage_id}/retry:
     post:
       operationId: retryStage
-      summary: Retry a failed stage
+      summary: Retry a failed stage or reopen an eligible acceptance stage
       description: |
         Re-opens a failed stage when the failure category supports it.
         Per MVP_SPEC §6:
@@ -33978,19 +33978,21 @@ paths:
         present only when true). An unreadable, malformed or consumed
         trigger falls back to the supersede.
 
-        **Acceptance-reopen arm (E31.16 / #1567).** A failed acceptance
-        VERDICT leaves the acceptance STAGE `succeeded` (E31.7), so a
-        `succeeded` acceptance stage that recorded NO
-        `acceptance_outcome_recorded` verdict (the agent shipped a
-        non-schema field and the verdict failed closed) has no other
-        re-run verb. Posting to this endpoint for such a stage re-opens it
-        `succeeded → pending` via the E31.8 class-2 mechanic and writes an
-        `acceptance_reopened` audit entry. This arm is **operator-token
-        only** — an agent (`mcp:run:*`) token is refused 403
-        (`agent_token_forbidden`) — and 422s (`retry_not_applicable`) when
-        a verdict IS recorded (verdict-ful routing belongs to the
-        deterministic triage) or when the re-open is otherwise
-        inapplicable (terminal run). An audit read error fails closed 500.
+        **Acceptance-reopen arm (E31.16 / #1567, #1682, #5161).** An
+        operator can reopen a `succeeded` acceptance stage on an active
+        run when it has no recorded outcome, when a live
+        `acceptance_verdict_unshipped` marker is newer than the stage's
+        latest dispatch, reopen and outcome, or when the recorded verdict
+        head and the head established by audit evidence are both known
+        and differ. The stage's own scenario reports after the verdict
+        can move the branch tip without proving a mismatch. Recorded
+        advances from those reports count if they survive any resets.
+        Missing-outcome and unshipped recovery refuse a stage skipped
+        because the plan is out of scope. A successful request reopens
+        the stage to `pending` and writes an `acceptance_reopened` entry
+        with the reason. Agent tokens (`mcp:run:*`) receive 403
+        (`agent_token_forbidden`). Audit read errors return 500
+        (`internal_error`).
       tags: [stages]
       parameters:
         - { name: stage_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -34074,9 +34076,9 @@ paths:
             Retry not applicable for the stage's current state /
             failure category. Body's `error` is `retry_not_applicable`
             and `message` explains the specific reason. Also returned by
-            the acceptance-reopen arm (#1567) when a verdict IS already
-            recorded for the stage, or the re-open is otherwise
-            inapplicable (terminal run).
+            the acceptance-reopen arm when a recorded verdict has no
+            proven head mismatch or live unshipped marker, recovery is
+            blocked by an out-of-scope skip, or the run is terminal.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

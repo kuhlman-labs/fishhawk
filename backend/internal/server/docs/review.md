@@ -2095,10 +2095,14 @@ appended before the pass's slice rows, so the last slice merge stays newest). Or
 not timestamp — the fan-in writes these within one pass, and the dispatch-anchored
 caller compares against a sequence anchor.
 
-Since #4874 the fallback is no longer subordinate: acceptance resolves its head
-through ONE resolver, `acceptanceHeadAsOf` (`acceptance_head.go`), and the
-expected head, the verdict's validated head and Option C's current head all
-read it. Its properties:
+`acceptanceHeadAsOf` resolves the physical head for the prompt and the
+dispatch-bounded head for the verdict. Option C uses `acceptanceRetryHead`
+with the same seed selectors and walk. It walks each interval between valid
+seeds and retains the comparison across own post-verdict scenario reports
+unless an advance moves the walked head away from the report's SHA.
+[#5161](https://github.com/kuhlman-labs/fishhawk/issues/5161).
+
+Physical resolver properties:
 
 - **Seed by CHAIN SEQUENCE across both sets.** It ALWAYS reads the five
   `lineageLedgerCategories` rows and the run's own `integration_commit_recorded`
@@ -2163,8 +2167,8 @@ does not advance the acceptance head, by design; a server-verified vouch does
 The #4673 corpus-commit contract (a verdict binds the pre-corpus head, and after a
 fix-up the fix-up head, never the prior episode's scenario commit), its
 determination, why merge readiness runs no ancestor-or-equal check, and the
-residuals it added ([#5160](https://github.com/kuhlman-labs/fishhawk/issues/5160),
-[#5161](https://github.com/kuhlman-labs/fishhawk/issues/5161)) are in
+remaining Check Run residual ([#5160](https://github.com/kuhlman-labs/fishhawk/issues/5160))
+are in
 [acceptance.md § "Verdict head binding"](acceptance.md#verdict-head-binding-1682-4874-4673).
 
 **Anchor provenance and the retained sequence bound (E64.53 / #3174).** The

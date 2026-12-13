@@ -93,7 +93,7 @@ func Commands() []Command {
 			Flags: withCommon()},
 		{Key: "run open", Synopsis: "Open a run's detail page in the browser.", Args: "<run-id>",
 			Flags: withCommon("print-url")},
-		{Key: "run retry", Synopsis: "Retry a failed stage (takes a stage id, not a run id).", Args: "<stage-id>",
+		{Key: "run retry", Synopsis: "Retry a failed stage or reopen an eligible acceptance stage.", Args: "<stage-id>",
 			Flags: withCommon("output", "o")},
 		{Key: "run watch", Synopsis: "Block until a stage settles.", Args: "<run-id>",
 			Flags: withCommon("stage", "until", "poll", "max-duration")},
