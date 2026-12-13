@@ -763,6 +763,9 @@ class TopicNumber:
     # Keep the JSON token distinct from a string without converting its digits.
     def __init__(self, token):
         self.text = bounded(token)
+        self.continuations = ("e", "E") if "." in token else (".", "e", "E")
+        if "e" in token or "E" in token:
+            self.continuations = ()
 
 
 class TopicShapeError(ValueError):
@@ -806,6 +809,10 @@ def parse_topics(raw):
         if isinstance(value, str):
             got = quoted(value)
         elif isinstance(value, TopicNumber):
+            # raw_decode stops before an unfinished fraction or exponent.
+            # A marker that cannot extend this number is later trailing data.
+            if text.startswith(value.continuations, end):
+                raise ValueError("incomplete JSON number")
             got = value.text
         elif isinstance(value, list):
             got = "array"

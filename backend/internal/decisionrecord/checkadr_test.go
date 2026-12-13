@@ -180,11 +180,25 @@ func TestCheckADRTopicsParity_Rungs(t *testing.T) {
 	// negation) only if a later ] closes the class. Contrast [] and [!] below.
 	check("literal closing bracket", replace(`"src/**"`, `"a[]]","[!]]","[^]]"`), "", "", "")
 
+	// An unfinished fraction or exponent fails inside Token. A second dot
+	// or exponent below comes after the token's type error at the field.
+	for _, number := range []string{"1.", "1e", "1E+", "1.5e"} {
+		check("unfinished name "+number, replace(`"a"`, number), "C-topics-shape", "", "")
+		check("unfinished standing "+number, replace("[]", number), "C-topics-shape", "", "")
+	}
+
 	// The CLI must identify the rejected value as well as its location.
 	for _, tc := range []struct{ test, raw, ptr, goDetail, want string }{
 		{"number", replace(`"a"`, "12"), name, "string", "expected a string, got 12"},
 		{"long integer", replace(`"a"`, strings.Repeat("9", 5000)), name, "string", "expected a string, got " + strings.Repeat("9", 80) + "..."},
 		{"float", replace(`"a"`, "1e9999"), name, "string", "expected a string, got 1e9999"},
+		{"second dot", replace(`"a"`, "1.2.3"), name, "string", "expected a string, got 1.2"},
+		{"second exponent", replace(`"a"`, "1e2e"), name, "string", "expected a string, got 1e2"},
+		{"dot after exponent", replace(`"a"`, "1e3."), name, "string", "expected a string, got 1e3"},
+		{"float standing", replace("[]", "1e9999"), "/standing", "expected", "expected an array, got 1e9999"},
+		{"second dot standing", replace("[]", "1.2.3"), "/standing", "expected", "expected an array, got 1.2"},
+		{"second exponent standing", replace("[]", "1e2e"), "/standing", "expected", "expected an array, got 1e2"},
+		{"dot after exponent standing", replace("[]", "1e3."), "/standing", "expected", "expected an array, got 1e3"},
 		{"null standing", replace("[]", "null"), "/standing", "expected", "expected an array, got null"},
 		{"string for array", replace("[]", `"a\n\"b"`), "/standing", "expected", `expected an array, got "a\n\"b"`},
 	} {
