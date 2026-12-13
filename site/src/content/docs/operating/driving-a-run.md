@@ -101,10 +101,20 @@ but neither is the recovery block the MCP tools render.
 A plan stage runs for minutes; an implement stage runs for tens of minutes. The
 loop is asynchronous, so you have two honest options rather than a live prompt:
 
-- **Block on it.** The MCP `fishhawk_await_stage` / `fishhawk_await_review` tools
-  hold until the stage or review reaches a terminal state and then release with
-  the next step pre-filled. This is the least busy-work path if you are driving
-  from an editor.
+- **Block on it.** Use `fishhawk_await_stage` for a stage,
+  `fishhawk_await_children` for a fan-out, `fishhawk_await_audit` for an event
+  or `fishhawk_await_review` for a review verdict. All four can interrupt the
+  wait with `amendment_pending`. Read the requested changes and reason. Use
+  `fishhawk_decide_scope_amendment` promptly on the filing run named by
+  `pending_amendment_run_id`, even when a child filed it. You choose whether
+  to approve. Then re-arm the original wait at the same audit sequence or
+  review stage.
+
+  Audit and review prefer a confirmed result, then check the awaited run,
+  its campaign and other visible workspace runs in that order. Your access,
+  partial results and slow reads can limit what appears. Attention considers
+  up to 100 runs oldest first and returns up to 500 items. A newer request
+  can stay outside that window. Check the filing run directly if needed.
 - **Poll it.** `fishhawk run watch` polls a run's state from the terminal;
   `fishhawk run status` is a single read. Poll on your own cadence rather than
   spinning.

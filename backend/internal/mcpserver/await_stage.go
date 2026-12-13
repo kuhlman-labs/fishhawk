@@ -289,8 +289,9 @@ The probe is best-effort (an older backend, a token without read:audit or a
 read error keeps the wait), the awaited stage is re-read first and settledness
 still wins, and a pending request on a SETTLED stage never releases (it is
 listed on fishhawk_get_campaign_status). Re-arming without deciding releases
-again at once. fishhawk_await_review, fishhawk_await_audit and
-fishhawk_run_stage do NOT carry this release.
+again at once. fishhawk_await_children also checks the campaign.
+fishhawk_await_review and fishhawk_await_audit additionally check visible
+workspace runs. fishhawk_run_stage and fishhawk_drive_run lack this release.
 
 Statuses:
   - "settled"      — the stage settled; state carries the raw state and

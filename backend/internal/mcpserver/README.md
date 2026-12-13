@@ -1376,7 +1376,7 @@ A consumer must branch on `recovery`. Pointing an operator at a verb guaranteed 
     - **`Terminal` stays honest.** On `amendment_pending` it is `false` and `state` carries the raw `running` state: the stage genuinely has not settled, and the flag is not borrowed to mean "the wait released".
     - **Cost:** one extra short GET per poll tick, alongside the tick's existing `?wait=15` stage read and ADR-036 `GetRun` — roughly one more request per 15s per armed wait.
     - **Re-arming without deciding spins.** A wait re-armed against an UNDECIDED amendment returns `amendment_pending` again immediately. Deliberate — the request is still waiting — and the message plus `next_step` name the exact decide call. The same holds for a campaign-wide release (next bullet): while any live amendment in the campaign stays undecided, every re-armed `fishhawk_await_stage` / `fishhawk_await_children` on a campaign run releases again at once.
-    - **Campaign-wide release ([E86.85 / #4486](https://github.com/kuhlman-labs/fishhawk/issues/4486)).** A driver blocked on ONE run of a campaign could not see an amendment filed by a DIFFERENT run of it (the #4082/#4077 miss): the filing agent's window lapsed undecided while the wait held. After the own-stage arm finds nothing, both on the fast path and on every tick, `awaitStageCampaignAmendmentRelease` reads `GET /v0/runs/{run_id}/campaign-pending-amendments` (`apiClient.GetRunCampaignPendingAmendments`, `campaign_amendments.go`; the server contract is `backend/internal/server/README.md`) and releases `amendment_pending` on the OLDEST entry with `decision_live` true whose `stage_id` is not the awaited stage (`campaignLiveAmendment`). That release sets `pending_amendment_campaign_id` and `pending_amendment_issue_ref` (the discriminator — only this arm sets them); `pending_amendment_run_id` is set on EVERY `amendment_pending` release (the awaited run on the own arm, the FILING run here), and `next_step` decides on the filing run. The message says the awaited stage has NOT released for its own reasons. Settledness still wins: the arm re-reads the awaited stage and prefers `settled`. A still-pending request on a SETTLED stage (`decision_live` false — e.g. a failed stage #4127 keeps recoverable) never releases a wait; it is listed on `fishhawk_get_campaign_status`. Best-effort: an older backend (404), a token without `read:audit` or a run-bound token (403), a 5xx, or `campaign_id: null` keeps the wait. Cost: one more short GET per tick. NOT carried by `fishhawk_await_review`, `fishhawk_await_audit`, `fishhawk_run_stage` or `fishhawk_drive_run`.
+    - **Campaign-wide release ([E86.85 / #4486](https://github.com/kuhlman-labs/fishhawk/issues/4486)).** A driver blocked on ONE run of a campaign could not see an amendment filed by a DIFFERENT run of it (the #4082/#4077 miss): the filing agent's window lapsed undecided while the wait held. After the own-stage arm finds nothing, both on the fast path and on every tick, `awaitStageCampaignAmendmentRelease` reads `GET /v0/runs/{run_id}/campaign-pending-amendments` (`apiClient.GetRunCampaignPendingAmendments`, `campaign_amendments.go`; the server contract is `backend/internal/server/README.md`) and releases `amendment_pending` on the OLDEST entry with `decision_live` true whose `stage_id` is not the awaited stage (`campaignLiveAmendment`). That release sets `pending_amendment_campaign_id` and `pending_amendment_issue_ref` (the discriminator — only this arm sets them); `pending_amendment_run_id` is set on EVERY `amendment_pending` release (the awaited run on the own arm, the FILING run here), and `next_step` decides on the filing run. The message says the awaited stage has NOT released for its own reasons. Settledness still wins: the arm re-reads the awaited stage and prefers `settled`. A still-pending request on a SETTLED stage (`decision_live` false — e.g. a failed stage #4127 keeps recoverable) never releases a wait; it is listed on `fishhawk_get_campaign_status`. Best-effort: an older backend (404), a token without `read:audit` or a run-bound token (403), a 5xx, or `campaign_id: null` keeps the wait. Cost: one more short GET per tick. Audit and review use the bounded search below. `fishhawk_run_stage` and `fishhawk_drive_run` lack this release.
     - **Why the state machine was left alone.** Parking the stage at `awaiting_scope_decision` (the issue's proposal 1) was rejected: there is no `awaiting_scope_decision → succeeded` edge, and [#2548](https://github.com/kuhlman-labs/fishhawk/issues/2548) gave that state a decomposition-parent meaning (`orchestrator.go` reads implement + `awaiting_scope_decision` as "the agent has exited, an operator must decide"). The wait releases; the state does not change.
   - **Acceptance verdict hold (E72.56 / [#4072](https://github.com/kuhlman-labs/fishhawk/issues/4072)).** The runner settles an acceptance stage `succeeded` with its trace upload and ships the verdict AFTER that (transcript, then `POST /acceptance`), so a release on the settle alone handed the caller a verdict-less `succeeded` stage seconds before `acceptance_outcome_recorded` landed — indistinguishable from the #1567 settled-outcome-unknown hole, whose recovery is `fishhawk_retry_stage`. A settled `succeeded` ACCEPTANCE stage therefore HOLDS (`awaitAcceptanceVerdict`, `acceptance_verdict_wait.go`); the runner ship order is unchanged.
     - **Attempt anchoring.** Each probe is ONE `ListRecentRunAudit` read at `auditLimitMax` (50), sorted by `sequence` descending (never trusting endpoint order) and filtered to entries scoped to the awaited stage. The first acceptance signal decides: `acceptance_outcome_recorded` → that verdict; a live `acceptance_verdict_unshipped` or `acceptance_skipped_out_of_scope` → a named disposition; an `acceptance_dispatched` / `acceptance_reopened` anchor → the LATEST attempt has not shipped, so an older outcome below it (a PRIOR attempt's) is never reported. An exhausted slice or a failed read is UNDETERMINED.
@@ -4029,7 +4029,7 @@ state worth re-polling) and rides in via the shared `ReviewStatus` to every poll
 injectable interval (no new backend long-poll, no wall-clock sleeps in tests) until a terminal entry lands, the run
 itself reaches a terminal state (the ADR-036 #874 non-stranding backstop — an inline `succeeded`/`failed`/`cancelled`
 comparison against the fishhawk-mcp-local `Run.State`, so a verdict that will never land never holds the session open),
-or the timeout fires. A `pending`-on-timeout result carries the `poll_interval_seconds` hint plus an actionable message
+a scope request interrupts the wait, or the timeout fires. A `pending`-on-timeout result carries the `poll_interval_seconds` hint plus an actionable message
 framing the re-call (or a switch to `get_run_status` polling) as the documented next step and naming
 `FISHHAWKD_PLAN_REVIEW_TIMEOUT`. A 360s synchronous call may still hit a client/transport per-call timeout — acceptable
 precisely because poll-the-handle is the blessed primary path and a cut-short await is a no-op the caller can re-issue.
@@ -4056,10 +4056,61 @@ unimplemented in the pinned go-sdk ([go-sdk#626](https://github.com/modelcontext
 the sync/poll fallback only. The re-open-boundary floor lives in `reviewStatusFor` — the #894 fix-up boundary, the #1201 plan-revise boundary and the #3690 retry boundary, unioned as their max. Implementation: `review.go`
 (`reviewStatusFor`, the shared `decodeReviewVerdicts`/`decodeSkippedReviews`, the `awaitReview` handler).
 
+### Scope decisions during audit and review waits (#6062)
+
+`fishhawk_await_stage`, `fishhawk_await_children`, `fishhawk_await_audit` and
+`fishhawk_await_review` can return `amendment_pending`. Only audit and review
+add workspace discovery. A conclusive primary result takes precedence.
+Otherwise the order is the awaited run, oldest live campaign sibling, then
+attention order. Read the full `pending_amendment` including optional
+headroom. Use `next_step` to call `fishhawk_decide_scope_amendment` promptly
+with the filing run (`pending_amendment_run_id`) and amendment ID, choosing
+the decision yourself. Only a campaign hit sets `pending_amendment_campaign_id`
+and `pending_amendment_issue_ref`. Re-arm at the original `since_sequence`
+(echoed as `latest_sequence`) or review stage. A new call starts immediately
+and can repeat the same request. Review eligibility is unchanged.
+
+- **Confirmation.** Match the filing run and stage against the pending row.
+  Only own rows allow `awaiting_scope_decision` and live concurrency waiters.
+  Other parked or failed stages are excluded even if pending. Peers require
+  `decision_live` or an independently confirmed in-flight stage. A campaign
+  classification, even settled, excludes the ID from that workspace scan.
+  All reads use the caller's bearer. Run-bound callers get only own rows.
+  Any campaign 4xx bars workspace discovery until a decoded 200 for this run
+  with a campaign ID or explicit null and empty list. Malformed responses
+  skip that pass. Transient failures alone allow independent workspace reads.
+- **Coverage.** Campaign enumeration stops at 64 runs. Attention checks
+  `read:audit` and account visibility, then considers at most 100 pending or
+  running candidates oldest first before repository filtering. Newer runs
+  beyond this window can stay excluded across calls. The page holds up to
+  500 items across kinds. Use keys even on degraded or truncated pages.
+  Recheck the filing lists, never attention prose. Failed or slow reads can
+  let a lower priority win. A decision or settlement can race the response.
+- **Load.** One asynchronous search per wait, with the ordinary 3s primary
+  poll and heartbeat independent. After a miss the next eligible tick is at
+  least 15s later. Workspace attempts cool down for 60s from completion.
+  A typical empty round costs two priority GETs plus one attention GET when
+  due. A full page costs at most 243 advisory GETs (one page, 100 pairs of
+  lists, up to 14 priority checks of three reads each). Each campaign read
+  can enumerate 64 runs. Up to eight readers handle 13 batches. Concurrent
+  waits and fresh calls multiply the load.
+- **Time.** Each read gets one third of the remaining time at most, capped
+  at 5s or 10s for attention. A final primary check takes at most 3s or half
+  the remainder. With cooperative cancellation the allowance sum is
+  15 + 10 + 13 × (10 + 15) + 3 = 353s. Primary work, scheduling and cleanup
+  can use up the 360s default. In the virtual clock tests, 3.5s reads give
+  a 7s own hit or 10.5s for a campaign hit behind two own reads. The 4s
+  attention fixture with eight 8.5s batches and a 7s tail reaches the
+  request at 121s including priority checks. These timings are test targets.
+  A failed or expired final recheck preserves the amendment while the outer
+  wait is live. Outer expiry returns ordinary `timeout` or review `pending`.
+
 ## Await-audit internals (#962)
 
 `fishhawk_await_audit`'s `run_terminal` status is distinct from `timeout` because some categories land at/after the
-terminal transition, so the backstop resolves the wait only after ONE final anchored read that must win. Beneath it,
+terminal transition, so a final anchored match wins. A failed final read or
+inconclusive in-flight review query keeps polling until a result, amendment
+or the original deadline. Beneath it,
 `GET /v0/runs/{id}/audit` gained an additive `since_sequence` query param — a strictly-greater filter applied before
 pagination, in-memory like the #215 `stage_id` filter (`handleListRunAudit` in `backend/internal/server/reads.go`).
 Implementation: `await_audit.go` (`awaitAudit`, `nextAuditEntry`, `awaitAuditRunTerminalBackstop`), reusing

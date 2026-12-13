@@ -2,7 +2,9 @@ package mcpe2e_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	runpkg "github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // e2eCampaignAmendment decodes one campaign pending-amendment entry the way an
@@ -46,8 +49,13 @@ type e2eAmendmentRelease struct {
 	PendingAmendmentCampaignID string `json:"pending_amendment_campaign_id"`
 	PendingAmendmentIssueRef   string `json:"pending_amendment_issue_ref"`
 	PendingAmendment           *struct {
-		ID    string `json:"id"`
-		RunID string `json:"run_id"`
+		ID          string                     `json:"id"`
+		RunID       string                     `json:"run_id"`
+		StageID     string                     `json:"stage_id"`
+		Status      string                     `json:"status"`
+		Paths       []scopeamendment.PathEntry `json:"paths"`
+		Reason      string                     `json:"reason"`
+		RequestedAt time.Time                  `json:"requested_at"`
 	} `json:"pending_amendment"`
 	NextStep *struct {
 		Action string            `json:"action"`
@@ -217,12 +225,65 @@ func assertCampaignRelease(t *testing.T, got e2eAmendmentRelease, filing uuid.UU
 	if got.PendingAmendmentIssueRef != issueRef {
 		t.Errorf("pending_amendment_issue_ref = %q, want %s", got.PendingAmendmentIssueRef, issueRef)
 	}
-	if got.PendingAmendment == nil || got.PendingAmendment.ID != am.ID.String() || got.PendingAmendment.RunID != filing.String() {
-		t.Errorf("pending_amendment = %+v, want %s on %s", got.PendingAmendment, am.ID, filing)
+	assertFilingRelease(t, got, filing, am)
+}
+
+func assertFilingRelease(t *testing.T, got e2eAmendmentRelease, filing uuid.UUID, am *scopeamendment.Amendment) {
+	t.Helper()
+	a := got.PendingAmendment
+	if got.Status != "amendment_pending" || got.PendingAmendmentRunID != filing.String() || a == nil || a.ID != am.ID.String() || a.RunID != filing.String() || a.StageID != am.StageID.String() || a.Status != "pending" || a.Reason != am.Reason || !a.RequestedAt.Equal(am.RequestedAt) || !reflect.DeepEqual(a.Paths, am.Paths) {
+		t.Errorf("incomplete release %+v row %+v, want %+v", got, a, am)
 	}
-	if got.NextStep == nil || got.NextStep.Action != "fishhawk_decide_scope_amendment" ||
-		got.NextStep.Params["run_id"] != filing.String() || got.NextStep.Params["amendment_id"] != am.ID.String() {
-		t.Errorf("next_step = %+v, want decide %s on the filing run %s", got.NextStep, am.ID, filing)
+	if got.NextStep == nil || got.NextStep.Action != "fishhawk_decide_scope_amendment" || !reflect.DeepEqual(got.NextStep.Params, map[string]string{"run_id": filing.String(), "amendment_id": am.ID.String()}) {
+		t.Errorf("wrong filing decision %+v", got.NextStep)
+	}
+}
+
+func TestE2E_AwaitAuditAndReviewAmendmentRelease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(120*time.Second))
+	defer cancel()
+	h := newCampaignAmendmentHarness(t, ctx)
+	running := []runpkg.StageState{runpkg.StageStateDispatched, runpkg.StageStateRunning}
+	anchor, _ := h.run(t, nil, nil, nil, running...)
+	parent, _ := h.run(t, nil, nil, nil, runpkg.StageStateAwaitingChildren)
+	zero := 0
+	child, stage := h.run(t, &parent.ID, &parent.ID, &zero, running...)
+	outside, _ := h.run(t, nil, nil, nil, running...)
+	h.item(t, "issue:1", 0, anchor.ID, campaign.ItemStateRunning)
+	h.item(t, "issue:2", 1, parent.ID, campaign.ItemStateRunning)
+	am := h.amend(t, child.ID, stage.ID, "pkg/child.go")
+	session := connectMCPClient(t, ctx, h.fx.mcpBinary, h.fx.operatorTok, h.url)
+	for _, id := range []uuid.UUID{anchor.ID, outside.ID, child.ID} {
+		appendParentAudit(t, ctx, h.auditRepo, id, "implement_review_started", map[string]any{"configured_agents": 1, "authority": "advisory"})
+		for _, verb := range []string{"audit", "review"} {
+			args := map[string]any{"run_id": id.String(), "timeout_seconds": 15}
+			if verb == "audit" {
+				args["category"] = "slices_integrated"
+				args["since_sequence"] = 7
+			} else {
+				args["stage"] = "implement"
+			}
+			var wire map[string]json.RawMessage
+			callTool(t, ctx, session, "fishhawk_await_"+verb, args, &wire)
+			raw, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got e2eAmendmentRelease
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatal(err)
+			}
+			if id == anchor.ID {
+				assertCampaignRelease(t, got, child.ID, am, h.campaign.ID, "issue:2")
+			} else {
+				assertFilingRelease(t, got, child.ID, am)
+				for _, field := range []string{"pending_amendment_campaign_id", "pending_amendment_issue_ref"} {
+					if _, ok := wire[field]; ok {
+						t.Errorf("%s leaked %s on %s", verb, field, id)
+					}
+				}
+			}
+		}
 	}
 }
 
