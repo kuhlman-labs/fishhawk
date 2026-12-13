@@ -4,12 +4,12 @@ verify_hint: 'CLI: run scripts/check-adr on the merge base and on the head and c
 steps: 'Posture B, same-path comparison per approval condition 3: extracted 879f1d83 (merge base) and HEAD b032116d via git archive. For each in sequence, copied that tree''s scripts/check-adr and docs/adr to the same path /tmp/fhacc/same and ran same/scripts/check-adr with no arguments; neither tree has docs/adr/topics.json. Compared stdout and stderr with cmp. Then copied the checkout''s docs/adr to /tmp/fhacc/wi, wrote a malformed topics.json (''{"schema_version": NaN, oops''), deleted index.json and ran scripts/check-adr --write-index /tmp/fhacc/wi.'
 steps_carried_from: head b032116da6dd1c01f0a3a004a0e730d9f4cbb79a recorded_at 2026-12-13T06:12:06Z
 assertions:
-    expected: the behavior in the criterion/scenario statement
-    observed_at_record: the merge base and HEAD at the same path both exit 0 with byte-identical stdout/stderr (167 records, 167 rows); --write-index with a malformed topics.json wrote index.json and exited 0
-    repro_handle: same/scripts/check-adr ; scripts/check-adr --write-index <copy-with-bad-topics>
+    expected: byte-identical output and exit 0; --write-index writes index.json despite the malformed map
+    observed_at_record: 'Both trees exited 0. stdout and stderr were byte-identical: ''167 record(s) consistent ... Records table ... agrees (167 row(s))'', with empty stderr. --write-index exited 0, wrote index.json (167 records), and the file was identical to the committed index.'
+    repro_handle: cmp /tmp/fhv5033/mb.o /tmp/fhv5033/hd.o; scripts/check-adr --write-index /tmp/fhv5033/wi
 origin:
     issue: 5033
     pr: 6361
     run_id: 819b9c33-19c2-42e3-a0c5-5fbf4a2bcdfa
-    head_sha: b22e330843193b90e251912b4e731d4a977cc5c7
-    recorded_at: 2026-12-13T07:02:49Z
+    head_sha: cc93da4a5d8318a532f00379e02fd5d9fe06e74d
+    recorded_at: 2026-12-13T07:42:33Z

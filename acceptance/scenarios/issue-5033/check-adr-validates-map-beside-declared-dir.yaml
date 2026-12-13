@@ -4,12 +4,12 @@ verify_hint: 'CLI: build the nested temp dir, run scripts/check-adr on it, obser
 steps: 'Posture B: copied the checkout''s docs/adr to /tmp/fhacc/g/governance/decisions. Wrote a valid topics.json beside index.json with two topics, paths ''docs/[a-z]*.md'' and ''backend/{api,server}/**'', covering all 42 ADR-121+ empty-applies_to records, and standing [ADR-120, ADR-097]. Ran scripts/check-adr /tmp/fhacc/g/governance/decisions. Moved topics.json up to /tmp/fhacc/g/governance/ and re-ran. Then put a malformed ''{bad'' topics.json at governance/ and at g/ and re-ran.'
 steps_carried_from: head b032116da6dd1c01f0a3a004a0e730d9f4cbb79a recorded_at 2026-12-13T06:12:06Z
 assertions:
-    expected: the behavior in the criterion/scenario statement
-    observed_at_record: exit 0 with a "topic map valid (2 topic(s), 2 standing record(s))" line; the line is absent once the map is moved up, and malformed maps elsewhere are ignored
-    repro_handle: scripts/check-adr /tmp/fhacc/g/governance/decisions
+    expected: exit 0 with the valid-map line; a map placed elsewhere is not read
+    observed_at_record: 'With the map beside index.json: exit 0 and the line ''check-adr: .../governance/decisions/topics.json: topic map valid (2 topic(s), 2 standing record(s))''. With the map moved, and with the malformed maps elsewhere: exit 0 and only the records line.'
+    repro_handle: scripts/check-adr /tmp/fhv5033/g/governance/decisions
 origin:
     issue: 5033
     pr: 6361
     run_id: 819b9c33-19c2-42e3-a0c5-5fbf4a2bcdfa
-    head_sha: b22e330843193b90e251912b4e731d4a977cc5c7
-    recorded_at: 2026-12-13T07:02:49Z
+    head_sha: cc93da4a5d8318a532f00379e02fd5d9fe06e74d
+    recorded_at: 2026-12-13T07:42:33Z
