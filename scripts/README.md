@@ -5562,8 +5562,9 @@ Two scripts, same shape as the IA gate:
 - **`scripts/check-adr [ADR_DIR]`** — the gate (python3, stdlib only, no
   PyYAML, 3.8-compatible). With no arguments it checks the records, index
   and README Records table in `<repo>/docs/adr`. An explicit `ADR_DIR`
-  selects just the record and index checks. The success line reports the
-  matching row count or says the table was not compared.
+  skips the table by default. Both forms check `topics.json` beside
+  `index.json` when present. The success summary reports the matching
+  row count or says the table was not compared.
 - **`scripts/check-adr --records-table [ADR_DIR]`** — include the table even
   with an explicit directory.
 - **`scripts/check-adr --write-index [ADR_DIR]`** — regenerates `index.json`.
@@ -5574,10 +5575,11 @@ Two scripts, same shape as the IA gate:
 
 ### Checks
 
-Records are every non-recursive `*.md` in `ADR_DIR` except `README.md`. Every
-violation prints as `check-adr: <file>: [<class>] <message>` before one
-non-zero exit. The gate collects record and index violations before deciding
-whether to check the table.
+Records are every non-recursive `*.md` in `ADR_DIR` except `README.md`. The
+gate prints each violation as `check-adr: <file>: [<class>] <message>` before
+one non-zero exit. Topic shape is the sole exception to collecting every
+violation. The gate collects record and index violations before deciding
+whether to check the table and topic map.
 
 - **C-frontmatter** — line 1 is `---` and a closing `---` line exists.
 - **C-grammar** — every front-matter line is `key: value`; the key is known;
@@ -5693,6 +5695,42 @@ whether to check the table.
     differing ID link text, escaped title or status is C-table-stale.
     Edit the README row to match `index.json`.
 
+After the table step, the gate checks an optional
+[`ADR_DIR/topics.json`](../docs/spec/adr-topics-v1.md) if the records and
+index passed. A stale table still allows all map checks. Without a map,
+output is byte-for-byte unchanged. If a map exists but records or the index
+failed, the stderr summary appends
+`; the topic map was not checked (it is checked once the record and index checks pass)`.
+
+- **C-topics-shape** — report exactly the first shape error in document
+  order and skip all semantic checks. Require one strict UTF-8 JSON document,
+  exact decoded keys, the declared types and version, valid names and ids,
+  non-empty path lists, unique names and unique ids within each list.
+  Reject unknown keys and decoded duplicates as encountered, before checking
+  required keys at object end. For example, `Standing` in place of `standing`
+  yields one unknown-key error. A later syntax error or trailing data cannot
+  mask an earlier field error. The JSON decoder keeps numbers as non-string
+  values without converting their digits. It rejects non-finite constants
+  and excessive nesting. These errors produce one diagnostic without a
+  traceback.
+- **C-topics-glob** — each path must be a non-empty glob accepted by
+  `spec.Predicate.Validate`.
+- **C-topics-ref** — every topic and standing id must exist in the index.
+- **C-topics-coverage** — every record from ADR-121 onward
+  (`TOPICS_RULE_FROM`, ADR-120 D2) needs a topic or non-empty `applies_to`.
+  Standing alone does not count. This is a repository check only.
+
+For a well-shaped map the gate reports **all** glob, reference and coverage
+violations. Each diagnostic fits on one line, for example
+`check-adr: docs/adr/topics.json: [C-topics-shape] at "": unknown key "Standing"`.
+The location is a JSON-quoted RFC 6901 pointer. Key errors name the containing
+object, value errors the field or array element, and syntax, encoding and
+coverage errors the root (`""`). The gate limits the length of quoted input
+and escapes it as JSON. Type errors identify the rejected scalar or container
+kind. Numeric tokens retain up to 80 characters of their original spelling.
+A valid map adds one stdout line before the summary,
+`check-adr: <path>: topic map valid (N topic(s), M standing record(s))`.
+
 ### Exit codes, fail-opens, `--write-index`
 
 - **0** means consistent. Both fail-opens still print a reason and exit 0,
@@ -5702,15 +5740,19 @@ whether to check the table.
 - **2** means enumeration, read or write failure. This includes a regular
   file as `ADR_DIR`, an unreadable record or index, or a table read that
   encounters invalid UTF-8, a dangling symlink, a non-regular file or another
-  I/O error. The reader opens `README.md` in nonblocking mode, checks the
-  opened descriptor with `fstat` and reads that same descriptor.
+  I/O error. Unreadable, dangling or non-regular topic maps also exit 2.
+  Invalid UTF-8 in a map is a shape violation (exit 1). Both readers open
+  in nonblocking mode, check the opened descriptor with `fstat` and read
+  that same descriptor. Both accept symlinks to regular files, including
+  targets outside `ADR_DIR`. An index read failure prints only the stderr
+  refusal. A map read failure preserves any earlier table diagnostics.
   Usage errors also exit 2 before any write. The gate prints usage on stderr
   for an unknown leading `--` flag, a repeated flag, `--write-index` combined
   with `--records-table` or more than one directory.
 
-`--write-index` runs every record check, skips index and table checks and
-never opens `README.md`. On any record violation it refuses with exit 1 and
-writes nothing. Otherwise it writes
+`--write-index` runs every record check, skips index comparison and
+never opens `README.md` or `topics.json`. On any record violation it refuses
+with exit 1 and writes nothing. Otherwise it writes
 `json.dumps(obj, indent=2, ensure_ascii=False)` + newline, records sorted by id,
 through a temp file + rename (a failed write exits 2 and removes the temp).
 The optional `amends` / `amended_by` fields are written only when non-empty,
@@ -5739,6 +5781,7 @@ h21 `--write-index` refusal leaves `index.json` byte-identical; h22
 unknown key, duplicate key, scalar-vs-list both ways, invalid date, self
 reference; h28 two Decision sections, placeholder first → 0; h29 missing
 `index.json`; h30a–d malformed index; h31a/b index read / write failure → 2;
+h31c unreadable index with a stray record leaves stdout empty;
 h32 a `#` line in a fenced block is not a heading; h33 the stem `cli` only
 inside `clients` (trailing boundary), h33b a root-anchored `` `/cli/**` `` →
 0, h33c `cli` only as the tail of `backend/internal/cli/` (leading boundary);
@@ -5808,6 +5851,21 @@ header records the fixture, mutation and observed failure for CF51–CF84.
   rerun the index failures with `--records-table` and a stale beta row.
   h47t does the same with a clean index and only C-title-length. Every
   rerun requires the skip message and excludes table diagnostics.
+
+The topic cases t1–t14 cover valid and absent maps (t1–t2), exact keys,
+duplicates, shape order, types, encoding and bounded diagnostics (t3–t5),
+globs, references and coverage at the cutoff (t6–t9), independent table
+and topic failures in that order (t10), skipped checks after record or index
+failure (t11), writer isolation (t12), nonblocking reads and descriptor
+identity (t13), and a nested directory (t14).
+
+[`checkadr_test.go`](../backend/internal/decisionrecord/checkadr_test.go)
+runs the shipped extensionless script as `python3 -I scripts/check-adr ADR_DIR`.
+It compares the Go and script diagnostics rung by rung, checks all 30,941
+patterns of length zero through four over a 13-character alphabet against
+`spec.Predicate.Validate`, and tests coverage on copies of real records.
+It also checks nested discovery and runs the no-argument gate on the
+shipped tree. Missing Python fails the tests.
 
 `scripts/test verify` runs BOTH: `test-adr` in `_verify_gate_harnesses`, and
 `check-adr` itself via `_verify_adr_records` (immediately after

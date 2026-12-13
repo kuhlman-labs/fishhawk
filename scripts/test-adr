@@ -205,6 +205,25 @@
 #        (hand-written index differs in layout from writer output).
 #   CF83 drop Issue shape → h56i RED, C-table-extra (plain #3 on ghost).
 #   CF84 skip unlinked ID → h56j RED, exit 0 (plain ADR-003 on ghost).
+#
+# ADR-120 D2. Ran the topic cases on scratch copies of check-adr and
+# restored each with cmp. Each body or call-site mutation made its case RED.
+#   CF-T1  ignore decoded duplicates → t4 exited 0 on escaped standing.
+#   CF-T2  ignore unknown keys → t3 exited 0, t3a/b reported missing standing.
+#   CF-T3  use match with $ → t5c accepted a name ending in newline.
+#   CF-T4  allow \d → t5d reported ref instead of shape for Arabic digits.
+#   CF-T5  allow surrogates and U+FFFD → t5e traceback and exit 0 respectively.
+#   CF-T6  accept null arrays as empty → t5 exited 0.
+#   CF-T7  accept empty classes → t6a reported six of eight glob errors.
+#   CF-T8  omit RecursionError handling → t5h2 traceback with no shape tag.
+#   CF-T9  skip id lookup → t7 and t8 both exited 0.
+#   CF-T10 omit coverage → t9 exited 0 despite standing-only ADR-121.
+#   CF-T11 prepend topic errors → t10 saw both tags in reverse order.
+#          Recheck cleanliness after the table → t10 lost the map tag.
+#   CF-T12 ignore record/index failure → t11 added a shape tag.
+#   CF-T13 read the map in the writer → t12 caught the open, exit 1.
+#   CF-T14 plain open → t13 watchdog 124. Omit fstat → FIFO exit 1.
+#          Reopen after fstat → t13c exited 0 on the clean replacement.
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
@@ -775,6 +794,11 @@ elif [ -e "$d/index.json.tmp" ]; then
 else
   pass "h31b: a failed index write exits 2 with a reason and no temp left behind"
 fi
+touch "$d/stray.md"
+out="$("$CHECK" "$d" 2>&1 >"$d/stdout")"
+status=$?
+expect_error 'h31c: index read failure with a stray record' 'index.json FAILED:'
+[[ ! -s "$d/stdout" ]] || fail "h31c: unexpected stdout: $(cat "$d/stdout")"
 
 # --- h32: a `#` line inside a fenced code block does not end a Decision section --
 d="$(fixture h32)"
@@ -1173,6 +1197,223 @@ d="$(fixture h64/docs/adr)"; plant_stale_row "$d"
 mkdir -p "$tmproot/h64/scripts"; cp "$CHECK" "$tmproot/h64/scripts/check-adr"
 CHECK="$tmproot/h64/scripts/check-adr" run_check
 expect_only "h64: default table comparison" C-table-stale 002-beta.md "'status'" '"rejected"'
+
+# --- t1–t14: optional ADR-120 D2 topic map ------------------------------------
+empty_map='{"schema_version":"adr-topics-v1","topics":[],"standing":[]}'
+topic_map() {
+  printf '{"schema_version":"adr-topics-v1","topics":[{"name":%s,"paths":%s,"records":%s}],"standing":%s}\n' \
+    "$1" "$2" "$3" "$4" > "$d/topics.json"
+}
+
+d="$(fixture t1)"
+topic_map '"api-1"' '["api/**","[!a]","{x,y}","\\[","\ud83d\ude00"]' '["ADR-001"]' '["ADR-002"]'
+run_check "$d"
+expect_ok 't1: valid map' "$d/topics.json: topic map valid (1 topic(s), 1 standing record(s))"
+[[ "$out" == *'topic map valid'*'2 record(s) consistent'* ]] || fail "t1: summary order: $out"
+
+d="$(fixture t2)"; add_numbered "$d" 121 Delta
+run_check "$d"
+expect_ok 't2: no map, no coverage requirement' '3 record(s) consistent'
+[[ "$out" != *topic* ]] || fail "t2: unexpected topic output: $out"
+
+# Also pin multiplicity: expect_only checks the set of tags, not the count.
+shape_error() {
+  run_check "$d"
+  expect_only "$1" C-topics-shape "$d/topics.json" "at \"$2\": $3"
+  [[ "$out" == *'check-adr: 1 violation(s) in '* && "$out" != *Traceback* && "$out" != *'topic map valid'* ]] ||
+    fail "$1: expected one shape failure: $out"
+}
+d="$(fixture t3)"
+printf '%s\n' '{"schema_version":"adr-topics-v1","topics":[],"standing":[],"extra":0}' > "$d/topics.json"
+shape_error t3 '' 'unknown key "extra"'
+printf '%s\n' '{"schema_version":"adr-topics-v1","topics":[],"Standing":[]}' > "$d/topics.json"
+shape_error t3a '' 'unknown key "Standing"'
+printf '%s\n' '{"schema_version":"adr-topics-v1","topics":[],"\u017ftanding":[]}' > "$d/topics.json"
+shape_error t3b '' 'unknown key "\u017ftanding"'
+printf '{"topics":[{"a/\\n%s":0}],"later":0}\n' "$(repeat_str x 500)" > "$d/topics.json"
+shape_error t3c /topics/0 'unknown key "a/\n'
+[[ "$out" == *'..."'* && "$out" != *"$(repeat_str x 100)"* ]] || fail "t3c: unbounded detail: $out"
+printf '%s\n' '{"topics":[{"\ud800":0}]}' > "$d/topics.json"
+shape_error t3d /topics/0 'invalid Unicode'
+printf '%s\n' '{"schema_version":"adr-topics-v1","topics":[]}' > "$d/topics.json"
+shape_error t3e '' 'missing key "standing"'
+printf '%s\n' '{"schema_version":"wrong","topics":[],"standing":[]}' > "$d/topics.json"
+shape_error t3f /schema_version 'expected adr-topics-v1'
+
+printf '%s\n' '{"schema_version":"adr-topics-v1","topics":[],"standing":[],"stand\u0069ng":[]}' > "$d/topics.json"
+shape_error t4 '' 'duplicate key "standing"'
+printf '%s\n' '{"topics":[{"name":"x","na\u006de":"y"}]}' > "$d/topics.json"
+shape_error t4a /topics/0 'duplicate key "name"'
+printf '%s\n' '{"schema_version":"adr-topics-v1","topics":[{"name":"x","paths":["a"],"records":[]},{"name":"x","paths":["b"],"records":[]}],"standing":[]}' > "$d/topics.json"
+shape_error t4b /topics/1/name 'duplicate topic name'
+topic_map '"x"' '["a"]' '["ADR-001","ADR-001"]' '[]'
+shape_error t4c /topics/0/records/1 'duplicate record id'
+topic_map '"x"' '["a"]' '[]' '["ADR-002","ADR-002"]'
+shape_error t4d /standing/1 'duplicate record id'
+
+topic_map '"x"' '["a"]' '[]' null
+shape_error t5 /standing 'expected an array, got null'
+printf '%s\n' '{"topics":[[]]}' > "$d/topics.json"
+shape_error t5a /topics/0 'expected an object, got array'
+topic_map '"x"' '[]' '[]' '[]'
+shape_error t5b /topics/0/paths 'expected at least one path'
+topic_map '"a\n"' '["a"]' '[]' '[]'
+shape_error t5c /topics/0/name 'invalid topic name'
+topic_map '"x"' '["a"]' '["ADR-\u0661\u0662\u0661"]' '[]'
+shape_error t5d /topics/0/records/0 'invalid record id'
+for bad in '\ud800' '\ufffd'; do
+  topic_map '"x"' "[\"$bad\"]" '[]' '[]'
+  shape_error "t5e $bad" /topics/0/paths/0 'invalid Unicode'
+done
+for token in 12 1.25 true null; do
+  topic_map "$token" '["a"]' '[]' '[]'
+  shape_error "t5f $token" /topics/0/name "expected a string, got $token"
+done
+topic_map "$(python3 -c 'print("9"*5000)')" '["a"]' '[]' '[]'
+shape_error 't5f long integer' /topics/0/name "expected a string, got $(repeat_str 9 80)..."
+# The default float conversion also gives a non-string. Trap that conversion
+# itself so the type check cannot mask a missing parse_float callback.
+topic_map '1.25' '["a"]' '[]' '[]'
+out="$(python3 -I - "$CHECK" "$d" 2>&1 <<'PY'
+import json, runpy, sys
+main = runpy.run_path(sys.argv[1])["main"]
+def converted(token):
+    raise AssertionError("converted JSON float")
+json.decoder.float = converted
+sys.exit(main([sys.argv[2]]))
+PY
+)"
+status=$?
+expect_only 't5f2: no float conversion' C-topics-shape topics.json 'at "/topics/0/name": expected a string'
+for token in NaN Infinity -Infinity; do
+  topic_map "$token" '["a"]' '[]' '[]'
+  shape_error "t5g $token" '' 'expected one valid UTF-8 JSON document'
+done
+python3 -c 'print("["*100000)' > "$d/topics.json"
+shape_error t5h '' 'expected one valid UTF-8 JSON document'
+# A native decoder can be iterative. Also exercise the recursive stdlib
+# decoder so removing the RecursionError handler is observable on either.
+out="$(python3 -I - "$CHECK" "$d" 2>&1 <<'PY'
+import sys
+sys.modules["_json"] = None
+import runpy
+sys.exit(runpy.run_path(sys.argv[1])["main"]([sys.argv[2]]))
+PY
+)"
+status=$?
+expect_only 't5h2: recursive JSON decoder' C-topics-shape topics.json 'at "": expected one valid UTF-8 JSON document'
+printf '{"topics":[{"paths":["\xff"]}]}' > "$d/topics.json"
+shape_error t5i '' 'expected one valid UTF-8 JSON document'
+printf '%s{}\n' "$empty_map" > "$d/topics.json"
+shape_error t5j '' 'expected one valid UTF-8 JSON document'
+
+topic_map '"x"' '["{a"]' '[]' '[]'
+run_check "$d"; expect_only 't6: open brace' C-topics-glob topics.json 'at "/topics/0/paths/0"' '"{a"'
+topic_map '"x"' '["","[]","[!]","[","[a\\]","}","a\\","}{"]' '[]' '[]'
+run_check "$d"; expect_only 't6a: every invalid glob' C-topics-glob topics.json 'at "/topics/0/paths/7"'
+[[ "$out" == *'8 violation(s)'* ]] || fail "t6a: incomplete glob diagnostics: $out"
+topic_map '"x"' '["a"]' '["ADR-999"]' '[]'
+run_check "$d"; expect_only 't7: unknown topic id' C-topics-ref topics.json 'at "/topics/0/records/0"' '"ADR-999"'
+topic_map '"x"' '["a"]' '[]' '["ADR-999"]'
+run_check "$d"; expect_only 't8: unknown standing id' C-topics-ref topics.json 'at "/standing/0"' '"ADR-999"'
+
+d="$(fixture t9)"; add_numbered "$d" 121 Delta
+topic_map '"x"' '["a"]' '[]' '["ADR-121"]'
+run_check "$d"; expect_only 't9: standing alone leaves ADR-121 uncovered' C-topics-coverage topics.json 'at "": "ADR-121"'
+topic_map '"x"' '["a"]' '["ADR-121"]' '[]'
+run_check "$d"; expect_ok 't9b: listed at cutoff' 'topic map valid'
+d="$(fixture t9c)"; add_numbered "$d" 120 Delta
+printf '%s\n' "$empty_map" > "$d/topics.json"
+run_check "$d"; expect_ok 't9c: grandfathered' 'topic map valid'
+d="$(fixture t9d)"; add_numbered "$d" 121 Delta
+subst "$d/121-delta.md" 'applies_to: []' 'applies_to: ["Delta"]'
+subst "$d/index.json" '"path": "docs/adr/121-delta.md", "status": "accepted", "supersedes": [], "superseded_by": [], "applies_to": []' \
+  '"path": "docs/adr/121-delta.md", "status": "accepted", "supersedes": [], "superseded_by": [], "applies_to": ["Delta"]'
+printf '%s\n' "$empty_map" > "$d/topics.json"
+run_check "$d"; expect_ok 't9d: covered by applies_to' 'topic map valid'
+
+d="$(fixture t9e)"; add_numbered "$d" 121 Delta; add_numbered "$d" 122 Echo
+topic_map '"x"' '["","["]' '["ADR-888"]' '["ADR-999"]'
+run_check "$d"
+expect_tags 't9e: all semantic errors' '[C-topics-coverage] [C-topics-glob] [C-topics-ref]' \
+  '6 violation(s)' '/paths/0' '/paths/1' '"ADR-888"' '"ADR-999"' '"ADR-121"' '"ADR-122"'
+[[ "$out" != *'topic map valid'* ]] || fail "t9e: false success: $out"
+topic_map '"x"' '["","["]' '["ADR-888"]' '["bad"]'
+shape_error t9f /standing/0 'invalid record id'
+
+d="$(fixture t10)"; plant_stale_row "$d"
+printf '{}\n' > "$d/topics.json"
+run_check --records-table "$d"
+expect_tags 't10: independent table and map errors' '[C-table-stale] [C-topics-shape]' \
+  '002-beta.md' 'topics.json' '2 violation(s)'
+[[ "$out" == *'[C-table-stale]'*'[C-topics-shape]'* ]] || fail "t10: table must report first: $out"
+run_check "$d"; expect_only 't10a: map alone with explicit dir' C-topics-shape topics.json 'missing key "schema_version"'
+printf '%s\n' "$empty_map" > "$d/topics.json"
+run_check --records-table "$d"; expect_only 't10b: table alone' C-table-stale 002-beta.md rejected
+[[ "$out" == *'topic map valid'* ]] || fail "t10b: stale row suppressed map: $out"
+
+d="$(fixture t11)"; plant_stale_row "$d"
+printf '{}\n' > "$d/topics.json"
+subst "$d/002-beta.md" '**Accepted 2026-05-01.** Y replaces ADR-001.' 'Pending.'
+run_check --records-table "$d"; expect_only 't11: bad record skips both' C-accepted 002-beta.md
+skip='the topic map was not checked (it is checked once the record and index checks pass)'
+[[ "$out" == *'Records table was not compared'*"$skip"* ]] || fail "t11: missing skips: $out"
+write_beta "$d"; rm "$d/index.json"
+run_check "$d"; expect_only 't11a: bad index skips map' C-index-missing index.json
+[[ "$out" == *"$skip"* ]] || fail "t11a: missing skip: $out"
+
+# t12: catch even a read that ignores the malformed map. The index is absent.
+out="$(python3 -I - "$CHECK" "$d" 2>&1 <<'PY'
+import os, runpy, sys
+main = runpy.run_path(sys.argv[1])["main"]
+directory = sys.argv[2]
+def observe(event, args):
+    if event == "open" and args[0] == os.path.join(directory, "topics.json"):
+        raise AssertionError("writer opened topics.json")
+sys.addaudithook(observe)
+sys.exit(main(["--write-index", directory]))
+PY
+)"
+status=$?
+expect_ok 't12: writer ignores malformed map' "wrote $d/index.json"
+test -s "$d/index.json" || fail 't12: index not written'
+
+d="$(fixture t13)"; mkfifo "$d/topics.json" || exit 3
+run_check_bounded "$d"; expect_error 't13: FIFO' 'topics.json FAILED: not a regular file'
+d="$(fixture t13a)"; ln -s absent "$d/topics.json" || exit 3
+run_check "$d"; expect_error 't13a: dangling link' 'topics.json FAILED:'
+d="$(fixture t13b)"; mkdir "$d/topics.json"
+run_check "$d"; expect_error 't13b: directory' 'topics.json FAILED: not a regular file'
+plant_stale_row "$d"
+run_check --records-table "$d"; expect_error 't13b2: map read failure after stale row' 'topics.json FAILED:'
+[[ "$out" == *'[C-table-stale]'* ]] || fail "t13b2: missing table diagnostic: $out"
+
+# t13c: swap at fstat as in h60e. Reopening by name would read a valid map.
+d="$(fixture t13c)"; printf '{}\n' > "$d/topics.json"; printf '%s\n' "$empty_map" > "$d/clean"
+out="$(python3 -I - "$CHECK" "$d" 2>&1 <<'PY'
+import os, runpy, sys
+main = runpy.run_path(sys.argv[1])["main"]
+directory = sys.argv[2]
+path = os.path.join(directory, "topics.json")
+original = os.stat(path)
+fstat = os.fstat
+def swap(fd):
+    info = fstat(fd)
+    if os.path.samestat(info, original) and os.path.exists(os.path.join(directory, "clean")):
+        os.replace(os.path.join(directory, "clean"), path)
+    return info
+os.fstat = swap
+sys.exit(main([directory]))
+PY
+)"
+status=$?
+test ! -e "$d/clean" || fail 't13c: topic descriptor never checked'
+expect_only 't13c: read validated descriptor' C-topics-shape topics.json 'missing key "schema_version"'
+
+d="$(fixture t14/governance/decisions)"
+printf '{}\n' > "$d/../topics.json"
+printf '%s\n' "$empty_map" > "$d/topics.json"
+run_check "$d"; expect_ok 't14: nested directory' "$d/topics.json: topic map valid (0 topic(s), 0 standing record(s))"
 
 echo
 echo "scripts/test-adr: $PASS passed, $FAIL failed"

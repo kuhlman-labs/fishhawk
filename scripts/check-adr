@@ -16,7 +16,9 @@
 #
 # CHECKS — each a separate branch, every violation printed as
 #   check-adr: <file>: [<class>] <message>
-# before a single non-zero exit (never first-hit-and-stop):
+# before a single non-zero exit. The sole exception is topic shape: report
+# only the first shape error in document order, even before a later syntax
+# error or trailing data, and skip map semantics.
 #   C-frontmatter    line 1 is '---' and a closing '---' line exists
 #   C-grammar        every front-matter line is `key: value`; known key; no
 #                    duplicate; scalar vs list type; date is YYYY-MM-DD
@@ -80,9 +82,17 @@
 #   C-table-extra   row path has no entry
 #   C-table-stale   link text, escaped title or status disagrees with index
 #
+# After the table step, check an optional ADR_DIR/topics.json if the records
+# and index passed, even on a table violation. Report all glob, reference
+# and coverage violations for a well-shaped map (docs/spec/adr-topics-v1.md).
+#   C-topics-shape    strict JSON, encoding, exact keys, types and list rules
+#   C-topics-glob     non-empty paths accepted by spec.Predicate.Validate
+#   C-topics-ref      topic and standing ids exist in the index
+#   C-topics-coverage ADR-121 onward declares applies_to or belongs to a topic
+#
 # Compare the table only after clean records and index, by default for the
 # repo and only with --records-table for an explicit ADR_DIR.
-# --write-index checks records only, never reads README.md and skips C-index.
+# --write-index checks records only, never reads README.md or topics.json.
 # On any record violation it refuses with exit 1 and writes NOTHING.
 # Otherwise it writes index.json (records sorted by id) via a temp file
 # + rename. The optional amends /
@@ -94,7 +104,8 @@
 # fail-open with a printed reason (ADR_DIR does not exist; ADR_DIR holds no *.md
 # besides README.md and no index.json). 1 = violations. 2 = a FAILED enumeration,
 # read or write (including an unreadable or non-regular README.md in table
-# mode), or bad usage (unknown, repeated or combined flags, extra arguments).
+# mode or topics.json), or bad usage (unknown, repeated or combined flags,
+# extra arguments).
 #
 # Stdlib only (no PyYAML), python 3.8-compatible.
 import datetime
@@ -126,6 +137,8 @@ INDEX_SCHEMA = "adr-index-v1"
 # index rendering cuts a title to (TestTitleCapMatchesCheckADR pins both).
 TITLE_MAX_CHARS = 100
 TITLE_RULE_FROM = 119
+# ADR-120 D2 coverage applies only when the repository has a topic map.
+TOPICS_RULE_FROM = 121
 
 FILENAME_RE = re.compile(r"^\d{3}-[a-z0-9]+(-[a-z0-9]+)*\.md$")
 ID_RE = re.compile(r"^ADR-\d{3}$")
@@ -722,6 +735,236 @@ def check_table(readme_path, entries):
     return out
 
 
+def read_topics(path):
+    # As for read_table, validate and consume the same nonblocking handle.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                return fh.read()
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ReadFailure("reading %s FAILED: %s" % (path, exc))
+
+
+def bounded(value):
+    return value[:80] + ("..." if len(value) > 80 else "")
+
+
+def quoted(value):
+    # Bound untrusted text before escaping, keeping the JSON literal intact.
+    return json.dumps(bounded(value), ensure_ascii=True)
+
+
+class TopicNumber:
+    # Keep the JSON token distinct from a string without converting its digits.
+    def __init__(self, token):
+        self.text = bounded(token)
+        self.continuations = ("e", "E") if "." in token else (".", "e", "E")
+        if "e" in token or "E" in token:
+            self.continuations = ()
+
+
+class TopicShapeError(ValueError):
+    def __init__(self, pointer, detail):
+        super().__init__("at %s: %s" % (quoted(pointer), detail))
+
+
+def parse_topics(raw):
+    def reject_constant(token):
+        raise ValueError("invalid JSON constant")
+
+    # Walk delimiters in input order. Decoding the entire map
+    # up front would let later syntax errors mask an earlier shape error.
+    text = raw.decode("utf-8")
+    decoder = json.JSONDecoder(parse_int=TopicNumber, parse_float=TopicNumber,
+                               parse_constant=reject_constant)
+    space = re.compile(r"[ \t\r\n]*")
+    pos = space.match(text).end()
+    names = set()
+
+    def take(token):
+        nonlocal pos
+        if not text.startswith(token, pos):
+            return False
+        pos = space.match(text, pos + 1).end()
+        return True
+
+    def scalar(pointer, expected="a string"):
+        nonlocal pos
+        # Reject an unexpected field container at its opening token, before
+        # syntax inside it can move the diagnostic to the document root.
+        if pointer and text.startswith(("[", "{"), pos):
+            got = "array" if text[pos] == "[" else "object"
+            raise TopicShapeError(pointer, "expected %s, got %s" % (expected, got))
+        value, end = decoder.raw_decode(text, pos)
+        pos = space.match(text, end).end()
+        if isinstance(value, str) and expected == "a string":
+            if re.search(r"[\ufffd\ud800-\udfff]", value):
+                raise TopicShapeError(pointer, "invalid Unicode in " + quoted(value))
+            return value
+        if isinstance(value, str):
+            got = quoted(value)
+        elif isinstance(value, TopicNumber):
+            # raw_decode stops before an unfinished fraction or exponent.
+            # A marker that cannot extend this number is later trailing data.
+            if text.startswith(value.continuations, end):
+                raise ValueError("incomplete JSON number")
+            got = value.text
+        elif isinstance(value, list):
+            got = "array"
+        else:
+            got = json.dumps(value)  # true, false or null
+        raise TopicShapeError(pointer, "expected %s, got %s" % (expected, got))
+
+    def items(pointer, opening, closing, expected):
+        if not take(opening):
+            scalar(pointer, expected)
+        if take(closing):
+            return
+        i = 0
+        while True:
+            yield i
+            if take(closing):
+                return
+            if not take(","):
+                raise ValueError("expected comma")
+            i += 1
+
+    def parse_array(key, field):
+        value = []
+        ids = set()
+        for i in items(field, "[", "]", "an array"):
+            at = "%s/%d" % (field, i)
+            if key == "topics":
+                value.append(parse_object(at, ("name", "paths", "records")))
+                continue
+            item = scalar(at)
+            value.append(item)
+            if key == "paths":
+                continue
+            if not re.fullmatch(r"ADR-[0-9]{3,}", item):
+                raise TopicShapeError(at, "invalid record id " + quoted(item))
+            if item in ids:
+                raise TopicShapeError(at, "duplicate record id " + quoted(item))
+            ids.add(item)
+        if key == "paths" and not value:
+            raise TopicShapeError(field, "expected at least one path")
+        return value
+
+    def parse_object(pointer, required):
+        obj = {}
+        for _ in items(pointer, "{", "}", "an object"):
+            if not text.startswith('"', pos):
+                raise ValueError("expected object key")
+            key = scalar(pointer)
+            if key not in required:
+                raise TopicShapeError(pointer, "unknown key " + quoted(key))
+            if key in obj:
+                raise TopicShapeError(pointer, "duplicate key " + quoted(key))
+            if not take(":"):
+                raise ValueError("expected colon")
+            # Only exact schema keys and decimal offsets enter pointers.
+            field = pointer + "/" + key
+            if key == "schema_version":
+                value = scalar(field)
+                if value != "adr-topics-v1":
+                    raise TopicShapeError(field, "expected adr-topics-v1, got " + quoted(value))
+            elif key == "name":
+                value = scalar(field)
+                if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", value):
+                    raise TopicShapeError(field, "invalid topic name " + quoted(value))
+                if value in names:
+                    raise TopicShapeError(field, "duplicate topic name " + quoted(value))
+                names.add(value)
+            else:
+                value = parse_array(key, field)
+            obj[key] = value
+        for key in required:
+            if key not in obj:
+                raise TopicShapeError(pointer, "missing key " + quoted(key))
+        return obj
+
+    doc = parse_object("", ("schema_version", "topics", "standing"))
+    if pos != len(text):
+        raise ValueError("trailing data")
+    return doc
+
+
+def glob_valid(pattern):
+    """spec.Predicate's non-empty check and workspace doublestar v4.10.7 doValidatePattern('/')."""
+    data = pattern.encode("utf-8")
+    i = depth = 0
+    while i < len(data):
+        ch = data[i]
+        i += 1
+        if ch == ord("\\"):
+            if i == len(data):
+                return False
+            i += 1
+        elif ch == ord("["):
+            if i < len(data) and data[i] in b"^!":
+                i += 1
+            # A leading ] is literal. A second ] must still close the class.
+            if i < len(data) and data[i] == ord("]"):
+                i += 1
+            while i < len(data) and data[i] != ord("]"):
+                i += 2 if data[i] == ord("\\") else 1
+            if i >= len(data):
+                return False
+            i += 1
+        elif ch == ord("{"):
+            depth += 1
+        elif ch == ord("}"):
+            if depth == 0:
+                return False
+            depth -= 1
+    return bool(data) and depth == 0
+
+
+def check_topics(path, entries):
+    try:
+        doc = parse_topics(read_topics(path))
+    except TopicShapeError as exc:
+        return [(path, "C-topics-shape", str(exc))], None
+    except (ValueError, RecursionError):
+        return [(path, "C-topics-shape", 'at "": expected one valid UTF-8 JSON document')], None
+
+    out = []
+    indexed = {entry["id"] for entry in entries.values()}
+    listed = set()
+
+    def error(cls, pointer, detail):
+        out.append((path, cls, "at %s: %s" % (quoted(pointer), detail)))
+
+    def check_refs(ids, pointer):
+        for i, rid in enumerate(ids):
+            if rid not in indexed:
+                error("C-topics-ref", "%s/%d" % (pointer, i), "unknown record " + quoted(rid))
+
+    for i, topic in enumerate(doc["topics"]):
+        pointer = "/topics/%d" % i
+        for j, pattern in enumerate(topic["paths"]):
+            if not glob_valid(pattern):
+                error("C-topics-glob", "%s/paths/%d" % (pointer, j),
+                      "invalid path glob " + quoted(pattern))
+        check_refs(topic["records"], pointer + "/records")
+        listed.update(topic["records"])
+    check_refs(doc["standing"], "/standing")
+    for entry in entries.values():
+        rid = entry["id"]
+        if int(rid[4:]) >= TOPICS_RULE_FROM and not entry["applies_to"] and rid not in listed:
+            error("C-topics-coverage", "", quoted(rid) + " needs a topic or applies_to")
+
+    if out:
+        return out, None
+    return [], ("check-adr: %s: topic map valid (%d topic(s), %d standing record(s))"
+                % (path, len(doc["topics"]), len(doc["standing"])))
+
+
 def report(violations):
     for (path, cls, msg) in violations:
         print("check-adr: %s: [%s] %s" % (path, cls, msg))
@@ -806,24 +1049,39 @@ def main(argv):
         print("check-adr: wrote %s (%d record(s))" % (index_path, len(records)))
         return 0
 
+    table_errors = None
     try:
         index_errors, entries = check_index(index_path, records)
         violations.extend(index_errors)
+        clean = not violations
         readme_path = os.path.join(adr_dir, "README.md")
-        table_errors = None
-        if table_mode and not violations:
+        if table_mode and clean:
             table_errors = check_table(readme_path, entries)
             violations.extend(table_errors)
+        topics_path = os.path.join(adr_dir, "topics.json")
+        has_topics = os.path.lexists(topics_path)
+        topics_summary = None
+        if clean and has_topics:
+            topics_errors, topics_summary = check_topics(topics_path, entries)
+            violations.extend(topics_errors)
     except ReadFailure as exc:
+        # A failed map read need not hide an already diagnosed stale table.
+        if table_errors:
+            report(table_errors)
         print("check-adr: %s — refusing to report a clean tree" % exc,
               file=sys.stderr)
         return 2
 
+    report(violations)
+    if topics_summary:
+        print(topics_summary)
     if violations:
-        report(violations)
         summary = "check-adr: %d violation(s) in %s" % (len(violations), adr_dir)
         if table_mode and table_errors is None:
             summary += ("; the Records table was not compared (it is compared once "
+                        "the record and index checks pass)")
+        if has_topics and not clean:
+            summary += ("; the topic map was not checked (it is checked once "
                         "the record and index checks pass)")
         print(summary, file=sys.stderr)
         return 1

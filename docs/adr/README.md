@@ -228,6 +228,23 @@ scripts/check-adr --write-index
 
 which refuses (exit 1, writes nothing) while any record check fails.
 
+## Topic map (`topics.json`, ADR-120 D2)
+
+The optional [topic map](../spec/adr-topics-v1.md) lives beside the declared
+`index.json`. It groups record ids under named topics with path globs and
+lists standing records separately. This repository has no `topics.json`
+today. Absence means no topics, the product default.
+
+When the file exists, `scripts/check-adr` validates its shape, globs and
+references against the index. [ADR-120 D2](120-decision-record-scaling.md)
+also requires each record from ADR-121 onward to belong to a topic or declare
+non-empty `applies_to`. The standing list alone does not provide coverage.
+
+The Captain approves the vocabulary, assignments and standing list. Adding
+the file changes no reviewer prompt until the
+[#5033](https://github.com/kuhlman-labs/fishhawk/issues/5033) integration
+with [#5032](https://github.com/kuhlman-labs/fishhawk/issues/5032).
+
 ## Records table check
 
 `scripts/check-adr` compares the [Records](#records) table with `index.json`
