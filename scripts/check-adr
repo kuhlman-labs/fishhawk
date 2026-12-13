@@ -834,7 +834,7 @@ def parse_topics(raw):
 
 
 def glob_valid(pattern):
-    """spec.Predicate's non-empty check and doublestar v4.10.4 doValidatePattern('/')."""
+    """spec.Predicate's non-empty check and workspace doublestar v4.10.7 doValidatePattern('/')."""
     data = pattern.encode("utf-8")
     i = depth = 0
     while i < len(data):
@@ -847,8 +847,9 @@ def glob_valid(pattern):
         elif ch == ord("["):
             if i < len(data) and data[i] in b"^!":
                 i += 1
-            if i == len(data) or data[i] == ord("]"):
-                return False
+            # A leading ] is literal. A second ] must still close the class.
+            if i < len(data) and data[i] == ord("]"):
+                i += 1
             while i < len(data) and data[i] != ord("]"):
                 i += 2 if data[i] == ord("\\") else 1
             if i >= len(data):
