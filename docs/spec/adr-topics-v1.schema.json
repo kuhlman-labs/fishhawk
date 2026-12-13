@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fishhawk.dev/spec/adr-topics-v1.schema.json",
+  "title": "Fishhawk ADR topic map (adr-topics-v1)",
+  "description": "Repository classification beside the declared decision-record index (ADR-120 D2). See adr-topics-v1.md for strict decoding, topic name uniqueness, glob validation and index checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "topics", "standing"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "adr-topics-v1"
+    },
+    "topics": {
+      "type": "array",
+      "description": "The complete topic vocabulary. Each name must be unique across topics.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "paths", "records"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A repository-relative path glob that must pass spec.Predicate.Validate (doublestar.ValidatePattern)."
+            }
+          },
+          "records": {
+            "type": "array",
+            "description": "Indexed records in this topic. A record may belong to several topics.",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^ADR-[0-9]{3,}$"
+            }
+          }
+        }
+      }
+    },
+    "standing": {
+      "type": "array",
+      "description": "Indexed records designated for standing excerpts. Membership alone does not select a record.",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^ADR-[0-9]{3,}$"
+      }
+    }
+  }
+}
