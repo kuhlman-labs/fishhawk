@@ -683,3 +683,75 @@ func TestShippedIndex_ADR040ScopeShowsADR101DecisionExcerpt(t *testing.T) {
 		t.Errorf("ADR-101 is still named as NOT INCLUDED")
 	}
 }
+
+func TestShippedIndex_SelectWithNoTopicsEqualsSelect(t *testing.T) {
+	idx, _ := shippedIndex(t)
+	paths := []string{
+		"scripts/check-adr", "docs/adr/README.md", indexPath,
+		"backend/internal/decisionrecord/assemble.go", operatorScope,
+		"runner/cmd/fishhawk-runner/fixupresume.go",
+	}
+	for _, path := range paths {
+		if _, err := os.Stat(filepath.Join(shippedRepoRoot, filepath.FromSlash(path))); err != nil {
+			t.Fatal(err)
+		}
+		checkNoTopics(t, idx, []string{path})
+	}
+	if checkNoTopics(t, idx, paths) == 0 {
+		t.Fatal("combined shipped paths selected no records")
+	}
+}
+
+func TestShippedIndex_TopicSelectsUntaggedRecord(t *testing.T) {
+	idx, _ := shippedIndex(t)
+	tm, err := ParseTopics([]byte(`{
+		"schema_version": "adr-topics-v1",
+		"topics": [
+			{"name":"decision-records","paths":["docs/adr/**"],"records":["ADR-110"]},
+			{"name":"frontend","paths":["frontend/**"],"records":["ADR-094"]}
+		],
+		"standing": ["ADR-113"]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateTopics(tm, idx); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"docs/adr/README.md"}
+	touched, err := TouchTopics(tm, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := SelectWithTopics(idx, touched, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pathIDs []string
+	var topicRank int
+	for _, m := range got {
+		switch m.Record.ID {
+		case "ADR-110":
+			if m.Record.Status != StatusAccepted || len(m.Record.AppliesTo) != 0 {
+				t.Fatalf("ADR-110 must be accepted with empty applies_to, got %+v", m.Record)
+			}
+			checkTopicMatch(t, m, "decision-records", 1)
+			topicRank = m.Rank
+		case "ADR-094", "ADR-113":
+			t.Errorf("unexpected selection from untouched topic or standing: %+v", m)
+		}
+		if m.Kind == MatchKindPath {
+			pathIDs = append(pathIDs, m.Record.ID)
+			if topicRank != 0 {
+				t.Errorf("path match %s ranks after ADR-110", m.Record.ID)
+			}
+		}
+	}
+	want, err := Select(idx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(pathIDs, "ADR-120") || !slices.Equal(pathIDs, ids(want)) || topicRank != len(want)+1 {
+		t.Errorf("path matches %v, ADR-110 rank %d, want %v including ADR-120 then ADR-110", pathIDs, topicRank, ids(want))
+	}
+}
