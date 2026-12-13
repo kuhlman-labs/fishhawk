@@ -17,6 +17,7 @@ applies_to: ["backend/internal/decisionrecord/**", "scripts/check-adr", "docs/ad
 **ACCEPTED (v2, ratified by the Captain 2026-10-23).** Drafted by the first officer on 2026-10-23 at the Captain's direction.
 - **Review history:** v1 was reviewed by claude-fable-5-1 (reject; direction endorsed) and claude-opus-5-5 (approve_with_concerns). Their fixes converge, and v2 folds in every finding.
 - **Freeze:** tracker-only until ratified; the in-repo record follows the upkeep rule. Every step lands under ADR-118's gate.
+- **Amendment A2 (#6231).** Ratified by the Captain on 2026-12-12 through the manual approval process after three review rounds.
 
 ## Context
 
@@ -159,3 +160,21 @@ Findings from grounded reads are `low` and unquotable (`docs/review/architect-re
 **Ratified by the Captain 2026-11-04** (manual ratification path), from the #5031 plan gate (run 8bec6061).
 
 Among the amendments of a record shown whole, D2's "then matched paths, then newer" order yields to fit: after the whole-then-excerpt walk, leftover record budget promotes excerpted amendments to whole in rank order, within a run of same-status amendments whose amended records are all whole, and the ranking is renumbered so whole records still precede excerpts. Match kind and status still order first, and an amendment still ranks after the records it amends.
+
+## Amendment A2 — Finding governing clauses by subsystem (#6231)
+
+**Decision.** A subsystem view helps agents find applicable rules. It serves interactive lookup only under D2 and has no authority of its own. D1–D5 and A1 remain in force.
+
+1. **Quote the source.** Generate the view from verbatim clauses with source references. Include applicable conditions and exceptions. Each clause has a unique, stable ID and a selector consisting of a heading path and an exact quotation. Require exactly one match within the cited record. Otherwise fail validation and show `INCOMPLETE` at the affected clause.
+
+2. **Declare relationships once.** Use only ratified declarations of affected clauses, scope, directed relationships (amends, supersedes, incorporates) and tracked deviations. The same standard applies to older records. An explicit ratified declaration of no relationships is valid. Before claiming coverage, account for every indexed record, including possible incoming changes. Require ratified declarations or a ratified exclusion for the queried scope. Any gap yields `INCOMPLETE`. The record writer derives both lookup directions. Keep clause metadata outside transcribed records, front matter and the record index.
+
+3. **Show deviations alongside the rule.** Each tracked deviation has its own ID, affected clauses, owner issue and named closure check in the ratified declarations. Issue text and closure cannot establish or resolve a deviation. The rule remains in force. Show the exact revision of the artifact being checked. Report resolution only for a verified pass of the declared check at that revision. Failure means unresolved. Missing check evidence yields `INCOMPLETE` for resolution alone.
+
+4. **Expose uncertainty.** Show `CONFLICT` on disagreement. A source prevails over its declaration, and a ratified ADR prevails over an issue ruling. Display the governing clause and disregard only the contradictory claim. Otherwise withhold the disputed conclusion when precedence is unresolved. Show `INCOMPLETE` when required evidence is missing or cannot fit, and `unmapped` for a gap in scope coverage. Identify the gap and withhold only conclusions that depend on it. None of these markers establishes that no rule applies.
+
+5. **Distinguish Captain rulings.** Cite a ratified ADR or separately label a dated issue-body block headed `Constraints (Captain Dnn, date)` with the selected option where applicable. Verify that the Captain or an operator expressly authorized by a ratified record to record Captain rulings authored the exact current block in that issue. Copying or restoring a block requires fresh verification of that placement. A verified block applies only within its stated scope on its own issue. Wider application or amendment of an ADR requires ADR ratification.
+
+   Comments, plans, memory and unverified blocks are leads only. They confer no authority and cannot suppress verified rules. If a requested ruling lacks verified provenance, show `INCOMPLETE` for that ruling alone and request verification.
+
+This view cannot substitute for D4’s formal consolidation. It changes no automated reviewer inputs. Any later use in reviewer inputs requires separate approval and D5 measurement.
