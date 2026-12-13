@@ -3,11 +3,13 @@
 Model-pricing tables and the community-dataset drift alarm.
 
 The Codex estimates use OpenAI standard short-context prices and the
-30-minute retention rate for cache writes. Fishhawk defaults to GPT-6.3
-Astra for Codex implementation and review. Routine implementations use
-medium reasoning effort. Feature implementations, hotfixes and Codex reviews
-use high effort. GPT-6.2 Sol and GPT-6.1 Terra are also priced for workflows
-that select them.
+30-minute retention rate for cache writes. Fishhawk's own workflows default
+to GPT-6.3 Astra for Codex executors and reviewers. Feature and hotfix plans use
+`xhigh` effort. Their implementations, backlog grooming and Codex reviews
+use `high`. Routine implementation and preview acceptance use `medium`.
+Upkeep scans leave effort unset. Claude runs only in review
+roles. GPT-6.2 Sol and GPT-6.1 Terra are also priced for workflows that
+select them.
 
 GPT-6.3 Astra is priced at $8 / $40 / $0.40 cache
 read / $10 30-minute cache write per 1M tokens for workflows that select it

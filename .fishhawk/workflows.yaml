@@ -314,9 +314,8 @@ workflows:
       - id: groom
         type: plan
         executor:
-          agent: claude-code
-          # A long ranking pass over a few hundred items. `high` rather than
-          # `xhigh` keeps the pass well inside the 45m cap below.
+          agent: codex
+          model: gpt-6.3-astra
           reasoning_effort: high
           # 45m, from measurement rather than estimate: a real pass over
           # this backlog scans a few hundred items, reads the charter and
@@ -426,7 +425,8 @@ workflows:
       - id: scan
         type: plan
         executor:
-          agent: claude-code
+          agent: codex
+          model: gpt-6.3-astra
           timeout: 20m
         produces:
           - artifact: upkeep_report
@@ -557,13 +557,9 @@ workflows:
       - id: plan
         type: plan
         executor:
-          agent: claude-code
-          # The plan stage is the cheapest agent stage and plan quality is
-          # the strongest lever on downstream rework, so it pins the current
-          # Opus rather than taking the deployment default. Effort is pinned
-          # at `xhigh` for the same reason: the extra thinking is cheap here
-          # and pays back across every later stage.
-          model: claude-opus-5-5
+          agent: codex
+          model: gpt-6.3-astra
+          # Spend extra effort on the plan to reduce downstream rework.
           reasoning_effort: xhigh
         # Advisory plan review: agent reviewers surface verdicts before the
         # human gate below, which stays authoritative (agent reviewers plus
@@ -823,11 +819,9 @@ workflows:
             - group: preview-target
               scope: host
         executor:
-          # An acceptance stage must run under an agent or human executor.
-          agent: claude-code
-          # Acceptance drives scripted HTTP checks against the criteria, not
-          # open-ended reasoning, so it runs the current Opus at `medium`.
-          model: claude-opus-5-5
+          agent: codex
+          model: gpt-6.3-astra
+          # Scripted HTTP checks use medium effort.
           reasoning_effort: medium
         inputs:
           - artifact: plan
