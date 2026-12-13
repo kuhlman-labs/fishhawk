@@ -39,6 +39,10 @@ for schema in "$REPO_ROOT"/docs/spec/*.schema.json; do
       # verdict_transfer declaration names it (docs/spec/captain-request-v1.md
       # § No mirror).
       ;;
+    adr-topics-*.schema.json)
+      # No mirror (ADR-120 D2). decisionrecord.TestTopicsSchemaParity
+      # reads the canonical schema directly.
+      ;;
     specialist-job-*.schema.json)
       # The ADR-097 D2 (#4300) specialist-job contract is BACKEND-OWNED and
       # gets exactly ONE mirror: fishhawkd validates the request and the
