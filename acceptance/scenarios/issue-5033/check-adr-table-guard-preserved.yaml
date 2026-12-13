@@ -1,0 +1,14 @@
+id: scenario:issue-5033/check-adr-table-guard-preserved
+statement: In a temp copy holding both a stale Records-table row and a topic-map violation, scripts/check-adr --records-table <dir> exits 1 and reports both a [C-table-stale] line and a [C-topics-...] line. With a record violation instead, it exits 1 with no [C-topics-...] line, and the stderr summary says the topic map was not checked and the Records table was not compared.
+verify_hint: 'CLI: scripts/check-adr --records-table <tempdir> on both seeded copies; observe exit codes, the stdout tags and the stderr summary text.'
+steps: 'Posture B. (a) Copied docs/adr to /tmp/fhacc/t4a, changed ADR-002''s README row status to `rejected` and wrote a well-shaped topics.json with an unknown ADR-999 id. Ran scripts/check-adr --records-table /tmp/fhacc/t4a. Re-ran with a shape failure instead: an escaped duplicate ''standing'' key. (b) Copied docs/adr to /tmp/fhacc/t4b with the same ADR-999 map and ADR-002''s record status set to ''bogus''. Ran scripts/check-adr --records-table /tmp/fhacc/t4b.'
+assertions:
+    expected: Both table and topic lines in the first case; in the record-violation case no C-topics line plus 'topic map was not checked' and 'Records table was not compared'
+    observed_at_record: '(a) exit 1. Stdout, in order: the [C-table-stale] line 601 status line, then [C-topics-ref] at "/topics/0/records/42". Stderr: ''2 violation(s)''. With the shape failure: the [C-table-stale] line, then [C-topics-shape] at "": duplicate key "standing", exit 1. (b) exit 1 with [C-status-set] and [C-index-stale] and no C-topics line. Stderr: ''2 violation(s) in ...; the Records table was not compared (...); the topic map was not checked (...)''.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5033
+    pr: 6361
+    run_id: 819b9c33-19c2-42e3-a0c5-5fbf4a2bcdfa
+    head_sha: b032116da6dd1c01f0a3a004a0e730d9f4cbb79a
+    recorded_at: 2026-12-13T06:12:06Z

@@ -1,0 +1,14 @@
+id: scenario:issue-5033/check-adr-unchanged-without-map
+statement: On the merged tree, which has no docs/adr/topics.json, scripts/check-adr (no arguments) exits 0, and its stdout and stderr are byte-identical to the merge base's, including the record count and the Records-table row count. scripts/check-adr --write-index <copy> still writes index.json when the copy carries a malformed topics.json.
+verify_hint: 'CLI: run scripts/check-adr on the merge base and on the head and compare stdout and stderr byte for byte; run --write-index on a temp copy holding a malformed topics.json and observe index.json written with exit 0.'
+steps: 'Posture B, same-path comparison per approval condition 3: extracted 879f1d83 (merge base) and HEAD b032116d via git archive. For each in sequence, copied that tree''s scripts/check-adr and docs/adr to the same path /tmp/fhacc/same and ran same/scripts/check-adr with no arguments; neither tree has docs/adr/topics.json. Compared stdout and stderr with cmp. Then copied the checkout''s docs/adr to /tmp/fhacc/wi, wrote a malformed topics.json (''{"schema_version": NaN, oops''), deleted index.json and ran scripts/check-adr --write-index /tmp/fhacc/wi.'
+assertions:
+    expected: exit 0 with byte-identical stdout/stderr vs merge base; --write-index writes index.json despite a malformed map
+    observed_at_record: 'Both runs exited 0 with byte-identical stdout (sha256:64d2408a...: ''167 record(s) consistent ...; the Records table ... agrees (167 row(s))'') and empty stderr. --write-index exited 0 with ''wrote .../wi/index.json (167 record(s))'', and the written index equals the committed one.'
+    repro_handle: same/scripts/check-adr ; scripts/check-adr --write-index <copy-with-bad-topics>
+origin:
+    issue: 5033
+    pr: 6361
+    run_id: 819b9c33-19c2-42e3-a0c5-5fbf4a2bcdfa
+    head_sha: b032116da6dd1c01f0a3a004a0e730d9f4cbb79a
+    recorded_at: 2026-12-13T06:12:06Z

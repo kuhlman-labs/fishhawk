@@ -1,0 +1,14 @@
+id: scenario:issue-5033/check-adr-refuses-topic-map-defects
+statement: 'On a temp copy of docs/adr (records and index.json) given a topics.json with exactly one defect, scripts/check-adr <dir> exits 1 and prints exactly one stdout line ''check-adr: <dir>/topics.json: [C-topics-<class>] at <pointer>: ...'' naming the JSON pointer and the offending key, value, glob or id, with the violation-count summary on stderr. The defects: an unknown key; a case-variant key (''Standing''); an escaped duplicate key (''standing'' beside ''standing''); null where a list is required; a number where a string is required; a malformed glob (''['', ''{a'' or a trailing backslash); an id naming no record; and a record numbered ADR-121 or later with empty applies_to that no topic lists. With the defect removed the same tree exits 0.'
+verify_hint: 'CLI: run scripts/check-adr <tempdir> once per seeded defect; observe the exit code, the single [C-topics-*] stdout line with its pointer, and the stderr summary. checkadr_test.go drives the same shipped script.'
+steps: Posture B (the verify_hint names the CLI). For each defect, copied the sanctioned checkout's docs/adr to /tmp/fhacc/c1/<case> and wrote topics.json. The valid base map has topic 'governance', paths ['docs/**'], records = the 42 ADR-121+ records with empty applies_to, and standing ['ADR-120']. Each case seeded exactly one defect. Ran <checkout>/scripts/check-adr <copy>, then replaced topics.json with the valid map and re-ran.
+assertions:
+    expected: exit 1, one [C-topics-<class>] stdout line with pointer and the offending key/value/glob/id, a stderr count; exit 0 once fixed
+    observed_at_record: 'Every defect gave exit 1, exactly one stdout line and ''check-adr: 1 violation(s) in <dir>'' on stderr. unknown key -> [C-topics-shape] at "": unknown key "extra". ''Standing'' -> at "": unknown key "Standing". Escaped "standing" -> at "": duplicate key "standing". null standing -> at "/standing": expected an array. Number name -> at "/topics/0/name": expected a string. Globs ''['', ''{a'' and ''docs\'' -> [C-topics-glob] at "/topics/0/paths/1": invalid path glob "...". ADR-999 -> [C-topics-ref] at "/topics/0/records/42": unknown record "ADR-999". Unlisted ADR-121 -> [C-topics-coverage] at "": "ADR-121" needs a topic or applies_to. Approval-condition extras: a 4301-digit integer name -> at "/topics/0/name": expected a string; NaN and [Infinity] -> one line ''at "": expected one valid UTF-8 JSON document'', no traceback. With the defect removed, every copy exited 0 with ''topic map valid (1 topic(s), 1 standing record(s))''.'
+    repro_handle: python3 /tmp/fhacc/c1.py (drives scripts/check-adr <copy>)
+origin:
+    issue: 5033
+    pr: 6361
+    run_id: 819b9c33-19c2-42e3-a0c5-5fbf4a2bcdfa
+    head_sha: b032116da6dd1c01f0a3a004a0e730d9f4cbb79a
+    recorded_at: 2026-12-13T06:12:06Z

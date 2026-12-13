@@ -1,0 +1,14 @@
+id: scenario:issue-5033/schema-sync-clean
+statement: On the merged tree, scripts/sync-schemas exits 0, prints no unrecognized-schema warning naming adr-topics-v1.schema.json, and leaves git status clean (the schema has no mirror).
+verify_hint: 'CLI: run scripts/sync-schemas; observe exit 0, its stderr without ''adr-topics-v1'', and an empty git status --porcelain.'
+steps: 'Posture B: extracted HEAD b032116d via git archive to /tmp/fhacc/hd, git init and committed it, so the sanctioned checkout was not written. Ran scripts/sync-schemas there, then git status --porcelain.'
+assertions:
+    expected: exit 0, no unrecognized-schema warning naming adr-topics-v1.schema.json, clean git status
+    observed_at_record: 'exit 0. Stdout: ''schemas synced from docs/spec/''. Stderr empty, with no adr-topics warning. git status --porcelain is empty. sync-schemas has an explicit ''adr-topics-*.schema.json) # No mirror'' case.'
+    repro_handle: scripts/sync-schemas && git status --porcelain
+origin:
+    issue: 5033
+    pr: 6361
+    run_id: 819b9c33-19c2-42e3-a0c5-5fbf4a2bcdfa
+    head_sha: b032116da6dd1c01f0a3a004a0e730d9f4cbb79a
+    recorded_at: 2026-12-13T06:12:06Z
