@@ -1,0 +1,14 @@
+id: scenario:issue-5061/committed-tree-table-agrees
+statement: Running scripts/check-adr with no arguments on the committed tree exits 0. Its stdout reports every record consistent with docs/adr/index.json and that the Records table in docs/adr/README.md agrees, with a row count equal to the record count.
+verify_hint: 'CLI: run scripts/check-adr from the repository root; observe exit 0 and the stdout line ''<N> record(s) consistent with .../docs/adr/index.json; the Records table in .../docs/adr/README.md agrees (<N> row(s))'' with equal counts.'
+steps: 'Posture B: in the sanctioned checkout at 643cbd4e (equal to the target git_sha), ran scripts/check-adr with no arguments from the repository root.'
+assertions:
+    expected: exit 0 with the agrees line and equal counts
+    observed_at_record: 'rc=0; stdout: ''check-adr: 167 record(s) consistent with .../docs/adr/index.json; the Records table in .../docs/adr/README.md agrees (167 row(s))''.'
+    repro_handle: cd <checkout> && scripts/check-adr
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

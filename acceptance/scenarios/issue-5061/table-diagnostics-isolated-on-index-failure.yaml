@@ -1,0 +1,14 @@
+id: scenario:issue-5061/table-diagnostics-isolated-on-index-failure
+statement: On a temporary copy of docs/adr where ADR-002's index.json status is changed to proposed AND ADR-002's Records row status is changed to rejected, scripts/check-adr --records-table <copy> exits 1. Stdout carries a [C-index-stale] line for ADR-002's status and NO [C-table...] tag, and stderr says the Records table was not compared. The same holds on a copy where one index.json entry carries an unknown key (only [C-index] / [C-index-missing] tags, no [C-table...] tag). Separately, with an otherwise consistent record and index for ADR-119 with a 101-character title and a stale table row as in h47t, --records-table exits 1 with only C-title-length, no C-table diagnostics and the same skip notice.
+verify_hint: 'CLI: run scripts/check-adr --records-table on each mutated copy; observe exit 1, the C-index tags on stdout, the absence of any ''[C-table'' tag, and ''the Records table was not compared'' on stderr.'
+steps: 'Posture B: made temp copies of docs/adr from the sanctioned checkout. (a) Set ADR-002''s index.json status to "proposed" and its row status to `rejected`. (b) Inserted ''"bogus_key": "x",'' into ADR-002''s index.json entry. (c) Set ADR-119''s title to 101 ''A'' characters in both the record front matter and index.json, leaving the README row stale (the h47t shape). Ran scripts/check-adr --records-table on each.'
+assertions:
+    expected: exit 1 with C-index or C-title-length tags only, no [C-table tag, and the skip notice on stderr
+    observed_at_record: '(a) rc=1 with only ''[C-index-stale] ... field ''status'' is "proposed" but the record says "accepted"''. (b) rc=1 with only [C-index] and [C-index-missing]. (c) rc=1 with only ''[C-title-length] title is 101 characters''. None printed a ''[C-table'' tag. stderr of each: ''the Records table was not compared (it is compared once the record and index checks pass)''.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

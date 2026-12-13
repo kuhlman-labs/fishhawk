@@ -1,0 +1,14 @@
+id: scenario:issue-5061/planted-link-id-mismatch-detected
+statement: On a temporary copy of docs/adr where one Records row's link text is changed to a different ADR id while its link target is unchanged (for example ADR-002's row reading [ADR-099](002-...md)), scripts/check-adr --records-table <copy> exits 1 with a [C-table-stale] stdout line naming that record's path, the id field and both ids, and no C-table-missing or C-table-extra line.
+verify_hint: 'CLI: change one row''s link text in a temp copy of docs/adr, run scripts/check-adr --records-table <copy>; observe exit 1 and a [C-table-stale] stdout line naming ''id'', the planted id and the index id.'
+steps: 'Posture B: copied docs/adr from the sanctioned checkout to a temp dir outside the repository. Changed the ADR-002 row''s link text to [ADR-099](002-postgres-access-layer-sqlc-pgx-vs-orm.md). Ran scripts/check-adr --records-table <copy>.'
+assertions:
+    expected: exit 1 with a [C-table-stale] id line naming both ids, and no missing or extra line
+    observed_at_record: 'rc=1 with only ''[C-table-stale] line 584: docs/adr/002-postgres-access-layer-sqlc-pgx-vs-orm.md field ''id'' is "ADR-099" but expected "ADR-002"''. No C-table-missing or C-table-extra line.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z
