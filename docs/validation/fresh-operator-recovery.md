@@ -106,21 +106,21 @@ foreach inputs as $line ({line_id:0};
 
 The current stage argv exposes no attempt UUID. Record a validated attempt UUID only if a supported source exposes one on that event and the projection explicitly admits it. Never substitute a stage ID or infer an attempt from PID or sequence.
 
-Use a private directory and a new capture alias. Set `paths` from the verified inventory, `host` to the host alias and `capture` to the new capture alias. In the dedicated capture terminal, authenticate sudo before starting the pipeline. Stream stdout straight through jq. Preserve the fixed pipeline-failure indication in the observer timeline and record shutdown separately. Keep raw input and pre-projection errors out of logs, terminal capture, shell tracing and temporary files.
+Use a private directory and a new capture alias. Set `paths` from the verified inventory, `host` to the host alias and `capture` to the new capture alias. In the dedicated capture terminal, authenticate sudo before starting the pipeline. Stream stdout straight through jq with `--unbuffered` so each projected row is available to the observer as soon as jq emits it, even on a quiet host. Preserve the fixed pipeline-failure indication in the observer timeline and record shutdown separately. Keep raw input and pre-projection errors out of logs, terminal capture, shell tracing and temporary files.
 
 ```sh
 umask 077
 if ! (
   set -o pipefail
   sudo -n /usr/bin/eslogger exec 2>/dev/null |
-    jq -Rnc --argjson paths "$paths" --arg host "$host" --arg capture "$capture" \
+    jq --unbuffered -Rnc --argjson paths "$paths" --arg host "$host" --arg capture "$capture" \
       -f runner-exec.jq 2>/dev/null
 ) > "$capture.jsonl"; then
   printf '%s\n' '{"diagnostic":"runner_exec_capture_failed"}' >&2
 fi
 ```
 
-After the collector is ready, run two rapid probes from a separate terminal and process group, using each recorded executable path in turn. Record the probe window and exit statuses. Require two distinct version-probe event IDs per executable in that window. Exclude all version probes from effect totals.
+After the collector is ready, run two rapid probes from a separate terminal and process group, using each recorded executable path in turn. Record the probe window and exit statuses. Read the capture file while the collector is still running. Require two distinct version-probe event IDs per executable in that window. Exclude all version probes from effect totals.
 
 ```sh
 "$runner_path" version >/dev/null 2>&1
@@ -163,11 +163,10 @@ jq -nc --arg runner "$runner" --arg run "$run" --arg other "$other" \
   exec(7;$runner;"/bin/sh";["specialist-job","--job-id",$job]),
   exec(8;"/other/bin/fishhawk-runner";$runner;stage($run;$stage)),
   exec(9;$runner;"/bin/sh";stage($run;$stage)+["--stage","implement"])
-' | jq -Rnc --argjson paths '["/synthetic/bin/fishhawk-runner"]' \
-      --arg host lab --arg capture fixture -f runner-exec.jq
+' > fixture-input.jsonl
 ```
 
-Expected JSON Lines:
+Save the expected JSON Lines as `expected.jsonl`.
 
 ```jsonl
 {"event_id":"lab/fixture/1","utc":"2026-01-02T03:04:05.001Z","host":"lab","executable":"/synthetic/bin/fishhawk-runner","pid":101,"kind":"version_probe"}
@@ -178,6 +177,43 @@ Expected JSON Lines:
 {"event_id":"lab/fixture/6","utc":"2026-01-02T03:04:05.006Z","host":"lab","executable":"/synthetic/bin/fishhawk-runner","pid":106,"kind":"lineage_lock_status","run_id":"11111111-1111-4111-8111-111111111111"}
 {"event_id":"lab/fixture/7","utc":"2026-01-02T03:04:05.007Z","host":"lab","executable":"/synthetic/bin/fishhawk-runner","pid":107,"kind":"specialist_job","job_id":"44444444-4444-4444-8444-444444444444"}
 {"diagnostic":"runner_exec_coverage_gap"}
+```
+
+Use Python 3 to run the same jq capture command with stdout redirected to a file. Feed each synthetic event separately and read its expected line within two seconds, before sending the next event or closing the stream. Line 8 is an unrelated exec and emits no row. The first probe must arrive with no later input to fill an output buffer.
+
+```sh
+python3 - <<'PY'
+import subprocess
+import time
+from pathlib import Path
+
+capture = Path("fixture.jsonl")
+inputs = Path("fixture-input.jsonl").read_bytes().splitlines(keepends=True)
+expected = Path("expected.jsonl").read_bytes()
+expected_rows = iter(expected.splitlines(keepends=True))
+command = [
+    "jq", "--unbuffered", "-Rnc", "--argjson", "paths", '["/synthetic/bin/fishhawk-runner"]',
+    "--arg", "host", "lab", "--arg", "capture", "fixture", "-f", "runner-exec.jq",
+]
+with capture.open("wb") as output, capture.open("rb") as observer:
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output) as collector:
+        for number, event in enumerate(inputs, 1):
+            collector.stdin.write(event)
+            collector.stdin.flush()
+            if number == 8:
+                continue
+            deadline = time.monotonic() + 2
+            row = b""
+            while not row.endswith(b"\n") and time.monotonic() < deadline:
+                row += observer.readline()
+                if not row.endswith(b"\n"):
+                    time.sleep(0.01)
+            if row != next(expected_rows):
+                raise SystemExit(f"input {number}: expected row missing or different with capture open")
+if collector.returncode or capture.read_bytes() != expected:
+    raise SystemExit("unexpected capture output or jq exit status")
+print("All eight expected rows arrived with capture open")
+PY
 ```
 
 Also test each malformed input independently. Missing, repeated or invalid UUID flags, unexpected stage, invalid PID or time, unreadable layout, unknown runner command and invalid JSON each yield only the fixed diagnostic. A skipped sequence yields a diagnostic alongside any trustworthy matching row. Put distinct fake secrets in environment, URL, working directory, extra argv and process metadata. Check every output and diagnostic for leakage as well as exact projected keys and values.
