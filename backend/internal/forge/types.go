@@ -178,10 +178,13 @@ func PullRequestConflicting(mergeableState string, mergeable *bool) bool {
 	return mergeableState == "dirty" || (mergeable != nil && !*mergeable)
 }
 
-// RepoRef identifies a repository by owner + name.
+// RepoRef names a repository. ID (decimal forge id) and Host (authority
+// including any port) are optional observations, never routing inputs.
 type RepoRef struct {
 	Owner string
 	Name  string
+	ID    string `json:",omitempty"`
+	Host  string `json:",omitempty"`
 }
 
 // String returns "owner/name" for use in log lines and URLs.
