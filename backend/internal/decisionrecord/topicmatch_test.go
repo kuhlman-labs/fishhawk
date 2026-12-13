@@ -1,7 +1,9 @@
 package decisionrecord
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -63,10 +65,14 @@ func TestTouchTopics_MatchErrorFailsClosed(t *testing.T) {
 	// leave no partial result from the first topic.
 	tm := &TopicMap{Topics: []Topic{
 		{Name: "good", Paths: []string{"src/**"}, Records: []string{"ADR-001"}},
-		{Name: "broken", Paths: []string{"src/**", "["}},
+		{Name: "broken", Paths: []string{"src/**", "[" + strings.Repeat("x", 5000)}},
 	}}
 	set, err := TouchTopics(tm, []string{"src/main.go"})
 	requireTopicsError(t, err, "C-topics-glob", "/topics/1/paths", "broken")
+	var te *TopicsError
+	if !errors.As(err, &te) || len(te.Detail) > 160 || !strings.Contains(te.Detail, "[xxx") {
+		t.Fatalf("expected bounded glob detail in TopicsError (decisionrecord/README.md), got %.200v", err)
+	}
 	if set.Len() != 0 {
 		t.Fatalf("match error leaked %+v", set.Topics())
 	}

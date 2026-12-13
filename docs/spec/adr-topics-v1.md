@@ -73,7 +73,9 @@ topic shape. It does not suppress record, index or Records-table diagnostics.
    or `ſtanding` in place of `standing` is an unknown root key. A second
    `"stand\u0069ng"` after `"standing"` is a duplicate. Each gives one shape
    error at `""`. Check missing required keys only at object close, in the
-   schema's required order.
+   schema's required order. An invalid first topic name wins at
+   `"/topics/0/name"` even if a later token is malformed or the document
+   has trailing data.
 3. Check types at the value, including array elements. Reject unexpected
    containers, nulls, booleans and numbers. Preserve number tokens as
    non-string values without converting digits, so even a 4,301-digit integer
@@ -97,6 +99,9 @@ all three classes, even when a different class also fails.
 | `C-topics-ref` | Every id must name a record in the declared index. Go checks this in `ValidateTopics`. | `/topics/i/records/j` or `/standing/j` |
 | `C-topics-coverage` | With a map present, every record numbered ADR-121 or higher must have non-empty `applies_to` or belong to at least one topic. Standing alone does not count. | The map root `""`, with each uncovered id in the detail. |
 
+The script tracks the doublestar version resolved by `go.work` (v4.10.7).
+`TestCheckADRTopicsParity_Globs` compares it with the workspace predicate.
+
 Coverage is a repository lint rule only. Go's `Uncovered` takes the cutoff
 as an argument and returns uncovered ids in index order. Coverage never
 refuses admission. The script checks the map after the table comparison if
@@ -111,7 +116,10 @@ encoding use `""`. Key errors point to the containing object, for example
 including a forbidden code point in a decoded string. Escape `~` as `~0` and
 `/` as `~1` within pointer segments. Keep each diagnostic to one bounded
 line. Quote and escape input in the detail, limiting the length of quoted
-values. The script uses JSON string literals with ASCII escaping, for example
+values. For type errors the script shows the rejected scalar (up to 80
+characters before escaping, with `...` on truncation) or the container
+kind. It preserves numeric spelling and uses JSON literals for booleans
+and null. Strings use JSON quoting with ASCII escaping, for example
 
 ```text
 check-adr: docs/adr/topics.json: [C-topics-shape] at "": unknown key "Standing"

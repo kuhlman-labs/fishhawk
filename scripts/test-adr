@@ -794,6 +794,11 @@ elif [ -e "$d/index.json.tmp" ]; then
 else
   pass "h31b: a failed index write exits 2 with a reason and no temp left behind"
 fi
+touch "$d/stray.md"
+out="$("$CHECK" "$d" 2>&1 >"$d/stdout")"
+status=$?
+expect_error 'h31c: index read failure with a stray record' 'index.json FAILED:'
+[[ ! -s "$d/stdout" ]] || fail "h31c: unexpected stdout: $(cat "$d/stdout")"
 
 # --- h32: a `#` line inside a fenced code block does not end a Decision section --
 d="$(fixture h32)"
@@ -1247,9 +1252,9 @@ topic_map '"x"' '["a"]' '[]' '["ADR-002","ADR-002"]'
 shape_error t4d /standing/1 'duplicate record id'
 
 topic_map '"x"' '["a"]' '[]' null
-shape_error t5 /standing 'expected an array'
+shape_error t5 /standing 'expected an array, got null'
 printf '%s\n' '{"topics":[[]]}' > "$d/topics.json"
-shape_error t5a /topics/0 'expected an object'
+shape_error t5a /topics/0 'expected an object, got array'
 topic_map '"x"' '[]' '[]' '[]'
 shape_error t5b /topics/0/paths 'expected at least one path'
 topic_map '"a\n"' '["a"]' '[]' '[]'
@@ -1260,10 +1265,12 @@ for bad in '\ud800' '\ufffd'; do
   topic_map '"x"' "[\"$bad\"]" '[]' '[]'
   shape_error "t5e $bad" /topics/0/paths/0 'invalid Unicode'
 done
-for number in "$(python3 -c 'print("9"*5000)')" 1.25 true null; do
-  topic_map "$number" '["a"]' '[]' '[]'
-  shape_error "t5f (${#number} characters)" /topics/0/name 'expected a string'
+for token in 12 1.25 true null; do
+  topic_map "$token" '["a"]' '[]' '[]'
+  shape_error "t5f $token" /topics/0/name "expected a string, got $token"
 done
+topic_map "$(python3 -c 'print("9"*5000)')" '["a"]' '[]' '[]'
+shape_error 't5f long integer' /topics/0/name "expected a string, got $(repeat_str 9 80)..."
 # The default float conversion also gives a non-string. Trap that conversion
 # itself so the type check cannot mask a missing parse_float callback.
 topic_map '1.25' '["a"]' '[]' '[]'

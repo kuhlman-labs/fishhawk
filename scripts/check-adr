@@ -17,7 +17,8 @@
 # CHECKS — each a separate branch, every violation printed as
 #   check-adr: <file>: [<class>] <message>
 # before a single non-zero exit. The sole exception is topic shape: report
-# only the first shape error in document order and skip map semantics.
+# only the first shape error in document order, even before a later syntax
+# error or trailing data, and skip map semantics.
 #   C-frontmatter    line 1 is '---' and a closing '---' line exists
 #   C-grammar        every front-matter line is `key: value`; known key; no
 #                    duplicate; scalar vs list type; date is YYYY-MM-DD
@@ -749,9 +750,19 @@ def read_topics(path):
         raise ReadFailure("reading %s FAILED: %s" % (path, exc))
 
 
+def bounded(value):
+    return value[:80] + ("..." if len(value) > 80 else "")
+
+
 def quoted(value):
     # Bound untrusted text before escaping, keeping the JSON literal intact.
-    return json.dumps(value[:80] + ("..." if len(value) > 80 else ""), ensure_ascii=True)
+    return json.dumps(bounded(value), ensure_ascii=True)
+
+
+class TopicNumber:
+    # Keep the JSON token distinct from a string without converting its digits.
+    def __init__(self, token):
+        self.text = bounded(token)
 
 
 class TopicShapeError(ValueError):
@@ -759,38 +770,73 @@ class TopicShapeError(ValueError):
         super().__init__("at %s: %s" % (quoted(pointer), detail))
 
 
-def topic_string(value, pointer):
-    if not isinstance(value, str):
-        raise TopicShapeError(pointer, "expected a string")
-    if re.search(r"[\ufffd\ud800-\udfff]", value):
-        raise TopicShapeError(pointer, "invalid Unicode in " + quoted(value))
-    return value
-
-
 def parse_topics(raw):
     def reject_constant(token):
         raise ValueError("invalid JSON constant")
 
-    # A tuple of pairs distinguishes objects from arrays and retains decoded
-    # duplicate keys. No number is legal, so preserve its type without ever
-    # converting its digits (including integers beyond Python's digit limit).
-    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple,
-                     parse_int=lambda _: object(), parse_float=lambda _: object(),
-                     parse_constant=reject_constant)
+    # Walk delimiters in input order. Decoding the entire map
+    # up front would let later syntax errors mask an earlier shape error.
+    text = raw.decode("utf-8")
+    decoder = json.JSONDecoder(parse_int=TopicNumber, parse_float=TopicNumber,
+                               parse_constant=reject_constant)
+    space = re.compile(r"[ \t\r\n]*")
+    pos = space.match(text).end()
     names = set()
 
-    def parse_array(key, value, field):
-        if not isinstance(value, list):
-            raise TopicShapeError(field, "expected an array")
-        if key == "paths" and not value:
-            raise TopicShapeError(field, "expected at least one path")
-        if key == "topics":
-            return [parse_object(item, "%s/%d" % (field, i), ("name", "paths", "records"))
-                    for i, item in enumerate(value)]
+    def take(token):
+        nonlocal pos
+        if not text.startswith(token, pos):
+            return False
+        pos = space.match(text, pos + 1).end()
+        return True
+
+    def scalar(pointer, expected="a string"):
+        nonlocal pos
+        # Reject an unexpected field container at its opening token, before
+        # syntax inside it can move the diagnostic to the document root.
+        if pointer and text.startswith(("[", "{"), pos):
+            got = "array" if text[pos] == "[" else "object"
+            raise TopicShapeError(pointer, "expected %s, got %s" % (expected, got))
+        value, end = decoder.raw_decode(text, pos)
+        pos = space.match(text, end).end()
+        if isinstance(value, str) and expected == "a string":
+            if re.search(r"[\ufffd\ud800-\udfff]", value):
+                raise TopicShapeError(pointer, "invalid Unicode in " + quoted(value))
+            return value
+        if isinstance(value, str):
+            got = quoted(value)
+        elif isinstance(value, TopicNumber):
+            got = value.text
+        elif isinstance(value, list):
+            got = "array"
+        else:
+            got = json.dumps(value)  # true, false or null
+        raise TopicShapeError(pointer, "expected %s, got %s" % (expected, got))
+
+    def items(pointer, opening, closing, expected):
+        if not take(opening):
+            scalar(pointer, expected)
+        if take(closing):
+            return
+        i = 0
+        while True:
+            yield i
+            if take(closing):
+                return
+            if not take(","):
+                raise ValueError("expected comma")
+            i += 1
+
+    def parse_array(key, field):
+        value = []
         ids = set()
-        for i, item in enumerate(value):
+        for i in items(field, "[", "]", "an array"):
             at = "%s/%d" % (field, i)
-            topic_string(item, at)
+            if key == "topics":
+                value.append(parse_object(at, ("name", "paths", "records")))
+                continue
+            item = scalar(at)
+            value.append(item)
             if key == "paths":
                 continue
             if not re.fullmatch(r"ADR-[0-9]{3,}", item):
@@ -798,39 +844,47 @@ def parse_topics(raw):
             if item in ids:
                 raise TopicShapeError(at, "duplicate record id " + quoted(item))
             ids.add(item)
+        if key == "paths" and not value:
+            raise TopicShapeError(field, "expected at least one path")
         return value
 
-    def parse_object(pairs, pointer, required):
-        if not isinstance(pairs, tuple):
-            raise TopicShapeError(pointer, "expected an object")
+    def parse_object(pointer, required):
         obj = {}
-        for key, value in pairs:
-            topic_string(key, pointer)
+        for _ in items(pointer, "{", "}", "an object"):
+            if not text.startswith('"', pos):
+                raise ValueError("expected object key")
+            key = scalar(pointer)
             if key not in required:
                 raise TopicShapeError(pointer, "unknown key " + quoted(key))
             if key in obj:
                 raise TopicShapeError(pointer, "duplicate key " + quoted(key))
+            if not take(":"):
+                raise ValueError("expected colon")
             # Only exact schema keys and decimal offsets enter pointers.
             field = pointer + "/" + key
             if key == "schema_version":
-                if topic_string(value, field) != "adr-topics-v1":
+                value = scalar(field)
+                if value != "adr-topics-v1":
                     raise TopicShapeError(field, "expected adr-topics-v1, got " + quoted(value))
             elif key == "name":
-                name = topic_string(value, field)
-                if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
-                    raise TopicShapeError(field, "invalid topic name " + quoted(name))
-                if name in names:
-                    raise TopicShapeError(field, "duplicate topic name " + quoted(name))
-                names.add(name)
+                value = scalar(field)
+                if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", value):
+                    raise TopicShapeError(field, "invalid topic name " + quoted(value))
+                if value in names:
+                    raise TopicShapeError(field, "duplicate topic name " + quoted(value))
+                names.add(value)
             else:
-                value = parse_array(key, value, field)
+                value = parse_array(key, field)
             obj[key] = value
         for key in required:
             if key not in obj:
                 raise TopicShapeError(pointer, "missing key " + quoted(key))
         return obj
 
-    return parse_object(doc, "", ("schema_version", "topics", "standing"))
+    doc = parse_object("", ("schema_version", "topics", "standing"))
+    if pos != len(text):
+        raise ValueError("trailing data")
+    return doc
 
 
 def glob_valid(pattern):
@@ -988,12 +1042,12 @@ def main(argv):
         print("check-adr: wrote %s (%d record(s))" % (index_path, len(records)))
         return 0
 
+    table_errors = None
     try:
         index_errors, entries = check_index(index_path, records)
         violations.extend(index_errors)
         clean = not violations
         readme_path = os.path.join(adr_dir, "README.md")
-        table_errors = None
         if table_mode and clean:
             table_errors = check_table(readme_path, entries)
             violations.extend(table_errors)
@@ -1005,7 +1059,8 @@ def main(argv):
             violations.extend(topics_errors)
     except ReadFailure as exc:
         # A failed map read need not hide an already diagnosed stale table.
-        report(violations)
+        if table_errors:
+            report(table_errors)
         print("check-adr: %s — refusing to report a clean tree" % exc,
               file=sys.stderr)
         return 2

@@ -5708,7 +5708,8 @@ failed, the stderr summary appends
   non-empty path lists, unique names and unique ids within each list.
   Reject unknown keys and decoded duplicates as encountered, before checking
   required keys at object end. For example, `Standing` in place of `standing`
-  yields one unknown-key error. The JSON decoder keeps numbers as non-string
+  yields one unknown-key error. A later syntax error or trailing data cannot
+  mask an earlier field error. The JSON decoder keeps numbers as non-string
   values without converting their digits. It rejects non-finite constants
   and excessive nesting. These errors produce one diagnostic without a
   traceback.
@@ -5725,7 +5726,9 @@ violations. Each diagnostic fits on one line, for example
 The location is a JSON-quoted RFC 6901 pointer. Key errors name the containing
 object, value errors the field or array element, and syntax, encoding and
 coverage errors the root (`""`). The gate limits the length of quoted input
-and escapes it as JSON. A valid map adds one stdout line before the summary,
+and escapes it as JSON. Type errors identify the rejected scalar or container
+kind. Numeric tokens retain up to 80 characters of their original spelling.
+A valid map adds one stdout line before the summary,
 `check-adr: <path>: topic map valid (N topic(s), M standing record(s))`.
 
 ### Exit codes, fail-opens, `--write-index`
@@ -5740,7 +5743,9 @@ and escapes it as JSON. A valid map adds one stdout line before the summary,
   I/O error. Unreadable, dangling or non-regular topic maps also exit 2.
   Invalid UTF-8 in a map is a shape violation (exit 1). Both readers open
   in nonblocking mode, check the opened descriptor with `fstat` and read
-  that same descriptor.
+  that same descriptor. Both accept symlinks to regular files, including
+  targets outside `ADR_DIR`. An index read failure prints only the stderr
+  refusal. A map read failure preserves any earlier table diagnostics.
   Usage errors also exit 2 before any write. The gate prints usage on stderr
   for an unknown leading `--` flag, a repeated flag, `--write-index` combined
   with `--records-table` or more than one directory.
@@ -5776,6 +5781,7 @@ h21 `--write-index` refusal leaves `index.json` byte-identical; h22
 unknown key, duplicate key, scalar-vs-list both ways, invalid date, self
 reference; h28 two Decision sections, placeholder first → 0; h29 missing
 `index.json`; h30a–d malformed index; h31a/b index read / write failure → 2;
+h31c unreadable index with a stray record leaves stdout empty;
 h32 a `#` line in a fenced block is not a heading; h33 the stem `cli` only
 inside `clients` (trailing boundary), h33b a root-anchored `` `/cli/**` `` →
 0, h33c `cli` only as the tail of `backend/internal/cli/` (leading boundary);

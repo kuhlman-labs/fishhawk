@@ -68,7 +68,7 @@ func TouchTopics(tm *TopicMap, changePaths []string) (TouchedSet, error) {
 			if err != nil {
 				return TouchedSet{}, &TopicsError{
 					Class: "C-topics-glob", Pointer: fmt.Sprintf("/topics/%d/paths", i),
-					Detail: fmt.Sprintf("topic %.64q: %v", topic.Name, err),
+					Detail: fmt.Sprintf("topic %.64q: %.64s", topic.Name, err),
 				}
 			}
 			if ok {

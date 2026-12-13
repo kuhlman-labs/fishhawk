@@ -180,17 +180,25 @@ func TestCheckADRTopicsParity_Rungs(t *testing.T) {
 	// negation) only if a later ] closes the class. Contrast [] and [!] below.
 	check("literal closing bracket", replace(`"src/**"`, `"a[]]","[!]]","[^]]"`), "", "", "")
 
-	// Python may hit its recursion limit before reaching the offending
-	// field. Only the class is shared in this case.
-	t.Run("deep nesting", func(t *testing.T) {
-		data := []byte(replace(`"a"`, strings.Repeat("[", 100000)+strings.Repeat("]", 100000)))
-		writeADRFile(t, dir, TopicsFileName, data)
-		_, err := ParseTopics(data)
-		requireTopicsError(t, err, "C-topics-shape", name, "")
-		if got := topicFailures(t, dir); len(got) != 1 || got[0].class != "C-topics-shape" {
-			t.Fatalf("check-adr = %.500v, want one shape error", got)
-		}
-	})
+	// The CLI must identify the rejected value as well as its location.
+	for _, tc := range []struct{ test, raw, ptr, goDetail, want string }{
+		{"number", replace(`"a"`, "12"), name, "string", "expected a string, got 12"},
+		{"long integer", replace(`"a"`, strings.Repeat("9", 5000)), name, "string", "expected a string, got " + strings.Repeat("9", 80) + "..."},
+		{"float", replace(`"a"`, "1e9999"), name, "string", "expected a string, got 1e9999"},
+		{"null standing", replace("[]", "null"), "/standing", "expected", "expected an array, got null"},
+		{"string for array", replace("[]", `"a\n\"b"`), "/standing", "expected", `expected an array, got "a\n\"b"`},
+	} {
+		t.Run(tc.test, func(t *testing.T) {
+			data := []byte(tc.raw)
+			writeADRFile(t, dir, TopicsFileName, data)
+			_, err := ParseTopics(data)
+			requireTopicsError(t, err, "C-topics-shape", tc.ptr, tc.goDetail)
+			want := []topicDiagnostic{{"C-topics-shape", tc.ptr, tc.want}}
+			if got := topicFailures(t, dir); !slices.Equal(got, want) {
+				t.Fatalf("check-adr = %.500v, want %v (scripts/README.md, docs/spec/adr-topics-v1.md)", got, want)
+			}
+		})
+	}
 
 	for _, tc := range []struct{ test, raw, ptr, detail string }{
 		{"invalid UTF-8", replace("src", "\xff"), "", ""},
@@ -200,17 +208,22 @@ func TestCheckADRTopicsParity_Rungs(t *testing.T) {
 		{"bad array end", replace(`"ADR-001"]`, `"ADR-001"}`), "", ""},
 		{"bad object end", replace(`"ADR-001"]}`, `"ADR-001"]]`), "", ""},
 		{"bad key syntax", replace(`"paths"`, "paths"), "", ""},
+		{"non-string key", replace(`"paths"`, "true"), "", ""},
+		{"missing colon", replace(`"name":`, `"name"`), "", ""},
+		{"missing comma", replace(`,"paths"`, `"paths"`), "", ""},
 		{"missing final brace", strings.TrimSuffix(doc, "}"), "", ""},
 		{"empty document", "", "", ""},
 		{"trailing data", doc + " {}", "", ""},
 		{"trailing garbage", doc + "!", "", ""},
+		{"name before trailing data", replace(`"a"`, `"Bad"`) + " x", name, "invalid topic name"},
+		{"name before syntax error", strings.TrimSuffix(replace(`"a"`, `"Bad"`), "}"), name, "invalid topic name"},
+		{"name before NaN", replace(`"a","paths":["src/**"]`, `"Bad","paths":[NaN]`), name, "invalid topic name"},
+		{"container before syntax error", replace(`"a"`, "[?]"), name, "string"},
+		{"deep nesting", replace(`"a"`, strings.Repeat("[", 100000)+strings.Repeat("]", 100000)), name, "string"},
 		{"non-object", "[]", "", ""},
 		{"NaN", replace(`"a"`, "NaN"), "", ""},
 		{"Infinity", replace(`"a"`, "Infinity"), "", ""},
 		{"negative Infinity", replace(`"a"`, "-Infinity"), "", ""},
-		{"number", replace(`"a"`, "12"), name, "string"},
-		{"long integer", replace(`"a"`, strings.Repeat("9", 5000)), name, "string"},
-		{"float", replace(`"a"`, "1e9999"), name, "string"},
 		{"bool", replace("[]", "false"), "/standing", ""},
 		{"unexpected container", replace(`"a"`, "{}"), name, ""},
 		{"null root", "null", "", ""},
@@ -222,7 +235,6 @@ func TestCheckADRTopicsParity_Rungs(t *testing.T) {
 		{"null glob", replace(`"src/**"`, "null"), glob, ""},
 		{"null records", replace(`["ADR-001"]`, "null"), "/topics/0/records", ""},
 		{"null id", replace(`"ADR-001"`, "null"), id, ""},
-		{"null standing", replace("[]", "null"), "/standing", ""},
 		{"null standing id", replace("[]", "[null]"), "/standing/0", ""},
 		{"unknown root", replace("[]", `[],"extra":[]`), "", "unknown key"},
 		{"unknown topic key", replace(`"a"`, `"a","extra":[]`), "/topics/0", "unknown key"},
