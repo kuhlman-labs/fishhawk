@@ -2,13 +2,14 @@ id: scenario:issue-5033/check-adr-validates-map-beside-declared-dir
 statement: For records and index.json in a non-default directory (for example <tmp>/governance/decisions), a valid topics.json beside index.json makes scripts/check-adr <tmp>/governance/decisions exit 0. It prints one stdout line naming that topics.json as a valid topic map with its topic and standing counts. Its globs include ones spec.Predicate accepts, such as 'docs/[a-z]*.md' and 'backend/{api,server}/**'. A topics.json placed anywhere other than beside index.json is not read.
 verify_hint: 'CLI: build the nested temp dir, run scripts/check-adr on it, observe exit 0 and the ''topic map valid'' stdout line; move topics.json one level up and observe that the line disappears.'
 steps: 'Posture B: copied the checkout''s docs/adr to /tmp/fhacc/g/governance/decisions. Wrote a valid topics.json beside index.json with two topics, paths ''docs/[a-z]*.md'' and ''backend/{api,server}/**'', covering all 42 ADR-121+ empty-applies_to records, and standing [ADR-120, ADR-097]. Ran scripts/check-adr /tmp/fhacc/g/governance/decisions. Moved topics.json up to /tmp/fhacc/g/governance/ and re-ran. Then put a malformed ''{bad'' topics.json at governance/ and at g/ and re-ran.'
+steps_carried_from: head b032116da6dd1c01f0a3a004a0e730d9f4cbb79a recorded_at 2026-12-13T06:12:06Z
 assertions:
-    expected: exit 0 with the 'topic map valid' line and counts; the line disappears when the map is not beside index.json
-    observed_at_record: 'First run: exit 0, stdout ''check-adr: /tmp/fhacc/g/governance/decisions/topics.json: topic map valid (2 topic(s), 2 standing record(s))'' plus the consistency line. After the move: exit 0 with no topic-map line. With the malformed maps elsewhere: exit 0, not read.'
+    expected: the behavior in the criterion/scenario statement
+    observed_at_record: exit 0 with a "topic map valid (2 topic(s), 2 standing record(s))" line; the line is absent once the map is moved up, and malformed maps elsewhere are ignored
     repro_handle: scripts/check-adr /tmp/fhacc/g/governance/decisions
 origin:
     issue: 5033
     pr: 6361
     run_id: 819b9c33-19c2-42e3-a0c5-5fbf4a2bcdfa
-    head_sha: b032116da6dd1c01f0a3a004a0e730d9f4cbb79a
-    recorded_at: 2026-12-13T06:12:06Z
+    head_sha: b22e330843193b90e251912b4e731d4a977cc5c7
+    recorded_at: 2026-12-13T07:02:49Z

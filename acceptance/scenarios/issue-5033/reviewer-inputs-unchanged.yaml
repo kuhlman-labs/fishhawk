@@ -2,13 +2,14 @@ id: scenario:issue-5033/reviewer-inputs-unchanged
 statement: On the merged tree, catchrategate --print-fingerprint prints the same value as on the PR's merge base (sha256:f25e125bc31a568ac0ab90150aa23a14ba16e620b7cac193dde3a5ef11a5a3b2 at 879f1d83), and catchrategate --decision-record-tripwire exits 0. The PR changes no file under backend/internal/agenteval/, backend/internal/server/ or backend/internal/repodoc/, and neither decisionrecord/assemble.go nor decisionrecord/decisionrecord.go.
 verify_hint: 'CLI from backend/: go run ./internal/agenteval/catchrategate --print-fingerprint on the merge base and the head (compare stdout), then go run ./internal/agenteval/catchrategate --decision-record-tripwire (exit 0); git diff --stat <merge-base> -- the named paths is empty.'
 steps: 'Posture B: extracted 879f1d83 and HEAD b032116d via git archive into /tmp/fhacc/mb and /tmp/fhacc/hd. In each backend/, ran go run ./internal/agenteval/catchrategate --print-fingerprint. In hd/backend, ran go run ./internal/agenteval/catchrategate --decision-record-tripwire. In the sanctioned checkout, ran git diff --stat 879f1d83 HEAD -- backend/internal/agenteval/ backend/internal/server/ backend/internal/repodoc/ backend/internal/decisionrecord/assemble.go backend/internal/decisionrecord/decisionrecord.go.'
+steps_carried_from: head b032116da6dd1c01f0a3a004a0e730d9f4cbb79a recorded_at 2026-12-13T06:12:06Z
 assertions:
-    expected: Identical fingerprint, tripwire exit 0, no change to the named paths
-    observed_at_record: 'Both fingerprints sha256:f25e125bc31a568ac0ab90150aa23a14ba16e620b7cac193dde3a5ef11a5a3b2 (exit 0). Tripwire exit 0: ''frozen tree is selection-equivalent to the live tree''. The diff over the guarded paths is empty.'
+    expected: the behavior in the criterion/scenario statement
+    observed_at_record: fingerprint sha256:f25e125b... identical at the merge base and HEAD; tripwire exit 0; the diff of the named paths is empty
     repro_handle: cd backend && go run ./internal/agenteval/catchrategate --print-fingerprint
 origin:
     issue: 5033
     pr: 6361
     run_id: 819b9c33-19c2-42e3-a0c5-5fbf4a2bcdfa
-    head_sha: b032116da6dd1c01f0a3a004a0e730d9f4cbb79a
-    recorded_at: 2026-12-13T06:12:06Z
+    head_sha: b22e330843193b90e251912b4e731d4a977cc5c7
+    recorded_at: 2026-12-13T07:02:49Z
