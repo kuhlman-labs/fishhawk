@@ -1,0 +1,14 @@
+id: scenario:issue-5160/server-selects-fixup-after-unchanged
+statement: After S1, F and the unchanged-corpus report, GET /v0/runs/{run_id}/audit shows a ci_cancelled park for a required check cancelled at F and none for the same cancellation at S1.
+verify_hint: Use the in-repository harness backend/internal/server/server_test.go TestObserveParkedReview_ReportedHeadProgression/after_unchanged. Inspect the captured HTTP 200 items from GET /v0/runs/{run_id}/audit?category=run_auto_advanced after two observer ticks. Only the F case has exactly one payload with rule ci_cancelled, event naming the check and F, and next_action.action retrigger_ci. The S1 case has zero such parks. Retain the response evidence and fixture caveat.
+steps: From the sanctioned b1a8f3100 checkout run cd backend && go test ./internal/server -count=1 -v -run '^TestObserveParkedReview_ReportedHeadProgression$/^after_unchanged$'. Compare current and previous HTTP 200 run_auto_advanced audit payloads after two ticks for independent settled parked reviews with one cancelled required check and no red verdict. In backend run go test ./internal/webhook -count=1 -v -run '^TestHandle_CIFailureRetry_(SupersededCancellation_RefusedBeforeRetryAccounting|CurrentHeadCancellation_StillRetries)$/^S1_then_F_'. Compare S1 and F without artifact fallback.
+assertions:
+    expected: After two ticks both audit reads show reviews_settled_gate and no ci_failed. Exactly one ci_cancelled for ci_pass at F with retrigger_ci and zero at S1.
+    observed_at_record: TestObserveParkedReview_ReportedHeadProgression/after_unchanged PASS. Both GETs HTTP 200, each with reviews_settled_gate and no ci_failed. One ci_cancelled event named ci_pass at F f100000000000000000000000000000000000f01 and retrigger_ci. Zero parks at S1. TestHandle_CIFailureRetry_SupersededCancellation_RefusedBeforeRetryAccounting/S1_then_F_cancelled_at_S1 and capped variant PASS, check_superseded_by_newer_head with zero child, dispatch or exhaustion. TestHandle_CIFailureRetry_CurrentHeadCancellation_StillRetries/S1_then_F_cancelled_at_F PASS, one child 3395fe4f-516b-4c56-9e78-32d6b2f90618 and one dispatch at def456 (attempt 1).
+    repro_handle: From the sanctioned b1a8f3100 checkout run cd backend && go test ./internal/server -count=1 -v -run '^TestObserveParkedReview_ReportedHeadProgression$/^after_unchanged$'. Compare current and previous HTTP 200 run_auto_advanced audit payloads after two ticks for independent settled parked reviews with one cancelled required check and no red verdict. In backend run go test ./internal/webhook -count=1 -v -run '^TestHandle_CIFailureRetry_(SupersededCancellation_RefusedBeforeRetryAccounting|CurrentHeadCancellation_StillRetries)$/^S1_then_F_'. Compare S1 and F without artifact fallback.
+origin:
+    issue: 5160
+    pr: 6385
+    run_id: dcf22291-61d3-4977-9e31-3af2abd1aa1a
+    head_sha: b1a8f3100fb0e2c8bb6bafa7ec2dce2bbe95ea90
+    recorded_at: 2026-12-14T18:33:17Z

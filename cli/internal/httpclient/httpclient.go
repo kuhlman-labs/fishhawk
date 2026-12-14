@@ -706,12 +706,9 @@ func (c *Client) exportRaw(ctx context.Context, basePath string, p ExportAuditPa
 	}, nil
 }
 
-// RetryStage calls POST /v0/stages/{stage_id}/retry. The response is
-// the post-retry Stage — typically `dispatched` after orchestrator
-// handoff for category A/C, or `awaiting_approval` for the
-// D-timeout path. Server-side rejections (non-failed stage,
-// non-retryable failure category) surface as *APIError with the
-// envelope's code (e.g. `retry_not_applicable`).
+// RetryStage calls POST /v0/stages/{stage_id}/retry for a retryable failed
+// stage or an eligible succeeded acceptance stage. It returns the updated
+// stage or an *APIError carrying the server's refusal code.
 func (c *Client) RetryStage(ctx context.Context, stageID uuid.UUID) (*Stage, error) {
 	var stage Stage
 	if err := c.do(ctx, http.MethodPost, "/v0/stages/"+stageID.String()+"/retry", nil, &stage); err != nil {

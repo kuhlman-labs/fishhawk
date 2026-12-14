@@ -3087,13 +3087,16 @@ func TestAwaitStageToolDescription_NamesCampaignAmendmentRelease(t *testing.T) {
 		}
 	}
 	flat := strings.Join(strings.Fields(strings.ToLower(desc)), " ")
+	if strings.Contains(flat, "fishhawk_await_review, fishhawk_await_audit and fishhawk_run_stage do not carry") {
+		t.Error("obsolete audit/review exclusion in await_stage; update tool descriptions, onboarding, runbook, MCP and runner READMEs and driving-a-run")
+	}
 	for _, want := range []string{
 		"campaign-wide amendment release (#4486)",
 		"pending_amendment_campaign_id",
 		"pending_amendment_run_id names the filing run",
 		"decision_live",
 		"settledness still wins",
-		"fishhawk_await_review, fishhawk_await_audit and fishhawk_run_stage do not carry this release",
+		"fishhawk_await_review", "fishhawk_await_audit", "workspace runs",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("await_stage description must carry %q; got:\n%s", want, desc)

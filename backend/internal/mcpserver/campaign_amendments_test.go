@@ -200,3 +200,19 @@ func TestCampaignAmendmentNextStep_NamesFilingRun(t *testing.T) {
 		}
 	}
 }
+
+func TestCampaignLiveAmendment_ResponseSelection(t *testing.T) {
+	e := campaignAmendmentEntry(uuid.New(), uuid.New(), "issue:123", true)
+	empty, cid := "", uuid.NewString()
+	for _, id := range []*string{nil, &empty, &cid} {
+		page := &runCampaignPendingAmendments{CampaignID: id, Items: []campaignPendingAmendment{e}, Truncated: true}
+		got, c := selectCampaignAmendment(page, nil)
+		if id == &cid {
+			if got == nil || got.Amendment.ID != e.Amendment.ID || c != cid {
+				t.Fatalf("lost truncated sibling %v %q", got, c)
+			}
+		} else if got != nil || c != "" {
+			t.Fatalf("selected orphan %v %q", got, c)
+		}
+	}
+}

@@ -132,6 +132,7 @@ func TestCheck_CancelledAtHead(t *testing.T) {
 		want        bool
 	}{
 		{"cancelled_at_current_head", stagecheck.StateFail, ptr("cancelled"), "abc", "abc", true},
+		{"stale_at_older_head", stagecheck.StateFail, ptr("stale"), "abc", "def", false},
 		{"stale_at_current_head", stagecheck.StateFail, ptr("stale"), "abc", "abc", true},
 		{"cancelled_at_older_head", stagecheck.StateFail, ptr("cancelled"), "abc", "def", false},
 		{"failure_at_current_head", stagecheck.StateFail, ptr("failure"), "abc", "abc", false},
@@ -167,6 +168,7 @@ func TestSupersededByHead(t *testing.T) {
 		want        bool
 	}{
 		{"cancelled_older_head", ptr("cancelled"), "abc", "def", true},
+		{"stale_at_current_head", ptr("stale"), "abc", "abc", false},
 		{"stale_older_head", ptr("stale"), "abc", "def", true},
 		{"cancelled_same_head", ptr("cancelled"), "abc", "abc", false},
 		{"failure_older_head", ptr("failure"), "abc", "def", false},

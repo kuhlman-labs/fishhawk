@@ -31,8 +31,12 @@ import (
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	campaigndb "github.com/kuhlman-labs/fishhawk/backend/internal/campaign/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
+	refinementdb "github.com/kuhlman-labs/fishhawk/backend/internal/refinement/db"
+	repoacldb "github.com/kuhlman-labs/fishhawk/backend/internal/repoacl/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	rundb "github.com/kuhlman-labs/fishhawk/backend/internal/run/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
@@ -11180,7 +11184,7 @@ FROM information_schema.columns WHERE table_name = 'merge_queue_external_advance
 	}
 	wantCols := []string{"id", "account_id", "repo", "base_ref", "observed_tip_sha", "prior_tip_sha", "pr_number", "pr_url",
 		"pushed_commit_sha", "actor", "attribution", "attribution_basis", "attributed_run_id", "window_id",
-		"prescan_read_failed", "delivery_id", "observed_at"}
+		"prescan_read_failed", "delivery_id", "observed_at", "repository_id"}
 	if strings.Join(cols, ",") != strings.Join(wantCols, ",") {
 		t.Fatalf("columns = %v, want %v", cols, wantCols)
 	}
@@ -11317,4 +11321,353 @@ VALUES ('o/r', 'main', 't', 7, 'external', 'merged_by')`); err != nil {
 	if windows != 1 || requests != 1 {
 		t.Errorf("after rolling back 0132: merge_windows rows %d, captain_requests rows %d; want 1 and 1 (untouched)", windows, requests)
 	}
+}
+
+// Keep the observer on another connection so it sees only committed state.
+func repositoryFixture(t *testing.T) (string, *pgx.Conn, *pgx.Conn) {
+	t.Helper()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatal(err)
+	}
+	connect := func() *pgx.Conn {
+		c, err := pgx.Connect(t.Context(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close(context.Background()) })
+		return c
+	}
+	return url, connect(), connect()
+}
+
+func repositoryExec(t *testing.T, c *pgx.Conn, query string, args ...any) {
+	t.Helper()
+	if _, err := c.Exec(t.Context(), query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+}
+
+func repositoryValue[T any](t *testing.T, c *pgx.Conn, query string, args ...any) T {
+	t.Helper()
+	var v T
+	if err := c.QueryRow(t.Context(), query, args...).Scan(&v); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return v
+}
+
+func repositoryReject(t *testing.T, c *pgx.Conn, code, constraint, query string, args ...any) {
+	t.Helper()
+	_, err := c.Exec(t.Context(), query, args...)
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != code || pg.ConstraintName != constraint {
+		t.Fatalf("want %s %s, got %v", code, constraint, err)
+	}
+}
+
+const insertRepository = `INSERT INTO repositories (id, provider, forge_host, forge_repo_id, display_name)
+	VALUES ($1, $2, $3, $4, $5)`
+
+const insertRepositoryName = `INSERT INTO repository_names
+	(provider, forge_host, name_folded, display_name, repository_id, first_seen, verified_at)
+	VALUES ($1, $2, $3, $4, $5, now(), now())`
+
+const insertRepositoryRun = `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, updated_at)
+	VALUES ($1, 'Owner/Repo', 'wf', 'sha', 'cli', '2001-01-01 UTC')`
+
+func TestMigrate_0133_RepositoryIdentity(t *testing.T) {
+	t.Parallel()
+	_, db, read := repositoryFixture(t)
+	ctx := t.Context()
+	id := uuid.New()
+	repositoryExec(t, db, insertRepository, id, "github", "github.com", "42", "Owner/Repo")
+
+	t.Run("shape", func(t *testing.T) {
+		for table, want := range map[string]string{
+			"repositories":     "id uuid,provider text,forge_host text,forge_repo_id text,account_id uuid?,display_name text",
+			"repository_names": "provider text,forge_host text,name_folded text,display_name text,repository_id uuid,first_seen timestamptz,verified_at timestamptz,superseded_at timestamptz?",
+		} {
+			got := repositoryValue[string](t, read, `SELECT coalesce(string_agg(a.attname || ' ' || typ.typname ||
+				CASE WHEN a.attnotnull THEN '' ELSE '?' END, ',' ORDER BY a.attnum), '')
+				FROM pg_attribute a JOIN pg_type typ ON typ.oid = a.atttypid
+				WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped`, table)
+			if got != want {
+				t.Errorf("%s columns = %q, want %q", table, got, want)
+			}
+		}
+		keys := repositoryValue[[]string](t, read, `SELECT array_agg(pg_get_constraintdef(oid) ORDER BY pg_get_constraintdef(oid))
+			FROM pg_constraint WHERE conrelid IN ('repositories'::regclass, 'repository_names'::regclass)
+			AND contype IN ('p','u','f')`)
+		wantKeys := []string{
+			"FOREIGN KEY (repository_id, provider, forge_host) REFERENCES repositories(id, provider, forge_host)",
+			"PRIMARY KEY (id)", "UNIQUE (id, provider, forge_host)", "UNIQUE (provider, forge_host, forge_repo_id)",
+		}
+		if !reflect.DeepEqual(keys, wantKeys) {
+			t.Errorf("identity keys = %v, want %v", keys, wantKeys)
+		}
+		indexes := repositoryValue[[]string](t, read, `SELECT array_agg(indexrelid::regclass::text ORDER BY indexrelid::regclass::text)
+			FROM pg_index WHERE indrelid='repository_names'::regclass AND indisunique AND indisvalid
+			AND pg_get_expr(indpred,indrelid) = '(superseded_at IS NULL)'`)
+		if !reflect.DeepEqual(indexes, []string{"repository_names_live_claim", "repository_names_live_repository"}) {
+			t.Errorf("live unique indexes = %v", indexes)
+		}
+		links := repositoryValue[[]string](t, read, `SELECT array_agg(c.relname::text ORDER BY c.relname)
+			FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+			JOIN pg_constraint fk ON fk.conrelid = c.oid AND fk.conkey = ARRAY[a.attnum]
+			WHERE a.attname = 'repository_id' AND a.atttypid = 'uuid'::regtype AND NOT a.attnotnull AND NOT a.atthasdef
+			AND fk.convalidated AND pg_get_constraintdef(fk.oid) = 'FOREIGN KEY (repository_id) REFERENCES repositories(id)'`)
+		wantLinks := strings.Fields(`alert_incidents campaigns captain_read_watermarks captain_requests crew_messages decision_index
+			merge_base_occupancies merge_candidate_queue_entries merge_queue_external_advances merge_queue_trains merge_queue_verdicts
+			merge_windows refinement_drafts refinement_filing_sessions repo_acl_entries runs specialist_jobs user_report_cursors watch_seats`)
+		if !reflect.DeepEqual(links, wantLinks) {
+			t.Errorf("nullable repository links = %v, want %v", links, wantLinks)
+		}
+	})
+
+	t.Run("lastOwner", func(t *testing.T) {
+		owner, repo := uuid.New(), uuid.New()
+		repositoryExec(t, db, "INSERT INTO accounts (id,account_key) VALUES ($1,'owner')", owner)
+		repositoryExec(t, db, `INSERT INTO repositories (id,provider,forge_host,forge_repo_id,account_id,display_name)
+			VALUES ($1,'github','github.com','99',$2,'Owner/Gone')`, repo, owner)
+		repositoryExec(t, db, "DELETE FROM accounts WHERE id=$1", owner)
+		if !repositoryValue[bool](t, read, "SELECT EXISTS (SELECT FROM repositories WHERE id=$1 AND account_id=$2)", repo, owner) {
+			t.Error("account deletion lost last observed owner")
+		}
+	})
+	t.Run("identity", func(t *testing.T) {
+		repositoryReject(t, db, "23505", "repositories_identity_key", insertRepository, uuid.New(), "github", "github.com", "42", "Owner/Repo")
+		repositoryReject(t, db, "23505", "repositories_pkey", insertRepository, id, "github", "other.example", "43", "Other/Repo")
+		// Equal numeric ids are independent across providers and hosts.
+		repositoryExec(t, db, insertRepository, uuid.New(), "gitlab", "github.com", "42", "Owner/Repo")
+		repositoryExec(t, db, insertRepository, uuid.New(), "github", "git.example:8443", "42", "Owner/Repo")
+	})
+	for _, tc := range []struct{ name, column, provider, host, number, display string }{
+		{"provider", "provider", "other", "github.com", "1", "Owner/Repo"},
+		{"decimal/zero", "forge_repo_id", "github", "github.com", "0", "Owner/Repo"},
+		{"decimal/negative", "forge_repo_id", "github", "github.com", "-1", "Owner/Repo"},
+		{"decimal/leadingZero", "forge_repo_id", "github", "github.com", "01", "Owner/Repo"},
+		{"decimal/node", "forge_repo_id", "github", "github.com", "R_abc", "Owner/Repo"},
+		{"host/empty", "forge_host", "github", "", "1", "Owner/Repo"},
+		{"host/uppercase", "forge_host", "github", "GitHub.com", "1", "Owner/Repo"},
+		{"host/path", "forge_host", "github", "github.com/api", "1", "Owner/Repo"},
+		{"display", "display_name", "github", "github.com", "1", "  "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repositoryReject(t, db, "23514", "repositories_"+tc.column+"_check", insertRepository, uuid.New(), tc.provider, tc.host, tc.number, tc.display)
+		})
+	}
+	t.Run("FK", func(t *testing.T) {
+		runID := uuid.New()
+		repositoryExec(t, db, insertRepositoryRun, runID)
+		repositoryReject(t, db, "23503", "runs_repository_id_fkey", `UPDATE runs SET repository_id=$1 WHERE id=$2`, uuid.New(), runID)
+		repositoryReject(t, db, "23503", "repository_names_route_fkey", insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", uuid.New())
+	})
+	t.Run("crossRoute", func(t *testing.T) {
+		repositoryReject(t, db, "23503", "repository_names_route_fkey", insertRepositoryName, "github", "other.example", "owner/repo", "Owner/Repo", id)
+		repositoryReject(t, db, "23503", "repository_names_route_fkey", insertRepositoryName, "gitlab", "github.com", "owner/repo", "Owner/Repo", id)
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", id)
+		// Roll back the disposable role and its test-only grants together.
+		repositoryExec(t, read, "BEGIN")
+		defer repositoryExec(t, read, "ROLLBACK")
+		role := pgx.Identifier{"probe_" + uuid.NewString()}.Sanitize()
+		repositoryExec(t, read, "CREATE ROLE "+role+" NOSUPERUSER NOBYPASSRLS")
+		repositoryExec(t, read, "GRANT "+role+" TO CURRENT_USER")
+		for _, table := range []string{"repositories", "repository_names"} {
+			closed := repositoryValue[bool](t, read, `SELECT relrowsecurity AND relforcerowsecurity
+				AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid)
+				AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) WHERE grantee <> c.relowner)
+				FROM pg_class c WHERE oid=to_regclass($1)`, table)
+			if !closed {
+				t.Errorf("%s requires ENABLE + FORCE RLS, no policies or grants", table)
+			}
+		}
+		repositoryExec(t, read, "GRANT SELECT ON repositories, repository_names TO "+role)
+		repositoryExec(t, read, "SET LOCAL ROLE "+role)
+		if n := repositoryValue[int](t, read, `SELECT (SELECT count(*) FROM repositories)+(SELECT count(*) FROM repository_names)`); n != 0 {
+			t.Errorf("probe saw %d offline rows", n)
+		}
+	})
+
+	t.Run("scans", func(t *testing.T) {
+		key := uuid.New()
+		repositoryExec(t, db, insertRepositoryRun, key)
+		repositoryExec(t, db, `INSERT INTO campaigns (id,repo,epic_ref) VALUES ($1,'Owner/Repo','issue:1')`, key)
+		repositoryExec(t, db, `INSERT INTO refinement_drafts (id,session_id,brief,draft,repo) VALUES ($1,$1,'brief','{}','Owner/Repo')`, key)
+		repositoryExec(t, db, `INSERT INTO refinement_filing_sessions (draft_id,session_id,repo) VALUES ($1,$1,'Owner/Repo')`, key)
+		repositoryExec(t, db, `INSERT INTO repo_acl_entries (id,provider,subject,repo,permission) VALUES ($1,'github','user','Owner/Repo','read')`, key)
+		check := func(want *uuid.UUID) {
+			assertID := func(table string, got *uuid.UUID, err error) {
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Errorf("%s RepositoryID = %v (%v), want %v", table, got, err, want)
+				}
+			}
+			r, err := rundb.New(read).GetRun(ctx, key)
+			assertID("runs", r.RepositoryID, err)
+			c, err := campaigndb.New(read).GetCampaign(ctx, key)
+			assertID("campaigns", c.RepositoryID, err)
+			d, err := refinementdb.New(read).GetRefinementDraft(ctx, key)
+			assertID("drafts", d.RepositoryID, err)
+			s, err := refinementdb.New(read).GetRefinementFilingSession(ctx, key)
+			assertID("filings", s.RepositoryID, err)
+			a, err := repoacldb.New(read).GetRepoACLEntry(ctx, repoacldb.GetRepoACLEntryParams{Provider: "github", Subject: "user", Repo: "Owner/Repo"})
+			assertID("ACL", a.RepositoryID, err)
+		}
+		check(nil)
+		for _, table := range []string{"runs", "campaigns", "refinement_drafts", "repo_acl_entries"} {
+			repositoryExec(t, db, "UPDATE "+pgx.Identifier{table}.Sanitize()+" SET repository_id=$1 WHERE id=$2", id, key)
+		}
+		repositoryExec(t, db, `UPDATE refinement_filing_sessions SET repository_id=$1 WHERE draft_id=$2`, id, key)
+		check(&id)
+	})
+}
+
+func TestMigrate_0133_RepositoryNamesLiveClaimUnique(t *testing.T) {
+	t.Parallel()
+	_, db, read := repositoryFixture(t)
+	a, b := uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepository, a, "github", "github.com", "1", "Owner/Repo")
+	repositoryExec(t, db, insertRepository, b, "github", "github.com", "2", "owner/repo")
+	repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", a)
+	t.Run("case", func(t *testing.T) {
+		repositoryReject(t, db, "23505", "repository_names_live_claim", insertRepositoryName, "github", "github.com", "owner/repo", "owner/repo", b)
+	})
+	t.Run("wrongFold", func(t *testing.T) {
+		repositoryReject(t, db, "23514", "repository_names_name_folded_check", insertRepositoryName, "github", "github.com", "forged", "owner/repo", b)
+	})
+	t.Run("empty", func(t *testing.T) {
+		repositoryReject(t, db, "23514", "repository_names_name_folded_check", insertRepositoryName, "github", "github.com", "", "", b)
+	})
+	t.Run("secondName", func(t *testing.T) {
+		repositoryReject(t, db, "23505", "repository_names_live_repository", insertRepositoryName, "github", "github.com", "owner/new", "Owner/New", a)
+	})
+	t.Run("otherRoute", func(t *testing.T) {
+		for _, route := range []struct{ provider, host string }{{"github", "git.example:8443"}, {"gitlab", "github.com"}} {
+			id := uuid.New()
+			repositoryExec(t, db, insertRepository, id, route.provider, route.host, "1", "Owner/Repo")
+			repositoryExec(t, db, insertRepositoryName, route.provider, route.host, "owner/repo", "Owner/Repo", id)
+			if got := repositoryValue[string](t, read, `SELECT display_name FROM repository_names WHERE repository_id=$1`, id); got != "Owner/Repo" {
+				t.Errorf("display = %q", got)
+			}
+		}
+	})
+	t.Run("history", func(t *testing.T) {
+		repositoryExec(t, db, `UPDATE repository_names SET superseded_at=verified_at WHERE repository_id=$1`, a)
+		repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "owner/repo", b)
+		repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/new", "Owner/New", a)
+		got := repositoryValue[bool](t, read, `SELECT
+			count(*) FILTER (WHERE repository_id=$1 AND display_name='Owner/Repo' AND superseded_at=first_seen)=1 AND
+			count(*) FILTER (WHERE repository_id=$2 AND display_name='owner/repo' AND superseded_at IS NULL)=1 AND
+			count(*) FILTER (WHERE repository_id=$1 AND display_name='Owner/New' AND superseded_at IS NULL)=1
+			FROM repository_names`, a, b)
+		if !got {
+			t.Error("lost superseded spelling or live replacement")
+		}
+	})
+}
+
+func TestMigrate_0133_RepositoryBindKeepsUpdatedAt(t *testing.T) {
+	t.Parallel()
+	_, db, read := repositoryFixture(t)
+	id, key := uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepository, id, "github", "github.com", "42", "Owner/Repo")
+	repositoryExec(t, db, insertRepositoryRun, key)
+	repositoryExec(t, db, `INSERT INTO campaigns (id,repo,epic_ref,updated_at)
+		VALUES ($1,'Owner/Repo','issue:1','2001-01-01 UTC')`, key)
+	repositoryExec(t, db, `INSERT INTO repo_acl_entries (id,provider,subject,repo,permission,updated_at)
+		VALUES ($1,'github','user','Owner/Repo','read','2001-01-01 UTC')`, key)
+	repositoryExec(t, db, `INSERT INTO merge_candidate_queue_entries (id,run_id,repo,base_ref,state,anchored_head_sha,updated_at)
+		VALUES ($1,$1,'Owner/Repo','main','held','head','2001-01-01 UTC')`, key)
+	repositoryExec(t, db, `INSERT INTO merge_queue_trains (id,repo,base_ref,updated_at)
+		VALUES ($1,'Owner/Repo','main','2001-01-01 UTC')`, key)
+
+	for _, table := range []string{"runs", "campaigns", "repo_acl_entries", "merge_candidate_queue_entries", "merge_queue_trains"} {
+		t.Run(table, func(t *testing.T) {
+			triggers := repositoryValue[[]string](t, read, `SELECT array_agg(tgname::text ORDER BY tgname)
+				FROM pg_trigger WHERE tgrelid=to_regclass($1) AND NOT tgisinternal AND octet_length(tgname)<64
+				AND tgfoid IN ('fishhawk_set_updated_at()'::regprocedure,'fishhawk_keep_repo_bind_time()'::regprocedure)`, table)
+			if !reflect.DeepEqual(triggers, []string{table + "_set_updated_at", "zz_repo_bind_time"}) {
+				t.Errorf("trigger order on %s = %v", table, triggers)
+			}
+			name := pgx.Identifier{table}.Sanitize()
+			before := repositoryValue[string](t, read, "SELECT (to_jsonb(r)-'repository_id')::text FROM "+name+" r WHERE id=$1", key)
+			repositoryExec(t, db, "UPDATE "+name+" SET repository_id=$1 WHERE id=$2", id, key)
+			if !repositoryValue[bool](t, read, `SELECT repository_id IS NOT DISTINCT FROM $1 AND updated_at='2001-01-01 UTC'
+				AND to_jsonb(r)-'repository_id'=$2::jsonb FROM `+name+" r WHERE id=$3", id, before, key) {
+				t.Errorf("%s bind changed clock or row, or missed ID", table)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, set, repo string
+		from, to        *uuid.UUID
+		arg             any
+	}{
+		{"mixed", "repo='Other/Repo', repository_id=$2", "Other/Repo", nil, &id, id},
+		{"ordinary", "repo=$2", "Other/Repo", nil, nil, "Other/Repo"},
+		{"stillNull", "repository_id=$2", "Owner/Repo", nil, nil, nil},
+		{"alreadyBound", "repository_id=$2", "Owner/Repo", &id, &id, id},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := uuid.New()
+			repositoryExec(t, db, `INSERT INTO runs (id,repo,workflow_id,workflow_sha,trigger_source,updated_at,repository_id)
+				VALUES ($1,'Owner/Repo','wf','sha','cli','2001-01-01 UTC',$2)`, runID, tc.from)
+			repositoryExec(t, db, "UPDATE runs SET "+tc.set+" WHERE id=$1", runID, tc.arg)
+			if !repositoryValue[bool](t, read, `SELECT updated_at>'2001-01-01 UTC' AND repo=$2 AND repository_id IS NOT DISTINCT FROM $3
+				FROM runs WHERE id=$1`, runID, tc.repo, tc.to) {
+				t.Errorf("%s clock stalled or changes lost", tc.name)
+			}
+		})
+	}
+}
+
+func TestMigrateDown_RepositoryIdentityReversal(t *testing.T) {
+	t.Parallel()
+	url, db, read := repositoryFixture(t)
+	down := func() {
+		t.Helper()
+		downThrough(t, url, "0133")
+		if !repositoryValue[bool](t, read, `SELECT to_regclass('repositories') IS NULL AND to_regclass('repository_names') IS NULL
+		AND to_regprocedure('fishhawk_keep_repo_bind_time()') IS NULL
+		AND NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public' AND column_name='repository_id')`) {
+			t.Fatal("0133 objects survived reversal")
+		}
+	}
+	down()
+	// Compare the actual pre-up constraints and triggers, including the five
+	// existing setters and watch_seats_immutable, across a populated round trip.
+	schema := func() []string {
+		return repositoryValue[[]string](t, read, `SELECT array_agg(def ORDER BY def) FROM (
+			SELECT conrelid::regclass::text || ':' || conname || ':' || pg_get_constraintdef(oid) AS def
+			FROM pg_constraint WHERE connamespace='public'::regnamespace
+			UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal
+		) catalog`)
+	}
+	before := schema()
+	key, id := uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepositoryRun, key)
+	up := func() {
+		t.Helper()
+		if err := postgres.MigrateUp(url); err != nil {
+			t.Fatal(err)
+		}
+		if !repositoryValue[bool](t, read, `SELECT repo='Owner/Repo' AND repository_id IS NULL AND updated_at='2001-01-01 UTC' FROM runs WHERE id=$1`, key) {
+			t.Fatal("up lost legacy text/time or assigned a binding")
+		}
+	}
+	up()
+	repositoryExec(t, db, insertRepository, id, "github", "github.com", "42", "Owner/Repo")
+	repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", id)
+	repositoryExec(t, db, "UPDATE runs SET repository_id=$1 WHERE id=$2", id, key)
+	down()
+	if !reflect.DeepEqual(before, schema()) {
+		t.Error("0132 constraints or triggers changed")
+	}
+	if !repositoryValue[bool](t, read, `SELECT repo='Owner/Repo' AND updated_at='2001-01-01 UTC' FROM runs WHERE id=$1`, key) {
+		t.Fatal("down changed legacy row")
+	}
+	up()
 }

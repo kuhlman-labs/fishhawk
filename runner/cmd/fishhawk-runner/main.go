@@ -1587,8 +1587,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			acceptanceReplayIn.restoreAuthority = se.restoreAuthority
 		}
 
+		destinations, chatGPT := acceptanceDestinations(os.Getenv, cfg.agent, credIso, egressTargetHosts, cfg.backendURL)
 		proxy, err := egressproxy.Start(egressproxy.Config{
-			AllowHosts: egressproxy.BuildAllowlist(egressTargetHosts, cfg.backendURL),
+			AllowHosts: destinations,
 			Logf: func(format string, args ...any) {
 				_, _ = fmt.Fprintf(logSink,
 					`{"event":"acceptance_egress","run_id":%q,"detail":%q}`+"\n",
@@ -1625,8 +1626,15 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 		sandboxWrapper, sandboxFailReason, sandboxFailDetail := configureAcceptanceNetSandbox(
 			ctx, os.Getenv, proxy.URL(),
-			egressproxy.BuildAllowlist(egressTargetHosts, cfg.backendURL),
+			destinations,
 			credIso, probeNetSandbox, logSink, sandboxExtraOpts...)
+		// ADR-172 disallows the normal env-only fallback for this grant.
+		// On failure the deferred Close runs before any preview or agent spawn.
+		if chatGPT && sandboxFailReason == "" && len(sandboxWrapper) == 0 {
+			sandboxFailReason = "acceptance_net_sandbox_required"
+			sandboxFailDetail = "Codex ChatGPT access requires the OS network sandbox"
+		}
+		_, _ = fmt.Fprintf(logSink, `{"event":"acceptance_codex_chatgpt","granted":%t}`+"\n", chatGPT && sandboxFailReason == "")
 		if sandboxFailReason != "" {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"runner_failed","reason":%q,"category":"C","detail":%q}`+"\n",

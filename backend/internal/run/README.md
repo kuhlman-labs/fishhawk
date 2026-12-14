@@ -551,9 +551,11 @@ The operator recovery verb for a run whose implement stage failed category-B aft
 - Operator-named `add_scope_files` land as a PRE-APPROVED #961 scope-amendment row on the child implement stage (Create + Decide(approved) in the handler — consumed unchanged by `mergeApprovedScopeAmendments` and the runner's pre-commit refresh; `operation:create` entries flow into the #818/#825 gates).
 - Provenance audit: `plan_reused_from` on the child (`{parent_run_id, parent_failure_category, added_paths, source:"operator_recovery", reason}`; internal kind, not an issue-comment surface).
 - Approval carryover: `prompt.go::resolveApprovalConditions` / `resolveApprovalAddScopeFiles` gain a single-level `ParentRunID` fallback (when the run's own lookup is empty and `DecomposedFrom` is nil) so the parent's binding conditions + #824 folded paths reach the recovery (and CI-retry) implement stage; the plan itself resolves via `loadApprovedPlanForRun`'s existing parent walk.
-- `Idempotency-Key` shares the `(repo, key)` keyspace with `POST /v0/runs`. Auth: `write:runs`, same as run create.
+- `Idempotency-Key` shares the `(repo, key)` keyspace with `POST /v0/runs` (ADR-164 D1). Among keyed rows, a start has no `ParentRunID` and a recovery records its immediate parent. A start replays only a start, and a flat recovery replays only a recovery of the same parent (200). Other hits return 409 `idempotency_key_conflict`. This depends on retained lineage because deleting the parent would clear the reference. Both operations require `write:runs`.
 
 ### Decomposition-child in-place recovery (#1081)
+
+An in-place decomposition child re-drive neither checks nor stores `Idempotency-Key`.
 
 When the recover target is itself a failed decomposition CHILD (`DecomposedFrom != nil`), `handleRecoverRun` branches BEFORE the new-child eligibility gate to `handleRecoverDecompositionChild`, which recovers the child IN PLACE rather than minting a new run — the SAME run id, re-opened via `run.RedriveChild` on the shared parent branch (`failed` implement → `pending`, `failed` run → `running`).
 

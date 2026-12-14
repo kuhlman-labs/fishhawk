@@ -129,7 +129,7 @@ An operator fix-up pass MAY RESUME the implement agent's Claude Code session ins
 
 - No MCP token (`acceptance_no_mcp_token` event — ADR-050 #2).
 - `inv.WorkingDir` → a fresh empty `os.MkdirTemp` dir. This is diff-withholding per ADR-049 #4 plus accidental-write hygiene ONLY, not an authority boundary — the boundary is credential-free env + no AGENT commit/push/PR path (the runner's own post-verdict scenario-corpus commit, E72.4 / #3328, runs after the agent has exited, with host credentials the agent never holds).
-- `egressproxy.Start(BuildAllowlist(...))` — a start error fails category-C BEFORE any agent spawn.
+- `acceptanceDestinations` supplies one list to the proxy and OS sandbox. A proxy start error fails before agent spawn. The [Codex host-login grant](../../internal/egressproxy/README.md#codex-host-login) also requires a sandbox wrapper, including in automatic mode.
 - `acceptenv.Env` → `Invocation.BaseEnv` (the `runner/internal/agent` seam): a non-nil BaseEnv REPLACES the `os.Environ()` seed in both the claudecode and codex adapters, with the API-key + `Env` overlays still applied on top; nil preserves the inherit-parent-env behavior byte-for-byte. Since #2894 the non-acceptance spawn is ALSO given a non-nil BaseEnv (`agentenv.Env`, below), so the nil case is no longer a path the runner takes; this acceptance branch's assignment runs later and overwrites it, leaving the acceptance posture byte-for-byte unchanged. Refused passthroughs → `acceptance_env_refused`.
 - `inv.JSONSchema = acceptanceVerdictJSONSchema` (claudecode structured output; other backends use the file fallback).
 
@@ -1768,7 +1768,7 @@ Tests: `scopeamendgrant_test.go` — `TestOutOfScopePathsInVerifyOutput` (the de
 **Stated residuals.**
 
 - An amendment the fix agent files that the operator never decides within the 120 s settle budget (`scopeAmendmentSettleBudget`) is NOT re-detected as #2601-undecided at the iteration boundary — the next iteration verifies without the path and the loop exhausts normally (the #2601 detection runs once, pre-loop). Worst-case verify-fix wall clock grows by up to 120 s × `max_iterations` ONLY when a fix agent leaves a row pending; the ordinary no-pending path pays one list GET per iteration.
-- The #1035 in-band `scope_amendment_pending` watcher is stopped before the loop, so a fix-agent-filed request is visible only via the backend's `await_stage` `amendment_pending`, not the runner log.
+- The #1035 in-band `scope_amendment_pending` watcher is stopped before the loop, so the runner log can miss a fix agent's request. Watch for `amendment_pending` on `fishhawk_await_stage`, `fishhawk_await_children`, `fishhawk_await_audit` or `fishhawk_await_review`. Audit and review also check visible workspace runs after the awaited run and campaign. Coverage is bounded by access, page size and read time. Decide promptly on the filing run with `fishhawk_decide_scope_amendment` and re-arm at the same cursor or stage.
 - The `not_staged` disposition is withheld on the `verifyCmd==""` and `appliedFixup` paths (above), and — once the refold lands — is NOT reachable end to end through the fix loop itself (every approved row's path is folded before the re-commit); it remains the diagnostic for a future regression of the fold and is proven at the unit level on a real repo.
 - `verify_fix_scope_refolded` is recorded in the runner log only (the fold record itself rides the bundle as `scope_amendments_folded`); like the #3320/#3390 lines it is not relayed in-band by `fishhawk-mcp`'s `run_stage` mapper.
 

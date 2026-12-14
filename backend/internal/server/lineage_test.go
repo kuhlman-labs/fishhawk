@@ -184,10 +184,50 @@ func seedRunHeadEntry(au *auditFake, runID uuid.UUID, category, headSHA string, 
 	})
 }
 
-// TestLatestRunHeadSHA covers the server-side resolver (#1682): it returns the
-// newest fixup_pushed head, falls back to the PR-open head with no fix-up,
-// returns (_, false) with no head recorded, and surfaces a read error.
+// The ordinary target agrees with acceptance on shared reports. Only
+// acceptance follows the wider ledger and recorded advances.
 func TestLatestRunHeadSHA(t *testing.T) {
+	ctx := context.Background()
+	id := uuid.New()
+	s1 := ahHead(id, CategoryAcceptanceScenariosPushed, 1, 40, reportS1)
+	f := ahHead(id, "fixup_pushed", 2, 30, reportF)
+	s2 := ahHead(id, CategoryAcceptanceScenariosPushed, 3, 20, reportS2)
+	late := ahHead(id, "pull_request_opened", 4, 10, ahX)
+	for _, tc := range []struct {
+		name                 string
+		rows                 []*audit.Entry
+		recorded, acceptance string
+	}{
+		{"S1", []*audit.Entry{s1}, reportS1, reportS1},
+		{"F", []*audit.Entry{s1, f}, reportF, reportF},
+		{"S2", []*audit.Entry{s1, f, s2}, reportS2, reportS2},
+		{"late PR", []*audit.Entry{s1, f, s2, late}, ahX, ahX},
+		{"conflict", []*audit.Entry{s1, f, ahHead(id, CategoryConflictResolutionPushed, 3, 20, ahC)}, reportF, ahC},
+		{"integration", []*audit.Entry{s1, f, ahIntegration(id, 3, 20, ahF1)}, reportF, ahF1},
+		{"clean rebase", []*audit.Entry{s1, f, ahClean(id, 3, 20, reportF, ahM)}, reportF, ahM},
+		{"verified vouch", []*audit.Entry{s1, f, ahVerifiedVouch(id, 3, reportF, ahV)}, reportF, ahV},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			au := newAuditFake()
+			au.seeded = tc.rows
+			s := New(Config{Addr: "127.0.0.1:0", AuditRepo: au})
+			if got, ok, err := s.latestRunHeadSHA(ctx, id); err != nil || !ok || got != tc.recorded {
+				t.Errorf("latestRunHeadSHA = (%q, %v, %v), want %q", got, ok, err, tc.recorded)
+			}
+			if got, err := s.acceptanceHeadAsOf(ctx, id, 0, false); err != nil || got != tc.acceptance {
+				t.Errorf("acceptanceHeadAsOf = (%q, %v), want %q", got, err, tc.acceptance)
+			}
+		})
+	}
+	t.Run("later read error discards S1", func(t *testing.T) {
+		au := newAuditFake()
+		au.seeded = []*audit.Entry{s1}
+		fault := errors.New("fix-up read failed")
+		s := New(Config{Addr: "127.0.0.1:0", AuditRepo: &categoryErrAudit{auditFake: au, errFor: map[string]error{"fixup_pushed": fault}}})
+		if got, ok, err := s.latestRunHeadSHA(ctx, id); !errors.Is(err, fault) || ok || got != "" {
+			t.Errorf("latestRunHeadSHA = (%q, %v, %v), want only the read error", got, ok, err)
+		}
+	})
 	t.Run("prefers newest fixup_pushed", func(t *testing.T) {
 		runID := uuid.New()
 		au := newAuditFake()

@@ -515,7 +515,7 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/stages/{stage_id}/approvals` | Approve or reject the gate on a stage |
 | `POST` | `/v0/stages/{stage_id}/clarification` | Answer a plan stage parked at awaiting_input |
 | `POST` | `/v0/stages/{stage_id}/revise` | Re-plan a plan stage in place against a binding operator constraint |
-| `POST` | `/v0/stages/{stage_id}/retry` | Retry a failed stage |
+| `POST` | `/v0/stages/{stage_id}/retry` | Retry a failed stage or reopen an eligible acceptance stage |
 | `POST` | `/v0/stages/{stage_id}/acceptance-admission` | Pre-spawn acceptance short-circuit admission |
 | `POST` | `/v0/stages/{stage_id}/fixup` | Route advisory implement-review concerns back to the agent |
 | `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry to the head of its base's line, or directly behind an entry it may never displace |

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1710,20 +1711,21 @@ func localSeamAcceptanceBody(t *testing.T, notes string) []byte {
 // merge-eligible.
 func TestAcceptanceReplayRoundTrip(t *testing.T) {
 	s, runID, acceptanceStageID, priv, _ := newAcceptancePromptServer(t)
-	au := s.cfg.AuditRepo.(*auditFake)
+	ordered := newOrderedAuditFake()
+	s.cfg.AuditRepo = ordered
+	au := ordered.auditFake // retain append-only assertions against the same store
 	rr := s.cfg.RunRepo.(*promptRunRepo)
 	planStageID := rr.stagesByRunID[runID][0].ID
 	const preHead = "1111111111111111111111111111111111111111"
 	const scenarioHead = "3333333333333333333333333333333333333333"
-	base := time.Now().Add(-time.Minute)
-	seedHeadEntry(au, runID, nil, "pull_request_opened", 1, map[string]any{"head_sha": preHead, "branch": "fishhawk/run-x/stage-y", "pr_number": 742})
-	au.seeded[len(au.seeded)-1].Timestamp = base
-	seedHeadEntry(au, runID, &acceptanceStageID, CategoryAcceptanceDispatched, 2, map[string]any{"stage_id": acceptanceStageID.String()})
-	au.seeded[len(au.seeded)-1].Timestamp = base.Add(time.Second)
-	seedHeadEntry(au, runID, &planStageID, "approval_submitted", 3, map[string]any{
+	ordered.seedEntry(runID, "pull_request_opened", map[string]any{"head_sha": preHead, "branch": "fishhawk/run-x/stage-y", "pr_number": 742})
+	dispatch, _ := json.Marshal(map[string]any{"stage_id": acceptanceStageID.String()})
+	ordered.record(runID, &acceptanceStageID, CategoryAcceptanceDispatched, dispatch)
+	approval, _ := json.Marshal(map[string]any{
 		"stage_id": planStageID.String(), "decision": "approve",
 		"retired_scenarios": []retiredScenarioEntry{{ID: "scenario:issue-101/crit-b", Reason: "behaviour replaced", RunID: runID.String(), RetiredAt: "2026-09-12T00:00:00Z"}},
 	})
+	ordered.record(runID, &planStageID, "approval_submitted", approval)
 
 	// 1. Prompt fetch: the full entry + PR 742 + run branch.
 	w := promptRequest(t, s, runID, acceptanceStageID, priv, "")
@@ -2029,7 +2031,7 @@ func TestAcceptanceE2E_VouchThenRedispatch_BindsVouchedHead(t *testing.T) {
 //
 // The ordering S1 < F < anchor #2 is the precondition that makes the binder
 // observable: a resolver that ranks acceptance_scenarios_pushed above
-// fixup_pushed (the pre-#5155 auditcomplete.LatestReportedHeadSHA precedence)
+// fixup_pushed (the pre-#5160 Check Run ordering)
 // answers S1, while the chain-sequence seed answers F. Without the fix-up leg,
 // or with S1 after F, both orderings agree and the test would pass vacuously.
 // The head assertions use t.Errorf so a counterfactual reports the wrong head.
@@ -2162,10 +2164,17 @@ func TestAcceptanceE2E_ScenarioCommitThenFixup_SecondVerdictBindsFixupHead(t *te
 		t.Errorf("second verdict head_sha = %v, want the fix-up head %q it verified, not the prior episode's corpus commit %q", got, headF, headS1)
 	}
 
+	if got, ok, err := seam.s.latestRunHeadSHA(ctx, seam.runID); err != nil || !ok || got != headF {
+		t.Errorf("physical head before S2 = (%q, %v, %v), want F %q", got, ok, err, headF)
+	}
+
 	// 8) The second episode's own corpus commit S2 is a post-verdict descendant:
 	//    verdict #2 stays bound to F and the gate admits.
 	if w := shipPRRequest(t, seam.s, seam.runID, seam.acceptanceID, seam.priv, scenarioPush(headS2, headF), ""); w.Code != http.StatusOK {
 		t.Fatalf("second scenarios-pushed status = %d, want 200:\n%s", w.Code, w.Body.String())
+	}
+	if got, ok, err := seam.s.latestRunHeadSHA(ctx, seam.runID); err != nil || !ok || got != headS2 {
+		t.Errorf("physical head after S2 = (%q, %v, %v), want S2 %q", got, ok, err, headS2)
 	}
 	if got := lastOutcomePayload(t, seam.au, seam.runID)["head_sha"]; got != headF {
 		t.Errorf("verdict #2 head_sha after its own corpus commit = %v, want it still bound to %q", got, headF)
@@ -2182,6 +2191,73 @@ func TestAcceptanceE2E_ScenarioCommitThenFixup_SecondVerdictBindsFixupHead(t *te
 	}
 	if state != acceptanceGatePassed {
 		t.Errorf("acceptanceGateState = %q, want %q", state, acceptanceGatePassed)
+	}
+	// 9) Operator retry must see the pass at F as current despite the physical
+	// tip S2. Without corpus attribution this returns 200 and adds a reopen.
+	outcomes := seam.au.snapshot(seam.runID, CategoryAcceptanceOutcomeRecorded)
+	reports := seam.au.snapshot(seam.runID, CategoryAcceptanceScenariosPushed)
+	reopens := seam.au.snapshot(seam.runID, CategoryAcceptanceReopened)
+	if len(outcomes) != 2 || len(reports) != 2 || len(reopens) != 1 {
+		t.Fatalf("precondition: outcomes/reports/reopens = %d/%d/%d, want 2/2/1", len(outcomes), len(reports), len(reopens))
+	}
+	var report map[string]any
+	if err := json.Unmarshal(reports[1].Payload, &report); err != nil {
+		t.Fatal(err)
+	}
+	if reports[1].StageID == nil || *reports[1].StageID != seam.acceptanceID ||
+		report["head_sha"] != headS2 || report["base_sha"] != headF || headS2 == headF ||
+		anchors[1].Sequence >= outcomes[1].Sequence || outcomes[1].Sequence >= reports[1].Sequence {
+		t.Fatalf("precondition: want dispatch #2 < verdict F < own S2 based on F, got report %+v", report)
+	}
+	stage, err := seam.rr.GetStage(ctx, seam.acceptanceID)
+	if err != nil || stage.State != run.StageStateSucceeded || seam.rr.getRuns[seam.runID].State != run.StateRunning {
+		t.Fatalf("precondition: want succeeded acceptance on a running run, got stage %+v, err %v", stage, err)
+	}
+	// Freeze values too. snapshot returns pointers, so comparing the slices
+	// alone would miss a rewrite of an existing verdict or dispatch anchor.
+	history := func() string {
+		t.Helper()
+		b, err := json.Marshal(seam.au.snapshot(seam.runID, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	beforeRetry := history()
+	w = postRetry(t, seam.s, seam.acceptanceID)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Errorf("corpus-only retry status = %d, want 422 per server/docs/{acceptance,review}.md and docs/api/{v0.openapi.yaml,v0.md}: %s", w.Code, w.Body.String())
+	} else {
+		if code := decodeErrorCode(t, w); code != "retry_not_applicable" {
+			t.Errorf("corpus-only retry code = %q, want retry_not_applicable", code)
+		}
+		var env errorEnvelope
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil || env.Error.Details["stage_id"] != seam.acceptanceID.String() {
+			t.Errorf("corpus-only retry stage_id = %v, decode err %v", env.Error.Details["stage_id"], err)
+		}
+	}
+	stage, err = seam.rr.GetStage(ctx, seam.acceptanceID)
+	if err != nil || stage.ID != seam.acceptanceID || stage.State != run.StageStateSucceeded {
+		t.Errorf("after corpus-only retry: stage = %+v, err %v, want succeeded", stage, err)
+	}
+	if history() != beforeRetry {
+		t.Error("corpus-only retry changed the audit history")
+	}
+	for _, before := range [][]*audit.Entry{outcomes, reports, reopens, anchors} {
+		category := before[0].Category
+		after := seam.au.snapshot(seam.runID, category)
+		if !reflect.DeepEqual(after, before) {
+			t.Errorf("after corpus-only retry: %s rows = %d, want %d with identical entries", category, len(after), len(before))
+		}
+	}
+	if got := lastOutcomePayload(t, seam.au, seam.runID)["head_sha"]; got != headF {
+		t.Errorf("after corpus-only retry: verdict head = %v, want %s", got, headF)
+	}
+	if state, err := seam.s.acceptanceGateState(ctx, seam.rr.getRuns[seam.runID], seam.rr.stagesByRunID[seam.runID]); err != nil || state != acceptanceGatePassed {
+		t.Errorf("after corpus-only retry: gate = %q, err %v, want passed", state, err)
+	}
+	if ref := staleRefusal(); ref != nil {
+		t.Errorf("after corpus-only retry: stale refusal = %+v, want nil", ref)
 	}
 }
 
@@ -2326,5 +2402,139 @@ func TestAcceptanceE2E_FixupDuringInFlightEpisode_VerdictStaleUntilReRun(t *test
 	}
 	if state := gateState(); state != acceptanceGatePassed {
 		t.Errorf("acceptanceGateState after verdict #2 = %q, want %q", state, acceptanceGatePassed)
+	}
+}
+
+func TestAcceptanceE2E_CorpusReportsAroundHeadAdvance(t *testing.T) {
+	const f, s2, s3, g = ahF, ahC, ahS, ahV
+	const branch = "fishhawk/run-x/stage-y"
+	for _, tc := range []struct {
+		name    string
+		advance string
+		reset   bool
+	}{
+		{name: "reports_only"},
+		{name: "verified_vouch_between_reports", advance: CategoryOperatorCommitVouched},
+		{name: "clean_rebase_between_reports", advance: CategoryBranchRebased},
+		{name: "vouch_reset", advance: CategoryOperatorCommitVouched, reset: true},
+		{name: "rebase_reset", advance: CategoryBranchRebased, reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			exampleBytes, _ := readAcceptanceExampleSpec(t)
+			seam := buildLocalAcceptanceSeam(t, exampleBytes)
+			fSeq := seam.au.seedEntry(seam.runID, "pull_request_opened", map[string]any{"head_sha": f, "branch": branch})
+			o := &orchestrator.Orchestrator{Runs: seam.rr, Audit: seam.au}
+			if _, err := o.Advance(ctx, seam.runID); err != nil {
+				t.Fatalf("advance to acceptance: %v", err)
+			}
+			if w := postHostDispatch(t, seam.s, seam.runID, seam.acceptanceID, withHostDispatchOperator); w.Code != http.StatusOK {
+				t.Fatalf("host dispatch status = %d: %s", w.Code, w.Body)
+			}
+			seam.rr.getStages[seam.acceptanceID].State = run.StageStateSucceeded
+			if w := shipAcceptanceRequest(t, seam.s, seam.runID, seam.acceptanceID, seam.priv,
+				localSeamAcceptanceBody(t, "passed at F"), ""); w.Code != http.StatusCreated {
+				t.Fatalf("ship acceptance status = %d: %s", w.Code, w.Body)
+			}
+
+			push := func(head, base string) {
+				t.Helper()
+				payload, err := json.Marshal(map[string]any{
+					"outcome": CategoryAcceptanceScenariosPushed, "branch": branch, "head_sha": head,
+					"base_sha": base, "scenario_ids": []string{"scenario:issue-101/crit-a"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if w := shipPRRequest(t, seam.s, seam.runID, seam.acceptanceID, seam.priv, payload, ""); w.Code != http.StatusOK {
+					t.Fatalf("scenarios-pushed %s status = %d: %s", head, w.Code, w.Body)
+				}
+			}
+			push(s2, f)
+			push(s2, f)
+			first := seam.au.snapshot(seam.runID, CategoryAcceptanceScenariosPushed)
+			if len(first) != 1 {
+				t.Fatalf("after S2 replay: report count = %d, want 1", len(first))
+			}
+
+			base := s2
+			var steps []int64
+			switch tc.advance {
+			case CategoryOperatorCommitVouched:
+				row := ahVerifiedVouch(seam.runID, 0, s2, g)
+				steps = append(steps, seam.au.record(seam.runID, nil, row.Category, row.Payload))
+				base = g
+			case CategoryBranchRebased:
+				row := ahClean(seam.runID, 0, 0, s2, g)
+				steps = append(steps, seam.au.record(seam.runID, nil, row.Category, row.Payload))
+				base = g
+			}
+			if tc.reset {
+				row := ahReset(seam.runID, 0, g, s2)
+				steps = append(steps, seam.au.record(seam.runID, nil, row.Category, row.Payload))
+				base = s2
+			}
+			push(s3, base)
+			outcomes := seam.au.snapshot(seam.runID, CategoryAcceptanceOutcomeRecorded)
+			anchors := seam.au.snapshot(seam.runID, CategoryAcceptanceDispatched)
+			reports := seam.au.snapshot(seam.runID, CategoryAcceptanceScenariosPushed)
+			if len(outcomes) != 1 || len(anchors) != 1 || len(reports) != 2 {
+				t.Fatalf("precondition: outcomes/anchors/reports = %d/%d/%d, want 1/1/2", len(outcomes), len(anchors), len(reports))
+			}
+			if got := lastOutcomePayload(t, seam.au, seam.runID)["head_sha"]; got != f {
+				t.Fatalf("precondition: verdict head = %v, want %s", got, f)
+			}
+			if n := len(seam.au.snapshot(seam.runID, CategoryAcceptanceReopened)); n != 0 {
+				t.Fatalf("precondition: automatic reopen count = %d, want 0", n)
+			}
+			for i, want := range []struct{ head, base string }{{s2, f}, {s3, base}} {
+				var payload map[string]any
+				e := reports[i]
+				if err := json.Unmarshal(e.Payload, &payload); err != nil || e.StageID == nil || *e.StageID != seam.acceptanceID ||
+					payload["head_sha"] != want.head || payload["base_sha"] != want.base {
+					t.Fatalf("precondition: report %d = %+v, stage %v, err %v, want %s based on %s", i, payload, e.StageID, err, want.head, want.base)
+				}
+			}
+			seqs := []int64{fSeq, anchors[0].Sequence, outcomes[0].Sequence, reports[0].Sequence}
+			seqs = append(seqs, steps...)
+			seqs = append(seqs, reports[1].Sequence)
+			for i := 1; i < len(seqs); i++ {
+				if seqs[i-1] >= seqs[i] {
+					t.Fatalf("precondition: audit rows out of order: %v", seqs)
+				}
+			}
+
+			wantStatus, wantState, wantReopens := http.StatusUnprocessableEntity, run.StageStateSucceeded, 0
+			if tc.advance != "" && !tc.reset {
+				wantStatus, wantState, wantReopens = http.StatusOK, run.StageStatePending, 1
+			}
+			w := postRetry(t, seam.s, seam.acceptanceID)
+			if w.Code != wantStatus {
+				t.Errorf("retry status = %d, want %d: %s", w.Code, wantStatus, w.Body)
+			}
+			if w.Code == http.StatusUnprocessableEntity {
+				if code := decodeErrorCode(t, w); code != "retry_not_applicable" {
+					t.Errorf("retry code = %q, want retry_not_applicable", code)
+				}
+			}
+			stage, err := seam.rr.GetStage(ctx, seam.acceptanceID)
+			if err != nil || stage.State != wantState {
+				t.Errorf("stage state = %v, err %v, want %q", stage, err, wantState)
+			}
+			reopens := seam.au.snapshot(seam.runID, CategoryAcceptanceReopened)
+			if len(reopens) != wantReopens {
+				t.Errorf("reopen rows = %d, want %d", len(reopens), wantReopens)
+			}
+			for _, entry := range reopens {
+				if entry.StageID == nil || *entry.StageID != seam.acceptanceID || entry.Sequence <= reports[1].Sequence {
+					t.Errorf("reopen is not scoped to acceptance after S3: %+v", entry)
+				}
+			}
+			for _, before := range [][]*audit.Entry{outcomes, reports, anchors} {
+				if after := seam.au.snapshot(seam.runID, before[0].Category); !reflect.DeepEqual(after, before) {
+					t.Errorf("after retry: %s rows = %d, want %d with identical entries", before[0].Category, len(after), len(before))
+				}
+			}
+		})
 	}
 }

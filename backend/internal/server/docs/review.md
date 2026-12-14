@@ -2095,10 +2095,14 @@ appended before the pass's slice rows, so the last slice merge stays newest). Or
 not timestamp — the fan-in writes these within one pass, and the dispatch-anchored
 caller compares against a sequence anchor.
 
-Since #4874 the fallback is no longer subordinate: acceptance resolves its head
-through ONE resolver, `acceptanceHeadAsOf` (`acceptance_head.go`), and the
-expected head, the verdict's validated head and Option C's current head all
-read it. Its properties:
+`acceptanceHeadAsOf` resolves the physical head for the prompt and the
+dispatch-bounded head for the verdict. Option C uses `acceptanceRetryHead`
+with the same seed selectors and walk. It walks each interval between valid
+seeds and retains the comparison across own post-verdict scenario reports
+unless an advance moves the walked head away from the report's SHA.
+[#5161](https://github.com/kuhlman-labs/fishhawk/issues/5161).
+
+Physical resolver properties:
 
 - **Seed by CHAIN SEQUENCE across both sets.** It ALWAYS reads the five
   `lineageLedgerCategories` rows and the run's own `integration_commit_recorded`
@@ -2144,12 +2148,17 @@ read it. Its properties:
   empty answer returns `("", false)`, which the clamp below records as
   `undecidable(head_unresolved)`.
 
-Residuals, none of them fixed here. The `fishhawk_audit_complete` Check Run's
-publisher still resolves `auditcomplete.LatestReportedHeadSHA`'s category
-precedence, so after a clean rebase it can target the pre-rebase ledger head;
-that is a source-read contract gap tracked by
-[#5087](https://github.com/kuhlman-labs/fishhawk/issues/5087), not a reproduced
-incident. The prompt resolves unbounded while the verdict binds at the anchor,
+The ordinary `fishhawk_audit_complete` publisher, server and webhook retry
+reader use the greatest audit sequence across scenario, fix-up, child and
+PR-open reports (#5160). A late PR-open report can displace even a confirmed
+push without a corresponding live advance. Agreement with acceptance ends at
+the shared rows. A conflict or fan-in merge, clean rebase, reset or verified
+vouch can leave the ordinary target behind the live head and block merge
+([#5087](https://github.com/kuhlman-labs/fishhawk/issues/5087)).
+ADR-090 A2 computes state against the live head. Only specific publish paths
+supply a head override (#4397).
+
+The prompt resolves unbounded while the verdict binds at the anchor,
 so a head recorded between dispatch and prompt fetch can be served while the
 verdict names the older head
 ([#5082](https://github.com/kuhlman-labs/fishhawk/issues/5082)). A
@@ -2163,8 +2172,8 @@ does not advance the acceptance head, by design; a server-verified vouch does
 The #4673 corpus-commit contract (a verdict binds the pre-corpus head, and after a
 fix-up the fix-up head, never the prior episode's scenario commit), its
 determination, why merge readiness runs no ancestor-or-equal check, and the
-residuals it added ([#5160](https://github.com/kuhlman-labs/fishhawk/issues/5160),
-[#5161](https://github.com/kuhlman-labs/fishhawk/issues/5161)) are in
+resolved Check Run example (#5160) and corpus-only retry refusal (#6379)
+are in
 [acceptance.md § "Verdict head binding"](acceptance.md#verdict-head-binding-1682-4874-4673).
 
 **Anchor provenance and the retained sequence bound (E64.53 / #3174).** The

@@ -66,7 +66,7 @@ const createRefinementDraft = `-- name: CreateRefinementDraft :one
 
 INSERT INTO refinement_drafts (id, session_id, brief, draft, model, origin, account_id, repo)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, session_id, brief, draft, model, created_at, origin, account_id, repo
+RETURNING id, session_id, brief, draft, model, created_at, origin, account_id, repo, repository_id
 `
 
 type CreateRefinementDraftParams struct {
@@ -107,6 +107,7 @@ func (q *Queries) CreateRefinementDraft(ctx context.Context, arg CreateRefinemen
 		&i.Origin,
 		&i.AccountID,
 		&i.Repo,
+		&i.RepositoryID,
 	)
 	return i, err
 }
@@ -149,7 +150,7 @@ const createRefinementFilingSession = `-- name: CreateRefinementFilingSession :o
 
 INSERT INTO refinement_filing_sessions (draft_id, session_id, repo)
 VALUES ($1, $2, $3)
-RETURNING draft_id, session_id, repo, created_at, completed_at
+RETURNING draft_id, session_id, repo, created_at, completed_at, repository_id
 `
 
 type CreateRefinementFilingSessionParams struct {
@@ -170,12 +171,13 @@ func (q *Queries) CreateRefinementFilingSession(ctx context.Context, arg CreateR
 		&i.Repo,
 		&i.CreatedAt,
 		&i.CompletedAt,
+		&i.RepositoryID,
 	)
 	return i, err
 }
 
 const getRefinementDraft = `-- name: GetRefinementDraft :one
-SELECT id, session_id, brief, draft, model, created_at, origin, account_id, repo FROM refinement_drafts WHERE id = $1
+SELECT id, session_id, brief, draft, model, created_at, origin, account_id, repo, repository_id FROM refinement_drafts WHERE id = $1
 `
 
 func (q *Queries) GetRefinementDraft(ctx context.Context, id uuid.UUID) (RefinementDraft, error) {
@@ -191,12 +193,13 @@ func (q *Queries) GetRefinementDraft(ctx context.Context, id uuid.UUID) (Refinem
 		&i.Origin,
 		&i.AccountID,
 		&i.Repo,
+		&i.RepositoryID,
 	)
 	return i, err
 }
 
 const getRefinementFilingSession = `-- name: GetRefinementFilingSession :one
-SELECT draft_id, session_id, repo, created_at, completed_at FROM refinement_filing_sessions WHERE draft_id = $1
+SELECT draft_id, session_id, repo, created_at, completed_at, repository_id FROM refinement_filing_sessions WHERE draft_id = $1
 `
 
 func (q *Queries) GetRefinementFilingSession(ctx context.Context, draftID uuid.UUID) (RefinementFilingSession, error) {
@@ -208,6 +211,7 @@ func (q *Queries) GetRefinementFilingSession(ctx context.Context, draftID uuid.U
 		&i.Repo,
 		&i.CreatedAt,
 		&i.CompletedAt,
+		&i.RepositoryID,
 	)
 	return i, err
 }
@@ -248,7 +252,7 @@ func (q *Queries) ListRefinementDecisionsForSession(ctx context.Context, session
 }
 
 const listRefinementDraftsForSession = `-- name: ListRefinementDraftsForSession :many
-SELECT id, session_id, brief, draft, model, created_at, origin, account_id, repo FROM refinement_drafts
+SELECT id, session_id, brief, draft, model, created_at, origin, account_id, repo, repository_id FROM refinement_drafts
 WHERE session_id = $1
 ORDER BY created_at ASC
 `
@@ -272,6 +276,7 @@ func (q *Queries) ListRefinementDraftsForSession(ctx context.Context, sessionID 
 			&i.Origin,
 			&i.AccountID,
 			&i.Repo,
+			&i.RepositoryID,
 		); err != nil {
 			return nil, err
 		}

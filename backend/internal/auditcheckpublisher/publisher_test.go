@@ -1230,9 +1230,7 @@ func (r *episodeCalls) recoveredCalls() []episodeCall {
 	return append([]episodeCall{}, r.recovered...)
 }
 
-// TestPublish_PrefersFixupPushedHeadOverArtifact proves the #1682 head
-// resolver: with an Audit dep wired, findHeadSHA targets the newest
-// fixup_pushed head, NOT the stale PR-open artifact head.
+// Keep state constant so only the recorded target can cause a new post.
 func TestPublish_PrefersFixupPushedHeadOverArtifact(t *testing.T) {
 	runID := uuid.New()
 	implID := uuid.New()
@@ -1244,30 +1242,44 @@ func TestPublish_PrefersFixupPushedHeadOverArtifact(t *testing.T) {
 			{ID: implID, Type: run.StageTypeImplement, RunID: runID},
 		}},
 	}
-	// The PR-open artifact records the STALE head; a later fix-up pushed a new one.
 	repoArts := &fakeArtifacts{byStage: map[uuid.UUID][]*artifact.Artifact{
-		implID: {prArtifact(implID, "stalehead")},
+		implID: {prArtifact(implID, "H")},
 	}}
-	aud := &fakeAuditReader{byCat: map[string][]*audit.Entry{
-		"pull_request_opened": {headEntry("pull_request_opened", "stalehead", 1)},
-		"fixup_pushed":        {headEntry("fixup_pushed", "freshhead", 5)},
-	}}
-	gh := &fakeGitHub{}
-	pub := auditcheckpublisher.New(auditcheckpublisher.Deps{
-		GitHub: gh, Runs: repoRuns, Artifacts: repoArts, Audit: aud,
-		ExternalURL: "https://app.fishhawk.example.com",
-	})
-	if pub == nil {
-		t.Fatal("publisher nil")
-	}
-	if _, err := pub.Publish(context.Background(), runID, stagecheck.StatePass, nil); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	if len(gh.calls) != 1 {
-		t.Fatalf("expected 1 call, got %d", len(gh.calls))
-	}
-	if got := gh.calls[0].params.HeadSHA; got != "freshhead" {
-		t.Errorf("head_sha = %q; want the newest fixup_pushed head %q", got, "freshhead")
+	for name, throughS2 := range map[string]bool{"F_to_P": false, "F_to_S2_to_P": true} {
+		t.Run(name, func(t *testing.T) {
+			aud := &fakeAuditReader{byCat: map[string][]*audit.Entry{
+				"pull_request_opened": {headEntry("pull_request_opened", "H", 1)},
+			}}
+			gh := &fakeGitHub{}
+			pub := auditcheckpublisher.New(auditcheckpublisher.Deps{
+				GitHub: gh, Runs: repoRuns, Artifacts: repoArts, Audit: aud,
+				ExternalURL: "https://app.fishhawk.example.com",
+			})
+			publish := func(category, want string, seq int64, wantPublished bool) {
+				t.Helper()
+				if category != "" {
+					aud.byCat[category] = append(aud.byCat[category], headEntry(category, want, seq))
+				}
+				count := len(gh.calls)
+				if wantPublished {
+					count++
+				}
+				published, err := pub.Publish(context.Background(), runID, stagecheck.StatePass, nil)
+				if err != nil || published != wantPublished || len(gh.calls) != count {
+					t.Fatalf("%s: published=%v err=%v calls=%d, want published=%v calls=%d", want, published, err, len(gh.calls), wantPublished, count)
+				}
+				if got := gh.calls[count-1].params.HeadSHA; got != want {
+					t.Errorf("posted at %q, want %q", got, want)
+				}
+			}
+			publish("acceptance_scenarios_pushed", "S1", 2, true)
+			publish("fixup_pushed", "F", 3, true)
+			publish("", "F", 0, false)
+			if throughS2 {
+				publish("acceptance_scenarios_pushed", "S2", 4, true)
+			}
+			publish("pull_request_opened", "P", 5, true)
+		})
 	}
 }
 

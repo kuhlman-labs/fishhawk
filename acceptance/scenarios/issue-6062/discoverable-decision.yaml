@@ -1,0 +1,14 @@
+id: scenario:issue-6062/discoverable-decision
+statement: The MCP tool listing advertises amendment_pending on audit and review. The stage description includes those waits, and fishhawk://runbook describes the decision and re-arm procedure for all four blocking run awaits.
+verify_hint: Inspect the repository-local in-memory MCP tools/list results in TestAwaitAmendment_ToolDescriptions and TestAwaitStageToolDescription_NamesCampaignAmendmentRelease and the resources/read response for fishhawk://runbook in TestOnboarding_RunbookResourceListedAndReadable.
+steps: POST /v0/dev/fixtures with scenario trace-upload-target. Use returned run R. POST {} to /v0/runs/R/signing-key. Sign {} via POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key. POST {} with X-Fishhawk-Signature to /v0/runs/R/mcp-token and use the returned bearer. POST JSON-RPC to /mcp with Mcp-Method matching the method, MCP-Protocol-Version 2026-07-28, Accept application/json and text/event-stream, and params._meta keys prefixed io.modelcontextprotocol/ for protocolVersion, clientCapabilities {} and clientInfo with name and version. Check tools/list descriptions for fishhawk_await_audit, fishhawk_await_review and fishhawk_await_stage. Call resources/read with uri and Mcp-Name fishhawk://runbook. Read Scope-amendment decide / naming flow.
+assertions:
+    expected: Audit and review advertise amendment_pending, stage names both waits and the runbook explains deciding and re-arming all four.
+    observed_at_record: Live tools/list named amendment_pending and the decision tool on audit and review. Stage named both. The runbook named all four, the filing run, immediate repeat and the original cursor or stage after decision.
+    repro_handle: POST /v0/dev/fixtures with scenario trace-upload-target. Use returned run R. POST {} to /v0/runs/R/signing-key. Sign {} via POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key. POST {} with X-Fishhawk-Signature to /v0/runs/R/mcp-token and use the returned bearer. POST JSON-RPC to /mcp with Mcp-Method matching the method, MCP-Protocol-Version 2026-07-28, Accept application/json and text/event-stream, and params._meta keys prefixed io.modelcontextprotocol/ for protocolVersion, clientCapabilities {} and clientInfo with name and version. Check tools/list descriptions for fishhawk_await_audit, fishhawk_await_review and fishhawk_await_stage. Call resources/read with uri and Mcp-Name fishhawk://runbook. Read Scope-amendment decide / naming flow.
+origin:
+    issue: 6062
+    pr: 6378
+    run_id: 2cf42a2f-96fd-4547-926d-aa282bc860b8
+    head_sha: 3cb14c88c115021c8f1e2215cea82ce48eb72e38
+    recorded_at: 2026-12-14T18:38:32Z
