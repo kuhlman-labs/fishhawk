@@ -205,7 +205,9 @@ func (p *amendmentProbe) priority(ctx context.Context, classified map[uuid.UUID]
 		return nil, !p.refused
 	case status != http.StatusOK || err != nil || page.RunID != p.anchor.String() || page.Items == nil:
 		return nil, false
-	case page.CampaignID == nil && len(page.Items) != 0 || page.CampaignID != nil && strings.TrimSpace(*page.CampaignID) == "":
+	case page.CampaignID == nil && len(page.Items) != 0:
+		return nil, false
+	case page.CampaignID != nil && (len(*page.CampaignID) != 36 || uuid.Validate(*page.CampaignID) != nil):
 		return nil, false
 	}
 	p.refused = false

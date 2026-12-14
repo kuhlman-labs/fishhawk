@@ -270,6 +270,10 @@ func (f *amendmentFixture) finished(got map[string]any) {
 		}
 	} else {
 		f.ordinary(got, "complete")
+		reviews, _ := got["reviews"].([]any)
+		if len(reviews) != 1 || reviews[0].(map[string]any)["verdict"] != "approve" {
+			f.t.Fatalf("want one approve verdict, got %v", got["reviews"])
+		}
 	}
 }
 
@@ -820,7 +824,7 @@ func TestAwaitAmendment_RefusalBody(t *testing.T) {
 }
 
 func TestAwaitAmendment_RefusalRecovery(t *testing.T) {
-	for _, mode := range []string{"transient", "omitted", "malformed", "refresh"} {
+	for _, mode := range []string{"transient", "omitted", "malformed", "invalid_id", "nonhex_id", "compact_id", "refresh"} {
 		t.Run(mode, func(t *testing.T) {
 			bothAmendments(t, func(f *amendmentFixture) {
 				f.r.reviewPollInterval = 3 * time.Second
@@ -829,6 +833,11 @@ func TestAwaitAmendment_RefusalRecovery(t *testing.T) {
 				if mode == "refresh" {
 					want = f.peer("running")
 				}
+				badID := map[string]string{
+					"invalid_id": "invalid",
+					"nonhex_id":  "z" + f.cid[1:],
+					"compact_id": strings.ReplaceAll(f.cid, "-", ""),
+				}[mode]
 				start := time.Now()
 				f.hook = func(r *http.Request, n int) (*http.Response, error) {
 					if r.URL.Path == "/v0/attention" && mode == "refresh" && n == 2 {
@@ -851,6 +860,9 @@ func TestAwaitAmendment_RefusalRecovery(t *testing.T) {
 						if mode == "malformed" {
 							return amendmentResponse(200, "{"), nil
 						}
+						if badID != "" {
+							return amendmentResponse(200, fmt.Sprintf(`{"run_id":%q,"campaign_id":%q,"items":[]}`, f.anchor, badID)), nil
+						}
 						return amendmentResponse(503, "{}"), nil
 					case 4:
 						// Only the preceding explicit null can authorize a
@@ -859,7 +871,7 @@ func TestAwaitAmendment_RefusalRecovery(t *testing.T) {
 							return amendmentResponse(503, "{}"), nil
 						}
 					case 3:
-						if mode == "omitted" || mode == "malformed" {
+						if mode == "omitted" || mode == "malformed" || badID != "" {
 							return amendmentResponse(503, "{}"), nil
 						}
 					}
