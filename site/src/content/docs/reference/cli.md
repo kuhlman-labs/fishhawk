@@ -40,7 +40,7 @@ Every command below is rendered from the `cli/internal/cmdinfo` inventory, which
 | `fishhawk run list` | — | List runs with optional filters. |
 | `fishhawk run cancel` | `<run-id>` | Cancel an in-flight run. |
 | `fishhawk run open` | `<run-id>` | Open a run's detail page in the browser. |
-| `fishhawk run retry` | `<stage-id>` | Retry a failed stage (takes a stage id, not a run id). |
+| `fishhawk run retry` | `<stage-id>` | Retry a failed stage or reopen an eligible acceptance stage. |
 | `fishhawk run watch` | `<run-id>` | Block until a stage settles. |
 | `fishhawk plan approve` | `<run-id>` | Approve the plan stage on a run. |
 | `fishhawk plan reject` | `<run-id>` | Reject the plan stage on a run (category-D failure). |

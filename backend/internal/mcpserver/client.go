@@ -2612,10 +2612,9 @@ type createRunRequest struct {
 }
 
 // StartRunParams is the typed input the apiClient takes for run
-// creation. `IdempotencyKey` is optional and travels in the HTTP
-// header per the backend's E8.2 contract — when set, a previously-
-// created run with the same `(repo, key)` returns 200 instead of a
-// fresh 201.
+// creation. The optional Idempotency-Key header replays a previous
+// start in this repository (200). A recovery holding the key yields
+// 409 idempotency_key_conflict without disclosing the key or run IDs.
 //
 // RunnerKind / WorkflowSpec / IssueContext mirror the CLI's
 // CreateRunInput surface (#411, #415, ADR-022) so an agent calling
@@ -6288,8 +6287,10 @@ type recoverRunRequest struct {
 }
 
 // RecoverRunParams bundles the inputs to RecoverRun. IdempotencyKey
-// travels in the HTTP header per the backend's E8.2 contract, same
-// keyspace as StartRun.
+// shares the repository keyspace with StartRun. For a new recovery run,
+// only the same immediate parent can replay. A start or a different
+// parent yields 409 idempotency_key_conflict. An in-place decomposition
+// child re-drive neither checks nor stores the key.
 type RecoverRunParams struct {
 	ParentRunID      uuid.UUID
 	AddScopeFiles    []RecoverScopePath
@@ -6299,10 +6300,9 @@ type RecoverRunParams struct {
 	IdempotencyKey   string
 }
 
-// RecoverRun mints a category-B recovery run via
-// `POST /v0/runs/{run_id}/recover` (#978). Returns the created (or
-// replayed) child run plus an `idempotent` flag mirroring StartRun.
-// 4xx surfaces as *apiError; the tool layer maps the codes:
+// RecoverRun returns the created, replayed or re-opened child from
+// `POST /v0/runs/{run_id}/recover` (#978). Only a replay is idempotent.
+// The tool wraps *apiError for idempotency_key_conflict and maps these codes:
 //   - 404 run_not_found
 //   - 409 recovery_not_eligible (plan not succeeded / implement not
 //     failed category-B)
@@ -6336,7 +6336,7 @@ func (c *apiClient) RecoverRun(ctx context.Context, p RecoverRunParams) (*Run, b
 	if err != nil {
 		return nil, false, err
 	}
-	// 200 = idempotent replay; 201 = newly created. Both are success.
+	// 200 replays a recovery. A 201 creates a child or re-opens one in place.
 	return &run, status == http.StatusOK, nil
 }
 

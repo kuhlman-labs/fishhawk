@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +25,67 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
+
+func keyedRunResponse(t *testing.T, w *httptest.ResponseRecorder, status int) runResponse {
+	t.Helper()
+	var resp runResponse
+	if w.Code != status || json.Unmarshal(w.Body.Bytes(), &resp) != nil || resp.ID == uuid.Nil {
+		t.Fatalf("got %d %s, want %d with a run ID", w.Code, w.Body, status)
+	}
+	return resp
+}
+
+// The second request must neither replay the occupant nor change any state.
+// Only the server log may identify the occupant.
+func checkRunKeyConflict(t *testing.T, s *Server, rr *recoverRepo, sa *fakeScopeAmendmentRepo, au *recoverAuditRepo, key string, original, conflict func() *httptest.ResponseRecorder) {
+	t.Helper()
+	first := keyedRunResponse(t, original(), http.StatusCreated)
+	counts := func() [5]int {
+		return [5]int{len(rr.runs), len(rr.stagesByID), len(sa.rows), len(au.appended), len(au.globalAppended)}
+	}
+	before := counts()
+	var logs bytes.Buffer
+	s.cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	w := conflict()
+	var env errorEnvelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusConflict || env.Error.Code != "idempotency_key_conflict" {
+		t.Fatalf("got %d code=%q, want 409 idempotency_key_conflict: %s", w.Code, env.Error.Code, w.Body)
+	}
+	if !strings.Contains(env.Error.Message, "fresh key") || !strings.Contains(env.Error.Message, "original") {
+		t.Errorf("missing retry remedy: %s", w.Body)
+	}
+	// Allow only error.code and error.message, even if a run is nested.
+	var body map[string]map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || len(body) != 1 || len(body["error"]) != 2 || strings.Contains(w.Body.String(), key) {
+		t.Errorf("unsanitized conflict: %s", w.Body)
+	}
+	for id := range rr.runs {
+		if strings.Contains(w.Body.String(), id.String()) {
+			t.Errorf("conflict exposed a run ID: %s", w.Body)
+		}
+	}
+	rec := soleLogRecord(t, &logs, "http error response")
+	if rec["code"] != "idempotency_key_conflict" || rec["cause"] != "occupant_run_id="+first.ID.String() || strings.Contains(logs.String(), key) {
+		t.Errorf("want server-only occupant attribution without the key: %s", &logs)
+	}
+	if after := counts(); after != before {
+		t.Errorf("run, stage, amendment, run/global audit counts changed: %v -> %v", before, after)
+	}
+	bound, err := rr.GetRunByIdempotencyKey(t.Context(), "x/y", key)
+	if err != nil || bound.ID != first.ID {
+		t.Fatalf("lost original key binding %s: %v, %v", first.ID, bound, err)
+	}
+	// A second lookup on the legitimate retry would return a different
+	// row. Project the exact run whose lineage passed the check.
+	rr.keyLookups = 0
+	rr.repeatKeyHit = &run.Run{ID: uuid.New(), Repo: bound.Repo}
+	if replay := keyedRunResponse(t, original(), http.StatusOK); replay.ID != first.ID {
+		t.Errorf("retry returned %s, want %s", replay.ID, first.ID)
+	}
+}
 
 // modelPolicySpecYAML is delegationSpecYAML's shape plus a workflow-level
 // operator_agent.model_policy block (#1421) so the spec→delegation→wire

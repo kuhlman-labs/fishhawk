@@ -1842,7 +1842,8 @@ Notes:
   It is WRITTEN by TWO sites, both re-opening a settled acceptance stage:
   (1) the retry handler's acceptance-reopen branch
   (`server/retry.go::retryAcceptanceOutcomeUnknown`) when an operator re-opens
-  an acceptance stage that settled `succeeded` with no recorded verdict; and
+  a succeeded acceptance stage because the outcome is missing, a live marker
+  records an unshipped verdict, or audit evidence proves a head mismatch; and
   (2) the fix-up push handler
   (`server/acceptance.go::reopenAcceptanceOnFixupPush`, #1682) when a fix-up
   push lands a NEW head AFTER a verdict-ful acceptance stage settled — the prior

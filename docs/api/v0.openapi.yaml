@@ -14991,11 +14991,11 @@ components:
             admission control refused the run, e.g. `budget_exhausted` or an
             `applies_to` / charter refusal (audited `scheduled_run_refused`),
             or `transient_error` — a 5xx or transport failure that is logged
-            only and retried on the next tick. An OCCUPIED window key is also
-            `refused`, never `already_started`: when the `Idempotency-Key`
-            replay returns a run that is NOT a scheduled run of this workflow,
-            the outcome is `refused` with `code: scheduled_key_occupied` and
-            `run_id` naming the occupant.
+            only and retried on the next tick. A key held by a recovery
+            produces `refused` with `idempotency_key_conflict` and no `run_id`.
+            A 200 replay of a start with a different trigger or workflow
+            produces `refused` with `scheduled_key_occupied` and the
+            occupant's `run_id`.
         window_start:
           type: string
           format: date-time
@@ -15005,7 +15005,7 @@ components:
           description: The started or replayed run; absent for a refusal, except `scheduled_key_occupied`, where it names the run occupying the window key.
         code:
           type: string
-          description: The refusal's error code (e.g. `budget_exhausted`, `scheduled_key_occupied`); absent for a start.
+          description: The refusal's error code (e.g. `budget_exhausted`, `idempotency_key_conflict`, `scheduled_key_occupied`); absent for a start.
         message:
           type: string
           description: The refusal's message or the transient error's text.
@@ -15112,8 +15112,10 @@ components:
             `trigger_source: alert` was minted or replayed through the same
             admission gates as `POST /v0/runs`. `refused` — an admission gate
             refused it (`code` names it, e.g. `workflow_not_applicable`,
-            `budget_exhausted`, `alert_key_occupied`). `error` — the spec fetch
-            or the start failed transiently.
+            `budget_exhausted`). A recovery key yields `idempotency_key_conflict`
+            without a run ID. A 200 replay of a different trigger or workflow
+            yields `alert_key_occupied`. `error` — the spec fetch or the start
+            failed transiently.
         run_id:
           type: string
           format: uuid
@@ -17603,10 +17605,10 @@ paths:
         action picks it up and proceeds through the configured stages.
 
         Pass `Idempotency-Key: <opaque-string>` to make the call
-        retriable. If a run with the same `(repo, key)` exists, it's
-        returned with a 200 instead of creating a fresh one. The
-        scope is `(repo, key)` so two callers picking the same key
-        for different repos don't collide.
+        retriable. A previous start with the same repository and key
+        returns 200 even if the valid payload changes. A key held by a
+        recovery in that repository returns 409 `idempotency_key_conflict`.
+        Use a fresh key for a new run. Other repositories are independent.
 
         Replay is honored BEFORE the admission gates, as on
         `POST /v0/runs/{run_id}/recover`: a retry of a successful
@@ -17624,10 +17626,9 @@ paths:
           schema:
             type: string
             description: |
-              Opaque caller-chosen string. Same key + same repo =
-              the existing run is returned (200). Different key OR
-              different repo = a fresh run is created (201). No
-              header = always create.
+              Reuse a key in this repository to replay a start (200).
+              A recovery key conflicts (409 `idempotency_key_conflict`).
+              Omit the header or use a fresh key to request a new start.
       requestBody:
         required: true
         content:
@@ -17893,7 +17894,7 @@ paths:
                     back as `upstream_run_id` on the Run resource.
       responses:
         '200':
-          description: Idempotent replay — existing run returned unchanged.
+          description: Idempotent replay of a start with this repository and key. Returns the existing run unchanged.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Run' }
@@ -17951,6 +17952,10 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
+            `idempotency_key_conflict` — a recovery holds this key in
+            the repository. Retry the original operation and target or
+            choose a fresh key. The error omits the key and run IDs.
+
             `grooming_run_parked` (#5225): the resolved workflow is a
             backlog-grooming workflow (a stage produces the
             `grooming_report` artifact, the same STRUCTURAL predicate as
@@ -18053,8 +18058,8 @@ paths:
             and never a `kind:` field — so renaming the workflow does
             not evade it. Clear it by declaring `charter: {path: …}` in
             `.fishhawk/work-management.yaml`. A replay never reaches
-            this gate: an `Idempotency-Key` that resolves to an
-            existing run returns it with 200 first (#2366). This rule
+            this gate. A matching start returns 200 and a recovery key
+            returns 409 before admission (#2366). This rule
             is enforced at run admission ONLY — `fishhawk validate`
             does not check it, because the CLI parses no
             work-management conventions. The other run-minting seam,
@@ -18565,12 +18570,14 @@ paths:
         existing `parent_run_id` walk; the parent's binding approval
         conditions and approval-time `add_scope_files` are inherited.
 
-        `Idempotency-Key` shares the `(repo, key)` keyspace with
-        `POST /v0/runs`: a replay returns the existing run with 200.
-        Replay is honored BEFORE the budget gate — a network retry of
-        a successful recovery returns the existing run even when the
-        blocking budget tripped between the two calls (replay is not
-        new spend).
+        For an eligible flat parent whose recovery creates a new run,
+        `Idempotency-Key` shares the repository's keys with `POST /v0/runs`.
+        Only a recovery of the same immediate parent replays (200), even
+        if the reason changes or the budget has since been exhausted.
+        A start or a recovery of another parent holding the key returns
+        409 `idempotency_key_conflict` before budget admission.
+        An in-place decomposition child re-drive neither checks nor
+        stores this key.
 
         **Authorization.** Requires `write:runs` (same as
         `POST /v0/runs`). A decomposition-child target ADDITIONALLY
@@ -18588,9 +18595,10 @@ paths:
           schema:
             type: string
             description: |
-              Opaque caller-chosen string, shared keyspace with
-              `POST /v0/runs`. Same key + same repo = the existing
-              run is returned (200).
+              Retry a recovery in this repository for the same immediate
+              parent (200). A start or another parent conflicts (409
+              `idempotency_key_conflict`). Use a fresh key for a new run.
+              In-place decomposition child re-drives ignore this header.
       requestBody:
         required: false
         content:
@@ -18662,7 +18670,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Run' }
         '200':
-          description: Idempotent replay — existing run returned.
+          description: Idempotent replay of a recovery for the same repository, key and immediate parent. Returns the existing child.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Run' }
@@ -18681,6 +18689,11 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
+            `idempotency_key_conflict` — for an eligible flat parent,
+            a start or a recovery of a different parent holds the key in
+            this repository. Retry the original operation and target or
+            choose a fresh key. The error omits the key and run IDs.
+
             `recovery_not_eligible` — a top-level target whose plan
             stage is not `succeeded` and/or whose implement stage is not
             `failed` category-B, or a decomposition-child target whose
@@ -21464,11 +21477,11 @@ paths:
         FAILED and whose deterministic triage paged the human had no blessed
         path: the acceptance gate mapped ANY recorded `failed` verdict to
         `acceptance_triage`, `POST /v0/runs/{run_id}/merge` refused it with
-        `409 acceptance_gate_not_passed`, and the acceptance-reopen arm of
-        `POST /v0/stages/{stage_id}/retry` requires NO recorded verdict — so
-        the operator the product told to "arbitrate before merging" could only
-        leave the loop and hand-merge, losing the `merge_verdict_recorded`
-        audit entry.
+        `409 acceptance_gate_not_passed`. The acceptance-reopen arm of
+        `POST /v0/stages/{stage_id}/retry` is a revalidation and recovery
+        route. A recorded failed verdict at the current comparison head
+        with no live unshipped marker requires arbitration to discharge
+        the page for merge.
 
         It appends ONE chained `acceptance_triage_arbitrated` audit entry
         carrying the operator's `reason` and — load bearing — the
@@ -33924,7 +33937,7 @@ paths:
   /v0/stages/{stage_id}/retry:
     post:
       operationId: retryStage
-      summary: Retry a failed stage
+      summary: Retry a failed stage or reopen an eligible acceptance stage
       description: |
         Re-opens a failed stage when the failure category supports it.
         Per MVP_SPEC §6:
@@ -33978,19 +33991,21 @@ paths:
         present only when true). An unreadable, malformed or consumed
         trigger falls back to the supersede.
 
-        **Acceptance-reopen arm (E31.16 / #1567).** A failed acceptance
-        VERDICT leaves the acceptance STAGE `succeeded` (E31.7), so a
-        `succeeded` acceptance stage that recorded NO
-        `acceptance_outcome_recorded` verdict (the agent shipped a
-        non-schema field and the verdict failed closed) has no other
-        re-run verb. Posting to this endpoint for such a stage re-opens it
-        `succeeded → pending` via the E31.8 class-2 mechanic and writes an
-        `acceptance_reopened` audit entry. This arm is **operator-token
-        only** — an agent (`mcp:run:*`) token is refused 403
-        (`agent_token_forbidden`) — and 422s (`retry_not_applicable`) when
-        a verdict IS recorded (verdict-ful routing belongs to the
-        deterministic triage) or when the re-open is otherwise
-        inapplicable (terminal run). An audit read error fails closed 500.
+        **Acceptance-reopen arm (E31.16 / #1567, #1682, #5161).** An
+        operator can reopen a `succeeded` acceptance stage on an active
+        run when it has no recorded outcome, when a live
+        `acceptance_verdict_unshipped` marker is newer than the stage's
+        latest dispatch, reopen and outcome, or when the recorded verdict
+        head and the head established by audit evidence are both known
+        and differ. The stage's own scenario reports after the verdict
+        can move the branch tip without proving a mismatch. Recorded
+        advances from those reports count if they survive any resets.
+        Missing-outcome and unshipped recovery refuse a stage skipped
+        because the plan is out of scope. A successful request reopens
+        the stage to `pending` and writes an `acceptance_reopened` entry
+        with the reason. Agent tokens (`mcp:run:*`) receive 403
+        (`agent_token_forbidden`). Audit read errors return 500
+        (`internal_error`).
       tags: [stages]
       parameters:
         - { name: stage_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -34074,9 +34089,9 @@ paths:
             Retry not applicable for the stage's current state /
             failure category. Body's `error` is `retry_not_applicable`
             and `message` explains the specific reason. Also returned by
-            the acceptance-reopen arm (#1567) when a verdict IS already
-            recorded for the stage, or the re-open is otherwise
-            inapplicable (terminal run).
+            the acceptance-reopen arm when a recorded verdict has no
+            proven head mismatch or live unshipped marker, recovery is
+            blocked by an out-of-scope skip, or the run is terminal.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
