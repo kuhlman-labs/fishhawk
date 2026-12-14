@@ -1,0 +1,289 @@
+package adrclause
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionrecord"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/repodoc"
+)
+
+const (
+	exampleCommit = "1234567890abcdef1234567890abcdef12345678"
+	exampleIndex  = "policy/log/index.json"
+	packPath      = "policy/log/003-pack.md"
+	packSidecar   = "policy/log/clauses/003.json"
+)
+
+type fileRead struct {
+	path, ref string
+	repo      forge.RepoRef
+}
+type recordingFetcher struct {
+	files, head map[string][]byte
+	fail        string
+	reads       []fileRead
+}
+
+func (f *recordingFetcher) FetchFile(_ context.Context, _ forge.CredentialScope, repo forge.RepoRef, path, ref string) (*forge.FileContent, error) {
+	f.reads = append(f.reads, fileRead{path, ref, repo})
+	if path == f.fail {
+		return nil, errors.New("offline read failure")
+	}
+	files := f.files
+	if ref != exampleCommit && f.head != nil {
+		files = f.head
+	}
+	b, ok := files[path]
+	if !ok {
+		return nil, forge.ErrNotFound
+	}
+	return &forge.FileContent{Path: path, Content: b, SHA: "blob"}, nil
+}
+
+type movingHead struct{ calls int }
+
+func (m *movingHead) GetBranchSHA(context.Context, forge.CredentialScope, forge.RepoRef, string) (string, bool, error) {
+	m.calls++
+	return strings.Repeat("a", 40), true, nil
+}
+
+func exampleRequest() repodoc.Request {
+	return repodoc.Request{Repo: forge.RepoRef{Owner: "orchard", Name: "archive", Host: "forge.example"}, BaseRef: exampleCommit, Declaration: repodoc.Declaration{Path: exampleIndex}}
+}
+
+func loadFiles(t *testing.T, files map[string][]byte) Archive {
+	t.Helper()
+	return Load(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{files: files}, MaxBytes: 1}, exampleRequest())
+}
+
+func loadExample(t *testing.T) Archive { t.Helper(); return loadFiles(t, readExample(t)) }
+
+func recordAt(t *testing.T, a Archive, id string) *Record {
+	t.Helper()
+	r := a.Records[id]
+	if r == nil {
+		t.Fatalf("missing %s at index state %s %s", id, a.Index.State, a.Index.Detail)
+	}
+	return r
+}
+
+func replaceFile(t *testing.T, files map[string][]byte, name, from, to string) {
+	t.Helper()
+	if !bytes.Contains(files[name], []byte(from)) {
+		t.Fatalf("%s lacks %q", name, from)
+	}
+	files[name] = bytes.Replace(files[name], []byte(from), []byte(to), 1)
+}
+
+func TestArchiveReads(t *testing.T) {
+	t.Run("all files pinned", func(t *testing.T) {
+		files := make(map[string][]byte)
+		for name, b := range readExample(t) {
+			files[strings.ReplaceAll(name, "004", "1001")] = bytes.ReplaceAll(b, []byte("004"), []byte("1001"))
+		}
+		f := &recordingFetcher{files: files, head: readExample(t)}
+		req := exampleRequest()
+		req.BaseRef = strings.ToUpper(exampleCommit)
+		a := Load(t.Context(), repodoc.Resolver{Fetcher: f, MaxBytes: 1}, req)
+		if a.Revision != exampleCommit || a.Index.State != Available || !slices.Equal(a.Order, []string{"ADR-001", "ADR-002", "ADR-003", "ADR-1001"}) {
+			t.Fatalf("wrong pinned archive %s %s %v", a.Revision, a.Index.State, a.Order)
+		}
+		if len(f.reads) != len(files) {
+			t.Fatalf("reads %v want %d", f.reads, len(files))
+		}
+		for path := range files {
+			if !slices.Contains(f.reads, fileRead{path, exampleCommit, req.Repo}) {
+				t.Errorf("missing pinned read %s in %v", path, f.reads)
+			}
+		}
+		for _, r := range a.Records {
+			if !r.Valid || r.Status != decisionrecord.StatusAccepted || r.Source.State != Available || r.Sidecar.State != Available || r.Declaration == nil || !bytes.Equal(r.Declaration.Raw, files[r.Sidecar.Path]) || !bytes.Equal(r.Source.Raw, files[r.Index.Path]) {
+				t.Errorf("bad record %s %v", r.Index.ID, r.Findings)
+			}
+		}
+	})
+	for _, name := range []string{exampleIndex, packPath, packSidecar} {
+		for _, state := range []FileState{Absent, Unreadable, Empty, Malformed} {
+			t.Run(name+"/"+string(state), func(t *testing.T) {
+				f := &recordingFetcher{files: readExample(t)}
+				switch state {
+				case Absent:
+					delete(f.files, name)
+				case Unreadable:
+					f.fail = name
+				case Empty:
+					f.files[name] = []byte{}
+				case Malformed:
+					f.files[name] = []byte("!")
+				}
+				a := Load(t.Context(), repodoc.Resolver{Fetcher: f}, exampleRequest())
+				got := a.Index
+				if name == exampleIndex {
+					if len(a.Records) != 0 || len(f.reads) != 1 || len(a.Findings) != 1 || len(a.Findings[0].Incomplete) == 0 {
+						t.Fatalf("index failure %v reads %v", a.Findings, f.reads)
+					}
+				} else {
+					r := recordAt(t, a, "ADR-003")
+					if len(f.reads) != 9 || !recordAt(t, a, "ADR-004").Valid {
+						t.Fatalf("lost independent reads %v", f.reads)
+					}
+					if name == packPath {
+						got = r.Source
+						if state != Malformed && !hasFinding(r, "source", "source_"+string(state)) {
+							t.Fatalf("lost source reason %v", r.Findings)
+						}
+						if r.Valid || r.Declaration == nil || r.Status != "unknown" || r.Metadata != Unavailable {
+							t.Fatalf("source gap lost %s %s %v", r.Status, r.Metadata, r.Findings)
+						}
+					} else {
+						got = r.Sidecar
+						if !hasFinding(r, "declaration", "declaration_"+string(state)) {
+							t.Fatalf("lost sidecar reason %v", r.Findings)
+						}
+						if r.Declaration != nil || r.Source.State != Available || r.Status != "accepted" || r.Metadata != Strict || r.Valid != (state == Absent) {
+							t.Fatalf("sidecar affected source %s %s %v", r.Status, r.Metadata, r.Findings)
+						}
+					}
+				}
+				if got.Path != name || got.State != state || got.Detail == "" {
+					t.Fatalf("got %s %s %q want %s", got.Path, got.State, got.Detail, state)
+				}
+			})
+		}
+	}
+	for _, tc := range []struct{ name, old, new string }{
+		{"missing records", "", `{"schema_version":"adr-index-v1"}`},
+		{"null records", "", `{"schema_version":"adr-index-v1","records":null}`},
+		{"no records", "", `{"schema_version":"adr-index-v1","records":[]}`},
+		{"duplicate", `"id": "ADR-001"`, `"id": "ADR-001", "id": "ADR-001"`},
+		{"escaped", `"id": "ADR-001"`, `"i\u0064": "ADR-001", "id": "ADR-001"`},
+		{"alias", `"id": "ADR-001"`, `"ID": "ADR-001", "id": "ADR-001"`},
+		{"bad path", "policy/log/001-store.md", "../bad"},
+		{"missing list", `"supersedes": [],`, ""},
+		{"null list", `"supersedes": []`, `"supersedes": null`},
+		{"optional null", `"amended_by": ["ADR-003"]`, `"amended_by": null`},
+		{"blank title", `"title": "Store"`, `"title": " "`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := readExample(t)
+			if tc.old == "" {
+				files[exampleIndex] = []byte(tc.new)
+			} else {
+				replaceFile(t, files, exampleIndex, tc.old, tc.new)
+			}
+			a := loadFiles(t, files)
+			if a.Index.State != Malformed || len(a.Order) != 0 || len(a.Findings) != 1 {
+				t.Fatalf("index %s records %v", a.Index.State, a.Order)
+			}
+		})
+	}
+	t.Run("overlapping path", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, exampleIndex, packPath, packSidecar)
+		f := &recordingFetcher{files: files}
+		r := recordAt(t, Load(t.Context(), repodoc.Resolver{Fetcher: f}, exampleRequest()), "ADR-003")
+		if len(f.reads) != 8 || r.Source.State != Malformed || r.Declaration == nil {
+			t.Fatalf("physical reads %d source %s", len(f.reads), r.Source.State)
+		}
+	})
+	t.Run("retained bytes", func(t *testing.T) {
+		files := readExample(t)
+		a := loadFiles(t, files)
+		for _, b := range files {
+			clear(b)
+		}
+		r := recordAt(t, a, "ADR-003")
+		if !bytes.Equal(r.Source.Raw, readExample(t)[packPath]) || !bytes.Equal(r.Sidecar.Raw, r.Declaration.Raw) {
+			t.Fatal("retained mutable fetch buffer")
+		}
+	})
+	for _, bad := range []string{"../bad", "main", ""} {
+		t.Run("refuse "+bad, func(t *testing.T) {
+			req := exampleRequest()
+			f := &recordingFetcher{files: readExample(t)}
+			want := repodoc.ErrUnpinnedBaseRef
+			if bad == "../bad" {
+				req.Declaration.Path = bad
+				want = repodoc.ErrInvalidPath
+			} else {
+				req.BaseRef = bad
+			}
+			m := &movingHead{}
+			a := Load(t.Context(), repodoc.Resolver{Fetcher: f, Commits: m}, req)
+			if m.calls != 0 || a.Index.State != Unreadable || !strings.Contains(a.Index.Detail, want.Error()) || len(f.reads) != 0 {
+				t.Fatalf("refusal %s %s reads %v", a.Index.State, a.Index.Detail, f.reads)
+			}
+		})
+	}
+}
+
+func TestLegacyArchive(t *testing.T) {
+	const index = "docs/adr/index.json"
+	files := map[string][]byte{index: readRepoFile(t, index)}
+	idx, err := decisionrecord.ParseIndex(files[index])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range idx.Records {
+		files[item.Path] = readRepoFile(t, item.Path)
+	}
+	req := exampleRequest()
+	req.Declaration.Path = index
+	f := &recordingFetcher{files: files}
+	a := Load(t.Context(), repodoc.Resolver{Fetcher: f}, req)
+	if len(a.Order) != len(idx.Records) || len(f.reads) != 1+2*len(idx.Records) {
+		t.Fatalf("lost legacy reads %d records %d reads %v", len(a.Order), len(f.reads), a.Findings)
+	}
+	for _, id := range a.Order {
+		r := a.Records[id]
+		if r.Source.State != Available || r.Sidecar.State != Absent || r.Declaration != nil || r.RegionSHA256 == "" || !bytes.Equal(files[r.Index.Path], r.Source.Raw) {
+			t.Errorf("legacy %s %s %v", id, r.Source.State, r.Findings)
+		}
+	}
+	for _, tc := range []struct {
+		id     string
+		state  MetadataState
+		line   int
+		amends []string
+	}{
+		{"ADR-002", Legacy, 0, nil}, {"ADR-110", Legacy, 0, nil}, {"ADR-112", Legacy, 0, nil},
+		{"ADR-113", Strict, 295, []string{"ADR-055"}},
+		{"ADR-122", Strict, 159, []string{"ADR-101", "ADR-085", "ADR-118"}},
+		{"ADR-123", Noncanonical, 77, []string{"ADR-020", "ADR-113"}},
+		{"ADR-124", Noncanonical, 98, []string{"ADR-098"}},
+		{"ADR-135", Noncanonical, 149, []string{"ADR-065"}},
+		{"ADR-142", Noncanonical, 64, []string{"ADR-090"}},
+		{"ADR-168", Strict, 109, []string{"ADR-155"}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			r := recordAt(t, a, tc.id)
+			if r.Metadata != tc.state || tc.line == 0 && len(r.Entries) != 0 {
+				t.Fatalf("metadata %s want %s", r.Metadata, tc.state)
+			}
+			if tc.line != 0 && (len(r.Entries) != 1 || r.Entries[0].Span != (Span{tc.line, tc.line}) || !slices.Equal(r.Entries[0].Fields["amends"].Values, tc.amends)) {
+				t.Fatalf("body leads %+v", r.Entries)
+			}
+			if tc.id == "ADR-122" {
+				for _, field := range []string{"front.amends", "index.amends"} {
+					if !slices.ContainsFunc(r.Findings, func(f Finding) bool {
+						return f.Field == field && strings.Contains(f.Detail, "order drift") && len(f.Conflict) == 0
+					}) {
+						t.Errorf("lost order drift %s %v", field, r.Findings)
+					}
+				}
+			}
+			if tc.id == "ADR-135" && !slices.Equal(r.Entries[0].Fields["applies_to"].Values, []string{"backend/internal/roadmap/**", "backend/internal/workmgmt/**", "backend/internal/server/*roadmap*", "docs/spec/*roadmap*"}) {
+				t.Error("lost discovery globs")
+			}
+			if tc.id == "ADR-168" && (r.Status != "accepted" || r.RegionSHA256 != "81c393e28c6a6e90feb4e6e6e342107d5cf986e4c873122e5eafabecfc2faa1b") {
+				t.Fatalf("status %s H %s", r.Status, r.RegionSHA256)
+			}
+		})
+	}
+}
