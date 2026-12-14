@@ -1,0 +1,362 @@
+package adrclause
+
+import (
+	"bytes"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestIncomingEffects(t *testing.T) {
+	t.Run("multiple amendments ordered", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		replaceFile(t, files, packSidecar, `"relationships": [`, `"relationships": [{"id":"ADR-003.zz","kind":"amends","from":"ADR-003.extra","to":"ADR-001.store"},`)
+		replaceFile(t, files, packSidecar, `"clauses": [`, `"clauses": [{"id":"ADR-003.extra","kind":"rule","paths":["src/**"],"heading_path":["Decision"],"quote":"Accepted.","qualifies":[]},`)
+		replaceProof(p, "ADR-003", nil, files[packSidecar])
+		r := project(t, files, p, db)
+		c := r.Paths[db].Clauses[store]
+		if !r.Complete || len(c.Changes) != 2 || c.Changes[0].ID != "ADR-003.extend" || c.Changes[1].ID != "ADR-003.zz" {
+			t.Fatalf("ordered effects %+v", c)
+		}
+	})
+	t.Run("unindexed reverse source", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, targetPath, `["ADR-003"]`, `["ADR-003","ADR-999"]`)
+		r := project(t, files, approvedExample(t), db)
+		if r.Complete || !includes(r.Paths[db].Clauses[keep].Incomplete, "unexplained_supersedes", "ADR-999") {
+			t.Fatalf("lost reverse-only source %v", r.Markers)
+		}
+	})
+
+	t.Run("uncovered scope cannot explain lead", func(t *testing.T) {
+		files := changeFiles(t, "amends", true, true)
+		addChange(files, "amends")
+		replaceFile(t, files, packSidecar, "src/**", "elsewhere/**")
+		assertGap(t, project(t, files, changeProof(t, files), db), "amends")
+	})
+	t.Run("inactive target", func(t *testing.T) {
+		files := changeFiles(t, "amends", true, true)
+		addChange(files, "amends")
+		replaceFile(t, files, targetPath, "status: accepted", "status: rejected")
+		replaceFile(t, files, targetPath, "Accepted.", "Rejected.")
+		replaceFile(t, files, exampleIndex, `002-legacy.md", "status": "accepted"`, `002-legacy.md", "status": "rejected"`)
+		p := changeProof(t, files)
+		r := project(t, files, p, db)
+		c := r.Paths[db].Clauses[legacy]
+		if !r.Complete || c.State != Inactive || len(c.Dependencies)+len(c.Changes) != 0 {
+			t.Fatalf("inactive target %+v", c)
+		}
+		files[packSidecar] = []byte(strings.Replace(emptyInventory, "001", "003", 1))
+		r = project(t, files, changeProof(t, files), db)
+		if !r.Complete || r.Paths[db].Clauses[legacy].State != Inactive {
+			t.Fatalf("inactive target received unexplained lead %+v", r.Paths[db].Clauses[legacy])
+		}
+	})
+	t.Run("named target with disputed evidence", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, packPath, packLine, packLine+"\n"+strings.Replace(packLine, `["ADR-002"]`, "[]", 1))
+		p := approvedExample(t)
+		replaceProof(p, "ADR-003", files[packPath], nil)
+		r := project(t, files, p, db)
+		c := r.Paths[db].Clauses[legacy]
+		if c.State != Withheld || !includes(c.Incomplete, "unexplained_supersedes", "ADR-003") || !includes(c.Conflict, "relationship_conflict", "ADR-003.replace") || len(c.Dependencies) != 0 || r.Paths[db].Clauses[keep].State != Governing || len(r.Paths[db].Clauses[store].Changes) != 1 {
+			t.Fatalf("disputed change %+v", c)
+		}
+	})
+
+	for _, kind := range []string{"amends", "supersedes"} {
+		for _, direction := range []string{"forward", "reverse", "both", "neither"} {
+			for _, explained := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/explained=%t", kind, direction, explained), func(t *testing.T) {
+					files := changeFiles(t, kind, direction == "forward" || direction == "both", direction == "reverse" || direction == "both")
+					replaceFile(t, files, packPath, changeLine(kind), "")
+					if explained {
+						addChange(files, kind)
+					}
+					r := project(t, files, changeProof(t, files), db)
+					if !explained && direction != "neither" {
+						assertGap(t, r, kind)
+						return
+					}
+					c := r.Paths[db].Clauses[legacy]
+					if !r.Complete || c == nil || (len(c.Changes) == 1) != explained || (c.State == Displaced) != (explained && kind == "supersedes") {
+						t.Fatalf("effects %+v blockers=%v", c, r.Markers)
+					}
+				})
+			}
+		}
+	}
+	for _, status := range []string{"accepted", "proposed", "rejected", "superseded", "unknown", "unreadable", "absent"} {
+		for _, declared := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/declared=%t", status, declared), func(t *testing.T) {
+				files := changeFiles(t, "supersedes", true, true)
+				addChange(files, "supersedes")
+				label := status
+				if status == "unreadable" || status == "absent" {
+					label = "rejected"
+				}
+				setPackStatus(t, files, label)
+				replaceFile(t, files, packPath, "Accepted.", label+".")
+				p := changeProof(t, files)
+				f := &recordingFetcher{files: files}
+				if status == "unreadable" {
+					f.fail = packPath
+				}
+				if status == "absent" {
+					delete(files, packPath)
+				}
+				if !declared {
+					delete(files, packSidecar)
+				}
+				r := runCheck(t, f, p, exampleCommit, db)
+				c := r.Paths[db].Clauses[legacy]
+				if !declared && (r.Paths[db].Accounts["ADR-003"] != Unmapped || !includes(r.Incomplete, "declaration_absent", packSidecar)) {
+					t.Fatal("missing declaration got credit")
+				}
+				if c == nil || c.Citation == nil || r.Paths[db].Clauses[store].State != Governing {
+					t.Fatalf("missing facts %v", r.Markers)
+				}
+				switch {
+				case status == "proposed" || status == "rejected":
+					if c.State != Governing || len(c.Changes)+len(c.Dependencies) != 0 || r.Complete != declared || (declared && r.Paths[db].Clauses[pack].State != Inactive) {
+						t.Fatalf("inactive effect %+v coverage=%t", c, r.Complete)
+					}
+				case status == "accepted" && declared:
+					if c.State != Displaced || !r.Complete {
+						t.Fatalf("lost supersession %+v", c)
+					}
+				default:
+					assertGap(t, r, "supersedes")
+					if !declared && !includes(c.Incomplete, "missing_exact", "ADR-003") {
+						t.Fatalf("missing cause from unapproved change %+v", c)
+					}
+					if declared && (!slices.Contains(c.Dependencies, pack) || !includes(c.Incomplete, "status_uncertain", "ADR-003")) {
+						t.Fatalf("missing uncertain dependency %+v", c)
+					}
+				}
+			})
+		}
+	}
+	t.Run("approved source path narrower", func(t *testing.T) {
+		files := changeFiles(t, "amends", true, true)
+		addChange(files, "amends")
+		replaceFile(t, files, packSidecar, `"paths":["src/**"]`, `"paths":["src/sub/**"]`)
+		r := project(t, files, changeProof(t, files), db)
+		if !r.Complete || len(r.Paths[db].Clauses[legacy].Changes) != 0 {
+			t.Fatalf("narrow scope %+v", r.Paths[db])
+		}
+		p := approvedExample(t)
+		replaceProof(p, "ADR-002", files[targetPath], files[targetFile])
+		r = project(t, files, p, db)
+		if !r.Authority["ADR-002"].Manual || r.Authority["ADR-003"].Manual {
+			t.Fatalf("wrong scope authority %v", r.Authority)
+		}
+		assertGap(t, r, "amends")
+	})
+}
+
+func TestClaimConflict(t *testing.T) {
+	for _, explained := range []bool{true, false} {
+		for _, mode := range []string{"kind", "direction"} {
+			t.Run(fmt.Sprintf("%s/explained=%t", mode, explained), func(t *testing.T) {
+				files := changeFiles(t, "amends", true, true)
+				addChange(files, "amends")
+				wrong := `{"id":"ADR-003.wrong","kind":"supersedes","from":"ADR-003.pack","to":"ADR-002.legacy"}`
+				if mode == "direction" {
+					wrong = `{"id":"ADR-002.wrong","kind":"amends","from":"ADR-002.legacy","to":"ADR-003.pack"}`
+					replaceFile(t, files, targetFile, `"relationships": []`, `"relationships": [`+wrong+`]`)
+				} else {
+					replaceFile(t, files, packSidecar, `"relationships":[`, `"relationships":[`+wrong+",")
+				}
+				if !explained {
+					replaceFile(t, files, packSidecar, `{"id":"ADR-003.link","kind":"amends","from":"ADR-003.pack","to":"ADR-002.legacy"}`, "")
+					files[packSidecar] = bytes.ReplaceAll(files[packSidecar], []byte(",]"), []byte("]"))
+				}
+				r := project(t, files, changeProof(t, files), db)
+				owner := "ADR-003"
+				if mode == "direction" {
+					owner = "ADR-002"
+				}
+				if r.Report.EdgeState[owner+".wrong"] != Refuted || !reportReason(r.Report, owner, owner+".wrong", "relationships", "relationship_conflict", true) || r.Paths[db].Clauses[pack].State != Governing || len(r.Paths[db].Clauses[pack].Dependencies) != 0 {
+					t.Fatalf("wrong edge not isolated %v", r.Report.Findings)
+				}
+				if !explained {
+					assertGap(t, r, "amends")
+					return
+				}
+				c := r.Paths[db].Clauses[legacy]
+				if !r.Complete || c.State != Governing || len(c.Changes) != 1 || c.Changes[0].ID != "ADR-003.link" {
+					t.Fatalf("refuted claim changed rule %+v", c)
+				}
+			})
+		}
+	}
+	t.Run("refuted reverse copy", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, targetPath, `["ADR-003"]`, `["ADR-003","ADR-001"]`)
+		replaceFile(t, files, exampleIndex, `"superseded_by": ["ADR-003"]`, `"superseded_by": ["ADR-003","ADR-001"]`)
+		r := project(t, files, approvedExample(t), db)
+		wantLead(t, r.Report, "supersedes", "ADR-001", "ADR-002", Refuted)
+		if !r.Complete || r.Paths[db].Clauses[keep].State != Governing {
+			t.Fatalf("refuted lead has force %+v", r.Paths[db])
+		}
+	})
+}
+
+func TestDependencyClosure(t *testing.T) {
+	t.Run("competing approvals alone", func(t *testing.T) {
+		p := approvedExample(t)
+		x := alternate(p.Catalog, "b")
+		p.Acts = append(p.Acts, approval(x, 2))
+		r := project(t, readExample(t), p, "tools/report")
+		c := r.Paths["tools/report"].Clauses["ADR-004.inspect"]
+		if c.State != Withheld || len(c.Incomplete) != 0 || !maps.Equal(c.Conflict, ReasonSet{{"competing_approval", toolsDigest}: {}, {"competing_approval", x}: {}}) {
+			t.Fatalf("competition alone %+v", c)
+		}
+	})
+	t.Run("inactive incorporation", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		replaceFile(t, files, "policy/log/001-store.md", "status: accepted", "status: proposed")
+		replaceFile(t, files, "policy/log/001-store.md", "Accepted for src.", "Proposed.")
+		replaceFile(t, files, exampleIndex, `001-store.md", "status": "accepted"`, `001-store.md", "status": "proposed"`)
+		replaceProof(p, "ADR-001", files["policy/log/001-store.md"], nil)
+		r := project(t, files, p, db)
+		c := r.Paths[db].Clauses[pack]
+		if c.State != Withheld || !includes(c.Incomplete, "unavailable_dependency", formatID) || len(c.Dependencies) != 0 || r.Paths[db].Clauses[formatID].State != Inactive {
+			t.Fatalf("inactive incorporation %+v", c)
+		}
+	})
+
+	t.Run("invalid qualifier target", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		replaceFile(t, files, storeFile, `"qualifies": ["ADR-001.store"]`, `"qualifies": ["ADR-001.offline"]`)
+		replaceProof(p, "ADR-001", nil, files[storeFile])
+		r := project(t, files, p, db)
+		c := r.Paths[db].Clauses[offline]
+		if r.Report.Valid || len(c.Dependencies) != 0 || c.State != Governing || !includes(r.Paths[db].Clauses[online].Incomplete, "unresolved_qualifier", online) {
+			t.Fatalf("invalid qualifier dependency %+v", c)
+		}
+	})
+	t.Run("bounded diamond", func(t *testing.T) {
+		p := Projection{Clauses: map[string]*Conclusion{
+			"a": {Markers: Markers{Conflict: ReasonSet{{"first", "a"}: {}}}},
+			"b": {Markers: Markers{Incomplete: ReasonSet{{"late", "b"}: {}}}},
+			"c": {}, "d": {},
+		}}
+		graph := map[string][]string{"a": {"b", "c"}, "b": {"d"}, "c": {"d"}}
+		if got := p.propagate([]string{"a", "b", "c", "d"}, graph); got != 6 || !includes(p.Clauses["d"].Conflict, "first", "a") || !includes(p.Clauses["d"].Incomplete, "late", "b") {
+			t.Fatalf("processed %d states, want six distinct pairs, join=%v", got, p.Clauses["d"].Markers)
+		}
+	})
+	t.Run("only applicable qualifiers", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		replaceFile(t, files, storeFile, `"kind": "condition", "paths": ["src/**"]`, `"kind": "condition", "paths": ["src/other"]`)
+		replaceProof(p, "ADR-001", nil, files[storeFile])
+		r := project(t, files, p, db)
+		if !r.Complete || !slices.Equal(r.Paths[db].Clauses[store].Dependencies, []string{offline, pack}) {
+			t.Fatalf("qualifiers %+v", r.Paths[db].Clauses[store])
+		}
+	})
+	t.Run("incorporated clause outside path", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		replaceFile(t, files, storeFile, `"paths": ["src/**"], "heading_path": ["Decision", "Encoding"]`, `"paths": ["src/other"], "heading_path": ["Decision", "Encoding"]`)
+		replaceProof(p, "ADR-001", nil, files[storeFile])
+		r := project(t, files, p, db)
+		if r.Complete || !includes(r.Paths[db].Clauses[store].Incomplete, "unavailable_dependency", formatID) || r.Paths[db].Clauses[legacy].State != Withheld || r.Paths[db].Clauses[keep].State != Governing {
+			t.Fatalf("missing incorporation %+v", r.Paths[db])
+		}
+	})
+
+	for _, tc := range []struct{ name, file, from, to, code, cause, affected, independent string }{
+		{"failed selector", storeFile, "- Store each record.", "Missing.", "selector_missing", store, store, formatID},
+		{"qualifier failure", storeFile, "When online", "While online", "selector_missing", online, store, formatID},
+		{"failed change", packSidecar, "Pack records", "Combine records", "selector_missing", pack, legacy, keep},
+		{"missing target", packSidecar, formatID, "ADR-001.unknown", "unresolved_to", "ADR-003.encoding", store, keep},
+		{"missing from", packSidecar, `"from": "ADR-003.pack"`, `"from": "ADR-003.unknown"`, "unresolved_from", "ADR-003.extend", store, keep},
+		{"failed qualifier reference", storeFile, `"qualifies": ["ADR-001.store"]`, `"qualifies": ["ADR-001.store","ADR-001.none"]`, "unresolved_qualifier", online, store, keep},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files, p := readExample(t), approvedExample(t)
+			replaceFile(t, files, tc.file, tc.from, tc.to)
+			replaceProof(p, clauseOwner(tc.cause), nil, files[tc.file])
+			r := project(t, files, p, db)
+			if got := r.Paths[db].Accounts[clauseOwner(tc.cause)]; got != Unmapped {
+				t.Fatalf("%s invalid declaration granted %s coverage", tc.cause, got)
+			}
+			c := r.Paths[db].Clauses[tc.affected]
+			if r.Report.Valid || r.Complete || !r.Authority[clauseOwner(tc.cause)].Manual || c == nil || c.State != Withheld || !includes(c.Incomplete, tc.code, tc.cause) || r.Paths[db].Clauses[tc.independent].State != Governing {
+				t.Fatalf("%s blocker %s at %+v, gaps=%v", tc.code, tc.cause, c, r.Markers)
+			}
+			if tc.cause == pack && (!includes(c.Incomplete, "unexplained_supersedes", "ADR-003") || !includes(r.Paths[db].Clauses[store].Incomplete, "unexplained_amends", "ADR-003")) {
+				t.Fatalf("missing C4 on failed change %+v", c)
+			}
+			if tc.code == "selector_missing" && r.Paths[db].Clauses[tc.cause].Citation != nil {
+				t.Fatal("invented citation")
+			}
+		})
+	}
+	t.Run("mutual incorporation", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		replaceFile(t, files, storeFile, `"relationships": []`, `"relationships": [{"id":"ADR-001.return","kind":"incorporates","from":"ADR-001.format","to":"ADR-003.pack"}]`)
+		replaceProof(p, "ADR-001", nil, files[storeFile])
+		r := project(t, files, p, db)
+		for _, id := range []string{pack, formatID, store, legacy} {
+			c := r.Paths[db].Clauses[id]
+			if !r.Report.Valid || r.Complete || c.State != Withheld || !maps.Equal(c.Incomplete, ReasonSet{{"dependency_cycle", formatID}: {}}) || len(c.Changes) > 0 {
+				t.Fatalf("cycle %s %+v", id, c)
+			}
+		}
+		if r.Paths[db].Clauses[keep].State != Governing {
+			t.Fatal("cycle leaked")
+		}
+	})
+	for _, cycle := range []bool{false, true} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("diamond/cycle=%t/reverse=%t", cycle, reverse), func(t *testing.T) {
+				files, p := readExample(t), approvedExample(t)
+				edges := []string{
+					`{"id":"ADR-001.first","kind":"incorporates","from":"ADR-001.online","to":"ADR-002.legacy"}`,
+					`{"id":"ADR-001.second","kind":"incorporates","from":"ADR-001.offline","to":"ADR-002.legacy"}`,
+				}
+				tail := []string{`{"id":"ADR-002.tail","kind":"incorporates","from":"ADR-002.legacy","to":"ADR-004.inspect"}`}
+				if cycle {
+					tail = append(tail, `{"id":"ADR-002.back","kind":"incorporates","from":"ADR-002.legacy","to":"ADR-001.online"}`)
+				}
+				if reverse {
+					slices.Reverse(edges)
+					slices.Reverse(tail)
+				}
+				replaceFile(t, files, storeFile, `"relationships": []`, `"relationships": [`+strings.Join(edges, ",")+`]`)
+				replaceFile(t, files, targetFile, `"relationships": []`, `"relationships": [`+strings.Join(tail, ",")+`]`)
+				files[toolsFile] = bytes.ReplaceAll(files[toolsFile], []byte("tools/**"), []byte("src/**"))
+				replaceProof(p, "ADR-001", nil, files[storeFile])
+				replaceProof(p, "ADR-002", nil, files[targetFile])
+				replaceProof(p, "ADR-004", nil, files[toolsFile])
+				exact := p.Acts[len(p.Acts)-1].Replacement
+				competitor := alternate(p.Catalog, "a")
+				p.Acts = append(p.Acts, approval(competitor, 3))
+				p.Issues[toolsIssue] = issueEvidence{p.Repo, false}
+				if reverse {
+					slices.Reverse(p.Acts)
+				}
+				r := project(t, files, p, db)
+				want := Markers{Conflict: ReasonSet{{"competing_approval", exact}: {}, {"competing_approval", competitor}: {}}, Incomplete: ReasonSet{{"incomplete_location", toolsIssue}: {}}}
+				if cycle {
+					want.Incomplete[Reason{"dependency_cycle", online}] = struct{}{}
+				}
+				for _, id := range []string{store, online, offline, legacy} {
+					c := r.Paths[db].Clauses[id]
+					if c == nil || !reflect.DeepEqual(c.Markers, want) || c.State != Withheld || !r.Report.Valid || r.Complete {
+						t.Fatalf("%s got %+v want %v", id, c, want)
+					}
+				}
+				if r.Paths[db].Clauses[keep].State != Governing || r.Paths[db].Clauses[pack].State != Governing {
+					t.Fatal("unrelated siblings withheld")
+				}
+			})
+		}
+	}
+}
