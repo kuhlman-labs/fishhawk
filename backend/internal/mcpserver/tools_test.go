@@ -3367,6 +3367,22 @@ func TestRegisterTools_RegistersGetActiveRun(t *testing.T) {
 	registerTools(srv, resolver)
 }
 
+func TestRunIdempotencyToolDescriptions(t *testing.T) {
+	for _, name := range []string{"fishhawk_start_run", "fishhawk_resume_run"} {
+		for surface, desc := range map[string]string{
+			"help":            registeredToolDescription(t, name),
+			"idempotency_key": toolInputPropertyDescription(t, name, "idempotency_key"),
+		} {
+			text := strings.Join(strings.Fields(strings.ToLower(desc)), " ")
+			for _, want := range []string{"retry", "repository", "start", "recovery", "immediate parent", "idempotent=true", "409 idempotency_key_conflict", "fresh key", "in-place decomposition child", "neither checks nor stores"} {
+				if !strings.Contains(text, want) {
+					t.Errorf("%s %s missing %q. Keep tools.go, resume_run.go, mcpserver/run/scheduler READMEs, server/docs/endpoints.md and docs/api/v0.{md,openapi.yaml} aligned", name, surface, want)
+				}
+			}
+		}
+	}
+}
+
 // TestToolDescriptions_ConformToHouseStyle is the #778 guardrail: it
 // enumerates the FULL registered tool set over an in-memory MCP ListTools
 // session (the same path a real client sees) and asserts every tool's

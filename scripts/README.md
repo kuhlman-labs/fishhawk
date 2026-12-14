@@ -2775,6 +2775,13 @@ What it runs:
   `backend/cmd/fishhawk-mcp-shim/README.md` § "Host settings from the checkout
   .env"). An edit reaches the dispatcher and fishhawkd at the next `up` or
   reload and the session at its next child spawn.
+- **Codex host login (ADR-172).** Only a trusted local launch environment
+  can enable `FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1`. The dispatcher
+  snapshots it before loading `.env`, drops it if CI markers are present
+  and forwards only the exact opt-in. Use an operator-controlled revision
+  independent of the candidate. Review the [exposure and rollout
+  checks](../runner/internal/egressproxy/README.md#codex-host-login)
+  before enabling. Changes take effect at the next guarded dispatcher start.
 - **Scrubbed environment (approval condition G3).** It is spawned with an
   explicit allowlist and nothing else: `_host_dispatch_exec_scrubbed`, in a
   subshell, un-exports every exported variable, exports the allowlist and

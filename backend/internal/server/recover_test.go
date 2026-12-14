@@ -33,6 +33,8 @@ type recoverRepo struct {
 	*orchestratorRepo
 	createRunErr   error
 	createStageErr error
+	keyLookups     int
+	repeatKeyHit   *run.Run // optional different result on a second lookup
 	// Error-injection hooks for the in-place decomposition-child recover
 	// branch's post-eligibility failure mappings (#1081 fix-up):
 	listStagesErr error // ListStagesForRun fails → handler 500 "list stages failed"
@@ -140,6 +142,10 @@ func (r *recoverRepo) CreateStage(_ context.Context, p run.CreateStageParams) (*
 func (r *recoverRepo) GetRunByIdempotencyKey(_ context.Context, repo, key string) (*run.Run, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.keyLookups++
+	if r.keyLookups > 1 && r.repeatKeyHit != nil {
+		return r.repeatKeyHit, nil
+	}
 	for _, rr := range r.runs {
 		if rr.Repo == repo && rr.IdempotencyKey != nil && *rr.IdempotencyKey == key {
 			return rr, nil
@@ -1172,8 +1178,11 @@ func TestRecoverRun_DecompositionChildInPlace(t *testing.T) {
 	s, rr, sa, au, art := newDecompositionRecoverServer(t)
 	child, implStage := seedRecoverableDecompositionChild(t, rr, art, failureCat(run.FailureB))
 
+	// A decomposition child is re-opened in place even with a key held by its parent.
+	key := "parent-start"
+	rr.runs[*child.DecomposedFrom].IdempotencyKey = &key
 	w := postRecover(t, s, child.ID.String(),
-		`{"add_scope_files":[{"path":"docs/extra.md"},{"path":"backend/new.go","operation":"create"}],"reason":"fold the dropped companion"}`, nil)
+		`{"add_scope_files":[{"path":"docs/extra.md"},{"path":"backend/new.go","operation":"create"}],"reason":"fold the dropped companion"}`, map[string]string{"Idempotency-Key": key})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201:\n%s", w.Code, w.Body.String())
 	}
@@ -1193,6 +1202,14 @@ func TestRecoverRun_DecompositionChildInPlace(t *testing.T) {
 	rows, _ := rr.ListRuns(context.Background(), run.ListRunsFilter{})
 	if len(rows) != 2 {
 		t.Errorf("runs = %d, want 2 (parent + the re-opened child, no new run)", len(rows))
+	}
+
+	if rr.keyLookups != 0 {
+		t.Errorf("in-place re-drive checked the key %d times", rr.keyLookups)
+	}
+	holder, err := rr.GetRunByIdempotencyKey(t.Context(), child.Repo, key)
+	if err != nil || holder.ID != *child.DecomposedFrom || rr.runs[child.ID].IdempotencyKey != nil {
+		t.Errorf("in-place re-drive changed the key binding: %v, %v", holder, err)
 	}
 
 	// The existing implement stage was re-opened failed → pending.
@@ -1822,8 +1839,44 @@ func TestRecoverRun_GateMatrix(t *testing.T) {
 	})
 }
 
-func TestRecoverRun_IdempotencyKeyReplay(t *testing.T) {
+func TestRecoverRun_IdempotencyKeyRejectsStart(t *testing.T) {
+	s, rr, sa, au := newRecoverServer(t)
+	parent, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
+	const key = "held-by-start"
+	checkRunKeyConflict(t, s, rr, sa, au, key, func() *httptest.ResponseRecorder {
+		return postCreateRunWithKey(t, s, gatedSpecYAML, false, key)
+	}, func() *httptest.ResponseRecorder {
+		return postRecover(t, s, parent.ID.String(), `{"add_scope_files":[{"path":"docs/extra.md"}]}`, map[string]string{"Idempotency-Key": key})
+	})
+}
+
+func TestRecoverRun_IdempotencyKeyRejectsDifferentParent(t *testing.T) {
+	s, rr, sa, au := newRecoverServer(t)
+	a, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
+	b, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
+	const key = "held-by-first-parent"
+	headers := map[string]string{"Idempotency-Key": key}
+	checkRunKeyConflict(t, s, rr, sa, au, key, func() *httptest.ResponseRecorder {
+		return postRecover(t, s, a.ID.String(), `{}`, headers)
+	}, func() *httptest.ResponseRecorder {
+		return postRecover(t, s, b.ID.String(), `{"add_scope_files":[{"path":"docs/extra.md"}]}`, headers)
+	})
+}
+
+func TestRecoverRun_IdempotencyKeyDifferentRepo(t *testing.T) {
 	s, rr, _, _ := newRecoverServer(t)
+	const key = "independent-repos"
+	start := keyedRunResponse(t, postCreateRunWithKey(t, s, gatedSpecYAML, false, key), http.StatusCreated)
+	parent, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
+	parent.Repo = "other/repo"
+	child := keyedRunResponse(t, postRecover(t, s, parent.ID.String(), `{}`, map[string]string{"Idempotency-Key": key}), http.StatusCreated)
+	if child.ID == start.ID || child.Repo != parent.Repo || child.ParentRunID == nil || *child.ParentRunID != parent.ID {
+		t.Fatalf("want a fresh recovery in %s, got %+v", parent.Repo, child)
+	}
+}
+
+func TestRecoverRun_IdempotencyKeyReplay(t *testing.T) {
+	s, rr, _, au := newRecoverServer(t)
 	parent, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
 
 	headers := map[string]string{"Idempotency-Key": "recover-once"}
@@ -1836,7 +1889,7 @@ func TestRecoverRun_IdempotencyKeyReplay(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 
-	w2 := postRecover(t, s, parent.ID.String(), `{}`, headers)
+	w2 := postRecover(t, s, parent.ID.String(), `{"reason":"retry after timeout"}`, headers)
 	if w2.Code != http.StatusOK {
 		t.Fatalf("replay status = %d, want 200:\n%s", w2.Code, w2.Body.String())
 	}
@@ -1846,6 +1899,9 @@ func TestRecoverRun_IdempotencyKeyReplay(t *testing.T) {
 	}
 	if first.ID != second.ID {
 		t.Errorf("replay minted a second run: %s vs %s", first.ID, second.ID)
+	}
+	if len(rr.runs) != 2 || len(au.appended) != 1 || au.appended[0].Category != CategoryPlanReusedFrom || au.appended[0].RunID != first.ID {
+		t.Errorf("want one child and one plan_reused_from, got %d runs and %+v", len(rr.runs), au.appended)
 	}
 }
 

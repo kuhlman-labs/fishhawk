@@ -3462,7 +3462,7 @@ type StartRunInput struct {
 	WorkflowSHA    string `json:"workflow_sha,omitempty" jsonschema:"blob SHA of the spec file; auto-computed from the discovered spec when omitted and working_dir resolves a checkout. The spec bytes are pinned at creation and fixed for the run's life: a later .fishhawk/workflows.yaml edit needs a new run"`
 	TriggerSource  string `json:"trigger_source,omitempty" jsonschema:"one of 'cli', 'github_issue', 'ui', 'on_demand'; defaults to 'cli' when omitted, auto-flips to 'github_issue' when issue or issue_context is set. Pass 'on_demand' explicitly to start a NON-DIFF run (e.g. backlog_grooming, whose applies_to declares trigger: [scheduled, on_demand]); an explicit value is never overridden by the auto-flip, so 'on_demand' can be combined with issue/issue_context"`
 	TriggerRef     string `json:"trigger_ref,omitempty" jsonschema:"optional reference (e.g. 'issue:42') threading the run to its trigger; auto-derived from issue when omitted"`
-	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"E8.2 idempotency token; a second call with the same (repo, key) returns the existing run with Idempotent=true instead of fresh-creating"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Retry a start in the same repository with this key for Idempotent=true. A recovery key is bound to its immediate parent and conflicts here (409 idempotency_key_conflict). Use a fresh key for a new operation. An in-place decomposition child re-drive neither checks nor stores this key."`
 
 	// RunnerKind tags the execution backend (ADR-022 / #388).
 	// Empty defaults to github_actions at the backend; the local-
@@ -3666,10 +3666,12 @@ remote default branch as last fetched), comments over the per-comment
 cap, and comments over the total comment budget (how many of the oldest
 the plan prompt drops). Warnings never block the create.
 
-Idempotency: when idempotency_key is set, a previously-created run
-with the same (repo, key) returns 200 with Idempotent=true instead
-of fresh-creating a duplicate. Re-running this call after a network
-hiccup is safe.
+Retry a start with the same repository and idempotency_key to get
+the original run with Idempotent=true, even if valid inputs changed.
+Use a fresh key for a new run. A key used to create a recovery run
+is bound to its immediate parent and returns 409 idempotency_key_conflict
+here. An in-place decomposition child re-drive neither checks nor
+stores this key.
 
 Returns the canonical Run row + an Idempotent flag.
 `),
