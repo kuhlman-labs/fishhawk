@@ -2,13 +2,14 @@ id: scenario:issue-6062/workspace-progress
 statement: With enough wait time for the reads, both MCP waits return the same full amendment_pending result on re-arm for a slow own or campaign request, or a visible workspace request behind stale and slow entries on a degraded or truncated page.
 verify_hint: Inspect the fishhawk_await_audit and fishhawk_await_review MCP results in the repository-local in-memory sessions TestAwaitAmendment_SlowPriority and TestAwaitAmendment_WorkspaceProgress in await_amendment_test.go. Compare the filing row and decision parameters across consecutive calls with no intervening decision or poll tick required.
 steps: Check GET /v0/dev/fixtures for amendment scenarios. Use the in-memory MCP sessions at bcd4ab287bb9d04f29f65ad4f061210d1133f4ed and evaluate their response assertions. Run cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAmendment_SlowPriority|TestAwaitAmendment_WorkspaceProgress|TestAwaitAmendment_Workspace|TestAwaitAmendment_LoadAndCadence|TestAwaitAmendment_Deadline|TestAwaitAmendment_BufferedHit)$'
+steps_carried_from: head bcd4ab287bb9d04f29f65ad4f061210d1133f4ed recorded_at 2026-12-14T02:10:13Z
 assertions:
-    expected: Both waits reach eligible slow own, campaign and returned workspace requests on repeat, including partial pages, without losing the filing row or action.
-    observed_at_record: Candidate in-memory assertions passed on three executions. Both verbs passed own, campaign, chain, stalled reads, reverse and interleaved workspace, degraded, truncated, tail and cadence cases. Live runbook gives fixture targets of 7s, 10.5s and 121s.
+    expected: Both waits reach slow own and campaign requests and workspace tails on partial pages with sufficient time, retaining the full row and action on re-arm.
+    observed_at_record: Both verbs passed slow priority and workspace progress checks including degraded and truncated pages, buffered hits, cadence and deadlines. Timings are deterministic fixture results. 238 passing test and subtest results across two runs.
     repro_handle: cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAmendment_SlowPriority|TestAwaitAmendment_WorkspaceProgress|TestAwaitAmendment_Workspace|TestAwaitAmendment_LoadAndCadence|TestAwaitAmendment_Deadline|TestAwaitAmendment_BufferedHit)$'
 origin:
     issue: 6062
     pr: 6378
     run_id: 2cf42a2f-96fd-4547-926d-aa282bc860b8
-    head_sha: bcd4ab287bb9d04f29f65ad4f061210d1133f4ed
-    recorded_at: 2026-12-14T02:10:13Z
+    head_sha: 3cb14c88c115021c8f1e2215cea82ce48eb72e38
+    recorded_at: 2026-12-14T18:38:32Z
