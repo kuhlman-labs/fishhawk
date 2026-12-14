@@ -1013,6 +1013,7 @@ func acceptanceStageSetup(t *testing.T) (repo string, fu *fakeUploader, runArgs 
 // row that needs another mode sets the knob AFTER calling this.
 func pinAcceptanceModelCredentials(t *testing.T, anthropic, oauth, openai string) {
 	t.Helper()
+	t.Setenv(acceptenv.CodexChatGPTVar, "")
 	t.Setenv("ANTHROPIC_API_KEY", anthropic)
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", oauth)
 	t.Setenv("OPENAI_API_KEY", openai)

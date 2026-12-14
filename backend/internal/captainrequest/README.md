@@ -29,7 +29,7 @@ The canonical raise schema is [`docs/spec/captain-request-v1.schema.json`](../..
 
 ## The record
 
-- **Kinds:** `decision` (ID `D<n>`) and `action` (ID `A<n>`). One counter per account and kind; an ID is never reused. `ParseID` takes the letter in either case and a positive number with no leading zero and at most 18 digits. An ID is always displayed with its kind word and its repository; `QualifiedRef` gives `owner/name D7`.
+- **Kinds:** `decision` (ID `D<n>`) and `action` (ID `A<n>`). One counter per account and kind; an ID is never reused. `ParseID` takes the letter in either case and a positive number with no leading zero and at most 18 digits. The block displays an ID with its kind word and its repository. For a valid repository, `QualifiedRef` gives `owner/name D7`.
 - **States:** `open` moves to exactly one terminal state: `answered` (decision), `done` or `declined` (action), `withdrawn`, `dismissed`, or `retired`. A terminal request never reopens.
 - **Options** are keyed `A`, `B`, … by the server in body order (`KeyedOptions`). A body-supplied key is an unknown member.
 
@@ -81,7 +81,9 @@ After trimming, a label is refused when it contains any `crewmessage.AllRoles` n
 
 `envelope.go` is the contract every agent-reachable surface that names a request must use (#5934 routes, #5938 MCP tools, #5939 CLI):
 
-- **`AgentView`** (`View(r, expanded, now, limits)`) carries only server-derived structured members: `reference` (`QualifiedRef`), `repository`, `id`, `kind`, `state`, `stale` (an open request older than `StaleAge`; omitted when false), `raised_at` and `closed_at`. Everything a raiser or a captain wrote (question, step, option labels, command, detail, topic, seat label, block references, answer text, reasons and notes) reaches the agent ONLY through `rendered.markdown` and `rendered.text`, and EACH is a whole `prompt.RenderCaptainRequest(reference, form)` envelope: heading, framing, the writer-owned `Captain request · <reference>` attribution line, then the renderer's form between the column-0 delimiters.
+- **`AgentView`** (`View(r, expanded, now, limits)`) carries the server-assigned `id`, `kind`, `state`, `stale` (an open request older than `StaleAge`, omitted when false), `raised_at` and `closed_at` when closed. Text from a raiser or captain reaches the agent only through `rendered.markdown` and `rendered.text`. Each is a whole `prompt.RenderCaptainRequest(reference, form)` envelope with a heading, framing, a writer-owned attribution line and the rendered form between column-0 delimiters.
+  - `View` checks the repository once against the raise grammar. For a valid path (including nested paths up to 255 bytes), it sets `repository` and builds `reference` (`QualifiedRef`) from that value and the typed ID. Both envelopes use `Captain request · <reference>`.
+  - For a malformed or empty repository, both fields stay empty and both JSON keys are absent. Each attribution reads `Captain request · unresolved reference`. The original record still renders inside each envelope, and the other metadata is unchanged. See [rendering](docs/render.md) for header and option boundaries.
 - **`LedgerView`** (`Ledger(repository, open, closed)`) is the Open ledger the same way, each form inside `prompt.RenderCaptainRequestLedger`, attributed `Captain request ledger · <repository>`.
 - **`ContainAuditPayload(payload)`** rewrites a stored `captain_request_*` audit payload for an agent-reachable read as `{repository, kind, number, id, reference, captain_request}`. `captain_request` is the WHOLE stored payload inside the envelope. The reference members are emitted only when the payload decodes to a valid `PayloadRef` whose repository matches the raise grammar, and `id` and `reference` are derived from `kind` and `number`, never copied. It is total over the five categories and over malformed payloads, and it fails closed: a payload that names no valid reference yields only the envelope, attributed `unresolved reference`. `GET /v0/audit` applies it for every caller (`backend/internal/server/docs/crew.md` § Captain-request audit containment).
 
@@ -141,7 +143,7 @@ ADR-159 delegates these numbers to this README. D1 says "the bounds are defaults
 
 ## Controls
 
-Each control below has a pure test, and each was mutated, observed red and restored. The PR's counterfactual record lists the runs. The store, Desk, raise and evaluator controls are in the `docs/` files above; the evaluator's table in [`docs/evaluate.md`](docs/evaluate.md) also carries the observed outcomes for `install.go` (`TestInstallRetirementHooks_EndToEnd`), the server merge-evidence notify sites (`TestMergeEvidenceAppend_NotifiesCaptainRequestRetirer`) and the fishhawkd wiring pin (`TestServeGo_WiresCaptainRequestRetirement`).
+The table lists each control, its test and the mutation used to check it. The PR's counterfactual record lists the runs. The store, Desk, raise and evaluator controls are in the `docs/` files above; the evaluator's table in [`docs/evaluate.md`](docs/evaluate.md) also carries the observed outcomes for `install.go` (`TestInstallRetirementHooks_EndToEnd`), the server merge-evidence notify sites (`TestMergeEvidenceAppend_NotifiesCaptainRequestRetirer`) and the fishhawkd wiring pin (`TestServeGo_WiresCaptainRequestRetirement`).
 
 | Control | Test | Mutation that turns it red |
 |---|---|---|
@@ -170,9 +172,11 @@ Each control below has a pure test, and each was mutated, observed red and resto
 | schema closed, no authority vocabulary, parity, bounds, enums | `TestSchema_*` | open one object; add an `approval` property; add a Go field; drift a bound or an enum |
 | command delimiter run (D6-derived) | `TestParseRaise_RefusesCommandDelimiterRun` | delete the `hasDelimiterRun` check |
 | rendered forms only inside the envelope | `TestView_RenderedFormsOnlyInsideEnvelope` | `View` returns the bare renderer form (every probe lands outside a span); `View` passes `""` as the reference (the attribution names `unresolved reference`); `Ledger` attributes another repository |
+| `AgentView` repository and reference | `TestView_RepositoryGrammar` | skipping valid repositories loses nested and 255-byte paths. Accepting malformed ones exposes a one-part name, newline, empty or 256-byte path through metadata or attribution |
+| malformed repository fallback | `TestView_RepositoryGrammar` | remove either `omitempty` to emit an empty key, or pass an unchecked reference to either form to expose the probe above BEGIN |
 | delimiter payloads stay inside | `TestView_DelimiterPayloadsStayInside` | covered by the prompt envelope's neutralization (`backend/internal/prompt`) |
 | command bytes through the envelope | `TestView_CommandBytesPreservedThroughEnvelope` | the envelope writer also defangs `<<` pairs |
 | stale, `closed_at`, nil request | `TestView_StaleClosedAtAndNil` | drop `Open()` from stale; `>` to `>=`; never set `ClosedAt`; drop the nil guard (panic) |
 | audit payload containment | `TestContainAuditPayload_EveryCategory` | return the payload unchanged; copy the payload's own `id` |
 | malformed payload fails closed | `TestContainAuditPayload_MalformedFailsClosed` | drop the repository-grammar check (newline, one-segment and too-long rows red); drop `valid()` (kind and number rows red) |
-| cross-layer: Desk to wire, and the stored payload | `TestView_FromDeskRaise_Contained` (pgtest) | the same mutations as the two rows above it |
+| cross-layer: Desk to wire, and the stored payload | `TestView_FromDeskRaise_Contained` (pgtest) | bypass seat or option substitution to add a second attribution or a third option after a raise and read. Returning raw audit data exposes the stored probes |
