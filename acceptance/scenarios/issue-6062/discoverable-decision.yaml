@@ -1,0 +1,14 @@
+id: scenario:issue-6062/discoverable-decision
+statement: The MCP tool listing advertises amendment_pending on audit and review. The stage description includes those waits, and fishhawk://runbook describes the decision and re-arm procedure for all four blocking run awaits.
+verify_hint: Inspect the repository-local in-memory MCP tools/list results in TestAwaitAmendment_ToolDescriptions and TestAwaitStageToolDescription_NamesCampaignAmendmentRelease and the resources/read response for fishhawk://runbook in TestOnboarding_RunbookResourceListedAndReadable.
+steps: POST /v0/dev/fixtures with scenario trace-upload-target. Use the returned run and stage IDs. POST {} to /v0/runs/{run}/signing-key. Sign {} via POST /v0/dev/sign using X-Fishhawk-Dev-Private-Key and send {} with X-Fishhawk-Signature to POST /v0/runs/{run}/mcp-token. Use the returned bearer. POST JSON-RPC to /mcp with Mcp-Method, MCP-Protocol-Version 2026-07-28, Accept application/json and text/event-stream, and io.modelcontextprotocol/ protocolVersion, clientCapabilities {} and clientInfo in params._meta. Inspect fishhawk_await_audit, fishhawk_await_review and fishhawk_await_stage in tools/list. Call resources/read with uri and Mcp-Name fishhawk://runbook. Check the scope decisions paragraph and timing guidance.
+assertions:
+    expected: Audit and review advertise amendment_pending, stage includes both, and all four waits have decision and re-arm guidance.
+    observed_at_record: Live MCP dev+bcd4ab287 returned both descriptions and stage named both. Runbook lists stage, children, audit and review, the filing-run action, original cursor or stage, immediate repeat, attention limits and timeout behavior. In-memory description and runbook checks also passed.
+    repro_handle: POST /mcp tools/list and resources/read fishhawk://runbook using 2026-07-28 and Mcp-Name for the resource.
+origin:
+    issue: 6062
+    pr: 6378
+    run_id: 2cf42a2f-96fd-4547-926d-aa282bc860b8
+    head_sha: bcd4ab287bb9d04f29f65ad4f061210d1133f4ed
+    recorded_at: 2026-12-14T02:10:13Z

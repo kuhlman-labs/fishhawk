@@ -1,0 +1,14 @@
+id: scenario:issue-6062/workspace-visibility
+statement: During a transient campaign outage fishhawk_await_audit and fishhawk_await_review can return a workspace request independently visible to the same caller. A campaign refusal, including one with an unreadable body, exposes no workspace request.
+verify_hint: Compare fishhawk_await_audit and fishhawk_await_review MCP tool results for the same sole peer in the repository-local TestAwaitAmendment_Access, TestAwaitAmendment_RefusalBody and TestAwaitAmendment_RefusalRecovery sessions in await_amendment_test.go. Expect amendment_pending on a campaign service failure and timeout or pending without peer details after a refusal until access recovers.
+steps: Check GET /v0/dev/fixtures for amendment scenarios. Use the in-memory MCP sessions at bcd4ab287bb9d04f29f65ad4f061210d1133f4ed and evaluate their response assertions. Run cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAmendment_Access|TestAwaitAmendment_RefusalBody|TestAwaitAmendment_RefusalRecovery)$'
+assertions:
+    expected: Allow independently visible workspace hits on transient failure. Suppress peer details after refusal until valid recovery. Missing campaign_id cannot substitute for explicit null.
+    observed_at_record: Candidate in-memory assertions passed on three executions. Both verbs passed 500, 503, transport, 401, 403, unreadable refusal and transient, omitted, malformed and refresh recovery cases.
+    repro_handle: cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAmendment_Access|TestAwaitAmendment_RefusalBody|TestAwaitAmendment_RefusalRecovery)$'
+origin:
+    issue: 6062
+    pr: 6378
+    run_id: 2cf42a2f-96fd-4547-926d-aa282bc860b8
+    head_sha: bcd4ab287bb9d04f29f65ad4f061210d1133f4ed
+    recorded_at: 2026-12-14T02:10:13Z

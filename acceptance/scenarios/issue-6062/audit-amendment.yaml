@@ -1,0 +1,14 @@
+id: scenario:issue-6062/audit-amendment
+statement: While fishhawk_await_audit is waiting for slices_integrated, a live amendment from another run in the campaign returns amendment_pending with the full request and a fishhawk_decide_scope_amendment next_step naming the filing run and amendment.
+verify_hint: Inspect the fishhawk_await_audit MCP result in the repository-local in-memory session TestAwaitAudit_CampaignAmendmentMidPoll in await_audit_test.go. Compare the returned row, campaign and issue fields and next_step.params to the filing child and its request.
+steps: Check GET /v0/dev/fixtures for amendment scenarios. Use the in-memory MCP sessions at bcd4ab287bb9d04f29f65ad4f061210d1133f4ed and evaluate their response assertions. Run cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAudit_CampaignAmendmentMidPoll)$'
+assertions:
+    expected: A live campaign child interrupts slices_integrated with amendment_pending, the full row, campaign and issue metadata and fishhawk_decide_scope_amendment targeting the child and request.
+    observed_at_record: Candidate in-memory assertions passed on three executions. The audit mid-poll case passed the campaign release and filing identity checks.
+    repro_handle: cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAudit_CampaignAmendmentMidPoll)$'
+origin:
+    issue: 6062
+    pr: 6378
+    run_id: 2cf42a2f-96fd-4547-926d-aa282bc860b8
+    head_sha: bcd4ab287bb9d04f29f65ad4f061210d1133f4ed
+    recorded_at: 2026-12-14T02:10:13Z

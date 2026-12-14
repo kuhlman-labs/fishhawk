@@ -1,0 +1,14 @@
+id: scenario:issue-6062/inconclusive-final-read
+statement: If a final audit or review lookup times out while the outer wait remains live, fishhawk_await_audit and fishhawk_await_review still return the confirmed amendment_pending result with the filing row and its action.
+verify_hint: Inspect structured MCP responses from the repository-local TestAwaitAudit_AmendmentNestedTimeout and TestAwaitReview_AmendmentNestedTimeout sessions in await_audit_test.go and review_test.go. With a confirmed request and the nested query stalled, require the same filing IDs and action, unchanged cursor or stage, and no run_terminal or verdict.
+steps: Check GET /v0/dev/fixtures for amendment scenarios. Use the in-memory MCP sessions at bcd4ab287bb9d04f29f65ad4f061210d1133f4ed and evaluate their response assertions. Run cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAudit_AmendmentNestedTimeout|TestAwaitReview_AmendmentNestedTimeout|TestAwaitAmendment_BackstopFailureKeepsPolling|TestAwaitAmendment_Deadline|TestAwaitAmendment_AbsoluteExpiry)$'
+assertions:
+    expected: A short nested timeout preserves a confirmed full amendment and action at the original cursor or stage while the outer wait is live. A failed terminal backstop alone keeps polling to deadline.
+    observed_at_record: Candidate in-memory assertions passed on three executions. Both nested-timeout sessions passed. Audit covered stalled, deadline, body and late reads for slices_integrated and implement_reviewed. Both terminal backstop polling cases passed.
+    repro_handle: cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAudit_AmendmentNestedTimeout|TestAwaitReview_AmendmentNestedTimeout|TestAwaitAmendment_BackstopFailureKeepsPolling|TestAwaitAmendment_Deadline|TestAwaitAmendment_AbsoluteExpiry)$'
+origin:
+    issue: 6062
+    pr: 6378
+    run_id: 2cf42a2f-96fd-4547-926d-aa282bc860b8
+    head_sha: bcd4ab287bb9d04f29f65ad4f061210d1133f4ed
+    recorded_at: 2026-12-14T02:10:13Z
