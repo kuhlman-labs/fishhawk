@@ -349,7 +349,7 @@ func testEvidence(t *testing.T) {
 		}},
 		{"RenamedDuringRun", "inconsistent repository identity", func(_ *scopeEvidence, f *sourceFact) { f.DisplayName = "Acme/NEW" }},
 		{"CreationConflict", "inconsistent repository identity", func(_ *scopeEvidence, f *sourceFact) { f.CreatedAt = birth.Add(-time.Hour) }},
-		{"OwnershipSpansAccounts", "conflicting owners", func(sc *scopeEvidence, _ *sourceFact) { sc.AccountID = &tenantB }},
+		{"OwnershipSpansAccountsLocal", "conflicting owners", func(sc *scopeEvidence, _ *sourceFact) { sc.AccountID = &tenantB }},
 		{"IncompleteScope", "github[8] listing truncated", func(sc *scopeEvidence, _ *sourceFact) { sc.Failure = "listing truncated" }},
 		{"ListingElsewhereDoesNotSettle", "github[8] timeout", func(_ *scopeEvidence, f *sourceFact) { f.Failure = "timeout" }},
 	} {
@@ -371,6 +371,17 @@ func testEvidence(t *testing.T) {
 			}
 		})
 	}
+	t.Run("OwnershipSpansAccounts", func(t *testing.T) {
+		s := fixture()
+		s.register(&tenantA)
+		s.before.Installations = append(s.before.Installations, db.InstallationsRow{Provider: "github", InstallationRef: "8", AccountID: tenantB})
+		// Only A is eligible for this row. B's list still disproves sole ownership.
+		other := routeFact("8", &tenantB, forgeID)
+		other.Listed = map[string]sourceFact{"acme/new": other.ByName[observedName]}
+		other.ByName = nil
+		s.scopes = append(s.scopes, other)
+		s.check(t, "conflicting owners", false)
+	})
 	t.Run("MissingLookup", func(t *testing.T) {
 		s := fixture()
 		s.scopes[0].ByName = nil
@@ -490,6 +501,28 @@ func testOwnership(t *testing.T) {
 					t.Fatal("wrong owner flags")
 				}
 			}
+		})
+	}
+	for _, tc := range []struct {
+		table string
+		prior bool
+	}{
+		{"repo_acl_entries", false}, {"alert_incidents", false}, {"campaigns", false}, {"runs", false},
+		{"repo_acl_entries", true}, {"alert_incidents", true},
+	} {
+		t.Run(fmt.Sprintf("UnattestedMove/%s/prior=%t", tc.table, tc.prior), func(t *testing.T) {
+			s := fixture()
+			s.before.Rows[0].Key.Table = tc.table
+			if tc.table == "repo_acl_entries" {
+				s.before.Rows[0].Provider = "github"
+			}
+			if tc.prior {
+				s.prior(nil, "Acme/Old")
+			}
+			f := s.scopes[0].ByName[observedName]
+			f.DisplayName = "Other/New"
+			s.scopes[0].ByName[observedName] = f
+			s.check(t, "unproven namespace move", false)
 		})
 	}
 	t.Run("UnprovenMove", func(t *testing.T) {

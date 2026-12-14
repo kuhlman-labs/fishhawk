@@ -927,3 +927,47 @@ func TestStore_ApplySnapshot(t *testing.T) {
 		t.Fatal("lost later observation")
 	}
 }
+
+func TestStore_UnattestedMove(t *testing.T) {
+	for _, table := range []string{"repo_acl_entries", "alert_incidents", "campaigns"} {
+		t.Run(table, func(t *testing.T) {
+			// Only the unrelated run supplies installation 7.
+			f := newStoreFixture(t, false)
+			switch table {
+			case "repo_acl_entries":
+				rowExec(t, f.db, "INSERT INTO repo_acl_entries(id,provider,subject,repo,permission) VALUES(gen_random_uuid(),'github','user','acme/listed','read')")
+			case "alert_incidents":
+				rowExec(t, f.db, "INSERT INTO alert_incidents(source_id,repo,fingerprint,claim_token) VALUES('s','acme/listed','x',gen_random_uuid())")
+			case "campaigns":
+				rowExec(t, f.db, "INSERT INTO campaigns(id,repo,epic_ref) VALUES(gen_random_uuid(),'acme/listed','issue:1')")
+			}
+			snap := f.inventory(t)
+			b := proposed(snap.Rows[1])
+			b.Proof.DisplayName, b.Proof.SameAccountMove = "Other/New", true
+			f.refused(t, snap, errProof, b)
+			f.check(t, nil, "SELECT repository_id FROM "+table)
+		})
+	}
+}
+
+func TestStore_MoveEvidence(t *testing.T) {
+	s := store{githubBase: testRoot}
+	row := legacy(1)
+	row.Ref = new("7")
+	b := proposed(row)
+	b.Proof.DisplayName, b.Proof.SameAccountMove = "Other/New", true
+	if err := s.validateProof(indexCatalog(inventory{}), row, b); err != nil {
+		t.Fatalf("explicit local installation refused: %v", err)
+	}
+	old := db.IdentitiesRow{ID: localID, Provider: "github", ForgeHost: b.Identity.Host, ForgeRepoID: "202", DisplayName: "Acme/Old", AccountID: &tenantA}
+	snap := inventory{Identities: []db.IdentitiesRow{old}}
+	if err := s.validateProof(indexCatalog(snap), row, b); err != errProof {
+		t.Errorf("move across recorded owner: %v", err)
+	}
+	snap.Identities[0].AccountID = nil
+	snap.Claims = []db.ClaimsRow{{RepositoryID: localID, NameFolded: "other/live"}}
+	b.Proof.DisplayName, b.Proof.SameAccountMove = "Acme/New", false
+	if err := s.validateProof(indexCatalog(snap), row, b); err != errProof {
+		t.Errorf("move across live namespace: %v", err)
+	}
+}

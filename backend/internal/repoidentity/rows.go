@@ -39,10 +39,11 @@ type observation struct {
 }
 
 type rowHints struct {
-	AccountID *uuid.UUID
-	Provider  string
-	Scope     forge.CredentialScope
-	Reason    string
+	Partitioned bool // physical account column or validated run parent, even when NULL
+	AccountID   *uuid.UUID
+	Provider    string
+	Scope       forge.CredentialScope
+	Reason      string
 }
 
 func (r rowFacts) parentKey(t tableSpec) rowKey {
@@ -70,7 +71,7 @@ func (o observation) effectiveHints() rowHints {
 	if o.Repo == nil || *o.Repo == "" {
 		return rowHints{Reason: "no repository text"}
 	}
-	h := rowHints{AccountID: o.AccountID}
+	h := rowHints{AccountID: o.AccountID, Partitioned: t.ownAccount}
 	switch t.name {
 	case "runs":
 		return o.runHints()
@@ -124,7 +125,7 @@ func sameUUID(a, b *uuid.UUID) bool {
 // Migration 0076 leaves both NULL and empty refs eligible for fallback.
 // gitlab_ci independently rules out a numeric GitHub installation.
 func (r rowFacts) runHints() rowHints {
-	h := rowHints{AccountID: r.AccountID, Provider: forge.FamilyOfInstallationRef(r.Ref)}
+	h := rowHints{AccountID: r.AccountID, Partitioned: true, Provider: forge.FamilyOfInstallationRef(r.Ref)}
 	ci := r.RunnerKind == "gitlab_ci"
 	var fallback string
 	if r.InstallationID.Valid {

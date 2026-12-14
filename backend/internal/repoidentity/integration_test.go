@@ -228,6 +228,9 @@ func TestBackfill_EndToEnd_LocalNullAccount(t *testing.T) {
 	steps := []sourceReply{mintReply(ghHost, "77"), reply(ghHost+list1, listed101), statusReply(ghHost+"/repos/acme/gone", 404),
 		{target: ghHost + "/repos/acme/old", status: 301, location: "https://decoy.example/repositories/202"},
 		reply(ghHost+by202, repo202), reply(ghHost+appNew, `{"id":77}`), reply(ghHost+by202, repo202)}
+	for i := range steps {
+		steps[i].scope = "77"
+	}
 	t.Run("preview", func(t *testing.T) {
 		before := db.state(t, true)
 		r, err := Run(t.Context(), db.pool, Options{Sources: fakeSources(t, steps...).SourceConfig})
@@ -276,7 +279,7 @@ func tenantSources(t *testing.T, second string, lookups ...sourceReply) SourceCo
 	t.Helper()
 	steps := []sourceReply{
 		mintReply(ghHost, "7"), reply(ghHost+list1, sharedList),
-		mintReply(enterprise, "8"), reply(enterprise+list1, second),
+		mintReply(enterprise, "8"), reply(enterprise+list1, second).forScope("8"),
 		reply(labHost+labID, sharedProject),
 	}
 	steps = append(steps, lookups...)
@@ -341,7 +344,7 @@ func TestBackfill_EndToEnd_IsolationAndProof(t *testing.T) {
 		config := tenantSources(t, sharedList,
 			reply(ghHost+"/repos/only-a/public", `{"id":88,"full_name":"only-a/public","created_at":"2020-01-01T00:00:00Z"}`),
 			statusReply(ghHost+"/repos/only-a/public/installation", 404),
-			statusReply(enterprise+"/repos/only-b/missing", 404),
+			statusReply(enterprise+"/repos/only-b/missing", 404).forScope("8"),
 			statusReply(labHost+"/api/v4/projects/acme%2Fc-only", 404))
 		before := db.state(t, false)
 		start := readValue[time.Time](t, db, "SELECT clock_timestamp()")
@@ -366,7 +369,7 @@ func TestBackfill_EndToEnd_IsolationAndProof(t *testing.T) {
 			dependent := db.runRow(t, "acme/listed", "local", nil, nil, &b)
 			campaign := rowKey{Table: "campaigns", ID: uuid.New()}
 			rowExec(t, db.pool, "INSERT INTO campaigns(id,repo,epic_ref) VALUES($1,'acme/listed','issue:1')", campaign.ID)
-			config := tenantSources(t, noRepos, statusReply(enterprise+"/repos/acme/listed", tc.status))
+			config := tenantSources(t, noRepos, statusReply(enterprise+"/repos/acme/listed", tc.status).forScope("8"))
 			start := readValue[time.Time](t, db, "SELECT clock_timestamp()")
 			r, err := Run(t.Context(), db.pool, Options{Sources: config, Apply: true})
 			misses := map[rowKey]string{}
@@ -552,5 +555,35 @@ func TestBackfill_AllTables(t *testing.T) {
 		if total.Resolved != wantHits || total.Unresolved != wantExcluded || total.Excluded != wantExcluded || total.Absent != 0 {
 			t.Errorf("unexpected inventory totals %+v", total)
 		}
+	}
+}
+
+func TestBackfill_ContradictoryLookup(t *testing.T) {
+	for _, change := range []string{"name", "creation"} {
+		t.Run(change, func(t *testing.T) {
+			db := newIntegrationDB(t)
+			run := func(name string) rowKey { return db.runRow(t, name, "local", new("7"), nil, nil) }
+			alias := "acme/old"
+			fresh := strings.Replace(repo202, "New", "Changed", 1)
+			if change == "creation" {
+				alias = "acme/before" // sort the failed lookup ahead of the list hit
+				fresh = strings.Replace(repo202, "2020", "2021", 1)
+			}
+			listed, old, independent := run("acme/new"), run(alias), run("acme/listed")
+			list := `{"total_count":2,"repositories":[` + repo202 + "," + repo101 + "]}"
+			f := fakeSources(t, mintReply(ghHost, "7"), reply(ghHost+list1, list),
+				sourceReply{target: ghHost + "/repos/" + alias, status: 301, location: by202},
+				reply(ghHost+by202, repo202), reply(ghHost+appNew, `{"id":7}`), reply(ghHost+by202, fresh))
+			start := readValue[time.Time](t, db, "SELECT clock_timestamp()")
+			r, err := Run(t.Context(), db.pool, Options{Sources: f.SourceConfig, Apply: true})
+			const reason = "inconsistent repository identity"
+			const failure = "github[7] " + reason
+			if err == nil || err.Error() != "incomplete forge evidence" || r == nil || !slices.Equal(r.Failures, []string{failure}) {
+				t.Fatalf("lost source failure: %+v %v", r, err)
+			}
+			id := identityKey{"github", "github.com", "101"}
+			db.check(t, r, true, decisions{map[rowKey]identityKey{independent: id}, map[rowKey]string{listed: reason, old: failure}})
+			db.history(t, start, currentRepo{id, nil, "Acme/Listed", ""})
+		})
 	}
 }

@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -26,14 +28,13 @@ import (
 )
 
 const (
-	ghHost    = "api.github.com"
-	labHost   = "lab.example"
-	mint7     = "/app/installations/7/access_tokens"
-	list1     = "/installation/repositories?per_page=100&page=1"
-	tokenBody = `{"token":"synthetic","expires_at":"2099-01-01T00:00:00Z"}`
-	noRepos   = `{"total_count":0,"repositories":[]}`
-	repo202   = `{"id":202,"full_name":"Acme/New","created_at":"2020-01-02T03:04:05Z"}`
-	project9  = `{"id":9,"path_with_namespace":"acme/sub/new","created_at":"2020-01-02T03:04:05Z"}`
+	ghHost   = "api.github.com"
+	labHost  = "lab.example"
+	mint7    = "/app/installations/7/access_tokens"
+	list1    = "/installation/repositories?per_page=100&page=1"
+	noRepos  = `{"total_count":0,"repositories":[]}`
+	repo202  = `{"id":202,"full_name":"Acme/New","created_at":"2020-01-02T03:04:05Z"}`
+	project9 = `{"id":9,"path_with_namespace":"acme/sub/new","created_at":"2020-01-02T03:04:05Z"}`
 )
 
 var testSourceSigner = sync.OnceValues(func() (*githubapp.Signer, error) {
@@ -45,10 +46,16 @@ var testSourceSigner = sync.OnceValues(func() (*githubapp.Signer, error) {
 })
 
 type sourceReply struct {
+	scope          string // expected REST installation, defaults to 7
 	target         string
 	body           string
 	status         int
 	location, link string
+}
+
+func (r sourceReply) forScope(ref string) sourceReply {
+	r.scope = ref
+	return r
 }
 
 func reply(target, body string) sourceReply { return sourceReply{target: target, body: body} }
@@ -58,6 +65,7 @@ func statusReply(target string, status int) sourceReply {
 
 type sourceFixture struct {
 	SourceConfig
+	tokens         map[string]string
 	mu             sync.Mutex
 	log            []string
 	dials, foreign atomic.Int32
@@ -74,7 +82,9 @@ func fakeSources(t *testing.T, replies ...sourceReply) *sourceFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &sourceFixture{SourceConfig: SourceConfig{GitHubSigner: signer}}
+	f := &sourceFixture{SourceConfig: SourceConfig{GitHubSigner: signer}, tokens: map[string]string{
+		"7": rand.Text(), "8": rand.Text(), "77": rand.Text(),
+	}}
 	decoy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		f.foreign.Add(1)
 		fmt.Fprint(w, repo202)
@@ -99,8 +109,15 @@ func fakeSources(t *testing.T, replies ...sourceReply) *sourceFixture {
 		if strings.HasSuffix(r.URL.Path, "/access_tokens") {
 			method = "POST"
 		}
+		ref := step.scope
+		if ref == "" {
+			ref = "7"
+		}
+		if !lab && !app && auth != "Bearer "+f.tokens[ref] {
+			t.Errorf("wrong installation credential on %s, want scope %s", target, ref)
+		}
 		if r.Method != method || (lab && (r.Header.Get("Private-Token") != "synthetic-lab" || auth != "")) ||
-			(!lab && (r.Header.Get("Private-Token") != "" || !strings.HasPrefix(auth, "Bearer ") || (auth == "Bearer synthetic") == app)) {
+			(!lab && (r.Header.Get("Private-Token") != "" || !strings.HasPrefix(auth, "Bearer ") || (app && strings.Count(auth, ".") != 2))) {
 			t.Errorf("wrong method or credential on %s", target)
 		}
 		if step.location != "" {
@@ -111,6 +128,13 @@ func fakeSources(t *testing.T, replies ...sourceReply) *sourceFixture {
 		}
 		if step.status != 0 {
 			w.WriteHeader(step.status)
+		}
+		if method == "POST" && step.status == http.StatusCreated {
+			issued := f.tokens[path.Base(path.Dir(r.URL.Path))]
+			if err := json.NewEncoder(w).Encode(map[string]any{"token": issued, "expires_at": time.Now().Add(time.Hour)}); err != nil {
+				t.Error(err)
+			}
+			return
 		}
 		fmt.Fprint(w, step.body)
 	}))
@@ -223,7 +247,7 @@ func TestSources_SnapshotRejectsNoncanonicalRefs(t *testing.T) {
 
 func TestNewBackfillClients_Wiring(t *testing.T) {
 	base := "https://gh.example:8443/api/v3/"
-	f := fakeSources(t, sourceReply{target: "gh.example:8443/api/v3" + mint7, status: 201, body: tokenBody}, reply("gh.example:8443/api/v3"+list1, noRepos))
+	f := fakeSources(t, mintReply("gh.example:8443/api/v3", "7"), reply("gh.example:8443/api/v3"+list1, noRepos))
 	f.GitHubAllowedHosts = []string{"gh.example"}
 	r := f.route("github", forge.FromRef("7"), &base)
 	c := newBackfillClients(f.SourceConfig, r)
@@ -249,11 +273,14 @@ func TestNewBackfillClients_Wiring(t *testing.T) {
 	}
 }
 
-type testSourceTokens struct{ calls int }
+type testSourceTokens struct {
+	calls int
+	value string
+}
 
 func (s *testSourceTokens) Token(context.Context, int64) (string, error) {
 	s.calls++
-	return "synthetic", nil
+	return s.value, nil
 }
 
 func TestNewBackfillClients_MintLegAllowlist(t *testing.T)   { testSourcePolicy(t, "mint") }
@@ -282,7 +309,7 @@ func testSourcePolicy(t *testing.T, leg string) {
 				override = &tt.base
 			}
 			target := map[string]string{"mint": mint7, "rest": list1, "app": "/repos/Acme/New/installation", "gitlab": "/api/v4/projects/9"}[leg]
-			body := map[string]string{"mint": tokenBody, "rest": noRepos, "app": `{"id":7}`, "gitlab": project9}[leg]
+			body := map[string]string{"rest": noRepos, "app": `{"id":7}`, "gitlab": project9}[leg]
 			var steps []sourceReply
 			if tt.want == "" {
 				step := reply(host+target, body)
@@ -309,7 +336,7 @@ func testSourcePolicy(t *testing.T, leg string) {
 			if leg == "gitlab" && tt.name == "exact" {
 				f.GitLabAllowedHosts[0] = "unrelated.example"
 			}
-			tokens := new(testSourceTokens)
+			tokens := &testSourceTokens{value: f.tokens["7"]}
 			ctx := t.Context()
 			var err error
 			switch leg {
@@ -352,7 +379,7 @@ func TestNewBackfillClients_NoFollowEveryGitHubPath(t *testing.T) {
 			f := fakeSources(t, step)
 			scope := forge.FromRef("7")
 			c := newBackfillClients(f.SourceConfig, f.route("github", scope, nil))
-			c.rest.Tokens = new(testSourceTokens)
+			c.rest.Tokens = &testSourceTokens{value: f.tokens["7"]}
 			ctx := t.Context()
 			var err error
 			switch name {
@@ -389,7 +416,7 @@ func TestNewBackfillClients_DirectRedirectPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			req.Header.Set("Authorization", "Bearer synthetic-app")
+			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s.%s.%s", rand.Text(), rand.Text(), rand.Text()))
 			resp, err := hc.Do(req)
 			if err != nil {
 				t.Fatal(err)

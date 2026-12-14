@@ -23,6 +23,8 @@ import (
 // Failure denotes incomplete evidence. Reason is ordinary unresolved residue.
 type sourceFact struct {
 	Identity        identityKey
+	Conflict        identityKey // contradictory reads can only disqualify this identity
+	Discovered      bool        // positive App discovery without a repository ID
 	DisplayName     string
 	CreatedAt       time.Time
 	Proven          bool
@@ -209,7 +211,7 @@ func (p *sourcePass) githubLookup(ctx context.Context, name string) sourceFact {
 		if err != nil {
 			return membershipRefusal(sourceFact{}, err)
 		}
-		return sourceFact{Reason: "unknown installation"}
+		return sourceFact{Discovered: true, Reason: "unknown installation"}
 	}
 	item, err := p.clients.rest.LookupRepositoryIdentity(ctx, p.Scope, repoRef(name))
 	if errors.Is(err, forge.ErrNotFound) {
@@ -228,7 +230,7 @@ func (p *sourcePass) githubLookup(ctx context.Context, name string) sourceFact {
 		return sourceFact{Failure: sourceFailure(err)}
 	}
 	if !f.agrees(p.fact(fresh.ID, fresh.FullName, fresh.CreatedAt)) {
-		return sourceFact{Failure: "inconsistent repository identity"}
+		return sourceFact{Conflict: f.Identity, Failure: "inconsistent repository identity"}
 	}
 	f.Proven = true
 	return f

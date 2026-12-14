@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,7 +27,7 @@ const (
 )
 
 func mintReply(host, ref string) sourceReply {
-	return sourceReply{target: host + "/app/installations/" + ref + "/access_tokens", body: tokenBody, status: 201}
+	return sourceReply{target: host + "/app/installations/" + ref + "/access_tokens", status: 201}
 }
 
 type sourceTransport func(*http.Request) (*http.Response, error)
@@ -98,13 +99,13 @@ func TestSources_ListThenLookup(t *testing.T) {
 			case "allListsFirst", "perScope":
 				snap.Rows[0].Ref = nil
 				snap.Installations = append(snap.Installations, sourceInstall("8", nil))
-				second := []sourceReply{mintReply(ghHost, "8"), reply(ghHost+list1, noRepos)}
+				second := []sourceReply{mintReply(ghHost, "8"), reply(ghHost+list1, noRepos).forScope("8")}
 				if name == "perScope" {
 					steps[1].body = listed202
 					steps = steps[:2]
 				}
 				steps = append(append(steps[:2:2], second...), steps[2:]...)
-				steps = append(steps, statusReply(ghHost+pathNew, 404))
+				steps = append(steps, statusReply(ghHost+pathNew, 404).forScope("8"))
 			case "dedup", "caseDedup":
 				snap.Rows = append(snap.Rows, sourceRow("acme/new", "7"))
 				if name == "caseDedup" {
@@ -465,7 +466,7 @@ func TestSources_Partitions(t *testing.T) {
 		unregistered.AccountID = &first.AccountID
 		snap := inventory{Rows: []observation{row, unregistered, sourceRow("public/alias", "07")}}
 		snap.Installations = []db.InstallationsRow{second, first}
-		f := fakeSources(t, mintReply(ghHost, "7"), reply(ghHost+list1, noRepos), mintReply(ghHost, "8"), statusReply(ghHost+list1, 500), statusReply(ghHost+"/repos/private/name", 404))
+		f := fakeSources(t, mintReply(ghHost, "7"), reply(ghHost+list1, noRepos), mintReply(ghHost, "8"), statusReply(ghHost+list1, 500).forScope("8"), statusReply(ghHost+"/repos/private/name", 404))
 		got := f.collect(t, snap)
 		if len(got) != 2 || got[0].Failure != "" || got[0].ByName["private/name"].Reason != "not found or invisible" || got[1].Failure != "forge error" {
 			t.Fatal("scope isolation failed")
@@ -584,6 +585,41 @@ func TestSources_MovedNamespace(t *testing.T) {
 			matched := fact.Proven && sameUUID(row.AccountID, p.AccountID)
 			if matched != (name == "sameAccount" || name == "local") || (fact.Proven && fact.DisplayName != "Acme/New") {
 				t.Fatalf("matched partition=%t", matched)
+			}
+		})
+	}
+}
+
+func TestSources_CompetingDiscovery(t *testing.T) {
+	for _, status := range []int{200, 404} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			row := legacy(1)
+			row.Key.Table, row.Repo = "campaigns", new("acme/listed")
+			reg := sourceInstall("gitlab:9", nil)
+			reg.ProjectPath = row.Repo
+			snap := inventory{Rows: []observation{row}}
+			snap.Accounts = []db.AccountsRow{{ID: reg.AccountID, Provider: "gitlab", AccountKey: "acme"}}
+			snap.Installations = []db.InstallationsRow{reg}
+			f := fakeSources(t, reply(labHost+labID, sharedProject),
+				sourceReply{target: ghHost + "/repos/acme/listed/installation", status: status, body: `{"id":98}`},
+				reply(labHost+"/api/v4/projects/acme%2Flisted", sharedProject), reply(labHost+labID, sharedProject))
+			f.GitLabBaseURL, f.GitLabToken = "https://"+labHost, "synthetic-lab"
+			r := newResolver(snap, f.collect(t, snap))
+			want := ""
+			if status == 200 {
+				want = "ambiguous repository"
+			}
+			for range 2 {
+				var report Report
+				batch := report.plan(snap.Rows, r, "")
+				if report.Rows[0].Reason != want || (len(batch) == 0) != (want != "") {
+					t.Errorf("campaign decision %+v, want reason %q", report.Rows[0], want)
+				}
+				row.RunnerKind = "gitlab_ci"
+				if p, reason := r.decide(row, nil, ""); reason != "" || p.Scope.Ref() != "gitlab:9" {
+					t.Fatalf("unrelated discovery blocked GitLab: %+v %q", p, reason)
+				}
+				slices.Reverse(r.scopes)
 			}
 		})
 	}

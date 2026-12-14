@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"flag"
 	"fmt"
@@ -42,6 +43,9 @@ const (
 	labAllow  = "FISHHAWKD_GITLAB_INSTALLATION_HOST_ALLOWLIST"
 	badDSN    = "postgres://dsn-sentinel@127.0.0.1:bad/db"
 )
+
+// Only installation 77 is minted by the CLI fixture.
+var repoMint77 = rand.Text()
 
 var repoCLIEnv = []string{repoDB, appIDEnv, appKeyEnv, hubAPI, labAPI, labToken, hubAllow, labAllow}
 
@@ -91,7 +95,8 @@ func repoCommand(t *testing.T, want int, diagnostic string, args ...string) stri
 	b, err := os.ReadFile(out.Name())
 	repoOK(t, err)
 	stdout, stderr := string(b), logs.String()
-	repoClean(t, stdout+stderr)
+	repoClean(t, stdout)
+	repoClean(t, stderr)
 	if code != want {
 		t.Errorf("exit=%d want %d", code, want)
 	}
@@ -115,9 +120,9 @@ func repoCommand(t *testing.T, want int, diagnostic string, args ...string) stri
 
 func repoClean(t *testing.T, output string) {
 	t.Helper()
-	for _, secret := range []string{"dsn-sentinel", "key-sentinel", "lab-sentinel", "token-sentinel", "body-sentinel", "arg-sentinel", "PRIVATE KEY-----", "\x1b", "\x7f"} {
+	for _, secret := range []string{"dsn-sentinel", "key-sentinel", "lab-sentinel", repoMint77, "body-sentinel", "arg-sentinel", "PRIVATE KEY-----", "\x1b", "\x7f"} {
 		if strings.Contains(output, secret) {
-			t.Fatalf("output leaked sentinel %q", secret)
+			t.Fatal("output leaked sentinel")
 		}
 	}
 }
@@ -148,6 +153,10 @@ func (f *repoForge) start(t *testing.T, mode string) {
 		default:
 			t.Errorf("unexpected host %q", r.Host)
 		}
+		if (path == "/installation/repositories" || path == "/repositories/202" || path == "/repos/acme/old" || path == "/repos/acme/gone") &&
+			r.Header.Get("Authorization") != "Bearer "+repoMint77 {
+			t.Errorf("wrong installation credential on %s, want scope 77", path)
+		}
 		switch path {
 		case "/app/installations/77/access_tokens":
 			parts := strings.Split(r.Header.Get("Authorization"), ".")
@@ -157,7 +166,9 @@ func (f *repoForge) start(t *testing.T, mode string) {
 				t.Error("wrong App issuer")
 			}
 			w.WriteHeader(201)
-			fmt.Fprint(w, `{"token":"token-sentinel","expires_at":"2099-01-01T00:00:00Z"}`)
+			if err := json.NewEncoder(w).Encode(map[string]any{"token": repoMint77, "expires_at": time.Now().Add(time.Hour)}); err != nil {
+				t.Error(err)
+			}
 		case "/installation/repositories":
 			n := f.pages.Add(1)
 			switch mode {

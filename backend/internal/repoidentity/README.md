@@ -74,11 +74,17 @@ JSON, URLs and `audit_entries` stay outside the inventory.
    only the id for a fresh request on the frozen API. Never follow its authority.
    GitLab requires consistent path and numeric reads, same-origin moves and
    the registered project's exact authorized path and namespace. Visibility
-   alone cannot prove ownership. Identity and membership reads require one
-   bounded JSON document (8 MiB) and positive ids. Clients use 30-second
-   timeouts. Work scales with distinct names times relevant scopes.
+   alone cannot prove ownership. A positive GitHub App discovery for an
+   unknown installation competes with other matches for that spelling on
+   compatible routes, even without a repository ID. It cannot authorize a
+   binding. A discovery 404 supplies no competing match. Identity and
+   membership reads require one bounded JSON document (8 MiB) and positive
+   ids. Clients use 30-second timeouts. Work scales with distinct names
+   times relevant scopes.
 4. Require one consistent `(provider, forge_host, forge_repo_id)` with a
-   canonical positive decimal repository or project id. GitHub installation
+   canonical positive decimal repository or project id. If the fresh GitHub
+   by-ID read contradicts a name or creation time, discard every candidate
+   for that identity, including earlier list hits. GitHub installation
    numbers select credentials. They do not identify repositories. Check
    observed, current and prior live names against competing ids and all
    recorded history. Refuse rows earlier than forge creation. A run child
@@ -89,7 +95,10 @@ JSON, URLs and `audit_entries` stay outside the inventory.
 5. Require a matching registered owner for tenant rows. A local row can link
    to a unique proven registration while retaining its NULL partition.
    A namespace move needs proof of the same identity within the same account,
-   including proven local NULL to local NULL. Unknown prior ownership,
+   including proven local NULL to local NULL. A local move requires a physical
+   or inherited NULL account and either a matching installation hint or a
+   prior local record for that identity. ACL entries and unlinked incidents
+   have no partition evidence for a move. Unknown prior ownership,
    conflicting proof and transfers cannot authorize a move. Only unambiguous
    registration proof in the same namespace can enrich a NULL observed owner.
    Never replace or clear a recorded owner, change prior partitions or adopt

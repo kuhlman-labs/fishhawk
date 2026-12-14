@@ -232,12 +232,22 @@ type installationKey struct {
 type lockedCatalog struct {
 	installs   map[installationKey]db.InstallationsRow
 	identities map[identityKey]db.IdentitiesRow
+	live       map[uuid.UUID]string
 }
 
-// Both indexes use the database unique keys. A large batch should not
+// The indexes use the database unique keys. A large batch should not
 // rescan the entire catalog under the write locks for each legacy row.
 func indexCatalog(fresh inventory) lockedCatalog {
-	c := lockedCatalog{make(map[installationKey]db.InstallationsRow), make(map[identityKey]db.IdentitiesRow)}
+	c := lockedCatalog{
+		installs:   make(map[installationKey]db.InstallationsRow),
+		identities: make(map[identityKey]db.IdentitiesRow),
+		live:       make(map[uuid.UUID]string),
+	}
+	for _, claim := range fresh.Claims {
+		if !claim.SupersededAt.Valid {
+			c.live[claim.RepositoryID] = claim.NameFolded
+		}
+	}
 	for _, i := range fresh.Installations {
 		c.installs[installationKey{i.Provider, i.InstallationRef}] = i
 	}
@@ -245,6 +255,34 @@ func indexCatalog(fresh inventory) lockedCatalog {
 		c.identities[identityKey{r.Provider, r.ForgeHost, r.ForgeRepoID}] = r
 	}
 	return c
+}
+
+// A missing identity has no live name, even if the catalog contains a
+// different repository whose primary key is the zero UUID.
+func (c lockedCatalog) liveName(id identityKey) string {
+	if old, ok := c.identities[id]; ok {
+		return c.live[old.ID]
+	}
+	return ""
+}
+
+func (c lockedCatalog) namespaceMove(name string, p *bindingProof) bool {
+	ns := namespace(p.DisplayName)
+	old, known := c.identities[p.Identity]
+	live := c.liveName(p.Identity)
+	return namespace(name) != ns || (known && namespace(old.DisplayName) != ns) || (live != "" && namespace(live) != ns)
+}
+
+// An unscoped local row needs prior history for this exact identity.
+// A route discovered from another row cannot establish its partition.
+func (c lockedCatalog) provesMove(h rowHints, p *bindingProof) bool {
+	if !h.Partitioned || p.Enrich || !sameUUID(h.AccountID, p.AccountID) {
+		return false
+	}
+	if old, known := c.identities[p.Identity]; known {
+		return sameUUID(old.AccountID, p.AccountID)
+	}
+	return h.AccountID != nil || h.Scope == p.Scope
 }
 
 func (s store) validateProof(c lockedCatalog, row observation, b binding) error {
@@ -289,12 +327,7 @@ func (s store) validateProof(c lockedCatalog, row observation, b binding) error 
 		return errProof
 	}
 
-	owner := namespace(p.DisplayName)
-	moved := namespace(*row.Repo) != owner
-	if old, ok := c.identities[b.Identity]; ok {
-		moved = moved || namespace(old.DisplayName) != owner
-	}
-	if moved && (!p.SameAccountMove || p.Enrich || !sameUUID(h.AccountID, p.AccountID)) {
+	if c.namespaceMove(*row.Repo, p) && (!p.SameAccountMove || !c.provesMove(h, p)) {
 		return errProof
 	}
 	return nil

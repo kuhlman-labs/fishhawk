@@ -30,7 +30,6 @@ type resolver struct {
 	ambiguous               map[scopedName]bool
 	claims                  map[scopedName]uuid.UUID
 	reused                  map[scopedName]bool
-	live                    map[uuid.UUID]string
 	failures                []string
 }
 
@@ -41,7 +40,6 @@ func newResolver(s inventory, scopes []scopeEvidence) *resolver {
 		inconsistent: make(map[identityKey]bool), contested: make(map[identityKey]bool),
 		names: make(map[scopedName]identityKey), ambiguous: make(map[scopedName]bool),
 		claims: make(map[scopedName]uuid.UUID), reused: make(map[scopedName]bool),
-		live: make(map[uuid.UUID]string),
 	}
 	for _, c := range s.Claims {
 		k := scopedName{c.Provider, c.ForgeHost, c.NameFolded}
@@ -49,9 +47,6 @@ func newResolver(s inventory, scopes []scopeEvidence) *resolver {
 			r.reused[k] = true
 		}
 		r.claims[k] = c.RepositoryID
-		if !c.SupersededAt.Valid {
-			r.live[c.RepositoryID] = c.NameFolded
-		}
 	}
 	slices.SortFunc(r.scopes, func(a, b scopeEvidence) int {
 		return cmp.Or(cmp.Compare(a.Provider, b.Provider), cmp.Compare(a.Scope.Ref(), b.Scope.Ref()))
@@ -67,6 +62,9 @@ func newResolver(s inventory, scopes []scopeEvidence) *resolver {
 		for _, fold := range slices.Sorted(maps.Keys(sc.ByName)) {
 			f := sc.ByName[fold]
 			if f.Failure != "" {
+				if f.Conflict != (identityKey{}) {
+					r.inconsistent[f.Conflict] = true
+				}
 				r.failures = append(r.failures, sc.failure(f.Failure))
 				continue
 			}
@@ -133,6 +131,7 @@ func (r *resolver) match(h rowHints, fold string) (bindingProof, string) {
 				refusal = cmp.Or(refusal, f.Reason)
 			}
 			if f.Identity == (identityKey{}) {
+				multiple = multiple || f.Discovered
 				continue
 			}
 			if p.Identity != (identityKey{}) && p.Identity != f.Identity {
@@ -171,15 +170,6 @@ func (r *resolver) match(h rowHints, fold string) (bindingProof, string) {
 	return p, ""
 }
 
-// A missing identity has no live name, even if the catalog contains a
-// different repository whose primary key is the zero UUID.
-func (r *resolver) liveName(id identityKey) string {
-	if old, ok := r.identities[id]; ok {
-		return r.live[old.ID]
-	}
-	return ""
-}
-
 // owner checks the registration independently of route selection. D5
 // permits a historical link across namespaces only within a proven
 // partition. A missing prior owner cannot be enriched during such a move.
@@ -196,11 +186,9 @@ func (r *resolver) owner(h rowHints, fold string, p *bindingProof) string {
 	if old.AccountID != nil && !sameUUID(old.AccountID, p.AccountID) {
 		return "recorded owner differs"
 	}
-	ns := namespace(p.DisplayName)
-	live := r.liveName(id)
-	moved := namespace(fold) != ns || (known && namespace(old.DisplayName) != ns) || (live != "" && namespace(live) != ns)
+	moved := r.namespaceMove(fold, p)
 	p.Enrich = known && old.AccountID == nil && p.AccountID != nil
-	if moved && (p.Enrich || !sameUUID(h.AccountID, p.AccountID)) {
+	if moved && !r.provesMove(h, p) {
 		return "unproven namespace move"
 	}
 	p.SameAccountMove = moved
