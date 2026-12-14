@@ -15,7 +15,6 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubapp"
-	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/gitlabclient"
 )
 
@@ -213,7 +212,7 @@ func (p *sourcePass) githubLookup(ctx context.Context, name string) sourceFact {
 		return sourceFact{Reason: "unknown installation"}
 	}
 	item, err := p.clients.rest.LookupRepositoryIdentity(ctx, p.Scope, repoRef(name))
-	if errors.Is(err, githubclient.ErrNotFound) {
+	if errors.Is(err, forge.ErrNotFound) {
 		return sourceFact{Reason: "not found or invisible"}
 	}
 	if err != nil {
@@ -237,7 +236,7 @@ func (p *sourcePass) githubLookup(ctx context.Context, name string) sourceFact {
 
 func membershipRefusal(f sourceFact, err error) sourceFact {
 	switch {
-	case errors.Is(err, githubclient.ErrNotInstalled):
+	case errors.Is(err, forge.ErrNotInstalled):
 		f.Reason = "unproven installation"
 	case err.Error() == "githubclient: membership mismatch":
 		f.Reason = "different installation"
@@ -278,9 +277,9 @@ func sourceFailure(err error) string {
 		return "timeout"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
-	case errors.Is(err, githubclient.ErrForbidden), errors.Is(err, githubapp.ErrUnauthorized):
+	case errors.Is(err, forge.ErrForbidden), errors.Is(err, githubapp.ErrUnauthorized):
 		return "authorization denied"
-	case errors.Is(err, githubclient.ErrNotFound), errors.Is(err, githubapp.ErrInstallationNotFound):
+	case errors.Is(err, forge.ErrNotFound), errors.Is(err, githubapp.ErrInstallationNotFound):
 		return "required resource missing"
 	case errors.As(err, &api):
 		switch api.StatusCode {
