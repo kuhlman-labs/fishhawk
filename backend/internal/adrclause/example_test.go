@@ -1,0 +1,230 @@
+package adrclause
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/repodoc"
+)
+
+const (
+	db        = "src/db.go"
+	artifact  = "9cc53f99172a34c89df6ae87b2f67566c5a13f01"
+	storeFile = "policy/log/clauses/001.json"
+	toolsFile = "policy/log/clauses/004.json"
+	toolsPath = "policy/log/004-tools.md"
+	store     = "ADR-001.store"
+	online    = "ADR-001.online"
+	offline   = "ADR-001.offline"
+	formatID  = "ADR-001.format"
+	pack      = "ADR-003.pack"
+	legacy    = "ADR-002.legacy"
+	keep      = "ADR-002.keep"
+)
+
+// A second read even at the same ref would see a different declaration.
+type changingFiles struct{ *recordingFetcher }
+
+func (f changingFiles) FetchFile(ctx context.Context, scope forge.CredentialScope, repo forge.RepoRef, path, ref string) (*forge.FileContent, error) {
+	doc, err := f.recordingFetcher.FetchFile(ctx, scope, repo, path, ref)
+	if path == packSidecar {
+		f.files[path] = []byte(`{"schema_version":"adr-clauses-v1","adr_id":"ADR-003","scope":["src/**"],"clauses":[],"relationships":[],"exclusions":[],"deviations":[]}`)
+	}
+	return doc, err
+}
+
+func runCheck(t *testing.T, f forge.FileFetcher, p EvidenceProvider, revision string, paths ...string) Result {
+	t.Helper()
+	req := exampleRequest()
+	req.BaseRef = revision
+	return Check(t.Context(), repodoc.Resolver{Fetcher: f}, Query{Index: req, Repository: exampleRepository(), Snapshot: instant(60), Paths: paths, ArtifactRevision: artifact}, p)
+}
+
+func project(t *testing.T, files map[string][]byte, p EvidenceProvider, paths ...string) Result {
+	t.Helper()
+	return runCheck(t, &recordingFetcher{files: files}, p, exampleCommit, paths...)
+}
+
+// Construct a fresh test approval from explicitly supplied fixture bytes,
+// independently of Load, ParseDeclaration and the production binding codec.
+func replaceProof(p *exampleProvider, id string, source, sidecar []byte) {
+	s := exampleStatements()[id]
+	old := putStatement(p.Catalog, s)
+	if source != nil {
+		_, after, _ := bytes.Cut(source, []byte("\n# "))
+		_, region, _ := bytes.Cut(after, []byte("\n\n"))
+		s.RegionSHA256 = fmt.Sprintf("%x", sha256.Sum256(append(bytes.TrimRight(bytes.Clone(region), " \n"), '\n')))
+	}
+	if sidecar != nil {
+		s.DeclarationSHA256 = fmt.Sprintf("%x", sha256.Sum256(sidecar))
+	}
+	next := putStatement(p.Catalog, s)
+	if next != old {
+		p.Acts = append(p.Acts, exampleAct("replace", s.Issue, old, next, 2))
+	}
+}
+
+func wantDepartures() []Departure {
+	row := func(id, check string) Departure {
+		return Departure{id, 201, check, artifact, Markers{Incomplete: ReasonSet{{"missing_check", id}: {}}}}
+	}
+	return []Departure{row("ADR-001.import", "Verify all imported records persist"), row("ADR-001.retry", "Verify retries persist queued records")}
+}
+
+func TestPortableProjection(t *testing.T) {
+	files := readExample(t)
+	f := changingFiles{&recordingFetcher{files: maps.Clone(files), head: readExample(t)}}
+	delete(f.head, packSidecar)
+	p := approvedExample(t)
+	p.changeOnRepeat = true
+	got := runCheck(t, f, p, exampleCommit, db, db)
+	if !got.Complete || !got.Report.Valid || !got.Paths[db].Complete || len(got.Report.Findings) != 0 || len(got.Paths) != 1 || got.Archive.Revision != exampleCommit || got.ArtifactRevision != artifact {
+		t.Fatalf("portable coverage=%t blockers=%v findings=%v, check adrclause/README.md and docs/spec/adr-clauses-v1.md", got.Complete, got.Markers, got.Report.Findings)
+	}
+	if p.requests != 1 || len(f.reads) != 9 {
+		t.Fatalf("snapshot calls=%d reads=%v", p.requests, f.reads)
+	}
+	for name := range files {
+		if !slices.Contains(f.reads, fileRead{name, exampleCommit, exampleRequest().Repo}) {
+			t.Errorf("lost pinned read %s", name)
+		}
+	}
+	if !bytes.Equal(got.Archive.Records["ADR-003"].Declaration.Raw, files[packSidecar]) {
+		t.Fatal("second read replaced approved bytes")
+	}
+	for id, s := range exampleStatements() {
+		checkProof(t, got.Authority[id], true, map[string]UseClass{putStatement(Catalog{}, s): Exact})
+	}
+	extend := Relationship{"ADR-003.extend", "amends", pack, store}
+	encoding := Relationship{"ADR-003.encoding", "incorporates", pack, formatID}
+	replace := Relationship{"ADR-003.replace", "supersedes", pack, legacy}
+	outgoing := map[string][]Relationship{pack: {extend, encoding, replace}}
+	incoming := map[string][]Relationship{store: {extend}, formatID: {encoding}, legacy: {replace}}
+	if !reflect.DeepEqual(got.Report.Outgoing, outgoing) || !reflect.DeepEqual(got.Report.Incoming, incoming) || len(got.Report.Unexplained) != 0 || len(got.Report.LeadsFrom["ADR-003"]) != 2 {
+		t.Fatalf("links %+v", got.Report)
+	}
+	for _, e := range []Relationship{extend, replace} {
+		l := wantLead(t, got.Report, e.Kind, "ADR-003", clauseOwner(e.To), Supported)
+		if len(l.Origins) != 5 || !slices.Equal(l.Matches, []Relationship{e}) || !slices.ContainsFunc(l.Origins, func(o Origin) bool { return o.Copy == "body" && o.Span == (Span{30, 30}) && o.Field == e.Kind }) {
+			t.Fatalf("change provenance %+v", l)
+		}
+	}
+	want := &Projection{Complete: true, Accounts: map[string]Accounting{"ADR-001": Positive, "ADR-002": Positive, "ADR-003": Positive, "ADR-004": Residual}, Clauses: map[string]*Conclusion{}}
+	add := func(id, path, heading, quote string, span Span, deps ...string) {
+		headings := []string{"Decision"}
+		if heading != "" {
+			headings = append(headings, heading)
+		}
+		want.Clauses[id] = &Conclusion{State: Governing, Dependencies: deps, Citation: &Citation{clauseOwner(id), id, path, exampleCommit, headings, quote, span}}
+	}
+	const first = "policy/log/001-store.md"
+	const second = "policy/log/002-legacy.md"
+	add(store, first, "Writes", "- Store each record.\n  - Preserve its key.", Span{24, 25}, offline, online, pack)
+	add(online, first, "Writes", "  - When online, wait for confirmation.", Span{26, 26})
+	add(offline, first, "Writes", "  - When offline, queue the write instead.", Span{27, 27})
+	add(formatID, first, "Encoding", "- Encode records as UTF-8.", Span{31, 31})
+	add(legacy, second, "", "- Write one file per record.", Span{21, 21}, pack)
+	add(keep, second, "", "- Keep the original timestamp.", Span{22, 22})
+	add(pack, packPath, "Amendment", "- **Storage.** Pack records together using the encoding from ADR-001.", Span{24, 24}, formatID)
+	want.Clauses[store].Changes = []Relationship{extend}
+	want.Clauses[store].Deviations = wantDepartures()
+	want.Clauses[legacy].Changes = []Relationship{replace}
+	want.Clauses[legacy].State = Displaced
+	if !reflect.DeepEqual(got.Paths[db], want) {
+		t.Errorf("projection %+v want %+v", got.Paths[db], want)
+		for id, c := range want.Clauses {
+			if !reflect.DeepEqual(got.Paths[db].Clauses[id], c) {
+				t.Errorf("%s got %+v want %+v", id, got.Paths[db].Clauses[id], c)
+			}
+		}
+	}
+	replaceFile(t, files, packSidecar, `    {"id": "ADR-003.encoding", "kind": "incorporates", "from": "ADR-003.pack", "to": "ADR-001.format"},`+"\n", "")
+	t.Run("explicit replacement", func(t *testing.T) {
+		p := approvedExample(t)
+		s := exampleStatements()["ADR-003"]
+		old := putStatement(p.Catalog, s)
+		s.DeclarationSHA256 = "ba31499ffc37dacf5fae3e97e52bc1ce2df4dcaff95b321d5c9f61d37e01a9f2"
+		next := putStatement(p.Catalog, s)
+		p.Acts = append(p.Acts, exampleAct("replace", s.Issue, old, next, 2))
+		r := project(t, files, p, db)
+		checkProof(t, r.Authority["ADR-003"], true, map[string]UseClass{next: Exact})
+		want.Clauses[pack].Dependencies = nil
+		if !r.Complete || !reflect.DeepEqual(r.Paths[db], want) || !slices.Equal(r.Report.Outgoing[pack], []Relationship{extend, replace}) || len(r.Report.Incoming[formatID]) != 0 {
+			t.Fatalf("replacement lost independent effects %+v", r.Paths[db])
+		}
+	})
+	t.Run("original proof", func(t *testing.T) {
+		r := project(t, files, approvedExample(t), db)
+		if r.Complete || r.Authority["ADR-003"].Manual || r.Paths[db].Clauses[legacy].State != Withheld || r.Paths[db].Clauses[keep].State != Governing {
+			t.Fatalf("drift %+v", r.Paths[db])
+		}
+	})
+}
+
+func TestDeviationIsolation(t *testing.T) {
+	t.Run("stable order", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		replaceFile(t, files, storeFile, "ADR-001.import", "ADR-001.z")
+		replaceProof(p, "ADR-001", nil, files[storeFile])
+		rows := project(t, files, p, db).Paths[db].Clauses[store].Deviations
+		if len(rows) != 2 || rows[0].ID != "ADR-001.retry" || rows[1].ID != "ADR-001.z" {
+			t.Fatalf("deviation order %+v", rows)
+		}
+	})
+
+	for _, mode := range []string{"invalid target", "unapproved", "out of scope", "other path", "superseded"} {
+		t.Run(mode, func(t *testing.T) {
+			files, p := readExample(t), approvedExample(t)
+			switch mode {
+			case "invalid target":
+				replaceFile(t, files, storeFile, `"affected": ["ADR-001.store"]`, `"affected": ["ADR-001.store","ADR-001.none"]`)
+			case "unapproved":
+				p.Acts = slices.DeleteFunc(p.Acts, func(a act) bool { return a.Current.Issue == exampleStatements()["ADR-001"].Issue })
+			case "out of scope":
+				replaceFile(t, files, storeFile, `"scope": ["src/**"]`, `"scope": ["tools/**"]`)
+				replaceFile(t, files, storeFile, `"affected": ["ADR-001.store"]`, `"affected": ["ADR-002.keep"]`)
+			case "other path":
+				replaceFile(t, files, storeFile, `"affected": ["ADR-001.store"]`, `"affected": ["ADR-004.inspect"]`)
+			case "superseded":
+				replaceFile(t, files, "policy/log/001-store.md", "status: accepted", "status: superseded")
+				replaceFile(t, files, exampleIndex, `001-store.md", "status": "accepted"`, `001-store.md", "status": "superseded"`)
+				replaceFile(t, files, "policy/log/001-store.md", "Accepted for src.", "Superseded.")
+			}
+			replaceProof(p, "ADR-001", files["policy/log/001-store.md"], files[storeFile])
+			r := project(t, files, p, db)
+			if len(r.Paths[db].Clauses[keep].Deviations) != 0 {
+				t.Fatal("out of scope deviation reached keep")
+			}
+			if mode == "out of scope" {
+				return
+			}
+			c := r.Paths[db].Clauses[store]
+			if mode == "invalid target" || mode == "other path" {
+				if !reflect.DeepEqual(c.Deviations, wantDepartures()[1:]) || c.State != Governing {
+					t.Fatalf("affected reference %+v", c)
+				}
+			} else if len(c.Deviations) != 0 || c.State != Withheld {
+				t.Fatalf("unsupported deviation %+v", c)
+			}
+		})
+	}
+
+	p := approvedExample(t)
+	p.Issues["https://forge.example/orchard/archive/issues/201"] = issueEvidence{p.Repo, true}
+	hint := exampleAct("approve", "https://forge.example/orchard/archive/issues/201", toolsDigest, "", 3)
+	hint.Current.Body = "Closed #201"
+	hint.Attested = hint.Current
+	p.Acts = append(p.Acts, hint)
+	r := project(t, readExample(t), p, db)
+	c := r.Paths[db].Clauses[store]
+	if c == nil || !reflect.DeepEqual(c.Deviations, wantDepartures()) || !r.Complete || c.State != Governing {
+		t.Fatalf("closure hint changed rule or checks %+v", c)
+	}
+}
