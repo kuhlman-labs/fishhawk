@@ -62,8 +62,11 @@ func newResolver(s inventory, scopes []scopeEvidence) *resolver {
 		for _, fold := range slices.Sorted(maps.Keys(sc.ByName)) {
 			f := sc.ByName[fold]
 			if f.Failure != "" {
-				if f.Conflict != (identityKey{}) {
-					r.inconsistent[f.Conflict] = true
+				if f.Conflict != nil {
+					// Both reads refute consistency and can contest other
+					// identities through the lookup alias or either spelling.
+					r.observe(sc, fold, f)
+					r.observe(sc, fold, *f.Conflict)
 				}
 				r.failures = append(r.failures, sc.failure(f.Failure))
 				continue

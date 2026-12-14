@@ -23,7 +23,7 @@ import (
 // Failure denotes incomplete evidence. Reason is ordinary unresolved residue.
 type sourceFact struct {
 	Identity        identityKey
-	Conflict        identityKey // contradictory reads can only disqualify this identity
+	Conflict        *sourceFact // contradictory by-ID read, never proof
 	Discovered      bool        // positive App discovery without a repository ID
 	DisplayName     string
 	CreatedAt       time.Time
@@ -229,8 +229,10 @@ func (p *sourcePass) githubLookup(ctx context.Context, name string) sourceFact {
 	if err != nil {
 		return sourceFact{Failure: sourceFailure(err)}
 	}
-	if !f.agrees(p.fact(fresh.ID, fresh.FullName, fresh.CreatedAt)) {
-		return sourceFact{Conflict: f.Identity, Failure: "inconsistent repository identity"}
+	byID := p.fact(fresh.ID, fresh.FullName, fresh.CreatedAt)
+	if !f.agrees(byID) {
+		f.Conflict, f.Failure = &byID, "inconsistent repository identity"
+		return f
 	}
 	f.Proven = true
 	return f

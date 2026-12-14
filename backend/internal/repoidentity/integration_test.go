@@ -587,3 +587,88 @@ func TestBackfill_ContradictoryLookup(t *testing.T) {
 		})
 	}
 }
+
+func TestBackfill_CompetingLookup(t *testing.T) {
+	const other = `{"id":303,"full_name":"Acme/Other","created_at":"2020-01-01T00:00:00Z"}`
+	const list = `{"total_count":3,"repositories":[` + repo101 + "," + repo202 + "," + other + "]}"
+	const reason = "inconsistent repository identity"
+	const failure = "github[7] " + reason
+	// Lists are always fetched first. The resolver visits each scope's
+	// listing and lookups together, in installation order.
+	for _, tc := range []struct{ order, listedRef string }{{"listFirst", "7"}, {"conflictFirst", "8"}} {
+		t.Run(tc.order, func(t *testing.T) {
+			db := newIntegrationDB(t)
+			run := func(name string) rowKey { return db.runRow(t, name, "local", &tc.listedRef, nil, nil) }
+			id := identityKey{"github", "github.com", "303"}
+			want := decisions{map[rowKey]identityKey{run("acme/other"): id}, map[rowKey]string{
+				run("acme/listed"): "ambiguous repository",
+				run("acme/zulu"):   "ambiguous repository",
+				run("acme/new"):    reason,
+				db.runRow(t, "acme/old", "local", new("7"), nil, nil): failure,
+			}}
+			steps := []sourceReply{mintReply(ghHost, "7")}
+			if tc.listedRef == "8" {
+				steps = append(steps, reply(ghHost+list1, noRepos), mintReply(ghHost, "8"))
+			}
+			steps = append(steps, reply(ghHost+list1, list).forScope(tc.listedRef),
+				sourceReply{target: ghHost + "/repos/acme/old", status: 301, location: by202},
+				reply(ghHost+by202, repo202), reply(ghHost+appNew, `{"id":7}`),
+				reply(ghHost+by202, strings.Replace(repo202, "New", "Listed", 1)),
+				sourceReply{target: ghHost + "/repos/acme/zulu", scope: tc.listedRef, status: 301, location: "/repositories/101"},
+				reply(ghHost+"/repositories/101", repo101).forScope(tc.listedRef),
+				reply(ghHost+"/repos/Acme/Listed/installation", `{"id":`+tc.listedRef+"}"),
+				reply(ghHost+"/repositories/101", repo101).forScope(tc.listedRef))
+			check := func(apply bool) {
+				t.Helper()
+				r, err := Run(t.Context(), db.pool, Options{Sources: fakeSources(t, steps...).SourceConfig, Apply: apply})
+				if err == nil || err.Error() != "incomplete forge evidence" || r == nil || !slices.Equal(r.Failures, []string{failure}) {
+					t.Fatalf("lost source failure: %+v %v", r, err)
+				}
+				db.check(t, r, apply, want)
+			}
+			before := db.state(t, true)
+			check(false)
+			db.unchanged(t, before, true)
+			start := readValue[time.Time](t, db, "SELECT clock_timestamp()")
+			check(true)
+			db.history(t, start, currentRepo{id, nil, "Acme/Other", ""})
+			applied := db.state(t, true)
+			want.hits = nil
+			check(true)
+			db.unchanged(t, applied, true)
+		})
+	}
+}
+
+func TestBackfill_CompetingLookupScope(t *testing.T) {
+	f := fakeSources(t, mintReply(ghHost, "7"), reply(ghHost+list1, noRepos),
+		sourceReply{target: ghHost + "/repos/acme/old", status: 301, location: by202},
+		reply(ghHost+by202, repo202), reply(ghHost+appNew, `{"id":7}`),
+		reply(ghHost+by202, strings.Replace(repo202, "New", "Listed", 1)))
+	conflict := f.collect(t, inventory{Rows: []observation{sourceRow("acme/old", "7")}})[0]
+	for _, tc := range []struct {
+		name, ref, spelling, prior, reason string
+		id                                 identityKey
+	}{
+		{"firstRead", "8", "Acme/New", "", "ambiguous repository", forgeID},
+		{"lookupAlias", "8", "Acme/Old", "", "ambiguous repository", forgeID},
+		{"priorName", "8", "Acme/Current", "ACME/LISTED", "repository name reused", forgeID},
+		{"otherHost", "8", "Acme/Listed", "", "", identityKey{"github", "ghe.example", "101"}},
+		{"otherProvider", "gitlab:101", "Acme/Listed", "", "", identityKey{"gitlab", "github.com", "101"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fixture()
+			if tc.prior != "" {
+				s.prior(nil, tc.prior)
+			}
+			row := legacy(1)
+			row.Ref, row.Repo = &tc.ref, &tc.spelling
+			sc := routeFact(tc.ref, nil, tc.id)
+			sc.ByName = map[string]sourceFact{foldName(tc.spelling): {Identity: tc.id, DisplayName: tc.spelling, Proven: true, CreatedAt: birth}}
+			r := newResolver(s.before, []scopeEvidence{conflict, sc})
+			if p, reason := r.decide(row, nil, ""); reason != tc.reason || p.Identity != tc.id {
+				t.Fatalf("decision %+v %q, want %+v %q (see repoidentity/README.md Proof for one key)", p, reason, tc.id, tc.reason)
+			}
+		})
+	}
+}

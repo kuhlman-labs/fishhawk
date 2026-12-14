@@ -84,7 +84,9 @@ JSON, URLs and `audit_entries` stay outside the inventory.
 4. Require one consistent `(provider, forge_host, forge_repo_id)` with a
    canonical positive decimal repository or project id. If the fresh GitHub
    by-ID read contradicts a name or creation time, discard every candidate
-   for that identity, including earlier list hits. GitHub installation
+   for that identity, including earlier list hits. Both returned names and
+   the lookup alias still count against competing claims on the same provider
+   and host. A contested current name blocks its aliases too. GitHub installation
    numbers select credentials. They do not identify repositories. Check
    observed, current and prior live names against competing ids and all
    recorded history. Refuse rows earlier than forge creation. A run child
