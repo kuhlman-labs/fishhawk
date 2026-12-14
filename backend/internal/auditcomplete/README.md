@@ -7,13 +7,45 @@ Audit-complete derivation (#229, #282, #947, #3092): derives the `fishhawk_audit
 - [The eight rules](../../../docs/architecture/audit-complete.md#the-eight-rules)
 - [Normalization for rule 4](../../../docs/architecture/audit-complete.md#normalization-rule-4-specifics) (#302/#308)
 - [Rule 2b decomposition trace resolution](../../../docs/architecture/audit-complete.md#rule-2b-decomposition-trace-resolution-3092-details) (#3092)
-- [Rule 5 live-HEAD check](../../../docs/architecture/audit-complete.md#rule-5-live-head-check-details) (#282). The known set unions `operator_commit_vouched` `vouched_sha`s on each walked run's own chain AND its decomposition children (#3415 — rule 5 was the second reader of the vouch concept and never learned the exemption `server/lineage.go` honored); the seam constants `CategoryOperatorCommitVouched` / `VouchedSHAField` are exported from this package and aliased by the server. On a walked run that HAS decomposition children the known set ALSO unions that run's own fan-in integration merges — `slices_integrated` `integration_commit_shas` and `integration_commit_recorded` `merge_sha`, parent-chain only, gated on `len(children) > 0` so a non-decomposed recompute pays no extra reads (#3429 — the SECOND reader of the integration categories `server/lineage.go` already unions; a post-PR-open integrate-wave can advance the live head past the recorded PR-open tip). Its seam constants `CategorySlicesIntegrated` / `IntegrationCommitSHAsField` / `CategoryIntegrationCommitRecorded` / `IntegrationMergeSHAField` are likewise exported here and aliased by the server. A vouch, child-list, OR integration read error → `head_fetch_failed` (pending), never a silent under-population. The known set ALSO unions `conflict_resolution_pushed` `head_sha`s on each walked run's own chain AND its decomposition children (#3673 — the merge commit a SUCCESSFUL runner conflict-resolution pass authored and pushed; before this, the product's own sanctioned recovery path produced a commit its own gate called foreign and the operator had to `fishhawk_vouch_commit` it by hand). Its seam constant `CategoryConflictResolutionPushed` is exported here and aliased by `server.CategoryConflictResolutionPushed`. It is a LEDGER-ONLY membership category, deliberately ABSENT from `HeadReportCategoriesByPrecedence`: that slice is a static precedence ordering, and because a successful pass re-parks the review gate to `awaiting_approval` an ordinary fix-up can follow it — so a position above `fixup_pushed` would shadow the newer fix-up head and a position below it would shadow the merge commit, and neither is correct. Widening a membership ledger does not require widening a precedence ordering. It enters the known set through EXACTLY ONE read path, `addConflictResolutionHeads` (the per-hop head-category loop's category set is unchanged), whose read error → `head_fetch_failed` (pending) exactly as the loop's does.
+- [Rule 5 live-HEAD check](../../../docs/architecture/audit-complete.md#rule-5-live-head-check-details) (#282). The known set unions `operator_commit_vouched` `vouched_sha`s on each walked run's own chain AND its decomposition children (#3415 — rule 5 was the second reader of the vouch concept and never learned the exemption `server/lineage.go` honored); the seam constants `CategoryOperatorCommitVouched` / `VouchedSHAField` are exported from this package and aliased by the server. On a walked run that HAS decomposition children the known set ALSO unions that run's own fan-in integration merges — `slices_integrated` `integration_commit_shas` and `integration_commit_recorded` `merge_sha`, parent-chain only, gated on `len(children) > 0` so a non-decomposed recompute pays no extra reads (#3429 — the SECOND reader of the integration categories `server/lineage.go` already unions; a post-PR-open integrate-wave can advance the live head past the recorded PR-open tip). Its seam constants `CategorySlicesIntegrated` / `IntegrationCommitSHAsField` / `CategoryIntegrationCommitRecorded` / `IntegrationMergeSHAField` are likewise exported here and aliased by the server. A vouch, child-list, OR integration read error → `head_fetch_failed` (pending), never a silent under-population. The known set ALSO unions `conflict_resolution_pushed` `head_sha`s on each walked run's own chain AND its decomposition children (#3673 — the merge commit a SUCCESSFUL runner conflict-resolution pass authored and pushed; before this, the product's own sanctioned recovery path produced a commit its own gate called foreign and the operator had to `fishhawk_vouch_commit` it by hand). Its seam constant `CategoryConflictResolutionPushed` is exported here and aliased by `server.CategoryConflictResolutionPushed`. Rule 5 reads conflict rows only through `addConflictResolutionHeads`, once per chain. A read error also yields `head_fetch_failed` (pending).
 - [Rule 6 review-presence gate](../../../docs/architecture/audit-complete.md#rule-6-review-presence-gate-947-details) (#947)
 - [Rule 8 merge-candidate verify](../../../docs/architecture/audit-complete.md#rule-8-merge-candidate-verify-adr-090-a2-details) (ADR-090 A2 / #5409)
 - [State output](../../../docs/architecture/audit-complete.md#state-output)
 - [Integration points](../../../docs/architecture/audit-complete.md#integration-points)
 - [Republish-on-drift](../../../docs/architecture/audit-complete.md#republish-on-drift)
 - [Verifier mirror](../../../docs/architecture/audit-complete.md#verifier-mirror) (ADR-008 / #72)
+
+## Recorded head and membership (#5160)
+
+`LatestReportedHeadSHA` chooses the non-empty `head_sha` with the greatest
+audit sequence across `acceptance_scenarios_pushed`, `fixup_pushed`,
+`child_pushed` and `pull_request_opened`. `HeadReportCategoriesByPrecedence`
+retains that read order for synthetic ties. Within one category the first
+usable tied row wins. Timestamps and confirmation status do not rank reports.
+A scenario push S1 followed by a fix-up F and an unchanged corpus leaves F
+current. A later scenario push S2 makes S2 current.
+
+The ordinary publisher, PR reopen, in-flight upkeep, drive cancellation and
+webhook retry readers share that choice. A late PR-open or child report can
+displace a confirmed F or S2 and redirect those decisions even if the forge
+has not moved. A signature or authorization alone proves neither authorship
+nor the live tip. ADR-141 D1–D5 requires exact PR-head or server-derived tip
+confirmation for new fix-up, scenario and conflict reports on wired runs with
+an installation, plus first-parent confirmation for scenarios and conflicts.
+PR-open and child reports fall outside that decision (#5050, #5051).
+Unwired runs, missing installations, misattribution and exhausted reporting
+remain limits.
+
+Rule 5 needs every known commit because the live head can differ from the
+publish target. The five-category lineage ledger also includes conflict
+pushes. Acceptance separately considers integration `merge_sha` seeds and
+walks recorded advances (#4874). Sequence could order conflict pushes, but
+conflict and fan-in merges have their own verification under ADR-090 D2.
+Including them here would retarget writes and cancellations before an admitted
+at-head publish and add fallible reads while still missing other advances.
+ADR-090 A2 computes check state using the live head. Explicit overrides cover
+specific events (#4397), leaving a possible merge block when the ordinary
+target lags (#5087).
 
 ## Rule 6 (#947): review-presence gate
 

@@ -83,7 +83,7 @@ type GitLabStatusForge interface {
 }
 
 // AuditReader is the slice of audit.Repository the publisher needs to prefer
-// the run's newest fixup_pushed head over the stale PR-open artifact head
+// the newest eligible report by audit sequence over the PR-open artifact
 // (#1682). A narrow interface (not the full audit.Repository) keeps the test
 // fake trivial. Optional — a nil AuditReader falls back to the artifact head.
 type AuditReader interface {
@@ -133,14 +133,8 @@ type Deps struct {
 	Artifacts   artifact.Repository
 	ExternalURL string
 
-	// Audit, when set, lets findHeadSHA prefer the run's newest fixup_pushed
-	// head over the stale PR-open artifact head (#1682) — resolved through
-	// auditcomplete.LatestReportedHeadSHA's category precedence, shared with
-	// server.latestRunHeadSHA's remaining callers. Acceptance and Option C no
-	// longer share it: they read server.acceptanceHeadAsOf (#4874), which walks
-	// clean rebases, so after a clean rebase this check can target the
-	// pre-rebase ledger head (#5087). Nil (legacy / dev posture) falls back to
-	// the artifact head, preserving the pre-#1682 behavior.
+	// Audit enables sequence-based selection across the four ordinary
+	// report categories. Nil or a clean miss falls back to the artifact.
 	Audit AuditReader
 
 	// OnDegraded, when non-nil, is invoked exactly once per failure
@@ -253,13 +247,9 @@ func (p *Publisher) PublishResult(ctx context.Context, runID uuid.UUID, state st
 // here with an empty override, so every pre-#3109 caller's behavior (and its
 // head resolution, dedup, and episode keys) is byte-identical.
 //
-// The override exists for the operator-vouch path (server/vouch.go): the live
-// PR head there is an operator-pushed commit that by construction appears in
-// NO head-report audit category (fixup_pushed / child_pushed /
-// pull_request_opened), so findHeadSHA would resolve the stale audit-recorded
-// head and republish the required check against a sha the operator's merge
-// commit is not on. Passing the vouched sha as the override re-posts the check
-// on the live head.
+// For example, a vouch alone cannot move the ordinary target. The operator
+// vouch path (server/vouch.go) supplies the confirmed live SHA directly so
+// the required check reaches the operator's merge commit.
 func (p *Publisher) PublishResultAtHead(ctx context.Context, runID uuid.UUID, state stagecheck.State, missing []auditcomplete.MissingItem, resolved []auditcomplete.Resolution, headSHAOverride string) (bool, error) {
 	return p.PublishWithOptions(ctx, runID, state, missing, resolved, PublishOptions{HeadSHAOverride: headSHAOverride})
 }
@@ -612,19 +602,11 @@ func (p *Publisher) detailsURL(runID uuid.UUID) string {
 
 // findHeadSHA resolves the head the fishhawk_audit_complete Check Run targets.
 //
-// #1682: it FIRST prefers the run's newest recorded head from the audit chain
-// (fixup_pushed > child_pushed > pull_request_opened, via the shared
-// auditcomplete.LatestReportedHeadSHA), so a fix-up push retargets the check
-// onto the new commit instead of leaving it pinned to the stale PR-open head.
-// This is the SAME category precedence server.latestRunHeadSHA's remaining
-// callers use. The acceptance head binding and Option C no longer do: they read
-// server.acceptanceHeadAsOf (#4874), which seeds by chain sequence and walks
-// clean branch_rebased rows, so after a clean rebase the Check Run can target
-// the pre-rebase ledger head while acceptance validates the merge commit. That
-// residual is tracked by #5087; this resolver is unchanged. When the audit
-// reader is not wired (nil
-// Audit dep) or records no head, it falls back to the pull_request artifact
-// head — the pre-#1682 behavior.
+// The latest eligible report by audit sequence wins (#1682, #5160), as
+// in server.latestRunHeadSHA and webhook.currentRunHeadSHA. A later fix-up
+// supersedes a scenario push and vice versa. Acceptance's wider seed and
+// recorded walk can reach a different commit (#4874, #5087). An unwired
+// reader or clean miss falls back to the implement-stage PR artifact.
 //
 // Returns (sha, true, nil) on success, ("", false, nil) when the run has no
 // recorded head and no implement-stage PR artifact (still dispatching, or a

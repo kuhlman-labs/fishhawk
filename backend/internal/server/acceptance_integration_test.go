@@ -1711,20 +1711,21 @@ func localSeamAcceptanceBody(t *testing.T, notes string) []byte {
 // merge-eligible.
 func TestAcceptanceReplayRoundTrip(t *testing.T) {
 	s, runID, acceptanceStageID, priv, _ := newAcceptancePromptServer(t)
-	au := s.cfg.AuditRepo.(*auditFake)
+	ordered := newOrderedAuditFake()
+	s.cfg.AuditRepo = ordered
+	au := ordered.auditFake // retain append-only assertions against the same store
 	rr := s.cfg.RunRepo.(*promptRunRepo)
 	planStageID := rr.stagesByRunID[runID][0].ID
 	const preHead = "1111111111111111111111111111111111111111"
 	const scenarioHead = "3333333333333333333333333333333333333333"
-	base := time.Now().Add(-time.Minute)
-	seedHeadEntry(au, runID, nil, "pull_request_opened", 1, map[string]any{"head_sha": preHead, "branch": "fishhawk/run-x/stage-y", "pr_number": 742})
-	au.seeded[len(au.seeded)-1].Timestamp = base
-	seedHeadEntry(au, runID, &acceptanceStageID, CategoryAcceptanceDispatched, 2, map[string]any{"stage_id": acceptanceStageID.String()})
-	au.seeded[len(au.seeded)-1].Timestamp = base.Add(time.Second)
-	seedHeadEntry(au, runID, &planStageID, "approval_submitted", 3, map[string]any{
+	ordered.seedEntry(runID, "pull_request_opened", map[string]any{"head_sha": preHead, "branch": "fishhawk/run-x/stage-y", "pr_number": 742})
+	dispatch, _ := json.Marshal(map[string]any{"stage_id": acceptanceStageID.String()})
+	ordered.record(runID, &acceptanceStageID, CategoryAcceptanceDispatched, dispatch)
+	approval, _ := json.Marshal(map[string]any{
 		"stage_id": planStageID.String(), "decision": "approve",
 		"retired_scenarios": []retiredScenarioEntry{{ID: "scenario:issue-101/crit-b", Reason: "behaviour replaced", RunID: runID.String(), RetiredAt: "2026-09-12T00:00:00Z"}},
 	})
+	ordered.record(runID, &planStageID, "approval_submitted", approval)
 
 	// 1. Prompt fetch: the full entry + PR 742 + run branch.
 	w := promptRequest(t, s, runID, acceptanceStageID, priv, "")
@@ -2030,7 +2031,7 @@ func TestAcceptanceE2E_VouchThenRedispatch_BindsVouchedHead(t *testing.T) {
 //
 // The ordering S1 < F < anchor #2 is the precondition that makes the binder
 // observable: a resolver that ranks acceptance_scenarios_pushed above
-// fixup_pushed (the pre-#5155 auditcomplete.LatestReportedHeadSHA precedence)
+// fixup_pushed (the pre-#5160 Check Run ordering)
 // answers S1, while the chain-sequence seed answers F. Without the fix-up leg,
 // or with S1 after F, both orderings agree and the test would pass vacuously.
 // The head assertions use t.Errorf so a counterfactual reports the wrong head.
@@ -2163,10 +2164,17 @@ func TestAcceptanceE2E_ScenarioCommitThenFixup_SecondVerdictBindsFixupHead(t *te
 		t.Errorf("second verdict head_sha = %v, want the fix-up head %q it verified, not the prior episode's corpus commit %q", got, headF, headS1)
 	}
 
+	if got, ok, err := seam.s.latestRunHeadSHA(ctx, seam.runID); err != nil || !ok || got != headF {
+		t.Errorf("physical head before S2 = (%q, %v, %v), want F %q", got, ok, err, headF)
+	}
+
 	// 8) The second episode's own corpus commit S2 is a post-verdict descendant:
 	//    verdict #2 stays bound to F and the gate admits.
 	if w := shipPRRequest(t, seam.s, seam.runID, seam.acceptanceID, seam.priv, scenarioPush(headS2, headF), ""); w.Code != http.StatusOK {
 		t.Fatalf("second scenarios-pushed status = %d, want 200:\n%s", w.Code, w.Body.String())
+	}
+	if got, ok, err := seam.s.latestRunHeadSHA(ctx, seam.runID); err != nil || !ok || got != headS2 {
+		t.Errorf("physical head after S2 = (%q, %v, %v), want S2 %q", got, ok, err, headS2)
 	}
 	if got := lastOutcomePayload(t, seam.au, seam.runID)["head_sha"]; got != headF {
 		t.Errorf("verdict #2 head_sha after its own corpus commit = %v, want it still bound to %q", got, headF)
@@ -2205,6 +2213,17 @@ func TestAcceptanceE2E_ScenarioCommitThenFixup_SecondVerdictBindsFixupHead(t *te
 	if err != nil || stage.State != run.StageStateSucceeded || seam.rr.getRuns[seam.runID].State != run.StateRunning {
 		t.Fatalf("precondition: want succeeded acceptance on a running run, got stage %+v, err %v", stage, err)
 	}
+	// Freeze values too. snapshot returns pointers, so comparing the slices
+	// alone would miss a rewrite of an existing verdict or dispatch anchor.
+	history := func() string {
+		t.Helper()
+		b, err := json.Marshal(seam.au.snapshot(seam.runID, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	beforeRetry := history()
 	w = postRetry(t, seam.s, seam.acceptanceID)
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Errorf("corpus-only retry status = %d, want 422 per server/docs/{acceptance,review}.md and docs/api/{v0.openapi.yaml,v0.md}: %s", w.Code, w.Body.String())
@@ -2218,8 +2237,11 @@ func TestAcceptanceE2E_ScenarioCommitThenFixup_SecondVerdictBindsFixupHead(t *te
 		}
 	}
 	stage, err = seam.rr.GetStage(ctx, seam.acceptanceID)
-	if err != nil || stage.State != run.StageStateSucceeded {
+	if err != nil || stage.ID != seam.acceptanceID || stage.State != run.StageStateSucceeded {
 		t.Errorf("after corpus-only retry: stage = %+v, err %v, want succeeded", stage, err)
+	}
+	if history() != beforeRetry {
+		t.Error("corpus-only retry changed the audit history")
 	}
 	for _, before := range [][]*audit.Entry{outcomes, reports, reopens, anchors} {
 		category := before[0].Category

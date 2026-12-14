@@ -243,8 +243,8 @@ new preview head (`runner/internal/scenario`). The backend half is four seams:
   stage only; ONE audit entry idempotent on `stage_id`+`head_sha`; status
   comment; NO transition, NO acceptance reopen — the verdict stays bound to
   the dispatch-anchored pre-scenario head while the commit attributes as run
-  lineage via `auditcomplete.HeadReportCategoriesByPrecedence` (first) and
-  `lineageLedgerCategories`) and `acceptance_scenario_retirement_dropped`
+  lineage via `lineageLedgerCategories` and participates in ordinary Check
+  Run targeting by audit sequence) and `acceptance_scenario_retirement_dropped`
   (audit entry idempotent per `stage_id`+`reason`, enforced under the run-row
   lock via `appendRetirementDropOnce` — see below — + a status comment refresh
   that renders the drop as a LIVE anchor/status-comment surface —
@@ -405,6 +405,18 @@ comparison head across successive seeds. See the resolver properties and
 #5082 / #5083 / #5087 residuals in
 [review.md § "Head binding"](review.md#head-binding-the-consolidated-fan-in-fallback-and-the-unbound-head-clamp-3091).
 
+**Recorded target after a fix-up (#5160).** After a verdict at H, a scenario
+push S1 and a later fix-up F, the next dispatch and verdict bind F. An unchanged
+corpus yields `acceptance_scenarios_not_pushed` with no head. The ordinary
+publisher, PR reopen, in-flight upkeep and both cancellation readers still use F.
+A later scenario push S2 moves the recorded target to S2. The verdict and
+operator retry comparison stay at F (#5161, resolved in #6379). A corpus-only
+retry returns 422 `retry_not_applicable` and leaves the succeeded stage and
+its history intact. The verdict hook can already have force-published at F
+(#5217), so an identical ordinary publish can be a cache hit.
+`TestListStageChecks_UnchangedCorpusTargetsFixupHead` checks both a warm hit
+and a fresh publisher's first post.
+
 **Corpus-commit contract.** A verdict binds to the pre-corpus head it validated.
 The runner normally ships the verdict before reporting its corpus commit.
 `recordAcceptanceScenariosPushed` writes a reported-head ledger row and makes
@@ -461,7 +473,7 @@ fact).** Before #5155 two resolvers answered one question. The SERVED head,
 `newestReportedHead`), picked the newest row by TIMESTAMP across
 `lineageLedgerCategories`. The BOUND head (`acceptance.go`
 `acceptanceValidatedHeadSHA`) was `auditcomplete.LatestReportedHeadSHA` over
-`HeadReportCategoriesByPrecedence`, where `acceptance_scenarios_pushed` outranks
+`HeadReportCategoriesByPrecedence`, where `acceptance_scenarios_pushed` then outranked
 `fixup_pushed` (read both with `git show 5455579c^:backend/internal/server/prompt.go`
 and `...acceptance.go`). The inference assumes that, in runs 50d3144b and
 3f940bf0, the `fixup_pushed` row carried a later timestamp than the first
@@ -644,13 +656,6 @@ below.
   first-parent validation confirms the supplied base. With no earlier
   comparison head, an own report alone supplies no evidence of a mismatch.
   [ADR-141](../../../../docs/adr/141-forge-confirmed-push-reports.md).
-- `auditcheckpublisher.findHeadSHA` and `server.latestRunHeadSHA` still rank by
-  `HeadReportCategoriesByPrecedence`, so a stale `acceptance_scenarios_pushed`
-  head outranks a newer `fixup_pushed` head. The runner skips the corpus commit
-  when the corpus is unchanged, so after acceptance, scenario, fix-up and a
-  re-run with no new scenarios the `fishhawk_audit_complete` Check Run can stay
-  on S1 while the PR head is F. The failure direction is a merge wedge, not a
-  false admit; [#5160](https://github.com/kuhlman-labs/fishhawk/issues/5160).
 - The #5082, #5083 and #5087 residuals are unchanged (see review.md above).
 
 ## Spec-declared acceptance provisioner serving (ADR-160 D3 / D7, #5989)

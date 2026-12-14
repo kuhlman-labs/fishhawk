@@ -618,6 +618,10 @@ func TestVouchCommit_PublishesOnlyAtLivePRHead(t *testing.T) {
 		pr: vouchPRStub{headSHA: vouchedSHA},
 	})
 
+	// Neither eligible report names the live head. Only the override can.
+	seedRunHeadEntry(au, runID, CategoryAcceptanceScenariosPushed, reportS1, 1)
+	seedRunHeadEntry(au, runID, "fixup_pushed", reportF, 2)
+
 	w := postVouchCommit(t, s, runID,
 		vouchCommitRequest{SHA: vouchedSHA, Reason: "sync-schemas remediation commit"}, withVouchOperator)
 	if w.Code != http.StatusOK {

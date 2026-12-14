@@ -351,12 +351,10 @@ func (s *Server) handleVouchCommit(w http.ResponseWriter, r *http.Request) {
 	// known set (auditcomplete gatherForeignCommitInputs). #3415 was the second
 	// reader missing the union — the ledger attributed the vouched commit
 	// cleanly while this very re-post recomputed it as foreign_commit and
-	// stamped a FAILURE at the vouched head. The vouched commit is an
-	// operator-pushed head that appears in NO head-report audit category, so
-	// the publisher's normal head resolution (fixup_pushed > child_pushed >
-	// pull_request_opened) would republish against a STALE sha and leave the
-	// required check absent from the live merge head — the exact wedge this
-	// endpoint closes. The head override targets the vouched sha directly —
+	// stamped a FAILURE at the vouched head. A vouch is a
+	// separate ledger entry. The newest eligible report by audit sequence
+	// can still name a stale SHA, leaving the live merge head without its
+	// required check. The head override targets the vouched sha directly —
 	// but ONLY once the publish bound below has confirmed that sha IS the
 	// run's own live pull-request head.
 	//
