@@ -662,6 +662,65 @@ func auditFeedReads(t *testing.T, s *Server, runID uuid.UUID, category string) m
 	}
 }
 
+// Only the final inspection ref in the failure reason echoes the row IDs
+// (#5596). The same stage in ordinary prose still follows the lineage rule.
+func TestRunLineageAuditRedaction_InspectionRef(t *testing.T) {
+	const failed = "pull_request_failed"
+	f := newAuditLineageFixture(t, redactAcctB)
+	stage, other := uuid.New(), uuid.NewString()
+	runID := f.child.ID.String()
+	lead := "; inspection-only verify head " + strings.Repeat("a", 40) + " pinned at refs/fishhawk/checkpoints/"
+	suffix := lead + runID + "/" + stage.String() + "-verify"
+	masked := lead + runID + "/" + redactedRunToken + "-verify"
+	for _, tc := range []struct {
+		name, category string
+		stageID        *uuid.UUID
+		reason, want   string
+	}{
+		{"intact", failed, &stage, suffix, suffix},
+		{"other prose", failed, &stage, " " + stage.String() + " " + other + " " + f.parent.ID.String() + suffix,
+			" " + redactedRunToken + " " + redactedRunToken + " " + redactedRunToken + suffix},
+		{"wrong run", failed, &stage, lead + other + "/" + stage.String() + "-verify",
+			lead + redactedRunToken + "/" + redactedRunToken + "-verify"},
+		{"wrong stage", failed, &stage, lead + runID + "/" + other + "-verify", masked},
+		{"missing stage", failed, nil, suffix, masked},
+		{"wrong category", "stage_failed", &stage, suffix, masked},
+		{"malformed SHA", failed, &stage, strings.Replace(suffix, "aaaa", "zzz0", 1), strings.Replace(masked, "aaaa", "zzz0", 1)},
+		{"trailing text", failed, &stage, suffix + " extra", masked + " extra"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			aud := &lineageAuditRepo{auditFake: &auditFake{stampSequence: true}}
+			s := New(Config{Addr: "127.0.0.1:0", RunRepo: f.runs, AuditRepo: aud})
+			raw, err := json.Marshal(map[string]string{"reason": "verify failed" + tc.reason, "detail": "copy" + suffix})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := aud.AppendChained(t.Context(), audit.ChainAppendParams{
+				RunID: f.child.ID, StageID: tc.stageID, Timestamp: time.Now().UTC(), Category: tc.category, Payload: raw,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for feed, read := range auditFeedReads(t, s, f.child.ID, "") {
+				code, body := read()
+				if code != http.StatusOK {
+					t.Fatalf("%s: %d %s", feed, code, body)
+				}
+				rows := auditPayloads(t, body)
+				got := asObj(t, rows[tc.category])
+				if want := "verify failed" + tc.want; got["reason"] != want || got["detail"] != "copy"+masked {
+					t.Errorf("%s: got %v, want reason %q and redacted detail", feed, got, want)
+				}
+				if len(got) != 2 || rows[CategoryVerifyResumeCheckpoint] != nil {
+					t.Errorf("%s: unexpected checkpoint metadata: %s", feed, body)
+				}
+			}
+			if _, verdict := s.newestPushCheckpoint(t.Context(), f.child.ID, stage); verdict != checkpointNone {
+				t.Errorf("inspection ref yielded %q, want no checkpoint", verdict)
+			}
+		})
+	}
+}
+
 // TestRunLineageAuditRedaction_DeletedParentBareUUIDReason (90c222df, D108
 // F3): a reason that is ONLY the deleted parent's uuid, read ALONE by a
 // category filter on both feeds, reads as the token. The old whole-uuid

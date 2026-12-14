@@ -871,3 +871,32 @@ func TestAwaitAuditProgressMessage(t *testing.T) {
 		t.Errorf("multi-category message = %q", multi)
 	}
 }
+
+func TestAwaitAudit_CampaignAmendmentMidPoll(t *testing.T) {
+	withAmendment(t, "audit", campaignMidPoll)
+}
+
+func TestAwaitAudit_AmendmentRearm(t *testing.T) {
+	withAmendment(t, "audit", amendmentRearm)
+}
+
+func TestAwaitAudit_AmendmentPrecedence(t *testing.T) {
+	for _, mode := range []string{"found", "run_terminal", "campaign", "workspace", "extra_error", "extra_late"} {
+		t.Run(mode, func(t *testing.T) {
+			withAmendment(t, "audit", func(f *amendmentFixture) { amendmentPrecedence(f, mode) })
+		})
+	}
+}
+
+func TestAwaitAudit_AmendmentNestedTimeout(t *testing.T) {
+	for _, category := range []string{"slices_integrated", "implement_reviewed"} {
+		for _, mode := range []string{"stall", "deadline", "body", "late", "late_anchor", "terminal", "found", "pending"} {
+			if (mode == "pending" || mode == "late_anchor") && category != "implement_reviewed" || mode == "found" && category == "implement_reviewed" {
+				continue
+			}
+			t.Run(category+"/"+mode, func(t *testing.T) {
+				withAmendment(t, "audit", func(f *amendmentFixture) { nestedAmendment(f, category == "implement_reviewed", mode) })
+			})
+		}
+	}
+}

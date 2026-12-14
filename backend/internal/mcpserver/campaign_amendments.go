@@ -5,7 +5,7 @@ package mcpserver
 // fishhawk_await_stage or fishhawk_await_children on ONE run of a campaign could
 // not see a scope amendment filed by a DIFFERENT run of the same campaign (the
 // #4082/#4077 miss): the filing agent's poll window lapsed undecided while the
-// driver's wait held. Both await verbs now probe GET
+// driver's wait held. The stage, children, audit and review waits probe GET
 // /v0/runs/{run_id}/campaign-pending-amendments after their own amendment arm
 // finds nothing, and release with the EXISTING amendment_pending status on the
 // oldest decision-live amendment anywhere else in the campaign.
@@ -58,11 +58,19 @@ type runCampaignPendingAmendments struct {
 // backend refuses a run-bound token (403 run_token_forbidden) and a token
 // without read:audit (403 insufficient_scope).
 func (c *apiClient) GetRunCampaignPendingAmendments(ctx context.Context, runID uuid.UUID) (*runCampaignPendingAmendments, error) {
-	var out runCampaignPendingAmendments
-	if err := c.do(ctx, http.MethodGet, "/v0/runs/"+runID.String()+"/campaign-pending-amendments", nil, &out); err != nil {
-		return nil, err
+	out, _, err := c.readCampaignAmendments(ctx, runID)
+	return out, err
+}
+
+// Preserve a refusal even if reading its body failed. Start with an invalid
+// empty ID so only an explicit JSON null can signal an unattached run.
+func (c *apiClient) readCampaignAmendments(ctx context.Context, runID uuid.UUID) (*runCampaignPendingAmendments, int, error) {
+	out := runCampaignPendingAmendments{CampaignID: new(string)}
+	status, err := c.doWithStatus(ctx, http.MethodGet, "/v0/runs/"+runID.String()+"/campaign-pending-amendments", nil, nil, &out)
+	if err != nil {
+		return nil, status, err
 	}
-	return &out, nil
+	return &out, status, nil
 }
 
 // campaignLiveAmendment returns the oldest DECISION-LIVE pending amendment on
@@ -83,7 +91,14 @@ func (c *apiClient) GetRunCampaignPendingAmendments(ctx context.Context, runID u
 // closest to expiring undecided.
 func (r *runResolver) campaignLiveAmendment(ctx context.Context, runID uuid.UUID, skip func(*campaignPendingAmendment) bool) (*campaignPendingAmendment, string) {
 	resp, err := r.api.GetRunCampaignPendingAmendments(ctx, runID)
-	if err != nil || resp == nil || resp.CampaignID == nil || *resp.CampaignID == "" {
+	if err != nil {
+		return nil, ""
+	}
+	return selectCampaignAmendment(resp, skip)
+}
+
+func selectCampaignAmendment(resp *runCampaignPendingAmendments, skip func(*campaignPendingAmendment) bool) (*campaignPendingAmendment, string) {
+	if resp == nil || resp.CampaignID == nil || *resp.CampaignID == "" {
 		return nil, ""
 	}
 	for i := range resp.Items {

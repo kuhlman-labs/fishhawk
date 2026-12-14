@@ -37,7 +37,9 @@ package server
 //     entry's run no longer links it), with projectText's bounds (an
 //     unverifiable id, or too many ids, redacts every foreign uuid of that
 //     string). A non-run uuid in prose (a stage or concern id) therefore
-//     reads as redactedRunToken on these feeds; chain=true keeps it.
+//     reads as redactedRunToken on these feeds; chain=true keeps it. The
+//     canonical inspection ref at the end of a pull_request_failed reason
+//     repeats the row's visible IDs and is handled separately from prose.
 //   - A BARE uuid value under a FREE-TEXT key (auditFreeTextKey: reason,
 //     detail, message, note, error, summary, ...; a slice element under that
 //     key; a top-level value) takes the same value-checked path as prose
@@ -58,6 +60,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
@@ -93,12 +96,13 @@ var auditLineageMarshal = json.Marshal
 // (never the repository's entries) through viewer, one entry at a time.
 func projectAuditLineage(viewer *runLineageViewer, items []auditEntryResponse) {
 	for i := range items {
-		items[i].Payload = viewer.projectAuditPayload(items[i].RunID, items[i].Payload)
+		items[i].Payload = viewer.projectAuditPayload(&items[i])
 	}
 }
 
 // projectAuditPayload is ONE entry's projection (see the file comment).
-func (v *runLineageViewer) projectAuditPayload(runID *uuid.UUID, payload json.RawMessage) json.RawMessage {
+func (v *runLineageViewer) projectAuditPayload(row *auditEntryResponse) json.RawMessage {
+	runID, payload := row.RunID, row.Payload
 	self := auditRowRun(runID)
 	hidden := map[uuid.UUID]bool{}
 	if runID != nil && !v.collectHiddenAncestors(self, hidden) {
@@ -121,7 +125,7 @@ func (v *runLineageViewer) projectAuditPayload(runID *uuid.UUID, payload json.Ra
 	if p.unverifiable {
 		return auditLineageEnvelope
 	}
-	out, changed := p.walk(doc)
+	out, changed := p.walk(row, doc)
 	if p.unverifiable {
 		return auditLineageEnvelope
 	}
@@ -354,10 +358,25 @@ func auditFreeTextKey(k string) bool {
 	return false
 }
 
-// walk returns node projected and whether anything changed. It builds new
-// containers for every changed level, so the decoded input is the only
-// thing it touches.
-func (p *auditLineageProjector) walk(node any) (any, bool) {
+var auditInspectionHead = regexp.MustCompile(`; inspection-only verify head [0-9a-f]{40}$`)
+
+// walk projects the decoded payload. Only the top-level failure reason can
+// end in the runner's inspection clause (#5596). Match the exact ref built
+// from the response row, never IDs claimed by the payload.
+func (p *auditLineageProjector) walk(row *auditEntryResponse, node any) (any, bool) {
+	if row.Category == "pull_request_failed" && row.RunID != nil && row.StageID != nil {
+		obj, _ := node.(map[string]any)
+		reason, _ := obj["reason"].(string)
+		ref := " pinned at refs/fishhawk/checkpoints/" + row.RunID.String() + "/" + row.StageID.String() + "-verify"
+		if prefix, ok := strings.CutSuffix(reason, ref); ok && auditInspectionHead.MatchString(prefix) {
+			delete(obj, "reason")
+			out, changed := p.walkKeyed("", obj)
+			text, redacted := p.projectProse(prefix)
+			projected, _ := out.(map[string]any) // walkKeyed preserves the map type.
+			projected["reason"] = text + ref
+			return projected, changed || redacted
+		}
+	}
 	return p.walkKeyed("", node)
 }
 

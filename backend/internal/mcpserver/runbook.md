@@ -69,8 +69,10 @@ One issue → one run → one PR.
    healthy. `stage_deadline_exceeded` means the stage's per-attempt agent budget
    is spent while it is still unsettled, so check `fishhawk_get_run_status`
    instead of re-arming blindly.
-5. **`fishhawk_await_review`** — block until the implement review reaches a
-   terminal verdict. Re-poll `fishhawk_get_run_status` if it times out; that
+5. **`fishhawk_await_review`** — wait for the implement review verdict. If this
+   or an audit wait returns `amendment_pending`, use the supplied decision
+   on the filing run and re-arm the original wait. A decision leaves review
+   eligibility unchanged. Re-poll `fishhawk_get_run_status` if it times out; that
    poll is the authoritative path to a terminal status. Once the review
    settles, read the gate with **`fishhawk_get_gate_view`** (see below) to
    decide fix-up vs merge — one call carrying the full concern notes.
@@ -1436,23 +1438,58 @@ companion), it does not edit it silently — it files an operator-gated
 scope amendment and waits. You decide with `fishhawk_decide_scope_amendment` (or
 `fishhawk_list_scope_amendments` to enumerate pending requests).
 
-The PRIMARY signal is `fishhawk_await_stage` (#2588): filing an amendment does
-NOT park the stage — it stays `running` — so the wait carries a second release
-condition and returns status `amendment_pending` with the amendment row (paths,
-reason, cap headroom) and a pre-filled `fishhawk_decide_scope_amendment`
-`next_step`. Decide from that response, then re-arm the wait. A blocked wait
-now also surfaces campaign-wide live amendments (#4486): `fishhawk_await_stage`
-and `fishhawk_await_children` on any run of a campaign release
-`amendment_pending` for the oldest pending amendment on ANOTHER campaign run
-whose stage has not settled, with `pending_amendment_campaign_id`,
-`pending_amendment_issue_ref` and `pending_amendment_run_id` naming it and
-`next_step` deciding it on the FILING run. `fishhawk_get_campaign_status`
-lists every pending one (`pending_amendments`, `decision_live` per entry;
-absent without `read:audit`). `fishhawk_await_review`, `fishhawk_await_audit`,
-`fishhawk_run_stage` and `fishhawk_drive_run` do NOT carry this release. The FALLBACK, when
-you are not holding a wait: watch the runner log for `scope_amendment_pending`
-(the runner-log event), not `scope_amendment_requested` (the audit category);
-missing it lets the agent loop on its wait-poll until the stage is killed.
+Scope decisions interrupt `fishhawk_await_stage`, `fishhawk_await_children`,
+`fishhawk_await_audit` and `fishhawk_await_review` with `amendment_pending`.
+Read `pending_amendment` for paths, operations, reason and any cap headroom.
+Use `fishhawk_decide_scope_amendment` promptly on the filing run
+(`pending_amendment_run_id`). The supplied `next_step` names that run and
+amendment, even for a slice under a campaign item. You choose the decision.
+Then re-arm the original wait with the same `since_sequence` (returned as
+`latest_sequence`) or review stage. Re-arming before deciding can return
+the same request immediately.
+
+A stage can still be running when it files. Stage and children waits check
+their own stage or fan-out and then the campaign. Audit and review prefer
+a confirmed primary outcome, then a live request on the awaited run, then
+the oldest live campaign peer, then the first confirmed visible workspace
+request in attention order. An own stage awaiting the scope decision
+qualifies, as does a queued stage with a live slot waiter. Peers must be
+unsettled. A pending request retained after failure can still be decided
+but does not interrupt these waits. Only a campaign hit adds
+`pending_amendment_campaign_id` and `pending_amendment_issue_ref`.
+
+Audit and review use the same bearer throughout. Run-bound callers get
+only own requests. A campaign 4xx blocks workspace lookup until a valid
+campaign read for this run, including explicit `campaign_id: null`.
+A transient failure alone still permits independently authorized attention,
+amendment and stage reads. Campaign scans cover up to 64 runs. Attention
+requires `read:audit` and considers 100 pending or running candidates,
+oldest first, before repository visibility filtering. Newer runs outside
+that window can be excluded repeatedly. At most 500 items across kinds
+are returned. Partial pages remain useful. Inaccessible or slow reads can
+hide higher priority requests. A fresh call starts over.
+
+The primary poll and heartbeat continue every 3s during discovery. After
+a miss the next search waits at least 15s, with at least 60s between
+finishing a workspace attempt and starting another. A full search costs
+at most 243 advisory GETs in 13 batches with eight readers, per wait.
+Reads get up to 5s each (10s for attention), capped at one third of the
+remaining time. With 3.5s reads, the test reaches an own request in 7s,
+a campaign request after two own misses in 10.5s and a workspace tail in
+121s with a 4s page and eight slow batches. These are fixture timings.
+The conservative allowance sum is 353s including a final primary check
+of up to 3s or half the remaining time, whichever is shorter. Scheduling
+and cleanup can consume the margin under the 360s default. A failed or
+expired final check preserves a confirmed amendment while the wait is live.
+If the terminal audit backstop cannot confirm the final anchored read or
+exclude an in-flight review, polling continues until a result, amendment
+or the original deadline. On expiry audit returns `timeout` and review
+returns `pending`.
+
+`fishhawk_run_stage` and `fishhawk_drive_run` lack this release. Outside
+a wait, check `fishhawk_list_scope_amendments` or the campaign status
+pending list. The runner log can also report `scope_amendment_pending`
+during implementation. The audit category is `scope_amendment_requested`.
 
 To **add** files at the plan-approval gate, name them explicitly as
 `dir/file.ext` in the approval reason (this folds them into scope) or use the
