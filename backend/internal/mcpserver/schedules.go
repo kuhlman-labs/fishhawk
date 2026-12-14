@@ -25,10 +25,10 @@ type ListSchedulesInput struct {
 
 // ScheduleOutcome mirrors one window's recorded attempt on GET /v0/schedules.
 type ScheduleOutcome struct {
-	Kind        string    `json:"kind" jsonschema:"started, already_started (an Idempotency-Key replay of a run already started for this window), refused (an admission control refused it — code and message say which), or transient_error (log-only, retried next tick)"`
+	Kind        string    `json:"kind" jsonschema:"started, already_started (a replay of this scheduled workflow), refused (admission refusal or key conflict), or transient_error (log-only, retried next tick)"`
 	WindowStart time.Time `json:"window_start"`
-	RunID       string    `json:"run_id,omitempty" jsonschema:"the started or replayed run; absent for a refusal"`
-	Code        string    `json:"code,omitempty" jsonschema:"the refusal's error code, e.g. budget_exhausted"`
+	RunID       string    `json:"run_id,omitempty" jsonschema:"the started or replayed run, or the occupant for scheduled_key_occupied. Absent for all other refusals, including idempotency_key_conflict"`
+	Code        string    `json:"code,omitempty" jsonschema:"the refusal code, including scheduled_key_occupied for a start with another trigger or workflow, or idempotency_key_conflict for a recovery holding the key"`
 	Message     string    `json:"message,omitempty"`
 	At          time.Time `json:"at"`
 }

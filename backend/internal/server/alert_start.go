@@ -83,8 +83,8 @@ type AlertRunParams struct {
 	// default (github_actions).
 	RunnerKind string
 	// IdempotencyKey makes the auto-start exactly-once for one filed incident
-	// (`alert:<issue>:<digest>`): handleCreateRun replays a (repo, key) it has
-	// seen as 200. An EMPTY key is passed through as "not idempotent"; the
+	// (`alert:<issue>:<digest>`): handleCreateRun replays a prior start for
+	// (repo, key) as 200. An EMPTY key is passed through as "not idempotent"; the
 	// caller owns the key's derivation.
 	IdempotencyKey string
 }
@@ -100,7 +100,7 @@ const (
 	AlertStartAlreadyStarted AlertStartKind = "already_started"
 	// AlertStartRefused means an admission or validation gate refused the
 	// start definitively (any 4xx), e.g. 422 workflow_not_applicable or a
-	// spec lacking the workflow. No run row exists.
+	// spec lacking the workflow. No new run is created.
 	AlertStartRefused AlertStartKind = "refused"
 )
 
@@ -138,11 +138,12 @@ type AlertStartOutcome struct {
 // issue_context best-effort hydrated from the forge.
 //
 // Outcome mapping: 201 → started; 200 → already_started ONLY when the
-// replayed run is an alert run of THIS workflow — a replay of any other run
-// is refused 409 alert_key_occupied, carrying the occupant's id; any other
-// 4xx → refused, carrying the envelope's code, message and status. A 5xx — or
-// any status this mapping does not recognise — is returned as an ERROR: the
-// caller reports it and never fails the incident filing on it.
+// replayed start is an alert run of THIS workflow. A different start yields
+// alert_key_occupied (409) with the occupant's ID. A key held by a recovery
+// gets HTTP 409 idempotency_key_conflict without a run ID, even when the
+// child inherited the same trigger and workflow. All handler 4xx responses
+// pass through as refusals. A 5xx or unrecognized status returns an error.
+// The caller reports it and lets incident filing proceed.
 func (s *Server) StartAlertRun(ctx context.Context, p AlertRunParams) (AlertStartOutcome, error) {
 	if p.IssueNumber <= 0 {
 		return AlertStartOutcome{}, fmt.Errorf("alert run start: issue number %d is not positive; an alert run is always anchored on its filed incident issue", p.IssueNumber)

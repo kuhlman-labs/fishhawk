@@ -286,8 +286,8 @@ func (s *Server) handleRecoverRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Idempotency-Key (E8.2): replay returns the existing run with
-	// 200 so a network-hiccup re-call can't mint two recovery runs.
+	// Idempotency-Key (ADR-164 D1): only a recovery of this immediate
+	// parent can replay. In-place child re-drives bypass keys entirely.
 	// Same (repo, key) keyspace as POST /v0/runs. Replay is honored
 	// BEFORE the budget gate: a successful recovery followed by a
 	// network retry must return the existing run even when the
@@ -298,6 +298,10 @@ func (s *Server) handleRecoverRun(w http.ResponseWriter, r *http.Request) {
 		existing, err := s.cfg.RunRepo.GetRunByIdempotencyKey(r.Context(), parent.Repo, idempKey)
 		switch {
 		case err == nil:
+			if existing.ParentRunID == nil || *existing.ParentRunID != parentID {
+				s.writeRunKeyConflict(w, r, existing.ID)
+				return
+			}
 			s.writeJSON(w, r, http.StatusOK, s.runResponseForViewer(r.Context(), existing))
 			return
 		case errors.Is(err, run.ErrNotFound):

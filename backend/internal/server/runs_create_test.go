@@ -495,6 +495,35 @@ func TestCreateRun_NilRepoConfigured(t *testing.T) {
 
 // -------- Idempotency-Key tests (E8.2) --------
 
+func TestCreateRun_IdempotencyKeyRejectsRecovery(t *testing.T) {
+	s, rr, sa, au := newRecoverServer(t)
+	parent, _, _ := seedRecoverableParent(rr, run.StageStateFailed, failureCat(run.FailureB))
+	const key = "held-by-recovery"
+	checkRunKeyConflict(t, s, rr, sa, au, key, func() *httptest.ResponseRecorder {
+		return postRecover(t, s, parent.ID.String(), `{}`, map[string]string{"Idempotency-Key": key})
+	}, func() *httptest.ResponseRecorder {
+		return postCreateRunWithKey(t, s, gatedSpecYAML, false, key)
+	})
+}
+
+func TestCreateRun_IdempotencyKeyReplaysChangedPayload(t *testing.T) {
+	s, rr, _, _ := newRecoverServer(t)
+	const key = "same-start"
+	first := keyedRunResponse(t, postCreateRunWithKey(t, s, gatedSpecYAML, false, key), http.StatusCreated)
+	body, _ := json.Marshal(map[string]string{
+		"repo": "x/y", "workflow_id": "feature_change", "workflow_sha": "def",
+		"trigger_source": "cli", "workflow_spec": gatedSpecYAML,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v0/runs", strings.NewReader(string(body)))
+	req.Header.Set("Idempotency-Key", key)
+	w := httptest.NewRecorder()
+	s.handleCreateRun(w, withAuth(req))
+	replay := keyedRunResponse(t, w, http.StatusOK)
+	if replay.ID != first.ID || replay.WorkflowSHA != "abc" || len(rr.runs) != 1 {
+		t.Errorf("changed SHA must replay the original start: %s", w.Body)
+	}
+}
+
 func TestCreateRun_IdempotencyKey_Replay_Returns200(t *testing.T) {
 	repo := newFakeRepo()
 	s := newServer(t, repo)
