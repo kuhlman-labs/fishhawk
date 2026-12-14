@@ -20,12 +20,18 @@ package gitlabclient
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Commit is the subset of a GitLab commit object the forge adapter reads:
@@ -905,4 +911,141 @@ func (c *Client) GetProjectByID(ctx context.Context, projectID int) (*ProjectInf
 		return nil, fmt.Errorf("gitlabclient: decode get project by id: %w", err)
 	}
 	return &out, nil
+}
+
+// ProjectIdentity is the current project observation for ADR-105 backfill.
+// PathWithNamespace retains the forge's case, including nested groups.
+type ProjectIdentity struct {
+	ID                int64     `json:"id"`
+	PathWithNamespace string    `json:"path_with_namespace"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+func validProjectIdentityPath(name string) bool {
+	if !strings.Contains(name, "/") {
+		return false
+	}
+	for s := range strings.SplitSeq(name, "/") {
+		if s == "" || s == "." || s == ".." || s != strings.TrimSpace(s) ||
+			!utf8.ValidString(s) || strings.ContainsAny(s, `\%`) || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// do enforces scheme, origin and redirect count. Check userinfo on the
+// actual request at each hop too, without changing serving clients.
+type projectIdentityTransport struct{ base http.RoundTripper }
+
+func (tr projectIdentityTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.User != nil {
+		return nil, errors.New("gitlabclient: forbidden identity userinfo")
+	}
+	return tr.base.RoundTrip(req)
+}
+
+const projectIdentityRoot = "/api/v4/projects/"
+
+// LookupProjectIdentity resolves a namespaced path. A changed spelling
+// requires a single same-origin numeric redirect and a fresh by-id read.
+func (c *Client) LookupProjectIdentity(ctx context.Context, name string) (ProjectIdentity, error) {
+	if !validProjectIdentityPath(name) {
+		return ProjectIdentity{}, errors.New("gitlabclient: invalid project path")
+	}
+	return c.readProjectIdentity(ctx, name, 0)
+}
+
+// GetProjectIdentityByID requires the requested id on a direct response.
+func (c *Client) GetProjectIdentityByID(ctx context.Context, id int64) (ProjectIdentity, error) {
+	if id <= 0 {
+		return ProjectIdentity{}, errors.New("gitlabclient: positive project id required")
+	}
+	return c.readProjectIdentity(ctx, strconv.FormatInt(id, 10), id)
+}
+
+func (c *Client) readProjectIdentity(ctx context.Context, key string, id int64) (ProjectIdentity, error) {
+	var zero ProjectIdentity
+	base, err := url.Parse(c.baseURL)
+	if err != nil || base.Scheme != "https" || base.Hostname() == "" || strings.ContainsAny(c.baseURL, "?#%\\") ||
+		(base.Path != "" && path.Clean(base.Path) != base.Path) {
+		return zero, errors.New("gitlabclient: unsafe identity base")
+	}
+	hc, ok := c.http.(*http.Client)
+	if !ok || hc == nil {
+		return zero, errors.New("gitlabclient: identity reads require a redirect-guarded HTTP client")
+	}
+	guarded := *hc
+	transport := hc.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	guarded.Transport = projectIdentityTransport{base: transport}
+	pinned := *c
+	pinned.http = &guarded
+	resp, err := pinned.do(ctx, http.MethodGet, projectIdentityRoot+url.PathEscape(key), nil)
+	if err != nil {
+		return zero, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	req := resp.Request
+	if req == nil {
+		return zero, errors.New("gitlabclient: missing project request")
+	}
+	if resp.StatusCode != http.StatusOK {
+		// Only a direct path 404 can be interpreted as a name miss.
+		op := "project identity by id"
+		if req.Response != nil {
+			op = "project move target"
+		} else if id == 0 {
+			op = "project identity by path"
+		}
+		status := &http.Response{StatusCode: resp.StatusCode, Body: http.NoBody}
+		if err := errForStatus(op, status); err != nil {
+			return zero, err
+		}
+		return zero, fmt.Errorf("gitlabclient: unexpected project status %d", resp.StatusCode)
+	}
+	const limit = 8 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return zero, fmt.Errorf("gitlabclient: read project identity: %w", err)
+	}
+	if len(data) > limit {
+		return zero, errors.New("gitlabclient: project identity exceeds 8 MiB")
+	}
+	var out ProjectIdentity
+	switch {
+	case jsonv2.Unmarshal(data, &out) != nil:
+		return zero, errors.New("gitlabclient: invalid project identity JSON")
+	case out.ID <= 0:
+		return zero, errors.New("gitlabclient: invalid project id")
+	case !validProjectIdentityPath(out.PathWithNamespace):
+		return zero, errors.New("gitlabclient: invalid path_with_namespace")
+	case out.CreatedAt.IsZero():
+		return zero, errors.New("gitlabclient: missing or zero created_at")
+	}
+	if req.Response != nil {
+		want := c.baseURL + projectIdentityRoot + strconv.FormatInt(out.ID, 10)
+		if id != 0 || req.Response.Request == nil || req.Response.Request.Response != nil || req.URL.String() != want {
+			return zero, errors.New("gitlabclient: invalid project move target")
+		}
+		fresh, err := c.GetProjectIdentityByID(ctx, out.ID)
+		if err != nil {
+			return zero, fmt.Errorf("gitlabclient: confirm project move: %w", err)
+		}
+		if fresh.PathWithNamespace != out.PathWithNamespace || !fresh.CreatedAt.Equal(out.CreatedAt) {
+			return zero, errors.New("gitlabclient: inconsistent project move")
+		}
+		return fresh, nil
+	}
+	if id != 0 && id != out.ID {
+		return zero, errors.New("gitlabclient: project id mismatch")
+	}
+	// D2 stores lowercase keys. Unicode simple folding can merge distinct keys.
+	fold := strings.ToLower(key)
+	if id == 0 && fold != strings.ToLower(out.PathWithNamespace) {
+		return zero, errors.New("gitlabclient: project path mismatch")
+	}
+	return out, nil
 }

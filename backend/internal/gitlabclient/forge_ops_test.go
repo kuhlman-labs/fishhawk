@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1311,5 +1313,293 @@ func TestCreatePipeline_ValidatesArgs(t *testing.T) {
 	}
 	if _, err := c.CreatePipeline(context.Background(), 42, CreatePipelineParams{Ref: " "}); err == nil {
 		t.Error("want error for empty ref")
+	}
+}
+
+const (
+	projectDoc    = `{"id":9,"path_with_namespace":"Org/Sub/Repo","created_at":"2020-01-01T00:00:00Z"}`
+	projectPath   = "/gl/api/v4/projects/org%2Fsub%2Frepo"
+	projectNumber = "/gl/api/v4/projects/9"
+	projectName   = "org/sub/repo"
+)
+
+type projectReply struct {
+	target, location, body string
+	status                 int
+}
+
+type projectFixture struct {
+	*Client
+	hits, foreign, dials atomic.Int32
+}
+
+func newProjectFixture(t *testing.T, replies ...projectReply) *projectFixture {
+	t.Helper()
+	f := new(projectFixture)
+	decoy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		f.foreign.Add(1)
+		_, _ = io.WriteString(w, projectDoc)
+	}))
+	t.Cleanup(decoy.Close)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(f.hits.Add(1))
+		if n > len(replies) {
+			t.Errorf("unexpected hit %d", n)
+			w.WriteHeader(500)
+			return
+		}
+		reply := replies[n-1]
+		if r.Method != "GET" || r.Host != r.Context().Value(http.LocalAddrContextKey).(net.Addr).String() || r.RequestURI != reply.target || r.Header.Get("PRIVATE-TOKEN") != "synthetic" {
+			t.Errorf("hit %d: %s %s %s want authenticated GET %s", n, r.Method, r.Host, r.RequestURI, reply.target)
+		}
+		if reply.location != "" {
+			loc := strings.NewReplacer("DECOY", decoy.URL, "SELF", r.Host).Replace(reply.location)
+			w.Header().Set("Location", loc)
+		}
+		if reply.body == "short read" {
+			w.Header().Set("Content-Length", "900")
+			_, _ = io.WriteString(w, projectDoc)
+			return
+		}
+		if reply.status != 0 {
+			w.WriteHeader(reply.status)
+		}
+		_, _ = io.WriteString(w, reply.body)
+	}))
+	t.Cleanup(srv.Close)
+	hc := srv.Client()
+	hc.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		f.dials.Add(1)
+		if addr != srv.Listener.Addr().String() && addr != decoy.Listener.Addr().String() {
+			return nil, errors.New("nonfixture dial")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	f.Client = New(srv.URL+"/gl", "synthetic", WithHTTPClient(hc))
+	t.Cleanup(func() {
+		if hc.CheckRedirect != nil {
+			t.Error("shared client changed")
+		}
+		if n := f.foreign.Load(); n != 0 {
+			t.Errorf("decoy hits=%d", n)
+		}
+	})
+	return f
+}
+
+func (f *projectFixture) check(t *testing.T, got ProjectIdentity, err error, reason string, want int) {
+	t.Helper()
+	if n := int(f.hits.Load()); n != want {
+		t.Fatalf("hits=%d want %d (%v)", n, want, err)
+	}
+	if want == 0 && f.dials.Load() != 0 {
+		t.Fatal("unexpected dial")
+	}
+	if reason != "" {
+		if err == nil || !strings.Contains(err.Error(), reason) || got != (ProjectIdentity{}) {
+			t.Fatalf("want %q, got %v (%+v)", reason, err, got)
+		}
+		return
+	}
+	if err != nil || got.ID != 9 || got.PathWithNamespace != "Org/Sub/Repo" || !got.CreatedAt.Equal(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("identity=%+v err=%v", got, err)
+	}
+}
+
+// A custom transport can omit request provenance, even on a valid 200.
+type projectWithoutRequest struct{ http.RoundTripper }
+
+func (tr projectWithoutRequest) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := tr.RoundTripper.RoundTrip(r)
+	if err == nil && r.Response == nil {
+		resp.Request = nil
+	}
+	return resp, err
+}
+
+func TestProjectIdentity(t *testing.T) {
+	numeric := projectReply{target: projectNumber, body: projectDoc}
+	direct := projectReply{target: projectPath, body: projectDoc}
+	const oldPath = "/gl/api/v4/projects/org%2Fsub%2Fold"
+	move := projectReply{target: oldPath, location: projectNumber, status: 301}
+	fresh := func(old, new string) projectReply {
+		return projectReply{target: projectNumber, body: strings.Replace(projectDoc, old, new, 1)}
+	}
+	for _, tc := range []struct {
+		name, reason string
+		replies      []projectReply
+		hits         int
+	}{
+		{"nestedPath", "", []projectReply{direct}, 1},
+		{"byID", "", []projectReply{numeric}, 1},
+		{"sameOriginMove", "", []projectReply{move, numeric, numeric}, 3},
+		{"wrongTarget", "invalid project move", []projectReply{{target: oldPath, status: 301, location: projectNumber + "9"}, {target: projectNumber + "9", body: projectDoc}, numeric}, 2},
+		{"twoMoves", "invalid project move", []projectReply{move, {target: projectNumber, status: 302, location: projectNumber}, numeric, numeric}, 3},
+		{"byIDRedirect", "invalid project move", []projectReply{{target: projectNumber, status: 302, location: projectNumber}, numeric, numeric}, 2},
+		{"changedName", "inconsistent project move", []projectReply{move, numeric, fresh("Repo", "repo")}, 3},
+		{"changedTime", "inconsistent project move", []projectReply{move, numeric, fresh("2020", "2021")}, 3},
+		{"changedID", "project id mismatch", []projectReply{move, numeric, fresh(`"id":9`, `"id":10`)}, 3},
+		{"missingTarget", "project move target", []projectReply{move, {target: projectNumber, status: 404}}, 2},
+		{"missingConfirmation", "confirm project move", []projectReply{move, numeric, {target: projectNumber, status: 404}}, 3},
+		{"offOrigin", "refusing redirect target", []projectReply{{target: oldPath, status: 302, location: "DECOY" + projectNumber}}, 1},
+		{"downgrade", "refusing redirect target", []projectReply{{target: oldPath, status: 307, location: "http://SELF" + projectNumber}}, 1},
+		{"redirectUser", "forbidden identity userinfo", []projectReply{{target: oldPath, status: 308, location: "https://u@SELF" + projectNumber}, numeric}, 1},
+		{"notFound", "status 404", []projectReply{{target: oldPath, status: 404}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProjectFixture(t, tc.replies...)
+			var got ProjectIdentity
+			var err error
+			switch tc.name {
+			case "nestedPath":
+				got, err = f.LookupProjectIdentity(t.Context(), projectName)
+			case "byID", "byIDRedirect":
+				got, err = f.GetProjectIdentityByID(t.Context(), 9)
+			default:
+				got, err = f.LookupProjectIdentity(t.Context(), "org/sub/old")
+			}
+			f.check(t, got, err, tc.reason, tc.hits)
+			if tc.name == "notFound" || tc.name == "missingConfirmation" || tc.name == "missingTarget" {
+				assertAPIError(t, err, 404)
+			}
+		})
+	}
+	t.Run("distinctFold", func(t *testing.T) {
+		f := newProjectFixture(t, projectReply{target: "/gl/api/v4/projects/org%2F%CF%82", body: strings.Replace(projectDoc, "Org/Sub/Repo", "Org/Σ", 1)})
+		got, err := f.LookupProjectIdentity(t.Context(), "org/ς")
+		f.check(t, got, err, "project path mismatch", 1)
+	})
+	t.Run("loop", func(t *testing.T) {
+		replies := []projectReply{move}
+		for range 10 {
+			replies = append(replies, projectReply{target: projectNumber, status: 302, location: projectNumber})
+		}
+		f := newProjectFixture(t, replies...)
+		got, err := f.LookupProjectIdentity(t.Context(), "org/sub/old")
+		f.check(t, got, err, "stopped after 10 redirects", 10)
+	})
+	t.Run("nonpositive", func(t *testing.T) {
+		f := newProjectFixture(t, numeric)
+		got, err := f.GetProjectIdentityByID(t.Context(), 0)
+		f.check(t, got, err, "positive project id", 0)
+	})
+	for _, leg := range []string{"direct", "redirect"} {
+		t.Run("noRequest_"+leg, func(t *testing.T) {
+			replies := []projectReply{direct}
+			want, hits := "missing project request", 1
+			if leg == "redirect" {
+				replies = []projectReply{{target: projectPath, status: 301, location: projectNumber}, numeric}
+				want, hits = "invalid project move", 2
+			}
+			f := newProjectFixture(t, replies...)
+			hc := f.http.(*http.Client)
+			hc.Transport = projectWithoutRequest{hc.Transport}
+			got, err := f.LookupProjectIdentity(t.Context(), projectName)
+			f.check(t, got, err, want, hits)
+		})
+	}
+	t.Run("defaultTransport", func(t *testing.T) {
+		f := newProjectFixture(t, direct)
+		f.http = &http.Client{}
+		f.baseURL = strings.Replace(f.baseURL, "://", "://user@", 1)
+		got, err := f.LookupProjectIdentity(t.Context(), projectName)
+		f.check(t, got, err, "forbidden identity userinfo", 0)
+	})
+	t.Run("unguarded", func(t *testing.T) {
+		f := newProjectFixture(t, direct)
+		f.http = struct{ Doer }{f.http}
+		got, err := f.LookupProjectIdentity(t.Context(), projectName)
+		f.check(t, got, err, "redirect-guarded HTTP client", 0)
+	})
+	for name, value := range map[string]string{"single": "org", "dot": "a/./b", "traversal": "a/../b", "empty": "a//b", "padded": "a/ b", "control": "a/b\nc", "backslash": "a/b\\c", "encoded": "a/%2e", "badUTF": "a/\xff"} {
+		t.Run("unsafe_"+name, func(t *testing.T) {
+			f := newProjectFixture(t)
+			got, err := f.LookupProjectIdentity(t.Context(), value)
+			f.check(t, got, err, "invalid project path", 0)
+		})
+	}
+	for leg, target := range map[string]string{"path": projectPath, "id": projectNumber} {
+		t.Run(leg, func(t *testing.T) {
+			read := func(ctx context.Context, f *projectFixture) (ProjectIdentity, error) {
+				if leg == "path" {
+					return f.LookupProjectIdentity(ctx, projectName)
+				}
+				return f.GetProjectIdentityByID(ctx, 9)
+			}
+			bad := func(name, body, reason string) {
+				t.Run(name, func(t *testing.T) {
+					f := newProjectFixture(t, projectReply{target: target, body: body})
+					got, err := read(t.Context(), f)
+					f.check(t, got, err, reason, 1)
+				})
+			}
+			replace := func(old, new string) string { return strings.Replace(projectDoc, old, new, 1) }
+			bad("missingID", replace(`"id":9,`, ""), "invalid project id")
+			bad("nullID", replace(":9", ":null"), "invalid project id")
+			bad("zeroID", replace(":9", ":0"), "invalid project id")
+			bad("negativeID", replace(":9", ":-1"), "invalid project id")
+			bad("stringID", replace(":9", `:"9"`), "identity JSON")
+			bad("duplicateID", replace(":9", `:8,"id":9`), "identity JSON")
+			bad("absentName", replace(`"path_with_namespace":"Org/Sub/Repo",`, ""), "invalid path_with_namespace")
+			bad("emptyName", replace("Org/Sub/Repo", ""), "invalid path_with_namespace")
+			bad("malformedName", replace("/Sub/", "/../"), "invalid path_with_namespace")
+			bad("absentTime", replace(`,"created_at":"2020-01-01T00:00:00Z"`, ""), "created_at")
+			bad("zeroTime", replace("2020", "0001"), "created_at")
+			bad("badTime", replace("2020", "bad"), "identity JSON")
+			bad("shortRead", "short read", "read project identity")
+			bad("truncated", projectDoc[:len(projectDoc)-1], "identity JSON")
+			bad("oversize", projectDoc+strings.Repeat(" ", (8<<20)+1-len(projectDoc)), "exceeds 8 MiB")
+			bad("trailing", projectDoc+" {}", "identity JSON")
+			if leg == "id" {
+				bad("wrongEcho", replace(":9", ":10"), "project id mismatch")
+			} else {
+				bad("wrongName", replace("Repo", "Other"), "project path mismatch")
+			}
+			for _, status := range []int{201, 401, 403, 404, 500} {
+				t.Run(strconv.Itoa(status), func(t *testing.T) {
+					f := newProjectFixture(t, projectReply{target: target, status: status, body: "sensitive"})
+					got, err := read(t.Context(), f)
+					f.check(t, got, err, "status "+strconv.Itoa(status), 1)
+					if strings.Contains(err.Error(), "sensitive") {
+						t.Fatal("body exposed")
+					}
+					if status != 201 {
+						assertAPIError(t, err, status)
+						if !strings.Contains(err.Error(), "project identity by "+leg) {
+							t.Fatalf("wrong operation %v", err)
+						}
+					}
+				})
+			}
+			t.Run("timeout", func(t *testing.T) {
+				f := newProjectFixture(t, projectReply{target: target, body: projectDoc})
+				ctx, cancel := context.WithDeadline(t.Context(), time.Unix(0, 0))
+				defer cancel()
+				if _, err := read(ctx, f); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("timeout=%v", err)
+				}
+			})
+			for name, reason := range map[string]string{"badBase": "unsafe identity", "userinfo": "forbidden identity userinfo", "scheme": "unsafe identity", "query": "unsafe identity", "traversal": "unsafe identity", "missingHost": "unsafe identity"} {
+				t.Run(name, func(t *testing.T) {
+					f := newProjectFixture(t, projectReply{target: target, body: projectDoc})
+					switch name {
+					case "badBase":
+						f.baseURL = "https://["
+					case "userinfo":
+						f.baseURL = strings.Replace(f.baseURL, "://", "://user@", 1)
+					case "scheme":
+						f.baseURL = strings.Replace(f.baseURL, "https", "http", 1)
+					case "query":
+						f.baseURL += "?query"
+					case "traversal":
+						f.baseURL += "/../x"
+					case "missingHost":
+						f.baseURL = "https:///gl"
+					}
+					got, err := read(t.Context(), f)
+					f.check(t, got, err, reason, 0)
+				})
+			}
+		})
 	}
 }

@@ -314,6 +314,7 @@ type Run struct {
 	RequiresCharter         *bool              `json:"requires_charter"`
 	DocumentBaseCommit      *string            `json:"document_base_commit"`
 	AutoDispatch            bool               `json:"auto_dispatch"`
+	RepositoryID            *uuid.UUID         `json:"repository_id"`
 }
 
 type ScopeAmendment struct {
