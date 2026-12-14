@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"strings"
@@ -609,5 +610,99 @@ func TestAcceptanceValidatedHead_FixupAfterScenarioCommit(t *testing.T) {
 	got, ok := s.acceptanceValidatedHeadSHA(context.Background(), runID, stageID)
 	if !ok || got != ahF {
 		t.Errorf("validated head = (%q, %v), want (%q, true) — the fix-up head, not the prior episode's corpus commit %q", got, ok, ahF, ahC)
+	}
+}
+
+func TestAcceptanceRetryHead_CorpusBoundary(t *testing.T) {
+	runID, stageID := uuid.New(), uuid.New()
+	const f, s2, s3, g, h = ahF, ahC, ahS, ahV, ahW
+	const verdictSeq = 20
+	report := func(seq int64, head, base string) *audit.Entry {
+		entry := ahRow(runID, CategoryAcceptanceScenariosPushed, seq, -int(seq), map[string]any{
+			"head_sha": head, "base_sha": base, "stage_id": stageID.String(),
+		})
+		entry.StageID = &stageID
+		return entry
+	}
+	// Payload bases are deliberately misleading. The audit ordering and
+	// verified prior checks, not base_sha, determine both comparisons.
+	before := ahHead(runID, "fixup_pushed", 10, -10, f)
+	second := report(30, s2, g)
+	third := report(50, s3, f)
+	clean := ahClean(runID, 40, -40, s2, g)
+	vouch := ahVerifiedVouch(runID, 40, s2, g)
+	reset := ahReset(runID, 45, g, s2)
+	malformed := report(35, "", s2)
+	malformed.Payload = []byte("{")
+	unverified := ahRow(runID, CategoryOperatorCommitVouched, 40, -40, map[string]any{
+		"prior_head_sha": s2, "vouched_sha": g, "head_advance_verified": false,
+	})
+	for _, tc := range []struct {
+		name      string
+		rows      []*audit.Entry
+		bounded   string
+		physical  string
+		effective string
+	}{
+		{"single_own", []*audit.Entry{second, before}, f, s2, f},
+		{"repeated_own", []*audit.Entry{report(50, s2, f), before, second}, f, s2, f},
+		{"distinct_own", []*audit.Entry{third, before, second}, f, s3, f},
+		{"stale_F_prior", []*audit.Entry{ahClean(runID, 40, -40, f, g), second, before}, f, s2, f},
+		{"stale_S2_prior_after_S3", []*audit.Entry{ahVerifiedVouch(runID, 55, s2, g), third, before, second}, f, s3, f},
+		{"edge_at_S3_boundary", []*audit.Entry{third, ahClean(runID, 50, -50, s2, g), before, second}, f, s3, f},
+		{"unverified_vouch", []*audit.Entry{third, unverified, before, second}, f, s3, f},
+		{"legacy_vouch", []*audit.Entry{third, ahLegacyVouch(runID, 40, g), before, second}, f, s3, f},
+		{"unclean_rebase", []*audit.Entry{ahRebase(runID, 40, -40, s2, g, g, false, boolPtr(false)), third, before, second}, f, s3, f},
+		{"vouch_reset_to_S2", []*audit.Entry{third, vouch, reset, before, second}, f, s3, f},
+		{"rebase_reset_to_S2", []*audit.Entry{third, reset, before, clean, second}, f, s3, f},
+		{"vouch_from_S2", []*audit.Entry{third, vouch, before, second}, f, s3, g},
+		{"rebase_from_S2", []*audit.Entry{clean, third, before, second}, f, s3, g},
+		{"advance_before_corpus", []*audit.Entry{second, ahVerifiedVouch(runID, 25, f, g), third, before}, f, s3, g},
+		{"reset_to_intermediate_G", []*audit.Entry{third, ahReset(runID, 48, h, g), clean, before, ahVerifiedVouch(runID, 44, g, h), second}, f, s3, g},
+		{"later_S3_advance", []*audit.Entry{third, ahClean(runID, 55, -55, s3, h), vouch, before, second}, f, h, h},
+		{"later_reset_to_S3", []*audit.Entry{ahReset(runID, 60, h, s3), third, ahClean(runID, 55, -55, s3, h), vouch, before, second}, f, s3, g},
+		{"off_chain_reset_reseeds", []*audit.Entry{third, clean, before, ahReset(runID, 44, g, h), ahVerifiedVouch(runID, 47, s2, h), second}, f, s3, h},
+		{"later_integration", []*audit.Entry{third, ahIntegration(runID, 60, -60, ahF2), clean, before, second}, f, ahF2, ahF2},
+		{"later_ordinary_returns_to_F", []*audit.Entry{ahHead(runID, "fixup_pushed", 60, -60, f), third, vouch, before, second}, f, f, f},
+		{"report_wins_integration_tie", []*audit.Entry{ahIntegration(runID, 50, -50, h), third, before, second}, f, s3, f},
+		{"first_valid_report_wins_tie", []*audit.Entry{report(50, "", h), third, report(50, h, f), before, second,
+			ahVerifiedVouch(runID, 55, s3, g)}, f, g, g},
+		{"first_integration_wins_tie", []*audit.Entry{ahIntegration(runID, 50, -50, h), third, before, second,
+			ahIntegration(runID, 60, -60, g), ahIntegration(runID, 60, -60, h)}, f, g, g},
+		{"malformed_does_not_split", []*audit.Entry{third, malformed, clean, before, second}, f, s3, g},
+		{"empty_does_not_split", []*audit.Entry{third, report(35, "", s2), vouch, before, second}, f, s3, g},
+		{"empty_integration_does_not_split", []*audit.Entry{third, ahIntegration(runID, 35, -35, ""), vouch, before, second}, f, s3, g},
+		{"no_earlier_evidence", []*audit.Entry{third, second}, "", s3, ""},
+		{"advance_without_earlier_evidence", []*audit.Entry{third, vouch, second}, "", s3, g},
+		{"no_valid_seed", []*audit.Entry{malformed, report(40, "", f), ahIntegration(runID, 60, -60, "")}, "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, _, au := reopenRetryServer(t)
+			au.byCategory = map[string][]*audit.Entry{CategoryAcceptanceScenariosPushed: {nil}}
+			for _, row := range tc.rows {
+				copy := *row
+				copy.Timestamp = ahT0.Add(-time.Duration(row.Sequence) * time.Second)
+				au.byCategory[row.Category] = append(au.byCategory[row.Category], &copy)
+			}
+			checkPhysical := func(bounded bool, want string) {
+				t.Helper()
+				if got, err := s.acceptanceHeadAsOf(ctx, runID, verdictSeq, bounded); err != nil || got != want {
+					t.Errorf("physical head (bounded=%t) = %q, %v, want %q", bounded, got, err, want)
+				}
+			}
+			checkPhysical(true, tc.bounded)
+			checkPhysical(false, tc.physical)
+			if got, err := s.acceptanceRetryHead(ctx, runID, stageID, verdictSeq); err != nil || got != tc.effective {
+				t.Errorf("retry head = %q, %v, want %q", got, err, tc.effective)
+			}
+			checkPhysical(false, tc.physical)
+			if tc.name == "no_valid_seed" {
+				au.catErr = map[string]error{CategoryBranchRebased: errors.New("walk has no seed")}
+				if got, err := s.acceptanceRetryHead(ctx, runID, stageID, verdictSeq); err != nil || got != "" {
+					t.Errorf("retry without a seed or readable walk rows = %q, %v, want empty head and nil error", got, err)
+				}
+			}
+		})
 	}
 }

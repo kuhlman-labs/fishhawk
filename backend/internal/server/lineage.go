@@ -799,15 +799,12 @@ func (s *Server) emitForeignCommitInvariant(ctx context.Context, runID uuid.UUID
 // pull_request_opened, each by highest audit sequence), the same ordering
 // auditcheckpublisher.findHeadSHA targets. Its remaining callers are the
 // pull-request reopen and in-flight upkeep paths. Acceptance's verdict binding
-// and Option C's retry no longer read it: since #4874 they read
-// acceptanceHeadAsOf, which walks clean recorded base merges, so after a clean
-// rebase the publisher can target the pre-rebase ledger head while acceptance
-// names the merge commit.
+// uses acceptanceHeadAsOf and Option C uses acceptanceRetryHead. Both walk
+// clean recorded base merges, so after a clean rebase the publisher can target
+// the pre-rebase ledger head while acceptance names the merge commit.
 //
 // Returns ("", false, nil) when the run has recorded no head yet. A read error
-// on any head-report category is returned so the caller can fail closed (the
-// retry admit path treats an unresolvable head as "keep the 422", never as a
-// spurious admit).
+// on any head-report category is returned so callers can fail closed.
 func (s *Server) latestRunHeadSHA(ctx context.Context, runID uuid.UUID) (string, bool, error) {
 	if s.cfg.AuditRepo == nil {
 		return "", false, nil
