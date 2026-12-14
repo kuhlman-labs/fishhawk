@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -381,26 +382,14 @@ func childrenOf(t *testing.T, ctx context.Context, runRepo runmodel.Repository, 
 	return out
 }
 
-// TestResumeRun_DecomposedParentRefusal_EndToEnd is the cross-boundary test:
-// MCP tool -> real HTTP client -> real route + auth (requireWriteScope,
-// requireRunAccount) -> handleRecoverRun -> plan resolution over the real
-// artifact store -> run persistence in real Postgres. The decomposed parent's
-// call is refused with resume_unsupported_decomposed and NO child run with
-// ParentRunID = that parent exists afterwards; the flat control parent's call
-// through the IDENTICAL wiring SUCCEEDS and mints a child, so the decomposed
-// arm's refusal cannot be a 401/403/404 masking it.
-func TestResumeRun_DecomposedParentRefusal_EndToEnd(t *testing.T) {
-	ctx := context.Background()
+func newRecoverE2EServer(t *testing.T) (*runResolver, runmodel.Repository, artifact.Repository) {
+	t.Helper()
 	pool := pgtest.NewPool(t)
 	runRepo := runmodel.NewPostgresRepository(pool)
 	artRepo := artifact.NewPostgresRepository(pool)
 	auditRepo := audit.NewPostgresRepository(pool)
 
-	giveUp := failuresig.AnchorSliceIntegrationGiveUp + " 5 attempts: seeded"
-	decomposed := seedRecoverE2EParent(t, ctx, runRepo, artRepo, 2, giveUp)
-	control := seedRecoverE2EParent(t, ctx, runRepo, artRepo, 0, "undeclared created file")
-
-	const bearer = "fhk_resume_decomposed_e2e"
+	const bearer = "fhk_resume_e2e"
 	tokRepo := &stubMCPAPITokens{tok: &apitoken.Token{
 		ID: uuid.New(), Subject: "github:op", Scopes: []string{"read:runs", "read:audit", "write:runs"}, PlainText: bearer,
 	}}
@@ -411,6 +400,91 @@ func TestResumeRun_DecomposedParentRefusal_EndToEnd(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	r := &runResolver{api: newAPIClient(config{backendURL: ts.URL, apiToken: bearer}), getenv: envFuncFromMap(nil)}
+	return r, runRepo, artRepo
+}
+
+func TestResumeRun_IdempotencyKeyConflict_EndToEnd(t *testing.T) {
+	ctx := t.Context()
+	r, runRepo, artRepo := newRecoverE2EServer(t)
+	a := seedRecoverE2EParent(t, ctx, runRepo, artRepo, 0, "undeclared created file")
+	b := seedRecoverE2EParent(t, ctx, runRepo, artRepo, 0, "undeclared created file")
+
+	start := func(key string) (StartRunOutput, error) {
+		_, out, err := r.startRun(ctx, nil, StartRunInput{
+			Repo: "x/y", WorkflowID: "feature_change", WorkflowSHA: "abc",
+			WorkflowSpec: recoverE2ESpecYAML, IdempotencyKey: key,
+		})
+		return out, err
+	}
+	resume := func(key string, parent uuid.UUID) (ResumeRunOutput, error) {
+		_, out, err := r.resumeRun(ctx, nil, ResumeRunInput{ParentRunID: parent.String(), IdempotencyKey: key})
+		return out, err
+	}
+	conflict := func(id string, replay bool, err error) {
+		t.Helper()
+		var ae *apiError
+		if !errors.As(err, &ae) || ae.StatusCode != http.StatusConflict || ae.Code != "idempotency_key_conflict" || id != "" || replay {
+			t.Fatalf("got run=%q replay=%t err=%v, want typed 409 idempotency_key_conflict without a run", id, replay, err)
+		}
+	}
+	binding := func(key, id string, parent *uuid.UUID) {
+		t.Helper()
+		row, err := runRepo.GetRunByIdempotencyKey(ctx, "x/y", key)
+		if err != nil || row.ID.String() != id || !reflect.DeepEqual(row.ParentRunID, parent) {
+			t.Fatalf("wrong persisted binding for %q: %+v, %v", key, row, err)
+		}
+	}
+
+	const startKey = "start-first"
+	first, err := start(startKey)
+	if err != nil || first.Idempotent || first.Run.ID == "" {
+		t.Fatalf("initial start: %+v, %v", first, err)
+	}
+	rejected, err := resume(startKey, a)
+	conflict(rejected.Run.ID, rejected.Idempotent, err)
+	again, err := start(startKey)
+	if err != nil || !again.Idempotent || again.Run.ID != first.Run.ID {
+		t.Fatalf("start retry: %+v, %v", again, err)
+	}
+	binding(startKey, first.Run.ID, nil)
+
+	for _, key := range []string{"recover-first", "other-parent"} {
+		child, err := resume(key, a)
+		if err != nil || child.Idempotent || child.Run.ID == "" {
+			t.Fatalf("initial recovery: %+v, %v", child, err)
+		}
+		if key == "recover-first" {
+			out, err := start(key)
+			conflict(out.Run.ID, out.Idempotent, err)
+		} else {
+			out, err := resume(key, b)
+			conflict(out.Run.ID, out.Idempotent, err)
+		}
+		retry, err := resume(key, a)
+		if err != nil || !retry.Idempotent || retry.Run.ID != child.Run.ID {
+			t.Fatalf("recovery retry: %+v, %v", retry, err)
+		}
+		binding(key, child.Run.ID, &a)
+	}
+	if nA, nB := len(childrenOf(t, ctx, runRepo, a)), len(childrenOf(t, ctx, runRepo, b)); nA != 2 || nB != 0 {
+		t.Fatalf("child counts A=%d B=%d, want 2 independent recoveries of A and none of B", nA, nB)
+	}
+}
+
+// TestResumeRun_DecomposedParentRefusal_EndToEnd is the cross-boundary test:
+// MCP tool -> real HTTP client -> real route + auth (requireWriteScope,
+// requireRunAccount) -> handleRecoverRun -> plan resolution over the real
+// artifact store -> run persistence in real Postgres. The decomposed parent's
+// call is refused with resume_unsupported_decomposed and NO child run with
+// ParentRunID = that parent exists afterwards; the flat control parent's call
+// through the IDENTICAL wiring SUCCEEDS and mints a child, so the decomposed
+// arm's refusal cannot be a 401/403/404 masking it.
+func TestResumeRun_DecomposedParentRefusal_EndToEnd(t *testing.T) {
+	ctx := context.Background()
+	r, runRepo, artRepo := newRecoverE2EServer(t)
+	giveUp := failuresig.AnchorSliceIntegrationGiveUp + " 5 attempts: seeded"
+	decomposed := seedRecoverE2EParent(t, ctx, runRepo, artRepo, 2, giveUp)
+	control := seedRecoverE2EParent(t, ctx, runRepo, artRepo, 0, "undeclared created file")
 
 	// Decomposed parent: refused, nothing minted.
 	// Errorf, not Fatal: on a regression the no-child assertion below (C4)

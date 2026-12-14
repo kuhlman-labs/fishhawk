@@ -379,44 +379,25 @@ func ReviewPresent(in ReviewPresenceInputs) (present, backstopElapsed bool) {
 // Compute outright (GitHub flap shouldn't break the audit signal).
 type PRHeadFetcher func(ctx context.Context, scope forge.CredentialScope, repo forge.RepoRef, prNumber int) (headSHA string, err error)
 
-// HeadReportCategoriesByPrecedence lists a run's own-chain head-reporting
-// audit categories in DESCENDING precedence (#1682): the acceptance runner's
-// acceptance_scenarios_pushed head (E72.4 / #3328 — the post-verdict
-// scenario-corpus commit, always the newest run-authored commit when present)
-// wins over the newest fixup_pushed head, which wins over a child_pushed
-// head, which wins over the pull_request_opened (PR-open) head. Within a
-// category the winner is the highest-sequence entry.
+// HeadReportCategoriesByPrecedence is the ordinary publisher, server and
+// webhook allowlist and read order (#1682, #5160). Sequence decides the
+// target. This order only breaks synthetic ties across categories.
 //
-// This ordering is shared by the server-side resolver server.latestRunHeadSHA
-// (its remaining pull-request reopen and in-flight upkeep callers) and the
-// audit-check publisher (auditcheckpublisher's findHeadSHA — the
-// fishhawk_audit_complete Check Run target). Acceptance head binding and Option
-// C's head-aware retry no longer read it: since #4874 they read the server's
-// acceptanceHeadAsOf, which seeds by chain sequence and walks clean recorded
-// base merges, so after a clean rebase this ordering can name the pre-rebase
-// head while acceptance names the merge commit.
-//
-// conflict_resolution_pushed is deliberately NOT a member (#3673), even though
-// its entries carry a head_sha the two ledger readers now honor. This slice is a
-// static PRECEDENCE ordering, and no fixed position in it is correct for that
-// category: succeedConflictResolutionPushStage re-parks the review gate to
-// awaiting_approval, so the operator can route an ordinary fix-up AFTER a
-// successful pass. A position above fixup_pushed would shadow that newer fix-up
-// head; a position below it would shadow the merge commit whenever no fix-up
-// followed. Widening a MEMBERSHIP ledger (which commits are run-authored) does
-// not require widening a PRECEDENCE ordering (which single commit is "the"
-// head), so the category is admitted to the two membership readers only —
-// see CategoryConflictResolutionPushed.
+// Sequence could order conflict pushes too, but conflict and fan-in merges
+// have a separate verification lifecycle (ADR-090 D2). Including them here
+// would retarget ordinary writes and cancellations before the admitted
+// at-head publish, add fallible reads and still miss other advances (#5087).
+// Rule 5 reads conflict heads separately once per run (#3673). Acceptance
+// uses the wider ledger, an integration seed and its own walk (#4874).
 var HeadReportCategoriesByPrecedence = []string{"acceptance_scenarios_pushed", "fixup_pushed", "child_pushed", "pull_request_opened"}
 
 // ReportedHeadLedgerCategories is the run's own-chain reported-head ledger
 // MEMBERSHIP list (#4874): the five categories whose head_sha names a
 // run-authored commit. It is the source of server.lineageLedgerCategories
 // (an alias, membership and order unchanged) and of the MCP acceptance
-// preview mirror, so the two cannot drift. It is a membership list, not a
-// precedence ordering: see HeadReportCategoriesByPrecedence for that, and
-// CategoryConflictResolutionPushed for why that category is a member here
-// and absent there.
+// preview mirror, so the two cannot drift. Acceptance also uses these
+// rows as seeds. HeadReportCategoriesByPrecedence documents why the ordinary
+// publish target uses a narrower set.
 var ReportedHeadLedgerCategories = []string{"pull_request_opened", "child_pushed", "fixup_pushed", "acceptance_scenarios_pushed",
 	CategoryConflictResolutionPushed}
 
@@ -425,8 +406,7 @@ var ReportedHeadLedgerCategories = []string{"pull_request_opened", "child_pushed
 // the write→read seam for the merge commit it pushed (#3673). The WRITER is
 // server.succeedConflictResolutionPushStage (backend/internal/server/pullrequest.go),
 // which appends the entry with the merge commit in a head_sha payload field.
-// It has TWO READERS, both of which treat it as a LEDGER-ONLY membership
-// category: the ADR-035 branch-lineage ledger (server/lineage.go
+// Its two membership readers are the ADR-035 branch-lineage ledger (server/lineage.go
 // buildReportedHeadLedger, via lineageLedgerCategories /
 // lineageChildLedgerCategories) and rule 5's known set here
 // (gatherForeignCommitInputs, via addConflictResolutionHeads).
@@ -497,16 +477,10 @@ const (
 	IntegrationMergeSHAField          = "merge_sha"
 )
 
-// LatestReportedHeadSHA applies HeadReportCategoriesByPrecedence to a run's
-// chained audit entries: for the highest-precedence category that carries at
-// least one entry with a non-empty head_sha payload field, it returns the
-// head_sha of that category's highest-sequence entry. Returns ("", false) when
-// no entry carries a head_sha.
-//
-// Pure over the passed entries — the caller fetches them (the entry set may
-// mix categories; only the head-report categories are considered). Sequence is
-// the monotonic per-table INSERT position, so "highest sequence" is
-// unambiguously "most recently recorded".
+// LatestReportedHeadSHA returns the non-empty head_sha with the greatest
+// audit sequence across eligible reports, or ("", false) on a clean miss.
+// Sequence orders recording, irrespective of timestamp or forge confirmation.
+// At equal sequence keep the first usable row per category, then read order.
 func LatestReportedHeadSHA(entries []*audit.Entry) (string, bool) {
 	type winner struct {
 		seq int64
@@ -529,12 +503,14 @@ func LatestReportedHeadSHA(entries []*audit.Entry) (string, bool) {
 			byCategory[e.Category] = winner{seq: e.Sequence, sha: p.HeadSHA, set: true}
 		}
 	}
+	var best winner
 	for _, cat := range HeadReportCategoriesByPrecedence {
-		if w, ok := byCategory[cat]; ok && w.set {
-			return w.sha, true
+		w := byCategory[cat]
+		if w.set && (!best.set || w.seq > best.seq) {
+			best = w
 		}
 	}
-	return "", false
+	return best.sha, best.set
 }
 
 // Compute returns the audit-completeness state for the run plus a
@@ -1358,11 +1334,10 @@ func gatherForeignCommitInputs(ctx context.Context, deps Deps, runID uuid.UUID) 
 
 		// #1682: a fix-up push places a NEW head on the PR branch that
 		// the stale PR-open artifact does not record. Union in this run's
-		// own head-report audit entries (fixup_pushed / child_pushed /
-		// pull_request_opened head_shas) so a post-fixup live HEAD is
-		// recognized as Fishhawk-authored rather than flagged
-		// foreign_commit by rule 5. Additive to the artifact-derived set;
-		// a read failure is transient I/O (matching the artifact-read
+		// own reports across all four categories. Rule 5 needs every known
+		// commit because the live HEAD can differ from the newest report.
+		// This is additive to the artifact-derived set.
+		// A read failure is transient I/O (matching the artifact-read
 		// posture above), so it aborts the gather rather than silently
 		// under-populating known and false-flagging a legitimate head.
 		for _, cat := range HeadReportCategoriesByPrecedence {

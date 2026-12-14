@@ -243,8 +243,8 @@ new preview head (`runner/internal/scenario`). The backend half is four seams:
   stage only; ONE audit entry idempotent on `stage_id`+`head_sha`; status
   comment; NO transition, NO acceptance reopen — the verdict stays bound to
   the dispatch-anchored pre-scenario head while the commit attributes as run
-  lineage via `auditcomplete.HeadReportCategoriesByPrecedence` (first) and
-  `lineageLedgerCategories`) and `acceptance_scenario_retirement_dropped`
+  lineage via `lineageLedgerCategories` and participates in ordinary Check
+  Run targeting by audit sequence) and `acceptance_scenario_retirement_dropped`
   (audit entry idempotent per `stage_id`+`reason`, enforced under the run-row
   lock via `appendRetirementDropOnce` — see below — + a status comment refresh
   that renders the drop as a LIVE anchor/status-comment surface —
@@ -381,11 +381,11 @@ new preview head (`runner/internal/scenario`). The backend half is four seams:
   capability so the race test cannot silently run the fallback), alongside
   `audit.TestPostgres_AppendChainedDeduped_*` on the primitive.
 
-Residual, stated: an operator-invoked `fishhawk_retry_stage` on the settled
-acceptance stage AFTER a scenario push sees recorded-head ≠ current-head
-(`retry.go` Option C) and is admitted as a stale-head reopen — deliberate
-operator action, not an automatic reopen ([#5161](https://github.com/kuhlman-labs/fishhawk/issues/5161)). Terminal-FAILED runs are
-deliberately NOT hooked by the cancel writer: `failed` is not absorbing
+A scenario push alone no longer admits an operator retry for the stage whose
+verdict preceded the report. See the corpus-commit contract below.
+[#5161](https://github.com/kuhlman-labs/fishhawk/issues/5161).
+
+Terminal-FAILED runs are deliberately NOT hooked by the cancel writer: `failed` is not absorbing
 (`runRetryTransitions` failed→running via revive/redrive), so a drop row at
 failure would be a false report once the run is revived and its acceptance
 stage persists the retirement; `cancelled` has no retry edge out of it, and
@@ -398,23 +398,43 @@ a retirement, and its audit store is the thing that just failed.
 
 ## Verdict head binding (#1682, #4874, #4673)
 
-The resolver properties (one `acceptanceHeadAsOf` for the served head, the
-verdict-bound head and Option C's current head; chain-sequence seed; dispatch
-anchor bound) and the #5082 / #5083 / #5087 residual list are in
+`acceptanceHeadAsOf` resolves the unbounded head served in the prompt and the
+head bound to the verdict at the dispatch sequence. Option C shares the
+chain-sequence seed selectors and recorded advance walker to resolve a
+comparison head across successive seeds. See the resolver properties and
+#5082 / #5083 / #5087 residuals in
 [review.md § "Head binding"](review.md#head-binding-the-consolidated-fan-in-fallback-and-the-unbound-head-clamp-3091).
-This section carries only what #4673 added.
 
-**Corpus-commit contract.** A verdict binds to the PRE-corpus head it validated.
-The stage's own `acceptance_scenarios_pushed` commit lands after the verdict, so
-it is a post-verdict descendant: `recordAcceptanceScenariosPushed` writes a
-reported-head ledger row (lineage) and makes no stage transition. It triggers no
-AUTOMATIC re-open. An operator-invoked retry still can re-open it (Option C,
-`retryAcceptanceOutcomeUnknown`, reads the corpus commit as a stale head; see
-Known residuals). After a fix-up the bound head is the fix-up head, never the
-prior episode's corpus commit. Pinned by
+**Recorded target after a fix-up (#5160).** After a verdict at H, a scenario
+push S1 and a later fix-up F, the next dispatch and verdict bind F. An unchanged
+corpus yields `acceptance_scenarios_not_pushed` with no head. The ordinary
+publisher, PR reopen, in-flight upkeep and both cancellation readers still use F.
+A later scenario push S2 moves the recorded target to S2. The verdict and
+operator retry comparison stay at F (#5161, resolved in #6379). A corpus-only
+retry returns 422 `retry_not_applicable` and leaves the succeeded stage and
+its history intact. The verdict hook can already have force-published at F
+(#5217), so an identical ordinary publish can be a cache hit.
+`TestListStageChecks_UnchangedCorpusTargetsFixupHead` checks both a warm hit
+and a fresh publisher's first post.
+
+**Corpus-commit contract.** A verdict binds to the pre-corpus head it validated.
+The runner normally ships the verdict before reporting its corpus commit.
+`recordAcceptanceScenariosPushed` writes a reported-head ledger row and makes
+no stage transition. An operator retry
+keeps the verdict at F current when the only subsequent evidence is the
+stage's own scenario reports S2 and S3. A report is attributed to that stage
+when the audit category is `acceptance_scenarios_pushed`, the audit StageID
+matches, and the sequence is above the stage's latest outcome. Each report
+still supplies the physical starting head for subsequent recorded advances.
+The comparison carries a verified S2 → G advance through S3. A reset from
+G to S2 before S3 leaves F effective. A later S3 → H advance replaces the
+comparison and a reset to S3 restores the comparison inherited at S3.
+After redispatch above a fix-up, the new verdict binds the fix-up head.
+Pinned by `TestAcceptanceRetryHead_CorpusBoundary`,
+`TestAcceptanceE2E_CorpusReportsAroundHeadAdvance`,
 `TestAcceptanceE2E_ScenarioCommitThenFixup_SecondVerdictBindsFixupHead` (served
 head, second verdict head, `acceptance_stale` between the fix-up and the re-run,
-admission after the verdict and its own corpus commit),
+merge readiness and retry refusal after the verdict and its own corpus commit),
 `TestShipAcceptance_HeadSHA_FixupAfterScenarioCommit`,
 `TestAcceptanceValidatedHead_FixupAfterScenarioCommit` and the `(m)` rows of
 `TestAcceptanceHeadAsOf_SeedOrderedByChainSequence`.
@@ -425,14 +445,16 @@ admission after the verdict and its own corpus commit),
 acceptance seed advances through #4856's walk arm: a vouch row the handler
 stamped `head_advance_verified` (live PR head, fast-forward of the recorded head,
 every commit between them already run lineage) whose `prior_head_sha` is the
-walked head moves the served head, the dispatch-bounded verdict head and Option
-C's current head to the vouched commit together. Every other vouch row (legacy,
-unverified, the rebase verb's attribution row, a stale prior) is inert, and
-acceptance stays on the recorded head. A vouch-row read error fails closed like
-a rebase-row one. Option C therefore admits an operator retry after a verified
-vouch that follows a verdict (the verdict reads stale) and keeps its 422 after a
-legacy or unverified vouch. A vouch never re-opens a settled acceptance by
-itself, and a vouch after the dispatch anchor never re-binds that dispatch's
+walked head advances that interval to the vouched commit. A vouch can advance
+the served head, the verdict head when within its dispatch bound, and Option C's
+comparison head. Legacy vouches, unverified vouches, attribution rows from the
+rebase verb, and stale priors leave the walked head where it was. A vouch-row
+read error fails closed like a rebase-row one. Option C admits a retry when the
+resulting comparison head proves a mismatch with the verdict. A verified
+advance from an earlier scenario report can prove that mismatch even after
+a later own report, provided the advance survives any recorded resets. A vouch
+never re-opens a settled acceptance by itself, and a vouch after the dispatch
+anchor never re-binds that dispatch's
 verdict (the unbounded prompt can name the vouched head while the verdict binds
 the pre-vouch head, the same as a rebase after dispatch). The vouched code stays
 covered by the ADR-090 / ADR-142 exact-head merge-candidate verification.
@@ -451,7 +473,7 @@ fact).** Before #5155 two resolvers answered one question. The SERVED head,
 `newestReportedHead`), picked the newest row by TIMESTAMP across
 `lineageLedgerCategories`. The BOUND head (`acceptance.go`
 `acceptanceValidatedHeadSHA`) was `auditcomplete.LatestReportedHeadSHA` over
-`HeadReportCategoriesByPrecedence`, where `acceptance_scenarios_pushed` outranks
+`HeadReportCategoriesByPrecedence`, where `acceptance_scenarios_pushed` then outranked
 `fixup_pushed` (read both with `git show 5455579c^:backend/internal/server/prompt.go`
 and `...acceptance.go`). The inference assumes that, in runs 50d3144b and
 3f940bf0, the `fixup_pushed` row carried a later timestamp than the first
@@ -622,17 +644,18 @@ below.
   #4804 advance dedups on (head, state), so the title can name `pending` while
   the stage is `awaiting_host_dispatch`. Both states are dispatchable, so the
   "re-opened by a fix-up push, not re-dispatched" clause is still accurate.
-- Option C (`retry.go` `retryAcceptanceOutcomeUnknown`) compares the recorded
-  head with the unbounded current head, so the stage's own post-verdict corpus
-  commit reads as stale and an operator retry is admitted. Predates #5155;
-  [#5161](https://github.com/kuhlman-labs/fishhawk/issues/5161).
-- `auditcheckpublisher.findHeadSHA` and `server.latestRunHeadSHA` still rank by
-  `HeadReportCategoriesByPrecedence`, so a stale `acceptance_scenarios_pushed`
-  head outranks a newer `fixup_pushed` head. The runner skips the corpus commit
-  when the corpus is unchanged, so after acceptance, scenario, fix-up and a
-  re-run with no new scenarios the `fishhawk_audit_complete` Check Run can stay
-  on S1 while the PR head is F. The failure direction is a merge wedge, not a
-  false admit; [#5160](https://github.com/kuhlman-labs/fishhawk/issues/5160).
+- Option C uses recorded evidence for operator revalidation. An admitted
+  scenario report carries attribution through the audit category, stage ID
+  and sequence. The handler accepts a runner signature or an authorized
+  `write:runs` bearer. On wired installation-bearing runs the handler checks
+  that the reported head is the forge tip and the supplied base is its first
+  parent. Unwired runs and runs without an installation retain the existing
+  exceptions. The checks establish commit relationships. A report can still
+  misattribute an unrecorded change to the stage's own scenario push, obscuring
+  that change and preventing operator revalidation through retry even when
+  first-parent validation confirms the supplied base. With no earlier
+  comparison head, an own report alone supplies no evidence of a mismatch.
+  [ADR-141](../../../../docs/adr/141-forge-confirmed-push-reports.md).
 - The #5082, #5083 and #5087 residuals are unchanged (see review.md above).
 
 ## Spec-declared acceptance provisioner serving (ADR-160 D3 / D7, #5989)
@@ -901,7 +924,7 @@ unnecessary.
 - **Idempotency is anchored on the MARKER, never on the stage's absence:** the marker set is read once per call (`ListForRunByCategory(run, acceptance_stage_omitted)`, decoded on `omitted_stage_id`; an undecodable payload names no stage and is skipped) and matched per pending stage. A re-approval after a fully successful pass finds no pending acceptance stage and writes nothing; a re-approval in state (ii) completes the delete with no second append (`_DeleteFails_MarkerPresent_ReapprovalCompletesWithoutDoubleAppend`, `_Idempotent`). **No lock wraps the list-then-append** — the caller runs behind the approve-advance CAS, which admits exactly one approval into `finishApprovalAdvance` per gate (the loser is refused at `gateActionAdvance` with `run.StageStateChangedError`; `TestApproveAdvanceCAS_ConcurrentApprovals_HooksRunExactlyOncePerFilingPath`), so the append inherits that exclusion. Do not add a second lock here: a redundant lock over a CAS-protected section is how the next reader concludes the CAS is insufficient.
 - **Every fail-open branch, each with its own test:** missing capability (`_RepoWithoutOmitter_FailsOpen`), marker-read error → nothing written, stage retained (`_MarkerReadError_FailsOpen`), append error → state (i) (`_AppendFails_StageRetainedNoMarker`), delete error → state (ii) (`_DeleteFails_…`), non-pending acceptance stage untouched (`_NonPendingAcceptance_Untouched`), reject decision never reaches the hook (`TestApprovePlan_Reject_DoesNotOmit`). Best-effort like the sibling approval hooks: the hook never unwinds the approval; every failure WARN-logs under the `acceptance omission:` prefix.
 - **Persistence:** `DeletePendingAcceptanceStage` (`run/queries.sql`, `:execrows`, `WHERE id = $1 AND state = 'pending' AND stage_type = 'acceptance'`) — the predicates ARE the refusal (a non-pending or non-acceptance row matches zero rows; `false`, no error), and a RESTRICT-referencing `audit_entries` / `approvals` row makes the DELETE error, returned wrapped. The `db/queries.sql.go` block is HAND-MIRRORED (local `sqlc generate` aborts and regenerates every package; see the preserve-on-regeneration note there) and pinned behaviourally by `TestPostgres_DeletePendingAcceptanceStage_{DeletesPending,RefusesNonPending,RefusesNonAcceptance,RefusedByReferencingAuditRow}` (pgtest).
-- **Unshipped acceptance verdict — the reap-failure marker and the NON-merge-admitting `acceptance_verdict_unshipped` gate state (E72.11 / #3447).** Run 8b911565's shape: the runner's trace upload settled the acceptance stage `succeeded`, then the verdict ship 413'd, the runner exited non-zero, and the detached reaper's `POST …/reap-failure` hit the handler's already-terminal no-op — a PASSED verdict silently stranded as settled-outcome-unknown. `reap_failure.go::recordAcceptanceVerdictUnshipped` converts that into a NAMED failure on the UNCONDITIONAL already-terminal path only (the conditional 409 and the mid-flight race branches are untouched): when `stage.Type == acceptance && State == succeeded`, no stage-scoped `acceptance_outcome_recorded` entry is newer than the stage's latest anchor (`max(acceptance_dispatched, acceptance_reopened)` seq), and no LIVE marker exists, it `AppendChained`s ONE stage-scoped `acceptance_verdict_unshipped` entry (payload = the `dispatch_reaper_failed` key set), `notifyStatusUpdate`s, and answers `200 {transitioned:false, acceptance_verdict_unshipped_recorded:true}` (`omitempty`, so every other body is byte-identical). No transition, no Advance, no `dispatch_reaper_failed` row. Every audit read on the path is FAIL-CLOSED: a read error is `500 acceptance_verdict_unshipped_record_failed` so the reaper's bounded retry re-attempts, never the pre-#3447 silent no-op. **Marker liveness is decided by SEQUENCE** (`acceptance.go::acceptanceVerdictUnshippedLive`): with M the newest stage-scoped marker, A the anchor and O the newest stage-scoped outcome, live iff `M > A && M > O` — so a retry re-open (`acceptance_reopened`) + re-dispatch (`acceptance_dispatched`) retires it by construction, as does a verdict that ships after it. `acceptanceGateState` consults it on a TERMINAL acceptance stage BEFORE the verdict switch and returns `acceptanceGateVerdictUnshipped` (= `string(drive.RuleAcceptanceVerdictUnshipped)` = the audit category) when the marker is live AND (no outcome is recorded OR the newest recorded outcome is OLDER than the marker) — so a stale first-attempt `passed` outcome cannot admit a merge over an unshipped re-run. `acceptanceGateAdmitsMerge` is NOT widened (merge_run / delegated merge refuse `409 acceptance_gate_not_passed` with `acceptance_gate_state: acceptance_verdict_unshipped`); `retryAcceptanceOutcomeUnknown` is untouched (the marker never blocks the re-open — that IS the recovery). Drive: `ObserveParkedReviewForDrive` stamps `drive.RuleAcceptanceVerdictUnshipped` / `read_acceptance_audit` idempotently on `LatestRuleIs` and RETURNS (the default arm would stamp `checks_green_awaiting_merge`); `runs.go` surfaces it as `derived_status`. Tests, each with its named deletion counterfactual: `TestReapStageFailure_AcceptanceSucceededNoOutcome_RecordsUnshipped` (delete the branch call → RED), `_AcceptanceSucceededWithOutcomeAfterAnchor_NoMarker` (delete the `outcomeSeq > anchor` predicate → RED), `_AcceptanceUnshipped_DoubleReport_OneMarker` (delete the live-marker idempotence check → RED), `_AcceptanceFailed_NoMarker` + the plan-typed `_AlreadyTerminalNoOp` (delete the type/state gate → RED), `_AcceptanceUnshipped_ReadError_500`; `TestAcceptanceGateState_VerdictUnshipped` table (delete the `markerSeq <= anchor` anchor comparison → the "marker older than a later dispatch anchor" row goes RED), `_VerdictUnshipped_NotMergeAdmitting`, `_VerdictUnshippedMarkerReadError_FailsClosed`; `TestMergeRun_AcceptanceVerdictUnshipped_409`; `TestObserveParkedReview_AcceptanceVerdictUnshipped_ParksNoMerge` (delete the `server.go` case → RED); and the cross-boundary `TestAcceptanceVerdictUnshipped_EndToEnd` (reap → marker → merge 409 → retry re-open → fresh anchor → gate pending → re-run settles with the marker RETIRED → shipped verdict → merge proceeds, through the real handlers on a sequence-stamping audit repo). **Serialization (E72.12 / #3458).** `recordAcceptanceVerdictUnshipped`'s check-then-append (anchor / outcome / live-marker reads + the `AppendChained`) runs under the per-stage `orchestrator.LockStageAdmission(stage.ID)` fence — the SAME single-process mutex `host_dispatch.go` and `TryShortCircuitAcceptance` take (#1936); no lock when `Orchestrator` is nil, as in host_dispatch — and the ship handler's BOTH `acceptance_outcome_recorded` appends (the fresh-create path and the #1396 heal closure) go through `acceptance.go::appendAcceptanceOutcomeSerialized`, which takes the same lock ONLY around the `AppendChained` (a NARROW hold, never across triage / fixup dispatch / `Advance`, which can re-enter the admission walk for the same stage and would deadlock on the non-reentrant mutex). So a concurrent second reap report sees the live marker and appends nothing, and an outcome cannot land between the marker path's read and its append — the interleaving that would leave a LIVE marker over a shipped verdict. Residual: the fence is process-local, so the multi-replica hazard is the one `orchestrator.go` already states. The marker payload is built by the SAME `reapFailureAuditPayload` builder as the `dispatch_reaper_failed` row (`auth_method` from the single `reapFailureAuthMethod` const), so the two key sets cannot drift. Tests: `TestReapStageFailure_AcceptanceUnshipped_ConcurrentReports_OneMarker` (two concurrent reports through a two-party barrier fired AFTER each report's live-marker read on a `hookAuditRepo` over `seqAuditRepo`; delete the reap-path lock → TWO markers, observed `entries = 2, want 1`), `_AcceptanceUnshipped_OutcomeLandingMidWalk_NeverLiveOverShippedVerdict` (a verdict ships through the real `appendAcceptanceOutcomeSerialized` inside the read→append window; delete EITHER lock → `acceptanceVerdictUnshippedLive` reports a live marker over the shipped verdict → RED; each race counterfactual re-run without `-race` per #2586), and `_UnshippedMarkerPayload_SharedWithReaperFailed` (marker key set == the pinned unconditional `dispatch_reaper_failed` key set and `auth_method == reapFailureAuthMethod`; re-inline a divergent map → RED).
+- **Unshipped acceptance verdict — the reap-failure marker and the NON-merge-admitting `acceptance_verdict_unshipped` gate state (E72.11 / #3447).** Run 8b911565's shape: the runner's trace upload settled the acceptance stage `succeeded`, then the verdict ship 413'd, the runner exited non-zero, and the detached reaper's `POST …/reap-failure` hit the handler's already-terminal no-op — a PASSED verdict silently stranded as settled-outcome-unknown. `reap_failure.go::recordAcceptanceVerdictUnshipped` converts that into a NAMED failure on the UNCONDITIONAL already-terminal path only (the conditional 409 and the mid-flight race branches are untouched): when `stage.Type == acceptance && State == succeeded`, no stage-scoped `acceptance_outcome_recorded` entry is newer than the stage's latest anchor (`max(acceptance_dispatched, acceptance_reopened)` seq), and no LIVE marker exists, it `AppendChained`s ONE stage-scoped `acceptance_verdict_unshipped` entry (payload = the `dispatch_reaper_failed` key set), `notifyStatusUpdate`s, and answers `200 {transitioned:false, acceptance_verdict_unshipped_recorded:true}` (`omitempty`, so every other body is byte-identical). No transition, no Advance, no `dispatch_reaper_failed` row. Every audit read on the path is FAIL-CLOSED: a read error is `500 acceptance_verdict_unshipped_record_failed` so the reaper's bounded retry re-attempts, never the pre-#3447 silent no-op. **Marker liveness is decided by SEQUENCE** (`acceptance.go::acceptanceVerdictUnshippedLive`): with M the newest stage-scoped marker, A the maximum of the latest stage-scoped dispatch and reopen sequences, and O the newest stage-scoped outcome, live iff `M > A && M > O` — so a retry re-open (`acceptance_reopened`) + re-dispatch (`acceptance_dispatched`) retires it by construction, as does a verdict that ships after it. `acceptanceGateState` consults it on a TERMINAL acceptance stage BEFORE the verdict switch and returns `acceptanceGateVerdictUnshipped` (= `string(drive.RuleAcceptanceVerdictUnshipped)` = the audit category) when the marker is live AND (no outcome is recorded OR the newest recorded outcome is OLDER than the marker) — so a stale first-attempt `passed` outcome cannot admit a merge over an unshipped re-run. `acceptanceGateAdmitsMerge` is NOT widened (merge_run / delegated merge refuse `409 acceptance_gate_not_passed` with `acceptance_gate_state: acceptance_verdict_unshipped`); `retryAcceptanceOutcomeUnknown` uses the same liveness check. A live marker admits recovery even if an older verdict survives, subject to the missing-outcome path's skip-marker guard and the ordinary operator and stage eligibility checks. A bare redispatch, a marker for another stage, or a retired marker cannot displace a recorded verdict. On admission the `acceptance_reopened` audit reason identifies whether the basis was a missing outcome, an unshipped verdict, or a proven head mismatch. Drive: `ObserveParkedReviewForDrive` stamps `drive.RuleAcceptanceVerdictUnshipped` / `read_acceptance_audit` idempotently on `LatestRuleIs` and RETURNS (the default arm would stamp `checks_green_awaiting_merge`); `runs.go` surfaces it as `derived_status`. Tests, each with its named deletion counterfactual: `TestReapStageFailure_AcceptanceSucceededNoOutcome_RecordsUnshipped` (delete the branch call → RED), `_AcceptanceSucceededWithOutcomeAfterAnchor_NoMarker` (delete the `outcomeSeq > anchor` predicate → RED), `_AcceptanceUnshipped_DoubleReport_OneMarker` (delete the live-marker idempotence check → RED), `_AcceptanceFailed_NoMarker` + the plan-typed `_AlreadyTerminalNoOp` (delete the type/state gate → RED), `_AcceptanceUnshipped_ReadError_500`; `TestAcceptanceGateState_VerdictUnshipped` table (delete the `markerSeq <= anchor` anchor comparison → the "marker older than a later dispatch anchor" row goes RED), `_VerdictUnshipped_NotMergeAdmitting`, `_VerdictUnshippedMarkerReadError_FailsClosed`; `TestMergeRun_AcceptanceVerdictUnshipped_409`; `TestObserveParkedReview_AcceptanceVerdictUnshipped_ParksNoMerge` (delete the `server.go` case → RED); and the cross-boundary `TestAcceptanceVerdictUnshipped_EndToEnd` (reap → marker → merge 409 → retry re-open → fresh anchor → gate pending → re-run settles with the marker RETIRED → shipped verdict → merge proceeds, through the real handlers on a sequence-stamping audit repo). **Serialization (E72.12 / #3458).** `recordAcceptanceVerdictUnshipped`'s check-then-append (anchor / outcome / live-marker reads + the `AppendChained`) runs under the per-stage `orchestrator.LockStageAdmission(stage.ID)` fence — the SAME single-process mutex `host_dispatch.go` and `TryShortCircuitAcceptance` take (#1936); no lock when `Orchestrator` is nil, as in host_dispatch — and the ship handler's BOTH `acceptance_outcome_recorded` appends (the fresh-create path and the #1396 heal closure) go through `acceptance.go::appendAcceptanceOutcomeSerialized`, which takes the same lock ONLY around the `AppendChained` (a NARROW hold, never across triage / fixup dispatch / `Advance`, which can re-enter the admission walk for the same stage and would deadlock on the non-reentrant mutex). So a concurrent second reap report sees the live marker and appends nothing, and an outcome cannot land between the marker path's read and its append — the interleaving that would leave a LIVE marker over a shipped verdict. Residual: the fence is process-local, so the multi-replica hazard is the one `orchestrator.go` already states. The marker payload is built by the SAME `reapFailureAuditPayload` builder as the `dispatch_reaper_failed` row (`auth_method` from the single `reapFailureAuthMethod` const), so the two key sets cannot drift. Tests: `TestReapStageFailure_AcceptanceUnshipped_ConcurrentReports_OneMarker` (two concurrent reports through a two-party barrier fired AFTER each report's live-marker read on a `hookAuditRepo` over `seqAuditRepo`; delete the reap-path lock → TWO markers, observed `entries = 2, want 1`), `_AcceptanceUnshipped_OutcomeLandingMidWalk_NeverLiveOverShippedVerdict` (a verdict ships through the real `appendAcceptanceOutcomeSerialized` inside the read→append window; delete EITHER lock → `acceptanceVerdictUnshippedLive` reports a live marker over the shipped verdict → RED; each race counterfactual re-run without `-race` per #2586), and `_UnshippedMarkerPayload_SharedWithReaperFailed` (marker key set == the pinned unconditional `dispatch_reaper_failed` key set and `auth_method == reapFailureAuthMethod`; re-inline a divergent map → RED).
 - **Merge gate — the FIFTH merge-eligible disposition `acceptance_stage_omitted` (`acceptance.go` `acceptanceGateOmitted`, value = the audit category so the two cannot diverge).** `acceptanceGateState` consults the marker **ONLY when no acceptance stage ROW exists** (the spec still declares one, so the off-switch passed; without this arm every `none` run would wedge at `acceptance_pending` — "not yet materialized"): ≥1 marker → `acceptance_stage_omitted`; none → the existing pending fall-through, unchanged for a run whose stage is genuinely not yet materialized; a marker-read error is PROPAGATED (fail-closed, same posture as the verdict and skip-marker reads). A marker beside a LIVE stage row (state ii) takes the ordinary stage path — the gate never admits a merge on the marker alone while a stage row exists. `acceptanceGateAdmitsMerge` admits it; it is deliberately NOT `acceptance_passed` (nothing was verified — the stage never existed) and NOT `acceptance_not_validated` (decided by a stage that DID exist). The drive presentation's default arm in `server.go` (whose membership is defined as "the set `acceptanceGateAdmitsMerge` admits") falls through for it by construction. Tests: `TestAcceptanceGateState_NoStage_{OmittedMarker_MergeEligible,NoMarker_StillPending,OmittedMarkerReadError_FailsClosed}`, `_MarkerWithStagePresent_UsesStagePath`, `TestAcceptanceGateAdmitsMerge_Omitted`, and the cross-boundary `TestAcceptanceSeam_SurfaceNone_OmittedRunClearsMergeGate` (approval handler → marker + deletion → gate read on the same stores).
 - **Residuals, stated:** (a) a decomposition CHILD or recovery child resolves its parent's `none` plan via the parent walk and, carrying no plan stage of its own, never approves — so a child that materializes an acceptance stage keeps it and short-circuits as today; (b) after deletion the review stage keeps its sequence while no acceptance sequence row exists — benign, because orchestrator advancement selects the earliest pending stage and spec resolution is type-ordinal; (c) the MCP `next_actions` classifier reads stage ROWS and reports a stage-less run as not acceptance-gated, so it agrees with the gate without reading the marker; (d) revert `acceptance_omission.go` only after any in-flight `none` run has merged or been cancelled — such a run keeps merging only while the gate arm exists.
 

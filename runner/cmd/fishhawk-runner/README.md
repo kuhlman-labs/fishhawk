@@ -129,7 +129,7 @@ An operator fix-up pass MAY RESUME the implement agent's Claude Code session ins
 
 - No MCP token (`acceptance_no_mcp_token` event — ADR-050 #2).
 - `inv.WorkingDir` → a fresh empty `os.MkdirTemp` dir. This is diff-withholding per ADR-049 #4 plus accidental-write hygiene ONLY, not an authority boundary — the boundary is credential-free env + no AGENT commit/push/PR path (the runner's own post-verdict scenario-corpus commit, E72.4 / #3328, runs after the agent has exited, with host credentials the agent never holds).
-- `egressproxy.Start(BuildAllowlist(...))` — a start error fails category-C BEFORE any agent spawn.
+- `acceptanceDestinations` supplies one list to the proxy and OS sandbox. A proxy start error fails before agent spawn. The [Codex host-login grant](../../internal/egressproxy/README.md#codex-host-login) also requires a sandbox wrapper, including in automatic mode.
 - `acceptenv.Env` → `Invocation.BaseEnv` (the `runner/internal/agent` seam): a non-nil BaseEnv REPLACES the `os.Environ()` seed in both the claudecode and codex adapters, with the API-key + `Env` overlays still applied on top; nil preserves the inherit-parent-env behavior byte-for-byte. Since #2894 the non-acceptance spawn is ALSO given a non-nil BaseEnv (`agentenv.Env`, below), so the nil case is no longer a path the runner takes; this acceptance branch's assignment runs later and overwrites it, leaving the acceptance posture byte-for-byte unchanged. Refused passthroughs → `acceptance_env_refused`.
 - `inv.JSONSchema = acceptanceVerdictJSONSchema` (claudecode structured output; other backends use the file fallback).
 

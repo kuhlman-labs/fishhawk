@@ -509,9 +509,10 @@ Notes:
     timeline:
     `acceptance_scenarios_pushed` `{branch, head_sha, base_sha, scenario_ids,
     scenario_count, retired: [{id, reason, run_id, pr, retired_at}]}` — the
-    run-authored scenario-corpus commit (a reported-head ledger row, first in
-    `auditcomplete.HeadReportCategoriesByPrecedence`; NO stage transition, NO
-    acceptance reopen); and `acceptance_scenario_retirement_dropped`
+    scenario-corpus commit counts as run lineage. It sets the ordinary Check Run
+    target until a later eligible report supersedes it by audit sequence. It
+    neither transitions the stage nor reopens the dispatch-bound verdict.
+    The other report is `acceptance_scenario_retirement_dropped`
     `{retired: [...full entries], scenario_ids, reason}` — an APPROVED
     `retire_scenario` the runner could not persist (it exited after the prompt
     fetch on a path that pushed no ledger commit: `persist_failed`,
@@ -1842,7 +1843,8 @@ Notes:
   It is WRITTEN by TWO sites, both re-opening a settled acceptance stage:
   (1) the retry handler's acceptance-reopen branch
   (`server/retry.go::retryAcceptanceOutcomeUnknown`) when an operator re-opens
-  an acceptance stage that settled `succeeded` with no recorded verdict; and
+  a succeeded acceptance stage because the outcome is missing, a live marker
+  records an unshipped verdict, or audit evidence proves a head mismatch; and
   (2) the fix-up push handler
   (`server/acceptance.go::reopenAcceptanceOnFixupPush`, #1682) when a fix-up
   push lands a NEW head AFTER a verdict-ful acceptance stage settled — the prior

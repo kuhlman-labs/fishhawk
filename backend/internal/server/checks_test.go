@@ -782,3 +782,185 @@ func TestRecomputeAndForcePublishAuditComplete_ComputeError_ReportsNotComputed(t
 		t.Errorf("a failed recompute published %d check runs, want 0", got)
 	}
 }
+
+// All reports through the second verdict represent already admitted rows on
+// the branch in pullRequestArtifactBody. The artifact itself stays at H.
+const (
+	reportH  = "1a00000000000000000000000000000000000001"
+	reportS1 = "5100000000000000000000000000000000000051"
+	reportF  = "f100000000000000000000000000000000000f01"
+	reportS2 = "5200000000000000000000000000000000000052"
+)
+
+func seedReportedFixup(t *testing.T, au *auditCompleteAuditFake, runID, impl, acc uuid.UUID) {
+	t.Helper()
+	add := func(stage *uuid.UUID, category, fields string) {
+		au.appendChained(t, runID, stage, category, json.RawMessage(`{"stage_id":"`+stage.String()+`",`+fields+`}`))
+	}
+	episode := func(head string) {
+		add(&acc, CategoryAcceptanceDispatched, `"head_sha":"`+head+`"`)
+		add(&acc, CategoryAcceptanceOutcomeRecorded, `"verdict":"passed","head_sha":"`+head+`"`)
+	}
+	add(&impl, "pull_request_opened", `"branch":"feat","pr_number":1,"head_sha":"`+reportH+`"`)
+	episode(reportH)
+	add(&acc, CategoryAcceptanceScenariosPushed, `"branch":"feat","base_sha":"`+reportH+`","head_sha":"`+reportS1+`"`)
+	add(&impl, "fixup_pushed", `"branch":"feat","base_sha":"`+reportS1+`","head_sha":"`+reportF+`"`)
+	add(&acc, CategoryAcceptanceReopened, `"head_sha":"`+reportF+`"`)
+	episode(reportF)
+}
+
+func TestListStageChecks_UnchangedCorpusTargetsFixupHead(t *testing.T) {
+	ctx := context.Background()
+	rr, au, arts := newOrchestratorRepo(), newAuditCompleteAuditFake(), newFakeArtifactRepo()
+	r := seedPublishableRun(t, rr, au, arts, reportH)
+	url := "https://github.com/x/y/pull/1"
+	r.PullRequestURL = &url
+	impl, review := rr.stagesByRunID[r.ID][1], rr.stagesByRunID[r.ID][2]
+	acc := rr.seedStage(r.ID, 3, run.StageStateSucceeded)
+	acc.Type = run.StageTypeAcceptance
+	au.appendTrace(t, r.ID, acc.ID, "raw")
+	au.appendTrace(t, r.ID, acc.ID, "redacted")
+	seedReportedFixup(t, au, r.ID, impl.ID, acc.ID)
+	sf := newSigningFake()
+	priv, _ := sf.issue(t, r.ID)
+	g := newRHForge()
+	g.prRef, g.prHead = "feat", reportF
+	const external = "https://app.fishhawk.example.com"
+	s := New(Config{
+		Addr: "127.0.0.1:0", RunRepo: rr, AuditRepo: au, ArtifactRepo: arts,
+		SigningRepo: sf, StageCheckRepo: newStageCheckRepoFake(), GitHub: g.client(t), ExternalURL: external,
+	})
+	var gh *publisherFakeGitHub
+	var resolved []string
+	wire := func() {
+		gh, resolved = newPublisherFakeGitHub(), nil
+		s.auditCheckPublisher = auditcheckpublisher.New(auditcheckpublisher.Deps{
+			GitHub: gh, Runs: rr, Artifacts: arts, Audit: au, ExternalURL: external,
+			OnRecovered: func(_ context.Context, _ uuid.UUID, sha string, _ int) { resolved = append(resolved, sha) },
+		})
+	}
+	checkPost := func(t *testing.T, phase string, index int, want string) {
+		t.Helper()
+		calls := gh.calls()
+		if len(calls) != index+1 {
+			t.Errorf("%s: %d posts, want %d", phase, len(calls), index+1)
+			return
+		}
+		p := calls[index].params
+		if p.HeadSHA != want || p.Name != AuditCompleteCheckName || p.DetailsURL != external+"/runs/"+r.ID.String() || p.Conclusion != githubclient.CheckRunConclusionSuccess {
+			t.Errorf("%s: posted %s at %s (%s, %s), want success at %s with run URL", phase, p.Name, p.HeadSHA, p.Conclusion, p.DetailsURL, want)
+		}
+	}
+	get := func(t *testing.T, phase, want string, posts int) {
+		t.Helper()
+		n := len(resolved)
+		row := auditCompleteRow(t, s, review.ID)
+		if row.State != string(stagecheck.StatePass) {
+			t.Errorf("%s: state = %s, missing %+v", phase, row.State, row.Missing)
+		}
+		if len(resolved) != n+1 || resolved[n] != want || len(gh.calls()) != posts {
+			t.Errorf("%s: GET resolved %v, total posts %d, want %s and %d", phase, resolved[n:], len(gh.calls()), want, posts)
+		}
+	}
+	serverHead := func(t *testing.T, want string) {
+		t.Helper()
+		if head, ok, err := s.latestRunHeadSHA(ctx, r.ID); err != nil || !ok || head != want {
+			t.Errorf("latestRunHeadSHA = (%s, %v, %v), want (%s, true, nil)", head, ok, err, want)
+		}
+	}
+	ship := func(body string) {
+		t.Helper()
+		if w := shipPRRequest(t, s, r.ID, acc.ID, priv, []byte(body), ""); w.Code != http.StatusOK {
+			t.Fatalf("signed report status %d: %s", w.Code, w.Body.String())
+		}
+	}
+	rows := func(cat string, count int) []*audit.Entry {
+		t.Helper()
+		es := listEpisodeEntries(t, au, r.ID, cat)
+		if len(es) != count {
+			t.Fatalf("%s rows = %d, want %d", cat, len(es), count)
+		}
+		return es
+	}
+	payload := func(e *audit.Entry) map[string]any {
+		t.Helper()
+		var p map[string]any
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	wire()
+	s.republishAuditCheckOnAcceptanceVerdict(ctx, r.ID)
+	checkPost(t, "forced verdict", 0, reportF)
+	ship(`{"outcome":"acceptance_scenarios_not_pushed","persist_outcome":"persist_skipped","reason":"unchanged","push_attempted":false,"branch":"feat"}`)
+	scenario := rows(CategoryAcceptanceScenariosPushed, 1)[0]
+	fix := rows("fixup_pushed", 1)[0]
+	dispatch := rows(CategoryAcceptanceDispatched, 2)[1]
+	verdict := rows(CategoryAcceptanceOutcomeRecorded, 2)[1]
+	skip := rows(CategoryAcceptanceScenariosNotPushed, 1)[0]
+	if scenario.StageID == nil || *scenario.StageID != acc.ID || fix.StageID == nil || *fix.StageID != impl.ID ||
+		dispatch.StageID == nil || *dispatch.StageID != acc.ID || verdict.StageID == nil || *verdict.StageID != acc.ID ||
+		scenario.Sequence >= fix.Sequence || fix.Sequence >= dispatch.Sequence ||
+		dispatch.Sequence >= verdict.Sequence || verdict.Sequence >= skip.Sequence ||
+		payload(scenario)["head_sha"] != reportS1 || payload(fix)["head_sha"] != reportF || payload(verdict)["head_sha"] != reportF {
+		t.Fatal("want S1 < F < dispatch #2 < verdict F < skip")
+	}
+	p := payload(skip)
+	if _, hasHead := p["head_sha"]; hasHead || skip.StageID == nil || *skip.StageID != acc.ID || p["attempt_sequence"] != float64(verdict.Sequence) ||
+		p["persist_outcome"] != "persist_skipped" || p["reason"] != "unchanged" || p["push_attempted"] != false || p["branch"] != "feat" {
+		t.Fatalf("unexpected skip: %s", skip.Payload)
+	}
+	get(t, "warm", reportF, 1)
+	// A new run ID alone would still share the successful post at F.
+	wire()
+	if len(gh.calls()) != 0 || len(resolved) != 0 {
+		t.Fatal("publisher already used")
+	}
+	get(t, "cold", reportF, 1)
+	checkPost(t, "cold ordinary", 0, reportF)
+	get(t, "cold repeat", reportF, 1)
+	serverHead(t, reportF)
+
+	// A later admitted report exercises supersession. A normal attempt
+	// does not both skip and push.
+	g.set(func(g *rhForge) { g.prHead = reportS2; g.parents[reportS2] = []string{reportF} })
+	pulls, commits := g.count("pull"), g.count("commit")
+	push := `{"outcome":"acceptance_scenarios_pushed","branch":"feat","base_sha":"` + reportF + `","head_sha":"` + reportS2 + `","scenario_ids":["scenario:issue-101/crit-a"]}`
+	ship(push)
+	if g.count("pull") <= pulls || g.count("commit") <= commits {
+		t.Fatalf("missing PR or commit verification: %v", g.allCalls())
+	}
+	s2 := rows(CategoryAcceptanceScenariosPushed, 2)[1]
+	if s2.StageID == nil || *s2.StageID != acc.ID || s2.Sequence <= skip.Sequence || payload(s2)["head_sha"] != reportS2 || payload(s2)["base_sha"] != reportF {
+		t.Fatalf("unexpected S2: %+v", s2)
+	}
+	ship(push)
+	if replay := rows(CategoryAcceptanceScenariosPushed, 2)[1]; replay.Sequence != s2.Sequence {
+		t.Error("replay replaced S2")
+	}
+	if len(gh.calls()) != 1 || len(resolved) != 2 {
+		t.Errorf("unexpected publish before S2 GET")
+	}
+	get(t, "S2", reportS2, 2)
+	checkPost(t, "S2 ordinary", 1, reportS2)
+	get(t, "S2 repeat", reportS2, 2)
+	serverHead(t, reportS2)
+	if payload(rows(CategoryAcceptanceOutcomeRecorded, 2)[1])["head_sha"] != reportF {
+		t.Error("verdict moved off F")
+	}
+	rows(CategoryAcceptanceReopened, 1)
+
+	t.Run("late PR report with forge still at S2", func(t *testing.T) {
+		const late = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		au.appendChained(t, r.ID, &impl.ID, "pull_request_opened", json.RawMessage(`{"branch":"feat","head_sha":"`+late+`"}`))
+		serverHead(t, late)
+		get(t, "late PR", late, 3)
+		checkPost(t, "late PR ordinary", 2, late)
+		ledger, complete := s.buildReportedHeadLedger(ctx, r, "")
+		if _, ok := ledger[reportS2]; !complete || !ok {
+			t.Errorf("S2 lost from ledger: %v", ledger)
+		}
+	})
+}

@@ -1,0 +1,14 @@
+id: scenario:issue-6228/recovery-replay-keeps-original-child
+statement: Repeating POST /v0/runs/{run_id}/recover for the same eligible parent and key returns HTTP 200 with the original child ID even if the valid reason changes.
+verify_hint: Compare the HTTP 201 and 200 child IDs in the repository-local in-process HTTP harness TestRecoverRun_IdempotencyKeyReplay in backend/internal/server/recover_test.go.
+steps: From the sanctioned checkout at 7a06198fa077a26b51a7d7aa7851290f8720624a run cd backend && go test ./internal/server -count=1 -v -run '^TestRecoverRun_IdempotencyKeyReplay$'. Recover the same eligible flat parent twice with one key and different valid reasons.
+assertions:
+    expected: HTTP 201 then 200 with the original child ID.
+    observed_at_record: TestRecoverRun_IdempotencyKeyReplay passed on 7a06198fa077a26b51a7d7aa7851290f8720624a in the in-process HTTP harness for this assertion. HTTP 201 then 200 with the original child ID.
+    repro_handle: cd backend && go test ./internal/server -count=1 -v -run '^TestRecoverRun_IdempotencyKeyReplay$'
+origin:
+    issue: 6228
+    pr: 6370
+    run_id: a33c6365-75e3-49ff-8312-d3269acddb1f
+    head_sha: 7a06198fa077a26b51a7d7aa7851290f8720624a
+    recorded_at: 2026-12-14T01:52:47Z

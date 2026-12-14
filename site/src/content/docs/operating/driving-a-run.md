@@ -71,9 +71,11 @@ and an MCP tool
 with **no CLI verb today**. When a recovery or gate page names one of those, it
 names the MCP tool because that is the surface that has it.
 
-Two consequences of the CLI note: `fishhawk run retry` takes a **stage** id, not
-a run id — retry is stage-scoped, and only a failed, retryable stage is
-admitted. And `fishhawk run cancel` is terminal: nothing un-cancels a run.
+`fishhawk run retry` takes a **stage** ID. Operators can also use it to
+reopen a succeeded acceptance stage when its verdict is missing, a later
+verdict did not ship, or the audit history establishes a different head to
+validate. The stage's own post-verdict scenario reports alone leave the
+retry ineligible. `fishhawk run cancel` is terminal.
 
 ## `next_actions` is the authority; this page is not
 

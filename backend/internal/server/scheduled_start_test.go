@@ -425,6 +425,31 @@ func seedOccupant(t *testing.T, repo *fakeRepo, source run.TriggerSource, workfl
 	return r
 }
 
+func TestStartScheduledRun_RecoveryKeyConflict(t *testing.T) {
+	repo := newFakeRepo()
+	s := newServer(t, repo)
+	p := scheduledParams(scheduledSpec("scheduled"))
+	// Match both classifier fields so a replay would look like already_started.
+	parent := uuid.New()
+	occupant, err := repo.CreateRun(t.Context(), run.CreateRunParams{
+		Repo: p.Repo, WorkflowID: p.WorkflowID, WorkflowSHA: p.WorkflowSHA,
+		TriggerSource: run.TriggerScheduled, ParentRunID: &parent, IdempotencyKey: &p.IdempotencyKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.StartScheduledRun(t.Context(), p)
+	if err != nil || out.Kind != ScheduledStartRefused || out.Status != http.StatusConflict || out.Code != "idempotency_key_conflict" {
+		t.Fatalf("got %+v, %v, want refused/409 idempotency_key_conflict", out, err)
+	}
+	if out.RunID != uuid.Nil || strings.Contains(out.Message, occupant.ID.String()) || strings.Contains(out.Message, parent.String()) || strings.Contains(out.Message, p.IdempotencyKey) {
+		t.Errorf("conflict exposed run or key: %+v", out)
+	}
+	if n := runRowCount(repo); n != 1 {
+		t.Errorf("got %d runs, want only the original recovery", n)
+	}
+}
+
 // TestStartScheduledRun_OccupiedKeyRefused drives the REAL handleCreateRun
 // replay path: a run an ordinary create minted (on_demand, same workflow)
 // under the window's key is refused 409 scheduled_key_occupied naming the
