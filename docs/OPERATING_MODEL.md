@@ -20,6 +20,8 @@ The model productizes what two improvised sessions did by convention: one drove,
 
 Authority sits with the captain; the operator's autonomy tier (docs/METHODOLOGY.md) decides which gate actions it may take without asking. A lookout finding never decides anything: it is evidence, and only a finding resting on product-produced evidence blocks (§ 2).
 
+The alpha operator handoff requires twelve takeovers under ADR-163 D2. Run and score them using the [fresh-operator recovery walk](validation/fresh-operator-recovery.md).
+
 **What replaced each improvised duty.**
 
 | Improvised duty | Product mechanism | Runbook section |
