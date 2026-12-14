@@ -670,6 +670,70 @@ func (h *driveObserverHarness) latestAdvanceFor(t *testing.T, rule drive.Rule) (
 	return out, found
 }
 
+// Exercise the observer independently of the publisher. The harness supplies
+// the ingested check directly, so this does not cover the #5122 ingestion gap.
+func TestObserveParkedReview_ReportedHeadProgression(t *testing.T) {
+	for _, point := range []struct{ name, current, previous string }{
+		{"after_unchanged", reportF, reportS1},
+		{"after_s2", reportS2, reportF},
+	} {
+		t.Run(point.name, func(t *testing.T) {
+			for _, check := range []struct {
+				name, head string
+				park       bool
+			}{
+				{"current", point.current, true}, {"previous", point.previous, false},
+			} {
+				t.Run(check.name, func(t *testing.T) {
+					h := newDriveObserverHarness(t, true)
+					h.seedResolvedSnapshotRun("ci_pass")
+					impl := h.repo.seedSiblingStage(h.runID, run.StageTypeImplement, run.ExecutorAgent, run.StageStateSucceeded)
+					acc := h.repo.seedSiblingStage(h.runID, run.StageTypeAcceptance, run.ExecutorAgent, run.StageStateSucceeded)
+					history := newAuditCompleteAuditFake()
+					seedReportedFixup(t, history, h.runID, impl.ID, acc.ID)
+					skip, _ := json.Marshal(map[string]any{
+						"branch": "feat", "reason": "unchanged", "persist_outcome": "persist_skipped", "push_attempted": false,
+						"attempt_sequence": history.entries[len(history.entries)-1].Sequence,
+					})
+					history.appendChained(t, h.runID, &acc.ID, CategoryAcceptanceScenariosNotPushed, skip)
+					if point.current == reportS2 {
+						history.appendChained(t, h.runID, &acc.ID, CategoryAcceptanceScenariosPushed,
+							json.RawMessage(`{"branch":"feat","base_sha":"`+reportF+`","head_sha":"`+reportS2+`"}`))
+					}
+					h.au.seeded = history.entries
+					h.seedImplementReviewRound(t, 1, 1, 20)
+					h.scs.seedWithConclusionAtHead(h.stage.ID, "ci_pass", stagecheck.StateFail, "cancelled", check.head)
+					for range 2 {
+						h.s.ObserveParkedReviewForDrive(context.Background(), h.stage, driveObserverPRURL)
+					}
+					feed := getAuditFeed(t, h.s, h.runID, drive.Category)
+					counts := map[drive.Rule]int{}
+					for _, item := range feed {
+						var adv drive.Advance
+						if err := json.Unmarshal(item.Payload, &adv); err != nil {
+							t.Fatal(err)
+						}
+						counts[adv.Rule]++
+						safe, _ := json.Marshal(adv)
+						t.Logf("GET audit?category=run_auto_advanced HTTP 200 check=%s payload=%s", check.head, safe)
+						if adv.Rule == drive.RuleCICancelled && (!strings.Contains(adv.Event, "ci_pass") ||
+							!strings.Contains(adv.Event, check.head) || adv.NextAction == nil || adv.NextAction.Action != "retrigger_ci") {
+							t.Errorf("wrong cancellation payload: %s", safe)
+						}
+					}
+					want := map[drive.Rule]int{drive.RuleReviewsSettledGate: 1}
+					if check.park {
+						want[drive.RuleCICancelled] = 1
+					}
+					if !reflect.DeepEqual(counts, want) {
+						t.Errorf("audit rules %v, want %v", counts, want)
+					}
+				})
+			}
+		})
+	}
+}
+
 // D1: a cancelled/stale required check at an OLDER recorded head (aaa) while
 // the current recorded head is KNOWN (fixup_pushed bbb) carries no verdict and
 // is superseded: it parks neither ci_failed nor ci_cancelled — only
@@ -677,22 +741,24 @@ func (h *driveObserverHarness) latestAdvanceFor(t *testing.T, rule drive.Rule) (
 // CF1 (RedVerdict -> State==StateFail stamps ci_failed) and CF2 (dropping the
 // head equality in CancelledAtHead stamps ci_cancelled for the aaa row).
 func TestObserveParkedReview_SupersededHeadCancellation_DoesNotPark(t *testing.T) {
-	for _, conclusion := range []string{"cancelled", "stale"} {
-		t.Run(conclusion, func(t *testing.T) {
-			h := newDriveObserverHarness(t, true)
-			h.seedImplementReviewRound(t, 1, 1, 10)
-			h.seedResolvedSnapshotRun("ci_pass")
-			h.seedRecordedHead(5, "pull_request_opened", "aaa")
-			h.seedRecordedHead(6, "fixup_pushed", "bbb")
-			h.scs.seedWithConclusionAtHead(h.stage.ID, "ci_pass", stagecheck.StateFail, conclusion, "aaa")
+	for _, prior := range []string{"pull_request_opened", CategoryAcceptanceScenariosPushed} {
+		for _, conclusion := range []string{"cancelled", "stale"} {
+			t.Run(prior+"_"+conclusion, func(t *testing.T) {
+				h := newDriveObserverHarness(t, true)
+				h.seedImplementReviewRound(t, 1, 1, 10)
+				h.seedResolvedSnapshotRun("ci_pass")
+				h.seedRecordedHead(5, prior, "aaa")
+				h.seedRecordedHead(6, "fixup_pushed", "bbb")
+				h.scs.seedWithConclusionAtHead(h.stage.ID, "ci_pass", stagecheck.StateFail, conclusion, "aaa")
 
-			h.s.ObserveParkedReviewForDrive(context.Background(), h.stage, driveObserverPRURL)
+				h.s.ObserveParkedReviewForDrive(context.Background(), h.stage, driveObserverPRURL)
 
-			advances := h.driveAdvances(t)
-			if len(advances) != 1 || advances[0].Rule != drive.RuleReviewsSettledGate {
-				t.Fatalf("run_auto_advanced = %+v, want only reviews_settled_gate (a %s conclusion at superseded head aaa, current bbb, parks nothing)", advances, conclusion)
-			}
-		})
+				advances := h.driveAdvances(t)
+				if len(advances) != 1 || advances[0].Rule != drive.RuleReviewsSettledGate {
+					t.Fatalf("run_auto_advanced = %+v, want only reviews_settled_gate (a %s conclusion at superseded head aaa, current bbb, parks nothing)", advances, conclusion)
+				}
+			})
+		}
 	}
 }
 
@@ -708,6 +774,7 @@ func TestObserveParkedReview_CurrentHeadCancellation_StampsCICancelled(t *testin
 		head       string
 	}{
 		{name: "pr_open_head", ledger: [][2]string{{"pull_request_opened", "aaa"}}, conclusion: "cancelled", head: "aaa"},
+		{name: "scenario_then_fixup", ledger: [][2]string{{CategoryAcceptanceScenariosPushed, "aaa"}, {"fixup_pushed", "bbb"}}, conclusion: "cancelled", head: "bbb"},
 		{name: "fixup_head", ledger: [][2]string{{"pull_request_opened", "aaa"}, {"fixup_pushed", "bbb"}}, conclusion: "stale", head: "bbb"},
 	}
 	for _, tc := range cases {

@@ -10964,10 +10964,11 @@ components:
             acceptance stage (400 `validation_failed` elsewhere). It appends
             ONE `acceptance_scenarios_pushed` audit entry (idempotent on
             `stage_id` + `head_sha`), refreshes the status comment, and
-            returns 200; it performs NO stage transition and NEVER re-opens
-            the settled acceptance verdict — the verdict stays bound to the
-            pre-scenario head while the commit attributes as run lineage
-            (it is a reported-head ledger category, first in precedence).
+            returns 200 without a stage transition or acceptance reopen.
+            The verdict stays bound to the pre-scenario head at dispatch.
+            The commit counts as run lineage and becomes the ordinary Check
+            Run target until a later eligible report supersedes it by audit
+            sequence.
             `acceptance_scenario_retirement_dropped` (E72.4 / #3328) reports
             that served retirements were NOT persisted: the acceptance runner
             exited after its prompt fetch on a path that pushed no ledger

@@ -148,7 +148,7 @@ Mechanics:
   `head_sha`s via `addConflictResolutionHeads` on each walked run's own chain and
   its decomposition children. Rule 5 was again a reader that would otherwise have
   omitted the union — see "Bounded conflict-resolution pass" above for the
-  precedence decision and the collateral readers.
+  publication boundary and the other readers.
 - The fan-in INTEGRATION categories now flow to both readers the same way
   (#3429). `buildReportedHeadLedger` and `gatherForeignCommitInputs` each
   union `slices_integrated` `integration_commit_shas` + `integration_commit_recorded`
@@ -170,7 +170,8 @@ Mechanics:
   required Check Run AT that commit via the publisher's head override.
   This is load-bearing for the base-advance
   wedge: an operator-pushed head appears in NO head-report audit category
-  (`fixup_pushed` / `child_pushed` / `pull_request_opened`), so the
+  (`acceptance_scenarios_pushed`, `fixup_pushed`, `child_pushed` or
+  `pull_request_opened`), so the
   publisher's normal `findHeadSHA` resolution would publish against a
   STALE sha — leaving the check absent from the merged head rather than
   red on it. The recompute itself reads the vouch through rule 5's known
@@ -642,28 +643,27 @@ never has to push to a branch ADR-035 declares runner-owned.
   decomposition children). `CategoryConflictResolutionPushed` is now an ALIAS of
   `auditcomplete.CategoryConflictResolutionPushed`, so ONE spelling covers the
   writer, the consumption set and both ledger readers and a rename on either
-  side is a compile-time drift. It is a LEDGER-ONLY membership category:
-  `auditcomplete.HeadReportCategoriesByPrecedence` is deliberately NOT widened,
-  because that slice is a static PRECEDENCE ordering and a successful pass
-  re-parks the review gate to `awaiting_approval` — so an ordinary fix-up can
-  follow, and a position above `fixup_pushed` would shadow the newer fix-up head
-  while a position below it would shadow the merge commit. With the union in
+  side is a compile-time drift. The four ordinary report categories are
+  ordered by audit sequence (#5160). Sequence could order conflict pushes too,
+  but conflict and fan-in merges require their own verification under ADR-090
+  D2. Including them would add fallible reads and retarget ordinary writes and
+  cancellations before the verified at-head publish (#4397), while still
+  missing clean base advances (#5087). Rule 5 collects every attributed head
+  and reads conflict rows once per chain. Acceptance can seed from the five
+  ledger categories or a separate integration `merge_sha` and walk recorded
+  advances. With the union in
   place, re-invoking `fishhawk_rebase_run_branch` (whose already-up-to-date arm
   republishes at the LIVE head) re-posts a `fishhawk_audit_complete` check
   carrying no `foreign_commit` item, with no manual vouch.
-- **Collateral, and deliberate: the other four readers of
-  `lineageLedgerCategories` see the category too.** The list is not exclusive to
+- **Other readers of `lineageLedgerCategories` see the category too.** The list is not exclusive to
   `buildReportedHeadLedger`; it is also walked by
-  `resolveNewestReportedHeadSHA` (prompt.go — `expected_head_sha` for a fix-up /
-  acceptance push), `resolveAcceptanceRunBranchAndPR` (prompt.go),
+  `resolveNewestReportedHeadSHA` (prompt.go), `resolveAcceptanceRunBranchAndPR` (prompt.go),
   `resolveStageCumulativeEval` (trace.go — the `stageBase` for the #3029
   cumulative implement-review evaluation) and
   `resolveSecondNewestReportedHeadSHA` (trace.go — the #1725 prior-reviewed-head
-  fallback). Each is either neutral or STRICTLY MORE CORRECT with the pass's push
-  admitted: the first two order by (timestamp, sequence) rather than by a static
-  precedence position, so after a pass the newest ledger head is the merge commit
-  that IS the branch tip — previously they resolved a stale pre-pass head, which
-  is a lease mismatch waiting to happen; `resolveStageCumulativeEval` takes the
+  fallback). The first two order by (timestamp, sequence) and can now see the
+  conflict push, avoiding a stale pre-pass lease when it is the newest row.
+  `resolveStageCumulativeEval` takes the
   OLDEST stage-scoped entry, which is still the PR-open one, and gains the pass as
   evidence a push happened on that stage; and the #1725 fallback's "prior head" is
   genuinely the pre-merge head. This is the collateral the #3091 note below warns
