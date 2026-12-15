@@ -998,6 +998,9 @@ type RunConcerns struct {
 // UUID — the primary fix-up addressing scheme (positional indices are
 // deprecated).
 type RunConcernItem struct {
+	StoredState string     `json:"stored_state,omitempty" jsonschema:"ledger state when the displayed addressed_pending state differs"`
+	RoutedBy    *fixupLink `json:"routed_by,omitempty"`
+
 	ID        string `json:"id" jsonschema:"stable concern UUID — pass these to fishhawk_fixup_stage concern_ids"`
 	StageKind string `json:"stage_kind" jsonschema:"plan or implement; only implement-stage concerns can be routed into an implement fix-up"`
 	Severity  string `json:"severity"`
@@ -1263,6 +1266,24 @@ func (c *apiClient) GetRun(ctx context.Context, id uuid.UUID) (*Run, error) {
 	return &r, nil
 }
 
+// fixupLink joins a concern to its actor-bearing route or write reference.
+// Stage alone cannot distinguish consecutive passes on the same stage.
+type fixupLink struct {
+	StageID         string `json:"stage_id"`
+	TriggerSequence int64  `json:"trigger_sequence"`
+}
+
+// fixupRef is the compact pre-action observation. Only reads carry the
+// full fixupRoute with stage state and the ordered set of concern IDs.
+type fixupRef struct {
+	StageID         string `json:"stage_id,omitempty"`
+	TriggerSequence int64  `json:"trigger_sequence,omitempty"`
+	Phase           string `json:"phase"`
+	ActorKind       string `json:"actor_kind,omitempty"`
+	ActorSubject    string `json:"actor_subject,omitempty"`
+	Delegated       string `json:"delegated,omitempty"`
+}
+
 // GateView mirrors the backend's GET /v0/runs/{run_id}/gate-view body
 // (`backend/internal/server/gateview.go::gateViewResponse`, #1960): the
 // gate-scoped decision read carrying each OPEN concern with its FULL note
@@ -1273,6 +1294,8 @@ func (c *apiClient) GetRun(ctx context.Context, id uuid.UUID) (*Run, error) {
 // the MCP SDK's schema reflection sees a string, matching the other client
 // types.
 type GateView struct {
+	FixupWarning            string                      `json:"fixup_warning,omitempty" jsonschema:"run-wide observation of an unsettled or uncertain implement fix-up, independent of the merge verdict"`
+	FixupRoutes             []fixupRoute                `json:"fixup_routes,omitempty"`
 	RunID                   string                      `json:"run_id"`
 	StageKind               string                      `json:"stage_kind,omitempty"`
 	Open                    []GateViewConcern           `json:"open"`
@@ -1557,6 +1580,8 @@ type gateViewTransferShadow struct {
 // MUST byte-match the backend; TestGateViewMergeReadiness_WireShape pins them
 // against a REAL server response.
 type gateViewMergeReadiness struct {
+	FixupWarning string                 `json:"fixup_warning,omitempty" jsonschema:"run-wide observation of an unsettled or uncertain implement fix-up, independent of the merge verdict"`
+	FixupRoutes  []fixupRoute           `json:"fixup_routes,omitempty"`
 	Blockers     []gateViewMergeBlocker `json:"blockers" jsonschema:"each refusal the merge endpoint would return now, with its message and details verbatim; empty when none was determined"`
 	Undetermined []string               `json:"undetermined" jsonschema:"each merge-readiness check that could not reach a verdict and why (the approval check fails OPEN; an acceptance-history read failure is also a history_gaps entry) — an empty blockers list does not mean nothing blocks while this is non-empty"`
 }
@@ -1811,6 +1836,9 @@ type gateViewDiffSecretsMarkerLocation struct {
 // the reviewer's complete prose — the surface elides nothing (no compaction
 // levers apply).
 type GateViewConcern struct {
+	StoredState string     `json:"stored_state,omitempty" jsonschema:"ledger state when the displayed addressed_pending state differs"`
+	RoutedBy    *fixupLink `json:"routed_by,omitempty"`
+
 	ID                   string `json:"id"`
 	StageKind            string `json:"stage_kind"`
 	Round                int    `json:"round,omitempty"`
@@ -1923,6 +1951,9 @@ type GateViewResolution struct {
 
 // GateViewSettledConcern is one settled-ledger row.
 type GateViewSettledConcern struct {
+	RoutingState string     `json:"routing_state,omitempty" jsonschema:"addressed_pending when a superseded row was routed but remains settled in the ledger"`
+	RoutedBy     *fixupLink `json:"routed_by,omitempty"`
+
 	ID            string `json:"id"`
 	StageKind     string `json:"stage_kind"`
 	State         string `json:"state"`
@@ -3875,6 +3906,9 @@ type waiveConcernRequest struct {
 // concern row, now in state waived with the operator's reason as
 // state_reason.
 type WaivedConcern struct {
+	FixupWarning string     `json:"fixup_warning,omitempty" jsonschema:"pre-action observation only. Reread fishhawk_get_gate_view for current fix-ups"`
+	FixupRefs    []fixupRef `json:"fixup_refs,omitempty"`
+
 	ID          string `json:"id"`
 	RunID       string `json:"run_id"`
 	StageID     string `json:"stage_id"`
@@ -4340,6 +4374,9 @@ type rebaseBranchRequest struct {
 // THE RUN BRANCH. It leaves a MERGE COMMIT and does NOT produce linear
 // history. MechanismNote carries that sentence on every success.
 type RebaseBranchResult struct {
+	FixupWarning string     `json:"fixup_warning,omitempty" jsonschema:"pre-action observation only. Reread fishhawk_get_gate_view for current fix-ups"`
+	FixupRefs    []fixupRef `json:"fixup_refs,omitempty"`
+
 	RunID          string `json:"run_id"`
 	PRNumber       int    `json:"pr_number"`
 	Branch         string `json:"branch"`
@@ -9032,6 +9069,8 @@ func (c *apiClient) doWithStatusUsing(client *http.Client, ctx context.Context, 
 // backend's bulkWaiveItemResult; every json tag MUST byte-match or the field
 // decodes to its zero value silently.
 type BulkWaiveItem struct {
+	FixupRef *fixupLink `json:"fixup_ref,omitempty"`
+
 	ConcernID   string `json:"concern_id" jsonschema:"the concern this outcome belongs to"`
 	Applied     bool   `json:"applied" jsonschema:"true when this concern was waived; false when it failed mid-batch"`
 	State       string `json:"state,omitempty" jsonschema:"the concern's state after the waive (waived) — present only when applied"`
@@ -9045,6 +9084,10 @@ type BulkWaiveItem struct {
 // failure does NOT abort the remaining items (the batch is deliberately not a
 // transaction; each concern carries its own audit row).
 type BulkWaiveResult struct {
+	FixupWarning       string     `json:"fixup_warning,omitempty" jsonschema:"pre-action observation only. Reread fishhawk_get_gate_view for current fix-ups"`
+	FixupRefs          []fixupRef `json:"fixup_refs,omitempty"`
+	AffectedConcernIDs []string   `json:"affected_concern_ids,omitempty" jsonschema:"observed matches in request order, including failed items"`
+
 	RunID   string          `json:"run_id"`
 	Reason  string          `json:"reason" jsonschema:"the single rationale recorded on every concern_waived entry in the batch"`
 	Waived  int             `json:"waived" jsonschema:"how many concerns were waived"`
