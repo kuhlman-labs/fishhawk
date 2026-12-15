@@ -53,7 +53,7 @@ var (
 	issuePath       = regexp.MustCompile(`^(/[^/\s?#]+)+/issues/[1-9][0-9]*$`)
 	decisionHeading = regexp.MustCompile(`(?i)(^|/)\s*decision\b`)
 	acceptedRE      = regexp.MustCompile(`(?i)^(recorded [0-9]{4}-[0-9]{2}-[0-9]{2}|adopt option (?:\*\*)?[a-z0-9]+)\b`)
-	verdictRE       = regexp.MustCompile(`(?i)^(accepted|approved|ratified|decided|adopted|proposed|rejected|superseded)(?:$|[.:,!]|\*\*| (?:[0-9]{4}-|\(|—|by\b|as\b|for\b|on\b))`)
+	verdictRE       = regexp.MustCompile(`(?i)^(accepted|approved|ratified|decided|adopted|proposed|rejected|superseded)(?:\*\*)?(?:$|[.:,!]| (?:[0-9]{4}-|\(|—|by\b|as\b|for\b|on\b))`)
 )
 
 func (r *Record) invalid(field, detail string) {
@@ -289,7 +289,7 @@ const metadataPrefix = "- **Record metadata.** "
 
 var (
 	bodyKeys     = []string{"amends", "supersedes", "applies_to"}
-	markerRE     = regexp.MustCompile(`(?i)^ *(?:[-*+] *)?\**record metadata[.*: ]*`)
+	markerRE     = regexp.MustCompile(`(?i)^ *(?:[-*+] *)?\**record metadata[.*: \t]*`)
 	structuredRE = regexp.MustCompile(`^(?:(?:amends|supersedes|applies_to)\b|[a-z_]+: *\[|$)`)
 	keyRE        = regexp.MustCompile(`\b(amends|supersedes|applies_to)\b`)
 	quotedRE     = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
@@ -346,36 +346,26 @@ func (e *MetadataEntry) parseFields(rest string) {
 		if len(rest)-len(value) != 2 || !strings.HasPrefix(rest, ": ") {
 			e.Class = InvalidMetadata
 		}
-		raw, err := jsontext.NewDecoder(strings.NewReader(value)).ReadValue()
-		var values []string
-		var ok bool
-		if err == nil {
-			values, ok = parseList(key, raw)
-			rest = value[len(raw):]
-		} else {
-			// Resynchronize on the next named field only after JSON parsing failed.
-			// Retain recognizable positive leads, never a negative assertion.
-			end := len(value)
-			if next := keyRE.FindStringIndex(value); next != nil {
-				end = next[0]
-			}
-			raw = []byte(value[:end])
-			rest = value[end:]
-		}
-		if !ok {
-			values = nil
-			for _, literal := range quotedRE.FindAll(raw, -1) {
-				recovered, _ := parseList(key, []byte("["+string(literal)+"]"))
-				values = append(values, recovered...)
-			}
-		}
 		field, repeated := e.Fields[key]
-		if !ok || repeated {
+		var values []string
+		for {
+			members, tail, ok := readBodyList(key, value)
+			rest = tail
+			values = append(values, members...)
+			field.Unknown = field.Unknown || !ok
+			// Extra arrays belong to this field, not the next separator.
+			// Keep uncertainty bounded when all their members are readable.
+			value = strings.TrimLeft(rest, " \t,;")
+			if !strings.HasPrefix(value, "[") {
+				break
+			}
+			field.Uncertain = true
+		}
+		if field.Unknown || repeated || field.Uncertain {
 			e.Class = InvalidMetadata
 			field.Uncertain = true
 		}
 		field.Conflict = field.Conflict || repeated && !slices.Equal(field.Values, values)
-		field.Unknown = field.Unknown || !ok
 		field.Values = append(field.Values, values...)
 		e.Fields[key] = field
 	}
@@ -385,6 +375,31 @@ func (e *MetadataEntry) parseFields(rest string) {
 			e.Fields[key] = MetadataField{Unknown: true, Uncertain: true}
 		}
 	}
+}
+
+func readBodyList(key, value string) (values []string, rest string, ok bool) {
+	raw, err := jsontext.NewDecoder(strings.NewReader(value)).ReadValue()
+	if err == nil {
+		values, ok = parseList(key, raw)
+		rest = value[len(raw):]
+	} else {
+		// Resynchronize on the next named field only after JSON parsing failed.
+		// Retain recognizable positive leads, never a negative assertion.
+		end := len(value)
+		if next := keyRE.FindStringIndex(value); next != nil {
+			end = next[0]
+		}
+		raw = []byte(value[:end])
+		rest = value[end:]
+	}
+	if !ok {
+		values = nil
+		for _, literal := range quotedRE.FindAll(raw, -1) {
+			recovered, _ := parseList(key, []byte("["+string(literal)+"]"))
+			values = append(values, recovered...)
+		}
+	}
+	return values, rest, ok
 }
 
 func (r *Record) compareMetadata() {

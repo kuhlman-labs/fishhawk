@@ -49,6 +49,7 @@ func (r *Record) scanRegion(first int) []section {
 	var fence, h2 string
 	var sections []section
 	var votes []decisionrecord.Status
+	var seenContext bool
 	start, line := 0, first
 	for raw := range bytes.SplitAfterSeq(r.Region, []byte("\n")) {
 		text := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
@@ -72,6 +73,11 @@ func (r *Record) scanRegion(first int) []section {
 					h2 = ""
 					if level == 2 {
 						h2 = title
+						// Discard only preamble votes. Legacy records may omit Context.
+						if !seenContext && strings.EqualFold(h2, "Context") {
+							votes = nil
+							seenContext = true
+						}
 					}
 				}
 				var path []string

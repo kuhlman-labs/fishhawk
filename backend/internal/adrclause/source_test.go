@@ -169,6 +169,9 @@ func TestSourceIdentity(t *testing.T) {
 		{"proposed design", "proposed", "Proposed storage layout changes follow.", "unknown"},
 		{"rejection prose", "rejected", "Rejected alternatives include the old policy.", "unknown"},
 		{"ambiguous accepted", "accepted", "Accepted inputs must be valid.", "unknown"},
+		{"styled rejection prose", "rejected", "**Rejected** alternatives include the old policy.", "unknown"},
+		{"styled proposal prose", "proposed", "**Proposed** storage layout changes follow.", "unknown"},
+		{"styled acceptance prose", "accepted", "**Accepted** inputs must be valid.", "unknown"},
 		{"bare decision", "accepted", "**Accepted.**", "accepted"},
 		{"styled option", "accepted", "Adopt option **B**.", "accepted"},
 		{"inline code", "accepted", "`Accepted.`", "unknown"},
@@ -182,6 +185,7 @@ func TestSourceIdentity(t *testing.T) {
 		{"unconfirmed superseded", "superseded", "Accepted.", "unknown"},
 		{"pre Context", "proposed", "Pending.", "unknown"},
 		{"nested", "accepted", "_To be recorded._\n## Addendum\n### Recommendation / Decision (2026-01-01)\nAccepted.", "accepted"},
+		{"repeated Context", "accepted", "Accepted.\n## Context\nMore background.", "accepted"},
 		{"boundary", "accepted", "Pending.\n## Other\nAccepted.", "unknown"},
 		{"misleading heading", "accepted", "Pending.\n## Decisions already made\nAccepted.", "unknown"},
 		{"unknown label", "unknown", "Accepted.", "unknown"},
@@ -195,6 +199,25 @@ func TestSourceIdentity(t *testing.T) {
 			r := recordAt(t, loadFiles(t, files), "ADR-003")
 			if string(r.Status) != tc.want || hasFinding(r, "status", "status_uncertain") != (tc.want == "unknown") {
 				t.Fatalf("status %s want %s %v", r.Status, tc.want, r.Findings)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, context, decision, label, want string }{
+		{"pre Context summary", "## Decision summary\nRejected.\n\n## Context", "Pending.", "rejected", "unknown"},
+		{"later disposition", "## Decision summary\nRejected.\n\n## Context", "Accepted.", "accepted", "accepted"},
+		{"no Context", "## Background", "Accepted.", "accepted", "accepted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := readExample(t)
+			setPackStatus(t, files, tc.label)
+			replaceFile(t, files, packPath, "## Context", tc.context)
+			replaceFile(t, files, packPath, "Accepted.", tc.decision)
+			r := recordAt(t, loadFiles(t, files), "ADR-003")
+			if string(r.Status) != tc.want || hasFinding(r, "status", "status_uncertain") != (tc.want == "unknown") {
+				t.Fatalf("status %s want %s %v", r.Status, tc.want, r.Findings)
+			}
+			if !r.Selectors[pack].Valid {
+				t.Fatalf("lost Decision selector %+v", r.Selectors)
 			}
 		})
 	}
@@ -273,12 +296,17 @@ func TestRecordMetadata(t *testing.T) {
 	}
 	const alt = `- **Record metadata.** amends: ["ADR-004"]; supersedes: []; applies_to: []`
 	const bad = `- **Record metadata.** amends: ?; supersedes: []; applies_to: []`
+	tab := strings.Replace(packLine, "** amends", "**\tamends", 1)
 	for _, tc := range []struct {
 		name, line string
 		state      MetadataState
 		unknown    string
 	}{
 		{"strict", packLine, Strict, ""},
+		{"tab marker", tab, InvalidMetadata, ""},
+		{"tab twin", tab + "\n" + packLine, Multiple, ""},
+		{"tab quoted and fenced", "> " + tab + "\n~~~\n" + tab + "\n~~~", Legacy, ""},
+		{"tab narrative", "- **Record metadata.**\tThe record carries `amends: []`.", Legacy, ""},
 		{"subsection", "### Detail\n" + packLine, Strict, ""},
 		{"bounds", packLine + "\n~~~\n" + alt + "\n~~~\n> " + alt + "\n## Example\n" + alt, Strict, ""},
 		{"h1", packLine + "\n# Appendix\n" + alt, Strict, ""},
@@ -291,6 +319,10 @@ func TestRecordMetadata(t *testing.T) {
 		{"missing", strings.Replace(packLine, `supersedes: ["ADR-002"]; `, "", 1), InvalidMetadata, "supersedes"},
 		{"repeated", strings.Replace(packLine, "supersedes:", `amends: ["ADR-004"]; supersedes:`, 1), InvalidMetadata, ""},
 		{"delimiter", strings.Replace(packLine, ";", ",", 1), InvalidMetadata, ""},
+		{"second array", strings.Replace(packLine, "amends: ", "amends: [] ", 1), InvalidMetadata, ""},
+		{"adjacent arrays", strings.Replace(packLine, "supersedes: ", "supersedes: []", 1), InvalidMetadata, ""},
+		{"broken second array", strings.Replace(packLine, `["ADR-001"]`, `[], ["ADR-001"`, 1), InvalidMetadata, "amends"},
+		{"final arrays", packLine + ` ["src/**"]`, InvalidMetadata, ""},
 		{"null", strings.Replace(packLine, `["ADR-002"]`, "null", 1), InvalidMetadata, "supersedes"},
 		{"type", strings.Replace(packLine, `["ADR-002"]`, "42", 1), InvalidMetadata, "supersedes"},
 		{"invalid ID", strings.Replace(packLine, `["ADR-002"]`, `["ADR-02"]`, 1), InvalidMetadata, "supersedes"},
@@ -338,6 +370,16 @@ func TestRecordMetadata(t *testing.T) {
 				t.Fatalf("missing diagnostic %v", r.Findings)
 			}
 			switch tc.name {
+			case "second array", "adjacent arrays", "final arrays":
+				key := map[string]string{"second array": "amends", "adjacent arrays": "supersedes", "final arrays": "applies_to"}[tc.name]
+				for k, f := range e.Fields {
+					if f.Unknown || f.Uncertain != (k == key) {
+						t.Fatalf("wrong boundary for %s: %+v", key, e.Fields)
+					}
+				}
+				if !slices.Contains(e.Fields["supersedes"].Values, "ADR-002") || (key == "applies_to" && !slices.Contains(e.Fields[key].Values, "src/**")) {
+					t.Fatalf("lost targets %+v", e.Fields)
+				}
 			case "repeated":
 				if !hasFinding(r, "body.amends", "metadata_conflict") {
 					t.Errorf("lost repeated conflict %v", r.Findings)
@@ -357,7 +399,7 @@ func TestRecordMetadata(t *testing.T) {
 				if !slices.Equal(e.Fields["applies_to"].Values, []string{"src/a;b]/c", "src/; amends: x"}) {
 					t.Fatalf("split JSON %+v", e)
 				}
-			case "broken first", "mixed", "invalid glob":
+			case "broken first", "broken second array", "mixed", "invalid glob":
 				if e.Fields["supersedes"].Uncertain || !slices.Equal(e.Fields["supersedes"].Values, []string{"ADR-002"}) {
 					t.Fatalf("lost independent field %+v", e)
 				}

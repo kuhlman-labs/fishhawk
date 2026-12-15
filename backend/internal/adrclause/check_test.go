@@ -346,10 +346,25 @@ func TestCoordinatedRemoval(t *testing.T) {
 		assertGap(t, project(t, files, p, db), "amends")
 	})
 	line := changeLine("amends")
+	for _, tc := range []struct{ name, from, to string }{
+		{"pre Context summary", "## Context", "## Decision summary\nRejected.\n\n## Context"},
+		{"styled rejection prose", "Pending.", "**Rejected** alternatives include the old policy."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := changeFiles(t, "amends", false, false)
+			setPackStatus(t, files, "rejected")
+			replaceFile(t, files, packPath, "Accepted.", "Pending.")
+			replaceFile(t, files, packPath, tc.from, tc.to)
+			assertGap(t, project(t, files, changeProof(t, files), db), "amends")
+		})
+	}
 	for _, tc := range []struct {
 		name, body string
 		broad      bool
 	}{
+		{"single array", line, false},
+		{"second array", strings.Replace(line, "amends: ", "amends: [] ", 1), false},
+		{"tab marker", strings.Replace(line, "** amends", "**\tamends", 1), false},
 		{"malformed", strings.Replace(line, `["ADR-002"]`, `["ADR-002",3]`, 1), true},
 		{"duplicate", line + "\n" + line, false},
 		{"divergent", line + "\n" + strings.Replace(line, `["ADR-002"]`, "[]", 1), false},
