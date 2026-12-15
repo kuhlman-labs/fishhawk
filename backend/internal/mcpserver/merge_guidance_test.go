@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -205,6 +208,7 @@ func TestVouchCommit_DescriptionStatesApprovalAndOrder(t *testing.T) {
 	t.Parallel()
 	desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_vouch_commit")
 
+	requireGateFirst(t, desc, "re-approve the vouched head")
 	mergeGuidanceRequire(t, "fishhawk_vouch_commit description", desc, []struct{ rule, anchor string }{
 		{"5", "approval and order"},
 		{"5", "restarts and, where the repository's branch protection dismisses stale approvals, the existing pr approval is dismissed"},
@@ -223,6 +227,7 @@ func TestVouchCommit_DescriptionStatesApprovalAndOrder(t *testing.T) {
 func TestVouchCommit_OutputSchemaCarriesApprovalNote(t *testing.T) {
 	t.Parallel()
 	note := fixupGuidanceOutputPropertyDescription(t, fixupGuidanceTools(t), "fishhawk_vouch_commit", "approval_note")
+	requireGateFirst(t, note, "re-approve the vouched head")
 	mergeGuidanceRequire(t, "approval_note output-schema description", note, []struct{ rule, anchor string }{
 		{"R5a", "if this pull request is headed for merge"},
 		{"5", "re-approve the vouched head"},
@@ -249,6 +254,7 @@ func TestVouchCommit_SuccessCarriesApprovalNote(t *testing.T) {
 		t.Fatal("approval_note is empty on a successful vouch")
 	}
 	note := strings.ToLower(out.ApprovalNote)
+	requireGateFirst(t, note, "re-approve the vouched head")
 	for _, want := range []string{
 		"if this pull request is headed for merge",
 		"re-approve the vouched head",
@@ -273,8 +279,8 @@ func TestVouchCommit_FailureCarriesNoApprovalNote(t *testing.T) {
 	_, out, err := r.vouchCommit(context.Background(), nil, VouchCommitInput{
 		RunID: uuid.NewString(), SHA: vouchFullSHA, Reason: "formatter output",
 	})
-	if err == nil {
-		t.Fatal("want an error on a 404")
+	if err == nil || !strings.Contains(err.Error(), "run_not_found") || strings.Contains(err.Error(), "fixup_warning") {
+		t.Fatalf("want the original 404 without approval advice, got %v", err)
 	}
 	if out.ApprovalNote != "" {
 		t.Errorf("a refused vouch carries approval_note %q", out.ApprovalNote)
@@ -288,7 +294,13 @@ func TestVouchCommit_FailureCarriesNoApprovalNote(t *testing.T) {
 func TestVouchCommit_ApprovalNoteCrossesMCPBoundary(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	_, backend := newVouchFakeBackend(t)
+	_, original := newVouchFakeBackend(t)
+	var requests atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		original.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(backend.Close)
 	resolver := newResolver(backend, nil)
 	srv := buildServer(config{backendURL: backend.URL, apiToken: "tok-test"})
 	registerTools(srv, resolver)
@@ -329,6 +341,11 @@ func TestVouchCommit_ApprovalNoteCrossesMCPBoundary(t *testing.T) {
 	if got.ApprovalNote == "" {
 		t.Fatalf("approval_note is absent or empty in the served response: %s", raw)
 	}
+	visible := fixupResult(t, res, "", "")
+	if requests.Load() != 1 || visible["approval_note"] != got.ApprovalNote {
+		t.Fatalf("want one vouch and matching visible approval_note, requests=%d result=%v", requests.Load(), visible)
+	}
+	requireGateFirst(t, got.ApprovalNote, "re-approve the vouched head")
 	if got.ApprovalNote != vouchApprovalNote {
 		t.Errorf("approval_note = %q, want the vouchApprovalNote constant", got.ApprovalNote)
 	}
@@ -670,5 +687,207 @@ func TestRunbook_MergeAndAcceptanceSubsection(t *testing.T) {
 	// Step 6 points at the subsection.
 	if !strings.Contains(fixupGuidanceFlatten(runbookMarkdown), "merge and acceptance: approve, wait and recover\" in the edge-case playbook") {
 		t.Errorf("happy-path step 6 does not point at the %q subsection", heading)
+	}
+}
+
+// Check the first instruction, not a later repeat that could mask an
+// unqualified approval command in the handshake or the runbook.
+func TestFixupInitializationAdvice(t *testing.T) {
+	cs := connectInMemory(t)
+	t.Log("Keep onboarding.go, runbook.md, merge_run.go, vouch.go, mcpserver/README.md and docs/OPERATING_MODEL.md §9 aligned")
+	t.Run("step_7", func(t *testing.T) {
+		instructions := cs.InitializeResult().Instructions
+		before, step, found := strings.Cut(instructions, "\n7. ")
+		step, _, _ = strings.Cut(step, "\n")
+		if !found || strings.Contains(before, "gh pr review --approve") {
+			t.Fatal("check onboarding.go step 7 and server.go Instructions wiring")
+		}
+		requireGateFirst(t, step, "approve the pr")
+		requireGateFirst(t, step, "gh pr review --approve")
+	})
+	t.Run("runbook", func(t *testing.T) {
+		res, err := cs.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: runbookURI})
+		if err != nil || len(res.Contents) != 1 {
+			t.Fatalf("read runbook: %v, %v", res, err)
+		}
+		text := strings.NewReplacer("`", "", "**", "").Replace(res.Contents[0].Text)
+		step := fixupGuidanceFlatten(fixupGuidanceSlice(t, text, "\n6. ", "## Edge-case playbook"))
+		text = fixupGuidanceFlatten(text)
+		requireGateFirst(t, step, "approve the pr")
+		requireGateFirst(t, step, "gh pr review --approve")
+		checklist := fixupGuidanceSlice(t, text, "pre-approval checklist.", "bound every ci wait")
+		requireGateFirst(t, checklist, "before you approve")
+		mergeGuidanceNoUndeterminedDemand(t, "served runbook", checklist)
+	})
+	tools := fixupGuidanceTools(t)
+	for _, tc := range []struct{ tool, action string }{
+		{"fishhawk_get_gate_view", "before you approve the pull request"},
+		{"fishhawk_get_run_status", "before approving or reapproving"},
+		{"fishhawk_rebase_run_branch", "before approving or reapproving"},
+		{"fishhawk_merge_run", "gh pr review --approve"},
+		{"fishhawk_vouch_commit", "re-approve the vouched head"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			desc := fixupGuidanceDescription(t, tools, tc.tool)
+			requireGateFirst(t, desc, tc.action)
+		})
+	}
+	requireFixupSchema(t, "fishhawk_merge_run", "fixup_warning", "gate_check")
+}
+
+// Only the single-run GET gains the literal advisory. Leave POSTs, the
+// acceptance advisory and the final overlap read with the existing backend.
+func mergeGuidanceSession(t *testing.T, fb *mergeRunFakeBackend, id, warning string, requests *atomic.Int32) *mcp.ClientSession {
+	t.Helper()
+	base := newMergeRunFakeBackend(t, fb).Config.Handler
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/v0/runs/"+id {
+			base.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		base.ServeHTTP(rec, r)
+		body := rec.Body.Bytes()
+		if rec.Code == http.StatusOK && warning != "" {
+			body = append([]byte(`{"fixup_warning":"`+warning+`","fixup_routes":[`+fxRef+`],`), body[1:]...)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	server := mcp.NewServer(&mcp.Implementation{Name: "fishhawk", Version: "test"}, nil)
+	registerMergeRun(server, newMergeRunResolver(srv))
+	return toolSessionWithCapabilities(t, server, nil)
+}
+
+// The backend messages deliberately lack the new guidance. A paired server
+// supplies its own wording, which would mask a missing client-side reminder.
+func TestFixupApprovalAdvice(t *testing.T) {
+	const pr = "https://github.com/x/y/pull/7"
+	const forge = "forge_approval_required"
+	const approve = "please run gh pr review --approve"
+	const dismiss = "ask vera to re-approve or dismiss the review"
+	const retry = "forge read failed, retry later"
+	const verdict = "ship  after review"
+	for _, tc := range []struct {
+		name, status, fold, reason, step, message, action string
+		repost                                            bool
+	}{
+		{"approve_pr", forge, "absent", "no_qualifying_approval", "approve_pr", approve, "approve_pr", false},
+		{"dismissed", forge, "dismissed", "approval_dismissed", "approve_pr", approve, "approve_pr", false},
+		{"veto", forge, "vetoed", "changes_requested", "dismiss_review", dismiss, "dismiss_review", false},
+		{"veto_undetermined", forge, "undetermined", "veto_undetermined", "dismiss_review", dismiss, "dismiss_review", false},
+		{"legacy", "approval_dismissed", "", "", "", approve, "approve_pr", false},
+		{"empty_approve", forge, "absent", "no_qualifying_approval", "approve_pr", "", "approve_pr", false},
+		{"empty_dismiss", forge, "vetoed", "changes_requested", "dismiss_review", "", "dismiss_review", false},
+		{"review_required", "checks_pending", "", "review_required", "", "", "", false},
+		{"changes_requested", "checks_pending", "", "changes_requested", "", "", "", false},
+		{"conflict", "conflicting", "", "", "", "", "", false},
+		{"yield_approval", "queued", "", "", "", "YIELDED. Next step: approve_pr", "fishhawk_get_merge_queue", false},
+		{"yield_veto", "queued", "", "", "", "YIELDED. Next step: dismiss_review or re-approve", "fishhawk_get_merge_queue", false},
+		{"pending_then_refusal", forge, "absent", "no_qualifying_approval", "approve_pr", approve, "approve_pr", true},
+		{"retry_after", forge, "undetermined", "head_moved", "retry_after", retry, "fishhawk_merge_run", false},
+		{"empty_retry", forge, "undetermined", "head_moved", "retry_after", "", "fishhawk_merge_run", false},
+		{"configure_identity", forge, "undetermined", "member_of_no_identity_provider", "configure_identity_provider", "configure identity", "", false},
+	} {
+		for _, sample := range []struct{ name, warning string }{{"clean", ""}, {"active", fxWarning}} {
+			t.Run(tc.name+"/"+sample.name, func(t *testing.T) {
+				id := uuid.NewString()
+				details := map[string]any{"pr_url": pr, "fold": tc.fold, "reason": tc.reason, "next_step": tc.step}
+				params := map[string]string{"run_id": id, "pr_url": pr}
+				if tc.step == "dismiss_review" {
+					details["veto_reviewer"] = "vera"
+					params["reviewer"] = "vera"
+				}
+				fb := &mergeRunFakeBackend{prURL: pr, repo: "x/y", stateBeforeMerge: "running", mergeStatuses: []int{409}}
+				body := mergeCandidateErrBody(tc.status, tc.message, details)
+				extraReads := 0
+				switch tc.status {
+				case "conflicting":
+					body = mergeCandidateErrBody("merge_conflicting", "conflict", details)
+				case "checks_pending":
+					body = mergeNotReadyBody(`,"mergeable_state":"blocked","resumable":false,"blocked_by":"` + tc.reason + `"`)
+					extraReads++ // existing acceptance stage read
+				case "queued":
+					fb.mergeStatuses = []int{202}
+					fb.mergeRawBody = `{"queued":true,"queue_state":"held","base_ref":"main","intent_sequence":12,"message":"` + tc.message + `"}`
+					params = map[string]string{"run_id": id, "repo": "x/y", "base_ref": "main"}
+				}
+				fb.mergeErrBodies = []string{body}
+				if tc.repost {
+					fb.mergeStatuses = []int{409, 409}
+					fb.mergeErrBodies = []string{mergeCandidateErrBody("merge_checks_pending", "pending", map[string]any{"verdict_sequence": 4}), body}
+				}
+				var requests atomic.Int32
+				cs := mergeGuidanceSession(t, fb, id, sample.warning, &requests)
+				res := fixupCall(t, cs, "fishhawk_merge_run", map[string]any{"run_id": id, "verdict": verdict}, false)
+				fixupResult(t, res, "", sample.warning)
+				text := rejectResultText(t, res)
+				var out MergeRunOutput
+				if err := json.Unmarshal([]byte(text), &out); err != nil {
+					t.Fatal(err)
+				}
+				if out.Status != tc.status || out.MergeQueued || out.VerdictRecorded || tc.message != "" && out.Message != tc.message {
+					t.Fatalf("status, flags or verbatim message changed: %+v", out)
+				}
+				// fixupResult already checked that any warning is first.
+				check := strings.Index(text, `"gate_check":`)
+				if check < 0 || check > strings.Index(text, `"message":`) || out.NextAction != nil && check > strings.Index(text, `"next_action":`) {
+					t.Fatalf("want gate check before message and action: %.550s", text)
+				}
+				requireGateFirst(t, out.GateCheck, "before approving or reapproving")
+				requireGateFirst(t, out.Note, "gh pr review --approve")
+				if tc.action == "" {
+					if out.NextAction != nil {
+						t.Fatalf("unexpected next_action: %+v", out.NextAction)
+					}
+				} else if out.NextAction == nil || out.NextAction.Action != tc.action || !reflect.DeepEqual(out.NextAction.Params, params) {
+					t.Fatalf("want %s with %v, got %+v", tc.action, params, out.NextAction)
+				}
+				switch tc.action {
+				case "approve_pr":
+					requireGateFirst(t, out.NextAction.Reason, "gh pr review --approve")
+				case "dismiss_review":
+					requireGateFirst(t, out.NextAction.Reason, "have the review re-approved")
+				case "fishhawk_merge_run":
+					if strings.Contains(out.NextAction.Reason+out.Message, "fixup_warning") || !strings.Contains(out.NextAction.Reason, "re-invoke") {
+						t.Fatalf("retry changed to approval advice: %+v", out)
+					}
+				case "fishhawk_get_merge_queue":
+					if out.IntentSequence != 12 || out.QueueState != "held" {
+						t.Fatalf("queued checkpoint changed: %+v", out)
+					}
+				}
+				if tc.status == forge && tc.message == "" && tc.step != "retry_after" {
+					requireGateFirst(t, out.Message, "call "+tc.step)
+				}
+				if tc.status == "checks_pending" {
+					if out.BlockedBy != tc.reason || out.Resumable == nil || *out.Resumable || out.VerdictSequence != 77 {
+						t.Fatalf("checks_pending details changed: %+v", out)
+					}
+					command := "gh pr review --approve"
+					if tc.reason == "changes_requested" {
+						command = "re-review"
+					}
+					requireGateFirst(t, out.Message, command)
+				}
+				if tc.status == "conflicting" && !strings.Contains(out.Message, "re-approve the pull request") {
+					t.Fatalf("lost conflict remedy: %s", out.Message)
+				}
+				fb.mu.Lock()
+				defer fb.mu.Unlock()
+				posts := len(fb.mergeStatuses)
+				if int(requests.Load()) != 2+posts+extraReads || fb.getRunCalls != 1 || fb.scopeOverlapCalls != 1 || fb.auditReadCalls != 0 || fb.mergeCalls != posts {
+					t.Fatalf("requests=%d run=%d overlap=%d audit=%d posts=%d, want one preflight and %d POSTs", requests.Load(), fb.getRunCalls, fb.scopeOverlapCalls, fb.auditReadCalls, fb.mergeCalls, posts)
+				}
+				for _, raw := range fb.mergeRawBodies {
+					if raw != `{"verdict":"ship  after review"}` {
+						t.Errorf("changed verdict bytes: %s", raw)
+					}
+				}
+			})
+		}
 	}
 }
