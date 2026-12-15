@@ -27,6 +27,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // fixupServer wires the run + audit fakes the fix-up handler needs.
@@ -5921,6 +5922,7 @@ func TestFixupTruncatedConcernIDs(t *testing.T) {
 // and routeAcceptanceFixupPass receives fixup_concerns_overflow → RED.
 func TestRouteAcceptanceFixupPass_AcceptanceOnlyOverBudgetStillDispatches(t *testing.T) {
 	s, rr, _, au, _, runID, implementStageID, _, acceptanceStageID, _ := newAcceptanceTriageServer(t)
+	s.cfg.AuditRepo = &fixupAuditReadback{auditFake: au}
 	selected := make([]planreview.Concern, 0, 40)
 	for i := 0; i < 40; i++ {
 		selected = append(selected, planreview.Concern{
@@ -5944,6 +5946,7 @@ func TestRouteAcceptanceFixupPass_AcceptanceOnlyOverBudgetStillDispatches(t *tes
 	if payload["concern_bodies_truncated"] != true {
 		t.Errorf("concern_bodies_truncated = %v, want true", payload["concern_bodies_truncated"])
 	}
+	requireAcceptanceRoute(t, s, au, runID, implementStageID, []uuid.UUID{})
 }
 
 // TestRouteAcceptanceFixupPass_TrustedOverflowExemptOnAcceptancePass (#4284
@@ -5954,7 +5957,8 @@ func TestRouteAcceptanceFixupPass_AcceptanceOnlyOverBudgetStillDispatches(t *tes
 // Counterfactual: drop the AcceptanceStageID exemption from fixupStageAs and
 // this returns fixup_concerns_overflow → RED.
 func TestRouteAcceptanceFixupPass_TrustedOverflowExemptOnAcceptancePass(t *testing.T) {
-	s, rr, _, _, _, runID, implementStageID, _, acceptanceStageID, _ := newAcceptanceTriageServer(t)
+	s, rr, _, au, _, runID, implementStageID, _, acceptanceStageID, _ := newAcceptanceTriageServer(t)
+	s.cfg.AuditRepo = &fixupAuditReadback{auditFake: au}
 	selected := []planreview.Concern{{
 		Severity: planreview.SeverityHigh, Category: "acceptance", Note: "criterion failed",
 		Provenance: planreview.ConcernProvenanceAcceptance,
@@ -5974,6 +5978,7 @@ func TestRouteAcceptanceFixupPass_TrustedOverflowExemptOnAcceptancePass(t *testi
 	if got := rr.getStages[implementStageID].State; got != run.StageStatePending {
 		t.Errorf("implement state = %q, want pending (dispatched)", got)
 	}
+	requireAcceptanceRoute(t, s, au, runID, implementStageID, ids)
 }
 
 // TestFixupRouteFit_AcceptanceExemptFromEnforcedFit isolates the provenance
@@ -6922,4 +6927,832 @@ func TestFixupStage_InfraParkedAcceptance_TriggerAppendFailureMovesNothing(t *te
 	if acc.FailureCategory == nil || *acc.FailureCategory != run.FailureC {
 		t.Errorf("acceptance category = %v, want C (park intact)", acc.FailureCategory)
 	}
+}
+
+// fixupAuditReadback retains the actual producer's actor and assigns sequence
+// numbers before filtering by category. auditFake owns all writes, including
+// failure injection. Its stampSequence ignores the seeded history.
+type fixupAuditReadback struct {
+	*auditFake
+	reads []string
+	block string
+}
+
+func (a *fixupAuditReadback) ListForRun(_ context.Context, id uuid.UUID) ([]*audit.Entry, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var rows []*audit.Entry
+	var seq int64
+	for _, e := range a.seeded {
+		if e.RunID != nil && *e.RunID == id {
+			copy := *e
+			rows = append(rows, &copy)
+			seq = max(seq, e.Sequence)
+		}
+	}
+	for _, p := range a.appended {
+		if p.RunID != id {
+			continue
+		}
+		seq++
+		rows = append(rows, &audit.Entry{
+			RunID: &p.RunID, StageID: p.StageID, Timestamp: p.Timestamp, Sequence: seq,
+			Category: p.Category, Payload: p.Payload, ActorKind: p.ActorKind, ActorSubject: p.ActorSubject,
+		})
+	}
+	return rows, nil
+}
+
+func (a *fixupAuditReadback) ListForRunByCategory(ctx context.Context, id uuid.UUID, cat string) ([]*audit.Entry, error) {
+	a.mu.Lock()
+	a.reads = append(a.reads, cat)
+	a.mu.Unlock()
+	if a.block == cat {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if a.listByCategoryErr != nil || cat == a.listByCategoryErrCategory {
+		return a.auditFake.ListForRunByCategory(ctx, id, cat)
+	}
+	rows, err := a.ListForRun(ctx, id)
+	return slices.DeleteFunc(rows, func(e *audit.Entry) bool { return e.Category != cat }), err
+}
+
+func requireFixupRoute(t *testing.T, a fixupAdvisory, want fixupRef, state run.StageState, ids []uuid.UUID) {
+	t.Helper()
+	if len(a.Routes) != 1 || !slices.Equal(a.refs(), []fixupRef{want}) {
+		t.Fatalf("routes = %+v, want one with %+v", a.Routes, want)
+	}
+	r := a.Routes[0]
+	if r.StageState != state || r.StageType != run.StageTypeImplement || r.ConcernIDs == nil || !slices.Equal(r.ConcernIDs, ids) {
+		t.Fatalf("route = %+v, want implement %s with ordered IDs %v", r, state, ids)
+	}
+	wire, err := json.Marshal(r)
+	if err != nil || (len(ids) == 0 && !bytes.Contains(wire, []byte(`"concern_ids":[]`))) {
+		t.Fatalf("ID-less pass must report []: %s (%v)", wire, err)
+	}
+}
+
+func requireFixupActor(t *testing.T, kind *audit.ActorKind, subject *string, want audit.ActorKind, name string) {
+	t.Helper()
+	if kind == nil || *kind != want || subject == nil || *subject != name {
+		t.Fatalf("lost trigger identity, want %s %s", want, name)
+	}
+}
+
+func requireAcceptanceRoute(t *testing.T, s *Server, au *auditFake, rid, sid uuid.UUID, ids []uuid.UUID) {
+	t.Helper()
+	if s.cfg.ConcernRepo != nil {
+		t.Fatal("expected no concern store")
+	}
+	p := auditEntry(t, au, CategoryStageFixupTriggered)
+	requireFixupActor(t, p.ActorKind, p.ActorSubject, audit.ActorUser, "system:acceptance-triage")
+	rows, err := s.cfg.AuditRepo.ListForRunByCategory(t.Context(), rid, CategoryStageFixupTriggered)
+	if err != nil || len(rows) != 1 || rows[0].Sequence <= 0 {
+		t.Fatalf("trigger readback = %v, %v", rows, err)
+	}
+	requireFixupRoute(t, s.sampleFixupAdvisory(t.Context(), rid), fixupRef{StageID: sid, TriggerSequence: rows[0].Sequence,
+		Phase: "queued", ActorKind: audit.ActorUser, ActorSubject: "system:acceptance-triage"}, run.StageStatePending, ids)
+}
+
+func TestFixupTriggerReadback(t *testing.T) {
+	s, repo, au := fixupServer(t)
+	st := seedImplementGateStage(repo)
+	st.State = run.StageStatePending
+	foreign := uuid.New()
+	au.seeded = []*audit.Entry{{RunID: &st.RunID, Category: "seed", Sequence: 80}, {RunID: &foreign, Sequence: 999}, {RunID: &st.RunID, Category: "seed", Sequence: 7}}
+	a := &fixupAuditReadback{auditFake: au}
+	s.cfg.AuditRepo = a
+	au.appendErrCategory = "refused"
+	appendRow := func(id uuid.UUID, cat string, kind audit.ActorKind, name string) {
+		t.Helper()
+		_, err := a.AppendChained(t.Context(), audit.ChainAppendParams{RunID: id, StageID: &st.ID, Timestamp: time.Now().UTC(),
+			Category: cat, ActorKind: &kind, ActorSubject: &name, Payload: []byte(`{"concern_ids":[]}`)})
+		if (err != nil) != (cat == "refused") {
+			t.Fatalf("append %s: %v", cat, err)
+		}
+	}
+	appendRow(st.RunID, CategoryStageFixupTriggered, audit.ActorUser, "github:first")
+	appendRow(st.RunID, "refused", audit.ActorSystem, "refused")
+	appendRow(foreign, CategoryStageFixupTriggered, audit.ActorSystem, "other")
+	appendRow(st.RunID, "review", audit.ActorUser, "github:reviewer")
+	appendRow(st.RunID, CategoryStageFixupTriggered, audit.ActorAgent, "operator-agent/second")
+	all, err := a.ListForRun(t.Context(), st.RunID)
+	if err != nil || len(all) != 5 || all[0].Sequence != 80 || all[1].Sequence != 7 || all[3].Category != "review" || all[3].Sequence != 82 {
+		t.Fatalf("run history = %v, %v", all, err)
+	}
+	rows, err := a.ListForRunByCategory(t.Context(), st.RunID, CategoryStageFixupTriggered)
+	if err != nil || len(rows) != 2 || len(au.appended) != 4 {
+		t.Fatalf("readback = %v, appends %d, %v", rows, len(au.appended), err)
+	}
+	for i, want := range []fixupRef{
+		{ActorKind: audit.ActorUser, ActorSubject: "github:first", TriggerSequence: 81},
+		{ActorKind: audit.ActorAgent, ActorSubject: "operator-agent/second", TriggerSequence: 83},
+	} {
+		p := au.appended[i*3]
+		requireFixupActor(t, p.ActorKind, p.ActorSubject, want.ActorKind, want.ActorSubject)
+		for _, e := range []*audit.Entry{rows[i], all[2+i*2]} {
+			requireFixupActor(t, e.ActorKind, e.ActorSubject, want.ActorKind, want.ActorSubject)
+			if e.Sequence != want.TriggerSequence || e.RunID == nil || *e.RunID != st.RunID || e.StageID == nil || *e.StageID != st.ID ||
+				e.Timestamp != p.Timestamp || e.Category != CategoryStageFixupTriggered || !bytes.Equal(e.Payload, p.Payload) {
+				t.Fatalf("readback = %+v, want append %+v at %d", e, p, want.TriggerSequence)
+			}
+		}
+	}
+	requireFixupRoute(t, s.sampleFixupAdvisory(t.Context(), st.RunID), fixupRef{StageID: st.ID, TriggerSequence: 83,
+		ActorKind: audit.ActorAgent, ActorSubject: "operator-agent/second", Phase: "queued"}, st.State, []uuid.UUID{})
+}
+
+func TestAutoDriveFixupAdvisoryHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		name, code                      string
+		trigger, recovered, attribution int
+	}{
+		{"delegated", "", 1, 0, 1},
+		{"budget", "", 0, 0, 0},
+		{"trigger", "auto_drive_dispatch_failed", 0, 0, 0},
+		{"reopen", "auto_drive_dispatch_failed", 1, 1, 0},
+		{"supplementary", "auto_drive_record_failed", 1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, repo, au, cr := newAutoDriveServer(t)
+			rid, impl := seedRouteFixupReady(t, s, repo, au, cr)
+			s.cfg.AuditRepo = &fixupAuditReadback{auditFake: au}
+			seedOpenConcern(t, cr, rid, impl.ID, concern.StageKindImplement, "medium", "scope", "second")
+			rows, err := cr.ListOpenByRun(t.Context(), rid)
+			if err != nil || len(rows) != 2 {
+				t.Fatalf("seed concerns = %v, %v", rows, err)
+			}
+			ids := []uuid.UUID{rows[0].ID, rows[1].ID}
+			const secret = "private-store-error"
+			au.appendErrCategoryErr = errors.New(secret)
+			switch tc.name {
+			case "budget":
+				seedFixupPass(t, au, rid, impl.ID, 1)
+				seedFixupPushedSeq(au, rid, impl.ID, 1001)
+			case "trigger":
+				au.appendErrCategory = CategoryStageFixupTriggered
+			case "reopen":
+				repo.transitionStageErr = errors.New(secret)
+			case "supplementary":
+				au.appendErrCategory = CategoryRunAutoDriven
+			}
+			id := autoDriveFixupCapableIdentity()
+			w := autoDrivePost(t, s, requestID(http.HandlerFunc(s.handleAutoDrive)).ServeHTTP, rid, "", "{}", id)
+			if tc.code != "" {
+				var env errorEnvelope
+				if w.Code != 500 || json.Unmarshal(w.Body.Bytes(), &env) != nil || env.Error.Code != tc.code ||
+					env.Error.ErrorRef == "" || env.Error.ErrorRef != w.Header().Get("X-Request-ID") || strings.Contains(w.Body.String(), secret) {
+					t.Fatalf("want redacted 500 %s with error_ref, got %d %s", tc.code, w.Code, w.Body.String())
+				}
+			} else {
+				var out autoDriveResponse
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Action != "route_fixup" || out.Paged ||
+					out.Acted != (tc.name == "delegated") || out.DecisionRequired != (tc.name == "budget") || (out.DecisionRequired && out.DecisionState != "fixup_budget_exhausted") {
+					t.Fatalf("auto-drive = %d %s", w.Code, w.Body.String())
+				}
+			}
+			for cat, n := range map[string]int{CategoryStageFixupTriggered: tc.trigger, CategoryStageFixupRecovered: tc.recovered, CategoryRunAutoDriven: tc.attribution} {
+				if got := countAudit(au, cat); got != n {
+					t.Fatalf("%s appends = %d, want %d", cat, got, n)
+				}
+			}
+			if tc.attribution != 0 {
+				p, fields := autoDrivenActRow(t, au)
+				requireFixupActor(t, p.ActorKind, p.ActorSubject, audit.ActorAgent, id.Subject)
+				if fields["action"] != "route_fixup" || fields["delegated_rule"] != "convergent_concerns" {
+					t.Fatalf("attribution = %v", fields)
+				}
+			}
+			if tc.trigger != 0 {
+				p := auditEntry(t, au, CategoryStageFixupTriggered)
+				requireFixupActor(t, p.ActorKind, p.ActorSubject, audit.ActorAgent, "operator-agent/campaign")
+				payload := latestFixupTriggeredPayload(t, au)
+				if p.RunID != rid || p.StageID == nil || *p.StageID != impl.ID || payload["delegated"] != "convergent_concerns" ||
+					!slices.Equal(payloadStrings(t, payload, "concern_ids"), []string{ids[0].String(), ids[1].String()}) {
+					t.Fatalf("trigger = %+v", payload)
+				}
+			}
+			if tc.recovered != 0 {
+				p := auditEntry(t, au, CategoryStageFixupRecovered)
+				if p.RunID != rid || p.StageID == nil || *p.StageID != impl.ID || !bytes.Contains(p.Payload, []byte(`"delivered_nothing":true`)) {
+					t.Fatalf("recovery = %s", p.Payload)
+				}
+			}
+			a := s.sampleFixupAdvisory(t.Context(), rid)
+			st, err := repo.GetStage(t.Context(), impl.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			landed := tc.trigger > tc.recovered
+			for _, row := range rows {
+				if (landed && row.State != concern.StateAddressedPending) || (!landed && row.State != concern.StateRaised) {
+					t.Fatalf("concern = %s, landed=%v", row.State, landed)
+				}
+			}
+			if !landed {
+				if st.State != run.StageStateAwaitingApproval || a.warning() != "" || len(a.Routes) != 0 {
+					t.Fatalf("unopened pass: %s %+v", st.State, a)
+				}
+				return
+			}
+			requireFixupRoute(t, a, fixupRef{StageID: impl.ID, TriggerSequence: 4, Phase: "dispatched", ActorKind: audit.ActorAgent,
+				ActorSubject: "operator-agent/campaign", Delegated: "convergent_concerns"}, run.StageStateDispatched, ids)
+		})
+	}
+	t.Run("manual queued refusal", func(t *testing.T) {
+		s, repo, au := fixupServer(t)
+		st := seedImplementGateStage(repo)
+		st.State = run.StageStatePending
+		seedConcernsReview(au, st, planreview.Concern{Severity: planreview.SeverityMedium, Category: "scope", Note: "drift"})
+		w := postFixup(t, s, st.ID, fixupRequest{Concerns: []int{0}})
+		if w.Code != 422 || !strings.Contains(w.Body.String(), "fixup_not_applicable") || st.State != run.StageStatePending || countAudit(au, CategoryStageFixupTriggered) != 0 {
+			t.Fatalf("queued request = %d %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+type advisoryFixture struct {
+	s         *Server
+	repo      *approvalRunRepo
+	au        *fixupAuditReadback
+	rn        *run.Run
+	first, st *run.Stage
+	row       *concern.Concern
+	trigger   *audit.Entry
+}
+
+func newAdvisoryFixture(t *testing.T) advisoryFixture {
+	t.Helper()
+	s, repo, au := fixupServer(t)
+	first := seedImplementGateStage(repo)
+	first.State = run.StageStateRunning
+	st := repo.seedSiblingStage(first.RunID, run.StageTypeImplement, run.ExecutorAgent, run.StageStateRunning)
+	st.Sequence = 2
+	rb := &fixupAuditReadback{auditFake: au}
+	s.cfg.AuditRepo = rb
+	row := &concern.Concern{ID: uuid.New(), RunID: st.RunID, StageID: st.ID, StageKind: concern.StageKindImplement}
+	e := advisoryTrigger(st, 10, []uuid.UUID{row.ID})
+	au.seeded = []*audit.Entry{e}
+	return advisoryFixture{s, repo, rb, repo.runs[st.RunID], first, st, row, e}
+}
+
+func advisoryTrigger(st *run.Stage, seq int64, ids []uuid.UUID) *audit.Entry {
+	user, subject := audit.ActorUser, "github:submitter"
+	payload, _ := json.Marshal(map[string]any{"concern_ids": ids, "stage_id": st.ID, "reason": "private-note", "actor_subject": "wrong-actor"})
+	return &audit.Entry{RunID: &st.RunID, StageID: &st.ID, Sequence: seq, Category: CategoryStageFixupTriggered,
+		ActorKind: &user, ActorSubject: &subject, Payload: payload}
+}
+
+func (f advisoryFixture) read(t *testing.T) fixupAdvisory {
+	t.Helper()
+	return f.s.resolveFixupAdvisory(t.Context(), f.rn, nil, nil)
+}
+
+func (f advisoryFixture) event(cat string, seq int64) *audit.Entry {
+	e := &audit.Entry{RunID: &f.rn.ID, StageID: &f.st.ID, Category: cat, Sequence: seq, Payload: []byte(`{}`)}
+	f.au.seeded = append(f.au.seeded, e)
+	return e
+}
+
+func requireNoFixupWarning(t *testing.T, a fixupAdvisory) {
+	t.Helper()
+	if a.warning() != "" || a.Routes != nil || a.refs() != nil {
+		t.Fatalf("unexpected warning %q or routes %+v", a.warning(), a.Routes)
+	}
+}
+
+func requireFixupWarning(t *testing.T, a fixupAdvisory, parts ...string) {
+	t.Helper()
+	w := a.warning()
+	if !strings.HasPrefix(w, "WARNING — ") || len(w) > 640 || strings.ContainsAny(w, "\r\n\t") {
+		t.Fatalf("missing or unbounded warning: %q", w)
+	}
+	for _, part := range append(parts, "Pre-action", "move the head", "Wait for settlement", "refresh and verify the PR head", "reread gate-view", "before waiving, rebasing or approving") {
+		if !strings.Contains(w, part) {
+			t.Fatalf("missing %q in %q", part, w)
+		}
+	}
+}
+
+func TestFixupAdvisoryWindows(t *testing.T) {
+	for _, mode := range []string{"manual", "delegated"} {
+		for state, phase := range map[run.StageState]string{"pending": "queued", "awaiting_host_dispatch": "queued", "dispatched": "dispatched", "running": "running"} {
+			t.Run(mode+"/"+string(state), func(t *testing.T) {
+				f := newAdvisoryFixture(t)
+				f.st.State = state
+				ids := []uuid.UUID{uuid.MustParse("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"), uuid.MustParse("11111111-1111-4111-8111-111111111111")}
+				f.row.ID = ids[1]
+				want := fixupRef{StageID: f.st.ID, TriggerSequence: 10, Phase: phase, ActorKind: audit.ActorUser, ActorSubject: "github:submitter"}
+				if mode == "delegated" {
+					want.ActorKind, want.ActorSubject, want.Delegated = audit.ActorAgent, "operator-agent/campaign", "convergent_concerns"
+				}
+				kind, actor := want.ActorKind, want.ActorSubject
+				f.trigger.ActorKind, f.trigger.ActorSubject = &kind, &actor
+				f.trigger.Payload, _ = json.Marshal(map[string]any{"concern_ids": ids, "delegated": want.Delegated, "operator_concern_id": ids[1], "actor_subject": "wrong-actor", "reason": "private-note"})
+				decoy := advisoryTrigger(f.first, 11, ids)
+				*decoy.ActorSubject = "github:decoy"
+				f.au.seeded = append(f.au.seeded, decoy, advisoryTrigger(f.st, 4, []uuid.UUID{uuid.New()}))
+				f.event(CategoryFixupPushed, 12).StageID = &f.first.ID
+				for i := range 55 {
+					f.event("unrelated", int64(20+i))
+				}
+				a := f.read(t)
+				requireFixupRoute(t, a, want, state, ids)
+				requireFixupWarning(t, a, phase+" implement fix-up "+f.st.ID.String(), "trigger 10 by "+actor, want.Delegated, "2 routed")
+				if (phase == "queued") != strings.Contains(a.warning(), "Dispatch") {
+					t.Fatalf("dispatch advice: %s", a.warning())
+				}
+				if ref := a.match(f.row); ref == nil || *ref != want {
+					t.Fatalf("pending match = %+v", ref)
+				}
+				if refs := a.forConcerns(f.row, f.row).refs(); !slices.Equal(refs, []fixupRef{want}) {
+					t.Fatalf("batch refs = %+v", refs)
+				}
+				for _, change := range []func(*concern.Concern){
+					func(c *concern.Concern) { c.RunID = uuid.New() },
+					func(c *concern.Concern) { c.StageID = f.first.ID },
+					func(c *concern.Concern) { c.StageKind = concern.StageKindPlan },
+					func(c *concern.Concern) { c.ID = uuid.New() },
+				} {
+					miss := *f.row
+					change(&miss)
+					requireNoFixupWarning(t, a.forConcerns(&miss))
+					if a.match(&miss) != nil {
+						t.Fatal("unrelated row matched")
+					}
+				}
+			})
+		}
+	}
+	t.Run("simultaneous and preloaded", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		first := advisoryTrigger(f.first, 2, []uuid.UUID{uuid.New()})
+		preloaded := map[string][]*audit.Entry{CategoryStageFixupTriggered: {f.trigger, first}, CategoryFixupPushed: nil}
+		a := f.s.resolveFixupAdvisory(t.Context(), f.rn, preloaded, []string{"implement_reviewed"})
+		if len(a.Routes) != 2 || a.Routes[0].StageID != f.first.ID || a.Routes[1].StageID != f.st.ID {
+			t.Fatalf("trigger order = %+v", a.Routes)
+		}
+		requireFixupWarning(t, a, f.first.ID.String(), "1 other route")
+		seen := map[string]bool{}
+		for _, cat := range f.au.reads {
+			if _, loaded := preloaded[cat]; loaded || seen[cat] {
+				t.Fatalf("repeated read: %v", f.au.reads)
+			}
+			seen[cat] = true
+		}
+	})
+	t.Run("only surviving stages", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		spy := newWstCountingRunRepo(f.repo)
+		spy.armed = true
+		f.s.cfg.RunRepo = spy
+		f.au.seeded = append(f.au.seeded, advisoryTrigger(f.first, 11, []uuid.UUID{f.row.ID}))
+		f.event(CategoryStageFixupRecovered, 12).StageID = &f.first.ID
+		a := f.read(t)
+		// The action may race settlement or a stage transition, but the
+		// already sampled response must retain the checked tuple.
+		f.event(CategoryFixupNoChanges, 13)
+		f.st.State = run.StageStateSucceeded
+		if ref := a.match(f.row); ref == nil || ref.Phase != "running" || ref.TriggerSequence != 10 {
+			t.Fatalf("sample changed: %+v", a)
+		}
+		requireNoFixupWarning(t, f.read(t))
+		if len(spy.getRun) != 0 || len(spy.stages) != 0 || len(spy.getStage) != 1 || spy.getStage[f.st.ID] != 1 {
+			t.Fatalf("unexpected run reads %v, inventory %v, stages %v", spy.getRun, spy.stages, spy.getStage)
+		}
+	})
+	t.Run("preload wrong category", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		f.trigger.Category = "implement_reviewed"
+		requireNoFixupWarning(t, f.s.resolveFixupAdvisory(t.Context(), f.rn, map[string][]*audit.Entry{CategoryStageFixupTriggered: {f.trigger}}, nil))
+	})
+	t.Run("minted once", func(t *testing.T) {
+		s, repo, au, cr := fixupServerWithConcerns(t)
+		s.cfg.AuditRepo = &fixupAuditReadback{auditFake: au}
+		st := seedImplementGateStage(repo)
+		w := postFixup(t, s, st.ID, fixupRequest{OperatorConcern: "fix the boundary", Reason: "operator"})
+		rows, err := cr.ListByRun(t.Context(), st.RunID)
+		if w.Code != 200 || err != nil || len(rows) != 1 || rows[0].State != concern.StateAddressedPending {
+			t.Fatalf("mint: %s %v %v", w.Body, rows, err)
+		}
+		a := s.sampleFixupAdvisory(t.Context(), st.RunID)
+		if len(a.Routes) != 1 || !slices.Equal(a.Routes[0].ConcernIDs, []uuid.UUID{rows[0].ID}) || a.match(rows[0]) == nil {
+			t.Fatalf("minted ID = %s, routes = %+v", rows[0].ID, a.Routes)
+		}
+	})
+	for name, rule := range map[string]string{"positional": "", "D6": "merge_candidate_verify_failed"} {
+		t.Run(name, func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			f.trigger.Payload, _ = json.Marshal(map[string]any{"concern_ids": []string{}, "selected_indices": []int{0}, "delegated": rule})
+			a := f.read(t)
+			requireFixupRoute(t, a, fixupRef{StageID: f.st.ID, TriggerSequence: 10, Phase: "running", ActorKind: audit.ActorUser, ActorSubject: "github:submitter", Delegated: rule}, f.st.State, []uuid.UUID{})
+			requireFixupWarning(t, a, rule)
+			requireNoFixupWarning(t, a.forConcerns(f.row))
+		})
+	}
+	for _, cat := range []string{"first_attempt", "stage_retried", "fan_in", CategoryStageConflictResolutionTriggered, CategoryStageMergeCandidateVerifyTriggered} {
+		t.Run(cat, func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			f.trigger.Category = cat
+			spy := newWstCountingRunRepo(f.repo)
+			spy.armed = true
+			f.s.cfg.RunRepo = spy
+			requireNoFixupWarning(t, f.s.sampleFixupAdvisory(t.Context(), f.rn.ID))
+			if len(spy.getRun)+len(spy.getStage)+len(spy.stages) != 0 {
+				t.Fatal("empty history touched run storage")
+			}
+			if !slices.Equal(f.au.reads, []string{CategoryStageFixupTriggered}) {
+				t.Fatalf("empty history reads = %v", f.au.reads)
+			}
+		})
+	}
+}
+
+func TestFixupAdvisorySettlement(t *testing.T) {
+	for _, cat := range []string{CategoryFixupPushed, CategoryFixupNoChanges, CategoryStageFixupRecovered} {
+		for _, when := range []string{"later", "unreadable detail", "earlier", "equal", "sibling", "foreign", "unbound"} {
+			t.Run(cat+"/"+when, func(t *testing.T) {
+				f := newAdvisoryFixture(t)
+				e := f.event(cat, 11)
+				switch when {
+				case "unreadable detail":
+					e.Payload = []byte("{")
+				case "earlier":
+					e.Sequence = 9
+				case "equal":
+					e.Sequence = 10
+				case "sibling":
+					e.StageID = &f.first.ID
+				case "foreign":
+					id := uuid.New()
+					e.RunID = &id
+				case "unbound":
+					e.StageID = nil
+				}
+				// Preload directly so a foreign outcome actually reaches the resolver.
+				a := f.s.resolveFixupAdvisory(t.Context(), f.rn, map[string][]*audit.Entry{cat: {e}}, nil)
+				if when == "later" || when == "unreadable detail" {
+					requireNoFixupWarning(t, a)
+				} else if a.match(f.row) == nil {
+					t.Fatalf("wrong window consumed by %s: %+v", when, a)
+				}
+			})
+		}
+	}
+	t.Run("push before recovery then fresh pass", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		f.event(CategoryStageFixupRecovered, 12)
+		f.event(CategoryFixupPushed, 11)
+		requireNoFixupWarning(t, f.read(t))
+		if slices.Contains(f.au.reads, CategoryStageConflictResolutionTriggered) {
+			t.Fatalf("read competitors after settlement: %v", f.au.reads)
+		}
+		h := f.s.loadGateViewHistory(t.Context(), f.rn.ID, &gateViewResponse{})
+		if o, ok := earliestOutcomeAfter(h.outcomes, &f.st.ID, 10); !ok || o.outcome != "pushed" || o.sequence != 11 {
+			t.Fatalf("first outcome = %+v", o)
+		}
+		f.au.seeded = append(f.au.seeded, advisoryTrigger(f.st, 13, []uuid.UUID{f.row.ID}))
+		if ref := f.read(t).match(f.row); ref == nil || ref.TriggerSequence != 13 {
+			t.Fatalf("fresh trigger = %+v", ref)
+		}
+	})
+	for _, tc := range []struct {
+		name                string
+		marker, verify, ref int64
+		sibling             bool
+	}{
+		{"confirmed", 11, 12, 10, false}, {"marker alone", 11, 0, 10, false},
+		{"wrong sequence", 11, 12, 9, false}, {"wrong stage", 11, 12, 10, true}, {"reversed", 12, 11, 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			sid := f.st.ID
+			if tc.sibling {
+				sid = f.first.ID
+			}
+			seedSupersessionMarker(f.au.auditFake, f.rn.ID, sid, tc.marker, tc.ref)
+			if tc.verify != 0 {
+				seedConversionTrigger(f.au.auditFake, f.rn.ID, sid, tc.verify, tc.ref)
+				// Consume the independent verify pass to isolate supersession.
+				f.event(CategoryMergeCandidateVerified, 13).StageID = &sid
+			}
+			a := f.read(t)
+			if tc.name == "confirmed" {
+				requireNoFixupWarning(t, a)
+			} else if a.match(f.row) == nil {
+				t.Fatalf("inert conversion spent trigger: %+v", a)
+			}
+		})
+	}
+	for _, cat := range []string{CategoryDispatchReaperFailed, "stage_dispatched", "implement_reviewed", "approval_submitted", CategoryAcceptanceOutcomeRecorded, CategoryBranchRebased} {
+		t.Run(cat, func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			f.event(cat, 11)
+			if f.read(t).match(f.row) == nil {
+				t.Fatalf("%s closed the pass", cat)
+			}
+		})
+	}
+	for state, phase := range map[run.StageState]string{"awaiting_scope_decision": "paused", "failed": "stopped", "succeeded": "unknown", "awaiting_approval": "unknown", "superseded": "", "cancelled": ""} {
+		t.Run("stage "+string(state), func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			f.st.State = state
+			reason := "inspection-only verify head refs/fishhawk/checkpoints/private"
+			f.st.FailureReason = &reason
+			a := f.read(t)
+			if phase == "" {
+				requireNoFixupWarning(t, a)
+				return
+			}
+			requireFixupWarning(t, a, phase)
+			if len(a.Routes) != 1 || a.Routes[0].StageState != state || a.Routes[0].Phase != phase || (a.match(f.row) != nil) != (phase == "paused") ||
+				strings.Contains(a.warning(), "inspection") || strings.Contains(a.warning(), "reverify") {
+				t.Fatalf("stage projection: %+v %s", a, a.warning())
+			}
+			if phase == "stopped" {
+				requireFixupWarning(t, a, "outcome unresolved", "status and recovery")
+				f.event("stage_retried", 11)
+				f.st.State = run.StageStatePending
+				if ref := f.read(t).match(f.row); ref == nil || ref.TriggerSequence != 10 || ref.Phase != "queued" {
+					t.Fatalf("retry lost trigger: %+v", ref)
+				}
+			}
+		})
+	}
+	for _, state := range []run.State{run.StateSucceeded, run.StateFailed, run.StateCancelled} {
+		t.Run("run "+string(state), func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			f.rn.State = state
+			requireNoFixupWarning(t, f.read(t))
+			requireNoFixupWarning(t, f.s.sampleFixupAdvisory(t.Context(), f.rn.ID))
+		})
+	}
+}
+
+func TestFixupAdvisoryGaps(t *testing.T) {
+	for _, cat := range []string{CategoryStageFixupTriggered, CategoryFixupPushed, CategoryFixupNoChanges, CategoryStageFixupRecovered,
+		CategoryStageFixupSuperseded, CategoryStageMergeCandidateVerifyTriggered, CategoryMergeCandidateVerified,
+		CategoryStageConflictResolutionTriggered, CategoryStageConflictResolutionFailed, CategoryConflictResolutionPushed} {
+		t.Run("read "+cat, func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			if cat == CategoryMergeCandidateVerified {
+				seedConversionTrigger(f.au.auditFake, f.rn.ID, f.st.ID, 5, 0)
+				f.event(cat, 6)
+			}
+			f.au.listByCategoryErrCategory = cat
+			a := f.read(t)
+			requireFixupWarning(t, a, "incomplete", "status and recovery")
+			if a.match(f.row) != nil || strings.Contains(a.warning(), "injected") || !slices.Contains(f.au.reads, cat) {
+				t.Fatalf("category %s failure: %+v", cat, a)
+			}
+			if cat == CategoryStageFixupTriggered {
+				if len(a.Routes) != 0 || len(f.au.reads) != 1 {
+					t.Fatalf("trigger read failed: %+v %v", a, f.au.reads)
+				}
+			} else {
+				requireFixupWarning(t, a, f.st.ID.String(), "trigger 10", "github:submitter")
+				if len(a.Routes) != 1 || a.Routes[0].Phase != "unknown" || !slices.Equal(a.Routes[0].ConcernIDs, []uuid.UUID{f.row.ID}) {
+					t.Fatalf("lost independent evidence: %+v", a)
+				}
+			}
+		})
+	}
+	t.Run("gate gap", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		a := f.s.resolveFixupAdvisory(t.Context(), f.rn, nil, []string{CategoryFixupPushed})
+		requireFixupWarning(t, a, "incomplete", "trigger 10")
+		if slices.Contains(f.au.reads, CategoryFixupPushed) || a.match(f.row) != nil {
+			t.Fatalf("read through a gate gap: %v", f.au.reads)
+		}
+	})
+	t.Run("timeout", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		f.au.block = CategoryFixupPushed
+		ctx, cancel := context.WithTimeout(t.Context(), timescale.D(3*time.Second))
+		defer cancel()
+		a := f.s.sampleFixupAdvisory(ctx, f.rn.ID)
+		requireFixupWarning(t, a, "incomplete", "trigger 10")
+		if ctx.Err() != nil || a.match(f.row) != nil {
+			t.Fatalf("consumed request deadline or confirmed despite timeout: %v %+v", ctx.Err(), a)
+		}
+	})
+	for _, cat := range []string{CategoryStageMergeCandidateVerifyTriggered, CategoryStageConflictResolutionTriggered} {
+		for _, outcome := range []string{"live", "malformed", "half populated", "zero sequence", "sibling", "earlier outcome", "sibling outcome", CategoryMergeCandidateVerified, CategoryStageConflictResolutionFailed, CategoryConflictResolutionPushed} {
+			if (outcome == CategoryMergeCandidateVerified && cat != CategoryStageMergeCandidateVerifyTriggered) ||
+				((outcome == CategoryStageConflictResolutionFailed || outcome == CategoryConflictResolutionPushed) && cat != CategoryStageConflictResolutionTriggered) {
+				continue
+			}
+			t.Run(cat+"/"+outcome, func(t *testing.T) {
+				f := newAdvisoryFixture(t)
+				e := f.event(cat, 4)
+				e.Payload = []byte(`{"branch":"b","base_ref":"main","expected_head_sha":"head","cause":"base_advance","verify_command":"verify"}`)
+				switch outcome {
+				case "zero sequence":
+					e.Sequence = 0
+				case "sibling outcome":
+					f.event(CategoryMergeCandidateVerified, 5).StageID = &f.first.ID
+					f.event(CategoryConflictResolutionPushed, 5).StageID = &f.first.ID
+				case "malformed":
+					e.Payload = []byte("{")
+				case "half populated":
+					e.Payload = []byte("{}")
+				case "earlier outcome":
+					f.event(CategoryMergeCandidateVerified, 3)
+					f.event(CategoryConflictResolutionPushed, 3)
+				case "sibling":
+					e.StageID = &f.first.ID
+				case CategoryMergeCandidateVerified, CategoryStageConflictResolutionFailed, CategoryConflictResolutionPushed:
+					f.event(outcome, 4)
+				}
+				a := f.read(t)
+				if outcome == "sibling" || outcome == CategoryMergeCandidateVerified || outcome == CategoryStageConflictResolutionFailed || outcome == CategoryConflictResolutionPushed {
+					if a.match(f.row) == nil {
+						t.Fatalf("spent or unrelated competitor: %+v", a)
+					}
+				} else {
+					requireFixupWarning(t, a, "incomplete", f.st.ID.String())
+					if a.match(f.row) != nil {
+						t.Fatal("competing pass claimed pending")
+					}
+				}
+			})
+		}
+	}
+	for _, name := range []string{"no audit", "no run repo", "run read", "wrong run row", "invalid run state", "invalid stage state", "stage error", "missing stage", "wrong run", "wrong stage", "wrong type",
+		"unbound stage", "zero stage", "unbound run", "nil entry", "zero sequence", "negative sequence", "missing kind", "bad kind", "missing subject", "empty subject",
+		"malformed newest", "payload stage mismatch", "payload stage null", "payload stage invalid", "absent IDs", "null IDs", "invalid IDs", "null ID", "zero ID", "duplicate IDs",
+		"credential subject", "credential rule", "fishhawk token", "multiline subject", "multiline rule", "escaped subject", "escaped rule", "long subject", "long rule"} {
+		t.Run(name, func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			e := f.trigger
+			secret := "ghp_" + strings.Repeat("x", 36)
+			unsafe := "private-note\n\tother"
+			escaped := strings.Repeat("\"\\", 1024)
+			long := strings.Repeat("a", 81)
+			var rule string
+			var preload map[string][]*audit.Entry
+			switch name {
+			case "no audit":
+				f.s.cfg.AuditRepo = nil
+			case "no run repo":
+				f.s.cfg.RunRepo = nil
+			case "run read":
+				delete(f.repo.runs, f.rn.ID)
+			case "wrong run row":
+				f.repo.runs[f.rn.ID] = &run.Run{ID: uuid.New(), State: run.StateRunning}
+			case "invalid run state":
+				f.rn.State = "private-note"
+			case "invalid stage state":
+				f.st.State = "private-note"
+			case "stage error":
+				f.repo.getErr = errors.New("private-store-error")
+			case "missing stage":
+				delete(f.repo.stages, f.st.ID)
+			case "wrong run", "wrong stage", "wrong type":
+				st := *f.st
+				switch name {
+				case "wrong run":
+					st.RunID = uuid.New()
+				case "wrong stage":
+					st.ID = uuid.New()
+				case "wrong type":
+					st.Type = run.StageTypePlan
+				}
+				f.repo.stages[f.st.ID] = &st
+			case "unbound stage":
+				e.StageID = nil
+			case "zero stage":
+				e.StageID = new(uuid.UUID)
+			case "unbound run":
+				e.RunID = nil
+				preload = map[string][]*audit.Entry{CategoryStageFixupTriggered: {e}}
+			case "nil entry":
+				preload = map[string][]*audit.Entry{CategoryStageFixupTriggered: {nil}}
+			case "zero sequence":
+				e.Sequence = 0
+			case "negative sequence":
+				e.Sequence = -1
+			case "missing kind":
+				e.ActorKind = nil
+			case "bad kind":
+				*e.ActorKind = "private-note"
+			case "missing subject":
+				e.ActorSubject = nil
+			case "empty subject":
+				*e.ActorSubject = ""
+			case "malformed newest":
+				e.Payload = []byte("{")
+				f.au.seeded = append(f.au.seeded, advisoryTrigger(f.st, 9, []uuid.UUID{f.row.ID}))
+			case "payload stage mismatch":
+				e.Payload = []byte(fmt.Sprintf(`{"stage_id":%q,"concern_ids":[%q]}`, f.first.ID, f.row.ID))
+			case "payload stage null":
+				e.Payload = []byte(`{"stage_id":null,"concern_ids":[]}`)
+			case "payload stage invalid":
+				e.Payload = []byte(`{"stage_id":"bad","concern_ids":[]}`)
+			case "absent IDs":
+				e.Payload = []byte(`{"selected_indices":[0],"concern_count":1}`)
+			case "null IDs":
+				e.Payload = []byte(`{"concern_ids":null}`)
+			case "invalid IDs":
+				e.Payload = []byte(fmt.Sprintf(`{"concern_ids":[%q,"bad"]}`, f.row.ID))
+			case "null ID":
+				e.Payload = []byte(`{"concern_ids":[null]}`)
+			case "zero ID":
+				e.Payload = []byte(`{"concern_ids":["00000000-0000-0000-0000-000000000000"]}`)
+			case "duplicate IDs":
+				e.Payload = advisoryTrigger(f.st, 10, []uuid.UUID{f.row.ID, f.row.ID}).Payload
+			case "credential subject":
+				*e.ActorSubject = secret
+			case "credential rule":
+				rule = secret
+			case "fishhawk token":
+				*e.ActorSubject = "fhk_private"
+			case "multiline subject":
+				*e.ActorSubject = unsafe
+			case "multiline rule":
+				rule = unsafe
+			case "escaped subject":
+				*e.ActorSubject = escaped
+			case "escaped rule":
+				rule = escaped
+			case "long subject":
+				*e.ActorSubject = long
+			case "long rule":
+				rule = long
+			}
+			if rule != "" {
+				e.Payload, _ = json.Marshal(map[string]any{"concern_ids": []uuid.UUID{f.row.ID}, "delegated": rule})
+			}
+			a := f.s.readFixupAdvisory(t.Context(), f.rn.ID, nil, preload, nil)
+			requireFixupWarning(t, a, "incomplete", "status and recovery")
+			if a.match(f.row) != nil {
+				t.Fatal("uncertainty became pending")
+			}
+			requireFixupWarning(t, a.forConcerns(f.row), "incomplete")
+			wire, _ := json.Marshal([]any{a.warning(), a.Routes, a.refs()})
+			for _, forbidden := range []string{secret, "fhk_private", "private-note", "private-store-error", "wrong-actor", long, `\"\\`, f.first.ID.String()} {
+				if bytes.Contains(wire, []byte(forbidden)) {
+					t.Fatalf("unsafe text leaked: %.300s", wire)
+				}
+			}
+			if name == "unbound stage" || name == "zero stage" {
+				requireFixupWarning(t, a, "Unbound fix-up trigger 10")
+				return
+			}
+			if name == "no audit" || name == "unbound run" || name == "nil entry" {
+				return
+			}
+			if len(a.Routes) != 1 || a.Routes[0].Phase != "unknown" || a.Routes[0].TriggerSequence != max(e.Sequence, 0) || a.Routes[0].StageID != f.st.ID {
+				t.Fatalf("lost trigger binding: %+v", a)
+			}
+			if e.Sequence <= 0 && (strings.Contains(a.warning(), "trigger ") || bytes.Contains(wire, []byte("trigger_sequence"))) {
+				t.Fatalf("invented sequence: %s", wire)
+			}
+			unknownIDs := name == "malformed newest" || strings.Contains(name, " ID") || strings.HasPrefix(name, "payload stage")
+			if bytes.Contains(wire, []byte("concern_ids")) == unknownIDs {
+				t.Fatalf("wrong membership on gap: %s", wire)
+			}
+			other := *f.row
+			other.StageID = f.first.ID
+			requireNoFixupWarning(t, a.forConcerns(&other))
+		})
+	}
+	t.Run("unsequenced trigger alongside settlement", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		f.au.seeded = append(f.au.seeded, advisoryTrigger(f.st, 0, []uuid.UUID{f.row.ID}))
+		f.event(CategoryFixupPushed, 12)
+		a := f.read(t)
+		requireFixupWarning(t, a, "incomplete", f.st.ID.String(), "trigger 10")
+		if a.match(f.row) != nil {
+			t.Fatal("unsequenced evidence was ignored")
+		}
+	})
+	t.Run("verify gap on one stage", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		f.au.seeded = append(f.au.seeded, advisoryTrigger(f.first, 2, []uuid.UUID{f.row.ID}))
+		seedConversionTrigger(f.au.auditFake, f.rn.ID, f.first.ID, 3, 0)
+		f.au.listByCategoryErrCategory = CategoryMergeCandidateVerified
+		a := f.read(t)
+		requireFixupWarning(t, a, "incomplete", f.st.ID.String())
+		if len(a.Routes) != 2 || a.Routes[0].Phase != "unknown" || a.match(f.row) == nil {
+			t.Fatalf("verify gap spread: %+v", a)
+		}
+	})
+	t.Run("uncertain sibling and known hit", func(t *testing.T) {
+		f := newAdvisoryFixture(t)
+		bad := advisoryTrigger(f.first, 3, nil)
+		f.au.seeded = append(f.au.seeded, bad)
+		other := *f.row
+		other.StageID = f.first.ID
+		a := f.read(t)
+		if len(a.Routes) != 2 || a.Routes[0].Phase != "unknown" || a.match(&other) != nil || a.match(f.row) == nil {
+			t.Fatalf("sibling facts lost: %+v", a)
+		}
+		requireFixupWarning(t, a.forConcerns(&other, f.row), "running implement fix-up "+f.st.ID.String(), "trigger 10", "incomplete", "1 other")
+		requireFixupWarning(t, a.forConcerns(&other), "incomplete", f.first.ID.String(), "trigger 3")
+		if strings.Contains(a.forConcerns(f.row).warning(), "incomplete") {
+			t.Fatal("gap leaked to unrelated stage")
+		}
+	})
 }
