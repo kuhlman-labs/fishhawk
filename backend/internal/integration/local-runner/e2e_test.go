@@ -1,7 +1,7 @@
 // Package localrunnere2e_test is the cross-component integration test
-// for the local-runner plan-stage loop: real backend HTTP server →
+// for the local-runner plan and acceptance loops: real backend HTTP server →
 // real Postgres → real fishhawk-runner binary → fake claude shim →
-// assertions on stage state and plan artifact. Catches the two
+// assertions on stage state, signed evidence and artifacts. Catches the two
 // regression classes from #419 (missing --plan-out and pending→
 // dispatched state-machine gap) that passed every prior unit-test gate.
 package localrunnere2e_test
@@ -27,6 +27,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/bundle"
@@ -37,6 +38,7 @@ import (
 	runpkg "github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 )
 
@@ -47,6 +49,7 @@ type localRunnerFixture struct {
 	url          string // httptest server URL
 	pool         *pgxpool.Pool
 	runRepo      runpkg.Repository
+	approvalRepo approval.Repository
 	artifactRepo artifact.Repository
 	auditRepo    audit.Repository
 	traceStore   *tracestore.MemStorage
@@ -116,7 +119,16 @@ func newLocalRunnerFixture(t *testing.T) *localRunnerFixture {
 // can never reach real credentials.
 func newLocalRunnerFixtureWithTokenProvider(t *testing.T, withTokenProvider bool) *localRunnerFixture {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	fx := newLocalRunnerBackend(t, withTokenProvider, nil)
+	fx.buildLocalRunner(t)
+	return fx
+}
+
+// Acceptance suites supply their own binaries and shims and observe only
+// the prompt and signed evidence endpoints of the real server.
+func newLocalRunnerBackend(t *testing.T, withTokenProvider bool, recorder *acceptanceRecorder) *localRunnerFixture {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(90*time.Second))
 	defer cancel()
 
 	// 1. Get a freshly-migrated per-test database on the single
@@ -163,10 +175,29 @@ func newLocalRunnerFixtureWithTokenProvider(t *testing.T, withTokenProvider bool
 		// why this is opt-in.
 		srvCfg.GitHubTokens = unreachableTokenProvider{}
 	}
-	srv := server.New(srvCfg)
-	httpSrv := httptest.NewServer(srv.Handler())
+	if recorder != nil {
+		srvCfg.ApprovalRepo = approval.NewPostgresRepository(pool)
+	}
+	handler := server.New(srvCfg).Handler()
+	if recorder != nil {
+		handler = recorder.wrap(handler, signingRepo)
+	}
+	httpSrv := httptest.NewServer(handler)
 	t.Cleanup(httpSrv.Close)
 
+	return &localRunnerFixture{
+		url:          httpSrv.URL,
+		pool:         pool,
+		runRepo:      runRepo,
+		artifactRepo: artifactRepo,
+		auditRepo:    auditRepo,
+		traceStore:   traceStore,
+		approvalRepo: srvCfg.ApprovalRepo,
+	}
+}
+
+func (fx *localRunnerFixture) buildLocalRunner(t *testing.T) {
+	t.Helper()
 	// 4. Build the real fishhawk-runner binary. A real binary rather
 	// than `go run` keeps the runner's stdout clean for the trace
 	// stream. Cold build is a few seconds; subsequent builds in the
@@ -198,16 +229,7 @@ func newLocalRunnerFixtureWithTokenProvider(t *testing.T, withTokenProvider bool
 		t.Fatalf("write fake claude: %v", err)
 	}
 
-	return &localRunnerFixture{
-		url:          httpSrv.URL,
-		pool:         pool,
-		runRepo:      runRepo,
-		artifactRepo: artifactRepo,
-		auditRepo:    auditRepo,
-		traceStore:   traceStore,
-		runnerBinary: binary,
-		fakeAgentDir: fakeDir,
-	}
+	fx.runnerBinary, fx.fakeAgentDir = binary, fakeDir
 }
 
 // unreachableTokenProvider satisfies githubapp.TokenProvider for the
@@ -1865,8 +1887,15 @@ func gitRepoInit(t *testing.T, dir string) {
 		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
 	)
+	gitRepoInitEnv(t, dir, env)
+}
+
+func gitRepoInitEnv(t *testing.T, dir string, env []string) {
+	t.Helper()
 	runGit := func(args ...string) {
-		c := exec.Command("git", args...)
+		ctx, cancel := context.WithTimeout(t.Context(), timescale.D(30*time.Second))
+		defer cancel()
+		c := exec.CommandContext(ctx, "git", args...)
 		c.Dir = dir
 		c.Env = env
 		if out, err := c.CombinedOutput(); err != nil {
