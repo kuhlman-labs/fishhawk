@@ -250,6 +250,33 @@ resolve in a worktree and PUSH to a branch ADR-035 declares runner-owned.
 The RUNNER (the App installation, sole writer) performs the write; the
 operator authorizes it.
 
+**Fix-ups observed before rebase (#5762).** After authorization and request
+validation, the handler samples the whole run once before the first forge
+read. A 200 (merged, already up to date or verify re-run) or 202 (conflict
+handoff) can carry `fixup_warning` and compact `fixup_refs`. Each reference
+identifies the stage, trigger sequence, phase and, when known, trigger actor
+and delegation rule. A pass with an empty concern list still matters. A
+failed history read can produce a caution without references. A clean
+sample omits both fields. Errors keep their existing envelopes.
+
+The warning describes the pre-action observation. For example, a queued D6
+pass can appear alongside `merge_candidate_fixup_superseded: true` because
+the re-run converted it after the sample. A pass can also start or settle
+during the request. The observation neither blocks a write nor reserves
+the head. The queue worker does not take this sample.
+
+**Before PR approval or reapproval**, reread
+`GET /v0/runs/{run_id}/gate-view` for `fixup_warning` and `fixup_routes`.
+Queued or running fix-ups can move the head. Wait for any fix-up to settle
+(a queued pass may need dispatch), refresh and verify the PR head, then
+recheck the gate. Follow this order even after a clean rebase sample.
+The `not_queued` note and the approval remedies in merge 409s, yielded
+merge 202s and yielded promotion 409s give this advice without another
+forge read. The refusal codes, `details.next_step`, merge intent and
+verdict rules are unchanged. A paired MCP client displays the promotion
+error message before the details and its hint. A legacy server may omit
+the gate reminder.
+
 **MECHANISM, stated plainly because the verb's NAME is misleading.** The
 forge REST API exposes NO rebase primitive, so this performs a forge-side
 MERGE OF THE BASE INTO THE RUN BRANCH — `POST /repos/{o}/{r}/merges` with
