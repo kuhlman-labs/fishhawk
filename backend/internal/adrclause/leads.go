@@ -249,10 +249,11 @@ func (idx *leadIndex) checkEdge(a Archive, e Relationship) (LeadState, string, M
 	if l := idx.byKey[key]; l != nil {
 		return l.State, l.Detail, l.Markers
 	}
-	// A supersedes-only record link can encode both a partial supersession
-	// and an amendment to a different clause in the same record.
+	// A supersedes-only record link can also encode an amendment, but
+	// only to a clause outside all declared supersession targets.
 	l := idx.byKey[triple{"supersedes", key.from, key.to}]
-	if e.Kind == "amends" && l != nil && l.State == Supported && slices.ContainsFunc(l.Matches, func(other Relationship) bool { return other.To != e.To }) {
+	if e.Kind == "amends" && l != nil && l.State == Supported && len(l.Matches) > 0 &&
+		!slices.ContainsFunc(l.Matches, func(other Relationship) bool { return other.To == e.To }) {
 		return Supported, "", Markers{}
 	}
 	return idx.classify(a, key)

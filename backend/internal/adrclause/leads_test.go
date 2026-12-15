@@ -370,10 +370,33 @@ func TestMetadataLeads(t *testing.T) {
 	t.Run("no mixed override on same target", func(t *testing.T) {
 		a := indexFixture(t)
 		d := a.Records["ADR-003"].Declaration
-		d.Relationships[0].To = "ADR-002.legacy"
+		d.Relationships[0].To = legacy
+		amend, encoding, replace := d.Relationships[0], d.Relationships[1], d.Relationships[2]
 		p := Validate(a)
-		wantEdge(t, p, d.Relationships[0], Refuted)
-		wantEdge(t, p, d.Relationships[2], Supported)
+		wantEdge(t, p, amend, Refuted)
+		wantEdge(t, p, replace, Supported)
+
+		extra := Relationship{"ADR-003.extra", "supersedes", pack, keep}
+		for _, order := range []string{"forward", "reverse"} {
+			t.Run(order, func(t *testing.T) {
+				d.Relationships = []Relationship{amend, encoding, replace, extra}
+				if order == "reverse" {
+					slices.Reverse(d.Relationships)
+				}
+				p := Validate(a)
+				wantEdge(t, p, replace, Supported)
+				wantEdge(t, p, extra, Supported)
+				wantEdge(t, p, encoding, Supported)
+				wantEdge(t, p, amend, Refuted)
+			})
+		}
+	})
+	t.Run("no mixed override without a declared supersession", func(t *testing.T) {
+		a := indexFixture(t)
+		d := a.Records["ADR-003"].Declaration
+		d.Relationships = d.Relationships[:2]
+		d.Relationships[0].To = keep
+		wantEdge(t, Validate(a), d.Relationships[0], Refuted)
 	})
 	t.Run("malformed discovery only", func(t *testing.T) {
 		files := readExample(t)

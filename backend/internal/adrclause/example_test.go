@@ -145,6 +145,26 @@ func TestPortableProjection(t *testing.T) {
 			}
 		}
 	}
+	t.Run("redirected target with original proof", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, packSidecar, legacy, keep)
+		r := project(t, files, approvedExample(t), db)
+		q := r.Paths[db]
+		l := wantLead(t, r.Report, "supersedes", "ADR-003", "ADR-002", Supported)
+		if !slices.Equal(l.Matches, []Relationship{{"ADR-003.replace", "supersedes", pack, keep}}) ||
+			r.Authority["ADR-003"].Manual || !includes(r.Incomplete, "missing_exact", "ADR-003") || r.Complete || q.Complete {
+			t.Fatalf("redirected match %+v authority %+v", l, r.Authority["ADR-003"])
+		}
+		for _, id := range []string{legacy, keep} {
+			c := q.Clauses[id]
+			if c.State != Withheld || !includes(c.Incomplete, "unexplained_supersedes", "ADR-003") || len(c.Changes) != 0 || !reflect.DeepEqual(c.Citation, want.Clauses[id].Citation) {
+				t.Errorf("%s want withheld with unexplained_supersedes and original citation, got %+v", id, c)
+			}
+		}
+		if !reflect.DeepEqual(q.Clauses[online], want.Clauses[online]) || !reflect.DeepEqual(q.Clauses[offline], want.Clauses[offline]) {
+			t.Fatal("unapproved change affected independent qualifiers")
+		}
+	})
 	replaceFile(t, files, packSidecar, `    {"id": "ADR-003.encoding", "kind": "incorporates", "from": "ADR-003.pack", "to": "ADR-001.format"},`+"\n", "")
 	t.Run("explicit replacement", func(t *testing.T) {
 		p := approvedExample(t)
@@ -162,8 +182,10 @@ func TestPortableProjection(t *testing.T) {
 	})
 	t.Run("original proof", func(t *testing.T) {
 		r := project(t, files, approvedExample(t), db)
-		if r.Complete || r.Authority["ADR-003"].Manual || r.Paths[db].Clauses[legacy].State != Withheld || r.Paths[db].Clauses[keep].State != Governing {
-			t.Fatalf("drift %+v", r.Paths[db])
+		// Removing incorporation invalidates approval of the entire declaration,
+		// including the scope of the otherwise unchanged supersession.
+		if r.Complete || r.Authority["ADR-003"].Manual || r.Paths[db].Clauses[legacy].State != Withheld || r.Paths[db].Clauses[keep].State != Withheld {
+			t.Fatalf("drift legacy=%s keep=%s", r.Paths[db].Clauses[legacy].State, r.Paths[db].Clauses[keep].State)
 		}
 	})
 }

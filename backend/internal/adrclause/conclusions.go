@@ -103,13 +103,12 @@ func (s scope) incoming() {
 			if l.State == Refuted {
 				continue
 			}
-			if len(l.Matches) > 0 {
+			if len(l.Matches) > 0 && s.Authority[from].Manual {
 				for _, e := range l.Matches {
 					source := s.view.Clauses[e.From]
-					// Only an approved declaration can establish non-applicability.
 					applicable := source != nil
 					supported := r.Status == decisionrecord.StatusAccepted && !s.Report.Invalid[e.From]
-					if s.positive[from] != nil && s.Authority[from].Manual && l.State == Supported && (!applicable || supported) {
+					if s.positive[from] != nil && l.State == Supported && (!applicable || supported) {
 						continue
 					}
 					s.block(l, e.To)
