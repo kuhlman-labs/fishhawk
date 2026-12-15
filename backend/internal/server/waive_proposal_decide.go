@@ -87,6 +87,7 @@ type confirmWaiveProposalResponse struct {
 
 // rejectWaiveProposalResponse is the reject's 200 body.
 type rejectWaiveProposalResponse struct {
+	waiveFixupObservation
 	ConcernID        string `json:"concern_id"`
 	ProposalSequence int64  `json:"proposal_sequence"`
 	State            string `json:"state"`
@@ -378,6 +379,7 @@ func (s *Server) handleConfirmWaiveProposal(w http.ResponseWriter, r *http.Reque
 	// Delegation shadow stamp (E82.1 / #3778): captured on the PRE-decision
 	// state, recorded only after the waive landed (handleWaiveConcern's shape).
 	shadow := s.captureDelegationShadow(ctx, row.RunID, delegation.ActionWaive, subject, false)
+	advisory := s.sampleFixupAdvisory(ctx, row.RunID).forConcerns(row)
 	updated, err := s.applyConcernWaiveLinked(ctx, row, stateReason, subject, actorKindForSubject(subject),
 		"", false, false, judgement, live.TradeoffCost, link, guard)
 	if err != nil {
@@ -388,6 +390,8 @@ func (s *Server) handleConfirmWaiveProposal(w http.ResponseWriter, r *http.Reque
 	s.recordDelegationShadow(ctx, shadow, &stageID, "waive", CategoryConcernWaived, []uuid.UUID{updated.ID})
 	s.writeJSON(w, r, http.StatusOK, confirmWaiveProposalResponse{
 		waiveConcernResponse: waiveConcernResponse{
+			waiveFixupObservation: advisory.waiveObservation(),
+
 			ID:          updated.ID,
 			RunID:       updated.RunID,
 			StageID:     updated.StageID,
@@ -487,6 +491,7 @@ func (s *Server) handleRejectWaiveProposal(w http.ResponseWriter, r *http.Reques
 		}
 		return nil
 	}
+	advisory := s.sampleFixupAdvisory(r.Context(), row.RunID).forConcerns(row)
 	_, err := ga.AppendChainedGuarded(r.Context(), audit.ChainAppendParams{
 		RunID:        row.RunID,
 		StageID:      &row.StageID,
@@ -506,6 +511,8 @@ func (s *Server) handleRejectWaiveProposal(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.writeJSON(w, r, http.StatusOK, rejectWaiveProposalResponse{
+		waiveFixupObservation: advisory.waiveObservation(),
+
 		ConcernID:        row.ID.String(),
 		ProposalSequence: live.Sequence,
 		State:            "rejected",
