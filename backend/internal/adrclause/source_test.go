@@ -1,0 +1,500 @@
+package adrclause
+
+import (
+	"bytes"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionrecord"
+)
+
+const (
+	packHash = "29823ef7f96c375cbf3b2f334633fe82c02ccd65c5216e381ee10b8e481eb955"
+	packLine = `- **Record metadata.** amends: ["ADR-001"]; supersedes: ["ADR-002"]; applies_to: []`
+)
+
+func hasFinding(r *Record, field, code string) bool {
+	for _, f := range r.Findings {
+		if f.RecordID != r.Index.ID || f.Field != field || f.Detail == "" {
+			continue
+		}
+		for reason := range f.Incomplete {
+			if reason.Code == code {
+				return true
+			}
+		}
+		for reason := range f.Conflict {
+			if reason.Code == code {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func setPackStatus(t *testing.T, files map[string][]byte, status string) {
+	t.Helper()
+	replaceFile(t, files, packPath, "status: accepted", "status: "+status)
+	replaceFile(t, files, exampleIndex, `003-pack.md", "status": "accepted"`, `003-pack.md", "status": "`+status+`"`)
+}
+
+func TestSourceIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, from, to, field string }{
+		{"id", "id: ADR-003", "id: ADR-033", "id"},
+		{"title", `title: "Pack"`, "title: Other", "title"},
+		{"status", "status: accepted", "status: rejected", "status"},
+		{"invalid status", "status: accepted", "status: stale", "status"},
+		{"issue missing", "issue: https://forge.example/orchard/archive/issues/103\n", "", "issue"},
+		{"issue zero", "issues/103", "issues/0", "issue"},
+		{"issue path", "issues/103", "pull/103", "issue"},
+		{"issue scheme", "https:", "http:", "issue"},
+		{"issue credentials", "https://forge.example/orchard/archive/issues/103", `"https://bob@forge.example/orchard/archive/issues/103"`, "issue"},
+		{"issue host", "https://forge.example", "https://", "issue"},
+		{"issue parse", "forge.example", "forge.example:bad", "issue"},
+		{"issue fragment", "issues/103", "issues/103#note", "issue"},
+		{"issue type", "issue: https://forge.example/orchard/archive/issues/103", "issue: []", "issue"},
+		{"missing colon", "---\n", "---\nbad\n", "bad"},
+		{"bad date", "---\n", "---\ndate: 2025-02-29\n", "date"},
+		{"unknown field", "---\n", "---\ntrust: true\n", "trust"},
+		{"duplicate", "---\n", "---\nid: ADR-003\n", "id"},
+		{"syntax", "id: ADR", "id:  ADR", "id"},
+		{"scalar", `title: "Pack"`, "title: Pack!", "title"},
+		{"json", `title: "Pack"`, `title: "Pack" "`, "title"},
+		{"list type", `amends: ["ADR-001"]`, "amends: ADR-001", "amends"},
+		{"list ID", `amends: ["ADR-001"]`, `amends: ["ADR-01"]`, "amends"},
+		{"list glob", "applies_to: []", `applies_to: ["["]`, "applies_to"},
+		{"list missing", "superseded_by: []\n", "", "superseded_by"},
+		{"null list", "superseded_by: []", "superseded_by: null", "superseded_by"},
+		{"before H1", "---\n\n#", "---\n \n#", "h1"},
+		{"H1", "# ADR-003: Pack", "# ADR-003: Pack!", "h1"},
+		{"separator", "Pack\n\n##", "Pack\n##", "separator"},
+		{"opening", "---\n", "--\n", "front"},
+		{"closing", "\n---\n\n#", "\n--\n\n#", "front"},
+		{"encoding", "Small", "\xffSmall", "source"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packPath, tc.from, tc.to)
+			if tc.name == "scalar" {
+				replaceFile(t, files, packPath, "# ADR-003: Pack", "# ADR-003: Pack!")
+				replaceFile(t, files, exampleIndex, `"Pack"`, `"Pack!"`)
+			}
+			r := recordAt(t, loadFiles(t, files), "ADR-003")
+			if tc.name == "issue type" && r.Source.Detail != "invalid scalar []" {
+				t.Fatalf("lost scalar refusal %q", r.Source.Detail)
+			}
+			if tc.name == "json" && !slices.ContainsFunc(r.Findings, func(f Finding) bool {
+				return f.Field == "title" && strings.Contains(f.Detail, "json")
+			}) {
+				t.Fatalf("lost JSON scalar error %v", r.Findings)
+			}
+			if (tc.name == "missing colon" || tc.name == "syntax") && !slices.ContainsFunc(r.Findings, func(f Finding) bool {
+				return f.Field == tc.field && strings.Contains(f.Detail, "malformed front matter")
+			}) {
+				t.Fatalf("lost grammar diagnosis %v", r.Findings)
+			}
+			if (tc.name == "id" || tc.name == "title" || tc.name == "status") && !hasFinding(r, tc.field, "identity_mismatch") {
+				t.Fatalf("lost identity conflict %v", r.Findings)
+			}
+			if r.Valid || r.Status != "unknown" || r.Source.State != Malformed || !hasFinding(r, tc.field, "invalid_source") || r.Declaration == nil {
+				t.Fatalf("expected invalid %s got %s %s %v", tc.field, r.Source.State, r.Status, r.Findings)
+			}
+		})
+	}
+	t.Run("no region", func(t *testing.T) {
+		files := readExample(t)
+		files[packPath], _, _ = bytes.Cut(files[packPath], []byte("\n## Context"))
+		r := recordAt(t, loadFiles(t, files), "ADR-003")
+		if r.Valid || r.RegionSHA256 != "" || !hasFinding(r, "separator", "invalid_source") {
+			t.Fatalf("missing region H=%s %v", r.RegionSHA256, r.Findings)
+		}
+	})
+	t.Run("blank front", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, packPath, "---\n", "---\n\n")
+		r := recordAt(t, loadFiles(t, files), "ADR-003")
+		if !r.Valid || r.RegionSHA256 != packHash {
+			t.Fatalf("blank front matter line changed source %v", r.Findings)
+		}
+	})
+	t.Run("bad slug", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, exampleIndex, "003-pack.md", "003-Pack.md")
+		files["policy/log/003-Pack.md"] = files[packPath]
+		r := recordAt(t, loadFiles(t, files), "ADR-003")
+		if r.Valid || !hasFinding(r, "path", "invalid_source") {
+			t.Fatalf("wrong slug accepted %v", r.Findings)
+		}
+	})
+	t.Run("filename", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, exampleIndex, "003-pack.md", "0030-pack.md")
+		files["policy/log/0030-pack.md"] = files[packPath]
+		r := recordAt(t, loadFiles(t, files), "ADR-003")
+		if r.Valid || r.Status != "unknown" || !hasFinding(r, "path", "invalid_source") {
+			t.Fatalf("wrong filename accepted %v", r.Findings)
+		}
+	})
+	t.Run("document", func(t *testing.T) {
+		files := readExample(t)
+		files[packSidecar] = files["policy/log/clauses/001.json"]
+		r := recordAt(t, loadFiles(t, files), "ADR-003")
+		if r.Valid || r.Status != "accepted" || r.Declaration != nil || !strings.Contains(r.Sidecar.Detail, "adr_id mismatch") {
+			t.Fatalf("wrong declaration handling %s %v", r.Status, r.Findings)
+		}
+	})
+	for _, field := range []string{"supersedes", "superseded_by", "amends", "amended_by", "applies_to"} {
+		t.Run("copy "+field, func(t *testing.T) {
+			files := readExample(t)
+			switch field {
+			case "supersedes", "amends":
+				replaceFile(t, files, packPath, field+`: ["ADR-00`, field+`: ["ADR-01`)
+			case "amended_by":
+				replaceFile(t, files, packPath, "---\n", "---\namended_by: [\"ADR-004\"]\n")
+			case "superseded_by":
+				replaceFile(t, files, packPath, "superseded_by: []", `superseded_by: ["ADR-004"]`)
+			case "applies_to":
+				replaceFile(t, files, packPath, "applies_to: []", `applies_to: ["more/**"]`)
+			}
+			r := recordAt(t, loadFiles(t, files), "ADR-003")
+			if !hasFinding(r, field, "copy_mismatch") || r.Status != "accepted" || r.RegionSHA256 != packHash {
+				t.Fatalf("lost copy mismatch or identity %s %v", r.Status, r.Findings)
+			}
+		})
+	}
+	for _, label := range []string{"proposed", "rejected"} {
+		for _, remove := range []bool{false, true} {
+			name := label
+			if remove {
+				name += " removed"
+			}
+			t.Run(name, func(t *testing.T) {
+				files := readExample(t)
+				setPackStatus(t, files, label)
+				if remove {
+					replaceFile(t, files, packPath, "amends: [\"ADR-001\"]\n", "")
+					replaceFile(t, files, "policy/log/001-store.md", "amended_by: [\"ADR-003\"]\n", "")
+					replaceFile(t, files, exampleIndex, `"amends": ["ADR-001"], `, "")
+					replaceFile(t, files, exampleIndex, `"amended_by": ["ADR-003"], `, "")
+					replaceFile(t, files, packPath, `supersedes: ["ADR-002"]`, "supersedes: []")
+					replaceFile(t, files, "policy/log/002-legacy.md", `superseded_by: ["ADR-003"]`, "superseded_by: []")
+					replaceFile(t, files, exampleIndex, `"supersedes": ["ADR-002"]`, `"supersedes": []`)
+					replaceFile(t, files, exampleIndex, `"superseded_by": ["ADR-003"]`, `"superseded_by": []`)
+				}
+				a := loadFiles(t, files)
+				r := recordAt(t, a, "ADR-003")
+				if r.Index.Status != r.Front.Status || string(r.Index.Status) != label || r.Status != "unknown" || r.Decision != "accepted" || !slices.ContainsFunc(r.Findings, func(f Finding) bool {
+					return f.RecordID == "ADR-003" && f.Field == "status" &&
+						maps.Equal(f.Conflict, ReasonSet{{"decision_conflict", "ADR-003"}: {}}) &&
+						maps.Equal(f.Incomplete, ReasonSet{{"status_uncertain", "ADR-003"}: {}})
+				}) {
+					t.Fatalf("labels hid accepted Decision: status=%s findings=%v", r.Status, r.Findings)
+				}
+				if r.RegionSHA256 != packHash || r.Declaration == nil || !bytes.Equal(r.Declaration.Raw, readExample(t)[packSidecar]) || r.Metadata != Strict || len(r.Entries) != 1 || r.Entries[0].Raw != packLine ||
+					!slices.Equal(r.Entries[0].Fields["amends"].Values, []string{"ADR-001"}) || !slices.Equal(r.Entries[0].Fields["supersedes"].Values, []string{"ADR-002"}) {
+					t.Fatal("lost fixed binding or incoming change")
+				}
+				for _, field := range []string{"front.amends", "index.amends", "front.supersedes", "index.supersedes"} {
+					if hasFinding(r, field, "copy_mismatch") != remove {
+						t.Fatalf("wrong body comparison %s %v", field, r.Findings)
+					}
+				}
+				for id, clause := range map[string]string{"ADR-001": "format", "ADR-002": "keep", "ADR-003": "pack", "ADR-004": "inspect"} {
+					record := recordAt(t, a, id)
+					sel := record.Selectors[id+"."+clause]
+					if !record.Valid || !sel.Valid || sel.Citation == nil || sel.Citation.Revision != exampleCommit {
+						t.Fatalf("lost %s citation %+v or structural validity %v", id, sel, record.Findings)
+					}
+				}
+			})
+		}
+	}
+	for _, tc := range []struct{ name, label, decision, want string }{
+		{"active", "accepted", "**Accepted 2026-12-11** by the Captain.", "accepted"},
+		{"ratified", "accepted", "Ratified by the Captain.", "accepted"},
+		{"approved", "accepted", "Approved as drafted.", "accepted"},
+		{"recorded", "accepted", "Recorded 2026-04-30.", "accepted"},
+		{"decided", "accepted", "Decided 2026-12-13.", "accepted"},
+		{"adopt", "accepted", "Adopt option X.", "accepted"},
+		{"actual proposal", "proposed", "Proposed.", "proposed"},
+		{"actual rejection", "rejected", "**Rejected**.", "rejected"},
+		{"supersession", "superseded", "Superseded by ADR-004.", "superseded"},
+		{"ambiguous", "rejected", "_To be recorded._", "unknown"},
+		{"design", "accepted", "Use local storage.", "unknown"},
+		{"proposed design", "proposed", "Proposed storage layout changes follow.", "unknown"},
+		{"rejection prose", "rejected", "Rejected alternatives include the old policy.", "unknown"},
+		{"ambiguous accepted", "accepted", "Accepted inputs must be valid.", "unknown"},
+		{"styled rejection prose", "rejected", "**Rejected** alternatives include the old policy.", "unknown"},
+		{"styled proposal prose", "proposed", "**Proposed** storage layout changes follow.", "unknown"},
+		{"styled acceptance prose", "accepted", "**Accepted** inputs must be valid.", "unknown"},
+		{"bare decision", "accepted", "**Accepted.**", "accepted"},
+		{"styled option", "accepted", "Adopt option **B**.", "accepted"},
+		{"inline code", "accepted", "`Accepted.`", "unknown"},
+		{"later mixed", "superseded", "Accepted.\nSuperseded by ADR-004.", "superseded"},
+		{"mixed conflicting", "rejected", "Rejected.\nAccepted.", "unknown"},
+		{"negated", "accepted", "Not accepted.", "unknown"},
+		{"quoted", "proposed", "> Proposed.", "unknown"},
+		{"fenced", "rejected", "~~~\nRejected.\n~~~", "unknown"},
+		{"both", "rejected", "Accepted.\nRejected.", "unknown"},
+		{"placeholder", "accepted", "_Accepted._", "unknown"},
+		{"unconfirmed superseded", "superseded", "Accepted.", "unknown"},
+		{"pre Context", "proposed", "Pending.", "unknown"},
+		{"nested", "accepted", "_To be recorded._\n## Addendum\n### Recommendation / Decision (2026-01-01)\nAccepted.", "accepted"},
+		{"repeated Context", "accepted", "Accepted.\n## Context\nMore background.", "accepted"},
+		{"boundary", "accepted", "Pending.\n## Other\nAccepted.", "unknown"},
+		{"misleading heading", "accepted", "Pending.\n## Decisions already made\nAccepted.", "unknown"},
+		{"unknown label", "unknown", "Accepted.", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := readExample(t)
+			setPackStatus(t, files, tc.label)
+			delete(files, packSidecar)
+			replaceFile(t, files, packPath, "Accepted.", tc.decision)
+			replaceFile(t, files, packPath, "## Context", "**Status: proposed**\n\n## Context")
+			r := recordAt(t, loadFiles(t, files), "ADR-003")
+			if string(r.Status) != tc.want || hasFinding(r, "status", "status_uncertain") != (tc.want == "unknown") {
+				t.Fatalf("status %s want %s %v", r.Status, tc.want, r.Findings)
+			}
+			conflict := tc.name == "both" || tc.name == "mixed conflicting" || tc.name == "unconfirmed superseded" || tc.name == "unknown label"
+			if hasFinding(r, "status", "decision_conflict") != conflict {
+				t.Fatalf("wrong Decision conflict %v", r.Findings)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, context, decision, label, want string }{
+		{"pre Context summary", "## Decision summary\nRejected.\n\n## Context", "Pending.", "rejected", "unknown"},
+		{"later disposition", "## Decision summary\nRejected.\n\n## Context", "Accepted.", "accepted", "accepted"},
+		{"no Context", "## Background", "Accepted.", "accepted", "accepted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := readExample(t)
+			setPackStatus(t, files, tc.label)
+			replaceFile(t, files, packPath, "## Context", tc.context)
+			replaceFile(t, files, packPath, "Accepted.", tc.decision)
+			r := recordAt(t, loadFiles(t, files), "ADR-003")
+			if string(r.Status) != tc.want || hasFinding(r, "status", "status_uncertain") != (tc.want == "unknown") {
+				t.Fatalf("status %s want %s %v", r.Status, tc.want, r.Findings)
+			}
+			if !r.Selectors["ADR-003.pack"].Valid {
+				t.Fatalf("lost Decision selector %+v", r.Selectors)
+			}
+		})
+	}
+	t.Run("long title", func(t *testing.T) {
+		files := make(map[string][]byte)
+		for name, b := range readExample(t) {
+			files[strings.ReplaceAll(name, "003", "119")] = bytes.ReplaceAll(bytes.ReplaceAll(b, []byte("003"), []byte("119")), []byte("Pack"), []byte(strings.Repeat("X", 101)))
+		}
+		r := recordAt(t, loadFiles(t, files), "ADR-119")
+		if r.Status != "unknown" || !hasFinding(r, "title", "invalid_source") {
+			t.Fatalf("long title accepted %s", r.Status)
+		}
+	})
+	t.Run("later supersession", func(t *testing.T) {
+		files := readExample(t)
+		setPackStatus(t, files, "superseded")
+		replaceFile(t, files, packPath, "superseded_by: []", `superseded_by: ["ADR-004"]`)
+		replaceFile(t, files, exampleIndex, `"supersedes": ["ADR-002"], "superseded_by": []`, `"supersedes": ["ADR-002"], "superseded_by": ["ADR-004"]`)
+		r := recordAt(t, loadFiles(t, files), "ADR-003")
+		if r.Status != decisionrecord.StatusSuperseded || len(r.Findings) != 0 {
+			t.Fatalf("later supersession lost %s %v", r.Status, r.Findings)
+		}
+	})
+	t.Run("disputed successor", func(t *testing.T) {
+		files := readExample(t)
+		setPackStatus(t, files, "superseded")
+		replaceFile(t, files, exampleIndex, `"supersedes": ["ADR-002"], "superseded_by": []`, `"supersedes": ["ADR-002"], "superseded_by": ["ADR-004"]`)
+		r := recordAt(t, loadFiles(t, files), "ADR-003")
+		if r.Status != "unknown" || !hasFinding(r, "superseded_by", "copy_mismatch") || !hasFinding(r, "status", "decision_conflict") {
+			t.Fatalf("uncorroborated successor %s %v", r.Status, r.Findings)
+		}
+	})
+}
+
+func TestSourceRegion(t *testing.T) {
+	for _, name := range []string{"exact", "crlf", "end whitespace", "interior", "front only"} {
+		t.Run(name, func(t *testing.T) {
+			files := readExample(t)
+			want := packHash
+			switch name {
+			case "crlf":
+				files[packPath] = bytes.ReplaceAll(files[packPath], []byte("\n"), []byte("\r\n"))
+			case "end whitespace":
+				files[packPath] = append(files[packPath], " \t\n\n"...)
+			case "interior":
+				replaceFile(t, files, packPath, "## Context", "## Context  ")
+				want = "46bb9a6a8e2d7131f028c9a46df6b84dd920e898cafbbdd248e3918155211c11"
+			case "front only":
+				replaceFile(t, files, packPath, "---\n", "---\ndate: 2024-02-29\n")
+			}
+			r := recordAt(t, loadFiles(t, files), "ADR-003")
+			if r.RegionSHA256 != want || !bytes.Equal(r.Region, files[packPath][bytes.Index(files[packPath], []byte("## Context")):]) || r.Issue != "https://forge.example/orchard/archive/issues/103" || r.Source.State != Available {
+				t.Fatalf("H=%s source %s issue %q", r.RegionSHA256, r.Source.State, r.Issue)
+			}
+		})
+	}
+}
+
+func TestRecordMetadata(t *testing.T) {
+	for _, tc := range []struct{ field, old, new string }{
+		{"amends", `["ADR-001"]`, "[]"}, {"supersedes", `["ADR-002"]`, "[]"}, {"applies_to", "[]", `["tools/**"]`},
+	} {
+		for _, origin := range []string{"front", "index", "both"} {
+			t.Run(tc.field+"/"+origin, func(t *testing.T) {
+				files := readExample(t)
+				if origin != "index" {
+					replaceFile(t, files, packPath, tc.field+": "+tc.old, tc.field+": "+tc.new)
+				}
+				if origin != "front" {
+					replaceFile(t, files, exampleIndex, `"`+tc.field+`": `+tc.old, `"`+tc.field+`": `+tc.new)
+				}
+				delete(files, packSidecar)
+				r := recordAt(t, loadFiles(t, files), "ADR-003")
+				if r.Metadata != Strict || r.RegionSHA256 != packHash || r.Status != "accepted" || !r.Valid || len(r.Entries) != 1 || r.Entries[0].Span != (Span{30, 30}) || r.Entries[0].Raw != packLine {
+					t.Fatalf("body evidence %s %+v", r.Metadata, r.Entries)
+				}
+				for _, copyName := range []string{"front", "index"} {
+					field := copyName + "." + tc.field
+					if hasFinding(r, field, "copy_mismatch") != (origin == "both" || origin == copyName) {
+						t.Errorf("wrong comparison %s %v", field, r.Findings)
+					}
+				}
+			})
+		}
+	}
+	const alt = `- **Record metadata.** amends: ["ADR-004"]; supersedes: []; applies_to: []`
+	const bad = `- **Record metadata.** amends: ?; supersedes: []; applies_to: []`
+	tab := strings.Replace(packLine, "** amends", "**\tamends", 1)
+	for _, tc := range []struct {
+		name, line string
+		state      MetadataState
+		unknown    string
+	}{
+		{"strict", packLine, Strict, ""},
+		{"tab marker", tab, InvalidMetadata, ""},
+		{"tab twin", tab + "\n" + packLine, Multiple, ""},
+		{"tab quoted and fenced", "> " + tab + "\n~~~\n" + tab + "\n~~~", Legacy, ""},
+		{"tab narrative", "- **Record metadata.**\tThe record carries `amends: []`.", Legacy, ""},
+		{"subsection", "### Detail\n" + packLine, Strict, ""},
+		{"bounds", packLine + "\n~~~\n" + alt + "\n~~~\n> " + alt + "\n## Example\n" + alt, Strict, ""},
+		{"h1", packLine + "\n# Appendix\n" + alt, Strict, ""},
+		{"empty marker", "- **Record metadata.**", InvalidMetadata, "amends"},
+		{"wrong first key", strings.Replace(packLine, "amends:", "changes:", 1), InvalidMetadata, "amends"},
+		{"extra space", strings.Replace(packLine, "amends: ", "amends:  ", 1), InvalidMetadata, ""},
+		{"missing colon", strings.Replace(packLine, "amends: ", "amends ", 1), InvalidMetadata, ""},
+		{"extra field", packLine + "; foo: []", InvalidMetadata, ""},
+		{"order", `- **Record metadata.** supersedes: ["ADR-002"]; amends: ["ADR-001"]; applies_to: []`, InvalidMetadata, ""},
+		{"missing", strings.Replace(packLine, `supersedes: ["ADR-002"]; `, "", 1), InvalidMetadata, "supersedes"},
+		{"repeated", strings.Replace(packLine, "supersedes:", `amends: ["ADR-004"]; supersedes:`, 1), InvalidMetadata, ""},
+		{"same key twice", strings.Replace(packLine, "supersedes:", `amends: ["ADR-001"]; supersedes:`, 1), InvalidMetadata, ""},
+		{"delimiter", strings.Replace(packLine, ";", ",", 1), InvalidMetadata, ""},
+		{"second array", strings.Replace(packLine, "amends: ", "amends: [] ", 1), InvalidMetadata, ""},
+		{"second target", `- **Record metadata.** amends: [] ["ADR-002"]; supersedes: []; applies_to: []`, InvalidMetadata, ""},
+		{"adjacent arrays", strings.Replace(packLine, "supersedes: ", "supersedes: []", 1), InvalidMetadata, ""},
+		{"broken second array", strings.Replace(packLine, `["ADR-001"]`, `[], ["ADR-001"`, 1), InvalidMetadata, "amends"},
+		{"final arrays", packLine + ` ["src/**"]`, InvalidMetadata, ""},
+		{"null", strings.Replace(packLine, `["ADR-002"]`, "null", 1), InvalidMetadata, "supersedes"},
+		{"type", strings.Replace(packLine, `["ADR-002"]`, "42", 1), InvalidMetadata, "supersedes"},
+		{"invalid ID", strings.Replace(packLine, `["ADR-002"]`, `["ADR-02"]`, 1), InvalidMetadata, "supersedes"},
+		{"invalid glob", strings.Replace(packLine, "[]", `["["]`, 1), InvalidMetadata, "applies_to"},
+		{"broken", strings.Replace(packLine, `["ADR-002"]`, `["ADR-002"`, 1), InvalidMetadata, "supersedes"},
+		{"broken first", strings.Replace(packLine, `["ADR-001"]`, `["ADR-001"`, 1), InvalidMetadata, "amends"},
+		{"mixed", strings.Replace(packLine, `["ADR-001"]`, `["ADR-001",3]`, 1), InvalidMetadata, "amends"},
+		{"trailing narrative", packLine + ". This amends ADR-001.", Noncanonical, ""},
+		{"suffix", packLine + ". See also ADR-004.", Noncanonical, ""},
+		{"no bullet", strings.Replace(strings.TrimPrefix(packLine, "- "), `["ADR-002"]`, "[]", 1), Noncanonical, ""},
+		{"separate", "## Record metadata\n" + packLine, Noncanonical, ""},
+		{"historical change", strings.TrimPrefix(strings.Replace(packLine, `["ADR-001"]`, `["ADR-001", "ADR-004"]`, 1), "- "), Noncanonical, ""},
+		{"identical", packLine + "\n" + packLine, Multiple, ""},
+		{"divergent", packLine + "\n" + alt, Multiple, ""},
+		{"malformed twin", packLine + "\n" + bad, Multiple, "amends"},
+		{"uncertain twin", packLine + "\n" + strings.Replace(packLine, `["ADR-001"]`, `["ADR-001",3]`, 1), Multiple, "amends"},
+		{"malformed marker", strings.Replace(packLine, "metadata.**", "metadata:**", 1), InvalidMetadata, ""},
+		{"plain", "- **Record metadata.** The record carries `amends: []`.", Legacy, ""},
+		{"empty", `- **Record metadata.** amends: []; supersedes: []; applies_to: []`, Strict, ""},
+		{"escaped brackets", strings.Replace(packLine, "[]", `["src/\\[];data"]`, 1), Strict, ""},
+		{"inside string", strings.Replace(packLine, "[]", `["src/a;b]/c", "src/; amends: x"]`, 1), Strict, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packPath, packLine, tc.line)
+			r := recordAt(t, loadFiles(t, files), "ADR-003")
+			if r.Metadata != tc.state || r.Status != "accepted" || r.Source.State != Available || r.Valid != (tc.state != InvalidMetadata && tc.state != Multiple) {
+				t.Fatalf("metadata %s want %s, status %s valid %v %v", r.Metadata, tc.state, r.Status, r.Valid, r.Findings)
+			}
+			if tc.state == Legacy {
+				return
+			}
+			if len(r.Entries) == 0 || (len(r.Entries) == 2) != (tc.state == Multiple) {
+				t.Fatalf("lost candidates %v", r.Entries)
+			}
+			e := r.Entries[0]
+			if tc.name != "empty marker" && tc.name != "wrong first key" && tc.name != "empty" && tc.name != "second target" && !slices.Contains(e.Fields["amends"].Values, "ADR-001") {
+				t.Fatalf("lost amendment %+v", e)
+			}
+			if tc.unknown != "" {
+				last := r.Entries[len(r.Entries)-1]
+				if !last.Fields[tc.unknown].Unknown || !hasFinding(r, "body."+tc.unknown, "metadata_uncertain") {
+					t.Fatalf("lost uncertainty %s %+v %v", tc.unknown, last, r.Findings)
+				}
+			}
+			if (tc.state == InvalidMetadata || tc.state == Multiple) && !hasFinding(r, "body", "metadata_"+string(tc.state)) {
+				t.Fatalf("missing diagnostic %v", r.Findings)
+			}
+			switch tc.name {
+			case "historical change":
+				if !slices.Equal(e.Fields["amends"].Values, []string{"ADR-001", "ADR-004"}) || !hasFinding(r, "front.amends", "copy_mismatch") || !hasFinding(r, "index.amends", "copy_mismatch") {
+					t.Fatalf("lost historical positive %+v %v", e, r.Findings)
+				}
+			case "same key twice":
+				if !e.Fields["amends"].Uncertain || e.Fields["amends"].Conflict || !hasFinding(r, "body.amends", "metadata_uncertain") {
+					t.Fatalf("repeated identical field %+v", e.Fields)
+				}
+			case "uncertain twin":
+				if !e.Fields["amends"].Conflict || !hasFinding(r, "body.amends", "metadata_conflict") || e.Fields["supersedes"].Uncertain {
+					t.Fatalf("unknown members hidden by equal known targets %+v", r.Entries)
+				}
+			case "second target":
+				f := e.Fields["amends"]
+				if !f.Uncertain || f.Unknown || !slices.Equal(f.Values, []string{"ADR-002"}) || !hasFinding(r, "body.amends", "metadata_uncertain") || e.Fields["supersedes"].Uncertain || len(e.Fields["supersedes"].Values) != 0 {
+					t.Fatalf("lost bounded amendment %+v %v", e, r.Findings)
+				}
+			case "second array", "adjacent arrays", "final arrays":
+				key := map[string]string{"second array": "amends", "adjacent arrays": "supersedes", "final arrays": "applies_to"}[tc.name]
+				for k, f := range e.Fields {
+					if f.Unknown || f.Uncertain != (k == key) {
+						t.Fatalf("wrong boundary for %s: %+v", key, e.Fields)
+					}
+				}
+				if !slices.Contains(e.Fields["supersedes"].Values, "ADR-002") || (key == "applies_to" && !slices.Contains(e.Fields[key].Values, "src/**")) {
+					t.Fatalf("lost targets %+v", e.Fields)
+				}
+			case "repeated":
+				if !hasFinding(r, "body.amends", "metadata_conflict") {
+					t.Errorf("lost repeated conflict %v", r.Findings)
+				}
+				if !e.Fields["amends"].Uncertain || !slices.Equal(e.Fields["amends"].Values, []string{"ADR-001", "ADR-004"}) {
+					t.Fatalf("lost alternatives %+v", e)
+				}
+			case "divergent":
+				if !e.Fields["amends"].Uncertain || !r.Entries[1].Fields["amends"].Uncertain || !slices.Contains(r.Entries[1].Fields["amends"].Values, "ADR-004") || !hasFinding(r, "body.amends", "metadata_conflict") {
+					t.Fatalf("lost dispute %v", r.Findings)
+				}
+			case "null", "no bullet", "separate":
+				if hasFinding(r, "front.supersedes", "copy_mismatch") || hasFinding(r, "index.supersedes", "copy_mismatch") {
+					t.Fatalf("inferred negative %v", r.Findings)
+				}
+			case "inside string":
+				if !slices.Equal(e.Fields["applies_to"].Values, []string{"src/a;b]/c", "src/; amends: x"}) {
+					t.Fatalf("split JSON %+v", e)
+				}
+			case "broken first", "broken second array", "mixed", "invalid glob":
+				if e.Fields["supersedes"].Uncertain || !slices.Equal(e.Fields["supersedes"].Values, []string{"ADR-002"}) {
+					t.Fatalf("lost independent field %+v", e)
+				}
+			}
+		})
+	}
+}
