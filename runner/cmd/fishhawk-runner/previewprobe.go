@@ -71,10 +71,11 @@ import (
  *               resolution failure) also fails category-C
  *               acceptance_expected_head_unresolved before provisioning
  *               (#3091); unverifiable (the target answered but exposes no
- *               build identifier) still warns and proceeds.
+ *               build identifier) warns and proceeds unless the spec
+ *               provisioner requires identity. Admission seeds the watch.
  *   teardown  — the resolved teardown command runs best-effort
  *               and at most ONCE (sync.Once). On the spawn path the call site
- *               runs it SYNCHRONOUSLY as soon as the agent exits and BEFORE
+ *               runs it SYNCHRONOUSLY after the watch stops and BEFORE
  *               the runner's first terminal egress (trace, transcript,
  *               verdict), logging acceptance_preview_released{outcome}: any
  *               terminal egress can settle the stage and free the shared
@@ -656,11 +657,13 @@ func outputTail(out []byte) string {
 //	             outcome (previewRelease*: ok | failed | timed_out). The
 //	             CALLER defers it immediately, so it covers EVERY
 //	             post-provision failure return and the cancel path, AND
-//	             calls it synchronously once the agent exits, before the
+//	             calls it synchronously once the watch stops, before the
 //	             first terminal egress (#4308): the shared slot must free
 //	             only after the shared preview path is clean. Best-effort:
 //	             failures are logged (acceptance_preview_teardown_failed),
 //	             never propagated.
+//	seed       — the readiness result for the admitted host only. A skip
+//	             or refusal returns nil even when teardown is required.
 //	failReason — "" to proceed with the spawn; otherwise one of the
 //	             acceptanceReason* constants, failed category-C pre-spawn
 //	             by the caller with failDetail.
@@ -689,19 +692,19 @@ func outputTail(out []byte) string {
 // resolution through the deprecated named registry or legacy pair logs
 // acceptance_provisioner_deprecated_source, only on a runner dispatched with a
 // working_dir.
-func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHosts []string, expectedSHA, runID string, logSink io.Writer) (teardown func() string, failReason, failDetail string) {
+func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHosts []string, expectedSHA, runID string, logSink io.Writer) (teardown func() string, seed *targetWatchSeed, failReason, failDetail string) {
 	specArgv := gcfg.isSpecArgv()
 	if specArgv && !gcfg.specSupplyOn {
-		return nil, acceptanceReasonSpecProvisionerSupplyOff, fmt.Sprintf(
+		return nil, nil, acceptanceReasonSpecProvisionerSupplyOff, fmt.Sprintf(
 			"the acceptance stage declares target.provision (a spec-declared provisioner), but this runner host does not supply spec-declared provisioners; set %s=%s in the runner's launch environment, or dispatch the stage to a runner host that has",
 			specProvisionersEnv, specProvisionersEnabledValue)
 	}
 	if len(targetHosts) == 0 {
 		if specArgv {
-			return nil, acceptanceReasonTargetUnverifiable,
+			return nil, nil, acceptanceReasonTargetUnverifiable,
 				"the acceptance stage declares target.provision but serves no egress target host, so the provisioned target's identity cannot be verified; declare exactly one egress.target_hosts entry for the acceptance stage"
 		}
-		return nil, "", ""
+		return nil, nil, "", ""
 	}
 	host := targetHosts[0]
 
@@ -713,7 +716,7 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 	// whatever build answered at the shared slot and record a `passed` that
 	// named no tree.
 	if expectedSHA == "" {
-		return nil, acceptanceReasonHeadUnresolved, fmt.Sprintf(
+		return nil, nil, acceptanceReasonHeadUnresolved, fmt.Sprintf(
 			"acceptance target %q is declared but the backend sent no expected head SHA; the target's build identity cannot be verified against anything, so a verdict would bind to no tree",
 			host)
 	}
@@ -750,11 +753,11 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 	}
 	if gcfg.unregisteredVar != "" {
 		if gcfg.invalidProvisioner {
-			return nil, acceptanceReasonProvisionerUnregistered, fmt.Sprintf(
+			return nil, nil, acceptanceReasonProvisionerUnregistered, fmt.Sprintf(
 				"acceptance stage declares target.provisioner %q, which is not a valid provisioner name (it must match %s and must not end in `_teardown` or `_ready`), so no runner-host registry variable such as %s is consulted; declare a valid name and register it on the runner host",
 				gcfg.provisioner, provisionerNamePattern.String(), gcfg.unregisteredVar)
 		}
-		return nil, acceptanceReasonProvisionerUnregistered, fmt.Sprintf(
+		return nil, nil, acceptanceReasonProvisionerUnregistered, fmt.Sprintf(
 			"acceptance stage declares target.provisioner %q but %s is not set on the runner host; register it there (with %s to tear the target down), or declare `none` for an externally managed target",
 			gcfg.provisioner, gcfg.unregisteredVar,
 			provisionerRegistryVar(gcfg.provisioner, provisionerTeardownCmdSuffix))
@@ -766,7 +769,7 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 	if specArgv {
 		absDir, detail := checkProvisionCheckout(ctx, gcfg.hookDir, gcfg.checkoutRepo)
 		if detail != "" {
-			return nil, acceptanceReasonProvisionerCheckoutMismatch, detail
+			return nil, nil, acceptanceReasonProvisionerCheckoutMismatch, detail
 		}
 		gcfg.hookDir = absDir
 	}
@@ -798,7 +801,7 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 
 	if gcfg.hasTeardown() {
 		// sync.Once (#4308): the caller both defers the teardown (fallback)
-		// and calls it synchronously after the agent exits, so without the
+		// and calls it synchronously after the watch stops, so without the
 		// guard the happy path would fork the teardown hook twice.
 		var once sync.Once
 		outcome := ""
@@ -814,7 +817,7 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 			if specArgv {
 				what = "spec-declared provision argv (target.provision)"
 			}
-			return teardown, acceptanceReasonProvisionFailed,
+			return teardown, nil, acceptanceReasonProvisionFailed,
 				fmt.Sprintf("%s failed: %v", what, err)
 		}
 		_, _ = fmt.Fprintf(logSink,
@@ -828,13 +831,13 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"acceptance_target_verified","run_id":%q,"host":%q,"git_sha":%q}`+"\n",
 			runID, host, res.gitSHA)
-		return teardown, "", ""
+		return teardown, &targetWatchSeed{authority: host, expectedSHA: expectedSHA, everVerified: true}, "", ""
 	case probeUnverifiable:
 		if gcfg.requireIdentity {
 			// A spec-declared target must prove it serves the merge
 			// candidate (ADR-160 D7); teardown is returned so the caller's
 			// defer releases what was provisioned.
-			return teardown, acceptanceReasonTargetUnverifiable, res.detail +
+			return teardown, nil, acceptanceReasonTargetUnverifiable, res.detail +
 				"; a target.provision stage requires the target's /healthz to expose the git_sha build identifier — make the provisioned build report it"
 		}
 		// The issue's probe-verified clause applies only where the target
@@ -842,11 +845,11 @@ func acceptanceTargetGate(ctx context.Context, gcfg previewGateConfig, targetHos
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"acceptance_target_unverified","run_id":%q,"host":%q,"reason":%q}`+"\n",
 			runID, host, res.detail)
-		return teardown, "", ""
+		return teardown, &targetWatchSeed{authority: host, expectedSHA: expectedSHA}, "", ""
 	case probeStale:
-		return teardown, acceptanceReasonTargetStale, res.detail
+		return teardown, nil, acceptanceReasonTargetStale, res.detail
 	default:
-		return teardown, acceptanceReasonTargetUnreach, res.detail
+		return teardown, nil, acceptanceReasonTargetUnreach, res.detail
 	}
 }
 

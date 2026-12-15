@@ -430,7 +430,7 @@ func TestAcceptanceTargetGate_SpecProvision_SupplyOff_Refuses(t *testing.T) {
 			gcfg := specGateCfg(dir, []string{stub}, []string{stub})
 			gcfg.specSupplyOn = false
 			var log strings.Builder
-			teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, tc.hosts, testExpectedSHA, "run-1", &log)
+			teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, tc.hosts, testExpectedSHA, "run-1", &log)
 			if reason != acceptanceReasonSpecProvisionerSupplyOff {
 				t.Fatalf("reason = %q (%s), want %q", reason, detail, acceptanceReasonSpecProvisionerSupplyOff)
 			}
@@ -453,7 +453,7 @@ func TestAcceptanceTargetGate_SpecProvision_NoHosts_Refuses(t *testing.T) {
 	stub := filepath.Join(t.TempDir(), "provision")
 	appendMarkerScript(t, stub, marker, "provisioned")
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(dir, []string{stub}, []string{stub}), nil, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(dir, []string{stub}, []string{stub}), nil, testExpectedSHA, "run-1", &log)
 	if reason != acceptanceReasonTargetUnverifiable {
 		t.Fatalf("reason = %q (%s), want %q", reason, detail, acceptanceReasonTargetUnverifiable)
 	}
@@ -479,7 +479,7 @@ func TestAcceptanceTargetGate_SpecProvision_CheckoutMismatch_Refuses(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(marker)
 			var log strings.Builder
-			teardown, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(tc.dir(t), []string{stub}, []string{stub}),
+			teardown, _, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(tc.dir(t), []string{stub}, []string{stub}),
 				[]string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 			if reason != acceptanceReasonProvisionerCheckoutMismatch {
 				t.Fatalf("reason = %q (%s), want %q", reason, detail, acceptanceReasonProvisionerCheckoutMismatch)
@@ -503,7 +503,7 @@ func TestAcceptanceTargetGate_SpecProvision_CheckoutGitEnvIgnoresAmbient(t *test
 	run := func(t *testing.T, dir string) (string, string) {
 		t.Helper()
 		var log strings.Builder
-		_, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(dir, []string{stub}, nil),
+		_, _, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(dir, []string{stub}, nil),
 			[]string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 		return reason, detail
 	}
@@ -549,7 +549,7 @@ func TestAcceptanceTargetGate_SpecProvision_Unverifiable_Fails(t *testing.T) {
 	td := filepath.Join(t.TempDir(), "teardown")
 	appendMarkerScript(t, td, marker, "torn")
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(dir, []string{"/usr/bin/true"}, []string{td}),
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(dir, []string{"/usr/bin/true"}, []string{td}),
 		[]string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != acceptanceReasonTargetUnverifiable {
 		t.Fatalf("reason = %q (%s), want %q", reason, detail, acceptanceReasonTargetUnverifiable)
@@ -573,7 +573,7 @@ func TestAcceptanceTargetGate_SpecProvision_VerifiedRunsArgvThenTeardown(t *test
 	writeExec(t, filepath.Join(dir, "bin", "provision"), `printf 'provision %s %s\n' "$1" "$(pwd -P)" >> '`+order+`'`)
 	writeExec(t, filepath.Join(dir, "bin", "teardown"), `printf 'teardown %s\n' "$1" >> '`+order+`'`)
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(),
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(),
 		specGateCfg(dir, []string{"./bin/provision", "lit eral"}, []string{"./bin/teardown", "x"}),
 		[]string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
@@ -608,7 +608,7 @@ func TestAcceptanceTargetGate_SpecProvision_ArgvNeverLogged(t *testing.T) {
 	gate := func(t *testing.T, argv, teardownArgv []string) (string, string, string) {
 		t.Helper()
 		var log strings.Builder
-		teardown, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(dir, argv, teardownArgv),
+		teardown, _, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(dir, argv, teardownArgv),
 			[]string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 		outcome := ""
 		if teardown != nil {
@@ -673,7 +673,7 @@ func TestAcceptanceTargetGate_SpecProvision_NeverFallsBack(t *testing.T) {
 			gcfg.hookDir = tc.dir
 			gcfg.readyTimeout = 200 * time.Millisecond
 			var log strings.Builder
-			teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+			teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 			if teardown != nil {
 				teardown()
 			}
@@ -696,7 +696,7 @@ func TestAcceptanceTargetGate_SpecProvision_ShadowedNamesLogged(t *testing.T) {
 	gcfg := specProvisionGateConfig(switchOn, []string{previewCmdEnv + "=VALUE-SENTINEL"}, &upload.AcceptanceProvision{Argv: []string{"/usr/bin/true"}, Repo: specTestRepo})
 	gcfg.hookDir = dir
 	var log strings.Builder
-	_, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	_, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s)", reason, detail)
 	}
@@ -740,7 +740,14 @@ func TestAcceptanceTargetGate_SpecProvision_TeardownOnEveryPostProvisionExit(t *
 			}
 			defer cancel()
 			var log strings.Builder
-			teardown, reason, detail := acceptanceTargetGate(ctx, gcfg, []string{tc.host}, testExpectedSHA, "run-1", &log)
+			teardown, seed, reason, detail := acceptanceTargetGate(ctx, gcfg, []string{tc.host}, testExpectedSHA, "run-1", &log)
+			if tc.want == "" {
+				if seed == nil || *seed != (targetWatchSeed{authority: tc.host, expectedSHA: testExpectedSHA, everVerified: true}) {
+					t.Errorf("unexpected spec admission seed: %+v", seed)
+				}
+			} else if seed != nil {
+				t.Errorf("refused spec target got watch seed: %+v", seed)
+			}
 			if reason != tc.want {
 				t.Fatalf("reason = %q (%s), want %q", reason, detail, tc.want)
 			}
@@ -774,7 +781,10 @@ func TestAcceptanceTargetGate_SpecProvision_TeardownOnEveryPostProvisionExit(t *
 			gcfg := specGateCfg(tc.dir, []string{td}, []string{td})
 			gcfg.specSupplyOn = tc.on
 			var log strings.Builder
-			teardown, reason, _ := acceptanceTargetGate(context.Background(), gcfg, tc.hosts, testExpectedSHA, "run-1", &log)
+			teardown, seed, reason, _ := acceptanceTargetGate(context.Background(), gcfg, tc.hosts, testExpectedSHA, "run-1", &log)
+			if seed != nil {
+				t.Errorf("pre-provision refusal got watch seed: %+v", seed)
+			}
 			if reason == "" || teardown != nil {
 				t.Errorf("reason=%q teardown=%v, want a pre-provision refusal with nil teardown", reason, teardown != nil)
 			}
@@ -788,7 +798,7 @@ func TestAcceptanceTargetGate_SpecProvision_TeardownOnEveryPostProvisionExit(t *
 func TestAcceptanceTargetGate_SpecProvision_TeardownMissingAdvisoryNamesSpecField(t *testing.T) {
 	ts, _ := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
 	var log strings.Builder
-	_, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(newCheckout(t, specTestOrigin), []string{"/usr/bin/true"}, nil),
+	_, _, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg(newCheckout(t, specTestOrigin), []string{"/usr/bin/true"}, nil),
 		[]string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s)", reason, detail)
@@ -816,7 +826,7 @@ func TestAcceptanceTargetGate_SpecProvision_RelativeWorkingDir(t *testing.T) {
 	writeExec(t, filepath.Join(checkout, "checkout", "bin", "stub"), `printf twice > '`+marker+`'`)
 	t.Chdir(parent)
 	var log strings.Builder
-	_, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg("checkout", []string{"./bin/stub"}, nil),
+	_, _, reason, detail := acceptanceTargetGate(context.Background(), specGateCfg("checkout", []string{"./bin/stub"}, nil),
 		[]string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s), want proceed", reason, detail)
