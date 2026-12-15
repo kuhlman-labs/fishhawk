@@ -18,6 +18,10 @@ type Authority struct {
 // VerifyAuthority evaluates every record against one independent snapshot.
 func VerifyAuthority(ctx context.Context, repo Repository, at time.Time, provider EvidenceProvider, archive Archive) map[string]Authority {
 	s, gaps := fetchEvidence(ctx, repo, at, provider)
+	// Optional fetch identifiers can contradict the independent key, never supply it.
+	if ref := archive.repo; len(gaps) == 0 && (ref.ID != "" && ref.ID != repo.RepoID || ref.Host != "" && ref.Host != repo.Host) {
+		gaps = append(gaps, "wrong_repository")
+	}
 	result := make(map[string]Authority, len(archive.Records))
 	for id, r := range archive.Records {
 		out := Authority{Live: map[string]UseClass{}, Markers: Markers{Conflict: ReasonSet{}, Incomplete: ReasonSet{}}}
@@ -76,19 +80,29 @@ func (s evidenceSnapshot) evaluate(r *Record, out *Authority) {
 		if ignore {
 			continue
 		}
-		old := resolve(a.Digest)
-		var next []DigestUse
-		if a.Action == "replace" {
-			next = resolve(a.Replacement)
-		}
 		issue := a.Current.Issue
-		if validText(issue) && issue == a.Attested.Issue && (!s.placed(issue, old) || !s.placed(issue, next)) {
-			continue
+		old, next := resolve(a.Digest), resolve(a.Replacement)
+		relevant := len(old) == 0 || (a.Action == "replace" || a.Replacement != "") && len(next) == 0
+		if validText(issue) && issue == a.Attested.Issue {
+			// Even an unknown envelope cannot apply outside both known locations.
+			if s.bound(issue) && s.bound(r.Issue) && s.designated() && issue != r.Issue && issue != s.Designation.Issue {
+				continue
+			}
+			if a.Action != "replace" && a.Replacement != "" {
+				// An ambiguous action can name a relevant digest on either side.
+				if !s.placed(issue, old) {
+					old = nil
+				}
+				if !s.placed(issue, next) {
+					next = nil
+				}
+			} else if !s.placed(issue, old) || !s.placed(issue, next) {
+				continue
+			}
 		}
 		if !s.bound(issue) {
 			gaps[Reason{"issue_binding", issue}] = struct{}{}
 		}
-		relevant := len(old) == 0 || (a.Action == "replace" && len(next) == 0)
 		uncertain := false
 		for _, side := range [][]DigestUse{old, next} {
 			for _, u := range side {
@@ -101,18 +115,13 @@ func (s evidenceSnapshot) evaluate(r *Record, out *Authority) {
 				}
 			}
 		}
-		if len(gaps) > 0 {
-			if relevant {
-				maps.Copy(out.Incomplete, gaps)
-			}
-			continue
-		}
 		// Keep known siblings in an approved manifest. An unresolved change,
 		// however, cannot establish either displacement or a new vote.
 		if uncertain && a.Action != "approve" {
+			maps.Copy(out.Incomplete, gaps)
 			continue
 		}
-		events = append(events, event{a.Current.At, a.Action, vote{issue, a.Digest}, vote{issue, a.Replacement}, relevant})
+		events = append(events, event{a.Current.At, a.Action, vote{issue, a.Digest}, vote{issue, a.Replacement}, relevant, gaps})
 	}
 	for key := range fold(events, out.Incomplete) {
 		for _, u := range resolved[key.digest] {
@@ -123,8 +132,7 @@ func (s evidenceSnapshot) evaluate(r *Record, out *Authority) {
 	}
 }
 
-// Unknown preimages cannot prove misplacement. Their uncertainty is retained
-// independently of the provenance of the act that named them.
+// Within the possible locations, only a known envelope can narrow placement.
 func (s evidenceSnapshot) placed(issue string, uses []DigestUse) bool {
 	if len(uses) == 0 {
 		return true
@@ -148,44 +156,68 @@ type event struct {
 	action    string
 	old, next vote
 	relevant  bool
+	gaps      ReasonSet
 }
 
 func fold(events []event, gaps ReasonSet) map[vote]bool {
 	slices.SortFunc(events, func(a, b event) int { return a.at.Compare(b.at) })
 	live := map[vote]bool{}
+	// A stale vote's uncertainty matters only if a later change depends on
+	// that same envelope at that location. Carry the original reasons forward.
+	doubt := map[vote]ReasonSet{}
+	note := func(key vote, reasons ReasonSet) {
+		if doubt[key] == nil {
+			doubt[key] = ReasonSet{}
+		}
+		maps.Copy(doubt[key], reasons)
+	}
 	for len(events) > 0 {
 		// All changes at one instant see the same pre-tie set.
 		add, remove := map[vote]bool{}, map[vote]bool{}
 		at := events[0].at
-		var tied []event
+		var changes []event
 		for len(events) > 0 && events[0].at.Equal(at) {
 			e := events[0]
 			events = events[1:]
-			if e.action == "approve" {
+			if e.action == "approve" && len(e.gaps) == 0 {
 				add[e.old] = true
 				continue
 			}
-			// Even with a live predecessor, a simultaneous reapproval
-			// cannot be ordered relative to this change.
-			if e.relevant {
-				tied = append(tied, e)
+			if e.action != "approve" {
+				maps.Copy(e.gaps, doubt[e.old])
 			}
-			if live[e.old] {
+			changes = append(changes, e)
+			if len(e.gaps) == 0 && live[e.old] {
 				remove[e.old] = true
 				if e.action == "replace" {
 					add[e.next] = true
 				}
 			}
 		}
-		for _, e := range tied {
-			if add[e.old] {
-				gaps[Reason{"unproven_order", e.old.digest}] = struct{}{}
-			}
-		}
 		for key := range remove {
 			delete(live, key)
 		}
+		// A proven addition establishes a fresh vote. Apply same-time
+		// uncertainty afterward so a tie cannot clear its own gap.
+		for key := range add {
+			delete(doubt, key)
+		}
 		maps.Copy(live, add)
+		for _, e := range changes {
+			if e.action != "approve" && add[e.old] {
+				e.gaps[Reason{"unproven_order", e.old.digest}] = struct{}{}
+			}
+			if len(e.gaps) == 0 {
+				continue
+			}
+			if e.relevant {
+				maps.Copy(gaps, e.gaps)
+			}
+			note(e.old, e.gaps)
+			if e.next.digest != "" && !live[e.next] {
+				note(e.next, e.gaps)
+			}
+		}
 	}
 	return live
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionrecord"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/repodoc"
 )
 
@@ -35,6 +36,7 @@ type File struct {
 
 // Archive keeps the index order and independently resolved records.
 type Archive struct {
+	repo     forge.RepoRef
 	Index    File
 	Revision string
 	Order    []string
@@ -88,7 +90,7 @@ func Load(ctx context.Context, resolver repodoc.Resolver, req repodoc.Request) A
 		return f
 	}
 	index := fetch(req.Declaration.Path)
-	a := Archive{Index: index, Revision: req.BaseRef, Records: make(map[string]*Record)}
+	a := Archive{repo: req.Repo, Index: index, Revision: req.BaseRef, Records: make(map[string]*Record)}
 	var idx *decisionrecord.Index
 	if a.Index.State == Available {
 		var err error

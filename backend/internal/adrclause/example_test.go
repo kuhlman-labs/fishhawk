@@ -145,6 +145,33 @@ func TestPortableProjection(t *testing.T) {
 			}
 		}
 	}
+	for _, tc := range []struct {
+		name, id, host string
+		match          bool
+	}{
+		{"matching repository", "42", "forge.example", true},
+		{"different repository ID", "43", "forge.example", false},
+		{"different repository host", "42", "other.example", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := exampleRequest()
+			req.Repo.ID, req.Repo.Host = tc.id, tc.host
+			q := Query{Index: req, Repository: exampleRepository(), Snapshot: instant(60), Paths: []string{db}, ArtifactRevision: artifact}
+			fetch := &recordingFetcher{files: files}
+			r := Check(t.Context(), repodoc.Resolver{Fetcher: fetch}, q, approvedExample(t))
+			if len(fetch.reads) != 9 || !slices.Contains(fetch.reads, fileRead{exampleIndex, exampleCommit, req.Repo}) {
+				t.Fatalf("archive reads %v", fetch.reads)
+			}
+			if r.Complete != tc.match || r.Paths[db].Complete != tc.match || len(r.Authority) != 4 {
+				t.Errorf("complete=%t path=%t authorities=%d", r.Complete, r.Paths[db].Complete, len(r.Authority))
+			}
+			for id, auth := range r.Authority {
+				if auth.Manual != tc.match || !tc.match && !includes(auth.Incomplete, "wrong_repository", id) {
+					t.Errorf("%s manual=%t gaps=%v", id, auth.Manual, auth.Incomplete)
+				}
+			}
+		})
+	}
 	t.Run("redirected target with original proof", func(t *testing.T) {
 		files := readExample(t)
 		replaceFile(t, files, packSidecar, legacy, keep)

@@ -138,6 +138,37 @@ func TestMixedBatch(t *testing.T) {
 	t.Run("stale approval replaced", func(t *testing.T) {
 		bothOrders(t, archive, p, []act{approval(staleID, 1), exampleAct("replace", toolsIssue, staleID, toolsDigest, 2)}, true, exactTools())
 	})
+	replace := func(old, next string, n int) act { return exampleAct("replace", toolsIssue, old, next, n) }
+	first := approval(staleID, 1)
+	withdraw := exampleAct("withdraw", toolsIssue, staleID, "", 2)
+	withdraw.Seat.Verified = false
+	seatGap := Reason{"seat_interval", withdraw.Current.ID}
+	current := replace(staleID, toolsDigest, 3)
+	t.Run("unverified stale withdrawal", func(t *testing.T) {
+		bothOrders(t, archive, p, []act{first, withdraw, current}, false, nil, seatGap, missingExact())
+	})
+	t.Run("tied stale withdrawal", func(t *testing.T) {
+		tied := exampleAct("withdraw", toolsIssue, staleID, "", 1)
+		bothOrders(t, archive, p, []act{first, tied, current}, false, nil, Reason{"unproven_order", staleID}, missingExact())
+	})
+	t.Run("stale replacement chain", func(t *testing.T) {
+		middle := stale
+		middle.RegionSHA256 = x
+		d := putStatement(c, middle)
+		chain := []act{first, replace(staleID, d, 3), replace(d, toolsDigest, 4)}
+		bothOrders(t, archive, p, chain, true, exactTools())
+		bothOrders(t, archive, p, append(chain, withdraw), false, nil, seatGap, missingExact())
+		bothOrders(t, archive, p, append(chain, withdraw, approval(d, 1)), true, exactTools())
+	})
+	t.Run("independent exact approval", func(t *testing.T) {
+		bothOrders(t, archive, p, []act{first, withdraw, approval(toolsDigest, 3)}, true, exactTools())
+	})
+	t.Run("renewed stale approval", func(t *testing.T) {
+		bothOrders(t, archive, p, []act{first, withdraw, approval(staleID, 3), replace(staleID, toolsDigest, 4)}, true, exactTools())
+	})
+	t.Run("later stale uncertainty", func(t *testing.T) {
+		bothOrders(t, archive, p, []act{approval(staleID, 0), replace(staleID, toolsDigest, 1), withdraw}, true, exactTools())
+	})
 	t.Run("missing new against stale old", func(t *testing.T) {
 		event := change(putManifest(c, staleID), "")
 		bothOrders(t, archive, p, []act{approval(toolsDigest, 1), event}, false, exactTools(), Reason{"invalid_replacement", event.Current.ID})

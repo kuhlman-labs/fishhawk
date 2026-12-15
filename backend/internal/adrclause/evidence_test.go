@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -260,6 +261,32 @@ func TestEvidenceSet(t *testing.T) {
 		p.Catalog = nil
 		checkProof(t, toolsProof(t, a, p), false, nil, Reason{"missing_preimage", toolsDigest}, missingExact())
 	})
+	t.Run("missing source preimage", func(t *testing.T) {
+		p := approvedExample(t)
+		delete(p.Catalog, toolsDigest)
+		for range 2 {
+			all := VerifyAuthority(t.Context(), p.Repo, p.At, p, a)
+			checkProof(t, all["ADR-004"], false, nil, Reason{"missing_preimage", toolsDigest}, missingExact())
+			for id, s := range exampleStatements() {
+				if id != "ADR-004" {
+					checkProof(t, all[id], true, map[string]UseClass{putStatement(Catalog{}, s): Exact})
+				}
+			}
+			slices.Reverse(p.Acts)
+		}
+	})
+	for name, issue := range map[string]string{"unknown batch": batchIssue, "unbound location": "https://forge.example/orchard/archive/issues/999"} {
+		t.Run(name, func(t *testing.T) {
+			p := approvedExample(t)
+			unknown := alternate(Catalog{}, "e")
+			p.Acts = append(p.Acts, exampleAct("approve", issue, unknown, "", 2))
+			gaps := []Reason{{"missing_preimage", unknown}}
+			if issue != batchIssue {
+				gaps = append(gaps, Reason{"issue_binding", issue})
+			}
+			bothOrders(t, a, p, p.Acts, false, exactTools(), gaps...)
+		})
+	}
 	t.Run("other source issue same repository", func(t *testing.T) {
 		p := approvedExample(t)
 		s := exampleStatements()["ADR-004"]
@@ -456,6 +483,28 @@ func TestActProof(t *testing.T) {
 			})
 		})
 	}
+	t.Run("stale old with current competitor", func(t *testing.T) {
+		p := approvedExample(t)
+		stale := exampleStatements()["ADR-004"]
+		stale.RegionSHA256 = toolsDigest
+		old, next := putStatement(p.Catalog, stale), alternate(p.Catalog, "a")
+		change := exampleAct("replace", toolsIssue, old, next, 3)
+		events := []act{approval(toolsDigest, 1), approval(old, 2), change}
+		bothOrders(t, archive, p, events, false, map[string]UseClass{toolsDigest: Exact, next: Competitor})
+		change.Action = ""
+		reasons := []Reason{{"invalid_action", change.Current.ID}, {"invalid_replacement", change.Current.ID}}
+		bothOrders(t, archive, p, []act{events[0], events[1], change}, false, exactTools(), reasons...)
+		bothOrders(t, archive, p, []act{events[0], change}, false, exactTools(), reasons...)
+		misplaced := exampleAct("", toolsIssue, putManifest(p.Catalog, old), next, 3)
+		bothOrders(t, archive, p, []act{events[0], misplaced}, false, exactTools(), Reason{"invalid_action", misplaced.Current.ID}, Reason{"invalid_replacement", misplaced.Current.ID})
+		misplaced = exampleAct("", toolsIssue, old, singletonDigest, 3)
+		bothOrders(t, archive, p, []act{events[0], misplaced}, true, exactTools())
+		malformed := exampleAct("", toolsIssue, old, "partial", 3)
+		bothOrders(t, archive, p, []act{events[0], malformed}, false, exactTools(), Reason{"invalid_action", malformed.Current.ID}, Reason{"invalid_replacement", malformed.Current.ID})
+		other := putManifest(p.Catalog, putStatement(p.Catalog, exampleStatements()["ADR-002"]))
+		unrelated := exampleAct("", batchIssue, other, putManifest(p.Catalog, old), 3)
+		bothOrders(t, archive, p, []act{approval(toolsDigest, 1), unrelated}, true, exactTools())
+	})
 	t.Run("unproven future", func(t *testing.T) {
 		p := approvedExample(t)
 		event := approval(alternate(p.Catalog, "d"), 61)
