@@ -21035,10 +21035,10 @@ func fixupResult(t *testing.T, res *mcp.CallToolResult, wrapper string, warning 
 		}
 	}
 	if warning != "" {
-		// The existing waiver wrappers use SDK key order. Compact references
-		// may precede the warning, but notes, reasons and results must follow.
+		// Only the single waiver uses SDK key order. Bulk warnings must
+		// precede even the affected ID list.
 		before, _, found := strings.Cut(text, `"fixup_warning":`)
-		if wrapper == "concern" || visible["results"] != nil {
+		if wrapper == "concern" {
 			if strings.Contains(before, `"note":`) || strings.Contains(before, `"reason":`) || strings.Contains(before, `"results":`) {
 				t.Fatalf("waiver prose precedes warning: %.350s", text)
 			}
@@ -21135,6 +21135,29 @@ func TestFixupActionToolResults(t *testing.T) {
 	bulk := map[string]any{"run_id": mqPromoteRunID, "concern_ids": []string{fxHit, fxOther}, "reason": "verified", "judgement": "no_defect"}
 	propose := map[string]any{"concern_id": fxHit, "reason": "verified", "evidence": "test fixture", "judgement": "no_defect"}
 	advance := map[string]any{"run_id": mqPromoteRunID, "confirm": true}
+	t.Run("maximum affected batch", func(t *testing.T) {
+		ids := make([]string, 50)
+		items := make([]map[string]any, len(ids))
+		for i := range ids {
+			ids[i] = uuid.NewString()
+			items[i] = map[string]any{"concern_id": ids[i], "applied": true, "state": "waived",
+				"state_reason": "verified", "fixup_ref": json.RawMessage("{" + fxLink + "}")}
+		}
+		body := `{` + observation + `"run_id":"` + mqPromoteRunID + `","reason":"verified","waived":50,"failed":0,"affected_concern_ids":` +
+			mustMarshalJSON(t, ids) + `,"results":` + mustMarshalJSON(t, items) + `}`
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST "+batch, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		})
+		args := map[string]any{"run_id": mqPromoteRunID, "concern_ids": ids, "reason": "verified", "judgement": "no_defect"}
+		res := fixupCall(t, wsmSessionFor(t, mux), "fishhawk_waive_concerns", args, false)
+		got := fixupResult(t, res, "result", fxWarning)
+		var want map[string]any
+		if err := json.Unmarshal([]byte(body), &want); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("maximum batch changed in transit (%v): %.350s", err, rejectResultText(t, res))
+		}
+	})
 	for _, tc := range []struct {
 		name, tool, path, wrapper string
 		args                      map[string]any
@@ -21149,7 +21172,8 @@ func TestFixupActionToolResults(t *testing.T) {
 		{"handoff", "fishhawk_rebase_run_branch", rebase, "result", advance, 202, `{` + observation + `"conflict_resolution_triggered":true,"conflict_resolution_note":"queued"}`, "conflict_resolution_triggered", true},
 		{"unrelated", "fishhawk_waive_concern", single, "concern", waive, 200, `{"state":"waived"}`, "state", "waived"},
 		{"legacy", "fishhawk_rebase_run_branch", rebase, "result", advance, 200, `{"already_up_to_date":true}`, "already_up_to_date", true},
-		{"refused", "fishhawk_propose_waive", single + "-proposal", "", propose, 403, `{"error":{"code":"run_token_forbidden","message":"operator only"}}`, "", nil},
+		{"refused", "fishhawk_propose_waive", single + "-proposal", "", propose, 403, `{"error":{"code":"run_token_forbidden","message":"operator only"}}`, "HTTP 403 (run_token_forbidden): operator only", nil},
+		{"bulk refused", "fishhawk_waive_concerns", batch, "result", bulk, 403, `{"error":{"code":"cross_run_waive","message":"wrong run"}}`, "HTTP 403 (cross_run_waive): wrong run", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireFixupSchema(t, tc.tool, "fixup_warning", "fixup_refs", "trigger_sequence", "actor_kind", "actor_subject", "delegated", "phase")
@@ -21162,7 +21186,7 @@ func TestFixupActionToolResults(t *testing.T) {
 			cs := wsmSessionFor(t, mux)
 			res := fixupCall(t, cs, tc.tool, tc.args, tc.code >= 400)
 			if tc.code >= 400 {
-				if text := rejectResultText(t, res); !strings.Contains(text, "HTTP 403 (run_token_forbidden): operator only") || strings.Contains(text, "fixup_warning") || res.StructuredContent != nil {
+				if text := rejectResultText(t, res); !strings.Contains(text, tc.field) || strings.Contains(text, "fixup_warning") || res.StructuredContent != nil {
 					t.Fatalf("refusal changed: %s", text)
 				}
 				return

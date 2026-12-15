@@ -42,6 +42,9 @@ type fixupRoute struct {
 	StageState run.StageState `json:"stage_state,omitempty"`
 	// An explicit [] is an ID-less pass. Only nil means unknown membership.
 	ConcernIDs []uuid.UUID `json:"concern_ids,omitzero"`
+	// Other possible selections are for waiver caution only. Never attach
+	// their IDs to the displayed trigger or use them for a confirmed match.
+	unsequenced [][]uuid.UUID
 }
 
 func (r fixupRoute) live() bool {
@@ -96,7 +99,7 @@ func (s *Server) readFixupAdvisory(ctx context.Context, runID uuid.UUID, rn *run
 	// Bind by the envelope before decoding. Bad payloads cannot resurrect
 	// an older pass. Unsequenced rows cannot establish ordering on their stage.
 	newest := make(map[uuid.UUID]*audit.Entry)
-	unordered := make(map[uuid.UUID]bool)
+	unordered := make(map[uuid.UUID][][]uuid.UUID)
 	for _, e := range triggers {
 		if e.StageID == nil || *e.StageID == uuid.Nil {
 			a.incomplete = true
@@ -105,7 +108,9 @@ func (s *Server) readFixupAdvisory(ctx context.Context, runID uuid.UUID, rn *run
 		}
 		id := *e.StageID
 		if e.Sequence <= 0 {
-			unordered[id] = true
+			candidate := fixupRoute{fixupRef: fixupRef{StageID: id}}
+			candidate.decodeTrigger(e)
+			unordered[id] = append(unordered[id], candidate.ConcernIDs)
 		}
 		if prev := newest[id]; prev == nil || e.Sequence > prev.Sequence {
 			newest[id] = e
@@ -127,7 +132,7 @@ func (s *Server) readFixupAdvisory(ctx context.Context, runID uuid.UUID, rn *run
 	for id, e := range newest {
 		_, settled := earliestOutcomeAfter(outcomes, e.StageID, e.Sequence)
 		_, superseded := converted[fixupSupersessionKey{StageID: id, TriggerSequence: e.Sequence}]
-		if !unordered[id] && (settled || superseded) {
+		if unordered[id] == nil && (settled || superseded) {
 			delete(newest, id)
 		}
 	}
@@ -148,9 +153,10 @@ func (s *Server) readFixupAdvisory(ctx context.Context, runID uuid.UUID, rn *run
 		verified = read(CategoryMergeCandidateVerified)
 	}
 	for id, e := range newest {
-		uncertain := incomplete || unordered[id] || fixupCompetitor(id, verify, verified) ||
+		uncertain := incomplete || unordered[id] != nil || fixupCompetitor(id, verify, verified) ||
 			fixupCompetitor(id, conflict, failed, pushed)
 		if route, keep := s.projectFixupRoute(ctx, runID, id, e, uncertain); keep {
+			route.unsequenced = unordered[id]
 			a.Routes = append(a.Routes, route)
 		}
 	}
@@ -331,7 +337,10 @@ func (a fixupAdvisory) forConcerns(rows ...*concern.Concern) fixupAdvisory {
 	}
 	for _, r := range a.Routes {
 		ids := byStage[r.StageID]
-		if ids != nil && (r.ConcernIDs == nil || slices.ContainsFunc(r.ConcernIDs, func(id uuid.UUID) bool { return ids[id] })) {
+		overlaps := func(selection []uuid.UUID) bool {
+			return selection == nil || slices.ContainsFunc(selection, func(id uuid.UUID) bool { return ids[id] })
+		}
+		if ids != nil && (overlaps(r.ConcernIDs) || slices.ContainsFunc(r.unsequenced, overlaps)) {
 			subset.Routes = append(subset.Routes, r)
 		}
 	}

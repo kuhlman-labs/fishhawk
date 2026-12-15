@@ -408,6 +408,7 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	registerFixupStage(srv, resolver)
 	registerWaiveConcern(srv, resolver)
 	registerWaiveConcerns(srv, resolver)
+	srv.AddReceivingMiddleware(bulkWaiveDisplay)
 	// E83.53 / #4086: the human-only resolve-with-evidence counterpart to the
 	// operator_evidence_routed veto, adjacent to the waive it is NOT.
 	registerResolveConcerns(srv, resolver)
@@ -1913,6 +1914,32 @@ func fixupDisplay[T any](out T, warned bool) (*mcp.CallToolResult, T, error) {
 	}
 	data, err := json.Marshal(out)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, out, err
+}
+
+// bulkWaiveDisplay restores declaration order after SDK validation so even
+// a full batch of affected IDs follows the warning. Keep the SDK's structured
+// result and leave other tools, refusals and clean batches untouched.
+func bulkWaiveDisplay(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		result, err := next(ctx, method, req)
+		call, ok := req.(*mcp.CallToolRequest)
+		if !ok || call.Params.Name != "fishhawk_waive_concerns" {
+			return result, err
+		}
+		reply, ok := result.(*mcp.CallToolResult)
+		if !ok || reply.IsError {
+			return result, err
+		}
+		raw, _ := reply.StructuredContent.(json.RawMessage)
+		var out WaiveConcernsOutput
+		if json.Unmarshal(raw, &out) == nil && out.Result.FixupWarning != "" {
+			display, _, err := fixupDisplay(out, true)
+			if err == nil {
+				reply.Content = display.Content
+			}
+		}
+		return result, err
+	}
 }
 
 // finishNextActions runs once after all folds, including queue rewrites.

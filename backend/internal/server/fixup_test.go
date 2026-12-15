@@ -7718,16 +7718,32 @@ func TestFixupAdvisoryGaps(t *testing.T) {
 			requireNoFixupWarning(t, a.forConcerns(&other))
 		})
 	}
-	t.Run("unsequenced trigger alongside settlement", func(t *testing.T) {
-		f := newAdvisoryFixture(t)
-		f.au.seeded = append(f.au.seeded, advisoryTrigger(f.st, 0, []uuid.UUID{f.row.ID}))
-		f.event(CategoryFixupPushed, 12)
-		a := f.read(t)
-		requireFixupWarning(t, a, "incomplete", f.st.ID.String(), "trigger 10")
-		if a.match(f.row) != nil {
-			t.Fatal("unsequenced evidence was ignored")
-		}
-	})
+	for _, settled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unsequenced trigger/settled=%t", settled), func(t *testing.T) {
+			f := newAdvisoryFixture(t)
+			unordered := *f.row
+			unordered.ID = uuid.New()
+			f.au.seeded = append(f.au.seeded, advisoryTrigger(f.st, 0, []uuid.UUID{unordered.ID}))
+			if settled {
+				f.event(CategoryFixupPushed, 12)
+			}
+			a := f.read(t)
+			requireFixupWarning(t, a, "incomplete", f.st.ID.String(), "trigger 10")
+			for _, row := range []*concern.Concern{&unordered, f.row} {
+				waiver := a.forConcerns(row)
+				requireFixupWarning(t, waiver, "incomplete", f.st.ID.String())
+				if a.match(row) != nil || waiver.match(row) != nil {
+					t.Fatal("unsequenced evidence became a confirmed match")
+				}
+			}
+			miss := unordered
+			miss.StageID = f.first.ID
+			requireNoFixupWarning(t, a.forConcerns(&miss))
+			miss = unordered
+			miss.ID = uuid.New()
+			requireNoFixupWarning(t, a.forConcerns(&miss))
+		})
+	}
 	t.Run("verify gap on one stage", func(t *testing.T) {
 		f := newAdvisoryFixture(t)
 		f.au.seeded = append(f.au.seeded, advisoryTrigger(f.first, 2, []uuid.UUID{f.row.ID}))
