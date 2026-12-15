@@ -2242,12 +2242,16 @@ components:
       description: |
         A workflow run record. State follows the explicit transition
         table in `backend/internal/run/transition.go`.
+        Only `GET /v0/runs/{run_id}` adds `fixup_warning` and `fixup_routes`,
+        independently of concern storage. Lists and other embeddings omit them.
       required:
         [id, repo, workflow_id, workflow_sha, trigger_source, state,
          retry_attempt, max_retries_snapshot, runner_kind, forge,
          runner_kind_resolved, drive, cost_usd_total, resolved_model,
          created_at, updated_at]
       properties:
+        fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+        fixup_routes: { $ref: '#/components/schemas/FixupRoutes' }
         id: { $ref: '#/components/schemas/UUID' }
         repo:
           type: string
@@ -3252,7 +3256,12 @@ components:
           allOf: [{ $ref: '#/components/schemas/UUID' }]
           description: "The run holding the base's line (this run when live); omitted when the base has no live entry."
         eject_reason: { type: string, description: 'Reserved; always omitted on an active entry.' }
-        note: { type: string, description: One sentence naming what happens next. }
+        note:
+          type: string
+          description: |
+            On run and gate reads, yielded approval and veto remedies first
+            direct the operator to reread the gate, wait for any fix-up to
+            settle, refresh and verify the PR head and check the gate again.
         merge_intent:
           type: boolean
           description: |
@@ -3413,6 +3422,9 @@ components:
     MergeQueueNextStep:
       type: string
       description: |
+        Before acting on an approval or reapproval step, reread the gate,
+        wait for any fix-up to settle, refresh and verify the PR head and
+        recheck the gate.
         The operator remedy for a yield, a TOTAL mapping of `yield_reason`:
         `approve_pr` (review_required, dismissed, absent, forge_review_required),
         `dismiss_review` (vetoed), `retry_after` (undetermined,
@@ -3896,6 +3908,112 @@ components:
               state:
                 type: string
                 description: The campaign's state (`running`, `paused`, `cancelled`, ...).
+
+    FixupWarning:
+      type: string
+      description: |
+        A single-line observation of an unsettled implement fix-up or
+        incomplete evidence. Queued or running work can move the PR head.
+        Reread `GET /v0/runs/{run_id}/gate-view`, wait for settlement
+        (dispatch may be needed), refresh and verify the PR head, then
+        recheck the gate before waiving, rebasing, approving or reapproving.
+        An observation never locks the head or changes a decision. A read
+        failure can produce a warning without a route or reference. A clean
+        sample omits the advisory fields.
+
+    FixupLink:
+      type: object
+      description: Identifies one confirmed live route within the same run.
+      required: [stage_id, trigger_sequence]
+      properties:
+        stage_id: { $ref: '#/components/schemas/UUID' }
+        trigger_sequence: { type: integer, format: int64, minimum: 1 }
+
+    FixupRef:
+      type: object
+      description: |
+        Compact evidence from the newest `stage_fixup_triggered` for one
+        implement stage. The actor comes from the trigger envelope, even
+        when a different caller reads the run or performs a write. Unknown
+        or unsafe values are omitted. Only confirmed queued, dispatched,
+        running or paused routes can establish a pending concern match.
+      required: [phase]
+      properties:
+        stage_id: { $ref: '#/components/schemas/UUID' }
+        trigger_sequence: { type: integer, format: int64, minimum: 1 }
+        phase:
+          type: string
+          enum: [queued, dispatched, running, paused, stopped, unknown]
+          description: |
+            `queued` covers pending and awaiting_host_dispatch, `paused`
+            covers awaiting_scope_decision. A failed pass without an outcome
+            is `stopped` and may resume on retry. `unknown` indicates
+            incomplete or conflicting evidence, including a trigger seen
+            before reopen. Check status and recovery in either case.
+        actor_kind: { type: string, enum: [user, agent, system] }
+        actor_subject: { type: string, maxLength: 80 }
+        delegated:
+          type: string
+          maxLength: 80
+          description: Delegation rule recorded on the trigger, when available.
+
+    FixupRefs:
+      type: array
+      items: { $ref: '#/components/schemas/FixupRef' }
+      description: |
+        Sampled once after authorization and validation, before mutation.
+        Waiver and proposal responses scope the sample to the targeted rows
+        by run, implement stage and concern UUID. Unknown membership can
+        warrant caution without confirming a match. Rebase samples the whole
+        run, including passes without concern IDs. A pass can start, settle
+        or move the head during the request. Read the gate for current routes.
+        Error envelopes and refusal precedence are unchanged.
+
+    FixupRoute:
+      allOf:
+        - $ref: '#/components/schemas/FixupRef'
+        - type: object
+          properties:
+            stage_type: { type: string, enum: [implement] }
+            stage_state:
+              type: string
+              description: Literal stage state when known, independent of phase.
+            concern_ids:
+              type: array
+              items: { $ref: '#/components/schemas/UUID' }
+              description: |
+                Original UUIDs in trigger order, including a minted operator
+                concern once. Later dispositions leave this list intact.
+                An empty array means an ID-less pass. Omission means unknown
+                membership. Never infer membership from open rows or counts.
+
+    FixupRoutes:
+      type: array
+      items: { $ref: '#/components/schemas/FixupRoute' }
+      description: |
+        Run-wide in trigger sequence order, even with `stage_kind` filtering.
+        Only the newest trigger per stage qualifies. A later same-stage
+        `fixup_pushed`, `fixup_no_changes` or `stage_fixup_recovered`
+        settles it, as does a supersession marker confirmed by a subsequent
+        matching merge-candidate verify trigger. A marker alone does not.
+        Recovery may follow a refused reopen. Settlement removes derived
+        labels and links, leaving audit history and stored dispositions
+        intact. Terminal runs and cancelled or superseded stages have no
+        live overlay. If MCP status elides routes, read the gate again.
+      examples:
+        - - stage_id: 57620000-0000-4000-8000-000000000001
+            stage_type: implement
+            stage_state: pending
+            phase: queued
+            trigger_sequence: 42
+            actor_kind: agent
+            actor_subject: operator-agent/campaign
+            delegated: convergent_concerns
+            concern_ids: [57620001-0000-4000-8000-000000000002, 57620001-0000-4000-8000-000000000001]
+        - - stage_id: 57620000-0000-4000-8000-000000000001
+            phase: unknown
+            trigger_sequence: 43
+
     RunConcerns:
       type: object
       description: |
@@ -3934,7 +4052,7 @@ components:
           type: object
           additionalProperties:
             type: integer
-          description: Open-concern count per lifecycle state.
+          description: Counts displayed states, including live pending matches. Open membership and totals still follow the ledger.
           example: { raised: 2, addressed_pending: 1 }
         open_implement:
           type: integer
@@ -3992,8 +4110,24 @@ components:
         The full untruncated note is served by
         `GET /v0/runs/{run_id}/gate-view` (and the originating `*_reviewed`
         audit entry).
+        A stored pending row can outlive a settled fix-up, as in this
+        example after a no-change report. Only `routed_by` confirms a live link.
+      example:
+        id: 57620001-0000-4000-8000-000000000002
+        stage_kind: implement
+        severity: medium
+        category: scope
+        state: addressed_pending
+        has_suggested_patch: false
       required: [id, stage_kind, severity, category, state, has_suggested_patch]
       properties:
+        routed_by: { $ref: '#/components/schemas/FixupLink' }
+        stored_state:
+          type: string
+          description: |
+            Ledger state when it differs from the displayed `addressed_pending`.
+            `routed_by` links a live match on run, implement stage and concern
+            UUID even when the ledger already says `addressed_pending`.
         id:
           $ref: '#/components/schemas/UUID'
           description: |
@@ -4017,7 +4151,7 @@ components:
         state:
           type: string
           description: |
-            Lifecycle state. Open states are raised, addressed_pending,
+            Displayed state. Open states are raised, addressed_pending,
             reopened; the full enum adds addressed, waived, superseded,
             deferred, addressed_by_condition (closed states never appear in
             this block). `waived` is operator-reachable via
@@ -4093,8 +4227,12 @@ components:
         when the audit reads are unavailable the concerns are returned intact
         with `history_incomplete=true` and `history_gaps` naming each
         unreadable category.
+        `fixup_warning` can flag incomplete identity or membership even if
+        all categories were readable. The observation covers the whole run.
       required: [run_id, open, settled, suppressed_relitigations, history_incomplete]
       properties:
+        fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+        fixup_routes: { $ref: '#/components/schemas/FixupRoutes' }
         run_id:
           $ref: '#/components/schemas/UUID'
         stage_kind:
@@ -5838,8 +5976,12 @@ components:
         on the attention scan), because the approval half costs forge reads.
         Omitted when the run has no pull request url or is failed/cancelled.
         Both arrays are always present (possibly empty) when the block is.
+        The block repeats the gate's `fixup_warning` and `fixup_routes`
+        unchanged. They affect neither array nor the verdict.
       required: [blockers, undetermined]
       properties:
+        fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+        fixup_routes: { $ref: '#/components/schemas/FixupRoutes' }
         blockers:
           type: array
           items: { $ref: '#/components/schemas/GateViewMergeBlocker' }
@@ -5850,9 +5992,8 @@ components:
             read-only over the run's own ledger: the GET never runs the
             child-slice reconcile, so an uncopied succeeded-child concern
             appears only once a POST reconciles it; case 17) and/or
-            `approval_dismissed`, with the
-            merge endpoint's message and details verbatim (see that
-            operation's 409 cases 8, 10 and 11). `approval_dismissed` is an
+            `approval_dismissed`. See the merge operation's 409 cases
+            8, 10 and 11. `approval_dismissed` is an
             ADVISORY display only (ADR-112 R3, #4619): the merge endpoint's
             approval refusal now comes from the forge-approval fold
             (`409 forge_approval_required`, case 9), so the two surfaces
@@ -6005,7 +6146,10 @@ components:
           enum: [acceptance_stale, review_coverage_incomplete, first_officer_finding_open, blocking_concern_open, approval_dismissed]
         message:
           type: string
-          description: The merge endpoint's refusal message, verbatim.
+          description: |
+            The refusal message. The advisory `approval_dismissed` remedy
+            starts with a fresh gate check, settlement and head verification
+            before suggesting reapproval.
         details:
           type: object
           additionalProperties: true
@@ -6501,6 +6645,13 @@ components:
       description: One OPEN concern with its full decision context.
       required: [id, stage_kind, origin_review_sequence, severity, category, state, note, has_suggested_patch, judgement]
       properties:
+        routed_by: { $ref: '#/components/schemas/FixupLink' }
+        stored_state:
+          type: string
+          description: |
+            Ledger state when it differs from the displayed `addressed_pending`.
+            `routed_by` links a live match on run, implement stage and concern
+            UUID even when the ledger already says `addressed_pending`.
         id: { $ref: '#/components/schemas/UUID' }
         stage_kind:
           type: string
@@ -6819,6 +6970,15 @@ components:
         review.
       required: [id, stage_kind, state, severity, category, note, judgement]
       properties:
+        routing_state:
+          type: string
+          enum: [addressed_pending]
+          description: |
+            A live reroute whose best-effort mark failed. The row remains
+            here once as `superseded` with a mismatch warning on the gate.
+            A successful reroute returns it to the open set. Waived,
+            deferred and resolved rows keep their disposition without links.
+        routed_by: { $ref: '#/components/schemas/FixupLink' }
         id: { $ref: '#/components/schemas/UUID' }
         stage_kind:
           type: string
@@ -9669,6 +9829,8 @@ components:
         `state_reason`.
       required: [id, run_id, stage_id, stage_kind, severity, category, note, state, state_reason]
       properties:
+        fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+        fixup_refs: { $ref: '#/components/schemas/FixupRefs' }
         id:
           $ref: '#/components/schemas/UUID'
         run_id:
@@ -18097,8 +18259,12 @@ paths:
   /v0/runs/{run_id}:
     get:
       operationId: getRun
-      summary: Get a run
+      summary: Get a run and its unsettled implement fix-ups
       description: |
+        The optional `fixup_warning` and `fixup_routes` identify unsettled
+        implement passes even if `concerns` is unavailable. Check the gate
+        for full routes and dispositions before acting.
+
         Point read. A non-admin cookie-session caller who does not hold `read`
         on the run's repository at the forge is DENIED 403 `repo_forbidden`
         (ADR-057 Amendment A2 / #2071) rather than filtered — the same rule
@@ -19093,8 +19259,16 @@ paths:
   /v0/runs/{run_id}/rebase-branch:
     post:
       operationId: rebaseRunBranch
-      summary: Advance a run branch onto its declared base (operator-gated)
+      summary: Advance the run branch onto its base and report fix-ups observed before rebase
       description: |
+        The 200 (merged, already current or verify rerun) and 202 (conflict
+        handoff) responses carry optional `fixup_warning` and `fixup_refs`
+        from before the advance. Even a pass converted during the request
+        can appear beside `merge_candidate_fixup_superseded: true`.
+        A `not_queued` note starts with a fresh gate check even after a clean
+        sample. Wait for any fix-up to settle, refresh and verify the head,
+        then recheck the gate before approving.
+
         Operator-gated: has the RUNNER advance its own lineage branch onto the
         declared base, so an operator whose run branch fell BEHIND never has to
         resolve in a worktree and push to a branch ADR-035 declares
@@ -19303,6 +19477,8 @@ paths:
               schema:
                 type: object
                 properties:
+                  fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+                  fixup_refs: { $ref: '#/components/schemas/FixupRefs' }
                   run_id: { $ref: '#/components/schemas/UUID' }
                   pr_number: { type: integer }
                   branch: { type: string }
@@ -19367,8 +19543,10 @@ paths:
                       step instead.
                   merge_candidate_verify_state:
                     type: string
-                    enum: [not_required, unverified, in_flight, passed, failed, held]
+                    enum: [not_required, unverified, in_flight, passed, failed, held, not_queued]
                     description: |
+                      `not_queued` means admission found the run ineligible.
+                      No pass started. See `merge_candidate_verify_note`.
                       The live head's ADR-090 merge-candidate verify state after
                       this call (E83.33 / #4018). `not_required` when the
                       workflow declares no `executor.verify` command or the head
@@ -19412,6 +19590,8 @@ paths:
                   merge_candidate_verify_note:
                     type: string
                     description: |
+                      For `not_queued`, instructions to check the gate before
+                      approval, followed by the admission remedy.
                       Constant sentence for a live pass: what the verify-only
                       pass does (fetch the run-branch tip, run ONLY the declared
                       verify command in full form in the isolated gate, report
@@ -19462,6 +19642,8 @@ paths:
               schema:
                 type: object
                 properties:
+                  fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+                  fixup_refs: { $ref: '#/components/schemas/FixupRefs' }
                   run_id: { $ref: '#/components/schemas/UUID' }
                   pr_number: { type: integer }
                   branch: { type: string }
@@ -19916,7 +20098,7 @@ paths:
   /v0/runs/{run_id}/merge:
     post:
       operationId: mergeRun
-      summary: Record an operator merge verdict and dispatch the forge merge (on GitHub a head-pinned merge is synchronous, never an auto-merge) with the repository's declared merge method, default squash (skipped when already merged)
+      summary: Record a merge verdict and dispatch the forge merge, with fix-up guidance before PR approval
       description: |
         The one-verb operator merge path (E48.7 / #1954). Records the
         operator's merge verdict as a chained `merge_verdict_recorded` audit
@@ -19930,6 +20112,11 @@ paths:
         merge at the verified head and never an auto-merge (#4676), an
         unpinned GitHub run enables GitHub auto-merge, and a GitLab run
         queues `merge_when_pipeline_succeeds` (squash for squash, an explicit squash=false for merge) on the merge request.
+
+        First reread `GET /v0/runs/{run_id}/gate-view` for `fixup_warning`
+        and `fixup_routes`. Queued or running fix-ups can move the head.
+        Wait for settlement, refresh and verify the PR head, then recheck
+        the gate before approval or reapproval, even after a clean read.
         The PR-approval review itself stays a `gh pr review --approve` step
         under the operator's own GitHub identity (App-identity approval is
         deferred to E39).
@@ -20307,6 +20494,12 @@ paths:
                   message: { type: string, description: 'On the already_merged path, the operator-facing explanation: what was (or was not) recorded, and — on a still non-terminal run — POST /v0/runs/{run_id}/reconcile-merge as the settling verb. The message names WHAT failed and the recovery verb but never carries the underlying storage error text, which stays in the operator log correlated by request id.' }
         '202':
           description: |
+            When the approval leg alone causes a yield, the queue can
+            accept intent and skip the entry. The message directs a fresh
+            gate check, settlement and head verification before the approval
+            or veto remedy. Check `merge_candidate_queue.note` on the run
+            or gate for the current step.
+
             ADR-093 slice 1 (E87.4 / #4295): the run is merge-queue eligible
             and was ENQUEUED with the operator's merge intent instead of
             refused. Nothing merged and no merge verdict was recorded; the
@@ -20381,6 +20574,13 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
+            Approval remedies in `forge_approval_required`, blocked
+            `merge_checks_pending` (review required or changes requested)
+            and `merge_conflicting` first direct a fresh gate read, waiting
+            for any fix-up to settle, refreshing and verifying the PR head
+            and rechecking the gate. Codes and `details.next_step` are
+            unchanged. This guidance adds no authorization or merge check.
+
             `repository_all_stop` (E116.1 / #5710): a repository all stop
             binds the run's repository. Decided right after the run is loaded
             and found non-terminal, BEFORE any merge verdict, queue intent,
@@ -20440,7 +20640,8 @@ paths:
             `verdict_recorded: true` and `verdict_sequence`. Waiting cannot resolve it:
             resolve the conflict on the run branch, vouch the resulting commit
             with `vouch-commit` so the `fishhawk_audit_complete` check re-posts,
-            re-approve the pull request, and re-invoke the merge.
+            reread the gate, wait for any fix-up to settle, refresh and verify
+            the PR head, then recheck the gate before reapproving and retrying.
             (5) The pull request head does not contain the current base tip
             (`merge_base_behind`, ADR-090 D1). `details` carry
             `{run_id, pr_url, head_sha, base_ref, behind_by, next_step:
@@ -20662,8 +20863,9 @@ paths:
             pull request. The message
             names the head the merge-candidate gate admitted, and the head the
             approval was evaluated at only when the review stage declares an
-            approval gate. Re-invoke once the head settles (and is
-            re-approved, on a declared gate): the re-invoke re-runs the
+            approval gate. Reread the gate, wait for any fix-up to settle,
+            refresh and verify the PR head, then recheck the gate before
+            reapproval on a declared gate. Re-invoking the merge reruns the
             merge-candidate gate (and, on a declared gate, the forge-approval
             fold) at the new head. (16) `merge_method_refused` (E93.2 /
             #4658): the run's declared merge method cannot carry this merge.
@@ -23664,8 +23866,13 @@ paths:
   /v0/runs/{run_id}/gate-view:
     get:
       operationId: getRunGateView
-      summary: Gate-scoped decision view for a run
+      summary: Read the review gate, run-wide fix-ups and merge readiness
       description: |
+        Read `fixup_warning` and `fixup_routes` before acting. A stage filter
+        narrows concern rows only. The same observation appears inside
+        `merge_readiness` when present. If `fishhawk_get_run_status` trims
+        `next_actions.fixup_routes`, use this read or `fishhawk_get_gate_view`.
+
         Answers "what is still open at this gate and why" in ONE call
         (#1960): every OPEN concern with its FULL note prose, the per-concern
         cross-round history reconstructed from the immutable audit payloads
@@ -34804,7 +35011,7 @@ paths:
   /v0/runs/{run_id}/merge-queue/promote:
     post:
       operationId: promoteMergeQueueEntry
-      summary: Promote a held merge-queue entry to the head of its base's line, or directly behind an entry it may never displace
+      summary: Promote a held merge-queue entry or explain why it must wait
       description: |
         Operator PROMOTE of a run's held merge-queue entry (ADR-093 D2, E87.6
         / #4297), so a run that unblocks the others is admitted next. The
@@ -34910,7 +35117,14 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`merge_queue_not_queued`, `merge_queue_entry_live` or `merge_queue_entry_yielded` (see the refusal ladder above; `details.run_id` names the run). Nothing was written.'
+          description: |
+            `merge_queue_not_queued`, `merge_queue_entry_live` or
+            `merge_queue_entry_yielded`. `details.run_id` identifies the run.
+            Nothing was written. For an approval
+            or veto yield the message directs a fresh gate check, settlement,
+            head refresh and verification before `details.next_step`.
+            The paired MCP client shows that message before details and its
+            approval hint. A legacy server may lack the reminder.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -35732,8 +35946,12 @@ paths:
   /v0/concerns/{concern_id}/waive:
     post:
       operationId: waiveConcern
-      summary: Waive an open review concern with an audited reason
+      summary: Waive an open concern with an audited reason and report affected fix-ups
       description: |
+        On success `fixup_warning` and `fixup_refs` describe the pre-waiver
+        sample. The waiver settles the concern while its fix-up can still
+        move the head.
+
         Transitions one OPEN review concern (`raised`,
         `addressed_pending`, or `reopened`) to the terminal `waived`
         state (E22.X / #984) — the operator judgment that the concern
@@ -35943,7 +36161,7 @@ paths:
   /v0/concerns/{concern_id}/waive-proposal:
     post:
       operationId: proposeConcernWaive
-      summary: Propose a waive of a server-check concern for a human to confirm
+      summary: Propose a server-check waiver for human confirmation and report affected fix-ups
       description: |
         Records a PENDING waive proposal on one open `server_check` concern
         (ADR-143 A1, E80.28 / #5229). The proposal **clears nothing** and
@@ -35996,13 +36214,17 @@ paths:
                 expected_head_sha: { type: string, description: 'Optional. When set and different from the recorded run head, the request is refused 409 `waive_proposal_head_moved`.' }
       responses:
         '201':
-          description: Proposal recorded; the concern is unchanged.
+          description: |
+            Proposal recorded. The concern is unchanged. Optional
+            `fixup_warning` and `fixup_refs` describe the pre-proposal sample.
           content:
             application/json:
               schema:
                 type: object
                 required: [proposal, proposed_by, credential_kind, next_step]
                 properties:
+                  fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+                  fixup_refs: { $ref: '#/components/schemas/FixupRefs' }
                   proposal: { $ref: '#/components/schemas/WaiveProposal' }
                   proposed_by: { type: string, description: The acting subject (#5227 acting-identity echo). }
                   credential_kind: { type: string }
@@ -36064,7 +36286,7 @@ paths:
   /v0/concerns/{concern_id}/waive-proposal/confirm:
     post:
       operationId: confirmConcernWaiveProposal
-      summary: Confirm a pending waive proposal (Web UI session only)
+      summary: Confirm a waiver and report affected fix-ups (Web UI session only)
       description: |
         A human confirms a live waive proposal in one step (ADR-143 A1,
         #5229): the concern is waived exactly as a direct human waive, with
@@ -36114,7 +36336,9 @@ paths:
                 delegated: { type: boolean, description: 'Parsed only so the guard refuses it (`concern_requires_human`).' }
       responses:
         '200':
-          description: Concern waived.
+          description: |
+            Concern waived. The same top-level `fixup_warning` and `fixup_refs`
+            as a direct waiver describe the sample before confirmation.
           content:
             application/json:
               schema:
@@ -36177,7 +36401,7 @@ paths:
   /v0/concerns/{concern_id}/waive-proposal/reject:
     post:
       operationId: rejectConcernWaiveProposal
-      summary: Reject a pending waive proposal (Web UI session only)
+      summary: Reject a waiver proposal and report affected fix-ups (Web UI session only)
       description: |
         A human rejects a live waive proposal (ADR-143 A1, #5229). Reject
         clears nothing, but it is the paired human decision on the same
@@ -36207,13 +36431,17 @@ paths:
                 delegated: { type: boolean, description: 'Parsed only so the guard refuses it.' }
       responses:
         '200':
-          description: Proposal rejected; the concern is unchanged and open.
+          description: |
+            Proposal rejected. The concern stays open. Optional `fixup_warning`
+            and `fixup_refs` describe the sample before rejection.
           content:
             application/json:
               schema:
                 type: object
                 required: [concern_id, proposal_sequence, state, decided_by, credential_kind]
                 properties:
+                  fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+                  fixup_refs: { $ref: '#/components/schemas/FixupRefs' }
                   concern_id: { $ref: '#/components/schemas/UUID' }
                   proposal_sequence: { type: integer, format: int64 }
                   state: { type: string, enum: [rejected] }
@@ -36259,8 +36487,11 @@ paths:
   /v0/runs/{run_id}/concerns:
     get:
       operationId: listRunConcerns
-      summary: List a run's review concerns, optionally with its decomposition children's
+      summary: List stored concerns for a run and optionally its decomposition children
       description: |
+        `state=all` returns stored states, including settled rows, without
+        the gate's live routing labels or links.
+
         Lists a run's review concerns (#4101) and, with
         `include_children=true`, those of its decomposition children, so an
         operator collecting concern ids across a fan-out for
@@ -36334,7 +36565,7 @@ paths:
   /v0/runs/{run_id}/concerns/waive:
     post:
       operationId: bulkWaiveConcerns
-      summary: Waive several of one run's open concerns with one audited reason
+      summary: Waive open concerns with one audited reason and identify live fix-up matches
       description: |
         The BULK sibling of `POST /v0/concerns/{concern_id}/waive` (E64.77 /
         #3318): waive a LIST of THIS run's open concerns under ONE reason,
@@ -36449,6 +36680,10 @@ paths:
       responses:
         '200':
           description: |
+            A single pre-batch observation supplies `fixup_warning` and
+            `fixup_refs` when relevant. For confirmed live matches use
+            `affected_concern_ids` and each item's `fixup_ref` independently
+            of whether the write succeeded.
             The batch was applied. `waived` counts items with `applied: true`,
             `failed` counts `applied: false`, and `results` is in REQUEST order —
             so a three-item batch whose SECOND item failed reports
@@ -36459,6 +36694,14 @@ paths:
                 type: object
                 required: [run_id, reason, waived, failed, results]
                 properties:
+                  affected_concern_ids:
+                    type: array
+                    items: { $ref: '#/components/schemas/UUID' }
+                    description: |
+                      Confirmed live matches in request order, including
+                      failed items and delegated batches. Omitted on no hit.
+                  fixup_warning: { $ref: '#/components/schemas/FixupWarning' }
+                  fixup_refs: { $ref: '#/components/schemas/FixupRefs' }
                   run_id: { $ref: '#/components/schemas/UUID' }
                   reason: { type: string }
                   waived: { type: integer }
@@ -36469,6 +36712,9 @@ paths:
                       type: object
                       required: [concern_id, applied]
                       properties:
+                        fixup_ref:
+                          $ref: '#/components/schemas/FixupLink'
+                          description: Links this targeted item to `fixup_refs` even when `applied` is false.
                         concern_id: { $ref: '#/components/schemas/UUID' }
                         applied: { type: boolean }
                         state: { type: string, description: 'The concern state after the waive; present only when applied.' }
@@ -36481,6 +36727,30 @@ paths:
                             `concern_waive_conflict`, `audit_append_failed`, or
                             `internal_error`.
                         error: { type: string, description: 'The failure detail for this item.' }
+              example:
+                run_id: 57620000-0000-4000-8000-000000000010
+                reason: Accepted tradeoff
+                waived: 1
+                failed: 1
+                fixup_warning: "WARNING — queued implement fix-up 57620000-0000-4000-8000-000000000001, trigger 42 by operator-agent/campaign (convergent_concerns), 2 routed concerns. Dispatch may be needed. Pre-action observation. Fix-ups can move the head. Wait for settlement, refresh and verify the PR head, then reread gate-view for full routes before waiving, rebasing or approving."
+                fixup_refs:
+                  - stage_id: 57620000-0000-4000-8000-000000000001
+                    trigger_sequence: 42
+                    phase: queued
+                    actor_kind: agent
+                    actor_subject: operator-agent/campaign
+                    delegated: convergent_concerns
+                affected_concern_ids: [57620001-0000-4000-8000-000000000002]
+                results:
+                  - concern_id: 57620001-0000-4000-8000-000000000003
+                    applied: true
+                    state: waived
+                    state_reason: Accepted tradeoff
+                  - concern_id: 57620001-0000-4000-8000-000000000002
+                    fixup_ref: { stage_id: 57620000-0000-4000-8000-000000000001, trigger_sequence: 42 }
+                    applied: false
+                    error_code: concern_waive_conflict
+                    error: Concern already settled
         '400':
           description: |
             Body's `error` is `validation_failed` for: a malformed body or
