@@ -297,9 +297,11 @@ type runResponse struct {
 	// per-state breakdown, and the stable IDs fishhawk_fixup_stage's
 	// concern_ids addressing needs. Populated by handleGetRun ONLY —
 	// toRunResponse never sets it, so the list endpoint stays free of a
-	// per-row concern query (N+1). Omitted when the run has no open
-	// concerns (or no concern store is configured).
+	// per-row concern query (N+1). Present even for zero open concerns
+	// if the store read succeeded. ByState counts the displayed states.
 	Concerns *runConcernsPayload `json:"concerns,omitempty"`
+	// Single-run read only. Routes remain visible without a concern store.
+	fixupReadView
 	// DerivedStatus is the presentation-only drive-mode status (#1023):
 	// "awaiting_merge" while a non-terminal drive run with an open PR has
 	// a checks_green_awaiting_merge auto-advance as its latest recorded
@@ -648,6 +650,9 @@ func (s *Server) mergeCandidateDispatchClaimOrphanFor(ctx context.Context, e mer
 	return mergeQueueDispatchClaimOrphanFor(claim, s.mergeQueueReadClock(ctx))
 }
 
+// Keep this conditional even on a clean sample. A trigger can race either GET.
+const fixupReadApprovalAdvice = "First reread GET /v0/runs/{run_id}/gate-view for fixup_warning and fixup_routes. Queued or running fix-ups can move the head. Wait for any fix-up to settle, refresh and verify the PR head, then recheck the gate before approving. "
+
 // mergeQueueYieldRemedy is the remedy prose for a yield's reason and
 // next_step, built ONLY from the closed vocabulary (never from yield_detail,
 // which is untrusted forge text). retry_after is reason-aware: the merge-gate
@@ -731,6 +736,9 @@ func (s *Server) mergeCandidateQueuePayloadForCaller(ctx context.Context, runID 
 				clears, trigger = "a re-probe finds every merge-gate leg passing at the anchored head", "a completed required check run at the anchored head (the check_run trigger)"
 			}
 			out.Note = fmt.Sprintf("yielded %s at position %d on %s (ADR-112 R3): the merge queue skips this entry until %s and clears the marker, then it rejoins FIFO at its original enqueue time; next step %s: %s. The re-probe runs on the periodic sweep (about 1 minute, backing off) and at once on a fishhawk_merge_run re-invoke or %s", y.Reason, st.Position, e.BaseRef, clears, y.NextStep, mergeQueueYieldRemedy(y.Reason, y.NextStep), trigger)
+			if y.NextStep == forgeApprovalNextApprovePR || y.NextStep == forgeApprovalNextDismissReview {
+				out.Note = fixupReadApprovalAdvice + out.Note
+			}
 			return out, nil
 		}
 		holder := "no run (the next queue event admits it)"
@@ -1031,7 +1039,7 @@ type runConcernPayload struct {
 	StageKind string    `json:"stage_kind"`
 	Severity  string    `json:"severity"`
 	Category  string    `json:"category"`
-	State     string    `json:"state"`
+	openConcernState
 	// HasSuggestedPatch reports whether the reviewer attached a mechanical
 	// suggested_patch to this concern (#1165). Only the boolean is
 	// surfaced — the diff text itself stays elided, keeping the payload
@@ -2832,6 +2840,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	// runConcerns / concernsRead feed the gate-precedent ladder below: a failed
 	// (or unwired) concern read leaves a review gate's class undecidable, so
 	// the ladder yields no block rather than a guessed class.
+	fixups := s.resolveFixupAdvisory(r.Context(), got, nil, nil)
 	var runConcerns []*concern.Concern
 	concernsRead := false
 	if s.cfg.ConcernRepo != nil {
@@ -2882,10 +2891,11 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			resp.Concerns = buildRunConcernsPayload(all, claimed)
+			resp.Concerns = fixups.buildRunConcernsPayload(all, claimed)
 			runConcerns, concernsRead = all, true
 		}
 	}
+	resp.fixupReadView = fixups.readView(runConcerns)
 	// Drive read surfaces (#1023): auto_advanced + next_action +
 	// derived_status, distilled from the run's run_auto_advanced audit
 	// entries. Single-run read ONLY (same posture as Concerns — no
@@ -4050,6 +4060,11 @@ func concernShortSummary(note string) string {
 	return collapsed[:cut] + concernShortSummaryMarker
 }
 
+// buildRunConcernsPayload is the unadorned ledger projection.
+func buildRunConcernsPayload(all []*concern.Concern, claimed map[uuid.UUID]struct{}) *runConcernsPayload {
+	return fixupAdvisory{}.buildRunConcernsPayload(all, claimed)
+}
+
 // buildRunConcernsPayload renders the concern summary for the
 // single-run read from a SUCCESSFUL store read (#964, #3043). It is called
 // only on the success path (handleGetRun leaves the field nil on the
@@ -4063,11 +4078,11 @@ func concernShortSummary(note string) string {
 // It receives ALL of the run's concern rows since E45.83 / #3618, not just the
 // open ones, and derives the open set itself with concern.State.IsOpen() — the
 // predicate ListOpenReviewConcernsByRun's WHERE clause duplicates, over the
-// same ORDER BY, so Open/ByState/OpenImplement/Items are membership- and
+// same ORDER BY, so Open/OpenImplement/Items are membership- and
 // order-identical to the pre-#3618 ListOpenByRun-fed payload. The same single
 // pass counts SupersededImplement, the retry-discarded implement-stage rows
 // the open set cannot express.
-func buildRunConcernsPayload(all []*concern.Concern, claimed map[uuid.UUID]struct{}) *runConcernsPayload {
+func (a fixupAdvisory) buildRunConcernsPayload(all []*concern.Concern, claimed map[uuid.UUID]struct{}) *runConcernsPayload {
 	out := &runConcernsPayload{
 		ByState: make(map[string]int, 3),
 		Items:   make([]runConcernPayload, 0, len(all)),
@@ -4084,7 +4099,8 @@ func buildRunConcernsPayload(all []*concern.Concern, claimed map[uuid.UUID]struc
 			continue
 		}
 		out.Open++
-		out.ByState[string(c.State)]++
+		display := a.openState(c)
+		out.ByState[display.State]++
 		if c.StageKind == concern.StageKindImplement {
 			out.OpenImplement++
 		}
@@ -4093,7 +4109,7 @@ func buildRunConcernsPayload(all []*concern.Concern, claimed map[uuid.UUID]struc
 			StageKind:         c.StageKind,
 			Severity:          c.Severity,
 			Category:          c.Category,
-			State:             string(c.State),
+			openConcernState:  display,
 			HasSuggestedPatch: c.SuggestedPatch != "",
 			// DisplayNote, not the raw field (#2555): concernShortSummary
 			// collapses a blank note to "" and the key is omitted, so a legacy
