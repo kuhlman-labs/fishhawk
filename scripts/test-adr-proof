@@ -1,0 +1,548 @@
+#!/usr/bin/env -S python3 -I
+"""Check verify_batch against committed P/B/A/L layers. Select P.group[/case]."""
+
+import argparse
+import copy
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+from unittest import mock
+
+
+HERE = Path(__file__).resolve().parent
+F, H, I, P, C = [runpy.run_path(str(HERE / name)) for name in
+                 ("adr_fixtures.py", "adr_history.py", "adr_inventory.py",
+                  "adr_proof.py", "check-adr")]
+CHECK = unittest.TestCase()
+CHECK.maxDiff = None
+equal = CHECK.assertEqual
+replace = F["replace_once"]
+parse = C["parse_record"]
+RID, ONE, TWO, THIRD = "ADR-901", "ADR-001", "ADR-002", "ADR-003"
+REC, PAGE, DATE, EXTRA = "901-manual.md", "001-source.md", "002-date.md", "003-other.md"
+FILE, EXP, DRAFT = F["COMPANION"], F["EXPECTATION"], F["REVIEWED"]
+YES, NO, PRE = [F["records"](v) for v in ("accepted", "rejected", "ordinary")]
+FINAL = F["FINALS"]["accepted"]
+VECTOR = F["VECTOR"]
+CASES = {}
+
+
+def error(kind, reason, path=REC):
+    return path, "C-d4-" + kind, reason
+
+
+def expect(reason, path=REC):
+    return error("expect", RID + ": " + reason, path)
+
+
+def reason(kind, message):
+    return ("C-d4-" + kind, message)
+
+
+def row(name, spec=None, **checks):
+    CASES["P." + name] = (spec or {}, checks)
+
+
+def edit(old, new, verdict="accepted", count=3, reviewed=True):
+    """Rehash both copies independently of checker. Change draft only if requested."""
+    body = F["FINALS"][verdict]
+    final = replace(body, old, new)
+    pair = F["expectation"](verdict, block_count=count,
+                            final_body_sha256=hashlib.sha256(final).hexdigest())
+    review = replace(F["DRAFT"], old, new) if reviewed else F["DRAFT"]
+    return dict(verdict=verdict, candidate={REC: replace(F["records"](verdict)[REC], body, final),
+                                           FILE: pair}, external={EXP: pair, DRAFT: review})
+
+
+def field(raw, key, value):
+    line = (key + ": " + (value if isinstance(value, str) else json.dumps(value))).encode()
+    prefix = (key + ": ").encode()
+    old = next((x for x in raw.split(b"\n") if x.startswith(prefix)), None)
+    if old:
+        return replace(raw, b"\n" + old, b"\n" + line)
+    return replace(raw, b"\napplies_to:", b"\n" + line + b"\napplies_to:")
+
+
+def other(**links):
+    return F["record"](THIRD, "Other", "2026-12-15", b"## Decision\n\nAccepted.\n", **links)
+
+
+def successor(target):
+    return dict(id=THIRD, title="Other", path="docs/adr/" + EXTRA, status="accepted",
+                supersedes=[target], superseded_by=[], applies_to=[])
+
+
+def surfaces(files, rows):
+    """Keep planted reciprocal changes coherent even in the independent index and table."""
+    files["index.json"] = F["index_bytes"](rows)
+    table = F["HEADER"]
+    for r in rows:
+        table += ("| [%s](%s) | %s | `%s` | [#%d](https://example.org/issues/%d) |\n" %
+                  (r["id"], Path(r["path"]).name, r["title"], r["status"],
+                   int(r["id"][4:]), int(r["id"][4:]))).encode()
+    files["README.md"] = table
+
+
+def ordinary_checks(f, records):
+    equal(C["check_records"](records), [])
+    index = f.records / "index.json"
+    errors, entries = C["check_index"](str(index), records)
+    equal(errors, [])
+    equal(C["check_table"](str(f.records / "README.md"), entries), [])
+    rows = [C["index_entry"](r) for r in sorted(records, key=lambda r: r["fm"]["id"])]
+    equal(F["index_bytes"](rows), index.read_bytes())
+
+
+def verify(f, spec, *, problems=(), effects=(), failures=None, shift=0, blocks=(1, 2, 3),
+           sources=None, spans=None, ids=(RID,), projection=None, clean=False, implicit=False,
+           missing=False, isolated=False, io=False, base_fault=False, swap=False):
+    records = []
+    for path in sorted(f.records.glob("*.md")):
+        if path.name != "README.md":
+            raw = path.read_bytes()
+            records.append(dict(parse(str(path), path.name, raw.decode()), raw=raw))
+    original = copy.deepcopy(records)
+    proof = None if implicit or isolated else (f.history, f.base, f.proof)
+    snapshot = H["select"](f.history, None if implicit else f.records, proof)
+    inv = I["bind"](f.records, [I["signal"](r, r["raw"]) for r in records],
+                    snapshot, f.proof if proof else None)
+    pin = f.oids["P"]
+    if missing:
+        oid = pin if missing == "commit" else missing
+        (f.history / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    if swap:
+        (f.records / PAGE).write_bytes(b"reopened candidate")
+        (f.records / REC).write_bytes(b"reopened final")
+        (f.proof / DRAFT).write_bytes(b"reopened draft")
+        (f.history / "docs/adr" / DATE).write_bytes(b"working decoy")
+    if io:
+        with mock.patch.object(snapshot, "at", side_effect=OSError("repository read denied")):
+            with CHECK.assertRaisesRegex(OSError, "repository read denied"):
+                P["verify_batch"](records, inv, snapshot, parse)
+        return
+    if base_fault:
+        snapshot.at = mock.Mock(side_effect=H["HistoryError"]("missing base tree"))
+    result = P["verify_batch"](records, inv, snapshot, parse)
+    equal(records, original)
+    equal(result.strict_ids, frozenset(ids))
+    if projection is not None:
+        equal(result.effective, projection)
+    if clean:
+        F["assert_files"](f.records, f.files["candidate"])
+        ordinary_checks(f, records)
+
+    def expand(value):
+        return (value.replace("$B", f.base).replace("$P", pin)
+                .replace("$proof", str(f.proof)).replace("$dir", str(f.records)))
+
+    def errors(rows):
+        return [(str(f.records / expand(path)) if not path.startswith("$") else expand(path),
+                 code, expand(why)) for path, code, why in rows]
+
+    violations = errors(problems)
+    evidence = []
+    for rid in ids:
+        path = str(f.records / (REC if rid == RID else "902-manual.md"))
+        for n in blocks:
+            vector = VECTOR["blocks"][n - 1]
+            source, section = vector["source_id"], tuple(vector["section"])
+            source = (sources or {}).get(n, source)
+            line = (29, 33, 42)[n - 1] + shift
+            issues = (failures or {}).get((rid, n), (failures or {}).get(n, ()))
+            issues = tuple((code, expand(why)) for code, why in issues)
+            for code, why in issues:
+                if code == "C-d4-citation":
+                    section = ()
+                    continue  # Already in the ordered grammar diagnostics.
+                violations.append((path, code, "%s line %d block %d %s: %s" %
+                                   (rid, line, n, source, why)))
+            span, lines = (spans or {}).get(n, (tuple(vector["source_span"]),
+                                               tuple(vector["source_lines"])))
+            if any(code != "C-d4-drift" and not why.startswith("B ") for code, why in issues):
+                span = lines = None
+            evidence.append((path, rid, line, n, source, section,
+                             None if isolated or implicit and spec.get("base") != "A" else pin,
+                             span, lines, issues))
+    equal(result.violations, violations + errors(effects))
+    equal([tuple(e) for e in result.evidence], evidence)
+
+
+# Binding survives erased discovery. Inventory owns H and the independent tuple.
+row("bind/file-id", dict(candidate={REC: replace(YES[REC], b"id: ADR-901", b"id: ADR-90X")}),
+    problems=[expect("filename and parsed ID must agree")])
+for label, count in (("low", 2), ("high", 4)):
+    value = F["expectation"](block_count=count)
+    row("bind/count-" + label, dict(candidate={FILE: value}, external={EXP: value}),
+        problems=[expect("block_count expected %d, found 3" % count)])
+bad_hash = F["expectation"](final_body_sha256="f" * 64)
+row("bind/digest", dict(candidate={FILE: bad_hash}, external={EXP: bad_hash}),
+    problems=[expect("final_body_sha256 differs from record H")])
+row("bind/missing-draft", dict(external={DRAFT: None}),
+    problems=[expect("missing reviewed draft", "$proof/" + DRAFT)])
+row("bind/extra-draft", dict(base="A", external={DRAFT: F["DRAFT"] + b"Extra."}),
+    problems=[expect("unexpected draft for established ID", "$proof/" + DRAFT)])
+row("bind/wrong-draft", dict(external={DRAFT: F["DRAFT"] + b"Changed.\n"}),
+    problems=[error("draft", "ADR-901 line 15: final differs from rendered draft")])
+row("bind/old-id", dict(B={REC: replace(YES[REC], FINAL, b"## Decision\n\nAccepted.\n")}),
+    problems=[expect("new ID already exists as an ordinary record at B", "$B:docs/adr")])
+row("bind/changed-baseline", dict(base="L", L={REC: YES[REC] + b"Changed.\n"}),
+    problems=[expect("final_body_sha256 differs from record H", "$B:docs/adr/" + REC)])
+row("bind/pinned-bytes", swap=True)
+row("bind/independent-pin", dict(candidate={FILE: F["expectation"](source_commit="f" * 40)}),
+    problems=[expect("source_commit differs from external expectation", FILE)])
+row("bind/missing-record", dict(candidate={REC: None}), blocks=(),
+    problems=[expect("missing record 901-slug.md", "$dir")])
+row("bind/broken-header", dict(candidate={REC: b"bad" + YES[REC]}),
+    problems=[expect("filename and parsed ID must agree"),
+              error("draft", "ADR-901 line 1: final differs from rendered draft")])
+row("bind/isolated", isolated=True,
+    problems=[error("history", "ADR-901: no proof history available", "$dir")],
+    failures={n: [reason("history", "no proof history available")] for n in (1, 2, 3)})
+row("bind/no-external", implicit=True, problems=[expect("new ID requires external proof (--proof)", "$dir")],
+    failures={n: [reason("expect", "no independent source_commit")] for n in (1, 2, 3)})
+row("bind/implicit", dict(base="A"), implicit=True)
+row("bind/ordinary", dict(layers={"candidate": PRE, "external": {}}), ids=(), clean=True, base_fault=True)
+for gone in (False, True):
+    erased = replace(YES[REC], FINAL, b"## Decision\n\nAccepted.\n")
+    row("bind/" + ("erased-and-file-gone" if gone else "erased-both"),
+        dict(candidate={REC: erased, FILE: None if gone else YES[FILE]}), blocks=(),
+        problems=([expect("missing companion", FILE)] if gone else []) + [
+            expect("final_body_sha256 differs from record H"),
+            error("decision", "ADR-901 line 17: expected manual disposition first"),
+            error("marker", "ADR-901 line 15: expected one ### Consolidated clauses"),
+            error("marker", "ADR-901 line 15: missing citation"),
+            error("metadata", "ADR-901 line 15: expected one Record metadata line in ## Consequences"),
+            expect("block_count expected 3, found 0")])
+
+
+def source_case(label, changes, why):
+    row("source/" + label, dict(P=changes), failures={3: [reason("source", "P " + why)]})
+
+
+source_case("absent", {DATE: None}, "missing record")
+source_case("duplicate", {"002-second.md": PRE[DATE]}, "duplicate records")
+source_case("bad-name", {DATE: None, "002-X.md": PRE[DATE]}, "missing record")
+source_case("mismatched-id", {DATE: replace(PRE[DATE], b"id: ADR-002", b"id: ADR-003")},
+            "filename and parsed ID differ")
+source_case("malformed", {DATE: replace(PRE[DATE], b"title:", b"bad:")}, "C-grammar")
+source_case("encoding", {DATE: PRE[DATE] + b"\xff"}, "invalid UTF-8")
+source_case("heading", {DATE: replace(PRE[DATE], b"# ADR-002", b"# ADR-123")},
+            "missing or mismatched ADR heading")
+source_case("not-accepted", {DATE: field(PRE[DATE], "status", "unknown")}, "status unknown")
+for status in ("proposed", "rejected"):
+    source_case(status, {DATE: field(PRE[DATE], "status", status)}, "status " + status)
+superseded = field(field(PRE[DATE], "status", "superseded"), "superseded_by", [THIRD])
+source_case("superseded-at-pin", {DATE: superseded, EXTRA: other(supersedes=[TWO])}, "status superseded")
+unaccepted = replace(PRE[DATE], F["SOURCES"][TWO], F["NO_ACCEPTANCE"])
+# Keep the body identical through application. Without C-accepted no
+# subsequent H or quote check can mask the invalid pinned acceptance.
+row("source/source-no-acceptance",
+    dict(P={DATE: unaccepted}, B={DATE: unaccepted},
+         candidate={DATE: replace(YES[DATE], F["SOURCES"][TWO], F["NO_ACCEPTANCE"])}),
+    failures={3: [reason("source", "P C-accepted")]}, clean=True)
+row("source/genuine-acceptance", clean=True)
+row("source/current-only", dict(P={DATE: replace(PRE[DATE], b"UTC.", b"GMT.")}),
+    failures={3: [reason("quote", "P line 1: no contiguous whole-line match"),
+                  reason("source", "B body H differs from P")]})
+invented = edit(b"> adr-quote: ADR-002", b"> adr-quote: ADR-777")
+row("source/invented", invented, sources={3: "ADR-777"}, failures={3: [reason("source", "P missing record")]},
+    effects=[error("source", "ADR-777: B missing record")])
+
+# A historical manual source is judged by its own first disposition, even
+# when the retained clauses carry an ordinary acceptance word.
+def manual_source(verdict, prefix=b""):
+    body = F["FINALS"][verdict].partition(b"- **Record metadata.**")[0]
+    body += b"- **Record metadata.** amends: []; supersedes: []; applies_to: []\n"
+    return F["record"](TWO, "Date format", "2026-12-15",
+                       prefix + body.replace(b"ADR-002", b"ADR-003"))
+
+
+manual = manual_source("accepted")
+source_case("manual-rejection", {DATE: manual_source("rejected")}, "invalid manual acceptance")
+source_case("manual-date", {DATE: field(manual, "date", "2026-11-02")}, "invalid manual acceptance")
+source_case("manual-metadata", {DATE: replace(manual, b"amends: []", b'amends: ["ADR-001"]')},
+            "invalid manual acceptance")
+source_case("manual-syntax", {DATE: replace(manual, b"### Consolidated clauses",
+                                              b"### Consolidated Clauses")}, "invalid manual acceptance")
+source_case("manual-erasure", {"consolidations/002.json": b"{}"}, "invalid manual acceptance")
+# A four-space fence hides the Decision only from legacy C-accepted.
+row("source/manual-acceptance", dict(P={DATE: manual_source("accepted", b"    ```\n")}),
+    failures={3: [reason("quote", "P line 8: no contiguous whole-line match"),
+                  reason("source", "B body H differs from P")]})
+
+
+def changed(name, key, code="source"):
+    return error(code, "%s: candidate %s differs from B plus effects" %
+                 ({PAGE: ONE, DATE: TWO, EXTRA: THIRD}[name], key), name)
+
+
+def reciprocal(name, key, reverse):
+    return error("relations", "%s: %s disagrees with ADR-901 %s" %
+                 ({PAGE: ONE, DATE: TWO, EXTRA: THIRD}[name], reverse, key), name)
+
+
+row("first/unchanged", dict(base="P"), clean=True)
+row("first/advanced", dict(B={EXTRA: other()}, candidate={EXTRA: other()}))
+row("first/changed-candidate", dict(candidate={DATE: YES[DATE] + b"Changed.\n"}),
+    effects=[error("source", "ADR-002: candidate body H differs from B", DATE)])
+row("first/missing-source", dict(candidate={DATE: None}),
+    effects=[error("source", "ADR-002: candidate missing record")])
+row("first/missing-base-source", dict(B={DATE: None}),
+    failures={3: [reason("source", "B missing record")]},
+    effects=[error("source", "ADR-002: B missing record")])
+row("first/status", dict(B={DATE: field(PRE[DATE], "status", "proposed")}),
+    failures={3: [reason("source", "B status proposed")]})
+row("first/acceptance", dict(B={DATE: unaccepted},
+                             candidate={DATE: replace(YES[DATE], F["SOURCES"][TWO], F["NO_ACCEPTANCE"])}),
+    failures={3: [reason("source", "B C-accepted")]})
+row("first/body-outside-quote", dict(B={DATE: PRE[DATE] + b"Changed.\n"},
+                                     candidate={DATE: YES[DATE] + b"Changed.\n"}),
+    failures={3: [reason("source", "B body H differs from P")]})
+for key, raw in (("date", field(YES[DATE], "date", "2026-11-04")),
+                 ("issue", field(YES[DATE], "issue", "https://example.org/changed")),
+                 ("title", YES[DATE].replace(b"Date format", b"Date layout")),
+                 ("applies_to", field(YES[DATE], "applies_to", ["UTC"]))):
+    row("first/candidate-" + key, dict(candidate={DATE: raw}),
+        effects=[error("source", "ADR-002: candidate %s differs from B" % key, DATE)])
+row("first/invalid-header", dict(candidate={DATE: replace(YES[DATE], b"# ADR-002", b"# ADR-003")}),
+    effects=[error("source", "ADR-002: candidate body H differs from B", DATE)])
+row("first/optional-empty", dict(B={DATE: field(PRE[DATE], "amends", [])},
+                                 candidate={PAGE: field(YES[PAGE], "amends", [])}))
+for key, partner in (("amends", "amended_by"), ("amended_by", "amends"),
+                     ("supersedes", "superseded_by"), ("superseded_by", "supersedes")):
+    linked = {DATE: field(PRE[DATE], key, [THIRD]), EXTRA: other(**{partner: [TWO]})}
+    label = key.replace("_", "-")
+    row("first/" + label, dict(verdict="rejected", B=linked, candidate=linked), shift=-1,
+        failures={3: [reason("source", "B %s differs from P" % key)]})
+    row("first/candidate-" + label, dict(verdict="rejected", candidate=linked), shift=-1,
+        effects=[changed(DATE, key)])
+
+
+def projected(verdict, status=None):
+    return {RID: dict(date="2026-12-15", status=status or verdict, applies_to=["manual/**"],
+                      amends=[ONE] if verdict == "accepted" else [],
+                      supersedes=[TWO] if verdict == "accepted" else [])}
+
+
+def metadata(key, verdict):
+    return error("metadata", "ADR-901: %s differs from %s projection" % (key, verdict))
+
+
+row("lifecycle/accepted", clean=True, projection=projected("accepted"))
+row("lifecycle/rejected", dict(verdict="rejected"), shift=-1, clean=True, projection=projected("rejected"))
+row("lifecycle/amends-absent", dict(verdict="rejected"), shift=-1,
+    clean=True, projection=projected("rejected"))
+row("lifecycle/amends-empty", dict(verdict="rejected", candidate={REC: field(NO[REC], "amends", [])}),
+    clean=True, projection=projected("rejected"))
+for verdict, files, shift in (("accepted", YES, 0), ("rejected", NO, -1)):
+    row("lifecycle/" + ("reject-applies" if shift else "applies"),
+        dict(verdict=verdict, candidate={REC: field(files[REC], "applies_to", [])}), shift=shift,
+        problems=[error("metadata", "ADR-901: applies_to differs from proposal")])
+for label, raw, shift, why in (
+        ("fm-date-missing", replace(YES[REC], b"date: 2026-12-15\n", b""), -1, "date 2026-12-15"),
+        ("fm-date-mismatch", field(YES[REC], "date", "2026-11-02"), 0, "date 2026-12-15"),
+        ("fm-verdict", field(YES[REC], "status", "rejected"), 0, "status accepted")):
+    row("lifecycle/" + label, dict(candidate={REC: raw}), shift=shift,
+        problems=[error("status", "ADR-901: expected " + why)])
+
+# A partial consolidation cites no date rule. Retain ADR-002 as an uncited
+# proposed partner in the status tests. Quotation alone never makes an edge.
+LAST = b'#### Date\n\n> adr-quote: ADR-002 ["## Decision"]\n>\n> Print the date in UTC.\n\n'
+partial = edit(LAST, b"", count=2)
+row("lifecycle/uncited", partial, blocks=(1, 2), clean=True, projection=projected("accepted"))
+none = edit(b'amends: ["ADR-001"]; supersedes: ["ADR-002"]', b'amends: []; supersedes: []')
+none["candidate"].update({PAGE: PRE[PAGE], DATE: PRE[DATE],
+                           REC: field(field(none["candidate"][REC], "amends", []), "supersedes", [])})
+no_edges = dict(F["REJECTED"][-1], status="accepted")
+surfaces(none["candidate"], F["ORDINARY"] + [no_edges])
+row("lifecycle/occurrence-only", none, clean=True,
+    projection={RID: dict(projected("rejected")[RID], status="accepted")})
+
+for key, reverse, name, rid in (("amends", "amended_by", PAGE, ONE),
+                                ("supersedes", "superseded_by", DATE, TWO)):
+    row("lifecycle/accept-" + key, dict(candidate={REC: field(YES[REC], key, [])}),
+        problems=[metadata(key, "accepted")])
+    # Enact rejected proposals on BOTH ends and in the index. All ordinary
+    # checks must succeed, so clearing links before proof would be observable.
+    files = {REC: field(NO[REC], key, [rid]), name: YES[name]}
+    rows = copy.deepcopy(F["REJECTED"])
+    rows[-1][key] = [rid]
+    rows[-1]["applies_to"] = rows[-1].pop("applies_to")
+    rows[int(rid[-1]) - 1] = F["ACCEPTED"][int(rid[-1]) - 1]
+    surfaces(files, rows)
+    wrong = [reciprocal(name, key, reverse)]
+    if name == DATE:
+        wrong.append(error("source", "ADR-002: expected candidate status accepted", DATE))
+    wrong.append(changed(name, reverse))
+    row("lifecycle/reject-" + key, dict(verdict="rejected", candidate=files),
+        shift=0 if name == PAGE else -1, clean=True, projection=projected("rejected"),
+        problems=[metadata(key, "rejected")], effects=wrong)
+    row("lifecycle/reject-reciprocal-" + ("amend" if name == PAGE else "super"),
+        dict(verdict="rejected", candidate={name: field(PRE[name], reverse, [RID])}), shift=-1,
+        effects=[reciprocal(name, key, reverse), changed(name, reverse)])
+row("lifecycle/duplicate-reciprocal", dict(candidate={PAGE: field(YES[PAGE], "amended_by", [RID, RID])}),
+    effects=[changed(PAGE, "amended_by")])
+row("lifecycle/missing-reciprocal", dict(candidate={PAGE: PRE[PAGE]}),
+    effects=[reciprocal(PAGE, "amends", "amended_by"), changed(PAGE, "amended_by")])
+row("lifecycle/undeclared-edge", dict(candidate={REC: field(YES[REC], "amends", [ONE, THIRD]),
+                                                 EXTRA: other(amended_by=[RID])}),
+    problems=[metadata("amends", "accepted")], effects=[reciprocal(EXTRA, "amends", "amended_by")])
+row("lifecycle/reject-erased-proposal",
+    edit(b'amends: ["ADR-001"]', b'amends: []', "rejected", reviewed=False), shift=-1,
+    problems=[error("draft", "ADR-901 line 14: final differs from rendered draft")])
+for verdict in ("accepted", "rejected"):
+    spec = edit(LAST, b"", verdict, count=2)
+    spec["B"] = {DATE: field(PRE[DATE], "superseded_by", [THIRD]), EXTRA: other(supersedes=[TWO])}
+    enacted = verdict == "accepted"
+    raw = field(PRE[DATE], "superseded_by", [THIRD, RID] if enacted else [THIRD])
+    status = "superseded" if enacted else "accepted"
+    actual = "accepted" if enacted else "superseded"
+    spec["candidate"].update({DATE: field(raw, "status", actual), EXTRA: other(supersedes=[TWO])})
+    rows = copy.deepcopy(F["ACCEPTED" if enacted else "REJECTED"])
+    rows[1].update(status=actual, superseded_by=[THIRD, RID] if enacted else [THIRD])
+    rows.insert(2, successor(TWO))
+    surfaces(spec["candidate"], rows)
+    surfaces(spec["B"], [F["ORDINARY"][0], dict(F["ORDINARY"][1], superseded_by=[THIRD]), successor(TWO)])
+    row("lifecycle/" + ("false-status" if enacted else "reject-status"), spec, blocks=(1, 2),
+        shift=0 if enacted else -1, clean=True,
+        effects=[error("relations", "ADR-002: expected candidate status " + status, DATE)])
+row("lifecycle/missing-uncited", dict(partial, B={DATE: None}), blocks=(1, 2),
+    effects=[error("relations", "ADR-002: B missing record")])
+
+for verdict, label, later in (("accepted", "accept", False), ("rejected", "reject", False),
+                              ("accepted", "later", True)):
+    files = F["records"](verdict)
+    rows = copy.deepcopy(F["ACCEPTED" if verdict == "accepted" else "REJECTED"])
+    status = "superseded" if later else verdict
+    files[REC] = field(field(files[REC], "superseded_by", [THIRD]), "status", status)
+    files[EXTRA] = other(supersedes=[RID])
+    rows[-1].update(status=status, superseded_by=[THIRD])
+    rows.insert(2, successor(RID))
+    surfaces(files, rows)
+    if later:
+        row("later/target-superseded", dict(base="L", L=files, candidate=files),
+            clean=True, projection=projected(verdict, status))
+    else:
+        row("lifecycle/new-successor-" + label, dict(verdict=verdict, candidate=files), clean=True,
+            shift=0 if verdict == "accepted" else -1,
+            problems=[error("relations", "ADR-901: expected initial superseded_by []")])
+
+
+
+# Commit A, then a distinct later L. Only the quoted sections remain live.
+for label, verdict in (("legitimate-links", "accepted"), ("rejected-unrelated", "rejected"),
+                       ("status-only", "accepted")):
+    later = F["records"](verdict)
+    rows = copy.deepcopy(F["ACCEPTED" if verdict == "accepted" else "REJECTED"])
+    later[PAGE] = field(later[PAGE], "superseded_by", [THIRD])
+    later[EXTRA] = other(supersedes=[ONE])
+    rows[0]["superseded_by"] = [THIRD]
+    rows.insert(2, successor(ONE))
+    surfaces(later, rows)
+    candidate = later.copy()
+    if label == "status-only":
+        candidate[PAGE] = field(later[PAGE], "status", "superseded")
+        rows[0]["status"] = "superseded"
+        surfaces(candidate, rows)
+    row("later/" + label, dict(base="L", verdict=verdict, L=later, candidate=candidate),
+        clean=True, shift=0 if verdict == "accepted" else -1)
+row("later/rejected-reciprocal", dict(base="L", verdict="rejected", candidate={PAGE: YES[PAGE]}),
+    shift=-1, effects=[reciprocal(PAGE, "amends", "amended_by")])
+row("later/lost-reciprocal", dict(base="L", candidate={PAGE: NO[PAGE]}),
+    effects=[reciprocal(PAGE, "amends", "amended_by")])
+row("later/false-status", dict(base="L", candidate={DATE: field(YES[DATE], "status", "accepted")}),
+    effects=[error("relations", "ADR-002: expected status superseded", DATE)])
+row("later/no-successor", dict(base="L", candidate={REC: field(YES[REC], "status", "superseded")}),
+    problems=[error("status", "ADR-901: expected status accepted")])
+row("later/rejected-status", dict(base="L", verdict="rejected",
+                                  candidate={REC: field(field(NO[REC], "status", "superseded"),
+                                                        "superseded_by", [THIRD]),
+                                             EXTRA: other(supersedes=[RID])}), shift=-1,
+    problems=[error("status", "ADR-901: expected status rejected")])
+drift = replace(YES[DATE], b"UTC.", b"GMT.")
+lost = "C-d4-quote line 1: no contiguous whole-line match"
+for label, layer, raw, why in (
+        ("current-missing", "candidate", None, "missing record"),
+        ("current-section", "candidate", replace(YES[DATE], b"## Decision", b"## Other"),
+         "C-d4-section line 1: missing H2"),
+        ("current-byte", "candidate", drift, lost),
+        ("baseline-drift", "L", drift, lost),
+        ("baseline-missing", "L", None, "missing record")):
+    row("later/" + label, {"base": "L", layer: {DATE: raw}},
+        failures={3: [reason("drift", ("B " if layer == "L" else "candidate ") + why)]})
+row("later/both", dict(base="L", L={DATE: drift}, candidate={DATE: drift}),
+    failures={3: [reason("drift", side + lost) for side in ("B ", "candidate ")]})
+row("later/pin-still-required", dict(base="L", P={DATE: replace(PRE[DATE], b"UTC.", b"GMT.")}),
+    failures={3: [reason("quote", "P line 1: no contiguous whole-line match")]})
+for label, base in (("later/missing-proof", "L"), ("collect/unavailable-pin", "B")):
+    row(label, dict(base=base), missing="commit",
+        failures={n: [reason("history", "missing commit $P")] for n in (1, 2, 3)})
+raw_blob = PRE[DATE] + b"Only at P.\n"
+blob = hashlib.sha1(b"blob %d\0" % len(raw_blob) + raw_blob).hexdigest()
+row("collect/missing-blob", dict(P={DATE: raw_blob}), missing=blob,
+    failures={3: [reason("history", "missing blob " + blob)]})
+row("collect/tool-failure", io=True)
+row("collect/base-failure", base_fault=True, problems=[error("history", "missing base tree", "$B")],
+    failures={n: [reason("history", "no proof history available")] for n in (1, 2, 3)})
+
+# Recover all later rows. Deliberately keep count and hashes independent
+# from syntax. Pin ordered errors and the physical coordinates of matches.
+bad_quote = edit(b"> Keep the title.", b"> Keep a title.")
+quote_failure = reason("quote", "P line 3: no contiguous whole-line match")
+product = copy.deepcopy(bad_quote)
+product_raw = replace(product["candidate"][REC], b"(manual ratification)", b"(product ratification)")
+product["candidate"][REC] = product_raw
+product_hash = hashlib.sha256(product_raw[product_raw.index(b"**Status:"):]).hexdigest()
+product["candidate"][FILE] = product["external"][EXP] = F["expectation"](final_body_sha256=product_hash)
+disposition = error("decision", "ADR-901 line 23: expected manual disposition first")
+row("collect/disposition-plus-bad-block", product, problems=[disposition],
+    failures={2: [quote_failure]})
+bad_both = copy.deepcopy(product)
+bad_both["candidate"][FILE] = bad_both["external"][EXP] = F["expectation"](block_count=2)
+wrong_scope = copy.deepcopy(product)
+wrong_scope["candidate"][REC] = field(product_raw, "applies_to", [])
+row("collect/invalid-and-applies", wrong_scope,
+    problems=[disposition, error("metadata", "ADR-901: applies_to differs from proposal")],
+    failures={2: [quote_failure]})
+row("collect/syntax-count-hash", bad_both,
+    problems=[expect("final_body_sha256 differs from record H"), disposition,
+              expect("block_count expected 2, found 3")], failures={2: [quote_failure]})
+malformed = edit(b'ADR-001 ["## Decision"]', b'ADR-001 [bad]')
+bad_meta = edit(b"- **Record metadata.**", b"- Missing.")
+row("collect/no-metadata", bad_meta,
+    problems=[error("metadata", "ADR-901 line 15: expected one Record metadata line in ## Consequences")])
+row("collect/malformed-then-valid", malformed,
+    problems=[error("citation", "ADR-901 line 29: invalid JSON")],
+    failures={1: [reason("citation", "invalid JSON")]})
+two = copy.deepcopy(bad_quote)
+two["P"] = {DATE: unaccepted}
+row("collect/two-errors", two, failures={2: [quote_failure], 3: [reason("source", "P C-accepted")]})
+pair = copy.deepcopy(bad_quote)
+pair["candidate"].update({"902-manual.md": YES[REC].replace(b"ADR-901", b"ADR-902"),
+                          "consolidations/902.json": F["expectation"](adr_id="ADR-902"),
+                          PAGE: field(YES[PAGE], "amended_by", [RID, "ADR-902"]),
+                          DATE: field(YES[DATE], "superseded_by", [RID, "ADR-902"])})
+pair["external"].update({"expectations/902.json": F["expectation"](adr_id="ADR-902"),
+                         "drafts/902.md": F["DRAFT"]})
+row("collect/two-records", pair, ids=(RID, "ADR-902"), failures={(RID, 2): [quote_failure]})
+row("collect/header-recovery", dict(candidate={REC: replace(YES[REC], b"# ADR-901", b"# ADR-900")}),
+    problems=[expect("missing or mismatched ADR heading"),
+              error("draft", "ADR-901 line 1: final differs from rendered draft")])
+row("collect/crlf", dict(P={DATE: PRE[DATE].replace(b"\n", b"\r\n")},
+                         candidate={REC: YES[REC].replace(b"\n", b"\r\n")}),
+    spans={3: ((58, 82), (5, 5))})
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    groups = {name.split("/")[0] for name in CASES}
+    parser.add_argument("case", nargs="?", choices=sorted(groups.union(CASES)))
+    selection = parser.parse_args().case
+    for name, (spec, checks) in CASES.items():
+        if selection is None or selection in (name, name.split("/")[0]):
+            with tempfile.TemporaryDirectory() as root:
+                verify(F["build"](root, spec), spec, **checks)
+            print("PASS:", name)
