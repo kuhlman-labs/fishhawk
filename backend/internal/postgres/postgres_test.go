@@ -31,6 +31,7 @@ import (
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	campaigndb "github.com/kuhlman-labs/fishhawk/backend/internal/campaign/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	refinementdb "github.com/kuhlman-labs/fishhawk/backend/internal/refinement/db"
@@ -11670,4 +11671,290 @@ func TestMigrateDown_RepositoryIdentityReversal(t *testing.T) {
 		t.Fatal("down changed legacy row")
 	}
 	up()
+}
+
+const insertPlanDefectToken = `INSERT INTO mcp_tokens
+    (id, run_id, token_hash, expires_at, scopes, stage_id, stage_attempt, base_sha)
+    VALUES (gen_random_uuid(), $1, gen_random_uuid()::text, now()+interval '1 hour', $2, $3, $4, $5)`
+
+const insertPlanDefectIndex = `INSERT INTO plan_defects
+    (source_sequence, source_entry_hash, account_id, run_id, stage_id, stage_attempt, plan_artifact_id, base_sha)
+    VALUES ($1, $2, $3, $4, $5, 'attempt', gen_random_uuid(), repeat('a',40))`
+
+func TestPlanDefectBindingConstraint(t *testing.T) {
+	t.Parallel()
+	_, db, _ := repositoryFixture(t)
+	id := uuid.New()
+	repositoryExec(t, db, insertRepositoryRun, id)
+	checkPlanDefectBindings(t, db, id)
+}
+
+func checkPlanDefectBindings(t *testing.T, db *pgx.Conn, id uuid.UUID) {
+	t.Helper()
+	legacy := []string{"mcp:read", "write:scope-amendments"}
+	bound := []string{"mcp:read", "write:plan-defects", "write:scope-amendments"}
+	stage, sha := uuid.New(), strings.Repeat("ab12", 10)
+	const binding = "mcp_tokens_plan_defect_binding"
+	const grant = "mcp_tokens_plan_defect_grant"
+	for _, tc := range []struct {
+		name                 string
+		scopes               []string
+		stage, attempt, base any
+		reject               string
+	}{
+		{"unbound", legacy, nil, nil, nil, ""},
+		{"bound", bound, stage, "attempt", sha, ""},
+		{"stage-only", bound, stage, nil, nil, binding},
+		{"attempt-only", legacy, nil, "attempt", nil, binding},
+		{"base-only", legacy, nil, nil, sha, binding},
+		{"missing-stage", legacy, nil, "attempt", sha, binding},
+		{"missing-attempt", bound, stage, nil, sha, binding},
+		{"missing-base", bound, stage, "attempt", nil, binding},
+		{"empty", bound, stage, "", sha, binding},
+		{"whitespace", bound, stage, " \t\n\r", sha, binding},
+		{"unicode-whitespace", bound, stage, "\u00a0\u2003\u202f", sha, binding},
+		{"short", bound, stage, "attempt", sha[1:], binding},
+		{"long", bound, stage, "attempt", sha + "a", binding},
+		{"uppercase", bound, stage, "attempt", strings.ToUpper(sha), binding},
+		{"nonhex", bound, stage, "attempt", "g" + sha[1:], binding},
+		{"grant-without-stage", bound, nil, nil, nil, grant},
+		{"stage-without-grant", legacy, stage, "attempt", sha, grant},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count := func() int {
+				return repositoryValue[int](t, db, "SELECT count(*) FROM mcp_tokens WHERE run_id=$1", id)
+			}
+			want := count()
+			args := []any{id, tc.scopes, tc.stage, tc.attempt, tc.base}
+			if tc.reject == "" {
+				repositoryExec(t, db, insertPlanDefectToken, args...)
+				want++
+			} else {
+				_, err := db.Exec(t.Context(), insertPlanDefectToken, args...)
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != "23514" || pg.ConstraintName != tc.reject {
+					t.Errorf("want 23514 %s, got %v", tc.reject, err)
+				}
+			}
+			if got := count(); got != want {
+				t.Fatalf("committed tokens = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestPlanDefectIndexTenantIsolation(t *testing.T) {
+	t.Parallel()
+	_, db, _ := repositoryFixture(t)
+	a, b := uuid.New(), uuid.New()
+	repositoryExec(t, db, "INSERT INTO accounts (id,account_key) VALUES ($1,'owner-a'), ($2,'owner-b')", a, b)
+	createRun := func(repo string, tenant any) uuid.UUID {
+		id := uuid.New()
+		repositoryExec(t, db, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, account_id)
+			VALUES ($1, $2, 'wf', 'sha', 'cli', $3)`, id, repo, tenant)
+		return id
+	}
+	runA, runB, legacy := createRun("example/a", a), createRun("example/a", b), createRun("example/a", nil)
+	repositoryExec(t, db, insertPlanDefectIndex, 1, "hash", a, runA, uuid.New())
+	repositoryExec(t, db, insertPlanDefectIndex, 2, "hash", b, runB, uuid.New())
+	repositoryExec(t, db, insertPlanDefectIndex, 3, "hash", nil, legacy, uuid.New())
+	repositoryExec(t, db, insertPlanDefectIndex, 4, "hash", a, createRun("example/b", a), uuid.New())
+	repositoryReject(t, db, "23503", "plan_defects_run_id_fkey", insertPlanDefectIndex, 5, "hash", a, uuid.New(), uuid.New())
+
+	// Exercise FORCE as the actual table owner. Roll the role, grants and
+	// ownership change back together, even on a shared test server.
+	repositoryExec(t, db, "BEGIN")
+	defer repositoryExec(t, db, "ROLLBACK")
+	role := pgx.Identifier{"defects_" + uuid.NewString()}.Sanitize()
+	repositoryExec(t, db, "CREATE ROLE "+role+" NOSUPERUSER NOBYPASSRLS")
+	repositoryExec(t, db, "GRANT "+role+" TO CURRENT_USER")
+	repositoryExec(t, db, "GRANT CREATE ON SCHEMA public TO "+role)
+	repositoryExec(t, db, "ALTER TABLE plan_defects OWNER TO "+role)
+	repositoryExec(t, db, "SET LOCAL ROLE "+role)
+	for _, tc := range []struct {
+		name, tenant string
+		want         []int64
+	}{
+		{"unset", "", []int64{3}},
+		{"owner-a", a.String(), []int64{1, 3, 4}},
+		{"owner-b", b.String(), []int64{2, 3}},
+		{"empty", "", []int64{3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name != "unset" {
+				repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", tc.tenant)
+			}
+			got := repositoryValue[[]int64](t, db, "SELECT array_agg(source_sequence ORDER BY source_sequence) FROM plan_defects")
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("visible sequences = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", a.String())
+	repositoryExec(t, db, insertPlanDefectIndex, 5, "hash", a, runA, uuid.New())
+	repositoryExec(t, db, insertPlanDefectIndex, 6, "hash", nil, legacy, uuid.New())
+	repositoryExec(t, db, "SAVEPOINT wrong_account")
+	_, err := db.Exec(t.Context(), insertPlanDefectIndex, 7, "hash", b, runB, uuid.New())
+	if err != nil {
+		repositoryExec(t, db, "ROLLBACK TO wrong_account")
+	}
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "42501" || !strings.Contains(pg.Message, "row-level security") {
+		t.Errorf("want RLS refusal, got %v", err)
+	}
+	repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", b.String())
+	if repositoryValue[bool](t, db, "SELECT EXISTS (SELECT FROM plan_defects WHERE source_sequence=7)") {
+		t.Error("foreign insert visible to account B")
+	}
+}
+
+func TestMigrateDown_PlanDefectsReversal(t *testing.T) {
+	t.Parallel()
+	url, db, read := repositoryFixture(t)
+	version := func(want uint) {
+		t.Helper()
+		got, dirty, err := postgres.MigrateVersion(url)
+		if err != nil || dirty || got != want {
+			t.Fatalf("migration version %d dirty=%t err=%v, want clean %d", got, dirty, err, want)
+		}
+	}
+	down := func() {
+		t.Helper()
+		downThrough(t, url, "0134")
+		version(migrationVersion(t, "0133"))
+		if repositoryValue[bool](t, read, "SELECT to_regclass('plan_defects') IS NOT NULL") {
+			t.Fatal("plan_defects survived down")
+		}
+		if cols := repositoryValue[string](t, read, `SELECT coalesce(string_agg(column_name,','),'') FROM information_schema.columns
+			WHERE table_schema='public' AND table_name='mcp_tokens' AND column_name IN ('stage_id','stage_attempt','base_sha')`); cols != "" {
+			t.Fatalf("binding columns survived down: %s", cols)
+		}
+		if repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid='mcp_tokens'::regclass
+			AND conname IN ('mcp_tokens_plan_defect_grant','mcp_tokens_plan_defect_binding'))`) {
+			t.Fatal("binding constraints survived down")
+		}
+	}
+	down()
+	id, stage, repo := uuid.New(), uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepositoryRun, id)
+	repositoryExec(t, db, insertRepository, repo, "github", "github.com", "42", "Owner/Repo")
+	repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", repo)
+	repositoryExec(t, db, "UPDATE runs SET repository_id=$1 WHERE id=$2", repo, id)
+	repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+		VALUES ($1,$2,0,'implement','agent','claude-code')`, stage, id)
+	repositoryExec(t, db, `INSERT INTO mcp_tokens (id,run_id,token_hash,expires_at,scopes,last_used_at)
+		VALUES (gen_random_uuid(),$1,gen_random_uuid()::text,now()+interval '1 hour','{mcp:read,write:scope-amendments}',now())`, id)
+
+	// Snapshot the populated 0133 catalog and data independently of the new
+	// projection. Include every old index, trigger and offline RLS setting.
+	legacyVersion := repositoryValue[string](t, read, "SELECT xmin::text FROM mcp_tokens WHERE run_id=$1", id)
+	snapshot := func(beforeDown bool) string {
+		return repositoryValue[string](t, read, `SELECT jsonb_build_array(
+			(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes WHERE schemaname='public' AND tablename <> 'plan_defects'),
+			(SELECT jsonb_agg(pg_get_triggerdef(oid) ORDER BY oid) FROM pg_trigger WHERE NOT tgisinternal),
+			(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint WHERE connamespace='public'::regnamespace
+			 AND conrelid<>coalesce(to_regclass('plan_defects'),0) AND conname NOT LIKE 'mcp_tokens_plan_defect_%'),
+			(SELECT jsonb_agg(ARRAY[relname::text,relrowsecurity::text,relforcerowsecurity::text] ORDER BY relname)
+			 FROM pg_class WHERE relname IN ('repositories','repository_names')),
+			(SELECT count(*) FROM pg_policies WHERE tablename IN ('repositories','repository_names')),
+			(SELECT to_jsonb(r) FROM repositories r),(SELECT to_jsonb(n) FROM repository_names n),
+			(SELECT to_jsonb(r) FROM runs r WHERE id=$1),
+			(SELECT jsonb_agg((to_jsonb(m)-'stage_id'-'stage_attempt'-'base_sha') ||
+			 CASE WHEN $2 THEN jsonb_build_object('scopes',to_jsonb(scopes)-'write:plan-defects') ELSE '{}'::jsonb END
+			 ORDER BY id) FROM mcp_tokens m WHERE run_id=$1)
+		)::text`, id, beforeDown)
+	}
+	before := snapshot(false)
+	up := func() {
+		t.Helper()
+		if err := postgres.MigrateUp(url); err != nil {
+			t.Fatal(err)
+		}
+		version(highestEmbeddedMigration(t))
+		if snapshot(false) != before {
+			t.Fatal("0133 identity, catalog or token changed on up")
+		}
+		if !repositoryValue[bool](t, read, `SELECT bool_and(stage_id IS NULL AND stage_attempt IS NULL AND base_sha IS NULL)
+			FROM mcp_tokens WHERE run_id=$1`, id) {
+			t.Fatal("legacy token acquired binding")
+		}
+		if repositoryValue[int](t, read, "SELECT count(*) FROM plan_defects") != 0 {
+			t.Fatal("expected empty projection")
+		}
+	}
+	up()
+	up()
+	columns := repositoryValue[string](t, read, `SELECT string_agg(table_name||'.'||column_name||' '||data_type||
+		CASE is_nullable WHEN 'YES' THEN '?' ELSE '' END, ',' ORDER BY table_name,ordinal_position)
+		FROM information_schema.columns WHERE table_schema='public' AND (table_name='plan_defects' OR
+		(table_name='mcp_tokens' AND column_name IN ('stage_id','stage_attempt','base_sha')))`)
+	if columns != "mcp_tokens.stage_id uuid?,mcp_tokens.stage_attempt text?,mcp_tokens.base_sha text?,"+
+		"plan_defects.source_sequence bigint,plan_defects.source_entry_hash text,plan_defects.account_id uuid?,"+
+		"plan_defects.run_id uuid,plan_defects.stage_id uuid,plan_defects.stage_attempt text,plan_defects.plan_artifact_id uuid,plan_defects.base_sha text" {
+		t.Errorf("unexpected binding or projection shape: %s", columns)
+	}
+	if !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid='plan_defects'::regclass
+		AND pg_get_constraintdef(oid)='PRIMARY KEY (source_sequence)')`) {
+		t.Error("missing source sequence PK")
+	}
+	if !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM pg_indexes WHERE tablename='plan_defects'
+		AND indexname='plan_defects_run_stage_idx' AND indexdef LIKE '% (run_id, stage_id, source_sequence)')`) {
+		t.Error("missing run/stage/sequence index")
+	}
+	if !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM pg_policies WHERE tablename='plan_defects'
+		AND policyname='plan_defects_tenant_isolation' AND qual IS NOT NULL AND with_check IS NOT NULL)`) {
+		t.Error("missing tenant policy or explicit predicate")
+	}
+
+	t.Run("cascade", func(t *testing.T) {
+		disposable := uuid.New()
+		repositoryExec(t, db, insertRepositoryRun, disposable)
+		repositoryExec(t, db, insertPlanDefectIndex, 1, "hash", nil, disposable, uuid.New())
+		repositoryExec(t, db, "DELETE FROM runs WHERE id=$1", disposable)
+		if repositoryValue[bool](t, read, "SELECT EXISTS (SELECT FROM plan_defects WHERE run_id=$1)", disposable) {
+			t.Error("orphan projection survived run deletion")
+		}
+	})
+
+	// Use a separate run for the direct INSERT matrix. Preserve a complete
+	// snapshot of both the pre-existing token and the downgraded bound one.
+	other := uuid.New()
+	repositoryExec(t, db, insertRepositoryRun, other)
+	checkPlanDefectBindings(t, db, other)
+	repositoryExec(t, db, insertPlanDefectToken, id, []string{"mcp:read", "write:plan-defects", "write:scope-amendments"}, stage, "attempt", strings.Repeat("a", 40))
+	tx, err := db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	kind := audit.ActorAgent
+	source, err := audit.AppendChainedTx(t.Context(), tx, audit.ChainAppendParams{
+		RunID: id, StageID: &stage, Timestamp: time.Now(), Category: "plan_defect", ActorKind: &kind, Payload: []byte(`{"report":{"assumption":"fixture"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	repositoryExec(t, db, insertPlanDefectIndex, source.Sequence, source.EntryHash, nil, id, stage)
+	chain := func() string {
+		return repositoryValue[string](t, read, "SELECT jsonb_agg(a ORDER BY sequence)::text FROM audit_entries a WHERE run_id=$1", id)
+	}
+	history := chain()
+	before = snapshot(true)
+	down()
+	if got := repositoryValue[int](t, read, `SELECT count(*) FROM mcp_tokens WHERE 'write:plan-defects'=ANY(scopes)`); got != 0 {
+		t.Fatalf("reporting grant survived down on %d tokens", got)
+	}
+	if !repositoryValue[bool](t, read, "SELECT EXISTS (SELECT FROM mcp_tokens WHERE run_id=$1 AND xmin::text=$2)", id, legacyVersion) {
+		t.Error("down rewrote legacy token")
+	}
+	if snapshot(false) != before || chain() != history {
+		t.Fatal("down changed 0133 catalog, identity binding, timestamps, prior token fields or audit chain")
+	}
+	up()
+	if chain() != history {
+		t.Fatal("re-up changed audit history")
+	}
 }
