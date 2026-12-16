@@ -36,7 +36,8 @@ import "strings"
 // token (subject "mcp:run:<uuid>", minted by handleIssueMCPToken in
 // mcptoken.go) carries ONLY mcp:read, plus write:retries when the stage's spec
 // sets executor.agent_self_retry, plus write:scope-amendments on implement
-// stages, plus write:messages on plan and review stages (E77.3 / #3737). An
+// stages, write:plan-defects on bound implement attempts, and write:messages
+// on plan and review stages (E77.3 / #3737). An
 // entry demanding an OPERATOR-vocabulary scope for a tool the in-run
 // agent calls would break the agent loop with no compile error. Two shapes
 // guard that: any-of rules (retry.go's `write:stages OR write:retries`), and
@@ -71,10 +72,10 @@ var mcpScopeAuthenticatedOnly = mcpToolScopeRule{}
 // named here so the vocabulary pin in mcpscopes_test.go can allow it.
 const scopeRunBoundRead = "mcp:read"
 
-// scopeRunBoundRetry, scopeRunBoundScopeAmendments and scopeRunBoundMessages
-// are the three conditional run-bound scopes (mcptoken.go: write:retries when
+// Conditional run-bound scopes (mcptoken.go: write:retries when
 // the stage's spec sets executor.agent_self_retry, write:scope-amendments on
-// implement stages, write:messages on plan and review stages ONLY — never
+// implement stages, REST-only write:plan-defects on bound implement attempts,
+// write:messages on plan and review stages ONLY — never
 // implement, deploy or acceptance, E77.3 / #3737). scopeRunBoundMessages is
 // the SAME constant crewmessage.go's handlers check, so the table and the
 // endpoint share one spelling.
@@ -82,6 +83,7 @@ const (
 	scopeRunBoundRetry           = "write:retries"
 	scopeRunBoundScopeAmendments = "write:scope-amendments"
 	scopeRunBoundMessages        = scopeWriteMessages
+	scopeRunBoundPlanDefects     = "write:plan-defects"
 )
 
 // scopeFixupAlternate is the legacy alternate the fixup/waive/defer handlers
@@ -177,9 +179,8 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// them, in that order.)
 	//
 	// runBoundSubjectOK is deliberately NOT set. Neither handler authorizes a
-	// run-bound token by its SUBJECT: a run-bound fhm_ token carries only
-	// mcp:read (plus the two conditional write scopes, neither of them
-	// write:runs), so it is refused at the REST layer too — admitting it here
+	// run-bound token by its SUBJECT. No run-bound grant includes write:runs,
+	// so the REST layer refuses it too. Admitting it here
 	// would make the gate LOOSER than the endpoint. Nothing in the in-run agent
 	// loop calls either verb; they are operator recovery verbs handed out by
 	// completion_blocked on GET /v0/runs/{id}.
@@ -272,7 +273,7 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	"fishhawk_run_children":       {anyOf: []string{"write:runs"}}, // host_dispatch.go handleHostDispatchStage
 
 	// stage_concurrency_promote.go handlePromoteQueuedStage (#4191). It also
-	// refuses a run-bound token, which carries only mcp:read/write:retries.
+	// refuses a run-bound token, which lacks this operator scope.
 	"fishhawk_promote_queued_stage": {anyOf: []string{"write:runs"}},
 
 	// run_dispatch_hold.go handleRunDispatchHold (E110.50 / #5486). It
@@ -337,7 +338,7 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 
 	// --- any-of pairs. These are the entries the fhm_ non-regression turns
 	// on: retry.go and revive.go accept `write:stages OR write:retries`, and a
-	// self-retrying implement agent holds ONLY write:retries.
+	// self-retrying implement agent has write:retries but lacks write:stages.
 	"fishhawk_retry_stage": {anyOf: []string{"write:stages", scopeRunBoundRetry}}, // retry.go handleRetryStage
 	"fishhawk_revive_run":  {anyOf: []string{"write:stages", scopeRunBoundRetry}}, // revive.go handleReviveRun
 
