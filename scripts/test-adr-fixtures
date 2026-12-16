@@ -1,0 +1,115 @@
+#!/usr/bin/env -S python3 -I
+"""Check the public ADR fixture builder against independent Git and disk reads."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+
+
+HERE = Path(__file__).resolve().parent
+EXAMPLE = json.loads((HERE.parent / "docs/spec/examples/adr-consolidations-v1.json").read_bytes())
+PIN = "0afe21fc1967151449db24ed550c68860cf93a03"
+COMPANION = "consolidations/901.json"
+# Verdict, explicit base, origin/main, detached HEAD. Swap the applied and
+# later commits so neither Git selector can stand in for the other.
+CASES = {
+    "F.layers-accepted": ("accepted", "B", "L", "A"),
+    "F.layers-rejected": ("rejected", "P", "A", "L"),
+}
+
+
+def git(repo, *args):
+    env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.check_output(["git", "-C", str(repo), *args], env=env, timeout=10)
+
+
+def tree(repo, oid):
+    """Read the actual blobs named by the tree, including unexpected paths."""
+    entries = git(repo, "ls-tree", "-rz", oid + ":docs/adr").split(b"\0")
+    files = {}
+    for entry in entries[:-1]:
+        info, path = entry.split(b"\t", 1)
+        files[path.decode()] = git(repo, "cat-file", "blob", info.split()[2].decode())
+    return files
+
+
+def disk(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes()
+            for p in root.rglob("*") if p.is_file()}
+
+
+def check_case(build, root, case):
+    verdict, base, ref, head = CASES[case]
+    # Make B distinguishable from P by content as well as ancestry.
+    seed = {"verdict": verdict, "B": {"README.md": b"refreshed base\n"}}
+    clean = build(root / "clean", dict(seed, head="A"))
+    applied, refreshed, pin = git(clean.history, "rev-list", "HEAD").decode().split()
+    original = tree(clean.history, applied)
+    expected = dict(EXAMPLE[verdict]["expectation"], source_commit=PIN)
+
+    # Change the encoding of the external tuple only. The reviewed draft is
+    # removed, and opposite source files are edited/deleted in the two trees.
+    compact = json.dumps(EXAMPLE[verdict]["expectation"], sort_keys=True).encode()
+    f = build(root / "changed", dict(
+        seed, base=base, ref=ref, head=head,
+        candidate={"001-source.md": b"candidate\n", "002-date.md": None},
+        L={"001-source.md": None, "002-date.md": b"later\n"},
+        external={"drafts/901.md": None, "expectations/901.json": compact}))
+
+    check = unittest.TestCase()
+    later, a, b, p = git(f.history, "rev-list", f.oids["L"]).decode().split()
+    check.assertEqual((a, b, p, pin), (applied, refreshed, PIN, PIN), case + " ancestors")
+    ids = {"P": PIN, "B": refreshed, "A": applied, "L": later}
+    check.assertEqual(f.oids, ids, case + " labels")
+    refs = git(f.history, "rev-parse", "refs/remotes/origin/main", "HEAD").decode().split()
+    check.assertEqual([f.base, *refs], [ids[base], ids[ref], ids[head]], case + " selectors")
+
+    pinned = tree(f.history, PIN)
+    for source in EXAMPLE["sources"].values():
+        name = source["filename"]
+        check.assertEqual(pinned[name].split(b"\n\n", 2)[2], source["body"].encode(),
+                          case + " " + name)
+    check.assertEqual(tree(f.history, refreshed), {**pinned, "README.md": b"refreshed base\n"},
+                      case + " base")
+    check.assertEqual(tree(f.history, applied), original, case + " applied")
+    check.assertEqual(original["901-manual.md"].split(b"\n\n", 2)[2],
+                      EXAMPLE[verdict]["body"].encode(), case + " final")
+    check.assertEqual(json.loads(original[COMPANION]), expected, case + " tuple")
+
+    candidate = original.copy()
+    del candidate["002-date.md"]
+    candidate["001-source.md"] = b"candidate\n"
+    subsequent = original.copy()
+    del subsequent["001-source.md"]
+    subsequent["002-date.md"] = b"later\n"
+    check.assertEqual(disk(f.records), candidate, case + " candidate")
+    check.assertEqual(tree(f.history, later), subsequent, case + " later")
+    check.assertEqual(disk(f.history / "docs/adr"), {"A": original, "L": subsequent}[head],
+                      case + " working tree")
+    proof = disk(f.proof)
+    check.assertEqual(proof, {"expectations/901.json": compact.replace(b"1" * 40, PIN.encode())},
+                      case + " proof")
+
+
+def check_layers(build, cases=CASES):
+    for case in cases:
+        with tempfile.TemporaryDirectory() as root:
+            check_case(build, Path(root), case)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", nargs="?", choices=CASES)
+    selected = parser.parse_args().case
+    cases = [selected] if selected else CASES
+    build = runpy.run_path(str(HERE / "adr_fixtures.py"))["build"]
+    check_layers(build, cases)
+    for case in cases:
+        print("PASS:", case)
