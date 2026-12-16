@@ -138,6 +138,68 @@ The same migration creates `CREATE UNIQUE INDEX runs_retry_child_once_idx ON run
 
 **Recognizing the benign loser.** `run.IsRetryChildDuplicate(err)` mirrors `audit.IsDuplicateOnConstraint`'s idiom — it matches a SQLSTATE 23505 whose `ConstraintName` is `run.RetryChildOnceIndex`, or the `run.ErrRetryChildDuplicate` sentinel a fake `Repository` can return so a retry path's benign branch is exercisable without Postgres. It deliberately does NOT match a 23505 on any other constraint the same INSERT can trip (notably `runs_idempotency_key_repo_idx`); swallowing those would treat an unrelated integrity failure as a won race and silently drop a retry that never happened.
 
+## Implement plan defects (`PlanDefectStore`, ADR-165 D1 / #6241)
+
+`plan_defect.go` owns approval proof, admission and per-run replay. The
+Postgres repository implements this optional capability separately from
+`Repository`. The credential-bound queries live together in
+`../mcptoken/queries.sql`. This package imports only the generated
+`mcptoken/db` leaf. Every query during admission uses the same tenant-scoped
+pgx transaction, including the run, artifact, approval and audit reads.
+
+**Proof.** The server clears each parent before reading its stages, stops at
+the first run with a plan stage and supplies up to eight runs in reporter-first
+order. A retry can inherit a fan-out slice. Its direct decomposition edge
+must name the owner and a valid zero-based sub-plan. A local invalid plan
+blocks inheritance. Only the reporter must still be running.
+
+`ProvePlanDefect` checks the first executing implement attempt and the
+succeeded approval gate. Database time must order final plan dispatch,
+creation of the sole current plan, every qualifying submission and implement
+dispatch strictly. The daemon's end stamp only establishes presence. Chain
+sequence orders revisions, generation and decisions. The generation must
+match the stored lowercase upload digest. JSONB cannot reconstruct the
+original bytes. The proof separately pins the content passed to `plan.Parse`.
+Every current vote must join one decision. Predicate gates need a reached
+snapshot and enough distinct eligible subjects from this generation to
+meet its effective requirement. Stage-wide counts can include older votes.
+Legacy first-vote gates can lack snapshots.
+
+The server supplies two pure callbacks. Resolve the gate from the owner's
+cached workflow and validate targets against the parsed plan and only the
+matched decision entries, in order. Pass a step and/or SHA-256 of the
+original decoded criterion ID. The opaque proof retains those pins and the
+callbacks for locked revalidation. Neither callback may use a store or
+capture report text. Only the freshly sanitized report enters the writer.
+
+**Commit.** At READ COMMITTED, lock all stages in run UUID and stage order
+with `FOR NO KEY UPDATE`, then the runs in UUID order. Recheck membership,
+tenant and repository. Lock the token for share, upgrade the gate to
+`FOR UPDATE` to exclude new artifact and approval FK inserts, and lock the
+artifact for share. Bound lock acquisition to five seconds. A deadlock or
+lock conflict rolls back with a proof-unavailable refusal. Repeat the proof
+and compare lineage, workflow, generation and decision pins before a fresh
+stage-capacity read. Append the agent entry and derive the index from that
+entry atomically. Release the receipt only after commit. No stage moves.
+
+**Interim limit.** One committed `plan_defect` on the reporting stage fills
+its only open slot across retries, tokens, bases and index loss. A lost
+response leaves no way to resubmit or correct the record until #6242/#6243.
+An untenanted installation without a verifier risks losing the slot to an
+untrusted reporter. Existing signing and tenant bootstrap rules still apply.
+The future disposition model will allow at most two records, one open.
+
+**Recovery.** `RebuildPlanDefectsForRun(ctx, runID, accountID)` locks that
+run and checks exact ownership (empty means NULL). It replaces just that
+projection in sequence order, verifying source hashes, envelopes and pins
+with the same projection function as append. Any error preserves the old
+projection. Replay preserves historical repeats without checking current
+capacity, credentials or attempts. It never rewrites the chain. No deployed
+command, route or startup task invokes it. After a destructive downgrade,
+keep protected audit readers and leave index-dependent consumers disabled
+until authorized replay and reconciliation of counts, sequences and hashes.
+All report text remains untrusted data.
+
 ## Stage progress heartbeat store (`StageProgressStore`, E48.96 / #2541)
 
 `stages.progress` (migration `0070_stages_progress`, nullable `JSONB`) carries the runner's most recent mid-execution `stage_progress` heartbeat — `{last_event, turns_this_attempt, tokens_this_attempt, reported_at}`, plus the optional #4023 phase fields below — so an operator poll during a running stage returns real activity instead of a single `running` bit. `StageProgress` (`progress.go`) is the domain type; the counters are cumulative WITHIN THE CURRENT AGENT ATTEMPT and reset on an in-driver re-spawn (the per-attempt meaning is in the field names). Stage elapsed is deliberately NOT stored — the operator-facing `elapsed_seconds` is derived from `stages.started_at`, which makes it cumulative and monotonic across re-spawns.
