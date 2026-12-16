@@ -172,7 +172,11 @@ var realLegTable = legTable{
 		"test-check-pipefail-grep": hermetic,
 		"test-site-voice":          hermetic,
 		"test-site-ia":             hermetic,
-		"test-adr":                 hermetic,
+		"test-adr": {inputs: []legInput{
+			g("scripts/**"), g("docs/ARCHITECTURE.md"), g("docs/spec/README.md"),
+			g("docs/spec/adr-consolidations-v1.md"), g("docs/spec/examples/adr-consolidations-v1.json"),
+			r("backend/internal/decisionrecord/excerpt.go"),
+		}},
 		"test-dev": {inputs: append(append([]legInput{}, versionFiles...),
 			g("backend/Dockerfile"), g("Makefile"), g("testdata/wire/restart_blockers.json"),
 			r("runner/cmd/fishhawk-runner/*.go"))},
