@@ -11,8 +11,8 @@
 //   - mcptoken: backend-issued at stage start, short-lived
 //     (TTL is the load-bearing protection per ADR-021 / #322),
 //     bound to a specific run_id. The runner provisions one per
-//     stage and the in-runner agent uses it to call the MCP
-//     server's read-only tool surface.
+//     stage for MCP reads and scoped REST calls. Reporting a plan
+//     defect additionally requires a binding to one implement attempt.
 //
 // Format: "fhm_" prefix + 32 random bytes URL-safe base64.
 // Mirrors apitoken's "fhk_" shape so leaked tokens are easy to
@@ -35,6 +35,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -77,7 +78,30 @@ var (
 	// row from a revoked one. The middleware returns 401 either
 	// way; logs can surface the distinction.
 	ErrExpired = errors.New("mcptoken: token has expired")
+
+	// ErrAttemptMismatch refuses an invalid or superseded reporting grant.
+	ErrAttemptMismatch = errors.New("mcptoken: plan defect attempt mismatch")
 )
+
+// Binding pins the dispatch and the runner's signed starting commit. The
+// attempt is opaque. The server does not independently attest Git state.
+type Binding struct {
+	StageID      uuid.UUID
+	StageAttempt string
+	BaseSHA      string
+}
+
+var canonicalSHA = regexp.MustCompile("^[0-9a-f]{40}$")
+
+// Valid checks the reporting tuple before any database access.
+func (b Binding) Valid() bool {
+	return b.StageID != uuid.Nil && strings.TrimSpace(b.StageAttempt) != "" && canonicalSHA.MatchString(b.BaseSHA)
+}
+
+// MatchesAttempt requires a real dispatch even when both inputs are empty.
+func (b Binding) MatchesAttempt(actual string) bool {
+	return actual != "" && b.StageAttempt == actual
+}
 
 // Token is the public-facing record. PlainText is set ONLY by
 // Issue, exactly once.
@@ -89,6 +113,7 @@ type Token struct {
 	LastUsedAt *time.Time
 	RevokedAt  *time.Time
 	Scopes     []string
+	Binding    *Binding
 
 	// PlainText is the bearer string the caller hands to the
 	// agent. Set only on Issue's return value; empty for tokens
@@ -118,6 +143,10 @@ type IssueParams struct {
 	// Scopes is the scope set to persist on the token row. Empty
 	// slice defaults to ["mcp:read"] at the repository layer.
 	Scopes []string
+	// Binding is required exactly for write:plan-defects. AccountID is
+	// the resolved run's owner (empty for NULL), checked under lock.
+	Binding   *Binding
+	AccountID string
 }
 
 // Repository persists tokens.

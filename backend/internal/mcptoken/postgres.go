@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +13,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	tokendb "github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	rundb "github.com/kuhlman-labs/fishhawk/backend/internal/run/db"
 )
 
 // postgresRepo is the production Repository implementation.
@@ -33,6 +37,20 @@ func (r *postgresRepo) Issue(ctx context.Context, p IssueParams) (*Token, error)
 	if p.RunID == uuid.Nil {
 		return nil, errors.New("mcptoken: run_id required")
 	}
+	scopes := slices.Clone(p.Scopes)
+	if len(scopes) == 0 {
+		scopes = []string{"mcp:read"}
+	}
+	if slices.Contains(scopes, "write:plan-defects") != (p.Binding != nil) {
+		return nil, ErrAttemptMismatch
+	}
+	var binding Binding
+	if p.Binding != nil {
+		binding = *p.Binding
+		if !binding.Valid() {
+			return nil, ErrAttemptMismatch
+		}
+	}
 	ttl := p.TTL
 	if ttl <= 0 {
 		ttl = DefaultTTL
@@ -46,25 +64,87 @@ func (r *postgresRepo) Issue(ctx context.Context, p IssueParams) (*Token, error)
 		return nil, err
 	}
 
-	scopes := p.Scopes
-	if len(scopes) == 0 {
-		scopes = []string{"mcp:read"}
-	}
-	expiresAt := r.now().Add(ttl)
-	q := tokendb.New(r.pool)
-	row, err := q.CreateMCPToken(ctx, tokendb.CreateMCPTokenParams{
+	params := tokendb.CreateMCPTokenParams{
 		ID:        uuid.New(),
 		RunID:     p.RunID,
 		TokenHash: hash,
-		ExpiresAt: pgtype.Timestamptz{Time: expiresAt, Valid: true},
+		ExpiresAt: pgtype.Timestamptz{Time: r.now().Add(ttl), Valid: true},
 		Scopes:    scopes,
-	})
+	}
+	var row tokendb.McpToken
+	if p.Binding == nil {
+		row, err = tokendb.New(r.pool).CreateMCPToken(ctx, params)
+	} else {
+		err = postgres.WithTenant(ctx, r.pool, p.AccountID, func(tx pgx.Tx) error {
+			q := tokendb.New(tx)
+			locked, lockErr := lockBinding(ctx, q, rundb.New(tx), p.RunID, p.AccountID, binding)
+			if lockErr != nil {
+				return lockErr
+			}
+			params.StageID = &locked.StageID
+			params.StageAttempt = &locked.StageAttempt
+			params.BaseSha = &locked.BaseSHA
+			var insertErr error
+			row, insertErr = q.CreateMCPToken(ctx, params)
+			return insertErr
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("mcptoken: create: %w", err)
 	}
 	tok := rowToToken(row)
 	tok.PlainText = plaintext
 	return tok, nil
+}
+
+// Lock stages before the run, as in guarded transitions. The run lock
+// excludes further FK inserts, but a stage may have joined between reads.
+func lockBinding(ctx context.Context, q *tokendb.Queries, runs *rundb.Queries, runID uuid.UUID, accountID string, b Binding) (Binding, error) {
+	stages, err := q.LockPlanDefectStages(ctx, runID)
+	if err != nil {
+		return Binding{}, err
+	}
+	rn, err := runs.LockRunForUpdate(ctx, runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Binding{}, ErrAttemptMismatch
+	}
+	if err != nil {
+		return Binding{}, err
+	}
+	owner, err := runs.GetRunAccountID(ctx, runID)
+	if err != nil {
+		return Binding{}, err
+	}
+	var actual string
+	if owner != nil {
+		actual = owner.String()
+	}
+	if actual != accountID || rn.State != string(run.StateRunning) {
+		return Binding{}, ErrAttemptMismatch
+	}
+	current, err := runs.ListStagesForRun(ctx, runID)
+	if err != nil {
+		return Binding{}, err
+	}
+	if !slices.EqualFunc(stages, current, func(a tokendb.LockPlanDefectStagesRow, b rundb.Stage) bool {
+		return a.ID == b.ID
+	}) {
+		return Binding{}, ErrAttemptMismatch
+	}
+	for _, s := range stages {
+		if s.State != string(run.StageStateDispatched) && s.State != string(run.StageStateRunning) {
+			continue
+		}
+		if s.ID != b.StageID || s.StageType != string(run.StageTypeImplement) || !s.DispatchedAt.Valid || s.DispatchedAt.Time.IsZero() {
+			return Binding{}, ErrAttemptMismatch
+		}
+		attempt := run.StageAttemptToken(&s.DispatchedAt.Time)
+		if !b.MatchesAttempt(attempt) {
+			return Binding{}, ErrAttemptMismatch
+		}
+		return Binding{StageID: s.ID, StageAttempt: attempt, BaseSHA: b.BaseSHA}, nil
+	}
+	return Binding{}, ErrAttemptMismatch
 }
 
 func (r *postgresRepo) Authenticate(ctx context.Context, plaintext string) (*Token, error) {
@@ -145,6 +225,9 @@ func rowToToken(r tokendb.McpToken) *Token {
 		ID:     r.ID,
 		RunID:  r.RunID,
 		Scopes: append([]string(nil), r.Scopes...),
+	}
+	if r.StageID != nil && r.StageAttempt != nil && r.BaseSha != nil {
+		out.Binding = &Binding{StageID: *r.StageID, StageAttempt: *r.StageAttempt, BaseSHA: *r.BaseSha}
 	}
 	if r.IssuedAt.Valid {
 		out.IssuedAt = r.IssuedAt.Time

@@ -2,22 +2,27 @@
 -- ./db per backend/sqlc.yaml.
 
 -- name: CreateMCPToken :one
-INSERT INTO mcp_tokens (id, run_id, token_hash, expires_at, scopes)
-VALUES ($1, $2, $3, $4, $5)
-RETURNING *;
+INSERT INTO mcp_tokens (id, run_id, token_hash, expires_at, scopes, stage_id, stage_attempt, base_sha)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes,
+          stage_id, stage_attempt, base_sha;
 
 -- name: GetMCPTokenByHash :one
 -- Active-only: revoked tokens never authenticate. Expiry is
 -- enforced row-level by the caller (the auth path needs to
 -- differentiate ErrExpired from ErrNotFound for observability).
-SELECT * FROM mcp_tokens
+SELECT id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes,
+       stage_id, stage_attempt, base_sha
+  FROM mcp_tokens
  WHERE token_hash = $1
    AND revoked_at IS NULL;
 
 -- name: GetMCPTokenByID :one
 -- Returns the row regardless of revocation / expiry state so
 -- handlers can return idempotent 204s on revoke.
-SELECT * FROM mcp_tokens
+SELECT id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes,
+       stage_id, stage_attempt, base_sha
+  FROM mcp_tokens
  WHERE id = $1;
 
 -- name: TouchMCPTokenLastUsed :exec
@@ -33,7 +38,8 @@ UPDATE mcp_tokens
 UPDATE mcp_tokens
    SET revoked_at = COALESCE(revoked_at, $2)
  WHERE id = $1
-RETURNING *;
+RETURNING id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes,
+          stage_id, stage_attempt, base_sha;
 
 -- name: RevokeMCPTokensForRun :execrows
 -- Revoke every active token for the run. Returns the count of
@@ -43,3 +49,57 @@ UPDATE mcp_tokens
    SET revoked_at = $2
  WHERE run_id = $1
    AND revoked_at IS NULL;
+
+-- Credential-bound plan defect reports (ADR-165 D1). Issue and consume
+-- under the caller's transaction. Replay reads only the authoritative chain.
+
+-- name: LockPlanDefectStages :many
+-- Lock possible predecessors too, before taking the run lock. Key-share
+-- locks from audit foreign keys must still be able to proceed.
+SELECT id, run_id, sequence, stage_type, state, dispatched_at
+  FROM stages
+ WHERE run_id = $1
+ ORDER BY sequence, id
+ FOR NO KEY UPDATE;
+
+-- name: LockPlanDefectToken :one
+SELECT id, run_id, issued_at, expires_at, last_used_at, revoked_at, scopes,
+       stage_id, stage_attempt, base_sha
+  FROM mcp_tokens
+ WHERE id = $1
+ FOR SHARE;
+
+-- name: LockPlanDefectArtifact :one
+SELECT id, stage_id, kind, schema_version, content, content_hash, created_at
+  FROM artifacts
+ WHERE stage_id = $1 AND id = $2
+ FOR SHARE;
+
+-- name: PlanDefectExistsForStage :one
+-- A committed report occupies the stage across all attempts, independently
+-- of the disposable index. Run this as a fresh statement after locking.
+SELECT EXISTS (
+    SELECT 1 FROM audit_entries
+     WHERE run_id = sqlc.arg(run_id)::uuid
+       AND stage_id = sqlc.arg(stage_id)::uuid
+       AND category = 'plan_defect'
+) AS occupied;
+
+-- name: ListPlanDefectSources :many
+SELECT id, sequence, run_id, stage_id, ts, category, actor_kind, actor_subject,
+       payload, prev_hash, entry_hash, account_id
+  FROM audit_entries
+ WHERE run_id = sqlc.arg(run_id)::uuid
+   AND account_id IS NOT DISTINCT FROM sqlc.narg(account_id)::uuid
+   AND category = 'plan_defect'
+ ORDER BY sequence;
+
+-- name: DeletePlanDefectsForRun :execrows
+DELETE FROM plan_defects
+ WHERE run_id = sqlc.arg(run_id)::uuid
+   AND account_id IS NOT DISTINCT FROM sqlc.narg(account_id)::uuid;
+
+-- name: InsertPlanDefect :exec
+INSERT INTO plan_defects (source_sequence, source_entry_hash, account_id, run_id,
+                          stage_id, stage_attempt, plan_artifact_id, base_sha)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8);

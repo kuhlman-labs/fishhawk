@@ -14,17 +14,21 @@ import (
 
 const createMCPToken = `-- name: CreateMCPToken :one
 
-INSERT INTO mcp_tokens (id, run_id, token_hash, expires_at, scopes)
-VALUES ($1, $2, $3, $4, $5)
-RETURNING id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes
+INSERT INTO mcp_tokens (id, run_id, token_hash, expires_at, scopes, stage_id, stage_attempt, base_sha)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes,
+          stage_id, stage_attempt, base_sha
 `
 
 type CreateMCPTokenParams struct {
-	ID        uuid.UUID          `json:"id"`
-	RunID     uuid.UUID          `json:"run_id"`
-	TokenHash string             `json:"token_hash"`
-	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
-	Scopes    []string           `json:"scopes"`
+	ID           uuid.UUID          `json:"id"`
+	RunID        uuid.UUID          `json:"run_id"`
+	TokenHash    string             `json:"token_hash"`
+	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
+	Scopes       []string           `json:"scopes"`
+	StageID      *uuid.UUID         `json:"stage_id"`
+	StageAttempt *string            `json:"stage_attempt"`
+	BaseSha      *string            `json:"base_sha"`
 }
 
 // MCP token queries (E19.8 / #348). sqlc generates typed Go into
@@ -36,6 +40,9 @@ func (q *Queries) CreateMCPToken(ctx context.Context, arg CreateMCPTokenParams) 
 		arg.TokenHash,
 		arg.ExpiresAt,
 		arg.Scopes,
+		arg.StageID,
+		arg.StageAttempt,
+		arg.BaseSha,
 	)
 	var i McpToken
 	err := row.Scan(
@@ -47,12 +54,36 @@ func (q *Queries) CreateMCPToken(ctx context.Context, arg CreateMCPTokenParams) 
 		&i.LastUsedAt,
 		&i.RevokedAt,
 		&i.Scopes,
+		&i.StageID,
+		&i.StageAttempt,
+		&i.BaseSha,
 	)
 	return i, err
 }
 
+const deletePlanDefectsForRun = `-- name: DeletePlanDefectsForRun :execrows
+DELETE FROM plan_defects
+ WHERE run_id = $1::uuid
+   AND account_id IS NOT DISTINCT FROM $2::uuid
+`
+
+type DeletePlanDefectsForRunParams struct {
+	RunID     uuid.UUID  `json:"run_id"`
+	AccountID *uuid.UUID `json:"account_id"`
+}
+
+func (q *Queries) DeletePlanDefectsForRun(ctx context.Context, arg DeletePlanDefectsForRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deletePlanDefectsForRun, arg.RunID, arg.AccountID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getMCPTokenByHash = `-- name: GetMCPTokenByHash :one
-SELECT id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes FROM mcp_tokens
+SELECT id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes,
+       stage_id, stage_attempt, base_sha
+  FROM mcp_tokens
  WHERE token_hash = $1
    AND revoked_at IS NULL
 `
@@ -72,12 +103,17 @@ func (q *Queries) GetMCPTokenByHash(ctx context.Context, tokenHash string) (McpT
 		&i.LastUsedAt,
 		&i.RevokedAt,
 		&i.Scopes,
+		&i.StageID,
+		&i.StageAttempt,
+		&i.BaseSha,
 	)
 	return i, err
 }
 
 const getMCPTokenByID = `-- name: GetMCPTokenByID :one
-SELECT id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes FROM mcp_tokens
+SELECT id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes,
+       stage_id, stage_attempt, base_sha
+  FROM mcp_tokens
  WHERE id = $1
 `
 
@@ -95,15 +131,251 @@ func (q *Queries) GetMCPTokenByID(ctx context.Context, id uuid.UUID) (McpToken, 
 		&i.LastUsedAt,
 		&i.RevokedAt,
 		&i.Scopes,
+		&i.StageID,
+		&i.StageAttempt,
+		&i.BaseSha,
 	)
 	return i, err
+}
+
+const insertPlanDefect = `-- name: InsertPlanDefect :exec
+INSERT INTO plan_defects (source_sequence, source_entry_hash, account_id, run_id,
+                          stage_id, stage_attempt, plan_artifact_id, base_sha)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+`
+
+type InsertPlanDefectParams struct {
+	SourceSequence  int64      `json:"source_sequence"`
+	SourceEntryHash string     `json:"source_entry_hash"`
+	AccountID       *uuid.UUID `json:"account_id"`
+	RunID           uuid.UUID  `json:"run_id"`
+	StageID         uuid.UUID  `json:"stage_id"`
+	StageAttempt    string     `json:"stage_attempt"`
+	PlanArtifactID  uuid.UUID  `json:"plan_artifact_id"`
+	BaseSha         string     `json:"base_sha"`
+}
+
+func (q *Queries) InsertPlanDefect(ctx context.Context, arg InsertPlanDefectParams) error {
+	_, err := q.db.Exec(ctx, insertPlanDefect,
+		arg.SourceSequence,
+		arg.SourceEntryHash,
+		arg.AccountID,
+		arg.RunID,
+		arg.StageID,
+		arg.StageAttempt,
+		arg.PlanArtifactID,
+		arg.BaseSha,
+	)
+	return err
+}
+
+const listPlanDefectSources = `-- name: ListPlanDefectSources :many
+SELECT id, sequence, run_id, stage_id, ts, category, actor_kind, actor_subject,
+       payload, prev_hash, entry_hash, account_id
+  FROM audit_entries
+ WHERE run_id = $1::uuid
+   AND account_id IS NOT DISTINCT FROM $2::uuid
+   AND category = 'plan_defect'
+ ORDER BY sequence
+`
+
+type ListPlanDefectSourcesParams struct {
+	RunID     uuid.UUID  `json:"run_id"`
+	AccountID *uuid.UUID `json:"account_id"`
+}
+
+type ListPlanDefectSourcesRow struct {
+	ID           uuid.UUID          `json:"id"`
+	Sequence     int64              `json:"sequence"`
+	RunID        *uuid.UUID         `json:"run_id"`
+	StageID      *uuid.UUID         `json:"stage_id"`
+	Ts           pgtype.Timestamptz `json:"ts"`
+	Category     string             `json:"category"`
+	ActorKind    *string            `json:"actor_kind"`
+	ActorSubject *string            `json:"actor_subject"`
+	Payload      []byte             `json:"payload"`
+	PrevHash     *string            `json:"prev_hash"`
+	EntryHash    string             `json:"entry_hash"`
+	AccountID    *uuid.UUID         `json:"account_id"`
+}
+
+func (q *Queries) ListPlanDefectSources(ctx context.Context, arg ListPlanDefectSourcesParams) ([]ListPlanDefectSourcesRow, error) {
+	rows, err := q.db.Query(ctx, listPlanDefectSources, arg.RunID, arg.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPlanDefectSourcesRow
+	for rows.Next() {
+		var i ListPlanDefectSourcesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Sequence,
+			&i.RunID,
+			&i.StageID,
+			&i.Ts,
+			&i.Category,
+			&i.ActorKind,
+			&i.ActorSubject,
+			&i.Payload,
+			&i.PrevHash,
+			&i.EntryHash,
+			&i.AccountID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockPlanDefectArtifact = `-- name: LockPlanDefectArtifact :one
+SELECT id, stage_id, kind, schema_version, content, content_hash, created_at
+  FROM artifacts
+ WHERE stage_id = $1 AND id = $2
+ FOR SHARE
+`
+
+type LockPlanDefectArtifactParams struct {
+	StageID uuid.UUID `json:"stage_id"`
+	ID      uuid.UUID `json:"id"`
+}
+
+func (q *Queries) LockPlanDefectArtifact(ctx context.Context, arg LockPlanDefectArtifactParams) (Artifact, error) {
+	row := q.db.QueryRow(ctx, lockPlanDefectArtifact, arg.StageID, arg.ID)
+	var i Artifact
+	err := row.Scan(
+		&i.ID,
+		&i.StageID,
+		&i.Kind,
+		&i.SchemaVersion,
+		&i.Content,
+		&i.ContentHash,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const lockPlanDefectStages = `-- name: LockPlanDefectStages :many
+
+SELECT id, run_id, sequence, stage_type, state, dispatched_at
+  FROM stages
+ WHERE run_id = $1
+ ORDER BY sequence, id
+ FOR NO KEY UPDATE
+`
+
+type LockPlanDefectStagesRow struct {
+	ID           uuid.UUID          `json:"id"`
+	RunID        uuid.UUID          `json:"run_id"`
+	Sequence     int32              `json:"sequence"`
+	StageType    string             `json:"stage_type"`
+	State        string             `json:"state"`
+	DispatchedAt pgtype.Timestamptz `json:"dispatched_at"`
+}
+
+// Credential-bound plan defect reports (ADR-165 D1). Issue and consume
+// under the caller's transaction. Replay reads only the authoritative chain.
+// Lock possible predecessors too, before taking the run lock. Key-share
+// locks from audit foreign keys must still be able to proceed.
+func (q *Queries) LockPlanDefectStages(ctx context.Context, runID uuid.UUID) ([]LockPlanDefectStagesRow, error) {
+	rows, err := q.db.Query(ctx, lockPlanDefectStages, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LockPlanDefectStagesRow
+	for rows.Next() {
+		var i LockPlanDefectStagesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RunID,
+			&i.Sequence,
+			&i.StageType,
+			&i.State,
+			&i.DispatchedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockPlanDefectToken = `-- name: LockPlanDefectToken :one
+SELECT id, run_id, issued_at, expires_at, last_used_at, revoked_at, scopes,
+       stage_id, stage_attempt, base_sha
+  FROM mcp_tokens
+ WHERE id = $1
+ FOR SHARE
+`
+
+type LockPlanDefectTokenRow struct {
+	ID           uuid.UUID          `json:"id"`
+	RunID        uuid.UUID          `json:"run_id"`
+	IssuedAt     pgtype.Timestamptz `json:"issued_at"`
+	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
+	LastUsedAt   pgtype.Timestamptz `json:"last_used_at"`
+	RevokedAt    pgtype.Timestamptz `json:"revoked_at"`
+	Scopes       []string           `json:"scopes"`
+	StageID      *uuid.UUID         `json:"stage_id"`
+	StageAttempt *string            `json:"stage_attempt"`
+	BaseSha      *string            `json:"base_sha"`
+}
+
+func (q *Queries) LockPlanDefectToken(ctx context.Context, id uuid.UUID) (LockPlanDefectTokenRow, error) {
+	row := q.db.QueryRow(ctx, lockPlanDefectToken, id)
+	var i LockPlanDefectTokenRow
+	err := row.Scan(
+		&i.ID,
+		&i.RunID,
+		&i.IssuedAt,
+		&i.ExpiresAt,
+		&i.LastUsedAt,
+		&i.RevokedAt,
+		&i.Scopes,
+		&i.StageID,
+		&i.StageAttempt,
+		&i.BaseSha,
+	)
+	return i, err
+}
+
+const planDefectExistsForStage = `-- name: PlanDefectExistsForStage :one
+SELECT EXISTS (
+    SELECT 1 FROM audit_entries
+     WHERE run_id = $1::uuid
+       AND stage_id = $2::uuid
+       AND category = 'plan_defect'
+) AS occupied
+`
+
+type PlanDefectExistsForStageParams struct {
+	RunID   uuid.UUID `json:"run_id"`
+	StageID uuid.UUID `json:"stage_id"`
+}
+
+// A committed report occupies the stage across all attempts, independently
+// of the disposable index. Run this as a fresh statement after locking.
+func (q *Queries) PlanDefectExistsForStage(ctx context.Context, arg PlanDefectExistsForStageParams) (bool, error) {
+	row := q.db.QueryRow(ctx, planDefectExistsForStage, arg.RunID, arg.StageID)
+	var occupied bool
+	err := row.Scan(&occupied)
+	return occupied, err
 }
 
 const revokeMCPToken = `-- name: RevokeMCPToken :one
 UPDATE mcp_tokens
    SET revoked_at = COALESCE(revoked_at, $2)
  WHERE id = $1
-RETURNING id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes
+RETURNING id, run_id, token_hash, issued_at, expires_at, last_used_at, revoked_at, scopes,
+          stage_id, stage_attempt, base_sha
 `
 
 type RevokeMCPTokenParams struct {
@@ -125,6 +397,9 @@ func (q *Queries) RevokeMCPToken(ctx context.Context, arg RevokeMCPTokenParams) 
 		&i.LastUsedAt,
 		&i.RevokedAt,
 		&i.Scopes,
+		&i.StageID,
+		&i.StageAttempt,
+		&i.BaseSha,
 	)
 	return i, err
 }
