@@ -653,6 +653,11 @@ import "sort"
 // (#5934) must add the withhold (a withholdScopeOverlapFromRunBound entry) or
 // the ADR-106 classification, and the CAPTAIN REQUEST envelope (#5936), before
 // it ships.
+//
+// plan_defect (ADR-165 D1, #6241) is internal advisory evidence. Withholding
+// from run-bound and watch subjects and readers lacking audit access is
+// INTERIM under ADR-106 (E89 #4537). Migrate to the mandatory run-bound-readable
+// flag in #4599. Keep the protected readers even after writer rollback.
 var KnownCategories = map[string]struct{}{
 	"acceptance_dispatched":                   {},
 	"acceptance_outcome_recorded":             {},
@@ -882,6 +887,7 @@ var KnownCategories = map[string]struct{}{
 	"plan_comment_only_override_acknowledged": {},
 	"plan_comment_only_override_refused":      {},
 	"plan_decomposed":                         {},
+	"plan_defect":                             {},
 	"plan_generated":                          {},
 	"plan_generated_surface_retry":            {},
 	"plan_missing_for_implement":              {},

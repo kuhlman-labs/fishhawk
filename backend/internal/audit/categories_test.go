@@ -1285,3 +1285,9 @@ func TestKnownCategories_WatchClearanceAnswered(t *testing.T) {
 		}
 	}
 }
+
+func TestKnownCategories_PlanDefect(t *testing.T) {
+	if !IsKnownCategory("plan_defect") || IsKnownCategory("plan_defcet") {
+		t.Error("pin plan_defect in the audit registry and docs/issue-comment-surfaces.md (#6241)")
+	}
+}
