@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/stageenv"
@@ -528,5 +530,45 @@ func TestPromptNamesDeclaredTarget(t *testing.T) {
 		if got := promptNamesDeclaredTarget(tc.text, "localhost:8090"); got != tc.want {
 			t.Errorf("promptNamesDeclaredTarget(%q) = %v, want %v", tc.text, got, tc.want)
 		}
+	}
+}
+
+func TestRun_AcceptanceStage_StageEnvironment_WatchAuthority(t *testing.T) {
+	repo, fu, args := acceptanceStageSetup(t)
+	head := gitHead(t, repo)
+	f := newStageEnvFixture(t, fu, args, head)
+	oldDir, oldStart := acceptanceTreeDir, startAcceptanceTargetWatch
+	acceptanceTreeDir = t.TempDir()
+	t.Cleanup(func() { acceptanceTreeDir, startAcceptanceTargetWatch = oldDir, oldStart })
+
+	var starts, samples int
+	startAcceptanceTargetWatch = func(ctx context.Context, seed targetWatchSeed, probe targetWatchProbe) *acceptanceTargetWatch {
+		starts++
+		if seed.authority != f.allocatedAuthority || seed.expectedSHA != head || !seed.everVerified {
+			t.Errorf("watch seed %+v, want verified allocated authority %s at %s", seed, f.allocatedAuthority, head)
+		}
+		// Block periodic work. The only sample must be the synchronous
+		// final check. Never dial the golden's original localhost:8090.
+		return newAcceptanceTargetWatch(ctx, seed, func(ctx context.Context, host, sha string) probeResult {
+			samples++
+			if host != f.allocatedAuthority || sha != head {
+				t.Errorf("watch probed %s at %s, want %s at %s", host, sha, f.allocatedAuthority, head)
+				return probeResult{outcome: probeVerified}
+			}
+			if _, err := os.Stat(f.torn); !os.IsNotExist(err) || f.lease.released != 0 {
+				t.Error("watch probed after teardown or lease release")
+			}
+			return probe(ctx, host, sha)
+		}, time.Now, func(ctx context.Context, d time.Duration) bool {
+			if d == targetWatchInterval {
+				<-ctx.Done()
+			}
+			return ctx.Err() == nil
+		})
+	}
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}})
+	var log strings.Builder
+	if code := run(args, &log); code != exitOK || starts != 1 || samples != 1 || f.lease.released != 1 || !f.lease.teardownDoneAtRelease {
+		t.Errorf("run=%d starts=%d samples=%d releases=%d torn at release=%t\n%s", code, starts, samples, f.lease.released, f.lease.teardownDoneAtRelease, log.String())
 	}
 }

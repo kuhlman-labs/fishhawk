@@ -1513,8 +1513,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	//      by acceptenv.IsolateCredentials. Refused passthrough names are
 	//      logged, never honored.
 	//   4. The verdict schema constrains claudecode structured output;
-	//      other backends fall back to the /tmp/fishhawk-acceptance.json
-	//      file transport named in the prompt's output contract.
+	//      other backends fall back to the keyed verdict file named
+	//      in the prompt, then the legacy fixed path.
 	//   5. Known-value redaction (E72.41 / #3793): the values bound into
 	//      the agent (acceptanceKnownValueSource) compile into
 	//      acceptanceKnown, which scrubs the shipped verdict, the shipped
@@ -1530,9 +1530,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	var acceptanceKnown *redaction.KnownValues
 	// releaseAcceptancePreview is the acceptance preview teardown, assigned
 	// inside the block below when a teardown command is configured and called
-	// SYNCHRONOUSLY after the agent invocation loop, before the first terminal
+	// SYNCHRONOUSLY after the watch joins, before the first terminal
 	// egress (#4308). nil on every other stage and whenever no teardown runs.
 	var releaseAcceptancePreview func() string
+	var targetWatch *acceptanceTargetWatch
 	if stageType == "acceptance" {
 		tmpDir, err := os.MkdirTemp("", "fishhawk-acceptance-*")
 		if err != nil {
@@ -1651,13 +1652,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// provision → readiness poll → /healthz git_sha identity check against the
 		// backend-resolved merge-candidate head. Stale, unreachable, or a
 		// provision failure fails the stage category-C BEFORE any spawn —
-		// acceptance must never validate the wrong build. Unverifiable
-		// (no build identifier, or no expectation from an older backend)
-		// warns and proceeds; no declared hosts skips the gate. The
+		// acceptance must never validate the wrong build. Missing expected
+		// heads fail closed. An unverifiable identity warns and proceeds
+		// unless spec provisioning requires verification. The
 		// teardown hook is deferred IMMEDIATELY so it runs on every
 		// post-provision return before the spawn — the failure paths right
 		// below and the cancel path — and is ALSO released synchronously
-		// (releaseAcceptancePreview) once the agent exits and BEFORE the
+		// (releaseAcceptancePreview) once the watch stops and BEFORE the
 		// trace / transcript / verdict ship: any of those can settle the
 		// stage and free the shared local-acceptance slot, so the next
 		// acceptance's provision would otherwise race this one's removal of
@@ -1693,7 +1694,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		if stageEnv != nil {
 			gcfg.stageEnv = stageEnv.lease.Env()
 		}
-		gateTeardown, gateFailReason, gateFailDetail := acceptanceTargetGate(
+		gateTeardown, seed, gateFailReason, gateFailDetail := acceptanceTargetGate(
 			ctx, gcfg, egressTargetHosts, acceptanceExpectedHeadSHA, cfg.runID, logSink)
 		if gateTeardown != nil {
 			defer gateTeardown()
@@ -1704,6 +1705,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				`{"event":"runner_failed","reason":%q,"category":"C","detail":%q}`+"\n",
 				gateFailReason, gateFailDetail)
 			return exitFailure
+		}
+
+		if seed != nil {
+			// One admission spans every self-retry. On an early return the
+			// worker must join before the preview and its lease are released.
+			targetWatch = startAcceptanceTargetWatch(ctx, *seed, probeTargetIdentity)
+			defer targetWatch.stop(false)
 		}
 
 		// Provision the disposable merge-candidate checkout the acceptance
@@ -2820,6 +2828,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		res.Events = append(res.Events, fixupApplyEvents...)
 	}
 
+	// Finish sampling while the admitted target is still available, even
+	// for a fixed target with no teardown hook. A failed invocation keeps
+	// any periodic loss but does not need a final probe.
+	targetLoss := targetWatch.stop(res.OK)
+
 	// Release the acceptance preview (#4308) NOW: after the agent loop (so
 	// no self-retry can still be driving the preview) and BEFORE the first
 	// terminal egress below — uploadTrace (whose agent_failed manifest
@@ -2841,9 +2854,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 
 	// Acceptance verdict capture + validation (E31.7 / #1535). On a
 	// successful acceptance invocation, capture the structured verdict
-	// (StructuredOutput preferred, /tmp/fishhawk-acceptance.json file
-	// fallback), validate it against the backend-mirrored rules + the
-	// served criteria-id set, and redact it BEFORE it is embedded in the
+	// (StructuredOutput preferred, keyed then legacy file fallback),
+	// validate against the served IDs, withdraw passes on confirmed
+	// loss, and redact the result BEFORE it is embedded in the
 	// trace bundle (acceptance_evidence event) or shipped. A missing or
 	// invalid verdict demotes to category-B: the agent ran but did not
 	// produce the contracted artifact. A VALID verdict of "failed" is NOT
@@ -2855,6 +2868,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// acceptance transcript (E72.5 / #3329) to the post-trace ship below;
 	// nil when the agent wrote none or it was dropped (never a failure).
 	var acceptanceTranscriptRedacted []byte
+	demotedCount := 0
 	if stageType == "acceptance" && res.OK {
 		// Shared runner-log seam for the capture (legacy-path deprecation) and
 		// validate (coercion) events.
@@ -2863,6 +2877,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				`{"event":%q,"run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 				event, cfg.runID, cfg.stageID, detail)
 		}
+		servedIDs := acceptanceServedVerdictIDs(acceptanceCriteriaIDs, acceptanceReplaySet)
+		var verdict []byte
 		rawVerdict, capErr := captureAcceptanceVerdict(res,
 			acceptanceVerdictPath(cfg.runID, cfg.stageID), legacyAcceptanceVerdictPath, acceptanceWarn)
 		if capErr != nil {
@@ -2874,8 +2890,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"acceptance_verdict_missing","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 				cfg.runID, cfg.stageID, capErr.Error())
-		} else if coercedVerdict, valErr := validateAcceptanceVerdict(rawVerdict,
-			acceptanceServedVerdictIDs(acceptanceCriteriaIDs, acceptanceReplaySet), acceptanceWarn); valErr != nil {
+		} else if coercedVerdict, valErr := validateAcceptanceVerdict(rawVerdict, servedIDs, acceptanceWarn); valErr != nil {
 			retirementDrop.note("acceptance_verdict_invalid")
 			res.OK = false
 			res.FailureCategory = "B"
@@ -2884,10 +2899,26 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"acceptance_verdict_invalid","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 				cfg.runID, cfg.stageID, valErr.Error())
+		} else if targetLoss != nil {
+			// Publish neither provisional bytes nor a count until the
+			// rewrite has passed validation against the same served IDs.
+			checked, count, err := demoteOnTargetLoss(coercedVerdict, servedIDs, targetLoss)
+			if err != nil {
+				const reason = "acceptance_verdict_demotion_failed"
+				retirementDrop.note(reason)
+				res.OK = false
+				res.FailureCategory = "B"
+				res.FailureReason = reason
+				invokeErr = err
+				// Decode errors can contain agent-supplied text.
+				logEvent(logSink, reason, map[string]string{"run_id": cfg.runID, "stage_id": cfg.stageID})
+			} else {
+				verdict, demotedCount = checked, count
+			}
 		} else {
-			// Use the normalized (possibly coerced) verdict bytes for redaction
-			// and ship so downstream carries the canonical shape.
-			rawVerdict = coercedVerdict
+			verdict = coercedVerdict
+		}
+		if verdict != nil {
 			// Inject the runner-computed `replay` set AFTER validation (the
 			// closed agent-facing schema refuses an agent-authored replay) and
 			// BEFORE redaction, so the backend's attribution source is the
@@ -2900,7 +2931,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// cannot carry the cap evidence the backend records verbatim.
 			replayInjected := false
 			if replaySetHasCorpus(acceptanceReplaySet) {
-				if injected, injErr := upload.InjectReplay(rawVerdict, acceptanceReplaySet); injErr != nil {
+				if injected, injErr := upload.InjectReplay(verdict, acceptanceReplaySet); injErr != nil {
 					retirementDrop.note("acceptance_replay_inject_failed")
 					res.OK = false
 					res.FailureCategory = "B"
@@ -2910,11 +2941,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 						`{"event":"acceptance_replay_inject_failed","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 						cfg.runID, cfg.stageID, injErr.Error())
 				} else {
-					rawVerdict = injected
+					verdict = injected
 					replayInjected = true
 				}
 			}
-			redacted, hits := redactAcceptanceVerdict(rawVerdict, acceptanceKnown)
+			redacted, hits := redactAcceptanceVerdict(verdict, acceptanceKnown)
 			acceptanceVerdictRedacted = redacted
 			if len(hits) > 0 {
 				hitsJSON, _ := json.Marshal(hits)
@@ -2942,8 +2973,19 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// transcript ref — it is composed pre-trace, before the ship.
 			acceptanceTranscriptRedacted = captureAcceptanceTranscript(
 				acceptanceTranscriptPath(cfg.runID, cfg.stageID),
-				acceptanceServedVerdictIDs(acceptanceCriteriaIDs, acceptanceReplaySet), acceptanceKnown, acceptanceWarn)
+				servedIDs, acceptanceKnown, acceptanceWarn)
 		}
+	}
+
+	// Independent of the report, including when the agent failed or the
+	// evidence was unusable. Both packs must retain the same observation.
+	if lossEvent := composeAcceptanceTargetLoss(cfg.runID, cfg.stageID, targetLoss, demotedCount); lossEvent != nil {
+		res.Events = append(res.Events, *lossEvent)
+		_ = json.NewEncoder(logSink).Encode(map[string]any{
+			"event": "acceptance_target_lost", "run_id": clampUTF8(cfg.runID, 128), "stage_id": clampUTF8(cfg.stageID, 128),
+			"time": lossEvent.Timestamp, "phase": targetLoss.diagnosticPhase(),
+			"outcome": targetLoss.outcome.String(), "demoted_count": demotedCount,
+		})
 	}
 
 	// Mid-stage scope-amendment refresh (E22.X / #961). Immediately before
@@ -4072,7 +4114,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				`{"event":"acceptance_shipped","run_id":%q,"stage_id":%q,"artifact_id":%q,"verdict":%q,"content_hash":%q,"idempotent":%t}`+"\n",
 				cfg.runID, cfg.stageID, shipRes.ID, shipRes.Verdict, shipRes.ContentHash, shipRes.Idempotent)
 			// Scenario-corpus persistence (E72.4 / #3328), AFTER the verdict is
-			// shipped and bound to the pre-scenario head: record the pass, merge
+			// shipped and bound to the pre-scenario head: record surviving passes, merge
 			// the served retirements, commit acceptance/scenarios/** onto the run
 			// branch and report acceptance_scenarios_pushed. Best-effort — the
 			// verdict outcome is settled; every non-pushed path notes its reason

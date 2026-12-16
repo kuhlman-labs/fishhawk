@@ -340,7 +340,7 @@ func TestRunPreviewCommand_StageEnvWinsOverAmbient(t *testing.T) {
 	gcfg.teardownCmd = printEnv + teardownMarker
 	gcfg.stageEnv = []string{"FISHHAWK_STAGE_PORT_BASE=24020", "FISHHAWK_STAGE_NAMESPACE=fhfedcba9876543210", "FISHHAWK_STAGE_ID=runner-stage"}
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s), want proceed", reason, detail)
 	}
@@ -381,7 +381,7 @@ func TestAcceptanceTargetGate_NoHostsSkips(t *testing.T) {
 	gcfg := fastGateConfig()
 	gcfg.provisionCmd = "echo should-not-run > " + markerPath(t)
 	var log strings.Builder
-	teardown, reason, _ := acceptanceTargetGate(context.Background(), gcfg, nil, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, _ := acceptanceTargetGate(context.Background(), gcfg, nil, testExpectedSHA, "run-1", &log)
 	if reason != "" || teardown != nil {
 		t.Fatalf("gate must skip on zero hosts, got reason %q teardown %v", reason, teardown != nil)
 	}
@@ -402,7 +402,7 @@ func TestAcceptanceTargetGate_EmptyExpectation_FailsClosed(t *testing.T) {
 	gcfg := fastGateConfig()
 	gcfg.provisionCmd = "echo ran > " + marker
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{"localhost:1"}, "", "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{"localhost:1"}, "", "run-1", &log)
 	if reason != acceptanceReasonHeadUnresolved {
 		t.Fatalf("reason = %q (%s), want %q", reason, detail, acceptanceReasonHeadUnresolved)
 	}
@@ -426,7 +426,7 @@ func TestAcceptanceTargetGate_NoHosts_EmptyExpectation_Unaffected(t *testing.T) 
 	gcfg := fastGateConfig()
 	gcfg.provisionCmd = "echo ran > " + marker
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, nil, "", "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, nil, "", "run-1", &log)
 	if reason != "" {
 		t.Fatalf("no declared hosts must skip the gate, got reason %q (%s)", reason, detail)
 	}
@@ -449,7 +449,7 @@ func TestAcceptanceTargetGate_ProvisionFailure(t *testing.T) {
 	gcfg.provisionCmd = "echo provision-tail; exit 9"
 	gcfg.teardownCmd = "echo torn > " + marker
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{"localhost:1"}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{"localhost:1"}, testExpectedSHA, "run-1", &log)
 	if reason != acceptanceReasonProvisionFailed {
 		t.Fatalf("reason = %q, want %q", reason, acceptanceReasonProvisionFailed)
 	}
@@ -476,7 +476,7 @@ func TestAcceptanceTargetGate_ProvisionRunsInHookDir(t *testing.T) {
 	gcfg.provisionCmd = "printf ok > marker.txt"
 	gcfg.hookDir = dir
 	var log strings.Builder
-	_, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	_, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("gate must proceed, got reason %q (%s)", reason, detail)
 	}
@@ -497,7 +497,7 @@ func TestAcceptanceTargetGate_ReadinessTimeout_Unreachable(t *testing.T) {
 	gcfg.provisionCmd = "true"
 	gcfg.teardownCmd = "true"
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{closedPortHost(t)}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{closedPortHost(t)}, testExpectedSHA, "run-1", &log)
 	if reason != acceptanceReasonTargetUnreach {
 		t.Fatalf("reason = %q (%s), want %q", reason, detail, acceptanceReasonTargetUnreach)
 	}
@@ -517,7 +517,7 @@ func TestAcceptanceTargetGate_Stale(t *testing.T) {
 	gcfg.provisionCmd = "true"
 	gcfg.teardownCmd = "true"
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != acceptanceReasonTargetStale {
 		t.Fatalf("reason = %q (%s), want %q", reason, detail, acceptanceReasonTargetStale)
 	}
@@ -545,7 +545,7 @@ func TestAcceptanceTargetGate_VerifiedWithinBudget(t *testing.T) {
 	gcfg := fastGateConfig()
 	gcfg.provisionCmd = "true"
 	var log strings.Builder
-	_, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	_, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s), want proceed", reason, detail)
 	}
@@ -563,7 +563,7 @@ func TestAcceptanceTargetGate_Unverifiable_WarnsAndProceeds(t *testing.T) {
 	ts, _ := healthzServer(t, 200, `{"status":"ok"}`)
 	gcfg := fastGateConfig()
 	var log strings.Builder
-	_, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	_, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s), want proceed on unverifiable", reason, detail)
 	}
@@ -578,7 +578,7 @@ func TestAcceptanceTargetGate_NoProvision_StaleImmediate(t *testing.T) {
 	ts, hits := healthzServer(t, 200, `{"git_sha":"3333333"}`)
 	gcfg := fastGateConfig()
 	var log strings.Builder
-	teardown, reason, _ := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, _ := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != acceptanceReasonTargetStale {
 		t.Fatalf("reason = %q, want stale", reason)
 	}
@@ -595,7 +595,7 @@ func TestAcceptanceTargetGate_NoProvision_StaleImmediate(t *testing.T) {
 func TestAcceptanceTargetGate_NoProvision_UnreachableAfterQuickAttempts(t *testing.T) {
 	gcfg := fastGateConfig()
 	var log strings.Builder
-	_, reason, _ := acceptanceTargetGate(context.Background(), gcfg, []string{closedPortHost(t)}, testExpectedSHA, "run-1", &log)
+	_, _, reason, _ := acceptanceTargetGate(context.Background(), gcfg, []string{closedPortHost(t)}, testExpectedSHA, "run-1", &log)
 	if reason != acceptanceReasonTargetUnreach {
 		t.Fatalf("reason = %q, want unreachable", reason)
 	}
@@ -609,7 +609,7 @@ func TestAcceptanceTargetGate_TeardownFailureLoggedNonFatal(t *testing.T) {
 	gcfg.provisionCmd = "true"
 	gcfg.teardownCmd = "echo teardown-went-wrong; exit 1"
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s), want proceed", reason, detail)
 	}
@@ -626,7 +626,7 @@ func TestAcceptanceTargetGate_TeardownFailureLoggedNonFatal(t *testing.T) {
 }
 
 // TestAcceptanceTargetGate_TeardownIsIdempotent (#4308): the caller both
-// releases the preview synchronously after the agent exits AND keeps the
+// releases the preview synchronously after the watch stops AND keeps the
 // deferred fallback, so the returned closure must fork the teardown command
 // at most once and report the same outcome on every call.
 func TestAcceptanceTargetGate_TeardownIsIdempotent(t *testing.T) {
@@ -636,7 +636,7 @@ func TestAcceptanceTargetGate_TeardownIsIdempotent(t *testing.T) {
 	marker := markerPath(t)
 	gcfg.teardownCmd = "echo torn >> " + marker
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s), want proceed", reason, detail)
 	}
@@ -668,7 +668,7 @@ func TestAcceptanceTargetGate_TeardownRunsAfterContextCancel(t *testing.T) {
 	gcfg.teardownCmd = "echo torn > " + marker
 	var log strings.Builder
 	ctx, cancel := context.WithCancel(context.Background())
-	teardown, reason, detail := acceptanceTargetGate(ctx, gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(ctx, gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s), want proceed", reason, detail)
 	}
@@ -700,7 +700,7 @@ func TestAcceptanceTargetGate_TeardownStillBoundedByTimeout(t *testing.T) {
 	gcfg.teardownCmd = "sleep 5"
 	var log strings.Builder
 	ctx, cancel := context.WithCancel(context.Background())
-	teardown, reason, detail := acceptanceTargetGate(ctx, gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+	teardown, _, reason, detail := acceptanceTargetGate(ctx, gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 	if reason != "" {
 		t.Fatalf("reason = %q (%s), want proceed", reason, detail)
 	}
@@ -772,7 +772,10 @@ func releaseGate(t *testing.T, body string) (string, string, string) {
 	t.Helper()
 	ts, _ := healthzServer(t, 200, body)
 	var log strings.Builder
-	teardown, reason, detail := acceptanceTargetGate(context.Background(), fastGateConfig(), []string{hostOf(ts)}, releaseDeployedSHA, "run-release", &log)
+	teardown, seed, reason, detail := acceptanceTargetGate(context.Background(), fastGateConfig(), []string{hostOf(ts)}, releaseDeployedSHA, "run-release", &log)
+	if reason == "" && (seed == nil || seed.expectedSHA != releaseDeployedSHA || seed.authority != hostOf(ts)) {
+		t.Errorf("watch must retain deployed SHA and authority: %+v", seed)
+	}
 	if teardown != nil {
 		t.Error("a fixed deployed target declares no teardown; none must be returned")
 	}
@@ -836,7 +839,7 @@ func deprecatedGate(t *testing.T, env map[string]string, declared, hookDir strin
 	gcfg.readyTimeout = 300 * time.Millisecond
 	gcfg.pollInterval = 20 * time.Millisecond
 	var log strings.Builder
-	if teardown, _, _ := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log); teardown != nil {
+	if teardown, _, _, _ := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log); teardown != nil {
 		teardown()
 	}
 	return log.String()
@@ -931,12 +934,69 @@ func TestAcceptanceTargetGate_NamedProvisioner_UnverifiableStillWarns(t *testing
 			gcfg.readyTimeout = 200 * time.Millisecond
 			gcfg.pollInterval = 20 * time.Millisecond
 			var log strings.Builder
-			_, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+			_, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 			if reason != "" {
 				t.Fatalf("reason = %q (%s), want warn-and-proceed", reason, detail)
 			}
 			if !strings.Contains(log.String(), `"event":"acceptance_target_unverified"`) {
 				t.Errorf("missing acceptance_target_unverified warn:\n%s", log.String())
+			}
+		})
+	}
+}
+
+// The watch inherits the readiness observation. A fresh baseline would
+// lose the verified bit when the target changes immediately after admission.
+func TestAcceptanceTargetGate_WatchSeed(t *testing.T) {
+	verified, goodHits := healthzServer(t, 200, `{"git_sha":"abc1234"}`)
+	unknown, unknownHits := healthzServer(t, 200, `{}`)
+	stale, _ := healthzServer(t, 200, `{"git_sha":"1111111"}`)
+	decoy, decoyHits := healthzServer(t, 200, `{}`)
+	good := hostOf(verified)
+	for _, tc := range []struct {
+		name, host, sha, reason string
+	}{
+		{"verified", good, testExpectedSHA, ""},
+		{"unverified", hostOf(unknown), testExpectedSHA, ""},
+		{"noHosts", "", testExpectedSHA, ""},
+		{"missingHead", good, "", acceptanceReasonHeadUnresolved},
+		{"unregistered", good, testExpectedSHA, acceptanceReasonProvisionerUnregistered},
+		{"invalidName", good, testExpectedSHA, acceptanceReasonProvisionerUnregistered},
+		{"provisionFailed", good, testExpectedSHA, acceptanceReasonProvisionFailed},
+		{"stale", hostOf(stale), testExpectedSHA, acceptanceReasonTargetStale},
+		{"unreachable", closedPortHost(t), testExpectedSHA, acceptanceReasonTargetUnreach},
+		{"strict", hostOf(unknown), testExpectedSHA, acceptanceReasonTargetUnverifiable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := fastGateConfig()
+			var hosts []string
+			if tc.host != "" {
+				hosts = []string{tc.host, hostOf(decoy)}
+			}
+			switch tc.name {
+			case "unregistered", "invalidName":
+				cfg.unregisteredVar = "MISSING"
+				cfg.invalidProvisioner = tc.name == "invalidName"
+			case "provisionFailed":
+				cfg.provisionCmd = "exit 1"
+			case "strict":
+				cfg.requireIdentity = true
+			}
+			before := goodHits.Load() + unknownHits.Load()
+			var log strings.Builder
+			_, seed, reason, detail := acceptanceTargetGate(t.Context(), cfg, hosts, tc.sha, "run-1", &log)
+			if reason != tc.reason || decoyHits.Load() != 0 {
+				t.Errorf("gate reason %q (%s), want %q, decoy hits %d", reason, detail, tc.reason, decoyHits.Load())
+			}
+			if tc.reason != "" || tc.host == "" {
+				if seed != nil {
+					t.Errorf("skipped or refused gate returned %+v", seed)
+				}
+				return
+			}
+			want := targetWatchSeed{authority: tc.host, expectedSHA: tc.sha, everVerified: tc.name == "verified"}
+			if seed == nil || *seed != want || goodHits.Load()+unknownHits.Load()-before != 1 {
+				t.Errorf("watch seed %+v, want %+v from exactly one gate observation", seed, want)
 			}
 		})
 	}
