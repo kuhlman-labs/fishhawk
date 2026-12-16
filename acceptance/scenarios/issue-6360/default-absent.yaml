@@ -33,44 +33,14 @@ steps: |-
     "$d/repo/scripts/check-adr"
     printf corrupt > "$d/repo/.git/objects/0a/fe21fc1967151449db24ed550c68860cf93a03"
     "$d/repo/scripts/check-adr"
+steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
 assertions:
-    expected: Allow ordinary no-ref and exports, reject absent proof or broken objects with 1 and unusable checkout or Git with 2.
-    observed_at_record: Two ordinary rows passed in both cases. Both signals, broken-object, deleted and corrupt commits returned 1 C-d4-history. Broken checkout and both Git exit-73 runs returned 2 FAILED.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture no-ref "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture export "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture no-ref-signal "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture export-signal "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture broken-object "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture broken-checkout "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture no-ref "$d"
-        mkdir -p "$d/fail"; printf '#!/bin/sh\nexit 73\n' > "$d/fail/git"; chmod +x "$d/fail/git"; PATH="$d/fail:$PATH" "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture default-intact "$d"
-        mkdir -p "$d/fail"; printf '#!/bin/sh\nexit 73\n' > "$d/fail/git"; chmod +x "$d/fail/git"; PATH="$d/fail:$PATH" "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture default-intact "$d"
-        mv "$d/repo/.git/objects/0a/fe21fc1967151449db24ed550c68860cf93a03" "$d/saved"
-        "$d/repo/scripts/check-adr"
-        printf corrupt > "$d/repo/.git/objects/0a/fe21fc1967151449db24ed550c68860cf93a03"
-        "$d/repo/scripts/check-adr"
+    expected: Ordinary exports and no-ref pass. Missing evidence and invalid objects give 1 C-d4-history. Git or checkout failure gives 2 FAILED.
+    observed_at_record: No-ref and export passed with table counts. Both signalled cases, broken-object, deleted and corrupt commits gave 1 C-d4-history. Broken checkout and both Git exit-73 controls gave 2 FAILED.
+    repro_handle: d=$(mktemp -d)
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z

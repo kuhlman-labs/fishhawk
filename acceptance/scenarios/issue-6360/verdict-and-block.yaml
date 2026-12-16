@@ -14,25 +14,14 @@ steps: |-
     In $d/nested/records/901-manual.md only replace manual ratification with product ratification. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
     cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
 assertions:
-    expected: Report both product disposition and bad quote, reject overrides.
-    observed_at_record: Invalid-and-bad exited 1 with C-d4-decision and C-d4-quote at block 2 ADR-001 Recommendation / Résumé, blocks 1 and 3 matched. Override exited 1 C-d4-draft for changing Date to Another date. A product-only disposition override exited 1 C-d4-decision with three matches.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture invalid-and-bad "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture override "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture accepted "$d"
-        In $d/nested/records/901-manual.md only replace manual ratification with product ratification. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
-        cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    expected: Report product disposition and quote faults together and refuse overrides.
+    observed_at_record: Invalid-and-bad exited 1 with C-d4-decision and block 2 C-d4-quote at ADR-001 Recommendation / Section “Résumé”, blocks 1 and 3 matched. Stock override changed only a retained heading and exited 1 C-d4-draft. An override in the disposition itself exited 1 C-d4-decision with all three occurrences.
+    repro_handle: d=$(mktemp -d)
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z

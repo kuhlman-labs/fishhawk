@@ -8,16 +8,12 @@ steps: |
     scripts/check-adr --records-table docs/adr
 steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Three clean totals of 168 with 168 rows except explicit skip, no proof.
-    observed_at_record: All exited 0 with 168 records, 168 rows on first and last, skip only on middle, no proof diagnostics.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        scripts/check-adr
-        python3 -I scripts/check-adr docs/adr
-        scripts/check-adr --records-table docs/adr
+    expected: Three clean 168 totals, 168 rows on first and last, middle skips, no proof.
+    observed_at_record: All three exited 0 with 168 records. Default and opted-in reported 168 rows. Only explicit docs/adr without flag skipped. No proof output.
+    repro_handle: scripts/check-adr
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z

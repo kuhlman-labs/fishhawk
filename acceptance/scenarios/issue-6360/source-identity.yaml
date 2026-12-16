@@ -19,30 +19,14 @@ steps: |-
     In $d/nested/records/901-manual.md and $d/proof/drafts/901.md move the #### Date section including its quote before citation 2. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
     cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
 assertions:
-    expected: Reject missing or invented pinned identities despite available text.
-    observed_at_record: Both exited 1 C-d4-source naming ADR-002 at 598302b3 or ADR-777 at 0afe21fc and P missing record. Fault followed block 3 to block 2 with block 1 matching.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture missing-source "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture invented-source "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture missing-source "$d"
-        In $d/nested/records/901-manual.md and $d/proof/drafts/901.md move the #### Date section including its quote before citation 2. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
-        cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture invented-source "$d"
-        In $d/nested/records/901-manual.md and $d/proof/drafts/901.md move the #### Date section including its quote before citation 2. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
-        cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    expected: Identify missing and invented pinned records by ID, pin, ordinal and reason.
+    observed_at_record: Both gave 1 C-d4-source P missing record for ADR-002 at 598302b3 and ADR-777 at 0afe21fc. Stock faults were in block 3. Moving them to block 2 preserved matches 1 and 3 and moved both diagnostics to 2.
+    repro_handle: d=$(mktemp -d)
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z

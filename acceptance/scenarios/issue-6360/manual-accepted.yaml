@@ -14,25 +14,14 @@ steps: |-
     Set $d/base and both source_commit values to the printed commit. In nested/records/901-manual.md and proof/drafts/901.md under $d change the second path to ["## Recommendation","### Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
     cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
 assertions:
-    expected: Match all paths and ordinals, including nested and repeated text, with manual disposition and proof tuple.
-    observed_at_record: Both exited 0 with blocks 1–3, Decision for 001 and 002 and the escaped Résumé child under Recommendation for 001, lines 5–8 including the list. The repeated passage matched the requested Decision child. ADR-901 accepted 2026-12-15, count 3, fixture pin and digest matched, table skipped.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture accepted "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture accepted "$d"
-        In history/docs/adr/001-source.md and nested/records/001-source.md under $d, insert ### Decision with a blank line and a copy of the title through byline passage including trailing blank line immediately before the existing ### Section.
-        git -C "$d/history" -c user.name=Fixture -c user.email=test@example.org commit -qam repeat && git -C "$d/history" rev-parse HEAD
-        Set $d/base and both source_commit values to the printed commit. In nested/records/901-manual.md and proof/drafts/901.md under $d change the second path to ["## Recommendation","### Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
-        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    expected: Report all occurrences, escaped paths, repeated passage, nested list and manual proof tuple.
+    observed_at_record: 'Both exited 0 with table skip. Blocks 1 and 3 cite Decisions of 001 and 002. Block 2 matched the nested list under Recommendation and escaped Section “Résumé”, then the duplicated passage under ### Decision. ADR-901 accepted 2026-12-15, count 3, pin 0afe21fc and hash 0b6157fa matched the original tuple. Repinned variant matched its updated tuple.'
+    repro_handle: d=$(mktemp -d)
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z

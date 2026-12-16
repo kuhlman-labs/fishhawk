@@ -36,47 +36,14 @@ steps: |-
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture prose "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
 assertions:
-    expected: Reject malformed citations, paths, changed text and free prose while matching unaffected blocks.
-    observed_at_record: All returned 1. C-d4-citation followed malformed JSON and ID from block 1 to block 2. Both paths gave C-d4-section. Byte, whitespace, punctuation and paraphrase gave C-d4-quote on block 2 with 1 and 3 matching. Prose gave C-d4-block at line 40.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture bad-json "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        In nested/records/901-manual.md and proof/drafts/901.md under $d move the malformed citation line to replace citation 2, restoring citation 1 to > adr-quote: ADR-001 ["## Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
-        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture bad-id "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        In nested/records/901-manual.md and proof/drafts/901.md under $d move the malformed citation line to replace citation 2, restoring citation 1 to > adr-quote: ADR-001 ["## Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
-        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture wrong-parent "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture skipped-level "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture one-byte "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture indent "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture punctuation "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture paraphrase "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture prose "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    expected: Reject invalid JSON and IDs, wrong paths, byte edits and prose while retaining unaffected matches.
+    observed_at_record: All exited 1. JSON and ID faults gave C-d4-citation on block 1 as planted and block 2 after relocation. Wrong parent and skipped level gave C-d4-section. Byte, indent, punctuation and paraphrase gave C-d4-quote on block 2 with 1 and 3 matched. Prose gave C-d4-block line 40.
+    repro_handle: d=$(mktemp -d)
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z

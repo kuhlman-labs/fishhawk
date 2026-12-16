@@ -1,33 +1,30 @@
 id: scenario:issue-6360/source-acceptance
 statement: Use the source-identity commands with fixture source-no-acceptance. Pinned ordinary record is labelled accepted and contains the quote but lacks a qualifying acceptance. Require exit 1 C-d4-source and source ID.
 steps: |-
-    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
+    From the sanctioned read-only merge candidate 6d8a0fa9 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use fresh temporary directories outside the checkout. Capture stdout, stderr and exit codes, continuing after refusals.
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture source-no-acceptance "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
-    git -C "$d/history" show "$(cat "$d/base"):docs/adr/001-source.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
+    git -C "$d/history" show "$(cat "$d/base"):docs/adr/001-source.md"; cat "$d/nested/records/901-manual.md"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture accepted "$d"
-    cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    git -C "$d/history" show "$(cat "$d/base"):docs/adr/001-source.md"; cat "$d/nested/records/901-manual.md"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture source-no-acceptance "$d"
+    git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"; grep "Print the date" "$d/nested/records/901-manual.md"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture accepted "$d"
+    git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"; grep "Print the date" "$d/nested/records/901-manual.md"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 assertions:
-    expected: Accepted label and exact quote require genuine pinned acceptance.
-    observed_at_record: Exit 1 C-d4-source ADR-002 P C-accepted at df8b097a. Pinned accepted record said reviewed and contained Print the date in UTC. Genuine acceptance of that same quote passed at 0afe21fc.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture source-no-acceptance "$d"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
-        git -C "$d/history" show "$(cat "$d/base"):docs/adr/001-source.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture accepted "$d"
-        cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
-        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    expected: Reject a labelled accepted source lacking Decision acceptance even with exact quoted text.
+    observed_at_record: Pinned ADR-002 was labelled accepted and contained Print the date in UTC. Review wording gave 1 C-d4-source P C-accepted. Genuine acceptance at the same quote gave 0.
+    repro_handle: d=$(mktemp -d)
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z

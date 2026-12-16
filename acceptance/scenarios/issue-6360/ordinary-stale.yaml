@@ -15,26 +15,14 @@ steps: |-
     scripts/test-adr-consolidations --fixture ordinary-table "$d"
     scripts/check-adr "$d/nested/records"
     scripts/check-adr --records-table "$d/nested/records"
+steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
 assertions:
-    expected: Always reject stale index and reject stale table only when opted in.
-    observed_at_record: Clean exited 0 with skip or two rows, also 0 under failing Git. Index exited 1 C-index-stale. Stale table exited 0 skipped and 1 C-table-stale on opt-in.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture ordinary "$d"
-        scripts/check-adr "$d/nested/records"
-        scripts/check-adr --records-table "$d/nested/records"
-        mkdir -p "$d/fail"; printf '#!/bin/sh\nexit 73\n' > "$d/fail/git"; chmod +x "$d/fail/git"; PATH="$d/fail:$PATH" scripts/check-adr "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture ordinary-index "$d"
-        scripts/check-adr "$d/nested/records"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture ordinary-table "$d"
-        scripts/check-adr "$d/nested/records"
-        scripts/check-adr --records-table "$d/nested/records"
+    expected: Reject stale index always and stale table only when opted in.
+    observed_at_record: Clean explicit and broken-Git explicit passed with table skip. Clean opt-in counted rows. Stale index gave 1 C-index-stale. Stale table passed with skip then gave 1 C-table-stale on opt-in.
+    repro_handle: d=$(mktemp -d)
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z

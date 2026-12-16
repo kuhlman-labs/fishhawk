@@ -20,28 +20,12 @@ steps: |
     "$d/repo/scripts/check-adr"
 steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Check established pairs, omissions, substitutions, new pairs and baseline lag.
-    observed_at_record: Intact returned 0 with three matches at 0afe21fc and three rows. Four exits 1 C-d4-expect identified missing record and companion, changed source_commit, required --proof, or both omissions with B d36f750a and integration guidance.
-    repro_handle: |-
-        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture default-intact "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture default-erased "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture default-substitution "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture default-first "$d"
-        "$d/repo/scripts/check-adr"
-        d=$(mktemp -d)
-        scripts/test-adr-consolidations --fixture behind-baseline "$d"
-        "$d/repo/scripts/check-adr"
+    expected: Verify existing pairs, reject erasure, substitution, unproven first use and lag.
+    observed_at_record: Intact matched all three at 0afe21fc with 3 rows. Four refusals returned 1 C-d4-expect. Erasure and lag named both missing items, B d36f75 and integration of current main. Substitution named source_commit and first use required --proof.
+    repro_handle: d=$(mktemp -d)
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
-    recorded_at: 2026-12-16T09:16:46Z
+    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
+    recorded_at: 2026-12-16T14:13:22Z
