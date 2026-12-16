@@ -128,6 +128,14 @@ type RunStageInput struct {
 // heartbeats are dropped from Events (their signal survives in these
 // scalars); pass verbose:true on the input to restore the full list.
 type RunStageOutput struct {
+	// NextActions is the server-suggested next-action block (#1024),
+	// computed after the post-stage fetches (run row + drive view, stage
+	// list, review statuses, hint) so a terminal run_stage call hands the
+	// operator the legal next move directly. Same classifier as
+	// fishhawk_get_run_status. Best-effort: omitted when the post-run run
+	// fetch failed. Display-only, never gates the stage.
+	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves after this stage ran — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Omitted when the post-run fetches failed. Display-only — never gates the stage"`
+
 	ExitCode     int           `json:"exit_code"`
 	StageState   string        `json:"stage_state,omitempty" jsonschema:"final stage state fetched after the runner exits; empty when the fetch failed"`
 	Events       []RunnerEvent `json:"events" jsonschema:"runner-emitted JSONL events in arrival order; compact by default (routine stage_progress heartbeats omitted), full list when verbose:true was set on the input"`
@@ -188,24 +196,14 @@ type RunStageOutput struct {
 
 	// ReviewActionHint is a display-only next-action pointer (#777),
 	// populated only after an IMPLEMENT stage when its review landed with
-	// unresolved approve_with_concerns concerns and the bounded fix-up
-	// budget is not yet spent. It points at fishhawk_fixup_stage (route the
-	// concerns back to the agent) vs approving to merge. Its concern count is
+	// unresolved approve_with_concerns concerns. Its concern count is
 	// the OPEN (store-derived) implement-stage count agreeing with the gate
 	// view by construction (#3043), not a per-round audit sum — so it no longer
 	// mis-fires once every concern is waived/deferred/addressed. Omitted on plan
 	// and review stages (no implement review exists there) and when there is
 	// nothing to act on — never gates the stage. Plan stages and start_run
 	// are intentionally excluded.
-	ReviewActionHint *ReviewActionHint `json:"review_action_hint,omitempty" jsonschema:"display-only next-action pointer after an implement stage whose review returned unresolved approve_with_concerns concerns and a non-spent fix-up budget; points at fishhawk_fixup_stage vs approving to merge. The concern count is the OPEN store-derived implement-stage count (agreeing with fishhawk_get_gate_view), with an audit-derived fallback marked by a source of audit_fallback_store_unavailable or audit_fallback_legacy_peer. Omitted for non-implement stages and when there is nothing to act on. Never gates the stage"`
-
-	// NextActions is the server-suggested next-action block (#1024),
-	// computed after the post-stage fetches (run row + drive view, stage
-	// list, review statuses, hint) so a terminal run_stage call hands the
-	// operator the legal next move directly. Same classifier as
-	// fishhawk_get_run_status. Best-effort: omitted when the post-run run
-	// fetch failed. Display-only, never gates the stage.
-	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves after this stage ran — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Omitted when the post-run fetches failed. Display-only — never gates the stage"`
+	ReviewActionHint *ReviewActionHint `json:"review_action_hint,omitempty" jsonschema:"display-only next-action pointer after an implement stage whose review returned unresolved approve_with_concerns concerns. Check fishhawk_get_gate_view before acting. The concern count is the OPEN store-derived implement-stage count (agreeing with fishhawk_get_gate_view), with an audit-derived fallback marked by a source of audit_fallback_store_unavailable or audit_fallback_legacy_peer. Omitted for non-implement stages and when there is nothing to act on. Never gates the stage"`
 }
 
 // RunnerEvent wraps an unstructured runner event. Each event is the
@@ -1012,6 +1010,7 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 		// provisioning resolves from the acceptance stage row's declared
 		// provisioner exactly as getRunStatus resolves it.
 		foldAcceptancePreviewAdvisory(&runView.Run, resolveAcceptanceProvisioning(r.getenv, acceptanceProvisionerOf(postStages)), latestReportedHeadSHA(recentAudit), nextActions)
+		runView.finishNextActions(nextActions)
 	}
 
 	out := RunStageOutput{
@@ -1031,7 +1030,7 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 		LastEventKind:      summary.LastEventKind,
 		FixupNoChanges:     summary.FixupNoChanges,
 		Budget:             budgetStatus,
-		ReviewActionHint:   reviewActionHint,
+		ReviewActionHint:   reviewHintForDisplay(reviewActionHint),
 		NextActions:        nextActions,
 	}
 
@@ -1042,7 +1041,7 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 		return nil, out, fmt.Errorf("fishhawk_run_stage cancelled: %w", ctx.Err())
 	}
 
-	return nil, out, nil
+	return fixupDisplay(out, nextActions != nil && nextActions.FixupWarning != "")
 }
 
 // maybeShortCircuitAcceptance calls the pre-spawn acceptance-admission endpoint

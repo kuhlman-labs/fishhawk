@@ -68,6 +68,21 @@ type SuggestedAction struct {
 	Reason       string            `json:"reason" jsonschema:"one-line why-this-now"`
 }
 
+// fixupRoute mirrors one observed trigger from the single-run and gate reads.
+// An ID-less pass has an explicit empty list. Missing IDs mean membership is
+// unknown, so omitempty would lose information here.
+type fixupRoute struct {
+	StageID         string   `json:"stage_id,omitempty"`
+	StageType       string   `json:"stage_type,omitempty"`
+	StageState      string   `json:"stage_state,omitempty"`
+	Phase           string   `json:"phase"`
+	TriggerSequence int64    `json:"trigger_sequence,omitempty"`
+	ActorKind       string   `json:"actor_kind,omitempty"`
+	ActorSubject    string   `json:"actor_subject,omitempty"`
+	Delegated       string   `json:"delegated,omitempty"`
+	ConcernIDs      []string `json:"concern_ids,omitzero" jsonschema:"original routed concern IDs in trigger order. Empty for an ID-less pass, absent for unknown membership"`
+}
+
 // NextActions is the classified run lifecycle state plus its legal next
 // moves. Actions is nil ONLY on a terminal SUCCESS-shaped state (the block
 // still names the state); every non-terminal state carries at least one
@@ -75,8 +90,10 @@ type SuggestedAction struct {
 // the operator-gated fishhawk_report_product_issue filing suggestion (E32.11 /
 // #1737).
 type NextActions struct {
-	State   string            `json:"state" jsonschema:"the classified run lifecycle state, e.g. plan_gate_parked, plan_awaiting_input, implement_failed_category_b, succeeded_pr_open, terminal states by run state name, or unclassified when no table arm matched"`
-	Actions []SuggestedAction `json:"actions,omitempty" jsonschema:"the legal next moves, ordered (first is the suggested default). Nil only on a terminal SUCCESS-shaped run state; every non-terminal state carries at least one entry, and a terminal failed/cancelled run carries the operator-gated fishhawk_report_product_issue filing suggestion. Display-only — never gates the run"`
+	FixupWarning string            `json:"fixup_warning,omitempty" jsonschema:"point-in-time warning about unsettled or uncertain implement fix-ups. Check fishhawk_get_gate_view for current routes before acting"`
+	FixupRoutes  []fixupRoute      `json:"fixup_routes,omitempty" jsonschema:"observed implement fix-up routes in trigger order. When elided, reread fishhawk_get_gate_view for current evidence"`
+	State        string            `json:"state" jsonschema:"the classified run lifecycle state, e.g. plan_gate_parked, plan_awaiting_input, implement_failed_category_b, succeeded_pr_open, terminal states by run state name, or unclassified when no table arm matched"`
+	Actions      []SuggestedAction `json:"actions,omitempty" jsonschema:"the legal next moves, ordered (first is the suggested default). Nil only on a terminal SUCCESS-shaped run state; every non-terminal state carries at least one entry, and a terminal failed/cancelled run carries the operator-gated fishhawk_report_product_issue filing suggestion. Display-only — never gates the run"`
 	// Signature is the failure-signature registry's match on the run's failed
 	// stage (#1703): what the failure MEANS plus the recommended recovery
 	// sequence. ADDITIVE and DISPLAY-ONLY — it never gates a run and never
@@ -84,6 +101,16 @@ type NextActions struct {
 	// matched (the fail-open contract), in which case every other field is
 	// byte-identical to what it would be without the registry.
 	Signature *failuresig.Hint `json:"signature,omitempty" jsonschema:"a display-only recovery hint for the run's failed stage: the matched failure-signature id, what the failure means, and the recommended recovery steps. Advisory — it never gates the run and never changes the actions list. Omitted when nothing matched. Catalog: docs/architecture/failure-signatures.md"`
+}
+
+// foldFixupAdvisory decorates the final display after classification. The
+// server can report incomplete evidence even without an identifiable route.
+func foldFixupAdvisory(na *NextActions, warning string, routes []fixupRoute) {
+	if na == nil {
+		return
+	}
+	na.FixupWarning = boundedFixupWarning(warning, routes)
+	na.FixupRoutes = routes
 }
 
 // nextActionsFor classifies the run's lifecycle state and returns the
@@ -3199,11 +3226,13 @@ func mergeRitualActions(run *Run, why string) []SuggestedAction {
 			Params:       prParams(run),
 			Precondition: approvePRPreApprovalChecklist,
 			Consumes:     consumesNone,
-			Reason:       why + " — record an operator verdict (gh pr review --approve) under your own GitHub identity before merging. Approve after any vouch or hardening push, never before it: a push moves the PR head and, where branch protection dismisses stale approvals, dismisses the approval",
+			Reason:       why + " — use gh pr review --approve under your own GitHub identity before merging. Approve after any vouch or hardening push, never before it. A push moves the head and can dismiss stale approvals",
 		},
 		mergeRunAction(run),
 	}
 }
+
+const fixupPreApprovalAdvice = "Reread fishhawk_get_gate_view for fixup_warning and fixup_routes. Queued or running fix-ups can move the head. Wait for any fix-up to settle, refresh and verify the PR head, then recheck the gate before approving or reapproving. "
 
 // approvePRPreApprovalChecklist is the approve_pr action's Precondition: the
 // compact pre-approval checklist (E106.28 / #5213, rules 1, 2, 3 and 9). It
@@ -3212,7 +3241,11 @@ func mergeRitualActions(run *Run, why string) []SuggestedAction {
 // undetermined[] is informational and never blocks approval, because a healthy
 // unblocked PR reports undetermined (its approval check is not the thing
 // holding the merge).
-const approvePRPreApprovalChecklist = "the implement review is terminal and the diff is reviewed; before approving, confirm in fishhawk_get_gate_view: the PR head is unmoved since the evidence (compare merge_candidate_verdict.head_sha against the PR head, and re-read the PR head after acceptance settles because an acceptance scenario commit moves it); required checks are green at that head (bound the wait with a timeout, never watch unbounded); reviews are settled with no open blocking concern; declared counterfactuals were observed RED, so no control_unpinned concern is open; the acceptance outcome is named in your merge verdict; merge_readiness.blockers is empty except approval_dismissed, which approving clears (a non-empty undetermined[] is informational and does not block approval)"
+const approvePRPreApprovalChecklist = fixupPreApprovalAdvice +
+	"Diff reviewed, implement review settled, no open blocking concern. Match PR head to merge_candidate_verdict.head_sha. " +
+	"Re-read the PR head after acceptance settles. An acceptance scenario commit moves it. Required checks green there (bound the wait with a timeout, never watch unbounded). " +
+	"Declared counterfactuals were observed RED. No control_unpinned concern is open. The acceptance outcome is named in your merge verdict. " +
+	"merge_readiness.blockers empty except approval_dismissed (approval clears it). undetermined[] is informational."
 
 // acceptanceAllSkipExpectation is appended to the acceptance dispatch action's
 // Reason (E106.28 / #5213, rule 12). It is scoped to the acceptance dispatch

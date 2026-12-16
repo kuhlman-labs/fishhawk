@@ -4,15 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/devfixtures"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/devfixtures/catalog"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spendalert"
 )
 
@@ -234,12 +239,6 @@ func TestEmbeddedScenarios_DeclaredShapes(t *testing.T) {
 			t.Fatalf("want exactly one approve approval on the plan stage, got %+v", s.Approvals)
 		}
 	})
-	// implement-running (#4426): the implement category-C park target. The
-	// stages follow the real feature_change order; the implement stage is
-	// running (a signed pull-request failure report can fail it); and the
-	// scenario carries NO artifacts and NO audit rows, so the park history is
-	// empty (no plan_decomposed row, no pass-trigger row, no prior park) and
-	// a first-execution category-C failure parks rather than fails the run.
 	// acceptance-rebased-head (#4874): three runs, each with an acceptance
 	// stage dispatched and its audit rows in the declared order, the anchor
 	// newest on each run, so the server resolves the ADVANCED head.
@@ -381,35 +380,57 @@ func TestEmbeddedScenarios_DeclaredShapes(t *testing.T) {
 	})
 	t.Run("implement-running", func(t *testing.T) {
 		s := mustLoad(t, "implement-running")
-		if len(s.Runs) != 1 || s.Runs[0].WorkflowID != "feature_change" || s.Runs[0].State != "running" {
-			t.Fatalf("want one running feature_change run, got %+v", s.Runs)
+		// Keep the #4426 first attempt independent of both #5762 triggers.
+		runs := map[string]string{}
+		for _, r := range s.Runs {
+			runs[r.Key] = r.WorkflowID + "/" + r.State
+		}
+		if len(runs) != 3 || runs["target-run"] != "feature_change/running" ||
+			runs["with-running-fixup"] != "feature_change/running" || runs["with-queued-fixup"] != "feature_change/running" {
+			t.Fatalf("want three running feature_change runs, got %v; %s", runs, fixupFixtureDocs)
 		}
 		type shape struct {
-			typ, executor, state string
-			requiresApproval     bool
+			run, typ, executor, state string
+			sequence                  int
+			requiresApproval          bool
 		}
-		want := []shape{
-			{"plan", "agent", "succeeded", true},
-			{"implement", "agent", "running", false},
-			{"acceptance", "agent", "pending", false},
-			{"review", "human", "pending", true},
+		want := map[string]shape{
+			"plan":          {"target-run", "plan", "agent", "succeeded", 1, true},
+			"implement":     {"target-run", "implement", "agent", "running", 2, false},
+			"acceptance":    {"target-run", "acceptance", "agent", "pending", 3, false},
+			"review":        {"target-run", "review", "human", "pending", 4, true},
+			"fixup-running": {"with-running-fixup", "implement", "agent", "running", 1, true},
+			"fixup-queued":  {"with-queued-fixup", "implement", "agent", "pending", 1, true},
 		}
-		if len(s.Stages) != len(want) {
-			t.Fatalf("want %d stages, got %+v", len(want), s.Stages)
+		got := map[string]shape{}
+		for _, st := range s.Stages {
+			got[st.Key] = shape{st.Run, st.Type, st.ExecutorKind, st.State, st.Sequence, st.RequiresApproval}
 		}
-		for i, st := range s.Stages {
-			got := shape{st.Type, st.ExecutorKind, st.State, st.RequiresApproval}
-			if got != want[i] || st.Sequence != i+1 {
-				t.Fatalf("stage %d = %+v (sequence %d), want %+v at sequence %d", i, got, st.Sequence, want[i], i+1)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("stages = %+v, want %+v; %s", got, want, fixupFixtureDocs)
+		}
+		if len(s.Artifacts) != 0 || len(s.Approvals) != 0 || len(s.Audit) != 2 {
+			t.Fatalf("want no artifacts or approvals and two triggers, got %d / %d / %d; %s",
+				len(s.Artifacts), len(s.Approvals), len(s.Audit), fixupFixtureDocs)
+		}
+		for _, route := range previewFixups() {
+			i := slices.IndexFunc(s.Audit, func(row devfixtures.AuditRow) bool { return row.Run == route.runKey })
+			if i < 0 {
+				t.Fatalf("%s missing trigger; %s", route.runKey, fixupFixtureDocs)
+			}
+			row := s.Audit[i]
+			if row.Stage != route.stageKey || row.Category != "stage_fixup_triggered" ||
+				row.ActorKind != string(route.kind) || row.ActorSubject != route.subject {
+				t.Fatalf("%s trigger = %+v; %s", route.runKey, row, fixupFixtureDocs)
+			}
+			route.checkPayload(t, []byte(row.Payload))
+		}
+		for key := range runs {
+			if !strings.Contains(catalog.Description("implement-running"), key) {
+				t.Errorf("GET /v0/dev/fixtures description missing %s; %s", key, fixupFixtureDocs)
 			}
 		}
-		if len(s.Artifacts) != 0 || len(s.Approvals) != 0 || len(s.Audit) != 0 {
-			t.Fatalf("want no artifacts, approvals or audit rows (empty park history), got %d / %d / %d",
-				len(s.Artifacts), len(s.Approvals), len(s.Audit))
-		}
-		// Materialize it through the fake stores: the implement stage walks
-		// to running, acceptance and review stay pending (no transition), and
-		// nothing reaches the artifact or audit stores.
+		// The target's implement stage walks to running. Acceptance and review stay pending.
 		f, deps := newFakes(time.Now())
 		res, err := devfixtures.NewApplier(deps).Apply(context.Background(), "implement-running")
 		if err != nil {
@@ -427,8 +448,13 @@ func TestEmbeddedScenarios_DeclaredShapes(t *testing.T) {
 				t.Fatalf("%s transitions = %+v, want none (pending)", k, trs)
 			}
 		}
-		if len(f.artifacts.created) != 0 || f.arm.counts["AppendChained"] != 0 {
-			t.Fatalf("want no artifact or audit writes, got artifacts=%d audit=%d", len(f.artifacts.created), f.arm.counts["AppendChained"])
+		if len(f.artifacts.created) != 0 {
+			t.Fatalf("want no artifact writes, got %d", len(f.artifacts.created))
+		}
+		for _, row := range f.audit.appended {
+			if row.RunID == res.Runs["target-run"].ID {
+				t.Fatalf("target-run needs empty park history, got %s", row.Category)
+			}
 		}
 	})
 	t.Run("trace-upload-target", func(t *testing.T) {
@@ -499,6 +525,98 @@ func TestEmbeddedScenarios_DeclaredShapes(t *testing.T) {
 			t.Fatalf("linkage rows span runs %v, want one row per run", runs)
 		}
 	})
+}
+
+const fixupFixtureDocs = "check devfixtures/README.md, catalog/catalog.go, docs/acceptance-preview.md and docs/api/v0.md"
+
+type previewFixup struct {
+	runKey, stageKey           string
+	state                      run.StageState
+	kind                       audit.ActorKind
+	subject, delegated, prefix string
+	order                      []int
+}
+
+func previewFixups() []previewFixup {
+	return []previewFixup{
+		{"with-running-fixup", "fixup-running", run.StageStateRunning, audit.ActorAgent,
+			"operator-agent/campaign", "convergent_concerns", "57620001", []int{11, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1}},
+		{"with-queued-fixup", "fixup-queued", run.StageStatePending, audit.ActorUser,
+			"github:preview-operator", "", "57620002", []int{10, 2, 3, 4, 5, 6, 7, 8, 9, 1}},
+	}
+}
+
+// Compare JSON values across the JSONB round trip. Only the envelope carries
+// the minted stage ID, and the manual route must omit delegated entirely.
+func (r previewFixup) checkPayload(t *testing.T, payload []byte) {
+	t.Helper()
+	ids := make([]any, len(r.order))
+	for i, n := range r.order {
+		ids[i] = fmt.Sprintf("%s-0000-4000-8000-%012d", r.prefix, n)
+	}
+	want := map[string]any{"prior_state": "awaiting_approval", "pass_ordinal": float64(1), "concern_ids": ids}
+	if r.delegated != "" {
+		want["delegated"] = r.delegated
+	}
+	var got map[string]any
+	if err := json.Unmarshal(payload, &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s payload = %s (%v), want %v; %s", r.runKey, payload, err, want, fixupFixtureDocs)
+	}
+}
+
+func TestApply_ImplementRunningFixupRoutes(t *testing.T) {
+	repos := newPGRepos(pgtest.NewPool(t))
+	applier := devfixtures.NewApplier(repos.deps(time.Now))
+	ctx := t.Context()
+	var previous devfixtures.Result
+	lastSequence := map[string]int64{}
+	for range 2 {
+		res, err := applier.Apply(ctx, "implement-running")
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := res.Runs["target-run"]
+		stages := stagesByKey(t, repos, target)
+		if len(stages) != 4 || stages["implement"] == nil || stages["implement"].State != run.StageStateRunning {
+			t.Fatalf("target-run lost first attempt: %+v", stages)
+		}
+		for key, st := range stages {
+			if arts, err := repos.artifacts.ListForStage(ctx, st.ID); err != nil || len(arts) != 0 {
+				t.Fatalf("target-run %s artifacts = %v, err %v", key, arts, err)
+			}
+		}
+		if rows, err := repos.audit.ListForRun(ctx, target.ID); err != nil || len(rows) != 0 {
+			t.Fatalf("target-run park history = %v, err %v", rows, err)
+		}
+		for _, route := range previewFixups() {
+			t.Run(route.runKey, func(t *testing.T) {
+				rr := res.Runs[route.runKey]
+				st := stagesByKey(t, repos, rr)[route.stageKey]
+				if st == nil || st.Type != run.StageTypeImplement || st.State != route.state || st.RunID != rr.ID {
+					t.Fatalf("%s stage = %+v, want implement %s on %s", route.stageKey, st, route.state, rr.ID)
+				}
+				old := previous.Runs[route.runKey]
+				if rr.ID == old.ID || st.ID == old.Stages[route.stageKey] {
+					t.Fatalf("expected fresh run and stage IDs, got %+v again", rr)
+				}
+				rows, err := repos.audit.ListForRun(ctx, rr.ID)
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("want one trigger, got %d rows, err %v", len(rows), err)
+				}
+				e := rows[0]
+				if e.Category != "stage_fixup_triggered" || e.Sequence <= lastSequence[route.runKey] ||
+					e.RunID == nil || *e.RunID != rr.ID || e.StageID == nil || *e.StageID != st.ID {
+					t.Fatalf("want trigger after %d on %s/%s, got %+v", lastSequence[route.runKey], rr.ID, st.ID, e)
+				}
+				lastSequence[route.runKey] = e.Sequence
+				if e.ActorKind == nil || *e.ActorKind != route.kind || e.ActorSubject == nil || *e.ActorSubject != route.subject {
+					t.Fatalf("want trigger actor %s %s, got %+v", route.kind, route.subject, e)
+				}
+				route.checkPayload(t, e.Payload)
+			})
+		}
+		previous = res
+	}
 }
 
 // linkagePayloadShape mirrors the fields of server.splitChildrenFiledPayload
