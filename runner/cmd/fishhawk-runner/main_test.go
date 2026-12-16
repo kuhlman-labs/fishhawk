@@ -34557,3 +34557,39 @@ func TestOpenHeldCommitPR_LongSupplementalPass(t *testing.T) {
 		}
 	})
 }
+
+func TestRun_SelfRetry_AcceptanceTargetLoss(t *testing.T) {
+	repo, fu, args := acceptanceStageSetup(t)
+	fu.promptResp.AgentSelfRetry = true
+	fu.promptResp.MaxRetriesSnapshot = 1
+	f := newRunWatchFixture(t, fu, gitHead(t, repo))
+	inv := &fakeInvoker{
+		cannedSeq: []agent.Result{
+			{FailureCategory: "A", FailureReason: "agent crash"},
+			{OK: true, StructuredOutput: []byte(passedVerdict)},
+		},
+		errSeq: []error{agent.ErrAgentFailed, nil},
+		onInvoke: func(i int, _ agent.Invocation) {
+			if i == 0 {
+				f.cycle(t) // two misses before the first invocation fails
+				f.healthy.Store(true)
+			} else {
+				f.cycle(t) // a match during the successful attempt
+			}
+		},
+	}
+	withFakeInvoker(t, inv)
+	var log strings.Builder
+	if code := run(args, &log); code != exitOK || inv.callIdx != 2 || len(fu.gotRetryArgs) != 1 || fu.gotRetryArgs[0].StageID != acceptanceTestStageID {
+		t.Errorf("run=%d invocations=%d retries=%d\n%s", code, inv.callIdx, len(fu.gotRetryArgs), log.String())
+	}
+	f.check(t, 1, 4, true)
+	check := func(where string, body []byte) { checkWatchRow(t, where, body, "AC1", "undecidable") }
+	checkRunWatchTraces(t, fu, log.String(), "periodic", 1, false, check)
+	if len(fu.acceptanceBodies) != 1 {
+		t.Errorf("verdicts = %d, want one after retry", len(fu.acceptanceBodies))
+	}
+	for _, body := range fu.acceptanceBodies {
+		check("retry verdict", body)
+	}
+}
