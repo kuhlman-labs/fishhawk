@@ -148,6 +148,15 @@ def _history(snapshot, oid, parse_record, legacy):
 
 def _accepted(records, source, label, errors):
     body, reason = records.source(source, True)
+    if reason == "C-ref":
+        # Legacy validation sees only readable records in this layer.
+        rec, _ = records.get(source)
+        for key in _LINKS:
+            for target in rec["fm"].get(key, []):
+                missing = records.unavailable.get(target)
+                if missing is not None:
+                    errors.append(("C-d4-history", label + " " + missing))
+                    return None
     if isinstance(reason, ValueError):  # HistoryError from the snapshot interface
         errors.append(("C-d4-history", str(reason)))
     elif reason:

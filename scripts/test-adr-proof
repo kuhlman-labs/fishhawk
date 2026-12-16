@@ -124,6 +124,8 @@ def verify(f, spec, *, problems=(), effects=(), failures=None, shift=0, blocks=(
     if missing:
         oid = pin if missing == "commit" else missing
         (f.history / ".git/objects" / oid[:2] / oid[2:]).unlink()
+        # Exercise proof reads even at B, whose blobs the census cached.
+        snapshot = H["select"](f.history, f.records, proof)
     if swap:
         (f.records / PAGE).write_bytes(b"reopened candidate")
         (f.records / REC).write_bytes(b"reopened final")
@@ -559,6 +561,35 @@ raw_blob = PRE[DATE] + b"Only at P.\n"
 blob = hashlib.sha1(b"blob %d\0" % len(raw_blob) + raw_blob).hexdigest()
 row("collect/missing-blob", dict(P={DATE: raw_blob}), missing=blob,
     failures={3: [reason("history", "missing blob " + blob)]})
+
+# Only block 3 needs 003 to validate 002. Give the partner a distinct
+# blob in just one layer so the other layer and candidate stay readable.
+linked = field(PRE[DATE], "amends", [THIRD])
+partner = other(amended_by=[TWO])
+links = date_layers(linked, linked)
+for files in links.values():
+    files[EXTRA] = partner
+rows = copy.deepcopy(F["ACCEPTED"])
+rows[1]["amends"] = [THIRD]
+rows.insert(2, dict(third_row, amended_by=[TWO]))
+for r in rows[1:3]:
+    r["applies_to"] = r.pop("applies_to")
+surfaces(links["candidate"], rows)
+unrelated = F["record"]("ADR-004", "Other", "2026-12-15", b"## Decision\n\nAccepted.\n")
+unrelated_oid = hashlib.sha1(b"blob %d\0" % len(unrelated) + unrelated).hexdigest()
+for layer in ("P", "B"):
+    unique = partner + b"Only at " + layer.encode() + b".\n"
+    spec = {**links, layer: {DATE: linked, EXTRA: unique}}
+    oid = hashlib.sha1(b"blob %d\0" % len(unique) + unique).hexdigest()
+    row("partner/restored-" + layer, spec, clean=True)
+    row("partner/missing-" + layer, spec, missing=oid, clean=True,
+        failures={3: [reason("history", layer + " missing blob " + oid)]})
+    row("partner/absent-" + layer, {**links, layer: {DATE: linked}}, clean=True,
+        failures={3: [reason("source", layer + " C-ref")]})
+    row("partner/unrelated-" + layer, {layer: {EXTRA: unique}}, missing=oid, clean=True)
+    row("partner/absent-unrelated-" + layer, {**links, layer: {DATE: linked, "004-other.md": unrelated}},
+        missing=unrelated_oid, clean=True, failures={3: [reason("source", layer + " C-ref")]})
+
 row("collect/tool-failure", io=True)
 row("collect/base-failure", base_fault=True, problems=[error("history", "missing base tree", "$B")],
     failures={n: [reason("history", "no proof history available")] for n in (1, 2, 3)})
