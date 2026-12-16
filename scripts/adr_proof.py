@@ -45,14 +45,15 @@ class Batch(NamedTuple):
 class _Records:
     """One immutable layer. Resolve by filename, then check the declared ID."""
 
-    def __init__(self, records, legacy, names=(), unavailable=None):
+    def __init__(self, records, legacy, tree=None, unavailable=None, snapshot=None):
         self.unavailable = unavailable or {}
         self.by_id = defaultdict(list)
-        self.names = names
+        self.tree = tree
+        self.snapshot = snapshot
         self.errors = defaultdict(list)
         for rec in records:
             self.by_id["ADR-" + rec["name"][:3]].append(rec)
-        if names:
+        if tree is not None:
             # Preserve every legacy record rule on historical sources.
             for path, code, _ in legacy["check_records"](records):
                 self.errors[path].append(code)
@@ -82,13 +83,34 @@ class _Records:
                 return None, "status " + fm["status"]
             errors = self.errors[rec["file"]]
             # A historical manual source can itself quote a contrary verdict.
-            if ("consolidations/" + rid[4:] + ".json" in self.names
-                    or _TEXT["scan"](body).markers):
+            path = "consolidations/" + rid[4:] + ".json"
+            present = path in self.tree.paths
+            if present or _TEXT["scan"](body).markers:
                 analysis = _GRAMMAR["analyze"](body, rid)
                 if (analysis.errors or analysis.disposition.verdict != "accepted"
                         or fm.get("date") != analysis.disposition.date
                         or any(fm.get(k, []) != v for k, v in analysis.metadata.items())):
                     return None, "invalid manual acceptance"
+                # Only the companion in this same committed tree can bind the
+                # manual disposition to this body. A later copy cannot do so.
+                if not present:
+                    return None, "missing manual companion"
+                try:
+                    raw = self.tree.read(path)
+                except ValueError as exc:
+                    return None, exc
+                try:
+                    pair = _TEXT["decode_expectation"](raw, rid)
+                except ValueError:
+                    return None, "invalid manual companion"
+                if pair["block_count"] != len(analysis.blocks):
+                    return None, "manual companion block_count mismatch"
+                if pair["final_body_sha256"] != _TEXT["body_sha256"](body):
+                    return None, "manual companion final_body_sha256 mismatch"
+                try:
+                    self.snapshot.at(pair["source_commit"])
+                except ValueError as exc:
+                    return None, exc
                 errors = [code for code in errors if code != "C-accepted"]
             if errors:
                 return None, errors[0]
@@ -120,7 +142,16 @@ def _history(snapshot, oid, parse_record, legacy):
                                 errors=[(path, "invalid UTF-8", "")]))
         else:
             records.append(dict(parse_record(path, name, text), raw=raw))
-    return _Records(records, legacy, tree.paths, unavailable), None
+    return _Records(records, legacy, tree, unavailable, snapshot), None
+
+
+def _accepted(records, source, label, errors):
+    body, reason = records.source(source, True)
+    if isinstance(reason, ValueError):  # HistoryError from the snapshot interface
+        errors.append(("C-d4-history", str(reason)))
+    elif reason:
+        errors.append(("C-d4-source", label + " " + reason))
+    return body
 
 
 def _occurrence(block, pin, base, candidate, established):
@@ -134,10 +165,8 @@ def _occurrence(block, pin, base, candidate, established):
     if unavailable is not None:
         errors.append(("C-d4-history", unavailable))
     else:
-        body, reason = pinned.source(source, True)
-        if reason:
-            errors.append(("C-d4-source", "P " + reason))
-        else:
+        body = _accepted(pinned, source, "P", errors)
+        if body is not None:
             match = _GRAMMAR["match"](block, body)
             if match.error:
                 code, line, why = match.error
@@ -153,10 +182,8 @@ def _occurrence(block, pin, base, candidate, established):
             if reason:
                 errors.append(("C-d4-drift", label + " " + reason))
     elif body is not None:
-        previous, reason = base.source(source, True)
-        if reason:
-            errors.append(("C-d4-source", "B " + reason))
-        else:
+        previous = _accepted(base, source, "B", errors)
+        if previous is not None:
             if _TEXT["body_sha256"](previous) != _TEXT["body_sha256"](body):
                 errors.append(("C-d4-source", "B body H differs from P"))
             before, _ = pinned.get(source)

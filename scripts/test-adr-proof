@@ -98,7 +98,12 @@ def ordinary_checks(f, records):
 
 def verify(f, spec, *, problems=(), effects=(), failures=None, shift=0, blocks=(1, 2, 3),
            sources=None, spans=None, ids=(RID,), projection=None, clean=False, implicit=False,
-           missing=False, isolated=False, io=False, base_fault=False, swap=False):
+           missing=False, isolated=False, io=False, base_fault=False, swap=False, pair=None):
+    if pair is not None:
+        # The fixture's P is the earlier pin for 002. Its B is 901's pin.
+        value = replace(f.files["candidate"][FILE], f.oids["P"].encode(), f.oids["B"].encode())
+        (f.records / FILE).write_bytes(value)
+        (f.proof / EXP).write_bytes(value)
     records = []
     for path in sorted(f.records.glob("*.md")):
         if path.name != "README.md":
@@ -127,6 +132,14 @@ def verify(f, spec, *, problems=(), effects=(), failures=None, shift=0, blocks=(
         snapshot.at = mock.Mock(side_effect=H["HistoryError"]("missing base tree"))
     result = P["verify_batch"](records, inv, snapshot, parse)
     equal(records, original)
+    if pair is not None:
+        equal(result.strict_ids, {TWO, RID})
+        equal(result.violations, [(str(f.records / REC), code,
+                                   "ADR-901 line 42 block 3 ADR-002: " + why) for code, why in pair])
+        equal([(e.adr_id, e.ordinal, e.pin, e.errors) for e in result.evidence],
+              [(rid, n, f.oids[layer], pair if (rid, n) == (RID, 3) else ())
+               for rid, layer in ((TWO, "P"), (RID, "B")) for n in (1, 2, 3)])
+        return
     equal(result.strict_ids, frozenset(ids))
     if projection is not None:
         equal(result.effective, projection)
@@ -268,10 +281,43 @@ source_case("manual-metadata", {DATE: replace(manual, b"amends: []", b'amends: [
 source_case("manual-syntax", {DATE: replace(manual, b"### Consolidated clauses",
                                               b"### Consolidated Clauses")}, "invalid manual acceptance")
 source_case("manual-erasure", {"consolidations/002.json": b"{}"}, "invalid manual acceptance")
-# A four-space fence hides the Decision only from legacy C-accepted.
-row("source/manual-acceptance", dict(P={DATE: manual_source("accepted", b"    ```\n")}),
-    failures={3: [reason("quote", "P line 8: no contiguous whole-line match"),
-                  reason("source", "B body H differs from P")]})
+
+# The four-space fence hides the Decision only from legacy C-accepted.
+# Quote the existing quoted line, including its historical '>'. Only the
+# companion at 901's pin varies. The later pair and its own sources stay valid.
+nested = manual_source("accepted", b"    ```\n")
+digest = hashlib.sha256(nested.split(b"# ADR-002: Date format\n\n")[1]).hexdigest()
+companion = "consolidations/002.json"
+valid = F["expectation"](adr_id=TWO, final_body_sha256=digest)
+third = F["record"](THIRD, "Other", "2026-11-03", F["SOURCES"][TWO])
+third_row = dict(successor(TWO), supersedes=[])
+earlier = {PAGE: PRE[PAGE], EXTRA: third}
+surfaces(earlier, [F["ORDINARY"][0], third_row])
+baseline = {**earlier, DATE: nested, companion: valid}
+surfaces(baseline, F["ORDINARY"] + [third_row])
+nested_spec = edit(b"> Print the date in UTC.", b"> > Print the date in UTC.")
+nested_spec["candidate"].update({DATE: field(field(nested, "status", "superseded"),
+                                              "superseded_by", [RID]), companion: valid, EXTRA: third})
+surfaces(nested_spec["candidate"], F["ACCEPTED"][:2] + [third_row, F["ACCEPTED"][-1]])
+nested_spec["external"]["expectations/002.json"] = valid
+for label, raw, failure in (
+        ("acceptance", valid, ()),
+        ("missing", None, (reason("source", "P missing manual companion"),)),
+        ("json", b"{", (reason("source", "P invalid manual companion"),)),
+        ("id", replace(valid, b"ADR-002", b"ADR-003"), (reason("source", "P invalid manual companion"),)),
+        ("count", replace(valid, b'"block_count": 3', b'"block_count": 8'),
+         (reason("source", "P manual companion block_count mismatch"),)),
+        ("hash", replace(valid, digest.encode(), b"f" * 64),
+         (reason("source", "P manual companion final_body_sha256 mismatch"),)),
+        ("pin-format", replace(valid, b"1" * 40, b"HEAD"), (reason("source", "P invalid manual companion"),)),
+        ("pin", replace(valid, b"1" * 40, b"e" * 40), (reason("history", "missing commit " + "e" * 40),))):
+    layers = dict(P=earlier, B=F["overlay"](baseline, {companion: raw}), A=baseline)
+    row("source/manual-" + label, dict(nested_spec, layers=layers, base="A"), pair=failure)
+# A distinct blob lets us remove only the pinned object, leaving B readable.
+lost_blob = hashlib.sha1(b"blob 2\0{}").hexdigest()
+layers = dict(P=earlier, B={**baseline, companion: b"{}"}, A=baseline)
+row("source/manual-blob", dict(nested_spec, layers=layers, base="A"), missing=lost_blob,
+    pair=(reason("history", "missing blob " + lost_blob),))
 
 
 def changed(name, key, code="source"):
