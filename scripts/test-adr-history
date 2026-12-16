@@ -1,0 +1,608 @@
+#!/usr/bin/env -S python3 -I
+"""Exercise the frozen local-history API. Run all rows or one H.git/H.root case."""
+
+import argparse
+from contextlib import contextmanager, nullcontext
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+
+HERE = Path(__file__).resolve().parent
+F = runpy.run_path(str(HERE / "adr_fixtures.py"))
+H = runpy.run_path(str(HERE / "adr_history.py"))
+select, HistoryError = H["select"], H["HistoryError"]
+build, git = F["build"], F["git"]
+SOURCE = "001-source.md"
+REF = "refs/remotes/origin/main"
+CHECK = unittest.TestCase()
+CASES = {}
+
+
+def cases(group, names):
+    def register(fn):
+        for name in names.split():
+            CASES["H." + group + "/" + name] = (fn, name)
+        return fn
+    return register
+
+
+def fixture(root, **opts):
+    return build(root, dict({"B": {SOURCE: b"base\n"}, "L": {SOURCE: b"later\n"},
+                             "work": {SOURCE: b"working\n"}, "head": "L", "ref": "A"}, **opts))
+
+
+def explicit(f, base=None, history=None):
+    return select(f.repo, f.records, (history or f.history, base or f.base, f.proof))
+
+
+def loose(f, oid):
+    return f.history / ".git/objects" / oid[:2] / oid[2:]
+
+
+def object_at(f, path):
+    return git(f.history, "rev-parse", f.oids["P"] + ":" + path).decode().strip()
+
+
+@contextmanager
+def shim(root, hook="", **extra):
+    prefix, log = F["recording_git"](root, hook)
+    env = {"PATH": str(prefix) + os.pathsep + os.environ["PATH"], **extra}
+    with mock.patch.dict(os.environ, env, clear=True):
+        yield lambda: [json.loads(line) for line in log.read_bytes().splitlines()] if log.exists() else []
+
+
+@cases("git", "good-pin equal absent-path empty nul-path")
+def committed(root, case):
+    path = "delimiters\tand\nnewlines"
+    if case == "empty":
+        f = build(root, {"layers": {"B": {}}})
+    else:
+        f = fixture(root, P={path: b"raw\0bytes\xff"})
+    snapshot = explicit(f)
+    CHECK.assertEqual(snapshot.base, f.base)
+    label = "B" if case in ("equal", "empty") else "P"
+    files = snapshot.at(f.oids[label])
+    if case == "empty":
+        CHECK.assertEqual(files.paths, ())
+    CHECK.assertEqual(files.paths, tuple(sorted(f.files[label])))
+    if case == "nul-path":
+        CHECK.assertEqual(files.read(path), b"raw\0bytes\xff")
+    CHECK.assertEqual({p: files.read(p) for p in files.paths}, f.files[label])
+    if case == "absent-path":
+        with CHECK.assertRaisesRegex(HistoryError, "absent committed path: 901-manual.md"):
+            files.read("901-manual.md")
+
+
+@cases("git", "no-repo history-inside-candidate candidate-inside-history same-history wrong-repo")
+def independent(root, case):
+    f = fixture(root)
+    if case == "no-repo":
+        with CHECK.assertRaisesRegex(HistoryError, "no history checkout"):
+            explicit(f, history=root / "absent")
+    elif case == "wrong-repo":
+        wrong = f.history / "nested"
+        (wrong / ".git").mkdir(parents=True)
+        with CHECK.assertRaisesRegex(OSError, "git rev-parse .*not a git repository"):
+            explicit(f, history=wrong)
+    else:
+        nested = fixture(f.records / "inside")
+        alias = root / "alias"
+        alias.symlink_to(nested.history)
+        with CHECK.assertRaisesRegex(HistoryError, "separate from the candidate"):
+            if case == "history-inside-candidate":
+                explicit(f, history=alias)
+            elif case == "same-history":
+                select(root, nested.history, (alias, nested.base, nested.proof))
+            else:
+                select(root, f.history / "docs/adr", (f.history, f.base, f.proof))
+
+
+@cases("git", "abbrev uppercase expression tag blob unrelated shallow malformed-commit")
+def pins(root, case):
+    f = fixture(root)
+    pin = f.oids["P"]
+    reason = "expected full lowercase commit OID"
+    if case == "abbrev":
+        pin = pin[:12]
+    elif case == "uppercase":
+        pin = pin.upper()
+    elif case == "expression":
+        pin = "HEAD~2"
+    elif case == "tag":
+        pin = F["_object"](f.history, b"tag", ("object %s\ntype commit\ntag decoy\n\ntag\n" % pin).encode())
+        reason = "expected commit %s, got tag" % pin
+    elif case == "blob":
+        pin = object_at(f, "docs/adr/" + SOURCE)
+        reason = "expected commit %s, got blob" % pin
+    elif case == "unrelated":
+        pin = F["commit"](f.history, None, {**f.files["P"], "unrelated": b""})
+        reason = "%s is not a proven ancestor of %s" % (pin, f.base)
+    elif case == "shallow":
+        (f.history / ".git/shallow").write_text(f.base + "\n")
+        reason = "%s is not a proven ancestor of %s" % (pin, f.base)
+    else:
+        pin = F["_object"](f.history, b"commit", b"tree invalid\n")
+        reason = "invalid commit tree in " + pin
+    with CHECK.assertRaisesRegex(HistoryError, reason):
+        explicit(f).at(pin)
+
+
+@cases("git", """missing-base missing-pin missing-parent missing-tree missing-blob corrupt empty-object
+                 truncated identity blob-identity replace""")
+def damaged(root, case):
+    f = fixture(root)
+    pin = f.oids["P"]
+    oid, kind = pin, "commit"
+    if case in ("missing-base", "missing-parent"):
+        oid = f.base
+    if case == "missing-tree":
+        oid, kind = object_at(f, "docs/adr"), "tree"
+    if case in ("missing-blob", "blob-identity"):
+        oid, kind = object_at(f, "docs/adr/" + SOURCE), "blob"
+    obj = loose(f, oid)
+    if case == "replace":
+        directory = f.history / ".git/refs/replace"
+        directory.mkdir()
+        (directory / pin).write_text(f.oids["L"] + "\n")
+        CHECK.assertEqual(explicit(f).at(pin).read(SOURCE), f.files["P"][SOURCE])
+        return
+    if case.startswith("missing"):
+        obj.unlink()
+        reason = "missing %s %s" % (kind, oid)
+    elif case.endswith("identity"):
+        other = f.base if kind == "commit" else object_at(f, "docs/adr/002-date.md")
+        obj.write_bytes(loose(f, other).read_bytes())
+        reason = "invalid %s identity %s" % (kind, oid)
+    else:
+        obj.write_bytes({"corrupt": b"invalid", "empty-object": b"",
+                         "truncated": obj.read_bytes()[:-6]}[case])
+        reason = "unavailable Git object " + pin
+    # P=B isolates identity from the independent ancestry check.
+    base = {"missing-parent": f.oids["L"], "identity": pin}.get(case, f.base)
+    with CHECK.assertRaisesRegex(HistoryError, reason):
+        explicit(f, base).at(pin).read(SOURCE)
+
+
+@cases("git", "not-regular bad-mode bad-parent duplicate-entry dot-entry executable")
+def tree_modes(root, case):
+    f = fixture(root)
+    # Author malformed tree entries directly. The index and worktree remain good.
+    blob = bytes.fromhex(object_at(f, "docs/adr/" + SOURCE))
+
+    def entry(mode, name, oid):
+        return mode + b" " + name + b"\0" + oid
+
+    def tree(raw):
+        return bytes.fromhex(F["_object"](f.history, b"tree", raw))
+
+    mode = {"not-regular": b"120000", "bad-mode": b"160000"}.get(case, b"100644")
+    if case == "executable":
+        mode = b"100755"
+    rows = entry(mode, b".." if case == "dot-entry" else SOURCE.encode(), blob)
+    adr = tree(rows * (2 if case == "duplicate-entry" else 1))
+    docs = tree(entry(b"40000", b"adr", adr))
+    top = tree(entry(b"100644", b"docs", blob) if case == "bad-parent" else entry(b"40000", b"docs", docs))
+    commit = F["_object"](f.history, b"commit", b"tree " + top.hex().encode() + b"\n\n")
+    if case == "executable":
+        CHECK.assertEqual(explicit(f, commit).at(commit).read(SOURCE), f.files["P"][SOURCE])
+        return
+    reason = {"bad-parent": "expected tree at docs", "duplicate-entry": "invalid tree entry",
+              "dot-entry": "invalid tree entry"}.get(case, "not a regular blob or tree: docs/adr/" + SOURCE)
+    with CHECK.assertRaisesRegex(HistoryError, reason):
+        explicit(f, commit)
+
+
+@cases("git", "offline")
+def promisor(root, case):
+    f = fixture(root)
+    remote = fixture(root / "remote")
+    sentinel = root / "called"
+    upload = root / "upload"
+    upload.write_text('#!/bin/sh\ntouch "' + str(sentinel) + '"\nexec git upload-pack "$@"\n')
+    upload.chmod(0o755)
+    # A reachable local transport with the missing blob. Prove the tripwire
+    # works before denying every protocol in the production invocation.
+    config = f.history / ".git/config"
+    config.write_text('[core]\nrepositoryformatversion = 1\n[extensions]\npartialClone = local\n'
+                      '[remote "local"]\npromisor = true\nurl = ' + remote.history.as_uri() +
+                      '\nuploadpack = "' + str(upload) + '"\n')
+    result = F["run"](["git", "-C", str(f.history), "ls-remote", "local", "HEAD"],
+                      env=dict(F["git_env"](), GIT_ALLOW_PROTOCOL="file"))
+    CHECK.assertEqual(result.returncode, 0, result.stderr)
+    CHECK.assertTrue(sentinel.exists())
+    sentinel.unlink()
+    oid = object_at(f, "docs/adr/" + SOURCE)
+    loose(f, oid).unlink()
+    try:
+        with CHECK.assertRaisesRegex(HistoryError, "(missing blob|unavailable Git object) " + oid):
+            explicit(f).at(f.oids["P"]).read(SOURCE)
+    finally:
+        CHECK.assertFalse(sentinel.exists(), "Git invoked the local promisor")
+    CHECK.assertFalse(loose(f, oid).exists())
+
+
+@lru_cache(maxsize=1)
+def isolation_trace():
+    # All environment assertions inspect the same immutable process trace.
+    with tempfile.TemporaryDirectory() as root:
+        return record_trace(Path(root).resolve())
+
+
+def record_trace(root):
+    f = fixture(root)
+    decoy = fixture(root / "decoy", B={SOURCE: b"decoy"})
+    poison = str(decoy.history / ".git")
+    overrides = dict(GIT_DIR=poison, GIT_WORK_TREE=str(decoy.history), GIT_COMMON_DIR=poison,
+                     GIT_OBJECT_DIRECTORY=poison + "/objects", GIT_INDEX_FILE=poison + "/index",
+                     GIT_ALTERNATE_OBJECT_DIRECTORIES=poison + "/objects", GIT_CONFIG_COUNT="1",
+                     GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="*", GIT_CONFIG_GLOBAL=poison,
+                     GIT_CONFIG_SYSTEM=poison, GIT_CONFIG_NOSYSTEM="0", GIT_CONFIG_PARAMETERS="bad",
+                     GIT_ALLOW_PROTOCOL="file", GIT_NO_LAZY_FETCH="0", GIT_TERMINAL_PROMPT="1",
+                     GIT_NO_REPLACE_OBJECTS="0", SUDO_UID="1", HOME=str(root), UNRELATED="private")
+    with shim(root, **overrides) as calls, mock.patch.object(
+            subprocess, "run", wraps=subprocess.run) as child:
+        snapshot = explicit(f)
+        CHECK.assertEqual(snapshot.at(f.oids["P"]).read(SOURCE), f.files["P"][SOURCE])
+        CHECK.assertEqual(len(calls()), child.call_count)
+        return f, os.environ["PATH"], tuple(zip(calls(), child.call_args_list))
+
+
+@cases("git", "lazy protocol prompt config env argv")
+def isolation(root, case):
+    f, path, trace = isolation_trace()
+    expected = dict(GIT_CEILING_DIRECTORIES=str(f.history.parent),
+                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+                    GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1",
+                    GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
+    fields = {"lazy": ["GIT_NO_LAZY_FETCH"], "protocol": ["GIT_ALLOW_PROTOCOL"],
+              "prompt": ["GIT_TERMINAL_PROMPT"], "config": [k for k in expected if "CONFIG" in k]}
+    CHECK.assertTrue(trace)
+    for event, call in trace:
+        if case in fields:
+            for key in fields[case]:
+                CHECK.assertEqual(event["env"].get(key), expected[key], key)
+        elif case == "env":
+            CHECK.assertEqual(event["env"], expected)
+            CHECK.assertFalse({"SUDO_UID", "HOME", "UNRELATED"} & call.kwargs["env"].keys())
+            CHECK.assertEqual(call.kwargs["env"], dict(expected, PATH=path, LC_ALL="C"))
+        else:
+            CHECK.assertEqual(call.kwargs.get("timeout"), 10)
+            CHECK.assertFalse(call.kwargs.get("shell"))
+            args = event["argv"]
+            CHECK.assertEqual(args[:2], ["-C", str(f.history)])
+            CHECK.assertEqual(call.args[0], ["git", *args])
+            if args[2] == "cat-file":
+                CHECK.assertEqual(args[3:], ["--batch"])
+                CHECK.assertRegex(call.kwargs["input"], rb"^[0-9a-f]{40}\n\Z")
+            elif args[2] == "ls-tree":
+                CHECK.assertEqual(args[3], "-z")
+                CHECK.assertRegex(args[4], "^[0-9a-f]{40}$")
+            elif args[2] == "merge-base":
+                CHECK.assertEqual(args[3:], ["--is-ancestor", f.oids["P"], f.base])
+            else:
+                CHECK.assertIn(args[2:], (["rev-parse", "--show-toplevel"],
+                                          ["rev-parse", "--show-object-format"]))
+
+
+@cases("git", "promisor-warning blocked-fetch missing-io")
+def absent_response(root, case):
+    f = fixture(root)
+    warning = {"promisor-warning": "warning: lazy fetching disabled; some objects may not be available",
+               "blocked-fetch": "fatal: transport 'file' not allowed",
+               "missing-io": "error: unable to read: Input/output error"}[case]
+    with shim(root, f"""
+if 'cat-file' in args:
+    print(sys.stdin.read().strip(), 'missing')
+    print({warning!r}, file=sys.stderr)
+    sys.exit(0)
+"""):
+        if case == "missing-io":
+            with CHECK.assertRaisesRegex(OSError, "git cat-file .*Input/output error"):
+                explicit(f)
+        else:
+            with CHECK.assertRaisesRegex(HistoryError, "missing commit " + f.base):
+                explicit(f)
+
+
+@cases("git", """tool-error silent-error timeout object-io header size tree-format tree-swap format ancestry-io""")
+def faults(root, case):
+    f = fixture(root)
+    if case == "timeout":
+        # Raise synchronously at the process seam. isolation also verifies
+        # that every real invocation actually supplies the bound.
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 10)):
+            with CHECK.assertRaisesRegex(OSError, "git rev-parse timed out"):
+                explicit(f)
+        return
+    action, reason = {
+        "tool-error": ("sys.exit('tool refused')", "git rev-parse .*tool refused"),
+        "silent-error": ("sys.exit(42)", "git rev-parse .*exit 42"),
+        "object-io": ("if 'cat-file' in args: sys.exit('Input/output error')", "git cat-file .*Input/output error"),
+        "header": ("if 'cat-file' in args: print('0'*40, 'commit 1\\nx'); sys.exit(0)",
+                   "invalid git cat-file response"),
+        "size": ("if 'cat-file' in args: print(sys.stdin.read().strip(), 'commit 3\\nx'); sys.exit(0)",
+                 "invalid git cat-file size"),
+        "tree-format": ("if 'ls-tree' in args: sys.stdout.buffer.write(b'junk\\0'); sys.exit(0)",
+                        "invalid git ls-tree response"),
+        "tree-swap": ("if 'ls-tree' in args: sys.exit(0)", "tree listing differs"),
+        "format": ("if '--show-object-format' in args: print('bad'); sys.exit(0)", "unknown Git object format"),
+        "ancestry-io": ("if 'merge-base' in args: sys.exit('read denied')", "git merge-base .*read denied"),
+    }[case]
+    with shim(root, action):
+        with CHECK.assertRaisesRegex(OSError, reason):
+            explicit(f).at(f.oids["P"])
+
+
+def linked(f):
+    path = f.history.parent / "linked"
+    path.mkdir()
+    dot = f.history / ".git/worktrees/linked"
+    dot.mkdir(parents=True)
+    (dot / "HEAD").write_text(f.oids["L"] + "\n")
+    (dot / "commondir").write_text("../..\n")
+    (dot / "gitdir").write_text(str(path / ".git") + "\n")
+    (path / ".git").write_text("gitdir: " + str(dot) + "\n")
+    return path
+
+
+@cases("root", "export parent explicit host-export no-git broken-gitfile invalid-dotgit")
+def absent(root, case):
+    f = fixture(root)
+    repo = f.history
+    if case in ("export", "host-export", "parent"):
+        repo = (f.history if case == "parent" else root) / "export"
+        repo.mkdir()
+    if case == "broken-gitfile":
+        repo = root / "broken"
+        repo.mkdir()
+        (repo / ".git").write_text("gitdir: ../absent\n")
+        with CHECK.assertRaisesRegex(OSError, "git rev-parse"):
+            select(repo, None, None)
+        return
+    if case == "invalid-dotgit":
+        repo = root / "alias"
+        repo.mkdir()
+        (repo / ".git").symlink_to(f.history / ".git")
+        with CHECK.assertRaisesRegex(OSError, "invalid .git"):
+            select(repo, None, None)
+        return
+    if case == "no-git":
+        with mock.patch.dict(os.environ, {"PATH": str(root / "no-git")}, clear=True):
+            with CHECK.assertRaisesRegex(FileNotFoundError, "git"):
+                select(repo, None, None)
+        return
+    with shim(root, "sys.exit('unexpected Git call')", **allow("*")) as calls:
+        CHECK.assertIsNone(select(repo, f.records if case == "explicit" else None, None))
+        CHECK.assertEqual(calls(), [])
+    with mock.patch.dict(os.environ, {"PATH": str(root / "no-git")}, clear=True):
+        CHECK.assertIsNone(select(repo, f.records if case == "explicit" else None, None))
+
+
+@cases("root", "lost-checkout")
+def lost(root, case):
+    parent = fixture(root, ref=None)
+    f = fixture(parent.history / "inside")
+    with shim(root, """
+if 'for-each-ref' in args:
+    os.rename(args[1] + '/.git', args[1] + '/lost')
+"""):
+        with CHECK.assertRaisesRegex(OSError, "git for-each-ref .*not a git repository"):
+            select(f.history, None, None)
+
+
+def pack(f):
+    (f.history / ".git" / REF).unlink()
+    (f.history / ".git/packed-refs").write_text(f.oids["A"] + " " + REF + "\n")
+
+
+@cases("root", "packed-swap")
+def packed_swap(root, case):
+    f = fixture(root)
+    pack(f)
+    path = f.history / ".git/packed-refs"
+    before = path.stat()
+    fstat = os.fstat
+
+    def swap(fd):
+        info = fstat(fd)
+        if os.path.samestat(before, info) and path.stat().st_ino == before.st_ino:
+            path.rename(path.with_suffix(".old"))
+            path.write_bytes(b"")
+        return info
+
+    with shim(root, "if 'for-each-ref' in args: sys.exit(0)"), mock.patch.object(os, "fstat", swap):
+        with CHECK.assertRaisesRegex(OSError, "unresolved packed ref"):
+            select(f.history, None, None)
+    CHECK.assertEqual(path.read_bytes(), b"")
+
+
+@cases("root", "cwd env linked packed no-ref ref-moved same-owner canonical other-packed")
+def physical(root, case):
+    f = fixture(root, ref=None if case == "no-ref" else "A")
+    repo = linked(f) if case == "linked" else f.history
+    if case == "other-packed":
+        (repo / ".git" / REF).unlink()
+        (repo / ".git/packed-refs").write_text(f.oids["L"] + " " + REF + "-other\n")
+    if case == "packed":
+        pack(f)
+    if case == "canonical":
+        repo = root / "physical-alias"
+        repo.symlink_to(f.history)
+    decoy = fixture(root / "decoy", ref="L", A={SOURCE: b"decoy\n"})
+    before = Path.cwd()
+    try:
+        os.chdir(decoy.history)
+        with mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "GIT_DIR": str(decoy.history / ".git"),
+                                          "GIT_WORK_TREE": str(decoy.history)}, clear=True):
+            snapshot = select(repo, None, None)
+            if case in ("no-ref", "other-packed"):
+                CHECK.assertIsNone(snapshot)
+                return
+            if case == "ref-moved":
+                (f.history / ".git" / REF).write_text(f.oids["L"] + "\n")
+                CHECK.assertEqual(git(repo, "rev-parse", REF).strip().decode(), f.oids["L"])
+            if case == "canonical":
+                repo.unlink()
+                repo.symlink_to(decoy.history)
+            CHECK.assertEqual(snapshot.base, f.oids["A"])
+            files = snapshot.at(snapshot.base)
+            CHECK.assertEqual(files.read(SOURCE), f.files["A"][SOURCE])
+            CHECK.assertEqual(files.read(F["COMPANION"]), f.files["A"][F["COMPANION"]])
+    finally:
+        os.chdir(before)
+
+
+@cases("root", """ref-warning ref-io symref dangling hidden-loose hidden-packed invalid-ref
+                  ref-length common packed-mode missing-object""")
+def refs(root, case):
+    f = fixture(root)
+    ref = f.history / ".git" / REF
+    if case == "missing-object":
+        loose(f, f.oids["A"]).unlink()
+        with CHECK.assertRaisesRegex(HistoryError, "missing commit " + f.oids["A"]):
+            select(f.history, None, None)
+        return
+    if case in ("symref", "dangling"):
+        target = ref.with_name("elsewhere")
+        if case == "symref":
+            target.write_text(ref.read_text())
+        ref.write_text("ref: refs/remotes/origin/elsewhere\n")
+        reason = "unresolved loose ref" if case == "dangling" else "invalid or indirect ref"
+        with CHECK.assertRaisesRegex(OSError, reason + " " + REF):
+            select(f.history, None, None)
+        return
+    if case == "hidden-packed":
+        pack(f)
+    if case in ("common", "packed-mode"):
+        ref.unlink()
+    if case == "packed-mode":
+        os.mkfifo(f.history / ".git/packed-refs")
+    action, reason = {
+        "ref-warning": ("print('warning: ignored', file=sys.stderr)", "git for-each-ref .*warning: ignored"),
+        "ref-io": ("sys.exit('read denied')", "git for-each-ref .*read denied"),
+        "hidden-loose": ("pass", "unresolved loose ref"),
+        "hidden-packed": ("pass", "unresolved packed ref"),
+        "invalid-ref": ("print('refs/heads/main\\0\\0' + 'a'*40)", "invalid or indirect ref"),
+        "ref-length": ("print('" + REF + "\\0\\0abc')", "invalid or indirect ref"),
+        "common": ("pass", "invalid Git common directory"),
+        "packed-mode": ("pass", "invalid packed-refs"),
+    }[case]
+    hook = "if 'for-each-ref' in args: " + action + "; sys.exit(0)"
+    if case == "common":
+        hook += "\nif '--git-common-dir' in args: sys.exit(0)"
+    with shim(root, hook) as calls:
+        with CHECK.assertRaisesRegex(OSError, reason):
+            select(f.history, None, None)
+        CHECK.assertEqual(sum("for-each-ref" in c["argv"] for c in calls()), 1)
+
+
+def allow(*values):
+    env = {"GIT_CONFIG_COUNT": str(len(values))}
+    for i, value in enumerate(values):
+        env["GIT_CONFIG_KEY_%d" % i] = "safe.directory"
+        env["GIT_CONFIG_VALUE_%d" % i] = value
+    return env
+
+
+@cases("root", """ownership work-pin later-pair wildcard other-path malformed host-pin host-linked
+                   explicit-wildcard reset nondecimal huge hole missing-key missing-value extra-pair
+                   wrong-top wrong-key pattern host-work extra-key root-pattern empty-key stale-value""")
+def ownership(root, case):
+    f = fixture(root)
+    repo = linked(f) if case == "host-linked" else f.history
+    if case == "root-pattern":
+        repo = f.history.rename(root / "*")
+    work = case in ("work-pin", "later-pair")
+    target = Path("/work") if work else repo
+    env = allow("/work" if work or case == "host-work" else "*")
+    if case == "later-pair":
+        env = dict(allow("false", "/work"), GIT_CONFIG_KEY_0="core.bare")
+    if case == "ownership":
+        env = {}
+    if case == "other-path":
+        env = allow("/other")
+    if case == "pattern":
+        env = allow(str(repo.parent) + "/*")
+    if case == "reset":
+        env = allow("*", "")
+    if case == "hole":
+        env = dict(allow("*", "*", "*"), GIT_CONFIG_KEY_0="core.bare")
+        del env["GIT_CONFIG_KEY_1"], env["GIT_CONFIG_VALUE_1"]
+        env.update(GIT_CONFIG_KEY_3="unrelated.key", GIT_CONFIG_VALUE_3="v")
+    if case == "missing-key":
+        del env["GIT_CONFIG_KEY_0"]
+    if case == "missing-value":
+        del env["GIT_CONFIG_VALUE_0"]
+    if case == "stale-value":
+        env = dict(allow("false", "*"), GIT_CONFIG_KEY_0="core.bare")
+        env["GIT_CONFIG_VALUE_2"] = env.pop("GIT_CONFIG_VALUE_0")
+    if case == "extra-pair":
+        env = dict(allow("*", "*"), GIT_CONFIG_COUNT="1")
+    if case == "extra-key":
+        env["GIT_CONFIG_KEY_1"] = "unused.key"
+    if case == "wrong-key":
+        env["GIT_CONFIG_KEY_0"] = "other.key"
+    if case == "empty-key":
+        env = dict(allow("false", "*"), GIT_CONFIG_KEY_0="")
+    if case in ("malformed", "nondecimal", "huge"):
+        env["GIT_CONFIG_COUNT"] = {"malformed": "+1", "nondecimal": "１", "huge": "9"*5000}[case]
+    pin = ["-C", str(target), "-c", "safe.directory=" + str(target)]
+    # Capture comes first. Simulate a foreign mount even on same-owner hosts,
+    # translating only the synthetic /work mount to the disposable checkout.
+    hook = f"""
+if args[:4] != {pin!r}: sys.exit('dubious ownership')
+if '--show-toplevel' in args and {case == 'wrong-top'!r}:
+    print('/wrong')
+    sys.exit(0)
+if {work!r}:
+    if '--show-toplevel' in args:
+        print('/work')
+        sys.exit(0)
+    sys.argv[2] = {str(repo)!r}
+"""
+    good = work or case in ("host-pin", "host-linked", "wildcard")
+    patch = mock.patch.object(Path, "lstat", return_value=(repo / ".git").lstat()) if work else nullcontext()
+    with patch, shim(root, hook, **env) as calls:
+        if good:
+            snap = select(target, None, None)
+            CHECK.assertEqual(snap.base, f.oids["A"])
+            CHECK.assertEqual(snap.at(f.oids["P"]).read(SOURCE), f.files["P"][SOURCE])
+        elif case == "wrong-top":
+            with CHECK.assertRaisesRegex(OSError, "Git top level differs"):
+                select(target, None, None)
+        else:
+            with CHECK.assertRaisesRegex(OSError, "dubious ownership"):
+                if case == "explicit-wildcard":
+                    explicit(f)
+                else:
+                    select(target, None, None)
+        events = calls()
+        if good:
+            CHECK.assertEqual(sum("for-each-ref" in e["argv"] for e in events), 1)
+        else:
+            CHECK.assertEqual(len(events), 1)
+        expected = pin if good or case == "wrong-top" else pin[:2]
+        CHECK.assertEqual(events[0]["argv"], expected + ["rev-parse", "--show-toplevel"])
+        for event in events:
+            CHECK.assertEqual(event["argv"][:len(expected)], expected)
+            CHECK.assertFalse(any("*" in arg for arg in event["argv"][2:]))
+            CHECK.assertFalse(any(k.startswith(("GIT_CONFIG_KEY", "GIT_CONFIG_VALUE", "GIT_CONFIG_COUNT"))
+                                  for k in event["env"]))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", nargs="?", choices=CASES)
+    chosen = parser.parse_args().case
+    for label in ([chosen] if chosen else CASES):
+        test, name = CASES[label]
+        with tempfile.TemporaryDirectory() as tmp:
+            test(Path(tmp).resolve(), name)
+        print("PASS:", label, flush=True)
