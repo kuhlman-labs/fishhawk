@@ -887,12 +887,15 @@ func testGateUpgrade(t *testing.T, pool *pgxpool.Pool) {
 	execSQL(t, pool, earlierStage, gate, "succeeded", p.Binding.StageID)
 	execSQL(t, pool, "UPDATE stages SET stage_type='plan', requires_approval=true WHERE id=$1", gate)
 	writer, foreign := beginTestTx(t, pool), beginTestTx(t, pool)
-	// Give the gate upgrade a deterministic shorter deadline than the
-	// deadlock detector, so the fixture never relies on victim selection.
-	for _, tx := range []pgx.Tx{writer, foreign} {
-		execSQL(t, tx, "SELECT set_config('deadlock_timeout',$1,true)", strconv.FormatInt(timescale.D(4*time.Second).Milliseconds(), 10))
+	// The foreign transaction waits first. Leave it half the detector
+	// interval for the blocking check before the writer starts waiting.
+	var detectorMS int64
+	mustOK(t, writer.QueryRow(ctx, "SELECT setting::bigint FROM pg_settings WHERE name='deadlock_timeout' AND unit='ms'").Scan(&detectorMS))
+	if detectorMS < 2 {
+		t.Fatalf("cannot set a positive lock_timeout below deadlock_timeout=%dms", detectorMS)
 	}
-	execSQL(t, writer, "SELECT set_config('lock_timeout',$1,true)", strconv.FormatInt(timescale.D(250*time.Millisecond).Milliseconds(), 10))
+	lockMS := min(timescale.D(250*time.Millisecond).Milliseconds(), detectorMS/2)
+	execSQL(t, writer, "SELECT set_config('lock_timeout',$1,true)", strconv.FormatInt(lockMS, 10))
 	_, err := tokendb.New(writer).LockPlanDefectStages(ctx, p.RunID)
 	mustOK(t, err)
 	execSQL(t, foreign, "SELECT set_config('lock_timeout',$1,true)", strconv.FormatInt(timescale.D(2*time.Second).Milliseconds(), 10))

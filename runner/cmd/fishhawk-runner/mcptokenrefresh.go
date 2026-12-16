@@ -2,11 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
 )
 
@@ -61,13 +66,19 @@ type mcpTokenSource struct {
 	tokenExpiry time.Time
 	key         *upload.IssuedKey
 	nextAttempt time.Time
+	binding     *upload.MCPTokenBinding // immutable until retired by a permanent refusal
 }
 
-// newMCPTokenSource seeds a source with the stage-start token, its expiry and
-// the signing key that minted it.
+// newMCPTokenSource takes a private copy of the prompt signing key.
+// run publishes the source only after seeding it with a successful mint.
 func newMCPTokenSource(client mcpTokenClient, runID, token string, expiry time.Time, key *upload.IssuedKey, logSink io.Writer) *mcpTokenSource {
 	if logSink == nil {
 		logSink = io.Discard
+	}
+	if key != nil {
+		owned := *key
+		owned.PrivateKey = slices.Clone(key.PrivateKey)
+		key = &owned
 	}
 	return &mcpTokenSource{
 		client:      client,
@@ -78,6 +89,38 @@ func newMCPTokenSource(client mcpTokenClient, runID, token string, expiry time.T
 		tokenExpiry: expiry,
 		key:         key,
 	}
+}
+
+// mint runs before publication or under mu. Only the optional leg gets a
+// shorter deadline. Reserve half the remaining budget for a separately
+// signed ordinary request, even after a slow signing-key renewal.
+func (s *mcpTokenSource) mint(ctx context.Context) (*upload.FetchMCPTokenResult, error) {
+	args := upload.FetchMCPTokenArgs{RunID: s.runID, PrivateKey: s.key.PrivateKey, Binding: s.binding}
+	if args.Binding == nil {
+		return s.client.FetchMCPToken(ctx, args)
+	}
+	ctx, cancel := context.WithTimeout(ctx, mcpTokenRefreshTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	optional, stop := context.WithTimeout(ctx, time.Until(deadline)/2)
+	tok, err := s.client.FetchMCPToken(optional, args)
+	stop()
+	if err == nil {
+		return tok, nil
+	}
+
+	// Retirement survives even a failed fallback. A transient outage may
+	// retry the original tuple only at the next scheduled refresh.
+	var refused *upload.MCPTokenBindingError
+	if errors.As(err, &refused) {
+		s.binding = nil
+	}
+	if ctx.Err() != nil || len(args.PrivateKey) != ed25519.PrivateKeySize {
+		return nil, err
+	}
+	_, _ = fmt.Fprintln(s.logSink, `{"event":"mcp_token_binding_fallback"}`)
+	args.Binding = nil
+	return s.client.FetchMCPToken(ctx, args)
 }
 
 // bearer returns a bearer valid for at least mcpTokenRefreshSkew, re-minting
@@ -117,35 +160,32 @@ func (s *mcpTokenSource) bearer(ctx context.Context) string {
 	if s.key == nil || !now.Before(s.key.ExpiresAt.Add(-mcpTokenRefreshSkew)) {
 		key, err := s.client.IssueKey(mintCtx, s.runID, 0)
 		if err != nil {
-			return s.degrade(now, "issue_key", err)
+			return s.degrade(now, "issue_key")
 		}
 		s.key = key
 	}
 
 	// (e) Mint the token with the (possibly fresh) key.
-	tok, err := s.client.FetchMCPToken(mintCtx, upload.FetchMCPTokenArgs{
-		RunID:      s.runID,
-		PrivateKey: s.key.PrivateKey,
-	})
+	tok, err := s.mint(mintCtx)
 	if err != nil {
-		return s.degrade(now, "fetch_mcp_token", err)
+		return s.degrade(now, "fetch_mcp_token")
 	}
 	s.token = tok.Token
 	s.tokenExpiry = tok.ExpiresAt
 	s.nextAttempt = time.Time{}
 	_, _ = fmt.Fprintf(s.logSink,
-		`{"event":"mcp_token_refreshed","run_id":%q,"token_id":%q,"expires_at":%q}`+"\n",
-		s.runID, tok.TokenID, tok.ExpiresAt.Format(time.RFC3339))
+		`{"event":"mcp_token_refreshed","run_id":%q,"expires_at":%q}`+"\n",
+		s.runID, tok.ExpiresAt.Format(time.RFC3339))
 	return s.token
 }
 
 // degrade logs a failed refresh, stamps the retry backoff and returns the
 // stale token. Caller holds s.mu.
-func (s *mcpTokenSource) degrade(now time.Time, step string, err error) string {
+func (s *mcpTokenSource) degrade(now time.Time, step string) string {
 	s.nextAttempt = now.Add(mcpTokenRefreshRetryInterval)
 	_, _ = fmt.Fprintf(s.logSink,
-		`{"event":"mcp_token_refresh_degraded","run_id":%q,"step":%q,"detail":%q}`+"\n",
-		s.runID, step, err.Error())
+		`{"event":"mcp_token_refresh_degraded","run_id":%q,"step":%q}`+"\n",
+		s.runID, step)
 	return s.token
 }
 
@@ -157,4 +197,30 @@ func (c config) freshMCPToken(ctx context.Context, fallback string) string {
 		return fallback
 	}
 	return c.mcpTokens.bearer(ctx)
+}
+
+// freshAgentEnv never adds credentials to an invocation without them.
+// Earlier invocations can retain their maps, including across infra retries.
+func (c config) freshAgentEnv(ctx context.Context, env map[string]string) map[string]string {
+	if token, ok := env["FISHHAWK_API_TOKEN"]; ok && c.mcpTokens != nil {
+		env = maps.Clone(env)
+		env["FISHHAWK_API_TOKEN"] = c.freshMCPToken(ctx, token)
+	}
+	return env
+}
+
+// primaryAgent tracks actual spawns across the self-retry loop. A failed
+// resume can also trigger a second spawn inside invokePrimaryAgent.
+type primaryAgent struct {
+	agent.Invoker
+	cfg     *config
+	started bool
+}
+
+func (p *primaryAgent) Invoke(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+	if p.started {
+		inv.Env = p.cfg.freshAgentEnv(ctx, inv.Env)
+	}
+	p.started = true
+	return p.Invoker.Invoke(ctx, inv)
 }

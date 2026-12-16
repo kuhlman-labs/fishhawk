@@ -503,9 +503,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// paths. Constructed lazily so the scaffold-mode short-circuit
 	// below doesn't pay for a client it never uses.
 	var client uploadClient
-	// One IssuedKey reused across fetch-prompt and upload-trace. The
-	// signing-key endpoint is one-shot (409 on second call), so we
-	// must issue exactly once per runner invocation.
+	// Retain the prompt signing key independently of bearer refreshes.
+	// Terminal upload may renew its own key (#1182).
 	var issuedKey *upload.IssuedKey
 	// stageAttempt is THIS dispatch's attempt token from the prompt envelope
 	// (stage_attempt, #3598) — the anchor the terminal-failure self-report
@@ -741,8 +740,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		client = newUploadClient(cfg.backendURL)
 		key, fetchErr := issueSigningKey(ctx, client, cfg, logSink)
 		if fetchErr != nil {
-			_, _ = fmt.Fprintf(logSink,
-				`{"event":"runner_failed","reason":"issue_key","detail":%q}`+"\n", fetchErr.Error())
+			_, _ = fmt.Fprintln(logSink,
+				`{"event":"runner_failed","reason":"issue_key","detail":"signing key unavailable"}`)
 			return exitFailure
 		}
 		issuedKey = key
@@ -1391,77 +1390,47 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 	}
 
-	// E19.8 / #348: mint a short-lived MCP token for the agent and
-	// layer it onto the invocation env. Best-effort — if the token
-	// fetch fails we log and continue. The agent loses Fishhawk
-	// MCP awareness but the run still produces a valid trace /
-	// plan / PR per the rest of the stage flow.
-	//
-	// mcpBearerToken retains the run-bound fhm_ bearer for the
-	// pre-commit scope-amendment refresh (E22.X / #961) — the runner
-	// starts from the SAME token the agent's poll loop holds, keeping one
-	// agent-side auth path on the amendment surface. Consumers read it
-	// through cfg.freshMCPToken, which re-mints it once it nears its
-	// 60-minute expiry (#3255). Empty when the
-	// fetch failed or never ran; the refresh then skips and the
-	// original scope stays authoritative.
+	// Publish the bearer, its refresh source and the progress hooks together.
+	// Implement needs the prepared worktree. Fix-ups can enter a gate before
+	// the common setup point, even when no agent will run.
 	mcpBearerToken := ""
-	switch {
-	case stageType == "acceptance":
-		// ADR-050 decision #2: the acceptance agent gets NO Fishhawk MCP
-		// token — its verdict ships via the signature-authed evidence
-		// upload after the invocation, and withholding FISHHAWK_API_TOKEN
-		// removes the credential leg an injected agent could turn against
-		// the run's own control plane. The explicit event makes the
-		// omission deliberate-and-visible in the stage log.
-		_, _ = fmt.Fprintf(logSink,
-			`{"event":"acceptance_no_mcp_token","run_id":%q,"stage_id":%q}`+"\n",
-			cfg.runID, cfg.stageID)
-	case issuedKey != nil:
-		mcpTok, err := client.FetchMCPToken(ctx, upload.FetchMCPTokenArgs{
-			RunID:      cfg.runID,
-			PrivateKey: issuedKey.PrivateKey,
-		})
-		if err != nil {
+	setupMCP := sync.OnceFunc(func() {
+		switch {
+		case stageType == "acceptance":
+			// ADR-050 decision #2: signature-only evidence, no agent credentials.
 			_, _ = fmt.Fprintf(logSink,
-				`{"event":"mcp_token_fetch_failed","run_id":%q,"detail":%q}`+"\n",
-				cfg.runID, err.Error())
-		} else {
-			inv.Env["FISHHAWK_API_TOKEN"] = mcpTok.Token
-			inv.Env["FISHHAWK_BACKEND_URL"] = cfg.backendURL
-			mcpBearerToken = mcpTok.Token
-			// Every post-agent consumer and the heartbeat tee read the bearer
-			// through this source, so a stage outliving the token's 60-minute
-			// TTL re-mints instead of 401ing (#3255).
-			cfg.mcpTokens = newMCPTokenSource(client, cfg.runID, mcpTok.Token, mcpTok.ExpiresAt, issuedKey, logSink)
-			_, _ = fmt.Fprintf(logSink,
-				`{"event":"mcp_token_issued","run_id":%q,"token_id":%q,"expires_at":%q}`+"\n",
-				cfg.runID, mcpTok.TokenID, mcpTok.ExpiresAt.Format(time.RFC3339))
+				`{"event":"acceptance_no_mcp_token","run_id":%q,"stage_id":%q}`+"\n",
+				cfg.runID, cfg.stageID)
+		case issuedKey != nil:
+			source := newMCPTokenSource(client, cfg.runID, "", time.Time{}, issuedKey, logSink)
+			if stageType == "implement" {
+				// Never look up a successor attempt or recapture HEAD on re-entry.
+				head, _ := gitRevParseHEAD(ctx, baseAdvanceRepoDir(cfg))
+				source.binding = upload.NewMCPTokenBinding(cfg.stageID, stageAttempt, head)
+			}
+			tok, err := source.mint(ctx)
+			if err != nil {
+				_, _ = fmt.Fprintf(logSink, `{"event":"mcp_token_fetch_failed","run_id":%q}`+"\n", cfg.runID)
+			} else {
+				source.token, source.tokenExpiry = tok.Token, tok.ExpiresAt
+				cfg.mcpTokens = source
+				mcpBearerToken = tok.Token
+				inv.Env["FISHHAWK_API_TOKEN"] = tok.Token
+				inv.Env["FISHHAWK_BACKEND_URL"] = cfg.backendURL
+				_, _ = fmt.Fprintf(logSink, `{"event":"mcp_token_issued","run_id":%q,"expires_at":%q}`+"\n", cfg.runID, tok.ExpiresAt.Format(time.RFC3339))
+			}
 		}
+		// Heartbeats and phase reports share the synchronized sink. With no
+		// bearer the tee simply forwards the incoming bytes.
+		tee := newProgressTee(inv.ProgressSink, client, cfg.runID, cfg.stageID, mcpBearerToken, logSink)
+		tee.tokens = cfg.mcpTokens
+		tee.phases = phaseClock
+		phaseClock.report = tee.reportPhase
+		inv.ProgressSink = tee
+	})
+	if stageType != "implement" {
+		setupMCP()
 	}
-
-	// Tee the progress sink so each stage_progress heartbeat also POSTs to the
-	// backend (#2541), projecting last_event / turns / tokens onto the stage row.
-	// The tee forwards the incoming bytes to the wrapped sink UNCHANGED (the
-	// heartbeat line stays byte-identical on stderr) and its failure diagnostics
-	// go through logSink — the SAME mutex-guarded syncWriter that carries the
-	// heartbeat forwarding, so an async report's error log and a later heartbeat
-	// write share one synchronization boundary (approval condition 1). Ordering
-	// is deliberate: the acceptance stage is issued NO MCP token (ADR-050
-	// decision #2) and a failed token fetch also leaves mcpBearerToken empty — in
-	// both cases the tee degrades to a pure pass-through, so acceptance keeps its
-	// zero-credential posture and nothing regresses.
-	tee := newProgressTee(inv.ProgressSink, client, cfg.runID, cfg.stageID, mcpBearerToken, logSink)
-	// No context plumbing needed: bearer() mints under its own detached,
-	// mcpTokenRefreshTimeout-bounded context (#3255).
-	tee.tokens = cfg.mcpTokens
-	// #4023: every heartbeat carries the stage clock's phase snapshot, and
-	// every phase transition (agent start, gate start, verify start/end) posts
-	// one synchronous, ordered phase report. A pass-through tee (no token)
-	// makes reportPhase a no-op.
-	tee.phases = phaseClock
-	phaseClock.report = tee.reportPhase
-	inv.ProgressSink = tee
 
 	// Acceptance-agent containment (E31.7 / #1535, ADR-050 / ADR-049 #4).
 	// The acceptance agent validates the RUNNING INSTANCE from intent +
@@ -2163,6 +2132,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				cfg.runID, cfg.stageID, cfg.fixupBranch, tipSHA)
 		}
 
+		setupMCP()
+
 		// Near-deterministic fix-up apply (#1165): when the backend served an
 		// apply-list (every routed concern carried a suggested_patch) AND a
 		// committed-tree verify gate is configured, try git-applying the patches
@@ -2454,6 +2425,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 	}
 
+	setupMCP()
+
 	// Plan seed (#4436): the commit the plan agent's tree sits at as it starts
 	// — after the lineage-worktree relocation of cfg.workingDir and every
 	// pre-agent HEAD move. The only one that applies to a plan stage is the
@@ -2543,6 +2516,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		fixupResume = &d
 	}
 
+	primary := &primaryAgent{Invoker: invoker, cfg: &cfg}
 	invokeStart := time.Now()
 	// When appliedFixup is set, the near-deterministic fix-up apply (#1165)
 	// already produced the change and passed the committed-tree verify gate
@@ -2560,7 +2534,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// single-shot gate and the strict re-verify) is charged to ONE fresh
 		// gate budget, untouched by the agent's own time.
 		phaseClock.beginAgent()
-		res, invokeErr = invokePrimaryAgent(ctx, invoker, inv,
+		res, invokeErr = invokePrimaryAgent(ctx, primary, inv,
 			primaryResumeDecision(fixupResume, selfRetryCount), &cfg, logSink)
 		phaseClock.beginGate()
 		// #5147: pin a timed-out / killed implement agent's uncommitted tree
@@ -7284,19 +7258,6 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		// next iteration re-commits scope-only onto the same base.
 		reinvoked = true
 		fixInv := baseInv
-		// Each re-invocation gets the full agent timeout again, so hand it a
-		// refreshed bearer rather than the (possibly expired) inherited one
-		// (#3255). Only when the inherited Env already CARRIES a token — a
-		// credential-free stage is never handed one here. The map is cloned
-		// so baseInv's Env is not mutated in place.
-		if _, ok := baseInv.Env["FISHHAWK_API_TOKEN"]; ok && cfg.mcpTokens != nil {
-			env := make(map[string]string, len(baseInv.Env))
-			for k, v := range baseInv.Env {
-				env[k] = v
-			}
-			env["FISHHAWK_API_TOKEN"] = cfg.freshMCPToken(ctx, baseInv.Env["FISHHAWK_API_TOKEN"])
-			fixInv.Env = env
-		}
 		// The embedded verify output is BOUNDED (#3408): the adapters pass the
 		// whole prompt as one argv string, so an unbounded CombinedOutput can
 		// push the spawn past the OS argument-size limit (E2BIG). The full
@@ -7343,6 +7304,7 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 			attemptsMade = attempt
 			// #4023: each fix re-invoke is an agent phase of its own.
 			stagePhasesFrom(ctx).beginAgent()
+			fixInv.Env = cfg.freshAgentEnv(ctx, baseInv.Env)
 			fixRes, fixErr = invoker.Invoke(ctx, fixInv)
 			if fixErr == nil {
 				break
@@ -8492,6 +8454,7 @@ func reinvokeOnBaseRebaseConflict(ctx context.Context, cfg config, invoker agent
 	for attempt := 1; attempt <= maxFixInvokeInfraRetries; attempt++ {
 		// #4023: the re-land is an agent phase of its own.
 		stagePhasesFrom(ctx).beginAgent()
+		reinvokeInv.Env = cfg.freshAgentEnv(ctx, baseInv.Env)
 		reRes, reErr = invoker.Invoke(ctx, reinvokeInv)
 		if reErr == nil {
 			break
