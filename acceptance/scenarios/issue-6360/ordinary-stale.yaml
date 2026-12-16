@@ -1,13 +1,15 @@
 id: scenario:issue-6360/ordinary-stale
 statement: The CLI rejects a stale ordinary index and an opted-in stale table. Only explicit table skip tolerates the stale row.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture ordinary "$d" && scripts/check-adr "$d/nested/records"` 0, skip. Repeat with ordinary-index for 1 C-index-stale and ordinary-table for 0, skip. Run `scripts/check-adr --records-table "$d/nested/records"` on clean and stale-table fixtures for 0 with row count and 1 C-table-stale respectively.
-steps: |-
-    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
+steps: |
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture ordinary "$d"
     scripts/check-adr "$d/nested/records"
     scripts/check-adr --records-table "$d/nested/records"
-    mkdir -p "$d/fail"; printf '#!/bin/sh\nexit 73\n' > "$d/fail/git"; chmod +x "$d/fail/git"; PATH="$d/fail:$PATH" scripts/check-adr "$d/nested/records"
+    mkdir "$d/fail" && printf '#!/bin/sh\nexit 73\n' > "$d/fail/git" && chmod +x "$d/fail/git" && PATH="$d/fail:$PATH" scripts/check-adr "$d/nested/records"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture ordinary-index "$d"
     scripts/check-adr "$d/nested/records"
@@ -15,14 +17,28 @@ steps: |-
     scripts/test-adr-consolidations --fixture ordinary-table "$d"
     scripts/check-adr "$d/nested/records"
     scripts/check-adr --records-table "$d/nested/records"
-steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
 assertions:
-    expected: Reject stale index always and stale table only when opted in.
-    observed_at_record: Clean explicit and broken-Git explicit passed with table skip. Clean opt-in counted rows. Stale index gave 1 C-index-stale. Stale table passed with skip then gave 1 C-table-stale on opt-in.
-    repro_handle: d=$(mktemp -d)
+    expected: Always reject stale index, reject stale table only with opt-in and isolate explicit directory from Git.
+    observed_at_record: Clean returned 0 with skip or two matching rows and still passed with failing Git. Index returned 1 C-index-stale. Stale table returned 0 with skip then 1 C-table-stale when opted in.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture ordinary "$d"
+        scripts/check-adr "$d/nested/records"
+        scripts/check-adr --records-table "$d/nested/records"
+        mkdir "$d/fail" && printf '#!/bin/sh\nexit 73\n' > "$d/fail/git" && chmod +x "$d/fail/git" && PATH="$d/fail:$PATH" scripts/check-adr "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture ordinary-index "$d"
+        scripts/check-adr "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture ordinary-table "$d"
+        scripts/check-adr "$d/nested/records"
+        scripts/check-adr --records-table "$d/nested/records"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

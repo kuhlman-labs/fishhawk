@@ -2,20 +2,29 @@ id: scenario:issue-6360/image-ownership
 statement: Implicit CLI works under the image allowance and refuses a foreign owner with unrelated input.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture foreign "$d" && env PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' "$d/repo/scripts/check-adr"` 0, usual count. Repeat replacing '*' with /other, then separately omitting GIT_CONFIG_VALUE_0, for 2 FAILED, no clean output.
 steps: |
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture foreign "$d"
     env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' "$d/repo/scripts/check-adr"
     env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/other "$d/repo/scripts/check-adr"
     env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory  "$d/repo/scripts/check-adr"
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Only the wildcard allowance passes the foreign ownership fixture.
-    observed_at_record: Wildcard exited 0 with matches and rows. /other and unset each gave 2 FAILED dubious ownership without a clean summary.
-    repro_handle: d=$(mktemp -d)
+    expected: Only wildcard safe.directory passes. Unrelated or omitted value returns 2 FAILED without clean output.
+    observed_at_record: Wildcard returned 0 with 3 records and 3 rows. Both controls returned 2 FAILED with dubious ownership and no success output.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture foreign "$d"
+        env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' "$d/repo/scripts/check-adr"
+        env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/other "$d/repo/scripts/check-adr"
+        env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory  "$d/repo/scripts/check-adr"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

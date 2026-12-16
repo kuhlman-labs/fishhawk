@@ -1,8 +1,10 @@
 id: scenario:issue-6360/rejected-relations
 statement: CLI accepts retained proposals and quoted older acceptance but refuses any rejection effects.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture rejected "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0, rejected date only. Repeat with reject-amends, reject-supersedes, reject-reciprocal, reject-reciprocal-super, reject-status for 1 C-d4-relations naming field or partner.
-steps: |-
-    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
+steps: |
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture rejected "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
@@ -10,26 +12,57 @@ steps: |-
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture reject-amends "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture reject-supersedes "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture reject-reciprocal "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture reject-reciprocal-super "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture reject-status "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
 assertions:
-    expected: Allow retained proposal and historical acceptance, reject all five effects.
-    observed_at_record: Rejected alone gave 0, ADR-901 rejected 2026-12-15 with three matches. All five negatives gave 1 C-d4-relations naming ADR-001 amended_by, ADR-002 superseded_by or required accepted status.
-    repro_handle: d=$(mktemp -d)
+    expected: Allow rejected proposal with quoted acceptance and no effects. Refuse all five relationship or status changes.
+    observed_at_record: Rejected returned 0, three occurrences and only rejected 2026-12-15 as disposition. All five negatives exited 1 C-d4-relations naming 001 amended_by, 002 superseded_by or 002 expected accepted status.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture rejected "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-amends "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-supersedes "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-reciprocal "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-reciprocal-super "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-status "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

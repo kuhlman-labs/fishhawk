@@ -2,18 +2,25 @@ id: scenario:issue-6360/ordinary-parity
 statement: The CLI passes the live tree and reports the Records count except on explicit default skip.
 verify_hint: CLI `scripts/check-adr`, `python3 -I scripts/check-adr docs/adr`, `scripts/check-adr --records-table docs/adr` each exit 0 with same total, matching rows on first and last, explicit skip only in middle, no proof output.
 steps: |
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     scripts/check-adr
     python3 -I scripts/check-adr docs/adr
     scripts/check-adr --records-table docs/adr
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Three clean 168 totals, 168 rows on first and last, middle skips, no proof.
-    observed_at_record: All three exited 0 with 168 records. Default and opted-in reported 168 rows. Only explicit docs/adr without flag skipped. No proof output.
-    repro_handle: scripts/check-adr
+    expected: Three clean totals of 168. Only the explicit directory without table opt-in skips. No proof output.
+    observed_at_record: All exited 0 with 168 records and no proof. Default and --records-table each reported 168 matching rows. Only the isolated Python explicit directory skipped.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        scripts/check-adr
+        python3 -I scripts/check-adr docs/adr
+        scripts/check-adr --records-table docs/adr
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

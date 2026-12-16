@@ -1,27 +1,44 @@
 id: scenario:issue-6360/index-refusal
 statement: CLI writes empty supersedes and omits amends on rejection. Quote failure preserves the old index.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture rejected "$d" && printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json" && scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0, wrote. `cmp "$d/expected-index.json" "$d/nested/records/index.json"` exits 0. Repeat setup and invocation with one-byte for 1 C-d4-quote and `cmp "$d/sentinel" "$d/nested/records/index.json"` exit 0.
-steps: |-
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+steps: |
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture rejected "$d"
     printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json"
     scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     cmp "$d/expected-index.json" "$d/nested/records/index.json"
+    cat "$d/nested/records/index.json"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture one-byte "$d"
     printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json"
     scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     cmp "$d/sentinel" "$d/nested/records/index.json"
-     Inspect rejected index.json record ADR-901 for supersedes and amends.
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
+    cat "$d/nested/records/index.json"
 assertions:
-    expected: Rejection writes empty effects. Invalid quote leaves sentinel intact.
-    observed_at_record: Rejected exited 0 and wrote expected bytes, ADR-901 supersedes [] with no amends. One-byte gave 1 C-d4-quote on block 2. Both cmp commands returned 0.
-    repro_handle: d=$(mktemp -d)
+    expected: Write rejected projection with empty supersedes and no amends. Leave sentinel untouched on quote failure.
+    observed_at_record: Rejected exited 0 and wrote the exact expected index. ADR-901 was rejected, supersedes was empty and amends absent. One-byte returned 1 C-d4-quote. Both cmp exits were 0.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture rejected "$d"
+        printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json"
+        scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cmp "$d/expected-index.json" "$d/nested/records/index.json"
+        cat "$d/nested/records/index.json"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture one-byte "$d"
+        printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json"
+        scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cmp "$d/sentinel" "$d/nested/records/index.json"
+        cat "$d/nested/records/index.json"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

@@ -2,7 +2,9 @@ id: scenario:issue-6360/default-inventory
 statement: Default CLI verifies established pairs and refuses missing, changed or unproven pairs.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture default-intact "$d" && "$d/repo/scripts/check-adr"` 0, matches, pin and table count. Repeat with default-erased, default-substitution, default-first and behind-baseline for 1 C-d4-expect naming both omissions, changed pin, required inputs or both omissions with B and update remedy.
 steps: |
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture default-intact "$d"
     "$d/repo/scripts/check-adr"
@@ -18,14 +20,31 @@ steps: |
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture behind-baseline "$d"
     "$d/repo/scripts/check-adr"
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Verify existing pairs, reject erasure, substitution, unproven first use and lag.
-    observed_at_record: Intact matched all three at 0afe21fc with 3 rows. Four refusals returned 1 C-d4-expect. Erasure and lag named both missing items, B d36f75 and integration of current main. Substitution named source_commit and first use required --proof.
-    repro_handle: d=$(mktemp -d)
+    expected: Verify established pairs and refuse erasure, pin substitution, unproven first use and lag with 1 C-d4-expect.
+    observed_at_record: Intact returned 0, three matches at 0afe21fc and 3 rows. All four negatives returned 1 C-d4-expect. Erasure and lag named both missing items, B d36f750a and integrating main or restoring omissions. Substitution named source_commit and first use required --proof.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture default-intact "$d"
+        "$d/repo/scripts/check-adr"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture default-erased "$d"
+        "$d/repo/scripts/check-adr"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture default-substitution "$d"
+        "$d/repo/scripts/check-adr"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture default-first "$d"
+        "$d/repo/scripts/check-adr"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture behind-baseline "$d"
+        "$d/repo/scripts/check-adr"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

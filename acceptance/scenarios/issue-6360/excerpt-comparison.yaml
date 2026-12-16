@@ -2,7 +2,9 @@ id: scenario:issue-6360/excerpt-comparison
 statement: CLI comparison exposes extra product excerpt text despite valid proof.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture indented "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0. Repeat with extra-decision and accepted. For each run `python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"` for 1 with extra prose on first two and 0 equality on last.
 steps: |
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture indented "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
@@ -15,14 +17,28 @@ steps: |
     scripts/test-adr-consolidations --fixture accepted "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Proof succeeds for all three. Excerpt comparison detects extra prose twice and equality once.
-    observed_at_record: Proof exits 0 throughout. Go excerpts retained Extra prose after indented Context and Decision addendum, both exit 1. Accepted compared equal at 475 bytes, exit 0.
-    repro_handle: d=$(mktemp -d)
+    expected: Proof passes three times. Comparison exposes two extra passages and one exact match.
+    observed_at_record: All proof exits 0. Indented Context and Decision addendum each returned 1 with Extra prose. Accepted returned 0, excerpt equal (475 bytes).
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture indented "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture extra-decision "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture accepted "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

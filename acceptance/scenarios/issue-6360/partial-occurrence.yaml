@@ -2,20 +2,31 @@ id: scenario:issue-6360/partial-occurrence
 statement: CLI reports partial occurrence and preserves source status and links.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture partial "$d" && scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0 with occurrence evidence only. Require `cmp "$d/expected-index.json" "$d/nested/records/index.json" && cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"` exit 0. Check empty target supersedes.
 steps: |
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture partial "$d"
     scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-    cmp "$d/expected-index.json" "$d/nested/records/index.json" && cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"
+    cmp "$d/expected-index.json" "$d/nested/records/index.json"
     cat "$d/nested/records/index.json"
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
+    cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"
 assertions:
-    expected: No inferred supersession or source edit from a partial passage.
-    observed_at_record: Exit 0 with occurrence evidence only. Both source and expected index cmp exited 0. ADR-901 supersedes [].
-    repro_handle: d=$(mktemp -d)
+    expected: Partial quotations establish occurrence only. Preserve source and expected index with no supersession.
+    observed_at_record: Exit 0 with two occurrence-only matches. Both cmp exits 0. Source 001 stayed accepted with empty links and target 901 had empty supersedes.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture partial "$d"
+        scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cmp "$d/expected-index.json" "$d/nested/records/index.json"
+        cat "$d/nested/records/index.json"
+        cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

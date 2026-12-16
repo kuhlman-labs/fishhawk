@@ -2,20 +2,33 @@ id: scenario:issue-6360/reviewed-draft
 statement: A draft-only change fails the CLI despite a matching final digest.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture accepted "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0. In same fixture `printf "\nDraft change\n" >> "$d/proof/drafts/901.md"` then `scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` must exit 1 C-d4-draft only, both blocks still match. Compare printed fixture tuple and unchanged final.
 steps: |
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture accepted "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-    shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; printf "\nDraft change\n" >> "$d/proof/drafts/901.md"; shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"
+    shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+    printf "\nDraft change\n" >> "$d/proof/drafts/901.md"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
+    shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
 assertions:
-    expected: Changing only the draft fails independently of the final hash.
-    observed_at_record: Clean 0 then 1 with C-d4-draft alone and all three occurrences still matched. Final and expectation SHA-256 values stayed unchanged.
-    repro_handle: d=$(mktemp -d)
+    expected: With final and expectation unchanged, modifying the draft alone must return 1 C-d4-draft only and retain all matches.
+    observed_at_record: Accepted went from 0 to 1 with only C-d4-draft. All three occurrences still matched. Record and expectation file SHA-256 values remained b1d57210 and 69984d0b respectively (prefixes).
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture accepted "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+        printf "\nDraft change\n" >> "$d/proof/drafts/901.md"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

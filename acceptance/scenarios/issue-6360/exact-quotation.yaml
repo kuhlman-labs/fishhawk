@@ -1,18 +1,50 @@
 id: scenario:issue-6360/exact-quotation
 statement: CLI refuses malformed citations, bad paths, changed bytes, paraphrase and prose.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture bad-json "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 1. Repeat with bad-id, wrong-parent, skipped-level, one-byte, indent, punctuation, paraphrase, prose. Require block 1 match, block 2 C-d4-citation/section/quote respectively or C-d4-block at prose.
-steps: |-
-    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
+steps: |
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture bad-json "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-    In nested/records/901-manual.md and proof/drafts/901.md under $d move the malformed citation line to replace citation 2, restoring citation 1 to > adr-quote: ADR-001 ["## Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+    python3 - "$d" bad-json <<'END'
+    from pathlib import Path
+    import sys,json,hashlib
+    d=Path(sys.argv[1]);a=d/'nested/records/901-manual.md'
+    for b in [a,d/'proof/drafts/901.md']:
+     s=b.read_text().splitlines(True)
+     i,j,_=[m for m,l in enumerate(s) if l.startswith('> adr-quote:')]
+     if sys.argv[2]=='repeat':s[j]='> adr-quote: ADR-001 ["## Recommendation","### Decision"]\n'
+     else:s[i],s[j]='> adr-quote: ADR-001 ["## Decision"]\n',s[i]
+     b.write_text(''.join(s))
+    for x in ['proof/expectations','nested/records/consolidations']:
+     b=d/x/'901.json';t=json.loads(b.read_text())
+     t['final_body_sha256']=hashlib.sha256(a.read_bytes().split(b'# ADR-901: Manual layout\n\n')[1]).hexdigest()
+     if sys.argv[2]=='repeat':t['source_commit']=(d/'base').read_text().strip()
+     b.write_text(json.dumps(t,indent=2)+'\n')
+    END
     cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture bad-id "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-    In nested/records/901-manual.md and proof/drafts/901.md under $d move the malformed citation line to replace citation 2, restoring citation 1 to > adr-quote: ADR-001 ["## Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+    python3 - "$d" bad-id <<'END'
+    from pathlib import Path
+    import sys,json,hashlib
+    d=Path(sys.argv[1]);a=d/'nested/records/901-manual.md'
+    for b in [a,d/'proof/drafts/901.md']:
+     s=b.read_text().splitlines(True)
+     i,j,_=[m for m,l in enumerate(s) if l.startswith('> adr-quote:')]
+     if sys.argv[2]=='repeat':s[j]='> adr-quote: ADR-001 ["## Recommendation","### Decision"]\n'
+     else:s[i],s[j]='> adr-quote: ADR-001 ["## Decision"]\n',s[i]
+     b.write_text(''.join(s))
+    for x in ['proof/expectations','nested/records/consolidations']:
+     b=d/x/'901.json';t=json.loads(b.read_text())
+     t['final_body_sha256']=hashlib.sha256(a.read_bytes().split(b'# ADR-901: Manual layout\n\n')[1]).hexdigest()
+     if sys.argv[2]=='repeat':t['source_commit']=(d/'base').read_text().strip()
+     b.write_text(json.dumps(t,indent=2)+'\n')
+    END
     cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     d=$(mktemp -d)
@@ -36,14 +68,79 @@ steps: |-
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture prose "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
 assertions:
-    expected: Reject invalid JSON and IDs, wrong paths, byte edits and prose while retaining unaffected matches.
-    observed_at_record: All exited 1. JSON and ID faults gave C-d4-citation on block 1 as planted and block 2 after relocation. Wrong parent and skipped level gave C-d4-section. Byte, indent, punctuation and paraphrase gave C-d4-quote on block 2 with 1 and 3 matched. Prose gave C-d4-block line 40.
-    repro_handle: d=$(mktemp -d)
+    expected: Reject bad syntax, wrong section paths, byte edits and prose while reporting independent matches.
+    observed_at_record: All negatives exited 1. Bad JSON and ID were planted in block 1, then moved to 2, each giving C-d4-citation with other blocks matched. Wrong parent and skipped level gave C-d4-section. Byte, indent, punctuation and paraphrase gave block 2 C-d4-quote with 1 and 3 matched. Prose gave C-d4-block line 40.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture bad-json "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        python3 - "$d" bad-json <<'END'
+        from pathlib import Path
+        import sys,json,hashlib
+        d=Path(sys.argv[1]);a=d/'nested/records/901-manual.md'
+        for b in [a,d/'proof/drafts/901.md']:
+         s=b.read_text().splitlines(True)
+         i,j,_=[m for m,l in enumerate(s) if l.startswith('> adr-quote:')]
+         if sys.argv[2]=='repeat':s[j]='> adr-quote: ADR-001 ["## Recommendation","### Decision"]\n'
+         else:s[i],s[j]='> adr-quote: ADR-001 ["## Decision"]\n',s[i]
+         b.write_text(''.join(s))
+        for x in ['proof/expectations','nested/records/consolidations']:
+         b=d/x/'901.json';t=json.loads(b.read_text())
+         t['final_body_sha256']=hashlib.sha256(a.read_bytes().split(b'# ADR-901: Manual layout\n\n')[1]).hexdigest()
+         if sys.argv[2]=='repeat':t['source_commit']=(d/'base').read_text().strip()
+         b.write_text(json.dumps(t,indent=2)+'\n')
+        END
+        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture bad-id "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        python3 - "$d" bad-id <<'END'
+        from pathlib import Path
+        import sys,json,hashlib
+        d=Path(sys.argv[1]);a=d/'nested/records/901-manual.md'
+        for b in [a,d/'proof/drafts/901.md']:
+         s=b.read_text().splitlines(True)
+         i,j,_=[m for m,l in enumerate(s) if l.startswith('> adr-quote:')]
+         if sys.argv[2]=='repeat':s[j]='> adr-quote: ADR-001 ["## Recommendation","### Decision"]\n'
+         else:s[i],s[j]='> adr-quote: ADR-001 ["## Decision"]\n',s[i]
+         b.write_text(''.join(s))
+        for x in ['proof/expectations','nested/records/consolidations']:
+         b=d/x/'901.json';t=json.loads(b.read_text())
+         t['final_body_sha256']=hashlib.sha256(a.read_bytes().split(b'# ADR-901: Manual layout\n\n')[1]).hexdigest()
+         if sys.argv[2]=='repeat':t['source_commit']=(d/'base').read_text().strip()
+         b.write_text(json.dumps(t,indent=2)+'\n')
+        END
+        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture wrong-parent "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture skipped-level "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture one-byte "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture indent "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture punctuation "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture paraphrase "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture prose "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

@@ -2,7 +2,9 @@ id: scenario:issue-6360/first-application
 statement: CLI refuses changed pre-application status, uncited body or links with unchanged quotes.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture first-status "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 1 C-d4-source with field, ID and pin. Repeat with first-body and first-links. Require 0 with unchanged and advanced at original pin.
 steps: |
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture first-status "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
@@ -18,14 +20,31 @@ steps: |
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture advanced "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Reject status, body or links changed before application, allow unchanged and advanced baselines.
-    observed_at_record: First three exited 1 C-d4-source on ADR-002 at 0afe21fc, naming proposed status, body H and amended_by respectively. Both positive cases matched all three at the original pin.
-    repro_handle: d=$(mktemp -d)
+    expected: Reject changes to status, body and links before first application. Unchanged and advanced baselines retain original pin.
+    observed_at_record: Three exits 1 C-d4-source on ADR-002 at 0afe21fc for B status proposed, body H and amended_by. Unchanged and advanced each exited 0 with three occurrences at the original pin.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture first-status "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture first-body "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture first-links "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture unchanged "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture advanced "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

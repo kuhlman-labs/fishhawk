@@ -2,7 +2,9 @@ id: scenario:issue-6360/pinned-history
 statement: CLI preserves historical proof across status-only supersession and distinguishes drift from missing proof.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture status-only "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0 naming original pin. Repeat with current-byte and missing-pin for 1 C-d4-drift and 1 C-d4-history respectively.
 steps: |
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture status-only "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
@@ -12,14 +14,25 @@ steps: |
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture missing-pin "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Distinguish permissible later status change from drift and unavailable history.
-    observed_at_record: Status-only passed at 0afe21fc. Current-byte gave 1 C-d4-drift on ADR-002. Missing-pin gave 1 C-d4-history missing commit.
-    repro_handle: d=$(mktemp -d)
+    expected: Keep historical proof through status change and distinguish drift from missing pin.
+    observed_at_record: Status-only exited 0 at 0afe21fc. Current-byte exited 1 C-d4-drift on ADR-002. Missing-pin exited 1 C-d4-history naming the missing commit.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture status-only "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture current-byte "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture missing-pin "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

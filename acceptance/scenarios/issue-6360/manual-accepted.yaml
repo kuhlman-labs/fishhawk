@@ -1,27 +1,90 @@
 id: scenario:issue-6360/manual-accepted
 statement: CLI reports all matches for escaped nested headings, Decision-like children, repeats and a nested list.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture accepted "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0, all ordinals and paths, accepted verdict/date, ID/count/pin/hash and table skip.
-steps: |-
-    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
+steps: |
+    From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+    cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+    export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture accepted "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture accepted "$d"
-    In history/docs/adr/001-source.md and nested/records/001-source.md under $d, insert ### Decision with a blank line and a copy of the title through byline passage including trailing blank line immediately before the existing ### Section.
-    git -C "$d/history" -c user.name=Fixture -c user.email=test@example.org commit -qam repeat && git -C "$d/history" rev-parse HEAD
-    Set $d/base and both source_commit values to the printed commit. In nested/records/901-manual.md and proof/drafts/901.md under $d change the second path to ["## Recommendation","### Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+    python3 - "$d" <<'END'
+    from pathlib import Path
+    import sys
+    d=Path(sys.argv[1])
+    for x in ['history/docs/adr','nested/records']:
+     a=d/x/'001-source.md'
+     s=a.read_text()
+     a.write_text(s.replace('### Section','### Decision\n\n'+s[s.index('Keep the title.'):s.index('## Decision')]+'### Section'))
+    END
+    git -C "$d/history" -c user.name=Fixture -c user.email=test@example.org commit -qam repeat && git -C "$d/history" rev-parse HEAD | tee "$d/base"
+    python3 - "$d" repeat <<'END'
+    from pathlib import Path
+    import sys,json,hashlib
+    d=Path(sys.argv[1]);a=d/'nested/records/901-manual.md'
+    for b in [a,d/'proof/drafts/901.md']:
+     s=b.read_text().splitlines(True)
+     i,j,_=[m for m,l in enumerate(s) if l.startswith('> adr-quote:')]
+     if sys.argv[2]=='repeat':s[j]='> adr-quote: ADR-001 ["## Recommendation","### Decision"]\n'
+     else:s[i],s[j]='> adr-quote: ADR-001 ["## Decision"]\n',s[i]
+     b.write_text(''.join(s))
+    for x in ['proof/expectations','nested/records/consolidations']:
+     b=d/x/'901.json';t=json.loads(b.read_text())
+     t['final_body_sha256']=hashlib.sha256(a.read_bytes().split(b'# ADR-901: Manual layout\n\n')[1]).hexdigest()
+     if sys.argv[2]=='repeat':t['source_commit']=(d/'base').read_text().strip()
+     b.write_text(json.dumps(t,indent=2)+'\n')
+    END
     cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-steps_carried_from: head 71c04f2bb756e7efe3579bfb18fc574772d90e84 recorded_at 2026-12-16T09:16:46Z
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
 assertions:
-    expected: Report all occurrences, escaped paths, repeated passage, nested list and manual proof tuple.
-    observed_at_record: 'Both exited 0 with table skip. Blocks 1 and 3 cite Decisions of 001 and 002. Block 2 matched the nested list under Recommendation and escaped Section “Résumé”, then the duplicated passage under ### Decision. ADR-901 accepted 2026-12-15, count 3, pin 0afe21fc and hash 0b6157fa matched the original tuple. Repinned variant matched its updated tuple.'
-    repro_handle: d=$(mktemp -d)
+    expected: Report every path and ordinal including escaped headings, repeated nested lists and Decision child, with accepted tuple and table skip.
+    observed_at_record: 'Both runs exited 0. Blocks 1 and 3 matched Decision in 001 and 002. Block 2 matched Recommendation then Section “Résumé” with the nested list, then the duplicated passage under ### Decision at the new pin. ADR-901 accepted 2026-12-15, count 3, original pin 0afe21fc and digest 0b6157fa matched fixture output. Explicit table comparison skipped.'
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture accepted "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture accepted "$d"
+        python3 - "$d" <<'END'
+        from pathlib import Path
+        import sys
+        d=Path(sys.argv[1])
+        for x in ['history/docs/adr','nested/records']:
+         a=d/x/'001-source.md'
+         s=a.read_text()
+         a.write_text(s.replace('### Section','### Decision\n\n'+s[s.index('Keep the title.'):s.index('## Decision')]+'### Section'))
+        END
+        git -C "$d/history" -c user.name=Fixture -c user.email=test@example.org commit -qam repeat && git -C "$d/history" rev-parse HEAD | tee "$d/base"
+        python3 - "$d" repeat <<'END'
+        from pathlib import Path
+        import sys,json,hashlib
+        d=Path(sys.argv[1]);a=d/'nested/records/901-manual.md'
+        for b in [a,d/'proof/drafts/901.md']:
+         s=b.read_text().splitlines(True)
+         i,j,_=[m for m,l in enumerate(s) if l.startswith('> adr-quote:')]
+         if sys.argv[2]=='repeat':s[j]='> adr-quote: ADR-001 ["## Recommendation","### Decision"]\n'
+         else:s[i],s[j]='> adr-quote: ADR-001 ["## Decision"]\n',s[i]
+         b.write_text(''.join(s))
+        for x in ['proof/expectations','nested/records/consolidations']:
+         b=d/x/'901.json';t=json.loads(b.read_text())
+         t['final_body_sha256']=hashlib.sha256(a.read_bytes().split(b'# ADR-901: Manual layout\n\n')[1]).hexdigest()
+         if sys.argv[2]=='repeat':t['source_commit']=(d/'base').read_text().strip()
+         b.write_text(json.dumps(t,indent=2)+'\n')
+        END
+        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z

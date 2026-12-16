@@ -18,13 +18,27 @@ steps: |-
     scripts/test-adr-consolidations --fixture accepted "$d"
     git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"; grep "Print the date" "$d/nested/records/901-manual.md"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+steps_carried_from: head 6d8a0fa98c026ea3884f4be33e12603a7c823c3a recorded_at 2026-12-16T14:13:22Z
 assertions:
-    expected: Reject a labelled accepted source lacking Decision acceptance even with exact quoted text.
-    observed_at_record: Pinned ADR-002 was labelled accepted and contained Print the date in UTC. Review wording gave 1 C-d4-source P C-accepted. Genuine acceptance at the same quote gave 0.
-    repro_handle: d=$(mktemp -d)
+    expected: Refuse a labelled accepted pinned source lacking acceptance wording even when its quote matches. Accept genuine wording.
+    observed_at_record: Pinned ADR-002 had status accepted and the same UTC sentence in both histories. Review-only wording returned 1 C-d4-source, P C-accepted on block 3. Explicit acceptance dated 2026-11-03 returned 0 with all matches.
+    repro_handle: |
+        From the sanctioned read-only candidate c52c25f770de1677721c2e8cb72b6b79f4214b1d run in Bash, capturing both streams and each exit code, continuing after negative controls.
+        cd /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe
+        export PYTHONDONTWRITEBYTECODE=1 GOPROXY=off GIT_OPTIONAL_LOCKS=0
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture source-no-acceptance "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        git -C "$d/history" show "$(cat "$d/base"):docs/adr/001-source.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture accepted "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        git -C "$d/history" show "$(cat "$d/base"):docs/adr/001-source.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: 6d8a0fa98c026ea3884f4be33e12603a7c823c3a
-    recorded_at: 2026-12-16T14:13:22Z
+    head_sha: c52c25f770de1677721c2e8cb72b6b79f4214b1d
+    recorded_at: 2026-12-16T14:58:13Z
