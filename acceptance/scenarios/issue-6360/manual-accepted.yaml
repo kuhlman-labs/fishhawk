@@ -2,25 +2,37 @@ id: scenario:issue-6360/manual-accepted
 statement: CLI reports all matches for escaped nested headings, Decision-like children, repeats and a nested list.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture accepted "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0, all ordinals and paths, accepted verdict/date, ID/count/pin/hash and table skip.
 steps: |-
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture accepted "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-    cat "$d/nested/records/"*.md "$d/nested/records/index.json"
-    git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
-     In a fresh accepted fixture insert ### Decision and a copy of the nested title/byline passage under ## Recommendation before its existing child in both history/docs/adr/001-source.md and nested/records/001-source.md. Commit only inside fixture history, set base and both JSON source_commit values to that commit. Change the second citation path to ["## Recommendation","### Decision"] in 901-manual.md and proof/drafts/901.md. For edited ADR-901 recompute final_body_sha256 over bytes after the title and following blank line through EOF in both $d/proof/expectations/901.json and $d/nested/records/consolidations/901.json, then repeat the proof command.
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture accepted "$d"
+    In history/docs/adr/001-source.md and nested/records/001-source.md under $d, insert ### Decision with a blank line and a copy of the title through byline passage including trailing blank line immediately before the existing ### Section.
+    git -C "$d/history" -c user.name=Fixture -c user.email=test@example.org commit -qam repeat && git -C "$d/history" rev-parse HEAD
+    Set $d/base and both source_commit values to the printed commit. In nested/records/901-manual.md and proof/drafts/901.md under $d change the second path to ["## Recommendation","### Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+    cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 assertions:
-    expected: Report every path and ordinal, escaped heading, list and repeated child occurrence, accepted tuple and explicit table skip.
-    observed_at_record: 'Exit 0. ADR-901 accepted 2026-12-15, count 3, pin 0afe21fc1967151449db24ed550c68860cf93a03, final_body_sha256 0b6157faf77d4ea8e71e05749df1ec13425724c2d4ca56b1a25061957c839407. Blocks 1 and 3 matched Decision in 001 and 002. Block 2 matched Recommendation / Section "Résumé" lines 5–8 with nested list. Table skipped. Added duplicate under ### Decision also matched its own path, lines 5–8.'
+    expected: Match all paths and ordinals, including nested and repeated text, with manual disposition and proof tuple.
+    observed_at_record: Both exited 0 with blocks 1–3, Decision for 001 and 002 and the escaped Résumé child under Recommendation for 001, lines 5–8 including the list. The repeated passage matched the requested Decision child. ADR-901 accepted 2026-12-15, count 3, fixture pin and digest matched, table skipped.
     repro_handle: |-
+        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
         d=$(mktemp -d)
         scripts/test-adr-consolidations --fixture accepted "$d"
         scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        cat "$d/nested/records/"*.md "$d/nested/records/index.json"
-        git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture accepted "$d"
+        In history/docs/adr/001-source.md and nested/records/001-source.md under $d, insert ### Decision with a blank line and a copy of the title through byline passage including trailing blank line immediately before the existing ### Section.
+        git -C "$d/history" -c user.name=Fixture -c user.email=test@example.org commit -qam repeat && git -C "$d/history" rev-parse HEAD
+        Set $d/base and both source_commit values to the printed commit. In nested/records/901-manual.md and proof/drafts/901.md under $d change the second path to ["## Recommendation","### Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
-    recorded_at: 2026-12-16T08:32:26Z
+    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
+    recorded_at: 2026-12-16T09:16:46Z

@@ -8,18 +8,21 @@ steps: |
     scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     cmp "$d/expected-index.json" "$d/nested/records/index.json" && cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"
     cat "$d/nested/records/index.json"
+steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Partial occurrence must leave source unchanged and target supersedes empty.
-    observed_at_record: Exit 0, two occurrence evidence only matches. Both cmp checks 0. ADR-001 still accepted with empty links, ADR-901 supersedes [].
+    expected: Occurrence alone changes no links or status.
+    observed_at_record: Exit 0 with two occurrence-only matches. Index and 001 byte comparisons exited 0. Source remained accepted, target supersedes [] and no amendment.
     repro_handle: |-
+        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
         d=$(mktemp -d)
         scripts/test-adr-consolidations --fixture partial "$d"
         scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-        cmp "$d/expected-index.json" "$d/nested/records/index.json" && cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"
+        cmp "$d/expected-index.json" "$d/nested/records/index.json"
+        cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"
         cat "$d/nested/records/index.json"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
-    recorded_at: 2026-12-16T08:32:26Z
+    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
+    recorded_at: 2026-12-16T09:16:46Z

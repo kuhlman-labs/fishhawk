@@ -2,10 +2,11 @@ id: scenario:issue-6360/rejected-relations
 statement: CLI accepts retained proposals and quoted older acceptance but refuses any rejection effects.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture rejected "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0, rejected date only. Repeat with reject-amends, reject-supersedes, reject-reciprocal, reject-reciprocal-super, reject-status for 1 C-d4-relations naming field or partner.
 steps: |-
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture rejected "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture reject-amends "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
@@ -21,17 +22,33 @@ steps: |-
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture reject-status "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-     Read rejected nested/records/901-manual.md and compare quoted and current dates.
 assertions:
-    expected: Retain rejected proposals with historical acceptance but reject each effect with C-d4-relations.
-    observed_at_record: Rejected 0, only rejected 2026-12-15 reported despite quoted acceptance and retained proposals. Five mutations exited 1 C-d4-relations naming ADR-001 amended_by, ADR-002 superseded_by or expected accepted status.
+    expected: Keep proposal and historical quote without enacting any effects.
+    observed_at_record: Rejected exited 0 with only rejected 2026-12-15 as disposition. All five controls exited 1 C-d4-relations naming 001 amended_by, 002 superseded_by or 002 expected accepted.
     repro_handle: |-
+        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
         d=$(mktemp -d)
         scripts/test-adr-consolidations --fixture rejected "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"; git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-amends "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-supersedes "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-reciprocal "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-reciprocal-super "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture reject-status "$d"
         scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
-    recorded_at: 2026-12-16T08:32:26Z
+    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
+    recorded_at: 2026-12-16T09:16:46Z

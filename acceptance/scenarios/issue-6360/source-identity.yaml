@@ -2,24 +2,47 @@ id: scenario:issue-6360/source-identity
 statement: CLI names missing and invented pinned sources despite matching passages elsewhere.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture missing-source "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 1 block 2 C-d4-source, ID, pin, reason and block 1 match. Repeat with invented-source.
 steps: |-
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture missing-source "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture invented-source "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-     In each fixture swap the complete second and third citation and quote groups, leaving headings in place, in nested/records/901-manual.md and proof/drafts/901.md. For edited ADR-901 recompute final_body_sha256 over bytes after the title and following blank line through EOF in both $d/proof/expectations/901.json and $d/nested/records/consolidations/901.json, then repeat the proof command.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture missing-source "$d"
+    In $d/nested/records/901-manual.md and $d/proof/drafts/901.md move the #### Date section including its quote before citation 2. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+    cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture invented-source "$d"
+    In $d/nested/records/901-manual.md and $d/proof/drafts/901.md move the #### Date section including its quote before citation 2. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+    cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 assertions:
-    expected: Identify missing and invented source by ID, pin and reason even with other matches.
-    observed_at_record: Both 1 C-d4-source, ADR-002 at 598302b3 and ADR-777 at 0afe21fc, P missing record. Fixtures cite these at block 3 with blocks 1 and 2 matched. After swapping quotes 2 and 3 the failures followed block 2 with 1 and 3 matched.
+    expected: Reject missing or invented pinned identities despite available text.
+    observed_at_record: Both exited 1 C-d4-source naming ADR-002 at 598302b3 or ADR-777 at 0afe21fc and P missing record. Fault followed block 3 to block 2 with block 1 matching.
     repro_handle: |-
+        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
         d=$(mktemp -d)
         scripts/test-adr-consolidations --fixture missing-source "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture invented-source "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture missing-source "$d"
+        In $d/nested/records/901-manual.md and $d/proof/drafts/901.md move the #### Date section including its quote before citation 2. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+        cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture invented-source "$d"
+        In $d/nested/records/901-manual.md and $d/proof/drafts/901.md move the #### Date section including its quote before citation 2. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+        cat "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; git -C "$d/history" show "$(cat "$d/base"):docs/adr/002-date.md"
         scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
-    recorded_at: 2026-12-16T08:32:26Z
+    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
+    recorded_at: 2026-12-16T09:16:46Z

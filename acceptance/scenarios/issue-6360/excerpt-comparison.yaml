@@ -15,17 +15,27 @@ steps: |
     scripts/test-adr-consolidations --fixture accepted "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Proof succeeds for all. Only indented and extra-decision expose extra Go prose, accepted compares equal.
-    observed_at_record: All proofs 0. Comparisons 1 and 1 with Extra prose. after indented Context or Decision addendum only in Go. Accepted 0 equal at 475 bytes.
+    expected: Valid proofs with extra Go excerpt prose differ, accepted compares equal.
+    observed_at_record: Proof exited 0 for all three. Comparisons exited 1 showing Extra prose under indented Context and Decision addendum, then 0 equal at 475 bytes.
     repro_handle: |-
+        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
         d=$(mktemp -d)
         scripts/test-adr-consolidations --fixture indented "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture extra-decision "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture accepted "$d"
         scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
         python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
-    recorded_at: 2026-12-16T08:32:26Z
+    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
+    recorded_at: 2026-12-16T09:16:46Z

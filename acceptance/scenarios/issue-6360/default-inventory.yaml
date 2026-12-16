@@ -18,16 +18,30 @@ steps: |
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture behind-baseline "$d"
     "$d/repo/scripts/check-adr"
+steps_carried_from: head d121c1bd4f9293ca53d9f044809dcf2518d38446 recorded_at 2026-12-16T08:32:26Z
 assertions:
-    expected: Intact pair matches, omissions, substitutions and unproven first application refused. Behind branch names B and remedy.
-    observed_at_record: Intact 0 with 3 matches, 0afe21fc and 3 rows. Four refusals 1 C-d4-expect. Erased and behind both named B d36f750, missing ADR-901 record and companion, integrate main or restore. Substitution named source_commit. First required --proof.
+    expected: Check established pairs, omissions, substitutions, new pairs and baseline lag.
+    observed_at_record: Intact returned 0 with three matches at 0afe21fc and three rows. Four exits 1 C-d4-expect identified missing record and companion, changed source_commit, required --proof, or both omissions with B d36f750a and integration guidance.
     repro_handle: |-
+        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
         d=$(mktemp -d)
         scripts/test-adr-consolidations --fixture default-intact "$d"
+        "$d/repo/scripts/check-adr"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture default-erased "$d"
+        "$d/repo/scripts/check-adr"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture default-substitution "$d"
+        "$d/repo/scripts/check-adr"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture default-first "$d"
+        "$d/repo/scripts/check-adr"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture behind-baseline "$d"
         "$d/repo/scripts/check-adr"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
-    recorded_at: 2026-12-16T08:32:26Z
+    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
+    recorded_at: 2026-12-16T09:16:46Z

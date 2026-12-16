@@ -2,12 +2,18 @@ id: scenario:issue-6360/exact-quotation
 statement: CLI refuses malformed citations, bad paths, changed bytes, paraphrase and prose.
 verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture bad-json "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 1. Repeat with bad-id, wrong-parent, skipped-level, one-byte, indent, punctuation, paraphrase, prose. Require block 1 match, block 2 C-d4-citation/section/quote respectively or C-d4-block at prose.
 steps: |-
-    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture bad-json "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    In nested/records/901-manual.md and proof/drafts/901.md under $d move the malformed citation line to replace citation 2, restoring citation 1 to > adr-quote: ADR-001 ["## Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+    cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture bad-id "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    In nested/records/901-manual.md and proof/drafts/901.md under $d move the malformed citation line to replace citation 2, restoring citation 1 to > adr-quote: ADR-001 ["## Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+    cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture wrong-parent "$d"
@@ -30,17 +36,47 @@ steps: |-
     d=$(mktemp -d)
     scripts/test-adr-consolidations --fixture prose "$d"
     scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
-     For each malformed citation control restore the first citation to > adr-quote: ADR-001 ["## Decision"] and put its original malformed citation at block 2 in both nested/records/901-manual.md and proof/drafts/901.md. For edited ADR-901 recompute final_body_sha256 over bytes after the title and following blank line through EOF in both $d/proof/expectations/901.json and $d/nested/records/consolidations/901.json, then repeat the proof command.
 assertions:
-    expected: Reject citation, section, quote and prose faults independently and match untouched blocks.
-    observed_at_record: All nine exited 1. bad-json and bad-id plant block 1, correctly C-d4-citation with matches 2 and 3. Moving each fault to 2 gave C-d4-citation at 2 with 1 and 3 matching. Wrong parent and skipped level gave C-d4-section at 2. Byte, indent, punctuation and paraphrase gave C-d4-quote at 2 with 1 and 3 matching. Prose gave C-d4-block line 40.
+    expected: Reject malformed citations, paths, changed text and free prose while matching unaffected blocks.
+    observed_at_record: All returned 1. C-d4-citation followed malformed JSON and ID from block 1 to block 2. Both paths gave C-d4-section. Byte, whitespace, punctuation and paraphrase gave C-d4-quote on block 2 with 1 and 3 matching. Prose gave C-d4-block at line 40.
     repro_handle: |-
+        From the sanctioned read-only candidate 71c04f2bb756e7efe3579bfb18fc574772d90e84 at /tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe, use scratch outputs only. Run in order, continuing after negatives. Capture both streams and exit codes.
         d=$(mktemp -d)
         scripts/test-adr-consolidations --fixture bad-json "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        In nested/records/901-manual.md and proof/drafts/901.md under $d move the malformed citation line to replace citation 2, restoring citation 1 to > adr-quote: ADR-001 ["## Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture bad-id "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        In nested/records/901-manual.md and proof/drafts/901.md under $d move the malformed citation line to replace citation 2, restoring citation 1 to > adr-quote: ADR-001 ["## Decision"]. Recompute final_body_sha256 on bytes after the ADR-901 title and following blank line through EOF in proof/expectations/901.json and nested/records/consolidations/901.json under $d.
+        cat "$d/nested/records/901-manual.md" "$d/proof/expectations/901.json"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture wrong-parent "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture skipped-level "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture one-byte "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture indent "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture punctuation "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture paraphrase "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture prose "$d"
         scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
 origin:
     issue: 6360
     pr: 6392
     run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
-    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
-    recorded_at: 2026-12-16T08:32:26Z
+    head_sha: 71c04f2bb756e7efe3579bfb18fc574772d90e84
+    recorded_at: 2026-12-16T09:16:46Z
