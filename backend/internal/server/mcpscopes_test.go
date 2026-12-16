@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -44,7 +45,7 @@ func TestMCPToolScopeTable_CoversRegistry(t *testing.T) {
 
 // TestMCPToolScopeTable_VocabularyIsNotParallel pins every anyOf member to a
 // scope this product already speaks: the ratified operator vocabulary
-// (oauthas.SupportedScopes, #2391), the three run-bound fhm_ scopes
+// (oauthas.SupportedScopes, #2391), the run-bound fhm_ scopes
 // (mcptoken.go), or a named constant an existing handler enforces. Without it
 // a typo ("write:stage") or an invented MCP-only scope would silently make a
 // tool unreachable for every real token.
@@ -56,6 +57,7 @@ func TestMCPToolScopeTable_VocabularyIsNotParallel(t *testing.T) {
 	allowed[scopeRunBoundRead] = "run-bound fhm_ scope (mcptoken.go)"
 	allowed[scopeRunBoundRetry] = "run-bound fhm_ scope (mcptoken.go)"
 	allowed[scopeRunBoundScopeAmendments] = "run-bound fhm_ scope (mcptoken.go)"
+	allowed[scopeRunBoundPlanDefects] = "run-bound REST scope (mcptoken.go)"
 	allowed[scopeRunBoundMessages] = "run-bound fhm_ scope (mcptoken.go)"
 	allowed[scopeGateViewRead] = "named constant (gateview.go)"
 	allowed[scopeAuditExport] = "named constant (audit_export.go)"
@@ -128,7 +130,8 @@ func TestMCPToolScopeRule_SatisfiedBy(t *testing.T) {
 // TestMCPToolScopeTable_RunBoundAgentLoopIntact is the fhm_ NON-REGRESSION
 // assertion. A run-bound token carries ONLY mcp:read (+write:retries when the
 // stage sets executor.agent_self_retry, +write:scope-amendments on implement
-// stages, +write:messages on plan and review stages). Every tool the in-run agent actually calls must remain reachable
+// stages, +write:plan-defects on bound implement attempts, +write:messages
+// on plan and review stages). Every in-run tool must remain reachable
 // with exactly that scope set, or this gate breaks the agent loop with no
 // compile error and no failing REST test.
 func TestMCPToolScopeTable_RunBoundAgentLoopIntact(t *testing.T) {
@@ -136,6 +139,16 @@ func TestMCPToolScopeTable_RunBoundAgentLoopIntact(t *testing.T) {
 		Subject: "mcp:run:22222222-2222-2222-2222-222222222222",
 		TokenID: "tok",
 		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments},
+	}
+	reporter := selfRetryImplement
+	reporter.Scopes = append(slices.Clone(reporter.Scopes), scopeRunBoundPlanDefects)
+	if scopeRunBoundPlanDefects != "write:plan-defects" || slices.Contains(oauthas.SupportedScopes, scopeRunBoundPlanDefects) {
+		t.Error("plan defect scope must remain run-bound and REST-only (mcptoken.go, server/docs/auth.md, docs/api/v0.md)")
+	}
+	for name, rule := range mcpToolScopes {
+		if slices.Contains(rule.anyOf, scopeRunBoundPlanDefects) {
+			t.Errorf("%s consumes REST-only write:plan-defects", name)
+		}
 	}
 	// The plan/review arm of the issued vocabulary: write:messages replaces
 	// write:scope-amendments (mcptoken.go mints each for disjoint stage types).
@@ -159,7 +172,7 @@ func TestMCPToolScopeTable_RunBoundAgentLoopIntact(t *testing.T) {
 			t.Errorf("%s: no table entry", tool)
 			continue
 		}
-		for _, id := range []Identity{selfRetryImplement, selfRetryPlanReview} {
+		for _, id := range []Identity{selfRetryImplement, selfRetryPlanReview, reporter} {
 			if !rule.satisfiedBy(id) {
 				t.Errorf("%s: a run-bound self-retrying token (%s) is refused by the gate, "+
 					"but the REST endpoint admits it — this breaks the in-run agent loop",
@@ -200,7 +213,7 @@ func TestMCPToolScopeTable_MergeRecoveryPairRequiresWriteRuns(t *testing.T) {
 	runBound := Identity{
 		Subject: "mcp:run:33333333-3333-3333-3333-333333333333",
 		TokenID: "tok",
-		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 	}
 	// The operator identity the endpoints admit.
 	writeRunsOperator := Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"write:runs"}}
@@ -384,7 +397,7 @@ func TestMCPToolScopeTable_HandoverBriefMirrorsReadAudit(t *testing.T) {
 		{"write:approvals-only operator refused", Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"write:approvals"}}, false},
 		{"run-bound token refused", Identity{
 			Subject: "mcp:run:33333333-3333-3333-3333-333333333333", TokenID: "tok",
-			Scopes: []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+			Scopes: []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 		}, false},
 	}
 	for _, c := range cases {
@@ -506,7 +519,7 @@ func TestMCPToolScopeTable_CommsDispositionsMirrorsHandler(t *testing.T) {
 		{"write:stages+runs operator refused", Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"write:stages", "write:runs", "read:audit"}}, false},
 		{"run-bound token refused", Identity{
 			Subject: "mcp:run:55555555-5555-5555-5555-555555555555", TokenID: "tok",
-			Scopes: []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+			Scopes: []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 		}, false},
 	}
 	for _, c := range cases {
@@ -857,7 +870,7 @@ func TestMCPToolScopeTable_MergeWindowRequiresWriteRuns(t *testing.T) {
 	runBound := Identity{
 		Subject: "mcp:run:33333333-3333-3333-3333-333333333333",
 		TokenID: "tok",
-		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 	}
 	if rule.satisfiedBy(runBound) {
 		t.Errorf("a run-bound fhm_ token (%s) is ADMITTED, but the REST endpoints refuse it", strings.Join(runBound.Scopes, " "))
@@ -885,7 +898,7 @@ func TestMCPToolScopeTable_RecordEscapeRequiresWriteRuns(t *testing.T) {
 	runBound := Identity{
 		Subject: "mcp:run:33333333-3333-3333-3333-333333333333",
 		TokenID: "tok",
-		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 	}
 	if rule.satisfiedBy(runBound) {
 		t.Errorf("a run-bound fhm_ token (%s) is ADMITTED, but the REST endpoint refuses it", strings.Join(runBound.Scopes, " "))

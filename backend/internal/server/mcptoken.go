@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,17 +46,78 @@ type mcpTokenResponse struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// handleIssueMCPToken implements POST /v0/runs/{run_id}/mcp-token.
-// Mints a short-lived (TTL = mcptoken.DefaultTTL = 60min) bearer
-// token scoped to the run so the runner-side Claude Code agent
-// can call the MCP server's read-only tool surface mid-execution.
-//
-// Auth: same Ed25519 signing-key path the installation-token
-// endpoint uses (#197 / E5.X). The runner already issued a per-
-// run key at stage start and proves possession by signing the
-// request body. No bearer auth: the runner has no operator
-// credentials; the signing key is what binds the request to the
-// run.
+// CROSS-MODULE WIRE CONTRACT: upload.mcpTokenBindingRequest in
+// runner/internal/upload/upload.go. Only a complete tuple requests reporting.
+type mcpTokenBindingRequest struct {
+	StageID      string `json:"stage_id"`
+	StageAttempt string `json:"stage_attempt"`
+	BaseSHA      string `json:"base_sha"`
+}
+
+// decodeMCPTokenBinding consumes only verified bytes. Legacy objects can have
+// unrelated members. Once a reporting key occurs, every key must occur exactly
+// once. Walk decoded names so escaped duplicates and case variants cannot
+// overwrite a value through encoding/json's struct matching.
+func decodeMCPTokenBinding(body []byte) (*mcptoken.Binding, bool) {
+	if len(body) == 0 {
+		return nil, true
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
+		return nil, false
+	}
+	var req mcpTokenBindingRequest
+	fields := map[string]*string{
+		"stage_id":      &req.StageID,
+		"stage_attempt": &req.StageAttempt,
+		"base_sha":      &req.BaseSHA,
+	}
+	extra := false
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		name, _ := key.(string) // Token guarantees a string for object keys
+		dst, known := fields[name]
+		if !known {
+			extra = true
+			var ignored json.RawMessage
+			if dec.Decode(&ignored) != nil {
+				return nil, false
+			}
+			continue
+		}
+		if dec.Decode(dst) != nil {
+			return nil, false
+		}
+		delete(fields, name)
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	if len(fields) == 3 {
+		return nil, true
+	}
+	// Missing and null members retain their zero values and fail UUID
+	// parsing or Binding.Valid below.
+	if extra {
+		return nil, false
+	}
+	stageID, err := uuid.Parse(req.StageID)
+	if err != nil || len(req.StageID) != 36 {
+		return nil, false
+	}
+	b := &mcptoken.Binding{StageID: stageID, StageAttempt: req.StageAttempt, BaseSHA: strings.ToLower(req.BaseSHA)}
+	return b, b.Valid()
+}
+
+// handleIssueMCPToken mints the ordinary run grants and optionally a
+// dispatch-bound REST reporting grant. The signature attests the submitted
+// bytes, not Git state or process identity. It does not bypass adminWrite.
 //
 // Audit: a `mcp_token_issued` chain entry records the issuance.
 // Payload carries the token id + expiry + TTL — never the
@@ -70,8 +134,7 @@ func (s *Server) handleIssueMCPToken(w http.ResponseWriter, r *http.Request) {
 	runID, err := uuid.Parse(r.PathValue("run_id"))
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			"run_id must be a valid UUID",
-			map[string]any{"field": "run_id", "got": r.PathValue("run_id")})
+			"run_id must be a valid UUID", nil)
 		return
 	}
 
@@ -86,7 +149,7 @@ func (s *Server) handleIssueMCPToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"get run failed", map[string]any{"error": err.Error()})
+			"get run failed", nil)
 		return
 	}
 
@@ -94,15 +157,38 @@ func (s *Server) handleIssueMCPToken(w http.ResponseWriter, r *http.Request) {
 	// public key. Mirrors installation-token's Ed25519 path
 	// exactly — body signed by the per-run key the runner issued
 	// at stage start.
-	if !s.verifyMCPTokenSignature(w, r, runID) {
+	body, ok := s.verifyMCPTokenSignature(w, r, runID)
+	if !ok {
+		return
+	}
+	requested, valid := decodeMCPTokenBinding(body)
+	if !valid {
+		s.writeError(w, r, http.StatusBadRequest, "validation_failed", "invalid mcp-token request", nil)
 		return
 	}
 
-	// Determine scopes for the new token. Start with the baseline
-	// mcp:read and add write:retries when the executing stage's
-	// workflow spec sets executor.agent_self_retry: true.
+	// Resolve all grants from one ordered snapshot. The legacy fallback to
+	// a pending local stage (#1030) never qualifies for reporting.
+	stages, err := s.cfg.RunRepo.ListStagesForRun(r.Context(), runID)
+	if err != nil {
+		if requested != nil {
+			s.writeError(w, r, http.StatusServiceUnavailable, "plan_defect_binding_unavailable", "cannot read stage snapshot", nil)
+			return
+		}
+		s.cfg.Logger.WarnContext(r.Context(), "list stages for mcp token scopes failed", "run_id", runID)
+		stages = nil
+	}
+	active := activeOrNextStage(stages)
+	var binding *mcptoken.Binding
+	if requested != nil {
+		binding = matchPlanDefectAttempt(runRow, active, *requested)
+		if binding == nil {
+			s.writePlanDefectAttemptMismatch(w, r)
+			return
+		}
+	}
 	scopes := []string{"mcp:read"}
-	if agentSelfRetry := s.resolveAgentSelfRetry(r, runRow); agentSelfRetry {
+	if s.resolveAgentSelfRetry(r, runRow, active) {
 		scopes = append(scopes, "write:retries")
 	}
 	// Implement-stage tokens always carry write:scope-amendments
@@ -111,9 +197,12 @@ func (s *Server) handleIssueMCPToken(w http.ResponseWriter, r *http.Request) {
 	// can file mid-stage scope amendment requests. The scope only
 	// admits requesting: the decision endpoint requires write:stages
 	// and rejects run-bound tokens outright.
-	stageType := s.resolveExecutingStageType(r, runRow)
+	stageType := resolveExecutingStageType(active)
 	if stageType == run.StageTypeImplement {
 		scopes = append(scopes, "write:scope-amendments")
+		if binding != nil {
+			scopes = append(scopes, "write:plan-defects")
+		}
 	}
 	// write:messages (E77.3 / #3737, ADR-081 rule 3) is a POSITIVE allow-list
 	// over the two stage types that consult and flag — plan and review — so a
@@ -128,13 +217,19 @@ func (s *Server) handleIssueMCPToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tok, err := s.cfg.MCPTokenRepo.Issue(r.Context(), mcptoken.IssueParams{
-		RunID:  runRow.ID,
-		TTL:    mcptoken.DefaultTTL,
-		Scopes: scopes,
+		RunID:     runRow.ID,
+		TTL:       mcptoken.DefaultTTL,
+		Scopes:    scopes,
+		Binding:   binding,
+		AccountID: runRow.AccountID,
 	})
+	if errors.Is(err, mcptoken.ErrAttemptMismatch) {
+		s.writePlanDefectAttemptMismatch(w, r)
+		return
+	}
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"issue mcp token failed", map[string]any{"error": err.Error()})
+			"issue mcp token failed", nil)
 		return
 	}
 
@@ -153,33 +248,31 @@ func (s *Server) handleIssueMCPToken(w http.ResponseWriter, r *http.Request) {
 // verifyMCPTokenSignature reads the X-Fishhawk-Signature header,
 // hashes the request body, and verifies via the run's stored
 // public key. On any failure it writes the appropriate error
-// response and returns false; the caller short-circuits. Mirrors
-// installation-token's verification path.
-func (s *Server) verifyMCPTokenSignature(w http.ResponseWriter, r *http.Request, runID uuid.UUID) bool {
+// response. On success it returns the exact signed bytes.
+func (s *Server) verifyMCPTokenSignature(w http.ResponseWriter, r *http.Request, runID uuid.UUID) ([]byte, bool) {
 	sigHeader := r.Header.Get("X-Fishhawk-Signature")
 	if sigHeader == "" {
 		s.writeError(w, r, http.StatusUnauthorized, "auth_required",
 			"X-Fishhawk-Signature (Ed25519) required", nil)
-		return false
+		return nil, false
 	}
 	signature, err := hex.DecodeString(sigHeader)
 	if err != nil {
 		s.writeError(w, r, http.StatusUnauthorized, "signature_invalid",
-			"X-Fishhawk-Signature is not valid hex",
-			map[string]any{"error": err.Error()})
-		return false
+			"X-Fishhawk-Signature is not valid hex", nil)
+		return nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxMCPTokenRequestBytes+1))
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			"could not read request body", map[string]any{"error": err.Error()})
-		return false
+			"could not read request body", nil)
+		return nil, false
 	}
 	if len(body) > maxMCPTokenRequestBytes {
 		s.writeError(w, r, http.StatusRequestEntityTooLarge, "body_too_large",
 			"request body exceeds size cap",
 			map[string]any{"limit_bytes": maxMCPTokenRequestBytes})
-		return false
+		return nil, false
 	}
 	message := signing.ComputeMessage(body)
 	if err := s.cfg.SigningRepo.Verify(r.Context(), runID, message, signature); err != nil {
@@ -195,11 +288,11 @@ func (s *Server) verifyMCPTokenSignature(w http.ResponseWriter, r *http.Request,
 				"signature does not match the run's stored public key", nil)
 		default:
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-				"signature verification failed", map[string]any{"error": err.Error()})
+				"signature verification failed", nil)
 		}
-		return false
+		return nil, false
 	}
-	return true
+	return body, true
 }
 
 func (s *Server) writeMCPTokenIssuedAudit(r *http.Request, runID uuid.UUID, tok *mcptoken.Token, scopes []string) {
@@ -264,59 +357,24 @@ func activeOrNextStage(stages []*run.Stage) *run.Stage {
 	return nil
 }
 
-// resolveExecutingStageType returns the type of the run's currently
-// dispatched/running stage, falling back to the run's next non-
-// terminal stage (the local-runner first-stage gap, #1030), or ""
-// when none is resolvable. Unlike resolveAgentSelfRetry it needs no
-// workflow spec — the stage row's own type is the signal — so the
-// write:scope-amendments grant is independent of spec parseability.
-func (s *Server) resolveExecutingStageType(r *http.Request, runRow *run.Run) run.StageType {
-	if s.cfg.RunRepo == nil {
-		return ""
-	}
-	stages, err := s.cfg.RunRepo.ListStagesForRun(r.Context(), runRow.ID)
-	if err != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"list stages for mcp token stage type failed",
-			slog.String("run_id", runRow.ID.String()),
-			slog.String("error", err.Error()))
-		return ""
-	}
-	st := activeOrNextStage(stages)
+// resolveExecutingStageType uses the active-or-next row even if the
+// workflow cannot be parsed. Only retries depend on the spec.
+func resolveExecutingStageType(st *run.Stage) run.StageType {
 	if st == nil {
 		return ""
 	}
 	return st.Type
 }
 
-// resolveAgentSelfRetry looks up the active-or-next stage for runRow
-// (same #1030 fallback as resolveExecutingStageType, so a
-// decomposition child's still-pending first stage resolves) and
-// checks whether executor.agent_self_retry is true in the workflow
-// spec. Returns false on any error (nil spec, missing stage, parse
-// failure) — the token is issued with baseline mcp:read scopes.
-func (s *Server) resolveAgentSelfRetry(r *http.Request, runRow *run.Run) bool {
-	if len(runRow.WorkflowSpec) == 0 || s.cfg.RunRepo == nil {
-		return false
-	}
-	stages, err := s.cfg.RunRepo.ListStagesForRun(r.Context(), runRow.ID)
-	if err != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"list stages for mcp token scopes failed",
-			slog.String("run_id", runRow.ID.String()),
-			slog.String("error", err.Error()))
-		return false
-	}
-	activeStage := activeOrNextStage(stages)
-	if activeStage == nil {
+func (s *Server) resolveAgentSelfRetry(r *http.Request, runRow *run.Run, activeStage *run.Stage) bool {
+	if len(runRow.WorkflowSpec) == 0 || activeStage == nil {
 		return false
 	}
 	parsed, parseErr := spec.ParseBytes(runRow.WorkflowSpec)
 	if parseErr != nil {
 		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
 			"parse workflow spec for mcp token scopes failed",
-			slog.String("run_id", runRow.ID.String()),
-			slog.String("error", parseErr.Error()))
+			slog.String("run_id", runRow.ID.String()))
 		return false
 	}
 	wf, ok := parsed.Workflows[runRow.WorkflowID]
@@ -324,4 +382,108 @@ func (s *Server) resolveAgentSelfRetry(r *http.Request, runRow *run.Run) bool {
 		return false
 	}
 	return wf.Stages[activeStage.Sequence-1].Executor.AgentSelfRetry
+}
+
+// matchPlanDefectAttempt is shared by mint and use. Only the starting
+// commit comes from the submitted tuple. Keep the attempt opaque.
+func matchPlanDefectAttempt(row *run.Run, active *run.Stage, b mcptoken.Binding) *mcptoken.Binding {
+	if row.State != run.StateRunning || active == nil || active.RunID != row.ID ||
+		active.Type != run.StageTypeImplement || active.ID != b.StageID ||
+		(active.State != run.StageStateDispatched && active.State != run.StageStateRunning) ||
+		active.DispatchedAt == nil || active.DispatchedAt.IsZero() {
+		return nil
+	}
+	attempt := run.StageAttemptToken(active.DispatchedAt)
+	if !b.MatchesAttempt(attempt) {
+		return nil
+	}
+	return &mcptoken.Binding{StageID: active.ID, StageAttempt: attempt, BaseSHA: b.BaseSHA}
+}
+
+func (s *Server) writePlanDefectAttemptMismatch(w http.ResponseWriter, r *http.Request) {
+	s.writeError(w, r, http.StatusConflict, "plan_defect_attempt_mismatch", "current implement attempt required", nil)
+}
+
+// planDefectAuthority pins the authenticated credential and dispatch for
+// revalidation by the writer. Bearer is only for redaction, never persistence.
+type planDefectAuthority struct {
+	TokenID      uuid.UUID
+	Subject      string
+	Bearer       string
+	Binding      mcptoken.Binding
+	DispatchedAt time.Time
+}
+
+// planDefectBearerPreflight runs after account ownership is checked and
+// before reading the report. A nil result means a refusal has been written.
+func (s *Server) planDefectBearerPreflight(w http.ResponseWriter, r *http.Request, row *run.Run, id Identity) *planDefectAuthority {
+	if s.cfg.MCPTokenRepo == nil || s.cfg.RunRepo == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, "plan_defect_unconfigured", "reporting requires token and run stores", nil)
+		return nil
+	}
+	if id.IsAnonymous() {
+		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "authentication required", nil)
+		return nil
+	}
+	bearer, _ := tokenFromHeader(r)
+	tokenID, err := uuid.Parse(id.TokenID)
+	runID, _ := runBoundTokenRunID(id) // uuid.Nil for non-run subjects
+	if !mcptoken.HasPrefix(bearer) || runID == uuid.Nil || err != nil || tokenID == uuid.Nil {
+		s.writeError(w, r, http.StatusForbidden, "agent_token_required", "run-bound agent token required", nil)
+		return nil
+	}
+	if runID != row.ID {
+		s.writeError(w, r, http.StatusForbidden, "cross_run_plan_defect", "agent may only report for its own run", nil)
+		return nil
+	}
+	if !hasScope(id, scopeRunBoundPlanDefects) {
+		s.writeError(w, r, http.StatusForbidden, "insufficient_scope", "plan defect reporting scope required", nil)
+		return nil
+	}
+
+	tok, err := s.cfg.MCPTokenRepo.GetByID(r.Context(), tokenID)
+	if errors.Is(err, mcptoken.ErrNotFound) || errors.Is(err, mcptoken.ErrExpired) {
+		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "agent token no longer active", nil)
+		return nil
+	}
+	if err != nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "token lookup failed", nil)
+		return nil
+	}
+	if tok == nil || tok.IsRevoked() || !tok.ExpiresAt.After(time.Now()) {
+		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "agent token no longer active", nil)
+		return nil
+	}
+	if tok.ID != tokenID || tok.RunID != runID {
+		s.writeError(w, r, http.StatusForbidden, "agent_token_required", "agent token identity mismatch", nil)
+		return nil
+	}
+	if !slices.Contains(tok.Scopes, scopeRunBoundPlanDefects) {
+		s.writeError(w, r, http.StatusForbidden, "insufficient_scope", "plan defect reporting scope required", nil)
+		return nil
+	}
+	if tok.Binding == nil {
+		s.writePlanDefectAttemptMismatch(w, r)
+		return nil
+	}
+	stored := *tok.Binding
+	if !stored.Valid() {
+		s.writePlanDefectAttemptMismatch(w, r)
+		return nil
+	}
+	stages, err := s.cfg.RunRepo.ListStagesForRun(r.Context(), runID)
+	if err != nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "stage lookup failed", nil)
+		return nil
+	}
+	active := activeOrNextStage(stages)
+	binding := matchPlanDefectAttempt(row, active, stored)
+	if binding == nil {
+		s.writePlanDefectAttemptMismatch(w, r)
+		return nil
+	}
+	return &planDefectAuthority{
+		TokenID: tokenID, Subject: id.Subject, Bearer: bearer,
+		Binding: *binding, DispatchedAt: *active.DispatchedAt,
+	}
 }

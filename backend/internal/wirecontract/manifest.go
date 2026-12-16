@@ -87,6 +87,7 @@ const (
 	// the manifest row is what guards it.
 	specialistJobGo    = "backend/internal/server/specialist_job.go"
 	specialistJobPkgGo = "backend/internal/specialistjob/specialistjob.go"
+	mcpTokenGo         = "backend/internal/server/mcptoken.go"
 	// stageProgressGo holds the backend's decoder for the runner's
 	// stage-progress heartbeat (#2541, phase fields #4023).
 	stageProgressGo = "backend/internal/server/stage_progress.go"
@@ -97,11 +98,8 @@ const (
 	runnerBundleGo = "runner/internal/bundle/bundle.go"
 )
 
-// SeedManifest is the repo's cross-module wire contract manifest. Verified
-// GREEN ON ARRIVAL against the current tree (the six ModeExact pairs are
-// byte-equal today including options; the four ModeSubset consumers are name
-// subsets of their emitters). A drift at test time means the guard found a real
-// divergence — report it, do not weaken the check.
+// SeedManifest names the cross-module JSON pairs. Exact leaves must
+// agree on names and options. Subset consumers may omit emitter fields.
 func SeedManifest() Manifest {
 	return Manifest{
 		Pairs: []Pair{
@@ -493,6 +491,12 @@ func SeedManifest() Manifest {
 				Mode:     ModeExact,
 			},
 			{
+				Name: "mcp_token_binding", Anchor: "#6241",
+				Emitter:  Endpoint{File: uploadFile, Type: "mcpTokenBindingRequest"},
+				Consumer: Endpoint{File: mcpTokenGo, Type: "mcpTokenBindingRequest"},
+				Mode:     ModeExact,
+			},
+			{
 				// The runner's stage-progress heartbeat (#2541), carrying the
 				// optional agent/gate phase fields (#4023). ModeExact: a flat
 				// leaf the backend decodes under DisallowUnknownFields, so a
@@ -548,6 +552,7 @@ func SeedManifest() Manifest {
 			bundleGo,
 			specialistJobGo,
 			specialistJobPkgGo,
+			mcpTokenGo,
 			stageProgressGo,
 			traceGo,
 			runnerBundleGo,
