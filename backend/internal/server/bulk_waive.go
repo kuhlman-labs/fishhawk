@@ -45,12 +45,19 @@ type bulkWaiveRequest struct {
 // the SINGLE path's vocabulary (concern_waive_conflict / audit_append_failed /
 // internal_error) so an operator reads one code set across both verbs.
 type bulkWaiveItemResult struct {
-	ConcernID   string `json:"concern_id"`
-	Applied     bool   `json:"applied"`
-	State       string `json:"state,omitempty"`
-	StateReason string `json:"state_reason,omitempty"`
-	ErrorCode   string `json:"error_code,omitempty"`
-	Error       string `json:"error,omitempty"`
+	ConcernID   string             `json:"concern_id"`
+	FixupRef    *bulkWaiveFixupRef `json:"fixup_ref,omitempty"`
+	Applied     bool               `json:"applied"`
+	State       string             `json:"state,omitempty"`
+	StateReason string             `json:"state_reason,omitempty"`
+	ErrorCode   string             `json:"error_code,omitempty"`
+	Error       string             `json:"error,omitempty"`
+}
+
+// Link to the batch's fixup_refs without repeating actor labels on each item.
+type bulkWaiveFixupRef struct {
+	StageID         uuid.UUID `json:"stage_id"`
+	TriggerSequence int64     `json:"trigger_sequence"`
 }
 
 // bulkWaiveResponse is the 200 body. Waived counts Results with applied==true
@@ -58,6 +65,9 @@ type bulkWaiveItemResult struct {
 // fails reports waived=2 / failed=1 with Results carrying
 // [applied=true, applied=false, applied=true] in REQUEST order.
 type bulkWaiveResponse struct {
+	waiveFixupObservation
+	AffectedConcernIDs []uuid.UUID `json:"affected_concern_ids,omitempty"`
+
 	RunID   string                `json:"run_id"`
 	Reason  string                `json:"reason"`
 	Waived  int                   `json:"waived"`
@@ -287,13 +297,22 @@ func (s *Server) handleBulkWaiveConcerns(w http.ResponseWriter, r *http.Request)
 	shadow := s.captureDelegationShadow(r.Context(), runID, delegation.ActionWaive, subject, reqBody.Delegated)
 	var waivedIDs []uuid.UUID
 
+	advisory := s.sampleFixupAdvisory(r.Context(), runID).forConcerns(rows...)
 	resp := bulkWaiveResponse{
+		waiveFixupObservation: advisory.waiveObservation(),
+
 		RunID:   runID.String(),
 		Reason:  reqBody.Reason,
 		Results: make([]bulkWaiveItemResult, 0, len(rows)),
 	}
 	for _, row := range rows {
 		item := bulkWaiveItemResult{ConcernID: row.ID.String()}
+		// A failed item was still targeted. Keep confirmed matches in request
+		// order, independently of which dispositions end up in waivedIDs.
+		if ref := advisory.match(row); ref != nil {
+			item.FixupRef = &bulkWaiveFixupRef{StageID: ref.StageID, TriggerSequence: ref.TriggerSequence}
+			resp.AffectedConcernIDs = append(resp.AffectedConcernIDs, row.ID)
+		}
 		updated, aerr := s.applyConcernWaive(r.Context(), row, reqBody.Reason, subject, actorKind, delegatedRule, true, judgementBulk, judgement, tradeoffCost)
 		if aerr != nil {
 			item.Error = aerr.Error()

@@ -275,7 +275,7 @@ func (s *Server) writeMergeQueuePromoteError(w http.ResponseWriter, r *http.Requ
 		}
 		details["next_step"] = next
 		s.writeError(w, r, http.StatusConflict, mqPromoteCodeEntryYielded,
-			fmt.Sprintf("the run's merge-queue entry has yielded its place and admission skips it until the yield clears; take its next_step (%s) first, then promote", next), details)
+			fmt.Sprintf("the run's merge-queue entry has yielded its place and admission skips it until the yield clears. %sTake its next_step (%s) first, then promote", mergeYieldApprovalAdvice(next), next), details)
 	case errors.Is(err, mergequeue.ErrNotQueued):
 		s.writeError(w, r, http.StatusConflict, mqPromoteCodeNotQueued,
 			"the run has no held merge-queue entry (it was never queued, or its entry settled); queue it with fishhawk_merge_run, then promote", details)

@@ -1,0 +1,14 @@
+id: scenario:issue-5762/warn-before-approval
+statement: Before recommending PR approval Fishhawk warns that a queued or running fix-up can move the head.
+verify_hint: Use route-visible's implement-running HTTP recipe on with-running-fixup. Inspect fixup_warning on fishhawk_get_gate_view and fishhawk_get_run_status via POST /mcp. Check tools/list (Mcp-Method tools/list) for fresh gate, wait and refresh before PR approval or reapproval in gate, fishhawk_merge_run and fishhawk_vouch_commit descriptions.
+steps: GET /v0/dev/fixtures then POST /v0/dev/fixtures with {"scenario":"implement-running"}. Select with-running-fixup from runs. For each use its run_id R and stages.fixup-running or stages.fixup-queued when present. POST {} to /v0/runs/R/signing-key. For signed requests POST the exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key, then send those bytes with X-Fishhawk-Signature from signature. Signed POST {} to /v0/runs/R/mcp-token. Use token as bearer. POST /mcp JSON-RPC 2.0 with Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method equal to method and Mcp-Name equal to tool name or resource URI when applicable. Under params._meta use io.modelcontextprotocol/ keys protocolVersion 2026-07-28, clientCapabilities {} and clientInfo {"name":"acceptance","version":"1"}. Parse SSE data.result. GET /v0/runs/R/audit?category=stage_fixup_triggered, /v0/runs/R and /v0/runs/R/gate-view. Use tools/call fishhawk_get_gate_view and fishhawk_get_run_status with arguments.run_id R and audit_limit 1 on status. Compare gate_view and next_actions in parsed content[0].text and structuredContent with the REST fields, minted stage and ordered audit payload. Call tools/list with Mcp-Method tools/list and inspect fishhawk_get_gate_view, fishhawk_merge_run and fishhawk_vouch_commit descriptions for the order of advice.
+assertions:
+    expected: Warn of head movement and require fresh gate, settlement and head verification before approval or reapproval.
+    observed_at_record: Both MCP reads warned of head movement for trigger 66. Gate, merge and vouch descriptions all directed a fresh gate read, waiting, refreshing and verifying the head and rechecking the gate before approval or reapproval.
+    repro_handle: POST /v0/dev/fixtures implement-running, select with-running-fixup. Call tools/list with Mcp-Method tools/list and inspect fishhawk_get_gate_view, fishhawk_merge_run and fishhawk_vouch_commit descriptions for the order of advice.
+origin:
+    issue: 5762
+    pr: 6388
+    run_id: 5f529944-f512-4047-804c-97d27e27f6d6
+    head_sha: a3742480df4503e117032a5942f2c5a03ba2b019
+    recorded_at: 2026-12-15T19:35:44Z

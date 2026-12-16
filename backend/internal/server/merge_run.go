@@ -1175,7 +1175,8 @@ func (s *Server) prMergeConflicting(ctx context.Context, runRow *run.Run) (confl
 
 // mergeConflictRemedy is the #3109 conflict guard's remedy, shared by the
 // post-verdict conflict answer (#4676, Z1) and the delegated conflict note.
-const mergeConflictRemedy = "resolve the conflict on the run branch, then vouch the resulting commit with fishhawk_vouch_commit so the fishhawk_audit_complete check re-posts on the new head, re-approve the pull request, and re-invoke the merge"
+const mergeConflictRemedy = "resolve the conflict on the run branch, then vouch the resulting commit with fishhawk_vouch_commit so the fishhawk_audit_complete check re-posts on the new head. " +
+	restFixupApprovalAdvice + "Then re-approve the pull request and re-invoke the merge"
 
 // Pinned-readiness blocked_by values (#4676, Z6): GitHub's reviewDecision on a
 // blocked pull request that names a review requirement waiting cannot clear.
@@ -1376,9 +1377,9 @@ func notMergeReadyRemedy(state, blockedBy string, conflicting bool) string {
 	case conflicting:
 		return mergeConflictRemedy + notMergeReadyWaitingWillNotClear
 	case blockedBy == notMergeReadyBlockedByReviewRequired:
-		return "obtain the required approving review under a qualifying identity (gh pr review --approve), then re-invoke the merge" + notMergeReadyWaitingWillNotClear
+		return restFixupApprovalAdvice + "Then obtain the required approving review under a qualifying identity (gh pr review --approve), then re-invoke the merge" + notMergeReadyWaitingWillNotClear
 	case blockedBy == notMergeReadyBlockedByChangesRequested:
-		return "address the requested changes, or have the reviewer re-review or dismiss the review, then re-invoke the merge" + notMergeReadyWaitingWillNotClear
+		return restFixupApprovalAdvice + "Then address the requested changes, or have the reviewer re-review or dismiss the review, then re-invoke the merge" + notMergeReadyWaitingWillNotClear
 	case state == "behind":
 		return "bring the run branch up to date with fishhawk_rebase_run_branch, then re-invoke the merge" + notMergeReadyWaitingWillNotClear
 	case state == "draft":
@@ -2179,8 +2180,8 @@ func (s *Server) writeMergeRunQueued(w http.ResponseWriter, r *http.Request, run
 			blocked, probes, clears = "a merge-gate leg (required checks or the implement-review round) does not pass yet at the anchored head",
 				"the merge-gate legs", "once every leg passes"
 		}
-		resp.Message = fmt.Sprintf("the run was queued on %s with your merge intent but YIELDED its place (ADR-112 R3, yield_reason %s, gate %s): %s, so the queue skips the entry and the rest of the line keeps merging. Next step: %s. The queue re-probes %s on its own schedule (and at once on an approval review, a completed required check run or a merge re-invoke); %s the yield clears and the entry rejoins the line at its original place, then merges pinned to the verified head (ADR-093 D3). Watch it with fishhawk_get_merge_queue or fishhawk_get_run_status. Nothing merged yet.",
-			st.Entry.BaseRef, st.Entry.YieldReason, gate.Code, blocked, mergeRunYieldNextStepText(st.Entry.YieldReason, next), probes, clears)
+		resp.Message = fmt.Sprintf("the run was queued on %s with your merge intent but YIELDED its place (ADR-112 R3, yield_reason %s, gate %s): %s, so the queue skips the entry and the rest of the line keeps merging. %sNext step: %s. The queue re-probes %s on its own schedule (and at once on an approval review, a completed required check run or a merge re-invoke); %s the yield clears and the entry rejoins the line at its original place, then merges pinned to the verified head (ADR-093 D3). Watch it with fishhawk_get_merge_queue or fishhawk_get_run_status. Nothing merged yet.",
+			st.Entry.BaseRef, st.Entry.YieldReason, gate.Code, blocked, mergeYieldApprovalAdvice(next), mergeRunYieldNextStepText(st.Entry.YieldReason, next), probes, clears)
 	case owned != nil:
 		resp.Message = s.baseOwnedMessage(st, baseOwnedWhy(*owned, holder))
 	case s.headPinnedMerger() != nil && st.Entry.State == mergequeue.StateLive:
@@ -2229,6 +2230,15 @@ func (s *Server) mergeRunApprovalYield(elig mergeQueueEligibilityResult) (mergeQ
 		}
 	}
 	return newMergeQueueYield(reason, detail, row), true
+}
+
+// Keep the closed next_step prefix intact, but put the gate check before
+// even the step name in both the merge and promotion messages.
+func mergeYieldApprovalAdvice(next string) string {
+	if next == forgeApprovalNextApprovePR || next == forgeApprovalNextDismissReview {
+		return restFixupApprovalAdvice
+	}
+	return ""
 }
 
 // mergeRunYieldNextStepText renders a yield's closed next_step for the 202
