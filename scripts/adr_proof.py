@@ -136,7 +136,8 @@ def _history(snapshot, oid, parse_record, legacy):
             unavailable["ADR-" + name[:3]] = str(exc)
             continue
         try:
-            text = raw.decode("utf-8")
+            # Match check-adr's universal newlines only for legacy parsing.
+            text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         except UnicodeDecodeError:
             records.append(dict(name=name, file=path, fm=None,
                                 errors=[(path, "invalid UTF-8", "")]))

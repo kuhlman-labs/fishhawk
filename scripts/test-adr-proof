@@ -98,7 +98,13 @@ def ordinary_checks(f, records):
 
 def verify(f, spec, *, problems=(), effects=(), failures=None, shift=0, blocks=(1, 2, 3),
            sources=None, spans=None, ids=(RID,), projection=None, clean=False, implicit=False,
-           missing=False, isolated=False, io=False, base_fault=False, swap=False, pair=None):
+           missing=False, isolated=False, io=False, base_fault=False, swap=False, pair=None,
+           legacy_exit=None):
+    if legacy_exit is not None:
+        # The fixture checks out B, where 002 still has status accepted.
+        legacy = F["run"]([HERE / "check-adr", f.history / "docs/adr"])
+        equal((legacy.returncode, b"002-date.md: [C-accepted]" in legacy.stdout),
+              (legacy_exit, legacy_exit == 1))
     if pair is not None:
         # The fixture's P is the earlier pin for 002. Its B is 901's pin.
         value = replace(f.files["candidate"][FILE], f.oids["P"].encode(), f.oids["B"].encode())
@@ -257,6 +263,29 @@ row("source/source-no-acceptance",
          candidate={DATE: replace(YES[DATE], F["SOURCES"][TWO], F["NO_ACCEPTANCE"])}),
     failures={3: [reason("source", "P C-accepted")]}, clean=True)
 row("source/genuine-acceptance", clean=True)
+
+
+def date_layers(pin, base):
+    candidate = field(field(base, "status", "superseded"), "superseded_by", [RID])
+    return dict(P={DATE: pin}, B={DATE: base}, candidate={DATE: candidate})
+
+
+# Keep the UTC quote intact. Acceptance in Consequences cannot count at
+# either layer. A genuine P lets the B case reach its own acceptance check.
+for label, newline in (("cr", b"\r"), ("lf", b"\n"), ("crlf", b"\r\n")):
+    boundary = b"Notes." + newline + b"## Consequences\n\nAccepted.\n"
+    good = replace(PRE[DATE], b"## Consequences\n\n", boundary)
+    bad = replace(unaccepted, b"## Consequences\n\n", boundary)
+    for layer, pin, base in (("P", bad, bad), ("B", good, bad), ("genuine", good, good)):
+        row("newlines/" + label + "-" + layer, date_layers(pin, base),
+            failures={} if layer == "genuine" else {3: [reason("source", layer + " C-accepted")]},
+            legacy_exit=0 if layer == "genuine" else 1, clean=True)
+
+# For proof the CR is data. It cannot end the cited section or shift line 5.
+raw_date = replace(PRE[DATE], b"\n\nPrint", b"\nNotes.\r## Consequences\nPrint")
+row("newlines/cr-data", date_layers(raw_date, raw_date),
+    spans={3: ((76, 99), (5, 5))}, clean=True)
+
 row("source/current-only", dict(P={DATE: replace(PRE[DATE], b"UTC.", b"GMT.")}),
     failures={3: [reason("quote", "P line 1: no contiguous whole-line match"),
                   reason("source", "B body H differs from P")]})
