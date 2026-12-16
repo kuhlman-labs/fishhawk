@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -3091,6 +3092,10 @@ func TestRebase_IneligibleRunAnswersNotQueued(t *testing.T) {
 		t.Fatalf("rebase = state %q triggered=%v refusal %q, want not_queued", resp.MergeCandidateVerifyState,
 			resp.MergeCandidateVerifyTriggered, resp.MergeCandidateVerifyRefusal)
 	}
+	if resp.FixupWarning != "" || len(resp.FixupRefs) != 0 {
+		t.Fatalf("clean sample unexpectedly carried a fix-up: %+v", resp)
+	}
+	requireRESTFixupAdvice(t, resp.MergeCandidateVerifyNote, "approve the pull request")
 	for _, want := range []string{mergeQueueReasonNotApproved, mergeQueueReasonBlockingConcernOpen, "fishhawk_merge_run"} {
 		if !strings.Contains(resp.MergeCandidateVerifyNote, want) {
 			t.Fatalf("note %q does not name %s", resp.MergeCandidateVerifyNote, want)
@@ -3317,4 +3322,430 @@ func TestRebaseRunBranch_UpToDateStartsHeldDecomposedParentFanInPass(t *testing.
 			t.Errorf("implement state = %q, want succeeded (not re-opened)", impl.State)
 		}
 	})
+}
+
+// Check the wire keys independently of rebaseBranchResponse. Both writers
+// must report the observation that preceded the first forge read.
+func requireRebaseFixup(t *testing.T, rec *httptest.ResponseRecorder, want fixupRef) {
+	t.Helper()
+	var wire struct {
+		Warning string     `json:"fixup_warning"`
+		Refs    []fixupRef `json:"fixup_refs"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"WARNING", "Pre-action", want.Phase, want.StageID.String(),
+		fmt.Sprintf("trigger %d", want.TriggerSequence), want.ActorSubject, "move the head", "gate-view"} {
+		if !strings.Contains(wire.Warning, part) {
+			t.Fatalf("pre-rebase warning lacks %q: %q", part, wire.Warning)
+		}
+	}
+	if len(wire.Refs) != 1 || wire.Refs[0] != want {
+		t.Fatalf("pre-rebase refs = %+v, want [%+v]", wire.Refs, want)
+	}
+}
+
+func TestRebaseFixupWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state run.StageState
+		phase string
+	}{
+		{"merged_settles_during_advance", run.StageStateRunning, "running"},
+		{"up_to_date", run.StageStateAwaitingHostDispatch, "queued"},
+		{"id_less", run.StageStatePending, "queued"},
+		{"settled", run.StageStateRunning, ""},
+		{"unrelated_run", run.StageStateRunning, ""},
+		{"read_failure", run.StageStateRunning, ""},
+		{"conflict_handoff", run.StageStateRunning, "running"},
+		{"same_stage_conflict", run.StageStateRunning, ""},
+		{"merge_error", run.StageStateRunning, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := cleanRebaseStub()
+			switch tc.name {
+			case "up_to_date":
+				stub = upToDateRebaseStub()
+			case "conflict_handoff", "same_stage_conflict":
+				stub = conflictRebaseStub()
+			case "merge_error":
+				stub.mergeStatus, stub.mergeBody = http.StatusInternalServerError, `{"message":"private-forge-error"}`
+			}
+			sd := seedRebaseRun(t, stub, rebaseOpts{})
+			rb := &fixupAuditReadback{auditFake: sd.au}
+			sd.s.cfg.AuditRepo = rb
+			impl := crImplementStage(t, sd)
+			active := impl
+			if tc.name == "conflict_handoff" {
+				active = &run.Stage{ID: uuid.New(), RunID: sd.runID, Type: run.StageTypeImplement, Sequence: 3}
+				sd.rr.getStages[active.ID] = active
+				sd.rr.stagesByRunID[sd.runID] = append(sd.rr.stagesByRunID[sd.runID], active)
+			}
+			active.State = tc.state
+			ids := []uuid.UUID{uuid.New()}
+			if tc.name == "id_less" {
+				ids = []uuid.UUID{}
+			}
+			trigger := advisoryTrigger(active, 42, ids)
+			sd.au.seeded = []*audit.Entry{trigger}
+			settle := func() { seedMCVRow(sd, &active.ID, CategoryFixupNoChanges, struct{}{}) }
+			switch tc.name {
+			case "merged_settles_during_advance":
+				stub.onPRCall = func(n int) {
+					if n == 1 {
+						settle()
+					}
+				}
+			case "settled":
+				settle()
+			case "unrelated_run":
+				other := uuid.New()
+				trigger.RunID = &other
+			case "read_failure":
+				sd.au.listByCategoryErrCategory = CategoryStageFixupTriggered
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v0/runs/"+sd.runID.String()+"/rebase-branch", strings.NewReader(`{"confirm":true}`))
+			req.Header.Set("Authorization", "Bearer "+sd.bearer)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			sd.s.Handler().ServeHTTP(rec, req)
+			body := rec.Body.String()
+			for _, private := range []string{"private-note", "wrong-actor", "private-forge-error", "auditFake:"} {
+				if strings.Contains(body, private) {
+					t.Fatalf("leaked %q: %s", private, body)
+				}
+			}
+			if tc.phase != "" {
+				requireRebaseFixup(t, rec, fixupRef{StageID: active.ID, TriggerSequence: 42, Phase: tc.phase,
+					ActorKind: audit.ActorUser, ActorSubject: "github:submitter"})
+			} else if tc.name == "read_failure" {
+				if !strings.Contains(body, "Fix-up evidence incomplete") || strings.Contains(body, "fixup_refs") {
+					t.Fatalf("want caution without attributed refs: %s", body)
+				}
+			} else if strings.Contains(body, "fixup_warning") || strings.Contains(body, "fixup_refs") {
+				t.Fatalf("unexpected advisory: %s", body)
+			}
+			switch tc.name {
+			case "same_stage_conflict", "merge_error":
+				code, status := "rebase_conflict", http.StatusUnprocessableEntity
+				if tc.name == "merge_error" {
+					code, status = "rebase_merge_failed", http.StatusBadGateway
+				}
+				msg, _ := nmrErr(t, rec.Body.Bytes(), code)
+				ref := rec.Header().Get("X-Request-ID")
+				if rec.Code != status || (status == http.StatusUnprocessableEntity && !strings.Contains(msg, "running")) ||
+					(status == http.StatusBadGateway && (ref == "" || !strings.Contains(body, `"error_ref":"`+ref+`"`))) ||
+					len(auditEntries(sd.au, CategoryStageConflictResolutionTriggered)) != 0 {
+					t.Fatalf("unexpected refusal %d: %s", rec.Code, body)
+				}
+				assertMergeAttemptedNothingWritten(t, sd)
+				return
+			case "conflict_handoff":
+				var result rebaseBranchResponse
+				if rec.Code != http.StatusAccepted || json.Unmarshal(rec.Body.Bytes(), &result) != nil ||
+					!result.ConflictResolutionTriggered || result.ConflictResolutionStageID != impl.ID.String() ||
+					result.ConflictResolutionPass != 1 || result.NewHeadSHA != "" || result.PriorHeadSHA != rebasePriorHeadSHA ||
+					impl.State != run.StageStatePending || active.State != run.StageStateRunning ||
+					len(auditEntries(sd.au, CategoryStageConflictResolutionTriggered)) != 1 {
+					t.Fatalf("unexpected handoff %d: %s", rec.Code, body)
+				}
+				assertConflictWroteNothingToTheBranch(t, sd)
+				return
+			}
+			result := decodeRebase(t, rec)
+			p := decodeBranchRebased(t, sd.au)
+			if result.NewHeadSHA != rebaseNewHeadSHA || p.NewHeadSHA != result.NewHeadSHA ||
+				result.MechanismNote != rebaseMechanismNote || !result.AuditCheckRepublished ||
+				result.AlreadyUpToDate != (tc.name == "up_to_date") {
+				t.Fatalf("unexpected advance %+v, audit %+v", result, p)
+			}
+			if pubs := checkPublications(sd.creator); len(pubs) != 1 || pubs[0] != result.NewHeadSHA {
+				t.Fatalf("publications = %v", pubs)
+			}
+			attrs := attributedSHAs(sd.au)
+			if result.AlreadyUpToDate {
+				if len(stub.merges()) != 0 || len(attrs) != 0 {
+					t.Fatal("up-to-date rebase merged or attributed a commit")
+				}
+			} else if len(stub.merges()) != 1 || len(attrs) != 1 || attrs[0] != rebaseNewHeadSHA || p.MergeCommitSHA != attrs[0] {
+				t.Fatalf("merge lineage = %v, audit %+v", attrs, p)
+			}
+			if tc.name == "merged_settles_during_advance" {
+				rb.mu.Lock()
+				reads := 0
+				for _, category := range rb.reads {
+					if category == CategoryStageFixupTriggered {
+						reads++
+					}
+				}
+				rb.mu.Unlock()
+				if reads != 1 {
+					t.Fatalf("fix-up trigger reads = %d, want one before advance", reads)
+				}
+				requireNoFixupWarning(t, sd.s.sampleFixupAdvisory(t.Context(), sd.runID))
+			}
+		})
+	}
+
+	for _, delegated := range []bool{true, false} {
+		t.Run(fmt.Sprintf("rerun_delegated_%t", delegated), func(t *testing.T) {
+			sd := seedMCVRebase(t, upToDateRebaseStub())
+			sd.s.cfg.AuditRepo = &fixupAuditReadback{auditFake: sd.au}
+			impl, _, failed := seedFailedRebaseHead(t, sd)
+			impl.State = run.StageStatePending
+			kind, actor, rule := audit.ActorUser, "github:operator", ""
+			if delegated {
+				kind, actor, rule = audit.ActorAgent, "operator-agent/campaign", mergeCandidateDelegatedRule
+			}
+			payload, _ := json.Marshal(map[string]any{"delegated": rule, "concern_ids": []string{},
+				"prior_state": "succeeded", "reparked_review_stage_id": sd.review.ID})
+			if _, err := sd.au.AppendChained(t.Context(), audit.ChainAppendParams{RunID: sd.runID, StageID: &impl.ID,
+				Category: CategoryStageFixupTriggered, ActorKind: &kind, ActorSubject: &actor, Payload: payload}); err != nil {
+				t.Fatal(err)
+			}
+			before := chainLen(sd.au)
+			rec := postRebaseBranch(t, sd.s, sd.runID, rebaseBranchRequest{Confirm: true, RerunFailedVerify: true, Reason: rerunReason}, withRebaseOperator)
+			got := decodeRebase(t, rec)
+			requireRebaseFixup(t, rec, fixupRef{StageID: impl.ID, TriggerSequence: failed + 1, Phase: "queued",
+				ActorKind: kind, ActorSubject: actor, Delegated: rule})
+			if !got.AlreadyUpToDate || got.NewHeadSHA != rebaseNewHeadSHA || got.MergeCandidateFixupSuperseded != delegated ||
+				got.MergeCandidateVerifyRerun != delegated || got.MergeCandidateVerifyTriggered != delegated || impl.State != run.StageStatePending {
+				t.Fatalf("unexpected rerun result %+v", got)
+			}
+			delta := deltaCategories(chainDelta(sd.au, before))
+			if !delegated {
+				if !strings.Contains(got.MergeCandidateVerifyRefusal, "fishhawk_dispatch_stage") || len(delta) != 1 || delta[0] != CategoryBranchRebased {
+					t.Fatalf("operator route refusal = %q, writes %v", got.MergeCandidateVerifyRefusal, delta)
+				}
+				return
+			}
+			want := []string{CategoryBranchRebased, CategoryStageFixupSuperseded, CategoryMergeCandidateVerified, CategoryStageMergeCandidateVerifyTriggered}
+			if !slices.Equal(delta, want) || got.MergeCandidateVerifyState != mergeCandidateStateInFlight ||
+				got.MergeCandidateVerifyStageID != impl.ID.String() || got.MergeCandidateVerifyRefusal != "" {
+				t.Fatalf("D6 conversion = %+v, writes %v", got, delta)
+			}
+			requireNoFixupWarning(t, sd.s.sampleFixupAdvisory(t.Context(), sd.runID))
+		})
+	}
+}
+
+// Pin the order in the operator's message, independent of JSON field order
+// and the production advice constant. Keep docs/merge.md in sync.
+func requireRESTFixupAdvice(t *testing.T, message, step string) {
+	t.Helper()
+	if step == "" {
+		if strings.Contains(message, "gate-view") || strings.Contains(message, "fixup_") || strings.Contains(message, "--approve") {
+			t.Fatalf("unexpected approval advice: %q", message)
+		}
+		return
+	}
+	before, _, found := strings.Cut(message, step)
+	if !found {
+		t.Fatalf("missing recommendation %q: %q", step, message)
+	}
+	for _, part := range []string{"reread GET /v0/runs/{run_id}/gate-view", "fixup_warning", "fixup_routes",
+		"Queued or running fix-ups", "move the head", "Wait", "settle", "refresh", "verify the PR head", "recheck the gate"} {
+		_, before, found = strings.Cut(before, part)
+		if !found {
+			t.Fatalf("missing %q before %q in %q", part, step, message)
+		}
+	}
+}
+
+func TestFixupRESTApprovalAdvice(t *testing.T) {
+	for _, tc := range []struct {
+		name, fold, reason, next, step string
+	}{
+		{"absent", "absent", "no_qualifying_approval", "approve_pr", "Approve the pull request"},
+		{"dismissed", "dismissed", "approval_dismissed", "approve_pr", "Approve the pull request"},
+		{"review_required", "review_required", "review_required", "approve_pr", "Approve the pull request"},
+		{"veto", "vetoed", "changes_requested", "dismiss_review", "re-approved"},
+		{"veto_permission", "undetermined", "veto_undetermined", "dismiss_review", "re-approved"},
+		{"snapshot_error", "undetermined", "snapshot_unreadable", "retry_after", ""},
+		{"configuration", "provider_unsupported", "member_of_no_identity_provider", "configure_identity_provider", ""},
+	} {
+		t.Run("forge_"+tc.name, func(t *testing.T) {
+			w, m := newMQEWorld(t)
+			spec := faeGateSpecYAML
+			if tc.name == "configuration" {
+				spec = faeMemberOfSpecYAML
+			}
+			r := w.faeInline("advice", spec)
+			expectedCalls := 1
+			approved := mqmReview(1, "carol", "APPROVED", "h1")
+			switch tc.name {
+			case "absent":
+				w.forgeReviews(r, nil)
+			case "dismissed":
+				w.forgeReviews(r, []string{"carol"}, mqmReview(1, "carol", "DISMISSED", "h1"))
+			case "review_required":
+				w.forgeReviews(r, []string{"carol"}, approved)
+				w.gh.set(func() { w.gh.reviewSnapshot[r.pr].ReviewDecision = "REVIEW_REQUIRED" })
+			case "veto", "veto_permission":
+				w.forgeReviews(r, []string{"carol", "dave"}, approved, mqmReview(2, "dave", "CHANGES_REQUESTED", "h1"))
+				if tc.name == "veto_permission" {
+					w.gh.set(func() { w.gh.permStatus["dave"] = http.StatusInternalServerError })
+				}
+			case "snapshot_error":
+				w.gh.set(func() { w.gh.graphQLFail[r.pr] = 5 })
+			case "configuration":
+				expectedCalls = 0
+			}
+			rec := w.mergeRun(r)
+			msg, d := nmrErr(t, rec.Body.Bytes(), "forge_approval_required")
+			detail, ok := d["detail"].(string)
+			if rec.Code != http.StatusConflict || d["run_id"] != r.id.String() || d["pr_url"] != r.prURL ||
+				d["head_sha"] != "h1" || d["fold"] != tc.fold || d["reason"] != tc.reason || d["next_step"] != tc.next ||
+				!ok || detail == "" || len(detail) > forgeApprovalDetailMaxBytes {
+				t.Fatalf("unexpected forge refusal %d: %v", rec.Code, d)
+			}
+			if tc.next == "dismiss_review" && d["veto_reviewer"] != "dave" {
+				t.Fatalf("wrong veto reviewer: %v", d)
+			}
+			if tc.next == "approve_pr" && !strings.Contains(msg, "gh pr review --approve") {
+				t.Fatalf("approval command missing: %s", msg)
+			}
+			if calls := w.gh.snapshotCalls(); calls != expectedCalls {
+				t.Fatalf("snapshot calls = %d, want %d", calls, expectedCalls)
+			}
+			w.requireNothingRecorded(r, m)
+			requireRESTFixupAdvice(t, msg, tc.step)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, decision, blockedBy, step string
+	}{
+		{"review_required", "REVIEW_REQUIRED", "review_required", "gh pr review --approve"},
+		{"changes_requested", "CHANGES_REQUESTED", "changes_requested", "re-review"},
+		{"pending_checks", "APPROVED", "", ""},
+		{"snapshot_error", "REVIEW_REQUIRED", "", ""},
+	} {
+		t.Run("blocked_"+tc.name, func(t *testing.T) {
+			w, m := newMQEWorld(t)
+			r := w.faeInline("blocked", mmrSpec(""))
+			w.mergeable(r, "blocked")
+			w.gh.setReviewSnapshot(r.pr, mcqReviewSnapshot{ReviewDecision: tc.decision, MergeStateStatus: "BLOCKED"})
+			if tc.name == "snapshot_error" {
+				w.gh.set(func() { w.gh.graphQLFail[r.pr] = 5 })
+			}
+			rec := w.mergeRun(r)
+			msg, d := nmrErr(t, rec.Body.Bytes(), "merge_checks_pending")
+			verdicts := w.rows(r, CategoryMergeVerdictRecorded)
+			by, present := d["blocked_by"]
+			if rec.Code != http.StatusConflict || d["reason"] != "not_merge_ready" || d["head_sha"] != "h1" || d["mergeable_state"] != "blocked" ||
+				d["resumable"] != (tc.blockedBy == "") || present != (tc.blockedBy != "") || (present && by != tc.blockedBy) ||
+				len(verdicts) != 1 || d["verdict_sequence"] != float64(verdicts[0].Sequence) || m.inlineCalls() != 0 || w.claims(r) != 0 {
+				t.Fatalf("unexpected blocked merge %d: %v, verdicts=%d claims=%d dispatches=%d", rec.Code, d, len(verdicts), w.claims(r), m.inlineCalls())
+			}
+			if strings.Contains(msg, "waiting will not clear it") != present || w.gh.snapshotCalls() != 1 {
+				t.Fatalf("wrong remedy or snapshot count (%d): %s", w.gh.snapshotCalls(), msg)
+			}
+			requireRESTFixupAdvice(t, msg, tc.step)
+		})
+	}
+
+	t.Run("delegated_review_required", func(t *testing.T) {
+		w := newMQMWorld(t)
+		r := w.admqReady("delegated", "h1")
+		w.mergeable(r, "blocked")
+		w.gh.setReviewSnapshot(r.pr, mcqReviewSnapshot{ReviewDecision: "REVIEW_REQUIRED", MergeStateStatus: "BLOCKED"})
+		m := &admqMerger{}
+		out := w.admqDrive(r, m)
+		if out.Acted || m.calls() != 0 || w.claims(r) != 0 || out.MergeNotReady == nil || out.MergeNotReady.Resumable || out.MergeNotReady.BlockedBy != "review_required" {
+			t.Fatalf("unexpected delegated outcome %+v", out)
+		}
+		requireRESTFixupAdvice(t, out.Note, "gh pr review --approve")
+	})
+
+	for _, after := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conflict_after_verdict_%t", after), func(t *testing.T) {
+			w, m := newMQEWorld(t)
+			r := w.faeInline("conflict", mmrSpec(""))
+			if after {
+				// The guard and gate both saw a clean PR. Change the forge
+				// before the pinned readiness read, after both responses.
+				var reads int
+				w.mu.Lock()
+				w.onResponse = func(path string) {
+					if mqmPullPath.MatchString(path) {
+						reads++
+						if reads == 2 {
+							w.states[r.pr] = "dirty"
+						}
+					}
+				}
+				w.mu.Unlock()
+			} else {
+				w.mergeable(r, "dirty")
+			}
+			rec := w.mergeRun(r)
+			msg, d := nmrErr(t, rec.Body.Bytes(), "merge_conflicting")
+			rows := w.rows(r, CategoryMergeVerdictRecorded)
+			if rec.Code != http.StatusConflict || w.claims(r) != 0 || m.inlineCalls() != 0 || !strings.Contains(msg, "fishhawk_vouch_commit") ||
+				(after && (d["verdict_recorded"] != true || len(rows) != 1 || d["verdict_sequence"] != float64(rows[0].Sequence))) ||
+				(!after && (d["verdict_recorded"] != nil || len(rows) != 0)) {
+				t.Fatalf("unexpected conflict response %d: %s, verdicts=%d", rec.Code, rec.Body.String(), len(rows))
+			}
+			requireRESTFixupAdvice(t, msg, "re-approve")
+		})
+	}
+
+	for _, tc := range []struct{ reason, next string }{
+		{"forge_approval_absent", "approve_pr"},
+		{"forge_approval_vetoed", "dismiss_review"},
+	} {
+		t.Run("yield_"+tc.next, func(t *testing.T) {
+			w, r := mrYieldWorld(t)
+			if tc.next == "dismiss_review" {
+				w.gh.set(func() {
+					w.gh.reviews[r.pr] = `[{"id":1,"user":{"login":"bob"},"state":"CHANGES_REQUESTED","submitted_at":"2026-01-01T00:00:00Z"}]`
+				})
+				w.forgeReviews(r, []string{"bob"}, mqmReview(1, "bob", "CHANGES_REQUESTED", "y0"))
+			}
+			rec := w.mergeRun(r)
+			w.srv.bgMergeQueuePump.Wait()
+			resp := mrDecodeQueued(t, rec)
+			entry := w.active(r)
+			rows := w.rows(r, CategoryMergeQueueYielded)
+			if !resp.Queued || resp.MergeQueued || resp.AnchoredHeadSHA != "y0" || resp.IntentSequence == 0 ||
+				entry.MergeIntentAt == nil || entry.MergeIntentSequence != resp.IntentSequence || entry.YieldedAt == nil ||
+				entry.YieldReason != tc.reason || len(rows) == 0 || w.payload(rows[0])["next_step"] != tc.next ||
+				len(w.rows(r, CategoryMergeVerdictRecorded)) != 0 || !strings.Contains(resp.Message, "Next step: "+tc.next+" (") {
+				t.Fatalf("unexpected queued response %+v, entry %+v", resp, entry)
+			}
+			w.requireMerges(0)
+			requireRESTFixupAdvice(t, resp.Message, tc.next)
+		})
+	}
+
+	for _, tc := range []struct {
+		reason, next string
+		approval     bool
+	}{
+		{"forge_approval_absent", "approve_pr", true},
+		{"forge_approval_dismissed", "approve_pr", true},
+		{"forge_approval_vetoed", "dismiss_review", true},
+		{"merge_checks_pending", "retry_after", false},
+		{"forge_approval_identity_provider_unconfigured", "configure_identity_provider", false},
+		{"merge_checks_red", "retrigger_ci", false},
+	} {
+		t.Run("promote_"+tc.reason, func(t *testing.T) {
+			w := newMQPWorld(t)
+			w.f.markYielded(w.d, tc.reason, "private-yield-detail", 0, 0)
+			rec := mqpPromote(w.f.srv, w.d.id.String(), promoteBody("unblock"), &promoteOperator)
+			msg, d := nmrErr(t, rec.Body.Bytes(), "merge_queue_entry_yielded")
+			if rec.Code != http.StatusConflict || d["run_id"] != w.d.id.String() || d["next_step"] != tc.next || d["yield_reason"] != tc.reason ||
+				!strings.Contains(msg, "("+tc.next+")") || strings.Contains(rec.Body.String(), "private-yield-detail") {
+				t.Fatalf("unexpected promotion refusal %d: %s", rec.Code, rec.Body.String())
+			}
+			w.unchanged()
+			step := ""
+			if tc.approval {
+				step = tc.next
+			}
+			requireRESTFixupAdvice(t, msg, step)
+		})
+	}
 }

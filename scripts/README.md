@@ -4583,11 +4583,10 @@ credentials (passed through unchanged, nothing wired) and `unconfigured`.
 `scripts/dev preview <sha-or-ref> [--seed <scenario>]` builds and serves
 the merge candidate as before and, with `--seed`, materializes a named
 fixture scenario into the freshly provisioned target through the preview
-binary's dev-only, loopback-only `POST /v0/dev/fixtures`. The catalog of
-scenario names (`grooming-confirm-gate`, `plan-gate-parked`,
-`trace-upload-target`) lives in `backend/internal/devfixtures` and is
-listed by `GET /v0/dev/fixtures`; the target-side contract is in
-`docs/acceptance-preview.md`.
+binary's dev-only, loopback-only `POST /v0/dev/fixtures`. See the
+[scenario catalog](../backend/internal/devfixtures/catalog/catalog.go)
+or `GET /v0/dev/fixtures` for names and descriptions. The
+[preview guide](../docs/acceptance-preview.md) covers the target-side contract.
 
 ### Invocation
 

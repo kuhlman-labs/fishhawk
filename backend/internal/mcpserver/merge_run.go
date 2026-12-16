@@ -155,7 +155,11 @@ const mergeOverlapReasonMaxBytes = 2000
 //     overlap_check_failed and 503 overlap_override_unrecorded stay TOOL
 //     ERRORS: both are retryable failures, not preconditions.
 type MergeRunOutput struct {
-	Status string `json:"status" jsonschema:"one of merged, timeout, run_terminal, checks_pending, conflicting, behind_base, merge_candidate_unverified, merge_candidate_verify_failed, merge_candidate_held, acceptance_stale, approval_dismissed, forge_approval_required, review_coverage_incomplete, queued, merge_queue_owns_merge, merge_queue_owns_base, overlapping_implement_in_flight, overlap_undetermined"`
+	// Keep the preflight observation and conditional guidance ahead of even
+	// a legacy backend's unqualified message or a conflict remedy.
+	FixupWarning string `json:"fixup_warning,omitempty" jsonschema:"observation from the initial run read, which can go stale during retries"`
+	GateCheck    string `json:"gate_check" jsonschema:"before acting on any approval or reapproval advice, even when the initial run read reported no warning"`
+	Status       string `json:"status" jsonschema:"one of merged, timeout, run_terminal, checks_pending, conflicting, behind_base, merge_candidate_unverified, merge_candidate_verify_failed, merge_candidate_held, acceptance_stale, approval_dismissed, forge_approval_required, review_coverage_incomplete, queued, merge_queue_owns_merge, merge_queue_owns_base, overlapping_implement_in_flight, overlap_undetermined"`
 	// RunState is the run's lifecycle state at resolution (succeeded on a
 	// settled merge; failed/cancelled on the run_terminal backstop).
 	RunState string `json:"run_state,omitempty" jsonschema:"the run's lifecycle state at resolution"`
@@ -233,7 +237,7 @@ type MergeRunOutput struct {
 	// PUBLISHES fishhawk_audit_complete; whether that check gates the merge is
 	// a property of the repository's branch protection, which fishhawk_doctor's
 	// merge_gate rung reports. Nothing here may assert it is required.
-	Note string `json:"note" jsonschema:"the PR-approval review stays a gh step under your own GitHub identity; approve BEFORE merging. On GitHub a head-pinned merge (the merge-candidate gate verified the head) is one synchronous merge at that head and never queues an auto-merge (#4676), so a merge invoked before GitHub reports the pull request merge-ready answers checks_pending (reason not_merge_ready) and merges nothing; an unpinned dispatch (a GitLab-family run, or an ungated GitHub admit) still queues the forge merge, which fires once branch protection is satisfied. Fishhawk PUBLISHES the fishhawk_audit_complete check; whether it gates the merge depends on this repository's branch protection — fishhawk_doctor's merge_gate rung reports what the forge enforces"`
+	Note string `json:"note" jsonschema:"after gate_check, the PR-approval review stays a gh step under your own GitHub identity before merging. On GitHub a head-pinned merge (the merge-candidate gate verified the head) is one synchronous merge at that head and never queues an auto-merge (#4676), so a merge invoked before GitHub reports the pull request merge-ready answers checks_pending (reason not_merge_ready) and merges nothing; an unpinned dispatch (a GitLab-family run, or an ungated GitHub admit) still queues the forge merge, which fires once branch protection is satisfied. Fishhawk PUBLISHES the fishhawk_audit_complete check; whether it gates the merge depends on this repository's branch protection — fishhawk_doctor's merge_gate rung reports what the forge enforces"`
 	// Overlap rides status overlapping_implement_in_flight / overlap_undetermined
 	// (E83.61 / #4119), decoded from the 409's details.
 	Overlap *mergeOverlapRefusal `json:"overlap,omitempty" jsonschema:"on overlapping_implement_in_flight / overlap_undetermined: the merge overlap guard's refusal — reason (overlap_undetermined: why the guard could not decide), head_sha, blocking_count / undetermined_count, and ONLY when the caller's token holds read:audit (#4582) blocking[] (runs whose live conflict-resolution pass scopes a path this pull request changes, with the shared paths) and undetermined[] (live runs the guard could not judge). Without read:audit details_withheld is true, required_scope names read:audit and both lists are empty: the refusal carries counts plus next_step only"`
@@ -248,7 +252,7 @@ type MergeRunOutput struct {
 }
 
 // mergeRunNote is the split-identity reminder surfaced on every response.
-const mergeRunNote = "The PR-approval review (gh pr review --approve) stays a step under your own GitHub identity — App-identity approval is deferred to E39. Approve BEFORE merging. On GitHub a head-pinned merge (the merge-candidate gate verified the head) is one synchronous merge at that head and never queues an auto-merge (#4676), so a merge invoked before GitHub reports the pull request merge-ready answers checks_pending (reason not_merge_ready) and merges nothing; an unpinned dispatch (a GitLab-family run, or an ungated GitHub admit) still queues the forge merge, which fires once branch protection is satisfied. Fishhawk PUBLISHES the fishhawk_audit_complete check; whether that check gates the merge depends on the repository's branch protection — fishhawk_doctor's merge_gate rung reports what the forge actually enforces (E64.44 / #3161)."
+const mergeRunNote = fixupPreApprovalAdvice + "The PR-approval review (gh pr review --approve) stays a step under your own GitHub identity — App-identity approval is deferred to E39. Approve BEFORE merging. On GitHub a head-pinned merge (the merge-candidate gate verified the head) is one synchronous merge at that head and never queues an auto-merge (#4676), so a merge invoked before GitHub reports the pull request merge-ready answers checks_pending (reason not_merge_ready) and merges nothing; an unpinned dispatch (a GitLab-family run, or an ungated GitHub admit) still queues the forge merge, which fires once branch protection is satisfied. Fishhawk PUBLISHES the fishhawk_audit_complete check; whether that check gates the merge depends on the repository's branch protection — fishhawk_doctor's merge_gate rung reports what the forge actually enforces (E64.44 / #3161)."
 
 // registerMergeRun wires the fishhawk_merge_run tool (E48.7 / #1954): the
 // one operator verb that takes a gate-approved run from verdict to
@@ -259,7 +263,10 @@ const mergeRunNote = "The PR-approval review (gh pr review --approve) stays a st
 func registerMergeRun(srv *mcp.Server, resolver *runResolver) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "fishhawk_merge_run",
-		Description: strings.TrimSpace(`
+		Description: strings.TrimSpace(fixupPreApprovalAdvice + `
+The optional fixup_warning comes from the initial run read and can go stale
+during retries. Follow gate_check even when that warning is absent.
+
 Use this AFTER a run's PR gate is settled and you have approved the PR (gh
 pr review --approve under your own identity): fishhawk_merge_run records
 your operator merge verdict, dispatches the forge merge (the repository's
@@ -373,9 +380,9 @@ Statuses:
                      (no poll, no re-POST) and records no verdict row. Resolve the
                      conflict on the run branch, vouch the resulting commit with
                      fishhawk_vouch_commit (so the fishhawk_audit_complete check
-                     re-posts on the new head), re-approve, and re-invoke. A pull
-                     request that turned conflicting AFTER the conflict guard
-                     read it answers conflicting with the verdict already
+                     re-posts on the new head), repeat gate_check, re-approve,
+                     and re-invoke. A pull request that turned conflicting AFTER
+                     the conflict guard read it answers conflicting with the verdict already
                      recorded (verdict_recorded:true, #4676).
   - "behind_base"   — the PR head does not contain the current base tip, so
                      Fishhawk refuses to merge an unverified merge candidate
@@ -438,6 +445,7 @@ Statuses:
                      the forge cannot bind an approval to a revision
                      (provider_unsupported; a GitLab run with a declared review
                      gate fails closed). Immediate, nothing recorded.
+                     For approval or reapproval, follow gate_check first.
                      next_action follows details.next_step: approve_pr → the
                      approve_pr ritual; dismiss_review → a gh step naming the
                      CHANGES_REQUESTED reviewer; retry_after →
@@ -623,8 +631,8 @@ Tool errors:
     auto-merge may be armed at the pinned head; inspect the pull request
     (graphql_reread is produced only by dispatches before #4676, when a
     pinned dispatch could arm an auto-merge).
-    Re-invoke once the head settles and, on a declared approval gate, is
-    re-approved: the re-invoke re-gates at the new head),
+    Repeat the gate check. Re-invoke once the head settles and, on a declared
+    approval gate, is re-approved: the re-invoke re-gates at the new head),
     merge_dispatch_unclaimed (503 — the dispatch claim could not be written;
     nothing dispatched; retryable), merge_occupancy_uncertain (409 — ADR-152
     D2: an earlier merge dispatch of this run has an uncertain outcome, so
@@ -1121,7 +1129,7 @@ func mergeReadinessOutput(ae *apiError, status string, runID uuid.UUID, start ti
 			Params:       params,
 			Precondition: "no approval is live on the pull request and a prior review was dismissed (approval_dismissed)",
 			Consumes:     consumesNone,
-			Reason:       "re-approve the pull request under your own GitHub identity (gh pr review --approve), then re-invoke fishhawk_merge_run",
+			Reason:       fixupPreApprovalAdvice + "Re-approve the pull request under your own GitHub identity (gh pr review --approve), then re-invoke fishhawk_merge_run",
 		}
 	default:
 		verb, _ := ae.Details["next_step"].(string)
@@ -1151,7 +1159,11 @@ func mergeReadinessOutput(ae *apiError, status string, runID uuid.UUID, start ti
 	if strings.TrimSpace(msg) == "" {
 		msg = "the merge-readiness check refused the merge (" + ae.Code + ")"
 		if next != nil {
-			msg += "; call " + next.Action + ", then re-invoke fishhawk_merge_run"
+			if next.Action == "approve_pr" || next.Action == "dismiss_review" {
+				msg += ". " + fixupPreApprovalAdvice + "Call " + next.Action + ", then re-invoke fishhawk_merge_run"
+			} else {
+				msg += "; call " + next.Action + ", then re-invoke fishhawk_merge_run"
+			}
 		}
 		msg += "."
 	}
@@ -1185,7 +1197,7 @@ func forgeApprovalNextAction(ae *apiError, params map[string]string, prURL strin
 			Params:       params,
 			Precondition: precondition,
 			Consumes:     consumesNone,
-			Reason:       "approve the pull request at the current head under a write-or-higher GitHub identity that satisfies the review gate (gh pr review --approve), then re-invoke fishhawk_merge_run",
+			Reason:       fixupPreApprovalAdvice + "Approve the pull request at the current head under a write-or-higher GitHub identity that satisfies the review gate (gh pr review --approve), then re-invoke fishhawk_merge_run",
 		}
 	case "dismiss_review":
 		reviewer, _ := ae.Details["veto_reviewer"].(string)
@@ -1197,7 +1209,7 @@ func forgeApprovalNextAction(ae *apiError, params map[string]string, prURL strin
 			Params:       params,
 			Precondition: precondition,
 			Consumes:     consumesNone,
-			Reason:       "reviewer " + nonEmptyOr(reviewer, "(see message)") + " requested changes: resolve them and have the review re-approved, or dismiss it (gh api -X PUT repos/{owner}/{repo}/pulls/{number}/reviews/{review_id}/dismissals), then re-invoke fishhawk_merge_run",
+			Reason:       fixupPreApprovalAdvice + "Reviewer " + nonEmptyOr(reviewer, "(see message)") + " requested changes: resolve them and have the review re-approved, or dismiss it (gh api -X PUT repos/{owner}/{repo}/pulls/{number}/reviews/{review_id}/dismissals), then re-invoke fishhawk_merge_run",
 		}
 	case "retry_after":
 		return &SuggestedAction{
@@ -1486,9 +1498,9 @@ func notMergeReadyRemedyText(state, blockedBy string, stateKnown bool) string {
 	case !stateKnown:
 		return "The cause is undetermined (the server named no mergeable_state): inspect the pull request, then re-invoke fishhawk_merge_run."
 	case state == "blocked" && blockedBy == "review_required":
-		return "GitHub requires an approving review: request it under a qualifying identity (gh pr review --approve), then re-invoke fishhawk_merge_run." + noWait
+		return fixupPreApprovalAdvice + "GitHub requires an approving review: request it under a qualifying identity (gh pr review --approve), then re-invoke fishhawk_merge_run." + noWait
 	case state == "blocked" && blockedBy == "changes_requested":
-		return "A reviewer requested changes: address the requested changes (or have the reviewer re-review or dismiss the review), then re-invoke fishhawk_merge_run." + noWait
+		return fixupPreApprovalAdvice + "A reviewer requested changes: address the requested changes (or have the reviewer re-review or dismiss the review), then re-invoke fishhawk_merge_run." + noWait
 	case state == "blocked":
 		return "A required check is still running, or a requirement GitHub does not name is outstanding: re-invoke fishhawk_merge_run once it completes. fishhawk_get_gate_view merge_readiness shows the review side."
 	case state == "behind":
@@ -1769,25 +1781,7 @@ func appendAcceptanceAdvisory(msg, advisory string) string {
 // #2717) rather than surfacing it as an error whose remedy would fail, then
 // awaits the terminal merge with the remaining budget via the await_audit poll
 // idiom.
-func (r *runResolver) mergeRun(ctx context.Context, req *mcp.CallToolRequest, in MergeRunInput) (*mcp.CallToolResult, MergeRunOutput, error) {
-	res, out, err := r.mergeRunCore(ctx, req, in)
-	if err != nil {
-		return res, out, err
-	}
-	// Informational cross-run scope overlap (E83.60 / #4118): best-effort,
-	// read after the merge flow so it never delays or refuses the merge. The
-	// run_id already parsed inside mergeRunCore, so this parse cannot fail.
-	if runID, perr := uuid.Parse(in.RunID); perr == nil {
-		if ov, oerr := r.api.GetScopeOverlap(ctx, runID); oerr == nil {
-			out.ScopeOverlap = ov
-		}
-	}
-	return res, out, nil
-}
-
-// mergeRunCore is the merge flow proper; mergeRun wraps it with the
-// informational scope_overlap read.
-func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, in MergeRunInput) (*mcp.CallToolResult, MergeRunOutput, error) {
+func (r *runResolver) mergeRun(ctx context.Context, _ *mcp.CallToolRequest, in MergeRunInput) (*mcp.CallToolResult, MergeRunOutput, error) {
 	runID, err := uuid.Parse(in.RunID)
 	if err != nil {
 		return nil, MergeRunOutput{}, fmt.Errorf("run_id %q is not a valid UUID: %w", in.RunID, err)
@@ -1811,10 +1805,11 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 	// run with no PR to merge, or one already failed/cancelled, can never
 	// merge — refuse before the POST so the operator gets a clear local error
 	// rather than a 409 round-trip.
-	run, err := r.api.GetRun(ctx, runID)
+	view, err := r.fetchRunDriveView(ctx, runID)
 	if err != nil {
 		return nil, MergeRunOutput{}, fmt.Errorf("get run: %w", err)
 	}
+	run := &view.Run
 	if run.PullRequestURL == nil || *run.PullRequestURL == "" {
 		return nil, MergeRunOutput{}, fmt.Errorf("run %s has no pull request URL — there is nothing to merge (dispatch and review the implement stage first)", runID)
 	}
@@ -1822,11 +1817,28 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 		return nil, MergeRunOutput{}, fmt.Errorf("run %s is %s — a terminal-failed run cannot be merged; recover or start a fresh run", runID, run.State)
 	}
 
+	out, err := r.mergeRunCore(ctx, runID, run, mergeReq, clampAwaitTimeout(in.TimeoutSeconds))
+	if err != nil {
+		return nil, out, err
+	}
+	out.FixupWarning = view.FixupWarning
+	out.GateCheck = strings.TrimSpace(fixupPreApprovalAdvice)
+	// Informational cross-run scope overlap (E83.60 / #4118): best-effort,
+	// read after the merge flow so it never delays or refuses the merge.
+	if ov, oerr := r.api.GetScopeOverlap(ctx, runID); oerr == nil {
+		out.ScopeOverlap = ov
+	}
+	// Render in declaration order even on a clean or legacy preflight.
+	return fixupDisplay(out, true)
+}
+
+// mergeRunCore handles dispatch and retries under one deadline. The caller
+// attaches the same preflight observation to every resulting checkpoint.
+func (r *runResolver) mergeRunCore(ctx context.Context, runID uuid.UUID, run *Run, mergeReq mergeRunRequest, timeout int) (MergeRunOutput, error) {
 	// One shared deadline bounds BOTH the checks-pending retry loop and the
 	// terminal await (E67.56 / #2717), so the tool's overall wall-clock contract
 	// is unchanged: a merge held back by pending checks cannot make the tool wait
 	// longer than it does today.
-	timeout := clampAwaitTimeout(in.TimeoutSeconds)
 	start := time.Now()
 	deadline := start.Add(time.Duration(timeout) * time.Second)
 
@@ -1877,7 +1889,7 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 		// then would issue a doomed HTTP call past the tool's promised timeout. On
 		// exhaustion return the resumable checkpoint instead of POSTing again.
 		if sawChecksPending && !time.Now().Before(deadline) {
-			return nil, r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
+			return r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
 		}
 		var merr error
 		res, merr = r.api.mergeRunWith(deadlineCtx, runID, mergeReq)
@@ -1889,38 +1901,38 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 		// checks-pending arm because it is not a wait-and-resolve precondition:
 		// waiting cannot clear a merge conflict.
 		if cae, conflicting := isConflicting(merr); conflicting {
-			return nil, conflictingOutput(cae, start), nil
+			return conflictingOutput(cae, start), nil
 		}
 		// The ADR-090 merge-candidate refusals (E83.33 / #4018) clear only by a
 		// named operator verb, never by waiting: return them immediately too.
 		if mae, status, refused := isMergeCandidateRefusal(merr); refused {
-			return nil, mergeCandidateOutput(mae, status, runID, start), nil
+			return mergeCandidateOutput(mae, status, runID, start), nil
 		}
 		// The #4086 merge-readiness refusals (a stale acceptance verdict, a
 		// dismissed approval) likewise clear only by a named verb. Checked on
 		// every POST, so a re-POST during the checks_pending wait that meets one
 		// returns it at once instead of waiting out the budget.
 		if rae, status, refused := isMergeReadinessRefusal(merr); refused {
-			return nil, mergeReadinessOutput(rae, status, runID, start), nil
+			return mergeReadinessOutput(rae, status, runID, start), nil
 		}
 		// The merge overlap guard (E83.61 / #4119) clears only when the other
 		// run's conflict-resolution pass settles or the operator overrides: never by waiting
 		// out the budget. Checked on every POST, like the readiness arm.
 		if oae, status, refused := isMergeOverlapRefusal(merr); refused {
-			return nil, mergeOverlapOutput(oae, status, runID, start), nil
+			return mergeOverlapOutput(oae, status, runID, start), nil
 		}
 		// ADR-093 D2/D3 (E87.5 / #4296): the merge queue owns the run's merge
 		// and merges it pinned to the verified head on its green pass; waiting
 		// here cannot change that, so return at once.
 		if qae, owned := isQueueOwnsMerge(merr); owned {
-			return nil, queueOwnsMergeOutput(qae, run.Repo, runID, start), nil
+			return queueOwnsMergeOutput(qae, run.Repo, runID, start), nil
 		}
 		// ADR-152 D1-D2 (#4832): another run owns the pull request's base
 		// and this run could not join its line (ineligible, base unknown) or
 		// lost the base to the claim backstop; waiting here cannot change
 		// that, so return at once.
 		if bae, owned := isQueueOwnsBase(merr); owned {
-			return nil, queueOwnsBaseOutput(bae, run.Repo, runID, start), nil
+			return queueOwnsBaseOutput(bae, run.Repo, runID, start), nil
 		}
 		ae, pending := isChecksPending(merr)
 		if !pending {
@@ -1929,9 +1941,9 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 			// genuine dispatch failure. Return the resumable checkpoint rather than
 			// a spurious tool error.
 			if sawChecksPending && deadlineCtx.Err() != nil {
-				return nil, r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
+				return r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
 			}
-			return nil, MergeRunOutput{}, fmt.Errorf("merge run: %w", merr)
+			return MergeRunOutput{}, fmt.Errorf("merge run: %w", merr)
 		}
 		sawChecksPending = true
 		checksDetails = ae.Details
@@ -1942,12 +1954,12 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 		// draft, review_required, changes_requested) returns at once: no wait
 		// tick, no re-POST.
 		if notMergeReadyNonResumable(ae.Details) {
-			return nil, r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
+			return r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
 		}
 		// Wait one poll tick, bounded by the shared deadline and ctx. On
 		// exhaustion return the resumable checks_pending checkpoint.
 		if !time.Now().Before(deadline) {
-			return nil, r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
+			return r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
 		}
 		wait := interval
 		// A resumable not_merge_ready re-POSTs on the slow 30s cadence
@@ -1963,7 +1975,7 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 		select {
 		case <-deadlineCtx.Done():
 			timer.Stop()
-			return nil, r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
+			return r.checksPendingCheckpoint(ctx, runID, checksSeq, start, checksDetails), nil
 		case <-timer.C:
 		}
 	}
@@ -1974,7 +1986,7 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 	// anchor to await past and nothing would settle within the budget. Return
 	// at once, BEFORE the terminal await is ever armed.
 	if res.Queued {
-		return nil, queuedOutput(res, run.Repo, runID, start), nil
+		return queuedOutput(res, run.Repo, runID, start), nil
 	}
 
 	out := MergeRunOutput{
@@ -2001,7 +2013,7 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 		step := postMergeStep(run)
 		out.NextAction = &step
 		out.Message = alreadyMergedMessage(res)
-		return nil, out, nil
+		return out, nil
 	}
 
 	// Await the terminal merge with the REMAINING budget (the shared deadline),
@@ -2023,12 +2035,12 @@ func (r *runResolver) mergeRunCore(ctx context.Context, _ *mcp.CallToolRequest, 
 		out.NextAction = &step
 	case "timeout":
 		out.Message = appendAcceptanceAdvisory(
-			fmt.Sprintf("no pr_merged / post_merge_observed entry landed within %ds. The merge was dispatched (a head-pinned GitHub merge is synchronous; an unpinned one is queued); re-invoke fishhawk_merge_run to resume the wait (the endpoint is idempotent — the re-POST records no duplicate verdict row), or poll fishhawk_get_run_status."+mergeTimeoutBlockedPRHint, clampAwaitTimeout(in.TimeoutSeconds)),
+			fmt.Sprintf("no pr_merged / post_merge_observed entry landed within %ds. The merge was dispatched (a head-pinned GitHub merge is synchronous; an unpinned one is queued); re-invoke fishhawk_merge_run to resume the wait (the endpoint is idempotent — the re-POST records no duplicate verdict row), or poll fishhawk_get_run_status."+mergeTimeoutBlockedPRHint, timeout),
 			r.acceptanceBlockerAdvisoryFor(ctx, runID))
 	case "run_terminal":
 		out.Message = fmt.Sprintf("run %s reached terminal state %q while awaiting the merge and no pr_merged / post_merge_observed entry landed — the merge will most likely never settle. Check fishhawk_get_run_status before re-invoking.", runID, runState)
 	}
-	return nil, out, nil
+	return out, nil
 }
 
 // awaitMergeTerminal polls the run audit for the first pr_merged /

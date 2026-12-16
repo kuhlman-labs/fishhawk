@@ -13,23 +13,30 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/bundle"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/devfixtures"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mcpserver"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	runpkg "github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -3999,11 +4006,11 @@ func fixupConcernNote(i, n int) string {
 // newConcernFixupServer wires a backend over real Postgres with the durable
 // concern store, parks an implement stage at its gate, and seeds count raised
 // implement-review concerns with n-byte single-line notes.
-func newConcernFixupServer(t *testing.T, ctx context.Context, fx *e2eFixture, count, n int) (*httptest.Server, audit.Repository, concern.Repository, *runpkg.Stage, []*concern.Concern) {
+func newConcernFixupServer(t *testing.T, ctx context.Context, fx *e2eFixture, count, n int, configure ...func(*server.Config)) (*httptest.Server, audit.Repository, concern.Repository, *runpkg.Stage, []*concern.Concern) {
 	t.Helper()
 	auditRepo := audit.NewPostgresRepository(fx.pool)
 	concernRepo := concern.NewPostgresRepository(fx.pool)
-	srv := server.New(server.Config{
+	cfg := server.Config{
 		Addr:         "127.0.0.1:0",
 		RunRepo:      fx.runRepo,
 		AuditRepo:    auditRepo,
@@ -4011,8 +4018,11 @@ func newConcernFixupServer(t *testing.T, ctx context.Context, fx *e2eFixture, co
 		ConcernRepo:  concernRepo,
 		APITokenRepo: fx.apitokenRepo,
 		GitHub:       githubclient.New(nil),
-	})
-	httpSrv := httptest.NewServer(srv.Handler())
+	}
+	for _, apply := range configure {
+		apply(&cfg)
+	}
+	httpSrv := httptest.NewServer(server.New(cfg).Handler())
 	t.Cleanup(httpSrv.Close)
 
 	stage, err := fx.runRepo.CreateStage(ctx, runpkg.CreateStageParams{
@@ -4375,5 +4385,501 @@ func TestE2E_Fixup_InfraParkedAcceptanceAdmitsFixup(t *testing.T) {
 	}
 	if !resA.IsError || !strings.Contains(toolContentString(t, resA), "fixup_not_applicable") {
 		t.Errorf("category A fix-up = %s, want a fixup_not_applicable refusal", toolContentString(t, resA))
+	}
+}
+
+// Read only the fields under test. The expectation comes from the submitted
+// IDs and the trigger envelope, independently of both transport projections.
+type routeLink struct {
+	StageID  string `json:"stage_id"`
+	Sequence int64  `json:"trigger_sequence"`
+}
+
+type routeRef struct {
+	routeLink
+	Phase     string `json:"phase"`
+	Kind      string `json:"actor_kind"`
+	Subject   string `json:"actor_subject"`
+	Delegated string `json:"delegated"`
+}
+
+type observedRoute struct {
+	routeRef
+	Type  string   `json:"stage_type"`
+	State string   `json:"stage_state"`
+	IDs   []string `json:"concern_ids"`
+}
+
+type routeObservation struct {
+	Warning string          `json:"fixup_warning"`
+	Routes  []observedRoute `json:"fixup_routes"`
+}
+
+type routeRow struct {
+	ID       string     `json:"id"`
+	State    string     `json:"state"`
+	Stored   string     `json:"stored_state"`
+	RoutedBy *routeLink `json:"routed_by"`
+}
+
+type routeGate struct {
+	routeObservation
+	Readiness *routeObservation `json:"merge_readiness"`
+	Open      []routeRow        `json:"open"`
+	Settled   []routeRow        `json:"settled"`
+}
+
+type routeRun struct {
+	routeObservation
+	Concerns struct {
+		Open  *int       `json:"open"`
+		Items []routeRow `json:"items"`
+	} `json:"concerns"`
+}
+
+type routeStatus struct {
+	Actions  *routeObservation `json:"next_actions"`
+	Run      routeRun          `json:"run"`
+	Elisions struct {
+		Budget int    `json:"budget"`
+		Source string `json:"budget_source"`
+	} `json:"elisions"`
+}
+
+// The SDK supplies a separate visible content channel. toolContentString
+// concatenates the two, which could mask a warning lost from one of them.
+func routeTool(t *testing.T, ctx context.Context, cs *mcp.ClientSession, name string, args map[string]any, dst any) int {
+	t.Helper()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var visible any
+	var text strings.Builder
+	for _, block := range res.Content {
+		if part, ok := block.(*mcp.TextContent); ok {
+			text.WriteString(part.Text)
+		}
+	}
+	if res.IsError || json.Unmarshal([]byte(text.String()), &visible) != nil || !reflect.DeepEqual(visible, res.StructuredContent) {
+		t.Fatalf("%s failed or visible JSON differs from structuredContent: %s", name, text.String())
+	}
+	decodeStructured(t, res, dst)
+	encoded, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return max(text.Len(), len(encoded))
+}
+
+// The same observation must reach the run, gate, optional readiness and
+// next_actions. nil means the first attempt or a settled pass.
+func readRouteViews(t *testing.T, ctx context.Context, base, token string, id uuid.UUID, cs *mcp.ClientSession, want *observedRoute, pr bool) (routeRun, routeGate) {
+	t.Helper()
+	var run routeRun
+	var gate routeGate
+	getRunJSON(t, ctx, base, token, id, &run)
+	fixupHTTP(t, ctx, base+"/v0/runs/"+id.String()+"/gate-view", token, "", nil, 200, &gate)
+	var tool struct {
+		Gate routeGate `json:"gate_view"`
+	}
+	routeTool(t, ctx, cs, "fishhawk_get_gate_view", map[string]any{"run_id": id.String()}, &tool)
+	var status routeStatus
+	routeTool(t, ctx, cs, "fishhawk_get_run_status", map[string]any{"run_id": id.String(), "audit_limit": 1}, &status)
+	// REST emits an empty array for zero open concerns. The MCP status
+	// mirror omits that empty items field while retaining the count.
+	if !reflect.DeepEqual(gate, tool.Gate) || run.Concerns.Open == nil || !reflect.DeepEqual(run.Concerns.Open, status.Run.Concerns.Open) ||
+		run.Concerns.Items == nil || (len(run.Concerns.Items) == 0 && status.Run.Concerns.Items != nil) ||
+		!slices.EqualFunc(run.Concerns.Items, status.Run.Concerns.Items, func(a, b routeRow) bool { return reflect.DeepEqual(a, b) }) {
+		t.Fatalf("HTTP/MCP gate or run concern disagreement: gate=%+v MCP=%+v run=%+v MCP=%+v", gate, tool.Gate, run.Concerns, status.Run.Concerns)
+	}
+	if (gate.Readiness != nil) != pr || (pr && !reflect.DeepEqual(*gate.Readiness, gate.routeObservation)) {
+		t.Fatalf("PR=%v readiness=%+v gate=%+v", pr, gate.Readiness, gate.routeObservation)
+	}
+	if !reflect.DeepEqual(run.routeObservation, gate.routeObservation) || !reflect.DeepEqual(status.Actions, &gate.routeObservation) {
+		t.Fatalf("run=%+v gate=%+v next_actions=%+v", run.routeObservation, gate.routeObservation, status.Actions)
+	}
+	if want == nil {
+		if gate.Warning != "" || gate.Routes != nil {
+			t.Fatalf("unexpected fix-up on clean read: %+v", gate.routeObservation)
+		}
+	} else if !reflect.DeepEqual(gate.Routes, []observedRoute{*want}) || !strings.Contains(gate.Warning, "WARNING") ||
+		!strings.Contains(gate.Warning, want.StageID) || !strings.Contains(gate.Warning, want.Subject) ||
+		!strings.Contains(gate.Warning, fmt.Sprintf("trigger %d", want.Sequence)) || !strings.Contains(gate.Warning, want.Delegated) ||
+		!strings.Contains(gate.Warning, "move the head") || !strings.Contains(gate.Warning, "Wait for settlement") ||
+		!strings.Contains(gate.Warning, "refresh and verify the PR head") || !strings.Contains(gate.Warning, "gate-view") ||
+		(want.Phase == "queued" && !strings.Contains(gate.Warning, "Dispatch")) {
+		t.Fatalf("gate=%+v, want warning and route %+v", gate.routeObservation, want)
+	}
+	return run, gate
+}
+
+// GET when body is empty, otherwise POST the supplied bytes unchanged.
+func fixupHTTP(t *testing.T, ctx context.Context, url, bearer, body string, headers map[string]string, status int, dst any) {
+	t.Helper()
+	method := http.MethodGet
+	if body != "" {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != status {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("%s %s: got %d, want %d: %s", method, url, resp.StatusCode, status, b)
+	}
+	if dst != nil {
+		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func triggerLink(t *testing.T, ctx context.Context, au audit.Repository, runID, stageID uuid.UUID) routeLink {
+	t.Helper()
+	entries, err := au.ListForRunByCategory(ctx, runID, server.CategoryStageFixupTriggered)
+	if err != nil || len(entries) != 1 || entries[0].Sequence <= 0 ||
+		entries[0].StageID == nil || *entries[0].StageID != stageID {
+		t.Fatalf("trigger rows=%v err=%v", entries, err)
+	}
+	return routeLink{stageID.String(), entries[0].Sequence}
+}
+
+func checkRouteHistory(t *testing.T, ctx context.Context, base, token string, id uuid.UUID, want observedRoute, settled bool) {
+	t.Helper()
+	var history struct {
+		Items []struct {
+			Category string `json:"category"`
+			Sequence int64  `json:"sequence"`
+			StageID  string `json:"stage_id"`
+			Kind     string `json:"actor_kind"`
+			Subject  string `json:"actor_subject"`
+			Payload  struct {
+				IDs       []string `json:"concern_ids"`
+				Delegated string   `json:"delegated"`
+				Auth      string   `json:"auth_method"`
+			} `json:"payload"`
+		} `json:"items"`
+	}
+	fixupHTTP(t, ctx, base+"/v0/runs/"+id.String()+"/audit", token, "", nil, 200, &history)
+	var triggers, outcomes int
+	for _, e := range history.Items {
+		switch e.Category {
+		case server.CategoryStageFixupTriggered:
+			triggers++
+			if e.StageID != want.StageID || e.Sequence != want.Sequence || e.Kind != want.Kind || e.Subject != want.Subject ||
+				e.Payload.Delegated != want.Delegated || !slices.Equal(e.Payload.IDs, want.IDs) {
+				t.Fatalf("trigger=%+v, want %+v", e, want)
+			}
+		case "fixup_no_changes":
+			outcomes++
+			if e.StageID != want.StageID || e.Sequence <= want.Sequence || e.Payload.Auth != "ed25519" {
+				t.Fatalf("wrong settlement %+v for %+v", e, want)
+			}
+		}
+	}
+	if triggers != 1 || outcomes > 1 || (outcomes == 1) != settled {
+		t.Fatalf("settled=%v: trigger count %d, no-change count %d", settled, triggers, outcomes)
+	}
+}
+
+func TestE2E_Fixup_RouteWarningThroughSettlement(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(60*time.Second))
+	defer cancel()
+	if _, err := fx.runRepo.TransitionRun(ctx, fx.runID, runpkg.StateRunning); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.runRepo.SetRunPullRequestURL(ctx, fx.runID, "https://github.com/kuhlman-labs/fishhawk/pull/5762"); err != nil {
+		t.Fatal(err)
+	}
+	forge := &vouchHeadForge{prHead: strings.Repeat("2", 40)}
+	srv, au, cr, stage, rows := newConcernFixupServer(t, ctx, fx, 12, 48, func(cfg *server.Config) { cfg.GitHub = forge.client(t) })
+	writer := connectMCPClient(t, ctx, fx.mcpBinary, fx.operatorTok, srv.URL)
+	readerToken, err := fx.apitokenRepo.Issue(ctx, "github:other-reader", []string{"read:runs", "read:audit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := readerToken.PlainText
+	reader := connectMCPClient(t, ctx, fx.mcpBinary, token, srv.URL)
+	_, step, _ := strings.Cut(reader.InitializeResult().Instructions, "\n7. ")
+	prefix, _, found := strings.Cut(step, "Approve the PR")
+	if !found || !strings.Contains(prefix, "fishhawk_get_gate_view") || !strings.Contains(prefix, "Queued or running") || !strings.Contains(prefix, "settle") ||
+		!strings.Contains(prefix, "refresh and verify") || strings.Contains(prefix, "gh pr review --approve") {
+		t.Fatalf("stdio initialization missing pre-approval gate check: %s", prefix)
+	}
+
+	var ids []string
+	for _, i := range []int{10, 2, 7, 1, 6, 5, 4, 0, 8, 9, 3} {
+		ids = append(ids, rows[i].ID.String())
+	}
+	var result map[string]any
+	callTool(t, ctx, writer, "fishhawk_fixup_stage", map[string]any{"stage_id": stage.ID.String(), "concern_ids": ids, "reason": "route in review order"}, &result)
+	route := observedRoute{
+		routeRef: routeRef{routeLink: triggerLink(t, ctx, au, fx.runID, stage.ID), Kind: "user", Subject: "brett@e2e-test", Phase: "queued"},
+		Type:     "implement", State: "pending", IDs: ids,
+	}
+	check := func(waived, settled bool) {
+		t.Helper()
+		checkRouteHistory(t, ctx, srv.URL, token, fx.runID, route, settled)
+		want := &route
+		if settled {
+			want = nil
+		}
+		run, gate := readRouteViews(t, ctx, srv.URL, token, fx.runID, reader, want, true)
+		var ledger struct {
+			Items []routeRow `json:"items"`
+		}
+		fixupHTTP(t, ctx, srv.URL+"/v0/runs/"+fx.runID.String()+"/concerns?state=all", token, "", nil, 200, &ledger)
+		states := map[string]string{rows[11].ID.String(): "raised"}
+		links := map[string]*routeLink{}
+		for _, id := range ids {
+			states[id] = "addressed_pending"
+			if !settled {
+				links[id] = &route.routeLink
+			}
+		}
+		if waived {
+			states[ids[0]] = "waived"
+			delete(links, ids[0])
+		}
+		for surface, items := range map[string][]routeRow{"ledger": ledger.Items, "gate": slices.Concat(gate.Open, gate.Settled), "run": run.Concerns.Items} {
+			seen := map[string]bool{}
+			for _, row := range items {
+				var link *routeLink
+				if surface != "ledger" {
+					link = links[row.ID]
+				}
+				if seen[row.ID] || states[row.ID] == "" || states[row.ID] != row.State || row.Stored != "" || !reflect.DeepEqual(row.RoutedBy, link) {
+					t.Fatalf("%s row=%+v link=%+v, want %s link=%+v", surface, row, row.RoutedBy, states[row.ID], link)
+				}
+				seen[row.ID] = true
+			}
+			n := len(rows)
+			if surface == "run" && waived {
+				n--
+			}
+			if len(seen) != n || (surface == "run" && (waived && seen[ids[0]] ||
+				*run.Concerns.Open != n || len(gate.Open) != n || len(gate.Settled) != len(rows)-n)) {
+				t.Fatalf("%s membership=%v, want %d", surface, seen, n)
+			}
+		}
+	}
+	waive := func(id string, hit bool) {
+		t.Helper()
+		const reason = "accepted in this review"
+		var out struct {
+			Concern struct {
+				routeRow
+				Warning string     `json:"fixup_warning"`
+				Refs    []routeRef `json:"fixup_refs"`
+			} `json:"concern"`
+		}
+		routeTool(t, ctx, writer, "fishhawk_waive_concern", map[string]any{"concern_id": id, "reason": reason, "judgement": "tradeoff", "tradeoff_cost": "left for later"}, &out)
+		got := out.Concern
+		if got.ID != id || got.State != "waived" || (hit && (!strings.Contains(got.Warning, route.StageID) || !reflect.DeepEqual(got.Refs, []routeRef{route.routeRef}))) ||
+			(!hit && (got.Warning != "" || got.Refs != nil)) {
+			t.Fatalf("waive hit=%v: %+v", hit, got)
+		}
+		saved, err := cr.GetByIDs(ctx, []uuid.UUID{uuid.MustParse(id)})
+		intents, auditErr := au.ListForRunByCategory(ctx, fx.runID, server.CategoryConcernWaived)
+		var intent struct {
+			ConcernID string `json:"concern_id"`
+		}
+		if err != nil || len(saved) != 1 || saved[0].State != concern.StateWaived || saved[0].StateReason != reason ||
+			auditErr != nil || len(intents) == 0 || json.Unmarshal(intents[len(intents)-1].Payload, &intent) != nil || intent.ConcernID != id {
+			t.Fatalf("waiver did not persist: row=%v error=%v intent=%+v error=%v", saved, err, intent, auditErr)
+		}
+	}
+	check(false, false)
+	waive(ids[0], true)
+	check(true, false)
+	for _, state := range []runpkg.StageState{runpkg.StageStateDispatched, runpkg.StageStateRunning} {
+		if _, err := fx.runRepo.TransitionStage(ctx, stage.ID, state, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	route.State, route.Phase = "running", "running"
+	check(true, false)
+	reportFixupNoChangesViaBackend(t, ctx, fx, stage.ID, "run/branch")
+	check(true, true)
+	waive(rows[11].ID.String(), false)
+}
+
+// Sessionless /mcp authenticates each tools/list and tools/call separately.
+type previewBearer string
+
+func (token previewBearer) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.Header.Set("Authorization", "Bearer "+string(token))
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func previewRouteClient(t *testing.T, ctx context.Context, base, token string) *mcp.ClientSession {
+	t.Helper()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "preview", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: base + "/mcp", HTTPClient: &http.Client{Transport: previewBearer(token)}, DisableStandaloneSSE: true, MaxRetries: -1,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	tools := map[string]string{}
+	for tool, err := range cs.Tools(ctx, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		tools[tool.Name] = strings.ToLower(strings.Join(strings.Fields(tool.Description), " "))
+	}
+	for name, action := range map[string]string{
+		"fishhawk_get_gate_view":  "before you approve the pull request",
+		"fishhawk_get_run_status": "before approving or reapproving",
+		"fishhawk_merge_run":      "gh pr review --approve",
+		"fishhawk_vouch_commit":   "re-approve the vouched head",
+	} {
+		prefix, _, found := strings.Cut(tools[name], action)
+		if !found || !strings.Contains(prefix, "fishhawk_get_gate_view") || !strings.Contains(prefix, "queued or running") ||
+			!strings.Contains(prefix, "wait") || !strings.Contains(prefix, "settle") || !strings.Contains(prefix, "refresh and verify") {
+			t.Fatalf("preview tools/list missing gate guidance before %q in %s", action, name)
+		}
+	}
+	return cs
+}
+
+// The budget reader uses InitializeParams. Negotiate over stdio against
+// the same preview run, separately from the sessionless HTTP tool calls.
+func checkPreviewBudget(t *testing.T, ctx context.Context, fx *e2eFixture, base, token string, id uuid.UUID, warning string) {
+	t.Helper()
+	const limit = 4096
+	au := audit.NewPostgresRepository(fx.pool)
+	for i := range 20 {
+		appendPreviewLedger(t, ctx, au, id, "cost_recorded", map[string]any{"index": i, "note": strings.Repeat("x", 400)})
+	}
+	cmd := exec.CommandContext(ctx, fx.mcpBinary)
+	cmd.Env = append(os.Environ(), "FISHHAWK_API_TOKEN="+token, "FISHHAWK_BACKEND_URL="+base)
+	caps := &mcp.ClientCapabilities{Extensions: map[string]any{"fishhawk/tool-result-limit": map[string]any{"bytes": limit}}}
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "bounded", Version: "1"}, &mcp.ClientOptions{Capabilities: caps}).Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	var out routeStatus
+	size := routeTool(t, ctx, cs, "fishhawk_get_run_status", map[string]any{"run_id": id.String(), "audit_limit": 50}, &out)
+	if size > limit || out.Elisions.Budget != limit || out.Elisions.Source != "advertised" || out.Actions == nil || out.Actions.Warning != warning {
+		t.Fatalf("bounded status: bytes=%d elisions=%+v actions=%+v", size, out.Elisions, out.Actions)
+	}
+}
+
+func TestE2E_Fixup_PreviewRouteLifecycle(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(180*time.Second))
+	defer cancel()
+	au := audit.NewPostgresRepository(fx.pool)
+	artifacts := artifact.NewPostgresRepository(fx.pool)
+	approvals := approval.NewPostgresRepository(fx.pool)
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config.Handler = server.New(server.Config{
+		Addr:    srv.Listener.Addr().String(),
+		RunRepo: fx.runRepo, AuditRepo: au, ArtifactRepo: artifacts, ApprovalRepo: approvals,
+		SigningRepo: signing.NewPostgresRepository(fx.pool), MCPTokenRepo: fx.mcpTokenRepo,
+		ConcernRepo: concern.NewPostgresRepository(fx.pool),
+		DevFixtures: devfixtures.NewApplier(devfixtures.Deps{Runs: fx.runRepo, Audit: au, Artifacts: artifacts, Approvals: approvals, Now: time.Now}),
+		MCPServerFactory: func(url, token string) *mcp.Server {
+			return mcpserver.NewServer(mcpserver.Config{BackendURL: url, APIToken: token, HTTPTransport: true})
+		},
+	}).Handler()
+	srv.Start()
+	t.Cleanup(srv.Close)
+	var result devfixtures.Result
+	fixupHTTP(t, ctx, srv.URL+"/v0/dev/fixtures", "", `{"scenario":"implement-running"}`, nil, 201, &result)
+	for _, tc := range []struct {
+		key, stage, state, phase, kind, subject, rule string
+		count, series                                 int
+	}{
+		{"with-running-fixup", "fixup-running", "running", "running", "agent", "operator-agent/campaign", "convergent_concerns", 11, 1},
+		{"with-queued-fixup", "fixup-queued", "pending", "queued", "user", "github:preview-operator", "", 10, 2},
+		{key: "target-run", stage: "implement"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			run := result.Runs[tc.key]
+			root := srv.URL + "/v0/runs/" + run.ID.String()
+			stage := run.Stages[tc.stage]
+			var key struct {
+				Private string `json:"private_key"`
+			}
+			fixupHTTP(t, ctx, root+"/signing-key", "", "{}", nil, 201, &key)
+			signed := func(path, body string, status int, dst any) {
+				t.Helper()
+				var sign struct {
+					Signature string `json:"signature"`
+				}
+				fixupHTTP(t, ctx, srv.URL+"/v0/dev/sign", "", body, map[string]string{"X-Fishhawk-Dev-Private-Key": key.Private}, 200, &sign)
+				fixupHTTP(t, ctx, root+path, "", body, map[string]string{"X-Fishhawk-Signature": sign.Signature}, status, dst)
+			}
+			var issued struct {
+				Token string `json:"token"`
+			}
+			signed("/mcp-token", "{}", 201, &issued)
+			token := issued.Token
+			cs := previewRouteClient(t, ctx, srv.URL, token)
+			report := "/pull-request?stage_id=" + stage.String()
+			if tc.key == "target-run" {
+				readRouteViews(t, ctx, srv.URL, token, run.ID, cs, nil, false)
+				// #4426 uses only this fresh first attempt. No fix-up is ever sent to it.
+				signed(report, `{"outcome":"failed","category":"C","reason":"runner_lost"}`, 200, nil)
+				var parked struct {
+					State string `json:"state"`
+				}
+				getRunJSON(t, ctx, srv.URL, token, run.ID, &parked)
+				var stages struct {
+					Items []struct {
+						ID       uuid.UUID `json:"id"`
+						State    string    `json:"state"`
+						Category string    `json:"failure_category"`
+					} `json:"items"`
+				}
+				fixupHTTP(t, ctx, root+"/stages", token, "", nil, 200, &stages)
+				st := stages.Items
+				if parked.State != "running" || len(st) != 4 || st[1].ID != stage || st[1].State != "failed" || st[1].Category != "C" ||
+					st[2].ID != run.Stages["acceptance"] || st[2].State != "pending" {
+					t.Fatalf("first-attempt park: run=%s stages=%+v", parked.State, st)
+				}
+				return
+			}
+			route := observedRoute{
+				routeRef: routeRef{routeLink: triggerLink(t, ctx, au, run.ID, stage), Kind: tc.kind, Subject: tc.subject, Delegated: tc.rule, Phase: tc.phase},
+				Type:     "implement", State: tc.state,
+			}
+			for i := 1; i <= tc.count; i++ {
+				route.IDs = append(route.IDs, fmt.Sprintf("5762%04d-0000-4000-8000-%012d", tc.series, i))
+			}
+			route.IDs[0], route.IDs[tc.count-1] = route.IDs[tc.count-1], route.IDs[0]
+			checkRouteHistory(t, ctx, srv.URL, token, run.ID, route, false)
+			_, gate := readRouteViews(t, ctx, srv.URL, token, run.ID, cs, &route, false)
+			if len(gate.Open)+len(gate.Settled) != 0 {
+				t.Fatal("audit-only fixture invented dispositions")
+			}
+			if tc.phase == "running" {
+				checkPreviewBudget(t, ctx, fx, srv.URL, token, run.ID, gate.Warning)
+				signed(report, `{"outcome":"fixup_no_changes","branch":"preview","base_sha":"2222222222222222222222222222222222222222"}`, 200, nil)
+				checkRouteHistory(t, ctx, srv.URL, token, run.ID, route, true)
+				readRouteViews(t, ctx, srv.URL, token, run.ID, cs, nil, false)
+			}
+		})
 	}
 }

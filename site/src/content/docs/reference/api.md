@@ -390,7 +390,7 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `DELETE` | `/v0/tokens/{token_id}` | Revoke an API token |
 | `GET` | `/v0/runs` | List workflow runs |
 | `POST` | `/v0/runs` | Create a workflow run |
-| `GET` | `/v0/runs/{run_id}` | Get a run |
+| `GET` | `/v0/runs/{run_id}` | Get a run and its unsettled implement fix-ups |
 | `POST` | `/v0/runs/{run_id}/cancel` | Cancel a run |
 | `POST` | `/v0/runs/{run_id}/consolidate` | Run the decomposed-parent fan-in (E24.2) on demand |
 | `POST` | `/v0/runs/{run_id}/integrate-wave` | Non-settling per-wave fan-in of a decomposed parent (E24.X / |
@@ -398,10 +398,10 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/redrive` | Re-drive a failed decomposition child run |
 | `POST` | `/v0/runs/{run_id}/revive` | Revive a terminal-failed run (one-verb batch re-park) |
 | `POST` | `/v0/runs/{run_id}/reset-branch` | Force-reset a run branch off a foreign on-top commit |
-| `POST` | `/v0/runs/{run_id}/rebase-branch` | Advance a run branch onto its declared base (operator-gated) |
+| `POST` | `/v0/runs/{run_id}/rebase-branch` | Advance the run branch onto its base and report fix-ups observed before rebase |
 | `POST` | `/v0/runs/{run_id}/vouch-commit` | Vouch a foreign commit as run-authored lineage |
 | `POST` | `/v0/runs/{run_id}/retrigger-ci` | Re-run a run PR's failed CI at the current head |
-| `POST` | `/v0/runs/{run_id}/merge` | Record an operator merge verdict and dispatch the forge merge (on GitHub a head-pinned merge is synchronous, never an auto-merge) with the repository's declared merge method, default squash (skipped when already merged) |
+| `POST` | `/v0/runs/{run_id}/merge` | Record a merge verdict and dispatch the forge merge, with fix-up guidance before PR approval |
 | `POST` | `/v0/runs/{run_id}/grooming-dispositions` | Record per-entry grooming dispositions (operator-only) |
 | `GET` | `/v0/runs/{run_id}/grooming-dispositions` | Read back the recorded grooming dispositions for a run |
 | `POST` | `/v0/runs/{run_id}/upkeep-dispositions` | Record per-finding upkeep dispositions (captain-only) |
@@ -419,7 +419,7 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch` | Mark a host-local spawn attempt so a parked stage becomes 'dispatched' |
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/progress` | Record a stage's mid-execution progress heartbeat |
 | `GET` | `/v0/runs/{run_id}/audit` | List audit entries for a run |
-| `GET` | `/v0/runs/{run_id}/gate-view` | Gate-scoped decision view for a run |
+| `GET` | `/v0/runs/{run_id}/gate-view` | Read the review gate, run-wide fix-ups and merge readiness |
 | `GET` | `/v0/runs/{run_id}/scope-overlap` | Live cross-run scope overlap for a run |
 | `GET` | `/v0/runs/{run_id}/campaign-pending-amendments` | Pending scope amendments on every run of this run's campaign |
 | `GET` | `/v0/runs/{run_id}/budget` | Current periodic-budget status for a run's workflow |
@@ -518,7 +518,7 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/stages/{stage_id}/retry` | Retry a failed stage or reopen an eligible acceptance stage |
 | `POST` | `/v0/stages/{stage_id}/acceptance-admission` | Pre-spawn acceptance short-circuit admission |
 | `POST` | `/v0/stages/{stage_id}/fixup` | Route advisory implement-review concerns back to the agent |
-| `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry to the head of its base's line, or directly behind an entry it may never displace |
+| `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry or explain why it must wait |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
 | `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run |
 | `GET` | `/v0/all-stop` | Read the repository all stops binding runs the caller can see |
@@ -526,12 +526,12 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/all-stop/release` | Release a repository all stop |
 | `POST` | `/v0/runs/{run_id}/split-filing/resume` | Resume a stopped split-proposal child filing |
 | `POST` | `/v0/stages/{stage_id}/concurrency/promote` | Promote a queued waiter to the front of its concurrency group |
-| `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open review concern with an audited reason |
-| `POST` | `/v0/concerns/{concern_id}/waive-proposal` | Propose a waive of a server-check concern for a human to confirm |
-| `POST` | `/v0/concerns/{concern_id}/waive-proposal/confirm` | Confirm a pending waive proposal (Web UI session only) |
-| `POST` | `/v0/concerns/{concern_id}/waive-proposal/reject` | Reject a pending waive proposal (Web UI session only) |
-| `GET` | `/v0/runs/{run_id}/concerns` | List a run's review concerns, optionally with its decomposition children's |
-| `POST` | `/v0/runs/{run_id}/concerns/waive` | Waive several of one run's open concerns with one audited reason |
+| `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open concern with an audited reason and report affected fix-ups |
+| `POST` | `/v0/concerns/{concern_id}/waive-proposal` | Propose a server-check waiver for human confirmation and report affected fix-ups |
+| `POST` | `/v0/concerns/{concern_id}/waive-proposal/confirm` | Confirm a waiver and report affected fix-ups (Web UI session only) |
+| `POST` | `/v0/concerns/{concern_id}/waive-proposal/reject` | Reject a waiver proposal and report affected fix-ups (Web UI session only) |
+| `GET` | `/v0/runs/{run_id}/concerns` | List stored concerns for a run and optionally its decomposition children |
+| `POST` | `/v0/runs/{run_id}/concerns/waive` | Waive open concerns with one audited reason and identify live fix-up matches |
 | `POST` | `/v0/runs/{run_id}/concerns/resolve` | Resolve routed concerns as addressed on the operator's evidence (human-only) |
 | `POST` | `/v0/runs/{run_id}/escapes` | Record an escaped defect, or close a pending one with a human attestation |
 | `POST` | `/v0/runs/{run_id}/divergence/{sequence}/answer` | Answer a divergence question — one-off, or a change of doctrine |

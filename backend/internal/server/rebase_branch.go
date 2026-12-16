@@ -74,6 +74,11 @@ type rebaseBranchRequest struct {
 // at the pre-merge head leaves NewHeadSHA empty. An empty MergeCommitSHA is
 // never read as "already up to date": the behind-probe decides that.
 type rebaseBranchResponse struct {
+	// Both fields describe the run before the advance, even if this call
+	// converted a queued D6 fix-up into a verify-only pass.
+	FixupWarning string     `json:"fixup_warning,omitempty"`
+	FixupRefs    []fixupRef `json:"fixup_refs,omitempty"`
+
 	RunID          string `json:"run_id"`
 	PRNumber       int    `json:"pr_number"`
 	Branch         string `json:"branch"`
@@ -378,9 +383,12 @@ func (s *Server) handleRebaseRunBranch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Observe once on the authorized request, outside the shared queue
+	// worker and the detached post-merge tail.
+	observed := s.resolveFixupAdvisory(r.Context(), runRow, nil, nil)
 	out, refusal := s.advanceRunBranch(r.Context(), runRow, rebaseOperatorActor(r.Context()), reqBody.Reason)
 	if refusal != nil {
-		s.writeRebaseAdvanceRefusal(w, r, runID, refusal)
+		s.writeRebaseAdvanceRefusal(w, r, runID, refusal, observed)
 		return
 	}
 
@@ -402,6 +410,8 @@ func (s *Server) handleRebaseRunBranch(w http.ResponseWriter, r *http.Request) {
 		out.CleanVerified, rebaseRerunRequest{Requested: reqBody.RerunFailedVerify, Reason: reqBody.Reason})
 
 	s.writeJSON(w, r, http.StatusOK, rebaseBranchResponse{
+		FixupWarning:               observed.warning(),
+		FixupRefs:                  observed.refs(),
 		RunID:                      runID.String(),
 		PRNumber:                   out.PRNumber,
 		Branch:                     out.Branch,
@@ -443,7 +453,7 @@ func (s *Server) handleRebaseRunBranch(w http.ResponseWriter, r *http.Request) {
 //     the failed pass and its reason;
 //   - merge_failed → 502 rebase_merge_failed (nothing was written).
 func (s *Server) writeRebaseAdvanceRefusal(w http.ResponseWriter, r *http.Request,
-	runID uuid.UUID, ref *rebaseAdvanceRefusal) {
+	runID uuid.UUID, ref *rebaseAdvanceRefusal, observed fixupAdvisory) {
 	switch ref.Kind {
 	case rebaseAdvanceRefusalConflict:
 		start, refusal := s.startConflictResolutionPass(r, runID, ref.Branch, ref.BaseRef, ref.HeadSHA)
@@ -452,6 +462,8 @@ func (s *Server) writeRebaseAdvanceRefusal(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		s.writeJSON(w, r, http.StatusAccepted, rebaseBranchResponse{
+			FixupWarning:                observed.warning(),
+			FixupRefs:                   observed.refs(),
 			RunID:                       runID.String(),
 			PRNumber:                    ref.PRNumber,
 			Branch:                      ref.Branch,
@@ -973,7 +985,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 // carries only the state) and fishhawk_merge_run as the verb that enqueues
 // once the run is eligible. No implement re-open happens on this path.
 func (s *Server) rebaseNotQueuedFields(ctx context.Context, runRow *run.Run, head string, rerun bool) rebaseMergeCandidateFields {
-	note := mergeCandidateNotQueuedNote
+	note := restFixupApprovalAdvice + mergeCandidateNotQueuedNote
 	if elig := s.mergeQueueAdmissionEligibility(ctx, runRow, head); len(elig.Reasons) > 0 {
 		note += " Reasons: " + mergeQueueReasonsText(elig.Reasons) + "."
 	}

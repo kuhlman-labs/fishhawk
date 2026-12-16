@@ -37,6 +37,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/operatorrole"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
@@ -15055,19 +15056,7 @@ func getRunStatusBudgetSourceOverSDK(t *testing.T, caps *mcp.ClientCapabilities)
 	srv := buildServer(cfg)
 	registerTools(srv, &runResolver{api: newAPIClient(cfg), getenv: envFuncFromMap(nil)})
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, &mcp.ClientOptions{Capabilities: caps})
-	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	serverSession, err := srv.Connect(ctx, serverTransport, nil)
-	if err != nil {
-		t.Fatalf("server connect: %v", err)
-	}
-	defer serverSession.Close()
-	clientSession, err := client.Connect(ctx, clientTransport, nil)
-	if err != nil {
-		t.Fatalf("client connect: %v", err)
-	}
-	defer clientSession.Close()
-
+	clientSession := toolSessionWithCapabilities(t, srv, caps)
 	res, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "fishhawk_get_run_status",
 		Arguments: map[string]any{"run_id": runID.String(), "audit_limit": 200},
@@ -20983,5 +20972,706 @@ func TestHostDispatcherEligible_RedactedParentIneligible(t *testing.T) {
 	}
 	if reason != hdIneligibleRedactedParent {
 		t.Errorf("reason = %q, want %q", reason, hdIneligibleRedactedParent)
+	}
+}
+
+func toolSessionWithCapabilities(t *testing.T, srv *mcp.Server, caps *mcp.ClientCapabilities) *mcp.ClientSession {
+	t.Helper()
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, &mcp.ClientOptions{Capabilities: caps})
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	t.Cleanup(func() { _ = serverSession.Close() })
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() { _ = clientSession.Close() })
+
+	return clientSession
+}
+
+// These are backend spellings, independent of the MCP mirrors. A drift in
+// either the decode or the SDK output must lose a value at the boundary.
+const (
+	fxStage   = "00000000-0000-4000-8000-000000000012"
+	fxHit     = "00000000-0000-4000-8000-000000000009"
+	fxOther   = "00000000-0000-4000-8000-000000000002"
+	fxLink    = `"stage_id":"` + fxStage + `","trigger_sequence":718`
+	fxRef     = `{` + fxLink + `,"phase":"queued","actor_kind":"agent","actor_subject":"operator-agent/campaign","delegated":"convergent_concerns"}`
+	fxWarning = "WARNING — queued implement fix-up " + fxStage + ", trigger 718 by operator-agent/campaign (convergent_concerns). Wait for settlement, refresh and verify the PR head and reread gate-view."
+)
+
+func fixupCall(t *testing.T, cs *mcp.ClientSession, name string, args any, wantError bool) *mcp.CallToolResult {
+	t.Helper()
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if res.IsError != wantError {
+		t.Fatalf("%s IsError = %v: %.600s", name, res.IsError, rejectResultText(t, res))
+	}
+	return res
+}
+
+// Compare both SDK surfaces before checking individual values. The visible
+// JSON must lead with the warning even when notes or result lists are long.
+func fixupResult(t *testing.T, res *mcp.CallToolResult, wrapper string, warning string) map[string]any {
+	t.Helper()
+	text := strings.TrimSpace(rejectResultText(t, res))
+	var visible map[string]any
+	if err := json.Unmarshal([]byte(text), &visible); err != nil || res.IsError || !reflect.DeepEqual(visible, res.StructuredContent) {
+		t.Fatalf("visible and structured results differ or invalid JSON (%v): %.500s", err, text)
+	}
+	prefix := "{"
+	if wrapper != "" {
+		prefix += `"` + wrapper + `":{`
+		visible, _ = visible[wrapper].(map[string]any)
+		if visible == nil {
+			t.Fatalf("missing %s wrapper", wrapper)
+		}
+	}
+	if warning != "" {
+		// Only the single waiver uses SDK key order. Bulk warnings must
+		// precede even the affected ID list.
+		before, _, found := strings.Cut(text, `"fixup_warning":`)
+		if wrapper == "concern" {
+			if strings.Contains(before, `"note":`) || strings.Contains(before, `"reason":`) || strings.Contains(before, `"results":`) {
+				t.Fatalf("waiver prose precedes warning: %.350s", text)
+			}
+		} else if before != prefix {
+			t.Fatalf("missing or buried fixup_warning in %s: %.350s", wrapper, text)
+		}
+		if !found || visible["fixup_warning"] != warning {
+			t.Fatalf("missing or buried fixup_warning in %s: %.350s", wrapper, text)
+		}
+	} else {
+		for _, key := range []string{"fixup_warning", "fixup_routes", "fixup_refs", "affected_concern_ids"} {
+			if _, ok := visible[key]; ok {
+				t.Fatalf("unexpected %s on clean/legacy result", key)
+			}
+		}
+	}
+	return visible
+}
+
+func requireFixupSchema(t *testing.T, name string, keys ...string) {
+	t.Helper()
+	schema := string(mustMarshal(t, toolRegCacheTool(t, name).OutputSchema))
+	for _, key := range keys {
+		if !strings.Contains(schema, `"`+key+`":{`) {
+			t.Errorf("%s ListTools output schema missing %s", name, key)
+		}
+	}
+}
+
+func TestGateViewFixupWire(t *testing.T) {
+	requireFixupSchema(t, "fishhawk_get_gate_view", "gate_view", "fixup_warning", "fixup_routes", "stage_state", "trigger_sequence", "actor_subject", "delegated", "concern_ids", "stored_state", "routing_state", "routed_by")
+	args := map[string]any{"run_id": mqPromoteRunID, "stage_kind": "implement"}
+	t.Run("active", func(t *testing.T) {
+		const routes = `[{` + fxLink + `,"stage_type":"implement","stage_state":"pending","phase":"queued","actor_kind":"agent","actor_subject":"operator-agent/campaign","delegated":"convergent_concerns","concern_ids":["` + fxHit + `","` + fxOther + `"]},{"phase":"running","concern_ids":[]},{"phase":"unknown"}]`
+		const advisory = `"fixup_warning":"` + fxWarning + `","fixup_routes":` + routes
+		body := json.RawMessage(`{` + advisory + `,"run_id":"` + mqPromoteRunID + `",
+            "merge_readiness":{` + advisory + `,"blockers":[],"undetermined":["approval"]},
+            "open":[{"id":"` + fxHit + `","state":"addressed_pending","stored_state":"reopened","routed_by":{` + fxLink + `},"note":"` + gateViewNote96Plus + `"}],
+            "settled":[{"id":"` + fxOther + `","state":"superseded","routing_state":"addressed_pending","routed_by":{` + fxLink + `}}]}`)
+		srv, _ := newGateViewBackend(t, 200, body)
+		view := fixupResult(t, callGateView(t, srv, args), "gate_view", fxWarning)
+		readiness := view["merge_readiness"].(map[string]any)
+		var want []any
+		if err := json.Unmarshal([]byte(routes), &want); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(view["fixup_routes"], want) || !reflect.DeepEqual(readiness["fixup_routes"], want) || readiness["fixup_warning"] != fxWarning || mustMarshalJSON(t, readiness["undetermined"]) != `["approval"]` || mustMarshalJSON(t, readiness["blockers"]) != "[]" {
+			t.Fatalf("gate/readiness route or verdict drift: %v / %v", view["fixup_routes"], readiness)
+		}
+		open := view["open"].([]any)[0].(map[string]any)
+		settled := view["settled"].([]any)[0].(map[string]any)
+		link := map[string]any{"stage_id": fxStage, "trigger_sequence": float64(718)}
+		if open["note"] != gateViewNote96Plus || open["state"] != "addressed_pending" || open["stored_state"] != "reopened" || !reflect.DeepEqual(open["routed_by"], link) {
+			t.Errorf("open routing: %v", open)
+		}
+		if settled["state"] != "superseded" || settled["routing_state"] != "addressed_pending" || !reflect.DeepEqual(settled["routed_by"], link) {
+			t.Errorf("settled routing: %v", settled)
+		}
+	})
+	t.Run("legacy", func(t *testing.T) {
+		srv, _ := newGateViewBackend(t, 200, json.RawMessage(`{"open":[{"state":"raised"}],"settled":[{"state":"waived"}]}`))
+		view := fixupResult(t, callGateView(t, srv, args), "gate_view", "")
+		for _, key := range []string{"routed_by", "stored_state", "routing_state", "merge_readiness"} {
+			if strings.Contains(mustMarshalJSON(t, view), key) {
+				t.Errorf("legacy response gained %s", key)
+			}
+		}
+	})
+	t.Run("checklist", func(t *testing.T) {
+		desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), "fishhawk_get_gate_view")
+		_, checklist, _ := strings.Cut(desc, "pre-approval checklist.")
+		requireGateFirst(t, checklist, "before you approve the pull request")
+	})
+}
+
+func requireGateFirst(t *testing.T, text, action string) {
+	t.Helper()
+	rest := strings.ToLower(text)
+	for _, part := range []string{"reread fishhawk_get_gate_view", "fixup_warning", "fixup_routes", "queued or running", "move the head", "wait", "settle", "refresh", "verify the pr head", "recheck the gate", action} {
+		var ok bool
+		_, rest, ok = strings.Cut(rest, part)
+		if !ok {
+			t.Fatalf("missing or late %q before %q: %.500s (check MCP tool guidance and mcpserver/README.md)", part, action, text)
+		}
+	}
+}
+
+func TestFixupActionToolResults(t *testing.T) {
+	const observation = `"fixup_warning":"` + fxWarning + `","fixup_refs":[` + fxRef + `],`
+	const single = "/v0/concerns/" + fxHit + "/waive"
+	const batch = "/v0/runs/" + mqPromoteRunID + "/concerns/waive"
+	const rebase = "/v0/runs/" + mqPromoteRunID + "/rebase-branch"
+	waive := map[string]any{"concern_id": fxHit, "reason": "verified", "judgement": "no_defect"}
+	bulk := map[string]any{"run_id": mqPromoteRunID, "concern_ids": []string{fxHit, fxOther}, "reason": "verified", "judgement": "no_defect"}
+	propose := map[string]any{"concern_id": fxHit, "reason": "verified", "evidence": "test fixture", "judgement": "no_defect"}
+	advance := map[string]any{"run_id": mqPromoteRunID, "confirm": true}
+	t.Run("maximum affected batch", func(t *testing.T) {
+		ids := make([]string, 50)
+		items := make([]map[string]any, len(ids))
+		for i := range ids {
+			ids[i] = uuid.NewString()
+			items[i] = map[string]any{"concern_id": ids[i], "applied": true, "state": "waived",
+				"state_reason": "verified", "fixup_ref": json.RawMessage("{" + fxLink + "}")}
+		}
+		body := `{` + observation + `"run_id":"` + mqPromoteRunID + `","reason":"verified","waived":50,"failed":0,"affected_concern_ids":` +
+			mustMarshalJSON(t, ids) + `,"results":` + mustMarshalJSON(t, items) + `}`
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST "+batch, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		})
+		args := map[string]any{"run_id": mqPromoteRunID, "concern_ids": ids, "reason": "verified", "judgement": "no_defect"}
+		res := fixupCall(t, wsmSessionFor(t, mux), "fishhawk_waive_concerns", args, false)
+		got := fixupResult(t, res, "result", fxWarning)
+		var want map[string]any
+		if err := json.Unmarshal([]byte(body), &want); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("maximum batch changed in transit (%v): %.350s", err, rejectResultText(t, res))
+		}
+	})
+	for _, tc := range []struct {
+		name, tool, path, wrapper string
+		args                      map[string]any
+		code                      int
+		body, field               string
+		want                      any
+	}{
+		{"waive", "fishhawk_waive_concern", single, "concern", waive, 200, `{` + observation + `"state":"waived","note":"` + gateViewNote96Plus + `"}`, "state", "waived"},
+		{"mixed", "fishhawk_waive_concerns", batch, "result", bulk, 200, `{` + observation + `"affected_concern_ids":["` + fxHit + `"],"waived":1,"failed":1,"results":[{"concern_id":"` + fxHit + `","applied":false,"error_code":"concern_waive_conflict","fixup_ref":{` + fxLink + `}},{"concern_id":"` + fxOther + `","applied":true}]}`, "failed", float64(1)},
+		{"proposal", "fishhawk_propose_waive", single + "-proposal", "", propose, 201, `{` + observation + `"proposal":{"proposal_sequence":736,"reason":"` + gateViewNote96Plus + `"},"next_step":"human confirm"}`, "next_step", "human confirm"},
+		{"rebased", "fishhawk_rebase_run_branch", rebase, "result", advance, 200, `{` + observation + `"new_head_sha":"head-B","mechanism_note":"merged"}`, "new_head_sha", "head-B"},
+		{"handoff", "fishhawk_rebase_run_branch", rebase, "result", advance, 202, `{` + observation + `"conflict_resolution_triggered":true,"conflict_resolution_note":"queued"}`, "conflict_resolution_triggered", true},
+		{"unrelated", "fishhawk_waive_concern", single, "concern", waive, 200, `{"state":"waived"}`, "state", "waived"},
+		{"legacy", "fishhawk_rebase_run_branch", rebase, "result", advance, 200, `{"already_up_to_date":true}`, "already_up_to_date", true},
+		{"refused", "fishhawk_propose_waive", single + "-proposal", "", propose, 403, `{"error":{"code":"run_token_forbidden","message":"operator only"}}`, "HTTP 403 (run_token_forbidden): operator only", nil},
+		{"bulk refused", "fishhawk_waive_concerns", batch, "result", bulk, 403, `{"error":{"code":"cross_run_waive","message":"wrong run"}}`, "HTTP 403 (cross_run_waive): wrong run", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireFixupSchema(t, tc.tool, "fixup_warning", "fixup_refs", "trigger_sequence", "actor_kind", "actor_subject", "delegated", "phase")
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST "+tc.path, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			cs := wsmSessionFor(t, mux)
+			res := fixupCall(t, cs, tc.tool, tc.args, tc.code >= 400)
+			if tc.code >= 400 {
+				if text := rejectResultText(t, res); !strings.Contains(text, tc.field) || strings.Contains(text, "fixup_warning") || res.StructuredContent != nil {
+					t.Fatalf("refusal changed: %s", text)
+				}
+				return
+			}
+			warning := ""
+			if strings.Contains(tc.body, "fixup_warning") {
+				warning = fxWarning
+			}
+			result := fixupResult(t, res, tc.wrapper, warning)
+			if result[tc.field] != tc.want {
+				t.Errorf("%s = %v, want %v", tc.field, result[tc.field], tc.want)
+			}
+			if warning != "" {
+				var refs []any
+				if err := json.Unmarshal([]byte("["+fxRef+"]"), &refs); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(result["fixup_refs"], refs) {
+					t.Errorf("lost pre-action references: %v", result["fixup_refs"])
+				}
+			}
+			if tc.name == "proposal" && result["proposal"].(map[string]any)["proposal_sequence"] != float64(736) {
+				t.Error("lost proposal sequence")
+			}
+			if tc.name == "mixed" {
+				requireFixupSchema(t, tc.tool, "fixup_ref", "affected_concern_ids")
+				items := result["results"].([]any)
+				hit, miss := items[0].(map[string]any), items[1].(map[string]any)
+				if result["waived"] != float64(1) || !reflect.DeepEqual(result["affected_concern_ids"], []any{fxHit}) ||
+					hit["concern_id"] != fxHit || hit["applied"] != false || hit["error_code"] != "concern_waive_conflict" ||
+					!reflect.DeepEqual(hit["fixup_ref"], map[string]any{"stage_id": fxStage, "trigger_sequence": float64(718)}) ||
+					miss["concern_id"] != fxOther || miss["applied"] != true || miss["fixup_ref"] != nil {
+					t.Fatalf("mixed batch: %v", result)
+				}
+			}
+		})
+	}
+}
+
+// Drive the paired HTTP handler and MCP formatter. Only the queue operation
+// is canned. Legacy servers can return the same code without the advice.
+type fixupYieldQueue struct {
+	mergequeue.Store
+	reason string
+}
+
+func (fixupYieldQueue) Promote(context.Context, mergequeue.PromoteRequest) (mergequeue.Promotion, error) {
+	return mergequeue.Promotion{}, mergequeue.ErrEntryYielded
+}
+
+func (q fixupYieldQueue) ActiveForRun(context.Context, uuid.UUID) (mergequeue.Status, bool, error) {
+	at := time.Unix(100, 0)
+	return mergequeue.Status{Entry: mergequeue.Entry{YieldedAt: &at, YieldReason: q.reason}}, true, nil
+}
+
+func TestFixupPromotionErrorOrder(t *testing.T) {
+	args := map[string]any{"run_id": mqPromoteRunID, "reason": "release"}
+	for _, tc := range []struct {
+		reason, next string
+		approval     bool
+	}{
+		{"forge_approval_absent", "approve_pr", true},
+		{"forge_approval_dismissed", "approve_pr", true},
+		{"forge_approval_vetoed", "dismiss_review", true},
+		{"merge_checks_red", "retrigger_ci", false},
+		{"merge_checks_pending", "retry_after", false},
+		{"legacy", "approve_pr", false},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			cfg := server.Config{
+				RunRepo:      &awaitingStatusRunRepo{r: &runpkg.Run{ID: uuid.MustParse(mqPromoteRunID), AccountID: wsmAcct}},
+				APITokenRepo: &stubMCPAPITokens{tok: &apitoken.Token{ID: uuid.New(), Subject: "github:op", Scopes: []string{"write:runs"}, PlainText: wsmBearer, AccountID: wsmAcct}},
+				MergeQueue:   fixupYieldQueue{reason: tc.reason},
+			}
+			handler := server.New(cfg).Handler()
+			if tc.reason == "legacy" {
+				handler = newMQPromoteFake(t, &mqPromoteFake{status: 409, body: `{"error":{"code":"merge_queue_entry_yielded","message":"legacy yielded","details":{"next_step":"approve_pr"}}}`}).Config.Handler
+			}
+			res := fixupCall(t, wsmSessionFor(t, handler), "fishhawk_promote_merge_queue_entry", args, true)
+			text := rejectResultText(t, res)
+			msg, tail, ok := strings.Cut(text, "; details: ")
+			details, hint, hasHint := strings.Cut(tail, " — ")
+			if !ok || !hasHint || !strings.Contains(msg, "HTTP 409 (merge_queue_entry_yielded)") || !strings.Contains(details, `"next_step":"`+tc.next+`"`) || !strings.Contains(hint, "details.next_step (e.g. approve_pr)") {
+				t.Fatalf("expected message, details.next_step, then client hint: %s", text)
+			}
+			if tc.reason == "legacy" {
+				if !strings.Contains(msg, "legacy yielded") {
+					t.Fatalf("lost legacy message: %s", msg)
+				}
+			} else if !strings.Contains(details, `"yield_reason":"`+tc.reason+`"`) || !strings.Contains(msg, "Take its next_step ("+tc.next+")") {
+				t.Fatalf("lost yield reason or server remedy: %s", text)
+			}
+			if !tc.approval {
+				if strings.Contains(text, "fixup_warning") || strings.Contains(text, "gate-view") {
+					t.Fatalf("unexpected approval advice: %s", text)
+				}
+				return
+			}
+			for _, part := range []string{"GET /v0/runs/{run_id}/gate-view", "fixup_warning", "fixup_routes", "Queued or running", "move the head", "Wait", "settle", "refresh", "verify the PR head", "recheck the gate", "Take its next_step (" + tc.next + ")"} {
+				_, msg, ok = strings.Cut(msg, part)
+				if !ok {
+					t.Fatalf("missing or late %q in server message before details and hint: %s", part, text)
+				}
+			}
+		})
+	}
+}
+
+func fixupStatusSession(t *testing.T, srv *httptest.Server, caps *mcp.ClientCapabilities, env map[string]string) *mcp.ClientSession {
+	t.Helper()
+	s := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "0"}, nil)
+	r := newResolver(srv, env)
+	registerGetRunStatus(s, r)
+	registerRunStage(s, r)
+	return toolSessionWithCapabilities(t, s, caps)
+}
+
+func fixupRunFields(n int, delegated bool) map[string]any {
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("00000000-0000-4000-8000-%012d", n-i)
+	}
+	route := map[string]any{
+		"stage_id": fxStage, "stage_type": "implement", "stage_state": "awaiting_host_dispatch", "phase": "queued", "trigger_sequence": 718,
+		"actor_kind": "user", "actor_subject": "github:operator", "concern_ids": ids,
+	}
+	warning := strings.Replace(fxWarning, "operator-agent/campaign (convergent_concerns)", "github:operator", 1)
+	if delegated {
+		route["actor_kind"], route["actor_subject"], route["delegated"] = "agent", "operator-agent/campaign", "convergent_concerns"
+		warning = fxWarning
+	}
+	return map[string]any{"fixup_warning": warning, "fixup_routes": []map[string]any{route}}
+}
+
+func TestFixupNextActions(t *testing.T) {
+	t.Run("display_copy", func(t *testing.T) {
+		hint := &ReviewActionHint{Message: "approve to merge"}
+		got := reviewHintForDisplay(hint)
+		requireGateFirst(t, got.Message, "approve to merge")
+		if hint.Message != "approve to merge" {
+			t.Fatal("display changed the classifier input")
+		}
+	})
+	t.Run("default_text", func(t *testing.T) {
+		if content, _, err := fixupDisplay(GetRunStatusOutput{}, false); err != nil || content != nil {
+			t.Error("clean read should keep the SDK text fallback")
+		}
+	})
+	requireFixupSchema(t, "fishhawk_get_run_status", "fixup_warning", "fixup_routes", "routed_by", "stored_state")
+	requireFixupSchema(t, "fishhawk_run_stage", "fixup_warning", "fixup_routes")
+	for _, tool := range []string{"fishhawk_get_run_status", "fishhawk_rebase_run_branch"} {
+		t.Run(tool, func(t *testing.T) {
+			desc := fixupGuidanceDescription(t, fixupGuidanceTools(t), tool)
+			requireGateFirst(t, desc, "before approving or reapproving")
+		})
+	}
+	for _, tc := range []struct {
+		name      string
+		n         int
+		delegated bool
+	}{
+		{"manual", 10, false}, {"delegated", 11, true}, {"ordinary", 0, false}, {"settled", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			id := uuid.New()
+			seedStages(fb, id, Stage{ID: uuid.NewString(), Type: "implement", State: "succeeded"}, Stage{ID: fxStage, Type: "implement", State: "awaiting_host_dispatch"})
+			seedRecentAuditPayload(fb, id, "unrelated", map[string]any{})
+			extra := map[string]any{}
+			warning := ""
+			if tc.n > 0 {
+				extra = fixupRunFields(tc.n, tc.delegated)
+				warning = extra["fixup_warning"].(string)
+				extra["concerns"] = json.RawMessage(`{"open":1,"open_implement":1,"by_state":{"addressed_pending":1},"items":[{"id":"` + fxHit + `","state":"addressed_pending","stored_state":"raised","routed_by":{` + fxLink + `}}]}`)
+			} else if tc.delegated {
+				extra["concerns"] = json.RawMessage(`{"open":1,"items":[{"id":"` + fxHit + `","state":"addressed_pending"}]}`)
+			}
+			fb.mu.Lock()
+			fb.getRunByID[id] = Run{ID: id.String(), State: "running"}
+			fb.getRunExtraByID[id] = extra
+			fb.mu.Unlock()
+			cs := fixupStatusSession(t, srv, nil, nil)
+			res := fixupCall(t, cs, "fishhawk_get_run_status", map[string]any{"run_id": id.String(), "audit_limit": 1, "include_review_prose": false}, false)
+			na := fixupResult(t, res, "next_actions", warning)
+			var out GetRunStatusOutput
+			if err := json.Unmarshal(mustMarshal(t, res.StructuredContent), &out); err != nil {
+				t.Fatal(err)
+			}
+			if len(out.RecentAudit) != 1 || out.RecentAudit[0].Category != "unrelated" || out.ImplementReviewMergeHint != "" || out.ReviewActionHint != nil {
+				t.Fatalf("unexpected review or audit: %+v / %+v", out.ReviewActionHint, out.RecentAudit)
+			}
+			if tc.n > 0 {
+				if got, want := mustMarshalJSON(t, na["fixup_routes"]), mustMarshalJSON(t, extra["fixup_routes"]); got != want {
+					t.Fatalf("route order or attribution: got %s, want %s", got, want)
+				}
+				if out.Run.Concerns == nil || len(out.Run.Concerns.Items) != 1 {
+					t.Fatal("missing routed concern")
+				}
+				item := out.Run.Concerns.Items[0]
+				if item.ID != fxHit || item.State != "addressed_pending" || item.StoredState != "raised" || item.RoutedBy == nil || item.RoutedBy.StageID != fxStage || item.RoutedBy.TriggerSequence != 718 {
+					t.Fatalf("run concern lost link: %+v", item)
+				}
+			} else if tc.delegated && out.Run.Concerns.Items[0].RoutedBy != nil {
+				t.Fatal("stored pending alone inferred routing")
+			}
+			fb.mu.Lock()
+			reads := fb.getRunCalledByID[id]
+			fb.mu.Unlock()
+			if reads != 1 {
+				t.Fatalf("single-run GETs = %d", reads)
+			}
+		})
+	}
+
+	for _, name := range []string{"approve_pr", "dismiss_review", "orphan_wait", "orphan_merging", "orphan_no_wait", "unrelated_queue", "missing_queue", "retrigger_ci", "ritual", "retry_after", "review", "arbitration", "review_pending", "human_pr", "signature", "host_dispatch"} {
+		t.Run(name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			id, sid := uuid.New(), uuid.New()
+			pr := "https://example.test/repo/pull/1"
+			row := Run{ID: id.String(), State: "running", PullRequestURL: &pr}
+			seedStageOfType(fb, id, sid, "implement", "succeeded")
+			at := time.Unix(100, 0)
+			limit := 1
+			switch name {
+			case "retry_after":
+				row.MergeCandidateQueue = &runMergeCandidateQueue{Repo: "x/y", State: "held", YieldedAt: &at, YieldReason: "merge_checks_pending", NextStep: name}
+			case "approve_pr", "dismiss_review", "retrigger_ci":
+				reasons := map[string]string{"approve_pr": "forge_approval_dismissed", "dismiss_review": "forge_approval_vetoed", "retrigger_ci": "merge_checks_red"}
+				row.MergeCandidateQueue = &runMergeCandidateQueue{Repo: "x/y", State: "held", YieldedAt: &at, YieldReason: reasons[name], NextStep: name}
+			case "unrelated_queue":
+				row.MergeCandidateQueue = &runMergeCandidateQueue{Repo: "x/y", State: "live", ApprovalWaitStartedAt: &at}
+			case "orphan_wait", "orphan_merging", "orphan_no_wait":
+				q := &runMergeCandidateQueue{Repo: "x/y", State: "live", DispatchClaimOrphan: "orphaned", ApprovalWaitStartedAt: &at}
+				if name == "orphan_merging" {
+					q.Phase = "merging"
+				}
+				if name == "orphan_no_wait" {
+					q.ApprovalWaitStartedAt = nil
+				}
+				row.MergeCandidateQueue = q
+			case "review":
+				seedStageOfType(fb, id, sid, "implement", "awaiting_approval")
+				seedImplementReviewedAudit(fb, id, sid, 2)
+			case "arbitration":
+				seedAcceptanceArmRun(fb, id, sid, "succeeded")
+				fb.mu.Lock()
+				fb.auditByRun[id] = []AuditEntry{rsTriageEntry(11, "paged"), naOutcomeEntry(10, "failed")}
+				fb.mu.Unlock()
+				limit = 2 // the correlated disposition and verdict
+			case "review_pending":
+				row.State = "succeeded"
+				seedReviewStartedAuditForStage(fb, id, "implement_review_started", 2, "advisory", sid.String())
+			case "human_pr":
+				seedStages(fb, id, Stage{ID: sid.String(), Type: "review", State: "awaiting_approval", Executor: StageExecutor{Kind: "human"}, ReviewGateAdmission: "pull_request_managed"})
+			case "signature":
+				row.State = "failed"
+				seedStages(fb, id, naFailedImplement("C", "lineage_lock: another runner holds the lineage lock"))
+			case "host_dispatch":
+				seedStageOfType(fb, id, sid, "implement", "awaiting_host_dispatch")
+			}
+			fb.mu.Lock()
+			fb.getRunByID[id] = row
+			if name == "missing_queue" || name == "unrelated_queue" {
+				// A drive action can name the queue read independently of an orphan.
+				fb.getRunExtraByID[id] = map[string]any{"drive": true, "next_action": map[string]any{"action": "fishhawk_get_merge_queue", "detail": "observe line"}}
+			}
+			if name == "host_dispatch" || name == "approve_pr" {
+				fb.getRunExtraByID[id] = fixupRunFields(11, true)
+			}
+			fb.mu.Unlock()
+			res := fixupCall(t, fixupStatusSession(t, srv, nil, nil), "fishhawk_get_run_status", map[string]any{"run_id": id.String(), "audit_limit": limit}, false)
+			var out GetRunStatusOutput
+			if err := json.Unmarshal(mustMarshal(t, res.StructuredContent), &out); err != nil {
+				t.Fatal(err)
+			}
+			na := out.NextActions
+			if na == nil {
+				t.Fatal("missing next_actions")
+			}
+			switch name {
+			case "approve_pr", "dismiss_review", "retrigger_ci":
+				verb := name
+				if name == "retrigger_ci" {
+					verb = "fishhawk_retrigger_ci"
+				}
+				if !slices.Equal(actionNames(na), []string{"approve_pr", verb, "fishhawk_merge_run"}) || na.Actions[1].Consumes != "none" {
+					t.Fatalf("yield order or costs: %v", actionNames(na))
+				}
+				a := na.Actions[1]
+				if name == "retrigger_ci" {
+					if strings.Contains(a.Reason, "fixup_warning") {
+						t.Errorf("approval advice on CI: %s", a.Reason)
+					}
+				} else {
+					if a.Params["pr_url"] != pr {
+						t.Fatalf("lost PR parameter: %v", a.Params)
+					}
+					if name == "approve_pr" {
+						if na.FixupWarning != fxWarning {
+							t.Error("lost warning after queue fold")
+						}
+						requireGateFirst(t, a.Reason, "gh pr review --approve")
+					} else {
+						requireGateFirst(t, a.Reason, "have its author approve")
+					}
+				}
+			case "unrelated_queue", "missing_queue":
+				if a := findAction(t, na, "fishhawk_get_merge_queue"); a.Reason != "observe line" {
+					t.Errorf("unrelated queue reason changed: %s", a.Reason)
+				}
+			case "orphan_wait", "orphan_merging", "orphan_no_wait":
+				a := findAction(t, na, "fishhawk_get_merge_queue")
+				if name == "orphan_wait" {
+					requireGateFirst(t, a.Reason, "approve the pull request")
+				} else if strings.Contains(a.Reason, "fixup_warning") {
+					t.Errorf("approval advice on observation only: %s", a.Reason)
+				}
+			case "retry_after":
+				if a := findAction(t, na, "fishhawk_merge_run"); !strings.Contains(a.Reason, "Required checks are pending") {
+					t.Errorf("lost queue remedy: %s", a.Reason)
+				}
+			case "ritual":
+				a := findAction(t, na, "approve_pr")
+				requireGateFirst(t, a.Precondition, "merge_candidate_verdict.head_sha")
+				if strings.Contains(a.Reason, "fixup_warning") {
+					t.Error("duplicated the existing checklist")
+				}
+				requireGateFirst(t, findAction(t, na, "fishhawk_merge_run").Precondition, "gh pr review --approve")
+			case "review":
+				if na.State != "implement_concerns_open" || out.ReviewActionHint == nil || out.ReviewActionHint.Concerns != 2 || na.Actions[0].Consumes != "fixup_budget" {
+					t.Fatalf("review classification: %s / %+v", na.State, out.ReviewActionHint)
+				}
+				requireGateFirst(t, out.ReviewActionHint.Message, "approve to merge")
+				requireGateFirst(t, findAction(t, na, "merge_and_file_follow_up").Reason, "approve the pr")
+			case "arbitration":
+				if na.State != "acceptance_triage_paged" || !slices.Equal(actionNames(na), []string{"fishhawk_list_audit", "fishhawk_fixup_stage", "fishhawk_arbitrate_acceptance", "merge_and_file_follow_up", "fishhawk_cancel_run"}) {
+					t.Fatalf("arbitration order: %s %v", na.State, actionNames(na))
+				}
+				requireGateFirst(t, findAction(t, na, "merge_and_file_follow_up").Reason, "approve + merge")
+			case "review_pending":
+				requireGateFirst(t, out.ImplementReviewMergeHint, "not safe to merge")
+				requireGateFirst(t, findAction(t, na, "merge_and_file_follow_up").Reason, "approve the pr")
+			case "human_pr":
+				requireGateFirst(t, findAction(t, na, "review_pull_request").Reason, "after forge approval")
+			case "signature":
+				if na.Signature == nil || na.Signature.ID != "lineage_lock_contention" {
+					t.Fatalf("lost signature: %+v", na.Signature)
+				}
+			case "host_dispatch":
+				if na.State != "implement_pending" || na.FixupWarning != fxWarning || !slices.Equal(actionNames(na), []string{"fishhawk_dispatch_stage", "fishhawk_run_stage"}) || na.Actions[0].Params["run_id"] != id.String() || na.Actions[0].Consumes != "none" || strings.Contains(na.Actions[0].Reason, "fixup_warning") {
+					t.Fatalf("dispatch changed: %s %v", na.State, actionNames(na))
+				}
+			}
+		})
+	}
+
+	for _, name := range []string{"post_spawn", "post_failed", "post_settled"} {
+		t.Run(name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			id, sid := uuid.New(), uuid.MustParse(fxStage)
+			seedStageOfType(fb, id, sid, "implement", "pending")
+			seedImplementReviewedAudit(fb, id, sid, 2)
+			fb.mu.Lock()
+			fb.getRunByID[id] = Run{ID: id.String(), Repo: "x/y", State: "running", WorkflowID: "feature_change"}
+			fb.getRunExtraByID[id] = map[string]any{"fixup_warning": "stale pre-spawn"}
+			fb.mu.Unlock()
+			// captureArgv restores both process seams. Only change the backend at spawn.
+			argv := captureArgv(t)
+			spawn := runStageCommand
+			runStageCommand = func(bin string, args ...string) *exec.Cmd {
+				fb.mu.Lock()
+				defer fb.mu.Unlock()
+				switch name {
+				case "post_spawn":
+					fb.getRunExtraByID[id] = fixupRunFields(11, true)
+				case "post_failed":
+					fb.getStatusByID[id] = 500
+				case "post_settled":
+					delete(fb.getRunExtraByID, id)
+				}
+				return spawn(bin, args...)
+			}
+			dir := t.TempDir()
+			res := fixupCall(t, fixupStatusSession(t, srv, nil, nil), "fishhawk_run_stage", map[string]any{"run_id": id.String(), "stage_id": sid.String(), "stage": "implement", "workflow": "feature_change", "github_repo": "x/y", "working_dir": dir}, false)
+			var out RunStageOutput
+			if err := json.Unmarshal(mustMarshal(t, res.StructuredContent), &out); err != nil {
+				t.Fatal(err)
+			}
+			if res.StructuredContent.(map[string]any)["exit_code"] != float64(0) || out.ExitCode != 0 || out.ResolvedWorkingDir != dir || !strings.Contains(strings.Join(*argv, " "), "--stage-id "+sid.String()) || out.ReviewActionHint == nil || out.ReviewActionHint.Concerns != 2 {
+				t.Fatalf("stage exit=%d dir=%s argv=%v hint=%+v", out.ExitCode, out.ResolvedWorkingDir, *argv, out.ReviewActionHint)
+			}
+			requireGateFirst(t, out.ReviewActionHint.Message, "approve to merge")
+			if name == "post_failed" {
+				if out.NextActions != nil || out.ReviewActionHint.Source != "audit_fallback_store_unavailable" || strings.Contains(rejectResultText(t, res), "stale pre-spawn") {
+					t.Fatal("failed fetch must omit next_actions and keep audit fallback")
+				}
+				return
+			}
+			warning := ""
+			if name == "post_spawn" {
+				warning = fxWarning
+			}
+			na := fixupResult(t, res, "next_actions", warning)
+			if name == "post_spawn" && mustMarshalJSON(t, na["fixup_routes"]) != mustMarshalJSON(t, fixupRunFields(11, true)["fixup_routes"]) {
+				t.Fatal("lost post-spawn routes")
+			}
+		})
+	}
+}
+
+// Exercise the SDK's advertised limit, including the rendered text, rather
+// than measuring the DTO before the elision ledger is attached.
+func TestGetRunStatus_FixupAdvertisedBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		advertised   int
+		source, tier string
+	}{
+		{"advertised", 24576, "advertised", "T9"},
+		{"floor", 4096, "advertised", "floor"},
+		{"below_floor", 2048, "advertised_below_floor", "floor"},
+		{"configured", 0, "configured", "floor"},
+		{"warning_only", 4096, "advertised", "floor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			id := uuid.New()
+			heavy := maximalRunStatusOutput(id.String())
+			fields := fixupRunFields(1500, true)
+			if tc.name == "warning_only" {
+				delete(fields, "fixup_routes")
+			}
+			fb.mu.Lock()
+			fb.getRunByID[id], fb.stagesByRun[id], fb.auditByRun[id] = heavy.Run, heavy.Stages, heavy.RecentAudit
+			fb.getRunExtraByID[id] = fields
+			fb.mu.Unlock()
+			caps := extCaps(map[string]any{advertisedBytesSettingsKey: tc.advertised})
+			budget := max(4096, tc.advertised)
+			env := map[string]string{}
+			if tc.source == "configured" {
+				env[mcpResponseBudgetEnvVar] = "4096"
+				caps = nil
+			}
+			cs := fixupStatusSession(t, srv, caps, env)
+			res := fixupCall(t, cs, "fishhawk_get_run_status", map[string]any{"run_id": id.String(), "audit_limit": 1}, false)
+			na := fixupResult(t, res, "next_actions", fxWarning)
+			data := mustMarshal(t, res.StructuredContent)
+			var out GetRunStatusOutput
+			if err := json.Unmarshal(data, &out); err != nil {
+				t.Fatal(err)
+			}
+			el := out.Elisions
+			assertBoundedWithElisions(t, tc.name, data, el, budget)
+			if n := len(strings.TrimSpace(rejectResultText(t, res))); n > budget {
+				t.Errorf("visible output %d bytes exceeds %d", n, budget)
+			}
+			if el.BudgetSource != tc.source || el.Tier != tc.tier || na["fixup_routes"] != nil {
+				t.Fatalf("got %s/%s, want %s/%s and no partial routes", el.BudgetSource, el.Tier, tc.source, tc.tier)
+			}
+			if !out.Run.ParentRunIDRedacted || !out.Run.DecomposedFromRedacted || len(out.Stages) == 0 || out.Stages[0].FailureCategory == nil || *out.Stages[0].FailureCategory != "category_a" {
+				t.Fatal("lost lineage flags or failure diagnosis")
+			}
+			if tc.tier == "floor" {
+				if na["state"] != "elided_see_elisions" || len(el.Fields) != 2 || !el.Fields[0].Aggregate || !el.Fields[1].Aggregate || !strings.Contains(el.Fields[1].Reason, "next_actions.fixup_warning") {
+					t.Fatal("floor lost marker or aggregates")
+				}
+				return
+			}
+			counts := map[string]int{}
+			for _, f := range el.Fields {
+				counts[f.Field]++
+				switch f.Field {
+				case "next_actions.fixup_routes":
+					if f.OmittedCount != 1 || f.Class != "computed" || f.Pointer != "" || !strings.Contains(f.Reason, "fishhawk_get_gate_view") {
+						t.Errorf("route ledger: %+v", f)
+					}
+				case "run.concerns.items":
+					if f.Class != "stored" || f.Pointer != pointerGateView(id.String()).String() {
+						t.Errorf("concern ledger: %+v", f)
+					}
+				}
+			}
+			if counts["next_actions.fixup_routes"] != 1 || counts["next_actions.fixup_warning"] != 0 || counts["run.concerns.items"] != 1 {
+				t.Errorf("omissions: %v", counts)
+			}
+		})
 	}
 }
