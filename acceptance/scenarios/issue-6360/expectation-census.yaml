@@ -1,0 +1,51 @@
+id: scenario:issue-6360/expectation-census
+statement: CLI detects erasure, missing or extra evidence, count, hash and pin substitutions.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture erased "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 1 C-d4-marker. Repeat with erased-and-file-gone, missing-record, extra-record, missing-file, extra-file, missing-external, extra-external, count, substituted-pin and final-hash for 1 C-d4-expect naming ID and item/field.
+steps: |
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture erased "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture erased-and-file-gone "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture missing-record "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture extra-record "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture missing-file "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture extra-file "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture missing-external "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture extra-external "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture count "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture substituted-pin "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture final-hash "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+assertions:
+    expected: Erasure triggers marker error. Missing or extra evidence, count, pin or hash mismatch each identify ID and item with C-d4-expect.
+    observed_at_record: All 11 exited 1. Erased ADR-901 reported C-d4-marker. Remaining cases named ADR-901 or extra ADR-902 and missing record, companion, external expectation or draft, block_count 2 vs 3, source_commit or final_body_sha256.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture erased "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

@@ -1,0 +1,24 @@
+id: scenario:issue-6360/new-successor
+statement: CLI refuses an initial reciprocal successor and permits later supersession.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture new-successor "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 1 C-d4-relations superseded_by alone. Repeat with later-successor for 0, original accepted disposition and pin.
+steps: |
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture new-successor "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture later-successor "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+assertions:
+    expected: Initial reciprocal successor fails only superseded_by, later succeeds retaining disposition.
+    observed_at_record: new-successor 1 only C-d4-relations expected initial superseded_by []. later-successor 0 accepted 2026-12-15 at 0afe21fc.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture new-successor "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

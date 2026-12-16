@@ -1,0 +1,31 @@
+id: scenario:issue-6360/index-refusal
+statement: CLI writes empty supersedes and omits amends on rejection. Quote failure preserves the old index.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture rejected "$d" && printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json" && scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0, wrote. `cmp "$d/expected-index.json" "$d/nested/records/index.json"` exits 0. Repeat setup and invocation with one-byte for 1 C-d4-quote and `cmp "$d/sentinel" "$d/nested/records/index.json"` exit 0.
+steps: |-
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture rejected "$d"
+    printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json"
+    scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cmp "$d/expected-index.json" "$d/nested/records/index.json"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture one-byte "$d"
+    printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json"
+    scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cmp "$d/sentinel" "$d/nested/records/index.json"
+     Inspect rejected index.json record ADR-901 for supersedes and amends.
+assertions:
+    expected: Rejected writes expected empty supersedes with no amends. Invalid quote leaves sentinel untouched.
+    observed_at_record: Rejected 0 wrote 3 records, cmp 0, ADR-901 supersedes [] with no amends. one-byte 1 C-d4-quote, sentinel cmp 0.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture rejected "$d"
+        printf "sentinel\n" > "$d/sentinel" && cp "$d/sentinel" "$d/nested/records/index.json"
+        scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cmp "$d/expected-index.json" "$d/nested/records/index.json"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

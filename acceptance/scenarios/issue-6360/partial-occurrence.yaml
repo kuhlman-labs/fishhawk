@@ -1,0 +1,25 @@
+id: scenario:issue-6360/partial-occurrence
+statement: CLI reports partial occurrence and preserves source status and links.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture partial "$d" && scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0 with occurrence evidence only. Require `cmp "$d/expected-index.json" "$d/nested/records/index.json" && cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"` exit 0. Check empty target supersedes.
+steps: |
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture partial "$d"
+    scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cmp "$d/expected-index.json" "$d/nested/records/index.json" && cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"
+    cat "$d/nested/records/index.json"
+assertions:
+    expected: Partial occurrence must leave source unchanged and target supersedes empty.
+    observed_at_record: Exit 0, two occurrence evidence only matches. Both cmp checks 0. ADR-001 still accepted with empty links, ADR-901 supersedes [].
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture partial "$d"
+        scripts/check-adr --write-index --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cmp "$d/expected-index.json" "$d/nested/records/index.json" && cmp "$d/before/001-source.md" "$d/nested/records/001-source.md"
+        cat "$d/nested/records/index.json"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

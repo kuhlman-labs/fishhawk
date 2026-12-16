@@ -1,0 +1,37 @@
+id: scenario:issue-6360/rejected-relations
+statement: CLI accepts retained proposals and quoted older acceptance but refuses any rejection effects.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture rejected "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0, rejected date only. Repeat with reject-amends, reject-supersedes, reject-reciprocal, reject-reciprocal-super, reject-status for 1 C-d4-relations naming field or partner.
+steps: |-
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture rejected "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture reject-amends "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture reject-supersedes "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture reject-reciprocal "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture reject-reciprocal-super "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture reject-status "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+     Read rejected nested/records/901-manual.md and compare quoted and current dates.
+assertions:
+    expected: Retain rejected proposals with historical acceptance but reject each effect with C-d4-relations.
+    observed_at_record: Rejected 0, only rejected 2026-12-15 reported despite quoted acceptance and retained proposals. Five mutations exited 1 C-d4-relations naming ADR-001 amended_by, ADR-002 superseded_by or expected accepted status.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture rejected "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

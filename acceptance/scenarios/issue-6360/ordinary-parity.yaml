@@ -1,0 +1,21 @@
+id: scenario:issue-6360/ordinary-parity
+statement: The CLI passes the live tree and reports the Records count except on explicit default skip.
+verify_hint: CLI `scripts/check-adr`, `python3 -I scripts/check-adr docs/adr`, `scripts/check-adr --records-table docs/adr` each exit 0 with same total, matching rows on first and last, explicit skip only in middle, no proof output.
+steps: |
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    scripts/check-adr
+    python3 -I scripts/check-adr docs/adr
+    scripts/check-adr --records-table docs/adr
+assertions:
+    expected: All three commands exit 0 with 168 records, table count 168 on default and opt-in, skip only for explicit directory, no proof output.
+    observed_at_record: All three exited 0 with 168 records. Table rows 168, skipped, 168. No proof output.
+    repro_handle: |-
+        scripts/check-adr
+        python3 -I scripts/check-adr docs/adr
+        scripts/check-adr --records-table docs/adr
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

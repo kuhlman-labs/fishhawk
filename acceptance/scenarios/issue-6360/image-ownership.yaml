@@ -1,0 +1,25 @@
+id: scenario:issue-6360/image-ownership
+statement: Implicit CLI works under the image allowance and refuses a foreign owner with unrelated input.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture foreign "$d" && env PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' "$d/repo/scripts/check-adr"` 0, usual count. Repeat replacing '*' with /other, then separately omitting GIT_CONFIG_VALUE_0, for 2 FAILED, no clean output.
+steps: |
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture foreign "$d"
+    env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' "$d/repo/scripts/check-adr"
+    env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/other "$d/repo/scripts/check-adr"
+    env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory  "$d/repo/scripts/check-adr"
+assertions:
+    expected: Wildcard succeeds, unrelated or missing config fails 2 without clean summary.
+    observed_at_record: Wildcard 0 with 3 records and 3 rows. /other and omitted value both 2 FAILED dubious ownership, no success output.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture foreign "$d"
+        env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' "$d/repo/scripts/check-adr"
+        env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/other "$d/repo/scripts/check-adr"
+        env -u GIT_CONFIG_VALUE_0 PATH="$d/bin:$PATH" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory  "$d/repo/scripts/check-adr"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

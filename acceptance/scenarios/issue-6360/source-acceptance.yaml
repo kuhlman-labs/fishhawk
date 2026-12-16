@@ -1,0 +1,25 @@
+id: scenario:issue-6360/source-acceptance
+statement: Use the source-identity commands with fixture source-no-acceptance. Pinned ordinary record is labelled accepted and contains the quote but lacks a qualifying acceptance. Require exit 1 C-d4-source and source ID.
+steps: |-
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture source-no-acceptance "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    cat "$d/nested/records/"*.md "$d/nested/records/index.json"
+    git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+     Read source_commit from proof/expectations/901.json and run git -C "$d/history" show SOURCE_COMMIT:docs/adr/002-date.md. Repeat with fresh accepted fixture and compare UTC quote and Decision acceptance.
+assertions:
+    expected: Matching quotation and accepted label alone fail 1 C-d4-source on the historical source.
+    observed_at_record: Pinned df8b097a ADR-002 status accepted and Print the date in UTC. matched the quote, but Decision only said the Captain reviewed it. Exit 1 block 3 ADR-002 C-d4-source P C-accepted. Same quote with genuine acceptance on 0afe21fc passed.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture source-no-acceptance "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        cat "$d/nested/records/"*.md "$d/nested/records/index.json"
+        git -C "$d/history" ls-tree -r --name-only "$(cat "$d/base")"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

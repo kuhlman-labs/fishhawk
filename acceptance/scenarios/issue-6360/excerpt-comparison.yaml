@@ -1,0 +1,31 @@
+id: scenario:issue-6360/excerpt-comparison
+statement: CLI comparison exposes extra product excerpt text despite valid proof.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture indented "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0. Repeat with extra-decision and accepted. For each run `python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"` for 1 with extra prose on first two and 0 equality on last.
+steps: |
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture indented "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture extra-decision "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture accepted "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+assertions:
+    expected: Proof succeeds for all. Only indented and extra-decision expose extra Go prose, accepted compares equal.
+    observed_at_record: All proofs 0. Comparisons 1 and 1 with Extra prose. after indented Context or Decision addendum only in Go. Accepted 0 equal at 475 bytes.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture indented "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        python3 -I scripts/adr_scenarios.py --compare-excerpt "$d/nested/records/901-manual.md"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

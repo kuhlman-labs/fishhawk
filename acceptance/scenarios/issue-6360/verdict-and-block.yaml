@@ -1,0 +1,25 @@
+id: scenario:issue-6360/verdict-and-block
+statement: CLI reports a product disposition and independent bad quotation together, and refuses overrides.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture invalid-and-bad "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 1 C-d4-decision and block 2 C-d4-quote with source/section, block 1 match. Repeat with override for 1 C-d4-decision.
+steps: |-
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture invalid-and-bad "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture override "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+     For a disposition control change manual ratification to product ratification in override nested/records/901-manual.md. For edited ADR-901 recompute final_body_sha256 over bytes after the title and following blank line through EOF in both $d/proof/expectations/901.json and $d/nested/records/consolidations/901.json, then repeat the proof command.
+assertions:
+    expected: Report C-d4-decision with C-d4-quote on block 2 while block 1 matches. Refuse an override. The hint predicts C-d4-decision for override.
+    observed_at_record: invalid-and-bad exited 1 with both codes, ADR-001 Recommendation / Section "Résumé" block 2 and matches 1 and 3. Stock override exited 1 C-d4-draft only. It changes retained heading Date to Another date while keeping manual disposition. Changing disposition to product ratification produced 1 C-d4-decision with all three matches. The refusal criterion holds. The hint misidentifies the stock edit.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture invalid-and-bad "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

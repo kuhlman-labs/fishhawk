@@ -1,0 +1,25 @@
+id: scenario:issue-6360/reviewed-draft
+statement: A draft-only change fails the CLI despite a matching final digest.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture accepted "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 0. In same fixture `printf "\nDraft change\n" >> "$d/proof/drafts/901.md"` then `scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` must exit 1 C-d4-draft only, both blocks still match. Compare printed fixture tuple and unchanged final.
+steps: |
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture accepted "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; printf "\nDraft change\n" >> "$d/proof/drafts/901.md"; shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+assertions:
+    expected: Only C-d4-draft after changing draft alone, all quotes still match.
+    observed_at_record: Baseline 0 matching fixture tuple. Whole final file SHA-256 stayed b1d57210…58ee2, draft changed 90452ae2… to ead1b8ac…. Exit 1 only C-d4-draft. All three occurrences still reported.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture accepted "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+        shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"; printf "\nDraft change\n" >> "$d/proof/drafts/901.md"; shasum -a 256 "$d/nested/records/901-manual.md" "$d/proof/drafts/901.md"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

@@ -1,0 +1,25 @@
+id: scenario:issue-6360/source-identity
+statement: CLI names missing and invented pinned sources despite matching passages elsewhere.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture missing-source "$d" && scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"` 1 block 2 C-d4-source, ID, pin, reason and block 1 match. Repeat with invented-source.
+steps: |-
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture missing-source "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture invented-source "$d"
+    scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+     In each fixture swap the complete second and third citation and quote groups, leaving headings in place, in nested/records/901-manual.md and proof/drafts/901.md. For edited ADR-901 recompute final_body_sha256 over bytes after the title and following blank line through EOF in both $d/proof/expectations/901.json and $d/nested/records/consolidations/901.json, then repeat the proof command.
+assertions:
+    expected: Identify missing and invented source by ID, pin and reason even with other matches.
+    observed_at_record: Both 1 C-d4-source, ADR-002 at 598302b3 and ADR-777 at 0afe21fc, P missing record. Fixtures cite these at block 3 with blocks 1 and 2 matched. After swapping quotes 2 and 3 the failures followed block 2 with 1 and 3 matched.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture missing-source "$d"
+        scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

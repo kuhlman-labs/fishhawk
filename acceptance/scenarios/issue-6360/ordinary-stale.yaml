@@ -1,0 +1,31 @@
+id: scenario:issue-6360/ordinary-stale
+statement: The CLI rejects a stale ordinary index and an opted-in stale table. Only explicit table skip tolerates the stale row.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture ordinary "$d" && scripts/check-adr "$d/nested/records"` 0, skip. Repeat with ordinary-index for 1 C-index-stale and ordinary-table for 0, skip. Run `scripts/check-adr --records-table "$d/nested/records"` on clean and stale-table fixtures for 0 with row count and 1 C-table-stale respectively.
+steps: |-
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture ordinary "$d"
+    scripts/check-adr "$d/nested/records"
+    scripts/check-adr --records-table "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture ordinary-index "$d"
+    scripts/check-adr "$d/nested/records"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture ordinary-table "$d"
+    scripts/check-adr "$d/nested/records"
+    scripts/check-adr --records-table "$d/nested/records"
+     Repeat ordinary with a scratch git executable exiting 73 first on PATH.
+assertions:
+    expected: Clean explicit passes with skip or two rows, stale index fails, stale table fails only on opt-in.
+    observed_at_record: Clean 0 both ways, skip then 2 rows. Stale status in index returned 1 C-index-stale. Stale table returned 0 skipped then 1 C-table-stale. Explicit ordinary also passed with Git unavailable.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture ordinary "$d"
+        scripts/check-adr "$d/nested/records"
+        scripts/check-adr --records-table "$d/nested/records"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

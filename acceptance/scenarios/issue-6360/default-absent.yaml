@@ -1,0 +1,37 @@
+id: scenario:issue-6360/default-absent
+statement: CLI distinguishes absent, incomplete and unreadable history.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture no-ref "$d" && "$d/repo/scripts/check-adr"` 0 ordinary count. Repeat with export for 0, no-ref-signal, export-signal and broken-object for 1 C-d4-history, broken-checkout for 2 FAILED.
+steps: |-
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture no-ref "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture export "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture no-ref-signal "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture export-signal "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture broken-object "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture broken-checkout "$d"
+    "$d/repo/scripts/check-adr"
+     Repeat no-ref and default-intact with a scratch git exiting 73 first on PATH. In another fresh default-intact move only the synthetic source_commit loose object from repo/.git/objects/XX/REST to scratch, run the fixture checker, then put bytes corrupt at that object path and rerun.
+assertions:
+    expected: Ordinary no-ref and export succeed. Signals without history and broken objects return 1 C-d4-history. Unusable checkout or Git returns 2 FAILED.
+    observed_at_record: no-ref and export 0 with 2 rows. Signals and broken-object 1 C-d4-history. Removed and corrupt commits also returned 1 C-d4-history. broken-checkout 2 FAILED. Git exiting 73 produced 2 FAILED with and without proof signals.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture no-ref "$d"
+        "$d/repo/scripts/check-adr"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z

@@ -1,0 +1,33 @@
+id: scenario:issue-6360/default-inventory
+statement: Default CLI verifies established pairs and refuses missing, changed or unproven pairs.
+verify_hint: CLI exit `d=$(mktemp -d) && scripts/test-adr-consolidations --fixture default-intact "$d" && "$d/repo/scripts/check-adr"` 0, matches, pin and table count. Repeat with default-erased, default-substitution, default-first and behind-baseline for 1 C-d4-expect naming both omissions, changed pin, required inputs or both omissions with B and update remedy.
+steps: |
+    Use the sanctioned read-only merge checkout d121c1bd4f9293ca53d9f044809dcf2518d38446 (/tmp/fishhawk-acceptance-tree-7fa1c7a9-b277-41ae-a212-2920f13cd22b-1c1c99bb-5062-474b-a203-0220de1905fe). From its root run each command in order, continuing after negative cases. Capture exit codes and both streams.
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture default-intact "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture default-erased "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture default-substitution "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture default-first "$d"
+    "$d/repo/scripts/check-adr"
+    d=$(mktemp -d)
+    scripts/test-adr-consolidations --fixture behind-baseline "$d"
+    "$d/repo/scripts/check-adr"
+assertions:
+    expected: Intact pair matches, omissions, substitutions and unproven first application refused. Behind branch names B and remedy.
+    observed_at_record: Intact 0 with 3 matches, 0afe21fc and 3 rows. Four refusals 1 C-d4-expect. Erased and behind both named B d36f750, missing ADR-901 record and companion, integrate main or restore. Substitution named source_commit. First required --proof.
+    repro_handle: |-
+        d=$(mktemp -d)
+        scripts/test-adr-consolidations --fixture default-intact "$d"
+        "$d/repo/scripts/check-adr"
+origin:
+    issue: 6360
+    pr: 6392
+    run_id: 7fa1c7a9-b277-41ae-a212-2920f13cd22b
+    head_sha: d121c1bd4f9293ca53d9f044809dcf2518d38446
+    recorded_at: 2026-12-16T08:32:26Z
