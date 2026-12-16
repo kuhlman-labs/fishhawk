@@ -237,13 +237,14 @@ func (r *Record) compare(field string, a, b []string, origin string) {
 
 // Recognize explicit statements only. A keyword anywhere in the section is
 // merely check-adr's necessary condition, not evidence of a verdict.
-func verdict(line string) decisionrecord.Status {
+func verdict(line string, nested bool) decisionrecord.Status {
 	text := strings.TrimPrefix(line, "**")
 	if acceptedRE.MatchString(text) {
 		return decisionrecord.StatusAccepted
 	}
 	match := verdictRE.FindStringSubmatch(text)
-	if match == nil {
+	// Under a Decision subheading, "Rejected:" introduces a local alternative.
+	if match == nil || nested && strings.EqualFold(match[0], "Rejected:") {
 		return ""
 	}
 	switch v := decisionrecord.Status(strings.ToLower(match[1])); v {
@@ -289,7 +290,7 @@ const metadataPrefix = "- **Record metadata.** "
 
 var (
 	bodyKeys     = []string{"amends", "supersedes", "applies_to"}
-	markerRE     = regexp.MustCompile(`(?i)^ *(?:[-*+] *)?\**record metadata[.*: \t]*`)
+	markerRE     = regexp.MustCompile(`(?i)^ *(?:[-*+][ \t]*)?\**record metadata[.*: \t]*`)
 	structuredRE = regexp.MustCompile(`^(?:(?:amends|supersedes|applies_to)\b|[a-z_]+: *\[|$)`)
 	keyRE        = regexp.MustCompile(`\b(amends|supersedes|applies_to)\b`)
 	quotedRE     = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
@@ -423,7 +424,7 @@ func (r *Record) compareMetadata() {
 		first := r.Entries[0].Fields[key]
 		if slices.ContainsFunc(r.Entries, func(e MetadataEntry) bool {
 			f := e.Fields[key]
-			return f.Conflict || !slices.Equal(f.Values, first.Values) || f.Unknown != first.Unknown
+			return f.Conflict || !slices.Equal(f.Values, first.Values) || f.Unknown != first.Unknown || f.Uncertain != first.Uncertain
 		}) {
 			var details []string
 			for _, e := range r.Entries {

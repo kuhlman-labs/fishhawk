@@ -50,6 +50,7 @@ func (r *Record) scanRegion(first int) []section {
 	var sections []section
 	var votes []decisionrecord.Status
 	var seenContext bool
+	var level int
 	start, line := 0, first
 	for raw := range bytes.SplitAfterSeq(r.Region, []byte("\n")) {
 		text := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
@@ -64,7 +65,7 @@ func (r *Record) scanRegion(first int) []section {
 			}
 		} else if fence == "" {
 			if m := headingRE.FindStringSubmatch(text); m != nil {
-				level := len(m[1])
+				level = len(m[1])
 				title := strings.TrimRight(m[2], " \t")
 				headings[level] = title
 				present[level] = true
@@ -92,9 +93,9 @@ func (r *Record) scanRegion(first int) []section {
 				continue
 			}
 			r.scanMetadata(h2, text, line)
-			for n := 1; n <= 6; n++ {
+			for n := level; n >= 1; n-- {
 				if present[n] && decisionHeading.MatchString(headings[n]) {
-					if v := verdict(text); v != "" {
+					if v := verdict(text, n < level); v != "" {
 						votes = append(votes, v)
 					}
 					break

@@ -69,6 +69,23 @@ func TestIncomingEffects(t *testing.T) {
 			t.Fatalf("inactive target received unexplained lead %+v", r.Paths[db].Clauses[legacy])
 		}
 	})
+	extra := strings.Replace(packLine, `["ADR-002"]`, `[] ["ADR-002"]`, 1)
+	for order, body := range map[string]string{"strict first": packLine + "\n" + extra, "strict last": extra + "\n" + packLine} {
+		t.Run("equal targets/"+order, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packPath, packLine, body)
+			r := project(t, files, changeProof(t, files), db)
+			clauses := r.Paths[db].Clauses
+			c := clauses[legacy]
+			if r.Report.EdgeState["ADR-003.replace"] != Disputed || c.State != Withheld || len(c.Changes) != 0 || !includes(c.Incomplete, "metadata_uncertain", "ADR-003") {
+				t.Fatalf("replacement %s, legacy %s, gaps %v", r.Report.EdgeState["ADR-003.replace"], c.State, c.Incomplete)
+			}
+			wantLead(t, r.Report, "supersedes", "ADR-003", "ADR-002", Disputed)
+			if !r.Authority["ADR-003"].Manual || clauses[keep].State != Governing || r.Report.EdgeState["ADR-003.extend"] != Supported || len(clauses[store].Changes) != 1 {
+				t.Fatalf("lost independent effects %v %+v", r.Report.EdgeState, clauses[store])
+			}
+		})
+	}
 	t.Run("named target with disputed evidence", func(t *testing.T) {
 		files := readExample(t)
 		replaceFile(t, files, packPath, packLine, packLine+"\n"+strings.Replace(packLine, `["ADR-002"]`, "[]", 1))

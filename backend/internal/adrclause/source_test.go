@@ -220,6 +220,9 @@ func TestSourceIdentity(t *testing.T) {
 		{"adopt", "accepted", "Adopt option X.", "accepted"},
 		{"actual proposal", "proposed", "Proposed.", "proposed"},
 		{"actual rejection", "rejected", "**Rejected**.", "rejected"},
+		{"record rejection", "rejected", "Rejected: the proposal lacks evidence.", "rejected"},
+		{"nested Decision rejection", "rejected", "Pending.\n### Decision addendum\nRejected: insufficient evidence.", "rejected"},
+		{"nested conflict", "accepted", "Accepted.\n### Review\nRejected.", "unknown"},
 		{"supersession", "superseded", "Superseded by ADR-004.", "superseded"},
 		{"ambiguous", "rejected", "_To be recorded._", "unknown"},
 		{"design", "accepted", "Use local storage.", "unknown"},
@@ -257,7 +260,7 @@ func TestSourceIdentity(t *testing.T) {
 			if string(r.Status) != tc.want || hasFinding(r, "status", "status_uncertain") != (tc.want == "unknown") {
 				t.Fatalf("status %s want %s %v", r.Status, tc.want, r.Findings)
 			}
-			conflict := tc.name == "both" || tc.name == "mixed conflicting" || tc.name == "unconfirmed superseded" || tc.name == "unknown label"
+			conflict := tc.name == "both" || tc.name == "mixed conflicting" || tc.name == "nested conflict" || tc.name == "unconfirmed superseded" || tc.name == "unknown label"
 			if hasFinding(r, "status", "decision_conflict") != conflict {
 				t.Fatalf("wrong Decision conflict %v", r.Findings)
 			}
@@ -363,6 +366,42 @@ func TestRecordMetadata(t *testing.T) {
 				}
 			})
 		}
+	}
+	bulletTab := strings.Replace(strings.Replace(packLine, "- **", "-\t**", 1), "ADR-001", "ADR-004", 1)
+	for _, tc := range []struct {
+		name, line string
+		state      MetadataState
+		index      int
+	}{
+		{"alone", bulletTab, InvalidMetadata, 0},
+		{"strict first", packLine + "\n" + bulletTab, Multiple, 1},
+		{"strict last", bulletTab + "\n" + packLine, Multiple, 0},
+	} {
+		t.Run("bullet tab/"+tc.name, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packPath, packLine, tc.line)
+			a := loadFiles(t, files)
+			r := recordAt(t, a, "ADR-003")
+			if r.Metadata != tc.state || r.Valid || len(r.Entries) != strings.Count(tc.line, "\n")+1 || !hasFinding(r, "body", "metadata_"+string(tc.state)) {
+				t.Fatalf("got %s with %d entries, want %s", r.Metadata, len(r.Entries), tc.state)
+			}
+			e := r.Entries[tc.index]
+			if e.Class != InvalidMetadata || e.Raw != bulletTab || !slices.Equal(e.Fields["amends"].Values, []string{"ADR-004"}) {
+				t.Fatalf("lost malformed candidate %+v", e)
+			}
+			p := Validate(a)
+			wantLead(t, p, "supersedes", "ADR-003", "ADR-002", Supported)
+			if tc.state == Multiple {
+				for _, id := range []string{"ADR-001", "ADR-004"} {
+					l := wantLead(t, p, "amends", "ADR-003", id, Disputed)
+					if !includes(l.Incomplete, "metadata_uncertain", "ADR-003") || !includes(l.Conflict, "metadata_conflict", "ADR-003") {
+						t.Fatalf("lost amendment dispute %+v", l)
+					}
+				}
+			} else {
+				wantLead(t, p, "amends", "ADR-003", "ADR-004", Supported)
+			}
+		})
 	}
 	const alt = `- **Record metadata.** amends: ["ADR-004"]; supersedes: []; applies_to: []`
 	const bad = `- **Record metadata.** amends: ?; supersedes: []; applies_to: []`
