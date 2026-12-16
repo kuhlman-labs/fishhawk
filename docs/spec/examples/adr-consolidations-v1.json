@@ -1,0 +1,105 @@
+{
+  "adr_id": "ADR-901",
+  "title": "Manual layout",
+  "sources": {
+    "ADR-001": {
+      "filename": "001-source.md",
+      "title": "Page layout",
+      "body": "## Recommendation\n\n### Section \"Résumé\"\n\nKeep the title.\n  - Preserve accents.\n\nKeep the byline.\n\n## Decision\n\n**Accepted 2026-11-02** by the Captain. Adopt the “Résumé” section of the Recommendation.\n\nKeep the appendix page numbers.\n\n## Consequences\n\nReview each page.\n",
+      "body_sha256": "cd23c3d235f6e87fa9b7bf803e93fa89fea686cf7ca7065824b1cb91676b1a9b"
+    },
+    "ADR-002": {
+      "filename": "002-date.md",
+      "title": "Date format",
+      "body": "## Decision\n\n**Accepted 2026-11-03** by the Captain.\n\nPrint the date in UTC.\n\n## Consequences\n\nUse one clock.\n",
+      "body_sha256": "252ede35889b8022f37892a84eccf34e1ddc8c9445d47153bf95bdaeab70adb1"
+    }
+  },
+  "draft": "**Status: proposed.**\n\n## Context\n\nFor manual/**, carry the title and byline rules of ADR-001 and the entire rule of ADR-002. The appendix stays separate.\n\n## Decision\n\n### Consolidated clauses\n\n#### Title and byline\n\n> adr-quote: ADR-001 [\"## Decision\"]\n>\n> **Accepted 2026-11-02** by the Captain. Adopt the “Résumé” section of the Recommendation.\n\n> adr-quote: ADR-001 [\"## Recommendation\",\"### Section \\\"Résumé\\\"\"]\n>\n> Keep the title.\n>   - Preserve accents.\n>\n> Keep the byline.\n\n#### Date\n\n> adr-quote: ADR-002 [\"## Decision\"]\n>\n> Print the date in UTC.\n\n## Consequences\n\n- **Record metadata.** amends: [\"ADR-001\"]; supersedes: [\"ADR-002\"]; applies_to: [\"manual/**\"]\n",
+  "draft_body_sha256": "90452ae295fd662102088ccfd3fb7c2d1005f03277c0342bf8529245bf6b8de9",
+  "metadata": {
+    "amends": [
+      "ADR-001"
+    ],
+    "supersedes": [
+      "ADR-002"
+    ],
+    "applies_to": [
+      "manual/**"
+    ]
+  },
+  "blocks": [
+    {
+      "source_id": "ADR-001",
+      "section": [
+        "## Decision"
+      ],
+      "quote": "**Accepted 2026-11-02** by the Captain. Adopt the “Résumé” section of the Recommendation.\n",
+      "source_lines": [
+        12,
+        12
+      ],
+      "source_span": [
+        113,
+        209
+      ]
+    },
+    {
+      "source_id": "ADR-001",
+      "section": [
+        "## Recommendation",
+        "### Section \"Résumé\""
+      ],
+      "quote": "Keep the title.\n  - Preserve accents.\n\nKeep the byline.\n",
+      "source_lines": [
+        5,
+        8
+      ],
+      "source_span": [
+        43,
+        99
+      ]
+    },
+    {
+      "source_id": "ADR-002",
+      "section": [
+        "## Decision"
+      ],
+      "quote": "Print the date in UTC.\n",
+      "source_lines": [
+        5,
+        5
+      ],
+      "source_span": [
+        54,
+        77
+      ]
+    }
+  ],
+  "accepted": {
+    "body": "**Status: accepted (ratified 2026-12-15).**\n\n## Context\n\nFor manual/**, carry the title and byline rules of ADR-001 and the entire rule of ADR-002. The appendix stays separate.\n\n## Decision\n\n**Accepted 2026-12-15** by the Captain (manual ratification).\n\n### Consolidated clauses\n\n#### Title and byline\n\n> adr-quote: ADR-001 [\"## Decision\"]\n>\n> **Accepted 2026-11-02** by the Captain. Adopt the “Résumé” section of the Recommendation.\n\n> adr-quote: ADR-001 [\"## Recommendation\",\"### Section \\\"Résumé\\\"\"]\n>\n> Keep the title.\n>   - Preserve accents.\n>\n> Keep the byline.\n\n#### Date\n\n> adr-quote: ADR-002 [\"## Decision\"]\n>\n> Print the date in UTC.\n\n## Consequences\n\n- **Record metadata.** amends: [\"ADR-001\"]; supersedes: [\"ADR-002\"]; applies_to: [\"manual/**\"]\n",
+    "decision_span": [
+      178,
+      653
+    ],
+    "expectation": {
+      "adr_id": "ADR-901",
+      "block_count": 3,
+      "source_commit": "1111111111111111111111111111111111111111",
+      "final_body_sha256": "0b6157faf77d4ea8e71e05749df1ec13425724c2d4ca56b1a25061957c839407"
+    }
+  },
+  "rejected": {
+    "body": "**Status: rejected (2026-12-15).**\n\n## Context\n\nFor manual/**, carry the title and byline rules of ADR-001 and the entire rule of ADR-002. The appendix stays separate.\n\n## Decision\n\n**Rejected 2026-12-15** by the Captain (manual ratification).\n\n### Consolidated clauses\n\n#### Title and byline\n\n> adr-quote: ADR-001 [\"## Decision\"]\n>\n> **Accepted 2026-11-02** by the Captain. Adopt the “Résumé” section of the Recommendation.\n\n> adr-quote: ADR-001 [\"## Recommendation\",\"### Section \\\"Résumé\\\"\"]\n>\n> Keep the title.\n>   - Preserve accents.\n>\n> Keep the byline.\n\n#### Date\n\n> adr-quote: ADR-002 [\"## Decision\"]\n>\n> Print the date in UTC.\n\n## Consequences\n\n- **Record metadata.** amends: [\"ADR-001\"]; supersedes: [\"ADR-002\"]; applies_to: [\"manual/**\"]\n",
+    "decision_span": [
+      169,
+      644
+    ],
+    "expectation": {
+      "adr_id": "ADR-901",
+      "block_count": 3,
+      "source_commit": "1111111111111111111111111111111111111111",
+      "final_body_sha256": "baebbe7d93e59f40681cf462c8e1fd6c3ebe797bdb6c33abf4ef11feabd492ac"
+    }
+  }
+}
