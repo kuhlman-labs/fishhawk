@@ -47,7 +47,9 @@ fields take precedence over conflicting copies. A change survives even when
 both external copies and reciprocal links omit it. Readable legacy silence
 supplies no negative evidence. Historical forms can supply positive leads.
 Unknown targets expose every potentially affected rule on the path. A
-record lead alone never establishes a clause effect.
+record lead alone never establishes a clause effect. A supersedes-only
+encoding can explain a missing amendment link, but an unknown amendment
+target still disputes that edge.
 
 `Paths[path]` accounts for every record, including inactive and legacy records.
 Approved positive scope wins over overlapping exclusions and can explicitly
@@ -57,19 +59,33 @@ no coverage. Missing, unreadable, malformed or unapproved inputs leave named
 gaps. `unmapped` identifies missing coverage. Complete rule coverage requires
 a nonempty archive and query, full accounting and no unresolved rule blockers.
 
-Only corroborated proposed or rejected sources are inactive. If both labels
-contradict an accepted Decision, the status stays uncertain. Superseded or
+Only corroborated proposed or rejected sources are inactive. The reader
+recognizes explicit Decision statements, with limited exceptions for legacy
+alternatives after acceptance. These include nested `Rejected:` labels naming
+an option with “a” or “an” or describing reuse of a code span. Vote and
+review headings keep those rejections visible. A bold `Rejected.` can also
+introduce bold list items in a decided addendum. These are conventions for
+reading legacy records. The reader cannot infer intent from arbitrary prose.
+
+A conflicting vote or label leaves status uncertain and carries both
+findings to affected clauses. Superseded or
 uncertain change sources and unexplained incoming changes withhold dependent
 currentness. Even an approved empty relationship list cannot explain a
-positive lead. A refuted claim has no effect. A resolved copy conflict stays
-visible in `Report` alongside supported conclusions.
+positive lead. A candidate link alone cannot block an independent rule.
+A dangling target keeps the lead open for rules in that target record even
+when a sibling link resolves. A refuted claim has no effect. A resolved copy
+conflict stays visible in `Report` alongside supported conclusions.
 
 Each conclusion keeps its citation separate from its state. Rules depend on
 applicable local conditions and exceptions, incorporating clauses on their
 targets, and changed clauses on their sources. An amendment adds to a rule.
-Only a proven supersession displaces the named target. Cycles seed
-`INCOMPLETE`. Dependencies carry original `(code, cause ID)` pairs to a fixed
-point, keeping `CONFLICT` and `INCOMPLETE` independent.
+Only a proven supersession displaces the named target. A displaced amender,
+superseder, incorporated clause or qualifier leaves its dependents withheld
+with `displaced_dependency` naming that clause. No predecessor revives.
+Each deviation appears once per affected clause, keyed by deviation ID even
+when several share an issue. Cycles seed `INCOMPLETE`. Dependencies carry
+original `(code, cause ID)` pairs to a fixed point, keeping `CONFLICT` and
+`INCOMPLETE` independent.
 
 ## Portable example
 

@@ -39,14 +39,15 @@ type Departure struct {
 
 // The dependency direction follows the question "what must be known for
 // this clause?" A change therefore runs against its declared arrow.
-func (s scope) dependencies() {
+func (s scope) dependencies() map[triple]Markers {
+	dangling := map[triple]Markers{}
 	nodes := s.view.Clauses
 	for id, d := range s.positive {
 		r := s.Archive.Records[id]
-		if inactive(r) {
+		if inactive(r) || !s.Authority[id].Manual {
 			continue
 		}
-		if s.Authority[id].Manual && r.Status == decisionrecord.StatusAccepted {
+		if r.Status == decisionrecord.StatusAccepted {
 			s.deviations(d)
 		}
 		for _, q := range d.Clauses {
@@ -63,6 +64,14 @@ func (s scope) dependencies() {
 			state := s.Report.EdgeState[e.ID]
 			if state == Refuted {
 				continue
+			}
+			// A resolved sibling cannot bound a dangling target in the same
+			// record change. Preserve the relationship's original cause.
+			if _, ok := s.claims[e.ID].Incomplete[Reason{"unresolved_to", e.ID}]; ok {
+				key := recordChange(e)
+				m := dangling[key]
+				m.merge(s.claims[e.ID])
+				dangling[key] = m
 			}
 			owner, need := e.To, e.From
 			if e.Kind == "incorporates" {
@@ -89,11 +98,12 @@ func (s scope) dependencies() {
 			}
 		}
 	}
+	return dangling
 }
 
 // Record leads cannot create clause links. An approved matching change can
 // bound the possible targets even if the changing clause is itself uncertain.
-func (s scope) incoming() {
+func (s scope) incoming(dangling map[triple]Markers) {
 	for from, leads := range s.Report.LeadsFrom {
 		r := s.Archive.Records[from]
 		if inactive(r) || s.view.Accounts[from] == Residual {
@@ -103,7 +113,8 @@ func (s scope) incoming() {
 			if l.State == Refuted {
 				continue
 			}
-			if len(l.Matches) > 0 && s.Authority[from].Manual {
+			missing := dangling[triple{l.Kind, from, l.To}]
+			if len(l.Matches) > 0 && s.Authority[from].Manual && !missing.blocked() {
 				for _, e := range l.Matches {
 					source := s.view.Clauses[e.From]
 					applicable := source != nil
@@ -111,25 +122,36 @@ func (s scope) incoming() {
 					if s.positive[from] != nil && l.State == Supported && (!applicable || supported) {
 						continue
 					}
-					s.block(l, e.To)
+					s.block(l, e.To, missing)
 				}
 				continue
 			}
 			for id := range s.view.Clauses {
 				if (l.To == "" || clauseOwner(id) == l.To) && s.Report.Clauses[id].Kind == "rule" {
-					s.block(l, id)
+					s.block(l, id, missing)
 				}
 			}
 		}
 	}
 }
 
-func (s scope) block(l *Lead, id string) {
+func (s scope) block(l *Lead, id string, missing Markers) {
 	c := s.view.Clauses[id]
 	if c == nil || c.State == Inactive {
 		return
 	}
+	// An unapproved match can identify a possible source only for a rule
+	// already blocked by record evidence. It cannot narrow or prove a change.
+	if !s.Authority[l.From].Manual {
+		for _, e := range l.Matches {
+			if e.To == id && s.view.Clauses[e.From] != nil {
+				c.Dependencies = append(c.Dependencies, e.From)
+			}
+		}
+	}
 	c.gap("unexplained_"+l.Kind, l.From)
+	c.merge(missing)
+	c.merge(s.claims[l.From])
 	c.merge(l.Markers)
 	c.merge(s.Authority[l.From].Markers)
 }
@@ -161,8 +183,22 @@ func (p *Projection) resolve() {
 		seen[id] = true
 		active[id] = len(stack)
 		stack = append(stack, id)
-		for _, need := range p.Clauses[id].Dependencies {
+		// Resolve dependencies first. A displaced source cannot change a
+		// rule, supply a qualifier or satisfy an incorporation. Do not
+		// displace another clause through a dependency already withheld.
+		c := p.Clauses[id]
+		for _, need := range c.Dependencies {
 			visit(need)
+			dep := p.Clauses[need]
+			if dep.State == Displaced {
+				c.gap("displaced_dependency", need)
+			}
+			if dep.State == Withheld || dep.blocked() {
+				c.State = Withheld
+			}
+		}
+		if c.State == Governing && !c.blocked() && slices.ContainsFunc(c.Changes, func(e Relationship) bool { return e.Kind == "supersedes" }) {
+			c.State = Displaced
 		}
 		stack = stack[:len(stack)-1]
 		delete(active, id)
@@ -178,8 +214,6 @@ func (p *Projection) resolve() {
 			c.State = Withheld
 			c.Changes = nil
 			p.merge(c.Markers)
-		} else if slices.ContainsFunc(c.Changes, func(e Relationship) bool { return e.Kind == "supersedes" }) {
-			c.State = Displaced
 		}
 	}
 }

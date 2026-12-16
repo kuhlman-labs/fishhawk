@@ -403,6 +403,21 @@ func TestMetadataLeads(t *testing.T) {
 			}
 		})
 	}
+	t.Run("unbounded mixed amendment", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, packPath, packLine, strings.Replace(packLine, `["ADR-001"]`, `["ADR-001",9]`, 1))
+		a := loadFiles(t, files)
+		edges := a.Records["ADR-003"].Declaration.Relationships
+		edges[0].To = keep
+		p := Validate(a)
+		wantLead(t, p, "amends", "ADR-003", "", Disputed)
+		wantEdge(t, p, edges[2], Supported)
+		e := edges[0]
+		if p.EdgeState[e.ID] != Disputed || slices.Contains(p.Outgoing[pack], e) || slices.Contains(p.Incoming[keep], e) ||
+			!reportReason(p, "ADR-003", e.ID, "relationships", "relationship_uncertain", false) {
+			t.Fatalf("mixed amendment %s, outgoing %v incoming %v", p.EdgeState[e.ID], p.Outgoing[pack], p.Incoming[keep])
+		}
+	})
 	t.Run("unbounded plus recovered", func(t *testing.T) {
 		files := readExample(t)
 		replaceFile(t, files, packPath, packLine, strings.Replace(packLine, `["ADR-001"]`, `["ADR-001",9]`, 1))

@@ -254,10 +254,47 @@ func assertGap(t *testing.T, r Result, kind string) {
 	}
 }
 
+func assertStatusConflict(t *testing.T, c *Conclusion) {
+	t.Helper()
+	if c.State != Withheld || !includes(c.Conflict, "decision_conflict", "ADR-003") || !includes(c.Incomplete, "status_uncertain", "ADR-003") {
+		t.Errorf("lost ADR-003 status causes at %s: %s %v", c.Citation.ClauseID, c.State, c.Markers)
+	}
+}
+
+func TestNestedVerdict(t *testing.T) {
+	for _, label := range []string{"Rejected:", "**Rejected**:", "**Rejected:**"} {
+		for heading, reason := range map[string]string{
+			"Outcome":               "insufficient evidence.",
+			"Final vote on ADR-003": "the Captain rejects this ADR in its entirety.",
+			"Review":                "insufficient evidence.",
+			"Vote":                  "a majority rejects this ADR",
+		} {
+			t.Run(heading+"/"+label, func(t *testing.T) {
+				files := readExample(t)
+				replaceFile(t, files, packPath, "Accepted.", "Accepted.\n### "+heading+"\n"+label+" "+reason)
+				r := project(t, files, changeProof(t, files), db)
+				b := recordAt(t, r.Archive, "ADR-003")
+				if b.Status != "unknown" || !hasFinding(b, "status", "decision_conflict") || !hasFinding(b, "status", "status_uncertain") {
+					t.Errorf("nested verdict left status %s: %v", b.Status, b.Findings)
+				}
+				for _, id := range []string{pack, legacy, store} {
+					assertStatusConflict(t, r.Paths[db].Clauses[id])
+				}
+				if r.Complete || r.Paths[db].Clauses[keep].State != Governing || r.Paths[db].Clauses[formatID].State != Governing {
+					t.Fatal("wrong status impact")
+				}
+			})
+		}
+	}
+}
+
 func TestCoordinatedRemoval(t *testing.T) {
 	for _, kind := range []string{"amends", "supersedes"} {
 		base := changeFiles(t, kind, true, true)
 		proof := changeProof(t, base)
+		withLink := changeFiles(t, kind, true, true)
+		addChange(withLink, kind)
+		linkProof := changeProof(t, withLink)
 		for _, removed := range []bool{false, true} {
 			for _, label := range []string{"accepted", "proposed", "rejected"} {
 				t.Run(fmt.Sprintf("%s/removed=%t/%s", kind, removed, label), func(t *testing.T) {
@@ -301,6 +338,18 @@ func TestCoordinatedRemoval(t *testing.T) {
 						t.Errorf("contradictory %s status=%s findings=%v", label, b.Status, r.Report.Findings)
 					}
 					assertGap(t, r, kind)
+					if label != "accepted" {
+						assertStatusConflict(t, r.Paths[db].Clauses[legacy])
+						addChange(files, kind)
+						matched := runCheck(t, &recordingFetcher{files: files}, linkProof, revision, db)
+						if !matched.Authority["ADR-003"].Manual || matched.Archive.Records["ADR-003"].RegionSHA256 != h ||
+							len(wantLead(t, matched.Report, kind, "ADR-003", "ADR-002", Supported).Origins) != origins {
+							t.Fatal("matching case lost fixed proof or lead")
+						}
+						assertGap(t, matched, kind)
+						assertStatusConflict(t, matched.Paths[db].Clauses[legacy])
+						assertStatusConflict(t, matched.Paths[db].Clauses[pack])
+					}
 					for _, id := range []string{store, online, offline, formatID} {
 						c := r.Paths[db].Clauses[id]
 						if c.State != Governing || c.Citation == nil || c.Citation.Revision != revision {

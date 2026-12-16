@@ -115,17 +115,22 @@ func (r *Result) project(path string) *Projection {
 	}
 	s := scope{r, p, map[string]Markers{}, map[string]*Declaration{}}
 	for _, f := range r.Report.Findings {
-		if f.ClaimID != "" {
-			m := s.claims[f.ClaimID]
+		key := f.ClaimID
+		if f.Field == "status" {
+			// A status finding belongs to the record, even for an empty inventory.
+			key = f.RecordID
+		}
+		if key != "" {
+			m := s.claims[key]
 			m.merge(f.Markers)
-			s.claims[f.ClaimID] = m
+			s.claims[key] = m
 		}
 	}
 	for _, id := range r.Archive.Order {
 		s.account(id, path)
 	}
-	s.dependencies()
-	s.incoming()
+	dangling := s.dependencies()
+	s.incoming(dangling)
 	p.resolve()
 	p.Complete = !p.blocked()
 	return p
@@ -179,6 +184,7 @@ func (s scope) account(id, path string) {
 		}
 		c.merge(a.Markers)
 		c.merge(s.claims[key])
+		c.merge(s.claims[id])
 		if r.Status != decisionrecord.StatusAccepted {
 			c.gap("status_uncertain", id)
 		}
@@ -194,7 +200,7 @@ func (s scope) deviations(d *Declaration) {
 		}
 		row := Departure{ID: v.ID, OwnerIssue: v.OwnerIssue, ClosureCheck: v.ClosureCheck, ArtifactRevision: s.ArtifactRevision}
 		row.Resolution.gap("missing_check", v.ID)
-		for _, id := range v.Affected {
+		for _, id := range slices.Compact(slices.Sorted(slices.Values(v.Affected))) {
 			if c := s.view.Clauses[id]; c != nil {
 				c.Deviations = append(c.Deviations, row)
 			}

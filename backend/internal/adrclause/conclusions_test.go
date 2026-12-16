@@ -426,3 +426,85 @@ func TestDependencyClosure(t *testing.T) {
 		}
 	}
 }
+
+func TestUnapprovedChange(t *testing.T) {
+	for _, kind := range []string{"amends", "supersedes", "incorporates"} {
+		t.Run(kind, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, targetFile, `"relationships": []`, `"relationships": [{"id":"ADR-002.new","kind":"`+kind+`","from":"ADR-002.keep","to":"ADR-001.format"}]`)
+			r := project(t, files, approvedExample(t), db)
+			q := r.Paths[db]
+			if r.Complete || q.Complete || q.Accounts["ADR-002"] != Unmapped || !includes(q.Incomplete, "missing_exact", "ADR-002") || q.Clauses[keep].State != Withheld {
+				t.Fatalf("lost unapproved gap: %v", q.Markers)
+			}
+			for _, id := range []string{formatID, pack, store} {
+				c := q.Clauses[id]
+				if c.State != Governing || slices.Contains(c.Dependencies, keep) {
+					t.Errorf("candidate %s reached %s: %s %v", kind, id, c.State, c.Markers)
+				}
+			}
+		})
+	}
+}
+
+func TestDanglingChange(t *testing.T) {
+	const dangling = `{"id":"ADR-003.typo","kind":"supersedes","from":"ADR-003.pack","to":"ADR-002.kept"}`
+	const valid = `{"id": "ADR-003.replace", "kind": "supersedes", "from": "ADR-003.pack", "to": "ADR-002.legacy"}`
+	for name, edges := range map[string]string{"alone": dangling, "first": dangling + "," + valid, "last": valid + "," + dangling} {
+		t.Run(name, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packSidecar, valid, edges)
+			r := project(t, files, changeProof(t, files), db)
+			c := r.Paths[db].Clauses
+			if !r.Authority["ADR-003"].Manual || r.Complete || !r.Report.Invalid["ADR-003.typo"] || c[pack].State != Governing ||
+				c[formatID].State != Governing || c[store].State != Governing || len(c[store].Changes) != 1 {
+				t.Fatalf("wrong scope: %v", r.Markers)
+			}
+			for _, id := range []string{keep, legacy} {
+				x := c[id]
+				if x.Citation == nil || x.State != Withheld || len(x.Changes) != 0 || !includes(x.Incomplete, "unexplained_supersedes", "ADR-003") || !includes(x.Incomplete, "unresolved_to", "ADR-003.typo") {
+					t.Errorf("dangling target left %s %s: %v", id, x.State, x.Markers)
+				}
+			}
+		})
+	}
+}
+
+func TestDisplacedDependency(t *testing.T) {
+	t.Run("chain", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, targetFile, `"relationships": []`, `"relationships": [
+			{"id":"ADR-002.one","kind":"supersedes","from":"ADR-002.legacy","to":"ADR-002.keep"},
+			{"id":"ADR-002.two","kind":"supersedes","from":"ADR-002.keep","to":"ADR-001.online"}]`)
+		r := project(t, files, changeProof(t, files), db)
+		for _, id := range []string{keep, online, store} {
+			c := r.Paths[db].Clauses[id]
+			if c.State != Withheld || len(c.Changes) != 0 || !maps.Equal(c.Incomplete, ReasonSet{{"displaced_dependency", legacy}: {}}) {
+				t.Errorf("unproven successor at %s: %s %v", id, c.State, c.Incomplete)
+			}
+		}
+	})
+	for _, tc := range []struct{ role, file, kind, from, to, displaced, dependent string }{
+		{"amender", targetFile, "amends", legacy, store, legacy, store},
+		{"superseder", targetFile, "supersedes", legacy, keep, legacy, keep},
+		{"incorporation", targetFile, "incorporates", keep, legacy, legacy, keep},
+		{"qualifier", storeFile, "supersedes", formatID, online, online, store},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			files, p := readExample(t), approvedExample(t)
+			owner := clauseOwner(tc.from)
+			edge := fmt.Sprintf(`{"id":"%s.new","kind":"%s","from":"%s","to":"%s"}`, owner, tc.kind, tc.from, tc.to)
+			replaceFile(t, files, tc.file, `"relationships": []`, `"relationships": [`+edge+`]`)
+			replaceProof(p, owner, nil, files[tc.file])
+			r := project(t, files, p, db)
+			c := r.Paths[db].Clauses
+			x := c[tc.dependent]
+			if !r.Report.Valid || c[tc.displaced].State != Displaced || c[pack].State != Governing || c[formatID].State != Governing || c[offline].State != Governing {
+				t.Fatalf("lost independent facts: %v", r.Report.Findings)
+			}
+			if r.Complete || x.State != Withheld || x.Citation == nil || len(x.Changes) != 0 || !includes(x.Incomplete, "displaced_dependency", tc.displaced) {
+				t.Fatalf("%s depends on displaced %s: complete=%t state=%s changes=%v gaps=%v", tc.dependent, tc.displaced, r.Complete, x.State, x.Changes, x.Incomplete)
+			}
+		})
+	}
+}

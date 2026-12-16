@@ -262,7 +262,7 @@ func TestLegacyArchive(t *testing.T) {
 			t.Errorf("legacy %s %s %v", id, r.Source.State, r.Findings)
 		}
 	}
-	for _, id := range []string{"ADR-056", "ADR-065"} {
+	for _, id := range []string{"ADR-056", "ADR-063", "ADR-065"} {
 		t.Run(id, func(t *testing.T) {
 			r := recordAt(t, a, id)
 			if r.Decision != "accepted" || r.Status != "accepted" || hasFinding(r, "status", "decision_conflict") || hasFinding(r, "status", "status_uncertain") {

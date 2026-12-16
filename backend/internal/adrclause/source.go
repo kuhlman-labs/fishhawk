@@ -53,6 +53,8 @@ var (
 	issuePath       = regexp.MustCompile(`^(/[^/\s?#]+)+/issues/[1-9][0-9]*$`)
 	decisionHeading = regexp.MustCompile(`(?i)(^|/)\s*decision\b`)
 	acceptedRE      = regexp.MustCompile(`(?i)^(recorded [0-9]{4}-[0-9]{2}-[0-9]{2}|adopt option (?:\*\*)?[a-z0-9]+)\b`)
+	voteHeading     = regexp.MustCompile(`(?i)\b(vote|review)\b`)
+	alternativeRE   = regexp.MustCompile(`(?i)^rejected(?:\*\*)?:(?:\*\*)? (?:an? [*\w-]+(?: [*\w-]+)*(?:$| \()|reusing the \x60)`)
 	verdictRE       = regexp.MustCompile(`(?i)^(accepted|approved|ratified|decided|adopted|proposed|rejected|superseded)(?:\*\*)?(?:$|[.:,!]| (?:[0-9]{4}-|\(|—|by\b|as\b|for\b|on\b))`)
 )
 
@@ -243,8 +245,9 @@ func verdict(line string, nested bool) decisionrecord.Status {
 		return decisionrecord.StatusAccepted
 	}
 	match := verdictRE.FindStringSubmatch(text)
-	// Under a Decision subheading, "Rejected:" introduces a local alternative.
-	if match == nil || nested && strings.EqualFold(match[0], "Rejected:") {
+	// A nested alternative names an option. A heading alone cannot turn a
+	// rejection (including a reason or a final vote) into an alternative.
+	if match == nil || nested && alternativeRE.MatchString(text) {
 		return ""
 	}
 	switch v := decisionrecord.Status(strings.ToLower(match[1])); v {

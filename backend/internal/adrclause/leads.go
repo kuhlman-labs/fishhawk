@@ -254,6 +254,10 @@ func (idx *leadIndex) checkEdge(a Archive, e Relationship) (LeadState, string, M
 	l := idx.byKey[triple{"supersedes", key.from, key.to}]
 	if e.Kind == "amends" && l != nil && l.State == Supported && len(l.Matches) > 0 &&
 		!slices.ContainsFunc(l.Matches, func(other Relationship) bool { return other.To == e.To }) {
+		// Mixed encoding explains silence, never an unknown amendment target.
+		if state, detail, markers := bodyEvidence(a.Records[key.from], key); state == Disputed {
+			return state, detail, markers
+		}
 		return Supported, "", Markers{}
 	}
 	return idx.classify(a, key)

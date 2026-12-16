@@ -40,6 +40,19 @@ func setPackStatus(t *testing.T, files map[string][]byte, status string) {
 	replaceFile(t, files, exampleIndex, `003-pack.md", "status": "accepted"`, `003-pack.md", "status": "`+status+`"`)
 }
 
+func TestDecisionAlternatives(t *testing.T) {
+	for _, label := range []string{"Rejected:", "**Rejected**:", "**Rejected:**"} {
+		t.Run(label, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packPath, "Accepted.", "Accepted.\n### Storage\n"+label+" a designated repo")
+			r := recordAt(t, loadFiles(t, files), "ADR-003")
+			if r.Status != "accepted" || r.Decision != "accepted" {
+				t.Fatalf("alternative voted on record: %v", r.Findings)
+			}
+		})
+	}
+}
+
 func TestSourceIdentity(t *testing.T) {
 	for _, tc := range []struct{ name, from, to, field string }{
 		{"id", "id: ADR-003", "id: ADR-033", "id"},
@@ -223,6 +236,12 @@ func TestSourceIdentity(t *testing.T) {
 		{"record rejection", "rejected", "Rejected: the proposal lacks evidence.", "rejected"},
 		{"nested Decision rejection", "rejected", "Pending.\n### Decision addendum\nRejected: insufficient evidence.", "rejected"},
 		{"nested conflict", "accepted", "Accepted.\n### Review\nRejected.", "unknown"},
+		{"standalone rejection", "rejected", "## Decision addendum\n**Rejected.**", "rejected"},
+		{"addendum conflict", "accepted", "## Decision addendum\nDecided: adopt.\n**Rejected.**", "unknown"},
+		{"nested reason", "accepted", "Pending.\n### Outcome\nRejected: a material risk", "unknown"},
+		{"undecided addendum", "accepted", "Accepted.\n## Decision addendum\n**Rejected.**\n- **Reason.** Risk.", "unknown"},
+		{"reasons after vote", "accepted", "Accepted.\n**Rejected.**\n- **Reason.** Risk.", "unknown"},
+		{"rejection with reasons", "rejected", "**Rejected.**\n- **Reason.** Insufficient evidence.", "rejected"},
 		{"supersession", "superseded", "Superseded by ADR-004.", "superseded"},
 		{"ambiguous", "rejected", "_To be recorded._", "unknown"},
 		{"design", "accepted", "Use local storage.", "unknown"},
@@ -260,7 +279,12 @@ func TestSourceIdentity(t *testing.T) {
 			if string(r.Status) != tc.want || hasFinding(r, "status", "status_uncertain") != (tc.want == "unknown") {
 				t.Fatalf("status %s want %s %v", r.Status, tc.want, r.Findings)
 			}
-			conflict := tc.name == "both" || tc.name == "mixed conflicting" || tc.name == "nested conflict" || tc.name == "unconfirmed superseded" || tc.name == "unknown label"
+			conflict := false
+			switch tc.name {
+			case "both", "mixed conflicting", "nested conflict", "addendum conflict", "nested reason",
+				"undecided addendum", "reasons after vote", "unconfirmed superseded", "unknown label":
+				conflict = true
+			}
 			if hasFinding(r, "status", "decision_conflict") != conflict {
 				t.Fatalf("wrong Decision conflict %v", r.Findings)
 			}

@@ -49,7 +49,7 @@ func (r *Record) scanRegion(first int) []section {
 	var fence, h2 string
 	var sections []section
 	var votes []decisionrecord.Status
-	var seenContext bool
+	var seenContext, accepted bool
 	var level int
 	start, line := 0, first
 	for raw := range bytes.SplitAfterSeq(r.Region, []byte("\n")) {
@@ -67,6 +67,9 @@ func (r *Record) scanRegion(first int) []section {
 			if m := headingRE.FindStringSubmatch(text); m != nil {
 				level = len(m[1])
 				title := strings.TrimRight(m[2], " \t")
+				if level <= 2 || decisionHeading.MatchString(title) {
+					accepted = false
+				}
 				headings[level] = title
 				present[level] = true
 				clear(present[level+1:])
@@ -95,7 +98,14 @@ func (r *Record) scanRegion(first int) []section {
 			r.scanMetadata(h2, text, line)
 			for n := level; n >= 1; n-- {
 				if present[n] && decisionHeading.MatchString(headings[n]) {
-					if v := verdict(text, n < level); v != "" {
+					// A decided addendum can label a list of rejected options.
+					// Keep standalone verdicts when that context is absent.
+					if text == "**Rejected.**" && accepted && strings.HasPrefix(strings.ToLower(headings[level]), "decision addendum") &&
+						bytes.HasPrefix(r.Region[start+len(raw):], []byte("- **")) {
+						break
+					}
+					if v := verdict(text, accepted && n < level && !voteHeading.MatchString(headings[level])); v != "" {
+						accepted = v == decisionrecord.StatusAccepted
 						votes = append(votes, v)
 					}
 					break

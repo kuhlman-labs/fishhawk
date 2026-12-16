@@ -299,6 +299,16 @@ func TestPortableProjection(t *testing.T) {
 }
 
 func TestDeviationIsolation(t *testing.T) {
+	t.Run("repeated affected clause", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		replaceFile(t, files, storeFile, `"affected": ["ADR-001.store"]`, `"affected": ["ADR-001.store","ADR-001.format","ADR-001.store"]`)
+		replaceProof(p, "ADR-001", nil, files[storeFile])
+		r := project(t, files, p, db)
+		c := r.Paths[db].Clauses
+		if !r.Complete || !reflect.DeepEqual(c[store].Deviations, wantDepartures()) || !reflect.DeepEqual(c[formatID].Deviations, wantDepartures()[:1]) {
+			t.Fatalf("expected one row per deviation and clause, got %v / %v", c[store].Deviations, c[formatID].Deviations)
+		}
+	})
 	t.Run("stable order", func(t *testing.T) {
 		files, p := readExample(t), approvedExample(t)
 		replaceFile(t, files, storeFile, "ADR-001.import", "ADR-001.z")
