@@ -36,11 +36,13 @@ directions of record leads and both directions of clause relationships.
 cannot repair a selector or reference. A localized error preserves other
 supported citations.
 
-An unordered withdrawal can leave a later replacement without a proven
-predecessor. Its original reason follows the dependent replacement, even
-through a stale intermediate vote. An unverified repeat of an existing
-approval can neither displace nor renew it. An independent exact approval
-can still support an unrelated conclusion.
+A replacement needs a live predecessor on the same issue. A moved comment
+leaves doubt at both reported locations. A withdrawal tied with a replacement
+leaves their order uncertain. An unordered replacement may have added
+its successor again after a dated withdrawal. Original reasons follow
+dependent replacements through stale votes. A later proven approval settles
+earlier dated doubt for that issue and envelope only. An unverified additive
+repeat can neither displace nor renew a vote, even when its time is unknown.
 
 [ADR-113 D3](../../../docs/adr/113-forge-verified-adr-ratification.md) body
 fields take precedence over conflicting copies. A change survives even when
@@ -61,20 +63,26 @@ a nonempty archive and query, full accounting and no unresolved rule blockers.
 
 Only corroborated proposed or rejected sources are inactive. The reader
 recognizes explicit Decision statements, with limited exceptions for legacy
-alternatives after acceptance. These include nested `Rejected:` labels naming
-an option with “a” or “an” or describing reuse of a code span. Vote and
-review headings keep those rejections visible. A bold `Rejected.` can also
-introduce bold list items in a decided addendum. These are conventions for
-reading legacy records. The reader cannot infer intent from arbitrary prose.
+alternatives after acceptance. Nested `Rejected:` labels can name a repo
+option, pair alternatives with parenthetical explanations, or describe reuse
+of a code span. Vote and review headings keep rejections visible. An article
+such as “a” or “an” alone gives no evidence of an alternative. In a decided
+addendum, a bold `Rejected.` can label a list of two or more bold options
+followed by a standalone bold heading introducing a second list. A single
+reason or a following paragraph with a bold lead-in leaves the rejection
+visible. These legacy conventions cannot establish intent in arbitrary prose.
 
 A conflicting vote or label leaves status uncertain and carries both
-findings to affected clauses. Superseded or
-uncertain change sources and unexplained incoming changes withhold dependent
-currentness. Even an approved empty relationship list cannot explain a
-positive lead. A candidate link alone cannot block an independent rule.
-A dangling target keeps the lead open for rules in that target record even
-when a sibling link resolves. A refuted claim has no effect. A resolved copy
-conflict stays visible in `Report` alongside supported conclusions.
+findings to affected clauses. Superseded or uncertain change sources and
+unexplained incoming changes withhold dependent conclusions. Even an approved
+empty relationship list cannot explain a positive lead. A candidate link
+alone cannot block an independent rule.
+An approved dangling amendment or supersession leaves the target record's
+rules uncertain even with a resolved sibling, an unmapped source path or
+no separate record lead for that kind. Incorporation runs in the opposite
+direction and affects the incorporating clause. A refuted claim has no effect.
+A resolved copy conflict stays visible in `Report` alongside supported
+conclusions.
 
 Each conclusion keeps its citation separate from its state. Rules depend on
 applicable local conditions and exceptions, incorporating clauses on their

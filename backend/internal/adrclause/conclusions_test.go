@@ -437,6 +437,9 @@ func TestUnapprovedChange(t *testing.T) {
 			if r.Complete || q.Complete || q.Accounts["ADR-002"] != Unmapped || !includes(q.Incomplete, "missing_exact", "ADR-002") || q.Clauses[keep].State != Withheld {
 				t.Fatalf("lost unapproved gap: %v", q.Markers)
 			}
+			if kind == "incorporates" && slices.Contains(q.Clauses[keep].Dependencies, formatID) {
+				t.Errorf("unapproved incorporation made %s depend on %s", keep, formatID)
+			}
 			for _, id := range []string{formatID, pack, store} {
 				c := q.Clauses[id]
 				if c.State != Governing || slices.Contains(c.Dependencies, keep) {
@@ -450,6 +453,51 @@ func TestUnapprovedChange(t *testing.T) {
 func TestDanglingChange(t *testing.T) {
 	const dangling = `{"id":"ADR-003.typo","kind":"supersedes","from":"ADR-003.pack","to":"ADR-002.kept"}`
 	const valid = `{"id": "ADR-003.replace", "kind": "supersedes", "from": "ADR-003.pack", "to": "ADR-002.legacy"}`
+	t.Run("incorporation", func(t *testing.T) {
+		files := readExample(t)
+		replaceFile(t, files, packSidecar, valid, strings.Replace(dangling, "supersedes", "incorporates", 1)+","+valid)
+		c := project(t, files, changeProof(t, files), db).Paths[db].Clauses
+		if c[keep].State != Governing || !includes(c[pack].Incomplete, "unresolved_to", "ADR-003.typo") {
+			t.Fatalf("incorporation doubt crossed to its target: %+v", c[keep])
+		}
+	})
+	amend := strings.Replace(dangling, "supersedes", "amends", 1)
+	for _, tc := range []struct {
+		name, edges, kind string
+		offPath           bool
+	}{
+		{"unmapped first", dangling + "," + valid, "supersedes", true},
+		{"unmapped last", valid + "," + dangling, "supersedes", true},
+		{"mixed amendment", amend + "," + valid, "amends", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packSidecar, valid, tc.edges)
+			if tc.offPath {
+				files[packSidecar] = bytes.ReplaceAll(files[packSidecar], []byte("src/**"), []byte("elsewhere/**"))
+			}
+			r := project(t, files, changeProof(t, files), db)
+			q := r.Paths[db]
+			c := q.Clauses[keep]
+			if !r.Authority["ADR-003"].Manual || q.Accounts["ADR-003"] != Unmapped || q.Complete ||
+				q.Clauses[formatID].State != Governing || (q.Clauses[pack] == nil) != tc.offPath {
+				t.Fatalf("wrong scope: %+v", q)
+			}
+			if c.State != Withheld || c.Citation == nil || !includes(c.Incomplete, "unresolved_to", "ADR-003.typo") ||
+				!includes(c.Incomplete, "unexplained_"+tc.kind, "ADR-003") {
+				t.Errorf("possible target %s is %s: %v", keep, c.State, c.Markers)
+			}
+			if !tc.offPath {
+				if q.Clauses[store].State != Governing || q.Clauses[pack].State != Governing {
+					t.Fatal("dangling amendment crossed record boundary")
+				}
+				unapproved := project(t, files, approvedExample(t), db).Paths[db].Clauses[keep]
+				if includes(unapproved.Incomplete, "unresolved_to", "ADR-003.typo") || !includes(unapproved.Incomplete, "unexplained_supersedes", "ADR-003") {
+					t.Errorf("candidate changed independent record evidence: %v", unapproved.Markers)
+				}
+			}
+		})
+	}
 	for name, edges := range map[string]string{"alone": dangling, "first": dangling + "," + valid, "last": valid + "," + dangling} {
 		t.Run(name, func(t *testing.T) {
 			files := readExample(t)

@@ -37,8 +37,11 @@ type section struct {
 }
 
 var (
-	headingRE = regexp.MustCompile(`^(#{1,6})(?:[ \t]+(.*)|$)`)
-	fenceRE   = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+	// Parallel list headings distinguish a legacy option list from reasons
+	// for a rejection followed by a paragraph with a bold lead-in.
+	optionListRE = regexp.MustCompile(`^(?:- \*\*[^\n]+\.\*\* [^\n]+\r?\n){2,}\r?\n\*\*[^*\r\n]+\.\*\*\r?\n- \*\*`)
+	headingRE    = regexp.MustCompile(`^(#{1,6})(?:[ \t]+(.*)|$)`)
+	fenceRE      = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 )
 
 // scanRegion follows decisionrecord's column-zero ATX and fence rules through
@@ -101,7 +104,7 @@ func (r *Record) scanRegion(first int) []section {
 					// A decided addendum can label a list of rejected options.
 					// Keep standalone verdicts when that context is absent.
 					if text == "**Rejected.**" && accepted && strings.HasPrefix(strings.ToLower(headings[level]), "decision addendum") &&
-						bytes.HasPrefix(r.Region[start+len(raw):], []byte("- **")) {
+						optionListRE.Match(r.Region[start+len(raw):]) {
 						break
 					}
 					if v := verdict(text, accepted && n < level && !voteHeading.MatchString(headings[level])); v != "" {

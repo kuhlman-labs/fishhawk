@@ -154,6 +154,51 @@ func TestMixedBatch(t *testing.T) {
 	t.Run("clean replacement", func(t *testing.T) {
 		bothOrders(t, archive, p, []act{first, current}, true, exactTools())
 	})
+	t.Run("moved withdrawal", func(t *testing.T) {
+		w := exampleAct("withdraw", toolsIssue, staleID, "", 2)
+		w.Current.Issue = batchIssue
+		bothOrders(t, archive, p, []act{first, w, current}, false, nil, Reason{"comment_mismatch", w.Current.ID}, missingExact())
+		bothOrders(t, archive, p, []act{first, w, approval(toolsDigest, 3)}, true, exactTools())
+	})
+	t.Run("tied changes", func(t *testing.T) {
+		w := exampleAct("withdraw", toolsIssue, staleID, "", 3)
+		order := Reason{"unproven_order", staleID}
+		bothOrders(t, archive, p, []act{first, w, current}, false, nil, order, missingExact())
+		w.Seat.Verified = false
+		bothOrders(t, archive, p, []act{first, w, current}, false, nil, order, Reason{"seat_interval", w.Current.ID}, missingExact())
+	})
+	t.Run("renew approval", func(t *testing.T) {
+		bad := approval(toolsDigest, 1)
+		bad.Seat.Verified = false
+		bothOrders(t, archive, p, []act{bad, approval(toolsDigest, 2)}, true, exactTools())
+		other := approval(x, 1)
+		other.Seat.Verified = false
+		gap := Reason{"seat_interval", other.Current.ID}
+		bothOrders(t, archive, p, []act{other, approval(toolsDigest, 2)}, false, exactTools(), gap)
+		bothOrders(t, archive, p, []act{other, approval(x, 2)}, false, map[string]UseClass{x: Competitor}, missingExact())
+	})
+	t.Run("renew withdrawal", func(t *testing.T) {
+		w := exampleAct("withdraw", toolsIssue, toolsDigest, "", 2)
+		w.Seat.Verified = false
+		events := []act{approval(toolsDigest, 1), w}
+		bothOrders(t, archive, p, events, false, exactTools(), Reason{"seat_interval", w.Current.ID})
+		bothOrders(t, archive, p, append(events, approval(toolsDigest, 3)), true, exactTools())
+	})
+	t.Run("renew successor", func(t *testing.T) {
+		bad := current
+		bad.Seat.Verified = false
+		bothOrders(t, archive, p, []act{first, bad, approval(toolsDigest, 4)}, true, exactTools())
+		bad = replace(x, toolsDigest, 2)
+		bad.Seat.Verified = false
+		bothOrders(t, archive, p, []act{approval(x, 1), bad, approval(toolsDigest, 3)}, false,
+			map[string]UseClass{x: Competitor, toolsDigest: Exact}, Reason{"seat_interval", bad.Current.ID})
+	})
+	t.Run("unordered current", func(t *testing.T) {
+		repeat := approval(toolsDigest, 2)
+		repeat.TimeProven = false
+		bothOrders(t, archive, p, []act{approval(toolsDigest, 1), repeat}, true, exactTools())
+		bothOrders(t, archive, p, []act{repeat}, false, nil, Reason{"act_time", repeat.Current.ID}, missingExact())
+	})
 	t.Run("proven withdrawal", func(t *testing.T) {
 		w := exampleAct("withdraw", toolsIssue, staleID, "", 2)
 		bothOrders(t, archive, p, []act{first, w, current}, false, nil, missingExact())
@@ -197,6 +242,13 @@ func TestMixedBatch(t *testing.T) {
 		})
 		t.Run("dated renewal", func(t *testing.T) {
 			bothOrders(t, archive, p, []act{first, w, approval(staleID, 3), replace(staleID, toolsDigest, 4)}, false, nil, gap, missingExact())
+		})
+		t.Run("readded", func(t *testing.T) {
+			r := replace(staleID, d, 3)
+			r.TimeProven = false
+			events := []act{first, approval(d, 1), approval(toolsDigest, 1),
+				exampleAct("withdraw", toolsIssue, d, "", 2), r, replace(d, x, 4)}
+			bothOrders(t, archive, p, events, false, exactTools(), Reason{"act_time", r.Current.ID})
 		})
 		t.Run("replacement", func(t *testing.T) {
 			r := replace(staleID, d, 4)

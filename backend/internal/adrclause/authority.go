@@ -83,7 +83,7 @@ func (s evidenceSnapshot) evaluate(r *Record, out *Authority) {
 		gaps := proof.gaps
 		issue := a.Current.Issue
 		old, next := resolve(a.Digest), resolve(a.Replacement)
-		relevant := len(old) == 0 || (a.Action == "replace" || a.Replacement != "") && len(next) == 0
+		relevant := [2]bool{len(old) == 0, (a.Action == "replace" || a.Replacement != "") && len(next) == 0}
 		if validText(issue) && issue == a.Attested.Issue {
 			// Even an unknown envelope cannot apply outside both known locations.
 			if s.bound(issue) && s.bound(r.Issue) && s.designated() && issue != r.Issue && issue != s.Designation.Issue {
@@ -105,13 +105,13 @@ func (s evidenceSnapshot) evaluate(r *Record, out *Authority) {
 			gaps[Reason{"issue_binding", issue}] = struct{}{}
 		}
 		uncertain := false
-		for _, side := range [][]DigestUse{old, next} {
+		for i, side := range [][]DigestUse{old, next} {
 			for _, u := range side {
 				switch u.Class {
 				case Exact, Competitor:
-					relevant = true
+					relevant[i] = true
 				case Unknown:
-					relevant, uncertain = true, true
+					relevant[i], uncertain = true, true
 					maps.Copy(out.Incomplete, u.Reasons)
 				}
 			}
@@ -122,12 +122,20 @@ func (s evidenceSnapshot) evaluate(r *Record, out *Authority) {
 			maps.Copy(out.Incomplete, gaps)
 			continue
 		}
-		events = append(events, event{
+		e := event{
 			at: a.Current.At, ordered: proof.ordered, action: a.Action,
 			old: vote{issue, a.Digest}, next: vote{issue, a.Replacement},
 			additive: proof.additive,
 			relevant: relevant, gaps: gaps,
-		})
+		}
+		events = append(events, e)
+		// A moved comment proves no change, but either location may
+		// have lost a predecessor. Keep their histories independent.
+		if issue != a.Attested.Issue {
+			e.old.issue, e.next.issue = a.Attested.Issue, a.Attested.Issue
+			e.gaps = maps.Clone(gaps)
+			events = append(events, e)
+		}
 	}
 	for key := range fold(events, out.Incomplete) {
 		for _, u := range resolved[key.digest] {
@@ -162,7 +170,7 @@ type event struct {
 	ordered, additive bool
 	action            string
 	old, next         vote
-	relevant          bool
+	relevant          [2]bool // old and next can require separate renewals
 	gaps              ReasonSet
 }
 
@@ -179,23 +187,29 @@ func fold(events []event, gaps ReasonSet) map[vote]bool {
 	live := map[vote]bool{}
 	// A dated renewal settles earlier doubt but cannot establish that an
 	// unordered displacement came first. Index those by predecessor before
-	// considering any dated transition. A possible successor, in contrast,
-	// can be established by independent approval.
-	doubt, unordered := doubts{}, doubts{}
+	// considering any dated transition. An unordered successor can be
+	// added again after any dated removal, even if once independently live.
+	doubt, unordered, possible := doubts{}, doubts{}, doubts{}
+	// Retain current vote gaps by envelope until a later proven renewal.
+	pending, repeats := doubts{}, doubts{}
 	dated := events[:0]
 	for _, e := range events {
 		if e.ordered {
 			dated = append(dated, e)
 			continue
 		}
-		if e.relevant {
+		if e.additive {
+			if e.relevant[0] {
+				repeats.note(e.old, e.gaps)
+			}
+			continue
+		}
+		if e.relevant[0] || e.relevant[1] {
 			maps.Copy(gaps, e.gaps)
 		}
-		if !e.additive {
-			unordered.note(e.old, e.gaps)
-			if e.next.digest != "" {
-				doubt.note(e.next, e.gaps)
-			}
+		unordered.note(e.old, e.gaps)
+		if e.next.digest != "" {
+			possible.note(e.next, e.gaps)
 		}
 	}
 	events = dated
@@ -205,6 +219,7 @@ func fold(events []event, gaps ReasonSet) map[vote]bool {
 		add, remove := map[vote]bool{}, map[vote]bool{}
 		at := events[0].at
 		var changes []event
+		withdrawals := doubts{}
 		for len(events) > 0 && events[0].at.Equal(at) {
 			e := events[0]
 			events = events[1:]
@@ -215,8 +230,22 @@ func fold(events []event, gaps ReasonSet) map[vote]bool {
 			if e.action != "approve" {
 				maps.Copy(e.gaps, doubt[e.old])
 				maps.Copy(e.gaps, unordered[e.old])
+				if !live[e.old] {
+					maps.Copy(e.gaps, possible[e.old])
+				}
+			}
+			if e.action == "withdraw" {
+				withdrawals.note(e.old, e.gaps)
 			}
 			changes = append(changes, e)
+		}
+		for _, e := range changes {
+			// A tied withdrawal may have consumed the live predecessor
+			// first. Never create a successor from that ambiguous order.
+			if w, tied := withdrawals[e.old]; tied && e.action == "replace" && live[e.old] {
+				e.gaps[Reason{"unproven_order", e.old.digest}] = struct{}{}
+				maps.Copy(e.gaps, w)
+			}
 			if len(e.gaps) == 0 && live[e.old] {
 				remove[e.old] = true
 				if e.action == "replace" {
@@ -231,6 +260,7 @@ func fold(events []event, gaps ReasonSet) map[vote]bool {
 		// uncertainty afterward so a tie cannot clear its own gap.
 		for key := range add {
 			delete(doubt, key)
+			delete(pending, key)
 		}
 		maps.Copy(live, add)
 		for _, e := range changes {
@@ -243,8 +273,11 @@ func fold(events []event, gaps ReasonSet) map[vote]bool {
 			// An unverified addition cannot displace or renew anything.
 			// Keep a possible new alternative visible, but a repeat of a
 			// live vote contributes neither a vote nor predecessor doubt.
-			if e.relevant && (!e.additive || !live[e.old]) {
-				maps.Copy(gaps, e.gaps)
+			if e.relevant[0] && (!e.additive || !live[e.old]) {
+				pending.note(e.old, e.gaps)
+			}
+			if e.relevant[1] {
+				pending.note(e.next, e.gaps)
 			}
 			if e.additive {
 				continue
@@ -253,6 +286,14 @@ func fold(events []event, gaps ReasonSet) map[vote]bool {
 			if e.next.digest != "" && !live[e.next] {
 				doubt.note(e.next, e.gaps)
 			}
+		}
+	}
+	for _, reasons := range pending {
+		maps.Copy(gaps, reasons)
+	}
+	for key, reasons := range repeats {
+		if !live[key] {
+			maps.Copy(gaps, reasons)
 		}
 	}
 	return live

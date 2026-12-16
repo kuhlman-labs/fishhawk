@@ -41,6 +41,23 @@ type Departure struct {
 // this clause?" A change therefore runs against its declared arrow.
 func (s scope) dependencies() map[triple]Markers {
 	dangling := map[triple]Markers{}
+	// Unmapped declarations can still identify possible incoming changes.
+	for id, r := range s.Archive.Records {
+		d := r.Declaration
+		if d == nil || inactive(r) || !s.Authority[id].Manual || s.view.Accounts[id] == Residual {
+			continue
+		}
+		for _, e := range d.Relationships {
+			// A resolved sibling cannot bound a dangling target in the same
+			// record change. Preserve the relationship's original cause.
+			if _, ok := s.claims[e.ID].Incomplete[Reason{"unresolved_to", e.ID}]; ok && e.Kind != "incorporates" {
+				key := recordChange(e)
+				m := dangling[key]
+				m.merge(s.claims[e.ID])
+				dangling[key] = m
+			}
+		}
+	}
 	nodes := s.view.Clauses
 	for id, d := range s.positive {
 		r := s.Archive.Records[id]
@@ -64,14 +81,6 @@ func (s scope) dependencies() map[triple]Markers {
 			state := s.Report.EdgeState[e.ID]
 			if state == Refuted {
 				continue
-			}
-			// A resolved sibling cannot bound a dangling target in the same
-			// record change. Preserve the relationship's original cause.
-			if _, ok := s.claims[e.ID].Incomplete[Reason{"unresolved_to", e.ID}]; ok {
-				key := recordChange(e)
-				m := dangling[key]
-				m.merge(s.claims[e.ID])
-				dangling[key] = m
 			}
 			owner, need := e.To, e.From
 			if e.Kind == "incorporates" {
@@ -110,10 +119,12 @@ func (s scope) incoming(dangling map[triple]Markers) {
 			continue
 		}
 		for _, l := range leads {
+			key := triple{l.Kind, from, l.To}
+			missing := dangling[key]
+			delete(dangling, key)
 			if l.State == Refuted {
 				continue
 			}
-			missing := dangling[triple{l.Kind, from, l.To}]
 			if len(l.Matches) > 0 && s.Authority[from].Manual && !missing.blocked() {
 				for _, e := range l.Matches {
 					source := s.view.Clauses[e.From]
@@ -126,11 +137,20 @@ func (s scope) incoming(dangling map[triple]Markers) {
 				}
 				continue
 			}
-			for id := range s.view.Clauses {
-				if (l.To == "" || clauseOwner(id) == l.To) && s.Report.Clauses[id].Kind == "rule" {
-					s.block(l, id, missing)
-				}
-			}
+			s.blockRules(l, missing)
+		}
+	}
+	// A change need not have its own record lead. For example, an
+	// amendment can share the record's supersession encoding.
+	for key, missing := range dangling {
+		s.blockRules(&Lead{From: key.from, To: key.to, Kind: key.kind}, missing)
+	}
+}
+
+func (s scope) blockRules(l *Lead, missing Markers) {
+	for id := range s.view.Clauses {
+		if (l.To == "" || clauseOwner(id) == l.To) && s.Report.Clauses[id].Kind == "rule" {
+			s.block(l, id, missing)
 		}
 	}
 }

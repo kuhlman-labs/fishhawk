@@ -262,7 +262,40 @@ func assertStatusConflict(t *testing.T, c *Conclusion) {
 }
 
 func TestNestedVerdict(t *testing.T) {
+	check := func(t *testing.T, verdict string) {
+		t.Helper()
+		files := readExample(t)
+		if strings.HasPrefix(verdict, "## ") {
+			replaceFile(t, files, packPath, "## Consequences", verdict+"\n\n## Consequences")
+		} else {
+			replaceFile(t, files, packPath, "Accepted.", "Accepted.\n"+verdict)
+		}
+		r := project(t, files, changeProof(t, files), db)
+		b := recordAt(t, r.Archive, "ADR-003")
+		if b.Status != "unknown" || !hasFinding(b, "status", "decision_conflict") || !hasFinding(b, "status", "status_uncertain") {
+			t.Errorf("nested verdict left status %s: %v", b.Status, b.Findings)
+		}
+		for _, id := range []string{pack, legacy, store} {
+			assertStatusConflict(t, r.Paths[db].Clauses[id])
+		}
+		if r.Complete || r.Paths[db].Clauses[keep].State != Governing || r.Paths[db].Clauses[formatID].State != Governing {
+			t.Fatal("wrong status impact")
+		}
+	}
+	t.Run("addendum with reason", func(t *testing.T) {
+		check(t, "## Decision addendum\nDecided: adopt.\n**Rejected.**\n- **Reason.** Risk.")
+	})
+	t.Run("addendum with two reasons", func(t *testing.T) {
+		check(t, "## Decision addendum\nDecided: adopt.\n**Rejected.**\n- **Reason.** Risk.\n- **Second reason.** Cost.\n\n**Next steps.** New proposal.")
+	})
 	for _, label := range []string{"Rejected:", "**Rejected**:", "**Rejected:**"} {
+		for _, reason := range []string{"a majority rejects this ADR", "a material risk"} {
+			for _, end := range []string{"", "."} {
+				t.Run("Outcome/"+label+"/"+reason+end, func(t *testing.T) {
+					check(t, "### Outcome\n"+label+" "+reason+end)
+				})
+			}
+		}
 		for heading, reason := range map[string]string{
 			"Outcome":               "insufficient evidence.",
 			"Final vote on ADR-003": "the Captain rejects this ADR in its entirety.",
@@ -270,19 +303,7 @@ func TestNestedVerdict(t *testing.T) {
 			"Vote":                  "a majority rejects this ADR",
 		} {
 			t.Run(heading+"/"+label, func(t *testing.T) {
-				files := readExample(t)
-				replaceFile(t, files, packPath, "Accepted.", "Accepted.\n### "+heading+"\n"+label+" "+reason)
-				r := project(t, files, changeProof(t, files), db)
-				b := recordAt(t, r.Archive, "ADR-003")
-				if b.Status != "unknown" || !hasFinding(b, "status", "decision_conflict") || !hasFinding(b, "status", "status_uncertain") {
-					t.Errorf("nested verdict left status %s: %v", b.Status, b.Findings)
-				}
-				for _, id := range []string{pack, legacy, store} {
-					assertStatusConflict(t, r.Paths[db].Clauses[id])
-				}
-				if r.Complete || r.Paths[db].Clauses[keep].State != Governing || r.Paths[db].Clauses[formatID].State != Governing {
-					t.Fatal("wrong status impact")
-				}
+				check(t, "### "+heading+"\n"+label+" "+reason)
 			})
 		}
 	}
