@@ -4495,6 +4495,7 @@ type runWatchFixture struct {
 	hits        atomic.Int64
 	healthy     atomic.Bool
 	tick, ready chan struct{}
+	onConfirm   func()
 	watches     []*acceptanceTargetWatch
 	torn        string
 	ships       *[]string
@@ -4531,6 +4532,9 @@ func newRunWatchFixture(t *testing.T, fu *fakeUploader, head string) *runWatchFi
 		}
 		wait := func(ctx context.Context, d time.Duration) bool {
 			if d != targetWatchInterval {
+				if f.onConfirm != nil {
+					f.onConfirm()
+				}
 				return ctx.Err() == nil // confirmation
 			}
 			f.ready <- struct{}{}
@@ -4808,6 +4812,44 @@ func watchRetirementSetup(t *testing.T, report string) (string, *fakeUploader, [
 		mustWrite(t, acceptanceTranscriptPath(acceptanceTestRunID, acceptanceTestStageID), watchTranscript)
 	}})
 	return origin, fu, args, f
+}
+
+// Only record deliveries the real upload client could make with this context.
+type watchContextUploader struct{ *fakeUploader }
+
+func (u watchContextUploader) ShipTrace(ctx context.Context, args upload.ShipArgs) (*upload.ShipResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return u.fakeUploader.ShipTrace(ctx, args)
+}
+
+func (u watchContextUploader) ShipAcceptance(ctx context.Context, args upload.ShipAcceptanceArgs) (*upload.ShipAcceptanceResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return u.fakeUploader.ShipAcceptance(ctx, args)
+}
+
+func TestRun_AcceptanceStage_CancelDuringFinalConfirmation(t *testing.T) {
+	origin, fu, args, f := watchRetirementSetup(t, watchPass)
+	// No periodic tick is released. Only a successful invocation starts
+	// the final probe, whose first miss enters the confirmation wait.
+	f.onConfirm = withCancelableRunnerContext(t)
+	newUploadClient = func(string) uploadClient { return watchContextUploader{fu} }
+
+	var log strings.Builder
+	code := run(args, &log)
+	f.check(t, 1, 2, true)
+	if code != exitCancelled || len(logLines(log.String(), "runner_cancelled")) != 1 || len(logLines(log.String(), "acceptance_target_lost")) != 0 {
+		t.Errorf("want cancellation without confirmed loss, exit=%d\n%s", code, log.String())
+	}
+	if len(fu.gotShipCalls) != 0 || len(fu.shipCallOrder) != 0 || pushedReport(fu) != nil {
+		t.Errorf("delivery after cancellation: traces=%d evidence=%v pushed=%t", len(fu.gotShipCalls), fu.shipCallOrder, pushedReport(fu) != nil)
+	}
+	if head := tgit(t, origin, "rev-parse", fu.promptResp.AcceptanceRunBranch); head != fu.promptResp.AcceptanceExpectedHeadSHA {
+		t.Errorf("cancellation changed scenario branch to %s", head)
+	}
 }
 
 func TestRun_AcceptanceStage_DemotionFailure(t *testing.T) {

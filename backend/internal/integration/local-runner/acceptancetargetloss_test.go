@@ -124,7 +124,7 @@ func TestE2E_LocalRunner_AcceptanceTargetLoss(t *testing.T) {
 			c.repo = newAcceptanceRepo(t, corpus, name == "retirementOnly")
 			history := programTarget(&c, name)
 			r := suite.run(t, c)
-			checkProbeHistory(t, r, history)
+			checkProbeHistory(t, r, c, history)
 			want.check(t, r, c)
 		})
 	}
@@ -177,9 +177,17 @@ func programTarget(c *acceptanceCase, name string) []healthReply {
 	return history
 }
 
-func checkProbeHistory(t *testing.T, r *acceptanceResult, want []healthReply) {
+func checkProbeHistory(t *testing.T, r *acceptanceResult, c acceptanceCase, want []healthReply) {
 	t.Helper()
-	if len(r.probes) < len(want) || !slices.Equal(r.probes[:len(want)], want) {
+	probes := r.probes
+	if len(c.initial) == 0 {
+		// Until the shim is ready, periodic probes repeat the admission
+		// match. Keep one match and require both consecutive stale replies.
+		for len(probes) > 1 && probes[0] == want[0] && probes[1] == want[0] {
+			probes = probes[1:]
+		}
+	}
+	if len(probes) < len(want) || !slices.Equal(probes[:len(want)], want) {
 		t.Errorf("probe history %v, want prefix %v", r.probes, want)
 	}
 	gate := "acceptance_target_verified"
@@ -405,7 +413,7 @@ func TestE2E_LocalRunner_AcceptanceTargetBounds(t *testing.T) {
 			history := programTarget(&c, name)
 			r := suite.invoke(t, c)
 			r.checkSuccess(t, c, attempts)
-			checkProbeHistory(t, r, history)
+			checkProbeHistory(t, r, c, history)
 			if attempts == 2 {
 				first := r.request(t, "acceptance", "", 413)
 				if len(first.body) <= smallerLimit || r.requests("acceptance", "")[0].status != 413 {
