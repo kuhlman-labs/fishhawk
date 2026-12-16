@@ -1,0 +1,407 @@
+#!/usr/bin/env -S python3 -I
+"""Exercise ADR text primitives in isolation. Select a group or e.g. G.hash/crlf."""
+
+import argparse
+from functools import partial
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import unittest
+from unittest import mock
+
+
+HERE = Path(__file__).resolve().parent
+fixtures = runpy.run_path(str(HERE / "adr_fixtures.py"))
+api = runpy.run_path(str(HERE / "adr_text.py"))
+region = api["region"]
+normalize = api["normalize"]
+body_sha256 = api["body_sha256"]
+scan = api["scan"]
+decode = api["decode_expectation"]
+vector = fixtures["VECTOR"]
+ID, TITLE = "ADR-901", "Manual layout"
+check = unittest.TestCase()
+equal = check.assertEqual
+cases = {}
+
+
+def vectors():
+    draft = fixtures["DRAFT"]
+    equal(body_sha256(draft), vector["draft_body_sha256"])
+    equal(scan(draft).decision_spans, ((156, 568),))
+    for verdict, body in fixtures["FINALS"].items():
+        files = fixtures["records"](verdict)
+        raw = files["901-manual.md"]
+        expected = vector[verdict]["expectation"]
+        equal(decode(files["consolidations/901.json"], ID), expected)
+        equal(region(raw, ID, TITLE), body)
+        equal(body_sha256(body), expected["final_body_sha256"])
+        result = scan(body)
+        equal(result.decision_spans, (tuple(vector[verdict]["decision_span"]),))
+        equal([(m.number, m.marker) for m in result.markers],
+              [(11, "heading"), (15, "prefix"), (19, "prefix"), (28, "prefix")])
+        equal(result.errors, ())
+    for block in vector["blocks"]:
+        key = block["source_id"]
+        source = vector["sources"][key]
+        raw = fixtures["records"]("ordinary")[source["filename"]]
+        body = region(raw, key, source["title"])
+        equal(body_sha256(body), source["body_sha256"])
+        lines = scan(body).lines
+        first, last = block["source_lines"]
+        start, end = lines[first - 1].start, lines[last - 1].end
+        equal([start, end], block["source_span"])
+        equal(body[start:end], block["quote"].encode())
+
+
+FM = b'---\nid: ADR-901\ntitle: "Manual layout"\n---\n\n'
+H1 = b"# ADR-901: Manual layout\n"
+HEADER = FM + H1 + b"\n"
+
+
+def boundaries():
+    for header in (HEADER, HEADER.replace(b"---\n\n", b"issue: alt\n---\n\n"),
+                   FM + H1 + b" \t\n", HEADER.replace(b"\n", b"\r\n")):
+        for body in (b"\nA\n", b"\nB\n", b"A\r\n\r\n", b""):
+            raw = header + body
+            actual = region(raw, ID, TITLE)
+            equal((len(raw) - len(actual), actual), (len(header), body))
+            equal(body_sha256(actual), hashlib.sha256(body.rstrip() + b"\n").hexdigest())
+
+
+def legacy():
+    raw = "é\r\nA\rB\r\r\nC\u2028D\n".encode()
+    equal(api["legacy_text"](raw), "é\nA\nB\n\nC\u2028D\n")
+    equal(normalize(raw), "é\nA\rB\r\nC\u2028D\n".encode())
+    equal([(line.start, line.end, line.text) for line in scan(raw).lines],
+          [(0, 4, "é"), (4, 10, "A\rB\r"), (10, 16, "C\u2028D")])
+    # Legacy fields can have CR separators inside an LF-delimited envelope.
+    for newline in (b"\r", b"\n", b"\r\n"):
+        record = HEADER.replace(b"\ntitle:", newline + b"title:") + raw
+        equal(api["legacy_text"](record), HEADER.decode() + "é\nA\nB\n\nC\u2028D\n")
+        equal(region(record, ID, TITLE), raw)
+
+
+def invalid_utf8():
+    for read in (api["legacy_text"], normalize, scan):
+        with check.assertRaises(UnicodeDecodeError, msg=read.__name__):
+            read(b"ok\n\xff")
+
+
+def whitespace():
+    for point in (*range(9, 14), 32, 133, 160, 5760, *range(8192, 8203),
+                  8232, 8233, 8239, 8287, 12288):
+        space = chr(point).encode()
+        equal(normalize(b"x" + space + b"x" + space), b"x" + space + b"x\n")
+
+
+def bad_region(raw, message, identity=ID):
+    with check.assertRaisesRegex(ValueError, "^" + message + "$"):
+        region(raw, identity, TITLE)
+
+
+cases["G.hash/vectors"] = vectors
+cases["G.hash/region"] = boundaries
+cases["G.hash/legacy"] = legacy
+cases["G.hash/utf8"] = invalid_utf8
+cases["G.hash/whitespace"] = whitespace
+for name, bad in {
+    "missing-h1": FM + b"body\n",
+    "false-h1": FM + b"introduction\n" + H1 + b"\nbody\n",
+    "quoted-h1": FM + b"> " + H1 + b"\nbody\n",
+    "id": HEADER.replace(b"# ADR-901", b"# ADR-902"),
+    "title": HEADER.replace(b": Manual layout", b": Manual layout "),
+}.items():
+    cases["G.hash/" + name] = partial(bad_region, bad, "missing or mismatched ADR heading")
+cases["G.hash/id-shape"] = partial(bad_region, HEADER.replace(b"901", b"91"),
+                                   "missing or mismatched ADR heading", "ADR-91")
+cases["G.hash/no-front"] = partial(bad_region, HEADER[4:], "missing front matter")
+cases["G.hash/open-front"] = partial(bad_region, HEADER.replace(b"---\n\n", b"\n"),
+                                    "unterminated front matter")
+for name, tail in (("separator", b"body\n"), ("no-separator", b""), ("nbsp", b"\xc2\xa0\n")):
+    cases["G.hash/" + name] = partial(bad_region, FM + H1 + tail,
+                                      "missing blank separator after ADR heading")
+
+
+DIGESTS = {
+    b"A\nB\n": "daee1cd25194ae952d046ad9b9c81d3c07dc5332440b58d6d7461b248be56712",
+    b"A\n": "06f961b802bc46ee168555f066d28f4f0e9afdf3f88174c1ee6f9de004fc30a0",
+    b"X\x1c\x1f\n": "f094ad33c041e5f32d1e0d5a35a3f50209d4effa024b695023597de91f5c2b47",
+    b"A \t\nB\n": "e76e9b1a01b09863f63d2617b2a0acef9da155a073859efd320a07eac77d5d89",
+    b"A\rB\n": "c33b275aff9abcebf680b6c374f61899eae86b1c1dc9578d2be032261eeed8ca",
+    "é\u2028## A\nB\n".encode(): "1c57ba805c404ed69089cd7e288772b39fb9ba8f9aece49ba53a98cb83d90959",
+    b"A\r\nB\n": "4251f6fcb362ff199d419e7f08a23653701a09b70b08c10d3d0ed4ed2dbd5b92",
+    b"\n": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+}
+
+
+def hash_case(raw, expected, physical):
+    equal(normalize(raw), expected)
+    equal(body_sha256(raw), DIGESTS[expected])
+    equal([(line.number, line.start, line.end, line.text) for line in scan(raw).lines],
+          [(i, *row) for i, row in enumerate(physical, 1)])
+
+
+for name, data in {
+    "crlf": (b"A\r\nB\r\n", b"A\nB\n", [(0, 3, "A"), (3, 6, "B")]),
+    "eof-tab": (b"A\t \n\t", b"A\n", [(0, 4, "A\t "), (4, 5, "\t")]),
+    "eof-unicode": ("A\xa0\u3000\u2028\x85".encode(), b"A\n",
+                    [(0, 11, "A\xa0\u3000\u2028\x85")]),
+    "control": (b"X\x1c\x1f", b"X\x1c\x1f\n", [(0, 3, "X\x1c\x1f")]),
+    "interior-space": (b"A \t\nB", b"A \t\nB\n", [(0, 4, "A \t"), (4, 5, "B")]),
+    "lone-cr": (b"A\rB\r", b"A\rB\n", [(0, 4, "A\rB\r")]),
+    "unicode-separator": ("é\u2028## A\nB".encode(), "é\u2028## A\nB\n".encode(),
+                          [(0, 10, "é\u2028## A"), (10, 11, "B")]),
+    "double-cr": (b"A\r\r\nB", b"A\r\nB\n", [(0, 4, "A\r"), (4, 5, "B")]),
+    "empty": (b"", b"\n", []),
+}.items():
+    cases["G.hash/" + name] = partial(hash_case, *data)
+
+
+def invalid(raw, reason, identity=ID, **options):
+    # Same malformed bytes in both roles. Equality cannot establish validity.
+    for role in ("companion", "independent"):
+        with check.assertRaisesRegex(ValueError, r"^C-d4-expect: " + reason + r"\Z", msg=role):
+            decode(raw, identity, **options)
+
+
+def valid():
+    value = dict(vector["accepted"]["expectation"], block_count=1, source_commit="ab" * 20)
+    raw = json.dumps(value).replace("adr_id", r"adr_\u0069d").encode()
+    equal(decode(raw, ID), value)
+
+
+def single_decode():
+    # A second parse would hand the caller a different, unchecked record.
+    replies = [json.loads(good), json.loads(expectation(adr_id="ADR-902"))]
+    with mock.patch.object(json, "loads", side_effect=replies) as read:
+        equal(decode(good, ID), vector["accepted"]["expectation"])
+        equal(read.call_count, 1)
+
+
+expectation = fixtures["expectation"]
+good = expectation()
+reasons = {
+    "adr_id": "adr_id must match ADR-NNN and record ID",
+    "block_count": "block_count must be a positive integer",
+    "source_commit": "source_commit must be 40 lowercase hex digits",
+    "final_body_sha256": "final_body_sha256 must be 64 lowercase hex digits",
+}
+
+
+def repo_width():
+    for width, other in ((40, 64), (64, 40)):
+        data = dict(vector["accepted"]["expectation"], source_commit="a" * width)
+        raw = json.dumps(data).encode()
+        equal(decode(raw, ID, oid_width=width), data)
+        invalid(raw, "source_commit must be %d lowercase hex digits" % other, oid_width=other)
+        invalid(expectation(source_commit="A" * width),
+                "source_commit must be %d lowercase hex digits" % width, oid_width=width)
+        invalid(expectation(source_commit="a" * width, final_body_sha256="a" * 40),
+                reasons["final_body_sha256"], oid_width=width)
+    invalid(expectation(source_commit="a" * 41), "unsupported Git OID width", oid_width=41)
+    invalid(good, "unsupported Git OID width", oid_width=40.0)
+
+
+cases["G.tuple/repo-width"] = repo_width
+cases["G.tuple/valid"] = valid
+cases["G.tuple/single-decode"] = single_decode
+for name, raw, reason in (
+    ("utf8", good.replace(b"901", b"90\xff"), "invalid UTF-8"),
+    ("bom", b"\xef\xbb\xbf" + good,
+     r"invalid JSON: Unexpected UTF-8 BOM \(decode using utf-8-sig\): line 1 column 1 \(char 0\)"),
+    ("syntax", good[:-2], r"invalid JSON: Expecting ',' delimiter: line \d+ column \d+ \(char \d+\)"),
+    ("duplicate-escaped", b'{"adr_\\u0069d": "ADR-901",' + good[1:],
+     "invalid JSON: duplicate key 'adr_id'"),
+    ("unknown", expectation(extra=True), "unknown key 'extra'"),
+    ("nonobject", b"[]", "expected object"),
+    ("trailing", good + b"{}", r"invalid JSON: Extra data: line \d+ column \d+ \(char \d+\)"),
+    ("constant", expectation(block_count=float("nan")), "invalid JSON: invalid constant NaN"),
+    # Older decoders hit their recursion limit. Iterative decoders reach the shape check.
+    ("deep", b"[" * 10000 + b"]" * 10000, "(JSON too deep|expected object)"),
+    ("id-mismatch", expectation(adr_id="ADR-902"), reasons["adr_id"]),
+):
+    cases["G.tuple/" + name] = partial(invalid, raw, reason)
+
+
+def field_faults(fault):
+    for key in vector["accepted"]["expectation"]:
+        data = vector["accepted"]["expectation"].copy()
+        if fault == "missing-each":
+            del data[key]
+            reason = "missing " + key
+        else:
+            data[key] = None if fault == "null" else ("3" if key == "block_count" else 123)
+            reason = reasons[key]
+        invalid(json.dumps(data).encode(), reason)
+
+
+for name in ("missing-each", "null", "wrong-type"):
+    cases["G.tuple/" + name] = partial(field_faults, name)
+for key, faults in {
+    "adr_id": {"bad-id": "ADR-91", "nonascii-id": "ADR-９01", "surrogate": "ADR-90\ud800"},
+    "block_count": {"boolean": True, "float": 3.0, "zero": 0, "negative": -1},
+    "source_commit": {"short-pin": "a" * 39, "long-pin": "a" * 41, "ref": "main",
+                      "uppercase-pin": "A" * 40, "nonhex-pin": "g" * 40,
+                      "pin-suffix": "a" * 40 + "\n"},
+    "final_body_sha256": {"bad-hash": "a" * 63, "uppercase-hash": "F" * 64,
+                          "nonhex-hash": "g" * 64, "hash-suffix": "a" * 64 + "\n"},
+}.items():
+    for name, value in faults.items():
+        data = dict(vector["accepted"]["expectation"], **{key: value})
+        cases["G.tuple/" + name] = partial(invalid, json.dumps(data).encode(), reasons[key],
+                                           data["adr_id"])
+
+
+HEADING = b"### Consolidated clauses"
+PREFIX = b'> adr-quote: ADR-001 ["## Decision"]'
+ORDINARY = b"## Decision\n\n**Accepted 2026-12-15** by the Captain.\n\n"
+AFTER = b"## Consequences\n\n"
+
+
+def discovery(extra, markers):
+    body = ORDINARY + extra
+    result = scan(body)
+    equal([(line.number, line.marker) for line in result.markers], markers)
+    equal(result.errors, ())
+
+
+for name, data in {
+    "heading-only": (HEADING, [(5, "heading")]),
+    "prefix-only": (b"> adr-quote:", [(5, "prefix")]),
+    "heading-case": (b"### consolidated Clauses", [(5, "near-heading")]),
+    "heading-indent": (b"    " + HEADING, [(5, "near-heading")]),
+    "heading-spacing": (b"### Consolidated\t clauses ", [(5, "near-heading")]),
+    "heading-nbsp": ("### Consolidated\xa0clauses".encode(), [(5, "near-heading")]),
+    "heading-tight": (b"###Consolidated clauses", [(5, "near-heading")]),
+    "prefix-case": (b"> ADR-QUOTE:", [(5, "near-prefix")]),
+    "prefix-indent": (b"\t" + PREFIX, [(5, "near-prefix")]),
+    "prefix-spacing": (b">  adr-quote :", [(5, "near-prefix")]),
+    "prefix-tight": (b">adr-quote:", [(5, "near-prefix")]),
+    "misplaced-heading": (AFTER + HEADING, [(7, "heading")]),
+    "misplaced-block": (AFTER + PREFIX + b"\n>\n> text", [(7, "prefix")]),
+    "repeated-heading": (HEADING + b"\n" + HEADING, [(5, "heading"), (6, "heading")]),
+    "no-marker": (b"> ### Consolidated clauses\n### Consolidated clauses example\n"
+                  b"Text > adr-quote:\n> > adr-quote:\n> adr-quoted:", []),
+}.items():
+    cases["G.discover/" + name] = partial(discovery, *data)
+
+
+# Insert probes immediately before Consequences. Expected offsets below
+# come from the literal vectors, never from another call to the scanner.
+BODIES = [(ORDINARY + AFTER, 0, len(ORDINARY)),
+          (fixtures["DRAFT"], 156, 568),
+          (fixtures["SOURCES"]["ADR-001"], 100, 243)]
+for verdict, body in fixtures["FINALS"].items():
+    BODIES.append((body, *vector[verdict]["decision_span"]))
+
+
+def fence_case(opener, closer, opens, closes):
+    piece = b"".join(line + b"\n" for line in
+                     (opener, HEADING, b"## Decoy", closer, PREFIX, b"# End"))
+    for raw, start, cut in BODIES:
+        body = raw[:cut] + piece + raw[cut:]
+        result = scan(body)
+        first = raw[:cut].count(b"\n") + 1
+        unclosed = opens and not closes
+        equal(result.errors, (("C-d4-fence", first, "unclosed fence"),) if unclosed else ())
+        probe = result.lines[first - 1:first + 6]
+        equal([l.fenced for l in probe], [opens] * 4 + [unclosed] * 3)
+        equal([l.level for l in probe], [0, 0 if opens else 3, 0 if opens else 2, 0, 0,
+                                         0 if unclosed else 1, 0 if unclosed else 2])
+        expected = [] if opens else [(first + 1, "heading")]
+        if not unclosed:
+            expected.append((first + 4, "prefix"))
+        equal([(m.number, m.marker) for m in result.markers if m.start >= cut], expected)
+        end = len(body) if unclosed else cut + piece.index(b"# End" if opens else b"## Decoy")
+        equal(result.decision_spans, ((start, end),))
+
+
+for name, data in {
+    "backtick": (b"```python", b"```", True, True),
+    "tilde": (b"~~~", b"~~~", True, True),
+    "indent3": (b"   ~~~", b"   ~~~", True, True),
+    "indent4": (b"    ~~~", b"plain", False, False),
+    "tab-indent": (b"\t```", b"plain", False, False),
+    "short-open": (b"``", b"plain", False, False),
+    "short-close": (b"````", b"```", True, False),
+    "long-close": (b"~~~", b"~~~~", True, True),
+    "mixed-close": (b"```", b"~~~", True, False),
+    "info-backtick": (b"``` data `", b"plain", False, False),
+    "tilde-info": (b"~~~ data `", b"~~~", True, True),
+    "closer-junk": (b"~~~", b"~~~ x", True, False),
+    "tab-tail": (b"```", b"``` \t", True, True),
+    "quoted": (b"> ```", b"> ```", False, False),
+    "quoted-close": (b"~~~", b"> ~~~", True, False),
+    "indent4-close": (b"~~~", b"    ~~~", True, False),
+    "unclosed": (b"```", b"ordinary text", True, False),
+}.items():
+    cases["G.fence/" + name] = partial(fence_case, *data)
+
+
+def space_case(text, level=0, blank=False):
+    for raw, start, cut in BODIES:
+        body = raw[:cut] + text + b"\n" + raw[cut:]
+        result = scan(body)
+        number = raw[:cut].count(b"\n") + 1
+        end = cut + len(text) + 1
+        equal(tuple(result.lines[number - 1]),
+              (number, cut, end, text.decode(), blank, level, False, ""))
+        equal(result.errors, ())
+        equal(result.decision_spans, ((start, cut if level in (1, 2) else end),))
+        if b"Decision" in text and raw.startswith(b"**Status:"):
+            # A child cannot replace the first nonblank line of its parent.
+            first = next(line.text for line in result.lines if line.start > start and not line.blank)
+            equal(first, raw[start:].split(b"\n")[2].decode())
+
+
+for name, data in {
+    "tab-blank": (b" \t", 0, True),
+    "empty": (b"", 0, True),
+    "nonblank-nbsp": (b"\xc2\xa0",),
+    "heading-tab": (b"##\tOther", 2),
+    "heading-nbsp": (b"##\xc2\xa0Other",),
+    "escaped-atx": (br"\## Other",),
+    "quoted-heading": (b"> ## Decision",),
+    "h1-end": (b"   #", 1),
+    "h2-end": (b"  ## Other", 2),
+    "indent4": (b"    ## Other",),
+    "tab-indent": (b"\t## Other",),
+    "tight": (b"##Other",),
+    "level6": (b"###### Other", 6),
+    "level7": (b"####### Other",),
+    "decision-like-child": (b"### Decision", 3),
+    "combined-child": (b"#### Recommendation / Decision", 4),
+}.items():
+    cases["G.space/" + name] = partial(space_case, *data)
+
+
+def spans():
+    body = ("é\r\n## Decision\r\n### Child\r\n#### Leaf\r\n"
+            "### Peer\r\n## Decision\r\nlast").encode()
+    result = scan(body)
+    equal(result.decision_spans, ((4, 49), (49, 66)))
+    equal(result.section_span(result.lines[2]), (17, 39))
+    equal(result.lines[-1].text, "last")
+
+
+def exact():
+    body = (b" ## Decision\n## Decision ##\n## decision\n## Decision \n"
+            b"~~~\n## Decision\n~~~\n> ## Decision\n")
+    equal(scan(body).decision_spans, ())
+
+
+cases["G.space/eof"] = spans
+cases["G.space/exact"] = exact
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    groups = {name.split("/")[0] for name in cases}
+    parser.add_argument("case", nargs="?", choices=sorted(groups.union(cases)))
+    selected = parser.parse_args().case
+    for name, run in cases.items():
+        if selected is None or selected in (name, name.split("/")[0]):
+            run()
+            print("PASS:", name)
