@@ -408,6 +408,7 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	registerFixupStage(srv, resolver)
 	registerWaiveConcern(srv, resolver)
 	registerWaiveConcerns(srv, resolver)
+	srv.AddReceivingMiddleware(bulkWaiveDisplay)
 	// E83.53 / #4086: the human-only resolve-with-evidence counterpart to the
 	// operator_evidence_routed veto, adjacent to the waive it is NOT.
 	registerResolveConcerns(srv, resolver)
@@ -1891,14 +1892,94 @@ type DriveStatus struct {
 }
 
 // runDriveView decodes GET /v0/runs/{run_id} into the thin Run mirror
-// plus the drive read surfaces (#1023) the client.go Run shape does
-// not carry. Local to the get_run_status tool — its only consumer.
+// plus the drive and fix-up observations shared by status and post-stage
+// snapshots. Keep the advisory off the thin Run used by lists and writes.
 type runDriveView struct {
 	Run
+	FixupWarning  string           `json:"fixup_warning"`
+	FixupRoutes   []fixupRoute     `json:"fixup_routes"`
 	Drive         bool             `json:"drive"`
 	DerivedStatus string           `json:"derived_status"`
 	NextAction    *RunNextAction   `json:"next_action"`
 	AutoAdvanced  []RunAutoAdvance `json:"auto_advanced"`
+}
+
+// The SDK sorts object keys when it validates structured content. Its
+// default text would therefore put actions, events or long route lists
+// before the warning. Render the same typed output in declaration order,
+// after any budgeting, without adding a second copy of the warning.
+func fixupDisplay[T any](out T, warned bool) (*mcp.CallToolResult, T, error) {
+	if !warned {
+		return nil, out, nil
+	}
+	data, err := json.Marshal(out)
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, out, err
+}
+
+// bulkWaiveDisplay restores declaration order after SDK validation so even
+// a full batch of affected IDs follows the warning. Keep the SDK's structured
+// result and leave other tools, refusals and clean batches untouched.
+func bulkWaiveDisplay(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		result, err := next(ctx, method, req)
+		call, ok := req.(*mcp.CallToolRequest)
+		if !ok || call.Params.Name != "fishhawk_waive_concerns" {
+			return result, err
+		}
+		reply, ok := result.(*mcp.CallToolResult)
+		if !ok || reply.IsError {
+			return result, err
+		}
+		raw, _ := reply.StructuredContent.(json.RawMessage)
+		var out WaiveConcernsOutput
+		if json.Unmarshal(raw, &out) == nil && out.Result.FixupWarning != "" {
+			display, _, err := fixupDisplay(out, true)
+			if err == nil {
+				reply.Content = display.Content
+			}
+		}
+		return result, err
+	}
+}
+
+// finishNextActions runs once after all folds, including queue rewrites.
+// Only decorate display text on the freshly classified actions. Even on an
+// older response or a clean sample the head can move before approval.
+func (v *runDriveView) finishNextActions(na *NextActions) {
+	foldFixupAdvisory(na, v.FixupWarning, v.FixupRoutes)
+	for i, a := range na.Actions {
+		switch a.Action {
+		case "approve_pr":
+			// The ordinary ritual already starts with the checklist.
+			if a.Precondition != approvePRPreApprovalChecklist {
+				na.Actions[i].Reason = fixupPreApprovalAdvice + a.Reason
+			}
+		case "dismiss_review", "merge_and_file_follow_up", "review_pull_request":
+			na.Actions[i].Reason = fixupPreApprovalAdvice + a.Reason
+		case "fishhawk_get_merge_queue":
+			if q := v.MergeCandidateQueue; q != nil && q.DispatchClaimOrphan == "orphaned" && q.Phase != "merging" && q.ApprovalWaitStartedAt != nil {
+				na.Actions[i].Reason = fixupPreApprovalAdvice + a.Reason
+			}
+		case "fishhawk_merge_run":
+			na.Actions[i].Precondition = fixupPreApprovalAdvice + a.Precondition
+			// Make room for the checklist in compact status. Only shorten
+			// the stock explanation, never a queue remedy or drive detail.
+			if a.Reason == mergeRunAction(&v.Run).Reason {
+				na.Actions[i].Reason = "Records your verdict in the audit chain, merges by the declared method, waits for completion and shows the dev-host step."
+			}
+		}
+	}
+}
+
+// The review hint also survives a failed post-stage run read. Keep the
+// classifier's input intact and qualify its approval alternative on display.
+func reviewHintForDisplay(h *ReviewActionHint) *ReviewActionHint {
+	if h == nil {
+		return nil
+	}
+	display := *h
+	display.Message = fixupPreApprovalAdvice + h.Message
+	return &display
 }
 
 // driveStatus distills the view into the tool's drive_status block.
@@ -1958,6 +2039,15 @@ type GetRunStatusInput struct {
 // the agent reads them in the order the pipeline executes; audit
 // rows come back time-descending so "most recent" is item 0.
 type GetRunStatusOutput struct {
+	// NextActions is the server-suggested next-action block (#1024): the
+	// classified run lifecycle state plus at least one legal next action
+	// for every non-terminal run, generalizing review_action_hint across
+	// the whole lifecycle. Computed entirely from the data fetched above
+	// (pure function — never fails the snapshot). Display-only, never
+	// gates the run. For drive-enabled runs the drive next_action is
+	// folded in as the first entry so the two surfaces agree.
+	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Every non-terminal run carries at least one action; terminal runs carry the state with no actions. Display-only — never gates the run"`
+
 	Run         Run          `json:"run"`
 	Stages      []Stage      `json:"stages" jsonschema:"ordered by sequence ascending"`
 	RecentAudit []AuditEntry `json:"recent_audit" jsonschema:"time-descending; item 0 is the most recent"`
@@ -2022,15 +2112,9 @@ type GetRunStatusOutput struct {
 	// Omitted when no gate interval has resolved yet or the fetch failed —
 	// DISPLAY-ONLY, never gates a run.
 	Latency *RunLatency `json:"latency,omitempty" jsonschema:"per-run gate-latency (wait-on-human) rollup derived from the audit-chain timestamps (#1702): a gates[] breakdown of the time parked at each human gate (plan_approval, implement_review_to_dispatch, checks_green_to_merge) with each gate's opened_at/closed_at/wait_seconds, plus total_wait_on_human_seconds and the run's end-to-end wall_clock_seconds. Omitted when no gate interval has resolved. Display-only — never blocks the run"`
-	// ReviewActionHint is a display-only next-action pointer (#777) surfaced
-	// when the implement review has landed with unresolved approve_with_concerns
-	// concerns and the bounded fix-up budget is not yet spent. It points at
-	// fishhawk_fixup_stage (route the concerns back to the agent) vs approving
-	// to merge, plus the concern count and remaining fix-up budget. Omitted
-	// when there is no actionable concern or the budget is exhausted — never
-	// gates the run (mirrors the periodic-budget block). Not surfaced on
-	// fishhawk_start_run: no implement review exists at run start.
-	ReviewActionHint *ReviewActionHint `json:"review_action_hint,omitempty" jsonschema:"display-only next-action pointer when an implement review returned unresolved approve_with_concerns concerns and the fix-up budget is not spent; points at fishhawk_fixup_stage vs approving to merge. Omitted when there is nothing to act on. Never gates the run"`
+	// ReviewActionHint explains available options, including when the
+	// normal fix-up budget is spent. It never gates the run.
+	ReviewActionHint *ReviewActionHint `json:"review_action_hint,omitempty" jsonschema:"display-only options for open implement concerns and the remaining fix-up budget. Check fishhawk_get_gate_view before acting. Omitted when there is nothing to act on."`
 	// ImplementReviewMergeHint is a display-only merge-readiness warning (#947
 	// local-loop parity) surfaced while the implement-stage agent review is
 	// 'pending' (dispatched, no terminal verdict). It mirrors the backend's
@@ -2051,14 +2135,6 @@ type GetRunStatusOutput struct {
 	// operator sees which transitions advanced themselves and what
 	// the run waits on them for. Omitted for non-drive runs.
 	DriveStatus *DriveStatus `json:"drive_status,omitempty" jsonschema:"drive-mode read view (#1023): which transitions auto-advanced (auto_advanced, oldest first), the distilled operator next step (next_action), and the derived awaiting_merge presentation status when every gate is resolved and required checks are green. Omitted entirely for non-drive runs"`
-	// NextActions is the server-suggested next-action block (#1024): the
-	// classified run lifecycle state plus at least one legal next action
-	// for every non-terminal run, generalizing review_action_hint across
-	// the whole lifecycle. Computed entirely from the data fetched above
-	// (pure function — never fails the snapshot). Display-only, never
-	// gates the run. For drive-enabled runs the drive next_action is
-	// folded in as the first entry so the two surfaces agree.
-	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Every non-terminal run carries at least one action; terminal runs carry the state with no actions. Display-only — never gates the run"`
 	// Precedent is the bounded precedent block for the run's open human gate
 	// (E75.4 / #3732, ADR-082 decision (c)), hoisted off the single-run read's
 	// run.precedent so it sits beside next_actions and appears once. It is
@@ -2245,6 +2321,11 @@ the full ordered stage list (each stage's id / type / state /
 executor / timing / failure category if any), and the N most-recent
 audit entries time-descending (default 5; capped at 50).
 
+Check next_actions.fixup_warning and fixup_routes for unsettled implement
+passes across the run, independent of audit_limit and review prose. The
+warning survives compaction. Retrieve omitted routes with fishhawk_get_gate_view.
+` + fixupPreApprovalAdvice + `
+
 The response is compact by default to stay within the tool-result token
 budget: the heavy issue_context (issue body + all comments) and reviewer
 free-text prose (implement_reviews[] free_form + concern notes, plus
@@ -2360,11 +2441,9 @@ view and the originating plan_reviewed / implement_reviewed audit entry
 remain the surfaces for the full untruncated note.
 
 Also returns review_action_hint when the implement review landed with
-unresolved approve_with_concerns concerns and the bounded fix-up budget
-is not yet spent: a one-line pointer at fishhawk_fixup_stage (route the
-concerns back to the agent) vs approving to merge, with the concern
-count and remaining fix-up budget. Display-only — never gates the run;
-omitted when there is nothing to act on or the budget is exhausted.
+unresolved approve_with_concerns concerns. It names the open count,
+remaining fix-up budget and available options even when the normal budget
+is spent. This hint never gates the run.
 
 Also returns implement_review_merge_hint while the implement-stage agent
 review is still pending (dispatched, no verdict yet): a display-only
@@ -2670,6 +2749,11 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 	// mistake this surface exists to prevent.
 	groomingApplyStatus := r.groomingApplyStatusFor(ctx, runID)
 	foldGroomingApplyAdvisory(runRow, groomingApplyStatus, nextActions)
+	view.finishNextActions(nextActions)
+	mergeHint := implementReviewMergeHint(implementReviewStatus)
+	if mergeHint != "" {
+		mergeHint = fixupPreApprovalAdvice + mergeHint
+	}
 
 	// Compact-by-default projection (#1727), applied AFTER all reads and
 	// helper computations (next_actions/wait-status/hints saw the full
@@ -2717,8 +2801,8 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 		CacheEfficiency:           cacheEfficiency,
 		Cost:                      runCost,
 		Latency:                   runLatency,
-		ReviewActionHint:          reviewActionHint,
-		ImplementReviewMergeHint:  implementReviewMergeHint(implementReviewStatus),
+		ReviewActionHint:          reviewHintForDisplay(reviewActionHint),
+		ImplementReviewMergeHint:  mergeHint,
 		DriveStatus:               view.driveStatus(),
 		NextActions:               nextActions,
 		ChildrenStatus:            childrenStatus,
@@ -2799,7 +2883,7 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 	if err != nil {
 		return nil, GetRunStatusOutput{}, fmt.Errorf("bound run status response: %w", err)
 	}
-	return nil, bounded, nil
+	return fixupDisplay(bounded, view.FixupWarning != "")
 }
 
 // securityFindingsFor distills the run's unresolved high-severity
@@ -4523,6 +4607,11 @@ declared base, so an operator whose branch fell BEHIND never has to resolve
 in a worktree and push to a runner-owned branch (ADR-035 sole-writer
 invariant preserved — the operator authorizes, the App installation writes).
 
+Before rebasing, check fishhawk_get_gate_view. result.fixup_warning and
+result.fixup_refs describe the pre-rebase observation, even on a conflict
+handoff or a queued pass converted to verify-only. They cannot prevent races.
+` + fixupPreApprovalAdvice + `
+
 MECHANISM, stated plainly because this verb's NAME is misleading: the forge
 REST API exposes no rebase primitive, so this
 merges the declared base INTO the run branch
@@ -4704,7 +4793,7 @@ func (r *runResolver) rebaseRunBranch(ctx context.Context, _ *mcp.CallToolReques
 	if err != nil {
 		return nil, RebaseRunBranchOutput{}, fmt.Errorf("rebase run branch: %w", err)
 	}
-	return nil, RebaseRunBranchOutput{Result: *res}, nil
+	return fixupDisplay(RebaseRunBranchOutput{Result: *res}, res.FixupWarning != "")
 }
 
 // RetryStageInput is the fishhawk_retry_stage tool's input schema

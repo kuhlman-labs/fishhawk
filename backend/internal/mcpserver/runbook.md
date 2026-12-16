@@ -1,8 +1,8 @@
 # Fishhawk operator runbook
 
 You are the operator of a Fishhawk run. The agent proposes work and writes
-the code; you decide at every gate and own all version-control actions
-(approve the PR, then `fishhawk_merge_run`). This runbook is the in-band counterpart to
+the code. You decide at every gate and own all version-control actions,
+including PR review and merge. This runbook is the in-band counterpart to
 the operator-role contract (ADR-040): read it when you are driving a run
 without prior operator memory.
 
@@ -89,7 +89,10 @@ One issue → one run → one PR.
    keep-alive and also raises the cap. Without either the cap stays 600s and the
    resumable re-arm contract is unchanged. The same `long_wait` opt-in and
    `heartbeat`/`timeout_cap_seconds` fields apply to `fishhawk_await_audit`.
-6. **Approve the PR, then `fishhawk_merge_run`.** Approve the PR with an
+6. **Check the gate again.** Reread `fishhawk_get_gate_view` for
+   `fixup_warning` and `fixup_routes`. Queued or running fix-ups can move the
+   head. Wait for any fix-up to settle, refresh and verify the PR head, then
+   recheck the gate. Approve the PR with an
    operator verdict (`gh pr review --approve`, under your own GitHub identity —
    App-identity approval is deferred to E39) before every merge — no
    exceptions. Then call **`fishhawk_merge_run`**: one verb records your merge
@@ -133,6 +136,22 @@ to re-litigate. If `history_incomplete` is true, `history_gaps` names which audi
 join failed — the concerns are still complete; only the cross-references may be
 missing. This surface applies none of the compaction levers, so the notes are
 never truncated.
+
+Check `fixup_warning` and `fixup_routes` across the run, even with a stage
+filter or empty merge blockers. Match a concern's `routed_by` to the route by
+both `stage_id` and `trigger_sequence` to see who triggered the pass, any
+delegated rule and the original ordered concern IDs. A displayed
+`addressed_pending` can differ from `stored_state`. A superseded row can
+remain settled with separate pending `routing_state`. Neither proves delivery.
+A queued stage may still need dispatch. For a stopped pass or incomplete
+evidence, check status and recovery before acting.
+
+Before waiving or rebasing, wait for settlement, refresh and verify the PR
+head and reread the gate. A write warning describes the pre-action sample.
+The merge tool carries its initial observation through retries. Either can
+go stale. These warnings change no permissions and prevent no races. Use
+paired server and MCP versions. A legacy server may omit the warning and
+the advice before `details.next_step` in a yielded queue promotion error.
 
 ### Plan gate: approve, revise or reject
 
@@ -1300,8 +1319,11 @@ other arms still apply: merge with a follow-up issue, or start a fresh run.
 The judgement half of step 6. The tool descriptions carry the mechanics; this
 is what to weigh before and around the merge.
 
-**Pre-approval checklist.** Read `fishhawk_get_gate_view` first and confirm,
-before you approve:
+**Pre-approval checklist.** Reread `fishhawk_get_gate_view` for `fixup_warning`
+and `fixup_routes`. Queued or running fix-ups can move the head. Wait for any
+fix-up to settle, refresh and verify the PR head, then recheck the gate.
+Repeat this check before every approval or reapproval, including after a
+vouch, conflict resolution or queue yield. Confirm before you approve:
 
 - the PR head is unmoved since the evidence: `merge_candidate_verdict.head_sha`
   is the head every piece of evidence is bound to, and it matches the PR head you
@@ -1320,9 +1342,9 @@ before you approve:
 checks to go green at the vouched head, approve, then `fishhawk_merge_run`. Any
 push, a vouch included, moves the head, restarts CI and, where branch protection
 dismisses stale approvals, dismisses the approval: approve after the last push,
-never before it, and re-approve after any push. When `fishhawk_merge_run` answers
-`forge_approval_required` on an approval-gated run after a vouch, that is the
-dismissed approval; the gate view reports it as `approval_dismissed`.
+never before it, and re-approve after any push. If `fishhawk_merge_run` answers
+`forge_approval_required` after a vouch, check the reason. A dismissed
+approval appears in the gate view as `approval_dismissed`.
 
 **Re-read the head after acceptance settles.** An acceptance stage can push a
 scenario commit after its verdict is recorded. That moves the head and restarts

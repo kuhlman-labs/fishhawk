@@ -41,14 +41,38 @@ Shipped scenarios:
 | `acceptance-dispatched` | `feature_change` run, running. `plan` / `implement` (agent) and `review` (human, requires_approval) at `succeeded`; `acceptance` (acceptance, agent, sequence 4) at `dispatched` — ready for a signed `POST /v0/runs/{id}/acceptance/transcript` followed by `POST /v0/runs/{id}/acceptance` (E72.5 / #3329). Carries the full post-approval artifact set (#3397): a `standard_v1` plan artifact on `plan` whose `verification.acceptance_criteria` declares two DRIVABLE criteria (`run-readable` / `stages-listed`), an `approve` approval on `plan`, and a `pull_request` artifact on `implement` whose `head_sha` equals the `pull_request_opened` head — so the acceptance prompt serves real `acceptance_criteria_ids` and a shipped verdict can be driven against seeded criteria. Two audit rows in ORDER: a `pull_request_opened` row on `implement` carrying a 40-hex `head_sha`, then an `acceptance_dispatched` anchor on `acceptance` (shaped after `emitHostDispatchAcceptanceAnchor`), so `acceptanceValidatedHeadSHA` resolves and a shipped verdict is not clamped to `undecidable(basis=head_unresolved)`. The first catalog scenario past the plan stage (the #3397 problem-1 gap). Pinned by `TestEmbeddedScenarios_DeclaredShapes/acceptance-dispatched`. |
 | `acceptance-rebased-head` | Three `feature_change` runs, each running with `plan` / `implement` (agent) and `review` (human, requires_approval) at `succeeded` and `acceptance` (agent, sequence 4) at `dispatched`, each carrying the acceptance-dispatched artifact set (an approved `standard_v1` plan with two drivable criteria and a `pull_request` artifact) so a signed verdict can ship (#4874). Audit rows in ORDER per run: `rebased-run` — `pull_request_opened` (S, with `branch` and `pr_number`), a CLEAN `branch_rebased` S → M (`clean_verified` true), the `acceptance_dispatched` anchor; `rebased-parent` — `integration_commit_recorded` (F), a CLEAN `branch_rebased` F → P, the anchor; `late-integration-parent` — `fixup_pushed` (H, no branch), a LATER `integration_commit_recorded` (F2), the anchor. The acceptance prompt serves the ADVANCED head (M, P, F2) and each parent the server-derived `fishhawk/run-<first 8>-consolidated` branch. Neither parent serves `acceptance_pull_request_number`: `devfixtures.Run` has no `pull_request_url` and this scenario does not extend the schema, so the field is omitted by design, not a defect (the real fallback is pinned by `TestResolveAcceptanceRunBranchAndPR_DecomposedParent`). The parents are ordinary runs with integration rows, not decomposed runs with children. Pinned by `TestEmbeddedScenarios_DeclaredShapes/acceptance-rebased-head` and `TestDevFixtures_AcceptanceRebasedHead_ServesAdvancedHead`. |
 | `acceptance-vouched-head` | Five `feature_change` runs, each running with `plan` / `implement` (agent) and `review` (human, requires_approval) at `succeeded` and `acceptance` (agent, sequence 4) at `dispatched`, each carrying the acceptance-dispatched artifact set (an approved `standard_v1` plan with two drivable criteria and a `pull_request` artifact) so a signed verdict can ship (#4874). A server-verified vouch row carries the exact payload #4856's vouch-commit handler writes (`run_id`, `vouched_sha`, `reason`, `prior_head_sha`, `head_advance_verified` true); a legacy row carries no advance keys. Audit rows in ORDER per run: `vouched-run` — `pull_request_opened` (S), a verified vouch S → V, the `acceptance_dispatched` anchor (the prompt names V); `vouched-then-rebased-run` — `pull_request_opened` (S), a verified vouch S → V, a CLEAN `branch_rebased` V → M, the anchor (M); `unverified-vouch-run` — `pull_request_opened` (S), a legacy vouch of V, the anchor (S); `vouched-parent` — `integration_commit_recorded` (F), a verified vouch F → W, the anchor (W, on the server-derived `fishhawk/run-<first 8>-consolidated` branch, no `acceptance_pull_request_number` as in `acceptance-rebased-head`); `vouched-after-dispatch-run` — `pull_request_opened` (S), the anchor, THEN a verified vouch S → V (the unbounded prompt names V; a signed verdict binds S, bounded by the anchor). **Dev only:** the scenario is reachable solely through the dev fixture route (`POST /v0/dev/fixtures`), which the existing dev-mode gating registers only under `fishhawkd --dev-fixtures`, loopback-only, so its seeded "verified" rows are fixture data and cannot exist on a non-dev deployment. Pinned by `TestEmbeddedScenarios_DeclaredShapes/acceptance-vouched-head` and `TestDevFixtures_AcceptanceVouchedHead_ServesVouchedHead`. |
-| `implement-running` | `feature_change` run, running (#4426). Stages in the real `feature_change` order: `plan` (plan, agent, requires_approval) at `succeeded`; `implement` (implement, agent, sequence 2) at `running`; `acceptance` (acceptance, agent, sequence 3) and `review` (human, requires_approval, sequence 4) at `pending`. NO artifacts and NO audit rows, so the run's infrastructure-park history is empty (no `plan_decomposed`, no pass-trigger row, no prior park) and a first-execution category-C implement failure PARKS the run instead of failing it. Credential-less drive: `POST /v0/runs/{id}/signing-key`, `POST /v0/dev/sign` over the body `{"outcome":"failed","category":"C","reason":"runner_lost"}`, then the signed `POST /v0/runs/{id}/pull-request?stage_id=<implement>` with that body — the run stays `running` with `implement` `failed` (C) and `acceptance` `pending`. Pinned by `TestEmbeddedScenarios_DeclaredShapes/implement-running`. |
+| `implement-running` | Three running `feature_change` runs. Use `target-run` for the first-attempt category C park (#4426) and `with-running-fixup` or `with-queued-fixup` for [unsettled fix-ups](#implement-running) (#5762). |
 | `trace-upload-target` | `feature_change` run, running. `plan` (plan, agent) at `dispatched` — ready for `POST /v0/runs/{id}/trace` — plus FOUR `cost_recorded` audit rows aged `1h5m` / `2h` / `3h` / `4h` (≈$0.001 each, model `claude-opus-4-8`) as a spend baseline. |
+
+### implement-running
+
+`target-run` keeps the first attempt isolated. Its stages in sequence are
+`plan` (succeeded), `implement` (running), `acceptance` (pending) and
+`review` (pending human approval gate). It has no artifacts, approvals or
+audit rows. With no prior trigger or park, a signed category C implement
+failure leaves the run running and retryable, with acceptance still pending.
+
+Each other run has a single implement stage and one `stage_fixup_triggered`
+row. The stage is its own approval gate, reopened from `awaiting_approval`
+for pass 1. `Apply` resolves the handle into the audit envelope's fresh
+stage UUID. The payload preserves the listed concern order.
+
+| Run | Stage | State | Trigger actor | Delegation | IDs |
+|---|---|---|---|---|---|
+| `with-running-fixup` | `fixup-running` | `running` | agent `operator-agent/campaign` | `convergent_concerns` | 11 |
+| `with-queued-fixup` | `fixup-queued` | `pending` | user `github:preview-operator` | absent | 10 |
+
+The concern UUIDs are stable audit data. The fixture seeds no concern dispositions
+or PRs. See the [preview recipe](../../../docs/acceptance-preview.md#implement-running)
+for signed reports and reads. `TestEmbeddedScenarios_DeclaredShapes/implement-running`
+and `TestApply_ImplementRunningFixupRoutes` check the declaration and the
+stored rows across fresh calls.
 
 ## Format
 
 Top-level keys: `runs`, `stages`, `artifacts`, `approvals`, `audit`.
 Unknown YAML keys are refused (`KnownFields`). Handles (`key`) are
-scenario-local; nothing in a document is an id.
+scenario-local. Run and stage IDs are minted on each call to `Apply`.
 
 - `runs[]`: `key`, `repo`, `workflow_id`, `workflow_spec` (INLINE
   workflow document text, parsed with the `spec` package at validation;
@@ -140,6 +164,6 @@ res, err := devfixtures.NewApplier(deps).Apply(ctx, "trace-upload-target")
 
 | File | Needs | Pins |
 |---|---|---|
-| `devfixtures_test.go` | nothing | every `Validate` refusal, the two-way catalog binding, unknown-name `Load`, and the hour-boundary baseline property at pinned clocks. |
+| `devfixtures_test.go` | `pgtest.NewPool` for the implement-running readback only | implement fix-up routes, every `Validate` refusal, the two-way catalog binding, unknown-name `Load`, and the hour-boundary baseline property at pinned clocks. |
 | `apply_test.go` | nothing (fakes embedding `run.BaseFake` / `audit.BaseFake`) | exact `TransitionRun` / `TransitionStage` sequences per declared state, the failed-step completion, sequence-order create, run/artifact/approval/audit params, `Now − age` backdating, every error branch, the `Applier` wrapper. |
-| `apply_pg_test.go` | `pgtest.NewPool` | committed-state read-backs of every scenario through the real repositories (chain links + recomputed hashes for the baseline rows; the split-parent-linked linkage rows listable by category) and fresh rows per call. |
+| `apply_pg_test.go` | `pgtest.NewPool` | committed-state read-backs through the real repositories (chain links + recomputed hashes for the baseline rows; the split-parent-linked linkage rows listable by category) and fresh rows per call. |

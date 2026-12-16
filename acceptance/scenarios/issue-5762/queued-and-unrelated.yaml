@@ -1,0 +1,14 @@
+id: scenario:issue-5762/queued-and-unrelated
+statement: The gate and status show a manual pending fix-up as queued with its own actor and ten ordered IDs. An ordinary running implement stage has no route or warning.
+verify_hint: Use route-visible's implement-running HTTP recipe on with-queued-fixup. Compare GET gate-view and fishhawk_get_run_status.next_actions to GET /v0/runs/{run_id}/audit?category=stage_fixup_triggered and fixup-queued's minted UUID. Check github:preview-operator, order and dispatch advice where offered. On target-run both reads omit fixup_routes and fixup_warning.
+steps: GET /v0/dev/fixtures then POST /v0/dev/fixtures with {"scenario":"implement-running"}. Select with-queued-fixup and target-run from runs. For each use its run_id R and stages.fixup-running or stages.fixup-queued when present. POST {} to /v0/runs/R/signing-key. For signed requests POST the exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key, then send those bytes with X-Fishhawk-Signature from signature. Signed POST {} to /v0/runs/R/mcp-token. Use token as bearer. POST /mcp JSON-RPC 2.0 with Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method equal to method and Mcp-Name equal to tool name or resource URI when applicable. Under params._meta use io.modelcontextprotocol/ keys protocolVersion 2026-07-28, clientCapabilities {} and clientInfo {"name":"acceptance","version":"1"}. Parse SSE data.result. GET /v0/runs/R/audit?category=stage_fixup_triggered, /v0/runs/R and /v0/runs/R/gate-view. Use tools/call fishhawk_get_gate_view and fishhawk_get_run_status with arguments.run_id R and audit_limit 1 on status. Compare gate_view and next_actions in parsed content[0].text and structuredContent with the REST fields, minted stage and ordered audit payload. Compare phase and dispatch guidance. Check omission of fixup_routes and fixup_warning on the ordinary run.
+assertions:
+    expected: Queued manual pass has its own actor and ten ordered IDs. Ordinary implement has no route or warning.
+    observed_at_record: Trigger 58 identified pending implement 0a40a657-e2a8-4d09-be63-9f34f5240198 as queued by github:preview-operator with ten matching IDs and possible dispatch advice. Both fields were absent on target-run.
+    repro_handle: POST /v0/dev/fixtures implement-running, select with-queued-fixup and target-run. Compare phase and dispatch guidance. Check omission of fixup_routes and fixup_warning on the ordinary run.
+origin:
+    issue: 5762
+    pr: 6388
+    run_id: 5f529944-f512-4047-804c-97d27e27f6d6
+    head_sha: a3742480df4503e117032a5942f2c5a03ba2b019
+    recorded_at: 2026-12-15T19:35:44Z

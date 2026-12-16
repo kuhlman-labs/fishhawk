@@ -778,6 +778,8 @@ var runStatusPathTable = []pathClassification{
 	{Path: "stages[].updated_at", Tier: "skeleton", Class: classStored, Surfaces: restStages},
 
 	// --- next_actions.* --------------------------------------------------
+	{Path: "next_actions.fixup_warning", Tier: tierNever},
+	{Path: "next_actions.fixup_routes", Tier: "T9", Class: classComputed},
 	{Path: "next_actions.state", Tier: tierNever},
 	{Path: "next_actions.actions", Tier: "T9", Class: classComputed},
 	// signature (#1703) is the failure-signature registry's display-only
@@ -788,9 +790,8 @@ var runStatusPathTable = []pathClassification{
 	// adjacent next_actions.state leaf, without an elision entry to itemise.
 	// Because failuresig.Hint is NOT in retainedCompositeTypes(),
 	// classifiedResponsePaths emits it as ONE leaf, so this single row satisfies
-	// the reflection pin. The diagnosis skeleton rebuilds NextActions from State
-	// alone and the floor rebuilds it as a presence marker, so neither carries
-	// the block and both stay constant-size.
+	// the reflection pin. The skeleton and floor rebuild NextActions with
+	// the state or presence marker and bounded warning, omitting signature.
 	{Path: "next_actions.signature", Tier: tierNever},
 }
 
@@ -886,7 +887,7 @@ const (
 	nextActionsTierCap = 3
 	// skeletonFailureReasonCap bounds the skeleton's retained failure_reason.
 	skeletonFailureReasonCap = 256
-	// floorFieldCap bounds every string the constant-size floor emits.
+	// floorFieldCap bounds each diagnosis string on the constant-size floor.
 	floorFieldCap = 96
 	// floorNextActionsState is the floor's next_actions presence marker.
 	floorNextActionsState = "elided_see_elisions"
@@ -1118,6 +1119,13 @@ func tierResidualBounded(out *GetRunStatusOutput, runID string, led *elisionLedg
 		led.add(classified("implement_review_merge_hint", runID,
 			"a display-only warning derived at read time from the implement review status; never stored", 0))
 	}
+	if out.NextActions != nil && len(out.NextActions.FixupRoutes) > 0 {
+		na := *out.NextActions
+		led.add(classified("next_actions.fixup_routes", runID,
+			"routes are computed from current trigger and settlement evidence. Reread fishhawk_get_gate_view for current routes", len(na.FixupRoutes)))
+		na.FixupRoutes = nil
+		out.NextActions = &na
+	}
 	if out.NextActions != nil && len(out.NextActions.Actions) > nextActionsTierCap {
 		dropped := len(out.NextActions.Actions) - nextActionsTierCap
 		na := *out.NextActions
@@ -1128,6 +1136,45 @@ func tierResidualBounded(out *GetRunStatusOutput, runID string, led *elisionLedg
 	}
 }
 
+// fixupWarningCap covers the paired server's single-line warning including
+// incomplete evidence and routing mismatches. It fits alongside the diagnosis
+// and both aggregate entries at the 4096-byte floor.
+const fixupWarningCap = 896
+
+// boundedFixupWarning keeps a normal observation verbatim. If the encoded
+// warning overflows, budget each variable label separately so even an escaped
+// actor cannot crowd out the stage UUID, trigger, counts or instructions.
+func boundedFixupWarning(warning string, routes []fixupRoute) string {
+	if capJSONString(warning, fixupWarningCap) == warning {
+		return warning
+	}
+	const advice = "Fix-ups can move the head. Check status and recovery. Wait for settlement, refresh and verify the PR head, then reread fishhawk_get_gate_view for full routes before waiving, rebasing or approving."
+	if len(routes) == 0 {
+		return "WARNING — Fix-up evidence incomplete. " + advice
+	}
+	r := routes[0]
+	var b strings.Builder
+	fmt.Fprintf(&b, "WARNING — %s implement fix-up %s", capJSONString(r.Phase, 16), capJSONString(r.StageID, 38))
+	if r.TriggerSequence > 0 {
+		fmt.Fprintf(&b, ", trigger %d", r.TriggerSequence)
+	}
+	if r.ActorSubject != "" {
+		b.WriteString(" by " + capJSONString(r.ActorSubject, 82))
+	}
+	if r.Delegated != "" {
+		b.WriteString(" (" + capJSONString(r.Delegated, 82) + ")")
+	}
+	if r.ConcernIDs != nil {
+		n := len(r.ConcernIDs)
+		fmt.Fprintf(&b, ", %d routed %s", n, plural(n, "concern", "concerns"))
+	}
+	if n := len(routes) - 1; n > 0 {
+		fmt.Fprintf(&b, " and %d other %s", n, plural(n, "route", "routes"))
+	}
+	b.WriteString(". Warning shortened. " + advice)
+	return b.String()
+}
+
 // boundRunStatusOutput bounds the marshalled response to budget BY
 // CONSTRUCTION. It runs at ONE call site in getRunStatus, after every read and
 // helper computation and immediately before the handler returns.
@@ -1135,13 +1182,18 @@ func tierResidualBounded(out *GetRunStatusOutput, runID string, led *elisionLedg
 // The bound is a MEASURED re-check after each tier with the in-progress
 // elisions block ATTACHED — never arithmetic — so the block's own bytes are
 // inside every measurement and can never push a just-under response back over.
-// An under-budget response is returned UNCHANGED with no elisions block, so it
-// is byte-identical to the pre-#2508 wire.
+// After bounding the warning, an under-budget response is returned unchanged
+// with no elisions block.
 //
 // The ladder is deliberately NOT size-monotonic: attaching the growing elisions
 // block can make a later measurement larger than an earlier one. Convergence
 // comes from the constant-size floor, not from monotonicity.
 func boundRunStatusOutput(out GetRunStatusOutput, runID string, budget responseBudget) (GetRunStatusOutput, error) {
+	if out.NextActions != nil && out.NextActions.FixupWarning != "" {
+		na := *out.NextActions
+		na.FixupWarning = boundedFixupWarning(na.FixupWarning, na.FixupRoutes)
+		out.NextActions = &na
+	}
 	n, err := marshalledLen(out)
 	if err != nil {
 		return out, err
@@ -1217,6 +1269,7 @@ var skeletonRetainedPaths = map[string]struct{}{
 	"run.parent_run_id_redacted":   {},
 	"run.decomposed_from_redacted": {},
 	"next_actions.state":           {},
+	"next_actions.fixup_warning":   {},
 	"elisions":                     {},
 	// run.concerns.open_implement is deliberately NOT retained here (#3043),
 	// and neither is run.concerns.superseded_implement (E45.83 / #3618):
@@ -1267,7 +1320,7 @@ func skeletonRunStatus(out GetRunStatusOutput, runID string, budget responseBudg
 		sk.Stages = append(sk.Stages, row)
 	}
 	if out.NextActions != nil {
-		sk.NextActions = &NextActions{State: out.NextActions.State}
+		sk.NextActions = &NextActions{State: out.NextActions.State, FixupWarning: out.NextActions.FixupWarning}
 	}
 
 	led := &elisionLedger{
@@ -1300,13 +1353,13 @@ func skeletonRunStatus(out GetRunStatusOutput, runID string, budget responseBudg
 // minimalRunStatus returns a CONSTANT-SIZE output pinned under
 // minimalRunStatusMaxBytes for ANY input: run id + state, the two lineage
 // redaction flags (E116.48 / #6201; constant-size booleans), one stage row for
-// the failing stage, a next_actions presence marker, and EXACTLY TWO aggregate
+// the failing stage, next_actions presence and a bounded warning, and TWO aggregate
 // elisions — one STORED whose pointer names the UNION of every surface its
 // members would have named individually (derived from runStatusPathTable, so it
 // cannot drift from the tiers), one COMPUTED carrying NO pointer.
 func minimalRunStatus(out GetRunStatusOutput, runID string, budget responseBudget) (GetRunStatusOutput, error) {
 	failingType, failingState, failureCategory := diagnosisCore(out)
-	return minimalRunStatusFrom(runID, out.Run.State, failingType, failingState, failureCategory, out.NextActions != nil, out.Run.ParentRunIDRedacted, out.Run.DecomposedFromRedacted, budget)
+	return minimalRunStatusFrom(runID, out.Run.State, failingType, failingState, failureCategory, out.NextActions, out.Run.ParentRunIDRedacted, out.Run.DecomposedFromRedacted, budget)
 }
 
 // diagnosisCore picks the stage an operator needs: the first failed stage, else
@@ -1329,7 +1382,7 @@ func diagnosisCore(out GetRunStatusOutput) (stageType, stageState, failureCatego
 	return pick.Type, pick.State, fc
 }
 
-func minimalRunStatusFrom(runID, runState, failingStageType, failingStageState, failureCategory string, hasNextActions, parentRunIDRedacted, decomposedFromRedacted bool, budget responseBudget) (GetRunStatusOutput, error) {
+func minimalRunStatusFrom(runID, runState, failingStageType, failingStageState, failureCategory string, next *NextActions, parentRunIDRedacted, decomposedFromRedacted bool, budget responseBudget) (GetRunStatusOutput, error) {
 	fc := capJSONString(failureCategory, floorFieldCap)
 	sk := GetRunStatusOutput{
 		Run: Run{
@@ -1352,8 +1405,11 @@ func minimalRunStatusFrom(runID, runState, failingStageType, failingStageState, 
 		}
 		sk.Stages = []Stage{stage}
 	}
-	if hasNextActions {
-		sk.NextActions = &NextActions{State: floorNextActionsState}
+	if next != nil {
+		sk.NextActions = &NextActions{
+			State:        floorNextActionsState,
+			FixupWarning: boundedFixupWarning(next.FixupWarning, next.FixupRoutes),
+		}
 	}
 
 	led := &elisionLedger{
@@ -1367,7 +1423,7 @@ func minimalRunStatusFrom(runID, runState, failingStageType, failingStageState, 
 			"every stored and oversized-capable field of the response was omitted; the union of retrieval surfaces below returns at least the omitted content",
 			floorStoredSurfaceUnion(runID)),
 		aggregateComputedElision("*",
-			"every derived field of the response was omitted; these values were computed at read time from the cost ledger, the audit-chain timestamps and the run snapshot, and were never stored — so no pointer can retrieve them"),
+			"omitted derived fields were computed at read time and have no retrieval pointer. The floor retains next_actions.fixup_warning when present"),
 	)
 	w, err := led.wire()
 	if err != nil {
