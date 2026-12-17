@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -172,7 +173,10 @@ var realLegTable = legTable{
 		"test-check-pipefail-grep": hermetic,
 		"test-site-voice":          hermetic,
 		"test-site-ia":             hermetic,
-		"test-adr":                 hermetic,
+		"test-adr": {inputs: []legInput{
+			g("scripts/**"), g("docs/ARCHITECTURE.md"), g("docs/spec/README.md"),
+			g("docs/spec/adr-consolidations-v1.md"), g("docs/spec/examples/adr-consolidations-v1.json"),
+		}},
 		"test-dev": {inputs: append(append([]legInput{}, versionFiles...),
 			g("backend/Dockerfile"), g("Makefile"), g("testdata/wire/restart_blockers.json"),
 			r("runner/cmd/fishhawk-runner/*.go"))},
@@ -492,6 +496,22 @@ func repoFiles(t *testing.T) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// The automatic bridge compiles only a literal fixture. The explicit
+// --compare-excerpt command has no tracked importer under reach rule (c).
+func TestADRConsolidationHarnessInputs(t *testing.T) {
+	t.Parallel()
+	want := []legInput{
+		g("scripts/**"),
+		g("docs/ARCHITECTURE.md"),
+		g("docs/spec/README.md"),
+		g("docs/spec/adr-consolidations-v1.md"),
+		g("docs/spec/examples/adr-consolidations-v1.json"),
+	}
+	if got := realLegTable.harnesses["test-adr"].inputs; !slices.Equal(got, want) {
+		t.Fatalf("test-adr automatic inputs = %v, want only global inputs %v", got, want)
+	}
 }
 
 func TestVerifyLegsCoveredByDeclaration(t *testing.T) {

@@ -6,7 +6,7 @@
 # carries ONLY the intended violation class tag (`[C-...]`), so a check failing
 # for an unrelated reason — or a second check firing alongside — cannot green
 # it. House style follows scripts/test-site-ia: PASS/FAIL counters, non-zero
-# exit on any FAIL, no network, no Docker. Needs python3 (check-adr is python).
+# exit on any FAIL, no network, no Docker. Needs Python 3.8+, Git and local Go.
 # Run by `scripts/test verify` via _verify_gate_harnesses, and standalone.
 #
 # The base fixture is a valid two-record dir plus a README.md (exempt from the
@@ -1194,7 +1194,8 @@ run_check "$d" "$d"; expect_error 'h63e: extra directory' "$usage"
 
 # h64: no arguments must check the table relative to the script itself.
 d="$(fixture h64/docs/adr)"; plant_stale_row "$d"
-mkdir -p "$tmproot/h64/scripts"; cp "$CHECK" "$tmproot/h64/scripts/check-adr"
+mkdir -p "$tmproot/h64/scripts"
+cp "$CHECK" "$REPO_ROOT/scripts/"adr_{text,consolidation,history,inventory,proof}.py "$tmproot/h64/scripts/" || exit 3
 CHECK="$tmproot/h64/scripts/check-adr" run_check
 expect_only "h64: default table comparison" C-table-stale 002-beta.md "'status'" '"rejected"'
 
@@ -1417,4 +1418,34 @@ run_check "$d"; expect_ok 't14: nested directory' "$d/topics.json: topic map val
 
 echo
 echo "scripts/test-adr: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ]
+[ "$FAIL" -eq 0 ] || exit 1
+
+# Offline consolidation suites. Keep a failing row's output and exit status.
+GOTOOLCHAIN=local go version >/dev/null || {
+  echo "scripts/test-adr: local go version failed" >&2
+  exit 2
+}
+
+run_adr_suite() {
+  local output status
+  output="$(python3 -I "$REPO_ROOT/scripts/$1")"
+  status=$?
+  printf '%s\n' "$output"
+  if [ "$status" -ne 0 ]; then
+    echo "scripts/test-adr: $1 failed ($status)" >&2
+    return "$status"
+  fi
+  if [[ "$output" != "PASS: "?* ]]; then
+    echo "scripts/test-adr: $1 returned no test results" >&2
+    return 1
+  fi
+}
+
+run_adr_suite adr_fixtures.py || exit "$?"
+run_adr_suite test-adr-text || exit "$?"
+run_adr_suite test-adr-grammar || exit "$?"
+run_adr_suite test-adr-history || exit "$?"
+run_adr_suite test-adr-inventory || exit "$?"
+run_adr_suite test-adr-proof || exit "$?"
+run_adr_suite adr_scenarios.py || exit "$?"
+run_adr_suite test-adr-consolidations || exit "$?"
