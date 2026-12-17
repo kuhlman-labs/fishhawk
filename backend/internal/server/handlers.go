@@ -338,6 +338,7 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v0/runs/{run_id}/acceptance/transcript", s.requireRunAccount(memberWrite, s.handleShipAcceptanceTranscript))
 	mux.HandleFunc("POST /v0/runs/{run_id}/installation-token", s.requireRunAccount(adminWrite, s.handleIssueInstallationToken))
 	mux.HandleFunc("POST /v0/runs/{run_id}/mcp-token", s.requireRunAccount(adminWrite, s.handleIssueMCPToken))
+	mux.HandleFunc("POST /v0/runs/{run_id}/plan-defects", s.requireRunAccount(memberWrite, s.handlePlanDefect))
 	mux.HandleFunc("POST /v0/runs/{run_id}/scope-amendments", s.requireRunAccount(memberWrite, s.handleRequestScopeAmendment))
 	mux.HandleFunc("GET /v0/runs/{run_id}/scope-amendments", s.requireRunAccount(readAccess, s.handleListScopeAmendments))
 	mux.HandleFunc("POST /v0/runs/{run_id}/scope-amendments/{amendment_id}/decision", s.requireRunAccount(memberWrite, s.handleDecideScopeAmendment))
