@@ -90,7 +90,9 @@ def trace(event, args):
         if name in ("index.json", "README.md", "topics.json") or (
                 os.path.dirname(args[0]) == directory and args[2] & os.O_CREAT):
             events.append([event, args[0], args[1]])
-    if event in ("os.rename", "os.remove"):
+    if event == "os.rename":
+        events.append([event, *args[:2], *(os.path.samefile(fd, directory) for fd in args[2:])])
+    if event == "os.remove":
         events.append([event, *args[:2]])
 sys.addaudithook(trace)
 status = runpy.run_path(script)["main"](sys.argv[4:])
@@ -134,7 +136,7 @@ def writer(case, root):
         return
     if result[0] == 0:
         tmp = str(index) + ".tmp"
-        want = [["open", tmp, "x"], ["os.rename", tmp, str(index)]]
+        want = [["open", tmp, "x"], ["os.rename", temp.name, index.name, True, True]]
         before[index.relative_to(root).as_posix()] = s.index
     after = F["readback"](root)
     if case == "history-io":
@@ -151,12 +153,78 @@ def writer(case, root):
             equal((f.records / name).read_bytes(), (root / "before" / name).read_bytes())
 
 
+def directory_swap(case, root):
+    # Retarget ADR_DIR immediately after enumeration, before the first record
+    # read. Keep both trees valid except for the one difference under test.
+    s = make("accepted", root)
+    f = s.fixture
+    alias, other = root / "alias", root / "other"
+    alias.symlink_to(f.records)
+    shutil.copytree(f.records, other)
+    mode = "--records-table"
+    history, inputs = f.history, f.proof
+    index = f.records / "index.json"
+    if case in ("inputs", "history", "writer", "cleanup"):
+        mode = "--write-index"
+        index.write_bytes(b"old")
+        (other / "index.json").write_bytes(b"decoy")
+        if case == "inputs":
+            inputs = inputs.rename(f.records / "inputs")
+        elif case == "history":
+            history = history.rename(f.records / "history")
+        elif case == "cleanup":
+            index.unlink()
+            index.mkdir()
+            (other / "index.json.tmp").write_bytes(b"unrelated")
+    else:
+        name = {"records": S["REC"], "companion": S["FILE"], "index": "index.json",
+                "table": "README.md", "topics": "topics.json"}[case]
+        (other / name).unlink()
+    before = F["readback"](other)
+    probe = """
+import os, runpy, sys
+alias, other = sys.argv[-1], sys.argv[1]
+original = os.listdir
+def swap(directory):
+    names = original(directory)
+    if os.path.samefile(directory, alias):
+        os.listdir = original
+        os.unlink(alias)
+        os.symlink(other, alias)
+    return names
+os.listdir = swap
+sys.exit(runpy.run_path(sys.argv[2])["main"](sys.argv[3:]))
+"""
+    proc = run([sys.executable, "-I", "-c", probe, other, s.argv[0], mode,
+                "--proof", history, f.base, inputs, alias], cwd=root, env=s.env)
+    sites = "check directory symlink rules in scripts/README.md and docs/spec/adr-consolidations-v1.md"
+    equal(os.readlink(alias), str(other), sites)
+    equal(F["readback"](other), before, sites)
+    check.assertFalse((f.records / "index.json.tmp").exists())
+    if case in ("inputs", "history"):
+        equal(proc.returncode, 1, proc.stderr)
+        check.assertIn(case.upper().encode() + b" must be separate from the candidate", proc.stdout)
+        equal(index.read_bytes(), b"old")
+    elif case == "cleanup":
+        equal(proc.returncode, 2, proc.stderr)
+        check.assertIn(b"writing " + os.fsencode(alias / "index.json") + b" FAILED", proc.stderr)
+    else:
+        code, out, err = S["streams"](s, mode)
+        expect(proc, (code, out.replace(os.fsencode(f.records), os.fsencode(alias)), err))
+        equal(index.read_bytes(), s.index)
+
+
 def ordinary(case, root):
     if case == "no-writes":
         return no_writes(root)
     if case == "directory-link":
         s = make("ordinary", root)
         alias = root / "ordinary-link"
+        alias.symlink_to(root / "absent")
+        failed = run([s.argv[0], alias], cwd=root)
+        equal(failed.returncode, 2)
+        check.assertIn(b"enumerating " + os.fsencode(alias) + b" FAILED", failed.stderr)
+        alias.unlink()
         alias.symlink_to(s.fixture.records)
         code, out, err = s.result
         expect(run([s.argv[0], alias], cwd=root),
@@ -864,6 +932,7 @@ def main():
             ("errors", errors, "copy checker-helper legacy go-missing go-fails git python helper vector unknown zero bridge missing-result timeout"),
             ("args", args, "decision override duplicate-proof incomplete-proof unknown repeated combined extra misplaced"),
             ("writer", writer, WRITES),
+            ("swap", directory_swap, "records companion inputs history index table topics writer cleanup"),
             ("ordinary", ordinary, "no-git explicit missing empty fenced-only universal-newlines legacy-acceptance directory-link no-writes"),
             ("default", defaults, "stale-baseline git-missing both-and-dir-gone ownership overrides missing-base"),
             ("modes", modes, " ".join(EXTRA) + " explicit-no-repo-fallback default-with-proof empty-with-expectation "

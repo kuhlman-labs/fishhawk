@@ -12,7 +12,7 @@ Load with runpy.run_path under python3 -I.
 """
 
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import errno
 import os
@@ -28,6 +28,7 @@ _TEXT = runpy.run_path(str(_HERE / "adr_text.py"))
 _RECORD = re.compile(r"([0-9]{3})-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 _FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _SEARCH = getattr(os, "O_PATH", getattr(os, "O_SEARCH", None))
+_UNBOUND = object()
 
 
 class Signal(NamedTuple):
@@ -188,8 +189,15 @@ def _directory(inv, parent, directory, origin):
                         _store(inv, path, adr_id, origin, stream.read())
 
 
-def _local(inv, candidate, inputs):
-    with _opened(inv, candidate, candidate=True) as root:
+def overlaps(root, other):
+    return _contains(root, other) or _contains(other, root)
+
+
+def _local(inv, candidate, inputs, candidate_fd):
+    # The CLI lends us its record directory. None means it was absent.
+    directory = (_opened(inv, candidate, candidate=True) if candidate_fd is _UNBOUND
+                 else nullcontext(candidate_fd))
+    with directory as root:
         if root is not None:
             for name in sorted(os.listdir(root)):
                 if name == "consolidations":
@@ -201,7 +209,7 @@ def _local(inv, candidate, inputs):
         with _opened(inv, inputs) as proof:
             if proof is None:
                 return
-            if root is not None and (_contains(root, proof) or _contains(proof, root)):
+            if root is not None and overlaps(root, proof):
                 inv.error(inputs, "INPUTS must be separate from the candidate")
                 return
             for name in sorted(os.listdir(proof)):
@@ -304,17 +312,17 @@ def bind(candidate, signals, snapshot, inputs):
     return _bind(candidate, signals, snapshot, inputs, collecting=False)
 
 
-def collect(candidate, signals, snapshot, inputs):
+def collect(candidate, signals, snapshot, inputs, *, candidate_fd=_UNBOUND):
     """Retain independent findings when some mandatory B blobs are lost."""
-    return _bind(candidate, signals, snapshot, inputs, collecting=True)
+    return _bind(candidate, signals, snapshot, inputs, collecting=True, candidate_fd=candidate_fd)
 
 
-def _bind(candidate, signals, snapshot, inputs, collecting):
+def _bind(candidate, signals, snapshot, inputs, collecting, candidate_fd=_UNBOUND):
     inv = Inventory(snapshot)
     candidate = Path(candidate)
     inputs = Path(inputs) if inputs is not None else None
     current = _index(inv, candidate, signals, "marker")
-    _local(inv, candidate, inputs)
+    _local(inv, candidate, inputs, candidate_fd)
     if snapshot is not None:
         base = Path(snapshot.base + ":docs/adr")
         previous = _index(inv, base, _history(inv, base, collecting), "base-marker")

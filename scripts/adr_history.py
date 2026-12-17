@@ -278,15 +278,26 @@ class Snapshot:
         return self._records[oid]
 
 
-def select(root, explicit_dir, proof):
+def select(root, explicit_dir, proof, *, overlaps_candidate=None):
     """Select B once. No discovery from cwd, HEAD, index or the candidate."""
     if proof is None and explicit_dir is not None:
         return None
     if proof is not None:
         history, base, _ = proof
         repo = Path(history).resolve()
-        candidate = Path(explicit_dir if explicit_dir is not None else Path(root) / "docs/adr").resolve()
-        if repo == candidate or candidate in repo.parents or repo in candidate.parents:
+        if overlaps_candidate is None:
+            candidate = Path(explicit_dir if explicit_dir is not None else Path(root) / "docs/adr").resolve()
+            overlap = repo == candidate or candidate in repo.parents or repo in candidate.parents
+        else:
+            try:
+                fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                raise HistoryError("no history checkout at %s" % repo) from None
+            try:
+                overlap = overlaps_candidate(fd)
+            finally:
+                os.close(fd)
+        if overlap:
             raise HistoryError("HISTORY must be separate from the candidate")
     else:
         repo = Path(root).resolve()

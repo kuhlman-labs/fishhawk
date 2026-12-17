@@ -530,9 +530,23 @@ def entry_keys_ok(entry):
     return required <= keys and keys - required <= set(OPTIONAL_INDEX_FIELDS)
 
 
-def check_index(index_path, records):
+def candidate_open(path, flags, root):
+    # Retain full display paths for diagnostics and standalone helper calls.
+    name = os.path.basename(path) if root is not None else path
+    return os.open(name, flags, dir_fd=root)
+
+
+def present(path, root):
+    try:
+        os.lstat(os.path.basename(path) if root is not None else path, dir_fd=root)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def check_index(index_path, records, root=None):
     out = []
-    if not os.path.lexists(index_path):
+    if not present(index_path, root):
         if records:
             out.append((index_path, "C-index-missing",
                         "index.json is missing but %d record(s) exist "
@@ -540,7 +554,8 @@ def check_index(index_path, records):
                         % len(records)))
         return out, {}
     try:
-        with open(index_path, encoding="utf-8") as fh:
+        with open(index_path, encoding="utf-8",
+                  opener=lambda path, flags: candidate_open(path, flags, root)) as fh:
             raw = fh.read()
     except (OSError, UnicodeDecodeError) as exc:
         raise ReadFailure("reading %s FAILED: %s" % (index_path, exc))
@@ -650,10 +665,10 @@ def parse_row(line):
     return "docs/adr/" + link[2], link[1], cells[1], status[1]
 
 
-def read_table(readme_path):
+def read_table(readme_path, root=None):
     # Validate the opened descriptor, then read that same file. Even opening
     # a FIFO must not block. Preserve CRs for the exact line comparisons.
-    fd = os.open(readme_path, os.O_RDONLY | os.O_NONBLOCK)
+    fd = candidate_open(readme_path, os.O_RDONLY | os.O_NONBLOCK, root)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("not a regular file")
@@ -663,7 +678,7 @@ def read_table(readme_path):
         os.close(fd)
 
 
-def check_table(readme_path, entries):
+def check_table(readme_path, entries, root=None):
     out = []
 
     def error(message, cls="C-table"):
@@ -672,9 +687,9 @@ def check_table(readme_path, entries):
                     "and never from the table"))
 
     try:
-        lines = read_table(readme_path)
+        lines = read_table(readme_path, root)
     except (OSError, UnicodeDecodeError) as exc:
-        if isinstance(exc, FileNotFoundError) and not os.path.lexists(readme_path):
+        if isinstance(exc, FileNotFoundError) and not present(readme_path, root):
             error("README.md is missing and must carry the '## Records' table")
             return out
         raise ReadFailure("reading %s FAILED: %s" % (readme_path, exc))
@@ -743,10 +758,10 @@ def check_table(readme_path, entries):
     return out
 
 
-def read_topics(path):
+def read_topics(path, root=None):
     # As for read_table, validate and consume the same nonblocking handle.
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = candidate_open(path, os.O_RDONLY | os.O_NONBLOCK, root)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise OSError("not a regular file")
@@ -933,9 +948,9 @@ def glob_valid(pattern):
     return bool(data) and depth == 0
 
 
-def check_topics(path, entries):
+def check_topics(path, entries, root=None):
     try:
-        doc = parse_topics(read_topics(path))
+        doc = parse_topics(read_topics(path, root))
     except TopicShapeError as exc:
         return [(path, "C-topics-shape", str(exc))], None
     except (ValueError, RecursionError):
@@ -978,7 +993,7 @@ def report(violations):
         print("check-adr: %s: [%s] %s" % (path, cls, msg))
 
 
-def check_proof(scripts, explicit, proof, adr_dir, records):
+def check_proof(scripts, explicit, proof, adr_dir, records, root):
     # Resolve helpers beside the physical script, also under runpy and -I.
     def load(name):
         return runpy.run_path(os.path.join(scripts, "adr_" + name + ".py"))
@@ -987,15 +1002,16 @@ def check_proof(scripts, explicit, proof, adr_dir, records):
     census = load("inventory")
     inputs = proof[2] if proof else None
     signals = [census["signal"](r, r["raw"]) for r in records]
+    overlap = None if root is None else lambda fd: census["overlaps"](root, fd)
     try:
-        snapshot = history["select"](os.path.dirname(scripts), explicit, proof)
+        snapshot = history["select"](os.path.dirname(scripts), explicit, proof, overlaps_candidate=overlap)
     except history["HistoryError"] as exc:
         # Without B, still report local violations and all recoverable blocks.
         snapshot = None
-        inventory = census["collect"](adr_dir, signals, None, inputs)
+        inventory = census["collect"](adr_dir, signals, None, inputs, candidate_fd=root)
         inventory.error(adr_dir, str(exc), code="C-d4-history")
     else:
-        inventory = census["collect"](adr_dir, signals, snapshot, inputs)
+        inventory = census["collect"](adr_dir, signals, snapshot, inputs, candidate_fd=root)
     batch = load("proof")["verify_batch"](records, inventory, snapshot, parse_record)
     return inventory, batch
 
@@ -1038,15 +1054,32 @@ def main(argv):
     scripts = os.path.dirname(os.path.realpath(__file__))
     explicit = args[0] if args else None
     adr_dir = explicit if args else os.path.join(os.path.dirname(scripts), "docs", "adr")
-    index_path = os.path.join(adr_dir, "index.json")
-
-    missing = not os.path.lexists(adr_dir)
+    # Follow ADR_DIR once. All candidate I/O, including publication and
+    # cleanup, stays relative to this directory even if an alias moves.
+    root = None
     try:
-        names = [] if missing else sorted(os.listdir(adr_dir))
+        try:
+            root = os.open(adr_dir, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            if os.path.lexists(adr_dir):  # A dangling alias is an enumeration failure.
+                raise
+        return check_candidate(scripts, explicit, proof, adr_dir, root, write, table_mode)
     except OSError as exc:
         print("check-adr: enumerating %s FAILED (%s) — refusing to report a "
               "clean tree" % (adr_dir, exc), file=sys.stderr)
         return 2
+    finally:
+        if root is not None:
+            os.close(root)
+
+
+def check_candidate(scripts, explicit, proof, adr_dir, root, write, table_mode):
+    index_path = os.path.join(adr_dir, "index.json")
+    missing = root is None
+    names = [] if missing else sorted(os.listdir(root))
+
+    def opener(path, flags):
+        return candidate_open(path, flags, root)
 
     # Load from the physical installation even under python3 -I.
     spec = importlib.util.spec_from_file_location("adr_text", os.path.join(scripts, "adr_text.py"))
@@ -1068,7 +1101,7 @@ def main(argv):
                                "(NNN-slug.md) and not README.md"))
             continue
         try:
-            with open(path, "rb") as fh:
+            with open(path, "rb", opener=opener) as fh:
                 raw = fh.read()
             # Preserve the original text reader's universal newlines only for legacy checks.
             text = text_api.legacy_text(raw)
@@ -1079,14 +1112,14 @@ def main(argv):
         records.append(dict(parse_record(path, name, text), raw=raw))
 
     try:
-        inventory, batch = check_proof(scripts, explicit, proof, adr_dir, records)
+        inventory, batch = check_proof(scripts, explicit, proof, adr_dir, records, root)
     except OSError as exc:
         print("check-adr: FAILED: %s" % exc, file=sys.stderr)
         return 2
     report_blocks(batch.evidence)
     violations.extend(check_records(records, batch.strict_ids))
     violations.extend(batch.violations)
-    if not violations and not md and not os.path.lexists(index_path):
+    if not violations and not md and (missing or not present(index_path, root)):
         if missing:
             print("check-adr: ADR dir %s does not exist — nothing to check" % adr_dir)
         else:
@@ -1106,13 +1139,13 @@ def main(argv):
         tmp = index_path + ".tmp"
         try:
             # Never truncate or unlink another writer's file or a linked target.
-            output = open(tmp, "x", encoding="utf-8")
+            output = open(tmp, "x", encoding="utf-8", opener=opener)
             try:
                 with output:
                     output.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
-                os.replace(tmp, index_path)
+                os.replace("index.json.tmp", "index.json", src_dir_fd=root, dst_dir_fd=root)
             except OSError:
-                os.remove(tmp)
+                os.remove("index.json.tmp", dir_fd=root)
                 raise
         except OSError as exc:
             print("check-adr: writing %s FAILED (%s)" % (index_path, exc),
@@ -1124,18 +1157,18 @@ def main(argv):
 
     table_errors = None
     try:
-        index_errors, entries = check_index(index_path, records)
+        index_errors, entries = check_index(index_path, records, root) if not missing else ([], {})
         violations.extend(index_errors)
         clean = not violations
         readme_path = os.path.join(adr_dir, "README.md")
         if table_mode and clean:
-            table_errors = check_table(readme_path, entries)
+            table_errors = check_table(readme_path, entries, root)
             violations.extend(table_errors)
         topics_path = os.path.join(adr_dir, "topics.json")
-        has_topics = os.path.lexists(topics_path)
+        has_topics = not missing and present(topics_path, root)
         topics_summary = None
         if clean and has_topics:
-            topics_errors, topics_summary = check_topics(topics_path, entries)
+            topics_errors, topics_summary = check_topics(topics_path, entries, root)
             violations.extend(topics_errors)
     except ReadFailure as exc:
         # A failed map read need not hide an already diagnosed stale table.
