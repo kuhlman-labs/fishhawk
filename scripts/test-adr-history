@@ -138,6 +138,53 @@ def independent(root, case):
                 select(root, f.history / "docs/adr", (f.history, f.base, f.proof))
 
 
+@cases("git", "mixed-case missing-inside missing-outside")
+def physical_alias(root, case):
+    f = fixture(root)
+    if case == "missing-outside":
+        CHECK.assertEqual(select(root, root / "absent", (f.history, f.base, f.proof)).base, f.base)
+        return
+    actual = f.history / "docs/adr"
+    alias = root / "History/docs/adr"
+    if case == "missing-inside":
+        alias = actual / "absent"
+    # Exercise real case folding where available. Model the same directory
+    # open on case-sensitive hosts, leaving the two spellings distinct.
+    original = os.open
+
+    def folded(path, *args, **kwargs):
+        return original(actual if path == alias else path, *args, **kwargs)
+
+    patch = nullcontext() if case == "missing-inside" or alias.exists() else mock.patch.object(os, "open", folded)
+    with patch, CHECK.assertRaisesRegex(HistoryError, "separate from the candidate"):
+        select(root, alias, (f.history, f.base, f.proof))
+
+
+@cases("git", "grafts commit-graph")
+def parents(root, case):
+    f = fixture(root, head="A", parents={"L": None})
+    dot = f.history / ".git"
+    pin = f.oids["P"]
+    if case == "grafts":
+        (dot / "info").mkdir()
+        (dot / "config").write_text("[advice]\n\tgraftFileDeprecated = false\n")
+        (dot / "info/grafts").write_text(f.base + " " + f.oids["L"] + "\n")
+        with CHECK.assertRaisesRegex(HistoryError, f.oids["L"] + " is not a proven ancestor"):
+            explicit(f).at(f.oids["L"])
+    else:
+        git(f.history, "commit-graph", "write", "--reachable")
+        graph = dot / "objects/info/commit-graph"
+        data = bytearray(graph.read_bytes())
+        # In the SHA-1 graph, erase B's first parent in its 36-byte CDAT row.
+        start = data.index(b"CDAT") + 4
+        row = sorted(f.oids[k] for k in "PBA").index(f.base)
+        parent = int.from_bytes(data[start:start + 8], "big") + 36 * row + 20
+        data[parent:parent + 4] = b"\x70\0\0\0"
+        graph.chmod(0o600)
+        graph.write_bytes(data)
+    CHECK.assertEqual(explicit(f).at(pin).read(SOURCE), f.files["P"][SOURCE])
+
+
 @cases("git", "abbrev uppercase expression tag blob unrelated shallow malformed-commit")
 def pins(root, case):
     f = fixture(root)
@@ -208,7 +255,7 @@ def damaged(root, case):
 
 
 @cases("git", """packed-missing packed-corrupt packed-io packed-mixed wrong-object packed-warning
-                 packed-denied index-denied""")
+                 packed-denied index-denied loose-denied""")
 def packed(root, case):
     f = fixture(root)
     pin = f.oids["P"]
@@ -219,7 +266,8 @@ def packed(root, case):
                             input=(oid + "\n").encode(), env=F["git_env"](),
                             capture_output=True, check=True, timeout=10)
     pack = prefix.with_name("pack-" + result.stdout.strip().decode() + ".pack")
-    loose(f, oid).unlink()
+    if case != "loose-denied":
+        loose(f, oid).unlink()
     saved = pack.read_bytes()
     CHECK.assertEqual(saved[:12], b"PACK\0\0\0\2\0\0\0\1")
 
@@ -234,10 +282,11 @@ def packed(root, case):
         with CHECK.assertRaisesRegex(HistoryError, "missing blob " + oid):
             read()
         moved.rename(prefix.parent)
-    elif case in ("packed-denied", "index-denied"):
+    elif case.endswith("-denied"):
         # Some Git versions silently report a batch miss for an unreadable
         # pack. Force that reply even on a privileged gate host.
-        denied = pack if case == "packed-denied" else pack.with_suffix(".idx")
+        denied = {"packed-denied": pack, "index-denied": pack.with_suffix(".idx"),
+                  "loose-denied": loose(f, oid)}[case]
         records = explicit(f, pin).at(pin)
         run, original = subprocess.run, os.open
 
@@ -247,7 +296,7 @@ def packed(root, case):
             return run(argv, **kwargs)
 
         def refuse(path, flags, *args, **kwargs):
-            if Path(path).name == denied.name:
+            if Path(path) == denied:
                 CHECK.assertEqual(flags, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 raise PermissionError("denied " + denied.name)
             return original(path, flags, *args, **kwargs)
@@ -281,19 +330,30 @@ def packed(root, case):
                 CHECK.assertEqual(call.call_count, 1)
                 CHECK.assertEqual(call.call_args.kwargs["input"], (oid + "\n").encode())
         pack.write_bytes(saved)
-    CHECK.assertFalse(loose(f, oid).exists())
+    CHECK.assertEqual(loose(f, oid).exists(), case == "loose-denied")
     CHECK.assertEqual(read(), f.files["P"][SOURCE])
 
 
 @cases("git", """inflate-only wrong-loose wrong-empty loose-warning packed-only wrong-header
-                 partial-fatal missing-noise fatal-status miss-status""")
+                 partial-fatal missing-noise fatal-status miss-status delta delta-only delta-inflate
+                 delta-oid delta-warning delta-io delta-status delta-noise""")
 def diagnostic(root, case):
     f = fixture(root)
     oid, other = f.base, f.oids["P"]
     inflate = "error: inflate: data stream error (incorrect header check)\n"
     fatal = "fatal: packed object %s (stored in .git/objects/pack/pack-%s.pack) is corrupt\n" % (oid, other)
     miss = oid + " missing\n"
+    unpack = "error: delta data unpack-initial failed\n"
+    delta = "error: inflate: data stream error (incorrect data check)\n" + unpack
     code, out, err = {
+        "delta": (0, miss, delta),
+        "delta-only": (0, miss, unpack),
+        "delta-inflate": (0, miss, delta[:-len(unpack)]),
+        "delta-oid": (0, other + " missing\n", delta),
+        "delta-warning": (0, miss, delta + "warning: ignored\n"),
+        "delta-io": (0, miss, "error: Input/output error\n" + delta),
+        "delta-status": (128, miss, delta),
+        "delta-noise": (0, miss + "noise\n", delta),
         "inflate-only": (0, miss, inflate),
         "wrong-loose": (0, miss, inflate + "error: unable to unpack %s header\n" % other),
         "wrong-empty": (0, miss, "error: object file %s is empty\n" % loose(f, other)),
@@ -313,7 +373,7 @@ def diagnostic(root, case):
         return run(argv, **kwargs)
 
     with mock.patch.object(subprocess, "run", reply):
-        if case == "packed-only":
+        if case in ("packed-only", "delta"):
             with CHECK.assertRaisesRegex(HistoryError, "unavailable Git object " + oid):
                 explicit(f)
         else:
@@ -421,9 +481,10 @@ def isolation(root, case):
             for key in fields[case]:
                 CHECK.assertEqual(event["env"].get(key), expected[key], key)
         elif case == "env":
-            CHECK.assertEqual(event["env"], expected)
+            want = dict(expected, GIT_GRAFT_FILE=os.devnull) if "merge-base" in event["argv"] else expected
+            CHECK.assertEqual(event["env"], want)
             CHECK.assertFalse({"SUDO_UID", "HOME", "UNRELATED"} & call.kwargs["env"].keys())
-            CHECK.assertEqual(call.kwargs["env"], dict(expected, PATH=path, LC_ALL="C"))
+            CHECK.assertEqual(call.kwargs["env"], dict(want, PATH=path, LC_ALL="C"))
         else:
             CHECK.assertEqual(call.kwargs.get("timeout"), 10)
             CHECK.assertFalse(call.kwargs.get("shell"))
@@ -436,26 +497,32 @@ def isolation(root, case):
             elif args[2] == "ls-tree":
                 CHECK.assertEqual(args[3], "-z")
                 CHECK.assertRegex(args[4], "^[0-9a-f]{40}$")
-            elif args[2] == "merge-base":
-                CHECK.assertEqual(args[3:], ["--is-ancestor", f.oids["P"], f.base])
+            elif "merge-base" in args:
+                CHECK.assertEqual(args[2:], ["-c", "advice.graftFileDeprecated=false", "-c", "core.commitGraph=false",
+                                             "merge-base", "--is-ancestor", f.oids["P"], f.base])
             else:
                 CHECK.assertIn(args[2:], (["rev-parse", "--show-toplevel"],
                                           ["rev-parse", "--show-object-format"]))
 
 
-@cases("git", "promisor-warning blocked-fetch missing-io warning-status")
+@cases("git", "promisor-warning blocked-fetch missing-io warning-status loose-present")
 def absent_response(root, case):
     f = fixture(root)
-    warning = {"blocked-fetch": "fatal: transport 'file' not allowed",
+    if case != "loose-present":
+        loose(f, f.base).unlink()
+    warning = {"loose-present": "", "blocked-fetch": "fatal: transport 'file' not allowed",
                "missing-io": "error: unable to read: Input/output error"}.get(
                    case, "warning: lazy fetching disabled; some objects may not be available")
     with shim(root, f"""
 if 'cat-file' in args:
     print(sys.stdin.read().strip(), 'missing')
-    print({warning!r}, file=sys.stderr)
+    if {warning!r}: print({warning!r}, file=sys.stderr)
     sys.exit({42 if case == "warning-status" else 0})
 """):
-        if case in ("missing-io", "warning-status"):
+        if case == "loose-present":
+            with CHECK.assertRaisesRegex(OSError, "reported missing but loose object exists: " + f.base):
+                explicit(f)
+        elif case in ("missing-io", "warning-status"):
             with CHECK.assertRaisesRegex(OSError, "git cat-file .*" + warning):
                 explicit(f)
         else:

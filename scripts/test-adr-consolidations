@@ -939,6 +939,80 @@ def structure(root):
                              S["paths"](f, problems), evidence, effective))
 
 
+INFLATE = b"error: inflate: data stream error (incorrect data check)\n"
+DELTA = INFLATE + b"error: delta data unpack-initial failed\n"
+
+
+def mixed_case(root):
+    s = make("accepted", root)
+    alias = root / "History"
+    if not alias.exists():
+        alias.symlink_to(s.fixture.history)
+    proc = run([*s.argv[:-1], alias / "docs/adr"], cwd=root, env=s.env)
+    equal(proc.returncode, 1, proc.stderr)
+    check.assertIn(b"[C-d4-history] HISTORY must be separate from the candidate", proc.stdout,
+                   "check physical separation in scripts/README.md and docs/spec/adr-consolidations-v1.md")
+
+
+def delta_history(root):
+    f = F["build"](root, {"head": "A", "ref": "A"})
+    argv = [str(HERE / "check-adr"), "--proof", f.history, f.base, f.proof, f.records]
+    pair = dict(json.loads(F["expectation"]("accepted")), source_commit=f.oids["P"])
+    s = S["Scenario"]("accepted", f, argv, F["git_env"](), "delta", pair, S["YES"]["index.json"],
+                      *S["oracle"](f, {}, "accepted"))
+    invoke(s)
+    git = F["git"]
+    oid = git(f.history, "rev-parse", f.oids["P"] + ":docs/adr/001-source.md").decode().strip()
+    objects = f.history / ".git/objects"
+    git(f.history, "repack", "-ad", "--threads=1")
+    check.assertFalse((objects / oid[:2] / oid[2:]).exists())
+    index, = (objects / "pack").glob("*.idx")
+    row, = (line.split() for line in git(f.history, "verify-pack", "-v", str(index)).splitlines()
+            if line.startswith(oid.encode()))
+    equal(len(row), 7, "expected a packed delta")
+    invoke(s)
+    pack = index.with_suffix(".pack")
+    saved = pack.read_bytes()
+    damaged = bytearray(saved)
+    damaged[int(row[4]) + int(row[3]) // 2] ^= 1
+    pack.chmod(0o600)
+    try:
+        pack.write_bytes(damaged)
+        failure = subprocess.run(["git", "-C", str(f.history), "cat-file", "--batch"],
+                                 input=(oid + "\n").encode(), env=s.env, capture_output=True, timeout=10)
+        expect(failure, (0, (oid + " missing\n").encode(), DELTA))
+        why = "unavailable Git object %s: %s" % (oid, DELTA.decode().strip())
+        errors = [(f.base + ":docs/adr/001-source.md", "C-d4-history", "incomplete B census: " + why)]
+        evidence = list(s.evidence)
+        for i, line in enumerate((29, 33)):
+            faults = tuple(("C-d4-history", layer + " 001-source.md: " + why) for layer in ("P", "B"))
+            evidence[i] = (*evidence[i][:7], None, None, faults)
+            for code, reason in faults:
+                errors.append((str(f.records / S["REC"]), code,
+                               "ADR-901 line %d block %d ADR-001: %s" % (line, i + 1, reason)))
+        invoke(s._replace(violations=errors, evidence=evidence))
+    finally:
+        pack.write_bytes(saved)
+    invoke(s)
+
+
+def uncertain_delta(case, root):
+    s = make("accepted", root)
+    f = s.fixture
+    oid = f.oids["P"] if case == "delta-oid" else f.base
+    err = {"delta-oid": DELTA, "delta-inflate": INFLATE, "delta-warning": DELTA + b"warning: ignored\n",
+           "delta-io": b"error: Input/output error\n" + DELTA}[case]
+    shim, _ = F["recording_git"](root, f"""
+if 'cat-file' in args:
+    assert sys.stdin.read() == {f.base!r} + '\\n'
+    print({oid!r}, 'missing')
+    sys.stderr.buffer.write({err!r})
+    sys.exit(0)
+""")
+    proc = run(s.argv, cwd=root, env=dict(s.env, PATH=str(shim) + os.pathsep + s.env["PATH"]))
+    expect(proc, (2, b"", b"check-adr: FAILED: git cat-file (exit 0): " + err))
+
+
 def packed_history(root):
     s = make("accepted", root)
     f = s.fixture
@@ -968,7 +1042,8 @@ def packed_history(root):
 EXTRA = {"bridge-isolation": bridge_isolation, "front-newlines": front_newlines, "early-closer": early_closer,
          "render-date": render_date,
          "metadata-tail": metadata_tail, "search-only": search_only, "aliases": aliases, "drift": drift,
-         "structure": structure, "packed-history": packed_history}
+         "structure": structure, "packed-history": packed_history, "delta-history": delta_history,
+         "mixed-case": mixed_case}
 
 
 def main():
@@ -977,6 +1052,7 @@ def main():
     tests = {"C.end-to-end/" + case: recipe for case in S["CASES"]}
     for group, handler, names in (
             ("docs", docs, "facts commands"),
+            ("history", uncertain_delta, "delta-oid delta-inflate delta-warning delta-io"),
             ("propagate", propagate, ["all", *("fail-" + name for name in ROWS)]),
             ("errors", errors, "copy checker-helper legacy go-missing go-fails git python helper vector unknown zero bridge missing-result timeout"),
             ("args", args, "decision override duplicate-proof incomplete-proof unknown repeated combined extra misplaced"),

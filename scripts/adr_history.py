@@ -20,6 +20,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 
@@ -60,6 +61,10 @@ def _corrupt(oid, result):
     inflate = rb"(?:error: inflate: data stream error \([^\n]+\)\n)?"
     loose = rb"[^\n]+/" + oid[:2] + b"/" + oid[2:]
     if result.returncode == 0 and result.stdout == oid + b" missing\n":
+        # Git names a broken delta only through this single-object miss.
+        if result.stderr == (b"error: inflate: data stream error (incorrect data check)\n"
+                             b"error: delta data unpack-initial failed\n"):
+            return True
         reasons = (inflate + rb"error: unable to unpack %s header\n" % oid,
                    rb"error: object file %s is empty\n" % loose,
                    rb"error: header for %s too long, exceeds [0-9]+ bytes\n" % oid)
@@ -97,8 +102,13 @@ class _Git:
         self.width = hashlib.new(self.algorithm).digest_size * 2
 
     def run(self, *args, data=b""):
+        argv, env = self.argv, self.env
+        if args[0] == "merge-base":
+            # Use the commits' parents. Git warns even for an empty graft file.
+            env = dict(env, GIT_GRAFT_FILE=os.devnull)
+            argv = argv + ["-c", "advice.graftFileDeprecated=false", "-c", "core.commitGraph=false"]
         try:
-            result = subprocess.run(self.argv + list(args), env=self.env,
+            result = subprocess.run(argv + list(args), env=env,
                                     input=data, capture_output=True, timeout=10)
         except subprocess.TimeoutExpired as exc:
             raise OSError("git %s timed out" % args[0]) from exc
@@ -161,19 +171,26 @@ class _Git:
                 raise OSError("unresolved packed ref " + _MAIN)
         return None
 
-    def _check_pack_access(self):
-        # Git can silently omit an unreadable pack or index from a batch
-        # lookup. Surface access errors before trusting a miss. Never retry
-        # the object lookup or use these files as an alternate data source.
-        directory = self._common() / "objects/pack"
+    def _check_object_access(self, oid):
+        # Git can silently omit unreadable storage. Probe the primary store
+        # only (not objects/info/alternates), without retrying the lookup.
+        objects = self._common() / "objects"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            packs = os.scandir(directory)
+            fd = os.open(objects / oid[:2] / oid[2:], flags)
+        except FileNotFoundError:
+            pass
+        else:
+            os.close(fd)
+            raise OSError("git reported missing but loose object exists: " + oid)
+        try:
+            packs = os.scandir(objects / "pack")
         except FileNotFoundError:
             return
         with packs:
             for entry in packs:
                 if entry.name.endswith((".pack", ".idx")):
-                    fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    fd = os.open(entry.path, flags)
                     os.close(fd)
 
     def object(self, oid, kind):
@@ -183,7 +200,7 @@ class _Git:
         # returned payload, since even well-formed loose objects can be swapped.
         raw = self.run("cat-file", "--batch", data=oid.encode() + b"\n")
         if raw == oid.encode() + b" missing\n":
-            self._check_pack_access()
+            self._check_object_access(oid)
             raise HistoryError("missing %s %s" % (kind, oid))
         header, _, payload = raw.partition(b"\n")
         if not re.fullmatch(oid.encode() + rb" [a-z]+ [0-9]+", header) or not payload.endswith(b"\n"):
@@ -278,6 +295,24 @@ class Snapshot:
         return self._records[oid]
 
 
+def _overlaps_candidate(history, candidate):
+    # Direct API callers have no borrowed candidate descriptor. For an
+    # absent candidate only its existing ancestors can overlap HISTORY.
+    inventory = runpy.run_path(str(Path(__file__).resolve().with_name("adr_inventory.py")))
+    for path in (candidate, *candidate.parents):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        try:
+            if path == candidate:
+                return inventory["overlaps"](history, fd)
+            return inventory["_contains"](history, fd)
+        finally:
+            os.close(fd)
+    raise OSError("cannot locate candidate directory")
+
+
 def select(root, explicit_dir, proof, *, overlaps_candidate=None):
     """Select B once. No discovery from cwd, HEAD, index or the candidate."""
     if proof is None and explicit_dir is not None:
@@ -285,18 +320,18 @@ def select(root, explicit_dir, proof, *, overlaps_candidate=None):
     if proof is not None:
         history, base, _ = proof
         repo = Path(history).resolve()
-        if overlaps_candidate is None:
-            candidate = Path(explicit_dir if explicit_dir is not None else Path(root) / "docs/adr").resolve()
-            overlap = repo == candidate or candidate in repo.parents or repo in candidate.parents
-        else:
-            try:
-                fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                raise HistoryError("no history checkout at %s" % repo) from None
-            try:
+        try:
+            fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            raise HistoryError("no history checkout at %s" % repo) from None
+        try:
+            if overlaps_candidate is None:
+                candidate = Path(explicit_dir if explicit_dir is not None else Path(root) / "docs/adr")
+                overlap = _overlaps_candidate(fd, candidate.resolve())
+            else:
                 overlap = overlaps_candidate(fd)
-            finally:
-                os.close(fd)
+        finally:
+            os.close(fd)
         if overlap:
             raise HistoryError("HISTORY must be separate from the candidate")
     else:
