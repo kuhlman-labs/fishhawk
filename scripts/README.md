@@ -5563,7 +5563,7 @@ reviewers and the architect responder read through repodoc (which cannot list a
 directory). The format contract lives in `docs/adr/README.md`; this section is
 the gate contract.
 
-Two scripts, same shape as the IA gate:
+Checker and harness entry points:
 
 - **`scripts/check-adr [ADR_DIR]`** — the gate (python3, stdlib only, no
   PyYAML, 3.8-compatible). With no arguments it checks the records, index
@@ -5578,6 +5578,227 @@ Two scripts, same shape as the IA gate:
   script against temp-dir fixtures with a HAND-WRITTEN `index.json` (never one
   produced by `--write-index`, so a broken writer and a broken checker cannot
   agree).
+
+### Offline manual consolidations (#6360)
+
+**Do not use this procedure on live records until the operator resolves
+[#5272](https://github.com/kuhlman-labs/fishhawk/issues/5272) and
+[#6362](https://github.com/kuhlman-labs/fishhawk/issues/6362).** The latter
+tracks the procedure required in the frozen `docs/adr/README.md` before live use.
+The [v1 contract](../docs/spec/adr-consolidations-v1.md) and
+[literal examples](../docs/spec/examples/adr-consolidations-v1.json) implement
+ADR-120 D4 and ADR-113 D2/D3 as amended by
+[ADR-171 option 2](https://github.com/kuhlman-labs/fishhawk/issues/6364)
+and the [Captain's receipt](https://github.com/kuhlman-labs/fishhawk/issues/6364#issuecomment-7752984442).
+The accepted body H is `37554194aaa0366555b38c9d53d13e36251b6febc051631ce90a7d3772397937`.
+Items 1 and 5 govern disposition and effects. Item 4 requires whole-line
+matching under H of the whole record body. Never trim individual lines,
+sections or quotations. The CLI and diagnostics grant no authority and
+change no reviewer inputs. Issue role labels confer no authority.
+
+```text
+usage: scripts/check-adr [--write-index | --records-table] [ADR_DIR]
+usage: scripts/check-adr [--write-index | --records-table] --proof HISTORY BASE INPUTS [ADR_DIR]
+```
+
+Use Python 3.8+ and the standard library. A real default checkout needs
+working Git even with no signals. The harness also needs Git and local Go
+(`GOTOOLCHAIN=local go version` before the eight suites). Keep the executable
+with its `adr_*.py` helpers. The checker never fetches or contacts the tracker.
+The harness runs the legacy rows, fixtures, text, grammar, history, inventory,
+proof, scenarios and CLI integration in order, including nested fixture and
+scenario suites. Each must report PASS. The first failed suite stops the gate
+with its name and exit status.
+
+#### Operator checkpoints
+
+1. Before proposal verify manual eligibility and the signing cutoff under
+   ADR-113 D5/D6 and ADR-148 D4. Recheck `types.adr` in
+   [work-management.yaml](../.fishhawk/work-management.yaml). At `7f00436f`
+   it has neither `ratify` nor `record.signed_from`. Stop if eligibility is
+   unclear or signing is required. Product ratification
+   and decision overrides (including `--decision`) are refused. Show adoption,
+   exceptions, completeness and proposed relations in the draft. Check that
+   the self-contained Decision fits the declared record budget. Include every
+   governing clause, condition and qualification, including adopting text
+   for adoption by reference and every decision clause for full supersession.
+   Quote adopted wording where it appears, including Recommendations and
+   Amendments. Headings only organize clauses. Stop if verbatim text cannot
+   carry the result. Occurrence proves neither adoption nor completeness.
+2. Before rendering declare `adr_id` (ADR-NNN), positive `block_count` and
+   `source_commit` (one full lowercase default-branch commit P) independently
+   of the draft. Keep the reviewed body. Use one exact `## Decision` with
+   `### Consolidated clauses` first, then only H3–H6 headings, blanks and
+   quoted blocks. Start each with e.g. `> adr-quote: ADR-001 ["## Decision"]`,
+   a bare `>`, then contiguous whole lines prefixed by `> ` (bare `>` for
+   empty lines). Preserve indentation and punctuation. Use unique successive
+   headings from H2 and separate blocks by a blank line or heading. Outside
+   unquoted backtick or tilde fences either marker triggers checking.
+3. Render D2 Status and insert only the exact manual disposition from
+   [item 1](../docs/spec/adr-consolidations-v1.md#item-1-preserve-the-reviewed-decision)
+   followed by two LF bytes before the reserved heading. Use one valid UTC
+   render date for Status, disposition and D3 `date`. Preserve the rest
+   under H. Compute `final_body_sha256` over the transcription after front
+   matter, matching H1 and separator (CRLF to LF once, trim final Unicode
+   White_Space, append one LF, SHA-256 of UTF-8). Put exactly these four
+   fields in independent UTF-8 JSON and the candidate companion. Check the
+   exact final with its companion in a disposable complete candidate.
+   Compare the Decision with the unchanged Go reader. **Stop on excerpt
+   mismatch**, missing or ambiguous excerpt or tool failure. Go uses
+   column-zero boundaries and joins further Decision or Decisions headings
+   case-insensitively. Equality proves only byte agreement. Automatic bridge
+   tests use a fixture reader in isolation. Only the explicit
+   `--compare-excerpt` rehearsal reads the real Go source.
+4. Before approval **and again before first application**, refresh BASE (B)
+   to the current default-branch commit. Check the tracker for unrecorded
+   changes and compare the ratified bodies. Require the same valid accepted
+   sources at P and B, unchanged bodies and unchanged amendment and
+   supersession links in both directions. Run the complete check at both
+   checkpoints. Local ancestry cannot prove freshness or tracker parity.
+   Stop on missing proof, mismatch or failure.
+5. Before approval post the expectation, result and H(final body) on the
+   issue. The Captain must explicitly approve the hash, ID, count and commit
+   for the stated verdict. Require equality of all four before applying.
+   Include all four in the ratification comment and commit them beside the
+   record in `consolidations/NNN.json`. This companion checks drift only.
+   It provides neither approval nor a signed sidecar.
+
+D3 takes date and initial status solely from the first nonblank Decision
+line. Quoted verdicts are historical. Require `superseded_by: []` at first
+application for either verdict. Later legitimate supersession of an accepted
+record is allowed. Require one unquoted, unfenced line in `## Consequences`
+with ordered JSON string arrays. Only document-final whitespace may follow
+the final array on that line. For example
+
+```text
+- **Record metadata.** amends: ["ADR-001"]; supersedes: ["ADR-002"]; applies_to: ["manual/**"]
+```
+
+Check `applies_to` for both verdicts. Acceptance enacts exactly the declared
+links, with reciprocal `amended_by` preserving status and `superseded_by`
+setting the partner's status to superseded. Rejection preserves the proposal
+in the body, with empty outgoing `amends` and `supersedes`, no reciprocal
+effects and unchanged partner statuses. Check actual values in records and
+index, including uncited partners. No new fields. Quoted rules retain their
+original authority, dates, limits and precedence. Supersession replaces only
+the reference. No omission or quotation revives displaced law. On discrepancy
+the pinned source prevails within its original authority. Stop and resolve
+drift separately. Never repair an applied Decision in place.
+
+#### Evidence and remedies
+
+- With `--proof` use only the separate local checkout HISTORY, full BASE OID
+  and external INPUTS. Supply `INPUTS/expectations/NNN.json` for the full set
+  and `INPUTS/drafts/NNN.md` (reviewed body only) for each new ID only.
+  Keep HISTORY and INPUTS each physically separate from the candidate.
+  Supply single-link regular files without aliases, symlinks or nested
+  entries. An explicit ordinary directory symlink still selects its target.
+  Require P equal to B or a proven ancestor. Retain all objects.
+- An explicit ADR_DIR without proof is isolated, even inside a checkout.
+  Otherwise the physical script root selects history. A `.git` directory or
+  linked-worktree gitfile requires a verified top level and a single capture
+  of the direct `refs/remotes/origin/main` as B. Only B's committed tuples
+  supply implicit evidence. No parent, cwd, HEAD or working copy fallback.
+  An export without `.git`, signals or independent evidence needs no Git.
+  A proven absent ref also permits ordinary checks. Signals without history
+  fail. A broken checkout or uncertain ref read is an operational error.
+- Inventory markers, companions, independent expectations and B before any
+  empty success. Require exactly one record and companion per ID. A new ID
+  must be absent at B and requires external proof. Established pairs must
+  match B. Without independent inventory total erasure cannot be detected.
+
+A readable B can be stale. The isolated gate may mirror local `main` if
+upstream mirroring fails. Before #5272 coordinate in-flight runs and verify
+B against current main externally. Stop on disagreement. Report the captured
+B OID and inspect both directions (`C-d4-expect`, exit 1).
+
+- If B lacks the candidate pair, first application needs independent proof,
+  or B may predate an established pair (`C.end-to-end/default-first`).
+- If B has the pair, a deletion and an older candidate can look identical.
+  After first application unrelated branches behind main can fail on both
+  omissions (`C.end-to-end/behind-baseline`).
+
+Inspect actual deletions and stale refs. Have the operator refresh stale
+history, integrate current main or restore omissions as appropriate and
+recheck. Never auto-update, substitute HEAD or silently accept disagreement.
+
+Stdout lists every block in order with file, physical line, ID, ordinal,
+source, escaped section, pin, known span and outcome. A match is
+`occurrence evidence only`. Success includes the tuple, verdict and date.
+Failures have stderr summaries. Exit 1 includes `C-d4-history` for missing
+or demonstrably invalid objects (deleted or corrupt), `C-d4-expect` for
+inventory or tuple disagreement, `C-d4-source` for invalid sources (including
+ordinary `C-accepted`) or changed first-use facts, `C-d4-section` and
+`C-d4-quote` for pinned occurrence, and `C-d4-drift` for lost current
+sections or quotations at B or in the candidate. Later status or valid
+link changes alone preserve historical proof. See the [diagnostic
+classes](../docs/spec/adr-consolidations-v1.md#results) for syntax,
+draft, status and relation errors. Exit 2 covers usage and `FAILED` tool
+or I/O errors including ownership and repository read failures.
+For missing history supply separate proof and restore complete local objects
+and ancestry externally. For operational errors repair Git, checkout, refs,
+ownership or read access before retrying. Exit 0 means all eligible checks pass.
+
+#### Synthetic rehearsal
+
+From the repository root, use a fresh empty directory per recipe. The
+fixture command only prepares data. This example checks three blocks for
+ADR-901 and compares the 475-byte Decision. The digest command is specific
+to this LF fixture's two blank separators and already normalized body.
+
+```sh
+d="$(mktemp -d)"
+scripts/test-adr-consolidations --fixture accepted-links "$d"
+python3 -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes().split(b"\n\n", 2)[2]).hexdigest())' "$d/nested/records/901-manual.md"
+scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+scripts/test-adr-consolidations --compare-excerpt "$d/nested/records/901-manual.md"
+```
+
+Expect exit 0, three matches, `ADR-901 accepted 2026-12-15` with the
+independent tuple, and `excerpt equal (475 bytes)`. For a mismatch run
+
+```sh
+d="$(mktemp -d)"
+scripts/test-adr-consolidations --fixture one-byte "$d"
+scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+```
+
+Both hashes and the draft agree. Expect exit 1, `C-d4-quote` at ADR-901
+line 33, block 2, naming ADR-001, the Recommendation child section and pin.
+Blocks 1 and 3 match. There is no clean summary.
+
+Use the same setup from the repository root with a fresh directory and
+replace `accepted-links` with each fixture below. Run only the indicated check.
+
+| Fixture | Check | Expected result |
+|---|---|---|
+| `first-body` | Same `--proof` command | 1, `C-d4-source` on block 3 for changed ADR-002 body H at B |
+| `first-links` | Same `--proof` command | 1, `C-d4-source` on block 3 for changed ADR-002 `amended_by` at B |
+| `later-successor` | Same `--proof` command | 0, three matches and original accepted verdict after supersession |
+| `deleted-object` | `"$d/repo/scripts/check-adr"` | 1, `C-d4-history` for missing P on all three blocks |
+| `missing-draft` | Same `--proof` command | 1, `C-d4-expect` for missing reviewed draft |
+| `indented`, `extra-decision` | Same `--compare-excerpt` command | 1, `excerpt differs` with both excerpts |
+
+Run `python3 -I scripts/test-adr-consolidations C.docs` to check the examples,
+`scripts/test-adr-consolidations C.propagate` to check dispatch or omit the
+selector for all integration cases. Each scenario is also selectable as
+`C.end-to-end/CASE` from a foreign working directory using the script's path.
+
+#### Live-use blockers
+
+Under #5272 the operator must provision independent inputs for first
+application (the no-argument gate lacks them), then ongoing history at
+B and every pin including ancestry. Resolve shallow go-test PR jobs and
+behind-main refusals before live use. Both callers in
+[checkadr_test.go](../backend/internal/decisionrecord/checkadr_test.go)
+also need resolution. Block reports conflict with their output contracts.
+
+- `TestShippedTopicMap` requires exact stdout (optional map line then the
+  Records summary) and empty stderr on success.
+- `TestCheckADRTopicsParity_CoverageOnRealRecords` requires two success
+  lines starting with the map result, empty stderr, and only the expected
+  coverage diagnostic with a single stderr summary on refusal. Its explicit
+  copy needs companions and independent proof.
 
 ### Checks
 
@@ -5627,7 +5848,7 @@ whether to check the table and topic map.
   supersede and amend the same ADR; a stated supersession, even partial,
   takes precedence (`docs/adr/README.md` § "Field semantics").
 - **C-superseded** — `status: superseded` requires a non-empty `superseded_by`.
-- **C-accepted** — `status: accepted` requires SOME section whose heading
+- **C-accepted** — ordinary `status: accepted` requires SOME section whose heading
   matches `^#{1,6}\s(?:[^/\n]*/)*\s*Decision\b` (case-insensitive: `Decision`
   starts the heading OR a slash-separated part of it, so
   `## Recommendation / Decision` counts while `## Decisions already made` and
@@ -5740,27 +5961,29 @@ A valid map adds one stdout line before the summary,
 ### Exit codes, fail-opens, `--write-index`
 
 - **0** means consistent. Both fail-opens still print a reason and exit 0,
-  even in table mode, if `ADR_DIR` is absent or contains neither records
-  nor `index.json`.
+  even in table mode, if history selection and census pass without signals
+  and `ADR_DIR` is absent or contains neither records nor `index.json`.
 - **1** means violations, including a missing README in table mode.
-- **2** means enumeration, read or write failure. This includes a regular
+- **2** means usage, tool, enumeration, read or write failure. This includes a regular
   file as `ADR_DIR`, an unreadable record or index, or a table read that
   encounters invalid UTF-8, a dangling symlink, a non-regular file or another
   I/O error. Unreadable, dangling or non-regular topic maps also exit 2.
   Invalid UTF-8 in a map is a shape violation (exit 1). Both readers open
   in nonblocking mode, check the opened descriptor with `fstat` and read
   that same descriptor. Both accept symlinks to regular files, including
-  targets outside `ADR_DIR`. An index read failure prints only the stderr
-  refusal. A map read failure preserves any earlier table diagnostics.
+  targets outside `ADR_DIR`. An index read failure prints a stderr refusal
+  after any block reports. A map read failure preserves earlier table diagnostics.
   Usage errors also exit 2 before any write. The gate prints usage on stderr
-  for an unknown leading `--` flag, a repeated flag, `--write-index` combined
+  for an incomplete or misplaced `--proof`, an unknown `--` flag,
+  a repeated flag, `--write-index` combined
   with `--records-table` or more than one directory.
 
-`--write-index` runs every record check, skips index comparison and
+`--write-index` runs every record check including proof, skips index comparison and
 never opens `README.md` or `topics.json`. On any record violation it refuses
 with exit 1 and writes nothing. Otherwise it writes
 `json.dumps(obj, indent=2, ensure_ascii=False)` + newline, records sorted by id,
-through a temp file + rename (a failed write exits 2 and removes the temp).
+through an exclusively created `index.json.tmp` and rename. On failure it
+exits 2 and cleans up only its own temp file.
 The optional `amends` / `amended_by` fields are written only when non-empty,
 between `superseded_by` and `applies_to` (omit-empty): always-present keys
 would add ~4 KB to the index, spent against its 48 KiB (49,152-byte) index

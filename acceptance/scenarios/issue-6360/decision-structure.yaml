@@ -1,0 +1,14 @@
+id: scenario:issue-6360/decision-structure
+statement: Prose, malformed blocks, misplaced markers and open fences fail. A fenced example alone leaves ordinary output unchanged.
+verify_hint: Check prose and C.modes/structure exit 1, stdout C-d4-block, C-d4-marker or C-d4-fence and later reports. C.ordinary/fenced-only exits 0.
+steps: 'From the designated candidate root with GOPROXY=off, run for c in prose C.modes/structure C.ordinary/fenced-only; do scripts/test-adr-consolidations "$c" || exit 1; done. '
+assertions:
+    expected: Reject connective prose, bad blocks, markers and open fences. Ignore ordinary fenced examples.
+    observed_at_record: Prose exited 1 with C-d4-block and three occurrence reports. Structure and ordinary fenced-only checks passed.
+    repro_handle: 'From the designated candidate root with GOPROXY=off, run for c in prose C.modes/structure C.ordinary/fenced-only; do scripts/test-adr-consolidations "$c" || exit 1; done. '
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

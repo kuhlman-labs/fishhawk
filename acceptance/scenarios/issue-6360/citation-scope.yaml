@@ -1,0 +1,14 @@
+id: scenario:issue-6360/citation-scope
+statement: Missing or invented source, bad JSON, wrong parent despite duplicate text and skipped heading level each exit 1.
+verify_hint: Check missing-source, invented-source, bad-json, wrong-parent and skipped-level CLI stdout for C-d4-source, C-d4-citation or C-d4-section.
+steps: From the designated candidate root with GOPROXY=off, run for c in missing-source invented-source bad-json wrong-parent skipped-level accepted-links; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+assertions:
+    expected: Source, citation and path defects must fail independently.
+    observed_at_record: Exit 1 on all five. C-d4-source for both missing records, C-d4-citation for JSON and C-d4-section for both paths. Valid control 0.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in missing-source invented-source bad-json wrong-parent skipped-level accepted-links; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z
