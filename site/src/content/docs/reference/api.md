@@ -15,8 +15,14 @@ the human companion is
 `GET /healthz` and `GET /readyz` need no credential. `/healthz` is liveness:
 it reports the build's commit and its embedded schema hashes and never touches
 the database. `/readyz` is readiness: it pings the database and answers 503
-when the database is unreachable or not configured. Everything else requires a
-bearer token. A daemon with a dev-only surface mounted (`--dev-fixtures` /
+when the database is unreachable or not configured. Authentication varies by
+operation. For example, the runner signs the exact `mcp-token` request body
+with a per-run key. Only a fresh mint bound to the current implement dispatch
+can grant `write:plan-defects`. The [report contract](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.md#implement-plan-defects)
+covers account ownership, evidence limits and verification. One committed
+report fills the stage's slot across retries, even if the response is lost.
+
+A daemon with a dev-only surface mounted (`--dev-fixtures` /
 `--dev-stub-forge`, the shape `scripts/dev preview` runs) advertises
 `dev_mode: true` on `/healthz`; such a daemon
 refuses the host-dispatch spawn marker for every caller (403
@@ -357,7 +363,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **204 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **205 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -548,6 +554,7 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/deployment/rollback` | Re-dispatch a delegating deploy's rollback path |
 | `POST` | `/v0/runs/{run_id}/installation-token` | Mint a GitHub App installation token for the run's repo |
 | `POST` | `/v0/runs/{run_id}/mcp-token` | Mint a short-lived MCP bearer token for the run |
+| `POST` | `/v0/runs/{run_id}/plan-defects` | Report a defect in the approved plan from an implement attempt |
 | `POST` | `/v0/runs/{run_id}/scope-amendments` | Request a mid-stage scope amendment (implement agent) |
 | `GET` | `/v0/runs/{run_id}/scope-amendments` | List a run's scope amendments |
 | `POST` | `/v0/runs/{run_id}/scope-amendments/{amendment_id}/decision` | Approve or deny a scope amendment (operator) |

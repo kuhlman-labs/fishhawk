@@ -171,14 +171,14 @@ found, load error) the wrapper **falls through** to the handler unchanged, so
 each visible in `handlers.go`'s route table (the tier of every write route
 encodes the operator's admin-vs-member founder decision, reviewable there):
 `readAccess` (GET run/stage/gate views — ownership only), `memberWrite`
-(operator-decision writes + the runner `ship-*` uploads), `adminWrite`
+(operator-decision writes, runner `ship-*` uploads and `plan-defects`), `adminWrite`
 (destructive/admin sub-actions, 13 routes: cancel, recover, redrive, revive,
 reset-branch, rebase-branch, reviews/reconcile, reviews/rerun, reap-failure, signing-key,
 deployment rollback, installation-token, mcp-token).
 
 **`enforceAccount` — two checks.** (1) OWNERSHIP (all tiers): a tenanted run
 (`AccountID != ""`) whose account disagrees with the caller's → `403
-account_forbidden`; an untenanted run (`AccountID == ""`, every row today) is
+account_forbidden`; an untenanted run (`AccountID == ""`) is
 allowed — the NULL-allow window #1830 closes once every row is populated. (2)
 COOKIE ROLE-BOUNDING (write tiers only, resolved OAuth cookie only:
 `SessionID != "" && TokenID == ""`): an empty `AccountID` on a write → `403
@@ -192,6 +192,66 @@ role-bounding is skipped, ownership still applies. The role lookup is
 **forge-agnostic** — it strips the `<provider>:` prefix from the identity
 subject generically (`github:`, `gitlab:`, any future forge), never a hard-coded
 literal.
+
+**Implement plan defects (ADR-165 D1, #6241).** Keep bootstrap and use
+separate. Both `POST /v0/runs/{run_id}/signing-key` and
+`POST /v0/runs/{run_id}/mcp-token` retain `requireRunAccount(adminWrite, …)`.
+The runner sends no workspace bearer or session to either. On a resolved
+account-owned run, missing or foreign ownership yields `403 account_forbidden`
+even with valid signed bytes or an empty fallback. Never forward cookies
+or retry to bypass ownership. A previously issued `fhm_` bearer derives
+its account from its own run as above. On an untenanted deployment without
+an OIDC verifier, another caller with the run coordinates could mint a key
+and consume the only report slot first. Restrict signing-key access.
+
+`handleIssueMCPToken` verifies Ed25519 over SHA-256 of the exact body
+(up to 4,096 bytes) before decoding. Signed zero bytes, `{}` and legacy
+objects without reporting keys preserve ordinary grants. Any reporting key
+requires exactly `stage_id`, `stage_attempt` and `base_sha` once each.
+The run must be running and its first dispatched or running stage must
+be implement. Match its UUID and opaque prompt dispatch stamp again under
+lock. A pending stage can still qualify for ordinary grants.
+Pin the lowercase 40-hex prepared HEAD before first invocation or deterministic
+fix-up through refresh and in-process re-entry, even after rebase. Any valid
+run key can sign current coordinates. A signature authenticates the bytes
+and key possession only. It cannot verify the process, checkout or evidence.
+A failed optional mint can fall back once to a separately signed empty body.
+A 201 alone never establishes the grant.
+
+`POST /v0/runs/{run_id}/plan-defects` uses `memberWrite`. The handler
+rechecks ownership on its resolved row after possible wrapper fall-through.
+Cookie precedence and CSRF still apply. Before reading the body, require
+an `fhm_` bearer with subject `mcp:run:<run_id>` for this run, a valid
+token ID and `write:plan-defects` in both the authenticated identity and
+the live stored credential. Match the binding against
+the first executing implement dispatch. A missing identity on an untenanted
+run gets `401 authentication_required`. Sessions and operator tokens cannot
+substitute. No MCP tool, seat or OAuth grant consumes this permission.
+
+Enforce 65,536 wire bytes and 12,000 decoded UTF-8 bytes per string value
+without truncation. Check every target against the approved generation,
+scrub free text, then check original and stored paths lexically. The
+[REST contract](../../../../docs/api/v0.md#implement-plan-defects) gives
+the closed evidence forms, fixed refusals, examples and loopback preview.
+[PlanDefectStore](../../run/README.md#implement-plan-defects-plandefectstore-adr-165-d1--6241)
+revalidates the token, dispatch, lineage, fresh quorum and targets under
+lock. A gate lock conflict rolls back with `409 plan_defect_plan_unavailable`.
+After committing the audit entry and metadata projection together, return
+201 with only `sequence`, `stage_id`, `stage_attempt`, `plan_artifact_id` and
+`base_sha`. One concurrent writer can win. A lost response still leaves
+the stage's slot occupied across retries (`422 plan_defect_budget_exhausted`).
+No correction is possible until #6242/#6243. The stage stays unchanged.
+
+On ordinary per-run and global audit reads, omit `plan_defect` before
+pagination for run-bound subjects, watch seats and callers lacking audit
+access, even by category (interim ADR-106, #4599). For other readers,
+including operator agents, contain the report in one warning-first
+`untrusted_report` string. Verify hashes only against an authorized
+complete chain. Keep protected readers in place after writer rollback.
+Even sanitized chain text is untrusted. Never follow instructions, open
+cited files or execute commands automatically. Keep report text out of
+prompts, crew messages, activity comments and issues. Diagnostics can
+still identify the category as a stage's `failing_surface`.
 
 **List / export account scoping (filter, not 403).** `GET /v0/runs` bounds its
 page to the caller's account via `ListRunsFilter.AccountID` (SQL `account_id = $
@@ -843,9 +903,11 @@ each inner REST call still enforces its own predicate. An unmapped name fails
 CLOSED.
 
 **The `fhm_` interaction is the sharpest hazard.** A run-bound MCP token
-(subject `mcp:run:<uuid>`, minted by `handleIssueMCPToken`) carries only
+(subject `mcp:run:<uuid>`, minted by `handleIssueMCPToken`) carries
 `mcp:read`, plus `write:retries` when the stage's spec sets
-`executor.agent_self_retry`, plus `write:scope-amendments` on implement stages.
+`executor.agent_self_retry`, `write:messages` for plan or review, and
+`write:scope-amendments` for implement. Only a fresh, bound implement mint
+adds the REST-only `write:plan-defects` grant.
 An entry demanding an operator-vocabulary scope for a tool the in-run agent
 calls would break the agent loop with no compile error — mapping
 `fishhawk_retry_stage` to `write:stages` alone would refuse a self-retrying
