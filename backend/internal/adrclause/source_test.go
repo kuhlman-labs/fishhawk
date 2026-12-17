@@ -64,6 +64,16 @@ func TestDecisionAlternatives(t *testing.T) {
 		alternative bool
 	}{
 		{"majority", "### Outcome\nRejected: a majority (three of four) and the Captain reject this ADR", false},
+		{"voting pair", "### Outcome\nRejected: a majority (three of four) and a veto (the Captain).", false},
+		{"record pair", "### Storage\nRejected: a proposal (this ADR) and a revision (too late).", false},
+		{"reuse vote", "### Outcome\nRejected: reusing the `v1` format, and the Captain rejects this ADR.", false},
+		{"reuse reversal", "### Storage\nRejected: reusing the `v1` format would corrupt data, so we reject this ADR.", false},
+		{"reuse suffix", "### Storage\nRejected: reusing the `v1` format would corrupt data.", false},
+		{"because", "Rejected because the evidence failed.", false},
+		{"semicolon", "Rejected; see the review.", false},
+		{"bullet", "- Rejected.", false},
+		{"numbered reversal", choice + "1. We reverse that decision and reject this ADR.\n" + options, false},
+		{"labelled reversal", choice + "**Outcome.** We reject this ADR.\n" + options, false},
 		{"reversal", "## Decision addendum\nDecided: adopt.\nWe reverse that decision and reject this ADR.\n" + reasons, false},
 		{"missing description", "### Storage\nRejected: a local copy (stale) and a remote copy", false},
 		{"vote", "### Final vote\n" + pair, false},
@@ -79,6 +89,7 @@ func TestDecisionAlternatives(t *testing.T) {
 		{"pair", "### Storage\n" + pair, true},
 		{"negative option", "### Storage\nRejected: a local copy (stale), and no copy (slow).", true},
 		{"reuse", "### Storage\nRejected: reusing the `v1` format.", true},
+		{"choice details", choice + "**Mechanism.** Use one directory.\n1. Create it.\n" + options, true},
 		{"choices", choice + options, true},
 	} {
 		for _, order := range []string{"forward", "reverse"} {
@@ -496,6 +507,33 @@ func TestRecordMetadata(t *testing.T) {
 			})
 		}
 	}
+	for _, tc := range []struct {
+		name, third string
+		want        []string
+		conflict    bool
+	}{
+		{"identical", `["ADR-001"]`, []string{"ADR-001", "ADR-001", "ADR-001"}, false},
+		{"divergent", `["ADR-004"]`, []string{"ADR-001", "ADR-001", "ADR-004"}, true},
+		{"aggregate", `["ADR-001","ADR-001"]`, []string{"ADR-001", "ADR-001", "ADR-001", "ADR-001"}, true},
+	} {
+		for _, order := range []string{"forward", "reverse"} {
+			t.Run("triple/"+tc.name+"/"+order, func(t *testing.T) {
+				files := readExample(t)
+				if order == "reverse" {
+					reverseIndex(t, files)
+				}
+				line := strings.Replace(packLine, "supersedes:", `amends: ["ADR-001"]; amends: `+tc.third+"; supersedes:", 1)
+				replaceFile(t, files, packPath, packLine, line)
+				r := recordAt(t, loadFiles(t, files), "ADR-003")
+				f := r.Entries[0].Fields["amends"]
+				if r.Metadata != InvalidMetadata || !hasFinding(r, "body", "metadata_malformed") ||
+					!f.Uncertain || f.Unknown || !hasFinding(r, "body.amends", "metadata_uncertain") ||
+					!slices.Equal(f.Values, tc.want) || f.Conflict != tc.conflict || hasFinding(r, "body.amends", "metadata_conflict") != tc.conflict {
+					t.Fatalf("triple amends %+v, want conflict=%t, findings=%v", f, tc.conflict, r.Findings)
+				}
+			})
+		}
+	}
 	bulletTab := strings.Replace(strings.Replace(packLine, "- **", "-\t**", 1), "ADR-001", "ADR-004", 1)
 	for _, tc := range []struct {
 		name, line string
@@ -529,6 +567,7 @@ func TestRecordMetadata(t *testing.T) {
 		unknown    string
 	}{
 		{"strict", packLine, Strict, ""},
+		{"interior space", packLine + " \nMore text.", Noncanonical, ""},
 		{"tab marker", tab, InvalidMetadata, ""},
 		{"tab twin", tab + "\n" + packLine, Multiple, ""},
 		{"tab quoted and fenced", "> " + tab + "\n~~~\n" + tab + "\n~~~", Legacy, ""},

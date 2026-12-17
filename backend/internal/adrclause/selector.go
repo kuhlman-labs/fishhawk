@@ -49,7 +49,7 @@ var (
 
 // scanRegion follows decisionrecord's column-zero ATX and fence rules through
 // H6. Keep actual levels so a skipped level does not synthesize a heading.
-func (r *Record) scanRegion(first int) []section {
+func (r *Record) scanRegion(first, end int) []section {
 	var headings [7]string
 	var present [7]bool
 	var fence, h2 string
@@ -59,7 +59,10 @@ func (r *Record) scanRegion(first int) []section {
 	var level int
 	start, line := 0, first
 	for raw := range bytes.SplitAfterSeq(r.Region, []byte("\n")) {
-		text := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+		rawText := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+		// Infer only from the prefix covered by the hash. Keep the original
+		// lines for metadata evidence, literal selectors and coordinates.
+		text := rawText[:min(len(rawText), max(0, end-start))]
 		if m := fenceRE.FindStringSubmatch(text); m != nil {
 			marker, rest := m[1], m[2]
 			if fence != "" {
@@ -102,7 +105,7 @@ func (r *Record) scanRegion(first int) []section {
 				line++
 				continue
 			}
-			r.scanMetadata(h2, text, line)
+			r.scanMetadata(h2, text, rawText, line)
 			for n := level; n >= 1; n-- {
 				if present[n] && decisionHeading.MatchString(headings[n]) {
 					// A decided addendum can label a list of rejected options.

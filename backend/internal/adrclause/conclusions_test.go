@@ -236,16 +236,42 @@ func TestClaimConflict(t *testing.T) {
 			})
 		}
 	}
-	t.Run("refuted reverse copy", func(t *testing.T) {
-		files := readExample(t)
-		replaceFile(t, files, targetPath, `["ADR-003"]`, `["ADR-003","ADR-001"]`)
-		replaceFile(t, files, exampleIndex, `"superseded_by": ["ADR-003"]`, `"superseded_by": ["ADR-003","ADR-001"]`)
-		r := project(t, files, approvedExample(t), db)
-		wantLead(t, r.Report, "supersedes", "ADR-001", "ADR-002", Refuted)
-		if !r.Complete || r.Paths[db].Clauses[keep].State != Governing {
-			t.Fatalf("refuted lead has force %+v", r.Paths[db])
-		}
-	})
+	for _, order := range []string{"forward", "reverse"} {
+		t.Run("refuted reverse copy/"+order, func(t *testing.T) {
+			files, proof := readExample(t), approvedExample(t)
+			replaceFile(t, files, targetPath, `["ADR-003"]`, `["ADR-003","ADR-001"]`)
+			replaceFile(t, files, exampleIndex, `"superseded_by": ["ADR-003"]`, `"superseded_by": ["ADR-003","ADR-001"]`)
+			if order == "reverse" {
+				reverseIndex(t, files)
+				slices.Reverse(proof.Acts)
+			}
+			base := project(t, files, proof, db)
+			wantLead(t, base.Report, "supersedes", "ADR-001", "ADR-002", Refuted)
+			if !base.Complete || base.Paths[db].Clauses[keep].State != Governing {
+				t.Fatalf("refuted lead has force %+v", base.Paths[db])
+			}
+			const source = "policy/log/001-store.md"
+			original := bytes.TrimRight(files[source], "\n")
+			for name, suffix := range map[string]string{"final space": " \n", "unicode": "\t\u2003\r\n \n"} {
+				t.Run(name, func(t *testing.T) {
+					files[source] = append(bytes.Clone(original), suffix...)
+					r := project(t, files, proof, db)
+					rec := recordAt(t, r.Archive, "ADR-001")
+					if !r.Authority["ADR-001"].Manual || rec.RegionSHA256 != base.Archive.Records["ADR-001"].RegionSHA256 {
+						t.Fatal("document-end whitespace invalidated the original approval")
+					}
+					wantLead(t, r.Report, "supersedes", "ADR-001", "ADR-002", Refuted)
+					entry := rec.Entries[0]
+					padding, _, _ := strings.Cut(suffix, "\n")
+					wantRaw := base.Archive.Records["ADR-001"].Entries[0].Raw + strings.TrimSuffix(padding, "\r")
+					if rec.Metadata != Strict || entry.Span != (Span{35, 35}) || entry.Raw != wantRaw ||
+						!r.Complete || !reflect.DeepEqual(r.Paths[db], base.Paths[db]) {
+						t.Fatalf("changed evidence or projection: %s %+v %+v", rec.Metadata, entry, r.Paths[db])
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestDependencyClosure(t *testing.T) {

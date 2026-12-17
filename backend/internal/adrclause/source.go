@@ -54,10 +54,20 @@ var (
 	decisionHeading = regexp.MustCompile(`(?i)(^|/)\s*decision\b`)
 	acceptedRE      = regexp.MustCompile(`(?i)^(recorded [0-9]{4}-[0-9]{2}-[0-9]{2}|adopt option (?:\*\*)?[a-z0-9]+)\b`)
 	voteHeading     = regexp.MustCompile(`(?i)\b(vote|review)\b`)
-	// Both alternatives need their own description. A conjunction can
-	// just as easily join the voters who rejected the record.
-	alternativeRE = regexp.MustCompile(`(?i)^rejected(?:\*\*)?:(?:\*\*)? (?:an? [\w-]+ repo$|an? [*\w-]+(?: [*\w-]+)* \([^()]+\),? and (?:an?|no) [*\w-]+(?: [*\w-]+)* \([^()]+\)\.?$|reusing the \x60[^\x60]+\x60)`)
-	verdictRE     = regexp.MustCompile(`(?i)^(accepted|approved|ratified|decided|adopted|proposed|rejected|superseded)(?:\*\*)?(?:$|[.:,!]| (?:[0-9]{4}-|\(|—|by\b|as\b|for\b|on\b))`)
+	// Keep reuse bounded to the format and legacy plan-artifact forms.
+	// The latter includes a second sentence describing the artifact's shape.
+	alternativeRE = regexp.MustCompile(`(?i)^rejected(?:\*\*)?:(?:\*\*)? (?:an? [\w-]+ repo|` +
+		`an? [*\w-]+(?: [*\w-]+)* \([^()]+\),? and (?:an?|no) [*\w-]+(?: [*\w-]+)* \([^()]+\)\.?|` +
+		`reusing the \x60[^\x60]+\x60(?: format| plan artifact(?:\. Its shape \([^)]+\) [^.]+)?)?\.?)$`)
+	// Voters and the record itself are not options. A possessive reference
+	// in an explanation ("this ADR's own Consequences") is not a vote.
+	recordVoteRE = regexp.MustCompile(`(?i)\b(?:majority|veto|captain|voters?|reviewers?|(?:this|the) (?:adr|record)|adr-[0-9]+)(?:$|[^\w'’])`)
+	// Only explicit rejection statements extend the verdict grammar.
+	// Other prose starting with "Rejected" (e.g. "Rejected alternatives")
+	// contributes no vote, even after an acceptance.
+	rejectionRE = regexp.MustCompile(`(?i)^(?:[-*+] |[0-9]+\. |\*\*[^*]+\.\*\* )?` +
+		`(?:we (?:reverse that decision and )?reject this (?:adr|record)(?:[.!]|$)|(?:\*\*)?rejected(?:\*\*)?(?:$|[.;]| because\b))`)
+	verdictRE = regexp.MustCompile(`(?i)^(accepted|approved|ratified|decided|adopted|proposed|rejected|superseded)(?:\*\*)?(?:$|[.:,!]| (?:[0-9]{4}-|\(|—|by\b|as\b|for\b|on\b))`)
 )
 
 func (r *Record) invalid(field, detail string) {
@@ -117,9 +127,10 @@ func (r *Record) readSource() []section {
 	for _, header := range lines[:i+4] {
 		r.Region = r.Region[len(header):]
 	}
-	normalized := bytes.ReplaceAll(r.Region, []byte("\r\n"), []byte("\n"))
-	r.RegionSHA256 = fmt.Sprintf("%x", sha256.Sum256(append(bytes.TrimRightFunc(normalized, unicode.IsSpace), '\n')))
-	return r.scanRegion(i + 5)
+	body := bytes.TrimRightFunc(r.Region, unicode.IsSpace)
+	normalized := bytes.ReplaceAll(body, []byte("\r\n"), []byte("\n"))
+	r.RegionSHA256 = fmt.Sprintf("%x", sha256.Sum256(append(normalized, '\n')))
+	return r.scanRegion(i+5, len(body))
 }
 
 func (r *Record) readFront(fields map[string]string) {
@@ -242,6 +253,9 @@ func (r *Record) compare(field string, a, b []string, origin string) {
 // Recognize explicit statements only. A keyword anywhere in the section is
 // merely check-adr's necessary condition, not evidence of a verdict.
 func verdict(line string, nested bool) decisionrecord.Status {
+	if rejectionRE.MatchString(line) {
+		return decisionrecord.StatusRejected
+	}
 	text := strings.TrimPrefix(line, "**")
 	if acceptedRE.MatchString(text) {
 		return decisionrecord.StatusAccepted
@@ -249,7 +263,7 @@ func verdict(line string, nested bool) decisionrecord.Status {
 	match := verdictRE.FindStringSubmatch(text)
 	// A nested alternative names an option. A heading alone cannot turn a
 	// rejection (including a reason or a final vote) into an alternative.
-	if match == nil || nested && alternativeRE.MatchString(text) {
+	if match == nil || nested && alternativeRE.MatchString(text) && !recordVoteRE.MatchString(text) {
 		return ""
 	}
 	switch v := decisionrecord.Status(strings.ToLower(match[1])); v {
@@ -304,7 +318,7 @@ var (
 // Recognize structured candidates before demanding exact punctuation.
 // Narrative mentions, including inline code in historical records, do not
 // assert a field. Never let a broken second entry make the first authoritative.
-func (r *Record) scanMetadata(h2, text string, line int) {
+func (r *Record) scanMetadata(h2, text, raw string, line int) {
 	if h2 != "Consequences" && h2 != "Record metadata" {
 		return
 	}
@@ -316,7 +330,7 @@ func (r *Record) scanMetadata(h2, text string, line int) {
 	if !structuredRE.MatchString(rest) {
 		return
 	}
-	e := MetadataEntry{Span: Span{line, line}, Raw: text, Class: Strict, Fields: map[string]MetadataField{}}
+	e := MetadataEntry{Span: Span{line, line}, Raw: raw, Class: Strict, Fields: map[string]MetadataField{}}
 	if h2 == "Record metadata" || marker == strings.TrimPrefix(metadataPrefix, "- ") {
 		e.Class = Noncanonical
 	}
@@ -328,6 +342,7 @@ func (r *Record) scanMetadata(h2, text string, line int) {
 }
 
 func (e *MetadataEntry) parseFields(rest string) {
+	first := make(map[string][]string, len(bodyKeys))
 	for i := 0; ; i++ {
 		pos := keyRE.FindStringIndex(rest)
 		if pos == nil || i >= len(bodyKeys) && strings.HasPrefix(rest, ".") {
@@ -371,7 +386,12 @@ func (e *MetadataEntry) parseFields(rest string) {
 			e.Class = InvalidMetadata
 			field.Uncertain = true
 		}
-		field.Conflict = field.Conflict || repeated && !slices.Equal(field.Values, values)
+		// Compare occurrences before concatenating their evidence.
+		if repeated {
+			field.Conflict = field.Conflict || !slices.Equal(first[key], values)
+		} else {
+			first[key] = values
+		}
 		field.Values = append(field.Values, values...)
 		e.Fields[key] = field
 	}
