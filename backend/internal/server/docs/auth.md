@@ -146,9 +146,9 @@ flake — it fails with the exact refresh command.
 
 ## Account-ownership authorization (ADR-057 / E44.5, #1829)
 
-Handler authorization is tenant-scoped through ONE centralized middleware layer
-(`middleware.go`), applied at route registration (`handlers.go`) — never
-scattered per-handler. `Identity.AccountID` is the caller's tenant workspace
+Run authorization uses the shared account policy in `middleware.go`. The route
+wrappers in `handlers.go` apply it before calling the handler when they can
+resolve the run. `Identity.AccountID` is the caller's tenant workspace
 account, populated on every auth path in `bearerAuth`: the cookie path from the
 session row's `account_id` (#1827); the api_token bearer path from the resolved
 token's `AccountID` (selected by `apitoken` `GetTokenByHash`); the `mcp:run`
@@ -176,9 +176,20 @@ encodes the operator's admin-vs-member founder decision, reviewable there):
 reset-branch, rebase-branch, reviews/reconcile, reviews/rerun, reap-failure, signing-key,
 deployment rollback, installation-token, mcp-token).
 
+**MCP token issuance (#6408).** Fall-through leaves ownership undecided.
+`handleIssueMCPToken` always reapplies `enforceAccount(adminWrite)` to the
+row it loads for scope selection and issuance. Even a successful wrapper
+lookup could have seen a different owner. A missing row returns `404
+run_not_found` and a failed read returns `500 internal_error`. Only a
+successfully resolved untenanted row permits a signed local request without
+an account. Cookie sessions can require a second role lookup and a role
+lookup failure returns `503 service_unavailable`. After authorization, every
+caller must still sign the exact body with the run key. Account denial stops
+before signature verification, stage reads, issuance and `mcp_token_issued`.
+
 **`enforceAccount` — two checks.** (1) OWNERSHIP (all tiers): a tenanted run
 (`AccountID != ""`) whose account disagrees with the caller's → `403
-account_forbidden`; an untenanted run (`AccountID == ""`, every row today) is
+account_forbidden`; an untenanted run (`AccountID == ""`) is
 allowed — the NULL-allow window #1830 closes once every row is populated. (2)
 COOKIE ROLE-BOUNDING (write tiers only, resolved OAuth cookie only:
 `SessionID != "" && TokenID == ""`): an empty `AccountID` on a write → `403
