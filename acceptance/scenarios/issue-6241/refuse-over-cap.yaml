@@ -2,13 +2,14 @@ id: scenario:issue-6241/refuse-over-cap
 statement: POST /v0/runs/{run_id}/plan-defects accepts valid reports exactly at either byte limit and refuses oversized reports without a receipt or truncation.
 verify_hint: On plan-defect-ready POST /v0/runs/{run_id}/plan-defects with 12,000 then 12,001 UTF-8 bytes in assumption, all other values small. Separately pad the original wire body with trailing spaces to 65,536 and 65,537 bytes. Expect 201 at each limit, then 413 plan_defect_field_too_large or 413 body_too_large respectively. Compare the actual transmitted byte counts. Use fresh attempts so the count ceiling never substitutes for a byte refusal. On refusal check absence of receipt and follow with an in-limit control on that same attempt.
 steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success. Use runs.target-run.run_id R and stages.implement S unless specified. GET /v0/stages/S and format dispatched_at in UTC RFC3339Nano. For each R POST {} to /v0/runs/R/signing-key. For each mint POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key, then send identical bytes with X-Fishhawk-Signature from signature to POST /v0/runs/R/mcp-token. Bound body {"stage_id":"<S>","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"}. For reports POST {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} with returned bearer to /v0/runs/R/plan-defects unless varied. Use compact UTF-8 JSON. Set assumption to 6000 é plus x then remove x. Separately pad the default body with trailing spaces to 65537 then 65536 bytes. Keep each pair on one attempt.
+steps_carried_from: head 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc recorded_at 2026-12-17T17:49:21Z
 assertions:
-    expected: 12000 decoded and 65536 wire bytes accepted. One extra byte at either limit returns 413 without receipt.
-    observed_at_record: 12001 decoded bytes (12142 wire) returned 413 plan_defect_field_too_large and 12000 (12141 wire) returned 201. Wire sizes 65537 and 65536 returned 413 body_too_large and 201. Neither refusal consumed capacity. Receipt sequences [290, 295].
+    expected: 12000 decoded and 65536 wire bytes accepted, one extra byte returns 413 without receipt.
+    observed_at_record: 12001 decoded bytes (12142 wire) 413 plan_defect_field_too_large, 12000 (12141 wire) 201. 65537 wire 413 body_too_large, 65536 wire 201.
     repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
-    recorded_at: 2026-12-17T17:49:21Z
+    head_sha: cb74a2829787e16dfdef798961b9a5976ccafc73
+    recorded_at: 2026-12-17T18:55:38Z

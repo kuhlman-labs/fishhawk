@@ -4,12 +4,12 @@ verify_hint: On plan-defect-ready send a bad path then the corrected report and 
 steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. First set path to ../file, then correct it and repeat valid POST. Mint again and replace evidence with [{"kind":"command","command":"probe","exit_status":0,"output_excerpt":""}]. GET /v0/stages/S. Seed a fresh run and report.
 steps_carried_from: head f6375828d1cedeb3e03caf44b41b1f9524eaa94e recorded_at 2026-12-17T16:41:07Z
 assertions:
-    expected: A refusal preserves capacity. After acceptance both repeat and fresh grant receive 422. Another stage accepts.
-    observed_at_record: 400 invalid path then 201, then two 422 plan_defect_budget_exhausted responses without receipts. Stage remained running. Fresh stage returned 201. Receipt sequences [258, 264].
+    expected: Invalid path preserves capacity, first report 201 then 422 across mints. Fresh stage 201.
+    observed_at_record: 400, 201, then two 422 plan_defect_budget_exhausted including a new grant. Stage running. Fresh stage 201.
     repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
-    recorded_at: 2026-12-17T17:49:21Z
+    head_sha: cb74a2829787e16dfdef798961b9a5976ccafc73
+    recorded_at: 2026-12-17T18:55:38Z

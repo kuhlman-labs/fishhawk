@@ -2,13 +2,14 @@ id: scenario:issue-6241/implement-can-report
 statement: On the untenanted preview POST /v0/runs/{run_id}/plan-defects with the current implement credential records a report against the approved artifact and identifies the stage, dispatch and signed starting commit without echoing evidence.
 verify_hint: On plan-defect-ready expect 201, positive sequence, exact stage_id, stage_attempt, plan_artifact_id and base_sha only. Compare against GET /v0/stages/{stage_id}, GET /v0/stages/{plan_stage_id}/artifacts items[].id and the plan_generated and approval_submitted entries on GET /v0/runs/{run_id}/audit. Check the plan stage succeeded, its matching plan_generated precedes approval_submitted in sequence, and implement stays running. Match the approved artifact ID via the generation event. No comparison uses ended_at. Repeat on a fresh seed with criterion_id run-readable instead of step and evidence [{"kind":"command","command":"probe","exit_status":0,"output_excerpt":""}]. Repeat with both targets and both items.
 steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success. Use runs.target-run.run_id R and stages.implement S unless specified. GET /v0/stages/S and format dispatched_at in UTC RFC3339Nano. For each R POST {} to /v0/runs/R/signing-key. For each mint POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key, then send identical bytes with X-Fishhawk-Signature from signature to POST /v0/runs/R/mcp-token. Bound body {"stage_id":"<S>","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"}. For reports POST {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} with returned bearer to /v0/runs/R/plan-defects unless varied. Report as given, then replace step with criterion_id run-readable and evidence with [{"kind":"command","command":"probe","exit_status":0,"output_excerpt":""}], then send both targets and both items. GET /v0/stages/{plan}, its /artifacts, /v0/runs/R/audit and /v0/stages/S. Match generated artifact ID and compare generation, approval and receipt sequences.
+steps_carried_from: head 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc recorded_at 2026-12-17T17:49:21Z
 assertions:
-    expected: Three 201 metadata-only receipts match signed context and approved generation. Implement remains running.
-    observed_at_record: Each receipt had only positive sequence, matching stage_id, stage_attempt, base_sha and plan_artifact_id. All three plans succeeded with generation before approval and implement still running. Receipt sequences [214, 219, 224].
+    expected: Three metadata-only 201 receipts match signed context and approved plan while implement stays running.
+    observed_at_record: All three 201 receipts contained only matching stage, dispatch, SHA, artifact and sequence. Succeeded plan, running implement. Generation, approval, report ['[170, 171, 174]', '[175, 176, 179]', '[180, 181, 184]']
     repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
-    recorded_at: 2026-12-17T17:49:21Z
+    head_sha: cb74a2829787e16dfdef798961b9a5976ccafc73
+    recorded_at: 2026-12-17T18:55:38Z

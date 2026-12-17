@@ -4,12 +4,12 @@ verify_hint: On plan-defect-ready sign two requests independently. Change only t
 steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. Independently sign a plan UUID substitution, a dispatch of 2001-01-01T00:00:00Z and a form omitting base_sha. Compare GET /v0/runs/R/audit?category=mcp_token_issued counts around each. Mint the correct form as control. On a fresh fixture also sign the timestamp with a redundant trailing fractional zero, then canonical RFC3339Nano.
 steps_carried_from: head f6375828d1cedeb3e03caf44b41b1f9524eaa94e recorded_at 2026-12-17T16:41:07Z
 assertions:
-    expected: Wrong stage and attempt return 409 without issuance, incomplete form 400 and correct form 201.
-    observed_at_record: Both mismatches returned 409 plan_defect_attempt_mismatch and missing SHA returned 400 validation_failed. No token or issuance change. Redundant fractional zero returned 409. Canonical forms returned 201.
+    expected: Wrong stage or dispatch 409 without issuance, missing field 400 and matching 201.
+    observed_at_record: Two 409 plan_defect_attempt_mismatch and one 400 validation_failed, no token or issuance. Matching mints 201. Redundant fractional zero returned 409.
     repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
-    recorded_at: 2026-12-17T17:49:21Z
+    head_sha: cb74a2829787e16dfdef798961b9a5976ccafc73
+    recorded_at: 2026-12-17T18:55:38Z

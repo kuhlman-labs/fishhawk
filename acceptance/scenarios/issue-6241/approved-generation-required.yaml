@@ -1,14 +1,14 @@
 id: scenario:issue-6241/approved-generation-required
 statement: A succeeded gateless plan with an artifact cannot stand in for an approved plan on POST /v0/runs/{run_id}/plan-defects.
 verify_hint: On plan-defect-ready compare POST /v0/runs/{run_id}/plan-defects with each run's own current scoped credential. Expect 201 for target-run and 409 plan_defect_plan_unavailable without a receipt for gateless-run. Inspect GET /v0/runs/{run_id}/audit for both. Require matching generation entries and a later approval_submitted only on the successful arm. Both bound mints must succeed first.
-steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success. Use runs.target-run.run_id R and stages.implement S unless specified. GET /v0/stages/S and format dispatched_at in UTC RFC3339Nano. For each R POST {} to /v0/runs/R/signing-key. For each mint POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key, then send identical bytes with X-Fishhawk-Signature from signature to POST /v0/runs/R/mcp-token. Bound body {"stage_id":"<S>","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"}. For reports POST {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} with returned bearer to /v0/runs/R/plan-defects unless varied. Use target-run and gateless-run from one seed, using ungated-implement and ungated-plan on the latter. Mint and report separately. GET /v0/stages/{plan}, its /artifacts, /v0/runs/R/audit and /v0/stages/S. Match generated artifact ID and compare generation, approval and receipt sequences.
+steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success. Select runs.target-run.run_id R and stages.implement S unless varied. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. POST {} to /v0/runs/R/signing-key once per run. For each mint POST exact bytes to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key, then POST identical bytes with signature in X-Fishhawk-Signature to /v0/runs/R/mcp-token. Default body {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"}. For reports POST {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} to /v0/runs/R/plan-defects with returned bearer unless varied. Use target-run and gateless-run from one fixture, selecting ungated-implement and ungated-plan for the latter. Mint both and report separately. GET /v0/stages/{plan}, its /artifacts, /v0/runs/R/audit and /v0/stages/S. Match artifact ID to plan_generated and compare generation, approval and receipt sequences.
 assertions:
-    expected: Only the approved plan permits 201. Gateless returns 409 plan_defect_plan_unavailable.
-    observed_at_record: Both mints returned 201 and both succeeded plans had generated artifacts. Only target had later approval and a 201 receipt. Gateless returned 409 plan_defect_plan_unavailable. Receipt sequences [208].
+    expected: Approved 201 and gateless 409 plan_defect_plan_unavailable despite a succeeded plan and artifact.
+    observed_at_record: Both mints 201. Approved sequences [164, 165, 169] with 201. Gateless generation [166] without approval returned 409 plan_defect_plan_unavailable.
     repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
-    recorded_at: 2026-12-17T17:49:21Z
+    head_sha: cb74a2829787e16dfdef798961b9a5976ccafc73
+    recorded_at: 2026-12-17T18:55:38Z

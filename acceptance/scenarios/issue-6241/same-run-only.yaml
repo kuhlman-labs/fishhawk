@@ -2,13 +2,14 @@ id: scenario:issue-6241/same-run-only
 statement: On an untenanted preview run POST /v0/runs/{run_id}/plan-defects returns 401 authentication_required without a bearer and 403 cross_run_plan_defect for another visible run's implement credential.
 verify_hint: Apply plan-defect-ready twice. Call POST /v0/runs/{run_id}/plan-defects for the second target-run with no bearer and then with the first run's implement bearer. Compare with the second run's own valid bearer. Require no receipt on either refusal and 201 with the second run's own credential.
 steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success. Use runs.target-run.run_id R and stages.implement S unless specified. GET /v0/stages/S and format dispatched_at in UTC RFC3339Nano. For each R POST {} to /v0/runs/R/signing-key. For each mint POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key, then send identical bytes with X-Fishhawk-Signature from signature to POST /v0/runs/R/mcp-token. Bound body {"stage_id":"<S>","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"}. For reports POST {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} with returned bearer to /v0/runs/R/plan-defects unless varied. Seed and mint twice. Report on second run anonymously, with first bearer and then second bearer.
+steps_carried_from: head 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc recorded_at 2026-12-17T17:49:21Z
 assertions:
     expected: Anonymous 401 authentication_required, foreign 403 cross_run_plan_defect, own 201.
-    observed_at_record: 401 authentication_required and 403 cross_run_plan_defect had no receipt. Own bearer received 201. Receipt sequences [329].
+    observed_at_record: 401 authentication_required and 403 cross_run_plan_defect without receipts, then own 201.
     repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
-    recorded_at: 2026-12-17T17:49:21Z
+    head_sha: cb74a2829787e16dfdef798961b9a5976ccafc73
+    recorded_at: 2026-12-17T18:55:38Z

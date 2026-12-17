@@ -4,12 +4,12 @@ verify_hint: On plan-defect-ready POST /v0/runs/{run_id}/mcp-token separately wi
 steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. Before bound mint sign zero bytes and {} independently. Match each token_id in GET /v0/runs/R/audit?category=mcp_token_issued and POST a report with each. Then mint complete context and report.
 steps_carried_from: head f6375828d1cedeb3e03caf44b41b1f9524eaa94e recorded_at 2026-12-17T16:41:07Z
 assertions:
-    expected: Both legacy forms mint ordinary implement grants only. Bound issuance and reporting remain available.
-    observed_at_record: Both 201 legacy grants carried only mcp:read and write:scope-amendments. Both reports returned 403 insufficient_scope. Bound mint and report returned 201. Receipt sequences [245].
+    expected: Zero bytes and {} grant ordinary implement scopes only. Full context still permits reporting.
+    observed_at_record: Both legacy mints 201 with mcp:read and write:scope-amendments, no reporting grant. Both reports 403 insufficient_scope. Bound mint and report 201.
     repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
-    recorded_at: 2026-12-17T17:49:21Z
+    head_sha: cb74a2829787e16dfdef798961b9a5976ccafc73
+    recorded_at: 2026-12-17T18:55:38Z
