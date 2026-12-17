@@ -421,7 +421,7 @@ func (id *defectIdentity) decisions(s PlanDefectSnapshot, gate PlanDefectGate, r
 		}
 		epoch = append(epoch, e)
 	}
-	generated, advanced := false, false
+	generated := false
 	counted := make(map[string]defectPredicate)
 	var matched []*audit.Entry
 	for _, e := range epoch {
@@ -469,13 +469,8 @@ func (id *defectIdentity) decisions(s PlanDefectSnapshot, gate PlanDefectGate, r
 			if d.Snapshot != nil || (d.Surface != approval.SurfaceAPI && (!gate.AllowComments || !comment)) {
 				return nil
 			}
-			advanced = true
-		} else {
-			reached, valid := d.quorum(e, gate.Approvals, counted)
-			if !valid {
-				return nil
-			}
-			advanced = advanced || reached
+		} else if !d.recordPredicate(e, gate.Approvals, counted) {
+			return nil
 		}
 		delete(votes, d.Approver)
 		id.pinEvent(e)
@@ -487,7 +482,7 @@ func (id *defectIdentity) decisions(s PlanDefectSnapshot, gate PlanDefectGate, r
 		id.Votes = append(id.Votes, vote)
 		matched = append(matched, e)
 	}
-	if len(votes) != 0 || !advanced {
+	if len(votes) != 0 || (gate.Approvals != nil && !defectQuorumReached(counted)) {
 		return nil
 	}
 	return matched
@@ -518,13 +513,12 @@ func (id *defectIdentity) priorVote(rows []*approval.Approval, d defectDecision)
 
 // Count only distinct humans on this generation. The recorded count can
 // include discarded generations because revisions reuse the stage UUID.
-// A later escalation can also make earlier membership evidence ambiguous.
-func (d defectDecision) quorum(e *audit.Entry, gate *spec.Approvals, counted map[string]defectPredicate) (reached, valid bool) {
+func (d defectDecision) recordPredicate(e *audit.Entry, gate *spec.Approvals, counted map[string]defectPredicate) bool {
 	var p defectPredicate
 	if d.Surface != approval.SurfaceAPI || json.Unmarshal(d.Snapshot, &p) != nil ||
 		p.Identity.Subject != d.Approver || p.Required <= 0 || (gate.Count != nil && p.Required < *gate.Count) ||
 		p.Eligible == nil || *p.Eligible < 0 || p.Reached == nil {
-		return false, false
+		return false
 	}
 	human := p.Class == "eligible" || (p.Class == "author" && !slices.Contains(gate.Not, "author"))
 	forgePredicate := gate.MinPermission != "" || gate.MemberOf != "" || p.MinPermission != "" || len(p.EscalatedMemberOf) > 0
@@ -534,19 +528,28 @@ func (d defectDecision) quorum(e *audit.Entry, gate *spec.Approvals, counted map
 	if eligible && *p.Eligible > 0 {
 		counted[d.Approver] = p
 	}
-	if !*p.Reached {
-		return false, true
-	}
-	if !eligible || *p.Eligible < p.Required {
-		return false, false
-	}
-	fresh := 0
-	for _, prior := range counted {
-		if prior.MinPermission == p.MinPermission && prior.MemberOf == p.MemberOf && slices.Equal(prior.EscalatedMemberOf, p.EscalatedMemberOf) {
-			fresh++
+	return !*p.Reached || (eligible && *p.Eligible >= p.Required)
+}
+
+// Votes commit before their audit entries. A reached snapshot can be
+// appended first, so check it against all matched votes under the same
+// membership requirements without reordering the decisions.
+func defectQuorumReached(counted map[string]defectPredicate) bool {
+	for _, p := range counted {
+		if !*p.Reached {
+			continue
+		}
+		fresh := 0
+		for _, vote := range counted {
+			if vote.MinPermission == p.MinPermission && vote.MemberOf == p.MemberOf && slices.Equal(vote.EscalatedMemberOf, p.EscalatedMemberOf) {
+				fresh++
+			}
+		}
+		if fresh >= p.Required {
+			return true
 		}
 	}
-	return fresh >= p.Required, true
+	return false
 }
 
 func defectAccount(account *uuid.UUID) string {

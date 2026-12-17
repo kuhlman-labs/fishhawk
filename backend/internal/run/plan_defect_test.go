@@ -176,6 +176,12 @@ func (f *defectFixture) generate(t *testing.T, body string) {
 
 func (f *defectFixture) vote(t *testing.T, subject string, required, eligible int, surface approval.Surface, delegated, old bool) {
 	t.Helper()
+	appendAudit := f.submitVote(t, subject, required, eligible, surface, delegated, old)
+	appendAudit()
+}
+
+func (f *defectFixture) submitVote(t *testing.T, subject string, required, eligible int, surface approval.Surface, delegated, old bool) func() {
+	t.Helper()
 	var comment *string
 	if surface == approval.SurfaceAPI {
 		comment = new("Reviewed the widget plan.")
@@ -210,7 +216,7 @@ func (f *defectFixture) vote(t *testing.T, subject string, required, eligible in
 	} else {
 		f.gate = f.transition(t, f.gate, run.StageStateSucceeded)
 	}
-	f.event(t, f.gate, "approval_submitted", kind, &subject, d)
+	return func() { f.event(t, f.gate, "approval_submitted", kind, &subject, d) }
 }
 
 func (f *defectFixture) issue(t *testing.T) {
@@ -254,7 +260,7 @@ func newDefect(t *testing.T, pool *pgxpool.Pool, mode string) *defectFixture {
 		if mode == "reply" {
 			surface = approval.SurfaceGitHubReplyComment
 		}
-	case "two", "mixed", "revised-two", "delegated-mixed":
+	case "two", "reached-first", "mixed", "revised-two", "delegated-mixed":
 		workflow = strings.Replace(workflow, "count: 1", "count: 2", 1)
 		required = 2
 	}
@@ -282,6 +288,11 @@ func newDefect(t *testing.T, pool *pgxpool.Pool, mode string) *defectFixture {
 		body = string(defectJSON(obj))
 	}
 	f.generate(t, body)
+	var delayedAudit func()
+	if mode == "reached-first" {
+		// The first voter observes one vote, then pauses before audit append.
+		delayedAudit = f.submitVote(t, "github:first", 2, 1, surface, false, false)
+	}
 	if mode == "two" || mode == "revised-two" {
 		f.vote(t, "github:first", 2, 1, surface, false, false)
 	}
@@ -289,6 +300,9 @@ func newDefect(t *testing.T, pool *pgxpool.Pool, mode string) *defectFixture {
 		f.vote(t, "agent:delegated", required, 0, surface, true, false)
 	}
 	f.vote(t, "github:reviewer", required, required, surface, mode == "delegated-legacy", false)
+	if delayedAudit != nil {
+		delayedAudit()
+	}
 	if surface == approval.SurfaceAPI {
 		f.gate = f.transition(t, f.gate, run.StageStateSucceeded)
 	}
@@ -406,7 +420,7 @@ func TestPlanDefectApprovalProof(t *testing.T) {
 			})
 		}
 	}
-	for _, mode := range []string{"api", "legacy", "two", "mixed", "revised-two", "delegated-mixed", "delegated-first", "delegated-legacy", "slash", "reply", "reaction", "revised", "inherited", "ended-before-submission", "ended-after-report-dispatch"} {
+	for _, mode := range []string{"api", "legacy", "two", "reached-first", "mixed", "revised-two", "delegated-mixed", "delegated-first", "delegated-legacy", "slash", "reply", "reaction", "revised", "inherited", "ended-before-submission", "ended-after-report-dispatch"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newDefect(t, pool, mode)
 			if strings.HasPrefix(mode, "ended-") {
@@ -436,7 +450,7 @@ func TestPlanDefectApprovalProof(t *testing.T) {
 						return errors.New("included earlier amendment")
 					}
 				}
-				if mode == "two" || mode == "revised-two" || mode == "delegated-first" {
+				if mode == "two" || mode == "reached-first" || mode == "revised-two" || mode == "delegated-first" {
 					if len(events) != 2 || events[0].Sequence >= events[1].Sequence {
 						return errors.New("lost ordered decisions")
 					}
@@ -571,6 +585,15 @@ func defectProofRefusals(t *testing.T, pool *pgxpool.Pool) {
 		snap := defectObject(d.Payload)["predicate_snapshot"].(map[string]any)
 		snap["count_eligible"] = 1
 		defectField(d, "predicate_snapshot", snap)
+		defectDenyProof(t, s, two.auth, run.ErrPlanDefectPlanUnavailable)
+	})
+	t.Run("reached-first-membership-mismatch", func(t *testing.T) {
+		two := newDefect(t, pool, "reached-first")
+		s := two.snapshot(t)
+		reached := s.Entries[1]
+		snap := defectObject(reached.Payload)["predicate_snapshot"].(map[string]any)
+		snap["min_permission"], snap["predicate_result"] = "write", "satisfied"
+		defectField(reached, "predicate_snapshot", snap)
 		defectDenyProof(t, s, two.auth, run.ErrPlanDefectPlanUnavailable)
 	})
 	// Each arm gets a private, fully joined snapshot. Keep the other
