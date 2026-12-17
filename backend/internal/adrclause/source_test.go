@@ -65,11 +65,52 @@ type verdictCase struct {
 
 // Shared with the projection tests. Insert each section immediately before
 // Consequences so the existing amendment and its citation stay intact.
-var outcomeCases = []verdictCase{
-	{"outcome reason", "### Outcome\n- Rejected because the evidence failed.", false},
-	{"outcome veto", "### Outcome\n- Rejected because the Captain vetoed ADR-003.", false},
-	{"outcome pair", "### Outcome\nRejected: a clear majority (three of four) and a formal veto (the Captain).", false},
-	{"outcome record", "### Outcome\nRejected: a majority vote (three of four reject ADR-003) and a Captain veto (final).", false},
+func outcomeCases() []verdictCase {
+	cases := []verdictCase{
+		{"outcome reason", "### Outcome\n- Rejected because the evidence failed.", false},
+		{"outcome veto", "### Outcome\n- Rejected because the Captain vetoed ADR-003.", false},
+		{"outcome pair", "### Outcome\nRejected: a clear majority (three of four) and a formal veto (the Captain).", false},
+		{"outcome record", "### Outcome\nRejected: a majority vote (three of four reject ADR-003) and a Captain veto (final).", false},
+		{"bare dash", "### Outcome\nRejected — the evidence failed.", false},
+		{"numbered veto", "### Outcome\n1. Rejected (Captain veto).", false},
+		{"final date", "### Outcome\n- **Final decision.** Rejected on 2026-12-17.", false},
+		{"update dash", "### Outcome\n**Update:** Rejected — evidence failed.", false},
+		{"bold evidence", "### Outcome\n- **Rejected** — evidence failed.", false},
+		{"withdraw", "### Outcome\nWe withdraw this decision.", false},
+		{"rescind", "### Outcome\nWe rescind this ADR.", false},
+		{"revoke", "### Outcome\nWe revoke this record.", false},
+		{"active", "### Outcome\nThe Captain rejected this ADR.", false},
+		{"passive", "### Outcome\nADR-003 is rejected.", false},
+		{"majority rejects", "### Outcome\nA majority rejects this ADR.", false},
+		{"named vote", "### Outcome\n**Outcome.** The Captain rejected ADR-003.", false},
+		{"direct ID", "### Outcome\nWe reject ADR-003.", false},
+		{"vote veto", "### Vote\nThe Captain vetoed this decision.", false},
+		{"review veto", "### Review\nThis record was vetoed.", false},
+		{"current ID", "### Storage\n- **Update:** We reject adr-003.", false},
+		{"other ID", "### Outcome\nWe reject ADR-004.", true},
+		{"longer ID", "### Outcome\nADR-0030 is rejected.", true},
+		{"other subject", "### Outcome\nThe Captain rejected ADR-004 in favor of ADR-003.", true},
+		{"alternative subject", "### Outcome\nWe reject the alternative in ADR-003.", true},
+		{"possessive", "### Outcome\nWe reject this ADR's alternative.", true},
+		{"other record label", "### Outcome\n- **ADR-004.** Rejected as unsafe.", true},
+		{"lettered option", "### Storage\n- **Rejected (a):** it duplicates data.", true},
+		{"styled sentence", "### Outcome\n- **We reject this ADR.** Evidence failed.", false},
+		{"styled reason", "### Review\n- **Rejected as unsafe.** Evidence failed.", false},
+		{"conditional suffix", "### Outcome\nWe reject ADR-003 if the vote fails.", true},
+		{"local choice", "### Storage\n- **Rejected** because it duplicates data.", true},
+		{"negative", "### Outcome\nThe Captain did not reject this ADR.", true},
+		{"negative passive", "### Outcome\nADR-003 is not rejected.", true},
+		{"conditional", "### Outcome\nIf we withdraw this decision, we must revisit storage.", true},
+		{"hypothetical", "### Outcome\nWe would reject ADR-003.", true},
+		{"quoted vote", "### Outcome\n> We reject ADR-003.\n“ADR-003 is rejected.”", true},
+	}
+	for _, prefix := range []string{"- Rejected", "1. Rejected", "**Update:** Rejected", "- **Rejected**"} {
+		for _, suffix := range []string{"— the evidence failed.", "(the Captain vetoed ADR-003).", "2026-12-17.", "on 2026-12-17.", "as unsafe.", "for lack of support."} {
+			line := prefix + " " + suffix
+			cases = append(cases, verdictCase{line, "### Outcome\n" + line, false})
+		}
+	}
+	return cases
 }
 
 func TestDecisionAlternatives(t *testing.T) {
@@ -183,7 +224,7 @@ func TestDecisionAlternatives(t *testing.T) {
 		{"choice details", choice + "**Mechanism.** Use one directory.\n1. Create it.\n" + options, true},
 		{"choices", choice + options, true},
 	}
-	for _, tc := range append(cases, outcomeCases...) {
+	for _, tc := range append(cases, outcomeCases()...) {
 		for _, order := range []string{"forward", "reverse"} {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
 				files := readExample(t)
@@ -385,6 +426,7 @@ func TestSourceIdentity(t *testing.T) {
 		{"decided", "accepted", "Decided 2026-12-13.", "accepted"},
 		{"adopt", "accepted", "Adopt option X.", "accepted"},
 		{"actual proposal", "proposed", "Proposed.", "proposed"},
+		{"withdrawal alone", "rejected", "We withdraw this decision.", "unknown"},
 		{"actual rejection", "rejected", "**Rejected**.", "rejected"},
 		{"record rejection", "rejected", "Rejected: the proposal lacks evidence.", "rejected"},
 		{"nested Decision rejection", "rejected", "Pending.\n### Decision addendum\nRejected: insufficient evidence.", "rejected"},

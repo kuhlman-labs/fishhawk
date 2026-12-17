@@ -273,7 +273,13 @@ func TestNestedVerdict(t *testing.T) {
 		for _, id := range []string{pack, legacy, store} {
 			assertStatusConflict(t, r.Paths[db].Clauses[id])
 		}
-		if r.Complete || r.Paths[db].Clauses[keep].State != Governing || r.Paths[db].Clauses[formatID].State != Governing {
+		for _, id := range []string{keep, formatID} {
+			c := r.Paths[db].Clauses[id]
+			if c.State != Governing || c.Citation == nil || c.Citation.ClauseID != id || c.Citation.Revision != exampleCommit {
+				t.Errorf("lost independent governing citation for %s: %+v", id, c)
+			}
+		}
+		if r.Complete {
 			t.Fatal("wrong status impact")
 		}
 	}
@@ -295,7 +301,7 @@ func TestNestedVerdict(t *testing.T) {
 		{"reuse", "### Storage\nRejected: reusing the `v1` format.", true},
 		{"choice", "## Decision addendum\n**Decided: the storage unit is the project.**\n**Rejected.**\n- **Per-user storage.** Duplicates data.\n- **One shared volume.** Couples projects.\n\n**Residuals.**\n- **Space.** Budget separately.", true},
 	}
-	for _, tc := range append(cases, outcomeCases...) {
+	for _, tc := range append(cases, outcomeCases()...) {
 		for _, order := range []string{"forward", "index", "events", "both"} {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
 				files := readExample(t)

@@ -47,6 +47,15 @@ type MetadataField struct {
 	Unknown, Uncertain, Conflict bool
 }
 
+const (
+	verdictEnd   = `(?:$|[.:,!]| (?:[0-9]{4}-|\(|—|by\b|as\b|for\b|on\b))`
+	rejectionEnd = `(?:\*\*)?(?:` + verdictEnd + `|;| because\b)`
+	// Capture only an explicit ID in the grammatical target position.
+	// An ID in a later explanation cannot identify the subject of the vote.
+	voteTarget = `(?:(?:this|the|our) (?:adr|record|decision)|(adr-[0-9]{3,}))`
+	voteEnd    = `(?:` + rejectionEnd + `| in its entirety\b)`
+)
+
 var (
 	filenameRE      = regexp.MustCompile(`^([0-9]{3,})-[a-z0-9]+(-[a-z0-9]+)*\.md$`)
 	bareToken       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/#-]*$`)
@@ -55,12 +64,18 @@ var (
 	acceptedRE      = regexp.MustCompile(`(?i)^(recorded [0-9]{4}-[0-9]{2}-[0-9]{2}|adopt option (?:\*\*)?[a-z0-9]+)\b`)
 	// A list marker or a styled label can introduce a verdict. Neither
 	// alone identifies the subject of that verdict.
-	listRE           = regexp.MustCompile(`^ *(?:[-*+]|[0-9]+[.)])[ \t]+`)
-	labelRE          = regexp.MustCompile(`^\*\*([^*]+?)(?:[.:]\*\*|\*\*[.:]?)[ \t]+`)
-	voteHeading      = regexp.MustCompile(`(?i)\b(outcome|vote|review|verdict|result|final decision|update)\b`)
-	recordVoteRE     = regexp.MustCompile(`(?i)\b(?:this|the) (?:adr|record|decision)(?:$|[^\w'’])`)
-	adrRefRE         = regexp.MustCompile(`\bADR-[0-9]{3,}\b`)
-	rejectionRE      = regexp.MustCompile(`(?i)^(?:we (?:reverse that decision and )?reject (?:this|the) (?:adr|record|decision)\b|rejected(?:\*\*)?(?:$|[.:;,!]| because\b| by\b))`)
+	listRE       = regexp.MustCompile(`^ *(?:[-*+]|[0-9]+[.)])[ \t]+`)
+	labelRE      = regexp.MustCompile(`^\*\*([^*]+?)(?:[.:]\*\*|\*\*[.:]?)[ \t]+`)
+	voteHeading  = regexp.MustCompile(`(?i)\b(outcome|vote|review|verdict|result|final decision|update)\b`)
+	recordVoteRE = regexp.MustCompile(`(?i)\b(?:this|the) (?:adr|record|decision)(?:$|[^\w'’])`)
+	adrRefRE     = regexp.MustCompile(`\bADR-[0-9]{3,}\b`)
+	// A styled "Rejected" is itself a verdict. "Rejected (a)" can
+	// instead be a local option label (063).
+	letteredOptionRE = regexp.MustCompile(`(?i)^rejected \([a-z0-9]\)$`)
+	rejectionRE      = regexp.MustCompile(`(?i)^rejected` + rejectionEnd)
+	activeVoteRE     = regexp.MustCompile(`(?i)^(?:we(?: reverse that decision and)?|(?:a|the) [a-z]+|captain|reviewers?) (?:reject(?:s|ed)?|veto(?:es|ed)?) ` + voteTarget + voteEnd)
+	passiveVoteRE    = regexp.MustCompile(`(?i)^` + voteTarget + ` (?:is|was|has been) (?:rejected|vetoed)` + voteEnd)
+	retractionRE     = regexp.MustCompile(`(?i)^we (?:withdraw|rescind|revoke) ` + voteTarget + voteEnd)
 	numberedOptionRE = regexp.MustCompile(`(?i)^rejected: option [a-z0-9]+\*\* `)
 	optionReasonRE   = regexp.MustCompile(`(?i)^rejected(?:\*\*)? because it\b`)
 	storageLabelRE   = regexp.MustCompile(`(?i)\bstorage$`)
@@ -71,7 +86,7 @@ var (
 	repoRE    = regexp.MustCompile(`(?i)^an? [\w-]+ repo$`)
 	pairRE    = regexp.MustCompile(`(?i)^an? ([*\w-]+(?: [*\w-]+)*) \([^()]+\),? and (an?|no) ([*\w-]+(?: [*\w-]+)*) \([^()]+\)\.?$`)
 	reuseRE   = regexp.MustCompile(`(?i)^reusing the \x60[^\x60]+\x60(?: format| plan artifact(?:\. Its shape \([^)]+\) [^.]+)?)?\.?$`)
-	verdictRE = regexp.MustCompile(`(?i)^(accepted|approved|ratified|decided|adopted|proposed|rejected|superseded)(?:\*\*)?(?:$|[.:,!]| (?:[0-9]{4}-|\(|—|by\b|as\b|for\b|on\b))`)
+	verdictRE = regexp.MustCompile(`(?i)^(accepted|approved|ratified|decided|adopted|proposed|superseded)(?:\*\*)?` + verdictEnd)
 )
 
 func (r *Record) invalid(field, detail string) {
@@ -254,6 +269,21 @@ func (r *Record) compare(field string, a, b []string, origin string) {
 	r.Findings = append(r.Findings, f)
 }
 
+func sentenceVote(text, id string) decisionrecord.Status {
+	targetsRecord := func(re *regexp.Regexp) bool {
+		m := re.FindStringSubmatch(text)
+		return m != nil && (m[1] == "" || strings.EqualFold(m[1], id))
+	}
+	if targetsRecord(retractionRE) {
+		// Withdrawal disputes acceptance without proving rejection.
+		return decisionrecord.StatusUnknown
+	}
+	if targetsRecord(activeVoteRE) || targetsRecord(passiveVoteRE) {
+		return decisionrecord.StatusRejected
+	}
+	return ""
+}
+
 // Recognize explicit statements only. A keyword anywhere in the section is
 // merely check-adr's necessary condition, not evidence of a verdict.
 func verdict(line, id, optionHeading string, outcome, preference bool) decisionrecord.Status {
@@ -266,12 +296,23 @@ func verdict(line, id, optionHeading string, outcome, preference bool) decisionr
 	text := strings.TrimPrefix(line, listRE.FindString(line))
 	listed := text != line
 	label := ""
-	if m := labelRE.FindStringSubmatch(text); m != nil && !rejectionRE.MatchString(strings.TrimPrefix(text, "**")) {
-		label = m[1]
-		text = text[len(m[0]):]
+	if m := labelRE.FindStringSubmatch(text); m != nil {
+		if v := sentenceVote(m[1], id); v != "" {
+			return v
+		}
+		if !rejectionRE.MatchString(m[1]) || listed && !outcome && letteredOptionRE.MatchString(m[1]) {
+			label = m[1]
+			text = text[len(m[0]):]
+		}
 	}
 	text = strings.TrimPrefix(text, "**")
+	if v := sentenceVote(text, id); v != "" {
+		return v
+	}
 	if rejectionRE.MatchString(text) {
+		if ref := strings.ToUpper(label); recordIDPattern.MatchString(ref) && ref != id {
+			return ""
+		}
 		if !outcome && !strings.EqualFold(label, "decision") && !voteHeading.MatchString(label) && !recordVoteRE.MatchString(line) &&
 			!slices.Contains(adrRefRE.FindAllString(strings.ToUpper(line), -1), id) {
 			// Explicitly numbered option labels also occur before the
@@ -288,7 +329,7 @@ func verdict(line, id, optionHeading string, outcome, preference bool) decisionr
 		return ""
 	}
 	switch v := decisionrecord.Status(strings.ToLower(match[1])); v {
-	case decisionrecord.StatusProposed, decisionrecord.StatusRejected, decisionrecord.StatusSuperseded:
+	case decisionrecord.StatusProposed, decisionrecord.StatusSuperseded:
 		return v
 	default:
 		return decisionrecord.StatusAccepted
