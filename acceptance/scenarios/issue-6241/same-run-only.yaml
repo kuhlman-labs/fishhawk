@@ -1,13 +1,14 @@
 id: scenario:issue-6241/same-run-only
 statement: On an untenanted preview run POST /v0/runs/{run_id}/plan-defects returns 401 authentication_required without a bearer and 403 cross_run_plan_defect for another visible run's implement credential.
 verify_hint: Apply plan-defect-ready twice. Call POST /v0/runs/{run_id}/plan-defects for the second target-run with no bearer and then with the first run's implement bearer. Compare with the second run's own valid bearer. Require no receipt on either refusal and 201 with the second run's own credential.
-steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. Seed and mint twice. POST to second run anonymously, with first bearer, then with second bearer.
+steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success. Use runs.target-run.run_id R and stages.implement S unless specified. GET /v0/stages/S and format dispatched_at in UTC RFC3339Nano. For each R POST {} to /v0/runs/R/signing-key. For each mint POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key, then send identical bytes with X-Fishhawk-Signature from signature to POST /v0/runs/R/mcp-token. Bound body {"stage_id":"<S>","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"}. For reports POST {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} with returned bearer to /v0/runs/R/plan-defects unless varied. Seed and mint twice. Report on second run anonymously, with first bearer and then second bearer.
 assertions:
-    expected: 401 authentication_required anonymously, 403 cross_run_plan_defect for another run and 201 for own bearer
-    observed_at_record: 401 authentication_required and 403 cross_run_plan_defect without receipts, then 201 for the matching bearer.
+    expected: Anonymous 401 authentication_required, foreign 403 cross_run_plan_defect, own 201.
+    observed_at_record: 401 authentication_required and 403 cross_run_plan_defect had no receipt. Own bearer received 201. Receipt sequences [329].
+    repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: f6375828d1cedeb3e03caf44b41b1f9524eaa94e
-    recorded_at: 2026-12-17T16:41:07Z
+    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
+    recorded_at: 2026-12-17T17:49:21Z

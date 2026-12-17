@@ -1,13 +1,14 @@
 id: scenario:issue-6241/refuse-over-cap
 statement: POST /v0/runs/{run_id}/plan-defects accepts valid reports exactly at either byte limit and refuses oversized reports without a receipt or truncation.
 verify_hint: On plan-defect-ready POST /v0/runs/{run_id}/plan-defects with 12,000 then 12,001 UTF-8 bytes in assumption, all other values small. Separately pad the original wire body with trailing spaces to 65,536 and 65,537 bytes. Expect 201 at each limit, then 413 plan_defect_field_too_large or 413 body_too_large respectively. Compare the actual transmitted byte counts. Use fresh attempts so the count ceiling never substitutes for a byte refusal. On refusal check absence of receipt and follow with an in-limit control on that same attempt.
-steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. Set assumption to 6000 é characters plus x then remove x. Separately pad compact UTF-8 JSON with trailing spaces to 65537 then 65536 bytes. Use same attempt after each refusal.
+steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success. Use runs.target-run.run_id R and stages.implement S unless specified. GET /v0/stages/S and format dispatched_at in UTC RFC3339Nano. For each R POST {} to /v0/runs/R/signing-key. For each mint POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key, then send identical bytes with X-Fishhawk-Signature from signature to POST /v0/runs/R/mcp-token. Bound body {"stage_id":"<S>","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"}. For reports POST {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} with returned bearer to /v0/runs/R/plan-defects unless varied. Use compact UTF-8 JSON. Set assumption to 6000 é plus x then remove x. Separately pad the default body with trailing spaces to 65537 then 65536 bytes. Keep each pair on one attempt.
 assertions:
-    expected: 12000 decoded bytes and 65536 wire bytes accepted, one extra byte refused with specific 413 and no slot consumed
-    observed_at_record: 12001 decoded bytes gave 413 plan_defect_field_too_large. 65537 transmitted bytes gave 413 body_too_large. Neither issued a receipt. Same-attempt controls at 12000 and 65536 returned 201.
+    expected: 12000 decoded and 65536 wire bytes accepted. One extra byte at either limit returns 413 without receipt.
+    observed_at_record: 12001 decoded bytes (12142 wire) returned 413 plan_defect_field_too_large and 12000 (12141 wire) returned 201. Wire sizes 65537 and 65536 returned 413 body_too_large and 201. Neither refusal consumed capacity. Receipt sequences [290, 295].
+    repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: f6375828d1cedeb3e03caf44b41b1f9524eaa94e
-    recorded_at: 2026-12-17T16:41:07Z
+    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
+    recorded_at: 2026-12-17T17:49:21Z

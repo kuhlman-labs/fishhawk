@@ -2,12 +2,14 @@ id: scenario:issue-6241/implement-only-grant
 statement: Plan and review stages cannot acquire write:plan-defects or file a report with an ordinary bearer on their own run.
 verify_hint: On trace-upload-target use the dispatched target-run plan, and separately on plan-defect-ready use review-run's running review. GET /v0/stages/{stage_id} must show that type, executing state and stamp. Sign the full body for that exact run/stage/stamp with forty ones as base_sha, compare POST /v0/runs/{run_id}/mcp-token with the same form on a running implement. Require 409 plan_defect_attempt_mismatch, no token and unchanged mcp_token_issued count for each ineligible stage, 201 for the implement control. Separately sign {} on that plan and that review, require 201 and find each token_id in GET /v0/runs/{run_id}/audit?category=mcp_token_issued with ordinary scopes including write:messages and without write:plan-defects. Use each ordinary bearer on its own run for a valid POST /v0/runs/{run_id}/plan-defects. Require 403 insufficient_scope before any plan lookup. Confirm the implement control can file for 201.
 steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. First use trace-upload-target target-run stages.plan, then plan-defect-ready review-run stages.review. For each compare GET /v0/runs/R/audit?category=mcp_token_issued before and after bound request. Sign {} separately, match token_id and scopes and try reporting on its run. Test bound implement control.
+steps_carried_from: head f6375828d1cedeb3e03caf44b41b1f9524eaa94e recorded_at 2026-12-17T16:41:07Z
 assertions:
-    expected: Plan and review bound requests return 409 without issuance, ordinary grants allow messages but reporting returns 403. Implement can report.
-    observed_at_record: Plan and review each gave 409 plan_defect_attempt_mismatch with unchanged issuance counts. Both ordinary 201 grants included write:messages without reporting and returned 403 insufficient_scope. Implement minted and filed with 201.
+    expected: Plan and review cannot mint reporting grants or report with ordinary tokens. Implement can.
+    observed_at_record: Dispatched plan and running review each returned 409 plan_defect_attempt_mismatch with unchanged issuance history. Signed {} issued mcp:read and write:messages only. Both reports got 403 insufficient_scope. Implement mint and report returned 201. Receipt sequences [238].
+    repro_handle: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} per independent success
 origin:
     issue: 6241
     pr: 6398
     run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
-    head_sha: f6375828d1cedeb3e03caf44b41b1f9524eaa94e
-    recorded_at: 2026-12-17T16:41:07Z
+    head_sha: 7c4e0b3101f18de9b8d8d19b54dbdfefd39723fc
+    recorded_at: 2026-12-17T17:49:21Z
