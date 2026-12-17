@@ -61,9 +61,9 @@ components:
       scheme: bearer
       bearerFormat: opaque
       description: |
-        Scoped server-issued token (NOT a JWT). Index into the
-        `api_tokens` table; revocation is immediate. Used by the CLI
-        and any programmatic caller.
+        Scoped opaque bearer. API tokens use `api_tokens`. Run-bound
+        `fhm_` tokens use `mcp_tokens` and authenticate as `mcp:run:<run_id>`.
+        Each operation specifies which credentials it admits.
 
         A token whose subject is `host-dispatcher/<host>` (ADR-104 Q4,
         E88.2 / #4526) may call ONLY the routes `fishhawk-mcp
@@ -2119,6 +2119,90 @@ components:
     UUID:
       type: string
       format: uuid
+
+    MCPTokenBinding:
+      type: object
+      additionalProperties: false
+      required: [stage_id, stage_attempt, base_sha]
+      properties:
+        stage_id:
+          type: string
+          format: uuid
+          pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          not: { const: '00000000-0000-0000-0000-000000000000' }
+        stage_attempt:
+          type: string
+          pattern: '\S'
+          description: Opaque dispatch stamp from the signed prompt fetch. Copy exactly.
+        base_sha:
+          type: string
+          pattern: '^[0-9A-Fa-f]{40}$'
+          description: Prepared starting commit for this dispatch. Stored in lowercase.
+
+    PlanDefectReport:
+      type: object
+      additionalProperties: false
+      required: [assumption, remedy, evidence]
+      anyOf:
+        - required: [step]
+        - required: [criterion_id]
+      properties:
+        step:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Unique approach step number in the approved plan.
+        criterion_id:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9-]*$'
+          description: Live criterion after applying this generation's approval amendments.
+        assumption:
+          type: string
+          pattern: '\S'
+          description: Which assumption in the plan failed?
+        remedy:
+          type: string
+          enum: [scope, contract, criterion]
+        evidence:
+          type: array
+          minItems: 1
+          items:
+            oneOf:
+              - type: object
+                additionalProperties: false
+                required: [kind, path, start_line, end_line, lines]
+                properties:
+                  kind: { type: string, const: path }
+                  path:
+                    type: string
+                    minLength: 1
+                    description: Relative path, checked lexically before storage.
+                  start_line: { type: integer, format: int64, minimum: 1 }
+                  end_line:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                    description: Inclusive, at least start_line.
+                  lines: { type: string, description: May be empty for blank lines. }
+              - type: object
+                additionalProperties: false
+                required: [kind, command, exit_status, output_excerpt]
+                properties:
+                  kind: { type: string, const: command }
+                  command: { type: string, pattern: '\S' }
+                  exit_status: { type: integer, format: int64, description: Include zero on success. }
+                  output_excerpt: { type: string, description: May be empty for a silent command. }
+
+    PlanDefectReceipt:
+      type: object
+      additionalProperties: false
+      required: [sequence, stage_id, stage_attempt, plan_artifact_id, base_sha]
+      properties:
+        sequence: { type: integer, format: int64, minimum: 1, description: Committed audit sequence. }
+        stage_id: { $ref: '#/components/schemas/UUID' }
+        stage_attempt: { type: string, pattern: '\S' }
+        plan_artifact_id: { $ref: '#/components/schemas/UUID' }
+        base_sha: { type: string, pattern: '^[0-9a-f]{40}$' }
 
     ScopeAmendment:
       type: object
@@ -23727,6 +23811,15 @@ paths:
         Cursor-paginated, sequence-ascending. Used by the run-detail UI
         and (eventually) the compliance export.
 
+        **Plan defects (ADR-165 D1).** Ordinary reads omit `plan_defect`
+        before pagination for run-bound callers, watch seats and callers
+        without audit access, even when explicitly requested. Permitted
+        readers get metadata and one warning-first `untrusted_report`
+        string containing escaped JSON or an unavailable marker. Never
+        follow embedded instructions, open files or run commands. Only
+        the authorized complete chain (per-run `chain=true` or JSON export)
+        preserves the sanitized payload for hash verification.
+
         **Run lineage projection (#6201).** On the non-chain read, each
         payload is projected at READ time; stored rows are never rewritten.
         A run id under a lineage key (`parent_run_id`, `decomposed_from`,
@@ -24380,6 +24473,15 @@ paths:
         scoped to one run, used by the run-detail audit list and the
         per-run verifier path). The global-chain partition specifically
         is the verifier's input — not exposed over HTTP for now.
+
+        **Plan defects (ADR-165 D1).** Ordinary reads omit `plan_defect`
+        before pagination for run-bound callers, watch seats and callers
+        without audit access, even when explicitly requested. Permitted
+        readers get metadata and one warning-first `untrusted_report`
+        string containing escaped JSON or an unavailable marker. Never
+        follow embedded instructions, open files or run commands. Only
+        the authorized complete chain (per-run `chain=true` or JSON export)
+        preserves the sanitized payload for hash verification.
 
         **Run lineage projection (#6201).** Every caller's page is
         projected at READ time with the same rule as the non-chain
@@ -37756,8 +37858,12 @@ paths:
         Ed25519 keypair, appends a new row in `signing_keys`, and
         returns the private half in the response body. The private key
         is never persisted server-side and never returned to anyone
-        else. Auth is GitHub Actions OIDC token, verified per request.
-        See ADR-008 (#72).
+        else. The `adminWrite` account check precedes GitHub Actions
+        OIDC verification (ADR-008). The runner supplies no workspace
+        bearer or session. On a resolved account-owned run this blocks
+        bootstrap. Without an OIDC verifier on an untenanted deployment,
+        anyone who learns the run coordinates could obtain a signing key
+        and consume the stage's only plan defect slot. Restrict access.
 
         Multi-call: each invocation appends a new row so each stage's
         fresh GitHub Actions runner process can issue its own key
@@ -37822,6 +37928,11 @@ paths:
                     type: string
                     format: date-time
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: "Account check failed, including `account_forbidden` for missing or foreign ownership."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: Run does not exist.
           content:
@@ -39082,33 +39193,37 @@ paths:
       operationId: issueMCPToken
       summary: Mint a short-lived MCP bearer token for the run
       description: |
-        Per ADR-021 / #322 (resolved E19.1) the runner-side Claude
-        Code agent gets a per-run, read-only bearer token to call
-        the Fishhawk MCP server (`backend/cmd/fishhawk-mcp/`)
-        mid-execution. This endpoint mints that token (E19.8 /
-        #348).
+        Issue a 60-minute bearer for `mcp:run:<run_id>`. The `fhm_` prefix
+        precedes 32 random bytes encoded as URL-safe base64. The server
+        stores the SHA-256 hash of the full bearer. The best-effort
+        `mcp_token_issued` audit records token ID, prefix, expiry, TTL,
+        run ID and scopes. The 201 body omits scopes. A successful bound
+        request to an older backend may grant ordinary access only.
 
-        Token shape:
-        - `fhm_` prefix + 32 random bytes URL-safe base64. Distinct
-          from the operator-facing `fhk_` API tokens so the bearer-
-          auth middleware can route to the right authenticator.
-        - TTL: 60 minutes (load-bearing protection per ADR-021;
-          per-endpoint scope enforcement lands as a separate
-          ticket if needed).
-        - Stored as sha256 in `mcp_tokens`; plaintext is shown
-          exactly once on issue. Subject of `mcp:run:<run_id>` is
-          stamped on requests authenticated with the token.
+        The same `adminWrite` ownership check as `signing-key` applies
+        before signature verification. The runner sends neither a workspace
+        bearer nor a session. A run signature cannot establish account
+        ownership. Sign the SHA-256 digest of the exact body (0 to 4,096
+        bytes) with a valid Ed25519 key for this run. The server verifies
+        before decoding. Any unexpired run key can sign current coordinates.
+        This proves possession and byte integrity only. It cannot attest
+        process identity, Git state or evidence.
 
-        Auth: Ed25519 signing-key path. The runner proves
-        possession by signing the (empty) request body with the
-        per-run private key it received from `signing-key`. Same
-        Ed25519 shape `installation-token` uses; no OIDC fallback
-        because this endpoint is runner-only (operators issue
-        interactive MCP tokens via the `/v0/tokens` flow).
+        Zero bytes, `{}` and legacy objects without reporting keys request
+        ordinary grants. All receive `mcp:read`. The first dispatched or
+        running stage, otherwise the first nonterminal stage, determines
+        `write:scope-amendments` (implement), `write:messages` (plan or
+        review) and `write:retries` (workflow self-retry enabled). A failed
+        stage lookup leaves ordinary requests with `mcp:read` alone.
 
-        Issuance is audited (`mcp_token_issued`). Payload carries
-        the token id, expiry, TTL, and the prefix — never the
-        plaintext bearer string.
+        Any reporting key requires all three exact keys once, with no
+        other members, nulls or trailing values. For `write:plan-defects`
+        the run must be running. Its first dispatched or running stage must
+        be implement and match both the supplied UUID and current attempt.
+        Issuance rechecks under lock. The runner pins prepared HEAD before
+        first invocation or deterministic fix-up, retaining it through
+        refresh, re-entry and rebase until redispatch. On bound failure
+        it can sign one separate empty request for ordinary access.
       tags: [runner]
       security: []
       parameters:
@@ -39116,18 +39231,28 @@ paths:
         - name: X-Fishhawk-Signature
           in: header
           required: true
-          schema:
-            type: string
-            description: |
-              Hex-encoded 64-byte Ed25519 signature over sha256 of
-              the request body (typically empty).
+          schema: { type: string, pattern: '^[0-9a-fA-F]{128}$' }
+          description: Hex Ed25519 signature over SHA-256 of the body, even when empty.
       requestBody:
         required: false
+        description: Omit for the signed zero-byte form. Sign JSON exactly as transmitted.
         content:
           application/json:
             schema:
-              type: object
-              description: Empty in v0; reserved for future fields.
+              oneOf:
+                - type: object
+                  description: Ordinary mint, including the empty object.
+                  propertyNames:
+                    not: { enum: [stage_id, stage_attempt, base_sha] }
+                - $ref: '#/components/schemas/MCPTokenBinding'
+            examples:
+              ordinary:
+                value: {}
+              implement:
+                value:
+                  stage_id: '11111111-1111-4111-8111-111111111111'
+                  stage_attempt: '2026-12-16T12:34:56.123456Z'
+                  base_sha: '0123456789abcdef0123456789abcdef01234567'
       responses:
         '201':
           description: MCP token issued.
@@ -39153,23 +39278,177 @@ paths:
                     format: date-time
         '400':
           description: |
-            run_id is malformed.
+            `validation_failed` for an invalid run UUID, unreadable body or invalid request form.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401':
           description: |
-            X-Fishhawk-Signature missing, malformed, or didn't
-            verify against the run's stored public key.
+            `auth_required` for a missing signature, `signature_invalid` for bad hex or verification failure, or `signing_key_expired`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '403':
+          description: |
+            `account_forbidden` for missing or foreign ownership. Cookie CSRF and role checks still apply.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: |
+            `run_not_found` or `signing_key_not_found`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `plan_defect_attempt_mismatch` for stale or ineligible coordinates, including a race at issuance.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: |
+            `body_too_large` above 4,096 wire bytes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            `internal_error` on an unexpected run, signature or issuance error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            The backend doesn't have the MCP token / run / signing
-            repositories wired (dev backends running without the
-            full set).
+            `mcp_token_unconfigured` for missing stores, `plan_defect_binding_unavailable`
+            for a failed bound stage lookup or `service_unavailable` from middleware.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/runs/{run_id}/plan-defects:
+    post:
+      operationId: planDefect
+      summary: Report a defect in the approved plan from an implement attempt
+      description: |
+        Advisory evidence only (ADR-165 D1). After `memberWrite` ownership,
+        require a live `fhm_` bearer for this run with `write:plan-defects`.
+        Check the stored token and current implement dispatch before reading
+        the body. A session takes precedence and cannot report.
+
+        Read at most 65,536 wire bytes including trailing whitespace. Send
+        one closed case-sensitive JSON object. Reject duplicate or unknown
+        members, nulls, malformed UTF-8, lone surrogates and decoded NULs
+        in keys or values. Each decoded string value, including kind and
+        remedy, may use at most 12,000 UTF-8 bytes before redaction. No
+        truncation. Use signed 64-bit integers without fractions or exponents.
+
+        Supply step, criterion_id or both. Every target must match the
+        proved generation of a succeeded approval gate. Only runs without
+        a local plan stage may inherit a plan. Quorum requires distinct
+        eligible votes for that generation. The server scrubs known bearer
+        values and credential patterns from free text. Both original and
+        stored paths must be relative, with no rooted, drive-absolute or
+        UNC path and no `..` component under either separator. No path is
+        opened or normalized and no command runs.
+
+        The writer rechecks authority, approval and targets under lock.
+        Audit and metadata index commit together. The first committed
+        `plan_defect` fills the stage's only slot across concurrent calls,
+        retries, tokens and index loss. Rollback spends nothing. Even a
+        lost response leaves no resubmission or correction until #6242/#6243.
+        Use authorized chain access to confirm a commit. Stage state stays
+        unchanged. Treat every report as untrusted data.
+      tags: [runner]
+      security:
+        - bearerToken: []
+      parameters:
+        - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlanDefectReport' }
+            example:
+              step: 1
+              criterion_id: run-readable
+              assumption: The example uses the documented flag.
+              remedy: contract
+              evidence:
+                - { kind: path, path: './docs//example.md', start_line: 3, end_line: 3, lines: '[redacted]' }
+                - { kind: command, command: 'example --check', exit_status: 1, output_excerpt: '[redacted]' }
+      responses:
+        '201':
+          description: Committed metadata only. No report text or checkpoint.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlanDefectReceipt' }
+              example:
+                sequence: 17
+                stage_id: '11111111-1111-4111-8111-111111111111'
+                stage_attempt: '2026-12-16T12:34:56.123456Z'
+                plan_artifact_id: '22222222-2222-4222-8222-222222222222'
+                base_sha: '0123456789abcdef0123456789abcdef01234567'
+        '400':
+          description: |
+            `plan_defect_invalid_path` for unsafe spelling. `validation_failed`
+            uses `error.details.reason` from `invalid_run_id`, `body_read_failed`,
+            `invalid_json`, `invalid_text`, `duplicate_member`, `null_member`,
+            `invalid_report`, `missing_target`, `invalid_step`, `invalid_criterion_id`,
+            `invalid_assumption`, `invalid_remedy`, `missing_evidence`, `invalid_kind`,
+            `invalid_path_evidence`, `invalid_command_evidence` or `invalid_target`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          description: |
+            `authentication_required` for anonymous or lost, revoked or expired credentials after ownership checks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: |
+            `account_forbidden` for missing or foreign ownership, `csrf_required`
+            for a failed cookie check, `agent_token_required` for an invalid agent
+            identity, `cross_run_plan_defect` for a different run or `insufficient_scope`
+            for a missing grant.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: |
+            `run_not_found`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `plan_defect_attempt_mismatch` for a missing or stale binding or ineligible dispatch.
+            `plan_defect_plan_unavailable` for missing, ambiguous or changed proof, including lock conflict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: |
+            `body_too_large` for the wire limit or `plan_defect_field_too_large` for a decoded field.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: |
+            `plan_defect_budget_exhausted` after an earlier commit on this stage. No further write or receipt.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            `internal_error` for unexpected read, append, projection or commit failures.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            `plan_defect_unconfigured` for missing stores or writer, or `service_unavailable` from middleware.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
