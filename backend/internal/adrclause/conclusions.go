@@ -112,9 +112,8 @@ func (s *scope) dependencies() map[triple]Markers {
 				continue
 			}
 			c.Dependencies = append(c.Dependencies, need)
-			if e.Kind == "incorporates" {
-				s.uses[need] = append(s.uses[need], owner)
-			} else {
+			s.uses[need] = append(s.uses[need], owner)
+			if e.Kind != "incorporates" {
 				c.Changes = append(c.Changes, e)
 			}
 		}

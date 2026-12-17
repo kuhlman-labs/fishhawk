@@ -1003,6 +1003,18 @@ func testLostDeclaration(t *testing.T) {
 }
 
 func testQualifierUse(t *testing.T) {
+	testQualifierRelationship(t, "incorporates", legacy)
+	for _, kind := range []string{"amends", "supersedes"} {
+		for _, target := range []string{keep, "ADR-004.inspect"} {
+			t.Run(kind+"/"+target, func(t *testing.T) {
+				testQualifierRelationship(t, kind, target)
+			})
+		}
+	}
+}
+
+func testQualifierRelationship(t *testing.T, kind, target string) {
+	const source = "policy/log/001-store.md"
 	for _, qualifier := range []string{online, offline} {
 		for _, visible := range []bool{false, true} {
 			for _, order := range []string{"forward", "index", "events", "both"} {
@@ -1014,12 +1026,18 @@ func testQualifierUse(t *testing.T) {
 						replaceFile(t, files, storeFile, "elsewhere/**", "src/**")
 					}
 					files[targetFile] = readExample(t)[targetFile]
-					replaceFile(t, files, targetFile, `"relationships": []`, `"relationships": [
-						{"id":"ADR-002.use","kind":"incorporates","from":"ADR-002.legacy","to":"`+qualifier+`"},
-						{"id":"ADR-002.further","kind":"incorporates","from":"ADR-002.keep","to":"ADR-002.legacy"}]`)
+					if kind == "incorporates" {
+						replaceFile(t, files, targetFile, `"relationships": []`, `"relationships": [
+							{"id":"ADR-002.use","kind":"incorporates","from":"ADR-002.legacy","to":"`+qualifier+`"},
+							{"id":"ADR-002.further","kind":"incorporates","from":"ADR-002.keep","to":"ADR-002.legacy"}]`)
+					} else {
+						replaceFile(t, files, source, kind+": [];", kind+`: ["`+clauseOwner(target)+`"];`)
+						edge := fmt.Sprintf(`{"id":"ADR-001.use","kind":"%s","from":"%s","to":"%s"}`, kind, qualifier, target)
+						replaceFile(t, files, storeFile, `"relationships": []`, `"relationships": [`+edge+`]`)
+					}
 					files[toolsFile] = bytes.ReplaceAll(files[toolsFile], []byte("tools/**"), []byte("src/**"))
 					p := changeProof(t, files)
-					replaceProof(p, "ADR-001", nil, files[storeFile])
+					replaceProof(p, "ADR-001", files[source], files[storeFile])
 					replaceProof(p, "ADR-004", nil, files[toolsFile])
 					if order == "index" || order == "both" {
 						reverseIndex(t, files)
@@ -1031,15 +1049,28 @@ func testQualifierUse(t *testing.T) {
 					q := r.Paths[db]
 					c := q.Clauses
 					l := wantLead(t, r.Report, "supersedes", "ADR-003", "ADR-001", Supported)
-					if !slices.Contains(r.Report.Unexplained, l) || (c[store] != nil) != visible || c[formatID] != nil || !slices.Equal(c[legacy].Dependencies, []string{qualifier}) || !slices.Equal(c[keep].Dependencies, []string{legacy}) || c["ADR-004.inspect"].State != Governing {
-						t.Fatalf("wrong qualifier use or independent control: %+v", q)
+					if !slices.Contains(r.Report.Unexplained, l) || (c[store] != nil) != visible || c[formatID] != nil || !slices.Equal(c[target].Dependencies, []string{qualifier}) {
+						t.Fatalf("wrong qualifier use: %+v", q)
 					}
 					for id, a := range r.Authority {
 						if !a.Manual || q.Accounts[id] != Positive {
 							t.Fatalf("lost refreshed proof or scope at %s", id)
 						}
 					}
-					affected := []string{legacy, keep}
+					affected := []string{target}
+					if kind == "incorporates" {
+						if !slices.Equal(c[keep].Dependencies, []string{legacy}) {
+							t.Fatalf("lost transitive use: %+v", c[keep])
+						}
+						affected = append(affected, keep)
+					} else {
+						wantLead(t, r.Report, kind, "ADR-001", clauseOwner(target), Supported)
+					}
+					for _, id := range []string{legacy, keep, "ADR-004.inspect"} {
+						if !slices.Contains(affected, id) && (c[id].State != Governing || c[id].blocked() || c[id].Citation == nil || len(c[id].Changes) > 0) {
+							t.Errorf("qualifier uncertainty leaked to %s: %+v", id, c[id])
+						}
+					}
 					if visible {
 						affected = append(affected, store)
 						for _, id := range []string{online, offline} {
@@ -1051,8 +1082,15 @@ func testQualifierUse(t *testing.T) {
 						affected = append(affected, online, offline)
 					}
 					for _, id := range affected {
-						if q.Complete || r.Complete || c[id].State != Withheld || c[id].Citation == nil || !maps.Equal(c[id].Incomplete, ReasonSet{{"unexplained_supersedes", l.From}: {}}) || len(c[id].Conflict) > 0 {
-							t.Errorf("qualifier use at %s: state=%s causes=%v", id, c[id].State, c[id].Markers)
+						x := c[id]
+						if q.Complete || r.Complete || x.State != Withheld || x.Citation == nil {
+							t.Errorf("%s: want withheld with citation, got %s (see adrclause/README.md and check.go scope.uses)", id, x.State)
+						}
+						if !maps.Equal(x.Incomplete, ReasonSet{{"unexplained_supersedes", l.From}: {}}) || len(x.Conflict) > 0 {
+							t.Errorf("%s: want only unexplained_supersedes from %s, got %v", id, l.From, x.Markers)
+						}
+						if len(x.Changes) > 0 {
+							t.Errorf("%s: unproven changes %v", id, x.Changes)
 						}
 					}
 				})

@@ -149,12 +149,12 @@ findings to affected clauses. Superseded or uncertain change sources and
 unexplained incoming changes withhold dependent conclusions. Even an approved
 empty relationship list cannot explain a positive lead. A candidate link
 alone cannot block an independent rule. A local clause link cannot explain
-a record lead. When all qualified rules are off-path, an unexplained change
-withholds the matching qualifier and any clause that incorporates it.
-When a qualified rule is visible, its qualifier stays on display alongside
-the withheld rule. The same reasons still block every incorporation of the
-qualifier and propagate to further consumers. No reverse dependency on the
-rule is introduced.
+a record lead. An unexplained change withholds a matching qualifier when
+all its rules are off-path. Otherwise the qualifier stays on display
+alongside the withheld rule. In either case, the same reasons withhold
+clauses that incorporate the qualifier and clauses it amends or supersedes.
+Those reasons propagate to further consumers without adding a reverse
+dependency on the rule.
 
 For an approved amendment or supersession, a missing source clause or
 duplicate triple leaves the named target uncertain. Each invalid claim

@@ -78,7 +78,7 @@ type scope struct {
 	view     *Projection
 	claims   map[string]Markers
 	positive map[string]*Declaration
-	uses     map[string][]string // incorporated clause -> on-path consumers
+	uses     map[string][]string // incorporated clause or change source -> on-path consumers
 }
 
 func (r *Result) project(path string) *Projection {
