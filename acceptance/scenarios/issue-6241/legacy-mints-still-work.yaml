@@ -1,0 +1,13 @@
+id: scenario:issue-6241/legacy-mints-still-work
+statement: A signed empty body and a signed {} both yield ordinary implement tokens without write:plan-defects. The same stage remains eligible for a complete bound mint.
+verify_hint: On plan-defect-ready POST /v0/runs/{run_id}/mcp-token separately with zero bytes and {} signed exactly as sent. Match each token_id against GET /v0/runs/{run_id}/audit?category=mcp_token_issued for mcp:read and write:scope-amendments without write:plan-defects. POST /v0/runs/{run_id}/plan-defects with each ordinary bearer for 403 insufficient_scope and the bound bearer for 201.
+steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. Before bound mint sign zero bytes and {} independently. Match each token_id in GET /v0/runs/R/audit?category=mcp_token_issued and POST a report with each. Then mint complete context and report.
+assertions:
+    expected: Signed zero bytes and {} both return 201 ordinary grants and 403 on reporting. Bound grant still works.
+    observed_at_record: Both ordinary 201 issuances retained mcp:read and write:scope-amendments without write:plan-defects. Each report returned 403 insufficient_scope. Bound mint and report returned 201.
+origin:
+    issue: 6241
+    pr: 6398
+    run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
+    head_sha: f6375828d1cedeb3e03caf44b41b1f9524eaa94e
+    recorded_at: 2026-12-17T16:41:07Z

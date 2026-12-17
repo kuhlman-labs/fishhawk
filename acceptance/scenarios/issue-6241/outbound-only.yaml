@@ -1,0 +1,13 @@
+id: scenario:issue-6241/outbound-only
+statement: After a successful report the reporting bearer and an anonymous caller on the untenanted preview cannot read the defect in ordinary audit feeds. The bearer cannot read the complete chain.
+verify_hint: On plan-defect-ready file a valid report. As the reporting bearer and again anonymously, expect 200 with no defect on GET /v0/runs/{run_id}/audit?category=plan_defect and GET /v0/audit?run_id={run_id}&category=plan_defect. Expect 403 run_token_forbidden on GET /v0/runs/{run_id}/audit?chain=true with the bearer. Check GET /v0/stages/{stage_id}/prompt-render for the absence of the report text.
+steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. After 201 GET /v0/runs/R/audit?category=plan_defect and /v0/audit?run_id=R&category=plan_defect with bearer and anonymously. GET /v0/runs/R/audit?chain=true with bearer and /v0/stages/S/prompt-render.
+assertions:
+    expected: Both feeds hide defect from bearer and anonymous readers. Bearer chain forbidden. Prompt excludes evidence.
+    observed_at_record: Four empty 200 audit pages, 403 run_token_forbidden for chain and 200 prompt-render without assumption or cited path.
+origin:
+    issue: 6241
+    pr: 6398
+    run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
+    head_sha: f6375828d1cedeb3e03caf44b41b1f9524eaa94e
+    recorded_at: 2026-12-17T16:41:07Z

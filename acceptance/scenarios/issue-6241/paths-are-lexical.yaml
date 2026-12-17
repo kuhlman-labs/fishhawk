@@ -1,0 +1,13 @@
+id: scenario:issue-6241/paths-are-lexical
+statement: POST /v0/runs/{run_id}/plan-defects refuses absolute paths and complete .. segments, and accepts otherwise valid relative spellings even for absent files.
+verify_hint: On plan-defect-ready vary only path on POST /v0/runs/{run_id}/plan-defects. Expect 400 plan_defect_invalid_path for /root/file, C:/root/file, a UNC root, ../file, dir/../file, dir/.. and a mixed-separator traversal. Expect 201 on ./dir//a..b, missing/.../file and a nonexistent name with spaces. Use fresh fixtures for each success.
+steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. Vary only evidence[0].path through ["/root/file","C:/root/file","\\\\server\\share\\file","../file","dir/../file","dir/..","dir\\../file"] then ["./dir//a..b","missing/.../file","absent directory/no such name.txt"], reseeding for each success.
+assertions:
+    expected: 400 plan_defect_invalid_path for absolute or parent segments, 201 for safe relative names
+    observed_at_record: All seven disallowed paths returned 400 plan_defect_invalid_path without echo. All three relative spellings received 201.
+origin:
+    issue: 6241
+    pr: 6398
+    run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
+    head_sha: f6375828d1cedeb3e03caf44b41b1f9524eaa94e
+    recorded_at: 2026-12-17T16:41:07Z

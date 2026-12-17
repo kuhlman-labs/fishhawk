@@ -1,0 +1,13 @@
+id: scenario:issue-6241/reject-spoofed-report
+statement: POST /v0/runs/{run_id}/plan-defects returns 400 validation_failed for server-owned fields, missing targets, unknown plan references and mixed evidence variants.
+verify_hint: On plan-defect-ready compare POST /v0/runs/{run_id}/plan-defects for the valid record against separate requests adding base_sha, dropping step, changing it to 999 or adding command to path evidence. Each refusal must omit the receipt and evidence. Try the negatives first on fresh capacity and require a current positive request to succeed after each refusal.
+steps: POST /v0/dev/fixtures {"scenario":"plan-defect-ready"} for each independent success. Select runs.target-run R and stages.implement S unless specified. GET /v0/stages/S and convert dispatched_at to UTC RFC3339Nano. For each run R POST {} to /v0/runs/R/signing-key. To sign, POST exact bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the same bytes with X-Fishhawk-Signature from signature. Signed POST {"stage_id":"S","stage_attempt":"<UTC dispatch>","base_sha":"1111111111111111111111111111111111111111"} to /v0/runs/R/mcp-token unless varied. Use token as bearer on POST /v0/runs/R/plan-defects with {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]} unless varied. Separately add base_sha matching the mint, omit step, use step 999, or add command probe to path evidence. Send the original after each on the same attempt.
+assertions:
+    expected: 400 validation_failed without receipt or evidence for each malformed report, then 201
+    observed_at_record: Each of four forms returned 400 validation_failed without receipt or supplied evidence. All four corrected controls returned 201.
+origin:
+    issue: 6241
+    pr: 6398
+    run_id: 642fc7c4-aac2-471b-b6ef-ce999742177b
+    head_sha: f6375828d1cedeb3e03caf44b41b1f9524eaa94e
+    recorded_at: 2026-12-17T16:41:07Z
