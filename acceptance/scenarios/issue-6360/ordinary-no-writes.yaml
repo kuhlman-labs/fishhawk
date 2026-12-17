@@ -1,0 +1,14 @@
+id: scenario:issue-6360/ordinary-no-writes
+statement: Ordinary checks pass on writable and read-only trees with identical output and no writes, including bytecode caches.
+verify_hint: Inspect C.ordinary/no-writes CLI exit and stdout for both launchers and modes, including zero writes.
+steps: 'From the designated candidate root with GOPROXY=off, run for c in C.ordinary/no-writes; do scripts/test-adr-consolidations "$c" || exit 1; done. '
+assertions:
+    expected: Identical successful ordinary output on writable and read-only trees without writes or caches.
+    observed_at_record: Unprivileged writable/read-only launcher suite returned PASS with no skips.
+    repro_handle: 'From the designated candidate root with GOPROXY=off, run for c in C.ordinary/no-writes; do scripts/test-adr-consolidations "$c" || exit 1; done. '
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

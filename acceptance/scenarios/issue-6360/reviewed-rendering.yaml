@@ -1,0 +1,14 @@
+id: scenario:issue-6360/reviewed-rendering
+statement: A retained heading edit, product disposition, draft or date mismatch exits 1. Decision overrides give usage.
+verify_hint: Inspect reviewed-draft, override and C.modes/render-date stdout for C-d4-draft, C-d4-decision or C-d4-status. Override flag gives stderr and exit 2.
+steps: From the designated candidate root with GOPROXY=off, run for c in reviewed-draft override C.modes/render-date accepted-links; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records". For accepted-links also insert --decision accepted before --proof.
+assertions:
+    expected: Fail changed reviewed rendering and refuse decision flags with usage.
+    observed_at_record: Both draft cases exited 1 with C-d4-draft. Render-date selector passed. --decision accepted exited 2 with usage on stderr.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in reviewed-draft override C.modes/render-date accepted-links; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records". For accepted-links also insert --decision accepted before --proof.
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

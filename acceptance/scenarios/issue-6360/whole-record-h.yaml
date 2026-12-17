@@ -1,0 +1,14 @@
+id: scenario:issue-6360/whole-record-h
+statement: CRLF and LF match under whole-record H. A trailing space added only to the source or only to the quote before later content fails. True document-end padding passes.
+verify_hint: Compare quote-crlf, source-crlf, source-space, quote-space, both-space and source-eof. Only unilateral spaces give C-d4-quote and exit 1.
+steps: From the designated candidate root with GOPROXY=off, run for c in quote-crlf source-crlf source-space quote-space both-space source-eof; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+assertions:
+    expected: Normalize CRLF and document end only. Reject unilateral interior spaces.
+    observed_at_record: CRLF on either side, both-space and source-eof exited 0. Each unilateral space exited 1 with C-d4-quote.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in quote-crlf source-crlf source-space quote-space both-space source-eof; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

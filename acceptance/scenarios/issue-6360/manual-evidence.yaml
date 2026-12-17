@@ -1,0 +1,14 @@
+id: scenario:issue-6360/manual-evidence
+statement: A reviewed manual Decision prints three ordered occurrence reports, date, verdict, ID, count, pin and hash and exits 0.
+verify_hint: Compare accepted-links stdout to independent tuple, escaped path and nested list spans. Require empty stderr.
+steps: From the designated candidate root with GOPROXY=off, run for c in accepted-links; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records". Compare expectations/901.json under proof and hash the normalized body after the title separator.
+assertions:
+    expected: Three ordered exact spans and the independent reviewed tuple at exit 0.
+    observed_at_record: Exit 0, empty stderr. ADR-901 accepted 2026-12-15, count 3, P 0afe21fc1967151449db24ed550c68860cf93a03, H 0b6157faf77d4ea8e71e05749df1ec13425724c2d4ca56b1a25061957c839407. Spans 113:209, 43:99 (escaped Résumé path and nested list), 54:77.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in accepted-links; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records". Compare expectations/901.json under proof and hash the normalized body after the title separator.
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

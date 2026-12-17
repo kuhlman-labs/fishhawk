@@ -1,0 +1,136 @@
+#!/usr/bin/env -S python3 -I
+"""Exercise the scenario CLI from a foreign cwd using only public outputs."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+HERE = Path(__file__).resolve().parent
+EXAMPLE = json.loads((HERE.parent / "docs/spec/examples/adr-consolidations-v1.json").read_bytes())
+CHANGES = {
+    "accepted-links": "amend 001 and supersede 002",
+    "wrong-reciprocal": "point the amendment backlink at 002 in both surfaces",
+    "source-no-acceptance": "same UTC quote but no Decision acceptance in ordinary 002",
+}
+CASES = (*CHANGES, "excerpt")
+equal = unittest.TestCase().assertEqual
+
+
+def cli(root, *args, timeout=15, scripts=HERE):
+    return subprocess.run([sys.executable, "-I", scripts / "adr_scenarios.py", *args],
+                          cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+
+
+def git(history, *args):
+    env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.check_output(["git", "-C", history, *args], env=env, timeout=10)
+
+
+def relation(row):
+    return (row["id"], row["status"], row.get("amends", []), row.get("amended_by", []),
+            row["supersedes"], row["superseded_by"])
+
+
+def record(raw):
+    header, _, body = raw.split(b"\n\n", 2)
+    fields = dict(line.split(": ", 1) for line in header.decode().splitlines()[1:-1])
+    for key in ("amends", "amended_by", "supersedes", "superseded_by"):
+        if key in fields:
+            fields[key] = json.loads(fields[key])
+    return relation(fields), body
+
+
+def check_fixture(root, case):
+    result = cli(root, "--fixture", case, root)
+    equal((result.returncode, result.stderr), (0, b""), case)
+    records = root / "nested/records"
+    history = root / "history"
+    # Identify P from the actual parent of B, independently of both JSON files.
+    base, pin = git(history, "rev-list", "--max-count=2", "HEAD").decode().split()
+    equal((root / "base").read_bytes(), (base + "\n").encode(), case)
+    manual, body = record((records / "901-manual.md").read_bytes())
+    equal(body, EXAMPLE["accepted"]["body"].encode(), case)
+    equal((root / "proof/drafts/901.md").read_bytes(), EXAMPLE["draft"].encode(), case)
+    pair = dict(adr_id="ADR-901", block_count=3, source_commit=pin,
+                final_body_sha256=hashlib.sha256(body).hexdigest())
+    message = "%s %s %s %s\n" % (case, json.dumps(pair, sort_keys=True), CHANGES[case], records)
+    equal(result.stdout, message.encode(), case)
+    for path in (records / "consolidations/901.json", root / "proof/expectations/901.json"):
+        equal(json.loads(path.read_bytes()), pair, str(path))
+
+    actual = []
+    for rid in ("ADR-001", "ADR-002"):
+        source = EXAMPLE["sources"][rid]
+        name = source["filename"]
+        pinned = git(history, "cat-file", "blob", pin + ":docs/adr/" + name)
+        equal((root / "before" / name).read_bytes(), pinned, case)
+        expected = source["body"].encode()
+        if rid == "ADR-002" and case == "source-no-acceptance":
+            expected = (b"## Decision\n\nThe Captain reviewed the date format.\n\n"
+                        b"Print the date in UTC.\n\n## Consequences\n\nUse one clock.\n")
+        equal(record(pinned), ((rid, "accepted", [], [], [], []), expected), case + " P " + rid)
+        links, candidate = record((records / name).read_bytes())
+        equal(candidate, expected, case + " candidate " + rid)
+        actual.append(links)
+
+    backlink = "ADR-002" if case == "wrong-reciprocal" else "ADR-901"
+    expected_links = [
+        ("ADR-001", "accepted", [], [backlink], [], []),
+        ("ADR-002", "superseded", [], [], [], ["ADR-901"]),
+        ("ADR-901", "accepted", ["ADR-001"], [], ["ADR-002"], []),
+    ]
+    equal(actual + [manual], expected_links, case + " front matter")
+    index = (records / "index.json").read_bytes()
+    equal([relation(row) for row in json.loads(index)["records"]], expected_links, case + " index")
+    equal((root / "expected-index.json").read_bytes(), index, case + " writer oracle")
+
+
+def check_excerpt(root):
+    # Use only the export helpers for setup. The byte oracles below are local.
+    helpers = runpy.run_path(str(HERE / "adr_scenarios.py"))
+    scripts = helpers["export_scripts"](root / "export")
+    path = root / "record.md"
+    decision = b"## Decision\n\nKeep this line.\n\n"
+    end = b"## Consequences\n\nOmit this line.\n"
+    path.write_bytes(decision + end)
+    helpers["install_reader"](scripts, decision + end, decision)
+    result = cli(root, "--compare-excerpt", path, timeout=100, scripts=scripts)
+    equal((result.returncode, result.stdout, result.stderr),
+          (0, b"excerpt equal (%d bytes)\n" % len(decision), b""))
+
+    # Go joins another Decisions section. The scanner stops at the first H2.
+    extra = b"## Decisions\n\nAnother line.\n\n"
+    path.write_bytes(decision + extra + end)
+    helpers["install_reader"](scripts, decision + extra + end, decision + extra)
+    result = cli(root, "--compare-excerpt", path, timeout=100, scripts=scripts)
+    equal((result.returncode, result.stdout, result.stderr),
+          (1, b"excerpt differs\nscanner=%r\nGo=%r\n" % (decision, decision + extra), b""))
+
+
+def check_cli(cases=CASES):
+    for case in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            if case == "excerpt":
+                check_excerpt(root)
+            else:
+                check_fixture(root, case)
+        print("PASS: S.cli/" + case)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", nargs="?", choices=CASES)
+    selected = parser.parse_args().case
+    cases = [selected] if selected else CASES
+    check_cli(cases)

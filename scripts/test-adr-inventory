@@ -1,0 +1,857 @@
+#!/usr/bin/env -S python3 -I
+"""Run H.inventory or one H.inventory/CASE against bind and collect."""
+
+import argparse
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import tempfile
+import unittest
+from unittest import mock
+
+
+HERE = Path(__file__).resolve().parent
+F = runpy.run_path(str(HERE / "adr_fixtures.py"))
+H = runpy.run_path(str(HERE / "adr_history.py"))
+I = runpy.run_path(str(HERE / "adr_inventory.py"))
+legacy_text = runpy.run_path(str(HERE / "adr_text.py"))["legacy_text"]
+parse = runpy.run_path(str(HERE / "check-adr"))["parse_record"]
+ID, OTHER = "ADR-901", "ADR-902"
+REC, FILE = "901-manual.md", "consolidations/901.json"
+EXP, DRAFT = "expectations/901.json", "drafts/901.md"
+FINAL = F["records"]()[REC]
+ORDINARY = F["records"]("ordinary")
+TUPLE = F["VECTOR"]["accepted"]["expectation"]
+JSON = F["expectation"]()
+REVIEW = F["DRAFT"]
+BASE = "b" * 40
+B = BASE + ":docs/adr"
+EXPECT = "C-d4-expect"
+IO = "missing, linked or wrong type of proof entry"
+MISSING = "missing record 901-slug.md"
+HASH = "final_body_sha256 differs from record H"
+AGREE = "filename and parsed ID must agree"
+CHECK = unittest.TestCase()
+CHECK.maxDiff = None
+equal = CHECK.assertEqual
+CASES = {}
+
+
+def cases(names):
+    def register(fn):
+        for name in names.split():
+            CASES["H.inventory/" + name] = (fn, name)
+        return fn
+    return register
+
+
+def signals(files):
+    return [I["signal"](parse(name, name, legacy_text(raw)), raw)
+            for name, raw in sorted(files.items())
+            if "/" not in name and name.endswith(".md") and name != "README.md"]
+
+
+def error(path, message, adr_id=ID, code=EXPECT):
+    return (str(path), code, (adr_id + ": " if adr_id else "") + message)
+
+
+def remedy(base):
+    return ("verify B %s and investigate an older branch or deletion. "
+            "Integrate current main or restore omissions and rerun" % base)
+
+
+def needs_proof(base):
+    return ("new ID requires external proof (--proof). B %s may predate an established pair. "
+            "Verify current main externally and have the operator refresh stale refs before retrying" % base)
+
+
+def check(result, errors, ids=(ID,)):
+    equal(result.errors, errors)
+    equal(sorted(result.entries), list(ids))
+    for adr_id in ids:
+        equal(result.entries[adr_id].errors,
+              [e for e in errors if e[2].startswith(adr_id + ": ")])
+    return result.entries.get(ID)
+
+
+class Tree:
+    """The history API at one literal OID. Fail on any non-record surface read."""
+
+    base = BASE
+
+    def __init__(self, files):
+        self.paths = tuple(sorted(files))
+        self.files = files
+
+    def at(self, oid):
+        equal(oid, self.base)
+        return self
+
+    def read(self, name):
+        CHECK.assertNotIn(name, ("README.md", "topics.json", "index.json"))
+        return self.files[name]
+
+
+def write(directory, files):
+    directory.mkdir(parents=True)
+    for path, raw in files.items():
+        dst = directory / path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(raw)
+
+
+def fixture(root, *, current=None, previous=None, proof=None):
+    candidate, inputs = root / "candidate", root / "proof"
+    files = {REC: FINAL, FILE: JSON} if current is None else current
+    write(candidate, files)
+    write(inputs, {EXP: JSON, DRAFT: REVIEW} if proof is None else proof)
+    return candidate, signals(files), Tree(ORDINARY if previous is None else previous), inputs
+
+
+@cases("mixed mixed-omission no-markers no-signals missing-object repo-io")
+def layers(root, case):
+    c, p = root / "candidate", root / "proof"
+    if case in ("repo-io", "missing-object"):
+        args = fixture(root)
+        fault = (H["HistoryError"]("missing blob at B") if case == "missing-object"
+                 else OSError(errno.EIO, "base read failed"))
+        with mock.patch.object(args[2], "read", side_effect=fault):
+            with CHECK.assertRaises(type(fault)) as caught:
+                I["bind"](*args)
+        CHECK.assertIs(caught.exception, fault)
+    elif case == "no-signals":
+        files = {"001-source.md": ORDINARY["001-source.md"] + b"~~~\n### Consolidated clauses\n~~~\n"}
+        write(c, files)
+        check(I["bind"](c, signals(files), None, None), [], ())
+    elif case == "no-markers":
+        # An independent file alone forces a markerless record into the batch.
+        files = {REC: FINAL.split(b"## Decision")[0]}
+        entry = check(I["bind"](*fixture(root, current=files)),
+                      [error(c / FILE, "missing companion"), error(c / REC, HASH)])
+        equal(entry.origins, {"external", "draft"})
+        equal(entry.record.raw, files[REC])
+    else:
+        old = {REC: FINAL, FILE: JSON}
+        other = F["expectation"](adr_id=OTHER)
+        now = {**old, "902-other.md": FINAL.replace(b"ADR-901", b"ADR-902"),
+               "consolidations/902.json": other}
+        proof = {"expectations/902.json": other, "drafts/902.md": REVIEW}
+        errors = []
+        if case == "mixed":
+            proof[EXP] = JSON
+        else:
+            errors.append(error(p / EXP, "missing external expectation"))
+        result = I["bind"](*fixture(root, current=now, previous=old, proof=proof))
+        entry = check(result, errors, (ID, OTHER))
+        equal((entry.established, entry.draft, entry.expectation), (True, None, TUPLE))
+        new = result.entries[OTHER]
+        equal((new.established, new.draft, new.expectation), (False, REVIEW, dict(TUPLE, adr_id=OTHER)))
+        equal(new.record, I["Signal"]("902-other.md", now["902-other.md"], OTHER, OTHER,
+                                      "Manual layout", True))
+        equal(new.companion, dict(TUPLE, adr_id=OTHER))
+
+
+@cases("new established implicit-intact implicit-erasure implicit-substitution substituted-pin "
+       "implicit-behind implicit-no-record implicit-no-file")
+def committed(root, case):
+    # P and B are distinct commits with identical source blobs. L changes HEAD
+    # only. Neither the working files nor HEAD supply the independent tuple.
+    implicit = case.startswith("implicit-")
+    old = implicit or case == "established"
+    opts = {"base": "A" if old else "B"}
+    if implicit:
+        opts.update(layout="checkout", head="L", ref="A")
+    if case == "implicit-erasure":
+        opts["layers"] = {"candidate": ORDINARY, "L": ORDINARY}
+    if case == "implicit-behind":
+        opts.update(head="B", layers={"candidate": ORDINARY})
+    if case in ("implicit-no-record", "implicit-no-file"):
+        opts["candidate"] = {REC if case == "implicit-no-record" else FILE: None}
+    if "substitut" in case:
+        seed = F["build"](root / "seed", {})
+        changed = {FILE: F["expectation"](source_commit=seed.oids["B"])}
+        opts.update(candidate=changed, L=changed)
+    f = F["build"](root / "test", opts)
+    if implicit:
+        snapshot = H["select"](f.repo, None, None)
+    else:
+        snapshot = H["select"](f.repo, f.records, (f.history, f.base, f.proof))
+    equal(snapshot.base, f.base)
+    result = I["bind"](f.records, signals(f.files["candidate"]), snapshot,
+                       None if implicit else f.proof)
+    errors = []
+    missing_record = REC not in f.files["candidate"]
+    missing_file = FILE not in f.files["candidate"]
+    if missing_record or missing_file:
+        errors = [error(f.records, remedy(f.base))]
+        if missing_file:
+            errors.append(error(f.records / FILE, "missing companion"))
+        if missing_record:
+            errors.append(error(f.records, MISSING))
+    if "substitut" in case:
+        equal(f.files["P"], f.files["B"])
+        CHECK.assertNotEqual(f.oids["P"], f.oids["B"])
+        equal(snapshot.at(f.oids["B"]).read("001-source.md"),
+              snapshot.at(f.oids["P"]).read("001-source.md"))
+        origin = "B" if old else "external expectation"
+        errors = [error(f.records / FILE, "source_commit differs from " + origin)]
+    entry = check(result, errors)
+    expected = dict(TUPLE, source_commit=f.oids["P"])
+    equal(entry.expectation, expected)
+    equal(entry.established, old)
+    equal(entry.external, None if implicit else expected)
+    equal(entry.committed, expected if old else None)
+    equal(entry.draft, None if old else REVIEW)
+    equal(entry.baseline.raw if entry.baseline else None, FINAL if old else None)
+    origins = {"base-marker", "committed"} if old else {"draft"}
+    if not implicit:
+        origins.add("external")
+    if missing_record:
+        equal(entry.record, None)
+    else:
+        origins.add("marker")
+        equal((entry.record.name, entry.record.raw, entry.record.adr_id, entry.record.title,
+               entry.record.marked), (REC, FINAL, ID, "Manual layout", True))
+    if missing_file:
+        equal(entry.companion, None)
+    else:
+        origins.add("companion")
+        pin = f.oids["B"] if "substitut" in case else f.oids["P"]
+        equal(entry.companion, dict(expected, source_commit=pin))
+    equal(entry.origins, origins)
+
+
+@cases("only-file only-expectation empty-candidate missing-record extra-record missing-file "
+       "extra-file missing-external extra-external missing-draft extra-draft only-draft "
+       "historical-omission historical-file historical-record erased first no-history "
+       "ordinary empty-export old-id old-name old-parsed marked-only")
+def census(root, case):
+    c, p = root / "candidate", root / "proof"
+    now, past, proof = {REC: FINAL, FILE: JSON}, ORDINARY.copy(), {EXP: JSON, DRAFT: REVIEW}
+    ids = (ID,)
+    companion = error(c / FILE, "missing companion")
+    record = error(c, MISSING)
+    external = error(p / EXP, "missing external expectation")
+    draft = error(p / DRAFT, "missing reviewed draft")
+    needs = error(c, needs_proof(BASE))
+    if case == "only-file":
+        now, proof, errors = {FILE: JSON}, {}, [needs, record]
+    elif case == "only-expectation":
+        now, proof, errors = {}, {EXP: JSON}, [draft, companion, record]
+    elif case == "only-draft":
+        now, proof, errors = {}, {DRAFT: REVIEW}, [external, companion, record]
+    elif case == "empty-candidate":
+        now, errors = {}, [companion, record]
+    elif case == "missing-record":
+        del now[REC]
+        errors = [record]
+    elif case == "missing-file":
+        del now[FILE]
+        errors = [companion]
+    elif case == "missing-external":
+        del proof[EXP]
+        errors = [external]
+    elif case == "missing-draft":
+        del proof[DRAFT]
+        errors = [draft]
+    elif case in ("extra-record", "extra-file", "extra-external"):
+        ids = (ID, OTHER)
+        errors = []
+        other = F["expectation"](adr_id=OTHER)
+        if case == "extra-record":
+            now["902-other.md"] = FINAL.replace(b"ADR-901", b"ADR-902")
+        elif case == "extra-file":
+            now["consolidations/902.json"] = other
+        else:
+            proof["expectations/902.json"] = other
+        if case != "extra-external":
+            errors.append(error(p / "expectations/902.json", "missing external expectation", OTHER))
+        errors.append(error(p / "drafts/902.md", "missing reviewed draft", OTHER))
+        if case != "extra-file":
+            errors.append(error(c / "consolidations/902.json", "missing companion", OTHER))
+        if case != "extra-record":
+            errors.append(error(c, "missing record 902-slug.md", OTHER))
+    elif case == "extra-draft":
+        past, errors = now.copy(), [error(p / DRAFT, "unexpected draft for established ID")]
+    elif case.startswith("historical-"):
+        past = now.copy()
+        del proof[DRAFT]
+        if case == "historical-omission":
+            del proof[EXP]
+            errors = [external]
+        elif case == "historical-file":
+            del past[FILE]
+            errors = [error(Path(B) / FILE, "missing committed companion")]
+        else:
+            del past[REC]
+            errors = [error(B, MISSING)]
+    elif case == "erased":
+        past, now, proof = now, {REC: FINAL.split(b"## Decision")[0]}, {}
+        errors = [error(c, remedy(BASE)), companion, error(c / REC, HASH)]
+    elif case == "first":
+        errors = [needs]
+    elif case == "marked-only":
+        del now[FILE]
+        errors = [needs, companion]
+    elif case == "no-history":
+        errors = [error(c, "no proof history available", code="C-d4-history")]
+    elif case in ("ordinary", "empty-export"):
+        now, ids, errors = (ORDINARY if case == "ordinary" else {}), (), []
+    else:
+        name = "902-other.md" if case == "old-parsed" else REC
+        past[name] = b"broken" if case == "old-name" else FINAL.split(b"## Decision")[0]
+        errors = [error(B, "new ID already exists as an ordinary record at B")]
+    candidate, items, snapshot, inputs = fixture(root, current=now, previous=past, proof=proof)
+    if case in ("only-file", "first", "erased", "marked-only", "no-history", "ordinary", "empty-export"):
+        inputs = None
+    if case in ("no-history", "empty-export"):
+        snapshot = None
+    if case in ("empty-export", "empty-candidate"):
+        candidate.rmdir()
+    entry = check(I["bind"](candidate, items, snapshot, inputs), errors, ids)
+    if case in ("first", "no-history", "only-file"):
+        equal(entry.expectation, None)
+    if case == "erased":
+        equal(entry.record.marked, False)
+        equal(entry.expectation, TUPLE)
+
+
+@cases("name-id duplicate-id parsed-duplicate damaged no-title wrong-title no-id candidate-H "
+       "baseline-H count hash external-B invalid-twins wrong-id historical-json base-utf8 "
+       "base-nested base-type base-alias normalized pinned-record alias-record unproved-H")
+def identities(root, case):
+    c, p, b = root / "candidate", root / "proof", Path(B)
+    now, past, proof = {REC: FINAL, FILE: JSON}, {}, {EXP: JSON, DRAFT: REVIEW}
+    ids = (ID,)
+    if case == "name-id":
+        now[REC] = FINAL.replace(b"id: ADR-901", b"id: ADR-902")
+        ids = (ID, OTHER)
+        errors = [error(c / REC, AGREE),
+                  error(p / "expectations/902.json", "missing external expectation", OTHER),
+                  error(p / "drafts/902.md", "missing reviewed draft", OTHER),
+                  error(c / "consolidations/902.json", "missing companion", OTHER),
+                  error(c / REC, AGREE, OTHER)]
+    elif case in ("duplicate-id", "parsed-duplicate"):
+        name = "901-other.md" if case == "duplicate-id" else "902-other.md"
+        now[name] = FINAL.split(b"## Decision")[0]
+        errors = [error(c, "duplicate records: 901-manual.md, " + name)]
+    elif case == "damaged":
+        now[REC] = b"broken\n### Consolidated clauses\n"
+        errors = [error(c / REC, AGREE)]
+    elif case == "alias-record":
+        now["901-bad_name.md"] = now.pop(REC)
+        errors = [error(c / "901-bad_name.md", AGREE)]
+    elif case == "no-title":
+        now[REC] = FINAL.replace(b"title:", b"absent:")
+        errors = [error(c / REC, "missing record title")]
+    elif case == "wrong-title":
+        now[REC] = FINAL.replace(b"# ADR-901: Manual", b"# ADR-901: Other")
+        errors = [error(c / REC, "missing or mismatched ADR heading")]
+    elif case == "no-id":
+        now["broken.md"] = b"### Consolidated clauses\n"
+        errors = [error(c / "broken.md", "marker without a record ID", None)]
+    elif case in ("candidate-H", "unproved-H"):
+        now[REC] += b"edit"
+        errors = [error(c / REC, HASH)]
+        if case == "unproved-H":
+            del proof[EXP]
+            errors.insert(0, error(p / EXP, "missing external expectation"))
+    elif case in ("count", "hash"):
+        field = "block_count" if case == "count" else "final_body_sha256"
+        now[FILE] = F["expectation"](**{field: 2 if case == "count" else "0" * 64})
+        errors = [error(c / FILE, field + " differs from external expectation")]
+    elif case in ("wrong-id", "invalid-twins"):
+        if case == "wrong-id":
+            raw, reason = F["expectation"](adr_id=OTHER), "adr_id must match ADR-NNN and record ID"
+        else:
+            raw, reason = F["expectation"](block_count=True), "block_count must be a positive integer"
+        now[FILE] = proof[EXP] = raw
+        errors = [error(c / FILE, reason), error(p / EXP, reason)]
+    elif case == "normalized":
+        now[REC] = FINAL.replace(b"\n", b"\r\n") + "\t\u2000".encode()
+        proof[EXP] = json.dumps(TUPLE, sort_keys=True).encode()
+        errors = []
+    elif case == "pinned-record":
+        errors = []
+    else:
+        past = now.copy()
+        del proof[DRAFT]
+        if case == "baseline-H":
+            past[REC] += b"edit"
+            errors = [error(b / REC, HASH)]
+        elif case == "external-B":
+            proof[EXP] = F["expectation"](block_count=9)
+            errors = [error(p / EXP, "block_count differs from B")]
+        elif case == "historical-json":
+            past[FILE] = b"null"
+            errors = [error(b / FILE, "expected object")]
+        elif case == "base-utf8":
+            past["903-other.md"] = b"\xff"
+            errors = [error(b / "903-other.md", "invalid UTF-8 in baseline record", None)]
+        elif case == "base-nested":
+            past["consolidations/sub/901.json"] = JSON
+            errors = [error(b / "consolidations", "unexpected proof name 'sub/901.json'", None)]
+        else:
+            name = "consolidations" if case == "base-type" else "Consolidations/901.json"
+            past[name] = JSON
+            errors = [error(b / name, "expected consolidations/NNN.json at base", None)]
+    args = fixture(root, current=now, previous=past, proof=proof)
+    if case == "pinned-record":
+        (c / REC).write_bytes(b"replacement")
+    entry = check(I["bind"](*args), errors, ids)
+    if case in ("normalized", "pinned-record", "external-B"):
+        equal(entry.record.raw, now[REC])
+        equal(entry.expectation, TUPLE)
+    if case == "damaged":
+        CHECK.assertIn("marker", entry.origins)
+
+
+@cases("alias symlink nested dir-link input-inside input-parent input-same input-link unknown-name "
+       "nonregular dangling hardlink fifo file-dir missing-inputs missing-entry io "
+       "candidate-alias reserved-file input-name proof-alias draft-name")
+def layout(root, case):
+    c, items, snapshot, p = fixture(root)
+    file, ext, draft = c / FILE, p / EXP, p / DRAFT
+    missing = error(ext, "missing external expectation")
+    no_draft = error(draft, "missing reviewed draft")
+    regular = error(ext, "expected regular proof file")
+    if case in ("alias", "unknown-name", "nested"):
+        name = {"alias": "901.JSON", "unknown-name": "unknown", "nested": "sub"}[case]
+        directory = file.parent
+        if case == "nested":
+            write(directory / name, {"901.json": JSON})
+        else:
+            # Remove the canonical spelling first on case-insensitive filesystems.
+            if case == "alias":
+                file.unlink()
+            (directory / name).write_bytes(JSON)
+        errors = [error(directory, "unexpected proof name " + repr(name), None)]
+        if case == "alias":
+            errors.append(error(file, "missing companion"))
+    elif case in ("symlink", "dangling"):
+        ext.unlink()
+        ext.symlink_to(file if case == "symlink" else root / "missing")
+        errors = [error(ext, IO)]
+    elif case == "dir-link":
+        shutil.rmtree(ext.parent)
+        ext.parent.symlink_to(file.parent)
+        errors = [error(ext.parent, IO, None), missing]
+    elif case in ("input-inside", "input-parent", "input-same"):
+        if case == "input-inside":
+            p = p.rename(c / "proof")
+        elif case == "input-same":
+            p = c
+        else:
+            c = c.rename(p / "candidate")
+        errors = [error(p, "INPUTS must be separate from the candidate", None),
+                  error(p / EXP, "missing external expectation"),
+                  error(p / DRAFT, "missing reviewed draft")]
+    elif case == "input-link":
+        p.rename(root / "other")
+        p.symlink_to(root / "other")
+        errors = [error(p, IO, None), missing, no_draft]
+    elif case == "missing-inputs":
+        shutil.rmtree(p)
+        errors = [error(p, IO, None), missing, no_draft]
+    elif case == "hardlink":
+        ext.unlink()
+        os.link(file, ext)
+        errors = [error(file, "aliased proof file"), error(ext, "aliased proof file")]
+    elif case == "nonregular":
+        ext.unlink()
+        ext.mkdir()
+        errors = [regular]
+    elif case == "file-dir":
+        draft.parent.rename(root / "old")
+        draft.parent.write_bytes(REVIEW)
+        errors = [error(draft.parent, IO, None), no_draft]
+    elif case == "draft-name":
+        draft.rename(draft.parent / "901.json")
+        errors = [error(draft.parent, "unexpected proof name '901.json'", None), no_draft]
+    elif case == "fifo":
+        ext.unlink()
+        os.mkfifo(ext)
+        errors = [regular]
+    elif case == "candidate-alias":
+        file.parent.rename(c / "Consolidations")
+        errors = [error(c, "unexpected proof name 'Consolidations'", None),
+                  error(file, "missing companion")]
+    elif case == "reserved-file":
+        shutil.rmtree(file.parent)
+        file.parent.write_bytes(JSON)
+        errors = [error(file.parent, IO, None), error(file, "missing companion")]
+    elif case in ("input-name", "proof-alias"):
+        name = "other" if case == "input-name" else "Expectations"
+        if case == "input-name":
+            (p / name).write_bytes(JSON)
+        else:
+            ext.parent.rename(p / name)
+        errors = [error(p, "unexpected input name " + repr(name), None)]
+        if case == "proof-alias":
+            errors.append(missing)
+    else:
+        original = os.open
+
+        def deny(path, flags, **kw):
+            if path == draft.name:
+                if case == "io":
+                    raise OSError(errno.EIO, "proof read failed", path)
+                draft.unlink()
+            return original(path, flags, **kw)
+
+        with mock.patch.object(os, "open", deny):
+            if case == "io":
+                with CHECK.assertRaisesRegex(OSError, "proof read failed") as raised:
+                    I["bind"](c, items, snapshot, p)
+                equal(raised.exception.errno, errno.EIO)
+            else:
+                check(I["bind"](c, items, snapshot, p), [error(draft, IO)])
+        return
+    signal.alarm(10)
+    try:
+        check(I["bind"](c, items, snapshot, p), errors)
+    finally:
+        signal.alarm(0)
+
+
+@cases("swap dir-swap descriptors")
+def descriptors(root, case):
+    # A second lookup would see valid bytes. Require the original rejection.
+    bad = F["expectation"](block_count=False)
+    proof = {EXP: JSON if case == "descriptors" else bad, DRAFT: REVIEW}
+    args = fixture(root, proof=proof)
+    c, _, _, p = args
+    target = p / EXP
+    inode = target.stat() if case == "swap" else target.parent.stat()
+    replacement = root / "replacement"
+    if case == "swap":
+        replacement.write_bytes(JSON)
+    else:
+        write(replacement, {"901.json": JSON})
+    swapped = []
+    original_stat, original_list, original_open = os.fstat, os.listdir, os.open
+    calls = []
+
+    def swap(fd):
+        info = original_stat(fd)
+        if not swapped and os.path.samestat(info, inode):
+            swapped.append(fd)
+            if case == "swap":
+                replacement.replace(target)
+            else:
+                target.parent.rename(root / "old")
+                replacement.rename(target.parent)
+        return info
+
+    def listing(fd):
+        swap(fd)
+        return original_list(fd)
+
+    def opened(path, flags, *, dir_fd=None):
+        if path != "..":
+            parent = None if dir_fd is None else original_stat(dir_fd).st_ino
+            calls.append((str(path), parent, flags))
+        return original_open(path, flags, dir_fd=dir_fd)
+
+    if case == "descriptors":
+        with mock.patch.object(os, "open", opened):
+            check(I["bind"](*args), [])
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        directory = flags | os.O_DIRECTORY
+        equal(calls, [(str(c), None, directory & ~os.O_NOFOLLOW), ("consolidations", c.stat().st_ino, directory),
+                      ("901.json", (c / FILE).parent.stat().st_ino, flags),
+                      (str(p), None, directory), ("drafts", p.stat().st_ino, directory),
+                      ("901.md", (p / DRAFT).parent.stat().st_ino, flags),
+                      ("expectations", p.stat().st_ino, directory),
+                      ("901.json", target.parent.stat().st_ino, flags)])
+        return
+    patch = mock.patch.object(os, "fstat", swap) if case == "swap" else mock.patch.object(os, "listdir", listing)
+    with patch:
+        result = I["bind"](*args)
+    equal(len(swapped), 1)
+    equal(target.read_bytes(), JSON)
+    check(result, [error(target, "block_count must be a positive integer")])
+
+
+@cases("base-surfaces")
+def surfaces(root, case):
+    previous = {**ORDINARY, "nested/" + REC: FINAL, "unrelated.txt": FINAL}
+    check(I["bind"](*fixture(root, previous=previous)), [])
+
+
+@cases("repo-width")
+def repo_width(root, case):
+    for length in (40, 64):
+        raw = F["expectation"](source_commit="1" * length)
+        c, items, tree, p = fixture(root / str(length), current={REC: FINAL, FILE: raw},
+                                    proof={EXP: raw, DRAFT: REVIEW})
+        tree.base = "b" * 64
+        reason = "source_commit must be 64 lowercase hex digits"
+        errors = [] if length == 64 else [error(c / FILE, reason), error(p / EXP, reason)]
+        entry = check(I["bind"](c, items, tree, p), errors)
+        equal(entry.expectation, dict(TUPLE, source_commit="1" * 64) if length == 64 else None)
+
+
+@cases("front-title-cr front-title-lf front-title-crlf front-status-cr front-status-lf front-status-crlf")
+def newlines(root, case):
+    _, field, ending = case.split("-")
+    sep = {"lf": b"\n", "cr": b"\r", "crlf": b"\r\n"}[ending]
+    key = field.encode() + b":"
+    raw = F["replace_once"](FINAL, b"\n" + key, sep + key)
+    pair = {REC: raw, FILE: JSON}
+    for old in (False, True):
+        args = fixture(root / str(old), current=pair, previous=pair if old else ORDINARY,
+                       proof={EXP: JSON} if old else None)
+        entry = check(I["bind"](*args), [])
+        equal((entry.established, entry.draft), (old, None if old else REVIEW))
+        equal(entry.expectation, TUPLE)
+        for item in ([entry.record, entry.baseline] if old else [entry.record]):
+            equal((item.adr_id, item.title, item.raw), (ID, "Manual layout", raw))
+            offset = len(sep) - 1
+            equal(item.raw[230 + offset:], F["FINALS"]["accepted"])
+            equal(item.raw[857 + offset:881 + offset], b"> Print the date in UTC.")
+            equal(hashlib.sha256(item.raw[230 + offset:]).hexdigest(), TUPLE["final_body_sha256"])
+
+
+@cases("ordinary-link linked-companion")
+def linked(root, case):
+    # Switch the link after open. The acquired directory still contains the
+    # independent local signal, even with neither marker nor record left.
+    link, target = root / "link", root / "records"
+    hidden = case == "linked-companion"
+    write(target, {FILE: JSON} if hidden else ORDINARY)
+    link.symlink_to(target)
+    decoy = root / "empty"
+    decoy.mkdir()
+    original = os.open
+    opened = []
+
+    def switch(path, flags, **kw):
+        fd = original(path, flags, **kw)
+        if path == link:
+            opened.append(path)
+            link.unlink()
+            link.symlink_to(decoy)
+        return fd
+
+    with mock.patch.object(os, "open", switch):
+        result = I["bind"](link, [] if hidden else signals(ORDINARY), None, None)
+    equal(opened, [link])
+    if hidden:
+        entry = check(result, [error(link, "no proof history available", code="C-d4-history"),
+                               error(link, MISSING)])
+        equal(entry.companion, TUPLE)
+    else:
+        check(result, [], ())
+
+
+@cases("search-only search-only-overlap")
+def permissions(root, case):
+    CHECK.assertEqual(os.name, "posix")
+    CHECK.assertNotEqual(os.geteuid(), 0, "requires an unprivileged POSIX host")
+    for kind in (["separate"] if case == "search-only" else ["same", "inside", "parent"]):
+        parent = root / kind / "traverse"
+        c, items, snapshot, p = fixture(parent)
+        if kind == "inside":
+            p = p.rename(c / "inputs")
+        elif kind == "parent":
+            c = c.rename(p / "records")
+        elif kind == "same":
+            p = c
+        parent.chmod(0o111)
+        try:
+            CHECK.assertTrue(os.access(parent, os.X_OK))
+            with CHECK.assertRaises(PermissionError):
+                os.listdir(parent)
+            equal((c / FILE).read_bytes(), JSON)
+            try:
+                result = I["bind"](c, items, snapshot, p)
+            except PermissionError as exc:
+                CHECK.fail("inventory required read access to a search-only ancestor: %s" % exc)
+            if kind == "separate":
+                equal(check(result, []).external, TUPLE)
+            else:
+                check(result, [error(p, "INPUTS must be separate from the candidate", None),
+                               error(p / EXP, "missing external expectation"),
+                               error(p / DRAFT, "missing reviewed draft")])
+        finally:
+            parent.chmod(0o700)
+
+
+@cases("search-only-probe unprovable")
+def traversal(root, case):
+    c, items, snapshot, p = fixture(root)
+    original_open, original_stat = os.open, os.stat
+    search = getattr(os, "O_PATH", getattr(os, "O_SEARCH", None))
+    # Prove ordinary parent opens really are denied. Exercise the portable
+    # descriptor-relative stat walk even when search handles are supported.
+    for flag in ([search, None] if search is not None else [None]):
+        visits = []
+        failure = PermissionError(errno.EACCES, "parent identity unavailable")
+
+        def opened(path, flags, *, dir_fd=None):
+            if path == "..":
+                if flag is None or flags & flag != flag:
+                    raise PermissionError(errno.EACCES, "parent read denied")
+                visits.append(("open", dir_fd, flags))
+                if case == "unprovable":
+                    raise failure
+            return original_open(path, flags, dir_fd=dir_fd)
+
+        def stated(path, **kw):
+            if str(path).startswith(".."):
+                visits.append(("stat", kw.get("dir_fd"), kw.get("follow_symlinks")))
+                if case == "unprovable":
+                    raise failure
+            return original_stat(path, **kw)
+
+        with mock.patch.dict(I["_contains"].__globals__, _SEARCH=flag), \
+                mock.patch.object(os, "open", opened), mock.patch.object(os, "stat", stated):
+            with CHECK.assertRaisesRegex(PermissionError, "parent read denied"):
+                os.open("..", os.O_RDONLY | os.O_DIRECTORY)
+            if case == "unprovable":
+                with CHECK.assertRaises(PermissionError) as caught:
+                    I["bind"](c, items, snapshot, p)
+                CHECK.assertIs(caught.exception, failure)
+            else:
+                check(I["bind"](c, items, snapshot, p), [])
+                overlap = p.rename(c / "inside")
+                try:
+                    result = I["bind"](c, items, snapshot, overlap)
+                    check(result, [error(overlap, "INPUTS must be separate from the candidate", None),
+                                   error(overlap / EXP, "missing external expectation"),
+                                   error(overlap / DRAFT, "missing reviewed draft")])
+                finally:
+                    overlap.rename(p)
+        CHECK.assertTrue(visits)
+        for method, fd, flags in visits:
+            CHECK.assertIsInstance(fd, int)
+            equal(method, "open" if flag is not None else "stat")
+            equal(flags, flag | os.O_DIRECTORY | os.O_NOFOLLOW if flag is not None else False)
+
+
+@cases("behind-baseline")
+def stale(root, case):
+    f = F["build"](root, dict(layout="checkout", ref="B", head="A"))
+    snapshot = H["select"](f.repo, None, None)
+    equal(snapshot.base, f.oids["B"])
+    equal(F["git"](f.history, "show", f.oids["A"] + ":docs/adr/" + REC), FINAL)
+    CHECK.assertNotIn(REC, snapshot.at(snapshot.base).paths)
+    result = I["bind"](f.records, signals(f.files["candidate"]), snapshot, None)
+    entry = check(result, [error(f.records, needs_proof(f.base))])
+    equal((entry.expectation, entry.established), (None, False))
+
+
+@cases("partial-clean partial-absent partial-required partial-unrelated partial-mixed "
+       "partial-absent-unrelated partial-both")
+def partial(root, case):
+    # Remove a path before building B, or lose a layer-specific loose blob
+    # after selection. The missing path and the unavailable blob are distinct.
+    spec = F["mixed_spec"]()
+    absent = case in ("partial-absent", "partial-mixed", "partial-absent-unrelated")
+    if absent:
+        spec["B"] = {"003-other.md": None}
+    f = F["build"](root, spec)
+    snapshot = H["select"](f.repo, f.records, (f.history, f.base, f.proof))
+    args = f.records, signals(f.files["candidate"]), snapshot, f.proof
+    tree = snapshot.at(f.base)
+    equal("003-other.md" in tree.paths, not absent)
+    # A separate successful bind pins its own bytes. This snapshot has not
+    # read the blobs yet, so a pre-census loss cannot be masked by that cache.
+    prior = H["select"](f.repo, f.records, (f.history, f.base, f.proof))
+    check(I["bind"](f.records, args[1], prior, f.proof), [])
+    lost = []
+    if case in ("partial-required", "partial-mixed", "partial-both"):
+        lost.append("004-other.md")
+    if case in ("partial-unrelated", "partial-absent-unrelated", "partial-both"):
+        lost.append("005-other.md")
+    errors, restore = [], {}
+    for name in lost:
+        oid = F["git"](f.history, "rev-parse", f.base + ":docs/adr/" + name).decode().strip()
+        obj = f.history / ".git/objects" / oid[:2] / oid[2:]
+        restore[obj] = obj.read_bytes()
+        obj.unlink()
+        errors.append(error(f.base + ":docs/adr/" + name, "incomplete B census: missing blob " + oid,
+                            None, "C-d4-history"))
+    result = I["collect"](*args)
+    entry = check(result, errors)
+    CHECK.assertIs(result.snapshot, snapshot)
+    equal(entry.expectation, dict(TUPLE, source_commit=f.oids["P"]))
+    equal(entry.record.raw, FINAL)
+    retained = result.snapshot.at(f.base)
+    equal(retained.read("002-date.md"), f.files["B"]["002-date.md"])
+    CHECK.assertIn(b'amends: ["ADR-003", "ADR-004"]', retained.read("002-date.md"))
+    equal("003-other.md" in retained.paths, not absent)
+    for name in lost:
+        equal(prior.at(f.base).read(name), f.files["B"][name])
+        with CHECK.assertRaises(H["HistoryError"]):
+            retained.read(name)
+    for obj, data in restore.items():
+        obj.write_bytes(data)
+    check(I["collect"](*args), [])
+
+
+@cases("partial-companion partial-record partial-established partial-empty partial-io partial-ordinary")
+def collecting(root, case):
+    old = {REC: FINAL, FILE: JSON, **ORDINARY}
+    empty = case == "partial-empty"
+    ordinary = case == "partial-ordinary"
+    if ordinary:
+        old = {REC: FINAL.split(b"## Decision")[0]}
+    proof = {} if empty else {EXP: JSON}
+    if ordinary:
+        proof[DRAFT] = REVIEW
+    args = fixture(root, previous=ORDINARY if empty else old, current={} if empty else None, proof=proof)
+    c, _, tree, _ = args
+    name = {"partial-companion": FILE, "partial-record": REC, "partial-ordinary": REC}.get(
+        case, "001-source.md")
+    fault = H["HistoryError"]("lost " + name)
+    original = tree.read
+
+    def read(path):
+        if path == name:
+            raise fault
+        return original(path)
+
+    with mock.patch.object(tree, "read", read):
+        if case == "partial-io":
+            fault = OSError(errno.EIO, "base read failed")
+            with CHECK.assertRaises(OSError) as caught:
+                I["collect"](*args)
+            CHECK.assertIs(caught.exception, fault)
+            return
+        if case == "partial-established":
+            (c / FILE).write_bytes(F["expectation"](block_count=2))
+        result = I["collect"](*args)
+    errors = [error(Path(B) / name, "incomplete B census: lost " + name,
+                    ID if name == FILE else None, "C-d4-history")]
+    if case == "partial-established":
+        errors.append(error(c / FILE, "block_count differs from B"))
+    if ordinary:
+        errors.append(error(B, "new ID already has a record filename at B"))
+    entry = check(result, errors, () if empty else (ID,))
+    if not empty:
+        equal(entry.established, not ordinary)
+        equal(entry.baseline.raw if entry.baseline else None, None if name == REC else FINAL)
+        equal(entry.expectation, None if name == FILE else TUPLE)
+        equal(entry.external, TUPLE)
+    if case == "partial-established":
+        (c / FILE).write_bytes(JSON)
+    restored = [error(B, "new ID already exists as an ordinary record at B")] if ordinary else []
+    check(I["collect"](*args), restored, () if empty else (ID,))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", nargs="?", choices=CASES)
+    selected = parser.parse_args().case
+    for label in ([selected] if selected else CASES):
+        test, case = CASES[label]
+        with tempfile.TemporaryDirectory() as tmp:
+            test(Path(tmp).resolve(), case)
+        print("PASS:", label, flush=True)
