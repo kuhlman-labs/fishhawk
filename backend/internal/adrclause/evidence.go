@@ -133,6 +133,7 @@ func (i interval) covers(repo Repository, at time.Time) bool {
 }
 
 type actProof struct {
+	action                    string
 	gaps                      ReasonSet
 	ordered, additive, ignore bool
 }
@@ -148,15 +149,22 @@ func (s evidenceSnapshot) verifyAct(a act) actProof {
 		}
 	}
 	require(validText(c.ID) && validText(c.Body) && validText(c.Issue), "missing_comment")
-	require(c == a.Attested, "comment_mismatch")
+	attested := a.Attested
+	attested.At = c.At
+	matches := c.At.Equal(a.Attested.At) && c == attested
+	require(matches, "comment_mismatch")
 	require(!c.Edited || a.EditsVerified, "edit_authorship")
-	// Only an explicit, intact approval is known to be purely additive
-	// even when its time or the Captain's authority cannot be verified.
-	additive := len(gaps) == 0 && a.Explicit && a.Action == "approve" && a.Replacement == ""
+	// Authority can be uncertain even when the action is clear. Unproven
+	// intent or bytes leave both addition and removal possible.
+	action := a.Action
+	if !a.Explicit || len(gaps) != 0 {
+		action = ""
+	}
+	additive := action == "approve" && a.Replacement == ""
 	require(a.Applicable, "applicability")
 	ordered := a.TimeProven && !c.At.IsZero()
 	require(ordered, "act_time")
-	if ordered && c == a.Attested && c.At.After(s.At) {
+	if ordered && matches && c.At.After(s.At) {
 		return actProof{ignore: true}
 	}
 	if !c.At.IsZero() {
@@ -186,5 +194,5 @@ func (s evidenceSnapshot) verifyAct(a act) actProof {
 	} else {
 		require(a.Replacement == "", "invalid_replacement")
 	}
-	return actProof{gaps: gaps, ordered: ordered, additive: additive}
+	return actProof{action: action, gaps: gaps, ordered: ordered, additive: additive}
 }

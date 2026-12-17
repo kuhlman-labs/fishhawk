@@ -381,6 +381,10 @@ func TestMixedBatch(t *testing.T) {
 	t.Run("unverified foreign statement cannot be predecessor", func(t *testing.T) {
 		bothOrders(t, archive, p, []act{approval(mismatch, 1), exampleAct("replace", toolsIssue, mismatch, toolsDigest, 2)}, false, nil, missingExact())
 	})
+	t.Run("foreign manifest predecessor", func(t *testing.T) {
+		foreign := putManifest(c, mismatch)
+		bothOrders(t, archive, p, []act{batchApproval(foreign, 1), change(foreign, singletonDigest)}, false, nil, missingExact())
+	})
 	t.Run("unresolved live old cannot grant replacement", func(t *testing.T) {
 		batch := putManifest(c, x, unknown)
 		bothOrders(t, archive, p, []act{batchApproval(batch, 1), change(batch, newBatch)}, false, map[string]UseClass{x: Competitor}, Reason{"missing_preimage", unknown}, missingExact())
@@ -491,6 +495,14 @@ func toolsHistories(c Catalog) []toolsHistory {
 	incompleteExact := func(name string, events []act, reasons ...Reason) {
 		rows = append(rows, toolsHistory{name, events, false, exactTools(), reasons})
 	}
+	offset := direct
+	offset.Attested.At = offset.Current.At.In(time.FixedZone("offset", -5*3600))
+	positive("same instant", offset)
+	offset.Seat.Verified = false
+	positive("same instant repeat", approval(e, 0), offset)
+	future := withdraw(e, 61)
+	future.Attested.At = future.Current.At.In(time.FixedZone("offset", 3600))
+	positive("same instant future", direct, future)
 	positive("clean", first, current)
 	positive("identical", first, current, current)
 	positive("wrong location", first, exampleAct("withdraw", batchIssue, s, "", 2), current)
@@ -570,6 +582,14 @@ func toolsHistories(c Catalog) []toolsHistory {
 	absent := withdraw(s, 2)
 	absent.Seat.Verified = false
 	positive("absent removal", direct, absent, replace(s, x, 3))
+	positive("absent tied removal", direct, absent, replace(s, x, 2))
+	// The batch cannot be the subject on this issue. Only D can be.
+	changed := replace(singletonDigest, d, 2)
+	changed.Current.Body += " changed"
+	incompleteExact("changed absent transfer", []act{direct, changed, replace(d, x, 3)}, Reason{"comment_mismatch", changed.Current.ID})
+	implicitRemoval := withdraw(d, 2)
+	implicitRemoval.Explicit = false
+	incompleteExact("implicit removal", []act{direct, implicitRemoval, replace(d, x, 3)}, Reason{"not_explicit", implicitRemoval.Current.ID})
 	absent = replace(s, d, 2)
 	absent.Seat.Verified = false
 	positive("absent transfer", direct, absent, replace(d, x, 3))
@@ -631,6 +651,17 @@ func toolsHistories(c Catalog) []toolsHistory {
 	blocked("unbound current", []act{first, partial, current}, Reason{"comment_mismatch", partial.Current.ID}, Reason{"issue_binding", partial.Current.Issue})
 	partial.Current, partial.Attested = partial.Attested, partial.Current
 	blocked("unbound attestation", []act{first, partial, current}, Reason{"comment_mismatch", partial.Current.ID}, Reason{"issue_binding", partial.Attested.Issue})
+	for code, damage := range map[string]func(*act){
+		"not_explicit":     func(a *act) { a.Explicit = false },
+		"comment_mismatch": func(a *act) { a.Current.Body += " changed" },
+		"missing_comment":  func(a *act) { a.Current.Body, a.Attested.Body = "", "" },
+		"edit_authorship":  func(a *act) { a.Current.Edited, a.Attested.Edited = true, true },
+	} {
+		copyAct := current
+		copyAct.Current.ID, copyAct.Attested.ID = "second", "second"
+		damage(&copyAct)
+		blocked("same successor "+code, []act{first, current, copyAct}, order, Reason{code, "second"})
+	}
 	ambiguous := current
 	ambiguous.Action = ""
 	blocked("ambiguous same successor", []act{first, current, ambiguous}, order, Reason{"invalid_action", ambiguous.Current.ID}, Reason{"invalid_replacement", ambiguous.Current.ID})
@@ -713,8 +744,7 @@ func TestPossibleHistories(t *testing.T) {
 	for _, letter := range []string{"S", "D", "E", "X"} {
 		keys[strings.ToLower(letter)] = putManifest(p.Catalog, keys[letter])
 	}
-	check := func(t *testing.T, steps []oracleAct, independent bool) {
-		t.Helper()
+	materialize := func(steps []oracleAct) ([]act, bool) {
 		var acts []act
 		complete := true
 		for _, step := range steps {
@@ -745,6 +775,11 @@ func TestPossibleHistories(t *testing.T) {
 			}
 			acts = append(acts, a)
 		}
+		return acts, complete
+	}
+	check := func(t *testing.T, steps []oracleAct, independent bool) {
+		t.Helper()
+		acts, complete := materialize(steps)
 		want := unanimous(steps, map[string]bool{})
 		if independent && !want {
 			t.Errorf("independent exact outcome lost in oracle for %v", steps)
@@ -804,11 +839,42 @@ func TestPossibleHistories(t *testing.T) {
 			}
 		}
 	})
+	t.Run("redundant transfer", func(t *testing.T) {
+		check(t, []oracleAct{{1, "", "S", ""}, {2, "S", "D", ""}, {2, "S", "E", ""}, {3, "D", "E", ""}, {3, "D", "E", "seat"}}, true)
+	})
 	t.Run("bounded", testBoundedHistory)
 	t.Run("guarantees", testGuaranteedHistory)
 	t.Run("convergence", func(t *testing.T) {
 		check(t, []oracleAct{{1, "", "S", ""}, {2, "S", "D", ""}, {2, "S", "E", ""}, {3, "D", "E", ""}}, true)
 		check(t, []oracleAct{{1, "", "s", ""}, {2, "s", "d", ""}, {2, "s", "e", ""}, {3, "d", "e", ""}}, true)
+	})
+	t.Run("one use after convergence", func(t *testing.T) {
+		for i, letter := range []string{"S", "A", "B", "C", "D"} {
+			statement.RegionSHA256 = strings.Repeat(fmt.Sprint(i+1), 64)
+			keys[letter] = putStatement(p.Catalog, statement)
+		}
+		// Reaching C spends U or V. From there B needs U and D needs both.
+		for _, last := range []string{"D", "B"} {
+			t.Run(last+" to X", func(t *testing.T) {
+				steps := []oracleAct{
+					{1, "", "E", ""}, {2, "", "S", ""}, {3, "", "B", ""},
+					{14, "S", "A", "time"}, {15, "B", "D", "time"},
+					{4, "A", "C", ""}, {5, "D", "C", ""},
+					{6, "S", "", ""}, {7, "A", "", ""}, {8, "B", "", ""}, {9, "D", "", ""},
+					{10, "C", "S", ""}, {11, "A", "B", ""}, {12, last, "X", ""},
+				}
+				want := unanimous(steps, map[string]bool{})
+				if want != (last == "D") {
+					t.Fatalf("oracle grants %s to X history: %t", last, want)
+				}
+				acts, _ := materialize(steps)
+				var gaps []Reason
+				if !want {
+					gaps = []Reason{{"act_time", acts[3].Current.ID}, {"act_time", acts[4].Current.ID}}
+				}
+				bothOrders(t, archive, p, acts, want, exactTools(), gaps...)
+			})
+		}
 	})
 }
 
@@ -841,6 +907,26 @@ func testBoundedHistory(t *testing.T) {
 		h, visits := groupEvents(events).fold()
 		if visits > 3 || len(h.votes[key(2)].doubt) != 2 {
 			t.Errorf("merged changes visited %d facts, want at most 3 with both causes at end, got %v", visits, h.votes[key(2)])
+		}
+	})
+	t.Run("minimal prerequisites", func(t *testing.T) {
+		transfer := edge(0, 1)
+		transfer.ordered = false
+		transfer.gaps = ReasonSet{{"act_time", "transfer"}: {}}
+		independent := seed
+		independent.old = key(1)
+		independent.gaps = ReasonSet{{"seat_interval", "grant"}: {}}
+		// An independent route subsumes the transfer, in either arrival order.
+		for _, minute := range []int{0, 2} {
+			independent.at = instant(minute)
+			events := []event{seed, transfer, independent}
+			for range 2 {
+				h, _ := groupEvents(events).fold()
+				if routes := h.votes[key(1)].routes; len(routes) != 1 || len(routes[0]) != 0 {
+					t.Errorf("independent grant at %d retained redundant prerequisites %v", minute, routes)
+				}
+				slices.Reverse(events)
+			}
 		}
 	})
 	t.Run("unordered cycle", func(t *testing.T) {

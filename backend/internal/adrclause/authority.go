@@ -76,13 +76,18 @@ func (s evidenceSnapshot) evaluate(r *Record, out *Authority) {
 			left, right := s.placed(issue, old), s.placed(issue, next)
 			// A replacement must be possible on this issue as a whole.
 			// For an ambiguous action, either named object may matter.
-			ambiguous := a.Replacement != "" && a.Action != "replace"
+			ambiguous := a.Replacement != "" && proof.action != "replace"
 			if !ambiguous && (!left || !right) {
+				continue
+			}
+			// A designated issue alone cannot authorize a wholly foreign
+			// batch. Keep uncertain changes for gaps on the other endpoint.
+			if len(proof.gaps) == 0 && s.foreignBatch(old) {
 				continue
 			}
 			e := event{
 				at: a.Current.At, ordered: proof.ordered && a.Current.At.Equal(a.Attested.At),
-				action: a.Action, additive: proof.additive, gaps: maps.Clone(proof.gaps),
+				action: proof.action, additive: proof.additive, gaps: maps.Clone(proof.gaps),
 				old: vote{issue, a.Digest}, next: vote{issue, a.Replacement},
 			}
 			for i, uses := range [][]DigestUse{old, next} {
@@ -174,6 +179,12 @@ func (s evidenceSnapshot) placed(issue string, uses []DigestUse) bool {
 	}
 }
 
+func (s evidenceSnapshot) foreignBatch(uses []DigestUse) bool {
+	return len(uses) > 0 && uses[0].Version == manifestVersion && !slices.ContainsFunc(uses, func(u DigestUse) bool {
+		return u.Class == Unknown || u.Repository == s.Repo
+	})
+}
+
 // Reconcile by enclosing object before comparing members. In particular a
 // stale approval may be the necessary predecessor of a current replacement.
 type vote struct{ issue, digest string }
@@ -188,12 +199,33 @@ type event struct {
 
 // An entry is a possible vote. Live evidence with doubt may have been
 // removed. A possible addition alone has doubt but no live evidence.
-// spent tracks transfers necessary on every route to this key.
-// Merging routes intersects those prerequisites. A fresh grant resets them.
+// Each route records a sufficient set of spent transfers. At a join,
+// needing U or V does not mean that both are available again.
 type support struct {
-	live  bool
-	doubt ReasonSet
-	spent map[int]bool
+	live   bool
+	doubt  ReasonSet
+	routes []spent
+}
+
+type spent map[int]bool
+
+// A route with fewer prerequisites permits every continuation of a
+// superset. Keep only incomparable sets, never the orders producing them.
+func (used spent) subset(other spent) bool {
+	for id := range used {
+		if !other[id] {
+			return false
+		}
+	}
+	return true
+}
+
+func (v *support) mergeRoute(used spent) bool {
+	if slices.ContainsFunc(v.routes, func(r spent) bool { return r.subset(used) }) {
+		return false
+	}
+	v.routes = append(slices.DeleteFunc(v.routes, used.subset), used)
+	return true
 }
 
 type history map[vote]support
@@ -293,7 +325,7 @@ func (m changes) include(e event) {
 
 // Merge possible additions without weakening an independent grant.
 // Within a group a fact changes only on first arrival, a new original
-// cause, or evidence of a route that does not require a particular transfer.
+// cause, or discovery of a new minimal set of prerequisites.
 func (h history) add(k vote, v support) bool {
 	old, ok := h[k]
 	if !ok || len(v.doubt) == 0 && len(old.doubt) != 0 {
@@ -303,14 +335,14 @@ func (h history) add(k vote, v support) bool {
 	if len(old.doubt) == 0 && len(v.doubt) > 0 {
 		return false
 	}
-	n, m := len(old.doubt), len(old.spent)
+	n := len(old.doubt)
 	maps.Copy(old.doubt, v.doubt)
-	for id := range old.spent {
-		if !v.spent[id] {
-			delete(old.spent, id)
-		}
+	changed := n != len(old.doubt)
+	for _, route := range v.routes {
+		changed = old.mergeRoute(route) || changed
 	}
-	return n != len(old.doubt) || m != len(old.spent)
+	h[k] = old
+	return changed
 }
 
 func (v *support) question(gaps ReasonSet) {
@@ -320,14 +352,27 @@ func (v *support) question(gaps ReasonSet) {
 	maps.Copy(v.doubt, gaps)
 }
 
-func (v support) through(e event, gaps ReasonSet) support {
-	next := support{doubt: maps.Clone(gaps), spent: maps.Clone(v.spent)}
-	next.question(v.doubt)
-	if next.spent == nil {
-		next.spent = map[int]bool{}
+func (v support) through(e event, gaps ReasonSet, initial bool) (support, bool) {
+	if e.next.digest == "" {
+		return support{}, false
 	}
-	next.spent[e.id] = true
-	return next
+	next := support{doubt: maps.Clone(gaps)}
+	next.question(v.doubt)
+	for _, route := range v.routes {
+		if route[e.id] {
+			continue
+		}
+		// Keep the initial consumer and every unordered transfer. Within
+		// tied closure a repeated edge only retraces a cycle, reaching
+		// the same vote with a superset of its existing prerequisites.
+		if initial || !e.ordered {
+			used := spent{e.id: true}
+			maps.Copy(used, route)
+			route = used
+		}
+		next.routes = append(next.routes, route)
+	}
+	return next, len(next.routes) > 0
 }
 
 func (h reconciliation) note(k vote, gaps ReasonSet) {
@@ -342,7 +387,7 @@ func (h reconciliation) step(group, unordered []event) int {
 	add := history{}
 	for _, e := range group {
 		if e.action != "withdraw" && e.action != "replace" {
-			add.add(e.old, support{live: len(e.gaps) == 0, doubt: maps.Clone(e.gaps)})
+			add.add(e.old, support{live: len(e.gaps) == 0, doubt: maps.Clone(e.gaps), routes: []spent{nil}})
 		}
 		m.include(e)
 	}
@@ -358,8 +403,10 @@ func (h reconciliation) step(group, unordered []event) int {
 		if !present {
 			if len(c.gaps) > 0 {
 				h.note(k, c.gaps)
-				for target := range c.distinct {
-					h.note(vote{k.issue, target}, c.gaps)
+				// Without a predecessor only the act naming a target
+				// can introduce a direct gap there.
+				for _, e := range c.edges {
+					h.note(e.next, e.gaps)
 				}
 			}
 			continue
@@ -374,10 +421,10 @@ func (h reconciliation) step(group, unordered []event) int {
 		}
 		tie := c.required && len(c.distinct) > 1
 		for _, e := range c.edges {
-			if e.next.digest == "" || v.spent[e.id] {
+			next, ok := v.through(e, c.gaps, true)
+			if !ok {
 				continue
 			}
-			next := v.through(e, c.gaps)
 			if tie {
 				next.doubt[c.order] = struct{}{}
 				if len(e.gaps) == 0 && len(v.doubt) == 0 {
@@ -402,15 +449,17 @@ func (h reconciliation) step(group, unordered []event) int {
 
 // An arrival may precede or follow any consumer in this group. Transfer
 // only new facts. Even a cycle can introduce at most one copy of each
-// original cause per vote and interval, and each prerequisite can drop
-// only once. No ordering is chosen by traversal.
+// original cause per vote and interval. Each subset of unordered acts
+// per initial consumer can improve a vote at most once.
 func (h reconciliation) propagate(initial history, m changes) int {
 	add := history{}
 	var queue []vote
 	push := func(k vote, v support) {
 		if c := m[k]; c != nil {
 			v.question(c.gaps)
-			if slices.ContainsFunc(c.edges, func(e event) bool { return len(e.gaps) == 0 && !v.spent[e.id] }) {
+			if slices.ContainsFunc(c.edges, func(e event) bool {
+				return len(e.gaps) == 0 && slices.ContainsFunc(v.routes, func(r spent) bool { return !r[e.id] })
+			}) {
 				v.doubt[c.order] = struct{}{}
 			}
 		}
@@ -431,18 +480,19 @@ func (h reconciliation) propagate(initial history, m changes) int {
 		k := queue[i]
 		v := add[k]
 		for _, e := range m[k].edges {
-			if e.next.digest != "" && !v.spent[e.id] {
-				push(e.next, v.through(e, e.gaps))
+			if next, ok := v.through(e, e.gaps, false); ok {
+				push(e.next, next)
 			}
 		}
 	}
 	for k, v := range add {
 		// Dated transfers cannot recur outside this group. Retain only
 		// the unordered prerequisites across the interval boundary.
-		for id := range v.spent {
-			if id >= 0 {
-				delete(v.spent, id)
-			}
+		routes := v.routes
+		v.routes = nil
+		for _, route := range routes {
+			maps.DeleteFunc(route, func(id int, _ bool) bool { return id >= 0 })
+			v.mergeRoute(route)
 		}
 		h.votes.add(k, v)
 	}
@@ -472,10 +522,29 @@ func groupEvents(events []event) timeline {
 		for n < len(dated) && dated[0].at.Equal(dated[n].at) {
 			n++
 		}
-		t.groups = append(t.groups, dated[:n])
+		t.groups = append(t.groups, coalesceTransfers(dated[:n]))
 		dated = dated[n:]
 	}
 	return t
+}
+
+// A verified transfer settles an identical optional transfer at the
+// same instant. Both passes must see the same set of possible outcomes.
+func coalesceTransfers(group []event) []event {
+	verified := map[[2]vote]bool{}
+	for _, e := range group {
+		if e.action == "replace" && len(e.gaps) == 0 {
+			verified[[2]vote{e.old, e.next}] = true
+		}
+	}
+	return slices.DeleteFunc(group, func(e event) bool {
+		if e.action == "replace" && verified[[2]vote{e.old, e.next}] && len(e.gaps) == 1 {
+			for gap := range e.gaps {
+				return gap.Code == "seat_interval"
+			}
+		}
+		return false
+	})
 }
 
 func (t timeline) fold() (reconciliation, int) {
