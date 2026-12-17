@@ -1,0 +1,14 @@
+id: scenario:issue-6360/independent-pins
+statement: Two records report distinct pins and spans at exit 0. Losing either unique object exits 1 with the other matches intact.
+verify_hint: Compare two-pins stdout by ID and ordinal with first-pin-lost and second-pin-lost.
+steps: From the designated candidate root with GOPROXY=off, run for c in two-pins first-pin-lost second-pin-lost; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+assertions:
+    expected: Two independent pins succeed and losing either leaves the other intact.
+    observed_at_record: Six matches, ADR-901 pin c7b9cf5b and ADR-902 pin 785d211a. Each loss gave exit 1, C-d4-history on the affected block 3 and five surviving matches.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in two-pins first-pin-lost second-pin-lost; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

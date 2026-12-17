@@ -1,0 +1,14 @@
+id: scenario:issue-6360/documentation-parity
+statement: Usage, proof layout, remedies, links and example match the CLI. The guide reproduces the tuple and planted mismatch.
+verify_hint: Compare usage stderr and CLI stdout via C.docs/facts and C.docs/commands. Require exits 0 and 1 for documented examples.
+steps: From the designated candidate root with GOPROXY=off, run for c in C.docs/facts C.docs/commands accepted-links one-byte; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records". Compare with the guide and scripts/check-adr --help.
+assertions:
+    expected: Documented facts, usage, proof layout, remedies, links and examples match executable behavior.
+    observed_at_record: Both documentation selectors passed. Guide commands reproduced the accepted three-block tuple at exit 0 and planted block 2 mismatch at exit 1.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in C.docs/facts C.docs/commands accepted-links one-byte; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records". Compare with the guide and scripts/check-adr --help.
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z
