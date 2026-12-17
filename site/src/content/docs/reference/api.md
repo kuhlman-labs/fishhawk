@@ -547,7 +547,7 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/acceptance/transcript` | Record an acceptance transcript artifact for an acceptance stage |
 | `POST` | `/v0/runs/{run_id}/deployment/rollback` | Re-dispatch a delegating deploy's rollback path |
 | `POST` | `/v0/runs/{run_id}/installation-token` | Mint a GitHub App installation token for the run's repo |
-| `POST` | `/v0/runs/{run_id}/mcp-token` | Mint a short-lived MCP bearer token for the run |
+| `POST` | `/v0/runs/{run_id}/mcp-token` | Issue an MCP token after checking run ownership and signature |
 | `POST` | `/v0/runs/{run_id}/scope-amendments` | Request a mid-stage scope amendment (implement agent) |
 | `GET` | `/v0/runs/{run_id}/scope-amendments` | List a run's scope amendments |
 | `POST` | `/v0/runs/{run_id}/scope-amendments/{amendment_id}/decision` | Approve or deny a scope amendment (operator) |

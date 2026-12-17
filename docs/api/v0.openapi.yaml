@@ -39080,35 +39080,37 @@ paths:
   /v0/runs/{run_id}/mcp-token:
     post:
       operationId: issueMCPToken
-      summary: Mint a short-lived MCP bearer token for the run
+      summary: Issue an MCP token after checking run ownership and signature
       description: |
-        Per ADR-021 / #322 (resolved E19.1) the runner-side Claude
-        Code agent gets a per-run, read-only bearer token to call
-        the Fishhawk MCP server (`backend/cmd/fishhawk-mcp/`)
-        mid-execution. This endpoint mints that token (E19.8 /
-        #348).
+        The runner requests a short-lived bearer token scoped to the
+        run for its agent (ADR-021 / #322). The route checks the run
+        account when it can resolve the run. The handler always checks
+        the row it loads for issuance, even if the route lookup failed
+        or returned a different owner.
+
+        For an owned run the caller's workspace must match. Cookie
+        sessions require CSRF, a bound account and, when role lookup is
+        configured, the admin role. A local runner without an account
+        can sign for a successfully resolved untenanted run.
+
+        After authorization every caller must prove possession of the
+        per-run Ed25519 key from `signing-key` by signing the exact
+        request body (usually empty). Only then does the handler
+        select stage scopes and issue the token.
 
         Token shape:
         - `fhm_` prefix + 32 random bytes URL-safe base64. Distinct
           from the operator-facing `fhk_` API tokens so the bearer-
           auth middleware can route to the right authenticator.
-        - TTL: 60 minutes (load-bearing protection per ADR-021;
-          per-endpoint scope enforcement lands as a separate
-          ticket if needed).
+        - TTL: 60 minutes.
         - Stored as sha256 in `mcp_tokens`; plaintext is shown
           exactly once on issue. Subject of `mcp:run:<run_id>` is
           stamped on requests authenticated with the token.
 
-        Auth: Ed25519 signing-key path. The runner proves
-        possession by signing the (empty) request body with the
-        per-run private key it received from `signing-key`. Same
-        Ed25519 shape `installation-token` uses; no OIDC fallback
-        because this endpoint is runner-only (operators issue
-        interactive MCP tokens via the `/v0/tokens` flow).
-
-        Issuance is audited (`mcp_token_issued`). Payload carries
-        the token id, expiry, TTL, and the prefix — never the
-        plaintext bearer string.
+        Successful issuance attempts a best-effort `mcp_token_issued`
+        audit append without the plaintext. Denial issues no token and
+        emits no success event. Server errors redact internal causes and
+        return `error_ref` matching `X-Request-ID`.
       tags: [runner]
       security: []
       parameters:
@@ -39159,17 +39161,34 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '401':
           description: |
-            X-Fishhawk-Signature missing, malformed, or didn't
-            verify against the run's stored public key.
+            Missing signature (`auth_required`), malformed or incorrect
+            signature (`signature_invalid`), or expired key (`signing_key_expired`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '403':
+          description: |
+            Missing or mismatched identity for an owned run (`account_forbidden`).
+            Cookie writes also reject missing or invalid CSRF (`csrf_required`),
+            an unbound session after ownership passes (`account_unresolved`)
+            or a non-admin role (`insufficient_role`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: Missing run (`run_not_found`) or key (`signing_key_not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: Run lookup, signature verification or issuance failed (`internal_error`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            The backend doesn't have the MCP token / run / signing
-            repositories wired (dev backends running without the
-            full set).
+            Role lookup failed (`service_unavailable`) or a required MCP
+            token, run or signing repository is missing (`mcp_token_unconfigured`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

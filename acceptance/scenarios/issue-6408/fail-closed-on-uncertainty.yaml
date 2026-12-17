@@ -1,0 +1,14 @@
+id: scenario:issue-6408/fail-closed-on-uncertainty
+statement: POST /v0/runs/{run_id}/mcp-token returns 500 internal_error if the final run read fails and 503 service_unavailable if the account role lookup fails. Neither response exposes the underlying cause or records successful issuance.
+verify_hint: Use the repository-local HTTP harness TestHandleIssueMCPToken_ResolvedAccount in backend/internal/server/mcptoken_test.go on the sanctioned candidate tree to supply the faults. Check the HTTP status, error.code, safe error message, matching X-Request-ID and zero issuance audit entries.
+steps: In the sanctioned checkout at 37a8558fd5db4ef6511c608290117318aa500018, run cd backend && GOPROXY=off go test ./internal/server -count=1 -v -run '^TestHandleIssueMCPToken_ResolvedAccount$'. Verify individual PASS lines for final-error cookie-role-error.
+assertions:
+    expected: Final read failure returns 500 internal_error and role lookup failure 503 service_unavailable with safe messages, matching request IDs and zero successful issuance.
+    observed_at_record: Candidate HTTP harness passed final-error, cookie-role-error. All 17 subtests passed. The verbose output reports assertion outcomes only.
+    repro_handle: In the sanctioned checkout at 37a8558fd5db4ef6511c608290117318aa500018, run cd backend && GOPROXY=off go test ./internal/server -count=1 -v -run '^TestHandleIssueMCPToken_ResolvedAccount$'. Verify individual PASS lines for final-error cookie-role-error.
+origin:
+    issue: 6408
+    pr: 6413
+    run_id: c6421c02-d6c2-41c6-8c3a-af9e90878a95
+    head_sha: 37a8558fd5db4ef6511c608290117318aa500018
+    recorded_at: 2026-12-17T20:57:18Z

@@ -48,12 +48,9 @@ type mcpTokenResponse struct {
 // token scoped to the run so the runner-side Claude Code agent
 // can call the MCP server's read-only tool surface mid-execution.
 //
-// Auth: same Ed25519 signing-key path the installation-token
-// endpoint uses (#197 / E5.X). The runner already issued a per-
-// run key at stage start and proves possession by signing the
-// request body. No bearer auth: the runner has no operator
-// credentials; the signing key is what binds the request to the
-// run.
+// Auth: adminWrite on the issuing run and an independent Ed25519
+// signature over the request body. A runner signing for an untenanted
+// local run needs no operator credentials.
 //
 // Audit: a `mcp_token_issued` chain entry records the issuance.
 // Payload carries the token id + expiry + TTL — never the
@@ -87,6 +84,12 @@ func (s *Server) handleIssueMCPToken(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"get run failed", map[string]any{"error": err.Error()})
+		return
+	}
+
+	// The wrapper can fall through on a lookup error or see a different
+	// owner. Authorize the exact row used for scope selection and Issue.
+	if !s.enforceAccount(w, r, adminWrite, runRow) {
 		return
 	}
 

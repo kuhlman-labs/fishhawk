@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,7 +18,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
@@ -182,15 +186,19 @@ func mcpTokenServer(t *testing.T, runID uuid.UUID) (*Server, *signingFake, *fake
 // installation-token convention.
 func signedMCPTokenRequest(t *testing.T, s *Server, runID uuid.UUID, priv ed25519.PrivateKey, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, newMCPTokenRequest(runID, priv, body))
+	return rr
+}
+
+func newMCPTokenRequest(runID uuid.UUID, priv ed25519.PrivateKey, body []byte) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/v0/runs/"+runID.String()+"/mcp-token",
 		bytes.NewReader(body))
 	if priv != nil {
 		sig := ed25519.Sign(priv, signing.ComputeMessage(body))
 		req.Header.Set("X-Fishhawk-Signature", hex.EncodeToString(sig))
 	}
-	rr := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr, req)
-	return rr
+	return req
 }
 
 func TestHandleIssueMCPToken_HappyPath(t *testing.T) {
@@ -823,6 +831,203 @@ func TestHandleIssueMCPToken_ScopesNeverReachHostDispatch(t *testing.T) {
 					t.Errorf("%s-stage MCP token granted %s (reaches the host-dispatch marker): %v", typ, sc, mt.issued[0].Scopes)
 				}
 			}
+		})
+	}
+}
+
+// Each request gets its own script. Override the wrapper read independently
+// of the handler read, which normally loads the actual fixture row.
+type mcpAccountRuns struct {
+	run.Repository
+	firstRow           *run.Run
+	firstErr, finalErr error
+	reads              []uuid.UUID
+	stageReads         int
+}
+
+func (r *mcpAccountRuns) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	r.reads = append(r.reads, id)
+	if len(r.reads) == 1 {
+		if r.firstRow != nil || r.firstErr != nil {
+			return r.firstRow, r.firstErr
+		}
+	} else if r.finalErr != nil {
+		return nil, r.finalErr
+	}
+	return r.Repository.GetRun(ctx, id)
+}
+
+func (r *mcpAccountRuns) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	r.stageReads++
+	return r.Repository.ListStagesForRun(ctx, id)
+}
+
+type mcpAccountSigner struct {
+	*signingFake
+	verifies int
+}
+
+func (s *mcpAccountSigner) Verify(ctx context.Context, id uuid.UUID, message, signature []byte) error {
+	s.verifies++
+	return s.signingFake.Verify(ctx, id, message, signature)
+}
+
+func checkMCPRefusal(t *testing.T, got int, header http.Header, body []byte, status int, code string, secrets ...string) {
+	t.Helper()
+	if got != status {
+		t.Errorf("status = %d, want %d %s", got, status, code)
+	}
+	var envelope errorEnvelope
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || len(fields) != 1 || fields["error"] == nil ||
+		json.Unmarshal(body, &envelope) != nil || envelope.Error.Code != code {
+		t.Errorf("want one error envelope with code %s", code)
+	}
+	if status >= 500 && (envelope.Error.ErrorRef == "" || envelope.Error.ErrorRef != header.Get("X-Request-ID")) {
+		t.Error("missing or mismatched error_ref")
+	}
+	for _, value := range append(secrets, `"token"`, `"token_id"`, `"run_id"`, `"expires_at"`, mcptoken.TokenPrefix) {
+		if value != "" && bytes.Contains(body, []byte(value)) {
+			t.Error("refusal exposed a token field, credential, account or internal cause")
+			break
+		}
+	}
+}
+
+func checkMCPIssuedAudit(t *testing.T, payload []byte, resp mcpTokenResponse, scopes []string) {
+	t.Helper()
+	var event struct {
+		TokenID uuid.UUID `json:"token_id"`
+		RunID   uuid.UUID `json:"run_id"`
+		Scopes  []string  `json:"scopes"`
+	}
+	if json.Unmarshal(payload, &event) != nil || event.TokenID != resp.TokenID || event.RunID != resp.RunID ||
+		!slices.Equal(event.Scopes, scopes) || bytes.Contains(payload, []byte(resp.Token)) {
+		t.Error("issuance audit disagrees with token or includes plaintext")
+	}
+}
+
+// With a valid signature and writable store, dropping the handler check
+// issues a token even after a failed wrapper read or a change of owner.
+func TestHandleIssueMCPToken_ResolvedAccount(t *testing.T) {
+	lookupErr := errors.New("synthetic lookup fault")
+	roleErr := errors.New("synthetic role fault")
+	owner, foreign := bearerID(authzAcctA), bearerID(authzAcctB)
+	for _, tc := range []struct {
+		name                        string
+		caller                      Identity
+		local, unsigned, wrongKey   bool
+		firstErr, finalErr          error
+		ownerChanged, wrapperDenied bool
+		roles                       fakeAccountRoles
+		status                      int
+		code                        string
+	}{
+		{name: "transient-foreign", caller: foreign, firstErr: lookupErr, status: 403, code: "account_forbidden"},
+		{name: "transient-anonymous", firstErr: lookupErr, status: 403, code: "account_forbidden"},
+		{name: "transient-unbound-bearer", caller: bearerID(""), firstErr: lookupErr, status: 403, code: "account_forbidden"},
+		{name: "missing-foreign", caller: foreign, firstErr: run.ErrNotFound, status: 403, code: "account_forbidden"},
+		{name: "owner-changed", caller: foreign, ownerChanged: true, status: 403, code: "account_forbidden"},
+		{name: "stable-foreign", caller: foreign, wrapperDenied: true, status: 403, code: "account_forbidden"},
+		{name: "unsigned-foreign", caller: foreign, unsigned: true, firstErr: lookupErr, status: 403, code: "account_forbidden"},
+		{name: "cookie-unbound", caller: cookieID(""), local: true, firstErr: lookupErr, status: 403, code: "account_unresolved"},
+		{name: "cookie-member", caller: cookieID(authzAcctA), roles: fakeAccountRoles{role: account.RoleMember}, firstErr: lookupErr, status: 403, code: "insufficient_role"},
+		{name: "cookie-role-error", caller: cookieID(authzAcctA), roles: fakeAccountRoles{err: roleErr}, firstErr: lookupErr, status: 503, code: "service_unavailable"},
+		{name: "final-missing", caller: owner, firstErr: lookupErr, finalErr: run.ErrNotFound, status: 404, code: "run_not_found"},
+		{name: "final-error", caller: owner, firstErr: lookupErr, finalErr: lookupErr, status: 500, code: "internal_error"},
+		{name: "transient-owner", caller: owner, firstErr: lookupErr, status: 201},
+		{name: "cookie-admin", caller: cookieID(authzAcctA), roles: fakeAccountRoles{role: account.RoleAdmin}, firstErr: lookupErr, status: 201},
+		{name: "transient-local", local: true, firstErr: lookupErr, status: 201},
+		{name: "unsigned-owner", caller: owner, unsigned: true, firstErr: lookupErr, status: 401, code: "auth_required"},
+		{name: "wrong-key-owner", caller: owner, wrongKey: true, firstErr: lookupErr, status: 401, code: "signature_invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newOrchestratorRepo()
+			row := base.seedRun()
+			if !tc.local {
+				row.AccountID = authzAcctA
+			}
+			base.seedStage(row.ID, 1, run.StageStateRunning).Type = run.StageTypeImplement
+			runs := &mcpAccountRuns{Repository: base, firstErr: tc.firstErr, finalErr: tc.finalErr}
+			if tc.ownerChanged {
+				before := *row
+				before.AccountID = authzAcctB
+				runs.firstRow = &before
+			}
+			signer := &mcpAccountSigner{signingFake: newSigningFake()}
+			priv, _ := signer.issue(t, row.ID)
+			if tc.unsigned {
+				priv = nil
+			} else if tc.wrongKey {
+				priv, _ = newSigningFake().issue(t, row.ID)
+			}
+			req := newMCPTokenRequest(row.ID, priv, nil)
+			api, sessions := stubToken(), newFakeAuthRepo()
+			secrets := []string{authzAcctA, authzAcctB, lookupErr.Error(), roleErr.Error(), req.Header.Get("X-Fishhawk-Signature")}
+			switch {
+			case tc.caller.TokenID != "":
+				api.tok.AccountID = tc.caller.AccountID
+				req.Header.Set("Authorization", "Bearer "+api.tok.PlainText)
+				secrets = append(secrets, api.tok.PlainText)
+			case tc.caller.SessionID != "":
+				var acct uuid.UUID
+				if tc.caller.AccountID != "" {
+					acct = uuid.MustParse(tc.caller.AccountID)
+				}
+				_, session, err := sessions.SignIn(t.Context(), "github", auth.GitHubProfile{ID: 42, Login: "op"}, acct)
+				if err != nil {
+					t.Fatal("fixture sign-in failed")
+				}
+				csrf, err := generateCSRFToken()
+				if err != nil {
+					t.Fatal("fixture CSRF generation failed")
+				}
+				req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: session.PlainText})
+				req.AddCookie(&http.Cookie{Name: CSRFCookieName, Value: csrf})
+				req.Header.Set(CSRFHeaderName, csrf)
+				secrets = append(secrets, session.PlainText, csrf)
+			}
+			tokens, events := newFakeMCPTokenRepo(), &auditCapture{}
+			s := New(Config{
+				Logger: slog.New(slog.DiscardHandler), RunRepo: runs, SigningRepo: signer,
+				MCPTokenRepo: tokens, AuditRepo: events, APITokenRepo: api, AuthRepo: sessions, AccountRoles: tc.roles,
+			})
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, req)
+
+			wantReads := []uuid.UUID{row.ID, row.ID}
+			if tc.wrapperDenied {
+				wantReads = wantReads[:1]
+			}
+			if !slices.Equal(runs.reads, wantReads) {
+				t.Errorf("unexpected GetRun sequence (%d calls, want %d)", len(runs.reads), len(wantReads))
+			}
+			if tc.status != http.StatusCreated {
+				checkMCPRefusal(t, rec.Code, rec.Header(), rec.Body.Bytes(), tc.status, tc.code, secrets...)
+				wantVerify := 0
+				if tc.wrongKey {
+					wantVerify = 1
+				}
+				if signer.verifies != wantVerify || runs.stageReads != 0 || len(tokens.issued) != 0 ||
+					len(tokens.tokens) != 0 || len(tokens.byPlain) != 0 || len(events.appended) != 0 {
+					t.Errorf("Verify=%d stage reads=%d Issue=%d stored=%d byPlain=%d audit=%d, want Verify=%d and no side effects",
+						signer.verifies, runs.stageReads, len(tokens.issued), len(tokens.tokens), len(tokens.byPlain), len(events.appended), wantVerify)
+				}
+				return
+			}
+			var resp mcpTokenResponse
+			if rec.Code != tc.status || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.RunID != row.ID || resp.Token == "" ||
+				signer.verifies != 1 || len(tokens.issued) != 1 || len(tokens.tokens) != 1 || len(events.appended) != 1 {
+				t.Fatalf("expected one verified issuance and audit, status=%d", rec.Code)
+			}
+			params, stored, event := tokens.issued[0], tokens.tokens[resp.TokenID], events.appended[0]
+			if params.RunID != row.ID || params.TTL != mcptoken.DefaultTTL ||
+				!slices.Equal(params.Scopes, []string{"mcp:read", "write:scope-amendments"}) ||
+				stored == nil || stored.PlainText != resp.Token || !stored.ExpiresAt.Equal(resp.ExpiresAt) ||
+				event.RunID != row.ID || event.Category != CategoryMCPTokenIssued {
+				t.Error("unexpected grant, stored token or audit event")
+			}
+			checkMCPIssuedAudit(t, event.Payload, resp, params.Scopes)
 		})
 	}
 }
