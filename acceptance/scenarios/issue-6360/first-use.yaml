@@ -1,0 +1,14 @@
+id: scenario:issue-6360/first-use
+statement: Unaccepted sources and first-use body or link changes fail even with intact quotations.
+verify_hint: Compare source-no-acceptance, first-body and first-links stdout C-d4-source and exit 1 with unchanged and advanced exit 0.
+steps: From the designated candidate root with GOPROXY=off, run for c in source-no-acceptance first-body first-links unchanged advanced; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+assertions:
+    expected: Reject unaccepted sources and first-use body or link changes.
+    observed_at_record: All three exited 1 with C-d4-source, including C-accepted for missing acceptance. Unchanged and advanced exited 0.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in source-no-acceptance first-body first-links unchanged advanced; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

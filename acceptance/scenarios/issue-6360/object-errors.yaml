@@ -1,0 +1,14 @@
+id: scenario:issue-6360/object-errors
+statement: Missing or proven corrupt required loose and packed objects exit 1. Operational read failures exit 2. Restoration exits 0.
+verify_hint: Check C-d4-history stdout, block and OID or FAILED stderr via deleted-object, broken-object, C.modes/packed-history and tool-error.
+steps: From the designated candidate root with GOPROXY=off, run for c in deleted-object broken-object C.modes/packed-history tool-error default-intact; do scripts/test-adr-consolidations "$c" || exit 1; done. For tool-error set d=$(mktemp -d), run scripts/test-adr-consolidations --fixture tool-error "$d" then PATH="$d/bin:$PATH" "$d/repo/scripts/check-adr" and repeat without PATH override.
+assertions:
+    expected: Missing or corrupt required objects fail validation, operational I/O fails separately, healthy history passes.
+    observed_at_record: Deleted and broken objects exited 1 with C-d4-history. Packed-history passed. With fixture bin first on PATH, git failure exited 2 with FAILED. Normal PATH and intact checkout exited 0.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in deleted-object broken-object C.modes/packed-history tool-error default-intact; do scripts/test-adr-consolidations "$c" || exit 1; done. For tool-error set d=$(mktemp -d), run scripts/test-adr-consolidations --fixture tool-error "$d" then PATH="$d/bin:$PATH" "$d/repo/scripts/check-adr" and repeat without PATH override.
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

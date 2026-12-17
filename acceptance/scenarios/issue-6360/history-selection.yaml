@@ -1,0 +1,14 @@
+id: scenario:issue-6360/history-selection
+statement: An explicit directory borrows no history. Ordinary exports and proven ref absence pass. A broken default checkout fails even on ordinary input.
+verify_hint: Check CLI exit 0 on ordinary/export/no-ref, 1 with C-d4-history on explicit-no-proof or marked exports, 2 and FAILED stderr on broken-checkout.
+steps: 'From the designated candidate root with GOPROXY=off, run for c in ordinary export no-ref explicit-no-proof export-signal broken-checkout; do scripts/test-adr-consolidations "$c" || exit 1; done. '
+assertions:
+    expected: Isolated ordinary checks pass, marked checks require history and broken discovery is operational.
+    observed_at_record: Ordinary, export and no-ref exited 0. Explicit-no-proof and marked export exited 1 with C-d4-history. Broken checkout exited 2 with FAILED on stderr.
+    repro_handle: 'From the designated candidate root with GOPROXY=off, run for c in ordinary export no-ref explicit-no-proof export-signal broken-checkout; do scripts/test-adr-consolidations "$c" || exit 1; done. '
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z
