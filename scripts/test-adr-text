@@ -104,6 +104,9 @@ def bad_region(raw, message, identity=ID):
 cases["G.hash/vectors"] = vectors
 cases["G.hash/region"] = boundaries
 cases["G.hash/legacy"] = legacy
+cases["G.hash/early-closer"] = partial(
+    bad_region, HEADER.replace(b"\n---\n", b"\r---\r\r# ADR-901: Manual layout\r\rHIDDEN\n---\n") + b"BODY\n",
+    "ambiguous front matter boundary")
 cases["G.hash/utf8"] = invalid_utf8
 cases["G.hash/whitespace"] = whitespace
 for name, bad in {

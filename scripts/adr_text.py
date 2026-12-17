@@ -53,8 +53,12 @@ def region(raw, adr_id, title):
     lines = _lines(raw)
     if next(lines, (0, 0, ""))[2] != "---":
         raise ValueError("missing front matter")
-    for _, _, text in lines:
+    for start, _, text in lines:
         if text == "---":
+            # A lone CR can end front matter earlier for the legacy parser.
+            # Never discard the intervening body bytes from H.
+            if "---" in legacy_text(raw[:start]).split("\n")[1:]:
+                raise ValueError("ambiguous front matter boundary")
             break
     else:
         raise ValueError("unterminated front matter")

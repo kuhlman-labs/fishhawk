@@ -533,7 +533,7 @@ def entry_keys_ok(entry):
 def candidate_open(path, flags, root):
     # Retain full display paths for diagnostics and standalone helper calls.
     name = os.path.basename(path) if root is not None else path
-    return os.open(name, flags, dir_fd=root)
+    return os.open(name, flags, 0o666, dir_fd=root)
 
 
 def present(path, root):
@@ -1144,10 +1144,10 @@ def check_candidate(scripts, explicit, proof, adr_dir, root, write, table_mode):
                 with output:
                     output.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
                 os.replace("index.json.tmp", "index.json", src_dir_fd=root, dst_dir_fd=root)
-            except OSError:
+            except BaseException:
                 os.remove("index.json.tmp", dir_fd=root)
                 raise
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             print("check-adr: writing %s FAILED (%s)" % (index_path, exc),
                   file=sys.stderr)
             return 2

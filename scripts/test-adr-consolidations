@@ -103,7 +103,7 @@ sys.exit(status)
 WRITES = {"valid": "accepted-links", "rejected": "rejected", "failed-quote": "one-byte",
           "missing-proof": "explicit-no-proof", "failed-rejection": "reject-supersedes",
           "usage": "accepted", "ordinary": "ordinary-index", "history-io": "tool-error",
-          "temp-link": "accepted-links"}
+          "temp-link": "accepted-links", "surrogate": "ordinary"}
 
 
 def writer(case, root):
@@ -146,7 +146,22 @@ def writer(case, root):
     equal(after, before)
     expect(proc, result)
     if case == "valid":
+        equal(index.stat().st_mode & 0o111, 0, "published index must not be executable")
         S["check_links"](f, False)
+    if case == "surrogate":
+        record = f.records / S["PAGE"]
+        raw = record.read_bytes()
+        record.write_bytes(S["replace"](raw, b'"Page layout"', br'"A\ud800"'))
+        failed = run([s.argv[0], "--write-index", *s.argv[1:]], cwd=root, env=s.env)
+        equal(failed.returncode, 2, failed.stderr)
+        check.assertIn(b"writing " + os.fsencode(index) + b" FAILED", failed.stderr,
+                       "check --write-index failure contract in scripts/README.md")
+        check.assertNotIn(b"Traceback", failed.stderr)
+        equal(index.read_bytes(), s.index)
+        check.assertFalse(temp.exists(), "check --write-index cleanup in scripts/README.md")
+        record.write_bytes(raw)
+        invoke(s, "--write-index")
+        equal(index.read_bytes(), s.index)
     if case == "rejected":
         equal(json.loads(index.read_bytes())["records"], F["REJECTED"])
         for name in (S["PAGE"], S["DATE"]):
@@ -812,6 +827,17 @@ def front_newlines(root):
                                      S["YES"]["index.json"], *S["oracle"](f, dict(lines=lines), "accepted")))
 
 
+def early_closer(root):
+    s = make("accepted", root)
+    record = s.fixture.records / S["REC"]
+    hidden = b"\r---\r\r# ADR-901: Manual layout\r\rHIDDEN\n---\n"
+    record.write_bytes(S["replace"](record.read_bytes(), b"\n---\n", hidden))
+    proc = run(s.argv, cwd=root, env=s.env)
+    equal(proc.returncode, 1, proc.stdout)
+    check.assertIn(b"[C-d4-expect] ADR-901: ambiguous front matter boundary", proc.stdout,
+                   "check text boundaries in scripts/README.md and docs/spec/adr-consolidations-v1.md")
+
+
 def render_date(root):
     s = make("accepted", root)
     invoke(s)
@@ -890,6 +916,28 @@ def structure(root):
     for case in ("bad-json", "prose", "invalid-and-bad", "bad-id"):
         invoke(make(case, root / case))
 
+    # Change draft and final together and bind the edited H. A misplaced
+    # first citation must not suppress evidence for the two later blocks.
+    first = F["DRAFT"].split(b"#### Title and byline\n\n")[1].split(b"\n\n")[0] + b"\n\n"
+    context = b"## Context"
+    problem = S["problem"]
+    for case, spec, problems, blocks in (
+            ("citation", S["edited"]((first, b""), (context, first + context)),
+             [problem("marker", "ADR-901 line 17: misplaced citation")],
+             dict(lines=(17, 33, 42), failures={1: ("marker", "misplaced citation")})),
+            ("heading", S["edited"]((context, b"### Consolidated clauses\n\n" + context)),
+             [problem("marker", "ADR-901 line 27: expected one ### Consolidated clauses"),
+              problem("marker", "ADR-901 line 17: misplaced reserved heading")],
+             dict(lines=(31, 35, 44))),
+            ("fence", S["edited"]((b'["manual/**"]\n', b'["manual/**"]\n\n~~~\n')),
+             [problem("fence", "ADR-901 line 50: unclosed fence"),
+              problem("draft", "ADR-901 line 15: unclosed draft fence")], {})):
+        f = F["build"](root / case, spec)
+        argv = [str(HERE / "check-adr"), "--proof", f.history, f.base, f.proof, f.records]
+        _, evidence, effective = S["oracle"](f, blocks, "accepted")
+        invoke(S["Scenario"]("accepted", f, argv, F["git_env"](), case, {}, S["YES"]["index.json"],
+                             S["paths"](f, problems), evidence, effective))
+
 
 def packed_history(root):
     s = make("accepted", root)
@@ -917,7 +965,8 @@ def packed_history(root):
     invoke(s)
 
 
-EXTRA = {"bridge-isolation": bridge_isolation, "front-newlines": front_newlines, "render-date": render_date,
+EXTRA = {"bridge-isolation": bridge_isolation, "front-newlines": front_newlines, "early-closer": early_closer,
+         "render-date": render_date,
          "metadata-tail": metadata_tail, "search-only": search_only, "aliases": aliases, "drift": drift,
          "structure": structure, "packed-history": packed_history}
 

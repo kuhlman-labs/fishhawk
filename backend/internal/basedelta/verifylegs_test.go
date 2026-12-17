@@ -498,6 +498,8 @@ func repoFiles(t *testing.T) []string {
 	return out
 }
 
+// This change detector pins the declared inputs. It cannot discover new
+// files read by the harness, so review the list when those reads change.
 // The automatic bridge compiles only a literal fixture. The explicit
 // --compare-excerpt command has no tracked importer under reach rule (c).
 func TestADRConsolidationHarnessInputs(t *testing.T) {
