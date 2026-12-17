@@ -11,6 +11,58 @@ import (
 )
 
 func TestIncomingEffects(t *testing.T) {
+	for _, order := range []string{"forward", "reverse"} {
+		t.Run("qualifiers only/"+order, func(t *testing.T) {
+			files := changeFiles(t, "supersedes", false, false)
+			replaceFile(t, files, packPath, changeLine("supersedes"), strings.Replace(changeLine("supersedes"), "ADR-002", "ADR-001", 1))
+			files[storeFile] = bytes.ReplaceAll(files[storeFile], []byte(`"kind": "rule", "paths": ["src/**"]`), []byte(`"kind": "rule", "paths": ["elsewhere/**"]`))
+			replaceFile(t, files, targetFile, `"relationships": []`, `"relationships": [{"id":"ADR-002.use","kind":"incorporates","from":"ADR-002.legacy","to":"ADR-001.online"}]`)
+			p := changeProof(t, files)
+			replaceProof(p, "ADR-001", nil, files[storeFile])
+			if order == "reverse" {
+				reverseIndex(t, files)
+				slices.Reverse(p.Acts)
+			}
+			r := project(t, files, p, db)
+			q := r.Paths[db]
+			l := wantLead(t, r.Report, "supersedes", "ADR-003", "ADR-001", Supported)
+			if !slices.Contains(r.Report.Unexplained, l) || q.Accounts[l.From] != Positive || q.Accounts[l.To] != Positive ||
+				q.Clauses[store] != nil || q.Clauses[formatID] != nil || !slices.Contains(q.Clauses[legacy].Dependencies, online) {
+				t.Fatal("expected an unexplained lead and an incorporated condition without an on-path rule")
+			}
+			for _, id := range []string{online, offline, legacy} {
+				c := q.Clauses[id]
+				if r.Complete || q.Complete || c.State != Withheld || !includes(c.Incomplete, "unexplained_supersedes", l.From) {
+					t.Errorf("coverage=%t %s: %+v", q.Complete, id, c)
+				}
+			}
+		})
+		for _, status := range []string{"rejected", "proposed"} {
+			t.Run("stale status/"+status+"/"+order, func(t *testing.T) {
+				files, proof := readExample(t), approvedExample(t)
+				setPackStatus(t, files, status)
+				replaceFile(t, files, packPath, "Accepted.", status+".")
+				if order == "reverse" {
+					reverseIndex(t, files)
+					slices.Reverse(proof.Acts)
+				}
+				r := project(t, files, proof, db)
+				c := r.Paths[db].Clauses
+				rec := r.Archive.Records["ADR-003"]
+				if string(rec.Status) != status || rec.RegionSHA256 == exampleStatements()["ADR-003"].RegionSHA256 || r.Authority["ADR-003"].Manual {
+					t.Fatal("expected corroborated candidate status and stale approval")
+				}
+				for _, id := range []string{pack, legacy, store} {
+					if c[id].State != Withheld || !includes(c[id].Incomplete, "missing_exact", "ADR-003") || len(c[id].Changes) != 0 {
+						t.Errorf("stale %s left %s %+v", status, id, c[id])
+					}
+				}
+				if !includes(c[legacy].Incomplete, "unexplained_supersedes", "ADR-003") || !includes(c[store].Incomplete, "unexplained_amends", "ADR-003") {
+					t.Error("stale decision erased incoming changes")
+				}
+			})
+		}
+	}
 	t.Run("disputed off-path source", func(t *testing.T) {
 		files := readExample(t)
 		replaceFile(t, files, packSidecar, `"paths": ["src/**"]`, `"paths": ["src/other"]`)
@@ -530,6 +582,44 @@ func TestDanglingChange(t *testing.T) {
 	})
 	const dangling = `{"id":"ADR-003.typo","kind":"supersedes","from":"ADR-003.pack","to":"ADR-002.kept"}`
 	const valid = `{"id": "ADR-003.replace", "kind": "supersedes", "from": "ADR-003.pack", "to": "ADR-002.legacy"}`
+	for _, order := range []string{"forward", "reverse"} {
+		for _, tc := range []struct{ name, edge, target, code string }{
+			{"copy only", strings.Replace(dangling, "ADR-002.kept", "ADR-001.typo", 1), store, "unresolved_to"},
+			{"unmapped missing source", `{"id":"ADR-003.typo","kind":"supersedes","from":"ADR-003.unknown","to":"ADR-002.keep"}`, keep, "unresolved_from"},
+		} {
+			t.Run(tc.name+"/"+order, func(t *testing.T) {
+				files := readExample(t)
+				edges := []string{tc.edge, valid}
+				if order == "reverse" {
+					slices.Reverse(edges)
+					reverseIndex(t, files)
+				}
+				replaceFile(t, files, packSidecar, valid, strings.Join(edges, ","))
+				if tc.code == "unresolved_to" {
+					replaceFile(t, files, packPath, packLine, "")
+				} else {
+					files[packSidecar] = bytes.ReplaceAll(files[packSidecar], []byte("src/**"), []byte("elsewhere/**"))
+				}
+				p := changeProof(t, files)
+				if order == "reverse" {
+					slices.Reverse(p.Acts)
+				}
+				r := project(t, files, p, db)
+				q := r.Paths[db]
+				const claim = "ADR-003.typo"
+				c := q.Clauses[tc.target]
+				if !r.Authority["ADR-003"].Manual || q.Accounts["ADR-003"] != Unmapped || !r.Report.Invalid[claim] ||
+					r.Report.EdgeState[claim] != "" || c.State != Withheld || !includes(c.Incomplete, tc.code, claim) ||
+					!includes(c.Incomplete, "unexplained_supersedes", "ADR-003") || len(c.Changes) != 0 {
+					t.Fatalf("claim %s, %s %+v", r.Report.EdgeState[claim], tc.target, c)
+				}
+				if tc.code == "unresolved_from" && (q.Clauses[pack] != nil || includes(q.Clauses[legacy].Incomplete, tc.code, claim) ||
+					!includes(q.Clauses[legacy].Incomplete, "unexplained_supersedes", "ADR-003") || q.Clauses[formatID].State != Governing) {
+					t.Fatal("missing source leaked to unrelated clauses")
+				}
+			})
+		}
+	}
 	t.Run("0124e0d0", func(t *testing.T) {
 		clean := project(t, readExample(t), approvedExample(t), db)
 		for _, target := range []string{"ADR-001.typo", store} {

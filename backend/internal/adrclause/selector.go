@@ -42,6 +42,7 @@ var (
 	// local. A list of reasons followed by another list is insufficient.
 	choiceRE     = regexp.MustCompile(`(?i)^\*\*decided: [^*]+ is [^*]+\.\*\*(?: |$)`)
 	detailRE     = regexp.MustCompile(`^(?:$|\*\*[^*]+\.\*\* |[0-9]+\. )`)
+	withdrawalRE = regexp.MustCompile(`(?i)\b(?:reverse|withdraw|rescind|revoke|reject) (?:that|this|the|our) (?:decision|choice|adr|record)\b`)
 	optionListRE = regexp.MustCompile(`(?i)^- \*\*per-[\w-]+ [^*\r\n]+\.\*\* [^\r\n]+\r?\n- \*\*one shared [^*\r\n]+\.\*\* [^\r\n]+\r?\n\r?\n\*\*[^*\r\n]+\.\*\*\r?\n- \*\*`)
 	headingRE    = regexp.MustCompile(`^(#{1,6})(?:[ \t]+(.*)|$)`)
 	fenceRE      = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -114,7 +115,7 @@ func (r *Record) scanRegion(first, end int) []section {
 						optionListRE.Match(r.Region[start+len(raw):]) {
 						break
 					}
-					choice = choiceRE.MatchString(text) || choice && detailRE.MatchString(text)
+					choice = choiceRE.MatchString(text) || choice && detailRE.MatchString(text) && !withdrawalRE.MatchString(text)
 					if v := verdict(text, accepted && n < level && !voteHeading.MatchString(headings[level])); v != "" {
 						accepted = v == decisionrecord.StatusAccepted
 						votes = append(votes, v)

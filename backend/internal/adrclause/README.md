@@ -28,6 +28,8 @@ activation path. The examples carry no approvals.
   resolves the deviation. Failure leaves it unresolved. Issue text and
   closure can neither establish nor resolve a deviation. This pilot has no
   check evidence, so resolution alone remains `INCOMPLETE` (#6344).
+  Omitting `ArtifactRevision` adds `missing_artifact_revision` alongside
+  `missing_check` on each affected resolution without changing rule coverage.
 
 ## Reading a result
 
@@ -65,12 +67,18 @@ no coverage. Missing, unreadable, malformed or unapproved inputs leave named
 gaps. `unmapped` identifies missing coverage. Complete rule coverage requires
 a nonempty archive and query, full accounting and no unresolved rule blockers.
 
-Only corroborated proposed or rejected sources are inactive. The reader
-recognizes explicit Decision statements, with limited exceptions for legacy
-alternatives after acceptance. Nested `Rejected:` labels can name a repo
-option, describe two alternatives with separate parenthetical explanations,
-or describe reuse of a code span. Vote and review headings keep rejections
-visible. The addendum exception requires a local decided choice and a
+Only corroborated proposed or rejected sources are inactive. When a sidecar
+is present, its approval must also be current. A stale approval leaves
+the source and possible incoming effects withheld.
+
+The reader recognizes explicit Decision statements, with limited exceptions
+for legacy alternatives after acceptance. Nested `Rejected:` labels can name
+a repo option, describe two alternatives with separate parenthetical
+explanations, or describe reuse of a code span. Vote and review headings
+keep rejections visible. Nested bullets and labelled options can give a
+rejection reason without voting on the record. Explicit record rejections
+still count. Numbering or labelling a reversal ends the previous choice.
+The addendum exception requires a local decided choice and a
 structured pair of rejected per-unit and shared options. Two reasons and
 a following list alone cannot hide a reversal.
 
@@ -84,13 +92,18 @@ A conflicting vote or label leaves status uncertain and carries both
 findings to affected clauses. Superseded or uncertain change sources and
 unexplained incoming changes withhold dependent conclusions. Even an approved
 empty relationship list cannot explain a positive lead. A candidate link
-alone cannot block an independent rule.
-An unrefuted, approved dangling amendment or supersession leaves the target record's
-rules uncertain even with a resolved sibling, an unmapped source path or
-no separate record lead for that kind. Incorporation runs in the opposite
-direction and affects the incorporating clause. If the source refutes the
-change, the missing target still invalidates the declaration for coverage.
-The refuted claim cannot withhold or displace a rule.
+alone cannot block an independent rule. A local clause link cannot explain
+a record lead. When all qualified rules are off-path, an unexplained change
+withholds the matching qualifier and any clause that incorporates it.
+
+For an approved amendment or supersession, a missing source clause leaves
+the named target uncertain. A missing target leaves the record's rules
+uncertain unless the body refutes the change. Copies alone cannot refute
+a dangling claim. These gaps survive a resolved sibling, an unmapped source
+path or the absence of a separate record lead for that kind. Incorporation
+runs in the opposite direction and affects the incorporating clause. A
+refuted claim with a missing target still invalidates coverage but cannot
+withhold or displace a rule.
 A resolved copy conflict stays visible in `Report` alongside supported
 conclusions.
 

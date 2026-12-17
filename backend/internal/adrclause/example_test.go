@@ -310,6 +310,26 @@ func TestPortableProjection(t *testing.T) {
 }
 
 func TestDeviationIsolation(t *testing.T) {
+	for _, order := range []string{"forward", "reverse"} {
+		t.Run("missing artifact revision/"+order, func(t *testing.T) {
+			files, proof := readExample(t), approvedExample(t)
+			if order == "reverse" {
+				reverseIndex(t, files)
+				slices.Reverse(proof.Acts)
+			}
+			q := Query{Index: exampleRequest(), Repository: exampleRepository(), Snapshot: instant(60), Paths: []string{db}}
+			r := Check(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{files: files}}, q, proof)
+			want := wantDepartures()
+			for i := range want {
+				want[i].ArtifactRevision = ""
+				want[i].Resolution.gap("missing_artifact_revision", want[i].ID)
+			}
+			c := r.Paths[db].Clauses[store]
+			if !r.Complete || !r.Paths[db].Complete || c.State != Governing || !reflect.DeepEqual(c.Deviations, want) {
+				t.Fatalf("missing revision: coverage=%t departures=%+v", r.Complete, c.Deviations)
+			}
+		})
+	}
 	t.Run("repeated affected clause", func(t *testing.T) {
 		files, p := readExample(t), approvedExample(t)
 		replaceFile(t, files, storeFile, `"affected": ["ADR-001.store"]`, `"affected": ["ADR-001.store","ADR-001.format","ADR-001.store"]`)

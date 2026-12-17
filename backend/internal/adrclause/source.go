@@ -47,6 +47,8 @@ type MetadataField struct {
 	Unknown, Uncertain, Conflict bool
 }
 
+const verdictPrefix = `(?:[-*+] |[0-9]+\. |\*\*[^*]+\.\*\* )`
+
 var (
 	filenameRE      = regexp.MustCompile(`^([0-9]{3,})-[a-z0-9]+(-[a-z0-9]+)*\.md$`)
 	bareToken       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/#-]*$`)
@@ -59,14 +61,18 @@ var (
 	alternativeRE = regexp.MustCompile(`(?i)^rejected(?:\*\*)?:(?:\*\*)? (?:an? [\w-]+ repo|` +
 		`an? [*\w-]+(?: [*\w-]+)* \([^()]+\),? and (?:an?|no) [*\w-]+(?: [*\w-]+)* \([^()]+\)\.?|` +
 		`reusing the \x60[^\x60]+\x60(?: format| plan artifact(?:\. Its shape \([^)]+\) [^.]+)?)?\.?)$`)
-	// Voters and the record itself are not options. A possessive reference
-	// in an explanation ("this ADR's own Consequences") is not a vote.
-	recordVoteRE = regexp.MustCompile(`(?i)\b(?:majority|veto|captain|voters?|reviewers?|(?:this|the) (?:adr|record)|adr-[0-9]+)(?:$|[^\w'’])`)
+	// Match voters as the subjects of a pair, not modifiers of an
+	// option ("a Captain-only gate") or references to other records.
+	recordVoteRE = regexp.MustCompile(`(?i)\b(?:a (?:majority|veto|captain|voter|reviewer) \(|(?:this|the) (?:adr|record)(?:$|[^\w'’]))`)
+	// A list item can itself have a bold label. In a nested section,
+	// reasons attached to options do not vote on the record.
+	optionReasonRE = regexp.MustCompile(`(?i)^` + verdictPrefix + `+(?:\*\*)?rejected(?:\*\*)? because\b`)
+	outcomeRE      = regexp.MustCompile(`(?i)\*\*(?:outcome|decision|verdict|vote|result)\.\*\* `)
 	// Only explicit rejection statements extend the verdict grammar.
 	// Other prose starting with "Rejected" (e.g. "Rejected alternatives")
 	// contributes no vote, even after an acceptance.
-	rejectionRE = regexp.MustCompile(`(?i)^(?:[-*+] |[0-9]+\. |\*\*[^*]+\.\*\* )?` +
-		`(?:we (?:reverse that decision and )?reject this (?:adr|record)(?:[.!]|$)|(?:\*\*)?rejected(?:\*\*)?(?:$|[.;]| because\b))`)
+	rejectionRE = regexp.MustCompile(`(?i)^` + verdictPrefix +
+		`*(?:we (?:reverse that decision and )?reject (?:this|the) (?:adr|record|decision)\b|(?:\*\*)?rejected(?:\*\*)?(?:$|[.;]| because\b))`)
 	verdictRE = regexp.MustCompile(`(?i)^(accepted|approved|ratified|decided|adopted|proposed|rejected|superseded)(?:\*\*)?(?:$|[.:,!]| (?:[0-9]{4}-|\(|—|by\b|as\b|for\b|on\b))`)
 )
 
@@ -254,6 +260,9 @@ func (r *Record) compare(field string, a, b []string, origin string) {
 // merely check-adr's necessary condition, not evidence of a verdict.
 func verdict(line string, nested bool) decisionrecord.Status {
 	if rejectionRE.MatchString(line) {
+		if nested && optionReasonRE.MatchString(line) && !outcomeRE.MatchString(line) && !recordVoteRE.MatchString(line) {
+			return ""
+		}
 		return decisionrecord.StatusRejected
 	}
 	text := strings.TrimPrefix(line, "**")

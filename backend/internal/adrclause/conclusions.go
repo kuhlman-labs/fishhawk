@@ -44,30 +44,34 @@ func (s scope) dependencies() map[triple]Markers {
 	// Unmapped declarations can still identify possible incoming changes.
 	for id, r := range s.Archive.Records {
 		d := r.Declaration
-		if d == nil || inactive(r) || !s.Authority[id].Manual || s.view.Accounts[id] == Residual {
+		if d == nil || s.inactive(id) || !s.Authority[id].Manual || s.view.Accounts[id] == Residual {
 			continue
 		}
 		for _, e := range d.Relationships {
 			// A missing target remains a structural error even when the
 			// record body rules out this change. In that case neither
 			// a matching lead nor the no-lead fallback can give it force.
-			if s.Report.EdgeState[e.ID] == Refuted {
+			if e.Kind == "incorporates" || s.Report.EdgeState[e.ID] == Refuted {
 				continue
 			}
 			// A resolved sibling cannot bound a dangling target in the same
 			// record change. Preserve the relationship's original cause.
-			if _, ok := s.claims[e.ID].Incomplete[Reason{"unresolved_to", e.ID}]; ok && e.Kind != "incorporates" {
+			if _, ok := s.claims[e.ID].Incomplete[Reason{"unresolved_to", e.ID}]; ok {
 				key := recordChange(e)
 				m := dangling[key]
 				m.merge(s.claims[e.ID])
 				dangling[key] = m
+			} else if _, ok := s.claims[e.ID].Incomplete[Reason{"unresolved_from", e.ID}]; ok {
+				// A missing source still names one precise target, even
+				// outside positive scope or alongside a resolved sibling.
+				s.block(&Lead{From: id, Kind: e.Kind}, e.To, s.claims[e.ID])
 			}
 		}
 	}
 	nodes := s.view.Clauses
 	for id, d := range s.positive {
 		r := s.Archive.Records[id]
-		if inactive(r) || !s.Authority[id].Manual {
+		if s.inactive(id) || !s.Authority[id].Manual {
 			continue
 		}
 		if r.Status == decisionrecord.StatusAccepted {
@@ -121,7 +125,7 @@ func (s scope) dependencies() map[triple]Markers {
 func (s scope) incoming(dangling map[triple]Markers) {
 	for from, leads := range s.Report.LeadsFrom {
 		r := s.Archive.Records[from]
-		if inactive(r) || s.view.Accounts[from] == Residual {
+		if s.inactive(from) || s.view.Accounts[from] == Residual {
 			continue
 		}
 		for _, l := range leads {
@@ -155,7 +159,11 @@ func (s scope) incoming(dangling map[triple]Markers) {
 
 func (s scope) blockRules(l *Lead, missing Markers) {
 	for id := range s.view.Clauses {
-		if (l.To == "" || clauseOwner(id) == l.To) && s.Report.Clauses[id].Kind == "rule" {
+		// Withhold a qualifier directly when none of its rules are in
+		// view. An incorporation can still depend on that qualifier.
+		clause := s.Report.Clauses[id]
+		if (l.To == "" || clauseOwner(id) == l.To) &&
+			!slices.ContainsFunc(clause.Qualifies, func(rule string) bool { return s.view.Clauses[rule] != nil }) {
 			s.block(l, id, missing)
 		}
 	}

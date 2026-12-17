@@ -137,7 +137,7 @@ func bodyEvidence(r *Record, key triple) (LeadState, string, Markers) {
 	return "", "", Markers{}
 }
 
-func (idx *leadIndex) classify(a Archive, key triple) (LeadState, string, Markers) {
+func (idx *leadIndex) classify(a Archive, key triple, dangling bool) (LeadState, string, Markers) {
 	state, detail, markers := bodyEvidence(a.Records[key.from], key)
 	if key.to == "" { // Unknown targets in different fields need not coincide.
 		return state, detail, markers
@@ -164,10 +164,11 @@ func (idx *leadIndex) classify(a Archive, key triple) (LeadState, string, Marker
 			if key.from == alt.from && (state == Supported || state == Disputed) {
 				continue
 			}
-			if state == Supported {
-				return Disputed, detail + " vs " + why, Markers{Conflict: ReasonSet{{"lead_conflict", key.from}: {}}}
+			markers.merge(Markers{Conflict: ReasonSet{{"lead_conflict", key.from}: {}}})
+			if state == Supported || state == Disputed {
+				return Disputed, detail + " vs " + why, markers
 			}
-			return Refuted, why, Markers{Conflict: ReasonSet{{"lead_conflict", key.from}: {}}}
+			return Refuted, why, markers
 		}
 		uncertain = uncertain || other == Disputed
 		contrary = fmt.Sprintf("%s %s %s (%s.%s)", alt.from, alt.kind, alt.to, l.Origins[0].Copy, l.Origins[0].Field)
@@ -177,9 +178,9 @@ func (idx *leadIndex) classify(a Archive, key triple) (LeadState, string, Marker
 		markers.Conflict = ReasonSet{{"lead_conflict", key.from}: {}}
 	case state != Supported && contrary != "":
 		markers.Conflict = ReasonSet{{"lead_conflict", key.from}: {}}
-		// Ambiguous body evidence cannot prove a contradiction even
-		// when no copy names this particular change.
-		if idx.byKey[key] != nil || uncertain {
+		// Ambiguity cannot refute a change. For a dangling claim
+		// only contrary body evidence can rule it out.
+		if dangling || idx.byKey[key] != nil || uncertain {
 			return Disputed, contrary, markers
 		}
 		return Refuted, contrary, markers
@@ -199,7 +200,7 @@ func (p *Report) reconcile(a Archive, ids []string, edges []Relationship) {
 	p.EdgeState = make(map[string]LeadState)
 	for _, l := range idx.order {
 		key := triple{l.Kind, l.From, l.To}
-		l.State, l.Detail, l.Markers = idx.classify(a, key)
+		l.State, l.Detail, l.Markers = idx.classify(a, key, false)
 		p.LeadsFrom[l.From] = append(p.LeadsFrom[l.From], l)
 		p.LeadsTo[l.To] = append(p.LeadsTo[l.To], l)
 		if len(l.Conflict) > 0 {
@@ -211,12 +212,13 @@ func (p *Report) reconcile(a Archive, ids []string, edges []Relationship) {
 	}
 	// Resolve both kinds before evaluating the supersedes-only encoding.
 	for _, e := range edges {
-		if l := idx.byKey[recordChange(e)]; l != nil && !p.Invalid[e.ID] {
+		key := recordChange(e)
+		if l := idx.byKey[key]; key.from != key.to && l != nil && !p.Invalid[e.ID] {
 			l.Matches = append(l.Matches, e)
 		}
 	}
 	for _, e := range edges {
-		state, detail, markers := idx.checkEdge(a, e)
+		state, detail, markers := idx.checkEdge(a, e, p.Invalid[e.ID])
 		// A missing clause does not hide a definitive source conflict.
 		// Otherwise leave the claim unresolved for incoming coverage.
 		if p.Invalid[e.ID] && state != Refuted {
@@ -249,7 +251,7 @@ func recordChange(e Relationship) triple {
 	return triple{e.Kind, clauseOwner(e.From), clauseOwner(e.To)}
 }
 
-func (idx *leadIndex) checkEdge(a Archive, e Relationship) (LeadState, string, Markers) {
+func (idx *leadIndex) checkEdge(a Archive, e Relationship, dangling bool) (LeadState, string, Markers) {
 	key := recordChange(e)
 	if e.Kind == "incorporates" || key.from == key.to {
 		// Neither incorporation nor a local clause link has a record counterpart.
@@ -269,5 +271,5 @@ func (idx *leadIndex) checkEdge(a Archive, e Relationship) (LeadState, string, M
 		}
 		return Supported, "", Markers{}
 	}
-	return idx.classify(a, key)
+	return idx.classify(a, key, dangling)
 }

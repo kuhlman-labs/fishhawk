@@ -236,6 +236,7 @@ func TestMetadataLeads(t *testing.T) {
 		}{
 			{"mixed", packLine, "amends", "ADR-002.typo"},
 			{"sibling", packLine, "supersedes", "ADR-002.typo"},
+			{"copies only", "", "supersedes", "ADR-001.typo"},
 			{"silent", "", "amends", "ADR-004.typo"},
 			{"unknown", strings.Replace(packLine, `["ADR-001"]`, "null", 1), "amends", "ADR-004.typo"},
 			{"disputed", strings.Replace(packLine, `["ADR-001"]`, `[] ["ADR-004"]`, 1), "amends", "ADR-004.typo"},
@@ -590,6 +591,41 @@ func TestMetadataLeads(t *testing.T) {
 			t.Fatalf("uncertain change treated as refuted %v", p.Findings)
 		}
 	})
+	for _, order := range []string{"forward", "reverse"} {
+		t.Run("ambiguous opposed body/"+order, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packPath, packLine, strings.Replace(packLine, `["ADR-001"]`, `["ADR-001",9]`, 1))
+			replaceFile(t, files, "policy/log/001-store.md", "metadata.** amends: []", `metadata.** amends: ["ADR-003"]`)
+			if order == "reverse" {
+				reverseIndex(t, files)
+			}
+			a := loadFiles(t, files)
+			p := Validate(a)
+			l := wantLead(t, p, "amends", "ADR-003", "ADR-001", Disputed)
+			if !slices.Contains(p.Unexplained, l) || !includes(l.Incomplete, "metadata_uncertain", l.From) ||
+				!includes(l.Conflict, "lead_conflict", l.From) || !reportReason(p, l.From, "ADR-003.extend", "relationships", "relationship_uncertain", false) {
+				t.Fatalf("lost opposing evidence %+v, findings %v", l, p.Findings)
+			}
+			wantEdge(t, p, a.Records[l.From].Declaration.Relationships[0], Disputed)
+			wantLead(t, p, "supersedes", "ADR-003", "ADR-002", Supported)
+		})
+		t.Run("local link and self lead/"+order, func(t *testing.T) {
+			a := indexFixture(t)
+			r := a.Records["ADR-001"]
+			r.Front.Amends = []string{"ADR-001"}
+			e := Relationship{"ADR-001.local", "amends", formatID, store}
+			r.Declaration.Relationships = []Relationship{e, {"ADR-001.use", "incorporates", store, online}}
+			if order == "reverse" {
+				slices.Reverse(r.Declaration.Relationships)
+			}
+			p := Validate(a)
+			wantEdge(t, p, e, Supported)
+			l := wantLead(t, p, "amends", "ADR-001", "ADR-001", Supported)
+			if len(l.Matches) != 0 || !slices.Contains(p.Unexplained, l) {
+				t.Fatalf("local link explained record change %+v", l)
+			}
+		})
+	}
 	t.Run("opposed body facts", func(t *testing.T) {
 		files := readExample(t)
 		replaceFile(t, files, "policy/log/001-store.md", "metadata.** amends: []", `metadata.** amends: ["ADR-003"]`)

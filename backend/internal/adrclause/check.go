@@ -136,8 +136,12 @@ func (r *Result) project(path string) *Projection {
 	return p
 }
 
-func inactive(r *Record) bool {
-	return r != nil && (r.Status == decisionrecord.StatusProposed || r.Status == decisionrecord.StatusRejected)
+// A present declaration needs current approval before candidate prose can
+// retire its effects. Legacy sources without a sidecar retain the status test.
+func (s scope) inactive(id string) bool {
+	r := s.Archive.Records[id]
+	return r != nil && (r.Sidecar.State == Absent || s.Authority[id].Manual) &&
+		(r.Status == decisionrecord.StatusProposed || r.Status == decisionrecord.StatusRejected)
 }
 
 func (s scope) account(id, path string) {
@@ -178,7 +182,7 @@ func (s scope) account(id, path string) {
 	for _, key := range match.Clauses {
 		c := &Conclusion{Citation: r.Selectors[key].Citation, State: Governing}
 		p.Clauses[key] = c
-		if inactive(r) {
+		if s.inactive(id) {
 			c.State = Inactive
 			continue
 		}
@@ -199,6 +203,9 @@ func (s scope) deviations(d *Declaration) {
 			continue
 		}
 		row := Departure{ID: v.ID, OwnerIssue: v.OwnerIssue, ClosureCheck: v.ClosureCheck, ArtifactRevision: s.ArtifactRevision}
+		if row.ArtifactRevision == "" {
+			row.Resolution.gap("missing_artifact_revision", v.ID)
+		}
 		row.Resolution.gap("missing_check", v.ID)
 		for _, id := range slices.Compact(slices.Sorted(slices.Values(v.Affected))) {
 			if c := s.view.Clauses[id]; c != nil {
