@@ -420,6 +420,43 @@ func TestPlanDefectApprovalProof(t *testing.T) {
 	t.Run("boundary", func(t *testing.T) { defectProofBoundaries(t, pool) })
 	t.Run("refuse", func(t *testing.T) { defectProofRefusals(t, pool) })
 	t.Run("lineage", func(t *testing.T) { defectLineageRefusals(t, pool) })
+	t.Run("escalated-quorum", func(t *testing.T) {
+		f := newDefect(t, pool, "revised-two")
+		for _, predicate := range []string{"escalated_member_of", "min_permission"} {
+			t.Run(predicate, func(t *testing.T) {
+				s := f.snapshot(t)
+				// The first fresh voter qualified at submission. At the
+				// second count the discarded voter could have replaced them.
+				for _, e := range s.Entries[4:6] {
+					p := defectObject(e.Payload)["predicate_snapshot"].(map[string]any)
+					p["escalated"], p["predicate_result"] = true, "satisfied"
+					if predicate == "escalated_member_of" {
+						p[predicate], p["member_resolved"] = []string{"example/reviewers"}, true
+					} else {
+						p[predicate], p["resolved_permission"] = "write", "write"
+					}
+					defectField(e, "predicate_snapshot", p)
+				}
+				t.Log("If escalated quorum proof changes, update Refusals in docs/api/v0.md")
+				defectDenyProof(t, s, f.auth, run.ErrPlanDefectPlanUnavailable)
+
+				// Three eligible subjects force both fresh votes to count.
+				reached := s.Entries[5]
+				p := defectObject(reached.Payload)["predicate_snapshot"].(map[string]any)
+				p["count_eligible"] = 3
+				defectField(reached, "predicate_snapshot", p)
+				f.prove(t, s, defectPolicy(), 1)
+
+				// An older rejection cannot explain a fourth approval.
+				rejected := *s.Approvals[0]
+				rejected.ID, rejected.ApproverSubject, rejected.Decision = uuid.New(), "github:other", approval.DecisionReject
+				s.Approvals = append(s.Approvals, &rejected)
+				p["count_eligible"] = 4
+				defectField(reached, "predicate_snapshot", p)
+				defectDenyProof(t, s, f.auth, run.ErrPlanDefectPlanUnavailable)
+			})
+		}
+	})
 	t.Run("revised-scope-retry", func(t *testing.T) {
 		t.Log("If retry proof changes, update the Refusals guidance in docs/api/v0.md")
 		f := newDefect(t, pool, "revised-scope-retry")

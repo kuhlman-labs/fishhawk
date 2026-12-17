@@ -359,6 +359,7 @@ type defectPredicate struct {
 	Member            *bool         `json:"member_resolved"`
 	MinPermission     string        `json:"min_permission"`
 	MemberOf          string        `json:"member_of"`
+	Escalated         bool          `json:"escalated"`
 	EscalatedMemberOf []string      `json:"escalated_member_of"`
 }
 
@@ -366,9 +367,13 @@ type defectPredicate struct {
 // artifact key. Every current row must have exactly one subsequent event.
 func (id *defectIdentity) decisions(s PlanDefectSnapshot, gate PlanDefectGate, report time.Time) []*audit.Entry {
 	votes := make(map[string]*approval.Approval)
+	stageApprovers := make(map[string]struct{})
 	for _, v := range s.Approvals {
 		if v == nil || v.StageID != id.GateID || v.SubmittedAt.IsZero() {
 			return nil
+		}
+		if v.Decision == approval.DecisionApprove {
+			stageApprovers[v.ApproverSubject] = struct{}{}
 		}
 		if v.SubmittedAt.Before(id.Dispatch) {
 			continue
@@ -484,7 +489,7 @@ func (id *defectIdentity) decisions(s PlanDefectSnapshot, gate PlanDefectGate, r
 		id.Votes = append(id.Votes, vote)
 		matched = append(matched, e)
 	}
-	if len(votes) != 0 || (gate.Approvals != nil && !defectQuorumReached(counted)) {
+	if len(votes) != 0 || (gate.Approvals != nil && !defectQuorumReached(counted, len(stageApprovers))) {
 		return nil
 	}
 	return matched
@@ -536,7 +541,7 @@ func (d defectDecision) recordPredicate(e *audit.Entry, gate *spec.Approvals, co
 // Votes commit before their audit entries. A reached snapshot can be
 // appended first, so check it against all matched votes under the same
 // membership requirements without reordering the decisions.
-func defectQuorumReached(counted map[string]defectPredicate) bool {
+func defectQuorumReached(counted map[string]defectPredicate, stageApprovers int) bool {
 	for _, p := range counted {
 		if !*p.Reached {
 			continue
@@ -546,6 +551,15 @@ func defectQuorumReached(counted map[string]defectPredicate) bool {
 			if vote.MinPermission == p.MinPermission && vote.MemberOf == p.MemberOf && slices.Equal(vote.EscalatedMemberOf, p.EscalatedMemberOf) {
 				fresh++
 			}
+		}
+		if len(p.EscalatedMemberOf) > 0 || (p.Escalated && p.MinPermission != "") {
+			// Escalated forge checks re-evaluate the whole stage but record
+			// only a total. Every approver outside the matching fresh set
+			// could be in that total, including votes on discarded plans.
+			if *p.Eligible > stageApprovers {
+				continue
+			}
+			fresh = *p.Eligible - (stageApprovers - fresh)
 		}
 		if fresh >= p.Required {
 			return true
