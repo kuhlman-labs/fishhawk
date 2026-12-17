@@ -165,12 +165,17 @@ func (f *defectFixture) upload(t *testing.T, body string) *artifact.Artifact {
 	return a
 }
 
-func (f *defectFixture) generate(t *testing.T, body string) {
+func (f *defectFixture) dispatchAndUpload(t *testing.T, body string) {
 	t.Helper()
 	f.gate = f.transition(t, f.gate, run.StageStateDispatched, run.StageStateRunning)
 	a := f.upload(t, body)
 	f.artifact = a
 	f.event(t, f.gate, "plan_generated", audit.ActorSystem, nil, map[string]any{"run_id": f.owner.ID, "stage_id": f.gate.ID, "artifact_id": a.ID, "schema_version": "standard_v1", "content_hash": a.ContentHash, "size_bytes": len(body)})
+}
+
+func (f *defectFixture) generate(t *testing.T, body string) {
+	t.Helper()
+	f.dispatchAndUpload(t, body)
 	f.gate = f.transition(t, f.gate, run.StageStateAwaitingApproval)
 }
 
@@ -275,11 +280,20 @@ func newDefect(t *testing.T, pool *pgxpool.Pool, mode string) *defectFixture {
 	defectOK(t, err)
 	f.gate, err = repo.CreateStage(ctx, run.CreateStageParams{RunID: row.ID, Sequence: 1, Type: run.StageTypePlan, ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code", RequiresApproval: true})
 	defectOK(t, err)
-	if mode == "revised" || mode == "mixed" || mode == "revised-two" {
+	if mode == "revised" || mode == "mixed" || mode == "revised-two" || mode == "revised-scope-retry" {
 		f.generate(t, strings.Replace(defectPlan, "Update the widget", "Update the old widget", 1))
 		f.vote(t, "github:discarded", 2, 1, surface, false, true)
 		f.event(t, f.gate, "plan_revised", audit.ActorUser, new("github:editor"), map[string]any{"stage_id": f.gate.ID})
 		f.gate = f.transition(t, f.gate, run.StageStatePending)
+	}
+	if mode == "revised-scope-retry" {
+		// Scope refusal follows plan_generated but precedes awaiting approval.
+		f.dispatchAndUpload(t, strings.ReplaceAll(defectPlan, "README.md", "other.md"))
+		f.event(t, f.gate, "plan_scope_retry", audit.ActorSystem, nil, map[string]any{"stage_id": f.gate.ID})
+		_, err = run.FailStage(ctx, repo, f.gate.ID, run.FailureA, "plan_scope_regression_retry")
+		defectOK(t, err)
+		f.gate, err = repo.RetryStage(ctx, f.gate.ID, run.StageStatePending)
+		defectOK(t, err)
 	}
 	body := defectPlan
 	if mode == "fanout" || mode == "retry-fanout" {
@@ -406,6 +420,17 @@ func TestPlanDefectApprovalProof(t *testing.T) {
 	t.Run("boundary", func(t *testing.T) { defectProofBoundaries(t, pool) })
 	t.Run("refuse", func(t *testing.T) { defectProofRefusals(t, pool) })
 	t.Run("lineage", func(t *testing.T) { defectLineageRefusals(t, pool) })
+	t.Run("revised-scope-retry", func(t *testing.T) {
+		t.Log("If retry proof changes, update the Refusals guidance in docs/api/v0.md")
+		f := newDefect(t, pool, "revised-scope-retry")
+		s := f.snapshot(t)
+		f.accept(t, f.prove(t, s, defectPolicy(), 1))
+		f.counts(t, 1, 1)
+
+		// The refused upload must still match its pre-dispatch artifact.
+		defectField(s.Entries[3], "content_hash", f.artifact.ContentHash)
+		defectDenyProof(t, s, f.auth, run.ErrPlanDefectPlanUnavailable)
+	})
 	for _, mode := range []string{"api", "revised", "inherited", "fanout", "retry-fanout"} {
 		for _, offset := range []time.Duration{-time.Hour, time.Hour} {
 			t.Run(mode+"/skew/"+offset.String(), func(t *testing.T) {

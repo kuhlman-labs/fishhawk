@@ -432,7 +432,9 @@ func (id *defectIdentity) decisions(s PlanDefectSnapshot, gate PlanDefectGate, r
 				return nil
 			}
 			if g.ArtifactID != id.ArtifactID {
-				if len(id.Events) != 0 || !id.priorArtifact(s.Artifacts, g) {
+				// A scope retry can redispatch a revised plan without
+				// another plan_revised event. Require a pre-dispatch match.
+				if !id.priorArtifact(s.Artifacts, g) {
 					return nil
 				}
 				continue
