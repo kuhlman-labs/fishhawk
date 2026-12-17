@@ -1,24 +1,46 @@
 package devfixtures_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/devfixtures"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/devfixtures/catalog"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/plan/planfixture"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spendalert"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // TestEmbeddedScenarios_AllParseAndValidate loads every catalog scenario
@@ -56,6 +78,70 @@ func TestEmbeddedScenarios_AllParseAndValidate(t *testing.T) {
 // describe them by these properties), so a YAML edit that changes the
 // done-means shape fails here rather than in a preview.
 func TestEmbeddedScenarios_DeclaredShapes(t *testing.T) {
+	t.Run("plan-defect-ready", func(t *testing.T) {
+		s := mustLoad(t, "plan-defect-ready")
+		want := map[string]string{
+			"plan": "target-run/plan/succeeded", "implement": "target-run/implement/running",
+			"review": "review-run/review/running", "ungated-plan": "gateless-run/plan/succeeded",
+			"ungated-implement": "gateless-run/implement/running",
+		}
+		if len(s.Runs) != 3 || len(s.Stages) != len(want) || len(s.Artifacts) != 2 || len(s.Audit) != 0 {
+			t.Fatal("wrong plan-defect-ready shape, check " + defectDocs)
+		}
+		for _, r := range s.Runs {
+			doc, err := spec.ParseBytes([]byte(r.WorkflowSpec))
+			previewOK(t, err)
+			stages := doc.Workflows[r.WorkflowID].Stages
+			if doc.Version != "2" || r.State != "running" || r.WorkflowID != "feature_change" {
+				t.Fatal("expected running feature_change v2")
+			}
+			n := 0
+			for _, st := range s.Stages {
+				if st.Run != r.Key {
+					continue
+				}
+				n++
+				if want[st.Key] != st.Run+"/"+st.Type+"/"+st.State || st.ExecutorKind != "agent" || st.RequiresApproval != (st.Key == "plan") {
+					t.Fatalf("unexpected stage %s, check %s", st.Key, defectDocs)
+				}
+				delete(want, st.Key)
+				if st.Sequence < 1 || st.Sequence > len(stages) {
+					t.Fatal("stage sequence outside workflow")
+				}
+				ws := stages[st.Sequence-1]
+				gates := 0
+				if st.RequiresApproval {
+					gates = 1
+				}
+				if ws.ID != st.Type || string(ws.Type) != st.Type || ws.Executor.Agent != st.ExecutorRef || len(ws.Gates) != gates {
+					t.Fatal("stage disagrees with cached workflow")
+				}
+				if st.RequiresApproval {
+					g := ws.Gates[0]
+					if g.Type != spec.GateTypeApproval || !reflect.DeepEqual(g.Approvals, &spec.Approvals{Count: new(1), Not: []string{"agent"}}) {
+						t.Fatal("want count-one human gate")
+					}
+				}
+			}
+			if len(stages) != n {
+				t.Fatal("workflow stage count mismatch")
+			}
+		}
+		vote := devfixtures.Approval{Stage: "plan", ApproverSubject: "github:preview-reviewer", Decision: "approve", Surface: "api"}
+		if len(want) != 0 || !slices.Equal(s.Approvals, []devfixtures.Approval{vote}) {
+			t.Fatal("expected one eligible API vote")
+		}
+		for i, a := range s.Artifacts {
+			p, err := plan.Parse([]byte(a.Content))
+			previewOK(t, err)
+			c := p.Verification.AcceptanceCriteria
+			if a.Stage != []string{"plan", "ungated-plan"}[i] || a.Kind != "plan" || a.SchemaVersion != "standard_v1" ||
+				len(p.Approach) != 1 || p.Approach[0].Step != 1 ||
+				len(c) != 1 || c[0].ID != "run-readable" || c[0].SkipExpected {
+				t.Fatal("missing preview plan target, check " + defectDocs)
+			}
+		}
+	})
 	t.Run("grooming-confirm-gate", func(t *testing.T) {
 		s := mustLoad(t, "grooming-confirm-gate")
 		if len(s.Runs) != 1 || s.Runs[0].WorkflowID != "backlog_grooming" {
@@ -1018,4 +1104,912 @@ func costUSD(t *testing.T, payload string) float64 {
 		t.Fatalf("payload %q: %v", payload, err)
 	}
 	return p.USD
+}
+
+const defectDocs = "backend/internal/devfixtures/README.md, docs/acceptance-preview.md and docs/ARCHITECTURE.md"
+
+func previewOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlanDefectSeedHintMembership(t *testing.T) {
+	for _, name := range []string{"plan-defect-ready", "plan-defect-ready-extra"} {
+		t.Run(name, func(t *testing.T) {
+			v := plan.Verification{AcceptanceCriteria: []plan.AcceptanceCriterion{{
+				ID: "a1", Statement: "a live MCP client drives the seeded plan stage to awaiting_approval",
+				Source: plan.CriterionSourceExplicit, SourceRef: "#3326", VerifyHint: "seed " + name + " via POST /v0/dev/fixtures, then drive the plan stage",
+			}}}
+			found := slices.ContainsFunc(plan.EvaluateAcceptanceCriteria(v), func(f plan.AcceptanceFinding) bool { return f.Rule == plan.RuleUndecidableCriterion })
+			if found != (name != "plan-defect-ready") {
+				t.Fatalf("undecidable_criterion = %t for %s", found, name)
+			}
+		})
+	}
+}
+
+// Trace real repository calls. Return usable rows alongside injected
+// create/submit errors so ignoring the error can actually advance the walk.
+type previewStores struct {
+	devfixtures.RunStore
+	devfixtures.ArtifactStore
+	devfixtures.ApprovalStore
+	devfixtures.AuditStore
+	names map[uuid.UUID]string
+	calls []string
+	fail  string
+	fault error
+}
+
+func (p *previewStores) record(name string) error {
+	p.calls = append(p.calls, name)
+	if name == p.fail {
+		return p.fault
+	}
+	return nil
+}
+
+func (p *previewStores) CreateRun(ctx context.Context, arg run.CreateRunParams) (*run.Run, error) {
+	row, err := p.RunStore.CreateRun(ctx, arg)
+	if err == nil {
+		p.names[row.ID] = []string{"target", "review", "gateless"}[len(p.names)]
+	}
+	return row, err
+}
+
+func (p *previewStores) CreateStage(ctx context.Context, arg run.CreateStageParams) (*run.Stage, error) {
+	key := p.names[arg.RunID] + "/" + string(arg.Type)
+	if err := p.record(key + "/create"); err != nil {
+		return nil, err
+	}
+	row, err := p.RunStore.CreateStage(ctx, arg)
+	if err == nil {
+		p.names[row.ID] = key
+	}
+	return row, err
+}
+
+func (p *previewStores) TransitionStage(ctx context.Context, id uuid.UUID, to run.StageState, c *run.StageCompletion) (*run.Stage, error) {
+	if err := p.record(p.names[id] + "/" + string(to)); err != nil {
+		return nil, err
+	}
+	return p.RunStore.TransitionStage(ctx, id, to, c)
+}
+
+func (p *previewStores) Create(ctx context.Context, arg artifact.CreateParams) (*artifact.Artifact, error) {
+	fault := p.record(p.names[arg.StageID] + "/artifact")
+	row, err := p.ArtifactStore.Create(ctx, arg)
+	return row, errors.Join(err, fault)
+}
+
+func (p *previewStores) Submit(ctx context.Context, arg approval.SubmitParams) (*approval.SubmitResult, error) {
+	fault := p.record(p.names[arg.StageID] + "/submit")
+	result, err := p.ApprovalStore.Submit(ctx, arg)
+	if err == nil && p.fail == "duplicate" {
+		return p.ApprovalStore.Submit(ctx, arg)
+	}
+	return result, errors.Join(err, fault)
+}
+
+func (p *previewStores) AppendChained(ctx context.Context, arg audit.ChainAppendParams) (*audit.Entry, error) {
+	if err := p.record(p.names[*arg.StageID] + "/" + arg.Category); err != nil {
+		return nil, err
+	}
+	return p.AuditStore.AppendChained(ctx, arg)
+}
+
+func TestApply_PlanDefectReadyApprovalOrder(t *testing.T) {
+	repos := newPGRepos(pgtest.NewPool(t))
+	s := mustLoad(t, "plan-defect-ready")
+	var want []string
+	steps := func(stage, ops string) {
+		for op := range strings.FieldsSeq(ops) {
+			want = append(want, stage+"/"+op)
+		}
+	}
+	const walk = "create dispatched running"
+	steps("target/plan", walk+" artifact plan_generated awaiting_approval submit approval_submitted succeeded")
+	steps("review/review", walk)
+	steps("gateless/plan", walk+" artifact plan_generated succeeded")
+	steps("target/implement", walk)
+	steps("gateless/implement", walk)
+	fault := errors.New("injected preview write failure")
+	apply := func(t *testing.T, fail string) (devfixtures.Result, []string, error) {
+		p := &previewStores{
+			RunStore: repos.runs, ArtifactStore: repos.artifacts, ApprovalStore: repos.approvals, AuditStore: repos.audit,
+			names: map[uuid.UUID]string{}, fail: fail, fault: fault,
+		}
+		res, err := devfixtures.Apply(t.Context(), devfixtures.Deps{Runs: p, Artifacts: p, Approvals: p, Audit: p}, s)
+		return res, p.calls, err
+	}
+	t.Run("ordinary", func(t *testing.T) {
+		unnamed := *s
+		unnamed.Name = ""
+		res, err := devfixtures.Apply(t.Context(), repos.deps(time.Now), &unnamed)
+		previewOK(t, err)
+		rr := res.Runs["target-run"]
+		rows, err := repos.audit.ListForRun(t.Context(), rr.ID)
+		previewOK(t, err)
+		if len(rows) != 0 {
+			t.Fatal("ordinary scenario acquired plan evidence")
+		}
+	})
+	t.Run("ordered", func(t *testing.T) {
+		seen := map[uuid.UUID]bool{}
+		fresh := func(id uuid.UUID) {
+			if id == uuid.Nil || seen[id] {
+				t.Fatal("missing or reused preview UUID")
+			}
+			seen[id] = true
+		}
+		for range 2 {
+			res, calls, err := apply(t, "")
+			if !slices.Equal(calls, want) {
+				t.Fatalf("wrong write order: %v", calls)
+			}
+			previewOK(t, err)
+			for _, r := range s.Runs {
+				rr := res.Runs[r.Key]
+				fresh(rr.ID)
+				row, err := repos.runs.GetRun(t.Context(), rr.ID)
+				previewOK(t, err)
+				if row.AccountID != "" || row.State != run.StateRunning || string(row.WorkflowSpec) != r.WorkflowSpec || row.WorkflowID != r.WorkflowID {
+					t.Fatal("wrong seeded run")
+				}
+				stages := stagesByKey(t, repos, rr)
+				for _, decl := range s.Stages {
+					if decl.Run != r.Key {
+						continue
+					}
+					st := stages[decl.Key]
+					if st == nil || st.RunID != rr.ID || string(st.State) != decl.State ||
+						st.RequiresApproval != decl.RequiresApproval || st.Sequence != decl.Sequence ||
+						string(st.Type) != decl.Type || st.ExecutorKind != run.ExecutorAgent || run.StageAttemptToken(st.DispatchedAt) == "" {
+						t.Fatalf("wrong stored stage %s", decl.Key)
+					}
+					fresh(st.ID)
+				}
+				entries, err := repos.audit.ListForRun(t.Context(), rr.ID)
+				previewOK(t, err)
+				for _, e := range entries {
+					fresh(e.ID)
+				}
+				switch r.Key {
+				case "target-run":
+					checkPreviewGeneration(t, repos, stages["plan"], stages["implement"], s.Artifacts[0], entries, fresh)
+				case "gateless-run":
+					checkPreviewGeneration(t, repos, stages["ungated-plan"], stages["ungated-implement"], s.Artifacts[1], entries, fresh)
+				case "review-run":
+					if len(entries) != 0 || len(stages) != 1 {
+						t.Fatal("review run must be independent")
+					}
+				}
+			}
+		}
+	})
+	for i, op := range want {
+		t.Run("failure/"+op, func(t *testing.T) {
+			_, calls, err := apply(t, op)
+			if !errors.Is(err, fault) || !slices.Equal(calls, want[:i+1]) {
+				t.Fatalf("did not stop at %s: %v, %v", op, calls, err)
+			}
+		})
+	}
+	t.Run("duplicate", func(t *testing.T) {
+		_, calls, err := apply(t, "duplicate")
+		if err == nil || !strings.Contains(err.Error(), "vote was not inserted") || !slices.Equal(calls, want[:slices.Index(want, "target/plan/submit")+1]) {
+			t.Fatalf("duplicate submission did not stop the walk: %v", err)
+		}
+	})
+}
+
+func previewJSON(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	var obj map[string]any
+	if json.Unmarshal(data, &obj) != nil {
+		t.Fatal("invalid preview JSON")
+	}
+	return obj
+}
+
+func checkPreviewGeneration(t *testing.T, repos pgRepos, gate, impl *run.Stage, decl devfixtures.Artifact, entries []*audit.Entry, fresh func(uuid.UUID)) {
+	t.Helper()
+	arts, err := repos.artifacts.ListForStage(t.Context(), gate.ID)
+	previewOK(t, err)
+	votes, err := repos.approvals.ListForStage(t.Context(), gate.ID)
+	previewOK(t, err)
+	if len(arts) != 1 || len(entries) != len(votes)+1 || (gate.RequiresApproval && len(votes) != 1) || (!gate.RequiresApproval && len(votes) != 0) {
+		t.Fatal("wrong generation or approval count")
+	}
+	a := arts[0]
+	fresh(a.ID)
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(decl.Content)))
+	if a.StageID != gate.ID || a.Kind != artifact.KindPlan || a.SchemaVersion == nil || *a.SchemaVersion != "standard_v1" ||
+		a.ContentHash != hash || !reflect.DeepEqual(previewJSON(t, a.Content), previewJSON(t, []byte(decl.Content))) ||
+		!gate.DispatchedAt.Before(a.CreatedAt) || !a.CreatedAt.Before(*impl.DispatchedAt) {
+		t.Fatal("artifact or database dispatch order mismatch")
+	}
+	for _, e := range entries {
+		if e.RunID == nil || *e.RunID != gate.RunID || e.StageID == nil || *e.StageID != gate.ID ||
+			e.ActorKind == nil {
+			t.Fatal("wrong plan audit envelope")
+		}
+	}
+	g := entries[0]
+	generated := map[string]any{"run_id": gate.RunID.String(), "stage_id": gate.ID.String(), "artifact_id": a.ID.String(),
+		"content_hash": hash, "schema_version": "standard_v1", "size_bytes": float64(len(decl.Content))}
+	if g.Category != "plan_generated" || *g.ActorKind != audit.ActorSystem || g.ActorSubject != nil || !reflect.DeepEqual(previewJSON(t, g.Payload), generated) {
+		t.Fatal("plan_generated does not match uploaded bytes")
+	}
+	if !gate.RequiresApproval {
+		return
+	}
+	v, d := votes[0], entries[1]
+	fresh(v.ID)
+	if v.StageID != gate.ID || v.ApproverSubject != "github:preview-reviewer" ||
+		v.Decision != approval.DecisionApprove || v.Surface != approval.SurfaceAPI ||
+		!a.CreatedAt.Before(v.SubmittedAt) || !v.SubmittedAt.Before(*impl.DispatchedAt) {
+		t.Fatal("wrong vote or database approval order")
+	}
+	identity := map[string]any{"provider": "github", "subject": v.ApproverSubject}
+	decision := map[string]any{"stage_id": gate.ID.String(), "approver": v.ApproverSubject, "decision": "approve", "surface": "api",
+		"identity": identity, "channel": "api", "predicate_snapshot": map[string]any{
+			"count_required": float64(1), "count_eligible": float64(1), "quorum_reached": true, "identity": identity, "channel": "api", "submitter_class": "eligible",
+		}}
+	if d.Category != "approval_submitted" || *d.ActorKind != audit.ActorUser || d.ActorSubject == nil ||
+		*d.ActorSubject != v.ApproverSubject || d.Sequence <= g.Sequence || d.PrevHash == nil || *d.PrevHash != g.EntryHash ||
+		!reflect.DeepEqual(previewJSON(t, d.Payload), decision) {
+		t.Fatal("decision does not match eligible count-one API vote")
+	}
+}
+
+const (
+	previewReport = `{"step":1,"criterion_id":"run-readable","assumption":"The example exists","remedy":"contract","evidence":[{"kind":"path","path":"README.md","start_line":1,"end_line":1,"lines":"Widget"}]}`
+	previewSHA    = "0123456789abcdef0123456789abcdef01234567"
+)
+
+type defectPreview struct {
+	pgRepos
+	pool *pgxpool.Pool
+	cfg  server.Config
+	peer *httptest.Server
+}
+
+func newDefectPreview(t *testing.T) *defectPreview {
+	pool := pgtest.NewPool(t)
+	repos := newPGRepos(pool)
+	cfg := server.Config{
+		Addr: "127.0.0.1:0", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DevFixtures: devfixtures.NewApplier(repos.deps(time.Now)), RunRepo: repos.runs, ArtifactRepo: repos.artifacts,
+		ApprovalRepo: repos.approvals, AuditRepo: repos.audit, SigningRepo: signing.NewPostgresRepository(pool),
+		MCPTokenRepo: mcptoken.NewPostgresRepository(pool), APITokenRepo: apitoken.NewPostgresRepository(pool), AuthRepo: auth.NewPostgresRepository(pool),
+	}
+	peer := httptest.NewServer(server.New(cfg).Handler())
+	t.Cleanup(peer.Close)
+	return &defectPreview{pgRepos: repos, pool: pool, cfg: cfg, peer: peer}
+}
+
+// Keep disposable keys, bearer values and report contents out of diagnostics.
+func (p *defectPreview) request(t *testing.T, path, body, header, value string, status int, code string) []byte {
+	t.Helper()
+	method := http.MethodPost
+	if body == "" {
+		method = http.MethodGet
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, p.peer.URL+path, strings.NewReader(body))
+	previewOK(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	if header != "" {
+		req.Header.Set(header, value)
+	}
+	resp, err := p.peer.Client().Do(req)
+	if err != nil {
+		t.Fatalf("loopback %s %s failed", method, path)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	previewOK(t, err)
+	var out struct{ Error struct{ Code string } }
+	if json.Unmarshal(data, &out) != nil || resp.StatusCode != status || out.Error.Code != code {
+		t.Fatalf("%s %s returned HTTP %d %s, want %d %s", method, path, resp.StatusCode, out.Error.Code, status, code)
+	}
+	if status >= 400 {
+		if _, present := previewJSON(t, data)["sequence"]; present {
+			t.Fatal("refusal leaked receipt")
+		}
+	}
+	return data
+}
+
+func (p *defectPreview) seed(t *testing.T, scenario string) map[string]devfixtures.RunResult {
+	t.Helper()
+	data := p.request(t, "/v0/dev/fixtures", `{"scenario":"`+scenario+`"}`, "", "", 201, "")
+	var res devfixtures.Result
+	previewOK(t, json.Unmarshal(data, &res))
+	return res.Runs
+}
+
+func (p *defectPreview) seedPlanID(t *testing.T, rr devfixtures.RunResult) uuid.UUID {
+	t.Helper()
+	arts, err := p.artifacts.ListForStage(t.Context(), rr.Stages["plan"])
+	previewOK(t, err)
+	if len(arts) != 1 {
+		t.Fatal("missing approved plan")
+	}
+	return arts[0].ID
+}
+
+func previewPath(id uuid.UUID) string { return "/v0/runs/" + id.String() }
+
+func (p *defectPreview) signed(t *testing.T, id uuid.UUID, route, body string, status int, code string) []byte {
+	t.Helper()
+	path := previewPath(id)
+	var key struct {
+		Private string `json:"private_key"`
+	}
+	previewOK(t, json.Unmarshal(p.request(t, path+"/signing-key", "{}", "", "", 201, ""), &key))
+	var sig struct{ Signature string }
+	previewOK(t, json.Unmarshal(p.request(t, "/v0/dev/sign", body, "X-Fishhawk-Dev-Private-Key", key.Private, 200, ""), &sig))
+	return p.request(t, path+route, body, "X-Fishhawk-Signature", sig.Signature, status, code)
+}
+
+func (p *defectPreview) binding(t *testing.T, rr devfixtures.RunResult, key string) mcptoken.Binding {
+	t.Helper()
+	id := rr.Stages[key]
+	var st struct {
+		ID           uuid.UUID
+		RunID        uuid.UUID  `json:"run_id"`
+		DispatchedAt *time.Time `json:"dispatched_at"`
+		Type, State  string
+	}
+	previewOK(t, json.Unmarshal(p.request(t, "/v0/stages/"+id.String(), "", "", "", 200, ""), &st))
+	wantState := "running"
+	if key == "plan" {
+		wantState = "dispatched"
+	}
+	if st.ID != id || st.RunID != rr.ID || st.Type != strings.TrimPrefix(key, "ungated-") || st.State != wantState ||
+		st.DispatchedAt == nil || st.DispatchedAt.IsZero() {
+		t.Fatal("stage lookup did not return the executing preview attempt")
+	}
+	return mcptoken.Binding{StageID: id, StageAttempt: st.DispatchedAt.UTC().Format(time.RFC3339Nano), BaseSHA: previewSHA}
+}
+
+func bindingBody(b mcptoken.Binding) string {
+	return fmt.Sprintf(`{"stage_id":%q,"stage_attempt":%q,"base_sha":%q}`, b.StageID, b.StageAttempt, b.BaseSHA)
+}
+
+func (p *defectPreview) mint(t *testing.T, id uuid.UUID, b *mcptoken.Binding) string {
+	t.Helper()
+	body := "{}"
+	if b != nil {
+		body = bindingBody(*b)
+	}
+	data := p.signed(t, id, "/mcp-token", body, 201, "")
+	var reply struct {
+		Token string
+		ID    uuid.UUID `json:"token_id"`
+	}
+	if json.Unmarshal(data, &reply) != nil || reply.Token == "" {
+		t.Fatal("missing mint response")
+	}
+	row, err := p.cfg.MCPTokenRepo.Authenticate(t.Context(), reply.Token)
+	previewOK(t, err)
+	if row.ID != reply.ID || row.RunID != id || !reflect.DeepEqual(row.Binding, b) ||
+		!slices.Contains(row.Scopes, "mcp:read") || slices.Contains(row.Scopes, "write:plan-defects") != (b != nil) {
+		t.Fatal("persisted grant differs from signed request")
+	}
+	if b == nil && !slices.Contains(row.Scopes, "write:messages") || b != nil && !slices.Contains(row.Scopes, "write:scope-amendments") {
+		t.Fatal("lost ordinary stage grant")
+	}
+	return reply.Token
+}
+
+func (p *defectPreview) post(t *testing.T, id uuid.UUID, token string, status int, code string) []byte {
+	t.Helper()
+	return p.request(t, previewPath(id)+"/plan-defects", previewReport, "Authorization", "Bearer "+token, status, code)
+}
+
+func (p *defectPreview) counts(t *testing.T, id uuid.UUID, want int) *audit.Entry {
+	t.Helper()
+	entries, err := p.audit.ListForRun(t.Context(), id)
+	previewOK(t, err)
+	var source *audit.Entry
+	n := 0
+	var previous *string
+	for _, e := range entries {
+		hash, err := audit.ComputeEntryHash(audit.HashInputs{
+			RunID: e.RunID, StageID: e.StageID, Timestamp: e.Timestamp, Category: e.Category,
+			ActorKind: e.ActorKind, ActorSubject: e.ActorSubject, Payload: e.Payload, PrevHash: previous,
+		})
+		previewOK(t, err)
+		if !reflect.DeepEqual(e.PrevHash, previous) || hash != e.EntryHash {
+			t.Fatal("invalid preview audit chain")
+		}
+		previous = &e.EntryHash
+		if e.Category == "plan_defect" {
+			source = e
+			n++
+		}
+	}
+	var projections int
+	previewOK(t, p.pool.QueryRow(t.Context(), "SELECT count(*) FROM plan_defects WHERE run_id=$1", id).Scan(&projections))
+	if n != want || projections != want {
+		t.Fatalf("committed sources=%d projections=%d, want %d each", n, projections, want)
+	}
+	return source
+}
+
+func (p *defectPreview) accepted(t *testing.T, id, artifactID uuid.UUID, b mcptoken.Binding, data []byte) {
+	t.Helper()
+	e := p.counts(t, id, 1)
+	if e.RunID == nil || *e.RunID != id || e.StageID == nil || *e.StageID != b.StageID ||
+		e.ActorKind == nil || *e.ActorKind != audit.ActorAgent || e.ActorSubject == nil || *e.ActorSubject != "mcp:run:"+id.String() {
+		t.Fatal("report envelope lost reporter identity")
+	}
+	expected := map[string]any{"stage_id": b.StageID.String(), "stage_attempt": b.StageAttempt, "base_sha": b.BaseSHA,
+		"plan_artifact_id": artifactID.String(), "sequence": float64(e.Sequence)}
+	if !reflect.DeepEqual(previewJSON(t, data), expected) {
+		t.Fatal("receipt differs from signed pins or approved artifact")
+	}
+	delete(expected, "sequence")
+	expected["run_id"] = id.String()
+	expected["report"] = previewJSON(t, []byte(previewReport))
+	if !reflect.DeepEqual(previewJSON(t, e.Payload), expected) {
+		t.Fatal("audit lost report or authoritative pins")
+	}
+	var matches bool
+	previewOK(t, p.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM plan_defects
+		WHERE run_id=$1 AND stage_id=$2 AND stage_attempt=$3 AND base_sha=$4 AND plan_artifact_id=$5
+		AND account_id IS NULL AND source_sequence=$6 AND source_entry_hash=$7)`,
+		id, b.StageID, b.StageAttempt, b.BaseSHA, artifactID, e.Sequence, e.EntryHash).Scan(&matches))
+	if !matches {
+		t.Fatal("projection differs from chain")
+	}
+	stage, err := p.runs.GetStage(t.Context(), b.StageID)
+	previewOK(t, err)
+	if stage.State != run.StageStateRunning || run.StageAttemptToken(stage.DispatchedAt) != b.StageAttempt {
+		t.Fatal("report advanced the attempt")
+	}
+}
+
+func TestPlanDefectPreviewPostgres(t *testing.T) {
+	p := newDefectPreview(t)
+	t.Run("runner", p.runner)
+	t.Run("target-run", func(t *testing.T) {
+		rr := p.seed(t, "plan-defect-ready")["target-run"]
+		b := p.binding(t, rr, "implement")
+		token := p.mint(t, rr.ID, &b)
+		planID := p.seedPlanID(t, rr)
+		receipt := p.post(t, rr.ID, token, 201, "")
+		p.accepted(t, rr.ID, planID, b, receipt)
+		p.post(t, rr.ID, token, 422, "plan_defect_budget_exhausted")
+		p.accepted(t, rr.ID, planID, b, receipt)
+		var feed struct{ Items []json.RawMessage }
+		previewOK(t, json.Unmarshal(p.request(t, previewPath(rr.ID)+"/audit?category=plan_defect", "", "", "", 200, ""), &feed))
+		if feed.Items == nil || len(feed.Items) != 0 {
+			t.Fatal("anonymous preview exposed restricted evidence")
+		}
+		reader, err := p.cfg.APITokenRepo.Issue(t.Context(), "github:preview-auditor", []string{"read:audit"})
+		previewOK(t, err)
+		type auditRow struct {
+			Sequence  int64
+			Category  string
+			EntryHash string `json:"entry_hash"`
+			Payload   json.RawMessage
+		}
+		var chain struct{ Items []auditRow }
+		previewOK(t, json.Unmarshal(p.request(t, previewPath(rr.ID)+"/audit?chain=true", "", "Authorization", "Bearer "+reader.PlainText, 200, ""), &chain))
+		source := p.counts(t, rr.ID, 1)
+		if !slices.ContainsFunc(chain.Items, func(e auditRow) bool {
+			return e.Sequence == source.Sequence && e.Category == "plan_defect" && e.EntryHash == source.EntryHash &&
+				reflect.DeepEqual(previewJSON(t, e.Payload), previewJSON(t, source.Payload))
+		}) {
+			t.Fatal("authorized chain lost the committed defect")
+		}
+	})
+	t.Run("redispatch", func(t *testing.T) {
+		rr := p.seed(t, "plan-defect-ready")["target-run"]
+		first := p.binding(t, rr, "implement")
+		stale := p.mint(t, rr.ID, &first)
+		p.move(t, first.StageID, run.StageStateAwaitingInput, run.StageStatePending, run.StageStateDispatched, run.StageStateRunning)
+		current := p.binding(t, rr, "implement")
+		if current.StageAttempt == first.StageAttempt {
+			t.Fatal("redispatch did not replace the attempt")
+		}
+		p.signed(t, rr.ID, "/mcp-token", bindingBody(first), 409, "plan_defect_attempt_mismatch")
+		p.post(t, rr.ID, stale, 409, "plan_defect_attempt_mismatch")
+		p.counts(t, rr.ID, 0)
+		planID := p.seedPlanID(t, rr)
+		token := p.mint(t, rr.ID, &current)
+		p.accepted(t, rr.ID, planID, current, p.post(t, rr.ID, token, 201, ""))
+	})
+	t.Run("cross-run", func(t *testing.T) {
+		from := p.seed(t, "plan-defect-ready")["target-run"]
+		to := p.seed(t, "plan-defect-ready")["target-run"]
+		b := p.binding(t, from, "implement")
+		p.post(t, to.ID, p.mint(t, from.ID, &b), 403, "cross_run_plan_defect")
+		p.counts(t, from.ID, 0)
+		p.counts(t, to.ID, 0)
+	})
+	for _, tc := range []struct{ scenario, run, key string }{
+		{"trace-upload-target", "target-run", "plan"}, {"plan-defect-ready", "review-run", "review"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			rr := p.seed(t, tc.scenario)[tc.run]
+			b := p.binding(t, rr, tc.key)
+			p.signed(t, rr.ID, "/mcp-token", bindingBody(b), 409, "plan_defect_attempt_mismatch")
+			var issued int
+			previewOK(t, p.pool.QueryRow(t.Context(), "SELECT count(*) FROM mcp_tokens WHERE run_id=$1", rr.ID).Scan(&issued))
+			if issued != 0 {
+				t.Fatal("ineligible mint issued a token")
+			}
+			rows, err := p.audit.ListForRun(t.Context(), rr.ID)
+			previewOK(t, err)
+			for _, e := range rows {
+				if e.Category == "mcp_token_issued" {
+					t.Fatal("refused mint recorded issuance")
+				}
+			}
+			p.post(t, rr.ID, p.mint(t, rr.ID, nil), 403, "insufficient_scope")
+			p.counts(t, rr.ID, 0)
+		})
+	}
+	t.Run("gateless-run", func(t *testing.T) {
+		rr := p.seed(t, "plan-defect-ready")["gateless-run"]
+		b := p.binding(t, rr, "ungated-implement")
+		p.post(t, rr.ID, p.mint(t, rr.ID, &b), 409, "plan_defect_plan_unavailable")
+		p.counts(t, rr.ID, 0)
+	})
+	for _, mode := range []string{"local", "revised", "retry", "fanout", "legacy", "two-fresh"} {
+		for _, skew := range []string{"early", "late"} {
+			t.Run(mode+"/"+skew, func(t *testing.T) { p.approvalWalk(t, mode, skew) })
+		}
+	}
+	for _, mode := range []string{"marked", "old-vote", "mixed"} {
+		t.Run(mode, func(t *testing.T) { p.approvalWalk(t, mode, "") })
+	}
+}
+
+func (p *defectPreview) move(t *testing.T, id uuid.UUID, states ...run.StageState) {
+	t.Helper()
+	for _, to := range states {
+		_, err := p.runs.TransitionStage(t.Context(), id, to, nil)
+		previewOK(t, err)
+	}
+}
+
+func (p *defectPreview) expectState(t *testing.T, id uuid.UUID, want run.StageState) *run.Stage {
+	t.Helper()
+	stage, err := p.runs.GetStage(t.Context(), id)
+	previewOK(t, err)
+	if stage.State != want {
+		t.Fatalf("stage state %s, want %s", stage.State, want)
+	}
+	return stage
+}
+
+// Stop before the generation and use the actual signed plan upload,
+// revision and approval routes. Every case starts with an empty stage.
+func (p *defectPreview) approvalWalk(t *testing.T, mode, skew string) {
+	ctx := t.Context()
+	s := mustLoad(t, "plan-defect-ready")
+	workflow := s.Runs[0]
+	body := s.Artifacts[0].Content
+	switch mode {
+	case "legacy":
+		workflow.WorkflowSpec = strings.NewReplacer(
+			`version: "2"`, "version: \"0.3\"\nroles:\n  reviewer:\n    members: [\"@preview/leads\"]",
+			"autonomy: low", "", "approvals: {count: 1, not: [agent]}", "approvers: {any_of: [reviewer]}",
+		).Replace(workflow.WorkflowSpec)
+	case "mixed", "old-vote", "two-fresh":
+		workflow.WorkflowSpec = strings.Replace(workflow.WorkflowSpec, "count: 1", "count: 2", 1)
+	case "fanout":
+		obj := previewJSON(t, []byte(body))
+		obj["decomposition"] = planfixture.Decomposed()["decomposition"]
+		raw, err := json.Marshal(obj)
+		previewOK(t, err)
+		body = string(raw)
+	}
+	decl := s.Stages[0]
+	decl.State = "pending"
+	res, err := devfixtures.Apply(ctx, p.deps(time.Now), &devfixtures.Scenario{Runs: []devfixtures.Run{workflow}, Stages: []devfixtures.Stage{decl}})
+	previewOK(t, err)
+	rr := res.Runs["target-run"]
+	ownerID, gateID := rr.ID, rr.Stages["plan"]
+	stagePath := "/v0/stages/" + gateID.String()
+	generate := func(content string) uuid.UUID {
+		t.Helper()
+		p.move(t, gateID, run.StageStateDispatched, run.StageStateRunning)
+		var reply struct {
+			ID         uuid.UUID
+			Idempotent bool
+		}
+		previewOK(t, json.Unmarshal(p.signed(t, ownerID, "/plan?stage_id="+gateID.String(), content, 201, ""), &reply))
+		if reply.ID == uuid.Nil || reply.Idempotent {
+			t.Fatal("expected a new plan generation")
+		}
+		p.expectState(t, gateID, run.StageStateAwaitingApproval)
+		return reply.ID
+	}
+	approver := func(subject string) string {
+		t.Helper()
+		token, err := p.cfg.APITokenRepo.Issue(ctx, subject, []string{"write:approvals"})
+		previewOK(t, err)
+		return "Bearer " + token.PlainText
+	}
+	operator := approver("github:preview-reviewer")
+	approve := func(auth string) {
+		t.Helper()
+		p.request(t, stagePath+"/approvals", `{"decision":"approve"}`, "Authorization", auth, 200, "")
+	}
+	if mode == "revised" || mode == "mixed" || mode == "old-vote" {
+		generate(strings.Replace(body, "Document how", "Describe how", 1))
+		if mode != "revised" {
+			approve(approver("github:discarded"))
+			p.expectState(t, gateID, run.StageStateAwaitingApproval)
+		}
+		p.request(t, stagePath+"/revise", `{"constraint":"Keep the example and clarify the run identifier."}`, "Authorization", operator, 200, "")
+		p.expectState(t, gateID, run.StageStatePending)
+	}
+	approvedID := generate(body)
+	switch mode {
+	case "marked", "old-vote":
+		// Deliberately leave the new generation without an approving vote.
+		p.move(t, gateID, run.StageStateSucceeded)
+	default:
+		if mode == "two-fresh" {
+			approve(approver("github:second-reviewer"))
+			p.expectState(t, gateID, run.StageStateAwaitingApproval)
+		}
+		approve(operator)
+	}
+	gate := p.expectState(t, gateID, run.StageStateSucceeded)
+	entries, err := p.audit.ListForRun(ctx, ownerID)
+	previewOK(t, err)
+	var history []string
+	var last map[string]any
+	for _, e := range entries {
+		switch e.Category {
+		case "plan_generated", "plan_revised", "approval_submitted":
+			history = append(history, e.Category)
+			last = previewJSON(t, e.Payload)
+		}
+	}
+	want := "plan_generated approval_submitted"
+	switch mode {
+	case "marked":
+		want = "plan_generated"
+	case "old-vote":
+		want += " plan_revised plan_generated"
+	case "revised":
+		want = "plan_generated plan_revised " + want
+	case "mixed":
+		want += " plan_revised " + want
+	case "two-fresh":
+		want += " approval_submitted"
+	}
+	if strings.Join(history, " ") != want {
+		t.Fatalf("unexpected decision history %v", history)
+	}
+	if mode != "marked" && mode != "old-vote" {
+		raw, present := last["predicate_snapshot"]
+		snapshot, ok := raw.(map[string]any)
+		if last["approver"] != "github:preview-reviewer" || present != (mode != "legacy") ||
+			present && (!ok || snapshot["quorum_reached"] != true) {
+			t.Fatal("missing production approval or unexpected predicate")
+		}
+		if (mode == "mixed" || mode == "two-fresh") && (snapshot["count_required"] != float64(2) ||
+			snapshot["count_eligible"] != float64(2)) {
+			t.Fatal("expected a reached stage-wide 2-of-2 decision")
+		}
+	}
+
+	if mode == "retry" || mode == "fanout" {
+		owner, err := p.runs.TransitionRun(ctx, ownerID, run.StateFailed)
+		previewOK(t, err)
+		params := run.ChildParamsFrom(owner)
+		if mode == "fanout" {
+			params.DecomposedFrom = &ownerID
+			params.SliceIndex = new(1)
+		}
+		child, err := p.runs.CreateRun(ctx, params)
+		previewOK(t, err)
+		_, err = p.runs.TransitionRun(ctx, child.ID, run.StateRunning)
+		previewOK(t, err)
+		rr = devfixtures.RunResult{ID: child.ID, Stages: map[string]uuid.UUID{}}
+	}
+	impl, err := p.runs.CreateStage(ctx, run.CreateStageParams{
+		RunID: rr.ID, Sequence: 2, Type: run.StageTypeImplement, ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+	})
+	previewOK(t, err)
+	rr.Stages["implement"] = impl.ID
+	p.move(t, impl.ID, run.StageStateDispatched, run.StageStateRunning)
+	impl = p.expectState(t, impl.ID, run.StageStateRunning)
+	b := p.binding(t, rr, "implement")
+	token := p.mint(t, rr.ID, &b)
+	if skew == "" {
+		p.post(t, rr.ID, token, 409, "plan_defect_plan_unavailable")
+		p.counts(t, rr.ID, 0)
+		return
+	}
+	// Offset only the daemon clock from a persisted DB stamp. Neither
+	// assertion nor product may order ended_at against database time.
+	end := gate.DispatchedAt.UTC().Add(-time.Hour)
+	if skew == "late" {
+		end = impl.DispatchedAt.UTC().Add(time.Hour)
+	}
+	tag, err := p.pool.Exec(ctx, "UPDATE stages SET ended_at=$2 WHERE id=$1", gateID, end)
+	previewOK(t, err)
+	if tag.RowsAffected() != 1 {
+		t.Fatal("terminal clock perturbation missed owner")
+	}
+	p.accepted(t, rr.ID, approvedID, b, p.post(t, rr.ID, token, 201, ""))
+	if rr.ID != ownerID {
+		p.counts(t, ownerID, 0)
+	}
+}
+
+var pkgSrcDir = mustGetwd()
+
+func mustGetwd() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		panic(err)
+	}
+	return dir
+}
+
+// Use a private origin with two different tips. The runner must seed
+// its isolated worktree from main, not the operator checkout's old HEAD.
+func previewCheckout(t *testing.T, ctx context.Context, dir string, env []string) (string, string) {
+	t.Helper()
+	git := func(input string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir, cmd.Env, cmd.Stdin = dir, env, strings.NewReader(input)
+		out, err := cmd.Output()
+		previewOK(t, err)
+		return strings.TrimSpace(string(out))
+	}
+	git("", "init", "--bare", "--initial-branch=main", "origin")
+	git(`commit refs/heads/initial
+mark :1
+committer Preview <fixture@example.invalid> 1700000000 +0000
+data 3
+old
+M 100644 inline README.md
+data 4
+Old
+
+commit refs/heads/main
+committer Preview <fixture@example.invalid> 1700000001 +0000
+data 3
+new
+from :1
+M 100644 inline README.md
+data 7
+Widget
+
+done
+`, "-C", "origin", "fast-import", "--quiet")
+	git("", "clone", "--branch", "initial", "origin", "operator")
+	prepared := git("", "-C", "origin", "rev-parse", "main")
+	if prepared == git("", "-C", "operator", "rev-parse", "HEAD") {
+		t.Fatal("checkout must start behind main")
+	}
+	return filepath.Join(dir, "operator"), prepared
+}
+
+// A dev server intentionally refuses runner launches. Use the same
+// freshly seeded database behind the normal handler without dev routes.
+// Observe only the attempt, token ID and metadata receipt, in memory.
+func (p *defectPreview) runner(t *testing.T) {
+	rr := p.seed(t, "plan-defect-ready")["target-run"]
+	b := p.binding(t, rr, "implement")
+	planID := p.seedPlanID(t, rr)
+	cfg := p.cfg
+	cfg.DevFixtures = nil
+	handler := server.New(cfg).Handler()
+	var mu sync.Mutex
+	var calls []string
+	var prompt struct {
+		Attempt string `json:"stage_attempt"`
+	}
+	var minted struct {
+		ID uuid.UUID `json:"token_id"`
+	}
+	var receipt, signedBody []byte
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := filepath.Base(r.URL.Path)
+		switch path {
+		case "prompt", "mcp-token", "plan-defects":
+		default:
+			handler.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		var wire bytes.Buffer
+		if path == "mcp-token" {
+			r.Body = io.NopCloser(io.TeeReader(r.Body, &wire))
+		}
+		handler.ServeHTTP(rec, r)
+		mu.Lock()
+		calls = append(calls, fmt.Sprintf("%s/%d", path, rec.Code))
+		switch path {
+		case "prompt":
+			_ = json.Unmarshal(rec.Body.Bytes(), &prompt)
+		case "mcp-token":
+			signedBody = bytes.Clone(wire.Bytes())
+			_ = json.Unmarshal(rec.Body.Bytes(), &minted)
+		case "plan-defects":
+			receipt = bytes.Clone(rec.Body.Bytes())
+		}
+		mu.Unlock()
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	}))
+	defer peer.Close()
+
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "fishhawk-runner")
+	buildCtx, stop := context.WithTimeout(t.Context(), timescale.D(2*time.Minute))
+	defer stop()
+	build := exec.CommandContext(buildCtx, "go", "build", "-o", binary, "github.com/kuhlman-labs/fishhawk/runner/cmd/fishhawk-runner")
+	build.Dir = pkgSrcDir
+	if err := build.Run(); err != nil {
+		t.Fatalf("build runner: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(time.Minute))
+	defer cancel()
+	global := filepath.Join(dir, "gitconfig")
+	previewOK(t, os.WriteFile(global, []byte("[maintenance]\n auto = false\n"), 0600))
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir,
+		"GIT_CONFIG_SYSTEM=" + os.DevNull, "GIT_CONFIG_GLOBAL=" + global, "GIT_ALLOW_PROTOCOL=file"}
+	checkout, prepared := previewCheckout(t, ctx, dir, env)
+	b.BaseSHA = prepared
+	// The fake model uses only the runner's env. Pass the generated
+	// Authorization header on stdin so it never appears in argv.
+	model := filepath.Join(dir, "claude")
+	script := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo 2.1.5; exit 0; fi
+git rev-parse HEAD > "$0.head"
+printf 'Authorization: Bearer %s\n' "$FISHHAWK_API_TOKEN" |
+  curl -q -fs -H @- -H 'Content-Type: application/json' -o /dev/null \
+    --data-binary '` + previewReport + `' "$FISHHAWK_BACKEND_URL/v0/runs/` + rr.ID.String() + `/plan-defects"
+echo '{"type":"result"}'
+`
+	previewOK(t, os.WriteFile(model, []byte(script), 0700))
+	cmd := exec.CommandContext(ctx, binary, "--run-id", rr.ID.String(), "--backend-url", peer.URL,
+		"--workflow", "feature_change", "--stage", "implement", "--stage-id", b.StageID.String(), "--fetch-prompt",
+		"--working-dir", checkout, "--no-pr")
+	cmd.Dir, cmd.Env = dir, append(env, "FISHHAWK_AGENT_BIN="+model)
+	err := cmd.Run()
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil || !slices.Equal(calls, []string{"prompt/200", "mcp-token/201", "plan-defects/201"}) {
+		var reports, projections int
+		previewOK(t, p.pool.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM audit_entries WHERE run_id=$1 AND category='plan_defect'),
+			(SELECT count(*) FROM plan_defects WHERE run_id=$1)`, rr.ID).Scan(&reports, &projections))
+		t.Fatalf("runner %v, observed %v, sources=%d projections=%d", err, calls, reports, projections)
+	}
+	head, err := os.ReadFile(model + ".head")
+	previewOK(t, err)
+	if strings.TrimSpace(string(head)) != prepared || prompt.Attempt != b.StageAttempt {
+		t.Fatal("model HEAD or prompt dispatch differs from prepared attempt")
+	}
+	if !reflect.DeepEqual(previewJSON(t, signedBody), previewJSON(t, []byte(bindingBody(b)))) {
+		t.Fatal("signed mint body differs from prepared HEAD or prompt attempt")
+	}
+	token, err := p.cfg.MCPTokenRepo.GetByID(t.Context(), minted.ID)
+	previewOK(t, err)
+	if token.RunID != rr.ID || token.Binding == nil || *token.Binding != b || !slices.Contains(token.Scopes, "write:plan-defects") {
+		t.Fatal("signed runner mint lost prepared HEAD or prompt attempt")
+	}
+	p.accepted(t, rr.ID, planID, b, receipt)
 }

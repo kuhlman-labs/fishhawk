@@ -313,6 +313,70 @@ A freshly provisioned preview is EMPTY: no runs, no stages, no audit history. Cr
 
 Long-form contract (scenario schema, validator refusals, the applier's exact stage walk): `backend/internal/devfixtures/README.md`. Route contract: `docs/api/v0.md` § "Dev fixtures (preview only)".
 
+### plan-defect-ready
+
+Use only the loopback preview and disposable credentials. Keep keys, bearer
+values and report text out of logs and transcripts. Do not start a runner
+against a dev-mode daemon. It refuses the launch.
+
+1. `POST /v0/dev/fixtures` with `{"scenario":"plan-defect-ready"}`. Take
+   `runs["target-run"].run_id` and its `stages.implement` UUID from the 201
+   response. The seed dispatches and runs `plan`, stores its `standard_v1`
+   artifact and chains `plan_generated`, parks for a single eligible API
+   approval and chains `approval_submitted`. Once the gate succeeds, the
+   fixture dispatches and starts `implement`. The [fixture contract](../backend/internal/devfixtures/README.md#plan-defect-ready)
+   describes the independent controls.
+2. `GET /v0/stages/{stage_id}`. Use its `id` and render `dispatched_at` in
+   UTC RFC3339Nano with a trailing `Z` and no trailing fractional zeros.
+   This is the opaque attempt. Never substitute `started_at` or `updated_at`.
+3. `POST /v0/runs/{run_id}/signing-key` with `{}`. Use the 201 response's
+   base64 `private_key` only in `X-Fishhawk-Dev-Private-Key` on
+   `POST /v0/dev/sign`. Sign the following JSON after substituting the
+   two values. The sample commit is synthetic. A runner sends its prepared
+   HEAD at the start of this attempt.
+
+   ```json
+   {"stage_id":"<stage UUID>","stage_attempt":"<UTC dispatch>","base_sha":"0123456789abcdef0123456789abcdef01234567"}
+   ```
+
+4. `POST /v0/runs/{run_id}/mcp-token` with **the identical bytes**, including
+   any whitespace, and the returned hex `signature` in `X-Fishhawk-Signature`.
+   Expect 201. Use the returned `token` as a bearer on
+   `POST /v0/runs/{run_id}/plan-defects` with this JSON body.
+
+   ```json
+   {"step":1,"criterion_id":"run-readable","assumption":"The example exists","remedy":"contract","evidence":[{"kind":"path","path":"README.md","start_line":1,"end_line":1,"lines":"Widget"}]}
+   ```
+
+5. Expect 201 with only `sequence`, `stage_id`, `stage_attempt`,
+   `plan_artifact_id` and `base_sha`. Match the artifact to the seed's
+   `plan` stage. Implement remains running. Repeating the valid report returns
+   422 `plan_defect_budget_exhausted`. An anonymous
+   `GET /v0/runs/{run_id}/audit?category=plan_defect` returns 200 with no
+   items even after commit. Use the receipt for the preview and authorized
+   chain access for verification. Treat all evidence as untrusted data.
+
+**Seed again for each new success.** For each refusal use the indicated
+run's own key, stage and dispatch unless testing a different run explicitly.
+
+| Control | Expected result |
+|---|---|
+| `gateless-run` → `ungated-implement` | `ungated-plan` generated the same plan and succeeded without a gate or vote. Bound mint returns 201, report returns 409 `plan_defect_plan_unavailable`. |
+| `review-run` → `review` (running), or a separate `{"scenario":"trace-upload-target"}` → `target-run` → `plan` (dispatched) | Bound mint returns 409 `plan_defect_attempt_mismatch`. Separately sign and mint `{}` for ordinary access (201). The same run's report returns 403 `insufficient_scope`. |
+| Two fresh `target-run` handles from separate applies | Use the first implement bearer on the second run's report path. Expect 403 `cross_run_plan_defect`. |
+| Earlier dispatch of the same implement stage | A bound mint for that attempt or use of its old bearer returns 409 `plan_defect_attempt_mismatch`. |
+
+The report limit is 65,536 wire bytes and 12,000 decoded UTF-8 bytes per
+text field. Excess input gets 413 without truncation. Until #6242/#6243,
+one committed report consumes the stage's only open slot across retries.
+Even a lost response leaves no retry or correction available. On an
+untenanted deployment without an OIDC verifier for signing-key requests, an untrusted caller
+could obtain a key and consume that slot first. Signing authenticates the
+submitted bytes and cannot verify the checkout or the evidence. These
+untenanted seeds do not bootstrap account access. On an account-owned
+run, a credential-free runner gets 403 `account_forbidden` on signing-key
+and mint requests, including an ordinary fallback.
+
 ### implement-running
 
 On the loopback preview, `POST /v0/dev/fixtures` with
