@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -130,7 +131,8 @@ var runWalk = map[run.State][]run.State{
 
 // Apply materializes s through deps and returns the minted ids. Rows are
 // created in dependency order — runs, then stages in sequence order,
-// then artifacts, approvals and audit rows — so every foreign key
+// then artifacts, approvals and audit rows (plan-defect-ready interleaves
+// plan evidence with its stage transitions) — so every foreign key
 // resolves. Every call mints FRESH rows: nothing is looked up or
 // deduplicated, which is what lets a preview be re-seeded and an
 // acceptance criterion reference "the run this apply returned".
@@ -166,45 +168,49 @@ func Apply(ctx context.Context, deps Deps, s *Scenario) (Result, error) {
 	// for equal sequences and never reorders across runs' interleaving.
 	stages := append([]Stage(nil), s.Stages...)
 	sort.SliceStable(stages, func(i, j int) bool { return stages[i].Sequence < stages[j].Sequence })
+	// Only this scenario needs a generation and decision before the
+	// next dispatch. Consume its declarations here, leaving the ordinary
+	// post-walk batches (and the caller's Scenario) untouched.
+	artifacts, approvals := s.Artifacts, s.Approvals
+	var plans map[string]Artifact
+	var votes map[string]Approval
+	if s.Name == "plan-defect-ready" {
+		plans, votes = make(map[string]Artifact), make(map[string]Approval)
+		for _, a := range artifacts {
+			plans[a.Stage] = a
+		}
+		for _, v := range approvals {
+			votes[v.Stage] = v
+		}
+		artifacts, approvals = nil, nil
+	}
 	for _, st := range stages {
-		id, err := applyStage(ctx, deps.Runs, res.Runs[st.Run].ID, st)
+		rr := res.Runs[st.Run]
+		a, generate := plans[st.Key]
+		if generate {
+			st.State = string(run.StageStateRunning)
+		}
+		id, err := applyStage(ctx, deps.Runs, rr.ID, st)
 		if err != nil {
 			return Result{}, err
 		}
+		if generate {
+			if err := finishPreviewPlan(ctx, deps, rr.ID, id, a, votes[st.Key]); err != nil {
+				return Result{}, fmt.Errorf("devfixtures: stage %q: %w", st.Key, err)
+			}
+		}
 		stageIDs[st.Key] = id
-		res.Runs[st.Run].Stages[st.Key] = id
+		rr.Stages[st.Key] = id
 	}
 
-	for _, a := range s.Artifacts {
-		content := []byte(a.Content)
-		sum := sha256.Sum256(content)
-		var schema *string
-		if a.SchemaVersion != "" {
-			schema = &a.SchemaVersion
-		}
-		if _, err := deps.Artifacts.Create(ctx, artifact.CreateParams{
-			StageID:       stageIDs[a.Stage],
-			Kind:          artifact.Kind(a.Kind),
-			SchemaVersion: schema,
-			Content:       json.RawMessage(content),
-			ContentHash:   hex.EncodeToString(sum[:]),
-		}); err != nil {
+	for _, a := range artifacts {
+		if _, err := deps.Artifacts.Create(ctx, a.params(stageIDs[a.Stage])); err != nil {
 			return Result{}, fmt.Errorf("devfixtures: artifact %q: %w", a.Key, err)
 		}
 	}
 
-	for i, ap := range s.Approvals {
-		var comment *string
-		if ap.Comment != "" {
-			comment = &ap.Comment
-		}
-		if _, err := deps.Approvals.Submit(ctx, approval.SubmitParams{
-			StageID:         stageIDs[ap.Stage],
-			ApproverSubject: ap.ApproverSubject,
-			Decision:        approval.Decision(ap.Decision),
-			Comment:         comment,
-			Surface:         approval.Surface(ap.Surface),
-		}); err != nil {
+	for i, ap := range approvals {
+		if _, err := deps.Approvals.Submit(ctx, ap.params(stageIDs[ap.Stage])); err != nil {
 			return Result{}, fmt.Errorf("devfixtures: approvals[%d] on stage %q: %w", i, ap.Stage, err)
 		}
 	}
@@ -235,6 +241,80 @@ func Apply(ctx context.Context, deps Deps, s *Scenario) (Result, error) {
 		}
 	}
 	return res, nil
+}
+
+func (a Artifact) params(stageID uuid.UUID) artifact.CreateParams {
+	content := []byte(a.Content)
+	sum := sha256.Sum256(content)
+	var schema *string
+	if a.SchemaVersion != "" {
+		schema = &a.SchemaVersion
+	}
+	return artifact.CreateParams{StageID: stageID, Kind: artifact.Kind(a.Kind), SchemaVersion: schema,
+		Content: content, ContentHash: hex.EncodeToString(sum[:])}
+}
+
+func (a Approval) params(stageID uuid.UUID) approval.SubmitParams {
+	var comment *string
+	if a.Comment != "" {
+		comment = &a.Comment
+	}
+	return approval.SubmitParams{StageID: stageID, ApproverSubject: a.ApproverSubject,
+		Decision: approval.Decision(a.Decision), Comment: comment, Surface: approval.Surface(a.Surface)}
+}
+
+// finishPreviewPlan mirrors server/plan.go and writeApprovalAudit for the
+// fixture's single eligible API voter. The ungated control has no vote.
+// Hash and size describe the upload bytes, never the JSONB representation.
+func finishPreviewPlan(ctx context.Context, deps Deps, runID, stageID uuid.UUID, a Artifact, vote Approval) error {
+	params := a.params(stageID)
+	row, err := deps.Artifacts.Create(ctx, params)
+	if err != nil {
+		return fmt.Errorf("create artifact %q: %w", a.Key, err)
+	}
+	generated, _ := json.Marshal(map[string]any{
+		"run_id": runID, "stage_id": row.StageID, "artifact_id": row.ID,
+		"content_hash": row.ContentHash, "schema_version": row.SchemaVersion, "size_bytes": len(params.Content),
+	})
+	if _, err := deps.Audit.AppendChained(ctx, audit.ChainAppendParams{
+		RunID: runID, StageID: &row.StageID, Timestamp: deps.now(), Category: "plan_generated",
+		ActorKind: new(audit.ActorSystem), Payload: generated,
+	}); err != nil {
+		return fmt.Errorf("plan_generated: %w", err)
+	}
+	if vote.Stage != "" {
+		if _, err := deps.Runs.TransitionStage(ctx, stageID, run.StageStateAwaitingApproval, nil); err != nil {
+			return fmt.Errorf("awaiting_approval: %w", err)
+		}
+		result, err := deps.Approvals.Submit(ctx, vote.params(stageID))
+		if err != nil {
+			return fmt.Errorf("submit approval: %w", err)
+		}
+		if !result.Inserted {
+			return errors.New("submit approval: vote was not inserted")
+		}
+		v := result.Approval
+		provider, _, _ := strings.Cut(v.ApproverSubject, ":")
+		identity := map[string]string{"provider": provider, "subject": v.ApproverSubject}
+		decision, _ := json.Marshal(map[string]any{
+			"stage_id": v.StageID, "decision": v.Decision, "surface": v.Surface,
+			"approver": v.ApproverSubject, "identity": identity, "channel": "api",
+			"predicate_snapshot": map[string]any{
+				"identity": identity, "channel": "api", "submitter_class": "eligible",
+				"count_required": 1, "count_eligible": 1, "quorum_reached": true,
+			},
+		})
+		if _, err := deps.Audit.AppendChained(ctx, audit.ChainAppendParams{
+			RunID: runID, StageID: &v.StageID, Timestamp: deps.now(), Category: "approval_submitted",
+			ActorKind: new(audit.ActorUser), ActorSubject: &v.ApproverSubject, Payload: decision,
+		}); err != nil {
+			return fmt.Errorf("approval_submitted: %w", err)
+		}
+	}
+	if _, err := deps.Runs.TransitionStage(ctx, stageID, run.StageStateSucceeded, nil); err != nil {
+		return fmt.Errorf("succeeded: %w", err)
+	}
+	return nil
 }
 
 // applyRun creates one untenanted run pinned to the scenario's inline

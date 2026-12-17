@@ -42,7 +42,49 @@ Shipped scenarios:
 | `acceptance-rebased-head` | Three `feature_change` runs, each running with `plan` / `implement` (agent) and `review` (human, requires_approval) at `succeeded` and `acceptance` (agent, sequence 4) at `dispatched`, each carrying the acceptance-dispatched artifact set (an approved `standard_v1` plan with two drivable criteria and a `pull_request` artifact) so a signed verdict can ship (#4874). Audit rows in ORDER per run: `rebased-run` — `pull_request_opened` (S, with `branch` and `pr_number`), a CLEAN `branch_rebased` S → M (`clean_verified` true), the `acceptance_dispatched` anchor; `rebased-parent` — `integration_commit_recorded` (F), a CLEAN `branch_rebased` F → P, the anchor; `late-integration-parent` — `fixup_pushed` (H, no branch), a LATER `integration_commit_recorded` (F2), the anchor. The acceptance prompt serves the ADVANCED head (M, P, F2) and each parent the server-derived `fishhawk/run-<first 8>-consolidated` branch. Neither parent serves `acceptance_pull_request_number`: `devfixtures.Run` has no `pull_request_url` and this scenario does not extend the schema, so the field is omitted by design, not a defect (the real fallback is pinned by `TestResolveAcceptanceRunBranchAndPR_DecomposedParent`). The parents are ordinary runs with integration rows, not decomposed runs with children. Pinned by `TestEmbeddedScenarios_DeclaredShapes/acceptance-rebased-head` and `TestDevFixtures_AcceptanceRebasedHead_ServesAdvancedHead`. |
 | `acceptance-vouched-head` | Five `feature_change` runs, each running with `plan` / `implement` (agent) and `review` (human, requires_approval) at `succeeded` and `acceptance` (agent, sequence 4) at `dispatched`, each carrying the acceptance-dispatched artifact set (an approved `standard_v1` plan with two drivable criteria and a `pull_request` artifact) so a signed verdict can ship (#4874). A server-verified vouch row carries the exact payload #4856's vouch-commit handler writes (`run_id`, `vouched_sha`, `reason`, `prior_head_sha`, `head_advance_verified` true); a legacy row carries no advance keys. Audit rows in ORDER per run: `vouched-run` — `pull_request_opened` (S), a verified vouch S → V, the `acceptance_dispatched` anchor (the prompt names V); `vouched-then-rebased-run` — `pull_request_opened` (S), a verified vouch S → V, a CLEAN `branch_rebased` V → M, the anchor (M); `unverified-vouch-run` — `pull_request_opened` (S), a legacy vouch of V, the anchor (S); `vouched-parent` — `integration_commit_recorded` (F), a verified vouch F → W, the anchor (W, on the server-derived `fishhawk/run-<first 8>-consolidated` branch, no `acceptance_pull_request_number` as in `acceptance-rebased-head`); `vouched-after-dispatch-run` — `pull_request_opened` (S), the anchor, THEN a verified vouch S → V (the unbounded prompt names V; a signed verdict binds S, bounded by the anchor). **Dev only:** the scenario is reachable solely through the dev fixture route (`POST /v0/dev/fixtures`), which the existing dev-mode gating registers only under `fishhawkd --dev-fixtures`, loopback-only, so its seeded "verified" rows are fixture data and cannot exist on a non-dev deployment. Pinned by `TestEmbeddedScenarios_DeclaredShapes/acceptance-vouched-head` and `TestDevFixtures_AcceptanceVouchedHead_ServesVouchedHead`. |
 | `implement-running` | Three running `feature_change` runs. Use `target-run` for the first-attempt category C park (#4426) and `with-running-fixup` or `with-queued-fixup` for [unsettled fix-ups](#implement-running) (#5762). |
+| [`plan-defect-ready`](#plan-defect-ready) | Three independent running `preview/widget` runs for approved implement reporting, missing approval and review refusal (#6241). |
 | `trace-upload-target` | `feature_change` run, running. `plan` (plan, agent) at `dispatched` — ready for `POST /v0/runs/{id}/trace` — plus FOUR `cost_recorded` audit rows aged `1h5m` / `2h` / `3h` / `4h` (≈$0.001 each, model `claude-opus-4-8`) as a spend baseline. |
+
+### plan-defect-ready
+
+Use `POST /v0/dev/fixtures` with `{"scenario":"plan-defect-ready"}` on
+loopback. Only this named scenario interleaves plan writes with the stage
+walk. The two plan declarations share identical `standard_v1` bytes,
+approach step 1 and live criterion `run-readable`. Each gets a fresh ID.
+
+- `target-run` dispatches `plan` and starts it. While running, it stores
+  the artifact and chains `plan_generated` with the returned ID, lowercase
+  SHA-256 of the declared bytes, schema and original byte length. It parks
+  at `awaiting_approval`, inserts one API approval by
+  `github:preview-reviewer` and chains `approval_submitted` with the
+  returned vote and the one-vote quorum snapshot. After the plan succeeds,
+  the fixture dispatches and starts `implement`.
+- `gateless-run` follows the same generation path on `ungated-plan`,
+  succeeds directly without a vote or decision event, then dispatches and
+  starts `ungated-implement`. These are fixture handles for the workflow's
+  `plan` and `implement` stages.
+- `review-run` dispatches and starts only the agent stage `review`.
+
+Postgres orders plan dispatch, creation, submission and implement dispatch.
+Chain sequence orders the two events. Neither the daemon's terminal clock
+nor audit timestamps establish that order. `TestApply_PlanDefectReadyApprovalOrder`
+checks the stored rows and call order, including an error at each stage write.
+
+Follow the [signed request recipe](../../../docs/acceptance-preview.md#plan-defect-ready)
+using each run's own stage UUID, UTC dispatch in RFC3339Nano and 40-hex
+base. Sign the exact mint bytes via `/v0/dev/sign` with its new signing key.
+On `target-run`, use the returned bearer for step 1 and `run-readable`.
+Expect 201, then 422 on repeat. Seed again for another success or for the
+403 cross-run check. The gateless mint succeeds but reporting returns 409.
+For `review` and the **dispatched** `trace-upload-target` → `target-run` →
+`plan`, expect 409 on bound mint, 201 on a separately signed `{}`, then
+403 `insufficient_scope` on the same run's report.
+
+`TestPlanDefectPreviewPostgres` also drives signed uploads, revision and real
+approval advancement on fresh variants. For the runner test only, a second
+loopback handler without dev routes serves the same disposable database.
+The actual runner refuses dev mode. The fake model uses its issued bearer
+from a temporary Git worktree with a different HEAD from the initial checkout.
 
 ### implement-running
 
@@ -132,11 +174,12 @@ res, err := devfixtures.NewApplier(deps).Apply(ctx, "trace-upload-target")
   `CreateStage`, `TransitionStage`), `ArtifactStore` (`Create`),
   `AuditStore` (`AppendChained`) and `ApprovalStore` (`Submit`) name only
   the methods `Apply` calls. The real repositories satisfy them unchanged
-  (`apply_pg_test.go`); a fake-driven test arms each call to fail and
-  asserts the error names the handle (`TestApply_ErrorBranches`), which
-  is what keeps every error branch covered without Postgres.
-- **Order.** Runs first (`CreateRun` → the run walk: `pending` writes
-  nothing, every other declared state is reached THROUGH `running`), then
+  (`apply_pg_test.go`). `TestApply_ErrorBranches` uses fakes for the default
+  walk. The interleaved walk injects faults through store decorators over
+  Postgres in `TestApply_PlanDefectReadyApprovalOrder`.
+- **Default order.** Except for the [interleaved plan writes](#plan-defect-ready),
+  create runs first (leave `pending` alone and reach every other declared
+  state through `running`), then
   stages in `sequence` order (stable across declaration order) —
   `CreateStage` then the canonical `TransitionStage` walk, with a
   `StageCompletion` carrying the declared category/reason on the `failed`
@@ -156,7 +199,7 @@ res, err := devfixtures.NewApplier(deps).Apply(ctx, "trace-upload-target")
   mid-way returns an error naming the handle and leaves the rows written
   so far in place — the preview database is disposable, so partial state
   is reported, not unwound.
-- **Clock.** `Deps.Now` is the ONE clock; nil means `time.Now`. Tests
+- **Audit clock.** `Deps.Now` dates audit entries. Nil means `time.Now`. Tests
   inject a pinned clock and assert exact backdates
   (`TestApply_BackdatesAuditRowsByAge`).
 
@@ -164,6 +207,6 @@ res, err := devfixtures.NewApplier(deps).Apply(ctx, "trace-upload-target")
 
 | File | Needs | Pins |
 |---|---|---|
-| `devfixtures_test.go` | `pgtest.NewPool` for the implement-running readback only | implement fix-up routes, every `Validate` refusal, the two-way catalog binding, unknown-name `Load`, and the hour-boundary baseline property at pinned clocks. |
+| `devfixtures_test.go` | `pgtest.NewPool` for the implement-running and plan-defect-ready tests | plan report lifecycle, signed loopback preview and runner, classifier membership, implement fix-up routes, every `Validate` refusal, the two-way catalog binding, unknown-name `Load`, and the hour-boundary baseline property at pinned clocks. |
 | `apply_test.go` | nothing (fakes embedding `run.BaseFake` / `audit.BaseFake`) | exact `TransitionRun` / `TransitionStage` sequences per declared state, the failed-step completion, sequence-order create, run/artifact/approval/audit params, `Now − age` backdating, every error branch, the `Applier` wrapper. |
 | `apply_pg_test.go` | `pgtest.NewPool` | committed-state read-backs through the real repositories (chain links + recomputed hashes for the baseline rows; the split-parent-linked linkage rows listable by category) and fresh rows per call. |
