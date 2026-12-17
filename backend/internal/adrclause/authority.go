@@ -96,13 +96,23 @@ func (s evidenceSnapshot) evaluate(ctx context.Context, r *Record, out *Authorit
 func (s evidenceSnapshot) events(r *Record, out *Authority) (resolvedUses, []event) {
 	resolved := resolvedUses{}
 	var events []event
+	seen := map[act]bool{}
 	for index, a := range s.Acts {
 		proof := s.verifyAct(a)
 		if proof.ignore {
 			continue
 		}
+		// Redelivery cannot supply a second spend. Compare the entire
+		// observation so conflicting evidence under one ID survives.
+		ordered := proof.ordered && a.Current.At.Equal(a.Attested.At)
+		if !ordered {
+			if seen[a] {
+				continue
+			}
+			seen[a] = true
+		}
 		old, next := resolved.lookup(s, r, a.Digest), resolved.lookup(s, r, a.Replacement)
-		locations := s.locations(r.Issue, a, proof.gaps)
+		locations := s.locations(r.Issue, a, &proof)
 		for issue := range locations {
 			left, right := s.placed(issue, old), s.placed(issue, next)
 			// A replacement must be possible on this issue as a whole.
@@ -118,7 +128,7 @@ func (s evidenceSnapshot) events(r *Record, out *Authority) (resolvedUses, []eve
 			}
 			e := event{
 				source: index, comment: a.Current.ID, seatOnly: proof.seatOnly,
-				at: a.Current.At, ordered: proof.ordered && a.Current.At.Equal(a.Attested.At),
+				at: a.Current.At, ordered: ordered,
 				action: proof.action, additive: proof.additive, gaps: maps.Clone(proof.gaps),
 				old: vote{issue, a.Digest}, next: vote{issue, a.Replacement},
 			}
@@ -178,11 +188,12 @@ func (resolved resolvedUses) lookup(s evidenceSnapshot, r *Record, d string) []D
 
 // Only two independently bound copies can narrow the set of locations.
 // One missing or unbound copy leaves both admissible issues possible.
-func (s evidenceSnapshot) locations(source string, a act, gaps ReasonSet) map[string]bool {
+func (s evidenceSnapshot) locations(source string, a act, proof *actProof) map[string]bool {
 	locations := map[string]bool{}
 	for _, issue := range []string{a.Current.Issue, a.Attested.Issue} {
 		if !s.bound(issue) {
-			gaps[Reason{"issue_binding", issue}] = struct{}{}
+			proof.gaps[Reason{"issue_binding", issue}] = struct{}{}
+			proof.seatOnly = false
 			locations[source] = true
 			if s.designated() && s.Designation.Issue != "" {
 				locations[s.Designation.Issue] = true
@@ -712,7 +723,8 @@ func (h reconciliation) step(group, unordered []event) {
 					}
 					h.alternatives[e.next][c] = true
 				}
-			} else if c.required && len(v.doubt) == 0 {
+			} else if c.required && len(next.doubt) == 0 {
+				// Agreement on a digest cannot settle a consumer's evidence gaps.
 				next.live = true
 				next.doubt = nil
 			}
@@ -838,8 +850,8 @@ func groupEvents(events []event) timeline {
 	return t
 }
 
-// A verified transfer settles an identical optional transfer at the
-// same instant. Both passes must see the same set of possible outcomes.
+// A verified transfer can settle seat uncertainty alone, at the same proven
+// instant and location. Both passes must see the same possible outcomes.
 func coalesceTransfers(group []event) []event {
 	verified := map[[2]vote]bool{}
 	for _, e := range group {

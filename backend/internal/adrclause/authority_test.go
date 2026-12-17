@@ -598,7 +598,17 @@ func toolsHistories(c Catalog) []toolsHistory {
 	positive("absent transfer", direct, absent, replace(d, x, 3))
 	once := replace(s, d, 3)
 	once.TimeProven = false
-	positive("one use only", direct, first, once, withdraw(s, 2), replace(d, s, 3), replace(d, x, 4))
+	single := []act{direct, first, once, withdraw(s, 2), replace(d, s, 3), replace(d, x, 4)}
+	positive("one use only", single...)
+	positive("one use only/repeated delivery", append(slices.Clone(single), once)...)
+	second := once
+	second.Current.ID, second.Attested.ID = "second", "second"
+	incompleteExact("one use only/distinct comments", append(slices.Clone(single), second),
+		Reason{"act_time", once.Current.ID}, Reason{"act_time", second.Current.ID})
+	conflicting := once
+	conflicting.Seat.Unmarked = false
+	incompleteExact("one use only/conflicting evidence", append(slices.Clone(single), conflicting),
+		Reason{"act_time", once.Current.ID}, Reason{"seat_mark", once.Current.ID})
 	alternativeRoute := approval(d, 2)
 	alternativeRoute.Seat.Verified = false
 	incompleteExact("available on independent route", []act{direct, first, once, withdraw(s, 2), alternativeRoute, replace(d, s, 3), replace(d, x, 4)}, Reason{"act_time", once.Current.ID}, Reason{"seat_interval", alternativeRoute.Current.ID})
@@ -686,11 +696,44 @@ func toolsHistories(c Catalog) []toolsHistory {
 		positive(name+"/independent", first, w, current, direct)
 	}
 	// 790859b2. The verified twin alone must settle the converging paths.
+	move := replace(d, e, 3)
+	optional := move
+	optional.Current.ID, optional.Attested.ID = "optional", "optional"
 	for name, fault := range seatFaults() {
-		twin := replace(d, e, 3)
-		twin.Current.ID, twin.Attested.ID = "optional", "optional"
+		twin := optional
 		fault(&twin.Seat)
-		positive("790859b2/"+name, first, replace(s, d, 2), replace(s, e, 2), replace(d, e, 3), twin)
+		positive("790859b2/"+name, first, replace(s, d, 2), replace(s, e, 2), move, twin)
+	}
+	positive("direct twin/verified", approval(d, 1), move)
+	optional.Seat.Unmarked = false
+	positive("direct twin/seat only", approval(d, 1), move, optional)
+
+	// A certain predecessor exposes lost causes in the forward pass.
+	// Convergence through a doubtful predecessor tests the reverse proof.
+	actor, inapplicable, unbound := optional, optional, optional
+	actor.Current.Author.Verified = false
+	inapplicable.Applicable = false
+	unbound.Current.Issue = unboundIssue
+	for reason, other := range map[Reason]act{
+		{"actor_verification", "optional"}: actor,
+		{"applicability", "optional"}:      inapplicable,
+		{"issue_binding", unboundIssue}:    unbound,
+	} {
+		other.Attested = other.Current
+		for _, marked := range []bool{false, true} {
+			other.Seat.Unmarked = !marked
+			gaps := []Reason{reason}
+			if marked {
+				gaps = append(gaps, Reason{"seat_mark", other.Current.ID})
+			}
+			name := fmt.Sprintf("%s/seat gap=%t", reason.Code, marked)
+			events := []act{approval(d, 1), move, other}
+			blocked("direct twin/"+name, events, gaps...)
+			positive("independent twin/"+name, append(events, direct)...)
+			if reason.Code == "issue_binding" {
+				blocked("790859b2/"+name, []act{first, replace(s, d, 2), replace(s, e, 2), move, other}, append(gaps, order)...)
+			}
+		}
 	}
 	chain, gaps := historyChain(c, 7, false, x)
 	incompleteExact("bounded/competitor", append(chain, direct), append(gaps, Reason{"history_limit", "ADR-004"})...)
@@ -1307,6 +1350,8 @@ func testHistoryLocality(t *testing.T) {
 	})
 }
 
+const unboundIssue = "https://forge.example/orchard/archive/issues/999"
+
 // A seat-only duplicate cannot be extended to a different predecessor,
 // destination, instant or issue. Both passes consume the same grouped acts.
 func testTwinProof(t *testing.T) {
@@ -1359,12 +1404,16 @@ func testTwinProof(t *testing.T) {
 		{"actor_verification", func(a *act) { a.Current.Author.Verified = false; a.Attested = a.Current }},
 		{"ownership", func(a *act) { a.Owner.Verified = false }},
 		{"applicability", func(a *act) { a.Applicable = false }},
+		{"issue_binding", func(a *act) { a.Current.Issue = unboundIssue; a.Attested = a.Current }},
 		{"act_time", func(a *act) { a.TimeProven = false }},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			other := optional
 			tc.change(&other)
-			if p.verifyAct(other).seatOnly {
+			fault := Reason{tc.code, "optional"}
+			if tc.code == "issue_binding" {
+				fault.CauseID = unboundIssue
+			} else if p.verifyAct(other).seatOnly {
 				t.Error("coalesced non-seat uncertainty", tc.code)
 			}
 			// Indirection through a tied alternative exposes a false
@@ -1376,7 +1425,7 @@ func testTwinProof(t *testing.T) {
 			for range 2 {
 				p.Acts = events
 				got := toolsProof(t, a, p)
-				for _, cause := range []Reason{gap, {tc.code, "optional"}, missingExact()} {
+				for _, cause := range []Reason{gap, fault, missingExact()} {
 					if _, ok := got.Incomplete[cause]; !ok || got.Manual {
 						t.Errorf("lost %v in %+v", cause, got)
 					}
