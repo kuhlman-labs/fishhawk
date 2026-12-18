@@ -141,26 +141,47 @@ A catalog entry alone or a proven retired vote supplies no stale evidence.
 ### Decision grammar
 
 The reader follows Decision headings through H6. The first H2 Context
-clears preamble votes. Fences, block quotes, quoted examples and inline
-code supply no verdict. Only an explicit leading decision statement can
-establish acceptance. The line-local scan folds case and removes bold
-markup for recognition, preserving the source for citations. Words retain
+clears preamble votes. Under Decision, a nested Outcome, Vote, Review,
+Verdict, Result, Final decision or Update heading can carry a contrary
+vote after a colon, as in `### Outcome: Rejected`. Other heading text
+supplies no vote. Fences, block quotes, quoted examples and inline code
+supply no verdict.
+
+For inference only, join soft wraps with a space. Blank lines, headings,
+fences, block quotes, new list items and lines ending in `.`, `!`, `?`
+or `;` break the scan. Citations retain the original bytes and line
+numbers. Recognition folds case and removes bold markup. Words retain
 Unicode letters, marks and numbers, underscores, apostrophes, slashes,
 hyphens and internal dots. Other punctuation forms separate tokens.
+
+Only an explicit leading statement can establish acceptance. Scan its
+tokens through the first sentence, semicolon or “because”, allowing long
+dated attributions. A condition or question there supplies no acceptance.
+With only a conditional statement, the status stays unknown.
 
 Allow up to 12 tokens before a rejection, veto, withdrawal, rescission
 or revocation predicate, including the subject, auxiliaries and modifiers.
 Check up to three target tokens for the complete current ID or a record
 noun such as “this decision”, including a possible explicit ID or modifier.
-Possessives, clause IDs and longer IDs are distinct. A later explanation
-cannot retarget a vote. A passive needs a form of “be” and a participle.
-Negation and hypothetical or conditional framing can suppress a vote.
+Possessives, clause IDs and longer IDs are distinct. An option, alternative,
+proposal, clause, amendment or template modified by the record name
+is a different object. A later explanation cannot retarget a vote.
+A passive subject may follow introductory text or start a subordinate
+clause. Exclude objects of prepositions such as “in ADR-003”. A passive
+needs a form of “be” and a participle. Allow an intervening modifier in
+“has … been” as well as adverbs ending in “ly”.
+
+Negation and modals suppress a vote within their clause. A comma ends
+a negative reason but retains a preceding condition such as “unless”.
 Look up to eight tokens past the predicate and target for a condition or
-question. A reason beginning with “because” or a next step after “and”
+question. “Regardless of whether” states independence from a condition.
+A reason beginning with “because” or a next step after “and”
 has its own polarity. “Pending review” alone does not make a vote hypothetical.
 
 A plausible vote with uncertain voice, a hedge or an exceeded bound
 leaves the decision unknown. Withdrawal alone cannot establish rejection.
+Under a verdict heading, a standalone participle with an unresolved
+continuation such as “Withdrawn pending review” also leaves it unknown.
 An unresolved or contrary vote alongside acceptance yields both
 `decision_conflict` and `status_uncertain`.
 

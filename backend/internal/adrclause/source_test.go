@@ -67,6 +67,52 @@ type verdictCase struct {
 // Consequences so the existing amendment and its citation stay intact.
 func outcomeCases() []verdictCase {
 	cases := []verdictCase{
+		{"failed agreement", "### Outcome\nWe could not agree, so we reject this ADR.", false},
+		{"time prefix", "### Outcome\nToday this ADR was unanimously rejected.", false},
+		{"event prefix", "### Outcome\nAfter the vote this decision was withdrawn.", false},
+		{"subordinate passive", "### Outcome\nWe confirm that ADR-003 has been rejected.", false},
+		{"negative cause", "### Outcome\nBecause the test did not pass, the Captain vetoed ADR-003.", false},
+		{"past prefix", "### Outcome\nYesterday ADR-003 was rejected.", false},
+		{"negative count", "### Outcome\nWith no votes in favor, the board rejected this ADR.", false},
+		{"unqualified withdrawal", "### Outcome\nWithdrawn pending review.", false},
+		{"soft break", "### Outcome\nThe Captain has rejected\nthis ADR.", false},
+		{"intervening negative", "### Outcome\nThis ADR has never been rejected.", true},
+		{"intervening adverb", "### Outcome\nThis ADR has just been rejected.", false},
+		{"independent vote", "### Outcome\nWe reject this ADR regardless of whether ADR-004 is adopted.", false},
+		{"template object", "### Outcome\nThe board rejected this ADR template.", true},
+		{"record object", "### Outcome\nThe board rejected this ADR.", false},
+		{"compound subject", "### Outcome\nThis ADR template was rejected.", true},
+		{"prefixed other", "### Outcome\nYesterday ADR-0030 was rejected.", true},
+		{"prefixed clause", "### Outcome\nYesterday ADR-003.pack was rejected.", true},
+		{"prefixed other object", "### Outcome\nYesterday the template for this ADR was rejected.", true},
+		{"nested other subject", "### Outcome\nWe confirm that the option in ADR-003 has been rejected.", true},
+		{"prefixed negative", "### Outcome\nToday this ADR has not been withdrawn.", true},
+		{"negative vote after reason", "### Outcome\nWith no opposition, the board did not reject this ADR.", true},
+		{"negative conditional", "### Outcome\nIf the test did not pass, the Captain vetoed ADR-003.", true},
+		{"unresolved whether", "### Outcome\nWe reject this ADR, depending on whether the vote passes.", true},
+		{"dependent vote", "### Outcome\nWe reject this ADR only if ADR-004 is adopted.", true},
+		{"conditional withdrawal", "### Outcome\nWithdrawn pending review if the vote fails.", true},
+		{"withdrawn object", "### Outcome\nWithdrawn the proposal in ADR-003.", true},
+		{"combined passive", "### Outcome\nFollowing deliberation our record has since been vetoed.", false},
+		{"combined bare", "### Outcome\nRescinded following a second ballot.", false},
+		{"split exact", "### Outcome\nThe committee vetoed\nADR-003.", false},
+		{"split condition", "### Outcome\nWe reject this ADR\nonly if the tests fail.", true},
+		{"split negation", "### Outcome\nThe panel did not\nreject this ADR.", true},
+		{"sentence boundary", "### Outcome\nThe discussion ended.\nWithdrawn pending review.", false},
+		{"after quote", "### Outcome\n> An example\nWe reject this ADR.", false},
+		{"split quote", "### Outcome\n“We reject\nthis ADR.”", true},
+		{"paragraph boundary", "### Outcome\nWe reject\n\nthis ADR.", true},
+		{"list boundary", "### Outcome\nWe did not\n- We reject this ADR.", false},
+		{"quote boundary", "### Outcome\nAn example\n> We reject this ADR.", true},
+		{"fence boundary", "### Outcome\nWe reject\n~~~\n~~~\nthis ADR.", true},
+		{"heading boundary", "### Outcome\nWe reject\n#### Review\nthis ADR.", true},
+		{"inline outcome", "### Outcome: Rejected\nThe evidence was insufficient.", false},
+		{"nested inline withdrawal", "### Review\n#### Outcome: Withdrawn pending review.", false},
+		{"inline code example", "### Outcome: `Rejected.`", true},
+		{"inline example", "### Example: Rejected", true},
+		{"inline quoted", "### Outcome: “Rejected.”", true},
+		{"inline conditional", "### Outcome: Rejected if the test fails.", true},
+		{"outside decision", "## Appendix\n### Outcome: Rejected", true},
 		{"single quoted tail", "### Outcome\n'We reject this ADR after review.'", true},
 		{"curly single tail", "### Outcome\n‘We reject this record after review.’", true},
 		{"active predicate", "### Outcome\nThis ADR vetoes unreviewed changes.", true},
@@ -368,6 +414,42 @@ func TestDecisionAlternatives(t *testing.T) {
 	}
 }
 
+func TestConditionalAcceptance(t *testing.T) {
+	for _, text := range []string{
+		"Accepted, but only if the vote passes.",
+		"Approved,\nunless the vote fails.",
+		"Adopt option X, provided the vote passes.",
+		"Accepted, really?",
+	} {
+		for _, order := range []string{"forward", "reverse"} {
+			t.Run(text+"/"+order, func(t *testing.T) {
+				files := readExample(t)
+				replaceFile(t, files, packPath, "Accepted.", text)
+				if order == "reverse" {
+					reverseIndex(t, files)
+				}
+				r := project(t, files, changeProof(t, files), db)
+				b := recordAt(t, r.Archive, "ADR-003")
+				if !r.Authority["ADR-003"].Manual || b.Status != "unknown" || b.Decision != "unknown" ||
+					!hasFinding(b, "status", "status_uncertain") || hasFinding(b, "status", "decision_conflict") {
+					t.Errorf("conditional Decision status=%s decision=%s findings=%v", b.Status, b.Decision, b.Findings)
+				}
+				for _, id := range []string{pack, legacy, store} {
+					c := r.Paths[db].Clauses[id]
+					if c.State != Withheld || c.Citation == nil || len(c.Changes) != 0 || !includes(c.Incomplete, "status_uncertain", "ADR-003") {
+						t.Errorf("conditional Decision credited or cause lost for %s: %+v", id, c)
+					}
+				}
+				for _, id := range []string{keep, formatID} {
+					if c := r.Paths[db].Clauses[id]; c.State != Governing || c.Citation == nil {
+						t.Errorf("independent clause lost for %s: %+v", id, c)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestSourceIdentity(t *testing.T) {
 	for _, field := range []string{"id", "title", "status", "issue", "supersedes", "superseded_by", "applies_to"} {
 		t.Run("required/"+field, func(t *testing.T) {
@@ -547,6 +629,9 @@ func TestSourceIdentity(t *testing.T) {
 	for _, tc := range []struct{ name, label, decision, want string }{
 		{"listed acceptance", "accepted", "- Accepted.", "unknown"},
 		{"styled recorded", "accepted", "**Recorded 2026-04-30.** Use storage.", "accepted"},
+		{"affirmed", "accepted", "Accepted, regardless of whether the test passes.", "accepted"},
+		{"separate condition", "accepted", "Accepted. Revisit if necessary.", "accepted"},
+		{"passive with modifier", "rejected", "After review this ADR has just been rejected.", "rejected"},
 		{"active", "accepted", "**Accepted 2026-12-11** by the Captain.", "accepted"},
 		{"ratified", "accepted", "Ratified by the Captain.", "accepted"},
 		{"approved", "accepted", "Approved as drafted.", "accepted"},

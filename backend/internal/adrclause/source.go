@@ -264,7 +264,7 @@ func (r *Record) compare(field string, a, b []string, origin string) {
 	r.Findings = append(r.Findings, f)
 }
 
-// The grammar is line-local. Quoted examples and inline code are opaque.
+// Quoted examples and inline code are opaque.
 // Fold case and strip bold markers. Words keep Unicode letters, marks,
 // numbers, underscores, apostrophes, slashes, hyphens and internal dots.
 // Other punctuation has its own token. This keeps possessives and clause
@@ -294,7 +294,7 @@ func currentTarget(words []string, id string) int {
 	}
 	if n != 0 && len(words) > n {
 		switch words[n] {
-		case "option", "alternative", "proposal", "clause", "amendment":
+		case "option", "alternative", "proposal", "clause", "amendment", "template":
 			return 0 // The record modifies another noun.
 		}
 		if n == 2 && strings.HasPrefix(words[n], "adr-") {
@@ -317,6 +317,15 @@ func otherObject(word string) bool {
 	return strings.HasPrefix(word, "adr-")
 }
 
+// A record inside a prepositional phrase modifies another subject.
+func recordModifier(word string) bool {
+	switch word {
+	case "in", "of", "for", "from", "on", "by", "under", "to", "with", "about", "against":
+		return true
+	}
+	return false
+}
+
 func votePredicate(word string) decisionrecord.Status {
 	switch word {
 	case "reject", "rejects", "rejected", "veto", "vetoes", "vetoed":
@@ -327,8 +336,12 @@ func votePredicate(word string) decisionrecord.Status {
 	return ""
 }
 
-func conditional(word string) bool {
-	switch word {
+func conditional(words []string, i int) bool {
+	// An independent decision can mention an unresolved question.
+	if i >= 2 && words[i-2] == "regardless" && words[i-1] == "of" && words[i] == "whether" {
+		return false
+	}
+	switch words[i] {
 	case "if", "unless", "whether", "provided", "assuming", "conditionally", "hypothetically":
 		return true
 	}
@@ -340,14 +353,14 @@ func conditional(word string) bool {
 // retain uncertainty instead of confirming a potentially conditional vote.
 func qualifyVote(v decisionrecord.Status, tail []string) decisionrecord.Status {
 	const lookahead = 8
-	for _, word := range tail[:min(lookahead, len(tail))] {
+	for i, word := range tail[:min(lookahead, len(tail))] {
 		switch word {
 		case ".", ";", "!", "because", "and", "so":
 			return v
 		case "?":
 			return ""
 		}
-		if conditional(word) {
+		if conditional(tail, i) {
 			return ""
 		}
 	}
@@ -355,6 +368,10 @@ func qualifyVote(v decisionrecord.Status, tail []string) decisionrecord.Status {
 		return decisionrecord.StatusUnknown
 	}
 	return v
+}
+
+func participle(word string) bool {
+	return votePredicate(word) != "" && (strings.HasSuffix(word, "ed") || word == "withdrawn")
 }
 
 // Scan once, keeping the current clause's polarity and any passive subject.
@@ -366,13 +383,13 @@ func qualifyVote(v decisionrecord.Status, tail []string) decisionrecord.Status {
 // unknown. A negation, modal or condition supplies no vote. The second
 // result flags a current reference even in a reason for a bare "Rejected".
 func sentenceVote(words []string, id string) (decisionrecord.Status, bool) {
-	var mentioned, blocked, doubtful, passive, auxiliary bool
+	var mentioned, blocked, hypothetical, doubtful, passive, auxiliary bool
 	start := 0
 	for i := 0; i < len(words); i++ {
 		word := words[i]
 		if width := currentTarget(words[i:], id); width != 0 {
 			mentioned = true
-			passive = i == start || words[i-1] == "," || words[i-1] == "and"
+			passive = i == start || !recordModifier(words[i-1])
 			auxiliary = false
 			i += width - 1
 			continue
@@ -381,6 +398,9 @@ func sentenceVote(words []string, id string) (decisionrecord.Status, bool) {
 		switch word {
 		case ".", ";", "!", "?", ":", "but":
 			start = i + 1
+			blocked, hypothetical, doubtful, passive, auxiliary = false, false, false, false, false
+		case ",":
+			// A negative reason ends here, but "if ...," still governs the vote.
 			blocked, doubtful, passive, auxiliary = false, false, false, false
 		case "not", "never", "no", "neither", "would", "could", "should", "may", "might", "will", "can", "cannot", "must":
 			blocked = true
@@ -391,23 +411,30 @@ func sentenceVote(words []string, id string) (decisionrecord.Status, bool) {
 		case "has", "have", "had", "now", "already", "and":
 			// Keep the subject across auxiliaries and coordinated modifiers.
 		default:
-			if conditional(word) || strings.HasSuffix(word, "n't") || strings.HasSuffix(word, "n’t") {
+			if conditional(words, i) {
+				hypothetical = true
+			}
+			if strings.HasSuffix(word, "n't") || strings.HasSuffix(word, "n’t") {
 				blocked = true
 			}
 			if passive && v == "" && !strings.HasSuffix(word, "ly") {
+				// One modifier can intervene inside a perfect passive.
+				if i+1 < len(words) && words[i+1] == "been" && (words[i-1] == "has" || words[i-1] == "have" || words[i-1] == "had") {
+					continue
+				}
 				// An unfamiliar linking verb immediately before a participle
 				// leaves the voice uncertain. Do not cross another subject.
 				passive = i+1 < len(words) && votePredicate(words[i+1]) != "" && !strings.HasPrefix(word, "adr-")
 				doubtful = doubtful || passive
 			}
 		}
-		if blocked || v == "" {
+		if blocked || hypothetical || v == "" {
 			continue
 		}
 		tail := words[i+1:]
 		width := currentTarget(tail, id)
 		if width == 0 {
-			if !passive || !strings.HasSuffix(word, "ed") && word != "withdrawn" {
+			if !passive || !participle(word) {
 				continue
 			}
 			if len(tail) > 0 && otherObject(tail[0]) {
@@ -475,7 +502,7 @@ func verdict(line, id, optionHeading string, outcome, preference bool) decisionr
 	}
 	// An unqualified participle under a verdict heading with no clear
 	// label punctuation disputes acceptance without confirming rejection.
-	if verdictContext && len(words) > 1 && words[0] == "rejected" && !otherObject(words[1]) {
+	if verdictContext && len(words) > 1 && participle(words[0]) && !otherObject(words[1]) {
 		return qualifyVote(decisionrecord.StatusUnknown, words[1:])
 	}
 	return ""
@@ -485,19 +512,29 @@ func verdict(line, id, optionHeading string, outcome, preference bool) decisionr
 // a reversal. Only an explicit leading statement can supply acceptance.
 func leadingStatus(line string) decisionrecord.Status {
 	original := strings.TrimPrefix(line, "**")
-	if acceptedRE.MatchString(original) {
-		return decisionrecord.StatusAccepted
-	}
-	match := verdictRE.FindStringSubmatch(original)
-	if match == nil {
+	if match := verdictRE.FindStringSubmatch(original); match != nil {
+		switch v := decisionrecord.Status(strings.ToLower(match[1])); v {
+		case decisionrecord.StatusProposed, decisionrecord.StatusSuperseded:
+			return v
+		}
+	} else if !acceptedRE.MatchString(original) {
 		return ""
 	}
-	switch v := decisionrecord.Status(strings.ToLower(match[1])); v {
-	case decisionrecord.StatusProposed, decisionrecord.StatusSuperseded:
-		return v
-	default:
-		return decisionrecord.StatusAccepted
+	// Dated ratification labels can have long attributions. Track their
+	// polarity through the first statement without looking ahead.
+	words := voteTokens(original)
+	for i, word := range words {
+		switch word {
+		case ".", ";", "!", "because":
+			return decisionrecord.StatusAccepted
+		case "?":
+			return ""
+		}
+		if conditional(words, i) {
+			return ""
+		}
 	}
+	return decisionrecord.StatusAccepted
 }
 
 func isAlternative(heading, label, text string, listed, preference bool) bool {

@@ -47,9 +47,24 @@ var (
 	detailRE     = regexp.MustCompile(`^(?:$|\*\*[^*]+\.\*\* |[0-9]+\. )`)
 	withdrawalRE = regexp.MustCompile(`(?i)\b(?:reverse|withdraw|rescind|revoke|reject) (?:that|this|the|our) (?:decision|choice|adr|record)\b`)
 	optionListRE = regexp.MustCompile(`(?i)^- \*\*per-[\w-]+ [^*\r\n]+\.\*\* [^\r\n]+\r?\n- \*\*one shared [^*\r\n]+\.\*\* [^\r\n]+\r?\n\r?\n\*\*[^*\r\n]+\.\*\*\r?\n- \*\*`)
+	inlineVoteRE = regexp.MustCompile(`(?i)^(?:outcome|vote|review|verdict|result|final decision|update):[ \t]+(.+)$`)
 	headingRE    = regexp.MustCompile(`^(#{1,6})(?:[ \t]+(.*)|$)`)
 	fenceRE      = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 )
+
+// Join only soft wraps for inference. The section, metadata and citation
+// offsets still advance one original line at a time.
+func continuesVote(text string, rest []byte) bool {
+	text = strings.TrimSuffix(strings.TrimSpace(text), "**")
+	if text == "" || strings.HasPrefix(text, ">") || strings.IndexByte(".!?;", text[len(text)-1]) >= 0 {
+		return false
+	}
+	next, _, _ := bytes.Cut(rest, []byte("\n"))
+	line := string(next)
+	trimmed := strings.TrimSpace(line)
+	return trimmed != "" && !strings.HasPrefix(trimmed, ">") && !listRE.MatchString(line) &&
+		!headingRE.MatchString(line) && !fenceRE.MatchString(line)
+}
 
 // scanRegion follows decisionrecord's column-zero ATX and fence rules through
 // H6. Keep actual levels so a skipped level does not synthesize a heading.
@@ -59,6 +74,7 @@ func (r *Record) scanRegion(first, end int) []section {
 	var fence, h2 string
 	var sections []section
 	var votes []decisionrecord.Status
+	var paragraph strings.Builder
 	var seenContext, choice, outcome, preference bool
 	var level, decision int
 	start, line := 0, first
@@ -112,6 +128,11 @@ func (r *Record) scanRegion(first, end int) []section {
 						path = append(path, headings[n])
 					}
 				}
+				if m := inlineVoteRE.FindStringSubmatch(title); decision != 0 && decision < level && m != nil {
+					if v := verdict(m[1], r.Index.ID, "", true, false); v != "" {
+						votes = append(votes, v)
+					}
+				}
 				sections = append(sections, section{path: path, line: line + 1})
 				start += len(raw)
 				line++
@@ -132,10 +153,17 @@ func (r *Record) scanRegion(first, end int) []section {
 					if accepted[decision] && decision < level {
 						optionHeading = headings[level]
 					}
-					for _, v := range [...]decisionrecord.Status{leadingStatus(text), verdict(text, r.Index.ID, optionHeading, outcome, preference)} {
-						if v != "" {
-							accepted[decision] = v == decisionrecord.StatusAccepted
-							votes = append(votes, v)
+					paragraph.WriteString(text)
+					if next := start + len(raw); next < end && continuesVote(text, r.Region[next:end]) {
+						paragraph.WriteByte(' ')
+					} else {
+						prose := paragraph.String()
+						paragraph.Reset()
+						for _, v := range [...]decisionrecord.Status{leadingStatus(prose), verdict(prose, r.Index.ID, optionHeading, outcome, preference)} {
+							if v != "" {
+								accepted[decision] = v == decisionrecord.StatusAccepted
+								votes = append(votes, v)
+							}
 						}
 					}
 				}
