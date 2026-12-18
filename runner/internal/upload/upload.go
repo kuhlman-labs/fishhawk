@@ -31,6 +31,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -4692,17 +4693,57 @@ func livePassWait(raw string) time.Duration {
 	return max(time.Duration(seconds)*time.Second, minLivePassWait)
 }
 
+// CROSS-MODULE WIRE CONTRACT with backend/internal/server/mcptoken.go.
+type mcpTokenBindingRequest struct {
+	StageID      string `json:"stage_id"`
+	StageAttempt string `json:"stage_attempt"`
+	BaseSHA      string `json:"base_sha"`
+}
+
+// MCPTokenBinding pins the prompt attempt and runner-reported checkout for
+// one invocation. Keep the exact signed representation across key renewals.
+type MCPTokenBinding struct {
+	body string
+}
+
+var (
+	mintUUID = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+	mintSHA  = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
+)
+
+// NewMCPTokenBinding returns nil to select ordinary issuance if any
+// coordinate is unusable. Never trim or normalize the opaque attempt.
+func NewMCPTokenBinding(stageID, stageAttempt, baseSHA string) *MCPTokenBinding {
+	if !mintUUID.MatchString(stageID) || stageID == "00000000-0000-0000-0000-000000000000" ||
+		strings.TrimSpace(stageAttempt) == "" || !utf8.ValidString(stageAttempt) || !mintSHA.MatchString(baseSHA) {
+		return nil
+	}
+	// A struct containing only strings is always JSON encodable.
+	raw, _ := json.Marshal(mcpTokenBindingRequest{
+		StageID: stageID, StageAttempt: stageAttempt, BaseSHA: baseSHA,
+	})
+	return &MCPTokenBinding{body: string(raw)}
+}
+
+// MCPTokenBindingError indicates a permanent refusal of the supplied tuple.
+// Callers may retire that binding without inspecting a response body.
+type MCPTokenBindingError struct {
+	StatusCode int
+}
+
+func (e *MCPTokenBindingError) Error() string {
+	return fmt.Sprintf("upload: mcp-token binding refused (HTTP %d)", e.StatusCode)
+}
+
 // FetchMCPTokenArgs collects the inputs for FetchMCPToken.
 type FetchMCPTokenArgs struct {
 	RunID      string
 	PrivateKey ed25519.PrivateKey
+	Binding    *MCPTokenBinding // nil signs the ordinary zero-byte body
 }
 
-// FetchMCPTokenResult is the wire shape the backend echoes when
-// the runner POSTs the empty body. Token is the plaintext bearer
-// the runner stamps into the agent's environment as
-// FISHHAWK_API_TOKEN; the agent passes it to the MCP server which
-// authenticates against the backend on its behalf.
+// FetchMCPTokenResult carries a one-time bearer. Older servers may issue
+// ordinary grants even for a signed tuple. A 201 does not prove a grant.
 type FetchMCPTokenResult struct {
 	Token     string    `json:"token"`
 	TokenID   string    `json:"token_id"`
@@ -4710,17 +4751,8 @@ type FetchMCPTokenResult struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// FetchMCPToken calls POST /v0/runs/{run_id}/mcp-token (E19.8 / #348)
-// and returns the short-lived bearer token scoped to the run. Uses
-// the same Ed25519 signing-key auth as FetchInstallationToken — the
-// runner already has the per-run private key from its IssueKey call
-// at stage start; signing over the empty body proves possession.
-//
-// Single-attempt: token issuance is cheap on the backend (a single
-// row insert + audit append); a transient failure here should
-// surface so the caller can degrade gracefully (the agent loses its
-// FISHHAWK_API_TOKEN but the run continues — MCP awareness is best-
-// effort per ADR-021).
+// FetchMCPToken signs exactly one POST. The caller owns any subsequent
+// request for an ordinary token and must sign its empty body independently.
 func (c *Client) FetchMCPToken(ctx context.Context, args FetchMCPTokenArgs) (*FetchMCPTokenResult, error) {
 	if args.RunID == "" {
 		return nil, errors.New("upload: run_id required")
@@ -4729,7 +4761,13 @@ func (c *Client) FetchMCPToken(ctx context.Context, args FetchMCPTokenArgs) (*Fe
 		return nil, errors.New("upload: invalid private key length")
 	}
 
-	body := []byte{}
+	var body []byte
+	if args.Binding != nil {
+		body = []byte(args.Binding.body)
+		if len(body) == 0 {
+			return nil, errors.New("upload: empty mcp-token binding")
+		}
+	}
 	digest := sha256.Sum256(body)
 	signature := ed25519.Sign(args.PrivateKey, digest[:])
 	sigHex := hex.EncodeToString(signature)
@@ -4739,37 +4777,52 @@ func (c *Client) FetchMCPToken(ctx context.Context, args FetchMCPTokenArgs) (*Fe
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("upload: build mcp-token request: %w", err)
+		return nil, errors.New("upload: cannot build mcp-token request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Fishhawk-Signature", sigHex)
 	req.Header.Set("Accept", "application/json")
-	req.ContentLength = 0
 
-	resp, err := c.HTTP.Do(req)
+	client := c.HTTP
+	if args.Binding != nil {
+		// Block both a transport rewind and forwarding to another hop.
+		req.GetBody = nil
+		client = c.boundMintClient()
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("upload: fetch mcp token: %w", err)
+		return nil, errors.New("upload: mcp-token transport failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	switch resp.StatusCode {
 	case http.StatusCreated:
 		var out FetchMCPTokenResult
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			return nil, fmt.Errorf("upload: decode mcp-token response: %w", err)
+		dec := json.NewDecoder(resp.Body)
+		if dec.Decode(&out) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+			return nil, errors.New("upload: invalid mcp-token response")
 		}
 		if out.Token == "" {
 			return nil, errors.New("upload: mcp-token response missing token")
 		}
 		return &out, nil
 	case http.StatusUnauthorized:
-		detail := readBriefBody(resp)
-		return nil, fmt.Errorf("%w: %s", ErrSignatureRejected, detail)
+		return nil, ErrSignatureRejected
 	case http.StatusNotFound:
 		return nil, ErrNotFound
 	default:
-		return nil, statusError("fetch mcp token", resp)
+		if args.Binding != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) {
+			return nil, &MCPTokenBindingError{StatusCode: resp.StatusCode}
+		}
+		return nil, fmt.Errorf("upload: fetch mcp token: HTTP %d", resp.StatusCode)
 	}
+}
+
+// boundMintClient leaves the shared client's ordinary redirect policy intact.
+func (c *Client) boundMintClient() *http.Client {
+	client := *c.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client
 }
 
 // FetchScopeAmendmentsArgs collects the inputs for FetchScopeAmendments.
