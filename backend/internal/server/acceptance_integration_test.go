@@ -1791,13 +1791,8 @@ func TestAcceptanceReplayRoundTrip(t *testing.T) {
 	}
 }
 
-// TestAcceptanceE2E_RebaseThenRedispatch_BindsNewHead drives the REAL run,
-// audit and handler flow across the #4874 boundary: a verdict at S through the
-// real ship; Option C refuses at S; the REAL rebase handler records a clean
-// branch_rebased S -> M; Option C now admits and re-opens; the host-dispatch
-// marker writes a new anchor; the REST prompt serves M; a real verdict binds M;
-// Option C at M refuses again. Nothing re-opens without the operator retry.
-func TestAcceptanceE2E_RebaseThenRedispatch_BindsNewHead(t *testing.T) {
+func acceptanceExampleWithoutVerify(t *testing.T) []byte {
+	t.Helper()
 	exampleBytes, _ := readAcceptanceExampleSpec(t)
 	// Strip the implement verify stanza so the rebase records no merge-candidate
 	// trigger (which would re-open implement); fail loudly if it is not there.
@@ -1809,7 +1804,17 @@ func TestAcceptanceE2E_RebaseThenRedispatch_BindsNewHead(t *testing.T) {
 	if _, err := spec.ParseBytes([]byte(stripped)); err != nil {
 		t.Fatalf("precondition: the stripped example does not parse: %v", err)
 	}
-	seam := buildLocalAcceptanceSeam(t, []byte(stripped))
+	return []byte(stripped)
+}
+
+// TestAcceptanceE2E_RebaseThenRedispatch_BindsNewHead drives the REAL run,
+// audit and handler flow across the #4874 boundary: a verdict at S through the
+// real ship; Option C refuses at S; the REAL rebase handler records a clean
+// branch_rebased S -> M; Option C now admits and re-opens; the host-dispatch
+// marker writes a new anchor; the REST prompt serves M; a real verdict binds M;
+// Option C at M refuses again. Nothing re-opens without the operator retry.
+func TestAcceptanceE2E_RebaseThenRedispatch_BindsNewHead(t *testing.T) {
+	seam := buildLocalAcceptanceSeam(t, acceptanceExampleWithoutVerify(t))
 	prURL := rebasePRURL
 	seam.rr.getRuns[seam.runID].PullRequestURL = &prURL
 	seam.rr.getRuns[seam.runID].InstallationID = instID(99)
@@ -2014,6 +2019,139 @@ func TestAcceptanceE2E_VouchThenRedispatch_BindsVouchedHead(t *testing.T) {
 			}
 			if got := lastOutcomePayload(t, seam.au, seam.runID)["head_sha"]; got != arm.wantVerdictAt {
 				t.Errorf("verdict head_sha = %v, want %q", got, arm.wantVerdictAt)
+			}
+		})
+	}
+}
+
+// The local stage, parent graph and real advance writes share one sequenced
+// audit store. Keep the forge wired for the decomposed-child coverage check.
+func handMergeAcceptanceSeam(t *testing.T, g *vouchProofGraph) *localAcceptanceSeam {
+	t.Helper()
+	seam := buildLocalAcceptanceSeam(t, acceptanceExampleWithoutVerify(t))
+	parent := seam.rr.getRuns[seam.runID]
+	parent.Repo, parent.PullRequestURL, parent.InstallationID = g.run.Repo, g.run.PullRequestURL, g.run.InstallationID
+	g.run, g.child.DecomposedFrom = parent, &parent.ID
+	seam.rr.getRuns[g.child.ID] = g.child
+	g.runs.promptRunRepo = seam.rr
+	g.head = orchestrator.ConsolidatedBranch(parent.ID)
+	g.first.HeadRef, g.last.HeadRef = g.head, g.head
+	g.witness = g.wave()
+	g.audit.orderedAuditFake = seam.au
+	seam.ar.all[0].Content = admissionPlanBytes(t, nil, []map[string]any{
+		allSkipWithBasisCriteria[0],
+		{"id": "get-returns-200", "statement": "GET returns 200", "source": "explicit", "source_ref": "#1", "blocking": true},
+	})
+	seam.s.cfg.AuditRepo, seam.s.cfg.GitHub = g.audit, g.client()
+	seam.s.cfg.Orchestrator = &orchestrator.Orchestrator{
+		Runs: seam.rr, Audit: g.audit, Artifacts: seam.ar, GitHub: seam.s.cfg.GitHub,
+	}
+	return seam
+}
+
+func (seam *localAcceptanceSeam) admitAndDispatch(t *testing.T, want string) {
+	t.Helper()
+	if _, err := seam.s.cfg.Orchestrator.Advance(t.Context(), seam.runID); err != nil {
+		t.Fatal(err)
+	}
+	w := postAdmission(t, seam.s, seam.acceptanceID, testOperatorIdentity())
+	var resp acceptanceAdmissionResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &resp) != nil ||
+		resp.ShortCircuited || !resp.NeedsTarget || !reflect.DeepEqual(resp.TargetHosts, []string{"localhost:8080"}) ||
+		resp.ExpectedHeadSHA != want {
+		t.Errorf("admission HTTP %d %s, want live localhost target at %s", w.Code, w.Body, want)
+	}
+	dispatch := postHostDispatch(t, seam.s, seam.runID, seam.acceptanceID, withHostDispatchOperator)
+	anchors := seam.au.snapshot(seam.runID, CategoryAcceptanceDispatched)
+	if dispatch.Code != http.StatusOK || len(anchors) != 1 || anchors[0].StageID == nil || *anchors[0].StageID != seam.acceptanceID {
+		t.Fatalf("host dispatch HTTP %d %s, want one stage anchor, got %d", dispatch.Code, dispatch.Body, len(anchors))
+	}
+	t.Logf("admission HTTP %d %s dispatch HTTP %d anchor=%d", w.Code, w.Body, dispatch.Code, anchors[0].Sequence)
+}
+
+// A fan-in-only parent has no strict fix-up seed. A membership-only vouch
+// cannot bridge P to V even when both subsequent rebases verify cleanly.
+func TestAcceptanceE2E_HandBaseMergeThenRebases(t *testing.T) {
+	for _, tc := range []struct {
+		name, refusal    string
+		stop, dispatchAt int
+	}{
+		{"after-second", "", finalVouchRead, 2},
+		{"between", "", finalVouchRead, 1},
+		{"foreign-parent", "second parent is not proved on the pinned base", proofBaseRead, 2},
+		{"missing-base", "incomplete or malformed", proofCommitRead, 2},
+		{"partial-evidence", "incomplete or malformed", proofCommitRead, 2},
+		{"retargeted", "fork or retarget", proofCommitRead, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newVouchProofGraph(40)
+			seam := handMergeAcceptanceSeam(t, g)
+			switch tc.name {
+			case "foreign-parent":
+				g.base.ids = []string{proofA, proofT}
+			case "missing-base":
+				// Keep the child coverage even when the wave lacks base evidence.
+				delete(g.witness, "base_ref")
+				delete(g.witness, "base_sha")
+			case "partial-evidence":
+				delete(g.witness, "base_sha")
+			case "retargeted":
+				g.first.BaseRef, g.last.BaseRef = "release/X", "release/X"
+			}
+			seedHandVouch(t, g, false)
+			s := seam.s
+			verified := tc.refusal == ""
+			want := g.prior
+			checkHandWalks(t, s, g, want, false)
+			resp := postHandVouch(t, s, g, verified, withVouchOperator)
+			checkHandCalls(t, g, tc.stop)
+			if verified {
+				want = g.vouched
+			} else if !strings.Contains(resp.RecordedHeadAdvanceNote, tc.refusal) {
+				t.Errorf("want refusal %q, got %s", tc.refusal, resp.RecordedHeadAdvanceNote)
+			}
+			checkHandWalks(t, s, g, want, false)
+			var dispatched string
+			advanceHandRebases(t, s, g, func(step int, head string) {
+				if verified {
+					want = head
+				}
+				checkHandWalks(t, s, g, want, false)
+				if step == tc.dispatchAt {
+					dispatched = want
+					seam.admitAndDispatch(t, dispatched)
+				}
+			})
+
+			// After R2 the signed prompt is current, even for the R1 episode.
+			w := promptRequest(t, s, seam.runID, seam.acceptanceID, seam.priv, "")
+			var prompt promptResponse
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &prompt) != nil || prompt.AcceptanceExpectedHeadSHA != want {
+				t.Errorf("signed prompt HTTP %d head=%s, want 200 at %s", w.Code, prompt.AcceptanceExpectedHeadSHA, want)
+			}
+			seam.rr.getStages[seam.acceptanceID].State = run.StageStateSucceeded
+			body := acceptanceBody{Verdict: "passed", Criteria: critRaw(
+				acceptanceCriterionResult{ID: "webhook-fires", Result: "skipped", ExpectationBasis: "validated in webhook_integration_test.go with a fake"},
+				acceptanceCriterionResult{ID: "get-returns-200", Result: "passed", Observed: "GET returned 200"},
+			)}
+			ship := shipAcceptanceRequest(t, s, seam.runID, seam.acceptanceID, seam.priv, []byte(mustJSON(t, body)), "")
+			if ship.Code != http.StatusCreated {
+				t.Fatalf("signed ship HTTP %d: %s", ship.Code, ship.Body)
+			}
+			out := lastOutcomePayload(t, seam.au, seam.runID)
+			t.Logf("signed prompt HTTP %d head=%s ship HTTP %d verdict=%v head=%v", w.Code, prompt.AcceptanceExpectedHeadSHA, ship.Code, out["verdict"], out["head_sha"])
+			if out["head_sha"] != dispatched || out["verdict"] != "passed" {
+				t.Errorf("stored verdict=%v head=%v, want passed at dispatch head %s", out["verdict"], out["head_sha"], dispatched)
+			}
+			for category, count := range map[string]int{
+				CategoryAcceptanceDispatched:               1,
+				CategoryAcceptanceReopened:                 0,
+				CategoryStageMergeCandidateVerifyTriggered: 0,
+				lineageIntegrationCommitCategory:           1,
+			} {
+				if n := len(seam.au.snapshot(seam.runID, category)); n != count {
+					t.Errorf("%s rows = %d, want %d", category, n, count)
+				}
 			}
 		})
 	}
