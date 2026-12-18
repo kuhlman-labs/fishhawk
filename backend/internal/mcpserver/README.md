@@ -2922,16 +2922,94 @@ Inputs:
 | `sha` | **yes** | The FULL commit SHA to declare as run-authored lineage: 40 hex characters (SHA-1) or 64 (SHA-256), upper-case accepted and recorded lowercase. Empty, or anything that is not a full object name — an **abbreviated** sha included — is refused (`isFullObjectName`, caught locally before the HTTP hop, naming `git rev-parse`; the backend refuses the same input `validation_failed`, 400, and is authoritative — this copy of its `isDeployCommitSHA` predicate is a fast fail only, pinned to it by `TestFullObjectName_ShaAcceptanceParity` against `TestVouchCommit_ShaAcceptanceParity`; #4435). |
 | `reason` | **yes** | Operator rationale, recorded verbatim on the `operator_commit_vouched` audit entry. Empty is refused (`validation_failed`, 400). |
 
-Safety (server-enforced):
+Only an operator with `write:stages` can vouch. A run-bound token is refused
+even for its own run (`run_token_forbidden`, 403). On success the result
+contains the declaration (`run_id`, `vouched_sha`, `reason`) and two independent
+outcomes. MCP also returns the same conditional `approval_note` on every
+success (#5213). A 200 means the server recorded the declaration. A valid
+full SHA can be recorded even when the server cannot prove it is on the
+branch. An unvouched foreign commit still blocks merge resolution.
 
-- **Fail-closed preserved.** The handler records the declaration as the canonical (lowercase) full sha — it does **not** verify the SHA exists on the branch. Vouching a well-formed but wrong/non-existent full SHA un-wedges nothing; an UN-vouched foreign commit still fails category-B at the report boundary and still blocks merge resolution.
-- **The check re-post is BOUND to the run's own live PR head (E64.26 / [#3129](https://github.com/kuhlman-labs/fishhawk/issues/3129)) — the RECORD is unverified for any well-formed full sha.** Read this next to the bullet above: the two properties differ deliberately. Before republishing, the backend resolves the run's live pull-request head through the same determinability ladder `fishhawk_rebase_run_branch` uses (installation → repo → PR number from the run's tracked pull request → live head sha) and stamps the `fishhawk_audit_complete` check **only** when the vouched sha equals it. A **mismatch** records the vouch and SKIPS the publish, with `audit_check_republish_warning` naming BOTH shas; an **unresolvable** head fails closed the same way, naming the resolution failure. The check is never posted at an unverified sha — without the bound an operator carrying `write:stages` could have this run's recomputed check state stamped onto any commit in the repository, including the head of an unrelated PR. The compare is a case-insensitive FULL-string compare; an **abbreviated** sha never reaches it, because it is refused before anything is recorded (#4435): rule 5 of `fishhawk_audit_complete` matches the PR head by full sha and never by prefix, so a recorded abbreviation returned 200 yet never cleared `foreign_commit`. A legacy abbreviated row is still never prefix-matched; its `foreign_commit` detail now renders full shas and names it as an abbreviation to re-vouch in full. Nothing else moved for the publish bound: a vouch of any well-formed full sha is still appended and answers 200, a non-matching sha's record is never verified, and no status code was added (the refusal reuses `validation_failed`). The appended record is NOT identical across the two: only the live pull-request head can pass the head-advance probe in the next bullet and carry `prior_head_sha` / `head_advance_verified` (#4856, #4874).
-- **A verified fast-forward vouch advances the recorded fix-up head ([#4856](https://github.com/kuhlman-labs/fishhawk/issues/4856), recorded against ADR-035).** Before recording, the backend runs a read-only probe bounded by its own 5s deadline (on expiry the vouch is still recorded, unverified): when the vouched commit IS the run's live pull-request head (read before the forge compares and re-read after them), the forge proves it is a fast-forward of the run's recorded head (an empty `compare(vouched...recorded)`; a recorded head that is not a full commit id never reaches the forge) and every commit between them is already run lineage, the row also carries `prior_head_sha` and `head_advance_verified: true`, and the recorded head walk treats it like a clean rebase. The next `fishhawk_fixup_stage` then expects the vouched commit instead of failing `fixup_base_mismatch`, which is the same commit `fishhawk_reset_run_branch` calls the last run-authored HEAD (a decomposed parent whose only head is a fan-in integration commit has no fix-up expectation; its advance is recorded for the acceptance walk). Trust is closed transitively: the closure check counts only run-reported pushes, recorded clean base merges (and fan-in integration merges) and EARLIER verified vouches, so a commit present only through an unverified vouch never lets a later vouch verify. `recorded_head_advanced` says whether the head moved; `recorded_head_advance_note` names why not and the remedy: re-invoke once the forge or audit chain is readable (or the probe deadline is not hit); re-vouch naming the live pull-request head when the vouched commit is not it or it moved; for a named intermediate commit, which can only be verified while it is the live pull-request head, vouch each commit as it is pushed, or move the branch back to it, vouch it, then push and vouch the tip; use `fishhawk_rebase_run_branch` for a base merge and `fishhawk_reset_run_branch` for a history rewrite (never admitted); and re-vouch a commit vouched before #4856, whose row carries no advance keys. Any other vouch stays membership-only and keeps the `{run_id, vouched_sha, reason}` key set.
-- **Operator-token-only.** Requires `write:stages`. A run-bound token (subject `mcp:run:<uuid>`) is **rejected outright** (`run_token_forbidden`, 403) — even for its own run — because an agent self-declaring lineage for a commit on its own branch would defeat the ADR-035 sole-writer invariant. Mirrors the `fishhawk_decide_scope_amendment` run-bound rejection.
+### Recorded head and check publication
 
-Returns the recorded declaration (`run_id`, `vouched_sha`, `reason`) on success, plus the audit-check re-post outcome (`audit_check_republished`, and `audit_check_republish_warning` when it did not land) and the recorded head outcome (`recorded_head_advanced`, and `recorded_head_advance_note` when it did not advance), plus the MCP-side `approval_note` (one constant on every successful vouch, E106.28 / [#5213](https://github.com/kuhlman-labs/fishhawk/issues/5213): if headed for merge, reread `fishhawk_get_gate_view`, wait for any fix-up to settle, refresh and verify the PR head, recheck the gate and green checks, then re-approve the current head).
+- **Recorded head (#4856, #4874, #5951).** Require
+  `recorded_head_advanced=true` in the response for this run and exact live
+  head V. Match it to the `operator_commit_vouched` audit row with
+  `prior_head_sha=P`, `vouched_sha=V` and `head_advance_verified=true`.
+  Confirm the resulting recorded head. The gate view alone cannot confirm
+  this edge. A false result includes `recorded_head_advance_note` and saves
+  only the three declaration keys. If V is already recorded, check the
+  original response and audit row.
+- **Publication (#3109, #3129).** Check `audit_check_republished` and
+  `audit_check_republish_warning` separately. The normal publisher can miss
+  an operator push. The vouch can post `fishhawk_audit_complete` at a
+  confirmed live V even for membership alone. Only a verified ledger-only
+  probe can reuse its final PR read. After any hand base merge proof attempt
+  or unverified probe, the server refreshes the tracked head after append
+  under a separate five-second request deadline. A mismatch names both
+  SHAs. A failed read, malformed head, timeout or cancellation also skips
+  publication with a warning. With no publisher the result is false without
+  a warning. Publication cannot change the saved edge. Retry a failed post
+  by vouching only the same confirmed, authorized live V, even if the edge
+  already exists. The publisher deduplicates successes.
 
-- **Re-posts the `fishhawk_audit_complete` check at the vouched head (E64.14 / [#3109](https://github.com/kuhlman-labs/fishhawk/issues/3109)), subject to the publish bound above.** After the declaration is durable, and once the vouched sha is confirmed to BE the run's own live PR head, the endpoint republishes the required Check Run AT that commit — an operator-pushed head is in no head-report audit category, so the publisher's normal head resolution would re-post at a STALE sha and leave the check absent from the live merge head (the base-advance wedge). The re-post is best-effort for the vouch's success but its outcome is **reported** on the response, not swallowed: `audit_check_republished:false` with a non-empty `audit_check_republish_warning` means the required check may be missing from the merge head. The merge reconciler's heal cannot recover it (it uses the same operator-vouched-blind head resolution), so **re-invoking the vouch is the sanctioned idempotent retry** — the publisher dedups on success, so a re-vouch re-posts exactly the dropped check and no-ops once it is live. This keeps vouch the operator's route out of a **conflicting** base advance: resolve the conflict on the run branch, then vouch the resulting commit. It is no longer the route for a base advance that merely fell BEHIND — [`fishhawk_rebase_run_branch`](#run-branch-base-advance-fishhawk_rebase_run_branch) (E64.23 / [#3125](https://github.com/kuhlman-labs/fishhawk/issues/3125)) now has the RUNNER advance its own branch, and on a CONFLICTING merge authorizes a bounded agent-driven conflict-resolution pass (202, ceiling 1 — E64.62 / [#3202](https://github.com/kuhlman-labs/fishhawk/issues/3202)) rather than refusing; it falls back to `rebase_conflict`, and so to this route, only once that budget is spent or no pass was startable.
+The verified pair binds only the observed P and V. Acceptance and fix-up
+can follow the edge from P and then follow clean rebases with matching
+priors. Acceptance seeds by sequence and includes integration commits.
+Fix-up seeds from reported heads by timestamp then sequence. Fan-in alone
+creates no fix-up expectation. A newer `fixup_pushed` can seed both.
+Later vouches and rebases cannot fill a missed edge, change a past dispatch
+pin or revoke a stamp. Reset can refuse an attributed tip.
+
+### When a hand base merge can advance the head
+
+Before append, a five-second read-only probe requires a fast-forward from
+a distinct full recorded P to V. Both seeded walks must agree. The probe
+checks V before and after the comparisons, requires an empty successful
+`V...P` and a positive `P...V`. Each forward range must include its tip
+and exclude P, with 1–249 distinct full IDs of the same width. Normally
+the complete ledger covers every intermediate with reported pushes, clean
+recorded merges, fan-in merges or earlier verified vouches. A membership
+declaration cannot close a gap.
+
+Only a decomposed parent with minted children can prove an uncovered
+intermediate through a hand base merge. V must have exactly the ordered
+parents `[P, B]`, with B in `P...V`. The parent's system `slices_integrated`
+or `integration_commit_recorded` (`kind=base_fold`) rows must independently
+name one base. Both reads of the same tracked PR (repository and number
+from the URL path) must match the expected head repository, consolidated
+branch and base including case. The server pins the current tip T of that
+base, requires B and every uncovered commit in `P...T` and rechecks T.
+Neither the PR target nor a historical `base_sha` proves current ancestry.
+No base commits enter either ledger. Missing, partial or conflicting
+evidence can prevent advancement even for a legitimate merge. Standalone
+runs and children have only the ordinary ledger path.
+
+### Operator procedure
+
+Prefer [`fishhawk_rebase_run_branch`](#run-branch-base-advance-fishhawk_rebase_run_branch)
+for future updates. On conflict use the bounded resolution pass first
+(202, ceiling one, #3202). If it was refused or could not start, resolve
+the conflict on the run branch and vouch the reviewed result.
+
+1. For a legitimate consolidated base merge already pushed, pause writes.
+   Check `fishhawk_get_gate_view`, wait for delegated fix-ups to settle,
+   refresh the gate and confirm P and live V. Inspect the exact tree,
+   including arbitrary edits and conflict resolutions. Vouch V before
+   another push or server rebase. An intermediate can only be verified
+   while it is live.
+2. Confirm the response, audit edge and recorded head above, then check
+   publication. Retry proof only after transient recovery at unchanged P
+   and V. On missing proof, a suspect stamp, disagreement, foreign history
+   or a moved head, hold dispatch, approval and merge. Preserve refs, audit
+   sequences, logs and checks. Escalate for reviewed recovery or a fresh run.
+3. Only after confirming the edge, use an up-to-date rebase to request
+   verification. Require applicable ADR-090 D8 Amendment 1 and ADR-093
+   queue passes for the actual candidate SHA. Stop on any head change.
+   The voucher is a change author and the vouch breaks ADR-112 approval
+   carry-forward. Follow `approval_note` for merge. Push, vouch, wait for
+   green checks, recheck the gate and head, obtain fresh independent
+   approval, then merge.
 
 - **Never vouch a hand-pushed union merge on a consolidated branch** ([#5215](https://github.com/kuhlman-labs/fishhawk/issues/5215) rule 10). The served description's CONSOLIDATED BRANCHES paragraph says why: a vouched head that brings in no base commit takes `mergeCandidateVerifyState`'s rule-4 vouch exemption, which precedes the rule-5 `fan_in` cause, so the merge gate asks for no fan-in verify, and the vouch starts no review round and dispatches no acceptance stage. Slice work goes through the loop (re-drive or resume the child, or `fishhawk_fixup_stage` on the parent). No server-side guard refuses such a vouch yet.
 
