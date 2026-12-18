@@ -1,6 +1,17 @@
 package server
 
-import "strings"
+import (
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+)
 
 // This file carries the ONE reviewable tool-name -> required-scope table the
 // /mcp HTTP-layer authorization gate consults (E66.30 / #2459), plus the
@@ -34,9 +45,9 @@ import "strings"
 //
 // THE fhm_ NON-REGRESSION, the sharpest hazard in this table: a run-bound MCP
 // token (subject "mcp:run:<uuid>", minted by handleIssueMCPToken in
-// mcptoken.go) carries ONLY mcp:read, plus write:retries when the stage's spec
-// sets executor.agent_self_retry, plus write:scope-amendments on implement
-// stages, plus write:messages on plan and review stages (E77.3 / #3737). An
+// mcptoken.go) has mcp:read and may have retry, amendment or message
+// permissions. Reporting a plan defect is REST-only and must never be
+// necessary for the agent to use a tool, even on implement. An
 // entry demanding an OPERATOR-vocabulary scope for a tool the in-run
 // agent calls would break the agent loop with no compile error. Two shapes
 // guard that: any-of rules (retry.go's `write:stages OR write:retries`), and
@@ -72,7 +83,7 @@ var mcpScopeAuthenticatedOnly = mcpToolScopeRule{}
 const scopeRunBoundRead = "mcp:read"
 
 // scopeRunBoundRetry, scopeRunBoundScopeAmendments and scopeRunBoundMessages
-// are the three conditional run-bound scopes (mcptoken.go: write:retries when
+// are the conditional run-bound scopes used by tools (mcptoken.go: write:retries when
 // the stage's spec sets executor.agent_self_retry, write:scope-amendments on
 // implement stages, write:messages on plan and review stages ONLY — never
 // implement, deploy or acceptance, E77.3 / #3737). scopeRunBoundMessages is
@@ -177,9 +188,8 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// them, in that order.)
 	//
 	// runBoundSubjectOK is deliberately NOT set. Neither handler authorizes a
-	// run-bound token by its SUBJECT: a run-bound fhm_ token carries only
-	// mcp:read (plus the two conditional write scopes, neither of them
-	// write:runs), so it is refused at the REST layer too — admitting it here
+	// run-bound token by its SUBJECT: no run-bound grant includes
+	// write:runs, so the REST layer refuses it too. Admitting it here
 	// would make the gate LOOSER than the endpoint. Nothing in the in-run agent
 	// loop calls either verb; they are operator recovery verbs handed out by
 	// completion_blocked on GET /v0/runs/{id}.
@@ -272,7 +282,7 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	"fishhawk_run_children":       {anyOf: []string{"write:runs"}}, // host_dispatch.go handleHostDispatchStage
 
 	// stage_concurrency_promote.go handlePromoteQueuedStage (#4191). It also
-	// refuses a run-bound token, which carries only mcp:read/write:retries.
+	// refuses a run-bound token, which lacks write:runs.
 	"fishhawk_promote_queued_stage": {anyOf: []string{"write:runs"}},
 
 	// run_dispatch_hold.go handleRunDispatchHold (E110.50 / #5486). It
@@ -337,7 +347,7 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 
 	// --- any-of pairs. These are the entries the fhm_ non-regression turns
 	// on: retry.go and revive.go accept `write:stages OR write:retries`, and a
-	// self-retrying implement agent holds ONLY write:retries.
+	// self-retrying implement agent has write:retries but lacks write:stages.
 	"fishhawk_retry_stage": {anyOf: []string{"write:stages", scopeRunBoundRetry}}, // retry.go handleRetryStage
 	"fishhawk_revive_run":  {anyOf: []string{"write:stages", scopeRunBoundRetry}}, // revive.go handleReviveRun
 
@@ -533,4 +543,109 @@ func (rule mcpToolScopeRule) satisfiedBy(id Identity) bool {
 // mirrored handlers already emit (retry.go, fixup.go, redrive.go).
 func (rule mcpToolScopeRule) requiredScopeDescription() string {
 	return strings.Join(rule.anyOf, " or ")
+}
+
+// REST-only plan defect authorization (ADR-165 D1). This grant belongs
+// neither in mcpToolScopes nor in the OAuth vocabulary.
+const scopeRunBoundPlanDefects = "write:plan-defects"
+
+// matchPlanDefectAttempt compares a validated binding with the stage selected
+// by activeOrNextStage. Its local pending fallback cannot authorize reporting.
+// Only the prepared base comes from the runner.
+func matchPlanDefectAttempt(row *run.Run, active *run.Stage, b mcptoken.Binding) *mcptoken.Binding {
+	if row.State != run.StateRunning || active == nil || active.RunID != row.ID ||
+		active.ID != b.StageID || active.Type != run.StageTypeImplement ||
+		(active.State != run.StageStateRunning && active.State != run.StageStateDispatched) ||
+		active.DispatchedAt == nil || active.DispatchedAt.IsZero() {
+		return nil
+	}
+	stamp := run.StageAttemptToken(active.DispatchedAt)
+	if !b.MatchesAttempt(stamp) {
+		return nil
+	}
+	return &mcptoken.Binding{StageID: active.ID, StageAttempt: stamp, BaseSHA: b.BaseSHA}
+}
+
+func (s *Server) writePlanDefectAttemptMismatch(w http.ResponseWriter, r *http.Request) {
+	s.writeError(w, r, http.StatusConflict, "plan_defect_attempt_mismatch", "current implement attempt required", nil)
+}
+
+type planDefectAuthority struct {
+	TokenID      uuid.UUID
+	Subject      string
+	Bearer       string // For redaction only. Never pass to the proof or store.
+	Binding      mcptoken.Binding
+	DispatchedAt time.Time
+}
+
+// planDefectBearerPreflight takes the account-cleared URL run and the identity
+// authenticated by bearerAuth. Check the persisted grant before reading any
+// report bytes. The writer must revalidate these pins under lock.
+func (s *Server) planDefectBearerPreflight(w http.ResponseWriter, r *http.Request, row *run.Run, id Identity) *planDefectAuthority {
+	if s.cfg.MCPTokenRepo == nil || s.cfg.RunRepo == nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, "plan_defect_unconfigured", "reporting requires token and run stores", nil)
+		return nil
+	}
+	if id.IsAnonymous() {
+		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "authentication required", nil)
+		return nil
+	}
+	bearer, _ := tokenFromHeader(r)
+	runID, _ := runBoundTokenRunID(id) // Invalid or non-agent subjects yield uuid.Nil.
+	tokenID, err := uuid.Parse(id.TokenID)
+	if !mcptoken.HasPrefix(bearer) || bearer == mcptoken.TokenPrefix ||
+		runID == uuid.Nil || id.Subject != "mcp:run:"+runID.String() || err != nil || tokenID == uuid.Nil {
+		s.writeError(w, r, http.StatusForbidden, "agent_token_required", "run-bound agent token required", nil)
+		return nil
+	}
+	if runID != row.ID {
+		s.writeError(w, r, http.StatusForbidden, "cross_run_plan_defect", "agent may only report for its own run", nil)
+		return nil
+	}
+	if !hasScope(id, scopeRunBoundPlanDefects) {
+		s.writeError(w, r, http.StatusForbidden, "insufficient_scope", "plan defect reporting scope required", nil)
+		return nil
+	}
+
+	tok, err := s.cfg.MCPTokenRepo.GetByID(r.Context(), tokenID)
+	switch {
+	case errors.Is(err, mcptoken.ErrNotFound), errors.Is(err, mcptoken.ErrExpired):
+		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "agent token no longer active", nil)
+		return nil
+	case err != nil:
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "token lookup failed", nil)
+		return nil
+	case tok == nil, tok.IsRevoked(), !tok.ExpiresAt.After(time.Now()):
+		s.writeError(w, r, http.StatusUnauthorized, "authentication_required", "agent token no longer active", nil)
+		return nil
+	case tok.ID != tokenID, tok.RunID != runID:
+		s.writeError(w, r, http.StatusForbidden, "agent_token_required", "agent token identity mismatch", nil)
+		return nil
+	case !slices.Contains(tok.Scopes, scopeRunBoundPlanDefects):
+		s.writeError(w, r, http.StatusForbidden, "insufficient_scope", "plan defect reporting scope required", nil)
+		return nil
+	case tok.Binding == nil:
+		s.writePlanDefectAttemptMismatch(w, r)
+		return nil
+	}
+	stored := *tok.Binding
+	if !stored.Valid() {
+		s.writePlanDefectAttemptMismatch(w, r)
+		return nil
+	}
+	stages, err := s.cfg.RunRepo.ListStagesForRun(r.Context(), runID)
+	if err != nil || slices.Contains(stages, nil) {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "stage lookup failed", nil)
+		return nil
+	}
+	active := activeOrNextStage(stages)
+	binding := matchPlanDefectAttempt(row, active, stored)
+	if binding == nil {
+		s.writePlanDefectAttemptMismatch(w, r)
+		return nil
+	}
+	return &planDefectAuthority{
+		TokenID: tokenID, Subject: id.Subject, Bearer: bearer,
+		Binding: *binding, DispatchedAt: *active.DispatchedAt,
+	}
 }
