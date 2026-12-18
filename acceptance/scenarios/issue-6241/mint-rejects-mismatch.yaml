@@ -1,0 +1,14 @@
+id: scenario:issue-6241/mint-rejects-mismatch
+statement: POST /v0/runs/{run_id}/mcp-token refuses a validly signed tuple naming the wrong stage or attempt.
+verify_hint: Sign separate requests changing only the stage UUID to the plan UUID, then only the stamp to another instant. Require HTTP 409 plan_defect_attempt_mismatch with no bearer or new mcp_token_issued entry. Omit a tuple field for 400 validation_failed and restore all fields on an unused eligible run for 201.
+steps: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Sign separately with plan UUID replacing stage_id, then only stage_attempt replaced by 2025-01-01T00:00:00Z, then only base_sha omitted. Compare GET P/audit?category=mcp_token_issued before and after each and restore the complete tuple.
+assertions:
+    expected: Wrong stage or instant returns 409 without issuance, incomplete tuple 400 and complete control 201.
+    observed_at_record: Two plan_defect_attempt_mismatch errors and one validation_failed. No new issuance on any refusal. Restored tuple got 201.
+    repro_handle: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Sign separately with plan UUID replacing stage_id, then only stage_attempt replaced by 2025-01-01T00:00:00Z, then only base_sha omitted. Compare GET P/audit?category=mcp_token_issued before and after each and restore the complete tuple.
+origin:
+    issue: 6241
+    pr: 6431
+    run_id: d4fad1fd-6fec-4502-b640-658fe2f909ff
+    head_sha: d25b1debb419de54ccc02aa631e9cab33db70054
+    recorded_at: 2026-12-18T22:38:39Z
