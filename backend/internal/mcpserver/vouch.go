@@ -65,17 +65,13 @@ Distinct from fishhawk_reset_run_branch: reset DROPS an on-top foreign
 commit; vouch KEEPS the operator commit and attributes it. Use vouch when
 the commit is a legitimate remediation you want to retain.
 
-Fail-closed is preserved: vouching records your declaration verbatim
-without verifying the SHA, so an UN-vouched foreign commit still fails
-category-B at the report boundary and still blocks merge resolution.
+The declaration alone does not prove the commit is on the branch. An
+unvouched foreign commit still fails category-B at the report boundary
+and blocks merge resolution.
 
-The audit-complete check RE-POST, however, is BOUND to the run's own live
-pull-request head (#3129): only the RECORD is verbatim for any sha. The
-backend resolves the run's live PR head and stamps the
-fishhawk_audit_complete check ONLY when the vouched sha equals it, so this
-verb can never post the run's recomputed check state onto an unrelated
-commit. A mismatch or an unresolvable head records the vouch and SKIPS the
-publish, naming both shas (or the resolution failure) on the warning.
+The backend can re-post fishhawk_audit_complete only at the run's own
+live PR head (#3129). A mismatch or unresolvable head skips publication.
+The warning names both SHAs or the resolution failure.
 
 Vouching while the acceptance stage is still running re-posts the check as
 pending (the stage is not terminal). You do not need to re-vouch: when the
@@ -117,49 +113,62 @@ acceptance stage, so the merged tree reaches the merge gate unverified,
 unreviewed and unaccepted. Route slice work through the loop instead: re-drive
 or resume the child, or run fishhawk_fixup_stage on the parent.
 
-Returns the recorded declaration (run_id, vouched_sha, reason) plus the
-audit-check re-post outcome: audit_check_republished, and
-audit_check_republish_warning when it did not land — a publish that errored,
-a vouched sha that is not the run's live PR head (naming both shas), or a
-live head that could not be resolved. A skipped publish is still a 200 and
-the vouch is still durable; re-invoke naming the live head to re-post.
+Returns the recorded declaration (run_id, vouched_sha, reason) plus two
+independent outcomes. A 200 means the declaration is durable.
 
-RECORDED HEAD ADVANCE (#4856). A vouch can also move the run's recorded
-fix-up head, so the next fishhawk_fixup_stage expects the vouched commit
-instead of failing fixup_base_mismatch (a decomposed parent whose only head is
-a fan-in integration commit has no fix-up expectation; its advance is recorded
-for the acceptance walk). The backend checks, before recording and within a
-5s probe deadline, that the vouched commit IS the run's live pull-request head
-(re-read after the forge compares), that it is a FAST-FORWARD of the recorded
-head, and that every commit between them is already run lineage (a run-reported push, a recorded
-clean base merge, or an EARLIER verified vouch; an unverified vouch does not
-count). Only then does the row advance the head. recorded_head_advanced says
-whether it did; recorded_head_advance_note says why not:
-  - cannot probe the forge / the recorded head could not be read / the
-    lineage ledger could not be read completely / a compare failed / the
-    probe deadline expired: re-invoke once the forge or audit chain is
-    readable;
-  - the vouched commit is not the run's live pull-request head, the head
-    could not be resolved, or it moved during the probe: re-vouch naming
-    the live head once the pull request is readable;
-  - the recorded head is not a full commit id: record a fresh push or reset,
-    then re-vouch;
-  - the run has no recorded head, or the commit is already the recorded
-    head: nothing to advance;
-  - not a fast-forward of the recorded head: a history rewrite is never
-    admitted; use fishhawk_reset_run_branch or fishhawk_rebase_run_branch;
-  - a commit between the recorded head and the vouched commit is not run
-    lineage (the note names it). An intermediate commit can only be
-    verified while it is the live pull-request head, so vouching it while
-    the tip is live does not help: vouch each commit as it is pushed, or
-    move the branch back to the intermediate commit, vouch it, then push
-    and vouch the tip; for a hand merge of the base use
-    fishhawk_rebase_run_branch instead;
-  - the fix-up and acceptance walks disagree on the recorded head: record a
-    fresh push or reset so they agree, then re-vouch;
-  - too many commits to prove (the 250-commit compare cap).
-A commit vouched before this change never advances the head: re-vouch it.
-A non-advanced vouch is still recorded and still attributes the commit.
+RECORDED HEAD ADVANCE (#4856, #5951). The five-second probe checks a
+fast-forward from recorded P to distinct live PR head V. Both seeded walks
+must agree. Normally every intermediate must be a reported push, clean
+recorded merge, fan-in merge or earlier verified vouch. A membership-only
+vouch cannot close a gap. An intermediate can only be verified while live.
+
+HAND BASE MERGE. Only a decomposed parent's system fan-in can independently
+name the base for a gap (slices_integrated or integration_commit_recorded
+with kind=base_fold). V must have exactly the ordered parents [P, B].
+The second parent B must occur in P...V. The tracked URL path fixes the
+repository and PR number. Both reads of the same tracked PR must match V,
+the head repository, consolidated branch and target including case.
+The server pins current base tip T, proves B and every gap in P...T and
+rechecks T. Never infer ancestry from missing history or the PR target.
+Incomplete evidence, a retarget or a forward comparison of 250 or more
+commits can prevent advancement even for a legitimate merge. Standalone
+runs have no fallback.
+
+Prefer fishhawk_rebase_run_branch for future updates. Resolve conflicts
+manually and vouch only if the bounded resolution pass was refused or
+could not start. For a legitimate consolidated base merge already pushed,
+follow these steps.
+  1. Pause writes. Read fishhawk_get_gate_view, wait for delegated fix-ups
+     to settle, refresh the gate and confirm P and live V. Inspect the exact
+     tree for arbitrary edits and conflict resolutions. Vouch V before
+     another push or server rebase.
+  2. Require recorded_head_advanced=true for V and the matching
+     operator_commit_vouched row with prior_head_sha=P, vouched_sha=V and
+     head_advance_verified=true. Confirm the recorded head. The gate view
+     alone cannot confirm the edge. The pair binds only the observed P and V.
+     Acceptance and fix-up can follow it from P through later clean rebases.
+     Fan-in alone seeds only acceptance. If V is already recorded, check
+     the original response and row.
+  3. If recorded_head_advanced=false, read recorded_head_advance_note.
+     Retry proof only after transient recovery at unchanged P and V.
+     On missing proof, a suspect stamp, disagreement, foreign history
+     or any head change, hold dispatch, approval and merge. Preserve
+     evidence and escalate for reviewed recovery or a fresh run. Reset can
+     refuse an attributed tip. Later vouches and rebases cannot repair
+     missed edges or past pins or revoke a stamp.
+
+Check audit_check_republished separately. With a publisher, every fallback
+or unverified probe requires a fresh live head read after append. Inspect
+audit_check_republish_warning on failure. Retry a failed post only at the
+same confirmed, authorized live V, even if the edge already exists.
+Without a publisher, expect false with no warning.
+
+Only after confirming the edge, use an up-to-date rebase to request
+verification. Require applicable ADR-090 D8 Amendment 1 and ADR-093 queue
+passes for the actual candidate SHA. Stop if the head changes. The voucher
+is a change author and the vouch breaks ADR-112 approval carry-forward.
+After green checks, recheck the gate and head and obtain fresh independent
+approval before merge.
 
 Tool errors:
   - invalid UUID (caught before the HTTP hop)

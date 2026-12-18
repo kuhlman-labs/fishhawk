@@ -6130,3 +6130,43 @@ func TestClient_AllStopStatusDecodesReleaseBy(t *testing.T) {
 		t.Fatalf("release_by = %+v on an unfrozen read, want nil", res.ReleaseBy)
 	}
 }
+
+// Literal responses keep a matching mistake in the encoder and decoder from
+// hiding a lost field. A failed post and a refused advance can occur separately.
+func TestAPIClientVouchCommit_HandBaseMerge(t *testing.T) {
+	runID := uuid.New()
+	const reason = "reviewed base merge"
+	for _, tc := range []struct {
+		name, fields string
+		want         VouchCommitResult
+	}{
+		{"advanced-post-failed", `"recorded_head_advanced":true,"audit_check_republished":false,"audit_check_republish_warning":"head moved"`,
+			VouchCommitResult{RecordedHeadAdvanced: true, AuditCheckRepublishWarning: "head moved"}},
+		{"refused-posted", `"recorded_head_advanced":false,"recorded_head_advance_note":"retarget","audit_check_republished":true`,
+			VouchCommitResult{RecordedHeadAdvanceNote: "retarget", AuditCheckRepublished: true}},
+		{"refused-post-failed", `"recorded_head_advanced":false,"recorded_head_advance_note":"missing evidence","audit_check_republished":false,"audit_check_republish_warning":"refresh expired"`,
+			VouchCommitResult{RecordedHeadAdvanceNote: "missing evidence", AuditCheckRepublishWarning: "refresh expired"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.RequestURI() != "/v0/runs/"+runID.String()+"/vouch-commit" {
+					t.Errorf("unexpected vouch request %s %s", r.Method, r.URL)
+				}
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !reflect.DeepEqual(body, map[string]string{"sha": vouchFullSHA, "reason": reason}) {
+					t.Errorf("vouch body = %v, err = %v", body, err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"run_id":%q,"vouched_sha":%q,"reason":%q,%s}`, runID.String(), vouchFullSHA, reason, tc.fields)
+			}))
+			t.Cleanup(srv.Close)
+			c := newAPIClient(config{backendURL: srv.URL, apiToken: "tok-test"})
+			got, err := c.VouchCommit(t.Context(), runID, vouchFullSHA, reason)
+			want := tc.want
+			want.RunID, want.VouchedSHA, want.Reason = runID.String(), vouchFullSHA, reason
+			if err != nil || got == nil || *got != want {
+				t.Fatalf("VouchCommit = %+v, %v, want %+v", got, err, want)
+			}
+		})
+	}
+}
