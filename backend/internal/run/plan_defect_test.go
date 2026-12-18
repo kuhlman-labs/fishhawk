@@ -209,8 +209,8 @@ func (f *defectDB) params(t *testing.T) run.PlanDefectAppendParams {
 
 func defectReport() run.PlanDefectReport {
 	return run.PlanDefectReport{Step: 1, CriterionID: "[redacted]", Remedy: "contract", Assumption: "sanitized",
-		Evidence: []run.PlanDefectEvidence{{Kind: "command", Command: "sample", ExitStatus: new(int64(0)), OutputExcerpt: new("")},
-			{Kind: "path", Path: "file", StartLine: 1, EndLine: 2, Lines: new("")}}}
+		Evidence: []run.PlanDefectEvidence{{Kind: "command", Command: new("sample"), ExitStatus: new(int64(0)), OutputExcerpt: new("")},
+			{Kind: "path", Path: new("file"), StartLine: new(int64(1)), EndLine: new(int64(2)), Lines: new("")}}}
 }
 
 func (f *defectDB) counts(t *testing.T, sources, indices int) {
@@ -1768,7 +1768,8 @@ func TestPlanDefectRebuildFromChain(t *testing.T) {
 	})
 	for _, name := range strings.Fields(`sequence actor nil-actor subject nil-subject nil-stage run stage artifact attempt base envelope report hash hash-error
 		negative-step no-target assumption remedy evidence kind command status output command-path command-start command-end command-lines
-		path start end lines path-command path-status path-output`) {
+		command-empty-path command-zero-start command-zero-end path-empty-command
+		missing-command missing-path missing-start missing-end path start end lines path-command path-status path-output`) {
 		t.Run("source-mismatch/"+name, func(t *testing.T) {
 			f := freshDefect(t, pool)
 			f.accept(t, f.params(t))
@@ -1838,6 +1839,22 @@ func (f *defectDB) malformedSource(t *testing.T, name string) {
 		delete(cmd, "exit_status")
 	case "output":
 		delete(cmd, "output_excerpt")
+	case "missing-command":
+		delete(cmd, "command")
+	case "missing-path":
+		delete(path, "path")
+	case "missing-start":
+		delete(path, "start_line")
+	case "missing-end":
+		delete(path, "end_line")
+	case "command-empty-path":
+		cmd["path"] = ""
+	case "command-zero-start":
+		cmd["start_line"] = 0
+	case "command-zero-end":
+		cmd["end_line"] = 0
+	case "path-empty-command":
+		path["command"] = ""
 	case "command-path":
 		cmd["path"] = "path"
 	case "command-start":
@@ -1936,7 +1953,7 @@ func TestPlanDefectFrozenPayload(t *testing.T) {
 	shared := p.Report.Evidence
 	f.store = f.traced(t, func(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 		if defectQuery(d) == "LockPlanDefectStages" {
-			shared[0].Command = "later"
+			*shared[0].Command = "later"
 			*shared[1].Lines = "later"
 		}
 		return ctx
@@ -1946,7 +1963,7 @@ func TestPlanDefectFrozenPayload(t *testing.T) {
 	all := f.chain(t)
 	var payload struct{ Report run.PlanDefectReport }
 	defectOK(t, json.Unmarshal(all[len(all)-1].Payload, &payload))
-	if r == nil || shared[0].Command != "later" || !reflect.DeepEqual(payload.Report, defectReport()) {
+	if r == nil || *shared[0].Command != "later" || !reflect.DeepEqual(payload.Report, defectReport()) {
 		t.Fatal("report was not frozen before waiting")
 	}
 }

@@ -523,15 +523,15 @@ func (req *defectRequest) sanitize(bearer string) (run.PlanDefectReport, bool) {
 		var item run.PlanDefectEvidence
 		if e.Kind == "path" {
 			item.Kind = "path"
-			item.Path = scrubDefect(*e.Path, known)
-			if !defectPathsAllowed(*e.Path, item.Path) {
+			item.Path = new(scrubDefect(*e.Path, known))
+			if !defectPathsAllowed(*e.Path, *item.Path) {
 				return run.PlanDefectReport{}, false
 			}
-			item.StartLine, item.EndLine = *e.StartLine, *e.EndLine
+			item.StartLine, item.EndLine = new(*e.StartLine), new(*e.EndLine)
 			item.Lines = new(scrubDefect(*e.Lines, known))
 		} else {
 			item.Kind = "command"
-			item.Command = scrubDefect(*e.Command, known)
+			item.Command = new(scrubDefect(*e.Command, known))
 			item.ExitStatus = new(*e.ExitStatus)
 			item.OutputExcerpt = new(scrubDefect(*e.OutputExcerpt, known))
 		}

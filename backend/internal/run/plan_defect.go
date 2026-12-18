@@ -152,14 +152,14 @@ type PlanDefectReport struct {
 	Evidence    []PlanDefectEvidence `json:"evidence"`
 }
 
-// PlanDefectEvidence preserves explicit empty captures and zero exit codes.
+// PlanDefectEvidence distinguishes absent variant members from explicit zero or empty values.
 type PlanDefectEvidence struct {
 	Kind          string  `json:"kind"`
-	Path          string  `json:"path,omitzero"`
-	StartLine     int64   `json:"start_line,omitzero"`
-	EndLine       int64   `json:"end_line,omitzero"`
+	Path          *string `json:"path,omitzero"`
+	StartLine     *int64  `json:"start_line,omitzero"`
+	EndLine       *int64  `json:"end_line,omitzero"`
 	Lines         *string `json:"lines,omitzero"`
-	Command       string  `json:"command,omitzero"`
+	Command       *string `json:"command,omitzero"`
 	ExitStatus    *int64  `json:"exit_status,omitzero"`
 	OutputExcerpt *string `json:"output_excerpt,omitzero"`
 }
@@ -493,13 +493,14 @@ func (r PlanDefectReport) validSource() bool {
 	for _, e := range r.Evidence {
 		switch e.Kind {
 		case "command":
-			if strings.TrimSpace(e.Command) == "" || e.ExitStatus == nil || e.OutputExcerpt == nil ||
-				e.Path != "" || e.StartLine != 0 || e.EndLine != 0 || e.Lines != nil {
+			if e.Command == nil || strings.TrimSpace(*e.Command) == "" || e.ExitStatus == nil || e.OutputExcerpt == nil ||
+				e.Path != nil || e.StartLine != nil || e.EndLine != nil || e.Lines != nil {
 				return false
 			}
 		case "path":
-			if e.Path == "" || e.StartLine < 1 || e.EndLine < e.StartLine || e.Lines == nil ||
-				e.Command != "" || e.ExitStatus != nil || e.OutputExcerpt != nil {
+			if e.Path == nil || *e.Path == "" || e.StartLine == nil || *e.StartLine < 1 ||
+				e.EndLine == nil || *e.EndLine < *e.StartLine || e.Lines == nil ||
+				e.Command != nil || e.ExitStatus != nil || e.OutputExcerpt != nil {
 				return false
 			}
 		default:
