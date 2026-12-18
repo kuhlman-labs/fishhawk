@@ -441,7 +441,9 @@ func (s *Server) vouchLookup(row *run.Run) vouchPRLookup {
 		return vouchPRLookup{failure: vouchBadRepo}
 	}
 	number := parsePRNumberFromURL(row.PullRequestURL)
-	if !validVouchTrackedPR(row, number) {
+	// GitHub preserves repository case but ignores it for ledger and publish lookups.
+	urlRepo, ok := vouchTrackedPRRepo(row.PullRequestURL, number)
+	if !ok || !strings.EqualFold(urlRepo, row.Repo) {
 		return vouchPRLookup{failure: vouchPRMismatch}
 	}
 	target := vouchProofTarget{Scope: forge.FromGitHubInstallationID(*row.InstallationID), Repo: repo, Number: number}

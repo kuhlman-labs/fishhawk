@@ -989,6 +989,32 @@ func TestVouchHeadAdvance_ResetBeforeReVouch_AdvanceMatchesWalk(t *testing.T) {
 	}
 }
 
+// Exercise the initial publish and #5217 settlement independently.
+func TestVouchCommit_TrackedRepoCase(t *testing.T) {
+	setURL := func(f *acceptanceRepublishFixture) {
+		f.repo.mu.Lock()
+		defer f.repo.mu.Unlock()
+		*f.repo.runs[f.runID].PullRequestURL = "https://github.com/X/Y/pull/7"
+	}
+	t.Run("vouch", func(t *testing.T) {
+		f := newAcceptanceRepublishFixture(t)
+		setURL(f)
+		f.vouchWhileAcceptanceRunning(t)
+	})
+	t.Run("settlement", func(t *testing.T) {
+		f := newAcceptanceRepublishFixture(t)
+		f.vouchWhileAcceptanceRunning(t)
+		f.settleAcceptance(t)
+		setURL(f)
+		before := len(vouchCreatorCalls(f.creator))
+		w := f.ship(t, validAcceptanceBytes(t))
+		calls := f.callsSince(before)
+		if w.Code != http.StatusCreated || len(calls) != 1 || calls[0].HeadSHA != vouchedSHA || calls[0].Conclusion != forge.CheckRunConclusionSuccess {
+			t.Fatalf("ship status %d, checks %+v, want 201 and one success at %s", w.Code, calls, vouchedSHA)
+		}
+	})
+}
+
 // TestVouchCommit_PublishBoundReusesProbeLiveHead: on a verified advance the
 // probe read the live head twice (before and after the compares) and the
 // audit-check publish bound reuses that read, so the vouch makes no third
@@ -1232,9 +1258,12 @@ func TestVouchHeadAdvance_HandBaseMerge(t *testing.T) {
 			}
 		})
 	}
-	for _, name := range []string{"ordinary-fast-forward", "verified-intermediate", "parent-ledger-only"} {
+	for _, name := range []string{"ordinary-fast-forward", "tracked-repo-case", "verified-intermediate", "parent-ledger-only"} {
 		t.Run(name, func(t *testing.T) {
 			g := newVouchProofGraph(40)
+			if name == "tracked-repo-case" {
+				*g.run.PullRequestURL = "https://github.com/Example/Widget/pull/5943"
+			}
 			g.first = forge.PullRequest{HeadSHA: g.vouched}
 			g.last = g.first
 			g.commitStatus, g.refStatus, g.runs.failProbe = 500, 500, true
@@ -1415,6 +1444,7 @@ func testHandEvidenceRefusals(t *testing.T) {
 		{"missing-parent-base", vouchBadIntegration}, {"evidence-conflict", vouchConflictingBase},
 		{"earlier-target-resume", vouchRebaseMismatch}, {"untrusted-actor", vouchBadActor},
 		{"partial-fold", vouchBadIntegration}, {"wrong-opening", vouchOpeningMismatch},
+		{"tracked-repo-case", vouchInvalidPR},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newVouchProofGraph(40)
@@ -1437,6 +1467,8 @@ func testHandEvidenceRefusals(t *testing.T) {
 				g.seed(t, lineageIntegrationCommitCategory, row)
 			case "wrong-opening":
 				g.seed(t, "consolidated_pr_opened", map[string]any{"pull_request_url": "https://github.com/other/widget/pull/5943"})
+			case "tracked-repo-case":
+				*g.run.PullRequestURL = "https://github.com/Example/Widget/pull/5943"
 			}
 			seedHandVouch(t, g, true)
 			checkHandRefusal(t, g, vouchEvidenceRefused, proofCommitRead, tc.want)
@@ -1633,7 +1665,7 @@ func testHandPRRefusals(t *testing.T) {
 			case "ordinary-gap":
 				g.parents = []string{proofA}
 			case "tracked-repo-mismatch":
-				*g.run.PullRequestURL = "https://github.com/Example/widget/pull/5943"
+				*g.run.PullRequestURL = "https://github.com/other/widget/pull/5943"
 			case "malformed-tracked-url":
 				*g.run.PullRequestURL = "/example/widget/pull/5943"
 			case "nonpositive-number":

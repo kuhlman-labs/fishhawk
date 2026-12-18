@@ -49,17 +49,17 @@ const (
 // The number used for the forge read must agree with both the existing
 // number parser (which scans the entire URL) and the actual PR path. A
 // "/pull/N" in a query or fragment cannot substitute another PR.
-func validVouchTrackedPR(row *run.Run, number int) bool {
-	if number <= 0 || parsePRNumberFromURL(row.PullRequestURL) != number {
-		return false
+func vouchTrackedPRRepo(prURL *string, number int) (string, bool) {
+	if number <= 0 || parsePRNumberFromURL(prURL) != number {
+		return "", false
 	}
-	raw := *row.PullRequestURL
+	raw := *prURL
 	repo, ok := parsePRURLRepo(raw)
 	if !ok {
-		return false
+		return "", false
 	}
 	u, _ := url.Parse(raw) // parsePRURLRepo succeeded on these exact bytes.
-	return repo.String() == row.Repo && u.EscapedPath() == "/"+repo.String()+"/pull/"+strconv.Itoa(number)
+	return repo.String(), u.EscapedPath() == "/"+repo.String()+"/pull/"+strconv.Itoa(number)
 }
 
 // resolveVouchBaseEvidence runs only for an uncovered intermediate. The PR
@@ -76,7 +76,9 @@ func (s *Server) resolveVouchBaseEvidence(ctx context.Context, row *run.Run, prN
 		ev.Refusal = reason
 		return ev
 	}
-	if !validVouchTrackedPR(row, prNumber) {
+	// Independent parent evidence requires the exact repository spelling.
+	urlRepo, ok := vouchTrackedPRRepo(row.PullRequestURL, prNumber)
+	if !ok || urlRepo != row.Repo {
 		return refuse(vouchInvalidPR)
 	}
 	if s.cfg.AuditRepo == nil {
