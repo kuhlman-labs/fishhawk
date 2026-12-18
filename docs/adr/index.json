@@ -77,6 +77,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-174"
+      ],
       "applies_to": []
     },
     {
@@ -2243,6 +2246,18 @@
       "superseded_by": [],
       "amends": [
         "ADR-090"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-174",
+      "title": "Keep a bounded, redacted child PR handoff in the signed stage trace",
+      "path": "docs/adr/174-child-pr-handoff.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-007"
       ],
       "applies_to": []
     }
