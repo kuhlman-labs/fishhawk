@@ -15,6 +15,8 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
 )
 
 //go:embed schemas/workflow-v0.schema.json schemas/workflow-v1.schema.json schemas/workflow-v2.schema.json
@@ -354,16 +356,10 @@ func schemaErrorFrom(verr *jsonschema.ValidationError) *SchemaError {
 }
 
 // kindMessage returns a human-readable description of a single
-// validation failure. The library's ErrorKind.LocalizedString takes
-// a non-nil *message.Printer (passing nil panics inside x/text), so
-// instead we lean on the leaf's Error() output and trim its prefix
-// so the caller-formatted Path isn't repeated.
+// validation failure: the error kind's own message, without the
+// "at '<path>': " prefix (the caller formats the Path itself).
 func kindMessage(v *jsonschema.ValidationError) string {
-	full := v.Error()
-	if idx := strings.LastIndex(full, ": "); idx >= 0 {
-		return full[idx+2:]
-	}
-	return full
+	return v.ErrorKind.LocalizedString(message.NewPrinter(language.English))
 }
 
 // deepestLeaf walks the validation error tree to the most specific

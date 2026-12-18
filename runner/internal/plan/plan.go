@@ -26,6 +26,8 @@ import (
 	"strings"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
 )
 
 //go:embed schemas/plan-standard-v1.schema.json
@@ -181,11 +183,7 @@ func schemaErrorFrom(verr *jsonschema.ValidationError) *SchemaError {
 }
 
 func kindMessage(v *jsonschema.ValidationError) string {
-	full := v.Error()
-	if idx := strings.LastIndex(full, ": "); idx >= 0 {
-		return full[idx+2:]
-	}
-	return full
+	return v.ErrorKind.LocalizedString(message.NewPrinter(language.English))
 }
 
 // allLeaves collects every terminal node from a ValidationError tree.

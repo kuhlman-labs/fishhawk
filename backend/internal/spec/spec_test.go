@@ -191,7 +191,7 @@ workflows:
 	}
 	// The error trail names the offending field so a customer can
 	// fix their spec without grepping the schema source.
-	if !strings.Contains(se.Path, "max_retries") && !strings.Contains(se.Message, "maximum") {
+	if !strings.Contains(se.Path, "max_retries") || se.Message != "maximum: got 6, want 5" {
 		t.Errorf("error should name the offending field / constraint: %s", se.Error())
 	}
 }
