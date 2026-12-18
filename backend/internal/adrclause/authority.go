@@ -98,7 +98,6 @@ func (s evidenceSnapshot) events(r *Record, out *Authority) (resolvedUses, []eve
 	var events []event
 	seen := map[act]bool{}
 	for index, a := range s.Acts {
-		a = a.observation()
 		proof := s.verifyAct(a)
 		if proof.ignore {
 			continue
@@ -242,17 +241,32 @@ type event struct {
 	gaps              ReasonSet
 }
 
+// A possible loss leaves a verified competitor visible but cannot prove
+// its next successor. Neither state grants an exact member.
+type transferProof uint8
+
+const (
+	noTransfer transferProof = iota
+	contestedTransfer
+	confirmedTransfer
+)
+
 // An entry is a possible vote. Live evidence with doubt may have been
 // removed. A possible addition alone has doubt but no live evidence.
 // Each route records a sufficient set of spent transfers. At a join,
 // needing U or V does not mean that both are available again.
 type support struct {
-	live bool
-	// An agreed transfer with unresolved evidence establishes competition
-	// only. It cannot grant an exact member or renew a predecessor.
-	confirmedTransfer bool
-	doubt             ReasonSet
-	routes            []spent
+	live     bool
+	transfer transferProof
+	doubt    ReasonSet
+	routes   []spent
+}
+
+func (v *support) contestTransfer(b *historyBudget) {
+	if v.transfer == confirmedTransfer {
+		b.take(1, 0)
+		v.transfer = contestedTransfer
+	}
 }
 
 func regionOnly(u DigestUse) bool {
@@ -554,7 +568,7 @@ func (h reconciliation) project(resolved map[string][]DigestUse, guaranteed, mis
 			if u.Class != Exact && u.Class != Competitor {
 				continue
 			}
-			if v.live || len(competing) > 0 || guaranteed && u.Class == Exact || v.confirmedTransfer && u.Class == Competitor {
+			if v.live || len(competing) > 0 || guaranteed && u.Class == Exact || v.transfer != noTransfer && u.Class == Competitor {
 				out.Live[u.MemberDigest] = u.Class
 			}
 			for reason := range v.doubt {
@@ -624,9 +638,9 @@ func (h history) add(b *historyBudget, k vote, v support) bool {
 		return false
 	}
 	n := len(old.doubt)
-	// Visibility is local to this destination. It never queues another transfer.
+	// Only a later group can use the stronger proof.
 	b.take(1, 0)
-	old.confirmedTransfer = old.confirmedTransfer || v.confirmedTransfer
+	old.transfer = max(old.transfer, v.transfer)
 	b.union(old.doubt, v.doubt)
 	changed := n != len(old.doubt)
 	for _, route := range v.routes {
@@ -710,6 +724,7 @@ func (h reconciliation) step(group, unordered []event) {
 			delete(h.votes, k)
 		} else {
 			remaining := v
+			remaining.contestTransfer(b)
 			remaining.doubt = b.union(nil, v.doubt)
 			b.union(remaining.doubt, c.gaps)
 			h.votes[k] = remaining
@@ -737,8 +752,8 @@ func (h reconciliation) step(group, unordered []event) {
 				if len(next.doubt) == 0 {
 					next.live = true
 					next.doubt = nil
-				} else {
-					next.confirmedTransfer = v.live && len(v.doubt) == 0
+				} else if v.transfer == confirmedTransfer || v.live && len(v.doubt) == 0 {
+					next.transfer = confirmedTransfer
 				}
 			}
 			add.add(b, e.next, next)
@@ -762,6 +777,7 @@ func (h reconciliation) propagate(initial history, m changes) {
 	var queue []vote
 	push := func(k vote, v support) {
 		if c := m[k]; c != nil {
+			v.contestTransfer(b)
 			v.doubt = b.union(v.doubt, c.gaps)
 			if slices.ContainsFunc(c.edges, func(e event) bool {
 				b.take(1, 0)

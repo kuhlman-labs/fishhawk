@@ -550,6 +550,32 @@ func toolsHistories(c Catalog) []toolsHistory {
 	positive("same instant future", direct, future)
 	positive("clean", first, current)
 	positive("identical", first, current, current)
+	// One comment cannot supply both the predecessor and its replacement.
+	collision := current
+	collision.Current.ID, collision.Attested.ID = first.Current.ID, first.Current.ID
+	mismatch := Reason{"comment_mismatch", first.Current.ID}
+	blocked("fdd2bf40/replacement", []act{first, collision}, mismatch)
+	collision.Seat.Unmarked = false
+	blocked("fdd2bf40/seat", []act{first, collision}, mismatch, Reason{"seat_mark", first.Current.ID})
+	for name, change := range map[string]func(*act){
+		"body": func(a *act) { a.Current.Body += "!" },
+		"time": func(a *act) { a.Current.At = a.Current.At.Add(time.Nanosecond) },
+	} {
+		other := direct
+		change(&other)
+		other.Attested = other.Current
+		blocked("fdd2bf40/"+name, []act{direct, other, direct}, Reason{"comment_mismatch", direct.Current.ID})
+	}
+	redelivery := current
+	redelivery.Current.At = redelivery.Current.At.In(time.FixedZone("other", -5*3600))
+	positive("fdd2bf40/redelivery", first, current, redelivery)
+	otherIssue := batchApproval(singletonDigest, 2)
+	otherIssue.Current.ID, otherIssue.Attested.ID = direct.Current.ID, direct.Current.ID
+	blocked("fdd2bf40/across issues", []act{direct, otherIssue}, Reason{"comment_mismatch", direct.Current.ID})
+	anonymous, another := direct, otherIssue
+	anonymous.Current.ID, anonymous.Attested.ID = "", ""
+	another.Current.ID, another.Attested.ID = "", ""
+	blocked("fdd2bf40/no identity", []act{anonymous, another}, Reason{"missing_comment", ""})
 	positive("wrong location", first, exampleAct("withdraw", batchIssue, s, "", 2), current)
 	blocked("removed", []act{first, withdraw(s, 2), current})
 	blocked("tied removal", []act{first, withdraw(s, 3), current}, order)
@@ -604,6 +630,23 @@ func toolsHistories(c Catalog) []toolsHistory {
 	}
 	disputed("verified", []act{direct, seedD, toX})
 	disputed("actor", []act{direct, seedD, toX, twinX}, actorGap)
+	y := alternate(c, "b")
+	onward := replace(x, y, 4)
+	contest := map[string]UseClass{e: Exact, y: Competitor}
+	rows = append(rows,
+		toolsHistory{"dc3de001/verified", []act{direct, seedD, toX, onward}, false, contest, nil},
+		toolsHistory{"dc3de001/twin", []act{direct, seedD, toX, twinX, onward}, false, contest, []Reason{actorGap}},
+	)
+	incompleteExact("dc3de001/optional", []act{direct, seedD, twinX, onward}, actorGap)
+	blocked("dc3de001/exact", []act{seedD, toX, twinX, replace(x, e, 4)}, actorGap)
+	positive("dc3de001/retired", direct, seedD, toX, twinX, onward, withdraw(y, 5))
+	loss := withdraw(x, 4)
+	loss.Seat.Unmarked = false
+	incompleteExact("dc3de001/optional withdrawal", []act{direct, seedD, twinX, loss}, actorGap, Reason{"seat_mark", loss.Current.ID})
+	disputed("possible withdrawal", []act{direct, seedD, toX, twinX, loss}, actorGap, Reason{"seat_mark", loss.Current.ID})
+	incompleteExact("dc3de001/possible loss", []act{direct, seedD, toX, twinX, loss, replace(x, y, 5)}, actorGap, Reason{"seat_mark", loss.Current.ID})
+	incompleteExact("dc3de001/tied loss", []act{direct, seedD, toX, twinX, withdraw(x, 3), onward}, actorGap, Reason{"unproven_order", x})
+	disputed("tied onward", []act{direct, seedD, toX, twinX, replace(x, y, 3)}, actorGap, Reason{"unproven_order", x})
 	shifted := twinX
 	shifted.Current.At = shifted.Current.At.In(time.FixedZone("other", -5*3600))
 	disputed("same instant", []act{direct, seedD, toX, shifted}, actorGap)
@@ -711,7 +754,11 @@ func toolsHistories(c Catalog) []toolsHistory {
 	} {
 		distinct := once
 		change(&distinct)
-		incompleteExact("distinct/"+name, append(slices.Clone(single), distinct), Reason{"act_time", once.Current.ID})
+		gaps := []Reason{{"act_time", once.Current.ID}}
+		if name == "instant" || name == "bytes" {
+			gaps = append(gaps, Reason{"comment_mismatch", once.Current.ID})
+		}
+		incompleteExact("distinct/"+name, append(slices.Clone(single), distinct), gaps...)
 	}
 	second := once
 	second.Current.ID, second.Attested.ID = "second", "second"
@@ -943,11 +990,19 @@ func TestHistoryBudget(t *testing.T) {
 		twin.Current.Author.Verified = false
 		twin.Attested = twin.Current
 		acts := []act{approval(d, 1), move, twin}
+		loss := exampleAct("withdraw", toolsIssue, move.Replacement, "", 4)
+		loss.Seat.Unmarked = false
+		contested := append(slices.Clone(acts), loss)
 		for range 2 {
 			c, ok := testComponent(t, p, recordAt(t, archive, "ADR-004"), acts, productionLimits())
 			if !ok || c != (historyCounts{182, 64, 2, 5, 1, 3, 6, 0, 4, 0, 1}) {
 				t.Errorf("agreed transfer costs %+v complete=%t", c, ok)
 			}
+			c, ok = testComponent(t, p, recordAt(t, archive, "ADR-004"), contested, productionLimits())
+			if !ok || c != (historyCounts{241, 86, 2, 5, 1, 3, 6, 0, 7, 0, 2}) {
+				t.Errorf("contested transfer costs %+v complete=%t", c, ok)
+			}
+			slices.Reverse(contested)
 			slices.Reverse(acts)
 		}
 	})

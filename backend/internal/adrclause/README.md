@@ -63,6 +63,9 @@ the same groups. For unordered redelivery, compare the entire observation
 before assigning a transfer bit. Compare the current and attested times and
 both ends of the ownership and seat intervals by instant, preserving precision
 and open bounds. Different comment IDs, bytes or proof flags remain distinct.
+Incompatible current versions of one comment ID anywhere in the snapshot
+leave a `comment_mismatch` gap on affected authority. Neither version
+can establish a grant.
 
 A replacement uncertain only about the Captain's seat can be redundant
 when an independently verified replacement has the same issue,
@@ -72,8 +75,10 @@ additional transfer. Both passes preserve other uncertainty.
 When a proven live predecessor has a verified consumer and every possible
 consumer at that instant agrees on the successor, a competing member of
 that successor stays visible. An unverified actor on a second transfer
-still leaves its own gap. This evidence of competition cannot grant an
-exact member or establish a live predecessor for a later transfer.
+still leaves its own gap. Competition follows later verified transfers
+with an agreed successor. A possible intervening loss leaves the original
+competitor visible but cannot prove its successor. This evidence cannot
+grant an exact member.
 Evaluate each manifest member separately.
 
 For each record, grouping and comparison are polynomial in the supplied

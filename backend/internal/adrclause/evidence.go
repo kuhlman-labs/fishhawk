@@ -29,6 +29,7 @@ type evidenceSnapshot struct {
 	Issues                     map[string]issueEvidence
 	Catalog                    Catalog
 	Acts                       []act
+	conflicting                map[string]bool
 }
 
 // A known empty issue proves absence. Unknown includes candidate-only claims.
@@ -127,7 +128,27 @@ func fetchEvidence(ctx context.Context, repo Repository, at time.Time, provider 
 	if !s.At.Equal(at) {
 		gaps = append(gaps, "wrong_snapshot")
 	}
+	if len(gaps) == 0 {
+		s.pinComments()
+	}
 	return s, gaps
+}
+
+// Reconcile current versions across the snapshot before selecting records
+// or ordering acts. A later observation cannot win by arriving last.
+func (s *evidenceSnapshot) pinComments() {
+	seen := map[string]comment{}
+	s.conflicting = map[string]bool{}
+	acts := make([]act, len(s.Acts))
+	for i, a := range s.Acts {
+		acts[i] = a.observation()
+		c := acts[i].Current
+		if prior, ok := seen[c.ID]; ok && validText(c.ID) && prior != c {
+			s.conflicting[c.ID] = true
+		}
+		seen[c.ID] = c
+	}
+	s.Acts = acts
 }
 
 func (s evidenceSnapshot) designated() bool {
@@ -168,7 +189,7 @@ func (s evidenceSnapshot) verifyAct(a act) actProof {
 	require(validText(c.ID) && validText(c.Body) && validText(c.Issue), "missing_comment")
 	attested := a.Attested
 	attested.At = c.At
-	matches := c.At.Equal(a.Attested.At) && c == attested
+	matches := !s.conflicting[c.ID] && c.At.Equal(a.Attested.At) && c == attested
 	require(matches, "comment_mismatch")
 	require(!c.Edited || a.EditsVerified, "edit_authorship")
 	// Authority can be uncertain even when the action is clear. Unproven
