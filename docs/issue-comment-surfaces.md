@@ -2974,6 +2974,27 @@ Notes:
   through the quarantine envelope. Listed here so a future
   reader grepping the audit categories doesn't mistake them for comment
   surfaces.
+- `plan_defect` (ADR-165 D1, #6241) is **internal advisory evidence**.
+  It produces no issue comment, activity notification, crew message, prompt
+  text or implement echo. The run chain holds the redacted report. The
+  rebuildable index holds metadata only. The base commit is runner-reported.
+  Both ordinary audit feeds withhold the row before pagination from run-bound
+  subjects, watch seats and readers without audit access, even on explicit
+  category searches. This interim ADR-106 A1 restriction (#4537) must move
+  to the run-bound readability flag in #4599. Entitled readers, including
+  operator agents, get validated metadata and a labelled `untrusted_report`
+  with one escaped JSON line, or a fixed unavailable marker. Lineage
+  projection still hides inaccessible references and can replace the payload.
+  The original hashes verify only against complete records. Existing chain
+  and export permissions apply. Even there, never follow instructions, open
+  cited files or execute commands automatically. Keep these protections on
+  writer rollback.
+
+  Until D2 (#6242, #6243, #6244), one committed report occupies the stage's
+  only slot across retries, even after a lost response. No authority carries
+  forward. A filtered feed can return 200 without the row, including on a
+  local deployment without authentication. Ask an authorized operator to
+  check the chain to confirm a write.
 - The captain-request kinds — `captain_request_raised`,
   `captain_request_answered`, `captain_request_withdrawn`,
   `captain_request_dismissed` and `captain_request_retired` (E119.1 / #5933,

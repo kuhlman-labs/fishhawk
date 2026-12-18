@@ -653,6 +653,12 @@ import "sort"
 // (#5934) must add the withhold (a withholdScopeOverlapFromRunBound entry) or
 // the ADR-106 classification, and the CAPTAIN REQUEST envelope (#5936), before
 // it ships.
+//
+// plan_defect (ADR-165 D1, #6241) is internal evidence. The ordinary
+// feeds withhold it from run-bound subjects, watch seats and callers
+// without audit access, and contain it for other readers. This is interim
+// under ADR-106 A1 (#4537). Carry the denial into the registry flag (#4599)
+// and retain the reader protections on writer rollback.
 var KnownCategories = map[string]struct{}{
 	"acceptance_dispatched":                   {},
 	"acceptance_outcome_recorded":             {},
@@ -882,6 +888,7 @@ var KnownCategories = map[string]struct{}{
 	"plan_comment_only_override_acknowledged": {},
 	"plan_comment_only_override_refused":      {},
 	"plan_decomposed":                         {},
+	"plan_defect":                             {},
 	"plan_generated":                          {},
 	"plan_generated_surface_retry":            {},
 	"plan_missing_for_implement":              {},
