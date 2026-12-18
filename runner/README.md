@@ -870,18 +870,70 @@ upload client).
 
 ## Run-bound MCP token refresh ([E68.38 / #3255](https://github.com/kuhlman-labs/fishhawk/issues/3255))
 
-The runner mints its run-bound `fhm_` bearer once at stage start with a fixed 60-minute TTL (`backend/internal/mcptoken.DefaultTTL`), but a stage's wall clock is unbounded by any fixed margin: each `runVerifyFixLoop` re-invocation gets the full `agent_timeout_seconds` again. So every post-agent consumer reads the bearer at its point of use through `mcpTokenSource.bearer()` (`cmd/fishhawk-runner/mcptokenrefresh.go`, reached as `cfg.freshMCPToken`): the scope-amendment settle wait and each of its polls, the approved-path fold, `detectUndecidedScopeAmendments`, the amendment watch poll, the verify-fix loop's per-iteration re-fold, the migration-renumber amendment POST and decision poll, `reportTerminalRunnerFailure`, and the `stage_progress` heartbeat tee. Each fix re-invocation is also handed a refreshed `FISHHAWK_API_TOKEN` — only when the inherited env already carries one.
+The runner asks for a run-bound `fhm_` bearer before spawning the agent.
+Plan, review and deploy keep the ordinary signed empty request before agent
+selection. Acceptance receives no bearer and ships evidence by signature
+alone (ADR-050 decision 2).
 
-Contract:
+**Implement checkout and reporting (ADR-165 D1, #6241).** After preparing
+the lineage worktree, including any standalone base advance or child branch
+checkout, the runner captures HEAD once. A fix-up does this after checking
+the fetched branch tip and before deterministic apply. Even the first gate
+can report progress if no agent runs. Reset and agent fallback reuse the
+same setup.
 
-- **Refresh window:** a credential is re-minted once less than `mcpTokenRefreshSkew` (5m) of its life remains; a fresh token costs zero network calls.
-- **Key before token:** the per-run Ed25519 signing key lives only 30 minutes (`signing.DefaultTTL`), SHORTER than the token's 60, so a mint signed with the start-of-stage key would itself 401. The source re-issues the key first when it is missing or inside its own skew window, and keeps its OWN key copy (never written back to `run()`'s `issuedKey`, which concurrent callers would race); the backend's signing Issue is multi-call-safe on migration 0012+.
-- **Detached, bounded mint:** each refresh runs under `context.WithTimeout(context.WithoutCancel(ctx), mcpTokenRefreshTimeout)` with `mcpTokenRefreshTimeout = 15s`. The source's mutex is held across the refresh, so a concurrent caller waits at most that bound; a caller cancelling its own context can never fail a refresh.
-- **Backoff:** a genuine mint failure (IssueKey or FetchMCPToken error, including the 15s bound firing) stamps a `mcpTokenRefreshRetryInterval` (30s) backoff and returns the STALE token; calls inside the backoff make no network call.
-- **Best-effort:** `bearer()` never errors and never fails a stage. Log events: `mcp_token_refreshed` on success, `mcp_token_refresh_degraded` (with `step`) on failure.
-- **Zero-credential posture:** the source is constructed only on the successful initial `FetchMCPToken` path. The acceptance stage (ADR-050 decision #2) and a failed initial fetch leave it nil, and every consumer keeps its `mcpToken == ""` guard first — so no token is ever minted for a credential-free stage.
+The runner signs the stage UUID, the prompt's exact `stage_attempt` and
+that starting commit as `base_sha`. The base is runner-reported. A signature
+proves possession of the run key and protects the request bytes. It cannot
+attest the checkout, identify a process or establish that evidence is true.
+Only fresh, eligible issuance can grant the REST-only `write:plan-defects`.
+Existing tokens retain their ordinary access. The server checks the current
+attempt again at submission. A new dispatch needs its own grant.
 
-Residual: the FIRST agent invocation's `FISHHAWK_API_TOKEN` is still the stage-start token, valid 60 minutes, and cannot be rewritten inside a live process — an initial invocation that runs past 60 minutes still sees its own `fishhawk_*` tool calls 401. Fix re-invocations get a fresh one.
+**Downgrade.** Missing or unusable binding coordinates select the ordinary
+request directly. Otherwise the optional request gets half the remaining
+mint budget (at most 7.5 seconds) with no redirects or automatic replay.
+If it fails and the key and deadline permit, the runner logs
+`mcp_token_binding_fallback` and independently signs one zero-byte request.
+HTTP 400 or 409 retires the binding even if fallback fails. Other failures
+allow the original tuple again only at a scheduled refresh. The runner
+never fetches a successor attempt. Even a 201 from an older server can
+provide only ordinary access. Progress and amendments remain available
+with the corresponding ordinary grants.
+
+Bootstrap supplies no ambient operator credential or session. Account checks
+can deny both requests. A denied signing key stops prompt bootstrap. Failed
+initial minting leaves the agent without a bearer or refresh source and
+progress becomes local only. Restrict access to deployments that allow
+unauthenticated signing-key issuance, since another key holder could file
+the stage's only report.
+
+**Refresh and re-entry.** The default bearer TTL is 60 minutes. The progress
+tee (heartbeat and phase), amendment watcher, settle polls, scope folds,
+undecided check, migration-renumber requests and terminal failure reporter
+read the same `mcpTokenSource` at use time. The first spawn takes the initial
+bearer. Each later spawn, including resume fallback, self-retry, verify fixes,
+infrastructure retries and rebase recovery, refreshes an existing bearer
+in a private environment copy. Changes to HEAD or the signing key leave the
+dispatch binding intact. A live process keeps its environment and may see
+401 after expiry.
+
+Within five minutes of bearer expiry, the source serializes renewal under
+its mutex. One detached 15-second deadline covers key renewal and both mint
+requests. The source renews its own copy of a missing or near-expiry
+Ed25519 key first (default TTL 30 minutes). On success it logs
+`mcp_token_refreshed`. On failure it logs `mcp_token_refresh_degraded`,
+keeps the previous bearer and backs off for 30 seconds.
+
+**Separate limits.** The ADR-023 retry POST signs an empty body independently.
+It requires an opted-in A or C failure and remaining retry budget. A 422
+leaves the failure intact without another invocation. Reporting consumes
+no retry budget. Report limits are 65,536 bytes for the complete request
+body and 12,000 UTF-8 bytes per decoded string before redaction. Until D2
+(#6242, #6243, #6244), one committed report occupies the run and stage's
+only slot, even after a lost response, a failed child or fix-up, a retry or
+a new token. On 422 `plan_defect_budget_exhausted`, ask an authorized
+operator to check the audit chain. There is no closure action yet.
 
 ## Terminal-egress retry budget ([E68.7 / #2897](https://github.com/kuhlman-labs/fishhawk/issues/2897))
 
@@ -890,10 +942,11 @@ the terminal-egress budget and the
 [request-local push-report budget](#the-request-local-push-report-budget-adr-141--4870).
 
 **The blip budget** (`DefaultMaxRetries = 3`, `DefaultBackoff = 500ms`, uncapped
-doubling) is ~3.5s of sleep across 4 attempts. It is what every non-settling
-call uses — `FetchPrompt`, `ShipAcceptanceTranscript`, `ShipPullRequest` for every
-outcome except the three push reports, `FetchMCPToken`, `FetchScopeAmendments`,
-and the single-attempt `ReportStageProgress`. A lost progress tick is cosmetic:
+doubling) is ~3.5s of sleep across 4 attempts. Examples include
+`FetchPrompt`, `ShipAcceptanceTranscript` and `ShipPullRequest` for outcomes
+other than the three push reports. `FetchMCPToken` makes one request per
+mint leg as described above. `ReportStageProgress` also makes one attempt.
+A lost progress tick is cosmetic:
 the next tick supersedes it. `ShipAcceptanceTranscript` stays here deliberately:
 it is best-effort, and on failure the verdict ships without the transcript ref.
 
