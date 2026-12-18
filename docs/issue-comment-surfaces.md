@@ -2651,10 +2651,10 @@ Notes:
 - The operator-vouch audit kind — `operator_commit_vouched` (ADR-035, #1044) — is an
   **internal, user-actor audit kind, NOT an issue-comment surface**. Nothing in
   `issuecomment` posts it; it has no Notifier method. `server/vouch.go::handleVouchCommit`
-  writes it (user actor, payload `{run_id, vouched_sha, reason}`) when an operator
-  declares a foreign commit on a run branch to be run-authored lineage, un-wedging the
-  merge reconciler. Unlike `branch_reset` (below), the vouch does **not** even refresh
-  the sticky status comment — it is a pure ledger declaration. The #1067 living anchor
+  writes `{run_id, vouched_sha, reason}` for the operator's lineage declaration.
+  Only a verified advance also carries `prior_head_sha` and
+  `head_advance_verified: true`, binding that prior to that vouched SHA.
+  The vouch does **not** refresh the sticky status comment. The #1067 living anchor
   comment projects the entry via the audit chain like any other category. Listed here
   only so a future reader grepping the audit categories doesn't mistake it for a comment
   surface.
