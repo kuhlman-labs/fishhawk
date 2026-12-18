@@ -73,6 +73,9 @@ func Load(ctx context.Context, resolver repodoc.Resolver, req repodoc.Request) A
 		if f, ok := files[name]; ok {
 			return f
 		}
+		if err := ctx.Err(); err != nil {
+			return File{Path: name, State: Unreadable, Detail: err.Error()}
+		}
 		req.Declaration.Path = name
 		doc, err := resolver.Fetch(ctx, req)
 		f := File{Path: name, State: Available}
@@ -109,6 +112,10 @@ func Load(ctx context.Context, resolver repodoc.Resolver, req repodoc.Request) A
 		name := path.Join(path.Dir(a.Index.Path), "clauses", strings.TrimPrefix(item.ID, "ADR-")+".json")
 		r := &Record{Index: item, Source: fetch(item.Path), Sidecar: fetch(name), Valid: true,
 			Status: decisionrecord.StatusUnknown, Decision: decisionrecord.StatusUnknown, Metadata: Unavailable}
+		if err := ctx.Err(); err != nil {
+			a.Findings = append(a.Findings, fileFinding("", "archive", File{Path: a.Index.Path, State: Unreadable, Detail: err.Error()}))
+			break
+		}
 		a.Order = append(a.Order, item.ID)
 		a.Records[item.ID] = r
 		sections := r.readSource()

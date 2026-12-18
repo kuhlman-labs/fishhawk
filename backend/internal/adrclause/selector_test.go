@@ -30,6 +30,8 @@ func TestSelectorCount(t *testing.T) {
 		{"six", "###### Writes\n" + quote, "", "", 1, 23, 24},
 		{"repeated", heading + "\n" + quote + "\n" + heading + "\n" + quote, "", "", 2, 0, 0},
 		{"other subtree", "### Elsewhere\n#### Writes\n" + quote + "\n" + heading + "\n" + quote, "", "", 1, 27, 28},
+		{"fallback", heading + "\naaaabaaab", "", "aaab", 2, 0, 0},
+		{"partial overlap", heading + "\nabababacababababa", "", "ababa", 5, 0, 0},
 		{"overlap", heading + "\naaaa", "", "aaa", 2, 0, 0},
 		{"indent", heading + "\n- Store each record.\n - Preserve its key.", "", "", 0, 0, 0},
 		{"fence", heading + "\n   ~~~~\n## Other\n~~~\n## More\n~~~~\n" + quote, "", "", 1, 28, 29},

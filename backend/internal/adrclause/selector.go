@@ -45,7 +45,7 @@ var (
 	// local. A list of reasons followed by another list is insufficient.
 	choiceRE         = regexp.MustCompile(`(?i)^\*\*decided: [^*]+ is [^*]+\.\*\*(?: |$)`)
 	detailRE         = regexp.MustCompile(`^(?:$|\*\*[^*]+\.\*\* |[0-9]+\. )`)
-	withdrawalRE     = regexp.MustCompile(`(?i)\b(?:reverse|withdraw|rescind|revoke|reject) (?:that|this|the|our) (?:decision|choice|adr|record)\b`)
+	withdrawalRE     = regexp.MustCompile(`^(?:reverse|withdraw|rescind|revoke|reject) (?:that|this|the|our) (?:decision|choice|adr|record)$`)
 	optionListRE     = regexp.MustCompile(`(?i)^- \*\*per-[\w-]+ [^*\r\n]+\.\*\* [^\r\n]+\r?\n- \*\*one shared [^*\r\n]+\.\*\* [^\r\n]+\r?\n\r?\n\*\*[^*\r\n]+\.\*\*\r?\n- \*\*`)
 	voteLabel        = `(?i)^(?:final )?(?:outcome|vote|review|verdict|result|decision|update)`
 	inlineVoteRE     = regexp.MustCompile(voteLabel + `:[ \t]+(.+)$`)
@@ -124,9 +124,8 @@ func (r *Record) scanRegion(first, end int) []section {
 			choice = false
 			return
 		}
-		withdrawn := withdrawalRE.MatchString(prose)
-		choice = (choiceRE.MatchString(prose) || choice && detailRE.MatchString(prose)) && !withdrawn
-		preference = (preference || preferenceRE.MatchString(prose)) && !withdrawn
+		choice = choiceRE.MatchString(prose) || choice && detailRE.MatchString(prose)
+		preference = preference || preferenceRE.MatchString(prose)
 		optionHeading := ""
 		if accepted[decision] && decision < level {
 			optionHeading = headings[level]
@@ -135,7 +134,11 @@ func (r *Record) scanRegion(first, end int) []section {
 			accepted[decision] = v == decisionrecord.StatusAccepted
 			votes = append(votes, v)
 		}
-		if contrary := verdict(prose, r.Index.ID, optionHeading, review, preference); len(contrary) != 0 {
+		contrary, withdrawn := verdict(prose, r.Index.ID, optionHeading, review, preference)
+		if withdrawn {
+			choice, preference = false, false
+		}
+		if len(contrary) != 0 {
 			accepted[decision], choice, preference = false, false, false
 			votes = append(votes, contrary...)
 		}
@@ -181,11 +184,13 @@ func (r *Record) scanRegion(first, end int) []section {
 				// context even when an intervening heading skips a level.
 				decision, outcome = 0, false
 				var path []string
+				var parentDecision bool
 				for n := 1; n <= level; n++ {
 					if !present[n] {
 						continue
 					}
 					if decisionHeading.MatchString(headings[n]) {
+						parentDecision = parentDecision || n < level
 						decision = n
 					}
 					outcome = outcome || voteHeading.MatchString(headings[n])
@@ -193,8 +198,9 @@ func (r *Record) scanRegion(first, end int) []section {
 						path = append(path, headings[n])
 					}
 				}
-				if m := inlineVoteRE.FindStringSubmatch(title); decision != 0 && decision < level && m != nil {
-					votes = append(votes, verdict(m[1], r.Index.ID, "", true, false)...)
+				if m := inlineVoteRE.FindStringSubmatch(title); parentDecision && m != nil {
+					contrary, _ := verdict(m[1], r.Index.ID, "", true, false)
+					votes = append(votes, contrary...)
 				}
 				sections = append(sections, section{path: path, line: line + 1})
 				start += len(raw)
@@ -219,27 +225,50 @@ func (r *Record) scanRegion(first, end int) []section {
 	return sections
 }
 
+// literalPrefixes builds the KMP fallback table for a nonempty quote.
+// Reuse the longest matching prefix after a hit to count overlaps without
+// rescanning the same bytes in repetitive input.
+func literalPrefixes(quote string) []int {
+	prefix := make([]int, len(quote))
+	for i := 1; i < len(quote); i++ {
+		prefix[i] = advanceLiteral(quote, prefix, prefix[i-1], quote[i])
+	}
+	return prefix
+}
+
+func advanceLiteral(quote string, prefix []int, matched int, b byte) int {
+	for matched > 0 && quote[matched] != b {
+		matched = prefix[matched-1]
+	}
+	if quote[matched] == b {
+		matched++
+	}
+	return matched
+}
+
 func (r *Record) selectClauses(revision string, sections []section) {
 	r.Selectors = make(map[string]Selection)
 	for _, c := range r.Declaration.Clauses {
 		sel := Selection{}
+		prefix := literalPrefixes(c.Quote)
 		for _, s := range sections {
 			if !slices.Equal(c.HeadingPath, s.path) {
 				continue
 			}
-			for offset := 0; offset < len(s.text); {
-				i := bytes.Index(s.text[offset:], []byte(c.Quote))
-				if i < 0 {
-					break
+			matched := 0
+			for i, b := range s.text {
+				matched = advanceLiteral(c.Quote, prefix, matched, b)
+				if matched != len(c.Quote) {
+					continue
 				}
-				pos := offset + i
+				pos := i + 1 - matched
 				sel.Count++
 				if sel.Count == 1 {
 					first := s.line + bytes.Count(s.text[:pos], []byte("\n"))
 					sel.Citation = &Citation{RecordID: r.Index.ID, ClauseID: c.ID, Path: r.Source.Path, Revision: revision,
 						HeadingPath: s.path, Quote: c.Quote, Span: Span{first, first + strings.Count(c.Quote, "\n")}}
 				}
-				offset = pos + 1 // Count overlapping literals too.
+				matched = prefix[matched-1]
 			}
 		}
 		sel.Valid = sel.Count == 1

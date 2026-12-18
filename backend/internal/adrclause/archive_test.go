@@ -30,11 +30,15 @@ type recordingFetcher struct {
 	files, head     map[string][]byte
 	fail, noContent string
 	changeAfterRead string
+	afterRead       func(int)
 	reads           []fileRead
 }
 
 func (f *recordingFetcher) FetchFile(_ context.Context, _ forge.CredentialScope, repo forge.RepoRef, path, ref string) (*forge.FileContent, error) {
 	f.reads = append(f.reads, fileRead{path, ref, repo})
+	if f.afterRead != nil {
+		f.afterRead(len(f.reads))
+	}
 	if path == f.fail {
 		return nil, errors.New("offline read failure")
 	}
@@ -111,6 +115,23 @@ func TestArchiveReads(t *testing.T) {
 			m, err := r.Declaration.Match("src/db.go")
 			if err != nil || m.InScope != tc.match || m.Excluded || slices.Equal(m.Clauses, []string{"ADR-003.pack"}) != tc.match || !tc.match && len(m.Clauses) != 0 {
 				t.Fatalf("wrong inventory %+v: %v", m, err)
+			}
+		})
+	}
+	for _, stop := range []int{1, 2, 4} {
+		t.Run(fmt.Sprintf("cancel after %d reads", stop), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := &recordingFetcher{files: readExample(t), afterRead: func(n int) {
+				if n == stop {
+					cancel()
+				}
+			}}
+			a := Load(ctx, repodoc.Resolver{Fetcher: f}, exampleRequest())
+			if len(f.reads) != stop || len(a.Order) != (stop-1)/2 || len(a.Findings) != 1 ||
+				!maps.Equal(a.Findings[0].Incomplete, ReasonSet{{"archive_unreadable", exampleIndex}: {}}) ||
+				!strings.Contains(a.Findings[0].Detail, context.Canceled.Error()) {
+				t.Fatalf("after cancellation: %d reads, %d records, %v", len(f.reads), len(a.Order), a.Findings)
 			}
 		})
 	}

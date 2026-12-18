@@ -66,6 +66,20 @@ type verdictCase struct {
 // Insert before Consequences to keep the amendment and its citation intact.
 func outcomeCases() []verdictCase {
 	cases := []verdictCase{
+		{"compound aside", "### Outcome\nThis ADR, after review and discussion, was rejected.", false},
+		{"negative compound aside", "### Outcome\nThe board did not, after review and discussion, reject this ADR.", true},
+		{"extended aside", "### Outcome\nThis ADR, after an unusually long careful independent external technical review by the entire project team, was rejected.", false},
+		{"long aside", "### Outcome\nThis ADR, after an unusually long careful independent external technical review, was rejected.", false},
+		{"independent past", "### Outcome\nThe board did not reject option B and instead vetoed this ADR.", false},
+		{"shared negative verb", "### Outcome\nThe board did not reject option B and veto this ADR.", true},
+		{"reason question", "### Outcome\nDid the board reject this ADR because of cost?", true},
+		{"reason statement", "### Outcome\nThe board rejected this ADR because of cost.", false},
+		{"references current last", "### Outcome\nThe proposal referencing ADR-004 and ADR-003 was rejected.", true},
+		{"references current first", "### Outcome\nThe proposal referencing ADR-003 and ADR-004 was rejected.", true},
+		{"coordinated direct object", "### Outcome\nThe board approved ADR-003 and rejected two alternatives.", true},
+		{"separate past passive", "### Outcome\nThe board approved ADR-004 and ADR-003 was rejected.", false},
+		{"separate passive", "### Outcome\nThe board supports ADR-004 and ADR-003 was rejected.", false},
+		{"nested inline decision", "### Decision: Rejected.", false},
 		{"review aside", "### Outcome\nThe board did not, after review, reject this ADR.", true},
 		{"fact aside", "### Outcome\nThe board did not, in fact, reject this ADR.", true},
 		{"proposal reference", "### Outcome\nThe proposal referencing ADR-003 was rejected.", true},
@@ -406,6 +420,10 @@ func TestDecisionAlternatives(t *testing.T) {
 		{"pending veto", choice + "**Mechanism.** We veto this ADR\n" + options, false},
 		{"explicit marker", choice + "Final vote:\n" + options, false},
 		{"pending uncertain", choice + "**Mechanism.** This ADR appears to be rejected\n" + options, false},
+		{"negative withdrawal", choice + "**Mechanism.** We did not withdraw that choice\n" + options, true},
+		{"hypothetical choice", choice + "**Mechanism.** If necessary, we withdraw that choice\n" + options, true},
+		{"conditional choice", choice + "**Mechanism.** We withdraw that choice only if necessary\n" + options, true},
+		{"actual withdrawal", choice + "**Mechanism.** We withdraw that choice\n" + options, false},
 		{"pending withdrawal", choice + "1. We withdraw that choice\n" + options, false},
 		{"pending reasons", choice + "1. Create it\n" + reasons, false},
 		{"pending section", choice + "1. Create it\n### Changes\n" + options, false},
@@ -791,6 +809,11 @@ func TestSourceIdentity(t *testing.T) {
 		{"multiple contrary", "rejected", "We reject this ADR and withdraw our decision.", "unknown"},
 		{"shared passive", "rejected", "This decision was discussed and rejected.", "rejected"},
 		{"negative auxiliary", "rejected", "The review board never rejected this ADR.", "unknown"},
+		{"paired hedge", "rejected", "This ADR was, reportedly, rejected.", "unknown"},
+		{"paired active hedge", "rejected", "The board rejected, reportedly, this ADR.", "unknown"},
+		{"paired definite", "rejected", "This ADR was, after review and discussion, rejected.", "rejected"},
+		{"long active aside", "rejected", "The board rejected, after a very long careful independent external technical review and discussion, this ADR.", "unknown"},
+		{"overlong aside", "rejected", "This ADR, after an unusually long careful independent external technical review, was rejected.", "unknown"},
 		{"aside alone", "rejected", "This ADR, after review, was rejected.", "rejected"},
 		{"aside hedge alone", "rejected", "This ADR apparently was, after review, rejected.", "unknown"},
 		{"aside negated alone", "rejected", "This ADR was not, in fact, rejected.", "unknown"},
@@ -891,7 +914,8 @@ func TestSourceIdentity(t *testing.T) {
 				conflict = true
 			}
 			switch tc.name {
-			case "same line reversal", "same line withdrawal", "mixed conflicting", "both", "nested conflict":
+			case "paired hedge", "paired active hedge", "overlong aside", "long active aside",
+				"same line reversal", "same line withdrawal", "mixed conflicting", "both", "nested conflict":
 				if r.Decision != "unknown" {
 					t.Fatalf("disputed Decision settled as %s", r.Decision)
 				}

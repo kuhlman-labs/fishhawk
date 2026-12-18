@@ -22,7 +22,9 @@ owns approval, cross-record validation and projection.
   on the same untruncated bytes. A failed index ends enumeration. Otherwise
   every indexed path and every `clauses/<digits>.json` beside the index is
   read in index order. All ID digits survive. Each physical path has one
-  cached result, including errors.
+  cached result, including errors. Cancellation stops further fetches. If it
+  interrupts enumeration, the archive retains completed records and reports
+  `archive_unreadable` against the index path.
 
 For example, mount the [example archive](../../../docs/spec/examples/adr-clauses-v1/)
 at `policy/log/` as in `TestArchiveReads`. The declaration for ADR-003 is
