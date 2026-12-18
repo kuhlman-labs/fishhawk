@@ -294,6 +294,57 @@ func TestIncomingEffects(t *testing.T) {
 	})
 }
 
+func TestInactiveSelector(t *testing.T) {
+	for _, status := range []string{"proposed", "rejected"} {
+		for _, order := range []string{"forward", "reverse"} {
+			for _, code := range []string{"valid", "selector_missing", "selector_ambiguous"} {
+				t.Run(status+"/"+order+"/"+code, func(t *testing.T) {
+					files := changeFiles(t, "supersedes", true, true)
+					addChange(files, "supersedes")
+					setPackStatus(t, files, status)
+					replaceFile(t, files, packPath, "Accepted.", status+".")
+					switch code {
+					case "selector_missing":
+						replaceFile(t, files, packSidecar, "Pack records", "Combine records")
+					case "selector_ambiguous":
+						replaceFile(t, files, packPath, "- Pack records.", "- Pack records.\n- Pack records.")
+					}
+					p := changeProof(t, files)
+					if order == "reverse" {
+						reverseIndex(t, files)
+						slices.Reverse(p.Acts)
+					}
+					r := project(t, files, p, db)
+					q := r.Paths[db]
+					valid := code == "valid"
+					want := ReasonSet{}
+					account := Positive
+					if !valid {
+						want[Reason{code, pack}] = struct{}{}
+						account = Unmapped
+					}
+					if !r.Authority["ADR-003"].Manual || r.Report.RecordValid["ADR-003"] != valid ||
+						(!valid && !reportReason(r.Report, "ADR-003", pack, "quote", code, false)) ||
+						r.Complete != valid || q.Complete != valid || q.Accounts["ADR-003"] != account {
+						t.Fatalf("selector proof or coverage lost: %v", r.Markers)
+					}
+					c := q.Clauses[pack]
+					if c.State != Inactive || (c.Citation != nil) != valid || !maps.Equal(c.Incomplete, want) ||
+						len(c.Conflict)+len(c.Dependencies)+len(c.Changes) != 0 {
+						t.Errorf("inactive selector want %v, got %+v", want, c)
+					}
+					for _, id := range []string{legacy, store} {
+						x := q.Clauses[id]
+						if x.State != Governing || x.Citation == nil || x.blocked() || len(x.Changes) != 0 || slices.Contains(x.Dependencies, pack) {
+							t.Errorf("inactive selector affected %s: %+v", id, x)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestClaimConflict(t *testing.T) {
 	for _, explained := range []bool{true, false} {
 		for _, mode := range []string{"kind", "direction"} {
@@ -710,6 +761,53 @@ func TestDanglingChange(t *testing.T) {
 	const dangling = `{"id":"ADR-003.typo","kind":"supersedes","from":"ADR-003.pack","to":"ADR-002.kept"}`
 	const valid = `{"id": "ADR-003.replace", "kind": "supersedes", "from": "ADR-003.pack", "to": "ADR-002.legacy"}`
 	for _, order := range []string{"forward", "reverse"} {
+		t.Run("disputed outside scope/"+order, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packSidecar, `"scope": ["src/**"]`, `"scope": ["elsewhere/**"]`)
+			replaceFile(t, files, packPath, packLine, packLine+"\n"+strings.Replace(packLine, `["ADR-002"]`, "[]", 1))
+			edges := []string{valid, dangling}
+			if order == "reverse" {
+				slices.Reverse(edges)
+				reverseIndex(t, files)
+			}
+			replaceFile(t, files, packSidecar, valid, strings.Join(edges, ","))
+			const inspect = "ADR-004.inspect"
+			files[toolsFile] = bytes.ReplaceAll(files[toolsFile], []byte("tools/**"), []byte("src/**"))
+			replaceFile(t, files, toolsFile, `"relationships": []`, `"relationships": [{"id":"ADR-004.use","kind":"incorporates","from":"ADR-004.inspect","to":"ADR-002.legacy"}]`)
+			p := changeProof(t, files)
+			replaceProof(p, "ADR-004", nil, files[toolsFile])
+			if order == "reverse" {
+				slices.Reverse(p.Acts)
+			}
+			r := project(t, files, p, db)
+			q := r.Paths[db]
+			edge := Relationship{"ADR-003.replace", "supersedes", pack, legacy}
+			wantEdge(t, r.Report, edge, Disputed)
+			wantInvalidChange(t, r.Report, Relationship{"ADR-003.typo", edge.Kind, pack, "ADR-002.kept"}, "to", "unresolved_to", false)
+			wantEdge(t, r.Report, Relationship{"ADR-004.use", "incorporates", inspect, legacy}, Supported)
+			lead := wantLead(t, r.Report, edge.Kind, "ADR-003", "ADR-002", Disputed)
+			if !slices.Equal(lead.Matches, []Relationship{edge}) || !slices.Contains(r.Report.Unexplained, lead) ||
+				!r.Authority[lead.From].Manual || !r.Authority["ADR-004"].Manual || q.Accounts[lead.From] != Unmapped ||
+				r.Complete || q.Complete || q.Clauses[pack] != nil {
+				t.Fatalf("unexpected proof, scope or lead: %+v", lead)
+			}
+			if !slices.Equal(q.Clauses[inspect].Dependencies, []string{legacy}) || len(q.Clauses[legacy].Dependencies) != 0 ||
+				q.Clauses[formatID].State != Governing || q.Clauses[formatID].Citation == nil {
+				t.Fatal("lost incorporation or changed independent format rule")
+			}
+			for _, id := range []string{legacy, inspect, keep} {
+				conflicts := ReasonSet{{"metadata_conflict", lead.From}: {}}
+				gaps := ReasonSet{{"metadata_uncertain", lead.From}: {}, {"unexplained_supersedes", lead.From}: {}, {"unresolved_to", "ADR-003.typo"}: {}}
+				if id != keep {
+					conflicts[Reason{"relationship_conflict", edge.ID}] = struct{}{}
+					gaps[Reason{"relationship_uncertain", edge.ID}] = struct{}{}
+				}
+				c := q.Clauses[id]
+				if c.State != Withheld || c.Citation == nil || len(c.Changes) != 0 || !maps.Equal(c.Conflict, conflicts) || !maps.Equal(c.Incomplete, gaps) {
+					t.Errorf("%s want conflicts %v gaps %v, got %+v", id, conflicts, gaps, c)
+				}
+			}
+		})
 		for _, tc := range []struct{ name, edge, target, code string }{
 			{"copy only", strings.Replace(dangling, "ADR-002.kept", "ADR-001.typo", 1), store, "unresolved_to"},
 			{"unmapped missing source", `{"id":"ADR-003.typo","kind":"supersedes","from":"ADR-003.unknown","to":"ADR-002.keep"}`, keep, "unresolved_from"},

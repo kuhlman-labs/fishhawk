@@ -175,12 +175,12 @@ func (s scope) account(id, path string) {
 	for _, key := range match.Clauses {
 		c := &Conclusion{Citation: r.Selectors[key].Citation, State: Governing}
 		p.Clauses[key] = c
+		c.merge(s.claims[key])
 		if s.inactive(id) {
 			c.State = Inactive
 			continue
 		}
 		c.merge(a.Markers)
-		c.merge(s.claims[key])
 		c.merge(s.claims[id])
 		if r.Status != decisionrecord.StatusAccepted {
 			c.gap("status_uncertain", id)

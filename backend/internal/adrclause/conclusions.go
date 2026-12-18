@@ -136,7 +136,7 @@ func (s scope) incoming(dangling map[triple]Markers) {
 			if l.State == Refuted {
 				continue
 			}
-			if len(l.Matches) > 0 && s.Authority[from].Manual && !missing.blocked() {
+			if len(l.Matches) > 0 && s.Authority[from].Manual {
 				for _, e := range l.Matches {
 					source := s.view.Clauses[e.From]
 					applicable := source != nil
@@ -146,7 +146,10 @@ func (s scope) incoming(dangling map[triple]Markers) {
 					}
 					s.block(l, e.To, s.claims[e.ID])
 				}
-				continue
+				// A dangling sibling widens the gap without erasing named causes.
+				if !missing.blocked() {
+					continue
+				}
 			}
 			s.blockRules(l, missing)
 		}
@@ -252,7 +255,8 @@ func (p *Projection) resolve() {
 	for _, c := range p.Clauses {
 		slices.SortFunc(c.Deviations, func(a, b Departure) int { return cmp.Compare(a.ID, b.ID) })
 		slices.SortFunc(c.Changes, func(a, b Relationship) int { return cmp.Compare(a.ID, b.ID) })
-		if c.blocked() {
+		// Inactive clauses retain local diagnostics without blocking rules.
+		if c.State != Inactive && c.blocked() {
 			c.State = Withheld
 			c.Changes = nil
 			p.merge(c.Markers)
