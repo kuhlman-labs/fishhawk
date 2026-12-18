@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -309,7 +311,8 @@ type vouchPRStub struct {
 // resolveVouchPublishHead is reachable BY CONSTRUCTION, never by calling the
 // control inside the test's own setup.
 type vouchRepublishOpts struct {
-	pr vouchPRStub
+	pr    vouchPRStub
+	graph *vouchProofGraph
 	// noInstallation seeds the run row with a nil InstallationID.
 	noInstallation bool
 	// repoOverride, when non-empty, replaces the parseable "x/y" run repo.
@@ -411,6 +414,13 @@ func newVouchRepublishServerOpts(t *testing.T, creator *vouchCheckCreator, opts 
 		// mid-flight branch returns stage_not_terminal first), so the #3415
 		// reproduction needs a succeeded implement stage.
 		stage.State = run.StageStateSucceeded
+	}
+	if g := opts.graph; g != nil {
+		runID, runRow = g.run.ID, g.run
+		stage.RunID = runID
+		g.runs.stagesByRunID = map[uuid.UUID][]*run.Stage{runID: {stage}}
+		s.cfg.GitHub, s.cfg.RunRepo, s.cfg.AuditRepo = g.client(), g.runs, g.audit
+		au = g.audit.auditFake
 	}
 	repo.mu.Lock()
 	repo.runs[runID] = runRow
@@ -683,6 +693,9 @@ func TestVouchCommit_ShaNotLivePRHead_RecordsButSkipsPublish(t *testing.T) {
 	}
 	if !strings.Contains(resp.AuditCheckRepublishWarning, vouchedSHA) {
 		t.Errorf("warning must name the VOUCHED sha %q: %q", vouchedSHA, resp.AuditCheckRepublishWarning)
+	}
+	if strings.Contains(resp.AuditCheckRepublishWarning, "naming the live head") || !strings.Contains(resp.AuditCheckRepublishWarning, "Stop") {
+		t.Errorf("unsafe head-change advice %q", resp.AuditCheckRepublishWarning)
 	}
 	if !strings.Contains(resp.AuditCheckRepublishWarning, unrelatedPRHeadSHA) {
 		t.Errorf("warning must name the LIVE head %q: %q", unrelatedPRHeadSHA, resp.AuditCheckRepublishWarning)
@@ -1151,4 +1164,250 @@ func TestVouchCommit_RepublishedCheckStillFlagsUnvouchedForeignHead(t *testing.T
 	if !strings.Contains(foreign.Detail, unrelatedPRHeadSHA[:7]) {
 		t.Errorf("foreign_commit detail should list the vouched sha %s as known: %s", unrelatedPRHeadSHA[:7], foreign.Detail)
 	}
+}
+
+// The handler, audit callbacks and stub.Transport all run synchronously.
+// Expose the precise instant at which the declaration becomes durable.
+type handPublishAudit struct {
+	*vouchEvidenceAudit
+	after func(context.Context)
+}
+
+func (a handPublishAudit) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	row, err := a.vouchEvidenceAudit.AppendChained(ctx, p)
+	if err == nil && p.Category == CategoryOperatorCommitVouched {
+		a.after(ctx)
+	}
+	return row, err
+}
+
+func TestVouchCommit_HandBaseMergePublishBound(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stop    int
+		advance bool
+		outcome string
+	}{
+		{"compare-error-push", proofBaseRead, false, "moved"},
+		{"expiry-push", proofBaseRead, false, "moved"},
+		{"ordinary-compare-push", proofAheadRead, false, "moved"},
+		{"ordinary-ledger-push", proofAheadRead, false, "moved"},
+		{"ordinary-gap-push", proofCommitRead, false, "moved"},
+		{"moved-at-final-read", finalVouchRead, false, "moved"},
+		{"push-after-stamp", finalVouchRead, true, "moved"},
+		{"ordinary-move-on-last-ledger-read", 4, false, "moved"},
+		{"refresh-error", proofCommitRead, false, "unresolved"},
+		{"refresh-empty", proofCommitRead, false, "unresolved"},
+		{"refresh-malformed", proofCommitRead, false, "unresolved"},
+		{"refresh-timeout", proofCommitRead, false, "unresolved"},
+		{"refresh-expired-with-head", proofCommitRead, false, "unresolved"},
+		{"refresh-cancelled-with-head", proofCommitRead, false, "cancelled"},
+		{"refresh-after-success-error", finalVouchRead, true, "unresolved"},
+		{"stable-success", finalVouchRead, true, "post"},
+		{"stable-refusal", proofCommitRead, false, "post"},
+		{"refresh-after-ordinary-error", proofAheadRead, false, "post"},
+		{"stable-after-expiry", proofBaseRead, false, "post"},
+		{"nil-publisher", finalVouchRead, true, "silent"},
+		{"cancelled-reuse", 4, true, "cancelled"},
+		{"pinned-refresh", finalVouchRead, true, "post"},
+		{"pinned-reread", finalVouchRead, true, "post"},
+		{"untracked-query", 0, false, "unresolved"},
+		{"early-refusal", 0, false, "post"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newVouchProofGraph(40)
+			switch tc.name {
+			case "early-refusal": // no prior
+			case "untracked-query":
+				*g.run.PullRequestURL = evidenceURL + "?next=/pull/7"
+				seedHandVouch(t, g, true)
+			default:
+				seedHandVouch(t, g, true)
+			}
+			if tc.name == "ordinary-move-on-last-ledger-read" || tc.name == "cancelled-reuse" {
+				g.ahead.ids = []string{proofV}
+			} else if tc.stop == proofCommitRead {
+				g.parents = []string{proofA}
+			}
+			if strings.Contains(tc.name, "expiry") || tc.name == "refresh-timeout" || tc.name == "refresh-expired-with-head" {
+				shortHandDeadline(t)
+			}
+			creator := &vouchCheckCreator{}
+			if tc.outcome == "silent" {
+				creator = nil
+			}
+			s := handVouchServer(t, g, creator)
+			request, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var probeDeadline time.Time
+			var events []string
+			durable := false
+			s.cfg.AuditRepo = handPublishAudit{g.audit, func(ctx context.Context) {
+				if ctx.Err() != nil || request.Err() != nil || len(g.audit.snapshot(g.run.ID, CategoryOperatorCommitVouched)) != 1 {
+					t.Errorf("append did not use a live request: %v", ctx.Err())
+				}
+				if _, bounded := ctx.Deadline(); bounded {
+					t.Error("probe deadline leaked into append")
+				}
+				if len(g.calls) != tc.stop {
+					t.Errorf("append after %v, want %d proof calls", g.calls, tc.stop)
+				}
+				durable = true
+				events = append(events, "append")
+				switch tc.name {
+				case "push-after-stamp":
+					g.last.HeadSHA = proofX
+				case "cancelled-reuse":
+					cancel()
+				case "pinned-refresh":
+					*g.run.PullRequestURL = "https://github.com/example/widget/pull/7"
+				}
+			}}
+			g.audit.onRead = func(id uuid.UUID, cat string, rows []*audit.Entry) ([]*audit.Entry, error) {
+				if durable && cat == "acceptance_skipped_out_of_scope" {
+					events = append(events, "compute")
+				}
+				if !durable && id == g.child.ID && cat == CategoryOperatorCommitVouched {
+					switch tc.name {
+					case "ordinary-ledger-push":
+						g.last.HeadSHA = proofX
+						return rows, errors.New("SENTINEL ledger")
+					case "ordinary-move-on-last-ledger-read":
+						g.last.HeadSHA = proofX
+					}
+				}
+				return rows, nil
+			}
+			g.onRequest = func(w http.ResponseWriter, r *http.Request, n int) bool {
+				deadline, bounded := r.Context().Deadline()
+				if !bounded {
+					t.Errorf("unbounded read %d", n)
+				}
+				if durable {
+					events = append(events, "refresh")
+					if !deadline.After(probeDeadline) || request.Err() != nil || r.Context().Err() != nil || r.PathValue("rest") != "pulls/5943" {
+						t.Errorf("refresh %s, deadline %v after %v, request=%v", r.URL.Path, deadline, probeDeadline, request.Err())
+					}
+					switch tc.name {
+					case "refresh-error", "refresh-after-success-error":
+						http.Error(w, "SENTINEL "+tc.name, 500)
+						return true
+					case "refresh-empty":
+						g.last.HeadSHA = ""
+					case "refresh-malformed":
+						g.last.HeadSHA = "SENTINEL-malformed"
+					case "refresh-timeout":
+						expireHandRead(t, r.Context())
+						http.Error(w, "SENTINEL timeout", 500)
+						return true
+					case "refresh-expired-with-head":
+						expireHandRead(t, r.Context())
+					case "refresh-cancelled-with-head":
+						cancel()
+					}
+					return false
+				}
+				if n == 1 {
+					probeDeadline = deadline
+				}
+				if deadline != probeDeadline {
+					t.Errorf("probe deadline changed on read %d", n)
+				}
+				if n == tc.stop {
+					switch tc.name {
+					case "compare-error-push", "ordinary-compare-push":
+						g.last.HeadSHA = proofX
+						http.Error(w, "SENTINEL "+tc.name, 500)
+						return true
+					case "expiry-push", "stable-after-expiry":
+						expireHandRead(t, r.Context())
+						if tc.name == "expiry-push" {
+							g.last.HeadSHA = proofX
+						}
+						http.Error(w, "SENTINEL "+tc.name, 500)
+						return true
+					case "refresh-after-ordinary-error":
+						http.Error(w, "SENTINEL ordinary", 500)
+						return true
+					case "ordinary-gap-push", "moved-at-final-read":
+						g.last.HeadSHA = proofX
+					}
+				}
+				if n == proofReread && tc.name == "pinned-reread" {
+					*g.run.PullRequestURL = "https://github.com/example/widget/pull/7"
+				}
+				if n == finalVouchRead && r.PathValue("rest") != "pulls/5943" {
+					t.Errorf("changed PR on final read: %s", r.URL.Path)
+				}
+				return false
+			}
+			resp := postHandVouch(t, s, g, tc.advance, func(r *http.Request) *http.Request { return withVouchOperator(r.WithContext(request)) })
+			var calls []forge.CreateCheckRunParams
+			if creator != nil {
+				calls = vouchCreatorCalls(creator)
+			}
+			warning := resp.AuditCheckRepublishWarning
+			want := []string{"append", "refresh"}
+			if tc.name == "cancelled-reuse" || tc.name == "nil-publisher" || tc.name == "untracked-query" {
+				want = want[:1]
+			}
+			if tc.outcome == "post" {
+				want = append(want, "compute")
+			}
+			t.Logf("events=%v posts=%d warning=%q", events, len(calls), warning)
+			if !slices.Equal(events, want) {
+				t.Errorf("events = %v, want %v", events, want)
+			}
+			if strings.Contains(warning+resp.RecordedHeadAdvanceNote, "SENTINEL") || strings.Contains(warning, "naming the live head") {
+				t.Errorf("unsafe response %+v", resp)
+			}
+			if tc.outcome == "post" {
+				if len(calls) != 1 || calls[0].HeadSHA != proofV || !resp.AuditCheckRepublished || warning != "" {
+					t.Errorf("post = %v, response %+v", calls, resp)
+				}
+				return
+			}
+			if len(calls) != 0 || resp.AuditCheckRepublished {
+				t.Errorf("stale publish: %v warning=%q", calls, warning)
+			}
+			switch tc.outcome {
+			case "moved":
+				if !strings.Contains(warning, proofV) || !strings.Contains(warning, proofX) || !strings.Contains(warning, "Stop") {
+					t.Errorf("missing head change: %q", warning)
+				}
+			case "unresolved":
+				if !strings.Contains(warning, "could not be resolved") || !strings.Contains(warning, "same authorized live head") {
+					t.Errorf("missing resolution warning: %q", warning)
+				}
+			case "cancelled":
+				if !strings.Contains(warning, "request ended") {
+					t.Errorf("missing cancellation warning: %q", warning)
+				}
+			case "silent":
+				if warning != "" {
+					t.Errorf("warning without publisher: %q", warning)
+				}
+			}
+		})
+	}
+	t.Run("retry-at-recorded-head", func(t *testing.T) {
+		g := newVouchProofGraph(40)
+		seedHandVouch(t, g, true)
+		creator := &vouchCheckCreator{err: errors.New("SENTINEL failed post")}
+		s := handVouchServer(t, g, creator)
+		first := postHandVouch(t, s, g, true, withVouchOperator)
+		if first.AuditCheckRepublished || strings.Contains(first.AuditCheckRepublishWarning, "SENTINEL") || !strings.Contains(first.AuditCheckRepublishWarning, "same authorized live head") {
+			t.Errorf("unsafe failed-post response: %+v", first)
+		}
+		creator.mu.Lock()
+		creator.err = nil
+		creator.mu.Unlock()
+		retry := postHandVouch(t, s, g, false, withVouchOperator)
+		again := postHandVouch(t, s, g, false, withVouchOperator)
+		calls := vouchCreatorCalls(creator)
+		if !retry.AuditCheckRepublished || retry.AuditCheckRepublishWarning != "" || !strings.Contains(retry.RecordedHeadAdvanceNote, "already") || again.AuditCheckRepublished || again.AuditCheckRepublishWarning != "" || len(calls) != 2 || calls[0].HeadSHA != proofV || calls[1].HeadSHA != proofV || g.prReads != 5 {
+			t.Errorf("retry=%+v repeat=%+v posts=%v PR reads=%d", retry, again, calls, g.prReads)
+		}
+		checkHandWalks(t, s, g, proofV, true)
+	})
 }
