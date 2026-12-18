@@ -115,6 +115,37 @@ func TestValidateBytes_MultipleLeavesReported(t *testing.T) {
 	}
 }
 
+func TestValidateBytes_LeafMessageKeepsKeywordAndValue(t *testing.T) {
+	// A leaf message keeps the keyword of bound checks ("minimum: …")
+	// and a quoted value that itself contains ": ".
+	bad := strings.Replace(validSpec,
+		`max_files_changed: 30`,
+		`max_files_changed: -5`, 1)
+	bad = strings.Replace(bad,
+		`any_of: [tech_lead]`,
+		`any_of: ["lead: ops"]`, 1)
+	err := spec.ValidateBytes([]byte(bad))
+	var ve *spec.ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("err = %v, want *ValidationError", err)
+	}
+	want := map[string]string{
+		"/workflows/feature_change/stages/0/constraints/0/max_files_changed": "minimum: got -5, want 1",
+		"/workflows/feature_change/stages/0/gates/0/approvers/any_of/0":      "'lead: ops' does not match pattern '^[a-z][a-z0-9_]*$'",
+	}
+	for _, e := range ve.Errors {
+		if w, ok := want[e.Path]; ok {
+			if e.Message != w {
+				t.Errorf("%s: message = %q, want %q", e.Path, e.Message, w)
+			}
+			delete(want, e.Path)
+		}
+	}
+	for path := range want {
+		t.Errorf("no leaf error at %s:\n%s", path, ve.Error())
+	}
+}
+
 func TestValidationError_ErrorString(t *testing.T) {
 	ve := &spec.ValidationError{Errors: []spec.ValidationErrorEntry{
 		{Path: "/version", Message: "is required"},

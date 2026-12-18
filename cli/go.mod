@@ -8,9 +8,8 @@ require (
 	github.com/kuhlman-labs/fishhawk/credstore v0.0.0-20261116012739-a1acfdb4c7b4
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	go.yaml.in/yaml/v3 v3.0.6
+	golang.org/x/text v0.44.0
 )
-
-require golang.org/x/text v0.44.0 // indirect
 
 // credstore ships in this repo and is pinned by PSEUDO-VERSION (no replace
 // directive) so `go install github.com/kuhlman-labs/fishhawk/cli/cmd/fishhawk@…`

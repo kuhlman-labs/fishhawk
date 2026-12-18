@@ -60,6 +60,8 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
 )
 
 //go:embed schemas/workflow-v0.schema.json schemas/workflow-v1.schema.json schemas/workflow-v2.schema.json
@@ -409,15 +411,11 @@ func collectLeaves(v *jsonschema.ValidationError, out *[]ValidationErrorEntry) {
 	}
 }
 
-// leafMessage trims the validator's full error text to just the
-// rule-specific message — the path is set by the caller, so we
+// leafMessage returns the error kind's own message, without the
+// "at '<path>': " prefix — the path is set by the caller, so we
 // don't want it in the message too.
 func leafMessage(v *jsonschema.ValidationError) string {
-	full := v.Error()
-	if idx := strings.LastIndex(full, ": "); idx >= 0 {
-		return full[idx+2:]
-	}
-	return full
+	return v.ErrorKind.LocalizedString(message.NewPrinter(language.English))
 }
 
 func joinPointer(parts []string) string {
