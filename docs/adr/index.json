@@ -1079,7 +1079,8 @@
         "ADR-142",
         "ADR-150",
         "ADR-152",
-        "ADR-157"
+        "ADR-157",
+        "ADR-173"
       ],
       "applies_to": []
     },
@@ -2230,6 +2231,18 @@
       "superseded_by": [],
       "amends": [
         "ADR-050"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-173",
+      "title": "Bind recovered merge-candidate verification to its trigger",
+      "path": "docs/adr/173-merge-candidate-recovery.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-090"
       ],
       "applies_to": []
     }
