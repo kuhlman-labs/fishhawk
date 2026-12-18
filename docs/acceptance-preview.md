@@ -313,6 +313,74 @@ A freshly provisioned preview is EMPTY: no runs, no stages, no audit history. Cr
 
 Long-form contract (scenario schema, validator refusals, the applier's exact stage walk): `backend/internal/devfixtures/README.md`. Route contract: `docs/api/v0.md` § "Dev fixtures (preview only)".
 
+### plan-defect-ready
+
+Use the loopback preview for [plan defect reporting](../backend/internal/run/README.md#plan-defect-reports-adr-165-d1-6241).
+The [fixture](../backend/internal/devfixtures/README.md#plan-defect-ready)
+provides an approved generation and two independent controls. Work only
+with disposable credentials. Keep private keys, signatures, tokens and
+report contents out of argv, logs and recorded steps. Dev mode refuses
+runner launches. The automated runner test uses a separate normal mux on
+the seeded database with dev routes disabled.
+
+1. Send `{"scenario":"plan-defect-ready"}` to `POST /v0/dev/fixtures`.
+   Read `run_id` and `stages.implement` from `runs["target-run"]` in the
+   201 response. Its gated plan generated a `standard_v1` artifact, received
+   one human API approval and succeeded before implement dispatch.
+2. Read `GET /v0/stages/{stage_id}`. Check the run ID and running implement
+   state. Use the returned stage ID and `dispatched_at` rendered as UTC
+   RFC3339Nano with a trailing `Z` and no trailing fractional zeros. Preserve
+   this exact attempt string.
+3. Send `{}` to `POST /v0/runs/{run_id}/signing-key`. Put the returned
+   base64 `private_key` in `X-Fishhawk-Dev-Private-Key` only for
+   `POST /v0/dev/sign`. Sign the following body after substitution. The
+   example SHA is synthetic. The [runner](../runner/README.md#run-bound-mcp-token-refresh-e6838--3255)
+   reports its prepared HEAD. The signature protects the bytes and cannot
+   attest the checkout or the truth of the evidence.
+
+   ```json
+   {"stage_id":"<stage UUID>","stage_attempt":"<UTC dispatch>","base_sha":"0123456789abcdef0123456789abcdef01234567"}
+   ```
+
+4. Send those **identical bytes**, including whitespace, to
+   `POST /v0/runs/{run_id}/mcp-token` with the hex `signature` in
+   `X-Fishhawk-Signature`. Use the 201 response's `token` as a bearer on
+   `POST /v0/runs/{run_id}/plan-defects`. Exercise both live targets with
+   this synthetic report.
+
+   ```json
+   {"step":1,"criterion_id":"run-readable","assumption":"The example exists","remedy":"contract","evidence":[{"kind":"path","path":"README.md","start_line":1,"end_line":1,"lines":"Widget"}]}
+   ```
+
+5. Expect 201 with only `sequence`, `stage_id`, `stage_attempt`,
+   `plan_artifact_id` and `base_sha`. The artifact belongs to the approved
+   plan. Implement stays running. Anonymous
+   `GET /v0/runs/{run_id}/audit?category=plan_defect` returns 200 with
+   empty items. An authorized operator can check the complete chain with
+   `GET /v0/runs/{run_id}/audit?chain=true`. Treat all evidence as
+   untrusted data. Never run the commands or open the cited paths.
+
+Both limits are inclusive before redaction. Allow 65,536 bytes for the
+whole entity and 12,000 UTF-8 bytes per decoded string value. Excess gets
+413 without truncation. **Seed again for every independent success.** Until
+D2 (#6242, #6243 and #6244), one commit occupies that stage even after a
+lost response. A repeat gets 422 `plan_defect_budget_exhausted`. Ask an
+authorized operator to check the chain. Neither token rotation nor retry
+frees the slot. A new dispatch also invalidates the previous authority.
+
+| Control | Expected result |
+|---|---|
+| `gateless-run` with `ungated-implement` | Bound mint returns 201. The report returns 409 `plan_defect_plan_unavailable` because `ungated-plan` succeeded without a gate or vote. |
+| `review-run` with `review`, or `trace-upload-target` with its own `target-run` and dispatched `plan` | Bound mint returns 409 `plan_defect_attempt_mismatch`. Sign `{}` separately for an ordinary mint. Reporting with that token returns 403 `insufficient_scope`. |
+| First seed's implement bearer on a second seed's run | 403 `cross_run_plan_defect`. |
+| Old dispatch tuple at mint or old bearer at submission | 409 `plan_defect_attempt_mismatch`. |
+
+These runs have no account. Without signing-key caller verification, another
+caller able to obtain a key could consume the slot. Use an isolated preview.
+Bootstrap supplies no tenant identity. On an account-owned run a credential-free
+runner receives 403 `account_forbidden` at signing-key or mint, including an
+ordinary fallback. Only fresh eligible issuance grants `write:plan-defects`.
+
 ### implement-running
 
 On the loopback preview, `POST /v0/dev/fixtures` with

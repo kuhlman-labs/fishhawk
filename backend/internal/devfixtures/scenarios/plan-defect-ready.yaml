@@ -1,0 +1,137 @@
+# Apply inserts the generation and approval events with this seed's fresh IDs.
+runs:
+  - key: target-run
+    repo: preview/widget
+    trigger_ref: "issue:1"
+    state: running
+    workflow_id: feature_change
+    workflow_spec: |
+      version: "2"
+      workflows:
+        feature_change:
+          autonomy: low
+          stages:
+            - id: plan
+              type: plan
+              executor: {agent: claude-code}
+              inputs: [{source: github_issue, required: true}]
+              produces: [{artifact: plan, schema: standard_v1}]
+              gates:
+                - type: approval
+                  approvals: {count: 1, not: [agent]}
+            - id: implement
+              type: implement
+              executor: {agent: claude-code}
+              inputs: [{artifact: plan, from_stage: plan}]
+              produces: [{artifact: pull_request}]
+  - key: review-run
+    repo: preview/widget
+    trigger_ref: "issue:2"
+    state: running
+    workflow_id: feature_change
+    workflow_spec: |
+      version: "2"
+      workflows:
+        feature_change:
+          autonomy: low
+          stages:
+            - id: review
+              type: review
+              executor: {agent: claude-code}
+              inputs: [{source: github_issue, required: true}]
+  - key: gateless-run
+    repo: preview/widget
+    trigger_ref: "issue:1"
+    state: running
+    workflow_id: feature_change
+    workflow_spec: |
+      version: "2"
+      workflows:
+        feature_change:
+          autonomy: low
+          stages:
+            - id: plan
+              type: plan
+              executor: {agent: claude-code}
+              inputs: [{source: github_issue, required: true}]
+              produces: [{artifact: plan, schema: standard_v1}]
+            - id: implement
+              type: implement
+              executor: {agent: claude-code}
+              inputs: [{artifact: plan, from_stage: plan}]
+              produces: [{artifact: pull_request}]
+
+stages:
+  - key: plan
+    run: target-run
+    sequence: 1
+    type: plan
+    executor_kind: agent
+    executor_ref: claude-code
+    requires_approval: true
+    state: succeeded
+  - key: implement
+    run: target-run
+    sequence: 2
+    type: implement
+    executor_kind: agent
+    executor_ref: claude-code
+    state: running
+  - key: review
+    run: review-run
+    sequence: 1
+    type: review
+    executor_kind: agent
+    executor_ref: claude-code
+    state: running
+  - key: ungated-plan
+    run: gateless-run
+    sequence: 1
+    type: plan
+    executor_kind: agent
+    executor_ref: claude-code
+    state: succeeded
+  - key: ungated-implement
+    run: gateless-run
+    sequence: 2
+    type: implement
+    executor_kind: agent
+    executor_ref: claude-code
+    state: running
+
+artifacts:
+  - key: approved
+    stage: plan
+    kind: plan
+    schema_version: standard_v1
+    content: &plan |
+      {
+        "plan_version": "standard_v1",
+        "ticket_reference": {"type":"github_issue","url":"https://github.com/preview/widget/issues/1","id":"preview/widget#1"},
+        "generated_by": {"agent":"claude-code","model":"claude-opus-4-8","timestamp":"2026-01-01T00:00:00Z"},
+        "summary": "Explain the run lookup in the README.",
+        "scope": {"files":[{"path":"README.md","operation":"modify"}]},
+        "approach": [{"step":1,"description":"Correct the existing run example."}],
+        "verification": {
+          "test_strategy": "Check the response from the run endpoint.",
+          "rollback_plan": "Revert the README change.",
+          "acceptance_criteria": [{
+            "id":"run-readable","statement":"The run endpoint returns the seeded run.",
+            "source":"explicit","source_ref":"preview/widget#1","blocking":true,
+            "verify_hint":"GET /v0/runs/{run_id} -> 200"
+          }]
+        },
+        "predicted_runtime_minutes": 5,
+        "predicted_runtime_confidence": "high"
+      }
+  - key: ungated
+    stage: ungated-plan
+    kind: plan
+    schema_version: standard_v1
+    content: *plan
+
+approvals:
+  - stage: plan
+    approver_subject: github:preview-reviewer
+    surface: api
+    decision: approve
