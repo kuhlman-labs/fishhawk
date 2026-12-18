@@ -250,6 +250,10 @@ func (d vouchProofDiagnostics) refusalNote(sha string) string {
 		if len(d.Base.Parents) == 1 {
 			reason += "." + vouchFuture
 		}
+	case vouchParentOffBase:
+		if len(d.Base.Parents) == 2 {
+			reason += " (commit " + vouchProofID(d.Base.Parents[1]) + ")"
+		}
 	case vouchForeignGap:
 		reason = fmt.Sprintf(reason, vouchProofID(d.Base.Remaining))
 	case vouchHeadMoved:

@@ -1313,6 +1313,9 @@ func checkHandRefusal(t *testing.T, g *vouchProofGraph, decision vouchProofDecis
 	if stop >= proofCommitRead && !strings.Contains(note, proofA) {
 		t.Errorf("lost first offender: %s", note)
 	}
+	if decision == vouchParentOffBase && !strings.Contains(note, proofB) {
+		t.Errorf("missing foreign second parent %s: %s", proofB, note)
+	}
 	if decision == vouchForeignGap && !strings.Contains(note, proofX) {
 		t.Errorf("lost foreign offender: %s", note)
 	}
