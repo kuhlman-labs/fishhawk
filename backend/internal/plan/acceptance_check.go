@@ -1651,6 +1651,7 @@ var seedScenarioNames = map[string]bool{
 	"acceptance-vouched-head": true,
 	"grooming-confirm-gate":   true,
 	"implement-running":       true,
+	"plan-defect-ready":       true,
 	"plan-gate-criteria":      true,
 	"plan-gate-parked":        true,
 	"split-parent-linked":     true,
