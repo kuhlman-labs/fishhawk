@@ -17,6 +17,8 @@ Machine-readable schemas and reference docs for the v0 surfaces that span the ru
 | Comms report artifact (plan-stage sibling, E81.5 / #4015) | [`comms-report-v1.md`](comms-report-v1.md) | [`comms-report-v1.schema.json`](comms-report-v1.schema.json) | [`examples/comms-report-v1-example.json`](examples/comms-report-v1-example.json) (one draft clustering two issue reports under rubric `U1`, one `n_drift` entry against non-goal `N2`, one `not_drafted` question). The schema covers SHAPE only: the semantic rules (`plan.CheckCommsReportSemantics`) and the ingest's gather-anchored checks are not run by `check-jsonschema` |
 | Crew message (`crew-message-v1`, ADR-081 rule 1) — a standalone contract, NOT a plan `ArtifactKind` | [`crew-message-v1.md`](crew-message-v1.md) | [`crew-message-v1.schema.json`](crew-message-v1.schema.json) | one valid fixture per type in `backend/internal/crewmessage/testdata/valid/`; inline example in [`crew-message-v1.md`](crew-message-v1.md#example) |
 | Captain request raise body (`captain-request-v1`, ADR-159 D1) — a standalone contract with NO embedded mirror | [`captain-request-v1.md`](captain-request-v1.md) | [`captain-request-v1.schema.json`](captain-request-v1.schema.json) | `backend/internal/captainrequest/testdata/raise-decision.json`, `raise-action.json` |
+| ADR clause declarations (`adr-clauses-v1`, ADR-120 A2), no embedded mirror | [`adr-clauses-v1.md`](adr-clauses-v1.md) | [`adr-clauses-v1.schema.json`](adr-clauses-v1.schema.json) | [Synthetic archive](examples/adr-clauses-v1/index.json) and [declarations](examples/adr-clauses-v1/clauses/) |
+| ADR clause approval bytes (ADR-170), no embedded mirror | [`adr-clause-approval-v1.md`](adr-clause-approval-v1.md) | — | [Statement](adr-clause-approval-v1.md#statement) and [manifest vectors](adr-clause-approval-v1.md#manifest) |
 | ADR topic map (`adr-topics-v1`, ADR-120 D2) beside the declared index, no embedded mirror | [`adr-topics-v1.md`](adr-topics-v1.md) | [`adr-topics-v1.schema.json`](adr-topics-v1.schema.json) | [Inline example](adr-topics-v1.md#example) |
 | Manual ADR consolidations (ADR-120 D4 as amended by ADR-171) | [`adr-consolidations-v1.md`](adr-consolidations-v1.md) | — | [`examples/adr-consolidations-v1.json`](examples/adr-consolidations-v1.json) |
 | Operator role spec v0 (shipped default + `.fishhawk/operator.yaml` overlay, ADR-040) | [`operator-role.md`](operator-role.md) | [`operator-role.schema.json`](operator-role.schema.json), [`operator-role-overlay.schema.json`](operator-role-overlay.schema.json) | [`operator-role-default.yaml`](operator-role-default.yaml) (shipped default — a product artifact, synced like the schemas), [`examples/operator-role-overlay-example.yaml`](examples/operator-role-overlay-example.yaml) |
@@ -107,6 +109,12 @@ check-jsonschema --schemafile docs/spec/crew-message-v1.schema.json \
 check-jsonschema --schemafile docs/spec/captain-request-v1.schema.json \
     backend/internal/captainrequest/testdata/raise-decision.json \
     backend/internal/captainrequest/testdata/raise-action.json
+
+# The offline ADR clause pilot reads the canonical schema directly.
+# Check JSON shape, then the example, exact approval bytes and comparisons.
+check-jsonschema --schemafile docs/spec/adr-clauses-v1.schema.json \
+    docs/spec/examples/adr-clauses-v1/clauses/*.json
+scripts/test single -count=1 -run '^(TestDeclarationSchema|TestExampleFiles|TestStatementBytes|TestManifestBytes|TestDigestUses)$' ./backend/internal/adrclause/
 
 check-jsonschema --schemafile docs/spec/operator-role.schema.json \
     docs/spec/operator-role-default.yaml
