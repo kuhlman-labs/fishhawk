@@ -99,7 +99,7 @@ type runResolver struct {
 	// driveDispatchedStaleAfter, when non-zero, OVERRIDES the runner-liveness
 	// threshold (defaultDriveDispatchedStaleAfter) past which a stage this
 	// invocation did not spawn but that sits in 'dispatched' is treated as
-	// runner-less (dispatched_stale) rather than in-flight. Tests inject a tiny
+	// stale enough to probe for liveness. Tests inject a tiny
 	// value to exercise the stale stop without a 10-minute wait.
 	driveDispatchedStaleAfter time.Duration
 
@@ -2321,6 +2321,15 @@ the full ordered stage list (each stage's id / type / state /
 executor / timing / failure category if any), and the N most-recent
 audit entries time-descending (default 5; capped at 50).
 
+When plan, implement or acceptance reads dispatched, poll this tool first.
+The wait status is pending. Dispatch does not prove a runner started.
+Check GET /v0/runs/{run_id} (runner_kind and runner_kind_resolved) and
+GET /v0/runs/{run_id}/stages. Even resolved local routing can coexist with
+hosted work. ` + hostDispatchInspection + `
+A 500 followed by transitioned=false can leave a slot held. Verify the
+holder and escalate unclear routing or a lingering hold. Never replay the
+marker. Dispatch only a fresh eligible local park without competing work.
+
 Check next_actions.fixup_warning and fixup_routes for unsettled implement
 passes across the run, independent of audit_limit and review prose. The
 warning survives compaction. Retrieve omitted routes with fishhawk_get_gate_view.
@@ -4259,9 +4268,8 @@ decomposition child, and FAILS CLOSED — refusing too — when the
 run row cannot be read to determine parentage, because the
 mutation it guards is irreversible. orphan_parent_ok:true is the
 single override for both refusals and surfaces a warning naming
-the orphaned parent. To clear a stage stranded in
-dispatched/running, use fishhawk_reap_stage then
-fishhawk_retry_stage instead of cancelling.
+the orphaned parent. For a suspected strand, inspect the child first.
+` + reapInspection + `
 
 Restarting after a fix-up dead end (fixup_ceiling_reached, or a route
 that keeps delivering nothing): fold the verified findings into the
@@ -4309,11 +4317,9 @@ func (r *runResolver) cancelRun(ctx context.Context, req *mcp.CallToolRequest, i
 // verb that un-cancels a run. Decision table:
 //
 //   - GetRun error + no override  -> REFUSE naming the read error and the
-//     override. This is deliberately the OPPOSITE posture from guardHostDispatch
-//     / guardSiblingStageInFlight, which fail OPEN: those guard a NON-destructive
-//     dispatch decision where failing open costs at most a retry, while this
-//     guards an irreversible mutation. The cost of a backend hiccup is now one
-//     flag, not an unrecoverable parent.
+//     override. Like guardSiblingStageInFlight on a failed stage-list
+//     read, this fails closed. The separate guardHostDispatch GetRun
+//     advisory cannot establish parentage for an irreversible cancel.
 //   - GetRun error + override     -> proceed with a warning naming the run and
 //     the read error.
 //   - not a child                 -> proceed unchanged, no warning. The common
@@ -4334,7 +4340,7 @@ func (r *runResolver) guardDecompositionChildCancel(ctx context.Context, runID u
 	if err != nil {
 		if !orphanParentOK {
 			return nil, fmt.Errorf(
-				"refusing to cancel run %s: its decomposition parentage could not be read (%v), and cancelling a decomposition CHILD permanently wedges its parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can. Retry once the backend read recovers, or pass orphan_parent_ok:true to cancel anyway. To clear a stage stranded in dispatched/running, use fishhawk_reap_stage then fishhawk_retry_stage instead",
+				"refusing to cancel run %s: its decomposition parentage could not be read (%v), and cancelling a decomposition CHILD permanently wedges its parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can. Retry once the backend read recovers, or pass orphan_parent_ok:true to cancel anyway. "+reapInspectionErr,
 				runID, err)
 		}
 		return []string{fmt.Sprintf(
@@ -4346,7 +4352,7 @@ func (r *runResolver) guardDecompositionChildCancel(ctx context.Context, runID u
 	}
 	if !orphanParentOK {
 		return nil, fmt.Errorf(
-			"refusing to cancel run %s: it is a decomposition CHILD of %s, and cancelling it permanently wedges that parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can, and no verb un-cancels a run. To clear a stage stranded in dispatched/running use fishhawk_reap_stage then fishhawk_retry_stage; to abandon the whole decomposition cancel the PARENT run. Pass orphan_parent_ok:true to cancel this child anyway",
+			"refusing to cancel run %s: it is a decomposition CHILD of %s, and cancelling it permanently wedges that parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can, and no verb un-cancels a run. To abandon the whole decomposition cancel the PARENT run. Pass orphan_parent_ok:true to cancel this child anyway. "+reapInspectionErr,
 			runID, got.decomposedFromLabel())
 	}
 	return []string{fmt.Sprintf(
@@ -4805,30 +4811,12 @@ type RetryStageInput struct {
 // RetryStageOutput surfaces the post-retry Stage row plus what (if
 // anything) has to happen next (E45.89 / #3624).
 //
-// Category-A/C retries re-open the stage to `pending` and the backend
-// hands it to the orchestrator, which RE-FETCHES the stage before the
-// response returns — so the state you get back is the outcome, and it
-// depends on the run's execution channel. For runner_kind
-// github_actions / gitlab_ci the orchestrator fires the fresh CI
-// dispatch and the state is `dispatched`. For runner_kind local there
-// is no workflow to dispatch (ADR-024: the runner is host-spawned), so
-// the state is `awaiting_host_dispatch` and NOTHING is driving the
-// stage. Category-D SLA-timeout retries land in `awaiting_approval` (a
-// gate re-opened, no dispatch), and a decomposed-parent implement
-// restore lands in `awaiting_children`. Category-B / gate-rejected
-// don't reach this output — they surface as a tool error from the
-// backend's 422.
-//
-// Read Parked / NextStep rather than assuming any one of those: they
-// are derived from the returned Stage.State, so the caller never has to
-// poll a stage nothing is driving.
+// Parked and NextStep describe the observed retry disposition. A stage
+// snapshot alone cannot rule out a concurrent launch or a queued waiter.
 type RetryStageOutput struct {
-	Stage Stage `json:"stage"`
-	// Parked is true when the retry re-opened the stage but nothing is
-	// driving it, so the caller MUST make a separate host-dispatch call.
-	Parked bool `json:"parked" jsonschema:"true when the retry re-opened the stage but nothing is driving it (stage.state awaiting_host_dispatch, the runner_kind local park, or pending when the orchestrator handoff was absent or errored) — the caller must dispatch it from the host; false when the orchestrator genuinely dispatched it or the stage re-opened at a gate"`
-	// NextStep is the single pre-filled follow-on call on a park.
-	NextStep *SuggestedAction `json:"next_step,omitempty" jsonschema:"the single pre-filled call to make when parked is true: fishhawk_dispatch_stage (or fishhawk_run_children keyed on the parent run id when this stage belongs to a decomposed child). Absent when the orchestrator genuinely dispatched the stage, when it re-opened at a gate (awaiting_approval / awaiting_children), or when the state is unrecognised"`
+	Stage    Stage            `json:"stage"`
+	Parked   bool             `json:"parked" jsonschema:"true for pending or awaiting_host_dispatch. Check fishhawk_get_run_status, routing, ownership and the slot before acting"`
+	NextStep *SuggestedAction `json:"next_step,omitempty" jsonschema:"candidate call on a park only. Use fishhawk_dispatch_stage or fishhawk_run_children on the parent for a child only after verifying a fresh eligible local park without competing work"`
 	// Warnings carries best-effort degradations that did not fail the retry.
 	Warnings []string `json:"warnings,omitempty" jsonschema:"best-effort degradations that did NOT fail the retry — e.g. the run row could not be read, so the decomposition-child check was skipped and next_step names fishhawk_dispatch_stage"`
 }
@@ -4876,35 +4864,20 @@ category:
                          to awaiting_approval), gate-rejected does
                          not (file a fresh run instead).
 
-THIS TOOL NEVER SPAWNS A RUNNER. What an A/C retry reaches depends on
-runner_kind:
+THIS TOOL NEVER SPAWNS A RUNNER. Check fishhawk_get_run_status after an
+A/C retry. ` + retryHandoffGuidance + `
 
-  - runner_kind github_actions / gitlab_ci: the orchestrator fires a
-    fresh workflow_dispatch and the stage lands dispatched. Nothing
-    more to do — poll it.
-  - runner_kind local: there is NO workflow to dispatch (ADR-024 — the
-    runner is a host-spawned subprocess the backend has no channel to
-    start), so the re-opened stage normally parks at
-    awaiting_host_dispatch and NOTHING is driving it until you make a
-    separate fishhawk_dispatch_stage (or fishhawk_run_stage) call —
-    fishhawk_run_children for a decomposition child.
-
-A local retry does not ALWAYS land at awaiting_host_dispatch: it can
-also land at pending (the orchestrator handoff was absent or errored,
-equally un-driven and needing the same host dispatch),
-awaiting_approval (a category-D SLA-timeout gate re-open — approve it,
-do not dispatch it) or awaiting_children (a decomposed-parent restore
-— the fan-in sweeper and fishhawk_consolidate_slices re-engage, so no
-host dispatch belongs there). So DISPATCH ONLY on
-awaiting_host_dispatch (or pending); for any other state read the
-returned stage.state and next_step and act on those.
-
-Read them off the response rather than deriving them: parked is true
-exactly when nothing is driving the re-opened stage, and next_step
-carries that follow-on call pre-filled (absent when the orchestrator
-genuinely dispatched, when the stage re-opened at a gate, or when the
-state is unrecognised) — so the park is never discovered by polling for
-a dispatch that will not come.
+  - For github_actions / gitlab_ci the orchestrator can submit hosted
+    work (workflow_dispatch on GitHub). Poll dispatched attempts and
+    check hosted jobs. A local hint alone does not rule them out.
+  - For runner_kind local a retry can reach awaiting_host_dispatch.
+    pending is also possible after an incomplete handoff. parked reflects
+    either state. Treat next_step as a candidate. DISPATCH ONLY on a
+    verified fresh local park with no active waiter or competing work.
+    Use fishhawk_dispatch_stage (or fishhawk_run_stage), or
+    fishhawk_run_children on the parent for a decomposition child.
+  - Follow awaiting_approval at its gate. For awaiting_children follow
+    fan-in and fishhawk_consolidate_slices. Neither calls for dispatch.
 
 CHECKPOINT REFS (#5215). A failed implement stage's failure_reason, and the
 inspect_checkpoint_ref next_actions entry's params.ref, may name a
@@ -4931,7 +4904,7 @@ func (r *runResolver) retryStage(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 	retried, err := r.api.RetryStage(ctx, stageID)
 	if err != nil {
-		return nil, RetryStageOutput{}, fmt.Errorf("retry stage: %w", err)
+		return nil, RetryStageOutput{}, fmt.Errorf("retry stage: %w. Check fishhawk_get_run_status. "+retryHandoffErr, err)
 	}
 	out := RetryStageOutput{Stage: *retried}
 	// The extra run read is paid ONLY on a park (E45.89 / #3624): the
