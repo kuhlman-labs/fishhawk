@@ -22,8 +22,8 @@ import (
 // the vouch handler writes when an operator declares a foreign commit on
 // a run branch to be run-authored lineage (ADR-035 remediation, #1044).
 // It is a durable, operator-authored declaration: the payload names the
-// run, the vouched SHA, and the operator's reason. The entry has TWO
-// readers, and both must union it: the ADR-035 reported-head ledger
+// run, the vouched SHA, and the operator's reason. The entry has two
+// membership readers, and both must union it: the ADR-035 reported-head ledger
 // (lineage.go, addVouchedSHAs) unions vouched SHAs alongside the run's own
 // pull_request_opened / child_pushed / fixup_pushed provenance so an
 // operator's mechanical remediation commit no longer wedges the run it
@@ -92,19 +92,15 @@ type vouchCommitResponse struct {
 	// RecordedHeadAdvanced reports whether this vouch ADVANCED the run's
 	// recorded head to the vouched commit (#4856): the handler verified that
 	// the vouched commit is the run's live pull-request head, that it
-	// fast-forwards the recorded head and that every commit between them is
-	// already run lineage, and stamped prior_head_sha + head_advance_verified on
+	// fast-forwards the recorded head through ledger or proven base history,
+	// and stamped prior_head_sha + head_advance_verified on
 	// the row. For a decomposed parent whose only head is a fan-in integration
 	// commit the stamp is recorded for the acceptance walk and no fix-up
 	// expectation exists yet. FALSE for every other vouch, which stays
 	// membership-only; RecordedHeadAdvanceNote says why.
 	RecordedHeadAdvanced bool `json:"recorded_head_advanced"`
 	// RecordedHeadAdvanceNote, when non-empty, names why the recorded head did
-	// not advance and the remedy (vouch an intermediate commit first, re-vouch
-	// naming the live pull-request head, re-vouch once the forge or audit chain
-	// is readable or the probe deadline is not hit, or use
-	// fishhawk_rebase_run_branch for a base merge). Empty when
-	// RecordedHeadAdvanced is true.
+	// not advance and how to proceed. Absent on a verified advance.
 	RecordedHeadAdvanceNote string `json:"recorded_head_advance_note,omitempty"`
 }
 
@@ -170,19 +166,17 @@ type vouchCommitResponse struct {
 // fails closed the way the rebase verb does — skip the publish, never stamp
 // the check at an unverified sha.
 //
-// What did NOT change: the RECORD stays unverified for any well-formed full
-// sha. The operator_commit_vouched append and the 200 are recorded for a
-// matching and a non-matching full sha alike, the ADR-035 escape hatch is
-// untouched, and vouching a wrong sha still un-wedges nothing. No new error
-// code (the non-full refusal reuses validation_failed).
+// The declaration alone attributes the full SHA. A failed proof leaves
+// that membership intact and cannot repair a missed edge or past pin.
 //
 // THE VERIFIED HEAD ADVANCE (#4856, recorded against ADR-035). Before the
 // append the handler runs the read-only probeVouchHeadAdvance, bounded by its
 // own vouchHeadAdvanceProbeTimeout: when the server verifies that the vouched
 // commit IS the run's live pull-request head (read through the publish bound's
 // ladder before the compares and re-read after them), the forge proves it is a
-// fast-forward of the run's recorded head, and every commit between them is
-// already run lineage, the row ALSO carries prior_head_sha and
+// fast-forward of the run's recorded head, and every intermediate is in
+// the closure ledger or proved on a decomposed parent's independently
+// established base, the row ALSO carries prior_head_sha and
 // head_advance_verified:true (auditcomplete.VouchPriorHeadSHAField /
 // VouchHeadAdvanceVerifiedField). Those two keys are what the recorded head
 // walk (walkRecordedBaseMerges) reads, so a later fix-up's
@@ -197,9 +191,8 @@ type vouchCommitResponse struct {
 // vouches, so a commit present only through an unverified vouch never lets a
 // later vouch verify (vouchClosureLedger). The outcome is reported on
 // recorded_head_advanced / recorded_head_advance_note. The probe never fails
-// the vouch: an expired deadline is a non-advance note. Its newest live-head
-// read is reused by the audit-check publish bound below, which reads the pull
-// request itself only when the probe did not.
+// the vouch. Expiry yields a non-advance note. Only a verified ledger-only
+// advance can supply the publish bound without a post-append refresh.
 func (s *Server) handleVouchCommit(w http.ResponseWriter, r *http.Request) {
 	id := IdentityFrom(r.Context())
 	if id.IsAnonymous() {
@@ -322,7 +315,7 @@ func (s *Server) handleVouchCommit(w http.ResponseWriter, r *http.Request) {
 		"reason":               reason,
 	}
 	if adv.Verified {
-		payloadFields[auditcomplete.VouchPriorHeadSHAField] = adv.PriorHeadSHA
+		payloadFields[auditcomplete.VouchPriorHeadSHAField] = adv.proof.Prior
 		payloadFields[auditcomplete.VouchHeadAdvanceVerifiedField] = true
 	}
 	payload, _ := json.Marshal(payloadFields)
@@ -365,15 +358,14 @@ func (s *Server) handleVouchCommit(w http.ResponseWriter, r *http.Request) {
 	// reconciler heal cannot recover it (it uses the same operator-vouched-blind
 	// head resolution), so re-invoking fishhawk_vouch_commit is the sanctioned
 	// idempotent retry (condition 1c): the publisher dedups on success, so a
-	// re-vouch re-posts exactly the dropped check and no-ops once it is live.
+	// repeat at the same authorized head retries the dropped check and
+	// no-ops once it is live.
 	//
 	// THE PUBLISH BOUND (E64.26 / #3129). The re-post is stamped ONLY at the
 	// run's OWN live pull-request head. Without it an operator carrying
 	// write:stages could name any commit in the repository — including the head
 	// of an unrelated PR — and have this run's recomputed check state stamped
-	// there. The three arms below run AFTER the append, so they can only affect
-	// WHERE the check is posted: the record is already durable and the 200 is
-	// byte-identical for a matching and a non-matching sha.
+	// there. Publication runs after the append and cannot change the edge.
 	if adv.Verified {
 		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelInfo,
 			"vouch-commit: verified fast-forward vouch advanced the recorded head",
@@ -395,75 +387,105 @@ func (s *Server) handleVouchCommit(w http.ResponseWriter, r *http.Request) {
 	// PR head we would never publish to would newly warn on every dev vouch.
 	// publishAuditCheckWithOptions already returns (false, nil) here.
 	if s.auditCheckPublisher != nil {
-		// Reuse the probe's newest live-head read (#4856) so the vouch makes no
-		// extra pull-request read; read here only when the probe never read the
-		// head or its read failed (its deadline may have cut it short).
-		liveHead, headErr := adv.LiveHead, adv.LiveHeadErr
-		if !adv.LiveHeadRead || headErr != nil {
-			liveHead, headErr = s.resolveVouchPublishHead(r.Context(), runRow)
+		// Only a completed ledger-only proof can supply the publish bound.
+		// A failed probe or a base proof requires a new observation AFTER
+		// append, with its own deadline independent of the probe's.
+		liveHead := adv.proof.LastPR.HeadSHA
+		var headErr error
+		if !adv.Verified || adv.proof.Base.Decision != "" {
+			refresh, cancel := context.WithTimeout(r.Context(), vouchHeadAdvanceProbeTimeout)
+			liveHead, headErr = s.vouchPublishHead(refresh, adv.lookup)
+			if refresh.Err() != nil {
+				headErr = errors.New("the pull request refresh expired or was cancelled")
+			}
+			cancel()
 		}
+		const skipped = "The vouch is recorded, but the fishhawk_audit_complete check was NOT re-posted. "
 		switch {
+		case r.Context().Err() != nil:
+			resp.AuditCheckRepublishWarning = skipped + "The request ended before publication. Confirm the same authorized live head before retrying."
 		case headErr != nil:
-			// FAIL CLOSED, mirroring the rebase verb: an unresolvable head is
-			// never a licence to stamp the check at an unverified sha.
-			resp.AuditCheckRepublishWarning = "the vouch is recorded and durable, but the fishhawk_audit_complete check was NOT re-posted: the run's live pull-request head could not be resolved, and publishing at an unverified commit is refused (" + headErr.Error() + "); re-invoke fishhawk_vouch_commit once the pull request is readable"
+			resp.AuditCheckRepublishWarning = skipped + "The live pull-request head could not be resolved (" + headErr.Error() + "). Confirm the same authorized live head before retrying."
 		case !shaEqualsHead(sha, liveHead):
-			// MISMATCH. Name BOTH shas so the operator can see what was vouched
-			// versus what is live. An abbreviated sha no longer reaches this arm
-			// (refused above, #4435); it is a well-formed full sha naming some
-			// other commit.
-			resp.AuditCheckRepublishWarning = "the vouch IS recorded and durable, but the fishhawk_audit_complete check was NOT re-posted: the vouched commit " + sha + " is not the run's live pull-request head " + liveHead + ", and the check is only ever stamped on the run's own head (#3129); re-invoke fishhawk_vouch_commit naming the live head to re-post the check"
+			resp.AuditCheckRepublishWarning = skipped + "The vouched commit " + sha + " differs from the live pull-request head " + liveHead + ". Stop and review the head change before proceeding."
 		default:
 			republished, pubErr := s.recomputeAndPublishAuditCompleteAtHead(r.Context(), runID, sha)
 			resp.AuditCheckRepublished = republished
 			if pubErr != nil {
-				resp.AuditCheckRepublishWarning = "the vouch is recorded and durable, but re-posting the fishhawk_audit_complete check at the vouched commit failed; the required check may be absent from the merge head — re-invoke fishhawk_vouch_commit to retry the re-post: " + pubErr.Error()
+				resp.AuditCheckRepublishWarning = skipped + "Publication failed. Retry fishhawk_vouch_commit only after confirming the same authorized live head."
 			}
 		}
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
-// shaEqualsHead reports whether a vouched sha names the same commit as the
-// run's live pull-request head. The compare is a case-insensitive FULL-string
-// compare on the trimmed spellings: forge shas are lowercase hex, so folding
-// case only tolerates an operator pasting mixed case and can never widen the
-// bound past the run's own head. An ABBREVIATED sha never reaches this compare
-// (handleVouchCommit refuses it, #4435), and the full-string compare stays as
-// defense in depth: it does not match by prefix.
+// Both inputs are full object IDs. Only operator input is ever trimmed.
 func shaEqualsHead(vouched, liveHead string) bool {
-	return strings.EqualFold(strings.TrimSpace(vouched), strings.TrimSpace(liveHead))
+	return strings.EqualFold(vouched, liveHead)
 }
 
-// resolveVouchPublishHead resolves the run's own live pull-request head sha,
-// which is the ONLY commit the vouch's audit-complete re-post may be stamped
-// at (E64.26 / #3129). It mirrors the determinability ladder the rebase verb
-// already uses (rebase_branch.go) rather than inventing a second one, and
-// every rung returns an ERROR — there is no empty-string-means-ok result, so a
-// caller cannot fall through to publishing on an uncertain read. It performs
-// NO writes.
-func (s *Server) resolveVouchPublishHead(ctx context.Context, runRow *run.Run) (string, error) {
-	if runRow == nil || runRow.InstallationID == nil || *runRow.InstallationID == 0 {
-		return "", errors.New("run has no installation to read its pull request")
+// Pin the installation, repository and PR number once for both proof
+// snapshots and publication. A number in a query or fragment cannot select
+// a different PR from the one named by the path.
+type vouchPRLookup struct {
+	target  vouchProofTarget
+	failure vouchProofDecision
+}
+
+func (s *Server) vouchLookup(row *run.Run) vouchPRLookup {
+	if row == nil || row.InstallationID == nil || *row.InstallationID == 0 {
+		return vouchPRLookup{failure: vouchNoInstallation}
 	}
-	scope := forge.FromGitHubInstallationID(*runRow.InstallationID)
-	repo, err := parseRepoOwnerName(runRow.Repo)
+	repo, err := parseRepoOwnerName(row.Repo)
 	if err != nil {
-		return "", errors.New("run repo is unparseable: " + err.Error())
+		return vouchPRLookup{failure: vouchBadRepo}
 	}
-	prNumber := parsePRNumberFromURL(runRow.PullRequestURL)
-	if prNumber <= 0 {
-		return "", errors.New("run has no tracked pull request")
+	number := parsePRNumberFromURL(row.PullRequestURL)
+	// GitHub preserves repository case but ignores it for ledger and publish lookups.
+	urlRepo, ok := vouchTrackedPRRepo(row.PullRequestURL, number)
+	if !ok || !strings.EqualFold(urlRepo, row.Repo) {
+		return vouchPRLookup{failure: vouchPRMismatch}
 	}
+	target := vouchProofTarget{Scope: forge.FromGitHubInstallationID(*row.InstallationID), Repo: repo, Number: number}
 	if s.cfg.GitHub == nil {
-		return "", errors.New("no GitHub client is wired to read the pull request")
+		return vouchPRLookup{target: target, failure: vouchNoClient}
 	}
-	pr, err := s.cfg.GitHub.GetPullRequest(ctx, scope, repo, prNumber)
-	if err != nil {
-		return "", errors.New("read live pull request head failed: " + err.Error())
+	return vouchPRLookup{target: target}
+}
+
+func (s *Server) readVouchPR(ctx context.Context, target vouchProofTarget) (*forge.PullRequest, error) {
+	return vouchPRResult(s.cfg.GitHub.GetPullRequest(ctx, target.Scope, target.Repo, target.Number))
+}
+
+// Only fixed resolution errors may appear in a publication warning.
+func vouchPRResult(pr *forge.PullRequest, err error) (*forge.PullRequest, error) {
+	if err != nil || pr == nil {
+		return nil, errors.New("read live pull request head failed")
 	}
 	if strings.TrimSpace(pr.HeadSHA) == "" {
-		return "", errors.New("the pull request returned an empty head sha")
+		return nil, errors.New("the pull request returned an empty head sha")
+	}
+	return pr, nil
+}
+
+// resolveVouchPublishHead is also the live-head bound for settlement (#5217).
+func (s *Server) resolveVouchPublishHead(ctx context.Context, row *run.Run) (string, error) {
+	return s.vouchPublishHead(ctx, s.vouchLookup(row))
+}
+
+func (s *Server) vouchPublishHead(ctx context.Context, lookup vouchPRLookup) (string, error) {
+	if lookup.failure == vouchPRMismatch {
+		return "", errors.New("run has no tracked pull request with a consistent identity")
+	}
+	if lookup.failure != "" {
+		return "", errors.New(vouchReasons[lookup.failure])
+	}
+	pr, err := s.readVouchPR(ctx, lookup.target)
+	if err != nil {
+		return "", err
+	}
+	if !isDeployCommitSHA(pr.HeadSHA) {
+		return "", errors.New("the pull request returned a malformed head sha")
 	}
 	return pr.HeadSHA, nil
 }

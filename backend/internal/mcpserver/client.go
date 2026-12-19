@@ -5380,7 +5380,7 @@ type vouchCommitRequest struct {
 // VouchCommitResult mirrors the backend's vouch-commit 200 body
 // (server/vouch.go vouchCommitResponse): the recorded declaration, the
 // audit-check re-post outcome (E64.14 / #3109, #3129) and whether the vouch
-// advanced the run's recorded fix-up head (#4856).
+// advanced the run's recorded head (#4856, #5951).
 type VouchCommitResult struct {
 	RunID      string `json:"run_id"`
 	VouchedSHA string `json:"vouched_sha"`
@@ -5390,12 +5390,12 @@ type VouchCommitResult struct {
 	AuditCheckRepublished bool `json:"audit_check_republished"`
 	// AuditCheckRepublishWarning names why the re-post did not land.
 	AuditCheckRepublishWarning string `json:"audit_check_republish_warning,omitempty"`
-	// RecordedHeadAdvanced reports whether the server verified the vouched
-	// commit as the run's live pull-request head and a fast-forward of the
-	// recorded head whose new commits are all run lineage, so the next fix-up
-	// expects the vouched commit (a decomposed parent with only a fan-in
-	// integration head has no fix-up expectation; the advance is recorded for
-	// the acceptance walk).
+	// RecordedHeadAdvanced reports a verified fast-forward to the live PR
+	// head. Intermediates must be in the closure ledger or, for a decomposed
+	// parent's hand base merge, proved against the base independently named
+	// by system fan-in. Only the observed prior and vouched head are bound.
+	// Acceptance and fix-up can follow that edge from the prior. Fan-in
+	// alone seeds only acceptance.
 	RecordedHeadAdvanced bool `json:"recorded_head_advanced"`
 	// RecordedHeadAdvanceNote names why the recorded head did not advance and
 	// the remedy.

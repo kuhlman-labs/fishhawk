@@ -117,10 +117,11 @@ Mechanics:
   shared `lineageVouchedSHAField` constant — an alias of
   `auditcomplete.VouchedSHAField`, as `CategoryOperatorCommitVouched` is
   of `auditcomplete.CategoryOperatorCommitVouched`; auditcomplete owns
-  the literals because it cannot import this package).
-- The entry has TWO membership readers, and the union flows to BOTH
-  ledgers (a third reader, the recorded fix-up head walk, reads only a
-  server-verified row's advance keys; see § FIX-UP BASE, VERIFIED VOUCH):
+  the literals because it cannot import this package). Only a verified
+  advance adds `prior_head_sha` and `head_advance_verified: true`. The
+  fix-up and acceptance walks consume that pair as described under
+  **VERIFIED VOUCH** below.
+- The entry has two membership readers.
   - `lineage.go::buildReportedHeadLedger` unions vouched SHAs
     (`lineageVouchLedgerCategory`, read via `addVouchedSHAs` from the
     `vouched_sha` field — parallel to `addReportedHeads`/`head_sha`) into
@@ -181,50 +182,26 @@ Mechanics:
   the vouch's success but its outcome is REPORTED on the response
   (`audit_check_republished` / `audit_check_republish_warning`), NOT
   swallowed — the merge reconciler's heal (`RepublishAuditCheck`) uses
-  the SAME operator-vouched-blind head resolution and so cannot retry it,
-  which is why the failure is surfaced and why re-invoking the vouch is
-  the sanctioned idempotent retry (the publisher's dedup cache records
-  only successes, so a re-vouch re-posts exactly the dropped check and
-  no-ops once it is live). The sanctioned route out of a base advance is
-  now `fishhawk_rebase_run_branch` (E64.23 / #3125, below), which has the
-  RUNNER advance its own branch. Operator-resolve-then-vouch survives ONLY
-  as the fallback for a CONFLICTING base merge once the bounded
-  agent-driven conflict-resolution pass that verb now authorizes
-  (202, ceiling 1 — E64.62 / #3202, below) has been REFUSED or was never
-  startable, at which point it fails closed (`rebase_conflict`).
-
-- **The re-post is BOUND to the run's own live PR head (E64.26 /
-  #3129).** Read this together with the fail-closed invariant below —
-  the two properties are deliberately different. The RECORD is unverified
-  and unbounded: any well-formed full sha the operator names is appended
-  (canonicalized to lowercase) and the response is a 200. The PUBLISH is bounded: before republishing, the handler
-  resolves the run's live pull-request head via
-  `resolveVouchPublishHead` — the same determinability ladder
-  `rebase_branch.go` uses (installation → `parseRepoOwnerName` →
-  `parsePRNumberFromURL` → `GetPullRequest` → non-empty head sha, every
-  rung an ERROR, never an empty-string-means-ok) — and stamps the check
-  ONLY when the vouched sha equals that head (`shaEqualsHead`, a
-  case-insensitive FULL-string compare on the trimmed spellings; an
-  ABBREVIATED sha never reaches it, being refused at vouch time, #4435). A
-  MISMATCH skips the publish and reports it on
-  `audit_check_republish_warning` naming BOTH shas; an UNRESOLVABLE head
-  fails closed the same way, naming the resolution failure. The check is
-  NEVER posted at an unverified sha. Arm ORDERING is load-bearing: a nil
-  `auditCheckPublisher` (dev/CLI posture) is checked FIRST and keeps its
-  silent, warning-free skip, so a dev vouch is not newly warned about a
-  check it was never going to post. Without the bound an operator
-  carrying `write:stages` could have this run's recomputed check state
-  stamped onto ANY commit in the repository — including the head of an
-  unrelated pull request (the widening #3129 records).
-  - **Residual, stated honestly**: the bound narrows WHERE the check is
-    stamped, not what a vouch MEANS. An operator can still record a
-    declaration for any sha, and the ledger union it feeds is unchanged
-    — this is not a validity check on the vouched commit.
+  the same reported-head resolution and can miss the operator push.
+  Retry a failed post only after confirming the same authorized live
+  head, even if the edge already exists. The publisher deduplicates
+  successes. During acceptance a pending check can heal on settlement
+  (#5217).
+- **Publication is independent of advancement (#3129, #5951).** With no
+  publisher the handler skips the publication read and warning. Otherwise
+  only a verified ledger-only probe can reuse its final PR read. After
+  every base-proof attempt and every unverified probe, the handler
+  refreshes the same tracked PR after append under a fresh five-second
+  deadline within the request. A matching full SHA (case-insensitive)
+  permits publication even for a membership-only declaration. A read
+  failure, malformed head, timeout or cancellation skips publication with
+  a warning. A mismatch names both SHAs. None changes the durable row.
+  These observations cannot prevent a push after the final read.
 
 Invariants:
 
 - **Fail-closed preserved**: the handler records the declaration as the
-  canonical full sha without verifying the SHA exists on the branch, so an
+  canonical full SHA even if the probe cannot verify it on the branch. An
   UN-vouched foreign commit still fails category-B and still blocks
   resolution. A vouch read error sets `complete=false` (the ledger
   fails open at detection, matching the head-category contract).
@@ -485,10 +462,10 @@ commit to the ADR-035 ledger, but `fixup_expected_head_sha` was resolved from
 the reported-head categories only, so after a rebase the runner refused every
 operator fix-up with `fixup_base_mismatch` (category C, run 3fa73698).
 `prompt.go::resolveFixupExpectedHeadSHA` now seeds at the newest reported head
-(unchanged, via `newestReportedHead`) and
+(by timestamp, then sequence, via `newestReportedHead`) and
 `fixup_expected_head.go::advanceFixupHeadThroughBaseMerges` walks the run's
-`branch_rebased` / `branch_reset` rows recorded AFTER the seed (chain
-`Sequence` above the seed's), in audit-sequence order
+`branch_rebased`, `branch_reset` and `operator_commit_vouched` rows after
+the seed (chain `Sequence` above the seed's), in audit-sequence order
 (`walkRecordedBaseMerges`). A `branch_rebased` row advances the head to its
 `merge_commit_sha` only when it is a clean advance under the shared ADR-112
 predicate `isCleanAdvance` (a merge performed, `new_head_sha` == merge commit,
@@ -502,7 +479,8 @@ parents [prior head, base tip] prove the merge carries none. A `branch_reset`
 row moves the head to its `reset_to_sha` when that sha is already on the
 walked chain; a reset anywhere else (or an undecodable reset row) RE-SEEDS the
 walk (head = seed, walked chain = {seed}) and the walk continues, so a later
-row from the seed still applies (#4856). A failed read of either category WARNs and resolves the SEED, never ""
+row from the seed still applies (#4856). A failed read of any walk category
+WARNs and resolves the SEED, never ""
 (which would switch the runner to its checkout-only path); with no reported
 head the field stays "" (a rebase alone never invents a head).
 `acceptance_expected_head_sha` now walks the same clean advances through its
@@ -516,59 +494,82 @@ rebase handler; also asserts the acceptance resolver names the merge commit),
 (`fixup_expected_head_test.go`) and the Postgres + MCP e2e
 `integration/mcp::TestE2E_Fixup_ExpectedHeadAdvancesThroughRecordedRebase`.
 
-**VERIFIED VOUCH (#4856, recorded against ADR-035; no separate ADR).** A
-vouch used to be membership-only, so after an operator remediation commit the
-next fix-up died `fixup_base_mismatch` while `fishhawk_reset_run_branch`
-already called the vouched tip the last run-authored HEAD. A server-verified
-fast-forward vouch is now an ADR-112-style step in the recorded walk; any
-other vouch stays membership-only. Before recording, `vouch.go` runs the
-read-only `vouch_head_advance.go::probeVouchHeadAdvance`, bounded by its own
-`defaultVouchHeadAdvanceProbeTimeout` (5s): an expired deadline is a
-non-advance note and the three-key row is still recorded, so a hanging forge
-never outlasts the caller's deadline and drops the vouch. The prior is the
-head BOTH recorded walks resolve (`vouchPriorHead`: the strict
-`recordedFixupHead`, and the `acceptanceHeadSeed` seed walked over the same
-rows; a disagreement records the vouch unverified, and a decomposed parent
-with only an integration seed uses that seed, which the acceptance walk reads
-once #4874 lands; such a parent has no fix-up expectation, so
-`fixup_expected_head_sha` stays empty and the runner keeps its checkout-only
-path). A prior that is not a full commit id (`isDeployCommitSHA`; a reported
-`head_sha` need only be non-empty) never reaches the forge, and notes render
-it through `formatReportedHeadObjectID`. The vouched commit must be the run's
-LIVE pull-request head (the Captain's 2026-11-14 ruling), resolved through the
-publish bound's ladder (`resolveVouchPublishHead`) before the compares and
-re-read after them, so a push during the probe refuses the stamp; the publish
-bound reuses that read. The vouch verifies only when
-`compare(vouched...prior)` is empty (a fast-forward; a history rewrite is
-never admitted), `compare(prior...vouched)` is non-empty and below the
-250-commit cap, and every commit between them is in `vouchClosureLedger`.
-That ledger is TRANSITIVELY CLOSED: it counts run-reported pushes, the merge
-commits of clean `branch_rebased` rows, fan-in integration merges and EARLIER
-verified vouches only, so a commit present only through an unverified vouch
-never lets a later vouch verify. A verified row also carries
-`prior_head_sha` and `head_advance_verified: true`
-(`auditcomplete.VouchPriorHeadSHAField` / `VouchHeadAdvanceVerifiedField`);
-`walkRecordedBaseMerges` advances to its `vouched_sha` only when
-`isVerifiedVouchAdvance` holds AND its prior is the head walked so far, and
-puts the vouched sha on the walked chain so a later reset to it stays there.
-`fixupHeadWalkCategories` adds `operator_commit_vouched` to the fix-up walk;
-the acceptance walk (`acceptanceBaseMergeRows`) does not read vouch rows until
-#4874 adds them. Commits are immutable and the chain append-only, so the stamp
-cannot go stale; a push or rebase between the probe and the append either
-re-seeds the walk or makes the stamped prior differ from the walked head, and
-the walk skips the vouch. No row ends the walk early (an unanchored reset
-re-seeds it), so a stamp whose prior is the head the walk resolved at probe
-time is always reached and `recorded_head_advanced` never reports an advance
-the walk does not apply: after "reported head H; legacy vouch V; reset to V"
-(reset picks the legacy-vouched V), re-vouching V stamps H→V and every reader
-answers V. LIMIT: a vouch recorded before #4856 carries no
-advance keys and never advances (re-vouch it), and on a run whose legacy vouch
-of V is followed by a `branch_rebased` row from V to M, re-vouching V ends the
-walk at V, not M, because the rebase row was walked before the re-vouch; the
-exit is to move the branch back to V and run `fishhawk_rebase_run_branch`
-again from it, whose clean row from V walks through to the new merge
-(`TestWalkRecordedBaseMerges` rows `(C7)` and `(C7 exit)`). Pinned by the
-`(1)`-`(11)` vouch rows of `TestWalkRecordedBaseMerges`,
+**VERIFIED VOUCH (#4856, #4874, #5951).** Before the single audit append,
+`probeVouchHeadAdvance` has five seconds to prove a fast-forward from the
+walked prior P to a distinct live head V. Both seeded walks must agree.
+Acceptance seeds by sequence, including integration commits. Fan-in alone
+gives no strict fix-up expectation. A later `fixup_pushed` can seed both.
+
+- Pin the installation, repository and positive PR number from the run.
+  The parsed URL path must agree with that repository and number. A query
+  or fragment cannot select another PR. Require V on the first and last
+  PR reads, an empty successful `V...P` and a positive `P...V`. Each
+  forward range must have fewer than 250 unique full IDs of the same
+  width, include its tip and exclude P. Object IDs compare without regard
+  to case. Preserve the original spelling of P for replay.
+- With a complete `vouchClosureLedger` covering every intermediate, two
+  PR reads and two compares suffice. Only reported pushes, recorded clean
+  merges, fan-in integration merges and earlier verified vouches count.
+  Membership alone cannot close a gap.
+- Only a gap can trigger `proveVouchBaseMerge`. V must have exactly the
+  ordered parents `[P, B]` with B in `P...V`. Only a decomposed parent
+  with minted children can supply independent evidence. Its system
+  `slices_integrated` or `integration_commit_recorded` (`kind=base_fold`)
+  records must establish one case-exact base ref and consolidated branch.
+  Historical `base_sha` values may differ. They cannot establish today's
+  tip. Ordinary slice merges provide no base. Opening and rebase history
+  can veto the proof but cannot supply it.
+- Both PR snapshots must match the expected head repository, consolidated
+  branch and independent target exactly, including case. Read the trusted
+  ref to pin T. Require B itself and every uncovered intermediate positively
+  in `P...T`, even if B is already attributed. B may be an older ancestor
+  of T. Recheck T before the final PR read and check cancellation before
+  success. Never infer ancestry from missing history or add base IDs to
+  either ledger. Missing, partial or conflicting evidence can therefore
+  refuse a legitimate hand merge, including after adoption or resume.
+  Standalone runs and children have only the ordinary ledger path.
+
+A successful append returns 200. Only `recorded_head_advanced=true` with
+the corresponding `operator_commit_vouched` row (`prior_head_sha=P`,
+`vouched_sha=V`, `head_advance_verified: true`) confirms the observed P → V
+edge. It binds only those IDs. Both walks apply it only at P, then follow
+later clean rebases with matching priors. Acceptance verdicts retain their
+dispatch cutoff even when a current prompt moves ahead. A refusal keeps
+the three membership keys and returns `recorded_head_advance_note`.
+If V is already recorded, check the earlier response and matching audit row.
+A later vouch or rebase cannot fill a missed edge, change a past pin or
+revoke a stamp. Reset can refuse an attributed tip.
+
+**Operator procedure.** Prefer `fishhawk_rebase_run_branch` for future
+updates. Keep the bounded conflict-resolution pass (202, ceiling one,
+#3202) first. Manual conflict resolution followed by vouch is the fallback
+only when that pass was refused or could not start. Never hand-merge a
+union of slices and vouch it (#5215). Use child redrive, resume or a
+parent fix-up for slice work.
+
+1. For a legitimate consolidated base merge already pushed, pause writes.
+   Read `fishhawk_get_gate_view`, wait for delegated fix-ups to settle,
+   refresh the gate and confirm P and live V. Inspect the exact tree for
+   arbitrary edits and conflict resolutions. Vouch V before another push
+   or server rebase. An intermediate can only be verified while live.
+2. Check the exact response and audit edge above, then the recorded head.
+   The gate view alone cannot confirm the edge. Check publication
+   separately. Retry proof only after transient recovery at unchanged P
+   and V. On missing proof, disagreement, foreign history, a suspect
+   stamp or any head change, hold dispatch, approval and merge. Preserve
+   refs, audit sequences, logs and checks for reviewed recovery or a fresh run.
+3. A vouch starts no review or acceptance pass. Only after confirming the
+   edge, an already-up-to-date rebase can request verification. Check the
+   actual candidate SHA and require the applicable ADR-090 D8 Amendment 1
+   and ADR-093 queue passes. Stop if the head changes. The voucher is a
+   change author and the vouch breaks ADR-112 approval carry-forward.
+   Follow the MCP `approval_note` and recheck the gate before approval.
+   Push, vouch, wait for green checks, obtain fresh independent approval,
+   then merge.
+
+`TestFixupPrompt_HandBaseMergeThenRebases` exercises the signed prompt and
+both readers across the vouch and two real advances. Other coverage includes
+the `(1)`-`(11)` vouch rows of `TestWalkRecordedBaseMerges`,
 `TestResolveFixupExpectedHeadSHA_AdvancesThroughVerifiedVouch` (the REAL
 vouch handler; also asserts `resolveLastRunAuthoredHead` agrees),
 `..._UnverifiedVouchKeepsRecordedHead`, `..._VouchReadErrorKeepsRecordedHead`,

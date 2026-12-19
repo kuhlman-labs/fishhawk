@@ -2805,6 +2805,58 @@ func TestMergeRun_OperatorVouchedBaseMergeNeedsPass(t *testing.T) {
 	})
 }
 
+// A verified P → V proves ancestry only. Both parents edited widget.go and
+// V carries the operator's resolution. The wrong-head pass covers a different
+// tree with only the first base commit, so V still introduces the second.
+func TestMergeRun_HandBaseMergeEdgeStillNeedsPass(t *testing.T) {
+	graph := newCommitGraph()
+	graph.commit(mcvGatedHead, nil, "widget.go")
+	graph.commit(mcvBaseCommit1, nil, "other.go")
+	graph.commit(mcvBaseCommit2, []string{mcvBaseCommit1}, "widget.go")
+	graph.commit(mcvNewerVerified, []string{mcvGatedHead, mcvBaseCommit1})
+	graph.commit(mcvHead, []string{mcvGatedHead, mcvBaseCommit2}, "widget.go")
+	for _, tc := range []struct{ name, passed string }{
+		{"no-pass", ""},
+		{"old-pass", mcvGatedHead},
+		{"wrong-head-pass", mcvNewerVerified},
+		{"passed-at-head", mcvHead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newMCGateFixture(t, mcvUndelegatedSpecYAML)
+			g.gh.compares = vouchedBaseMergeCompares()
+			graph.mu.Lock()
+			g.gh.compares[compareKey(mcvNewerVerified, mcvHead)] = graph.onlyInLocked(mcvHead, mcvNewerVerified)
+			graph.mu.Unlock()
+			g.appendRow(nil, "fixup_pushed", map[string]any{"head_sha": mcvGatedHead})
+			if tc.passed == mcvGatedHead {
+				g.seedVerdict(tc.passed, mergeCandidateResultPassed)
+			}
+			g.appendRow(nil, CategoryOperatorCommitVouched, map[string]any{
+				"run_id": g.runID.String(), "vouched_sha": mcvHead, "reason": "resolved widget.go conflict",
+				"prior_head_sha": mcvGatedHead, "head_advance_verified": true,
+			})
+			if tc.passed != "" && tc.passed != mcvGatedHead {
+				g.seedVerdict(tc.passed, mergeCandidateResultPassed)
+			}
+
+			w := g.post(t)
+			t.Logf("pass=%s HTTP %d verdicts=%d dispatches=%d head=%s", tc.passed, w.Code, len(mergeVerdictRows(g.au)), g.merger.called, g.merger.gotHead)
+			if tc.passed == mcvHead {
+				g.assertAdmitted(t, w)
+				if g.merger.gotHead != mcvHead {
+					t.Errorf("dispatched head = %q, want verified candidate %s", g.merger.gotHead, mcvHead)
+				}
+				return
+			}
+			env := g.assertRefused(t, w, http.StatusConflict, mergeCodeCandidateUnverified)
+			d := env.Error.Details
+			if d["cause"] != mergeCandidateCauseBaseAdvance || d["verify_state"] != mergeCandidateStateUnverified || d["head_sha"] != mcvHead {
+				t.Errorf("details = %v, want unverified base_advance at %s", d, mcvHead)
+			}
+		})
+	}
+}
+
 // TestMergeRun_MergeCandidate_InFlightRefused pins the in-flight arm: a live
 // trigger for the head is merge_candidate_unverified naming the stage and
 // fishhawk_await_stage.
