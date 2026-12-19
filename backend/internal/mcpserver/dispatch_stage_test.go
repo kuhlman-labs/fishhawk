@@ -169,6 +169,20 @@ func captureAllArgv(t *testing.T) *[][]string {
 	return calls
 }
 
+// Capture the detached argv without starting a reaper that could observe
+// the next park. Both calls must use the same backend URL as well as IDs.
+func captureParityArgv(t *testing.T) *[][]string {
+	t.Helper()
+	calls := captureAllArgv(t)
+	saved := dispatchSpawnDetached
+	dispatchSpawnDetached = func(_ string, argv, _ []string, _, _ string, _ detachedFailureReporter, _ detachedStageStateProbe) (string, error) {
+		*calls = append(*calls, append([]string(nil), argv...))
+		return "/dev/null", nil
+	}
+	t.Cleanup(func() { dispatchSpawnDetached = saved })
+	return calls
+}
+
 // TestDispatchStage_ArgvParity_PlanStage asserts the dispatched argv is
 // byte-identical to fishhawk_run_stage's for the SAME plan-stage input (shared
 // composeRunnerArgv) AND carries the plan-only --plan-out flag (approval
@@ -176,7 +190,7 @@ func captureAllArgv(t *testing.T) *[][]string {
 func TestDispatchStage_ArgvParity_PlanStage(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
-	calls := captureAllArgv(t)
+	calls := captureParityArgv(t)
 
 	runID := uuid.New()
 	stageID := uuid.New()
@@ -188,6 +202,8 @@ func TestDispatchStage_ArgvParity_PlanStage(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("dispatchStage: %v", err)
 	}
+	// Use an independent park for the blocking launch with identical IDs.
+	seedStageOfType(fb, runID, stageID, "plan", "pending")
 	if _, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID: runID.String(), Workflow: "feature_change", Stage: "plan",
 		WorkingDir: "/tmp/checkout", GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
@@ -218,31 +234,7 @@ func TestDispatchStage_ArgvParity_PlanStage(t *testing.T) {
 // fishhawk_dispatch_stage returns a tool error and spawns NO runner — an unmarked
 // spawn would recreate the ambiguity #1912 removes.
 func TestDispatchStage_HostDispatchMarkerFails_NoSpawn(t *testing.T) {
-	fb, srv := newFakeBackend(t)
-	r := newResolver(srv, nil)
-	calls := captureAllArgv(t)
-
-	runID := uuid.New()
-	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "awaiting_host_dispatch")
-	fb.hostDispatchStatus = http.StatusConflict // the marker 4xx -> fail closed
-
-	_, _, err := r.dispatchStage(context.Background(), nil, DispatchStageInput{
-		RunID: runID.String(), Workflow: "feature_change", Stage: "implement",
-		GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
-	})
-	if err == nil {
-		t.Fatal("expected a fail-closed error when the host-dispatch marker 4xxes")
-	}
-	if !strings.Contains(err.Error(), "host-dispatch marker") || !strings.Contains(err.Error(), "NOT spawning") {
-		t.Errorf("error should name the fail-closed marker; got %v", err)
-	}
-	if len(*calls) != 0 {
-		t.Fatalf("runner spawned despite a failed host-dispatch marker: %v (must fail closed)", *calls)
-	}
-	if n := fb.hostDispatchCalledByID[stageID]; n != 1 {
-		t.Errorf("host-dispatch marker called %d times, want 1 (attempted once, then fail-closed)", n)
-	}
+	checkManualMarkerFailure(t, "fishhawk_dispatch_stage")
 }
 
 // TestDispatchStage_ArgvParity_ImplementStage asserts byte-identical argv for
@@ -251,7 +243,7 @@ func TestDispatchStage_HostDispatchMarkerFails_NoSpawn(t *testing.T) {
 func TestDispatchStage_ArgvParity_ImplementStage(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
-	calls := captureAllArgv(t)
+	calls := captureParityArgv(t)
 
 	runID := uuid.New()
 	stageID := uuid.New()
@@ -264,6 +256,8 @@ func TestDispatchStage_ArgvParity_ImplementStage(t *testing.T) {
 	if _, _, err := r.dispatchStage(context.Background(), nil, in); err != nil {
 		t.Fatalf("dispatchStage: %v", err)
 	}
+	// Use an independent park for the blocking launch with identical IDs.
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
 	if _, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID: in.RunID, Workflow: in.Workflow, Stage: in.Stage,
 		GitHubRepo: in.GitHubRepo, BaseBranch: in.BaseBranch, PushAndOpenPR: in.PushAndOpenPR,
@@ -851,6 +845,8 @@ func TestDispatchStage_ReaperReportsSpawnFailure(t *testing.T) {
 	gotCh := make(chan reapFailureRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/host-dispatch"):
+			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: true, StageState: "dispatched"})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reap-failure"):
 			var b reapFailureRequest
 			_ = json.NewDecoder(r.Body).Decode(&b)
@@ -2047,6 +2043,9 @@ func noPRGuardBackend(t *testing.T, runID, stageID uuid.UUID, decomposedFrom *st
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/host-dispatch"):
+			posts++
+			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: true, StageState: "dispatched"})
 		case r.Method == http.MethodPost:
 			posts++
 			w.WriteHeader(http.StatusOK)
@@ -2171,6 +2170,8 @@ func TestDispatchStage_NoPRRunnerRefusal_SettlesCategoryC(t *testing.T) {
 	gotCh := make(chan reapFailureRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/host-dispatch"):
+			_ = json.NewEncoder(w).Encode(HostDispatchResult{Transitioned: true, StageState: "dispatched"})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reap-failure"):
 			var b reapFailureRequest
 			_ = json.NewDecoder(r.Body).Decode(&b)
@@ -2803,7 +2804,11 @@ type slotDispatchFake struct {
 	stageState   string
 	markerStatus int
 	markerBody   string
-	reapStatus   int // 0 -> 200
+	reapStatus   int    // injected failure before processing
+	beforeReport string // winner advances between admission and report
+	noopReply    bool   // defensive wire case, even if the server normally returns 409
+	held         bool
+	markers      int
 	reaps        []reapFailureRequest
 }
 
@@ -2815,7 +2820,11 @@ func newSlotDispatchFake(t *testing.T, markerStatus int, markerBody string) (*sl
 		defer f.mu.Unlock()
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/host-dispatch"):
+			f.markers++
 			if f.markerStatus == http.StatusOK {
+				var result HostDispatchResult
+				_ = json.Unmarshal([]byte(f.markerBody), &result)
+				f.held = result.Concurrency != nil
 				f.stageState = "dispatched"
 			}
 			w.WriteHeader(f.markerStatus)
@@ -2825,10 +2834,23 @@ func newSlotDispatchFake(t *testing.T, markerStatus int, markerBody string) (*sl
 			_ = json.NewDecoder(r.Body).Decode(&b)
 			f.reaps = append(f.reaps, b)
 			if f.reapStatus != 0 {
-				w.WriteHeader(f.reapStatus)
-				_, _ = w.Write([]byte(`{"error":{"code":"stage_state_precondition_failed","message":"no"}}`))
+				http.Error(w, "report unavailable", f.reapStatus)
 				return
 			}
+			if f.beforeReport != "" {
+				f.stageState = f.beforeReport
+				f.held = f.stageState == "running"
+			}
+			if f.noopReply {
+				_ = json.NewEncoder(w).Encode(ReapFailureResult{StageState: f.stageState})
+				return
+			}
+			if b.ExpectedState != nil && *b.ExpectedState != f.stageState {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":{"code":"stage_state_precondition_failed","message":"stage advanced"}}`))
+				return
+			}
+			f.held = false
 			f.stageState = "failed"
 			_, _ = w.Write([]byte(`{"transitioned":true,"stage_state":"failed"}`))
 		case strings.HasSuffix(r.URL.Path, "/stages"):
@@ -2987,62 +3009,83 @@ func TestDispatchStage_SurfacesCapacityWarning(t *testing.T) {
 	}
 }
 
-// TestDispatchStage_ImmediateAdmissionSpawnFailureReaps: a GROUPED admission
-// (200 with a concurrency block) whose spawn fails releases the slot through
-// reap-failure pinned to dispatched, category C. A capacity-only block is the
-// grouped signal on a plan, acceptance or review admission (#4241, #3969
-// carry-forward item 2), so it releases too. An admission with no block keeps
-// today's behaviour (the error, no reap): with a slot store wired every stage
-// is grouped, so that arm happens only when the server runs no store.
+// Pin the report request and the independently observed disposition.
+// The conditional server returns 409 on a race. Inject a defensive 200/false
+// too, since a successful submission alone must never be called a release.
 func TestDispatchStage_ImmediateAdmissionSpawnFailureReaps(t *testing.T) {
-	cases := []struct {
-		name     string
-		body     string
-		wantReap bool
+	const grouped = `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"local-implement:h1","limit":1,"queued_before":false,"waited_seconds":0}}`
+	for _, tc := range []struct {
+		name, body, final string
+		attempts, reports int
+		held              bool
 	}{
-		{"grouped", `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"local-implement:h1","limit":1,"queued_before":false,"waited_seconds":0}}`, true},
-		{"capacity-only (plan/acceptance/review)", `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"host:h1:capacity","limit":3}}`, true},
-		{"no concurrency store (no block)", `{"transitioned":true,"stage_state":"dispatched"}`, false},
-		{"idempotent re-dispatch", `{"transitioned":false,"stage_state":"dispatched","concurrency":{"group":"local-implement:h1","limit":1}}`, false},
-	}
-	for _, tc := range cases {
+		{"grouped", grouped, "failed", 1, 1, false},
+		{"capacity-only", `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"host:h1:capacity","limit":3}}`, "failed", 1, 1, false},
+		{"ungrouped", `{"transitioned":true,"stage_state":"dispatched"}`, "dispatched", 1, 0, false},
+		{"lost race", `{"transitioned":false,"stage_state":"dispatched","concurrency":{"group":"local-implement:h1","limit":1}}`, "dispatched", 0, 0, true},
+		{"report no-op", grouped, "succeeded", 1, 1, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, r := newSlotDispatchFake(t, http.StatusOK, tc.body)
-			countingSpawn(t, errors.New("spawn boom"))
-			_, _, err := r.dispatchStage(context.Background(), nil, f.input())
-			if err == nil || !strings.Contains(err.Error(), "spawn boom") {
-				t.Fatalf("err = %v, want the spawn error surfaced", err)
+			if tc.final == "succeeded" {
+				f.beforeReport, f.noopReply = tc.final, true
 			}
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			if !tc.wantReap {
-				if len(f.reaps) != 0 {
-					t.Fatalf("reaps = %+v, want none (today's behaviour)", f.reaps)
-				}
+			attempts := countingSpawn(t, errors.New("spawn boom"))
+			_, _, err := r.dispatchStage(t.Context(), nil, f.input())
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			f.checkReport(t, *attempts, tc.attempts, tc.reports, tc.final, tc.held, err)
+			if tc.attempts == 0 {
+				checkDispatchText(t, err.Error(), "transitioned")
 				return
 			}
-			if len(f.reaps) != 1 || f.reaps[0].Category != "C" || f.reaps[0].ExpectedState == nil ||
-				*f.reaps[0].ExpectedState != "dispatched" || !strings.Contains(f.reaps[0].Reason, "spawn failed after admission") {
-				t.Fatalf("reaps = %+v, want one pinned to dispatched, category C", f.reaps)
-			}
-			if !strings.Contains(err.Error(), "slot released") {
-				t.Errorf("err = %v, want the release named", err)
+			checkDispatchText(t, err.Error(), "spawn boom")
+			if tc.reports == 1 {
+				checkDispatchText(t, err.Error(), "Submitted", "conditional category C")
 			}
 		})
 	}
 }
 
-// TestDispatchStage_ImmediateAdmissionReleaseFailureNamed: when the release
-// itself fails, the tool error names both failures and the recovery verbs.
+func (f *slotDispatchFake) checkReport(t *testing.T, attempts, wantAttempts, reports int, state string, held bool, err error) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	checkDispatchText(t, err.Error(), f.runID.String(), f.stageID.String(), "fishhawk_get_run_status", "slot")
+	if strings.Contains(err.Error(), "slot released") || strings.Contains(err.Error(), "was failed category C") {
+		t.Errorf("unverified disposition: %v", err)
+	}
+	if attempts != wantAttempts || f.markers != 1 || len(f.reaps) != reports || f.stageState != state || f.held != held {
+		t.Fatalf("attempts=%d markers=%d reports=%v stage=%s held=%v", attempts, f.markers, f.reaps, f.stageState, f.held)
+	}
+	if reports == 1 {
+		b := f.reaps[0]
+		if b.Category != "C" || b.ExpectedState == nil || *b.ExpectedState != "dispatched" || !strings.Contains(b.Reason, "spawn failed after admission") {
+			t.Fatalf("expected conditional category C report, got %+v", b)
+		}
+	}
+}
+
 func TestDispatchStage_ImmediateAdmissionReleaseFailureNamed(t *testing.T) {
-	f, r := newSlotDispatchFake(t, http.StatusOK,
-		`{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"local-implement:h1","limit":1}}`)
-	f.reapStatus = http.StatusConflict
-	countingSpawn(t, errors.New("spawn boom"))
-	_, _, err := r.dispatchStage(context.Background(), nil, f.input())
-	if err == nil || !strings.Contains(err.Error(), "spawn boom") || !strings.Contains(err.Error(), "releasing its slot failed") ||
-		!strings.Contains(err.Error(), "fishhawk_reap_stage") {
-		t.Fatalf("err = %v, want the spawn error, the failed release and the recovery verbs", err)
+	for _, tc := range []struct {
+		name, advance, want, cause string
+		status                     int
+	}{
+		{"precondition", "running", "running", "stage_state_precondition_failed", 0},
+		{"before processing", "", "dispatched", "HTTP 500", 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newSlotDispatchFake(t, http.StatusOK, `{"transitioned":true,"stage_state":"dispatched","concurrency":{"group":"local-implement:h1","limit":1}}`)
+			f.beforeReport, f.reapStatus = tc.advance, tc.status
+			attempts := countingSpawn(t, errors.New("spawn boom"))
+			_, _, err := r.dispatchStage(t.Context(), nil, f.input())
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			f.checkReport(t, *attempts, 1, 1, tc.want, true, err)
+			checkDispatchText(t, err.Error(), "spawn boom", "report failed", tc.cause)
+		})
 	}
 }
 

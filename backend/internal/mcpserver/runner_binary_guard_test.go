@@ -212,7 +212,7 @@ func TestRunnerBinaryHonoredOnStdio_EverySpawningTool(t *testing.T) {
 		}
 		t.Cleanup(func() { runStageCommand = origCmd })
 		runID, stageID := uuid.New(), uuid.New()
-		seedStage(fb, runID, stageID, "succeeded")
+		seedStage(fb, runID, stageID, "pending")
 		_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 			RunID: runID.String(), StageID: stageID.String(), Workflow: "w", Stage: "plan",
 			GitHubRepo: "x/y", RunnerBinary: supplied,

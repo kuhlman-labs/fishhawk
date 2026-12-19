@@ -2,13 +2,24 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // The host-dispatch runner_kind guardrail (#1355) has four enumerated branches.
@@ -181,7 +192,7 @@ func TestGuardSiblingInFlight_SiblingRunning_Blocks(t *testing.T) {
 	}
 }
 
-// A sibling stage in "dispatched" blocks (a local runner is about to spawn).
+// A dispatched sibling blocks even if a runner has not yet started.
 func TestGuardSiblingInFlight_SiblingDispatched_Blocks(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
@@ -207,7 +218,7 @@ func TestGuardSiblingInFlight_SiblingDispatched_Blocks(t *testing.T) {
 // a second spawn would double-drive). Since #2689 the WORDING branches on the
 // host-liveness verdict, so this case pins the LIVE arm explicitly: a
 // runner_kind=local run whose probe finds a live process keeps the pre-#2689
-// double-drive text verbatim.
+// double-drive warning.
 func TestGuardSiblingInFlight_TargetRunning_Blocks(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
@@ -229,9 +240,8 @@ func TestGuardSiblingInFlight_TargetRunning_Blocks(t *testing.T) {
 	}
 }
 
-// The TARGET stage merely "dispatched" with every sibling settled is ALLOWED —
-// this is the local retry/fixup park-then-spawn state.
-func TestGuardSiblingInFlight_TargetDispatchedSiblingsSettled_Allows(t *testing.T) {
+// A quiet host cannot rule out a delayed or remote launch.
+func TestGuardSiblingInFlight_TargetDispatchedSiblingsSettled_Blocks(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
 
@@ -244,12 +254,10 @@ func TestGuardSiblingInFlight_TargetDispatchedSiblingsSettled_Allows(t *testing.
 	}
 
 	warnings, err := r.guardSiblingStageInFlight(context.Background(), runID, targetID)
-	if err != nil {
-		t.Fatalf("the target's own dispatched park state must be allowed (retry/fixup re-dispatch), got %v", err)
+	if err == nil || len(warnings) != 0 {
+		t.Fatalf("dispatched refusal = %v, warnings %v", err, warnings)
 	}
-	if len(warnings) != 0 {
-		t.Errorf("the allow path carries no warnings, got %v", warnings)
-	}
+	checkDispatchText(t, err.Error(), runID.String(), targetID, "dispatched", "fishhawk_get_run_status")
 }
 
 // #1912: a SIBLING parked at awaiting_host_dispatch is NOT in-flight (no spawn
@@ -355,25 +363,21 @@ func TestGuardSiblingInFlight_TargetAwaitingChildren_Blocks(t *testing.T) {
 	}
 }
 
-// A stage-list read error FAILS OPEN: nil error + a warning, mirroring the
-// #1355 guardHostDispatch posture (the multi-key Verify fix is the backstop).
-func TestGuardSiblingInFlight_ListError_FailsOpen(t *testing.T) {
+func TestGuardSiblingInFlight_ListError_FailsClosed(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
-
-	runID := uuid.New()
-	fb.stagesStatus = 500
-
-	warnings, err := r.guardSiblingStageInFlight(context.Background(), runID, uuid.NewString())
-	if err != nil {
-		t.Fatalf("a stage-list read error must FAIL OPEN (nil error), got %v", err)
+	runID, stageID := uuid.New(), uuid.New()
+	seedStage(fb, runID, stageID, "pending")
+	fb.stagesFailOnCall = 2
+	if _, err := r.resolveStage(t.Context(), runID, "plan", ""); err != nil {
+		t.Fatal(err)
 	}
-	if len(warnings) == 0 {
-		t.Fatal("the fail-open path must surface a warning")
+	warnings, err := r.guardSiblingStageInFlight(t.Context(), runID, stageID.String())
+	var cause *apiError
+	if len(warnings) != 0 || !errors.As(err, &cause) || cause.StatusCode != 500 {
+		t.Fatalf("want wrapped 500 and no warnings, got %v, %v", err, warnings)
 	}
-	if !strings.Contains(strings.Join(warnings, " "), "guard skipped") {
-		t.Errorf("warning should explain the guard was skipped, got %v", warnings)
-	}
+	checkDispatchText(t, err.Error(), runID.String(), stageID.String(), "list stages", "fishhawk_get_run_status")
 }
 
 // TestGuardSiblingStageInFlight_TargetRunningRefusesAcrossAllVerdicts is the
@@ -397,13 +401,13 @@ func TestGuardSiblingStageInFlight_TargetRunningRefusesAcrossAllVerdicts(t *test
 		},
 		{
 			name: "dead", runnerKind: driveRunnerKindLocal, verdict: runnerDead, wantProbed: true,
-			wantsReap: true, wantPhrases: []string{"STRANDED", "fishhawk_reap_stage", "fishhawk_retry_stage"},
+			wantsReap: true, wantPhrases: []string{"no matching process", "independently", "fishhawk_reap_stage", "category C", "fishhawk_retry_stage"},
 		},
 		{
 			// A non-local runner_kind: classifyReapLiveness never probes and never
 			// says dead, so the guard takes the UNKNOWN wording.
 			name: "unknown", runnerKind: "github_actions", verdict: runnerDead, wantProbed: false,
-			wantsReap: true, wantPhrases: []string{"could not be verified", "fishhawk_reap_stage", "fishhawk_retry_stage"},
+			wantsReap: false, wantPhrases: []string{"could not be verified", "Escalate", "fishhawk_await_stage"},
 		},
 	}
 	for _, tc := range cases {
@@ -440,9 +444,7 @@ func TestGuardSiblingStageInFlight_TargetRunningRefusesAcrossAllVerdicts(t *test
 					t.Errorf("verdict %s message must contain %q: %v", tc.name, want, err)
 				}
 			}
-			// Only the dead/unknown wordings name the recovery; the live wording
-			// must NOT, because re-dispatching or reaping a live runner is exactly
-			// what the guard exists to prevent.
+			checkDispatchText(t, err.Error(), runID.String(), targetID)
 			if got := strings.Contains(err.Error(), "fishhawk_reap_stage"); got != tc.wantsReap {
 				t.Errorf("verdict %s names fishhawk_reap_stage = %v, want %v: %v", tc.name, got, tc.wantsReap, err)
 			}
@@ -912,5 +914,304 @@ func TestResolvePlanScopePathsForRun_CapExhaustion_ReturnsNil(t *testing.T) {
 
 	if got := r.resolvePlanScopePathsForRun(context.Background(), ids[0]); got != nil {
 		t.Errorf("a chain deeper than retryPlanChainDepth must resolve to nil (cap-exhausted), got %v", got)
+	}
+}
+
+// callHostTool exercises the registered input and output schemas, including
+// the SDK's error conversion. A nil output lets a caller inspect a refusal.
+func callHostTool(t *testing.T, r *runResolver, name string, args map[string]any, out any) *mcp.CallToolResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
+	defer cancel()
+	impl := &mcp.Implementation{Name: "host-dispatch-test", Version: "0"}
+	srv := mcp.NewServer(impl, nil)
+	registerDispatchStage(srv, r)
+	registerRunStage(srv, r)
+	registerDriveRun(srv, r)
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(impl, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError && out != nil {
+		if res.StructuredContent == nil {
+			t.Fatal("missing structured MCP output")
+		}
+		raw, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return res
+}
+
+func checkDispatchText(t *testing.T, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+}
+
+// Record paths only. Do not log authorization, runner env or request bodies.
+type hostToolTrace struct {
+	mu       sync.Mutex
+	requests []string
+}
+
+func (tr *hostToolTrace) wrap(t *testing.T, inner http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr.mu.Lock()
+		tr.requests = append(tr.requests, r.Method+" "+r.URL.Path)
+		tr.mu.Unlock()
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func (tr *hostToolTrace) check(t *testing.T, reads int, posts ...string) {
+	t.Helper()
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	var got []string
+	n := 0
+	for _, req := range tr.requests {
+		if strings.HasPrefix(req, "GET ") && strings.HasSuffix(req, "/stages") {
+			n++
+		}
+		if path, ok := strings.CutPrefix(req, "POST "); ok {
+			got = append(got, path)
+		}
+	}
+	if (reads >= 0 && n != reads) || !slices.Equal(got, posts) {
+		t.Errorf("stage reads=%d POSTs=%v, want reads=%d POSTs=%v. Requests %v", n, got, reads, posts, tr.requests)
+	}
+}
+
+func TestHostDispatchSpawnSafety(t *testing.T) {
+	for _, tc := range []struct{ name, state, cause string }{
+		{"read-error", "pending", "list stages"},
+		{"read-error/acceptance", "awaiting_host_dispatch", "list stages"},
+		{"missing-target", "pending", "missing"},
+		{"missing-target/empty", "pending", "missing"},
+		{"dispatched", "dispatched", "already dispatched"},
+		{"dispatched/flip", "pending", "already dispatched"},
+		{"marker-race", "pending", "transitioned"},
+		{"marker-race/omitted", "pending", "transitioned"},
+		{"fresh/pending", "pending", ""},
+		{"fresh/park", "awaiting_host_dispatch", ""},
+	} {
+		for _, verb := range []string{"fishhawk_dispatch_stage", "fishhawk_run_stage"} {
+			t.Run(tc.name+"/"+verb, func(t *testing.T) {
+				fb, srv := newFakeBackend(t)
+				tr := new(hostToolTrace)
+
+				run, stage := uuid.New(), uuid.New()
+				typ := "plan"
+				if strings.HasSuffix(tc.name, "acceptance") {
+					typ = "acceptance"
+				}
+				fb.getRunByID[run] = Run{ID: run.String(), Repo: "x/y", RunnerKind: "local", State: "running", WorkflowID: "feature_change"}
+				target := Stage{ID: stage.String(), RunID: run.String(), Type: typ, State: tc.state}
+				rows := []Stage{target, {ID: uuid.NewString(), RunID: run.String(), Type: "review", State: "succeeded", Sequence: 1}}
+				seedStages(fb, run, rows...)
+				race := strings.HasPrefix(tc.name, "marker-race")
+				fresh := tc.cause == ""
+				switch {
+				case strings.HasPrefix(tc.name, "read-error"):
+					fb.stagesFailOnCall = 2
+				case strings.HasPrefix(tc.name, "missing-target"):
+					fb.stagesFlip = func(id uuid.UUID, n int) {
+						if n == 1 {
+							fb.stagesByRun[id] = rows[1:]
+							if strings.HasSuffix(tc.name, "empty") {
+								fb.stagesByRun[id] = nil
+							}
+						}
+						if n == 2 {
+							fb.stagesByRun[id] = rows
+						}
+					}
+				case tc.name == "dispatched/flip":
+					fb.stagesFlip = func(id uuid.UUID, n int) {
+						if n == 1 {
+							fb.stagesByRun[id][0].State = "dispatched"
+						}
+					}
+				case race:
+					fb.hostDispatchForceNoop = true
+					if strings.HasSuffix(tc.name, "omitted") {
+						fb.hostDispatchOKBody = `{"stage_state":"dispatched"}`
+					}
+				}
+				var detached, blocking, driven, waiters atomic.Int32
+				origSpawn, origWait := dispatchSpawnDetached, startSlotWaiter
+				t.Cleanup(func() { dispatchSpawnDetached, startSlotWaiter = origSpawn, origWait })
+				startSlotWaiter = func(slotWaiterSpec) (string, <-chan struct{}) { waiters.Add(1); return slotWaiterStarted, nil }
+				dispatchSpawnDetached = func(string, []string, []string, string, string, detachedFailureReporter, detachedStageStateProbe) (string, error) {
+					detached.Add(1)
+					return "/runner.log", nil
+				}
+				dir := t.TempDir()
+				started := filepath.Join(dir, "started")
+				withFakeRunner(t, "exit 0")
+				runStageCommand = func(string, ...string) *exec.Cmd {
+					blocking.Add(1)
+					return exec.Command("sh", "-c", `echo started >> "$1"`, "--", started)
+				}
+				r := newResolver(tr.wrap(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if fresh && strings.HasSuffix(req.URL.Path, "/stages") {
+						if _, err := os.Stat(started); err == nil {
+							fb.mu.Lock()
+							if rows[0].State == "dispatched" {
+								rows[0].State = "succeeded"
+							}
+							fb.mu.Unlock()
+						}
+					}
+					srv.Config.Handler.ServeHTTP(w, req)
+				})), nil)
+				r.driveSpawn = func(string, []string, []string, string, string, detachedFailureReporter, detachedStageStateProbe) (string, error) {
+					driven.Add(1)
+					return "/drive.log", nil
+				}
+				args := map[string]any{"run_id": run.String(), "workflow": "feature_change", "github_repo": "x/y", "stage": typ, "base_branch": "main", "working_dir": dir}
+				var d DispatchStageOutput
+				var b RunStageOutput
+				var out any = &d
+				blockingVerb := verb == "fishhawk_run_stage"
+				if blockingVerb {
+					out = &b
+				}
+				res := callHostTool(t, r, verb, args, out)
+				data, _ := os.ReadFile(started)
+				fb.mu.Lock()
+				stored := fb.stagesByRun[run][0]
+				fb.mu.Unlock()
+				t.Logf("IsError=%v stage=%s detached=%d blocking=%d started=%d drive=%d waiters=%d", res.IsError, stored.State, detached.Load(), blocking.Load(), strings.Count(string(data), "started"), driven.Load(), waiters.Load())
+				if waiters.Load() != 0 || slotWaiters.heldSince(stage, slotWaiters.mark()) || driven.Load() != 0 || stored.Concurrency != nil {
+					t.Error("unexpected waiter, drive or slot")
+				}
+				var posts []string
+				reads := 2
+				wantState := tc.state
+				if tc.name == "dispatched/flip" {
+					wantState = "dispatched"
+				}
+				if race || fresh {
+					wantState = "dispatched"
+					base := "/v0/runs/" + run.String()
+					if !blockingVerb {
+						posts = append(posts, base+"/auto-drive/acts")
+					}
+					posts = append(posts, base+"/stages/"+stage.String()+"/host-dispatch")
+				}
+				if fresh {
+					reads = -1
+					if res.IsError {
+						t.Fatal(toolResultText(t, res))
+					}
+					if blockingVerb {
+						wantState = "succeeded"
+						if b.ExitCode != 0 || b.StageState != "succeeded" || blocking.Load() != 1 || string(data) != "started\n" || detached.Load() != 0 {
+							t.Errorf("blocking result %d %s", b.ExitCode, b.StageState)
+						}
+					} else if detached.Load() != 1 || blocking.Load() != 0 || d.RunID != run.String() || d.StageID != stage.String() || d.LogPath == "" || d.StageWaitStatus == nil || d.StageWaitStatus.Status != "pending" || d.NextStep == nil || d.NextStep.Action != "fishhawk_await_stage" || d.NextStep.Params["stage_id"] != stage.String() || d.NextStep.Params["run_id"] != run.String() {
+						t.Errorf("detached result %+v", d)
+					}
+				} else {
+					if !res.IsError || detached.Load()+blocking.Load() != 0 || len(data) > 0 {
+						t.Error("expected MCP refusal before launch")
+					} else {
+						checkDispatchText(t, toolResultText(t, res), run.String(), stage.String(), tc.cause, "fishhawk_get_run_status")
+						if strings.HasPrefix(tc.name, "read-error") {
+							checkDispatchText(t, toolResultText(t, res), "500")
+						}
+					}
+				}
+				tr.check(t, reads, posts...)
+				if stored.ID != stage.String() || stored.State != wantState {
+					t.Errorf("stored stage %s %s, want %s %s", stored.ID, stored.State, stage, wantState)
+				}
+			})
+		}
+	}
+}
+
+// A post-call registry check alone would miss an extra waiter that exited.
+func forbidNewSlotWaiter(t *testing.T) {
+	t.Helper()
+	saved := startSlotWaiter
+	t.Cleanup(func() { startSlotWaiter = saved })
+	startSlotWaiter = func(spec slotWaiterSpec) (string, <-chan struct{}) {
+		t.Errorf("unexpected waiter for stage %s", spec.stageID)
+		return slotWaiterStarted, nil
+	}
+}
+
+// Intercept before the shared fake can apply its CAS, even on an error.
+func checkManualMarkerFailure(t *testing.T, verb string) {
+	t.Helper()
+	forbidNewSlotWaiter(t)
+	fb, srv := newFakeBackend(t)
+	run, stage := uuid.New(), uuid.New()
+	seedStageOfType(fb, run, stage, "implement", "awaiting_host_dispatch")
+	tr := new(hostToolTrace)
+	server := tr.wrap(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/host-dispatch") {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"dispatch_not_admissible","message":"marker refused"}}`))
+			return
+		}
+		srv.Config.Handler.ServeHTTP(w, req)
+	}))
+	calls := captureAllArgv(t)
+	spawns := countingSpawn(t, nil)
+	res := callHostTool(t, newResolver(server, nil), verb, map[string]any{"run_id": run.String(), "stage": "implement", "workflow": "feature_change", "github_repo": "x/y", "push_and_open_pr": false, "working_dir": t.TempDir()}, nil)
+	if !res.IsError {
+		t.Fatal("expected marker error")
+	}
+	checkDispatchText(t, toolResultText(t, res), "host-dispatch marker", "NOT spawning", "marker refused", run.String(), stage.String(), "fishhawk_get_run_status")
+	base := "/v0/runs/" + run.String()
+	var posts []string
+	if verb == "fishhawk_dispatch_stage" {
+		posts = append(posts, base+"/auto-drive/acts")
+	}
+	tr.check(t, -1, append(posts, base+"/stages/"+stage.String()+"/host-dispatch")...)
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if len(*calls) != 0 || *spawns != 0 || fb.stagesByRun[run][0].State != "awaiting_host_dispatch" || fb.hostDispatchCalledByID[stage] != 0 {
+		t.Fatalf("unexpected attempt or mutation: blocking %d detached %d stage %s", len(*calls), *spawns, fb.stagesByRun[run][0].State)
+	}
+}
+
+func TestHostDispatchLaunchDescriptions(t *testing.T) {
+	for _, name := range []string{"fishhawk_run_stage", "fishhawk_dispatch_stage", "fishhawk_drive_run"} {
+		desc := strings.Join(strings.Fields(registeredToolDescription(t, name)), " ")
+		facts := []string{"transitioned=true", "fishhawk_get_run_status", "hosted", "slot", "fishhawk_await_stage"}
+		if name == "fishhawk_drive_run" {
+			facts = append(facts, "#6234", "raw clients", "delayed launches", "no guaranteed return to a park")
+		}
+		for _, fact := range facts {
+			if !strings.Contains(desc, fact) {
+				t.Errorf("%s missing %q. Keep run_stage.go, dispatch_stage.go, drive_run.go, mcpserver README and runbook, server/docs/dispatch.md, endpoints.md and docs/api/v0.{md,openapi.yaml} aligned", name, fact)
+			}
+		}
 	}
 }
