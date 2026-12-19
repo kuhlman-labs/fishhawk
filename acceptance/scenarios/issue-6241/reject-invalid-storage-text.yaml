@@ -2,13 +2,14 @@ id: scenario:issue-6241/reject-invalid-storage-text
 statement: POST /v0/runs/{run_id}/plan-defects refuses decoded NUL with a safe input error.
 verify_hint: Send a JSON \u0000 escape in the assumption, then separately in a later evidence item. Expect HTTP 400 validation_failed with reason invalid_text, no input echo, storage error or receipt. A literal backslash followed by u0000 (JSON \\u0000) gets 201 on an unused, newly seeded target.
 steps: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. On separate targets set assumption to JSON "badmarker\u0000", then append a second command item with command probe, exit_status 0 and output_excerpt containing the same decoded NUL. Use JSON "badmarker\\u0000" as the literal assumption control.
+steps_carried_from: head d25b1debb419de54ccc02aa631e9cab33db70054 recorded_at 2026-12-18T22:38:39Z
 assertions:
-    expected: Decoded NUL returns 400 validation_failed with invalid_text and no echo. Literal escape text is accepted.
-    observed_at_record: Both NUL cases returned the safe invalid_text reason without receipt. Literal backslash control returned 201.
-    repro_handle: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. On separate targets set assumption to JSON "badmarker\u0000", then append a second command item with command probe, exit_status 0 and output_excerpt containing the same decoded NUL. Use JSON "badmarker\\u0000" as the literal assumption control.
+    expected: Decoded NUL safely refused and literal accepted.
+    observed_at_record: Two 400 validation_failed with invalid_text and no echo or receipt. Literal 201.
+    repro_handle: POST /v0/runs/c2f539d6-8a22-4666-a7b5-8a96f55d3425/plan-defects
 origin:
     issue: 6241
     pr: 6431
     run_id: d4fad1fd-6fec-4502-b640-658fe2f909ff
-    head_sha: d25b1debb419de54ccc02aa631e9cab33db70054
-    recorded_at: 2026-12-18T22:38:39Z
+    head_sha: 408149a6e112eacadd9f3d1294b32dcd0c2d7e5c
+    recorded_at: 2026-12-19T00:10:43Z

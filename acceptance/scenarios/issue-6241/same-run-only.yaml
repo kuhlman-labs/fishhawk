@@ -2,13 +2,14 @@ id: scenario:issue-6241/same-run-only
 statement: On the untenanted preview POST /v0/runs/{run_id}/plan-defects requires an authenticated reporting token for that run.
 verify_hint: Seed two separate target runs. On the second expect HTTP 401 authentication_required with no bearer, 403 cross_run_plan_defect with the first run's reporting token and 201 with the second's. Neither refusal carries a receipt.
 steps: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. Seed two independent targets and bind a token to each. Submit to the second with no bearer, the first bearer and the second bearer in order.
+steps_carried_from: head d25b1debb419de54ccc02aa631e9cab33db70054 recorded_at 2026-12-18T22:38:39Z
 assertions:
-    expected: Missing identity gets 401, another run gets 403 and the correct run gets 201.
-    observed_at_record: 401 authentication_required and 403 cross_run_plan_defect had no receipt. Matching bearer got 201.
-    repro_handle: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. Seed two independent targets and bind a token to each. Submit to the second with no bearer, the first bearer and the second bearer in order.
+    expected: Only matching run bearer accepted.
+    observed_at_record: 401 authentication_required, 403 cross_run_plan_defect without receipts, then 201.
+    repro_handle: POST /v0/runs/d955df3d-17aa-4b07-95d4-da6c95bf4baf/plan-defects
 origin:
     issue: 6241
     pr: 6431
     run_id: d4fad1fd-6fec-4502-b640-658fe2f909ff
-    head_sha: d25b1debb419de54ccc02aa631e9cab33db70054
-    recorded_at: 2026-12-18T22:38:39Z
+    head_sha: 408149a6e112eacadd9f3d1294b32dcd0c2d7e5c
+    recorded_at: 2026-12-19T00:10:43Z

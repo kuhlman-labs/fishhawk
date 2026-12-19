@@ -2,13 +2,14 @@ id: scenario:issue-6241/outbound-only
 statement: After a report, ordinary audit GETs with a run token or no identity withhold the evidence and the implement prompt contains no report.
 verify_hint: Submit identifiable safe text for 201. As the reporter and anonymously require filtered 200 with no such row on GET /v0/runs/{run_id}/audit?category=plan_defect and GET /v0/audit?run_id={run_id}&category=plan_defect. With the reporter expect 403 run_token_forbidden for the per-run ?chain=true. Check GET /v0/stages/{stage_id}/prompt-render for absence of that text.
 steps: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. Use assumption citrine-check-7359. With reporter and anonymously GET P/audit?category=plan_defect and /v0/audit?run_id={run_id}&category=plan_defect. With reporter GET P/audit?chain=true. Search GET /v0/stages/{stage_id}/prompt-render for the marker.
+steps_carried_from: head d25b1debb419de54ccc02aa631e9cab33db70054 recorded_at 2026-12-18T22:38:39Z
 assertions:
-    expected: Ordinary feeds hide reports, chain access returns 403 run_token_forbidden and prompt excludes evidence.
-    observed_at_record: Report returned 201. Four filtered 200 responses had empty items. Reporter chain read was forbidden and rendered prompt omitted marker.
-    repro_handle: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. Use assumption citrine-check-7359. With reporter and anonymously GET P/audit?category=plan_defect and /v0/audit?run_id={run_id}&category=plan_defect. With reporter GET P/audit?chain=true. Search GET /v0/stages/{stage_id}/prompt-render for the marker.
+    expected: No ordinary report visibility or prompt echo. Reporter chain denied.
+    observed_at_record: Four empty 200 feeds, 403 run_token_forbidden on chain and no marker in rendered prompt.
+    repro_handle: POST /v0/runs/ab045166-9e11-427a-bb1a-1de43cda8a23/plan-defects
 origin:
     issue: 6241
     pr: 6431
     run_id: d4fad1fd-6fec-4502-b640-658fe2f909ff
-    head_sha: d25b1debb419de54ccc02aa631e9cab33db70054
-    recorded_at: 2026-12-18T22:38:39Z
+    head_sha: 408149a6e112eacadd9f3d1294b32dcd0c2d7e5c
+    recorded_at: 2026-12-19T00:10:43Z

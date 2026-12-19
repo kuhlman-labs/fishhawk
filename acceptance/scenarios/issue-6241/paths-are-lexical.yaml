@@ -2,13 +2,14 @@ id: scenario:issue-6241/paths-are-lexical
 statement: POST /v0/runs/{run_id}/plan-defects refuses absolute paths and complete parent segments while accepting relative evidence for absent files.
 verify_hint: Vary only path. Require HTTP 400 plan_defect_invalid_path for /root/file, C:/root/file, a UNC root, ../x, a/../b, a/.. and mixed slash directions. Use a freshly seeded eligible run and its own bound mint for EACH expected 201 on POST /v0/runs/{run_id}/plan-defects. Check ./dir//a..b, missing/.../file, C:relative and a missing name containing spaces.
 steps: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. Change only path on separate targets. Reject /root/file, C:/root/file, \\host\share, ../x, a/../b, a/.., a\../b and a/..\b. Accept ./dir//a..b, missing/.../file, C:relative and absent file name.
+steps_carried_from: head d25b1debb419de54ccc02aa631e9cab33db70054 recorded_at 2026-12-18T22:38:39Z
 assertions:
-    expected: Absolute and complete parent segments return 400 plan_defect_invalid_path and relative names return 201.
-    observed_at_record: Eight refusals matched the path code and all four relative paths succeeded.
-    repro_handle: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. Change only path on separate targets. Reject /root/file, C:/root/file, \\host\share, ../x, a/../b, a/.., a\../b and a/..\b. Accept ./dir//a..b, missing/.../file, C:relative and absent file name.
+    expected: Absolute and parent segments refused, relative paths accepted.
+    observed_at_record: Eight 400 plan_defect_invalid_path responses and four relative-path 201 receipts.
+    repro_handle: POST /v0/runs/afda05b7-1179-489e-9edb-5b0e7937c797/plan-defects
 origin:
     issue: 6241
     pr: 6431
     run_id: d4fad1fd-6fec-4502-b640-658fe2f909ff
-    head_sha: d25b1debb419de54ccc02aa631e9cab33db70054
-    recorded_at: 2026-12-18T22:38:39Z
+    head_sha: 408149a6e112eacadd9f3d1294b32dcd0c2d7e5c
+    recorded_at: 2026-12-19T00:10:43Z
