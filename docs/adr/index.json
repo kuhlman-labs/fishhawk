@@ -2172,6 +2172,9 @@
         "ADR-037",
         "ADR-077"
       ],
+      "amended_by": [
+        "ADR-175"
+      ],
       "applies_to": []
     },
     {
@@ -2258,6 +2261,18 @@
       "superseded_by": [],
       "amends": [
         "ADR-007"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-175",
+      "title": "Define how repository start keys and account receipts interact",
+      "path": "docs/adr/175-repository-start-keys-and-account-receipts.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-164"
       ],
       "applies_to": []
     }
