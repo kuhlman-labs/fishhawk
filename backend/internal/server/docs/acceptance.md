@@ -439,16 +439,41 @@ merge readiness and retry refusal after the verdict and its own corpus commit),
 `TestAcceptanceValidatedHead_FixupAfterScenarioCommit` and the `(m)` rows of
 `TestAcceptanceHeadAsOf_SeedOrderedByChainSequence`.
 
-**Verified vouch step (#4874).** `acceptanceBaseMergeRows` reads
-`acceptanceBaseMergeCategories` (`branch_rebased`, `branch_reset`,
-`operator_commit_vouched`, the fix-up walk's `fixupHeadWalkCategories`), so the
-acceptance seed advances through #4856's walk arm: a vouch row the handler
-stamped `head_advance_verified` (live PR head, fast-forward of the recorded head,
-every commit between them already run lineage) whose `prior_head_sha` is the
-walked head advances that interval to the vouched commit. A vouch can advance
-the served head, the verdict head when within its dispatch bound, and Option C's
-comparison head. Legacy vouches, unverified vouches, attribution rows from the
-rebase verb, and stale priors leave the walked head where it was. A vouch-row
+**Verified vouch step (#4874, #5951).** `acceptanceBaseMergeRows` reads
+`branch_rebased`, `branch_reset` and `operator_commit_vouched` through
+`acceptanceBaseMergeCategories`, the same categories as `fixupHeadWalkCategories`.
+An `integration_commit_recorded` row can seed acceptance at P by audit
+sequence. Fan-in alone supplies no strict fix-up seed.
+
+The [vouch probe](merge.md#run-branch-base-advance-e6423--3125) requires a
+complete ledger read and a fast-forward from P to the live PR head V.
+If the ledger leaves gaps, only a decomposed parent can prove an already-pushed
+base merge. V must have exactly the ordered parents `[P, B]`. The tracked PR
+must match the expected repository, consolidated branch and independently
+recorded base ref exactly, including case. The parent's system fan-in records
+establish the base name. B and every gap must appear in the comparison from
+P to the pinned base tip. Missing or partial evidence can leave a legitimate
+merge unverified. A retarget or foreign history also blocks this proof.
+
+Before another push or rebase, confirm `recorded_head_advanced=true` in the
+vouch response for this run and V, and verify its `operator_commit_vouched`
+row has `prior_head_sha=P`, `vouched_sha=V` and `head_advance_verified=true`.
+The gate view alone cannot confirm this edge. The verified pair binds only
+the observed P and V. The walk must be at P to follow it. Later clean rebases
+from V to R1 and R1 to R2 advance the walk in order. No later rebase or vouch
+can fill a missed edge or change a past verdict. With dispatch between
+rebases, admission names R1. After the second rebase the signed prompt
+names R2 and the verdict still binds R1.
+
+If proof is uncertain or the head changes, stop dispatch, approval and merge.
+Inspect conflict edits, verify the actual candidate SHA under the applicable
+ADR-090 D8 Amendment 1 and ADR-093 queue rules, and obtain fresh independent
+approval.
+
+A verified vouch can advance the served head, the verdict head within its
+dispatch bound, and Option C's comparison head. Legacy vouches, unverified
+vouches, rebase attribution rows and stale priors leave the walked head
+where it was. A vouch-row
 read error fails closed like a rebase-row one. Option C admits a retry when the
 resulting comparison head proves a mismatch with the verdict. A verified
 advance from an earlier scenario report can prove that mismatch even after
@@ -456,8 +481,8 @@ a later own report, provided the advance survives any recorded resets. A vouch
 never re-opens a settled acceptance by itself, and a vouch after the dispatch
 anchor never re-binds that dispatch's
 verdict (the unbounded prompt can name the vouched head while the verdict binds
-the pre-vouch head, the same as a rebase after dispatch). The vouched code stays
-covered by the ADR-090 / ADR-142 exact-head merge-candidate verification.
+the pre-vouch head, the same as a rebase after dispatch). The ADR-090 and
+ADR-142 candidate verification rules still apply.
 Pinned by `TestAcceptanceHeadAsOf_RecordedWalkParity` (the shared
 `backend/internal/auditcomplete/testdata/recorded-walk-parity.json` table the
 MCP preview mirror also runs), `TestAcceptanceHeadAsOf_VerifiedVouchAdvances`,
@@ -466,6 +491,9 @@ MCP preview mirror also runs), `TestAcceptanceHeadAsOf_VerifiedVouchAdvances`,
 `TestRetryStage_AcceptanceReopen_*Vouch*` tests and the cross-boundary
 `TestAcceptanceE2E_VouchThenRedispatch_BindsVouchedHead` (real vouch handler and
 forge probe through the prompt route and verdict binding).
+`TestAcceptanceE2E_HandBaseMergeThenRebases` covers both dispatch timings
+and conservative refusals. `TestMergeRun_HandBaseMergeEdgeStillNeedsPass`
+checks that the edge grants no exemption from candidate verification.
 
 **The #4673 determination (an INFERENCE from the pre-#5155 code, not an observed
 fact).** Before #5155 two resolvers answered one question. The SERVED head,

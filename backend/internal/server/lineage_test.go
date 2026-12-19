@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,9 +16,11 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/defaultbranch"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/invariantmonitor"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -2045,5 +2048,634 @@ func TestVerifyBranchLineage_ConflictResolutionReadErrorFailsOpen(t *testing.T) 
 	}
 	if transitionedTo(rr, run.StageStateFailed) {
 		t.Error("fail-open path must not fail the stage")
+	}
+}
+
+// vouchEvidenceAudit shares one clock and sequence across seeds, orchestrator
+// writes and handler appends. The ordinary auditFake drops actor provenance.
+// A read hook can fault only the evidence read after earlier ledger reads.
+type vouchEvidenceAudit struct {
+	*orderedAuditFake
+	readMu sync.Mutex
+	reads  []string
+	onRead func(uuid.UUID, string, []*audit.Entry) ([]*audit.Entry, error)
+}
+
+func newVouchEvidenceAudit() *vouchEvidenceAudit {
+	return &vouchEvidenceAudit{orderedAuditFake: newOrderedAuditFake()}
+}
+
+func (a *vouchEvidenceAudit) recordEvidence(p audit.ChainAppendParams) *audit.Entry {
+	a.seqMu.Lock()
+	defer a.seqMu.Unlock()
+	a.seq++
+	e := &audit.Entry{
+		ID: uuid.New(), RunID: &p.RunID, StageID: p.StageID, Sequence: a.seq,
+		Category: p.Category, Timestamp: p.Timestamp, Payload: p.Payload,
+		ActorKind: p.ActorKind, ActorSubject: p.ActorSubject,
+	}
+	a.entries = append(a.entries, e)
+	return e
+}
+
+func (a *vouchEvidenceAudit) seed(t *testing.T, id uuid.UUID, category string, actor audit.ActorKind, payload map[string]any) int64 {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a.recordEvidence(audit.ChainAppendParams{
+		RunID: id, Category: category, ActorKind: &actor, Timestamp: time.Now().UTC(), Payload: raw,
+	}).Sequence
+}
+
+func (a *vouchEvidenceAudit) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	if _, err := a.auditFake.AppendChained(ctx, p); err != nil {
+		return nil, err
+	}
+	return a.recordEvidence(p), nil
+}
+
+func (a *vouchEvidenceAudit) ListForRunByCategory(ctx context.Context, id uuid.UUID, category string) ([]*audit.Entry, error) {
+	a.readMu.Lock()
+	defer a.readMu.Unlock()
+	a.reads = append(a.reads, category)
+	rows, err := a.orderedAuditFake.ListForRunByCategory(ctx, id, category)
+	if a.onRead != nil && err == nil {
+		return a.onRead(id, category, rows)
+	}
+	return rows, err
+}
+
+type vouchEvidenceRuns struct {
+	*promptRunRepo
+	failProbe bool
+}
+
+func (r *vouchEvidenceRuns) ListRuns(ctx context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
+	rows, err := r.promptRunRepo.ListRuns(ctx, f)
+	if r.failProbe && f.Limit == 1 && f.DecomposedFrom != nil {
+		return rows, errors.New("child probe unavailable")
+	}
+	return rows, err
+}
+
+const (
+	evidenceURL   = "https://github.com/example/widget/pull/5943"
+	evidenceBase  = "release/x"
+	evidenceTip   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	evidenceMerge = "ab209cc700000000000000000000000000000000"
+	evidenceFold  = "cccccccccccccccccccccccccccccccccccccccc"
+)
+
+type vouchEvidenceFixture struct {
+	run, child *run.Run
+	runs       *vouchEvidenceRuns
+	audit      *vouchEvidenceAudit
+	head       string
+	number     int
+}
+
+func newVouchEvidenceFixture() *vouchEvidenceFixture {
+	url, index := evidenceURL, 0
+	parent := &run.Run{ID: uuid.New(), State: run.StateRunning, Repo: "example/widget", PullRequestURL: &url, InstallationID: instID(42)}
+	child := &run.Run{ID: uuid.New(), State: run.StateSucceeded, Repo: parent.Repo, DecomposedFrom: &parent.ID, SliceIndex: &index}
+	runs := &vouchEvidenceRuns{promptRunRepo: newPromptRunRepo()}
+	runs.getRuns[parent.ID], runs.getRuns[child.ID] = parent, child
+	return &vouchEvidenceFixture{run: parent, child: child, runs: runs, audit: newVouchEvidenceAudit(),
+		head: orchestrator.ConsolidatedBranch(parent.ID), number: 5943}
+}
+
+func (f *vouchEvidenceFixture) wave() map[string]any {
+	return map[string]any{
+		"child_run_ids": []string{f.child.ID.String()}, "slice_count": 1,
+		"consolidated_branch": f.head, "integration_commit_shas": []string{evidenceMerge},
+		"base_ref": evidenceBase, "base_sha": evidenceTip, "base_fold_outcome": "created_at_tip",
+	}
+}
+
+func (f *vouchEvidenceFixture) fold() map[string]any {
+	return map[string]any{"kind": "base_fold", "merge_sha": evidenceFold, "consolidated_branch": f.head,
+		"base_ref": evidenceBase, "base_sha": evidenceTip}
+}
+
+func (f *vouchEvidenceFixture) slice() map[string]any {
+	return map[string]any{"merge_sha": evidenceMerge, "consolidated_branch": f.head, "slice_index": 0, "child_run_id": f.child.ID.String()}
+}
+
+func (f *vouchEvidenceFixture) rebase() map[string]any {
+	return map[string]any{"run_id": f.run.ID.String(), "branch": f.head, "base_ref": evidenceBase, "pr_number": f.number}
+}
+
+func (f *vouchEvidenceFixture) seed(t *testing.T, category string, p map[string]any) int64 {
+	t.Helper()
+	return f.audit.seed(t, f.run.ID, category, audit.ActorSystem, p)
+}
+
+func (f *vouchEvidenceFixture) resolve(t *testing.T) vouchBaseEvidence {
+	t.Helper()
+	s := &Server{cfg: Config{RunRepo: f.runs, AuditRepo: f.audit}}
+	before := len(f.audit.appended)
+	got := s.resolveVouchBaseEvidence(t.Context(), f.run, f.number)
+	if len(f.audit.appended) != before {
+		t.Fatal("read-only resolver appended to the audit chain")
+	}
+	return got
+}
+
+func (f *vouchEvidenceFixture) accept(t *testing.T, ref, source string, width int, seqs ...int64) {
+	t.Helper()
+	got := f.resolve(t)
+	if got.Refusal != "" || got.BaseRef != ref || got.HeadRef != f.head || got.Source != source ||
+		got.ObjectIDWidth != width || !slices.Equal(got.Sequences, seqs) {
+		t.Fatalf("evidence = %+v, want %s on %s via %s %v (width %d)", got, ref, f.head, source, seqs, width)
+	}
+}
+
+func (f *vouchEvidenceFixture) reject(t *testing.T, reason vouchEvidenceRefusal, last string) {
+	t.Helper()
+	got := f.resolve(t)
+	if got.Refusal != reason || got.BaseRef != "" {
+		t.Fatalf("refusal=%q base=%q, want %q and no base", got.Refusal, got.BaseRef, reason)
+	}
+	var read string
+	if n := len(f.audit.reads); n > 0 {
+		read = f.audit.reads[n-1]
+	}
+	if read != last {
+		t.Fatalf("reads %v, want last category %q", f.audit.reads, last)
+	}
+}
+
+// No network or live PR data. The real orchestrator selects the base, calls
+// the forge, and writes each entry the resolver will consume.
+type evidenceForge struct {
+	orchestrator.GitHubAPI
+	existing bool
+	calls    []string
+}
+
+func (g *evidenceForge) GetBranchSHA(_ context.Context, _ forge.CredentialScope, _ forge.RepoRef, branch string) (string, bool, error) {
+	g.calls = append(g.calls, "read "+branch)
+	if branch == evidenceBase {
+		return evidenceTip, true, nil
+	}
+	return strings.Repeat("a", 40), g.existing, nil
+}
+
+func (g *evidenceForge) CreateRef(_ context.Context, _ forge.CredentialScope, _ forge.RepoRef, branch, sha string) error {
+	g.calls = append(g.calls, "create "+branch+" "+sha)
+	return nil
+}
+
+func (g *evidenceForge) MergeBranch(_ context.Context, _ forge.CredentialScope, _ forge.RepoRef, base, head, _ string) (string, error) {
+	g.calls = append(g.calls, "merge "+base+" "+head)
+	if head == evidenceTip {
+		return evidenceFold, nil
+	}
+	return evidenceMerge, nil
+}
+
+func (*evidenceForge) ListOpenPullRequestsByHead(context.Context, forge.CredentialScope, forge.RepoRef, string, string) ([]forge.PullRequest, error) {
+	return []forge.PullRequest{{Number: 5943, HTMLURL: evidenceURL}}, nil
+}
+
+func testVouchEvidenceEmitters(t *testing.T, existing, open bool) {
+	f := newVouchEvidenceFixture()
+	gh := &evidenceForge{existing: existing}
+	o := &orchestrator.Orchestrator{Runs: f.runs, Audit: f.audit, GitHub: gh, DefaultBranch: defaultbranch.Static(evidenceBase)}
+	if conflict, err := o.IntegrateSlices(t.Context(), f.run.ID); conflict != nil || err != nil {
+		t.Fatalf("IntegrateSlices: conflict=%+v err=%v", conflict, err)
+	}
+	calls := []string{"read " + evidenceBase, "read " + f.head}
+	if !existing {
+		calls = append(calls, "create "+f.head+" "+evidenceTip)
+	}
+	calls = append(calls, "merge "+f.head+" "+orchestrator.SliceBranch(f.run.ID, 0))
+	if existing {
+		calls = append(calls, "merge "+f.head+" "+evidenceTip)
+	}
+	if !slices.Equal(gh.calls, calls) {
+		t.Fatalf("forge calls = %v, want %v", gh.calls, calls)
+	}
+	if open {
+		f.run.PullRequestURL = nil
+		impl := &run.Stage{RunID: f.run.ID, ID: uuid.New(), Type: run.StageTypeImplement, State: run.StageStateSucceeded}
+		review := &run.Stage{RunID: f.run.ID, ID: uuid.New(), Sequence: 1, Type: run.StageTypeReview, ExecutorKind: run.ExecutorHuman, State: run.StageStatePending}
+		f.runs.getStages[review.ID] = review
+		f.runs.stagesByRunID = map[uuid.UUID][]*run.Stage{f.run.ID: {impl, review}}
+		if _, err := o.Advance(t.Context(), f.run.ID); err != nil {
+			t.Fatal(err)
+		}
+		rows := f.audit.snapshot(f.run.ID, "consolidated_pr_opened")
+		if len(rows) != 1 || rows[0].StageID == nil || *rows[0].StageID != review.ID ||
+			rows[0].ActorKind == nil || *rows[0].ActorKind != audit.ActorSystem || rows[0].Sequence != 3 ||
+			!jsonValueEqual(t, rows[0].Payload, []byte(`{"pull_request_url":"`+evidenceURL+`"}`)) {
+			t.Fatalf("unexpected review opening: %+v", rows)
+		}
+	}
+	entries := f.audit.snapshot(f.run.ID, "")
+	check := func(i int, category string, want map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(want)
+		if err != nil || i >= len(entries) {
+			t.Fatalf("missing %s at %d or invalid expectation: %v", category, i, err)
+		}
+		e := entries[i]
+		if e.Category != category || e.Sequence != int64(i+1) || e.RunID == nil || *e.RunID != f.run.ID ||
+			e.ActorKind == nil || *e.ActorKind != audit.ActorSystem || e.StageID != nil || !jsonValueEqual(t, e.Payload, raw) {
+			t.Fatalf("entry %+v payload %s, want parent system %s %s", e, e.Payload, category, raw)
+		}
+	}
+	check(0, "integration_commit_recorded", f.slice())
+	wave := f.wave()
+	if existing {
+		check(1, "integration_commit_recorded", f.fold())
+		wave["base_fold_outcome"] = "merged"
+		wave["integration_commit_shas"] = []string{evidenceMerge, evidenceFold}
+		check(2, "slices_integrated", wave)
+		f.accept(t, evidenceBase, "slices_integrated+base_fold", 40, 2, 3)
+	} else {
+		check(1, "slices_integrated", wave)
+		f.accept(t, evidenceBase, "slices_integrated", 40, 2)
+	}
+}
+
+func TestResolveVouchBaseEvidence(t *testing.T) {
+	t.Run("real-slices", func(t *testing.T) { testVouchEvidenceEmitters(t, false, false) })
+	t.Run("real-fold", func(t *testing.T) { testVouchEvidenceEmitters(t, true, false) })
+	t.Run("real-opening", func(t *testing.T) { testVouchEvidenceEmitters(t, false, true) })
+	testVouchEvidenceSources(t)
+	testVouchEvidenceIdentity(t)
+	testVouchEvidenceRows(t)
+	testVouchEvidencePayloads(t)
+	t.Run("invalid-ref", func(t *testing.T) {
+		for name, ref := range map[string]string{
+			"blank": "", "whitespace": " release/x", "unsafe-component": "release/.bad",
+			"too-long": strings.Repeat("x", maxPersistBranchBytes+1), "object-id": evidenceTip,
+			"HEAD": "HEAD", "refs-prefix": "refs/heads/release/x", "remote-prefix": "remotes/upstream/x",
+			"origin-prefix": "origin/release/x", "self-target": "",
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := newVouchEvidenceFixture()
+				if name == "self-target" {
+					ref = f.head
+				}
+				wave, fold, rebase := f.wave(), f.fold(), f.rebase()
+				wave["base_ref"], fold["base_ref"], rebase["base_ref"] = ref, ref, ref
+				f.seed(t, "slices_integrated", wave)
+				f.seed(t, "integration_commit_recorded", fold)
+				f.seed(t, CategoryBranchRebased, rebase)
+				f.reject(t, vouchBadBaseRef, "slices_integrated")
+			})
+		}
+	})
+}
+
+func testVouchEvidenceSources(t *testing.T) {
+	for _, name := range []string{
+		"slices-only", "fold-only", "repeated-wave", "later-tip", "no-op-wave", "zero-index",
+		"fold-conflict-metadata", "missing-optional-opening", "after-fixup", "changed-declaration",
+		"user-rebase", "system-rebase", "both-sources", "sha256",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newVouchEvidenceFixture()
+			wave := f.wave()
+			switch name {
+			case "fold-only":
+				f.seed(t, "integration_commit_recorded", f.fold())
+				f.accept(t, evidenceBase, "base_fold", 40, 1)
+				return
+			case "both-sources":
+				f.seed(t, "integration_commit_recorded", f.fold())
+				wave["base_sha"] = strings.Repeat("d", 40)
+				f.seed(t, "slices_integrated", wave)
+				f.seed(t, "integration_commit_recorded", f.fold())
+				f.accept(t, evidenceBase, "slices_integrated+base_fold", 40, 1, 2, 3)
+				return
+			case "repeated-wave", "later-tip":
+				f.seed(t, "slices_integrated", wave)
+				if name == "later-tip" {
+					wave["base_sha"] = strings.Repeat("D", 40)
+				}
+				f.seed(t, "slices_integrated", wave)
+				f.accept(t, evidenceBase, "slices_integrated", 40, 1, 2)
+				return
+			case "no-op-wave":
+				wave["integration_commit_shas"] = []string{}
+				wave["base_fold_outcome"] = "not_attempted"
+			case "zero-index", "missing-optional-opening":
+				f.seed(t, "integration_commit_recorded", f.slice())
+			case "fold-conflict-metadata":
+				wave["base_fold_outcome"] = "conflict"
+				wave["base_fold_conflict"] = map[string]any{"base_attribution": "unavailable"}
+			case "changed-declaration":
+				wave["base_ref"] = "release/y"
+				f.seed(t, "slices_integrated", wave)
+				f.accept(t, "release/y", "slices_integrated", 40, 1)
+				return
+			case "sha256":
+				wave["integration_commit_shas"] = []string{strings.Repeat("A", 64)}
+				wave["base_sha"] = strings.Repeat("b", 64)
+				f.seed(t, "slices_integrated", wave)
+				f.accept(t, evidenceBase, "slices_integrated", 64, 1)
+				return
+			}
+			seq := f.seed(t, "slices_integrated", wave)
+			switch name {
+			case "zero-index":
+				f.seed(t, "consolidated_pr_opened", map[string]any{"pull_request_url": evidenceURL})
+			case "after-fixup":
+				f.audit.seed(t, f.run.ID, "fixup_pushed", audit.ActorAgent, map[string]any{
+					"head_sha": evidenceFold, "branch": f.head, "base_ref": "other",
+				})
+			case "user-rebase":
+				f.audit.seed(t, f.run.ID, CategoryBranchRebased, audit.ActorUser, f.rebase())
+			case "system-rebase":
+				f.seed(t, CategoryBranchRebased, f.rebase())
+			}
+			f.accept(t, evidenceBase, "slices_integrated", 40, seq)
+		})
+	}
+}
+
+// Also usable by the HTTP table. Every unsupported history has a plausible
+// prior and branch. The resolver has no graph or forge input.
+func vouchUnsupportedHistory(t *testing.T, f *vouchEvidenceFixture, name string) (vouchEvidenceRefusal, string) {
+	t.Helper()
+	report := map[string]any{"head_sha": evidenceMerge, "branch": f.head, "base_ref": evidenceBase, "pr_number": f.number}
+	f.audit.seed(t, f.run.ID, "fixup_pushed", audit.ActorAgent, report)
+	switch name {
+	case "standalone", "no-children", "child-with-children", "child-list-error":
+		if name != "standalone" {
+			f.seed(t, "slices_integrated", f.wave())
+		}
+		switch name {
+		case "child-with-children":
+			other := uuid.New()
+			f.run.DecomposedFrom = &other
+		case "child-list-error":
+			f.runs.failProbe = true
+		default:
+			delete(f.runs.getRuns, f.child.ID)
+		}
+		return vouchNotParent, ""
+	case "child-only":
+		f.audit.seed(t, f.child.ID, "slices_integrated", audit.ActorSystem, f.wave())
+	case "opening-only", "adopted-no-proof":
+		f.seed(t, "consolidated_pr_opened", map[string]any{"pull_request_url": evidenceURL})
+		if name == "adopted-no-proof" {
+			f.seed(t, "integration_commit_recorded", f.slice())
+		}
+	case "held-resume-no-proof", "mixed-origins":
+		if name == "mixed-origins" {
+			f.seed(t, "slices_integrated", f.wave())
+		} else {
+			f.seed(t, "push_checkpoint", report)
+		}
+		f.audit.seed(t, f.run.ID, "pull_request_opened", audit.ActorAgent, report)
+		return vouchMixedOrigins, "pull_request_opened"
+	case "plain-slice-only":
+		f.seed(t, "integration_commit_recorded", f.slice())
+	case "rebase-only":
+		f.seed(t, CategoryBranchRebased, f.rebase())
+		return vouchRebaseMismatch, CategoryBranchRebased
+	case "conflict-only":
+		f.seed(t, "slice_integration_conflict", f.wave())
+	case "missing-all":
+		// Only the reported prior.
+	default:
+		t.Fatalf("unhandled history %q", name)
+	}
+	return vouchMissingBase, CategoryBranchRebased
+}
+
+func testVouchEvidenceIdentity(t *testing.T) {
+	t.Run("pinned-opening", func(t *testing.T) {
+		f := newVouchEvidenceFixture()
+		other := "https://github.com/example/widget/pull/7"
+		f.seed(t, "slices_integrated", f.wave())
+		f.seed(t, "consolidated_pr_opened", map[string]any{"pull_request_url": other})
+		f.audit.onRead = func(_ uuid.UUID, _ string, rows []*audit.Entry) ([]*audit.Entry, error) {
+			*f.run.PullRequestURL = other
+			return rows, nil
+		}
+		f.reject(t, vouchOpeningMismatch, "consolidated_pr_opened")
+	})
+	t.Run("nil-run", func(t *testing.T) {
+		f := newVouchEvidenceFixture()
+		f.run = nil
+		f.reject(t, vouchNotParent, "")
+	})
+	t.Run("nil-audit", func(t *testing.T) {
+		f := newVouchEvidenceFixture()
+		s := &Server{cfg: Config{RunRepo: f.runs}}
+		if got := s.resolveVouchBaseEvidence(t.Context(), f.run, f.number); got.Refusal != vouchEvidenceRead || got.BaseRef != "" {
+			t.Fatalf("nil audit returned %+v", got)
+		}
+	})
+	for _, name := range []string{"standalone", "no-children", "child-with-children", "child-list-error", "child-only",
+		"adopted-no-proof", "held-resume-no-proof", "opening-only", "mixed-origins", "plain-slice-only",
+		"rebase-only", "conflict-only", "missing-all"} {
+		t.Run(name, func(t *testing.T) {
+			f := newVouchEvidenceFixture()
+			reason, last := vouchUnsupportedHistory(t, f, name)
+			f.reject(t, reason, last)
+		})
+	}
+	for _, tc := range []struct {
+		name, url string
+		number    int
+	}{
+		{"malformed-tracked-url", "/example/widget/pull/5943", 5943},
+		{"misleading-query", evidenceURL + "?next=/pull/7", 7},
+		{"misleading-fragment", evidenceURL + "#/pull/7", 7},
+		{"misleading-raw-number", evidenceURL + "?ref=/pull/7", 5943},
+		{"tracked-repo-mismatch", "https://github.com/Example/widget/pull/5943", 5943},
+		{"nonpositive-number", "https://github.com/example/widget/pull/0", 0},
+		{"different-number", evidenceURL, 7},
+		{"missing-url", "", 5943},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVouchEvidenceFixture()
+			f.number, f.run.PullRequestURL = tc.number, &tc.url
+			if tc.url == "" {
+				f.run.PullRequestURL = nil
+			}
+			f.seed(t, "slices_integrated", f.wave())
+			f.seed(t, "consolidated_pr_opened", map[string]any{"pull_request_url": tc.url})
+			f.reject(t, vouchInvalidPR, "")
+		})
+	}
+}
+
+func testVouchEvidenceRows(t *testing.T) {
+	for _, category := range []string{"slices_integrated", "integration_commit_recorded", "consolidated_pr_opened", "branch_rebased", "pull_request_opened"} {
+		t.Run(category, func(t *testing.T) {
+			for _, name := range []string{"audit-error", "nil-entry", "wrong-category", "missing-run", "wrong-run", "zero-sequence",
+				"malformed-json", "null-payload", "missing-actor", "user-actor", "agent-actor"} {
+				if strings.HasSuffix(name, "-actor") && (category == "pull_request_opened" || (category == CategoryBranchRebased && name == "user-actor")) {
+					continue // any ordinary opening vetoes, and user rebases are valid
+				}
+				t.Run(name, func(t *testing.T) {
+					f := newVouchEvidenceFixture()
+					f.seed(t, "slices_integrated", f.wave())
+					p := map[string]map[string]any{
+						"slices_integrated": f.wave(), "integration_commit_recorded": f.fold(),
+						"consolidated_pr_opened": {"pull_request_url": evidenceURL},
+						"branch_rebased":         f.rebase(), "pull_request_opened": {"head_sha": evidenceMerge},
+					}[category]
+					f.seed(t, category, p)
+					want := vouchBadEntry
+					switch name {
+					case "audit-error":
+						want = vouchEvidenceRead
+					case "malformed-json", "null-payload":
+						want = vouchBadPayload
+					case "missing-actor", "user-actor", "agent-actor":
+						want = vouchBadActor
+					}
+					f.audit.onRead = func(id uuid.UUID, cat string, rows []*audit.Entry) ([]*audit.Entry, error) {
+						if id != f.run.ID || cat != category {
+							return rows, nil
+						}
+						last := len(rows) - 1
+						bad := *rows[last]
+						rows[last] = &bad
+						switch name {
+						case "audit-error":
+							return rows, errors.New("partial audit read")
+						case "nil-entry":
+							rows[last] = nil
+						case "wrong-category":
+							bad.Category = "fixup_pushed"
+						case "missing-run":
+							bad.RunID = nil
+						case "wrong-run":
+							bad.RunID = &f.child.ID
+						case "zero-sequence":
+							bad.Sequence = 0
+						case "malformed-json":
+							bad.Payload = json.RawMessage(`{"bad"`)
+						case "null-payload":
+							bad.Payload = json.RawMessage("null")
+						case "missing-actor":
+							bad.ActorKind = nil
+						case "user-actor":
+							actor := audit.ActorUser
+							bad.ActorKind = &actor
+						case "agent-actor":
+							actor := audit.ActorAgent
+							bad.ActorKind = &actor
+						}
+						return rows, nil
+					}
+					f.reject(t, want, category)
+				})
+			}
+		})
+	}
+}
+
+// Each bad row has a complete neighbor on the same parent. Silently ignoring
+// malformed evidence would select that neighbor's base in either order.
+func testVouchEvidencePayloads(t *testing.T) {
+	type change struct {
+		name, kind, key string
+		value           any
+	}
+	cases := []change{
+		{"missing-branch", "wave", "consolidated_branch", nil},
+		{"wrong-branch", "slice", "consolidated_branch", "other"},
+		{"head-case", "fold", "consolidated_branch", "upper"},
+		{"missing-merge", "slice", "merge_sha", nil},
+		{"malformed-merge", "slice", "merge_sha", strings.Repeat("X", 40)},
+		{"malformed-wave-sha", "wave", "integration_commit_shas", []string{evidenceMerge, "abc"}},
+		{"wrong-width-wave-sha", "wave", "integration_commit_shas", []string{evidenceMerge, strings.Repeat("b", 64)}},
+		{"slice-claims-base", "slice", "base_ref", evidenceBase},
+		{"slice-claims-sha", "slice", "base_sha", evidenceTip},
+		{"unknown-kind", "fold", "kind", "other"},
+		{"malformed-fold", "fold", "merge_sha", "abc"},
+		{"missing-base-ref", "wave", "base_ref", nil},
+		{"missing-base-sha", "wave", "base_sha", nil},
+		{"short-base-sha", "wave", "base_sha", "abc"},
+		{"wrong-width-base-sha", "wave", "base_sha", strings.Repeat("b", 64)},
+		{"conflicting-waves", "wave", "base_ref", "release/y"},
+		{"conflicting-fold", "fold", "base_ref", "release/y"},
+		{"conflicting-case", "wave", "base_ref", "release/X"},
+		{"older-conflict", "wave", "base_ref", "release/old"},
+		{"negative-index", "slice", "slice_index", -1},
+		{"bad-child", "slice", "child_run_id", "10000000-0000-0000-0000-00000000000z"},
+		{"wave-kind", "wave", "kind", "other"},
+		{"null-slice-kind", "slice", "kind", json.RawMessage("null")},
+		{"empty-slice-kind", "slice", "kind", ""},
+		{"null-slice-base", "slice", "base_ref", json.RawMessage("null")},
+		{"nil-child", "slice", "child_run_id", uuid.Nil.String()},
+		{"bad-wave-child", "wave", "child_run_ids", []string{"bad"}},
+		{"empty-wave", "wave", "child_run_ids", []string{}},
+		{"wrong-count", "wave", "slice_count", 2},
+		{"fold-with-child", "fold", "child_run_id", uuid.New().String()},
+		{"fold-with-index", "fold", "slice_index", 0},
+		{"opening-missing-url", "opening", "pull_request_url", nil},
+		{"opening-url-mismatch", "opening", "pull_request_url", "https://github.com/other/widget/pull/5943"},
+		{"opening-wrong-number", "opening", "pull_request_url", "https://github.com/example/widget/pull/7"},
+		{"rebase-wrong-run", "rebase", "run_id", uuid.New().String()},
+		{"rebase-wrong-number", "rebase", "pr_number", 7},
+		{"rebase-wrong-branch", "rebase", "branch", "other"},
+		{"rebase-missing-base", "rebase", "base_ref", nil},
+		{"rebase-disagrees", "rebase", "base_ref", "release/X"},
+	}
+	for kind, fields := range map[string][]string{
+		"slice":   {"consolidated_branch", "merge_sha", "slice_index", "child_run_id"},
+		"fold":    {"consolidated_branch", "merge_sha", "kind", "base_ref", "base_sha"},
+		"wave":    {"consolidated_branch", "integration_commit_shas", "child_run_ids", "slice_count", "base_ref", "base_sha"},
+		"opening": {"pull_request_url"}, "rebase": {"run_id", "pr_number", "branch", "base_ref"},
+	} {
+		for _, key := range fields {
+			for label, value := range map[string]any{"absent": nil, "null": json.RawMessage("null"), "empty": "", "wrong-type": true} {
+				cases = append(cases, change{kind + "-" + key + "-" + label, kind, key, value})
+			}
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, first := range []bool{false, true} {
+				f := newVouchEvidenceFixture()
+				want, cat, p := vouchBadIntegration, "integration_commit_recorded", f.slice()
+				switch tc.kind {
+				case "fold":
+					p = f.fold()
+				case "wave":
+					cat, p = "slices_integrated", f.wave()
+				case "opening":
+					want, cat, p = vouchOpeningMismatch, "consolidated_pr_opened", map[string]any{"pull_request_url": evidenceURL}
+				case "rebase":
+					want, cat, p = vouchRebaseMismatch, CategoryBranchRebased, f.rebase()
+				}
+				if tc.key == "base_ref" && (tc.kind == "fold" || tc.kind == "wave") {
+					want = vouchBadBaseRef
+					if strings.Contains(tc.name, "conflict") {
+						want = vouchConflictingBase
+					}
+				}
+				p[tc.key] = tc.value
+				switch {
+				case tc.value == nil:
+					delete(p, tc.key)
+				case tc.name == "head-case":
+					p[tc.key] = strings.ToUpper(f.head)
+				case tc.name == "empty-wave":
+					p["slice_count"] = 0
+				}
+				if first {
+					f.seed(t, cat, p)
+				}
+				f.seed(t, "slices_integrated", f.wave())
+				if !first {
+					f.seed(t, cat, p)
+				}
+				f.reject(t, want, cat)
+			}
+		})
 	}
 }
