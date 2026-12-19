@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/gitops"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
 )
 
 // #4079: the decomposed-child push resume, the base-fetch-failure checkpoint
@@ -453,12 +458,23 @@ func TestChildPushResume_PublishesAndReportsPushed(t *testing.T) {
 // TestChildPushResume_CarriesServedPRBody pins #5192 on the child push-resume
 // tail: the footer-free body the #2570 checkpoint preserved rides the "pushed"
 // report, so a resumed child still delivers its `## Test plan` to the parent's
-// consolidated PR. Counterfactual: delete `PRBody: servedPRBody` from the child
+// consolidated PR. Counterfactual: omit `servedPRBody` from the child
 // tail -> PRBody is "" -> RED.
 func TestChildPushResume_CarriesServedPRBody(t *testing.T) {
+	for _, support := range []bool{false, true} {
+		t.Run(fmt.Sprintf("support_%t", support), func(t *testing.T) {
+			testChildHeldReport(t, support)
+		})
+	}
+}
+
+func testChildHeldReport(t *testing.T, support bool) {
 	repo, _, branch, headSHA, treeSHA := pushResumeRepo(t)
 	base := cprGit(t, repo, "rev-parse", "main")
 	cfg := childResumeCfg(repo)
+	cfg.stageAttempt = "current"
+	n := 9000
+	cfg.childPrompt = childPRPrompt{supported: support, status: "truncated", rawBytes: &n}
 	pinBothCheckpointRefs(t, repo, cfg, headSHA)
 	withFakePusher(t)
 	fpr := withFakePROpenerOnly(t)
@@ -481,6 +497,10 @@ func TestChildPushResume_CarriesServedPRBody(t *testing.T) {
 	got := fu.gotPRCalls[0]
 	if got.Outcome != "pushed" {
 		t.Errorf("report outcome = %q, want pushed", got.Outcome)
+	}
+	d := got.ChildPR
+	if (d != nil) != support || (support && (!d.Resumed || !d.Supported || d.StageAttempt != "current" || d.PriorStatus != "truncated" || d.PriorBytes == nil || *d.PriorBytes != n || d.Body != served)) {
+		t.Fatal("resume lost served handoff or dispatch")
 	}
 	if got.PRBody != served {
 		t.Errorf("report PRBody = %q, want the served body %q", got.PRBody, served)
@@ -826,5 +846,196 @@ func TestDropStageSnapshot_SweepsStageRef(t *testing.T) {
 	dropStageSnapshot(ctx, repo, "run-sweep", sibling, &logSink)
 	if !strings.Contains(logSink.String(), `"event":"stage_snapshot_drop_failed"`) || !strings.Contains(logSink.String(), "injected delete failure") {
 		t.Errorf("log = %q, want stage_snapshot_drop_failed carrying the cause", logSink.String())
+	}
+}
+
+// A held publish checks the literal destination, so name the local
+// origin directly instead of relying on the fixture's URL rewrite.
+type localHeldPusher struct {
+	gitops.Pusher
+	bare string
+}
+
+func (p *localHeldPusher) PushCommittedBranch(ctx context.Context, a gitops.PushCommittedBranchArgs) (*gitops.PushCommittedBranchResult, error) {
+	a.RemoteURL, a.PushToken = p.bare, ""
+	return p.Pusher.PushCommittedBranch(ctx, a)
+}
+
+// Reject only fixture pushes. A real local receive refusal leaves a
+// committed but unpublished tree for the runner's durable pin.
+func rejectChildPush(t *testing.T, bare string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(bare, "hooks", "pre-receive"), []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRun_ChildPRFallbackFailedPushResume(t *testing.T) {
+	for _, mode := range []string{"omitted", "retained", "base_fetch", "aggressive", "rearm", "old", "downgrade"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+			repo, bare, _ := verifiedTreeRepo(t)
+			base := "main"
+			if mode == "base_fetch" {
+				base = "missing-wave"
+			} else {
+				rejectChildPush(t, bare)
+			}
+			prompt := childDispatch(childConfig().stageAttempt)
+			prompt.VerifyCommand = "true"
+			prompt.ScopeFiles = []upload.ScopeFile{{Path: "a.txt", Operation: "modify"}}
+			firstMode := ""
+			if mode == "aggressive" {
+				firstMode = mode
+			}
+			peer := serveChild(t, prompt, firstMode)
+			v := peer.v
+			path, _ := withAgentHandoffPaths(t, childRun, childStage)
+			inv := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(_ int, inv agent.Invocation) {
+				mustWrite(t, filepath.Join(inv.WorkingDir, "a.txt"), "verified child edit\n")
+				mustWrite(t, path, childTitle+"\n\n"+v.Source+"\n")
+			}}
+			withFakeInvoker(t, inv)
+			opener := withFakePROpenerOnly(t)
+			copyState := "matched"
+			if mode == "omitted" {
+				omitChildPack(t, nil)
+				copyState = "unavailable"
+			}
+			old := newPusher
+			newPusher = func() pusher { return &localHeldPusher{bare: bare} }
+			t.Cleanup(func() { newPusher = old })
+			peer.run(t, repo, base, exitFailure)
+			if len(peer.reports) != 1 || peer.reports[0].ResumeKind != "push" || peer.reports[0].PRBody != v.Body {
+				t.Fatal("push checkpoint missing selected input")
+			}
+			childLine(t, peer.next(t, "raw").body, "")
+			trace := peer.next(t, "redacted")
+			want := v.Body
+			if mode == "omitted" {
+				want = ""
+			}
+			childLine(t, trace.body, want)
+			held := peer.next(t, "")
+			status, fragment := "truncated", v.Body[:8192]
+			if mode == "aggressive" {
+				if !bytes.Contains(held.body, []byte(`"pr_body_status":"truncated"`)) {
+					t.Error("first failure missed raw cut")
+				}
+				held = peer.next(t, "")
+				status, fragment = "dropped_over_cap", ""
+			}
+			var cp map[string]any
+			if json.Unmarshal(held.body, &cp) != nil || cp["pr_body_status"] != status || cp["pr_body_copy"] != copyState || cp["pr_body_report_attempt"] != v.A || cp["pr_body_raw_bytes"] != float64(len(v.Body)) {
+				t.Fatal("signed failure lost cause or provenance")
+			}
+			if mode != "omitted" {
+				if cp["pr_body_bundle_sha256"] != fmt.Sprintf("%x", sha256.Sum256(trace.body)) || cp["pr_body_sha256"] != v.Hash || cp["pr_body_trace_attempt"] != v.A {
+					t.Error("wrong checkpoint association")
+				}
+			} else if cp["pr_body_sha256"] != nil {
+				t.Error("omission invented proof")
+			}
+			head, _ := cp["head_sha"].(string)
+			branch, _ := cp["branch"].(string)
+			if branch != v.Branch || head == "" || cprGit(t, repo, "rev-parse", head+"^{tree}") != cp["verified_tree_sha"] || cp["base_sha"] != cprGit(t, repo, "rev-parse", "main") {
+				t.Fatal("wrong held coordinates")
+			}
+			if !strings.Contains(cprGit(t, repo, "log", "-1", "--format=%B", head), "handoff-tail-6199") {
+				t.Fatal("Git fallback lost the omitted tail")
+			}
+			if mode != "base_fetch" {
+				if err := os.Remove(filepath.Join(bare, "hooks", "pre-receive")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustWrite(t, path, "feat: unrelated\n\nwrong draft")
+			for _, attempt := range []string{v.B, v.C} {
+				resume := childDispatch(attempt)
+				resume.OpenPRFromHeldCommit = true
+				resume.HeldCommitResumeKind = cp["resume_kind"].(string)
+				resume.HeldCommitBranch = branch
+				resume.HeldCommitSHA = head
+				resume.HeldCommitBaseSHA = cp["base_sha"].(string)
+				resume.HeldCommitVerifiedTreeSHA = cp["verified_tree_sha"].(string)
+				resume.HeldCommitPRTitle, _ = cp["title"].(string)
+				resume.HeldCommitPRBody, _ = cp["body"].(string)
+				if resume.HeldCommitPRBody != fragment || fragment == "" && cp["body"] != nil {
+					t.Fatal("carrier text changed")
+				}
+				count := len(v.Body)
+				resume.HeldCommitPRBodyStatus = status
+				resume.HeldCommitPRBodyRawBytes = &count
+				if mode == "old" {
+					resume.SupportsChildPRBodyStatus = false
+					resume.HeldCommitPRBodyStatus = ""
+					resume.HeldCommitPRBodyRawBytes = nil
+				}
+				nextMode, exit := "", exitOK
+				if mode == "rearm" && attempt == v.B {
+					nextMode, exit = "rearm", exitFailure
+				}
+				if mode == "downgrade" {
+					nextMode = "downgrade"
+				}
+				next := serveChild(t, resume, nextMode)
+				next.run(t, repo, "main", exit)
+				if _, err := os.Stat(path); err != nil || inv.callIdx != 1 || len(next.traces) != 0 || opener.gotArgs != nil {
+					t.Fatal("resume consumed sidecar, reinvoked, uploaded or opened PR")
+				}
+				post := next.next(t, "")
+				var got map[string]any
+				if json.Unmarshal(post.body, &got) != nil || got["outcome"] != "pushed" || got["head_sha"] != head || got["base_sha"] != cp["base_sha"] || got["branch"] != branch || cprGit(t, bare, "rev-parse", "refs/heads/"+branch) != head {
+					t.Fatal("resume did not publish held coordinates")
+				}
+				if mode == "old" || mode == "downgrade" {
+					if bytes.Contains(post.body, []byte(`"pr_body_`)) || got["body"] != fragment {
+						t.Fatal("strict legacy peer received new fields or changed text")
+					}
+					break
+				}
+				if got["pr_body_resumed"] != true || got["pr_body_copy"] != "unknown" || got["pr_body_prior_status"] != status || got["pr_body_prior_bytes"] != float64(count) || got["pr_body_report_attempt"] != attempt || got["pr_body_trace_attempt"] != nil || got["pr_body_sha256"] != nil {
+					t.Fatal("resume lost earlier disposition or invented association")
+				}
+				vector := "resumed"
+				if mode == "aggressive" {
+					vector = "resume_after_retry"
+				}
+				if attempt == v.C {
+					vector = "resume_after_rearm"
+				}
+				// Real Git IDs vary. Compare the complete signed payload after
+				// substituting just the two fixture commit IDs.
+				expected := strings.NewReplacer(v.Head, head, v.Base, resume.HeldCommitBaseSHA).Replace(v.Reports[vector].JSON)
+				if string(post.body) != expected {
+					t.Fatal("resume differs from shared vector " + vector)
+				}
+				if exit == exitOK {
+					break
+				}
+				if len(next.reports) != 2 || len(next.wire) != 1 || next.reports[1].PRBody != fragment {
+					t.Fatal("failed resume did not re-arm exactly once")
+				}
+				cp = nil
+				if json.Unmarshal(next.next(t, "").body, &cp) != nil || cp["pr_body_prior_status"] != status || cp["pr_body_prior_bytes"] != float64(count) || cp["pr_body_report_attempt"] != v.B || cp["pr_body_resumed"] != true || cp["body"] != fragment || cp["head_sha"] != head || cp["branch"] != branch {
+					t.Fatal("re-arm lost held input")
+				}
+			}
+		})
+	}
+}
+
+// Implement prompts can advertise support on standalone runs as well.
+// A transient failure must still re-arm their ordinary push unchanged.
+func TestRun_ChildPRStandaloneRearm(t *testing.T) {
+	cfg := checkpointResumeCfg(t.TempDir())
+	cfg.stageAttempt = "current"
+	cfg.childPrompt = childPRPrompt{supported: true}
+	fu := newFakeUploader(t)
+	fu.instTokenErr = errors.New("mint failed")
+	var log strings.Builder
+	code := openHeldCommitPR(t.Context(), cfg, "head", "branch", "base", resumeKindPush, "tree", childTitle, "served", &log, fu, &upload.IssuedKey{PrivateKey: fu.priv})
+	if code != exitFailure || fu.gotPRArgs == nil || fu.gotPRArgs.ResumeKind != resumeKindPush || fu.gotPRArgs.PRBody != "served" || fu.gotPRArgs.ChildPR != nil {
+		t.Fatal("standalone re-arm changed or carried child input")
 	}
 }

@@ -1334,7 +1334,7 @@ git stash apply refs/fishhawk/checkpoints/<run_id>/<stage_id>-stash             
 
 **Base-fetch arm (`maybeArmBaseFetchFailureCheckpoint`), child-only.** Silent unless `errors.Is(err, gitops.ErrBaseFetchFailed)`. It pins the stash SHA whenever the error carries one, even with no verified tree. It ARMS a push-kind checkpoint only when every precondition holds, each refusal named on `push_checkpoint_not_armed {reason, source:"base_fetch_failure"}`: a decomposition child that is not a fix-up (`not_decomposed_child`); the backend advertised push-resume (`backend_capability_absent`); a non-empty verified tree (`no_verified_tree`); and `synthesizeVerifiedCommit` succeeds (`synthesis_failed`). The synthesized commit is `git commit-tree <verified tree> -p HEAD` with the stage's commit message plus an explicit `Signed-off-by: <author> <email>` trailer (DCO; `commit-tree` has no `--signoff`) under the App bot identity, re-proved for tree and parent before use. The checkpoint records branch = the slice branch, head = the synthesized commit, base = HEAD. CHILD-ONLY because a standalone run deliberately cuts from a freshly fetched base (ADR-035 / #861 / #797) — on an unpinned stage the commit-time `FreshFetchBase` fetch, and since #3973 on a pinned stage the dispatch-time pin, itself a tip freshly fetched by the #3454 advance — so a commit parented on its ambient HEAD could launder a foreign commit into the branch base — while a child's HEAD is the runner-controlled `child_base_checkout` base the verify ran on. A pinned standalone stage's HEAD at this failure site is the pin, but the arm stays child-only: #3973 did not edit this code (see "#4079 interaction" in the #3973 section).
 
-**Child consume arm (`openHeldCommitPR`).** For `cfg.decomposedFromRunID != ""` every kind except `push` is refused before any token mint or forge touch (`child_resume_kind_unsupported`, PERMANENT, category C): a child never arms `pr_open` and never parks exempt-eligible, so either kind would open a PR from a slice branch. A child push resume runs the same four consume guards and `PushCommittedBranch`, then reports `{outcome:"pushed", branch, head_sha, base_sha, files_changed_count}` — the ordinary child arm's report; `files_changed_count` diffs the held commit against its base directly, since the resume never checks the held commit out — logs `push_resume_child_pushed`, releases the checkpoint refs, and returns. It NEVER opens a PR. A report failure after the publish re-arms as `push`, not `pr_open`: the non-clobber guard accepts `tip == held SHA` and `PushCommittedBranch` is idempotent there, so the next retry re-reports. Pinned by `TestChildPushResume_PublishesAndReportsPushed`, `TestChildHeldCommit_RefusesNonPushKinds`, `TestChildPushResume_ReportFailureRearmsAsPush`, `TestBaseFetchFailure_ChildArmsSynthesizedCheckpoint`, `TestOpenPRAndShipArtifact_ChildBaseFetchFailure_ArmsAndNamesRefs` and `TestPushFailureCheckpoint_PinsCheckpointRef`. The done-means lifecycle (E55.16 / #3916) is `TestChildRetryLifecycle_PushFailureRetryRedispatch_NeverOpensPR`: a child push-transport failure arms and reports a push checkpoint, then `run()` with the `run_children` argv, fed the prompt served for those REPORTED coordinates, publishes the slice branch and reports `pushed` with no agent re-run and no PR-opener call in either pass.
+**Child consume arm (`openHeldCommitPR`).** For `cfg.decomposedFromRunID != ""` every kind except `push` is refused before any token mint or forge touch (`child_resume_kind_unsupported`, PERMANENT, category C): a child never arms `pr_open` and never parks exempt-eligible, so either kind would open a PR from a slice branch. A child push resume runs the same four consume guards and `PushCommittedBranch`, then reports `pushed` with branch, head, base, file count and the served child handoff described below. The runner computes `files_changed_count` by diffing the held commit against its base directly, since the resume never checks the held commit out. It logs `push_resume_child_pushed`, releases the checkpoint refs and returns. It NEVER opens a PR. A report failure after the publish re-arms as `push`, not `pr_open`: the non-clobber guard accepts `tip == held SHA` and `PushCommittedBranch` is idempotent there, so the next retry re-reports. Pinned by `TestChildPushResume_PublishesAndReportsPushed`, `TestChildHeldCommit_RefusesNonPushKinds`, `TestChildPushResume_ReportFailureRearmsAsPush`, `TestBaseFetchFailure_ChildArmsSynthesizedCheckpoint`, `TestOpenPRAndShipArtifact_ChildBaseFetchFailure_ArmsAndNamesRefs` and `TestPushFailureCheckpoint_PinsCheckpointRef`. The done-means lifecycle (E55.16 / #3916) is `TestChildRetryLifecycle_PushFailureRetryRedispatch_NeverOpensPR`: a child push-transport failure arms and reports a push checkpoint, then `run()` with the `run_children` argv, fed the prompt served for those REPORTED coordinates, publishes the slice branch and reports `pushed` with no agent re-run and no PR-opener call in either pass.
 
 **Honest residuals.**
 
@@ -1342,6 +1342,66 @@ git stash apply refs/fishhawk/checkpoints/<run_id>/<stage_id>-stash             
 - The held-commit and `-stash` refs are written only at the `commit+push` failure site. A failed committed gate can pin the verify gate's `fishhawk verify wip` commit (`-verify`, #4190; see "Verify-head pin and reverify resume"), and since #5535 a PASSING committed verify on a push-gated stage pins it too, immediately before the trace bundle is built (see "Pre-trace verify pin and the trace stage state"). A child torn down or reaped in the short window between a passing verify and that pin (the diff-coverage measurement), or whose pin failed open, still leaves the commit UNREFERENCED (recoverable only by an object scan within gc's grace period).
 - ~~A concurrent stash push by another session between the stash and the SHA read pins the wrong stash commit.~~ Closed by ADR-115 D2 (#4648): the snapshot SHA is returned by the call that built it and lives on a stage-keyed ref, so no shared stack is read.
 - The tree/parent re-proof inside `synthesizeVerifiedCommit` is belt-and-braces: `commit-tree` builds exactly the tree and parent it is given, so no fixture can make it fire.
+
+## Child PR handoff ([ADR-174](../../../docs/adr/174-child-pr-handoff.md), #6199)
+
+A successful child implement pass with trace upload takes one snapshot after
+verify repairs and before packing. This requires a dispatch attempt and
+`supports_child_pr_body_status` from that fetch. Fix-ups, parked and failed
+passes and local-only bundles skip it. The 1 MiB reader tries the keyed PR
+description first and tries the legacy path only on absence. The memo freezes
+the source, reason, title and footer-free body, including a miss. Replacing
+a file during upload cannot change the commit or report for that pass.
+
+- Missing, empty, whitespace-only and title-only input yield `absent`.
+  A malformed title, incomplete or oversized read, invalid UTF-8 or uncertain,
+  invalid or blank redaction of nonblank text yields `withheld`. Neither
+  borrows text from another sidecar, a placeholder or the issue.
+- Apply the known-value and default redactors before JSON encoding. Keep
+  internal line endings and spaces. SHA-256 covers these complete UTF-8
+  bytes before fitting. The [bundle packer](../../internal/bundle/README.md)
+  can append one reserved `child_pr_body` event only to the redacted upload.
+  Agent-supplied copies are discarded. Raw, gate evidence and `--bundle-out`
+  exclude the extra event. Size pressure leaves the baseline intact and logs
+  only a bounded omission reason. Other pack failures retain the usual refusal.
+- A signed fetch opts into exact held text with `X-Fishhawk-Child-PR-Body: v1`.
+  The [upload protocol](../../../docs/api/v0.md) probes the current run and
+  attempt with an uncached HEAD before **each** enriched delivery, including
+  retries. Unknown support uses the legacy envelope. A redacted 202 must echo
+  the run, stage, variant, running state and SHA-256 of the selected gzip.
+  The attempt comes from the probed dispatch. A baseline success records
+  omission. A mismatching acknowledgment cannot establish a match.
+- The signed report separates `recorded`, `truncated` and `dropped_over_cap`
+  from copy availability. The 8 KiB marked body and 32 KiB serialized request
+  limits still apply. A rebase conflict starts a fresh child PR generation.
+  Sweep both paths before each re-invocation. A missing or rejected rewrite
+  loses the old description. Only identical complete redacted bytes can
+  reuse the receipt. A changed tail means unavailable even if the prefix
+  fits identically. The runner never uploads a replacement trace.
+- Both the failed-push and synthesized base-fetch checkpoints carry the
+  same selected text. A raw cut can lack a marker. An aggressive 4xx retry
+  can discard all held text. Signed resume uses exactly the served fragment
+  or absence and carries prior status and size separately, even on re-arm.
+  It reads no sidecar and invokes no agent or trace upload. The new attempt
+  requests association with the served checkpoint. Only the controller can
+  verify continuity to the original upload. Legacy peers, mixed deployments
+  and lost metadata can leave recovery unknown.
+
+**Visibility limit.** Without a commit-message sidecar the existing Git
+fallback includes the original PR body and footer, even for a synthesized
+checkpoint commit. Git readers can already see an unredacted tail omitted
+from a report. Commit text never proves recovery. Authorized trace readers
+can see superseded or unpublished drafts and redaction can miss secrets.
+Only the current protected comparison can confirm a retained copy. Ordinary
+replacement and expiry still apply.
+
+**ADR-167.** Reviewers receive agent claims from
+`gate_evidence.data.fixup_counterfactuals` separately from runner measurements.
+Child narrative stays outside that channel. A future prompt manifest records
+the source and available/rendered bytes per consulted self-report, with
+`included` for full delivery, `truncated` for compaction or partial loss and
+`dropped` for omission, including reasons for loss. A locator alone delivers
+no claim. This command writes no prompt manifest.
 
 ## Verify-head pin and reverify resume ([#4190](https://github.com/kuhlman-labs/fishhawk/issues/4190))
 
@@ -1421,13 +1481,13 @@ A retried pull-request upload can reach a backend whose required gating pass is 
 
 Both callers pass the run's context, which has no deadline. Exhaustion returns `upload.ErrLivePassBudgetExhausted` with nothing moved, and a lost pass answers `409`; `pushFailureCategory` and `heldCommitShipCategory` map each to category C, and the `failed` outcome never waits, so the report lands and a resume re-arms its obligation. This is not an unlimited wait guarantee: a pass still running at its lifetime end is cut by the owner's deadline and decides nothing. Pinned whole-run by `TestOpenPRAndShipArtifact_LongSupplementalPass` and `TestOpenHeldCommitPR_LongSupplementalPass`. The client's own rules live with `runner/internal/upload`.
 
-## Held-commit resume opens a REAL pull request (E67.5 / [#2570](https://github.com/kuhlman-labs/fishhawk/issues/2570))
+## Standalone held-commit resume opens a REAL pull request (E67.5 / [#2570](https://github.com/kuhlman-labs/fishhawk/issues/2570))
 
 Both zero-re-run resumes above — the #1231 scope-completeness `exempt` resolution and the #2169 PR-open checkpoint — take the pre-agent short-circuit, so no agent runs and no PR-description handoff is written. `prTitleAndBody` therefore fell straight through to its generic fallback and the resumed PR opened as `chore: fishhawk implement stage <id>` with a two-line body: no summary, no test plan, and no `Closes #N` — so merging never auto-closed the trigger issue and `main`'s history recorded a meaningless commit subject.
 
 **The /tmp handoff cannot serve the resume, so the text round-trips through the backend.** The issue's first proposal was to re-read the keyed `/tmp/fishhawk-pr-<run>-<stage>.md` handoff on resume. That cannot work: `openPRAndShipArtifact` resolves the PR text BEFORE `CommitAndPush` runs the gates that park, and `loadAgentAuthoredPR` DELETES the file it read on every read path (delete-after-read, so a stale handoff can never bleed into a later run). By the time the stage parks or checkpoints the file is already consumed — and on an ephemeral GitHub-Actions runner `/tmp` is gone outright before the retry dispatches. The backend is the only storage a same-host AND a fresh-host resume can both reach. `TestOpenHeldCommitPR_FallbackStillOpensPR` pins this: it asserts the PLACEHOLDER, so a surviving-handoff world would fail it.
 
-**Capture at park / checkpoint time.** `prTitleAndBodyParts` splits `prTitleAndBody` into its pre-footer half, returning the agent's title + body and whether the agent actually authored them. `openPRAndShipArtifact` captures those values (only when agent-authored — the placeholder is deliberately never persisted, or the backend's fallback could not tell recovered text from a placeholder) and rides them on both reports: the `scope_park` ship, and the `pushCheckpoint` that `reportPullRequestFailure` copies onto the `{outcome:"failed"}` report. Both wire fields are `omitempty`, so every report shipped without PR text — and every signature and content hash over it — is BYTE-IDENTICAL to the pre-#2570 bytes.
+**Capture at park / checkpoint time.** `prTitleAndBodyParts` splits `prTitleAndBody` into its pre-footer half, returning the agent's title + body and whether the agent actually authored them. `openPRAndShipArtifact` captures those values (only when agent-authored — the placeholder is deliberately never persisted, or the backend's fallback could not tell recovered text from a placeholder) and rides them on both reports: the `scope_park` ship, and the `pushCheckpoint` that `reportPullRequestFailure` copies onto the `{outcome:"failed"}` report. Both wire fields are `omitempty`, so every standalone report shipped without PR text — and every signature and content hash over it — is BYTE-IDENTICAL to the pre-#2570 bytes.
 
 **Footer ownership is single and explicit.** The persisted body EXCLUDES the Fishhawk attribution footer. The runner that OPENS the pull request appends it exactly once — `prTitleAndBody` on the ordinary path, `openHeldCommitPR` on the resume path. Persisting a footered body would double the footer on resume, stamp it with the branch and audit URL of the wrong pass, and expose it to the size clamp below.
 
@@ -1478,7 +1538,7 @@ This is the ORDINARY path, not the [#2570](https://github.com/kuhlman-labs/fishh
 
 **Obligation for a future call site.** The emit is at the call sites BY DESIGN, which means a third production caller of `prTitleAndBodyParts` added without its own emit would regain today's silence. Stated here so it is discoverable rather than folklore.
 
-## A base-rebase re-invoke replays the agent handoffs (E67.93 / [#2840](https://github.com/kuhlman-labs/fishhawk/issues/2840))
+## Standalone PR and commit-message replay after a base rebase (E67.93 / [#2840](https://github.com/kuhlman-labs/fishhawk/issues/2840))
 
 Four PRs ([#2741](https://github.com/kuhlman-labs/fishhawk/pull/2741), [#2755](https://github.com/kuhlman-labs/fishhawk/pull/2755), [#2776](https://github.com/kuhlman-labs/fishhawk/pull/2776), [#2779](https://github.com/kuhlman-labs/fishhawk/pull/2779)) opened with the `chore: fishhawk implement stage <id>` placeholder title, a placeholder body and a placeholder commit message even though their agents had written a perfectly good PR description — so the trigger issue never auto-closed. The agent did nothing wrong; the stage hit a base-rebase conflict.
 
@@ -1491,7 +1551,9 @@ Four PRs ([#2741](https://github.com/kuhlman-labs/fishhawk/pull/2741), [#2755](h
 
 Each loader `os.Remove`s whichever path it read, on every return path, so a stale handoff can never bleed into a later run/stage. That is right ACROSS stages and wrong WITHIN one, because `openPRAndShipArtifact` resolves both handoffs BEFORE `CommitAndPush` can fail with `gitops.ErrBaseRebaseConflict` — and on that error `run()` re-invokes the agent (`reinvokeOnBaseRebaseConflict`, [#989](https://github.com/kuhlman-labs/fishhawk/issues/989)) and calls `openPRAndShipArtifact` a SECOND time. By then both files are gone, so the second pass falls through to the placeholder for the title, the body AND the commit message. The runner log was the only place this was observable at all, and it said nothing about it.
 
-**`agentHandoff` is a per-stage memo, armed lazily.** `cfg.handoff` is a runtime-set POINTER field on `config` (the `agentBinary`/`agentVersion` idiom), armed in `run()` immediately before the FIRST `openPRAndShipArtifact` call of an implement stage and nil everywhere else. `config` is passed by value, but copying a struct copies the pointer, not the pointee — so both calls share ONE memo without adding a 16th parameter to a function with 38 test call sites and two shared wire goldens that construct its args directly.
+**These replay rules cover standalone PR descriptions and initial commit messages.** Child PR descriptions follow ADR-174 above, including the pre-pack snapshot and fresh generation on conflict.
+
+**Standalone `agentHandoff` is a per-stage memo, armed lazily.** `cfg.handoff` is a runtime-set POINTER field on `config` (the `agentBinary`/`agentVersion` idiom), armed in `run()` immediately before the FIRST `openPRAndShipArtifact` call of a standalone implement stage. `config` is passed by value, but copying a struct copies the pointer, not the pointee — so both calls share ONE memo without adding a 16th parameter to a function with 38 test call sites and two shared wire goldens that construct its args directly.
 
 Arming LAZILY rather than hoisting the capture above the retry is deliberate. A hoist would move the loaders' emits (`pr_template_warning`, `pr_description_legacy_path`, `implement_commitmsg_empty`) earlier in the runner log and break first-pass byte-identity. With a memo the FIRST read still happens inside `openPRAndShipArtifact`, at the same point, with the same emits in the same order; only a SECOND pass consults the memo. `TestAgentHandoff_ArmedNoConflictUnchanged` asserts an armed memo is indistinguishable from a nil one across every handoff shape, and the unedited `testdata/wire/ordinary_pr_artifact.json` golden is the independent byte-level detector.
 
