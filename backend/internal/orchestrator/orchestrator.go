@@ -246,6 +246,10 @@ type Orchestrator struct {
 	// still opened first and the consolidated review still fired).
 	FanInVerify FanInVerifyGate
 
+	// ChildPRRecovery checks one exact pushed entry while opening the parent
+	// PR. Only a disposition crosses this boundary (ADR-174).
+	ChildPRRecovery func(context.Context, *audit.Entry) ChildPRRecovery
+
 	// SliceConcerns, when wired, imports the succeeded children's open HIGH
 	// and MEDIUM concerns into the parent's ledger on every fan-in pass
 	// (E94.1 / #4692, ADR-117 D2), immediately before slices_integrated is
@@ -1230,7 +1234,7 @@ func (o *Orchestrator) openConsolidatedPRLocked(ctx context.Context, r *run.Run,
 	// open, and adds no forge call.
 	slices := o.consolidatedSliceTexts(ctx, r, approvedPlan, childIDs)
 
-	title, body := consolidatedPRTitleBody(r, approvedPlan, implStageID, head, o.ExternalURL, childRunIDs, slices)
+	title, body := consolidatedPRTitleBody(r, approvedPlan, implStageID, head, o.ExternalURL, childRunIDs, slices, cerr != nil)
 
 	// Defence in depth (#4110): before creating, adopt an already-open PR for
 	// the consolidated head — a retry after a create-succeeded / stamp-failed
@@ -1550,21 +1554,18 @@ var conventionalCommitHeaderRe = regexp.MustCompile(`^(feat|fix|docs|refactor|te
 // `Refs #N` instead, so merging the consolidated PR does not close the issue; a
 // nil plan keeps `Closes #N`.
 //
-// SLICE SECTIONS (#5192). Between the summary bullets and the closing line,
-// renderSliceSections splices each succeeded slice's own `## Test plan` and
-// `## Notes` (slices, from consolidatedSliceTexts) under one heading per
-// section, one `### Slice N: <title> (run <short>)` per contributing slice. On
-// a full delivery each slice's bare own-issue closing line is dropped (the
-// parent writes the one closing line); on a partial delivery every slice text
-// is neutralized to `Refs` as its LAST step. nil or empty slices leave the
-// body byte-identical to the pre-#5192 rendering.
+// ADR-174 reserves Notes for every successful indexed child, even when its
+// newest push lacks usable text. A failed listing is explicitly unknown.
+// Fit the whole Markdown body, including the parent footer. Prefer losing
+// prose to losing references. Only an irreducible overflow may replace
+// entries with a count and the parent listing locator.
 //
 // Defensive by construction: nil/empty IssueContext, a nil plan, and a plan
 // lacking a summary or sub_plan titles each still yield a valid, run-id-stamped
 // PR — the open never fails on missing context. childIDs pairs positionally
 // with p.Decomposition.SubPlans; the pairing is descriptive metadata only, so a
 // length mismatch degrades to titles-only bullets rather than mispairing.
-func consolidatedPRTitleBody(r *run.Run, p *plan.Plan, implStageID uuid.UUID, head, baseURL string, childIDs []uuid.UUID, slices []sliceText) (title, body string) {
+func consolidatedPRTitleBody(r *run.Run, p *plan.Plan, implStageID uuid.UUID, head, baseURL string, childIDs []uuid.UUID, slices []sliceText, listingFailed bool) (title, body string) {
 	// Title: a Conventional Commits header. An issue title that already
 	// matches the header shape is used verbatim (no double prefix); a
 	// non-conventional title gets the `chore: ` prefix; no issue title falls
@@ -1580,46 +1581,52 @@ func consolidatedPRTitleBody(r *run.Run, p *plan.Plan, implStageID uuid.UUID, he
 		title = fmt.Sprintf("chore: fishhawk consolidated run %s", shortRunID(r.ID))
 	}
 
+	issue := 0
+	if r.IssueContext != nil {
+		issue = r.IssueContext.Number
+	}
+	md := sliceMarkdown{issue: issue, partial: p.IsPartialDelivery(), repo: r.Repo}
+	closing := ""
+	if issue > 0 {
+		keyword := "Closes"
+		if md.partial {
+			keyword = "Refs"
+		}
+		closing = fmt.Sprintf("\n\n%s #%d", keyword, issue)
+	}
+	footer := closing + consolidatedPRFooter(r.ID, implStageID, head, baseURL)
+	relative := closing + consolidatedPRFooter(r.ID, implStageID, head, "")
+
 	var b strings.Builder
 	b.WriteString("## Summary\n\n")
 	if p != nil && p.Summary != "" {
-		b.WriteString(p.Summary)
+		summary := p.Summary
+		if len(slices) > 0 || listingFailed {
+			summary = md.quote(md.clean(summary))
+		}
+		b.WriteString(summary)
 	} else {
 		fmt.Fprintf(&b, "Consolidated changes for decomposed run %s.", r.ID)
 	}
-
-	// Per-slice bullet list from the approved plan's sub_plans. Pair each
-	// bullet with its child run's short id ONLY when the counts line up
-	// (positional pairing relies on ListRuns mint order — descriptive, not
-	// load-bearing); a mismatch degrades to titles-only bullets.
+	summary := b.String()
 	if p != nil && p.Decomposition != nil && len(p.Decomposition.SubPlans) > 0 {
-		pairIDs := len(childIDs) == len(p.Decomposition.SubPlans)
 		b.WriteString("\n")
 		for i, sub := range p.Decomposition.SubPlans {
-			b.WriteString("\n- ")
-			b.WriteString(sub.Title)
-			if pairIDs {
+			label := sub.Title
+			if len(slices) > 0 || listingFailed {
+				label = md.label(label)
+			}
+			b.WriteString("\n- " + label)
+			if len(childIDs) == len(p.Decomposition.SubPlans) {
 				fmt.Fprintf(&b, " (run %s)", shortRunID(childIDs[i]))
 			}
 		}
 	}
-
-	issueNumber := 0
-	if r.IssueContext != nil {
-		issueNumber = r.IssueContext.Number
+	if listingFailed {
+		footer = childListUnavailable + footer
+		relative = childListUnavailable + relative
 	}
-	b.WriteString(renderSliceSections(slices, baseURL, issueNumber, p.IsPartialDelivery(), r.Repo))
-
-	if r.IssueContext != nil && r.IssueContext.Number > 0 {
-		keyword := "Closes"
-		if p.IsPartialDelivery() {
-			keyword = "Refs"
-		}
-		fmt.Fprintf(&b, "\n\n%s #%d", keyword, r.IssueContext.Number)
-	}
-
-	b.WriteString(consolidatedPRFooter(r.ID, implStageID, head, baseURL))
-	return title, b.String()
+	return title, md.fit(slices, b.String(), summary, footer, relative, consolidatedBodyBudget)
 }
 
 // consolidatedPRFooter renders the Fishhawk attribution footer appended to the

@@ -135,7 +135,7 @@ In `Advance`, when the run is a decomposed parent (`decomposed_from == nil` AND 
 
 - Head = the consolidated branch `fishhawk/run-<first8(parentID)>-consolidated` (the `consolidatedBranch` helper; a NON-NESTING sibling of the slice branches, renamed under #1243 — see "Fan-in integration" below for the D/F-conflict rationale).
 - Base = the repository's forge default branch, resolved through `o.DefaultBranch` (`baseBranch`, #4660; NOT `TriggerRef`, which is an `issue:NNN` string). An unresolved read returns `resolve base branch: <*defaultbranch.UnresolvedError>` and `Advance` fails with its existing `open consolidated pr` error: no PR is opened and no URL is stamped. Title/body from the run's `issue_context`.
-- **Slice sections (#5192).** Between the summary bullets and the `Closes`/`Refs` line, the body carries one `## Test plan` and one `## Notes` section, each with a `### Slice N: <title> (run <short>)` entry per succeeded slice (`consolidatedSliceTexts`, ascending `slice_index`). A slice's text is the `pr_body` (`ChildPushedPRBodyKey`, bounded by `ClampChildPushedPRBody` to 8 KiB) on its NEWEST `child_pushed` row; a newest row without one, a missing row, a list error or an undecodable payload WARN-logs and omits the slice, and an empty section gets no heading or placeholder, so with no slice text the body is byte-identical to the pre-#5192 one. `renderSliceSections` applies, in order: extraction (fence-aware, `## Summary` dropped); on a FULL delivery, a strip of lines that are exactly a bare closing directive for the run's own issue (`#N` or this repo's `owner/repo#N`, with list, blockquote or emphasis markers), every other line kept byte-for-byte; trim and omit-empty; a 40 KiB total budget that counts each text AS RENDERED, fence closer and `Refs` rewrite included (the crossing slice is cut after reserving room for both, and it and every later slice point at `/v0/runs/<child>/audit`), so the spliced slice text never exceeds 40 KiB; `closeOpenFence`, whose closer is the shortest that closes the fence for its content (the opener is shortened to match, so an 8,100-backtick opener is never mirrored); then LAST, on a PARTIAL delivery only, a rewrite of active closing references to the run's issue as `Refs` (this repo's `owner/repo#N` pre-pass, then `NeutralizeClosingReferences`), so no later cut can re-expose one. Every size cut this path adds backs off to a newline within the final 512 bytes, else past a trailing `#` plus digits, so a cut never leaves `Fixes #51` from `Fixes #5121`. Accepted residuals: the whole-body 8 KiB bound can cut `## Notes` first on an over-long body (the truncation marker stays visible); full-delivery slice text can still carry active closing references to OTHER issues, as a single-run PR can; an unterminated `<!--` or `<details>` in slice text can hide later content; on a PARTIAL delivery, the URL form `Closes https://github.com/<repo>/issues/N` and a 4+-space-indented pseudo-fence (read as a fence here, as an indented code block by GitHub) can leave an active own-issue close in slice text, matching the pre-existing single-run behaviour (only the `closeOpenFence` amplification of the pseudo-fence is new, and it is presentation-only); a concurrent `Advance` (the sweeper or another pod) between `succeedChildPushStage`'s committed stage edge and its `child_pushed` append can omit the last slice's text, a WARN-logged omission equal to the pre-#5192 behaviour.
+- **Slice sections (#5192, #6199).** The [child handoff contract](#child-pr-handoff-adr-174) governs loss notices, verification and the complete Markdown budget.
 - **Shared closing-reference helpers.** `consolidated_pr_body.go` is the one definition of an active closing reference (`NeutralizeClosingReferences`, `HasClosingReference`, `StripCodeContexts`, `CodeSpanElision`); `server/partial_delivery_pr.go` and `server/heldcommitpr.go` delegate to it.
 - It stamps `pull_request_url` via `SetRunPullRequestURL` so the existing merge reconciler resolves the review on the consolidated PR's MERGE — ADR-031's verified-landing invariant holds (the parent reaches `succeeded` only on merge, never at PR-open).
 - **The open is once-only per parent run (#4110).** The periodic sweeper, the event-driven `maybeAdvanceDecomposedParent` and the acceptance short-circuit re-entry can all call `Advance` on the parent near-simultaneously, and GitHub does NOT reliably 422 a second create for the same head/base landing ~0.1 s after the first (#4108/#4109, #4272/#4273 each opened twice). So the whole read-URL → create → record-artifact → stamp-URL → audit critical section (`openConsolidatedPRLocked`) runs under TWO locks, always in this order:
@@ -150,6 +150,64 @@ In `Advance`, when the run is a decomposed parent (`decomposed_from == nil` AND 
 - Graceful-skip (parent stays PR-less, same posture as the github_actions backend's `TriggerStage` skip on a nil client / unwired installation) when the run has zero children, `o.GitHub == nil`, or `installation_id` is nil — narrowing rather than regressing prior behavior.
 
 The consolidated PR's head branch is PRODUCED by the fan-in step below (under E24.1/#1141 each child pushes only its own slice branch and nobody creates the consolidated branch).
+
+### Child PR handoff (ADR-174)
+
+The parent alone opens a PR. The historical shared-branch description in
+the endpoint guide predates per-slice branches and signed push reports.
+Use the [current API](../../../docs/api/v0.md#child-pr-handoff-adr-174)
+and [runner contract](../../../runner/cmd/fishhawk-runner/README.md#child-pr-handoff-adr-174-6199)
+for those deliveries.
+
+- `consolidatedSliceTexts` starts with the complete paged child listing. Each
+  succeeded child with a slice index gets a Notes entry in stable index order
+  with its short run reference. Only slices contributing tests get Test plan
+  headings. A failed listing is disclosed without inferring a count from the
+  plan. An empty collection retains the earlier rendering within budget.
+- Read only the highest-sequence `child_pushed` for that run. Missing, blank,
+  malformed, unreadable and demonstrably stale evidence leave an entry and a
+  bounded warning. Even a successful stage can lack an append, including in
+  the interval between the stage transition and append. Never fall back to
+  an earlier row. The public source remains the bounded 8 KiB `pr_body`.
+  Read current and checkpoint dispositions independently. Remove one exact
+  terminal cut marker before extracting sections, even inside a fence.
+  A legacy fragment can lack a marker. Its completeness is unknown.
+- For a cut or size drop, `server.New` supplies a live availability check on
+  that exact entry. Only a verified result permits recovery directions.
+  Compare both the returned gzip identity and the exact decoded body digest
+  with the protected expected headers on the authorized child implement
+  trace. Replacement, denial and expiry can invalidate an earlier match.
+  Unknown evidence cannot authenticate a draft. Known loss is unavailable.
+  Only human directions and short child references reach the forge.
+- Treat summary and child prose as untrusted. Flatten and escape titles,
+  quote section text, escape HTML openers and close unfinished fences.
+  On full delivery strip bare closing lines for the parent issue, retaining
+  other-issue evidence. On partial delivery neutralize active bare and
+  repository-qualified references after cutting, including any exposed
+  inline span. The existing URL and indented pseudo-fence limitations remain.
+  The parent supplies its closing line and attribution footer once.
+- Bound rendered slice narrative to 40 KiB and the complete forge body to
+  65,536 UTF-8 bytes. Cut source on rune boundaries, backing off to a nearby
+  newline or before a trailing issue number. Render again after cutting.
+  Lose optional bullets, titles and prose before required explanations.
+  PR-only loss points back to recorded audit text. Combined loss prefers a
+  verified trace. Compact entries share a reason legend. A relative footer
+  can save a row. Only when the minimum exceeds the cap may a complete
+  prefix stand for the set, with an exact omitted count and a pointer to
+  the parent's `fishhawk_get_run_status` → `children_status.children`.
+
+Trace readers can see unpublished or superseded drafts. Redaction can miss
+sensitive content. Without a commit sidecar the existing commit-message
+fallback can already put the full original text in Git, including an omitted
+tail, also when synthesizing a checkpoint commit. Git copies prove nothing
+about recovery. No new publication, grants or retention result from fan-in.
+
+Under ADR-167 the separate [review rollup](../server/docs/review.md) reads
+agent self-reports from `gate_evidence.data.fixup_counterfactuals` independently
+of PR fitting and runner measurements. A future per-reviewer context manifest
+records source and available/rendered bytes for each consulted input, with
+`included`, `truncated` for compaction or partial loss, or `dropped` for omission,
+and reasons for loss. A reference alone carries no claim.
 
 ### Consolidation before acceptance (#4785)
 
