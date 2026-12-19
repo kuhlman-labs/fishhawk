@@ -18,6 +18,7 @@ Machine-readable schemas and reference docs for the v0 surfaces that span the ru
 | Crew message (`crew-message-v1`, ADR-081 rule 1) — a standalone contract, NOT a plan `ArtifactKind` | [`crew-message-v1.md`](crew-message-v1.md) | [`crew-message-v1.schema.json`](crew-message-v1.schema.json) | one valid fixture per type in `backend/internal/crewmessage/testdata/valid/`; inline example in [`crew-message-v1.md`](crew-message-v1.md#example) |
 | Captain request raise body (`captain-request-v1`, ADR-159 D1) — a standalone contract with NO embedded mirror | [`captain-request-v1.md`](captain-request-v1.md) | [`captain-request-v1.schema.json`](captain-request-v1.schema.json) | `backend/internal/captainrequest/testdata/raise-decision.json`, `raise-action.json` |
 | ADR topic map (`adr-topics-v1`, ADR-120 D2) beside the declared index, no embedded mirror | [`adr-topics-v1.md`](adr-topics-v1.md) | [`adr-topics-v1.schema.json`](adr-topics-v1.schema.json) | [Inline example](adr-topics-v1.md#example) |
+| Offline ADR clause declarations (`adr-clauses-v1`, ADR-120 A2), no embedded mirror | [`adr-clauses-v1.md`](adr-clauses-v1.md) | [`adr-clauses-v1.schema.json`](adr-clauses-v1.schema.json) | [Synthetic index](examples/adr-clauses-v1/index.json) and [four declarations](examples/adr-clauses-v1/clauses/) |
 | Manual ADR consolidations (ADR-120 D4 as amended by ADR-171) | [`adr-consolidations-v1.md`](adr-consolidations-v1.md) | — | [`examples/adr-consolidations-v1.json`](examples/adr-consolidations-v1.json) |
 | Operator role spec v0 (shipped default + `.fishhawk/operator.yaml` overlay, ADR-040) | [`operator-role.md`](operator-role.md) | [`operator-role.schema.json`](operator-role.schema.json), [`operator-role-overlay.schema.json`](operator-role-overlay.schema.json) | [`operator-role-default.yaml`](operator-role-default.yaml) (shipped default — a product artifact, synced like the schemas), [`examples/operator-role-overlay-example.yaml`](examples/operator-role-overlay-example.yaml) |
 | Watch role spec v0 (the officer of the watch's shipped playbook, no overlay, ADR-151) | [`watch-role.md`](watch-role.md) | [`watch-role.schema.json`](watch-role.schema.json) | [`watch-role-default.yaml`](watch-role-default.yaml) (shipped default — a product artifact, synced like the schemas) |
@@ -107,6 +108,12 @@ check-jsonschema --schemafile docs/spec/crew-message-v1.schema.json \
 check-jsonschema --schemafile docs/spec/captain-request-v1.schema.json \
     backend/internal/captainrequest/testdata/raise-decision.json \
     backend/internal/captainrequest/testdata/raise-action.json
+
+# Check the offline declarations against the canonical schema, then test
+# strict decoding, local ownership, path matching, fixtures and routing.
+check-jsonschema --check-metaschema docs/spec/adr-clauses-v1.schema.json
+check-jsonschema --schemafile docs/spec/adr-clauses-v1.schema.json docs/spec/examples/adr-clauses-v1/clauses/*.json
+scripts/test single -count=1 -run '^Test(DeclarationSchema|SchemaRouting|ExampleFiles|DeclarationShape|DeclarationScope)$' ./backend/internal/adrclause/
 
 check-jsonschema --schemafile docs/spec/operator-role.schema.json \
     docs/spec/operator-role-default.yaml
