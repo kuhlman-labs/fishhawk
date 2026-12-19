@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -469,6 +471,17 @@ func TestArchiveReads(t *testing.T) {
 	}
 }
 
+// Locate a control in the original bytes independently of the reader.
+// Adding a reverse link to front matter can shift every body line.
+func legacyLine(t *testing.T, raw []byte, anchor string) int {
+	t.Helper()
+	before, _, ok := bytes.Cut(raw, []byte(anchor))
+	if !ok {
+		t.Fatalf("missing legacy anchor %q", anchor)
+	}
+	return 1 + bytes.Count(before, []byte("\n"))
+}
+
 // Load must read the entire shipped archive even when a new Decision uses
 // unfamiliar prose. Only named controls pin dispositions and lines.
 // An absent declaration supplies no authority or coverage.
@@ -498,6 +511,9 @@ func TestLegacyArchive(t *testing.T) {
 		id := item.ID
 		r := recordAt(t, a, id)
 		side := "docs/adr/clauses/" + strings.TrimPrefix(id, "ADR-") + ".json"
+		if _, err := os.Lstat(filepath.Join(pkgSrcDir, "../../..", side)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected no shipped sidecar at %s, lstat error %v", side, err)
+		}
 		if f.reads[2*i+1].path != item.Path || f.reads[2*i+2].path != side || a.Order[i] != id || !slices.Contains(f.reads, fileRead{item.Path, exampleCommit, req.Repo}) || !slices.Contains(f.reads, fileRead{side, exampleCommit, req.Repo}) {
 			t.Errorf("missing pinned legacy read for %s", id)
 		}
@@ -528,15 +544,20 @@ func TestLegacyArchive(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct {
-		id   string
-		line int
+		id, anchor string
 	}{
-		{"015", 35}, {"027", 157}, {"029", 49}, {"039", 38}, {"043", 48}, {"070", 107}, {"077", 109}, {"094", 109}, {"103", 103}, {"125", 139}, {"135", 43}, {"157", 188},
+		{"015", "Introduce a `Channel` interface"}, {"027", "The implement-review agent reports"},
+		{"029", "Gate-subprocess credential isolation"}, {"039", "Deferred. Charter N4"},
+		{"043", "Final decision (operator"}, {"070", "Gating on a forecast was rejected"},
+		{"077", "DECISION: budget = "}, {"094", "Adopt Option C, resource-keyed"},
+		{"103", "Adopt **Option D**, as a new ADR"}, {"125", "Adopt option C, as stated"},
+		{"135", "The decision covers the declaration"}, {"157", "Accepted 2026-11-30"},
 	} {
 		t.Run("hold "+tc.id, func(t *testing.T) {
 			r := recordAt(t, a, "ADR-"+tc.id)
+			line := legacyLine(t, r.Source.Raw, tc.anchor)
 			if r.Status != "unknown" || r.Decision != "unknown" || !hasFinding(r, "status", "status_uncertain") || hasFinding(r, "status", "decision_conflict") != (tc.id == "039") ||
-				!slices.ContainsFunc(r.Observations, func(v Observation) bool { return v.Span.Start == tc.line && v.Disposition == "unknown" }) ||
+				!slices.ContainsFunc(r.Observations, func(v Observation) bool { return v.Span.Start == line && v.Disposition == "unknown" }) ||
 				!slices.ContainsFunc(r.Observations, func(v Observation) bool { return v.Disposition == "accepted" }) {
 				t.Fatalf("lost independent hold or affirmative %+v %v", r.Observations, r.Findings)
 			}
@@ -551,24 +572,27 @@ func TestLegacyArchive(t *testing.T) {
 	for _, tc := range []struct {
 		id     string
 		state  MetadataState
-		line   int
 		amends []string
 	}{
-		{"ADR-002", Legacy, 0, nil}, {"ADR-110", Legacy, 0, nil}, {"ADR-112", Legacy, 0, nil},
-		{"ADR-113", Strict, 295, []string{"ADR-055"}},
-		{"ADR-122", Strict, 159, []string{"ADR-101", "ADR-085", "ADR-118"}},
-		{"ADR-123", Noncanonical, 77, []string{"ADR-020", "ADR-113"}},
-		{"ADR-124", Noncanonical, 98, []string{"ADR-098"}},
-		{"ADR-135", Noncanonical, 149, []string{"ADR-065"}},
-		{"ADR-142", Noncanonical, 64, []string{"ADR-090"}},
-		{"ADR-168", Strict, 109, []string{"ADR-155"}},
+		{"ADR-002", Legacy, nil}, {"ADR-110", Legacy, nil}, {"ADR-112", Legacy, nil},
+		{"ADR-113", Strict, []string{"ADR-055"}},
+		{"ADR-122", Strict, []string{"ADR-101", "ADR-085", "ADR-118"}},
+		{"ADR-123", Noncanonical, []string{"ADR-020", "ADR-113"}},
+		{"ADR-124", Noncanonical, []string{"ADR-098"}},
+		{"ADR-135", Noncanonical, []string{"ADR-065"}},
+		{"ADR-142", Noncanonical, []string{"ADR-090"}},
+		{"ADR-168", Strict, []string{"ADR-155"}},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			r := recordAt(t, a, tc.id)
-			if r.Metadata != tc.state || tc.line == 0 && len(r.Entries) != 0 {
+			if r.Metadata != tc.state || tc.state == Legacy && len(r.Entries) != 0 {
 				t.Fatalf("metadata %s want %s", r.Metadata, tc.state)
 			}
-			if tc.line != 0 && (len(r.Entries) != 1 || r.Entries[0].Span != (Span{tc.line, tc.line}) || !slices.Equal(r.Entries[0].Fields["amends"].Values, tc.amends)) {
+			if tc.state == Legacy {
+				return
+			}
+			line := legacyLine(t, r.Source.Raw, `**Record metadata.** amends: ["`+tc.amends[0]+`"`)
+			if len(r.Entries) != 1 || r.Entries[0].Span != (Span{line, line}) || !slices.Equal(r.Entries[0].Fields["amends"].Values, tc.amends) {
 				t.Fatalf("body leads %+v", r.Entries)
 			}
 			if tc.id == "ADR-122" {

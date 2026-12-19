@@ -1697,9 +1697,23 @@ func TestDecisionEvidence(t *testing.T) {
 		{"opaque labelled", "### Vote\nOutcome: `Rejected.`", noEvidence},
 		{"new label dot", "Accepted by the panel, Verdict. Rejected.", expectation{"attached and explicit", "UR", "unknown", "unknown", true}},
 		{"soft new label", "Accepted by the panel, **Vote:** still pending.", alert},
+		{"bold attribution label", "Accepted by the panel, **Vote** Motion carried over.", alert},
+		{"annotated attribution label", "Approved by all, **Final result (panel)** Later.", alert},
+		{"opaque attribution label", "Approved by all, `example **Vote** Later`.", affirmative},
 		{"opaque slash", "### Recommendation / Decision: `Rejected.`", noEvidence},
 		{"later keyword", "Accepted.\n### Outcome\n**Other.** Rejected.", slotHold},
 		{"quote wrap", "### Outcome\n`A.\nRejected.`", noEvidence},
+		{"wrapped code marker", "Accepted.\n### Outcome\n`A.\n**Rejected.**\nB.`", opaque},
+		{"wrapped quote label", "Accepted.\n### Outcome\n“A.\nFinal vote:\n- Rejected.\nB.”", opaque},
+		{"different tick lengths", "Accepted.\n### Outcome\n``example `. Rejected. end``", opaque},
+		{"between spans", "Accepted.\n``example ` end``. Rejected. `opaque`", disagreement},
+		{"after code", "Accepted.\n``example `. Rejected. end``. Rejected.", disagreement},
+		{"unmatched code", "Accepted.\n``example `. Rejected.", disagreement},
+		{"item continuation", "- First step.\n  Accepted.", noEvidence},
+		{"numbered continuation", "2) First step!\n   **Approved.**", noEvidence},
+		{"labelled continuation", "- First step.\n  Vote: Accepted.", affirmative},
+		{"contrary continuation", "Accepted.\n- First step.\n  Rejected.", disagreement},
+		{"after list", "- First step.\n\nAccepted.", affirmative},
 		{"adjacent item", "Final vote:\n- Approved.", affirmative},
 		{"bare", "Accepted.", affirmative}, {"approved", "Approved!", affirmative}, {"draft", "Approved as drafted.", affirmative},
 		{"ratified", "Ratified.", affirmative}, {"decided", "Decided.", affirmative}, {"adopted", "Adopted.", affirmative},
@@ -1712,6 +1726,13 @@ func TestDecisionEvidence(t *testing.T) {
 		{"bare adoption", "Adopt option Z9.", affirmative}, {"bold phrase", "Adopt **option Z9**.", affirmative},
 		{"comma with", "Adopt option Z9, with tests.", affirmative}, {"option note", "Adopt option Z9 (red) with tests.", affirmative},
 		{"comma continuation", "Adopt option Z9, locally.", alert}, {"comma after A", "Accepted. Adopt **option Z9**, locally.", localHold},
+		{"nested option tail", "Accepted. Adopt option Z9 (red (fast)), locally.", localHold},
+		{"nested option with", "Adopt option Z9 (red (fast)), with tests.", affirmative},
+		{"option comma note", "Accepted. Adopt option Z9 (red), locally (fast).", localHold},
+		{"option comma wrap", "Adopt option Z9 (red),\nlocally (fast): proceed.", alert},
+		{"option comma with note", "Adopt option Z9 (red), with tests (fast).", affirmative},
+		{"dated note comma", "Accepted. Approved 2024-02-29 (red), locally (fast).", localHold},
+		{"dated attribution comma", "Approved (2024-02-29, panel), locally (fast).", alert},
 		{"comma qualified", "Adopt option Z9, with tests if funded.", alert}, {"question", "Accepted?", alert},
 		{"qualified design", "Accepted: ship subject to review.", alert}, {"defer", "Accepted. Deferred.", localHold},
 		{"separate design", "Accepted. Revisit if necessary.", affirmative},
@@ -1761,6 +1782,19 @@ func TestDecisionEvidence(t *testing.T) {
 		{"renamed single", "Accepted.\n### Storage\nRejected: an amber lens.", isolated},
 		{"renamed dash", "Accepted.\n### Storage\n- **Blue lens.** Rejected — glare.", isolated},
 		{"renamed artifact", "Accepted.\n### Packaging\nRejected: reusing the `v8` format.", isolated},
+		{"neutral artifact", "Accepted.\n### Optics\nRejected: reusing the `S2` lens mount.", isolated},
+		{"neutral artifact single", "Accepted.\n### Optics\nRejected: reusing the `S2` filter.", isolated},
+		{"neutral pair", "Accepted.\n### Optics\n" + pair, isolated},
+		{"neutral omission", "Accepted.\n### Optics\nRejected: a mirror (dim) and no log (missing).", isolated},
+		{"neutral single", "Accepted.\n### Optics\nRejected: an amber lens.", isolated},
+		{"neutral dash", "Accepted.\n### Optics\n- **Blue lens.** Rejected — glare.", isolated},
+		{"first reason only", "Accepted.\n### Optics\nRejected: a first reason (glare) and a blue lens (cost).", localHold},
+		{"second reason only", "Accepted.\n### Optics\nRejected: a blue lens (glare) and a second reason (cost).", localHold},
+		{"neutral artifact reversal", "Accepted.\n### Optics\nRejected: reusing the `S2` was rejected.", localHold},
+		{"neutral single reason", "Accepted.\n### Optics\nRejected: a second reason.", localHold},
+		{"neutral dash reason", "Accepted.\n### Optics\n- **First reason.** Rejected — glare.", localHold},
+		{"neutral rationale", "Accepted.\n### Rationale\n" + pair, localHold},
+		{"neutral stale", "### Optics\n" + pair, alert},
 		{"artifact in slot", "Accepted.\n### Outcome\nRejected: reusing the `v8` format.", slotHold},
 		{"same names", choice + strings.Replace(options, "Violet filter", "Amber lens", 1), localHold},
 		{"ordinary reasons", choice + strings.NewReplacer("Amber lens", "Cost", "Violet filter", "Risk").Replace(options), disagreement},
@@ -1774,6 +1808,10 @@ func TestDecisionEvidence(t *testing.T) {
 		{"bullet disguised", choice + strings.Replace(options, "Dim.", "We veto the proposal.", 1), twiceHeld},
 		{"renamed", choice + options, isolated}, {"reasons", choice + strings.NewReplacer("Amber lens", "Reason", "Violet filter", "Second reason").Replace(options), disagreement},
 		{"stale", choice + "Another topic.\n" + options, localHold},
+		{"wrapped step", choice + "1. Use `A.\n**Rejected.**\nB.`.\n" + options, isolated},
+		{"numbered detail", choice + "1. Assemble.\n**Lenses — mounting.** Fit the rings.\n" + options, isolated},
+		{"after steps", choice + "1. Assemble.\n**Discussion.** Another topic.\n" + options, localHold},
+		{"styled interruption", choice + "**Discussion.** Another topic.\n" + options, localHold},
 		{"intervening", choice + "**Details.** We revoke that choice.\n" + options, twiceHeld},
 		{"contrary choice", choice + "Rejected.\n" + options, expectation{"contrary and stale", "ARU", "unknown", "unknown", true}},
 		{"bullet alert", choice + strings.Replace(options, "Dim.", "We revoke this choice.", 1), twiceHeld},
@@ -1822,6 +1860,24 @@ func TestDecisionEvidence(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestOpposedLabelsWithoutBody(t *testing.T) {
+	for _, tc := range []struct{ field, from, to string }{
+		{"h1", "# ADR-003: Pack", "# ADR-003: Other"},
+		{"separator", "Pack\n\n## Context", "Pack\n## Context"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packPath, "status: accepted", "status: rejected")
+			replaceFile(t, files, packPath, tc.from, tc.to)
+			r := recordAt(t, bothOrders(t, files), "ADR-003")
+			checkEvidence(t, r, expectation{"opposed labels", "", "unknown", "unknown", true})
+			if r.Source.State != Malformed || !hasFinding(r, tc.field, "invalid_source") || !hasFinding(r, "status", "identity_mismatch") {
+				t.Fatalf("lost boundary or identity finding: %v", r.Findings)
+			}
+		})
 	}
 }
 

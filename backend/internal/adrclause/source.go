@@ -98,6 +98,8 @@ func (r *Record) readSource() []section {
 		return nil
 	}
 	r.readFront(fields)
+	// Known labels can disagree even when the body cannot be located.
+	defer r.confirmStatus()
 	if i+3 >= len(lines) || line(i+1) != "" || line(i+2) != "# "+r.Index.ID+": "+r.Index.Title {
 		r.invalid("h1", "expected record H1 after front matter")
 		return nil
@@ -260,7 +262,7 @@ type Observation struct {
 type decisionRegion struct {
 	record                        *Record
 	headings                      []string
-	storage, addendum, reuse      bool
+	addendum, numbered, unscoped  bool
 	pending                       []int
 	direct, slot                  bool
 	positive                      *bool
@@ -268,12 +270,14 @@ type decisionRegion struct {
 }
 
 var (
-	quoteRE         = regexp.MustCompile("\x60+[^\x60]*\x60+" + `|"[^"]*"|“[^”]*”|‘[^’]*’|(?:^|[ \t\n(])'[^']*'`)
+	ticksRE         = regexp.MustCompile("\x60+")
+	quoteRE         = regexp.MustCompile(`"[^"]*"|“[^”]*”|‘[^’]*’|(?:^|[ \t\n(])'[^']*'`)
 	wordRE          = regexp.MustCompile(`[\pL\pM\pN_/-]+(?:[.'’][\pL\pM\pN_/-]+)*`)
 	exampleRE       = regexp.MustCompile(`(?i)^(?:examples?[.:]|sample[.:]|for example,)`)
 	explicitStart   = regexp.MustCompile(`(?i)^(?:accepted|approved|adopted|ratified|decided|recorded|adopt option|proposed|rejected|superseded|withdrawn|vetoed)\b`)
-	trailingLabelRE = regexp.MustCompile(`(?i), (?:final )?(?:outcome|vote|review|verdict|result|decision|update)(?: \([^()]+\))?$`)
-	newLabelRE      = regexp.MustCompile(`(?i)(?:^| )(?:final )?(?:outcome|vote|review|verdict|result|decision|update)(?: \([^()]+\))?: .`)
+	boldLabelRE     = regexp.MustCompile(`(?i)\s\*\*` + outcomeLabel + `\*\*(?:\s|$)`)
+	trailingLabelRE = regexp.MustCompile(`(?i), ` + outcomeLabel + `$`)
+	newLabelRE      = regexp.MustCompile(`(?i)(?:^| )` + outcomeLabel + `: .`)
 	preferenceRE    = regexp.MustCompile(`(?i)\bprefer .+ over\b`)
 )
 
@@ -363,17 +367,17 @@ const (
 )
 
 var (
-	datedCommaRE   = regexp.MustCompile(`^(?:` + past + `|recorded|proposed)(?: \(?` + day + `\)?)?,`)
+	datedCommaRE   = regexp.MustCompile(`^(?:` + past + `|recorded|proposed)(?: (?:` + day + `|\(` + day + `(?:, [^()]+)?\))(?: \([^()]+\))?)?,`)
 	recordedStart  = regexp.MustCompile(`^recorded ` + day + `(?:$|[ ,:])`)
-	pastRE         = regexp.MustCompile(`^` + past + `(?: (?:(` + day + `)|\((` + day + `)(?:, .+)?\)|\(date not stated\)))?(?: by .+)?` + designEnd)
-	datedNoteRE    = regexp.MustCompile(`^` + past + ` (?:\((` + day + `)\)|(` + day + `))(?: \(.+\)|, ratified .+)` + designEnd)
+	pastRE         = regexp.MustCompile(`^` + past + `(?: (?:(` + day + `)|\((` + day + `)(?:, [^()]+)?\)|\(date not stated\)))?(?: by .+)?` + designEnd)
+	datedNoteRE    = regexp.MustCompile(`^` + past + ` (?:\((` + day + `)\)|(` + day + `))(?: \([^()]+\)|, ratified .+)` + designEnd)
 	recordedRE     = regexp.MustCompile(`^recorded (` + day + `)(?: after .+)?` + designEnd)
-	adoptRE        = regexp.MustCompile(`^adopt option [a-z0-9]+(?: \(.+\))?(?:,? with .+)?` + designEnd)
+	adoptRE        = regexp.MustCompile(`^adopt option [a-z0-9]+(?: \([^()]+\))?(?:,? with .+)?` + designEnd)
 	pathRE         = regexp.MustCompile(`^accepted for [a-z0-9._-]+(?:/[a-z0-9._-]+)*` + designEnd)
 	rejectionRE    = regexp.MustCompile(`^rejected(?: (?:on )?(` + day + `))?$`)
 	reasonRE       = regexp.MustCompile(`^rejected(?:: | [—–-] | because )\S`)
 	supersededRE   = regexp.MustCompile(`^superseded(?: by (adr-[0-9]{3,}))?(?:$| \([^)]+\)(?:$|:))`)
-	optionCommaRE  = regexp.MustCompile(`^adopt option [a-z0-9]+(?: \([^)]+\))?,`)
+	optionCommaRE  = regexp.MustCompile(`^adopt option [a-z0-9]+(?: \([^()]+\))?,`)
 	leadingAlertRE = regexp.MustCompile(`^(?:(?:rejected|vetoed|withdrawn|rescinded|revoked|reversed|superseded|overturned|retracted)(?:$|[ ,:(—])|deferred$|withdrawal$)`)
 )
 
@@ -432,7 +436,7 @@ var (
 	listedOptionRE = regexp.MustCompile(`(?i)^\*\*rejected(?: \([a-z0-9]+\):|: option [a-z0-9]+)\*\*(?: |$)`)
 	pairRE         = regexp.MustCompile(`(?i)^an? ([*\w-]+(?: [*\w-]+)*) \([^()]+\),? and (an?|no) ([*\w-]+(?: [*\w-]+)*) \([^()]+\)$`)
 	singleRE       = regexp.MustCompile(`^an? [\w-]+ [\w-]+$`)
-	artifactRE     = regexp.MustCompile(`^reusing the \x01(?: format| plan artifact)?$`)
+	artifactRE     = regexp.MustCompile(`^reusing the \x01(?: [\w-]+){0,2}$`)
 	dashRE         = regexp.MustCompile(`^rejected [—–-] \S`)
 )
 
@@ -440,20 +444,20 @@ func (d *decisionRegion) alternative(raw, text, detail string, listed, slot bool
 	if listedOptionRE.MatchString(raw) {
 		return true, listed && !slot
 	}
-	local := !d.direct && *d.positive && !slot
-	storage := d.storage
+	// Generic discussion and rationale sections do not name a local choice.
+	local := !d.direct && *d.positive && !slot && !d.unscoped
 	if detail != "" && dashRE.MatchString(text) {
-		return true, local && storage && listed && len(words(detail)) >= 2
+		return true, local && listed && len(words(detail)) >= 2 && !reasonNameRE.MatchString(detail)
 	}
 	rest, ok := strings.CutPrefix(text, "rejected: ")
 	if !ok {
 		return false, false
 	}
 	if strings.HasPrefix(rest, "reusing ") {
-		return true, local && artifactRE.MatchString(rest) && strings.Contains(raw, "`")
+		return true, local && artifactRE.MatchString(rest) && strings.Contains(raw, "`") && !reversal(words(rest))
 	}
-	if storage && singleRE.MatchString(rest) {
-		return true, local
+	if !d.direct && !d.slot && singleRE.MatchString(rest) {
+		return true, local && !reasonNameRE.MatchString(rest)
 	}
 	if strings.HasPrefix(rest, "option ") || strings.Contains(rest, "(") && strings.Contains(rest, " and ") {
 		// Keep emphasis on both names for an explicitly stated preference.
@@ -464,9 +468,11 @@ func (d *decisionRegion) alternative(raw, text, detail string, listed, slot bool
 			return true, false
 		}
 		bold := func(s string) bool { return strings.HasPrefix(s, "**") && strings.HasSuffix(s, "**") }
-		named := strings.Contains(m[1], " ") && (strings.Contains(m[3], " ") || m[2] == "no")
-		return true, storage && named || d.preference && bold(m[1]) && bold(m[3]) ||
-			m[2] == "no" && d.reuse
+		if strings.Contains(m[1]+m[3], "*") {
+			return true, d.preference && bold(m[1]) && bold(m[3])
+		}
+		named := m[2] == "no" || strings.Contains(m[1], " ") && strings.Contains(m[3], " ")
+		return true, named && !reasonNameRE.MatchString(m[1]) && !reasonNameRE.MatchString(m[3])
 	}
 	return false, false
 }
@@ -475,21 +481,35 @@ func (d *decisionRegion) alternative(raw, text, detail string, listed, slot bool
 // sentinels prevent words on opposite sides from forming a new token.
 func masked(text string) string {
 	b := []byte(text)
-	for _, m := range quoteRE.FindAllStringIndex(text, -1) {
+	// Index the next run of each width once. Unmatched runs stay literal,
+	// and shorter or longer backticks inside a pair are part of its code.
+	runs := ticksRE.FindAllStringIndex(text, -1)
+	next := make(map[int]int)
+	for i := len(runs) - 1; i >= 0; i-- {
+		run := runs[i]
+		width := run[1] - run[0]
+		run[1], next[width] = next[width], run[1]
+	}
+	for _, run := range runs {
+		if run[1] != 0 && b[run[0]] == '`' {
+			hide(b[run[0]:run[1]], 1)
+		}
+	}
+	for _, m := range quoteRE.FindAllIndex(b, -1) {
 		span := b[m[0]:m[1]]
 		if span[0] == ' ' || span[0] == '\n' || span[0] == '\t' || span[0] == '(' {
 			span = span[1:]
 		}
-		kind := byte(2)
-		if span[0] == '`' {
-			kind = 1
-		}
-		for i := range span {
-			span[i] = ' '
-		}
-		span[0] = kind
+		hide(span, 2)
 	}
 	return string(b)
+}
+
+func hide(span []byte, kind byte) {
+	for i := range span {
+		span[i] = ' '
+	}
+	span[0] = kind
 }
 
 func stripLabels(s string) (string, bool) {
@@ -504,9 +524,9 @@ func stripLabels(s string) (string, bool) {
 }
 
 type statement struct {
-	raw, text, detail  string
-	span               Span
-	labelled, question bool
+	raw, text, detail             string
+	span                          Span
+	labelled, question, boldLabel bool
 }
 
 // Partition once at top-level hard ends. An initial styled subject stays
@@ -561,8 +581,9 @@ func statements(text string, line int) []statement {
 		form := text[:next]
 		statementEnd := line + strings.Count(form, "\n")
 		payload := clean[min(start, end):end]
+		boldLabel := boldLabelRE.MatchString(payload)
 		payload = strings.ToLower(strings.Join(strings.Fields(strings.ReplaceAll(payload, "**", "")), " "))
-		result = append(result, statement{raw: strings.TrimSpace(strings.ReplaceAll(form, "\n", " ")), text: payload, detail: detail, span: Span{line, statementEnd}, labelled: labelled, question: question})
+		result = append(result, statement{raw: strings.TrimSpace(strings.ReplaceAll(form, "\n", " ")), text: payload, detail: detail, span: Span{line, statementEnd}, labelled: labelled, question: question, boldLabel: boldLabel})
 		for next < len(clean) && (clean[next] == ' ' || clean[next] == '\t' || clean[next] == '\n') {
 			next++
 		}
@@ -577,7 +598,31 @@ func (s statement) example() bool {
 	return exampleRE.MatchString(strings.TrimPrefix(rest, "**")) || exampleRE.MatchString(s.detail+".") || exampleRE.MatchString(s.text)
 }
 
-func (d *decisionRegion) classify(s statement, u voteUnit, listed, slot bool) disposition {
+// Preserve the outer delimiters of each note for the anchored vote forms.
+// A comma between notes must remain outside both, even with nested text.
+func flattenNotes(text string) string {
+	if strings.Count(text, "(") < 2 {
+		return text
+	}
+	depth := 0
+	return strings.Map(func(c rune) rune {
+		switch c {
+		case '(':
+			depth++
+			if depth > 1 {
+				return '['
+			}
+		case ')':
+			depth = max(0, depth-1)
+			if depth > 0 {
+				return ']'
+			}
+		}
+		return c
+	}, text)
+}
+
+func (d *decisionRegion) classify(s statement, u voteUnit, slot bool) disposition {
 	text := s.text
 	hold := disposition{status: decisionrecord.StatusUnknown}
 	none := disposition{}
@@ -596,7 +641,7 @@ func (d *decisionRegion) classify(s statement, u voteUnit, listed, slot bool) di
 	w := words(text)
 	id := d.record.Index.ID
 	current := marker(w, id) || marker(words(s.detail), id)
-	if candidate, ok := d.alternative(strings.TrimSuffix(s.raw, "."), text, s.detail, listed, slot); candidate {
+	if candidate, ok := d.alternative(strings.TrimSuffix(s.raw, "."), text, s.detail, u.listed, slot); candidate {
 		// The option label itself contains "Rejected". Check the
 		// description separately so a reference alone is harmless.
 		if ok && (!current || listedOptionRE.MatchString(s.raw) && !reversal(w[1:])) {
@@ -610,10 +655,11 @@ func (d *decisionRegion) classify(s statement, u voteUnit, listed, slot bool) di
 		}
 		return none
 	}
-	v := explicit(text, id, d.direct || slot, !listed || s.labelled || u.labelled)
+	text = flattenNotes(text)
+	v := explicit(text, id, d.direct || slot, !u.listed || s.labelled || u.labelled)
 	apparent := explicitStart.MatchString(text) && !strings.HasPrefix(text, "recorded")
 	if v.status != "" || apparent || recordedStart.MatchString(text) {
-		if s.question || qualified(w) || newLabelRE.MatchString(text) || trailingLabelRE.MatchString(text) {
+		if s.question || s.boldLabel || qualified(w) || newLabelRE.MatchString(text) || trailingLabelRE.MatchString(text) {
 			return hold
 		}
 		if v.status != "" {
@@ -642,12 +688,17 @@ func (d *decisionRegion) observe(u voteUnit) {
 	}
 	choice := choiceRE.MatchString(item)
 	numbered := listed && u.text[0] >= '0' && u.text[0] <= '9'
-	if !choice && !detailRE.MatchString(item) && !u.paired && !numbered {
+	// Only a mechanism or a described note closing numbered steps can
+	// carry the choice across a styled paragraph.
+	detail := detailRE.FindStringSubmatch(item)
+	mechanism := detail != nil && (strings.EqualFold(detail[1], "Mechanism") || d.numbered && strings.Contains(detail[1], " — "))
+	d.numbered = numbered
+	if !choice && !mechanism && !u.paired && !numbered {
 		d.choice = false
 	}
 	for _, s := range statements(item, u.line) {
 		slot := d.slot || u.labelled || s.labelled
-		v := d.classify(s, u, listed, slot)
+		v := d.classify(s, u, slot)
 		obs := Observation{Path: d.record.Source.Path, HeadingPath: d.headings, Span: s.span, Form: s.raw, Disposition: v.status, Target: v.target}
 		if v.status == "" {
 			d.preference = preferenceRE.MatchString(s.text) && !s.example()

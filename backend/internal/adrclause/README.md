@@ -88,8 +88,9 @@ result fields are unknown.
 3. For inference, trim horizontal edges, join wraps with one space and
    allow paired bold emphasis. A single bullet or numbered item (digits
    then period or closing parenthesis) starts a unit, even indented.
-   Unlabelled items cannot affirm. Flush before a heading, blank, quote,
-   fence, item, structural label, choice, bold rejection marker or EOF.
+   Unlabelled items, including their continuation lines, cannot affirm.
+   Flush before a heading, blank, quote, fence, item, structural label,
+   choice, bold rejection marker or EOF.
    A blank, quote, fence or heading breaks adjacency. A period, exclamation
    or semicolon followed by whitespace or end after emphasis ends a
    statement. A question also ends it and cannot confirm. Examine later
@@ -99,9 +100,11 @@ result fields are unknown.
 4. Ignore paired straight and curly quotations, inline code, block quotes,
    backtick and tilde fences, whole-line single italic placeholders,
    Example, Examples and Sample sections and example-labelled statements,
-   including “For example,”. The same fence character must close with at
-   least the opening length and no info string. An unclosed fence lasts
-   to EOF. Keep unquoted residue separate. Opaque-only slots yield Ø.
+   including “For example,”. Paired spans hide wrapped labels and markers.
+   Inline code closes on an equal-length backtick run. A fence closes with
+   the same character, at least the opening length and no info string.
+   An unclosed fence lasts to EOF. Keep unquoted residue separate.
+   Opaque-only slots yield Ø.
 
 ### Explicit forms
 
@@ -140,19 +143,20 @@ marks, underscores, hyphens, slashes, internal dots and apostrophes.
 
 Outside slots, listed bold Rejected: option K and Rejected (K): can identify
 alternatives. Other exceptions require a prior positive choice in the same
-Decision region. In a subordinate Storage section, a single named option,
-two named alternatives with parenthesized descriptions joined by “and”
-or “, and”, or a listed bold name and dash explanation can identify a
-local choice. Other shapes include paired bold names after a same-section
-“prefer … over …”, a described pair with “and no …” under a reuse heading,
-and reusing a single inline-code artifact, optionally followed by format or
-plan artifact. A generic “Rejected because it …” bullet under Storage is U.
+Decision region. A subordinate section can present a two-word name, two
+named alternatives with parenthesized descriptions joined by “and” or
+“, and” (including “and no …”), or a listed bold name and dash explanation.
+Generic discussion and rationale sections do not establish this context.
+Paired bold names require a same-section “prefer … over …”. A reuse option
+names one inline-code artifact with up to two descriptive words. A generic
+“Rejected because it …” bullet in a subordinate section is U.
 
 In a Decision addendum a bold Decided choice (“… is …”) may be followed by
-labelled mechanism or numbered details, then a bold standalone Rejected
+a labelled Mechanism or numbered details, then a bold standalone Rejected
 marker, two adjacent distinct named bold alternatives with descriptions,
 a blank, a bold section label and another described item. Inspect the
-intervening text and bullet payloads. Changing section, interrupting the
+intervening text and bullet payloads. A bold label with a dash description
+can close numbered steps. Changing section, interrupting the
 choice or withdrawing it invalidates this reading. Broken or ambiguous
 alternatives and option shapes in slots yield U. Explicit labels and
 genuine rejections followed by reasons remain binding. Options never grant A.
@@ -172,6 +176,7 @@ A readable but unresolved status adds incomplete `status_uncertain` keyed
 by record ID. Incompatible votes, opposed known labels, explicit opposition
 to either known label after succession handling or a conflicting S target
 also add conflict `decision_conflict` keyed by ID. U never erases conflict.
+Opposed known labels still conflict if the H1 or separator is malformed.
 A missing or unknown label does not oppose a vote. Compare these causes
 separately from `invalid_source`, `identity_mismatch`, `copy_mismatch`,
 `metadata_malformed`, `metadata_multiple`, `metadata_uncertain` and
@@ -212,9 +217,10 @@ scripts/test single -count=1 -v -run '^TestLegacyArchive$' ./backend/internal/ad
 ```
 
 `TestLegacyArchive` checks the current index, source bytes, absent sidecars,
-named legacy alternatives, metadata and hash controls. It logs counts and
-uncertain accepted IDs. To compare revisions, supply the same archived
-`docs/adr/` tree to each reader in isolated copies. Use the archive commit
+named legacy alternatives, metadata and hash controls. It locates the
+expected lines from source text so front-matter edits can shift them.
+It logs counts and uncertain accepted IDs. To compare revisions, supply the
+same archived `docs/adr/` tree to each reader in isolated copies. Use the archive commit
 as BaseRef and capture the ordered fetch tuples. Hold the reader fixed for
 a separate corpus comparison. Compare by ID,
 including reads, paths, original bytes, body hashes, metadata, both link

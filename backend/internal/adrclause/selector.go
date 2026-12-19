@@ -34,6 +34,8 @@ type section struct {
 	text []byte
 }
 
+const outcomeLabel = `(?:final )?(?:outcome|vote|review|verdict|result|decision|update)(?:[ \t]+\([^()]+\))?`
+
 var (
 	headingRE       = regexp.MustCompile(`^(#{1,6})(?:[ \t]+(.*)|$)`)
 	fenceRE         = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -44,7 +46,7 @@ var (
 	placeholderRE   = regexp.MustCompile(`^(?:_[^_]+_|\*[^*]+\*)$`)
 	// Consume one complete label at a time. Plain Decision without a
 	// separator is a label only when it occupies a whole unit.
-	labelRE      = regexp.MustCompile(`(?i)^(?:\*\*)?(?:final )?(?:outcome|vote|review|verdict|result|decision|update)(?:[ \t]+\([^()]+\))?(?:(?:\*\*)?[.:](?:\*\*)?[ \t]*|\*\*(?:[ \t]+|$)|$)`)
+	labelRE      = regexp.MustCompile(`(?i)^(?:\*\*)?` + outcomeLabel + `(?:(?:\*\*)?[.:](?:\*\*)?[ \t]*|\*\*(?:[ \t]+|$)|$)`)
 	detailRE     = regexp.MustCompile(`^\*\*([^*]+?)[.:]\*\*(?:[ \t]+|$)`)
 	choiceRE     = regexp.MustCompile(`(?i)^\*\*decided: [^*]+ is [^*]+\.\*\*(?: |$)`)
 	namedItemRE  = regexp.MustCompile(`^[-+*] \*\*([^*]+)\.\*\* (\S.*)$`)
@@ -88,51 +90,19 @@ func optionBlock(rest []byte) (paired, complete bool) {
 }
 
 type voteUnit struct {
-	text                       string
-	line                       int
-	labelled, paired, complete bool
+	text                               string
+	line                               int
+	labelled, listed, paired, complete bool
 }
 
-// Preserve wraps until statement boundaries have been located. A label
-// belongs to one adjacent unit, never to a later paragraph.
+// Preserve a paragraph until paired code and quotes have been masked. A
+// structural line inside a wrapped span cannot start a new evidence unit.
 type voteStream struct {
 	pending  strings.Builder
+	rest     [][]byte
 	labelled bool
 	first    int
 	emit     func(voteUnit)
-}
-
-// A hard stop inside an opaque span or parenthesis cannot terminate
-// the preceding physical line. Scan the buffered paragraph once to
-// distinguish these from actual unit ends.
-func (s *voteStream) flush() {
-	text := s.pending.String()
-	start, line, depth := 0, s.first, 0
-	clean := masked(text)
-	for i, c := range clean {
-		switch c {
-		case '(':
-			depth++
-		case ')':
-			if depth > 0 {
-				depth--
-			}
-		case '\n':
-			stop := strings.TrimSuffix(clean[start:i], "**")
-			if depth == 0 && stop != "" && strings.IndexByte(".!?;", stop[len(stop)-1]) >= 0 {
-				s.emit(voteUnit{text: text[start:i], line: s.first, labelled: s.labelled})
-				start, s.first, s.labelled = i+1, line+1, false
-			}
-		}
-		if text[i] == '\n' {
-			line++
-		}
-	}
-	if start < len(text) {
-		s.emit(voteUnit{text: text[start:], line: s.first, labelled: s.labelled})
-	}
-	s.pending.Reset()
-	s.labelled = false
 }
 
 func (s *voteStream) line(text string, line int, rest []byte) {
@@ -141,29 +111,72 @@ func (s *voteStream) line(text string, line int, rest []byte) {
 		s.flush()
 		return
 	}
-	item := strings.TrimPrefix(text, listRE.FindString(text))
-	label := labelRE.FindString(item)
-	if label != "" && label == item {
-		s.flush()
-		s.labelled = true
-		return
-	}
-	marker := strings.EqualFold(item, "**Rejected.**")
-	if s.pending.Len() != 0 && (item != text || label != "" || marker || choiceRE.MatchString(item) || detailRE.MatchString(item)) {
-		s.flush()
-	}
-	if marker {
-		paired, complete := optionBlock(rest)
-		s.emit(voteUnit{text: text, line: line, labelled: s.labelled, paired: paired, complete: complete})
-		s.labelled = false
-		return
-	}
 	if s.pending.Len() == 0 {
 		s.first = line
 	} else {
 		s.pending.WriteByte('\n')
 	}
 	s.pending.WriteString(text)
+	s.rest = append(s.rest, rest)
+}
+
+func (s *voteStream) flush() {
+	text := s.pending.String()
+	var unit voteUnit
+	emit := func() {
+		if unit.text != "" {
+			s.emit(unit)
+			unit = voteUnit{}
+		}
+	}
+	start, offset, row, depth := 0, 0, 0, 0
+	listed := false
+	for clean := range strings.SplitSeq(masked(text), "\n") {
+		if clean == "" {
+			break
+		}
+		raw := text[offset : offset+len(clean)]
+		item := strings.TrimPrefix(clean, listRE.FindString(clean))
+		label := labelRE.FindString(item)
+		marker := strings.EqualFold(item, "**Rejected.**")
+		if item != clean || label != "" || marker || choiceRE.MatchString(item) || detailRE.MatchString(item) {
+			emit()
+			depth = 0
+		}
+		listed = listed || item != clean
+		switch {
+		case label == item:
+			s.labelled = true
+		case marker:
+			paired, complete := optionBlock(s.rest[row])
+			s.emit(voteUnit{text: raw, line: s.first + row, labelled: s.labelled, listed: listed, paired: paired, complete: complete})
+			s.labelled = false
+		default:
+			if unit.text == "" {
+				start = offset
+				unit = voteUnit{line: s.first + row, labelled: s.labelled, listed: listed}
+				s.labelled = false
+			}
+			unit.text = text[start : offset+len(raw)]
+			for _, c := range clean {
+				if c == '(' {
+					depth++
+				} else if c == ')' && depth > 0 {
+					depth--
+				}
+			}
+			stop := strings.TrimSuffix(clean, "**")
+			if depth == 0 && stop != "" && strings.IndexByte(".!?;", stop[len(stop)-1]) >= 0 {
+				emit()
+			}
+		}
+		row += 1 + strings.Count(raw, "\n")
+		offset += len(raw) + 1
+	}
+	emit()
+	s.pending.Reset()
+	s.rest = nil
+	s.labelled = false
 }
 
 // Cache heading classification at each real level. A long ancestor
@@ -246,9 +259,8 @@ func (r *Record) scanRegion(first, end int) []section {
 				}
 				region = decisionRegion{
 					record:   r,
-					storage:  strings.EqualFold(title, "Storage"),
+					unscoped: strings.EqualFold(title, "Discussion") || reasonNameRE.MatchString(title),
 					addendum: strings.HasPrefix(strings.ToLower(title), "decision addendum"),
-					reuse:    slices.Contains(words(title), "reuses"),
 				}
 				decision, summary, example = 0, false, false
 				for n := 1; n <= level; n++ {
@@ -306,7 +318,6 @@ func (r *Record) scanRegion(first, end int) []section {
 	}
 	stream.flush()
 	r.Observations = slices.DeleteFunc(r.Observations, func(v Observation) bool { return v.Disposition == "" })
-	r.confirmStatus()
 	r.compareMetadata()
 	return sections
 }
