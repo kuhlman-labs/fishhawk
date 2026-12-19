@@ -151,3 +151,45 @@ type WebhookDelivery struct {
 	DeliveryID string             `json:"delivery_id"`
 	ReceivedAt pgtype.Timestamptz `json:"received_at"`
 }
+
+type ChildPrBinding struct {
+	ID            uuid.UUID  `json:"id"`
+	EntryID       uuid.UUID  `json:"entry_id"`
+	EntryHash     string     `json:"entry_hash"`
+	RunID         uuid.UUID  `json:"run_id"`
+	StageID       uuid.UUID  `json:"stage_id"`
+	AccountID     *uuid.UUID `json:"account_id"`
+	Role          string     `json:"role"`
+	Attempt       string     `json:"attempt"`
+	ParentID      *uuid.UUID `json:"parent_id"`
+	UploadEntryID *uuid.UUID `json:"upload_entry_id"`
+	UploadAttempt *string    `json:"upload_attempt"`
+	BundleSha256  []byte     `json:"bundle_sha256"`
+	BodySha256    []byte     `json:"body_sha256"`
+}
+
+type ChildPrEvidence struct {
+	ID            uuid.UUID  `json:"id"`
+	EntryID       uuid.UUID  `json:"entry_id"`
+	EntryHash     string     `json:"entry_hash"`
+	RunID         uuid.UUID  `json:"run_id"`
+	StageID       uuid.UUID  `json:"stage_id"`
+	AccountID     *uuid.UUID `json:"account_id"`
+	Role          string     `json:"role"`
+	Attempt       string     `json:"attempt"`
+	ParentID      *uuid.UUID `json:"parent_id"`
+	UploadEntryID *uuid.UUID `json:"upload_entry_id"`
+	UploadAttempt *string    `json:"upload_attempt"`
+	BundleSha256  []byte     `json:"bundle_sha256"`
+	BodySha256    []byte     `json:"body_sha256"`
+}
+
+type ChildPrSource struct {
+	ID          uuid.UUID  `json:"id"`
+	EntryHash   string     `json:"entry_hash"`
+	RunID       uuid.UUID  `json:"run_id"`
+	StageID     uuid.UUID  `json:"stage_id"`
+	AccountID   *uuid.UUID `json:"account_id"`
+	Role        string     `json:"role"`
+	ContentHash string     `json:"content_hash"`
+}

@@ -473,3 +473,174 @@ func (q *Queries) ListGlobalAuditEntriesByAccount(ctx context.Context, accountID
 	}
 	return items, nil
 }
+
+const getChildPREvidence = `-- name: GetChildPREvidence :one
+SELECT id, entry_id, entry_hash, run_id, stage_id, account_id, role, attempt, parent_id, upload_entry_id, upload_attempt, bundle_sha256, body_sha256 FROM child_pr_bindings e
+WHERE e.entry_id = $1::uuid AND e.entry_hash = $2::text
+  AND e.run_id = $3::uuid AND e.stage_id = $4::uuid
+  AND e.role = $5::text AND e.attempt = $6::text
+`
+
+type GetChildPREvidenceParams struct {
+	EntryID   uuid.UUID `json:"entry_id"`
+	EntryHash string    `json:"entry_hash"`
+	RunID     uuid.UUID `json:"run_id"`
+	StageID   uuid.UUID `json:"stage_id"`
+	Role      string    `json:"role"`
+	Attempt   string    `json:"attempt"`
+}
+
+// The caller selects the authoritative audit entry first. No search by
+// head or stage and no fallback to an older association.
+func (q *Queries) GetChildPREvidence(ctx context.Context, arg GetChildPREvidenceParams) (ChildPrBinding, error) {
+	row := q.db.QueryRow(ctx, getChildPREvidence,
+		arg.EntryID,
+		arg.EntryHash,
+		arg.RunID,
+		arg.StageID,
+		arg.Role,
+		arg.Attempt,
+	)
+	var i ChildPrBinding
+	err := row.Scan(
+		&i.ID,
+		&i.EntryID,
+		&i.EntryHash,
+		&i.RunID,
+		&i.StageID,
+		&i.AccountID,
+		&i.Role,
+		&i.Attempt,
+		&i.ParentID,
+		&i.UploadEntryID,
+		&i.UploadAttempt,
+		&i.BundleSha256,
+		&i.BodySha256,
+	)
+	return i, err
+}
+
+const insertChildPREvidence = `-- name: InsertChildPREvidence :one
+INSERT INTO child_pr_evidence (
+    entry_id, entry_hash, run_id, stage_id, account_id, role, attempt,
+    parent_id, upload_entry_id, upload_attempt, bundle_sha256, body_sha256
+)
+SELECT a.id, a.entry_hash, a.run_id, a.stage_id, a.account_id, a.role,
+       $1::text, $2::uuid,
+       CASE WHEN p.role = 'upload' THEN p.entry_id ELSE p.upload_entry_id END,
+       CASE WHEN p.role = 'upload' THEN p.attempt ELSE p.upload_attempt END,
+       $3::bytea, $4::bytea
+FROM child_pr_sources a
+LEFT JOIN child_pr_bindings p ON p.id = $2
+WHERE a.id = $5::uuid AND a.entry_hash = $6::text
+  AND a.run_id = $7::uuid AND a.stage_id = $8::uuid
+  AND a.role = $9::text
+  AND CASE WHEN a.role = 'upload' THEN a.content_hash = encode($3, 'hex')
+           WHEN $2 IS NULL THEN true
+           ELSE p.role = $10::text AND p.role IN ('upload', 'served')
+            AND p.stage_id = a.stage_id
+            AND p.attempt = $1
+            AND p.bundle_sha256 = $3
+            AND p.body_sha256 = $4
+      END
+RETURNING id, entry_id, entry_hash, run_id, stage_id, account_id, role, attempt, parent_id, upload_entry_id, upload_attempt, bundle_sha256, body_sha256
+`
+
+type InsertChildPREvidenceParams struct {
+	Attempt      string     `json:"attempt"`
+	ParentID     *uuid.UUID `json:"parent_id"`
+	BundleSha256 []byte     `json:"bundle_sha256"`
+	BodySha256   []byte     `json:"body_sha256"`
+	EntryID      uuid.UUID  `json:"entry_id"`
+	EntryHash    string     `json:"entry_hash"`
+	RunID        uuid.UUID  `json:"run_id"`
+	StageID      uuid.UUID  `json:"stage_id"`
+	Role         string     `json:"role"`
+	ParentRole   string     `json:"parent_role"`
+}
+
+// An upload supplies the observed pair. A checkpoint or push without
+// confirmed provenance supplies neither hash. A confirmed report names the
+// exact upload or served row and must match its complete pair and attempt.
+func (q *Queries) InsertChildPREvidence(ctx context.Context, arg InsertChildPREvidenceParams) (ChildPrEvidence, error) {
+	row := q.db.QueryRow(ctx, insertChildPREvidence,
+		arg.Attempt,
+		arg.ParentID,
+		arg.BundleSha256,
+		arg.BodySha256,
+		arg.EntryID,
+		arg.EntryHash,
+		arg.RunID,
+		arg.StageID,
+		arg.Role,
+		arg.ParentRole,
+	)
+	var i ChildPrEvidence
+	err := row.Scan(
+		&i.ID,
+		&i.EntryID,
+		&i.EntryHash,
+		&i.RunID,
+		&i.StageID,
+		&i.AccountID,
+		&i.Role,
+		&i.Attempt,
+		&i.ParentID,
+		&i.UploadEntryID,
+		&i.UploadAttempt,
+		&i.BundleSha256,
+		&i.BodySha256,
+	)
+	return i, err
+}
+
+const serveChildPRCheckpoint = `-- name: ServeChildPRCheckpoint :one
+INSERT INTO child_pr_evidence (
+    entry_id, entry_hash, run_id, stage_id, account_id, role, attempt,
+    parent_id, upload_entry_id, upload_attempt, bundle_sha256, body_sha256
+)
+SELECT p.entry_id, p.entry_hash, p.run_id, p.stage_id, p.account_id, 'served',
+       $1::text, p.id, p.upload_entry_id, p.upload_attempt,
+       p.bundle_sha256, p.body_sha256
+FROM child_pr_bindings p
+WHERE p.entry_id = $2::uuid AND p.entry_hash = $3::text
+  AND p.run_id = $4::uuid AND p.stage_id = $5::uuid
+  AND p.role = 'checkpoint' AND p.attempt <> $1
+RETURNING id, entry_id, entry_hash, run_id, stage_id, account_id, role, attempt, parent_id, upload_entry_id, upload_attempt, bundle_sha256, body_sha256
+`
+
+type ServeChildPRCheckpointParams struct {
+	Attempt   string    `json:"attempt"`
+	EntryID   uuid.UUID `json:"entry_id"`
+	EntryHash string    `json:"entry_hash"`
+	RunID     uuid.UUID `json:"run_id"`
+	StageID   uuid.UUID `json:"stage_id"`
+}
+
+// Reuse the checkpoint anchor. Only the consuming attempt is new.
+func (q *Queries) ServeChildPRCheckpoint(ctx context.Context, arg ServeChildPRCheckpointParams) (ChildPrEvidence, error) {
+	row := q.db.QueryRow(ctx, serveChildPRCheckpoint,
+		arg.Attempt,
+		arg.EntryID,
+		arg.EntryHash,
+		arg.RunID,
+		arg.StageID,
+	)
+	var i ChildPrEvidence
+	err := row.Scan(
+		&i.ID,
+		&i.EntryID,
+		&i.EntryHash,
+		&i.RunID,
+		&i.StageID,
+		&i.AccountID,
+		&i.Role,
+		&i.Attempt,
+		&i.ParentID,
+		&i.UploadEntryID,
+		&i.UploadAttempt,
+		&i.BundleSha256,
+		&i.BodySha256,
+	)
+	return i, err
+}
