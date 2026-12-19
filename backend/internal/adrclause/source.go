@@ -287,9 +287,18 @@ func voteTokens(text string) []string {
 // Return the width of a current target only in this position. Never search
 // forward for an ID in an explanation of a vote on another object.
 func currentTarget(words []string, id string) int {
+	width, current := recordReference(words, id)
+	if !current {
+		return 0
+	}
+	return width
+}
+
+// Other records can share a modifier list without becoming vote targets.
+func recordReference(words []string, id string) (int, bool) {
 	n := 0
 	switch {
-	case len(words) > 0 && words[0] == id:
+	case len(words) > 0 && strings.HasPrefix(words[0], "adr-"):
 		n = 1
 	case len(words) >= 2 && (words[0] == "this" || words[0] == "the" || words[0] == "our"):
 		switch words[1] {
@@ -300,16 +309,13 @@ func currentTarget(words []string, id string) int {
 	if n != 0 && len(words) > n {
 		switch words[n] {
 		case "option", "alternative", "proposal", "clause", "amendment", "template":
-			return 0 // The record modifies another noun.
+			return 0, false // The record modifies another noun.
 		}
 		if n == 2 && strings.HasPrefix(words[n], "adr-") {
-			if words[n] != id {
-				return 0
-			}
-			return 3
+			return 3, words[n] == id
 		}
 	}
-	return n
+	return n, n == 2 || n == 1 && words[0] == id
 }
 
 // A determiner, option noun or explicit ADR reference after a past-tense verb
@@ -359,13 +365,14 @@ func conditional(words []string, i int) bool {
 	return false
 }
 
+const voteTail = 8
+
 // Check up to eight tokens after the predicate and its target. A separate
 // explanation or next step has its own polarity. With no break in sight,
 // retain uncertainty instead of confirming a potentially conditional vote.
 func qualifyVote(v decisionrecord.Status, tail []string) decisionrecord.Status {
-	const lookahead = 8
 	explanation := false
-	for i, word := range tail[:min(lookahead, len(tail))] {
+	for i, word := range tail[:min(voteTail, len(tail))] {
 		switch word {
 		case "because", "and", "so":
 			// A question can include its reason or a coordinated action.
@@ -379,7 +386,7 @@ func qualifyVote(v decisionrecord.Status, tail []string) decisionrecord.Status {
 			return ""
 		}
 	}
-	if !explanation && len(tail) > lookahead {
+	if len(tail) > voteTail {
 		return decisionrecord.StatusUnknown
 	}
 	return v
@@ -412,20 +419,8 @@ func asideBoundary(words []string, i int) bool {
 	return conditional(words, i) || votePredicate(words[i]) != ""
 }
 
-// After an active predicate, look ahead only for a nearby interrupted object.
-func asideEnd(words []string, comma int) int {
-	for j := comma + 1; j < min(len(words), comma+votePrefix+2); j++ {
-		if words[j] == "," {
-			return j
-		}
-		if asideBoundary(words, j) {
-			break
-		}
-	}
-	return comma
-}
-
 type voteClause struct {
+	pending                                     decisionrecord.Status
 	start                                       int
 	subject, auxiliary, open, modifier          bool
 	blocked, hypothetical, doubtful, infinitive bool
@@ -443,7 +438,7 @@ func modifiesHead(words []string, i int) bool {
 // "this record about the storage proposal" still names the current record.
 func (c *voteClause) modifierWord(words []string, i int) {
 	word := words[i]
-	if strings.HasSuffix(word, "ly") || i+1 < len(words) && words[i+1] == "been" {
+	if voteAdverb(word) || i+1 < len(words) && words[i+1] == "been" {
 		return
 	}
 	if c.subject && !c.auxiliary && (recordModifier(word) || strings.HasSuffix(word, "ing")) {
@@ -459,34 +454,64 @@ func (c *voteClause) modifierWord(words []string, i int) {
 	c.open = c.subject
 }
 
-func skipAdverbs(words []string) []string {
-	for i, word := range words[:min(len(words), votePrefix)] {
-		if word != "instead" && word != "then" && word != "also" && !strings.HasSuffix(word, "ly") {
-			return words[i:]
-		}
+func voteAdverb(word string) bool {
+	switch word {
+	case "instead", "then", "also", "now", "already", "later", "just", "even", "ever":
+		return true
 	}
-	return nil
+	return strings.HasSuffix(word, "ly")
 }
 
-// Recognize a fresh subject, including a bare noun before a vote. An
-// auxiliary or adverb can instead continue the interrupted predicate.
-func startsSubject(words []string) bool {
-	if len(words) == 0 {
-		return false
+type phraseStart int
+
+const (
+	continuation phraseStart = iota
+	newSubject
+	finiteVerb
+)
+
+// Commas and coordinators use the same evidence. A determiner or pronoun
+// starts a subject. For a bare phrase require a noun before an auxiliary
+// or a plural head before the vote. An unfamiliar link before a passive
+// participle leaves the interrupted subject in doubt.
+func (c voteClause) transition(words []string) phraseStart {
+	plural, noun := false, false
+	for _, word := range words[:min(len(words), votePrefix)] {
+		if voteAdverb(word) || hedge(word) {
+			continue
+		}
+		switch word {
+		case "i", "we", "you", "he", "she", "they", "it":
+			return newSubject
+		case "is", "was", "has", "had", "does", "did", "have", "do":
+			if noun {
+				return newSubject
+			}
+			if word == "have" || word == "do" {
+				return continuation // Can share a modal.
+			}
+			return finiteVerb
+		case "to", "been", "not", "never":
+			return continuation
+		}
+		if otherObject(word) {
+			return newSubject
+		}
+		if votePredicate(word) != "" {
+			if plural && (!c.subject || !participle(word)) {
+				return newSubject
+			}
+			if !noun && (participle(word) || word == "withdrew" || strings.HasSuffix(word, "s")) {
+				return finiteVerb
+			}
+			return continuation
+		}
+		if r, _ := utf8.DecodeRuneInString(word); !unicode.IsLetter(r) {
+			return continuation
+		}
+		noun, plural = true, strings.HasSuffix(word, "s")
 	}
-	word := words[0]
-	if otherObject(word) {
-		return true
-	}
-	switch word {
-	case "i", "we", "you", "he", "she", "they", "it":
-		return true
-	case "is", "was", "been", "has", "have", "had", "do", "does", "did",
-		"now", "already", "to":
-		return false
-	}
-	tail := skipAdverbs(words[1:])
-	return len(tail) != 0 && votePredicate(tail[0]) != "" && !hedge(word) && votePredicate(word) == ""
+	return continuation
 }
 
 // Keep a single forward cursor. A predicate inspects its immediate target
@@ -497,6 +522,7 @@ func sentenceVotes(words []string, id string, prefixLen int) ([]decisionrecord.S
 	var votes []decisionrecord.Status
 	var c, interrupted voteClause
 	mentioned, withdrawn := false, false
+	modifierEnd := -1
 	for i := 0; i < len(words); i++ {
 		word := words[i]
 		if interrupted.open {
@@ -506,15 +532,44 @@ func sentenceVotes(words []string, id string, prefixLen int) ([]decisionrecord.S
 				interrupted.doubtful = true
 			}
 		}
-		if width := currentTarget(words[i:], id); width != 0 {
-			mentioned = true
-			// A direct object after an infinitive or past verb does not
-			// open a new subject ("did not revise this ADR").
-			if i == c.start || !c.infinitive && !modifiesHead(words, i) && !strings.HasSuffix(words[i-1], "ed") {
+		// Continue a noun modifier across adjacent references, including
+		// a serial comma. A comma closing an aside takes precedence.
+		if i == modifierEnd && !interrupted.open && (word == "," || word == "and" || word == "or") {
+			next := i + 1
+			if word == "," && next < len(words) && (words[next] == "and" || words[next] == "or") {
+				next++
+			}
+			if width, current := recordReference(words[next:], id); width != 0 {
+				mentioned = mentioned || current
+				modifierEnd = next + width
+				i = modifierEnd - 1
+				continue
+			}
+		}
+		if width, current := recordReference(words[i:], id); width != 0 {
+			mentioned = mentioned || current
+			if i > c.start && modifiesHead(words, i) {
+				// A preposition after a past verb introduces its object
+				// ("voted for ..."), not a list modifying the subject.
+				if !recordModifier(words[i-1]) || i < 2 || !strings.HasSuffix(words[i-2], "ed") {
+					modifierEnd = i + width
+				}
+			} else if current && (i == c.start || !c.infinitive && !strings.HasSuffix(words[i-1], "ed")) {
 				c.subject, c.auxiliary, c.open = true, false, true
+			} else if !current {
+				c.modifierWord(words, i+width-1)
 			}
 			i += width - 1
 			continue
+		}
+		// Contracted auxiliaries have the same governing verb form.
+		if strings.HasSuffix(word, "n't") || strings.HasSuffix(word, "n’t") {
+			c.blocked, c.open = true, true
+			word = strings.TrimSuffix(strings.TrimSuffix(word, "n't"), "n’t")
+			if word == "ca" || word == "wo" {
+				c.infinitive = true
+				continue
+			}
 		}
 		switch word {
 		case ".", ";", "!", "?", ":":
@@ -523,7 +578,24 @@ func sentenceVotes(words []string, id string, prefixLen int) ([]decisionrecord.S
 		case ",":
 			// Save an unfinished clause until the closing comma. Keep its
 			// original start so a long aside cannot prove a definite vote.
-			if interrupted.open && !startsSubject(skipAdverbs(words[i+1:])) {
+			tail := words[i+1:]
+			if interrupted.pending != "" {
+				width := currentTarget(tail, id)
+				after := tail[width:min(len(tail), width+voteTail)]
+				if width != 0 && interrupted.transition(after) != finiteVerb {
+					v := interrupted.pending
+					if interrupted.doubtful || i-interrupted.start > votePrefix {
+						v = decisionrecord.StatusUnknown
+					}
+					if v = qualifyVote(v, tail[width:]); v != "" {
+						votes = append(votes, v)
+					}
+					mentioned = true
+					i += width
+					c, interrupted = voteClause{start: i + 1}, voteClause{}
+					continue
+				}
+			} else if interrupted.open && interrupted.transition(tail) != newSubject {
 				c, interrupted = interrupted, voteClause{}
 				continue
 			}
@@ -541,20 +613,17 @@ func sentenceVotes(words []string, id string, prefixLen int) ([]decisionrecord.S
 			if i+1 == len(words) {
 				continue
 			}
-			next := words[i+1]
-			if i > c.start+1 && strings.HasPrefix(words[i-1], "adr-") && modifiesHead(words, i-1) && strings.HasPrefix(next, "adr-") {
-				// Both references belong to the same modifier.
-				mentioned = mentioned || next == id
+			if word == "so" && words[i+1] == "far" {
 				i++
 				continue
 			}
-			tail := skipAdverbs(words[i+1:])
-			if startsSubject(tail) {
+			switch c.transition(words[i+1:]) {
+			case newSubject:
 				c = voteClause{start: i + 1, hypothetical: c.hypothetical}
-			} else if c.infinitive && !c.open && len(tail) != 0 {
-				// A finite past verb cannot share "did not" after a
-				// completed action. Perfects and "never" can span both.
-				if participle(tail[0]) || tail[0] == "withdrew" {
+			case finiteVerb:
+				// A finite verb cannot share an earlier infinitive,
+				// but a participle can share a perfect or passive.
+				if c.infinitive && !c.open {
 					c.blocked, c.infinitive = false, false
 				}
 			}
@@ -585,11 +654,6 @@ func sentenceVotes(words []string, id string, prefixLen int) ([]decisionrecord.S
 		if conditional(words, i) {
 			c.hypothetical = true
 		}
-		if strings.HasSuffix(word, "n't") || strings.HasSuffix(word, "n’t") {
-			c.infinitive = strings.HasPrefix(word, "did") || strings.HasPrefix(word, "do")
-			c.blocked, c.open = true, true
-			continue
-		}
 		v := votePredicate(word)
 		// A local withdrawal has the same polarity as a record vote, but
 		// need not name the record itself.
@@ -602,13 +666,6 @@ func sentenceVotes(words []string, id string, prefixLen int) ([]decisionrecord.S
 			c.modifierWord(words, i)
 			continue
 		}
-		predicate := i
-		if i+1 < len(words) && words[i+1] == "," {
-			if end := asideEnd(words, i+1); end > i+1 && currentTarget(words[end+1:], id) != 0 {
-				c.doubtful = c.doubtful || slices.ContainsFunc(words[i+2:end], hedge) || end-predicate > votePrefix
-				i = end
-			}
-		}
 		tail := words[i+1:]
 		width := currentTarget(tail, id)
 		passive := c.subject && participle(word) && (len(tail) == 0 || !otherObject(tail[0]))
@@ -617,8 +674,14 @@ func sentenceVotes(words []string, id string, prefixLen int) ([]decisionrecord.S
 		bare := i == c.start && i > prefixLen && words[i-1] == "." && participle(word) &&
 			(len(tail) == 0 || slices.Contains([]string{".", "!", ";"}, tail[0]))
 		mentioned = mentioned || width != 0
+		// Save the predicate at its opening comma. The forward scan cancels
+		// it at a clause boundary and checks only the closing comma's object.
+		if !c.blocked && !c.hypothetical && !passive && len(tail) > 0 && tail[0] == "," {
+			c = voteClause{pending: v, start: i, open: true, doubtful: c.doubtful || i-c.start > votePrefix || i == c.start}
+			continue
+		}
 		if !c.blocked && !c.hypothetical && (width != 0 || passive || bare) {
-			if c.doubtful || predicate-c.start > votePrefix || width > 0 && predicate == c.start || width == 0 && !bare && !c.auxiliary {
+			if c.doubtful || i-c.start > votePrefix || width > 0 && i == c.start || width == 0 && !bare && !c.auxiliary {
 				v = decisionrecord.StatusUnknown
 			}
 			if v = qualifyVote(v, tail[width:]); v != "" {

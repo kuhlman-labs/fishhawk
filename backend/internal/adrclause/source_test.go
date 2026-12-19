@@ -65,7 +65,9 @@ type verdictCase struct {
 
 // With prior acceptance, only a suppressed vote ("") leaves it intact.
 // Alone, only a definite rejection can confirm the rejected labels.
-var coordinatedVotes = []struct{ name, text, vote string }{
+type coordinatedVote struct{ name, text, vote string }
+
+var coordinatedVotes = []coordinatedVote{
 	{"shared perfect", "The board has not rejected option B or vetoed this ADR.", ""},
 	{"shared never", "The board never rejected option B or vetoed this ADR.", ""},
 	{"shared modal perfect", "The board would have rejected option B and vetoed this ADR.", ""},
@@ -93,8 +95,91 @@ var coordinatedVotes = []struct{ name, text, vote string }{
 	{"hedged vote", "The board did not agree and instead reportedly rejected this ADR.", "unknown"},
 }
 
+func phraseVotes() []coordinatedVote {
+	const long = "after a long and careful review by all members of the technical steering committee"
+	cases := []coordinatedVote{
+		{"active span twelve", "The board rejected, after a long and careful review by all committee members, this ADR.", "rejected"},
+		{"active span thirteen", "The board rejected, after a long and careful review by all the committee members, this ADR.", "unknown"},
+		{"active twelve words", "The board rejected, after a long and careful review by all the technical committee members, this ADR.", "unknown"},
+		{"active thirteen words", "The board rejected, after a long and careful review by all the technical steering committee members, this ADR.", "unknown"},
+		{"pending active", "The board rejected, " + long + ", this ADR.", "unknown"},
+		{"pending negative", "The board did not reject, " + long + ", this ADR.", ""},
+		{"pending unrelated", "The board rejected, " + long + ", the proposal in this ADR.", ""},
+		{"pending fresh subject", "The board rejected, after review, this ADR was approved.", ""},
+		{"pending after reference", "The board rejected, after reviewing ADR-004, this ADR.", "rejected"},
+		{"pending boundary", "The board rejected, " + long + ". Later, this ADR was accepted.", ""},
+		{"passive twelve", "This ADR, after a careful review by all members, was rejected.", "rejected"},
+		{"passive thirteen", "This ADR, after a careful review by all committee members, was rejected.", "unknown"},
+		{"pending passive", "This ADR, " + long + ", was rejected.", "unknown"},
+		{"pending negative passive", "This ADR was not, " + long + ", rejected.", ""},
+		{"question eight", "Did the board reject this ADR because of the high projected maintenance cost?", ""},
+		{"question nine", "Did the board reject this ADR because of the unusually high projected maintenance cost?", "unknown"},
+		{"question beyond reason", "Did the board reject this ADR because of the unusually high projected long-term maintenance cost?", "unknown"},
+		{"reason eight", "The board rejected this ADR because of the high projected maintenance cost.", "rejected"},
+		{"reason nine", "The board rejected this ADR because of the unusually high projected maintenance cost.", "unknown"},
+		{"prepositional object", "The board voted for ADR-004 and ADR-003 was rejected.", "rejected"},
+		{"named modifier", "The proposal referencing the record ADR-004 and our decision was rejected.", ""},
+		{"modifier list", "The proposal referencing ADR-001, ADR-002 and ADR-003 was rejected.", ""},
+		{"modifier serial comma", "The proposal referencing ADR-001, ADR-002, and ADR-003 was rejected.", ""},
+		{"modified current head", "This ADR referencing ADR-001, ADR-002 and ADR-004 was rejected.", "rejected"},
+		{"remains", "This ADR, after review, remains rejected.", "unknown"},
+		{"stands", "This ADR, after review, stands rejected.", "unknown"},
+		{"just", "This ADR was, after review, just rejected.", "rejected"},
+		{"later", "This ADR was discussed and later rejected.", "rejected"},
+		{"new perfect", "The panel did not agree and reviewers have rejected ADR-003.", "rejected"},
+		{"aside perfect", "Ready or not, after review, reviewers have rejected ADR-003.", "rejected"},
+		{"quantified subject", "The panel did not agree and three of four reviewers rejected ADR-003.", "rejected"},
+		{"aside ever", "The board did not, after review, ever reject this ADR.", ""},
+		{"passive so far", "This ADR was so far rejected.", "rejected"},
+		{"so far", "The board has not so far rejected this ADR.", ""},
+		{"ever perfect", "The board has not rejected option B or ever vetoed this ADR.", ""},
+		{"short contracted modal", "The board can't agree and instead rejected this ADR.", "rejected"},
+		{"short future modal", "The board won’t agree and instead vetoed this ADR.", "rejected"},
+		{"shared modal have", "The board would not agree or have vetoed this ADR.", ""},
+		{"pending condition", "If necessary the board rejects, after review, this ADR.", ""},
+		{"passive before comma", "This ADR was rejected, after review, by the board.", "rejected"},
+		{"shared modifier", "The board did not reject option B or outright veto this ADR.", ""},
+		{"pending hedge", "The board rejected, reportedly, this ADR.", "unknown"},
+		{"finite has vetoed", "The board did not reject option B and has vetoed this ADR.", "rejected"},
+		{"finite has rejected", "The board did not agree and has rejected this ADR.", "rejected"},
+		{"finite has instead", "The board did not accept option B and has instead vetoed this ADR.", "rejected"},
+		{"finite rejects", "The board did not agree and instead rejects this ADR.", "rejected"},
+		{"finite now", "The board did not accept option B and now rejected this ADR.", "rejected"},
+	}
+	for _, det := range []string{"this", "the", "our"} {
+		for _, noun := range []string{"ADR", "record", "decision"} {
+			for _, suffix := range []string{"", " ADR-003"} {
+				target := det + " " + noun + suffix
+				cases = append(cases,
+					coordinatedVote{"modifier last " + target, "The proposal referencing ADR-004 and " + target + " was rejected.", ""},
+					coordinatedVote{"modifier first " + target, "The proposal referencing " + target + " and ADR-004 was rejected.", ""},
+					coordinatedVote{"separate " + target, "The board voted for ADR-004 and " + target + " was rejected.", "rejected"})
+			}
+		}
+	}
+	for _, action := range []string{"reject", "accept"} {
+		for _, adverb := range []string{"even", "ever"} {
+			text := "The board did not " + action + " option B or " + adverb + " veto this ADR."
+			cases = append(cases, coordinatedVote{action + " " + adverb, text, ""})
+		}
+	}
+	for _, modal := range []string{"could not", "couldn't", "couldn’t", "wouldn't", "wouldn’t"} {
+		for _, action := range []string{"agree", "reject option B"} {
+			prefix := "The board " + modal + " " + action
+			for _, verb := range []string{"rejected", "vetoed"} {
+				text := prefix + " and instead " + verb + " this ADR."
+				cases = append(cases, coordinatedVote{text, text, "rejected"})
+			}
+			cases = append(cases, coordinatedVote{prefix, prefix + " or veto this ADR.", ""})
+		}
+		text := "The board " + modal + " have rejected option B or vetoed this ADR."
+		cases = append(cases, coordinatedVote{text, text, ""})
+	}
+	return append(cases, coordinatedVotes...)
+}
+
 func TestCoordinatedVoteAlone(t *testing.T) {
-	for _, tc := range coordinatedVotes {
+	for _, tc := range phraseVotes() {
 		for _, order := range []string{"forward", "reverse"} {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
 				files := readExample(t)
@@ -415,7 +500,7 @@ func outcomeCases() []verdictCase {
 		{"hypothetical", "### Outcome\nWe would reject ADR-003.", true},
 		{"quoted vote", "### Outcome\n> We reject ADR-003.\n“ADR-003 is rejected.”", true},
 	}
-	for _, tc := range coordinatedVotes {
+	for _, tc := range phraseVotes() {
 		cases = append(cases, verdictCase{"coord " + tc.name, "### Outcome\n" + tc.text, tc.vote == ""})
 	}
 	for _, prefix := range []string{"- Rejected", "1. Rejected", "**Update:** Rejected", "- **Rejected**"} {
