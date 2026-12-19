@@ -137,7 +137,7 @@ type RunStageOutput struct {
 	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves after this stage ran — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Omitted when the post-run fetches failed. Display-only — never gates the stage"`
 
 	ExitCode     int           `json:"exit_code"`
-	StageState   string        `json:"stage_state,omitempty" jsonschema:"final stage state fetched after the runner exits; empty when the fetch failed"`
+	StageState   string        `json:"stage_state,omitempty" jsonschema:"observed stage state after the runner exits, which can still be unsettled; empty when the fetch failed"`
 	Events       []RunnerEvent `json:"events" jsonschema:"runner-emitted JSONL events in arrival order; compact by default (routine stage_progress heartbeats omitted), full list when verbose:true was set on the input"`
 	Warnings     []string      `json:"warnings,omitempty"`
 	DiffSummary  *DiffSummary  `json:"diff_summary,omitempty" jsonschema:"present when the runner emitted a git_diff event and git show --numstat HEAD succeeded; nil for plan stages"`
@@ -161,7 +161,7 @@ type RunStageOutput struct {
 	// when the post-run stage fetch failed.
 	StageWaitStatus *StageWaitStatus `json:"stage_wait_status,omitempty" jsonschema:"stage-execution wait status on the durable (run_id, stage_id) handle: status is one of pending, running, succeeded, failed, cancelled, superseded (superseded is TERMINAL: a merge made the stage unreachable, #3083). On a synchronous return the stage is normally already terminal (interval omitted); poll fishhawk_get_run_status on the advertised poll_interval_seconds to await a non-terminal stage. Omitted when the post-run stage fetch failed"`
 
-	Outcome        string `json:"outcome,omitempty" jsonschema:"terminal runner outcome (ok | failed | short_circuited | needs_target | awaiting_concurrency_slot) from the runner_completed event, or a pre-spawn server/verb resolution: short_circuited when the acceptance-admission endpoint settled the stage with no runner, needs_target when the verb-side acceptance target probe refused to spawn, awaiting_concurrency_slot when the dispatch was QUEUED for a local concurrency slot (NON-terminal: no runner spawned yet, this session's slot waiter spawns it DETACHED on admission — follow next_step fishhawk_await_stage); empty when the runner never reported one"`
+	Outcome        string `json:"outcome,omitempty" jsonschema:"runner outcome (ok | failed | short_circuited | needs_target | awaiting_concurrency_slot) from the runner_completed event, or a pre-spawn server/verb resolution: short_circuited when the acceptance-admission endpoint settled the stage with no runner, needs_target when the verb-side acceptance target probe refused to spawn, awaiting_concurrency_slot for a local concurrency queue or waiter handoff (NON-terminal, no direct launch. Follow next_step fishhawk_await_stage); empty when the runner never reported one"`
 	Turns          int    `json:"turns,omitempty" jsonschema:"agent turn count from the last stage_progress heartbeat"`
 	TokensUsed     int    `json:"tokens_used,omitempty" jsonschema:"tokens consumed; from runner_completed when present, else the last heartbeat's running total"`
 	ElapsedSeconds int    `json:"elapsed_seconds,omitempty" jsonschema:"wall-clock seconds from the last stage_progress heartbeat"`
@@ -185,7 +185,7 @@ type RunStageOutput struct {
 	// admission. The live-waiter arm (transitioned:false while this process's
 	// waiter held the stage) returns the same shape with only waiter
 	// already_waiting set. Omitted on every other return.
-	ConcurrencySlot *StageConcurrency `json:"concurrency_slot,omitempty" jsonschema:"present only when outcome==awaiting_concurrency_slot: the stage is QUEUED behind this host's slot holders (status awaiting_concurrency_slot, group, limit, position, holders) and NO runner was spawned. waiter is started (this session's slot waiter spawns the runner DETACHED on admission) or already_waiting (one already is, and ITS spawn inputs govern: this call's are dropped). When the marker answered transitioned:false while this session's waiter held the stage, only waiter already_waiting is set: that waiter may own the spawn, but it may also have exited without admission (cap expiry, a terminal refusal, or another session dispatched the stage), so re-invoke after it exits if no runner appears"`
+	ConcurrencySlot *StageConcurrency `json:"concurrency_slot,omitempty" jsonschema:"present only when outcome==awaiting_concurrency_slot: for a queued dispatch the stage waits behind this host's slot holders (status awaiting_concurrency_slot, group, limit, position, holders) and NO runner was spawned by this call. waiter is started (this session's slot waiter spawns the runner DETACHED on admission) or already_waiting (one already is, and ITS spawn inputs govern: this call's are dropped). When the marker answered transitioned:false while this session's waiter held the stage, only waiter already_waiting is set: that waiter may own the spawn, but it may also have exited without admission (cap expiry, a terminal refusal, or another session dispatched the stage), so check fishhawk_get_run_status and ownership after it exits. Re-invoke only at a fresh eligible local park without competing work"`
 	NextStep        *SuggestedAction  `json:"next_step,omitempty" jsonschema:"present only when outcome==awaiting_concurrency_slot: the fishhawk_await_stage call, params pre-filled, that holds through the queue and releases when the stage settles. This call returns no events for the queued stage: read them from the audit log or the signed trace"`
 
 	// Budget is the workflow's current periodic-budget status (#693 /
@@ -252,14 +252,22 @@ Drive one stage of a run to completion. Use this after fishhawk_start_run
 to execute each stage in turn — it spawns the fishhawk-runner binary on
 the operator's host.
 
+Start only from an eligible pending or awaiting_host_dispatch stage. An
+unreadable stage list, missing target or already dispatched attempt blocks
+launch. The host-dispatch marker must confirm transitioned=true. On false
+or error, check fishhawk_get_run_status, routing, slot, original host and
+hosted jobs. Wait with fishhawk_await_stage while activity is possible.
+A Start error leaves the admission unreported. An exit code describes
+the process only. Check the observed stage and escalate uncertain ownership.
+
 Wait contract (ADR-037 #879/#880): (run_id, stage_id) is the DURABLE handle
 for a stage's execution. The blessed, AUTHORITATIVE way to await stage
 completion is to poll fishhawk_get_run_status and re-call it on the
 poll_interval_seconds (30s) it advertises on
 plan_stage_wait_status / implement_stage_wait_status while the status is
 non-terminal. This synchronous-with-progress call is the NEGOTIATED FALLBACK
-for clients that prefer to block (or for short stages): it runs the stage to
-completion and returns the terminal outcome, also surfacing stage_wait_status
+for clients that prefer to block (or for short stages): it waits for process exit
+and returns the observed outcome, also surfacing stage_wait_status
 on the handle. A future native MCP Tasks mode — which would let this call
 return a handle immediately and poll to terminal — is NOT available today:
 Tasks now lives in the experimental io.modelcontextprotocol/tasks extension
@@ -381,8 +389,9 @@ and this call's are dropped. A call whose marker answers transitioned:false
 while this process's waiter held the stage spawns nothing either and returns
 the same awaiting_concurrency_slot shape with waiter already_waiting: that
 waiter may own the spawn, but it may also have exited without admission (cap
-expiry, a terminal refusal, or another session dispatched the stage). If no
-runner appears, re-invoke after the waiter exits.
+expiry, a terminal refusal, or another session dispatched the stage). After it
+exits check fishhawk_get_run_status, routing, slot and ownership. Re-invoke
+only at a fresh eligible local park without competing work.
 
 Cancellation: cancelling the tool call sends SIGTERM (then SIGKILL
 after a 30s grace) to the runner. Graceful cleanup requires the
@@ -487,11 +496,7 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 		return nil, RunStageOutput{}, fmt.Errorf("resolved stage_id %q is not a valid UUID: %w", resolvedStageID, err)
 	}
 
-	// Sibling-in-flight admission guard (#1872). Refuse a synchronous host
-	// dispatch while another stage of the run is dispatched/running (or the
-	// target itself is running), so a second local runner cannot rotate the
-	// signing key out from under an in-flight sibling. Allows the target's own
-	// 'dispatched' park state; fails OPEN on a stage-list read error.
+	// Recheck the target and siblings before any admission or attribution.
 	siblingWarnings, siblingErr := r.guardSiblingStageInFlight(ctx, runUUID, resolvedStageID)
 	if siblingErr != nil {
 		return nil, RunStageOutput{}, siblingErr
@@ -699,15 +704,8 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 
 	env := append(os.Environ(), "FISHHAWK_API_TOKEN="+r.api.token)
 
-	// (4a) Mark the host spawn BEFORE spawning (#1912): the endpoint CAS-flips
-	// {pending, awaiting_host_dispatch} → dispatched so post-#1912 'dispatched'
-	// unambiguously means a spawn attempt exists. FAIL CLOSED — a transport error
-	// or 4xx means NO spawn (an unmarked spawn would recreate the ambiguity #1912
-	// removes). transitioned:false (already 'dispatched') proceeds: the manual
-	// dead-runner re-dispatch — unless a slot waiter in this process held the
-	// stage during this invocation. That waiter may own the spawn (or may have
-	// exited without admission), so this call returns awaiting_concurrency_slot
-	// instead of risking a SECOND runner (#3969, liveWaiterHeldNote).
+	// A previous attempt can win after our stage read. Only a fresh
+	// transition authorizes a launch here.
 	//
 	// A 409 concurrency_slot_queued (#3969 / ADR-094 D1) is NOT a failure: the
 	// stage was queued for this host's local concurrency slot and left at
@@ -723,7 +721,7 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 	}
 	if hderr != nil {
 		return nil, RunStageOutput{}, fmt.Errorf(
-			"host-dispatch marker for stage %s failed; NOT spawning (fail-closed): %w", resolvedStageID, hderr)
+			"host-dispatch marker for run %s stage %s failed, NOT spawning: %w. %s", runUUID, resolvedStageID, hderr, hostDispatchInspection)
 	}
 	if hdRes != nil {
 		warnings = appendCapacityWarning(warnings, hdRes.CapacityWarning, r.api.capacityWarningHost())
@@ -731,6 +729,9 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 	if liveWaiterOwnsSpawn(hdRes, stageUUID, waiterMark) {
 		warnings = append(warnings, liveWaiterHeldNote("fishhawk_run_stage"))
 		return r.runStageQueuedOutput(in, runUUID, stageUUID, &StageConcurrency{Waiter: slotWaiterAlreadyWaiting}, warnings)
+	}
+	if !freshHostAdmission(hdRes) {
+		return nil, RunStageOutput{}, fmt.Errorf("host-dispatch marker for run %s stage %s did not confirm transitioned=true. %s", runUUID, resolvedStageID, hostDispatchInspection)
 	}
 	// A DEPENDENT decomposition child spawns against the marker's base_branch
 	// (the parent's consolidated branch, #2363 / #5299), not the input or the
@@ -755,7 +756,7 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 	events, spawnWarnings, exitCode, spawnErr := spawnRunnerStage(ctx, binary, argv, env, req, progToken)
 	warnings = append(warnings, spawnWarnings...)
 	if spawnErr != nil {
-		return nil, RunStageOutput{}, spawnErr
+		return nil, RunStageOutput{}, fmt.Errorf("run %s stage %s runner failed: %w. %s", runUUID, stageUUID, spawnErr, hostDispatchInspection)
 	}
 
 	// Fetch the post-run stage state. Best-effort: a backend hiccup
@@ -783,12 +784,16 @@ func (r *runResolver) runStage(ctx context.Context, req *mcp.CallToolRequest, in
 			fmt.Sprintf("post-run stage fetch failed: %v", fetchErr))
 	}
 
+	if stageState == "dispatched" || stageState == "running" {
+		warnings = append(warnings, fmt.Sprintf("After runner exit %d, run %s stage %s was still %s. %s", exitCode, runUUID, stageUUID, stageState, hostDispatchInspection))
+	}
+
 	// Stage-execution wait status (#879/#880, ADR-037) on the durable
 	// (run_id, stage_id) handle, derived from the post-run stage fetch above —
 	// no extra round-trip. On a normal synchronous return the stage is already
 	// terminal, so the interval is omitted and the field records the terminal
 	// outcome; nil when the fetch failed (stageState empty). The run state is
-	// not fetched here (the synchronous return implies a settled stage), so the
+	// not fetched here (process exit alone does not establish settlement), so the
 	// ADR-036 backstop is a no-op — pass "" for runState.
 	var stageWaitStatus *StageWaitStatus
 	if stageState != "" {

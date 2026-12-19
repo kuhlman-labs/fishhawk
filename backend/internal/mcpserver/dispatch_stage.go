@@ -43,8 +43,8 @@ type DispatchStageInput struct {
 // diagnostic only — the durable record is the backend + signed trace).
 type DispatchStageOutput struct {
 	RunID              string           `json:"run_id" jsonschema:"the run UUID the stage was dispatched on (the durable ADR-037 handle, with stage_id)"`
-	StageID            string           `json:"stage_id" jsonschema:"the resolved stage UUID the runner was spawned against (the durable ADR-037 handle, with run_id)"`
-	ResolvedWorkingDir string           `json:"resolved_working_dir,omitempty" jsonschema:"the absolute checkout directory the runner was spawned against, after transport-conditional working_dir resolution (#2479). Echoed so a wrong checkout is visible in the tool result rather than discovered from a contaminated diff"`
+	StageID            string           `json:"stage_id" jsonschema:"the resolved stage UUID for this dispatch (the durable ADR-037 handle, with run_id)"`
+	ResolvedWorkingDir string           `json:"resolved_working_dir,omitempty" jsonschema:"the absolute checkout directory selected for this dispatch, after transport-conditional working_dir resolution (#2479). Echoed so a wrong checkout is visible in the tool result rather than discovered from a contaminated diff"`
 	StageWaitStatus    *StageWaitStatus `json:"stage_wait_status,omitempty" jsonschema:"the freshly-dispatched stage's execution wait status (normally pending/running, carrying poll_interval_seconds); poll fishhawk_get_run_status on that cadence to terminal — the cadence there is derived from the approved plan's predicted runtime and the stage's elapsed time, so it widens as the run progresses rather than staying flat. Omitted (with a warning) when the post-dispatch stage fetch failed"`
 	RunURL             string           `json:"run_url,omitempty" jsonschema:"direct link to the run-detail view"`
 	LogPath            string           `json:"log_path,omitempty" jsonschema:"path to the detached runner's redirected stdout/stderr log on the MCP host (a diagnostic only; the durable record is the backend state + the signed trace bundle)"`
@@ -62,7 +62,7 @@ type DispatchStageOutput struct {
 	// on a grouped admission, the group/limit/queued_before block. Every
 	// host-dispatched agent stage now holds the host capacity group (#4241),
 	// so it is absent only when the server runs no concurrency store.
-	ConcurrencySlot *StageConcurrency `json:"concurrency_slot,omitempty" jsonschema:"local concurrency-slot state. status awaiting_concurrency_slot means the dispatch was QUEUED behind this host's slot holders and NO runner was spawned: this session's slot waiter (waiter started | already_waiting) spawns it on admission, so call next_step fishhawk_await_stage. On an immediate grouped admission it carries group, limit and queued_before (the stage-type group when the set has one, else host:<host>:capacity). Absent only when the server runs no concurrency store"`
+	ConcurrencySlot *StageConcurrency `json:"concurrency_slot,omitempty" jsonschema:"local concurrency-slot state. status awaiting_concurrency_slot means the dispatch was QUEUED behind this host's slot holders and NO runner was spawned: this session's slot waiter (waiter started | already_waiting) spawns it on admission, so call next_step fishhawk_await_stage. On an immediate grouped admission it carries group, limit and queued_before (the stage-type group when the set has one, else host:<host>:capacity). Inspect the stage and slot after an uncertain admission or launch"`
 
 	Warnings []string `json:"warnings,omitempty"`
 
@@ -123,7 +123,16 @@ non-blocking half of the ADR-037 (#879/#880) poll-to-terminal contract
 the interim "fishhawk run auto-decide" second channel (#1233/#1234), since
 removed (#1554).
 
-It spawns the fishhawk-runner binary on the operator's host DETACHED (its own
+Select an eligible pending or awaiting_host_dispatch stage. A failed stage
+read, missing target or already dispatched attempt blocks launch. The
+host-dispatch marker must confirm transitioned=true. On false or error,
+check fishhawk_get_run_status, routing, slot, original host and hosted jobs.
+Wait with fishhawk_await_stage while activity is possible. Escalate uncertain
+ownership. A grouped Start failure triggers a conditional category C report.
+Verify the stage and slot even after submission. An ungrouped Start failure
+has no report. After launch the detached reaper handles process exits.
+
+On immediate admission it starts fishhawk-runner on the host DETACHED (its own
 process group; output redirected to a per-run log file; a reaper goroutine
 collects the exit) and returns the durable (run_id, stage_id) handle plus a
 non-terminal stage_wait_status IMMEDIATELY instead of blocking to terminal.
@@ -219,8 +228,8 @@ to 3 hours); the queue is FIFO per stage-type group across every session on
 the host. Call the
 returned next_step fishhawk_await_stage — it holds through the queue while the
 waiter is live. The waiter lives in this MCP process: if the process exits (a
-shim hot-swap or /mcp), the queue row goes stale after 60s and the stage must
-be re-dispatched. Every host-spawn verb queues the same way (#3969):
+shim hot-swap or /mcp), the queue row can expire after 60s. Check status and
+ownership. Dispatch only a fresh eligible local park without competing work. Every host-spawn verb queues the same way (#3969):
 fishhawk_run_stage returns outcome awaiting_concurrency_slot,
 fishhawk_drive_run stops awaiting_concurrency_slot, and fishhawk_run_children
 marks the child queued; in each case this session's slot waiter spawns the
@@ -323,12 +332,7 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 	resolvedStageID := resolvedStage.ID
 
-	// (2a) Sibling-in-flight admission guard (#1872). Refuse a host dispatch
-	// while another stage of the run is dispatched/running (or the target
-	// itself is running), so a second local runner cannot rotate the signing
-	// key out from under an in-flight sibling. Allows the target's own
-	// 'dispatched' park state (retry/fixup re-dispatch); fails OPEN on a
-	// stage-list read error. Any fail-open warning merges into warnings below.
+	// Recheck the target and siblings before any admission or attribution.
 	siblingWarnings, siblingErr := r.guardSiblingStageInFlight(ctx, runUUID, resolvedStageID)
 	if siblingErr != nil {
 		return nil, DispatchStageOutput{}, siblingErr
@@ -459,8 +463,8 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	// (6) Spawn DETACHED — start and return; the runner outlives this call. The
 	// reporter closure binds the backend client + durable handle so the detached
 	// reaper can report a spawn-phase non-zero exit (a runner that died before
-	// registering a terminal stage state) to the backend, transitioning the stage
-	// to failed/category-C instead of leaving it stuck 'dispatched' (#1747).
+	// registering a terminal stage state) to the backend. A category C report
+	// can fail or lose a race. Verify the stored outcome (#1747).
 	stageUUID, err := uuid.Parse(resolvedStageID)
 	if err != nil {
 		return nil, DispatchStageOutput{}, fmt.Errorf("resolved stage_id %q is not a valid UUID: %w", resolvedStageID, err)
@@ -609,12 +613,8 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 		}
 	}
 
-	// (5c) Mark the host spawn BEFORE spawning (#1912): the endpoint CAS-flips
-	// {pending, awaiting_host_dispatch} → dispatched so post-#1912 'dispatched'
-	// unambiguously means a spawn attempt exists. FAIL CLOSED — a transport error
-	// or 4xx means NO spawn (an unmarked spawn would recreate the ambiguity #1912
-	// removes). transitioned:false (already 'dispatched') proceeds: the manual
-	// dead-runner re-dispatch.
+	// A previous attempt can win after our stage read. Only a fresh
+	// transition authorizes a launch here.
 	//
 	// A 409 concurrency_slot_queued (#3964 / ADR-087) is NOT a failure here:
 	// the stage was queued for this host's local concurrency slot and left at
@@ -644,17 +644,13 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 	if hderr != nil {
 		return nil, DispatchStageOutput{}, fmt.Errorf(
-			"host-dispatch marker for stage %s failed; NOT spawning (fail-closed): %w", resolvedStageID, hderr)
+			"host-dispatch marker for run %s stage %s failed, NOT spawning: %w. %s", runUUID, resolvedStageID, hderr, hostDispatchInspection)
 	}
-	if hdRes != nil {
-		warnings = appendCapacityWarning(warnings, hdRes.CapacityWarning, r.api.capacityWarningHost())
+	if !freshHostAdmission(hdRes) {
+		return nil, DispatchStageOutput{}, fmt.Errorf("host-dispatch marker for run %s stage %s did not confirm transitioned=true. %s", runUUID, resolvedStageID, hostDispatchInspection)
 	}
-	// A GROUPED admission carries the concurrency block; the stage now holds
-	// a slot, so a spawn failure below must release it.
-	var admittedSlot *StageConcurrency
-	if hdRes != nil && hdRes.Transitioned {
-		admittedSlot = hdRes.Concurrency
-	}
+	warnings = appendCapacityWarning(warnings, hdRes.CapacityWarning, r.api.capacityWarningHost())
+	admittedSlot := hdRes.Concurrency
 
 	// dispatchSpawnDetached is the detached-spawn seam (default: the real
 	// spawnRunnerStageDetached). It exists so a test can observe the
@@ -678,24 +674,16 @@ func (r *runResolver) dispatchStage(ctx context.Context, _ *mcp.CallToolRequest,
 	logPath, err := dispatchSpawnDetached(spawnPlan.binary, spawnPlan.argv, spawnPlan.env, runUUID.String(), resolvedStageID, report, probe)
 	if err != nil {
 		if admittedSlot == nil {
-			return nil, DispatchStageOutput{}, err
+			return nil, DispatchStageOutput{}, fmt.Errorf("run %s stage %s detached start failed: %w. %s", runUUID, stageUUID, err, hostDispatchInspection)
 		}
-		// An immediate GROUPED admission whose spawn failed (#3964): release
-		// the slot through the reap-failure path so the stage leaves
-		// dispatched and the next queued stage is admitted at once. With a
-		// slot store wired every host-dispatched agent stage is grouped (a
-		// plan, acceptance or review holds at least host:<host>:capacity,
-		// #4241), so the ungrouped path above happens only when the server
-		// runs no concurrency store.
+		// Only this grouped admission warrants a conditional failure report.
+		// Submission cannot establish that the stage failed or the slot cleared.
 		relCtx := context.WithoutCancel(ctx)
 		if rerr := releaseSlotAfterSpawnFailure(relCtx, r.api, runUUID, stageUUID, "fishhawk_dispatch_stage", err); rerr != nil {
 			return nil, DispatchStageOutput{}, fmt.Errorf(
-				"%w; the stage had been admitted to concurrency group %q and releasing its slot failed (re-dispatch, or reap it with fishhawk_reap_stage): %v",
-				err, admittedSlot.Group, rerr)
+				"run %s stage %s group %q detached start failed: %w. Conditional category C report failed: %v. %s", runUUID, stageUUID, admittedSlot.Group, err, rerr, hostDispatchInspection)
 		}
-		return nil, DispatchStageOutput{}, fmt.Errorf(
-			"%w; the stage had been admitted to concurrency group %q, so it was failed category C (retryable) and its slot released",
-			err, admittedSlot.Group)
+		return nil, DispatchStageOutput{}, fmt.Errorf("run %s stage %s group %q detached start failed: %w. Submitted a conditional category C report. %s", runUUID, stageUUID, admittedSlot.Group, err, hostDispatchInspection)
 	}
 
 	// (7) One best-effort post-dispatch stage fetch to classify the

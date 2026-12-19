@@ -167,10 +167,12 @@ Input:
 Response: {action, repo, frozen, stop, stops, remaining_stops, notices,
 release_by, audit_sequence, stop_reason, acknowledgment, release_basis,
 identity_verified, cross_partition, notice_to, queue_resume_started,
-next_step}. After the LAST binding stop is released the host dispatcher posts
-parked stages on its next tick and the release resumes held merge-queue
-admissions; drive_run and the slot waiters do NOT retry, so re-dispatch a
-stage a hand verb was refused with fishhawk_dispatch_stage.
+next_step}. After the LAST binding stop clears, the host dispatcher can
+resume eligible parks and held merge-queue admissions can resume.
+fishhawk_drive_run and slot waiters do NOT retry a stop refusal. Check
+fishhawk_get_run_status first. Inspect an already dispatched attempt even
+after release. Consider fishhawk_dispatch_stage only for a fresh eligible
+local park with no competing work.
 
 Tool errors (the backend refusal verbatim, plus a remedy hint):
   - an unknown action, a repo that is not owner/name or group/sub/project
@@ -443,7 +445,7 @@ func allStopNextStep(out AllStopOutput) string {
 		if out.QueueResumeStarted != nil && !*out.QueueResumeStarted {
 			resume = "The merge-queue base list could not be read, so held fresh admissions resume on the one-minute periodic pump."
 		}
-		return fmt.Sprintf("%s No stop binds your partition now. The host dispatcher posts parked stages on its next tick. %s fishhawk_drive_run and the slot waiters do NOT retry: re-dispatch any stage a hand verb was refused with fishhawk_dispatch_stage.",
+		return fmt.Sprintf("%s No stop binds your partition now. The host dispatcher can resume eligible parks. %s fishhawk_drive_run and slot waiters do NOT retry a stop refusal. Check fishhawk_get_run_status first. Inspect an already dispatched attempt even after release. Consider fishhawk_dispatch_stage only for a fresh eligible local park with no competing work.",
 			done, resume)
 	}
 	return ""

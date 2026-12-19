@@ -21,6 +21,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/operatorrole"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // drive_run_test.go pins the fishhawk_drive_run loop (#1700) per-stop-mode
@@ -1003,6 +1004,15 @@ func TestDriveRun_SpawnFailure_StageFailed(t *testing.T) {
 	if out.StoppedReason != stoppedStageFailed {
 		t.Fatalf("stopped_reason = %q, want stage_failed", out.StoppedReason)
 	}
+	checkDispatchText(t, strings.Join(out.Warnings, " "), "spawn boom", "fishhawk_get_run_status", "slot", drivePlanID)
+	if got := f.stateOfLocked("plan"); got != "dispatched" || len(rec.list()) != 1 {
+		t.Fatalf("stored=%s attempts=%v", got, rec.list())
+	}
+	f.mu.Lock()
+	if len(f.reapFailures) != 0 || f.hostDispatchCalledN != 1 {
+		t.Errorf("unexpected requests %v", f.requestLog)
+	}
+	f.mu.Unlock()
 	// The record-before-dispatch row was still written (the driver recorded,
 	// then the spawn failed) — an honest over-record, never an unaudited act.
 	if len(f.autoRows()) != 1 {
@@ -2530,7 +2540,7 @@ func TestDriveRun_ResumeDispatchedStale_StopsDistinct(t *testing.T) {
 	// no runner ever advanced it (a crashed/killed runner). Past the (lowered)
 	// liveness threshold the driver must STOP dispatched_stale off the evidence
 	// ANCHOR — never poll silently to timeout, and never auto-spawn — handing the
-	// manual re-dispatch to the operator via next_actions.
+	// inspection to the operator via next_actions.
 	impl := stg(driveImplID, "implement", "dispatched", 1)
 	impl.UpdatedAt = time.Now().Add(-time.Hour)
 	f := newDriveFake("running", []Stage{
@@ -2549,7 +2559,7 @@ func TestDriveRun_ResumeDispatchedStale_StopsDistinct(t *testing.T) {
 	// pgrep (which would find no process → DEAD → auto-re-dispatch).
 	r.driveProbeRunnerLiveness = func(context.Context, string) runnerLivenessVerdict { return runnerUnknown }
 
-	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), WorkingDir: t.TempDir(), GitHubRepo: "x/y"})
 	if err != nil {
 		t.Fatalf("driveRun: %v", err)
 	}
@@ -2565,29 +2575,37 @@ func TestDriveRun_ResumeDispatchedStale_StopsDistinct(t *testing.T) {
 	if nActs != 0 {
 		t.Errorf("driver recorded %d acts on a stale-dispatched stop; want 0", nActs)
 	}
-	if out.NextActions == nil || len(out.NextActions.Actions) == 0 {
-		t.Fatal("dispatched_stale stop carried no next_actions")
-	}
-	if out.NextActions.Actions[0].Action != "fishhawk_dispatch_stage" {
-		t.Errorf("next_actions[0] = %q, want fishhawk_dispatch_stage", out.NextActions.Actions[0].Action)
-	}
-	// #1924: the stale-stop message must no longer assert the unprobed "no
-	// runner appears live" fact, and must instruct the operator to verify
-	// runner-process liveness FIRST before any manual re-dispatch.
+	checkStaleInspection(t, f, out)
 	assertDispatchedStaleWarning(t, out.Warnings)
 }
 
-// assertDispatchedStaleWarning pins the #1924-revised dispatched_stale stop
-// message contract behaviorally: it drops the unprobed "no runner appears
-// live" assertion and instructs the operator to verify runner-process
-// liveness (pgrep / the dispatch log_path) before re-dispatching by hand.
+func checkStaleInspection(t *testing.T, f *driveFakeBackend, out DriveRunOutput) {
+	t.Helper()
+	checkDriveInspection(t, out, f.runID)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hostDispatchCalledN != 0 || len(f.recordedActs) != 0 {
+		t.Fatalf("unexpected marker or attribution: %v", f.requestLog)
+	}
+	text := strings.Join(out.Warnings, " ")
+	for _, a := range out.NextActions.Actions {
+		text += " " + a.Action + " " + a.Reason
+	}
+	checkDispatchText(t, text, "fishhawk_get_run_status", "hosted jobs", "ownership", "log_path")
+	for _, hint := range []string{"fishhawk_dispatch_stage", "fishhawk_reap_stage", "re-dispatch by hand", "it died", "re-invoke fishhawk_drive_run"} {
+		if strings.Contains(text, hint) {
+			t.Errorf("unsafe stale guidance %q in %q", hint, text)
+		}
+	}
+}
+
 func assertDispatchedStaleWarning(t *testing.T, warnings []string) {
 	t.Helper()
 	joined := strings.Join(warnings, "\n")
 	if strings.Contains(joined, "no runner appears live") {
 		t.Errorf("dispatched_stale warning still asserts the unprobed 'no runner appears live' fact:\n%s", joined)
 	}
-	for _, want := range []string{"pgrep -f fishhawk-runner", "log_path", "flipped it to 'running'"} {
+	for _, want := range []string{"pgrep -f fishhawk-runner", "log_path", "flipped it to 'running'", "Liveness is unknown", "fishhawk_get_run_status"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("dispatched_stale warning missing %q (verify-liveness-first instruction):\n%s", want, joined)
 		}
@@ -2822,7 +2840,7 @@ func TestDriveRun_DispatchedStale_LiveProbe_StopsWithoutSpawn(t *testing.T) {
 	r.driveDispatchedStaleAfter = time.Millisecond
 	r.driveProbeRunnerLiveness = func(context.Context, string) runnerLivenessVerdict { return runnerLive }
 
-	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), WorkingDir: t.TempDir(), GitHubRepo: "x/y"})
 	if err != nil {
 		t.Fatalf("driveRun: %v", err)
 	}
@@ -2844,17 +2862,14 @@ func TestDriveRun_DispatchedStale_LiveProbe_StopsWithoutSpawn(t *testing.T) {
 			t.Errorf("live-probe warning missing %q; warnings: %v", want, out.Warnings)
 		}
 	}
-	// It must NOT instruct an immediate hand re-dispatch (unlike the unknown path).
+	// It must NOT instruct an immediate hand re-dispatch.
 	if strings.Contains(joined, "re-dispatch by hand") {
 		t.Errorf("live-probe warning wrongly instructs an immediate re-dispatch:\n%s", joined)
 	}
 	if out.NextActions == nil || len(out.NextActions.Actions) == 0 {
 		t.Fatal("live-probe dispatched_stale stop carried no next_actions")
 	}
-	// The manual verify-and-re-dispatch instruction survives ONLY on the
-	// UNKNOWN/unprobeable branch: a confirmed-LIVE process must NEVER hand back a
-	// fishhawk_dispatch_stage action (a re-dispatch would spawn the second runner
-	// this driver exists to prevent). The LIVE arm offers inspect-only.
+	checkStaleInspection(t, f, out)
 	if got := out.NextActions.Actions[0].Action; got != "fishhawk_get_run_status" {
 		t.Errorf("next_actions[0] = %q, want fishhawk_get_run_status (inspect-only, NOT re-dispatch)", got)
 	}
@@ -3071,13 +3086,13 @@ func TestDriveRun_ResumeDispatchedStale_MidInvocation_StopsDistinct(t *testing.T
 	// Threshold comfortably larger than the first check's sub-ms latency (so the
 	// first iteration polls, not stops) yet far smaller than the wall-clock
 	// budget (so the stale stop, not timeout, is what fires).
-	r.driveDispatchedStaleAfter = 40 * time.Millisecond
-	r.driveMaxWallclock = 10 * time.Second
+	r.driveDispatchedStaleAfter = timescale.D(40 * time.Millisecond)
+	r.driveMaxWallclock = timescale.D(10 * time.Second)
 	// #1955: an UNKNOWN probe keeps the mid-invocation trip a manual stop (the
 	// point of this test is the threshold re-trip, not the probe branch).
 	r.driveProbeRunnerLiveness = func(context.Context, string) runnerLivenessVerdict { return runnerUnknown }
 
-	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), WorkingDir: t.TempDir(), GitHubRepo: "x/y"})
 	if err != nil {
 		t.Fatalf("driveRun: %v", err)
 	}
@@ -3093,12 +3108,7 @@ func TestDriveRun_ResumeDispatchedStale_MidInvocation_StopsDistinct(t *testing.T
 	if nActs != 0 {
 		t.Errorf("driver recorded %d acts on a mid-invocation stale stop; want 0", nActs)
 	}
-	if out.NextActions == nil || len(out.NextActions.Actions) == 0 {
-		t.Fatal("mid-invocation dispatched_stale stop carried no next_actions")
-	}
-	if out.NextActions.Actions[0].Action != "fishhawk_dispatch_stage" {
-		t.Errorf("next_actions[0] = %q, want fishhawk_dispatch_stage", out.NextActions.Actions[0].Action)
-	}
+	checkStaleInspection(t, f, out)
 	assertDispatchedStaleWarning(t, out.Warnings)
 }
 
@@ -3927,7 +3937,7 @@ func TestDriveRun_DispatchedInferenceArmDeleted_AnchorsOnStageTimestamp(t *testi
 			t.Fatalf("driver spawned a stale 'dispatched' stage: %v (must never auto-spawn)", got)
 		}
 		// The rewritten message drops the parked-for-host-dispatch handoff framing
-		// and names the dead-runner case (a spawn attempt existed).
+		// and identifies the ambiguous attempt.
 		var msg string
 		for _, w := range out.Warnings {
 			if strings.Contains(w, "runner-liveness threshold") {
@@ -3938,8 +3948,8 @@ func TestDriveRun_DispatchedInferenceArmDeleted_AnchorsOnStageTimestamp(t *testi
 			t.Fatalf("no dispatched_stale warning; warnings: %v", out.Warnings)
 		}
 		for _, want := range []string{
-			"the spawned runner never reached its prompt fetch",
-			"re-dispatch by hand with fishhawk_dispatch_stage",
+			"Liveness is unknown",
+			"fishhawk_get_run_status",
 		} {
 			if !strings.Contains(msg, want) {
 				t.Errorf("stale message missing %q; got: %q", want, msg)
@@ -3950,9 +3960,7 @@ func TestDriveRun_DispatchedInferenceArmDeleted_AnchorsOnStageTimestamp(t *testi
 		if strings.Contains(msg, "plan approval parks") || strings.Contains(msg, "no spawn evidence") {
 			t.Errorf("stale message resurrects the deleted inference-arm framing: %q", msg)
 		}
-		if out.NextActions == nil || len(out.NextActions.Actions) == 0 || out.NextActions.Actions[0].Action != "fishhawk_dispatch_stage" {
-			t.Errorf("next_actions[0] should be fishhawk_dispatch_stage; got %+v", out.NextActions)
-		}
+		checkStaleInspection(t, f, out)
 	})
 }
 
@@ -4058,38 +4066,56 @@ func TestDriveRun_AwaitingHostDispatch_AutoDispatched(t *testing.T) {
 // --- (c) DONE-MEANS: the host-dispatch marker fails closed -> zero spawns ------
 
 func TestDriveRun_HostDispatchMarkerFails_NoSpawn(t *testing.T) {
-	// Fail-closed (plan test c) for the driver: a 4xx/transport error from the
-	// host-dispatch marker between record-act and spawn means NO runner is spawned
-	// (an unmarked spawn would recreate the ambiguity #1912 removes). The record-
-	// act still landed (the marker is after it), but the recording spawner saw
-	// nothing, and the stop is the distinct host_dispatch_failed.
-	impl := stg(driveImplID, "implement", "awaiting_host_dispatch", 1)
-	f := newDriveFake("running", []Stage{
-		stg(drivePlanID, "plan", "succeeded", 0),
-		impl,
-	})
-	f.hostDispatchStatus = http.StatusConflict // the marker 4xx -> fail closed
-	f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome { return AutoDriveOutcome{Note: "observe-only"} })
-	rec := &spawnRecorder{}
-	r, srv := newDriveResolver(t, f, rec)
-	defer srv.Close()
-	r.driveMaxWallclock = 5 * time.Second
-
-	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
-	if err != nil {
-		t.Fatalf("driveRun: %v", err)
-	}
-	if out.StoppedReason != stoppedHostDispatchFailed {
-		t.Fatalf("stopped_reason = %q, want host_dispatch_failed (fail-closed marker)", out.StoppedReason)
-	}
-	if got := rec.list(); len(got) != 0 {
-		t.Fatalf("driver spawned despite a failed host-dispatch marker: %v (must fail closed)", got)
-	}
-	f.mu.Lock()
-	marker := f.hostDispatchCalledN
-	f.mu.Unlock()
-	if marker != 1 {
-		t.Errorf("host-dispatch marker called %d times, want 1 (attempted once, then fail-closed)", marker)
+	forbidNewSlotWaiter(t)
+	for _, tc := range []struct{ name, state, cause string }{
+		{"refused", "awaiting_host_dispatch", "host-dispatch boom"},
+		{"lost reply", "dispatched", "EOF"},
+		{"post-commit error", "dispatched", "confirmation failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDriveFake("running", []Stage{stg(drivePlanID, "plan", "succeeded", 0), stg(driveImplID, "implement", "awaiting_host_dispatch", 1)})
+			f.setOnGate(func(*driveFakeBackend) AutoDriveOutcome { return AutoDriveOutcome{Note: "observe-only"} })
+			rec := &spawnRecorder{}
+			r, srv := newDriveResolver(t, f, rec)
+			defer srv.Close()
+			r.driveMaxWallclock = timescale.D(5 * time.Second)
+			tr := new(hostToolTrace)
+			backend := tr.wrap(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if strings.HasSuffix(req.URL.Path, "/host-dispatch") {
+					if tc.state == "dispatched" {
+						response := httptest.NewRecorder()
+						srv.Config.Handler.ServeHTTP(response, req)
+						var admission HostDispatchResult
+						if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &admission) != nil || !admission.Transitioned {
+							t.Errorf("expected completed true admission: %s", response.Body)
+						}
+						if tc.name == "lost reply" {
+							panic(http.ErrAbortHandler)
+						}
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = w.Write([]byte(`{"error":{"code":"internal_error","message":"confirmation failed"}}`))
+						return
+					}
+					w.WriteHeader(http.StatusConflict)
+					_, _ = w.Write([]byte(`{"error":{"code":"dispatch_not_admissible","message":"host-dispatch boom"}}`))
+					return
+				}
+				srv.Config.Handler.ServeHTTP(w, req)
+			}))
+			r.api = newAPIClient(config{backendURL: backend.URL, apiToken: "tok"})
+			var out DriveRunOutput
+			res := callHostTool(t, r, "fishhawk_drive_run", map[string]any{"run_id": f.runID.String(), "github_repo": "x/y", "working_dir": t.TempDir()}, &out)
+			if res.IsError {
+				t.Fatal(toolResultText(t, res))
+			}
+			if out.StoppedReason != stoppedHostDispatchFailed || len(out.StepsTaken) != 0 || len(rec.list()) != 0 || f.stateOfLocked("implement") != tc.state {
+				t.Fatalf("stop=%s steps=%v launches=%v stage=%s", out.StoppedReason, out.StepsTaken, rec.list(), f.stateOfLocked("implement"))
+			}
+			checkDriveInspection(t, out, f.runID)
+			checkDispatchText(t, strings.Join(out.Warnings, " "), tc.cause, "NOT spawning", driveImplID, f.runID.String())
+			base := "/v0/runs/" + f.runID.String()
+			tr.check(t, -1, base+"/auto-drive/acts", base+"/stages/"+driveImplID+"/host-dispatch")
+		})
 	}
 }
 
@@ -4141,15 +4167,8 @@ func TestDriveRun_DispatchedZeroAnchor_DegradesToPolling(t *testing.T) {
 // --- (T11) MANDATED end-to-end stale-recovery convergence -------------------
 
 func TestDriveRun_StaleRecoveryConvergence_EndToEnd(t *testing.T) {
-	// The recovery-convergence contract: chain fishhawk_dispatch_stage and
-	// fishhawk_drive_run against ONE shared stateful fake. A first driveRun on a
-	// stage sat 'dispatched' past the threshold (stale updated_at) returns
-	// dispatched_stale; a manual dispatchStage then re-spawns a fresh runner (and
-	// records an attribution act row); a re-invoked driveRun must NOT re-report
-	// stale — the fresh runner flips the stage dispatched->running (#1912/#1924),
-	// which the loop reads as in-flight and polls, settling cleanly once the fake
-	// advances running->succeeded. This is the recovery loop CONVERGING rather than
-	// insta-tripping stale on the manual verb's own recommended recovery.
+	// A stale stop is not permission to replay. Supply a separate recovered
+	// park explicitly. This fixture cannot guarantee that recovery produces one.
 	impl := stg(driveImplID, "implement", "dispatched", 1)
 	impl.UpdatedAt = time.Now().Add(-time.Hour)
 	f := newDriveFake("running", []Stage{
@@ -4166,10 +4185,6 @@ func TestDriveRun_StaleRecoveryConvergence_EndToEnd(t *testing.T) {
 	// Large enough that a FRESH manual row reads live, small enough that the
 	// hour-old evidence is past it.
 	r.driveDispatchedStaleAfter = 10 * time.Second
-	// #1955: an UNKNOWN probe keeps drive #1 on the manual-recovery path this test
-	// exercises (dispatched_stale -> manual re-dispatch -> converge). Drive #2's
-	// onStages flips the stage to 'running' before the guard is reached, so the
-	// same injected seam never fires there.
 	r.driveProbeRunnerLiveness = func(context.Context, string) runnerLivenessVerdict { return runnerUnknown }
 
 	// (1) First drive: genuinely stale + ambiguous probe -> dispatched_stale.
@@ -4181,19 +4196,30 @@ func TestDriveRun_StaleRecoveryConvergence_EndToEnd(t *testing.T) {
 		t.Fatalf("driveRun #1 stopped_reason = %q, want dispatched_stale", out1.StoppedReason)
 	}
 
-	// (2) Manual re-dispatch: records a FRESH act row into the shared audit log
-	// (spawn stubbed via runStageCommand / runStageLookPath). This is the manual
-	// recovery the first drive recommended.
-	origCmd := runStageCommand
-	runStageCommand = func(_ string, _ ...string) *exec.Cmd { return exec.Command("sh", "-c", "exit 0") }
-	runStageLookPath = func(_ string) (string, error) { return "/fake/fishhawk-runner", nil }
-	t.Cleanup(func() { runStageCommand = origCmd })
-	if _, _, derr := r.dispatchStage(context.Background(), nil, DispatchStageInput{
-		RunID: f.runID.String(), Workflow: "feature_change", Stage: "implement",
-		GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
-	}); derr != nil {
-		t.Fatalf("dispatchStage: %v", derr)
+	checkStaleInspection(t, f, out1)
+	withFakeRunner(t, "exit 0")
+	starts := countingSpawn(t, nil)
+	in := DispatchStageInput{RunID: f.runID.String(), Workflow: "feature_change", Stage: "implement", GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false)}
+	if _, _, err := r.dispatchStage(t.Context(), nil, in); err == nil {
+		t.Fatal("manual dispatch replayed the stale attempt")
+	} else {
+		checkDispatchText(t, err.Error(), "already dispatched", "fishhawk_get_run_status", driveImplID)
 	}
+	checkStaleInspection(t, f, out1)
+	if *starts != 0 {
+		t.Fatal("manual launch before recovery")
+	}
+	f.mu.Lock()
+	f.setState("implement", "awaiting_host_dispatch")
+	f.mu.Unlock()
+	if _, _, err := r.dispatchStage(t.Context(), nil, in); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	if f.hostDispatchCalledN != 1 || *starts != 1 || f.stateOf("implement") != "dispatched" {
+		t.Errorf("expected one fresh transition and start: %v starts=%d", f.requestLog, *starts)
+	}
+	f.mu.Unlock()
 	// The manual verb landed exactly one FRESH act row into the shared log.
 	var manualRows int
 	for _, m := range f.autoRows() {
@@ -4225,8 +4251,7 @@ func TestDriveRun_StaleRecoveryConvergence_EndToEnd(t *testing.T) {
 		}
 	})
 
-	// (3) Re-invoked drive: must NOT re-report stale — the fresh manual row reset
-	// the anchor. It polls the now-live stage and settles.
+	// Drive #2 observes prompt progress, polls and settles.
 	_, out2, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
 	if err != nil {
 		t.Fatalf("driveRun #2: %v", err)
@@ -4673,7 +4698,7 @@ func TestProbePatternMatchesSpawnArgv(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "succeeded")
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
 
 	if _, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -5907,16 +5932,16 @@ func (f *driveFakeBackend) stateOfLocked(typ string) string {
 // drive's marker answers 200 transitioned:false. With a waiter held in the
 // window — live through the marker, or spawned and exited inside it — the
 // drive spawns NOTHING and stops awaiting_concurrency_slot. With no waiter,
-// transitioned:false keeps today's proceed and the drive spawns once.
+// a competing winner must still prevent an ordinary launch.
 func TestDriveRun_LiveWaiterOwnsSpawnOnTransitionedFalse(t *testing.T) {
+	forbidNewSlotWaiter(t)
 	for _, tc := range []struct {
 		name               string
 		hold, exitAtMarker bool
-		wantSpawns         int
 	}{
-		{name: "waiter live through the marker", hold: true, wantSpawns: 0},
-		{name: "waiter exits inside the window", hold: true, exitAtMarker: true, wantSpawns: 0},
-		{name: "no waiter proceeds", wantSpawns: 1},
+		{name: "waiter live through the marker", hold: true},
+		{name: "waiter exits inside the window", hold: true, exitAtMarker: true},
+		{name: "no-waiter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDriveFake("running", []Stage{
@@ -5924,7 +5949,7 @@ func TestDriveRun_LiveWaiterOwnsSpawnOnTransitionedFalse(t *testing.T) {
 				stg(driveImplID, "implement", "awaiting_host_dispatch", 1),
 			})
 			f.setOnGate(func(f *driveFakeBackend) AutoDriveOutcome { return AutoDriveOutcome{Note: "observe-only"} })
-			// A spawned implement fails at once, so the proceed row stops.
+			// Make an unexpected launch observable and stop the drive immediately.
 			f.setOnSpawn(func(f *driveFakeBackend, typ string) { f.setState(typ, "failed") })
 			rec := &spawnRecorder{}
 			r, srv := newDriveResolver(t, f, rec)
@@ -5934,7 +5959,8 @@ func TestDriveRun_LiveWaiterOwnsSpawnOnTransitionedFalse(t *testing.T) {
 				release = holdSlotWaiter(t, uuid.MustParse(driveImplID))
 			}
 			inner := srv.Config.Handler
-			wrapped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			tr := new(hostToolTrace)
+			wrapped := tr.wrap(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/host-dispatch") {
 					// The waiter's admission lands first: the drive's marker
 					// then finds the stage already dispatched.
@@ -5947,23 +5973,29 @@ func TestDriveRun_LiveWaiterOwnsSpawnOnTransitionedFalse(t *testing.T) {
 				}
 				inner.ServeHTTP(w, req)
 			}))
-			t.Cleanup(wrapped.Close)
+
 			r.api = newAPIClient(config{backendURL: wrapped.URL, apiToken: "tok"})
 			r.getenv = driveRunnerBinEnv(func() string { return "/fake/fishhawk-runner" })
-			r.driveMaxWallclock = 2 * time.Second
-			workingDir := t.TempDir()
-
-			_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), WorkingDir: workingDir, GitHubRepo: "x/y"})
-			if err != nil {
-				t.Fatalf("driveRun: %v", err)
+			r.driveMaxWallclock = timescale.D(2 * time.Second)
+			var out DriveRunOutput
+			res := callHostTool(t, r, "fishhawk_drive_run", map[string]any{"run_id": f.runID.String(), "working_dir": t.TempDir(), "github_repo": "x/y"}, &out)
+			if res.IsError {
+				t.Fatal(toolResultText(t, res))
 			}
-			if got := rec.list(); len(got) != tc.wantSpawns {
-				t.Fatalf("drive spawns = %v, want %d (stopped_reason %q)", got, tc.wantSpawns, out.StoppedReason)
+			base := "/v0/runs/" + f.runID.String()
+			tr.check(t, -1, base+"/auto-drive/acts", base+"/stages/"+driveImplID+"/host-dispatch")
+			if got := rec.list(); len(got) != 0 || f.stateOfLocked("implement") != "dispatched" {
+				t.Fatalf("spawns=%v state=%s stopped=%s", got, f.stateOfLocked("implement"), out.StoppedReason)
 			}
-			if tc.wantSpawns != 0 {
-				if out.StoppedReason == stoppedAwaitingConcurrencySlot {
-					t.Fatalf("stopped_reason = %q with no waiter, want the ordinary proceed", out.StoppedReason)
+			if slotWaiters.heldSince(uuid.MustParse(driveImplID), slotWaiters.mark()) != (tc.hold && !tc.exitAtMarker) {
+				t.Fatal("unexpected waiter after marker")
+			}
+			if !tc.hold {
+				if out.StoppedReason != stoppedHostDispatchFailed || len(out.StepsTaken) != 0 {
+					t.Fatalf("stop=%s steps=%v", out.StoppedReason, out.StepsTaken)
 				}
+				checkDispatchText(t, strings.Join(out.Warnings, " "), driveImplID, f.runID.String(), "transitioned")
+				checkDriveInspection(t, out, f.runID)
 				return
 			}
 			if out.StoppedReason != stoppedAwaitingConcurrencySlot {
@@ -5977,7 +6009,7 @@ func TestDriveRun_LiveWaiterOwnsSpawnOnTransitionedFalse(t *testing.T) {
 				t.Fatalf("steps_taken = %+v, want a final dispatch step naming the existing waiter", out.StepsTaken)
 			}
 			joined := strings.Join(out.Warnings, "\n")
-			for _, want := range []string{"spawned NO runner", "exited without admission", "re-invoke fishhawk_drive_run", "fishhawk_drive_run call are DROPPED"} {
+			for _, want := range []string{"spawned NO runner", "fresh eligible local park", "fishhawk_get_run_status", "exited without admission", "re-invoke fishhawk_drive_run", "fishhawk_drive_run call are DROPPED"} {
 				if !strings.Contains(joined, want) {
 					t.Errorf("warnings missing %q: %s", want, joined)
 				}
@@ -6120,6 +6152,7 @@ func TestDriveRun_Description_QueuedDispatch(t *testing.T) {
 		"spawns its runner DETACHED exactly once through the drive's own spawn path",
 		"next_actions lead with fishhawk_await_stage on the queued stage",
 		"Any other marker failure still stops host_dispatch_failed",
+		"transitioned=true", "hosted work", "cross-host or delayed", "no guaranteed return to a park", "#6234", "raw clients",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_drive_run description missing %q", want)
@@ -6774,5 +6807,13 @@ func TestDriveRun_SurfacesCapacityWarning_Queued(t *testing.T) {
 				t.Errorf("warning-free answer added a capacity_warning line: %q", out.Warnings)
 			}
 		})
+	}
+}
+
+func checkDriveInspection(t *testing.T, out DriveRunOutput, id uuid.UUID) {
+	t.Helper()
+	na := out.NextActions
+	if na == nil || len(na.Actions) == 0 || na.Actions[0].Action != "fishhawk_get_run_status" || len(na.Actions[0].Params) != 1 || na.Actions[0].Params["run_id"] != id.String() {
+		t.Fatalf("want status with run_id alone, got %+v", na)
 	}
 }
