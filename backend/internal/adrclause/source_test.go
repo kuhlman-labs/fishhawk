@@ -63,6 +63,67 @@ type verdictCase struct {
 	alternative bool
 }
 
+// With prior acceptance, only a suppressed vote ("") leaves it intact.
+// Alone, only a definite rejection can confirm the rejected labels.
+var coordinatedVotes = []struct{ name, text, vote string }{
+	{"shared perfect", "The board has not rejected option B or vetoed this ADR.", ""},
+	{"shared never", "The board never rejected option B or vetoed this ADR.", ""},
+	{"shared modal perfect", "The board would have rejected option B and vetoed this ADR.", ""},
+	{"negative modal perfect", "The board would not have rejected option B or vetoed this ADR.", ""},
+	{"shared perfect adverb", "The board has not rejected option B or formally vetoed this ADR.", ""},
+	{"shared infinitive", "The board did not accept option B or formally veto this ADR.", ""},
+	{"independent veto", "The board did not reject option B and instead vetoed this ADR.", "rejected"},
+	{"after accept", "The board did not accept option B and instead vetoed this ADR.", "rejected"},
+	{"after adopt", "The board did not adopt option B and instead rejected this ADR.", "rejected"},
+	{"new subject", "The panel did not agree and reviewers rejected ADR-003.", "rejected"},
+	{"new subject after option", "The board did not reject option B and reviewers rejected this ADR.", "rejected"},
+	{"new subject after perfect", "The board has not rejected option B and reviewers rejected this ADR.", "rejected"},
+	{"modified subject vote", "The board never rejected option B and reviewers formally vetoed this ADR.", "rejected"},
+	{"conditional subject", "If the panel did not agree and reviewers rejected ADR-003, we will reconsider.", ""},
+	{"after agreement", "The board did not agree and instead rejected this ADR.", "rejected"},
+	{"after contraction", "The board didn't agree and instead rejected this ADR.", "rejected"},
+	{"after modal reason", "The board could not agree and instead rejected this ADR.", "rejected"},
+	{"after direct object", "The author did not revise this ADR and instead vetoed this ADR.", "rejected"},
+	{"after object", "The author did not revise this ADR, and after review, the board rejected this ADR.", "rejected"},
+	{"after modal", "We could not, so after review, the board rejected this ADR.", "rejected"},
+	{"after concession", "Ready or not, after review, the board rejected this ADR.", "rejected"},
+	{"unfinished aside", "The board did not, after review,", ""},
+	{"fresh prefix", "The authors support this ADR, and after extensive internal review, the board rejected this ADR.", "rejected"},
+	{"implied subject", "The authors chose this ADR, and after extensive internal review, formally rejected this ADR.", "rejected"},
+	{"hedged vote", "The board did not agree and instead reportedly rejected this ADR.", "unknown"},
+}
+
+func TestCoordinatedVoteAlone(t *testing.T) {
+	for _, tc := range coordinatedVotes {
+		for _, order := range []string{"forward", "reverse"} {
+			t.Run(tc.name+"/"+order, func(t *testing.T) {
+				files := readExample(t)
+				setPackStatus(t, files, "rejected")
+				replaceFile(t, files, packPath, "Accepted.", tc.text)
+				if order == "reverse" {
+					reverseIndex(t, files)
+				}
+				r := recordAt(t, loadFiles(t, files), "ADR-003")
+				if !r.Valid || r.Selectors["ADR-003.pack"].Citation == nil {
+					t.Fatal("lost independent citation")
+				}
+				if tc.vote == "rejected" {
+					if r.Decision != "rejected" || r.Status != "rejected" || len(r.Findings) != 0 {
+						t.Fatalf("lost definite rejection: %s %s %v", r.Decision, r.Status, r.Findings)
+					}
+				} else if r.Decision != "unknown" || r.Status != "unknown" || len(r.Findings) != 1 ||
+					r.Findings[0].Field != "status" || r.Findings[0].RecordID != "ADR-003" || len(r.Findings[0].Conflict) != 0 ||
+					!maps.Equal(r.Findings[0].Incomplete, ReasonSet{{"status_uncertain", "ADR-003"}: {}}) {
+					t.Fatalf("unexpected confirmation: %s %s %v", r.Decision, r.Status, r.Findings)
+				} else if tc.vote == "" && !strings.HasSuffix(r.Findings[0].Detail, "[]") ||
+					tc.vote == "unknown" && !strings.HasSuffix(r.Findings[0].Detail, `["unknown"]`) {
+					t.Fatalf("wrong vote evidence for %q: %s", tc.text, r.Findings[0].Detail)
+				}
+			})
+		}
+	}
+}
+
 // Insert before Consequences to keep the amendment and its citation intact.
 func outcomeCases() []verdictCase {
 	cases := []verdictCase{
@@ -354,6 +415,9 @@ func outcomeCases() []verdictCase {
 		{"hypothetical", "### Outcome\nWe would reject ADR-003.", true},
 		{"quoted vote", "### Outcome\n> We reject ADR-003.\n“ADR-003 is rejected.”", true},
 	}
+	for _, tc := range coordinatedVotes {
+		cases = append(cases, verdictCase{"coord " + tc.name, "### Outcome\n" + tc.text, tc.vote == ""})
+	}
 	for _, prefix := range []string{"- Rejected", "1. Rejected", "**Update:** Rejected", "- **Rejected**"} {
 		for _, suffix := range []string{"— the evidence failed.", "(the Captain vetoed ADR-003).", "2026-12-17.", "on 2026-12-17.", "as unsafe.", "for lack of support."} {
 			line := prefix + " " + suffix
@@ -421,6 +485,9 @@ func TestDecisionAlternatives(t *testing.T) {
 		{"explicit marker", choice + "Final vote:\n" + options, false},
 		{"pending uncertain", choice + "**Mechanism.** This ADR appears to be rejected\n" + options, false},
 		{"negative withdrawal", choice + "**Mechanism.** We did not withdraw that choice\n" + options, true},
+		{"reason withdrawal", choice + "**Mechanism.** There is no consensus so we withdraw that choice\n" + options, false},
+		{"reason negated withdrawal", choice + "**Mechanism.** There is no consensus so we do not withdraw that choice\n" + options, true},
+		{"reason conditional withdrawal", choice + "**Mechanism.** Hypothetically there is no consensus so we withdraw that choice\n" + options, true},
 		{"hypothetical choice", choice + "**Mechanism.** If necessary, we withdraw that choice\n" + options, true},
 		{"conditional choice", choice + "**Mechanism.** We withdraw that choice only if necessary\n" + options, true},
 		{"actual withdrawal", choice + "**Mechanism.** We withdraw that choice\n" + options, false},
