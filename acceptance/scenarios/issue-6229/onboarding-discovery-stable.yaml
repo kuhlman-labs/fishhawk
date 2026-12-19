@@ -1,0 +1,14 @@
+id: scenario:issue-6229/onboarding-discovery-stable
+statement: Across every page of the localhost preview's operator MCP tools/list response, tool names are unique and exactly one fishhawk_doctor and one fishhawk_init each link to fishhawk://onboarding-skill in their descriptions.
+verify_hint: Use the preview operator surface at POST /mcp with JSON-RPC tools/list. Start with empty params and pass each result.nextCursor as params.cursor until exhausted. Compare names across the complete list before deduplication. Fail on a repeated cursor, duplicate name, incomplete page walk, missing tool or missing URI. Record cursor completion, the uniqueness result and both matching name and description excerpts. Do not assert an absolute inventory size.
+steps: GET /v0/dev/fixtures. POST /v0/dev/fixtures with {"scenario":"trace-upload-target"}. Use the returned runs.target-run run_id R and stages.plan ID S. Set P=/v0/runs/R. POST {} to P/signing-key. Sign each payload by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and use signature as X-Fishhawk-Signature on the identical bytes. Signed POST {} to P/mcp-token and use token as bearer. POST /mcp JSON-RPC 2.0 with Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28 and Mcp-Method matching method. Set params._meta keys prefixed io.modelcontextprotocol/ for protocolVersion 2026-07-28, clientCapabilities {} and clientInfo {"name":"acceptance","version":"1"}. Use tools/list with no cursor or other application parameters. Empty {} alone requires protocol metadata. Follow each result.nextCursor as params.cursor until absent, checking for repeats. Compare raw name count with set size across pages. Count fishhawk_doctor and fishhawk_init separately and check each description for fishhawk://onboarding-skill.
+assertions:
+    expected: All names unique and exactly one doctor and init each link to onboarding skill.
+    observed_at_record: One page, nextCursor absent, no repeated cursor or duplicate name. One each. fishhawk_doctor “The fishhawk://onboarding-skill resource walks the full onboarding flow” fishhawk_init “Read fishhawk://onboarding-skill for the full walk”
+    repro_handle: POST /mcp
+origin:
+    issue: 6229
+    pr: 6438
+    run_id: fe268c80-eb0e-44f4-b1a2-5788c958a7cc
+    head_sha: 5a1ba4434a45cc330d005f4bbe36a9d289c1c635
+    recorded_at: 2026-12-19T20:48:17Z
