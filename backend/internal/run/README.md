@@ -4,7 +4,7 @@ Run/stage domain model: state machines and transition tables, failure taxonomy, 
 
 ## `runner_kind` resolution model (#1346 / ADR-045)
 
-`runner_kind` (`github_actions` | `local`) is an OBSERVED fact, not a creation-time operator declaration. **This supersedes migration 0024's "the runner never self-declares" note for the channel tag** — a self-report carried INSIDE the SIGNED bundle manifest is attestable (Ed25519-tamper-evident), not falsifiable.
+`runner_kind` starts as a routing hint. Check `runner_kind_resolved` to distinguish the hint from a locked channel. **This supersedes migration 0024's "the runner never self-declares" note for the channel tag** — a self-report carried INSIDE the SIGNED bundle manifest is attestable (Ed25519-tamper-evident), not falsifiable.
 
 Detection — the runner observes its OWN environment (`runner/cmd/fishhawk-runner/runnerkind.go::detectRunnerKind`):
 
@@ -13,11 +13,11 @@ Detection — the runner observes its OWN environment (`runner/cmd/fishhawk-runn
 
 The runner stamps the value into the manifest (`runner_kind` field, lockstep `runner/internal/bundle/bundle.go::ManifestData` ↔ `backend/internal/bundle/bundle.go::Manifest`) and surfaces it on `runner_started`.
 
-An accepted host-dispatch marker confirms `local` before the host can spawn the runner. Both new admissions and eligible replays use the same row-locked `ResolveRunnerKind` operation as signed trace ingestion. Queueing, refusing or undoing a grant leaves the creation-time hint unresolved. A run whose first evidence arrives in a signed manifest locks to that manifest’s channel.
+The first signed manifest or unstopped host-dispatch confirmation locks the channel through the same row-locked `ResolveRunnerKind`. A marker can confirm `local` even on `transitioned:false`. Queueing, a pre-admission refusal, a stopped replay or an undone grant skips confirmation. A correction emits `runner_kind_resolved`. A conflict preserves the lock and emits `runner_kind_mismatch`.
 
-A first observation that corrects the hint emits `runner_kind_resolved`. A conflicting signed trace emits `runner_kind_mismatch` and preserves the existing lock. A competing host admission that loses to a hosted channel receives `dispatch_not_admissible`. If confirmation fails after the stage grant commits, the marker returns an error before authorizing the spawn and a replay retries confirmation.
+Stage admission commits before confirmation. A missing resolver, write failure or competing hosted lock can return an error with the stage already `dispatched` and slots held. Conversely, after a human-first approval, `Advance` can submit hosted work on an unresolved top-level local hint before a losing marker confirms local. The lock alone cannot identify an attempt's owner. See `TestHostDispatch_HostedWinnerAfterGuard`.
 
-A stage retried before its first trace therefore parks at `awaiting_host_dispatch` if the host already received admission. The retry audit records the retried stage’s disposition from the orchestrator walk (#6145).
+A retry before the first trace can park locally after a confirmed marker. The retry audit records the orchestrator's disposition (#6145). Check the run, stage and slots even on a handoff error. A retry need not return a park.
 
 ## `predicted_runtime_minutes` stamp (E48.62 / #2489)
 
@@ -158,22 +158,20 @@ The TEST half (#3048) now reads as HISTORY on the write side: comparative seeds 
 
 ## Host-dispatch park state (`awaiting_host_dispatch`, #1912)
 
-`awaiting_host_dispatch` splits the old conflated local `dispatched` state into two explicit signals, resolving the #1905 no-spawn-evidence ambiguity at the source:
-
-- **`awaiting_host_dispatch`** — the backend wants this agent stage executed but the runner is host-spawned per ADR-024 and NO spawn attempt exists yet. A parked judgment awaiting a host/operator spawn action; `IsSettled()` true (mirrors `awaiting_approval`), `IsTerminal()` false.
-- **`dispatched`** — now unambiguously means a spawn attempt EXISTS: `workflow_dispatch` fired (github_actions) or a host spawn was marked (local). Stays in-flight (`IsSettled()` false).
+- **`awaiting_host_dispatch`** means the stage awaits a host decision (ADR-024). It is settled for polling but nonterminal and can have a queued waiter.
+- **`dispatched`** is in flight. The write can precede a local process start or hosted submission. It proves neither ownership nor liveness.
 
 State-machine edges (`transition.go`):
 
-- `pending → awaiting_host_dispatch` — the local park, written in exactly one place: `orchestrator.dispatchStage` for a `runner_kind`-locked-local agent stage (a sibling slice). All local parks (plan-approved dispatch, retry/fixup re-open, revise replan, children dispatch) flow through `Advance → dispatchStage`, so one branch covers every drive rule.
-- `awaiting_host_dispatch → dispatched` — the host spawn marker (`POST /v0/runs/{run_id}/stages/{stage_id}/host-dispatch`, a sibling slice) CAS-flips the park once a spawn attempt exists.
+- `pending → awaiting_host_dispatch` — `orchestrator.dispatchStage` parks an agent stage routed to the local backend, including eligible inherited child routing.
+- `pending | awaiting_host_dispatch → dispatched` — the host marker admits an eligible stage. An ordinary launch requires this caller's HTTP 200 with `transitioned:true`. An already-dispatched response leaves `dispatched_at` and any holding slots unchanged.
 - `awaiting_host_dispatch → cancelled` — run cancel halts the parked stage.
 
 `FailStage` (`failure.go`) walks a parked stage `awaiting_host_dispatch → dispatched → running → failed` (the base machine forbids a direct `→ failed` edge) in both the CAS and non-CAS arms, so a parked local spawn that is abandoned still lands `failed` through the canonical path. The up-front `awaiting_children` park refusal is unaffected — only that fan-in park is un-failable.
 
 Migration `0053_stages_awaiting_host_dispatch` widens `stages_state_check` to admit the value (the 0035/0038 CHECK-widening precedent) and backfills existing parked local rows (`state='dispatched'` + `started_at IS NULL` on a non-terminal `runner_kind='local'` run) to the new state; a re-opened row carrying a prior attempt's `started_at` is conservatively skipped (tolerated read-side). The down reverses the backfill then narrows the CHECK.
 
-This slice is purely additive — nothing writes `awaiting_host_dispatch` yet (the park writer, marker endpoint, and MCP consumers land in sibling slices), so the tree stays green standalone.
+After an uncertain attempt, check status and independently verify routing, ownership and liveness before recovery. Never replay a raw marker. See [host dispatch](../server/docs/dispatch.md#host-dispatch-admission-and-recovery-6229) for waiter and stale recovery limits (#6234).
 
 ## Merge-supersede terminal state (`superseded`, E64.2 / #3083)
 
