@@ -17,6 +17,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4538,6 +4541,9 @@ func TestReportRunnerFailure_TruncatesOversizeReason(t *testing.T) {
 func TestFetchPrompt_SendsRunnerCapabilities(t *testing.T) {
 	var gotHeader string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Fishhawk-Child-PR-Body") != "v1" {
+			t.Error("missing child opt-in")
+		}
 		gotHeader = r.Header.Get(RunnerCapabilitiesHeader)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"stage_id":"s","stage_type":"implement","prompt":"hi"}`))
@@ -8329,4 +8335,337 @@ func TestPlanDefectRunnerBootstrapHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Shared, independently signed ADR-174 vectors. Expand only the fixture's
+// documented ASCII run lengths, never parse/re-encode an expected request.
+type childVectors struct {
+	Legacy      string `json:"legacy_suffix"`
+	Seed        string `json:"seed_hex"`
+	Run         string `json:"run_id"`
+	Stage       string `json:"stage_id"`
+	A           string `json:"attempt_a"`
+	B           string `json:"attempt_b"`
+	C           string `json:"attempt_c"`
+	Head        string `json:"head_sha"`
+	Base        string `json:"base_sha"`
+	Tree        string `json:"tree_sha"`
+	Gzip        []byte `json:"bundle_gzip"`
+	Baseline    []byte `json:"baseline_gzip"`
+	TraceSig    string `json:"trace_signature"`
+	BaseSig     string `json:"baseline_signature"`
+	PromptSig   string `json:"prompt_signature"`
+	BaseReceipt string `json:"baseline_receipt"`
+	Served      string `json:"served_fields"`
+	Cut         string `json:"cut_suffix"`
+	Capability  struct {
+		Fields   string            `json:"prompt_fields"`
+		Path     string            `json:"head_path"`
+		Request  map[string]string `json:"head_request"`
+		Response map[string]string `json:"head_response"`
+		Prompt   map[string]string `json:"prompt_request"`
+	}
+	Body, Branch, Receipt string
+	Reports               map[string]struct{ JSON, Signature string }
+	key                   ed25519.PrivateKey
+}
+
+func childMatrix(t *testing.T) childVectors {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../../testdata/wire/child_pr_handoff.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = regexp.MustCompile(`\{\{x:[0-9]+\}\}`).ReplaceAllFunc(data, func(in []byte) []byte {
+		n, err := strconv.Atoi(string(in[4 : len(in)-2]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Repeat([]byte("x"), n)
+	})
+	var v childVectors
+	if err = json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	seed, err := hex.DecodeString(v.Seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.key = ed25519.NewKeyFromSeed(seed)
+	return v
+}
+
+func (v childVectors) args() ShipPullRequestArgs {
+	return ShipPullRequestArgs{RunID: v.Run, StageID: v.Stage, PrivateKey: v.key, Outcome: "pushed", Branch: v.Branch, HeadSHA: v.Head, BaseSHA: v.Base, FilesChangedCount: 1, PRBody: v.Body, ChildPR: &ChildPRDelivery{Supported: true, StageAttempt: v.A, Body: v.Body}}
+}
+
+func (v childVectors) trace(d *ChildPRDelivery) ShipArgs {
+	return ShipArgs{RunID: v.Run, StageID: v.Stage, PrivateKey: v.key, Variant: "redacted", Bundle: v.Baseline, ChildBundle: v.Gzip, ChildPR: d}
+}
+
+func childClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return &Client{BaseURL: srv.URL, HTTP: srv.Client(), MaxRetries: 1, Backoff: time.Millisecond, TerminalMaxRetries: 1, TerminalBackoff: time.Millisecond, PushReportMaxRetries: 1, PushReportBackoff: time.Millisecond}
+}
+
+func (v childVectors) probe(t *testing.T, w http.ResponseWriter, r *http.Request, attempt string) {
+	t.Helper()
+	if r.Method != "HEAD" || r.URL.RequestURI() != v.Capability.Path || !strings.Contains(r.Header.Get("Cache-Control"), "no-store") {
+		t.Error("wrong probe route or cache policy")
+	}
+	for k, value := range v.Capability.Request {
+		if k == "X-Fishhawk-Stage-Attempt" {
+			value = attempt
+		}
+		if r.Header.Get(k) != value {
+			t.Errorf("probe missing %s", k)
+		}
+	}
+	for k, value := range v.Capability.Response {
+		w.Header().Set(k, value)
+	}
+}
+
+func TestFetchPrompt_DecodesSupportsChildPRBodyStatus(t *testing.T) {
+	v := childMatrix(t)
+	for name, body := range map[string]string{"yes": v.Capability.Fields, "no": `{"supports_child_pr_body_status":false}`, "null": `{"supports_child_pr_body_status":null}`, "old": "{}", "held": v.Served} {
+		t.Run(name, func(t *testing.T) {
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				for k, value := range v.Capability.Prompt {
+					if r.Header.Get(k) != value {
+						t.Error("prompt opt-in missing")
+					}
+				}
+				if r.Header.Get("X-Fishhawk-Signature") != v.PromptSig {
+					t.Error("prompt signature changed")
+				}
+				_, _ = io.WriteString(w, body)
+			})
+			out, err := c.FetchPrompt(t.Context(), FetchPromptArgs{StageID: v.Stage, PrivateKey: v.key})
+			if err != nil || out.SupportsChildPRBodyStatus != (name == "yes" || name == "held") {
+				t.Fatal("support decode", err)
+			}
+			if name == "held" && (out.HeldCommitPRBodyStatus != "truncated" || out.HeldCommitPRBodyRawBytes == nil || *out.HeldCommitPRBodyRawBytes != len(v.Body) || out.StageAttempt != v.B || out.HeldCommitPRBody != v.Body[:8192]) {
+				t.Fatal("held input changed")
+			}
+		})
+	}
+}
+
+func TestShipTrace_ChildPRRetryCapability(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"upgrade", "downgrade", "false", "attempt", "raw", "missing", "version", "duplicate", "denied", "transport", "timeout", "redirect", "postRedirect", "failed", "run", "stage", "variant", "hash", "staleReceipt", "error"} {
+		t.Run(name, func(t *testing.T) {
+			d := v.args().ChildPR
+			args := v.trace(d)
+			probes, posts, hops := 0, 0, 0
+			retry := name == "upgrade" || name == "downgrade"
+			skip := name == "false" || name == "attempt" || name == "raw"
+			switch name {
+			case "false":
+				d.Supported = false
+			case "attempt":
+				d.StageAttempt = ""
+			case "raw":
+				args.Variant = "raw"
+			}
+			candidate := !skip && !slices.Contains([]string{"downgrade", "missing", "version", "duplicate", "denied", "transport", "timeout", "redirect"}, name)
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/other" {
+					hops++
+					w.Header().Set(childPRHeader, "v1")
+					return
+				}
+				if r.Method == "HEAD" {
+					probes++
+					v.probe(t, w, r, v.A)
+					switch name {
+					case "redirect":
+						http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+					case "timeout":
+						<-r.Context().Done()
+					case "transport":
+						panic(http.ErrAbortHandler)
+					case "denied":
+						w.WriteHeader(403)
+					case "duplicate":
+						w.Header().Add(childPRHeader, "v2")
+					case "version":
+						w.Header().Set(childPRHeader, "v2")
+					case "missing":
+						w.Header().Del(childPRHeader)
+					case "downgrade", "upgrade":
+						if (posts == 0) == (name == "upgrade") {
+							w.Header().Del(childPRHeader)
+						}
+					}
+					return
+				}
+				posts++
+				want, sig, receipt := v.Baseline, v.BaseSig, v.BaseReceipt
+				if candidate != (retry && posts == 1) {
+					want, sig, receipt = v.Gzip, v.TraceSig, v.Receipt
+				}
+				b, _ := io.ReadAll(r.Body)
+				if !bytes.Equal(want, b) || r.Header.Get("X-Fishhawk-Signature") != sig || r.ContentLength != int64(len(want)) {
+					t.Error("wrong trace variant, length or signature")
+				}
+				if retry && posts == 1 {
+					w.WriteHeader(503)
+					return
+				}
+				if name == "postRedirect" {
+					http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+					return
+				}
+				if name == "error" {
+					w.WriteHeader(401)
+					return
+				}
+				var response map[string]any
+				_ = json.Unmarshal([]byte(receipt), &response)
+				switch name {
+				case "failed":
+					response["stage_state"] = "failed"
+				case "run":
+					response["run_id"] = v.Stage
+				case "stage":
+					response["stage_id"] = v.Run
+				case "variant":
+					response["variant"] = "raw"
+				case "hash":
+					response["content_hash"] = strings.Repeat("a", 64)
+				}
+				w.WriteHeader(202)
+				_ = json.NewEncoder(w).Encode(response)
+			})
+			if name == "timeout" {
+				c.TerminalEgressBudget = 2 * time.Second
+				c.TerminalEgressReserve = time.Second
+			}
+			_, err := c.ShipTrace(t.Context(), args)
+			if (err != nil) != (name == "error" || name == "postRedirect") {
+				t.Fatalf("unexpected trace error %v", err)
+			}
+			wantPosts := 1
+			if retry {
+				wantPosts++
+			}
+			wantProbes := wantPosts
+			if skip {
+				wantProbes = 0
+			}
+			if probes != wantProbes || posts != wantPosts || hops != 0 {
+				t.Fatalf("probes=%d posts=%d redirects=%d", probes, posts, hops)
+			}
+			if name == "staleReceipt" {
+				d.StageAttempt = v.B
+			}
+			if d.CandidateSent != (candidate && name != "postRedirect" && name != "error") {
+				t.Fatal("wrong accepted variant")
+			}
+			if d.Confirmed(v.Run, v.Stage) != (name == "upgrade") {
+				t.Fatal("incorrect confirmation")
+			}
+		})
+	}
+}
+
+func TestChildPRReceiptPinned(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"nil", "run", "stage", "changedTail", "replaceDuringPost", "invalidURL", "baseline", "stale", "refused", "none"} {
+		t.Run(name, func(t *testing.T) {
+			a := v.args()
+			d := a.ChildPR
+			args := v.trace(d)
+			if name == "nil" {
+				if verifiedChildPRReceipt(nil, v.Run, v.Stage, v.A, v.Body, sha256.Sum256(v.Gzip)) != nil {
+					t.Fatal("nil receipt matched")
+				}
+				return
+			}
+			if name == "invalidURL" {
+				if New("://").childSupported(t.Context(), v.Run, v.Stage, d) {
+					t.Fatal("invalid probe URL accepted")
+				}
+				return
+			}
+			if name == "baseline" {
+				args.ChildBundle = nil
+			}
+			if name == "none" {
+				args.ChildPR = nil
+			}
+			probes := 0
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "HEAD" {
+					probes++
+					v.probe(t, w, r, v.A)
+					return
+				}
+
+				w.WriteHeader(202)
+				_, _ = io.WriteString(w, v.Receipt)
+			})
+			if name == "none" && c.childSupported(t.Context(), v.Run, v.Stage, nil) {
+				t.Fatal("nil delivery was supported")
+			}
+			if name == "replaceDuringPost" {
+				c.HTTP.Transport = childSwapTransport{c.HTTP.Transport, d, v.B}
+			}
+			if name == "stale" || name == "refused" {
+				d.CandidateSent = true
+				d.Receipt = &ChildPRReceipt{v.Run, v.Stage, v.A, "", fmt.Sprintf("%x", sha256.Sum256([]byte(v.Body)))}
+				args.ChildBundle = nil
+				if name == "refused" {
+					args.Bundle = nil
+					if _, err := c.ShipTrace(t.Context(), args); err == nil || d.CandidateSent || d.Receipt != nil {
+						t.Fatal("refused upload left stale confirmation")
+					}
+					return
+				}
+			}
+			if _, err := c.ShipTrace(t.Context(), args); err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "run":
+				a.RunID = v.Stage
+			case "stage":
+				a.StageID = v.Run
+			case "changedTail":
+				d.Body += "later"
+			case "baseline", "stale", "none":
+				if probes != 0 || d.CandidateSent {
+					t.Fatal("probed without candidate")
+				}
+			}
+			if d.Confirmed(a.RunID, a.StageID) {
+				t.Fatal("receipt rebound to a different input")
+			}
+			if name == "changedTail" {
+				got := v.childExchange(t, a, false, 0)
+				var m pullRequestChildPushBody
+				if err := json.Unmarshal(got, &m); err != nil || m.PRBodyCopy != "unavailable" || m.PRBodyBundleSHA256 != "" || m.PRBodySHA256 != "" {
+					t.Fatal("same-prefix replacement reused proof")
+				}
+			}
+		})
+	}
+}
+
+type childSwapTransport struct {
+	http.RoundTripper
+	d    *ChildPRDelivery
+	next string
+}
+
+func (c childSwapTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == "POST" {
+		c.d.Body += "later"
+		c.d.StageAttempt = c.next
+	}
+	return c.RoundTripper.RoundTrip(r)
 }

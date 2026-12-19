@@ -2432,6 +2432,16 @@ Notes:
   on the anchor timeline — not this audit kind). Mirrors the sibling `child_pushed`
   (#771). Listed here only so a future reader grepping the audit categories doesn't
   mistake it for a comment surface.
+- A successful decomposition child push (`child_pushed`, #771, #6199)
+  refreshes the existing status via `notifyStatusUpdate`. The push and its
+  `push_resume_checkpoint` carrier are audit-only. Neither adds an activity
+  item, ping, comment or notifier method. The bounded `pr_body` and optional
+  dispositions, byte counts and known omission (`pr_body_trace_unavailable`)
+  supply consolidation context. A retry of the same stage and head does
+  not refresh again. Expected digests, upload and dispatch associations,
+  and the trace event itself stay out of comments and audit payloads. The
+  authorized comparison and visibility limits are in
+  [the API contract](api/v0.md#child-pr-handoff-adr-174).
 - The fix-up no-changes audit kind — `fixup_no_changes` (#856) — is an **internal,
   system-actor audit kind, not an issue-comment surface**. Nothing in `issuecomment`
   posts it; it has no Notifier method.

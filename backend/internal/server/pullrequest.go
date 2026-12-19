@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -130,6 +131,7 @@ func stampPatchCoverageOutcome(fields map[string]any, v string) {
 }
 
 type pullRequestBody struct {
+	requestBytes      int    // authenticated envelope size for held-text fitting
 	PRNumber          int    `json:"pr_number"`
 	PRURL             string `json:"pr_url"`
 	Branch            string `json:"branch"`
@@ -472,6 +474,21 @@ type pullRequestBody struct {
 	// backend/internal/wirecontract) and to the success artifact key
 	// (testdata/wire/patch_coverage_pr_artifact.json).
 	PatchCoverageOutcome string `json:"patch_coverage_outcome,omitempty"`
+
+	// CROSS-MODULE WIRE CONTRACT: flat ADR-174 fields shared by ship_child_push
+	// and ship_failure with the server pullRequestBody union.
+	PRBodyStatus        string `json:"pr_body_status,omitempty"`
+	PRBodyRawBytes      *int   `json:"pr_body_raw_bytes,omitempty"`
+	PRBodyCopy          string `json:"pr_body_copy,omitempty"`
+	PRBodyPriorStatus   string `json:"pr_body_prior_status,omitempty"`
+	PRBodyPriorBytes    *int   `json:"pr_body_prior_bytes,omitempty"`
+	PRBodyRunID         string `json:"pr_body_run_id,omitempty"`
+	PRBodyStageID       string `json:"pr_body_stage_id,omitempty"`
+	PRBodyReportAttempt string `json:"pr_body_report_attempt,omitempty"`
+	PRBodyTraceAttempt  string `json:"pr_body_trace_attempt,omitempty"`
+	PRBodyBundleSHA256  string `json:"pr_body_bundle_sha256,omitempty"`
+	PRBodySHA256        string `json:"pr_body_sha256,omitempty"`
+	PRBodyResumed       bool   `json:"pr_body_resumed,omitempty"`
 }
 
 // mergeCandidateFailureSummary is the structured failing-name summary of a
@@ -508,12 +525,23 @@ const (
 // (ADR-090 D3). It MIRRORS the runner's upload.OutcomeMergeCandidateVerified.
 const outcomeMergeCandidateVerified = "merge_candidate_verified"
 
+func (p *pullRequestBody) hasChildHandoff() bool {
+	return p.PRBodyStatus != "" || p.PRBodyRawBytes != nil || p.PRBodyCopy != "" ||
+		p.PRBodyPriorStatus != "" || p.PRBodyPriorBytes != nil || p.PRBodyResumed ||
+		p.PRBodyRunID != "" || p.PRBodyStageID != "" || p.PRBodyReportAttempt != "" ||
+		p.PRBodyTraceAttempt != "" || p.PRBodyBundleSHA256 != "" || p.PRBodySHA256 != ""
+}
+
 // validate returns a human-readable error if any required field is
 // missing. PR upload is irreversible (real PR exists on GitHub by
 // the time this fires), so a 400 here means the runner shipped the
 // wrong shape — the operator's audit log will need to be reconciled
 // by hand.
 func (p *pullRequestBody) validate() error {
+	// Keep transport-only associations off every other artifact and event.
+	if p.Outcome != "pushed" && (p.Outcome != "failed" || p.ResumeKind != resumeKindPush) && p.hasChildHandoff() {
+		return errors.New("child PR metadata requires a child push or push checkpoint")
+	}
 	// The conflict-resolution summary fields (#4795) ride ONLY the
 	// conflict_resolution_pushed variant.
 	if p.Outcome != "conflict_resolution_pushed" && p.hasConflictResolutionSummaryField() {
@@ -831,6 +859,7 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var pr pullRequestBody
+	pr.requestBytes = len(body)
 	dec := json.NewDecoder(strings.NewReader(string(body)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&pr); err != nil {
@@ -1872,6 +1901,170 @@ func (s *Server) variantRefusedOnSettledStage(ctx context.Context, runID uuid.UU
 	return false, 0, decided
 }
 
+// childHandoff separates the public allow-list from private association
+// inputs. Resolve a re-arm BEFORE pull_request_failed supersedes its source.
+type childHandoff struct {
+	fields map[string]any
+	report childPRReport
+}
+
+func (s *Server) childHandoff(ctx context.Context, stage *run.Stage, pr *pullRequestBody, auth string) childHandoff {
+	if !pr.hasChildHandoff() || stage.Type != run.StageTypeImplement {
+		return childHandoff{}
+	}
+	owner, err := s.cfg.RunRepo.GetRun(ctx, stage.RunID)
+	if err != nil || owner == nil || owner.ID != stage.RunID || owner.DecomposedFrom == nil {
+		return childHandoff{}
+	}
+	status, count, prior, priorBytes, copyState := pr.PRBodyStatus, pr.PRBodyRawBytes, pr.PRBodyPriorStatus, pr.PRBodyPriorBytes, pr.PRBodyCopy
+	report := childPRReport{
+		Signed: auth == "ed25519", Attempt: pr.PRBodyReportAttempt, TraceAttempt: pr.PRBodyTraceAttempt,
+		Branch: pr.Branch, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, VerifiedTreeSHA: pr.VerifiedTreeSHA,
+		Copy: copyState, BundleSHA256: pr.PRBodyBundleSHA256, BodySHA256: pr.PRBodySHA256,
+	}
+	report.RunID, _ = uuid.Parse(pr.PRBodyRunID)
+	report.StageID, _ = uuid.Parse(pr.PRBodyStageID)
+	if pr.PRBodyResumed {
+		cp, ok := s.servedChildCheckpoint(ctx, stage, pr, report)
+		if !ok {
+			// A current fit says nothing about completeness of an unknown input.
+			return childHandoff{}
+		}
+		report.Served, report.VerifiedTreeSHA = cp.entry, cp.VerifiedTreeSHA
+		prior, priorBytes = cp.status, cp.rawBytes
+		if cp.unavailable {
+			copyState = orchestrator.ChildPRCopyUnavailable
+		}
+		report.Copy = copyState
+		if pr.Outcome == "failed" {
+			// A re-arm is the next source. Preserve original loss even when
+			// the fragment now fits or a previous drop left nothing to fit.
+			if status == orchestrator.ChildPRRecorded || status == orchestrator.ChildPRAbsent {
+				status = prior
+			}
+			count = priorBytes
+			prior, priorBytes = "", nil
+		}
+	} else if copyState == orchestrator.ChildPRCopyMatched {
+		// A signed expectation for a complete handoff cannot attest empty
+		// input or substitute the digest of another uncut body.
+		switch status {
+		case orchestrator.ChildPRRecorded:
+			report.Signed = report.Signed && sha256Hex([]byte(pr.Body)) == report.BodySHA256
+		case orchestrator.ChildPRDropped:
+			report.Signed = report.Signed && pr.Body == ""
+		case orchestrator.ChildPRTruncated:
+			report.Signed = report.Signed && pr.Body != ""
+		default:
+			report.Signed = false
+		}
+	}
+	if len(pr.Body) > orchestrator.MaxChildPushedPRBodyBytes {
+		status = orchestrator.ChildPRTruncated
+	}
+	return childHandoff{fields: orchestrator.ChildPRAuditMetadata(status, count, prior, priorBytes, copyState), report: report}
+}
+
+func (s *Server) servedChildCheckpoint(ctx context.Context, stage *run.Stage, pr *pullRequestBody, p childPRReport) (pushCheckpointPayload, bool) {
+	q := s.childPRQueries()
+	if q == nil || !p.Signed || p.RunID != stage.RunID || p.StageID != stage.ID || p.Attempt != run.StageAttemptToken(stage.DispatchedAt) ||
+		p.Copy != orchestrator.ChildPRCopyUnknown || p.TraceAttempt != "" || p.BundleSHA256 != "" || p.BodySHA256 != "" {
+		return pushCheckpointPayload{}, false
+	}
+	cp, verdict := s.newestPushCheckpoint(ctx, stage.RunID, stage.ID)
+	if verdict != checkpointResumable || cp.ResumeKind != resumeKindPush || !orchestrator.ValidChildPRStatus(cp.status) ||
+		cp.Branch != p.Branch || cp.HeadSHA != p.HeadSHA || cp.BaseSHA != p.BaseSHA ||
+		(pr.Outcome == "failed" && cp.VerifiedTreeSHA != p.VerifiedTreeSHA) || !pr.fitsHeldBody(cp.PRBody) {
+		return pushCheckpointPayload{}, false
+	}
+	_, err := q.GetChildPREvidence(ctx, childPRKey(stage, cp.entry, "served"))
+	return cp, err == nil
+}
+
+// fitsHeldBody verifies the exact served text or the runner's deterministic
+// budget cut. The authenticated envelope fixes the available escaped bytes.
+// Never compare a prefix against an unrelated upload.
+func (pr *pullRequestBody) fitsHeldBody(held string) bool {
+	if pr.PRBodyRawBytes != nil && *pr.PRBodyRawBytes != len(held) {
+		return false
+	}
+	switch pr.PRBodyStatus {
+	case orchestrator.ChildPRAbsent:
+		return held == "" && pr.Body == ""
+	case orchestrator.ChildPRRecorded:
+		return held != "" && pr.Body == held
+	case orchestrator.ChildPRDropped:
+		// An aggressive failure retry drops the text regardless of space.
+		if pr.Outcome == "failed" {
+			return held != "" && pr.Body == ""
+		}
+	case orchestrator.ChildPRTruncated:
+	default:
+		return false
+	}
+	// Strip just the variable fields' encoded sizes. The rest of the signed
+	// envelope stays fixed, including all optional comparison metadata.
+	const field = `,"body":`
+	base := pr.requestBytes - len(pr.PRBodyStatus)
+	if pr.Body != "" {
+		quoted, _ := json.Marshal(pr.Body)
+		base -= len(field) + len(quoted)
+	}
+	fits := func(status, body string) bool {
+		quoted, _ := json.Marshal(body)
+		return base+len(status)+len(field)+len(quoted) <= maxPullRequestBundleBytes
+	}
+	if fits(orchestrator.ChildPRRecorded, held) {
+		return false
+	}
+	// Mirror the runner's two marker policies and search intervals. A
+	// newline backoff can make a larger prefix fit when a smaller one did not.
+	suffix := orchestrator.ChildPRCutSuffix
+	hi := min(len(held)-1, orchestrator.MaxChildPushedPRBodyBytes-len(suffix))
+	if pr.Outcome == "failed" {
+		suffix = "\n\n_[truncated by the runner to fit the report size cap]_"
+		hi = len(held)
+	}
+	candidate := func(end int) string {
+		for end < len(held) && !utf8.RuneStart(held[end]) {
+			end--
+		}
+		cut := held[:end]
+		if pr.Outcome == "pushed" {
+			if i := strings.LastIndexByte(cut, '\n'); i >= 0 && len(cut)-i <= 512 {
+				cut = cut[:i]
+			} else if digits := strings.TrimRight(cut, "0123456789"); strings.HasSuffix(digits, "#") {
+				cut = digits[:len(digits)-1]
+			}
+		}
+		return cut + suffix
+	}
+	const floor = 512
+	best := -1
+	if pr.Outcome == "pushed" && hi >= floor {
+		if fits(orchestrator.ChildPRTruncated, candidate(hi)) {
+			best = hi
+		}
+		hi--
+	}
+	if best < 0 {
+		for lo := floor; lo <= hi; {
+			mid := lo + (hi-lo)/2
+			if fits(orchestrator.ChildPRTruncated, candidate(mid)) {
+				best = mid
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+	}
+	if best < 0 {
+		return held != "" && pr.PRBodyStatus == orchestrator.ChildPRDropped && pr.Body == ""
+	}
+	best = min(best, orchestrator.MaxChildPushedPRBodyBytes-len(suffix))
+	return pr.PRBodyStatus == orchestrator.ChildPRTruncated && pr.Body == candidate(best)
+}
+
 // succeedChildPushStage handles the child-push success variant (#771): a
 // decomposed child committed + pushed onto the shared parent branch (no PR)
 // after the trace gate left the child implement stage in `running`. It drives
@@ -1944,6 +2137,7 @@ func (s *Server) succeedChildPushStage(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 
+	handoff := s.childHandoff(r.Context(), stage, pr, authMethod)
 	auditFields := map[string]any{
 		"run_id":              runID.String(),
 		"stage_id":            stageID.String(),
@@ -1959,8 +2153,9 @@ func (s *Server) succeedChildPushStage(w http.ResponseWriter, r *http.Request, r
 	if pr.Body != "" {
 		auditFields[orchestrator.ChildPushedPRBodyKey] = orchestrator.ClampChildPushedPRBody(pr.Body)
 	}
+	maps.Copy(auditFields, handoff.fields)
 	auditPayload, _ := json.Marshal(auditFields)
-	if _, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
+	if entry, err := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
 		RunID:        runID,
 		StageID:      &stageID,
 		Timestamp:    time.Now().UTC(),
@@ -1974,6 +2169,8 @@ func (s *Server) succeedChildPushStage(w http.ResponseWriter, r *http.Request, r
 			slog.String("run_id", runID.String()),
 			slog.String("stage_id", stageID.String()),
 			slog.String("error", err.Error()))
+	} else if handoff.report.Signed {
+		s.recordChildPRReport(r.Context(), stage, entry, handoff.report)
 	}
 
 	// #5192: the deferred advance fires only AFTER the row, so the cascade into
@@ -2618,6 +2815,7 @@ type failPullRequestOpts struct {
 // failPullRequestStageWith is failPullRequestStage's body; see that function.
 func (s *Server) failPullRequestStageWith(w http.ResponseWriter, r *http.Request, runID uuid.UUID,
 	stage *run.Stage, pr *pullRequestBody, authMethod string, actorKind audit.ActorKind, actorSubject *string, opts failPullRequestOpts) {
+	handoff := s.childHandoff(r.Context(), stage, pr, authMethod)
 	cat := run.FailureC
 	if pr.Category == "B" {
 		cat = run.FailureB
@@ -2831,7 +3029,7 @@ func (s *Server) failPullRequestStageWith(w http.ResponseWriter, r *http.Request
 	}
 	switch resumeKind {
 	case resumeKindPush:
-		s.recordPushResumeCheckpoint(r.Context(), runID, stageID, CategoryPushResumeCheckpoint, resumeKindPush, pr, actorKind, actorSubject)
+		s.recordPushResumeCheckpoint(r.Context(), stage, handoff, CategoryPushResumeCheckpoint, resumeKindPush, pr, actorKind, actorSubject)
 	case resumeKindReverify:
 		// E83.80 / #4190: a verify-failed held commit. Its own category keeps a
 		// reverted backend blind to it, exactly as for the push kind above.
@@ -2839,7 +3037,7 @@ func (s *Server) failPullRequestStageWith(w http.ResponseWriter, r *http.Request
 		// (newlyFailedC above); an already-failed stage or a FailStage error
 		// records nothing, so the next retry is a full agent re-run.
 		if newlyFailedC {
-			s.recordPushResumeCheckpoint(r.Context(), runID, stageID, CategoryVerifyResumeCheckpoint, resumeKindReverify, pr, actorKind, actorSubject)
+			s.recordPushResumeCheckpoint(r.Context(), stage, handoff, CategoryVerifyResumeCheckpoint, resumeKindReverify, pr, actorKind, actorSubject)
 		}
 	case resumeKindPushDiscarded:
 		// A PERMANENT consume-side refusal: the runner declined to publish the
@@ -2880,11 +3078,12 @@ func (s *Server) failPullRequestStageWith(w http.ResponseWriter, r *http.Request
 // Best-effort / warn-only, exactly like the pull_request_failed append above:
 // the stage is already failed, and a missing checkpoint degrades to today's
 // agent re-run rather than failing the report the recovery depends on.
-func (s *Server) recordPushResumeCheckpoint(ctx context.Context, runID, stageID uuid.UUID,
+func (s *Server) recordPushResumeCheckpoint(ctx context.Context, stage *run.Stage, handoff childHandoff,
 	category, kind string, pr *pullRequestBody, actorKind audit.ActorKind, actorSubject *string) {
 	if s.cfg.AuditRepo == nil || pr.Branch == "" || pr.HeadSHA == "" {
 		return
 	}
+	runID, stageID := stage.RunID, stage.ID
 	checkpoint := map[string]any{
 		"branch":   pr.Branch,
 		"head_sha": pr.HeadSHA,
@@ -2903,7 +3102,11 @@ func (s *Server) recordPushResumeCheckpoint(ctx context.Context, runID, stageID 
 	}
 	if pr.Body != "" {
 		checkpoint["pr_body"] = pr.Body
+		if handoff.fields != nil {
+			checkpoint["pr_body"] = orchestrator.ClampChildPushedPRBody(pr.Body)
+		}
 	}
+	maps.Copy(checkpoint, handoff.fields)
 	stampReviewObligation(checkpoint, pr)
 	payload, err := json.Marshal(map[string]any{
 		"run_id":          runID.String(),
@@ -2915,7 +3118,7 @@ func (s *Server) recordPushResumeCheckpoint(ctx context.Context, runID, stageID 
 		return
 	}
 	sid := stageID
-	if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+	if entry, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
 		RunID:        runID,
 		StageID:      &sid,
 		Timestamp:    time.Now().UTC(),
@@ -2930,6 +3133,8 @@ func (s *Server) recordPushResumeCheckpoint(ctx context.Context, runID, stageID 
 			slog.String("stage_id", stageID.String()),
 			slog.String("category", category),
 			slog.String("error", err.Error()))
+	} else if handoff.report.Signed {
+		s.recordChildPRReport(ctx, stage, entry, handoff.report)
 	}
 }
 
