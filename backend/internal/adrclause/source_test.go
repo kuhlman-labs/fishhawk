@@ -107,7 +107,7 @@ func checkEvidence(t *testing.T, r *Record, want expectation) {
 		}
 	}
 	if got != want.evidence || len(r.Observations) != len(want.evidence) {
-		t.Fatalf("%s: observations %q want %q: %+v", want.rule, got, want.evidence, r.Observations)
+		t.Fatalf("%s: observations %q want %q (check adrclause/README.md Decision evidence): %+v", want.rule, got, want.evidence, r.Observations)
 	}
 	checkStatus(t, r, want)
 }
@@ -320,7 +320,7 @@ func outcomeCases() []verdictCase {
 		{"condition unless", "### Outcome\nThe board rejects ADR-003 unless the tests pass.", slotHold},
 		{"vote label", "### Storage\nFinal vote:\nRejected pending appeal.", slotHold},
 		{"styled adjacent", "### Storage\n**Verdict:**\nRejected: a designated repo", slotHold},
-		{"label blank", "### Storage\n**Verdict:**\n\nRejected: a designated repo", isolated},
+		{"label blank", "### Storage\n**Verdict:**\n\nRejected: a designated repo", localHold},
 		{"label quote", "### Storage\nFinal vote:\n> Rejected.", opaque},
 		{"label inline", "### Outcome\nFinal vote: Rejected.", disagreement},
 		{"inline heading final", "### Final vote: Rejected.", disagreement},
@@ -339,7 +339,7 @@ func outcomeCases() []verdictCase {
 		{"example plain", "### Outcome\nExample: We reject this ADR.", opaque},
 		{"example listed", "### Outcome\n- **Example:** We veto ADR-003.", opaque},
 		{"verdict only", "### Storage\n**Verdict**\nRejected: a designated repo", slotHold},
-		{"label fence", "### Storage\nFinal vote:\n~~~\n~~~\nRejected: a designated repo", isolated},
+		{"label fence", "### Storage\nFinal vote:\n~~~\n~~~\nRejected: a designated repo", localHold},
 		{"label after aside", "### Outcome\nWe did not\n**Final vote:**\nRejected.", expectation{"explicit", "AUR", "unknown", "unknown", true}},
 		{"modifier second", "### Outcome\nThe proposal that references this ADR was rejected.", slotHold},
 		{"current relative", "### Outcome\nWe agree that this ADR was rejected.", slotHold},
@@ -447,7 +447,7 @@ func outcomeCases() []verdictCase {
 		{"long condition", "### Outcome\nWe reject ADR-003 after a further round of review only if necessary.", slotHold},
 		{"conditional dash", "### Outcome\nWe reject this ADR — if the tests fail.", slotHold},
 		{"negative coordination", "### Outcome\nWe did not reject ADR-004 but rejected this ADR.", slotHold},
-		{"negative option reason", "### Storage\n- **Per-user storage.** Rejected — it will not scale.", isolated},
+		{"negative option reason", "### Storage\n- **Per-user storage.** Rejected — it will not scale.", localHold},
 		{"styled passive", "### Outcome\n- **This ADR** was vetoed after discussion.", slotHold},
 		{"styled subject", "### Outcome\n**The design panel** has rejected this record.", slotHold},
 		{"bare veto", "### Outcome\n**Vetoed.**", slotHold},
@@ -460,7 +460,7 @@ func outcomeCases() []verdictCase {
 		{"label uncertainty", "### Storage\n**Outcome:** Rejected following discussion.", slotHold},
 		{"unresolved bare", "### Outcome\nRejected following discussion.", slotHold},
 		{"generic storage", "### Storage\n- **Storage.** Rejected — it duplicates data.", localHold},
-		{"dotted option", "### Storage\n- **Per-user storage.** Rejected — it duplicates ADR-003.pack.", isolated},
+		{"dotted option", "### Storage\n- **Per-user storage.** Rejected — it duplicates ADR-003.pack.", localHold},
 		{"other label", "### Outcome\n**ADR-0030.** Rejected in favor of ADR-003.", slotHold},
 		{"favor", "### Outcome\nWe reject this ADR in favor of ADR-004.", slotHold},
 		{"reverse favor", "### Outcome\nWe reverse that decision and reject this ADR in favor of ADR-004.", slotHold},
@@ -474,11 +474,11 @@ func outcomeCases() []verdictCase {
 		{"unanimous", "### Outcome\nThis ADR was unanimously rejected.", slotHold},
 		{"past withdrawal", "### Outcome\nThe Captain withdrew this decision.", slotHold},
 		{"passive withdrawal", "### Outcome\nThis decision is withdrawn.", slotHold},
-		{"named storage", "### Storage\n- **Per-user storage.** Rejected — it duplicates data.", isolated},
+		{"named storage", "### Storage\n- **Per-user storage.** Rejected — it duplicates data.", localHold},
 		{"plain hyphen", "### Storage\n- Rejected - it duplicates data.", localHold},
 		{"plain en dash", "### Storage\n- Rejected – it duplicates data.", localHold},
-		{"listed hyphen", "### Storage\n- **Per-device storage.** Rejected - it duplicates data.", isolated},
-		{"listed en dash", "### Storage\n- **Per-device storage.** Rejected – it duplicates data.", isolated},
+		{"listed hyphen", "### Storage\n- **Per-device storage.** Rejected - it duplicates data.", localHold},
+		{"listed en dash", "### Storage\n- **Per-device storage.** Rejected – it duplicates data.", localHold},
 		{"plain storage rejection", "### Storage\n- Rejected — it duplicates data.", localHold},
 		{"outcome storage", "### Outcome\n- **Per-user storage.** Rejected — it duplicates data.", slotHold},
 		{"nested storage review", "### Review\n#### Storage\n- **Per-user storage.** Rejected — it duplicates data.", slotHold},
@@ -612,16 +612,67 @@ func outcomeCases() []verdictCase {
 	return cases
 }
 
+// Keep the verdict on line 21 and the independent pack citation on line 24.
+// Neither a neutral subsection nor a two-word name establishes a choice.
+func TestDecisionHolds(t *testing.T) {
+	type holdCase struct{ name, section, form string }
+	cases := []holdCase{
+		{"review", "### Reviews", "- **Security review.** Rejected — unacceptable risk."},
+		{"risk", "### Addendum", "Rejected: an unacceptable risk."},
+		{"pending", "### Optics", "Rejected: reusing the `S2` pending review."},
+		{"conditional", "### Optics", "Rejected: reusing the `S2` if needed."},
+	}
+	for _, start := range []string{
+		"Adopt option B (site-first)",
+		"Approved (2026-11-03, Captain)",
+		"Approved (2026-01-01, panel)",
+		"Accepted 2026-11-03 (manual)",
+		"Accepted 2026-01-01 (confirmed)",
+		"Accepted (date not stated)",
+		"Accepted (2026-01-01) (manual)",
+		"Ratified (2026-01-01)",
+		"Decided 2026-01-01",
+	} {
+		for _, tail := range []string{", Phase 1 only.", ", Phase 1 only (D1-D5)."} {
+			cases = append(cases, holdCase{start + tail, "", start + tail})
+		}
+	}
+	for _, tc := range cases {
+		for _, prior := range []string{"Accepted.", ""} {
+			for _, order := range []string{"forward", "reverse"} {
+				t.Run(fmt.Sprintf("%s/prior=%t/%s", tc.name, prior != "", order), func(t *testing.T) {
+					files := readExample(t)
+					replaceFile(t, files, packPath, "## Decision\n\nAccepted.\n\n",
+						"## Decision\n"+prior+"\n"+tc.section+"\n"+tc.form+"\n")
+					if order == "reverse" {
+						reverseIndex(t, files)
+					}
+					r := recordAt(t, loadFiles(t, files), "ADR-003")
+					want := alert
+					if prior != "" {
+						want = localHold
+					}
+					checkEvidence(t, r, want)
+					last := r.Observations[len(r.Observations)-1]
+					if last.Span != (Span{21, 21}) || last.Form != strings.TrimPrefix(tc.form, "- ") {
+						t.Fatalf("unsupported statement %+v", last)
+					}
+					if c := r.Selectors["ADR-003.pack"].Citation; !r.Valid || len(r.Findings) != 1 || c == nil || c.Span != (Span{24, 24}) || c.Revision != exampleCommit {
+						t.Fatalf("pack citation %+v, findings %v", c, r.Findings)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestDecisionAlternatives(t *testing.T) {
 	for _, label := range []string{"Rejected:", "**Rejected**:", "**Rejected:**"} {
 		t.Run(label, func(t *testing.T) {
 			files := readExample(t)
 			replaceFile(t, files, packPath, "Accepted.", "Accepted.\n### Storage\n"+label+" a designated repo")
-			r := recordAt(t, loadFiles(t, files), "ADR-003")
-			checkEvidence(t, r, isolated)
-			if r.Status != "accepted" || r.Decision != "accepted" {
-				t.Fatalf("alternative voted on record: %v", r.Findings)
-			}
+			r := recordAt(t, bothOrders(t, files), "ADR-003")
+			checkEvidence(t, r, localHold)
 		})
 	}
 
@@ -632,6 +683,28 @@ func TestDecisionAlternatives(t *testing.T) {
 		reasons = "**Rejected.**\n- **Reason.** Risk.\n- **Second reason.** Cost.\n\n**Next steps.**\n- **Draft.** Start again."
 	)
 	cases := []verdictCase{
+		{"blank ends slot", "### Storage\n**Verdict:**\n\n" + pair, isolated},
+		{"fence ends slot", "### Storage\nFinal vote:\n~~~\n~~~\n" + pair, isolated},
+		{"preferred single", "### Materials\nWe prefer steel over brass.\nRejected: a brass plate.", isolated},
+		{"preferred dash", "### Transit\nWe prefer rail over roads.\n- **Blue bus.** Rejected — delays.", isolated},
+		{"preferred hyphen", "### Transit\nWe prefer rail over roads.\n- **Blue bus.** Rejected - delays.", isolated},
+		{"preferred en dash", "### Transit\nWe prefer rail over roads.\n- **Blue bus.** Rejected – delays.", isolated},
+		{"preferred unlisted", "### Transit\nWe prefer rail over roads.\n**Blue bus.** Rejected — delays.", localHold},
+		{"preferred short name", "### Transit\nWe prefer rail over roads.\n- **Bus.** Rejected — delays.", localHold},
+		{"other subsection", "### Transit\nWe prefer rail over roads.\n### Timetable\nRejected: a blue bus.", localHold},
+		{"interrupted dash", "### Transit\nWe prefer rail over roads.\nAnother topic.\n- **Blue bus.** Rejected — delays.", localHold},
+		{"preferred reason", "### Transit\nWe prefer rail over roads.\nRejected: a second reason.", localHold},
+		{"preferred dash reason", "### Transit\nWe prefer rail over roads.\n- **Second reason.** Rejected — delays.", localHold},
+		{"preferred verdict", "### Transit\nWe prefer rail over roads.\nRejected.", disagreement},
+		{"qualified single", "### Transit\nWe prefer rail over roads.\nRejected: a pending change.", localHold},
+		{"qualified dash", "### Transit\nWe prefer rail over roads.\n- **Blue bus.** Rejected — if delayed.", localHold},
+		{"qualified name", "### Transit\nWe prefer rail over roads.\n- **Pending change.** Rejected — delays.", localHold},
+		{"qualified pair", "### Transit\nRejected: a blue bus (pending review) and a red tram (slow).", localHold},
+		{"qualified option", "- **Rejected (x):** if delayed.", localHold},
+		{"option question", "- **Rejected (x):** slow?", localHold},
+		{"quoted condition", "- **Rejected (x):** marked “pending review”.", isolated},
+		{"code condition", "### Optics\nRejected: reusing the `pending` lens mount.", isolated},
+		{"independent verdict", "### Optics\nRejected: reusing the `S2` if needed. Rejected.", expectation{"held and opposed", "AUR", "unknown", "unknown", true}},
 		{"pending mechanism", choice + "**Mechanism.** Use one directory\n" + options, repeated},
 		{"pending step", choice + "1. Create it\n" + options, repeated},
 		{"pending veto", choice + "**Mechanism.** We veto this ADR\n" + options, interrupted},
@@ -1779,15 +1852,15 @@ func TestDecisionEvidence(t *testing.T) {
 		{"renamed pair", "Accepted.\n### Storage\n" + pair, isolated},
 		{"pair stale", "Accepted.\n### Decision\n#### Storage\n" + pair, localHold},
 		{"broken pair", "Accepted.\n### Storage\nRejected: a blue lens (dim) and a green lens.", localHold},
-		{"renamed single", "Accepted.\n### Storage\nRejected: an amber lens.", isolated},
-		{"renamed dash", "Accepted.\n### Storage\n- **Blue lens.** Rejected — glare.", isolated},
+		{"renamed single", "Accepted.\n### Storage\nRejected: an amber lens.", localHold},
+		{"renamed dash", "Accepted.\n### Storage\n- **Blue lens.** Rejected — glare.", localHold},
 		{"renamed artifact", "Accepted.\n### Packaging\nRejected: reusing the `v8` format.", isolated},
 		{"neutral artifact", "Accepted.\n### Optics\nRejected: reusing the `S2` lens mount.", isolated},
 		{"neutral artifact single", "Accepted.\n### Optics\nRejected: reusing the `S2` filter.", isolated},
 		{"neutral pair", "Accepted.\n### Optics\n" + pair, isolated},
 		{"neutral omission", "Accepted.\n### Optics\nRejected: a mirror (dim) and no log (missing).", isolated},
-		{"neutral single", "Accepted.\n### Optics\nRejected: an amber lens.", isolated},
-		{"neutral dash", "Accepted.\n### Optics\n- **Blue lens.** Rejected — glare.", isolated},
+		{"neutral single", "Accepted.\n### Optics\nRejected: an amber lens.", localHold},
+		{"neutral dash", "Accepted.\n### Optics\n- **Blue lens.** Rejected — glare.", localHold},
 		{"first reason only", "Accepted.\n### Optics\nRejected: a first reason (glare) and a blue lens (cost).", localHold},
 		{"second reason only", "Accepted.\n### Optics\nRejected: a blue lens (glare) and a second reason (cost).", localHold},
 		{"neutral artifact reversal", "Accepted.\n### Optics\nRejected: reusing the `S2` was rejected.", localHold},

@@ -367,7 +367,7 @@ const (
 )
 
 var (
-	datedCommaRE   = regexp.MustCompile(`^(?:` + past + `|recorded|proposed)(?: (?:` + day + `|\(` + day + `(?:, [^()]+)?\))(?: \([^()]+\))?)?,`)
+	datedCommaRE   = regexp.MustCompile(`^(?:` + past + `|recorded|proposed)(?: (?:\(date not stated\)|` + day + `|\(` + day + `(?:, [^()]+)?\))(?: \([^()]+\))?)?,`)
 	recordedStart  = regexp.MustCompile(`^recorded ` + day + `(?:$|[ ,:])`)
 	pastRE         = regexp.MustCompile(`^` + past + `(?: (?:(` + day + `)|\((` + day + `)(?:, [^()]+)?\)|\(date not stated\)))?(?: by .+)?` + designEnd)
 	datedNoteRE    = regexp.MustCompile(`^` + past + ` (?:\((` + day + `)\)|(` + day + `))(?: \([^()]+\)|, ratified .+)` + designEnd)
@@ -447,7 +447,7 @@ func (d *decisionRegion) alternative(raw, text, detail string, listed, slot bool
 	// Generic discussion and rationale sections do not name a local choice.
 	local := !d.direct && *d.positive && !slot && !d.unscoped
 	if detail != "" && dashRE.MatchString(text) {
-		return true, local && listed && len(words(detail)) >= 2 && !reasonNameRE.MatchString(detail)
+		return true, local && d.preference && listed && len(words(detail)) >= 2 && !reasonNameRE.MatchString(detail)
 	}
 	rest, ok := strings.CutPrefix(text, "rejected: ")
 	if !ok {
@@ -457,7 +457,7 @@ func (d *decisionRegion) alternative(raw, text, detail string, listed, slot bool
 		return true, local && artifactRE.MatchString(rest) && strings.Contains(raw, "`") && !reversal(words(rest))
 	}
 	if !d.direct && !d.slot && singleRE.MatchString(rest) {
-		return true, local && !reasonNameRE.MatchString(rest)
+		return true, local && d.preference && !reasonNameRE.MatchString(rest)
 	}
 	if strings.HasPrefix(rest, "option ") || strings.Contains(rest, "(") && strings.Contains(rest, " and ") {
 		// Keep emphasis on both names for an explicitly stated preference.
@@ -640,8 +640,12 @@ func (d *decisionRegion) classify(s statement, u voteUnit, slot bool) dispositio
 	}
 	w := words(text)
 	id := d.record.Index.ID
-	current := marker(w, id) || marker(words(s.detail), id)
+	detailWords := words(s.detail)
+	current := marker(w, id) || marker(detailWords, id)
 	if candidate, ok := d.alternative(strings.TrimSuffix(s.raw, "."), text, s.detail, u.listed, slot); candidate {
+		if s.question || qualified(w) || qualified(detailWords) {
+			return hold
+		}
 		// The option label itself contains "Rejected". Check the
 		// description separately so a reference alone is harmless.
 		if ok && (!current || listedOptionRE.MatchString(s.raw) && !reversal(w[1:])) {

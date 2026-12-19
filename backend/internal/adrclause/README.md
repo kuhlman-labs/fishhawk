@@ -111,7 +111,7 @@ result fields are unknown.
 | Evidence | Recognized statement start and end |
 | --- | --- |
 | A | Accepted, Approved, Approved as drafted, Ratified, Decided, Adopted, Recorded D, Adopt option K or Accepted for PATH. Require a hard end, end of unit, colon or spaced em dash before design detail. K is alphanumeric. PATH is a relative token of nonempty slash-separated components using letters, digits, dot, underscore or hyphen. |
-| A extensions | Past markers allow a valid YYYY-MM-DD date D, (D), (D, attribution), (date not stated) or a nonempty by-attribution. A date can precede a parenthesized note or “, ratified …”. Recorded requires D and allows “after …”. Option adoption permits a parenthesized description and “with …” or “, with …”. An unsupported comma continuation leaves U even after a separate A. |
+| A extensions | Past markers allow a valid YYYY-MM-DD date D, (D), (D, attribution), (date not stated) or a nonempty by-attribution. A date can precede a parenthesized note or “, ratified …”. Recorded requires D and allows “after …”. Option adoption permits a parenthesized description and “with …” or “, with …”. An unsupported comma continuation after any of these date, note or option forms leaves U even after a separate A. |
 | R | Rejected, optionally D or on D, then a hard end. Directly under Decision or in a slot, a colon, spaced hyphen, en dash, em dash or “because” can introduce a nonempty reason subject to the option and qualification rules. A complete standalone rejection also binds in nested sections. |
 | P | Proposed with a hard end. |
 | S | Superseded, optionally by a different whole ADR ID, then hard end or a parenthesized note followed by hard end or colon. “This ADR” or the current ID with is or was may precede S. Outgoing supersedes supplies no S. |
@@ -143,12 +143,15 @@ marks, underscores, hyphens, slashes, internal dots and apostrophes.
 
 Outside slots, listed bold Rejected: option K and Rejected (K): can identify
 alternatives. Other exceptions require a prior positive choice in the same
-Decision region. A subordinate section can present a two-word name, two
-named alternatives with parenthesized descriptions joined by “and” or
-“, and” (including “and no …”), or a listed bold name and dash explanation.
-Generic discussion and rationale sections do not establish this context.
-Paired bold names require a same-section “prefer … over …”. A reuse option
-names one inline-code artifact with up to two descriptive words. A generic
+Decision region. A subordinate section can present two named alternatives
+with parenthesized descriptions joined by “and” or “, and” (including
+“and no …”). A reuse option names one inline-code artifact with up to two
+descriptive words. Generic discussion and rationale sections do not
+establish this context. Paired bold names, a single two-word name and a
+listed bold name with a dash explanation also require a preceding
+“prefer … over …” in the same subsection. A question or an unquoted
+qualification in the name or payload yields U even for a structural
+alternative. Quoted text and inline code stay opaque. A generic
 “Rejected because it …” bullet in a subordinate section is U.
 
 In a Decision addendum a bold Decided choice (“… is …”) may be followed by
@@ -212,7 +215,7 @@ Run from the repository root.
 
 ```sh
 scripts/test single -count=1 ./backend/internal/adrclause/
-scripts/test single -count=1 -run '^Test(DecisionAlternatives|DecisionEvidence|DecisionCopies|DecisionWarnings|ConditionalAcceptance|UnsupportedOutcomes|VoteBoundaries)$' ./backend/internal/adrclause/
+scripts/test single -count=1 -run '^Test(DecisionAlternatives|DecisionHolds|DecisionEvidence|DecisionCopies|DecisionWarnings|ConditionalAcceptance|UnsupportedOutcomes|VoteBoundaries)$' ./backend/internal/adrclause/
 scripts/test single -count=1 -v -run '^TestLegacyArchive$' ./backend/internal/adrclause/
 ```
 
