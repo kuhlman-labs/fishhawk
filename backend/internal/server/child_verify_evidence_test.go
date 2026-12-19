@@ -13,7 +13,9 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/personaprompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/repodoc"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 )
@@ -538,4 +540,155 @@ func TestChildSliceVerifyEvidence_MoreNonPassingThanTheCapAreAllRetained(t *test
 	if seenUnresolved != 1 {
 		t.Errorf("the UNRESOLVED slice was dropped — the bound must never drop a non-passing slice")
 	}
+}
+
+// A second read would see a different object. Count even failed requests.
+type reportTraceReads struct {
+	*hashKeyedTraceStore
+	reads map[uuid.UUID]int
+}
+
+func (s *reportTraceReads) Get(ctx context.Context, ref tracestore.BundleRef) (io.ReadCloser, error) {
+	s.reads[ref.RunID]++
+	if s.reads[ref.RunID] > 1 {
+		return nil, errors.New("trace replaced")
+	}
+	return s.hashKeyedTraceStore.Get(ctx, ref)
+}
+
+func TestChildSliceVerifyEvidence_ReportIndex(t *testing.T) {
+	const claim = `"fixup_counterfactuals":[{"control_path":"unique.go","kind":"production","observed":"green","restored":true,"record":"PRIVATE_RECORD"}]`
+	both := `{` + claim + `, "pr_body":"PRIVATE_PROSE",` + passingSliceGate[1:]
+	for _, name := range []string{"ordinary", "noRuns", "noAudit", "noStore", "listFailure"} {
+		t.Run(name, func(t *testing.T) {
+			f := newSliceVerifyFixture(t)
+			parent := uuid.New()
+			s := f.server()
+			if name != "ordinary" {
+				f.seedSlice(parent, 0, both)
+			}
+			switch name {
+			case "noRuns":
+				s.cfg.RunRepo = nil
+			case "noAudit":
+				s.cfg.AuditRepo = nil
+			case "noStore":
+				s.cfg.TraceStore = nil
+			case "listFailure":
+				f.rr.listRunsErr = errors.New("unavailable")
+			}
+			got := s.childSliceGateEvidence(t.Context(), parent)
+			if got.SliceReports != nil || got.SliceVerify != nil || got.SliceVerifyOmitted != 0 {
+				t.Fatal("expected empty rollup")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, state string
+		reads       int
+	}{
+		{"failed", "", 1}, {"unindexed", "", 1},
+		{"noImplement", "child_has_no_implement_stage", 0},
+		{"stageList", "child_stage_list_failed", 0},
+		{"missing", "no_redacted_trace_for_stage", 0},
+		{"unreadable", "trace_fetch_failed", 1},
+		{"malformed", "gate_evidence_parse_failed", 1},
+		{"noGate", "no_gate_evidence_in_trace", 1},
+		{"noClaims", "no_claims", 1},
+		{"claimsOnly", "reported", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSliceVerifyFixture(t)
+			parent := uuid.New()
+			s := f.server()
+			store := &reportTraceReads{f.ts, map[uuid.UUID]int{}}
+			s.cfg.TraceStore = store
+			sib := f.seedSlice(parent, 1, both)
+			child := f.rr.seedDecomposedChild(parent, 0, run.StateSucceeded)
+			switch tc.name {
+			case "failed":
+				child.State = run.StateFailed
+			case "unindexed":
+				child.SliceIndex = nil
+			case "stageList":
+				s.cfg.RunRepo = &stageListFailingRepo{f.rr, child.ID}
+			}
+			if tc.name != "noImplement" {
+				st := f.seedImplementStage(child.ID, run.StageStateSucceeded)
+				gate := both
+				switch tc.name {
+				case "noGate":
+					gate = ""
+				case "noClaims":
+					gate = passingSliceGate
+				case "claimsOnly":
+					gate = "{" + claim + "}"
+				}
+				if tc.name != "missing" {
+					f.seedTrace(child.ID, st.ID, gate)
+					hash := fmt.Sprintf("%064x", f.nHash)
+					switch tc.name {
+					case "unreadable":
+						delete(f.ts.bodies, hash)
+					case "malformed":
+						f.ts.bodies[hash] = []byte("broken gzip")
+					}
+				}
+			}
+			got := s.childSliceGateEvidence(t.Context(), parent)
+			if len(got.SliceVerify) != 2 || store.reads[sib.ID] != 1 || store.reads[child.ID] != tc.reads || len(store.reads) != 1+tc.reads {
+				t.Fatalf("verify rows=%d trace reads=%d/%d", len(got.SliceVerify), store.reads[sib.ID], store.reads[child.ID])
+			}
+			reports := got.SliceReports
+			if tc.state != "" {
+				if len(reports) != 2 || reports[0].SliceIndex != 0 || reports[0].ChildRunID != child.ID.String() || reports[0].State != tc.state ||
+					(len(reports[0].FixupCounterfactuals) > 0) != (tc.name == "claimsOnly") {
+					t.Fatalf("missing or wrong report state, want %s", tc.state)
+				}
+				reports = reports[1:]
+			}
+			want := prompt.GateFixupCounterfactual{ControlPath: "unique.go", Kind: "production", Observed: "green", Restored: true}
+			if len(reports) != 1 || reports[0].SliceIndex != 1 || reports[0].ChildRunID != sib.ID.String() || reports[0].State != "reported" ||
+				len(reports[0].FixupCounterfactuals) != 1 || reports[0].FixupCounterfactuals[0] != want {
+				t.Fatal("eligible sibling or filtered report count changed")
+			}
+			rendered, err := prompt.Build("implement_review", prompt.Trigger{GateEvidence: &got})
+			ref := fmt.Sprintf("slice 0 (run %s) %s ", child.ID, tc.state)
+			if err != nil || (tc.state != "" && !strings.Contains(rendered, ref)) || strings.Contains(rendered, "PRIVATE_") {
+				t.Fatalf("rendered state or isolation failed for %q", tc.state)
+			}
+		})
+	}
+
+	t.Run("beforeCap", func(t *testing.T) {
+		f := newSliceVerifyFixture(t)
+		parent := uuid.New()
+		last := f.seedSlice(parent, 20, both)
+		for i := 0; i < 20; i++ {
+			f.seedSlice(parent, i, passingSliceGate)
+		}
+		s := f.server()
+		store := &reportTraceReads{f.ts, map[uuid.UUID]int{}}
+		s.cfg.TraceStore = store
+		got := s.childSliceGateEvidence(t.Context(), parent)
+		if len(got.SliceVerify) != 20 || got.SliceVerifyOmitted != 1 || len(got.SliceReports) != 21 ||
+			got.SliceReports[20].ChildRunID != last.ID.String() || len(got.SliceReports[20].FixupCounterfactuals) != 1 || len(store.reads) != 21 {
+			t.Fatal("passing cap lost last report or changed verify projection")
+		}
+		for _, n := range store.reads {
+			if n != 1 {
+				t.Fatalf("trace reads=%d, want one", n)
+			}
+		}
+		persona, err := personaprompt.Build(personaprompt.Input{
+			Kind: "implement_review", PersonaName: "correctness",
+			Trigger: prompt.Trigger{GateEvidence: &got, DeltaReReview: true, DiffPatchTruncated: true, DiffPatch: strings.Repeat("+large\n", 20000)},
+			Remit:   repodoc.Document{Path: "review.md", Content: "PERSONA_REMIT"},
+		})
+		for _, needle := range []string{"PERSONA_REMIT", "DELTA re-review", "slice 20 (run " + last.ID.String() + ") reported", "unique.go", "agent claims", "omitted=0 adverse=0"} {
+			if err != nil || !strings.Contains(persona.Prompt, needle) {
+				t.Fatalf("persona lost %q", needle)
+			}
+		}
+	})
 }
