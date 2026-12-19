@@ -43,6 +43,7 @@ var (
 	exampleHeading  = regexp.MustCompile(`(?i)^(?:examples?|sample)(?:$|[.: ])`)
 	slotHeading     = regexp.MustCompile(`(?i)^(?:(?:final )?(?:outcome|vote|review|verdict|result|update)|final decision)$`)
 	listRE          = regexp.MustCompile(`^(?:[-*+]|[0-9]+[.)])[ \t]+`)
+	listLineRE      = regexp.MustCompile("(?m)" + listRE.String())
 	placeholderRE   = regexp.MustCompile(`^(?:_[^_]+_|\*[^*]+\*)$`)
 	// Consume one complete label at a time. Plain Decision without a
 	// separator is a label only when it occupies a whole unit.
@@ -93,19 +94,49 @@ type voteUnit struct {
 	text                               string
 	line                               int
 	labelled, listed, paired, complete bool
+	continuation                       bool
+}
+
+// A prose quotation can itself contain list-like lines. Locate the first
+// visible item, then mask each raw sibling independently so unmatched
+// delimiters cannot pair across items. All offsets remain byte offsets.
+func maskVoteItems(text string) string {
+	clean := masked(text)
+	first := listLineRE.FindStringIndex(clean)
+	if first == nil {
+		return clean
+	}
+	start := first[0]
+	var out strings.Builder
+	out.Grow(len(text))
+	out.WriteString(clean[:start])
+	for _, next := range listLineRE.FindAllStringIndex(text, -1) {
+		if next[0] > start {
+			out.WriteString(masked(text[start:next[0]]))
+			start = next[0]
+		}
+	}
+	out.WriteString(masked(text[start:]))
+	return out.String()
+}
+
+type voteLine struct {
+	rest     []byte
+	indented bool
 }
 
 // Preserve a paragraph until paired code and quotes have been masked. A
 // structural line inside a wrapped span cannot start a new evidence unit.
 type voteStream struct {
 	pending  strings.Builder
-	rest     [][]byte
+	lines    []voteLine
 	labelled bool
 	first    int
 	emit     func(voteUnit)
 }
 
 func (s *voteStream) line(text string, line int, rest []byte) {
+	indented := len(text) != len(strings.TrimLeft(text, " \t"))
 	text = strings.Trim(text, " \t")
 	if text == "" || strings.HasPrefix(text, ">") || placeholderRE.MatchString(text) {
 		s.flush()
@@ -117,7 +148,7 @@ func (s *voteStream) line(text string, line int, rest []byte) {
 		s.pending.WriteByte('\n')
 	}
 	s.pending.WriteString(text)
-	s.rest = append(s.rest, rest)
+	s.lines = append(s.lines, voteLine{rest: rest, indented: indented})
 }
 
 func (s *voteStream) flush() {
@@ -131,7 +162,7 @@ func (s *voteStream) flush() {
 	}
 	start, offset, row, depth := 0, 0, 0, 0
 	listed := false
-	for clean := range strings.SplitSeq(masked(text), "\n") {
+	for clean := range strings.SplitSeq(maskVoteItems(text), "\n") {
 		if clean == "" {
 			break
 		}
@@ -139,7 +170,8 @@ func (s *voteStream) flush() {
 		item := strings.TrimPrefix(clean, listRE.FindString(clean))
 		label := labelRE.FindString(item)
 		marker := strings.EqualFold(item, "**Rejected.**")
-		if item != clean || label != "" || marker || choiceRE.MatchString(item) || detailRE.MatchString(item) {
+		structural := item != clean || label != "" || marker || choiceRE.MatchString(item) || detailRE.MatchString(item)
+		if structural {
 			emit()
 			depth = 0
 		}
@@ -148,13 +180,14 @@ func (s *voteStream) flush() {
 		case label == item:
 			s.labelled = true
 		case marker:
-			paired, complete := optionBlock(s.rest[row])
+			paired, complete := optionBlock(s.lines[row].rest)
 			s.emit(voteUnit{text: raw, line: s.first + row, labelled: s.labelled, listed: listed, paired: paired, complete: complete})
 			s.labelled = false
 		default:
 			if unit.text == "" {
 				start = offset
-				unit = voteUnit{line: s.first + row, labelled: s.labelled, listed: listed}
+				unit = voteUnit{line: s.first + row, labelled: s.labelled, listed: listed,
+					continuation: listed && !structural && s.lines[row].indented}
 				s.labelled = false
 			}
 			unit.text = text[start : offset+len(raw)]
@@ -175,7 +208,7 @@ func (s *voteStream) flush() {
 	}
 	emit()
 	s.pending.Reset()
-	s.rest = nil
+	s.lines = nil
 	s.labelled = false
 }
 

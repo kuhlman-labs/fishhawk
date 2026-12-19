@@ -691,7 +691,8 @@ func (d *decisionRegion) observe(u voteUnit) {
 		d.endParagraph()
 	}
 	choice := choiceRE.MatchString(item)
-	numbered := listed && u.text[0] >= '0' && u.text[0] <= '9'
+	numbered := listed && u.text[0] >= '0' && u.text[0] <= '9' ||
+		d.numbered && u.continuation
 	// Only a mechanism or a described note closing numbered steps can
 	// carry the choice across a styled paragraph.
 	detail := detailRE.FindStringSubmatch(item)
@@ -705,7 +706,11 @@ func (d *decisionRegion) observe(u voteUnit) {
 		v := d.classify(s, u, slot)
 		obs := Observation{Path: d.record.Source.Path, HeadingPath: d.headings, Span: s.span, Form: s.raw, Disposition: v.status, Target: v.target}
 		if v.status == "" {
-			d.preference = preferenceRE.MatchString(s.text) && !s.example()
+			// An isolated alternative consumes the preference, even if its
+			// explanation repeats the preference.
+			d.preference = preferenceRE.MatchString(s.text) && !strings.HasPrefix(s.text, "rejected") &&
+				!s.example() && !s.question &&
+				!qualified(words(s.text)) && !qualified(words(s.detail))
 			if !d.paragraph && !s.example() && !listedOptionRE.MatchString(s.raw) && !u.paired && reversal(words(s.text)) && !strings.HasPrefix(s.text, "rejected") {
 				// A later explicit vote in this paragraph can make a preceding
 				// uncued reversal relevant. Preserve its original file position.

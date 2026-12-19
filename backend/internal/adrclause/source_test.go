@@ -1724,9 +1724,11 @@ func TestUnsupportedOutcomes(t *testing.T) {
 	}
 }
 
+const addendumOptions = "**Rejected.**\n- **Amber lens.** Dim.\n- **Violet filter.** Costly.\n\n**Notes.**\n- **Testing.** Required."
+
 func TestDecisionEvidence(t *testing.T) {
 	const choice = "## Decision addendum\n**Decided: the unit is the fleet.**\n"
-	const options = "**Rejected.**\n- **Amber lens.** Dim.\n- **Violet filter.** Costly.\n\n**Notes.**\n- **Testing.** Required."
+	const options = addendumOptions
 	const pair = "Rejected: a blue lens (dim) and a green lens (bright)."
 	const context = "## Context\n"
 	const date = "## Decision (2026-05-19)\nApproved as drafted.\n"
@@ -1936,21 +1938,105 @@ func TestDecisionEvidence(t *testing.T) {
 	}
 }
 
-func TestOpposedLabelsWithoutBody(t *testing.T) {
-	for _, tc := range []struct{ field, from, to string }{
-		{"h1", "# ADR-003: Pack", "# ADR-003: Other"},
-		{"separator", "Pack\n\n## Context", "Pack\n## Context"},
-	} {
-		t.Run(tc.field, func(t *testing.T) {
+func TestDecisionBoundaries(t *testing.T) {
+	const (
+		accepted = "## Decision\n\nAccepted.\n"
+		transit  = accepted + "### Transit\n"
+		prefer   = "We prefer rail over roads.\n"
+		single   = "Rejected: a brass plate."
+		dash     = "**Blue bus.** Rejected — delays."
+		pair     = "Rejected: a **blue bus** (slow) and a **red tram** (costly)."
+		step     = "## Decision addendum\n\n**Decided: the unit is the fleet.**\n1. Assemble.\n"
+		detail   = "**Lenses — mounting.** Fit the rings.\n" + addendumOptions
+	)
+	vote := func(line int, form string, status decisionrecord.Status, headings ...string) Observation {
+		return Observation{Path: packPath, HeadingPath: headings, Span: Span{line, line}, Form: form, Disposition: status}
+	}
+	a := vote(20, "Accepted.", "accepted", "Decision")
+	r := vote(22, "Rejected.", "rejected", "Decision")
+	choice := vote(20, "**Decided: the unit is the fleet.**", "accepted", "Decision addendum")
+	stale := vote(24, "**Rejected.**", "unknown", "Decision addendum")
+	check := func(name, input string, want expectation, observations ...Observation) {
+		t.Run(name, func(t *testing.T) {
 			files := readExample(t)
-			replaceFile(t, files, packPath, "status: accepted", "status: rejected")
-			replaceFile(t, files, packPath, tc.from, tc.to)
-			r := recordAt(t, bothOrders(t, files), "ADR-003")
-			checkEvidence(t, r, expectation{"opposed labels", "", "unknown", "unknown", true})
-			if r.Source.State != Malformed || !hasFinding(r, tc.field, "invalid_source") || !hasFinding(r, "status", "identity_mismatch") {
-				t.Fatalf("lost boundary or identity finding: %v", r.Findings)
+			replaceFile(t, files, packPath, "## Decision\n\nAccepted.", input+"\n## Decision")
+			record := recordAt(t, bothOrders(t, files), "ADR-003")
+			checkEvidence(t, record, want)
+			if !reflect.DeepEqual(record.Observations, observations) {
+				t.Fatalf("adrclause/README.md Decision evidence: got %+v want %+v", record.Observations, observations)
+			}
+			line := 23 + strings.Count(input, "\n")
+			citation := Citation{RecordID: "ADR-003", ClauseID: "ADR-003.pack", Path: packPath, Revision: exampleCommit,
+				HeadingPath: []string{"Decision", "Amendment"}, Span: Span{line, line},
+				Quote: "- **Storage.** Pack records together using the encoding from ADR-001."}
+			if !record.Valid || !reflect.DeepEqual(record.Selectors[citation.ClauseID], Selection{Count: 1, Valid: true, Citation: &citation}) {
+				t.Fatalf("independent citation %+v, findings %v", record.Selectors, record.Findings)
 			}
 		})
+	}
+	check("apostrophes", accepted+"- Ship in the '90s style.\n- Rejected.\n- Don't wait.", disagreement, a, r)
+	check("ticks", accepted+"- Text `open\n- Rejected.\n- Close` here.", disagreement, a, r)
+	check("quoted siblings", accepted+"1. Text “open\n2. Rejected.\n3. Close” here.", disagreement, a, r)
+	check("quoted prose", accepted+"Text “open\n- Rejected.\nClose” here.", opaque, a)
+	check("prose before list", accepted+"Text “open\n- Rejected.\nClose” here.\n- First item.", opaque, a)
+	check("within siblings", accepted+"- Text “open\n  **Rejected.**\n  Close” here.\n- Rejected.", disagreement, a, vote(24, "Rejected.", "rejected", "Decision"))
+	check("item quote", accepted+"- Text “open\n  Final vote:\n  **Rejected.**\n  Close” here.", opaque, a)
+	check("item code", accepted+"- Text ``open `\n  **Rejected.**\n  Vote: Rejected.\n  Close`` here.", opaque, a)
+	check("empty pending", accepted+"### Final vote (panel):\n\nUnclear.", affirmative, a)
+	check("bare emphasis", accepted+"**\n- Rejected.", disagreement, a, r)
+	check("depth reset", accepted+"Aside (\nFinal vote:\nRejected.\nOrdinary.", disagreement, a, vote(23, "Rejected.", "rejected", "Decision"))
+	for _, form := range []string{single, "- " + dash, pair} {
+		u := vote(23, strings.TrimPrefix(form, "- "), "unknown", "Decision", "Transit")
+		check("question/"+form, transit+"Do we prefer rail over roads?\n"+form, localHold, a, u)
+		check("qualified/"+form, transit+"We prefer rail over roads if funded.\n"+form, localHold, a, u)
+		check("affirmative/"+form, transit+prefer+form, isolated, a)
+	}
+	check("styled qualification", transit+"**Pending review.** "+prefer+single, localHold, a, vote(23, single, "unknown", "Decision", "Transit"))
+	check("consumed", transit+prefer+"- "+dash+"\n- "+single, localHold, a, vote(24, single, "unknown", "Decision", "Transit"))
+	check("no renewal", transit+prefer+"- **Blue bus.** Rejected — we prefer speed over cost.\n- "+single, localHold, a, vote(24, single, "unknown", "Decision", "Transit"))
+	check("continued step", step+"   Verify.\n"+detail, isolated, choice)
+	check("listed affirmation", step+"   Accepted.\n"+detail, isolated, choice)
+	check("unnumbered", strings.Replace(step, "1. Assemble.", "- **Mechanism.** Assemble.", 1)+"   Verify.\n"+detail, localHold, choice, stale)
+	check("styled interruption", step+"   **Discussion.** Another topic.\n"+detail, localHold, choice, stale)
+	check("after blank", step+"\n   Verify.\n"+detail, localHold, choice, vote(25, "**Rejected.**", "unknown", "Decision addendum"))
+	check("interrupted step", step+"Another topic.\n"+detail, localHold, choice, stale)
+	check("new item", step+"   - Another topic.\n"+detail, localHold, choice, stale)
+}
+
+func TestOpposedLabelsWithoutBody(t *testing.T) {
+	for _, tc := range []struct{ name, field, detail, from, to string }{
+		{"h1", "h1", "expected record H1 after front matter", "# ADR-003: Pack", "# ADR-003: Other"},
+		{"separator", "separator", "expected blank line after H1", "Pack\n\n## Context", "Pack\n## Context"},
+		{"empty", "separator", "empty record body", "", " \n"},
+	} {
+		for _, opposed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/opposed=%t", tc.name, opposed), func(t *testing.T) {
+				files := readExample(t)
+				if opposed {
+					replaceFile(t, files, packPath, "status: accepted", "status: rejected")
+				}
+				from := tc.from
+				if from == "" {
+					_, from, _ = strings.Cut(string(files[packPath]), "Pack\n\n")
+				}
+				replaceFile(t, files, packPath, from, tc.to)
+				archive := bothOrders(t, files)
+				r := recordAt(t, archive, "ADR-003")
+				checkEvidence(t, r, expectation{"body unavailable", "", "unknown", "unknown", opposed})
+				invalid := ReasonSet{{"invalid_source", "ADR-003"}: {}}
+				boundary := Finding{RecordID: "ADR-003", Field: tc.field, Detail: tc.detail, Markers: Markers{Incomplete: invalid}}
+				if r.Valid || r.Source.State != Malformed || r.Source.Detail != tc.detail || !slices.ContainsFunc(r.Findings, func(f Finding) bool { return reflect.DeepEqual(f, boundary) }) {
+					t.Fatalf("adrclause/README.md Results and limits: lost boundary %+v in %v", boundary, r.Findings)
+				}
+				if hasFinding(r, "status", "identity_mismatch") != opposed || hasFinding(r, "status", "invalid_source") != opposed {
+					t.Fatalf("wrong label findings %v", r.Findings)
+				}
+				c := recordAt(t, archive, "ADR-001").Selectors["ADR-001.store"].Citation
+				if c == nil || c.Revision != exampleCommit || c.Span != (Span{24, 25}) || c.Path != "policy/log/001-store.md" {
+					t.Fatalf("independent store citation %+v", c)
+				}
+			})
+		}
 	}
 }
 

@@ -100,7 +100,10 @@ result fields are unknown.
 4. Ignore paired straight and curly quotations, inline code, block quotes,
    backtick and tilde fences, whole-line single italic placeholders,
    Example, Examples and Sample sections and example-labelled statements,
-   including “For example,”. Paired spans hide wrapped labels and markers.
+   including “For example,”. Paired spans hide wrapped labels and markers
+   within a paragraph or item. A quotation in prose can include a line
+   resembling a bullet. Once a list starts outside the span, each sibling
+   starts fresh, so quotes and backticks cannot hide a later item's vote.
    Inline code closes on an equal-length backtick run. A fence closes with
    the same character, at least the opening length and no info string.
    An unclosed fence lasts to EOF. Keep unquoted residue separate.
@@ -148,9 +151,12 @@ with parenthesized descriptions joined by “and” or “, and” (including
 “and no …”). A reuse option names one inline-code artifact with up to two
 descriptive words. Generic discussion and rationale sections do not
 establish this context. Paired bold names, a single two-word name and a
-listed bold name with a dash explanation also require a preceding
-“prefer … over …” in the same subsection. A question or an unquoted
-qualification in the name or payload yields U even for a structural
+listed bold name with a dash explanation require an unqualified,
+non-question “prefer … over …” immediately before them in the same
+subsection. Only the next statement can use that preference. A second
+such bullet without its own preference yields U, even if the first
+bullet repeats the preference in its explanation. A question or an
+unquoted qualification in the name or payload yields U even for a structural
 alternative. Quoted text and inline code stay opaque. A generic
 “Rejected because it …” bullet in a subordinate section is U.
 
@@ -159,7 +165,9 @@ a labelled Mechanism or numbered details, then a bold standalone Rejected
 marker, two adjacent distinct named bold alternatives with descriptions,
 a blank, a bold section label and another described item. Inspect the
 intervening text and bullet payloads. A bold label with a dash description
-can close numbered steps. Changing section, interrupting the
+can close numbered steps. Indented prose after a hard stop in a numbered
+item remains part of that step. A new bullet or independent paragraph
+interrupts it. Changing section, interrupting the
 choice or withdrawing it invalidates this reading. Broken or ambiguous
 alternatives and option shapes in slots yield U. Explicit labels and
 genuine rejections followed by reasons remain binding. Options never grant A.
@@ -179,7 +187,9 @@ A readable but unresolved status adds incomplete `status_uncertain` keyed
 by record ID. Incompatible votes, opposed known labels, explicit opposition
 to either known label after succession handling or a conflicting S target
 also add conflict `decision_conflict` keyed by ID. U never erases conflict.
-Opposed known labels still conflict if the H1 or separator is malformed.
+A malformed H1 or separator or an empty body leaves `invalid_source`
+and `status_uncertain` even when known labels agree. Opposed known
+labels also retain `identity_mismatch` and `decision_conflict`.
 A missing or unknown label does not oppose a vote. Compare these causes
 separately from `invalid_source`, `identity_mismatch`, `copy_mismatch`,
 `metadata_malformed`, `metadata_multiple`, `metadata_uncertain` and
@@ -215,7 +225,7 @@ Run from the repository root.
 
 ```sh
 scripts/test single -count=1 ./backend/internal/adrclause/
-scripts/test single -count=1 -run '^Test(DecisionAlternatives|DecisionHolds|DecisionEvidence|DecisionCopies|DecisionWarnings|ConditionalAcceptance|UnsupportedOutcomes|VoteBoundaries)$' ./backend/internal/adrclause/
+scripts/test single -count=1 -run '^Test(DecisionAlternatives|DecisionHolds|DecisionEvidence|DecisionBoundaries|OpposedLabelsWithoutBody|DecisionCopies|DecisionWarnings|ConditionalAcceptance|UnsupportedOutcomes|VoteBoundaries)$' ./backend/internal/adrclause/
 scripts/test single -count=1 -v -run '^TestLegacyArchive$' ./backend/internal/adrclause/
 ```
 
