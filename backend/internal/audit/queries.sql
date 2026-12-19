@@ -107,3 +107,54 @@ SELECT * FROM audit_entries
    AND (sqlc.narg(account_id)::uuid IS NULL OR account_id = sqlc.narg(account_id)::uuid OR account_id IS NULL)
  ORDER BY ts DESC, id DESC
  LIMIT sqlc.narg(row_limit)::int;
+
+-- name: InsertChildPREvidence :one
+-- An upload supplies the observed pair. A checkpoint or push without
+-- confirmed provenance supplies neither hash. A confirmed report names the
+-- exact upload or served row and must match its complete pair and attempt.
+INSERT INTO child_pr_evidence (
+    entry_id, entry_hash, run_id, stage_id, account_id, role, attempt,
+    parent_id, upload_entry_id, upload_attempt, bundle_sha256, body_sha256
+)
+SELECT a.id, a.entry_hash, a.run_id, a.stage_id, a.account_id, a.role,
+       sqlc.arg(attempt)::text, sqlc.narg(parent_id)::uuid,
+       CASE WHEN p.role = 'upload' THEN p.entry_id ELSE p.upload_entry_id END,
+       CASE WHEN p.role = 'upload' THEN p.attempt ELSE p.upload_attempt END,
+       sqlc.narg(bundle_sha256)::bytea, sqlc.narg(body_sha256)::bytea
+FROM child_pr_sources a
+LEFT JOIN child_pr_bindings p ON p.id = sqlc.narg(parent_id)
+WHERE a.id = sqlc.arg(entry_id)::uuid AND a.entry_hash = sqlc.arg(entry_hash)::text
+  AND a.run_id = sqlc.arg(run_id)::uuid AND a.stage_id = sqlc.arg(stage_id)::uuid
+  AND a.role = sqlc.arg(role)::text
+  AND CASE WHEN a.role = 'upload' THEN a.content_hash = encode(sqlc.narg(bundle_sha256), 'hex')
+           WHEN sqlc.narg(parent_id) IS NULL THEN true
+           ELSE p.role = sqlc.arg(parent_role)::text AND p.role IN ('upload', 'served')
+            AND p.stage_id = a.stage_id
+            AND p.attempt = sqlc.arg(attempt)
+            AND p.bundle_sha256 = sqlc.narg(bundle_sha256)
+            AND p.body_sha256 = sqlc.narg(body_sha256)
+      END
+RETURNING *;
+
+-- name: ServeChildPRCheckpoint :one
+-- Reuse the checkpoint anchor. Only the consuming attempt is new.
+INSERT INTO child_pr_evidence (
+    entry_id, entry_hash, run_id, stage_id, account_id, role, attempt,
+    parent_id, upload_entry_id, upload_attempt, bundle_sha256, body_sha256
+)
+SELECT p.entry_id, p.entry_hash, p.run_id, p.stage_id, p.account_id, 'served',
+       sqlc.arg(attempt)::text, p.id, p.upload_entry_id, p.upload_attempt,
+       p.bundle_sha256, p.body_sha256
+FROM child_pr_bindings p
+WHERE p.entry_id = sqlc.arg(entry_id)::uuid AND p.entry_hash = sqlc.arg(entry_hash)::text
+  AND p.run_id = sqlc.arg(run_id)::uuid AND p.stage_id = sqlc.arg(stage_id)::uuid
+  AND p.role = 'checkpoint' AND p.attempt <> sqlc.arg(attempt)
+RETURNING *;
+
+-- name: GetChildPREvidence :one
+-- The caller selects the authoritative audit entry first. No search by
+-- head or stage and no fallback to an older association.
+SELECT * FROM child_pr_bindings e
+WHERE e.entry_id = sqlc.arg(entry_id)::uuid AND e.entry_hash = sqlc.arg(entry_hash)::text
+  AND e.run_id = sqlc.arg(run_id)::uuid AND e.stage_id = sqlc.arg(stage_id)::uuid
+  AND e.role = sqlc.arg(role)::text AND e.attempt = sqlc.arg(attempt)::text;
