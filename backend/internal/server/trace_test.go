@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,22 +25,27 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auditcheckpublisher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auditcomplete"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/bundle"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionindex"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/fixupobligation"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/policy"
@@ -11529,6 +11535,107 @@ func TestCounterfactualsWireToPrompt_OlderBundleNoKind_RowUnchanged(t *testing.T
 // The parent is dispatched with a NIL GateEvidence, exactly as
 // DispatchConsolidatedReview does — that nil is the defect this closes.
 func TestRunImplementReviews_DecomposedParentPromptCarriesPerSliceVerify(t *testing.T) {
+	for _, mode := range []string{"first", "fixup", "fanIn", "persona"} {
+		t.Run(mode, func(t *testing.T) {
+			std, persona := approvingFake(), approvingFake()
+			spec := personaSpec(personaSpecOpts{})
+			if mode == "persona" {
+				spec = personaSpec(personaSpecOpts{attachOn: "implement"})
+			}
+			s, au, parent, stage, _ := personaImplRun(t, spec, std, persona, "codex/"+personaAgentModel)
+			repo := s.cfg.RunRepo.(*orchestratorRepo)
+			store := &reportTraceReads{&hashKeyedTraceStore{bodies: map[string][]byte{}}, map[uuid.UUID]int{}}
+			s.cfg.TraceStore = store
+			var late *run.Run
+			for i := 0; i < 22; i++ {
+				child := repo.seedDecomposedChild(parent.ID, i, run.StateSucceeded)
+				st := repo.seedStage(child.ID, 1, run.StageStateSucceeded)
+				st.Type = run.StageTypeImplement
+				gate := passingSliceGate
+				if i >= 10 {
+					var claims []string
+					for j := 0; j < 20; j++ {
+						claims = append(claims, fmt.Sprintf(`{"control_path":"f%02d","kind":"production","observed":"green","restored":%t,"record":"PRIVATE_RECORD"}`, j, i != 21 || j != 0))
+					}
+					gate = `{"fixup_counterfactuals":[` + strings.Join(claims, ",") + "]," + gate[1:]
+				}
+				raw := fmt.Sprintf(`{"seq":1,"kind":"manifest","data":{"bundle_schema":"v1","run_id":"%s"}}
+{"seq":2,"kind":"gate_evidence","data":%s}
+{"seq":3,"kind":"child_pr_body","data":{"body":"PRIVATE_DRAFT"}}
+{"seq":4,"kind":"trailer","data":{}}
+`, child.ID, gate)
+				gz := gzipJSONL(t, raw)
+				hash := fmt.Sprintf("%x", sha256.Sum256(gz))
+				store.bodies[hash] = gz
+				au.seeded = append(au.seeded, makeTraceUploadedEntry(t, int64(i+1), child.ID, st.ID, "redacted", hash))
+				late = child
+			}
+			missing := repo.seedDecomposedChild(parent.ID, 22, run.StateSucceeded)
+			source := reviewRoundSource{Origin: reviewRoundOriginConsolidated, BaseSHA: "main"}
+			var ev *prompt.GateEvidence
+			switch mode {
+			case "fanIn":
+				ev = &prompt.GateEvidence{}
+				seedHeadEntry(au, parent.ID, &stage.ID, CategoryMergeCandidateVerified, 30, map[string]any{
+					"head_sha": fanInHead, "result": "passed", "verify_command": "parent-fan-in", "output_tail": fanInTailSentinel,
+				})
+			case "fixup":
+				source.Origin = reviewRoundOriginFixupPush
+				ev = &prompt.GateEvidence{VerifyEvidenceUnavailableReason: "trace_list_failed"}
+			}
+			diff := reviewInjectionDiff()
+			diff.PatchTruncated = true
+			diff.Patch = strings.Repeat("+ordinary change\n", 17000)
+			ctx := withReviewRoundSource(t.Context(), source)
+			if s.runImplementReviews(ctx, parent.ID, stage.ID, diff, nil, fanInHead, ev) {
+				t.Fatal("approving reviewers gated parent")
+			}
+			if mode == "fixup" && ev.VerifyEvidenceUnavailableReason != "trace_list_failed" {
+				t.Fatal("prior parent gap overwritten")
+			}
+			if len(store.reads) != 22 {
+				t.Fatalf("children fetched=%d", len(store.reads))
+			}
+			for _, n := range store.reads {
+				if n != 1 {
+					t.Fatalf("reads per child=%d", n)
+				}
+			}
+			delivered := reviewerCalls(std)
+			if mode == "persona" {
+				calls := reviewerCalls(persona)
+				if len(calls) != 1 || !strings.Contains(calls[0], personaRemitBody) {
+					t.Fatal("persona prompt missing")
+				}
+				delivered = append(delivered, calls...)
+			}
+			if len(reviewerCalls(std)) != 1 {
+				t.Fatal("standard reviewer missed dispatch")
+			}
+			for _, got := range delivered {
+				for _, want := range []string{
+					"THE DIFF BELOW IS TRUNCATED", "3 further slice(s) are omitted",
+					"unwitnessed agent claims, separate from runner measurements", "gate_evidence.data.fixup_counterfactuals",
+					"Slices=23 omitted=141 adverse=141 repeats=0",
+					"slice 22 (run " + missing.ID.String() + ") child_has_no_implement_stage",
+					"slice 21 (run " + late.ID.String()[:8] + ") kind=production observed=green restored=false path=`f00`",
+				} {
+					if !strings.Contains(got, want) {
+						t.Errorf("delivered prompt missing %q (review.md, prompt/README.md)", want)
+					}
+				}
+				for _, forbidden := range []string{"PRIVATE_DRAFT", "PRIVATE_RECORD", "PASSED_TAIL_SENTINEL", "child_pr_body"} {
+					if strings.Contains(got, forbidden) {
+						t.Fatal("private text or passing tail reached reviewer")
+					}
+				}
+				if mode == "fanIn" && (!strings.Contains(got, fanInTailSentinel) || !strings.Contains(got, "command: parent-fan-in") || ev.VerifyEvidenceUnavailableReason != "") {
+					t.Fatal("lost parent verify precedence")
+				}
+			}
+		})
+	}
+
 	reviewer := &fakePlanReviewer{
 		verdict: &planreview.ReviewVerdict{Verdict: planreview.VerdictApprove},
 		model:   "claude-opus-4-7",
@@ -17283,4 +17390,1100 @@ func TestShipTrace_MissingOrUnreadableStageRefused(t *testing.T) {
 			t.Errorf("expected zero side effects; ts=%+v audit=%d", ts.last, len(au.appended))
 		}
 	})
+}
+
+// The HTTP fixture consumes the runner's actual compressed bytes and
+// signature. Only the non-wire report input is constructed here.
+type tracePRFixture struct {
+	Run       uuid.UUID `json:"run_id"`
+	Stage     uuid.UUID `json:"stage_id"`
+	A         time.Time `json:"attempt_a"`
+	B         time.Time `json:"attempt_b"`
+	C         time.Time `json:"attempt_c"`
+	Seed      string    `json:"seed_hex"`
+	Signature string    `json:"trace_signature"`
+	Gzip      []byte    `json:"bundle_gzip"`
+	Baseline  []byte    `json:"baseline_gzip"`
+	Hash      string    `json:"bundle_sha256"`
+	Digest    string    `json:"body_sha256"`
+	Head      string    `json:"head_sha"`
+	Base      string    `json:"base_sha"`
+	Tree      string    `json:"tree_sha"`
+	Branch    string
+	Receipt   string
+	server    *Server
+	pool      *pgxpool.Pool
+	stage     *run.Stage
+	store     *tracePRStore
+}
+
+type tracePRStore struct {
+	*traceStoreFake
+	getErr  error
+	readErr error
+	reads   []tracestore.BundleRef
+}
+
+func (s *tracePRStore) Get(_ context.Context, ref tracestore.BundleRef) (io.ReadCloser, error) {
+	s.reads = append(s.reads, ref)
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	if len(s.reads) > 1 {
+		return nil, errors.New("object changed between reads")
+	}
+	var r io.Reader = bytes.NewReader(s.body)
+	if s.readErr != nil {
+		r = io.MultiReader(r, iotest.ErrReader(s.readErr))
+	}
+	return io.NopCloser(r), nil
+}
+
+func newTracePR(t *testing.T, wrapped bool) *tracePRFixture {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "child_pr_handoff.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := new(tracePRFixture)
+	if err = json.Unmarshal(data, f); err != nil {
+		t.Fatal(err)
+	}
+	f.pool = pgtest.NewPool(t)
+	f.exec(t, `INSERT INTO runs(id,repo,workflow_id,workflow_sha,trigger_source,decomposed_from,slice_index)
+	VALUES ($1,'example/handoff','wf','sha','cli',NULL,NULL), ($2,'example/handoff','wf','sha','cli',$1,0)`, uuid.New(), f.Run)
+	f.exec(t, `INSERT INTO stages(id,run_id,sequence,stage_type,executor_kind,executor_ref,state,dispatched_at)
+	VALUES ($1,$2,0,'implement','agent','claude-code','running',$3)`, f.Stage, f.Run, f.A)
+	repo := audit.NewPostgresRepository(f.pool)
+	if wrapped {
+		repo, err = decisionindex.NewIndexingRepository(repo, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed, err := hex.DecodeString(f.Seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf := newSigningFake()
+	sf.keys[f.Run] = ed25519.NewKeyFromSeed(seed)
+	f.store = &tracePRStore{traceStoreFake: newTraceStoreFake()}
+	f.server = New(Config{RunRepo: run.NewPostgresRepository(f.pool), SigningRepo: sf, TraceStore: f.store, AuditRepo: repo})
+	f.stage, err = f.server.cfg.RunRepo.GetStage(t.Context(), f.Stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *tracePRFixture) exec(t *testing.T, sql string, args ...any) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), sql, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *tracePRFixture) entries(t *testing.T, category string) []*audit.Entry {
+	t.Helper()
+	rows, err := f.server.cfg.AuditRepo.ListForRunByCategory(t.Context(), f.Run, category)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func (f *tracePRFixture) upload(t *testing.T) *audit.Entry {
+	t.Helper()
+	w := shipRequest(t, f.server, f.Run, f.Stage, "redacted", nil, f.Gzip, f.Signature)
+	if w.Code != 202 || w.Body.String() != f.Receipt || fmt.Sprintf("%x", sha256.Sum256(f.store.body)) != f.Hash {
+		t.Fatalf("signed upload status %d or receipt mismatch", w.Code)
+	}
+	rows := f.entries(t, "trace_uploaded")
+	if len(rows) == 0 {
+		t.Fatal("upload not committed")
+	}
+	return rows[len(rows)-1]
+}
+
+func (f *tracePRFixture) append(t *testing.T, category string, payload any) *audit.Entry {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := f.server.cfg.AuditRepo.AppendChained(t.Context(), audit.ChainAppendParams{
+		RunID: f.Run, StageID: &f.Stage, Timestamp: time.Now().UTC(), Category: category, Payload: raw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func (f *tracePRFixture) report() childPRReport {
+	return childPRReport{Signed: true, RunID: f.Run, StageID: f.Stage, Attempt: run.StageAttemptToken(f.stage.DispatchedAt), TraceAttempt: f.A.Format(time.RFC3339Nano),
+		Branch: f.Branch, HeadSHA: f.Head, BaseSHA: f.Base, VerifiedTreeSHA: f.Tree, Copy: "matched", BundleSHA256: f.Hash, BodySHA256: f.Digest}
+}
+
+func (f *tracePRFixture) push(t *testing.T) *audit.Entry {
+	return f.append(t, "child_pushed", map[string]any{"branch": f.Branch, "head_sha": f.Head, "base_sha": f.Base, "auth_method": "ed25519"})
+}
+
+func (f *tracePRFixture) checkpoint(t *testing.T) *audit.Entry {
+	return f.append(t, CategoryPushResumeCheckpoint, map[string]any{"resume_kind": "push", "push_checkpoint": map[string]string{
+		"branch": f.Branch, "head_sha": f.Head, "base_sha": f.Base, "verified_tree_sha": f.Tree,
+	}})
+}
+
+func (f *tracePRFixture) assertRows(t *testing.T, e *audit.Entry, role string, want int) {
+	t.Helper()
+	var n int
+	if err := f.pool.QueryRow(t.Context(), "SELECT count(*) FROM child_pr_evidence WHERE entry_id=$1 AND role=$2", e.ID, role).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != want {
+		t.Fatalf("%s associations=%d want %d", role, n, want)
+	}
+}
+
+func (f *tracePRFixture) binding(t *testing.T, e *audit.Entry, role string) auditdb.ChildPrBinding {
+	t.Helper()
+	b, err := auditdb.New(f.pool).GetChildPREvidence(t.Context(), auditdb.GetChildPREvidenceParams{
+		EntryID: e.ID, EntryHash: e.EntryHash, RunID: f.Run, StageID: f.Stage, Role: role, Attempt: run.StageAttemptToken(f.stage.DispatchedAt),
+	})
+	if err != nil {
+		t.Fatalf("%s binding: %v", role, err)
+	}
+	if hex.EncodeToString(b.BundleSha256) != f.Hash || hex.EncodeToString(b.BodySha256) != f.Digest {
+		t.Fatalf("wrong %s comparison pair", role)
+	}
+	return b
+}
+
+func (f *tracePRFixture) trackInserts(t *testing.T) {
+	t.Helper()
+	// Even a query rejected by 0135 executes the statement trigger.
+	// Catch masked guard deletions as well as committed associations.
+	f.exec(t, `CREATE SEQUENCE private_attempts;
+				CREATE FUNCTION count_private_attempts() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN PERFORM nextval('private_attempts'); RETURN NULL; END $$;
+				CREATE TRIGGER count_private_attempts BEFORE INSERT ON child_pr_evidence
+				FOR EACH STATEMENT EXECUTE FUNCTION count_private_attempts()`)
+}
+
+func (f *tracePRFixture) assertInsert(t *testing.T, want bool) {
+	t.Helper()
+	var attempted bool
+	if err := f.pool.QueryRow(t.Context(), "SELECT is_called FROM private_attempts").Scan(&attempted); err != nil {
+		t.Fatal(err)
+	}
+	if attempted != want {
+		t.Fatalf("private insert attempted=%t", attempted)
+	}
+}
+
+type tracePRNoProofRepo struct {
+	audit.Repository
+	calls int
+}
+
+func (r *tracePRNoProofRepo) ListForRunByCategory(ctx context.Context, id uuid.UUID, cat string) ([]*audit.Entry, error) {
+	r.calls++
+	return r.Repository.ListForRunByCategory(ctx, id, cat)
+}
+
+func TestChildPRProofLifecycle(t *testing.T) {
+	for _, name := range []string{"direct", "wrapped"} {
+		t.Run(name, func(t *testing.T) {
+			f := newTracePR(t, name == "wrapped")
+			e := f.upload(t)
+			f.binding(t, e, "upload")
+			push := f.push(t)
+			f.server.recordChildPRReport(t.Context(), f.stage, push, f.report())
+			b := f.binding(t, push, "pushed")
+			if b.UploadEntryID == nil || *b.UploadEntryID != e.ID || b.UploadAttempt == nil || *b.UploadAttempt != b.Attempt {
+				t.Fatal("origin lost")
+			}
+			f.upload(t)
+			f.server.recordChildPRReport(t.Context(), f.stage, push, f.report())
+			if f.binding(t, push, "pushed").ID != b.ID {
+				t.Fatal("replay replaced proof")
+			}
+		})
+	}
+	t.Run("resume", func(t *testing.T) {
+		f := newTracePR(t, true)
+		e := f.upload(t)
+		cp := f.checkpoint(t)
+		f.server.recordChildPRReport(t.Context(), f.stage, cp, f.report())
+		f.binding(t, cp, "checkpoint")
+		for _, dispatch := range []*time.Time{&f.B, &f.C} {
+			f.stage.DispatchedAt = dispatch
+			f.exec(t, "UPDATE stages SET dispatched_at=$1 WHERE id=$2", dispatch, f.Stage)
+			f.server.bindChildPRCheckpoint(t.Context(), f.stage, cp)
+			served := f.binding(t, cp, "served")
+			p := f.report()
+			p.Served, p.TraceAttempt, p.BundleSHA256, p.BodySHA256, p.Copy = cp, "", "", "", "unknown"
+			if dispatch == &f.B {
+				other := f.checkpoint(t)
+				f.server.recordChildPRReport(t.Context(), f.stage, other, p)
+				f.server.bindChildPRCheckpoint(t.Context(), f.stage, other)
+				f.assertRows(t, other, "served", 0)
+				cp = other
+				continue
+			}
+			push := f.push(t)
+			f.server.recordChildPRReport(t.Context(), f.stage, push, p)
+			final := f.binding(t, push, "pushed")
+			if final.ParentID == nil || *final.ParentID != served.ID || final.UploadEntryID == nil || *final.UploadEntryID != e.ID ||
+				final.UploadAttempt == nil || *final.UploadAttempt != run.StageAttemptToken(&f.A) || final.Attempt != run.StageAttemptToken(&f.C) {
+				t.Fatal("resume did not preserve distinct attempts and origin")
+			}
+			if f.server.childPRRecovery(t.Context(), push) != orchestrator.ChildPRVerified {
+				t.Fatal("resumed recovery not verified")
+			}
+		}
+	})
+	t.Run("finalFailure", func(t *testing.T) {
+		f := newTracePR(t, true)
+		f.upload(t)
+		f.exec(t, "ALTER TABLE child_pr_evidence ADD CHECK(role <> 'pushed')")
+		push := f.push(t)
+		var log bytes.Buffer
+		f.server.cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+		f.server.recordChildPRReport(t.Context(), f.stage, push, f.report())
+		f.assertRows(t, push, "pushed", 0)
+		if got := f.server.childPRRecovery(t.Context(), push); got != "unknown" || len(f.entries(t, "child_pushed")) != 1 {
+			t.Fatalf("private failure changed success or recovery=%s", got)
+		}
+		if !strings.Contains(log.String(), "association not recorded") || strings.Contains(log.String(), f.Hash) || strings.Contains(log.String(), f.Digest) || strings.Contains(log.String(), f.report().Attempt) {
+			t.Fatal("missing or unsafe insert diagnostic")
+		}
+	})
+	t.Run("hashless", func(t *testing.T) {
+		f := newTracePR(t, false)
+		f.upload(t)
+		cp := f.checkpoint(t)
+		p := f.report()
+		p.Copy, p.TraceAttempt, p.BundleSHA256, p.BodySHA256 = "unknown", "", "", ""
+		f.server.recordChildPRReport(t.Context(), f.stage, cp, p)
+		f.stage.DispatchedAt = &f.B
+		f.server.bindChildPRCheckpoint(t.Context(), f.stage, cp)
+		f.assertRows(t, cp, "served", 1)
+		p.Served, p.Attempt = cp, run.StageAttemptToken(&f.B)
+		push := f.push(t)
+		f.server.recordChildPRReport(t.Context(), f.stage, push, p)
+		f.assertRows(t, push, "pushed", 1)
+		f.exec(t, "UPDATE stages SET dispatched_at=$1 WHERE id=$2", f.B, f.Stage)
+		if got := f.server.childPRRecovery(t.Context(), push); got != "unknown" || len(f.store.reads) > 0 {
+			t.Fatalf("hashless recovery=%s", got)
+		}
+	})
+	t.Run("checkpointMismatch", func(t *testing.T) {
+		f := newTracePR(t, false)
+		f.upload(t)
+		cp := f.checkpoint(t)
+		p := f.report()
+		p.VerifiedTreeSHA = f.Head
+		f.server.recordChildPRReport(t.Context(), f.stage, cp, p)
+		f.assertRows(t, cp, "checkpoint", 0)
+	})
+	t.Run("unbound", func(t *testing.T) {
+		f := newTracePR(t, false)
+		cp := f.checkpoint(t)
+		p := f.report()
+		f.server.recordChildPRReport(t.Context(), f.stage, cp, p)
+		f.assertRows(t, cp, "checkpoint", 0)
+		f.stage.DispatchedAt = &f.B
+		var log bytes.Buffer
+		f.server.cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+		f.server.bindChildPRCheckpoint(t.Context(), f.stage, cp)
+		f.assertRows(t, cp, "served", 0)
+		if !strings.Contains(log.String(), "association not served") || strings.Contains(log.String(), f.report().Attempt) {
+			t.Fatal("missing or unsafe dispatch diagnostic")
+		}
+	})
+	t.Run("invalidDispatch", func(t *testing.T) {
+		f := newTracePR(t, false)
+		cp := f.checkpoint(t)
+		f.trackInserts(t)
+		f.stage.DispatchedAt = nil
+		f.server.bindChildPRCheckpoint(t.Context(), f.stage, cp)
+		f.stage.DispatchedAt = &f.B
+		f.server.bindChildPRCheckpoint(t.Context(), f.stage, nil)
+		f.server.recordChildPRUpload(t.Context(), f.stage, nil, f.Hash, f.Gzip)
+		f.assertInsert(t, false)
+	})
+	t.Run("report", func(t *testing.T) {
+		f := newTracePR(t, false)
+		f.upload(t)
+		f.trackInserts(t)
+		for _, name := range []string{
+			"unsigned", "child", "stage", "attempt", "origin", "branch", "head", "base", "hash", "bundle", "body",
+			"missingBundle", "missingDigest", "upperBundle", "upperDigest", "wrongAuth", "blankBranch", "invalidHead",
+			"invalidBase", "malformed", "copyUnknown", "noEntry", "noStore", "newerUpload", "noBinding", "emptyAttempt",
+		} {
+			t.Run(name, func(t *testing.T) {
+				p := f.report()
+				e := f.push(t)
+				reported := e
+				switch name {
+				case "unsigned":
+					p.Signed = false
+				case "child":
+					p.RunID = uuid.New()
+				case "stage":
+					p.StageID = uuid.New()
+				case "attempt":
+					p.Attempt = run.StageAttemptToken(&f.B)
+					p.TraceAttempt = p.Attempt
+				case "origin":
+					p.TraceAttempt = run.StageAttemptToken(&f.B)
+				case "branch":
+					p.Branch += "x"
+				case "head":
+					p.HeadSHA = f.Tree
+				case "base":
+					p.BaseSHA = f.Tree
+				case "hash":
+					e.EntryHash = strings.Repeat("e", 64)
+				case "bundle":
+					p.BundleSHA256 = f.Digest
+				case "body":
+					p.BodySHA256 = f.Hash
+				case "missingBundle":
+					p.BundleSHA256 = ""
+				case "missingDigest":
+					p.BodySHA256 = ""
+				case "upperBundle":
+					p.BundleSHA256 = strings.ToUpper(f.Hash)
+				case "upperDigest":
+					p.BodySHA256 = strings.ToUpper(f.Digest)
+				case "wrongAuth", "blankBranch", "invalidHead", "invalidBase":
+					method := "ed25519"
+					switch name {
+					case "wrongAuth":
+						method = "bearer"
+					case "blankBranch":
+						p.Branch = " "
+					case "invalidHead":
+						p.HeadSHA = "bad"
+					case "invalidBase":
+						p.BaseSHA = "bad"
+					}
+					e = f.append(t, "child_pushed", map[string]string{"auth_method": method, "branch": p.Branch, "head_sha": p.HeadSHA, "base_sha": p.BaseSHA})
+					reported = e
+				case "malformed":
+					// A type error leaves all coordinates populated. A second
+					// equality check cannot mask a missing decode check.
+					e.Payload = append(e.Payload[:len(e.Payload)-1], `, "pr_body_trace_unavailable": 1}`...)
+				case "copyUnknown":
+					p.Copy = "unknown"
+				case "noEntry":
+					reported = nil
+				case "noStore":
+					repo := f.server.cfg.AuditRepo
+					spy := &tracePRNoProofRepo{Repository: newAuditFake()}
+					f.server.cfg.AuditRepo = spy
+					defer func() {
+						f.server.cfg.AuditRepo = repo
+						if spy.calls != 0 {
+							t.Fatal("report searched audit without private storage")
+						}
+					}()
+				case "newerUpload":
+					f.upload(t)
+				case "emptyAttempt":
+					defer func() { f.stage.DispatchedAt = &f.A }()
+					f.stage.DispatchedAt = nil
+					p.Copy, p.Attempt, p.TraceAttempt = "unknown", "", ""
+				case "noBinding":
+					defer func() { f.stage.DispatchedAt = &f.A }()
+					f.stage.DispatchedAt = &f.B
+					p.Attempt, p.TraceAttempt = run.StageAttemptToken(&f.B), run.StageAttemptToken(&f.B)
+				}
+				f.exec(t, "ALTER SEQUENCE private_attempts RESTART")
+				f.server.recordChildPRReport(t.Context(), f.stage, reported, p)
+				f.assertInsert(t, name == "hash" || name == "bundle" || name == "body" || name == "copyUnknown")
+				if name == "copyUnknown" {
+					f.assertRows(t, e, "pushed", 1)
+					if got := f.server.childPRRecovery(t.Context(), e); got != orchestrator.ChildPRUnknown {
+						t.Fatalf("unsigned comparison recovered: %s", got)
+					}
+				} else {
+					f.assertRows(t, e, "pushed", 0)
+				}
+			})
+		}
+	})
+	t.Run("carrier", func(t *testing.T) {
+		f := newTracePR(t, false)
+		f.upload(t)
+		cp := f.checkpoint(t)
+		f.server.recordChildPRReport(t.Context(), f.stage, cp, f.report())
+		f.stage.DispatchedAt = &f.B
+		f.server.bindChildPRCheckpoint(t.Context(), f.stage, cp)
+		for _, name := range []string{"other", "unavailable", "branch", "base", "head", "tree", "invalidTree", "wrongAttempt", "category", "missing", "malformed", "entryHash"} {
+			t.Run(name, func(t *testing.T) {
+				c := *cp
+				p := f.report()
+				p.Served = &c
+				p.Copy, p.TraceAttempt, p.BodySHA256, p.BundleSHA256 = "unknown", "", "", ""
+				stage := *f.stage
+				switch name {
+				case "unavailable":
+					p.Copy = "unavailable"
+				case "other":
+					p.Served = f.checkpoint(t)
+				case "tree":
+					p.VerifiedTreeSHA = f.Base
+				case "invalidTree":
+					p.VerifiedTreeSHA = ""
+					c.Payload = bytes.Replace(c.Payload, []byte(f.Tree), nil, 1)
+				case "wrongAttempt":
+					stage.DispatchedAt = &f.C
+					p.Attempt = run.StageAttemptToken(&f.C)
+				case "category":
+					c.Category = CategoryVerifyResumeCheckpoint
+				case "branch":
+					c.Payload = bytes.Replace(c.Payload, []byte(f.Branch), []byte("other"), 1)
+				case "base":
+					c.Payload = bytes.Replace(c.Payload, []byte(f.Base), []byte(f.Tree), 1)
+				case "head":
+					c.Payload = bytes.Replace(c.Payload, []byte(f.Head), []byte(f.Tree), 1)
+				case "missing":
+					c.Payload = []byte("{}")
+				case "malformed":
+					c.Payload = []byte("{")
+				case "entryHash":
+					c.EntryHash = ""
+				}
+				push := f.push(t)
+				f.server.recordChildPRReport(t.Context(), &stage, push, p)
+				if name == "unavailable" {
+					f.assertRows(t, push, "pushed", 1)
+					var empty bool
+					if err := f.pool.QueryRow(t.Context(), "SELECT upload_entry_id IS NULL FROM child_pr_evidence WHERE entry_id=$1", push.ID).Scan(&empty); err != nil || !empty {
+						t.Fatal("unavailable inherited proof")
+					}
+					return
+				}
+				f.assertRows(t, push, "pushed", 0)
+			})
+		}
+	})
+	for _, name := range []string{"raw", "baseline", "absentAttempt", "plan", "foreignStage", "secondStage", "badSignature", "put", "append", "association", "nonChild", "noStorage"} {
+		t.Run(name, func(t *testing.T) {
+			f := newTracePR(t, false)
+			f.trackInserts(t)
+			stage, variant, body, sig, status := f.Stage, "redacted", f.Gzip, f.Signature, 202
+			switch name {
+			case "raw":
+				variant = "raw"
+			case "baseline":
+				body, sig = f.Baseline, ""
+			case "plan":
+				f.exec(t, "UPDATE stages SET stage_type='plan' WHERE id=$1", stage)
+			case "absentAttempt":
+				f.exec(t, "UPDATE stages SET dispatched_at=NULL WHERE id=$1", stage)
+			case "foreignStage":
+				f.exec(t, "UPDATE stages SET run_id=(SELECT decomposed_from FROM runs WHERE id=$1) WHERE id=$2", f.Run, stage)
+				status = 404
+			case "secondStage":
+				stage = uuid.New()
+				f.exec(t, `INSERT INTO stages(id,run_id,sequence,stage_type,executor_kind,executor_ref,state,dispatched_at)
+				VALUES ($1,$2,1,'implement','agent','claude-code','running',$3)`, stage, f.Run, f.A)
+			case "badSignature":
+				sig = strings.Repeat("0", 128)
+				status = 401
+			case "put":
+				f.store.putErr = errors.New("put")
+				status = 500
+			case "append":
+				f.exec(t, `ALTER TABLE audit_entries ADD CHECK(category <> 'trace_uploaded')`)
+				status = 500
+			case "association":
+				f.exec(t, `ALTER TABLE child_pr_evidence ADD CHECK(role <> 'upload')`)
+			case "nonChild":
+				f.exec(t, `UPDATE runs SET decomposed_from=NULL,slice_index=NULL WHERE id=$1`, f.Run)
+			case "noStorage":
+				f.server.cfg.TraceStore = nil
+				status = 503
+			}
+			w := shipRequest(t, f.server, f.Run, stage, variant, f.server.cfg.SigningRepo.(*signingFake).keys[f.Run], body, sig)
+			if w.Code != status {
+				t.Fatalf("upload status %d want %d", w.Code, status)
+			}
+			f.assertInsert(t, name == "association")
+			rows := f.entries(t, "trace_uploaded")
+			if status == 202 {
+				if len(rows) != 1 {
+					t.Fatalf("accepted uploads=%d", len(rows))
+				}
+				f.assertRows(t, rows[0], "upload", 0)
+				if name == "association" && w.Body.String() != f.Receipt {
+					t.Fatal("private write changed receipt")
+				}
+			} else if len(rows) != 0 || (f.store.last != nil) != (name == "append") {
+				t.Fatal("unexpected stored object or audit after refusal")
+			}
+		})
+	}
+}
+
+func (f *tracePRFixture) proven(t *testing.T) *audit.Entry {
+	t.Helper()
+	f.upload(t)
+	push := f.push(t)
+	f.server.recordChildPRReport(t.Context(), f.stage, push, f.report())
+	return push
+}
+
+// Change only gzip mtime, preserving every event and the framed digest.
+func (f *tracePRFixture) replace(t *testing.T) string {
+	t.Helper()
+	f.store.body = bytes.Clone(f.Gzip)
+	f.store.body[4] ^= 1
+	hash := fmt.Sprintf("%x", sha256.Sum256(f.store.body))
+	f.append(t, "trace_uploaded", map[string]string{"variant": "redacted", "content_hash": hash})
+	return hash
+}
+
+type tracePRDenied struct{}
+
+func (tracePRDenied) Error() string     { return "denied" }
+func (tracePRDenied) ErrorCode() string { return "AccessDenied" }
+
+type tracePRChangingReader struct {
+	*bytes.Reader
+	eof bool
+}
+
+func (r *tracePRChangingReader) Read(buf []byte) (int, error) {
+	if r.eof {
+		return copy(buf, "unexpected suffix"), io.EOF
+	}
+	n, err := r.Reader.Read(buf)
+	r.eof = err == io.EOF
+	return n, err
+}
+
+func TestChildPRRecoveryLatest(t *testing.T) {
+	// The live comparison may consume at most limit+1. A read after EOF
+	// would return a different suffix, which must never be sent.
+	t.Run("pinned", func(t *testing.T) {
+		f := newTracePR(t, false)
+		checked := childPRComparison{state: "unknown", bundle: f.Hash, body: f.Digest}
+		r := &tracePRChangingReader{Reader: bytes.NewReader(f.Gzip)}
+		stream := checked.read(t.Context(), f.stage, r, int64(len(f.Gzip)))
+		got, err := io.ReadAll(stream)
+		if err != nil || !bytes.Equal(got, f.Gzip) || checked.state != "verified" {
+			t.Fatalf("checked bytes changed or state=%s", checked.state)
+		}
+	})
+	t.Run("overLimit", func(t *testing.T) {
+		f := newTracePR(t, false)
+		checked := childPRComparison{state: "unknown", bundle: f.Hash, body: f.Digest}
+		r := bytes.NewReader(f.Gzip)
+		stream := checked.read(t.Context(), f.stage, r, 32)
+		if r.Len() != len(f.Gzip)-33 || checked.state != "unavailable" {
+			t.Fatalf("consumed=%d state=%s", len(f.Gzip)-r.Len(), checked.state)
+		}
+		got, err := io.ReadAll(stream)
+		if err != nil || !bytes.Equal(got, f.Gzip) {
+			t.Fatal("oversized stream changed")
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		f := newTracePR(t, false)
+		checked := childPRComparison{state: "unknown", bundle: f.Hash, body: f.Digest}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		checked.read(ctx, f.stage, bytes.NewReader(f.Gzip), maxTraceBundleBytes)
+		if checked.state != "unknown" {
+			t.Fatal("verified cancelled read")
+		}
+	})
+	// Seed a structurally valid pair inconsistent with its upload directly.
+	// Normal insert queries reject these before the reader sees them.
+	for _, field := range []string{"body", "bundle"} {
+		t.Run("inconsistent/"+field, func(t *testing.T) {
+			f := newTracePR(t, false)
+			upload := f.upload(t)
+			push := f.push(t)
+			bundleHash, bodyHash := f.Hash, f.Digest
+			if field == "body" {
+				bodyHash = f.Hash
+			} else {
+				bundleHash = f.Digest
+				upload.Payload = bytes.Replace(upload.Payload, []byte(f.Hash), []byte(bundleHash), 1)
+			}
+			f.exec(t, `INSERT INTO child_pr_evidence
+			    (entry_id,entry_hash,run_id,stage_id,role,attempt,parent_id,upload_entry_id,upload_attempt,bundle_sha256,body_sha256)
+			    SELECT $1,$2,run_id,stage_id,'pushed',attempt,id,entry_id,attempt,decode($3,'hex'),decode($4,'hex')
+			    FROM child_pr_evidence WHERE entry_id=$5`, push.ID, push.EntryHash, bundleHash, bodyHash, upload.ID)
+			got := f.server.childPRExpectation(t.Context(), f.stage, push, []*audit.Entry{upload})
+			if got.state != "unavailable" || got.bundle != "" || got.body != "" {
+				t.Fatalf("inconsistent origin state=%s pair=%t", got.state, got.bundle != "" || got.body != "")
+			}
+		})
+	}
+	t.Run("origin", func(t *testing.T) {
+		f := newTracePR(t, false)
+		push := f.proven(t)
+		rows := f.entries(t, "trace_uploaded")
+		for _, name := range []string{"absent", "changedHash", "invalidHash", "foreignHash", "raw", "bearer"} {
+			t.Run(name, func(t *testing.T) {
+				upload := *rows[0]
+				final := *push
+				entries := []*audit.Entry{&upload}
+				want := orchestrator.ChildPRUnavailable
+				switch name {
+				case "bearer":
+					final.Payload = bytes.Replace(final.Payload, []byte("ed25519"), []byte("bearer"), 1)
+					want = orchestrator.ChildPRUnknown
+				case "absent":
+					entries = nil
+				case "changedHash":
+					upload.EntryHash = "other"
+					want = orchestrator.ChildPRUnknown
+				case "invalidHash":
+					upload.Payload = bytes.Replace(upload.Payload, []byte(f.Hash), []byte(strings.Repeat("Z", 64)), 1)
+					want = orchestrator.ChildPRUnknown
+				case "foreignHash":
+					upload.Payload = bytes.Replace(upload.Payload, []byte(f.Hash), []byte(f.Digest), 1)
+				case "raw":
+					upload.Payload = bytes.Replace(upload.Payload, []byte("redacted"), []byte("raw"), 1)
+				}
+				c := f.server.childPRExpectation(t.Context(), f.stage, &final, entries)
+				if c.state != want || (c.bundle == "") != (want == "unknown") {
+					t.Fatalf("origin disposition=%s pair=%t", c.state, c.bundle != "")
+				}
+			})
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		want  orchestrator.ChildPRRecovery
+		reads int
+	}{
+		{"live", "verified", 1}, {"newRaw", "verified", 1}, {"otherStage", "verified", 1},
+		{"replacement", "unavailable", 0}, {"replayed", "unavailable", 0}, {"malformed", "unknown", 0},
+		{"invalidVariant", "unknown", 0}, {"invalidPayload", "unknown", 0}, {"missingEvent", "unavailable", 1},
+		{"wrongObject", "unavailable", 1}, {"denied", "unavailable", 1}, {"s3Denied", "unavailable", 1}, {"expired", "unavailable", 1},
+		{"lookup", "unknown", 1}, {"readError", "unknown", 1}, {"missingProof", "unknown", 0},
+		{"missingBundle", "unknown", 0}, {"missingDigest", "unknown", 0}, {"omitted", "unavailable", 0}, {"omittedNoStore", "unavailable", 0},
+		{"superseded", "unknown", 0}, {"changedHash", "unknown", 0}, {"wrongChild", "unknown", 0}, {"wrongStage", "unknown", 0},
+		{"redispatch", "unknown", 0}, {"absentStore", "unknown", 0}, {"nilStage", "unknown", 0}, {"nilRun", "unknown", 0},
+		{"invalidHead", "unknown", 0}, {"invalidBase", "unknown", 0}, {"blankBranch", "unknown", 0}, {"unreadable", "unknown", 0},
+		{"staleID", "unknown", 0}, {"nilPush", "unknown", 0}, {"noRuns", "unknown", 0}, {"noAudit", "unknown", 0},
+		{"listError", "unknown", 0}, {"traceError", "unknown", 0}, {"noPrivate", "unknown", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTracePR(t, true)
+			push := f.proven(t)
+			switch tc.name {
+			case "newRaw":
+				f.append(t, "trace_uploaded", map[string]string{"variant": "raw", "content_hash": strings.Repeat("f", 64)})
+			case "otherStage":
+				other := uuid.New()
+				f.exec(t, `INSERT INTO stages(id,run_id,sequence,stage_type,executor_kind,executor_ref) VALUES($1,$2,1,'implement','agent','x')`, other, f.Run)
+				f.Stage = other
+				f.append(t, "trace_uploaded", map[string]string{"variant": "redacted", "content_hash": strings.Repeat("f", 64)})
+			case "replacement":
+				f.replace(t)
+			case "replayed":
+				f.upload(t)
+			case "malformed":
+				f.append(t, "trace_uploaded", map[string]string{"variant": "redacted", "content_hash": "short"})
+			case "invalidVariant":
+				f.append(t, "trace_uploaded", map[string]string{"variant": "other", "content_hash": f.Hash})
+			case "invalidPayload":
+				f.append(t, "trace_uploaded", "invalid")
+			case "missingEvent":
+				f.store.body = f.Baseline
+			case "wrongObject":
+				f.store.body = bytes.Clone(f.Gzip)
+				f.store.body[4] ^= 1
+			case "denied":
+				f.store.getErr = os.ErrPermission
+			case "s3Denied":
+				f.store.getErr = tracePRDenied{}
+			case "expired":
+				f.store.getErr = tracestore.ErrNotFound
+			case "lookup":
+				f.store.getErr = errors.New("storage")
+			case "readError":
+				f.store.readErr = io.ErrUnexpectedEOF
+			case "missingProof":
+				push = f.push(t)
+			case "missingBundle", "missingDigest":
+				p := f.report()
+				if tc.name == "missingBundle" {
+					p.BundleSHA256 = ""
+				} else {
+					p.BodySHA256 = ""
+				}
+				push = f.push(t)
+				f.server.recordChildPRReport(t.Context(), f.stage, push, p)
+			case "omitted", "omittedNoStore", "invalidHead", "invalidBase", "blankBranch", "unreadable":
+				payload := map[string]any{"branch": f.Branch, "head_sha": f.Head, "base_sha": f.Base, "auth_method": "ed25519", "pr_body_trace_unavailable": true}
+				switch tc.name {
+				case "omittedNoStore":
+					f.server.cfg.TraceStore = nil
+				case "invalidHead":
+					payload["head_sha"] = "bad"
+				case "invalidBase":
+					payload["base_sha"] = "bad"
+				case "blankBranch":
+					payload["branch"] = " "
+				case "unreadable":
+					payload["auth_method"] = 123
+				}
+				push = f.append(t, "child_pushed", payload)
+			case "superseded":
+				f.push(t)
+			case "staleID":
+				push.ID = uuid.New()
+			case "changedHash":
+				push.EntryHash = ""
+			case "wrongChild":
+				id := uuid.New()
+				push.RunID = &id
+			case "wrongStage":
+				id := uuid.New()
+				push.StageID = &id
+			case "nilStage":
+				push.StageID = nil
+			case "nilRun":
+				push.RunID = nil
+			case "nilPush":
+				push = nil
+			case "redispatch":
+				f.exec(t, "UPDATE stages SET dispatched_at=$1 WHERE id=$2", f.B, f.Stage)
+			case "absentStore":
+				f.server.cfg.TraceStore = nil
+			case "noRuns":
+				f.server.cfg.RunRepo = nil
+			case "noAudit":
+				f.server.cfg.AuditRepo = nil
+			case "listError", "traceError", "noPrivate":
+				au := newAuditFake()
+				au.seeded = append(f.entries(t, "trace_uploaded"), push)
+				if tc.name == "listError" {
+					au.listByCategoryErrCategory = "child_pushed"
+				}
+				if tc.name == "traceError" {
+					au.listByCategoryErrCategory = "trace_uploaded"
+				}
+				f.server.cfg.AuditRepo = au
+			}
+			got := f.server.childPRRecovery(t.Context(), push)
+			if got != tc.want || len(f.store.reads) != tc.reads {
+				t.Fatalf("recovery=%s reads=%d want %s/%d", got, len(f.store.reads), tc.want, tc.reads)
+			}
+			if tc.reads > 0 && f.store.reads[0] != (tracestore.BundleRef{RunID: f.Run, Variant: tracestore.VariantRedacted, ContentHash: f.Hash}) {
+				t.Fatal("wrong trace fetched")
+			}
+		})
+	}
+}
+
+// Exercise middleware fall-through and handler lookup independently.
+type tracePROwner struct {
+	run.Repository
+	calls int
+	mode  string
+}
+
+func (r *tracePROwner) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
+	stage, err := r.Repository.GetStage(ctx, id)
+	if r.calls > 0 && err == nil {
+		switch r.mode {
+		case "changedStage":
+			stage.ID = uuid.New()
+		case "zeroOwner":
+			stage.RunID = uuid.Nil
+		case "nilStage":
+			return nil, nil
+		}
+	}
+	return stage, err
+}
+
+func (r *tracePROwner) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	r.calls++
+	if r.mode == "failure" || r.calls == 1 {
+		return nil, errors.New("lookup failed")
+	}
+	switch r.mode {
+	case "missing":
+		return nil, run.ErrNotFound
+	case "wrong":
+		return &run.Run{ID: uuid.New()}, nil
+	case "nil":
+		return nil, nil
+	}
+	return r.Repository.GetRun(ctx, id)
+}
+
+type tracePRVisibility struct {
+	*fakeRepoVisibility
+	n int
+}
+
+func (v *tracePRVisibility) Visible(context.Context, string, string, string) (bool, error) {
+	v.n++
+	return v.n < 3, nil // allow wrapper and resolved trace, hide push evidence
+}
+
+func TestGetStageTrace_ChildPRVisibility(t *testing.T) {
+	session := memberIdentity()
+	bearer := Identity{Subject: "operator", TokenID: "token", Scopes: []string{"read:audit"}, AccountID: session.AccountID}
+	unscoped := bearer
+	unscoped.Scopes = nil
+	wrong := session
+	wrong.AccountID = uuid.NewString()
+	own, other := bearer, bearer
+	own.Subject = "mcp:run:11111111-2222-3333-4444-555555555555"
+	other.Subject = "mcp:run:" + uuid.NewString()
+
+	for _, tc := range []struct {
+		name            string
+		id              Identity
+		trace, evidence bool
+		calls           int
+	}{
+		{"both", session, true, true, 1}, {"traceOnly", session, true, false, 0}, {"evidenceOnly", session, false, true, 0}, {"neither", session, false, false, 0},
+		{"noScope", unscoped, true, true, 0}, {"own", own, true, true, 0}, {"other", other, true, true, 0}, {"anonymous", Identity{}, true, true, 0},
+	} {
+		t.Run("permission/"+tc.name, func(t *testing.T) {
+			calls := 0
+			authorizedChildPRComparison(tc.id, tc.trace, tc.evidence, func() childPRComparison {
+				calls++
+				return childPRComparison{state: orchestrator.ChildPRVerified}
+			})
+			if calls != tc.calls {
+				t.Fatalf("private reads=%d want %d", calls, tc.calls)
+			}
+		})
+	}
+
+	// Exercise the evidence boundary after a successful trace decision.
+	// An unfiltered fake deliberately returns a foreign or malformed newest
+	// row. Even the optional "unknown" header must then be absent.
+	for _, name := range []string{"ordinary", "plan", "missingRun", "foreignRun", "missingStage", "category", "account", "noAccount", "roleError", "allowed"} {
+		t.Run("evidence/"+name, func(t *testing.T) {
+			parent, other := uuid.New(), uuid.New()
+			acct := uuid.MustParse(session.AccountID)
+			owner := &run.Run{ID: uuid.New(), DecomposedFrom: &parent, AccountID: session.AccountID}
+			stage := &run.Stage{ID: uuid.New(), RunID: owner.ID, Type: run.StageTypeImplement}
+			e := &audit.Entry{RunID: &owner.ID, StageID: &stage.ID, Category: "child_pushed", AccountID: &acct}
+			repo := newTraceReadAuditRepo()
+			repo.entries = []*audit.Entry{e}
+			s := New(Config{AuditRepo: repo})
+			var want orchestrator.ChildPRRecovery
+			switch name {
+			case "ordinary":
+				owner.DecomposedFrom = nil
+			case "plan":
+				stage.Type = run.StageTypePlan
+			case "missingRun":
+				e.RunID = nil
+			case "foreignRun":
+				e.RunID = &other
+			case "missingStage":
+				e.StageID = nil
+			case "category":
+				e.Category = "trace_uploaded"
+			case "account":
+				e.AccountID = &other
+			case "noAccount":
+				e.AccountID = nil
+			case "roleError":
+				s.cfg.RepoVisibility = newFakeRepoVisibility(nil)
+				s.cfg.AccountRoles = fakeAccountRoles{err: errors.New("role")}
+			case "allowed":
+				want = orchestrator.ChildPRUnknown
+			}
+			ctx := withIdentity(httptest.NewRequest(http.MethodGet, "/", nil), session).Context()
+			if got := s.traceComparison(ctx, owner, stage, true, nil); got.state != want {
+				t.Fatalf("evidence visibility=%q want %q", got.state, want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		id    Identity
+		code  int
+		state string
+		pair  bool
+	}{
+		{"session", session, 200, "verified", true}, {"bearer", bearer, 200, "verified", true},
+		{"traceOnly", unscoped, 200, "", false}, {"own", own, 200, "", false}, {"other", other, 200, "", false},
+		{"anonymous", Identity{}, 200, "", false}, {"anonymousTenant", Identity{}, 403, "", false},
+		{"wrong", wrong, 403, "", false}, {"neither", Identity{}, 403, "", false},
+		{"repo", session, 403, "", false}, {"role", session, 503, "", false}, {"hiddenPush", session, 200, "", false},
+		{"fallthrough", wrong, 403, "", false}, {"fallthroughAllow", session, 200, "verified", true},
+		{"failure", session, 500, "", false}, {"missing", session, 404, "", false}, {"wrongOwner", session, 500, "", false}, {"nil", session, 500, "", false},
+		{"expired", session, 410, "", false}, {"storage", session, 500, "", false},
+		{"replacement", session, 200, "unavailable", true}, {"replayed", session, 200, "unavailable", true}, {"wrongObject", session, 200, "unavailable", true},
+		{"missingProof", session, 200, "unknown", false}, {"malformed", session, 200, "unknown", false},
+		{"noPush", session, 200, "", false}, {"changedStage", session, 500, "", false}, {"zeroOwner", session, 500, "", false}, {"nilStage", session, 500, "", false}, {"noTrace", session, 404, "", false}, {"noAttempt", session, 200, "unknown", false},
+		{"wrongStage", session, 200, "", false},
+	} {
+		t.Run("http/"+tc.name, func(t *testing.T) {
+			f := newTracePR(t, true)
+			s := f.server
+			if tc.name != "anonymous" {
+				f.exec(t, "INSERT INTO accounts(id,account_key) VALUES($1,'trace')", session.AccountID)
+				f.exec(t, "UPDATE runs SET account_id=$1", session.AccountID)
+			}
+			id := tc.id
+			// Upload as the owning account. The fixture run for the anonymous
+			// trace control stays untenanted.
+			if tc.name != "noTrace" {
+				mux := http.NewServeMux()
+				s.registerRoutes(mux)
+				req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v0/runs/%s/trace?stage_id=%s&variant=redacted", f.Run, f.Stage), bytes.NewReader(f.Gzip))
+				req.Header.Set("X-Fishhawk-Signature", f.Signature)
+				w := httptest.NewRecorder()
+				mux.ServeHTTP(w, withIdentity(req, session))
+				if w.Code != 202 {
+					t.Fatalf("upload status %d", w.Code)
+				}
+			}
+			if tc.name != "noPush" {
+				push := f.push(t)
+				s.recordChildPRReport(t.Context(), f.stage, push, f.report())
+				if tc.name != "noTrace" {
+					f.binding(t, push, "pushed")
+				}
+				if tc.name == "replacement" || tc.name == "expired" {
+					if got := s.childPRRecovery(t.Context(), push); got != "verified" {
+						t.Fatalf("initial recovery=%s", got)
+					}
+					f.store.reads = nil
+				}
+			}
+			actual := f.Hash
+			switch tc.name {
+			case "anonymous", "anonymousTenant":
+				s.cfg.RunRepo = &tracePROwner{Repository: s.cfg.RunRepo, mode: "failure"}
+			case "repo":
+				s.cfg.RunRepo = &tracePROwner{Repository: s.cfg.RunRepo}
+				s.cfg.RepoVisibility = newFakeRepoVisibility(nil)
+			case "role":
+				s.cfg.RunRepo = &tracePROwner{Repository: s.cfg.RunRepo}
+				s.cfg.RepoVisibility = newFakeRepoVisibility(nil)
+				s.cfg.AccountRoles = fakeAccountRoles{err: errors.New("role")}
+			case "hiddenPush":
+				s.cfg.RepoVisibility = &tracePRVisibility{fakeRepoVisibility: newFakeRepoVisibility(nil)}
+			case "wrong":
+				s.cfg.RunRepo = &tracePROwner{Repository: s.cfg.RunRepo}
+			case "fallthrough", "fallthroughAllow", "neither", "failure", "missing", "wrongOwner", "nil", "changedStage", "zeroOwner", "nilStage":
+				mode := tc.name
+				if mode == "wrongOwner" {
+					mode = "wrong"
+				}
+				s.cfg.RunRepo = &tracePROwner{Repository: s.cfg.RunRepo, mode: mode}
+			case "expired":
+				f.store.getErr = tracestore.ErrNotFound
+			case "storage":
+				f.store.getErr = errors.New("get")
+			case "replayed":
+				f.append(t, "trace_uploaded", map[string]string{"variant": "redacted", "content_hash": f.Hash})
+			case "replacement":
+				actual = f.replace(t)
+			case "wrongObject":
+				f.store.body = f.Baseline
+			case "missingProof":
+				f.push(t)
+			case "malformed":
+				f.append(t, "trace_uploaded", map[string]string{"variant": "redacted", "content_hash": "bad"})
+			case "noAttempt":
+				f.exec(t, "UPDATE stages SET dispatched_at=NULL WHERE id=$1", f.Stage)
+			case "wrongStage":
+				otherStage := uuid.New()
+				f.exec(t, `INSERT INTO stages(id,run_id,sequence,stage_type,executor_kind,executor_ref) VALUES($1,$2,1,'implement','agent','x')`, otherStage, f.Run)
+				orig := f.Stage
+				f.Stage = otherStage
+				f.push(t)
+				f.Stage = orig
+			}
+			mux := http.NewServeMux()
+			s.registerRoutes(mux)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { mux.ServeHTTP(w, withIdentity(r, id)) }))
+			defer srv.Close()
+			client := srv.Client()
+			client.Transport.(*http.Transport).DisableCompression = true
+			res, err := client.Get(srv.URL + "/v0/stages/" + f.Stage.String() + "/trace")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			raw, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := res.Header
+			if res.StatusCode != tc.code {
+				t.Fatalf("status %d want %d", res.StatusCode, tc.code)
+			}
+			if h.Get("X-Fishhawk-Child-PR-Copy") != tc.state || h.Values("X-Fishhawk-Child-PR-Copy") != nil && tc.state == "" {
+				t.Fatalf("copy disposition %q want %q", h.Get("X-Fishhawk-Child-PR-Copy"), tc.state)
+			}
+			if tc.state != "" && h.Get("Cache-Control") != "private, no-store" {
+				t.Fatal("cacheable comparison")
+			}
+			const bundleHeader = "X-Fishhawk-Expected-Child-PR-Bundle-SHA256"
+			const bodyHeader = "X-Fishhawk-Expected-Child-PR-Body-SHA256"
+			if tc.pair {
+				if h.Get(bundleHeader) != f.Hash || h.Get(bodyHeader) != f.Digest {
+					t.Fatal("expected pair missing or substituted")
+				}
+			} else if h.Values(bundleHeader) != nil || h.Values(bodyHeader) != nil {
+				t.Fatal("unexpected protected header")
+			}
+			if tc.code != 200 {
+				if bytes.Contains(raw, []byte(f.Digest)) || bytes.Contains(raw, []byte(f.A.Format(time.RFC3339Nano))) {
+					t.Fatal("private evidence in error")
+				}
+				if len(f.store.reads) != 0 && tc.name != "expired" && tc.name != "storage" {
+					t.Fatal("object fetched after denial")
+				}
+				return
+			}
+			if len(f.store.reads) != 1 || f.store.reads[0].Variant != "redacted" || f.store.reads[0].ContentHash != actual ||
+				!bytes.Equal(raw, f.store.body) || h.Get("Content-Encoding") != "gzip" || h.Get("X-Fishhawk-Content-Hash") != actual {
+				t.Fatal("changed stream or selected object")
+			}
+			if tc.state == "verified" {
+				pub := s.cfg.SigningRepo.(*signingFake).keys[f.Run].Public().(ed25519.PublicKey)
+				sig, _ := hex.DecodeString(f.Signature)
+				sum := sha256.Sum256(raw)
+				if !ed25519.Verify(pub, sum[:], sig) || hex.EncodeToString(sum[:]) != h.Get(bundleHeader) {
+					t.Fatal("served signature or bundle identity changed")
+				}
+				lines, err := bundle.ReadEvents(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var count int
+				for _, line := range lines {
+					if line.Kind == "child_pr_body" {
+						count++
+						var fields map[string]string
+						if json.Unmarshal(line.Data, &fields) != nil || fmt.Sprintf("%x", sha256.Sum256([]byte(fields["body"]))) != h.Get(bodyHeader) {
+							t.Fatal("decoded digest mismatch")
+						}
+					}
+				}
+				if count != 1 {
+					t.Fatal("expected one complete event")
+				}
+			}
+		})
+	}
 }
