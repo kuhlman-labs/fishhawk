@@ -1,17 +1,25 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/oauthas"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/specialistjob"
 )
 
@@ -44,7 +52,7 @@ func TestMCPToolScopeTable_CoversRegistry(t *testing.T) {
 
 // TestMCPToolScopeTable_VocabularyIsNotParallel pins every anyOf member to a
 // scope this product already speaks: the ratified operator vocabulary
-// (oauthas.SupportedScopes, #2391), the three run-bound fhm_ scopes
+// (oauthas.SupportedScopes, #2391), the tool-facing run-bound scopes
 // (mcptoken.go), or a named constant an existing handler enforces. Without it
 // a typo ("write:stage") or an invented MCP-only scope would silently make a
 // tool unreachable for every real token.
@@ -125,17 +133,27 @@ func TestMCPToolScopeRule_SatisfiedBy(t *testing.T) {
 	}
 }
 
-// TestMCPToolScopeTable_RunBoundAgentLoopIntact is the fhm_ NON-REGRESSION
-// assertion. A run-bound token carries ONLY mcp:read (+write:retries when the
-// stage sets executor.agent_self_retry, +write:scope-amendments on implement
-// stages, +write:messages on plan and review stages). Every tool the in-run agent actually calls must remain reachable
-// with exactly that scope set, or this gate breaks the agent loop with no
-// compile error and no failing REST test.
+// Reporting is optional. Every agent tool must keep the same authorization
+// result with or without the REST grant.
 func TestMCPToolScopeTable_RunBoundAgentLoopIntact(t *testing.T) {
 	selfRetryImplement := Identity{
 		Subject: "mcp:run:22222222-2222-2222-2222-222222222222",
 		TokenID: "tok",
 		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments},
+	}
+	reporter := selfRetryImplement
+	reporter.Scopes = append(slices.Clone(selfRetryImplement.Scopes), scopeRunBoundPlanDefects)
+	const contracts = "mcpscopes.go, mcptoken.go, server/docs/auth.md, docs/api/v0.md, docs/api/v0.openapi.yaml and the generated site API reference"
+	if scopeRunBoundPlanDefects != "write:plan-defects" {
+		t.Errorf("reporting grant spelling changed, check %s", contracts)
+	}
+	if slices.Contains(oauthas.SupportedScopes, scopeRunBoundPlanDefects) || slices.Contains(oauthas.DefaultScopes, scopeRunBoundPlanDefects) {
+		t.Errorf("OAuth supports or defaults to the REST-only run grant, check %s", contracts)
+	}
+	for name, rule := range mcpToolScopes {
+		if slices.Contains(rule.anyOf, scopeRunBoundPlanDefects) || rule.satisfiedBy(reporter) != rule.satisfiedBy(selfRetryImplement) {
+			t.Errorf("%s uses the REST-only reporting grant, check %s", name, contracts)
+		}
 	}
 	// The plan/review arm of the issued vocabulary: write:messages replaces
 	// write:scope-amendments (mcptoken.go mints each for disjoint stage types).
@@ -159,7 +177,7 @@ func TestMCPToolScopeTable_RunBoundAgentLoopIntact(t *testing.T) {
 			t.Errorf("%s: no table entry", tool)
 			continue
 		}
-		for _, id := range []Identity{selfRetryImplement, selfRetryPlanReview} {
+		for _, id := range []Identity{selfRetryImplement, reporter, selfRetryPlanReview} {
 			if !rule.satisfiedBy(id) {
 				t.Errorf("%s: a run-bound self-retrying token (%s) is refused by the gate, "+
 					"but the REST endpoint admits it — this breaks the in-run agent loop",
@@ -200,7 +218,7 @@ func TestMCPToolScopeTable_MergeRecoveryPairRequiresWriteRuns(t *testing.T) {
 	runBound := Identity{
 		Subject: "mcp:run:33333333-3333-3333-3333-333333333333",
 		TokenID: "tok",
-		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 	}
 	// The operator identity the endpoints admit.
 	writeRunsOperator := Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"write:runs"}}
@@ -384,7 +402,7 @@ func TestMCPToolScopeTable_HandoverBriefMirrorsReadAudit(t *testing.T) {
 		{"write:approvals-only operator refused", Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"write:approvals"}}, false},
 		{"run-bound token refused", Identity{
 			Subject: "mcp:run:33333333-3333-3333-3333-333333333333", TokenID: "tok",
-			Scopes: []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+			Scopes: []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 		}, false},
 	}
 	for _, c := range cases {
@@ -506,7 +524,7 @@ func TestMCPToolScopeTable_CommsDispositionsMirrorsHandler(t *testing.T) {
 		{"write:stages+runs operator refused", Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"write:stages", "write:runs", "read:audit"}}, false},
 		{"run-bound token refused", Identity{
 			Subject: "mcp:run:55555555-5555-5555-5555-555555555555", TokenID: "tok",
-			Scopes: []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+			Scopes: []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 		}, false},
 	}
 	for _, c := range cases {
@@ -857,7 +875,7 @@ func TestMCPToolScopeTable_MergeWindowRequiresWriteRuns(t *testing.T) {
 	runBound := Identity{
 		Subject: "mcp:run:33333333-3333-3333-3333-333333333333",
 		TokenID: "tok",
-		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 	}
 	if rule.satisfiedBy(runBound) {
 		t.Errorf("a run-bound fhm_ token (%s) is ADMITTED, but the REST endpoints refuse it", strings.Join(runBound.Scopes, " "))
@@ -885,12 +903,265 @@ func TestMCPToolScopeTable_RecordEscapeRequiresWriteRuns(t *testing.T) {
 	runBound := Identity{
 		Subject: "mcp:run:33333333-3333-3333-3333-333333333333",
 		TokenID: "tok",
-		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages},
+		Scopes:  []string{scopeRunBoundRead, scopeRunBoundRetry, scopeRunBoundScopeAmendments, scopeRunBoundMessages, scopeRunBoundPlanDefects},
 	}
 	if rule.satisfiedBy(runBound) {
 		t.Errorf("a run-bound fhm_ token (%s) is ADMITTED, but the REST endpoint refuses it", strings.Join(runBound.Scopes, " "))
 	}
 	if !rule.satisfiedBy(Identity{Subject: "svc:operator", TokenID: "tok", Scopes: []string{"write:runs"}}) {
 		t.Error("an operator bearer holding write:runs is REFUSED by the gate, but the REST endpoint admits it")
+	}
+}
+
+// Supply the stored grant independently of both Issue and the identity. A
+// failed read can return a usable row so ignoring the error is observable.
+type preflightTokens struct {
+	*fakeMCPTokenRepo
+	row *mcptoken.Token
+	err error
+	ids []uuid.UUID
+}
+
+func (p *preflightTokens) GetByID(_ context.Context, id uuid.UUID) (*mcptoken.Token, error) {
+	p.ids = append(p.ids, id)
+	return p.row, p.err
+}
+
+type preflightStages struct {
+	*fakeRepo
+	rows       []*run.Stage
+	err        error
+	ids        []uuid.UUID
+	beforeList func()
+}
+
+func (p *preflightStages) ListStagesForRun(_ context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	p.ids = append(p.ids, id)
+	if p.beforeList != nil {
+		p.beforeList()
+	}
+	return p.rows, p.err
+}
+
+// Call immediately after account clearance. A bypass must change the first
+// forbidden read, the exact refusal, or the authority returned to the caller.
+func TestPlanDefectBearerPreflight(t *testing.T) {
+	const (
+		unavailable     = "plan_defect_unconfigured"
+		unauthenticated = "authentication_required"
+		agent           = "agent_token_required"
+		scope           = "insufficient_scope"
+		mismatch        = "plan_defect_attempt_mismatch"
+		grant           = "write:plan-defects"
+	)
+	for _, tc := range []struct {
+		name          string
+		status        int
+		code          string
+		tokens, lists int
+	}{
+		{"ok", 200, "", 1, 1}, {"snapshot", 200, "", 1, 1}, {"dispatched", 200, "", 1, 1},
+		{"prior-terminal", 200, "", 1, 1},
+		{"no-token-store", 503, unavailable, 0, 0}, {"no-run-store", 503, unavailable, 0, 0},
+		{"anonymous", 401, unauthenticated, 0, 0}, {"session", 403, agent, 0, 0}, {"api", 403, agent, 0, 0},
+		{"no-header", 403, agent, 0, 0}, {"scheme", 403, agent, 0, 0}, {"prefix", 403, agent, 0, 0},
+		{"empty-bearer", 403, agent, 0, 0}, {"subject", 403, agent, 0, 0}, {"bad-subject", 403, agent, 0, 0},
+		{"zero-subject", 403, agent, 0, 0}, {"alias-subject", 403, agent, 0, 0},
+		{"no-id", 403, agent, 0, 0}, {"bad-id", 403, agent, 0, 0}, {"zero-id", 403, agent, 0, 0},
+		{"other-run", 403, "cross_run_plan_defect", 0, 0}, {"missing-scope", 403, scope, 0, 0},
+		{"not-found", 401, unauthenticated, 1, 0}, {"expired-error", 401, unauthenticated, 1, 0},
+		{"token-error", 500, "internal_error", 1, 0}, {"gone", 401, unauthenticated, 1, 0},
+		{"revoked", 401, unauthenticated, 1, 0}, {"expired", 401, unauthenticated, 1, 0},
+		{"zero-expiry", 401, unauthenticated, 1, 0}, {"stored-id", 403, agent, 1, 0},
+		{"stored-run", 403, agent, 1, 0}, {"stored-scope", 403, scope, 1, 0},
+		{"missing-binding", 409, mismatch, 1, 0}, {"zero-stage", 409, mismatch, 1, 0},
+		{"empty-attempt", 409, mismatch, 1, 0}, {"blank-attempt", 409, mismatch, 1, 0},
+		{"missing-base", 409, mismatch, 1, 0}, {"invalid-base", 409, mismatch, 1, 0},
+		{"uppercase-base", 409, mismatch, 1, 0},
+		{"stage-error", 500, "internal_error", 1, 1}, {"nil-stage", 500, "internal_error", 1, 1},
+		{"absent", 409, mismatch, 1, 1}, {"terminal-run", 409, mismatch, 1, 1},
+		{"wrong-stage", 409, mismatch, 1, 1}, {"later", 409, mismatch, 1, 1},
+		{"foreign-stage", 409, mismatch, 1, 1}, {"stale", 409, mismatch, 1, 1},
+		{"redispatched", 409, mismatch, 1, 1}, {"plan", 409, mismatch, 1, 1},
+		{"review", 409, mismatch, 1, 1}, {"deploy", 409, mismatch, 1, 1}, {"acceptance", 409, mismatch, 1, 1},
+		{"pending", 409, mismatch, 1, 1}, {"parked", 409, mismatch, 1, 1}, {"completed", 409, mismatch, 1, 1},
+		{"stamp-less", 409, mismatch, 1, 1}, {"zero-stamp", 409, mismatch, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := &run.Run{ID: uuid.New(), State: run.StateRunning}
+			dispatch := time.Date(2026, 2, 4, 15, 0, 1, 123000000, time.UTC)
+			stage := &run.Stage{ID: uuid.New(), RunID: row.ID, Sequence: 1, Type: run.StageTypeImplement,
+				State: run.StageStateRunning, DispatchedAt: &dispatch}
+			stages := &preflightStages{fakeRepo: newFakeRepo(), rows: []*run.Stage{stage}}
+			want := mcptoken.Binding{StageID: stage.ID, StageAttempt: "2026-02-04T15:00:01.123Z", BaseSHA: strings.Repeat("ab", 20)}
+			b := want
+			tokenID := uuid.New()
+			now := time.Now()
+			tok := &mcptoken.Token{ID: tokenID, RunID: row.ID, Binding: &b,
+				Scopes: []string{"mcp:read", grant}, ExpiresAt: now.Add(time.Hour)}
+			tokens := &preflightTokens{fakeMCPTokenRepo: newFakeMCPTokenRepo(), row: tok}
+			var logs bytes.Buffer
+			s := New(Config{Addr: "127.0.0.1:0", RunRepo: stages, MCPTokenRepo: tokens, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			id := Identity{Subject: "mcp:run:" + row.ID.String(), TokenID: tokenID.String(), Scopes: []string{"mcp:read", grant}}
+			body := strings.NewReader(strings.Repeat("body-canary", 6000))
+			req := httptest.NewRequest(http.MethodPost, "/", body)
+			bearer := "fhm_" + strings.Repeat("b", 43)
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			switch tc.name {
+			case "ok":
+			case "snapshot":
+				stages.beforeList = func() {
+					b.BaseSHA = strings.Repeat("c", 40)
+					tok.Binding = nil
+					req.Header.Del("Authorization")
+				}
+			case "dispatched":
+				stage.State = run.StageStateDispatched
+			case "prior-terminal", "later":
+				first := *stage
+				first.ID = uuid.New()
+				stage.Sequence = 2
+				if tc.name == "prior-terminal" {
+					first.State = run.StageStateSucceeded
+				}
+				stages.rows = []*run.Stage{&first, stage}
+			case "no-token-store":
+				s.cfg.MCPTokenRepo = nil
+			case "no-run-store":
+				s.cfg.RunRepo = nil
+			case "anonymous":
+				id = Identity{}
+			case "session":
+				id = Identity{Subject: "github:viewer", SessionID: uuid.NewString()}
+			case "api":
+				id.Subject = "github:operator"
+				req.Header.Set("Authorization", "Bearer fhk_test")
+			case "no-header":
+				req.Header.Del("Authorization")
+			case "scheme":
+				req.Header.Set("Authorization", "Basic "+bearer)
+			case "prefix":
+				req.Header.Set("Authorization", "Bearer fhk_test")
+			case "empty-bearer":
+				req.Header.Set("Authorization", "Bearer fhm_")
+			case "subject":
+				id.Subject = "github:operator"
+			case "bad-subject":
+				id.Subject = "mcp:run:bad"
+			case "zero-subject":
+				id.Subject = "mcp:run:" + uuid.Nil.String()
+			case "alias-subject":
+				id.Subject = "mcp:run:" + row.ID.URN()
+			case "no-id":
+				id.TokenID = ""
+			case "bad-id":
+				id.TokenID = tokenID.String()[:35] + "z"
+			case "zero-id":
+				id.TokenID = uuid.Nil.String()
+			case "other-run":
+				id.Subject = "mcp:run:" + uuid.NewString()
+			case "missing-scope":
+				id.Scopes = []string{"write:scope-amendments", grant + "-other"}
+			case "not-found":
+				tokens.err = mcptoken.ErrNotFound
+			case "expired-error":
+				tokens.err = mcptoken.ErrExpired
+			case "token-error":
+				tokens.err = errors.New("storage-canary")
+			case "gone":
+				tokens.row = nil
+			case "revoked":
+				tok.RevokedAt = &now
+			case "expired":
+				tok.ExpiresAt = now.Add(-time.Minute)
+			case "zero-expiry":
+				tok.ExpiresAt = time.Time{}
+			case "stored-id":
+				tok.ID = uuid.New()
+			case "stored-run":
+				tok.RunID = uuid.New()
+			case "stored-scope":
+				tok.Scopes = []string{"mcp:read", grant + "-other"}
+			case "missing-binding":
+				tok.Binding = nil
+			case "zero-stage":
+				b.StageID = uuid.Nil
+			case "empty-attempt":
+				b.StageAttempt = ""
+			case "blank-attempt":
+				b.StageAttempt = " \u2003"
+			case "missing-base":
+				b.BaseSHA = ""
+			case "invalid-base":
+				b.BaseSHA = "x" + b.BaseSHA[1:]
+			case "uppercase-base":
+				b.BaseSHA = strings.ToUpper(b.BaseSHA)
+			case "stage-error":
+				stages.err = errors.New("storage-canary")
+			case "nil-stage":
+				stages.rows = append(stages.rows, nil)
+			case "absent":
+				stages.rows = nil
+				if matchPlanDefectAttempt(row, nil, b) != nil {
+					t.Fatal("matched an absent stage")
+				}
+			case "terminal-run":
+				row.State = run.StateSucceeded
+			case "wrong-stage":
+				b.StageID = uuid.New()
+			case "foreign-stage":
+				stage.RunID = uuid.New()
+			case "stale":
+				b.StageAttempt = "2026-02-04T15:00:01.123+00:00"
+			case "redispatched":
+				dispatch = dispatch.Add(time.Second)
+			case "plan", "review", "deploy", "acceptance":
+				stage.Type = run.StageType(tc.name)
+			case "pending":
+				stage.State = run.StageStatePending
+			case "parked":
+				stage.State = run.StageStateAwaitingScopeDecision
+			case "completed":
+				stage.State = run.StageStateSucceeded
+			case "stamp-less":
+				stage.DispatchedAt = nil
+				if matchPlanDefectAttempt(row, stage, b) != nil {
+					t.Fatal("matched a stage without dispatch")
+				}
+			case "zero-stamp":
+				dispatch = time.Time{}
+				b.StageAttempt = "0001-01-01T00:00:00Z"
+			default:
+				t.Fatal("missing fixture")
+			}
+			w := httptest.NewRecorder()
+			got := s.planDefectBearerPreflight(w, req, row, id)
+			if body.Len() != int(body.Size()) || len(tokens.ids) != tc.tokens || len(stages.ids) != tc.lists || stages.getRunCalls != 0 {
+				t.Errorf("body bytes read=%d, run reads=%d, token/stage reads=%d/%d, want 0, 0, %d/%d",
+					int(body.Size())-body.Len(), stages.getRunCalls, len(tokens.ids), len(stages.ids), tc.tokens, tc.lists)
+			}
+			if len(tokens.ids) == 1 && tokens.ids[0] != tokenID || len(stages.ids) == 1 && stages.ids[0] != row.ID {
+				t.Error("lookup did not use authenticated token ID and cleared run ID")
+			}
+			for _, secret := range []string{bearer, "storage-canary", "body-canary", want.BaseSHA} {
+				if strings.Contains(w.Body.String(), secret) || strings.Contains(logs.String(), secret) {
+					t.Error("sensitive data in response or log")
+				}
+			}
+			if tc.code != "" {
+				var env errorEnvelope
+				err := json.Unmarshal(w.Body.Bytes(), &env)
+				if got != nil || w.Code != tc.status || err != nil || env.Error.Code != tc.code {
+					t.Fatalf("authority=%t, got %d %q, want refusal %d %q", got != nil, w.Code, env.Error.Code, tc.status, tc.code)
+				}
+				return
+			}
+			expect := planDefectAuthority{TokenID: tokenID, Subject: id.Subject, Bearer: bearer, Binding: want, DispatchedAt: dispatch}
+			b.BaseSHA = ""
+			dispatch = time.Time{}
+			if got == nil || *got != expect || w.Body.Len() != 0 || w.Code != tc.status {
+				t.Fatal("expected exact immutable authority and no response")
+			}
+		})
 	}
 }

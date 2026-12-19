@@ -359,11 +359,27 @@ func auditFreeTextKey(k string) bool {
 }
 
 var auditInspectionHead = regexp.MustCompile(`; inspection-only verify head [0-9a-f]{40}$`)
+var planDefectJSONEscape = regexp.MustCompile(`\\(?:u[0-9a-fA-F]{4}|.)`)
 
 // walk projects the decoded payload. Only the top-level failure reason can
 // end in the runner's inspection clause (#5596). Match the exact ref built
 // from the response row, never IDs claimed by the payload.
 func (p *auditLineageProjector) walk(row *auditEntryResponse, node any) (any, bool) {
+	if row.Category == categoryPlanDefect {
+		obj, _ := node.(map[string]any)
+		if report, ok := obj["untrusted_report"].(string); ok {
+			// Keep one prose budget for the whole block. A JSON escape's
+			// trailing hex digits must never become part of a UUID match.
+			// Containment escapes every NUL, so a literal NUL is unambiguous.
+			protected := planDefectJSONEscape.ReplaceAllString(report, "$0\x00")
+			text, redacted := p.projectProse(protected)
+			delete(obj, "untrusted_report")
+			out, changed := p.walkKeyed("", obj)
+			projected, _ := out.(map[string]any)
+			projected["untrusted_report"] = strings.ReplaceAll(text, "\x00", "")
+			return projected, changed || redacted
+		}
+	}
 	if row.Category == "pull_request_failed" && row.RunID != nil && row.StageID != nil {
 		obj, _ := node.(map[string]any)
 		reason, _ := obj["reason"].(string)

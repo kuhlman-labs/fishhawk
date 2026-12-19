@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -8019,5 +8020,313 @@ func TestFetchPrompt_VerifyScopedPrepassOmittedWhenAbsent(t *testing.T) {
 	}
 	if got.VerifyScopedPrepass != "" {
 		t.Errorf("VerifyScopedPrepass = %q, want empty when absent", got.VerifyScopedPrepass)
+	}
+}
+
+const (
+	mintStageID        = "531bc5cc-1b16-4a6e-a88d-f587a83045f0"
+	mintBaseSHA        = "A0123456789B0123456789C0123456789D012345"
+	mintSignedBody     = `{"stage_id":"` + mintStageID + `","stage_attempt":"pin","base_sha":"` + mintBaseSHA + `"}`
+	legacyMintResponse = `{"token":"fhm_fixture","run_id":"example","token_id":"test","expires_at":"2026-12-01T00:00:00Z"}`
+)
+
+func TestNewMCPTokenBinding(t *testing.T) {
+	for _, tc := range []struct{ name, id, attempt, base string }{
+		{"stage-empty", "", "pin", mintBaseSHA},
+		{"stage-invalid", "g" + mintStageID[1:], "pin", mintBaseSHA},
+		{"stage-compact", strings.ReplaceAll(mintStageID, "-", ""), "pin", mintBaseSHA},
+		{"stage-zero", "00000000-0000-0000-0000-000000000000", "pin", mintBaseSHA},
+		{"attempt-empty", mintStageID, "", mintBaseSHA},
+		{"attempt-space", mintStageID, " \t\u2003", mintBaseSHA},
+		{"attempt-invalid", mintStageID, "\xff", mintBaseSHA},
+		{"base-empty", mintStageID, "pin", ""},
+		{"base-short", mintStageID, "pin", mintBaseSHA[1:]},
+		{"base-long", mintStageID, "pin", mintBaseSHA + "0"},
+		{"base-invalid", mintStageID, "pin", "g" + mintBaseSHA[1:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if NewMCPTokenBinding(tc.id, tc.attempt, tc.base) != nil {
+				t.Error("unusable coordinates selected bound mint")
+			}
+		})
+	}
+}
+
+func checkMintPost(t *testing.T, r *http.Request, pub ed25519.PublicKey, want string) {
+	t.Helper()
+	data, err := io.ReadAll(r.Body)
+	if err != nil || string(data) != want || r.ContentLength != int64(len(want)) || r.Method != "POST" || r.URL.Path != "/v0/runs/example/mcp-token" ||
+		r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Accept") != "application/json" {
+		t.Error("unexpected mint method, endpoint, length, headers or signed bytes")
+	}
+	if r.Header.Values("Authorization") != nil || r.Header.Values("Cookie") != nil {
+		t.Error("mint sent ambient credentials")
+	}
+	sig, err := hex.DecodeString(r.Header.Get("X-Fishhawk-Signature"))
+	sum := sha256.Sum256(data)
+	other := sha256.Sum256(append(data, ' '))
+	if err != nil || !ed25519.Verify(pub, sum[:], sig) || ed25519.Verify(pub, other[:], sig) {
+		t.Error("signature did not bind exact received body")
+	}
+}
+
+func TestFetchMCPToken_SignedBinding(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	for _, tc := range []struct {
+		name    string
+		binding *MCPTokenBinding
+		want    string
+	}{
+		{"bound", NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA), mintSignedBody},
+		{"opaque", NewMCPTokenBinding(mintStageID, " pin<&> ", mintBaseSHA), strings.Replace(mintSignedBody, "pin", ` pin\u003c\u0026\u003e `, 1)},
+		{"empty", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				checkMintPost(t, r, pub, tc.want)
+				w.WriteHeader(201)
+				_, _ = io.WriteString(w, legacyMintResponse)
+			}))
+			defer peer.Close()
+			result, err := New(peer.URL).FetchMCPToken(t.Context(), FetchMCPTokenArgs{RunID: "example", PrivateKey: priv, Binding: tc.binding})
+			if err != nil || calls.Load() != 1 || result.Token != "fhm_fixture" {
+				t.Fatal("expected one successful signed mint")
+			}
+		})
+	}
+}
+
+func TestPlanDefectMintMixedVersions(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkMintPost(t, r, pub, mintSignedBody)
+		w.WriteHeader(201)
+		_, _ = io.WriteString(w, legacyMintResponse)
+	}))
+	defer peer.Close()
+	out, err := New(peer.URL).FetchMCPToken(t.Context(), FetchMCPTokenArgs{RunID: "example", PrivateKey: priv, Binding: NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA)})
+	if err != nil || out.Token != "fhm_fixture" || out.TokenID != "test" || out.RunID != "example" || out.ExpiresAt.IsZero() {
+		t.Fatal("legacy ordinary 201 should remain usable")
+	}
+}
+
+func TestFetchMCPToken_BoundStatus(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	const secret = "fhm_private-canary"
+	for _, tc := range []struct {
+		name                string
+		status              int
+		ordinary, permanent bool
+		sentinel            error
+	}{
+		{"invalid", 400, false, true, nil}, {"stale", 409, false, true, nil}, {"unavailable", 503, false, false, nil},
+		{"denied", 403, false, false, nil}, {"unsupported", 405, false, false, nil}, {"signature", 401, false, false, ErrSignatureRejected},
+		{"missing", 404, false, false, ErrNotFound}, {"legacy-invalid", 400, true, false, nil}, {"legacy-conflict", 409, true, false, nil},
+		{"malformed", 201, false, false, nil}, {"bad-expiry", 201, false, false, nil}, {"missing-token", 201, false, false, nil}, {"trailing", 201, false, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := FetchMCPTokenArgs{RunID: "example", PrivateKey: priv, Binding: NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA)}
+			want := mintSignedBody
+			if tc.ordinary {
+				args.Binding = nil
+				want = ""
+			}
+			var calls atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				checkMintPost(t, r, pub, want)
+				w.WriteHeader(tc.status)
+				body := secret
+				switch tc.name {
+				case "bad-expiry":
+					body = `{"token":"x","expires_at":"` + secret + `"}`
+				case "missing-token":
+					body = `{"token_id":"` + secret + `"}`
+				case "trailing":
+					body = legacyMintResponse + `{}`
+				case "malformed":
+					body = `{"token":"` + secret + `",`
+				}
+				_, _ = io.WriteString(w, body)
+			}))
+			defer peer.Close()
+			out, err := New(peer.URL).FetchMCPToken(t.Context(), args)
+			if calls.Load() != 1 || out != nil || err == nil || strings.Contains(err.Error(), secret) {
+				t.Fatal("missing safe single-attempt failure")
+			}
+			var refused *MCPTokenBindingError
+			if errors.As(err, &refused) != tc.permanent || (tc.permanent && refused.StatusCode != tc.status) {
+				t.Error("wrong binding refusal classification")
+			}
+			if tc.sentinel != nil && !errors.Is(err, tc.sentinel) {
+				t.Error("lost mint sentinel")
+			}
+			if tc.status != 201 && tc.sentinel == nil && !strings.Contains(err.Error(), fmt.Sprint(tc.status)) {
+				t.Error("missing HTTP status")
+			}
+		})
+	}
+}
+
+func TestFetchMCPToken_BoundSingleAttempt(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	args := FetchMCPTokenArgs{RunID: "example", PrivateKey: priv, Binding: NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA)}
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var starts, hops atomic.Int32
+			recipient := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hops.Add(1)
+				w.WriteHeader(201)
+				_, _ = io.WriteString(w, legacyMintResponse)
+			}))
+			defer recipient.Close()
+			redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				starts.Add(1)
+				checkMintPost(t, r, pub, mintSignedBody)
+				http.Redirect(w, r, recipient.URL, status)
+			}))
+			defer redirect.Close()
+			c := New(redirect.URL)
+			out, err := c.FetchMCPToken(t.Context(), args)
+			if hops.Load() != 0 || starts.Load() != 1 || err == nil || out != nil || !strings.Contains(err.Error(), fmt.Sprint(status)) || c.HTTP.CheckRedirect != nil {
+				t.Errorf("redirect policy changed or followed, requests=%d hops=%d", starts.Load(), hops.Load())
+			}
+		})
+	}
+	// With GetBody nil the transport itself blocks 307/308. Exercise
+	// the redirect policy independently with a replayable signed POST.
+	for _, status := range []int{307, 308} {
+		t.Run(fmt.Sprintf("rewindable-%d", status), func(t *testing.T) {
+			var hops atomic.Int32
+			recipient := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hops.Add(1)
+				checkMintPost(t, r, pub, mintSignedBody)
+				w.WriteHeader(201)
+				_, _ = io.WriteString(w, legacyMintResponse)
+			}))
+			defer recipient.Close()
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				checkMintPost(t, r, pub, mintSignedBody)
+				http.Redirect(w, r, recipient.URL+r.URL.Path, status)
+			}))
+			defer peer.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, peer.URL+"/v0/runs/example/mcp-token", strings.NewReader(mintSignedBody))
+			if err != nil || req.GetBody == nil {
+				t.Fatal("expected replayable request")
+			}
+			digest := sha256.Sum256([]byte(mintSignedBody))
+			req.Header.Set("X-Fishhawk-Signature", hex.EncodeToString(ed25519.Sign(priv, digest[:])))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json")
+			resp, err := New(peer.URL).boundMintClient().Do(req)
+			if err != nil {
+				t.Fatal("redirect request failed")
+			}
+			defer resp.Body.Close()
+			if hops.Load() != 0 || resp.StatusCode != status {
+				t.Errorf("replayed signed POST, hops=%d status=%d", hops.Load(), resp.StatusCode)
+			}
+		})
+	}
+	t.Run("transport", func(t *testing.T) {
+		c := New("http://example.invalid")
+		calls := 0
+		c.HTTP.Transport = livePassRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.GetBody != nil {
+				t.Error("transport can replay bound request")
+			}
+			return nil, errors.New("fhm_transport-canary")
+		})
+		out, err := c.FetchMCPToken(t.Context(), args)
+		if err == nil || out != nil || calls != 1 || strings.Contains(err.Error(), "canary") {
+			t.Error("transport failure retried or leaked")
+		}
+	})
+	for _, name := range []string{"missing-key", "invalid-key", "zero-binding", "invalid-url", "missing-run"} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			defer peer.Close()
+			c := New(peer.URL)
+			bad := args
+			want := "private key"
+			switch name {
+			case "missing-key":
+				bad.PrivateKey = nil
+			case "invalid-key":
+				bad.PrivateKey = priv[:1]
+			case "zero-binding":
+				bad.Binding = &MCPTokenBinding{}
+				want = "empty mcp-token binding"
+			case "invalid-url":
+				c.BaseURL = "http://[canary"
+				want = "cannot build"
+			case "missing-run":
+				bad.RunID = ""
+				want = "run_id"
+			}
+			out, err := c.FetchMCPToken(t.Context(), bad)
+			if calls.Load() != 0 || out != nil || err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "canary") {
+				t.Fatal("missing safe pre-transport refusal")
+			}
+		})
+	}
+}
+
+func TestPlanDefectRunnerBootstrapHeaders(t *testing.T) {
+	t.Setenv("FISHHAWK_API_TOKEN", "fhk_ambient-canary")
+	for _, owned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("owned=%t", owned), func(t *testing.T) {
+			fb := &fakeBackend{}
+			_, pub := makeKey(t, fb)
+			var calls atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if r.Header.Values("Authorization") != nil || r.Header.Values("Cookie") != nil {
+					t.Error("unexpected ambient authentication")
+				}
+				switch r.URL.Path {
+				case "/v0/runs/example/signing-key":
+					body, _ := io.ReadAll(r.Body)
+					if n != 1 || string(body) != "{}" || r.Header.Get("X-Fishhawk-Signature") != "" {
+						t.Error("unexpected signing-key request")
+					}
+					if owned {
+						w.WriteHeader(403)
+						return
+					}
+					w.WriteHeader(201)
+					_ = json.NewEncoder(w).Encode(fb.issueResponse)
+				case "/v0/runs/example/mcp-token":
+					if n != 2 {
+						t.Error("unexpected mint order")
+					}
+					checkMintPost(t, r, pub, mintSignedBody)
+					w.WriteHeader(201)
+					_, _ = io.WriteString(w, legacyMintResponse)
+				default:
+					t.Error("unexpected bootstrap path")
+				}
+			}))
+			defer peer.Close()
+			c := New(peer.URL)
+			key, err := c.IssueKey(t.Context(), "example", 0)
+			if owned {
+				if err == nil || key != nil || !strings.Contains(err.Error(), "403") || calls.Load() != 1 {
+					t.Error("owned signing-key denial lost")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("local signing key failed")
+			}
+			_, err = c.FetchMCPToken(t.Context(), FetchMCPTokenArgs{RunID: "example", PrivateKey: key.PrivateKey, Binding: NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA)})
+			if err != nil || calls.Load() != 2 {
+				t.Error("local signed bootstrap failed")
+			}
+		})
 	}
 }

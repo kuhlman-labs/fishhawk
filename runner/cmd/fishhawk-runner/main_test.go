@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1412,6 +1414,9 @@ func TestRun_PromptInvokesAgentAndEmitsEvents(t *testing.T) {
 
 	if got != exitOK {
 		t.Errorf("run = %d, want %d", got, exitOK)
+	}
+	if strings.Contains(stderr.String(), "mcp_token_") || fake.gotInv == nil || fake.gotInv.Env["FISHHAWK_API_TOKEN"] != "" {
+		t.Error("local prompt replay attempted bearer bootstrap without a key")
 	}
 	if fake.gotAPIKey != "sk-test-1234" {
 		t.Errorf("invoker gotAPIKey = %q, want sk-test-1234", fake.gotAPIKey)
@@ -3577,7 +3582,7 @@ func TestRun_FetchPrompt_FetchesMCPToken_AndStampsAgentEnv(t *testing.T) {
 // must set cfg.mcpTokens, so a post-agent consumer (the implement stage's
 // undecided-amendment check) holding a token already inside the refresh skew
 // re-mints it and presents the REFRESHED bearer. Deleting the
-// `cfg.mcpTokens = newMCPTokenSource(...)` line in main.go leaves every
+// `cfg.mcpTokens = source` line in main.go leaves every
 // consumer on the stale start-of-stage token with no mcp_token_refreshed
 // event — the exact 401 the issue reports — and turns this test RED.
 func TestRun_FetchPrompt_ShortLivedMCPToken_PostAgentConsumerRefreshes(t *testing.T) {
@@ -3638,7 +3643,7 @@ func TestRun_FetchPrompt_MCPTokenFetchFailure_StillProceeds(t *testing.T) {
 		Prompt:     "Hello agent.",
 		PromptHash: "deadbeef",
 	}
-	fu.mcpTokenErr = errors.New("backend offline")
+	fu.mcpTokenErr = errors.New(refreshCanary)
 	withFakeUploader(t, fu)
 
 	var stderr strings.Builder
@@ -3658,6 +3663,9 @@ func TestRun_FetchPrompt_MCPTokenFetchFailure_StillProceeds(t *testing.T) {
 	if _, ok := invoker.gotInv.Env["FISHHAWK_API_TOKEN"]; ok {
 		t.Errorf("FISHHAWK_API_TOKEN should be absent when fetch failed; got %q",
 			invoker.gotInv.Env["FISHHAWK_API_TOKEN"])
+	}
+	if strings.Contains(stderr.String(), refreshCanary) {
+		t.Error("raw mint failure in diagnostic")
 	}
 	if !strings.Contains(stderr.String(), `"event":"mcp_token_fetch_failed"`) {
 		t.Errorf("missing mcp_token_fetch_failed log line: %s", stderr.String())
@@ -4110,8 +4118,7 @@ func TestRun_UploadPlan_HappyPath(t *testing.T) {
 		t.Errorf("ShipPlan plan body should be JSON, got prefix %q", string(fu.gotPlanArgs.Plan)[:1])
 	}
 
-	// Single-issue: signing-key issued exactly once across the whole
-	// run (prompt fetch / trace upload / plan upload share it).
+	// With a local prompt, trace and plan share one terminal key.
 	if fu.gotIssueCount != 1 {
 		t.Errorf("IssueKey called %d times, want 1", fu.gotIssueCount)
 	}
@@ -14592,8 +14599,11 @@ func TestRun_SelfRetry_CategoryA_ThenSuccess(t *testing.T) {
 		},
 		errSeq: []error{agent.ErrAgentFailed, nil},
 	}
+	var envs []map[string]string
+	invoker.onInvoke = func(_ int, i agent.Invocation) { envs = append(envs, i.Env) }
 	withFakeInvoker(t, invoker)
 	fu := newFakeUploader(t)
+	fu.mcpTokenTTL = time.Minute
 	fu.promptResp = selfRetryPromptResp(selfRetryStageID)
 	withFakeUploader(t, fu)
 
@@ -14613,6 +14623,9 @@ func TestRun_SelfRetry_CategoryA_ThenSuccess(t *testing.T) {
 	}
 	if invoker.callIdx != 2 {
 		t.Errorf("Invoke call count = %d, want 2", invoker.callIdx)
+	}
+	if len(envs) != 2 || envs[0]["FISHHAWK_API_TOKEN"] != "fhm_stubmcptokenforuse" || !strings.HasPrefix(envs[1]["FISHHAWK_API_TOKEN"], "fhm_refreshedmcptoken_") {
+		t.Error("self-retry did not refresh a private environment")
 	}
 }
 
@@ -22257,6 +22270,11 @@ func mustOutput(t *testing.T, dir string, args ...string) string {
 // started proxy — the spec-declared target host is admitted (200), a
 // non-allow-listed host is refused (403).
 func TestRun_AcceptanceStage_EndToEnd(t *testing.T) {
+	checkAcceptanceStageEndToEnd(t)
+}
+
+func checkAcceptanceStageEndToEnd(t *testing.T) {
+	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
@@ -34592,4 +34610,698 @@ func TestRun_SelfRetry_AcceptanceTargetLoss(t *testing.T) {
 	for _, body := range fu.acceptanceBodies {
 		check("retry verdict", body)
 	}
+}
+
+// dispatchPeer uses the real signed bootstrap and retry clients, and the
+// refresh tests' bearer-only consumers. Only trace and forge work is faked.
+type dispatchPeer struct {
+	refreshPeer
+	prompt     upload.FetchedPrompt
+	head       string
+	shortFirst bool
+	requested  bool
+	fake       *fakeUploader
+	retryErr   error
+}
+
+func newDispatchPeer(t *testing.T, repo string, script ...int) *dispatchPeer {
+	t.Helper()
+	p := &dispatchPeer{
+		refreshPeer: refreshPeer{t: t, script: script},
+		prompt:      upload.FetchedPrompt{StageID: refreshStage, StageType: "implement", StageAttempt: refreshAttempt, Prompt: "fixture", PromptHash: "opaque"},
+		head:        gitHead(t, repo),
+		fake:        newFakeUploader(t),
+	}
+	server := httptest.NewServer(p)
+	t.Cleanup(server.Close)
+	p.Client = upload.New(server.URL)
+	withFakeGitOps(t, &fakePusher{}, &fakePROpener{})
+	return p
+}
+
+func (p *dispatchPeer) mark(event string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, event)
+}
+
+func (p *dispatchPeer) snapshot() ([]string, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.calls), p.current
+}
+
+func (p *dispatchPeer) checkMints(want ...string) {
+	p.t.Helper()
+	events, _ := p.snapshot()
+	got := slices.DeleteFunc(events, func(s string) bool { return s != "bound" && s != "empty" })
+	if !slices.Equal(got, want) {
+		p.t.Errorf("mint sequence %v, want %v (update runner/README.md and docs/mcp/install.md for bootstrap changes)", got, want)
+	}
+}
+
+func (p *dispatchPeer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	const run = "/v0/runs/" + refreshRun
+	stage := "/v0/stages/" + p.prompt.StageID
+	path := r.URL.Path
+	switch path {
+	case run + "/signing-key", run + "/mcp-token", stage + "/prompt", stage + "/retry":
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			p.t.Error("ambient credential on signed bootstrap or retry")
+		}
+	case run + "/stages/" + p.prompt.StageID + "/progress":
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		var event struct {
+			Last  string `json:"last_event"`
+			Phase string `json:"phase"`
+		}
+		if r.Method != "POST" || p.current == "" || r.Header.Get("Authorization") != "Bearer "+p.current || json.NewDecoder(r.Body).Decode(&event) != nil {
+			p.t.Error("invalid progress or stale bearer")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if event.Last == "agent_start" && event.Phase != "agent" {
+			p.t.Error("missing agent phase")
+		}
+		p.calls = append(p.calls, event.Last)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case run + "/scope-amendments":
+		p.mu.Lock()
+		if r.Method == http.MethodGet && !p.requested {
+			defer p.mu.Unlock()
+			p.calls = append(p.calls, "poll")
+			if p.current == "" || r.Header.Get("Authorization") != "Bearer "+p.current {
+				p.t.Error("amendment read used stale bearer")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"items":[]}`)
+			return
+		}
+		p.requested = true
+		p.mu.Unlock()
+		fallthrough
+	default:
+		p.refreshPeer.ServeHTTP(w, r)
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if path == run+"/signing-key" {
+		p.calls = append(p.calls, "key")
+		if p.denyKey {
+			http.Error(w, refreshCanary, http.StatusForbidden)
+			return
+		}
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			p.t.Error(err)
+			return
+		}
+		p.key = key
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"private_key": key, "public_key": pub, "run_id": refreshRun, "expires_at": time.Now().Add(time.Hour)})
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	signed := body
+	method := http.MethodPost
+	if path == stage+"/prompt" {
+		method = http.MethodGet
+		signed = []byte("prompt:" + p.prompt.StageID)
+	}
+	digest := sha256.Sum256(signed)
+	sig, decErr := hex.DecodeString(r.Header.Get("X-Fishhawk-Signature"))
+	if err != nil || decErr != nil || r.Method != method || !ed25519.Verify(p.key.Public().(ed25519.PublicKey), digest[:], sig) || r.ContentLength != int64(len(body)) {
+		p.t.Error("incorrect method, signing key, signature or length")
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	switch path {
+	case stage + "/prompt":
+		p.calls = append(p.calls, "prompt")
+		_ = json.NewEncoder(w).Encode(p.prompt)
+		return
+	case stage + "/retry":
+		p.calls = append(p.calls, "retry")
+		if len(body) != 0 {
+			p.t.Error("retry must sign zero bytes")
+		}
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		return
+	}
+
+	kind := "empty"
+	if len(body) != 0 {
+		kind = "bound"
+		want := fmt.Sprintf(`{"stage_id":%q,"stage_attempt":%q,"base_sha":%q}`, p.prompt.StageID, p.prompt.StageAttempt, p.head)
+		if string(body) != want {
+			p.t.Error("signed mint changed prompt attempt, stage or prepared HEAD")
+		}
+	}
+	p.calls = append(p.calls, kind)
+	n := p.mints
+	p.mints++
+	status := 201
+	if n < len(p.script) {
+		status = p.script[n]
+	}
+	switch status {
+	case refreshDrop:
+		panic(http.ErrAbortHandler)
+	case refreshSlow:
+		select {
+		case <-r.Context().Done():
+		case <-time.After(scaledD(20 * time.Second)):
+			p.t.Error("optional request never cancelled")
+		}
+	case refreshMalformed:
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, refreshCanary)
+	case 201:
+		ttl := time.Hour
+		if n == 0 && p.shortFirst {
+			ttl = time.Minute
+		}
+		p.current = fmt.Sprintf("fhm_dispatch_%x_%d", p.key.Public(), n)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(upload.FetchMCPTokenResult{Token: p.current, TokenID: refreshCanary, RunID: refreshRun, ExpiresAt: time.Now().Add(ttl)})
+	default:
+		http.Error(w, refreshCanary, status)
+	}
+}
+
+func (p *dispatchPeer) RetryStage(ctx context.Context, a upload.RetryStageArgs) error {
+	p.retryErr = p.Client.RetryStage(ctx, a)
+	return p.retryErr
+}
+
+func (p *dispatchPeer) ShipTrace(ctx context.Context, a upload.ShipArgs) (*upload.ShipResult, error) {
+	return p.fake.ShipTrace(ctx, a)
+}
+
+func (p *dispatchPeer) FetchInstallationToken(ctx context.Context, a upload.FetchInstallationTokenArgs) (*upload.FetchInstallationTokenResult, error) {
+	return p.fake.FetchInstallationToken(ctx, a)
+}
+
+func (p *dispatchPeer) ShipPullRequest(ctx context.Context, a upload.ShipPullRequestArgs) (*upload.ShipPullRequestResult, error) {
+	return p.fake.ShipPullRequest(ctx, a)
+}
+
+func (p *dispatchPeer) runStage(repo string, inv *fakeInvoker, extra ...string) (int, string) {
+	t := p.t
+	t.Helper()
+	implementEnv(t, "example/demo", "main")
+	t.Setenv("FISHHAWK_API_TOKEN", "ambient-fixture")
+	oldClient, oldInvoker := newUploadClient, newInvoker
+	newUploadClient = func(string) uploadClient { return p }
+	newInvoker = func(_, _ string) agent.Invoker { p.mark("select"); return inv }
+	t.Cleanup(func() { newUploadClient, newInvoker = oldClient, oldInvoker })
+	var log strings.Builder
+	args := []string{"--run-id", refreshRun, "--backend-url", p.BaseURL, "--workflow", "feature_change", "--stage", p.prompt.StageType,
+		"--stage-id", p.prompt.StageID, "--working-dir", repo, "--fetch-prompt"}
+	code := run(append(args, extra...), &log)
+	if strings.Contains(log.String(), refreshCanary) || strings.Contains(log.String(), "fhm_dispatch_") {
+		t.Error("bootstrap log exposed response data")
+	}
+	return code, log.String()
+}
+
+func dispatchTee(t *testing.T, inv agent.Invocation) *progressTee {
+	t.Helper()
+	tee, ok := inv.ProgressSink.(*progressTee)
+	if !ok || tee.phases == nil {
+		t.Fatal("missing phase-aware progress tee")
+	}
+	return tee
+}
+
+// The dispatch checkout, prepared lineage checkout and later tip are three
+// distinct commits. The peer expects the middle one for every bound mint.
+func preparedDispatch(t *testing.T, mode string) (string, *dispatchPeer, string) {
+	t.Helper()
+	repo, git := compileGateRepo(t)
+	git("commit", "--allow-empty", "-m", "dispatch")
+	start := gitHead(t, repo)
+	git("commit", "--allow-empty", "-m", "prepared")
+	p := newDispatchPeer(t, repo)
+	git("commit", "--allow-empty", "-m", "later")
+	later := gitHead(t, repo)
+	git("reset", "--hard", start)
+	withLineageSeedGetenv(t, "1")
+	prepare := func(dir string) (string, error) {
+		if dir == repo || gitHead(t, dir) != start {
+			t.Fatal("expected isolated dispatch checkout")
+		}
+		gitRunnerFor(t, dir)("reset", "--hard", p.head)
+		p.mark("prepared")
+		return gitHead(t, dir), nil
+	}
+	if mode == "fixup" {
+		p.prompt.Fixup = true
+		p.prompt.FixupBranch = "fishhawk/run-11111111/stage-22222222"
+		p.prompt.FixupExpectedHeadSHA = p.head
+		checkoutFixupBase = func(_ context.Context, dir, _, _, _ string, _ []string) (string, error) { return prepare(dir) }
+	} else {
+		if mode == "slice" {
+			p.prompt.DecomposedFromRunID = decomposedChildPromptResp().DecomposedFromRunID
+		}
+		withMovedBaseSeams(t, p.head)
+		checkoutChildBase = func(_ context.Context, dir, _, _, _ string) (string, error) { return prepare(dir) }
+	}
+	return repo, p, later
+}
+
+func (p *dispatchPeer) expectOrder(code int, want ...string) {
+	p.t.Helper()
+	got, _ := p.snapshot()
+	if code != exitOK || len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+		p.t.Errorf("exit %d, events %v, want prefix %v (runner/README.md, Run-bound MCP token refresh)", code, got, want)
+	}
+}
+
+func TestRun_ImplementMintAfterCheckout(t *testing.T) {
+	for _, mode := range []string{"normal", "slice", "fixup"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, p, _ := preparedDispatch(t, mode)
+			inv := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(_ int, i agent.Invocation) {
+				p.mark("spawn")
+				_, token := p.snapshot()
+				if token == "" || i.Env["FISHHAWK_API_TOKEN"] != token || i.Env["FISHHAWK_BACKEND_URL"] != p.BaseURL || gitHead(t, i.WorkingDir) != p.head {
+					t.Error("spawn lost prepared checkout or issued bearer")
+				}
+			}}
+			code, _ := p.runStage(repo, inv, "--upload-trace")
+			p.checkMints("bound")
+			p.expectOrder(code, "key", "prompt", "select", "prepared", "bound", "agent_start", "spawn")
+		})
+	}
+	for _, mode := range []string{"no-attempt", "blank-attempt", "no-head", "bad-stage", "missing-stage", "plan", "review", "deploy"} {
+		t.Run(mode, func(t *testing.T) {
+			repo := initRepo(t)
+			p := newDispatchPeer(t, repo)
+			switch mode {
+			case "no-attempt":
+				p.prompt.StageAttempt = ""
+			case "blank-attempt":
+				p.prompt.StageAttempt = "  "
+			case "no-head":
+				withLineageSeedGetenv(t, "1")
+				withMovedBaseSeams(t, strings.Repeat("e", 40))
+				checkoutChildBase = func(_ context.Context, dir, _, _, _ string) (string, error) {
+					gitRunnerFor(t, dir)("symbolic-ref", "HEAD", "refs/heads/unborn")
+					return "", nil
+				}
+			case "bad-stage":
+				p.prompt.StageID = "malformed"
+			case "missing-stage":
+				p.prompt.StageID = ""
+			default:
+				p.prompt.StageType = mode
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}}
+			code, _ := p.runStage(repo, inv)
+			events, token := p.snapshot()
+			if mode == "missing-stage" {
+				if code != exitUsage || inv.callIdx != 0 || len(events) != 0 {
+					t.Errorf("missing stage reached bootstrap %v", events)
+				}
+				return
+			}
+			if p.prompt.StageType != "implement" {
+				p.expectOrder(code, "key", "prompt", "empty", "select", "agent_start")
+			}
+			p.checkMints("empty")
+			if code != exitOK || token == "" || inv.gotInv == nil || inv.gotInv.Env["FISHHAWK_API_TOKEN"] != token {
+				t.Errorf("ordinary mint failed, exit %d events %v", code, events)
+			}
+		})
+	}
+	t.Run("acceptance", checkAcceptanceStageEndToEnd)
+}
+
+func TestRun_PlanDefectFixupEarlyGate(t *testing.T) {
+	for _, mode := range []string{"applied", "reset", "mismatch"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, p, later := preparedDispatch(t, "fixup")
+			if mode == "mismatch" {
+				p.prompt.FixupExpectedHeadSHA = later
+			}
+			p.prompt.VerifyCommand = "true"
+			p.prompt.FixupApplyPatches = []upload.FixupApplyPatch{{Patch: "fixture"}}
+			applyFixupPatch = func(_ context.Context, dir, _ string) error {
+				p.mark("apply")
+				if gitHead(t, dir) != p.head {
+					t.Error("apply started on wrong HEAD")
+				}
+				mustWrite(t, filepath.Join(dir, "patch.txt"), "fixture")
+				gitRunnerFor(t, dir)("add", "patch.txt")
+				return nil
+			}
+			fixupVerifyGate = func(_ context.Context, cfg config, _ io.Writer) ([]agent.Event, string, error) {
+				p.mark("verify")
+				if cfg.mcpTokens == nil {
+					t.Error("early gate missing source")
+				}
+				if mode == "reset" {
+					return nil, "", errors.New("fixture")
+				}
+				return nil, "applied-tree", nil
+			}
+			resetFixupWorktree = func(_ context.Context, dir, tip string) error {
+				if tip != p.head {
+					t.Error("wrong reset tip")
+				}
+				gitRunnerFor(t, dir)("reset", "--hard", tip)
+				p.mark("reset")
+				return nil
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(_ int, i agent.Invocation) {
+				p.mark("spawn")
+				_, token := p.snapshot()
+				if _, err := os.Stat(filepath.Join(i.WorkingDir, "patch.txt")); !os.IsNotExist(err) || gitHead(t, i.WorkingDir) != p.head || token == "" || i.Env["FISHHAWK_API_TOKEN"] != token {
+					t.Error("reset lost prepared checkout or bearer")
+				}
+			}}
+			code, log := p.runStage(repo, inv, "--upload-trace")
+			if mode == "mismatch" {
+				p.checkMints()
+				if code != exitFailure || inv.callIdx != 0 || !strings.Contains(log, "fixup_base_mismatch") {
+					t.Error("mismatch did not stop before mint")
+				}
+				return
+			}
+			want := []string{"key", "prompt", "select", "prepared", "bound", "apply", "gate", "verify"}
+			if mode == "reset" {
+				want = append(want, "reset", "agent_start", "spawn")
+			} else if inv.callIdx != 0 || !strings.Contains(log, "fixup_applied_deterministically") {
+				t.Error("deterministic fix-up did not skip agent")
+			}
+			p.checkMints("bound")
+			p.expectOrder(code, want...)
+		})
+	}
+}
+
+func TestRun_ImplementMintFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		next   string
+	}{
+		{"malformed-400", 400, "empty"}, {"stale-409", 409, "empty"},
+		{"unavailable-503", 503, "bound"}, {"signature", 401, "bound"},
+		{"transport", refreshDrop, "bound"}, {"malformed-201", refreshMalformed, "bound"},
+		{"slow", refreshSlow, "bound"}, {"older-endpoint", 404, "bound"},
+		{"server-error", 500, "bound"},
+		{"refresh-409", 409, "empty"}, {"refresh-503", 503, "bound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			p := newDispatchPeer(t, repo, tc.status, 201)
+			want := []string{"bound", "empty"}
+			if strings.HasPrefix(tc.name, "refresh-") {
+				p.shortFirst = true
+				p.script = []int{201, tc.status, 201}
+				want = []string{"bound", "bound", "empty"}
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(_ int, i agent.Invocation) {
+				tee := dispatchTee(t, i)
+				_, _ = io.WriteString(tee, `{"event":"stage_progress","last_event_kind":"tick"}`)
+				tee.wg.Wait()
+			}}
+			code, log := p.runStage(repo, inv)
+			p.checkMints(want...)
+			events, token := p.snapshot()
+			if code != exitOK || inv.gotInv == nil || token == "" || !strings.Contains(log, "mcp_token_binding_fallback") || !slices.Contains(events, "agent_start") || !slices.Contains(events, "tick") || !slices.Contains(events, "poll") {
+				t.Fatalf("ordinary operations missing, exit %d events %v", code, events)
+			}
+			tee := dispatchTee(t, *inv.gotInv)
+			if tee.tokens == nil || (tee.token != token) != p.shortFirst || inv.gotInv.Env["FISHHAWK_API_TOKEN"] != tee.token || inv.gotInv.Env["FISHHAWK_BACKEND_URL"] != p.BaseURL {
+				t.Fatal("initial invocation or shared source missing after downgrade")
+			}
+			// Exercise the published source against real progress, amendment,
+			// failure and denied reporting endpoints, with a stale fallback.
+			p.consumers(tee.tokens)
+			p.check(append(events, "gate", "heartbeat", "request", "poll", "failure", "report")...)
+			tee.tokens.mu.Lock()
+			tee.tokens.tokenExpiry = time.Time{}
+			tee.tokens.mu.Unlock()
+			if next := tee.tokens.bearer(t.Context()); next == "" || next == token {
+				t.Error("ordinary token did not renew")
+			}
+			p.checkMints(append(want, tc.next)...)
+		})
+	}
+	t.Run("renewal-denied", func(t *testing.T) {
+		repo := initRepo(t)
+		p := newDispatchPeer(t, repo, 409, 201)
+		inv := &fakeInvoker{canned: agent.Result{OK: true}}
+		code, _ := p.runStage(repo, inv)
+		if code != exitOK || inv.gotInv == nil {
+			t.Fatal("no invocation")
+		}
+		source := dispatchTee(t, *inv.gotInv).tokens
+		events, token := p.snapshot()
+		p.mu.Lock()
+		p.denyKey = true
+		p.mu.Unlock()
+		expireDispatchToken(source)
+		if token == "" || source.bearer(t.Context()) != token || source.bearer(t.Context()) != token {
+			t.Error("key refusal lost prior ordinary bearer")
+		}
+		p.check(append(events, "key")...)
+	})
+	for _, mode := range []string{"both-denied", "legacy-denied", "key-denied"} {
+		t.Run(mode, func(t *testing.T) {
+			repo := initRepo(t)
+			p := newDispatchPeer(t, repo, 403, 403)
+			p.denyKey = mode == "key-denied"
+			if mode == "legacy-denied" {
+				p.prompt.StageAttempt = ""
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}}
+			code, log := p.runStage(repo, inv)
+			if p.denyKey {
+				p.check("key")
+				if code != exitFailure || inv.callIdx != 0 || !strings.Contains(log, `"reason":"issue_key"`) {
+					t.Error("key refusal did not stop bootstrap")
+				}
+				return
+			}
+			if mode == "legacy-denied" {
+				p.check("key", "prompt", "select", "empty")
+			} else {
+				p.check("key", "prompt", "select", "bound", "empty")
+			}
+			if code != exitOK || inv.callIdx != 1 || !strings.Contains(log, "mcp_token_fetch_failed") {
+				t.Fatal("failed mint changed stage outcome")
+			}
+			if _, ok := inv.gotInv.Env["FISHHAWK_API_TOKEN"]; ok || dispatchTee(t, *inv.gotInv).tokens != nil || inv.gotInv.Env["FISHHAWK_BACKEND_URL"] != "" {
+				t.Error("published credentials after failed mint")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, category string
+		enabled        bool
+		used           int
+		call           bool
+	}{
+		{"retry-refused", "A", true, 0, true}, {"retry-C", "C", true, 0, true},
+		{"disabled", "A", false, 0, false}, {"exhausted", "A", true, 1, false}, {"category-B", "B", true, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			p := newDispatchPeer(t, repo, 409, 201)
+			p.prompt.AgentSelfRetry = tc.enabled
+			p.prompt.MaxRetriesSnapshot = 1
+			p.prompt.RetryAttempt = tc.used
+			inv := &fakeInvoker{canned: agent.Result{FailureCategory: tc.category, FailureReason: "fixture"}, returnErr: agent.ErrAgentFailed}
+			code, log := p.runStage(repo, inv)
+			want := []string{"key", "prompt", "select", "bound", "empty", "agent_start", "gate"}
+			if tc.call {
+				want = append(want, "retry")
+			}
+			p.check(append(want, "poll")...)
+			if code != exitFailure || inv.callIdx != 1 || !strings.Contains(log, `"category":"`+tc.category+`"`) || strings.Contains(log, "retry_stage_failed") != tc.call || errors.Is(p.retryErr, upload.ErrRetryNotApplicable) != tc.call {
+				t.Errorf("retry changed category %s, refusal or invocation count %d", tc.category, inv.callIdx)
+			}
+		})
+	}
+}
+
+func TestRun_PlanDefectReentry(t *testing.T) {
+	for _, mode := range []string{"resume-fallback", "verify-fix", "rebase"} {
+		t.Run(mode, func(t *testing.T) {
+			kind := "normal"
+			if mode == "resume-fallback" {
+				kind = "fixup"
+			}
+			repo, p, later := preparedDispatch(t, kind)
+			inv := &fakeInvoker{cannedSeq: []agent.Result{{OK: true}, {OK: true}, {OK: true}}}
+			var source *mcpTokenSource
+			switch mode {
+			case "resume-fallback":
+				enableFixupResume(t)
+				dir, err := worktreesDir(t.Context(), repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				root := shortID(refreshRun)
+				seedLedger(t, agentSessionLedgerPath(dir, root), refreshRun, filepath.Join(dir, "run-"+root), "prior")
+				inv.errSeq = []error{agent.ErrSessionResumeFailed}
+			case "verify-fix":
+				p.prompt.VerifyCommand = "grep -q fixed fix.txt"
+				p.prompt.VerifyMaxIterations = 1
+				p.prompt.ScopeFiles = []upload.ScopeFile{{Path: "fix.txt", Operation: "create"}}
+			case "rebase":
+				fp := &fakePusher{errSeq: []error{gitops.ErrBaseRebaseConflict, nil}}
+				newPusher = func() pusher { return fp }
+				checkoutRunBranch = func(_ context.Context, dir, _ string) error {
+					gitRunnerFor(t, dir)("reset", "--hard", later)
+					expireDispatchToken(source)
+					return nil
+				}
+			}
+			// Verify and rebase each retry an infrastructure error inside
+			// one outer iteration. Retain all maps through the last spawn.
+			want := 2
+			if mode != "resume-fallback" {
+				want = 3
+				inv.errSeq = []error{nil, errors.New("transient"), nil}
+			}
+			var envs []map[string]string
+			var issued []string
+			inv.onInvoke = func(n int, i agent.Invocation) {
+				_, token := p.snapshot()
+				tee := dispatchTee(t, i)
+				if n == 0 {
+					source = tee.tokens
+				}
+				if source == nil || tee.tokens != source || token == "" || i.Env["FISHHAWK_API_TOKEN"] != token || slices.Contains(issued, token) || i.Env["FISHHAWK_BACKEND_URL"] != p.BaseURL || i.Env["private"] != "" {
+					t.Fatal("spawn reused an overlay, stale bearer or different source")
+				}
+				if (n == 0 && mode == "resume-fallback") != (i.ResumeSessionID == "prior") || (n > 0 && i.ResumeSessionID != "") {
+					t.Error("unexpected session on re-entry")
+				}
+				envs = append(envs, i.Env)
+				issued = append(issued, token)
+				i.Env["private"] = fmt.Sprint(n)
+				if n == 0 && mode == "rebase" {
+					return
+				}
+				if n == 0 {
+					gitRunnerFor(t, i.WorkingDir)("reset", "--hard", later)
+				} else if gitHead(t, i.WorkingDir) != later {
+					t.Error("fixture did not change the checkout")
+				}
+				if mode == "verify-fix" {
+					content := "broken"
+					if n == 2 {
+						content = "fixed"
+					}
+					mustWrite(t, filepath.Join(i.WorkingDir, "fix.txt"), content)
+				}
+				if n+1 < want {
+					expireDispatchToken(source)
+				}
+			}
+			code, _ := p.runStage(repo, inv, "--upload-trace")
+			events, _ := p.snapshot()
+			if code != exitOK || len(envs) != want {
+				t.Fatalf("exit %d spawns %d want %d, events %v", code, len(envs), want, events)
+			}
+			for n, env := range envs {
+				if env["FISHHAWK_API_TOKEN"] != issued[n] || env["private"] != fmt.Sprint(n) {
+					t.Error("earlier invocation changed")
+				}
+			}
+			// Every refresh must follow key rotation, without fetching another prompt.
+			var mints []string
+			for n, event := range events {
+				if event == "bound" && len(mints) > 1 && events[n-1] != "key" {
+					t.Error("missing key rotation")
+				}
+				if event == "bound" || event == "empty" || event == "prompt" {
+					mints = append(mints, event)
+				}
+			}
+			if !slices.Equal(mints, append([]string{"prompt"}, slices.Repeat([]string{"bound"}, want)...)) {
+				t.Errorf("unexpected refreshes %v", events)
+			}
+		})
+	}
+	t.Run("self-retry", func(t *testing.T) {
+		// Isolate the two primary calls from lifecycle authorization.
+		// The real retry endpoint refuses the active stage in the wire test.
+		repo, p, later := preparedDispatch(t, "normal")
+		gitRunnerFor(t, repo)("reset", "--hard", p.head)
+		ctx := t.Context()
+		key, err := p.IssueKey(ctx, refreshRun, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := newAttemptMCPTokenSource(p, refreshRun, key, upload.NewMCPTokenBinding(refreshStage, refreshAttempt, p.head), io.Discard)
+		tok, err := src.mint(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config{workingDir: repo, runID: refreshRun, stageID: refreshStage, stageAttempt: refreshAttempt, mcpTokens: src}
+		base := agent.Invocation{WorkingDir: repo, Env: map[string]string{"FISHHAWK_API_TOKEN": tok.Token, "other": "kept"}}
+		fake := &fakeInvoker{canned: agent.Result{OK: true}}
+		primary := &stageInvoker{Invoker: fake, cfg: &cfg, initial: true}
+		_, _ = invokePrimaryAgent(ctx, primary, base, nil, &cfg, io.Discard)
+		first := fake.gotInv.Env
+		gitRunnerFor(t, repo)("reset", "--hard", later)
+		expireDispatchToken(src)
+		_, _ = invokePrimaryAgent(ctx, primary, base, primaryResumeDecision(nil, 1), &cfg, io.Discard)
+		next := p.check("key", "bound", "key", "bound")
+		if next == tok.Token || first["FISHHAWK_API_TOKEN"] != tok.Token || fake.gotInv.Env["FISHHAWK_API_TOKEN"] != next || fake.gotInv.Env["other"] != "kept" {
+			t.Error("self-retry did not isolate credentials")
+		}
+	})
+	t.Run("stale-dispatch", func(t *testing.T) {
+		repo := initRepo(t)
+		old := newDispatchPeer(t, repo, 201, 409, 201)
+		inv := &fakeInvoker{canned: agent.Result{OK: true}}
+		code, _ := old.runStage(repo, inv)
+		if code != exitOK || inv.gotInv == nil {
+			t.Fatal("stale dispatch lost ordinary access")
+		}
+		source := dispatchTee(t, *inv.gotInv).tokens
+		nextRepo, git := compileGateRepo(t)
+		git("commit", "--allow-empty", "-m", "new checkout")
+		next := newDispatchPeer(t, nextRepo)
+		next.prompt.StageAttempt = "successor"
+		fresh := &fakeInvoker{canned: agent.Result{OK: true}}
+		code, _ = next.runStage(nextRepo, fresh)
+		next.checkMints("bound")
+		_, token := next.snapshot()
+		if code != exitOK || fresh.gotInv == nil || token == "" || token == inv.gotInv.Env["FISHHAWK_API_TOKEN"] || fresh.gotInv.Env["FISHHAWK_API_TOKEN"] != token {
+			t.Fatal("successor lost independent issuance")
+		}
+		expireDispatchToken(source)
+		ordinary := source.bearer(t.Context())
+		if ordinary == "" || ordinary == token || ordinary == inv.gotInv.Env["FISHHAWK_API_TOKEN"] {
+			t.Error("stale attempt did not independently downgrade")
+		}
+		expireDispatchToken(source)
+		_ = source.bearer(t.Context())
+		old.checkMints("bound", "bound", "empty", "empty")
+		events, _ := old.snapshot()
+		if len(events) < 2 || events[1] != "prompt" || slices.Contains(events[2:], "prompt") {
+			t.Error("refresh fetched a successor prompt")
+		}
+	})
+}
+
+func expireDispatchToken(s *mcpTokenSource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokenExpiry = time.Time{}
+	s.keyExpiry = time.Time{}
 }

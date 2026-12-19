@@ -637,3 +637,92 @@ Before #4186, cancelling a decomposed parent transitioned only the parent, so ev
 - **Fired by:** `transitionStage` (`TransitionStage`, `TransitionStageFrom`, `TransitionStageFromAttempt` — every `FailStage`, cancel, trace-upload and fix-up recovery path), `TransitionStageFromAttemptGuarded`, `FailScopeParkAndAppend` and `SupersedeStrandedStageOnMerge`, whenever the committed stage state is terminal; `TransitionRun` whenever the committed run state is terminal. A same-state re-application fires again, so an observer must be idempotent.
 - **Not fired by:** the transaction-scoped `TransitionStageFromTx` / `TransitionStageFromLiveRunTx` (their only caller, `concurrency.Admit`, moves to dispatched), `RetryStage`, `RetryRun`, `ReviveRunOnReopen` (they leave a terminal state), or a refused transition.
 - **Contract:** runs AFTER the transaction commits, synchronously on the caller's goroutine, best-effort — it returns nothing, so it can never fail or roll back the transition. It takes its own locks in its own transaction, so a caller must not invoke a transition while holding a run-row lock in an open transaction on another connection.
+
+## Plan defect reports (ADR-165 D1, #6241)
+
+`PlanDefectStore` is an optional Postgres capability. The server authorizes
+the reporting run and current implement attempt, validates the request and
+probes `PlanDefectExistsForStage` before expensive reads. The request limits
+are 65,536 bytes for the complete entity and 12,000 UTF-8 bytes per decoded
+string before redaction, both inclusive. A positive probe means the stage
+already has a report. A negative result reserves nothing.
+
+`LoadPlanDefectSnapshot` takes the authorized reporter and explicit readers.
+Use the server's inherited-run clearance against the original reporter for
+every parent lookup. The loader checks the exact account (including NULL),
+repository and requested ID before reading that parent's stages. It stops
+at the first plan, including an invalid one, within eight runs. Read errors
+discard partial results. The reporting stage, dispatch stamp, credential
+and runner-reported base stay on the child. The server cannot attest the
+checkout.
+
+`ProvePlanDefect` binds one approved dispatch to the stored plan content,
+uploaded digest, generation and revision events, cached workflow and
+effective gate. It joins submissions by database time and decision evidence
+by chain sequence. A peer submitted before implement dispatch can publish
+its audit after the reached event. Amendments retain publication order.
+Only distinct eligible current humans count. For forge revalidation, an
+unresolved discarded human may explain part of a recorded aggregate.
+Agents and corroborated recorded-only delegated votes cannot. A proven
+count-only raise still needs the raised number of matching fresh humans.
+Ambiguous generations, joins or quorum fail closed.
+
+The caller supplies pure policy and target functions and a freshly built
+sanitized report. The proof holds copied pins including the original step
+and criterion digest. Redaction can change the criterion text while preserving
+its presence. The digest never enters the report. The store freezes the
+sanitized payload before waiting. Evidence remains untrusted data.
+
+### Transaction and query ownership
+
+Under ADR-002 the credential-bound queries form one feature in
+`mcptoken/queries.sql`. Issuance and reporting share ordered stage locks.
+The token, artifact lock, capacity, source and projection queries live there
+together to avoid a second generated query group. This package imports only
+the generated `mcptoken/db` leaf to avoid a cycle. Bind that leaf and the
+existing run, artifact, approval and audit queries to the same
+`postgres.WithTenant` transaction. No pool, live repository, forge or server
+lookup belongs in the locked proof.
+
+1. Bound lock waits with the transaction-local timeout. Visit only cleared
+   run IDs in UUID order. Check ownership and lock each ordered stage set
+   `FOR NO KEY UPDATE` before taking any run locks. Lock the runs in the same
+   order, check the accounts again and compare freshly read ordered stage
+   membership. A committed sibling insert invalidates the read even when
+   the executing stage is unchanged.
+2. Check the active dispatch and lineage, then lock the token `FOR SHARE`.
+   Check its identity, run, revocation, expiry, grant and entire binding.
+   Use a separate READ COMMITTED statement under the reporting run lock
+   to probe the chain again. The lock serializes chained appends through
+   commit. The projection has no say in capacity.
+3. Upgrade the plan stage to `FOR UPDATE` to exclude artifact and approval
+   FK inserts. Lock the approved artifact `FOR SHARE`. Read all artifacts,
+   submissions and ordered owner events and repeat the same proof and target
+   fold. Compare the complete pins, even if the new proof succeeds. Recheck
+   expiry after the waits, immediately before `audit.AppendChainedTx`.
+4. Project metadata from the returned agent entry and release the receipt
+   only after commit. A failed proof, lock or write aborts the transaction.
+   An uncertain commit or lost receipt requires an authorized chain check.
+
+Until #6242, #6243 and #6244, a committed report occupies the only slot for
+that run and stage. Token rotation, retry, failed child or fix-up, index
+loss and rollback of the schema cannot free it. Old dispatch authority
+expires on redispatch. A fresh valid grant still encounters the occupied
+slot. Both probes map an occupied slot to 422 `plan_defect_budget_exhausted`.
+Ask an authorized operator to check the audit chain. A new token or another
+attempt cannot free this slot. Further reports for this stage are unavailable
+until report closure is supported. Other stages remain independent. Recording
+changes no stage state, checkpoint, retry counter or disposition.
+
+### Reconstruction
+
+`RebuildPlanDefectsForRun` takes the same run lock and replaces just the
+exact tenant/run projection from ordered chain sources. The shared projector
+checks each envelope, owner, actor, binding, report shape, sequence and
+entry hash. Malformed input or a write failure rolls back the replacement.
+Replay needs no live credential or current approval. It neither changes
+history nor verifies continuity across the omitted categories. Verify the
+complete chain separately. After reapplying migration 0134 an authorized
+maintenance caller must enumerate affected tenant/run pairs and compare
+counts, sequences and hashes after rebuilding. There is no automatic replay
+or shipped rebuild command.

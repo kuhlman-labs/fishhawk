@@ -1,0 +1,15 @@
+id: scenario:issue-6241/implement-only-grant
+statement: POST /v0/runs/{run_id}/mcp-token denies reporting to executing plan and review stages. Their own ordinary tokens cannot submit defects.
+verify_hint: Use the dispatched plan in trace-upload-target and the running review in plan-defect-ready, each on its own run. Confirm type and stamp by GET /v0/stages/{stage_id}. Each complete signed mint returns 409 plan_defect_attempt_mismatch without issuance. Sign {} separately for 201 and match token_id on GET /v0/runs/{run_id}/audit?category=mcp_token_issued. Require write:messages and no write:plan-defects. Their valid POST /v0/runs/{run_id}/plan-defects returns 403 insufficient_scope. The executing implement control gets 201 for both operations.
+steps: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. For plan use trace-upload-target target-run/stages.plan. For review use plan-defect-ready review-run/stages.review. Verify type and stamp, compare GET P/audit?category=mcp_token_issued around bound mint, then sign {} separately and match token_id to scopes there. Submit with ordinary token. Repeat with bound implement control.
+steps_carried_from: head d25b1debb419de54ccc02aa631e9cab33db70054 recorded_at 2026-12-18T22:38:39Z
+assertions:
+    expected: Plan and review cannot mint reporting grants or report with ordinary tokens. Implement can do both.
+    observed_at_record: Both returned 409 plan_defect_attempt_mismatch with unchanged issuance, then 201 with write:messages and no reporting scope, then 403 insufficient_scope. Implement 201 twice.
+    repro_handle: POST /v0/runs/7e3f0f44-166a-447e-8f24-9ea992829eb0/plan-defects
+origin:
+    issue: 6241
+    pr: 6431
+    run_id: d4fad1fd-6fec-4502-b640-658fe2f909ff
+    head_sha: 408149a6e112eacadd9f3d1294b32dcd0c2d7e5c
+    recorded_at: 2026-12-19T00:10:43Z

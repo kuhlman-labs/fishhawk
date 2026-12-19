@@ -4,26 +4,36 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/wirecontract"
 )
 
 // fakeMCPTokenRepo is an in-memory mcptoken.Repository for handler
@@ -31,12 +41,13 @@ import (
 // Authenticate / Revoke / RevokeForRun are stubbed enough to let
 // the rest of the suite read back the issuance.
 type fakeMCPTokenRepo struct {
-	mu        sync.Mutex
-	issued    []mcptoken.IssueParams
-	tokens    map[uuid.UUID]*mcptoken.Token
-	byPlain   map[string]*mcptoken.Token
-	issueErr  error
-	nextToken func(p mcptoken.IssueParams) *mcptoken.Token
+	mu         sync.Mutex
+	issued     []mcptoken.IssueParams
+	tokens     map[uuid.UUID]*mcptoken.Token
+	byPlain    map[string]*mcptoken.Token
+	issueCalls int
+	issueErr   error
+	nextToken  func(p mcptoken.IssueParams) *mcptoken.Token
 }
 
 func newFakeMCPTokenRepo() *fakeMCPTokenRepo {
@@ -49,8 +60,13 @@ func newFakeMCPTokenRepo() *fakeMCPTokenRepo {
 func (f *fakeMCPTokenRepo) Issue(_ context.Context, p mcptoken.IssueParams) (*mcptoken.Token, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.issueCalls++
 	if f.issueErr != nil {
 		return nil, f.issueErr
+	}
+	if p.Binding != nil {
+		pin := *p.Binding
+		p.Binding = &pin
 	}
 	f.issued = append(f.issued, p)
 	var tok *mcptoken.Token
@@ -70,6 +86,10 @@ func (f *fakeMCPTokenRepo) Issue(_ context.Context, p mcptoken.IssueParams) (*mc
 			Scopes:    append([]string(nil), p.Scopes...),
 			PlainText: mcptoken.TokenPrefix + "stub-plaintext-" + id.String(),
 		}
+	}
+	if p.Binding != nil {
+		binding := *p.Binding
+		tok.Binding = &binding
 	}
 	f.tokens[tok.ID] = tok
 	if tok.PlainText != "" {
@@ -117,8 +137,9 @@ func (f *fakeMCPTokenRepo) GetByID(_ context.Context, id uuid.UUID) (*mcptoken.T
 // AppendChained calls. Sufficient for handler tests that assert
 // the right audit row was written.
 type auditCapture struct {
-	mu       sync.Mutex
-	appended []audit.ChainAppendParams
+	mu        sync.Mutex
+	appended  []audit.ChainAppendParams
+	appendErr error
 }
 
 func (a *auditCapture) Append(_ context.Context, _ audit.AppendParams) (*audit.Entry, error) {
@@ -132,7 +153,7 @@ func (a *auditCapture) AppendChained(_ context.Context, p audit.ChainAppendParam
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.appended = append(a.appended, p)
-	return &audit.Entry{}, nil
+	return &audit.Entry{}, a.appendErr
 }
 func (a *auditCapture) AppendGlobalChained(_ context.Context, _ audit.GlobalChainAppendParams) (*audit.Entry, error) {
 	return nil, errors.New("not implemented")
@@ -839,7 +860,9 @@ func TestHandleIssueMCPToken_ScopesNeverReachHostDispatch(t *testing.T) {
 // of the handler read, which normally loads the actual fixture row.
 type mcpAccountRuns struct {
 	run.Repository
-	firstRow           *run.Run
+	firstRow, finalRow *run.Run
+	nilFinal           bool
+	stageErr           error
 	firstErr, finalErr error
 	reads              []uuid.UUID
 	stageReads         int
@@ -851,25 +874,29 @@ func (r *mcpAccountRuns) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, er
 		if r.firstRow != nil || r.firstErr != nil {
 			return r.firstRow, r.firstErr
 		}
-	} else if r.finalErr != nil {
-		return nil, r.finalErr
+	} else if r.finalErr != nil || r.nilFinal || r.finalRow != nil {
+		return r.finalRow, r.finalErr
 	}
 	return r.Repository.GetRun(ctx, id)
 }
 
 func (r *mcpAccountRuns) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
 	r.stageReads++
-	return r.Repository.ListStagesForRun(ctx, id)
+	rows, err := r.Repository.ListStagesForRun(ctx, id)
+	if r.stageErr != nil {
+		return rows, r.stageErr // partial data is never authoritative
+	}
+	return rows, err
 }
 
 type mcpAccountSigner struct {
-	*signingFake
+	signing.Repository
 	verifies int
 }
 
 func (s *mcpAccountSigner) Verify(ctx context.Context, id uuid.UUID, message, signature []byte) error {
 	s.verifies++
-	return s.signingFake.Verify(ctx, id, message, signature)
+	return s.Repository.Verify(ctx, id, message, signature)
 }
 
 func checkMCPRefusal(t *testing.T, got int, header http.Header, body []byte, status int, code string, secrets ...string) {
@@ -910,124 +937,838 @@ func checkMCPIssuedAudit(t *testing.T, payload []byte, resp mcpTokenResponse, sc
 // With a valid signature and writable store, dropping the handler check
 // issues a token even after a failed wrapper read or a change of owner.
 func TestHandleIssueMCPToken_ResolvedAccount(t *testing.T) {
+	testMintOwnership(t, nil)
+}
+
+// TestPlanDefectIntegratedOwnership repeats the same independent wrapper and
+// handler faults with real stores behind the counters, including a usable key.
+func TestPlanDefectIntegratedOwnership(t *testing.T) {
+	testMintOwnership(t, pgtest.NewPool(t))
+}
+
+func testMintOwnership(t *testing.T, pool *pgxpool.Pool) {
+	ownerID, foreignID := authzAcctA, authzAcctB
+	var owned, local *mintDatabase
+	if pool != nil {
+		ownerID, foreignID = seedPGAccount(t, pool).String(), seedPGAccount(t, pool).String()
+		owned, local = newMintDatabase(t, pool, ownerID), newMintDatabase(t, pool, "")
+	}
 	lookupErr := errors.New("synthetic lookup fault")
 	roleErr := errors.New("synthetic role fault")
-	owner, foreign := bearerID(authzAcctA), bearerID(authzAcctB)
+	owner, foreign := bearerID(ownerID), bearerID(foreignID)
+	for _, shape := range []string{"empty", "tuple"} {
+		for _, tc := range []struct {
+			name                                               string
+			caller                                             Identity
+			local, unsigned, wrongKey, csrf, nilFinal, wrongID bool
+			firstErr, finalErr                                 error
+			ownerChanged, wrapperDenied                        bool
+			roles                                              fakeAccountRoles
+			status                                             int
+			code                                               string
+		}{
+			{name: "transient-foreign", caller: foreign, firstErr: lookupErr, status: 403, code: "account_forbidden"},
+			{name: "transient-anonymous", firstErr: lookupErr, status: 403, code: "account_forbidden"},
+			{name: "transient-unbound-bearer", caller: bearerID(""), firstErr: lookupErr, status: 403, code: "account_forbidden"},
+			{name: "missing-foreign", caller: foreign, firstErr: run.ErrNotFound, status: 403, code: "account_forbidden"},
+			{name: "owner-changed", caller: foreign, ownerChanged: true, status: 403, code: "account_forbidden"},
+			{name: "stable-foreign", caller: foreign, wrapperDenied: true, status: 403, code: "account_forbidden"},
+			{name: "unsigned-foreign", caller: foreign, unsigned: true, firstErr: lookupErr, status: 403, code: "account_forbidden"},
+			{name: "cookie-unbound", caller: cookieID(""), local: true, firstErr: lookupErr, status: 403, code: "account_unresolved"},
+			{name: "cookie-member", caller: cookieID(ownerID), roles: fakeAccountRoles{role: account.RoleMember}, firstErr: lookupErr, status: 403, code: "insufficient_role"},
+			{name: "cookie-role-error", caller: cookieID(ownerID), roles: fakeAccountRoles{err: roleErr}, firstErr: lookupErr, status: 503, code: "service_unavailable"},
+			{name: "final-missing", caller: owner, firstErr: lookupErr, finalErr: run.ErrNotFound, status: 404, code: "run_not_found"},
+			{name: "final-error", caller: owner, firstErr: lookupErr, finalErr: lookupErr, status: 500, code: "internal_error"},
+			{name: "final-nil", caller: owner, nilFinal: true, status: 500, code: "internal_error"},
+			{name: "final-wrong-id", caller: owner, wrongID: true, status: 500, code: "internal_error"},
+			{name: "csrf", caller: cookieID(ownerID), roles: fakeAccountRoles{role: account.RoleAdmin}, csrf: true, status: 403, code: "csrf_required"},
+			{name: "owner", caller: owner, status: 201},
+			{name: "admin", caller: cookieID(ownerID), roles: fakeAccountRoles{role: account.RoleAdmin}, status: 201},
+			{name: "local", local: true, status: 201},
+			{name: "anonymous", wrapperDenied: true, status: 403, code: "account_forbidden"},
+			{name: "unbound-bearer", caller: bearerID(""), wrapperDenied: true, status: 403, code: "account_forbidden"},
+			{name: "wrong-role", caller: cookieID(ownerID), roles: fakeAccountRoles{role: account.RoleMember}, wrapperDenied: true, status: 403, code: "insufficient_role"},
+			{name: "transient-owner", caller: owner, firstErr: lookupErr, status: 201},
+			{name: "cookie-admin", caller: cookieID(ownerID), roles: fakeAccountRoles{role: account.RoleAdmin}, firstErr: lookupErr, status: 201},
+			{name: "transient-local", local: true, firstErr: lookupErr, status: 201},
+			{name: "unsigned-owner", caller: owner, unsigned: true, firstErr: lookupErr, status: 401, code: "auth_required"},
+			{name: "wrong-key-owner", caller: owner, wrongKey: true, firstErr: lookupErr, status: 401, code: "signature_invalid"},
+		} {
+			t.Run(shape+"/"+tc.name, func(t *testing.T) {
+				db := owned
+				if tc.local {
+					db = local
+				}
+				runs := &mcpAccountRuns{firstErr: tc.firstErr, finalErr: tc.finalErr, nilFinal: tc.nilFinal}
+				signer := &mcpAccountSigner{}
+				var row *run.Run
+				var stage *run.Stage
+				var priv ed25519.PrivateKey
+				var before mintCounts
+				if db != nil {
+					row, stage, priv = db.row, db.stage, db.key
+					runs.Repository, signer.Repository = db.runs, db.keys
+					before = db.counts(t)
+				} else {
+					base := newOrchestratorRepo()
+					row = base.seedRun()
+					if !tc.local {
+						row.AccountID = ownerID
+					}
+					stage = base.seedStage(row.ID, 1, run.StageStateRunning)
+					stage.Type = run.StageTypeImplement
+					keys := newSigningFake()
+					priv, _ = keys.issue(t, row.ID)
+					runs.Repository, signer.Repository = base, keys
+				}
+				if tc.wrongID {
+					wrong := *row
+					wrong.ID = uuid.New()
+					runs.finalRow = &wrong
+				}
+				if tc.ownerChanged {
+					before := *row
+					before.AccountID = foreignID
+					runs.firstRow = &before
+				}
+
+				if tc.unsigned {
+					priv = nil
+				} else if tc.wrongKey {
+					priv, _ = newSigningFake().issue(t, row.ID)
+				}
+				body, binding, scopes := mintRequestFor(stage, shape == "tuple")
+				req := newMCPTokenRequest(row.ID, priv, body)
+				api, sessions := stubToken(), newFakeAuthRepo()
+				secrets := []string{ownerID, foreignID, lookupErr.Error(), roleErr.Error(), req.Header.Get("X-Fishhawk-Signature")}
+				switch {
+				case tc.caller.TokenID != "":
+					api.tok.AccountID = tc.caller.AccountID
+					req.Header.Set("Authorization", "Bearer "+api.tok.PlainText)
+					secrets = append(secrets, api.tok.PlainText)
+				case tc.caller.SessionID != "":
+					var acct uuid.UUID
+					if tc.caller.AccountID != "" {
+						acct = uuid.MustParse(tc.caller.AccountID)
+					}
+					_, session, err := sessions.SignIn(t.Context(), "github", auth.GitHubProfile{ID: 42, Login: "op"}, acct)
+					if err != nil {
+						t.Fatal("fixture sign-in failed")
+					}
+					csrf, err := generateCSRFToken()
+					if err != nil {
+						t.Fatal("fixture CSRF generation failed")
+					}
+					req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: session.PlainText})
+					req.AddCookie(&http.Cookie{Name: CSRFCookieName, Value: csrf})
+					if !tc.csrf {
+						req.Header.Set(CSRFHeaderName, csrf)
+					}
+					secrets = append(secrets, session.PlainText, csrf)
+				}
+				tokens, events := newFakeMCPTokenRepo(), &auditCapture{}
+				var tokenRepo mcptoken.Repository = tokens
+				var auditRepo audit.Repository = events
+				if db != nil {
+					tokenRepo, auditRepo = db.tokens, db.events
+				}
+				issues, appends := &mintIssues{Repository: tokenRepo}, &mintAudits{Repository: auditRepo}
+				s := New(Config{
+					Logger: slog.New(slog.DiscardHandler), RunRepo: runs, SigningRepo: signer,
+					MCPTokenRepo: issues, AuditRepo: appends, APITokenRepo: api, AuthRepo: sessions, AccountRoles: tc.roles,
+				})
+				rec := httptest.NewRecorder()
+				s.Handler().ServeHTTP(rec, req)
+
+				wantReads := []uuid.UUID{row.ID, row.ID}
+				if tc.wrapperDenied {
+					wantReads = wantReads[:1]
+				}
+				if tc.csrf {
+					wantReads = nil
+				}
+				if !slices.Equal(runs.reads, wantReads) {
+					t.Errorf("unexpected GetRun sequence (%d calls, want %d)", len(runs.reads), len(wantReads))
+				}
+				if tc.status != http.StatusCreated {
+					checkMCPRefusal(t, rec.Code, rec.Header(), rec.Body.Bytes(), tc.status, tc.code, secrets...)
+					wantVerify := 0
+					if tc.wrongKey {
+						wantVerify = 1
+					}
+					if db != nil && db.counts(t) != before {
+						t.Error("denial changed persisted keys, tokens or issuance events")
+					}
+					if signer.verifies != wantVerify || runs.stageReads != 0 || issues.calls != 0 || appends.calls != 0 {
+						t.Errorf("Verify=%d stage reads=%d Issue=%d audit=%d, want Verify=%d and no side effects",
+							signer.verifies, runs.stageReads, issues.calls, appends.calls, wantVerify)
+					}
+					if len(tokens.issued) != 0 || len(tokens.tokens) != 0 || len(tokens.byPlain) != 0 || len(events.appended) != 0 {
+						t.Error("denial left a token or audit in the fake stores")
+					}
+					return
+				}
+				var resp mcpTokenResponse
+				if rec.Code != tc.status || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.RunID != row.ID || resp.Token == "" ||
+					signer.verifies != 1 || runs.stageReads != 1 || issues.calls != 1 || appends.calls != 1 {
+					t.Fatalf("expected one verified issuance and audit, status=%d", rec.Code)
+				}
+				if db != nil {
+					db.checkIssued(t, s, before, resp, binding, scopes)
+					return
+				}
+				if len(tokens.issued) != 1 || len(tokens.tokens) != 1 || len(events.appended) != 1 {
+					t.Fatal("missing token or audit")
+				}
+				params, stored, event := tokens.issued[0], tokens.tokens[resp.TokenID], events.appended[0]
+				if params.RunID != row.ID || params.TTL != mcptoken.DefaultTTL ||
+					params.AccountID != row.AccountID || !slices.Equal(params.Scopes, scopes) ||
+					!reflect.DeepEqual(params.Binding, binding) || stored == nil || !reflect.DeepEqual(stored.Binding, binding) ||
+					stored.PlainText != resp.Token || !stored.ExpiresAt.Equal(resp.ExpiresAt) ||
+					event.RunID != row.ID || event.Category != CategoryMCPTokenIssued {
+					t.Error("unexpected grant, stored token or audit event")
+				}
+				checkMCPIssuedAudit(t, event.Payload, resp, params.Scopes)
+			})
+		}
+	}
+}
+
+const mintBase = "0123456789abcdef0123456789abcdef01234567"
+
+func mintWire(id uuid.UUID, attempt, base string) string {
+	return fmt.Sprintf(`{"stage_id":%q,"stage_attempt":%q,"base_sha":%q}`, id.String(), attempt, base)
+}
+
+func mintRequestFor(st *run.Stage, bound bool) ([]byte, *mcptoken.Binding, []string) {
+	scopes := []string{"mcp:read", "write:scope-amendments"}
+	if !bound {
+		return nil, nil, scopes
+	}
+	b := &mcptoken.Binding{StageID: st.ID, StageAttempt: run.StageAttemptToken(st.DispatchedAt), BaseSHA: mintBase}
+	return []byte(mintWire(b.StageID, b.StageAttempt, b.BaseSHA)), b, append(scopes, "write:plan-defects")
+}
+
+type mintIssues struct {
+	mcptoken.Repository
+	calls int
+}
+
+func (m *mintIssues) Issue(ctx context.Context, p mcptoken.IssueParams) (*mcptoken.Token, error) {
+	m.calls++
+	return m.Repository.Issue(ctx, p)
+}
+
+type mintAudits struct {
+	audit.Repository
+	calls int
+}
+
+func (m *mintAudits) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	m.calls++
+	return m.Repository.AppendChained(ctx, p)
+}
+
+type mintDatabase struct {
+	pool   *pgxpool.Pool
+	runs   run.Repository
+	tokens mcptoken.Repository
+	events audit.Repository
+	keys   signing.Repository
+	api    apitoken.Repository
+	row    *run.Run
+	stage  *run.Stage
+	key    ed25519.PrivateKey
+	owner  string
+	server *Server
+}
+
+type mintCounts struct{ keys, tokens, events int }
+
+func (d *mintDatabase) counts(t *testing.T) mintCounts {
+	t.Helper()
+	var c mintCounts
+	err := d.pool.QueryRow(t.Context(), `SELECT
+        (SELECT count(*) FROM signing_keys WHERE run_id=$1),
+        (SELECT count(*) FROM mcp_tokens WHERE run_id=$1)`, d.row.ID).Scan(&c.keys, &c.tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := d.events.ListForRunByCategory(t.Context(), d.row.ID, CategoryMCPTokenIssued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.events = len(entries)
+	return c
+}
+
+func newMintDatabase(t *testing.T, pool *pgxpool.Pool, owner string) *mintDatabase {
+	t.Helper()
+	ctx := t.Context()
+	d := &mintDatabase{pool: pool, runs: run.NewPostgresRepository(pool), tokens: mcptoken.NewPostgresRepository(pool),
+		events: audit.NewPostgresRepository(pool), keys: signing.NewPostgresRepository(pool), api: apitoken.NewPostgresRepository(pool)}
+	row, err := d.runs.CreateRun(ctx, run.CreateRunParams{Repo: "sample/widget", WorkflowID: "build", WorkflowSHA: "deadbeef", TriggerSource: run.TriggerCLI, RunnerKind: run.RunnerKindLocal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner != "" {
+		if _, err = pool.Exec(ctx, "UPDATE runs SET account_id=$1 WHERE id=$2", owner, row.ID); err != nil {
+			t.Fatal(err)
+		}
+		d.owner = d.operator(t, owner)
+	}
+	d.row, err = d.runs.TransitionRun(ctx, row.ID, run.StateRunning)
+	if err != nil || d.row.AccountID != owner {
+		t.Fatal("start run with exact owner")
+	}
+	d.stage, err = d.runs.CreateStage(ctx, run.CreateStageParams{RunID: row.ID, Sequence: 1, Type: run.StageTypeImplement, ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []run.StageState{run.StageStateDispatched, run.StageStateRunning} {
+		d.stage, err = d.runs.TransitionStage(ctx, d.stage.ID, state, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.server = New(Config{Logger: slog.New(slog.DiscardHandler), RunRepo: d.runs, SigningRepo: d.keys, APITokenRepo: d.api, MCPTokenRepo: d.tokens, AuditRepo: d.events})
+	w := d.postKey(t, d.owner)
+	var issued signingKeyResponse
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &issued) != nil || issued.RunID != row.ID {
+		t.Fatalf("signing-key status=%d", w.Code)
+	}
+	d.key, err = base64.StdEncoding.DecodeString(issued.PrivateKey)
+	if err != nil || len(d.key) != ed25519.PrivateKeySize || d.counts(t) != (mintCounts{keys: 1}) {
+		t.Fatal("signing-key bootstrap failed")
+	}
+	return d
+}
+
+func (d *mintDatabase) operator(t *testing.T, acct string) string {
+	t.Helper()
+	tok, err := d.api.IssueForAccount(t.Context(), "github:"+uuid.NewString(), []string{"write:runs"}, acct)
+	if err != nil {
+		t.Fatal("issue account bearer")
+	}
+	return tok.PlainText
+}
+
+func (d *mintDatabase) postKey(t *testing.T, bearer string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/v0/runs/"+d.row.ID.String()+"/signing-key", strings.NewReader("{}"))
+	if bearer != "" {
+		r.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	w := httptest.NewRecorder()
+	d.server.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func (d *mintDatabase) checkIssued(t *testing.T, s *Server, before mintCounts, out mcpTokenResponse, binding *mcptoken.Binding, scopes []string) {
+	t.Helper()
+	before.tokens++
+	before.events++
+	if got := d.counts(t); got != before {
+		t.Fatalf("committed counts=%v want %v", got, before)
+	}
+	stored, err := d.tokens.GetByID(t.Context(), out.TokenID)
+	if err != nil || stored.ID != out.TokenID || stored.RunID != d.row.ID || !stored.ExpiresAt.Equal(out.ExpiresAt) ||
+		stored.PlainText != "" || !slices.Equal(stored.Scopes, scopes) || !reflect.DeepEqual(stored.Binding, binding) {
+		t.Fatal("persisted grant, expiry or binding mismatch")
+	}
+	authed, err := d.tokens.Authenticate(t.Context(), out.Token)
+	if err != nil || !reflect.DeepEqual(authed, stored) {
+		t.Fatal("authenticated grant does not match persisted token")
+	}
+	var id Identity
+	probe := s.bearerAuth(d.api, d.tokens, nil)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { id = IdentityFrom(r.Context()) }))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+out.Token)
+	probe.ServeHTTP(httptest.NewRecorder(), req)
+	if id.TokenID != out.TokenID.String() || id.Subject != "mcp:run:"+d.row.ID.String() || id.AccountID != d.row.AccountID || !slices.Equal(id.Scopes, scopes) {
+		t.Fatal("wrong authenticated identity or scopes")
+	}
+	entries, err := d.events.ListForRunByCategory(t.Context(), d.row.ID, CategoryMCPTokenIssued)
+	if err != nil || len(entries) != before.events {
+		t.Fatal("read back issuance audit")
+	}
+	last := entries[len(entries)-1]
+	var owner *uuid.UUID
+	if d.row.AccountID != "" {
+		o := uuid.MustParse(d.row.AccountID)
+		owner = &o
+	}
+	if !reflect.DeepEqual(last.AccountID, owner) || last.RunID == nil || *last.RunID != d.row.ID {
+		t.Error("wrong issuance audit owner or run")
+	}
+	checkMCPIssuedAudit(t, last.Payload, out, scopes)
+}
+
+func TestPlanDefectBootstrapOwnership(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	for _, name := range []string{"owned", "untenanted"} {
+		t.Run(name, func(t *testing.T) {
+			owner := ""
+			if name == "owned" {
+				owner = seedPGAccount(t, pool).String()
+			}
+			d := newMintDatabase(t, pool, owner)
+			if owner != "" {
+				for who, bearer := range map[string]string{"anonymous": "", "foreign": d.operator(t, seedPGAccount(t, pool).String())} {
+					t.Run(who+"/key", func(t *testing.T) {
+						before := d.counts(t)
+						w := d.postKey(t, bearer)
+						checkMCPRefusal(t, w.Code, w.Header(), w.Body.Bytes(), 403, "account_forbidden", bearer, owner, "private_key")
+						if d.counts(t) != before {
+							t.Error("denial persisted a key or token")
+						}
+					})
+					for _, shape := range []string{"empty", "bound"} {
+						t.Run(who+"/"+shape, func(t *testing.T) {
+							before := d.counts(t)
+							body, _, _ := mintRequestFor(d.stage, shape == "bound")
+							sig := hex.EncodeToString(ed25519.Sign(d.key, signing.ComputeMessage(body)))
+							res, data := postSignedMCPToken(t, d.server.Handler(), d.row.ID, body, sig, bearer)
+							checkMCPRefusal(t, res.StatusCode, res.Header, data, 403, "account_forbidden", sig, bearer, owner)
+							if d.counts(t) != before {
+								t.Error("denial changed persisted counts")
+							}
+						})
+					}
+				}
+			}
+			// A second key does not invalidate the original run key. It
+			// proves possession, not which process prepared a checkout.
+			if d.postKey(t, d.owner).Code != 201 || d.counts(t) != (mintCounts{keys: 2}) {
+				t.Fatal("expected a second signing key and no mint")
+			}
+			mint := func(t *testing.T, bound bool) {
+				t.Helper()
+				before := d.counts(t)
+				body, binding, scopes := mintRequestFor(d.stage, bound)
+				sig := hex.EncodeToString(ed25519.Sign(d.key, signing.ComputeMessage(body)))
+				res, data := postSignedMCPToken(t, d.server.Handler(), d.row.ID, body, sig, d.owner)
+				var out mcpTokenResponse
+				if res.StatusCode != 201 || json.Unmarshal(data, &out) != nil || out.RunID != d.row.ID {
+					t.Fatalf("mint status=%d", res.StatusCode)
+				}
+				d.checkIssued(t, d.server, before, out, binding, scopes)
+			}
+			t.Run("empty", func(t *testing.T) { mint(t, false) })
+			t.Run("bound", func(t *testing.T) { mint(t, true) })
+			t.Run("redispatch", func(t *testing.T) {
+				stale, _, _ := mintRequestFor(d.stage, true)
+				for _, state := range []run.StageState{run.StageStateAwaitingInput, run.StageStatePending, run.StageStateDispatched, run.StageStateRunning} {
+					stage, err := d.runs.TransitionStage(t.Context(), d.stage.ID, state, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					d.stage = stage
+				}
+				before := d.counts(t)
+				sig := hex.EncodeToString(ed25519.Sign(d.key, signing.ComputeMessage(stale)))
+				res, data := postSignedMCPToken(t, d.server.Handler(), d.row.ID, stale, sig, d.owner)
+				checkMCPRefusal(t, res.StatusCode, res.Header, data, 409, "plan_defect_attempt_mismatch", sig, d.owner)
+				if d.counts(t) != before {
+					t.Fatal("old attempt issued after redispatch")
+				}
+				mint(t, true)
+			})
+		})
+	}
+}
+
+func TestPlanDefectMintWireManifest(t *testing.T) {
+	m := wirecontract.SeedManifest()
+	root, err := wirecontract.RepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const typ = "mcpTokenBindingRequest"
+	want := wirecontract.Pair{Name: "mcp_token_binding", Anchor: "#6241", Mode: wirecontract.ModeExact,
+		Emitter:  wirecontract.Endpoint{File: "runner/internal/upload/upload.go", Type: typ},
+		Consumer: wirecontract.Endpoint{File: "backend/internal/server/mcptoken.go", Type: typ}}
+	if !slices.ContainsFunc(m.Pairs, func(p wirecontract.Pair) bool { return reflect.DeepEqual(p, want) }) {
+		t.Fatal("missing exact mcp_token_binding pair")
+	}
+	// With no pair registered, each marker must trigger the real sweep.
+	missing := wirecontract.Check(root, wirecontract.Manifest{CoveredFiles: []string{want.Consumer.File, want.Emitter.File}})
+	for _, ep := range []wirecontract.Endpoint{want.Emitter, want.Consumer} {
+		if !slices.ContainsFunc(missing, func(err error) bool { return strings.Contains(err.Error(), ep.File+"."+ep.Type) }) {
+			t.Errorf("missing CROSS-MODULE WIRE CONTRACT marker for %s", ep.File)
+		}
+		if !slices.Contains(m.CoveredFiles, ep.File) {
+			t.Errorf("unscanned mint wire %s", ep.File)
+		}
+		fields, err := wirecontract.ExtractStruct(filepath.Join(root, ep.File), ep.Type)
+		if err != nil || len(fields) != 3 {
+			t.Fatalf("wrong mint wire in %s", ep.File)
+		}
+		for _, key := range []string{"stage_id", "stage_attempt", "base_sha"} {
+			if !slices.ContainsFunc(fields, func(f wirecontract.Field) bool { return f.JSONName == key && len(f.Options) == 0 }) {
+				t.Errorf("missing exact %s in %s", key, ep.File)
+			}
+		}
+	}
+}
+
+// mintFixture keeps the normal mux and a working issuer behind every refusal.
+type mintFixture struct {
+	s       *Server
+	runs    *mcpAccountRuns
+	repo    *orchestratorRepo
+	row     *run.Run
+	st      *run.Stage
+	keys    *signingFake
+	signer  *mcpAccountSigner
+	key     ed25519.PrivateKey
+	tokens  *fakeMCPTokenRepo
+	events  *auditCapture
+	logs    bytes.Buffer
+	wire    string
+	binding *mcptoken.Binding
+	scopes  []string
+}
+
+func setupMint(t *testing.T) *mintFixture {
+	t.Helper()
+	var f mintFixture
+	f.s, f.keys, f.tokens, f.repo, f.row, f.st = scopeAmendmentTokenServer(t, run.StageTypeImplement)
+	f.key, _ = f.keys.issue(t, f.row.ID)
+	f.runs = &mcpAccountRuns{Repository: f.repo}
+	f.signer = &mcpAccountSigner{Repository: f.keys}
+	f.events = f.s.cfg.AuditRepo.(*auditCapture)
+	f.s.cfg.RunRepo, f.s.cfg.SigningRepo = f.runs, f.signer
+	f.s.cfg.Logger = slog.New(slog.NewTextHandler(&f.logs, nil))
+	body, b, scopes := mintRequestFor(f.st, true)
+	f.wire, f.binding, f.scopes = string(body), b, scopes
+	return &f
+}
+
+func (f *mintFixture) request() *http.Request {
+	return newMCPTokenRequest(f.row.ID, f.key, []byte(f.wire))
+}
+
+func (f *mintFixture) refuse(t *testing.T, r *http.Request, status int, code string, verify, reads, issues int) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	f.s.Handler().ServeHTTP(w, r)
+	var result errorEnvelope
+	if w.Code != status || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Error.Code != code {
+		t.Errorf("status=%d code=%s want %d %s", w.Code, result.Error.Code, status, code)
+	}
+	if status >= 500 && (result.Error.ErrorRef == "" || result.Error.ErrorRef != w.Header().Get("X-Request-ID") || !strings.Contains(f.logs.String(), result.Error.ErrorRef)) {
+		t.Error("missing error_ref")
+	}
+	for _, bad := range []string{"mint-canary", "invalid byte", mintBase, mcptoken.TokenPrefix, `"token"`, r.Header.Get("X-Fishhawk-Signature")} {
+		if bad != "" && strings.Contains(w.Body.String(), bad) {
+			t.Error("mint refusal leaked private data")
+		}
+	}
+	if f.signer.verifies != verify || f.runs.stageReads != reads || f.tokens.issueCalls != issues ||
+		len(f.tokens.tokens) != 0 || len(f.events.appended) != 0 {
+		t.Errorf("Verify/stages/Issue=%d/%d/%d want %d/%d/%d, stored=%d audit=%d", f.signer.verifies, f.runs.stageReads, f.tokens.issueCalls, verify, reads, issues, len(f.tokens.tokens), len(f.events.appended))
+	}
+}
+
+func (f *mintFixture) success(t *testing.T) {
+	t.Helper()
+	w := signedMCPTokenRequest(t, f.s, f.row.ID, f.key, []byte(f.wire))
+	var out mcpTokenResponse
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.RunID != f.row.ID || out.TokenID == uuid.Nil || out.Token == "" ||
+		f.signer.verifies != 1 || f.runs.stageReads != 1 || f.tokens.issueCalls != 1 || len(f.tokens.issued) != 1 || len(f.events.appended) != 1 {
+		t.Fatalf("want one verified mint and audit, status=%d Verify/stages/Issue/audit=%d/%d/%d/%d", w.Code, f.signer.verifies, f.runs.stageReads, f.tokens.issueCalls, len(f.events.appended))
+	}
+	tok, err := f.tokens.Authenticate(t.Context(), out.Token)
+	params := f.tokens.issued[0]
+	if err != nil || tok.ID != out.TokenID || tok.RunID != out.RunID || !tok.ExpiresAt.Equal(out.ExpiresAt) ||
+		params.TTL != mcptoken.DefaultTTL || !slices.Equal(tok.Scopes, f.scopes) || !reflect.DeepEqual(tok.Binding, f.binding) ||
+		!reflect.DeepEqual(params.Binding, f.binding) || (tok.Binding != nil && params.Binding == tok.Binding) {
+		t.Fatalf("incorrect token, TTL, binding or grant, got scopes %v want %v", params.Scopes, f.scopes)
+	}
+	event := f.events.appended[0]
+	if event.RunID != out.RunID || event.Category != CategoryMCPTokenIssued || strings.Contains(f.logs.String(), out.Token) {
+		t.Error("incorrect issuance event or plaintext log")
+	}
+	checkMCPIssuedAudit(t, event.Payload, out, f.scopes)
+}
+
+const mintWorkflow = `
+version: "0.3"
+workflows:
+  w:
+    stages:
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+          agent_self_retry: %t
+        produces:
+          - artifact: pull_request
+`
+
+func TestHandleIssueMCPToken_PlanDefectGrant(t *testing.T) {
+	for _, name := range []string{"running", "dispatched", "retry-on", "retry-off", "spec-unreadable", "uppercase", "order", "4096", "first", "pending-before-active", "legacy-list-error"} {
+		t.Run(name, func(t *testing.T) {
+			f := setupMint(t)
+			switch name {
+			case "dispatched":
+				f.st.State = run.StageStateDispatched
+			case "retry-on", "retry-off":
+				f.row.WorkflowSpec = []byte(fmt.Sprintf(mintWorkflow, name == "retry-on"))
+				if name == "retry-on" {
+					f.scopes = slices.Insert(f.scopes, 1, "write:retries")
+				}
+			case "spec-unreadable":
+				f.row.WorkflowSpec = []byte("invalid: [")
+			case "uppercase":
+				f.wire = strings.Replace(f.wire, mintBase, strings.ToUpper(mintBase), 1)
+			case "order":
+				f.wire = fmt.Sprintf(` { "base_sha":%q, "stage_attempt":%q, "stage_\u0069d":%q } `, mintBase, f.binding.StageAttempt, f.st.ID)
+			case "4096":
+				f.wire += strings.Repeat(" ", 4096-len(f.wire))
+			case "first":
+				f.repo.seedStage(f.row.ID, 2, run.StageStateRunning).Type = run.StageTypeImplement
+			case "pending-before-active":
+				f.st.State = run.StageStatePending
+				f.st.Type = run.StageTypePlan
+				second := f.repo.seedStage(f.row.ID, 2, run.StageStateDispatched)
+				second.Type = run.StageTypeImplement
+				b, pin, scopes := mintRequestFor(second, true)
+				f.wire, f.binding, f.scopes = string(b), pin, scopes
+			case "legacy-list-error":
+				f.row.WorkflowSpec = []byte(fmt.Sprintf(mintWorkflow, true))
+				f.runs.stageErr = errors.New("mint-canary")
+				f.wire, f.binding, f.scopes = "", nil, []string{"mcp:read"}
+			}
+			f.success(t)
+		})
+	}
+	for _, name := range []string{"plan", "review", "deploy", "acceptance", "unknown", "pending", "parked", "host-wait", "terminal", "terminal-run", "absent", "stamp-less", "zero-stamp", "foreign-stage", "wrong-id", "wrong-attempt", "equivalent-instant", "prior", "later"} {
+		t.Run(name, func(t *testing.T) {
+			f := setupMint(t)
+			switch name {
+			case "pending":
+				f.st.State = run.StageStatePending
+			case "parked":
+				f.st.State = run.StageStateAwaitingScopeDecision
+			case "host-wait":
+				f.st.State = run.StageStateAwaitingHostDispatch
+			case "terminal":
+				f.st.State = run.StageStateSucceeded
+			case "terminal-run":
+				f.row.State = run.StateSucceeded
+			case "absent":
+				f.repo.stagesByRunID[f.row.ID] = nil
+			case "stamp-less":
+				f.st.DispatchedAt = nil
+			case "zero-stamp":
+				f.st.DispatchedAt = &time.Time{}
+				f.wire = mintWire(f.st.ID, "0001-01-01T00:00:00Z", mintBase)
+			case "foreign-stage":
+				f.st.RunID = uuid.New()
+			case "wrong-id":
+				f.wire = mintWire(uuid.New(), f.binding.StageAttempt, mintBase)
+			case "wrong-attempt":
+				f.wire = mintWire(f.st.ID, f.binding.StageAttempt+" ", mintBase)
+			case "equivalent-instant":
+				f.wire = mintWire(f.st.ID, strings.TrimSuffix(f.binding.StageAttempt, "Z")+"+00:00", mintBase)
+			case "prior":
+				later := f.st.DispatchedAt.Add(time.Second)
+				f.st.DispatchedAt = &later
+			case "later":
+				next := f.repo.seedStage(f.row.ID, 2, run.StageStateRunning)
+				next.Type = run.StageTypeImplement
+				f.wire = mintWire(next.ID, run.StageAttemptToken(next.DispatchedAt), mintBase)
+			default:
+				f.st.Type = run.StageType(name)
+				ordinary := setupMint(t)
+				ordinary.st.Type = f.st.Type
+				ordinary.wire, ordinary.binding, ordinary.scopes = "", nil, []string{"mcp:read"}
+				if name == "plan" || name == "review" {
+					ordinary.scopes = append(ordinary.scopes, "write:messages")
+				}
+				ordinary.success(t)
+			}
+			f.refuse(t, f.request(), 409, "plan_defect_attempt_mismatch", 1, 1, 0)
+		})
+	}
+}
+
+func TestPlanDefectMintMixedVersions(t *testing.T) {
+	for name, body := range map[string]string{"empty": "", "object": "{}", "legacy": `{"nested":{"stage_id":null},"old":1}`} {
+		t.Run(name, func(t *testing.T) {
+			f := setupMint(t)
+			f.wire, f.binding, f.scopes = body, nil, f.scopes[:2]
+			f.success(t)
+		})
+	}
+}
+
+func TestHandleIssueMCPToken_BindingFailures(t *testing.T) {
 	for _, tc := range []struct {
-		name                        string
-		caller                      Identity
-		local, unsigned, wrongKey   bool
-		firstErr, finalErr          error
-		ownerChanged, wrapperDenied bool
-		roles                       fakeAccountRoles
-		status                      int
-		code                        string
+		name                    string
+		status                  int
+		code                    string
+		verifies, reads, issues int
 	}{
-		{name: "transient-foreign", caller: foreign, firstErr: lookupErr, status: 403, code: "account_forbidden"},
-		{name: "transient-anonymous", firstErr: lookupErr, status: 403, code: "account_forbidden"},
-		{name: "transient-unbound-bearer", caller: bearerID(""), firstErr: lookupErr, status: 403, code: "account_forbidden"},
-		{name: "missing-foreign", caller: foreign, firstErr: run.ErrNotFound, status: 403, code: "account_forbidden"},
-		{name: "owner-changed", caller: foreign, ownerChanged: true, status: 403, code: "account_forbidden"},
-		{name: "stable-foreign", caller: foreign, wrapperDenied: true, status: 403, code: "account_forbidden"},
-		{name: "unsigned-foreign", caller: foreign, unsigned: true, firstErr: lookupErr, status: 403, code: "account_forbidden"},
-		{name: "cookie-unbound", caller: cookieID(""), local: true, firstErr: lookupErr, status: 403, code: "account_unresolved"},
-		{name: "cookie-member", caller: cookieID(authzAcctA), roles: fakeAccountRoles{role: account.RoleMember}, firstErr: lookupErr, status: 403, code: "insufficient_role"},
-		{name: "cookie-role-error", caller: cookieID(authzAcctA), roles: fakeAccountRoles{err: roleErr}, firstErr: lookupErr, status: 503, code: "service_unavailable"},
-		{name: "final-missing", caller: owner, firstErr: lookupErr, finalErr: run.ErrNotFound, status: 404, code: "run_not_found"},
-		{name: "final-error", caller: owner, firstErr: lookupErr, finalErr: lookupErr, status: 500, code: "internal_error"},
-		{name: "transient-owner", caller: owner, firstErr: lookupErr, status: 201},
-		{name: "cookie-admin", caller: cookieID(authzAcctA), roles: fakeAccountRoles{role: account.RoleAdmin}, firstErr: lookupErr, status: 201},
-		{name: "transient-local", local: true, firstErr: lookupErr, status: 201},
-		{name: "unsigned-owner", caller: owner, unsigned: true, firstErr: lookupErr, status: 401, code: "auth_required"},
-		{name: "wrong-key-owner", caller: owner, wrongKey: true, firstErr: lookupErr, status: 401, code: "signature_invalid"},
+		{"no-signing", 503, "mcp_token_unconfigured", 0, 0, 0},
+		{"no-runs", 503, "mcp_token_unconfigured", 0, 0, 0},
+		{"no-tokens", 503, "mcp_token_unconfigured", 0, 0, 0},
+		{"unsigned", 401, "auth_required", 0, 0, 0},
+		{"bad-hex", 401, "signature_invalid", 0, 0, 0},
+		{"wrong-key", 401, "signature_invalid", 1, 0, 0},
+		{"tamper", 401, "signature_invalid", 1, 0, 0},
+		{"tamper-sha", 401, "signature_invalid", 1, 0, 0},
+		{"signature-first", 401, "signature_invalid", 1, 0, 0},
+		{"missing-key", 404, "signing_key_not_found", 1, 0, 0},
+		{"expired", 401, "signing_key_expired", 1, 0, 0},
+		{"verification-error", 500, "internal_error", 1, 0, 0},
+		{"read", 400, "validation_failed", 0, 0, 0},
+		{"oversize", 413, "body_too_large", 0, 0, 0},
+		{"snapshot", 503, "plan_defect_binding_unavailable", 1, 1, 0},
+		{"issue", 500, "internal_error", 1, 1, 1},
+		{"race", 409, "plan_defect_attempt_mismatch", 1, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := newOrchestratorRepo()
-			row := base.seedRun()
-			if !tc.local {
-				row.AccountID = authzAcctA
+			f := setupMint(t)
+			r := f.request()
+			fault := errors.New("mint-canary")
+			switch tc.name {
+			case "no-signing":
+				f.s.cfg.SigningRepo = nil
+			case "no-runs":
+				f.s.cfg.RunRepo = nil
+			case "no-tokens":
+				f.s.cfg.MCPTokenRepo = nil
+			case "unsigned":
+				r.Header.Del("X-Fishhawk-Signature")
+			case "bad-hex":
+				r.Header.Set("X-Fishhawk-Signature", "XX")
+			case "wrong-key":
+				_, _ = f.keys.issue(t, f.row.ID)
+			case "tamper":
+				r.Body = io.NopCloser(strings.NewReader(f.wire + " "))
+			case "tamper-sha":
+				r.Body = io.NopCloser(strings.NewReader(strings.Replace(f.wire, mintBase, "e"+mintBase[1:], 1)))
+			case "signature-first":
+				r.Body = io.NopCloser(strings.NewReader("{"))
+			case "missing-key":
+				delete(f.keys.keys, f.row.ID)
+			case "expired":
+				f.keys.verifyErr = signing.ErrExpired
+			case "verification-error":
+				f.keys.verifyErr = fault
+			case "read":
+				r.Body = io.NopCloser(io.MultiReader(strings.NewReader(f.wire), iotest.ErrReader(fault)))
+			case "oversize":
+				f.wire += strings.Repeat(" ", 4097-len(f.wire))
+				r = f.request()
+				r.ContentLength = -1
+			case "snapshot":
+				f.runs.stageErr = fault
+			case "issue":
+				f.tokens.issueErr = fault
+			case "race":
+				f.tokens.issueErr = fmt.Errorf("redispatch: %w", mcptoken.ErrAttemptMismatch)
 			}
-			base.seedStage(row.ID, 1, run.StageStateRunning).Type = run.StageTypeImplement
-			runs := &mcpAccountRuns{Repository: base, firstErr: tc.firstErr, finalErr: tc.finalErr}
-			if tc.ownerChanged {
-				before := *row
-				before.AccountID = authzAcctB
-				runs.firstRow = &before
+			f.refuse(t, r, tc.status, tc.code, tc.verifies, tc.reads, tc.issues)
+			if (tc.name == "verification-error" || tc.name == "issue") && !strings.Contains(f.logs.String(), fault.Error()) {
+				t.Error("operator cause lost")
 			}
-			signer := &mcpAccountSigner{signingFake: newSigningFake()}
-			priv, _ := signer.issue(t, row.ID)
-			if tc.unsigned {
-				priv = nil
-			} else if tc.wrongKey {
-				priv, _ = newSigningFake().issue(t, row.ID)
-			}
-			req := newMCPTokenRequest(row.ID, priv, nil)
-			api, sessions := stubToken(), newFakeAuthRepo()
-			secrets := []string{authzAcctA, authzAcctB, lookupErr.Error(), roleErr.Error(), req.Header.Get("X-Fishhawk-Signature")}
-			switch {
-			case tc.caller.TokenID != "":
-				api.tok.AccountID = tc.caller.AccountID
-				req.Header.Set("Authorization", "Bearer "+api.tok.PlainText)
-				secrets = append(secrets, api.tok.PlainText)
-			case tc.caller.SessionID != "":
-				var acct uuid.UUID
-				if tc.caller.AccountID != "" {
-					acct = uuid.MustParse(tc.caller.AccountID)
-				}
-				_, session, err := sessions.SignIn(t.Context(), "github", auth.GitHubProfile{ID: 42, Login: "op"}, acct)
-				if err != nil {
-					t.Fatal("fixture sign-in failed")
-				}
-				csrf, err := generateCSRFToken()
-				if err != nil {
-					t.Fatal("fixture CSRF generation failed")
-				}
-				req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: session.PlainText})
-				req.AddCookie(&http.Cookie{Name: CSRFCookieName, Value: csrf})
-				req.Header.Set(CSRFHeaderName, csrf)
-				secrets = append(secrets, session.PlainText, csrf)
-			}
-			tokens, events := newFakeMCPTokenRepo(), &auditCapture{}
-			s := New(Config{
-				Logger: slog.New(slog.DiscardHandler), RunRepo: runs, SigningRepo: signer,
-				MCPTokenRepo: tokens, AuditRepo: events, APITokenRepo: api, AuthRepo: sessions, AccountRoles: tc.roles,
-			})
-			rec := httptest.NewRecorder()
-			s.Handler().ServeHTTP(rec, req)
-
-			wantReads := []uuid.UUID{row.ID, row.ID}
-			if tc.wrapperDenied {
-				wantReads = wantReads[:1]
-			}
-			if !slices.Equal(runs.reads, wantReads) {
-				t.Errorf("unexpected GetRun sequence (%d calls, want %d)", len(runs.reads), len(wantReads))
-			}
-			if tc.status != http.StatusCreated {
-				checkMCPRefusal(t, rec.Code, rec.Header(), rec.Body.Bytes(), tc.status, tc.code, secrets...)
-				wantVerify := 0
-				if tc.wrongKey {
-					wantVerify = 1
-				}
-				if signer.verifies != wantVerify || runs.stageReads != 0 || len(tokens.issued) != 0 ||
-					len(tokens.tokens) != 0 || len(tokens.byPlain) != 0 || len(events.appended) != 0 {
-					t.Errorf("Verify=%d stage reads=%d Issue=%d stored=%d byPlain=%d audit=%d, want Verify=%d and no side effects",
-						signer.verifies, runs.stageReads, len(tokens.issued), len(tokens.tokens), len(tokens.byPlain), len(events.appended), wantVerify)
-				}
-				return
-			}
-			var resp mcpTokenResponse
-			if rec.Code != tc.status || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.RunID != row.ID || resp.Token == "" ||
-				signer.verifies != 1 || len(tokens.issued) != 1 || len(tokens.tokens) != 1 || len(events.appended) != 1 {
-				t.Fatalf("expected one verified issuance and audit, status=%d", rec.Code)
-			}
-			params, stored, event := tokens.issued[0], tokens.tokens[resp.TokenID], events.appended[0]
-			if params.RunID != row.ID || params.TTL != mcptoken.DefaultTTL ||
-				!slices.Equal(params.Scopes, []string{"mcp:read", "write:scope-amendments"}) ||
-				stored == nil || stored.PlainText != resp.Token || !stored.ExpiresAt.Equal(resp.ExpiresAt) ||
-				event.RunID != row.ID || event.Category != CategoryMCPTokenIssued {
-				t.Error("unexpected grant, stored token or audit event")
-			}
-			checkMCPIssuedAudit(t, event.Payload, resp, params.Scopes)
 		})
+	}
+	t.Run("shape", testMintShapes)
+	t.Run("audit-failure", func(t *testing.T) {
+		db := newMintDatabase(t, pgtest.NewPool(t), "")
+		issues := &mintIssues{Repository: db.tokens}
+		events := &auditCapture{appendErr: errors.New("mint-canary")}
+		var logs bytes.Buffer
+		s := New(Config{Logger: slog.New(slog.NewTextHandler(&logs, nil)), RunRepo: db.runs,
+			SigningRepo: db.keys, MCPTokenRepo: issues, AuditRepo: events})
+		body, binding, scopes := mintRequestFor(db.stage, true)
+		w := signedMCPTokenRequest(t, s, db.row.ID, db.key, body)
+		var out mcpTokenResponse
+		if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &out) != nil || issues.calls != 1 ||
+			len(events.appended) != 1 || db.counts(t) != (mintCounts{keys: 1, tokens: 1}) {
+			t.Fatalf("audit failure changed issuance, status=%d Issue=%d audit=%d", w.Code, issues.calls, len(events.appended))
+		}
+		tok, err := db.tokens.Authenticate(t.Context(), out.Token)
+		if err != nil || tok.ID != out.TokenID || !reflect.DeepEqual(tok.Binding, binding) || !slices.Equal(tok.Scopes, scopes) {
+			t.Fatal("committed bearer unusable after audit failure")
+		}
+		checkMCPIssuedAudit(t, events.appended[0].Payload, out, scopes)
+		if strings.Contains(logs.String(), "mint-canary") || strings.Contains(logs.String(), out.Token) ||
+			!strings.Contains(logs.String(), "mcp_token_issued audit append failed") || !strings.Contains(logs.String(), tok.ID.String()) {
+			t.Fatal("missing safe audit warning")
+		}
+	})
+}
+
+func testMintShapes(t *testing.T) {
+	// Build each invalid request around that fixture's otherwise usable dispatch.
+	shapes := map[string]func(*mintFixture) string{
+		"array":        func(*mintFixture) string { return "[]" },
+		"null":         func(*mintFixture) string { return "null" },
+		"whitespace":   func(*mintFixture) string { return " " },
+		"malformed":    func(*mintFixture) string { return "{" },
+		"bad-legacy":   func(*mintFixture) string { return `{"old":}` },
+		"bad-key":      func(f *mintFixture) string { return strings.TrimSuffix(f.wire, "}") + `,3:4}` },
+		"wrong-close":  func(f *mintFixture) string { return strings.TrimSuffix(f.wire, "}") + "]" },
+		"unterminated": func(f *mintFixture) string { return strings.TrimSuffix(f.wire, "}") },
+		"trailing":     func(f *mintFixture) string { return f.wire + "{}" },
+		"junk":         func(f *mintFixture) string { return f.wire + "!" },
+		"unknown":      func(f *mintFixture) string { return strings.TrimSuffix(f.wire, "}") + `,"mint-canary":1}` },
+		"case":         func(f *mintFixture) string { return strings.TrimSuffix(f.wire, "}") + `,"BASE_SHA":1}` },
+		"escaped-repeat": func(f *mintFixture) string {
+			return strings.TrimSuffix(f.wire, "}") + `,"base_\u0073ha":"` + mintBase + `"}`
+		},
+		"compact": func(f *mintFixture) string {
+			return strings.Replace(f.wire, f.st.ID.String(), strings.ReplaceAll(f.st.ID.String(), "-", ""), 1)
+		},
+		"bad-uuid": func(f *mintFixture) string {
+			return strings.Replace(f.wire, f.st.ID.String(), "g"+f.st.ID.String()[1:], 1)
+		},
+		"zero-uuid": func(f *mintFixture) string { return mintWire(uuid.Nil, f.binding.StageAttempt, mintBase) },
+		"blank":     func(f *mintFixture) string { return mintWire(f.st.ID, " \t\u2003", mintBase) },
+		"non-hex":   func(f *mintFixture) string { return strings.Replace(f.wire, mintBase, "g"+mintBase[1:], 1) },
+		"short":     func(f *mintFixture) string { return strings.Replace(f.wire, mintBase, mintBase[1:], 1) },
+		"long":      func(f *mintFixture) string { return strings.Replace(f.wire, mintBase, mintBase+"a", 1) },
+	}
+	for i, key := range []string{"stage_id", "stage_attempt", "base_sha"} {
+		for _, variant := range []string{"only", "missing", "duplicate", "null", "number", "empty"} {
+			shapes[variant+"-"+key] = func(f *mintFixture) string {
+				fields := strings.Split(strings.Trim(f.wire, "{}"), ",")
+				switch variant {
+				case "only":
+					fields = fields[i : i+1]
+				case "missing":
+					fields = slices.Delete(fields, i, i+1)
+				case "duplicate":
+					fields = append(fields, fields[i])
+				default:
+					raw := map[string]string{"null": "null", "number": "17", "empty": `""`}[variant]
+					fields[i] = fmt.Sprintf("%q:%s", key, raw)
+				}
+				return "{" + strings.Join(fields, ",") + "}"
+			}
+		}
+	}
+	for name, makeBody := range shapes {
+		t.Run(name, func(t *testing.T) {
+			f := setupMint(t)
+			f.wire = makeBody(f)
+			f.refuse(t, f.request(), 400, "validation_failed", 1, 0, 0)
+		})
+	}
+}
+
+func TestFakeMCPTokenBinding(t *testing.T) {
+	repo := newFakeMCPTokenRepo()
+	b := mcptoken.Binding{StageID: uuid.New(), StageAttempt: "original", BaseSHA: mintBase}
+	tok, err := repo.Issue(t.Context(), mcptoken.IssueParams{RunID: uuid.New(), Binding: &b, Scopes: []string{"write:plan-defects"}})
+	b.StageAttempt = "changed"
+	if err != nil || tok.Binding == nil || tok.Binding.StageAttempt != "original" || repo.issued[0].Binding.StageAttempt != "original" {
+		t.Error("fake retained caller binding")
 	}
 }
