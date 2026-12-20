@@ -363,7 +363,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **205 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **206 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -515,6 +515,7 @@ The v0 REST API exposes **205 operations** across the paths below, generated fro
 | `GET` | `/v0/stages/{stage_id}` | Get a stage |
 | `GET` | `/v0/stages/{stage_id}/artifacts` | List artifacts for a stage |
 | `GET` | `/v0/stages/{stage_id}/prompt` | Fetch the constructed prompt for a stage |
+| `HEAD` | `/v0/stages/{stage_id}/prompt-render` | Check child PR handoff support for one dispatch |
 | `GET` | `/v0/stages/{stage_id}/prompt-render` | Fetch the constructed prompt for a stage (SPA-readable) |
 | `GET` | `/v0/stages/{stage_id}/trace` | Stream the redacted trace bundle for a stage |
 | `GET` | `/v0/stages/{stage_id}/checks` | Latest state per blocking check on a stage |
@@ -547,7 +548,7 @@ The v0 REST API exposes **205 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/signing-key` | Issue a per-run Ed25519 signing key |
 | `POST` | `/v0/runs/{run_id}/trace` | Upload a signed trace bundle |
 | `POST` | `/v0/runs/{run_id}/plan` | Upload a plan-stage artifact (plan or a discriminated sibling) |
-| `POST` | `/v0/runs/{run_id}/pull-request` | Upload a pull-request artifact for an implement stage |
+| `POST` | `/v0/runs/{run_id}/pull-request` | Report a pull request, child push or other stage outcome |
 | `POST` | `/v0/runs/{run_id}/deployment` | Record a deployment artifact for a deploy stage |
 | `POST` | `/v0/runs/{run_id}/acceptance` | Record an acceptance-evidence artifact for an acceptance stage |
 | `POST` | `/v0/runs/{run_id}/acceptance/transcript` | Record an acceptance transcript artifact for an acceptance stage |

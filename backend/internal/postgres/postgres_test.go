@@ -8,6 +8,7 @@ package postgres_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -31,6 +32,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
 	campaigndb "github.com/kuhlman-labs/fishhawk/backend/internal/campaign/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
@@ -11860,10 +11862,12 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 	t.Helper()
 	return repositoryValue[string](t, read, `SELECT jsonb_build_array(
 		(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes
-		 WHERE schemaname='public' AND tablename <> 'plan_defects'),
-		(SELECT jsonb_agg(pg_get_triggerdef(oid) ORDER BY oid) FROM pg_trigger WHERE NOT tgisinternal),
+		 WHERE schemaname='public' AND tablename NOT IN ('plan_defects','child_pr_evidence')),
+		(SELECT jsonb_agg(pg_get_triggerdef(oid) ORDER BY oid) FROM pg_trigger
+		 WHERE NOT tgisinternal AND tgrelid<>coalesce(to_regclass('child_pr_evidence'),0)),
 		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
 		 WHERE connamespace='public'::regnamespace AND conrelid<>coalesce(to_regclass('plan_defects'),0)
+		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
 		 AND conname NOT IN ('mcp_tokens_plan_defect_binding','mcp_tokens_plan_defect_grant')),
 		(SELECT jsonb_agg(ARRAY[relname::text,relrowsecurity::text,relforcerowsecurity::text] ORDER BY relname)
 		 FROM pg_class WHERE relname IN ('repositories','repository_names')),
@@ -12008,4 +12012,589 @@ func TestMigrateDown_PlanDefectsReversal(t *testing.T) {
 		t.Fatal("down changed 0133 catalog, repository identity, run, stage, ordinary grants, token fields or audit chain")
 	}
 	up(want)
+}
+
+// Use real chain appends throughout. In particular a second stage may have
+// identical payload bytes, and two reports can share a head and fitted prefix.
+type childPRFixture struct {
+	run, stage uuid.UUID
+}
+
+func newChildPRFixture(t *testing.T, db *pgx.Conn, account *uuid.UUID) childPRFixture {
+	t.Helper()
+	f := childPRFixture{run: uuid.New(), stage: uuid.New()}
+	parent := uuid.New()
+	repositoryExec(t, db, `INSERT INTO runs(id,repo,workflow_id,workflow_sha,trigger_source,account_id,decomposed_from,slice_index)
+		VALUES ($1,'example/demo','wf','sha','cli',$3,NULL,NULL), ($2,'example/demo','wf','sha','cli',$3,$1,0)`, parent, f.run, account)
+	repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+		VALUES ($1,$2,0,'implement','agent','claude-code')`, f.stage, f.run)
+	return f
+}
+
+func childPRDigest(s string) []byte {
+	sum := sha256.Sum256([]byte(s))
+	return sum[:]
+}
+
+func (f childPRFixture) source(t *testing.T, db *pgx.Conn, category string) *audit.Entry {
+	t.Helper()
+	payload := `{"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"example","pr_body":"same prefix"}`
+	switch category {
+	case "trace_uploaded":
+		payload = fmt.Sprintf(`{"variant":"redacted","content_hash":"%x"}`, childPRDigest("bundle"))
+	case "push_resume_checkpoint":
+		payload = `{"resume_kind":"push","push_checkpoint":` + payload + `}`
+	}
+	return appendMigrationAudit(t, db, f.run, f.stage, category, payload)
+}
+
+func childPRParams(e *audit.Entry, role, attempt string, parent *auditdb.ChildPrEvidence) auditdb.InsertChildPREvidenceParams {
+	p := auditdb.InsertChildPREvidenceParams{
+		EntryID: e.ID, EntryHash: e.EntryHash, RunID: *e.RunID, StageID: *e.StageID, Role: role, Attempt: attempt,
+		BundleSha256: childPRDigest("bundle"), BodySha256: childPRDigest("same prefix: tail one"),
+	}
+	if parent != nil {
+		p.ParentID, p.ParentRole = &parent.ID, parent.Role
+	}
+	return p
+}
+
+func childPRLookup(e auditdb.ChildPrEvidence) auditdb.GetChildPREvidenceParams {
+	return auditdb.GetChildPREvidenceParams{EntryID: e.EntryID, EntryHash: e.EntryHash, RunID: e.RunID, StageID: e.StageID, Role: e.Role, Attempt: e.Attempt}
+}
+
+func TestChildPREvidenceBindings(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db, read := migrationConn(t, url), migrationConn(t, url)
+	q, reader := auditdb.New(db), auditdb.New(read)
+	a, b := uuid.New(), uuid.New()
+	repositoryExec(t, db, "INSERT INTO accounts (id,account_key) VALUES ($1,'owner-a'), ($2,'owner-b')", a, b)
+	f, other := newChildPRFixture(t, db, &a), newChildPRFixture(t, db, &b)
+	count := func() int { return repositoryValue[int](t, read, "SELECT count(*) FROM child_pr_evidence") }
+	check := func(t *testing.T, e auditdb.ChildPrEvidence, err error) auditdb.ChildPrEvidence {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := reader.GetChildPREvidence(t.Context(), childPRLookup(e))
+		if err != nil || !reflect.DeepEqual(auditdb.ChildPrEvidence(got), e) {
+			t.Fatalf("exact committed binding missing or changed: %v", err)
+		}
+		return e
+	}
+	insert := func(t *testing.T, p auditdb.InsertChildPREvidenceParams) auditdb.ChildPrEvidence {
+		t.Helper()
+		e, err := q.InsertChildPREvidence(t.Context(), p)
+		return check(t, e, err)
+	}
+	upload := insert(t, childPRParams(f.source(t, db, "trace_uploaded"), "upload", "A", nil))
+	if upload.AccountID == nil || *upload.AccountID != a || upload.ParentID != nil {
+		t.Fatal("wrong upload ownership or parent")
+	}
+	cp := insert(t, childPRParams(f.source(t, db, "push_resume_checkpoint"), "checkpoint", "A", &upload))
+	serve := func(cp auditdb.ChildPrEvidence, attempt string) auditdb.ServeChildPRCheckpointParams {
+		return auditdb.ServeChildPRCheckpointParams{EntryID: cp.EntryID, EntryHash: cp.EntryHash, RunID: cp.RunID, StageID: cp.StageID, Attempt: attempt}
+	}
+	mustServe := func(t *testing.T, cp auditdb.ChildPrEvidence, attempt string) auditdb.ChildPrEvidence {
+		t.Helper()
+		e, err := q.ServeChildPRCheckpoint(t.Context(), serve(cp, attempt))
+		return check(t, e, err)
+	}
+	t.Run("chain", func(t *testing.T) {
+		s := mustServe(t, cp, "B")
+		rearm := insert(t, childPRParams(f.source(t, db, "push_resume_checkpoint"), "checkpoint", "B", &s))
+		s2 := mustServe(t, rearm, "C")
+		push := insert(t, childPRParams(f.source(t, db, "child_pushed"), "pushed", "C", &s2))
+		parent := upload
+		for _, e := range []auditdb.ChildPrEvidence{cp, s, rearm, s2, push} {
+			if e.ParentID == nil || *e.ParentID != parent.ID || e.UploadEntryID == nil || *e.UploadEntryID != upload.EntryID ||
+				e.UploadAttempt == nil || *e.UploadAttempt != "A" || !reflect.DeepEqual(e.BundleSha256, childPRDigest("bundle")) ||
+				!reflect.DeepEqual(e.BodySha256, childPRDigest("same prefix: tail one")) {
+				t.Fatalf("lost original upload or exact parent on %s", e.Role)
+			}
+			parent = e
+		}
+		if push.Attempt != "C" || s.EntryID != cp.EntryID || s2.EntryID != rearm.EntryID {
+			t.Fatal("wrong dispatch association")
+		}
+	})
+	t.Run("unconfirmed", func(t *testing.T) {
+		p := childPRParams(f.source(t, db, "push_resume_checkpoint"), "checkpoint", "A", nil)
+		p.BundleSha256, p.BodySha256 = nil, nil
+		before := count()
+		unlinked, err := q.InsertChildPREvidence(t.Context(), p)
+		if count() != before+1 {
+			t.Fatalf("unconfirmed checkpoint not recorded: %v", err)
+		}
+		s := mustServe(t, check(t, unlinked, err), "D")
+		if s.UploadEntryID != nil || s.BundleSha256 != nil || s.BodySha256 != nil {
+			t.Fatal("inferred a copy from a checkpoint")
+		}
+	})
+	// The candidate is always a fresh entry. Without the indicated filter the
+	// INSERT commits, rather than hitting an unrelated uniqueness constraint.
+	reject := func(t *testing.T, before int, err error) {
+		t.Helper()
+		if n := count() - before; n != 0 {
+			t.Fatalf("unexpected committed bindings = %d", n)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("want no matching source, got %v", err)
+		}
+	}
+	t.Run("insert", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			change func(*auditdb.InsertChildPREvidenceParams)
+		}{
+			{"entry", func(p *auditdb.InsertChildPREvidenceParams) { p.EntryID = upload.EntryID }},
+			{"hash", func(p *auditdb.InsertChildPREvidenceParams) { p.EntryHash = upload.EntryHash }},
+			{"child", func(p *auditdb.InsertChildPREvidenceParams) { p.RunID = other.run }},
+			{"stage", func(p *auditdb.InsertChildPREvidenceParams) { p.StageID = other.stage }},
+			{"category", func(p *auditdb.InsertChildPREvidenceParams) { p.Role = "checkpoint" }},
+			{"origin", func(p *auditdb.InsertChildPREvidenceParams) { p.Attempt = "B" }},
+			{"parent-role", func(p *auditdb.InsertChildPREvidenceParams) { p.ParentRole = "served" }},
+			{"unserved", func(p *auditdb.InsertChildPREvidenceParams) { p.ParentID, p.ParentRole = &cp.ID, "checkpoint" }},
+			{"parent", func(p *auditdb.InsertChildPREvidenceParams) { p.ParentID = &cp.ID }},
+			{"bundle", func(p *auditdb.InsertChildPREvidenceParams) { p.BundleSha256 = childPRDigest("replacement") }},
+			{"body", func(p *auditdb.InsertChildPREvidenceParams) { p.BodySha256 = childPRDigest("same prefix: tail two") }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := childPRParams(f.source(t, db, "child_pushed"), "pushed", "A", &upload)
+				tc.change(&p)
+				before := count()
+				_, err := q.InsertChildPREvidence(t.Context(), p)
+				reject(t, before, err)
+			})
+		}
+	})
+	t.Run("serve", func(t *testing.T) {
+		push := insert(t, childPRParams(f.source(t, db, "child_pushed"), "pushed", "A", &upload))
+		for _, tc := range []struct {
+			name   string
+			change func(*auditdb.ServeChildPRCheckpointParams)
+		}{
+			{"entry", func(p *auditdb.ServeChildPRCheckpointParams) { p.EntryID = upload.EntryID }},
+			{"hash", func(p *auditdb.ServeChildPRCheckpointParams) { p.EntryHash = upload.EntryHash }},
+			{"child", func(p *auditdb.ServeChildPRCheckpointParams) { p.RunID = other.run }},
+			{"stage", func(p *auditdb.ServeChildPRCheckpointParams) { p.StageID = other.stage }},
+			{"category", func(p *auditdb.ServeChildPRCheckpointParams) {
+				// Use a fully linked push. An upload would hit the comparison constraint.
+				*p = serve(push, "E")
+			}},
+			{"same-attempt", func(p *auditdb.ServeChildPRCheckpointParams) { p.Attempt = "A" }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := serve(cp, "E")
+				tc.change(&p)
+				before := count()
+				_, err := q.ServeChildPRCheckpoint(t.Context(), p)
+				reject(t, before, err)
+			})
+		}
+	})
+	t.Run("lookup", func(t *testing.T) {
+		s := mustServe(t, cp, "F")
+		next := childPRParams(f.source(t, db, "trace_uploaded"), "upload", "G", nil)
+		next.BodySha256 = childPRDigest("same prefix: tail two")
+		newUpload := insert(t, next)
+		nextCP := childPRParams(f.source(t, db, "push_resume_checkpoint"), "checkpoint", "G", &newUpload)
+		nextCP.BodySha256 = next.BodySha256
+		replacement := insert(t, nextCP)
+		for _, tc := range []struct {
+			name   string
+			change func(*auditdb.GetChildPREvidenceParams)
+		}{
+			{"entry", func(p *auditdb.GetChildPREvidenceParams) { p.EntryID = replacement.EntryID }},
+			{"hash", func(p *auditdb.GetChildPREvidenceParams) { p.EntryHash = upload.EntryHash }},
+			{"child", func(p *auditdb.GetChildPREvidenceParams) { p.RunID = other.run }},
+			{"stage", func(p *auditdb.GetChildPREvidenceParams) { p.StageID = other.stage }},
+			{"role", func(p *auditdb.GetChildPREvidenceParams) { p.Role = "pushed" }},
+			{"consumer", func(p *auditdb.GetChildPREvidenceParams) { p.Attempt = "G" }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := childPRLookup(s)
+				tc.change(&p)
+				if _, err := reader.GetChildPREvidence(t.Context(), p); !errors.Is(err, pgx.ErrNoRows) {
+					t.Fatalf("unexpected private read: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("source", func(t *testing.T) {
+		for _, name := range []string{"ordinary", "plan", "foreign-stage", "audit-run", "audit-stage", "account", "raw", "content", "unrelated", "foreign-parent", "second-stage"} {
+			t.Run(name, func(t *testing.T) {
+				x := newChildPRFixture(t, db, &a)
+				e := x.source(t, db, "trace_uploaded")
+				p := childPRParams(e, "upload", "A", nil)
+				switch name {
+				case "ordinary":
+					repositoryExec(t, db, "UPDATE runs SET decomposed_from=NULL WHERE id=$1", x.run)
+				case "plan":
+					repositoryExec(t, db, "UPDATE stages SET stage_type='plan' WHERE id=$1", x.stage)
+				case "foreign-stage":
+					// The audit FKs separately admit an existing stage of another run.
+					x.stage = other.stage
+					p = childPRParams(x.source(t, db, "trace_uploaded"), "upload", "A", nil)
+				case "audit-run":
+					x.stage = f.stage
+					p = childPRParams(x.source(t, db, "trace_uploaded"), "upload", "A", nil)
+					p.RunID = f.run
+				case "audit-stage":
+					p.StageID = uuid.New()
+					repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+						VALUES ($1,$2,1,'implement','agent','claude-code')`, p.StageID, x.run)
+				case "account":
+					repositoryExec(t, db, "UPDATE runs SET account_id=$1 WHERE id=$2", b, x.run)
+				case "raw":
+					raw := fmt.Sprintf(`{"variant":"raw","content_hash":"%x"}`, p.BundleSha256)
+					p = childPRParams(appendMigrationAudit(t, db, x.run, x.stage, "trace_uploaded", raw), "upload", "A", nil)
+				case "unrelated":
+					p = childPRParams(x.source(t, db, "stage_started"), "pushed", "A", nil)
+					p.BundleSha256, p.BodySha256 = nil, nil
+				case "content":
+					p.BundleSha256 = childPRDigest("other bundle")
+				case "foreign-parent":
+					p = childPRParams(other.source(t, db, "child_pushed"), "pushed", "A", &upload)
+				case "second-stage":
+					x = f
+					x.stage = uuid.New()
+					repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+						VALUES ($1,$2,1,'implement','agent','claude-code')`, x.stage, x.run)
+					p = childPRParams(x.source(t, db, "child_pushed"), "pushed", "A", &upload)
+				}
+				before := count()
+				_, err := q.InsertChildPREvidence(t.Context(), p)
+				reject(t, before, err)
+			})
+		}
+	})
+
+	// Seed inconsistent metadata directly. Match every supplied coordinate
+	// to that metadata, so only rejoining the chain can reject it.
+	t.Run("anchor", func(t *testing.T) {
+		for _, name := range []string{"entry", "hash", "child", "stage", "account", "category"} {
+			t.Run(name, func(t *testing.T) {
+				e := childPRRow(f.source(t, db, "child_pushed"), "pushed", "A")
+				switch name {
+				case "entry":
+					e.EntryID = f.source(t, db, "child_pushed").ID
+				case "hash":
+					e.EntryHash = upload.EntryHash
+				case "child":
+					e.RunID = other.run
+				case "stage":
+					e.StageID = other.stage
+				case "account":
+					e.AccountID = &b
+				case "category":
+					e.Role = "checkpoint"
+				}
+				repositoryExec(t, db, insertChildPRRow, childPRValues(e)...)
+				if _, err := reader.GetChildPREvidence(t.Context(), childPRLookup(e)); !errors.Is(err, pgx.ErrNoRows) {
+					t.Fatalf("unexpected private read: %v", err)
+				}
+			})
+		}
+	})
+}
+
+const insertChildPRRow = `INSERT INTO child_pr_evidence
+	(id,entry_id,entry_hash,run_id,stage_id,account_id,role,attempt,parent_id,upload_entry_id,upload_attempt,bundle_sha256,body_sha256)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`
+
+func childPRRow(e *audit.Entry, role, attempt string) auditdb.ChildPrEvidence {
+	return auditdb.ChildPrEvidence{ID: uuid.New(), EntryID: e.ID, EntryHash: e.EntryHash, RunID: *e.RunID, StageID: *e.StageID, AccountID: e.AccountID, Role: role, Attempt: attempt}
+}
+
+func childPRValues(e auditdb.ChildPrEvidence) []any {
+	return []any{e.ID, e.EntryID, e.EntryHash, e.RunID, e.StageID, e.AccountID, e.Role, e.Attempt, e.ParentID, e.UploadEntryID, e.UploadAttempt, e.BundleSha256, e.BodySha256}
+}
+
+func TestChildPREvidenceConstraints(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db, read := migrationConn(t, url), migrationConn(t, url)
+	f := newChildPRFixture(t, db, nil)
+	up := childPRRow(f.source(t, db, "trace_uploaded"), "upload", "A")
+	up.BundleSha256, up.BodySha256 = childPRDigest("bundle"), childPRDigest("same prefix: tail one")
+	repositoryExec(t, db, insertChildPRRow, childPRValues(up)...)
+	linked := func(role string) auditdb.ChildPrEvidence {
+		t.Helper()
+		category := "child_pushed"
+		if role == "checkpoint" {
+			category = "push_resume_checkpoint"
+		}
+		e := childPRRow(f.source(t, db, category), role, "A")
+		e.UploadEntryID, e.UploadAttempt, e.ParentID = &up.EntryID, &up.Attempt, &up.ID
+		e.BundleSha256, e.BodySha256 = up.BundleSha256, up.BodySha256
+		return e
+	}
+	served := func() auditdb.ChildPrEvidence {
+		t.Helper()
+		e := linked("checkpoint")
+		repositoryExec(t, db, insertChildPRRow, childPRValues(e)...)
+		parent := e.ID
+		e.ID, e.Role, e.Attempt, e.ParentID = uuid.New(), "served", "B", &parent
+		return e
+	}
+	first := served()
+	repositoryExec(t, db, insertChildPRRow, childPRValues(first)...)
+	snapshot := func() string {
+		return repositoryValue[string](t, read, "SELECT jsonb_agg(e ORDER BY id)::text FROM child_pr_evidence e")
+	}
+	// Each rejected insert must leave the previously committed rows intact,
+	// including the selected checkpoint and both original digests.
+	for _, tc := range []struct {
+		name, constraint string
+		change           func(*auditdb.ChildPrEvidence)
+	}{
+		{"no-body", "hash_pair", func(e *auditdb.ChildPrEvidence) { e.BodySha256 = nil }},
+		{"no-bundle", "hash_pair", func(e *auditdb.ChildPrEvidence) {
+			e.BundleSha256 = nil
+			e.UploadEntryID = nil
+			e.UploadAttempt = nil
+			e.ParentID = nil
+		}},
+		{"short-body", "body_size", func(e *auditdb.ChildPrEvidence) { e.BodySha256 = make([]byte, 31) }},
+		{"long-body", "body_size", func(e *auditdb.ChildPrEvidence) { e.BodySha256 = make([]byte, 33) }},
+		{"short-bundle", "bundle_size", func(e *auditdb.ChildPrEvidence) { e.BundleSha256 = make([]byte, 31) }},
+		{"long-bundle", "bundle_size", func(e *auditdb.ChildPrEvidence) { e.BundleSha256 = make([]byte, 33) }},
+		{"blank", "attempt", func(e *auditdb.ChildPrEvidence) { e.Attempt = " \t\n\u00a0" }},
+		{"blank-origin", "upload_attempt", func(e *auditdb.ChildPrEvidence) { blank := ""; e.UploadAttempt = &blank }},
+		{"no-origin-attempt", "origin", func(e *auditdb.ChildPrEvidence) { e.UploadAttempt = nil }},
+		{"no-origin-entry", "origin", func(e *auditdb.ChildPrEvidence) {
+			e.UploadEntryID = nil
+			e.BundleSha256 = nil
+			e.BodySha256 = nil
+			e.ParentID = nil
+		}},
+		{"no-pair", "comparison", func(e *auditdb.ChildPrEvidence) { e.BundleSha256 = nil; e.BodySha256 = nil }},
+		{"no-origin", "comparison", func(e *auditdb.ChildPrEvidence) { e.UploadAttempt = nil; e.UploadEntryID = nil; e.ParentID = nil }},
+		{"role", "role", func(e *auditdb.ChildPrEvidence) { e.Role = "other" }},
+		{"missing-parent", "role", func(e *auditdb.ChildPrEvidence) { e.ParentID = nil }},
+		{"orphan-parent", "role", func(e *auditdb.ChildPrEvidence) {
+			e.UploadEntryID = nil
+			e.UploadAttempt = nil
+			e.BundleSha256 = nil
+			e.BodySha256 = nil
+		}},
+		{"served-parent", "role", func(e *auditdb.ChildPrEvidence) { *e = served(); e.Attempt = "C"; e.ParentID = nil }},
+		{"upload-parent", "role", func(e *auditdb.ChildPrEvidence) { e.Role = "upload"; e.UploadEntryID = nil; e.UploadAttempt = nil }},
+		{"upload-origin", "role", func(e *auditdb.ChildPrEvidence) { e.Role = "upload"; e.ParentID = nil }},
+		{"upload-pair", "role", func(e *auditdb.ChildPrEvidence) { *e = childPRRow(f.source(t, db, "trace_uploaded"), "upload", "A") }},
+		{"source", "evidence_entry_id_fkey", func(e *auditdb.ChildPrEvidence) { e.EntryID = uuid.New() }},
+		{"parent", "evidence_parent_id_fkey", func(e *auditdb.ChildPrEvidence) { id := uuid.New(); e.ParentID = &id }},
+		{"upload", "evidence_upload_entry_id_fkey", func(e *auditdb.ChildPrEvidence) { id := uuid.New(); e.UploadEntryID = &id }},
+		{"duplicate", "entry", func(e *auditdb.ChildPrEvidence) {
+			*e = up
+			e.ID = uuid.New()
+			e.Attempt = "C"
+			e.BodySha256 = childPRDigest("same prefix: tail two")
+		}},
+		{"dispatch", "dispatch", func(e *auditdb.ChildPrEvidence) { *e = served() }},
+		{"id", "evidence_pkey", func(e *auditdb.ChildPrEvidence) { e.ID = first.ID }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := linked("pushed")
+			tc.change(&e)
+			before := snapshot()
+			_, err := db.Exec(t.Context(), insertChildPRRow, childPRValues(e)...)
+			if snapshot() != before {
+				t.Fatal("invalid association committed")
+			}
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.ConstraintName != "child_pr_"+tc.constraint {
+				t.Fatalf("want child_pr_%s, got %v", tc.constraint, err)
+			}
+		})
+	}
+	// Positions match the direct insert above. account_id is nullable.
+	for _, field := range []struct {
+		col   string
+		index int
+	}{
+		{"entry_id", 1}, {"entry_hash", 2}, {"run_id", 3}, {"stage_id", 4}, {"role", 6}, {"attempt", 7},
+	} {
+		col := field.col
+		t.Run("required-"+col, func(t *testing.T) {
+			e := childPRRow(f.source(t, db, "child_pushed"), "pushed", "A")
+			values := childPRValues(e)
+			values[field.index] = nil
+			before := snapshot()
+			_, err := db.Exec(t.Context(), insertChildPRRow, values...)
+			if snapshot() != before {
+				t.Fatal("null coordinate committed")
+			}
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Code != "23502" || pg.ColumnName != col {
+				t.Fatalf("want missing %s, got %v", col, err)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, query string }{
+		{"update", "UPDATE child_pr_evidence SET attempt='C' WHERE id=$1"},
+		{"delete", "DELETE FROM child_pr_evidence WHERE id=$1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := snapshot()
+			_, err := db.Exec(t.Context(), tc.query, first.ID)
+			if snapshot() != before {
+				t.Fatal("immutable evidence changed")
+			}
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Message != "child_pr_evidence is append-only" {
+				t.Fatalf("want immutable refusal, got %v", err)
+			}
+		})
+	}
+}
+
+func TestChildPREvidenceTenantIsolation(t *testing.T) {
+	t.Parallel()
+	db := migrationConn(t, pgtest.NewURL(t))
+	a, b := uuid.New(), uuid.New()
+	repositoryExec(t, db, "INSERT INTO accounts (id,account_key) VALUES ($1,'owner-a'), ($2,'owner-b')", a, b)
+	own, other, local := newChildPRFixture(t, db, &a), newChildPRFixture(t, db, &b), newChildPRFixture(t, db, nil)
+	seed := func(f childPRFixture) auditdb.ChildPrEvidence {
+		t.Helper()
+		return childPRRow(f.source(t, db, "child_pushed"), "pushed", "A")
+	}
+	for _, f := range []childPRFixture{own, other, local} {
+		repositoryExec(t, db, insertChildPRRow, childPRValues(seed(f))...)
+	}
+	writes := []struct {
+		name, tenant string
+		row          auditdb.ChildPrEvidence
+		allow        bool
+	}{
+		{"own", a.String(), seed(own), true},
+		{"other", b.String(), seed(other), true},
+		{"local", a.String(), seed(local), true},
+		{"unset-local", "", seed(local), true},
+		{"foreign", a.String(), seed(other), false},
+		{"unset", "", seed(own), false},
+	}
+	// Roll back cluster-wide objects and ownership even on a failed assertion.
+	repositoryExec(t, db, "BEGIN")
+	defer repositoryExec(t, db, "ROLLBACK")
+	role := pgx.Identifier{"child_pr_" + uuid.NewString()}.Sanitize()
+	repositoryExec(t, db, "CREATE ROLE "+role+" NOSUPERUSER NOBYPASSRLS")
+	repositoryExec(t, db, "GRANT "+role+" TO CURRENT_USER")
+	repositoryExec(t, db, "GRANT CREATE ON SCHEMA public TO "+role)
+	repositoryExec(t, db, "GRANT SELECT ON child_pr_sources,child_pr_bindings,runs,stages,audit_entries TO "+role)
+	repositoryExec(t, db, "SET LOCAL ROLE "+role)
+	t.Run("invoker", func(t *testing.T) {
+		repositoryExec(t, db, "SAVEPOINT private_read")
+		var n int
+		err := db.QueryRow(t.Context(), "SELECT count(*) FROM child_pr_bindings").Scan(&n)
+		repositoryExec(t, db, "ROLLBACK TO private_read")
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != pgInsufficientPrivilege || !strings.Contains(pg.Message, "child_pr_evidence") {
+			t.Fatalf("unprivileged view read returned %d rows, err=%v", n, err)
+		}
+	})
+	repositoryExec(t, db, "RESET ROLE")
+	repositoryExec(t, db, "ALTER TABLE child_pr_evidence OWNER TO "+role)
+	repositoryExec(t, db, "SET LOCAL ROLE "+role)
+	for _, tc := range []struct {
+		name, tenant string
+		want         []uuid.UUID
+	}{
+		{"unset", "", []uuid.UUID{local.run}},
+		{"owner-a", a.String(), []uuid.UUID{own.run, local.run}},
+		{"owner-b", b.String(), []uuid.UUID{other.run, local.run}},
+		{"empty", "", []uuid.UUID{local.run}},
+	} {
+		t.Run("using/"+tc.name, func(t *testing.T) {
+			if tc.name != "unset" {
+				repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", tc.tenant)
+			}
+			for _, table := range []string{"child_pr_evidence", "child_pr_sources", "child_pr_bindings"} {
+				if !repositoryValue[bool](t, db, "SELECT count(DISTINCT run_id)=cardinality($1::uuid[]) AND bool_and(run_id=ANY($1)) FROM "+table, tc.want) {
+					t.Errorf("wrong visible tenants in %s", table)
+				}
+			}
+		})
+	}
+	for _, tc := range writes {
+		t.Run("check/"+tc.name, func(t *testing.T) {
+			repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", tc.tenant)
+			repositoryExec(t, db, "SAVEPOINT tenant_write")
+			_, err := db.Exec(t.Context(), insertChildPRRow, childPRValues(tc.row)...)
+			if err != nil {
+				repositoryExec(t, db, "ROLLBACK TO tenant_write")
+			}
+			repositoryExec(t, db, "RESET ROLE")
+			defer repositoryExec(t, db, "SET LOCAL ROLE "+role)
+			if got := repositoryValue[bool](t, db, "SELECT EXISTS (SELECT FROM child_pr_evidence WHERE id=$1)", tc.row.ID); got != tc.allow {
+				t.Fatalf("persisted insert = %t, want %t", got, tc.allow)
+			}
+			if !tc.allow {
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != pgInsufficientPrivilege || !strings.Contains(pg.Message, "row-level security") {
+					t.Fatalf("want RLS refusal, got %v", err)
+				}
+			}
+		})
+	}
+	t.Run("catalog", func(t *testing.T) {
+		if !repositoryValue[bool](t, db, `SELECT relrowsecurity AND relforcerowsecurity AND pg_get_userbyid(relowner)=current_user AND EXISTS (
+			SELECT FROM pg_policies WHERE schemaname='public' AND tablename='child_pr_evidence'
+			AND policyname='child_pr_tenant_isolation' AND qual IS NOT NULL AND with_check IS NOT NULL)
+			FROM pg_class WHERE oid='child_pr_evidence'::regclass`) {
+			t.Fatal("missing owner-enforced tenant policy")
+		}
+	})
+}
+
+func TestMigrateDown_ChildPREvidenceReversal(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db, read := migrationConn(t, url), migrationConn(t, url)
+	f := newChildPRFixture(t, db, nil)
+	repositoryExec(t, db, insertPlanDefectToken, f.run, []string{"write:plan-defects"}, f.stage, "attempt", strings.Repeat("a", 40))
+	report := appendMigrationAudit(t, db, f.run, f.stage, "plan_defect", `{"report":{"assumption":"fixture"}}`)
+	repositoryExec(t, db, insertPlanDefectIndex, report.Sequence, report.EntryHash, nil, f.run, f.stage)
+	upload := f.source(t, db, "trace_uploaded")
+	original, err := auditdb.New(db).InsertChildPREvidence(t.Context(), childPRParams(upload, "upload", "A", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() string {
+		return repositoryValue[string](t, read, `SELECT jsonb_build_array(
+			(SELECT jsonb_agg(a ORDER BY sequence) FROM audit_entries a),
+			(SELECT to_jsonb(p) FROM plan_defects p),
+			(SELECT to_jsonb(m) FROM mcp_tokens m))::text`)
+	}
+	before := snapshot()
+	check := func() {
+		t.Helper()
+		checkPlanDefectCatalog(t, read, true)
+		if snapshot() != before || !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM plan_defects p
+			JOIN audit_entries a ON a.sequence=p.source_sequence AND a.entry_hash=p.source_entry_hash
+			JOIN audit_entries next ON next.prev_hash=a.entry_hash
+			JOIN mcp_tokens m ON m.run_id=p.run_id AND m.stage_id=p.stage_id AND m.stage_attempt=p.stage_attempt
+			WHERE next.id=$1 AND next.entry_hash=$2)`, upload.ID, upload.EntryHash) {
+			t.Fatal("0134 token, report or chain changed")
+		}
+	}
+	downThrough(t, url, "0135")
+	if !repositoryValue[bool](t, read, `SELECT to_regclass('child_pr_evidence') IS NULL AND
+		to_regclass('child_pr_sources') IS NULL AND to_regclass('child_pr_bindings') IS NULL AND
+		to_regprocedure('fishhawk_child_pr_immutable()') IS NULL`) {
+		t.Fatal("0135 objects survived downgrade")
+	}
+	check()
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if _, err := auditdb.New(read).GetChildPREvidence(t.Context(), childPRLookup(original)); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("old proof after reapply: %v", err)
+	}
+	if repositoryValue[int](t, read, "SELECT count(*) FROM child_pr_evidence") != 0 {
+		t.Fatal("unexpected backfill")
+	}
 }

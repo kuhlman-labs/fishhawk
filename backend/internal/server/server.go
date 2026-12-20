@@ -1852,6 +1852,7 @@ func New(cfg Config) *Server {
 		// #4785: the read-only fan-in verify readiness hook that holds a
 		// decomposed parent's acceptance until the consolidated head settles.
 		cfg.Orchestrator.FanInVerify = s
+		cfg.Orchestrator.ChildPRRecovery = s.childPRRecovery
 		// #3389: completeRun's cancelled resolution (a PR closed without
 		// merge cancels the review stage, then the run) reaches the same
 		// dropped-retirement recorder the REST and budget cancel sinks call.
