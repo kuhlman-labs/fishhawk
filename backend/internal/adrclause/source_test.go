@@ -1996,6 +1996,18 @@ func TestDecisionBoundaries(t *testing.T) {
 			})
 		}
 	}
+	const decision = "## Decision\n\n"
+	payload := vote(22, "Accepted.", "accepted", "Decision")
+	check("label/bullet", decision+"- We veto the draft.\n- Decision:\n  Accepted.", affirmative, payload)
+	check("label/numbered", decision+"1. We veto the draft.\n2. Decision:\n   Accepted.", affirmative, payload)
+	check("label/bold", decision+"- We veto the draft.\n- **Decision:**\n  Accepted.", affirmative, payload)
+	check("label/prose", decision+"We veto the draft.\n- Decision:\n  Accepted.", affirmative, payload)
+	check("label/same item", decision+"- We veto the draft.\n  Decision:\n  Accepted.", expectation{"same item", "UA", "unknown", "unknown", false}, vote(20, "We veto the draft.", "unknown", "Decision"), payload)
+	check("label/prior rejection", decision+"- Rejected.\n- Decision:\n  Accepted.", expectation{"prior rejection", "RA", "unknown", "unknown", true}, vote(20, "Rejected.", "rejected", "Decision"), payload)
+	first := vote(21, "Accepted.", "accepted", "Decision")
+	check("label/later rejection", decision+"- Decision:\n  Accepted.\n- Rejected.", disagreement, first, r)
+	check("label/consumed", decision+"- Decision:\n  Accepted.\n  Approved.", affirmative, first)
+
 	// A delimiter in prose cannot borrow a closer from a later item.
 	for _, tc := range []struct {
 		name, text string

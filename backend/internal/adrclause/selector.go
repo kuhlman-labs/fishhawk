@@ -297,6 +297,10 @@ func (s *voteStream) flush() {
 		listed = listed || row.marker != 0
 		switch {
 		case label != "" && label == item:
+			// Emit just the list boundary. The label belongs to the next unit.
+			prefix := clean[:row.marker]
+			unit = voteUnit{text: prefix, clean: prefix, marker: row.marker, line: row.number, listed: listed}
+			emit()
 			s.labelled = true
 		case marker:
 			paired, complete := optionBlock(row.rest)
