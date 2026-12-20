@@ -828,10 +828,12 @@ func (m sliceMarkdown) label(s string) string {
 	return m.rewrite(titleEscapes.Replace(strings.Join(strings.Fields(s), " ")))
 }
 
-// Always escape tags and HTML control sequences, even in pseudo-fences.
+// Escape tag openers even in pseudo-fences or mispaired code spans.
+// A tag name can end at whitespace, a slash, '>' or a line break
+// without the rest of the tag appearing on the same line.
 // The capture group matches potential operators and entities that Markdown
 // would display literally inside code.
-var sliceHTML = regexp.MustCompile(`</?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t]+[a-zA-Z_:][^<>\n]*)?/?>|<[!/?]|` +
+var sliceHTML = regexp.MustCompile(`(?m)</?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t\r\f/][^<>\n]*>?|>|$)|<[!/?]|` +
 	`(<[a-zA-Z]|&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#[xX][a-fA-F0-9]+);)`)
 var sliceEscapes = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 

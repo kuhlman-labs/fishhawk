@@ -7381,4 +7381,19 @@ func TestSliceQuoteHTML(t *testing.T) {
 	if (sliceMarkdown{}).quote(raw) != want {
 		t.Fatal("entity or pseudo-fence HTML escaped incorrectly")
 	}
+
+	for name, input := range map[string]string{
+		"space":     "    ```\n<details >\n    ```",
+		"blank":     "    ```\n\n<table >\n    ```",
+		"selfClose": "    ```\n<br />\n    ```",
+		"slash":     "    ```\n<br/>\n    ```",
+		"split":     "    ```\n<details\nopen>\n    ```",
+		"escaped":   "\\`<details >`",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := (sliceMarkdown{}).quote(input); strings.Contains(got, "<") || !strings.Contains(got, "&lt;") {
+				t.Fatal("ambiguous Markdown must encode the HTML opener")
+			}
+		})
+	}
 }
