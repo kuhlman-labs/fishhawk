@@ -145,32 +145,74 @@ func mayPair(lines []voteLine, owner, open, close int) bool {
 	return close < lines[owner].peer && lines[close].indent > lines[owner].indent
 }
 
+var voteDelimiter = regexp.MustCompile(ticksRE.String() + "|" + quoteRE.String())
+
 func maskVoteItems(text string, lines []voteLine) string {
 	indexItems(lines)
 	b := []byte(text)
-	maskPairs(b, lines, ticksRE, 1)
-	maskPairs(b, lines, quoteRE, 2)
-	return string(b)
-}
-
-// Find the next equal-width code run or matching quote once per opener.
-// A refused pair leaves its contents available to subsequent openers.
-func maskPairs(b []byte, lines []voteLine, delimiters *regexp.Regexp, kind byte) {
-	runs := delimiters.FindAllIndex(b, -1)
+	runs := voteDelimiter.FindAllStringIndex(text, -1)
+	// Index equal-width runs once. Code takes precedence, so skip its
+	// internal quote delimiters before considering any quotation closer.
 	type position struct{ end, row int }
-	next := make(map[string]position)
-	type pair struct {
-		start, row int
-		close      position
-	}
-	var pairs []pair
+	next := make(map[int]position)
+	closes := make(map[int]position)
 	row := len(lines) - 1
 	for i := len(runs) - 1; i >= 0; i-- {
 		start, end := runs[i][0], runs[i][1]
+		if text[start] != '`' {
+			continue
+		}
 		for lines[row].start > start {
 			row--
 		}
-		token := string(b[start:end])
+		width := end - start
+		closes[start] = next[width]
+		next[width] = position{end, row}
+	}
+
+	type opener struct{ start, row, owner int }
+	pending := make(map[string][]opener)
+	row, owner, codeEnd := -1, -1, 0
+scan:
+	for _, run := range runs {
+		start, end := run[0], run[1]
+		if start < codeEnd {
+			continue
+		}
+		for row+1 < len(lines) && lines[row+1].start <= start {
+			row++
+			if lines[row].marker != 0 {
+				owner = row
+			}
+		}
+		if text[start] == '`' {
+			if close := closes[start]; close.end != 0 && mayPair(lines, owner, row, close.row) {
+				hide(b[start:close.end], 1)
+				row, codeEnd = close.row, close.end
+			}
+			continue
+		}
+
+		// Each opener gets only its first matching closer. A completed
+		// quotation restores the visible owner for the next span, including
+		// code. Discard nested openers across the fixed quote vocabulary.
+		token := text[start:end]
+		candidates := pending[token]
+		delete(pending, token)
+		for _, open := range candidates {
+			if !mayPair(lines, open.owner, open.row, row) {
+				continue
+			}
+			hide(b[open.start:end], 2)
+			owner = open.owner
+			for key, stack := range pending {
+				for len(stack) > 0 && stack[len(stack)-1].start > open.start {
+					stack = stack[:len(stack)-1]
+				}
+				pending[key] = stack
+			}
+			continue scan
+		}
 		partner := token
 		switch token {
 		case "“":
@@ -178,35 +220,15 @@ func maskPairs(b []byte, lines []voteLine, delimiters *regexp.Regexp, kind byte)
 		case "‘":
 			partner = "’"
 		case "”", "’":
-			partner = ""
-		case "'":
-			if start > 0 && strings.IndexByte(" \t\n(", b[start-1]) < 0 {
-				partner = ""
-			}
-		}
-		if close, ok := next[partner]; ok {
-			pairs = append(pairs, pair{start, row, close})
-		}
-		next[token] = position{end, row}
-	}
-	// A marker hidden inside an earlier pair cannot take ownership.
-	owner, seen, covered := -1, 0, 0
-	for i := len(pairs) - 1; i >= 0; i-- {
-		p := pairs[i]
-		if p.start < covered {
 			continue
-		}
-		for ; seen <= p.row; seen++ {
-			line := lines[seen]
-			if line.marker != 0 && b[line.start] != ' ' {
-				owner = seen
+		case "'":
+			if start > codeEnd && strings.IndexByte(" \t\n(", text[start-1]) < 0 {
+				continue
 			}
 		}
-		if mayPair(lines, owner, p.row, p.close.row) {
-			hide(b[p.start:p.close.end], kind)
-			covered = p.close.end
-		}
+		pending[partner] = append(pending[partner], opener{start, row, owner})
 	}
+	return string(b)
 }
 
 type voteStream struct {

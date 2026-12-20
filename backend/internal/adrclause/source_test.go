@@ -2033,6 +2033,12 @@ func TestDecisionBoundaries(t *testing.T) {
 		{"residue", "- Example: “A.\n  - Rejected.\n  B.” Done."},
 		{"curly single pair", "- Example: ‘A.\n  - Rejected.\n  B.’"},
 		{"two spans", "- Example: “A.\n  - Rejected.\n  B.” “C.\n  - Rejected.\n  D.”"},
+		{"quote then tick", "- Example: “A.\n  - Rejected.\n  B.” `C.\n  - Rejected.\n  D.`"},
+		{"quote then wide", "- Example: “A.\n  - Rejected.\n  B.” ``C.\n  - Rejected.\n  D.``"},
+		{"tick then quote", "- Example: `A.\n  - Rejected.\n  B.` “C.\n  - Rejected.\n  D.”"},
+		{"tick then single", "- Example: `A. '\n  - Rejected.\n  B.`'C.\n  - Rejected.\n  D.'"},
+		{"two code spans", "- Example: `A.\n  - Rejected.\n  B.` `C.\n  - Rejected.\n  D.`"},
+		{"mixed chain", "- Example: “A.\n  - Rejected.\n  B.” `C.\n  - Rejected.\n  D.` `E.\n  - Rejected.\n  F.` “G. `”`\n  - Rejected.\n  H.”"},
 		{"two markers", "- Example: “A.\n  - Rejected.\n    + Rejected.\n  B.”"},
 		{"deeper close", "  - Example: “A.\n    - Rejected.\n   B.”"},
 	} {
@@ -2043,6 +2049,8 @@ func TestDecisionBoundaries(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"apostrophe inside word", "- Example: Don't.\n  - Rejected.\n  B.'"},
 		{"closing quotes", "- Example: ”A.\n  - Rejected.\n  B.”"},
+		{"refused closer", "- Example: “A. `x`\n  - Rejected. ”\n  B.”"},
+		{"used closer", "- Example: `x` \"A.\"\n  - Rejected.\n  B.\""},
 		{"overlap", "Example: “A 'B.”\n- Rejected.\nC.'"},
 		{"owner close", "  - Example: “A.\n    - Rejected.\n  B.”"},
 		{"outdent close", "  - Example: “A.\n    - Rejected.\n B.”"},
@@ -2060,6 +2068,14 @@ func TestDecisionBoundaries(t *testing.T) {
 		check("B2/"+tc.name, accepted+tc.body, disagreement, a, r)
 	}
 	check("B2/empty peer", accepted+"- Example: “A.\n-  \n  - Rejected.\n  B.”", disagreement, a, vote(23, "Rejected.", "rejected", "Decision"))
+	const afterQuote = accepted + "- Example: “A.\n  - Rejected.\n  B.” "
+	for _, tc := range []struct{ name, body string }{
+		{"unequal", "``C.\n  - Rejected.\n  D.`"},
+		{"peer", "`C.\n- Rejected.\n  D.`"},
+		{"owner close", "`C.\n  - Rejected.\nD.`"},
+	} {
+		check("B2/after quote "+tc.name, afterQuote+tc.body, disagreement, a, vote(24, "Rejected.", "rejected", "Decision"))
+	}
 	check("B2/empty item", accepted+"  12)\t\nAccepted.", affirmative, a)
 	check("B2/empty item vote", accepted+"+ \t\nRejected.", disagreement, a, r)
 	check("B2/continuation owner", accepted+"- Example:\n  “A.\n  - Rejected.\nB.”", disagreement, a, vote(23, "Rejected.", "rejected", "Decision"))
