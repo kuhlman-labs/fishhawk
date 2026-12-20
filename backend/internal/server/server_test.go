@@ -2485,3 +2485,11 @@ func TestNew_WatchAllStopMaxExpiryDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestNew_WiresChildPRRecoveryResolver(t *testing.T) {
+	o := new(orchestrator.Orchestrator)
+	New(Config{Orchestrator: o})
+	if o.ChildPRRecovery == nil || o.ChildPRRecovery(t.Context(), nil) != orchestrator.ChildPRUnknown {
+		t.Fatal("bare orchestrator did not receive the server recovery resolver")
+	}
+}

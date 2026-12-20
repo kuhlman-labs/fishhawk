@@ -24,7 +24,7 @@ Pack never writes a bundle the backend's bounded reader must refuse, and Open re
 
 `Open` reads through an `io.LimitedReader` of `MaxDecompressedBytes+1` and fails with `ErrDecompressedTooLarge` past it, and with `ErrLineTooLong` on a line over `MaxLineBytes`.
 
-`Pack` marshals every line first, applies the bounds, then hashes the final lines and writes the trailer, so the trailer's hash and `event_count` (always `len(events)`) describe what ships.
+`Pack` marshals every line first, applies the bounds, then hashes the final lines and writes the trailer, so the trailer's hash and `event_count` describe exactly what ships. Count the emitted lines between manifest and trailer, including placeholders. Captured events named `child_pr_body` are discarded before numbering on both variants.
 
 - **Per line.** An ordinary event over `MaxLineBytes` becomes a `KindEventElided` (`event_elided`) placeholder with the original `seq` and `ts`. Its data (`ElidedEventData`) carries `elided_kind`, `original_bytes`, the `sha256` of the original line, `bound: "line"`, `max_line_bytes`, and a bounded `excerpt_head`/`excerpt_tail`. Pack takes these from the bytes it is given, so in the redacted variant they come from the already-redacted event. A `verify_run` line is never elided wholesale: only its `output` becomes a head+tail excerpt with an elision marker, and `output_elided_bytes` is added. `head_sha`, `tree_sha`, `change_id`, `command`, `exit_code` and `outcome` keep their values, because the backend's `ExtractHeadSHA`, `ExtractVerifyHead` and `ExtractVerifyIdentity` read them.
 - **Total.** If the manifest, events and trailer exceed `MaxDecompressedBytes`, ordinary events are elided largest first (ties: higher `seq` first, `bound: "total"`) until the total fits, then `verify_run` outputs are trimmed largest first.
@@ -32,6 +32,20 @@ Pack never writes a bundle the backend's bounded reader must refuse, and Open re
 - **Log.** Each elision writes `{"event":"bundle_event_elided", run_id, stage_id, variant, kind, seq, original_bytes, sha256, bound}` and each trim writes `bundle_verify_output_trimmed` to `PackInputs.Log`; nil writes to `os.Stderr`. `variant` is `PackInputs.LogVariant`, omitted when empty; the runner passes its log sink with `raw` and `redacted`.
 
 The tests inject small bounds through the unexported `pack`/`open` (`packLimits`).
+
+## Optional child PR handoff (ADR-174, #6199)
+
+`PackWithChildPRBody(in, events, body)` takes a **separate** complete, pre-redacted, footer-free body from the runner. The caller owns peer negotiation, a complete sidecar read and redaction before JSON encoding. Use only on a successful, unparked child implement pass. `LogVariant` must be `redacted` and only the shared-branch push flag can be set. Raw and local diagnostic packs stay on `PackBytes`. Neither captured events nor `gate_evidence` supply this record.
+
+1. Pack the baseline normally, including ordinary elision and verify trimming. Freeze its lines and times. A baseline failure is fatal.
+2. Trial one additional v1 line, `kind: "child_pr_body"` with just `{"body":"…"}` in `data`. Recompute sequence, time, event count and trailer. Measure the escaped lines including the trailer, the full stream including every LF, and the closed gzip against the bounds above. No existing event yields space to this line. The line is never cut, elided or logged.
+3. `Baseline` is available for legacy delivery and retries. A nil `Candidate` with `Omitted` equal to `line`, `total`, `compressed`, `ineligible` or `invalid_body` means send only the baseline. A non-size packing error still fails the pack. Sign the bytes selected for each delivery. An earlier candidate or a baseline acknowledgment cannot confirm a copy.
+
+The storage identity is SHA-256 of the **compressed** object. The trailer hashes preceding JSONL bytes including terminators. The body comparison hashes the complete decoded UTF-8 bytes before JSON escaping or report fitting, preserving CRLF, LF and spaces. Only a live comparison with protected expectations bound to the successful push can verify recovery. Missing proof means unknown. A cut or a size drop alone says nothing about recovery. The existing authorized trace can expose superseded or unpublished drafts, redaction can miss sensitive data, and replacement or expiry can remove a copy. Without a commit sidecar the existing commit-message fallback can already put the full PR description, including a tail omitted from a report, in Git on a child push or a synthesized checkpoint. Neither Git nor a prior draft proves recovery.
+
+The handoff is untrusted narrative outside the prompt channels. Under ADR-167 a future prompt manifest should account separately for each consulted child implement self-report from `gate_evidence.data.fixup_counterfactuals` with its source reference and available/rendered byte counts. Record compacted rows as truncated and omitted rows as dropped with reasons. No narrative or private comparison data belongs in that channel.
+
+`testdata/wire/child_pr_handoff.json` pins the signed bytes. Expand `{{x:N}}` to N ASCII x bytes. The request strings retain field order and Go JSON HTML escaping, with no terminal LF. The trace uses the decoded base64 gzip verbatim. Sign the binary SHA-256 with the fixture's test-only Ed25519 key. The prompt fetch signs the hash of `prompt:<stage_id>`. The capability headers and response projections are unsigned. `TestPack_ChildPRBodyRetained` and the backend's `TestChildPRBundleMatch` check the same artifacts.
 
 ## Verify pin claim (#5535)
 
