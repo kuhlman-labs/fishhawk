@@ -35343,6 +35343,7 @@ func TestRun_ChildPRBodySourceMatrix(t *testing.T) {
 		{"at_limit", "feat: subject\n\n" + atCap, atCap, false},
 		{"over_limit", "feat: subject\n\n" + atCap + "y", "", true},
 		{"malformed", "\n\ntext", "", true},
+		{"placeholder", "feat: subject\n\nOpened by Fishhawk for run `example`", "", true},
 		{"invalid_body", full + "\xff", "", true},
 		{"invalid_title", "feat: \xff\n\ntext", "", true},
 		{"empty", "", "", false},
@@ -35570,6 +35571,10 @@ func serveChild(t *testing.T, prompt upload.FetchedPrompt, mode string) *childPe
 			return
 		case "HEAD":
 			probes++
+			if mode == "account" && r.Header.Get("Authorization") != "Bearer fhm_stubmcptokenforuse" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			attempt := prompt.StageAttempt
 			if mode == "attempt" && probes == 2 {
 				attempt = p.v.B
@@ -35711,7 +35716,7 @@ func TestRun_ChildPRBodyTrace(t *testing.T) {
 			prompt.VerifyCommand = "grep -q fixed a.txt"
 			prompt.VerifyMaxIterations = 2
 			prompt.ScopeFiles = []upload.ScopeFile{{Path: "a.txt", Operation: "modify"}}
-			p := serveChild(t, prompt, "")
+			p := serveChild(t, prompt, "account")
 			path, _ := withAgentHandoffPaths(t, childRun, childStage)
 			if source == "legacy" {
 				path = legacyPullRequestDescriptionPath

@@ -4106,6 +4106,7 @@ const (
 // ShipTrace updates Receipt on redacted delivery. ShipPullRequest sets Fit on
 // enriched success. A fresh conflict pass may reuse only Receipt.
 type ChildPRDelivery struct {
+	ProbeToken            func() string `json:"-"` // existing run bearer, HEAD only
 	Supported             bool
 	StageAttempt          string
 	Body                  string
@@ -4172,6 +4173,11 @@ func (c *Client) childSupported(ctx context.Context, runID, stageID string, d *C
 	}
 	req.Header.Set("Cache-Control", "no-cache, no-store")
 	req.Header.Set(childPRHeader, "v1")
+	if d.ProbeToken != nil {
+		if token := d.ProbeToken(); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
 	req.Header.Set("X-Fishhawk-Child-Run", runID)
 	req.Header.Set("X-Fishhawk-Stage-Attempt", d.StageAttempt)
 	resp, err := c.deliver(req, true)
@@ -4223,7 +4229,7 @@ func newChildReport(args ShipPullRequestArgs) (childReport, string) {
 	case d.Withheld || !utf8.ValidString(body):
 		m.Status = "withheld"
 		return m, ""
-	case strings.TrimSpace(body) == "":
+	case body == "" || (!d.Resumed && strings.TrimSpace(body) == ""):
 		body = ""
 		m.Status = "absent"
 	default:
@@ -4310,8 +4316,9 @@ func fitChildReport(args ShipPullRequestArgs, p pullRequestChildPushBody) ([]byt
 }
 
 // Re-run the original ladder with metadata inside the actual envelope.
-// A new disposition can change the escaped size. Refit from the untouched
-// input, including the review set. Never sacrifice the checkpoint for proof.
+// Refit the original body and review set, but never restore a longer
+// reason. A one-byte label change can move an escape across the middle
+// elision and otherwise oscillate between recorded and truncated.
 func fitChildCheckpoint(args ShipPullRequestArgs, original pullRequestFailureBody, aggressive bool) ([]byte, ChildPRFit) {
 	m, raw := newChildReport(args)
 	sourceStatus := m.Status
@@ -4337,6 +4344,7 @@ func fitChildCheckpoint(args ShipPullRequestArgs, original pullRequestFailureBod
 			// Repeat after a disposition change so the final label,
 			// including its escape budget, governs the retained text.
 			if p.PRBodyStatus != m.Status {
+				original.Reason = p.Reason
 				m.Status = p.PRBodyStatus
 				continue
 			}

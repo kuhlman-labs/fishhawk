@@ -5,10 +5,12 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -11241,7 +11243,11 @@ func TestShipPullRequest_ChildPushStatusAudit(t *testing.T) {
 				}
 				return
 			}
-			if m["pr_body_raw_bytes"] != float64(len(f.Body)) {
+			if name == "changed" {
+				if m["pr_body_raw_bytes"] != nil {
+					t.Fatal("retained count for a different recorded body")
+				}
+			} else if m["pr_body_raw_bytes"] != float64(len(f.Body)) {
 				t.Fatal("lost valid count")
 			}
 			if (name == "empty" || name == "missing" || name == "unknownStatus") && m["pr_body_status"] != nil {
@@ -11463,5 +11469,97 @@ func TestChildCheckpointAuthority(t *testing.T) {
 			}
 			f.binding(t, e, "checkpoint")
 		})
+	}
+}
+
+func TestChildDispositionConsistency(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, body string
+		count              int
+	}{
+		{"dropped", "dropped_over_cap", "text", 14},
+		{"absent", "absent", "text", 0},
+		{"withheld", "withheld", "text", 0},
+		{"emptyRecorded", "recorded", "", 0},
+		{"emptyTruncated", "truncated", "", 10},
+		{"wrongRecordedSize", "recorded", "text", 10},
+		{"wrongCutSize", "truncated", "text", 4},
+		{"nonzeroAbsent", "absent", "", 1},
+		{"zeroDrop", "dropped_over_cap", "", 0},
+		{"withheldSize", "withheld", "", 8},
+		{"prior", "recorded", "text", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newChildWire(t)
+			f.post(t, "omitted", func(m map[string]any) {
+				m["body"], m["pr_body_status"], m["pr_body_raw_bytes"] = tc.body, tc.status, tc.count
+				if tc.name == "prior" {
+					m["pr_body_prior_status"], m["pr_body_prior_bytes"] = "truncated", 45
+				}
+			})
+			_, m := f.newest(t, "child_pushed")
+			switch tc.name {
+			case "dropped", "absent", "withheld", "emptyRecorded", "emptyTruncated":
+				if m["pr_body_status"] != nil || (tc.body != "" && tc.count == 0 && m["pr_body_raw_bytes"] != nil) {
+					t.Fatal("status or count contradicts recorded text")
+				}
+			case "prior":
+				if m["pr_body_prior_status"] != nil || m["pr_body_prior_bytes"] != nil {
+					t.Fatal("unserved prior loss")
+				}
+			default:
+				if m["pr_body_raw_bytes"] != nil || m["pr_body_status"] != tc.status {
+					t.Fatal("inconsistent count or valid status lost")
+				}
+			}
+			if tc.body != "" && m["pr_body"] != tc.body {
+				t.Fatal("contradictory public metadata or lost text")
+			}
+		})
+	}
+}
+
+func TestChildResumeHeldWhitespace(t *testing.T) {
+	f := newChildWire(t)
+	// Reframe and sign an actual complete handoff with a blank first 8 KiB.
+	held := strings.Repeat(" ", 8192)
+	f.Body = held + "tail"
+	z, err := gzip.NewReader(bytes.NewReader(f.Gzip))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = z.Close()
+	lines := bytes.Split(raw, []byte{'\n'})
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	prefix := bytes.Join(lines[:3], []byte{'\n'})
+	prefix = fmt.Appendf(prefix, "\n"+`{"seq":4,"ts":"2026-11-27T12:00:00Z","kind":"child_pr_body","data":{"body":%q}}`+"\n", f.Body)
+	_, _ = w.Write(prefix)
+	_, _ = fmt.Fprintf(w, `{"seq":5,"ts":"2026-11-27T12:00:00Z","kind":"trailer","data":{"event_count":3,"content_hash":"%x"}}`+"\n", sha256.Sum256(prefix))
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key := f.server.cfg.SigningRepo.(*signingFake).keys[f.Run]
+	if res := shipRequest(t, f.server, f.Run, f.Stage, "redacted", key, buf.Bytes(), ""); res.Code != 202 {
+		t.Fatalf("upload HTTP %d", res.Code)
+	}
+	f.post(t, "checkpoint", func(m map[string]any) {
+		m["body"], m["pr_body_raw_bytes"] = held, len(f.Body)
+		m["pr_body_bundle_sha256"] = fmt.Sprintf("%x", sha256.Sum256(buf.Bytes()))
+		m["pr_body_sha256"] = fmt.Sprintf("%x", sha256.Sum256([]byte(f.Body)))
+	})
+	f.redispatch(t, &f.B)
+	served := f.dispatch(t, false, "v1")
+	if served.HeldCommitPRBody != held {
+		t.Fatal("held prefix changed during dispatch")
+	}
+	f.post(t, "resumed", func(m map[string]any) { m["body"] = served.HeldCommitPRBody })
+	e, fields := f.newest(t, "child_pushed")
+	if fields["pr_body"] != held || fields["pr_body_prior_status"] != "truncated" || fields["pr_body_prior_bytes"] != float64(len(f.Body)) || f.server.childPRRecovery(t.Context(), e) != "verified" {
+		t.Fatal("lost association or prior loss on whitespace resume")
 	}
 }

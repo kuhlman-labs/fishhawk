@@ -23,6 +23,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/approval"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
@@ -42,6 +44,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/policy"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
@@ -9988,7 +9991,7 @@ func sha256Hex(b []byte) string {
 
 // ADR-174. The audit decorator must still see every append. Only private
 // insert/lookup operations go directly to the underlying audit pool.
-func (s *Server) childPRQueries() *auditdb.Queries {
+func (s *Server) childPRPool() *pgxpool.Pool {
 	repo := s.cfg.AuditRepo
 	if ix, ok := repo.(*decisionindex.IndexingRepository); ok && ix != nil {
 		repo = ix.FullRepository
@@ -9997,7 +10000,23 @@ func (s *Server) childPRQueries() *auditdb.Queries {
 	if !ok {
 		return nil
 	}
-	return auditdb.New(pool)
+	return pool
+}
+
+// Scope each private statement to the committed audit anchor. Do not hold
+// a pool connection across decorated audit reads or object storage calls.
+func childPRQuery[P, R any](ctx context.Context, pool *pgxpool.Pool, entry *audit.Entry, query func(*auditdb.Queries, context.Context, P) (R, error), params P) (R, error) {
+	var result R
+	var account string
+	if entry.AccountID != nil {
+		account = entry.AccountID.String()
+	}
+	err := postgres.WithTenant(ctx, pool, account, func(tx pgx.Tx) error {
+		var err error
+		result, err = query(auditdb.New(tx), ctx, params)
+		return err
+	})
+	return result, err
 }
 
 func childPRKey(stage *run.Stage, e *audit.Entry, role string) auditdb.GetChildPREvidenceParams {
@@ -10009,7 +10028,7 @@ func childPRKey(stage *run.Stage, e *audit.Entry, role string) auditdb.GetChildP
 
 // The view checks the committed entry hash, category, run, account, child
 // and implement stage. In particular a failed insert is never an upsert.
-func (s *Server) insertChildPR(ctx context.Context, q *auditdb.Queries, key auditdb.GetChildPREvidenceParams, parent *auditdb.ChildPrBinding, bundleHash, bodyHash []byte) {
+func (s *Server) insertChildPR(ctx context.Context, pool *pgxpool.Pool, entry *audit.Entry, key auditdb.GetChildPREvidenceParams, parent *auditdb.ChildPrBinding, bundleHash, bodyHash []byte) {
 	p := auditdb.InsertChildPREvidenceParams{
 		EntryID: key.EntryID, EntryHash: key.EntryHash, RunID: key.RunID, StageID: key.StageID,
 		Attempt: key.Attempt, Role: key.Role, BundleSha256: bundleHash, BodySha256: bodyHash,
@@ -10017,7 +10036,7 @@ func (s *Server) insertChildPR(ctx context.Context, q *auditdb.Queries, key audi
 	if parent != nil {
 		p.ParentID, p.ParentRole = &parent.ID, parent.Role
 	}
-	if _, err := q.InsertChildPREvidence(ctx, p); err != nil {
+	if _, err := childPRQuery(ctx, pool, entry, (*auditdb.Queries).InsertChildPREvidence, p); err != nil {
 		// Database errors can quote the complete tuple.
 		s.cfg.Logger.WarnContext(ctx, "child PR association not recorded", "role", key.Role)
 	}
@@ -10029,8 +10048,8 @@ func (s *Server) recordChildPRUpload(ctx context.Context, stage *run.Stage, uplo
 	if stage.Type != run.StageTypeImplement || stage.DispatchedAt == nil || upload == nil {
 		return
 	}
-	q := s.childPRQueries()
-	if q == nil {
+	pool := s.childPRPool()
+	if pool == nil {
 		return
 	}
 	digest := orchestrator.ChildPRBundleDigest(gz, stage.RunID, stage.ID)
@@ -10039,7 +10058,7 @@ func (s *Server) recordChildPRUpload(ctx context.Context, stage *run.Stage, uplo
 	}
 	b, _ := hex.DecodeString(hash)
 	d, _ := hex.DecodeString(digest)
-	s.insertChildPR(ctx, q, childPRKey(stage, upload, "upload"), nil, b, d)
+	s.insertChildPR(ctx, pool, upload, childPRKey(stage, upload, "upload"), nil, b, d)
 }
 
 // childPRReport is internal, never serialized. The signed report handler
@@ -10076,11 +10095,11 @@ type childPRPush struct {
 // bindChildPRCheckpoint is for signed dispatch only, after admission. The
 // served row shares the selected checkpoint's anchor, never its attempt.
 func (s *Server) bindChildPRCheckpoint(ctx context.Context, stage *run.Stage, checkpoint *audit.Entry) {
-	q := s.childPRQueries()
-	if q == nil || checkpoint == nil || stage.DispatchedAt == nil {
+	pool := s.childPRPool()
+	if pool == nil || checkpoint == nil || stage.DispatchedAt == nil {
 		return
 	}
-	if _, err := q.ServeChildPRCheckpoint(ctx, auditdb.ServeChildPRCheckpointParams{
+	if _, err := childPRQuery(ctx, pool, checkpoint, (*auditdb.Queries).ServeChildPRCheckpoint, auditdb.ServeChildPRCheckpointParams{
 		EntryID: checkpoint.ID, EntryHash: checkpoint.EntryHash, RunID: stage.RunID, StageID: stage.ID,
 		Attempt: run.StageAttemptToken(stage.DispatchedAt),
 	}); err != nil {
@@ -10091,8 +10110,8 @@ func (s *Server) bindChildPRCheckpoint(ctx context.Context, stage *run.Stage, ch
 // recordChildPRReport runs once after the decorated append and before
 // advance. Unconfirmed signed carriers may retain an attempt without hashes.
 func (s *Server) recordChildPRReport(ctx context.Context, stage *run.Stage, entry *audit.Entry, p childPRReport) {
-	q := s.childPRQueries()
-	if q == nil || entry == nil {
+	pool := s.childPRPool()
+	if pool == nil || entry == nil {
 		return
 	}
 	key := childPRKey(stage, entry, "checkpoint")
@@ -10116,12 +10135,12 @@ func (s *Server) recordChildPRReport(ctx context.Context, stage *run.Stage, entr
 		if !p.matchesCheckpoint(p.Served) {
 			return
 		}
-		parent, err := q.GetChildPREvidence(ctx, childPRKey(stage, p.Served, "served"))
+		parent, err := childPRQuery(ctx, pool, entry, (*auditdb.Queries).GetChildPREvidence, childPRKey(stage, p.Served, "served"))
 		if err != nil {
 			return
 		}
 		if parent.UploadEntryID != nil {
-			s.insertChildPR(ctx, q, key, &parent, parent.BundleSha256, parent.BodySha256)
+			s.insertChildPR(ctx, pool, entry, key, &parent, parent.BundleSha256, parent.BodySha256)
 			return
 		}
 	case p.Copy == orchestrator.ChildPRCopyMatched:
@@ -10133,17 +10152,17 @@ func (s *Server) recordChildPRReport(ctx context.Context, stage *run.Stage, entr
 		if err != nil || upload == nil || upload.Sequence >= entry.Sequence {
 			return
 		}
-		parent, err := q.GetChildPREvidence(ctx, childPRKey(stage, upload, "upload"))
+		parent, err := childPRQuery(ctx, pool, entry, (*auditdb.Queries).GetChildPREvidence, childPRKey(stage, upload, "upload"))
 		if err != nil {
 			return
 		}
 		b, _ := hex.DecodeString(p.BundleSHA256)
 		d, _ := hex.DecodeString(p.BodySHA256)
 		// The insert checks both signed digests against the observation.
-		s.insertChildPR(ctx, q, key, &parent, b, d)
+		s.insertChildPR(ctx, pool, entry, key, &parent, b, d)
 		return
 	}
-	s.insertChildPR(ctx, q, key, nil, nil, nil)
+	s.insertChildPR(ctx, pool, entry, key, nil, nil, nil)
 }
 
 // Unlike pickRedactedTraceHash, never walk past an ambiguous newer row.
@@ -10200,21 +10219,24 @@ func (s *Server) childPRExpectation(ctx context.Context, stage *run.Stage, e *au
 		!isDeployCommitSHA(push.BaseSHA) || strings.TrimSpace(push.Branch) == "" || stage.DispatchedAt == nil {
 		return unknown
 	}
-	if push.Unavailable {
-		return childPRComparison{state: orchestrator.ChildPRUnavailable}
-	}
-	q := s.childPRQueries()
-	if q == nil || push.Auth != "ed25519" {
+	pool := s.childPRPool()
+	if pool == nil || push.Auth != "ed25519" {
 		return unknown
 	}
-	final, err := q.GetChildPREvidence(ctx, childPRKey(stage, e, "pushed"))
+	final, err := childPRQuery(ctx, pool, e, (*auditdb.Queries).GetChildPREvidence, childPRKey(stage, e, "pushed"))
 	// 0135 makes the origin ID, origin attempt and two 32-byte hashes
 	// all-or-none for a push. A hashless carrier proves no comparison.
-	if err != nil || final.UploadEntryID == nil {
+	upload, hash, ok := latestChildPRUpload(uploads, stage.ID)
+	if err != nil || !ok {
 		return unknown
 	}
-	upload, hash, ok := latestChildPRUpload(uploads, stage.ID)
-	if !ok {
+	if push.Unavailable {
+		if upload != nil && upload.Sequence >= e.Sequence {
+			return unknown
+		}
+		return childPRComparison{state: orchestrator.ChildPRUnavailable}
+	}
+	if final.UploadEntryID == nil {
 		return unknown
 	}
 	c := childPRComparison{state: orchestrator.ChildPRUnavailable, bundle: hex.EncodeToString(final.BundleSha256), body: hex.EncodeToString(final.BodySha256)}
@@ -10223,7 +10245,7 @@ func (s *Server) childPRExpectation(ctx context.Context, stage *run.Stage, e *au
 	}
 	key := childPRKey(stage, upload, "upload")
 	key.Attempt = *final.UploadAttempt
-	origin, err := q.GetChildPREvidence(ctx, key)
+	origin, err := childPRQuery(ctx, pool, e, (*auditdb.Queries).GetChildPREvidence, key)
 	if err != nil {
 		return unknown
 	}
@@ -10238,16 +10260,19 @@ func (s *Server) childPRExpectation(ctx context.Context, stage *run.Stage, e *au
 
 // read checks one bounded object. Replay exactly the checked bytes, never
 // reading past EOF a second time. Preserve streaming for oversized objects.
-func (c *childPRComparison) read(ctx context.Context, stage *run.Stage, body io.Reader, limit int64) io.Reader {
+func (c *childPRComparison) read(ctx context.Context, stage *run.Stage, body io.Reader, limit int64) (io.Reader, error) {
 	gz, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
 	if int64(len(gz)) > limit {
 		c.state = orchestrator.ChildPRUnavailable
-		return io.MultiReader(bytes.NewReader(gz), body)
+		return io.MultiReader(bytes.NewReader(gz), body), nil
 	}
-	if err == nil && ctx.Err() == nil {
+	if ctx.Err() == nil {
 		c.state = orchestrator.MatchChildPRBundle(gz, stage.RunID, stage.ID, c.bundle, c.body)
 	}
-	return bytes.NewReader(gz)
+	return bytes.NewReader(gz), nil
 }
 
 func (c childPRComparison) needsRead() bool {
@@ -10285,7 +10310,7 @@ func (s *Server) childPRRecovery(ctx context.Context, push *audit.Entry) orchest
 		return orchestrator.ChildPRUnknown
 	}
 	defer func() { _ = body.Close() }()
-	c.read(ctx, stage, body, maxTraceBundleBytes)
+	_, _ = c.read(ctx, stage, body, maxTraceBundleBytes)
 	return c.state
 }
 
@@ -10320,11 +10345,10 @@ func authorizedChildPRComparison(id Identity, traceVisible, evidenceVisible bool
 	return lookup()
 }
 
-func (s *Server) traceComparison(ctx context.Context, owner *run.Run, stage *run.Stage, traceVisible bool, uploads []*audit.Entry) childPRComparison {
+func (s *Server) traceComparison(ctx context.Context, owner *run.Run, stage *run.Stage, traceVisible bool, e *audit.Entry, uploads []*audit.Entry) childPRComparison {
 	if owner.DecomposedFrom == nil || stage.Type != run.StageTypeImplement {
 		return childPRComparison{}
 	}
-	e := s.newestChildPush(ctx, stage)
 	if e == nil || (e.AccountID == nil) != (owner.AccountID == "") || (e.AccountID != nil && e.AccountID.String() != owner.AccountID) {
 		return childPRComparison{}
 	}
@@ -10394,6 +10418,12 @@ func (s *Server) handleGetStageTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Pin the push before selecting the upload, as in childPRRecovery.
+	// A resumed success cannot qualify an earlier snapshot of uploads.
+	var push *audit.Entry
+	if owner.DecomposedFrom != nil && stage.Type == run.StageTypeImplement {
+		push = s.newestChildPush(r.Context(), stage)
+	}
 	entries, err := s.cfg.AuditRepo.ListForRunByCategory(r.Context(), stage.RunID, "trace_uploaded")
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
@@ -10435,9 +10465,13 @@ func (s *Server) handleGetStageTrace(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	var stream io.Reader = body
-	c := s.traceComparison(r.Context(), owner, stage, visible, entries)
+	c := s.traceComparison(r.Context(), owner, stage, visible, push, entries)
 	if c.needsRead() {
-		stream = c.read(r.Context(), stage, body, maxTraceBundleBytes)
+		stream, err = c.read(r.Context(), stage, body, maxTraceBundleBytes)
+		if err != nil {
+			s.writeError(w, r, http.StatusInternalServerError, "internal_error", "read trace bundle failed", nil)
+			return
+		}
 	}
 	if c.state != "" {
 		w.Header().Set("Cache-Control", "private, no-store")

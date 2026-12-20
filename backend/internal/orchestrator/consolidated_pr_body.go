@@ -471,11 +471,10 @@ func (o *Orchestrator) readSliceText(ctx context.Context, st *sliceText) string 
 		return "no child_pushed row"
 	}
 	var report *struct {
-		Body        string `json:"pr_body"`
-		Status      string `json:"pr_body_status"`
-		Prior       string `json:"pr_body_prior_status"`
-		Unavailable bool   `json:"pr_body_trace_unavailable"`
-		Head        string `json:"head_sha"`
+		Body   string `json:"pr_body"`
+		Status string `json:"pr_body_status"`
+		Prior  string `json:"pr_body_prior_status"`
+		Head   string `json:"head_sha"`
 	}
 	if json.Unmarshal(push.Payload, &report) != nil || report == nil {
 		return "unreadable child_pushed payload"
@@ -490,16 +489,17 @@ func (o *Orchestrator) readSliceText(ctx context.Context, st *sliceText) string 
 				if stage.Type != run.StageTypeImplement {
 					continue
 				}
+				matches := push.StageID != nil && *push.StageID == stage.ID && stage.ID != uuid.Nil
 				if stage.DispatchedAt != nil && push.Timestamp.Before(*stage.DispatchedAt) {
-					return "push predates dispatch"
-				}
-				if push.StageID == nil || *push.StageID == uuid.Nil {
+					if !matches || !o.childNarrativePass(ctx, stage, push) {
+						return "push predates dispatch"
+					}
 					break
 				}
-				if stage.ID != *push.StageID {
+				if push.StageID != nil && *push.StageID != uuid.Nil && !matches {
 					return "stale child_pushed row"
 				}
-				current = stage.DispatchedAt != nil
+				current = matches && stage.DispatchedAt != nil
 				break
 			}
 		}
@@ -511,16 +511,30 @@ func (o *Orchestrator) readSliceText(ctx context.Context, st *sliceText) string 
 	st.Missing = strings.TrimSpace(report.Body) == ""
 	st.Uncertain = !ValidChildPRStatus(report.Status) || (report.Prior != "" && !ValidChildPRStatus(report.Prior))
 	st.TestPlan, st.Notes = extractPRSections(body)
-	switch {
-	case report.Unavailable:
-		st.Recovery = ChildPRUnavailable
-	case (st.Cut || st.dropped()) && current && strings.TrimSpace(report.Head) != "" && o.ChildPRRecovery != nil:
+	if (st.Cut || st.dropped()) && current && strings.TrimSpace(report.Head) != "" && o.ChildPRRecovery != nil {
 		st.Recovery = o.ChildPRRecovery(ctx, push)
 	}
 	if st.Missing {
 		return "empty child_pushed pr_body"
 	}
 	return ""
+}
+
+// These passes publish no new child_pushed narrative. Keep the original
+// sections only with evidence of this dispatch, never its old copy verdict.
+func (o *Orchestrator) childNarrativePass(ctx context.Context, stage *run.Stage, push *audit.Entry) bool {
+	for _, category := range []string{"fixup_pushed", "fixup_no_changes", "conflict_resolution_pushed"} {
+		rows, err := o.Audit.ListForRunByCategory(ctx, stage.RunID, category)
+		if err != nil {
+			continue
+		}
+		for _, e := range rows {
+			if e.StageID != nil && *e.StageID == stage.ID && e.Sequence > push.Sequence && !e.Timestamp.Before(*stage.DispatchedAt) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s sliceText) dropped() bool {
@@ -814,14 +828,18 @@ func (m sliceMarkdown) label(s string) string {
 	return m.rewrite(titleEscapes.Replace(strings.Join(strings.Fields(s), " ")))
 }
 
-// Quote every physical line, including empty lines. Escape HTML openers
-// even in ambiguous Markdown contexts (e.g. a pseudo-fence in a list).
+// Quote every physical line. Preserve shell redirection, channel operators
+// and nested quotes. Escape potential HTML even in ambiguous pseudo-fences.
+var sliceHTML = regexp.MustCompile(`<[a-zA-Z!/?][^<>\n]*>?`)
+
 func (m sliceMarkdown) quote(s string) string {
 	if s == "" {
 		return ""
 	}
 	s = m.rewrite(closeOpenFence(s))
-	s = strings.ReplaceAll(strings.ReplaceAll(s, "<", "&lt;"), ">", "&gt;")
+	s = sliceHTML.ReplaceAllStringFunc(s, func(tag string) string {
+		return strings.ReplaceAll("&lt;"+tag[1:], ">", "&gt;")
+	})
 	return "> " + strings.ReplaceAll(s, "\n", "\n> ")
 }
 

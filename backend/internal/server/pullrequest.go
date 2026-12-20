@@ -20,6 +20,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
@@ -1901,6 +1902,29 @@ func (s *Server) variantRefusedOnSettledStage(ctx context.Context, runID uuid.UU
 	return false, 0, decided
 }
 
+// Keep independently usable facts, but never describe recorded text as
+// absent (or vice versa). The count precedes fitting and excludes cut markers.
+func (pr *pullRequestBody) childDisposition() (string, *int) {
+	status, count := pr.PRBodyStatus, pr.PRBodyRawBytes
+	retained := status == orchestrator.ChildPRRecorded || status == orchestrator.ChildPRTruncated
+	if retained != (pr.Body != "") {
+		status = ""
+	}
+	if count != nil {
+		prefix, _ := orchestrator.StripChildPRCut(pr.Body)
+		switch {
+		case *count < len(prefix),
+			status == orchestrator.ChildPRRecorded && *count != len(pr.Body),
+			status == orchestrator.ChildPRTruncated && *count <= len(prefix),
+			status == orchestrator.ChildPRAbsent && *count != 0,
+			status == orchestrator.ChildPRDropped && *count == 0,
+			status == orchestrator.ChildPRWithheld:
+			count = nil
+		}
+	}
+	return status, count
+}
+
 // childHandoff separates the public allow-list from private association
 // inputs. Resolve a re-arm BEFORE pull_request_failed supersedes its source.
 type childHandoff struct {
@@ -1916,7 +1940,11 @@ func (s *Server) childHandoff(ctx context.Context, stage *run.Stage, pr *pullReq
 	if err != nil || owner == nil || owner.ID != stage.RunID || owner.DecomposedFrom == nil {
 		return childHandoff{}
 	}
-	status, count, prior, priorBytes, copyState := pr.PRBodyStatus, pr.PRBodyRawBytes, pr.PRBodyPriorStatus, pr.PRBodyPriorBytes, pr.PRBodyCopy
+	// Only an admitted checkpoint can supply prior loss.
+	status, count := pr.childDisposition()
+	copyState := pr.PRBodyCopy
+	var prior string
+	var priorBytes *int
 	report := childPRReport{
 		Signed: auth == "ed25519", Attempt: pr.PRBodyReportAttempt, TraceAttempt: pr.PRBodyTraceAttempt,
 		Branch: pr.Branch, HeadSHA: pr.HeadSHA, BaseSHA: pr.BaseSHA, VerifiedTreeSHA: pr.VerifiedTreeSHA,
@@ -1966,8 +1994,8 @@ func (s *Server) childHandoff(ctx context.Context, stage *run.Stage, pr *pullReq
 }
 
 func (s *Server) servedChildCheckpoint(ctx context.Context, stage *run.Stage, pr *pullRequestBody, p childPRReport) (pushCheckpointPayload, bool) {
-	q := s.childPRQueries()
-	if q == nil || !p.Signed || p.RunID != stage.RunID || p.StageID != stage.ID || p.Attempt != run.StageAttemptToken(stage.DispatchedAt) ||
+	pool := s.childPRPool()
+	if pool == nil || !p.Signed || p.RunID != stage.RunID || p.StageID != stage.ID || p.Attempt != run.StageAttemptToken(stage.DispatchedAt) ||
 		p.Copy != orchestrator.ChildPRCopyUnknown || p.TraceAttempt != "" || p.BundleSHA256 != "" || p.BodySHA256 != "" {
 		return pushCheckpointPayload{}, false
 	}
@@ -1977,7 +2005,7 @@ func (s *Server) servedChildCheckpoint(ctx context.Context, stage *run.Stage, pr
 		(pr.Outcome == "failed" && cp.VerifiedTreeSHA != p.VerifiedTreeSHA) || !pr.fitsHeldBody(cp.PRBody) {
 		return pushCheckpointPayload{}, false
 	}
-	_, err := q.GetChildPREvidence(ctx, childPRKey(stage, cp.entry, "served"))
+	_, err := childPRQuery(ctx, pool, cp.entry, (*auditdb.Queries).GetChildPREvidence, childPRKey(stage, cp.entry, "served"))
 	return cp, err == nil
 }
 

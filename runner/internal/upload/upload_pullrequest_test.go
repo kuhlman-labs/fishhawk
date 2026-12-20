@@ -2173,3 +2173,71 @@ func TestChildBlankCount(t *testing.T) {
 		t.Fatal("empty handoff not encoded as known zero without copy")
 	}
 }
+
+func TestChildResumeWhitespacePrefix(t *testing.T) {
+	v := childMatrix(t)
+	a := v.checkpointArgs()
+	held := strings.Repeat(" ", MaxHeldCommitPRBodyBytes)
+	a.ChildPR.Body = held + "tail"
+	var cp pullRequestFailureBody
+	if err := json.Unmarshal(v.childExchange(t, a, false, 0), &cp); err != nil || cp.PRBody != held || cp.PRBodyStatus != "truncated" {
+		t.Fatal("checkpoint lost raw prefix")
+	}
+	b := v.args()
+	b.ChildPR.Resumed, b.ChildPR.Body, b.ChildPR.StageAttempt = true, cp.PRBody, v.B
+	b.ChildPR.PriorStatus, b.ChildPR.PriorBytes = cp.PRBodyStatus, cp.PRBodyRawBytes
+	var push pullRequestChildPushBody
+	if err := json.Unmarshal(v.childExchange(t, b, false, 0), &push); err != nil || push.Body != held || push.PRBodyStatus != "recorded" || push.PRBodyRawBytes == nil || *push.PRBodyRawBytes != len(held) || push.PRBodyPriorStatus != "truncated" {
+		t.Fatal("resume discarded held whitespace or prior loss")
+	}
+}
+
+func TestChildCheckpointDispositionCycle(t *testing.T) {
+	a := childMatrix(t).checkpointArgs()
+	p := pullRequestFailureBody{Outcome: a.Outcome, Category: a.Category, Branch: a.Branch, HeadSHA: a.HeadSHA, BaseSHA: a.BaseSHA, VerifiedTreeSHA: a.TreeSHA, ResumeKind: a.ResumeKind,
+		Reason: strings.Repeat("x", 2967) + "<" + strings.Repeat("x", 2032)}
+	// The recorded envelope overflows by 903 bytes. Cutting the reason
+	// to 4097 retains the escape, but cutting to 4096 removes it.
+	a.ChildPR.Body = strings.Repeat("<", 4600)
+	m, raw := newChildReport(a)
+	m.checkpoint(&p)
+	p.PRBody = raw
+	b, _ := json.Marshal(p)
+	padding := MaxPullRequestReportBytes + 903 - len(b)
+	a.ChildPR.Body += strings.Repeat("x", padding)
+	got, fit := fitChildCheckpoint(a, p, false)
+	var out pullRequestFailureBody
+	if err := json.Unmarshal(got, &out); err != nil || len(got) > MaxPullRequestReportBytes || out.Reason == "" || out.VerifiedTreeSHA != a.TreeSHA || out.PRBodyStatus != fit.Status || (fit.Status == "recorded") != (out.PRBody == a.ChildPR.Body) {
+		t.Fatal("inconsistent checkpoint after reason refit")
+	}
+}
+
+func TestChildProbeCredential(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"present", "empty", "missing"} {
+		t.Run(name, func(t *testing.T) {
+			d := v.args().ChildPR
+			var want string
+			switch name {
+			case "present":
+				d.ProbeToken = func() string { return "run-token" }
+				want = "Bearer run-token"
+			case "empty":
+				d.ProbeToken = func() string { return "" }
+			}
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != want {
+					t.Error("probe did not use the available run credential")
+				}
+				if want == "" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				v.probe(t, w, r, d.StageAttempt)
+			})
+			if c.childSupported(t.Context(), v.Run, v.Stage, d) != (want != "") {
+				t.Fatal("unexpected authenticated probe result")
+			}
+		})
+	}
+}

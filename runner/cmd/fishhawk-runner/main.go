@@ -15871,6 +15871,17 @@ var (
 	packChildPR = bundle.PackWithChildPRBody
 )
 
+// probeToken reads the existing run credential without minting or refreshing
+// one on the terminal budget. Credential-free runs retain baseline fallback.
+func (s *mcpTokenSource) probeToken() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.token
+}
+
 // captureChildPR consumes the final handoff once per successful agent
 // generation. The original stays in the memo for the Git fallback. Only
 // the complete, redacted text goes to the delivery client.
@@ -15883,7 +15894,7 @@ func (cfg *config) captureChildPR(willPushChild, success, parked bool, known *re
 	}
 	h := cfg.handoff
 	previous := cfg.childPR
-	d := &upload.ChildPRDelivery{Supported: true, StageAttempt: cfg.stageAttempt}
+	d := &upload.ChildPRDelivery{Supported: true, StageAttempt: cfg.stageAttempt, ProbeToken: cfg.mcpTokens.probeToken}
 	cfg.childPR = d
 	h.prTitle, h.prBody, h.prKind, h.prReason = loadAgentAuthoredPR(*cfg, logSink)
 	h.childFrozen = true
@@ -15891,7 +15902,7 @@ func (cfg *config) captureChildPR(willPushChild, success, parked bool, known *re
 		d.Withheld = h.prReason != prBodyReasonHandoffAbsent && h.prReason != prBodyReasonEmptyFile
 		return
 	}
-	if !utf8.ValidString(h.prTitle) || !utf8.ValidString(h.prBody) {
+	if !utf8.ValidString(h.prTitle) || !utf8.ValidString(h.prBody) || bundle.ChildPRPlaceholder(h.prBody) {
 		d.Withheld = true
 		return
 	}
@@ -15932,7 +15943,7 @@ func (cfg *config) packRedacted(in bundle.PackInputs, events []agent.Event, logS
 func (cfg *config) useHeldChildPR(body string) {
 	if cfg.childPrompt.supported && cfg.stageAttempt != "" {
 		cfg.childPR = &upload.ChildPRDelivery{
-			Supported: true, StageAttempt: cfg.stageAttempt, Resumed: true,
+			Supported: true, StageAttempt: cfg.stageAttempt, Resumed: true, ProbeToken: cfg.mcpTokens.probeToken,
 			Body: body, PriorStatus: cfg.childPrompt.status, PriorBytes: cfg.childPrompt.rawBytes,
 		}
 	}

@@ -6473,7 +6473,7 @@ func TestConsolidatedPRTitleBody_PartialDeliveryNeutralizesSliceText(t *testing.
 	for name, tc := range map[string]struct{ notes, want string }{
 		"inline":   {"This fixes #714 by tightening the guard", "This Refs #714 by tightening the guard"},
 		"bulleted": {"- Closes #714", "- Refs #714"},
-		"quoted":   {"> Fixes #714", "&gt; Refs #714"},
+		"quoted":   {"> Fixes #714", "> Refs #714"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := renderWithSlices(t, true, []sliceText{{Index: 0, Title: "Slice one: backend", ChildRunID: sliceChild0, Notes: tc.notes}})
@@ -6941,11 +6941,21 @@ func TestNeutralizeAndHasClosingReference_Exported(t *testing.T) {
 
 type slicePushRows struct {
 	*recordingAudit
-	rows []*audit.Entry
+	rows         []*audit.Entry
+	failCategory string
 }
 
-func (a slicePushRows) ListForRunByCategory(context.Context, uuid.UUID, string) ([]*audit.Entry, error) {
-	return a.rows, nil
+func (a slicePushRows) ListForRunByCategory(_ context.Context, _ uuid.UUID, category string) ([]*audit.Entry, error) {
+	var rows []*audit.Entry
+	for _, e := range a.rows {
+		if e.Category == category {
+			rows = append(rows, e)
+		}
+	}
+	if category == a.failCategory {
+		return rows, errors.New("incomplete listing")
+	}
+	return rows, nil
 }
 
 func TestRenderSliceSections_TracePointers(t *testing.T) {
@@ -6969,6 +6979,7 @@ func TestRenderSliceSections_TracePointers(t *testing.T) {
 		{"summaryCut", "## Summary\nfragment" + ChildPRCutSuffix, "recorded", "", "cut before consolidation"},
 		{"inFence", "## Notes\n~~~\nfragment" + ChildPRCutSuffix, "recorded", "", "cut before consolidation"},
 		{"unavailable", "## Notes\nfragment", "truncated", "", "Omitted text is unavailable"},
+		{"supersededOmission", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
 		{"nilStage", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
 		{"zeroStage", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
 		{"blankHead", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
@@ -6986,7 +6997,7 @@ func TestRenderSliceSections_TracePointers(t *testing.T) {
 			at := time.Unix(100, 0)
 			stage := &run.Stage{ID: uuid.New(), RunID: child.ID, Type: run.StageTypeImplement, DispatchedAt: &at}
 			rs := &stubRuns{stages: map[uuid.UUID][]*run.Stage{child.ID: {{Type: run.StageTypePlan}, stage}}}
-			e := &audit.Entry{RunID: &child.ID, StageID: &stage.ID, Timestamp: at, Sequence: 2}
+			e := &audit.Entry{Category: "child_pushed", RunID: &child.ID, StageID: &stage.ID, Timestamp: at, Sequence: 2}
 			head := strings.Repeat("b", 40)
 			switch tc.name {
 			case "nilStage":
@@ -7007,12 +7018,18 @@ func TestRenderSliceSections_TracePointers(t *testing.T) {
 				other := uuid.New()
 				e.StageID = &other
 			}
-			e.Payload, _ = json.Marshal(map[string]any{"pr_body": tc.body, "pr_body_status": tc.status, "pr_body_prior_status": tc.prior, "head_sha": head, "pr_body_trace_unavailable": tc.name == "unavailable"})
+			e.Payload, _ = json.Marshal(map[string]any{"pr_body": tc.body, "pr_body_status": tc.status, "pr_body_prior_status": tc.prior, "head_sha": head, "pr_body_trace_unavailable": tc.name == "unavailable" || tc.name == "supersededOmission"})
 			calls := 0
-			o := &Orchestrator{Runs: rs, Audit: slicePushRows{&recordingAudit{}, []*audit.Entry{e, {Sequence: 1, Payload: json.RawMessage(`{"pr_body":"## Notes\nSTALE"}`)}}}, ChildPRRecovery: func(_ context.Context, push *audit.Entry) ChildPRRecovery {
+			o := &Orchestrator{Runs: rs, Audit: slicePushRows{recordingAudit: &recordingAudit{}, rows: []*audit.Entry{e, {Category: "child_pushed", Sequence: 1, Payload: json.RawMessage(`{"pr_body":"## Notes\nSTALE"}`)}}}, ChildPRRecovery: func(_ context.Context, push *audit.Entry) ChildPRRecovery {
 				calls++
 				if push != e {
 					t.Fatal("different push supplied for comparison")
+				}
+				switch tc.name {
+				case "unavailable":
+					return ChildPRUnavailable
+				case "supersededOmission":
+					return ChildPRUnknown
 				}
 				return ChildPRVerified
 			}}
@@ -7030,7 +7047,7 @@ func TestRenderSliceSections_TracePointers(t *testing.T) {
 				}
 			}
 			verified := tc.want == "cut before consolidation" || tc.want == "dropped the PR text"
-			if (calls == 1) != verified {
+			if (calls == 1) != (verified || tc.name == "unavailable" || tc.name == "supersededOmission") {
 				t.Fatalf("resolver calls=%d, want verified=%t", calls, verified)
 			}
 			for _, required := range []string{"implement-stage redacted trace", "compressed bundle SHA-256", "exact decoded UTF-8 bytes", "single child_pr_body.data.body", "X-Fishhawk-Expected-Child-PR-Bundle-SHA256", "X-Fishhawk-Expected-Child-PR-Body-SHA256", "can become unavailable"} {
@@ -7301,5 +7318,53 @@ func TestConsolidatedPR_CompactRelative(t *testing.T) {
 	const want = "## Summary\n\n## Notes\n### Slice 2 c0000000 MA\n\n- M — No PR text was recorded for this slice.\n\n- A — See this child’s child_pushed audit entry for context.\nEND"
 	if got := compactSlices(slices, "xEND", "END", len(want)); got != want {
 		t.Fatal("oversize absolute footer displaced compact row")
+	}
+}
+
+func TestChildPassNarrative(t *testing.T) {
+	for _, name := range []string{"fixup_pushed", "fixup_no_changes", "conflict_resolution_pushed", "previous", "otherStage", "earlierSequence", "missingPushStage", "listFailure"} {
+		t.Run(name, func(t *testing.T) {
+			id, stageID := uuid.New(), uuid.New()
+			at := time.Unix(200, 0)
+			stage := &run.Stage{ID: stageID, RunID: id, Type: run.StageTypeImplement, DispatchedAt: &at}
+			push := &audit.Entry{RunID: &id, StageID: &stageID, Category: "child_pushed", Sequence: 2, Timestamp: at.Add(-time.Minute), Payload: json.RawMessage(`{"pr_body":"## Test plan\nexercise\n## Notes\nevidence","pr_body_status":"truncated","head_sha":"old"}`)}
+			pass := &audit.Entry{RunID: &id, StageID: &stageID, Category: "fixup_pushed", Sequence: 3, Timestamp: at}
+			rows := slicePushRows{recordingAudit: &recordingAudit{}, rows: []*audit.Entry{push, pass}}
+			want := false
+			switch name {
+			case "previous":
+				pass.Timestamp = at.Add(-time.Second)
+			case "otherStage":
+				other := uuid.New()
+				pass.StageID = &other
+			case "earlierSequence":
+				pass.Sequence = 1
+			case "missingPushStage":
+				push.StageID = nil
+			case "listFailure":
+				rows.failCategory = pass.Category
+			default:
+				pass.Category, want = name, true
+			}
+			o := &Orchestrator{Runs: &stubRuns{stages: map[uuid.UUID][]*run.Stage{id: {stage}}}, Audit: rows, ChildPRRecovery: func(context.Context, *audit.Entry) ChildPRRecovery {
+				t.Fatal("old proof reused")
+				return ChildPRUnknown
+			}}
+			st := sliceText{ChildRunID: id}
+			o.readSliceText(t.Context(), &st)
+			if st.Unreadable == want || (st.TestPlan == "exercise" && st.Notes == "evidence" && st.Cut) != want {
+				t.Fatalf("readable original narrative=%t want %t", !st.Unreadable, want)
+			}
+		})
+	}
+}
+
+func TestSliceQuoteOperators(t *testing.T) {
+	for name, raw := range map[string]string{"fenced": "```sh\ngo test ./... 2>&1\ncmd > out.txt\n```", "inline": "read `<-ch`", "quote": "> evidence"} {
+		t.Run(name, func(t *testing.T) {
+			if (sliceMarkdown{}).quote(raw) != "> "+strings.ReplaceAll(raw, "\n", "\n> ") {
+				t.Fatal("operator or quote was escaped")
+			}
+		})
 	}
 }

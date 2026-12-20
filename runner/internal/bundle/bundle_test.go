@@ -1435,7 +1435,7 @@ func TestPack_ChildPRBodyRetained(t *testing.T) {
 			}
 		})
 	}
-	for name, body := range map[string]string{"blank": " \t\n", "invalid": "a\xff"} {
+	for name, body := range map[string]string{"blank": " \t\n", "invalid": "a\xff", "placeholder": "Opened by Fishhawk for run `example`"} {
 		t.Run(name, func(t *testing.T) {
 			got, err := PackWithChildPRBody(in, events, body)
 			if err != nil || got.Candidate != nil || got.Omitted != "invalid_body" || base64.StdEncoding.EncodeToString(got.Baseline) != value("baseline_gzip") {

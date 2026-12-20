@@ -468,6 +468,11 @@ type ChildPRBundles struct {
 	Omitted             string
 }
 
+// ChildPRPlaceholder identifies the generated fallback excluded by ADR-174.
+func ChildPRPlaceholder(body string) bool {
+	return strings.HasPrefix(body, "Opened by Fishhawk for run `")
+}
+
 // PackWithChildPRBody trials one complete, already redacted, footer-free
 // handoff. The caller owns source selection, redaction and peer negotiation.
 // Set LogVariant to "redacted" only for the redacted inputs.
@@ -491,7 +496,7 @@ func packChildPRBody(in PackInputs, events []agent.Event, body string, lim packL
 	switch {
 	case in.LogVariant != "redacted" || !in.PushToSharedBranch || in.AgentFailed || in.AmendmentParkPending || in.PushAndOpenPR || in.PushFixup:
 		result.Omitted = "ineligible"
-	case !utf8.ValidString(body) || strings.TrimSpace(body) == "":
+	case !utf8.ValidString(body) || strings.TrimSpace(body) == "" || ChildPRPlaceholder(body):
 		result.Omitted = "invalid_body"
 	default:
 		// The baseline's trailer sequence becomes the optional event. The

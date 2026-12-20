@@ -17421,6 +17421,7 @@ type tracePRStore struct {
 	*traceStoreFake
 	getErr  error
 	readErr error
+	onGet   func()
 	reads   []tracestore.BundleRef
 }
 
@@ -17431,6 +17432,9 @@ func (s *tracePRStore) Get(_ context.Context, ref tracestore.BundleRef) (io.Read
 	}
 	if len(s.reads) > 1 {
 		return nil, errors.New("object changed between reads")
+	}
+	if s.onGet != nil {
+		s.onGet()
 	}
 	var r io.Reader = bytes.NewReader(s.body)
 	if s.readErr != nil {
@@ -17975,9 +17979,9 @@ func TestChildPRRecoveryLatest(t *testing.T) {
 		f := newTracePR(t, false)
 		checked := childPRComparison{state: "unknown", bundle: f.Hash, body: f.Digest}
 		r := &tracePRChangingReader{Reader: bytes.NewReader(f.Gzip)}
-		stream := checked.read(t.Context(), f.stage, r, int64(len(f.Gzip)))
+		stream, readErr := checked.read(t.Context(), f.stage, r, int64(len(f.Gzip)))
 		got, err := io.ReadAll(stream)
-		if err != nil || !bytes.Equal(got, f.Gzip) || checked.state != "verified" {
+		if readErr != nil || err != nil || !bytes.Equal(got, f.Gzip) || checked.state != "verified" {
 			t.Fatalf("checked bytes changed or state=%s", checked.state)
 		}
 	})
@@ -17985,8 +17989,8 @@ func TestChildPRRecoveryLatest(t *testing.T) {
 		f := newTracePR(t, false)
 		checked := childPRComparison{state: "unknown", bundle: f.Hash, body: f.Digest}
 		r := bytes.NewReader(f.Gzip)
-		stream := checked.read(t.Context(), f.stage, r, 32)
-		if r.Len() != len(f.Gzip)-33 || checked.state != "unavailable" {
+		stream, readErr := checked.read(t.Context(), f.stage, r, 32)
+		if readErr != nil || r.Len() != len(f.Gzip)-33 || checked.state != "unavailable" {
 			t.Fatalf("consumed=%d state=%s", len(f.Gzip)-r.Len(), checked.state)
 		}
 		got, err := io.ReadAll(stream)
@@ -17999,7 +18003,7 @@ func TestChildPRRecoveryLatest(t *testing.T) {
 		checked := childPRComparison{state: "unknown", bundle: f.Hash, body: f.Digest}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		checked.read(ctx, f.stage, bytes.NewReader(f.Gzip), maxTraceBundleBytes)
+		_, _ = checked.read(ctx, f.stage, bytes.NewReader(f.Gzip), maxTraceBundleBytes)
 		if checked.state != "unknown" {
 			t.Fatal("verified cancelled read")
 		}
@@ -18072,7 +18076,7 @@ func TestChildPRRecoveryLatest(t *testing.T) {
 		{"invalidVariant", "unknown", 0}, {"invalidPayload", "unknown", 0}, {"missingEvent", "unavailable", 1},
 		{"wrongObject", "unavailable", 1}, {"denied", "unavailable", 1}, {"s3Denied", "unavailable", 1}, {"expired", "unavailable", 1},
 		{"lookup", "unknown", 1}, {"readError", "unknown", 1}, {"missingProof", "unknown", 0},
-		{"missingBundle", "unknown", 0}, {"missingDigest", "unknown", 0}, {"omitted", "unavailable", 0}, {"omittedNoStore", "unavailable", 0},
+		{"missingBundle", "unknown", 0}, {"missingDigest", "unknown", 0}, {"omitted", "unavailable", 0}, {"omittedNoStore", "unavailable", 0}, {"omittedRedispatch", "unknown", 0}, {"omittedReplacement", "unknown", 0}, {"omittedUnbound", "unknown", 0},
 		{"superseded", "unknown", 0}, {"changedHash", "unknown", 0}, {"wrongChild", "unknown", 0}, {"wrongStage", "unknown", 0},
 		{"redispatch", "unknown", 0}, {"absentStore", "unknown", 0}, {"nilStage", "unknown", 0}, {"nilRun", "unknown", 0},
 		{"invalidHead", "unknown", 0}, {"invalidBase", "unknown", 0}, {"blankBranch", "unknown", 0}, {"unreadable", "unknown", 0},
@@ -18126,7 +18130,7 @@ func TestChildPRRecoveryLatest(t *testing.T) {
 				}
 				push = f.push(t)
 				f.server.recordChildPRReport(t.Context(), f.stage, push, p)
-			case "omitted", "omittedNoStore", "invalidHead", "invalidBase", "blankBranch", "unreadable":
+			case "omitted", "omittedNoStore", "omittedRedispatch", "omittedReplacement", "omittedUnbound", "invalidHead", "invalidBase", "blankBranch", "unreadable":
 				payload := map[string]any{"branch": f.Branch, "head_sha": f.Head, "base_sha": f.Base, "auth_method": "ed25519", "pr_body_trace_unavailable": true}
 				switch tc.name {
 				case "omittedNoStore":
@@ -18141,6 +18145,17 @@ func TestChildPRRecoveryLatest(t *testing.T) {
 					payload["auth_method"] = 123
 				}
 				push = f.append(t, "child_pushed", payload)
+				if tc.name != "omittedUnbound" {
+					p := f.report()
+					p.Copy = "unavailable"
+					f.server.recordChildPRReport(t.Context(), f.stage, push, p)
+				}
+				switch tc.name {
+				case "omittedRedispatch":
+					f.exec(t, "UPDATE stages SET dispatched_at=$1 WHERE id=$2", f.B, f.Stage)
+				case "omittedReplacement":
+					f.replace(t)
+				}
 			case "superseded":
 				f.push(t)
 			case "staleID":
@@ -18307,7 +18322,7 @@ func TestGetStageTrace_ChildPRVisibility(t *testing.T) {
 				want = orchestrator.ChildPRUnknown
 			}
 			ctx := withIdentity(httptest.NewRequest(http.MethodGet, "/", nil), session).Context()
-			if got := s.traceComparison(ctx, owner, stage, true, nil); got.state != want {
+			if got := s.traceComparison(ctx, owner, stage, true, s.newestChildPush(ctx, stage), nil); got.state != want {
 				t.Fatalf("evidence visibility=%q want %q", got.state, want)
 			}
 		})
@@ -18327,7 +18342,7 @@ func TestGetStageTrace_ChildPRVisibility(t *testing.T) {
 		{"repo", session, 403, "", false}, {"role", session, 503, "", false}, {"hiddenPush", session, 200, "", false},
 		{"fallthrough", wrong, 403, "", false}, {"fallthroughAllow", session, 200, "verified", true},
 		{"failure", session, 500, "", false}, {"missing", session, 404, "", false}, {"wrongOwner", session, 500, "", false}, {"nil", session, 500, "", false},
-		{"expired", session, 410, "", false}, {"storage", session, 500, "", false},
+		{"midRead", session, 500, "", false}, {"expired", session, 410, "", false}, {"storage", session, 500, "", false},
 		{"replacement", session, 200, "unavailable", true}, {"replayed", session, 200, "unavailable", true}, {"wrongObject", session, 200, "unavailable", true},
 		{"missingProof", session, 200, "unknown", false}, {"malformed", session, 200, "unknown", false},
 		{"noPush", session, 200, "", false}, {"changedStage", session, 500, "", false}, {"zeroOwner", session, 500, "", false}, {"nilStage", session, 500, "", false}, {"noTrace", session, 404, "", false}, {"noAttempt", session, 200, "unknown", false},
@@ -18390,6 +18405,9 @@ func TestGetStageTrace_ChildPRVisibility(t *testing.T) {
 				s.cfg.RunRepo = &tracePROwner{Repository: s.cfg.RunRepo, mode: mode}
 			case "expired":
 				f.store.getErr = tracestore.ErrNotFound
+			case "midRead":
+				f.store.body = f.Gzip[:len(f.Gzip)/2]
+				f.store.readErr = io.ErrUnexpectedEOF
 			case "storage":
 				f.store.getErr = errors.New("get")
 			case "replayed":
@@ -18450,7 +18468,7 @@ func TestGetStageTrace_ChildPRVisibility(t *testing.T) {
 				if bytes.Contains(raw, []byte(f.Digest)) || bytes.Contains(raw, []byte(f.A.Format(time.RFC3339Nano))) {
 					t.Fatal("private evidence in error")
 				}
-				if len(f.store.reads) != 0 && tc.name != "expired" && tc.name != "storage" {
+				if len(f.store.reads) != 0 && tc.name != "expired" && tc.name != "storage" && tc.name != "midRead" {
 					t.Fatal("object fetched after denial")
 				}
 				return
@@ -18485,5 +18503,76 @@ func TestGetStageTrace_ChildPRVisibility(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestChildPRReplacementDuringGet(t *testing.T) {
+	f := newTracePR(t, true)
+	f.upload(t)
+	cp := f.checkpoint(t)
+	f.server.recordChildPRReport(t.Context(), f.stage, cp, f.report())
+	f.stage.DispatchedAt = &f.B
+	f.exec(t, "UPDATE stages SET dispatched_at=$1 WHERE id=$2", f.B, f.Stage)
+	f.server.bindChildPRCheckpoint(t.Context(), f.stage, cp)
+	f.store.onGet = func() {
+		// The handle is already for A. Commit a replacement, then a
+		// resumed success bound to A, before returning the original bytes.
+		f.append(t, "trace_uploaded", map[string]string{"variant": "redacted", "content_hash": f.Digest})
+		p := f.report()
+		p.Served, p.Copy = cp, "unknown"
+		push := f.push(t)
+		f.server.recordChildPRReport(t.Context(), f.stage, push, p)
+		f.binding(t, push, "pushed")
+	}
+	req := httptest.NewRequest("GET", "/v0/stages/"+f.Stage.String()+"/trace", nil)
+	req.SetPathValue("stage_id", f.Stage.String())
+	w := httptest.NewRecorder()
+	f.server.handleGetStageTrace(w, withIdentity(req, memberIdentity()))
+	if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), f.Gzip) || w.Header().Get("X-Fishhawk-Child-PR-Copy") == "verified" {
+		t.Fatalf("superseded object returned HTTP %d, copy %q", w.Code, w.Header().Get("X-Fishhawk-Child-PR-Copy"))
+	}
+}
+
+func TestChildPRPrivateTenant(t *testing.T) {
+	f := newTracePR(t, false)
+	account := uuid.New()
+	f.exec(t, "INSERT INTO accounts(id,account_key) VALUES($1,'trace')", account)
+	f.exec(t, "UPDATE runs SET account_id=$1", account)
+	upload := f.append(t, "trace_uploaded", map[string]string{"variant": "redacted", "content_hash": f.Hash})
+	cp := f.checkpoint(t)
+	push := f.push(t)
+	role := "child_pr_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	f.exec(t, "CREATE ROLE "+role+" NOSUPERUSER NOBYPASSRLS")
+	defer func() {
+		f.exec(t, "DROP OWNED BY "+role)
+		f.exec(t, "DROP ROLE "+role)
+	}()
+	f.exec(t, "GRANT "+role+" TO CURRENT_USER")
+	f.exec(t, "GRANT SELECT ON runs,stages,audit_entries,child_pr_sources,child_pr_bindings,child_pr_evidence TO "+role)
+	f.exec(t, "GRANT INSERT ON child_pr_evidence TO "+role)
+	cfg := f.pool.Config()
+	cfg.ConnConfig.RuntimeParams["role"] = role
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	f.server.cfg.AuditRepo = audit.NewPostgresRepository(pool)
+	f.server.recordChildPRUpload(t.Context(), f.stage, upload, f.Hash, f.Gzip)
+	f.assertRows(t, upload, "upload", 1)
+	// The ordinary audit reader has its own tenant contract. Supply the
+	// committed upload directly to the private writer for this fixture.
+	b := f.binding(t, upload, "upload")
+	f.server.insertChildPR(t.Context(), pool, cp, childPRKey(f.stage, cp, "checkpoint"), &b, b.BundleSha256, b.BodySha256)
+	f.assertRows(t, cp, "checkpoint", 1)
+	f.stage.DispatchedAt = &f.B
+	f.server.bindChildPRCheckpoint(t.Context(), f.stage, cp)
+	f.assertRows(t, cp, "served", 1)
+	p := f.report()
+	p.Served, p.Copy = cp, "unknown"
+	f.server.recordChildPRReport(t.Context(), f.stage, push, p)
+	c := f.server.childPRExpectation(t.Context(), f.stage, push, []*audit.Entry{upload})
+	if !c.needsRead() || c.bundle != f.Hash {
+		t.Fatal("tenant comparison missing")
 	}
 }
