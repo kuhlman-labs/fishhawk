@@ -18506,7 +18506,47 @@ func TestGetStageTrace_ChildPRVisibility(t *testing.T) {
 	}
 }
 
+// Interleave the replacement after the push snapshot, before listing uploads.
+type replaceAfterPush struct {
+	audit.Repository
+	replace func()
+}
+
+func (r replaceAfterPush) ListForRunByCategory(ctx context.Context, id uuid.UUID, category string) ([]*audit.Entry, error) {
+	rows, err := r.Repository.ListForRunByCategory(ctx, id, category)
+	if category == "child_pushed" {
+		r.replace()
+	}
+	return rows, err
+}
+
 func TestChildPRReplacementDuringGet(t *testing.T) {
+	for _, name := range []string{"bound", "sameHash"} {
+		t.Run(name, func(t *testing.T) {
+			f := newTracePR(t, true)
+			f.binding(t, f.proven(t), "pushed")
+			repo := f.server.cfg.AuditRepo
+			f.server.cfg.AuditRepo = replaceAfterPush{repo, func() {
+				f.server.cfg.AuditRepo = repo
+				if name == "sameHash" {
+					// Only the upload ID distinguishes this replacement.
+					f.append(t, "trace_uploaded", map[string]string{"variant": "redacted", "content_hash": f.Hash})
+				} else {
+					f.replace(t)
+				}
+			}}
+			req := httptest.NewRequest("GET", "/v0/stages/"+f.Stage.String()+"/trace", nil)
+			req.SetPathValue("stage_id", f.Stage.String())
+			w := httptest.NewRecorder()
+			f.server.handleGetStageTrace(w, withIdentity(req, memberIdentity()))
+			h := w.Header()
+			if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), f.store.body) || h.Get("X-Fishhawk-Child-PR-Copy") != "unavailable" ||
+				h.Get("X-Fishhawk-Expected-Child-PR-Bundle-SHA256") != f.Hash || h.Get("X-Fishhawk-Expected-Child-PR-Body-SHA256") != f.Digest {
+				t.Fatalf("replacement HTTP %d, copy %q, want unavailable with original pair", w.Code, h.Get("X-Fishhawk-Child-PR-Copy"))
+			}
+		})
+	}
+
 	f := newTracePR(t, true)
 	f.upload(t)
 	cp := f.checkpoint(t)

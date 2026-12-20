@@ -36,6 +36,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
@@ -11123,6 +11124,44 @@ func (f *childWire) newest(t *testing.T, category string) (*audit.Entry, map[str
 		m = m["push_checkpoint"].(map[string]any)
 	}
 	return e, m
+}
+
+func TestChildPRProbeAccount(t *testing.T) {
+	repo := newFakeRepo()
+	child, parent, other, stage := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	at := time.Now().UTC()
+	repo.runs[child] = &run.Run{ID: child, AccountID: uuid.NewString(), DecomposedFrom: &parent}
+	repo.runs[other] = &run.Run{ID: other, AccountID: uuid.NewString()}
+	repo.stagesByRun[child] = []*run.Stage{{ID: stage, RunID: child, Type: run.StageTypeImplement, State: run.StageStateRunning, DispatchedAt: &at}}
+	tokens := newFakeMCPTokenRepo()
+	s := New(Config{RunRepo: repo, MCPTokenRepo: tokens})
+	for _, tc := range []struct {
+		name  string
+		runID uuid.UUID
+		want  int
+		echo  string
+	}{
+		{"anonymous", uuid.Nil, 403, ""},
+		{"foreign", other, 403, ""},
+		{"owner", child, 200, "v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodHead, "/v0/stages/"+stage.String()+"/prompt-render", nil)
+			req.Header.Set(childPRHeader, "v1")
+			req.Header.Set("X-Fishhawk-Child-Run", child.String())
+			req.Header.Set("X-Fishhawk-Stage-Attempt", run.StageAttemptToken(&at))
+			if tc.runID != uuid.Nil {
+				token := mcptoken.TokenPrefix + tc.name
+				tokens.byPlain[token] = &mcptoken.Token{ID: uuid.New(), RunID: tc.runID, Scopes: []string{"mcp:read"}}
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, req)
+			if w.Code != tc.want || w.Header().Get(childPRHeader) != tc.echo {
+				t.Fatalf("probe HTTP %d, expected %d with echo only for owner", w.Code, tc.want)
+			}
+		})
+	}
 }
 
 func TestShipPullRequest_ChildPushStatusAudit(t *testing.T) {

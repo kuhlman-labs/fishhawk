@@ -10902,6 +10902,18 @@ func openHeldCommitPR(ctx context.Context, cfg config, heldSHA, heldBranch, held
 		client = newUploadClient(cfg.backendURL)
 	}
 
+	// Held pushes bypass setupMCP. Use ordinary signed run issuance once
+	// for both the push report and any re-arm, without a checkout binding
+	// or agent environment. A failed mint leaves only the baseline report.
+	if cfg.childPR != nil {
+		source := newAttemptMCPTokenSource(client, cfg.runID, issued, nil, logSink)
+		if _, err := source.mint(ctx); err != nil {
+			cfg.childPR = nil
+		} else {
+			cfg.childPR.ProbeToken = source.probeToken
+		}
+	}
+
 	repoSlug := cfg.githubRepo
 	if repoSlug == "" {
 		repoSlug = os.Getenv("GITHUB_REPOSITORY")

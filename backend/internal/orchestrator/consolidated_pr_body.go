@@ -828,19 +828,32 @@ func (m sliceMarkdown) label(s string) string {
 	return m.rewrite(titleEscapes.Replace(strings.Join(strings.Fields(s), " ")))
 }
 
-// Quote every physical line. Preserve shell redirection, channel operators
-// and nested quotes. Escape potential HTML even in ambiguous pseudo-fences.
-var sliceHTML = regexp.MustCompile(`<[a-zA-Z!/?][^<>\n]*>?`)
+// Always escape tags and HTML control sequences, even in pseudo-fences.
+// The capture group matches potential operators and entities that Markdown
+// would display literally inside code.
+var sliceHTML = regexp.MustCompile(`</?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t]+[a-zA-Z_:][^<>\n]*)?/?>|<[!/?]|` +
+	`(<[a-zA-Z]|&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#[xX][a-fA-F0-9]+);)`)
+var sliceEscapes = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
 func (m sliceMarkdown) quote(s string) string {
 	if s == "" {
 		return ""
 	}
 	s = m.rewrite(closeOpenFence(s))
-	s = sliceHTML.ReplaceAllStringFunc(s, func(tag string) string {
-		return strings.ReplaceAll("&lt;"+tag[1:], ">", "&gt;")
-	})
-	return "> " + strings.ReplaceAll(s, "\n", "\n> ")
+	mask := maskCodeContexts(s)
+	var out strings.Builder
+	last := 0
+	for _, span := range sliceHTML.FindAllStringSubmatchIndex(s, -1) {
+		start, end := span[0], span[1]
+		if span[2] >= 0 && mask[start] != s[start] {
+			continue
+		}
+		out.WriteString(s[last:start])
+		out.WriteString(sliceEscapes.Replace(s[start:end]))
+		last = end
+	}
+	out.WriteString(s[last:])
+	return "> " + strings.ReplaceAll(out.String(), "\n", "\n> ")
 }
 
 // Recompute the entire fragment after backing off. Neither a partial

@@ -7360,11 +7360,25 @@ func TestChildPassNarrative(t *testing.T) {
 }
 
 func TestSliceQuoteOperators(t *testing.T) {
-	for name, raw := range map[string]string{"fenced": "```sh\ngo test ./... 2>&1\ncmd > out.txt\n```", "inline": "read `<-ch`", "quote": "> evidence"} {
+	for name, raw := range map[string]string{
+		"fenced":     "```sh\ngo test ./... 2>&1\ncmd > out.txt\n```",
+		"inline":     "read `<-ch`",
+		"quote":      "> evidence",
+		"input":      "```sh\ncmd <input.txt >output.txt\n```",
+		"comparison": "check `a<b` and `c>d`",
+	} {
 		t.Run(name, func(t *testing.T) {
 			if (sliceMarkdown{}).quote(raw) != "> "+strings.ReplaceAll(raw, "\n", "\n> ") {
 				t.Fatal("operator or quote was escaped")
 			}
 		})
+	}
+}
+
+func TestSliceQuoteHTML(t *testing.T) {
+	const raw = "literal &lt; and `&lt;`\n    ```\n<!--\n<details>\n    ```"
+	const want = "> literal &amp;lt; and `&lt;`\n>     ```\n> &lt;!--\n> &lt;details&gt;\n>     ```"
+	if (sliceMarkdown{}).quote(raw) != want {
+		t.Fatal("entity or pseudo-fence HTML escaped incorrectly")
 	}
 }

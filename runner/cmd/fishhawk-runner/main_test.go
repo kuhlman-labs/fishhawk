@@ -35571,7 +35571,10 @@ func serveChild(t *testing.T, prompt upload.FetchedPrompt, mode string) *childPe
 			return
 		case "HEAD":
 			probes++
-			if mode == "account" && r.Header.Get("Authorization") != "Bearer fhm_stubmcptokenforuse" {
+			if mode == "mintFailure" {
+				t.Error("probe sent without run identity")
+			}
+			if (mode == "account" || prompt.OpenPRFromHeldCommit) && r.Header.Get("Authorization") != "Bearer fhm_stubmcptokenforuse" {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -35681,6 +35684,12 @@ func (p *childPeer) run(t *testing.T, repo, base string, want int) (string, stri
 			}
 		}
 		t.Fatalf("child exit %d want %d, events %v", code, want, events)
+	}
+	if len(p.reports) > 0 && p.reports[0].ChildPR != nil && p.reports[0].ChildPR.Resumed {
+		a := p.gotMCPTokenArgs
+		if a == nil || a.RunID != childRun || a.Binding != nil || !bytes.Equal(a.PrivateKey, p.priv) || p.mcpTokenCalls != 1 {
+			t.Error("resume probe needs one ordinary mint signed by this run")
+		}
 	}
 	return log.String(), out
 }
@@ -36080,6 +36089,31 @@ func TestRun_ChildPRConflictFreshWins(t *testing.T) {
 			}
 			if mode == "visible" && !strings.HasPrefix(fmt.Sprint(got["body"]), "updated\n") {
 				t.Error("new first line missing from push")
+			}
+		})
+	}
+}
+
+func TestRun_ChildPRResumeProbeFallback(t *testing.T) {
+	for _, mode := range []string{"legacy", "mintFailure"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, _, branch, head, tree := pushResumeRepo(t)
+			withFakePusher(t)
+			prompt := childDispatch(childConfig().stageAttempt)
+			prompt.OpenPRFromHeldCommit = true
+			prompt.HeldCommitResumeKind = resumeKindPush
+			prompt.HeldCommitBranch, prompt.HeldCommitSHA = branch, head
+			prompt.HeldCommitBaseSHA = pushResumeRevParse(t, repo, "main")
+			prompt.HeldCommitVerifiedTreeSHA = tree
+			prompt.HeldCommitPRBody = "served"
+			prompt.SupportsChildPRBodyStatus = mode != "legacy"
+			p := serveChild(t, prompt, mode)
+			p.mcpTokenErr = errors.New("issuance unavailable")
+			p.run(t, repo, "main", exitOK)
+			var got map[string]any
+			if (p.gotMCPTokenArgs != nil) != prompt.SupportsChildPRBodyStatus ||
+				json.Unmarshal(p.next(t, "").body, &got) != nil || got["outcome"] != "pushed" || got["body"] != "served" || got["pr_body_status"] != nil {
+				t.Fatal("unexpected issuance or lost baseline push")
 			}
 		})
 	}
