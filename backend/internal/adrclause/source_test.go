@@ -1724,10 +1724,11 @@ func TestUnsupportedOutcomes(t *testing.T) {
 	}
 }
 
+const fleetChoice = "## Decision addendum\n**Decided: the unit is the fleet.**\n"
 const addendumOptions = "**Rejected.**\n- **Amber lens.** Dim.\n- **Violet filter.** Costly.\n\n**Notes.**\n- **Testing.** Required."
 
 func TestDecisionEvidence(t *testing.T) {
-	const choice = "## Decision addendum\n**Decided: the unit is the fleet.**\n"
+	const choice = fleetChoice
 	const options = addendumOptions
 	const pair = "Rejected: a blue lens (dim) and a green lens (bright)."
 	const context = "## Context\n"
@@ -2082,6 +2083,28 @@ func TestDecisionBoundaries(t *testing.T) {
 	parenStep := strings.Replace(step, "1.", "1)", 1)
 	check("B3/paren step", parenStep+"   Verify.\n  - "+detail, localHold, choice, stale)
 	check("B3/paren detail", parenStep+"   Verify.\n"+detail, isolated, choice)
+
+	const block = fleetChoice + addendumOptions
+	fleet := vote(19, "**Decided: the unit is the fleet.**", "accepted", "Decision addendum")
+	held := vote(20, "**Rejected.**", "unknown", "Decision addendum")
+	for _, tc := range []struct{ from, to string }{
+		{"Dim.", "Dim if approved."},
+		{"Costly.", "Costly pending review."},
+		{"Dim.", "Dim?"},
+		{"Costly.", "Costly?"},
+		{"Amber lens", "Amber lens if approved"},
+		{"Violet filter", "Violet filter pending review"},
+		{"Amber lens", "Amber lens? Maybe"},
+		{"Violet filter", "Violet filter? Maybe"},
+	} {
+		check("addendum/"+tc.to, strings.Replace(block, tc.from, tc.to, 1), localHold, fleet, held)
+	}
+	check("addendum/plain", block, isolated, fleet)
+	check("addendum/quoted", strings.Replace(block, "Dim.", "Dim “if approved”.", 1), isolated, fleet)
+	check("addendum/code", strings.Replace(block, "Costly.", "Costly `if approved`.", 1), isolated, fleet)
+	check("addendum/quoted name", strings.Replace(block, "Amber lens", "Amber lens “if approved?”", 1), isolated, fleet)
+	check("addendum/code name", strings.Replace(block, "Violet filter", "Violet filter `if approved?`", 1), isolated, fleet)
+
 	check("apostrophes", accepted+"- Ship in the '90s style.\n- Rejected.\n- Don't wait.", disagreement, a, r)
 	check("ticks", accepted+"- Text `open\n- Rejected.\n- Close` here.", disagreement, a, r)
 	check("quoted siblings", accepted+"1. Text “open\n2. Rejected.\n3. Close” here.", disagreement, a, r)

@@ -82,7 +82,9 @@ func optionBlock(rest []byte) (paired, complete bool) {
 		return true, false
 	}
 	for _, m := range [][]string{first, second} {
-		if reversal(words(masked(m[0]))) || labelRE.MatchString(m[2]) || explicitStart.MatchString(m[2]) {
+		clean := masked(m[0])
+		w := words(clean)
+		if strings.Contains(clean, "?") || qualified(w) || reversal(w) || labelRE.MatchString(m[2]) || explicitStart.MatchString(m[2]) {
 			return true, false
 		}
 	}
