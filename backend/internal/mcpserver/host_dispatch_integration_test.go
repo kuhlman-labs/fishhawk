@@ -31,6 +31,7 @@ import (
 	runpkg "github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // Fail only the post-admission confirmation, leaving the slot store and
@@ -429,6 +430,48 @@ func TestHostDispatch_HostedWinnerAfterGuard(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHostDispatch_NoHostedTriggerAfterApproval(t *testing.T) {
+	f := newE2ESlotFixture(t)
+	forbidNewSlotWaiter(t)
+	blocking := captureAllArgv(t)
+	// With no GitHub client, Advance records dispatch but submits no job.
+	o := &orchestrator.Orchestrator{Runs: f.runRepo, Audit: audit.NewPostgresRepository(f.pool)}
+	st := approvedFirstReview(t, f, o)
+	if _, err := o.Advance(f.ctx, st.RunID); err != nil {
+		t.Fatal(err)
+	}
+	earlyManualRefusal(t, f, st, "fishhawk_dispatch_stage")
+	earlyManualRefusal(t, f, st, "fishhawk_run_stage")
+	row, err := f.runRepo.GetRun(f.ctx, st.RunID)
+	state := f.stageState(t, st)
+	if err != nil || row.RunnerKind != runpkg.RunnerKindLocal || row.RunnerKindResolved ||
+		state != "dispatched" || len(*blocking) != 0 || f.spawnCount(st) != 0 {
+		t.Fatalf("want unresolved local dispatch without a launch: run=%+v err=%v state=%s blocking=%d detached=%d", row, err, state, len(*blocking), f.spawnCount(st))
+	}
+
+	// Exercise #1955 on that same attempt. Stop the loop at the recorded spawn.
+	tr := new(markerTransport)
+	f.r.api.http.Transport = tr
+	ctx, cancel := context.WithTimeout(f.ctx, timescale.D(10*time.Second))
+	defer cancel()
+	f.r.driveDispatchedStaleAfter = timescale.D(time.Millisecond)
+	f.r.drivePollInterval = 20 * time.Millisecond
+	var probed string
+	f.r.driveProbeRunnerLiveness = func(_ context.Context, id string) runnerLivenessVerdict {
+		probed = id
+		return runnerDead
+	}
+	f.r.driveSpawn = func(bin string, args, env []string, run, stage string, report detachedFailureReporter, probe detachedStageStateProbe) (string, error) {
+		defer cancel()
+		return f.rec.spawn(bin, args, env, run, stage, report, probe)
+	}
+	_, out, err := f.r.driveRun(ctx, nil, DriveRunInput{RunID: st.RunID.String(), WorkingDir: t.TempDir(), GitHubRepo: "x/y"})
+	if err != nil || probed != st.ID.String() || f.spawnCount(st) != 1 {
+		t.Fatalf("want one stale recovery after a dead probe (see runbook.md): probe=%q starts=%v drive=%+v err=%v", probed, f.rec.spawned(), out, err)
+	}
+	tr.expect(t, "200/false/dispatched")
 }
 
 // The entry file separates a failed Start from a process that ran but

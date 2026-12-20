@@ -540,6 +540,13 @@ establish abandonment.
    Dispatch only a fresh eligible local park without competing work,
    with all stops cleared. Inspect dispatched attempts even after release.
 
+After human approval on a review-first top-level run with an unresolved
+`local` hint, a missing GitHub client or installation can leave the agent
+stage `dispatched` without submitting a job. Retry can repeat this outcome.
+Both manual tools refuse it. After independently ruling out competing work,
+`fishhawk_drive_run` can recover via #1955 once the attempt is older than
+10 minutes and the local probe finds no runner.
+
 **Do NOT reach for `fishhawk_cancel_run` here — on a decomposition child it
 wedges the parent permanently.** `fishhawk_consolidate_slices` requires every
 child to have SUCCEEDED, and a cancelled child never can; nothing un-cancels a
