@@ -1,0 +1,104 @@
+# ADR clause declarations (`adr-clauses-v1`)
+
+[ADR-120 A2](../adr/120-decision-record-scaling.md#amendment-a2--finding-governing-clauses-by-subsystem-6231)
+limits this offline pilot to evidence for interactive lookup. The source
+prevails over a conflicting declaration. Withhold only conclusions that
+depend on disputed or missing evidence. Hashes, labels, selectors,
+declarations and comments grant no authority. Reviewer inputs stay unchanged.
+
+Every field is non-executable **repository demand** under
+[ADR-161 D1 and D7](../configuration-ownership.md#repository-documents).
+The parser belongs to the Apache core under
+[ADR-013](../adr/013-apache-bsl-enterprise-boundary.md). This pilot changes
+no license or protocol. For reference, [#6354](https://github.com/kuhlman-labs/fishhawk/issues/6354)
+tracks ADR-170 pending transcription.
+
+## Location and identity
+
+Read `clauses/<digits>.json` beside the repository's declared decision index
+at the same pinned commit. For example, ADR-0001 in `policy/log/index.json`
+uses `policy/log/clauses/0001.json`. Preserve all digits, including leading
+zeros. Neither the index nor the record carries the clause inventory.
+
+The [canonical schema](adr-clauses-v1.schema.json) uses Draft 2020-12.
+`TestDeclarationSchema` reads it directly. `scripts/sync-schemas` makes no
+mirror. The site generator has no consumer for this schema. Schema validation
+alone cannot check duplicate keys, glob syntax, ownership, unique IDs across
+arrays or target resolution.
+
+`adrclause.ParseDeclaration` requires one UTF-8 JSON object. Compare decoded
+member names exactly. Reject duplicates even across escape spellings, aliases,
+unknown keys, missing fields, nulls, invalid UTF-8, unpaired surrogates, U+FFFD
+and trailing data. All objects are closed. All lists are explicit arrays.
+A nonblank string contains at least one character outside Unicode whitespace.
+Preserve text exactly, including indentation.
+
+| Required field | Meaning |
+|---|---|
+| `schema_version` | The string `adr-clauses-v1`. |
+| `adr_id` | The indexed record ID matching `^ADR-[0-9]{3,}$`. |
+| `scope` | Positive path globs for this inventory. |
+| `clauses` | Rules and their conditions and exceptions. |
+| `relationships` | Directed links, including an explicit `[]` when there are none. |
+| `exclusions` | Path globs covering only the residual area outside positive scope. |
+| `deviations` | Tracked departures from named clauses. |
+
+Authors assign stable IDs matching `^ADR-[0-9]{3,}\.[a-z0-9][a-z0-9-]*$`.
+The record prefix of each definition must equal `adr_id`. IDs are unique
+across all three kinds of entry. Keep them independent of order, title,
+heading and text. Use the full ID for every reference, including local ones.
+
+## Entries
+
+- A clause requires `id`, `kind`, `paths`, `heading_path`, `quote` and
+  `qualifies`. A `rule` has `qualifies: []`. A `condition` or `exception`
+  names one or more rules in this record in `qualifies`. Use one or more
+  path globs. The selector comprises a nonempty array of nonblank heading
+  texts below the record H1 and a nonblank literal quotation. Require exactly
+  one occurrence under that full heading path, retaining list markers,
+  whitespace and formatting.
+- A relationship requires `id`, `kind` (`amends`, `supersedes` or
+  `incorporates`), `from` (a local clause ID) and `to` (a clause ID).
+  Declare it once at its source. A record link alone identifies no clause.
+- A deviation requires `id`, `affected` (one or more clause IDs),
+  `owner_issue` (a positive integer issue number in this repository) and
+  `closure_check` (a nonblank check name). Multiple deviations can share an
+  issue. Issue text and closure cannot establish or resolve a deviation.
+  The reader never executes a check.
+
+The parser checks the number of `qualifies` entries and the exact record
+prefix of each reference there and in `from`. A rule may follow its
+qualifiers. Checking that targets exist and have the required kind belongs
+to graph validation ([#6341](https://github.com/kuhlman-labs/fishhawk/issues/6341)).
+
+## Scope and evidence
+
+Use nonblank repository-relative globs with `spec.Predicate.Validate` and
+`Match`. For each concrete path, a match in any scope glob takes precedence
+over exclusions. A clause applies only if one of its own globs also matches
+that same path. A positive scope can declare an empty inventory. Empty scope
+requires at least one exclusion and empty clauses, relationships and deviations.
+Neither discovery globs nor topics extend this coverage.
+
+`ParseDeclaration` keeps a private copy of the complete input, including
+whitespace, exclusions and empty sets. `Declaration.Match` reports path
+matches against that inventory. Neither operation establishes approval or
+governing coverage. No receipt, approval flag or resolution belongs in the
+document.
+
+## Example
+
+Mount the [synthetic archive](examples/adr-clauses-v1/index.json) at
+`policy/log` in `forge.example/orchard/archive`. The older rules in
+`002-legacy.md` require one file per record and preservation of timestamps.
+For `src/db.go`, ADR-003 declares an amendment to store, incorporates
+format and replaces only the one-file rule. ADR-002.keep remains independent.
+Like ADR-002, `004-tools.md` lacks the D3 metadata line present in
+`003-pack.md`. ADR-004's declaration covers tools and excludes `src/**` as a
+residual scope. ADR-001 tracks two deviations against issue 201. The
+`import` check covers persisted imports and the `retry` check covers queued
+writes. These files contain no approval evidence.
+
+```sh
+check-jsonschema --schemafile docs/spec/adr-clauses-v1.schema.json docs/spec/examples/adr-clauses-v1/clauses/*.json
+```
