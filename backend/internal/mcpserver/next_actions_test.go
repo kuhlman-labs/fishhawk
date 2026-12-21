@@ -6874,11 +6874,12 @@ func TestRunStage_RollbackOffer_ThreadsHandle(t *testing.T) {
 	fb.getRunByID[runID] = Run{ID: runID.String(), Repo: "x/y", State: "running", WorkflowID: "release"}
 	fb.stagesByRun[runID] = []Stage{
 		{ID: uuid.NewString(), RunID: runID.String(), Sequence: 0, Type: "deploy", State: "succeeded"},
-		{ID: acceptanceID.String(), RunID: runID.String(), Sequence: 1, Type: "acceptance", State: "succeeded"},
+		{ID: acceptanceID.String(), RunID: runID.String(), Sequence: 1, Type: "acceptance", State: "pending"},
 	}
 	fb.auditByRun[runID] = []AuditEntry{naRollbackTriageEntry(11, "rev-abc"), naOutcomeEntry(10, acceptanceVerdictFailed)}
 	fb.mu.Unlock()
 
+	settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 	out := runAcceptanceStage(t, r, runID, acceptanceID)
 	if out.NextActions.State != "acceptance_triage_rollback_offered" {
 		t.Fatalf("next_actions.state = %q, want acceptance_triage_rollback_offered", out.NextActions.State)

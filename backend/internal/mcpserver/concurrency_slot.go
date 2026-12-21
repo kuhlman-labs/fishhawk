@@ -170,8 +170,8 @@ func startQueuedSlotWaiter(q *concurrencySlotQueuedError, spec slotWaiterSpec, v
 	warning := fmt.Sprintf(
 		"stage queued for this host's local concurrency slot (group %q, limit %d, position %d): %s. NO runner was spawned: "+
 			"this session's slot waiter (%s) re-POSTs the host-dispatch marker every %s and spawns the runner DETACHED when the stage is admitted, "+
-			"for up to %s. The waiter lives in this MCP process — if the process exits (a shim hot-swap or /mcp) the queue row goes stale "+
-			"after 60s and the stage must be re-queued: re-invoke %s.",
+			"for up to %s. The waiter lives in this MCP process — if it exits the queue row can go stale "+
+			"after 60s. Check fishhawk_get_run_status and ownership first. Only for a fresh eligible local park without competing work, re-invoke %s.",
 		q.Group, q.Limit, q.Position, q.holderSummary(), waiter, spec.poll, spec.cap, verb)
 	if waiter == slotWaiterAlreadyWaiting {
 		warning += " " + slotWaiterInputsDroppedNote(verb)
@@ -196,7 +196,7 @@ func slotWaiterInputsDroppedNote(verb string) string {
 func liveWaiterHeldNote(verb string) string {
 	return "the host-dispatch marker answered transitioned:false while a slot waiter in this MCP process held the stage, so this " + verb + " call spawned NO runner. " +
 		"That waiter may own the spawn, but it may also have exited without admission (cap expiry, a terminal refusal, or another session dispatched the stage). " +
-		"If no runner appears, re-invoke " + verb + " after the waiter exits. If the waiter was admitted, ITS spawn inputs govern and the inputs of this " + verb + " call are DROPPED."
+		"Check fishhawk_get_run_status and ownership after the waiter exits. Only for a fresh eligible local park without competing work, re-invoke " + verb + ". If the waiter was admitted, ITS spawn inputs govern and the inputs of this " + verb + " call are DROPPED."
 }
 
 // slotWaiterRegistry dedupes one waiter per stage per process. It also
@@ -253,10 +253,8 @@ func (reg *slotWaiterRegistry) exit(stageID uuid.UUID, ch chan struct{}) {
 // guard keys on that hold, NOT on the waiter's admission: the waiter may own
 // the spawn (its admission dispatched the stage), but it may also have exited
 // without admission (cap expiry, a terminal refusal, or another session
-// dispatched the stage). Either way the verb must not spawn: a second runner
-// is worse than a refusal a re-invoke after the waiter exits clears
-// (liveWaiterHeldNote). A transitioned:false with no such waiter keeps each
-// verb's proceed behaviour (the dead-runner re-dispatch).
+// dispatched the stage). Without a waiter the caller still needs independent
+// authority to spawn (fresh admission or drive's stale recovery).
 func liveWaiterOwnsSpawn(res *HostDispatchResult, stageID uuid.UUID, mark uint64) bool {
 	if res != nil && res.Transitioned {
 		return false
@@ -294,7 +292,7 @@ type slotPollOutcome int
 const (
 	slotKeepWaiting    slotPollOutcome = iota // queued, or a transient failure
 	slotAdmitted                              // 200 transitioned:true — spawn
-	slotOtherAdmission                        // 200 transitioned:false — another session won
+	slotOtherAdmission                        // 200 transitioned:false — no fresh admission
 	slotTerminal                              // any other 4xx — stop, no spawn
 )
 
@@ -302,7 +300,8 @@ const (
 // TRANSPORT error (no HTTP answer at all): the request may have been
 // processed and its response lost, so a following transitioned:false must be
 // checked against this waiter's own admission. A 5xx is transient but not
-// lost: the server answered, and an admission that errors rolls back.
+// lost. Admission may already have committed before confirmation failed.
+// A received 5xx neither creates nor clears evidence of transport loss.
 func classifySlotPoll(res *HostDispatchResult, err error) (out slotPollOutcome, lost bool, queued *concurrencySlotQueuedError) {
 	if err == nil {
 		if res != nil && res.Transitioned {
@@ -352,7 +351,7 @@ func runSlotWaiter(ctx context.Context, spec slotWaiterSpec) {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			spec.logf("fishhawk: concurrency slot waiter for run %s stage %s stopped after its %s cap without admission; the stage stays awaiting_host_dispatch — %s\n",
+			spec.logf("fishhawk: concurrency slot waiter for run %s stage %s stopped after its %s cap without a confirmed launch. Check fishhawk_get_run_status, ownership and any held slot. Only for a fresh eligible local park without competing work, %s\n",
 				spec.runID, spec.stageID, spec.cap, spec.recoveryVerb())
 			return
 		case <-timer.C:
@@ -386,7 +385,7 @@ func runSlotWaiter(ctx context.Context, spec slotWaiterSpec) {
 				spawnOrRelease(reqCtx, spec, res)
 				return
 			}
-			spec.logf("fishhawk: concurrency slot waiter for run %s stage %s: the stage was already dispatched by another session; not spawning\n",
+			spec.logf("fishhawk: concurrency slot waiter for run %s stage %s: transitioned:false, ownership unconfirmed, not spawning. Admission may have committed before a 5xx and the slot may still be held. Check fishhawk_get_run_status, routing and liveness\n",
 				spec.runID, spec.stageID)
 			return
 		default:
@@ -409,10 +408,8 @@ func runSlotWaiter(ctx context.Context, spec slotWaiterSpec) {
 //     direct fishhawk_dispatch_stage admission (which sends no nonce) never
 //     match. The host label is NOT used: two sessions on one host share it.
 //
-// Any read error, missing field or empty nonce answers false: no spawn. That
-// leaves a stage this waiter admitted dispatched with no runner, which a
-// plain re-dispatch recovers (the marker's idempotent arm proceeds to spawn)
-// and the server's 15-minute dispatched backstop releases.
+// Any read error, missing field or empty nonce answers false. The stage
+// can remain dispatched with a held slot. Inspect it before any recovery.
 func ownLostAdmission(ctx context.Context, spec slotWaiterSpec) bool {
 	if spec.nonce == "" {
 		return false
@@ -430,9 +427,8 @@ func ownLostAdmission(ctx context.Context, spec slotWaiterSpec) bool {
 
 // spawnOrRelease rebuilds the spawn inputs from admit, the marker response
 // that admitted the stage, and spawns the runner for it. On a prepare or spawn
-// failure it releases the slot through the existing reap-failure path
-// (expected_state dispatched, category C), so the stage leaves dispatched and
-// the next queued stage is admitted at once.
+// failure it submits a conditional category C report. Only a successful
+// transition releases the slot through this path.
 func spawnOrRelease(ctx context.Context, spec slotWaiterSpec, admit *HostDispatchResult) {
 	in, err := spec.prepare(admit)
 	if err == nil {
@@ -442,19 +438,16 @@ func spawnOrRelease(ctx context.Context, spec slotWaiterSpec, admit *HostDispatc
 		return
 	}
 	if rerr := releaseSlotAfterSpawnFailure(ctx, spec.marker, spec.runID, spec.stageID, "concurrency slot waiter", err); rerr != nil {
-		spec.logf("fishhawk: concurrency slot waiter for run %s stage %s: spawn failed after admission (%v) and the slot release failed: %v\n",
+		spec.logf("fishhawk: concurrency slot waiter for run %s stage %s: spawn failed after admission (%v) and the conditional category C report failed: %v. Check fishhawk_get_run_status and the slot\n",
 			spec.runID, spec.stageID, err, rerr)
 		return
 	}
-	spec.logf("fishhawk: concurrency slot waiter for run %s stage %s: spawn failed after admission (%v); the stage was failed category C and its slot released\n",
+	spec.logf("fishhawk: concurrency slot waiter for run %s stage %s: spawn failed after admission (%v); submitted a conditional category C report. Check fishhawk_get_run_status and the slot\n",
 		spec.runID, spec.stageID, err)
 }
 
-// releaseSlotAfterSpawnFailure fails an ADMITTED stage whose runner never
-// spawned, through the reap-failure path pinned to dispatched: the stage
-// leaves dispatched (so it stops counting as a holder) and is retryable as
-// category C. Shared by the waiter and dispatch_stage's immediate admission.
-// source names the spawner in the failure reason.
+// releaseSlotAfterSpawnFailure submits a report pinned to dispatched. A
+// successful HTTP reply can also be a no-op, so callers must verify state.
 func releaseSlotAfterSpawnFailure(ctx context.Context, marker slotMarker, runID, stageID uuid.UUID, source string, spawnErr error) error {
 	_, err := marker.ReportStageFailureFrom(ctx, runID, stageID, "dispatched", "C",
 		source+": spawn failed after admission: "+spawnErr.Error(), "", 0)

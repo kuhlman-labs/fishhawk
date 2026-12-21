@@ -3077,11 +3077,10 @@ func (c *apiClient) AcceptanceDispatchAdmission(ctx context.Context, stageID uui
 // HostDispatchResult mirrors the backend's host-dispatch 200 body (#1912):
 // whether this call drove the stage pending|awaiting_host_dispatch → dispatched
 // (the spawn marker) and the resulting stage state. Transitioned:true is the
-// common case (a parked stage marked as a spawn attempt); Transitioned:false is
-// the idempotent no-op — the stage was already 'dispatched', a legal manual
-// re-dispatch of a stage whose spawned runner died, which the caller proceeds on
-// — unless it carries all_stop / all_stop_unavailable (#5710), which
-// HostDispatchStage returns as a refusal instead, so no caller sees it.
+// common case (a parked stage marked as a spawn attempt). Transitioned:false
+// means the stage was already dispatched. This can still confirm local routing and
+// supply metadata, but grants no ordinary spawn. A stop or unreadable stop
+// on that arm is returned as a typed refusal instead.
 //
 // BaseBranch (#2363) is the branch a DECOMPOSED FAN-OUT CHILD must spawn
 // against — the parent's consolidated branch, returned only once every
@@ -3117,6 +3116,12 @@ type HostDispatchResult struct {
 	AllStopUnavailable bool        `json:"all_stop_unavailable,omitempty"`
 }
 
+// freshHostAdmission is required for ordinary launches. Stale recovery
+// and a waiter recovering its own lost admission have separate checks.
+func freshHostAdmission(res *HostDispatchResult) bool {
+	return res != nil && res.Transitioned
+}
+
 // The marker's repository all stop codes (ADR-151 D5, #5710): the 409 / 503
 // an admissible arm answers, and the codes HostDispatchStageWithNonce gives
 // the *apiError it builds from an idempotent arm's all_stop block.
@@ -3146,7 +3151,7 @@ func allStopIdempotentRefusal(res *HostDispatchResult) *apiError {
 		return &apiError{
 			StatusCode: http.StatusConflict,
 			Code:       allStopRefusalCode,
-			Message:    "a repository all stop is engaged on this repository; the stage is already dispatched, and its runner is not re-spawned until every binding stop is released (fishhawk_all_stop)",
+			Message:    "a repository all stop is engaged. Check fishhawk_all_stop and inspect the dispatched attempt even after release",
 			Details:    details,
 		}
 	}
@@ -3154,7 +3159,7 @@ func allStopIdempotentRefusal(res *HostDispatchResult) *apiError {
 		return &apiError{
 			StatusCode: http.StatusServiceUnavailable,
 			Code:       allStopUnavailableRefusalCode,
-			Message:    "the repository all stop could not be read, so the dispatched stage's runner is not re-spawned; retry, or read the stop with fishhawk_all_stop action=status",
+			Message:    "the repository all stop could not be read. Check fishhawk_all_stop action=status and inspect the dispatched attempt",
 		}
 	}
 	return nil
@@ -3193,9 +3198,9 @@ type StageConcurrency struct {
 	AcquiredAt *time.Time          `json:"acquired_at,omitempty" jsonschema:"when the slot was acquired, while holding"`
 	// WaiterLive is a pointer so an explicit false — the queue row has NOT
 	// been refreshed within the queue TTL — survives omitempty: that false is
-	// the operator's signal that no waiter will spawn the stage.
-	WaiterLive *bool  `json:"waiter_live,omitempty" jsonschema:"while awaiting_concurrency_slot: true when a slot waiter refreshed the queue row within the queue TTL (60s). The waiter may come from any host-spawn verb (fishhawk_dispatch_stage, fishhawk_run_stage, fishhawk_drive_run or fishhawk_run_children). false means NO live waiter will spawn the stage — re-invoke the verb that queued it: fishhawk_run_children for a fan-out child, otherwise fishhawk_dispatch_stage, fishhawk_run_stage or fishhawk_drive_run"`
-	Waiter     string `json:"waiter,omitempty" jsonschema:"on a queued host-spawn verb (fishhawk_dispatch_stage, fishhawk_run_stage, fishhawk_drive_run or fishhawk_run_children): started (this MCP session's slot waiter will spawn the stage on admission) or already_waiting (one already is: the FIRST queuing call's spawn inputs govern and this call's are dropped)"`
+	// a reason to refresh ownership before considering a new dispatch.
+	WaiterLive *bool  `json:"waiter_live,omitempty" jsonschema:"while awaiting_concurrency_slot: true when a slot waiter refreshed the queue row within the queue TTL (60s). The waiter may come from any host-spawn verb (fishhawk_dispatch_stage, fishhawk_run_stage, fishhawk_drive_run or fishhawk_run_children). false means the queue refresh has expired. Check fishhawk_get_run_status and ownership. Only at a fresh eligible local park without competing work, re-invoke the verb that queued it: fishhawk_run_children for a fan-out child, otherwise fishhawk_dispatch_stage, fishhawk_run_stage or fishhawk_drive_run"`
+	Waiter     string `json:"waiter,omitempty" jsonschema:"on a queued host-spawn verb (fishhawk_dispatch_stage, fishhawk_run_stage, fishhawk_drive_run or fishhawk_run_children): started (this MCP session's slot waiter will spawn the stage on admission) or already_waiting (a waiter held the stage during selection and may have exited. The FIRST queuing call's spawn inputs govern and this call's are dropped)"`
 	// QueuedBefore / WaitedSeconds ride the host-dispatch admission block.
 	QueuedBefore  bool `json:"queued_before,omitempty" jsonschema:"on an admission: true when the stage queued before it was admitted"`
 	WaitedSeconds int  `json:"waited_seconds,omitempty" jsonschema:"on an admission: seconds the stage spent queued"`
@@ -3392,7 +3397,7 @@ func asHostMemoryPressure(err error) bool {
 // other than the queued answer below, so post-#1912 'dispatched' unambiguously
 // means "a spawn attempt exists". The endpoint CAS-transitions {pending,
 // awaiting_host_dispatch} → dispatched. Callers fail closed on any other
-// non-nil error (transport / 4xx). 4xx surfaces:
+// non-nil error, including a 5xx or lost reply after the write. 4xx surfaces:
 //   - 401 authentication_required / 403 insufficient_scope (needs write:runs)
 //   - 404 stage_not_found (unknown stage, or the stage's run_id disagrees)
 //   - 409 dispatch_not_admissible — either a running/terminal/awaiting_* gate

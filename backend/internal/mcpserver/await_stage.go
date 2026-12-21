@@ -168,7 +168,7 @@ type AwaitStageOutput struct {
 	// ADR-087), carried when the read had one. On a settled
 	// awaiting_host_dispatch stage it is how a queued stage whose waiter is
 	// gone (waiter_live false) is told apart from one simply never dispatched.
-	Concurrency *StageConcurrency `json:"concurrency,omitempty" jsonschema:"the stage's local concurrency-slot block on a settled read (#3964), when it has one: status awaiting_concurrency_slot with waiter_live false means the stage is queued for a slot but NO waiter will spawn it. The waiter may have come from any host-spawn verb (#3969); re-invoke the one that queued it: fishhawk_run_children for a fan-out child, otherwise re-dispatch with fishhawk_dispatch_stage (or re-invoke fishhawk_run_stage or fishhawk_drive_run)"`
+	Concurrency *StageConcurrency `json:"concurrency,omitempty" jsonschema:"the stage's local concurrency-slot block on a settled read (#3964), when it has one: status awaiting_concurrency_slot with waiter_live false means no recent waiter refresh. Check fishhawk_get_run_status and ownership first. Only on a fresh eligible local park without competing work re-invoke the original verb: fishhawk_run_children for a fan-out child, otherwise re-dispatch with fishhawk_dispatch_stage (or re-invoke fishhawk_run_stage or fishhawk_drive_run)"`
 	// AcceptanceVerdict / VerdictPending are the E72.56 / #4072 acceptance
 	// verdict hold's result, set only on a settled `succeeded` ACCEPTANCE stage:
 	// the recorded verdict for the stage's latest attempt, or — when the wait
@@ -235,10 +235,8 @@ awaiting_input / awaiting_scope_decision / awaiting_deploy_approval /
 awaiting_host_dispatch) — the settledness a detached watcher actually wants
 (release the moment the stage needs attention). The RAW backend state is
 carried out on the state field, never coerced, so a parked awaiting_approval
-is distinguishable from a succeeded stage. (A freshly dispatched local stage
-can legitimately be awaiting_host_dispatch, which IS settled — so a wait
-against a never-dispatched stage returns immediately, and the raw state says
-why.)
+is distinguishable from a succeeded stage. A dispatched stage does not prove a runner
+started. An awaiting_host_dispatch park normally releases immediately.
 
 Acceptance verdict hold (#4072): an acceptance stage that settles succeeded
 does NOT release on the settle alone. The runner settles the stage with its
@@ -260,11 +258,12 @@ get this host's concurrency slot (its local-implement group or the host
 capacity group) stays awaiting_host_dispatch, QUEUED (concurrency.status
 awaiting_concurrency_slot). While a live waiter refreshes its queue row
 (concurrency.waiter_live true) that is NOT treated as settled: the wait keeps
-polling until the waiter spawns the stage and it settles for real. The waiter
+polling for admission and settlement. The waiter
 may come from any host-spawn verb: fishhawk_dispatch_stage, fishhawk_run_stage,
 fishhawk_drive_run or fishhawk_run_children. With no live waiter it releases as
 "settled" with state awaiting_host_dispatch, the concurrency block, and a
-message naming the verb to re-invoke: fishhawk_run_children for a fan-out
+message to check fishhawk_get_run_status and ownership. Only on a fresh
+eligible local park without competing work re-invoke the original verb: fishhawk_run_children for a fan-out
 child, otherwise re-dispatch with fishhawk_dispatch_stage (or re-invoke
 fishhawk_run_stage or fishhawk_drive_run).
 
@@ -344,9 +343,8 @@ Statuses:
                          is STILL unsettled: the per-attempt agent budget in
                          the agent phase, or the separate gate budget in the
                          gate phase (stage_wait_status.phase, #4023; the
-                         message names which). Do not just re-arm: check
-                         fishhawk_get_run_status, and fishhawk_reap_stage if
-                         the runner is gone.
+                         message names which). A timeout cannot prove abandonment.
+                         ` + reapInspection + `
                      state and stage_wait_status ride out alongside it, so
                      branch on those fields rather than parsing the message.
   - "run_terminal" — the run reached succeeded/failed/cancelled while the
@@ -929,20 +927,13 @@ func awaitStageSettledOutput(stageType string, sw *RunStageWait, start time.Time
 	}
 	if sw.Concurrency != nil {
 		out.Concurrency = sw.Concurrency
-		// Released while queued: stageWaitSettled only lets a queued
-		// awaiting_host_dispatch read through when no live waiter refreshes
-		// the queue row, so nothing will spawn the stage (#3964). The waiter
-		// may have come from any host-spawn verb (#3969), so the message names
-		// each recovery: re-invoking fishhawk_run_children for a fan-out child
-		// (it rebuilds the child's isolated argv and admitting base branch),
-		// otherwise a re-dispatch.
+		// An expired heartbeat releases the wait. It cannot establish
+		// that a delayed waiter or another session won't launch.
 		if sw.State == "awaiting_host_dispatch" && sw.Concurrency.Status == concurrencyStatusAwaitingSlot && !sw.Concurrency.waiterLive() {
 			out.Message = fmt.Sprintf("stage %q is queued for local concurrency slot group %q (position %d) at awaiting_host_dispatch, "+
-				"but NO live waiter is refreshing its queue row (waiter_live false) — the slot waiter exited (MCP process "+
-				"restart, /mcp, or its cap) — so nothing will spawn it and its stale row no longer holds its place. "+
-				"Re-invoke the host-spawn verb that queued it, which re-queues it and starts a waiter: for a fan-out "+
-				"(decomposed) child, re-invoke fishhawk_run_children on the parent, not a bare fishhawk_dispatch_stage; "+
-				"otherwise re-dispatch with fishhawk_dispatch_stage (or re-invoke fishhawk_run_stage or fishhawk_drive_run).",
+				"but NO live waiter is confirmed. "+hostDispatchInspection+" Only on a fresh eligible local park without competing work, "+
+				"re-invoke fishhawk_run_children on the parent for a fan-out child, otherwise re-invoke the original "+
+				"fishhawk_dispatch_stage, fishhawk_run_stage or fishhawk_drive_run.",
 				stageType, sw.Concurrency.Group, sw.Concurrency.Position)
 		}
 	}
@@ -1058,13 +1049,13 @@ func awaitStageTimeoutOutput(stageType string, stageID uuid.UUID, timeout int, s
 			"a stage-health read shows it in its GATE phase — the agent phase already finished — and its gate budget "+
 			"(%ds of verify time) is EXHAUSTED — deadline_seconds_remaining is 0 — while the stage state is still %q. "+
 			"Arming another wait may simply burn a second cap. "+
-			"Check fishhawk_get_run_status for the stage's actual state, and fishhawk_reap_stage if the runner is gone.",
+			reapInspection,
 			stageType, timeout, sw.GateBudgetSeconds, rawState)
 	case kind == awaitStageTimeoutKindStageDeadlineExceeded:
 		out.Message = fmt.Sprintf("stage %q did not settle within %ds, and YOUR wait cap is not the only deadline that expired: "+
 			"a stage-health read shows %sits per-attempt agent budget (%ds) is EXHAUSTED — deadline_seconds_remaining is 0 — "+
 			"while the stage state is still %q. Arming another wait may simply burn a second cap. "+
-			"Check fishhawk_get_run_status for the stage's actual state, and fishhawk_reap_stage if the runner is gone.",
+			reapInspection,
 			stageType, timeout, awaitStagePhaseLabel(sw, "and"), sw.AgentTimeoutSeconds, rawState)
 	case sw != nil && sw.DeadlineSecondsRemaining != nil && sw.Phase == stagePhaseGate:
 		out.Message = fmt.Sprintf("stage %q did not settle within %ds — YOUR wait cap expired, not the stage's own deadline, "+

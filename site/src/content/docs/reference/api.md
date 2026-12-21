@@ -422,7 +422,7 @@ The v0 REST API exposes **206 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/reviews/reconcile` | Terminate a review round orphaned by a fishhawkd restart |
 | `POST` | `/v0/runs/{run_id}/reviews/rerun` | Re-run a verdict-less implement-review round, or start a decomposed parent's first one |
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/reap-failure` | Report a runner failure so a stranded 'dispatched' or 'running' stage fails |
-| `POST` | `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch` | Mark a host-local spawn attempt so a parked stage becomes 'dispatched' |
+| `POST` | `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch` | Admit a local launch only when the marker returns transitioned=true |
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/progress` | Record a stage's mid-execution progress heartbeat |
 | `GET` | `/v0/runs/{run_id}/audit` | List audit entries for a run |
 | `GET` | `/v0/runs/{run_id}/gate-view` | Read the review gate, run-wide fix-ups and merge readiness |
