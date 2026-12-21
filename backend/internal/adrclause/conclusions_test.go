@@ -294,6 +294,73 @@ func TestIncomingEffects(t *testing.T) {
 	})
 }
 
+// Use the same mixed declaration as the lead tests, renewing the proof
+// over the exact bytes for each scope. Only the supersession has a lead to ADR-002.
+func testMixedScope(t *testing.T, mixed []byte, reverseRecords bool, replace, amend Relationship) {
+	const source = "ADR-003"
+	clean := runCheck(t, &recordingFetcher{files: readExample(t)}, approvedExample(t), exampleCommit, db).Paths[db].Clauses
+	for _, mode := range []string{"covered", "uncovered", "excluded", "inactive"} {
+		t.Run(mode, func(t *testing.T) {
+			files := readExample(t)
+			files[packSidecar] = mixed
+			account := Positive
+			if mode != "covered" {
+				replaceFile(t, files, packSidecar, `"scope":["src/**"]`, `"scope":["elsewhere/**"]`)
+				account = Unmapped
+			}
+			switch mode {
+			case "excluded":
+				replaceFile(t, files, packSidecar, `"exclusions":[]`, `"exclusions":["src/**"]`)
+				account = Residual
+			case "inactive":
+				setPackStatus(t, files, "rejected")
+				replaceFile(t, files, packPath, "Accepted.", "Rejected.")
+			}
+			if reverseRecords {
+				reverseIndex(t, files)
+			}
+			proof := approvedExample(t)
+			replaceProof(proof, source, files[packPath], files[packSidecar])
+			r := runCheck(t, &recordingFetcher{files: files}, proof, exampleCommit, db)
+			q := r.Paths[db]
+			complete := account != Unmapped
+			if !r.Authority[source].Manual || q.Accounts[source] != account || (q.Clauses[pack] != nil) != (account == Positive) ||
+				r.Complete != complete || q.Complete != complete || includes(q.Incomplete, "unmapped", source) == complete {
+				t.Fatalf("unexpected approval or scope: %v %v %v", r.Authority[source], q.Accounts, q.Markers)
+			}
+			l := wantLead(t, r.Report, replace.Kind, source, "ADR-002", Supported)
+			if len(r.Report.LeadsTo[l.To]) != 1 || !slices.Equal(l.Matches, []Relationship{replace}) {
+				t.Fatalf("expected only the supersession in the record lead: %+v", l)
+			}
+			for _, e := range []Relationship{replace, amend, {"ADR-003.extend", "amends", pack, store}} {
+				wantEdge(t, r.Report, e, Supported)
+				c := q.Clauses[e.To]
+				state, gaps := Governing, ReasonSet{}
+				var changes []Relationship
+				switch mode {
+				case "covered":
+					changes = []Relationship{e}
+					if e.Kind == "supersedes" {
+						state = Displaced
+					}
+				case "uncovered":
+					state = Withheld
+					gaps[Reason{"unexplained_" + e.Kind, source}] = struct{}{}
+				}
+				if c.State != state || !maps.Equal(c.Incomplete, gaps) || len(c.Conflict) != 0 || !slices.Equal(c.Changes, changes) ||
+					slices.Contains(c.Dependencies, pack) != (mode == "covered") || c.Citation == nil || !reflect.DeepEqual(c.Citation, clean[e.To].Citation) {
+					t.Errorf("%s want %s gaps=%v changes=%v and original citation, got %+v", e.To, state, gaps, changes, c)
+				}
+			}
+			for _, id := range []string{formatID, online, offline} {
+				if !reflect.DeepEqual(q.Clauses[id], clean[id]) {
+					t.Errorf("independent clause %s changed: %+v", id, q.Clauses[id])
+				}
+			}
+		})
+	}
+}
+
 func TestInactiveSelector(t *testing.T) {
 	for _, status := range []string{"proposed", "rejected"} {
 		for _, order := range []string{"forward", "reverse"} {

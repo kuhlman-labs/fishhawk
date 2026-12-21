@@ -49,9 +49,10 @@ func (s *scope) dependencies() map[triple]Markers {
 			continue
 		}
 		for _, e := range d.Relationships {
-			// A refuted change has no force. An invalid incorporation
-			// affects only its own source, handled below.
-			if !s.Report.Invalid[e.ID] || e.Kind == "incorporates" || s.Report.EdgeState[e.ID] == Refuted {
+			// Outside positive scope, even a valid change can leave its
+			// target unresolved without a record lead of its own.
+			if e.Kind == "incorporates" || s.Report.EdgeState[e.ID] == Refuted ||
+				(s.positive[id] != nil && !s.Report.Invalid[e.ID]) {
 				continue
 			}
 			// A resolved sibling cannot bound a dangling target in the same

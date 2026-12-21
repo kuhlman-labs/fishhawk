@@ -422,6 +422,7 @@ func testPairedChanges(t *testing.T) {
 						if len(p.Findings) != 0 || len(p.LeadsTo["ADR-002"]) != 1 {
 							t.Fatalf("mixed encoding invented a record change: %+v", p.Findings)
 						}
+						testMixedScope(t, raw, index == "reversed index", replace, extra)
 						return
 					}
 					wantEdge(t, p, extra, Refuted)
