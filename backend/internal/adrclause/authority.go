@@ -89,7 +89,7 @@ func (s evidenceSnapshot) evaluate(ctx context.Context, r *Record, out *Authorit
 		guaranteed = guaranteed || grant
 	}
 	for _, h := range complete {
-		h.project(resolved, guaranteed, r.Declaration == nil, out)
+		h.project(guaranteed, r.Declaration == nil, out)
 	}
 }
 
@@ -424,7 +424,7 @@ func (t timeline) prove(b *historyBudget, resolved resolvedUses) (h reconciliati
 			h, grant, complete = reconciliation{}, false, false
 		}
 	}()
-	h = t.fold(b)
+	h = t.fold(b, resolved)
 	grant = t.guaranteesExact(b, resolved)
 	return h, grant, true
 }
@@ -521,6 +521,7 @@ func (v *support) mergeRoute(b *historyBudget, used spent) bool {
 type history map[vote]support
 
 type reconciliation struct {
+	resolved  resolvedUses
 	votes     history
 	b         *historyBudget
 	keys      []vote
@@ -532,7 +533,8 @@ type reconciliation struct {
 	alternatives map[vote]map[*consumers]bool
 }
 
-func (h reconciliation) project(resolved map[string][]DigestUse, guaranteed, missing bool, out *Authority) {
+func (h reconciliation) project(guaranteed, missing bool, out *Authority) {
+	resolved := h.resolved
 	competition := map[*consumers]map[string]bool{}
 	for k, groups := range h.alternatives {
 		for group := range groups {
@@ -591,7 +593,8 @@ type consumers struct {
 	edges    []event
 	required bool
 	gaps     ReasonSet
-	distinct map[string]bool // successor digest to verification, empty for withdrawal
+	distinct map[string]bool     // successor digest to verification, empty for withdrawal
+	prior    map[*consumers]bool // groups entering this instant, before any tied transfers
 }
 
 type changes map[vote]*consumers
@@ -676,6 +679,30 @@ func (h reconciliation) note(k vote, gaps ReasonSet) {
 	h.pending[k] = h.b.union(h.pending[k], gaps)
 }
 
+// Record a possible endpoint of a proven contest, never a grant.
+func (h reconciliation) alternative(k vote, group *consumers) {
+	h.b.take(1, 3)
+	if h.alternatives[k] == nil {
+		h.alternatives[k] = map[*consumers]bool{}
+	}
+	h.alternatives[k][group] = true
+}
+
+// Carry a contest across time only if every exit proves a competitor.
+// A branch to the exact member or a stale statement admits a history
+// without competition. Charge all exits independently of map order.
+func (h reconciliation) allCompetitors(c *consumers) bool {
+	all := true
+	for digest, verified := range c.distinct {
+		uses := h.resolved[digest]
+		h.b.take(1+len(uses), 0)
+		if !verified || !slices.ContainsFunc(uses, func(u DigestUse) bool { return u.Class == Competitor }) {
+			all = false
+		}
+	}
+	return all
+}
+
 func (h reconciliation) step(group, unordered []event) {
 	b := h.b
 	b.take(1, 2)
@@ -698,6 +725,7 @@ func (h reconciliation) step(group, unordered []event) {
 			continue
 		}
 		if c.required {
+			c.prior = h.alternatives[k]
 			delete(h.alternatives, k)
 			delete(h.pending, k)
 		}
@@ -734,6 +762,9 @@ func (h reconciliation) step(group, unordered []event) {
 		// for competition alone, including when the next transfers tie.
 		confirmed := v.transfer == confirmedTransfer || v.live && len(v.doubt) == 0
 		tie := c.required && len(c.distinct) > 1
+		// A withdrawal has no next vote, but can still consume the
+		// predecessor first. In that order the contest may disappear.
+		_, canRetire := c.distinct[""]
 		for _, e := range c.edges {
 			next, ok := v.through(b, e, c.gaps, true)
 			if !ok {
@@ -742,12 +773,8 @@ func (h reconciliation) step(group, unordered []event) {
 			if tie {
 				b.take(1, 1)
 				next.doubt[c.order] = struct{}{}
-				if len(e.gaps) == 0 && confirmed {
-					b.take(1, 3)
-					if h.alternatives[e.next] == nil {
-						h.alternatives[e.next] = map[*consumers]bool{}
-					}
-					h.alternatives[e.next][c] = true
+				if !canRetire && len(e.gaps) == 0 && confirmed {
+					h.alternative(e.next, c)
 				}
 			} else if c.required {
 				// Every possible consumer names this successor, including a
@@ -758,6 +785,14 @@ func (h reconciliation) step(group, unordered []event) {
 					next.doubt = nil
 				} else if confirmed {
 					next.transfer = confirmedTransfer
+				}
+			}
+			// A later verified transfer moves one branch of a prior
+			// contest. The branch need not be live in every history,
+			// so carry the original group without confirming this vote.
+			for group := range c.prior {
+				if h.allCompetitors(group) && h.allCompetitors(c) {
+					h.alternative(e.next, group)
 				}
 			}
 			add.add(b, e.next, next)
@@ -897,9 +932,9 @@ func coalesceTransfers(group []event) []event {
 	})
 }
 
-func (t timeline) fold(b *historyBudget) reconciliation {
+func (t timeline) fold(b *historyBudget, resolved resolvedUses) reconciliation {
 	b.take(1, 3)
-	h := reconciliation{votes: history{}, b: b, keys: t.keys, keepWords: t.keepWords, pending: map[vote]ReasonSet{}, alternatives: map[vote]map[*consumers]bool{}}
+	h := reconciliation{resolved: resolved, votes: history{}, b: b, keys: t.keys, keepWords: t.keepWords, pending: map[vote]ReasonSet{}, alternatives: map[vote]map[*consumers]bool{}}
 	h.step(t.unordered, nil)
 	for _, group := range t.groups {
 		h.step(group, t.unordered)
