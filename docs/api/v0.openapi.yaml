@@ -2637,12 +2637,9 @@ components:
           type: string
           enum: [github_actions, local, gitlab_ci]
           description: |
-            Execution backend the run uses (ADR-022 / #388). Today's
-            published runner (`fishhawk/runner@v1`) on GitHub Actions
-            is `github_actions`; the operator-local dev-loop runner
-            (Phase C of E22 / #389) is `local`. The backend assigns
-            this at run-create time based on the dispatch path; the
-            runner never self-declares. Compliance consumers can
+            Execution channel (ADR-022 / #388). The creation-time hint
+            can change when a signed trace or the host-dispatch marker
+            confirms routing. Compliance consumers can
             filter to `github_actions` to reproduce the
             pre-pluggable-backends view via
             `GET /v0/runs?runner_kind=github_actions`.
@@ -2650,15 +2647,11 @@ components:
         runner_kind_resolved:
           type: boolean
           description: |
-            Whether `runner_kind` has been LOCKED by the run's first
-            signed runner self-report (#1346 / #1348). `false` for the
-            un-resolved create-time hint and for legacy rows; `true`
-            once the first dispatch's signed self-report fixed the
-            execution channel. The host-dispatch mismatch guardrail
-            (#1355) reads this so it engages only against an
-            already-resolved conflicting kind — an un-resolved run is
-            always allowed to dispatch so first-dispatch auto-resolve
-            still fires.
+            Whether routing is locked (#1346 / #1348). A signed trace or
+            an unstopped host-dispatch response can lock the channel, even
+            on `transitioned: false`. A resolved non-local channel blocks
+            host dispatch (#1355). A local lock alone cannot establish
+            ownership or exclude an outstanding hosted job.
           example: false
         drive:
           type: boolean
@@ -10194,8 +10187,9 @@ components:
             (#1912): a runner_kind-locked-`local` agent stage the backend wants
             executed but cannot spawn (ADR-024). It is cleared to `dispatched`
             by the host-dispatch marker (POST
-            `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch`). Post-#1912
-            `dispatched` unambiguously means a spawn attempt exists.
+            `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch`).
+            `dispatched` records an in-flight attempt. It can precede local
+            process start or hosted submission and does not establish liveness.
 
             `superseded` (E64.2 / #3083) is TERMINAL and records that the
             merge of the change the stage was gating made the stage
@@ -23156,33 +23150,35 @@ paths:
   /v0/runs/{run_id}/stages/{stage_id}/host-dispatch:
     post:
       operationId: hostDispatchStage
-      summary: Mark a host-local spawn attempt so a parked stage becomes 'dispatched'
+      summary: Admit a local launch only when the marker returns transitioned=true
       description: |
-        The spawn marker for a runner_kind-locked-`local` run (#1912). The
-        backend cannot spawn the host-local runner (ADR-024), so
-        `orchestrator.dispatchStage` parks an agent stage at
-        `awaiting_host_dispatch` rather than `dispatched`. The MCP host-spawn
-        verbs (`fishhawk_run_stage`, `fishhawk_dispatch_stage`,
-        `fishhawk_drive_run`) call this endpoint fail-closed IMMEDIATELY BEFORE
-        spawning the runner, so post-#1912 `dispatched` unambiguously means "a
-        spawn attempt exists".
+        The host starts the local runner (ADR-024). For an ordinary launch
+        require HTTP 200 with `transitioned: true` on this request. This
+        marker moves an eligible `pending` stage (including an initial plan)
+        or `awaiting_host_dispatch` park to `dispatched` by compare-and-swap.
+        With a slot store, admission and the stage write commit together.
+        Routing confirmation and process start come later.
 
-        It CAS-transitions `{pending, awaiting_host_dispatch} → dispatched`:
+        **Already dispatched.** The initial read or a reload after losing
+        the CAS can return 200 with `transitioned: false`. This preserves
+        `dispatched_at` and existing holdings and grants no ordinary launch.
+        Neither arm repeats the first admission's best-effort
+        `acceptance_dispatched` anchor. The decomposition wave-order guard
+        runs first, so an unmet dependency still returns 409
+        `dependency_not_satisfied`.
 
-        - `awaiting_host_dispatch → dispatched` — the parked-local common case.
-        - `pending → dispatched` — the first plan-stage spawn, which today sits
-          at `pending` until trace time; marking it here stamps the spawn
-          signal at spawn time.
-
-        **Idempotent.** A stage already `dispatched` returns 200 with
-        `transitioned: false` — the legal manual re-dispatch of a stage whose
-        spawned runner died; the caller proceeds and re-spawns. The
-        decomposition wave-order guard (below) runs AHEAD of this no-op, so a
-        fan-out child already `dispatched` whose declared dependency has since
-        regressed out of `succeeded` (a revived/re-opened sibling) is refused
-        409 `dependency_not_satisfied` on re-dispatch rather than returning the
-        200 no-op — wave order is re-validated even on the dead-runner
-        re-dispatch path.
+        **Routing and recovery.** An unresolved hint allows the marker to
+        confirm `local` and emit reconciliation audit even on false, unless
+        stopped or the stop read failed. After human approval, hosted work
+        can already be outstanding when a losing marker confirms local.
+        A missing or false transition, an error or a lost reply requires
+        inspection. Never replay a raw marker as recovery. Check run and
+        stage status, routing, slot and waiter, original host, logs, active
+        sessions and hosted jobs. Wait while activity is possible and
+        escalate uncertain ownership or liveness. Recovery need not yield
+        another local park. Older sessions and raw clients can still act on
+        false. Stale recovery cannot fence delayed or cross-host launches
+        (#6234).
 
         **Not admissible.** A `running`, terminal, or any `awaiting_*` gate
         state returns 409 `dispatch_not_admissible` so a live or settled stage
@@ -23329,16 +23325,19 @@ paths:
         `POST /v0/stages/{stage_id}/concurrency/promote`, #4191, which is
         ordered ahead of every unpromoted waiter): 409
         `concurrency_slot_queued`, `Retry-After: 5`, and the stage
-        is untouched at `awaiting_host_dispatch`. Queued is a 409, not a 2xx, so
-        a pre-change client fails closed. A queued caller re-POSTs every
+        stays in its prior state. There is no immediate launch.
+        The queued slot waiter polls the marker every
         `poll_interval_seconds` to keep its queue row live; a row not refreshed
         within `queue_ttl_seconds` is skipped by the stages behind it and
-        restarts at the tail when its owner polls again. A holder releases its
+        restarts at the tail when its owner polls again. After transport
+        loss, a waiter can recover its own admission on false only with a
+        dispatched stage holding its matching nonempty nonce. A received
+        5xx alone supplies no such evidence. A holder releases its
         slot when its stage leaves `dispatched`/`running` for the attempt it was
         admitted on (settled, parked, reaped), or by the liveness backstop
         (no heartbeat for 45 minutes while `running`, 15 minutes while
-        `dispatched`). The idempotent already-`dispatched` arm and a daemon
-        with no slot store admit unchanged (the body is not parsed when
+        `dispatched`). The already-`dispatched` arm takes no new slot.
+        A daemon without a slot store uses the bare CAS (the body is not parsed when
         neither a slot store nor the interim host memory hold below is
         wired). Audit:
         `stage_concurrency_queued` (once per queue episode) and
@@ -23403,8 +23402,8 @@ paths:
         is taken. The refused stage keeps its state: a parked local stage
         stays `awaiting_host_dispatch`, and the host dispatcher re-posts it on
         its first tick after the last binding stop is released. A slot waiter
-        and `drive_run` do NOT retry after release; anything other than the
-        host dispatcher is a manual re-dispatch. The idempotent
+        and `drive_run` do not retry after release. Consider dispatch only
+        for a fresh eligible local park without competing work. The idempotent
         already-`dispatched` arm, and the post-CAS `transitioned: false` arm
         of a stage another caller moved, still answer 200 but carry the
         `all_stop` block (or `all_stop_unavailable: true`), so a current
@@ -23427,7 +23426,9 @@ paths:
           description: |
             The marker was processed. `transitioned` is `true` when this call
             drove the stage `pending|awaiting_host_dispatch → dispatched`,
-            `false` on the idempotent already-`dispatched` no-op.
+            `false` when already dispatched, including a lost CAS. False
+            can confirm routing but grants no ordinary launch. Only a new
+            grouped admission carries `concurrency` and any `capacity_warning`.
           content:
             application/json:
               schema:
@@ -23453,8 +23454,8 @@ paths:
                       wave-0 child declaring no dependencies — and an absent
                       value means "keep the base you already had". The server
                       is the authority on the per-wave re-base; a caller must
-                      not derive one of its own. Returned on the idempotent
-                      already-`dispatched` arm too, since that caller re-spawns.
+                      not derive one of its own. Both false arms also carry
+                      this metadata for an independently authorized owner.
                   concurrency:
                     $ref: '#/components/schemas/HostDispatchConcurrency'
                   capacity_warning:
@@ -23511,11 +23512,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
-            One of five refusals, or the concurrency queue answer:
+            A refusal or the concurrency queue answer:
 
             - `concurrency_slot_queued` (#3964 / ADR-087) — NOT a refusal: the
               grouped stage is queued FIFO for a concurrency slot and its state
-              is untouched (`awaiting_host_dispatch`). `Retry-After: 5`.
+              is unchanged. `Retry-After: 5`.
               `details` carries `stage_id`, `group`, `limit`, `position`
               (1-based), `holders` (`[{run_id, stage_id, since}]`, always a
               list — `[]` when the stage waits behind earlier waiters rather
@@ -23536,7 +23537,9 @@ paths:
               terminal, or `awaiting_*` gate state, its run is terminal
               (`details.run_state`), a run locked to a non-local
               `runner_kind`, or a non-host-spawn stage, so a fresh spawn
-              marker cannot be applied. Also the post-deploy hold (E35.1 /
+              marker cannot be applied. A competing hosted lock can also
+              win at confirmation **after** the stage and slots commit.
+              That lock remains intact. Also the post-deploy hold (E35.1 /
               #1598, ADR-053): a `pending` or `awaiting_host_dispatch` stage
               (both admissible arms, E35.3 / #1600) behind a `deploy` stage
               that has not `succeeded` — in flight, `failed` or `cancelled` —
@@ -23566,8 +23569,10 @@ paths:
               settle stopped (`record_failed` leaves the stage and its trigger
               untouched; `restore_failed` leaves it `failed`), and
               `details.left_state` names the stage's state on
-              `before_restore_failed` (recover a stage left `running` or
-              `dispatched` with `fishhawk_reap_stage`). Never spawn on it.
+              `before_restore_failed`. For a stage left `running` or
+              `dispatched`, check status and independently confirm stable
+              abandonment before considering `fishhawk_reap_stage`.
+              Never spawn on it.
               Also the decomposed-parent fan-in verify hold (#4846): a
               top-level decomposed parent's `acceptance` stage on the
               `pending` arm only (never `awaiting_host_dispatch`) is refused
@@ -23624,9 +23629,8 @@ paths:
               integration exists but is STALE, i.e. a non-empty consolidated
               branch is deliberately NOT sufficient on its own). The refusal
               fires BEFORE the state CAS, so no state is committed and the
-              child stays cleanly re-dispatchable. Nothing must be dispatched
-              first to clear it: the server integrates between waves, so the
-              action is to retry the dispatch shortly.
+              child keeps its state. Wait for server integration between
+              waves and check for a fresh eligible park.
             - `acceptance_integration_incomplete` — the decomposed-parent
               acceptance gate (#4080): this is an `acceptance` stage of a
               decomposed parent whose consolidated branch does not provably
@@ -23639,7 +23643,7 @@ paths:
               already-`dispatched` no-op included) BEFORE the state CAS, so the
               stage keeps its state. Do not retry blindly: wait for the fan-in
               to cover every child (`fishhawk_await_children` names a stuck
-              child and its recovery), then re-dispatch.
+              child and its recovery), then recheck eligibility.
             - `host_memory_pressure` — the interim host memory hold (E85.11 /
               #4330, default off): the ops monitor reads CRITICAL memory
               pressure on the measured host, so a `pending` or
@@ -23654,8 +23658,8 @@ paths:
               none). The message names the measured host. Fires BEFORE the CAS and
               the slot admission, so the stage keeps its state and no queue
               row is written; unlike `concurrency_slot_queued` it carries no
-              `Retry-After`, so a slot waiter stops and the operator
-              re-dispatches once the condition clears.
+              `Retry-After`, so a slot waiter stops. Recheck eligibility
+              once the condition clears.
             - `run_dispatch_held` — the operator per-run dispatch hold
               (E110.50 / #5486): the run, or a `decomposed_from` /
               `parent_run_id` ancestor (at most 8 hops), carries an active hold
@@ -23712,8 +23716,8 @@ paths:
               the slot admission, beside the host memory hold, so the stage
               keeps its state, no queue row is written and ADR-094's
               resource-group admission is unchanged. A plain 409 with no
-              `Retry-After`, so a slot waiter stops; re-dispatch once the hold
-              releases.
+              `Retry-After`, so a slot waiter stops. Recheck eligibility
+              once the hold releases.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23736,19 +23740,19 @@ paths:
             merge-candidate pass refusal (#4811) could not list the run's
             stages or read its merge-candidate chain, including the settle's
             own trigger read (the stage is untouched and nothing is written).
-            Retryable: all six fail closed on a read error rather than
-            admitting out of order, on an unverified base, behind an
-            unchecked deploy, or onto an unproven consolidated tree, and
-            commit no state. `internal_error` — the state
-            CAS or (for a grouped stage) the concurrency admission failed; the
-            admission is one transaction, so a failure commits nothing and the
-            stage keeps its state and queue standing.
+            These guards fail closed before admission.
+            `internal_error` can indicate a failed CAS or slot transaction,
+            or a failed local confirmation **after** admission. In the
+            latter case the stage stays dispatched and slots can remain
+            held with routing unresolved. Inspect before recovery.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            The run repository is not wired (`host_dispatch_unconfigured`); or
+            `host_dispatch_unconfigured` indicates a missing run repository
+            before admission or a missing routing resolver after the stage
+            and any slots have committed. Inspect the run and stage.
             `campaign_audit_unavailable` — a DUE campaign dispatch hold (#4234)
             could not be released because its `campaign_hold_released` row
             could not be recorded, so the hold stays active and the stage is
@@ -34624,11 +34628,10 @@ paths:
 
         The admissible stage states are `pending` and
         `awaiting_host_dispatch`. A `dispatched` acceptance stage is NOT
-        admissible (#1936): it means the host-dispatch spawn marker already
-        stamped a spawn attempt, so short-circuiting it under a live runner
-        would double-drive the stage — the response is
-        `short_circuited: false` and the caller proceeds on its normal spawn
-        path. An admission that BEGINS its state walk always runs to
+        admissible (#1936). Work may be in flight. The response
+        `short_circuited: false` grants no launch. Ordinary callers still
+        require fresh host admission. An admission that BEGINS its state
+        walk always runs to
         completion (settle + verdict audit + advance) independent of the
         client connection: a client disconnect or request timeout can no
         longer abort the walk mid-flight, so the outcome is binary — nothing

@@ -112,6 +112,21 @@ func (r *resolveHostKindRepo) ResolveRunnerKind(ctx context.Context, id uuid.UUI
 	return r.orchestratorRepo.ResolveRunnerKind(ctx, id, observed)
 }
 
+// Read the stored attempt even on an HTTP error. Routing confirmation
+// follows the stage write, and a later confirmation must keep its stamp.
+func checkHostDispatchAttempt(t *testing.T, rr *orchestratorRepo, runID, stageID uuid.UUID, kind string) time.Time {
+	t.Helper()
+	row, err := rr.GetRun(t.Context(), runID)
+	if err != nil || row.RunnerKindResolved != (kind != "") || row.RunnerKind != kind {
+		t.Fatalf("want runner kind %q resolved=%t, got %+v, %v", kind, kind != "", row, err)
+	}
+	st, err := rr.GetStage(t.Context(), stageID)
+	if err != nil || st.RunID != runID || st.State != run.StageStateDispatched || st.DispatchedAt == nil || st.DispatchedAt.IsZero() {
+		t.Fatalf("want committed dispatch for %s, got %+v, %v", stageID, st, err)
+	}
+	return *st.DispatchedAt
+}
+
 func TestHostDispatch_RunnerKindConfirmation(t *testing.T) {
 	t.Run("repository cannot confirm routing", func(t *testing.T) {
 		s, rr, runID, stageID := hostDispatchServer(t, run.StageStatePending)
@@ -120,23 +135,24 @@ func TestHostDispatch_RunnerKindConfirmation(t *testing.T) {
 		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "host_dispatch_unconfigured") {
 			t.Fatalf("unavailable confirmation = %d: %s", w.Code, w.Body)
 		}
+		checkHostDispatchAttempt(t, rr, runID, stageID, "")
 	})
 	t.Run("replay after confirmation error", func(t *testing.T) {
 		s, rr, runID, stageID := hostDispatchServer(t, run.StageStatePending)
 		repo := &resolveHostKindRepo{orchestratorRepo: rr, resolveErr: errors.New("write failed")}
 		s.cfg.RunRepo = repo
 		first := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
-		if first.Code != http.StatusInternalServerError {
+		if first.Code != http.StatusInternalServerError || !strings.Contains(first.Body.String(), "internal_error") {
 			t.Fatalf("failed confirmation = %d: %s", first.Code, first.Body)
 		}
+		stamp := checkHostDispatchAttempt(t, rr, runID, stageID, "")
 		repo.resolveErr = nil
 		replay := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
 		if replay.Code != http.StatusOK || decodeHostDispatch(t, replay).Transitioned {
 			t.Fatalf("replay = %d: %s", replay.Code, replay.Body)
 		}
-		row, err := rr.GetRun(t.Context(), runID)
-		if err != nil || !row.RunnerKindResolved || row.RunnerKind != run.RunnerKindLocal {
-			t.Fatalf("replayed grant did not confirm local: %+v, %v", row, err)
+		if got := checkHostDispatchAttempt(t, rr, runID, stageID, run.RunnerKindLocal); !got.Equal(stamp) {
+			t.Fatalf("confirmation replaced dispatched_at %v with %v", stamp, got)
 		}
 	})
 	t.Run("hosted trace wins before confirmation", func(t *testing.T) {
@@ -146,10 +162,17 @@ func TestHostDispatch_RunnerKindConfirmation(t *testing.T) {
 		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "dispatch_not_admissible") {
 			t.Fatalf("concurrent hosted confirmation = %d: %s", w.Code, w.Body)
 		}
-		row, err := rr.GetRun(t.Context(), runID)
-		if err != nil || row.RunnerKind != run.RunnerKindGitHubActions {
-			t.Fatalf("hosted lock changed: %+v, %v", row, err)
+		checkHostDispatchAttempt(t, rr, runID, stageID, run.RunnerKindGitHubActions)
+	})
+	t.Run("stopped replay skips confirmation", func(t *testing.T) {
+		f := newAllStopMarkerFixture(t)
+		st := f.implStage(run.StageStateDispatched)
+		engageAllStopForTest(t, f.fake, nil, "x/y", allStopTestOwner, allStopTestReason)
+		w := postHostDispatch(t, f.s, st.RunID, st.ID, withHostDispatchOperator)
+		if resp := decodeHostDispatch(t, w); w.Code != http.StatusOK || resp.Transitioned || resp.AllStop == nil {
+			t.Fatalf("stopped replay = %d: %s", w.Code, w.Body)
 		}
+		checkHostDispatchAttempt(t, f.rr, st.RunID, st.ID, "")
 	})
 }
 
@@ -338,23 +361,27 @@ func TestHostDispatch_AcceptanceStage_AppendsDispatchAnchor(t *testing.T) {
 
 // t2 / m1 (E64.53 / #3174): a REPEAT marker call against the now-dispatched
 // stage takes the idempotent arm — {transitioned:false} — and appends NO second
-// anchor. An anchor already exists from the first mark, so this is not an
-// anchorless spawn; a fix-up re-opens the stage to 'pending', which makes the
-// NEXT mark a real transition that DOES emit.
+// anchor. The first append succeeds here. A fix-up re-opens the stage to
+// 'pending', which makes the next mark a new admission with its own anchor.
 //
 // Counterfactual (c4): emitting on the idempotent arm too makes this report 2.
 func TestHostDispatch_AcceptanceStage_RepeatMark_NoSecondAnchor(t *testing.T) {
-	s, _, au, runID, stageID := hostDispatchAcceptanceServer(t, run.StageStateAwaitingHostDispatch, run.StageTypeAcceptance)
+	s, rr, au, runID, stageID := hostDispatchAcceptanceServer(t, run.StageStateAwaitingHostDispatch, run.StageTypeAcceptance)
 
-	if w := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator); w.Code != http.StatusOK {
-		t.Fatalf("first mark status = %d, want 200:\n%s", w.Code, w.Body.String())
+	first := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
+	if first.Code != http.StatusOK || !decodeHostDispatch(t, first).Transitioned || len(acceptanceDispatchEntries(au, stageID)) != 1 {
+		t.Fatalf("want first admission with one anchor, got %d: %s", first.Code, first.Body)
 	}
+	stamp := checkHostDispatchAttempt(t, rr, runID, stageID, run.RunnerKindLocal)
 	w := postHostDispatch(t, s, runID, stageID, withHostDispatchOperator)
 	if w.Code != http.StatusOK {
 		t.Fatalf("repeat mark status = %d, want 200:\n%s", w.Code, w.Body.String())
 	}
 	if resp := decodeHostDispatch(t, w); resp.Transitioned {
 		t.Errorf("repeat mark transitioned = true, want false (idempotent arm)")
+	}
+	if got := checkHostDispatchAttempt(t, rr, runID, stageID, run.RunnerKindLocal); !got.Equal(stamp) {
+		t.Fatalf("repeat mark replaced dispatched_at %v with %v", stamp, got)
 	}
 	if n := len(acceptanceDispatchEntries(au, stageID)); n != 1 {
 		t.Errorf("acceptance_dispatched entries after a repeat mark = %d, want 1 (the idempotent arm writes no second anchor)", n)
@@ -442,9 +469,7 @@ func TestHostDispatch_Pending_MarksDispatched(t *testing.T) {
 	}
 }
 
-// Idempotent (b): an already-'dispatched' stage returns {transitioned:false} —
-// the legal manual re-dispatch of a stage whose spawned runner died. No state
-// change, 200.
+// A replay returns false and preserves the stage. It grants no fresh launch.
 func TestHostDispatch_AlreadyDispatched_IdempotentNoOp(t *testing.T) {
 	s, rr, runID, stageID := hostDispatchServer(t, run.StageStateDispatched)
 
@@ -454,7 +479,7 @@ func TestHostDispatch_AlreadyDispatched_IdempotentNoOp(t *testing.T) {
 	}
 	resp := decodeHostDispatch(t, w)
 	if resp.Transitioned {
-		t.Error("transitioned = true, want false (idempotent dead-runner re-dispatch)")
+		t.Error("transitioned = true, want false (already dispatched)")
 	}
 	if resp.StageState != string(run.StageStateDispatched) {
 		t.Errorf("stage_state = %q, want dispatched", resp.StageState)
@@ -721,7 +746,7 @@ func (r *casRaceRepo) TransitionStageFrom(_ context.Context, id uuid.UUID, from,
 }
 
 // (race → idempotent): a CAS refusal whose concurrent winner already marked the
-// stage 'dispatched' is re-classified as the benign {transitioned:false} no-op.
+// stage 'dispatched' returns {transitioned:false} without a fresh admission.
 func TestHostDispatch_CASRace_ConcurrentDispatched_IdempotentNoOp(t *testing.T) {
 	rr := newOrchestratorRepo()
 	runRow := rr.seedRun()
@@ -802,7 +827,7 @@ func TestHostDispatch_NilOrchestrator_NoLock(t *testing.T) {
 // (walk-wins interleaving, #1936): while an acceptance-admission short-circuit
 // walk holds the per-stage lock mid-walk (the stage transiently at the
 // walk-intermediate 'dispatched'), a concurrent host-dispatch marker must NOT
-// return the {transitioned:false} idempotent-proceed. It serializes behind the
+// return the {transitioned:false} idempotent response. It serializes behind the
 // lock and, once the walk settles the stage to succeeded and releases the lock,
 // returns 409 dispatch_not_admissible — so the MCP verb's fail-closed marker
 // handling spawns nothing.
@@ -957,7 +982,7 @@ func TestHostDispatch_DecompositionAlreadyDispatched_RegressedDependency_Refuses
 	parentID := seedParentDecompPlan(t, rr, art, [][]int{nil, {0}})
 	sib := seedGuardChild(rr, parentID, 0, run.StateRunning) // dependency regressed out of succeeded
 	child := seedGuardChild(rr, parentID, 1, run.StateRunning)
-	stage := rr.seedStage(child.ID, 0, run.StageStateDispatched) // already dispatched (dead-runner re-dispatch shape)
+	stage := rr.seedStage(child.ID, 0, run.StageStateDispatched)
 	stage.Type = run.StageTypeImplement
 
 	w := postHostDispatch(t, s, child.ID, stage.ID, withHostDispatchOperator)
@@ -1498,9 +1523,8 @@ func TestHostDispatch_NonDecomposedRun_NoBaseBranch(t *testing.T) {
 	}
 }
 
-// The idempotent already-dispatched arm (a dead-runner manual re-dispatch) must
-// carry the derived base too — the caller re-spawns from it, so omitting it
-// there would silently re-spawn on the wrong base.
+// An independently authorized owner (e.g. a waiter recovering its lost
+// admission) still needs the derived base even on a false response.
 func TestHostDispatch_DependentChild_AlreadyDispatched_CarriesBaseBranch(t *testing.T) {
 	f := seedWaveDispatchFixture(t)
 	seedSlicesIntegrated(t, f.au, f.parentID, waveConsolidatedBranch, []string{f.dep.ID.String()})
@@ -2088,8 +2112,7 @@ func TestHostDispatch_DeployHold_AwaitingHostDispatch_RefusesBehindUnsucceededDe
 }
 
 // TestHostDispatch_DeployHold_DispatchedArmStaysIdempotent pins the SCOPE of
-// the E35.3 / #1600 widening: a stage already `dispatched` (a spawn attempt
-// exists; the operator is re-spawning a dead runner) keeps the idempotent 200
+// the E35.3 / #1600 widening: a dispatched stage keeps the idempotent 200
 // {transitioned:false} even behind a failed deploy — the hold covers only the
 // pending and awaiting_host_dispatch arms.
 func TestHostDispatch_DeployHold_DispatchedArmStaysIdempotent(t *testing.T) {
@@ -2434,10 +2457,8 @@ func TestHostDispatch_DecomposedParentAcceptance_FullIntegration_Admits(t *testi
 }
 
 // TestHostDispatch_DecomposedParentAcceptance_AlreadyDispatched_Refuses pins
-// that the gate also covers the idempotent arm: a dead-runner re-spawn of an
-// already-marked acceptance stage must not validate a partial tree either.
-// Without the gate this answers 200 {transitioned:false} and the caller
-// re-spawns.
+// that the gate also covers the idempotent arm. Without the gate this
+// answers 200 {transitioned:false} on a partial tree.
 func TestHostDispatch_DecomposedParentAcceptance_AlreadyDispatched_Refuses(t *testing.T) {
 	f := seedAccDispatchFixture(t, run.StageStateDispatched)
 	seedSlicesIntegrated(t, f.au, f.parent.ID, waveConsolidatedBranch, []string{f.a.ID.String()})
@@ -2607,8 +2628,7 @@ func TestHostDispatch_HostMemoryHold_NilIsDefault(t *testing.T) {
 }
 
 // TestHostDispatch_HostMemoryHold_AlreadyDispatchedUntouched: a held hold
-// never refuses the idempotent already-dispatched arm (a spawn attempt
-// exists; in-flight work is never refused) and is not even consulted there.
+// is never consulted on an already-dispatched stage. No slot is acquired.
 func TestHostDispatch_HostMemoryHold_AlreadyDispatchedUntouched(t *testing.T) {
 	hold := &fakeAdmissionHold{held: true, reason: "critical"}
 	s, rr, runID, stageID := hostDispatchHoldServer(t, run.StageStateDispatched, hold)

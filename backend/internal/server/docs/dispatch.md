@@ -8,6 +8,47 @@ Split out of `backend/internal/server/README.md` (the index) on 2026-10-29 so co
 
 The static gate `operator_visible_gate_test.go` (in-loop via `go test -race ./...`) type-checks this package's non-test files with `go/types` (`importer.ForCompiler(fset, "source", nil)`, one cached check shared by both gate tests, ~25s) and sweeps every call of both helpers. `resolveStringArg` accepts ONLY a string `BasicLit` or an `Ident`/`SelectorExpr` whose `types.Info.Uses` object is a string-kinded `*types.Const` (value via `constant.StringVal`) — a `*types.Var`, parameter, shadowing local, call or concatenation fails closed naming `file:line`; resolution is never by identifier name, and `TestCollectNotifyCalls_ShapeCoverage`'s two-package fixture (literal, in-package const, cross-package selector, local, parameter, field, call, concatenation, conversion, and a SHADOWING row whose local `category` must never resolve to the package const `"fixup_pushed"`) is the counterfactual for that. `TestNotifyOperatorVisibleCategoriesRender` asserts each marked category is admitted by `issuecomment.RendersActivity` AND `audit.IsKnownCategory` (floor 5 sites). `TestNotifyStatusUpdateSourceIsNotAnAuditCategory` asserts no `notifyStatusUpdate` source (outside the delegating call in `operator_visible.go`) is an `audit.KnownCategories` member unless the `auditOnlyStatusRefreshSources` table names it with a per-category reason (floor 30 sites); the table is kept honest by three checks — a key that is now `RendersActivity` fails as STALE (convert the site to `notifyOperatorVisible`, drop the exemption), a key no site references fails as ORPHANED, and a key that is not a Known category fails as inert. Every degrade (parse error, type error, no files, unresolvable argument) is `t.Fatalf`/`t.Errorf`, never a skip. The runtime branch is pinned by `operator_visible_test.go` (unrenderable → ERROR + refresh still fires; renderable → silent + one refresh; nil notifier → ERROR still emitted). Residual, stated: a writer that appends a new category and refreshes with a non-category transition tag is bound by neither half.
 
+## Host dispatch admission and recovery (#6229)
+
+An ordinary launch requires **HTTP 200 and `transitioned:true` on this request**.
+`fishhawk_dispatch_stage` and `fishhawk_run_stage` refresh the stage list after
+resolution. An unreadable list, a missing target or a dispatched target
+stops them before attribution, admission or launch. A later race can still
+leave an attribution row. The [marker](endpoints.md#host-dispatch-spawn-marker-host_dispatchgo-1912)
+decides admission. A false result can confirm local routing even over an
+outstanding hosted submission. It grants no ordinary launch.
+
+- **Queued.** On `409 concurrency_slot_queued` the caller starts no runner.
+  A deduplicated waiter polls the same marker with its own nonce and can
+  launch once on admission. A received 5xx is transient and neither sets
+  nor clears transport-loss evidence. A definite queue clears it. Only
+  after transport loss can the waiter use a false response and a fresh
+  `dispatched` read with a holding slot and matching nonempty nonce to
+  recover its own admission. A clean 500 followed by false can leave even
+  that waiter's slot held without a start.
+- **Uncertain.** Start with `fishhawk_get_run_status`, `GET /v0/runs/{run_id}`
+  and its `/stages` list. Check `runner_kind`, `runner_kind_resolved`, the
+  attempt stamp, slot, waiter, original host, `log_path`, active sessions
+  and hosted jobs. A process can fail to start or exit before its first
+  prompt. Either can leave `dispatched`. A conditional failure report
+  can also fail, lose its precondition or leave a terminal winner intact.
+  Read back the stage and slot. Wait with `fishhawk_await_stage` while
+  activity is possible. Escalate unclear ownership, routing or liveness.
+- **Abandoned.** Only consider `fishhawk_reap_stage` after independent
+  checks establish a stable, quiescent abandoned attempt. Refresh on a
+  race or false result. Follow a restored fix-up back to its review gate.
+  Use `fishhawk_retry_stage` for an actual eligible category C failure.
+  Check the run, stage and slot even on a handoff error. Hosted work may
+  already be dispatched. There is no guaranteed return to a park. Only
+  dispatch a fresh eligible local park with stops settled and no competing work.
+
+Never replay a raw marker as recovery. Coordinate upgrades across spawning
+sessions. Older sessions and raw clients can still act on false or confirm
+local routing. Drive's stale dead-probe recovery (#1955) and the eligible
+host dispatcher's one dead-probe respawn per stage and marker epoch
+(ADR-104 Q2) cannot fence delayed or cross-host launches. See
+[#6234](https://github.com/kuhlman-labs/fishhawk/issues/6234).
+
 ## Preview/dev-mode host-dispatch refusal (`devmode.go`, E72.13 / #3500)
 
 #3500: the acceptance agent host-dispatched stages on the PREVIEW fishhawkd
@@ -117,11 +158,9 @@ remaining scope).
   request_host}`; `host` is the measured label (also named in the message) and
   `request_host` the marker's. A plain
   409, not the queued `concurrency_slot_queued`: an MCP slot waiter stops on
-  it and the operator re-dispatches once the condition clears; the stage stays
-  where it was.
-- **What it never touches.** The idempotent already-`dispatched` arm returns
-  before the hold is consulted (a spawn attempt exists; a dead-runner
-  re-dispatch proceeds), and nothing in flight is refused or killed.
+  it. Recheck eligibility after the condition clears.
+- **What it never touches.** The already-`dispatched` arm returns before
+  the hold is consulted. It grants no new admission and kills no work.
 - **Tests** (`host_dispatch_test.go`):
   `TestHostDispatch_HostMemoryHold_RefusesBothAdmissibleArms` (a held hold on a
   `pending` and on an `awaiting_host_dispatch` stage: 409 with reason + retry,
@@ -982,20 +1021,20 @@ record the runner's `head_moved` not_executed.
   `TestHostDispatch_UnreadableTriggerRoutesAsImplement`).
 - **Malformed trigger (R6).** A malformed or half-populated newest trigger
   reads as no live pass, matching `resolveMergeCandidateVerifyTrigger`, so
-  the marker admits and the prompt serves no pass, as before. A dispatch
-  never loops on a 500.
+  the marker admits and the prompt serves no pass, as before. A manual caller
+  stops on a 500. The slot waiter handles transient responses as above.
 - **FailStage walk residual (R5).** `run.FailStage` walks
   `awaiting_host_dispatch → dispatched → running → failed`. When a step of
   that walk fails after the not_executed row landed (`before_restore_failed`),
   the trigger is consumed and the stage is left EXACTLY where the walk
   stopped (`running` or `dispatched`; a `pending` stage stays `pending`) with
-  no runner. Recover it with `fishhawk_reap_stage` (`POST
+  no runner. Confirm abandonment as above before considering `fishhawk_reap_stage` (`POST
   /v0/runs/{run_id}/stages/{stage_id}/reap-failure`); a stage left
   `dispatched` is also failed by the dispatch watchdog when
   `--enable-dispatch-watchdog` is set. The WARN names both.
-- **Dispatched arm (R3).** The idempotent `dispatched` arm is untouched: a
-  spawn attempt exists, and a dead runner's re-spawn still fetches the stale
-  pass. Its guard remains the runner's `head_moved` not_executed. Follow-up
+- **Dispatched arm (R3).** The `dispatched` arm grants no new launch. An
+  independently authorized stale recovery can still fetch the stale pass.
+  Its guard remains the runner's `head_moved` not_executed. Follow-up
   [#5164](https://github.com/kuhlman-labs/fishhawk/issues/5164).
 - **Tests** (`host_dispatch_test.go`, fake-backed over `newSupFixture`):
   `TestHostDispatch_SupersededMergeCandidatePass_RefusesAndSettles`,
@@ -1132,7 +1171,7 @@ precedent on a different surface.
 
 - **Authority**: the parent's approved plan, loaded via `loadApprovedPlanForRun(*decomposed_from)` — the parent OWNS the plan stage, so the walk resolves on its first hop. Siblings are enumerated with the paged `listDecomposedSiblings` (mandatory explicit page size: `postgresRepo.ListRuns` rejects `Limit<=0`), mirroring `listAllDecomposedChildren`.
 - **The absent / errored / unmet partition** (`resolveSliceDependencies`): an ABSENT input is NOT a violation — admit and log (not a fan-out child, plan resolves nil / no decomposition, or `slice_index` out of range, the same defensive degrade `matchDecomposedSubPlan` takes; the prompt-fetch path stays the fail-closed authority for a slice/plan mismatch via `409 decomposed_scope_unresolved`). An ERRORED read is retryable — `500 dependency_check_failed`, never a silent admit. Only a positively-UNMET dependency refuses. Refusing on absence instead would wedge every legitimate dispatch behind an unresolvable plan — a strictly worse failure than the operator error being guarded.
-- **Ordering relative to the CAS**: wired into `handleHostDispatchStage` AFTER the runner_kind/executor eligibility checks and BEFORE the state switch/CAS, inside the already-held stage-admission lock. A refusal commits NO state and the stage stays parked at `awaiting_host_dispatch` (pinned by the committed-state handler assertion — error identity alone is insufficient, since a guard placed after the CAS would 409 with the stage already flipped). Because it precedes the `switch stage.State`, it also runs AHEAD of the idempotent already-`dispatched` no-op branch: a fan-out child already `dispatched` whose dependency has since regressed out of `succeeded` (a revived/re-opened sibling) is refused `409 dependency_not_satisfied` on re-dispatch rather than returning the `200 {transitioned:false}` dead-runner no-op — wave order is re-validated on the re-dispatch path, and the `dispatched` state is left unchanged (pinned by `TestHostDispatch_DecompositionAlreadyDispatched_RegressedDependency_Refuses`).
+- **Ordering relative to the CAS**: wired into `handleHostDispatchStage` AFTER the runner_kind/executor eligibility checks and BEFORE the state switch/CAS, inside the already-held stage-admission lock. A refusal commits NO state and the stage stays parked at `awaiting_host_dispatch` (pinned by the committed-state handler assertion — error identity alone is insufficient, since a guard placed after the CAS would 409 with the stage already flipped). Because it precedes the `switch stage.State`, it also runs AHEAD of the idempotent already-`dispatched` no-op branch: a fan-out child already `dispatched` whose dependency has since regressed out of `succeeded` (a revived/re-opened sibling) is refused `409 dependency_not_satisfied` before the `200 {transitioned:false}` response, and the `dispatched` state is left unchanged (pinned by `TestHostDispatch_DecompositionAlreadyDispatched_RegressedDependency_Refuses`).
 - **The deliberate no-N+1 split**: `slice_index` is a pure row projection surfaced by `toRunResponse` (so it rides both `GET /v0/runs/{id}` and the list endpoint), while `slice_depends_on` is resolved by `handleGetRun` ONLY (the single-run read, best-effort like Concerns/Delegation) — the list endpoint never pays the per-row plan load.
 - **Atomicity of the predicate vs the CAS (#2586)**: the guard's `ListRuns` sibling snapshot is NOT atomic with the caller's stage CAS, and NO lock spans the two rows — the guard reads sibling RUN rows while the caller writes this child's STAGE row, and the held stage-admission lock is keyed to the stage and serializes no sibling-run write. The window is real. What makes it safe is run-state MONOTONICITY, not serialization: run state `succeeded` is **absorbing** — `runs.state` is written by exactly one query (`UpdateRunState`) reached by exactly two repository methods, each inside a `SELECT … FOR UPDATE` transaction (`TransitionRun`, gated by `ValidRunTransition`, which refuses any terminal `from`; `RetryRun`, gated by `ValidRunRetryTransition`, which admits only `failed → running`), `ReviveRun` refuses a non-failed run outright, and there is no run-deletion path. Enumerated window directions: a dependency **reaching** `succeeded`, or a dependency slice gaining a freshly-minted (`pending`) sibling, leaves the guard deciding on a stale snapshot and **refusing** — fail closed, a spurious 409 the operator clears by re-dispatching; a dependency **leaving** `succeeded` would admit out of wave order and is the dangerous direction, unreachable precisely because `succeeded` is absorbing. Because enforcement is repository-layer under a row lock rather than an in-process mutex, this argument survives multiple `fishhawkd` replicas — unlike the #1936 stage-admission fence, whose residual is single-process by construction. **Scope**: this covers SIBLING-RUN-STATE staleness only. NOT covered — the dependency SET is read from the parent's approved plan, so a parent plan revised between that read and the CAS can change `depends_on` and leave the guard deciding against a stale dependency set; the absorbing-succeeded argument constrains run STATE, not plan CONTENT. That plan-revision window is an operator-level anomaly rather than a caller-drivable race, and it is untested and unfixed here.
 - **What the concurrency test does and does not pin (#2586)**: `TestHostDispatch_ConcurrentDecomposedDispatch_AdmitsExactlyOne` fires 8 concurrent host-dispatch POSTs at one fan-out child stage and asserts exactly one `transitioned:true`, with the rest 200-idempotent or 409 and the stage settled at `dispatched`. That pins **the stage CAS admits one dispatcher** — and nothing more. Deleting the `LockStageAdmission` acquisition was run as a counterfactual and the test still PASSES without `-race` (under `-race` the deletion fails, but on an unsynchronized counter in the `guardCountingRepo` test fake, not on a second transition). So no admission-lock serialization claim is made from it; the #1936 fence's own contract is pinned separately by `TestHostDispatch_AdmissionWalkInFlight_MarkerBlocksThen409`.
@@ -1178,7 +1217,7 @@ nothing.
   refusal still decides first when a dependency has not succeeded (a
   wave-order violation must never be reported as an integration wait, since
   waiting would never clear it). `base_branch` also rides the idempotent
-  already-`dispatched` arm, because that caller re-spawns.
+  already-`dispatched` arm for a waiter independently recovering its own lost admission.
 - **Absent vs errored**, the same partition the wave-order guard uses: a
   non-fan-out run, an empty `depends_on`, or an unresolvable parent plan are
   ABSENT — admit with no `base_branch`, i.e. byte-identical to pre-#2363

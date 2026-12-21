@@ -308,7 +308,7 @@ func TestImplementStageDispatchable(t *testing.T) {
 // RuleChildrenDispatch-parked shape) must dispatch BOTH. Under the old run-state
 // predicate this dispatched ZERO (run=='running' classified as in-flight); it
 // passes only with the stage-state fix. Post-#1912 a 'dispatched' child (a spawn
-// attempt EXISTS — a runner is in flight) is now SKIPPED as in-flight, and a
+// attempt may be in flight) is now SKIPPED as in-flight, and a
 // GENUINELY executing (implement stage 'running') child is likewise skipped.
 func TestRunChildren_LocalParkedChildrenDispatch(t *testing.T) {
 	fb, srv := newFakeBackend(t)
@@ -442,8 +442,13 @@ func TestRunChildren_LegacyDispatchedZeroDispatchWarns(t *testing.T) {
 	if got := len(spawn.snapshot()); got != 0 {
 		t.Errorf("spawn seam invoked %d times, want 0", got)
 	}
-	if !containsWarning(out.Warnings, "fishhawk_dispatch_stage") {
-		t.Errorf("warnings = %v, want one naming fishhawk_dispatch_stage recovery", out.Warnings)
+	warning := strings.Join(out.Warnings, " ")
+	checkDispatchText(t, warning, "fishhawk_get_run_status", "ownership", "Never cancel siblings", "fresh eligible local parks", "fishhawk_run_children")
+	if strings.Contains(warning, "fishhawk_dispatch_stage") {
+		t.Errorf("legacy warning recommends manual replay: %s", warning)
+	}
+	if reapHops(fb) != 0 || cancelCalls(fb, child0)+cancelCalls(fb, child1) != 0 {
+		t.Error("legacy discovery reported or cancelled a child")
 	}
 	if !containsWarning(out.Warnings, "SEQUENTIALLY") {
 		t.Errorf("warnings = %v, want one naming SEQUENTIAL recovery", out.Warnings)
@@ -937,6 +942,7 @@ func TestRunChildren_MarkerTransportErrorNoSpawn(t *testing.T) {
 	if out.DispatchedCount != 0 || len(spawn.snapshot()) != 0 {
 		t.Fatalf("dispatched=%d spawns=%d, want 0/0 (fail closed)", out.DispatchedCount, len(spawn.snapshot()))
 	}
+	checkDispatchText(t, strings.Join(childByID(out)[child.String()].Warnings, " "), "fishhawk_get_run_status", "may have committed", "hosted jobs")
 	if w := warningContaining(childByID(out)[child.String()].Warnings, "fail-closed"); w == "" {
 		t.Errorf("child warnings = %v, want a fail-closed marker warning", childByID(out)[child.String()].Warnings)
 	}
@@ -948,9 +954,10 @@ func TestRunChildren_MarkerTransportErrorNoSpawn(t *testing.T) {
 func TestRunChildren_MarkerNoopNoSpawn(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
-	parent, child := uuid.New(), uuid.New()
+	parent, child, sibling := uuid.New(), uuid.New(), uuid.New()
 	seedChildRun(fb, child, "pending")
-	seedPlanDecomposed(fb, parent, []string{child.String()}, 0)
+	seedChildRunStage(fb, sibling, "running", "running")
+	seedPlanDecomposed(fb, parent, []string{child.String(), sibling.String()}, 0)
 	fb.mu.Lock()
 	fb.hostDispatchForceNoop = true
 	fb.mu.Unlock()
@@ -964,6 +971,10 @@ func TestRunChildren_MarkerNoopNoSpawn(t *testing.T) {
 		t.Fatalf("dispatched=%d spawns=%d, want 0/0 (double-spawn guard)", out.DispatchedCount, len(spawn.snapshot()))
 	}
 	c := childByID(out)[child.String()]
+	if c.RunID != child.String() || c.StageID != stageIDOf(fb, child) || c.Dispatched || reapHops(fb) != 0 || cancelCalls(fb, child)+cancelCalls(fb, sibling) != 0 {
+		t.Errorf("loser must preserve both children without compensation: %+v", out)
+	}
+	checkDispatchText(t, strings.Join(c.Warnings, " "), "fishhawk_get_run_status", "ownership", "hosted jobs")
 	if c.StageState != "dispatched" {
 		t.Errorf("stage_state = %q, want the marker's echoed 'dispatched'", c.StageState)
 	}
@@ -1093,11 +1104,12 @@ func TestRunChildren_SpawnErrorDoesNotStrandStage(t *testing.T) {
 		t.Errorf("warnings = %v, want a retry_stage recovery pointer", c.Warnings)
 	}
 	// (3b) #2695 item 4: on a SUCCEEDING report, exactly ONE warning is appended
-	// and it carries the success claim (report-before-claim ordering).
+	// and it identifies the submission (report-before-claim ordering).
 	if len(c.Warnings) != 1 {
-		t.Fatalf("warnings = %v, want exactly one (the single success-claim warning)", c.Warnings)
+		t.Fatalf("warnings = %v, want exactly one (the single submission warning)", c.Warnings)
 	}
-	if !strings.Contains(c.Warnings[0], "Reported it as a category-C stage failure") {
+	checkDispatchText(t, c.Warnings[0], child.String(), stageID.String(), "fishhawk_get_run_status", "restored review gate", "confirmed eligible", "slot", "handoff error")
+	if !strings.Contains(c.Warnings[0], "Submitted a category-C failure report") {
 		t.Errorf("success warning missing the report claim: %v", c.Warnings)
 	}
 	// (4) The loop CONTINUED to the next child.
@@ -1182,12 +1194,8 @@ func TestRunChildren_CancelRefusedSpawnIsNotCompensated(t *testing.T) {
 	}
 }
 
-// TestRunChildren_FailedCompensationDisclosesStrand pins the HONEST residual
-// (binding condition 2, option (b)): when the report ITSELF fails the stage is
-// genuinely stranded in 'dispatched' with no runner, and the second warning must
-// say so AND name the verb that actually clears it. fishhawk_retry_stage does
-// NOT: run.RetryStage admits only a stage already in state 'failed'. The
-// clearing verb is the reap-failure REST endpoint.
+// TestRunChildren_FailedCompensationDisclosesStrand leaves the fake
+// dispatched. The caller knows only that reporting failed.
 func TestRunChildren_FailedCompensationDisclosesStrand(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
@@ -1224,11 +1232,12 @@ func TestRunChildren_FailedCompensationDisclosesStrand(t *testing.T) {
 	// IDENTITY assertion (not just a count): the strand must NOT claim a
 	// successful report. A reworded duplicate that still asserted the report
 	// succeeded would pass a count-only check but fails here.
-	if strings.Contains(strand, "Reported it as a category-C stage failure") {
+	checkDispatchText(t, strand, child.String(), "may be STRANDED", "fishhawk_get_run_status", "ownership", "quiescent", "slot", "confirmed eligible")
+	if strings.Contains(strand, "Reported it as a category-C stage failure") || strings.Contains(strand, "Submitted a category-C failure report") {
 		t.Errorf("strand disclosure falsely claims the report succeeded: %s", strand)
 	}
 	if !strings.Contains(strand, "reap-failure") {
-		t.Errorf("strand warning does not name the reap-failure endpoint (the fallback for a client without the verb): %s", strand)
+		t.Errorf("strand warning does not name the reap-failure endpoint: %s", strand)
 	}
 	if !strings.Contains(strand, "will NOT clear it") {
 		t.Errorf("strand warning does not retract the retry_stage claim: %s", strand)
@@ -2476,7 +2485,7 @@ func TestRunChildren_AdmissionResolveFailureCompensates(t *testing.T) {
 		t.Fatalf("detached spawns = %d, want 0 (the runner binary did not resolve at admission)", n)
 	}
 	c := childByID(out)[child.String()]
-	if c.Dispatched || warningContaining(c.Warnings, "Reported it as a category-C stage failure") == "" {
+	if c.Dispatched || warningContaining(c.Warnings, "Submitted a category-C failure report") == "" {
 		t.Fatalf("child = %+v, want not dispatched with the category-C compensation warning", c)
 	}
 	fb.mu.Lock()

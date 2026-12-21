@@ -88,9 +88,8 @@ const hostDispatchHoldRetry = "re-dispatch once the ops monitor clears the condi
 // hostDispatchResponse is the 200 body of the host-dispatch marker endpoint
 // (#1912). Transitioned is true when this call drove the stage
 // pending|awaiting_host_dispatch → dispatched (the spawn marker), false on the
-// idempotent no-op path (the stage was already 'dispatched' — a legal manual
-// re-dispatch of a stage whose spawned runner died). StageState is the stage's
-// state after the call.
+// already-dispatched path (including a lost CAS). Only true grants an
+// ordinary launch. StageState is the state observed by the handler.
 //
 // BaseBranch (#2363) is the branch a DECOMPOSED FAN-OUT CHILD must spawn
 // against: the parent's consolidated branch, returned only once every
@@ -115,9 +114,8 @@ const hostDispatchHoldRetry = "re-dispatch once the ops monitor clears the condi
 // {transitioned:false} arms (the early already-dispatched arm and the
 // post-CAS StageStateChangedError re-load arm): the stops binding the run's
 // repository under the caller-aware render, or all_stop_unavailable when the
-// stop read failed. The marker still answers 200 there (slot waiters
-// recognise their own admission by it); the MCP client turns either field
-// into a refusal, so no spawner re-spawns a dead runner under a stop.
+// stop read failed. The MCP client treats either field as a refusal
+// before a waiter can check for its own lost admission.
 type hostDispatchResponse struct {
 	Transitioned       bool                     `json:"transitioned"`
 	StageState         string                   `json:"stage_state"`
@@ -131,18 +129,11 @@ type hostDispatchResponse struct {
 // handleHostDispatchStage implements
 // POST /v0/runs/{run_id}/stages/{stage_id}/host-dispatch (#1912).
 //
-// It is the SPAWN MARKER for a runner_kind-locked-local run: the backend cannot
-// spawn the host-local runner (ADR-024), so orchestrator.dispatchStage parks an
-// agent stage at 'awaiting_host_dispatch' rather than 'dispatched'. The MCP
-// host-spawn verbs (fishhawk_run_stage, fishhawk_dispatch_stage,
-// fishhawk_drive_run) call this endpoint fail-closed IMMEDIATELY BEFORE spawning
-// the runner, so post-#1912 'dispatched' unambiguously means "a spawn attempt
-// exists". It CAS-transitions {pending, awaiting_host_dispatch} → dispatched:
-//
-//   - awaiting_host_dispatch → dispatched: the parked-local common case.
-//   - pending → dispatched: the first plan-stage spawn, which today sits at
-//     'pending' until trace time (the local first-stage semantics, #1030) —
-//     marking it here stamps the spawn signal at spawn time.
+// A local runner starts on the host (ADR-024). The marker admits an
+// eligible pending stage (e.g. the first plan) or a stage parked at
+// awaiting_host_dispatch by orchestrator.dispatchStage. The CAS writes
+// dispatched BEFORE routing confirmation and process start. Neither a
+// running process nor the owner can be inferred from that state.
 //
 // Concurrency groups (#3964 / ADR-087, ADR-094 D4/D5 / #4241): with
 // Config.Concurrency wired, EVERY stage on the admitting arm is grouped: it
@@ -154,16 +145,15 @@ type hostDispatchResponse struct {
 // implement, local-verify:<host> for a merge-candidate verify pass) plus any
 // spec-declared groups. It takes that CAS only when every group of its set
 // has a free slot; otherwise it is QUEUED — 409 concurrency_slot_queued, the
-// stage left untouched at awaiting_host_dispatch. See stage_concurrency.go.
+// stage left untouched. See stage_concurrency.go.
 //
-// Idempotent: a stage already 'dispatched' returns 200 {transitioned:false} — a
-// spawned runner died and the operator is re-dispatching, which the caller
-// proceeds on. A running/terminal/awaiting_* gate state returns 409
+// Both already-dispatched paths preserve the attempt and its slots. A
+// 200 {transitioned:false} can confirm local routing but grants no fresh
+// launch. A running/terminal/awaiting_* gate state returns 409
 // dispatch_not_admissible so a live or settled stage can never be re-marked.
 //
-// Eligibility (the #1912 fix-up): before the state CAS the endpoint validates
-// that the target is a legitimate host-spawn — the marker's 'dispatched'
-// meaning is only sound for a stage the backend would PARK for a host spawn.
+// Eligibility (#1912): unresolved routing is allowed, even if an
+// orchestrator could submit hosted work before this marker arrives.
 // A run LOCKED to a non-local runner_kind (github_actions), a human-executed
 // stage, and an auto-merge check-gate review stage each return 409
 // dispatch_not_admissible: none is ever host-spawned, so marking it 'dispatched'
@@ -175,7 +165,7 @@ type hostDispatchResponse struct {
 // returns 409 dispatch_not_admissible with reason deploy_not_succeeded, leaving
 // the stage state unchanged — the same orchestrator.DeployAheadNotSucceeded
 // predicate Orchestrator.Advance enforces. The idempotent `dispatched` arm is
-// deliberately NOT checked (a dead-runner re-spawn of an already-marked stage).
+// exempt because it grants no new admission.
 // A stage-list read error there answers 500 dependency_check_failed.
 //
 // Failed-stage-ahead refusal (#4426): on the same two admissible arms, and
@@ -226,8 +216,8 @@ type hostDispatchResponse struct {
 // state switch and BEFORE the operator per-run dispatch hold, the fan-in
 // verify hold, the superseded pass, the host memory hold, the campaign
 // dispatch hold and the CAS / slot admission, so it commits nothing and takes
-// no queue row. A refused local stage stays awaiting_host_dispatch, and the
-// host dispatcher re-posts it on its first tick after the release. The
+// no queue row. A refused stage keeps its state. The dispatcher can
+// consider an eligible park on its first tick after release. The
 // idempotent `dispatched` arm (and the post-CAS StageStateChangedError
 // re-load arm) still answers 200 {transitioned:false} but carries the
 // all_stop block (or all_stop_unavailable: true), which the MCP client turns
@@ -275,10 +265,8 @@ type hostDispatchResponse struct {
 // is unresolved; any other host's marker is admitted with a WARN (see
 // hostAdmissionHoldApplies). The body is therefore parsed, and a malformed one
 // answers 400 validation_failed, whenever the hold or a slot store is wired.
-// The idempotent `dispatched` arm is deliberately NOT checked (a spawn attempt
-// already exists), and nothing in flight is refused or killed. A plain 409,
-// not the queued one: an MCP slot waiter stops on it and the operator
-// re-dispatches.
+// The already-dispatched arm takes no new capacity. A slot waiter stops
+// on the plain 409. Recheck eligibility after the hold clears.
 //
 // Decomposed-parent acceptance (#4080): an ACCEPTANCE stage of a run that has
 // decomposed children returns 409 acceptance_integration_incomplete — on every
@@ -365,7 +353,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// TryShortCircuitAcceptance holds across its read -> admissibility-check -> walk,
 	// and hold it here across the stage load -> eligibility checks -> CAS. This
 	// closes the mid-walk window: the marker can no longer observe a walk-intermediate
-	// 'dispatched' and return the idempotent {transitioned:false} proceed while the
+	// 'dispatched' and return {transitioned:false} while the
 	// walk continues to succeeded. It instead either waits for the walk to complete
 	// (then observes the settled stage and 409s dispatch_not_admissible — the MCP
 	// verb's fail-closed marker handling spawns nothing) or wins the CAS first (then
@@ -415,18 +403,9 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Host-dispatch eligibility (#1912 fix-up): the marker stamps 'dispatched'
-	// to mean "a host spawn attempt exists", which is only meaningful for a stage
-	// the backend actually PARKS for a host-side spawn — an agent-executed stage
-	// on a run destined for the LOCAL runner. Without these checks a write:runs
-	// caller could mark a GitHub Actions stage, or a human/auto-merge review-gate
-	// stage, 'dispatched' with no host spawn — breaking the meaning of
-	// 'dispatched' and potentially wedging that stage. The two guards below
-	// mirror the admission surface EXACTLY: orchestrator.dispatchStage's
-	// park predicate (agent executor, not an auto-merge check-gate review) and
-	// the MCP guardHostDispatch runner_kind posture (reject a run LOCKED to a
-	// non-local kind; allow an un-resolved run, whose first host dispatch
-	// auto-resolves it to local, and a locked-local run).
+	// An unresolved hint is eligible for local confirmation. Unlike a
+	// resolved local channel it does not imply Advance will park the stage.
+	// A human or auto-merge check gate is never eligible for a host spawn.
 	runRow, err := s.cfg.RunRepo.GetRun(r.Context(), runID)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
@@ -434,8 +413,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 			map[string]any{"run_id": runID.String(), "error": err.Error()})
 		return
 	}
-	// Admit a host spawn only when the resolved kind is KNOWN and host-dispatched
-	// (local). This site rejects unknown resolved kinds too — a runner_kind
+	// If already resolved, require a known host-dispatched kind (local).
+	// This site rejects unknown resolved kinds too — a runner_kind
 	// fishhawkd doesn't recognize is never a legitimate LOCAL host spawn — the
 	// opposite unknown-kind posture from the MCP guardHostDispatch, which the
 	// KindHostDispatched (hostDispatched, known) two-value shape keeps explicit.
@@ -536,8 +515,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// the post-deploy hold and the state switch/CAS, inside the held
 	// stage-admission lock — commits NO state, so the stage stays parked and
 	// re-dispatchable once the fan-in completes. Like the wave-order guard it
-	// covers BOTH admissible arms AND the idempotent already-dispatched arm (a
-	// dead-runner re-spawn must not validate a partial tree either). Inert for
+	// covers BOTH admissible arms AND the already-dispatched arm, including
+	// any independently authorized recovery. Inert for
 	// every non-acceptance stage (no reads), every non-parent run, and a
 	// deployment with no slice-integration authority (C3); fail-CLOSED on an
 	// errored read. See guardDecomposedParentAcceptance.
@@ -568,8 +547,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// reachable that can park a stage there without passing Advance's hold, so
 	// the marker re-checks rather than trusting that the park implies every
 	// earlier deploy succeeded. The idempotent `dispatched` arm is deliberately
-	// unchanged: a spawn attempt already exists and the caller is re-spawning a
-	// dead runner.
+	// unchanged because a replay cannot make a new admission.
 	// Sequence 0 has nothing ahead of it, so it skips the read. Fail-CLOSED on a
 	// stage-list read error (retryable 500), the wave-order guard's posture.
 	// The list is hoisted into runStages so the #4846 fan-in verify hold below
@@ -614,11 +592,9 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 
 	switch stage.State {
 	case run.StageStateDispatched:
-		// Idempotent no-op: a spawn attempt already exists. The manual
-		// dead-runner re-dispatch lands here; the caller proceeds and re-spawns
-		// — so it needs the derived base too, exactly as the transitioned arm.
-		// Under a repository all stop it carries the all_stop block, so the
-		// caller does NOT re-spawn (#5710); the state is left untouched.
+		// Preserve the admitted attempt. An independently authorized owner
+		// (e.g. a slot waiter recovering a lost response) can still need the
+		// derived base. Both false arms carry any stop or read error (#5710).
 		//
 		// ADR-156 approval condition C1: a crash after the slot-grant CAS and
 		// before its post-CAS re-check or undo leaves this stage dispatched; a
@@ -831,9 +807,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		// A concurrent writer changed the state under us. Re-load and honour the
-		// same idempotency contract: if the winner already marked the spawn
-		// (dispatched), return the benign no-op; otherwise the stage moved to a
-		// non-admissible state → 409.
+		// same contract as the early dispatched arm, including routing
+		// confirmation. A different non-admissible state yields 409.
 		var sce run.StageStateChangedError
 		if errors.As(err, &sce) {
 			if cur, gerr := s.cfg.RunRepo.GetStage(r.Context(), stageID); gerr == nil {
@@ -875,8 +850,8 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		s.cfg.Orchestrator.RecordFanInHoldRelease(context.WithoutCancel(r.Context()), runRow, stage, fanInRelease)
 	}
 
-	// Acceptance spawn anchor (E64.53 / #3174). THIS is the site that marks a
-	// real local spawn, so it is where the acceptance_dispatched anchor belongs
+	// Acceptance spawn anchor (E64.53 / #3174). This is the local admission
+	// point, so it is where the acceptance_dispatched anchor belongs
 	// for a host-dispatched run. Before this, the only emit site was
 	// orchestrator.Advance, which for a locked-local run fires at PARK time —
 	// and the fix-up re-open path (reopenAcceptanceOnFixupPush →
@@ -890,10 +865,9 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	//
 	// Deliberately NOT emitted on either idempotent {transitioned:false} arm
 	// (the early already-dispatched arm above and the post-CAS
-	// StageStateChangedError re-load arm): an anchor already exists from the
-	// first mark, so that is not an anchorless spawn, and a fix-up re-opens the
-	// stage to 'pending' — which makes the NEXT mark a real transition that DOES
-	// emit.
+	// StageStateChangedError re-load arm). A replay neither repeats nor
+	// repairs the best-effort append. A fix-up reopening to pending makes
+	// the next admission a new transition with its own anchor.
 	//
 	// Runs INSIDE the held stage-admission lock (deferred through this response
 	// write), so no concurrent admission walk interleaves between the CAS and
@@ -911,9 +885,10 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// writeHostDispatch confirms the local channel before releasing a spawn to the
-// caller. Both a fresh grant and an authorized replay can be the first
-// observation. A queued, stopped or undone grant cannot establish the channel.
+// writeHostDispatch can resolve local routing and emit reconciliation
+// audit even on false. A stopped or stop-unavailable replay skips this.
+// A new admission has already committed, so a confirmation error can leave
+// the stage dispatched with slots held and no local process.
 func (s *Server) writeHostDispatch(w http.ResponseWriter, r *http.Request, row *run.Run, stageID uuid.UUID, resp hostDispatchResponse) {
 	if !row.RunnerKindResolved && resp.AllStop == nil && !resp.AllStopUnavailable {
 		resolver, ok := s.cfg.RunRepo.(runnerKindResolver)
@@ -923,8 +898,7 @@ func (s *Server) writeHostDispatch(w http.ResponseWriter, r *http.Request, row *
 		}
 		res, err := resolver.ResolveRunnerKind(r.Context(), row.ID, run.RunnerKindLocal)
 		if err != nil {
-			// The grant already committed. Replaying the marker retries the
-			// confirmation before authorizing the caller to spawn.
+			// Inspect the run, stage and slot before considering recovery.
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error", "could not confirm local runner kind", nil)
 			return
 		}
@@ -999,7 +973,7 @@ func (s *Server) parseHostDispatchIDs(w http.ResponseWriter, r *http.Request) (r
 }
 
 // emitHostDispatchAcceptanceAnchor writes the acceptance_dispatched audit entry
-// that anchors a LOCAL acceptance dispatch to the moment of the spawn (E64.53 /
+// that anchors a LOCAL acceptance dispatch to its admission (E64.53 /
 // #3174). The payload is compatible-plus-discriminator with
 // orchestrator.emitAcceptanceDispatched's — the same stage_id/sequence/executor
 // keys, plus a `source: "host_dispatch"` field so the two emit sites are
@@ -1007,8 +981,7 @@ func (s *Server) parseHostDispatchIDs(w http.ResponseWriter, r *http.Request) (r
 //
 // Best-effort, mirroring the orchestrator's posture: a nil AuditRepo skips with
 // a WARN, and a failed append is logged at WARN and NEVER unwinds the CAS or
-// changes the 200 response — the stage is genuinely dispatched, and refusing
-// here would wedge it. A FIRST dispatch whose append fails leaves the stage
+// prevents routing confirmation. A FIRST dispatch whose append fails leaves the stage
 // anchorless, so the #3091 head_unresolved clamp records `undecidable`
 // (fail-closed). A RE-dispatch whose append fails leaves the PREVIOUS episode's
 // anchor on the chain, but that stale anchor is NO LONGER trusted: the resolver's

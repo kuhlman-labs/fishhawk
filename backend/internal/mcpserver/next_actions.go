@@ -1467,13 +1467,9 @@ func planStageNextActions(run *Run, plan *Stage, planReviewStatus *ReviewStatus)
 			},
 		}
 	case "dispatched":
-		// A spawn attempt exists (#1912) — a runner is in flight. Poll rather than
-		// offering a dispatch that would double-drive the stage.
 		return &NextActions{
-			State: "plan_dispatched",
-			Actions: []SuggestedAction{pollAction(run,
-				derivedStageWaitPollInterval(run, plan),
-				"the plan stage is dispatched — a spawn attempt exists (#1912) and a runner is in flight; re-poll until plan_stage_wait_status goes terminal")},
+			State:   "plan_dispatched",
+			Actions: []SuggestedAction{dispatchedStagePoll(run, "plan")},
 		}
 	default: // pending | awaiting_host_dispatch | awaiting_children
 		return &NextActions{State: "plan_pending", Actions: dispatchOrPollActions(run, "plan", plan)}
@@ -1655,17 +1651,12 @@ func implementStageNextActions(run *Run, impl, review, acceptance *Stage, implem
 	switch impl.State {
 	case "pending", "awaiting_host_dispatch":
 		// pending and awaiting_host_dispatch (#1912) both await a host spawn — the
-		// operator host dispatches. Post-#1912 'dispatched' is a distinct state (a
-		// spawn attempt exists), routed to poll-only below.
+		// operator host may dispatch an eligible park. Poll dispatched attempts.
 		return &NextActions{State: "implement_pending", Actions: dispatchOrPollActions(run, "implement", impl)}
 	case "dispatched":
-		// A spawn attempt exists (#1912) — a runner is in flight. Poll rather than
-		// offering a dispatch that would double-drive the stage.
 		return &NextActions{
-			State: "implement_dispatched",
-			Actions: []SuggestedAction{pollAction(run,
-				derivedStageWaitPollInterval(run, impl),
-				"the implement stage is dispatched — a spawn attempt exists (#1912) and a runner is in flight; re-poll until implement_stage_wait_status goes terminal (fishhawk_drive_run auto-re-dispatches a probed-dead runner; a live-but-unregistered process stops for inspection with NO re-dispatch, and only an unprobeable/UNKNOWN result — pgrep unavailable — hands back a manual re-dispatch)")},
+			State:   "implement_dispatched",
+			Actions: []SuggestedAction{dispatchedStagePoll(run, "implement")},
 		}
 	case "awaiting_children":
 		// A DECOMPOSED PARENT parked at awaiting_children (#1147): the legal
@@ -2623,13 +2614,9 @@ func acceptanceStageNextActions(run *Run, acceptance *Stage, skippedOutOfScope, 
 			}
 		}
 		if acceptance.State == "dispatched" {
-			// A spawn attempt exists (#1912) — a runner is in flight. Poll rather
-			// than offering a dispatch that would double-drive the stage.
 			return &NextActions{
-				State: "acceptance_dispatched",
-				Actions: []SuggestedAction{pollAction(run,
-					derivedStageWaitPollInterval(run, acceptance),
-					"the acceptance stage is dispatched — a spawn attempt exists (#1912) and a runner is in flight; re-poll until acceptance_stage_wait_status goes terminal")},
+				State:   "acceptance_dispatched",
+				Actions: []SuggestedAction{dispatchedStagePoll(run, "acceptance")},
 			}
 		}
 		// pending | awaiting_host_dispatch (#1912): the operator host dispatches.
@@ -3462,7 +3449,7 @@ func foldAcceptanceRedispatchAdvisory(run *Run, stages []Stage, recent []AuditEn
 	na.Actions = append(na.Actions, SuggestedAction{
 		Action:       "fishhawk_await_stage",
 		Params:       map[string]string{"run_id": run.ID, "stage_id": acc.ID},
-		Precondition: "the acceptance stage is already in flight (dispatched / running / any other awaiting_*), so there is no dispatch to take — only the settle to wait on",
+		Precondition: "the acceptance stage is dispatched, running or otherwise awaiting progress. Check its state and ownership before taking action",
 		Consumes:     consumesNone,
 		Reason:       advisory,
 	})
@@ -3752,6 +3739,18 @@ func foldGroomingApplyCompletedAdvisory(run *Run, status *GroomingApplyStatus, n
 		Consumes:     consumesNone,
 		Reason:       reason,
 	})
+}
+
+// dispatchedStagePoll keeps the cadence on the wait status. Only run_id
+// belongs in a callable get_run_status request.
+func dispatchedStagePoll(run *Run, stage string) SuggestedAction {
+	return SuggestedAction{
+		Action:       "fishhawk_get_run_status",
+		Params:       map[string]string{"run_id": run.ID},
+		Precondition: "always legal (read-only)",
+		Consumes:     consumesNone,
+		Reason:       "The " + stage + " stage is dispatched. This does not prove a runner started. Poll at the " + stage + "_stage_wait_status cadence. " + hostDispatchInspection,
+	}
 }
 
 // pollAction is the re-poll entry: always legal (read-only), carrying
