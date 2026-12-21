@@ -88,8 +88,14 @@ func (s evidenceSnapshot) evaluate(ctx context.Context, r *Record, out *Authorit
 		complete = append(complete, h)
 		guaranteed = guaranteed || grant
 	}
+	// Without the sidecar we can still compare surviving approvals to
+	// one another. Keep these members out of Live: none proves a match.
+	regionVotes := ReasonSet{}
 	for _, h := range complete {
-		h.project(guaranteed, r.Declaration == nil, out)
+		h.project(guaranteed, r.Declaration == nil, out, regionVotes)
+	}
+	if len(regionVotes) > 1 {
+		maps.Copy(out.Conflict, regionVotes)
 	}
 }
 
@@ -533,7 +539,7 @@ type reconciliation struct {
 	alternatives map[vote]map[*consumers]bool
 }
 
-func (h reconciliation) project(guaranteed, missing bool, out *Authority) {
+func (h reconciliation) project(guaranteed, missing bool, out *Authority, regionVotes ReasonSet) {
 	resolved := h.resolved
 	for k, gaps := range h.pending {
 		for _, u := range resolved[k.digest] {
@@ -550,9 +556,13 @@ func (h reconciliation) project(guaranteed, missing bool, out *Authority) {
 			}
 		}
 		for _, u := range resolved[k.digest] {
-			if missing && (u.Class == Stale || regionOnly(u)) {
+			matchedRegion := missing && regionOnly(u)
+			if matchedRegion || missing && u.Class == Stale {
 				maps.Copy(out.Incomplete, u.Reasons)
 				maps.Copy(out.Incomplete, v.doubt)
+				if matchedRegion && (v.live || v.transfer != noTransfer) {
+					regionVotes[Reason{"competing_approval", u.MemberDigest}] = struct{}{}
+				}
 			}
 			if u.Class != Exact && u.Class != Competitor {
 				continue
@@ -684,13 +694,41 @@ const (
 	allCompeting              // every outcome contests the exact member
 )
 
+// A tied withdrawal can run after a branch arrives, even through a
+// chain of tied transfers. A simple path suffices, so visit each set of
+// consumers at most once regardless of cycles.
+func (m changes) canRetire(b *historyBudget, start *consumers) bool {
+	b.take(1, 3)
+	seen := map[*consumers]bool{start: true}
+	queue := []*consumers{start}
+	for i := 0; i < len(queue); i++ {
+		b.take(1, 0)
+		c := queue[i]
+		if _, ok := c.distinct[""]; ok {
+			return true
+		}
+		for _, e := range c.edges {
+			b.take(1, 0)
+			if next := m[e.next]; next != nil && !seen[next] {
+				b.take(0, 1)
+				seen[next] = true
+				queue = extend(b, queue, next)
+			}
+		}
+	}
+	return false
+}
+
 // Check every exit of the fork before merging destinations. Only a fork
 // made entirely of verified competitors can carry its proof across time.
-func (h reconciliation) outcomes(c *consumers) contestProof {
+func (h reconciliation) outcomes(c *consumers, m changes) contestProof {
 	current, all, anyCompetitor := true, true, false
 	for _, e := range c.edges {
 		uses := h.resolved[e.next.digest]
 		h.b.take(1+len(uses), 0)
+		if next := m[e.next]; next != nil && m.canRetire(h.b, next) {
+			current = false
+		}
 		exact, competitor := false, false
 		for _, u := range uses {
 			exact = exact || u.Class == Exact
@@ -772,7 +810,7 @@ func (h reconciliation) step(group, unordered []event) {
 		// predecessor first. In that order the contest may disappear.
 		_, canRetire := c.distinct[""]
 		if !canRetire && (tie && confirmed || len(c.prior) > 0) {
-			c.contest = h.outcomes(c)
+			c.contest = h.outcomes(c, m)
 		}
 		// Each prior fork shares one proof across its possible endpoints.
 		// Losing even one branch invalidates that proof everywhere. Moving

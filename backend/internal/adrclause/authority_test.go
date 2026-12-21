@@ -2,6 +2,7 @@ package adrclause
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"slices"
@@ -52,6 +53,120 @@ func TestApprovalFold(t *testing.T) {
 		partial.Issues = map[string]issueEvidence{toolsIssue: {p.Repo, true}, batchIssue: {p.Repo, false}}
 		bothActOrders(t, archive, &partial, []act{approval(toolsDigest, 1), approval(x, 2)}, false, dispute, Reason{"incomplete_location", batchIssue})
 	})
+}
+
+// Exercise the inactive-source exception with real approvals, before and
+// after losing the candidate bytes. The conflicting pair shares the current H.
+func TestLostDeclarationConflict(t *testing.T) {
+	for _, status := range []string{"proposed", "rejected"} {
+		for _, order := range []string{"forward", "reverse", "index", "both"} {
+			for _, mode := range []string{"conflict", "transfer", "singleton", "redelivery", "retired", "missing preimage", "unverified", "stale"} {
+				t.Run(status+"/"+order+"/"+mode, func(t *testing.T) {
+					checkLostDeclaration(t, status, order, mode)
+				})
+			}
+		}
+	}
+}
+
+func checkLostDeclaration(t *testing.T, status, order, mode string) {
+	const id = "ADR-003"
+	files, p := readExample(t), approvedExample(t)
+	setPackStatus(t, files, status)
+	replaceFile(t, files, packPath, "Accepted.", status+".")
+	if order == "index" || order == "both" {
+		reverseIndex(t, files)
+	}
+	before := loadFiles(t, files)
+	s := exampleStatements()[id]
+	s.RegionSHA256 = before.Records[id].RegionSHA256
+	first := putStatement(p.Catalog, s)
+	s.DeclarationSHA256 = fmt.Sprintf("%x", sha256.Sum256(append(slices.Clone(files[packSidecar]), ' ')))
+	second := putStatement(p.Catalog, s)
+	p.Acts = slices.DeleteFunc(p.Acts, func(a act) bool { return a.Current.Issue == s.Issue })
+	p.Acts = append(p.Acts, exampleAct("approve", s.Issue, first, "", 1))
+	live := map[string]UseClass{first: Exact}
+	conflict := ReasonSet{}
+	gaps := ReasonSet{{"missing_exact", id}: {}, {"unknown_declaration", first}: {}}
+	var prior []Reason
+	switch mode {
+	case "conflict", "transfer":
+		live[second] = Competitor
+		conflict = ReasonSet{{"competing_approval", first}: {}, {"competing_approval", second}: {}}
+		gaps[Reason{"unknown_declaration", second}] = struct{}{}
+	case "redelivery":
+		second = first
+	case "stale":
+		second = putStatement(p.Catalog, exampleStatements()[id])
+		gaps[Reason{"stale_region", second}] = struct{}{}
+	case "missing preimage":
+		delete(p.Catalog, second)
+		prior = []Reason{{"missing_preimage", second}}
+	}
+	other := exampleAct("approve", s.Issue, second, "", 2)
+	switch mode {
+	case "singleton":
+		// Only the first approval survives deletion.
+	case "transfer":
+		old := putStatement(p.Catalog, exampleStatements()[id])
+		move := exampleAct("replace", s.Issue, old, second, 3)
+		twin := move
+		twin.Current.ID, twin.Current.Author.Verified = "twin", false
+		twin.Attested = twin.Current
+		p.Acts = append(p.Acts, exampleAct("approve", s.Issue, old, "", 2), move, twin)
+		prior = []Reason{{"actor_verification", twin.Current.ID}}
+	case "unverified":
+		other.Seat.Verified = false
+		p.Acts = append(p.Acts, other)
+		prior = []Reason{{"seat_interval", other.Current.ID}}
+		gaps[Reason{"unknown_declaration", second}] = struct{}{}
+	case "retired":
+		p.Acts = append(p.Acts, other, exampleAct("withdraw", s.Issue, second, "", 3))
+	default:
+		p.Acts = append(p.Acts, other)
+	}
+	for _, gap := range prior {
+		gaps[gap] = struct{}{}
+	}
+	if order == "reverse" || order == "both" {
+		slices.Reverse(p.Acts)
+	}
+	checkProof(t, VerifyAuthority(t.Context(), p.Repo, p.At, p, before)[id], len(conflict)+len(prior) == 0, live, prior...)
+	delete(files, packSidecar)
+	r := runCheck(t, &recordingFetcher{files: files}, p, exampleCommit, db, "tools/report")
+	q := r.Paths[db]
+	a := r.Authority[id]
+	if a.Manual || len(a.Live) != 0 || !maps.Equal(a.Conflict, conflict) || !maps.Equal(a.Incomplete, gaps) {
+		t.Errorf("after deletion authority %+v, want conflict %v gaps %v", a, conflict, gaps)
+	}
+	if r.Complete || q.Complete || q.Accounts[id] != Unmapped || !includes(q.Incomplete, "unmapped", id) ||
+		!includes(q.Incomplete, "declaration_absent", packSidecar) || !maps.Equal(q.Conflict, conflict) {
+		t.Errorf("lost path causes %+v", q.Markers)
+	}
+	for key, kind := range map[string]string{legacy: "supersedes", store: "amends"} {
+		c := q.Clauses[key]
+		if c.Citation == nil || len(c.Changes) != 0 {
+			t.Errorf("%s lost citation or retained changes %+v", key, c)
+		}
+		if mode == "singleton" || mode == "redelivery" || mode == "retired" {
+			if c.State != Governing || c.blocked() {
+				t.Errorf("inactive source blocked %s %+v", key, c)
+			}
+			continue
+		}
+		if c.State != Withheld || !maps.Equal(c.Conflict, conflict) || !includes(c.Incomplete, "unexplained_"+kind, id) {
+			t.Errorf("%s state=%s causes=%v", key, c.State, c.Markers)
+		}
+		for gap := range gaps {
+			if !includes(q.Incomplete, gap.Code, gap.CauseID) || !includes(c.Incomplete, gap.Code, gap.CauseID) {
+				t.Errorf("%s lost %v on path or clause", key, gap)
+			}
+		}
+	}
+	checkProof(t, r.Authority["ADR-004"], true, exactTools())
+	if c := r.Paths["tools/report"].Clauses["ADR-004.inspect"]; c.State != Governing || c.Citation == nil {
+		t.Errorf("independent approval lost %+v", c)
+	}
 }
 
 func TestDisplacement(t *testing.T) {
@@ -686,6 +801,16 @@ func toolsHistories(c Catalog) []toolsHistory {
 		toolsHistory{"tied successors/825d3b26/verified", []act{direct, seedD, toX, onward, fork, join}, false, converged, nil},
 		toolsHistory{"tied successors/825d3b26/twin", []act{direct, seedD, toX, twinX, onward, fork, join}, false, converged, []Reason{actorGap}},
 	)
+	// The withdrawal can follow the transfer in the same instant.
+	// Joining at Z later cannot revive the retired branch.
+	for name, target := range map[string]string{"Y": y, "Z": z} {
+		loss := withdraw(target, 4)
+		order := Reason{"unproven_order", target}
+		incompleteExact("tied successors/796a6f9e/"+name+"/verified", []act{direct, seedD, toX, onward, fork, loss, join}, xOrder, order)
+		incompleteExact("tied successors/796a6f9e/"+name+"/twin", []act{direct, seedD, toX, twinX, onward, fork, loss, join}, actorGap, xOrder, order)
+	}
+	incompleteExact("tied successors/796a6f9e/chain", []act{direct, seedD, toX, onward, fork, replace(y, w, 4), withdraw(w, 4), join},
+		xOrder, Reason{"unproven_order", y}, Reason{"unproven_order", w})
 	retire := withdraw(x, 4)
 	incompleteExact("tied successors/withdraw/verified", []act{direct, seedD, toX, onward, fork, retire}, Reason{"unproven_order", x})
 	incompleteExact("tied successors/withdraw/twin", []act{direct, seedD, toX, twinX, onward, fork, retire}, actorGap, Reason{"unproven_order", x})
@@ -1731,10 +1856,11 @@ func testTiedCosts(t *testing.T) {
 	pending.Seat.Unmarked = false
 	acts := []act{pending, approval(x, 2), exampleAct("replace", toolsIssue, x, y, 3), exampleAct("replace", toolsIssue, x, toolsDigest, 3), exampleAct("withdraw", toolsIssue, y, "", 3)}
 	c, ok := testComponent(t, p, recordAt(t, a, "ADR-004"), acts, productionLimits())
-	if !ok || c != (historyCounts{308, 110, 1, 4, 0, 0, 3, 0, 3, 1, 3}) {
+	if !ok || c != (historyCounts{305, 107, 1, 4, 0, 0, 3, 0, 3, 1, 3}) {
 		t.Errorf("tied costs %+v complete=%t", c, ok)
 	}
-	bothActOrders(t, a, p, acts, false, map[string]UseClass{y: Competitor, toolsDigest: Exact}, Reason{"unproven_order", y})
+	// X can go to Y and retire in this instant, leaving neither member.
+	bothActOrders(t, a, p, acts, false, nil, missingExact(), Reason{"unproven_order", x}, Reason{"unproven_order", y})
 
 	// Measure the fork component alone. The independent exact approval
 	// in toolsHistories has its own allowance.
@@ -1749,6 +1875,8 @@ func testTiedCosts(t *testing.T) {
 		{"return", []act{back}, historyCounts{282, 97, 1, 5, 0, 0, 3, 0, 1, 0, 2}},
 		{"withdraw", []act{exampleAct("withdraw", toolsIssue, x, "", 4)}, historyCounts{202, 66, 1, 4, 0, 0, 2, 0, 0, 0, 1}},
 		{"37ab079b", []act{exampleAct("replace", toolsIssue, x, w, 4), back, exampleAct("withdraw", toolsIssue, w, "", 6)}, historyCounts{413, 129, 1, 6, 0, 0, 4, 0, 1, 0, 3}},
+		{"796a6f9e", []act{exampleAct("withdraw", toolsIssue, y, "", 4), exampleAct("replace", toolsIssue, y, z, 5)}, historyCounts{313, 107, 1, 6, 1, 1, 4, 0, 4, 1, 3}},
+		{"cycle", []act{exampleAct("replace", toolsIssue, y, w, 4), exampleAct("replace", toolsIssue, w, y, 4)}, historyCounts{368, 127, 1, 7, 2, 2, 13, 0, 14, 3, 3}},
 		{"825d3b26", []act{exampleAct("replace", toolsIssue, y, z, 5)}, historyCounts{287, 98, 1, 6, 1, 1, 3, 0, 2, 0, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
