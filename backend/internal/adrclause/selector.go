@@ -454,7 +454,7 @@ func (r *Record) scanRegion(first, end int) []section {
 						if label != payload {
 							stream.emit(voteUnit{text: payload, clean: masked(payload), line: line})
 						} else if !region.direct && strings.Contains(label, "(") || strings.ContainsAny(label, ".:") {
-							stream.labelled = pairedEmphasis(label)
+							stream.labelled = pairedEmphasis(masked(label))
 						}
 					}
 				}

@@ -666,6 +666,23 @@ func toolsHistories(c Catalog) []toolsHistory {
 		toolsHistory{"tied successors/verified", []act{direct, seedD, toX, onward, fork}, false, alternatives, nil},
 		toolsHistory{"tied successors/twin", []act{direct, seedD, toX, twinX, onward, fork}, false, alternatives, []Reason{actorGap}},
 	)
+	// At minute five either X or Z still contests E. A withdrawal tied
+	// with the fork instead admits a history with E alone.
+	back := replace(y, x, 5)
+	survivors := map[string]UseClass{e: Exact, x: Competitor, z: Competitor}
+	rows = append(rows,
+		toolsHistory{"tied successors/return/verified", []act{direct, seedD, toX, onward, fork, back}, false, survivors, nil},
+		toolsHistory{"tied successors/return/twin", []act{direct, seedD, toX, twinX, onward, fork, back}, false, survivors, []Reason{actorGap}},
+	)
+	retire := withdraw(x, 4)
+	incompleteExact("tied successors/withdraw/verified", []act{direct, seedD, toX, onward, fork, retire}, Reason{"unproven_order", x})
+	incompleteExact("tied successors/withdraw/twin", []act{direct, seedD, toX, twinX, onward, fork, retire}, actorGap, Reason{"unproven_order", x})
+	// A path through a stale member or a merely possible exit cannot
+	// turn an alternative into proof of continuing competition.
+	incompleteExact("tied successors/stale hop", []act{direct, seedD, toX, onward, fork, replace(y, d, 5), replace(d, x, 6)}, Reason{"unproven_order", x})
+	possible := replace(x, alternate(c, "d"), 4)
+	possible.Seat.Verified = false
+	incompleteExact("tied successors/optional exit", []act{direct, seedD, toX, onward, fork, possible, back}, Reason{"seat_interval", possible.Current.ID}, Reason{"unproven_order", x})
 	incompleteExact("tied successors/optional only", []act{direct, seedD, twinX, onward, fork}, actorGap, Reason{"unproven_order", x})
 	incompleteExact("tied successors/retired branch", []act{direct, seedD, toX, twinX, onward, fork, withdraw(y, 5)}, actorGap, Reason{"unproven_order", x})
 	incompleteExact("dc3de001/optional", []act{direct, seedD, twinX, onward}, actorGap)
@@ -1441,7 +1458,7 @@ func testGuaranteedHistory(t *testing.T) {
 
 func (line timeline) testFold(t *testing.T) (reconciliation, int) {
 	b := historyBudget{ctx: t.Context(), limits: productionLimits()}
-	h := line.fold(&b)
+	h := line.fold(&b, nil)
 	return h, b.queued
 }
 
@@ -1694,6 +1711,30 @@ func testTiedCosts(t *testing.T) {
 		t.Errorf("tied costs %+v complete=%t", c, ok)
 	}
 	bothActOrders(t, a, p, acts, false, map[string]UseClass{y: Competitor, toolsDigest: Exact}, Reason{"unproven_order", y})
+
+	// Measure the fork component alone. The independent exact approval
+	// in toolsHistories has its own allowance.
+	z := alternate(p.Catalog, "c")
+	fork := []act{approval(x, 1), exampleAct("replace", toolsIssue, x, y, 4), exampleAct("replace", toolsIssue, x, z, 4)}
+	for _, tc := range []struct {
+		name string
+		last act
+		want historyCounts
+	}{
+		{"return", exampleAct("replace", toolsIssue, y, x, 5), historyCounts{282, 97, 1, 5, 0, 0, 3, 0, 1, 0, 2}},
+		{"withdraw", exampleAct("withdraw", toolsIssue, x, "", 4), historyCounts{202, 66, 1, 4, 0, 0, 2, 0, 0, 0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := append(slices.Clone(fork), tc.last)
+			for range 2 {
+				got, complete := testComponent(t, p, recordAt(t, a, "ADR-004"), events, productionLimits())
+				if !complete || got != tc.want {
+					t.Errorf("fork costs %+v complete=%t, check adrclause/README.md", got, complete)
+				}
+				slices.Reverse(events)
+			}
+		})
+	}
 }
 
 type failingHistoryContext struct{ context.Context }
