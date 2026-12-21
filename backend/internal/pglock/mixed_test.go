@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -339,12 +340,16 @@ func TestSharedBudget_MixedTxAndSession(t *testing.T) {
 	if got := pool.Stat().AcquiredConns(); got != 3 {
 		t.Fatalf("session + extra + transaction used %d connections, want 3", got)
 	}
-	started := make(chan struct{})
-	go func() {
-		close(started)
-		transaction(context.WithValue(ctx, waiterKey{}, true), 103)
-	}()
-	<-started
+	// Finish a slot wait with both holders still inside. An early checkout
+	// would be counted even if the subsequent retry starts after release.
+	waiter := context.WithValue(ctx, waiterKey{}, true)
+	short, stop := context.WithTimeout(waiter, timescale.D(100*time.Millisecond))
+	defer stop()
+	transaction(short, 103)
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "slot:") {
+		t.Fatalf("waiter with both slots occupied: %v, want slot deadline exceeded", err)
+	}
+	go transaction(waiter, 103)
 	// Keep both non-lock checkouts until both queries finish.
 	var probes [2]*pgxpool.Conn
 	for i := range probes {

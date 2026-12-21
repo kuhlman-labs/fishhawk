@@ -461,7 +461,7 @@ func TestRecoveryTxLocalPlan(t *testing.T) {
 // Probe with separate autocommit statements. A NOWAIT conflict aborts the
 // probing transaction, so reusing a transaction would mask missing locks.
 func TestRecoveryLockOrder(t *testing.T) {
-	for _, name := range []string{"uuid-order", "stage-before-run", "no-upgrade"} {
+	for _, name := range []string{"uuid-order", "uuid-order-middle", "stage-before-run", "no-upgrade"} {
 		t.Run(name, func(t *testing.T) {
 			f := newRecoveryFixture(t)
 			ctx, cancel := context.WithTimeout(t.Context(), timescale.D(8*time.Second))
@@ -472,9 +472,16 @@ func TestRecoveryLockOrder(t *testing.T) {
 			c, err := f.pool.Acquire(ctx)
 			recoveryOK(t, err)
 			defer c.Release()
-			highStage := name != "stage-before-run"
-			if highStage {
-				_, err = a.Exec(ctx, "SELECT id FROM stages WHERE id=$1 FOR NO KEY UPDATE", f.first)
+			blockedStage := f.first
+			switch name {
+			case "uuid-order-middle":
+				// Blocking on UUID 2 distinguishes 1,2,3 from 2,1,3.
+				blockedStage = f.plan
+			case "stage-before-run":
+				blockedStage = uuid.Nil
+			}
+			if blockedStage != uuid.Nil {
+				_, err = a.Exec(ctx, "SELECT id FROM stages WHERE id=$1 FOR NO KEY UPDATE", blockedStage)
 			} else {
 				_, err = a.Exec(ctx, "SELECT id FROM runs WHERE id=$1 FOR UPDATE", f.child)
 			}
@@ -528,13 +535,13 @@ func TestRecoveryLockOrder(t *testing.T) {
 				}
 			}
 			for _, id := range []uuid.UUID{f.later, f.plan, f.first} {
-				if highStage && id == f.first {
-					continue
+				if id == blockedStage {
+					break
 				}
 				conflict("SELECT id FROM stages WHERE id=$1 FOR NO KEY UPDATE NOWAIT", id)
 			}
-			if highStage {
-				// Neither run may have been taken ahead of the last stage.
+			if blockedStage != uuid.Nil {
+				// Neither run may have been taken ahead of the blocked stage.
 				for _, id := range []uuid.UUID{f.parent, f.child} {
 					_, err = c.Exec(ctx, "SELECT id FROM runs WHERE id=$1 FOR UPDATE NOWAIT", id)
 					recoveryOK(t, err)
@@ -548,7 +555,7 @@ func TestRecoveryLockOrder(t *testing.T) {
 			// In stage-before-run A needs FK key share while B waits on A.
 			// Probe independently first so an overly strong stage lock fails
 			// immediately, without relying on deadlock detection or a timer.
-			if !highStage {
+			if blockedStage == uuid.Nil {
 				_, err = c.Exec(ctx, "SELECT id FROM stages WHERE id=$1 FOR KEY SHARE NOWAIT", f.first)
 				recoveryOK(t, err)
 			}
