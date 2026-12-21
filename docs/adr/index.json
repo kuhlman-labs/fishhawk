@@ -2275,6 +2275,15 @@
         "ADR-164"
       ],
       "applies_to": []
+    },
+    {
+      "id": "ADR-176",
+      "title": "Prove writer compatibility before activating recovery receipts",
+      "path": "docs/adr/176-recovery-receipt-writer-compatibility.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "applies_to": []
     }
   ]
 }
