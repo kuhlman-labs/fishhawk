@@ -267,6 +267,7 @@ type decisionRegion struct {
 	direct, slot                  bool
 	positive                      *bool
 	choice, preference, paragraph bool
+	inAlternative                 bool
 }
 
 var (
@@ -510,7 +511,7 @@ type statement struct {
 // attached even when its label ends in a period.
 func statements(text, clean string, line int) []statement {
 	// Only paired emphasis can expose an otherwise hidden disposition.
-	if strings.Count(clean, "**")%2 != 0 {
+	if !pairedEmphasis(clean) {
 		i := strings.LastIndex(clean, "**")
 		clean = clean[:i] + "~~" + clean[i+2:]
 	}
@@ -625,6 +626,7 @@ func (d *decisionRegion) classify(s statement, u voteUnit, slot bool) dispositio
 		// The option label itself contains "Rejected". Check the
 		// description separately so a reference alone is harmless.
 		if ok && (!current || listedOptionRE.MatchString(s.raw) && !reversal(w[1:])) {
+			d.inAlternative = u.listed
 			return none
 		}
 		return hold
@@ -658,6 +660,7 @@ func (d *decisionRegion) classify(s statement, u voteUnit, slot bool) dispositio
 func (d *decisionRegion) endParagraph() {
 	d.pending = nil
 	d.paragraph = false
+	d.inAlternative = false
 }
 
 func (d *decisionRegion) observe(u voteUnit) {
@@ -682,9 +685,9 @@ func (d *decisionRegion) observe(u voteUnit) {
 		v := d.classify(s, u, slot)
 		obs := Observation{Path: d.record.Source.Path, HeadingPath: d.headings, Span: s.span, Form: s.raw, Disposition: v.status, Target: v.target}
 		if v.status == "" {
-			// An isolated alternative consumes the preference, even if its
-			// explanation repeats the preference.
-			d.preference = preferenceRE.MatchString(s.text) && !strings.HasPrefix(s.text, "rejected") &&
+			// Later sentences and wraps in the same alternative item
+			// cannot supply a fresh preference for another item.
+			d.preference = !d.inAlternative && preferenceRE.MatchString(s.text) && !strings.HasPrefix(s.text, "rejected") &&
 				!s.example() && !s.question &&
 				!qualified(words(s.text)) && !qualified(words(s.detail))
 			if !d.paragraph && !s.example() && !listedOptionRE.MatchString(s.raw) && !u.paired && reversal(words(s.text)) && !strings.HasPrefix(s.text, "rejected") {

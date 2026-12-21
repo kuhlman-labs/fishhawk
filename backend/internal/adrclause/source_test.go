@@ -614,8 +614,9 @@ func outcomeCases() []verdictCase {
 
 // Keep the verdict on line 21 and the independent pack citation on line 24.
 // Neither a neutral subsection nor a two-word name establishes a choice.
-func TestDecisionHolds(t *testing.T) {
-	type holdCase struct{ name, section, form string }
+type holdCase struct{ name, section, form string }
+
+func decisionHolds() []holdCase {
 	cases := []holdCase{
 		{"review", "### Reviews", "- **Security review.** Rejected — unacceptable risk."},
 		{"risk", "### Addendum", "Rejected: an unacceptable risk."},
@@ -637,21 +638,31 @@ func TestDecisionHolds(t *testing.T) {
 			cases = append(cases, holdCase{start + tail, "", start + tail})
 		}
 	}
-	for _, tc := range cases {
+	return cases
+}
+
+func (tc holdCase) files(t *testing.T, prior string) (map[string][]byte, expectation) {
+	t.Helper()
+	files := readExample(t)
+	replaceFile(t, files, packPath, "## Decision\n\nAccepted.\n\n",
+		"## Decision\n"+prior+"\n"+tc.section+"\n"+tc.form+"\n")
+	want := alert
+	if prior != "" {
+		want = localHold
+	}
+	return files, want
+}
+
+func TestDecisionHolds(t *testing.T) {
+	for _, tc := range decisionHolds() {
 		for _, prior := range []string{"Accepted.", ""} {
 			for _, order := range []string{"forward", "reverse"} {
 				t.Run(fmt.Sprintf("%s/prior=%t/%s", tc.name, prior != "", order), func(t *testing.T) {
-					files := readExample(t)
-					replaceFile(t, files, packPath, "## Decision\n\nAccepted.\n\n",
-						"## Decision\n"+prior+"\n"+tc.section+"\n"+tc.form+"\n")
+					files, want := tc.files(t, prior)
 					if order == "reverse" {
 						reverseIndex(t, files)
 					}
 					r := recordAt(t, loadFiles(t, files), "ADR-003")
-					want := alert
-					if prior != "" {
-						want = localHold
-					}
 					checkEvidence(t, r, want)
 					last := r.Observations[len(r.Observations)-1]
 					if last.Span != (Span{21, 21}) || last.Form != strings.TrimPrefix(tc.form, "- ") {
@@ -666,16 +677,7 @@ func TestDecisionHolds(t *testing.T) {
 	}
 }
 
-func TestDecisionAlternatives(t *testing.T) {
-	for _, label := range []string{"Rejected:", "**Rejected**:", "**Rejected:**"} {
-		t.Run(label, func(t *testing.T) {
-			files := readExample(t)
-			replaceFile(t, files, packPath, "Accepted.", "Accepted.\n### Storage\n"+label+" a designated repo")
-			r := recordAt(t, bothOrders(t, files), "ADR-003")
-			checkEvidence(t, r, localHold)
-		})
-	}
-
+func decisionAlternativeCases() []verdictCase {
 	const (
 		pair    = "Rejected: a local copy (stale) and a remote copy (slow)."
 		choice  = "## Decision addendum\n**Decided: the storage unit is the project.**\n"
@@ -814,7 +816,20 @@ func TestDecisionAlternatives(t *testing.T) {
 		{"choice details", choice + "**Mechanism.** Use one directory.\n1. Create it.\n" + options, repeated},
 		{"choices", choice + options, repeated},
 	}
-	for _, tc := range append(cases, outcomeCases()...) {
+	return append(cases, outcomeCases()...)
+}
+
+func TestDecisionAlternatives(t *testing.T) {
+	for _, label := range []string{"Rejected:", "**Rejected**:", "**Rejected:**"} {
+		t.Run(label, func(t *testing.T) {
+			files := readExample(t)
+			replaceFile(t, files, packPath, "Accepted.", "Accepted.\n### Storage\n"+label+" a designated repo")
+			r := recordAt(t, bothOrders(t, files), "ADR-003")
+			checkEvidence(t, r, localHold)
+		})
+	}
+
+	for _, tc := range decisionAlternativeCases() {
 		for _, order := range []string{"forward", "reverse"} {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
 				files := readExample(t)
@@ -876,13 +891,17 @@ func disputedPack(f Finding) bool {
 		maps.Equal(f.Incomplete, ReasonSet{{"status_uncertain", "ADR-003"}: {}})
 }
 
-func TestConditionalAcceptance(t *testing.T) {
-	for _, text := range []string{
+func conditionalAcceptances() []string {
+	return []string{
 		"Accepted, but only if the vote passes.",
 		"Approved,\nunless the vote fails.",
 		"Adopt option X, provided the vote passes.",
 		"Accepted, really?",
-	} {
+	}
+}
+
+func TestConditionalAcceptance(t *testing.T) {
+	for _, text := range conditionalAcceptances() {
 		for _, order := range []string{"forward", "reverse"} {
 			t.Run(text+"/"+order, func(t *testing.T) {
 				files := readExample(t)
@@ -1114,10 +1133,16 @@ func TestSourceIdentity(t *testing.T) {
 			}
 		}
 	}
-	for _, tc := range []struct {
-		name, label, decision string
-		want                  expectation
-	}{
+	checkSourceDecisions(t)
+}
+
+type sourceVoteCase struct {
+	name, label, decision string
+	want                  expectation
+}
+
+func sourceVotes() []sourceVoteCase {
+	return []sourceVoteCase{
 		{"negative unresolved", "rejected", "This ADR was, after review, not rejected.", alert},
 		{"sole adverb", "rejected", "The board reportedly rejected this ADR.", alert},
 		{"active aside alone", "rejected", "The panel vetoed, after review, the decision.", alert},
@@ -1211,7 +1236,12 @@ func TestSourceIdentity(t *testing.T) {
 		{"boundary", "accepted", "Pending.\n## Other\nAccepted.", noEvidence},
 		{"misleading heading", "accepted", "Pending.\n## Decisions already made\nAccepted.", noEvidence},
 		{"unknown label", "unknown", "Accepted.", expectation{"explicit", "A", "accepted", "unknown", false}},
-	} {
+	}
+}
+
+func checkSourceDecisions(t *testing.T) {
+	t.Helper()
+	for _, tc := range sourceVotes() {
 		for _, order := range []string{"forward", "reverse"} {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
 				files := readExample(t)
@@ -1293,7 +1323,7 @@ func TestSourceIdentity(t *testing.T) {
 
 // Compare otherwise identical sources with both external labels changed.
 // Removing the links also removes the reciprocal copies from their targets.
-func checkPackCopies(t *testing.T, label string, remove bool, links, order string) {
+func packCopyFiles(t *testing.T, label string, remove bool, links, order string) map[string][]byte {
 	t.Helper()
 	files := readExample(t)
 	if links == "empty" {
@@ -1303,7 +1333,6 @@ func checkPackCopies(t *testing.T, label string, remove bool, links, order strin
 		}
 		files[packSidecar] = append(start, `"relationships": [], "exclusions": [], "deviations": []}`...)
 	}
-	original := bytes.Clone(files[packSidecar])
 	setPackStatus(t, files, label)
 	if remove {
 		replaceFile(t, files, packPath, "amends: [\"ADR-001\"]\n", "")
@@ -1318,6 +1347,13 @@ func checkPackCopies(t *testing.T, label string, remove bool, links, order strin
 	if order == "reverse" {
 		reverseIndex(t, files)
 	}
+	return files
+}
+
+func checkPackCopies(t *testing.T, label string, remove bool, links, order string) {
+	t.Helper()
+	files := packCopyFiles(t, label, remove, links, order)
+	original := bytes.Clone(files[packSidecar])
 	a := loadFiles(t, files)
 	r := recordAt(t, a, "ADR-003")
 	checkEvidence(t, r, expectation{"opposed labels", "A", "accepted", "unknown", true})
@@ -1680,6 +1716,25 @@ The board ruled in favor of ADR-004 and ADR-003 was rejected.
 The board votes for ADR-004 and ADR-003 is rejected.
 `
 
+func outcomeFiles(t *testing.T, line string, prior bool) (map[string][]byte, expectation) {
+	t.Helper()
+	files := readExample(t)
+	want := slotHold
+	if !prior {
+		setPackStatus(t, files, "rejected")
+		replaceFile(t, files, packPath, "Accepted.", "")
+		want = unsupported
+	}
+	if line == "Rejected." {
+		want = rejection
+		if prior {
+			want = disagreement
+		}
+	}
+	replaceFile(t, files, packPath, "## Consequences", "### Outcome\n"+line+"\n\n## Consequences")
+	return files, want
+}
+
 func TestUnsupportedOutcomes(t *testing.T) {
 	if fmt.Sprintf("%x", sha256.Sum256([]byte(unsupportedLines))) != "8edd7c5756a570c91c11f557a091a4edae179c591f7bbf8856fce4705ac6c95f" {
 		t.Fatal("changed #6427 inputs")
@@ -1688,20 +1743,7 @@ func TestUnsupportedOutcomes(t *testing.T) {
 		for _, prior := range []bool{true, false} {
 			for _, order := range []string{"forward", "reverse"} {
 				t.Run(fmt.Sprintf("%02d/prior=%t/%s", i+1, prior, order), func(t *testing.T) {
-					files := readExample(t)
-					want := slotHold
-					if !prior {
-						setPackStatus(t, files, "rejected")
-						replaceFile(t, files, packPath, "Accepted.", "")
-						want = unsupported
-					}
-					if line == "Rejected." {
-						want = rejection
-						if prior {
-							want = disagreement
-						}
-					}
-					replaceFile(t, files, packPath, "## Consequences", "### Outcome\n"+line+"\n\n## Consequences")
+					files, want := outcomeFiles(t, line, prior)
 					if order == "reverse" {
 						reverseIndex(t, files)
 					}
@@ -1727,7 +1769,7 @@ func TestUnsupportedOutcomes(t *testing.T) {
 const fleetChoice = "## Decision addendum\n**Decided: the unit is the fleet.**\n"
 const addendumOptions = "**Rejected.**\n- **Amber lens.** Dim.\n- **Violet filter.** Costly.\n\n**Notes.**\n- **Testing.** Required."
 
-func TestDecisionEvidence(t *testing.T) {
+func decisionEvidenceCases() []verdictCase {
 	const choice = fleetChoice
 	const options = addendumOptions
 	const pair = "Rejected: a blue lens (dim) and a green lens (bright)."
@@ -1917,16 +1959,26 @@ func TestDecisionEvidence(t *testing.T) {
 	} {
 		cases = append(cases, verdictCase{tc.name, prefix + tc.text, tc.want})
 	}
-	for _, tc := range cases {
+	return cases
+}
+
+func decisionEvidenceFiles(t *testing.T, tc verdictCase) map[string][]byte {
+	t.Helper()
+	files := readExample(t)
+	if tc.name == "unclosed fence" {
+		replaceFile(t, files, packPath, "Accepted.", "")
+		files[packPath] = append(files[packPath], tc.text...)
+	} else {
+		replaceFile(t, files, packPath, "## Context\n\nSmall files waste storage.\n\n## Decision\n\nAccepted.", tc.text+"\n\n## Decision")
+	}
+	return files
+}
+
+func TestDecisionEvidence(t *testing.T) {
+	for _, tc := range decisionEvidenceCases() {
 		for _, order := range []string{"forward", "reverse"} {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
-				files := readExample(t)
-				replaceFile(t, files, packPath, "## Context\n\nSmall files waste storage.\n\n## Decision\n\nAccepted.", tc.text+"\n\n## Decision")
-				if tc.name == "unclosed fence" {
-					files = readExample(t)
-					replaceFile(t, files, packPath, "Accepted.", "")
-					files[packPath] = append(files[packPath], tc.text...)
-				}
+				files := decisionEvidenceFiles(t, tc)
 				if order == "reverse" {
 					reverseIndex(t, files)
 				}
@@ -1940,30 +1992,25 @@ func TestDecisionEvidence(t *testing.T) {
 	}
 }
 
+func packCitation(line int) Citation {
+	return Citation{RecordID: "ADR-003", ClauseID: "ADR-003.pack", Path: packPath, Revision: exampleCommit,
+		HeadingPath: []string{"Decision", "Amendment"}, Span: Span{line, line},
+		Quote: "- **Storage.** Pack records together using the encoding from ADR-001."}
+}
+
+func boundaryFiles(t *testing.T, input string) (map[string][]byte, Citation) {
+	t.Helper()
+	files := readExample(t)
+	replaceFile(t, files, packPath, "## Decision\n\nAccepted.", input+"\n## Decision")
+	return files, packCitation(23 + strings.Count(input, "\n"))
+}
+
 func TestDecisionBoundaries(t *testing.T) {
-	const (
-		accepted = "## Decision\n\nAccepted.\n"
-		transit  = accepted + "### Transit\n"
-		prefer   = "We prefer rail over roads.\n"
-		single   = "Rejected: a brass plate."
-		dash     = "**Blue bus.** Rejected — delays."
-		pair     = "Rejected: a **blue bus** (slow) and a **red tram** (costly)."
-		step     = "## Decision addendum\n\n**Decided: the unit is the fleet.**\n1. Assemble.\n"
-		detail   = "**Lenses — mounting.** Fit the rings.\n" + addendumOptions
-	)
-	vote := func(line int, form string, status decisionrecord.Status, headings ...string) Observation {
-		return Observation{Path: packPath, HeadingPath: headings, Span: Span{line, line}, Form: form, Disposition: status}
-	}
-	a := vote(20, "Accepted.", "accepted", "Decision")
-	r := vote(22, "Rejected.", "rejected", "Decision")
-	choice := vote(20, "**Decided: the unit is the fleet.**", "accepted", "Decision addendum")
-	stale := vote(24, "**Rejected.**", "unknown", "Decision addendum")
-	check := func(name, input string, want expectation, observations ...Observation) {
+	decisionBoundaries(func(name, input string, want expectation, observations ...Observation) {
 		var forward Archive
 		for _, order := range []string{"forward", "reverse"} {
 			t.Run(name+"/"+order, func(t *testing.T) {
-				files := readExample(t)
-				replaceFile(t, files, packPath, "## Decision\n\nAccepted.", input+"\n## Decision")
+				files, citation := boundaryFiles(t, input)
 				if order == "reverse" {
 					reverseIndex(t, files)
 				}
@@ -1981,10 +2028,7 @@ func TestDecisionBoundaries(t *testing.T) {
 					t.Errorf("adrclause/README.md Decision evidence: got %+v want %+v, Decision=%s Status=%s causes=%v", record.Observations, observations, record.Decision, record.Status, record.Findings)
 				}
 				checkEvidence(t, record, want)
-				line := 23 + strings.Count(input, "\n")
-				citation := Citation{RecordID: "ADR-003", ClauseID: "ADR-003.pack", Path: packPath, Revision: exampleCommit,
-					HeadingPath: []string{"Decision", "Amendment"}, Span: Span{line, line},
-					Quote: "- **Storage.** Pack records together using the encoding from ADR-001."}
+				line := citation.Span.Start
 				if len(archive.Findings) != 0 || len(record.Findings) > 1 || len(record.Findings) == 1 && record.Findings[0].Field != "status" ||
 					record.Metadata != Strict || len(record.Entries) != 1 || record.Entries[0].Raw != packLine || record.Entries[0].Span != (Span{line + 6, line + 6}) ||
 					!bytes.Equal(record.Source.Raw, files[packPath]) || !bytes.Equal(record.Sidecar.Raw, files[packSidecar]) || record.Declaration == nil || !bytes.Equal(record.Declaration.Raw, files[packSidecar]) {
@@ -1995,7 +2039,30 @@ func TestDecisionBoundaries(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+// Replay the same inputs and literal observations through Load and Check.
+// Replace the first Decision through Accepted. with input and a new Decision
+// heading to keep the amendment independently selectable.
+func decisionBoundaries(check func(name, input string, want expectation, observations ...Observation)) {
+	const (
+		accepted = "## Decision\n\nAccepted.\n"
+		transit  = accepted + "### Transit\n"
+		prefer   = "We prefer rail over roads.\n"
+		single   = "Rejected: a brass plate."
+		dash     = "**Blue bus.** Rejected — delays."
+		pair     = "Rejected: a **blue bus** (slow) and a **red tram** (costly)."
+		step     = "## Decision addendum\n\n**Decided: the unit is the fleet.**\n1. Assemble.\n"
+		detail   = "**Lenses — mounting.** Fit the rings.\n" + addendumOptions
+	)
+	vote := func(line int, form string, status decisionrecord.Status, headings ...string) Observation {
+		return Observation{Path: packPath, HeadingPath: headings, Span: Span{line, line}, Form: form, Disposition: status}
 	}
+	a := vote(20, "Accepted.", "accepted", "Decision")
+	r := vote(22, "Rejected.", "rejected", "Decision")
+	choice := vote(20, "**Decided: the unit is the fleet.**", "accepted", "Decision addendum")
+	stale := vote(24, "**Rejected.**", "unknown", "Decision addendum")
 	const decision = "## Decision\n\n"
 	payload := vote(22, "Accepted.", "accepted", "Decision")
 	check("label/bullet", decision+"- We veto the draft.\n- Decision:\n  Accepted.", affirmative, payload)
@@ -2005,6 +2072,14 @@ func TestDecisionBoundaries(t *testing.T) {
 	check("label/same item", decision+"- We veto the draft.\n  Decision:\n  Accepted.", expectation{"same item", "UA", "unknown", "unknown", false}, vote(20, "We veto the draft.", "unknown", "Decision"), payload)
 	check("label/prior rejection", decision+"- Rejected.\n- Decision:\n  Accepted.", expectation{"prior rejection", "RA", "unknown", "unknown", true}, vote(20, "Rejected.", "rejected", "Decision"), payload)
 	first := vote(21, "Accepted.", "accepted", "Decision")
+	check("label/unpaired", decision+"- **Decision:\n  Accepted.", noEvidence)
+	check("label/paired", decision+"- **Decision:**\n  Accepted.", affirmative, first)
+	check("label/outside", decision+"- **Decision**:\n  Accepted.", affirmative, first)
+	check("label/unpaired period", decision+"- **Decision.\n  Accepted.", noEvidence)
+	check("label/unpaired heading", decision+"### **Outcome:\n- Accepted.", noEvidence)
+	check("label/paired heading", decision+"### **Outcome:**\n- Accepted.", affirmative, vote(21, "Accepted.", "accepted", "Decision", "**Outcome:**"))
+	check("label/unpaired inline", decision+"- **Decision: Accepted.", noEvidence)
+	check("label/paired inline", decision+"- **Decision:** Accepted.", affirmative, vote(20, "**Decision:** Accepted.", "accepted", "Decision"))
 	check("label/later rejection", decision+"- Decision:\n  Accepted.\n- Rejected.", disagreement, first, r)
 	check("label/consumed", decision+"- Decision:\n  Accepted.\n  Approved.", affirmative, first)
 
@@ -2127,12 +2202,22 @@ func TestDecisionBoundaries(t *testing.T) {
 	} {
 		check("addendum/"+tc.to, strings.Replace(block, tc.from, tc.to, 1), localHold, fleet, held)
 	}
+	check("addendum/unordered label", fleetChoice+"- Decision:\n\n"+addendumOptions, localHold, fleet, vote(22, "**Rejected.**", "unknown", "Decision addendum"))
+	check("addendum/numbered label", fleetChoice+"1. Decision:\n\n"+addendumOptions, isolated, fleet)
+	check("addendum/apostrophes", strings.Replace(block, "Dim.", "Fits the '90s rig if approved; don't.", 1), isolated, fleet)
+	check("addendum/visible qualification", strings.Replace(block, "Dim.", "Fits the 90s rig if approved; don't.", 1), localHold, fleet, held)
+	check("addendum/quote after code", strings.Replace(block, "Dim.", "Fits `rig`'if approved'.", 1), isolated, fleet)
+	check("addendum/query", strings.Replace(block, "Dim.", "See (https://example.org/?lens=1).", 1), localHold, fleet, held)
+	check("addendum/quoted query", strings.Replace(block, "Dim.", "See (`https://example.org/?lens=1`).", 1), isolated, fleet)
 	check("addendum/plain", block, isolated, fleet)
 	check("addendum/quoted", strings.Replace(block, "Dim.", "Dim “if approved”.", 1), isolated, fleet)
 	check("addendum/code", strings.Replace(block, "Costly.", "Costly `if approved`.", 1), isolated, fleet)
 	check("addendum/quoted name", strings.Replace(block, "Amber lens", "Amber lens “if approved?”", 1), isolated, fleet)
 	check("addendum/code name", strings.Replace(block, "Violet filter", "Violet filter `if approved?`", 1), isolated, fleet)
 
+	const decade = decision + "Accepted. Ship in the '90s style.\n- Rejected.\n"
+	check("apostrophe prose closer", decade+"We don't wait.", opaque, a)
+	check("apostrophe item closer", decade+"- We don't wait.", disagreement, a, vote(21, "Rejected.", "rejected", "Decision"))
 	check("apostrophes", accepted+"- Ship in the '90s style.\n- Rejected.\n- Don't wait.", disagreement, a, r)
 	check("ticks", accepted+"- Text `open\n- Rejected.\n- Close` here.", disagreement, a, r)
 	check("quoted siblings", accepted+"1. Text “open\n2. Rejected.\n3. Close” here.", disagreement, a, r)
@@ -2153,6 +2238,14 @@ func TestDecisionBoundaries(t *testing.T) {
 	check("styled qualification", transit+"**Pending review.** "+prefer+single, localHold, a, vote(23, single, "unknown", "Decision", "Transit"))
 	check("consumed", transit+prefer+"- "+dash+"\n- "+single, localHold, a, vote(24, single, "unknown", "Decision", "Transit"))
 	check("no renewal", transit+prefer+"- **Blue bus.** Rejected — we prefer speed over cost.\n- "+single, localHold, a, vote(24, single, "unknown", "Decision", "Transit"))
+	const explanation = "The reason is that we prefer rail over roads."
+	const bus = transit + prefer + "- " + dash
+	check("preference/explanation", bus+" "+explanation+"\n- "+single, localHold, a, vote(24, single, "unknown", "Decision", "Transit"))
+	check("preference/continuation", bus+"\n  "+explanation+"\n- "+single, localHold, a, vote(25, single, "unknown", "Decision", "Transit"))
+	check("preference/wrapped", bus+"\n  The reason is that we prefer\n  rail over roads.\n- "+single, localHold, a, vote(26, single, "unknown", "Decision", "Transit"))
+	check("preference/fresh paragraph", bus+" "+explanation+"\n\n"+prefer+"- "+single, isolated, a)
+	check("preference/fresh item", bus+" "+explanation+"\n- "+prefer+"- "+single, isolated, a)
+	check("preference/new prose", transit+prefer+single+"\n"+prefer+single, isolated, a)
 	check("continued step", step+"   Verify.\n"+detail, isolated, choice)
 	check("listed affirmation", step+"   Accepted.\n"+detail, isolated, choice)
 	check("unnumbered", strings.Replace(step, "1. Assemble.", "- **Mechanism.** Assemble.", 1)+"   Verify.\n"+detail, localHold, choice, stale)
@@ -2199,52 +2292,76 @@ func TestOpposedLabelsWithoutBody(t *testing.T) {
 	}
 }
 
-func TestDecisionCopies(t *testing.T) {
+type decisionCopyCase struct {
+	name, front, index, successors, other, text string
+	want                                        expectation
+	wantCopy                                    string
+}
+
+func decisionCopies() []decisionCopyCase {
 	const one = `["ADR-004"]`
 	const both = `["ADR-001","ADR-004"]`
 	const s = "Superseded by ADR-004."
 	superseded := expectation{"explicit S", "S", "superseded", "superseded", false}
-	for _, tc := range []struct {
-		name, front, index, successors, other, text string
-		want                                        expectation
-	}{
-		{"current", "accepted", "accepted", one, one, "Accepted.", affirmative},
-		{"partial", "accepted", "accepted", one, "[]", "Accepted.", affirmative},
-		{"later", "superseded", "superseded", one, one, "Accepted.", expectation{"later", "A", "accepted", "superseded", false}},
-		{"empty successors", "superseded", "superseded", "[]", "[]", "Accepted.", expectation{"missing successor", "A", "accepted", "unknown", true}},
-		{"unknown index", "accepted", "unknown", "[]", "[]", "Accepted.", expectation{"unknown index", "A", "accepted", "unknown", false}},
-		{"both unknown", "unknown", "unknown", "[]", "[]", "Accepted.", expectation{"unknown labels", "A", "accepted", "unknown", false}},
-		{"front alone opposes", "superseded", "unknown", one, one, "Accepted.", expectation{"front opposition", "A", "accepted", "unknown", true}},
-		{"index alone opposes", "unknown", "superseded", one, one, "Accepted.", expectation{"index opposition", "A", "accepted", "unknown", true}},
-		{"later explicit", "superseded", "superseded", one, one, "Accepted. " + s, expectation{"later", "AS", "superseded", "superseded", false}},
-		{"target", "superseded", "superseded", one, one, "This ADR was superseded by ADR-004 (later): revised.", superseded},
-		{"unnamed", "superseded", "superseded", "[]", "[]", "ADR-003 is superseded.", superseded},
-		{"self", "superseded", "superseded", "[]", "[]", "Superseded by ADR-003.", alert},
-		{"wrong target", "superseded", "superseded", one, one, "Superseded by ADR-001.", expectation{"target", "S", "superseded", "unknown", true}},
-		{"wrong index", "superseded", "superseded", both, one, "Superseded by ADR-001.", expectation{"target", "S", "superseded", "unknown", true}},
-		{"wrong front", "superseded", "superseded", one, both, "Superseded by ADR-001.", expectation{"target", "S", "superseded", "unknown", true}},
-		{"two targets", "superseded", "superseded", both, both, s + " Superseded by ADR-001.", expectation{"two targets", "SS", "superseded", "superseded", false}},
-		{"return", "superseded", "superseded", one, one, s + " Accepted.", expectation{"return", "SA", "unknown", "unknown", true}},
-		{"opposed", "rejected", "accepted", "[]", "[]", "Accepted.", expectation{"opposition", "A", "accepted", "unknown", true}},
-		{"opposed no vote", "accepted", "proposed", "[]", "[]", "No result.", expectation{"opposition", "", "unknown", "unknown", true}},
-		{"indeterminate", "unknown", "accepted", "[]", "[]", "Accepted.", expectation{"unknown label", "A", "accepted", "unknown", false}},
-		{"unsupported", "rejected", "rejected", "[]", "[]", "Accepted. Vetoed.", expectation{"opposition", "AU", "unknown", "unknown", true}},
-	} {
+	return []decisionCopyCase{
+		{"current", "accepted", "accepted", one, one, "Accepted.", affirmative, ""},
+		{"partial", "accepted", "accepted", one, "[]", "Accepted.", affirmative, "copy_mismatch"},
+		{"later", "superseded", "superseded", one, one, "Accepted.", expectation{"later", "A", "accepted", "superseded", false}, ""},
+		{"ordered successors", "superseded", "superseded", both, both, "Accepted.", expectation{"later", "A", "accepted", "superseded", false}, ""},
+		{"reversed successors", "superseded", "superseded", both, `["ADR-004","ADR-001"]`, "Accepted.", expectation{"order matters", "A", "accepted", "unknown", true}, "order drift"},
+		{"empty successors", "superseded", "superseded", "[]", "[]", "Accepted.", expectation{"missing successor", "A", "accepted", "unknown", true}, ""},
+		{"unknown index", "accepted", "unknown", "[]", "[]", "Accepted.", expectation{"unknown index", "A", "accepted", "unknown", false}, ""},
+		{"both unknown", "unknown", "unknown", "[]", "[]", "Accepted.", expectation{"unknown labels", "A", "accepted", "unknown", false}, ""},
+		{"front alone opposes", "superseded", "unknown", one, one, "Accepted.", expectation{"front opposition", "A", "accepted", "unknown", true}, ""},
+		{"index alone opposes", "unknown", "superseded", one, one, "Accepted.", expectation{"index opposition", "A", "accepted", "unknown", true}, ""},
+		{"later explicit", "superseded", "superseded", one, one, "Accepted. " + s, expectation{"later", "AS", "superseded", "superseded", false}, ""},
+		{"target", "superseded", "superseded", one, one, "This ADR was superseded by ADR-004 (later): revised.", superseded, ""},
+		{"unnamed", "superseded", "superseded", "[]", "[]", "ADR-003 is superseded.", superseded, ""},
+		{"self", "superseded", "superseded", "[]", "[]", "Superseded by ADR-003.", alert, ""},
+		{"wrong target", "superseded", "superseded", one, one, "Superseded by ADR-001.", expectation{"target", "S", "superseded", "unknown", true}, ""},
+		{"wrong index", "superseded", "superseded", both, one, "Superseded by ADR-001.", expectation{"target", "S", "superseded", "unknown", true}, "copy_mismatch"},
+		{"wrong front", "superseded", "superseded", one, both, "Superseded by ADR-001.", expectation{"target", "S", "superseded", "unknown", true}, "copy_mismatch"},
+		{"two targets", "superseded", "superseded", both, both, s + " Superseded by ADR-001.", expectation{"two targets", "SS", "superseded", "superseded", false}, ""},
+		{"return", "superseded", "superseded", one, one, s + " Accepted.", expectation{"return", "SA", "unknown", "unknown", true}, ""},
+		{"opposed", "rejected", "accepted", "[]", "[]", "Accepted.", expectation{"opposition", "A", "accepted", "unknown", true}, ""},
+		{"opposed no vote", "accepted", "proposed", "[]", "[]", "No result.", expectation{"opposition", "", "unknown", "unknown", true}, ""},
+		{"indeterminate", "unknown", "accepted", "[]", "[]", "Accepted.", expectation{"unknown label", "A", "accepted", "unknown", false}, ""},
+		{"unsupported", "rejected", "rejected", "[]", "[]", "Accepted. Vetoed.", expectation{"opposition", "AU", "unknown", "unknown", true}, ""},
+	}
+}
+
+func (tc decisionCopyCase) files(t *testing.T) map[string][]byte {
+	t.Helper()
+	files := readExample(t)
+	setPackStatus(t, files, tc.index)
+	replaceFile(t, files, packPath, "status: "+tc.index, "status: "+tc.front)
+	replaceFile(t, files, packPath, "Accepted.", tc.text)
+	replaceFile(t, files, packPath, "superseded_by: []", "superseded_by: "+tc.successors)
+	replaceFile(t, files, exampleIndex, `"supersedes": ["ADR-002"], "superseded_by": []`, `"supersedes": ["ADR-002"], "superseded_by": `+tc.other)
+	return files
+}
+
+func TestDecisionCopies(t *testing.T) {
+	for _, tc := range decisionCopies() {
 		for _, order := range []string{"forward", "reverse"} {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
-				files := readExample(t)
-				setPackStatus(t, files, tc.index)
-				replaceFile(t, files, packPath, "status: "+tc.index, "status: "+tc.front)
-				replaceFile(t, files, packPath, "Accepted.", tc.text)
-				replaceFile(t, files, packPath, "superseded_by: []", "superseded_by: "+tc.successors)
-				replaceFile(t, files, exampleIndex, `"supersedes": ["ADR-002"], "superseded_by": []`, `"supersedes": ["ADR-002"], "superseded_by": `+tc.other)
+				files := tc.files(t)
 				if order == "reverse" {
 					reverseIndex(t, files)
 				}
 				r := recordAt(t, loadFiles(t, files), "ADR-003")
 				checkEvidence(t, r, tc.want)
-				if hasFinding(r, "superseded_by", "copy_mismatch") != (tc.successors != tc.other) || hasFinding(r, "status", "identity_mismatch") != (tc.front != tc.index) || !r.Selectors["ADR-003.pack"].Valid {
+				drift := slices.ContainsFunc(r.Findings, func(f Finding) bool {
+					return f.RecordID == "ADR-003" && f.Field == "superseded_by" && strings.HasPrefix(f.Detail, "order drift: front vs index") && len(f.Conflict) == 0 && len(f.Incomplete) == 0
+				})
+				if drift != (tc.wantCopy == "order drift") || hasFinding(r, "superseded_by", "copy_mismatch") != (tc.wantCopy == "copy_mismatch") ||
+					hasFinding(r, "status", "identity_mismatch") != (tc.front != tc.index) {
 					t.Fatalf("independent causes %v", r.Findings)
+				}
+				citation := packCitation(24)
+				if !reflect.DeepEqual(r.Selectors[citation.ClauseID], Selection{Count: 1, Valid: true, Citation: &citation}) ||
+					!bytes.Equal(r.Source.Raw, files[packPath]) || !bytes.Equal(r.Sidecar.Raw, files[packSidecar]) {
+					t.Fatalf("changed bytes or pack citation %+v", r.Selectors)
 				}
 			})
 		}
@@ -2340,7 +2457,7 @@ func TestMetadataDamage(t *testing.T) {
 // These vocabularies are the closed warning table. Each member has its
 // own observable through Load and can never supply a contrary disposition.
 func TestDecisionWarnings(t *testing.T) {
-	check := func(name, text string, want expectation) {
+	decisionWarnings(func(name, text string, want expectation) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
 			files := readExample(t)
@@ -2351,7 +2468,10 @@ func TestDecisionWarnings(t *testing.T) {
 				t.Fatalf("lost independent citation %v", r.Findings)
 			}
 		})
-	}
+	})
+}
+
+func decisionWarnings(check func(name, text string, want expectation)) {
 	for _, word := range strings.Split("reject,rejects,rejected,rejecting,rejection,veto,vetoes,vetoed,vetoing,withdraw,withdraws,withdrew,withdrawn,withdrawing,withdrawal,rescind,rescinds,rescinded,revoke,revokes,revoked,revocation,reverse,reverses,reversed,reversal,retract,retracts,retracted,overturn,overturns,overturned,overruled,voided,annulled,abandoned,defeated,declined,superseded,replaced,voted down,voted against,no longer valid,no longer accepted,no longer approved,no longer in force,no longer ratified,not accepted,not adopted,not approved,not ratified,never accepted,never adopted,never approved,never ratified", ",") {
 		check("reversal/"+word, "We report this proposal "+word+".", alert)
 	}

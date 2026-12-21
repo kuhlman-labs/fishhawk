@@ -238,6 +238,12 @@ type voteStream struct {
 	emit     func(voteUnit)
 }
 
+// Standalone labels bypass statements, so check their emphasis before
+// passing a vote slot to the next unit.
+func pairedEmphasis(clean string) bool {
+	return strings.Count(clean, "**")%2 == 0
+}
+
 func (s *voteStream) line(text string, line int, rest []byte) {
 	row := voteLine{number: line, rest: rest}
 	left := strings.TrimLeft(text, " \t")
@@ -301,7 +307,7 @@ func (s *voteStream) flush() {
 			prefix := clean[:row.marker]
 			unit = voteUnit{text: prefix, clean: prefix, marker: row.marker, line: row.number, listed: listed}
 			emit()
-			s.labelled = true
+			s.labelled = pairedEmphasis(label)
 		case marker:
 			paired, complete := optionBlock(row.rest)
 			s.emit(voteUnit{text: text[row.start:end], clean: clean, marker: row.marker, line: row.number, labelled: s.labelled, listed: listed, paired: paired, complete: complete})
@@ -448,7 +454,7 @@ func (r *Record) scanRegion(first, end int) []section {
 						if label != payload {
 							stream.emit(voteUnit{text: payload, clean: masked(payload), line: line})
 						} else if !region.direct && strings.Contains(label, "(") || strings.ContainsAny(label, ".:") {
-							stream.labelled = true
+							stream.labelled = pairedEmphasis(label)
 						}
 					}
 				}
