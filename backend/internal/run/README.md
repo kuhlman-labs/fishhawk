@@ -295,7 +295,7 @@ The cross-process per-question exclusion for `POST /v0/runs/{run_id}/divergence/
 No code path moves a run out of run state `succeeded`. Enforcement points:
 
 - **One write site.** `runs.state` is written by exactly one query, `UpdateRunState` (`queries.sql`). Every other `UPDATE runs` in the tree touches other columns.
-- **Three gated callers, all under a row lock.** `postgresRepo.TransitionRun`, `postgresRepo.RetryRun` and `postgresRepo.ReviveRunOnReopen` (`postgres.go`) are the only callers, each inside `pgx.BeginFunc` + `LockRunForUpdate` (`SELECT … FOR UPDATE`). `TransitionRun` is gated by `ValidRunTransition`, which returns false whenever `from.IsTerminal()` — and `State.IsTerminal()` includes `StateSucceeded`. `RetryRun` is gated by `ValidRunRetryTransition`, whose `runRetryTransitions` table holds only `failed → running`. `ReviveRunOnReopen` is gated by `ValidRunReopenTransition`, whose `runReopenTransitions` table holds only `cancelled → running` (#4082, below).
+- **Three transition families under a row lock.** Each uses `LockRunForUpdate` before writing. Ordinary transitions use `ValidRunTransition`, which refuses state changes from terminal states including `succeeded`. Pool retry (`RetryRun`) and caller-owned recovery (`RedriveChildTx`) share `retryLockedRun` and its `ValidRunRetryTransition` gate for `failed → running` only. PR reopen (`ReviveRunOnReopen`) uses `ValidRunReopenTransition` for `cancelled → running` only (#4082).
 - **`ReviveRun` refuses outright.** A non-`failed` run gets `ErrReviveNotApplicable` before any mutation (`revive.go`).
 - **No deletion path.** There is no production `DELETE FROM runs`.
 
@@ -537,6 +537,35 @@ On the re-dispatch, `server/prompt.go::loadRevisionConstraint` reads the newest 
 MCP verb `fishhawk_revise_plan` (`backend/cmd/fishhawk-mcp/revise.go`, resolves the plan stage from a run id like approve/reject; the `next_actions` `plan_gate_parked` arm offers it between approve and reject); CLI `fishhawk plan revise <run-id> --constraint …`.
 
 Cross-component done-means seam: `backend/internal/integration/mcp/revise_test.go` drives plan → revise-with-constraint → re-dispatched plan prompt carries the binding constraint AND the prior plan as base → re-enters the review→approve gate → approve succeeds.
+
+## Caller-owned run transactions (#6453)
+
+The caller begins a transaction, sets tenant scope with `postgres.SetTenant`
+before the first operation, and owns commit and rollback. This applies to
+`CreateRunTx`, `GetRunTx`, `GetRunByIdempotencyKeyTx`, `ListRunsTx`,
+`CreateStageTx`, `GetStageTx`, `ListStagesForRunTx`, `SumWorkflowCostInRangeTx`,
+`LockRecoveryTx` and `RedriveChildTx`. They keep the supplied settings and
+share the pool mappings. An empty tenant leaves the GUC unchanged. Under RLS,
+NULL-account rows remain visible even to a named tenant. Recovery compares
+account identity exactly, including the accountless case.
+
+For recovery, supply the authorized target, its first implement ID and the
+ordered lineage captured with `RecoveryIdentityOf`. Use READ COMMITTED.
+Call `LockRecoveryTx` or the self-locking `RedriveChildTx` before any run
+lock or chained audit append. Both lock all discovered stages in UUID order
+with `FOR NO KEY UPDATE` (compatible with audit FK key share), then runs in
+UUID order with `FOR UPDATE`. They re-read sequence-ordered stages and check
+membership, ownership, lineage and selection. On `ErrRecoveryDrift`, roll
+back and re-evaluate in a fresh request. A local plan retains its ID and
+state even before success. The caller resolves approval on this transaction
+using the verified plan identities in `LockedRecovery.Lineage`.
+
+`RedriveChildTx` requires a failed decomposition child whose **first**
+implement stage failed in category B. It resets that stage and reopens the
+run together. Roll back on any error, including a failed second write.
+Advance only after commit. General `RedriveChild` still selects the first
+**failed** implement stage across categories and uses the pool retry calls.
+The live handlers continue to use their existing paths.
 
 ## Category-B recovery (plan reuse, no replan) (#978, E22.X)
 

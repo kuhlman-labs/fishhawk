@@ -3,6 +3,7 @@ package run_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -167,5 +168,96 @@ func TestRedriveChild_NotFound(t *testing.T) {
 	_, err := run.RedriveChild(context.Background(), repo, uuid.New())
 	if !errors.Is(err, run.ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRedriveChild_GeneralCategories(t *testing.T) {
+	for _, name := range []string{"A", "B", "C", "D", "first-failed", "no-category"} {
+		t.Run(name, func(t *testing.T) {
+			category := run.FailureCategory(name)
+			if name == "first-failed" || name == "no-category" {
+				category = run.FailureC
+			}
+			repo := failedChild(category, "prior")
+			selected := repo.stages[0]
+			first := &run.Stage{ID: uuid.New(), RunID: repo.run.ID, Type: run.StageTypeImplement, State: run.StageStateSucceeded}
+			later := failedChild(run.FailureB, "later").stages[0]
+			later.RunID = repo.run.ID
+			repo.stages = []*run.Stage{first, selected, later}
+			if name == "no-category" {
+				selected.FailureCategory = nil
+			}
+			got, err := run.RedriveChild(t.Context(), repo, repo.run.ID)
+			if name == "no-category" {
+				if !errors.Is(err, run.ErrRedriveNotApplicable) || repo.run.State != run.StateFailed || selected.State != run.StageStateFailed || later.State != run.StageStateFailed {
+					t.Fatalf("uncategorized failure: decision=%v err=%v", got, err)
+				}
+				return
+			}
+			if err != nil || got == nil || got.Stage.ID != selected.ID || got.PriorReason != "prior" || got.PriorCategory != category ||
+				got.Run.State != run.StateRunning || selected.State != run.StageStatePending ||
+				first.State != run.StageStateSucceeded || later.State != run.StageStateFailed {
+				t.Fatalf("first failed %s: decision=%+v err=%v", category, got, err)
+			}
+		})
+	}
+}
+
+// Keep ordinary redrive's two pool calls and the original stopping points.
+type redriveCalls struct {
+	*redriveRepo
+	calls []string
+	stop  string
+	fault error
+}
+
+func (r *redriveCalls) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	r.calls = append(r.calls, "list")
+	if r.stop == "list" {
+		return nil, r.fault
+	}
+	return r.redriveRepo.ListStagesForRun(ctx, id)
+}
+
+func (r *redriveCalls) RetryStage(ctx context.Context, id uuid.UUID, to run.StageState) (*run.Stage, error) {
+	r.calls = append(r.calls, "stage")
+	if r.stop == "stage" {
+		return nil, r.fault
+	}
+	return r.redriveRepo.RetryStage(ctx, id, to)
+}
+
+func (r *redriveCalls) RetryRun(ctx context.Context, id uuid.UUID, to run.State) (*run.Run, error) {
+	r.calls = append(r.calls, "run")
+	if r.stop == "run" {
+		return nil, r.fault
+	}
+	return r.redriveRepo.RetryRun(ctx, id, to)
+}
+
+func TestRedriveChild_GeneralOrder(t *testing.T) {
+	for _, stop := range []string{"list", "stage", "run", "success"} {
+		t.Run(stop, func(t *testing.T) {
+			r := &redriveCalls{redriveRepo: failedChild(run.FailureC, ""), stop: stop, fault: errors.New("injected " + stop)}
+			r.stages[0].FailureReason = nil
+			got, err := run.RedriveChild(t.Context(), r, r.run.ID)
+			want := []string{"list", "stage", "run"}
+			switch stop {
+			case "list":
+				want = want[:1]
+			case "stage":
+				want = want[:2]
+			}
+			if !slices.Equal(r.calls, want) {
+				t.Fatalf("calls=%v want %v", r.calls, want)
+			}
+			if stop == "success" {
+				if err != nil || got == nil || got.PriorReason != "" {
+					t.Fatalf("optional reason: decision=%+v err=%v", got, err)
+				}
+			} else if !errors.Is(err, r.fault) || got != nil {
+				t.Fatalf("lost %s error: decision=%+v err=%v", stop, got, err)
+			}
+		})
 	}
 }

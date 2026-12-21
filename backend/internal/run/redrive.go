@@ -64,13 +64,8 @@ func RedriveChild(ctx context.Context, repo Repository, childRunID uuid.UUID) (*
 		return nil, fmt.Errorf("RedriveChild: get run: %w", err)
 	}
 
-	if runRow.DecomposedFrom == nil {
-		return nil, fmt.Errorf("%w: run was not minted by a decomposition fanout (no parent), so there is no parked parent to reconcile",
-			ErrRedriveNotApplicable)
-	}
-	if runRow.State != StateFailed {
-		return nil, fmt.Errorf("%w: run is in state %q (only failed child runs can be re-driven)",
-			ErrRedriveNotApplicable, runRow.State)
+	if err := validateRedriveRun(runRow); err != nil {
+		return nil, err
 	}
 
 	stages, err := repo.ListStagesForRun(ctx, childRunID)
@@ -88,6 +83,42 @@ func RedriveChild(ctx context.Context, repo Repository, childRunID uuid.UUID) (*
 		return nil, fmt.Errorf("%w: child run has no failed implement stage to re-open",
 			ErrRedriveNotApplicable)
 	}
+	decision, err := redriveDecision(implement)
+	if err != nil {
+		return nil, err
+	}
+
+	// Reset the implement stage failed → pending (the A/C dispatch
+	// path) before reopening the run, then un-terminal the run so
+	// Advance can re-dispatch. RetryStage clears the stage's failure
+	// metadata; RetryRun reuses UpdateRunState (runs carry none).
+	decision.Stage, err = repo.RetryStage(ctx, implement.ID, StageStatePending)
+	if err != nil {
+		return nil, fmt.Errorf("RedriveChild: reset implement stage failed → pending: %w", err)
+	}
+	decision.Run, err = repo.RetryRun(ctx, childRunID, StateRunning)
+	if err != nil {
+		return nil, fmt.Errorf("RedriveChild: reopen run failed → running: %w", err)
+	}
+
+	return decision, nil
+}
+
+func validateRedriveRun(runRow *Run) error {
+	if runRow.DecomposedFrom == nil {
+		return fmt.Errorf("%w: run was not minted by a decomposition fanout (no parent), so there is no parked parent to reconcile",
+			ErrRedriveNotApplicable)
+	}
+	if runRow.State != StateFailed {
+		return fmt.Errorf("%w: run is in state %q (only failed child runs can be re-driven)",
+			ErrRedriveNotApplicable, runRow.State)
+	}
+
+	return nil
+}
+
+// Capture before either retry. A repository may mutate the input stage in place.
+func redriveDecision(implement *Stage) (*RedriveDecision, error) {
 	if implement.FailureCategory == nil {
 		return nil, fmt.Errorf("%w: failed implement stage has no FailureCategory recorded", ErrRedriveNotApplicable)
 	}
@@ -98,23 +129,5 @@ func RedriveChild(ctx context.Context, repo Repository, childRunID uuid.UUID) (*
 		priorReason = *implement.FailureReason
 	}
 
-	// Reset the implement stage failed → pending (the A/C dispatch
-	// path) before reopening the run, then un-terminal the run so
-	// Advance can re-dispatch. RetryStage clears the stage's failure
-	// metadata; RetryRun reuses UpdateRunState (runs carry none).
-	updatedStage, err := repo.RetryStage(ctx, implement.ID, StageStatePending)
-	if err != nil {
-		return nil, fmt.Errorf("RedriveChild: reset implement stage failed → pending: %w", err)
-	}
-	updatedRun, err := repo.RetryRun(ctx, childRunID, StateRunning)
-	if err != nil {
-		return nil, fmt.Errorf("RedriveChild: reopen run failed → running: %w", err)
-	}
-
-	return &RedriveDecision{
-		PriorCategory: priorCat,
-		PriorReason:   priorReason,
-		Stage:         updatedStage,
-		Run:           updatedRun,
-	}, nil
+	return &RedriveDecision{PriorCategory: priorCat, PriorReason: priorReason}, nil
 }
