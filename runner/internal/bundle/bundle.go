@@ -9,7 +9,7 @@
 //   - Each line: {seq, ts, kind, data}. seq is monotonic from 1.
 //   - First line: kind="manifest", data carries bundle_schema,
 //     run_id, stage_id, agent identity.
-//   - Middle lines: one per captured agent.Event.
+//   - Middle lines: captured events and optional runner evidence.
 //   - Last line: kind="trailer", data carries event_count and a
 //     sha256 of all preceding lines (truncation detector).
 //   - The whole stream is gzipped at the default level (6).
@@ -35,6 +35,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -116,8 +117,9 @@ const verifyOutputElidedMarker = "\n...[fishhawk: %d bytes of verify output elid
 // packLimits carries Pack's bounds so tests can inject small values;
 // Pack uses defaultPackLimits.
 type packLimits struct {
-	maxLine  int
-	maxTotal int64
+	maxLine       int
+	maxTotal      int64
+	maxCompressed int
 	// excerptBytes is the per-side size of an elided placeholder's excerpt.
 	excerptBytes int
 	// verifyOutputKeepBytes is the per-side size kept from a trimmed
@@ -128,6 +130,7 @@ type packLimits struct {
 var defaultPackLimits = packLimits{
 	maxLine:               MaxLineBytes,
 	maxTotal:              MaxDecompressedBytes,
+	maxCompressed:         MaxBundleBytes,
 	excerptBytes:          1024,
 	verifyOutputKeepBytes: 32 * 1024,
 }
@@ -373,8 +376,9 @@ type PackInputs struct {
 	Log io.Writer
 
 	// LogVariant tags each Log line with the bundle variant being packed
-	// ("raw" / "redacted"), so the two packs' lines, whose sha256 values
-	// differ, are told apart. Empty omits the field. Not written to the bundle.
+	// ("raw" / "redacted"). Empty omits the field. Not written to the bundle.
+	// PackWithChildPRBody also requires the explicit redacted variant
+	// before it will trial a candidate.
 	LogVariant string
 
 	// Now returns the manifest's GeneratedAt timestamp. Default
@@ -429,8 +433,8 @@ var (
 //     outputs are trimmed largest first; if it still does not fit, Pack
 //     fails with ErrDecompressedTooLarge.
 //
-// The trailer's event_count stays len(events): a placeholder counts as an
-// event.
+// The trailer counts emitted events, including placeholders. Captured
+// events cannot supply the reserved KindChildPRBody on either variant.
 func Pack(w io.Writer, in PackInputs, events []agent.Event) (int, error) {
 	return pack(w, in, events, defaultPackLimits)
 }
@@ -447,14 +451,93 @@ type packedLine struct {
 }
 
 func pack(w io.Writer, in PackInputs, events []agent.Event, lim packLimits) (int, error) {
+	b, err := prepare(in, events, lim)
+	if err != nil {
+		return 0, err
+	}
+	return b.write(w, lim)
+}
+
+// KindChildPRBody is reserved to the runner on the redacted child path.
+const KindChildPRBody = "child_pr_body"
+
+// ChildPRBundles keeps the original baseline for legacy delivery and retries.
+// Candidate is nil on omission. Omitted is a bounded diagnostic, never text.
+type ChildPRBundles struct {
+	Baseline, Candidate []byte
+	Omitted             string
+}
+
+// ChildPRPlaceholder identifies the generated fallback excluded by ADR-174.
+func ChildPRPlaceholder(body string) bool {
+	return strings.HasPrefix(body, "Opened by Fishhawk for run `")
+}
+
+// PackWithChildPRBody trials one complete, already redacted, footer-free
+// handoff. The caller owns source selection, redaction and peer negotiation.
+// Set LogVariant to "redacted" only for the redacted inputs.
+func PackWithChildPRBody(in PackInputs, events []agent.Event, body string) (ChildPRBundles, error) {
+	var candidate bytes.Buffer
+	result, err := packChildPRBody(in, events, body, defaultPackLimits, &candidate)
+	result.Candidate = candidate.Bytes()
+	return result, err
+}
+
+func packChildPRBody(in PackInputs, events []agent.Event, body string, lim packLimits, candidate io.Writer) (ChildPRBundles, error) {
+	b, err := prepare(in, events, lim)
+	if err != nil {
+		return ChildPRBundles{}, err
+	}
+	var base bytes.Buffer
+	if _, err := b.write(&base, lim); err != nil {
+		return ChildPRBundles{}, err
+	}
+	result := ChildPRBundles{Baseline: base.Bytes()}
+	switch {
+	case in.LogVariant != "redacted" || !in.PushToSharedBranch || in.AgentFailed || in.AmendmentParkPending || in.PushAndOpenPR || in.PushFixup:
+		result.Omitted = "ineligible"
+	case !utf8.ValidString(body) || strings.TrimSpace(body) == "" || ChildPRPlaceholder(body):
+		result.Omitted = "invalid_body"
+	default:
+		// The baseline's trailer sequence becomes the optional event. The
+		// baseline bytes are final; never run boundTotal on the trial.
+		extra, err := newPackedLine(len(b.lines)+2, b.now(), KindChildPRBody, agent.MakePayload(map[string]string{"body": body}))
+		if err != nil {
+			return ChildPRBundles{}, err
+		}
+		b.lines = append(b.lines, extra)
+		b.trailerTS = b.now()
+		_, err = b.write(candidate, lim)
+		switch {
+		case errors.Is(err, ErrLineTooLarge):
+			result.Omitted = "line"
+		case errors.Is(err, ErrDecompressedTooLarge):
+			result.Omitted = "total"
+		case errors.Is(err, ErrTooLarge):
+			result.Omitted = "compressed"
+		case err != nil:
+			return ChildPRBundles{}, err
+		}
+	}
+	return result, nil
+}
+
+type packedBundle struct {
+	manifest  *packedLine
+	lines     []*packedLine
+	trailerTS time.Time
+	now       func() time.Time
+}
+
+func prepare(in PackInputs, events []agent.Event, lim packLimits) (*packedBundle, error) {
 	if in.RunID == "" {
-		return 0, ErrEmptyRunID
+		return nil, ErrEmptyRunID
 	}
 	if in.StageID == "" {
-		return 0, ErrEmptyStageID
+		return nil, ErrEmptyStageID
 	}
 	if in.Agent == "" {
-		return 0, ErrEmptyAgent
+		return nil, ErrEmptyAgent
 	}
 	now := in.Now
 	if now == nil {
@@ -489,18 +572,21 @@ func pack(w io.Writer, in PackInputs, events []agent.Event, lim packLimits) (int
 		AgentFailureCategory:  in.AgentFailureCategory,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("bundle: marshal manifest: %w", err)
+		return nil, fmt.Errorf("bundle: marshal manifest: %w", err)
 	}
 	manifest, err := newPackedLine(1, now(), kindManifest, manifestPayload)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if len(manifest.body) > lim.maxLine {
-		return 0, fmt.Errorf("%w: manifest line is %d bytes > %d", ErrLineTooLarge, len(manifest.body), lim.maxLine)
+		return nil, fmt.Errorf("%w: manifest line is %d bytes > %d", ErrLineTooLarge, len(manifest.body), lim.maxLine)
 	}
 
 	lines := make([]*packedLine, 0, len(events))
-	for i, ev := range events {
+	for _, ev := range events {
+		if ev.Kind == KindChildPRBody {
+			continue
+		}
 		kind := ev.Kind
 		if kind == "" {
 			kind = "raw"
@@ -509,25 +595,25 @@ func pack(w io.Writer, in PackInputs, events []agent.Event, lim packLimits) (int
 		if ts.IsZero() {
 			ts = now()
 		}
-		pl, err := newPackedLine(i+2, ts, kind, ev.Payload)
+		pl, err := newPackedLine(len(lines)+2, ts, kind, ev.Payload)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if len(pl.body) > lim.maxLine {
 			if err := boundLine(pl, lim, in, logw); err != nil {
-				return 0, err
+				return nil, err
 			}
 		}
 		lines = append(lines, pl)
 	}
 
 	// The trailer's length is fixed once its ts is: the hash is always 64
-	// hex characters and event_count is len(events). A zero hash of the
+	// hex characters and event_count is len(lines). A zero hash of the
 	// same length sizes it for the total-bound pass.
 	trailerTS := now()
-	sizer, err := trailerLine(len(events), trailerTS, make([]byte, sha256.Size))
+	sizer, err := trailerLine(len(lines), trailerTS, make([]byte, sha256.Size))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	total := int64(len(manifest.body)+1) + int64(len(sizer)+1)
 	for _, pl := range lines {
@@ -535,14 +621,23 @@ func pack(w io.Writer, in PackInputs, events []agent.Event, lim packLimits) (int
 	}
 	if total > lim.maxTotal {
 		if _, err := boundTotal(lines, total, lim, in, logw); err != nil {
-			return 0, err
+			return nil, err
 		}
 	}
 
+	return &packedBundle{manifest, lines, trailerTS, now}, nil
+}
+
+func (b *packedBundle) write(w io.Writer, lim packLimits) (int, error) {
+	manifest, lines, trailerTS := b.manifest, b.lines, b.trailerTS
 	// Hash the final lines: the trailer's content hash covers every
 	// preceding line verbatim, terminators included.
 	h := sha256.New()
+	var total int64
+	var longest int
 	writeHashed := func(b []byte) {
+		total += int64(len(b) + 1)
+		longest = max(longest, len(b))
 		_, _ = h.Write(b)
 		_, _ = h.Write([]byte{'\n'})
 	}
@@ -550,9 +645,16 @@ func pack(w io.Writer, in PackInputs, events []agent.Event, lim packLimits) (int
 	for _, pl := range lines {
 		writeHashed(pl.body)
 	}
-	trailer, err := trailerLine(len(events), trailerTS, h.Sum(nil))
+	trailer, err := trailerLine(len(lines), trailerTS, h.Sum(nil))
 	if err != nil {
 		return 0, err
+	}
+
+	if max(longest, len(trailer)) > lim.maxLine {
+		return 0, ErrLineTooLarge
+	}
+	if total+int64(len(trailer)+1) > lim.maxTotal {
+		return 0, ErrDecompressedTooLarge
 	}
 
 	// Gzip in-memory so we can enforce the size cap before handing
@@ -585,8 +687,8 @@ func pack(w io.Writer, in PackInputs, events []agent.Event, lim packLimits) (int
 	if err := zw.Close(); err != nil {
 		return 0, fmt.Errorf("bundle: gzip close: %w", err)
 	}
-	if gz.Len() > MaxBundleBytes {
-		return 0, fmt.Errorf("%w: gzipped %d bytes > %d", ErrTooLarge, gz.Len(), MaxBundleBytes)
+	if gz.Len() > lim.maxCompressed {
+		return 0, fmt.Errorf("%w: gzipped %d bytes > %d", ErrTooLarge, gz.Len(), lim.maxCompressed)
 	}
 	n, err := w.Write(gz.Bytes())
 	if err != nil {

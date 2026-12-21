@@ -366,6 +366,7 @@ Designed under E2.1 (#22). Tables (immutable schema once frozen at Day 21):
 - `artifacts` — typed outputs. `(artifact_id, stage_id, kind, schema_version, data_jsonb, content_hash)`
 - `signing_keys` — per-run ephemeral key chain. `(run_id, public_key_b64, issued_at, expires_at)`. Immutable.
 - `audit_entries` — append-only event log. `(entry_id, run_id, ts, category, kind, actor_subject, payload_jsonb, prev_hash)`. Application-layer enforces no UPDATE/DELETE.
+- `child_pr_evidence` (0135, [ADR-174](adr/174-child-pr-handoff.md)) — private, insert-only comparison metadata under audit-equivalent tenant isolation. Bind the exact audit entry ID and hash, run, stage and dispatch to an accepted upload, held checkpoint, served checkpoint or successful push. A resume keeps the originating upload attempt separate from the consumer. No PR text, backfill or additional chain category. General audit views keep the actual upload hash and never expose expected values.
 - `approvals` — `(approval_id, stage_id, approver_subject, surface, decision, ts)`.
 - `sessions` — opaque session IDs for the Web UI cookie auth.
 - `api_tokens` — scoped CLI/API tokens with revocation state.
@@ -400,6 +401,8 @@ Operator guide: `docs/deploy/self-hosted.md`. Per-account audit chaining (`accou
 - Object Lock (Compliance Mode) on `raw/` is gated by retention SLA decisions (post-v0).
 - Local dev: RustFS container at port 9000 (S3-compatible, path-style), same key layout.
 
+A redacted child implement trace can contain an unpublished or superseded draft. Redaction can miss sensitive content. Signing, access and object lifetime are unchanged. Only readers authorized for both the trace and the successful push evidence receive optional comparison headers on the [existing trace response](api/v0.md#child-pr-handoff-adr-174). Replacement or expiry can invalidate a match. The existing Git commit fallback, including checkpoint synthesis without a commit sidecar, may already expose the unabridged original to Git readers. It provides no recovery proof.
+
 ### 5.3 Trace bundle format
 
 `*.jsonl.gz`, one JSON event per line, UTF-8. Schema versioned via the manifest event's `bundle_schema` field (current: `"v1"`).
@@ -414,7 +417,10 @@ Operator guide: `docs/deploy/self-hosted.md`. Per-account audit chaining (`accou
 | `fixup_session_resume` | Middle | Whether an implement fix-up resumed the implement agent's recorded Claude Code session; resume is opt-in (`FISHHAWK_FIXUP_RESUME=on`, local channel only, off by default) (payload: `outcome` `resumed`/`fallback`, `reason`, `session_id` when one was resumed or refused, `detail` on `resume_failed`, `unsupported_channel` and the availability gate's `disabled` fallback). Every agent-spawning fix-up dispatch carries one, so every fallback names its reason. See the fix-up session resume row in §10. |
 | `agent_session_recorded` | Middle | The runner recorded this implement stage's agent session in the lineage's session ledger for a later fix-up to resume (payload: `session_id`). See the fix-up session resume row in §10. |
 | `out_of_tree_write` | Middle | Warning the Claude Code driver emits when an agent file-writing tool call (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`) targets a path outside the working tree + `/tmp` allowlist (payload: `path`, `tool`, `run_id`, `stage`). Purely additive surfacing — never flips `Result.OK`, never fails the stage, fail-open on parse error. Catches the #601 Write/Edit-tool class only; Bash-mediated `>` writes are NOT detected (full confinement is the OS-sandbox ADR's domain). See the out-of-tree write detection row in §10. |
+| `child_pr_body` | Optional, before trailer | One complete redacted footer-free child handoff in `data.body`, redacted variant only. Omit if it cannot fit alongside all existing events. |
 | `trailer` | Last line | `event_count`, content hash of preceding lines |
+
+[Consolidation](../backend/internal/orchestrator/README.md#child-pr-handoff-adr-174) accounts for successful slices from bounded push reports. For recovery compare SHA-256 of the signed gzip bytes and of the unique decoded body's exact UTF-8 bytes against the two expected values. The trailer covers framed lines separately. Fan-in receives only availability. Reviewers receive independent agent claims from gate evidence. Under ADR-167 a future manifest accounts for each consulted self-report, including compaction and omission, separately from runner measurements.
 
 **Not a bundle event — `stage_progress` liveness heartbeat (#580)**: during agent invocation the Claude Code driver writes a single-line `{"event":"stage_progress","elapsed_seconds":N,"turns":N,"tokens_so_far":N,"last_event_kind":"…"}` to the runner's **logSink (stderr) only**, every ~15s (`claudecode.Invoker.HeartbeatInterval`, default 15s). It carries coarse structural counters — never agent payload text — so a long stage is visibly progressing. It is **never** appended to `Result.Events`, so the signed trace bundle is unchanged (same treatment as the logSink-only `runner_cancelled` / `stage_self_retry` lines). The `fishhawk-mcp` `fishhawk_run_stage` relay forwards it as a `notifications/progress` update whose message renders the counters; because it's time-driven, a stalled stage still emits heartbeats with non-advancing `turns`/`tokens_so_far`, letting the driver tell "alive and progressing" from "stuck".
 

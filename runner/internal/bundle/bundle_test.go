@@ -3,7 +3,9 @@ package bundle
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,10 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 )
 
@@ -600,11 +605,13 @@ func TestPack_HonorsGeneratedAt(t *testing.T) {
 // failingWriter returns an error after a fixed byte budget so we
 // can drive Pack's write-error branch deterministically.
 type failingWriter struct {
+	calls  int
 	budget int
 	wrote  int
 }
 
 func (w *failingWriter) Write(p []byte) (int, error) {
+	w.calls++
 	if w.wrote >= w.budget {
 		return 0, errors.New("disk full")
 	}
@@ -759,7 +766,7 @@ func boundsInputs(log io.Writer) PackInputs {
 }
 
 func testLimits(maxLine int, maxTotal int64) packLimits {
-	return packLimits{maxLine: maxLine, maxTotal: maxTotal, excerptBytes: 64, verifyOutputKeepBytes: 128}
+	return packLimits{maxCompressed: MaxBundleBytes, maxLine: maxLine, maxTotal: maxTotal, excerptBytes: 64, verifyOutputKeepBytes: 128}
 }
 
 // packAt packs with injected bounds and Opens the result with the same
@@ -1274,4 +1281,369 @@ func TestPack_AmendmentParkFlags_MatchGoldenAndOmitByDefault(t *testing.T) {
 			t.Fatalf("unset %s serialized: %s", key, first)
 		}
 	}
+}
+
+func childPRInputs() PackInputs {
+	in := goldenManifestInputs()
+	in.PushAndOpenPR = false
+	in.PushToSharedBranch = true
+	in.LogVariant = "redacted"
+	return in
+}
+
+func handoffEvents() []agent.Event {
+	return []agent.Event{
+		{Kind: "verify_run", Payload: agent.MakePayload(map[string]string{"head_sha": childPRInputs().VerifyPinHeadSHA, "tree_sha": strings.Repeat("c", 40), "output": "green"})},
+		{Kind: "gate_evidence", Payload: json.RawMessage(`{"verify_runs":[]}`)},
+	}
+}
+
+func handoffSource() string {
+	return "## Summary\r\nCafé 🐟 <&> \"quoted\" \\ path  \nAuthorization: Bearer sample-only\r\n## Test plan\n- [ ] " + strings.Repeat("x", 8300) + "\r\n## Notes\nhandoff-tail-6199  "
+}
+
+// Expand the fixture's only substitution before decoding the outer JSON.
+// The signed JSON strings inside it are otherwise literal (including order).
+func handoffFixture(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "child_pr_handoff.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = regexp.MustCompile(`\{\{x:[0-9]+\}\}`).ReplaceAllFunc(raw, func(m []byte) []byte {
+		n, _ := strconv.Atoi(string(m[4 : len(m)-2]))
+		return bytes.Repeat([]byte("x"), n)
+	})
+	var f map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func handoffJSONL(t *testing.T, b []byte) [][]byte {
+	t.Helper()
+	z, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = z.Close() }()
+	raw, err := io.ReadAll(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+}
+
+func TestPack_ChildPRBodyRetained(t *testing.T) {
+	f := handoffFixture(t)
+	value := func(key string) string {
+		t.Helper()
+		var s string
+		if err := json.Unmarshal(f[key], &s); err != nil {
+			t.Fatal(key, err)
+		}
+		return s
+	}
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	key := ed25519.NewKeyFromSeed(seed)
+	if value("seed_hex") != hex.EncodeToString(seed) || value("public_key_hex") != hex.EncodeToString(key.Public().(ed25519.PublicKey)) {
+		t.Fatal("signing fixture drift")
+	}
+	sign := func(b []byte) string {
+		h := sha256.Sum256(b)
+		return hex.EncodeToString(ed25519.Sign(key, h[:]))
+	}
+	red, _ := redaction.RedactDefault([]byte(handoffSource()))
+	if handoffSource() != value("source") || string(red) != value("body") || fmt.Sprint(len(red)) != string(f["body_bytes"]) || fmt.Sprintf("%x", sha256.Sum256(red)) != value("body_sha256") {
+		t.Fatal("pre-escape handoff bytes changed")
+	}
+	in := childPRInputs()
+	events := handoffEvents()
+	spoof := agent.Event{Kind: "child_pr_body", Payload: json.RawMessage(`{"body":"spoof"}`)}
+	captured := []agent.Event{spoof, events[0], spoof, events[1]}
+	t.Run("reserved", func(t *testing.T) {
+		for _, variant := range []string{"raw", "redacted"} {
+			p := in
+			p.LogVariant = variant
+			gz, d, err := PackBytes(p, captured)
+			if err != nil || base64.StdEncoding.EncodeToString(gz) != value("baseline_gzip") || d != value("baseline_sha256") {
+				t.Fatalf("%s baseline includes reserved input or changed evidence", variant)
+			}
+		}
+	})
+	t.Run("candidate", func(t *testing.T) {
+		got, err := PackWithChildPRBody(in, captured, string(red))
+		if err != nil || got.Omitted != "" || base64.StdEncoding.EncodeToString(got.Candidate) != value("bundle_gzip") || base64.StdEncoding.EncodeToString(got.Baseline) != value("baseline_gzip") {
+			t.Fatal("finalized bytes differ from shared handoff")
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(got.Candidate)) != value("bundle_sha256") || sign(got.Candidate) != value("trace_signature") || sign(got.Baseline) != value("baseline_signature") {
+			t.Fatal("signed compressed identity changed")
+		}
+		m, ev, tr, err := Open(bytes.NewReader(got.Candidate))
+		if err != nil || !m.PushToSharedBranch || len(ev) != 3 || tr.EventCount != 3 || ev[2].Kind != "child_pr_body" || ev[2].Seq != 4 {
+			t.Fatal("wrong manifest, count or event")
+		}
+		lines := handoffJSONL(t, got.Candidate)
+		if string(lines[3]) != value("child_line") || string(lines[4]) != value("trailer") || fmt.Sprintf("%x", sha256.Sum256(append(bytes.Join(lines[:4], []byte("\n")), '\n'))) != tr.ContentHash {
+			t.Fatal("line, framing or trailer changed")
+		}
+		var data map[string]string
+		if json.Unmarshal(ev[2].Data, &data) != nil || len(data) != 1 || data["body"] != string(red) {
+			t.Fatal("wrong handoff data")
+		}
+	})
+	t.Run("signatures", func(t *testing.T) {
+		if sign([]byte("prompt:"+in.StageID)) != value("prompt_signature") {
+			t.Fatal("prompt signature drift")
+		}
+		var reports map[string]struct{ JSON, Signature string }
+		if err := json.Unmarshal(f["reports"], &reports); err != nil {
+			t.Fatal(err)
+		}
+		for name, r := range reports {
+			if !json.Valid([]byte(r.JSON)) || len(r.JSON) > 32768 || sign([]byte(r.JSON)) != r.Signature {
+				t.Errorf("invalid signed envelope %s", name)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		change func(*PackInputs)
+	}{
+		{"raw", func(p *PackInputs) { p.LogVariant = "raw" }},
+		{"unspecified", func(p *PackInputs) { p.LogVariant = "" }},
+		{"standalone", func(p *PackInputs) { p.PushToSharedBranch = false }},
+		{"failed", func(p *PackInputs) { p.AgentFailed = true }},
+		{"parked", func(p *PackInputs) { p.AmendmentParkPending = true }},
+		{"opening", func(p *PackInputs) { p.PushAndOpenPR = true }},
+		{"fixup", func(p *PackInputs) { p.PushFixup = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := in
+			tc.change(&p)
+			want, _, err := PackBytes(p, events)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := PackWithChildPRBody(p, captured, string(red))
+			if err != nil || !bytes.Equal(got.Baseline, want) || got.Candidate != nil || got.Omitted != "ineligible" {
+				t.Fatal("ineligible variant did not keep baseline alone")
+			}
+		})
+	}
+	for name, body := range map[string]string{"blank": " \t\n", "invalid": "a\xff", "placeholder": "Opened by Fishhawk for run `example`"} {
+		t.Run(name, func(t *testing.T) {
+			got, err := PackWithChildPRBody(in, events, body)
+			if err != nil || got.Candidate != nil || got.Omitted != "invalid_body" || base64.StdEncoding.EncodeToString(got.Baseline) != value("baseline_gzip") {
+				t.Fatal("invalid input did not keep baseline alone")
+			}
+		})
+	}
+}
+
+func TestPack_ChildPRBodyBudget(t *testing.T) {
+	in := childPRInputs()
+	events := []agent.Event{blob("assistant", 1600, 1), blob("git_diff", 80, 2), blob("policy_event", 80, 3), blob("gate_evidence", 80, 4),
+		{Kind: "verify_run", Payload: agent.MakePayload(map[string]string{"output": strings.Repeat("v", 1200) + "verify-tail"})},
+		blob("tool", 80, 5), blob("tool", 80, 6), blob("tool", 80, 7), blob("tool", 80, 8)}
+	base, _, err := PackBytes(in, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := handoffJSONL(t, base)
+	// Build the trial independently. At one byte over total, an ordinary
+	// bounding pass would elide assistant to admit the optional record.
+	body := strings.Repeat("<", 350)
+	data, _ := json.Marshal(body)
+	event := fmt.Appendf(nil, `{"seq":11,"ts":"2026-11-27T12:00:00Z","kind":"child_pr_body","data":{"body":%s}}`, data)
+	lines[10] = event
+	before := append(bytes.Join(lines, []byte("\n")), '\n')
+	trailer := fmt.Appendf(nil, `{"seq":12,"ts":"2026-11-27T12:00:00Z","kind":"trailer","data":{"event_count":10,"content_hash":"%x"}}`, sha256.Sum256(before))
+	want := gzipLines(t, append(lines, trailer)...)
+	total := int64(len(before) + len(trailer) + 1)
+	for _, tc := range []struct {
+		name       string
+		line       int
+		total      int64
+		compressed int
+		reason     string
+	}{
+		{"exact", len(event), total, len(want), ""},
+		{"escaped", len(event) - 1, total, len(want), "line"},
+		{"rollover", len(event), total - 1, len(want), "total"},
+		{"trailer", len(event), int64(len(before)), len(want), "total"},
+		{"gzip", len(event), total, len(want) - 1, "compressed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lim := testLimits(tc.line, tc.total)
+			lim.maxCompressed = tc.compressed
+			var candidate, log bytes.Buffer
+			in.Log = &log
+			got, err := packChildPRBody(in, events, body, lim, &candidate)
+			if err != nil || !bytes.Equal(got.Baseline, base) || log.Len() != 0 {
+				t.Fatal("baseline evidence changed or displaced")
+			}
+			if got.Omitted != tc.reason || (tc.reason != "" && candidate.Len() != 0) || (tc.reason == "" && !bytes.Equal(candidate.Bytes(), want)) {
+				t.Fatalf("admission %q want %q, emitted %d bytes", got.Omitted, tc.reason, candidate.Len())
+			}
+		})
+	}
+}
+
+func TestPack_ChildPRBodyEvidence(t *testing.T) {
+	in := childPRInputs()
+	events := []agent.Event{blob("assistant", 1900, 1), {Kind: "verify_run", Payload: agent.MakePayload(map[string]string{"output": strings.Repeat("v", 1200) + "verify-tail"})}, blob("gate_evidence", 50, 3)}
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		elisions int
+	}{
+		{"displacement", 0, 0}, {"already_bounded", 2600, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in.Now = frozenNow()
+			lim := testLimits(2048, 1<<20)
+			if tc.elisions > 0 {
+				lim.maxTotal = tc.limit
+			}
+			_, lines, _, base := packAt(t, in, events, lim)
+			if (lines[0].Kind == KindEventElided) != (tc.elisions > 0) || !bytes.Contains(lines[1].Data, []byte("verify-tail")) {
+				t.Fatal("wrong baseline fixture")
+			}
+			if tc.elisions == 0 {
+				lim.maxTotal = int64(len(bytes.Join(handoffJSONL(t, base), []byte("\n"))) + 1)
+			}
+			var candidate, log bytes.Buffer
+			in.Now = frozenNow()
+			in.Log = &log
+			got, err := packChildPRBody(in, events, strings.Repeat("y", 600), lim, &candidate)
+			if err != nil || !bytes.Equal(got.Baseline, base) || candidate.Len() != 0 || got.Omitted != "total" || bytes.Count(log.Bytes(), []byte("bundle_event_elided")) != tc.elisions {
+				t.Fatal("trial displaced evidence or repeated baseline bounding")
+			}
+		})
+	}
+	t.Run("trailer_line", func(t *testing.T) {
+		// A real manifest is larger than this synthetic line. Exercise the
+		// independent finalizer bound with the trailer as the longest line.
+		b := packedBundle{manifest: &packedLine{body: []byte("{}")}, trailerTS: childPRInputs().Now()}
+		var w bytes.Buffer
+		if _, err := b.write(&w, testLimits(80, 1024)); !errors.Is(err, ErrLineTooLarge) || w.Len() != 0 {
+			t.Fatal("oversized trailer emitted")
+		}
+	})
+}
+
+func TestPack_ChildPRBodyRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lim  packLimits
+		want error
+	}{
+		{"required", testLimits(512, 1<<20), ErrLineTooLarge},
+		{"total", testLimits(2048, 800), ErrDecompressedTooLarge},
+		{"compressed", packLimits{maxLine: 2048, maxTotal: 1 << 20, maxCompressed: 10}, ErrTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var w bytes.Buffer
+			got, err := packChildPRBody(childPRInputs(), []agent.Event{blob("gate_evidence", 900, 2)}, "text", tc.lim, &w)
+			if !errors.Is(err, tc.want) || got.Baseline != nil || w.Len() != 0 {
+				t.Fatalf("lost baseline refusal %v, got %v", tc.want, err)
+			}
+		})
+	}
+	t.Run("write", func(t *testing.T) {
+		w := &failingWriter{budget: 1}
+		got, err := packChildPRBody(childPRInputs(), nil, "text", defaultPackLimits, w)
+		if err == nil || !strings.Contains(err.Error(), "disk full") || w.calls != 1 || w.wrote != 1 || got.Baseline != nil {
+			t.Fatal("non-size write failure swallowed")
+		}
+	})
+	for name, call := range map[string]int{"event_time": 4, "trailer_time": 5} {
+		t.Run(name, func(t *testing.T) {
+			in := childPRInputs()
+			n := 0
+			in.Now = func() time.Time {
+				n++
+				if n == call {
+					return time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+				}
+				return time.Unix(int64(n), 0).UTC()
+			}
+			got, err := PackWithChildPRBody(in, nil, "text")
+			if err == nil || !strings.Contains(err.Error(), "marshal line") || n != call || got.Baseline != nil || got.Candidate != nil {
+				t.Fatal("non-size time error swallowed or retried")
+			}
+		})
+	}
+}
+
+func TestPack_ChildPRBodyClock(t *testing.T) {
+	in := childPRInputs()
+	in.Now = frozenNow()
+	events := handoffEvents()
+	base, _, err := PackBytes(in, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Now = frozenNow()
+	got, err := PackWithChildPRBody(in, events, "text")
+	if err != nil || !bytes.Equal(got.Baseline, base) {
+		t.Fatal("trial changed baseline times")
+	}
+	left, right := handoffJSONL(t, base), handoffJSONL(t, got.Candidate)
+	if !reflect.DeepEqual(left[:3], right[:3]) || !bytes.Contains(right[3], []byte("09:30:06Z")) || !bytes.Contains(right[4], []byte("09:30:07Z")) {
+		t.Fatal("events repacked or trailer timestamp reused")
+	}
+}
+
+func TestPack_ChildPRBodyDeliveryVectors(t *testing.T) {
+	f := handoffFixture(t)
+	in := childPRInputs()
+	body, _ := redaction.RedactDefault([]byte(handoffSource()))
+	got, err := PackWithChildPRBody(in, handoffEvents(), string(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{"receipt": got.Candidate, "baseline_receipt": got.Baseline} {
+		want := fmt.Sprintf(`{"run_id":"%s","stage_id":"%s","variant":"redacted","content_hash":"%x","stage_state":"running"}`+"\n", in.RunID, in.StageID, sha256.Sum256(b))
+		var s string
+		if json.Unmarshal(f[name], &s) != nil || s != want {
+			t.Errorf("wrong 202 bytes for %s", name)
+		}
+	}
+	var capability map[string]any
+	if err := json.Unmarshal(f["capability"], &capability); err != nil {
+		t.Fatal(err)
+	}
+	const attempt = "2026-11-27T11:00:00Z"
+	optIn := map[string]any{"X-Fishhawk-Child-PR-Body": "v1"}
+	if !reflect.DeepEqual(capability, map[string]any{
+		"head_path":     "/v0/stages/" + in.StageID + "/prompt-render",
+		"head_request":  map[string]any{"X-Fishhawk-Child-PR-Body": "v1", "X-Fishhawk-Child-Run": in.RunID, "X-Fishhawk-Stage-Attempt": attempt},
+		"head_response": optIn, "prompt_request": optIn,
+		"prompt_fields": `{"stage_attempt":"` + attempt + `","supports_child_pr_body_status":true}`,
+	}) {
+		t.Fatal("capability vector changed")
+	}
+}
+
+func TestPack_ChildPRBodyContract(t *testing.T) {
+	if defaultPackLimits.maxLine != 16<<20 || defaultPackLimits.maxTotal != 256<<20 || defaultPackLimits.maxCompressed != 64<<20 || KindChildPRBody != "child_pr_body" {
+		t.Fatal("handoff limits or kind changed; update runner/internal/bundle/README.md, backend/internal/bundle/README.md and docs/ARCHITECTURE.md §5")
+	}
+}
+
+// Anchor the shared vector before any test can change the working directory.
+var pkgSrcDir = mustGetwd()
+
+func mustGetwd() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		panic(fmt.Sprintf("pkgSrcDir: os.Getwd: %v", err))
+	}
+	return dir
 }

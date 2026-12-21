@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -1630,5 +1632,612 @@ func TestShipPullRequest_FixupPushedOutcome_MarshalsPatchCoverageOutcome(t *test
 		if body := ship(t, other, "passed"); strings.Contains(string(body), "patch_coverage_outcome") {
 			t.Errorf("%s body carries patch_coverage_outcome; only fixup_pushed may: %s", other, body)
 		}
+	}
+}
+
+// childExchange runs both real upload loops. Its trace response is useful
+// only after the client's actual candidate request has been checked.
+func (v childVectors) childExchange(t *testing.T, args ShipPullRequestArgs, upload bool, retry int, baselineOnly ...bool) []byte {
+	t.Helper()
+	probes, posts := 0, 0
+	var got []byte
+	c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			probes++
+			v.probe(t, w, r, args.ChildPR.StageAttempt)
+			if retry == 2 && posts == 1 {
+				w.Header().Del(childPRHeader)
+			}
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		sig, _ := hex.DecodeString(r.Header.Get("X-Fishhawk-Signature"))
+		digest := sha256.Sum256(b)
+		if !ed25519.Verify(v.key.Public().(ed25519.PublicKey), digest[:], sig) || r.ContentLength != int64(len(b)) {
+			t.Error("wrong signature or content length")
+		}
+		if strings.HasSuffix(r.URL.Path, "/trace") {
+			if string(b) != string(v.Gzip) {
+				t.Error("trace not enriched")
+			}
+			w.WriteHeader(202)
+			_, _ = io.WriteString(w, v.Receipt)
+			return
+		}
+		posts++
+		if len(b) > 32768 {
+			t.Error("report exceeds envelope")
+		}
+		if posts == 1 && retry != 0 {
+			if string(b) != v.Reports["checkpoint"].JSON {
+				t.Error("pre-retry checkpoint mismatch")
+			}
+			w.WriteHeader(413)
+			return
+		}
+		got = b
+		_, _ = io.WriteString(w, "{}")
+	})
+	if upload {
+		if _, err := c.ShipTrace(t.Context(), v.trace(args.ChildPR)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.ShipPullRequest(t.Context(), args); err != nil {
+		t.Fatal(err)
+	}
+	want := posts
+	if upload {
+		want++
+	}
+	if !args.ChildPR.Supported || len(baselineOnly) > 0 && baselineOnly[0] {
+		want = 0
+	}
+	if probes != want {
+		t.Fatalf("probes=%d want %d", probes, want)
+	}
+	return got
+}
+
+func (v childVectors) checkpointArgs() ShipPullRequestArgs {
+	a := v.args()
+	a.Outcome, a.Category, a.Reason, a.ResumeKind = "failed", "B", "push failed", "push"
+	a.TreeSHA, a.PRTitle = v.Tree, "fix(runner): retain child text"
+	return a
+}
+
+func (v childVectors) compare(t *testing.T, name string, b []byte) {
+	t.Helper()
+	sum := sha256.Sum256(b)
+	if string(b) != v.Reports[name].JSON || hex.EncodeToString(ed25519.Sign(v.key, sum[:])) != v.Reports[name].Signature {
+		t.Fatalf("%s signed bytes differ (length %d want %d)", name, len(b), len(v.Reports[name].JSON))
+	}
+}
+
+func TestShipPullRequest_ChildPushFitMatrix(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"absent", "withheld", "recorded", "truncated", "omitted", "missing_comparison", "dropped_over_cap", "legacy", "resumed", "resume_after_retry", "resume_after_rearm"} {
+		t.Run(name, func(t *testing.T) {
+			a := v.args()
+			d := a.ChildPR
+			switch name {
+			case "absent":
+				d.Body = ""
+			case "withheld":
+				d.Withheld = true
+			case "recorded":
+				d.Body = "## Notes\r\nCafé <&>  "
+				d.Unavailable = true
+			case "omitted":
+				d.Unavailable = true
+			case "dropped_over_cap":
+				a.Branch = strings.Repeat("x", 31920)
+			case "legacy":
+				d.Supported = false
+			case "resumed", "resume_after_retry", "resume_after_rearm":
+				n := len(v.Body)
+				d.Resumed, d.StageAttempt, d.Body, d.PriorStatus, d.PriorBytes = true, v.B, v.Body[:8192], "truncated", &n
+				if name == "resume_after_retry" {
+					d.Body, d.PriorStatus = "", "dropped_over_cap"
+				}
+				if name == "resume_after_rearm" {
+					d.StageAttempt = v.C
+				}
+			}
+			got := v.childExchange(t, a, name == "truncated" || name == "dropped_over_cap", 0)
+			v.compare(t, name, got)
+			if name == "absent" {
+				b, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../../testdata/wire/child_push_absent.json"))
+				if err != nil || string(b) != string(got) {
+					t.Fatal("absent standalone bytes changed")
+				}
+			}
+			if name != "legacy" && d.Fit.Status == "" {
+				t.Fatal("missing fit result")
+			}
+		})
+	}
+	room := 8192 - len(v.Cut)
+	for _, tc := range []struct{ name, body, want, status string }{
+		{"blank", " \t\r\n", "", "absent"},
+		{"invalid", string([]byte{0xff}), "", "withheld"},
+		{"exact", strings.Repeat("a", 8192), strings.Repeat("a", 8192), "recorded"},
+		{"rune", strings.Repeat("a", room-1) + "🐟" + strings.Repeat("z", 512), strings.Repeat("a", room-1) + v.Cut, "truncated"},
+		{"close", strings.Repeat("a", room-3) + "#1234" + strings.Repeat("z", 512), strings.Repeat("a", room-3) + v.Cut, "truncated"},
+		{"newline", strings.Repeat("a", room-512) + "\n" + strings.Repeat("z", 1024), strings.Repeat("a", room-512) + v.Cut, "truncated"},
+		{"escape", strings.Repeat("<", 8192), "", "truncated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := v.args()
+			a.ChildPR.Body = tc.body
+			got := v.childExchange(t, a, false, 0)
+			var m pullRequestChildPushBody
+			if err := json.Unmarshal(got, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m.PRBodyStatus != tc.status || !utf8.Valid(got) {
+				t.Fatal("bad disposition or UTF-8")
+			}
+			if tc.name == "escape" {
+				if len(got) < 32763 || !strings.HasSuffix(m.Body, v.Cut) {
+					t.Fatal("escaped cut not maximal")
+				}
+			} else if m.Body != tc.want {
+				t.Fatal("retained text or cut boundary changed")
+			}
+		})
+	}
+}
+
+func TestShipPullRequest_ChildPushDropReason(t *testing.T) {
+	v := childMatrix(t)
+	a := v.args()
+	a.Branch = strings.Repeat("p", 31700)
+	a.ChildPR.Body = strings.Repeat("<", 8192)
+	// Independent construction proves both sides of the 512-byte floor.
+	meta := map[string]any{"outcome": "pushed", "branch": a.Branch, "head_sha": v.Head, "base_sha": v.Base, "files_changed_count": 1, "pr_body_status": "dropped_over_cap", "pr_body_raw_bytes": 8192, "pr_body_copy": "unknown", "pr_body_run_id": v.Run, "pr_body_stage_id": v.Stage, "pr_body_report_attempt": v.A}
+	b, _ := json.Marshal(meta)
+	meta["body"] = strings.Repeat("<", 512) + v.Cut
+	meta["pr_body_status"] = "truncated"
+	floor, _ := json.Marshal(meta)
+	if len(b) > 32268 || len(floor) <= 32768 {
+		t.Fatal("bad drop fixture")
+	}
+	got := v.childExchange(t, a, false, 0)
+	var m map[string]any
+	if err := json.Unmarshal(got, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["body"]; ok || m["pr_body_status"] != "dropped_over_cap" || m["pr_body_raw_bytes"] != float64(8192) {
+		t.Fatal("signed delivery lost dropped_over_cap reason or count")
+	}
+}
+
+func TestShipPullRequest_ChildCheckpointFit(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"checkpoint", "checkpoint_omitted", "aggressive_retry", "legacy_retry", "rearm", "escaped", "drop", "withheld", "refit"} {
+		t.Run(name, func(t *testing.T) {
+			a := v.checkpointArgs()
+			d := a.ChildPR
+			retry := 0
+			switch name {
+			case "checkpoint_omitted":
+				d.Unavailable = true
+			case "aggressive_retry":
+				retry = 1
+			case "legacy_retry":
+				retry = 2
+			case "rearm":
+				n := len(v.Body)
+				d.Resumed, d.StageAttempt, d.Body, d.PriorStatus, d.PriorBytes = true, v.B, v.Body[:8192], "truncated", &n
+			case "refit":
+				// A one-byte longer disposition crosses an exact fit.
+				d.Body = strings.Repeat("<", 8000)
+				a.Branch += "xxx"
+			case "escaped":
+				d.Body = strings.Repeat("<", 8000)
+			case "drop":
+				a.Branch = strings.Repeat("y", 31700)
+				d.Body = strings.Repeat("<", 8000)
+			case "withheld":
+				d.Withheld = true
+			}
+			got := v.childExchange(t, a, name == "checkpoint" || retry != 0, retry)
+			switch name {
+			case "escaped", "drop", "withheld", "refit":
+				var m pullRequestFailureBody
+				if err := json.Unmarshal(got, &m); err != nil {
+					t.Fatal(err)
+				}
+				if m.ResumeKind != "push" || m.VerifiedTreeSHA != v.Tree {
+					t.Fatal("lost mandatory checkpoint")
+				}
+				if (name == "escaped" || name == "refit") && (m.PRBodyStatus != "truncated" || !strings.HasSuffix(m.PRBody, v.Legacy) || len(got) < 32763) {
+					t.Fatal("escaped checkpoint cut lost")
+				}
+				if name == "refit" && d.Fit.Status != "truncated" {
+					t.Fatal("refit result lost")
+				}
+				if name == "drop" && (m.PRBodyStatus != "dropped_over_cap" || m.PRBody != "" || *m.PRBodyRawBytes != 8000) {
+					t.Fatal("checkpoint drop lost")
+				}
+				if name == "withheld" && (m.PRBodyStatus != "withheld" || m.PRBody != "" || m.PRBodyRawBytes != nil) {
+					t.Fatal("invented withheld details")
+				}
+			default:
+				v.compare(t, name, got)
+			}
+		})
+	}
+}
+
+func TestShipPullRequest_ChildPushStatusCompatibility(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"old", "unknown", "last", "invalidJSON", "baseline400", "wrongCode", "unrelated", "otherField", "unsigned", "exhausted", "lost", "upgrade", "downgrade", "checkpoint", "resume", "rearm", "fixup_pushed", "fixup_no_changes", "conflict_resolution_pushed", "ordinary", "artifact", "redirect"} {
+		t.Run(name, func(t *testing.T) {
+			a := v.args()
+			wantPosts, wantProbes := 1, 1
+			const unknown = `{"error":{"code":"pull_request_invalid","details":{"error":"json: unknown field \"pr_body_status\""}}}`
+			rejected := ""
+			success := true
+			switch name {
+			case "old":
+				a.ChildPR.Supported = false
+				wantProbes = 0
+			case "unknown":
+				wantPosts = 2
+				rejected = unknown
+			case "unrelated":
+				success = false
+				rejected = `{"error":{"code":"pull_request_invalid"}}`
+			case "otherField":
+				success = false
+				rejected = strings.Replace(unknown, "pr_body_status", "pr_body_fallback_reason", 1)
+			case "baseline400":
+				a.ChildPR.Supported = false
+				wantProbes = 0
+				rejected = unknown
+				success = false
+			case "invalidJSON":
+				rejected = unknown + "{"
+				success = false
+			case "last":
+				wantPosts, wantProbes = 2, 2
+				success = false
+			case "wrongCode":
+				success = false
+				rejected = strings.Replace(unknown, "pull_request_invalid", "other", 1)
+			case "unsigned", "redirect":
+				success = false
+			case "exhausted", "lost", "upgrade", "downgrade", "checkpoint", "resume", "rearm":
+				wantPosts, wantProbes = 2, 2
+				if name == "checkpoint" || name == "rearm" {
+					a = v.checkpointArgs()
+				}
+				if name == "resume" || name == "rearm" {
+					a.ChildPR.Resumed = true
+					a.ChildPR.Body = v.Body[:8192]
+					a.ChildPR.StageAttempt = v.B
+				}
+				success = name != "exhausted"
+			case "artifact":
+				a.Outcome = ""
+				a.Body = []byte(`{"title":"pr"}`)
+				wantProbes = 0
+			case "ordinary":
+				a.Outcome = "failed"
+				a.Reason = "failed"
+				a.Category = "B"
+				wantProbes = 0
+			default:
+				a.Outcome = name
+				wantProbes = 0
+			}
+			probes, posts, hops := 0, 0, 0
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/next" {
+					hops++
+					return
+				}
+				if r.Method == "HEAD" {
+					probes++
+					v.probe(t, w, r, a.ChildPR.StageAttempt)
+					if (name == "upgrade" && probes == 1) || (probes == 2 && name != "upgrade" && name != "last") {
+						w.Header().Del(childPRHeader)
+						if name == "lost" {
+							w.WriteHeader(409)
+						}
+					}
+					return
+				}
+				posts++
+				b, _ := io.ReadAll(r.Body)
+				sig, _ := hex.DecodeString(r.Header.Get("X-Fishhawk-Signature"))
+				sum := sha256.Sum256(b)
+				if !ed25519.Verify(v.key.Public().(ed25519.PublicKey), sum[:], sig) || r.ContentLength != int64(len(b)) {
+					t.Error("retry signature or length changed")
+				}
+				enriched := name == "last" || wantProbes > 0 && ((posts == 1) != (name == "upgrade"))
+				if strings.Contains(string(b), `"pr_body_status"`) != enriched {
+					t.Error("wrong report version")
+				}
+				if !enriched {
+					var legacy struct {
+						Outcome, Branch, Title, Body, Category, Reason string
+						Head                                           string `json:"head_sha"`
+						Base                                           string `json:"base_sha"`
+						Tree                                           string `json:"verified_tree_sha"`
+						Kind                                           string `json:"resume_kind"`
+						Count                                          int    `json:"files_changed_count"`
+					}
+					dec := json.NewDecoder(strings.NewReader(string(b)))
+					dec.DisallowUnknownFields()
+					if err := dec.Decode(&legacy); err != nil {
+						t.Error("strict old peer rejected baseline")
+					}
+					if a.Outcome == "pushed" && string(b) != v.Reports["legacy"].JSON {
+						t.Error("legacy bytes changed")
+					}
+				}
+				if posts == 1 {
+					switch name {
+					case "lost":
+						panic(http.ErrAbortHandler)
+					case "upgrade", "downgrade", "checkpoint", "resume", "rearm", "exhausted", "last":
+						w.WriteHeader(503)
+						return
+					case "unsigned":
+						w.WriteHeader(401)
+						return
+					case "redirect":
+						http.Redirect(w, r, "/next", http.StatusTemporaryRedirect)
+						return
+					}
+					if rejected != "" {
+						w.WriteHeader(400)
+						_, _ = io.WriteString(w, rejected)
+						return
+					}
+				}
+				if name == "last" {
+					w.WriteHeader(400)
+					_, _ = io.WriteString(w, unknown)
+					return
+				}
+				if name == "exhausted" {
+					w.WriteHeader(503)
+					return
+				}
+				_, _ = io.WriteString(w, "{}")
+			})
+			_, err := c.ShipPullRequest(t.Context(), a)
+			if (err == nil) != success || posts != wantPosts || probes != wantProbes || hops != 0 {
+				t.Fatalf("delivery success=%t requests=%d probes=%d hops=%d", err == nil, posts, probes, hops)
+			}
+			if name == "last" && (err == nil || !strings.Contains(err.Error(), "pull_request_invalid") || strings.Contains(err.Error(), "exhausted retries")) {
+				t.Fatal("lost final invalid response")
+			}
+			if name == "unsigned" && !errors.Is(err, ErrSignatureRejected) {
+				t.Fatal("signature rejection changed")
+			}
+		})
+	}
+}
+
+func TestShipPullRequest_ChildMetadataBudget(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"proof", "copy", "count", "prior", "coordinates", "checkpoint", "obligation", "exactEnvelope", "marker"} {
+		t.Run(name, func(t *testing.T) {
+			a := v.args()
+			var meta map[string]any
+			if err := json.Unmarshal([]byte(v.Reports["dropped_over_cap"].JSON), &meta); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{"pr_body_trace_attempt", "pr_body_bundle_sha256", "pr_body_sha256"} {
+				delete(meta, k)
+			}
+			meta["pr_body_copy"] = "unknown"
+			switch name {
+			case "copy", "count", "prior", "coordinates":
+				delete(meta, "pr_body_copy")
+			case "checkpoint", "obligation", "marker":
+				a = v.checkpointArgs()
+				a.ChildPR.Body = strings.Repeat("<", 8192)
+				if name == "marker" {
+					a.ChildPR.Body = strings.Repeat("x", 8080) + strings.Repeat("<", 112)
+					a.Branch = strings.Repeat("y", 23487)
+				} else {
+					a.Branch = strings.Repeat("y", 32300)
+					if name == "obligation" {
+						a.ReviewObligation = &ReviewObligation{SupplementalScopeExemptions: []ScopeExemption{{Path: strings.Repeat("z", 900)}}}
+					}
+				}
+			case "exactEnvelope":
+				a.ChildPR.Body = "y"
+				meta["pr_body_status"] = "recorded"
+				meta["body"] = "y"
+				meta["pr_body_raw_bytes"] = 1
+			}
+			if name == "count" || name == "prior" || name == "coordinates" {
+				delete(meta, "pr_body_raw_bytes")
+			}
+			if name == "prior" {
+				a.ChildPR.Resumed = true
+				a.ChildPR.PriorStatus = "truncated"
+				meta["pr_body_resumed"] = true
+			}
+			if name == "coordinates" {
+				for k := range meta {
+					if strings.HasPrefix(k, "pr_body_") {
+						delete(meta, k)
+					}
+				}
+			}
+			if a.Outcome == "pushed" {
+				meta["branch"] = ""
+				b, _ := json.Marshal(meta)
+				a.Branch = strings.Repeat("p", 32768-len(b))
+			}
+			got := v.childExchange(t, a, name == "proof", 0, name == "coordinates" || name == "obligation")
+			var sent map[string]any
+			if err := json.Unmarshal(got, &sent); err != nil {
+				t.Fatal(err)
+			}
+			if a.Outcome == "pushed" {
+				meta["branch"] = a.Branch
+				expected, _ := json.Marshal(meta)
+				actual, _ := json.Marshal(sent)
+				if string(expected) != string(actual) || len(got) != 32768 {
+					t.Fatalf("metadata rung or exact budget changed, length %d", len(got))
+				}
+			} else if name == "obligation" {
+				if sent["resume_kind"] != nil || sent["branch"] != nil || sent["pr_body_status"] != nil {
+					t.Fatal("checkpoint regained without review")
+				}
+			} else if name == "marker" {
+				text, _ := sent["body"].(string)
+				if len(text) != 8192 || !strings.HasSuffix(text, v.Legacy) {
+					t.Fatalf("checkpoint marker outside clamp length=%d", len(text))
+				}
+			} else if sent["resume_kind"] != "push" || sent["reason"] == "" || sent["verified_tree_sha"] != v.Tree || sent["pr_body_status"] != "dropped_over_cap" {
+				t.Fatal("metadata displaced checkpoint")
+			}
+		})
+	}
+}
+
+// Keep the failure reason mandatory even when a metadata-rich checkpoint
+// fits the wire cap only by emptying it. The baseline has room for both.
+func TestChildCheckpointReason(t *testing.T) {
+	v := childMatrix(t)
+	a := v.checkpointArgs()
+	a.ChildPR.Body = ""
+	a.PRBody, a.PRTitle, a.Reason = "", "", "x"
+	empty := map[string]any{
+		"outcome": "failed", "category": "B", "reason": "", "branch": "",
+		"head_sha": v.Head, "base_sha": v.Base, "verified_tree_sha": v.Tree, "resume_kind": "push",
+		"pr_body_status": "absent", "pr_body_raw_bytes": 0, "pr_body_report_attempt": v.A,
+		"pr_body_run_id": v.Run, "pr_body_stage_id": v.Stage,
+	}
+	b, _ := json.Marshal(empty)
+	a.Branch = strings.Repeat("z", 32768-len(b))
+	got := v.childExchange(t, a, false, 0)
+	var p pullRequestFailureBody
+	if err := json.Unmarshal(got, &p); err != nil || p.Reason != "x" || p.PRBodyStatus != "absent" || p.PRBodyRawBytes != nil || p.Branch != a.Branch {
+		t.Fatal("optional count displaced failure reason or coordinates")
+	}
+}
+
+// A stricter previous controller can stop at any one of these keys. Only
+// retry its precise decoder refusal, with the original signed shape.
+func TestChildReportFieldFallback(t *testing.T) {
+	v := childMatrix(t)
+	for _, field := range []string{"pr_body_status", "pr_body_raw_bytes", "pr_body_copy", "pr_body_prior_status", "pr_body_prior_bytes", "pr_body_run_id", "pr_body_stage_id", "pr_body_report_attempt", "pr_body_trace_attempt", "pr_body_bundle_sha256", "pr_body_sha256", "pr_body_resumed"} {
+		t.Run(field, func(t *testing.T) {
+			a := v.args()
+			posts, heads := 0, 0
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					heads++
+					v.probe(t, w, r, v.A)
+					return
+				}
+				posts++
+				data, _ := io.ReadAll(r.Body)
+				if posts == 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "pull_request_invalid", "details": map[string]string{"error": fmt.Sprintf("json: unknown field %q", field)}}})
+					return
+				}
+				if string(data) != v.Reports["legacy"].JSON || r.Header.Get("X-Fishhawk-Signature") != v.Reports["legacy"].Signature {
+					t.Error("retry did not restore legacy bytes and signature")
+				}
+				_, _ = io.WriteString(w, "{}")
+			})
+			a.ChildPR.Fit.Status = "prior"
+			_, err := c.ShipPullRequest(t.Context(), a)
+			if err != nil || posts != 2 || heads != 1 || a.ChildPR.Fit.Status != "" {
+				t.Fatal("failed to fall back once without retaining prior fit")
+			}
+		})
+	}
+}
+
+func TestChildBlankCount(t *testing.T) {
+	v := childMatrix(t)
+	a := v.args()
+	a.ChildPR.Body = " \t\r\n"
+	got := v.childExchange(t, a, false, 0)
+	var m map[string]any
+	if err := json.Unmarshal(got, &m); err != nil || m["pr_body_raw_bytes"] != float64(0) || m["pr_body_copy"] != nil || m["body"] != nil {
+		t.Fatal("empty handoff not encoded as known zero without copy")
+	}
+}
+
+func TestChildResumeWhitespacePrefix(t *testing.T) {
+	v := childMatrix(t)
+	a := v.checkpointArgs()
+	held := strings.Repeat(" ", MaxHeldCommitPRBodyBytes)
+	a.ChildPR.Body = held + "tail"
+	var cp pullRequestFailureBody
+	if err := json.Unmarshal(v.childExchange(t, a, false, 0), &cp); err != nil || cp.PRBody != held || cp.PRBodyStatus != "truncated" {
+		t.Fatal("checkpoint lost raw prefix")
+	}
+	b := v.args()
+	b.ChildPR.Resumed, b.ChildPR.Body, b.ChildPR.StageAttempt = true, cp.PRBody, v.B
+	b.ChildPR.PriorStatus, b.ChildPR.PriorBytes = cp.PRBodyStatus, cp.PRBodyRawBytes
+	var push pullRequestChildPushBody
+	if err := json.Unmarshal(v.childExchange(t, b, false, 0), &push); err != nil || push.Body != held || push.PRBodyStatus != "recorded" || push.PRBodyRawBytes == nil || *push.PRBodyRawBytes != len(held) || push.PRBodyPriorStatus != "truncated" {
+		t.Fatal("resume discarded held whitespace or prior loss")
+	}
+}
+
+func TestChildCheckpointDispositionCycle(t *testing.T) {
+	a := childMatrix(t).checkpointArgs()
+	p := pullRequestFailureBody{Outcome: a.Outcome, Category: a.Category, Branch: a.Branch, HeadSHA: a.HeadSHA, BaseSHA: a.BaseSHA, VerifiedTreeSHA: a.TreeSHA, ResumeKind: a.ResumeKind,
+		Reason: strings.Repeat("x", 2967) + "<" + strings.Repeat("x", 2032)}
+	// The recorded envelope overflows by 903 bytes. Cutting the reason
+	// to 4097 retains the escape, but cutting to 4096 removes it.
+	a.ChildPR.Body = strings.Repeat("<", 4600)
+	m, raw := newChildReport(a)
+	m.checkpoint(&p)
+	p.PRBody = raw
+	b, _ := json.Marshal(p)
+	padding := MaxPullRequestReportBytes + 903 - len(b)
+	a.ChildPR.Body += strings.Repeat("x", padding)
+	got, fit := fitChildCheckpoint(a, p, false)
+	var out pullRequestFailureBody
+	if err := json.Unmarshal(got, &out); err != nil || len(got) > MaxPullRequestReportBytes || out.Reason == "" || out.VerifiedTreeSHA != a.TreeSHA || out.PRBodyStatus != fit.Status || (fit.Status == "recorded") != (out.PRBody == a.ChildPR.Body) {
+		t.Fatal("inconsistent checkpoint after reason refit")
+	}
+}
+
+func TestChildProbeCredential(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"present", "empty", "missing"} {
+		t.Run(name, func(t *testing.T) {
+			d := v.args().ChildPR
+			var want string
+			switch name {
+			case "present":
+				d.ProbeToken = func() string { return "run-token" }
+				want = "Bearer run-token"
+			case "empty":
+				d.ProbeToken = func() string { return "" }
+			}
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != want {
+					t.Error("probe did not use the available run credential")
+				}
+				if want == "" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				v.probe(t, w, r, d.StageAttempt)
+			})
+			if c.childSupported(t.Context(), v.Run, v.Stage, d) != (want != "") {
+				t.Fatal("unexpected authenticated probe result")
+			}
+		})
 	}
 }

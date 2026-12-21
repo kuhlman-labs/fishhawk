@@ -42,9 +42,7 @@ type config struct {
 
 	// handoff is set at runtime (not a flag), in run() after parseFlags: the
 	// per-stage memo of the agent's delete-after-read /tmp handoffs (#2840),
-	// armed immediately before the FIRST openPRAndShipArtifact call of an
-	// implement stage and nil everywhere else. Same runtime-set idiom as
-	// agentBinary/agentVersion above.
+	// armed before packing for capable children and at PR time otherwise.
 	//
 	// config is copied BY VALUE into nearly every callee (runVerifyFixLoop
 	// takes *config since #3434 so its mid-loop re-fold writes back), but
@@ -55,6 +53,12 @@ type config struct {
 	// args directly. A nil handoff is a pure load (agentHandoff's methods are
 	// nil-tolerant), so every un-armed path behaves exactly as before.
 	handoff *agentHandoff
+
+	// Runtime only. Keep the upload receipt independent of pushCheckpoint:
+	// either failure arm may replace that struct, including after a conflict.
+	childPrompt childPRPrompt
+	childPR     *upload.ChildPRDelivery
+	childBundle []byte
 
 	// stageAttempt, heldReviewObligation and backendSupportsReviewObligation are
 	// set at runtime (not flags), in run() after the prompt fetch (ADR-140 (#5047)

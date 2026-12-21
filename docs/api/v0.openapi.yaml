@@ -11056,10 +11056,8 @@ components:
       type: object
       description: |
         Wire shape the runner POSTs to /v0/runs/{run_id}/pull-request.
-        Stored verbatim as the artifact's content; v0 doesn't carry a
-        schema_version because the field shape isn't yet schema-stable.
-
-        Has four variants (#742, #771, #794):
+        Only a PR artifact is stored verbatim. Report variants have no PR
+        artifact. The following common variants share this schema.
 
         - **Success** (default): `outcome` is absent. The PR fields
           (`pr_number`, `pr_url`, `branch`, `head_sha`, `base_sha`,
@@ -11099,7 +11097,24 @@ components:
           `apply_path` field (#1165/#1213) records whether the fix-up collapsed
           to a deterministic git-apply of the routed concerns' suggested
           patches or fell back to the agent.
-      required: [pr_number, pr_url, branch, head_sha, base_sha, title, files_changed_count]
+      allOf:
+        - if:
+            properties: { outcome: false }
+          then:
+            properties: { pr_number: {}, pr_url: {}, branch: {}, head_sha: {}, base_sha: {}, title: {}, files_changed_count: {} }
+            required: [pr_number, pr_url, branch, head_sha, base_sha, title, files_changed_count]
+        - if:
+            required: [outcome]
+            properties: { outcome: { const: pushed } }
+          then:
+            properties: { branch: {}, head_sha: {}, base_sha: {} }
+            required: [branch, head_sha, base_sha]
+        - if:
+            required: [outcome]
+            properties: { outcome: { const: failed } }
+          then:
+            properties: { category: {}, reason: {} }
+            required: [category, reason]
       properties:
         pr_number:
           type: integer
@@ -11114,16 +11129,19 @@ components:
           example: fishhawk/run-aaa/stage-bbb
         head_sha:
           type: string
-          example: 1111111111111111111111111111111111111111
+          example: "1111111111111111111111111111111111111111"
         base_sha:
           type: string
-          example: 2222222222222222222222222222222222222222
+          example: "2222222222222222222222222222222222222222"
         title:
           type: string
           example: "Fishhawk: implement stage 22222222"
         body:
           type: string
-          description: Optional PR body (markdown).
+          description: |
+            Optional Markdown. On a child push or its push checkpoint this
+            is the bounded, footer-free handoff. Absent on a size drop,
+            missing text or withheld source. See pr_body_status.
         files_changed_count:
           type: integer
           minimum: 0
@@ -11567,6 +11585,56 @@ components:
             (not even the legacy `push_checkpoint`, which has no kind
             discriminator), so the retry fails safe to a full agent re-run —
             never a 400.
+        pr_body_status:
+          type: string
+          enum: [absent, withheld, recorded, truncated, dropped_over_cap]
+          description: |
+            ADR-174 child implement only, on pushed or failed with resume_kind
+            push. Empty or missing, rejected or unsafe, complete current
+            input, cut, or dropped for size respectively. A resumed input
+            can itself be a fragment. All pr_body_* fields below through
+            pr_body_resumed are optional extensions of only those two reports.
+        pr_body_raw_bytes:
+          type: integer
+          minimum: 0
+          description: UTF-8 bytes before this fit. Zero is known empty. Omitted when unknown or withheld.
+        pr_body_copy:
+          type: string
+          enum: [matched, unavailable, unknown]
+          description: Independent copy claim. Only matched carries the three comparison fields. Recovery still requires an authorized live comparison.
+        pr_body_prior_status:
+          type: string
+          enum: [absent, withheld, recorded, truncated, dropped_over_cap]
+          description: Effective loss of the served checkpoint before this fit, when known.
+        pr_body_prior_bytes:
+          type: integer
+          minimum: 0
+          description: Original byte count from the served checkpoint when known.
+        pr_body_run_id:
+          type: string
+          format: uuid
+          description: Private signed child run coordinate.
+        pr_body_stage_id:
+          type: string
+          format: uuid
+          description: Private signed implement stage coordinate.
+        pr_body_report_attempt:
+          type: string
+          description: Private stage_attempt from this dispatch.
+        pr_body_trace_attempt:
+          type: string
+          description: Private originating redacted upload dispatch, only for a match.
+        pr_body_bundle_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Private expected SHA-256 of the confirmed compressed bytes.
+        pr_body_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Private SHA-256 of complete redacted UTF-8 before fitting or JSON escaping, preserving line endings.
+        pr_body_resumed:
+          type: boolean
+          description: Request server-side continuity from the exact checkpoint served on this dispatch. The runner receives no private comparison values.
         pr_body_fallback_reason:
           type: string
           enum:
@@ -30923,6 +30991,14 @@ paths:
       tags: [stages]
       parameters:
         - { name: stage_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+        - name: X-Fishhawk-Child-PR-Body
+          in: header
+          schema: { type: string, enum: [v1] }
+          description: |
+            Request exact child push checkpoint text without issue fallback
+            or closing rewrite. Requires both push-resume and child-push-resume
+            in X-Fishhawk-Runner-Capabilities. Only signed dispatch binds a
+            checkpoint. This opt-in alone never confirms controller support.
         - in: header
           name: X-Fishhawk-Signature
           required: true
@@ -31766,6 +31842,17 @@ paths:
                       sends the park report ONLY when it saw this; against an
                       older backend it keeps the pre-#5412 path, and a pass that
                       hit the wait-poll bound fails rather than parks.
+                  supports_child_pr_body_status:
+                    type: boolean
+                    description: True on implement responses from a supporting build. Also require a positive uncached HEAD immediately before each enriched delivery.
+                  held_commit_pr_body_status:
+                    type: string
+                    enum: [absent, withheld, recorded, truncated, dropped_over_cap]
+                    description: Effective child checkpoint disposition with v1 opt-in. Missing means unknown completeness.
+                  held_commit_pr_body_raw_bytes:
+                    type: integer
+                    minimum: 0
+                    description: Known original UTF-8 size for that checkpoint, including zero.
                   supports_patch_coverage_outcome:
                     type: boolean
                     description: |
@@ -31793,6 +31880,8 @@ paths:
                   held_commit_pr_title:
                     type: string
                     description: |
+                      A v1 child push resume returns the exact checkpoint field
+                      or omits it when empty. Other deliveries use this ladder.
                       The pull-request TITLE the resumed runner opens with
                       (#2570). Served ONLY alongside the held-commit fields
                       above, on EVERY resume kind. Resolved in order: the
@@ -31811,6 +31900,8 @@ paths:
                   held_commit_pr_body:
                     type: string
                     description: |
+                      A v1 child push resume returns the exact checkpoint field
+                      or omits it when empty. Other deliveries use this ladder.
                       The pull-request BODY the resumed runner opens with
                       (#2570), resolved per-field and independently of
                       `held_commit_pr_title` — a recovered title is never
@@ -31935,6 +32026,37 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
 
   /v0/stages/{stage_id}/prompt-render:
+    head:
+      operationId: probeChildPRBody
+      summary: Check child PR handoff support for one dispatch
+      tags: [stages]
+      description: |
+        Uses the existing prompt preview read policy and runnable-state
+        checks. No prompt construction or transition. The request identifies
+        a dispatch and confers no access. Use no-cache, no-store on every
+        delivery, including retries. Only a 200 with a single v1 echo for
+        this dispatched or running child implement attempt is positive.
+        Missing, denied, stale or uncertain support selects legacy bytes.
+      parameters:
+        - { name: stage_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+        - { name: X-Fishhawk-Child-PR-Body, in: header, schema: { type: string, enum: [v1] } }
+        - { name: X-Fishhawk-Child-Run, in: header, schema: { type: string, format: uuid } }
+        - { name: X-Fishhawk-Stage-Attempt, in: header, schema: { type: string }, description: Exact stage_attempt from the signed prompt. Never put it in the URL. }
+      responses:
+        '200':
+          description: No body. An absent echo means support is unconfirmed.
+          headers:
+            X-Fishhawk-Child-PR-Body:
+              schema: { type: string, enum: [v1] }
+            Cache-Control:
+              schema: { type: string }
+              description: Private, no-store.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { description: Stage or run lookup failed. }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
     get:
       operationId: getStagePromptRender
       summary: Fetch the constructed prompt for a stage (SPA-readable)
@@ -31951,6 +32073,18 @@ paths:
       tags: [stages]
       parameters:
         - { name: stage_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+        - name: X-Fishhawk-Child-PR-Body
+          in: header
+          schema: { type: string, enum: [v1] }
+          description: |
+            Request exact child push checkpoint text without issue fallback
+            or closing rewrite. Requires both push-resume and child-push-resume
+            in X-Fishhawk-Runner-Capabilities. Only signed dispatch binds a
+            checkpoint. This opt-in alone never confirms controller support.
+        - name: X-Fishhawk-Runner-Capabilities
+          in: header
+          schema: { type: string }
+          description: Same comma-separated capability tokens as getStagePrompt for previewing a held dispatch.
       responses:
         '200':
           description: Constructed prompt for the stage.
@@ -32349,6 +32483,17 @@ paths:
                   supports_amendment_park:
                     type: boolean
                     description: The BACKEND half of the #5412 amendment-park capability, `true` on every implement-stage response from a build that holds an `amendment_park_pending` trace and accepts the `amendment_park` /pull-request outcome. It describes the build, not a per-run decision.
+                  supports_child_pr_body_status:
+                    type: boolean
+                    description: True on implement responses from a supporting build. Also require a positive uncached HEAD immediately before each enriched delivery.
+                  held_commit_pr_body_status:
+                    type: string
+                    enum: [absent, withheld, recorded, truncated, dropped_over_cap]
+                    description: Effective child checkpoint disposition with v1 opt-in. Missing means unknown completeness.
+                  held_commit_pr_body_raw_bytes:
+                    type: integer
+                    minimum: 0
+                    description: Known original UTF-8 size for that checkpoint, including zero.
                   supports_patch_coverage_outcome:
                     type: boolean
                     description: The BACKEND half of the #5825 patch-coverage outcome capability, `true` on every implement-stage response from a build that declares and records `patch_coverage_outcome` on the /pull-request body. It describes the build, not a per-run decision.
@@ -32360,10 +32505,14 @@ paths:
                   held_commit_pr_title:
                     type: string
                     description: |
+                      A v1 child push resume returns the exact checkpoint field
+                      or omits it when empty. Other deliveries use this ladder.
                       The pull-request title the resumed runner opens with (#2570), served only alongside the held-commit fields on every resume kind. Resolved from the agent-authored title captured at park/checkpoint time (park row, else the newest `scope_completeness_parked` audit `pr_title`), else a Conventional-Commits title synthesized from the run's cached issue context. Absent when neither resolves — the runner then keeps its `chore: fishhawk implement stage <id>` placeholder. Unrecoverable PR text never withholds the resume.
                   held_commit_pr_body:
                     type: string
                     description: |
+                      A v1 child push resume returns the exact checkpoint field
+                      or omits it when empty. Other deliveries use this ladder.
                       The pull-request body the resumed runner opens with (#2570), resolved independently of `held_commit_pr_title` so a recovered title is not discarded because the body was empty. Falls back to a body naming the triggering issue and stating the agent did not re-run. For a full delivery (the approved plan declares no `delivery`, or `delivery: full`) a `Closes #<number>` line is appended unless the body already carries an ACTIVE closing reference to that issue (a closing keyword immediately preceding the exact `#<number>`, outside any code span or fenced code block). For a partial delivery (`delivery: partial`, E83.52 / #4085) every active closing reference to the issue is rewritten to `Refs #<number>` and a `Refs #<number>` line is appended unless an active one is already present, so the merge does not close the issue. Excludes the Fishhawk attribution footer, which the opening runner appends exactly once.
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -32467,10 +32616,21 @@ paths:
         line-by-line to render the agent transcript (#218).
 
         The bundle's first line is the manifest (agent, model,
-        agent_failed flag); middle lines are one captured agent
-        event each; last line is the trailer with event count + a
-        sha256 of the preceding lines (truncation detector). Schema
-        is ADR-007 (#71).
+        agent_failed flag). Events include runner records. The trailer
+        count and hash check the preceding framed lines (ADR-007).
+        ADR-174 permits one complete child_pr_body event, including a
+        superseded or unpublished draft. Redaction can miss sensitive data.
+
+        Only a 200 with both trace and child push evidence visibility,
+        protected chain access (read:audit or eligible session) and no
+        run-bound subject can carry comparison headers. Disable automatic
+        decompression to hash the exact returned gzip bytes. Require verified,
+        agreement with both the actual and expected bundle hashes, valid
+        framing and trailer, and agreement of SHA-256 of the unique decoded
+        child_pr_body.data.body UTF-8 with the expected body hash. Preserve
+        whitespace and line endings. Missing proof cannot authenticate a
+        draft. Replacement can return the original expected pair alongside
+        a different actual hash. No older object or raw fallback.
 
         Raw variant access is not exposed here. The raw bundle can
         carry secrets in agent output and lives behind S3 Object
@@ -32489,6 +32649,18 @@ paths:
             X-Fishhawk-Content-Hash:
               schema: { type: string }
               description: Hex sha256 of the gzipped bundle bytes.
+            X-Fishhawk-Child-PR-Copy:
+              schema: { type: string, enum: [verified, unavailable, unknown] }
+              description: Live comparison, known absence or mismatch, or insufficient proof respectively. Availability can change.
+            X-Fishhawk-Expected-Child-PR-Bundle-SHA256:
+              schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+              description: Original compressed identity bound to the newest successful push. Returned only with the expected body digest.
+            X-Fishhawk-Expected-Child-PR-Body-SHA256:
+              schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+              description: Original complete body digest. Omitted with its partner if evidence is unresolved.
+            Cache-Control:
+              schema: { type: string }
+              description: Private, no-store on comparison responses.
             Content-Encoding:
               schema: { type: string, enum: [gzip] }
           content:
@@ -32497,6 +32669,7 @@ paths:
                 type: string
                 format: binary
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404':
           description: |
             `stage_not_found` — no stage with that id;
@@ -37943,6 +38116,15 @@ paths:
         key, stores the bundle in S3 (per ADR-003 #67), and writes the
         corresponding audit entry. Auth is the signature itself; no
         Bearer or cookie required.
+
+        With prompt and per-delivery support a child implement runner
+        may append one complete pre-redacted v1 child_pr_body event
+        with only a string body in data, before the trailer of the
+        redacted variant. Omit it on uncertainty or size pressure.
+        Sign the SHA-256 of the selected gzip bytes on each attempt. The 202 has no
+        attempt token. Confirm run, stage, redacted variant, running state
+        and actual content_hash before retaining a candidate. Raw uploads
+        and baseline retries never confirm it.
       tags: [runner]
       security: []
       parameters:
@@ -38269,10 +38451,10 @@ paths:
   /v0/runs/{run_id}/pull-request:
     post:
       operationId: shipPullRequest
-      summary: Upload a pull-request artifact for an implement stage
+      summary: Report a pull request, child push or other stage outcome
       description: |
         Called after an implement-stage run to report its commit/push/
-        PR-open outcome. The body has three variants (#742, #771):
+        PR-open outcome. Common variants include the following.
 
         - **Success**: a real GitHub PR was opened. The body carries
           `{ pr_number, pr_url, branch, head_sha, base_sha, title,
@@ -38297,6 +38479,23 @@ paths:
           on the child's `child_pushed` audit entry and spliced into the
           consolidated PR body.
 
+        ADR-174 child push and failed push checkpoints may carry the
+        optional pr_body_* fields of PullRequestArtifactBody. Use the
+        signed implement prompt bit and a fresh positive probeChildPRBody
+        before every enriched POST. Sign the SHA-256 of each selected body. On definite
+        unknown-extension rejection retry once in legacy form within the
+        existing budget. Fit the actual escaped request to 32 KiB and
+        the marked text to 8 KiB. A failure retry that discards held text
+        reports the drop. Prior loss survives resume and re-arm.
+
+        Only the bounded pr_body, validated status and count fields, and
+        pr_body_trace_unavailable for known omission accompany the existing
+        child_pushed or push_resume_checkpoint data. The expected pair and
+        attempt binding stay private, require signed evidence, and never
+        follow from a bearer report or merely finding a trace. Failed
+        optional persistence leaves recovery unknown. Child pushes are
+        idempotent by stage and head, including after a lost response.
+
         Two auth paths are accepted:
 
         - **Ed25519 signature** (canonical runner path): supply
@@ -38319,7 +38518,7 @@ paths:
         Returns 401 `signature_or_bearer_required` when neither is
         present.
 
-        Idempotent on (stage_id, content_hash): re-running a runner
+        PR artifacts are idempotent on (stage_id, content_hash): re-running a runner
         job that pushed the same commits returns the existing
         artifact unchanged rather than inserting a duplicate.
 
