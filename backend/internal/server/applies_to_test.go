@@ -1133,3 +1133,111 @@ func TestCreateRun_Replay_DoesNotReevaluateAppliesTo(t *testing.T) {
 		t.Errorf("run rows = %d, want 1", n)
 	}
 }
+
+type startCancelRepo struct {
+	*fakeRepo
+	attempts []uuid.UUID
+}
+
+func (r *startCancelRepo) TransitionRun(ctx context.Context, id uuid.UUID, to run.State) (*run.Run, error) {
+	if to == run.StateCancelled {
+		r.attempts = append(r.attempts, id)
+	}
+	return r.fakeRepo.TransitionRun(ctx, id, to)
+}
+
+func TestAppliesToDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		override bool
+	}{
+		{"unmatched", 422, false}, {"paths-only", 201, false}, {"override", 201, true}, {"no-audit", 503, true},
+		{"grant-error", 503, true}, {"refusal-audit-error", 422, false}, {"carry-error", 503, true}, {"cancel-error", 503, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := labelsGuard
+			if tc.name == "paths-only" {
+				guard = "    applies_to:\n      paths: [\"docs/**\"]\n"
+			}
+			body := guardedRunBody(guard)
+			if tc.override {
+				body["applies_to_override"] = true
+				body["applies_to_override_reason"] = "  exception  "
+			}
+			rr := &startCancelRepo{fakeRepo: newFakeRepo()}
+			au := &startAuditSpy{auditFake: newAuditFake()}
+			s := New(Config{RunRepo: rr, AuditRepo: au})
+			carry := tc.name == "carry-error" || tc.name == "cancel-error"
+			if carry {
+				au.appendErrCategory = "run_admitted_applies_to_override"
+			}
+			if tc.name == "cancel-error" {
+				rr.transitionErr = errors.New("cancel failed")
+			}
+			if tc.name == "no-audit" {
+				s.cfg.AuditRepo = nil
+			}
+			if tc.name == "grant-error" || tc.name == "refusal-audit-error" {
+				au.appendErr = errors.New("append failure")
+			}
+			w := createRunViaHandler(t, s, body)
+			if w.Code != tc.status || tc.status == 503 && decodeEnvelope(t, w).Code != "audit_unavailable" || tc.status == 422 && decodeEnvelope(t, w).Code != "workflow_not_applicable" {
+				t.Fatalf("status %d: %s", w.Code, w.Body)
+			}
+			if carry {
+				if len(rr.attempts) != 1 || len(rr.runs) != 1 {
+					t.Fatalf("cancel attempts=%v rows=%d", rr.attempts, len(rr.runs))
+				}
+				row, err := rr.GetRun(t.Context(), rr.attempts[0])
+				want := run.StateCancelled
+				if tc.name == "cancel-error" {
+					want = run.StatePending
+				}
+				if err != nil || row.State != want {
+					t.Fatalf("after cancellation row=%+v error=%v want %s", row, err, want)
+				}
+			} else if len(rr.attempts) != 0 || tc.status != 201 && len(rr.runs) != 0 || tc.status == 201 && len(rr.runs) != 1 {
+				t.Fatalf("unexpected effects %v rows=%d", rr.attempts, len(rr.runs))
+			}
+			local := &startAuditSpy{auditFake: newAuditFake()}
+			local.appendErr, local.appendErrCategory = au.appendErr, au.appendErrCategory
+			a := startAdmission{global: local, logger: s.cfg.Logger}
+			if tc.name == "no-audit" {
+				a.global = nil
+			}
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req createRunRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := spec.ParseBytes([]byte(req.WorkflowSpec))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, f := a.appliesTo(t.Context(), &req, parsed, parsed.Workflows[req.WorkflowID])
+			if tc.status != 201 && !carry {
+				if f == nil || f.status != tc.status || rec != nil {
+					t.Fatalf("refusal=%+v rec=%v", f, rec)
+				}
+			} else if f != nil || (rec != nil) != tc.override {
+				t.Fatalf("decision=%+v rec=%v", f, rec)
+			}
+			if rec != nil {
+				if rec.Reason != "exception" || rec.Rejection == "" {
+					t.Fatalf("record=%+v", rec)
+				}
+				err = recordAppliesToOverride(t.Context(), local, uuid.New(), rec)
+				if (err != nil) != carry {
+					t.Fatalf("carry error=%v", err)
+				}
+			}
+			if !reflect.DeepEqual(local.globalCalls, au.globalCalls) || !reflect.DeepEqual(local.runCalls, au.runCalls) {
+				t.Fatalf("pool=%v/%v local=%v/%v", au.globalCalls, au.runCalls, local.globalCalls, local.runCalls)
+			}
+		})
+	}
+}

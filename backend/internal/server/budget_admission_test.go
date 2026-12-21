@@ -15,7 +15,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/webhook"
 )
 
 // blockingBudgetSpec builds a workflow-v0.4 spec whose feature_change
@@ -439,3 +441,93 @@ func TestCreateRun_Replay_DoesNotReappendBudgetOverride(t *testing.T) {
 // Compile-time assertion that the embedded fake plus the cost-summer
 // method still satisfies run.Repository — guards against signature drift.
 var _ run.Repository = (*budgetRunRepo)(nil)
+
+// Count attempts even if auditFake refuses the write.
+type startAuditSpy struct {
+	*auditFake
+	globalCalls, runCalls []string
+}
+
+func (a *startAuditSpy) AppendGlobalChained(ctx context.Context, p audit.GlobalChainAppendParams) (*audit.Entry, error) {
+	a.globalCalls = append(a.globalCalls, p.Category)
+	return a.auditFake.AppendGlobalChained(ctx, p)
+}
+func (a *startAuditSpy) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	a.runCalls = append(a.runCalls, p.Category)
+	return a.auditFake.AppendChained(ctx, p)
+}
+
+func TestBudgetAdmissionDependencies(t *testing.T) {
+	doc := blockingBudgetSpec(5)
+	budgets := mustParseWorkflow(t, doc, "feature_change").Budgets
+	for _, name := range []string{"no-summer", "no-audit", "sum-error", "under", "over", "override", "grant-append-error", "reject-append-error", "binding-error"} {
+		t.Run(name, func(t *testing.T) {
+			rr := &startOrderRepo{budgetRunRepo: newBudgetRunRepo()}
+			rr.spent = 8
+			au := &startAuditSpy{auditFake: newAuditFake()}
+			s := New(Config{RunRepo: rr, AuditRepo: au})
+			over := name == "over" || name == "reject-append-error"
+			override := name == "override" || name == "grant-append-error" || name == "binding-error"
+			switch name {
+			case "no-summer":
+				s.cfg.RunRepo = rr.fakeRepo
+			case "no-audit":
+				s.cfg.AuditRepo = nil
+			case "sum-error":
+				rr.sumErr = errors.New("sum")
+			case "under":
+				rr.spent = 4
+			case "grant-append-error", "reject-append-error":
+				au.appendErr = errors.New("audit failed")
+			case "binding-error":
+				au.appendErrCategory = CategoryRunBudgetOverrideBound
+			}
+			w := postCreateRun(t, s, doc, override)
+			if over {
+				if w.Code != 402 || decodeEnvelope(t, w).Code != "budget_exhausted" || runRowCount(rr.fakeRepo) != 0 {
+					t.Fatalf("refusal %d %s", w.Code, w.Body)
+				}
+			} else if w.Code != 201 || runRowCount(rr.fakeRepo) != 1 {
+				t.Fatalf("admission %d %s", w.Code, w.Body)
+			}
+			if name == "binding-error" || name == "grant-append-error" {
+				var resp runResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+					t.Fatal(err)
+				}
+				if b := resp.BudgetOverrideBinding; b == nil || b.Recorded || !strings.Contains(b.Remedy, "fishhawk_dispatch_stage") {
+					t.Fatalf("missing binding remedy %s", w.Body)
+				}
+			}
+			local := &startAuditSpy{auditFake: newAuditFake()}
+			local.appendErr = au.appendErr
+			a := startAdmission{global: local, logger: s.cfg.Logger}
+			if name == "no-audit" {
+				a.global = nil
+			}
+			var summer webhook.CostSummer = rr
+			if name == "no-summer" {
+				summer = nil
+			}
+			rr.calls = nil
+			s.cfg.RunRepo = newBudgetRunRepo()
+			grant, failure := a.blockingBudget(t.Context(), summer, time.UTC, "x/y", "feature_change", budgets, override)
+			if (failure != nil) != over || failure != nil && (failure.status != 402 || failure.details["spent"] != float64(8)) || (grant != nil) != override || grant != nil && (grant.Spent != 8 || grant.LimitUSD != 5) {
+				t.Fatalf("grant=%+v failure=%+v", grant, failure)
+			}
+			wantCalls := "cost"
+			if name == "no-audit" || name == "no-summer" {
+				wantCalls = ""
+			}
+			wantAudit := ""
+			if over {
+				wantAudit = "run_rejected_budget"
+			} else if override {
+				wantAudit = "run_admitted_budget_override"
+			}
+			if strings.Join(rr.calls, ",") != wantCalls || strings.Join(au.globalCalls, ",") != wantAudit || strings.Join(local.globalCalls, ",") != wantAudit {
+				t.Fatalf("reads=%v pool=%v local=%v", rr.calls, au.globalCalls, local.globalCalls)
+			}
+		})
+	}
+}
