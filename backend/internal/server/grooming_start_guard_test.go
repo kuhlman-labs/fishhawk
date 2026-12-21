@@ -569,3 +569,77 @@ func TestGroomStartGuard_ClearedGroomIsNoLongerRefused(t *testing.T) {
 	}
 	t.Fatal("still refused after 10 attempts")
 }
+
+// Return the candidate even if the tenant filter would hide it. This
+// isolates the additional visibility check, including accountless callers.
+type groomCandidates struct {
+	rows             []*run.Run
+	filter           run.ListRunsFilter
+	reads            int
+	runErr, stageErr error
+	parked           bool
+}
+
+func (g *groomCandidates) ListRuns(_ context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
+	g.filter = f
+	return g.rows, g.runErr
+}
+
+func (g *groomCandidates) ListStagesForRun(_ context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	g.reads++
+	if !g.parked {
+		return nil, g.stageErr
+	}
+	return []*run.Stage{{ID: uuid.New(), RunID: id, State: run.StageStateAwaitingApproval, Type: run.StageTypePlan}}, g.stageErr
+}
+
+func TestGroomStartDependencies(t *testing.T) {
+	wf := mustParseWorkflow(t, groomingSpecYAML, groomGuardWorkflow)
+	for _, name := range []string{"parked", "other-tenant", "accountless", "run-error", "stage-error", "full-window"} {
+		t.Run(name, func(t *testing.T) {
+			id := uuid.New()
+			row := &run.Run{ID: uuid.New(), AccountID: id.String()}
+			g := &groomCandidates{rows: []*run.Run{row}, parked: true}
+			reads := 1
+			switch name {
+			case "other-tenant":
+				row.AccountID = uuid.NewString()
+				reads = 0
+			case "accountless":
+				row.AccountID = ""
+			case "run-error":
+				g.runErr = errors.New("runs")
+				reads = 0
+			case "stage-error":
+				g.stageErr = errors.New("stages")
+			case "full-window":
+				g.parked = false
+				reads = 50
+				for len(g.rows) < reads {
+					g.rows = append(g.rows, &run.Run{ID: uuid.New()})
+				}
+			}
+			s := newServer(t, newFakeRepo())
+			au := newAuditFake()
+			s.cfg.AuditRepo = au
+			req := withAuth(httptest.NewRequest("POST", "/v0/runs", nil))
+			if !s.checkNoParkedGroom(httptest.NewRecorder(), req, "x/y", groomGuardWorkflow, wf) {
+				t.Fatal("empty pool refused")
+			}
+			f := parkedGroomFailure(t.Context(), g, s.cfg.Logger, &id, "x/y", groomGuardWorkflow, wf)
+			if g.reads != reads || g.filter.Limit != 50 || !g.filter.NonTerminal || g.filter.AccountID != id.String() || g.filter.Repo != "x/y" || g.filter.WorkflowID != groomGuardWorkflow {
+				t.Fatalf("reads=%d filter=%+v", g.reads, g.filter)
+			}
+			if name == "parked" || name == "accountless" {
+				if f == nil || f.status != 409 || f.code != "grooming_run_parked" || f.details["parked_run_id"] != row.ID.String() {
+					t.Fatalf("missing parked refusal: %+v", f)
+				}
+			} else if f != nil {
+				t.Fatalf("unexpected refusal %+v", f)
+			}
+			if len(au.globalAppended) != 0 {
+				t.Fatal("unexpected grant")
+			}
+		})
+	}
+}

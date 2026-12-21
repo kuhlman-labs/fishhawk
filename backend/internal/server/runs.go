@@ -1420,34 +1420,29 @@ var createForgeGitLabRunnerKinds = []string{run.RunnerKindLocal, run.RunnerKindG
 // from github.com via `gh` (a github.com-fetched issue is never attached to
 // a gitlab run). The ladder itself is unchanged by that — explicit always
 // wins — so the backend can never re-derive gitlab under such a request.
-//
-// Returns (forge, true) on success; on refusal it has written the error
-// response and returns ("", false).
-func (s *Server) resolveCreateForge(w http.ResponseWriter, r *http.Request, req *createRunRequest) (string, bool) {
+func (s *Server) resolveCreateForge(ctx context.Context, req *createRunRequest) (string, *startFailure) {
 	switch req.Forge {
 	case identity.ProviderGitHub, webhook.ForgeGitLab:
-		return req.Forge, true
+		return req.Forge, nil
 	case "":
 	default:
-		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
+		return "", &startFailure{http.StatusBadRequest, "validation_failed",
 			"forge must be one of github, gitlab",
-			map[string]any{"field": "forge", "got": req.Forge})
-		return "", false
+			map[string]any{"field": "forge", "got": req.Forge}}
 	}
 	if s.cfg.RepoProviders == nil {
-		return identity.ProviderGitHub, true
+		return identity.ProviderGitHub, nil
 	}
-	provider, found, err := s.cfg.RepoProviders.ResolveProvider(r.Context(), req.Repo)
+	provider, found, err := s.cfg.RepoProviders.ResolveProvider(ctx, req.Repo)
 	if err != nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, "forge_unresolvable",
+		return "", &startFailure{http.StatusServiceUnavailable, "forge_unresolvable",
 			"could not resolve the repo's forge from the installation registry; retry, or pass forge explicitly",
-			map[string]any{"repo": req.Repo, "error": err.Error()})
-		return "", false
+			map[string]any{"repo": req.Repo, "error": err.Error()}}
 	}
 	if !found {
-		return identity.ProviderGitHub, true
+		return identity.ProviderGitHub, nil
 	}
-	return provider, true
+	return provider, nil
 }
 
 // resolveCreateGitLabInstallation is the gitlab branch of handleCreateRun
@@ -1461,45 +1456,37 @@ func (s *Server) resolveCreateForge(w http.ResponseWriter, r *http.Request, req 
 // (422 gitlab_project_not_registered naming the register command). On
 // success it returns the installation_ref to stamp on the run row; the
 // GitHub App lookup is SKIPPED entirely for this branch.
-//
-// Returns (ref, true) on success; on refusal it has written the error
-// response and returns (nil, false).
-func (s *Server) resolveCreateGitLabInstallation(w http.ResponseWriter, r *http.Request, req *createRunRequest) (*string, bool) {
+func (s *Server) resolveCreateGitLabInstallation(ctx context.Context, req *createRunRequest) (*string, *startFailure) {
 	if !slices.Contains(createForgeGitLabRunnerKinds, req.RunnerKind) {
-		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			"runner_kind must be one of "+strings.Join(createForgeGitLabRunnerKinds, ", ")+" for a gitlab run (github_actions cannot push to a GitLab project, and an omitted runner_kind defaults to it)",
-			map[string]any{"field": "runner_kind", "got": req.RunnerKind, "forge": webhook.ForgeGitLab})
-		return nil, false
+		return nil, &startFailure{http.StatusBadRequest, "validation_failed",
+			"runner_kind must be one of " + strings.Join(createForgeGitLabRunnerKinds, ", ") + " for a gitlab run (github_actions cannot push to a GitLab project, and an omitted runner_kind defaults to it)",
+			map[string]any{"field": "runner_kind", "got": req.RunnerKind, "forge": webhook.ForgeGitLab}}
 	}
 	if req.WorkflowSpec == "" {
-		s.writeError(w, r, http.StatusUnprocessableEntity, "workflow_spec_required",
+		return nil, &startFailure{http.StatusUnprocessableEntity, "workflow_spec_required",
 			"a gitlab run requires the inline workflow_spec; there is no GitLab spec-fetch fallback",
-			map[string]any{"field": "workflow_spec", "forge": webhook.ForgeGitLab})
-		return nil, false
+			map[string]any{"field": "workflow_spec", "forge": webhook.ForgeGitLab}}
 	}
 	if s.cfg.GitLabInstallations == nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, "gitlab_unconfigured",
+		return nil, &startFailure{http.StatusServiceUnavailable, "gitlab_unconfigured",
 			"this deployment has no installation registry (no database), so it cannot attribute a gitlab run to a registered project",
-			map[string]any{"forge": webhook.ForgeGitLab})
-		return nil, false
+			map[string]any{"forge": webhook.ForgeGitLab}}
 	}
-	inst, found, err := s.cfg.GitLabInstallations.ResolveGitLabProject(r.Context(), req.Repo)
+	inst, found, err := s.cfg.GitLabInstallations.ResolveGitLabProject(ctx, req.Repo)
 	if err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+		return nil, &startFailure{http.StatusInternalServerError, "internal_error",
 			"could not resolve the gitlab installation for the project",
-			map[string]any{"repo": req.Repo, "error": err.Error()})
-		return nil, false
+			map[string]any{"repo": req.Repo, "error": err.Error()}}
 	}
 	if !found {
 		namespace, _, _ := strings.Cut(req.Repo, "/")
-		s.writeError(w, r, http.StatusUnprocessableEntity, "gitlab_project_not_registered",
-			"no gitlab installation is registered for project path "+req.Repo+" (exact match; an ambiguous double registration also lands here); register it with: "+
-				"fishhawkd installation register --provider gitlab --account-key "+namespace+" --installation-ref gitlab:<project_id> --project-path "+req.Repo,
-			map[string]any{"repo": req.Repo, "forge": webhook.ForgeGitLab})
-		return nil, false
+		return nil, &startFailure{http.StatusUnprocessableEntity, "gitlab_project_not_registered",
+			"no gitlab installation is registered for project path " + req.Repo + " (exact match; an ambiguous double registration also lands here); register it with: " +
+				"fishhawkd installation register --provider gitlab --account-key " + namespace + " --installation-ref gitlab:<project_id> --project-path " + req.Repo,
+			map[string]any{"repo": req.Repo, "forge": webhook.ForgeGitLab}}
 	}
 	ref := inst.InstallationRef
-	return &ref, true
+	return &ref, nil
 }
 
 // writeRunKeyConflict attributes the conflict in writeError's server-only
@@ -1508,6 +1495,26 @@ func (s *Server) writeRunKeyConflict(w http.ResponseWriter, r *http.Request, occ
 	s.writeError(w, r, http.StatusConflict, "idempotency_key_conflict",
 		"Idempotency-Key is already in use. Retry the original operation and target or choose a fresh key.",
 		map[string]any{internalCauseKey: "occupant_run_id=" + occupantID.String()})
+}
+
+// startAdmission holds only the destination for global diagnostics, the
+// caller's tenant partition and the logger. Local gates never resolve stores.
+type startAdmission struct {
+	global    startGlobalAppender
+	accountID *uuid.UUID
+	logger    *slog.Logger
+}
+
+type startGlobalAppender interface {
+	AppendGlobalChained(context.Context, audit.GlobalChainAppendParams) (*audit.Entry, error)
+}
+
+func (s *Server) poolAdmission(ctx context.Context) startAdmission {
+	return startAdmission{global: s.cfg.AuditRepo, accountID: identityAccountID(ctx), logger: s.cfg.Logger}
+}
+
+func (s *Server) writeStartFailure(w http.ResponseWriter, r *http.Request, f *startFailure) {
+	s.writeError(w, r, f.status, f.code, f.message, f.details)
 }
 
 // handleCreateRun implements POST /v0/runs. Validates the request
@@ -1664,192 +1671,12 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse + validate the optional workflow_spec up front (#411).
-	// Failing before idempotency / repository writes keeps a bad
-	// spec from creating a half-formed run row. parsed is nil when
-	// the caller didn't ship a spec — handled at the create-stages
-	// step below.
-	//
-	// specBytes holds the raw YAML that gets cached on the run row.
-	// Set by the inline-spec path or the GitHub-fetch fallback (#413).
-	var (
-		parsed         *spec.Spec
-		workflowDef    spec.Workflow
-		haveStageDefs  bool
-		maxRetriesSnap int
-		specBytes      []byte
-	)
-
-	// Resolve the repo's GitHub App installation best-effort (#713).
-	// This runs for BOTH the inline-spec path (the one MCP/local runs
-	// take — they ship the spec inline, so they'd otherwise skip the
-	// GitHub-fetch branch below and never resolve an installation) and
-	// the GitHub-fetch path. The resolved id is stamped onto the run row
-	// so the runner's push_and_open_pr can mint an installation token and
-	// the merge reconciler can poll the PR. When no installation is
-	// attributable (non-App / local setup), the id stays nil and the
-	// runner falls back to the operator's `gh` CLI token — so we do NOT
-	// hard-fail here. The GitHub-fetch branch below DOES hard-fail on
-	// ErrNotInstalled (it cannot read the spec without an installation);
-	// it reuses installResolveErr instead of calling GetRepoInstallation
-	// a second time.
-	//
-	// Forge ladder first (E45.46 / #3463): a gitlab run stamps the
-	// registered installation_ref instead and SKIPS this GitHub App lookup
-	// entirely — a GitLab project has no App installation to resolve, and
-	// dialing api.github.com for it would be the cross-forge leak the
-	// rest of the package refuses. The github branch below is byte-for-byte
-	// the pre-#3463 behaviour.
-	forgeID, ok := s.resolveCreateForge(w, r, &req)
-	if !ok {
+	prepared, failure := s.prepareStart(r.Context(), &req)
+	if failure != nil {
+		s.writeStartFailure(w, r, failure)
 		return
 	}
-	var (
-		installationID    *int64
-		installationRef   *string
-		installResolveErr error
-	)
-	if forgeID == webhook.ForgeGitLab {
-		installationRef, ok = s.resolveCreateGitLabInstallation(w, r, &req)
-		if !ok {
-			return
-		}
-	}
-	if s.cfg.GitHub != nil && forgeID != webhook.ForgeGitLab {
-		if owner, name, ok := strings.Cut(req.Repo, "/"); ok && owner != "" && name != "" {
-			id, err := s.cfg.GitHub.GetRepoInstallation(r.Context(), forge.RepoRef{Owner: owner, Name: name})
-			switch {
-			case err == nil:
-				installationID = &id
-			case errors.Is(err, forge.ErrNotInstalled):
-				installResolveErr = err
-			default:
-				installResolveErr = err
-				s.cfg.Logger.Warn("resolve repo installation failed; run created without an attributed installation",
-					"repo", req.Repo, "error", err.Error())
-			}
-		}
-	}
-
-	if req.WorkflowSpec != "" {
-		specBytes = []byte(req.WorkflowSpec)
-		p, err := spec.ParseBytes(specBytes)
-		if err != nil {
-			s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-				"workflow_spec failed to parse",
-				map[string]any{"field": "workflow_spec", "error": err.Error()})
-			return
-		}
-		wf, ok := p.Workflows[req.WorkflowID]
-		if !ok {
-			s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-				"workflow_id not defined in workflow_spec",
-				map[string]any{"field": "workflow_id", "got": req.WorkflowID})
-			return
-		}
-		if len(wf.Stages) == 0 {
-			s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-				"workflow has no stages",
-				map[string]any{"field": "workflow_id", "got": req.WorkflowID})
-			return
-		}
-		parsed = p
-		workflowDef = wf
-		haveStageDefs = true
-		maxRetriesSnap = webhook.WorkflowMaxRetries(wf)
-	} else if s.cfg.GitHub != nil {
-		// workflow_spec omitted but GitHub client is configured (#413).
-		// Resolve the App's installation for the repo, then fetch the
-		// spec at workflow_sha. Used by MCP-driven runs and cross-repo
-		// CLI invocations that can't easily ship the spec inline.
-		owner, name, ok := strings.Cut(req.Repo, "/")
-		if !ok || owner == "" || name == "" {
-			s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-				"repo must be in owner/name format",
-				map[string]any{"field": "repo", "got": req.Repo})
-			return
-		}
-		// Reuse the installation resolved above. Unlike the inline path,
-		// the fetch path genuinely needs the installation to read the
-		// spec, so it hard-fails: ErrNotInstalled → 422, any other
-		// resolve error → 500.
-		if installResolveErr != nil {
-			if errors.Is(installResolveErr, forge.ErrNotInstalled) {
-				s.writeError(w, r, http.StatusUnprocessableEntity, "repo_not_installed",
-					"GitHub App is not installed on the target repository",
-					map[string]any{"repo": req.Repo})
-				return
-			}
-			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-				"could not resolve installation for repo",
-				map[string]any{"error": installResolveErr.Error()})
-			return
-		}
-		repoRef := forge.RepoRef{Owner: owner, Name: name}
-		fc, err := s.cfg.GitHub.GetWorkflowSpec(r.Context(), forge.FromGitHubInstallationID(*installationID), repoRef, req.WorkflowSHA)
-		if err != nil {
-			if errors.Is(err, forge.ErrNotFound) {
-				s.writeError(w, r, http.StatusUnprocessableEntity, "spec_not_found",
-					"workflow spec not found at the given sha",
-					map[string]any{"repo": req.Repo, "workflow_sha": req.WorkflowSHA})
-				return
-			}
-			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-				"could not fetch workflow spec from repo",
-				map[string]any{"error": err.Error()})
-			return
-		}
-		specBytes = fc.Content
-		p, err := spec.ParseBytes(specBytes)
-		if err != nil {
-			s.writeError(w, r, http.StatusUnprocessableEntity, "spec_not_found",
-				"fetched workflow spec failed to parse",
-				map[string]any{"error": err.Error()})
-			return
-		}
-		wf, ok := p.Workflows[req.WorkflowID]
-		if !ok {
-			s.writeError(w, r, http.StatusUnprocessableEntity, "spec_not_found",
-				"workflow_id not defined in fetched workflow spec",
-				map[string]any{"field": "workflow_id", "got": req.WorkflowID})
-			return
-		}
-		if len(wf.Stages) == 0 {
-			s.writeError(w, r, http.StatusUnprocessableEntity, "spec_not_found",
-				"workflow in fetched spec has no stages",
-				map[string]any{"field": "workflow_id", "got": req.WorkflowID})
-			return
-		}
-		parsed = p
-		workflowDef = wf
-		haveStageDefs = true
-		maxRetriesSnap = webhook.WorkflowMaxRetries(wf)
-	}
-	// Model-id validity layer (#1339). Validate every model named in the
-	// resolved spec (executor.model + reviewers.agents[].model) against the
-	// snapshot oracle BEFORE the idempotency / repository writes, so a
-	// definitively-invalid model fails fast with a 422 and inserts no run row.
-	// Fail-OPEN: a nil oracle, no snapshot (ok=false), or a stale one
-	// (fresh=false) accepts with a warning — so the wired no-data oracle can
-	// never hard-fail production today. Warnings are logged only this slice
-	// (no HTTP response field; the user-facing surface lands with #1335).
-	if parsed != nil {
-		warnings, verr := spec.ValidateModels(parsed, s.cfg.ModelOracle)
-		for _, wn := range warnings {
-			s.cfg.Logger.Warn("workflow model unverifiable",
-				"repo", req.Repo,
-				"workflow_id", req.WorkflowID,
-				"path", wn.Path,
-				"code", wn.Code,
-				"message", wn.Message)
-		}
-		if verr != nil {
-			s.writeError(w, r, http.StatusUnprocessableEntity, "model_invalid",
-				verr.Error(),
-				map[string]any{"field": "workflow_spec", "workflow_id": req.WorkflowID})
-			return
-		}
-	}
+	haveStageDefs, workflowDef := prepared.params.HaveStageDefs, prepared.params.WorkflowDef
 
 	// Idempotency-Key (ADR-164 D1). Among keyed runs, only recoveries
 	// have a parent. Replay a prior start in this repo, regardless of
@@ -1955,42 +1782,10 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	// Idempotency-Key lookup above (#2366): it decides once per NEW run, not
 	// once per delivery attempt of the same one.
 	if haveStageDefs {
-		for _, st := range workflowDef.Stages {
-			if st.Type != spec.StageTypePlan || st.Reviewers == nil {
-				continue
-			}
-			if planreview.ResolveAuthority(*st.Reviewers) != planreview.AuthorityGating {
-				continue
-			}
-			if problem := s.gatingReviewerProblem(st.Reviewers); problem != "" {
-				if s.cfg.AuditRepo != nil {
-					payload, _ := json.Marshal(map[string]any{
-						"reason":            "plan_reviewer_unconfigured",
-						"stage":             st.ID,
-						"workflow_id":       req.WorkflowID,
-						"repo":              req.Repo,
-						"configured_agents": st.Reviewers.AgentCount(),
-					})
-					systemKind := audit.ActorKind("system")
-					if _, aerr := s.cfg.AuditRepo.AppendGlobalChained(r.Context(), audit.GlobalChainAppendParams{
-						Timestamp: time.Now().UTC(),
-						Category:  "run_rejected_misconfigured",
-						ActorKind: &systemKind,
-						Payload:   payload,
-						AccountID: identityAccountID(r.Context()),
-					}); aerr != nil {
-						s.cfg.Logger.Warn("append run_rejected_misconfigured audit entry failed",
-							"repo", req.Repo, "workflow_id", req.WorkflowID, "error", aerr.Error())
-					}
-				}
-				s.writeError(w, r, http.StatusBadRequest, "plan_reviewer_unconfigured", problem, nil)
-				return
-			}
-			// Capability-gate graceful degradation (#1495): a wired backend
-			// missing this specific reviewer's provider does not reject the run.
-			for _, u := range s.unavailableSpecReviewers(st.Reviewers) {
-				s.emitReviewerCapabilityUnavailable(r.Context(), req.Repo, req.WorkflowID, st.ID, st.Reviewers.AgentCount(), u)
-			}
+		diagnostics := s.captureReviewerDiagnostics(workflowDef)
+		if failure := s.poolAdmission(r.Context()).admitReviewers(r.Context(), req.Repo, req.WorkflowID, diagnostics); failure != nil {
+			s.writeStartFailure(w, r, failure)
+			return
 		}
 	}
 
@@ -2032,7 +1827,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	var appliesToOverride *appliesToOverrideRecord
 	if haveStageDefs {
 		var admit bool
-		admit, appliesToOverride = s.checkAppliesTo(w, r, &req, parsed, workflowDef)
+		admit, appliesToOverride = s.checkAppliesTo(w, r, &req, prepared.parsed, workflowDef)
 		if !admit {
 			return
 		}
@@ -2051,58 +1846,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Map the request's issue context (#415) to the domain value, then
-	// hand the resolved inputs to CreateRunForTrigger — the single
-	// integrating seam for run + stage creation, reused by the
-	// campaign-driver ticker (E25.5 / #1444) so the create path lives in
-	// one place rather than being duplicated per trigger source.
-	var issueCtx *run.IssueContext
-	if req.IssueContext != nil {
-		issueCtx = &run.IssueContext{
-			Title:  req.IssueContext.Title,
-			Body:   req.IssueContext.Body,
-			URL:    req.IssueContext.URL,
-			Number: req.IssueContext.Number,
-			Labels: req.IssueContext.Labels,
-		}
-		if len(req.IssueContext.Comments) > 0 {
-			comments := make([]run.IssueComment, len(req.IssueContext.Comments))
-			for i, c := range req.IssueContext.Comments {
-				comments[i] = run.IssueComment{
-					Author:    c.Author,
-					Body:      c.Body,
-					CreatedAt: c.CreatedAt,
-				}
-			}
-			issueCtx.Comments = comments
-		}
-	}
-	var idemp *string
-	if idempKey != "" {
-		k := idempKey
-		idemp = &k
-	}
-
-	created, err := s.CreateRunForTrigger(r.Context(), CreateRunForTriggerParams{
-		Repo:               req.Repo,
-		WorkflowID:         req.WorkflowID,
-		WorkflowSHA:        req.WorkflowSHA,
-		TriggerSource:      run.TriggerSource(req.TriggerSource),
-		TriggerRef:         req.TriggerRef,
-		RunnerKind:         req.RunnerKind,
-		WorkingDir:         req.WorkingDir,
-		InstallationID:     installationID,
-		InstallationRef:    installationRef,
-		IssueContext:       issueCtx,
-		Drive:              req.Drive,
-		AutoDispatch:       req.AutoDispatch,
-		IdempotencyKey:     idemp,
-		UpstreamRunID:      req.UpstreamRunID,
-		HaveStageDefs:      haveStageDefs,
-		WorkflowDef:        workflowDef,
-		WorkflowSpec:       specBytes,
-		MaxRetriesSnapshot: maxRetriesSnap,
-	})
+	created, err := s.CreateRunForTrigger(r.Context(), prepared.triggerParams(&req, idempKey))
 	if err != nil {
 		// CreateRunForTrigger wraps the stage-creation failure with the
 		// "create stages failed" prefix and the run-row failure with
@@ -2122,7 +1866,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	// admission-only (labels/trigger) violation there is no second
 	// evaluation point, so proceeding would run the change to completion
 	// on a bypass the run's own audit chain does not carry.
-	if oerr := s.recordAppliesToOverride(r.Context(), created.ID, appliesToOverride); oerr != nil {
+	if oerr := recordAppliesToOverride(r.Context(), s.cfg.AuditRepo, created.ID, appliesToOverride); oerr != nil {
 		s.abandonUnauditedOverrideRun(w, r, created.ID, appliesToOverride, oerr)
 		return
 	}
@@ -2416,16 +2160,6 @@ type CreateRunForTriggerParams struct {
 // return AFTER RunRepo.CreateRun persisted the row — is a
 // *RunStartIncompleteError naming that run (#5266).
 func (s *Server) CreateRunForTrigger(ctx context.Context, p CreateRunForTriggerParams) (*run.Run, error) {
-	// Build the forge credential scope from the best-effort App installation
-	// (#713) for the required-checks capture below. A nil installation → a
-	// zero scope, which captureRequiredChecks reads as "no credential → nil
-	// snapshot" (the #2506 degrade). Kept forge-neutral here per the #1855
-	// credential-scope contract; the *int64 lives only on the sanctioned run
-	// persistence field.
-	var checksScope forge.CredentialScope
-	if p.InstallationID != nil {
-		checksScope = forge.FromGitHubInstallationID(*p.InstallationID)
-	}
 	createParams := run.CreateRunParams{
 		Repo:          p.Repo,
 		WorkflowID:    p.WorkflowID,
@@ -2448,69 +2182,35 @@ func (s *Server) CreateRunForTrigger(ctx context.Context, p CreateRunForTriggerP
 		UpstreamRunID:   p.UpstreamRunID,
 		// The starter-stamped host-dispatcher mark (ADR-104 Q3, #4526).
 		AutoDispatch: p.AutoDispatch,
-		// Capture the required-status-checks snapshot for the local / MCP /
-		// CLI / campaign create paths (#2506), from the best-effort App
-		// installation resolved at handleCreateRun (runs.go, #713). Fail-safe:
-		// captureRequiredChecks returns NIL (never a present-but-empty
-		// snapshot) on every degrade, so a run whose checks can't be
-		// authoritatively resolved parks at #2497's checks_unresolved rather
-		// than regressing to vacuous green. NOTE the campaign-ticker exposure:
-		// this same seam is the campaign driver's per-item chokepoint, so the
-		// lookup is bounded by requiredChecksCaptureTimeout (see the capture
-		// helper). Nil when no App is attributable (local `gh`-token runs) —
-		// the pre-#2506 posture, honestly unresolved rather than falsely green.
-		RequiredChecksSnapshot: s.captureRequiredChecks(ctx, p.Repo, checksScope),
 	}
-	// Persist the grooming determination (E54.13 / #2806): the SAME pure
-	// structural predicate the charter admission gate just evaluated, recorded
-	// while the spec is known-parseable, so the prompt-serve path reads a fact
-	// instead of re-deriving it from a cached spec that may since have been
-	// corrupted. Stamped UNCONDITIONALLY — outside the HaveStageDefs block —
-	// so a row minted here NEVER carries NULL: HaveStageDefs == false means no
-	// workflow definition was resolved at all, WorkflowDef is the zero
-	// spec.Workflow, and the predicate is false by construction (the argument
-	// charter_gate.go records), so FALSE is the honest value there. NULL is
-	// left to mean "no persisted determination" — a row minted before
-	// migration 0082, or a child inheriting nil from such a parent.
-	requiresCharter := WorkflowRequiresCharter(p.WorkflowDef)
-	createParams.RequiresCharter = &requiresCharter
-	// Record the run-admission document base commit (E55.7 / #3746): the
-	// default-branch head pinned to a 40-hex commit through the document seam,
-	// which every run-admission document declaration for this run (and every
-	// child inheriting it through run.ChildParamsFrom) is resolved at. Stamped
-	// UNCONDITIONALLY, like RequiresCharter above. Best-effort and bounded by
-	// documentBaseCaptureTimeout: every capture failure records NIL — never an
-	// error, never a blocked create — and nil withholds those documents with a
-	// named degradation at prompt serve instead of reading a mutable ref.
-	createParams.DocumentBaseCommit = s.captureDocumentBaseCommit(ctx, p.Repo)
-	if p.HaveStageDefs {
-		// Cache the validated spec bytes on the row so the trace handler's
-		// policy re-evaluation reads constraints from storage instead of
-		// refetching (mirrors dispatcher.createRun).
-		createParams.WorkflowSpec = p.WorkflowSpec
-		createParams.MaxRetriesSnapshot = p.MaxRetriesSnapshot
-		// Drive default from the workflow spec (#1023); the per-run override
-		// below wins when present.
-		createParams.Drive = p.WorkflowDef.Drive
+	createParams = s.prepareStartRow(ctx, p, createParams)
+	created, err := insertStart(ctx, s.cfg.RunRepo, createParams)
+	if err != nil {
+		return nil, err
 	}
-	if p.Drive != nil {
-		createParams.Drive = *p.Drive
-	}
+	return s.finishStart(ctx, created, p)
+}
 
-	created, err := s.cfg.RunRepo.CreateRun(ctx, createParams)
+type startCreator interface {
+	CreateRun(context.Context, run.CreateRunParams) (*run.Run, error)
+}
+
+// insertStart owns only the single run-row write.
+func insertStart(ctx context.Context, creator startCreator, params run.CreateRunParams) (*run.Run, error) {
+	created, err := creator.CreateRun(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("create run failed: %w", err)
 	}
 
-	// Create one Stage row per stage definition in the spec. The
-	// required-checks snapshot is captured above via captureRequiredChecks
-	// (#2506) — the premise the old "deliberately skipped, no token" note
-	// rested on is obsolete: handleCreateRun resolves the App installation
-	// best-effort for the inline-spec path too (#713), so a token IS
-	// available whenever an App is attributable, and its absence degrades to
-	// a nil snapshot rather than a skip.
+	return created, nil
+}
+
+// finishStart runs after the insert has committed. A partial start must
+// retain the created ID even if seeding its stages fails.
+func (s *Server) finishStart(ctx context.Context, created *run.Run, p CreateRunForTriggerParams) (*run.Run, error) {
 	var createdStages []*run.Stage
 	if p.HaveStageDefs {
+		var err error
 		createdStages, err = webhook.CreateStagesFromSpec(ctx, s.cfg.RunRepo, created.ID, p.WorkflowDef.Stages)
 		if err != nil {
 			// The run row already committed: return the typed post-mint
@@ -4528,6 +4228,64 @@ func (s *Server) unavailableSpecReviewers(reviewers *spec.ReviewersConfig) []una
 	return out
 }
 
+type reviewerDiagnostic struct {
+	stage   string
+	count   int
+	problem string
+	gaps    []unavailableReviewer
+}
+
+// Capture only at the reviewer gate, after replay and the parked-groom scan.
+// No diagnostic is emitted during provider resolution.
+func (s *Server) captureReviewerDiagnostics(wf spec.Workflow) []reviewerDiagnostic {
+	var out []reviewerDiagnostic
+	for _, st := range wf.Stages {
+		if st.Type != spec.StageTypePlan || st.Reviewers == nil || planreview.ResolveAuthority(*st.Reviewers) != planreview.AuthorityGating {
+			continue
+		}
+		d := reviewerDiagnostic{stage: st.ID, count: st.Reviewers.AgentCount(), problem: s.gatingReviewerProblem(st.Reviewers)}
+		if d.problem != "" {
+			return append(out, d)
+		}
+		d.gaps = s.unavailableSpecReviewers(st.Reviewers)
+		out = append(out, d)
+	}
+	return out
+}
+
+func (a startAdmission) admitReviewers(ctx context.Context, repo, workflowID string, diagnostics []reviewerDiagnostic) *startFailure {
+	for _, d := range diagnostics {
+		if d.problem != "" {
+			if a.global != nil {
+				payload, _ := json.Marshal(map[string]any{
+					"reason":            "plan_reviewer_unconfigured",
+					"stage":             d.stage,
+					"workflow_id":       workflowID,
+					"repo":              repo,
+					"configured_agents": d.count,
+				})
+				systemKind := audit.ActorKind("system")
+				if _, aerr := a.global.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+					Timestamp: time.Now().UTC(),
+					Category:  "run_rejected_misconfigured",
+					ActorKind: &systemKind,
+					Payload:   payload,
+					AccountID: a.accountID,
+				}); aerr != nil {
+					a.logger.Warn("append run_rejected_misconfigured audit entry failed",
+						"repo", repo, "workflow_id", workflowID, "error", aerr.Error())
+				}
+			}
+
+			return &startFailure{http.StatusBadRequest, "plan_reviewer_unconfigured", d.problem, nil}
+		}
+		for _, u := range d.gaps {
+			a.emitReviewerCapabilityUnavailable(ctx, repo, workflowID, d.stage, d.count, u)
+		}
+	}
+	return nil
+}
+
 // emitReviewerCapabilityUnavailable appends a global-chain
 // reviewer_capability_unavailable audit entry at run-create time when a
 // spec-declared reviewer's provider is unavailable on this deployment
@@ -4541,17 +4299,21 @@ func (s *Server) unavailableSpecReviewers(reviewers *spec.ReviewersConfig) []una
 // deployment SHOULD have run it), INFO for optional:true (a quiet graceful
 // skip). Best-effort: a nil AuditRepo is a no-op, an append error WARN-logs.
 func (s *Server) emitReviewerCapabilityUnavailable(ctx context.Context, repo, workflowID, stage string, configuredAgents int, u unavailableReviewer) {
+	s.poolAdmission(ctx).emitReviewerCapabilityUnavailable(ctx, repo, workflowID, stage, configuredAgents, u)
+}
+
+func (a startAdmission) emitReviewerCapabilityUnavailable(ctx context.Context, repo, workflowID, stage string, configuredAgents int, u unavailableReviewer) {
 	knob := reviewerProviderEnvKnob(u.provider)
 	if u.optional {
-		s.cfg.Logger.Info("run-create: spec-declared optional reviewer unavailable on this deployment — proceeding (graceful skip)",
+		a.logger.Info("run-create: spec-declared optional reviewer unavailable on this deployment — proceeding (graceful skip)",
 			"repo", repo, "workflow_id", workflowID, "stage", stage,
 			"provider", u.provider, "enable_knob", knob, "error", u.err.Error())
 	} else {
-		s.cfg.Logger.Error("run-create: spec-declared reviewer unavailable on this deployment (optional:false) — proceeding; enable its capability to run it",
+		a.logger.Error("run-create: spec-declared reviewer unavailable on this deployment (optional:false) — proceeding; enable its capability to run it",
 			"repo", repo, "workflow_id", workflowID, "stage", stage,
 			"provider", u.provider, "enable_knob", knob, "error", u.err.Error())
 	}
-	if s.cfg.AuditRepo == nil {
+	if a.global == nil {
 		return
 	}
 	payload, _ := json.Marshal(map[string]any{
@@ -4569,14 +4331,14 @@ func (s *Server) emitReviewerCapabilityUnavailable(ctx context.Context, repo, wo
 		"error": u.err.Error(),
 	})
 	systemKind := audit.ActorKind("system")
-	if _, aerr := s.cfg.AuditRepo.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+	if _, aerr := a.global.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
 		Timestamp: time.Now().UTC(),
 		Category:  "reviewer_capability_unavailable",
 		ActorKind: &systemKind,
 		Payload:   payload,
-		AccountID: identityAccountID(ctx),
+		AccountID: a.accountID,
 	}); aerr != nil {
-		s.cfg.Logger.Warn("append reviewer_capability_unavailable audit entry failed",
+		a.logger.Warn("append reviewer_capability_unavailable audit entry failed",
 			"repo", repo, "workflow_id", workflowID, "error", aerr.Error())
 	}
 }
