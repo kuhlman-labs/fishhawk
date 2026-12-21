@@ -535,19 +535,6 @@ type reconciliation struct {
 
 func (h reconciliation) project(guaranteed, missing bool, out *Authority) {
 	resolved := h.resolved
-	competition := map[*consumers]map[string]bool{}
-	for k, groups := range h.alternatives {
-		for group := range groups {
-			if competition[group] == nil {
-				competition[group] = map[string]bool{}
-			}
-			for _, u := range resolved[k.digest] {
-				if u.Class == Exact || u.Class == Competitor {
-					competition[group][u.MemberDigest] = true
-				}
-			}
-		}
-	}
 	for k, gaps := range h.pending {
 		for _, u := range resolved[k.digest] {
 			if u.Class == Exact || u.Class == Competitor || missing && (u.Class == Stale || regionOnly(u)) {
@@ -558,7 +545,7 @@ func (h reconciliation) project(guaranteed, missing bool, out *Authority) {
 	for k, v := range h.votes {
 		competing := ReasonSet{}
 		for group := range h.alternatives[k] {
-			if len(competition[group]) > 1 {
+			if group.contest != noContest {
 				competing[group.order] = struct{}{}
 			}
 		}
@@ -589,6 +576,7 @@ func (h reconciliation) project(guaranteed, missing bool, out *Authority) {
 // A definite change consumes an existing vote in every order, but can
 // guarantee a successor only if every possible consumer agrees.
 type consumers struct {
+	contest  contestProof
 	order    Reason
 	edges    []event
 	required bool
@@ -688,19 +676,37 @@ func (h reconciliation) alternative(k vote, group *consumers) {
 	h.alternatives[k][group] = true
 }
 
-// Carry a contest across time only if every exit proves a competitor.
-// A branch to the exact member or a stale statement admits a history
-// without competition. Charge all exits independently of map order.
-func (h reconciliation) allCompetitors(c *consumers) bool {
-	all := true
-	for digest, verified := range c.distinct {
-		uses := h.resolved[digest]
+type contestProof uint8
+
+const (
+	noContest    contestProof = iota
+	mixedContest              // simultaneous exact and competing alternatives
+	allCompeting              // every outcome contests the exact member
+)
+
+// Check every exit of the fork before merging destinations. Only a fork
+// made entirely of verified competitors can carry its proof across time.
+func (h reconciliation) outcomes(c *consumers) contestProof {
+	current, all, anyCompetitor := true, true, false
+	for _, e := range c.edges {
+		uses := h.resolved[e.next.digest]
 		h.b.take(1+len(uses), 0)
-		if !verified || !slices.ContainsFunc(uses, func(u DigestUse) bool { return u.Class == Competitor }) {
-			all = false
+		exact, competitor := false, false
+		for _, u := range uses {
+			exact = exact || u.Class == Exact
+			competitor = competitor || u.Class == Competitor
 		}
+		current = current && c.distinct[e.next.digest] && (exact || competitor)
+		all = all && competitor
+		anyCompetitor = anyCompetitor || competitor
 	}
-	return all
+	if !current || !anyCompetitor {
+		return noContest
+	}
+	if all {
+		return allCompeting
+	}
+	return mixedContest
 }
 
 func (h reconciliation) step(group, unordered []event) {
@@ -765,6 +771,22 @@ func (h reconciliation) step(group, unordered []event) {
 		// A withdrawal has no next vote, but can still consume the
 		// predecessor first. In that order the contest may disappear.
 		_, canRetire := c.distinct[""]
+		if !canRetire && (tie && confirmed || len(c.prior) > 0) {
+			c.contest = h.outcomes(c)
+		}
+		// Each prior fork shares one proof across its possible endpoints.
+		// Losing even one branch invalidates that proof everywhere. Moving
+		// several branches to one competitor preserves it without a grant.
+		for group := range c.prior {
+			if group.contest != allCompeting || c.contest != allCompeting {
+				b.take(1, 0)
+				group.contest = noContest
+				continue
+			}
+			for _, e := range c.edges {
+				h.alternative(e.next, group)
+			}
+		}
 		for _, e := range c.edges {
 			next, ok := v.through(b, e, c.gaps, true)
 			if !ok {
@@ -773,7 +795,7 @@ func (h reconciliation) step(group, unordered []event) {
 			if tie {
 				b.take(1, 1)
 				next.doubt[c.order] = struct{}{}
-				if !canRetire && len(e.gaps) == 0 && confirmed {
+				if confirmed && c.contest != noContest && len(e.gaps) == 0 {
 					h.alternative(e.next, c)
 				}
 			} else if c.required {
@@ -785,14 +807,6 @@ func (h reconciliation) step(group, unordered []event) {
 					next.doubt = nil
 				} else if confirmed {
 					next.transfer = confirmedTransfer
-				}
-			}
-			// A later verified transfer moves one branch of a prior
-			// contest. The branch need not be live in every history,
-			// so carry the original group without confirming this vote.
-			for group := range c.prior {
-				if h.allCompetitors(group) && h.allCompetitors(c) {
-					h.alternative(e.next, group)
 				}
 			}
 			add.add(b, e.next, next)

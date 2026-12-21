@@ -674,13 +674,30 @@ func toolsHistories(c Catalog) []toolsHistory {
 		toolsHistory{"tied successors/return/verified", []act{direct, seedD, toX, onward, fork, back}, false, survivors, nil},
 		toolsHistory{"tied successors/return/twin", []act{direct, seedD, toX, twinX, onward, fork, back}, false, survivors, []Reason{actorGap}},
 	)
+	// Two surviving names cannot rule out W retiring. Conversely, both
+	// routes to Z prove competition even though only one name survives.
+	w := alternate(c, "d")
+	third, drop, join := replace(x, w, 4), withdraw(w, 6), replace(y, z, 5)
+	xOrder := Reason{"unproven_order", x}
+	incompleteExact("tied successors/37ab079b/verified", []act{direct, seedD, toX, onward, fork, third, back, drop}, xOrder)
+	incompleteExact("tied successors/37ab079b/twin", []act{direct, seedD, toX, twinX, onward, fork, third, back, drop}, actorGap, xOrder)
+	converged := map[string]UseClass{e: Exact, z: Competitor}
+	rows = append(rows,
+		toolsHistory{"tied successors/825d3b26/verified", []act{direct, seedD, toX, onward, fork, join}, false, converged, nil},
+		toolsHistory{"tied successors/825d3b26/twin", []act{direct, seedD, toX, twinX, onward, fork, join}, false, converged, []Reason{actorGap}},
+	)
 	retire := withdraw(x, 4)
 	incompleteExact("tied successors/withdraw/verified", []act{direct, seedD, toX, onward, fork, retire}, Reason{"unproven_order", x})
 	incompleteExact("tied successors/withdraw/twin", []act{direct, seedD, toX, twinX, onward, fork, retire}, actorGap, Reason{"unproven_order", x})
 	// A path through a stale member or a merely possible exit cannot
 	// turn an alternative into proof of continuing competition.
+	unknown := alternate(Catalog{}, "f")
+	incompleteExact("tied successors/unknown exit", []act{direct, seedD, toX, onward, fork, replace(x, unknown, 4)}, Reason{"missing_preimage", unknown}, xOrder)
+	incompleteExact("tied successors/stale exit", []act{direct, seedD, toX, onward, fork, replace(x, d, 4)}, xOrder)
+	incompleteExact("tied successors/exact exit", []act{direct, seedD, toX, onward, fork, replace(y, e, 5)}, xOrder)
+	incompleteExact("tied successors/mixed transfer", []act{first, current, competitor, direct, onward}, order)
 	incompleteExact("tied successors/stale hop", []act{direct, seedD, toX, onward, fork, replace(y, d, 5), replace(d, x, 6)}, Reason{"unproven_order", x})
-	possible := replace(x, alternate(c, "d"), 4)
+	possible := third
 	possible.Seat.Verified = false
 	incompleteExact("tied successors/optional exit", []act{direct, seedD, toX, onward, fork, possible, back}, Reason{"seat_interval", possible.Current.ID}, Reason{"unproven_order", x})
 	incompleteExact("tied successors/optional only", []act{direct, seedD, twinX, onward, fork}, actorGap, Reason{"unproven_order", x})
@@ -721,6 +738,13 @@ func toolsHistories(c Catalog) []toolsHistory {
 	disputed("later merge", []act{direct, seedD, toX, twinX, maybeX}, actorGap, Reason{"seat_mark", maybeX.Current.ID})
 	otherMember := putStatement(c, exampleStatements()["ADR-002"])
 	oldBatch, newBatch := putManifest(c, d), putManifest(c, x, otherMember)
+	// Both batches name E. Losing one in the same instant leaves doubt,
+	// without a competitor or a guaranteed exact approval.
+	blocked("tied successors/exact batches", []act{batchApproval(oldBatch, 1),
+		exampleAct("replace", batchIssue, oldBatch, singletonDigest, 3),
+		exampleAct("replace", batchIssue, oldBatch, putManifest(c, e, d), 3),
+		exampleAct("withdraw", batchIssue, singletonDigest, "", 3)},
+		Reason{"unproven_order", oldBatch}, Reason{"unproven_order", singletonDigest})
 	disputed("batch", []act{direct, batchApproval(oldBatch, 1), exampleAct("replace", batchIssue, oldBatch, newBatch, 3)})
 	positive("isolated seat", direct, uncertain)
 	unordered := approval(d, 3)
@@ -1707,25 +1731,28 @@ func testTiedCosts(t *testing.T) {
 	pending.Seat.Unmarked = false
 	acts := []act{pending, approval(x, 2), exampleAct("replace", toolsIssue, x, y, 3), exampleAct("replace", toolsIssue, x, toolsDigest, 3), exampleAct("withdraw", toolsIssue, y, "", 3)}
 	c, ok := testComponent(t, p, recordAt(t, a, "ADR-004"), acts, productionLimits())
-	if !ok || c != (historyCounts{304, 110, 1, 4, 0, 0, 3, 0, 3, 1, 3}) {
+	if !ok || c != (historyCounts{308, 110, 1, 4, 0, 0, 3, 0, 3, 1, 3}) {
 		t.Errorf("tied costs %+v complete=%t", c, ok)
 	}
 	bothActOrders(t, a, p, acts, false, map[string]UseClass{y: Competitor, toolsDigest: Exact}, Reason{"unproven_order", y})
 
 	// Measure the fork component alone. The independent exact approval
 	// in toolsHistories has its own allowance.
-	z := alternate(p.Catalog, "c")
+	z, w := alternate(p.Catalog, "c"), alternate(p.Catalog, "d")
+	back := exampleAct("replace", toolsIssue, y, x, 5)
 	fork := []act{approval(x, 1), exampleAct("replace", toolsIssue, x, y, 4), exampleAct("replace", toolsIssue, x, z, 4)}
 	for _, tc := range []struct {
 		name string
-		last act
+		last []act
 		want historyCounts
 	}{
-		{"return", exampleAct("replace", toolsIssue, y, x, 5), historyCounts{282, 97, 1, 5, 0, 0, 3, 0, 1, 0, 2}},
-		{"withdraw", exampleAct("withdraw", toolsIssue, x, "", 4), historyCounts{202, 66, 1, 4, 0, 0, 2, 0, 0, 0, 1}},
+		{"return", []act{back}, historyCounts{282, 97, 1, 5, 0, 0, 3, 0, 1, 0, 2}},
+		{"withdraw", []act{exampleAct("withdraw", toolsIssue, x, "", 4)}, historyCounts{202, 66, 1, 4, 0, 0, 2, 0, 0, 0, 1}},
+		{"37ab079b", []act{exampleAct("replace", toolsIssue, x, w, 4), back, exampleAct("withdraw", toolsIssue, w, "", 6)}, historyCounts{413, 129, 1, 6, 0, 0, 4, 0, 1, 0, 3}},
+		{"825d3b26", []act{exampleAct("replace", toolsIssue, y, z, 5)}, historyCounts{287, 98, 1, 6, 1, 1, 3, 0, 2, 0, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			events := append(slices.Clone(fork), tc.last)
+			events := slices.Concat(fork, tc.last)
 			for range 2 {
 				got, complete := testComponent(t, p, recordAt(t, a, "ADR-004"), events, productionLimits())
 				if !complete || got != tc.want {
