@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
@@ -59,11 +60,17 @@ func mixedHelpers(t *testing.T, pool *pgxpool.Pool) []lockHelper {
 // end. Cleanups registered after it run first.
 func newMixedPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	return mixedPoolWithPrepare(t, nil)
+}
+
+func mixedPoolWithPrepare(t *testing.T, prepare func(context.Context, *pgx.Conn) (bool, error)) *pgxpool.Pool {
+	t.Helper()
 	cfg, err := pgxpool.ParseConfig(pgtest.NewURL(t))
 	if err != nil {
 		t.Fatalf("parse url: %v", err)
 	}
 	cfg.MaxConns = mixedPoolConns
+	cfg.PrepareConn = prepare
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
@@ -271,5 +278,110 @@ func TestSharedBudget_CrossHelperNestingRefused(t *testing.T) {
 				t.Fatalf("%s on a Detach'ed child of %s's fn ctx = %v ran=%v, want it to acquire", inner.name, outer.name, detachedErr, detachedRan)
 			}
 		})
+	}
+}
+
+// TestSharedBudget_MixedTxAndSession holds both slots and traces the third
+// holder's checkout. Six connections leave enough slack to mask an early
+// checkout if we only observe the unrelated queries.
+func TestSharedBudget_MixedTxAndSession(t *testing.T) {
+	type waiterKey struct{}
+	var waiterCheckouts atomic.Int32
+	pool := mixedPoolWithPrepare(t, func(ctx context.Context, _ *pgx.Conn) (bool, error) {
+		if ctx.Value(waiterKey{}) != nil {
+			waiterCheckouts.Add(1)
+		}
+		return true, nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(10*time.Second))
+	defer cancel()
+	b := pglock.BudgetFor(pool)
+	o := pglock.Options{Name: "mixed", FnTimeout: timescale.D(10 * time.Second)}
+	entered, release, done := make(chan struct{}, 3), make(chan struct{}), make(chan error, 3)
+	var active, peak atomic.Int32
+	hold := func(ctx context.Context) error {
+		storeMax(&peak, active.Add(1))
+		defer active.Add(-1)
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	session := func(ctx context.Context) error {
+		c, err := pool.Acquire(ctx)
+		if err != nil {
+			return err
+		}
+		defer c.Release()
+		return hold(ctx)
+	}
+	transaction := func(ctx context.Context, key int64) {
+		done <- pglock.WithTxAttempt(ctx, pool, b, o, func(ctx context.Context, tx pgx.Tx) (bool, error) {
+			var got bool
+			err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock($1)", key).Scan(&got)
+			return got, err
+		}, func(ctx context.Context, _ pgx.Tx) error { return hold(ctx) })
+	}
+	go func() { done <- pglock.WithSessionLock(ctx, pool, b, 101, o, session) }()
+	go transaction(ctx, 102)
+	for range 2 {
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatalf("holder exited before barrier: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if got := pool.Stat().AcquiredConns(); got != 3 {
+		t.Fatalf("session + extra + transaction used %d connections, want 3", got)
+	}
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		transaction(context.WithValue(ctx, waiterKey{}, true), 103)
+	}()
+	<-started
+	// Keep both non-lock checkouts until both queries finish.
+	var probes [2]*pgxpool.Conn
+	for i := range probes {
+		c, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Release()
+		probes[i] = c
+	}
+	results := make(chan error, len(probes))
+	for _, c := range probes {
+		go func() {
+			var one int
+			results <- c.QueryRow(ctx, "SELECT 1").Scan(&one)
+		}()
+	}
+	for range probes {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if n := waiterCheckouts.Load(); n != 0 || active.Load() != 2 {
+		t.Errorf("before release: waiter checkouts=%d active=%d, want 0 and 2", n, active.Load())
+	}
+	close(release)
+	for range 3 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if peak.Load() != 2 || waiterCheckouts.Load() != 1 || len(entered) != 1 {
+		t.Fatalf("peak=%d waiter checkouts=%d queued completions=%d, want 2, 1, 1 (pglock.go and pglock/README.md)", peak.Load(), waiterCheckouts.Load(), len(entered))
 	}
 }
