@@ -697,12 +697,17 @@ func (h reconciliation) note(k vote, gaps ReasonSet) {
 	h.pending[k] = h.b.union(h.pending[k], gaps)
 }
 
+type forkEnd struct {
+	key  vote
+	sole string // empty when multiple current members survive
+}
+
 // A proof belongs to one confirmed fork, never to the merged vote at a
 // destination. Each endpoint is necessary. A retired or unverified path
 // ends the whole proof, even if other paths have already converged.
 type forkProof struct {
 	order Reason
-	ends  []vote
+	ends  []forkEnd
 	// A member alone on any branch cannot independently oppose that
 	// branch. Simultaneous verified alternatives are a separate conflict
 	// until a further transfer changes one of them.
@@ -725,11 +730,11 @@ func (f *forkProof) contests(direct ReasonSet) bool {
 	return len(direct) > 1
 }
 
-func (f *forkProof) observe(h *reconciliation, k vote) bool {
+func (f *forkProof) observe(h *reconciliation, end *forkEnd) bool {
 	b := h.b
 	b.take(1, 0)
 	var sole string
-	for _, u := range h.resolved[k.digest] {
+	for _, u := range h.resolved[end.key.digest] {
 		b.take(1, 0)
 		if !currentMember(u) {
 			continue
@@ -748,8 +753,8 @@ func (f *forkProof) observe(h *reconciliation, k vote) bool {
 	if sole == "" {
 		return false
 	}
-	b.take(1, 1)
-	f.alone[sole] = true
+	b.take(1, 1) // reserve the singleton index entry if this endpoint survives
+	end.sole = sole
 	return true
 }
 
@@ -769,13 +774,13 @@ func (f *forkProof) advance(h *reconciliation, m changes, initial bool) bool {
 	seen := history{}
 	terminal := map[vote]bool{}
 	var queue []arrival
-	var ends []vote
-	stop := func(k vote) {
+	var ends []forkEnd
+	stop := func(end forkEnd) {
 		b.take(1, 0)
-		if !terminal[k] {
+		if !terminal[end.key] {
 			b.take(0, 1)
-			terminal[k] = true
-			ends = extend(b, ends, k)
+			terminal[end.key] = true
+			ends = extend(b, ends, end)
 		}
 	}
 	follow := func(c *consumers, used spent, first bool) bool {
@@ -809,10 +814,10 @@ func (f *forkProof) advance(h *reconciliation, m changes, initial bool) bool {
 		}
 		return true
 	}
-	for _, k := range f.ends {
+	for _, end := range f.ends {
 		b.take(1, 0)
-		if c := m[k]; c == nil {
-			stop(k)
+		if c := m[end.key]; c == nil {
+			stop(end)
 		} else if !follow(c, nil, initial) {
 			return false
 		}
@@ -820,10 +825,11 @@ func (f *forkProof) advance(h *reconciliation, m changes, initial bool) bool {
 	for i := 0; i < len(queue); i++ {
 		b.take(1, 0)
 		a := queue[i]
-		if !f.observe(h, a.key) {
+		end := forkEnd{key: a.key}
+		if !f.observe(h, &end) {
 			return false
 		}
-		stop(a.key)
+		stop(end)
 		if c := m[a.key]; c != nil && !follow(c, a.used, false) {
 			return false
 		}
@@ -893,7 +899,7 @@ func (h *reconciliation) step(group, unordered []event) {
 				h.certain = map[string]bool{}
 			}
 			b.take(1, 3)
-			h.forks = extend(b, h.forks, &forkProof{order: c.order, ends: []vote{k}, alone: map[string]bool{}})
+			h.forks = extend(b, h.forks, &forkProof{order: c.order, ends: []forkEnd{{key: k}}, alone: map[string]bool{}})
 		}
 		for _, e := range c.edges {
 			next, ok := v.through(b, e, c.gaps, true)
@@ -1058,6 +1064,11 @@ func coalesceTransfers(group []event) []event {
 		}
 	}
 	return slices.DeleteFunc(group, func(e event) bool {
+		// A verified self-replacement leaves the vote unchanged in every
+		// order. It cannot consume a tied withdrawal or renew the vote.
+		if e.action == "replace" && e.old == e.next && len(e.gaps) == 0 {
+			return true
+		}
 		return e.seatOnly && verified[[2]vote{e.old, e.next}]
 	})
 }
@@ -1075,10 +1086,15 @@ func (t timeline) fold(b *historyBudget, resolved resolvedUses) reconciliation {
 	}
 	for _, f := range h.forks {
 		b.take(1, 0)
-		for _, k := range f.ends {
+		for _, end := range f.ends {
 			// Reserve both the index entry and its projection, including
 			// the comparison to independent members and the order cause.
 			b.take(4, 2)
+			// Only final endpoints can leave an independent member unopposed.
+			if end.sole != "" {
+				f.alone[end.sole] = true
+			}
+			k := end.key
 			h.alternatives[k] = extend(b, h.alternatives[k], f)
 		}
 	}

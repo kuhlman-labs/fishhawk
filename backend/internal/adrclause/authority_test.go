@@ -2062,6 +2062,14 @@ type forkResult struct {
 	possible     map[string]bool
 }
 
+// Lowercase keys denote one-member batches on the designated issue.
+func (a oracleAct) forkIssue() string {
+	if key := a.from + a.to; key == strings.ToLower(key) {
+		return batchIssue
+	}
+	return toolsIssue
+}
+
 func enumerateFork(groups [][]oracleAct) forkResult {
 	result := forkResult{possible: map[string]bool{}}
 	var replay func([][]oracleAct, map[oracleKey]bool)
@@ -2070,8 +2078,9 @@ func enumerateFork(groups [][]oracleAct) forkResult {
 			result.total++
 			opposed := false
 			for k := range live {
-				result.possible[k.envelope] = true
-				switch k.envelope {
+				member := strings.ToUpper(k.envelope)
+				result.possible[member] = true
+				switch member {
 				case "X", "Y", "Z", "W":
 					opposed = true
 				}
@@ -2091,11 +2100,11 @@ func enumerateFork(groups [][]oracleAct) forkResult {
 				replay(rest, live)
 			}
 			next := maps.Clone(live)
-			from := oracleKey{toolsIssue, a.from}
+			from := oracleKey{a.forkIssue(), a.from}
 			if a.from == "" || next[from] {
 				delete(next, from)
 				if a.to != "" {
-					next[oracleKey{toolsIssue, a.to}] = true
+					next[oracleKey{from.issue, a.to}] = true
 				}
 			}
 			replay(rest, next)
@@ -2103,6 +2112,32 @@ func enumerateFork(groups [][]oracleAct) forkResult {
 	}
 	replay(groups, map[oracleKey]bool{})
 	return result
+}
+
+func forkActs(t *testing.T, groups [][]oracleAct, d map[string]string) []act {
+	t.Helper()
+	var acts []act
+	for _, group := range groups {
+		if len(group) > 4 {
+			t.Fatal("fork oracle exceeds four tied actions")
+		}
+		for _, a := range group {
+			action, from, to := "replace", d[a.from], d[a.to]
+			if a.from == "" {
+				action, from, to = "approve", to, ""
+			} else if a.to == "" {
+				action = "withdraw"
+			}
+			event := exampleAct(action, a.forkIssue(), from, to, a.minute)
+			if a.fault != "" {
+				event.Current.ID = "second-X"
+				event.Current.Author.Verified = false
+				event.Attested = event.Current
+			}
+			acts = append(acts, event)
+		}
+	}
+	return acts
 }
 
 // The explicit order causes distinguish a lost fork from a surviving fork
@@ -2162,27 +2197,7 @@ func forkOracleRows(t *testing.T, c Catalog) []forkHistory {
 					groups = append(groups, group)
 				}
 			}
-			var acts []act
-			for _, group := range groups {
-				if len(group) > 4 {
-					t.Fatal("fork oracle exceeds four tied actions")
-				}
-				for _, a := range group {
-					action, from, to := "replace", d[a.from], d[a.to]
-					if a.from == "" {
-						action, from, to = "approve", to, ""
-					} else if a.to == "" {
-						action = "withdraw"
-					}
-					event := exampleAct(action, toolsIssue, from, to, a.minute)
-					if a.fault != "" {
-						event.Current.ID = "second-X"
-						event.Current.Author.Verified = false
-						event.Attested = event.Current
-					}
-					acts = append(acts, event)
-				}
-			}
+			acts := forkActs(t, groups, d)
 			out := enumerateFork(groups)
 			// Two seed orders times six permutations of the tied group.
 			if !out.possible["E"] || tc.name == "30709701" && mode == "verified" && (out.total != 12 || out.alone != 4) {
@@ -2339,8 +2354,70 @@ func testForkLimits(t *testing.T) {
 	})
 }
 
+func terminalHistories(t *testing.T, c Catalog) []forkHistory {
+	t.Helper()
+	d := forkDigests(c)
+	d["x"], d["e"] = putManifest(c, d["X"]), singletonDigest
+	d["z"], d["w"] = putManifest(c, d["Z"]), putManifest(c, d["W"])
+	batch := []oracleAct{{4, "x", "e", ""}, {4, "x", "z", ""}}
+	self := oracleAct{4, "X", "X", ""}
+	drop := oracleAct{4, "X", "", ""}
+	var rows []forkHistory
+	for _, tc := range []struct {
+		name, seed   string
+		tied, later  []oracleAct
+		total, alone int
+		members      string
+		gaps         []Reason
+	}{
+		{"moved singleton", "x", batch, []oracleAct{{5, "e", "w", ""}}, 4, 0, "EWZ", nil},
+		{"terminal singleton", "x", batch, []oracleAct{{5, "z", "w", ""}}, 4, 2, "EW", []Reason{{"unproven_order", d["x"]}}},
+		{"retired singleton", "x", batch, []oracleAct{{5, "e", "", ""}}, 4, 2, "EZ", []Reason{{"unproven_order", d["x"]}}},
+		{"self and withdrawal", "X", []oracleAct{self, drop}, nil, 4, 4, "E", nil},
+		{"withdrawal only", "X", []oracleAct{drop}, nil, 2, 2, "E", nil},
+		{"self only", "X", []oracleAct{self}, nil, 2, 0, "EX", nil},
+		{"unverified self", "X", []oracleAct{{4, "X", "X", "actor"}}, nil, 4, 0, "EX", []Reason{{"actor_verification", "second-X"}}},
+		{"unverified exit", "X", []oracleAct{self, drop, {4, "X", "Z", "actor"}}, nil, 24, 18, "EZ", []Reason{{"unproven_order", d["X"]}, {"actor_verification", "second-X"}}},
+		{"competing exit", "X", []oracleAct{self, drop, {4, "X", "Z", ""}}, nil, 12, 6, "EZ", []Reason{{"unproven_order", d["X"]}}},
+	} {
+		groups := [][]oracleAct{{{1, "", "E", ""}, {1, "", tc.seed, ""}}, tc.tied}
+		if len(tc.later) > 0 {
+			groups = append(groups, tc.later)
+		}
+		acts := forkActs(t, groups, d)
+		out := enumerateFork(groups)
+		if out.total != tc.total || out.alone != tc.alone || strings.Join(slices.Sorted(maps.Keys(out.possible)), "") != tc.members {
+			t.Fatalf("unexpected terminal histories for %s: %+v", tc.name, out)
+		}
+		for _, missing := range []bool{false, true} {
+			want := Authority{Manual: !missing && out.alone == out.total, Live: exactTools(), Markers: Markers{Conflict: ReasonSet{}, Incomplete: ReasonSet{}}}
+			for _, gap := range tc.gaps {
+				want.Incomplete[gap] = struct{}{}
+			}
+			for member := range out.possible {
+				if out.alone == 0 {
+					want.Conflict[Reason{"competing_approval", d[member]}] = struct{}{}
+					if member != "E" {
+						want.Live[d[member]] = Competitor
+					}
+				}
+				if missing {
+					want.Incomplete[Reason{"unknown_declaration", d[member]}] = struct{}{}
+				}
+			}
+			if missing {
+				want.Live = nil
+				want.Incomplete[missingExact()] = struct{}{}
+			}
+			rows = append(rows, forkHistory{fmt.Sprintf("%s/missing=%t", tc.name, missing), acts, missing, want})
+		}
+	}
+	return rows
+}
+
 func testForkMembers(t *testing.T) {
 	p := approvedExample(t)
+	runForkRows(t, p, terminalHistories(t, p.Catalog))
 	d := forkDigests(p.Catalog)
 	x, y, z, w := d["X"], d["Y"], d["Z"], d["W"]
 	batch := func(members ...string) string { return putManifest(p.Catalog, members...) }
@@ -2457,6 +2534,8 @@ func testForkMemberCosts(t *testing.T) {
 		acts []act
 		want historyCounts
 	}{
+		{"moved singleton", []act{batchApproval(old, 1), batch(toolsDigest), batch(d["Z"]), exampleAct("replace", batchIssue, singletonDigest, putManifest(p.Catalog, d["W"]), 5)}, historyCounts{533, 181, 1, 8, 0, 0, 6, 0, 1, 3, 5}},
+		{"self and withdrawal", []act{approval(d["X"], 1), move("X", "X", 4), exampleAct("withdraw", toolsIssue, d["X"], "", 4)}, historyCounts{100, 41, 1, 2, 0, 0, 0, 0, 0, 0, 1}},
 		{"stale terminal", []act{approval(d["X"], 1), move("X", "D", 4), move("X", "Y", 4)}, historyCounts{289, 100, 1, 6, 0, 0, 4, 0, 0, 2, 2}},
 		{"repeated member", []act{batchApproval(old, 1), batch(d["Y"]), batch(d["Y"], sibling)}, historyCounts{321, 112, 1, 6, 0, 0, 4, 0, 0, 2, 1}},
 		{"two forks", []act{approval(d["X"], 1), approval(d["W"], 1), move("X", "Y", 4), move("X", "Z", 4), move("W", "Z", 5), move("W", "Y", 5)}, historyCounts{681, 239, 1, 14, 2, 2, 8, 0, 2, 4, 6}},

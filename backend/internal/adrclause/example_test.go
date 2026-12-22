@@ -494,6 +494,7 @@ func TestForkProjection(t *testing.T) {
 	}{
 		{"regression", forkHistories(p.Catalog)},
 		{"oracle", forkOracleRows(t, p.Catalog)},
+		{"terminal", terminalHistories(t, p.Catalog)},
 	} {
 		for _, row := range group.rows {
 			t.Run(group.name+"/"+row.name, func(t *testing.T) {
