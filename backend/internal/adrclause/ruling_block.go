@@ -1,0 +1,283 @@
+package adrclause
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// Offsets are absolute, half-open byte ranges in the original issue body.
+// A trailing newline belongs to the line it terminates.
+type rulingPassage struct {
+	Start, End int
+	Span       Span
+	Quote      string
+}
+
+type rulingBlock struct {
+	rulingPassage
+	Decision, Date, Option string
+	// Same offsets as Quote, with headings and opaque material masked.
+	prose string
+}
+
+// exactPassage checks a literal against a previously pinned outer passage.
+func exactPassage(outer, p rulingPassage) bool {
+	if p.Start < outer.Start || p.End > outer.End || p.Start >= p.End {
+		return false
+	}
+	start := p.Start - outer.Start
+	line := outer.Span.Start + strings.Count(outer.Quote[:start], "\n")
+	return outer.Quote[start:p.End-outer.Start] == p.Quote &&
+		p.Span == (Span{line, line + strings.Count(strings.TrimSuffix(p.Quote, "\n"), "\n")})
+}
+
+var (
+	rulingTitle = regexp.MustCompile(`^Constraints \(Captain (D[1-9][0-9]*)(?: ([A-Za-z0-9]+))?, ([0-9]{4}-[0-9]{2}-[0-9]{2})\)$`)
+	rulingToken = regexp.MustCompile(`\b[A-Za-z0-9]+\b`)
+)
+
+// scanRulingBlocks retains nested sections and all original bytes. Only
+// visible prose can supply content or anchor an attested selection.
+func scanRulingBlocks(body string) []rulingBlock {
+	var blocks []rulingBlock
+	var open [7]*rulingBlock
+	var fence string
+	var example int
+	prose := []byte(strings.Repeat(" ", len(body)))
+	paragraph := -1
+	flush := func(end int) {
+		if paragraph >= 0 {
+			copy(prose[paragraph:end], masked(body[paragraph:end]))
+			paragraph = -1
+		}
+	}
+	// Track real levels, including skipped levels and nested rulings.
+	closeSections := func(level, offset, line int) {
+		for i := level; i < len(open); i++ {
+			if b := open[i]; b != nil {
+				b.End, b.Span.End = offset, line-1
+				b.Quote = body[b.Start:offset]
+				b.prose = string(prose[b.Start:offset])
+				// masked marks code and quotations with bytes 1 and 2.
+				if strings.IndexFunc(b.prose, func(r rune) bool { return r > 2 && !unicode.IsSpace(r) }) >= 0 {
+					blocks = append(blocks, *b)
+				}
+				open[i] = nil
+			}
+		}
+	}
+
+	offset, line := 0, 1
+	for offset < len(body) {
+		raw, _, _ := strings.Cut(body[offset:], "\n")
+		text := strings.TrimSuffix(raw, "\r")
+		left := strings.TrimLeft(text, " \t")
+		m, h := fenceRE.FindStringSubmatch(text), headingRE.FindStringSubmatch(text)
+		switch {
+		case fence != "" || m != nil:
+			flush(offset)
+			if m != nil {
+				if fence != "" {
+					if strings.HasPrefix(m[1], fence) && strings.Trim(m[2], " \t") == "" {
+						fence = ""
+					}
+				} else if m[1][0] != '`' || !strings.Contains(m[2], "`") {
+					fence = m[1]
+				}
+			}
+		case h != nil:
+			flush(offset)
+			level, title := len(h[1]), strings.TrimRight(h[2], " \t")
+			closeSections(level, offset, line)
+			if level <= example {
+				example = 0
+			}
+			if example == 0 {
+				if exampleHeading.MatchString(title) {
+					example = level
+				} else if m := rulingTitle.FindStringSubmatch(title); m != nil {
+					if date, err := time.Parse(time.DateOnly, m[3]); err == nil && date.Year() > 0 {
+						open[level] = &rulingBlock{
+							rulingPassage: rulingPassage{Start: offset, Span: Span{Start: line}},
+							Decision:      m[1], Date: m[3], Option: m[2],
+						}
+					}
+				}
+			}
+		case example != 0 || left == "" || strings.HasPrefix(left, ">") ||
+			len(text)-len(left) >= 4 || strings.Contains(text[:len(text)-len(left)], "\t"):
+			flush(offset)
+		case paragraph < 0:
+			paragraph = offset
+		}
+		offset = min(len(body), offset+len(raw)+1)
+		line++
+	}
+	flush(offset)
+	closeSections(1, offset, line)
+	return blocks
+}
+
+// These are independent offline observations. The last change identifies a
+// particular current occurrence, even if another has byte-identical text.
+type bodyObservation struct {
+	Repo                  Repository
+	Issue, Revision, Body string
+	Verified, Complete    bool
+	LastChange            map[rulingPassage]string
+}
+
+type placementEvent struct {
+	ID, Revision string
+	Actor        forgeUser
+	At           time.Time
+	TimeProven   bool
+}
+
+// Each attested adjacent edit concerns this placement, including its location.
+type placementEdit struct {
+	From, To  string
+	Unchanged bool
+}
+
+// Complete attests both the decision's full option set (possibly empty)
+// and every explicit in-body selection, anchored on the literal option.
+type rulingChoice struct {
+	Complete   bool
+	Options    []string
+	Selections []rulingPassage
+}
+
+type placementProof struct {
+	Repo                      Repository
+	Issue, Revision           string
+	Passage                   rulingPassage
+	Decision, Date, Option    string // as written in the heading
+	Event                     placementEvent
+	Verified, HistoryComplete bool
+	Edits                     []placementEdit
+	Choice                    rulingChoice
+}
+
+type pinnedPlacement struct {
+	Repo            Repository
+	Issue, Revision string
+	Block           rulingBlock
+	Option          string // resolved from heading and selection evidence
+	Event           placementEvent
+}
+
+func rulingSelection(b rulingBlock, choice rulingChoice) (string, string) {
+	switch {
+	case !choice.Complete:
+		return "", "unknown_choice"
+	case len(choice.Selections) > 1:
+		return "", "multiple_selections"
+	}
+	option := b.Option
+	if len(choice.Selections) > 0 {
+		p := choice.Selections[0]
+		if !exactPassage(b.rulingPassage, p) {
+			return "", "selection_passage"
+		}
+		visible := false
+		for _, token := range rulingToken.FindAllStringIndex(b.prose, -1) {
+			if token[0]+b.Start == p.Start && token[1]+b.Start == p.End {
+				visible = true
+				break
+			}
+		}
+		if !visible {
+			return "", "selection_not_literal"
+		}
+		if option != "" && option != p.Quote {
+			return "", "selection_disagreement"
+		}
+		option = p.Quote
+	}
+	switch {
+	case len(choice.Options) == 0 && option != "":
+		return "", "unexpected_selection"
+	case len(choice.Options) > 0 && option == "":
+		return "", "missing_selection"
+	case option != "" && !slices.Contains(choice.Options, option):
+		return "", "unknown_option"
+	}
+	return option, ""
+}
+
+func (p placementProof) continuity() string {
+	if !p.HistoryComplete || strings.TrimSpace(p.Event.Revision) == "" {
+		return "missing_history"
+	}
+	revision := p.Event.Revision
+	seen := map[string]bool{revision: true}
+	for _, edit := range p.Edits {
+		if edit.From != revision || strings.TrimSpace(edit.To) == "" || seen[edit.To] {
+			return "broken_history"
+		}
+		if !edit.Unchanged {
+			return "placement_changed"
+		}
+		revision = edit.To
+		seen[revision] = true
+	}
+	if revision != p.Revision {
+		return "uncovered_revision"
+	}
+	return ""
+}
+
+// pinPlacement checks one record against the full current observation.
+// The caller binds the issue and reconciles competing observations. The
+// historical identity and authority of the actor are separate questions.
+func pinPlacement(body bodyObservation, p placementProof, at time.Time) (pinnedPlacement, string) {
+	switch {
+	case !body.Verified:
+		return pinnedPlacement{}, "unverified_body"
+	case !body.Complete:
+		return pinnedPlacement{}, "incomplete_body"
+	case !p.Verified:
+		return pinnedPlacement{}, "unverified_placement"
+	case body.Repo != p.Repo:
+		return pinnedPlacement{}, "placement_repository"
+	case body.Issue != p.Issue:
+		return pinnedPlacement{}, "placement_issue"
+	case strings.TrimSpace(body.Revision) == "" || body.Revision != p.Revision:
+		return pinnedPlacement{}, "placement_revision"
+	}
+	for _, b := range scanRulingBlocks(body.Body) {
+		if b.Start != p.Passage.Start || b.End != p.Passage.End || b.Span != p.Passage.Span {
+			continue
+		}
+		event := body.LastChange[b.rulingPassage]
+		switch {
+		case b.Quote != p.Passage.Quote:
+			return pinnedPlacement{}, "placement_quote"
+		case b.Decision != p.Decision:
+			return pinnedPlacement{}, "placement_decision"
+		case b.Date != p.Date:
+			return pinnedPlacement{}, "placement_date"
+		case b.Option != p.Option:
+			return pinnedPlacement{}, "placement_option"
+		case strings.TrimSpace(event) == "":
+			return pinnedPlacement{}, "missing_event"
+		case event != p.Event.ID:
+			return pinnedPlacement{}, "placement_event"
+		case !p.Event.TimeProven || p.Event.At.IsZero() || p.Event.At.After(at):
+			return pinnedPlacement{}, "placement_time"
+		}
+		if gap := p.continuity(); gap != "" {
+			return pinnedPlacement{}, gap
+		}
+		option, gap := rulingSelection(b, p.Choice)
+		if gap != "" {
+			return pinnedPlacement{}, gap
+		}
+		return pinnedPlacement{body.Repo, body.Issue, body.Revision, b, option, p.Event}, ""
+	}
+	return pinnedPlacement{}, "placement_location"
+}
