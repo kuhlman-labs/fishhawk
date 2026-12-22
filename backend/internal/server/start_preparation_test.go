@@ -787,8 +787,11 @@ func TestStartPoolPostgresParity(t *testing.T) {
 					}
 					for _, entry := range []*audit.Entry{entries[0], globals[0]} {
 						var data map[string]any
-						if err := json.Unmarshal(entry.Payload, &data); err != nil || data["reason"] != "approved" || data["workflow_id"] != "guarded" || data["repo"] != "x/y" || data["suppressed_rejection"] == "" {
+						if err := json.Unmarshal(entry.Payload, &data); err != nil || data["reason"] != "approved" || data["workflow_id"] != "guarded" || data["repo"] != "x/y" {
 							t.Fatalf("payload=%s err=%v", entry.Payload, err)
+						}
+						if rejection, ok := data["suppressed_rejection"].(string); !ok || rejection == "" {
+							t.Fatalf("want nonempty suppressed_rejection for run_id=%v, got %v", entry.RunID, data)
 						}
 					}
 				} else if len(entries) != 0 {

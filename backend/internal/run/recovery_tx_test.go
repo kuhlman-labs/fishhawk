@@ -269,7 +269,7 @@ func TestRecoveryTxDrift(t *testing.T) {
 	for _, tc := range []struct{ name, reason string }{
 		{"stage-added", "stage membership"}, {"stage-moved-during-discovery", "duplicate stage"}, {"stage-missing", "lock recovery stage"}, {"stage-replaced", "lock recovery stage"}, {"stage-owner", "stage owner"},
 		{"empty-lineage", "wrong target"}, {"wrong-target", "wrong target"}, {"wrong-hop", "unexpected parent hop"}, {"missing-run", "discover run"}, {"parent", "locked identity"}, {"decomposed-from", "locked identity"},
-		{"slice", "locked identity"}, {"repo", "locked identity"}, {"tenant", "locked identity"}, {"null-tenant", "locked identity"},
+		{"slice", "locked identity"}, {"repo", "locked identity"}, {"tenant", "locked identity"}, {"null-tenant", "locked identity"}, {"tenant-switch", "locked identity"},
 		{"pinned-lineage", "locked identity"}, {"plan-stage", "locked identity"}, {"plan-reordered", "locked identity"}, {"plan-id", "discovery"}, {"selected-implement", "first implement stage"}, {"sequence", "first implement stage"},
 		{"no-implement", "first implement stage"}, {"implement-on-parent", "first implement stage"}, {"earlier-nonfailed", "first implement stage"}, {"locked-reason", "changed after discovery"}, {"stage-state", "not failed"}, {"missing-category", "no FailureCategory"}, {"other-category", "not category B"}, {"not-child", "no parent"},
 		{"run-running", "state \"running\""}, {"run-cancelled", "state \"cancelled\""}, {"run-succeeded", "state \"succeeded\""},
@@ -316,6 +316,14 @@ func TestRecoveryTxDrift(t *testing.T) {
 			case "repo", "pinned-lineage":
 				update = "UPDATE runs SET repo='acme/other' WHERE id=$1"
 				args = []any{f.parent}
+			case "tenant-switch":
+				// The privileged pool can see both accounts across the switch.
+				other := uuid.New()
+				f.exec(t, "INSERT INTO accounts(id,account_key) VALUES($1,'tenant-a'),($2,'tenant-b')", account, other)
+				f.exec(t, "UPDATE runs SET account_id=$2 WHERE id=$1", f.child, account)
+				f.target.Lineage[0].AccountID = account.String()
+				update = "UPDATE runs SET account_id=$2 WHERE id=$1"
+				args = []any{f.child, other}
 			case "tenant", "null-tenant":
 				f.exec(t, "INSERT INTO accounts(id,account_key) VALUES($1,'tenant-a')", account)
 				if tc.name == "tenant" {
@@ -456,6 +464,44 @@ func TestRecoveryTxLocalPlan(t *testing.T) {
 			return nil
 		}))
 	}
+}
+
+func TestRecoveryBlocksStageInsert(t *testing.T) {
+	f := newRecoveryFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(8*time.Second))
+	defer cancel()
+	tx, err := f.pool.Begin(ctx)
+	recoveryOK(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = LockRecoveryTx(ctx, tx, f.target)
+	recoveryOK(t, err)
+
+	// After the final reload, the new stage's FK needs KEY SHARE on the
+	// parent run. NO KEY UPDATE would let the insert through.
+	writer, err := f.pool.Acquire(ctx)
+	recoveryOK(t, err)
+	defer writer.Release()
+	pid := writer.Conn().PgConn().PID()
+	insertCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		_, err := writer.Exec(insertCtx, `INSERT INTO stages(id,run_id,sequence,stage_type,executor_kind,executor_ref)
+ VALUES($1,$2,2,'review','human','r')`, uuid.UUID{4}, f.parent)
+		done <- err
+	}()
+	defer func() { stop(); <-done }()
+
+	for blocked := false; !blocked; {
+		select {
+		case err := <-done:
+			t.Fatalf("stage insert on parent %s finished before recovery released its lock: %v", f.parent, err)
+		default:
+		}
+		recoveryOK(t, tx.QueryRow(ctx, "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))", pid).Scan(&blocked))
+	}
+	recoveryOK(t, tx.Commit(ctx))
+	recoveryOK(t, <-done)
 }
 
 // Probe with separate autocommit statements. A NOWAIT conflict aborts the
