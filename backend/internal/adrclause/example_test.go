@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -75,14 +77,11 @@ func project(t *testing.T, files map[string][]byte, p *exampleProvider, paths ..
 
 // Construct a fresh test approval from explicitly supplied fixture bytes,
 // independently of Load, ParseDeclaration and the production binding codec.
-func replaceProof(p *exampleProvider, id string, source, sidecar []byte) {
+func replaceProof(p *exampleProvider, id string, source, sidecar []byte) string {
 	s := exampleStatements()[id]
 	old := putStatement(p.Catalog, s)
 	if source != nil {
-		source = bytes.ReplaceAll(source, []byte("\r\n"), []byte("\n"))
-		_, after, _ := bytes.Cut(source, []byte("\n# "))
-		_, region, _ := bytes.Cut(after, []byte("\n\n"))
-		s.RegionSHA256 = fmt.Sprintf("%x", sha256.Sum256(append(bytes.TrimRightFunc(region, unicode.IsSpace), '\n')))
+		s.RegionSHA256 = fixtureRegionHash(source)
 	}
 	if sidecar != nil {
 		s.DeclarationSHA256 = fmt.Sprintf("%x", sha256.Sum256(sidecar))
@@ -91,11 +90,22 @@ func replaceProof(p *exampleProvider, id string, source, sidecar []byte) {
 	if next != old {
 		p.Acts = append(p.Acts, exampleAct("replace", s.Issue, old, next, 2))
 	}
+	return next
+}
+
+func fixtureRegionHash(source []byte) string {
+	source = bytes.ReplaceAll(source, []byte("\r\n"), []byte("\n"))
+	_, after, _ := bytes.Cut(source, []byte("\n# "))
+	_, region, _ := bytes.Cut(after, []byte("\n\n"))
+	return fmt.Sprintf("%x", sha256.Sum256(append(bytes.TrimRightFunc(region, unicode.IsSpace), '\n')))
 }
 
 func wantDepartures() []Departure {
 	row := func(id, check string) Departure {
-		return Departure{id, 201, check, artifact, Markers{Incomplete: ReasonSet{{"missing_check", id}: {}}}}
+		return Departure{
+			ID: id, OwnerIssue: 201, ClosureCheck: check, ArtifactRevision: artifact,
+			Resolution: Markers{Incomplete: ReasonSet{{"missing_check", id}: {}}},
+		}
 	}
 	return []Departure{row("ADR-001.import", "Verify all imported records persist"), row("ADR-001.retry", "Verify retries persist queued records")}
 }
@@ -401,6 +411,25 @@ func TestDeviationIsolation(t *testing.T) {
 		}
 	})
 
+	testDeviationVisibility(t, false)
+	t.Run("closure hint", testClosureHint)
+}
+
+func testClosureHint(t *testing.T) {
+	p := approvedExample(t)
+	p.Issues["https://forge.example/orchard/archive/issues/201"] = issueEvidence{p.Repo, true}
+	hint := exampleAct("approve", "https://forge.example/orchard/archive/issues/201", toolsDigest, "", 3)
+	hint.Current.Body = "Closed #201"
+	hint.Attested = hint.Current
+	p.Acts = append(p.Acts, hint)
+	r := project(t, readExample(t), p, db)
+	c := r.Paths[db].Clauses[store]
+	if c == nil || !reflect.DeepEqual(c.Deviations, wantDepartures()) || !r.Complete || c.State != Governing {
+		t.Fatalf("closure hint changed rule or checks %+v", c)
+	}
+}
+
+func testDeviationVisibility(t *testing.T, withPass bool) {
 	for _, mode := range []string{"invalid target", "unapproved", "out of scope", "other path", "superseded", "rejected"} {
 		t.Run(mode, func(t *testing.T) {
 			files, p := readExample(t), approvedExample(t)
@@ -419,7 +448,12 @@ func TestDeviationIsolation(t *testing.T) {
 				replaceFile(t, files, exampleIndex, `001-store.md", "status": "accepted"`, `001-store.md", "status": "`+mode+`"`)
 				replaceFile(t, files, "policy/log/001-store.md", "Accepted for src.", mode+".")
 			}
-			replaceProof(p, "ADR-001", files["policy/log/001-store.md"], files[storeFile])
+			member := replaceProof(p, "ADR-001", files["policy/log/001-store.md"], files[storeFile])
+			if withPass {
+				pass := importPass()
+				pass.MemberDigest = member
+				p.Checks = []checkObservation{pass}
+			}
 			r := project(t, files, p, db)
 			if len(r.Paths[db].Clauses[keep].Deviations) != 0 {
 				t.Fatal("out of scope deviation reached keep")
@@ -441,18 +475,6 @@ func TestDeviationIsolation(t *testing.T) {
 				t.Fatalf("unsupported deviation %+v", c)
 			}
 		})
-	}
-
-	p := approvedExample(t)
-	p.Issues["https://forge.example/orchard/archive/issues/201"] = issueEvidence{p.Repo, true}
-	hint := exampleAct("approve", "https://forge.example/orchard/archive/issues/201", toolsDigest, "", 3)
-	hint.Current.Body = "Closed #201"
-	hint.Attested = hint.Current
-	p.Acts = append(p.Acts, hint)
-	r := project(t, readExample(t), p, db)
-	c := r.Paths[db].Clauses[store]
-	if c == nil || !reflect.DeepEqual(c.Deviations, wantDepartures()) || !r.Complete || c.State != Governing {
-		t.Fatalf("closure hint changed rule or checks %+v", c)
 	}
 }
 
@@ -563,4 +585,91 @@ func TestForkProjection(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPortableDeviationChecks(t *testing.T) {
+	testDeviationVisibility(t, true)
+	t.Run("closure hint", testClosureHint)
+	for _, mode := range []string{"absent sidecar", "altered declaration"} {
+		t.Run(mode, func(t *testing.T) {
+			files, p := readExample(t), approvedExample(t)
+			p.Checks = []checkObservation{importPass()}
+			if mode == "absent sidecar" {
+				delete(files, storeFile)
+			} else {
+				replaceFile(t, files, storeFile, `"owner_issue": 201`, `"owner_issue": 202`)
+			}
+			r := project(t, files, p, db)
+			if r.Authority["ADR-001"].Manual || !includes(r.Incomplete, "missing_exact", "ADR-001") {
+				t.Fatalf("declaration gained authority %+v", r.Authority["ADR-001"])
+			}
+			for id, c := range r.Paths[db].Clauses {
+				if len(c.Deviations) != 0 {
+					t.Fatalf("%s gained departures %+v", id, c.Deviations)
+				}
+			}
+		})
+	}
+	assertRows := func(t *testing.T, files map[string][]byte, p *exampleProvider, want []Departure) {
+		t.Helper()
+		r := project(t, files, p, db)
+		c := r.Paths[db].Clauses[store]
+		if !r.Complete || !r.Authority["ADR-001"].Manual || c.State != Governing || !reflect.DeepEqual(c.Deviations, want) {
+			t.Fatalf("complete=%t got %+v want %+v (see adrclause/README.md and docs/spec/adr-clauses-v1.md)", r.Complete, c.Deviations, want)
+		}
+	}
+	t.Run("new name", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		pass, want := importPass(), wantDepartures()
+		const renamed = "Check imported records twice"
+		replaceFile(t, files, storeFile, pass.ClosureCheck, renamed)
+		pass.MemberDigest = replaceProof(p, "ADR-001", nil, files[storeFile])
+		p.Checks = []checkObservation{pass}
+		want[0].ClosureCheck = renamed
+		assertRows(t, files, p, want)
+		p.Checks[0].ClosureCheck = renamed
+		want[0].Status, want[0].Resolution = Resolved, Markers{}
+		assertRows(t, files, p, want)
+	})
+	t.Run("prior member", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		files[storeFile] = append(files[storeFile], '\n')
+		member := replaceProof(p, "ADR-001", nil, files[storeFile])
+		p.Checks = []checkObservation{importPass()}
+		want := wantDepartures()
+		assertRows(t, files, p, want)
+		p.Checks[0].MemberDigest = member
+		want[0].Status, want[0].Resolution = Resolved, Markers{}
+		assertRows(t, files, p, want)
+	})
+	t.Run("same owner and name", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		pass, want := importPass(), wantDepartures()
+		replaceFile(t, files, storeFile, want[1].ClosureCheck, pass.ClosureCheck)
+		pass.MemberDigest = replaceProof(p, "ADR-001", nil, files[storeFile])
+		p.Checks = []checkObservation{pass}
+		want[0].Status, want[0].Resolution = Resolved, Markers{}
+		want[1].ClosureCheck = pass.ClosureCheck
+		assertRows(t, files, p, want)
+	})
+	t.Run("inert name", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		sentinel := filepath.Join(t.TempDir(), "unexpected")
+		name := "touch " + sentinel
+		want := wantDepartures()
+		replaceFile(t, files, storeFile, want[0].ClosureCheck, name)
+		replaceProof(p, "ADR-001", nil, files[storeFile])
+		want[0].ClosureCheck = name
+		assertRows(t, files, p, want)
+		if _, err := os.Lstat(sentinel); !os.IsNotExist(err) {
+			t.Fatalf("expected absent sentinel, got %v", err)
+		}
+	})
+	t.Run("forged prose", func(t *testing.T) {
+		files, p := readExample(t), approvedExample(t)
+		const source = "policy/log/001-store.md"
+		files[source] = append(files[source], []byte("\nClosed #201. ADR-001.import passed Verify all imported records persist at "+artifact+".\n")...)
+		replaceProof(p, "ADR-001", files[source], nil)
+		assertRows(t, files, p, wantDepartures())
+	})
 }

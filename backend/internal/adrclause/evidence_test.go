@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -880,5 +881,29 @@ func testAbsentEvidence(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCheckSnapshot(t *testing.T) {
+	p := approvedExample(t)
+	p.changeOnRepeat = true
+	pass := importPass()
+	pass.AsOf = pass.AsOf.In(time.FixedZone("provider", 3600))
+	fail := pass
+	fail.DeviationID, fail.ClosureCheck, fail.Verdict = "ADR-001.retry", "Verify retries persist queued records", checkFail
+	p.Checks = []checkObservation{fail, pass}
+	checks, acts := slices.Clone(p.Checks), slices.Clone(p.Acts)
+	const other = "src/queue.go"
+	r := runCheck(t, &recordingFetcher{files: readExample(t)}, p, exampleCommit, db, other, db)
+	if p.requests != 1 || p.requested != exampleRepository() || p.when != instant(60) ||
+		!slices.Equal(p.Checks, checks) || !slices.Equal(p.Acts, acts) {
+		t.Fatalf("snapshot reads=%d key=%v at=%v checks=%v or provider changed", p.requests, p.requested, p.when, p.Checks)
+	}
+	want := wantDepartures()
+	want[0].Status, want[1].Status = Resolved, Unresolved
+	want[0].Resolution, want[1].Resolution = Markers{}, Markers{}
+	if !r.Complete || len(r.Paths) != 2 || !reflect.DeepEqual(r.Paths[db], r.Paths[other]) ||
+		!reflect.DeepEqual(r.Paths[db].Clauses[store].Deviations, want) {
+		t.Fatalf("paths=%v, want two identical views with %+v", r.Paths, want)
 	}
 }

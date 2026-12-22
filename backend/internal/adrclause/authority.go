@@ -23,6 +23,13 @@ func VerifyAuthority(ctx context.Context, repo Repository, at time.Time, provide
 }
 
 func verifyWithLimits(ctx context.Context, repo Repository, at time.Time, provider EvidenceProvider, archive Archive, limits historyLimits) map[string]Authority {
+	authority, _ := verifySnapshot(ctx, repo, at, provider, archive, limits)
+	return authority
+}
+
+// Both consumers use the same pinned inventory. Never return observations
+// from a snapshot that cannot establish the archive identity.
+func verifySnapshot(ctx context.Context, repo Repository, at time.Time, provider EvidenceProvider, archive Archive, limits historyLimits) (map[string]Authority, []checkObservation) {
 	s, gaps := fetchEvidence(ctx, repo, at, provider)
 	// Optional fetch identifiers can contradict the independent key, never supply it.
 	if ref := archive.repo; len(gaps) == 0 && (ref.ID != "" && ref.ID != repo.RepoID || ref.Host != "" && ref.Host != repo.Host) {
@@ -48,7 +55,10 @@ func verifyWithLimits(ctx context.Context, repo Repository, at time.Time, provid
 		out.Manual = guaranteed && len(out.Incomplete) == 0 && len(out.Conflict) == 0
 		result[id] = out
 	}
-	return result
+	if len(gaps) != 0 {
+		return result, nil
+	}
+	return result, s.Checks
 }
 
 // An issue with incomplete pagination can still provide positive evidence.

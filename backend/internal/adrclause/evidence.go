@@ -11,7 +11,7 @@ import (
 
 // EvidenceProvider is the independent offline boundary for #6366. Only the
 // repository and evaluation instant select the snapshot. No candidate data
-// selects comments, preimages, designations or historical seats. There is
+// selects checks, comments, preimages, designations or seats. There is
 // deliberately no live implementation. ADR-170, pending transcription:
 // https://github.com/kuhlman-labs/fishhawk/issues/6354
 // https://github.com/kuhlman-labs/fishhawk/issues/6354#issuecomment-7672984634
@@ -29,7 +29,24 @@ type evidenceSnapshot struct {
 	Issues                     map[string]issueEvidence
 	Catalog                    Catalog
 	Acts                       []act
+	Checks                     []checkObservation
 	conflicting                map[string]bool
+}
+
+type checkVerdict string
+
+const (
+	checkPass checkVerdict = "pass"
+	checkFail checkVerdict = "fail"
+)
+
+// AsOf is when the provider attests the result is current, independent
+// of execution time. ClosureCheck is a literal name only.
+type checkObservation struct {
+	MemberDigest, DeviationID, ClosureCheck, ArtifactRevision string
+	AsOf                                                      time.Time
+	Verified                                                  bool
+	Verdict                                                   checkVerdict
 }
 
 // A known empty issue proves absence. Unknown includes candidate-only claims.
