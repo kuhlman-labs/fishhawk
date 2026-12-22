@@ -2173,7 +2173,8 @@
         "ADR-077"
       ],
       "amended_by": [
-        "ADR-175"
+        "ADR-175",
+        "ADR-177"
       ],
       "applies_to": []
     },
@@ -2283,6 +2284,18 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-177",
+      "title": "Define the receipt retention clock and database privileges",
+      "path": "docs/adr/177-receipt-retention-clock-and-database-privileges.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-164"
+      ],
       "applies_to": []
     }
   ]
