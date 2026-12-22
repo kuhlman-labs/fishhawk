@@ -139,7 +139,9 @@ func bodyEvidence(r *Record, key triple) (LeadState, string, Markers) {
 	for _, entry := range r.Entries {
 		f := entry.Fields[key.kind]
 		contains := slices.Contains(f.Values, key.to)
-		detail := fmt.Sprintf("%s:%d %s %s %q", r.Index.Path, entry.Span.Start, key.from, key.kind, f.Values)
+		// Origins share the full list. Keep per-target details local even
+		// when copied into conflict and relationship findings.
+		detail := fmt.Sprintf("%s:%d %s %s %q (listed=%t)", r.Index.Path, entry.Span.Start, key.from, key.kind, key.to, contains)
 		if f.Uncertain && (contains || f.Unknown) {
 			m := Markers{Incomplete: ReasonSet{{"metadata_uncertain", key.from}: {}}}
 			if f.Conflict {
@@ -226,7 +228,7 @@ func (p *Report) reconcile(a Archive, ids []string, edges []changeClaim) {
 		if len(l.Conflict) > 0 {
 			for _, o := range l.Origins {
 				p.Findings = append(p.Findings, Finding{RecordID: o.RecordID, Field: o.Copy + "." + o.Field,
-					Detail: fmt.Sprintf("%s %s %s %q vs %s", l.From, l.Kind, l.To, o.Values, l.Detail), Markers: l.Markers})
+					Detail: fmt.Sprintf("%s %s %s vs %s", l.From, l.Kind, l.To, l.Detail), Markers: l.Markers})
 			}
 		}
 	}

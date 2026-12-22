@@ -2,6 +2,7 @@ package adrclause
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -437,6 +438,72 @@ func testPairedChanges(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestMetadataDetailBounds(t *testing.T) {
+	// Keep one declared relationship and add ordinary, unindexed targets.
+	targets := []string{"ADR-001"}
+	for i := 100; len(targets) < 64; i++ {
+		targets = append(targets, fmt.Sprintf("ADR-%d", i))
+	}
+	line := strings.Replace(packLine, "ADR-001", strings.Join(targets, `","`), 1)
+	for _, state := range []LeadState{Supported, Disputed} {
+		t.Run(string(state), func(t *testing.T) {
+			files := readExample(t)
+			body := line
+			disputed := state == Disputed
+			if disputed {
+				body += "\n" + strings.Replace(packLine, `["ADR-001"]`, "[]", 1)
+			}
+			replaceFile(t, files, packPath, packLine, body)
+			a := loadFiles(t, files)
+			r := a.Records["ADR-003"]
+			p := Validate(a)
+			edge := r.Declaration.Relationships[0]
+			wantEdge(t, p, edge, state)
+			var leadBytes, findingBytes, relationshipBytes, bodyFindings int
+			for _, target := range targets {
+				l := wantLead(t, p, "amends", "ADR-003", target, state)
+				leadBytes += len(l.Detail)
+				if !strings.Contains(l.Detail, packPath+":30") || !strings.Contains(l.Detail, target) ||
+					!slices.ContainsFunc(l.Origins, func(o Origin) bool {
+						return o.RecordID == l.From && o.Copy == "body" && o.Field == l.Kind && o.Span == (Span{30, 30}) &&
+							slices.Equal(o.Values, targets) && &o.Values[0] == &r.Entries[0].Fields[l.Kind].Values[0]
+					}) {
+					t.Fatalf("%s lost its source location or shared values", target)
+				}
+				if includes(l.Conflict, "metadata_conflict", l.From) != disputed ||
+					includes(l.Incomplete, "metadata_uncertain", l.From) != disputed ||
+					slices.Contains(l.Matches, edge) != (target == "ADR-001") {
+					t.Fatalf("%s lost causes or relationship evidence", target)
+				}
+			}
+			for _, f := range p.Findings {
+				findingBytes += len(f.Detail)
+				if f.Field == "body.amends" && includes(f.Conflict, "metadata_conflict", "ADR-003") &&
+					includes(f.Incomplete, "metadata_uncertain", "ADR-003") {
+					if !strings.Contains(f.Detail, packPath+":30") {
+						t.Fatal("lost disputed body location")
+					}
+					bodyFindings++
+				}
+				if f.ClaimID == edge.ID && f.Field == "relationships" {
+					relationshipBytes += len(f.Detail)
+					if !strings.Contains(f.Detail, packPath+":30") || !includes(f.Incomplete, "relationship_uncertain", edge.ID) {
+						t.Fatal("lost disputed relationship source or cause")
+					}
+				}
+			}
+			if disputed && (bodyFindings != len(targets) || relationshipBytes == 0) {
+				t.Fatalf("missing disputed findings: %d body, %d relationship bytes", bodyFindings, relationshipBytes)
+			}
+			// Include the reader's per-copy comparisons in the report budget.
+			t.Logf("%d targets: %d lead bytes, %d finding bytes (%d relationship)", len(targets), leadBytes, findingBytes, relationshipBytes)
+			if leadBytes > 128*len(targets) || findingBytes > 256*len(targets) || relationshipBytes > 160 {
+				t.Error("diagnostics repeated the metadata list")
+			}
+		})
 	}
 }
 
