@@ -772,6 +772,7 @@ ADR-079, ADR-080, ADR-088, ADR-089, ADR-090, ADR-091 → no edge.
 | [ADR-173](173-merge-candidate-recovery.md) | Bind recovered merge-candidate verification to its trigger | `accepted` | [#6412](https://github.com/kuhlman-labs/fishhawk/issues/6412) |
 | [ADR-174](174-child-pr-handoff.md) | Keep a bounded, redacted child PR handoff in the signed stage trace | `accepted` | [#6422](https://github.com/kuhlman-labs/fishhawk/issues/6422) |
 | [ADR-175](175-repository-start-keys-and-account-receipts.md) | Define how repository start keys and account receipts interact | `accepted` | [#6436](https://github.com/kuhlman-labs/fishhawk/issues/6436) |
+| [ADR-176](176-recovery-receipt-writer-compatibility.md) | Prove writer compatibility before activating recovery receipts | `accepted` | [#6454](https://github.com/kuhlman-labs/fishhawk/issues/6454) |
 
 ## Status unknown — needs captain confirmation
 
