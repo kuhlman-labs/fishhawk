@@ -7,23 +7,31 @@ The Codex estimates use OpenAI standard short-context prices and the
 to GPT-6.3 Astra for Codex executors and reviewers. Feature and hotfix plans use
 `xhigh` effort. Their implementations, backlog grooming and Codex reviews
 use `high`. Routine implementation and preview acceptance use `medium`.
-Upkeep scans leave effort unset. Claude runs only in review
-roles. GPT-6.2 Sol and GPT-6.1 Terra are also priced for workflows that
-select them.
+Upkeep scans leave effort unset. GPT-6.2 Sol and GPT-6.1 Terra are also priced
+for workflows that select them.
 
 GPT-6.3 Astra is priced at $8 / $40 / $0.40 cache
 read / $10 30-minute cache write per 1M tokens for workflows that select it
 ([model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)).
 [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
 
+Fishhawk uses Claude Fable 5.2 for standard Claude reviews, Opus 5.6
+for the architect and Sonnet 5.6 for security. Prices below are in USD
+per million tokens. Effort suffixes such as `-high` use the same rates.
+
+| Claude model | Input | Output | Cache read | 5-minute cache write |
+| --- | ---: | ---: | ---: | ---: |
+| [Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/overview) | $4 | $20 | $0.20 | $5 |
+| [Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/overview) | $2 | $10 | $0.10 | $2.50 |
+
 ## Pricing vintage and vendor sources
 
-`pricing.AsOf` is currently **`2026-12-11`**, reconciled against published
-standard paid-tier list prices from:
+`pricing.AsOf` is currently **`2026-12-22`**, reconciled against published
+standard paid-tier list prices.
 
-- **Anthropic** (`claude-*`): Anthropic API pricing (5-minute prompt-cache TTL
-  baseline; `claude-opus-5-5-*` and `claude-sonnet-5-5-*` prefixes also cover
-  Claude effort-suffixed IDs exposed by Antigravity `agy`).
+- **Anthropic** (`claude-*`) uses [Claude API pricing](https://platform.claude.com/docs/en/about-claude/pricing)
+  with a 5-minute prompt-cache TTL. Sonnet 5 and 5.5 retain their $0.20
+  cache read rate per million tokens.
 - **OpenAI** (`gpt-*`): OpenAI API pricing (standard short-context tier).
 - **Google** (`gemini-*`): Google Gemini Developer API pricing (`ai.google.dev`
   standard paid tier). Gemini 4 families (`gemini-4-carbon`, `gemini-4-argon`,

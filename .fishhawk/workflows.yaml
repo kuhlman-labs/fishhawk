@@ -66,19 +66,18 @@ review_conventions:
 
 # Reviewer personas (ADR-084). Each runs as one extra reviewer invocation with
 # its own remit, in addition to the stage's standard reviewers and under their
-# authority. The model and severity caps match the catch-rate evidence the
-# personas were measured under (docs/compliance/planreview-catchrate-evidence.md,
-# baseline d624cd36): claude-sonnet-5-5, medium cap.
+# authority. The historical catch rates below were measured with Sonnet 5.5
+# and a medium severity cap (docs/compliance/planreview-catchrate-evidence.md,
+# baseline d624cd36). They do not measure the 5.6 reviewers.
 reviewer_personas:
   # The architect (E78.6 #3757): checks a plan against the in-repo decision
   # record, cites ADRs verbatim, and flags undeclared new architectural
-  # direction. Attached statically to feature_change's plan review. Measured
-  # at 118/138 catch with 24/138 false alarms — expect roughly one advisory
-  # decision_record false alarm in six plans; its cap keeps it at medium.
+  # direction. Attached statically to feature_change's plan review. The baseline
+  # caught 118/138 cases with 24/138 false alarms.
   architect:
     agent:
       provider: claudecode
-      model: claude-sonnet-5-5
+      model: claude-opus-5-6
       reasoning_effort: high
     remit:
       path: docs/review/architect-remit.md
@@ -92,7 +91,7 @@ reviewer_personas:
   security:
     agent:
       provider: claudecode
-      model: claude-sonnet-5-5
+      model: claude-sonnet-5-6
       reasoning_effort: high
     remit:
       path: docs/review/security-remit.md
