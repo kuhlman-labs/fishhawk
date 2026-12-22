@@ -1,14 +1,127 @@
-# Offline ADR clause reader
+# Offline ADR clause checks
 
 `adrclause` reads repository evidence for the [ADR-120 A2](../../../docs/adr/120-decision-record-scaling.md)
 pilot for interactive lookup. The source prevails over a conflicting
 declaration. Withhold only conclusions that depend on missing or disputed
-evidence. Hashes, labels, selectors, declarations and comments grant no
-authority. This Apache core package follows [ADR-013](../../../docs/adr/013-apache-bsl-enterprise-boundary.md)
+evidence. A hash, label, selector, candidate declaration or unverified
+comment alone confers no authority. This Apache core package follows [ADR-013](../../../docs/adr/013-apache-bsl-enterprise-boundary.md)
 and changes no license, protocol or reviewer input.
-[#6354](https://github.com/kuhlman-labs/fishhawk/issues/6354) tracks ADR-170
-pending transcription. [#6341](https://github.com/kuhlman-labs/fishhawk/issues/6341)
-owns approval, cross-record validation and projection.
+[ADR-170 option 2](https://github.com/kuhlman-labs/fishhawk/issues/6354)
+is [ratified](https://github.com/kuhlman-labs/fishhawk/issues/6354#issuecomment-7672984634)
+and awaiting transcription. This offline pilot has no live provider, writer,
+backfill or activation path.
+
+## Checking paths
+
+`Check(ctx, resolver, query, provider)` calls `Load`, `Validate` and
+`VerifyAuthority` once for the entire query. Provide the pinned index
+request in `Query.Index`, the independently established `Repository` and
+`Snapshot` instant, concrete repository-relative `Paths` and the exact
+`ArtifactRevision` under evaluation. Inspect `Result.Paths[path]` for
+each distinct path. An empty query or invalid path cannot be complete.
+
+| Result | Question answered |
+| --- | --- |
+| `Archive` | Which files, original bytes, labels, decisions and literal citations were available at the admission commit? |
+| `Report` | Which declarations and selectors are structurally valid? Which record leads and clause links agree, in both directions? |
+| `Authority[id]` | Which approved statement digests remain live, how do they compare with this record and is its declaration manually approved? |
+| `Paths[path]` | How is each record accounted for? Which clauses govern, are displaced, are inactive or must be withheld? |
+
+`Complete` covers the rule view. A failed index or interrupted enumeration
+leaves the index path unmapped, even if all completed pairs have exact
+proof. Keep the original `archive_unreadable` or index finding. Other gaps
+identify the affected record, file or claim. Missing coverage never proves
+that no rule applies.
+
+### Pilot limits
+
+1. **C1** Read `clauses/<all ID digits>.json` beside the declared index.
+2. **C2** Credit an approved exclusion only outside positive scope.
+3. **C3** Conditions and exceptions qualify rules in their own ADR only.
+4. **C4** Withhold conclusions affected by unexplained incoming changes.
+5. **C5** A confirmed proposed or rejected source cannot displace a rule.
+   Withhold dependencies on superseded or uncertain sources.
+6. **C6** Report `CONFLICT` and `INCOMPLETE` independently. Each reason
+   retains its original code and cause ID.
+
+### Approval evidence
+
+The internal `EvidenceProvider` has only a hermetic test implementation.
+One authenticated independent snapshot supplies immutable preimages,
+applicable histories, current comment versions and proof of ownership and
+seat assignment at each act. Check the full inventories on each source
+issue and the independently designated batch issue. A known absence of a
+batch issue differs from missing designation evidence. For `github` on
+`github.com`, repository ID `1225682426`, only
+[#6347](https://github.com/kuhlman-labs/fishhawk/issues/6347) qualifies.
+
+An explicit Captain comment approves a [statement digest](../../../docs/spec/adr-clause-approval-v1.md)
+on its source issue or a manifest digest on the designated issue. Verify the
+current comment, edit history, provider-qualified numeric actor and holder,
+workspace and unmarked seat at the proven instant. Product evidence, a
+caller assertion, issue role, source ratification or candidate receipt alone
+leaves authority incomplete. Hash every declaration byte, including whitespace.
+Evaluate each manifest member independently. Manual approval cannot repair
+a malformed source, invalid reference or failed selector.
+
+Reconcile withdrawals and replacements against live predecessors on the
+same issue and enclosing digest before projecting members. Compare times
+by instant. Incompatible versions of one comment ID leave `comment_mismatch`.
+Spend each transfer once across feasible orders. An unverified addition
+cannot renew or displace an approval. A verified renewal settles earlier
+dated doubt only on its issue and envelope. Only a redundant transfer with
+a seat-only gap and an otherwise identical verified twin at the same proven
+time and location can be coalesced. Proven competition remains visible
+through transfers, including tied successors that all contest the exact
+member. A later verified replacement can move a competing branch without
+proving that branch individually. A withdrawal tied with the fork can
+retire the predecessor first, leaving `unproven_order` instead of a proven
+contest. Uncertain successors gain no authority.
+
+Compare independently verified statements at the current region hash even
+when the candidate bytes are absent. Deleting a sidecar empties `Live` and
+prevents a grant. It cannot erase proven competition. Against a separate
+current approval, every feasible fork outcome must retain distinct
+opposition for a definite conflict. If one branch can retire, preserve
+the unresolved order and actor causes. A group proof of opposition
+cannot approve a declaration. `TestForkProjection` checks these outcomes
+through both path views against explicit cases and a bounded oracle
+with at most four tied acts per instant.
+
+The forward search tracks incomparable sets of consumed transfers. The
+reverse pass checks guaranteed support. The forward, reverse and fork passes
+share per-component limits of
+64 routes per vote, 262,144 logical slots and 4,194,304 work units. These
+include queue work, comparisons, word reads and copies, and reason unions.
+`TestHistoryBudget` measures the following bounds in both event orders.
+
+| Steps | Shape | Peak routes | Slots | Work | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| 6 | Duplicate transfers | 64 | 4,976 | 101,240 | Complete |
+| 6 | Diamonds | 64 | 9,651 | 133,745 | Complete |
+| 7 | Duplicate transfers | 64 | 2,734 | 28,636 | Stopped |
+| 7 | Diamonds | 64 | 5,452 | 42,639 | Stopped |
+
+A fork keeps all feasible endpoints, including retirement, across later
+instants. Following each tied transfer once and tracking later losses adds
+work even when two branches converge. These isolated components start
+with X approved and tied X → Y and X → Z replacements. The independent
+exact approval has a separate allowance. `TestHistoryBudget/tied_costs`
+checks each count in both event orders.
+
+| Additional acts | Peak routes | Slots | Work |
+| --- | ---: | ---: | ---: |
+| Later Y → X | 1 | 178 | 495 |
+| Tied withdrawal of X | 1 | 109 | 308 |
+| Later Y → Z | 1 | 151 | 432 |
+| Tied Y → W, later Y → Z, then withdrawal of W | 1 | 213 | 644 |
+| Tied Y → W and W → Y | 1 | 232 | 673 |
+| Tied Y → W and Z → W | 2 | 229 | 662 |
+
+Exhaustion or cancellation discards partial component proof. Affected
+records retain `history_limit` and original reasons. Independent grants and
+conflicts survive. Bound evidence bytes, act counts, graph size and deadlines
+at the caller in addition to the archive limits below.
 
 ## Reading one revision
 
@@ -62,6 +175,50 @@ literal. A single occurrence yields the record and clause IDs, path, pinned
 revision, headings, quotation and inclusive one-based source lines. A missing
 or ambiguous selector has no citation and leaves independent citations intact.
 
+### Coverage and dependencies
+
+`Validate` indexes definitions before resolving references. It rejects
+duplicate IDs, wrong endpoints, self-links and repeated triples. It compares
+each change claim, including a dangling one, with the source. A strict body
+can refute a change or support it despite omissions in both copies and
+reciprocal fields. Copies and legacy silence alone cannot refute it.
+A supersession can also encode an amendment to a different clause of the
+same record. A local link or incorporation never explains a record change.
+
+Each path accounts for every indexed ADR, including legacy and off-path
+sources. Only structurally valid, manually approved declarations earn
+`positive` or residual `exclusion` credit. An explicit empty inventory can
+cover a path. Topics and `applies_to` never extend scope. An absent sidecar
+always leaves `declaration_absent`, `missing_exact` and `unmapped`. A
+corroborated inactive source with a present sidecar needs current proof.
+With an absent sidecar, only `missing_exact` and `unknown_declaration`
+after matching H are compatible with inactivity. A surviving `stale_region`,
+conflict or other doubt keeps possible changes open.
+
+Rules depend on applicable qualifiers, incorporating clauses on their
+targets and affected clauses on change sources. An amendment applies
+alongside a rule. A proven supersession displaces only its target. A
+displaced dependency leaves `displaced_dependency` and cannot revive
+an earlier rule. Cycles withhold their dependents. A work queue forwards
+each distinct cause once per clause and marker channel. Withheld clauses
+lose their effects and retain any independent citation.
+
+An unapproved link alone cannot veto a rule. Check incoming record leads
+even from off-path sources and reverse copies. An approved link with a
+missing source or duplicate triple can still identify the affected target.
+An unresolved target leaves the possible rules in doubt even beside a
+valid sibling. A refuted claim retains structural diagnostics without
+blocking a rule. An unexplained change can leave qualifiers on display
+beside a withheld rule, but independent uses of those qualifiers remain
+blocked.
+
+Each approved, valid deviation appears once per affected clause with its
+own ID, owner issue, named closure check and evaluated artifact revision.
+Only verified passage of that check at that revision could resolve it.
+This pilot has no check provider. `missing_check` and, when applicable,
+`missing_artifact_revision` affect resolution alone. Issue closure and the
+archive commit cannot supply the missing proof.
+
 ## Decision evidence
 
 `Observations` is in file order. Each entry gives the path, heading ancestry,
@@ -89,7 +246,10 @@ result fields are unknown.
    bold. Closed bold plus whitespace and standalone labels also work.
    A label alone emits nothing. A styled subject stays with its payload.
    A dated heading opens ordinary prose. An annotated vote heading with
-   no payload binds just the adjacent unit.
+   no payload binds just the adjacent unit. Ignore bold delimiters in
+   inline code and quotations when pairing label emphasis. For example,
+   `### Final outcome ("src/**"):` followed immediately by
+   `Still considering.` supplies U.
 3. For inference, trim horizontal edges, join wraps with one space and
    allow paired bold emphasis. A visible item starts a unit even when
    indented. Recognize `-`, `+`, `*` or digits followed by `.` or `)`,
@@ -118,6 +278,14 @@ result fields are unknown.
    markers and the non-item closing line must be deeper than the owning
    marker. A peer or outdent wins. Unmatched delimiters stay literal.
    Keep the text outside each pair and the original citation boundaries.
+   A straight quote can also open immediately after masked code. In
+   “Accepted. Ship in the '90s style.\n- Rejected.\nWe don't wait.” the
+   apostrophes pair across the apparent bullet, leaving A. Making the last
+   line another bullet exposes R as well. Here `\n` denotes a line break.
+6. An unpaired bold standalone label such as `- **Decision:` cannot
+   introduce an affirmative continuation. The paired `- **Decision:**`
+   can. An alternative consumes its preference through its explanatory
+   sentences and wraps. A new paragraph can establish a fresh preference.
 
 For example, in the following item only the last rejection is evidence.
 Moving the closing line to column zero exposes both rejections.
@@ -192,6 +360,14 @@ interrupting the choice or withdrawing it invalidates this reading. Broken or am
 alternatives and option shapes in slots yield U. Explicit labels and
 genuine rejections followed by reasons remain binding. Options never grant A.
 
+In the fleet example in `TestDecisionBoundaries`, a `- Decision:` item and
+a blank interrupt the choice. The following bold rejection is U. The
+numbered `1. Decision:` step preserves the contrast. In an option,
+“Fits the '90s rig if approved; don't.” hides the qualification between
+apostrophes. Removing the opening apostrophe exposes it. An unquoted
+question mark even in a parenthesized URL query yields U. Enclosing the
+URL in code preserves the choice.
+
 ### Results and limits
 
 Repetitions agree. A followed by S resolves to S. A return to A conflicts.
@@ -222,10 +398,6 @@ This is a conservative diagnostic. Product vocabulary can trigger a hold,
 and free prose outside slots can escape detection. There is no subject,
 actor, negation, probability or token-distance inference. Missing sidecars,
 unverified approval and unresolved dependencies remain coverage gaps.
-[#6341](https://github.com/kuhlman-labs/fishhawk/issues/6341) needs independent
-integration checks through Check for these fixtures, especially the four
-conditional cases, withholding affected conclusions while preserving
-citations and competing causes.
 
 Bound the index, individual files, cumulative bytes, record and selector
 counts, CPU and elapsed time at the caller. Supply an offline,
@@ -241,6 +413,19 @@ paths and scanning matching bytes once per literal. Sum this work over
 all clauses. Metadata comparison also accounts for list sorting and
 membership checks across the copies.
 
+## Portable example
+
+`TestPortableProjection` supplies independent synthetic approvals.
+For `src/db.go`, ADR-001 through ADR-003 have positive scope and ADR-004
+supplies the residual exclusion. All seven clauses retain citations.
+Store (lines 24–25) governs with online (26), offline (27) and the pack
+amendment (24 in ADR-003). Pack incorporates format (31) and displaces
+only legacy (21). Keep (22) governs. Import and retry share issue 201 and
+remain independently unresolved. On `tools/report` only inspect (21)
+governs and ADR-001 through ADR-003 are unmapped. `TestLegacyProjection`
+checks the shipped archive without a provider. Every record has explicit
+gaps and none gains an inferred approval.
+
 ## Checks
 
 Run from the repository root.
@@ -248,6 +433,7 @@ Run from the repository root.
 ```sh
 scripts/test single -count=1 ./backend/internal/adrclause/
 scripts/test single -count=1 -run '^Test(DecisionAlternatives|DecisionHolds|DecisionEvidence|DecisionBoundaries|OpposedLabelsWithoutBody|DecisionCopies|DecisionWarnings|ConditionalAcceptance|UnsupportedOutcomes|VoteBoundaries|VoteStreamRows|VoteStreamLong|StatementBounds|ObservationSpans)$' ./backend/internal/adrclause/
+scripts/test single -count=1 -run '^Test(PortableProjection|ForkProjection|DecisionProjection|NestedVerdict|AnnotatedOutcomeProjection|SelectorProjection|CoordinatedRemoval)$' ./backend/internal/adrclause/
 scripts/test single -count=1 -v -run '^TestLegacyArchive$' ./backend/internal/adrclause/
 ```
 

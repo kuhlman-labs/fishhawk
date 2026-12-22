@@ -3,15 +3,15 @@
 [ADR-120 A2](../adr/120-decision-record-scaling.md#amendment-a2--finding-governing-clauses-by-subsystem-6231)
 limits this offline pilot to evidence for interactive lookup. The source
 prevails over a conflicting declaration. Withhold only conclusions that
-depend on disputed or missing evidence. Hashes, labels, selectors,
-declarations and comments grant no authority. Reviewer inputs stay unchanged.
+depend on disputed or missing evidence. A hash, label, selector, candidate
+declaration or unverified comment alone confers no authority. Reviewer inputs stay unchanged.
 
 Every field is non-executable **repository demand** under
 [ADR-161 D1 and D7](../configuration-ownership.md#repository-documents).
 The parser belongs to the Apache core under
 [ADR-013](../adr/013-apache-bsl-enterprise-boundary.md). This pilot changes
 no license or protocol. For reference, [#6354](https://github.com/kuhlman-labs/fishhawk/issues/6354)
-tracks ADR-170 pending transcription.
+records the ratified ADR-170 option 2 pending transcription.
 
 ## Location and identity
 
@@ -68,8 +68,10 @@ heading and text. Use the full ID for every reference, including local ones.
 
 The parser checks the number of `qualifies` entries and the exact record
 prefix of each reference there and in `from`. A rule may follow its
-qualifiers. Checking that targets exist and have the required kind belongs
-to graph validation ([#6341](https://github.com/kuhlman-labs/fishhawk/issues/6341)).
+qualifiers. `adrclause.Validate` indexes all definitions before
+checking reference ownership, existence and kind. It rejects self-links and
+duplicate relationship triples and derives both directions from each
+resolved, compatible link.
 
 ## Scope and evidence
 
@@ -86,6 +88,54 @@ matches against that inventory. Neither operation establishes approval or
 governing coverage. No receipt, approval flag or resolution belongs in the
 document.
 
+## Offline validation
+
+`adrclause.Check(ctx, resolver, query, provider)` loads one pinned archive,
+validates it and verifies authority once for all distinct concrete paths.
+Supply the declared index at an admission commit, independent repository
+identity, snapshot instant and evaluated artifact revision. Preserve the
+archive, structural report and authority results separately from the view
+on each path. See the [package guide](../../backend/internal/adrclause/README.md)
+for the Decision evidence rules, history limits and diagnostics.
+
+Only explicit Captain approval of the [exact v1 digest](adr-clause-approval-v1.md)
+can authorize the declaration. Require an independent authenticated
+snapshot of preimages, applicable comment histories and contemporaneous
+ownership and seat evidence. Verify statements on their source issues
+and manifests on the independently designated batch issue. Reconcile
+withdrawals and replacements against live predecessors there. No product
+statement, issue role or caller assertion supplies missing authority.
+The offline pilot has only a synthetic test provider.
+
+Loss of declaration bytes prevents an exact match. Independently proven
+conflicts between current statements survive that loss. A fork establishes
+competition with an independent approval only if every feasible outcome
+retains a distinct current member. A possible later retirement can leave
+the order unresolved. Neither conflict nor uncertainty grants approval.
+
+Account for every indexed record, including older records and possible
+incoming changes outside the selected paths. Only a structurally valid
+and manually approved inventory or residual exclusion earns coverage.
+An interrupted enumeration or missing evidence leaves explicit gaps.
+An absent sidecar always leaves `missing_exact` and `unmapped`. Neither
+legacy silence nor an incomplete view proves that no rule applies.
+
+Keep `CONFLICT` for disagreements and `INCOMPLETE` for missing evidence
+independently, with original causes. Body evidence prevails over conflicting
+copies. A confirmed proposed or rejected source cannot displace a rule.
+Stale proof cannot establish inactivity by deleting a declaration.
+Withhold conclusions that depend on uncertain or superseded sources,
+unexplained incoming changes, cycles or unavailable dependencies.
+Retain independent rules and literal citations. Amendments apply alongside
+rules. Supersession displaces only its proven target. Incorporation makes
+the incorporating clause depend on its target.
+
+Show each valid approved deviation once per affected clause. Only verified
+passage of its named check at the evaluated artifact revision could resolve
+it. A failed check leaves the deviation unresolved. The pilot has no
+check provider. Missing proof or revision leaves
+resolution alone incomplete. Keep the archive commit on the citation.
+
 ## Example
 
 Mount the [synthetic archive](examples/adr-clauses-v1/index.json) at
@@ -98,6 +148,12 @@ Like ADR-002, `004-tools.md` lacks the D3 metadata line present in
 residual scope. ADR-001 tracks two deviations against issue 201. The
 `import` check covers persisted imports and the `retry` check covers queued
 writes. These files contain no approval evidence.
+
+With the independent synthetic approvals in `TestPortableProjection`,
+`src/db.go` has complete rule coverage and seven citations, including
+both store qualifiers and the displaced legacy rule. Both deviations remain
+unresolved. On `tools/report` only ADR-004.inspect governs. ADR-001 through
+ADR-003 remain unmapped.
 
 ```sh
 check-jsonschema --schemafile docs/spec/adr-clauses-v1.schema.json docs/spec/examples/adr-clauses-v1/clauses/*.json
