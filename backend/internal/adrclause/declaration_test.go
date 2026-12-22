@@ -42,6 +42,13 @@ func readExample(t *testing.T) map[string][]byte {
 }
 
 const (
+	emptyAffected    = "affected must name at least one clause"
+	invalidAffected  = "invalid affected ID"
+	qualifierShape   = "qualifies must be an explicit array, empty only for rules"
+	invalidQualifier = "qualifies must name local rules"
+)
+
+const (
 	ruleJSON       = `{"id":"ADR-001.a","kind":"rule","paths":["src/*.go"],"heading_path":["Decision"],"quote":"  exact ","qualifies":[]}`
 	conditionJSON  = `{"id":"ADR-001.q","kind":"condition","paths":["src/**"],"heading_path":["Decision"],"quote":"when online","qualifies":["ADR-001.a"]}`
 	relationJSON   = `{"id":"ADR-001.b","kind":"amends","from":"ADR-001.a","to":"ADR-002.c"}`
@@ -78,7 +85,7 @@ func shapeRefusals(t *testing.T) map[string]refusal {
 	cases := make(map[string]refusal)
 	cases["root array"] = refusal{"[]", "array"}
 	cases["null document"] = refusal{"null", "schema_version"}
-	cases["pure exclusion missing scope"] = refusal{strings.Replace(exclusionOnly, `"scope":[],`, "", 1), "scope"}
+	cases["pure exclusion missing scope"] = refusal{strings.Replace(exclusionOnly, `"scope":[],`, "", 1), "scope must be an explicit array"}
 	cases["pure exclusion scalar scope"] = refusal{strings.Replace(exclusionOnly, `"scope":[]`, `"scope":true`, 1), "/scope"}
 	for _, key := range []string{"clauses", "relationships", "exclusions", "deviations"} {
 		cases["empty inventory missing "+key] = refusal{
@@ -87,7 +94,7 @@ func shapeRefusals(t *testing.T) map[string]refusal {
 	}
 	cases["empty inventory short id"] = refusal{strings.Replace(emptyInventory, "ADR-001", "ADR-01", 1), "adr_id"}
 	cases["non-digit owner"] = refusal{strings.Replace(emptyInventory, "ADR-001", "ADR-00x", 1), "adr_id"}
-	cases["null second qualifier"] = refusal{strings.Replace(twoForwardRules, `"ADR-001.z"`, "null", 1), "qualifies"}
+	cases["null second qualifier"] = refusal{strings.Replace(twoForwardRules, `"ADR-001.z"`, "null", 1), invalidQualifier}
 	cases["record prefix"] = refusal{strings.Replace(emptyInventory, "ADR-001", "xADR-001", 1), "adr_id"}
 	for name, obj := range map[string]string{"root": inventory, "clause": ruleJSON, "relationship": relationJSON, "deviation": deviationJSON} {
 		var fields map[string]json.RawMessage
@@ -99,8 +106,19 @@ func shapeRefusals(t *testing.T) map[string]refusal {
 			omitted := strings.Replace(obj, member+",", "", 1)
 			omitted = strings.Replace(omitted, ","+member, "", 1)
 			reason := key
-			if name == "root" && val[0] == '[' {
+			switch {
+			case name == "root" && val[0] == '[':
 				reason = key + " must be an explicit array"
+			case key == "affected":
+				reason = emptyAffected
+			case key == "qualifies":
+				reason = qualifierShape
+			case key == "id":
+				reason = "invalid or foreign id"
+			case key == "owner_issue":
+				reason = "owner_issue must be positive"
+			case key == "closure_check":
+				reason = "invalid closure_check"
 			}
 			cases[name+" missing "+key] = refusal{strings.Replace(inventory, obj, omitted, 1), reason}
 			cases[name+" null "+key] = refusal{strings.Replace(inventory, obj, strings.Replace(obj, member, `"`+key+`":null`, 1), 1), reason}
@@ -143,12 +161,12 @@ func shapeRefusals(t *testing.T) map[string]refusal {
 		{"target type", `"ADR-002.c"`, "7", "/to"},
 		{"bare target", "ADR-002.c", "c", "to"},
 		{"bare from", `"from":"ADR-001.a"`, `"from":"a"`, "from"},
-		{"bare affected", `["ADR-001.a"]`, `["a"]`, "affected"},
+		{"bare affected", `["ADR-001.a"]`, `["a"]`, invalidAffected},
 		{"clause kind", `"rule"`, `"requirement"`, "kind"},
 		{"relationship kind", `"amends"`, `"amended_by"`, "kind"},
-		{"rule qualifies", `"qualifies":[]`, `"qualifies":["ADR-001.x"]`, "qualifies"},
-		{"condition empty", `"rule"`, `"condition"`, "qualifies"},
-		{"exception empty", `"rule"`, `"exception"`, "qualifies"},
+		{"rule qualifies", `"qualifies":[]`, `"qualifies":["ADR-001.x"]`, qualifierShape},
+		{"condition empty", `"rule"`, `"condition"`, qualifierShape},
+		{"exception empty", `"rule"`, `"exception"`, qualifierShape},
 		{"qualifier type", `"qualifies":[]`, `"qualifies":{}`, "/qualifies"},
 		{"empty paths", `["src/*.go"]`, "[]", "paths"},
 		{"empty glob", "src/*.go", "", "paths: blank path glob"},
@@ -165,8 +183,8 @@ func shapeRefusals(t *testing.T) map[string]refusal {
 		{"array exclusion item", `"tools/**"`, "[]", "/exclusions"},
 		{"array path", `"src/*.go"`, "[]", "/paths"},
 		{"scalar path", `"src/*.go"`, "1", "/paths"},
-		{"null affected", `["ADR-001.a"]`, "[null]", "affected"},
-		{"bad second affected", `["ADR-001.a"]`, `["ADR-001.a","x"]`, "affected"},
+		{"null affected", `["ADR-001.a"]`, "[null]", invalidAffected},
+		{"bad second affected", `["ADR-001.a"]`, `["ADR-001.a","x"]`, invalidAffected},
 		{"scope type", `["src/**"]`, "true", "/scope"},
 		{"clause object", ruleJSON, "true", "/clauses"},
 		{"relationship object", relationJSON, "7", "/relationships"},
@@ -180,7 +198,7 @@ func shapeRefusals(t *testing.T) map[string]refusal {
 		{"path replacement", "src/*.go", `\ufffd`, "paths: blank path glob"},
 		{"exclusion replacement", "tools/**", `\ufffd`, "exclusions: blank path glob"},
 		{"glob replacement", "src/**", `\ufffd`, "scope: blank path glob"},
-		{"check replacement", "persist", `\ufffd`, "closure_check"},
+		{"check replacement", "persist", `\ufffd`, "invalid closure_check"},
 		{"quote replacement", "exact", `foo\ufffd`, "quote"},
 		{"empty heading path", `["Decision"]`, "[]", "heading_path"},
 		{"heading array", `["Decision"]`, `"Decision"`, "/heading_path"},
@@ -192,24 +210,24 @@ func shapeRefusals(t *testing.T) map[string]refusal {
 		{"empty quote", "  exact ", "", "quote"},
 		{"blank quote", "exact", `\n`, "quote"},
 		{"quote type", `"  exact "`, "4", "/quote"},
-		{"empty affected", `["ADR-001.a"]`, "[]", "affected"},
-		{"empty check", "persist", "", "closure_check"},
+		{"empty affected", `["ADR-001.a"]`, "[]", emptyAffected},
+		{"empty check", "persist", "", "invalid closure_check"},
 		{"check type", `"persist"`, "true", "/closure_check"},
-		{"blank check", "persist", "   ", "closure_check"},
-		{"zero issue", ":7", ":0", "owner_issue"},
-		{"negative issue", ":7", ":-1", "owner_issue"},
+		{"blank check", "persist", "   ", "invalid closure_check"},
+		{"zero issue", ":7", ":0", "owner_issue must be positive"},
+		{"negative issue", ":7", ":-1", "owner_issue must be positive"},
 		{"issue type", ":7", `:"7"`, "/owner_issue"},
 		{"fractional issue", ":7", ":1.5", "/owner_issue"},
 	} {
 		cases[row.name] = refusal{strings.Replace(inventory, row.old, row.new, 1), row.reason}
 	}
-	cases["no scope or exclusion"] = refusal{strings.Replace(emptyInventory, `["src/**"]`, "[]", 1), "scope"}
+	cases["no scope or exclusion"] = refusal{strings.Replace(emptyInventory, `["src/**"]`, "[]", 1), "empty scope requires exclusions alone"}
 	for field, entry := range map[string]string{"clauses": ruleJSON, "relationships": relationJSON, "deviations": deviationJSON} {
-		cases["excluded with "+field] = refusal{strings.Replace(exclusionOnly, `"`+field+`":[]`, `"`+field+`":[`+entry+`]`, 1), "scope"}
+		cases["excluded with "+field] = refusal{strings.Replace(exclusionOnly, `"`+field+`":[]`, `"`+field+`":[`+entry+`]`, 1), "empty scope requires exclusions alone"}
 	}
 	qualifier := strings.Replace(inventory, `"rule"`, `"condition"`, 1)
-	cases["null qualifier"] = refusal{strings.Replace(qualifier, `"qualifies":[]`, `"qualifies":[null]`, 1), "qualifies"}
-	cases["bare qualifier"] = refusal{strings.Replace(qualifier, `"qualifies":[]`, `"qualifies":["x"]`, 1), "qualifies"}
+	cases["null qualifier"] = refusal{strings.Replace(qualifier, `"qualifies":[]`, `"qualifies":[null]`, 1), invalidQualifier}
+	cases["bare qualifier"] = refusal{strings.Replace(qualifier, `"qualifies":[]`, `"qualifies":["x"]`, 1), invalidQualifier}
 	qualified := strings.Replace(qualifier, `"qualifies":[]`, `"qualifies":["ADR-001.x"]`, 1)
 	cases["qualifier kind"] = refusal{strings.Replace(qualified, `"condition"`, `"limit"`, 1), "kind"}
 	return cases
@@ -280,12 +298,12 @@ func TestDeclarationShape(t *testing.T) {
 		cases[row.name] = refusal{strings.Replace(inventory, row.old, row.new, 1), row.reason}
 	}
 	cases["truncated"] = refusal{inventory[:len(inventory)-1], "unexpected EOF"}
-	cases["prefix qualifier"] = refusal{strings.Replace(validDeclarations["forward rule"], `"qualifies":["ADR-001.a"]`, `"qualifies":["ADR-0010.a"]`, 1), "qualifies"}
-	cases["second foreign qualifier"] = refusal{strings.Replace(validDeclarations["forward rule"], `"qualifies":["ADR-001.a"]`, `"qualifies":["ADR-001.a","ADR-002.a"]`, 1), "qualifies"}
+	cases["prefix qualifier"] = refusal{strings.Replace(validDeclarations["forward rule"], `"qualifies":["ADR-001.a"]`, `"qualifies":["ADR-0010.a"]`, 1), invalidQualifier}
+	cases["second foreign qualifier"] = refusal{strings.Replace(validDeclarations["forward rule"], `"qualifies":["ADR-001.a"]`, `"qualifies":["ADR-001.a","ADR-002.a"]`, 1), invalidQualifier}
 	cases["trailing"] = refusal{inventory + " {}", "after top-level"}
 	cases["trailing garbage"] = refusal{inventory + "!", "after top-level"}
 	cases["issue overflow"] = refusal{strings.Replace(inventory, ":7", ":9223372036854775808", 1), "/owner_issue"}
-	cases["foreign qualifier"] = refusal{strings.Replace(strings.Replace(inventory, `"rule"`, `"exception"`, 1), `"qualifies":[]`, `"qualifies":["ADR-002.a"]`, 1), "qualifies"}
+	cases["foreign qualifier"] = refusal{strings.Replace(strings.Replace(inventory, `"rule"`, `"exception"`, 1), `"qualifies":[]`, `"qualifies":["ADR-002.a"]`, 1), invalidQualifier}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			got, err := ParseDeclaration([]byte(tc.raw))
