@@ -93,7 +93,10 @@ document.
 `adrclause.Check(ctx, resolver, query, provider)` loads one pinned archive,
 validates it and verifies authority once for all distinct concrete paths.
 Supply the declared index at an admission commit, independent repository
-identity, snapshot instant and evaluated artifact revision. Preserve the
+identity, snapshot instant and evaluated artifact revision. One independent
+snapshot supplies declaration approvals, deviation checks and optional
+issue-body evidence. A failed snapshot or archive identity check leaves
+the original gaps and supplies no usable observations. Preserve the
 archive, structural report and authority results separately from the view
 on each path. See the [package guide](../../backend/internal/adrclause/README.md)
 for the Decision evidence rules, history limits and diagnostics.
@@ -151,6 +154,32 @@ UTF-8 or U+FFFD also leaves `missing_artifact_revision` even if the
 observation repeats those bytes. Key these reasons by deviation ID.
 They affect only resolution. The rule, citation and coverage stand
 independently.
+
+### Issue-body rulings
+
+Under [ADR-120 A2 items 4–5](../adr/120-decision-record-scaling.md#amendment-a2--finding-governing-clauses-by-subsystem-6231),
+`Query.Rulings` selects decision IDs on one bound issue URL.
+`Result.Rulings` labels issue-body citations separately from ADR clauses.
+These are offline query and result fields. All v1 declaration, statement
+and manifest encodings stay unchanged.
+
+Verify the dated Constraints block, any required option and the exact
+current placement through the observed body revision. Require independent
+proof that the actor was the Captain at placement or held an express,
+ratified grant to record Captain rulings then. Check the grant against
+the current approved governing clause and its restrictions on this path.
+An approval comment alone cannot establish authorship. A copy or restoration
+requires fresh proof. If provenance is missing, show local `INCOMPLETE`
+and request verification of that decision on its originating issue.
+
+Intersect the stated block and claim scopes on each path. Compare all
+verified peers before filtering the result by decision. Retain the governing
+ADR citation and `CONFLICT` when it overrides an opposing claim. If equally
+governing ADRs disagree, or opposing peers lack a deciding ADR, cite both
+sides and withhold the disputed conclusion. Preserve independent claims
+and any simultaneous `INCOMPLETE`. Rulings cannot amend records, extend to
+another issue, change rule coverage or resolve deviations. See the
+[worked examples and verification steps](../../backend/internal/adrclause/docs/rulings.md).
 
 ## Example
 
