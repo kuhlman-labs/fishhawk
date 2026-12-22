@@ -6100,7 +6100,13 @@ func TestRunOperationsTx(t *testing.T) {
 			err := runAttempt(t, pool, func(ctx context.Context, tx pgx.Tx) error {
 				// Roll back the probe role and its grants with the transaction.
 				role := "run_probe_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-				for _, stmt := range []string{"CREATE ROLE " + role + " NOSUPERUSER NOBYPASSRLS", "GRANT USAGE ON SCHEMA public TO " + role, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO " + role, "SET LOCAL ROLE " + role} {
+				for _, stmt := range []string{
+					"CREATE ROLE " + role + " NOSUPERUSER NOBYPASSRLS",
+					"GRANT " + role + " TO CURRENT_USER",
+					"GRANT USAGE ON SCHEMA public TO " + role,
+					"GRANT SELECT ON ALL TABLES IN SCHEMA public TO " + role,
+					"SET LOCAL ROLE " + role,
+				} {
 					_, err := tx.Exec(ctx, stmt)
 					checkRunDB(t, err)
 				}
