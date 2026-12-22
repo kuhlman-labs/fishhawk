@@ -13,10 +13,11 @@ backfill or activation path.
 
 ## Checking paths
 
-`Check(ctx, resolver, query, provider)` calls `Load`, `Validate` and
-`VerifyAuthority` once for the entire query. Provide the pinned index
-request in `Query.Index`, the independently established `Repository` and
-`Snapshot` instant, concrete repository-relative `Paths` and the exact
+`Check(ctx, resolver, query, provider)` loads and validates the archive
+once. It uses one independent snapshot for both declaration authority and
+deviation checks across all paths. Provide the pinned index request in
+`Query.Index`, the independently established `Repository` and `Snapshot`
+instant, concrete repository-relative `Paths` and the exact
 `ArtifactRevision` under evaluation. Inspect `Result.Paths[path]` for
 each distinct path. An empty query or invalid path cannot be complete.
 
@@ -212,12 +213,36 @@ blocking a rule. An unexplained change can leave qualifiers on display
 beside a withheld rule, but independent uses of those qualifiers remain
 blocked.
 
-Each approved, valid deviation appears once per affected clause with its
-own ID, owner issue, named closure check and evaluated artifact revision.
-Only verified passage of that check at that revision could resolve it.
-This pilot has no check provider. `missing_check` and, when applicable,
-`missing_artifact_revision` affect resolution alone. Issue closure and the
-archive commit cannot supply the missing proof.
+### Deviation checks
+
+Each approved, valid deviation appears once per affected matching clause,
+sorted by ID. `Departure` retains the owner issue, literal check name and
+unchanged `Query.ArtifactRevision`. The citation identifies the archive
+commit. Neither that commit nor an issue closure supplies an artifact
+revision or proof. The reader never runs a check.
+
+The same authenticated provider snapshot can include verified pass or
+fail observations. `AsOf` is the instant at which the provider attests
+that the result is current. It must equal the requested snapshot instant
+and can differ from execution time. Match an `Exact` live statement member
+of the declaring ADR, the full deviation ID, the exact `closure_check`
+and the artifact revision byte for byte. A new declaration requires new
+evidence, even if the check name stays the same. Ignore unsupported
+verdicts and count identical observations once.
+
+| Qualifying evidence | `Departure.Status` | `Departure.Resolution` |
+| --- | --- | --- |
+| Pass only | `resolved` | No markers |
+| Fail only | `unresolved` | No markers |
+| Both | Empty | Conflict `check_conflict` |
+| Neither | Empty | Incomplete `missing_check` |
+| Blank or invalid artifact revision | Empty | Incomplete `missing_artifact_revision` and `missing_check` |
+
+Each reason names its deviation. These outcomes leave rule currentness,
+dependencies, citations and both `Complete` flags unchanged.
+`TestADR106DeviationChecks` uses synthetic checks and approvals for all
+six [ADR-106 A1](../../../docs/adr/106-run-bound-subject-filtered-audit-read.md)
+deviations. D4 and D6 share an owner but require independent results.
 
 ## Decision evidence
 
@@ -420,11 +445,13 @@ For `src/db.go`, ADR-001 through ADR-003 have positive scope and ADR-004
 supplies the residual exclusion. All seven clauses retain citations.
 Store (lines 24–25) governs with online (26), offline (27) and the pack
 amendment (24 in ADR-003). Pack incorporates format (31) and displaces
-only legacy (21). Keep (22) governs. Import and retry share issue 201 and
-remain independently unresolved. On `tools/report` only inspect (21)
-governs and ADR-001 through ADR-003 are unmapped. `TestLegacyProjection`
-checks the shipped archive without a provider. Every record has explicit
-gaps and none gains an inferred approval.
+only legacy (21). Keep (22) governs. Import and retry share issue 201.
+With no check observations, each has empty status and its own
+`missing_check`. A verified failure would instead give `unresolved`.
+On `tools/report` only inspect (21) governs and ADR-001 through ADR-003
+are unmapped. `TestLegacyProjection` checks the shipped archive without
+a provider. Every record has explicit gaps and none gains an inferred
+approval.
 
 ## Checks
 

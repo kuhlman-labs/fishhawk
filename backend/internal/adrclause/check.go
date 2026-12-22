@@ -10,7 +10,7 @@ import (
 )
 
 // Query separates the archive commit from the evaluated artifact and the
-// independent repository identity and approval snapshot.
+// independent repository identity and evidence snapshot.
 type Query struct {
 	Index            repodoc.Request
 	Repository       Repository
@@ -52,16 +52,18 @@ type Projection struct {
 // Check evaluates the full archive once, independent of discovery.
 func Check(ctx context.Context, resolver repodoc.Resolver, q Query, provider EvidenceProvider) Result {
 	a := Load(ctx, resolver, q.Index)
+	report := Validate(a)
+	authority, observations := verifySnapshot(ctx, q.Repository, q.Snapshot, provider, a, productionLimits())
 	r := Result{
-		Archive: a, Report: Validate(a),
-		Authority:        VerifyAuthority(ctx, q.Repository, q.Snapshot, provider, a),
+		Archive: a, Report: report, Authority: authority,
 		ArtifactRevision: q.ArtifactRevision, Paths: map[string]*Projection{},
 	}
+	checks := indexChecks(observations, authority, q.Snapshot, r.ArtifactRevision)
 	if len(q.Paths) == 0 {
 		r.gap("empty_query", "")
 	}
 	for _, path := range slices.Compact(slices.Sorted(slices.Values(q.Paths))) {
-		p := r.project(path)
+		p := r.project(path, checks)
 		r.Paths[path] = p
 		r.merge(p.Markers)
 	}
@@ -76,12 +78,13 @@ func (m Markers) blocked() bool { return len(m.Incomplete)+len(m.Conflict) > 0 }
 type scope struct {
 	*Result
 	view     *Projection
+	checks   checkIndex
 	claims   map[string]Markers
 	positive map[string]*Declaration
 	uses     map[string][]string // incorporated clause or change source -> on-path consumers
 }
 
-func (r *Result) project(path string) *Projection {
+func (r *Result) project(path string, checks *checkIndex) *Projection {
 	p := &Projection{Accounts: map[string]Accounting{}, Clauses: map[string]*Conclusion{}}
 	if repodoc.ValidatePath(path) != nil {
 		p.gap("invalid_path", path)
@@ -94,6 +97,9 @@ func (r *Result) project(path string) *Projection {
 		p.merge(f.Markers)
 	}
 	s := scope{Result: r, view: p, claims: map[string]Markers{}, positive: map[string]*Declaration{}}
+	if checks != nil {
+		s.checks = *checks
+	}
 	for _, f := range r.Report.Findings {
 		key := f.ClaimID
 		if f.Field == "status" {
@@ -194,11 +200,7 @@ func (s scope) deviations(d *Declaration) {
 		if s.Report.Invalid[v.ID] {
 			continue
 		}
-		row := Departure{ID: v.ID, OwnerIssue: v.OwnerIssue, ClosureCheck: v.ClosureCheck, ArtifactRevision: s.ArtifactRevision}
-		if row.ArtifactRevision == "" {
-			row.Resolution.gap("missing_artifact_revision", v.ID)
-		}
-		row.Resolution.gap("missing_check", v.ID)
+		row := s.checks.departure(v, s.ArtifactRevision)
 		for _, id := range slices.Compact(slices.Sorted(slices.Values(v.Affected))) {
 			if c := s.view.Clauses[id]; c != nil {
 				c.Deviations = append(c.Deviations, row)

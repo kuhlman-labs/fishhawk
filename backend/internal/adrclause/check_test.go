@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionrecord"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/repodoc"
 )
 
@@ -38,7 +40,7 @@ func TestCoverage(t *testing.T) {
 			t.Errorf("lost interruption: %v %v", r.Archive.Order, r.Markers)
 		}
 		r.Authority = VerifyAuthority(t.Context(), exampleRepository(), instant(60), approvedExample(t), r.Archive)
-		q := r.project(db)
+		q := r.project(db, nil)
 		if !r.Authority["ADR-001"].Manual || q.Accounts["ADR-001"] != Positive || q.Clauses[store].Citation == nil || q.Complete || !includes(q.Incomplete, "archive_unreadable", exampleIndex) || !includes(q.Incomplete, "unmapped", exampleIndex) {
 			t.Fatalf("partial enumeration complete=%t accounts=%v gaps=%v", q.Complete, q.Accounts, q.Markers)
 		}
@@ -54,7 +56,7 @@ func TestCoverage(t *testing.T) {
 		// ParseDeclaration already checks globs. Isolate the Match error at the projection boundary.
 		r := project(t, readExample(t), approvedExample(t), db)
 		r.Archive.Records["ADR-004"].Declaration.Exclusions = []string{"["}
-		q := r.project(db)
+		q := r.project(db, nil)
 		if q.Complete || !includes(q.Incomplete, "invalid_glob", "ADR-004") || q.Accounts["ADR-004"] != Unmapped {
 			t.Fatalf("match failure %+v", q)
 		}
@@ -1104,5 +1106,128 @@ func checkLostDeclaration(t *testing.T, status, order, mode string) {
 	checkProof(t, r.Authority["ADR-004"], true, exactTools())
 	if c := r.Paths["tools/report"].Clauses["ADR-004.inspect"]; c.State != Governing || c.Citation == nil {
 		t.Errorf("independent approval lost %+v", c)
+	}
+}
+
+// The selectors and owner mapping come from ADR-106 A1. The sidecar,
+// check names, approvals and verdicts exist only in this fixture.
+func TestADR106DeviationChecks(t *testing.T) {
+	const (
+		index   = "docs/adr/index.json"
+		sidecar = "docs/adr/clauses/106.json"
+		path    = "backend/internal/audit/categories.go"
+		heading = "Amendment A1: audit reads project run references the caller cannot see (ratified by the Captain 2026-12-12)"
+		issue   = "https://github.com/kuhlman-labs/fishhawk/issues/4575"
+		batch   = "https://github.com/kuhlman-labs/fishhawk/issues/6347"
+	)
+	// Retain the empty link lists that Record's omitempty would drop.
+	var shipped struct {
+		Version string            `json:"schema_version"`
+		Records []json.RawMessage `json:"records"`
+	}
+	if err := json.Unmarshal(readRepoFile(t, index), &shipped); err != nil {
+		t.Fatal(err)
+	}
+	var record decisionrecord.Record
+	for _, raw := range shipped.Records {
+		if err := json.Unmarshal(raw, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.ID == "ADR-106" {
+			shipped.Records = []json.RawMessage{raw}
+			break
+		}
+	}
+	if record.ID != "ADR-106" {
+		t.Fatal("shipped index lacks ADR-106")
+	}
+	one, err := json.Marshal(shipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := readRepoFile(t, record.Path)
+	quotes := map[string]string{
+		"ADR-106.rule2": "A new audit-backed read must either apply the projection or be added to the unprojected list by amending this ADR. The watch-events and diagnostics routes must be classified under this rule.",
+		"ADR-106.rule3": "A caller may read unprojected payloads only for runs whose *entire* returned set it may see: the requested run, and each descendant checked individually.",
+		"ADR-106.rule4": "   - **Structured run references** are redacted unless the viewer admits the referenced run. This covers identifier keys and nested ids, and applies whether or not the run is an ancestor.\n   - **Free text.** A canonical UUID inside prose, or alone under a free-text key, is redacted unless it is the entry's own run or a run the viewer admits.",
+		"ADR-106.rule8": "   - Envelope fields describe the row's own run, which row admission has already authorized.\n   - Hash fields returned beside a projected payload must not let a caller confirm a redacted value (see D3).",
+	}
+	d := Declaration{SchemaVersion: "adr-clauses-v1", ADRID: "ADR-106", Scope: []string{path}, Exclusions: []string{}, Relationships: []Relationship{}}
+	for _, id := range slices.Sorted(maps.Keys(quotes)) {
+		d.Clauses = append(d.Clauses, Clause{ID: id, Kind: "rule", Paths: []string{path}, HeadingPath: []string{heading}, Quote: quotes[id], Qualifies: []string{}})
+	}
+	d.Deviations = []Deviation{
+		{"ADR-106.d1", []string{"ADR-106.rule4"}, 6322, "synthetic-structured"},
+		{"ADR-106.d2", []string{"ADR-106.rule3"}, 6325, "synthetic-authorization"},
+		{"ADR-106.d3", []string{"ADR-106.rule8"}, 6328, "synthetic-hashes"},
+		{"ADR-106.d4", []string{"ADR-106.rule8"}, 6329, "synthetic-envelope"},
+		{"ADR-106.d5", []string{"ADR-106.rule4"}, 6330, "synthetic-forms"},
+		{"ADR-106.d6", []string{"ADR-106.rule2"}, 6329, "synthetic-routes"},
+	}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{index: one, record.Path: source, sidecar: raw}
+	repo := Repository{"github", "github.com", "1225682426"}
+	catalog := Catalog{}
+	member := putStatement(catalog, Statement{BindingKey{repo, "ADR-106", issue, fixtureRegionHash(source)}, fmt.Sprintf("%x", sha256.Sum256(raw))})
+	approval := exampleAct("approve", issue, member, "", 1)
+	approval.Current.Author.Host = repo.Host
+	approval.Attested = approval.Current
+	approval.Owner.Repo, approval.Owner.Workspace = repo, "fishhawk"
+	approval.Seat.interval, approval.Seat.Holder = approval.Owner, approval.Current.Author
+	req := repodoc.Request{Repo: forge.RepoRef{Owner: "kuhlman-labs", Name: "fishhawk", Host: repo.Host, ID: repo.RepoID},
+		BaseRef: exampleCommit, Declaration: repodoc.Declaration{Path: index}}
+	q := Query{Index: req, Repository: repo, Snapshot: instant(60), Paths: []string{path}, ArtifactRevision: artifact}
+
+	for _, tc := range []struct {
+		name     string
+		verdicts [6]checkVerdict
+	}{
+		{"D4 passes", [6]checkVerdict{checkPass, checkFail, checkPass, checkPass, checkFail, checkFail}},
+		{"D6 passes", [6]checkVerdict{checkFail, checkPass, checkFail, checkFail, checkPass, checkPass}},
+		{"missing D4", [6]checkVerdict{checkFail, checkPass, checkFail, "", checkPass, checkPass}},
+		{"missing D6", [6]checkVerdict{checkPass, checkFail, checkPass, checkPass, checkFail, ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &exampleProvider{evidenceSnapshot: evidenceSnapshot{
+				Repo: repo, At: instant(60), Authenticated: true, Independent: true, Catalog: catalog, Acts: []act{approval},
+				Designation: designation{repo, true, batch}, Issues: map[string]issueEvidence{issue: {repo, true}, batch: {repo, true}},
+			}}
+			want := map[string][]Departure{}
+			for i, v := range d.Deviations {
+				row := Departure{ID: v.ID, OwnerIssue: v.OwnerIssue, ClosureCheck: v.ClosureCheck, ArtifactRevision: artifact}
+				if verdict := tc.verdicts[i]; verdict != "" {
+					p.Checks = append(p.Checks, checkObservation{MemberDigest: member, DeviationID: v.ID, ClosureCheck: v.ClosureCheck,
+						ArtifactRevision: artifact, AsOf: instant(60), Verified: true, Verdict: verdict})
+					row.Status = map[checkVerdict]DeviationStatus{checkPass: Resolved, checkFail: Unresolved}[verdict]
+				} else {
+					row.Resolution.Incomplete = ReasonSet{{"missing_check", v.ID}: {}}
+				}
+				want[v.Affected[0]] = append(want[v.Affected[0]], row)
+			}
+			for range 2 {
+				f := &recordingFetcher{files: files}
+				r := Check(t.Context(), repodoc.Resolver{Fetcher: f}, q, p)
+				checkReads(t, f, req, []string{index, record.Path, sidecar})
+				checkProof(t, r.Authority["ADR-106"], true, map[string]UseClass{member: Exact})
+				view := r.Paths[path]
+				if !r.Complete || !view.Complete || len(view.Clauses) != len(quotes) || r.ArtifactRevision != artifact || r.Archive.Revision != exampleCommit {
+					t.Fatalf("coverage=%v findings=%v revisions=%s/%s", view, r.Report.Findings, r.ArtifactRevision, r.Archive.Revision)
+				}
+				for id, quote := range quotes {
+					c := view.Clauses[id]
+					if c == nil || c.State != Governing || c.Citation == nil || c.Citation.ClauseID != id || c.Citation.RecordID != "ADR-106" ||
+						c.Citation.Path != record.Path || c.Citation.Revision != exampleCommit || c.Citation.Quote != quote || !slices.Equal(c.Citation.HeadingPath, []string{heading}) {
+						t.Fatalf("%s lost governing text or citation %+v", id, c)
+					}
+					if !reflect.DeepEqual(c.Deviations, want[id]) {
+						t.Errorf("%s got %+v want %+v", id, c.Deviations, want[id])
+					}
+				}
+				slices.Reverse(p.Checks)
+			}
+		})
 	}
 }

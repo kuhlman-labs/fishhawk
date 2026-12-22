@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2547,6 +2548,48 @@ func testForkMemberCosts(t *testing.T) {
 					t.Errorf("member costs %+v complete=%t", got, ok)
 				}
 				slices.Reverse(tc.acts)
+			}
+		})
+	}
+}
+
+func TestAuthorityCheckIsolation(t *testing.T) {
+	const id = "ADR-001"
+	archive := loadExample(t)
+	repo, at := exampleRepository(), instant(60)
+	for _, tc := range []struct {
+		name, gap string
+		change    func(*exampleProvider, *Archive)
+	}{
+		{"valid", "", func(*exampleProvider, *Archive) {}},
+		{"unauthenticated", "unauthenticated_snapshot", func(p *exampleProvider, _ *Archive) { p.Authenticated = false }},
+		{"dependent", "dependent_snapshot", func(p *exampleProvider, _ *Archive) { p.Independent = false }},
+		{"repository", "wrong_repository", func(p *exampleProvider, _ *Archive) { p.Repo.RepoID = "43" }},
+		{"instant", "wrong_snapshot", func(p *exampleProvider, _ *Archive) { p.At = instant(59) }},
+		{"archive ID", "wrong_repository", func(_ *exampleProvider, a *Archive) { a.repo.ID = "43" }},
+		{"archive host", "wrong_repository", func(_ *exampleProvider, a *Archive) { a.repo.Host = "other.example" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, a := approvedExample(t), archive
+			tc.change(p, &a)
+			want := VerifyAuthority(t.Context(), repo, at, p, a)
+			for _, checks := range [][]checkObservation{nil, {importPass()}} {
+				p.Checks = checks
+				got, observations := verifySnapshot(t.Context(), repo, at, p, a, productionLimits())
+				if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(VerifyAuthority(t.Context(), repo, at, p, a), want) {
+					t.Fatal("observations changed approval evidence")
+				}
+				if tc.gap == "" {
+					checkProof(t, got[id], true, map[string]UseClass{importPass().MemberDigest: Exact})
+					if !slices.Equal(observations, checks) {
+						t.Fatalf("lost observations %v", observations)
+					}
+				} else {
+					checkProof(t, got[id], false, nil, Reason{tc.gap, id}, Reason{"missing_exact", id})
+					if len(observations) != 0 {
+						t.Fatalf("%s leaked %d observations", tc.gap, len(observations))
+					}
+				}
 			}
 		})
 	}

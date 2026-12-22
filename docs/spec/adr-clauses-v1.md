@@ -130,11 +130,27 @@ Retain independent rules and literal citations. Amendments apply alongside
 rules. Supersession displaces only its proven target. Incorporation makes
 the incorporating clause depend on its target.
 
-Show each valid approved deviation once per affected clause. Only verified
-passage of its named check at the evaluated artifact revision could resolve
-it. A failed check leaves the deviation unresolved. The pilot has no
-check provider. Missing proof or revision leaves
-resolution alone incomplete. Keep the archive commit on the citation.
+### Deviation resolution
+
+Show each valid approved deviation once per affected matching clause.
+Keep the evaluated artifact revision unchanged on the result and each
+deviation. The citation retains the archive commit.
+
+Only the same independent snapshot can supply check observations. Require
+a verified result attested current at the snapshot instant (`AsOf`),
+an exact live statement member for the declaring ADR, the full deviation
+ID, the exact check name and a byte-for-byte match to the artifact
+revision. The check may have run earlier. Check names are inert. Shared
+owners, issue closure and declaration text supply no verdict.
+
+Count repeated results once. A pass alone gives `resolved` and a failure
+alone gives `unresolved`, both without gaps. Opposing verified results
+leave the status empty with conflict `check_conflict`. No qualifying result
+leaves it empty with incomplete `missing_check`. A blank revision, invalid
+UTF-8 or U+FFFD also leaves `missing_artifact_revision` even if the
+observation repeats those bytes. Key these reasons by deviation ID.
+They affect only resolution. The rule, citation and coverage stand
+independently.
 
 ## Example
 
@@ -146,14 +162,16 @@ format and replaces only the one-file rule. ADR-002.keep remains independent.
 Like ADR-002, `004-tools.md` lacks the D3 metadata line present in
 `003-pack.md`. ADR-004's declaration covers tools and excludes `src/**` as a
 residual scope. ADR-001 tracks two deviations against issue 201. The
-`import` check covers persisted imports and the `retry` check covers queued
-writes. These files contain no approval evidence.
+synthetic `import` check covers persisted imports and the synthetic `retry`
+check covers queued writes. These files contain no approvals or results.
 
 With the independent synthetic approvals in `TestPortableProjection`,
 `src/db.go` has complete rule coverage and seven citations, including
-both store qualifiers and the displaced legacy rule. Both deviations remain
-unresolved. On `tools/report` only ADR-004.inspect governs. ADR-001 through
-ADR-003 remain unmapped.
+both store qualifiers and the displaced legacy rule. Without check
+observations both statuses are empty, each with its own `missing_check`.
+In `TestCheckSnapshot`, a synthetic pass resolves import and a synthetic
+failure leaves retry unresolved. On `tools/report` only ADR-004.inspect
+governs. ADR-001 through ADR-003 remain unmapped.
 
 ```sh
 check-jsonschema --schemafile docs/spec/adr-clauses-v1.schema.json docs/spec/examples/adr-clauses-v1/clauses/*.json

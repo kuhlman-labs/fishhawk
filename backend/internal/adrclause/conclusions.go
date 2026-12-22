@@ -29,11 +29,21 @@ type Conclusion struct {
 	Markers
 }
 
-// Departure carries the unresolved check alongside each affected clause.
+// DeviationStatus is empty when Resolution reports missing or conflicting evidence.
+type DeviationStatus string
+
+// Determinate outcomes require a verified check at the displayed revision.
+const (
+	Resolved   DeviationStatus = "resolved"
+	Unresolved DeviationStatus = "unresolved"
+)
+
+// Departure carries a deviation and its own check result alongside a clause.
 type Departure struct {
 	ID                             string
 	OwnerIssue                     int64
 	ClosureCheck, ArtifactRevision string
+	Status                         DeviationStatus
 	Resolution                     Markers
 }
 

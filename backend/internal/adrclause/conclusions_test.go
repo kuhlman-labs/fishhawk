@@ -24,7 +24,7 @@ func TestIncomingEffects(t *testing.T) {
 		a := r.Authority["ADR-003"]
 		a.Conflict = ReasonSet{{"competing_approval", "other"}: {}}
 		r.Authority["ADR-003"] = a
-		c := r.project(db).Clauses[legacy]
+		c := r.project(db, nil).Clauses[legacy]
 		if c.State != Withheld || !includes(c.Conflict, "competing_approval", "other") || !includes(c.Incomplete, "unexplained_amends", "ADR-003") {
 			t.Fatalf("absent declaration hid conflict: %+v", c)
 		}
@@ -1446,6 +1446,59 @@ func TestIncomingRefutation(t *testing.T) {
 			c := q.Clauses[legacy]
 			if len(pending) != 0 || includes(c.Incomplete, "unresolved_to", "ADR-003.bad") != (state == Supported) || includes(c.Incomplete, "unexplained_supersedes", key.from) != (state == Supported) {
 				t.Fatalf("record state %s left %d pending, blockers %v", state, len(pending), c.Markers)
+			}
+		})
+	}
+}
+
+func TestDeviationRuleIsolation(t *testing.T) {
+	for _, mode := range []string{"complete", "qualifier gap"} {
+		t.Run(mode, func(t *testing.T) {
+			files, p := readExample(t), approvedExample(t)
+			replaceFile(t, files, storeFile, `"deviations": [`, `"deviations": [
+				{"id":"ADR-001.unknown","affected": ["ADR-001.store"],"owner_issue":201,"closure_check":"missing"},
+				{"id":"ADR-001.disputed","affected": ["ADR-001.store"],"owner_issue":201,"closure_check":"disputed"},`)
+			files[storeFile] = bytes.ReplaceAll(files[storeFile], []byte(`"affected": ["ADR-001.store"]`), []byte(`"affected":["ADR-001.store","ADR-001.format","ADR-001.store"]`))
+			if mode == "qualifier gap" {
+				replaceFile(t, files, storeFile, "When online", "While online")
+			}
+			member := replaceProof(p, "ADR-001", nil, files[storeFile])
+			base := project(t, files, p, db)
+			observed := func(id, name string, verdict checkVerdict) checkObservation {
+				return checkObservation{MemberDigest: member, DeviationID: id, ClosureCheck: name, ArtifactRevision: artifact, AsOf: instant(60), Verified: true, Verdict: verdict}
+			}
+			p.Checks = []checkObservation{
+				observed("ADR-001.import", "Verify all imported records persist", checkPass),
+				observed("ADR-001.retry", "Verify retries persist queued records", checkFail),
+				observed("ADR-001.disputed", "disputed", checkPass),
+				observed("ADR-001.disputed", "disputed", checkFail),
+			}
+			got := project(t, files, p, db)
+			view := got.Paths[db]
+			rule := view.Clauses[store]
+			if mode == "complete" {
+				if !got.Complete || !view.Complete || rule.State != Governing || len(rule.Changes) != 1 {
+					t.Fatalf("complete=%t/%t store=%s blockers=%v", got.Complete, view.Complete, rule.State, rule.Markers)
+				}
+			} else if got.Complete || view.Complete || rule.State != Withheld || !includes(rule.Incomplete, "selector_missing", online) {
+				t.Fatalf("lost qualifier gap %+v", rule)
+			}
+			want := []Departure{
+				{ID: "ADR-001.disputed", OwnerIssue: 201, ClosureCheck: "disputed", ArtifactRevision: artifact, Resolution: Markers{Conflict: ReasonSet{{"check_conflict", "ADR-001.disputed"}: {}}}},
+				{ID: "ADR-001.import", OwnerIssue: 201, ClosureCheck: "Verify all imported records persist", ArtifactRevision: artifact, Status: Resolved},
+				{ID: "ADR-001.retry", OwnerIssue: 201, ClosureCheck: "Verify retries persist queued records", ArtifactRevision: artifact, Status: Unresolved},
+				{ID: "ADR-001.unknown", OwnerIssue: 201, ClosureCheck: "missing", ArtifactRevision: artifact, Resolution: Markers{Incomplete: ReasonSet{{"missing_check", "ADR-001.unknown"}: {}}}},
+			}
+			for _, id := range []string{store, formatID} {
+				c := view.Clauses[id]
+				if c.Citation == nil || c.Citation.Revision != exampleCommit || !reflect.DeepEqual(c.Deviations, want) {
+					t.Fatalf("%s citation=%v rows=%+v", id, c.Citation, c.Deviations)
+				}
+				// Compare every rule field and cause after accounting for the only allowed change.
+				c.Deviations = base.Paths[db].Clauses[id].Deviations
+			}
+			if view.Clauses[formatID].State != Governing || !reflect.DeepEqual(got.Paths, base.Paths) || !reflect.DeepEqual(got.Markers, base.Markers) || got.Complete != base.Complete {
+				t.Fatalf("check outcomes changed rule projection %+v vs %+v", view, base.Paths[db])
 			}
 		})
 	}
