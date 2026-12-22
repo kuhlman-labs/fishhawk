@@ -73,10 +73,19 @@ type appliesToOverrideRecord struct {
 // the declaration permanently, which is exactly the behaviour the override
 // exists to avoid.
 func (s *Server) checkAppliesTo(w http.ResponseWriter, r *http.Request, req *createRunRequest, parsed *spec.Spec, workflowDef spec.Workflow) (bool, *appliesToOverrideRecord) {
+	rec, failure := s.poolAdmission(r.Context()).appliesTo(r.Context(), req, parsed, workflowDef)
+	if failure != nil {
+		s.writeStartFailure(w, r, failure)
+		return false, nil
+	}
+	return true, rec
+}
+
+func (a startAdmission) appliesTo(ctx context.Context, req *createRunRequest, parsed *spec.Spec, workflowDef spec.Workflow) (*appliesToOverrideRecord, *startFailure) {
 	if workflowDef.AppliesTo == nil {
 		// No declaration at all: nothing to enforce and nothing to
 		// override, at either phase.
-		return true, nil
+		return nil, nil
 	}
 
 	// message is the admission refusal, or "" when admission is satisfied
@@ -120,23 +129,23 @@ func (s *Server) checkAppliesTo(w http.ResponseWriter, r *http.Request, req *cre
 	if req.AppliesToOverride {
 		// Audited force-past. The bypass is audited BEFORE it takes effect;
 		// an override that cannot be recorded refuses the run.
-		if !s.grantAppliesToOverride(w, r, req, message) {
-			return false, nil
+		if failure := a.grantAppliesToOverride(ctx, req, message); failure != nil {
+			return nil, failure
 		}
-		return true, &appliesToOverrideRecord{
+		return &appliesToOverrideRecord{
 			WorkflowID: req.WorkflowID,
 			Repo:       req.Repo,
 			Reason:     strings.TrimSpace(req.AppliesToOverrideReason),
 			Rejection:  message,
-		}
+		}, nil
 	}
 
 	if message == "" {
-		return true, nil
+		return nil, nil
 	}
 
-	s.appendAppliesToRejectedAudit(r, req, rj, message)
-	s.writeError(w, r, http.StatusUnprocessableEntity, "workflow_not_applicable", message,
+	a.appendAppliesToRejectedAudit(ctx, req, rj, message)
+	return nil, &startFailure{http.StatusUnprocessableEntity, "workflow_not_applicable", message,
 		map[string]any{
 			"workflow_id":           req.WorkflowID,
 			"criterion":             rj.Criterion,
@@ -145,12 +154,11 @@ func (s *Server) checkAppliesTo(w http.ResponseWriter, r *http.Request, req *cre
 			"satisfying_workflows":  rj.Satisfying,
 			"absent_issue_context":  rj.AbsentIssueContext,
 			"applies_to_evaluation": "start_run",
-		})
-	return false, nil
+		}}
 }
 
 // grantAppliesToOverride audits the override BEFORE it takes effect and reports
-// whether the run may be admitted. It writes the 503 response itself on refusal.
+// whether the run may be admitted. A refusal carries the 503 details.
 //
 // THE AUDIT ENTRY IS THE OVERRIDE'S SOURCE OF TRUTH, and a source of truth that
 // is written best-effort AFTER the bypass has already been granted is not one.
@@ -175,12 +183,11 @@ func (s *Server) checkAppliesTo(w http.ResponseWriter, r *http.Request, req *cre
 // suppressed is the admission refusal the override forces past, or "" when
 // admission was satisfied and the override is being carried forward for the
 // plan gate's deferred `paths` check.
-func (s *Server) grantAppliesToOverride(w http.ResponseWriter, r *http.Request, req *createRunRequest, suppressed string) bool {
+func (a startAdmission) grantAppliesToOverride(ctx context.Context, req *createRunRequest, suppressed string) *startFailure {
 	const unauditable = "applies_to_override cannot be granted: the bypass could not be recorded in the audit log, and an unaudited governance bypass is refused rather than admitted. Retry once the audit store is reachable, or start the run under a workflow that accepts this change"
-	if s.cfg.AuditRepo == nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, "audit_unavailable", unauditable,
-			map[string]any{"workflow_id": req.WorkflowID, "reason": "no audit repository configured"})
-		return false
+	if a.global == nil {
+		return &startFailure{http.StatusServiceUnavailable, "audit_unavailable", unauditable,
+			map[string]any{"workflow_id": req.WorkflowID, "reason": "no audit repository configured"}}
 	}
 	if suppressed == "" {
 		suppressed = "none at admission; the override was requested up front and carries forward to the plan gate's deferred paths check"
@@ -194,20 +201,19 @@ func (s *Server) grantAppliesToOverride(w http.ResponseWriter, r *http.Request, 
 		"phase":                "start_run",
 	})
 	systemKind := audit.ActorKind("system")
-	if _, aerr := s.cfg.AuditRepo.AppendGlobalChained(r.Context(), audit.GlobalChainAppendParams{
+	if _, aerr := a.global.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
 		Timestamp: time.Now().UTC(),
 		Category:  "run_admitted_applies_to_override",
 		ActorKind: &systemKind,
 		Payload:   payload,
-		AccountID: identityAccountID(r.Context()),
+		AccountID: a.accountID,
 	}); aerr != nil {
-		s.cfg.Logger.Warn("append run_admitted_applies_to_override audit entry failed; refusing the override (fail-closed)",
+		a.logger.Warn("append run_admitted_applies_to_override audit entry failed; refusing the override (fail-closed)",
 			"repo", req.Repo, "workflow_id", req.WorkflowID, "error", aerr.Error())
-		s.writeError(w, r, http.StatusServiceUnavailable, "audit_unavailable", unauditable,
-			map[string]any{"workflow_id": req.WorkflowID, "error": aerr.Error()})
-		return false
+		return &startFailure{http.StatusServiceUnavailable, "audit_unavailable", unauditable,
+			map[string]any{"workflow_id": req.WorkflowID, "error": aerr.Error()}}
 	}
-	return true
+	return nil
 }
 
 // appendAppliesToRejectedAudit records the refusal on the GLOBAL chain: the
@@ -216,8 +222,8 @@ func (s *Server) grantAppliesToOverride(w http.ResponseWriter, r *http.Request, 
 // already been decided and must not be softened by an audit problem. (See
 // grantAppliesToOverride for the asymmetry: a grant fails closed on the same
 // failure because it records an exception, not the safe outcome.)
-func (s *Server) appendAppliesToRejectedAudit(r *http.Request, req *createRunRequest, rj appliesto.Rejection, message string) {
-	if s.cfg.AuditRepo == nil {
+func (a startAdmission) appendAppliesToRejectedAudit(ctx context.Context, req *createRunRequest, rj appliesto.Rejection, message string) {
+	if a.global == nil {
 		return
 	}
 	fields := map[string]any{
@@ -237,16 +243,20 @@ func (s *Server) appendAppliesToRejectedAudit(r *http.Request, req *createRunReq
 	}
 	payload, _ := json.Marshal(fields)
 	systemKind := audit.ActorKind("system")
-	if _, aerr := s.cfg.AuditRepo.AppendGlobalChained(r.Context(), audit.GlobalChainAppendParams{
+	if _, aerr := a.global.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
 		Timestamp: time.Now().UTC(),
 		Category:  "run_rejected_applies_to",
 		ActorKind: &systemKind,
 		Payload:   payload,
-		AccountID: identityAccountID(r.Context()),
+		AccountID: a.accountID,
 	}); aerr != nil {
-		s.cfg.Logger.Warn("append run_rejected_applies_to audit entry failed",
+		a.logger.Warn("append run_rejected_applies_to audit entry failed",
 			"repo", req.Repo, "workflow_id", req.WorkflowID, "error", aerr.Error())
 	}
+}
+
+type startRunAppender interface {
+	AppendChained(context.Context, audit.ChainAppendParams) (*audit.Entry, error)
 }
 
 // recordAppliesToOverride appends the RUN-SCOPED run_admitted_applies_to_override
@@ -272,11 +282,11 @@ func (s *Server) appendAppliesToRejectedAudit(r *http.Request, req *createRunReq
 // the entry is a precondition of the run SURVIVING, exactly as the grant entry
 // is a precondition of it being admitted, and the two failure modes get the one
 // answer: no entry, no run.
-func (s *Server) recordAppliesToOverride(ctx context.Context, runID uuid.UUID, rec *appliesToOverrideRecord) error {
+func recordAppliesToOverride(ctx context.Context, writer startRunAppender, runID uuid.UUID, rec *appliesToOverrideRecord) error {
 	if rec == nil {
 		return nil
 	}
-	if s.cfg.AuditRepo == nil {
+	if writer == nil {
 		// Unreachable in practice — grantAppliesToOverride refuses the run
 		// pre-insert when no audit repository is wired, so no record exists to
 		// carry forward. Fail closed rather than silently skipping, because the
@@ -290,7 +300,7 @@ func (s *Server) recordAppliesToOverride(ctx context.Context, runID uuid.UUID, r
 		"suppressed_rejection": rec.Rejection,
 	})
 	systemKind := audit.ActorKind("system")
-	if _, aerr := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{
+	if _, aerr := writer.AppendChained(ctx, audit.ChainAppendParams{
 		RunID:     runID,
 		Timestamp: time.Now().UTC(),
 		Category:  "run_admitted_applies_to_override",

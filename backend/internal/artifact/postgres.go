@@ -53,7 +53,19 @@ func (r *postgresRepo) Get(ctx context.Context, id uuid.UUID) (*Artifact, error)
 }
 
 func (r *postgresRepo) ListForStage(ctx context.Context, stageID uuid.UUID) ([]*Artifact, error) {
-	q := artifactdb.New(r.pool)
+	return listForStage(ctx, artifactdb.New(r.pool), stageID)
+}
+
+// ListForStageTx returns all stage artifacts in creation order on tx.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func ListForStageTx(ctx context.Context, tx pgx.Tx, stageID uuid.UUID) ([]*Artifact, error) {
+	if tx == nil {
+		return nil, errors.New("list artifacts: a transaction is required")
+	}
+	return listForStage(ctx, artifactdb.New(tx), stageID)
+}
+
+func listForStage(ctx context.Context, q *artifactdb.Queries, stageID uuid.UUID) ([]*Artifact, error) {
 	rows, err := q.ListArtifactsForStage(ctx, stageID)
 	if err != nil {
 		return nil, fmt.Errorf("list artifacts: %w", err)

@@ -813,7 +813,20 @@ func (r *postgresRepo) LastForRun(ctx context.Context, runID uuid.UUID) (*Entry,
 }
 
 func (r *postgresRepo) ListForRunByCategory(ctx context.Context, runID uuid.UUID, category string) ([]*Entry, error) {
-	q := auditdb.New(r.pool)
+	return listForRunByCategory(ctx, auditdb.New(r.pool), runID, category)
+}
+
+// ListAllForRunByCategoryTx reads one category's complete history on tx
+// in sequence order. Watch clearance uses the bounded ListForRunByCategoryTx.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func ListAllForRunByCategoryTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID, category string) ([]*Entry, error) {
+	if tx == nil {
+		return nil, errors.New("list audit entries by category: a transaction is required")
+	}
+	return listForRunByCategory(ctx, auditdb.New(tx), runID, category)
+}
+
+func listForRunByCategory(ctx context.Context, q *auditdb.Queries, runID uuid.UUID, category string) ([]*Entry, error) {
 	rows, err := q.ListAuditEntriesByCategory(ctx, auditdb.ListAuditEntriesByCategoryParams{
 		RunID:    &runID,
 		Category: category,

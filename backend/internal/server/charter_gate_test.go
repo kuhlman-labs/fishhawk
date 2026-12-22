@@ -995,3 +995,62 @@ func TestRunResponse_RequiresCharterRendersTriState(t *testing.T) {
 		})
 	}
 }
+
+func TestCharterInputs(t *testing.T) {
+	for _, tc := range []struct{ name, reason string }{
+		{"absent", reasonCharterAbsent}, {"blank", reasonCharterPathEmpty}, {"unreadable", reasonConventionsUnavailable},
+		{"valid", ""}, {"not-required", ""}, {"audit-error", reasonCharterAbsent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wf := mustParseWorkflow(t, groomingSpecYAML, groomGuardWorkflow)
+			want := 1
+			if tc.name == "not-required" {
+				wf = mustParseWorkflow(t, nonGroomingSpecYAML, "feature_change")
+				want = 0
+			}
+			loads := 0
+			prev := conventionsLoader
+			t.Cleanup(func() { conventionsLoader = prev })
+			conventionsLoader = func(context.Context, string) (workmgmt.Conventions, error) {
+				loads++
+				switch tc.name {
+				case "blank":
+					return workmgmt.Conventions{Charter: &workmgmt.Charter{Path: "  "}}, nil
+				case "valid":
+					return conventionsWithCharter(t), nil
+				case "unreadable":
+					return workmgmt.Conventions{}, errors.New("read failed")
+				default:
+					return workmgmt.Conventions{}, nil
+				}
+			}
+			pool := newAuditFake()
+			s := New(Config{AuditRepo: pool})
+			err := s.ensureCharterDeclared(t.Context(), "x/y", groomGuardWorkflow, wf)
+			if loads != want || (tc.reason != "") != errors.Is(err, errCharterRequired) || err != nil && !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("campaign loads=%d err=%v", loads, err)
+			}
+			before := len(pool.globalAppended)
+			local := &startAuditSpy{auditFake: newAuditFake()}
+			if tc.name == "audit-error" {
+				local.appendErr = errors.New("audit failed")
+			}
+			input := captureCharter(t.Context(), "x/y", wf)
+			if loads != 2*want || len(local.globalCalls) != 0 {
+				t.Fatalf("capture loads=%d audit=%v", loads, local.globalCalls)
+			}
+			a := startAdmission{global: local, logger: s.cfg.Logger}
+			got := a.charter(t.Context(), "x/y", groomGuardWorkflow, input)
+			if got != tc.reason || loads != 2*want || len(pool.globalAppended) != before {
+				t.Fatalf("reason=%q loads=%d pool=%v", got, loads, pool.globalAppended)
+			}
+			if tc.reason != "" {
+				if len(local.globalCalls) != 1 || local.globalCalls[0] != "run_rejected_missing_charter" {
+					t.Fatal(local.globalCalls)
+				}
+			} else if len(local.globalCalls) > 0 {
+				t.Fatal(local.globalCalls)
+			}
+		})
+	}
+}
