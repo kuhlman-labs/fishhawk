@@ -22,14 +22,14 @@ func indexChecks(observations []checkObservation, authority map[string]Authority
 		return &checkIndex{invalidRevision: true}
 	}
 	index := make(map[checkKey]checkOutcome)
-	for _, o := range observations {
-		if !o.Verified || !o.AsOf.Equal(at) || o.ArtifactRevision != revision ||
-			authority[clauseOwner(o.DeviationID)].Live[o.MemberDigest] != Exact {
+	for _, obs := range observations {
+		if !obs.Verified || !obs.AsOf.Equal(at) || obs.ArtifactRevision != revision ||
+			authority[clauseOwner(obs.DeviationID)].Live[obs.MemberDigest] != Exact {
 			continue
 		}
-		key := checkKey{o.DeviationID, o.ClosureCheck}
+		key := checkKey{obs.DeviationID, obs.ClosureCheck}
 		out := index[key]
-		switch o.Verdict {
+		switch obs.Verdict {
 		case checkPass:
 			out.passed = true
 		case checkFail:
