@@ -447,9 +447,11 @@ func TestGuard_Window_DependencySiblingMintedLate_StillRefuses(t *testing.T) {
 // This test asserts the admit, and that is deliberate: it records exactly what
 // the guard WOULD do if the invariant were relaxed, rather than claiming an
 // atomicity the code does not implement. In production this interleaving is
-// UNREACHABLE — run state `succeeded` is absorbing (single UpdateRunState write
-// site; both gated callers under SELECT ... FOR UPDATE; ReviveRun refuses a
-// non-failed run; no run deletion), pinned by run.TestRunSucceededIsAbsorbing
+// UNREACHABLE — run state `succeeded` is absorbing. Under the run row lock,
+// the gates before UpdateRunState allow ordinary changes from nonterminal
+// states, retry from failed (RetryRun and RedriveChildTx share failed →
+// running) and PR reopen from cancelled. There is no run deletion. This
+// is pinned by run.TestRunSucceededIsAbsorbing
 // and run.TestPostgres_SucceededRunNeverLeavesSucceeded. If EITHER of those goes
 // red, this test's admit becomes reachable and the guard needs real
 // serialization across the two rows.
