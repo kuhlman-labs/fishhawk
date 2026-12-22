@@ -3,6 +3,7 @@ package adrclause
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -59,8 +60,14 @@ func TestSelectorCount(t *testing.T) {
 			}
 			r := recordAt(t, bothOrders(t, files), "ADR-001")
 			sel := r.Selectors["ADR-001.store"]
-			if sel.Count != tc.count || sel.Valid != (tc.count == 1) || r.Valid != (tc.count == 1) || !r.Selectors["ADR-001.format"].Valid {
+			if sel.Count != tc.count || sel.Valid != (tc.count == 1) || r.Valid != (tc.count == 1) {
 				t.Fatalf("store count %d valid %v record %v sibling %v", sel.Count, sel.Valid, r.Valid, r.Selectors["ADR-001.format"].Valid)
+			}
+			line := 31 + strings.Count(tc.section, "\n") - strings.Count(heading+"\n\n"+quote, "\n")
+			format := Citation{RecordID: "ADR-001", ClauseID: "ADR-001.format", Path: path, Revision: exampleCommit,
+				HeadingPath: []string{"Decision", "Encoding"}, Span: Span{line, line}, Quote: "- Encode records as UTF-8."}
+			if !reflect.DeepEqual(r.Selectors[format.ClauseID], Selection{Count: 1, Valid: true, Citation: &format}) {
+				t.Fatalf("independent format citation %+v want %+v", r.Selectors[format.ClauseID].Citation, format)
 			}
 			if tc.count == 1 {
 				c := sel.Citation
@@ -82,9 +89,10 @@ func TestSelectorCount(t *testing.T) {
 		})
 	}
 	t.Run("amendment", func(t *testing.T) {
-		c := recordAt(t, loadExample(t), "ADR-003").Selectors["ADR-003.pack"].Citation
-		if c == nil || c.Path != packPath || c.Revision != exampleCommit || c.Span != (Span{24, 24}) || c.Quote != "- **Storage.** Pack records together using the encoding from ADR-001." {
-			t.Fatalf("bold citation %+v", c)
+		sel := recordAt(t, bothOrders(t, readExample(t)), "ADR-003").Selectors["ADR-003.pack"]
+		want := packCitation(24)
+		if !reflect.DeepEqual(sel, Selection{Count: 1, Valid: true, Citation: &want}) {
+			t.Fatalf("bold citation %+v", sel.Citation)
 		}
 	})
 }
@@ -100,6 +108,9 @@ func TestVoteBoundaries(t *testing.T) {
 		{"mechanism", "**Mechanism.** Use one directory\n**Rejected.**", []string{"**Mechanism.** Use one directory", "options **Rejected.**"}},
 		{"step", "1. Create it\n**Rejected.**", []string{"1. Create it", "options **Rejected.**"}},
 		{"choice", "First\n**Decided: the unit is local.**", []string{"First", "**Decided: the unit is local.**"}},
+		{"unpaired label", "- **Decision:\n  Accepted.", []string{"- ", "Accepted."}},
+		{"paired label", "- **Decision:**\n  Accepted.", []string{"- ", "vote Accepted."}},
+		{"period outside", "- **Decision**.\n  Accepted.", []string{"- ", "vote Accepted."}},
 		{"standalone", "**Verdict**\nRejected", []string{"vote Rejected"}},
 		{"label option", "Final vote:\n**Rejected.**", []string{"options vote **Rejected.**"}},
 		{"label", "We did not\nFinal vote:\nRejected", []string{"We did not", "vote Rejected"}},
@@ -154,6 +165,8 @@ func TestVoteStreamRows(t *testing.T) {
 		name, input string
 		want        []unit
 	}{
+		{"label boundary", "- **Decision:\n  Accepted.\n- Rejected.", []unit{{17, "- "}, {18, "Accepted."}, {19, "- Rejected."}}},
+		{"wrapped explanation", "- **Blue bus.** Rejected — delays.\n  We prefer\n  rail over roads.\n- Rejected: a brass plate.", []unit{{17, "- **Blue bus.** Rejected — delays."}, {18, "We prefer\nrail over roads."}, {20, "- Rejected: a brass plate."}}},
 		{"prose apostrophe", "Ship in the '90s style.\n1) Rejected.\n2) Don't wait.", []unit{{17, "Ship in the '90s style."}, {18, "1) Rejected."}, {19, "2) Don't wait."}}},
 		{"prose code", "Run ``a `\n+ Rejected.\n* b``.", []unit{{17, "Run ``a `"}, {18, "+ Rejected."}, {19, "* b``."}}},
 		{"unequal ticks", "- Example: ``a\n  - Rejected.\n  b`", []unit{{17, "- Example: ``a"}, {18, "- Rejected."}, {19, "b`"}}},

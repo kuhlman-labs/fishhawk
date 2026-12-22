@@ -183,16 +183,55 @@ func TestArchiveReads(t *testing.T) {
 			t.Fatalf("lost explicit empty inventory %s %v", r.Sidecar.State, r.Findings)
 		}
 	})
-	t.Run("failed overlap", func(t *testing.T) {
-		files := readExample(t)
-		replaceFile(t, files, exampleIndex, packPath, packSidecar)
-		f := &recordingFetcher{files: files, fail: packSidecar}
-		r := recordAt(t, Load(t.Context(), repodoc.Resolver{Fetcher: f}, exampleRequest()), "ADR-003")
-		if len(f.reads) != 8 || r.Source.State != Unreadable || r.Sidecar.State != Unreadable || !strings.Contains(r.Source.Detail, "offline read failure") ||
-			!hasFinding(r, "source", "source_unreadable") || !hasFinding(r, "declaration", "declaration_unreadable") {
-			t.Fatalf("lost cached failure after %d reads: %v", len(f.reads), r.Findings)
+	// Pack's source and declaration refer to a single physical file.
+	// A second lookup would see different bytes or recover from the error.
+	for _, tc := range []struct {
+		name  string
+		paths []string
+	}{
+		{"forward", []string{exampleIndex, paths[1], paths[2], paths[3], paths[4], packSidecar, paths[7], paths[8]}},
+		{"reverse", []string{exampleIndex, paths[7], paths[8], packSidecar, paths[3], paths[4], paths[1], paths[2]}},
+	} {
+		for _, failure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("overlap/%s/failure=%t", tc.name, failure), func(t *testing.T) {
+				files := readExample(t)
+				replaceFile(t, files, exampleIndex, packPath, packSidecar)
+				if tc.name == "reverse" {
+					reverseIndex(t, files)
+				}
+				f := &recordingFetcher{files: maps.Clone(files), changeAfterRead: packSidecar}
+				if failure {
+					f.fail = packSidecar
+					f.afterRead = func(n int) {
+						if n > 1 && f.reads[n-2].path == packSidecar {
+							f.fail = ""
+						}
+					}
+				}
+				req := exampleRequest()
+				req.Scope = forge.FromRef("orchard:read")
+				a := Load(t.Context(), repodoc.Resolver{Fetcher: f}, req)
+				checkReads(t, f, req, tc.paths)
+				r := recordAt(t, a, "ADR-003")
+				if r.Source.Path != packSidecar || r.Sidecar.Path != packSidecar {
+					t.Fatalf("overlap paths %q and %q", r.Source.Path, r.Sidecar.Path)
+				}
+				if failure {
+					if r.Source.State != Unreadable || r.Sidecar.State != Unreadable || r.Declaration != nil ||
+						!strings.Contains(r.Source.Detail, "offline read failure") || r.Sidecar.Detail != r.Source.Detail ||
+						!hasFinding(r, "source", "source_unreadable") || !hasFinding(r, "declaration", "declaration_unreadable") {
+						t.Fatalf("lost cached failure: %v", r.Findings)
+					}
+					return
+				}
+				want := files[packSidecar]
+				if r.Source.State != Malformed || r.Sidecar.State != Available || r.Declaration == nil ||
+					!bytes.Equal(r.Source.Raw, want) || !bytes.Equal(r.Sidecar.Raw, want) || !bytes.Equal(r.Declaration.Raw, want) {
+					t.Fatalf("lost first answer: source %s declaration %s", r.Source.State, r.Sidecar.State)
+				}
+			})
 		}
-	})
+	}
 	t.Run("all digits", func(t *testing.T) {
 		files := make(map[string][]byte)
 		for name, b := range readExample(t) {
@@ -438,16 +477,6 @@ func TestArchiveReads(t *testing.T) {
 			}
 		})
 	}
-	t.Run("overlapping path", func(t *testing.T) {
-		files := readExample(t)
-		replaceFile(t, files, exampleIndex, packPath, packSidecar)
-		// A second read of the same physical path would change the answer.
-		f := &recordingFetcher{files: maps.Clone(files), changeAfterRead: packSidecar}
-		r := recordAt(t, Load(t.Context(), repodoc.Resolver{Fetcher: f}, exampleRequest()), "ADR-003")
-		if len(f.reads) != 8 || r.Source.State != Malformed || r.Declaration == nil || !bytes.Equal(r.Declaration.Raw, files[packSidecar]) {
-			t.Fatalf("physical reads %d source %s", len(f.reads), r.Source.State)
-		}
-	})
 	t.Run("retained bytes", func(t *testing.T) {
 		files := readExample(t)
 		a := loadFiles(t, files)
