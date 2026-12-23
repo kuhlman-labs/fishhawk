@@ -204,6 +204,16 @@ var rulingProseCases = []struct {
 	{"child_break", "- Keep.\n    - Child `\n      ***\n`2`", 74, 5, false},
 	{"deep_marker_code", "- Keep. `\n      - Child\n2`", 65, 4, false},
 	{"nested_fence", "- Keep.\n    - ~~~\nChoose: 2.\n~~~", 67, 4, false},
+	{"continued_fence", "- Keep.\n    ~~~\n    Choose: 2.\n    ~~~", 69, 4, false},
+	{"after_continued_fence", "- Keep.\n    ~~~\n    <!--\n    ~~~\n    Choose: 2.", 86, 6, true},
+	{"after_marker_fence", "10. ~~~\n    Choose: 1.\n    ~~~\nChoose: 2.", 80, 5, true},
+	{"nested_continued_fence", "- Keep.\n    - Child\n\t\t~~~\n        Choose: 2.\n\t\t~~~", 83, 5, false},
+	{"overindented_close", "- Keep.\n    ~~~\n      ~~~\n  Choose: 2.\n    ~~~", 77, 5, false},
+	{"after_fence_info", "Keep.\n~~~ <!--\n~~~\nChoose: 2.", 68, 5, true},
+	{"bare_list", "Keep.\nExample:\n- Choose: 2.", 66, 4, false},
+	{"bare_blank_list", "Keep.\nExample:\n\n- Choose: 2.", 67, 5, false},
+	{"after_bare_list", "Keep.\nExample:\n- Choose: 1.\n- Choose: 2.", 79, 5, true},
+	{"after_bare_blank_list", "Keep.\nExample:\n\n1. Choose: 1.\n2. Choose: 2.", 82, 6, true},
 	{"bare_child", "Keep.\n- Example:\n  - Choose: 2.", 70, 4, false},
 	{"indent_child", "Keep.\n- Example:\n    - Choose: 2.", 72, 4, false},
 	{"bare_blank", "Keep.\nExample:\n\nChoose: 2.", 65, 5, false},
@@ -221,6 +231,30 @@ var rulingProseCases = []struct {
 	{"after_blockquote", "> Example:\nChoose option 1.\n\nChoose option 2.", 84, 5, true},
 	{"quote_peer", "> Example:\n- Choose: 2.", 62, 3, true},
 	{"quote_break", "> Example:\n***\nChoose: 2.", 64, 4, true},
+	{"code_comment_payload", "Keep. `Choose: 2 <!--` -->", 56, 2, false},
+	{"code_comment_pair", "Keep. `<!--` --> `2`", 59, 2, false},
+	{"after_code_comment", "Keep. `<!--`\nChoose: 2.", 62, 3, true},
+	{"code_comment_wrap", "Keep. `Choose: 2\n<!--` -->", 56, 2, false},
+	{"code_comment_wrap_close", "- Keep. ``<!--\n    `Choose: 1.``\n  Choose: 2.", 84, 4, true},
+	{"code_comment_child", "Keep. `<!--`\n### Constraints (Captain D117, 2026-12-11)\n--> Choose: 2.", 109, 4, false},
+	{"leading_tick_comment", "    `\nKeep. <!-- ` Choose: 2. -->", 68, 3, false},
+	{"leading_code_comment", "    <!--\nKeep. Choose: 2.", 64, 3, true},
+	{"comment_ticks", "Keep. <!-- ` --> Choose: 2. `x`", 66, 2, true},
+	{"comment_tick_wrap", "Keep. <!-- `\n--> `2`", 59, 3, false},
+	{"comment_then_code", "Keep. <!-- ` --> `<!--` Choose: 2.", 73, 2, true},
+	{"code_then_comment", "Keep. `<!--` <!-- Choose: 2. -->", 67, 2, false},
+	{"comment_after_break", "Keep. `<!--\n***\n` Choose: 2.", 67, 4, false},
+	{"comment_after_blank", "Keep. `<!--\n\n` Choose: 2.", 64, 4, false},
+	{"comment_after_item", "Keep. `<!--\n- ` Choose: 2.", 65, 3, false},
+	{"comment_after_heading", "Keep. `<!--\n### Details\n` Choose: 2.", 75, 4, false},
+	{"comment_after_fence", "- Keep. `<!--\n    ~~~\n    `\n    ~~~\nChoose: 2.", 85, 6, false},
+	{"comment_after_quote", "Keep. `<!--\n> x`\n\n Choose: 2.", 68, 5, false},
+	{"comment_in_heading", "Keep.\n### Notes <!--\nChoose: 2.", 70, 4, false},
+	{"comment_unmatched_width", "Keep. ``<!-- ` Choose: 2.", 64, 2, false},
+	{"fence_marker_payload", "- Keep.\n    ~~~\n    - ~~~\n  Choose: 2.\n    ~~~", 77, 5, false},
+	{"fence_short_close", "- Keep.\n    ~~~~\n    ~~~\n  Choose: 2.\n    ~~~~", 76, 5, false},
+	{"fence_info_close", "- Keep.\n    ~~~\n    ~~~ info\n  Choose: 2.\n    ~~~", 80, 5, false},
+	{"fence_nested_comment", "- Keep.\n    <!--\n    ~~~\n    --> Choose: 2.", 82, 5, true},
 	{"comment", "Keep.\n<!-- Choose option 2. -->", 66, 3, false},
 	{"multiline_comment", "Keep.\n<!--\nChoose option 2.\n-->", 66, 4, false},
 	{"comment_split", "Keep.\n<!--\n## Constraints (Captain D117 B, 2026-12-12)\n-->\nChoose: 2.", 108, 6, true},
@@ -250,7 +284,14 @@ func testNumericSelections(t *testing.T) {
 			p.Option = ""
 			p.Choice = rulingChoice{true, []string{"1", "2"}, []rulingPassage{{tc.start, tc.start + 1, Span{tc.line, tc.line}, "2"}}}
 			blocks := scanRulingBlocks(body.Body)
-			if len(blocks) != 1 {
+			if tc.name == "code_comment_child" {
+				if len(blocks) != 2 || blocks[1].Decision != "D117" {
+					t.Fatalf("missing nested ruling (see docs/rulings.md): %+v", blocks)
+				}
+				if option, reason := rulingSelection(blocks[1], p.Choice); option != "2" || reason != "" {
+					t.Fatalf("nested selection %q (%s) (see docs/rulings.md)", option, reason)
+				}
+			} else if len(blocks) != 1 {
 				t.Fatalf("expected one live block, got %d (see docs/rulings.md)", len(blocks))
 			}
 			option, reason := rulingSelection(blocks[0], p.Choice)

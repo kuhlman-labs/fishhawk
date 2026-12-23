@@ -94,25 +94,28 @@ One visibility mask covers selections, claims and both scope passages.
 It excludes headings, example sections, quotations, fenced and indented
 code, inline code and list markers. A block quote includes unmarked
 continuation lines until a blank line or a new block such as a list item,
-heading, fence or thematic break. HTML comments outside fences hide
-everything from `<!--` through `-->` or the end of the body, including
-headings. Prose after the closing delimiter can supply evidence.
+heading, fence or thematic break. A literal `<!--` in inline, fenced or
+leading indented code cannot start a comment. A comment hides everything
+through `-->` or the end of the body, including headings and backticks.
+Prose after the closing delimiter can supply evidence.
 
 Soft wraps and indented continuations may pair inline delimiters within
 an item. A blank line, new item or thematic break ends that pairing.
 Measure indentation from the current item's content column, including
-in nested lists. Item markers and breaks allow up to three extra columns.
-A break uses at least three matching stars, hyphens or underscores,
-optionally spaced.
+in nested lists. Item markers, breaks and both ends of a fence allow up
+to three extra columns. A break uses at least three matching stars,
+hyphens or underscores, optionally spaced.
 
 This scanner recognizes a limited set of labels and punctuation.
 `Example: Choose option No. 2.` and `Example: pick` continued by
 `option 2.` supply no selection. A child marker at or beyond the item's
 content column continues an unfinished example. A marker before that
 column starts an independent peer. A blank line ends an example with
-content. A bare `Example:` still owns the next statement across a blank
-line or in a child item. A completed example can be followed by a real
-decision in the same paragraph.
+content. A bare `Example:` in a paragraph owns the next statement even
+when it starts a top-level list, with or without a blank line. A bare
+label inside a list owns a child item but leaves a peer independent.
+A real decision can follow a completed example in the same paragraph or
+in a fresh list item.
 Ordinary `Choose option No. 2.` can support a selection with independent
 evidence for the exact token.
 

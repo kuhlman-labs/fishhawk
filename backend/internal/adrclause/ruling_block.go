@@ -38,6 +38,7 @@ const rulingItems = `(?:(?:[-*+]|[0-9]+[.)]|[A-Za-z]\)|\[[ xX]\])[ \t]+)+`
 
 var (
 	rulingTitle        = regexp.MustCompile(`^Constraints \(Captain (D[1-9][0-9]*)(?: ([A-Za-z0-9]+))?, ([0-9]{4}-[0-9]{2}-[0-9]{2})\)$`)
+	rulingDelimiter    = regexp.MustCompile(ticksRE.String() + "|<!--")
 	rulingToken        = regexp.MustCompile(`\b[A-Za-z0-9]+\b`)
 	rulingMarkers      = regexp.MustCompile(`^` + rulingItems)
 	rulingBreak        = regexp.MustCompile(`^(?:` + rulingItems + `)?(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$`)
@@ -80,28 +81,45 @@ func maskRulingParagraph(dst []byte, text string, itemIndent int, pending ruling
 	return rulingExampleState{example, example && bare}
 }
 
-// Hide comments before recognizing headings or pairing inline delimiters.
-// As with inline code, a sentinel keeps a leading span from adding indent.
-func maskRulingComments(line []byte, inside bool) bool {
-	for len(line) > 0 {
-		start := 0
-		if !inside {
-			i := bytes.Index(line, []byte("<!--"))
-			if i < 0 {
-				break
-			}
-			line, start = line[i:], 4
+// Resolve the first opener in each inline run. Backticks in a real comment
+// cannot start code, and a matched code span can contain a literal <!--.
+// Report whether a comment extends past the tentative block boundary.
+func maskRulingComments(source []byte, end int) bool {
+	runs := rulingDelimiter.FindAllIndex(source[:end], -1)
+	// Replace each tick run's end with its equal-width closer's end
+	// (zero if unmatched). Keep the original ends of comment openers.
+	next := make(map[int]int)
+	for i := len(runs) - 1; i >= 0; i-- {
+		run := runs[i]
+		if source[run[0]] == '`' {
+			width := run[1] - run[0]
+			run[1], next[width] = next[width], run[1]
 		}
-		end := bytes.Index(line[start:], []byte("-->"))
-		if end < 0 {
-			hide(line, 1)
-			return true
-		}
-		end += start + 3
-		hide(line[:end], 1)
-		line, inside = line[end:], false
 	}
-	return inside
+	skip := 0
+	for _, run := range runs {
+		start := run[0]
+		if start < skip {
+			continue
+		}
+		if source[start] == '`' {
+			skip = run[1]
+			continue
+		}
+		close := bytes.Index(source[run[1]:], []byte("-->"))
+		skip = len(source)
+		if close >= 0 {
+			skip = run[1] + close + 3
+		}
+		// Keep line and byte positions, including a sentinel on each
+		// covered line so a comment never adds leading indentation.
+		for line := range bytes.SplitSeq(source[start:skip], []byte("\n")) {
+			if len(line) > 0 {
+				hide(line, 1)
+			}
+		}
+	}
+	return skip > end
 }
 
 // Count the indentation and item prefixes in columns, keeping the actual
@@ -125,7 +143,8 @@ func scanRulingBlocks(body string) []rulingBlock {
 	var open [7]*rulingBlock
 	var fence string
 	var example int
-	var comment, quoted bool
+	var quoted bool
+	inline := 0
 	var label rulingExampleState
 	source := []byte(body)
 	prose := []byte(strings.Repeat(" ", len(body)))
@@ -163,9 +182,6 @@ func scanRulingBlocks(body string) []rulingBlock {
 	for offset < len(body) {
 		raw, _, _ := strings.Cut(body[offset:], "\n")
 		row := source[offset : offset+len(raw)]
-		if fence == "" {
-			comment = maskRulingComments(row, comment)
-		}
 		text := strings.TrimSuffix(string(row), "\r")
 		left := strings.TrimLeft(text, " \t")
 		// Recognize block boundaries before pairing quotations or code.
@@ -176,23 +192,47 @@ func scanRulingBlocks(body string) []rulingBlock {
 		within := columns <= itemIndent+3
 		item := marker != "" && within
 		content := left[len(marker):]
-		m, h := fenceRE.FindStringSubmatch(text), headingRE.FindStringSubmatch(text)
-		if fence == "" && item {
-			m = fenceRE.FindStringSubmatch(content)
+		next := min(len(body), offset+len(raw)+1)
+		h := headingRE.FindStringSubmatch(text)
+		var m []string
+		if within {
+			candidate := left
+			if fence == "" && item {
+				candidate = content
+			}
+			m = fenceRE.FindStringSubmatch(candidate)
+		}
+		thematic := within && rulingBreak.MatchString(left)
+		quote := strings.HasPrefix(content, ">")
+		if fence == "" && (m != nil || h != nil || thematic || quote || item || left == "") {
+			// Resolve the preceding inline run before acting on a possible
+			// boundary. A spanning comment can hide this very row.
+			spans := maskRulingComments(source[inline:], offset-inline)
+			inline = offset
+			if spans {
+				continue
+			}
 		}
 		switch {
-		case fence != "" || m != nil:
+		case fence != "":
+			inline = next
+			if m != nil && strings.HasPrefix(m[1], fence) && strings.Trim(m[2], " \t") == "" {
+				fence = ""
+			}
+		case m != nil:
+			inline = next
+			parent := itemIndent
 			flush(offset)
-			if m != nil {
-				if fence != "" {
-					if strings.HasPrefix(m[1], fence) && strings.Trim(m[2], " \t") == "" {
-						fence = ""
-					}
-				} else if m[1][0] != '`' || !strings.Contains(m[2], "`") {
-					fence = m[1]
+			if m[1][0] != '`' || !strings.Contains(m[2], "`") {
+				fence = m[1]
+				if item {
+					parent = rulingColumns(text[:indent+len(marker)])
 				}
+				itemIndent = parent
 			}
 		case h != nil:
+			maskRulingComments(source[offset:], next-offset)
+			inline = next
 			flush(offset)
 			level, title := len(h[1]), strings.TrimRight(h[2], " \t")
 			closeSections(level, offset, line)
@@ -211,32 +251,37 @@ func scanRulingBlocks(body string) []rulingBlock {
 					}
 				}
 			}
-		case example != 0 || within && rulingBreak.MatchString(left):
+		case example != 0 || thematic:
 			flush(offset)
 		case left == "":
 			parent := itemIndent
 			if prev := flush(offset); prev.bare {
 				label, itemIndent = prev, parent
 			}
-		case strings.HasPrefix(content, ">"):
+		case quote:
 			flush(offset)
 			quoted = true
 		case item:
-			// A child starts fresh inline pairing but inherits an unfinished
-			// example. A marker before the content column starts a peer.
-			child := itemIndent > 0 && columns >= itemIndent
+			// A paragraph's bare label owns the first list item. Within
+			// a list only children inherit an unfinished example.
+			parent := itemIndent
 			prev := flush(offset)
-			if child {
+			if (parent > 0 && columns >= parent) || (parent == 0 && prev.bare) {
 				label = prev
 			}
 			paragraph, itemIndent = offset, rulingColumns(text[:indent+len(marker)])
+		// Leading indented code cannot open a comment or supply a
+		// backtick to a later paragraph.
+		case !quoted && paragraph < 0 && !within:
+			inline = next
 		// Unmarked soft wraps continue a block quote until a block boundary.
-		case !quoted && paragraph < 0 && within:
+		case !quoted && paragraph < 0:
 			paragraph = offset
 		}
-		offset = min(len(body), offset+len(raw)+1)
+		offset = next
 		line++
 	}
+	maskRulingComments(source[inline:], len(source)-inline)
 	flush(offset)
 	closeSections(1, offset, line)
 	return blocks
