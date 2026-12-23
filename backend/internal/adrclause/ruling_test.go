@@ -451,15 +451,69 @@ func testRulingMeanings(t *testing.T) {
 			t.Fatalf("same clause cannot supply two readings: %+v", c)
 		}
 	})
-	t.Run("invalid_peer", func(t *testing.T) {
-		in, r := mixedRulingFixture()
-		in.Inventory.Questions[4].ArchiveRevision = artifact
-		rows := projectRulings(in, []string{"D89", "D90"}, r)
-		red, blue := rows[0].Claims[2], rows[1].Claims[1]
-		if !red.Effective || red.blocked() || blue.Effective || !maps.Equal(blue.Incomplete, ReasonSet{{"comparison_revision", "second"}: {}}) {
-			t.Fatalf("stale comparison voted or lost original cause: red=%+v blue=%+v", red, blue)
+	for _, mode := range []string{"invalid_peer", "missing_peer_comparison", "malformed_peer", "duplicate_option", "peer_priority"} {
+		t.Run(mode, func(t *testing.T) {
+			in, r := mixedRulingFixture()
+			v := &in.Inventory
+			q := &v.Questions[4]
+			q.ArchiveRevision = artifact
+			// A stale answer favoring blue must never decide the dispute.
+			q.Required = []string{keep}
+			q.Clauses = []clauseFact{{timestampCitations()[0], v.Claims[5].Meaning}}
+			gap := "comparison_revision"
+			switch mode {
+			case "missing_peer_comparison":
+				v.Questions = slices.Delete(v.Questions, 4, 5)
+				gap = "missing_comparison"
+			case "malformed_peer":
+				v.Claims[5].Meaning.Answer = "green"
+			case "duplicate_option":
+				v.Claims[5].Meaning.Alternatives = []string{"blue", "blue"}
+			case "peer_priority":
+				v.Questions[2].Required = []string{keep}
+				v.Questions[2].Clauses = []clauseFact{{timestampCitations()[0], v.Claims[2].Meaning}}
+			}
+			for range 2 {
+				for _, ids := range [][]string{{"D89"}, {"D90"}, {"D89", "D90"}, {"D90", "D89"}} {
+					for _, row := range projectRulings(in, ids, r) {
+						checkColorPeer(t, row, mode, gap)
+					}
+				}
+				reverseRulings(v)
+			}
+		})
+	}
+}
+
+func checkColorPeer(t *testing.T, row Ruling, mode, gap string) {
+	t.Helper()
+	own, other := peerCitations()
+	var c RulingClaim
+	var gaps, conflicts ReasonSet
+	var peers []RulingCitation
+	var cites []Citation
+	if row.Decision == "D90" {
+		own, other = other, own
+		c = row.Claims[1]
+		gaps = ReasonSet{{gap, "second"}: {}}
+	} else {
+		c = row.Claims[2]
+	}
+	switch mode {
+	case "malformed_peer", "duplicate_option":
+	case "peer_priority":
+		cites = timestampCitations()[:1]
+		if row.Decision == "D90" {
+			conflicts = ReasonSet{{"ruling_opposition", keep}: {}}
 		}
-	})
+	default:
+		conflicts = ReasonSet{{"peer_opposition", other.Event}: {}}
+		peers = []RulingCitation{other}
+	}
+	if c.Effective != (len(gaps)+len(conflicts) == 0) || !maps.Equal(c.Incomplete, gaps) || !maps.Equal(c.Conflict, conflicts) ||
+		!reflect.DeepEqual(row.Citation, &own) || !reflect.DeepEqual(c.Peers, peers) || !reflect.DeepEqual(c.ADRs, cites) {
+		t.Fatalf("docs/rulings.md, docs/spec/adr-clauses-v1.md: %s color effective=%t gaps=%v conflicts=%v peers=%v ADRs=%v", row.Decision, c.Effective, c.Incomplete, c.Conflict, c.Peers, c.ADRs)
+	}
 }
 
 func reverseRulings(v *rulingInventory) {
@@ -647,8 +701,11 @@ func TestRulingSelection(t *testing.T) {
 		}
 		rows := projectRulings(in, []string{"D89"}, r)
 		first, second := rows[0].Claims[0], rows[1].Claims[0]
-		if first.Effective || !second.Effective || len(first.ADRs) != 1 || len(second.ADRs) != 0 {
-			t.Fatalf("timestamp precedence crossed paths: %+v %+v", first, second)
+		_, peer := peerCitations()
+		if first.Effective || second.Effective || len(first.ADRs) != 1 || len(second.ADRs) != 0 ||
+			!maps.Equal(first.Conflict, ReasonSet{{"ruling_opposition", keep}: {}}) || len(first.Peers) != 0 ||
+			!maps.Equal(second.Conflict, ReasonSet{{"peer_opposition", "second"}: {}}) || !reflect.DeepEqual(second.Peers, []RulingCitation{peer}) {
+			t.Fatalf("docs/rulings.md, docs/spec/adr-clauses-v1.md: timestamp precedence crossed paths: %+v %+v", first, second)
 		}
 	})
 }
@@ -1034,10 +1091,10 @@ func TestRulingScopeIsolation(t *testing.T) {
 }
 
 // Compare the exact same evidence with either peer omitted from the output.
-func checkTimestampReadings(t *testing.T, in rulingInput, r Result, cites []Citation, gap Reason, independent, missing bool) {
+func checkTimestampReadings(t *testing.T, in rulingInput, r Result, cites []Citation, gap Reason, independent bool, local map[string]Reason) {
 	t.Helper()
 	for range 2 {
-		for _, selected := range [][]string{{"D89"}, {"D90"}, {"D90", "D89"}} {
+		for _, selected := range [][]string{{"D89"}, {"D90"}, {"D90", "D89"}, {"D89", "D90"}} {
 			rows := projectRulings(in, selected, r)
 			if len(rows) != len(selected) {
 				t.Fatalf("expected decisions %v, got %+v", selected, rows)
@@ -1050,15 +1107,15 @@ func checkTimestampReadings(t *testing.T, in rulingInput, r Result, cites []Cita
 				} else if row.Decision == "D89" {
 					conflicts = ReasonSet{{"ruling_opposition", keep}: {}}
 				}
-				if missing && row.Decision == "D90" {
-					gaps[Reason{"missing_answer", keep}] = struct{}{}
+				if reason, ok := local[row.Decision]; ok {
+					gaps[reason] = struct{}{}
 				}
 				if independent && row.Decision == "D90" {
 					conflicts = ReasonSet{{"ruling_opposition", eraseID}: {}}
 				}
 				if !c.InScope || c.Effective != (gap.Code == "" && row.Decision == "D90") || !maps.Equal(c.Incomplete, gaps) ||
 					!maps.Equal(c.Conflict, conflicts) || len(c.Peers) != 0 || !reflect.DeepEqual(c.ADRs, cites) {
-					t.Errorf("%v %s timestamp effective=%t gaps=%v conflict=%v citations=%v", selected, row.Decision, c.Effective, c.Incomplete, c.Conflict, c.ADRs)
+					t.Errorf("docs/rulings.md: %v %s timestamp effective=%t gaps=%v conflict=%v citations=%v", selected, row.Decision, c.Effective, c.Incomplete, c.Conflict, c.ADRs)
 				}
 				if row.Decision == "D89" && (!row.Claims[1].Effective || !maps.Equal(row.Claims[2].Conflict, ReasonSet{{"peer_opposition", "second"}: {}}) ||
 					!maps.Equal(row.Claims[3].Incomplete, ReasonSet{{"missing_comparison", "first"}: {}})) {
@@ -1066,17 +1123,32 @@ func checkTimestampReadings(t *testing.T, in rulingInput, r Result, cites []Cita
 				}
 			}
 		}
+		for _, q := range in.Inventory.Questions {
+			slices.Reverse(q.Clauses)
+		}
 		reverseRulings(&in.Inventory)
 	}
 }
 
 func TestRulingAnswerReconciliation(t *testing.T) {
-	for _, name := range []string{"both_oppose", "neither_opposes", "independent_opposition", "local_ambiguity"} {
+	for _, name := range []string{"both_oppose", "neither_opposes", "stale_twin", "malformed_twin", "independent_opposition", "local_ambiguity"} {
 		t.Run(name, func(t *testing.T) {
 			in, r := mixedRulingFixture()
 			qs := in.Inventory.Questions
 			cites := timestampCitations()[:1]
+			var local map[string]Reason
 			switch name {
+			case "stale_twin", "malformed_twin":
+				qs[0].Clauses[0].Meaning.Answer = "erase"
+				twin := qs[0].Clauses[0]
+				if name == "stale_twin" {
+					twin.Citation.Revision = artifact
+					local = map[string]Reason{"D89": {"comparison_citation", keep}}
+				} else {
+					twin.Meaning.Answer = "invalid"
+					local = map[string]Reason{"D89": {"clause_meaning", keep}}
+				}
+				qs[0].Clauses = append(qs[0].Clauses, twin)
 			case "neither_opposes":
 				qs[0].Clauses[0].Meaning.Answer = "erase"
 			case "local_ambiguity":
@@ -1093,14 +1165,14 @@ func TestRulingAnswerReconciliation(t *testing.T) {
 				qs[0].Required = append(qs[0].Required, eraseID)
 				qs[0].Clauses = append(qs[0].Clauses, clauseFact{other, rulingAnswer{"timestamp", []string{"erase", "keep"}, "erase"}})
 			}
-			checkTimestampReadings(t, in, r, cites, Reason{"ambiguous_answer", keep}, name == "independent_opposition", false)
+			checkTimestampReadings(t, in, r, cites, Reason{"ambiguous_answer", keep}, name == "independent_opposition", local)
 		})
 	}
 }
 
 func TestRulingRestrictionReconciliation(t *testing.T) {
 	for _, kind := range []string{"condition", "exception"} {
-		for _, mode := range []string{"disputed", "consistent", "reordered", "independent_opposition", "missing_answer", "missing_with_opposition"} {
+		for _, mode := range []string{"disputed", "cross_question", "cross_alternatives", "consistent", "reordered", "independent_opposition", "missing_answer", "missing_with_opposition"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
 				in, r := mixedRulingFixture()
 				const id = "ADR-002.limit"
@@ -1126,9 +1198,35 @@ func TestRulingRestrictionReconciliation(t *testing.T) {
 					gap = Reason{"ambiguous_restriction", id}
 				}
 				cites := []Citation{timestampCitations()[0], cite}
+				var local map[string]Reason
+				q := &in.Inventory.Questions[3]
+				switch mode {
+				case "cross_question":
+					q.Question, q.Clauses[0].Meaning.Question, in.Inventory.Claims[4].Meaning.Question = "other", "other", "other"
+					// The same qualifier has a consistent reading on another path.
+					const next = "src/queue.go"
+					r.Paths[next] = v
+					other := in.Inventory.Questions[0]
+					other.Path = next
+					in.Inventory.Questions = append(in.Inventory.Questions, other)
+					for range 2 {
+						rows := projectRulings(in, []string{"D89"}, r)
+						c := rows[1].Claims[0]
+						if len(c.Incomplete) != 0 || !maps.Equal(c.Conflict, ReasonSet{{"ruling_opposition", keep}: {}}) || !reflect.DeepEqual(c.ADRs, cites) {
+							t.Fatalf("docs/rulings.md: qualifier dispute crossed paths: %+v", c)
+						}
+						reverseRulings(&in.Inventory)
+					}
+					delete(r.Paths, next)
+				case "cross_alternatives":
+					alts := []string{"keep", "archive"}
+					q.Alternatives, q.Clauses[0].Meaning.Alternatives, in.Inventory.Claims[4].Meaning.Alternatives = alts, alts, alts
+					local = map[string]Reason{"D89": {"ambiguous_question", "timestamp"}, "D90": {"ambiguous_question", "timestamp"}}
+				}
 				missing := mode == "missing_answer" || mode == "missing_with_opposition"
 				if missing {
-					in.Inventory.Questions[3].Clauses = nil
+					q.Clauses = nil
+					local = map[string]Reason{"D90": {"missing_answer", keep}}
 				}
 				independent := mode == "independent_opposition" || mode == "missing_with_opposition"
 				if independent {
@@ -1139,7 +1237,7 @@ func TestRulingRestrictionReconciliation(t *testing.T) {
 					q.Clauses = append(q.Clauses, clauseFact{other, rulingAnswer{"timestamp", []string{"erase", "keep"}, "erase"}})
 					cites = append(cites, other)
 				}
-				checkTimestampReadings(t, in, r, cites, gap, independent, missing)
+				checkTimestampReadings(t, in, r, cites, gap, independent, local)
 			})
 		}
 	}

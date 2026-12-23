@@ -241,18 +241,26 @@ func (q questionEvidence) binding(b boundClaim, revision string) string {
 		return "comparison_binding"
 	case !validText(revision) || q.ArchiveRevision != revision:
 		return "comparison_revision"
-	case !validText(q.Question) || len(q.Alternatives) < 2:
+	}
+	if gap := questionGap(q.Question, q.Alternatives); gap != "" {
+		return gap
+	}
+	if !q.supports(b.Meaning) {
+		return "claim_meaning"
+	}
+	return ""
+}
+
+func questionGap(question string, alternatives []string) string {
+	if !validText(question) || len(alternatives) < 2 {
 		return "invalid_question"
 	}
 	seen := map[string]bool{}
-	for _, a := range q.Alternatives {
+	for _, a := range alternatives {
 		if !validText(a) || seen[a] {
 			return "invalid_alternatives"
 		}
 		seen[a] = true
-	}
-	if !q.supports(b.Meaning) {
-		return "claim_meaning"
 	}
 	return ""
 }
@@ -311,14 +319,16 @@ func collectRulingAnswers(b boundClaim, q questionEvidence, r Result) rulingComp
 			limits := checkRulingRestrictions(r, b.Path, id, q.Restrictions)
 			out.readings = append(out.readings, limits.readings...)
 			answer, gaps := q.clauseAnswer(id, c.Citation, byID[id])
-			if gaps.blocked() {
-				out.merge(gaps)
+			out.merge(gaps)
+			// Only an exact, supported reading establishes a source. A bad
+			// twin leaves a local gap without erasing that reading.
+			if answer == "" {
 				continue
 			}
 			out.merge(limits.Markers)
 			out.Citations = append(out.Citations, *c.Citation)
 			out.Citations = append(out.Citations, limits.Citations...)
-			if !limits.Allowed {
+			if _, disputed := gaps.Incomplete[Reason{"ambiguous_answer", id}]; disputed || !limits.Allowed {
 				continue
 			}
 			out.Answers[id] = answer

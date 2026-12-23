@@ -157,18 +157,22 @@ func sameRestrictions(cited []Citation, a, b []restrictionFact) bool {
 	return contains(a, b) && contains(b, a)
 }
 
-// Histories for one clause cannot outvote one another. Check all deliveries
-// before accepting that clause. A separate grant can stand on its own.
+// Histories for one clause cannot outvote one another. Compare only rows
+// with verified ownership at placement. A separate grant can stand on its own.
 func verifyRulingGrant(pin pinnedPlacement, path string, r Result, grants []grantHistory) authorProof {
+	var out authorProof
 	byClause := map[string][]grantHistory{}
 	for _, g := range grants {
 		if g.Placement == pin.location() {
 			id := g.Citation.ClauseID
+			if !pin.ownership(g.Owner) {
+				out.gap("ownership", id)
+				continue
+			}
 			byClause[id] = append(byClause[id], g)
 		}
 	}
-	var out authorProof
-	if len(byClause) == 0 {
+	if len(byClause) == 0 && !out.blocked() {
 		out.gap("missing_grant", pin.Event.ID)
 	}
 	for _, id := range slices.Sorted(maps.Keys(byClause)) {
@@ -201,8 +205,6 @@ func verifyRulingGrant(pin pinnedPlacement, path string, r Result, grants []gran
 func (g grantHistory) check(pin pinnedPlacement, path string, r Result, proof *authorProof) string {
 	at := pin.Event.At
 	switch {
-	case !pin.ownership(g.Owner):
-		return "ownership"
 	case g.Repository != pin.Repo:
 		return "grant_repository"
 	case g.Workspace != g.Owner.Workspace:

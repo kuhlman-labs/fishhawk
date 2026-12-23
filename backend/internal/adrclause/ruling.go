@@ -255,6 +255,7 @@ func projectRulings(in rulingInput, decisions []string, r Result) []Ruling {
 			row.VerifyPlacement = row.Citation == nil
 			rows[o.decision] = append(rows[o.decision], row)
 		}
+		questions.reconcileRestrictions()
 		for _, q := range questions {
 			resolveRulingClaims(q, r.Report.Clauses)
 		}
@@ -359,8 +360,20 @@ type rulingQuestion struct {
 	alternatives []string
 	citations    map[string]Citation
 	answers      map[string]string
-	restrictions map[string]scopeFact
+	readings     []restrictionFact
 	Markers
+}
+
+// verify already sorted the bound claim's alternatives without removing duplicates.
+func (questions rulingQuestions) group(a rulingAnswer) *rulingQuestion {
+	for _, prior := range questions[a.Question] {
+		if slices.Equal(prior.alternatives, a.Alternatives) {
+			return prior
+		}
+	}
+	group := &rulingQuestion{alternatives: a.Alternatives, citations: map[string]Citation{}, answers: map[string]string{}}
+	questions[a.Question] = append(questions[a.Question], group)
+	return group
 }
 
 func compareClaim(b boundClaim, c *RulingClaim, source *RulingCitation, facts []questionEvidence, r Result, questions rulingQuestions) {
@@ -371,32 +384,23 @@ func compareClaim(b boundClaim, c *RulingClaim, source *RulingCitation, facts []
 		}
 		result := collectRulingAnswers(b, q, r)
 		c.merge(result.Markers)
-		if result.Answers == nil {
-			continue
+		if result.Answers != nil {
+			group = questions.group(b.Meaning)
+			group.add(result)
 		}
-		if group == nil {
-			// binding proved this delivery uses the claim's exact
-			// alternative set, so all valid deliveries share a group.
-			alts := slices.Sorted(slices.Values(q.Alternatives))
-			for _, prior := range questions[c.Question] {
-				if slices.Equal(prior.alternatives, alts) {
-					group = prior
-					break
-				}
-			}
-			if group == nil {
-				group = &rulingQuestion{alternatives: alts, citations: map[string]Citation{},
-					answers: map[string]string{}, restrictions: map[string]scopeFact{}}
-				questions[c.Question] = append(questions[c.Question], group)
-			}
+	}
+	if group == nil {
+		if !c.blocked() {
+			c.gap("missing_comparison", source.Event)
 		}
-		group.add(result)
+		// A bound peer can oppose even when its ADR comparison cannot vote.
+		a := b.Meaning
+		if questionGap(a.Question, a.Alternatives) != "" || !slices.Contains(a.Alternatives, a.Answer) {
+			return
+		}
+		group = questions.group(a)
 	}
-	if group != nil {
-		group.peers = append(group.peers, rulingPeer{c, source})
-	} else if !c.blocked() {
-		c.gap("missing_comparison", source.Event)
-	}
+	group.peers = append(group.peers, rulingPeer{c, source})
 }
 
 func (q *rulingQuestion) add(result rulingComparison) {
@@ -408,18 +412,39 @@ func (q *rulingQuestion) add(result rulingComparison) {
 			q.gap(reason.Code, reason.CauseID)
 		}
 	}
-	for _, f := range result.readings {
-		id := f.Citation.ClauseID
-		if prior, ok := q.restrictions[id]; ok && !prior.equal(f.Scope) {
-			q.gap("ambiguous_restriction", id)
-		}
-		q.restrictions[id] = f.Scope
-	}
+	q.readings = append(q.readings, result.readings...)
 	for id, answer := range result.Answers {
 		if prior, ok := q.answers[id]; ok && prior != answer {
 			q.gap("ambiguous_answer", id)
 		}
 		q.answers[id] = answer
+	}
+}
+
+// A qualifier has one reading on this path, even across unrelated questions
+// and incompatible alternative sets. Mark every group that relied on it.
+func (questions rulingQuestions) reconcileRestrictions() {
+	readings := map[string]scopeFact{}
+	disputed := map[string]bool{}
+	for _, groups := range questions {
+		for _, q := range groups {
+			for _, f := range q.readings {
+				id := f.Citation.ClauseID
+				if prior, ok := readings[id]; ok && !prior.equal(f.Scope) {
+					disputed[id] = true
+				}
+				readings[id] = f.Scope
+			}
+		}
+	}
+	for _, groups := range questions {
+		for _, q := range groups {
+			for _, f := range q.readings {
+				if id := f.Citation.ClauseID; disputed[id] {
+					q.gap("ambiguous_restriction", id)
+				}
+			}
+		}
 	}
 }
 

@@ -366,11 +366,6 @@ func TestRulingComparison(t *testing.T) {
 			q.Clauses[0].Meaning.Alternatives = []string{"keep", "delay"}
 		}},
 		{"clause_answer", "clause_meaning", keep, func(_ *boundClaim, q *questionEvidence, _ *Result) { q.Clauses[0].Meaning.Answer = "delay" }},
-		{"ambiguous_answer", "ambiguous_answer", keep, func(_ *boundClaim, q *questionEvidence, _ *Result) {
-			other := q.Clauses[0]
-			other.Meaning.Answer = "erase"
-			q.Clauses = append(q.Clauses, other)
-		}},
 		{"omitted", "missing_answer", keep, func(_ *boundClaim, q *questionEvidence, _ *Result) { q.Clauses = nil }},
 		{"unexpected", "unexpected_comparison", keep, func(_ *boundClaim, q *questionEvidence, _ *Result) { q.Required = []string{} }},
 		{"missing_projection", "missing_projection", db, func(_ *boundClaim, _ *questionEvidence, r *Result) { r.Paths = nil }},
@@ -651,6 +646,7 @@ func testQualifiedAnswers(t *testing.T) {
 		missing, opposes bool
 	}{
 		{"qualified_answer", "condition", false, true},
+		{"ambiguous_answer", "condition", false, false},
 		{"excepted_answer", "exception", false, false},
 		{"unknown_qualifier", "condition", true, false},
 		{"unknown_exception", "exception", true, false},
@@ -683,9 +679,23 @@ func testQualifiedAnswers(t *testing.T) {
 				winner = "keep"
 				conflicts = ReasonSet{{"ruling_opposition", keep}: {}}
 			}
-			got := compareRulingAnswers(b, q, r)
-			if got.Winner != winner || !maps.Equal(got.Conflict, conflicts) || !maps.Equal(got.Incomplete, gaps) || !reflect.DeepEqual(got.Citations, []Citation{*portableView().Clauses[keep].Citation, cite}) {
-				t.Fatalf("qualified winner=%q markers=%v citations=%v", got.Winner, got.Markers, got.Citations)
+			answers := map[string]string{}
+			if tc.opposes {
+				answers[keep] = "keep"
+			}
+			if tc.name == "ambiguous_answer" {
+				other := q.Clauses[0]
+				other.Meaning.Answer = "erase"
+				q.Clauses = append(q.Clauses, other)
+				gaps = ReasonSet{{"ambiguous_answer", keep}: {}}
+			}
+			for range 2 {
+				got := compareRulingAnswers(b, q, r)
+				if got.Winner != winner || !maps.Equal(got.Answers, answers) || !maps.Equal(got.Incomplete, gaps) ||
+					!maps.Equal(got.Conflict, conflicts) || !reflect.DeepEqual(got.Citations, []Citation{*portableView().Clauses[keep].Citation, cite}) {
+					t.Fatalf("docs/rulings.md: qualified winner=%q answers=%v markers=%v citations=%v", got.Winner, got.Answers, got.Markers, got.Citations)
+				}
+				slices.Reverse(q.Clauses)
 			}
 		})
 	}

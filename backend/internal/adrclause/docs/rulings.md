@@ -83,9 +83,11 @@ exact spans of selections. A second inventory that excludes
 C contradicts D89 C even though it cannot prove the selection on its own.
 Equivalent redelivery adds no vote. A separately sufficient author basis
 can establish authorship only if verified covering owners agree. A roster
-row without verified ownership at placement cannot displace a proven
-Captain. Comments, discussion, plans, memory and unverified blocks
-are leads only.
+or grant row without verified ownership at placement cannot authorize an
+actor or displace a proven basis, even for the same grant clause. If no
+basis succeeds, retain the ownership gap. Competing grant histories from
+eligible owners still conflict. Comments, discussion, plans, memory and
+unverified blocks are leads only.
 
 ### Placement history
 
@@ -201,12 +203,23 @@ A withheld dependency keeps the affected comparison open.
 Resolve every verified occurrence on the path before selecting decisions.
 For one question, compare answers only within identical alternative sets.
 For example, an erase/redact answer cannot oppose a keep/archive answer.
-Retain each group's citations and withhold all affected claims. Discard
-disputed readings of a clause or its qualifiers before deciding priority.
-An exact condition or exception reading still counts when its delivery
-lacks the clause answer. The dispute affects both peers, while
-`missing_answer` stays with the incomplete delivery.
-Independent opposition within a comparable group remains visible.
+Retain each group's citations and withhold all affected claims. A verified
+in-scope peer with a bound question, distinct valid alternatives and an
+answer among them can oppose even if its own comparison is missing or
+stale. Keep that gap local. Only a valid comparison can supply ADR priority.
+Without a deciding ADR, keep both opposing peer citations.
+
+An exact clause reading survives a malformed or stale duplicate. Keep
+`comparison_citation` or `clause_meaning` local to the faulty delivery.
+Contradictory exact answers give `ambiguous_answer` even within one
+occurrence. Retain the governing and restriction citations and withhold
+the disputed answer from priority.
+
+Compare exact condition and exception readings across all questions and
+alternative sets on the same path, including a reading that excludes the
+path or accompanies a missing answer. Mark each dependent group with
+`ambiguous_restriction` on disagreement. Keep `missing_answer` local.
+Other paths and independent clauses retain their own priority.
 
 | Local signal | How to read it |
 | --- | --- |

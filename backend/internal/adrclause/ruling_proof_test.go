@@ -27,7 +27,7 @@ func authorFixture() (pinnedPlacement, captainHistory) {
 func wantAuthor(t *testing.T, got, want authorProof) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("basis=%q gaps=%v conflict=%v grant=%+v limits=%v, want %+v", got.Basis, got.Incomplete, got.Conflict, got.Grant, got.Restrictions, want)
+		t.Fatalf("docs/rulings.md: basis=%q gaps=%v conflict=%v grant=%+v limits=%v, want %+v", got.Basis, got.Incomplete, got.Conflict, got.Grant, got.Restrictions, want)
 	}
 }
 
@@ -524,6 +524,25 @@ func TestRulingSharedOwner(t *testing.T) {
 				}
 			}
 			wantAuthor(t, verifyRulingAuthor(pin, db, r, []captainHistory{h}, []grantHistory{g}), want)
+		})
+	}
+	for _, name := range []string{"same_clause_unverified", "same_clause_expired"} {
+		t.Run(name, func(t *testing.T) {
+			twin := grant
+			if name == "same_clause_unverified" {
+				twin.Owner.Verified = false
+			} else {
+				twin.Owner.Until = pin.Event.At
+			}
+			var rejected authorProof
+			rejected.gap("ownership", recordGrant)
+			rejected.gap("missing_captain", "placed")
+			wantAuthor(t, verifyRulingAuthor(pin, db, r, nil, []grantHistory{twin}), rejected)
+			rows := []grantHistory{grant, twin}
+			for range 2 {
+				wantAuthor(t, verifyRulingAuthor(pin, db, r, nil, rows), grantWant())
+				slices.Reverse(rows)
+			}
 		})
 	}
 	// Separate clauses can establish authority independently, but their
