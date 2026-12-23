@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // Offsets are absolute, half-open byte ranges in the original issue body.
@@ -39,6 +38,24 @@ var (
 	rulingToken = regexp.MustCompile(`\b[A-Za-z0-9]+\b`)
 )
 
+// Pair inline delimiters across the entire paragraph before excluding
+// indented lines, list markers and labeled examples. Use the original
+// line lengths because masked spans can hide their own newlines.
+func maskRulingParagraph(dst []byte, text string) {
+	prose := masked(text)
+	for line := range strings.SplitAfterSeq(text, "\n") {
+		left := strings.TrimLeft(line, " \t")
+		indent := len(line) - len(left)
+		marker := listRE.FindString(left)
+		if indent < 4 && !strings.Contains(line[:indent], "\t") &&
+			!exampleRE.MatchString(strings.TrimPrefix(left[len(marker):], "**")) {
+			start := indent + len(marker)
+			copy(dst[start:len(line)], prose[start:len(line)])
+		}
+		dst, prose = dst[len(line):], prose[len(line):]
+	}
+}
+
 // scanRulingBlocks retains nested sections and all original bytes. Only
 // visible prose can supply content or anchor an attested selection.
 func scanRulingBlocks(body string) []rulingBlock {
@@ -50,24 +67,28 @@ func scanRulingBlocks(body string) []rulingBlock {
 	paragraph := -1
 	flush := func(end int) {
 		if paragraph >= 0 {
-			copy(prose[paragraph:end], masked(body[paragraph:end]))
+			maskRulingParagraph(prose[paragraph:end], body[paragraph:end])
 			paragraph = -1
 		}
 	}
 	// Track real levels, including skipped levels and nested rulings.
 	closeSections := func(level, offset, line int) {
-		for i := level; i < len(open); i++ {
+		// Capture children first, then hide their prose from enclosing
+		// rulings without shortening any literal passage.
+		first := len(blocks)
+		for i := len(open) - 1; i >= level; i-- {
 			if b := open[i]; b != nil {
 				b.End, b.Span.End = offset, line-1
 				b.Quote = body[b.Start:offset]
 				b.prose = string(prose[b.Start:offset])
-				// masked marks code and quotations with bytes 1 and 2.
-				if strings.IndexFunc(b.prose, func(r rune) bool { return r > 2 && !unicode.IsSpace(r) }) >= 0 {
+				clear(prose[b.Start:offset])
+				if b.visible(b.rulingPassage) {
 					blocks = append(blocks, *b)
 				}
 				open[i] = nil
 			}
 		}
+		slices.Reverse(blocks[first:]) // Preserve heading order for simultaneous closes.
 	}
 
 	offset, line := 0, 1
@@ -107,8 +128,7 @@ func scanRulingBlocks(body string) []rulingBlock {
 					}
 				}
 			}
-		case example != 0 || left == "" || strings.HasPrefix(left, ">") ||
-			len(text)-len(left) >= 4 || strings.Contains(text[:len(text)-len(left)], "\t"):
+		case example != 0 || left == "" || strings.HasPrefix(left, ">"):
 			flush(offset)
 		case paragraph < 0:
 			paragraph = offset

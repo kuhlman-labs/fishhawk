@@ -155,6 +155,62 @@ func TestRulingScope(t *testing.T) {
 	})
 }
 
+// Pin the actual scanner output. Only the cited line changes position in
+// the evidence. The other two passages always cite ordinary visible prose.
+func TestRulingPassageVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+		visible             bool
+	}{
+		{"bullet_quote", "- “", "”", false},
+		{"numbered_quote", "12. “", "”", false},
+		{"punctuation", "“", "”!", false},
+		{"bullet_code", "- `", "`", false},
+		{"emphasis_quote", "**“", "”**", false},
+		{"example", "Example: ", "", false},
+		{"bullet", "- ", "", true},
+		{"ordered", "12. ", "", true},
+		{"emphasis", "**", "**", true},
+	} {
+		for _, position := range []string{"claim", "BlockScope", "Scope"} {
+			t.Run(tc.name+"/"+position, func(t *testing.T) {
+				text, reason := "Scope: whole issue", "opaque_scope"
+				if position == "claim" {
+					text, reason = "Keep records.", "claim_passage"
+				}
+				line := tc.before + text + tc.after
+				body, p := blockFixture()
+				body.Body = "Intro\n" + blockText + line
+				p.Passage = rulingPassage{6, 77 + len(line), Span{2, 5}, blockText + line}
+				body.LastChange = map[rulingPassage]string{p.Passage: "placed"}
+				pin, gap := pinPlacement(body, p, instant(0))
+				if gap != "" {
+					t.Fatalf("pin gap %q", gap)
+				}
+				f, _ := claimFixture()
+				f.Placement.Block = p.Passage
+				passage := rulingPassage{77, 77 + len(line), Span{5, 5}, line}
+				switch position {
+				case "claim":
+					f.Passage = passage
+				case "BlockScope":
+					f.BlockScope = scopeFact{Passage: passage, Kind: "issue"}
+				case "Scope":
+					f.Scope = scopeFact{Passage: passage, Kind: "issue"}
+				}
+				got := bindRulingClaim(pin, blockIssue, db, f)
+				var want ReasonSet
+				if !tc.visible {
+					want = ReasonSet{{reason, "D89"}: {}}
+				}
+				if got.InScope != tc.visible || !maps.Equal(got.Incomplete, want) || !reflect.DeepEqual(got.claimFact, f) {
+					t.Fatalf("%q match=%t gaps=%v want match=%t gaps=%v with original passages", line, got.InScope, got.Incomplete, tc.visible, want)
+				}
+			})
+		}
+	}
+}
+
 // These inputs are independent of the projection and the comparison code.
 // An assertion of priority in issue prose has no standing of its own.
 func comparisonFixture(text, answer string) (boundClaim, questionEvidence, Result) {

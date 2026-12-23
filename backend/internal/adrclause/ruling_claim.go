@@ -105,11 +105,11 @@ func matchRulingPaths(p spec.Predicate, path string) (bool, string) {
 	return ok, ""
 }
 
-// Headings, examples, code and quoted leads have no visible prose in the
-// pinned block. Use the scanner's mask at the original byte coordinates.
+// Require substantive text in the exact passage. Markdown punctuation
+// left around a masked quotation or code span cannot supply a claim.
 func (b rulingBlock) visible(p rulingPassage) bool {
 	for i, r := range b.prose {
-		if i+b.Start >= p.Start && i+b.Start < p.End && r > 2 && !unicode.IsSpace(r) {
+		if i+b.Start >= p.Start && i+b.Start < p.End && (unicode.IsLetter(r) || unicode.IsNumber(r)) {
 			return true
 		}
 	}

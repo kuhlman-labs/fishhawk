@@ -82,6 +82,8 @@ func TestRulingBlock(t *testing.T) {
 		{"empty", "", blockTitle, "  \t", "", "D89", "2026-12-11"},
 		{"unicode_space", "", blockTitle, "\u00a0", "", "D89", "2026-12-11"},
 		{"only_quote", "", blockTitle, "> Rule.", "", "D89", "2026-12-11"},
+		{"only_list_quote", "", blockTitle, "- “Rule.”!", "", "D89", "2026-12-11"},
+		{"only_list_code", "", blockTitle, "1. `Rule.`", "", "D89", "2026-12-11"},
 		{"only_inline", "", blockTitle, "“Rule.”", "", "D89", "2026-12-11"},
 		{"title_prefix", "", "## See Constraints (Captain D89 C, 2026-12-11)", "Rule.", "", "D89", "2026-12-11"},
 		{"role", "", "## Constraints (Operator D89 C, 2026-12-11)", "Rule.", "", "D89", "2026-12-11"},
@@ -124,6 +126,7 @@ func TestRulingBlock(t *testing.T) {
 
 func testRulingChoices(t *testing.T) {
 	const plain = "## Constraints (Captain D89, 2026-12-11)"
+	const nested = "### Constraints (Captain D117, 2026-12-11)\nChoose: C"
 	c := rulingPassage{49, 50, Span{2, 2}, "C"}
 	for _, tc := range []struct {
 		name, title, heading, text string
@@ -148,6 +151,20 @@ func testRulingChoices(t *testing.T) {
 		{"suffix_fragment", plain, "", "Choose: BC", []rulingPassage{{50, 51, Span{2, 2}, "C"}}, "", "selection_not_literal"},
 		{"heading", blockTitle, "C", "Keep.", []rulingPassage{{28, 29, Span{1, 1}, "C"}}, "", "selection_not_literal"},
 		{"example_option", plain, "", "Keep.\n### Sample\nC", []rulingPassage{{58, 59, Span{4, 4}, "C"}}, "", "selection_not_literal"},
+		{"only_example", plain, "", "Example: Choose: C", []rulingPassage{{58, 59, Span{2, 2}, "C"}}, "", "placement_location"},
+		{"inline_example", plain, "", "Keep.\nExample: Choose: C", []rulingPassage{{64, 65, Span{3, 3}, "C"}}, "", "selection_not_literal"},
+		{"paragraph_example", plain, "", "Keep.\n\nExample: Choose: C", []rulingPassage{{65, 66, Span{4, 4}, "C"}}, "", "selection_not_literal"},
+		{"listed_example", plain, "", "Keep.\n- **Example:** Choose: C", []rulingPassage{{70, 71, Span{3, 3}, "C"}}, "", "selection_not_literal"},
+		{"after_example", plain, "", "Example: Choose: C\nChoose: C", []rulingPassage{{68, 69, Span{3, 3}, "C"}}, "C", ""},
+		{"nested_ruling", plain, "", "Keep.\n" + nested, []rulingPassage{{98, 99, Span{4, 4}, "C"}}, "", "selection_not_literal"},
+		{"nested_owner", plain, "", "Keep.\n" + nested, []rulingPassage{{98, 99, Span{4, 4}, "C"}}, "C", ""},
+		{"nested_section", plain, "", "Keep.\n### Details\nChoose: C", []rulingPassage{{67, 68, Span{4, 4}, "C"}}, "C", ""},
+		{"spaces_quote", plain, "", "Keep. “Pick\n    one of\nC”", []rulingPassage{{66, 67, Span{4, 4}, "C"}}, "", "selection_not_literal"},
+		{"tab_quote", plain, "", "Keep. “Pick\n\tone of\nC”", []rulingPassage{{63, 64, Span{4, 4}, "C"}}, "", "selection_not_literal"},
+		{"spaces_code", plain, "", "Keep. `Pick\n    one of\nC`", []rulingPassage{{64, 65, Span{4, 4}, "C"}}, "", "selection_not_literal"},
+		{"tab_code", plain, "", "Keep. `Pick\n\tone of\nC`", []rulingPassage{{61, 62, Span{4, 4}, "C"}}, "", "selection_not_literal"},
+		{"after_quote", plain, "", "Keep. “Pick\n    one of\nC” Choose: C", []rulingPassage{{79, 80, Span{4, 4}, "C"}}, "C", ""},
+		{"after_code", plain, "", "Keep. `Pick\n    one of\nC` Choose: C", []rulingPassage{{75, 76, Span{4, 4}, "C"}}, "C", ""},
 		{"wrapped_quote", plain, "", "Keep. “Pick\nC”", []rulingPassage{{55, 56, Span{3, 3}, "C"}}, "", "selection_not_literal"},
 		{"quoted_line", plain, "", "Keep.\n> C", []rulingPassage{{49, 50, Span{3, 3}, "C"}}, "", "selection_not_literal"},
 		{"spaces", plain, "", "Keep.\n    C", []rulingPassage{{51, 52, Span{3, 3}, "C"}}, "", "selection_not_literal"},
@@ -163,6 +180,10 @@ func testRulingChoices(t *testing.T) {
 			p.Option = tc.heading
 			p.Choice.Selections = tc.selections
 			switch tc.name {
+			case "nested_owner":
+				p.Decision = "D117"
+				p.Passage = rulingPassage{47, 99, Span{3, 4}, nested}
+				body.LastChange = map[rulingPassage]string{p.Passage: "placed"}
 			case "misplaced":
 				body.Body += "\n## Peer\nC"
 				p.Passage.End++
@@ -177,6 +198,9 @@ func testRulingChoices(t *testing.T) {
 			}
 			if tc.gap != "" {
 				wantPlacementGap(t, body, p, tc.gap)
+				if tc.gap == "placement_location" {
+					return // No substantive block to select from.
+				}
 				// A zero pin alone would hide a selection returned alongside a gap.
 				block := scanRulingBlocks(body.Body)[0]
 				if option, reason := rulingSelection(block, p.Choice); option != "" || reason != tc.gap {
