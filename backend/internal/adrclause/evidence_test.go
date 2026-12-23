@@ -993,6 +993,11 @@ func TestRulingEvidenceBoundary(t *testing.T) {
 		if p.requests != 1 || len(r.Authority) != 0 || r.Complete || len(r.Rulings) != 1 || !reflect.DeepEqual(r.Rulings[0].Citation, &cite) {
 			t.Fatalf("empty archive changed provenance: reads=%d complete=%t rows=%+v", p.requests, r.Complete, r.Rulings)
 		}
+		view, row := r.Paths[db], r.Rulings[0]
+		if view.Complete || !includes(view.Incomplete, "unmapped", exampleIndex) || row.blocked() ||
+			len(row.Claims) != 1 || !row.Claims[0].Effective || row.Claims[0].blocked() {
+			t.Fatalf("explicit empty comparison and rule coverage (README.md, docs/rulings.md): path=%+v row=%+v", view, row)
+		}
 	})
 	testRulingIssueBinding(t)
 	testRulingPagination(t)

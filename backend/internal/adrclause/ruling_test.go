@@ -466,6 +466,59 @@ func reverseRulings(v *rulingInventory) {
 	slices.Reverse(v.Questions)
 }
 
+func TestRulingRedelivery(t *testing.T) {
+	for _, mode := range []string{"alternatives", "globs", "cross_field"} {
+		t.Run(mode, func(t *testing.T) {
+			in, r := mixedRulingFixture()
+			v := &in.Inventory
+			if mode != "alternatives" {
+				for i := range v.Claims[:4] {
+					v.Claims[i].BlockScope.Globs = []string{"src/**", "cmd/**"}
+					v.Claims[i].Scope.Globs = []string{"src/**", "cmd/**"}
+				}
+			}
+			red := v.Claims[2]
+			twin := red
+			switch mode {
+			case "alternatives":
+				twin.Meaning.Alternatives = []string{"blue", "red"}
+			case "globs":
+				twin.BlockScope.Globs = []string{"cmd/**", "src/**"}
+				twin.Scope.Globs = []string{"cmd/**", "src/**"}
+			case "cross_field":
+				twin.Scope.Globs = []string{"cmd/**", "src/**"}
+			}
+			v.Claims = append(v.Claims, twin)
+			for range 2 {
+				for _, selected := range [][]string{{"D90"}, {"D89", "D90"}} {
+					rows := projectRulings(in, selected, r)
+					if len(rows) != len(selected) {
+						t.Fatalf("expected %v after redelivery, got %+v", selected, rows)
+					}
+					for i, row := range rows {
+						index, event := 1, "first"
+						if row.Decision == "D89" {
+							index, event = 2, "second"
+						}
+						if row.Decision != selected[i] || len(row.Claims) <= index {
+							t.Fatalf("missing %s color claim: %+v", selected[i], row)
+						}
+						c := row.Claims[index]
+						if !c.InScope || c.Effective || len(c.Incomplete) != 0 || !maps.Equal(c.Conflict, ReasonSet{{"peer_opposition", event}: {}}) ||
+							len(c.Peers) != 1 || c.Peers[0].Event != event {
+							t.Errorf("%s color after redelivery (docs/rulings.md): %+v", row.Decision, c)
+						}
+					}
+				}
+				if red.Meaning.Alternatives[0] != "red" || red.BlockScope.Globs[0] != "src/**" || red.Scope.Globs[0] != "src/**" {
+					t.Fatal("redelivery reordered provider evidence")
+				}
+				reverseRulings(v)
+			}
+		})
+	}
+}
+
 func TestRulingSelection(t *testing.T) {
 	t.Run("single_side", func(t *testing.T) {
 		in, r := mixedRulingFixture()
@@ -519,6 +572,17 @@ func TestRulingSelection(t *testing.T) {
 		}
 	})
 
+	t.Run("unverified_copy", func(t *testing.T) {
+		in := rulingFixture()
+		in.Inventory.Bodies[0].Body = "Intro\n" + blockText + blockText
+		rows := projectRulings(in, []string{"D89"}, rulingView(db))
+		cite := captainCitation()
+		if len(rows) != 2 || !reflect.DeepEqual(rows[0].Citation, &cite) || rows[0].VerifyPlacement || rows[0].blocked() ||
+			len(rows[0].Claims) != 1 || !rows[0].Claims[0].Effective {
+			t.Fatalf("expected effective original and separate lead (docs/rulings.md): %+v", rows)
+		}
+		wantRulingLead(t, rows[1:], Reason{"missing_placement", "D89"})
+	})
 	t.Run("occurrences", func(t *testing.T) {
 		in := rulingFixture()
 		v := &in.Inventory
@@ -566,20 +630,24 @@ func TestRulingSelection(t *testing.T) {
 }
 
 func TestRulingHistoryReconciliation(t *testing.T) {
-	for _, name := range []string{"changed", "unverified", "duplicate", "other_event"} {
+	for _, name := range []string{"changed", "unverified", "duplicate", "other_event", "partial_changed", "partial_unverified", "partial_other_event", "partial_unchanged"} {
 		t.Run(name, func(t *testing.T) {
 			in := rulingFixture()
 			v := &in.Inventory
 			p := v.Placements[0]
 			p.Edits = slices.Clone(p.Edits)
-			p.Edits[0].Unchanged = name == "duplicate"
-			p.Verified = name != "unverified"
-			if name == "other_event" {
+			if strings.HasPrefix(name, "partial_") {
+				p.HistoryComplete = false
+				p.Edits = p.Edits[:1]
+			}
+			p.Edits[0].Unchanged = name == "duplicate" || name == "partial_unchanged"
+			p.Verified = !strings.HasSuffix(name, "unverified")
+			if strings.HasSuffix(name, "other_event") {
 				p.Event.ID = "old"
 			}
 			v.Placements = append(v.Placements, p)
 			for range 2 {
-				if name == "changed" {
+				if name == "changed" || name == "partial_changed" {
 					wantRulingLead(t, projectRulings(in, []string{"D89"}, rulingView(db)), Reason{"placement_changed", "D89"})
 				} else {
 					wantCaptainRow(t, in)
@@ -636,15 +704,16 @@ func TestRulingSharedScope(t *testing.T) {
 				for _, path := range []string{db, tools} {
 					for _, selected := range [][]string{{"D89"}, {"D89", "D90"}} {
 						rows := projectRulings(in, selected, rulingView(path))
-						if len(rows[0].Claims) != 4 || rows[0].Citation == nil {
-							t.Fatalf("lost D89 provenance: %+v", rows)
+						if len(rows) != len(selected) || len(rows[0].Claims) != 4 || rows[0].Citation == nil {
+							t.Fatalf("lost requested rows or D89 provenance: %+v", rows)
 						}
 						for _, c := range rows[0].Claims {
 							if c.InScope || c.Effective || len(c.Conflict) != 0 || !maps.Equal(c.Incomplete, ReasonSet{{"ambiguous_scope", "D89"}: {}}) {
 								t.Errorf("%s disputed block scope: %+v", path, c)
 							}
 						}
-						if len(rows) == 2 && (rows[1].blocked() || rows[1].Claims[1].Effective != (path == db)) {
+						if len(selected) == 2 && (rows[1].Decision != "D90" || rows[1].Citation == nil || len(rows[1].Claims) != 2 ||
+							rows[1].blocked() || rows[1].Claims[1].InScope != (path == db) || rows[1].Claims[1].Effective != (path == db)) {
 							t.Errorf("independent scope changed: %+v", rows[1])
 						}
 					}
@@ -700,7 +769,7 @@ func TestRulingScopeIsolation(t *testing.T) {
 }
 
 // Compare the exact same evidence with either peer omitted from the output.
-func checkTimestampReadings(t *testing.T, in rulingInput, r Result, cites []Citation, gap Reason, independent bool) {
+func checkTimestampReadings(t *testing.T, in rulingInput, r Result, cites []Citation, gap Reason, independent, missing bool) {
 	t.Helper()
 	for range 2 {
 		for _, selected := range [][]string{{"D89"}, {"D90"}, {"D90", "D89"}} {
@@ -715,6 +784,9 @@ func checkTimestampReadings(t *testing.T, in rulingInput, r Result, cites []Cita
 					gaps = ReasonSet{gap: {}}
 				} else if row.Decision == "D89" {
 					conflicts = ReasonSet{{"ruling_opposition", keep}: {}}
+				}
+				if missing && row.Decision == "D90" {
+					gaps[Reason{"missing_answer", keep}] = struct{}{}
 				}
 				if independent && row.Decision == "D90" {
 					conflicts = ReasonSet{{"ruling_opposition", eraseID}: {}}
@@ -756,14 +828,14 @@ func TestRulingAnswerReconciliation(t *testing.T) {
 				qs[0].Required = append(qs[0].Required, eraseID)
 				qs[0].Clauses = append(qs[0].Clauses, clauseFact{other, rulingAnswer{"timestamp", []string{"erase", "keep"}, "erase"}})
 			}
-			checkTimestampReadings(t, in, r, cites, Reason{"ambiguous_answer", keep}, name == "independent_opposition")
+			checkTimestampReadings(t, in, r, cites, Reason{"ambiguous_answer", keep}, name == "independent_opposition", false)
 		})
 	}
 }
 
 func TestRulingRestrictionReconciliation(t *testing.T) {
 	for _, kind := range []string{"condition", "exception"} {
-		for _, mode := range []string{"disputed", "consistent", "independent_opposition"} {
+		for _, mode := range []string{"disputed", "consistent", "reordered", "independent_opposition", "missing_answer", "missing_with_opposition"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
 				in, r := mixedRulingFixture()
 				const id = "ADR-002.limit"
@@ -781,12 +853,20 @@ func TestRulingRestrictionReconciliation(t *testing.T) {
 					in.Inventory.Questions[i].Restrictions = []restrictionFact{{cite, scope}}
 				}
 				var gap Reason
-				if mode != "consistent" {
+				if mode == "reordered" {
+					in.Inventory.Questions[0].Restrictions[0].Scope.Globs = []string{allowed, "cmd/**"}
+					in.Inventory.Questions[3].Restrictions[0].Scope.Globs = []string{"cmd/**", allowed}
+				} else if mode != "consistent" {
 					in.Inventory.Questions[3].Restrictions[0].Scope.Globs[0] = excluded
 					gap = Reason{"ambiguous_restriction", id}
 				}
 				cites := []Citation{timestampCitations()[0], cite}
-				if mode == "independent_opposition" {
+				missing := mode == "missing_answer" || mode == "missing_with_opposition"
+				if missing {
+					in.Inventory.Questions[3].Clauses = nil
+				}
+				independent := mode == "independent_opposition" || mode == "missing_with_opposition"
+				if independent {
 					other := timestampCitations()[1]
 					v.Clauses[eraseID] = &Conclusion{State: Governing, Citation: &other}
 					q := &in.Inventory.Questions[0]
@@ -794,7 +874,7 @@ func TestRulingRestrictionReconciliation(t *testing.T) {
 					q.Clauses = append(q.Clauses, clauseFact{other, rulingAnswer{"timestamp", []string{"erase", "keep"}, "erase"}})
 					cites = append(cites, other)
 				}
-				checkTimestampReadings(t, in, r, cites, gap, mode == "independent_opposition")
+				checkTimestampReadings(t, in, r, cites, gap, independent, missing)
 			})
 		}
 	}

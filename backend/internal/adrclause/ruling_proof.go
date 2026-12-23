@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"time"
 
@@ -13,7 +12,7 @@ import (
 
 // These are as-of observations for a particular placement, independent of
 // declaration approval seats. Complete covers the roster at that act. Every
-// reported incumbent must agree, including rows from redelivered rosters.
+// incumbent with verified covering ownership must agree across rosters.
 type captainHistory struct {
 	Placement          rulingLocation
 	Owner, Assignment  interval
@@ -77,14 +76,17 @@ func verifyRulingAuthor(pin pinnedPlacement, path string, r Result, captains []c
 		return out
 	}
 	var incumbent *captainHistory
+	missing := "missing_captain"
 	owners := map[string]bool{}
 	for i, h := range captains {
 		if h.Placement != pin.location() {
 			continue
 		}
-		if pin.ownership(h.Owner) {
-			owners[h.Owner.Workspace] = true
+		if !pin.ownership(h.Owner) {
+			missing = "ownership"
+			continue
 		}
+		owners[h.Owner.Workspace] = true
 		if incumbent != nil && (incumbent.Holder.ID != h.Holder.ID || incumbent.Owner.Workspace != h.Owner.Workspace) {
 			out.Conflict = ReasonSet{{"competing_captain", pin.Event.ID}: {}}
 		}
@@ -94,7 +96,7 @@ func verifyRulingAuthor(pin pinnedPlacement, path string, r Result, captains []c
 		}
 	}
 	if incumbent == nil {
-		out.gap("missing_captain", pin.Event.ID)
+		out.gap(missing, pin.Event.ID)
 	}
 	for _, g := range grants {
 		if g.Placement == pin.location() && pin.ownership(g.Owner) {
@@ -120,8 +122,6 @@ func (h captainHistory) check(pin pinnedPlacement) string {
 	switch {
 	case !h.Complete:
 		return "incomplete_roster"
-	case !pin.ownership(h.Owner):
-		return "ownership"
 	case !h.Assignment.covers(pin.Repo, pin.Event.At):
 		return "captain_interval"
 	case h.Assignment.Workspace != h.Owner.Workspace:
@@ -146,7 +146,9 @@ func sameRestrictions(cited []Citation, a, b []restrictionFact) bool {
 	contains := func(all, subset []restrictionFact) bool {
 		for _, f := range subset {
 			relevant := slices.ContainsFunc(cited, func(c Citation) bool { return matchRulingCitation(&c, f.Citation) })
-			if relevant && !slices.ContainsFunc(all, func(g restrictionFact) bool { return reflect.DeepEqual(f, g) }) {
+			if relevant && !slices.ContainsFunc(all, func(g restrictionFact) bool {
+				return matchRulingCitation(&f.Citation, g.Citation) && f.Scope.equal(g.Scope)
+			}) {
 				return false
 			}
 		}
@@ -181,7 +183,7 @@ func verifyRulingGrant(pin pinnedPlacement, path string, r Result, grants []gran
 		for _, g := range rows[1:] {
 			if !g.RatifiedAt.Equal(first.RatifiedAt) || !g.From.Equal(first.From) ||
 				!g.Until.Equal(first.Until) || !g.Withdrawn.Equal(first.Withdrawn) ||
-				g.Workspace != first.Workspace || !reflect.DeepEqual(g.Scope, first.Scope) ||
+				g.Workspace != first.Workspace || !g.Scope.equal(first.Scope) ||
 				!sameRestrictions(candidate.Restrictions, g.Restrictions, first.Restrictions) {
 				candidate.merge(Markers{Conflict: ReasonSet{{"competing_grant", id}: {}}})
 			}

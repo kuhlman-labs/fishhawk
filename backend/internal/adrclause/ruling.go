@@ -196,7 +196,6 @@ func projectRulings(in rulingInput, decisions []string, r Result) []Ruling {
 	var out []Ruling
 	for _, path := range slices.Sorted(maps.Keys(r.Paths)) {
 		rows := map[string][]*Ruling{}
-		failures := map[string]Markers{}
 		questions := rulingQuestions{}
 		for _, o := range all {
 			row := &Ruling{Path: path, Issue: in.Issue, Decision: o.decision}
@@ -204,12 +203,7 @@ func projectRulings(in rulingInput, decisions []string, r Result) []Ruling {
 			if !o.blocked() {
 				row.verify(o.pin, in.Inventory, r, questions)
 			}
-			if row.Citation == nil {
-				m := failures[o.decision]
-				m.merge(row.Markers)
-				failures[o.decision] = m
-				continue
-			}
+			row.VerifyPlacement = row.Citation == nil
 			rows[o.decision] = append(rows[o.decision], row)
 		}
 		for _, q := range questions {
@@ -219,7 +213,6 @@ func projectRulings(in rulingInput, decisions []string, r Result) []Ruling {
 			if len(rows[decision]) == 0 {
 				lead := Ruling{Path: path, Issue: in.Issue, Decision: decision, VerifyPlacement: true}
 				lead.merge(bodyGaps)
-				lead.merge(failures[decision])
 				if len(lead.Incomplete) == 0 {
 					lead.gap("missing_ruling", decision)
 				}
@@ -252,6 +245,11 @@ func (row *Ruling) verify(pin pinnedPlacement, inv rulingInventory, r Result, qu
 	disputed := map[rulingPassage]bool{}
 	for _, f := range inv.Claims {
 		if f.Placement == pin.location() {
+			// Compare and return ordered copies. Keep duplicates so invalid
+			// alternative inventories cannot become valid by sorting.
+			f.Meaning.Alternatives = slices.Sorted(slices.Values(f.Meaning.Alternatives))
+			f.BlockScope.Globs = slices.Sorted(slices.Values(f.BlockScope.Globs))
+			f.Scope.Globs = slices.Sorted(slices.Values(f.Scope.Globs))
 			facts[f.Passage] = append(facts[f.Passage], f)
 			// A literal has one meaning across both fields, including
 			// readings that would miss this path.
@@ -280,8 +278,6 @@ func (row *Ruling) verify(pin pinnedPlacement, inv rulingInventory, r Result, qu
 		}
 		b := bindRulingClaim(pin, row.Issue, row.Path, f)
 		c.BlockScope, c.Scope = b.BlockScope, b.Scope
-		c.BlockScope.Globs = slices.Clone(b.BlockScope.Globs)
-		c.Scope.Globs = slices.Clone(b.Scope.Globs)
 		c.Question, c.Answer = b.Meaning.Question, b.Meaning.Answer
 		c.InScope, c.Markers = b.InScope, b.Markers
 		if disputed[b.BlockScope.Passage] || disputed[b.Scope.Passage] {
@@ -365,7 +361,7 @@ func (q *rulingQuestion) add(result rulingComparison) {
 	}
 	for _, f := range result.readings {
 		id := f.Citation.ClauseID
-		if prior, ok := q.restrictions[id]; ok && !reflect.DeepEqual(prior, f.Scope) {
+		if prior, ok := q.restrictions[id]; ok && !prior.equal(f.Scope) {
 			q.gap("ambiguous_restriction", id)
 		}
 		q.restrictions[id] = f.Scope

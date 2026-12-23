@@ -80,6 +80,15 @@ func TestRulingScope(t *testing.T) {
 			}
 		})
 	}
+	t.Run("reordered", func(t *testing.T) {
+		f, _ := claimFixture()
+		f.BlockScope.Globs = []string{"src/**", "cmd/**"}
+		f.Scope.Globs = []string{"cmd/**", "src/**"}
+		got := bindRulingClaim(claimPin(blockText, src+"\nKeep records.\n", 4), blockIssue, db, f)
+		if !got.InScope || got.blocked() {
+			t.Fatalf("equivalent scope fields (docs/rulings.md): %+v", got)
+		}
+	})
 	for name, issue := range map[string]string{"parent": "300", "child": "302", "sibling": "303"} {
 		t.Run(name, func(t *testing.T) {
 			f, _ := claimFixture()
@@ -582,6 +591,7 @@ func testGrantRestrictions(t *testing.T) {
 		{"competing_restriction", db, false, "ambiguous_restriction"},
 		{"invalid_restriction", db, false, "scope_passage"},
 		{"duplicate_restriction", db, true, ""},
+		{"reordered_restriction", db, true, ""},
 		{"amendment", db, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -613,6 +623,11 @@ func testGrantRestrictions(t *testing.T) {
 				facts = append(facts, other)
 			case "invalid_restriction":
 				facts[0].Scope.Passage.Start++
+			case "reordered_restriction":
+				other := facts[0]
+				facts[0].Scope.Globs = []string{"src/d*", "cmd/**"}
+				other.Scope.Globs = []string{"cmd/**", "src/d*"}
+				facts = append(facts, other)
 			case "duplicate_restriction":
 				facts = append(facts, facts[0])
 			case "amendment":

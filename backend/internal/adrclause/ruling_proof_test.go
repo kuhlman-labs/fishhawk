@@ -89,7 +89,8 @@ func TestRulingAuthor(t *testing.T) {
 			wantAuthor(t, verifyRulingAuthor(pin, db, Result{}, []captainHistory{h}, nil), want)
 		})
 	}
-	for _, name := range []string{"handover", "former_editor", "duplicate", "competing", "competing_owner", "incomplete", "missing_roster"} {
+	for _, name := range []string{"handover", "former_editor", "duplicate", "competing", "competing_owner", "incomplete", "missing_roster",
+		"unverified", "unverified_rival", "noncovering", "noncovering_rival"} {
 		t.Run(name, func(t *testing.T) {
 			pin, h := authorFixture()
 			other := h
@@ -115,6 +116,15 @@ func TestRulingAuthor(t *testing.T) {
 					want.gap("not_incumbent", "placed")
 				} else {
 					other.Owner.Workspace, other.Assignment.Workspace = "elsewhere", "elsewhere"
+				}
+			case "unverified", "unverified_rival", "noncovering", "noncovering_rival":
+				if strings.HasPrefix(name, "unverified") {
+					other.Owner.Verified = false
+				} else {
+					other.Owner.Until = pin.Event.At
+				}
+				if strings.HasSuffix(name, "_rival") {
+					other.Holder.ID = 71
 				}
 			case "incomplete":
 				other.Complete = false
@@ -271,7 +281,7 @@ func testGrantHistory(t *testing.T) {
 		})
 	}
 
-	for _, name := range []string{"duplicate", "reordered_limits", "unrelated_limit", "partial_limits", "unrelated", "different_event", "incomplete_twin", "competing_start", "competing_expiry", "competing_withdrawal", "competing_ratification", "competing_workspace", "competing_scope", "competing_limit"} {
+	for _, name := range []string{"duplicate", "reordered_scope", "reordered_restriction", "reordered_limits", "unrelated_limit", "partial_limits", "unrelated", "different_event", "incomplete_twin", "competing_start", "competing_expiry", "competing_withdrawal", "competing_ratification", "competing_workspace", "competing_scope", "competing_limit", "competing_passage", "competing_kind", "unrelated_copy"} {
 		t.Run(name, func(t *testing.T) {
 			pin, g, r := grantView(t, db)
 			_, _, other := grantFixture(t)
@@ -282,13 +292,23 @@ func testGrantHistory(t *testing.T) {
 			switch name {
 			case "duplicate":
 				other.From = other.From.In(time.FixedZone("east", 3600))
+			case "reordered_scope":
+				g.Scope.Globs = []string{"src/*.go", "cmd/**"}
+				other.Scope.Globs = []string{"cmd/**", "src/*.go"}
+			case "reordered_restriction":
+				g.Restrictions[0].Scope.Globs = []string{"src/d*", "cmd/**"}
+				other.Restrictions[0].Scope.Globs = []string{"cmd/**", "src/d*"}
 			case "reordered_limits":
 				slices.Reverse(other.Restrictions)
 				other.Restrictions = append(other.Restrictions, other.Restrictions[0])
 			case "unrelated_limit":
 				other.Restrictions = append(other.Restrictions, restrictionFact{Citation: Citation{ClauseID: offline}})
-			case "partial_limits":
-				other.Restrictions = other.Restrictions[1:]
+			case "partial_limits", "unrelated_copy":
+				if name == "unrelated_copy" {
+					other.Restrictions[0].Citation.ClauseID = offline
+				} else {
+					other.Restrictions = other.Restrictions[1:]
+				}
 				want.Grant, want.Basis = nil, ""
 				want.Conflict = ReasonSet{{"competing_grant", recordGrant}: {}}
 				want.gap("grant_restricted", recordGrant)
@@ -312,6 +332,11 @@ func testGrantHistory(t *testing.T) {
 				other.RatifiedAt = other.From
 			case "competing_workspace":
 				other.Owner.Workspace, other.Workspace = "elsewhere", "elsewhere"
+			case "competing_passage":
+				other.Scope.Passage = rulingPassage{89, 93, Span{22, 22}, "src/"}
+			case "competing_kind":
+				other.Scope.Kind = "issue"
+				want.gap("ambiguous_scope", recordGrant)
 			case "competing_scope":
 				other.Scope.Globs = []string{"src/**"}
 			case "competing_limit":

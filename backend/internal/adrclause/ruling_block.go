@@ -376,7 +376,7 @@ func rulingSelection(b rulingBlock, choice rulingChoice) (string, string) {
 }
 
 func (p placementProof) continuity() string {
-	if !p.HistoryComplete || strings.TrimSpace(p.Event.Revision) == "" {
+	if strings.TrimSpace(p.Event.Revision) == "" {
 		return "missing_history"
 	}
 	revision := p.Event.Revision
@@ -390,6 +390,10 @@ func (p placementProof) continuity() string {
 		}
 		revision = edit.To
 		seen[revision] = true
+	}
+	// A verified prefix can disprove continuity, but cannot prove it.
+	if !p.HistoryComplete {
+		return "missing_history"
 	}
 	if revision != p.Revision {
 		return "uncovered_revision"

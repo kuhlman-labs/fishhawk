@@ -76,12 +76,17 @@ binding affects only its lookup. Keep three revisions distinct.
 Reconcile verified observations before choosing an author basis. Different
 current revisions or body bytes put the whole body in doubt. A disputed
 last event, origin revision, actor, instant or edit chain affects only the
-corresponding occurrence. Compare complete option sets regardless of order
-and compare the exact spans of selections. A second inventory that excludes
+corresponding occurrence. A verified edit showing a change on that chain
+defeats an unchanged history even if the rest of the edits are missing.
+An unchanged prefix alone cannot establish continuity.
+Compare complete option sets regardless of order and compare the
+exact spans of selections. A second inventory that excludes
 C contradicts D89 C even though it cannot prove the selection on its own.
 Equivalent redelivery adds no vote. A separately sufficient author basis
-can establish authorship only if verified covering owners agree. Comments,
-discussion, plans, memory and unverified blocks are leads only.
+can establish authorship only if verified covering owners agree. A roster
+row without verified ownership at placement cannot displace a proven
+Captain. Comments, discussion, plans, memory and unverified blocks
+are leads only.
 
 ### Supported Markdown
 
@@ -123,8 +128,10 @@ evidence for the exact token.
 
 Bind each claim and both scope passages to the occurrence. Intersect their
 path globs on one canonical path, or require explicit whole-issue scope.
-Reconcile every reading of the same literal in either scope field before
-discarding path misses. If one claim reads a shared restriction as
+Order does not distinguish alternative sets or path globs, including
+those in grant and qualifier evidence. Reconcile every reading of the
+same literal in either scope field before discarding path misses.
+If one claim reads a shared restriction as
 `tools/**` and another reads it as `src/**`, neither can rely on it on
 either path. Separate restrictions still intersect. A proven miss leaves
 `InScope` and `Effective` false without a gap. A ruling never extends to
@@ -132,17 +139,24 @@ a parent, child or sibling issue.
 
 For each question the provider binds mutually exclusive answers to exact
 passages and supplies a complete comparison inventory for this placement,
-path and archive revision. An explicit empty inventory can establish that
-no ADR answers the question. Silence cannot. Compare the settled clauses,
-including applicable qualifiers and residual exclusions. Inactive and
-displaced clauses cannot decide the answer. A withheld dependency keeps
-the affected comparison open.
+path and archive revision. An explicit empty inventory from the sealed
+provider attests that no ADR answers this question. Silence or missing
+coverage cannot establish that. With this attestation a claim can be
+`Effective` even when the archive is unreadable, the index is `unmapped`
+and both `Complete` flags are false. Check rule coverage separately.
+
+Compare the settled clauses, including applicable qualifiers and residual
+exclusions. Inactive and displaced clauses cannot decide the answer.
+A withheld dependency keeps the affected comparison open.
 
 Resolve every verified occurrence on the path before selecting decisions.
 For one question, compare answers only within identical alternative sets.
 For example, an erase/redact answer cannot oppose a keep/archive answer.
 Retain each group's citations and withhold all affected claims. Discard
 disputed readings of a clause or its qualifiers before deciding priority.
+An exact condition or exception reading still counts when its delivery
+lacks the clause answer. The dispute affects both peers, while
+`missing_answer` stays with the incomplete delivery.
 Independent opposition within a comparable group remains visible.
 
 | Local signal | How to read it |
@@ -157,9 +171,11 @@ Independent opposition within a comparable group remains visible.
 | `ruling_opposition` | Retain the governing ADR quotation and disregard the opposing claim. |
 | `adr_disagreement`, `peer_opposition` | Keep both citations and withhold the disputed answer. Selecting one decision cannot hide its peers. |
 
-If no placement is verified for a requested decision, expect a row with
-`VerifyPlacement`, local `INCOMPLETE` and original causes, without a citation
-or claims. Request verification of the **current placement on that issue**.
+Each unverified occurrence of a requested decision gets its own
+`VerifyPlacement` row with local `INCOMPLETE` causes and no citation or
+claims, even beside a verified occurrence of the same decision. An absent
+decision also gets a lead. Request verification of the **current placement
+on that issue**.
 A claim gap alone does not call for re-verifying a proven author.
 `CONFLICT` and `INCOMPLETE` can coexist. Neither local marker changes the
 rule projection, either `Complete` flag or a deviation result.

@@ -24,6 +24,11 @@ type scopeFact struct {
 	Globs   []string
 }
 
+func (s scopeFact) equal(other scopeFact) bool {
+	return s.Passage == other.Passage && s.Kind == other.Kind &&
+		slices.Equal(slices.Sorted(slices.Values(s.Globs)), slices.Sorted(slices.Values(other.Globs)))
+}
+
 // Alternatives names the mutually exclusive choices for one question.
 type rulingAnswer struct {
 	Question     string
@@ -138,7 +143,7 @@ func bindRulingClaim(pin pinnedPlacement, issue, path string, f claimFact) bound
 		if !b.blocked() && (!block.visible(f.BlockScope.Passage) || !block.visible(f.Scope.Passage)) {
 			b.gap("opaque_scope", block.Decision)
 		}
-		if !b.blocked() && f.BlockScope.Passage == f.Scope.Passage && !reflect.DeepEqual(f.BlockScope, f.Scope) {
+		if !b.blocked() && f.BlockScope.Passage == f.Scope.Passage && !f.BlockScope.equal(f.Scope) {
 			b.gap("ambiguous_scope", block.Decision)
 		}
 		b.InScope = blockOK && claimOK && !b.blocked()
@@ -190,7 +195,7 @@ func checkRulingRestrictions(r Result, path, id string, facts []restrictionFact)
 				out.gap("restriction_citation", dep)
 				continue
 			}
-			if found != nil && !reflect.DeepEqual(*found, f.Scope) {
+			if found != nil && !found.equal(f.Scope) {
 				out.gap("ambiguous_restriction", dep)
 			}
 			found = &f.Scope
@@ -302,16 +307,17 @@ func collectRulingAnswers(b boundClaim, q questionEvidence, r Result) rulingComp
 			out.merge(c.Markers)
 			out.gap("withheld_clause", id)
 		default:
+			// Exact restriction readings stand independently of the answer.
+			limits := checkRulingRestrictions(r, b.Path, id, q.Restrictions)
+			out.readings = append(out.readings, limits.readings...)
 			answer, gaps := q.clauseAnswer(id, c.Citation, byID[id])
 			if gaps.blocked() {
 				out.merge(gaps)
 				continue
 			}
-			limits := checkRulingRestrictions(r, b.Path, id, q.Restrictions)
 			out.merge(limits.Markers)
 			out.Citations = append(out.Citations, *c.Citation)
 			out.Citations = append(out.Citations, limits.Citations...)
-			out.readings = append(out.readings, limits.readings...)
 			if !limits.Allowed {
 				continue
 			}
