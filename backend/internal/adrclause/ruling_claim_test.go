@@ -155,22 +155,37 @@ func TestRulingScope(t *testing.T) {
 	})
 }
 
-// Pin the actual scanner output. Only the cited line changes position in
-// the evidence. The other two passages always cite ordinary visible prose.
+// Pin the actual scanner output. Cite the whole marked-up line unless
+// testing a particular statement with other prose on the same line.
 func TestRulingPassageVisibility(t *testing.T) {
 	for _, tc := range []struct {
-		name, before, after string
-		visible             bool
+		name, lead, before, after, tail string
+		visible                         bool
 	}{
-		{"bullet_quote", "- “", "”", false},
-		{"numbered_quote", "12. “", "”", false},
-		{"punctuation", "“", "”!", false},
-		{"bullet_code", "- `", "`", false},
-		{"emphasis_quote", "**“", "”**", false},
-		{"example", "Example: ", "", false},
-		{"bullet", "- ", "", true},
-		{"ordered", "12. ", "", true},
-		{"emphasis", "**", "**", true},
+		{"bullet_quote", "", "- “", "”", "", false},
+		{"numbered_quote", "", "12. “", "”", "", false},
+		{"punctuation", "", "“", "”!", "", false},
+		{"bullet_code", "", "- `", "`", "", false},
+		{"emphasis_quote", "", "**“", "”**", "", false},
+		{"example", "", "Example: ", "", "", false},
+		{"bullet", "", "- ", "", "", true},
+		{"ordered", "", "12. ", "", "", true},
+		{"emphasis", "", "**", "**", "", true},
+		{"nested_quote", "", "- 1. “", "”", "", false},
+		{"task_quote", "", "- [x] “", "”", "", false},
+		{"letter_quote", "", "a) “", "”", "", false},
+		{"checked", "", "- [x] ", "", "", true},
+		{"lettered", "", "a) ", "", "", true},
+		{"leading_code", "    `\n", "`", "`", "", false},
+		{"leading_quote", "\t\"\n", "\"", "\"", "", false},
+		{"blank_code", "Keep.\n\n\t`\n", "`", "`", "", false},
+		{"blank_quote", "Keep.\n\n    \"\n", "\"", "\"", "", false},
+		{"after_indent", "    `\n`hidden` ", "", "", "", true},
+		{"sentence_example", "Keep. ", "Example: ", "", "", false},
+		{"bold_example", "", "**Example**: ", "", "", false},
+		{"listed_example", "", "- [x] Example: ", "", "", false},
+		{"before_example", "", "", "", ". Example: Ignore.", true},
+		{"after_example", "Example: Ignore. ", "", "", "", true},
 	} {
 		for _, position := range []string{"claim", "BlockScope", "Scope"} {
 			t.Run(tc.name+"/"+position, func(t *testing.T) {
@@ -180,8 +195,10 @@ func TestRulingPassageVisibility(t *testing.T) {
 				}
 				line := tc.before + text + tc.after
 				body, p := blockFixture()
-				body.Body = "Intro\n" + blockText + line
-				p.Passage = rulingPassage{6, 77 + len(line), Span{2, 5}, blockText + line}
+				prefix := "Intro\n" + blockTitle + "\n" + tc.lead
+				body.Body = prefix + line + tc.tail + "\nScope: src/**\nKeep records.\n"
+				row := 3 + strings.Count(tc.lead, "\n")
+				p.Passage = rulingPassage{6, len(body.Body), Span{2, row + 2}, body.Body[6:]}
 				body.LastChange = map[rulingPassage]string{p.Passage: "placed"}
 				pin, gap := pinPlacement(body, p, instant(0))
 				if gap != "" {
@@ -189,7 +206,11 @@ func TestRulingPassageVisibility(t *testing.T) {
 				}
 				f, _ := claimFixture()
 				f.Placement.Block = p.Passage
-				passage := rulingPassage{77, 77 + len(line), Span{5, 5}, line}
+				start := len(prefix) + len(line) + len(tc.tail) + 1
+				f.Passage = rulingPassage{start + 14, start + 27, Span{row + 2, row + 2}, "Keep records."}
+				f.BlockScope.Passage = rulingPassage{start, start + 13, Span{row + 1, row + 1}, "Scope: src/**"}
+				f.Scope = f.BlockScope
+				passage := rulingPassage{len(prefix), len(prefix) + len(line), Span{row, row}, line}
 				switch position {
 				case "claim":
 					f.Passage = passage

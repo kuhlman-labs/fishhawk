@@ -34,8 +34,10 @@ func exactPassage(outer, p rulingPassage) bool {
 }
 
 var (
-	rulingTitle = regexp.MustCompile(`^Constraints \(Captain (D[1-9][0-9]*)(?: ([A-Za-z0-9]+))?, ([0-9]{4}-[0-9]{2}-[0-9]{2})\)$`)
-	rulingToken = regexp.MustCompile(`\b[A-Za-z0-9]+\b`)
+	rulingTitle   = regexp.MustCompile(`^Constraints \(Captain (D[1-9][0-9]*)(?: ([A-Za-z0-9]+))?, ([0-9]{4}-[0-9]{2}-[0-9]{2})\)$`)
+	rulingToken   = regexp.MustCompile(`\b[A-Za-z0-9]+\b`)
+	rulingIndent  = regexp.MustCompile(`^(?: {4}| {0,3}\t)`)
+	rulingMarkers = regexp.MustCompile(`^(?:(?:[-*+]|[0-9]+[.)]|[A-Za-z]\)|\[[ xX]\])[ \t]+)+`)
 )
 
 // Pair inline delimiters across the entire paragraph before excluding
@@ -44,13 +46,19 @@ var (
 func maskRulingParagraph(dst []byte, text string) {
 	prose := masked(text)
 	for line := range strings.SplitAfterSeq(text, "\n") {
-		left := strings.TrimLeft(line, " \t")
-		indent := len(line) - len(left)
-		marker := listRE.FindString(left)
-		if indent < 4 && !strings.Contains(line[:indent], "\t") &&
-			!exampleRE.MatchString(strings.TrimPrefix(left[len(marker):], "**")) {
-			start := indent + len(marker)
-			copy(dst[start:len(line)], prose[start:len(line)])
+		if !rulingIndent.MatchString(line) {
+			left := strings.TrimLeft(line, " ")
+			start := len(line) - len(left) + len(rulingMarkers.FindString(left))
+			clean := prose[start:len(line)]
+			// On one line each raw statement is a trimmed literal. Advance
+			// past every occurrence, including examples with identical text.
+			for _, s := range statements(clean, clean, 1) {
+				start += strings.Index(prose[start:len(line)], s.raw)
+				if !s.example() {
+					copy(dst[start:], s.raw)
+				}
+				start += len(s.raw)
+			}
 		}
 		dst, prose = dst[len(line):], prose[len(line):]
 	}
@@ -130,7 +138,9 @@ func scanRulingBlocks(body string) []rulingBlock {
 			}
 		case example != 0 || left == "" || strings.HasPrefix(left, ">"):
 			flush(offset)
-		case paragraph < 0:
+		// Indentation can continue a paragraph, but leading code cannot
+		// supply a delimiter to the next paragraph.
+		case paragraph < 0 && !rulingIndent.MatchString(text):
 			paragraph = offset
 		}
 		offset = min(len(body), offset+len(raw)+1)
