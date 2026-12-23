@@ -14,12 +14,15 @@ backfill or activation path.
 ## Checking paths
 
 `Check(ctx, resolver, query, provider)` loads and validates the archive
-once. It uses one independent snapshot for both declaration authority and
-deviation checks across all paths. Provide the pinned index request in
-`Query.Index`, the independently established `Repository` and `Snapshot`
+once. It uses one independent snapshot for declaration authority, deviation
+checks and requested issue rulings across all paths. Provide the pinned
+index request in `Query.Index`, the independent `Repository` and `Snapshot`
 instant, concrete repository-relative `Paths` and the exact
 `ArtifactRevision` under evaluation. Inspect `Result.Paths[path]` for
 each distinct path. An empty query or invalid path cannot be complete.
+For [issue-body rulings](docs/rulings.md), set `Query.Rulings` to a
+`RulingRequest` with one exact issue URL and decision IDs such as `D89`.
+A nil request or empty decision list leaves `Result.Rulings` nil.
 
 | Result | Question answered |
 | --- | --- |
@@ -27,10 +30,13 @@ each distinct path. An empty query or invalid path cannot be complete.
 | `Report` | Which declarations and selectors are structurally valid? Which record leads and clause links agree, in both directions? |
 | `Authority[id]` | Which approved statement digests remain live, how do they compare with this record and is its declaration manually approved? |
 | `Paths[path]` | How is each record accounted for? Which clauses govern, are displaced, are inactive or must be withheld? |
+| `Rulings` | Which requested placements have verified authors? Which claims apply on this path, what opposes them and what still needs verification? |
 
-`Complete` covers the rule view. A failed index or interrupted enumeration
-leaves the index path unmapped, even if all completed pairs have exact
-proof. Keep the original `archive_unreadable` or index finding. Other gaps
+Both `Complete` flags cover rules. Ruling markers and requests to verify a
+placement stay local to that view and leave deviation results unchanged.
+A failed index or interrupted enumeration leaves the index path unmapped,
+even if all completed pairs have exact proof.
+Keep the original `archive_unreadable` or index finding. Other gaps
 identify the affected record, file or claim. Missing coverage never proves
 that no rule applies.
 

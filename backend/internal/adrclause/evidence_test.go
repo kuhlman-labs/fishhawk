@@ -907,3 +907,211 @@ func TestCheckSnapshot(t *testing.T) {
 		t.Fatalf("paths=%v, want two identical views with %+v", r.Paths, want)
 	}
 }
+
+func rulingExample(t *testing.T) *exampleProvider {
+	t.Helper()
+	p := approvedExample(t)
+	p.changeOnRepeat = true
+	p.Issues[blockIssue] = issueEvidence{exampleRepository(), true}
+	p.Checks = []checkObservation{importPass()}
+	p.Rulings = rulingFixture().Inventory
+	return p
+}
+
+func rulingQuery() Query {
+	return Query{Index: exampleRequest(), Repository: exampleRepository(), Snapshot: instant(60),
+		Paths: []string{db}, ArtifactRevision: artifact, Rulings: &RulingRequest{Issue: blockIssue, Decisions: []string{"D89"}}}
+}
+
+// Keep a qualifying check and a complete Captain placement behind every
+// bad envelope, including a provider that returns both data and an error.
+type rejectedSnapshot struct {
+	name, code string
+	calls      int
+	change     func(*Query, *exampleProvider)
+}
+
+func rejectedSnapshots() []rejectedSnapshot {
+	return []rejectedSnapshot{
+		{"invalid_repository", "invalid_repository", 0, func(q *Query, _ *exampleProvider) { q.Repository.RepoID = "" }},
+		{"missing_snapshot", "missing_snapshot", 0, func(q *Query, _ *exampleProvider) { q.Snapshot = time.Time{} }},
+		{"missing_provider", "missing_provider", 0, nil},
+		{"snapshot_unavailable", "snapshot_unavailable", 1, func(_ *Query, p *exampleProvider) { p.err = errors.New("offline") }},
+		{"unauthenticated_snapshot", "unauthenticated_snapshot", 1, func(_ *Query, p *exampleProvider) { p.Authenticated = false }},
+		{"dependent_snapshot", "dependent_snapshot", 1, func(_ *Query, p *exampleProvider) { p.Independent = false }},
+		{"provider_repository", "wrong_repository", 1, func(_ *Query, p *exampleProvider) { p.Repo.RepoID = "43" }},
+		{"archive_host", "wrong_repository", 1, func(q *Query, _ *exampleProvider) { q.Index.Repo.Host = "other.example" }},
+		{"archive_id", "wrong_repository", 1, func(q *Query, _ *exampleProvider) { q.Index.Repo.ID = "43" }},
+		{"wrong_snapshot", "wrong_snapshot", 1, func(_ *Query, p *exampleProvider) { p.At = instant(59) }},
+	}
+}
+
+func (tc rejectedSnapshot) apply(q *Query, p *exampleProvider) EvidenceProvider {
+	if tc.change == nil {
+		return nil
+	}
+	tc.change(q, p)
+	return p
+}
+
+func TestRulingEvidenceBoundary(t *testing.T) {
+	for _, tc := range rejectedSnapshots() {
+		t.Run(tc.name, func(t *testing.T) {
+			q, p := rulingQuery(), rulingExample(t)
+			q.Rulings.Decisions = []string{"D89", "D117"}
+			provider := tc.apply(&q, p)
+			r := Check(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{files: readExample(t)}}, q, provider)
+			if p.requests != tc.calls || len(r.Authority) != 4 || r.Complete || len(r.Paths[db].Clauses[store].Deviations) != 0 {
+				t.Fatalf("reads=%d records=%d complete=%t store=%+v", p.requests, len(r.Authority), r.Complete, r.Paths[db].Clauses[store])
+			}
+			for id := range exampleStatements() {
+				checkProof(t, r.Authority[id], false, nil, Reason{tc.code, id}, Reason{"missing_exact", id})
+			}
+			want := Markers{Incomplete: ReasonSet{{tc.code, blockIssue}: {}}}
+			leads := []Ruling{
+				{Path: db, Issue: blockIssue, Decision: "D117", VerifyPlacement: true, Markers: want},
+				{Path: db, Issue: blockIssue, Decision: "D89", VerifyPlacement: true, Markers: want},
+			}
+			if !reflect.DeepEqual(r.Rulings, leads) {
+				t.Fatalf("want only %s and verification for each decision, got %+v", tc.code, r.Rulings)
+			}
+		})
+	}
+	t.Run("empty_archive_multiple_gaps", func(t *testing.T) {
+		q, p := rulingQuery(), rulingExample(t)
+		p.Authenticated, p.Independent = false, false
+		r := Check(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{}}, q, p)
+		if p.requests != 1 || len(r.Authority) != 0 {
+			t.Fatalf("reads=%d records=%d", p.requests, len(r.Authority))
+		}
+		wantRulingLead(t, r.Rulings, Reason{"unauthenticated_snapshot", blockIssue}, Reason{"dependent_snapshot", blockIssue})
+	})
+	t.Run("empty_archive_valid_snapshot", func(t *testing.T) {
+		q, p := rulingQuery(), rulingExample(t)
+		r := Check(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{}}, q, p)
+		cite := captainCitation()
+		if p.requests != 1 || len(r.Authority) != 0 || r.Complete || len(r.Rulings) != 1 || !reflect.DeepEqual(r.Rulings[0].Citation, &cite) {
+			t.Fatalf("empty archive changed provenance: reads=%d complete=%t rows=%+v", p.requests, r.Complete, r.Rulings)
+		}
+	})
+	testRulingIssueBinding(t)
+	testRulingPagination(t)
+}
+
+// Move every independent occurrence reference together. No disagreement
+// between the body, proof and claim can mask a missing issue binding.
+func captainOnIssue(issue string) rulingInventory {
+	v := rulingFixture().Inventory
+	v.Bodies[0].Issue = issue
+	v.Placements[0].Issue = issue
+	v.Captains[0].Placement.Issue = issue
+	v.Claims[0].Placement.Issue = issue
+	v.Questions[0].Placement.Issue = issue
+	return v
+}
+
+func testRulingIssueBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, issue string
+	}{
+		{"missing_binding", blockIssue},
+		{"malformed_issue", blockIssue + "?copy=1"},
+		{"foreign_binding", blockIssue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, p := rulingQuery(), rulingExample(t)
+			q.Rulings.Issue = tc.issue
+			p.Rulings = captainOnIssue(tc.issue)
+			switch tc.name {
+			case "missing_binding":
+				delete(p.Issues, tc.issue)
+			case "malformed_issue":
+				p.Issues[tc.issue] = issueEvidence{p.Repo, true}
+			case "foreign_binding":
+				other := exampleRepository()
+				other.RepoID = "43"
+				p.Issues[tc.issue] = issueEvidence{other, true}
+			}
+			r := Check(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{files: readExample(t)}}, q, p)
+			want := Ruling{Path: db, Issue: tc.issue, Decision: "D89", VerifyPlacement: true,
+				Markers: Markers{Incomplete: ReasonSet{{"issue_binding", tc.issue}: {}}}}
+			if !reflect.DeepEqual(r.Rulings, []Ruling{want}) {
+				t.Fatalf("unbound issue needs verification only, got %+v", r.Rulings)
+			}
+			checkIndependentImport(t, p, r)
+		})
+	}
+	t.Run("bound_other_body", func(t *testing.T) {
+		q, p := rulingQuery(), rulingExample(t)
+		q.Rulings.Issue = toolsIssue
+		// D89 has full proof on 301. Issue 104 has its own current body.
+		p.Rulings.Bodies = append(p.Rulings.Bodies, bodyObservation{Repo: p.Repo, Issue: toolsIssue,
+			Revision: "tools-v1", Body: "No decision here.", Verified: true, Complete: true})
+		r := Check(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{files: readExample(t)}}, q, p)
+		want := Ruling{Path: db, Issue: toolsIssue, Decision: "D89", VerifyPlacement: true,
+			Markers: Markers{Incomplete: ReasonSet{{"missing_ruling", "D89"}: {}}}}
+		if !reflect.DeepEqual(r.Rulings, []Ruling{want}) {
+			t.Fatalf("D89 crossed issues: %+v", r.Rulings)
+		}
+		checkIndependentImport(t, p, r)
+	})
+}
+
+func checkIndependentImport(t *testing.T, p *exampleProvider, r Result) {
+	t.Helper()
+	checkProof(t, r.Authority["ADR-001"], true, map[string]UseClass{importPass().MemberDigest: Exact})
+	want := wantDepartures()
+	want[0].Status, want[0].Resolution = Resolved, Markers{}
+	if p.requests != 1 || !r.Complete || !reflect.DeepEqual(r.Paths[db].Clauses[store].Deviations, want) {
+		t.Fatalf("issue lookup affected independent checks: reads=%d complete=%t store=%+v", p.requests, r.Complete, r.Paths[db].Clauses[store])
+	}
+}
+
+func testRulingPagination(t *testing.T) {
+	for _, code := range []string{"missing_body", "incomplete_body"} {
+		t.Run(code, func(t *testing.T) {
+			q, p := rulingQuery(), rulingExample(t)
+			// Use the very issue with an exact declaration approval.
+			q.Rulings.Issue = toolsIssue
+			p.Rulings = captainOnIssue(toolsIssue)
+			if code == "missing_body" {
+				p.Rulings.Bodies = nil
+			} else {
+				p.Rulings.Bodies[0].Complete = false
+			}
+			r := Check(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{files: readExample(t)}}, q, p)
+			checkProof(t, r.Authority["ADR-004"], true, exactTools())
+			want := Ruling{Path: db, Issue: toolsIssue, Decision: "D89", VerifyPlacement: true,
+				Markers: Markers{Incomplete: ReasonSet{{code, toolsIssue}: {}}}}
+			if !reflect.DeepEqual(r.Rulings, []Ruling{want}) {
+				t.Fatalf("complete comments masked %s: %+v", code, r.Rulings)
+			}
+			checkIndependentImport(t, p, r)
+		})
+	}
+	for _, complete := range []bool{true, false} {
+		t.Run(fmt.Sprintf("comments_complete=%t", complete), func(t *testing.T) {
+			q, p := rulingQuery(), rulingExample(t)
+			q.Rulings.Issue = toolsIssue
+			p.Issues[toolsIssue] = issueEvidence{p.Repo, complete}
+			p.Rulings = captainOnIssue(toolsIssue)
+			p.Rulings.Bodies = append(rulingFixture().Inventory.Bodies, p.Rulings.Bodies...)
+			r := Check(t.Context(), repodoc.Resolver{Fetcher: &recordingFetcher{files: readExample(t)}}, q, p)
+			var gaps []Reason
+			if !complete {
+				gaps = []Reason{{"incomplete_location", toolsIssue}}
+			}
+			checkProof(t, r.Authority["ADR-004"], complete, exactTools(), gaps...)
+			cite := captainCitation()
+			cite.Issue = toolsIssue
+			if p.requests != 1 || r.Complete != complete || len(r.Rulings) != 1 {
+				t.Fatalf("reads=%d complete=%t rulings=%+v", p.requests, r.Complete, r.Rulings)
+			}
+			row := r.Rulings[0]
+			if row.Issue != toolsIssue || !reflect.DeepEqual(row.Citation, &cite) || row.VerifyPlacement || row.blocked() ||
+				len(row.Claims) != 1 || !row.Claims[0].Effective {
+				t.Fatalf("approval pagination changed Captain proof: %+v", row)
+			}
+		})
+	}
+}
