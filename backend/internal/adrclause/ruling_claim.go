@@ -154,6 +154,7 @@ func matchRulingCitation(c *Citation, fact Citation) bool {
 type rulingLimits struct {
 	Allowed   bool
 	Citations []Citation
+	readings  []restrictionFact
 	Markers
 }
 
@@ -193,6 +194,7 @@ func checkRulingRestrictions(r Result, path, id string, facts []restrictionFact)
 				out.gap("ambiguous_restriction", dep)
 			}
 			found = &f.Scope
+			out.readings = append(out.readings, f)
 			match, gap := matchRulingScope(outer, path, f.Scope)
 			switch {
 			case gap != "":
@@ -216,6 +218,7 @@ func checkRulingRestrictions(r Result, path, id string, facts []restrictionFact)
 type rulingComparison struct {
 	Answers   map[string]string // clause ID -> answer
 	Citations []Citation
+	readings  []restrictionFact
 	Winner    string
 	Markers
 }
@@ -250,6 +253,14 @@ func (q questionEvidence) binding(b boundClaim, revision string) string {
 }
 
 func compareRulingAnswers(b boundClaim, q questionEvidence, r Result) rulingComparison {
+	out := collectRulingAnswers(b, q, r)
+	out.decide(b.Meaning.Question, b.Meaning.Answer)
+	return out
+}
+
+// Collect evidence without deriving opposition until all deliveries for
+// this question have been reconciled. A restriction miss is evidence too.
+func collectRulingAnswers(b boundClaim, q questionEvidence, r Result) rulingComparison {
 	var out rulingComparison
 	out.merge(b.Markers)
 	if !b.InScope {
@@ -277,7 +288,6 @@ func compareRulingAnswers(b boundClaim, q questionEvidence, r Result) rulingComp
 		byID[id] = append(byID[id], f)
 	}
 	out.Answers = map[string]string{}
-	distinct := map[string]bool{}
 	for _, id := range slices.Sorted(maps.Keys(byID)) {
 		if view.Accounts[clauseOwner(id)] == Residual {
 			continue
@@ -301,24 +311,31 @@ func compareRulingAnswers(b boundClaim, q questionEvidence, r Result) rulingComp
 			out.merge(limits.Markers)
 			out.Citations = append(out.Citations, *c.Citation)
 			out.Citations = append(out.Citations, limits.Citations...)
+			out.readings = append(out.readings, limits.readings...)
 			if !limits.Allowed {
 				continue
 			}
 			out.Answers[id] = answer
-			distinct[answer] = true
-			if answer != b.Meaning.Answer {
-				out.merge(Markers{Conflict: ReasonSet{{"ruling_opposition", id}: {}}})
-			}
+		}
+	}
+	return out
+}
+
+func (out *rulingComparison) decide(question, claim string) {
+	distinct := map[string]bool{}
+	for id, answer := range out.Answers {
+		distinct[answer] = true
+		if answer != claim {
+			out.merge(Markers{Conflict: ReasonSet{{"ruling_opposition", id}: {}}})
 		}
 	}
 	if len(distinct) > 1 {
-		out.merge(Markers{Conflict: ReasonSet{{"adr_disagreement", q.Question}: {}}})
+		out.merge(Markers{Conflict: ReasonSet{{"adr_disagreement", question}: {}}})
 	} else if len(out.Incomplete) == 0 {
 		for answer := range distinct {
 			out.Winner = answer
 		}
 	}
-	return out
 }
 
 func (q questionEvidence) clauseAnswer(id string, c *Citation, facts []clauseFact) (string, Markers) {

@@ -128,8 +128,7 @@ func currentRulingBody(in rulingInput) ([]rulingOccurrence, Markers) {
 	return all, gaps
 }
 
-// Compare valid pins before author lookup. A second attribution cannot
-// disappear merely because only the first actor would qualify.
+// Reconcile authenticated changes and rival pins before author lookup.
 func (o *rulingOccurrence) reconcile(body bodyObservation, block rulingBlock, in rulingInput) {
 	var rejected Markers
 	pins := map[pinnedPlacement]struct{}{}
@@ -139,6 +138,11 @@ func (o *rulingOccurrence) reconcile(body bodyObservation, block rulingBlock, in
 		}
 		pin, reason := pinPlacement(body, p, in.At)
 		if reason != "" {
+			// Only a verified history bound to this occurrence and event
+			// can attest a change. A surviving pin cannot undo it.
+			if reason == "placement_changed" {
+				o.gap(reason, block.Decision)
+			}
 			rejected.gap(reason, block.Decision)
 			continue
 		}
@@ -185,7 +189,7 @@ func projectRulings(in rulingInput, decisions []string, r Result) []Ruling {
 			rows[o.decision] = append(rows[o.decision], row)
 		}
 		for _, q := range questions {
-			resolveRulingClaims(q)
+			resolveRulingClaims(q, r.Report.Clauses)
 		}
 		for _, decision := range selected {
 			if len(rows[decision]) == 0 {
@@ -220,9 +224,18 @@ func (row *Ruling) verify(pin pinnedPlacement, inv rulingInventory, r Result, qu
 		Actor: pin.Event.Actor, At: pin.Event.At, Basis: proof.Basis, Grant: proof.Grant, Restrictions: proof.Restrictions,
 	}
 	facts := map[rulingPassage][]claimFact{}
+	scopes := map[rulingPassage]scopeFact{}
+	disputed := map[rulingPassage]bool{}
 	for _, f := range inv.Claims {
 		if f.Placement == pin.location() {
 			facts[f.Passage] = append(facts[f.Passage], f)
+			// A block restriction is shared even by claims that would
+			// miss this path under one of its readings.
+			s := f.BlockScope
+			if prior, ok := scopes[s.Passage]; ok && !reflect.DeepEqual(prior, s) {
+				disputed[s.Passage] = true
+			}
+			scopes[s.Passage] = s
 		}
 	}
 	if len(facts) == 0 {
@@ -242,8 +255,15 @@ func (row *Ruling) verify(pin pinnedPlacement, inv rulingInventory, r Result, qu
 		}
 		b := bindRulingClaim(pin, row.Issue, row.Path, f)
 		c.BlockScope, c.Scope = b.BlockScope, b.Scope
+		c.BlockScope.Globs = slices.Clone(b.BlockScope.Globs)
+		c.Scope.Globs = slices.Clone(b.Scope.Globs)
 		c.Question, c.Answer = b.Meaning.Question, b.Meaning.Answer
 		c.InScope, c.Markers = b.InScope, b.Markers
+		if disputed[b.BlockScope.Passage] {
+			c.gap("ambiguous_scope", row.Decision)
+			c.InScope = false
+			continue
+		}
 		if b.InScope {
 			compareClaim(b, c, row.Citation, inv.Questions, r, questions)
 		}
@@ -267,6 +287,7 @@ type rulingQuestion struct {
 	alternatives []string
 	citations    map[string]Citation
 	answers      map[string]string
+	restrictions map[string]scopeFact
 	Markers
 }
 
@@ -276,7 +297,7 @@ func compareClaim(b boundClaim, c *RulingClaim, source *RulingCitation, facts []
 		if q.Placement != b.Placement || q.Claim != b.Passage || q.Path != b.Path {
 			continue
 		}
-		result := compareRulingAnswers(b, q, r)
+		result := collectRulingAnswers(b, q, r)
 		c.merge(result.Markers)
 		if result.Answers == nil {
 			continue
@@ -284,21 +305,14 @@ func compareClaim(b boundClaim, c *RulingClaim, source *RulingCitation, facts []
 		group = questions[c.Question]
 		alts := slices.Sorted(slices.Values(q.Alternatives))
 		if group == nil {
-			group = &rulingQuestion{alternatives: alts, citations: map[string]Citation{}, answers: map[string]string{}}
+			group = &rulingQuestion{alternatives: alts, citations: map[string]Citation{},
+				answers: map[string]string{}, restrictions: map[string]scopeFact{}}
 			questions[c.Question] = group
 		}
 		if !slices.Equal(group.alternatives, alts) {
 			group.gap("ambiguous_question", c.Question)
 		}
-		for _, cite := range result.Citations {
-			group.citations[cite.ClauseID] = cite
-		}
-		for id, answer := range result.Answers {
-			if prior, ok := group.answers[id]; ok && prior != answer {
-				group.gap("ambiguous_answer", id)
-			}
-			group.answers[id] = answer
-		}
+		group.add(result)
 	}
 	if group != nil {
 		group.peers = append(group.peers, rulingPeer{c, source})
@@ -307,34 +321,58 @@ func compareClaim(b boundClaim, c *RulingClaim, source *RulingCitation, facts []
 	}
 }
 
+func (q *rulingQuestion) add(result rulingComparison) {
+	for _, cite := range result.Citations {
+		q.citations[cite.ClauseID] = cite
+	}
+	for reason := range result.Incomplete {
+		if reason.Code == "ambiguous_answer" {
+			q.gap(reason.Code, reason.CauseID)
+		}
+	}
+	for _, f := range result.readings {
+		id := f.Citation.ClauseID
+		if prior, ok := q.restrictions[id]; ok && !reflect.DeepEqual(prior, f.Scope) {
+			q.gap("ambiguous_restriction", id)
+		}
+		q.restrictions[id] = f.Scope
+	}
+	for id, answer := range result.Answers {
+		if prior, ok := q.answers[id]; ok && prior != answer {
+			q.gap("ambiguous_answer", id)
+		}
+		q.answers[id] = answer
+	}
+}
+
 // Only a unique governing answer settles priority. With no such evidence,
 // retain opposing peer sources even when just one decision was requested.
-func resolveRulingClaims(q *rulingQuestion) {
+func resolveRulingClaims(q *rulingQuestion, clauses map[string]Clause) {
 	var citations []Citation
 	for _, id := range slices.Sorted(maps.Keys(q.citations)) {
 		citations = append(citations, q.citations[id])
 	}
-	distinct := map[string]bool{}
-	for _, answer := range q.answers {
-		distinct[answer] = true
+	// Disputed readings cannot establish opposition. Independent clauses
+	// can still conflict even while the question remains incomplete.
+	for reason := range q.Incomplete {
+		switch reason.Code {
+		case "ambiguous_answer":
+			delete(q.answers, reason.CauseID)
+		case "ambiguous_restriction":
+			for _, id := range clauses[reason.CauseID].Qualifies {
+				delete(q.answers, id)
+			}
+		}
 	}
 	for _, peer := range q.peers {
 		c := peer.claim
 		c.ADRs = citations
 		c.merge(q.Markers)
-		if q.blocked() {
-			continue
-		}
 		if len(q.answers) != 0 {
-			for id, answer := range q.answers {
-				if answer != c.Answer {
-					c.merge(Markers{Conflict: ReasonSet{{"ruling_opposition", id}: {}}})
-				}
-			}
-			if len(distinct) > 1 {
-				c.merge(Markers{Conflict: ReasonSet{{"adr_disagreement", c.Question}: {}}})
-			}
-		} else {
+			result := rulingComparison{Answers: q.answers}
+			result.decide(c.Question, c.Answer)
+			c.merge(result.Markers)
+		} else if !q.blocked() {
 			for _, other := range q.peers {
 				if other.claim.Answer != c.Answer {
 					c.Peers = append(c.Peers, *other.source)

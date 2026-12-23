@@ -68,7 +68,8 @@ func (pin pinnedPlacement) ownership(owner interval) bool {
 	return validText(owner.Workspace) && owner.covers(pin.Repo, pin.Event.At)
 }
 
-// A failed route contributes diagnostics only when neither basis is proven.
+// Role and grant evidence are independent, but both require the same
+// verified repository owner at the instant of placement.
 func verifyRulingAuthor(pin pinnedPlacement, path string, r Result, captains []captainHistory, grants []grantHistory) authorProof {
 	var out authorProof
 	if reason := pin.identity(pin.Event.Actor, "actor"); reason != "" {
@@ -76,9 +77,13 @@ func verifyRulingAuthor(pin pinnedPlacement, path string, r Result, captains []c
 		return out
 	}
 	var incumbent *captainHistory
+	owners := map[string]bool{}
 	for i, h := range captains {
 		if h.Placement != pin.location() {
 			continue
+		}
+		if pin.ownership(h.Owner) {
+			owners[h.Owner.Workspace] = true
 		}
 		if incumbent != nil && (incumbent.Holder.ID != h.Holder.ID || incumbent.Owner.Workspace != h.Owner.Workspace) {
 			out.Conflict = ReasonSet{{"competing_captain", pin.Event.ID}: {}}
@@ -90,6 +95,15 @@ func verifyRulingAuthor(pin pinnedPlacement, path string, r Result, captains []c
 	}
 	if incumbent == nil {
 		out.gap("missing_captain", pin.Event.ID)
+	}
+	for _, g := range grants {
+		if g.Placement == pin.location() && pin.ownership(g.Owner) {
+			owners[g.Owner.Workspace] = true
+			if len(owners) > 1 {
+				out.gap("ownership", pin.Event.ID)
+				return out
+			}
+		}
 	}
 	if !out.blocked() {
 		out.Basis = "captain"

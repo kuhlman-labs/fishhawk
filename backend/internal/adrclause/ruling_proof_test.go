@@ -456,3 +456,43 @@ func testCurrentGrant(t *testing.T) {
 		wantAuthor(t, verifyRulingAuthor(pin, db, r, nil, nil), authorProof{Markers: Markers{Incomplete: ReasonSet{{"missing_captain", "placed"}: {}, {"missing_grant", "placed"}: {}}}})
 	})
 }
+
+func TestRulingSharedOwner(t *testing.T) {
+	pin, grant, r := grantView(t, db)
+	for _, name := range []string{"operator", "captain", "same_owner", "unverified", "noncovering", "unrelated", "unverified_grant", "unrelated_grant"} {
+		t.Run(name, func(t *testing.T) {
+			_, h := authorFixture()
+			h.Owner.Workspace, h.Assignment.Workspace = "elsewhere", "elsewhere"
+			h.Holder.ID = 71
+			g := grant
+			want := grantWant()
+			switch name {
+			case "operator", "captain":
+				want = authorProof{}
+				want.gap("ownership", "placed")
+				if name == "captain" {
+					h.Holder.ID = 17
+				} else {
+					want.gap("not_incumbent", "placed")
+				}
+			case "same_owner":
+				h.Owner.Workspace, h.Assignment.Workspace = "orchard", "orchard"
+			case "unverified":
+				h.Owner.Verified = false
+			case "noncovering":
+				h.Owner.Until = pin.Event.At
+			case "unrelated":
+				h.Placement.Event = "old"
+			case "unverified_grant", "unrelated_grant":
+				h.Holder.ID = 17
+				want = authorProof{Basis: "captain"}
+				if name == "unverified_grant" {
+					g.Owner.Verified = false
+				} else {
+					g.Placement.Event = "old"
+				}
+			}
+			wantAuthor(t, verifyRulingAuthor(pin, db, r, []captainHistory{h}, []grantHistory{g}), want)
+		})
+	}
+}
