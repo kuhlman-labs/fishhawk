@@ -24,7 +24,7 @@ type pg16Roles struct {
 	admin, owner, writer *pgx.Conn
 	observer             *pgx.Conn
 	schema, route        string
-	created              []string
+	attempted            []string
 	schemaCreated        bool
 	sessions             []*pgx.Conn
 }
@@ -164,18 +164,12 @@ func (f *pg16Roles) checkProbe(t *testing.T, ctx context.Context, conn *pgx.Conn
 	}
 }
 
-// pg16WithRoles returns only the callback error. Setup and cleanup failures
-// fail the test independently, including when the callback calls Fatal.
-func pg16WithRoles(t *testing.T, body func(context.Context, *pg16Roles) error) error {
+func pg16StartOwner(t *testing.T, ctx context.Context, timer *pg16Timing, url string) (*pg16Roles, *pgx.ConnConfig) {
 	t.Helper()
-	timer := pg16StartTiming(t)
-	defer timer.done()
-	cfg, err := pgx.ParseConfig(pgtest.NewURL(t))
+	cfg, err := pgx.ParseConfig(url)
 	if err != nil {
 		t.Fatalf("parse PG16 fixture URL: %T", err)
 	}
-	ctx, cancel := pg16Context()
-	defer cancel()
 	f := &pg16Roles{schema: "fh_pg16_" + uuid.NewString(), route: timer.route}
 	// LIFO: close probes, drop objects, close admin, observe, close observer,
 	// drop clone, log time. Register before the first acquisition in each phase.
@@ -187,19 +181,36 @@ func pg16WithRoles(t *testing.T, body func(context.Context, *pg16Roles) error) e
 		pg16WaitForExit(t, f.admin, f.sessions[1:])
 		f.drop(t, f.admin)
 	})
-
-	newLogin := func(kind string) *pgx.ConnConfig {
-		t.Helper()
-		login := cfg.Copy()
-		password := uuid.New()
-		login.User, login.Password = "fh_pg16_"+kind+"_"+uuid.NewString(), password.String()
-		if err := pg16CreateRole(ctx, f.admin, login.User, password); err != nil {
-			t.Fatalf("provision %s: %s", kind, pg16ErrorCode(err))
-		}
-		f.created = append(f.created, login.User)
-		return login
+	owner, err := f.newLogin(ctx, "owner")
+	if err != nil {
+		t.Fatalf("provision owner: %s", pg16ErrorCode(err))
 	}
-	owner, writer := newLogin("owner"), newLogin("writer")
+	return f, owner
+}
+
+func (f *pg16Roles) newLogin(ctx context.Context, kind string) (*pgx.ConnConfig, error) {
+	login := f.admin.Config()
+	password := uuid.New()
+	login.User, login.Password = "fh_pg16_"+kind+"_"+uuid.NewString(), password.String()
+	// The server may commit CREATE ROLE even if the client loses the response.
+	f.attempted = append(f.attempted, login.User)
+	return login, pg16CreateRole(ctx, f.admin, login.User, password)
+}
+
+// pg16WithRoles returns only the callback error. Setup and cleanup failures
+// fail the test independently, including when the callback calls Fatal.
+func pg16WithRoles(t *testing.T, body func(context.Context, *pg16Roles) error) error {
+	t.Helper()
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	url := pgtest.NewURL(t)
+	ctx, cancel := pg16Context()
+	defer cancel()
+	f, owner := pg16StartOwner(t, ctx, timer, url)
+	writer, err := f.newLogin(ctx, "writer")
+	if err != nil {
+		t.Fatalf("provision writer: %s", pg16ErrorCode(err))
+	}
 	schema := pgx.Identifier{f.schema}.Sanitize()
 	if _, err := f.admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatalf("create private schema: %v", err)
@@ -276,8 +287,8 @@ func (f *pg16Roles) drop(t *testing.T, admin *pgx.Conn) {
 	if f.schemaCreated {
 		pg16Drop(t, admin, "DROP SCHEMA "+pgx.Identifier{f.schema}.Sanitize()+" CASCADE")
 	}
-	for _, name := range f.created {
-		pg16Drop(t, admin, "DROP ROLE "+pgx.Identifier{name}.Sanitize())
+	for _, name := range f.attempted {
+		pg16Drop(t, admin, "DROP ROLE IF EXISTS "+pgx.Identifier{name}.Sanitize())
 	}
 }
 
@@ -289,18 +300,18 @@ func (f *pg16Roles) observeCleanup(t *testing.T) {
 	var roles, schemas int
 	err := observer.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = ANY($1::text[])),
-		(SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = $2)`, f.created, f.schema).
+		(SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = $2)`, f.attempted, f.schema).
 		Scan(&roles, &schemas)
 	if err == nil && roles == 0 && schemas == 0 {
 		return
 	}
 	t.Errorf("PG16 cleanup left roles=%d schemas=%d, want zero: %v", roles, schemas, err)
-	// Independent last resort, only for objects this fixture actually acquired.
+	// Independent last resort, restricted to this fixture's schema and attempted logins.
 	// Preserve the failure above even when this succeeds.
 	if f.schemaCreated {
 		pg16Drop(t, observer, "DROP SCHEMA IF EXISTS "+pgx.Identifier{f.schema}.Sanitize()+" CASCADE")
 	}
-	for _, name := range f.created {
+	for _, name := range f.attempted {
 		pg16Drop(t, observer, "DROP ROLE IF EXISTS "+pgx.Identifier{name}.Sanitize())
 	}
 }
@@ -312,7 +323,7 @@ func TestPG16PrincipalProfile(t *testing.T) {
 		if err := f.observer.QueryRow(ctx, `SELECT
 			(SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = ANY($1::text[])),
 			pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = $2`,
-			f.created, f.schema).Scan(&roles, &owner); err != nil {
+			f.attempted, f.schema).Scan(&roles, &owner); err != nil {
 			return err
 		}
 		if roles != 2 {
@@ -356,6 +367,38 @@ func TestPG16RoleCreationDenied(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPG16RoleCleanupOnPartialSetup(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	url := pgtest.NewURL(t)
+	ctx, cancel := pg16Context()
+	defer cancel()
+	f, owner := pg16StartOwner(t, ctx, timer, url)
+	timer.ready()
+	// Fail the second CREATE on the server without rolling back the owner.
+	if _, err := f.admin.Exec(ctx, "BEGIN READ ONLY"); err != nil {
+		t.Fatal(err)
+	}
+	writer, createErr := f.newLogin(ctx, "writer")
+	if _, err := f.admin.Exec(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if pg16ErrorCode(createErr) != "SQLSTATE 25006" {
+		t.Fatalf("writer CREATE ROLE returned %s, want read-only transaction (SQLSTATE 25006)", pg16ErrorCode(createErr))
+	}
+	if len(f.attempted) != 2 || f.attempted[0] != owner.User || f.attempted[1] != writer.User {
+		t.Fatalf("cleanup tracks %q, want both attempted logins %q and %q", f.attempted, owner.User, writer.User)
+	}
+	// observeCleanup checks these same names again after the primary drops.
+	var live []string
+	err := f.observer.QueryRow(ctx, `
+		SELECT ARRAY(SELECT rolname::text FROM pg_catalog.pg_roles WHERE rolname = ANY($1::text[]))`,
+		f.attempted).Scan(&live)
+	if err != nil || len(live) != 1 || live[0] != owner.User {
+		t.Fatalf("before cleanup found roles %q, want only owner %q: %v", live, owner.User, err)
 	}
 }
 
