@@ -45,13 +45,17 @@ func TestRulingBlock(t *testing.T) {
 		{"higher", first + "# Stop\nOutside.", []rulingPassage{{0, 105, Span{1, 8}, first}}},
 		{"eof", second, []rulingPassage{{0, 59, Span{1, 2}, second}}},
 		{"example_reset", "# Sample\n# Live\n" + blockText, []rulingPassage{{16, 87, Span{3, 5}, blockText}}},
+		{"example_code", "# Examples\n\n    <!--\n# Live\n" + blockText, []rulingPassage{{28, 99, Span{5, 7}, blockText}}},
+		{"example_quote", "# Examples\n> <!--\n# Live\n" + blockText, []rulingPassage{{25, 96, Span{4, 6}, blockText}}},
+		{"example_fence", "# Examples\n~~~\n<!--\n~~~\n# Live\n" + blockText, []rulingPassage{{31, 102, Span{6, 8}, blockText}}},
+		{"dedent_heading", "- Item\n  ~~~\n  <!--\n" + blockText, []rulingPassage{{20, 91, Span{4, 6}, blockText}}},
 		{"long_close", "~~~\n~~~~\n" + blockText, []rulingPassage{{9, 80, Span{3, 5}, blockText}}},
 		{"invalid_info", "```a`b\n" + blockText, []rulingPassage{{7, 78, Span{2, 4}, blockText}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := scanRulingBlocks(tc.body)
 			if len(got) != len(tc.want) {
-				t.Fatalf("block count %d want %d", len(got), len(tc.want))
+				t.Fatalf("block count %d want %d (see docs/rulings.md)", len(got), len(tc.want))
 			}
 			for i, want := range tc.want {
 				b := got[i]
@@ -193,7 +197,30 @@ var rulingProseCases = []struct {
 	{"empty_break", "- Keep.\n  ---\n      Choose: 2.", 69, 4, false},
 	{"live_after_tilde_info", "Keep.\n~~~` <!--\n~~~\nChoose: 2.", 69, 5, true},
 	{"rejected_pair_wrap", "Keep. ```\n```x` <!--\nChoose: 2.", 70, 4, false},
-	{"close_dedent", "- Keep.\n  ~~~\n~~~\nChoose: 2.", 67, 5, true},
+	{"close_dedent", "- Keep.\n  ~~~\n~~~\nChoose: 2.", 67, 5, false},
+	{"close_dedent_live", "- Keep.\n  ~~~\n~~~\nChoose: 1.\n~~~\nChoose: 2.", 82, 7, true},
+	{"close_parent", "- Keep.\n  - Child\n    ~~~\n  ~~~\n  Choose: 2.", 83, 6, false},
+	{"close_parent_live", "- Keep.\n  - Child\n    ~~~\n  ~~~\n  Choose: 1.\n     ~~~\n     Choose: 2.", 108, 8, true},
+	{"close_within", "- Keep.\n  ~~~\n\n  ~~~\n  Choose: 2.", 72, 6, true},
+	{"comment_before_close", "Keep. `Choose: 2.\n<!-- x --> `word`", 56, 2, true},
+	{"comment_boundary", "Keep. `\n<!--\n` Choose: 2.", 64, 4, false},
+	{"comment_boundary_inline", "Keep. `\n<!-- x --> `2`", 61, 3, false},
+	{"comment_boundary_item", "- Keep. `\n     <!--\n  ` Choose: 2.", 73, 4, false},
+	{"comment_boundary_live", "Keep. `\n<!--\n` Choose: 1. --> Choose: 2.", 79, 4, true},
+	{"comment_deep_wrap", "Keep. `\n    <!--\n` Choose: 2.", 68, 4, true},
+	{"comment_first_line", "Keep. `\n<!--` Choose: 2. -->", 63, 3, false},
+	{"comment_inline_literal", "Keep. `<!--` Choose: 2.", 62, 2, true},
+	{"dedent_blank", "- Keep.\n  ~~~\n\n  Choose: 2.\n  ~~~", 66, 5, false},
+	{"dedent_item", "- Keep.\n  ~~~\n  <!--\n- Choose: 2.", 72, 5, true},
+	{"example_code_hidden", "Keep.\n### Examples\n\n    <!--\nChoose: 2.", 78, 6, false},
+	{"example_comment", "Keep.\n### Examples\n<!--\n### Live\nChoose: 2.", 82, 6, false},
+	{"example_comment_wrap", "Keep.\n### Examples\n<!--\n    text\n### Live\nChoose: 2.", 91, 7, false},
+	{"example_indent_live", "Keep.\n### Examples\n\n    <!--\n### Live\nChoose: 2.", 87, 7, true},
+	{"example_lazy_quote", "Keep.\n### Examples\n> quoted\nmore <!--\n### Live\nChoose: 2.", 96, 7, true},
+	{"example_quote_live", "Keep.\n### Examples\n> <!--\n### Live\nChoose: 2.", 84, 6, true},
+	{"setext_boundary", "Keep. `\n===\nx <!--` Choose: 2. -->", 69, 4, false},
+	{"setext_inline", "Keep. `\n=\n`2`", 52, 4, false},
+	{"setext_live", "Keep. `\n===\nx <!--` Choose: 1. --> Choose: 2.", 84, 4, true},
 	{"parent_marker", "- Keep.\n  - Child\n  - Next\n\n        Choose: 2.", 85, 6, false},
 	{"fence_info_reset", "Keep.\n~~~ <!--\n~~~\nChoose: 2.", 68, 5, true},
 	{"unpaired_valid_ticks", "Keep.\n```x\nChoose: 2.\n````", 60, 4, false},

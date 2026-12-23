@@ -43,7 +43,7 @@ var (
 	rulingToken        = regexp.MustCompile(`\b[A-Za-z0-9]+\b`)
 	rulingMarker       = regexp.MustCompile(rulingItem)
 	rulingMarkers      = regexp.MustCompile(`^` + rulingItems)
-	rulingBreak        = regexp.MustCompile(`^(?:` + rulingItems + `)?(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$`)
+	rulingBreak        = regexp.MustCompile(`^(?:` + rulingItems + `)?(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)$`)
 	rulingStop         = regexp.MustCompile(`[.!?;](?:\*\*)?$`)
 	rulingAbbreviation = regexp.MustCompile(`(?i)\b(?:nos?|fig|e\.g|i\.e|vs)\.(?:\*\*)?$`)
 	rulingDecision     = regexp.MustCompile(`(?i)^(?:\*\*)?(?:choose|select|decision|decided|scope)(?:\*\*)?:`)
@@ -156,7 +156,8 @@ func scanRulingBlocks(body string) []rulingBlock {
 	paragraph := -1
 	paragraphIndent := 0
 	flush := func(end int) rulingExampleState {
-		if paragraph >= 0 {
+		// Track block structure inside examples, but never emit their prose.
+		if paragraph >= 0 && example == 0 {
 			label = maskRulingParagraph(prose[paragraph:end], string(source[paragraph:end]), paragraphIndent, label)
 		}
 		prev := label
@@ -194,18 +195,6 @@ func scanRulingBlocks(body string) []rulingBlock {
 		indent := len(text) - len(left)
 		columns := rulingColumns(0, text[:indent])
 		next := min(len(body), offset+len(raw)+1)
-		if fence != "" {
-			// The opener owns the whole fence. Only a real close can
-			// restart inline parsing, even if a line looks like a heading.
-			m := fenceRE.FindStringSubmatch(left)
-			if columns <= fenceIndent+3 && m != nil && strings.HasPrefix(m[1], fence) && strings.Trim(m[2], " \t") == "" {
-				fence = ""
-				inline = next
-			}
-			offset = next
-			line++
-			continue
-		}
 
 		// Find the deepest continuing container without committing a
 		// dedent until any comment covering this boundary is resolved.
@@ -230,7 +219,23 @@ func scanRulingBlocks(body string) []rulingBlock {
 		}
 		thematic := within && rulingBreak.MatchString(left)
 		quote := within && strings.HasPrefix(content, ">")
-		boundary := m != nil || h != nil || thematic || quote || item || left == ""
+		comment := within && strings.HasPrefix(left, "<!--")
+		boundary := comment || m != nil || h != nil || thematic || quote || item || left == ""
+		if fence != "" {
+			// Only a new block outside the item ends its fence early.
+			// Blanks and unmarked continuations remain opaque.
+			if columns >= fenceIndent || left == "" || !boundary {
+				if !item && m != nil && strings.HasPrefix(m[1], fence) && strings.Trim(m[2], " \t") == "" {
+					fence = ""
+					inline = next
+				}
+				offset = next
+				line++
+				continue
+			}
+			// Reprocess the dedent at its parent without scanning code.
+			fence, inline = "", offset
+		}
 		if boundary {
 			// Resolve the preceding inline run before acting on a possible
 			// boundary. A spanning comment can hide this very row.
@@ -279,15 +284,24 @@ func scanRulingBlocks(body string) []rulingBlock {
 					}
 				}
 			}
-		case example != 0 || thematic:
+		case quote || quoted && !boundary:
 			flush(offset)
+			quoted = true
+			inline = next
+		case thematic:
+			flush(offset)
+		case comment:
+			// Keep a possible code payload before the opener opaque,
+			// even if its apparent closer is inside this comment line.
+			// Start fresh for any live suffix after the real close.
+			head, _, _ := strings.Cut(text, "-->")
+			flush(offset + len(head))
+			clear(prose[offset : offset+len(head)])
+			paragraph, paragraphIndent = offset, parent
 		case left == "":
 			if prev := flush(offset); prev.bare {
 				label = prev
 			}
-		case quote:
-			flush(offset)
-			quoted = true
 		case item:
 			// A paragraph's bare label owns the first list item. Within
 			// a list only children inherit an unfinished example.
@@ -299,10 +313,9 @@ func scanRulingBlocks(body string) []rulingBlock {
 			paragraph, paragraphIndent = offset, items[len(items)-1]
 		// Leading indented code cannot open a comment or supply a
 		// backtick to a later paragraph.
-		case !quoted && paragraph < 0 && !within:
+		case paragraph < 0 && !within:
 			inline = next
-		// Unmarked soft wraps continue a block quote until a block boundary.
-		case !quoted && paragraph < 0:
+		case paragraph < 0:
 			paragraph, paragraphIndent = offset, parent
 		}
 		offset = next

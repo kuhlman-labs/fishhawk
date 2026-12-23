@@ -129,22 +129,29 @@ One visibility mask covers selections, claims and both scope passages.
 It excludes headings, example sections, quotations, fenced and indented
 code, inline code and list markers. A block quote includes unmarked
 continuation lines until a blank line or a new block such as a list item,
-heading, fence or thematic break. A literal `<!--` in inline, fenced or
-leading indented code cannot start a comment. A comment hides everything
-through `-->` or the end of the body, including headings and backticks.
+heading, fence or thematic break. A literal `<!--` in a block quote or
+in inline, fenced or leading indented code cannot start a comment.
+This holds inside example sections too, so an inert opener cannot hide
+the next live heading. A comment hides everything through `-->` or the
+end of the body, including headings and backticks.
 Prose after the closing delimiter can supply evidence.
 
 Soft wraps and indented continuations may pair inline delimiters within
-an item. A blank line, new item or thematic break ends that pairing.
+an item. A blank line, new item, thematic break, equals-sign underline
+or line-start `<!--` within three columns of the content margin ends
+that pairing. If a code span appears to close inside the opening comment
+line, its preceding payload stays opaque. After `-->` pairing starts fresh.
 The list content columns survive blanks and in-item breaks. At a new
 block, dedent to the deepest continuing item or the root. Tabs advance
 to four-column stops. Item markers, breaks and fences allow up to three
 extra columns. A break uses at least three matching stars, hyphens or
 underscores, optionally spaced.
 
-The fence opener fixes the container for its closer. Use the same
-character, at least the opening width and only a blank tail. After a
-list item, a root fence cannot close on a four-space pseudo-closer.
+Close a fence inside its container with the same character, at least
+the opening width and only a blank tail. Blank lines and unmarked
+continuations stay inside. A dedented block start ends the item fence.
+At the continuing parent or root, a matching fence on that line opens
+a new code block. A four-space pseudo-closer cannot close a root fence.
 A backtick fence with another backtick in its info string stays inline.
 Pair equal-width code runs and recognize comments in source order.
 Unmatched ticks leave a later comment opener active. A real opener
