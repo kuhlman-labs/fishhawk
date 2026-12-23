@@ -9,6 +9,12 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/repodoc"
 )
 
+// RulingRequest selects decisions on one issue by its exact URL.
+type RulingRequest struct {
+	Issue     string
+	Decisions []string
+}
+
 // Query separates the archive commit from the evaluated artifact and the
 // independent repository identity and evidence snapshot.
 type Query struct {
@@ -17,6 +23,7 @@ type Query struct {
 	Snapshot         time.Time
 	Paths            []string
 	ArtifactRevision string
+	Rulings          *RulingRequest
 }
 
 // Result keeps the evidence and structural findings even for withheld claims.
@@ -26,6 +33,7 @@ type Result struct {
 	Authority        map[string]Authority
 	ArtifactRevision string
 	Paths            map[string]*Projection
+	Rulings          []Ruling
 	Complete         bool
 	Markers
 }
@@ -53,12 +61,12 @@ type Projection struct {
 func Check(ctx context.Context, resolver repodoc.Resolver, q Query, provider EvidenceProvider) Result {
 	a := Load(ctx, resolver, q.Index)
 	report := Validate(a)
-	authority, observations := verifySnapshot(ctx, q.Repository, q.Snapshot, provider, a, productionLimits())
+	authority, snapshot, gaps := verifySnapshot(ctx, q.Repository, q.Snapshot, provider, a, productionLimits())
 	r := Result{
 		Archive: a, Report: report, Authority: authority,
 		ArtifactRevision: q.ArtifactRevision, Paths: map[string]*Projection{},
 	}
-	checks := indexChecks(observations, authority, q.Snapshot, r.ArtifactRevision)
+	checks := indexChecks(snapshot.Checks, authority, q.Snapshot, r.ArtifactRevision)
 	if len(q.Paths) == 0 {
 		r.gap("empty_query", "")
 	}
@@ -68,6 +76,11 @@ func Check(ctx context.Context, resolver repodoc.Resolver, q Query, provider Evi
 		r.merge(p.Markers)
 	}
 	r.Complete = !r.blocked()
+	// Ruling markers are local to the requested view. Resolve against
+	// settled rules without changing their coverage or completeness.
+	if req := q.Rulings; req != nil && len(req.Decisions) != 0 {
+		r.Rulings = projectRulings(snapshot.rulingInputFor(req.Issue, gaps), req.Decisions, r)
+	}
 	return r
 }
 

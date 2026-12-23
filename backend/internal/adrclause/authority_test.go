@@ -2575,22 +2575,116 @@ func TestAuthorityCheckIsolation(t *testing.T) {
 			want := VerifyAuthority(t.Context(), repo, at, p, a)
 			for _, checks := range [][]checkObservation{nil, {importPass()}} {
 				p.Checks = checks
-				got, observations := verifySnapshot(t.Context(), repo, at, p, a, productionLimits())
+				got, snapshot, gaps := verifySnapshot(t.Context(), repo, at, p, a, productionLimits())
+				observations := snapshot.Checks
 				if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(VerifyAuthority(t.Context(), repo, at, p, a), want) {
 					t.Fatal("observations changed approval evidence")
 				}
 				if tc.gap == "" {
 					checkProof(t, got[id], true, map[string]UseClass{importPass().MemberDigest: Exact})
-					if !slices.Equal(observations, checks) {
-						t.Fatalf("lost observations %v", observations)
+					if !slices.Equal(observations, checks) || len(gaps) != 0 {
+						t.Fatalf("lost observations %v, gaps %v", observations, gaps)
 					}
 				} else {
 					checkProof(t, got[id], false, nil, Reason{tc.gap, id}, Reason{"missing_exact", id})
-					if len(observations) != 0 {
-						t.Fatalf("%s leaked %d observations", tc.gap, len(observations))
+					if !reflect.DeepEqual(snapshot, evidenceSnapshot{}) || !slices.Equal(gaps, []string{tc.gap}) {
+						t.Fatalf("%s leaked %d observations or changed gaps %v", tc.gap, len(observations), gaps)
 					}
 				}
 			}
 		})
+	}
+}
+
+func TestAuthoritySnapshotParity(t *testing.T) {
+	for _, tc := range rejectedSnapshots() {
+		t.Run("empty_archive/"+tc.name, func(t *testing.T) {
+			q, p := rulingQuery(), rulingExample(t)
+			provider := tc.apply(&q, p)
+			a := Archive{repo: q.Index.Repo}
+			got, s, gaps := verifySnapshot(t.Context(), q.Repository, q.Snapshot, provider, a, productionLimits())
+			if len(got) != 0 || !slices.Equal(gaps, []string{tc.code}) || !reflect.DeepEqual(s, evidenceSnapshot{}) {
+				t.Fatalf("want zero snapshot and %s, got gaps=%v checks=%d bodies=%d records=%d", tc.code, gaps, len(s.Checks), len(s.Rulings.Bodies), len(got))
+			}
+		})
+	}
+	for _, name := range []string{"exact", "three_routes", "four_routes", "competing_approval", "cancelled", "comment_mismatch"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			if name == "cancelled" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			limits := productionLimits()
+			switch name {
+			case "three_routes":
+				limits.routes = 3
+			case "four_routes":
+				limits.routes = 4
+			}
+			a := loadExample(t)
+			provider := func(withRuling bool) *exampleProvider {
+				p := rulingExample(t)
+				if !withRuling {
+					p.Rulings = rulingInventory{}
+				}
+				direct := approval(toolsDigest, 1)
+				p.Acts = []act{direct}
+				switch name {
+				case "three_routes", "four_routes":
+					chain, _ := historyChain(p.Catalog, 2, false, toolsDigest)
+					p.Acts = append(chain, direct)
+				case "competing_approval":
+					p.Acts = append(p.Acts, approval(alternate(p.Catalog, "a"), 2))
+				case "comment_mismatch":
+					other := direct
+					other.Current.Body += " changed"
+					other.Attested = other.Current
+					p.Acts = append(p.Acts, other)
+				}
+				return p
+			}
+			repo, at := exampleRepository(), instant(60)
+			public := VerifyAuthority(ctx, repo, at, provider(false), a)
+			limited := verifyWithLimits(ctx, repo, at, provider(false), a, limits)
+			checkSnapshotApproval(t, name, public["ADR-004"], false)
+			checkSnapshotApproval(t, name, limited["ADR-004"], true)
+			for _, withRuling := range []bool{false, true} {
+				p := provider(withRuling)
+				got, s, gaps := verifySnapshot(ctx, repo, at, p, a, limits)
+				want := p.evidenceSnapshot
+				want.conflicting = map[string]bool{}
+				if name == "comment_mismatch" {
+					want.conflicting[approval(toolsDigest, 1).Current.ID] = true
+				}
+				if p.requests != 1 || len(gaps) != 0 || !reflect.DeepEqual(s, want) {
+					t.Fatalf("lost pinned snapshot: reads=%d gaps=%v checks=%v bodies=%d", p.requests, gaps, s.Checks, len(s.Rulings.Bodies))
+				}
+				checkSnapshotApproval(t, name, got["ADR-004"], true)
+				if !reflect.DeepEqual(got, limited) || !reflect.DeepEqual(verifyWithLimits(ctx, repo, at, provider(withRuling), a, limits), limited) ||
+					!reflect.DeepEqual(VerifyAuthority(ctx, repo, at, provider(withRuling), a), public) {
+					t.Fatal("ruling inventory or private snapshot changed approval evaluation")
+				}
+			}
+		})
+	}
+}
+
+func checkSnapshotApproval(t *testing.T, name string, got Authority, limited bool) {
+	t.Helper()
+	limit := Reason{"history_limit", "ADR-004"}
+	switch {
+	case name == "three_routes" && limited:
+		checkProof(t, got, false, nil, limit, missingExact(), Reason{"act_time", "link-01"}, Reason{"act_time", "link-02"},
+			Reason{"act_time", "link-03"}, Reason{"act_time", "link-04"})
+	case name == "cancelled":
+		checkProof(t, got, false, nil, limit, missingExact())
+	case name == "competing_approval":
+		checkProof(t, got, false, map[string]UseClass{toolsDigest: Exact, alternate(Catalog{}, "a"): Competitor})
+	case name == "comment_mismatch":
+		checkProof(t, got, false, nil, Reason{"comment_mismatch", approval(toolsDigest, 1).Current.ID}, missingExact())
+	default:
+		checkProof(t, got, true, exactTools())
 	}
 }
