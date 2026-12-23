@@ -2296,6 +2296,21 @@
       "amends": [
         "ADR-164"
       ],
+      "amended_by": [
+        "ADR-178"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-178",
+      "title": "Handle receipt cutover timeouts when commit may be irreversible",
+      "path": "docs/adr/178-receipt-cutover-timeouts.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-177"
+      ],
       "applies_to": []
     }
   ]
