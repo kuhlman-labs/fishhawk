@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionrecord"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
@@ -1230,4 +1231,194 @@ func TestADR106DeviationChecks(t *testing.T) {
 			}
 		})
 	}
+}
+
+const queuePath = "src/queue.go"
+
+// The provider fails its second lookup. Build a separate copy for each
+// query and for the immutability comparison, including nested ruling facts.
+func checkRulingPair(t *testing.T, q Query, provider func() *exampleProvider) Result {
+	t.Helper()
+	run := func(query Query) Result {
+		t.Helper()
+		p, before := provider(), provider()
+		// approvedExample iterates a map. Preserve this delivery's order.
+		before.Acts = slices.Clone(p.Acts)
+		f := &recordingFetcher{files: readExample(t)}
+		got := Check(t.Context(), repodoc.Resolver{Fetcher: f}, query, p)
+		checkReads(t, f, query.Index, []string{exampleIndex, "policy/log/001-store.md", storeFile,
+			"policy/log/002-legacy.md", "policy/log/clauses/002.json", packPath, packSidecar, toolsPath, toolsFile})
+		if p.requests != 1 || p.requested != exampleRepository() || p.when != instant(60) {
+			t.Fatalf("snapshot reads=%d key=%v at=%v, want one pinned lookup (see adrclause/README.md, adrclause/docs/rulings.md and docs/spec/adr-clauses-v1.md)", p.requests, p.requested, p.when)
+		}
+		if !reflect.DeepEqual(p.evidenceSnapshot, before.evidenceSnapshot) {
+			t.Fatal("Check mutated provider evidence")
+		}
+		return got
+	}
+	got := run(q)
+	q.Rulings = nil
+	plain := run(q)
+	rules := got
+	rules.Rulings = nil
+	if plain.Rulings != nil || !reflect.DeepEqual(rules, plain) {
+		t.Fatalf("ruling lookup changed the rule result or nil request produced rows: markers=%v/%v rows=%+v", rules.Markers, plain.Markers, plain.Rulings)
+	}
+	return got
+}
+
+func TestCheckRulingSnapshotParity(t *testing.T) {
+	t.Run("eligibility", func(t *testing.T) {
+		// Empty selection also yields no rows after a full projection.
+		// Check the decision to enter it separately from the result.
+		var absent *RulingRequest
+		empty := &RulingRequest{Issue: blockIssue, Decisions: []string{}}
+		full := &RulingRequest{Issue: blockIssue, Decisions: []string{"D89"}}
+		if absent.requested() || empty.requested() || !full.requested() {
+			t.Fatalf("ruling eligibility nil=%t empty=%t selected=%t", absent.requested(), empty.requested(), full.requested())
+		}
+	})
+	for _, name := range []string{"pass_fail", "missing_placement", "no_checks", "conflict", "blank_revision", "nil_request", "empty_decisions"} {
+		t.Run(name, func(t *testing.T) {
+			q := rulingQuery()
+			q.Paths = []string{db, queuePath, db}
+			q.Snapshot = instant(60).In(time.FixedZone("query", 3600))
+			q.Rulings.Decisions = []string{"D89", "D117", "D89"}
+			want := portableView()
+			deps := want.Clauses[store].Deviations
+			switch name {
+			case "blank_revision":
+				q.ArtifactRevision = ""
+				for i := range deps {
+					deps[i].ArtifactRevision = ""
+					deps[i].Resolution.Incomplete[Reason{"missing_artifact_revision", deps[i].ID}] = struct{}{}
+				}
+			case "no_checks":
+				// portableView already expects both missing_check causes.
+			default:
+				deps[0].Status, deps[0].Resolution = Resolved, Markers{}
+				deps[1].Status, deps[1].Resolution = Unresolved, Markers{}
+				switch name {
+				case "conflict":
+					deps[0].Status = ""
+					deps[0].Resolution = Markers{Conflict: ReasonSet{{"check_conflict", "ADR-001.import"}: {}}}
+				case "nil_request":
+					q.Rulings = nil
+				case "empty_decisions":
+					q.Rulings.Decisions = []string{}
+				}
+			}
+			for _, delivery := range []string{"original", "reverse", "redelivery"} {
+				t.Run(delivery, func(t *testing.T) {
+					got := checkRulingPair(t, q, func() *exampleProvider {
+						return combinedProvider(t, name, delivery)
+					})
+					if !got.Complete || got.blocked() || !got.Report.Valid || got.Archive.Revision != exampleCommit ||
+						got.ArtifactRevision != q.ArtifactRevision || len(got.Paths) != 2 {
+						t.Fatalf("rule result changed: complete=%t markers=%v paths=%d revisions=%q/%q", got.Complete, got.Markers, len(got.Paths), got.Archive.Revision, got.ArtifactRevision)
+					}
+					for id, s := range exampleStatements() {
+						checkProof(t, got.Authority[id], true, map[string]UseClass{putStatement(Catalog{}, s): Exact})
+					}
+					for _, path := range []string{db, queuePath} {
+						view := got.Paths[path]
+						if !reflect.DeepEqual(view, want) {
+							t.Fatalf("%s projection changed: store=%+v want departures=%+v (see adrclause/README.md and docs/spec/adr-clauses-v1.md)", path, view.Clauses[store], deps)
+						}
+					}
+					if name == "nil_request" || name == "empty_decisions" {
+						if got.Rulings != nil {
+							t.Fatalf("no decisions requested, got %#v", got.Rulings)
+						}
+						return
+					}
+					wantCombinedRulings(t, got.Rulings, name == "missing_placement")
+				})
+			}
+		})
+	}
+	testRulingQueryPaths(t)
+}
+
+func combinedProvider(t *testing.T, name, delivery string) *exampleProvider {
+	t.Helper()
+	p := rulingExample(t)
+	p.At = instant(60).In(time.FixedZone("provider", -3600))
+	_, other := claimFixture()
+	other.Path = queuePath
+	p.Rulings.Questions = append(p.Rulings.Questions, other)
+	if name == "missing_placement" {
+		p.Rulings.Placements = nil
+	}
+	pass := importPass()
+	pass.AsOf = pass.AsOf.In(time.FixedZone("observation", 7200))
+	retry := pass
+	retry.DeviationID, retry.ClosureCheck, retry.Verdict = "ADR-001.retry", "Verify retries persist queued records", checkFail
+	p.Checks = []checkObservation{pass, retry}
+	switch name {
+	case "no_checks":
+		p.Checks = nil
+	case "conflict":
+		fail := pass
+		fail.Verdict = checkFail
+		p.Checks = append(p.Checks, fail)
+	}
+	switch delivery {
+	case "reverse":
+		slices.Reverse(p.Checks)
+	case "redelivery":
+		p.Checks = append(p.Checks, p.Checks...)
+	}
+	return p
+}
+
+func wantCombinedRulings(t *testing.T, got []Ruling, missing bool) {
+	t.Helper()
+	cite := captainCitation()
+	claim, _ := claimFixture()
+	var want []Ruling
+	for _, path := range []string{db, queuePath} {
+		lead := Ruling{Path: path, Issue: blockIssue, Decision: "D117", VerifyPlacement: true,
+			Markers: Markers{Incomplete: ReasonSet{{"missing_ruling", "D117"}: {}}}}
+		row := Ruling{Path: path, Issue: blockIssue, Decision: "D89"}
+		if missing {
+			row.VerifyPlacement = true
+			row.Incomplete = ReasonSet{{"missing_placement", "D89"}: {}}
+		} else {
+			row.Citation = &cite
+			row.Claims = []RulingClaim{{Passage: claim.Passage, BlockScope: claim.BlockScope, Scope: claim.Scope,
+				Question: "records", Answer: "retain", InScope: true, Effective: true}}
+		}
+		want = append(want, lead, row)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("want one D117 lead and one D89 row per path (missing placement=%t), got %+v", missing, got)
+	}
+}
+
+func testRulingQueryPaths(t *testing.T) {
+	provider := func() *exampleProvider { return rulingExample(t) }
+	t.Run("empty_query", func(t *testing.T) {
+		q := rulingQuery()
+		q.Paths = nil
+		r := checkRulingPair(t, q, provider)
+		if r.Complete || !maps.Equal(r.Incomplete, ReasonSet{{"empty_query", ""}: {}}) || len(r.Paths) != 0 || len(r.Rulings) != 0 {
+			t.Fatalf("empty path query: markers=%v rows=%+v", r.Markers, r.Rulings)
+		}
+	})
+	t.Run("invalid_path", func(t *testing.T) {
+		const path = "src/./db.go"
+		q := rulingQuery()
+		q.Paths = []string{path}
+		r := checkRulingPair(t, q, provider)
+		want := ReasonSet{{"invalid_path", path}: {}}
+		if r.Complete || r.Paths[path].Complete || !maps.Equal(r.Incomplete, want) || !maps.Equal(r.Paths[path].Incomplete, want) ||
+			len(r.Rulings) != 1 || r.Rulings[0].Path != path || len(r.Rulings[0].Claims) != 1 {
+			t.Fatalf("invalid path lost markers or ruling: markers=%v rows=%+v", r.Markers, r.Rulings)
+		}
+		c := r.Rulings[0].Claims[0]
+		if c.Effective || c.InScope || !maps.Equal(c.Incomplete, ReasonSet{{"invalid_path", "D89"}: {}}) {
+			t.Fatalf("invalid path applied claim or lost cause: %+v", c)
+		}
+	})
 }
