@@ -82,6 +82,8 @@ func TestRulingBlock(t *testing.T) {
 		{"empty", "", blockTitle, "  \t", "", "D89", "2026-12-11"},
 		{"unicode_space", "", blockTitle, "\u00a0", "", "D89", "2026-12-11"},
 		{"only_quote", "", blockTitle, "> Rule.", "", "D89", "2026-12-11"},
+		{"only_lazy_quote", "", blockTitle, "> Example:\nChoose option 2.", "", "D89", "2026-12-11"},
+		{"comment_heading", "<!--\n", blockTitle, "Rule.\n-->", "", "D89", "2026-12-11"},
 		{"only_list_quote", "", blockTitle, "- “Rule.”!", "", "D89", "2026-12-11"},
 		{"only_list_code", "", blockTitle, "1. `Rule.`", "", "D89", "2026-12-11"},
 		{"only_inline", "", blockTitle, "“Rule.”", "", "D89", "2026-12-11"},
@@ -107,7 +109,8 @@ func TestRulingBlock(t *testing.T) {
 			literal := tc.title + "\n" + tc.content
 			line := 1 + strings.Count(tc.prefix, "\n")
 			body.Body = tc.prefix + literal + tc.suffix
-			p.Passage = rulingPassage{len(tc.prefix), len(tc.prefix) + len(literal), Span{line, line + 1}, literal}
+			last := line + strings.Count(strings.TrimSuffix(literal, "\n"), "\n")
+			p.Passage = rulingPassage{len(tc.prefix), len(tc.prefix) + len(literal), Span{line, last}, literal}
 			body.LastChange = map[rulingPassage]string{p.Passage: "placed"}
 			p.Decision, p.Date = tc.decision, tc.date
 			if tc.name == "option_syntax" {
@@ -118,7 +121,7 @@ func TestRulingBlock(t *testing.T) {
 				t.Fatal("undated title accepted by heading grammar")
 			}
 			if got := scanRulingBlocks(body.Body); len(got) != 0 {
-				t.Fatalf("spurious block %q", got[0].Quote)
+				t.Fatalf("spurious block %q (see docs/rulings.md)", got[0].Quote)
 			}
 			wantPlacementGap(t, body, p, "placement_location")
 		})
@@ -188,12 +191,49 @@ var rulingProseCases = []struct {
 	{"list_tab_break", "- Keep. `\n\t***\n  `2`", 59, 4, false},
 	{"tab_marker_break", "-\tKeep. `\n      ***\n  `2`", 64, 4, false},
 	{"tab_overindent", "- Keep. `\n\t  ***\n2`", 58, 4, false},
-	{"nested_peer", "Keep.\n- Example: pick\n  - Use 2.", 71, 4, true},
+	{"nested_peer", "Keep.\n- Example: pick\n  - Use 2.", 71, 4, false},
 	{"example_crlf", "Keep.\nExample: choose No.\r\n2.", 68, 4, false},
 	{"number_decision", "Keep.\nChoose option No. 2.", 65, 3, true},
 	{"after_wrapped", "Keep.\nExample: pick\noption 2. Choose: 2.", 79, 4, true},
 	{"peer_item", "Example: pick\n- Choose: 2.", 65, 3, true},
-	{"nested_item", "Keep.\n- Example: pick\n  - Choose: 2.", 75, 4, true},
+	{"nested_item", "Keep.\n- Example: pick\n  - Choose: 2.", 75, 4, false},
+	{"item_wrapped_label", "- Keep.\n    Example: pick\n  option 2.", 76, 4, false},
+	{"item_after_label", "- Keep.\n    Example: pick\n  option 1. Choose: 2.", 87, 4, true},
+	{"item_code_indent", "- Keep.\n      Choose: 2.", 63, 3, false},
+	{"nested_break", "- Keep. `\n    - Child\n      ***\n`2`", 74, 5, false},
+	{"child_break", "- Keep.\n    - Child `\n      ***\n`2`", 74, 5, false},
+	{"deep_marker_code", "- Keep. `\n      - Child\n2`", 65, 4, false},
+	{"nested_fence", "- Keep.\n    - ~~~\nChoose: 2.\n~~~", 67, 4, false},
+	{"bare_child", "Keep.\n- Example:\n  - Choose: 2.", 70, 4, false},
+	{"indent_child", "Keep.\n- Example:\n    - Choose: 2.", 72, 4, false},
+	{"bare_blank", "Keep.\nExample:\n\nChoose: 2.", 65, 5, false},
+	{"after_partial_blank", "Keep.\nExample: pick\n\nChoose option 2.", 76, 5, true},
+	{"empty_item", "Keep.\n- \n\n    Choose: 2.", 63, 5, false},
+	{"bare_blank_child", "Keep.\n- Example:\n\n  - Choose: 2.", 71, 5, false},
+	{"after_bare_blank", "Keep.\nExample:\n\nChoose: 1. Choose: 2.", 76, 5, true},
+	{"wide_parent", "Keep.\n10. Example:\n    - Choose: 2.", 74, 4, false},
+	{"fresh_peer", "Keep.\n10. Example:\n  - Choose: 2.", 72, 4, true},
+	{"bare_peer", "Keep.\n- Example:\n- Choose: 2.", 68, 4, true},
+	{"deep_peer", "- Keep.\n    - Example:\n    - Choose: 2.", 78, 4, true},
+	{"after_child", "Keep.\n- Example:\n  - Choose: 1.\n- Choose: 2.", 83, 5, true},
+	{"completed_parent", "Keep.\n- Example: pick 1.\n  - Choose: 2.", 78, 4, true},
+	{"lazy_quote", "Keep.\n> Example:\nChoose option 2.", 72, 4, false},
+	{"after_blockquote", "> Example:\nChoose option 1.\n\nChoose option 2.", 84, 5, true},
+	{"quote_peer", "> Example:\n- Choose: 2.", 62, 3, true},
+	{"quote_break", "> Example:\n***\nChoose: 2.", 64, 4, true},
+	{"comment", "Keep.\n<!-- Choose option 2. -->", 66, 3, false},
+	{"multiline_comment", "Keep.\n<!--\nChoose option 2.\n-->", 66, 4, false},
+	{"comment_split", "Keep.\n<!--\n## Constraints (Captain D117 B, 2026-12-12)\n-->\nChoose: 2.", 108, 6, true},
+	{"open_comment", "Keep.\n<!--\nChoose: 2.", 60, 4, false},
+	{"short_comment", "Keep.\n<!--> Choose: 2.", 61, 3, false},
+	{"blank_in_comment", "Keep.\n<!--\n\nChoose: 2.", 61, 5, false},
+	{"inline_comment", "Keep. <!-- Choose: 2. -->", 60, 2, false},
+	{"second_comment", "Keep. <!-- one --> <!-- Choose: 2. -->", 73, 2, false},
+	{"comment_suffix", "Keep. <!-- Choose: 1. --> Choose: 2.", 75, 2, true},
+	{"after_inline_comment", "Keep.\n<!-- Choose: 1. --> Choose: 2.", 75, 3, true},
+	{"after_comment", "Keep.\n<!--\nChoose: 1.\n-->\nChoose: 2.", 75, 6, true},
+	{"comment_fence", "Keep.\n<!--\n~~~\n-->\nChoose: 2.", 68, 6, true},
+	{"fenced_comment", "Keep.\n~~~\n<!--\n~~~\nChoose: 2.", 68, 6, true},
 	{"after_blank", "Example: pick\n\nChoose: 2.", 64, 4, true},
 	{"after_break", "Example: pick\n***\nChoose: 2.", 67, 4, true},
 	{"before_inline", "Keep.\nChoose: 2 `x`", 55, 3, true},
@@ -211,16 +251,16 @@ func testNumericSelections(t *testing.T) {
 			p.Choice = rulingChoice{true, []string{"1", "2"}, []rulingPassage{{tc.start, tc.start + 1, Span{tc.line, tc.line}, "2"}}}
 			blocks := scanRulingBlocks(body.Body)
 			if len(blocks) != 1 {
-				t.Fatalf("expected one live block, got %d", len(blocks))
+				t.Fatalf("expected one live block, got %d (see docs/rulings.md)", len(blocks))
 			}
 			option, reason := rulingSelection(blocks[0], p.Choice)
 			pin, gap := pinPlacement(body, p, instant(0))
 			if tc.visible {
 				if option != "2" || reason != "" || gap != "" || pin.Option != "2" || pin.Block.rulingPassage != p.Passage {
-					t.Fatalf("visible selection %q (%s), pin %q (%s)", option, reason, pin.Option, gap)
+					t.Fatalf("visible selection %q (%s), pin %q (%s) (see docs/rulings.md)", option, reason, pin.Option, gap)
 				}
 			} else if option != "" || reason != "selection_not_literal" || pin != (pinnedPlacement{}) || gap != "selection_not_literal" {
-				t.Fatalf("opaque selection %q (%s), pin %q (%s)", option, reason, pin.Option, gap)
+				t.Fatalf("opaque selection %q (%s), pin %q (%s) (see docs/rulings.md)", option, reason, pin.Option, gap)
 			}
 		})
 	}

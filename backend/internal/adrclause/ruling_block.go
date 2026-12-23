@@ -1,6 +1,7 @@
 package adrclause
 
 import (
+	"bytes"
 	"regexp"
 	"slices"
 	"strings"
@@ -38,7 +39,6 @@ const rulingItems = `(?:(?:[-*+]|[0-9]+[.)]|[A-Za-z]\)|\[[ xX]\])[ \t]+)+`
 var (
 	rulingTitle        = regexp.MustCompile(`^Constraints \(Captain (D[1-9][0-9]*)(?: ([A-Za-z0-9]+))?, ([0-9]{4}-[0-9]{2}-[0-9]{2})\)$`)
 	rulingToken        = regexp.MustCompile(`\b[A-Za-z0-9]+\b`)
-	rulingIndent       = regexp.MustCompile(`^(?: {4}| {0,3}\t)`)
 	rulingMarkers      = regexp.MustCompile(`^` + rulingItems)
 	rulingBreak        = regexp.MustCompile(`^(?:` + rulingItems + `)?(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$`)
 	rulingStop         = regexp.MustCompile(`[.!?;](?:\*\*)?$`)
@@ -46,15 +46,17 @@ var (
 	rulingDecision     = regexp.MustCompile(`(?i)^(?:\*\*)?(?:choose|select|decision|decided|scope)(?:\*\*)?:`)
 )
 
-// Pair inline delimiters only within one paragraph or item. Keep indented
-// continuation bytes for pairing, but never cite them as standalone prose.
+type rulingExampleState struct{ active, bare bool }
+
+// Pair inline delimiters only within one paragraph or item. Measure code
+// indentation from the item's content column, even for a wrapped label.
 // The mask can hide newlines, so advance by the original line lengths.
-func maskRulingParagraph(dst []byte, text string) {
+func maskRulingParagraph(dst []byte, text string, itemIndent int, pending rulingExampleState) rulingExampleState {
+	example, bare := pending.active, pending.bare
 	prose := masked(text)
-	example, bare := false, false
 	for line := range strings.SplitAfterSeq(text, "\n") {
-		if !rulingIndent.MatchString(line) {
-			left := strings.TrimLeft(line, " ")
+		left := strings.TrimLeft(line, " \t")
+		if rulingColumns(line[:len(line)-len(left)]) <= itemIndent+3 {
 			start := len(line) - len(left) + len(rulingMarkers.FindString(left))
 			clean := prose[start:len(line)]
 			// Advance even over hidden occurrences of repeated statements.
@@ -75,6 +77,31 @@ func maskRulingParagraph(dst []byte, text string) {
 		}
 		dst, prose = dst[len(line):], prose[len(line):]
 	}
+	return rulingExampleState{example, example && bare}
+}
+
+// Hide comments before recognizing headings or pairing inline delimiters.
+// As with inline code, a sentinel keeps a leading span from adding indent.
+func maskRulingComments(line []byte, inside bool) bool {
+	for len(line) > 0 {
+		start := 0
+		if !inside {
+			i := bytes.Index(line, []byte("<!--"))
+			if i < 0 {
+				break
+			}
+			line, start = line[i:], 4
+		}
+		end := bytes.Index(line[start:], []byte("-->"))
+		if end < 0 {
+			hide(line, 1)
+			return true
+		}
+		end += start + 3
+		hide(line[:end], 1)
+		line, inside = line[end:], false
+	}
+	return inside
 }
 
 // Count the indentation and item prefixes in columns, keeping the actual
@@ -98,15 +125,19 @@ func scanRulingBlocks(body string) []rulingBlock {
 	var open [7]*rulingBlock
 	var fence string
 	var example int
+	var comment, quoted bool
+	var label rulingExampleState
+	source := []byte(body)
 	prose := []byte(strings.Repeat(" ", len(body)))
 	paragraph := -1
 	itemIndent := 0
-	flush := func(end int) {
+	flush := func(end int) rulingExampleState {
 		if paragraph >= 0 {
-			maskRulingParagraph(prose[paragraph:end], body[paragraph:end])
-			paragraph = -1
-			itemIndent = 0
+			label = maskRulingParagraph(prose[paragraph:end], string(source[paragraph:end]), itemIndent, label)
 		}
+		prev := label
+		paragraph, itemIndent, quoted, label = -1, 0, false, rulingExampleState{}
+		return prev
 	}
 	// Track real levels, including skipped levels and nested rulings.
 	closeSections := func(level, offset, line int) {
@@ -131,15 +162,22 @@ func scanRulingBlocks(body string) []rulingBlock {
 	offset, line := 0, 1
 	for offset < len(body) {
 		raw, _, _ := strings.Cut(body[offset:], "\n")
-		text := strings.TrimSuffix(raw, "\r")
+		row := source[offset : offset+len(raw)]
+		if fence == "" {
+			comment = maskRulingComments(row, comment)
+		}
+		text := strings.TrimSuffix(string(row), "\r")
 		left := strings.TrimLeft(text, " \t")
 		// Recognize block boundaries before pairing quotations or code.
 		// A break takes precedence over apparent bullets such as "* * *".
 		indent := len(text) - len(left)
+		columns := rulingColumns(text[:indent])
 		marker := rulingMarkers.FindString(left)
+		within := columns <= itemIndent+3
+		item := marker != "" && within
 		content := left[len(marker):]
 		m, h := fenceRE.FindStringSubmatch(text), headingRE.FindStringSubmatch(text)
-		if fence == "" && marker != "" && !rulingIndent.MatchString(text) {
+		if fence == "" && item {
 			m = fenceRE.FindStringSubmatch(content)
 		}
 		switch {
@@ -173,16 +211,27 @@ func scanRulingBlocks(body string) []rulingBlock {
 					}
 				}
 			}
-		case example != 0 || left == "" || strings.HasPrefix(content, ">"):
+		case example != 0 || within && rulingBreak.MatchString(left):
 			flush(offset)
-		case rulingColumns(text[:indent]) <= itemIndent+3 && rulingBreak.MatchString(left):
+		case left == "":
+			parent := itemIndent
+			if prev := flush(offset); prev.bare {
+				label, itemIndent = prev, parent
+			}
+		case strings.HasPrefix(content, ">"):
 			flush(offset)
-		case marker != "" && !rulingIndent.MatchString(text):
-			flush(offset)
+			quoted = true
+		case item:
+			// A child starts fresh inline pairing but inherits an unfinished
+			// example. A marker before the content column starts a peer.
+			child := itemIndent > 0 && columns >= itemIndent
+			prev := flush(offset)
+			if child {
+				label = prev
+			}
 			paragraph, itemIndent = offset, rulingColumns(text[:indent+len(marker)])
-		// Indentation can continue a paragraph, but leading code cannot
-		// supply a delimiter to the next paragraph.
-		case paragraph < 0 && !rulingIndent.MatchString(text):
+		// Unmarked soft wraps continue a block quote until a block boundary.
+		case !quoted && paragraph < 0 && within:
 			paragraph = offset
 		}
 		offset = min(len(body), offset+len(raw)+1)

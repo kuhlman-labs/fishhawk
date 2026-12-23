@@ -91,19 +91,30 @@ an optional alphanumeric option and an ISO calendar date. A nested ruling
 owns its own prose. The enclosing quotation keeps the original bytes.
 
 One visibility mask covers selections, claims and both scope passages.
-It excludes headings, example sections, quoted material, fenced and
-indented code, inline code and list markers. Soft wraps and indented
-continuations may pair inline delimiters within an item. A blank line,
-new item or thematic break ends that pairing. A break uses at least three
-matching stars, hyphens or underscores, optionally spaced, with up to
-three columns of indentation relative to the supported container.
+It excludes headings, example sections, quotations, fenced and indented
+code, inline code and list markers. A block quote includes unmarked
+continuation lines until a blank line or a new block such as a list item,
+heading, fence or thematic break. HTML comments outside fences hide
+everything from `<!--` through `-->` or the end of the body, including
+headings. Prose after the closing delimiter can supply evidence.
+
+Soft wraps and indented continuations may pair inline delimiters within
+an item. A blank line, new item or thematic break ends that pairing.
+Measure indentation from the current item's content column, including
+in nested lists. Item markers and breaks allow up to three extra columns.
+A break uses at least three matching stars, hyphens or underscores,
+optionally spaced.
 
 This scanner recognizes a limited set of labels and punctuation.
 `Example: Choose option No. 2.` and `Example: pick` continued by
-`option 2.` supply no selection. A bare example label owns its next
-statement. Use a separate paragraph or a new list item for a decision
-when the end of an example is uncertain. Ordinary `Choose option No. 2.`
-can support a selection with independent evidence for the exact token.
+`option 2.` supply no selection. A child marker at or beyond the item's
+content column continues an unfinished example. A marker before that
+column starts an independent peer. A blank line ends an example with
+content. A bare `Example:` still owns the next statement across a blank
+line or in a child item. A completed example can be followed by a real
+decision in the same paragraph.
+Ordinary `Choose option No. 2.` can support a selection with independent
+evidence for the exact token.
 
 ## Reading claims and local reasons
 
