@@ -136,7 +136,9 @@ in inline, fenced or leading indented code cannot start a comment.
 This holds inside example sections too, so an inert opener cannot hide
 the next live heading. A comment hides everything through `-->` or the
 end of the body, including headings and backticks.
-Prose after the closing delimiter can supply evidence.
+Prose after the closing delimiter follows the same example rules as
+other prose. In `Keep. <!-- note --> Example: Choose: 2.` the label
+still hides the choice.
 
 Soft wraps and indented continuations may pair inline delimiters within
 an item. A blank line, new item, thematic break, equals-sign underline
@@ -170,6 +172,10 @@ column starts an independent peer. A blank line ends an example with
 content. A bare `Example:` in a paragraph owns the next statement even
 when it starts a top-level list, with or without a blank line. A bare
 label inside a list owns a child item but leaves a peer independent.
+Comments preserve both bare labels and unfinished examples. Repeated
+comments, blank lines inside a comment and lines of masked text alone
+cannot supply the next statement. For example, after a bare label,
+`<!-- note --> Choose: 1. Choose: 2.` leaves only the second choice live.
 A real decision can follow a completed example in the same paragraph or
 in a fresh list item.
 Ordinary `Choose option No. 2.` can support a selection with independent

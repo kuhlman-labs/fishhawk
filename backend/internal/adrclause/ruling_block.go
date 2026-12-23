@@ -47,24 +47,31 @@ var (
 	rulingStop         = regexp.MustCompile(`[.!?;](?:\*\*)?$`)
 	rulingAbbreviation = regexp.MustCompile(`(?i)\b(?:nos?|fig|e\.g|i\.e|vs)\.(?:\*\*)?$`)
 	rulingDecision     = regexp.MustCompile(`(?i)^(?:\*\*)?(?:choose|select|decision|decided|scope)(?:\*\*)?:`)
+	rulingPadding      = strings.NewReplacer("\x01", " ", "\x02", " ")
 )
 
-type rulingExampleState struct{ active, bare bool }
+type rulingExampleState struct {
+	active, bare bool
+	owner        int // Content column of the last statement, across masked lines.
+}
 
 // Pair inline delimiters only within one paragraph or item. Measure code
 // indentation from the item's content column, even for a wrapped label.
 // The mask can hide newlines, so advance by the original line lengths.
 func maskRulingParagraph(dst []byte, text string, itemIndent int, pending rulingExampleState) rulingExampleState {
-	example, bare := pending.active, pending.bare
-	prose := masked(text)
-	for line := range strings.SplitAfterSeq(text, "\n") {
+	example, bare, owner := pending.active, pending.bare, pending.owner
+	// Keep sentinels for indentation, then treat them as byte-wide spaces
+	// for statement boundaries and labels. Only dst belongs to this paragraph.
+	prose := rulingPadding.Replace(masked(text))
+	for line := range strings.SplitAfterSeq(text[:len(dst)], "\n") {
 		left := strings.TrimLeft(line, " \t")
 		if rulingColumns(0, line[:len(line)-len(left)]) <= itemIndent+3 {
 			start := len(line) - len(left) + len(rulingMarkers.FindString(left))
-			clean := prose[start:len(line)]
+			clean := strings.TrimSpace(prose[start:len(line)])
 			// Advance even over hidden occurrences of repeated statements.
 			for _, s := range statements(clean, clean, 1) {
 				start += strings.Index(prose[start:len(line)], s.raw)
+				owner = itemIndent
 				// Only a fresh, unindented label can interrupt a wrapped
 				// example. A bare example label still owns its payload.
 				example = s.example() || example && (bare || start != 0 || !rulingDecision.MatchString(s.raw))
@@ -80,13 +87,13 @@ func maskRulingParagraph(dst []byte, text string, itemIndent int, pending ruling
 		}
 		dst, prose = dst[len(line):], prose[len(line):]
 	}
-	return rulingExampleState{example, example && bare}
+	return rulingExampleState{example, example && bare, owner}
 }
 
 // Resolve the first opener in each inline run. Backticks in a real comment
 // cannot start code, and a matched code span can contain a literal <!--.
-// Report whether a comment extends past the tentative block boundary.
-func maskRulingComments(source []byte, end int) bool {
+// Report how far a comment extends past the tentative block boundary.
+func maskRulingComments(source []byte, end int) int {
 	runs := rulingDelimiter.FindAllIndex(source[:end], -1)
 	// Replace each tick run's end with its equal-width closer's end
 	// (zero if unmatched). Keep the original ends of comment openers.
@@ -121,7 +128,7 @@ func maskRulingComments(source []byte, end int) bool {
 			}
 		}
 	}
-	return skip > end
+	return max(0, skip-end)
 }
 
 // Count the indentation and item prefixes in columns, keeping the actual
@@ -155,10 +162,11 @@ func scanRulingBlocks(body string) []rulingBlock {
 	prose := []byte(strings.Repeat(" ", len(body)))
 	paragraph := -1
 	paragraphIndent := 0
+	offset, line := 0, 1
 	flush := func(end int) rulingExampleState {
 		// Track block structure inside examples, but never emit their prose.
 		if paragraph >= 0 && example == 0 {
-			label = maskRulingParagraph(prose[paragraph:end], string(source[paragraph:end]), paragraphIndent, label)
+			label = maskRulingParagraph(prose[paragraph:offset], string(source[paragraph:end]), paragraphIndent, label)
 		}
 		prev := label
 		paragraph, quoted, label = -1, false, rulingExampleState{}
@@ -184,7 +192,6 @@ func scanRulingBlocks(body string) []rulingBlock {
 		slices.Reverse(blocks[first:]) // Preserve heading order for simultaneous closes.
 	}
 
-	offset, line := 0, 1
 	for offset < len(body) {
 		raw, _, _ := strings.Cut(body[offset:], "\n")
 		row := source[offset : offset+len(raw)]
@@ -239,9 +246,14 @@ func scanRulingBlocks(body string) []rulingBlock {
 		if boundary {
 			// Resolve the preceding inline run before acting on a possible
 			// boundary. A spanning comment can hide this very row.
-			spans := maskRulingComments(source[inline:], offset-inline)
+			covered := maskRulingComments(source[inline:], offset-inline)
 			inline = offset
-			if spans {
+			if covered > 0 {
+				// Blank lines inside the comment cannot end an example.
+				// Revisit the final line for any visible suffix.
+				hidden := body[offset : offset+covered]
+				line += strings.Count(hidden, "\n")
+				offset += strings.LastIndexByte(hidden, '\n') + 1
 				continue
 			}
 		}
@@ -293,10 +305,10 @@ func scanRulingBlocks(body string) []rulingBlock {
 		case comment:
 			// Keep a possible code payload before the opener opaque,
 			// even if its apparent closer is inside this comment line.
-			// Start fresh for any live suffix after the real close.
+			// The head is lookahead for pairing only. Carry the example
+			// and its owning item into the fresh run after the close.
 			head, _, _ := strings.Cut(text, "-->")
-			flush(offset + len(head))
-			clear(prose[offset : offset+len(head)])
+			label = flush(offset + len(head))
 			paragraph, paragraphIndent = offset, parent
 		case left == "":
 			if prev := flush(offset); prev.bare {
@@ -305,8 +317,8 @@ func scanRulingBlocks(body string) []rulingBlock {
 		case item:
 			// A paragraph's bare label owns the first list item. Within
 			// a list only children inherit an unfinished example.
-			parent := paragraphIndent
 			prev := flush(offset)
+			parent := prev.owner
 			if (parent > 0 && columns >= parent) || (parent == 0 && prev.bare) {
 				label = prev
 			}
