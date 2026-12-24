@@ -648,27 +648,36 @@ import "sort"
 // them. They are INTERNAL, not issue-comment surfaces. The production writers
 // are the captain-request routes (backend/internal/server/captain_request*.go,
 // #5934) and the retirement evaluator (#5935). The generic GET /v0/audit
-// feed's ONE captain-request control is #5936's containment
-// (server/captainrequest_audit.go), applied for EVERY caller: no withhold is
-// stacked on it, so agent and run-bound readers see ENVELOPED entries (the
-// reference members plus the whole stored payload inside the CAPTAIN REQUEST
-// envelope), never a question, detail, command or note as a structured
-// member (Captain ruling D27 A, K3). The envelope covers injection, not
-// confidentiality: a run-bound read:audit token can read its account's
-// enveloped entries for other repositories and runs. That agent-feed control
-// is INTERIM under ADR-106; absorbing the wider isAgentSubject audience into
-// E89 #4537's per-category registry needs an agent-reader readability
-// dimension, which needs an ADR-106 amendment. The compliance export refuses
-// every agent identity (#6009).
+// feed applies two captain-request controls (server/reads.go,
+// server/captainrequest_audit.go). First, a caller without read:audit
+// (anonymous callers and bearers lacking it) sees NO captain_request_* entry,
+// category-named reads included (withholdRestrictedAuditWithoutScope; Captain
+// ruling 2026-12-24, option A). Second, #5936's containment envelopes every
+// entry for every caller that passes that check, so agent and run-bound
+// readers holding read:audit see ENVELOPED entries (the reference members
+// plus the whole stored payload inside the CAPTAIN REQUEST envelope), never a
+// question, detail, command or note as a structured member (Captain ruling
+// D27 A, K3). Such a caller, run-bound included, sees the enveloped entries of
+// its account plus untenanted ones; an untenanted caller is not
+// account-filtered. The envelope covers injection, not confidentiality. That
+// agent-feed posture is INTERIM under ADR-106; absorbing the wider
+// isAgentSubject audience into E89 #4537's per-category registry needs an
+// agent-reader readability dimension, which needs an ADR-106 amendment. The
+// compliance export refuses every agent identity (#6009).
 // #5934 added captain_request_refused: one row per refusal the captain-request
 // route guards serve to an ineligible identity (run-bound, first-officer seat,
 // watch seat, host dispatcher, or an operator agent on answer and dismiss).
 // GLOBAL chain, in the caller's account, actor kind agent. It is NOT in
 // captainrequest.AllCategories, so the Desk fold, rebuild and containment
-// never read it. Its classification is run-bound READABLE (payload:
+// never read it; the read:audit withhold above does cover it. Its
+// classification is run-bound READABLE to read:audit callers (payload:
 // refused_actor, code, method, fixed verb label; no request text, no other run
-// id), INTERIM under ADR-106 (E89 #4537 absorbs it). Rows are not deduplicated:
-// each repeated refused call appends one (a named residual, beside #6010).
+// id). The row's actor_subject names the refused identity, which for a
+// run-bound token is that run's id, so a run-bound read:audit reader in the
+// same account can read another run's id there (the payload carries none; the
+// sibling crew_escalation_decision_refused records the same subject). INTERIM
+// under ADR-106 (E89 #4537 absorbs it). Rows are not deduplicated: each
+// repeated refused call appends one (a named residual, beside #6010).
 //
 // plan_defect (ADR-165 D1, #6241) is internal evidence. The ordinary
 // feeds withhold it from run-bound subjects, watch seats and callers
@@ -737,7 +746,7 @@ var KnownCategories = map[string]struct{}{
 	"captain_request_answered":                {},
 	"captain_request_dismissed":               {},
 	"captain_request_raised":                  {},
-	"captain_request_refused":                 {}, // #5934 (ADR-159 D2, D3): a refusal served by the captain-request route guards (server/captain_request*.go) to a run-bound, first-officer-seat, watch-seat or host-dispatcher identity, or an operator agent on answer and dismiss — INTERNAL, not an issue-comment surface; GLOBAL chain, actor kind agent; run-bound READABLE (payload: refused_actor, code, method, fixed verb label; no request text, no other run id); not a captainrequest.AllCategories member; interim ADR-106 (E89 #4537)
+	"captain_request_refused":                 {}, // #5934 (ADR-159 D2, D3): a refusal served by the captain-request route guards (server/captain_request*.go) to a run-bound, first-officer-seat, watch-seat or host-dispatcher identity, or an operator agent on answer and dismiss — INTERNAL, not an issue-comment surface; GLOBAL chain, actor kind agent; withheld from callers without read:audit; run-bound READABLE (payload: refused_actor, code, method, fixed verb label; no request text, no other run id); the actor_subject names the refused identity, for a run-bound token that run's id; not a captainrequest.AllCategories member; interim ADR-106 (E89 #4537)
 	"captain_request_retired":                 {},
 	"captain_request_withdrawn":               {},
 	"child_dispatch_awaiting_operator":        {}, // #5497: stall-watch page for a dispatchable decomposition child nobody dispatched (server/stall_watch_children.go) — pings-only page-class marker

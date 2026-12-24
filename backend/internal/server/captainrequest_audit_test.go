@@ -79,8 +79,10 @@ func probeInsideEnvelope(s, probe string) (int, bool) {
 
 // TestListGlobalAudit_CaptainRequestPayloadsContained: GET /v0/audit returns
 // every captain_request_* payload as captainrequest.ContainAuditPayload's
-// shape, for a run-bound MCP identity, an operator-agent bearer, a
-// human-bound bearer and an admin Web UI session, and for a category-named
+// shape, for a run-bound MCP identity, an operator-agent bearer and a
+// human-bound bearer, each holding read:audit (a caller without it sees no
+// captain-request entry at all: TestCaptainRequestAuditFeed_NoReadAuditSeesNone
+// in captain_request_pg_test.go), and an admin Web UI session, and for a category-named
 // read whose fake honours p.Category (C7). Every probe occurs in its entry's
 // captain_request member at least once (C4) and only inside the envelope; no
 // probe appears anywhere else in the body; the unrelated entry's payload is
@@ -89,9 +91,9 @@ func probeInsideEnvelope(s, probe string) (int, bool) {
 // call in reads.go (V4, every identity red); contain in place (the
 // stored-entry assertion red, because the fake hands back the same pointers).
 func TestListGlobalAudit_CaptainRequestPayloadsContained(t *testing.T) {
-	runBound := Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok-run"}
+	runBound := Identity{Subject: "mcp:run:" + uuid.NewString(), TokenID: "tok-run", Scopes: []string{"read:audit"}}
 	operatorAgent := Identity{Subject: "operator-agent/v1/brett", TokenID: "tok-op", Scopes: []string{"read:audit"}}
-	humanBearer := Identity{Subject: "github:op", TokenID: "tok-human", AuthMethod: "static"}
+	humanBearer := Identity{Subject: "github:op", TokenID: "tok-human", AuthMethod: "static", Scopes: []string{"read:audit"}}
 	session := memberIdentity()
 
 	cases := []struct {

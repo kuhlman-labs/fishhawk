@@ -9,9 +9,11 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/delegationconfirm"
 )
 
 // These are the captain-request cross-layer contract tests (#5934 plan steps
@@ -277,9 +279,14 @@ func (f *crPG) snapshot(t *testing.T, runID uuid.UUID) crSnapshot {
 // The observable (approval condition D11) is the run row, its stages (the
 // plan gate awaiting approval), approvals and concerns, the delegation read
 // and the run-scoped chain length, compared before and after; the global
-// chain gains exactly one captain_request_answered entry.
+// chain gains exactly one captain_request_answered entry. The fixture seeds
+// one approval row and one delegation confirmation (the real
+// delegationconfirm.Store, by the sitting captain) and asserts both are
+// present before the answer, so neither leg compares empty to empty.
 func TestCaptainRequestAnswer_LeavesRunGateConcernDelegationUnchanged(t *testing.T) {
-	f := newCRPG(t, captainrequest.Limits{}, nil)
+	f := newCRPG(t, captainrequest.Limits{}, nil, func(c *Config, pool *pgxpool.Pool) {
+		c.DelegationConfirmStore = delegationconfirm.NewStore(pool)
+	})
 	ctx := context.Background()
 	runID, stageID := uuid.New(), uuid.New()
 	if _, err := f.pool.Exec(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, account_id, workflow_spec)
@@ -296,6 +303,20 @@ func TestCaptainRequestAnswer_LeavesRunGateConcernDelegationUnchanged(t *testing
 	}); err != nil {
 		t.Fatalf("seed concern: %v", err)
 	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO approvals (id, stage_id, approver_subject, decision, surface)
+		VALUES ($1, $2, 'github:carol', 'approve', 'api')`, uuid.New(), stageID); err != nil {
+		t.Fatalf("seed approval: %v", err)
+	}
+	f.seatCaptain(t, crRepo, "github:alice")
+	confirm := httptest.NewRequest(http.MethodPost, "/v0/repos/acme/app/delegation/confirm",
+		strings.NewReader(confirmBody("ship", hashOfWorkflow(t, confirmSpecA, "ship"))))
+	confirm.SetPathValue("owner", "acme")
+	confirm.SetPathValue("name", "app")
+	cw := httptest.NewRecorder()
+	f.srv.handleDelegationConfirm(cw, withIdentity(confirm, f.session("github:alice")))
+	if cw.Code != http.StatusOK {
+		t.Fatalf("seed delegation confirmation = %d %s", cw.Code, cw.Body.String())
+	}
 	body := `{"kind":"decision","repository":"` + crRepo + `","question":"Proceed?",` +
 		`"options":[{"label":"Ship it","recommended":true},{"label":"Hold"}],` +
 		`"blocks":[{"kind":"run","ref":"` + runID.String() + `"}]}`
@@ -308,6 +329,10 @@ func TestCaptainRequestAnswer_LeavesRunGateConcernDelegationUnchanged(t *testing
 	before := f.snapshot(t, runID)
 	if !strings.Contains(before.stages, `"awaiting_approval"`) || before.concerns == "[]" {
 		t.Fatalf("fixture lacks the gate or the concern: stages %s concerns %s", before.stages, before.concerns)
+	}
+	if !strings.Contains(before.approvals, `"github:carol"`) ||
+		!strings.Contains(before.delegation, `"status":"`+delegationconfirm.StatusConfirmed+`"`) {
+		t.Fatalf("fixture lacks the approval or the delegation confirmation: approvals %s delegation %s", before.approvals, before.delegation)
 	}
 	total, answered := f.total(t), f.count(t, captainrequest.CategoryAnswered)
 
