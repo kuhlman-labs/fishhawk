@@ -171,6 +171,27 @@ func rulingCommentCases() []rulingProseCase {
 	pair("example_comment_inside", "Keep.\nExam<!-- x -->ple: Choose: 2.", 74, 3)
 	pair("example_comment_colon", "Keep.\nExample<!-- x -->: Choose: 2.", 74, 3)
 
+	for _, row := range []struct{ name, prefix, boundary string }{
+		{"item", "Keep.", "- y\n"},
+		{"heading", "Keep.", "## H\n"},
+		{"break", "Keep.", "***\n"},
+		{"underline", "Keep.", "===\n"},
+		{"fence", "Keep.", "~~~\n"},
+		{"quote", "Keep.", "> y\n"},
+		{"comment", "Keep.", "<!-- y\n"},
+		{"nested", "- 1. Keep.", "\t   > y\n"},
+		{"multiple", "Keep.", "soft\n- item\n## H\n~~~\n"},
+		{"closing_row", "Keep.", "- "},
+	} {
+		for _, mark := range []struct{ name, delimiter, space string }{
+			{"tick", "`", " "},
+			{"quote", "\"", ""},
+		} {
+			span := mark.delimiter + mark.space + "Choose: 2." + mark.space + mark.delimiter
+			text := row.prefix + " " + mark.delimiter + " <!-- x\n" + row.boundary + "--> " + span
+			pair("hidden_"+row.name+"_"+mark.name, text, len(numericHeading)+strings.IndexByte(text, '2'), 2+strings.Count(text, "\n"))
+		}
+	}
 	for _, tc := range []struct{ name, text string }{
 		{"hidden_blank_quote", "Keep. \" <!-- x\n \t\n--> \"Choose: 2.\""},
 		{"hidden_blank_repeat", "Keep. `` <!-- x\r\n\r\n--><!-- y -->\r\n``2``"},
@@ -189,6 +210,18 @@ func rulingCommentCases() []rulingProseCase {
 		{"for_spaces_split", "Keep.\nFor   ex<!-- x -->ample, Choose: 2."},
 		{"for_spaces_bare", "Keep.\nFor   example,\nChoose: 2."},
 		{"for_tabs_split", "Keep.\nFor\t \t<!-- x -->  ex<!-- y -->ample,\nChoose: 2."},
+		{"prefix_styled_prose", "Keep.\n**Notes:** Example: Choose: 2."},
+		{"prefix_styled_subject", "Keep.\n**Decision notes:** Example: Choose: 2."},
+		{"prefix_styled_stop", "Keep.\n**Background.** For example, Choose: 2."},
+		{"prefix_styled_final", "Keep.\nFinal **Deci<!-- x -->sion:** Example: Choose: 2."},
+		{"prefix_styled_pending", "Keep.\nFinal\t **Deci<!-- x\n- y\n-->sion:** For   **example,**\nChoose: 2."},
+		{"prefix_styled_detail", "Keep.\nUpdate: **No<!-- x -->tes:** **Example:**\nChoose: 2."},
+		{"prefix_styled_inner", "Keep.\nDe**ci**sion: Example: Choose: 2."},
+		{"prefix_styled_bare", "Keep.\n**Final** **Decision** Example:\nChoose: 2."},
+		{"hidden_paragraph", "Keep. ` <!-- x\n- y\n--> `ignored`\n\n`Some long text Choose: 2.`"},
+		{"hidden_runs", "Keep. ` <!-- x\n- a\n--> `first` ` <!-- y\n***\n--> `Choose: 2.`"},
+		{"hidden_opener_item", "Keep.\n- ` <!-- x\n  ~~~\n--> `Choose: 2.`"},
+		{"hidden_example_pair", "Keep. Example: pick ` <!-- x\n***\n--> `ignored` option 2."},
 		{"prefix_inside", "Keep.\nDeci<!-- x -->sion: Example: Choose: 2."},
 		{"prefix_colon", "Keep.\nDecision<!-- x -->: Example: Choose: 2."},
 		{"prefix_stacked", "Keep.\n**Final\t  Re<!-- x -->sult:**  Update: Sam<!-- x -->ple. Choose: 2."},
@@ -254,7 +287,27 @@ var rulingProseCases = append(rulingCommentCases(), []rulingProseCase{
 	{"payload_letter", "Keep.\nExample: é\nChoose: 2.", 67, 4, true},
 	{"payload_number", "Keep.\nExample: 1\nChoose: 2.", 66, 4, true},
 	{"child_payload_peer", "Keep.\n- Example:\n  - pick\n  - Choose: 2.", 79, 5, true},
-	{"prefix_styled_prose", "Keep.\n**Notes:** Example: Choose: 2.", 75, 3, true},
+	{"prefix_styled_choice", "Keep.\nFinal **Deci<!-- x -->sion:** Choose: 2.", 85, 3, true},
+	{"prefix_styled_after", "Keep.\n**Notes:** Example: Choose: 1. Choose: 2.", 86, 3, true},
+	{"prefix_styled_gap", "Keep.\n**Notes:** `x` Example: Choose: 2.", 79, 3, true},
+	{"prefix_plain_gap", "Keep.\nDecision Example: Choose: 2.", 73, 3, true},
+	{"prefix_detail_code", "Keep.\n**Notes `x`:** Example: Choose: 2.", 79, 3, true},
+	{"prefix_detail_quote", "Keep.\n**Notes “x”:** Example: Choose: 2.", 83, 3, true},
+	{"prefix_detail_wrap", "Keep.\n**Notes\ncontinued:** Example: Choose: 2.", 85, 4, true},
+	{"prefix_styled_fresh", "Keep.\n**Notes:** Example: pick\nChoose: 2.", 80, 4, true},
+	{"hidden_reset", "Keep. ` <!-- x\n## H\n--> `ignored`\n\nChoose: 2.", 84, 6, true},
+	{"hidden_new_run", "Keep. ` <!-- x\n- a\n--> `first` ` <!-- y\n***\n--> `second` Choose: 2.", 106, 6, true},
+	{"word_tail", "Keep. Choose: 2<!-- x -->", 55, 2, true},
+	{"prefix_styled_words", "Keep.\nFinal **word:** Example: Choose: 2.", 80, 3, true},
+	{"hidden_before_boundary", "Keep. ` Choose: 2. <!-- x\n- y\n--> `ignored`", 57, 2, true},
+	{"hidden_deep_wrap", "Keep. ` <!-- x\n    > y\n--> ` Choose: 2. `", 78, 4, true},
+	{"word_space_left", "Keep. Choose: B <!-- x -->2.", 67, 2, true},
+	{"word_space_right", "Keep. Choose: 2<!-- x --> C.", 55, 2, true},
+	{"word_punctuation", "Keep. Choose:<!-- x -->2<!-- y -->.", 64, 2, true},
+	{"word_comment", "Keep. Choose: <!-- x -->2.", 65, 2, true},
+	{"word_code", "Keep. Choose: `B<!-- x -->`2.", 68, 2, true},
+	{"word_quote", "Keep. Choose: 2<!-- x -->“C”.", 55, 2, true},
+	{"word_live", "Keep. Choose: B<!-- x -->1. Choose: 2.", 77, 2, true},
 	{"prefix_quote", "Keep.\nDecision: “x” Example: Choose: 2.", 82, 3, true},
 	{"fence_heading", "Keep.\nExample:\n~~~\nx\n~~~\n### Details\nChoose: 2.", 86, 8, true},
 	{"quote_peer_item", "Keep.\n- Example:\n  > quote\n\n- Choose: 2.", 79, 6, true},
@@ -522,7 +575,14 @@ var rulingProseCases = append(rulingCommentCases(), []rulingProseCase{
 }...)
 
 func testNumericSelections(t *testing.T) {
-	for _, tc := range rulingProseCases {
+	// A visible word fragment is not an independently selectable option.
+	cases := []rulingProseCase{
+		{"word_prefix", "Keep. Choose: 2<!-- x -->C.", 55, 2, false},
+		{"word_suffix", "Keep. Choose: B<!-- x -->2.", 66, 2, false},
+		{"word_repeat", "Keep. Choose: 2<!-- x --><!-- y -->_.", 55, 2, false},
+		{"word_multiline", "Keep. Choose: 1<!-- x\n- y\n--><!-- z -->2.", 80, 4, false},
+	}
+	for _, tc := range append(cases, rulingProseCases...) {
 		t.Run(tc.name, func(t *testing.T) {
 			body, p := blockFixture()
 			body.Body = numericHeading + tc.text

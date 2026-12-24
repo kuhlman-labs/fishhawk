@@ -3,6 +3,7 @@ package adrclause
 import (
 	"bytes"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"time"
@@ -47,8 +48,8 @@ var (
 	rulingPayload      = regexp.MustCompile(`[\pL\pN]`)
 	rulingStop         = regexp.MustCompile(`[.!?;](?:\*\*)?$`)
 	rulingAbbreviation = regexp.MustCompile(`(?i)\b(?:nos?|fig|e\.g|i\.e|vs)\.(?:\*\*)?$`)
+	rulingOutcome      = regexp.MustCompile(`(?i)^` + outcomeLabel + `(?:[.:]| )`)
 	rulingDecision     = regexp.MustCompile(`(?i)^(?:\*\*)?(?:choose|select|decision|decided|scope)(?:\*\*)?:`)
-	rulingBlank        = regexp.MustCompile(`\n[ \t]*\r?\n`)
 	rulingPadding      = strings.NewReplacer("\x01", " ", "\x02", " ")
 )
 
@@ -57,20 +58,40 @@ type rulingExampleState struct {
 	owner        int // Content column of the last statement, across masked lines.
 }
 
-// Keep actual comment spans in original body coordinates. A blank hidden
-// by a comment still ends inline pairing, even if block lookahead jumped
-// over that row. It does not end the example that owns the paragraph.
+// Keep actual comment spans in original body coordinates.
 type rulingComments map[int]int
 
-func rulingInlineMask(original, text string) string {
+// Use the same physical boundaries as comment recognition. A comment
+// can hide several boundaries, but no delimiter inside it can pair.
+func rulingInlineMask(text string, breaks []int) string {
 	var out strings.Builder
 	start := 0
-	for _, blank := range rulingBlank.FindAllStringIndex(original, -1) {
-		out.WriteString(masked(text[start:blank[1]]))
-		start = blank[1]
+	for _, end := range breaks {
+		out.WriteString(masked(text[start:end]))
+		start = end
 	}
 	out.WriteString(masked(text[start:]))
 	return out.String()
+}
+
+// Preserve word boundaries without joining evidence. At a comment
+// between two visible word characters, mark both edges with a word
+// character that cannot itself be an option or supply substantive text.
+func (comments rulingComments) markFragments(prose []byte, base int) {
+	for i := 1; i < len(prose); i++ {
+		end := comments[base+i]
+		if end == 0 {
+			continue
+		}
+		for comments[end] != 0 {
+			end = comments[end]
+		}
+		j := end - base
+		if j < len(prose) && syntax.IsWordChar(rune(prose[i-1])) && syntax.IsWordChar(rune(prose[j])) {
+			prose[i], prose[j-1] = '_', '_'
+		}
+		i = j - 1
+	}
 }
 
 // Build an exclusion-only view. Keep inline mask sentinels distinct from
@@ -95,26 +116,59 @@ func (comments rulingComments) exampleReader(mask string, base int) func(int) in
 		label.WriteByte(c)
 		offsets = append(offsets, base+i)
 	}
-	text := label.String()
+	// Keep the styled spelling for detail subjects and for outcome
+	// labels whose closing emphasis is their only separator.
+	styled := label.String()
+	var plain strings.Builder
+	bold := make(map[int]string)
+	for i := 0; i < len(styled); i++ {
+		if strings.HasPrefix(styled[i:], "**") {
+			bold[plain.Len()] = styled[i:]
+			i++
+			continue
+		}
+		offsets[plain.Len()] = offsets[i]
+		plain.WriteByte(styled[i])
+	}
+	text := plain.String()
+	offsets = offsets[:len(text)]
 	return func(pos int) int {
 		start, _ := slices.BinarySearch(offsets, pos)
-		rest, _ := stripLabels(text[start:])
-		end := strings.IndexAny(rest, ".,:;!?\n") + 1
-		if !exampleRE.MatchString(strings.ReplaceAll(rest[:end], "**", "")) {
-			return 0
+		for {
+			if example := exampleRE.FindString(text[start:]); example != "" {
+				return offsets[start+len(example)-1] + 1
+			}
+			// Never cross code, a quotation or an unrelated line to
+			// complete a subject or a parenthesized outcome label.
+			var prefix string
+			if detail := detailRE.FindStringSubmatch(bold[start]); detail != nil {
+				prefix = detail[1]
+				start += len(prefix) + 1 // subject and its period or colon
+			} else {
+				prefix = rulingOutcome.FindString(text[start:])
+				start += len(prefix)
+				if prefix == "" || strings.HasSuffix(prefix, " ") && bold[start-1] == "" {
+					return 0
+				}
+			}
+			if strings.ContainsAny(prefix, "\x01\x02\n") {
+				return 0
+			}
+			if strings.HasPrefix(text[start:], " ") {
+				start++
+			}
 		}
-		return offsets[len(text)-len(rest)+end-1] + 1
 	}
 }
 
 // Pair inline delimiters only within one paragraph or item. Measure code
 // indentation from the item's content column, even for a wrapped label.
 // The mask can hide newlines, so advance by the original line lengths.
-func (comments rulingComments) maskRulingParagraph(dst []byte, original, text string, base, itemIndent int, pending rulingExampleState) rulingExampleState {
+func (comments rulingComments) maskRulingParagraph(dst []byte, text string, breaks []int, base, itemIndent int, pending rulingExampleState) rulingExampleState {
 	example, bare, owner := pending.active, pending.bare, pending.owner
 	// Only dst belongs to this paragraph. Pairing can use lookahead,
 	// but labels and statements cannot consume it.
-	mask := rulingInlineMask(original, text)
+	mask := rulingInlineMask(text, breaks)
 	exampleEnd := comments.exampleReader(mask[:len(dst)], base)
 	prose := rulingPadding.Replace(mask)
 	labelEnd := 0
@@ -231,12 +285,15 @@ func scanRulingBlocks(body string) []rulingBlock {
 	prose := []byte(strings.Repeat(" ", len(body)))
 	paragraph := -1
 	paragraphIndent := 0
+	var breaks []int
 	offset, line := 0, 1
 	flush := func(end int) rulingExampleState {
 		// Track block structure inside examples, but never emit their prose.
 		if paragraph >= 0 && example == 0 {
-			label = comments.maskRulingParagraph(prose[paragraph:offset], body[paragraph:end], string(source[paragraph:end]), paragraph, paragraphIndent, label)
+			label = comments.maskRulingParagraph(prose[paragraph:offset], string(source[paragraph:end]), breaks, paragraph, paragraphIndent, label)
+			comments.markFragments(prose[paragraph:offset], paragraph)
 		}
+		breaks = breaks[:0]
 		prev := label
 		paragraph, quoted, label = -1, false, rulingExampleState{}
 		return prev
@@ -318,7 +375,8 @@ func scanRulingBlocks(body string) []rulingBlock {
 			covered := comments.maskRulingComments(source, inline, offset)
 			inline = offset
 			if covered > 0 {
-				// Blank lines inside the comment cannot end an example.
+				// Reset pairing without flushing the owning example.
+				breaks = append(breaks, offset-paragraph)
 				// Revisit the final line for any visible suffix.
 				hidden := body[offset : offset+covered]
 				line += strings.Count(hidden, "\n")

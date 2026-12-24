@@ -141,16 +141,18 @@ other prose. In `Keep. <!-- note --> Example: Choose: 2.` the label
 still hides the choice.
 
 Soft wraps and indented continuations may pair inline delimiters within
-an item. A blank line, new item, thematic break, equals-sign underline
-or line-start `<!--` within three columns of the content margin ends
-that pairing. If a code span appears to close inside the opening comment
-line, its preceding payload stays opaque. After `-->` pairing starts fresh.
+an item. A blank line, new item, heading, thematic break, equals-sign
+underline, fence, block quote or line-start `<!--` within three columns
+of the content margin ends that pairing.
+The same block and indentation rules apply inside a comment. Blank
+lines include LF and CRLF with or without spaces or tabs.
 
-A physical blank line ends inline backtick and quote pairing even inside
-a comment. LF and CRLF both count, with or without spaces or tabs.
-The comment stays opaque. A delimiter after the close, on that line or
-the next, can open a new pair. The hidden blank leaves an unfinished
-example and its list indentation intact.
+A hidden boundary resets backticks and quotes while preserving the
+comment, the unfinished example and its list indentation. A delimiter
+after `-->`, on that line or the next, can open a new pair. A soft wrap
+alone preserves pairing across an inline comment. If a code span appears
+to close on the opening line of a block comment, its preceding payload
+stays opaque.
 
 The list content columns survive blanks and in-item breaks. At a new
 block, dedent to the deepest continuing item or the root. Tabs advance
@@ -173,17 +175,23 @@ hidden selections with live neighbors beside the same visible `Keep.`.
 
 At the start of a statement, the scanner recognizes `Example`, `Examples`
 and `Sample` followed by a colon or period, and `For example,`. An outcome
-label such as `Decision:` may precede the example. For exclusion only,
+label such as `Decision:` or a styled subject such as `**Notes:**` or
+`**Background.**` may precede the example. For exclusion only,
 the scanner folds runs of spaces and tabs between words, ignores case
 and bold markers, and skips actual comments in either label, including
-before punctuation. Thus `Deci<!-- x -->sion: For   ex<!-- y -->ample,`
-still introduces an example.
+before punctuation. Thus `Final **Deci<!-- x -->sion:** For   ex<!-- y -->ample,`
+still introduces an example. Without the example label, the same
+prefix can introduce a real choice.
 Both `Exam<!-- x -->ple: Choose: 2.` and `Example<!-- x -->: Choose: 2.`
 hide the choice, even with repeated comments or a blank inside a comment.
 Spaces cannot join fragments of a word. Code, quotations and unrelated
 prose cannot bridge a label or connect it to a prefix. The scanner
 never joins text to create evidence. For example, `1<!-- x -->2` cannot
-establish option `12`. Cite each occurrence at its original coordinates.
+establish option `12`, and neither fragment is a whole option.
+ASCII letters, digits and underscores on opposite sides of adjacent
+comments still belong to the same word. Spaces and punctuation such as
+a colon separate words, so `Choose: <!-- x -->2.` can supply option `2`.
+Cite each occurrence at its original coordinates.
 
 `Example: Choose option No. 2.` and `Example: pick` continued by
 `option 2.` supply no selection. A child marker at or beyond the item's
