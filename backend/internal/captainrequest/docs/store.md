@@ -14,7 +14,7 @@ Every entry rides the account's GLOBAL audit chain (`run_id` NULL), appended wit
 | `captain_request_dismissed` | `DismissedPayload`: `route: dismiss`, `reason`, `note`, `credential_kind`, `confirmed`, `flags` | the dismisser |
 | `captain_request_retired` | `RetiredPayload`: `predicate` (a D4 predicate or `superseded`), `superseded_by`, `evidence` (`sequence`, or `observed_state` + `observed_at`) | system |
 
-`flags` is `{answered_by_raiser, non_session_credential, not_sitting_captain}` (ADR-159 D3). The answered state (`answered`, `done` or `declined`) is derived from the kind and the choice, not stored twice. The categories are registered in `audit/categories.go` and recorded as internal in `docs/issue-comment-surfaces.md`. They are not yet classified for run-bound reads; the first production writer (#5934) must add the withhold or the ADR-106 classification before it ships.
+`flags` is `{answered_by_raiser, non_session_credential, not_sitting_captain}` (ADR-159 D3). The answered state (`answered`, `done` or `declined`) is derived from the kind and the choice, not stored twice. The categories are registered in `audit/categories.go` and recorded as internal in `docs/issue-comment-surfaces.md`. The production writers are the captain-request routes (`backend/internal/server/captain_request*.go`, #5934) and the retirement evaluator (#5935). The generic `GET /v0/audit` feed's one captain-request control is #5936's containment, applied for every caller, so agent and run-bound readers see enveloped entries; no withhold is stacked on it. That control is interim under ADR-106 (an agent-reader readability dimension needs an ADR-106 amendment before E89 #4537 can absorb it).
 
 ## Readers
 
@@ -49,7 +49,7 @@ Rebuild runs in the caller's tenancy context, as `crewmessage.Rebuild` does. Und
 
 ## Migration path
 
-- **0128 is additive with no backfill.** No `captain_request_*` entry exists before this change, and no production writer exists until #5934.
+- **0128 is additive with no backfill.** No `captain_request_*` entry existed before this change. The production writers are the routes (#5934) and the evaluator (#5935), and both write through the Desk, which projects in the append transaction.
 - **Order.** Deploy migrates before the new binary starts. A reverted binary ignores the table.
 - **Down.** `0128_captain_requests.down.sql` drops the policy and the table. Nothing is lost, because the chain holds every fact.
 - **Re-apply.** Re-applying 0128 and running `Rebuild` reconstructs every row from the chain.
