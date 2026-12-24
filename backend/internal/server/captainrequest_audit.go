@@ -14,8 +14,13 @@ import (
 // reference, captain_request}, so no raiser or answer text reaches a reader as
 // a structured member. It applies to EVERY caller (run-bound, seat,
 // operator-agent and human-bound bearers, Web UI sessions), category-named
-// reads included; #5934's withhold drops the rows for run-bound and seat
-// readers on top of it.
+// reads included. It is the feed's ONE captain-request control (#5934, K3):
+// no withhold is stacked on it, so an agent reader sees enveloped entries,
+// never nothing (TestCaptainRequestAuditFeed_AgentBearerNoRawText). The
+// envelope covers injection, not confidentiality: a run-bound reader still
+// sees its account's enveloped entries. That agent-feed posture is INTERIM
+// under ADR-106 until an agent-reader readability dimension is recorded
+// (K8, E89 #4537).
 //
 // It returns a NEW slice and contains BY COPY: a contained entry is a fresh
 // *audit.Entry, and every other entry is the same pointer, untouched. The
