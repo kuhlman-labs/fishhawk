@@ -15824,6 +15824,184 @@ components:
             (two or more `/`-separated segments), addressed to everyone on a
             repository and recorded on the account's global chain like the
             other run-less anchors.
+    CaptainRequestRaise:
+      type: object
+      description: |
+        A `captain-request-v1` raise body (`docs/spec/captain-request-v1.md`
+        is canonical; this is a summary). A decision names `question` and two
+        or more `options` (exactly one `recommended`); an action names `step`
+        and an optional `command`. Member names are compared exactly; a
+        duplicate, unknown, null or empty member is refused.
+      required: [kind, repository]
+      additionalProperties: false
+      properties:
+        kind: { type: string, enum: [decision, action] }
+        repository: { type: string, description: '`owner/name`.' }
+        question: { type: string }
+        step: { type: string }
+        options:
+          type: array
+          items:
+            type: object
+            required: [label]
+            additionalProperties: false
+            properties:
+              label: { type: string }
+              recommended: { type: boolean }
+        command: { type: string }
+        detail: { type: string }
+        blocks:
+          type: array
+          items:
+            type: object
+            required: [kind, ref]
+            additionalProperties: false
+            properties:
+              kind: { type: string, enum: [run, campaign, request, issue, pull_request] }
+              ref: { type: string }
+        retire_when:
+          type: array
+          items:
+            type: object
+            required: [predicate]
+            additionalProperties: false
+            properties:
+              predicate: { type: string, enum: [run_merged, run_terminal, campaign_terminal, request_closed, expires_at] }
+              ref: { type: string }
+              at: { type: string, format: date-time }
+        topic: { type: string }
+        supersedes: { type: string }
+        seat_label: { type: string, description: Self-declared; read by no authorization decision. }
+    CaptainRequestAnswer:
+      type: object
+      description: |
+        Exactly the declared members, each a non-empty string. A decision:
+        `choice` is an option key or `other` (with `text`). An action:
+        `choice` is `done` or `declined` (with `reason`).
+      required: [choice]
+      additionalProperties: false
+      properties:
+        choice: { type: string }
+        text: { type: string }
+        reason: { type: string }
+    CaptainRequestClose:
+      type: object
+      description: A withdrawal or dismissal body. Exactly these two members.
+      required: [reason, note]
+      additionalProperties: false
+      properties:
+        reason: { type: string, enum: [moot, duplicate, answered_elsewhere, misaddressed] }
+        note: { type: string }
+    CaptainRequestFlags:
+      type: object
+      description: Server-derived answer and dismissal flags (ADR-159 D3).
+      properties:
+        answered_by_raiser: { type: boolean }
+        non_session_credential: { type: boolean }
+        not_sitting_captain: { type: boolean }
+    CaptainRequest:
+      type: object
+      description: |
+        The structured record a SESSION credential receives: every record
+        field, the terminal record included. `answer`, `withdrawal`,
+        `dismissal` and `retirement` are the stored terminal payloads; an
+        answer and a dismissal carry `credential_kind`, `confirmed` and
+        `flags`.
+      required: [reference, repository, id, kind, state, stale, raised_by, raised_by_actor_kind, raised_at]
+      properties:
+        reference: { type: string, description: 'Repository-qualified reference, `owner/name D1`.' }
+        repository: { type: string }
+        id: { type: string }
+        kind: { type: string, enum: [decision, action] }
+        state: { type: string, enum: [open, answered, done, declined, withdrawn, dismissed, retired] }
+        stale: { type: boolean }
+        raised_by: { type: string }
+        raised_by_actor_kind: { type: string }
+        raised_at: { type: string, format: date-time }
+        question: { type: string }
+        step: { type: string }
+        options:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              label: { type: string }
+              recommended: { type: boolean }
+        command: { type: string }
+        detail: { type: string }
+        blocks: { type: array, items: { type: object, additionalProperties: true } }
+        retire_when: { type: array, items: { type: object, additionalProperties: true } }
+        topic: { type: string }
+        supersedes: { type: string }
+        seat_label:
+          type: object
+          properties:
+            value: { type: string }
+            self_declared: { type: boolean, description: Always true. }
+        closed_at: { type: string, format: date-time }
+        closed_by: { type: string }
+        closed_by_actor_kind: { type: string }
+        answer: { type: object, additionalProperties: true }
+        withdrawal: { type: object, additionalProperties: true }
+        dismissal: { type: object, additionalProperties: true }
+        retirement: { type: object, additionalProperties: true }
+        open_blocks: { type: integer, description: List items only. }
+        collapsed: { type: boolean, description: A raise that collapsed into this open request. }
+    CaptainRequestAgentView:
+      type: object
+      description: |
+        The ONE shape in which a request reaches a non-session credential
+        (ADR-159 D6, `captainrequest.AgentView`). Every structured member is
+        server-derived; everything a raiser or a captain wrote is only inside
+        `rendered`, each form a whole `CAPTAIN REQUEST` untrusted-text
+        envelope. A list item carries the block form, every other response the
+        expanded form.
+      required: [id, kind, state, raised_at, rendered]
+      properties:
+        reference: { type: string }
+        repository: { type: string }
+        id: { type: string }
+        kind: { type: string, enum: [decision, action] }
+        state: { type: string, enum: [open, answered, done, declined, withdrawn, dismissed, retired] }
+        stale: { type: boolean }
+        raised_at: { type: string, format: date-time }
+        closed_at: { type: string, format: date-time }
+        rendered:
+          type: object
+          required: [markdown, text]
+          properties:
+            markdown: { type: string }
+            text: { type: string }
+    CaptainRequestAgentResponse:
+      type: object
+      description: |
+        What every non-session credential receives: the request only as
+        `CaptainRequestAgentView`, with server-derived members beside it. On
+        an answered or dismissed request `credential_kind`, `confirmed` and
+        `flags` echo the recorded D3 fields; they are server-derived metadata,
+        not request text.
+      required: [request]
+      properties:
+        request: { $ref: '#/components/schemas/CaptainRequestAgentView' }
+        open_blocks: { type: integer }
+        collapsed: { type: boolean }
+        credential_kind: { type: string }
+        confirmed: { type: boolean }
+        flags: { $ref: '#/components/schemas/CaptainRequestFlags' }
+    CaptainRequestResponse:
+      description: A session credential receives `CaptainRequest`; every other credential `CaptainRequestAgentResponse`.
+      oneOf:
+        - $ref: '#/components/schemas/CaptainRequest'
+        - $ref: '#/components/schemas/CaptainRequestAgentResponse'
+    CaptainRequestList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        next_cursor: { type: string, description: Absent on the last page. }
     CrewMessage:
       type: object
       description: |
@@ -15985,6 +16163,22 @@ components:
         reason: { type: string, description: Recorded on the crew_message_disposed chain entry only. }
 
   responses:
+    CaptainRequestNotFound:
+      description: |
+        `captain_request_not_found` — ONE byte-identical body for an unknown or
+        malformed ID, a `repository` that does not hold the request, another
+        account's request and a repository the caller cannot see. It echoes
+        nothing from the request.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    CaptainRequestBodyTooLarge:
+      description: |
+        `captain_request_body_too_large` — the body exceeds 8 KiB; nothing is
+        appended. `details.limit_bytes` names the bound.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     BadRequest:
       description: Request body or query parameters were invalid.
       content:
@@ -25928,6 +26122,438 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '501':
           description: '`captain_unconfigured` — no captain store on this instance.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests:
+    post:
+      operationId: raiseCaptainRequest
+      summary: Raise a captain request
+      description: |
+        E119.2 / #5934 (ADR-159 D1, D2, D4, D6). Raises one decision or action
+        request addressed to the captain of `repository`. The body is a
+        `captain-request-v1` document (`docs/spec/captain-request-v1.md`);
+        `id` is server-assigned and may not be set. A raise identical to an
+        open request from the same subject COLLAPSES into it: 200 with
+        `collapsed: true`, nothing new recorded. Appends one
+        `captain_request_raised` global-chain entry and upserts the derived
+        projection in the same transaction. `seat_label` is displayed as
+        self-declared and read by no authorization decision. Handler contract:
+        `backend/internal/server/docs/crew.md` § Captain-request routes.
+
+        **Auth (one guard ladder).** The identity guard runs first: a
+        run-bound `mcp:run:` token, a first-officer seat, a watch seat and the
+        host dispatcher are refused `captain_request_identity_refused` with one
+        `captain_request_refused` row. Then the caller's account must resolve
+        (`account_unresolved`), the caller must hold `write:stages`
+        (`insufficient_scope`; cookie sessions are not scope-checked), and
+        must see `repository` (`repo_forbidden`). Operator-agent tokens may
+        raise.
+
+        **Response form (D6).** A session credential receives the structured
+        `CaptainRequest`. Every other credential receives
+        `CaptainRequestAgentResponse`: the request ONLY as the
+        `CAPTAIN REQUEST` envelope view, with server-derived members beside it.
+      tags: [audit]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptainRequestRaise' }
+      responses:
+        '201':
+          description: The new request (session form or envelope form, see the description).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '200':
+          description: The raise collapsed into an open identical request (`collapsed` true).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `captain_request_identity_refused` (`details.refused_actor` is `run_token`, `first_officer_seat`, `watch_seat` or `host_dispatcher`), `account_unresolved`, `insufficient_scope` or `repo_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `captain_request_cap_reached` (the subject's open-request cap for the repository) or `captain_request_topic_open` (an open request already carries the topic; name it in `supersedes`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: '`captain_request_body_too_large` — body over 64 KiB; nothing appended. `details.limit_bytes` names the bound.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: |
+            `captain_request_invalid` (`details.field` and `details.rule` only; no value is echoed), `captain_request_id_not_settable`, `captain_request_predicate_met` (a retirement predicate already holds) or `captain_request_reference_not_found` (a run, campaign or request named in `blocks` or `retire_when` does not exist in the caller's account and the request's repository).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the operation failed; no request text is echoed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured` — no captain-request desk on this instance; `service_unavailable` — repository visibility could not be resolved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    get:
+      operationId: listCaptainRequests
+      summary: List captain requests
+      description: |
+        E119.2 / #5934 (ADR-159 D5). Lists the caller's account's requests,
+        never another account's. Candidates are read without the state
+        filter; repositories the caller cannot see are dropped BEFORE the scan
+        cap; each candidate's state is re-checked against the chain fold; then
+        the matching set is ordered by open blocking references descending,
+        `raised_at` ascending, kind and number, and paged by offset cursor.
+        Appends nothing.
+
+        **Auth.** The identity guard runs first (as on raise). A token needs
+        `read:audit`. Operator-agent tokens may list. Each item is in the
+        caller's response form (D6): a session gets `CaptainRequest`, every
+        other credential the envelope block view.
+      tags: [audit]
+      parameters:
+        - name: state
+          in: query
+          required: false
+          description: A request state, `closed` (any terminal state) or `all`. Default `open`.
+          schema:
+            type: string
+            enum: [open, answered, done, declined, withdrawn, dismissed, retired, closed, all]
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string, enum: [decision, action] }
+        - name: repository
+          in: query
+          required: false
+          description: Narrow to one repository (`owner/name`); an invisible repository is 403 `repo_forbidden`.
+          schema: { type: string }
+        - name: raised_by
+          in: query
+          required: false
+          description: Narrow to one raising subject.
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          description: Page size, default 50, maximum 200.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestList' }
+        '400':
+          description: '`validation_failed` — `details.field` names `state`, `kind`, `limit` or `cursor`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused`, `insufficient_scope` or `repo_forbidden`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: |
+            `captain_request_list_too_broad` — more than the scan cap (2000) of the caller's visible requests match; narrow with `state`, `kind`, `repository` or `raised_by` (`details.narrow_by`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured` or `service_unavailable` (repository visibility unresolved).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests/{id}:
+    get:
+      operationId: getCaptainRequest
+      summary: Read one captain request, optionally waiting for it to close
+      description: |
+        E119.2 / #5934 (ADR-159 D5). Reads one request from the chain. With
+        `wait`, an open request is re-read every second until it closes, the
+        wait elapses (clamped to 60 s) or the client disconnects; the latest
+        state is returned either way. Appends nothing.
+
+        **Auth.** The identity guard runs first. A token needs `read:audit`.
+        An unknown or malformed ID, a `repository` that does not hold the
+        request, another account's request and a repository the caller cannot
+        see all answer the SAME 404 body.
+      tags: [audit]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The request's number with its kind letter, `D<n>` (decision) or `A<n>` (action).
+          schema: { type: string }
+        - name: repository
+          in: query
+          required: true
+          description: The repository (`owner/name`) that holds the request. A missing value is 400; a repository that does not hold it is the uniform 404.
+          schema: { type: string }
+        - name: wait
+          in: query
+          required: false
+          description: Seconds to wait for an open request to close. Default 0; above 60 is clamped to 60.
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: The request (session form or envelope form).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '400':
+          description: '`validation_failed` — `repository` missing, or `wait` negative or not an integer (`details.field`).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused` or `insufficient_scope`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/CaptainRequestNotFound' }
+        '503':
+          description: '`captain_requests_unconfigured` or `service_unavailable` (repository visibility unresolved).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests/{id}/answer:
+    post:
+      operationId: answerCaptainRequest
+      summary: Answer a captain request
+      description: |
+        E119.2 / #5934 (ADR-159 D3). Records the answer in one
+        `captain_request_answered` entry. A decision takes an option key
+        (`A`, `B`, …) or `other` with `text`; an action takes `done` or
+        `declined` with `reason`. The server derives, never reads from the
+        body, the credential kind, `not_sitting_captain` (the seated captain
+        of the repository is vacant or another subject) and `confirmed` (from
+        `X-Fishhawk-Confirmation`). Every answer response echoes them: a
+        session in `answer`, every other credential beside the envelope view.
+        An answer changes no run, gate, concern or delegation state.
+
+        **Auth (one guard ladder).** Identity guard, then the agent guard
+        (every remaining agent identity, operator-agent tokens included, is
+        refused `captain_request_requires_human` with one
+        `captain_request_refused` row), then the account (`account_unresolved`),
+        then `write:approvals`, then the target (the uniform 404), then the
+        bounded body.
+      tags: [audit]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The request's number with its kind letter, `D<n>` (decision) or `A<n>` (action).
+          schema: { type: string }
+        - name: repository
+          in: query
+          required: true
+          description: The repository (`owner/name`) that holds the request. A missing value is 400; a repository that does not hold it is the uniform 404.
+          schema: { type: string }
+        - name: X-Fishhawk-Confirmation
+          in: header
+          required: false
+          description: Client-asserted confirmation mark, honoured only as `web_ui` on a session credential or `cli_terminal_prompt` on a token. Absent records `confirmed` false. It confers nothing (ADR-159 D3).
+          schema: { type: string, enum: [web_ui, cli_terminal_prompt] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptainRequestAnswer' }
+      responses:
+        '200':
+          description: The answered request with the D3 echo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '400':
+          description: '`validation_failed` — `repository` missing, or `X-Fishhawk-Confirmation` is not `web_ui` on a session or `cli_terminal_prompt` on a token (`details.field`); nothing appended.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused`, `captain_request_requires_human` (`details.refused_actor` `agent_token`), `account_unresolved` or `insufficient_scope`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/CaptainRequestNotFound' }
+        '409':
+          description: '`captain_request_closed` — the request is no longer open.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413': { $ref: '#/components/responses/CaptainRequestBodyTooLarge' }
+        '422':
+          description: '`captain_request_invalid` — the body is not one JSON object of exactly the declared members (a duplicate, a case variant, an unknown member, a null or an empty value), or the form is incomplete (`other` without `text`, `declined` without `reason`). `details` names only a declared field and the rule.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the operation failed; no request text is echoed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured`, `service_unavailable` (repository visibility unresolved), or `captain_unavailable` (the captain record could not be read; nothing appended).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests/{id}/withdraw:
+    post:
+      operationId: withdrawCaptainRequest
+      summary: Withdraw a captain request (the raiser)
+      description: |
+        E119.2 / #5934 (ADR-159 D4). The raising subject closes its own open
+        request with a reason and a note, appending one
+        `captain_request_withdrawn` entry. The raiser must still hold its raise
+        eligibility: `write:stages` and visibility of the repository. Operator
+        agents may withdraw their own requests.
+
+        **Auth (one guard ladder).** Identity guard, account, `write:stages`,
+        target (the uniform 404), bounded body; another subject is
+        `captain_request_not_raiser`.
+      tags: [audit]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The request's number with its kind letter, `D<n>` (decision) or `A<n>` (action).
+          schema: { type: string }
+        - name: repository
+          in: query
+          required: true
+          description: The repository (`owner/name`) that holds the request. A missing value is 400; a repository that does not hold it is the uniform 404.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptainRequestClose' }
+      responses:
+        '200':
+          description: The withdrawn request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '400':
+          description: '`validation_failed` — `repository` missing.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused`, `account_unresolved`, `insufficient_scope` or `captain_request_not_raiser`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/CaptainRequestNotFound' }
+        '409':
+          description: '`captain_request_closed` — the request is no longer open.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413': { $ref: '#/components/responses/CaptainRequestBodyTooLarge' }
+        '422':
+          description: '`captain_request_invalid` — strict body refusal or an unknown reason.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured` or `service_unavailable` (repository visibility unresolved).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests/{id}/dismiss:
+    post:
+      operationId: dismissCaptainRequest
+      summary: Dismiss a captain request (a human)
+      description: |
+        E119.2 / #5934 (ADR-159 D3, D4). A human closes an open request with a
+        reason and a note, appending one `captain_request_dismissed` entry
+        that records the same server-derived credential kind, confirmation
+        mark and flags as an answer, echoed in the response.
+
+        **Auth (one guard ladder).** As on answer: identity guard, agent guard
+        (`captain_request_requires_human`), account, `write:approvals`,
+        target, bounded body.
+      tags: [audit]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The request's number with its kind letter, `D<n>` (decision) or `A<n>` (action).
+          schema: { type: string }
+        - name: repository
+          in: query
+          required: true
+          description: The repository (`owner/name`) that holds the request. A missing value is 400; a repository that does not hold it is the uniform 404.
+          schema: { type: string }
+        - name: X-Fishhawk-Confirmation
+          in: header
+          required: false
+          description: Client-asserted confirmation mark, honoured only as `web_ui` on a session credential or `cli_terminal_prompt` on a token. Absent records `confirmed` false. It confers nothing (ADR-159 D3).
+          schema: { type: string, enum: [web_ui, cli_terminal_prompt] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptainRequestClose' }
+      responses:
+        '200':
+          description: The dismissed request with the D3 echo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '400':
+          description: '`validation_failed` — `repository` missing, or an invalid `X-Fishhawk-Confirmation`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused`, `captain_request_requires_human`, `account_unresolved` or `insufficient_scope`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/CaptainRequestNotFound' }
+        '409':
+          description: '`captain_request_closed` — the request is no longer open.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413': { $ref: '#/components/responses/CaptainRequestBodyTooLarge' }
+        '422':
+          description: '`captain_request_invalid` — strict body refusal or an unknown reason.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured`, `service_unavailable` (repository visibility unresolved) or `captain_unavailable`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
