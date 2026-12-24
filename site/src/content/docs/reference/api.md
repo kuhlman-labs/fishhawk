@@ -363,7 +363,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **206 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **212 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -453,6 +453,12 @@ The v0 REST API exposes **206 operations** across the paths below, generated fro
 | `POST` | `/v0/captain/accept` | Accept a pending handover offer |
 | `POST` | `/v0/captain/relinquish` | Relinquish the captain seat |
 | `POST` | `/v0/captain/claim` | Claim a vacant captain seat |
+| `POST` | `/v0/captain-requests` | Raise a captain request |
+| `GET` | `/v0/captain-requests` | List captain requests |
+| `GET` | `/v0/captain-requests/{id}` | Read one captain request, optionally waiting for it to close |
+| `POST` | `/v0/captain-requests/{id}/answer` | Answer a captain request |
+| `POST` | `/v0/captain-requests/{id}/withdraw` | Withdraw a captain request (the raiser) |
+| `POST` | `/v0/captain-requests/{id}/dismiss` | Dismiss a captain request (a human) |
 | `POST` | `/v0/crew-messages` | Send a crew message |
 | `GET` | `/v0/crew-messages` | List crew messages by recipient or by anchor |
 | `GET` | `/v0/crew-messages/{sequence}` | Read one crew message in prompt-rendered form |

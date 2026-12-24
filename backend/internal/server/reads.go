@@ -914,7 +914,10 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// change: a tenanted read:audit caller no longer reads untenanted HUMAN
 	// all-stop rows either.
 	entries = withholdUntenantedAllStopFromTenanted(entries, id)
-	entries = containCaptainRequestAuditEntries(entries) // ADR-159 D6 (#5936): captain_request_* payloads enveloped for every caller (captainrequest_audit.go)
+	// Captain-request rows (#5934): withheld from a caller lacking read:audit
+	// by withholdRestrictedAuditWithoutScope above, captain_request_refused
+	// included; enveloped below for every caller that passes it.
+	entries = containCaptainRequestAuditEntries(entries) // ADR-159 D6 (#5936): captain_request_* payloads enveloped for every read:audit caller (captainrequest_audit.go)
 
 	page, nextCursor := pageOffset(entries, offset, limit)
 
@@ -1244,8 +1247,9 @@ func isWatchActDetailCategory(cat string) bool {
 
 // withholdRestrictedAuditWithoutScope drops every cross-run and restricted
 // audit category (the full withholdScopeOverlapFromRunBound set plus the
-// cross-run dispatch-hold detail and watch-act categories) when id lacks
-// read:audit —
+// cross-run dispatch-hold detail and watch-act categories, and every
+// captain-request category, isCaptainRequestAuditCategory: #5934, Captain
+// ruling 2026-12-24) when id lacks read:audit —
 // covering anonymous callers (including a run-bound agent that omits its
 // token) and authenticated bearer tokens without read:audit (#5637). Access
 // control by scope/auth, so naming the category does not bypass it. Non-
@@ -1259,7 +1263,7 @@ func withholdRestrictedAuditWithoutScope(entries []*audit.Entry, id Identity) []
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
 		if e != nil && (isRestrictedScopeOverlapCategory(e.Category) || isDispatchHoldDetailCategory(e.Category) ||
-			isWatchActDetailCategory(e.Category)) {
+			isWatchActDetailCategory(e.Category) || isCaptainRequestAuditCategory(e.Category)) {
 			continue
 		}
 		out = append(out, e)
