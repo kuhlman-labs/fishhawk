@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -1221,5 +1222,459 @@ func TestBeginSupersededFixupArm_RefusesAlreadyConverted(t *testing.T) {
 	}
 	if n := len(chainDelta(sd.au, before)); n != 0 {
 		t.Errorf("rows appended = %d, want 0", n)
+	}
+}
+
+// Without the enqueue preflight the marker and void both survive not_queued.
+func TestRerunQueuedFixup_Admission(t *testing.T) {
+	for _, name := range []string{"blocking_concern", "active_entry", "queue_read_error", "undeterminable"} {
+		t.Run(name, func(t *testing.T) {
+			f := newMCQFixture(t)
+			r := f.seed("repair", "r0", []byte(mcvUndelegatedSpecYAML))
+			seq := f.queuedD6(r, "r0", "r1")
+			want := mergeQueueReasonBlockingConcernOpen
+			switch name {
+			case "active_entry", "blocking_concern":
+				f.raiseConcern(r, "high", "")
+				if name == "active_entry" {
+					f.enqueueDirect(r, "r1")
+					if adm, err := f.store.AdmitNext(t.Context(), mqpBase()); err != nil || !adm.Admitted {
+						t.Fatalf("admit own entry: %+v %v", adm, err)
+					}
+				}
+			case "queue_read_error":
+				want = "queue lookup failed"
+				f.srv.cfg.MergeQueue = &mcqFaultStore{Store: f.store, activeForRun: func(uuid.UUID) (mergequeue.Status, bool, error) {
+					return mergequeue.Status{}, false, errors.New(want)
+				}}
+			case "undeterminable":
+				want = mergeQueueReasonUndeterminable
+				f.srv.cfg.ConcernRepo = mqeErrConcerns{f.srv.cfg.ConcernRepo}
+			}
+			if name != "active_entry" {
+				resp := f.rerun(r)
+				markers, verdicts := f.rows(r, CategoryStageFixupSuperseded), f.rows(r, CategoryMergeCandidateVerified)
+				if len(markers) != 0 || len(verdicts) != 1 || len(f.triggers(r)) != 1 || len(f.entries(r)) != 1 {
+					t.Fatalf("refusal persisted markers=%d verdicts=%d triggers=%d queue rows=%d, want 0/1/1/1", len(markers), len(verdicts), len(f.triggers(r)), len(f.entries(r)))
+				}
+				if !strings.Contains(resp.MergeCandidateVerifyRefusal, want) || !strings.Contains(resp.MergeCandidateVerifyRefusal, "NOTHING was written") ||
+					f.stageState(r.impl.ID) != run.StageStateAwaitingHostDispatch || f.srv.resolveMergeCandidateVerifyTrigger(t.Context(), r.id, r.impl.ID) != nil {
+					t.Fatalf("want %s and dispatchable repair, got %+v", want, resp)
+				}
+				if name != "blocking_concern" {
+					return
+				}
+				f.exec("UPDATE review_concerns SET state='addressed' WHERE run_id=$1", r.id)
+			}
+			resp := f.rerun(r)
+			conv := f.conversionTriggers(r)
+			if !resp.MergeCandidateFixupSuperseded || len(conv) != 1 || conv[0].SupersedesFixupTriggerSequence != seq || conv[0].Cause != mergeCandidateCauseBaseAdvance {
+				t.Fatalf("want own-entry conversion with original cause, got %+v %+v", resp, conv)
+			}
+		})
+	}
+}
+
+type rerunWindow struct {
+	mergequeue.MergeWindowStore
+	mergequeue.MergeWindowPassStarter
+	late bool
+	err  error
+}
+
+func (w rerunWindow) MergeWindowStands(_ context.Context, base mergequeue.Base) (*mergequeue.MergeWindow, error) {
+	if w.err != nil || w.late {
+		return nil, w.err
+	}
+	return &mergequeue.MergeWindow{ID: uuid.New(), BaseRef: base.BaseRef}, nil
+}
+
+// The atomic barrier remains reachable when the advisory check is removed
+// or a window opens between preview and append.
+func (w rerunWindow) StartEntryPass(context.Context, mergequeue.StartEntryPassRequest) (mergequeue.StartEntryPassResult, error) {
+	return mergequeue.StartEntryPassResult{}, mergequeue.ErrMergeWindowBarrier
+}
+
+func TestRebaseRerunFailedVerify_WindowOpensAfterVoid(t *testing.T) {
+	sd := seedMCVRebase(t, upToDateRebaseStub())
+	impl, _, seq := seedFailedRebaseHead(t, sd)
+	w := rerunWindow{late: true}
+	sd.s.mergeWindows = &mergeWindowCapability{store: w, starter: w}
+	before := chainLen(sd.au)
+	resp := postFixupRerun(t, sd)
+	mc := mcRows(chainDelta(sd.au, before))
+	if !resp.MergeCandidateVerifyRerun || resp.MergeCandidateVerifyState != mergeCandidateStateUnverified || !strings.Contains(resp.MergeCandidateVerifyRefusal, "WAS voided") ||
+		!strings.Contains(resp.MergeCandidateVerifyRefusal, mergeWindowReasonBarrier) || strings.Contains(resp.MergeCandidateVerifyRefusal, "nothing was written") ||
+		len(mc) != 1 || decodeVerified(t, mc[0].Payload).VoidsSequence != seq || impl.State != run.StageStateSucceeded {
+		t.Fatalf("late barrier: %+v audit=%v", resp, deltaCategories(mc))
+	}
+}
+
+type rerunChangedRun struct {
+	run.Repository
+	impl   uuid.UUID
+	change func(*run.Run)
+}
+
+func (r rerunChangedRun) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	row, err := r.Repository.GetRun(ctx, id)
+	if err == nil && stageAdmissionHeldBy(ctx, r.impl) {
+		copy := *row
+		r.change(&copy)
+		return &copy, nil
+	}
+	return row, err
+}
+
+func TestRebaseRerunFailedVerify_Preflight(t *testing.T) {
+	t.Run("child_import", testRerunChildImport)
+	for _, tc := range []struct{ name, want string }{
+		{"acceptance_running", "running"}, {"closed_review", "already resolved"}, {"missing_review", "no review stage"},
+		{"pending_unproven", "pending"}, {"ordinary_parked", "awaiting_host_dispatch"}, {"prior_round_parked", "awaiting_host_dispatch"},
+		{"terminal_run", "terminal"}, {"unreadable_stages", "stages read failed"}, {"unreadable_pr", "re-read tracked pull request"},
+		{"failure_replaced", "failure or classification changed"}, {"wrong_stage", "implement stage changed"}, {"head_moved", "head, branch or base changed"},
+		{"live_trigger", "outstanding verify"}, {"command_lost", "command changed"}, {"wrong_branch", "head, branch or base changed"},
+		{"missing_base", "missing operator"}, {"missing_actor", "missing operator"}, {"empty_sha", "missing operator"}, {"invalid_cause", "valid depth-one cause"},
+		{"queue_read_error", "queue read failed"}, {"not_eligible", "not_queued"}, {"window_blocked", "standing merge window"},
+		{"window_read_error", "window lookup failed"}, {"implement_fence_busy", "implement admission fence is busy"},
+		{"acceptance_fence_busy", "acceptance admission fence is busy"}, {"open_gate_receipt", "standing merge window"},
+		{"changed_pr", "tracked pull request or installation changed"}, {"unreadable_trigger", "read outstanding verify"},
+		{"wrong_parent_branch", "consolidated branch"}, {"invalid_fresh_spec", "invalid workflow spec"}, {"implement_running", "running"},
+		{"invalid_recorded_cause", "failed verdict cause"}, {"fenced_state_error", "re-read verify state"},
+		{"recorded_read_error", "read failed verdict"}, {"fenced_proof_error", "proof unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := seedMCVRebase(t, upToDateRebaseStub())
+			impl, trSeq, seq := seedFailedRebaseHead(t, sd)
+			sd.s.cfg.Orchestrator = &orchestrator.Orchestrator{Runs: sd.rr, Audit: sd.au}
+			var acc *run.Stage
+			var q *mcqFaultStore
+			var release func()
+			var direct bool
+			st, err := sd.s.mergeCandidateVerifyState(t.Context(), sd.rr.getRuns[sd.runID], rebaseNewHeadSHA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := mergeCandidateVerifyParams{Branch: sd.stub.headRef, BaseRef: rebaseBaseRef, HeadSHA: rebaseNewHeadSHA, Cause: st.Cause}
+			switch tc.name {
+			case "acceptance_running", "pending_unproven", "ordinary_parked", "prior_round_parked", "implement_fence_busy", "acceptance_fence_busy", "wrong_parent_branch":
+				acc = parkRebaseParent(t, sd, tc.name != "pending_unproven" && tc.name != "ordinary_parked")
+				switch tc.name {
+				case "acceptance_running":
+					acc.State = run.StageStateRunning
+				case "pending_unproven":
+					acc.State = run.StageStatePending
+				case "prior_round_parked":
+					seedMCVRow(sd, &impl.ID, "implement_review_started", map[string]any{"head_sha": rebasePriorHeadSHA})
+				case "wrong_parent_branch":
+					sd.stub.headRef = "different-branch"
+				case "implement_fence_busy":
+					release = sd.s.cfg.Orchestrator.LockStageAdmission(impl.ID)
+				case "acceptance_fence_busy":
+					release = sd.s.cfg.Orchestrator.LockStageAdmission(acc.ID)
+				}
+			case "closed_review":
+				sd.review.State = run.StageStateSucceeded
+			case "missing_review":
+				sd.rr.stagesByRunID[sd.runID] = []*run.Stage{impl}
+			case "terminal_run":
+				sd.rr.getRuns[sd.runID].State = run.StateSucceeded
+			case "implement_running":
+				impl.State = run.StageStateRunning
+			case "unreadable_stages":
+				sd.s.cfg.RunRepo = mqeErrRuns{sd.rr}
+			case "unreadable_pr":
+				sd.stub.prStatusSeq = []int{200, 404}
+			case "failure_replaced":
+				sd.stub.onPRCall = func(n int) {
+					if n == 2 {
+						seedMCVRow(sd, &impl.ID, CategoryMergeCandidateVerified, mergeCandidateVerifiedPayload{HeadSHA: rebaseNewHeadSHA, Result: mergeCandidateResultFailed, Cause: st.Cause, TriggerSequence: trSeq, VerifyCommand: mcvCommand})
+					}
+				}
+			case "wrong_stage":
+				// Move the pair together so there is no live implement trigger
+				// to mask the checked void's stage guard.
+				sd.au.appended[trSeq-1].StageID = &sd.review.ID
+				sd.au.appended[seq-1].StageID = &sd.review.ID
+			case "invalid_recorded_cause":
+				bad := decodeVerified(t, sd.au.appended[seq-1].Payload)
+				bad.Cause = "bogus"
+				sd.au.appended[seq-1].Payload, _ = json.Marshal(bad)
+			case "head_moved":
+				sd.stub.headSHASeq = []string{rebaseNewHeadSHA, rebasePriorHeadSHA}
+			case "wrong_branch":
+				sd.stub.onPRCall = func(n int) {
+					if n == 1 {
+						sd.stub.mu.Lock()
+						sd.stub.headRef = "other"
+						sd.stub.mu.Unlock()
+					}
+				}
+			case "live_trigger":
+				seedRebaseFanIn(sd, impl, rebasePriorHeadSHA, "")
+			case "unreadable_trigger":
+				seedMCVRow(sd, &impl.ID, CategoryStageMergeCandidateVerifyTriggered, map[string]any{})
+			case "command_lost", "changed_pr", "invalid_fresh_spec":
+				sd.s.cfg.RunRepo = rerunChangedRun{sd.rr, impl.ID, func(r *run.Run) {
+					switch tc.name {
+					case "command_lost":
+						r.WorkflowSpec = []byte(mcvNoVerifySpecYAML)
+					case "invalid_fresh_spec":
+						r.WorkflowSpec = []byte("[")
+					case "changed_pr":
+						r.PullRequestURL = nil
+					}
+				}}
+			case "fenced_state_error", "recorded_read_error", "fenced_proof_error":
+				if tc.name == "fenced_proof_error" {
+					acc = parkRebaseParent(t, sd, true)
+				}
+				sd.s.cfg.AuditRepo = &rerunReadFault{auditFake: sd.au, impl: impl.ID, fault: tc.name}
+			case "missing_base", "empty_sha", "invalid_cause", "missing_actor":
+				direct = true
+				switch tc.name {
+				case "missing_base":
+					p.BaseRef = ""
+				case "empty_sha":
+					p.HeadSHA = ""
+				case "invalid_cause":
+					p.Cause = "bogus"
+				}
+			case "queue_read_error", "not_eligible":
+				q = &mcqFaultStore{activeForRun: func(uuid.UUID) (mergequeue.Status, bool, error) {
+					if tc.name == "queue_read_error" {
+						return mergequeue.Status{}, false, errors.New("queue read failed")
+					}
+					return mergequeue.Status{}, false, nil
+				}}
+				sd.s.cfg.MergeQueue = q
+			case "window_blocked", "window_read_error", "open_gate_receipt":
+				w := rerunWindow{}
+				if tc.name == "window_read_error" {
+					w.err = errors.New("window lookup failed")
+				}
+				sd.s.mergeWindows = &mergeWindowCapability{store: w, starter: w}
+			}
+			before := chainLen(sd.au)
+			implBefore, reviewBefore := impl.State, sd.review.State
+			var accBefore run.StageState
+			if acc != nil {
+				accBefore = acc.State
+			}
+			var why string
+			if direct {
+				ctx := withRebaseOperator(httptest.NewRequest("POST", "/", nil)).Context()
+				if tc.name == "missing_actor" {
+					ctx = t.Context()
+				}
+				out := sd.s.rebaseRerunFailedMergeCandidateVerify(ctx, sd.rr.getRuns[sd.runID], impl, nil, p, st, mcvCommand, rerunReason)
+				why = out.Refusal
+			} else {
+				resp := postFixupRerun(t, sd)
+				if release != nil {
+					release()
+				}
+				why = resp.MergeCandidateVerifyRefusal
+				if resp.MergeCandidateVerifyTriggered || resp.MergeCandidateVerifyRerun || resp.MergeCandidateVerifyState != mergeCandidateStateFailed {
+					t.Errorf("incorrect refusal: %+v", resp)
+				}
+				if tc.name == "open_gate_receipt" && (resp.ReparkedReviewStageID != sd.review.ID.String() || len(sd.rr.transitionStageCalls) != 2 || sd.rr.transitionStageCalls[0].To != run.StageStatePending || sd.rr.transitionStageCalls[1].To != run.StageStateAwaitingApproval) {
+					t.Errorf("missing review re-park: %+v", resp)
+				}
+			}
+			if tc.name == "failure_replaced" {
+				seq = int64(before + 2)
+				if got := deltaCategories(chainDelta(sd.au, before)); !slices.Equal(got, []string{CategoryBranchRebased, CategoryMergeCandidateVerified}) {
+					t.Fatalf("unexpected writes: %v", got)
+				}
+				before += 2
+			}
+			requireIntactFailure(t, sd, seq, before, !direct && tc.name != "failure_replaced")
+			if !strings.Contains(why, tc.want) || !strings.Contains(why, "NOT voided") || !strings.Contains(why, "fishhawk_rebase_run_branch") {
+				t.Errorf("want %q and retry remedy, got %s", tc.want, why)
+			}
+			if tc.name == "implement_running" && (!strings.Contains(why, impl.ID.String()) || !strings.Contains(why, "wait for the stage to settle")) {
+				t.Errorf("missing wait instruction for active implement: %s", why)
+			}
+			if impl.State != implBefore || sd.review.State != reviewBefore || (acc != nil && acc.State != accBefore) {
+				t.Fatal("stage changed on refusal")
+			}
+			for _, call := range sd.rr.transitionStageCalls {
+				if call.StageID != sd.review.ID || reviewBefore != run.StageStateAwaitingApproval {
+					t.Fatalf("unexpected transition %+v", call)
+				}
+			}
+			if q != nil {
+				for _, call := range q.calls {
+					if call.method != "ActiveForRun" {
+						t.Fatalf("unexpected queue call %+v", call)
+					}
+				}
+			}
+			if release != nil {
+				if retry := postFixupRerun(t, sd); !retry.MergeCandidateVerifyTriggered || !retry.MergeCandidateVerifyRerun {
+					t.Fatalf("retry after unlock: %+v", retry)
+				}
+			}
+		})
+	}
+}
+
+type rerunReadFault struct {
+	*auditFake
+	impl  uuid.UUID
+	fault string
+	reads int
+}
+
+func (a *rerunReadFault) ListForRunByCategory(ctx context.Context, id uuid.UUID, category string) ([]*audit.Entry, error) {
+	if stageAdmissionHeldBy(ctx, a.impl) {
+		if a.fault == "fenced_proof_error" && category == "implement_review_started" {
+			return nil, errors.New("proof unavailable")
+		}
+		if category == CategoryMergeCandidateVerified {
+			a.reads++
+			if a.fault == "fenced_state_error" || (a.fault == "recorded_read_error" && a.reads == 2) {
+				return nil, errors.New("state read failed")
+			}
+		}
+	}
+	return a.auditFake.ListForRunByCategory(ctx, id, category)
+}
+
+func requireIntactFailure(t *testing.T, sd *rebaseSeed, seq int64, before int, receipt bool) {
+	t.Helper()
+	st, err := sd.s.mergeCandidateVerifyState(t.Context(), sd.rr.getRuns[sd.runID], rebaseNewHeadSHA)
+	delta := deltaCategories(chainDelta(sd.au, before))
+	var want []string
+	if receipt {
+		want = []string{CategoryBranchRebased}
+	}
+	if err != nil || st.State != mergeCandidateStateFailed || st.VerdictSequence != seq || !slices.Equal(delta, want) {
+		t.Fatalf("effective failure = %+v err=%v, want failed sequence %d and %v, got %v", st, err, seq, want, delta)
+	}
+}
+
+// Real admission can import a missed child concern. Only that import and
+// the two branch receipts survive these refused attempts.
+func testRerunChildImport(t *testing.T) {
+	f := newMCQFixture(t)
+	b := f.seed("parent", "b0", []byte(mcvUndelegatedSpecYAML))
+	f.behind(b, "b0", "b1")
+	if resp := f.rebase(b); !resp.MergeCandidateVerifyTriggered {
+		t.Fatalf("start: %+v", resp)
+	}
+	f.verdict(b, mergeCandidateResultFailed)
+	f.setStage(b.impl.ID, run.StageStateSucceeded)
+	f.setStage(b.review.ID, run.StageStateAwaitingApproval)
+	f.mcqAppend(b, "implement_review_started", map[string]any{"head_sha": "older"})
+	f.exec("UPDATE stages SET sequence=4 WHERE id=$1", b.review.ID)
+	acc, err := f.repo.CreateStage(t.Context(), run.CreateStageParams{RunID: b.id, Sequence: 3, Type: run.StageTypeAcceptance, ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.setStage(acc.ID, run.StageStateSucceeded)
+	kind, subject := audit.ActorAgent, "runner"
+	if _, err := f.audit.AppendChained(t.Context(), audit.ChainAppendParams{RunID: b.id, StageID: &acc.ID, Timestamp: time.Now().UTC(), Category: CategoryAcceptanceOutcomeRecorded, ActorKind: &kind, ActorSubject: &subject, Payload: json.RawMessage(`{"verdict":"passed","head_sha":"b1"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	src := mqeSeedLostImport(t, f, b)
+	before, err := f.audit.ListForRun(t.Context(), b.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		resp := f.rerun(b)
+		if !strings.Contains(resp.MergeCandidateVerifyRefusal, mergeQueueReasonBlockingConcernOpen) || !strings.Contains(resp.MergeCandidateVerifyRefusal, "NOT voided") ||
+			resp.MergeCandidateVerifyRerun || resp.MergeCandidateVerifyTriggered || resp.ReparkedReviewStageID != b.review.ID.String() {
+			t.Fatalf("expected imported blocking concern refusal, got %+v", resp)
+		}
+	}
+	rows, err := f.audit.ListForRun(t.Context(), b.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delta []string
+	for _, e := range rows[len(before):] {
+		delta = append(delta, e.Category)
+	}
+	copies := mqeParentConcerns(t, f, b)
+	if len(copies) != 1 || copies[0].RolledUpFrom == nil || *copies[0].RolledUpFrom != src.ID ||
+		!slices.Equal(delta, []string{CategoryBranchRebased, CategoryConcernRolledUp, CategoryBranchRebased}) ||
+		len(f.entries(b)) != 1 || f.stageState(b.impl.ID) != run.StageStateSucceeded || f.stageState(acc.ID) != run.StageStateSucceeded ||
+		f.stageState(b.review.ID) != run.StageStateAwaitingApproval {
+		t.Fatalf("refusal effects: copies=%+v audit=%v queue=%+v"+rebaseDocHint, copies, delta, f.entries(b))
+	}
+	f.requireState(b, mergequeue.StateEjected, mergeCandidateQueueReasonVerifyFailed)
+	requireReasons(t, f.srv.mergeQueueAdmissionEligibility(t.Context(), f.runRow(b), "b1"), mergeQueueReasonBlockingConcernOpen)
+	slots, err := f.srv.cfg.Concurrency.StatusForStages(t.Context(), []uuid.UUID{b.impl.ID, acc.ID})
+	if err != nil || len(slots) != 0 {
+		t.Fatalf("slots=%+v err=%v", slots, err)
+	}
+}
+
+type rerunVoidBarrier struct {
+	*auditFake
+	reached, release chan struct{}
+	once             sync.Once
+}
+
+func (b *rerunVoidBarrier) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	if p.Category == CategoryMergeCandidateVerified {
+		b.once.Do(func() { close(b.reached) })
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return b.auditFake.AppendChained(ctx, p)
+}
+
+func TestRebaseRerunFailedVerify_ConcurrentFirstFanIn(t *testing.T) {
+	f, acc := newFirstFanInFixture(t, fanInVerifySpec)
+	f.seedBaseAdvanceHead()
+	f.seedVerdict(fanInHead, mergeCandidateResultFailed)
+	stub := upToDateRebaseStub()
+	stub.headSHA, stub.headRef = fanInHead, f.branch
+	stub.compareByPair = map[string][]string{"main..." + f.branch: {fanInHead}}
+	f.s.cfg.GitHub = newRebaseGitHubClient(t, stub)
+	b := &rerunVoidBarrier{auditFake: f.au, reached: make(chan struct{}), release: make(chan struct{})}
+	f.s.cfg.AuditRepo = b
+	before := chainLen(f.au)
+	call := func() *httptest.ResponseRecorder {
+		return postRebaseBranch(t, f.s, f.parent.ID, rebaseBranchRequest{Confirm: true, Reason: rerunReason, RerunFailedVerify: true}, withRebaseOperator)
+	}
+	done := make(chan *httptest.ResponseRecorder, 2)
+	go func() { done <- call() }()
+	select {
+	case <-b.reached:
+	case w := <-done:
+		t.Fatalf("did not reach void: %s", w.Body)
+	case <-time.After(timescale.D(10 * time.Second)):
+		close(b.release)
+		t.Fatal("void barrier timeout")
+	}
+	go func() { done <- call() }()
+	select {
+	case w := <-done:
+		close(b.release)
+		if resp := decodeRebase(t, w); !strings.Contains(resp.MergeCandidateVerifyRefusal, "implement admission fence is busy") || resp.MergeCandidateVerifyRerun {
+			t.Fatalf("duplicate: %+v", resp)
+		}
+	case <-time.After(timescale.D(10 * time.Second)):
+		close(b.release)
+		t.Fatal("unbounded wait for fence")
+	}
+	select {
+	case w := <-done:
+		resp := decodeRebase(t, w)
+		mc := mcRows(chainDelta(f.au, before))
+		if !resp.MergeCandidateVerifyTriggered || !resp.MergeCandidateVerifyRerun || len(mc) != 2 || decodeVerified(t, mc[0].Payload).VoidsSequence != int64(before) ||
+			mc[1].Category != CategoryStageMergeCandidateVerifyTriggered || f.state(acc.ID) != run.StageStateAwaitingHostDispatch || f.state(f.impl.ID) != run.StageStatePending {
+			t.Fatalf("expected one void and one start, got %+v %v", resp, deltaCategories(mc))
+		}
+	case <-time.After(timescale.D(10 * time.Second)):
+		t.Fatal("winner did not release the fences")
 	}
 }
