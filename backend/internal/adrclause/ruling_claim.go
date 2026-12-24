@@ -221,7 +221,8 @@ func checkRulingRestrictions(r Result, path, id string, facts []restrictionFact)
 // Winner is set only for a single settled ADR answer. Keep every supported
 // answer and its citations even beside an independent gap or disagreement.
 type rulingComparison struct {
-	Answers   map[string]string // clause ID -> answer
+	Answers   map[string]string // clause ID -> eligible answer
+	exact     map[string]string // exact readings, independent of qualifier evidence
 	Citations []Citation
 	readings  []restrictionFact
 	Winner    string
@@ -301,6 +302,7 @@ func collectRulingAnswers(b boundClaim, q questionEvidence, r Result) rulingComp
 		byID[id] = append(byID[id], f)
 	}
 	out.Answers = map[string]string{}
+	out.exact = map[string]string{}
 	for _, id := range slices.Sorted(maps.Keys(byID)) {
 		if view.Accounts[clauseOwner(id)] == Residual {
 			continue
@@ -328,6 +330,7 @@ func collectRulingAnswers(b boundClaim, q questionEvidence, r Result) rulingComp
 			out.merge(limits.Markers)
 			out.Citations = append(out.Citations, *c.Citation)
 			out.Citations = append(out.Citations, limits.Citations...)
+			out.exact[id] = answer
 			if _, disputed := gaps.Incomplete[Reason{"ambiguous_answer", id}]; disputed || !limits.Allowed {
 				continue
 			}

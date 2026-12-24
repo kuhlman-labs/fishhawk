@@ -359,6 +359,7 @@ type rulingQuestion struct {
 	peers        []rulingPeer
 	alternatives []string
 	citations    map[string]Citation
+	exact        map[string]string
 	answers      map[string]string
 	readings     []restrictionFact
 	Markers
@@ -371,7 +372,10 @@ func (questions rulingQuestions) group(a rulingAnswer) *rulingQuestion {
 			return prior
 		}
 	}
-	group := &rulingQuestion{alternatives: a.Alternatives, citations: map[string]Citation{}, answers: map[string]string{}}
+	group := &rulingQuestion{
+		alternatives: a.Alternatives, citations: map[string]Citation{},
+		exact: map[string]string{}, answers: map[string]string{},
+	}
 	questions[a.Question] = append(questions[a.Question], group)
 	return group
 }
@@ -413,12 +417,14 @@ func (q *rulingQuestion) add(result rulingComparison) {
 		}
 	}
 	q.readings = append(q.readings, result.readings...)
-	for id, answer := range result.Answers {
-		if prior, ok := q.answers[id]; ok && prior != answer {
+	// Compare all exact readings, but never assemble a vote from separate deliveries.
+	for id, answer := range result.exact {
+		if prior, ok := q.exact[id]; ok && prior != answer {
 			q.gap("ambiguous_answer", id)
 		}
-		q.answers[id] = answer
+		q.exact[id] = answer
 	}
+	maps.Copy(q.answers, result.Answers)
 }
 
 // A qualifier has one reading on this path, even across unrelated questions

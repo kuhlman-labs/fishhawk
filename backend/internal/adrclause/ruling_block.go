@@ -138,21 +138,19 @@ func (comments rulingComments) exampleReader(mask string, base int) func(int) in
 			if example := exampleRE.FindString(text[start:]); example != "" {
 				return offsets[start+len(example)-1] + 1
 			}
-			// Never cross code, a quotation or an unrelated line to
-			// complete a subject or a parenthesized outcome label.
-			var prefix string
+			// A complete styled subject can contain masked text or a
+			// soft wrap. Neither can bridge an outcome label.
 			if detail := detailRE.FindStringSubmatch(bold[start]); detail != nil {
-				prefix = detail[1]
-				start += len(prefix) + 1 // subject and its period or colon
+				start += len(detail[1]) + 1 // subject and its period or colon
 			} else {
-				prefix = rulingOutcome.FindString(text[start:])
+				prefix := rulingOutcome.FindString(text[start:])
 				start += len(prefix)
 				if prefix == "" || strings.HasSuffix(prefix, " ") && bold[start-1] == "" {
 					return 0
 				}
-			}
-			if strings.ContainsAny(prefix, "\x01\x02\n") {
-				return 0
+				if strings.ContainsAny(prefix, "\x01\x02\n") {
+					return 0
+				}
 			}
 			if strings.HasPrefix(text[start:], " ") {
 				start++

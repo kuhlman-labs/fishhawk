@@ -170,6 +170,9 @@ func rulingCommentCases() []rulingProseCase {
 	pair("comment_hidden_blank_same", "Keep. ` <!-- x\n\n--> ` Choose: 2. `", 71, 4)
 	pair("example_comment_inside", "Keep.\nExam<!-- x -->ple: Choose: 2.", 74, 3)
 	pair("example_comment_colon", "Keep.\nExample<!-- x -->: Choose: 2.", 74, 3)
+	pair("prefix_detail_code", "Keep.\n**Notes `x`:** Example: Choose: 2.", 79, 3)
+	pair("prefix_detail_quote", "Keep.\n**Notes “x”:** Example: Choose: 2.", 83, 3)
+	pair("prefix_detail_wrap", "Keep.\n**Notes\ncontinued:** Example: Choose: 2.", 85, 4)
 
 	for _, row := range []struct{ name, prefix, boundary string }{
 		{"item", "Keep.", "- y\n"},
@@ -291,9 +294,12 @@ var rulingProseCases = append(rulingCommentCases(), []rulingProseCase{
 	{"prefix_styled_after", "Keep.\n**Notes:** Example: Choose: 1. Choose: 2.", 86, 3, true},
 	{"prefix_styled_gap", "Keep.\n**Notes:** `x` Example: Choose: 2.", 79, 3, true},
 	{"prefix_plain_gap", "Keep.\nDecision Example: Choose: 2.", 73, 3, true},
-	{"prefix_detail_code", "Keep.\n**Notes `x`:** Example: Choose: 2.", 79, 3, true},
-	{"prefix_detail_quote", "Keep.\n**Notes “x”:** Example: Choose: 2.", 83, 3, true},
-	{"prefix_detail_wrap", "Keep.\n**Notes\ncontinued:** Example: Choose: 2.", 85, 4, true},
+	{"prefix_detail_code_choice", "Keep.\n**Notes `x`:** Choose: 2.", 70, 3, true},
+	{"prefix_outcome_code", "Keep.\nDecision (`x`): Example: Choose: 2.", 80, 3, true},
+	{"prefix_detail_quote_choice", "Keep.\n**Notes “x”:** Choose: 2.", 74, 3, true},
+	{"prefix_outcome_quote", "Keep.\nDecision (“x”): Example: Choose: 2.", 84, 3, true},
+	{"prefix_detail_wrap_choice", "Keep.\n**Notes\ncontinued:** Choose: 2.", 76, 4, true},
+	{"prefix_outcome_wrap", "Keep.\nDecision (one\ntwo): Example: Choose: 2.", 84, 4, true},
 	{"prefix_styled_fresh", "Keep.\n**Notes:** Example: pick\nChoose: 2.", 80, 4, true},
 	{"hidden_reset", "Keep. ` <!-- x\n## H\n--> `ignored`\n\nChoose: 2.", 84, 6, true},
 	{"hidden_new_run", "Keep. ` <!-- x\n- a\n--> `first` ` <!-- y\n***\n--> `second` Choose: 2.", 106, 6, true},

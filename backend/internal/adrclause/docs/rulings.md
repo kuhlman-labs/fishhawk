@@ -180,14 +180,21 @@ label such as `Decision:` or a styled subject such as `**Notes:**` or
 the scanner folds runs of spaces and tabs between words, ignores case
 and bold markers, and skips actual comments in either label, including
 before punctuation. Thus `Final **Deci<!-- x -->sion:** For   ex<!-- y -->ample,`
-still introduces an example. Without the example label, the same
-prefix can introduce a real choice.
+still introduces an example.
+
+A complete styled subject can contain inline code, a quotation or a
+soft wrap. In ``**Notes `x`:** Example: Choose: 2.`` the choice supplies
+no selection, claim or scope evidence. Without `Example:`, or after
+the example sentence ends, an independent choice remains visible.
+Code and quotations cannot bridge a label or connect a prefix to a
+label. An outcome label cannot span a soft wrap.
+
 Both `Exam<!-- x -->ple: Choose: 2.` and `Example<!-- x -->: Choose: 2.`
 hide the choice, even with repeated comments or a blank inside a comment.
-Spaces cannot join fragments of a word. Code, quotations and unrelated
-prose cannot bridge a label or connect it to a prefix. The scanner
-never joins text to create evidence. For example, `1<!-- x -->2` cannot
-establish option `12`, and neither fragment is a whole option.
+Spaces cannot join fragments of a word. Unrelated prose cannot connect
+a prefix to an example. The scanner never joins text to create evidence.
+For example, `1<!-- x -->2` cannot establish option `12`, and neither
+fragment is a whole option.
 ASCII letters, digits and underscores on opposite sides of adjacent
 comments still belong to the same word. Spaces and punctuation such as
 a colon separate words, so `Choose: <!-- x -->2.` can supply option `2`.
@@ -252,9 +259,14 @@ Without a deciding ADR, keep both opposing peer citations.
 
 An exact clause reading survives a malformed or stale duplicate. Keep
 `comparison_citation` or `clause_meaning` local to the faulty delivery.
-Contradictory exact answers give `ambiguous_answer` even within one
-occurrence. Retain the governing and restriction citations and withhold
-the disputed answer from priority.
+Compare exact answers to the same clause before deciding priority.
+Contradictions within or across deliveries give every dependent claim
+`ambiguous_answer`, even when one delivery lacks a required condition
+or exception. Keep `missing_restriction` local to that delivery. Retain
+the governing and qualifying citations. A disputed answer cannot decide
+priority or establish opposition. An undisputed answer can do so only
+when the same delivery supplies all required qualifiers and they allow
+the path.
 
 Compare exact condition and exception readings across all questions and
 alternative sets on the same path, including a reading that excludes the
