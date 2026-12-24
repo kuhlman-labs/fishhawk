@@ -76,7 +76,7 @@ A label is refused when, trimmed and compared case-folded, it contains a crew-ro
 
 ## Replies and closes
 
-These bodies are not part of this schema. Their routes come with #5934, and the rules live in `ValidateAnswer` and `ValidateClose`.
+These bodies are not part of this schema. The routes exist (#5934): `POST /v0/captain-requests/{id}/answer`, `/withdraw` and `/dismiss` (`docs/api/v0.openapi.yaml`). The rules live in `ValidateAnswer` and `ValidateClose`, and the routes add a strict member check (`backend/internal/server/docs/crew.md` § Captain-request routes).
 
 | Request kind | Choice | Text | Reason |
 |---|---|---|---|

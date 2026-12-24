@@ -13,6 +13,10 @@ The deploy record's `environment` label — the `environment` field of the KindD
 - **Best-effort, silent fallback.** A nil `ApprovalRepo`, a `ListForStage` error, an absent/unparseable spec, or a workflow/deploy stage the spec does not carry all return `""` and fall back — never an error. The label is a convenience surface; `external_run_url` + `outcome` remain the authoritative outcome fields.
 - **First-wins in the fallback is the #2218-characterized behavior**, retained deliberately: on a legacy duplicate-kind `allowed_environments` document the fallback reports the first entry. Selection across MULTIPLE deploy stages is now STAGE-SCOPED (#2642): the gate, the record, and the trigger each key on the deploy stage matching the stage row being acted on, so a second deploy stage gates and labels against its OWN `allowed_environments`, not the first stage's.
 
+## Captain-request routes (`captain_request.go`, `captain_request_answer.go`, E119.2 / #5934)
+
+`POST /v0/captain-requests` (raise), `GET /v0/captain-requests` (list), `GET /v0/captain-requests/{id}` (read, optional `wait`), and `POST /v0/captain-requests/{id}/answer`, `/withdraw` and `/dismiss` (ADR-159 D2, D3, D5, D6). Run-bound, first-officer-seat, watch-seat and host-dispatcher identities are refused on every route; operator agents are refused on answer and dismiss only. The authorization matrix, the one guard ladder, the uniform 404, the D6 response contract, the server-side derivations and the residuals are in [crew.md](crew.md) § Captain-request routes.
+
 ## Run lifecycle endpoints
 
 ### Run CRUD handlers (`runs.go`)
