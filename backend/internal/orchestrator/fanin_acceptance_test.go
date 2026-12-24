@@ -17,8 +17,10 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/defaultbranch"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // #4785: a workflow that orders acceptance BEFORE review (feature_change)
@@ -1510,4 +1512,511 @@ func TestTryShortCircuitAcceptance_DecomposedParentFailOpen_RecordsUnavailableBe
 			t.Errorf("no WARN for the failed append; logs:\n%s", logs.String())
 		}
 	})
+}
+
+func recordFanInRound(t *testing.T, au *recordingAudit, p acceptanceAheadParent, category string) {
+	t.Helper()
+	_, err := au.AppendChained(t.Context(), audit.ChainAppendParams{
+		RunID: p.run.ID, StageID: &p.implement.ID, Category: category,
+		Payload: json.RawMessage(`{"head_sha":"older","review_authority":"advisory"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdvance_FirstFanInRecovery(t *testing.T) {
+	t.Run("round_already_started", func(t *testing.T) {
+		o, rs, gh, au, rec, _ := newFanInAcceptanceOrchestrator(t)
+		p := seedAcceptanceAheadParent(t, rs, run.StageStateSucceeded)
+		stampPR(p)
+		p.review.ExecutorKind = run.ExecutorHuman
+		p.acceptance.State = run.StageStateAwaitingHostDispatch
+		for _, event := range []string{"implement_review_started", "implement_reviewed"} {
+			recordFanInRound(t, au, p, event)
+			out, err := o.Advance(t.Context(), p.run.ID)
+			stages, readErr := rs.ListStagesForRun(t.Context(), p.run.ID)
+			if err != nil || readErr != nil || out != OutcomeNoOp || stages[2].State != run.StageStatePending ||
+				stages[1].State != run.StageStateAwaitingHostDispatch || len(rs.stageTransitions)+len(rec.calls)+len(gh.calls) != 0 {
+				t.Fatalf("after %s: review=%s acceptance=%s transitions=%d review calls=%d dispatches=%d outcome=%v errors=%v/%v; keep human review pending (orchestrator/README.md, Consolidation before acceptance)", event, p.review.State, p.acceptance.State, len(rs.stageTransitions), len(rec.calls), len(gh.calls), out, err, readErr)
+			}
+		}
+	})
+	for _, name := range []string{
+		"parked_again", "active_implement", "pending_implement", "acceptance_dispatched",
+		"acceptance_running", "prior_round", "no_pr", "unresolved_base", "ordinary",
+		"child_read_error", "acceptance_settled", "hosted_pending", "pending_short_circuit", "wake_once",
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, rs, gh, au, rec, legacy := newFanInAcceptanceOrchestrator(t)
+			o.DefaultBranch = defaultbranch.Static("trunk")
+			p := seedAcceptanceAheadParent(t, rs, run.StageStateSucceeded)
+			p.acceptance.State = run.StageStateAwaitingHostDispatch
+			if name == "pending_short_circuit" {
+				p = seedPlannedAcceptanceAheadParent(t, o, rs, acceptanceSkipPlanBytes(t, nil, fanInAllSkipCriteria()), run.StageStatePending)
+			}
+			if name == "pending_implement" {
+				p = seedPlannedAcceptanceAheadParent(t, o, rs, decomposedPlanBytes(t, []string{"one", "two"}), run.StageStateAwaitingHostDispatch)
+			}
+			h := wireRecovery(o, p, legacy)
+			wantReview, wantQueries, wantHosted := 0, 0, 0
+			wantHuman := run.StageStatePending
+			wantImpl := run.StageStateSucceeded
+			wantErr := ""
+			steps := 1
+			switch name {
+			case "parked_again":
+				steps, wantReview, wantQueries = 2, 2, 2
+			case "active_implement":
+				p.implement.State = run.StageStateRunning
+				wantImpl, wantQueries = run.StageStateRunning, 1
+			case "pending_implement":
+				p.implement.State = run.StageStatePending
+				wantImpl = run.StageStateAwaitingHostDispatch
+			case "acceptance_dispatched":
+				p.acceptance.State = run.StageStateDispatched
+			case "acceptance_running":
+				p.acceptance.State = run.StageStateRunning
+			case "prior_round":
+				recordFanInRound(t, au, p, "implement_review_started")
+			case "no_pr":
+				p.run.PullRequestURL = nil
+			case "unresolved_base":
+				o.DefaultBranch = defaultbranch.New(&countingRepoGetter{err: forge.ErrNotFound})
+				wantErr, wantQueries = "resolve default branch", 1
+			case "ordinary":
+				removeFanInChildren(rs, p)
+				wantHuman, wantReview = run.StageStateAwaitingApproval, 1
+			case "child_read_error":
+				rs.listRunsErr = errors.New("cannot read children")
+				wantErr = "cannot read children"
+			case "acceptance_settled":
+				p.acceptance.State = run.StageStateSucceeded
+				wantHuman, wantReview = run.StageStateAwaitingApproval, 1
+			case "hosted_pending":
+				p.run.RunnerKind = run.RunnerKindGitHubActions
+				p.acceptance.State = run.StageStatePending
+				wantReview, wantQueries = 1, 1
+			case "pending_short_circuit":
+				wantReview, wantQueries = 1, 1
+			case "wake_once":
+				p.run.RunnerKind = run.RunnerKindGitHubActions
+				p.acceptance.State = run.StageStatePending
+				recordFanInRound(t, au, p, "implement_review_started")
+				wantHosted = 1
+			}
+			wantAcc := p.acceptance.State
+			if wantHosted == 1 {
+				wantAcc = run.StageStateDispatched
+			}
+			before := len(rs.runs)
+			for i := 0; i < steps; i++ {
+				advance := o.Advance
+				if name == "wake_once" {
+					advance = o.AdvanceAfterFirstReviewStart
+				}
+				_, err := advance(t.Context(), p.run.ID)
+				if (wantErr == "" && err != nil) || (wantErr != "" && (err == nil || !strings.Contains(err.Error(), wantErr))) {
+					t.Fatalf("Advance error=%v, want %q", err, wantErr)
+				}
+			}
+			if p.review.State != wantHuman || p.acceptance.State != wantAcc || p.implement.State != wantImpl {
+				t.Errorf("implement/acceptance/review = %s/%s/%s, want %s/%s/%s", p.implement.State, p.acceptance.State, p.review.State, wantImpl, wantAcc, wantHuman)
+			}
+			if len(gh.createPRCalls) != 0 || len(rs.runs) != before || appendIndex(au, "plan_decomposed") >= 0 {
+				t.Error("re-entry opened a PR or repeated fan-out")
+			}
+			if h.queries != wantQueries || len(rec.calls) != wantReview || len(gh.calls) != wantHosted {
+				t.Errorf("queries/review/hosted = %d/%d/%d, want %d/%d/%d", h.queries, len(rec.calls), len(gh.calls), wantQueries, wantReview, wantHosted)
+			}
+			for _, call := range rec.calls {
+				if call.runID != p.run.ID || call.base != "trunk" || call.head != ConsolidatedBranch(p.run.ID) {
+					t.Errorf("wrong D5 target: %+v", call)
+				}
+			}
+			if _, rows := acceptanceRows(au); len(rows) != 0 || (appendIndex(au, "acceptance_dispatched") >= 0) != (wantHosted == 1) {
+				t.Fatalf("unexpected verdict or dispatch anchor: %+v", au.appended)
+			}
+			assertNoUnavailableRows(t, au)
+		})
+	}
+
+}
+
+// recoveryHook adds the optional capability without changing the #4785 fake.
+type recoveryHook struct {
+	*recordingFanInVerify
+	answer  FanInRecoveryAnswer
+	err     error
+	queries int
+}
+
+func (h *recoveryHook) FanInRecovery(context.Context, *run.Run, []*run.Stage) (FanInRecoveryAnswer, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.queries++
+	return h.answer, h.err
+}
+
+func wireRecovery(o *Orchestrator, p acceptanceAheadParent, legacy *recordingFanInVerify) *recoveryHook {
+	stampPR(p)
+	p.review.ExecutorKind = run.ExecutorHuman
+	p.review.ExecutorRef = "human"
+	h := &recoveryHook{recordingFanInVerify: legacy, answer: FanInRecoveryAnswer{
+		Applicable: true, Held: true, RequestReview: true, Remedy: "retry the failed verify", HeadSHA: "judged",
+	}}
+	o.FanInVerify = h
+	return h
+}
+
+func removeFanInChildren(rs *stubRuns, p acceptanceAheadParent) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	for id, r := range rs.runs {
+		if r.DecomposedFrom != nil && *r.DecomposedFrom == p.run.ID {
+			delete(rs.runs, id)
+		}
+	}
+}
+
+func TestFirstConsolidatedReviewPending(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		want  bool
+		fault string
+	}{
+		{"valid_park", true, ""}, {"receipt_only", true, ""}, {"older_head_start", false, ""},
+		{"no_child", false, ""}, {"terminal", false, ""}, {"nested_with_child", false, ""},
+		{"missing_pr", false, ""}, {"missing_implement", false, ""},
+		{"child_read_error", false, "list decomposed children"}, {"round_read_error", false, "list implement_review_started"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, rs, _, au, _, hook := newFanInAcceptanceOrchestrator(t)
+			p := seedAcceptanceAheadParent(t, rs, run.StageStateSucceeded)
+			wireRecovery(o, p, hook)
+			p.acceptance.State = run.StageStateAwaitingHostDispatch
+			switch tc.name {
+			case "receipt_only":
+				recordFanInRound(t, au, p, "review_round_rerun_requested")
+			case "older_head_start":
+				recordFanInRound(t, au, p, "implement_review_started")
+			case "no_child":
+				removeFanInChildren(rs, p)
+			case "terminal":
+				p.run.State = run.StateSucceeded
+			case "nested_with_child":
+				id := uuid.New()
+				p.run.DecomposedFrom = &id
+			case "missing_pr":
+				p.run.PullRequestURL = nil
+			case "missing_implement":
+				p.implement.Type = run.StageTypePlan
+			case "child_read_error":
+				rs.listRunsErr = errors.New("child read failed")
+			case "round_read_error":
+				o.Audit = &erroringCategoryAudit{au}
+			}
+			if !tc.want && tc.fault == "" && tc.name != "older_head_start" && tc.name != "no_child" {
+				rs.listRunsErr = errors.New("unrelated layout must skip child lookup")
+			}
+			got, err := FirstConsolidatedReviewPending(t.Context(), rs, o.Audit, p.run, rs.stages[p.run.ID])
+			if got != tc.want || (tc.fault == "" && err != nil) || (tc.fault != "" && (err == nil || !strings.Contains(err.Error(), tc.fault))) {
+				t.Fatalf("pending=%t err=%v, want %t fault %q", got, err, tc.want, tc.fault)
+			}
+		})
+	}
+}
+
+// Return detached snapshots so a competing marker cannot update the first
+// read in place and mask a missing re-read inside admission.
+type admissionProbeRuns struct {
+	*stubRuns
+	read   chan struct{}
+	once   sync.Once
+	onRead func()
+}
+
+func (r *admissionProbeRuns) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	rows, err := r.stubRuns.ListStagesForRun(ctx, id)
+	var copyRows []*run.Stage
+	for _, row := range rows {
+		cp := *row
+		copyRows = append(copyRows, &cp)
+	}
+	r.once.Do(func() { close(r.read) })
+	return copyRows, err
+}
+
+func (r *admissionProbeRuns) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if r.onRead != nil {
+		r.onRead()
+	}
+	return r.stubRuns.GetRun(ctx, id)
+}
+
+type reviewLockProbe func()
+
+func (f reviewLockProbe) DispatchConsolidatedReview(context.Context, uuid.UUID, string, string) { f() }
+
+func TestFirstFanInAcceptanceFence(t *testing.T) {
+	for _, name := range []string{"answer_changes", "recursive_advance", "hook_unlocked", "walk_awaiting", "walk_pending", "released_sha", "missing_capability", "marker_wins"} {
+		t.Run(name, func(t *testing.T) {
+			o, rs, gh, au, rec, legacy := newFanInAcceptanceOrchestrator(t, false)
+			p := seedPlannedAcceptanceAheadParent(t, o, rs, acceptanceSkipPlanBytes(t, nil, fanInAllSkipCriteria()), run.StageStatePending)
+			h := wireRecovery(o, p, legacy)
+			legacy.head = "different"
+			ctx := t.Context()
+			noSettlement := func() {
+				t.Helper()
+				if _, rows := acceptanceRows(au); len(rows) != 0 || len(gh.calls) != 0 || appendIndex(au, "acceptance_dispatched") >= 0 || p.review.State != run.StageStatePending {
+					t.Fatalf("unexpected settlement or dispatch: review=%s calls=%d audit=%+v", p.review.State, len(gh.calls), au.appended)
+				}
+			}
+			if name == "walk_awaiting" || name == "walk_pending" {
+				if name == "walk_awaiting" {
+					p.acceptance.State = run.StageStateAwaitingHostDispatch
+				}
+				logs := jsonLogger(o)
+				sc, live, err := o.TryShortCircuitAcceptance(ctx, p.run.ID, p.acceptance.ID)
+				if err != nil || sc != nil || live || h.queries != 1 || len(rec.calls) != 0 || len(rs.stageTransitions) != 0 || !strings.Contains(logs.String(), h.answer.Remedy) {
+					t.Fatalf("held walk=(%+v,%v,%v) queries=%d reviews=%d writes=%d logs=%s", sc, live, err, h.queries, len(rec.calls), len(rs.stageTransitions), logs)
+				}
+				noSettlement()
+				return
+			}
+			if name == "released_sha" || name == "missing_capability" {
+				p.acceptance.State = run.StageStateAwaitingHostDispatch
+				h.answer.Held = false
+				if name == "missing_capability" {
+					o.FanInVerify = legacy
+				}
+				sc, _, err := o.TryShortCircuitAcceptance(ctx, p.run.ID, p.acceptance.ID)
+				_, rows := acceptanceRows(au)
+				if err != nil || sc == nil || len(rows) != 1 || legacy.callCount() != 0 {
+					t.Fatalf("walk=%+v error=%v rows=%+v legacy calls=%d", sc, err, rows, legacy.callCount())
+				}
+				sha, ok := decodePayload(t, rows[0])["head_sha"]
+				if name == "released_sha" && (sha != "judged" || h.queries != 1) || name == "missing_capability" && ok {
+					t.Fatalf("verdict must carry only the judged recovery head: %s", rows[0].Payload)
+				}
+				return
+			}
+
+			probe := &admissionProbeRuns{stubRuns: rs, read: make(chan struct{})}
+			o.Runs = probe
+			reacquired := false
+			reacquire := func() {
+				o.LockStageAdmission(p.acceptance.ID)()
+				reacquired = true
+			}
+			var release func()
+			switch name {
+			case "answer_changes", "marker_wins":
+				h.answer.Held = false
+				h.answer.RequestReview = false
+				release = sync.OnceFunc(o.LockStageAdmission(p.acceptance.ID))
+				defer release()
+			case "recursive_advance":
+				h.answer.Held = false
+				probe.onRead = func() {
+					if p.acceptance.State == run.StageStateSucceeded {
+						reacquire()
+					}
+				}
+			case "hook_unlocked":
+				o.ConsolidatedReview = reviewLockProbe(reacquire)
+			}
+			done := make(chan error, 1)
+			go func() { _, err := o.Advance(ctx, p.run.ID); done <- err }()
+			if release != nil {
+				select {
+				case <-probe.read:
+				case <-time.After(timescale.D(3 * time.Second)):
+					t.Fatal("Advance never read stages before admission")
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("Advance returned under a competing acceptance lock: %v", err)
+				case <-time.After(timescale.D(100 * time.Millisecond)):
+				}
+				if name == "answer_changes" {
+					h.mu.Lock()
+					h.answer.Held = true
+					h.mu.Unlock()
+				} else {
+					if _, err := rs.TransitionStage(ctx, p.acceptance.ID, run.StageStateDispatched, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				release()
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(timescale.D(3 * time.Second)):
+				t.Fatal("Advance wedged on acceptance admission")
+			}
+			if name == "recursive_advance" {
+				_, rows := acceptanceRows(au)
+				if !reacquired || len(rows) != 1 || decodePayload(t, rows[0])["head_sha"] != "judged" || p.review.State != run.StageStateAwaitingApproval {
+					t.Fatalf("re-entry unlocked=%t review=%s verdicts=%+v", reacquired, p.review.State, rows)
+				}
+				return
+			}
+			noSettlement()
+			if name == "marker_wins" {
+				if h.queries != 0 || len(rs.stageTransitions) != 1 || p.acceptance.State != run.StageStateDispatched {
+					t.Fatalf("marker lost: state=%s queries=%d transitions=%v", p.acceptance.State, h.queries, rs.stageTransitions)
+				}
+				return
+			}
+			if h.queries != 1 || p.acceptance.State != run.StageStatePending || len(rs.stageTransitions) != 0 || len(rec.calls) != 0 || (name == "hook_unlocked" && !reacquired) {
+				t.Fatalf("queries=%d state=%s transitions=%v review calls=%d unlocked=%v", h.queries, p.acceptance.State, rs.stageTransitions, len(rec.calls), reacquired)
+			}
+		})
+	}
+}
+
+func TestFirstFanInAdmissionRefresh(t *testing.T) {
+	for _, name := range []string{"run_read", "stage_read", "terminal_run", "host_park", "missing_target", "pending_predecessor", "failed_predecessor", "cancelled_predecessor", "deploy", "lost_pr"} {
+		t.Run(name, func(t *testing.T) {
+			o, rs, gh, au, rec, legacy := newFanInAcceptanceOrchestrator(t, true)
+			p := seedAcceptanceAheadParent(t, rs, run.StageStateSucceeded)
+			h := wireRecovery(o, p, legacy)
+			h.answer.Applicable = false
+			p.run.RunnerKind = run.RunnerKindGitHubActions
+			reads := 0
+			probe := &admissionProbeRuns{stubRuns: rs, read: make(chan struct{})}
+			o.Runs = probe
+			probe.onRead = func() {
+				reads++
+				if reads != 2 {
+					return
+				}
+				switch name {
+				case "run_read":
+					rs.getRunErr = errors.New("fresh run fault")
+				case "stage_read":
+					rs.listStagesErr = errors.New("fresh stage fault")
+				case "terminal_run":
+					p.run.State = run.StateCancelled
+				case "host_park":
+					p.acceptance.State = run.StageStateAwaitingHostDispatch
+				case "missing_target":
+					rs.stages[p.run.ID] = []*run.Stage{p.implement, p.review}
+				case "pending_predecessor":
+					p.implement.State = run.StageStatePending
+				case "failed_predecessor":
+					p.implement.State = run.StageStateFailed
+				case "cancelled_predecessor":
+					p.implement.State = run.StageStateCancelled
+				case "deploy":
+					p.implement.Type = run.StageTypeDeploy
+					p.implement.State = run.StageStateRunning
+				case "lost_pr":
+					p.run.PullRequestURL = nil
+				}
+			}
+			out, err := o.Advance(t.Context(), p.run.ID)
+			wantErr := map[string]string{"run_read": "fresh run fault", "stage_read": "fresh stage fault"}[name]
+			if (wantErr != "" && (err == nil || !strings.Contains(err.Error(), wantErr))) || (wantErr == "" && err != nil) || reads != 2 || out != OutcomeNoOp ||
+				len(rs.stageTransitions)+len(gh.calls)+len(rec.calls)+len(au.appended) != 0 {
+				t.Fatalf("stale walk: reads=%d outcome=%v error=%v transitions=%v hosted=%d review=%d audit=%v", reads, out, err, rs.stageTransitions, len(gh.calls), len(rec.calls), au.appended)
+			}
+		})
+	}
+}
+
+func TestFirstFanInHostPark(t *testing.T) {
+	for _, name := range []string{"no_history_store", "inactive", "started", "unrelated", "audit_error", "hook_error", "unavailable", "base_pinned", "no_dispatcher"} {
+		t.Run(name, func(t *testing.T) {
+			o, rs, _, au, rec, legacy := newFanInAcceptanceOrchestrator(t, false)
+			p := seedPlannedAcceptanceAheadParent(t, o, rs, acceptanceSkipPlanBytes(t, nil, fanInAllSkipCriteria()), run.StageStateAwaitingHostDispatch)
+			h := wireRecovery(o, p, legacy)
+			wantErr := ""
+			switch name {
+			case "no_history_store":
+				o.Audit = nil
+			case "inactive":
+				h.answer.Applicable = false
+			case "started":
+				recordFanInRound(t, au, p, "implement_review_started")
+			case "unrelated":
+				p.review.ExecutorKind = run.ExecutorAgent
+				rs.listRunsErr = errors.New("should not check children")
+			case "audit_error":
+				o.Audit = &erroringCategoryAudit{au}
+				wantErr = "list implement_review_started"
+			case "hook_error":
+				h.err = errors.New("tip unavailable")
+				wantErr = h.err.Error()
+			case "unavailable":
+				h.answer.Held = false
+				h.answer.UnavailableReason = FanInVerifyUnavailableNoRunRepo
+			case "base_pinned":
+				h.answer.Base = "pinned"
+				if _, err := o.Advance(t.Context(), p.run.ID); err != nil || len(rec.calls) != 1 || rec.calls[0].base != "pinned" {
+					t.Fatalf("D5 lost judged base: calls=%+v error=%v", rec.calls, err)
+				}
+				return
+			case "no_dispatcher":
+				o.ConsolidatedReview = nil
+				if _, err := o.Advance(t.Context(), p.run.ID); err != nil || len(rs.stageTransitions) != 0 || h.queries != 1 {
+					t.Fatalf("missing dispatcher: %v writes=%v queries=%d", err, rs.stageTransitions, h.queries)
+				}
+				return
+			}
+			sc, _, err := o.TryShortCircuitAcceptance(t.Context(), p.run.ID, p.acceptance.ID)
+			if wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), wantErr) || sc != nil || len(rs.stageTransitions) != 0 || len(au.appended) != 0 {
+					t.Fatalf("expected %q without settlement: sc=%+v err=%v writes=%v", wantErr, sc, err, rs.stageTransitions)
+				}
+				return
+			}
+			if err != nil || sc == nil || legacy.callCount() != 0 || p.acceptance.State != run.StageStateSucceeded {
+				t.Fatalf("R1 release: sc=%+v err=%v ordinary checks=%d state=%s", sc, err, legacy.callCount(), p.acceptance.State)
+			}
+			if name == "unavailable" {
+				assertOneUnavailableRow(t, au, p, FanInVerifyUnavailableNoRunRepo, "")
+				_, rows := acceptanceRows(au)
+				if len(rows) != 1 || decodePayload(t, rows[0])["head_sha"] != nil {
+					t.Fatalf("unavailable release mislabeled: %+v", rows)
+				}
+			}
+		})
+	}
+}
+
+type hostedAdmissionProbe struct {
+	*stubGitHub
+	check func()
+}
+
+func (g hostedAdmissionProbe) DispatchWorkflow(ctx context.Context, scope forge.CredentialScope, repo forge.RepoRef, file, ref string, inputs githubclient.DispatchInputs) error {
+	g.check()
+	return g.stubGitHub.DispatchWorkflow(ctx, scope, repo, file, ref, inputs)
+}
+
+func TestFirstFanInHostedDispatchFence(t *testing.T) {
+	o, rs, gh, au, rec, legacy := newFanInAcceptanceOrchestrator(t)
+	p := seedAcceptanceAheadParent(t, rs, run.StageStateSucceeded)
+	p.run.RunnerKind = run.RunnerKindGitHubActions
+	h := wireRecovery(o, p, legacy)
+	h.answer.Held = false
+	o.GitHub = hostedAdmissionProbe{gh, func() {
+		v, ok := o.stageAdmissionLocks.Load(p.acceptance.ID)
+		if !ok {
+			t.Fatal("no admission fence during hosted dispatch")
+		}
+		mu := v.(*sync.Mutex)
+		if mu.TryLock() {
+			mu.Unlock()
+			t.Fatal("released admission before hosted dispatch")
+		}
+	}}
+	if _, err := o.Advance(t.Context(), p.run.ID); err != nil || len(gh.calls) != 1 || len(rec.calls) != 0 || appendIndex(au, "acceptance_dispatched") < 0 {
+		t.Fatalf("hosted release: error=%v calls=%d reviews=%d audit=%v", err, len(gh.calls), len(rec.calls), au.appended)
+	}
 }
