@@ -11858,6 +11858,8 @@ func appendMigrationAudit(t *testing.T, db *pgx.Conn, id, stage uuid.UUID, categ
 }
 
 // Compare the old schema and populated rows across 0134 in both directions.
+// A5/A6: omitting either 0137 exclusion exposes the new indexes or
+// constraints as a change to the populated 0133 snapshot on upgrade.
 // Compute the expected downgrade independently of PostgreSQL array_remove.
 func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) string {
 	t.Helper()
@@ -11867,7 +11869,13 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 AND NOT (tablename='receipt_expiry_progress' AND indexname='receipt_expiry_progress_pkey'
 		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
 		         AND indrelid=to_regclass('public.receipt_expiry_progress')
-		         AND indexrelid=to_regclass('public.receipt_expiry_progress_pkey')))),
+		         AND indexrelid=to_regclass('public.receipt_expiry_progress_pkey')))
+		 AND NOT (tablename='operator_action_receipts' AND indexname IN (
+		     'operator_action_receipts_pkey', 'operator_action_receipts_caller_key_idx',
+		     'operator_action_receipts_key_target_idx', 'operator_action_receipts_target_id_idx',
+		     'operator_action_receipts_expiry_idx', 'operator_action_receipts_attempt_idx')
+		     AND EXISTS (SELECT FROM pg_index WHERE indrelid=to_regclass('public.operator_action_receipts')
+		         AND indexrelid=to_regclass('public.' || quote_ident(indexname))))),
 		(SELECT jsonb_agg(pg_get_triggerdef(oid) ORDER BY oid) FROM pg_trigger
 		 WHERE NOT tgisinternal AND tgrelid<>coalesce(to_regclass('child_pr_evidence'),0)),
 		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
@@ -11876,6 +11884,38 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_expiry_progress')
 		      OR (contype,conname) NOT IN (('p','receipt_expiry_progress_pkey'),
 		          ('c','receipt_expiry_progress_singleton_true'),('c','receipt_expiry_progress_cursor_null')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.operator_action_receipts')
+		      OR (contype,conname) NOT IN (
+		          ('p','operator_action_receipts_pkey'),
+		          ('f','operator_action_receipts_caller_account_id_fkey'),
+		          ('f','operator_action_receipts_target_run_id_fkey'),
+		          ('f','operator_action_receipts_audit_entry_id_fkey'),
+		          ('c','operator_action_receipts_inert'),
+		          ('c','operator_action_receipts_id'),
+		          ('c','operator_action_receipts_decided'),
+		          ('c','operator_action_receipts_caller'),
+		          ('c','operator_action_receipts_key'),
+		          ('c','operator_action_receipts_target'),
+		          ('c','operator_action_receipts_verb'),
+		          ('c','operator_action_receipts_actor_kind'),
+		          ('c','operator_action_receipts_actor_subject'),
+		          ('c','operator_action_receipts_head'),
+		          ('c','operator_action_receipts_version'),
+		          ('c','operator_action_receipts_fingerprint'),
+		          ('c','operator_action_receipts_audit'),
+		          ('c','operator_action_receipts_sequence'),
+		          ('c','operator_action_receipts_stage_id'),
+		          ('c','operator_action_receipts_result_id'),
+		          ('c','operator_action_receipts_attempt_id'),
+		          ('c','operator_action_receipts_disposition'),
+		          ('c','operator_action_receipts_queue'),
+		          ('c','operator_action_receipts_stage'),
+		          ('c','operator_action_receipts_state'),
+		          ('c','operator_action_receipts_result'),
+		          ('c','operator_action_receipts_transition'),
+		          ('c','operator_action_receipts_refusal'),
+		          ('c','operator_action_receipts_attempt'),
+		          ('c','operator_action_receipts_outcome')))
 		 AND conname NOT IN ('mcp_tokens_plan_defect_binding','mcp_tokens_plan_defect_grant')),
 		(SELECT jsonb_agg(ARRAY[relname::text,relrowsecurity::text,relforcerowsecurity::text] ORDER BY relname)
 		 FROM pg_class WHERE relname IN ('repositories','repository_names')),
@@ -12905,4 +12945,63 @@ func TestReceiptProgressSnapshotExclusions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A3/A4: a no-op up or an omitted final DROP advances the journal but
+// leaves the wrong physical schema. Verify both independently at each step.
+func TestMigrateDown_OperatorActionReceiptsReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	files, err := fs.Glob(postgres.Migrations(), "0137_*")
+	if err != nil || !reflect.DeepEqual(files, []string{op137Down, op137Up}) {
+		t.Fatalf("unexpected 0137 pair: %v, err=%v", files, err)
+	}
+	url := startContainer(t)
+	historicalPrefix(t, url, "0136")
+	db := historicalOpen(t, timer, url, 136)
+	checkReceiptVersion(t, url, db.reader, 136, false)
+	populateProgressHistory(t, db)
+	before, rows, seed := receiptCatalog(t, db.reader, false), receiptLegacyRows(t, db.reader), receiptSeed(t, db.reader)
+	check := func(version uint, applied bool) {
+		t.Helper()
+		read := migrationConn(t, url)
+		checkReceiptVersion(t, url, read, version, false)
+		present := repositoryValue[bool](t, read, "SELECT to_regclass('public.operator_action_receipts') IS NOT NULL")
+		t.Logf("journal=%s heap=%t cursor xmin=%s", receiptJournal(t, read), present, receiptSeed(t, read))
+		if present != applied {
+			t.Fatalf("operator_action_receipts present=%t at clean %d, want %t", present, version, applied)
+		}
+		if receiptLegacyRows(t, read) != rows || receiptSeed(t, read) != seed {
+			t.Fatal("0137 changed earlier data, audit chain or progress xmin")
+		}
+		after := receiptCatalog(t, read, false)
+		if !applied {
+			if after != before {
+				t.Fatal("0137 objects survived reversal or earlier catalog changed")
+			}
+			return
+		}
+		op137CheckInert(t, read)
+		// The new FKs add internal triggers on earlier relations too. Each
+		// original catalog entry must still be present in its original group.
+		if repositoryValue[bool](t, read, `SELECT EXISTS (
+			SELECT ordinality, jsonb_array_elements(nullif(value, 'null')) FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY
+			EXCEPT ALL
+			SELECT ordinality, jsonb_array_elements(nullif(value, 'null')) FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY
+		)`, before, after) {
+			t.Fatal("0137 changed earlier public catalog")
+		}
+	}
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, url, "0137")
+		downThrough(t, url, "0138")
+		check(137, true)
+	}
+	up()
+	if err := postgres.MigrateDown(url); err != nil {
+		t.Fatal(err)
+	}
+	check(136, false)
+	up()
 }
