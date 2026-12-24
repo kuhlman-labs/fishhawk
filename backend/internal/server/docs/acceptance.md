@@ -610,8 +610,8 @@ acceptance does not page. (4) A plan that re-short-circuited acceptance to
 `succeeded` does not page. (5) A fix-up that re-opened nothing does not page. A
 `pending` acceptance never pages either: it is HELD behind something else, not
 waiting on an operator, whether behind a gated implement edge, the
-decomposed-parent fan-in hold (released by the parent's verify-only IMPLEMENT
-pass) or an open review gate. A later `acceptance_dispatched` or
+decomposed-parent fan-in hold (during recovery it can last until the first
+review starts) or an open review gate. A later `acceptance_dispatched` or
 `acceptance_outcome_recorded` resolves the page (`pageEventResolved`), so a
 not-yet-posted ping is recorded-and-skipped rather than posted stale. The row is
 best-effort. A failed `GetRun` / `GetStage` read fails toward NO page (an
@@ -632,8 +632,8 @@ short-circuit, gated-implement, fan-in-hold and review-first shapes) and
 `issuecomment`'s `TestPageClassEvents_AcceptanceReopenAwaitingOperator` and
 `TestPageEventResolved`.
 
-Two operator-visible consequences follow in an acceptance-before-review
-workflow. (1) After a fix-up push, a follow-on classic fix-up is refused by
+After a settled acceptance reopens in an acceptance-before-review workflow,
+two operator-visible consequences follow. (1) After a fix-up push, a follow-on classic fix-up is refused by
 `run.blockingAcceptanceStage` (`fixup_not_applicable`) until acceptance is
 re-dispatched and settles, so each fix-up round costs one acceptance re-run.
 (2) `next_actions` now takes `implement_concerns_open_acceptance_pending`
@@ -798,19 +798,45 @@ unnecessary.
   `acceptanceBody.validate` still rejects any wire verdict other than
   `passed`/`failed`, so a validator cannot forge it, and an already-recorded
   `passed` keeps its exact prior meaning (no migration, no in-flight breakage).
-- **Decomposed-parent fan-in verify hold (#4846).** For a top-level decomposed
-  parent's PENDING acceptance stage, `TryShortCircuitAcceptance` consults the
-  shared read-only `orchestrator.DecomposedParentFanInHold` (the arms Advance
-  evaluates, through `decideFanInAcceptance`) under the admission lock and
-  before any mutation. A HELD stage (the consolidated head's fan-in verify is
-  unsettled, or the consolidated PR is not opened yet) is the normal
-  `short_circuited: false` no-op: nothing is written, no PR is opened and no
-  consolidated review fires. A released stage short-circuits as before, and its
-  verdict carries the judged consolidated head as `head_sha`. An
-  `awaiting_host_dispatch` stage skips the hold, because Advance parked it there
-  only after the hold released. The host-dispatch marker, not this walk, is the
-  authority that refuses the spawn (`409 fan_in_verify_pending`, see
-  [dispatch.md](dispatch.md) § "Decomposed-parent fan-in verify hold refusal").
+- **Decomposed-parent fan-in verify hold (#4846, #5920).** The admission
+  walk and the marker call `orchestrator.AcceptanceFanInHold` under the
+  acceptance lock. Pending acceptance keeps the initial #4785 checks. An
+  initial failure can still park acceptance at `awaiting_host_dispatch`.
+  The park normally skips those checks. Reopening implement for a retry
+  or repair before the first review can invalidate that earlier admission.
+  - **Recovery evidence.** The run must be a live top-level parent with
+    children, a tracked consolidated PR and ordered implement, dispatchable
+    acceptance and pending human review. The server reads the ordered audit
+    history before acceptance settlement. It recognizes a depth-one
+    `fan_in` retry on the consolidated branch restoring succeeded implement
+    without a review re-park, a stranded void or moved failed head, and a
+    nondelegated repair over that stage's failed pass without downstream
+    restoration IDs. A report gap, restart or `fixup_pushed` does not erase
+    recovery. Train passes, supersessions and later manual acceptance
+    reopens confer no exception. Missing audit wiring or history adds no hold.
+  - **Release.** The first `implement_review_started` anywhere on the parent
+    ends this extra hold permanently, including after a head move. A
+    `review_round_rerun_requested` receipt alone cannot release it. With
+    zero configured agent reviewers, a live pass or a head requiring no
+    verification releases acceptance. A configured but unwired reviewer
+    backend is a residual hold. Restore the backend and retry plain confirmed
+    rebase, or cancel the run. Human approval remains last.
+  - **Operator actions.** Dispatch pending or host-parked implement work,
+    then await the report. Await an in-flight pass. For a new infrastructure
+    failure, confirm `rebase-branch` with `rerun_failed_verify:true` and a
+    reason. For a real defect, use a non-agent operator credential for a
+    nondelegated, budgeted repair with `operator_concern`. For an unverified
+    head or a passed head without a start, use plain confirmed `rebase-branch`.
+    Advisory reviewers also allow eligible `reviews/rerun`. Gating reviewers
+    require the plain rebase route. On a passed head it requests progress
+    through `Advance` without a void or another pass.
+  - **Admission effects.** A hold logs the remedy and answers
+    `200 {short_circuited: false}` without a target request, verdict, PR
+    open or review dispatch. The marker refuses the spawn before any slot,
+    queue or stage change. See [endpoints.md](endpoints.md). On release,
+    a short-circuit verdict uses the judged consolidated tip as `head_sha`.
+    `TestFanInRecovery_PreStart`, `TestHostDispatch_FirstFanInRecovery`
+    and `TestAcceptanceAdmission_FirstFanInRecovery` cover these paths.
   - **Record-only-on-short-circuit order (R3/R9).** A fail-open release (#4792:
     no fan-in verify consulted) appends its `fan_in_verify_unavailable` row
     through a before-settle callback the core runs only inside a matched
@@ -819,16 +845,19 @@ unnecessary.
     that release when it admits the spawn. "Row before verdict" holds only when
     the append succeeds: `recordFanInVerifyUnavailable` WARN-logs and swallows
     an append failure (the #4792 posture) and the verdict is still recorded.
-  - **Errors (approval condition C4).** A children-read or hook error answers
-    `500 internal_error` with the stage untouched, like every
+  - **Errors (approval condition C4).** A run, stage, children, history, workflow,
+    default branch, live comparison, ref or verdict read failure during
+    recovery answers `500 internal_error` with the stage untouched, like every
     `TryShortCircuitAcceptance` error; the admission path never answers
     `dependency_check_failed`.
   - **Forge compare under the walk timeout (approval condition C7).** Admission
     now makes the hook's forge compare inside `acceptanceAdmissionWalkTimeout`
     (the children read and the compare run on the pre-mutation context). The MCP
     dispatch verbs fail OPEN on a 5xx admission answer and proceed to the
-    host-dispatch marker, which still refuses an unsettled parent's pending
-    acceptance, so a compare outage cannot spawn a held stage.
+    host-dispatch marker, which independently rechecks pending and recovering host-parked
+    acceptance. A failed read differs from a missing forge or run repository
+    at the hook. The latter releases with `fan_in_verify_unavailable` and
+    grants no verification or repair authority.
   - **Option C sees a recorded head.** A decomposed parent's short-circuit
     verdict now carries `head_sha` (the live consolidated head the hook
     compared). Option C's head-aware retry (`latestAcceptanceVerdictHead`) reads
