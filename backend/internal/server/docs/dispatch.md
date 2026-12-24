@@ -1059,9 +1059,10 @@ consults the same read-only predicate Advance uses
 `decideFanInAcceptance` with Advance) and refuses a held stage
 (`refuseFanInVerifyPending`).
 
-- **Placement.** The `pending` arm of an ACCEPTANCE stage only, after the state
-  switch and BEFORE the #4811 superseded-pass refusal, the host memory hold,
-  the campaign dispatch hold and the CAS / slot admission. It reuses the
+- **Placement.** Check pending acceptance and, during first-round recovery
+  (#5920), also `awaiting_host_dispatch`. Check under the acceptance admission
+  lock after the state switch and before the #4811 superseded-pass refusal,
+  host memory hold, campaign dispatch hold and CAS / slot admission. It reuses the
   post-deploy hold's stage list when that block ran (one read otherwise; a
   read error answers 500 `dependency_check_failed`). A child run is never
   held and costs no read.
@@ -1075,14 +1076,11 @@ consults the same read-only predicate Advance uses
   implement state (below).
 - **Read-only (R7).** The refusal appends NO audit row, performs NO CAS,
   queues NO `Orchestrator.Advance` and fires NO `DispatchConsolidatedReview`.
-  Its only reads are the stage list, the children read and the hook's
-  read-only forge compare, which runs synchronously under the per-stage
-  admission lock (the #4080 guard's posture). Two concurrent refusals are two
-  identical reads that change nothing, so they need no bound. Release is owned
-  by the event-driven paths: the children settle and Advance starts the
-  `fan_in` pass through the D5 hold; the pass's `merge_candidate_verified`
-  report runs the post-verify Advance, which releases the hold. The #4811
-  superseded-pass `postUnlock` Advance is unrelated and unchanged.
+  The checks read the current stage layout, parent and children, audit history
+  and live forge comparison. The initial #4785 hold releases on a settled
+  verdict, including the first failure. A recovery can hold beyond settlement
+  until the first review starts. See [acceptance admission](acceptance.md).
+  The #4811 superseded-pass `postUnlock` Advance is unchanged.
 - **Fail-closed reads (approval condition C5).** With the Orchestrator wired, a
   children-read (`ListRuns`) error or a hook error answers 500
   `dependency_check_failed` and mutates nothing. The hook-error message names
@@ -1101,39 +1099,32 @@ consults the same read-only predicate Advance uses
   `backend/internal/orchestrator/README.md` § "Consolidation before
   acceptance"):
   1. *Implement re-opened* (`pending` or `awaiting_host_dispatch`): the
-     verify-only pass is queued. Dispatch the IMPLEMENT stage
+     verify-only pass or repair is queued. Dispatch the IMPLEMENT stage
      (`fishhawk_dispatch_stage`), not acceptance. *Implement `dispatched` or
      `running`*: the pass is running; wait for its report.
-  2. *No pass in flight* (implement settled, no trigger row for the head): run
-     `fishhawk_rebase_run_branch` with `confirm: true` on the up-to-date
-     consolidated branch; its already-up-to-date arm classifies the head
-     `fan_in` and starts the pass directly, re-opening implement. The
-     non-mutating alternative is `fishhawk_rerun_review`, whose first
-     consolidated round runs the D5 hold that starts the `fan_in` pass. If the
-     rebase verb instead merged an advanced base and the queue answered
-     `not_queued`, use `fishhawk_rerun_review` (the D5 hold forces cause
-     `fan_in`). Cancel with `fishhawk_cancel_run` only where `rerun_review` is
-     ineligible (`firstRoundIneligibleSlug`: gating reviewer authority, no
-     agent reviewers, no PR).
-  3. *A persistent hook or compare error* (500): fix the forge cause the error
-     names (GitHub App installation, permissions, repository access). On an
-     unverified head, then re-drive as in (2). On a head whose verify already
-     settled, dispatch the pending acceptance stage
-     (`fishhawk_dispatch_stage`): once the hook reads settled the marker admits
-     `pending` and the admission walk short-circuits. Cancel only where the
-     hook can never read settled.
+  2. *Unverified head or passed head awaiting first review.* Use plain
+     confirmed `fishhawk_rebase_run_branch`. For eligible advisory reviewers
+     `fishhawk_rerun_review` can also request the first round. D5 can start a
+     direct fan-in pass on an unverified head. Wait for that pass if it starts.
+     On another failure choose a reasoned, confirmed `rerun_failed_verify` for
+     infrastructure or a [bounded operator repair](#first-round-operator-repair-5920)
+     for a real defect. No automation infers which applies.
+  3. *Persistent dependency error* (500). Restore the missing read or forge
+     access and retry. If reviewers are configured but unavailable, restore
+     the reviewer backend and retry, or cancel the run.
   4. *`consolidated_pr_not_opened`*: the open is retried only by Advance, and
      both `fishhawk_rebase_run_branch` and `fishhawk_rerun_review` need the PR.
      Fix the cause the Advance error names (`open consolidated pr`:
      installation id, App permission, default-branch read); if the open keeps
      failing, cancel with `fishhawk_cancel_run` and start a fresh run.
-- **The `awaiting_host_dispatch` carve-out (R1).** An `awaiting_host_dispatch`
-  acceptance is admitted without consulting the hook: Advance parks it there
-  only after the hold released, and the operator re-open path that could leave
-  a held parent there is blocked upstream, because `run.FixupStage`'s
-  `TolerateUndispatchedAcceptance` admits past a `pending` acceptance only.
-  Dispatching acceptance therefore stays the recovery for a parent already past
-  the hold (run 819c130f). The idempotent `dispatched` arm is untouched.
+- **The `awaiting_host_dispatch` carve-out (#4846 R1).** An ordinary park
+  retains its earlier admission, including the PR-less park in run 819c130f.
+  Reopening implement before first review invalidates that assumption.
+  During evidenced recovery both the marker and the admission walk recheck
+  the hold on either dispatchable state. The first `implement_review_started`
+  on the parent ends this extra hold permanently, even if the head later moves.
+  A rerun request alone starts nothing. A verified release with no declared
+  agent reviewers needs no start. The idempotent dispatched arm is unchanged.
 - **No Orchestrator wired.** The marker reads the children (Limit 1) and, for a
   decomposed parent, WARN-logs `host-dispatch: decomposed parent acceptance
   admitted with no fan-in verify hold: no orchestrator wired` with `run_id`,
@@ -1261,7 +1252,7 @@ decode and the `wave_not_integrated` annotation).
 
 - **What.** `promptResponse.fixup_policy_increment` (`prompt.go`) is set ONLY on a decomposed PARENT's fix-up serve — the runner-facing dispatch and the SPA preview — and is the parent analogue of [#765](https://github.com/kuhlman-labs/fishhawk/issues/765)'s per-child increment base. A parent fix-up commits onto the consolidated head, which already carries every slice's fan-in commit, so a policy diff measured against the base branch counts the WHOLE fan-out and fails `max_files_changed` on an over-cap decomposed change however small the fix-up is.
 - **One predicate.** The flag and `fixup_branch`'s consolidated branch both derive from `isDecomposedParentRun`, so they cannot disagree. A verify-only merge-candidate pass, an ordinary implement dispatch, an ordinary run's fix-up and a decomposed CHILD's fix-up never carry it; a probe error omits it (today's cumulative diff).
-- **Effect.** The runner measures both `git_diff` emitters against the consolidated tip it fetched for the pass (`runner/cmd/fishhawk-runner/README.md` § "Decomposed-parent fix-up policy increment"), so the in-band constraint check and `reEvaluatePolicy` — which reads the bundle's LAST `git_diff` — see only the increment, with no backend policy change. The backend keeps re-evaluating the runner-reported diff, exactly as for #765's child increments; a runner predating the field ignores it and keeps the cumulative diff. Fix-up re-reviews are unaffected: they source their diff from `ComparePatch(base, pushedHead)`, not the bundle. `prompt_fixup_increment_test.go` pins the serve and, through the trace-upload path, the persisted policy result.
+- **Effect.** The runner measures both `git_diff` emitters against the consolidated tip it fetched for the pass (`runner/cmd/fishhawk-runner/README.md` § "Decomposed-parent fix-up policy increment"), so the in-band constraint check and `reEvaluatePolicy` — which reads the bundle's LAST `git_diff` — see only the increment, with no backend policy change. The backend keeps re-evaluating the runner-reported diff, exactly as for #765's child increments; a runner predating the field ignores it and keeps the cumulative diff. Reviewers still see a forge comparison. The first consolidated review covers the default base through the pushed head, and a later fix-up review covers the repair delta. `prompt_fixup_increment_test.go` pins the serve and, through the trace-upload path, the persisted policy result.
 
 ## Plan-revision dispatch signal (#4867)
 
@@ -1283,7 +1274,7 @@ decode and the `wave_not_integrated` annotation).
 
 ### Decomposed-parent review scope baseline (#4425)
 
-- **What.** A decomposed parent's implement review — the first consolidated round and every fix-up re-review — reads a diff carrying every slice's commit, but its baseline was only the plan's top-level `scope.files` plus the flat approval adds. An edit to a sub_plan-only path or a slice-granted path (both admitted by the #4338 serve) read as scope drift under criterion 4 and as an `unexplained by provenance` residual. `parent_fixup_scope.go::parentFanOutScopeForReview` projects the fan-out for the review: sub_plan-only paths (operation preserved, Detail naming the first declaring sub_plan) then slice grants (`modify`, Detail naming the slice), skipping top-level plan paths and flat approval adds, deduped first-wins.
+- **What.** A decomposed parent's first consolidated review covers every slice. Later fix-up deltas can touch any of those paths. The old baseline used only the plan's top-level `scope.files` plus the flat approval adds. An edit to a sub_plan-only path or a slice-granted path (both admitted by the #4338 serve) read as scope drift under criterion 4 and as an `unexplained by provenance` residual. `parent_fixup_scope.go::parentFanOutScopeForReview` projects the fan-out for the review: sub_plan-only paths (operation preserved, Detail naming the first declaring sub_plan) then slice grants (`modify`, Detail naming the slice), skipping top-level plan paths and flat approval adds, deduped first-wins.
 - **One resolver, two consumers.** `decomposedParentScopeChannels` owns the two plan/approval channels (the indexed full-plan walk `subPlanScopeChannel`, which applies `scopeFilesFromApprovedPlanFull`'s first-seen rule and records each path's first sub_plan in the same walk, and `parentSliceGrantRecords`, whose path projection `parentSliceGrantPaths` keeps its order and dedup). It is gated on `isDecomposedParentRun` and subtracts the gate-time `remove_scope_files` from both channels, so a removal wins on the review side too (the serve keeps its trailing re-subtraction for the top-level and child-amendment entries). The child-amendment channel keeps its own shared walk (`childApprovedAmendmentRecords`).
 - **Where the paths land.** `runImplementReviewsForTree` appends the fan-out paths to `trig.AmendedScopeFiles` (`appendFanOutPaths`), so they render in the 'Scope amended at approval' section criterion 4 reads, and threads them into `scopeProvenanceForReview`, which folds them under `parent-sub-plan-scope` / `parent-slice-add-scope-files` with a per-path Detail. The fold order mirrors the serve: plan, the flat approval adds (`approval-add-scope-files`, as `modify`), `scope-amendment`, then the fan-out, then `child-scope-amendment` and the fix-up folds. The declared operation rides into the coupled-test fold, so a sub_plan `delete` yields no `*_test.go` sibling — unless a flat add already declared the path `modify`, exactly as on the serve side.
 - **Deliberate #1407 omission.** The operator-scope-undelivered union reads the UNWIDENED approval list (`approvalScopeAdds`): a fan-out path is a slice's permission, not a work-order on the parent (the #2820 precedent), so an untouched sub_plan path or slice grant never surfaces as an undelivered operator path.
@@ -1461,11 +1452,37 @@ A fix-up trigger writes NO `implement_review_started` entry — the "round" it o
 - **Gate view** (`gateview.go`): `stage_fixup_recovered` joins as a third fix-up outcome `recovered` so a delivered-nothing pass stops rendering `pending` forever; only the entry's sequence/stage are read (a malformed payload cannot hide it), and `earliestOutcomeAfter` still lets a `fixup_pushed` that precedes the recovery win as `pushed`.
 - Tests: `TestMaybeRecoverFixupFailure_DeliveredNothing_ReopensRoutedConcerns` / `_PushedPass_KeepsConcernsAddressedPending` / `_PushBeforeTriggerStillDeliveredNothing` / `_PushedReadError_OmitsDeliveredNothing` / `_NilConcernRepo_StillStampsDeliveredNothing` / `_ApplyResolutionError_ContinuesBestEffort` / `_NoRoutedConcerns_NoReopenError` (one per branch), `TestReconcileStageOrphanedReviews_SkipReasons` (the two after-boot rows), `TestGateView_FixupJoin_RecoveredOutcome`, and end to end over real Postgres + the real `fishhawk-mcp` binary `TestE2E_Fixup_FailedRedispatchRestoresReviewGate` / `TestE2E_Fixup_DeliveredNothingRecoveryReopensConcern` (`integration/mcp/fixup_test.go`).
 
+## First-round operator repair (#5920)
+
+A non-agent operator credential is required. Only a nondelegated stage fix-up
+request can reopen a succeeded parent implement stage ahead of acceptance.
+A run-bound or operator-agent credential cannot use this exception. Neither
+can auto-drive, acceptance triage, conflict resolution or a delegated D6 or
+train route. Ordinary route authorization and #5249 category C stay unchanged.
+
+`holdFixupAdmission` takes bounded implement then acceptance locks for this
+layout. It refreshes the live parent, tracked PR, actual child, ordered
+implement → pending or host-parked acceptance → pending human review, and
+absence of any parent review start. The pinned workflow must declare verify.
+The live consolidated tip needs an effective failed depth-one verdict on this
+implement stage with stored cause `fan_in`, even if the current classification
+is `base_advance`. A live verify trigger blocks repair. On capped commit lists
+the forge ref supplies the tip and the comparison is pinned to that SHA.
+Uncertain reads, changed budget or missing proof cannot authorize repair.
+
+An operator can supply `operator_concern` without review concerns. Verify
+output remains untrusted evidence. The normal budget, refunds, ceiling,
+force choice, concern checks and append ordering apply. Only implement
+reopens, with prior state `succeeded` and no downstream restoration IDs.
+The prompt targets the consolidated branch. Both locks release before
+Advance. See `TestFixupStage_FirstFanIn` and
+`TestRouteMergeCandidateFailure_FirstFanIn`.
+
 ## Fix-up trigger ordering: append-then-reopen (#4815)
 
 `fixupStageAs` used to re-open the implement stage first and append `stage_fixup_triggered` after, logging a failed append. That left a re-opened stage with no trigger on the chain: no budget slot consumed, no routed concerns for the prompt, no review floor, and a dispatch that ran as a plain implement re-run. The fix-up now records the trigger BEFORE the re-open, for the reason the conflict-resolution pass's ORDERING comment gives (`conflictresolution_trigger.go`): a re-open cannot be walked back, so a trigger that cannot be recorded must refuse the pass with every stage untouched.
 
-- **Order (`fixup.go::triggerThenReopenFixup`).** Under the stage admission fence (`holdStageAdmission`, held for the helper's scope only): (1) `run.PreviewFixupStage`, the read-only pre-flight sharing `admitFixup` with `run.FixupStage`, so a deterministic refusal still mints, appends and spends nothing; (2) `mintOperatorConcern`; (3) the `stage_fixup_triggered` append, built from the preview's receipt fields (`fixupTriggerPayload` is byte-identical for the preview and the post-transition decision); (4) `run.FixupStage`, whose own admission re-decides the call. The fence is released before `fixupStageAs` continues, so `Advance` never runs under it. The four callers (HTTP handler, AutoDrive `route_fixup`, acceptance triage, the merge-candidate verdict route) hold no admission fence at the call site: acceptance's `appendAcceptanceOutcomeSerialized` releases its narrow hold before triage runs.
+- **Order (`fixup.go::triggerThenReopenFixup`).** Under the admission locks (`holdFixupAdmission`, held for the helper's scope only): (1) `run.PreviewFixupStage`, the read-only pre-flight sharing `admitFixup` with `run.FixupStage`, so a deterministic refusal still mints, appends and spends nothing; (2) `mintOperatorConcern`; (3) the `stage_fixup_triggered` append, built from the preview's receipt fields (`fixupTriggerPayload` is byte-identical for the preview and the post-transition decision); (4) `run.FixupStage`, whose own admission re-decides the call. The fence is released before `fixupStageAs` continues, so `Advance` never runs under it. The four callers (HTTP handler, AutoDrive `route_fixup`, acceptance triage, the merge-candidate verdict route) hold no admission fence at the call site: acceptance's `appendAcceptanceOutcomeSerialized` releases its narrow hold before triage runs.
 - **Unrecorded trigger.** A failed append (or payload marshal) retires the minted operator concern and refuses with `fixupTriggerNotRecorded`: HTTP 500 `internal_error` whose message says the fix-up was refused, nothing was re-opened and no pass was spent; in-process callers see a non-sentinel error (AutoDrive propagates it, merge-candidate reports `routed=false` with the cause).
 - **Re-open failure after the trigger.** `settleUnopenedFixupTrigger` (on a cancellation-detached context) retires the minted concern and appends a `stage_fixup_recovered` void row: `delivered_nothing: true`, `source_failure_category: "C"`, `source_failure_reason` naming the failed re-open, and `restored_state` = the implement stage's ACTUAL state read back from the repository (no transition is made, so the row claims no restoration; only when that read fails does it record the preview's pre-trigger state, saying so in the reason and a WARN). The existing refund (`fixupRefundedPasses`), MCP review-floor void and gate-view `recovered` outcome readers honour it, so the settled trigger refunds its slot. Repeated settlements are still bounded by the absolute ceiling (`defaultFixupCeiling + maxCeilingRefundCredits`). The caller gets the re-open error verbatim, so every sentinel mapping is unchanged. No audit category was added.
 - **Retired operator concerns.** A minted-but-unrouted operator concern moves `raised → superseded` with a self-contained `state_reason` naming the refusal, so it does not wedge the open-concern gate. The row stays in the concern ledger and its history and can still be routed by id (`superseded` is routable). A failed retirement WARN-logs and the fix-up still refuses (fail-closed).
@@ -1475,7 +1492,36 @@ A fix-up trigger writes NO `implement_review_started` entry — the "round" it o
 
 ## Fix-up re-review backstop (#1932)
 
-Post-fix-up implement re-review is dispatched from `succeedFixupPushStage`'s path (`trace.go::maybeBackstopFixupReReview`) against the PUSHED head. **Since #2884 this is the PRIMARY path, not a backstop:** `trace.go::advanceStageAfterTrace` now SKIPS the trace-time review hook (the `#793` raw-variant gate) for any `push_fixup` manifest. That hook keyed on `bundle.ExtractHeadSHA` — the throwaway `fishhawk verify wip` verify sha, which the fix-up ships BEFORE the push and which may never reach the branch. On run 8ae65577 (PR #2883) it certified fixes against that orphan sha: `implement_review_started` recorded the verify sha, the review read the fixed code from the dangling commit, and the concern ledger marked all three routed concerns `addressed` — while the PR head carried none of it. Sourcing the re-review diff from `ComparePatch(base, pushedHead)` — the commit the PR will merge — is the fix. A manifest read error leaves the old trace-time dispatch (an older bundle without the flag is indistinguishable from a non-fix-up one; over-reviewing is the safe direction).
+Since #2884 a `push_fixup` manifest defers review to the push report.
+The trace can name a temporary verify commit that never reaches the PR.
+For an ordinary re-review the report drives `maybeBackstopFixupReReview`
+against the pushed head. A legacy trace without that flag can still trigger
+an ordinary review.
+
+**First consolidated review after repair (#5920).** Advance, the push report
+and an eligible legacy raw trace converge on `runConsolidatedReviewRound`.
+Wait for succeeded implement and the repair's `fixup_pushed` receipt. Compare
+the resolved default base to the consolidated branch and require its tip to
+match the pushed SHA before D5. Missing proof, an unresolved ref, a failed
+comparison or a different head defers review. There is no WIP or repair-delta
+fallback. The full patch retains permission-drift checks, file truncation
+signals, routed concerns and uploaded verify evidence. A capped commit list
+requires a ref lookup and a new comparison against that immutable SHA.
+
+The `implement_review_started` payload records the consolidated origin, base,
+pushed SHA and full reviewed file inventory. A routed `addressed_pending`
+concern cannot substitute a ledger delta on this source, including advisory
+rerun and boot replay. Subsequent fix-up rounds retain their delta.
+`TestFirstFanInReview_FullDiff` checks the actual prompt and audit feed.
+
+The producers recheck first-start eligibility under `reviewDispatchMu`.
+Only a successful first append with a sequence wakes pending recovery.
+After unlocking and before waiting for reviewers, the writer rereads
+stages on a detached context and calls `AdvanceAfterFirstReviewStart` once
+for still-pending acceptance. This walk suppresses repeat review dispatch.
+Duplicates, failed appends and replays do not wake acceptance. A host park
+waits for its normal marker. Human approval remains behind acceptance.
+See `TestFirstFanInReview_StartWake`.
 
 **Accepted consequence (#2884 condition 2): a fix-up stage no longer has a trace-time GATING-reject path.** `runImplementReviews` returns "gating reject" only when reviewers reject AND `human == 0`, which the trace handler turns into a category-B stage failure. The push-report path deliberately IGNORES that return (the stage is terminal/restored at push-report time, so there is no in-flight transition to fail — the `#1932` rationale). So suppressing the trace-time dispatch removes the only path by which a rejecting fix-up re-review could FAIL the stage under a spec with zero human approvers on implement. **Every implement stage in this repo declares `reviewers: agents:[…] human: 1`** (`.fishhawk/workflows.yaml` and all three `backend/internal/spec/presets/workflow-preset-*.yaml`), so agent reviewers are ADVISORY and the practical regression is NIL here — this is a real semantic change only for a hypothetical spec with zero human approvers on implement. The protection that holds in an advisory-reviewer deployment is that a rejecting re-review still leaves its concerns OPEN, so they surface at the operator's merge gate (pinned by `TestImplementReviewLoop_AdvisoryReject_LeavesConcernOpenForMergeGate`: a rejecting advisory review's raised concern stays in an `IsOpen()` state that `ListOpenByRun` — the merge gate's source — returns). The trace-time dispatch is NOT preserved as a fallback: it read the wrong artifact, so it is not a safety property worth keeping.
 
@@ -1483,10 +1529,18 @@ Post-fix-up implement re-review is dispatched from `succeedFixupPushStage`'s pat
 
 - **Why a second path (the run-1-vs-run-3 distinction).** The trace-time hook only runs when control reaches the review block. On the observed wedge (run 98020210, audit seq 34408–34418) the retried fix-up's raw trace failed backend **policy re-evaluation as category-B** — the bundle diff spanned 79 files against `max_files_changed: 45`, a **stale-base diff** — so the handler routed to `failStageCategoryB` and never reached the hook. `#788` fix-up recovery then restored the implement stage to `succeeded` (`stage_fixup_recovered`), and the later `fixup_pushed` report (new head `5d33d25f`) recorded the head with **nothing re-arming the review**, so `implement_review_status` stayed `pending` forever and the `fishhawk_audit_complete` merge gate wedged. A DIFFERENT run whose fix-up raw trace passed policy re-eval fired the trace-time hook normally and never wedged — the category-B-on-stale-base-diff is the whole difference. The separate runner-side stale-base-diff defect (the spurious policy violation) is out of scope here; the backstop makes the re-review contract robust to ANY trace-time miss, whatever its cause.
 - **Trigger.** `fixup_pushed` report with no `implement_review_started` entry for the new head (`implementReviewAlreadyStarted(started, stage.ID, headSHA)` false).
-- **Four skip modes**, each fail-closed to no-second-review (a double dispatch is the worse failure — 2× cost, divergent verdicts, `#777` hint over-fire): (a) nil `AuditRepo` (started ledger unreadable — a list error skips too); (b) an `implement_review_started` entry already exists for `(stage, new head)` — the normal path where the trace-time hook already dispatched, so the backstop is a no-op and review cost is unchanged; (c) the NEWEST `implement_review_started` for the stage carries an empty `head_sha` (`newestImplementReviewStartedHead`) — an unkeyed prior round is indistinguishable from a missed one, WARN-logged; (d) GitHub client / run installation not wired (CLI/dev posture). When NO started entry exists for the stage the trace-time hook never fired at all, so the backstop proceeds (a genuine miss).
-- **Delta diff source.** `githubclient.ComparePatch(base_sha, head_sha)` where `base_sha` is the `fixup_pushed` report's base (the branch head the fix-up committed onto), so the compare result IS the fix-up delta — coherent with the `#1725` delta re-review framing — mapped through `consolidatedReviewDiff`. It reuses the existing `implement_review_started` audit kind via `emitReviewStarted` inside `runImplementReviews` (NO new audit or comment surface). The backstop review carries `gateEvidence=nil` — the PR-report path has no bundle in hand, and the failed attempt's trace-time evidence would be misleading (it described a bundle that failed policy re-evaluation); nil is the documented byte-identical omit case in `prompt.Build`.
+- **Ordinary re-review skip modes**, each fail-closed to no-second-review (a double dispatch is the worse failure — 2× cost, divergent verdicts, `#777` hint over-fire): (a) nil `AuditRepo` (started ledger unreadable — a list error skips too); (b) an `implement_review_started` entry already exists for `(stage, new head)` — the normal path where the trace-time hook already dispatched, so the backstop is a no-op and review cost is unchanged; (c) the NEWEST `implement_review_started` for the stage carries an empty `head_sha` (`newestImplementReviewStartedHead`) — an unkeyed prior round is indistinguishable from a missed one, WARN-logged; (d) GitHub client / run installation not wired (CLI/dev posture). When NO started entry exists for the stage the trace-time hook never fired at all, so the backstop proceeds (a genuine miss).
+- **Later rounds.** Compare the repair base and pushed head from `fixup_pushed` for the #1725 delta. Load the stage's own stored bundle with `resolveStageGateEvidence` and render a named absence on a load failure (#3042).
 - **Dispatch shape.** Detached, shutdown-tracked goroutine (`context.WithoutCancel` + `s.bgReviews`), mirroring `DispatchConsolidatedReview`; the `runImplementReviews` `(stage_id, head_sha)` guard (`#797`) is the second line against a double dispatch, and the gating-reject return is intentionally ignored (the stage is already terminal/restored at push-report time). Called AFTER the `fixup_pushed` audit entry so a `fishhawk_await_audit` anchored on `fixup_pushed` observes the backstop's `implement_review_started` strictly after its anchor; the handler's `(stage_id, head_sha)` dedup early-return structurally prevents the backstop from running twice on a redelivered report.
-- **Check-and-start atomicity across the two dispatchers.** The backstop's pre-goroutine absence check (skip mode (b)) is only a fast no-op path — it does NOT by itself make the combined check-and-start atomic against the trace-time hook. A `fixup_pushed` report arriving while the trace-time hook is between its own `#797` absence check and its `emitReviewStarted` could otherwise slip past both and double-dispatch. The load-bearing guarantee is `trace.go::reviewDispatchMu`, a process-global mutex held across the `#797` read-then-append **inside `runImplementReviews`** — where both dispatchers converge. The loser of the race observes the winner's `implement_review_started` under the lock and returns without a second review. Process-global because one backend serves both the trace upload and the PR report for a run; the critical section is a single list + append, so the coarse scope is throughput-neutral at v0 review volumes (mirrors `p95CacheMu`). A multi-replica deployment splitting the two reports across replicas would need a DB-level uniqueness guard for the durable dedup; the in-process lock is the proportionate v0 fix. `TestRunImplementReviews_ConcurrentDispatch_SingleStarted` pins it (N concurrent same-head dispatchers → exactly one started + one reviewer invocation).
+- **Check-and-start atomicity.** The pre-goroutine check is a fast path.
+  All producers converge on `reviewDispatchMu` in `runImplementReviewsForTree`.
+  Ordinary reviews check the stage and head. First consolidated reviews also
+  refresh the parent, stages, child proof and audit history under the lock.
+  The winner records its start before unlocking. A losing producer skips
+  dispatch. The mutex covers one backend process. Multiple replicas would
+  need database-level deduplication. See
+  `TestRunImplementReviews_ConcurrentDispatch_SingleStarted` and
+  `TestFirstFanInReview_FullDiff`.
 
 ## Default-branch resolution (`default_branch.go`, #4660)
 
