@@ -172,12 +172,16 @@ passage includes closing lines even when the selected token is earlier.
 hidden selections with live neighbors beside the same visible `Keep.`.
 
 At the start of a statement, the scanner recognizes `Example`, `Examples`
-and `Sample` followed by a colon or period, and `For example,`. Matching
-ignores case and bold markers. To exclude examples, the scanner looks
-across actual comments inside a label or before its punctuation.
+and `Sample` followed by a colon or period, and `For example,`. An outcome
+label such as `Decision:` may precede the example. For exclusion only,
+the scanner folds runs of spaces and tabs between words, ignores case
+and bold markers, and skips actual comments in either label, including
+before punctuation. Thus `Deci<!-- x -->sion: For   ex<!-- y -->ample,`
+still introduces an example.
 Both `Exam<!-- x -->ple: Choose: 2.` and `Example<!-- x -->: Choose: 2.`
 hide the choice, even with repeated comments or a blank inside a comment.
-Spaces, code and quotations cannot bridge a split label. The scanner
+Spaces cannot join fragments of a word. Code, quotations and unrelated
+prose cannot bridge a label or connect it to a prefix. The scanner
 never joins text to create evidence. For example, `1<!-- x -->2` cannot
 establish option `12`. Cite each occurrence at its original coordinates.
 
@@ -188,10 +192,12 @@ column starts an independent peer. A blank line ends an example with
 content. A bare `Example:` in a paragraph owns the next statement even
 when it starts a top-level list, with or without a blank line. A bare
 label inside a list owns a child item but leaves a peer independent.
-Comments preserve both bare labels and unfinished examples. Repeated
-comments, blank lines inside a comment and lines of masked text alone
-cannot supply the next statement. A label followed only by inline code
-or quoted text still owns the next visible payload, even on a later line.
+Comments preserve both bare labels and unfinished examples. A bare label
+keeps its place through blank lines, breaks, fenced or indented code and
+block quotes, including inside nested lists. A heading ends that ownership.
+The first visible letter or number starts the payload. Closing emphasis
+or punctuation alone, even a period after inline code or a quotation,
+cannot complete the example.
 For example, after a bare label,
 `<!-- note --> Choose: 1. Choose: 2.` leaves only the second choice live.
 

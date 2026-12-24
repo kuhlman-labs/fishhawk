@@ -44,6 +44,7 @@ var (
 	rulingMarker       = regexp.MustCompile(rulingItem)
 	rulingMarkers      = regexp.MustCompile(`^` + rulingItems)
 	rulingBreak        = regexp.MustCompile(`^(?:` + rulingItems + `)?(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)$`)
+	rulingPayload      = regexp.MustCompile(`[\pL\pN]`)
 	rulingStop         = regexp.MustCompile(`[.!?;](?:\*\*)?$`)
 	rulingAbbreviation = regexp.MustCompile(`(?i)\b(?:nos?|fig|e\.g|i\.e|vs)\.(?:\*\*)?$`)
 	rulingDecision     = regexp.MustCompile(`(?i)^(?:\*\*)?(?:choose|select|decision|decided|scope)(?:\*\*)?:`)
@@ -69,32 +70,41 @@ func rulingInlineMask(original, text string) string {
 		start = blank[1]
 	}
 	out.WriteString(masked(text[start:]))
-	return rulingPadding.Replace(out.String())
+	return out.String()
 }
 
-// Read at most the longest example label, ignoring only real comments
-// and bold markers. Return the original end offset for exclusion only.
-// Spaces, including masked code and quotations, remain significant.
-func (comments rulingComments) exampleEnd(prose string, base int) int {
-	var label [len("for example,")]byte
-	n := 0
-	for i := 0; i < len(prose) && n < len(label); {
+// Build an exclusion-only view. Keep inline mask sentinels distinct from
+// whitespace and map every remaining byte back to its original position.
+func (comments rulingComments) exampleReader(mask string, base int) func(int) int {
+	var label strings.Builder
+	var offsets []int
+	space := false
+	for i := 0; i < len(mask); i++ {
 		if end := comments[base+i]; end > 0 {
-			i = end - base
+			i = end - base - 1
 			continue
 		}
-		if strings.HasPrefix(prose[i:], "**") {
-			i += 2
-			continue
+		c := mask[i]
+		if c == ' ' || c == '\t' {
+			if space {
+				continue
+			}
+			c = ' '
 		}
-		label[n] = prose[i]
-		n++
-		i++
-		if exampleRE.Match(label[:n]) {
-			return base + i
-		}
+		space = c == ' '
+		label.WriteByte(c)
+		offsets = append(offsets, base+i)
 	}
-	return 0
+	text := label.String()
+	return func(pos int) int {
+		start, _ := slices.BinarySearch(offsets, pos)
+		rest, _ := stripLabels(text[start:])
+		end := strings.IndexAny(rest, ".,:;!?\n") + 1
+		if !exampleRE.MatchString(strings.ReplaceAll(rest[:end], "**", "")) {
+			return 0
+		}
+		return offsets[len(text)-len(rest)+end-1] + 1
+	}
 }
 
 // Pair inline delimiters only within one paragraph or item. Measure code
@@ -102,9 +112,11 @@ func (comments rulingComments) exampleEnd(prose string, base int) int {
 // The mask can hide newlines, so advance by the original line lengths.
 func (comments rulingComments) maskRulingParagraph(dst []byte, original, text string, base, itemIndent int, pending rulingExampleState) rulingExampleState {
 	example, bare, owner := pending.active, pending.bare, pending.owner
-	// Keep sentinels for indentation, then treat them as byte-wide spaces
-	// for statement boundaries and labels. Only dst belongs to this paragraph.
-	prose := rulingInlineMask(original, text)
+	// Only dst belongs to this paragraph. Pairing can use lookahead,
+	// but labels and statements cannot consume it.
+	mask := rulingInlineMask(original, text)
+	exampleEnd := comments.exampleReader(mask[:len(dst)], base)
+	prose := rulingPadding.Replace(mask)
 	labelEnd := 0
 	for line := range strings.SplitAfterSeq(text[:len(dst)], "\n") {
 		left := strings.TrimLeft(line, " \t")
@@ -114,22 +126,21 @@ func (comments rulingComments) maskRulingParagraph(dst []byte, original, text st
 			// Advance even over hidden occurrences of repeated statements.
 			for _, s := range statements(clean, clean, 1) {
 				start += strings.Index(prose[start:len(line)], s.raw)
-				owner = itemIndent
-				// Only a fresh, unindented label can interrupt a wrapped
-				// example. A bare example label still owns its payload.
 				pos := base + start
 				if pos >= labelEnd {
-					rest, _ := stripLabels(s.raw)
-					at := start + len(s.raw) - len(rest)
-					labelEnd = comments.exampleEnd(prose[at:len(dst)], base+at)
+					labelEnd = exampleEnd(pos)
 				}
-				example = pos < labelEnd || s.example() || example && (bare || start != 0 || !rulingDecision.MatchString(s.raw))
-				// A split label can extend onto a later physical line.
-				// Only visible payload consumes a pending example.
-				bare = false
+				// Preserve a bare label and its item through opaque material,
+				// closing emphasis and stops without a letter or number.
+				payload := s.raw
 				if pos < labelEnd {
-					payload := s.raw[min(len(s.raw), labelEnd-pos):]
-					bare = strings.TrimSpace(strings.ReplaceAll(payload, "**", "")) == ""
+					example, bare, owner = true, true, itemIndent
+					payload = s.raw[min(len(s.raw), labelEnd-pos):]
+				} else if !bare && start == 0 && rulingDecision.MatchString(s.raw) {
+					example = false
+				}
+				if example && rulingPayload.MatchString(payload) {
+					bare, owner = false, itemIndent
 				}
 				if !example {
 					copy(dst[start:], s.raw)
@@ -329,9 +340,16 @@ func scanRulingBlocks(body string) []rulingBlock {
 				}
 			}
 		}
+		// An opaque block ends inline pairing, but only a peer item
+		// can release a bare label here.
+		flushOpaque := func() {
+			if prev := flush(offset); prev.bare && (!item || thematic || columns >= prev.owner) {
+				label = prev
+			}
+		}
 		switch {
 		case m != nil:
-			flush(offset)
+			flushOpaque()
 			fence, fenceIndent = m[1], items[len(items)-1]
 		case h != nil:
 			comments.maskRulingComments(source, offset, next)
@@ -355,11 +373,11 @@ func scanRulingBlocks(body string) []rulingBlock {
 				}
 			}
 		case quote || quoted && !boundary:
-			flush(offset)
+			flushOpaque()
 			quoted = true
 			inline = next
-		case thematic:
-			flush(offset)
+		case thematic || left == "":
+			flushOpaque()
 		case comment:
 			// Keep a possible code payload before the opener opaque,
 			// even if its apparent closer is inside this comment line.
@@ -368,10 +386,6 @@ func scanRulingBlocks(body string) []rulingBlock {
 			head, _, _ := strings.Cut(text, "-->")
 			label = flush(offset + len(head))
 			paragraph, paragraphIndent = offset, parent
-		case left == "":
-			if prev := flush(offset); prev.bare {
-				label = prev
-			}
 		case item:
 			// A paragraph's bare label owns the first list item. Within
 			// a list only children inherit an unfinished example.
