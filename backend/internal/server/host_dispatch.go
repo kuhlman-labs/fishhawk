@@ -38,8 +38,8 @@ const hostDispatchReasonEarlierStageFailed = "earlier_stage_failed"
 
 // hostDispatchReasonFanInVerifyPending is the `reason` detail on the
 // decomposed-parent fan-in verify hold's 409 dispatch_not_admissible (#4846):
-// a top-level decomposed parent's PENDING acceptance stage is held until its
-// consolidated head's fan-in merge-candidate verify settles.
+// a decomposed parent's initial acceptance hold or its first-round
+// recovery hold, which can also cover a host park (#5920).
 const hostDispatchReasonFanInVerifyPending = "fan_in_verify_pending"
 
 // HostAdmissionHold is the interim host-dispatch admission hold (E85.11 /
@@ -235,24 +235,12 @@ type hostDispatchResponse struct {
 // dependency_check_failed. The idempotent `dispatched` arm is untouched (a
 // declared residual, #5164). See refuseSupersededMergeCandidatePass.
 //
-// Decomposed-parent fan-in verify hold (#4846): a top-level decomposed
-// parent's acceptance stage on the PENDING arm only is refused 409
-// dispatch_not_admissible with reason fan_in_verify_pending while the shared
-// read-only orchestrator.DecomposedParentFanInHold predicate holds it (the
-// consolidated head's fan-in merge-candidate verify has not settled, or the
-// consolidated PR is not opened yet). It sits after the state switch and
-// BEFORE the #4811 superseded-pass refusal. The refusal is PURELY READ-ONLY:
-// no audit row, no CAS, no queued Advance and no DispatchConsolidatedReview;
-// its only reads are the stage list, the children read and the hook's
-// read-only forge compare, so two concurrent refusals are two identical reads
-// that change nothing and need no bound. Release stays with the event-driven
-// paths (children settle, then Advance starts the fan_in pass; the
-// merge_candidate_verified report settles, then Advance). A wired children-read
-// or hook error answers 500 dependency_check_failed, nothing written; a
-// fail-open release's fan_in_verify_unavailable row is recorded only once
-// the CAS has admitted the stage. awaiting_host_dispatch and dispatched are
-// untouched (an operator re-open, run.FixupStage, tolerates only pending). See
-// refuseFanInVerifyPending.
+// Decomposed-parent fan-in verify hold (#4846, #5920). After the state
+// switch and before the #4811 refusal, check pending acceptance and any
+// first-round recovery on a host park. A hold answers 409 with reason
+// fan_in_verify_pending before any slot, queue write or CAS. A dependency
+// fault answers 500. Only an admitted CAS records a fail-open release.
+// Dispatched replays stay untouched. See refuseFanInVerifyPending.
 //
 // Host memory hold (E85.11 / #4330, INTERIM until ADR-100's adaptive
 // concurrency controller): with Config.HostAdmissionHold wired and held, a
@@ -409,7 +397,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	runRow, err := s.cfg.RunRepo.GetRun(r.Context(), runID)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"could not load the stage's run to validate host-dispatch eligibility",
+			"could not load the stage's run to validate host-dispatch eligibility. Retry after restoring access.",
 			map[string]any{"run_id": runID.String(), "error": err.Error()})
 		return
 	}
@@ -522,7 +510,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	// errored read. See guardDecomposedParentAcceptance.
 	if accErr, aerr := s.guardDecomposedParentAcceptance(r.Context(), runRow, stage); aerr != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "dependency_check_failed",
-			"could not read the decomposed parent's children or slices_integrated record to validate acceptance integration coverage",
+			"could not read the decomposed parent's children or slices_integrated record to validate acceptance integration coverage. Retry after restoring access.",
 			map[string]any{"run_id": runID.String(), "error": aerr.Error()})
 		return
 	} else if accErr != nil {
@@ -558,7 +546,7 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 		runStages, lerr = s.cfg.RunRepo.ListStagesForRun(r.Context(), runID)
 		if lerr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, "dependency_check_failed",
-				"could not list the run's stages to check for an unsucceeded deploy stage or a failed stage ahead of this one",
+				"could not list the run's stages to check for an unsucceeded deploy stage or a failed stage ahead of this one. Retry after restoring access.",
 				map[string]any{"run_id": runID.String(), "stage_id": stageID.String(), "error": lerr.Error()})
 			return
 		}
@@ -641,14 +629,14 @@ func (s *Server) handleHostDispatchStage(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Decomposed-parent fan-in verify hold (#4846): a top-level decomposed
-	// parent's PENDING acceptance stage is refused while the shared read-only
+	// parent's dispatchable acceptance stage is refused while the shared read-only
 	// hold predicate holds it. Read-only (R7): the refusal writes nothing and
 	// queues nothing. A fail-open release is recorded only after the CAS below
 	// admits the stage (fanInRelease), so a request a later hold refuses or
-	// queues records nothing. awaiting_host_dispatch is deliberately not
-	// checked (an operator re-open's recovery path, #4846 R1).
+	// queues records nothing. Only evidenced first-round recovery can
+	// invalidate an awaiting_host_dispatch park (#4846 R1, #5920).
 	var fanInRelease orchestrator.FanInHold
-	if stage.Type == run.StageTypeAcceptance && stage.State == run.StageStatePending {
+	if stage.Type == run.StageTypeAcceptance && run.AcceptanceIsDispatchable(stage.State) {
 		if s.refuseFanInVerifyPending(w, r, runRow, stage, runStages, &fanInRelease) {
 			return
 		}
@@ -1119,17 +1107,12 @@ func (s *Server) refuseSupersededMergeCandidatePass(w http.ResponseWriter, r *ht
 
 // refuseFanInVerifyPending is the host-dispatch marker's arm of the #4846
 // decomposed-parent fan-in verify hold. It reports whether it wrote a
-// response. The handler calls it only for an ACCEPTANCE stage on the PENDING
-// arm, after the state switch and before the #4811 superseded-pass refusal.
+// response. The handler calls it only for a dispatchable acceptance
+// stage, after the state switch and before the #4811 superseded-pass refusal.
 //
-// It is PURELY READ-ONLY (R7): it appends no audit row, performs no CAS,
-// queues no Orchestrator.Advance and fires no DispatchConsolidatedReview. Its
-// only reads are the run's stage list (reused from the deploy hold when that
-// block ran), the children read and the hook's read-only forge compare, so N
-// concurrent refusals are N identical reads that change nothing and need no
-// bound. Release is owned by the event-driven paths: the children settle and
-// Advance starts the fan_in pass through the D5 hold, and the pass's
-// merge_candidate_verified report runs the post-verify Advance.
+// The marker only reads the decision. Advance owns D5 and the first
+// review dispatch. Neither admission refusal fires a review or appends
+// an audit row.
 //
 //   - A child run answers false with no reads.
 //   - No Orchestrator wired: it reads the children (Limit 1) and, for a
@@ -1175,15 +1158,15 @@ func (s *Server) refuseFanInVerifyPending(w http.ResponseWriter, r *http.Request
 		runStages, err = s.cfg.RunRepo.ListStagesForRun(ctx, runRow.ID)
 		if err != nil {
 			s.writeError(w, r, http.StatusInternalServerError, "dependency_check_failed",
-				"could not list the run's stages to check the decomposed parent's fan-in verify hold",
+				"could not list the run's stages to check the decomposed parent's fan-in verify hold. Retry after restoring access.",
 				map[string]any{"run_id": runRow.ID.String(), "stage_id": stage.ID.String(), "error": err.Error()})
 			return true
 		}
 	}
-	fanIn, ferr := s.cfg.Orchestrator.DecomposedParentFanInHold(ctx, runRow, runStages)
+	fanIn, ferr := s.cfg.Orchestrator.AcceptanceFanInHold(ctx, runRow, runStages, stage)
 	if ferr != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "dependency_check_failed",
-			"could not evaluate the decomposed parent's fan-in verify hold; fix the forge or store cause the error names (GitHub App installation, permissions, repository access), then dispatch this pending acceptance stage again (fishhawk_dispatch_stage): a settled head is admitted, and an unsettled one answers 409 fan_in_verify_pending naming the verify-pass remedy",
+			acceptanceReadMessage(ferr)+" Retry fishhawk_dispatch_stage after correcting the cause.",
 			map[string]any{"run_id": runRow.ID.String(), "stage_id": stage.ID.String(), "error": ferr.Error()})
 		return true
 	}
@@ -1223,6 +1206,9 @@ func (s *Server) refuseFanInVerifyPending(w http.ResponseWriter, r *http.Request
 // (#4846 R10, approval conditions C1 and C2). backend/internal/orchestrator
 // README.md § "Consolidation before acceptance" carries the full list.
 func fanInVerifyPendingMessage(h orchestrator.FanInHold, impl *run.Stage) string {
+	if h.Remedy != "" {
+		return "decomposed parent acceptance held during first-round recovery: " + h.Remedy
+	}
 	const prefix = "decomposed parent acceptance is held until the consolidated head's fan-in merge-candidate verify settles; "
 	if h.HoldCause == orchestrator.FanInHoldCauseConsolidatedPRNotOpened {
 		return prefix + "the consolidated PR is not opened yet and the next orchestrator Advance opens it. If that open keeps failing, fix the cause its error names (installation id, App permission, default-branch read); fishhawk_rebase_run_branch and fishhawk_rerun_review both need the PR, so then cancel with fishhawk_cancel_run and start a fresh run (see backend/internal/orchestrator/README.md, Consolidation before acceptance)"
@@ -1237,7 +1223,7 @@ func fanInVerifyPendingMessage(h orchestrator.FanInHold, impl *run.Stage) string
 	case run.StageStateDispatched, run.StageStateRunning:
 		return prefix + "the verify-only pass is running on the implement stage; its merge_candidate_verified report releases the hold, so wait for it rather than dispatching acceptance"
 	}
-	return prefix + "no verify pass is in flight. Start it with fishhawk_rebase_run_branch (confirm:true) on the up-to-date consolidated branch, whose already-up-to-date arm starts the fan_in pass directly, or, without moving the branch, with fishhawk_rerun_review, whose first consolidated round runs the D5 hold that starts the pass; then dispatch the re-opened implement stage. If the rebase merged an advanced base and answered not_queued, use fishhawk_rerun_review. Cancel (fishhawk_cancel_run) only where rerun_review is ineligible: gating reviewer authority, no agent reviewers, or no PR"
+	return prefix + "no verify pass is in flight. Use plain fishhawk_rebase_run_branch (confirm:true) on the consolidated branch, then dispatch the reopened implement stage. If a previous request returned not_queued, retry on the current head. Eligible advisory reviewers also allow fishhawk_rerun_review, which runs the D5 hold without moving the branch."
 }
 
 // failedStageAhead returns the lowest-sequence stage of stages that is

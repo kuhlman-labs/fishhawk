@@ -18,6 +18,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auditcomplete"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/defaultbranch"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
@@ -26,6 +27,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // --- ADR-090 D5 fan-in hold fixtures (#4018) ---------------------------------
@@ -94,6 +96,8 @@ type fanInFixture struct {
 	impl     *run.Stage
 	review   *run.Stage
 	branch   string
+	priv     ed25519.PrivateKey
+	slots    *fanInSlots
 }
 
 // newFanInFixture seeds a decomposed parent (plan + plan artifact, a succeeded
@@ -653,6 +657,12 @@ func newFanInAcceptanceAheadFixture(t *testing.T, spec []byte) (f *fanInFixture,
 	review.Type = run.StageTypeReview
 	review.ExecutorKind = run.ExecutorHuman
 	f.review = review
+	f.branch = orchestrator.ConsolidatedBranch(f.parent.ID)
+	pr := "https://github.com/kuhlman-labs/example/pull/9"
+	f.parent.PullRequestURL = &pr
+	f.s.cfg.DefaultBranch = defaultbranch.Static("main")
+	f.s.cfg.Orchestrator = &orchestrator.Orchestrator{Runs: f.rr, Audit: f.au, Artifacts: f.s.cfg.ArtifactRepo,
+		ConsolidatedReview: f.s, FanInVerify: f.s, DefaultBranch: f.s.cfg.DefaultBranch}
 	return f, acc
 }
 
@@ -780,8 +790,7 @@ func TestFanInVerifySettled_Arms(t *testing.T) {
 
 // A fan_in pass start re-opens the parent implement stage past the
 // never-dispatched acceptance stage ahead of review (TolerateUndispatchedAcceptance),
-// re-parking no review; an acceptance already parked at awaiting_host_dispatch
-// keeps the #3116 refusal and the trigger settles not_executed.
+// re-parking no review. A host park requires independent first-round proof.
 func TestBeginMergeCandidateVerifyPass_PendingAcceptanceAhead_ReopensImplement(t *testing.T) {
 	params := func(f *fanInFixture) mergeCandidateVerifyParams {
 		return mergeCandidateVerifyParams{Branch: f.branch, BaseRef: "main", HeadSHA: fanInHead, Cause: mergeCandidateCauseFanIn}
@@ -819,28 +828,25 @@ func TestBeginMergeCandidateVerifyPass_PendingAcceptanceAhead_ReopensImplement(t
 			t.Errorf("merge_candidate_verified rows = %d, want 0 (nothing settled)", n)
 		}
 	})
-	t.Run("awaiting_host_dispatch_acceptance_refused", func(t *testing.T) {
-		f, acc := newFanInAcceptanceAheadFixture(t, fanInVerifySpec)
-		f.rr.mu.Lock()
-		acc.State = run.StageStateAwaitingHostDispatch
-		f.rr.mu.Unlock()
-		_, refusal := f.s.beginMergeCandidateVerifyPass(context.Background(), f.parent.ID, params(f), mergeCandidateSystemActor())
-		if refusal == nil {
-			t.Fatal("refusal = nil, want the re-open refused")
-		}
-		if got := f.state(f.impl.ID); got != run.StageStateSucceeded {
-			t.Errorf("implement state = %q, want succeeded (not re-opened)", got)
-		}
-		verdicts := auditEntries(f.au, CategoryMergeCandidateVerified)
-		if len(verdicts) != 1 {
-			t.Fatalf("merge_candidate_verified rows = %d, want 1 (the un-reopened trigger settled)", len(verdicts))
-		}
-		var v mergeCandidateVerifiedPayload
-		_ = json.Unmarshal(verdicts[0].Payload, &v)
-		if v.Result != mergeCandidateResultNotExecuted {
-			t.Errorf("verdict = %q, want not_executed", v.Result)
-		}
-	})
+	for _, tc := range []string{"proven_park", "unproven_park"} {
+		t.Run(tc, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, fanInVerifySpec)
+			if tc == "unproven_park" {
+				f.parent.PullRequestURL = nil
+			}
+			start, refusal := f.s.beginMergeCandidateVerifyPass(t.Context(), f.parent.ID, params(f), mergeCandidateSystemActor())
+			if tc == "proven_park" {
+				if refusal != nil || !start.Triggered || len(mcvTriggerRows(f.au)) != 1 || f.state(f.impl.ID) != run.StageStatePending {
+					t.Fatalf("proven park: %+v / %+v", start, refusal)
+				}
+			} else if refusal == nil || len(mcvTriggerRows(f.au)) != 0 || f.state(f.impl.ID) != run.StageStateSucceeded {
+				t.Fatalf("unproven park: %+v / %+v", start, refusal)
+			}
+			if f.state(acc.ID) != run.StageStateAwaitingHostDispatch || f.state(f.review.ID) != run.StageStatePending || f.count(CategoryMergeCandidateVerified) != 0 {
+				t.Fatal("changed downstream stages or wrote a compensating verdict")
+			}
+		})
+	}
 }
 
 func TestServerNew_WiresFanInVerifyHook(t *testing.T) {
@@ -1604,7 +1610,7 @@ func TestFanInAcceptanceHold_BaseAdvanceHead_EndToEnd(t *testing.T) {
 	f.rr.mu.Lock()
 	f.rr.runs[f.parent.ID].PullRequestURL = &prURL
 	f.rr.mu.Unlock()
-	o := &orchestrator.Orchestrator{Runs: f.rr, ConsolidatedReview: f.s, FanInVerify: f.s, DefaultBranch: defaultbranch.Static("main")}
+	o := &orchestrator.Orchestrator{Runs: f.rr, Audit: f.au, ConsolidatedReview: f.s, FanInVerify: f.s, DefaultBranch: defaultbranch.Static("main")}
 	f.s.cfg.Orchestrator = o
 	sf := newSigningFake()
 	f.s.cfg.SigningRepo = sf
@@ -1635,6 +1641,14 @@ func TestFanInAcceptanceHold_BaseAdvanceHead_EndToEnd(t *testing.T) {
 	w := shipFanInReport(t, f, priv, body)
 	if w.Code != http.StatusOK {
 		t.Fatalf("report status = %d:\n%s", w.Code, w.Body.String())
+	}
+	f.s.waitBackgroundReviews()
+	// Isolate release after the first start from the producer wake (#5920).
+	if f.count("implement_review_started") != 1 {
+		t.Fatal("expected first consolidated review start")
+	}
+	if _, err := o.Advance(ctx, f.parent.ID); err != nil {
+		t.Fatal(err)
 	}
 	f.s.waitBackgroundReviews()
 
@@ -1835,7 +1849,7 @@ func TestFanInAcceptanceHold_RebasedHead_GatesAgree(t *testing.T) {
 	f.rr.mu.Lock()
 	f.rr.runs[f.parent.ID].PullRequestURL = &prURL
 	f.rr.mu.Unlock()
-	o := &orchestrator.Orchestrator{Runs: f.rr, ConsolidatedReview: f.s, FanInVerify: f.s, DefaultBranch: defaultbranch.Static("main")}
+	o := &orchestrator.Orchestrator{Runs: f.rr, Audit: f.au, ConsolidatedReview: f.s, FanInVerify: f.s, DefaultBranch: defaultbranch.Static("main")}
 	f.s.cfg.Orchestrator = o
 	sf := newSigningFake()
 	f.s.cfg.SigningRepo = sf
@@ -1872,6 +1886,15 @@ func TestFanInAcceptanceHold_RebasedHead_GatesAgree(t *testing.T) {
 		t.Fatalf("report status = %d:\n%s", w.Code, w.Body.String())
 	}
 	f.s.waitBackgroundReviews()
+	// Isolate release after the first start from the producer wake (#5920).
+	if f.count("implement_review_started") != 1 {
+		t.Fatal("expected first consolidated review start")
+	}
+	if _, err := o.Advance(ctx, f.parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.s.waitBackgroundReviews()
+
 	if ans, err := f.s.FanInVerifySettled(ctx, f.parent.ID, "main", f.branch); err != nil || !ans.Settled {
 		t.Errorf("FanInVerifySettled after the pass at fanInHead = %+v, %v; want settled", ans, err)
 	}
@@ -1997,5 +2020,820 @@ func TestFanInVerifySettled_VerifiedVouchedHead_AgreesWithoutWarn(t *testing.T) 
 	}
 	if lines := linesContaining(buf.String(), fanInDivergenceMsg); len(lines) != 0 {
 		t.Errorf("divergence WARN lines = %d, want 0 on a verified vouch of the live head:\n%s", len(lines), buf.String())
+	}
+}
+
+// A free slot takes the real in-memory stage CAS. A refusal must not even
+// reach Admit, the only entry point to either the queue or a slot.
+type fanInSlots struct {
+	errStore
+	rr    *fanInRepo
+	calls int
+}
+
+func (c *fanInSlots) Admit(ctx context.Context, req concurrency.Request) (concurrency.Admission, error) {
+	c.calls++
+	stage, err := c.rr.TransitionStageFrom(ctx, req.StageID, req.From, run.StageStateDispatched, nil)
+	return concurrency.Admission{Admitted: err == nil, Stage: stage}, err
+}
+
+func newFirstFanInFixture(t *testing.T, workflow []byte) (*fanInFixture, *run.Stage) {
+	t.Helper()
+	f, acc := newFanInAcceptanceAheadFixture(t, workflow)
+	acc.State = run.StageStateAwaitingHostDispatch
+	f.s.cfg.Orchestrator.GitHub = newConsolidateGitHub()
+	children, err := f.rr.ListRuns(t.Context(), run.ListRunsFilter{DecomposedFrom: &f.parent.ID})
+	if err != nil || len(children) != 1 {
+		t.Fatalf("children: %v, %v", children, err)
+	}
+	f.appendRow(nil, "slices_integrated", json.RawMessage(slicesIntegratedPayload(t, f.branch, []string{children[0].ID.String()})))
+	f.wireNotEligibleQueue()
+	f.slots = &fanInSlots{rr: f.rr}
+	f.s.cfg.Concurrency = f.slots
+	sf := newSigningFake()
+	f.s.cfg.SigningRepo = sf
+	f.priv, _ = sf.issue(t, f.parent.ID)
+	t.Cleanup(f.s.waitBackgroundReviews)
+	return f, acc
+}
+
+type fanInStartBarrier struct {
+	*auditFake
+	reached, release chan struct{}
+	once             sync.Once
+}
+
+func (b *fanInStartBarrier) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
+	if p.Category == "implement_review_started" {
+		b.once.Do(func() { close(b.reached) })
+		<-b.release
+	}
+	return b.auditFake.AppendChained(ctx, p)
+}
+
+func (f *fanInFixture) pauseBeforeFirstStart() {
+	f.t.Helper()
+	b := &fanInStartBarrier{auditFake: f.au, reached: make(chan struct{}), release: make(chan struct{})}
+	f.s.cfg.AuditRepo = b
+	f.t.Cleanup(func() { close(b.release) })
+	f.s.DispatchConsolidatedReview(f.t.Context(), f.parent.ID, "main", f.branch)
+	select {
+	case <-b.reached:
+	case <-time.After(timescale.D(5 * time.Second)):
+		f.t.Fatal("producer did not reach review start")
+	}
+}
+
+func (f *fanInFixture) seedRetry(result string) {
+	f.seedVerdict(fanInHead, mergeCandidateResultFailed)
+	f.appendRow(&f.impl.ID, CategoryMergeCandidateVerified, mergeCandidateVerifiedPayload{HeadSHA: fanInHead, Cause: mergeCandidateCauseFanIn, Result: mergeCandidateResultNotExecuted, VoidsSequence: int64(len(f.au.appended)), Reason: mergeCandidateRerunReasonPrefix + "infra"})
+	if result != "" {
+		f.seedVerdict(fanInHead, result)
+	}
+}
+
+func (f *fanInFixture) seedRepair() {
+	f.seedVerdict(fanInHead, mergeCandidateResultFailed)
+	f.appendRow(&f.impl.ID, CategoryStageFixupTriggered, map[string]any{"prior_state": "succeeded"})
+}
+
+const firstFanInDocHint = " (if intentional, update server/docs/acceptance.md, endpoints.md, merge-queue.md and dispatch.md, plus docs/api/v0.md and v0.openapi.yaml)"
+
+func (f *fanInFixture) assertRecoveryHeld(acc *run.Stage, marker bool, remedy string) {
+	t := f.t
+	t.Helper()
+	before, _ := f.au.ListForRun(t.Context(), f.parent.ID)
+	if marker {
+		w := postHostDispatch(t, f.s, f.parent.ID, acc.ID, withHostDispatchOperator)
+		code, msg, details := fivpError(t, w)
+		if w.Code != 409 || code != "dispatch_not_admissible" || details["reason"] != hostDispatchReasonFanInVerifyPending || details["implement_stage_id"] != f.impl.ID.String() || !strings.Contains(msg, remedy) {
+			t.Errorf("want fan_in_verify_pending with %q, got %d %s", remedy, w.Code, w.Body)
+		}
+	} else {
+		var logs strings.Builder
+		f.s.cfg.Orchestrator.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+		w := postAdmission(t, f.s, acc.ID, testOperatorIdentity())
+		if !strings.Contains(logs.String(), remedy) {
+			t.Errorf("missing admission remedy %q in log %q", remedy, logs.String())
+		}
+		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"short_circuited":false}` {
+			t.Errorf("want held walk without target, got %d %s", w.Code, w.Body)
+		}
+	}
+	after, _ := f.au.ListForRun(t.Context(), f.parent.ID)
+	if got := f.state(acc.ID); got != run.StageStateAwaitingHostDispatch || f.slots.calls != 0 || len(after) != len(before) || f.count(CategoryAcceptanceOutcomeRecorded) != 0 {
+		t.Errorf("committed acceptance=%s admits=%d audit delta=%d verdicts=%d"+firstFanInDocHint, got, f.slots.calls, len(after)-len(before), f.count(CategoryAcceptanceOutcomeRecorded))
+	}
+}
+
+func testFirstFanInRecoveryAdmission(t *testing.T, marker bool) {
+	for _, tc := range []string{"repair_active", "restored_before_start"} {
+		t.Run(tc, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, specRerunFanInAdvisory)
+			if !marker {
+				setFanInPlanBytes(t, f, admissionPlanBytes(t, nil, allSkipWithBasisCriteria))
+			}
+			remedy := "rebase-branch"
+			if tc == "repair_active" {
+				f.seedRepair()
+				f.impl.State = run.StageStateAwaitingHostDispatch
+				remedy = "dispatch"
+			} else {
+				f.seedRetry(mergeCandidateResultPassed)
+				f.pauseBeforeFirstStart()
+			}
+			f.assertRecoveryHeld(acc, marker, remedy)
+		})
+	}
+}
+
+func TestHostDispatch_FirstFanInRecovery(t *testing.T) { testFirstFanInRecoveryAdmission(t, true) }
+func TestAcceptanceAdmission_FirstFanInRecovery(t *testing.T) {
+	testFirstFanInRecoveryAdmission(t, false)
+}
+
+func (f *fanInFixture) firstParams() mergeCandidateVerifyParams {
+	return mergeCandidateVerifyParams{Branch: f.branch, BaseRef: "main", HeadSHA: fanInHead, Cause: mergeCandidateCauseFanIn}
+}
+
+func TestFirstFanInStart_Fences(t *testing.T) {
+	for _, tc := range []string{"implement", "acceptance", "concurrent"} {
+		t.Run(tc, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, fanInVerifySpec)
+			p := f.firstParams()
+			start := func(ctx context.Context) (*mergeCandidateVerifyStart, *mergeCandidateVerifyRefusal) {
+				return f.s.beginMergeCandidateVerifyPass(ctx, f.parent.ID, p, mergeCandidateSystemActor())
+			}
+			if tc == "concurrent" {
+				ready := make(chan struct{}, 2)
+				goStart := make(chan struct{})
+				results := make(chan bool, 2)
+				for range 2 {
+					go func() {
+						ready <- struct{}{}
+						<-goStart
+						answer, refusal := start(t.Context())
+						if refusal != nil || answer.State != mergeCandidateStateInFlight {
+							t.Errorf("concurrent start: %+v / %+v", answer, refusal)
+							results <- false
+							return
+						}
+						results <- answer.Triggered
+					}()
+				}
+				<-ready
+				<-ready
+				close(goStart)
+				winner, other := <-results, <-results
+				if winner == other {
+					t.Error("want exactly one winning start")
+				}
+			} else {
+				id := f.impl.ID
+				if tc == "acceptance" {
+					id = acc.ID
+				}
+				unlock := f.s.cfg.Orchestrator.LockStageAdmission(id)
+				ctx, cancel := context.WithTimeout(t.Context(), timescale.D(100*time.Millisecond))
+				defer cancel()
+				done := make(chan *mergeCandidateVerifyRefusal, 1)
+				go func() { _, refusal := start(ctx); done <- refusal }()
+				select {
+				case refusal := <-done:
+					if refusal == nil || !refusal.Transient || !strings.Contains(refusal.Reason, tc+" admission fence") || f.state(f.impl.ID) != run.StageStateSucceeded || len(mcvTriggerRows(f.au)) != 0 {
+						t.Errorf("busy %s: %+v, triggers=%d", tc, refusal, len(mcvTriggerRows(f.au)))
+					}
+				case <-time.After(timescale.D(4 * time.Second)):
+					unlock()
+					t.Fatal("start exceeded bounded lock acquisition")
+				}
+				unlock()
+				if answer, refusal := start(t.Context()); refusal != nil || !answer.Triggered {
+					t.Fatalf("retry: %+v / %+v", answer, refusal)
+				}
+			}
+			if len(mcvTriggerRows(f.au)) != 1 || f.state(f.impl.ID) != run.StageStatePending || f.state(acc.ID) != run.StageStateAwaitingHostDispatch {
+				t.Fatalf("after start: %d triggers, implement %s acceptance %s", len(mcvTriggerRows(f.au)), f.state(f.impl.ID), f.state(acc.ID))
+			}
+		})
+	}
+}
+
+func TestFanInRecovery_PreStart(t *testing.T) {
+	for _, tc := range []string{
+		"in_flight", "failed_again", "unverified", "pending_implement", "awaiting_implement", "dispatched_implement", "running_implement", "restart", "report_gap", "passed_without_start", "no_agents", "configured_unwired", "gating", "missing_audit", "empty_history", "initial_success", "initial_failed", "prior_manual_reopen", "reopen_only", "ordinary", "earlier_start", "other_stage_trigger", "train", "superseded", "no_trigger_after_void",
+		"first_round", "vouch", "branch_advance", "moved_after_pass", "other_branch", "empty_vouch", "delegated", "reparked", "wrong_prior", "runner_gated", "no_command", "not_executed", "different_command",
+	} {
+		t.Run(tc, func(t *testing.T) {
+			spec := specRerunFanInAdvisory
+			switch tc {
+			case "no_agents":
+				spec = []byte(mcvUndelegatedSpecYAML)
+			case "gating":
+				spec = fanInVerifySpec
+			case "no_command":
+				spec = []byte(mcvNoVerifySpecYAML)
+			case "different_command":
+				spec = []byte(strings.Replace(string(spec), "scripts/test verify", "make verify-example", 1))
+			}
+			f, acc := newFirstFanInFixture(t, spec)
+			o := f.s.cfg.Orchestrator
+			review := &fivpReview{}
+			o.ConsolidatedReview = review
+			setFanInPlanBytes(t, f, admissionPlanBytes(t, nil, allSkipWithBasisCriteria))
+			remedy := "reviews/rerun"
+			switch tc {
+			case "in_flight":
+				f.seedRetry("")
+				f.seedTrigger(fanInHead)
+				remedy = "await the in-flight"
+			case "failed_again":
+				f.seedRetry(mergeCandidateResultFailed)
+				remedy = "rerun_failed_verify:true"
+			case "unverified":
+				f.seedVerdict(mcvOtherHead, mergeCandidateResultFailed)
+				remedy = "unverified"
+			case "pending_implement", "awaiting_implement", "dispatched_implement", "running_implement":
+				f.seedRepair()
+				f.impl.State = map[string]run.StageState{"pending_implement": run.StageStatePending, "awaiting_implement": run.StageStateAwaitingHostDispatch, "dispatched_implement": run.StageStateDispatched, "running_implement": run.StageStateRunning}[tc]
+				remedy = "await the parent implement report"
+				if run.AcceptanceIsDispatchable(f.impl.State) {
+					remedy = "fishhawk_dispatch_stage"
+				}
+			case "restart", "runner_gated":
+				f.seedRepair()
+				f.appendRow(&f.impl.ID, CategoryFixupPushed, map[string]string{"head_sha": fanInHead})
+				if tc == "restart" {
+					o.FanInVerify = New(f.s.cfg)
+				}
+			case "report_gap":
+				f.seedRetry(mergeCandidateResultPassed)
+				f.impl.State = run.StageStateRunning
+				remedy = "await the parent implement report"
+			case "passed_without_start", "gating", "configured_unwired", "missing_audit", "no_agents", "no_command", "different_command":
+				result := mergeCandidateResultPassed
+				if tc == "no_command" {
+					result = mergeCandidateResultFailed
+				}
+				f.seedRetry(result)
+				switch tc {
+				case "configured_unwired":
+					f.s.cfg.PlanReviewers = nil
+					remedy = "restore the reviewer backend"
+				case "gating":
+					remedy = "plain confirmed POST rebase-branch"
+				case "missing_audit":
+					hook := &Server{cfg: f.s.cfg}
+					hook.cfg.AuditRepo = nil
+					o.FanInVerify = hook
+					remedy = ""
+				case "no_agents", "no_command":
+					remedy = ""
+				}
+			case "empty_history":
+				hook := &Server{cfg: f.s.cfg}
+				hook.cfg.AuditRepo = newAuditFake()
+				o.FanInVerify = hook
+				remedy = ""
+			case "initial_success", "initial_failed":
+				result := mergeCandidateResultPassed
+				if tc == "initial_failed" {
+					result = mergeCandidateResultFailed
+				}
+				f.seedVerdict(fanInHead, result)
+				remedy = ""
+			case "prior_manual_reopen", "reopen_only", "ordinary", "earlier_start":
+				if tc == "prior_manual_reopen" {
+					f.appendRow(&acc.ID, CategoryAcceptanceOutcomeRecorded, map[string]any{})
+				}
+				if tc == "prior_manual_reopen" || tc == "reopen_only" {
+					f.appendRow(&acc.ID, CategoryAcceptanceReopened, map[string]any{})
+				}
+				if tc == "ordinary" {
+					for _, child := range f.rr.runs {
+						child.DecomposedFrom = nil
+					}
+				}
+				if tc == "earlier_start" {
+					f.appendRow(&f.impl.ID, "implement_review_started", map[string]any{"head_sha": mcvOtherHead})
+				}
+				f.seedRetry(mergeCandidateResultPassed)
+				remedy = ""
+			case "other_stage_trigger", "train", "superseded":
+				tr := mergeCandidateVerifyTrigger{Branch: f.branch, BaseRef: "main", ExpectedHeadSHA: fanInHead, Cause: mergeCandidateCauseFanIn, PriorState: "succeeded", VerifyCommand: mcvCommand}
+				id := f.impl.ID
+				if tc == "other_stage_trigger" {
+					id = uuid.New()
+				}
+				if tc == "train" {
+					tr.Cause = mergeCandidateCauseTrainCandidate
+					tr.CandidateID = "candidate"
+					tr.DiffBaseSHA = mcvHead
+				}
+				if tc == "superseded" {
+					tr.SupersedesFixupTriggerSequence = 1
+				}
+				f.seedBaseAdvanceHead()
+				f.appendRow(&id, CategoryStageMergeCandidateVerifyTriggered, tr)
+				remedy = ""
+			case "no_trigger_after_void":
+				f.seedRetry("")
+				remedy = "unverified"
+			case "not_executed":
+				f.seedVerdict(fanInHead, mergeCandidateResultNotExecuted)
+				remedy = "unverified"
+			case "moved_after_pass":
+				f.seedVerdict(mcvHead, mergeCandidateResultPassed)
+				f.seedBaseAdvanceHead()
+				remedy = "unverified"
+			case "other_branch", "empty_vouch":
+				if tc == "other_branch" {
+					f.appendRow(nil, CategoryBranchRebased, map[string]string{"branch": "unrelated", "new_head_sha": fanInHead})
+				} else {
+					f.appendRow(nil, CategoryOperatorCommitVouched, map[string]string{})
+				}
+				f.seedVerdict(fanInHead, mergeCandidateResultPassed)
+				remedy = ""
+			case "first_round", "branch_advance", "vouch":
+				switch tc {
+				case "first_round":
+					f.appendRow(&f.impl.ID, categoryReviewRoundRerunRequested, map[string]bool{"first_round": true})
+				case "vouch":
+					f.appendRow(nil, CategoryOperatorCommitVouched, map[string]string{"vouched_sha": mcvOtherHead})
+				case "branch_advance":
+					f.seedBaseAdvanceHead()
+				}
+				f.seedVerdict(fanInHead, mergeCandidateResultPassed)
+			case "delegated", "reparked", "wrong_prior":
+				f.seedVerdict(fanInHead, mergeCandidateResultFailed)
+				fields := map[string]string{"prior_state": "succeeded"}
+				switch tc {
+				case "delegated":
+					fields["delegated"] = mergeCandidateDelegatedRule
+				case "reparked":
+					fields["reparked_acceptance_stage_id"] = acc.ID.String()
+				case "wrong_prior":
+					fields["prior_state"] = "awaiting_approval"
+				}
+				f.appendRow(&f.impl.ID, CategoryStageFixupTriggered, fields)
+				f.impl.State = run.StageStatePending
+				remedy = ""
+			}
+			rows, err := f.rr.ListStagesForRun(t.Context(), f.parent.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hold, err := o.AcceptanceFanInHold(t.Context(), f.runRow(), rows, acc)
+			if err != nil || hold.Held != (remedy != "") || !strings.Contains(hold.Remedy, remedy) {
+				t.Fatalf("hold %+v err=%v, want remedy %q"+firstFanInDocHint, hold, err, remedy)
+			}
+			if remedy == "" {
+				if (tc == "no_agents" || tc == "no_command") && hold.HeadSHA != fanInHead {
+					t.Fatalf("release lost head: %+v", hold)
+				}
+				if w := postHostDispatch(t, f.s, f.parent.ID, acc.ID, withHostDispatchOperator); w.Code != 200 || f.state(acc.ID) != run.StageStateDispatched || f.slots.calls != 1 {
+					t.Fatalf("release %d %s", w.Code, w.Body)
+				}
+				return
+			}
+			if tc == "gating" && strings.Contains(hold.Remedy, "rerun") {
+				t.Errorf("gating remedy %q"+firstFanInDocHint, hold.Remedy)
+			}
+			if tc == "configured_unwired" && (!strings.Contains(hold.Remedy, "retry") || !strings.Contains(hold.Remedy, "cancel the run")) {
+				t.Errorf("unwired remedy %q"+firstFanInDocHint, hold.Remedy)
+			}
+			if tc == "failed_again" && (!strings.Contains(hold.Remedy, "reason") || !strings.Contains(hold.Remedy, "fishhawk_fixup_stage")) {
+				t.Errorf("failure remedy %q"+firstFanInDocHint, hold.Remedy)
+			}
+			f.assertRecoveryHeld(acc, true, remedy)
+			f.assertRecoveryHeld(acc, false, remedy)
+			if review.count() != 0 {
+				t.Error("read-only admission fired review")
+			}
+		})
+	}
+}
+
+type firstFanInForge struct {
+	forge.Forge
+	mu                sync.Mutex
+	listed, tip, fail string
+	capped            bool
+	reads             []string
+	scopes            []forge.CredentialScope
+	repos             []forge.RepoRef
+}
+
+func (g *firstFanInForge) ComparePatch(_ context.Context, sc forge.CredentialScope, repo forge.RepoRef, base, head string) (*forge.ComparePatchResult, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.reads = append(g.reads, base+"..."+head)
+	g.scopes = append(g.scopes, sc)
+	g.repos = append(g.repos, repo)
+	switch g.fail {
+	case "compare":
+		return nil, errors.New("private compare error")
+	case "nil_compare":
+		return nil, nil
+	case "empty_head":
+		return &forge.ComparePatchResult{}, nil
+	}
+	if head == g.tip {
+		switch g.fail {
+		case "nil_pin":
+			return nil, nil
+		case "pin_error":
+			return nil, errors.New("private pinned compare error")
+		case "changed_pin":
+			return &forge.ComparePatchResult{HeadSHA: g.listed}, nil
+		}
+		return &forge.ComparePatchResult{HeadSHA: g.tip, Truncated: true, TruncationReason: "files", Patch: "pinned patch"}, nil
+	}
+	return &forge.ComparePatchResult{HeadSHA: g.listed, CommitsTruncated: g.capped, Patch: "branch patch"}, nil
+}
+
+func (g *firstFanInForge) GetBranchSHA(_ context.Context, sc forge.CredentialScope, repo forge.RepoRef, branch string) (string, bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.reads = append(g.reads, "ref "+branch)
+	g.scopes = append(g.scopes, sc)
+	g.repos = append(g.repos, repo)
+	switch g.fail {
+	case "ref_error":
+		return "", false, errors.New("private ref error")
+	case "ref_missing":
+		return "", false, nil
+	case "ref_empty":
+		return "", true, nil
+	}
+	return g.tip, true, nil
+}
+
+func (f *fanInFixture) recordingForge(capped bool, fail string) *firstFanInForge {
+	g := &firstFanInForge{listed: fanInHead, tip: mcvOtherHead, capped: capped, fail: fail}
+	ref := "example:42"
+	f.parent.InstallationRef = &ref
+	f.s.cfg.ForgeResolver = func(string) (forge.Forge, error) { return g, nil }
+	return g
+}
+
+func TestFirstFanInRecovery_Tip(t *testing.T) {
+	for _, tc := range []struct{ name, fault string }{
+		{"listed_pass", ""}, {"tip_pass", ""}, {"ref_unavailable", "branch ref lookup unsupported"}, {"ref_error", "read branch ref"}, {"ref_missing", "branch ref missing"}, {"ref_empty", "empty branch ref"}, {"changed_pin", "compare pinned consolidated head"},
+		{"nil_pin", "compare pinned consolidated head"}, {"pin_error", "compare pinned consolidated head"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, []byte(mcvUndelegatedSpecYAML))
+			setFanInPlanBytes(t, f, admissionPlanBytes(t, nil, allSkipWithBasisCriteria))
+			f.s.cfg.Orchestrator.ConsolidatedReview = &fivpReview{}
+			g := f.recordingForge(true, tc.name)
+			f.seedRetry(mergeCandidateResultPassed)
+			if tc.name == "tip_pass" {
+				f.seedVerdict(g.tip, mergeCandidateResultPassed)
+			}
+			if tc.name == "ref_unavailable" {
+				// Every forge.Forge has GetBranchSHA. Narrow the actual
+				// comparer interface to isolate this capability check.
+				_, err := firstFanInCompare(t.Context(), struct{ patchComparer }{g}, forge.FromRef(*f.parent.InstallationRef), forge.RepoRef{}, "main", f.branch)
+				if err == nil || !strings.Contains(err.Error(), tc.fault) || f.count(CategoryAcceptanceOutcomeRecorded) != 0 {
+					t.Fatalf("unsupported ref lookup: %v", err)
+				}
+				return
+			}
+			w := postAdmission(t, f.s, acc.ID, testOperatorIdentity())
+			rows := auditEntries(f.au, CategoryAcceptanceOutcomeRecorded)
+			if tc.fault != "" {
+				marker := postHostDispatch(t, f.s, f.parent.ID, acc.ID, withHostDispatchOperator)
+				if marker.Code != 500 || !strings.Contains(marker.Body.String(), tc.fault) || f.slots.calls != 0 {
+					t.Errorf("ref fault admitted marker: %d %s", marker.Code, marker.Body)
+				}
+				if w.Code != 500 || !strings.Contains(w.Body.String(), tc.fault) || len(rows) != 0 || f.state(acc.ID) != run.StageStateAwaitingHostDispatch {
+					t.Fatalf("want %s without verdict, got %d %s rows %d", tc.fault, w.Code, w.Body, len(rows))
+				}
+				return
+			}
+			if w.Code != 200 {
+				t.Fatalf("admission: %d %s", w.Code, w.Body)
+			}
+			if tc.name == "listed_pass" {
+				if decodeAdmission(t, w).ShortCircuited || len(rows) != 0 || f.state(acc.ID) != run.StageStateAwaitingHostDispatch {
+					t.Fatalf("released on listed head: %s", w.Body)
+				}
+			} else {
+				var verdict struct {
+					Head string `json:"head_sha"`
+				}
+				if !decodeAdmission(t, w).ShortCircuited || len(rows) != 1 || json.Unmarshal(rows[0].Payload, &verdict) != nil || verdict.Head != g.tip || f.state(acc.ID) != run.StageStateSucceeded {
+					t.Fatalf("want verdict at tip, got %+v %s"+firstFanInDocHint, verdict, w.Body)
+				}
+			}
+			if len(g.reads) != 3 || g.reads[0] != "main..."+f.branch || g.reads[1] != "ref "+f.branch || g.reads[2] != "main..."+g.tip || g.scopes[0] != g.scopes[1] || g.scopes[1] != g.scopes[2] || g.repos[0] != g.repos[1] || g.repos[1] != g.repos[2] {
+				t.Fatalf("unpinned reads %+v"+firstFanInDocHint, g.reads)
+			}
+			cmp, err := firstFanInCompare(t.Context(), g, g.scopes[0], g.repos[0], "main", f.branch)
+			if err != nil || !cmp.Truncated || cmp.Patch != "pinned patch" || cmp.HeadSHA != g.tip {
+				t.Fatalf("lost immutable patch or file truncation: %+v %v", cmp, err)
+			}
+		})
+	}
+}
+
+type firstFanInStageFault struct{ *fanInRepo }
+
+func (firstFanInStageFault) ListStagesForRun(context.Context, uuid.UUID) ([]*run.Stage, error) {
+	return nil, errors.New("private stage fault")
+}
+
+type firstFanInAuditFault struct{ *auditFake }
+
+func (firstFanInAuditFault) ListForRun(context.Context, uuid.UUID) ([]*audit.Entry, error) {
+	return nil, errors.New("private history fault")
+}
+
+func TestFirstFanInRecovery_Reads(t *testing.T) {
+	for _, tc := range []struct{ name, cause string }{
+		{"run", "run"}, {"stages", "stages"}, {"audit", "read recovery audit"}, {"reopen_read", "read acceptance restart"}, {"children", "list decomposed children"}, {"compare", "compare consolidated branch"}, {"verdict", "read merge-candidate verdict state"}, {"default_branch", "resolve default branch"}, {"malformed_spec", "invalid workflow spec"}, {"absent_workflow", "missing workflow"}, {"missing_implement", "missing implement declaration"}, {"nil_compare", "nil comparison"}, {"empty_head", "empty consolidated head"}, {"unwired_forge", orchestrator.FanInVerifyUnavailableForgeNotWired}, {"unwired_run_repo", orchestrator.FanInVerifyUnavailableNoRunRepo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, specRerunFanInAdvisory)
+			o := f.s.cfg.Orchestrator
+			review := &fivpReview{}
+			o.ConsolidatedReview = review
+			setFanInPlanBytes(t, f, admissionPlanBytes(t, nil, allSkipWithBasisCriteria))
+			f.seedRetry(mergeCandidateResultPassed)
+			hook := &Server{cfg: f.s.cfg}
+			o.FanInVerify = hook
+			switch tc.name {
+			case "run":
+				f.s.cfg.RunRepo = &getRunErrRepo{f.rr.orchestratorRepo}
+				o.Runs = f.s.cfg.RunRepo
+			case "stages":
+				f.s.cfg.RunRepo = firstFanInStageFault{f.rr}
+				o.Runs = f.s.cfg.RunRepo
+			case "children":
+				o.Runs = &limitOneListRunsErrRepo{orchestratorRepo: f.rr.orchestratorRepo, err: errors.New("private children fault")}
+			case "reopen_read":
+				f.au.listByCategoryErrCategory = CategoryAcceptanceReopened
+			case "audit":
+				hook.cfg.AuditRepo = firstFanInAuditFault{f.au}
+			case "compare", "nil_compare", "empty_head":
+				f.recordingForge(false, tc.name)
+				hook.cfg.ForgeResolver = f.s.cfg.ForgeResolver
+			case "verdict":
+				f.au.listByCategoryErrCategory = CategoryMergeCandidateVerified
+			case "default_branch":
+				hook.cfg.DefaultBranch = nil
+			case "malformed_spec":
+				f.parent.WorkflowSpec = []byte("invalid: [")
+			case "absent_workflow":
+				f.parent.WorkflowID = "absent"
+			case "missing_implement":
+				f.parent.WorkflowSpec = []byte(strings.Split(string(specRerunFanInAdvisory), "      - id: implement")[0])
+			case "unwired_forge":
+				hook.cfg.GitHub = nil
+			case "unwired_run_repo":
+				hook.cfg.RunRepo = nil
+			}
+			if strings.HasPrefix(tc.name, "unwired_") {
+				rows, _ := f.rr.ListStagesForRun(t.Context(), f.parent.ID)
+				hold, err := o.AcceptanceFanInHold(t.Context(), f.runRow(), rows, acc)
+				if err != nil || hold.Held || hold.HeadSHA != "" || hold.UnavailableReason != tc.cause || f.count(orchestrator.CategoryFanInVerifyUnavailable) != 0 {
+					t.Fatalf("read-only unavailable: %+v %v", hold, err)
+				}
+				w := postAdmission(t, f.s, acc.ID, testOperatorIdentity())
+				if w.Code != 200 || !decodeAdmission(t, w).ShortCircuited || f.state(acc.ID) != run.StageStateSucceeded {
+					t.Fatalf("unavailable release %d %s", w.Code, w.Body)
+				}
+				o.RecordFanInHoldRelease(t.Context(), f.runRow(), acc, hold)
+				records := auditEntries(f.au, orchestrator.CategoryFanInVerifyUnavailable)
+				if len(records) != 1 || !strings.Contains(string(records[0].Payload), tc.cause) {
+					t.Fatalf("want one %s row, got %+v", tc.cause, records)
+				}
+				return
+			}
+			before, _ := f.au.ListForRun(t.Context(), f.parent.ID)
+			for i, w := range []*httptest.ResponseRecorder{postHostDispatch(t, f.s, f.parent.ID, acc.ID, withHostDispatchOperator), postAdmission(t, f.s, acc.ID, testOperatorIdentity())} {
+				code, msg, _ := fivpError(t, w)
+				wantCode := "internal_error"
+				if i == 0 && tc.name != "run" {
+					wantCode = "dependency_check_failed"
+				}
+				if w.Code != 500 || code != wantCode || !strings.Contains(msg, tc.cause) || !strings.Contains(strings.ToLower(msg), "retry") || strings.Contains(w.Body.String(), "private") {
+					t.Errorf("want retryable %s %q, got %d %s", wantCode, tc.cause, w.Code, w.Body)
+				}
+			}
+			if _, err := o.Advance(t.Context(), f.parent.ID); err == nil || !strings.Contains(err.Error(), tc.cause) {
+				t.Errorf("Advance: want %q error, got %v", tc.cause, err)
+			}
+			after, _ := f.au.ListForRun(t.Context(), f.parent.ID)
+			if len(before) != len(after) || f.state(acc.ID) != run.StageStateAwaitingHostDispatch || f.state(f.impl.ID) != run.StageStateSucceeded || f.state(f.review.ID) != run.StageStatePending || f.slots.calls != 0 || f.count(CategoryAcceptanceOutcomeRecorded) != 0 || review.count() != 0 {
+				t.Fatal("read error admitted or mutated recovery")
+			}
+			o.Runs, f.s.cfg.RunRepo = f.rr, f.rr
+			o.FanInVerify = f.s
+			f.au.listByCategoryErrCategory = ""
+			f.parent.WorkflowSpec = specRerunFanInAdvisory
+			f.parent.WorkflowID = "feature_change"
+			f.parent.InstallationRef = nil
+			f.assertRecoveryHeld(acc, true, "reviews/rerun")
+			f.assertRecoveryHeld(acc, false, "reviews/rerun")
+			if _, err := o.Advance(t.Context(), f.parent.ID); err != nil || review.count() != 1 {
+				t.Fatalf("restored Advance: %v, dispatches %d", err, review.count())
+			}
+		})
+	}
+}
+
+type changedFirstFanInRepo struct {
+	*fanInRepo
+	implID, accID uuid.UUID
+	changed       bool
+	fault         string
+}
+
+func (r *changedFirstFanInRepo) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if r.fault == "refresh_run" && stageAdmissionHeldBy(ctx, r.accID) {
+		return nil, errors.New("refresh run failed")
+	}
+	return r.fanInRepo.GetRun(ctx, id)
+}
+
+func (r *changedFirstFanInRepo) ListStagesForRun(ctx context.Context, runID uuid.UUID) ([]*run.Stage, error) {
+	if !r.changed && stageAdmissionHeldBy(ctx, r.implID) && stageAdmissionHeldBy(ctx, r.accID) {
+		r.changed = true
+		switch r.fault {
+		case "refresh_stages":
+			return nil, errors.New("refresh stages failed")
+		case "changed_implement":
+			rows, err := r.fanInRepo.ListStagesForRun(ctx, runID)
+			consolidatedImplementStage(rows).ID = uuid.New()
+			return rows, err
+		}
+		r.mu.Lock()
+		r.stagesByID[r.accID].State = run.StageStateDispatched
+		r.mu.Unlock()
+	}
+	return r.fanInRepo.ListStagesForRun(ctx, runID)
+}
+
+func TestFirstFanInStart(t *testing.T) {
+	for _, tc := range []string{"ordinary", "prior_round", "wrong_branch", "non_fan_in", "wrong_stage", "changed_after_lock", "duplicate", "stale_replacement", "truncated_tip", "unresolved_ref", "invalid_spec", "tip_changed", "wrong_base", "no_command", "runner_gated", "unwired", "state_error", "proof_error", "initial_pending", "passed", "failed",
+		"refresh_run", "refresh_stages", "changed_implement", "initial_list_error"} {
+		t.Run(tc, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, specRerunFanInAdvisory)
+			p := f.firstParams()
+			want := ""
+			detail := ""
+			switch tc {
+			case "ordinary":
+				for _, row := range f.rr.runs {
+					row.DecomposedFrom = nil
+				}
+			case "prior_round":
+				f.appendRow(&f.impl.ID, "implement_review_started", map[string]any{"head_sha": "older"})
+			case "wrong_branch":
+				p.Branch = "other"
+				detail = "consolidated branch"
+			case "non_fan_in":
+				p.Cause = mergeCandidateCauseBaseAdvance
+			case "wrong_stage":
+				f.impl.ExecutorKind = run.ExecutorHuman
+			case "changed_after_lock", "refresh_run", "refresh_stages", "changed_implement":
+				f.s.cfg.RunRepo = &changedFirstFanInRepo{fanInRepo: f.rr, implID: f.impl.ID, accID: acc.ID, fault: tc}
+				detail = map[string]string{"changed_after_lock": "layout changed", "refresh_run": "refresh run", "refresh_stages": "refresh stages", "changed_implement": "implement stage changed"}[tc]
+			case "initial_list_error":
+				f.s.cfg.RunRepo = firstFanInStageFault{f.rr}
+				detail = "list stages for verify"
+			case "duplicate", "stale_replacement":
+				head := fanInHead
+				if tc == "stale_replacement" {
+					head = mcvHead
+				}
+				f.seedTrigger(head)
+				f.impl.State = run.StageStatePending
+				want = mergeCandidateStateInFlight
+			case "truncated_tip":
+				g := f.recordingForge(true, "")
+				p.HeadSHA = g.tip
+				want = mergeCandidateStateInFlight
+			case "unresolved_ref":
+				f.recordingForge(true, "ref_error")
+				detail = "read branch ref"
+			case "invalid_spec":
+				f.parent.WorkflowSpec = []byte("bad: [")
+				detail = "invalid workflow spec"
+				if !f.s.holdConsolidatedReviewForFanInVerify(t.Context(), f.runRow(), p.BaseRef, p.Branch, p.HeadSHA) {
+					t.Fatal("invalid spec released D5 as though it declared no command")
+				}
+			case "tip_changed":
+				f.recordingForge(true, "")
+				detail = "tip changed"
+			case "wrong_base":
+				p.BaseRef = "stale"
+				detail = "base or tip changed"
+			case "no_command":
+				f.parent.WorkflowSpec = []byte(mcvNoVerifySpecYAML)
+				want = mergeCandidateStateNotRequired
+			case "runner_gated":
+				f.appendRow(&f.impl.ID, CategoryFixupPushed, map[string]string{"head_sha": fanInHead})
+				want = mergeCandidateStateNotRequired
+			case "unwired":
+				f.s.cfg.GitHub = nil
+				detail = "compare unavailable"
+			case "state_error":
+				f.au.listByCategoryErrCategory = CategoryBranchRebased
+				detail = "read first fan-in state"
+			case "proof_error":
+				f.au.listByCategoryErrCategory = "implement_review_started"
+				detail = "check first fan-in"
+			case "initial_pending":
+				acc.State = run.StageStatePending
+				f.parent.WorkflowSpec = []byte(strings.Replace(string(specRerunFanInAdvisory), mcvCommand, "make verify-example", 1))
+				want = mergeCandidateStateInFlight
+			case "passed", "failed":
+				f.seedVerdict(fanInHead, tc)
+				want = tc
+			}
+			before := len(mcvTriggerRows(f.au))
+			initial := f.impl.State
+			answer, refusal := f.s.beginMergeCandidateVerifyPass(t.Context(), f.parent.ID, p, mergeCandidateSystemActor())
+			rows := mcvTriggerRows(f.au)
+			if want == "" {
+				if refusal == nil || !strings.Contains(refusal.Reason, detail) || len(rows) != before || f.state(f.impl.ID) != initial || f.count(CategoryMergeCandidateVerified) != 0 {
+					t.Fatalf("want clean refusal %q, got %+v / %+v, triggers=%d"+firstFanInDocHint, detail, answer, refusal, len(rows))
+				}
+				return
+			}
+			if refusal != nil || answer.State != want {
+				t.Fatalf("want %q, got %+v / %+v", want, answer, refusal)
+			}
+			if tc == "duplicate" || want != mergeCandidateStateInFlight {
+				if answer.Triggered || len(rows) != before || f.state(f.impl.ID) != initial {
+					t.Fatalf("unexpected start: %+v triggers=%d", answer, len(rows))
+				}
+				return
+			}
+			if !answer.Triggered || len(rows) != before+1 || f.state(f.impl.ID) != run.StageStatePending || f.state(f.review.ID) != run.StageStatePending || f.count(CategoryStageFixupTriggered) != 0 {
+				t.Fatalf("start %+v rows=%d", answer, len(rows))
+			}
+			row := rows[before]
+			var tr mergeCandidateVerifyTrigger
+			command := mcvCommand
+			if tc == "initial_pending" {
+				command = "make verify-example"
+			}
+			if json.Unmarshal(row.Payload, &tr) != nil || tr.ExpectedHeadSHA != p.HeadSHA || tr.BaseRef != p.BaseRef || tr.Branch != f.branch || tr.PriorState != "succeeded" || tr.ReparkedReviewStageID != "" || tr.Cause != mergeCandidateCauseFanIn || tr.VerifyCommand != command || *row.StageID != f.impl.ID || *row.ActorSubject != mergeCandidateSystemSubject {
+				t.Fatalf("wrong trigger: %+v"+firstFanInDocHint, tr)
+			}
+		})
+	}
+}
+
+func TestFirstFanInRecovery_PendingAndRelease(t *testing.T) {
+	for _, tc := range []string{"pending", "unwired_forge", "unwired_run_repo", "initial_failure"} {
+		t.Run(tc, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, specRerunFanInAdvisory)
+			o := f.s.cfg.Orchestrator
+			o.ConsolidatedReview = &fivpReview{}
+			if tc == "initial_failure" {
+				acc.State = run.StageStatePending
+				o.Artifacts = nil
+				f.seedVerdict(fanInHead, mergeCandidateResultFailed)
+				if _, err := o.Advance(t.Context(), f.parent.ID); err != nil || f.state(acc.ID) != run.StageStateAwaitingHostDispatch {
+					t.Fatalf("initial failure did not park: %v, %s", err, f.state(acc.ID))
+				}
+				return
+			}
+			f.seedRetry(mergeCandidateResultPassed)
+			if tc == "pending" {
+				acc.State = run.StageStatePending
+				setFanInPlanBytes(t, f, admissionPlanBytes(t, nil, allSkipWithBasisCriteria))
+				w := postAdmission(t, f.s, acc.ID, testOperatorIdentity())
+				marker := postHostDispatch(t, f.s, f.parent.ID, acc.ID, withHostDispatchOperator)
+				if w.Code != 200 || decodeAdmission(t, w).ShortCircuited || marker.Code != 409 || !strings.Contains(marker.Body.String(), "reviews/rerun") || f.slots.calls != 0 || f.count(CategoryAcceptanceOutcomeRecorded) != 0 || f.state(acc.ID) != run.StageStatePending {
+					t.Fatalf("pending admission bypass: %s / %s", w.Body, marker.Body)
+				}
+				return
+			}
+			hook := &Server{cfg: f.s.cfg}
+			o.FanInVerify = hook
+			want := orchestrator.FanInVerifyUnavailableForgeNotWired
+			if tc == "unwired_forge" {
+				hook.cfg.GitHub = nil
+			} else {
+				hook.cfg.RunRepo = nil
+				want = orchestrator.FanInVerifyUnavailableNoRunRepo
+			}
+			for range 2 {
+				w := postHostDispatch(t, f.s, f.parent.ID, acc.ID, withHostDispatchOperator)
+				if w.Code != 200 {
+					t.Fatalf("marker: %d %s", w.Code, w.Body)
+				}
+			}
+			rows := auditEntries(f.au, orchestrator.CategoryFanInVerifyUnavailable)
+			if len(rows) != 1 || !strings.Contains(string(rows[0].Payload), want) || f.slots.calls != 1 || f.state(acc.ID) != run.StageStateDispatched {
+				t.Fatalf("want deduplicated %s release and one dispatch, got %d rows, %d admits", want, len(rows), f.slots.calls)
+			}
+		})
 	}
 }
