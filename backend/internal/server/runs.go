@@ -495,15 +495,13 @@ type runResponse struct {
 	// best-effort: omitted when the queue is unwired, the store lacks the
 	// mergequeue.EjectionReader capability, or the read fails (warn-logged).
 	MergeQueueEjection *mergeQueueEjectionView `json:"merge_queue_ejection,omitempty"`
-	// MergeCandidateRerun is the ADVISORY verify-only re-run signal (E86.54 /
-	// #4391): the run's newest merge-candidate verdict FAILED and nothing has
-	// re-opened or rewritten the head since, so fishhawk_rebase_run_branch
-	// rerun_failed_verify:true is a legal call — at the review gate, or
-	// superseding a queued, never-dispatched ADR-090 D6 fix-up in place (then
-	// queued_fixup_* name it). Built by mergeCandidateRerunSignalFor from the
-	// verb's own eligibility predicate, so it never offers a call the verb would
-	// refuse up front. Populated by handleGetRun ONLY, audit-first with no forge
-	// call, best-effort (a read error warn-logs and omits the block).
+	// MergeCandidateRerun is advisory (#4391, #5920). GET run uses an
+	// audit-first structural preview without a forge call. It checks the
+	// failed head's recorded history and stage layout or identifies a
+	// queued, never-dispatched D6 fix-up. Read errors omit the signal.
+	// Only POST revalidates the live PR and first-round tip under admission
+	// and checks queue eligibility before a new entry. It can still refuse
+	// a shown retry without writing a marker, void or trigger.
 	MergeCandidateRerun *runMergeCandidateRerunPayload `json:"merge_candidate_rerun,omitempty"`
 	// MergeCandidateStaleness is the read-time staleness of an open
 	// decomposed parent's consolidated PR head against its base tip (E85.4 /

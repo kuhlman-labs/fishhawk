@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -58,6 +59,62 @@ func getRerunSignal(t *testing.T, sd *rebaseSeed) (*runMergeCandidateRerunPayloa
 // advertises, and each check's CF (delete it in mergeCandidateRerunSignalFor or
 // the shared predicate) makes that subtest's block appear.
 func TestMergeCandidateRerunSignal(t *testing.T) {
+	for _, name := range []string{"parked_valid", "parked_after_round", "ordinary_parked", "preview_error", "head_written", "queued", "wrong_stage", "no_command", "invalid_spec", "wrong_branch", "child_read_error", "missing_pr", "bad_trigger"} {
+		t.Run(name, func(t *testing.T) {
+			sd := seedMCVRebase(t, upToDateRebaseStub())
+			impl := crImplementStage(t, sd)
+			var queued int64
+			if name == "queued" {
+				_, queued, _ = seedQueuedD6Fixup(t, sd, run.StageStatePending)
+				sd.s.cfg.MergeQueue = &rerunSignalQueue{}
+			} else {
+				parkRebaseParent(t, sd, name != "ordinary_parked")
+				if name == "wrong_branch" {
+					sd.stub.headRef = "not-consolidated"
+				}
+				seedRebaseFanIn(sd, impl, rebaseNewHeadSHA, mergeCandidateResultFailed)
+			}
+			switch name {
+			case "parked_after_round":
+				seedMCVRow(sd, &impl.ID, "implement_review_started", map[string]any{"head_sha": rebasePriorHeadSHA})
+			case "preview_error":
+				sd.rr.stageErr = errors.New("preview failed")
+			case "head_written":
+				seedMCVRow(sd, nil, CategoryBranchRebased, map[string]any{"new_head_sha": rebasePriorHeadSHA})
+			case "wrong_stage":
+				sd.au.appended[chainLen(sd.au)-1].StageID = &sd.review.ID
+			case "no_command":
+				sd.rr.getRuns[sd.runID].WorkflowSpec = []byte(mcvNoVerifySpecYAML)
+			case "invalid_spec":
+				sd.rr.getRuns[sd.runID].WorkflowSpec = []byte("[")
+			case "missing_pr":
+				sd.review.State = run.StageStateAwaitingApproval
+				sd.rr.getRuns[sd.runID].PullRequestURL = nil
+			case "bad_trigger":
+				sd.au.appended[chainLen(sd.au)-2].Payload = json.RawMessage("{}")
+			case "child_read_error":
+				sd.rr.listRunsErr = errors.New("child lookup failed")
+			}
+			// Prime the independent staleness cache so any new HTTP
+			// request comes from the run signal itself.
+			if _, err := sd.s.mergeCandidateStalenessFor(t.Context(), sd.rr.getRuns[sd.runID]); err != nil && name != "child_read_error" {
+				t.Fatal(err)
+			}
+			sd.stub.hits.Store(0)
+			before := chainLen(sd.au)
+			got, _ := getRerunSignal(t, sd)
+			if sd.stub.hits.Load() != 0 || chainLen(sd.au) != before {
+				t.Fatalf("GET added %d forge requests or changed audit", sd.stub.hits.Load())
+			}
+			if (got != nil) != (name == "parked_valid" || name == "queued") {
+				t.Fatalf("unexpected signal %+v"+rebaseDocHint, got)
+			}
+			if got != nil && (got.HeadSHA != rebaseNewHeadSHA || got.QueuedFixupSequence != queued || (queued > 0 && got.QueuedFixupStageID != impl.ID.String()) ||
+				(queued == 0 && (got.Cause != mergeCandidateCauseFanIn || got.FailedSequence != int64(before)))) {
+				t.Fatalf("wrong signal: %+v", got)
+			}
+		})
+	}
 	t.Run("present at the review gate", func(t *testing.T) {
 		sd := seedMCVRebase(t, upToDateRebaseStub())
 		_, _, fSeq := seedFailedRebaseHead(t, sd)

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,9 +21,11 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auditcheckpublisher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/basedelta"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/defaultbranch"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
@@ -72,6 +75,7 @@ const (
 //     clean advance verifies. wrongParent replaces the second parent;
 //     commitStatus fails the read.
 type rebaseGitHub struct {
+	hits          atomic.Int32
 	baseRef       string
 	headRef       string
 	headSHA       string
@@ -250,7 +254,10 @@ func newRebaseGitHubClient(t *testing.T, stub *rebaseGitHub) *githubclient.Clien
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"sha":%q,"tree":{"sha":"tree-%s"},"parents":[%s]}`, r.PathValue("sha"), r.PathValue("sha"), sb.String())
 		})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stub.hits.Add(1)
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{
 		BaseURL: srv.URL,
@@ -3747,5 +3754,258 @@ func TestFixupRESTApprovalAdvice(t *testing.T) {
 			}
 			requireRESTFixupAdvice(t, msg, step)
 		})
+	}
+}
+
+// parkRebaseParent supplies the ordered park and a live consolidated
+// comparison. Parentage is independent of the branch and integration row.
+func parkRebaseParent(t *testing.T, sd *rebaseSeed, child bool) *run.Stage {
+	t.Helper()
+	impl := crImplementStage(t, sd)
+	impl.ExecutorKind = run.ExecutorAgent
+	sd.review.ExecutorKind = run.ExecutorHuman
+	sd.review.State = run.StageStatePending
+	acc := &run.Stage{ID: uuid.New(), RunID: sd.runID, Type: run.StageTypeAcceptance, ExecutorKind: run.ExecutorAgent, Sequence: 1, State: run.StageStateAwaitingHostDispatch}
+	sd.rr.getStages[acc.ID] = acc
+	sd.rr.stagesByRunID[sd.runID] = []*run.Stage{impl, acc, sd.review}
+	branch := orchestrator.ConsolidatedBranch(sd.runID)
+	sd.stub.headRef = branch
+	sd.stub.compareByPair = map[string][]string{rebaseBaseRef + "..." + branch: {rebaseNewHeadSHA}}
+	sd.s.cfg.DefaultBranch = defaultbranch.Static(rebaseBaseRef)
+	sd.s.cfg.Orchestrator = &orchestrator.Orchestrator{Runs: sd.rr, Audit: sd.au}
+	if child {
+		c := &run.Run{ID: uuid.New(), Repo: "x/y", State: run.StateSucceeded, DecomposedFrom: &sd.runID}
+		sd.rr.getRuns[c.ID] = c
+		seedMCVRow(sd, nil, "slices_integrated", map[string]any{"consolidated_branch": branch, "child_run_ids": []string{c.ID.String()}})
+	}
+	return acc
+}
+
+func seedRebaseFanIn(sd *rebaseSeed, impl *run.Stage, head, result string) {
+	seedMCVRow(sd, &impl.ID, CategoryStageMergeCandidateVerifyTriggered, mergeCandidateVerifyTrigger{
+		Branch: sd.stub.headRef, BaseRef: rebaseBaseRef, ExpectedHeadSHA: head, Cause: mergeCandidateCauseFanIn, VerifyCommand: mcvCommand, PriorState: string(run.StageStateSucceeded)})
+	if result != "" {
+		seedMCVRow(sd, &impl.ID, CategoryMergeCandidateVerified, mergeCandidateVerifiedPayload{HeadSHA: head, Cause: mergeCandidateCauseFanIn,
+			VerifyCommand: mcvCommand, Result: result, TriggerSequence: int64(chainLen(sd.au))})
+	}
+}
+
+const rebaseDocHint = " (check server/docs/merge.md, merge-queue.md and docs/api/v0.md, v0.openapi.yaml and the generated site API reference)"
+
+func TestRebaseRunBranch_FirstFanIn(t *testing.T) {
+	t.Run("already_passed", testRebasePassedFirstFanIn)
+	for _, name := range []string{"server_merge", "flagged_merge", "vouched_hand_merge", "server_merge_retry", "base_classified_failure", "already_unverified", "round_appears_after_route", "layout_changes", "active_entry", "transfer", "no_command", "live_pass", "missing_post_merge_head", "ordinary", "prior_round", "invalid_spec", "tip_changed", "proof_error", "flagged_passed",
+		"advance_error", "fenced_state_error", "pass_appears", "fenced_proof_error", "passed_tip_changed"} {
+		t.Run(name, func(t *testing.T) {
+			performed := name == "server_merge" || name == "flagged_merge" || name == "transfer" || name == "missing_post_merge_head"
+			stub := upToDateRebaseStub()
+			if performed {
+				stub = cleanRebaseStub()
+			}
+			var sd *rebaseSeed
+			if name == "transfer" {
+				sd, _ = seedTransferRebase(t, stub, MergeCandidateTransferEnforce, independentClassifier())
+			} else {
+				sd = seedMCVRebase(t, stub)
+			}
+			impl := crImplementStage(t, sd)
+			acc := parkRebaseParent(t, sd, name != "ordinary")
+			q := &mcqFaultStore{activeForRun: func(id uuid.UUID) (mergequeue.Status, bool, error) {
+				return mergequeue.Status{Entry: mergequeue.Entry{RunID: id, State: mergequeue.StateLive}}, name == "active_entry", nil
+			}}
+			sd.s.cfg.MergeQueue = q
+			branch := stub.headRef
+			flag := name == "flagged_merge" || name == "base_classified_failure" || name == "flagged_passed"
+			trigger := true
+			want, refusal := mergeCandidateStateInFlight, ""
+			if !performed && name != "vouched_hand_merge" && name != "already_unverified" {
+				seedMCVRow(sd, nil, CategoryBranchRebased, map[string]any{"new_head_sha": rebaseNewHeadSHA})
+			}
+			switch name {
+			case "flagged_merge":
+				seedRebaseFanIn(sd, impl, rebasePriorHeadSHA, mergeCandidateResultFailed)
+			case "vouched_hand_merge":
+				stub.compareByPair[rebasePriorHeadSHA+"..."+rebaseNewHeadSHA] = []string{rebaseBaseAdvance, rebaseNewHeadSHA}
+				stub.compareByPair[rebaseBaseRef+"..."+rebaseNewHeadSHA] = []string{rebasePriorHeadSHA, rebaseNewHeadSHA}
+				seedMCVRow(sd, nil, "pull_request_opened", map[string]any{"head_sha": rebasePriorHeadSHA})
+				seedMCVRow(sd, nil, CategoryOperatorCommitVouched, map[string]any{lineageVouchedSHAField: rebaseNewHeadSHA})
+			case "base_classified_failure":
+				seedRebaseFanIn(sd, impl, rebaseNewHeadSHA, mergeCandidateResultFailed)
+			case "already_unverified":
+				seedRebaseFanIn(sd, impl, rebaseNewHeadSHA, mergeCandidateResultNotExecuted)
+			case "round_appears_after_route", "layout_changes":
+				trigger, want, refusal = false, mergeCandidateStateUnverified, "changed"
+				var once sync.Once
+				sd.s.cfg.AuditRepo = &rerunHookAudit{auditFake: sd.au, hookCategory: "implement_review_started", afterList: func(ctx context.Context) {
+					if stageAdmissionHeldBy(ctx, impl.ID) {
+						return
+					}
+					once.Do(func() {
+						if name == "layout_changes" {
+							acc.State = run.StageStateRunning
+							return
+						}
+						seedMCVRow(sd, &impl.ID, "implement_review_started", map[string]any{"head_sha": rebasePriorHeadSHA})
+					})
+				}}
+			case "transfer":
+				trigger, want = false, mergeCandidateStatePassed
+			case "no_command":
+				sd.rr.getRuns[sd.runID].WorkflowSpec = []byte(mcvNoVerifySpecYAML)
+				trigger, want = false, mergeCandidateStateNotRequired
+			case "invalid_spec":
+				sd.rr.getRuns[sd.runID].WorkflowSpec = []byte("[")
+				trigger, want, refusal = false, "", "invalid workflow spec"
+			case "proof_error":
+				sd.rr.listRunsErr = errors.New("child lookup failed")
+				trigger, want, refusal = false, mergeCandidateStateUnverified, "child lookup failed"
+			case "advance_error":
+				seedRebaseFanIn(sd, impl, rebaseNewHeadSHA, mergeCandidateResultPassed)
+				sd.s.cfg.Orchestrator.Runs = nil
+				trigger, want, refusal = false, mergeCandidateStatePassed, "retry plain rebase-branch"
+			case "fenced_state_error", "fenced_proof_error":
+				sd.s.cfg.AuditRepo = &rerunReadFault{auditFake: sd.au, impl: impl.ID, fault: name}
+				trigger, want, refusal = false, mergeCandidateStateUnverified, "state read failed"
+				if name == "fenced_proof_error" {
+					refusal = "proof unavailable"
+				}
+			case "pass_appears":
+				// A live pass becomes visible after the initial read.
+				var once sync.Once
+				sd.s.cfg.AuditRepo = &rerunHookAudit{auditFake: sd.au, hookCategory: "implement_review_started", afterList: func(ctx context.Context) {
+					once.Do(func() { seedRebaseFanIn(sd, impl, rebaseNewHeadSHA, "") })
+				}}
+				trigger = false
+			case "passed_tip_changed":
+				seedRebaseFanIn(sd, impl, rebaseNewHeadSHA, mergeCandidateResultPassed)
+				stub.compareByPair[rebaseBaseRef+"..."+branch] = []string{rebasePriorHeadSHA}
+				trigger, want, refusal = false, mergeCandidateStatePassed, "tip changed"
+			case "tip_changed":
+				stub.compareByPair[rebaseBaseRef+"..."+branch] = []string{rebasePriorHeadSHA}
+				trigger, want, refusal = false, mergeCandidateStateUnverified, "tip changed"
+			case "live_pass":
+				seedRebaseFanIn(sd, impl, rebaseNewHeadSHA, "")
+				impl.State = run.StageStatePending
+				trigger = false
+			case "flagged_passed":
+				seedRebaseFanIn(sd, impl, rebaseNewHeadSHA, mergeCandidateResultPassed)
+				trigger, want = false, mergeCandidateStatePassed
+			case "missing_post_merge_head":
+				stub.mergeBody = "{}"
+				stub.headSHASeq = nil
+				trigger, want, refusal = false, "", "could not be resolved"
+			case "ordinary", "prior_round":
+				if name == "prior_round" {
+					seedMCVRow(sd, &impl.ID, "implement_review_started", map[string]any{"head_sha": rebasePriorHeadSHA})
+				}
+				trigger, want = false, mergeCandidateStateNotQueued
+			}
+			before := chainLen(sd.au)
+			resp := decodeRebase(t, postRebaseBranch(t, sd.s, sd.runID, rebaseBranchRequest{Confirm: true, Reason: rerunReason, RerunFailedVerify: flag}, withRebaseOperator))
+			if resp.MergeCandidateVerifyTriggered != trigger || resp.MergeCandidateVerifyState != want ||
+				!strings.Contains(resp.MergeCandidateVerifyRefusal, refusal) || (refusal == "" && resp.MergeCandidateVerifyRefusal != "") {
+				t.Fatalf("want trigger=%v state=%s refusal containing %q, got %+v"+rebaseDocHint, trigger, want, refusal, resp)
+			}
+			delta := chainDelta(sd.au, before)
+			if (name == "proof_error" || name == "fenced_proof_error") && !strings.Contains(resp.MergeCandidateVerifyRefusal, "retry fishhawk_rebase_run_branch") {
+				t.Fatalf("proof read failed without a retry remedy: %s", resp.MergeCandidateVerifyRefusal)
+			}
+			if flag && name != "base_classified_failure" && !strings.Contains(resp.MergeCandidateVerifyNote, "had no effect") {
+				t.Fatalf("ignored flag: %+v", resp)
+			}
+			if performed && name != "missing_post_merge_head" && !slices.Contains(deltaCategories(delta), CategoryOperatorCommitVouched) {
+				t.Fatal("lost merge attribution")
+			}
+			if name == "vouched_hand_merge" && slices.Contains(deltaCategories(delta), CategoryOperatorCommitVouched) {
+				t.Fatal("re-attributed a hand merge")
+			}
+			if name == "transfer" && !slices.Contains(deltaCategories(delta), CategoryMergeCandidateVerdictTransferred) {
+				t.Fatal("missing transfer")
+			}
+			if want != mergeCandidateStateNotQueued && name != "transfer" && len(q.calls) != 0 {
+				t.Fatalf("direct path touched queue: %+v", q.calls)
+			}
+			mc := mcRows(delta)
+			if name == "base_classified_failure" {
+				if len(mc) != 2 || !resp.MergeCandidateVerifyRerun || decodeVerified(t, mc[0].Payload).VoidsSequence != int64(before) {
+					t.Fatalf("wrong void: %+v", mc)
+				}
+				mc = mc[1:]
+			}
+			if name == "pass_appears" {
+				if len(mc) != 1 || resp.MergeCandidateVerifyStageID != impl.ID.String() || resp.MergeCandidateVerifyNote != mergeCandidateVerifyTriggeredNote {
+					t.Fatalf("lost concurrent live pass: %+v", resp)
+				}
+				return
+			}
+			if !trigger {
+				if len(mc) != 0 {
+					t.Fatalf("unexpected verify writes: %v", deltaCategories(mc))
+				}
+				return
+			}
+			var tr mergeCandidateVerifyTrigger
+			if len(mc) != 1 || mc[0].Category != CategoryStageMergeCandidateVerifyTriggered || json.Unmarshal(mc[0].Payload, &tr) != nil ||
+				tr.Cause != mergeCandidateCauseFanIn || tr.Branch != branch || tr.BaseRef != rebaseBaseRef || tr.ExpectedHeadSHA != rebaseNewHeadSHA ||
+				tr.PriorState != "succeeded" || tr.ReparkedReviewStageID != "" || tr.VerifyCommand != mcvCommand || derefString(mc[0].ActorSubject) != "github:ops" ||
+				impl.State != run.StageStatePending || acc.State != run.StageStateAwaitingHostDispatch || sd.review.State != run.StageStatePending {
+				t.Fatalf("expected one attributed direct D5 start, got %+v %v"+rebaseDocHint, tr, deltaCategories(delta))
+			}
+			if !performed {
+				again := decodeRebase(t, postRebaseBranch(t, sd.s, sd.runID, rebaseBranchRequest{Confirm: true}, withRebaseOperator))
+				if again.MergeCandidateVerifyTriggered || again.MergeCandidateVerifyState != mergeCandidateStateInFlight || len(mcRows(chainDelta(sd.au, before+len(delta)))) != 0 {
+					t.Fatalf("duplicate: %+v", again)
+				}
+			}
+		})
+	}
+}
+
+// Count real Advance dispatches. Reacquiring both locks here would wedge
+// if rebase kept its marked context or deferred either release.
+type rebaseReviewProbe struct {
+	o         *orchestrator.Orchestrator
+	impl, acc uuid.UUID
+	calls     int
+}
+
+func (p *rebaseReviewProbe) DispatchConsolidatedReview(ctx context.Context, id uuid.UUID, base, branch string) {
+	unlock := p.o.LockStageAdmission(p.impl)
+	defer unlock()
+	release := p.o.LockStageAdmission(p.acc)
+	defer release()
+	if !stageAdmissionHeldBy(ctx, p.impl) && !stageAdmissionHeldBy(ctx, p.acc) && base == "main" && branch == orchestrator.ConsolidatedBranch(id) {
+		p.calls++
+	}
+}
+
+func testRebasePassedFirstFanIn(t *testing.T) {
+	f, acc := newFirstFanInFixture(t, fanInVerifySpec)
+	f.seedRetry(mergeCandidateResultPassed)
+	stub := upToDateRebaseStub()
+	stub.headSHA, stub.headRef = fanInHead, f.branch
+	stub.compareByPair = map[string][]string{"main..." + f.branch: {fanInHead}}
+	f.s.cfg.GitHub = newRebaseGitHubClient(t, stub)
+	probe := &rebaseReviewProbe{o: f.s.cfg.Orchestrator, impl: f.impl.ID, acc: acc.ID}
+	probe.o.ConsolidatedReview = probe
+	before := chainLen(f.au)
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			f.appendRow(&f.impl.ID, "implement_review_started", map[string]any{"head_sha": "older"})
+		}
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			done <- postRebaseBranch(t, f.s, f.parent.ID, rebaseBranchRequest{Confirm: true}, withRebaseOperator)
+		}()
+		select {
+		case w := <-done:
+			resp := decodeRebase(t, w)
+			if resp.MergeCandidateVerifyState != mergeCandidateStatePassed || resp.MergeCandidateVerifyRefusal != "" || probe.calls != 1 ||
+				len(mcRows(chainDelta(f.au, before))) != 0 || f.state(acc.ID) != run.StageStateAwaitingHostDispatch {
+				t.Fatalf("attempt %d: want one unlocked Advance before first start and no verify writes; calls=%d response=%+v"+rebaseDocHint, i, probe.calls, resp)
+			}
+		case <-time.After(timescale.D(10 * time.Second)):
+			t.Fatal("passed-head Advance retained admission lock")
+		}
 	}
 }
