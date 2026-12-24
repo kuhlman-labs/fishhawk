@@ -158,17 +158,20 @@ helm upgrade <release> deploy/helm/fishhawk -n <namespace> [ -f <your-values> ]
 With the `pre-upgrade` hook the Job migrates before the Deployments are
 applied, and the upgrade restores their replica counts on the new image.
 With the `post-upgrade` hook the new pods start before the Job, so the
-window lasts until the Job completes. Rolling back is the mirror image: scale
-to 0, migrate down through 0118, then `helm rollback`. Before rolling back,
-(1) drain every multi-group stage the header's query lists (0118's down
-migration refuses, naming one such stage, while any is held; a refused attempt
-leaves the version dirty at 117, so clear it with `migrate force 118`, not
-117, before retrying), and (2) confirm that no non-terminal
+window lasts until the Job completes. Production repairs are forward-only.
+For a disposable local rollback, follow the
+[0136 reversal checks](../../../backend/internal/postgres/README.md)
+if crossing that boundary. Before rolling back, drain every multi-group
+stage the header's query lists and confirm that no non-terminal
 run's captured workflow spec declares `concurrency.groups`, or cancel those
 runs, because a reverted binary cannot parse such a spec and falls back to the
-default group. The queries for both are in the header of
+default group. Scale incompatible binaries to 0, migrate down through 0118,
+then `helm rollback`. The queries for both checks are in the header of
 `backend/internal/postgres/migrations/0118_stage_concurrency_slots_multi_group.up.sql`
 and in `backend/internal/concurrency/README.md`.
+The specific 0118 held-stage refusal leaves dirty 117 with 118 still applied.
+Verify that schema before considering the historical `migrate force 118`
+advice. It never determines the recovery version for 0136.
 
 **Chart 0.5.0 adds the `checksum/config` / `checksum/secret` pod-template
 annotations** ([#3577](https://github.com/kuhlman-labs/fishhawk/issues/3577)).
@@ -718,11 +721,15 @@ commented split-mode example.
 
 ## DB-migration hook Job ([#848](https://github.com/kuhlman-labs/fishhawk/issues/848))
 
-Gated by `migrate.enabled`; runs `fishhawkd migrate up`, reusing the
-same image with `args: [migrate, up]` overriding the `serve` CMD —
-`serve` does NOT auto-migrate, so this is the sole migration path —
-before serve handles traffic against an unmigrated DB. The k8s analog
-of the ECS one-shot migrate Fargate task.
+Before installing or upgrading across 0136, rehearse the
+[database and creator checks](../../../backend/internal/postgres/README.md)
+with the Job's effective identity. Default table grants can stop the hook
+after dirty marking. `serve` cannot repair a failed Job.
+
+When `migrate.enabled` is set, the Job runs `fishhawkd migrate up`, reusing
+the same image with `args: [migrate, up]` overriding the `serve` CMD.
+`serve` does NOT auto-migrate. This Job is the chart's sole migration path
+and corresponds to the ECS one-shot migrate Fargate task.
 
 The hook phase is conditional on `postgres.enabled`:
 
@@ -793,8 +800,9 @@ turns this model into evidence.
 generous enough for a slow but legitimate migration cannot also be
 tight enough to beat the failure path, and when it fires it reports
 `DeadlineExceeded`, hiding the migration error. The trade-off is
-explicit: an unset deadline means a migration blocked on a lock runs
-until Helm's own `--timeout` rather than being killed at a fixed point.
+explicit. Without a Job deadline, an unbounded lock wait can outlast
+Helm's `--timeout`. The per-lock limit inside 0136 leaves serialization
+and journal writes outside that bound.
 An operator who LOWERS `--timeout` below the derived time-to-Failed
 sees a Helm timeout instead of the migration error; `--timeout` is a
 client-side flag the chart cannot observe at render time, so that is
@@ -813,7 +821,10 @@ does not exist), which is a stronger invariant than
 `schema_migrations.dirty` plus a refusal. golang-migrate additionally
 marks the version dirty, so the NEXT run refuses rather than proceeding;
 `MigrateUp` enriches that refusal with the dirty version and the
-recovery step instead of golang-migrate's bare text.
+recovery step instead of golang-migrate's bare text. A final journal write
+can fail after the SQL commits. Save the first pod's logs and compare the
+[actual schema and journal](../../../backend/internal/postgres/README.md)
+before any recovery. A retry's version alone cannot establish what committed.
 
 ## Optional in-cluster Postgres + RustFS
 

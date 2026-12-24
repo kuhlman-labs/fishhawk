@@ -59,6 +59,10 @@ Bring up Postgres locally:
 
     docker compose up -d postgres
 
+Before applying migrations that cross 0136, run the
+[creator, default privilege and journal checks](internal/postgres/README.md).
+If migration fails, verify the actual schema before acting on a retry message.
+
 Apply migrations and start the server:
 
     export FISHHAWKD_DATABASE_URL='postgres://fishhawk:fishhawk@localhost:5432/fishhawk?sslmode=disable'
