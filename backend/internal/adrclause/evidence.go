@@ -11,7 +11,7 @@ import (
 
 // EvidenceProvider is the independent offline boundary for #6366. Only the
 // repository and evaluation instant select the snapshot. No candidate data
-// selects checks, comments, preimages, designations or seats. There is
+// selects checks, comments, preimages, designations, seats or rulings. There is
 // deliberately no live implementation. ADR-170, pending transcription:
 // https://github.com/kuhlman-labs/fishhawk/issues/6354
 // https://github.com/kuhlman-labs/fishhawk/issues/6354#issuecomment-7672984634
@@ -30,6 +30,7 @@ type evidenceSnapshot struct {
 	Catalog                    Catalog
 	Acts                       []act
 	Checks                     []checkObservation
+	Rulings                    rulingInventory
 	conflicting                map[string]bool
 }
 
@@ -58,7 +59,7 @@ type designation struct {
 
 type issueEvidence struct {
 	Repo     Repository
-	Complete bool
+	Complete bool // Approval comment pagination only.
 }
 
 type forgeUser struct {
@@ -181,6 +182,18 @@ func (s evidenceSnapshot) bound(issue string) bool {
 	_, err := url.ParseRequestURI(issue)
 	return ok && err == nil && utf8.ValidString(issue) && !strings.ContainsFunc(issue, unicode.IsSpace) &&
 		issuePath.MatchString(path) && s.Issues[issue].Repo == s.Repo
+}
+
+// Preserve envelope failures even when there are no records. Only a bound
+// issue may use the body and placement history in the pinned snapshot.
+func (s evidenceSnapshot) rulingInputFor(issue string, gaps []string) rulingInput {
+	if len(gaps) != 0 {
+		return rulingInput{Issue: issue, Gaps: gaps}
+	}
+	if !s.bound(issue) {
+		return rulingInput{Issue: issue, Gaps: []string{"issue_binding"}}
+	}
+	return rulingInput{Issue: issue, Repo: s.Repo, At: s.At, Inventory: s.Rulings}
 }
 
 func (i interval) covers(repo Repository, at time.Time) bool {
