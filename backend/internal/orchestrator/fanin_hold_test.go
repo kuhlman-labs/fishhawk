@@ -217,6 +217,43 @@ func TestDecomposedParentFanInHold_ParityWithAdvance(t *testing.T) {
 			answers: []bool{true},
 			setup:   func(_ *testing.T, f *parityFixture) { stampPR(f.p) },
 		},
+		{
+			name: "recovery hold before unresolved base release",
+			setup: func(_ *testing.T, f *parityFixture) {
+				h := wireRecovery(f.o, f.p, f.hook)
+				h.answer.RequestReview = false
+				f.o.DefaultBranch = defaultbranch.New(&countingRepoGetter{err: forge.ErrNotFound})
+			},
+			want: parityAnswer{held: true},
+		},
+		{
+			name: "recovery release on first start",
+			setup: func(t *testing.T, f *parityFixture) {
+				wireRecovery(f.o, f.p, f.hook)
+				recordFanInRound(t, f.au, f.p, "implement_review_started")
+			},
+			after: func(t *testing.T, f *parityFixture) {
+				if f.hook.callCount() != 1 {
+					t.Fatal("first start must restore the ordinary pending check")
+				}
+			},
+		},
+		{
+			name: "recovery read error",
+			setup: func(_ *testing.T, f *parityFixture) {
+				wireRecovery(f.o, f.p, f.hook).err = errors.New("recovery history unavailable")
+			},
+			wantErr: "recovery history unavailable",
+		},
+		{
+			name: "recovery unavailable release",
+			setup: func(_ *testing.T, f *parityFixture) {
+				wireRecovery(f.o, f.p, f.hook).answer = FanInRecoveryAnswer{
+					Applicable: true, UnavailableReason: FanInVerifyUnavailableForgeNotWired, UnavailableDetail: "no comparer",
+				}
+			},
+			want: parityAnswer{reason: FanInVerifyUnavailableForgeNotWired, detail: "no comparer"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
