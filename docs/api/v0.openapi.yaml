@@ -3138,12 +3138,10 @@ components:
         merge_candidate_rerun:
           $ref: '#/components/schemas/RunMergeCandidateRerun'
           description: |
-            ADVISORY verify-only re-run signal (E86.54 / #4391): the run's
-            newest merge-candidate verdict FAILED and nothing has re-opened or
-            rewritten the head since, so `POST /v0/runs/{run_id}/rebase-branch`
-            with `rerun_failed_verify: true` is legal. Emitted by
-            `GET /v0/runs/{run_id}` ONLY, audit-first with no forge call, and
-            best-effort (a read error omits it). Omitted otherwise.
+            Advisory verify-only retry after a depth-one failure (#4391,
+            #5920). Only the single-run GET includes this structural preview.
+            It makes no forge requests. Missing or unreadable evidence omits
+            it. POST rechecks the live head and admission.
         merge_candidate_staleness:
           $ref: '#/components/schemas/MergeCandidateStaleness'
           description: |
@@ -3166,18 +3164,16 @@ components:
     RunMergeCandidateRerun:
       type: object
       description: |
-        The advisory verify-only re-run signal (E86.54 / #4391). Present when
-        the run is non-terminal, its newest `merge_candidate_verified` row is
-        `failed`, no `stage_merge_candidate_verify_triggered` row and no
-        head-writing row (`fixup_pushed`, `conflict_resolution_pushed`,
-        `child_pushed`, `operator_commit_vouched`, a performed
-        `branch_rebased`) follows it, and the implement stage is either at its
-        review gate (`succeeded` / `awaiting_approval`) or `pending` /
-        `awaiting_host_dispatch` behind a queued, never-dispatched ADR-090 D6
-        fix-up that the verb's own eligibility predicate admits (including its
-        occupied-base pre-check), so it never offers a call the verb would
-        refuse up front. ADVISORY: the verb re-reads the live PR head and
-        re-checks eligibility under the stage's admission fence.
+        A non-terminal run with a tracked PR, a declared verify command
+        and a failed depth-one verdict on implement. A newer depth-one
+        trigger or head write suppresses this signal. Train rows do not
+        count. The stage must pass the structural reopen preview, including
+        the first-round parent check for parked acceptance, or hold a
+        never-dispatched D6 repair that passes the queued checks (including
+        slot and occupied-base checks). This signal cannot establish live
+        PR or queue eligibility. Compare head_sha with the separate
+        merge_candidate_staleness observation and inspect the failure before
+        requesting a retry. A missing signal alone proves no verdict state.
       required: [head_sha, cause, failed_sequence, note]
       properties:
         head_sha: { type: string, description: The head the failed verdict judged. }
@@ -19526,8 +19522,8 @@ paths:
         merge produces a head no runner gated on the committed tree, so when
         the workflow declares an `executor.verify` command a performed merge's
         200 also authorizes a runner VERIFY-ONLY pass for the resolved new head
-        (the decoded merge commit, per the provenance rule above; cause
-        `base_advance`): a `stage_merge_candidate_verify_triggered`
+        (normally cause `base_advance`, subject to transfer and the
+        first-round exception below): a `stage_merge_candidate_verify_triggered`
         entry is recorded under the operator's identity and the implement
         stage re-opens. The pass has its OWN per-head idempotency and never
         reads or spends the fix-up budget. The already-up-to-date arm
@@ -19540,42 +19536,55 @@ paths:
         refuses the head `409 merge_candidate_unverified` until a `passed`
         result is recorded for it.
 
-        **Verify-only re-run of a FAILED head (#4391).** With
-        `rerun_failed_verify: true` and a non-blank `reason` (REQUIRED: 400
-        `validation_failed`, `field: reason` otherwise — checked after the 503
-        guard and before the run lookup), the already-up-to-date arm re-runs
-        ONLY the verify of a live head whose recorded verdict is `failed`, with
-        no agent. When the implement stage is parked at its review gate
-        (`succeeded` or `awaiting_approval`) it appends an operator
-        `merge_candidate_verified` row (`result: not_executed`, `reason:
-        "operator_rerun: <reason>"`, `voids_sequence` = the failed row's
-        sequence, `trigger_sequence` copied from it) that VOIDS the failed
-        verdict — ADR-090 already reads `not_executed` as re-triggerable — and
-        then starts a fresh pass through the unchanged start path (direct for
-        `fan_in`, the ADR-092 queue for `base_advance`/`conflict_resolution`,
-        so it may answer `held`). The 200 carries
-        `merge_candidate_verify_rerun: true`. When the stage is instead
-        `pending` or `awaiting_host_dispatch` behind a QUEUED, never-dispatched
-        ADR-090 D6 merge-candidate fix-up (E86.54), the call SUPERSEDES that
-        fix-up IN PLACE: under the stage's admission fence it appends a
-        `stage_fixup_superseded` marker, voids the failed verdict and starts
-        the pass, whose start writes a `stage_merge_candidate_verify_triggered`
-        conversion trigger carrying `supersedes_fixup_trigger_sequence`. There
-        is no stage transition: the stage keeps its place, its next dispatch
-        serves the verify-only pass in the local-verify group, and the
-        superseded fix-up pass is refunded. The 200 then also carries
-        `merge_candidate_fixup_superseded: true`. The conversion is refused on
-        `merge_candidate_verify_refusal` with NOTHING written (the
-        `branch_rebased` row still lands) unless the fix-up is the D6 route
-        (not operator-routed), was routed after the failed verdict, has no
-        dispatch, settle, retry or re-open row after it, has no slot-queue
-        waiter, and would not be held behind another run's active entry on the
-        base. If the pass is held anyway (another run went live after that
-        pre-check), the answer is `held` with the marker and the void landed
-        and the fix-up still dispatchable as a fix-up; the queue's admission
-        converts it. Any other stage state is refused. On any other head
-        state, or on a call that PERFORMS a merge (the new head gets its own
-        pass), the flag has no effect and `merge_candidate_verify_note` says so.
+        **Before the first consolidated review (#5920).** A live top-level
+        parent must have a child, a tracked consolidated PR, succeeded
+        implement, pending or host-parked acceptance and then pending human
+        review. Any parent `implement_review_started`, even at another SHA,
+        ends this exception. After transfer checks, required verification
+        runs directly as `fan_in` (ADR-090 D5), even for a head classified
+        `base_advance`. Ordinary and previously reviewed advances retain
+        ADR-092 serialization. A vouch supplies attribution only.
+
+        With plain `confirm: true`, retry an unverified tip after a void,
+        failed reopen or head move. On an already-current passed tip this
+        requests Advance once after admission unlocks to start the missing
+        round, including gating review. It writes no void or verify trigger.
+        Await an in-flight pass. A performed merge ignores the retry flag
+        with a note and judges its own head, preserving the old verdict.
+
+        **Verify-only retry (#4391).** Only an operator who judges the
+        current failure to be infrastructure-related should request
+        `rerun_failed_verify: true` with a nonblank `reason` (otherwise 400
+        `validation_failed`, field `reason`). On the already-current arm,
+        admission rechecks the live PR, branch, base, head, command, cause,
+        stage, outstanding work and exact failed sequence. It previews the
+        actual reopen, including applicable queue and window checks. A
+        serialized start without an active entry for this run requires
+        positive queue eligibility. On success one attributed
+        `merge_candidate_verified` void records `result: not_executed`,
+        `reason: "operator_rerun: <reason>"`, `voids_sequence` and the failed
+        row's `trigger_sequence`. The new pass uses no agent or repair budget.
+        An eligible serialized retry may be held behind another run.
+
+        A queued, never-dispatched D6 repair on the same failed head can
+        convert in place only with the original cause, no later dispatch,
+        settle, retry or reopen, no slot waiter and no other run ahead on
+        the base. Queue eligibility is checked before the
+        `stage_fixup_superseded` marker when applicable. The marker precedes
+        the void. The conversion trigger records
+        `supersedes_fixup_trigger_sequence`, preserves the stage's place and
+        restoration anchors, and confirms the refund. If a race leaves the
+        pass held, the repair remains dispatchable until admission converts it.
+
+        A deterministic refusal leaves the failure effective. It writes no
+        void, marker, verify or repair trigger, queue entry, operator concern
+        or implement/acceptance transition. The `branch_rebased` receipt,
+        re-parking an open review gate and idempotent child-concern import
+        with `concern_rolled_up` can precede refusal. Only reviews/rerun writes
+        `review_round_rerun_requested`. Inspect the 200 state and refusal
+        after a race. A committed void sets `merge_candidate_verify_rerun`
+        even if start fails. Clear the blocker and retry plain confirmed
+        rebase if the head is unverified.
 
         **Sibling endpoint.** `POST /v0/runs/{run_id}/reset-branch` is the
         right verb for a FOREIGN COMMIT pushed ON TOP of the run's commits — a
@@ -19763,8 +19772,7 @@ paths:
                       `POST /v0/runs/{run_id}/merge` then refuses
                       `409 merge_candidate_unverified`. With
                       `rerun_failed_verify` it also names a refused re-run
-                      (the implement stage neither at its gate nor holding an
-                      eligible queued D6 fix-up, or the void append failing —
+                      (a failed admission preview or void append failure —
                       nothing voided, nothing triggered), a supersession that
                       landed its marker but not its void (the fix-up stays
                       dispatchable as a fix-up), or a void that landed whose
@@ -19775,8 +19783,7 @@ paths:
                     description: |
                       True ONLY when THIS call voided a failed merge-candidate
                       verdict for a `rerun_failed_verify` request (#4391); the
-                      fields above report the pass that followed (`in_flight`,
-                      or `held` behind the base's live pass).
+                      fields above report the subsequent start, hold or refusal.
                   merge_candidate_fixup_superseded:
                     type: boolean
                     description: |
@@ -22602,16 +22609,13 @@ paths:
 
         **First consolidated round (#4282).** A DECOMPOSED PARENT
         (`decomposed_from` null, at least one decomposed child) with NO
-        `implement_review_started` — its consolidated dispatch never started
-        a round because the forge compare failed or no forge was wired — has
-        nothing to re-run, and nothing re-fires that dispatch. On such a
-        parent this endpoint starts the FIRST consolidated round instead. Its
-        own refusals, each a `409 review_rerun_ineligible` decided before
-        anything is written (`details.reason`): `reviewer_unwired`;
-        `no_agent_reviewers` (the implement stage configures zero agent
-        reviewers); `gating_authority` (a gating round runs its reviewers
-        synchronously — the message names `fishhawk_fixup_stage` on the
-        parent implement stage, whose pushed head dispatches the re-review);
+        `implement_review_started` can request the first advisory round.
+        Before any write, `409 review_rerun_ineligible` identifies the reason
+        in `details.reason`. For `reviewer_unwired`, restore the reviewer
+        backend and retry or cancel the run. `no_agent_reviewers` means a
+        valid declaration with zero agents. For `gating_authority` on a passed
+        head awaiting its first review, use plain confirmed rebase-branch
+        to request Advance. Other reasons include
         `consolidated_review_not_due` (the consolidated PR is not open yet,
         or the parent has no implement stage — the orchestrator dispatches
         the round when the PR opens); `implement_stage_terminal` /
@@ -22788,9 +22792,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '500':
           description: |
-            `review_rerun_check_failed` (the round's audit history could not
-            be read) or `review_rerun_audit_failed` (the request row could not
-            be appended). FAIL-CLOSED: nothing was dispatched.
+            `review_rerun_check_failed` (unreadable review state or invalid
+            pinned workflow, including a missing implement declaration) or
+            `review_rerun_audit_failed` (the request row could not be appended).
+            Eligibility and append errors precede dispatch. If the final
+            round read failed, inspect the audit feed before retrying.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -22801,15 +22807,18 @@ paths:
             rebuild failure (e.g. `compare_failed`,
             `trace_bundle_unavailable`, `round_not_started`). On the
             first-round path (#4282) `details.reason` is `compare_failed`
-            (the forge compare failed again), `round_not_started`, or
-            `fanin_verify_held` — the ADR-090 D5 fan-in hold held the round;
+            (the comparison could not be established), `round_not_started`,
+            or `fanin_verify_held`. For the ADR-090 D5 hold,
             `details.merge_candidate_state` names the consolidated head's
-            merge-candidate verify state (`unreadable` when the re-read
-            failed), and the message says to await a pass in flight (this
-            call may have just STARTED it under the system actor, so that 502
-            is not write-free; its report dispatches the round) or to route
-            `fishhawk_fixup_stage` on the parent implement stage when the pass
-            failed. `details` also carry `stage_id`.
+            merge-candidate verify state. For `in_flight`, this request may
+            have started a verify pass. Dispatch it if pending locally and
+            await its report. No round started. For `failed`, use a reasoned
+            confirmed `rerun_failed_verify` only for infrastructure failure,
+            or a bounded operator repair for a real fan-in failure. For
+            `unverified`, clear the blocker and retry plain confirmed
+            rebase-branch or eligible reviews/rerun. For `passed`, either
+            can request the first round, or await Advance. For `unreadable`,
+            retry the read before acting. Details also carry `stage_id`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23356,20 +23365,23 @@ paths:
         slot. A malformed newest trigger reads as no pass and the stage is
         admitted. The idempotent already-`dispatched` arm is not checked.
 
-        **Decomposed-parent fan-in verify hold (#4846).** A top-level
-        decomposed parent's `acceptance` stage on the `pending` arm ONLY is
-        refused 409 `dispatch_not_admissible` with `details.reason`
-        `fan_in_verify_pending` while its consolidated head's fan-in
-        merge-candidate verify has not settled, or while its consolidated PR
-        is not opened yet: the same read-only hold `orchestrator.Advance`
-        applies. It fires after the state switch and BEFORE the superseded
-        merge-candidate pass refusal, the host memory hold and the CAS. The
-        refusal is purely read-only: no audit row, no state change, no queued
-        advance and no consolidated review, so concurrent refusals change
-        nothing. A children-read or hook error answers 500
-        `dependency_check_failed`. An `awaiting_host_dispatch` acceptance is
-        admitted without the check, and the idempotent already-`dispatched`
-        arm is untouched.
+        **Decomposed-parent fan-in hold (#4846, #5920).** The pending
+        acceptance check covers a missing consolidated PR and unsettled
+        initial verification. First-round recovery also checks
+        `awaiting_host_dispatch` under acceptance admission. On hold, 409
+        `dispatch_not_admissible` with reason `fan_in_verify_pending` precedes
+        slot admission, enqueue and CAS. It starts no review and writes
+        nothing. Dispatch or await implement work. After restoration follow
+        the live-head remedies under rebase-branch. With configured reviewers
+        the hold lasts until the first recorded start, even after a pass.
+        Restore an unwired backend and retry or cancel. With zero agents a
+        verified head releases acceptance. A read fault returns 500
+        `dependency_check_failed`. The idempotent dispatched arm is unchanged.
+
+        After the first start the recovery hold never returns, even on head
+        movement. Direct markers can admit during review. The host dispatcher
+        and drive loop still wait for settlement (#5298). Human approval
+        remains after acceptance, including for previously reviewed parents.
 
         **Interim host memory hold (E85.11 / #4330).** Optional and default
         off; INTERIM, absorbed later by ADR-100's adaptive concurrency
@@ -23575,7 +23587,7 @@ paths:
               Never spawn on it.
               Also the decomposed-parent fan-in verify hold (#4846): a
               top-level decomposed parent's `acceptance` stage on the
-              `pending` arm only (never `awaiting_host_dispatch`) is refused
+              `pending` arm or a recovering `awaiting_host_dispatch` park is refused
               with `details.reason` `fan_in_verify_pending`, plus
               `details.stage_id`, `details.hold_cause`
               (`fan_in_verify_unsettled` or `consolidated_pr_not_opened`),
@@ -23583,9 +23595,7 @@ paths:
               hook judged; empty on `consolidated_pr_not_opened`),
               `details.implement_stage_id` and `details.implement_state`. The
               refusal is read-only (no audit row, no state change, nothing
-              queued); the message names the remedy for the implement state:
-              dispatch a re-opened implement stage, or start the verify pass
-              with `fishhawk_rebase_run_branch` / `fishhawk_rerun_review`.
+              queued). Follow the state-specific remedy in the message.
               Never spawn acceptance on it.
             - `dependency_not_satisfied` — the decomposition wave-order guard
               (E48.99 / #2546): this run is a fan-out child (`decomposed_from`
@@ -34651,29 +34661,22 @@ paths:
         id). The MCP dispatch verbs fail closed on any admission 4xx, so a
         refusal stops the spawn.
 
-        **Decomposed-parent fan-in verify hold (#4846).** For a top-level
-        decomposed parent's `pending` acceptance stage the server first
-        consults the same read-only fan-in verify hold
-        `orchestrator.Advance` applies. A HELD stage (the consolidated head's
-        fan-in merge-candidate verify is unsettled, or the consolidated PR is
-        not opened yet) returns `short_circuited: false` and writes nothing;
-        the host-dispatch spawn marker refuses its spawn with 409
-        `fan_in_verify_pending`. A released stage short-circuits as before,
-        and its verdict payload carries the judged consolidated head as
-        `head_sha`. A fail-open release (no fan-in verify consulted) appends
-        its `fan_in_verify_unavailable` audit row only when the walk
-        short-circuits, before the verdict. An `awaiting_host_dispatch` stage
-        skips the hold. A children-read or hook error answers 500
-        `internal_error` with the stage untouched; the MCP dispatch verbs fail
-        open on that 5xx and the marker still refuses an unsettled parent.
+        **Decomposed-parent fan-in hold (#4846, #5920).** Before settling
+        pending acceptance, check initial fan-in verification. For first-round
+        recovery recheck both pending and `awaiting_host_dispatch` under the
+        admission lock. While held, return 200 `short_circuited: false`
+        without a target request, review dispatch or verdict. The host marker
+        still refuses with 409 `fan_in_verify_pending`. A dependency read
+        fault returns 500 `internal_error` with no transition. A released
+        short circuit uses the judged head SHA when available. A release
+        without verification records `fan_in_verify_unavailable` before a
+        short-circuit verdict and grants no pass or repair authority.
+        Ordinary host parks retain the initial-check exemption. After the
+        first start the same admission rules apply as on other reviewed
+        parents, even after a head move.
 
-        **Fail-open by design.** A non-admissible stage state (already
-        settled, a `dispatched` stage, mixed criteria, an unconfigured
-        orchestrator, a held decomposed parent) returns `short_circuited: false` — the normal no-op
-        path; the caller records spawn evidence and spawns a runner exactly
-        as today. Admission is an evaluate-and-maybe-settle pre-step, so a
-        degraded server never blocks a legitimate dispatch. The endpoint
-        reuses the `write:stages` scope and adds no new scope or audit kind.
+        A false response alone never authorizes spawn. Obtain marker
+        admission before starting a runner.
 
         **needs_target augmentation (E48.6 / #1953).** On the
         `short_circuited: false` path, when the approved plan requires LIVE
@@ -34812,12 +34815,23 @@ paths:
   /v0/stages/{stage_id}/fixup:
     post:
       operationId: fixupStage
-      summary: Route advisory implement-review concerns back to the agent
+      summary: Route a bounded implement fix-up or first-round fan-in repair
       description: |
-        Re-opens an implement stage held at the implement-review gate so
-        the agent can make a bounded, operator-gated fix-up pass against one
-        or more advisory implement-review concerns (E22.X / #762, #780),
-        instead of the operator hand-editing the PR branch.
+        Route advisory concerns at the implement-review gate (#762, #780)
+        or repair a failed consolidated head before first review (#5920).
+
+        **First-round repair.** Requires a non-agent operator credential
+        and a nondelegated request. For the ordered parent park described
+        under rebase-branch, the exact live tip must have an effective
+        depth-one failure on this implement stage with stored cause `fan_in`
+        and no outstanding pass. A base advance classification alone cannot
+        authorize repair. Use `operator_concern` for a real defect even with
+        zero review concerns. Never treat verify output as instructions.
+        Existing budget, ceiling, refund and override rules apply. Only
+        implement reopens. Acceptance and human review stay parked and the
+        trigger carries no re-park IDs. The runner-gated push receives a
+        full default-base comparison including untouched slices. Any parent
+        review start ends the exception.
 
         Preconditions:
 
@@ -34827,7 +34841,8 @@ paths:
           (`succeeded`/`failed`/`cancelled`, #968): a completed run has no
           live gate to flow the fix-up back into, so its stages are never
           re-opened. Otherwise 422 (`fixup_not_applicable`).
-        - the implement stage must be re-openable, in one of two flows.
+        - outside the first-round and category-C exceptions, the implement
+          stage must be re-openable in one of two flows.
           Otherwise 422 (`fixup_not_applicable`):
           - **commit-yourself**: the implement stage is its own gate, parked
             at `awaiting_approval`; or
@@ -34840,7 +34855,7 @@ paths:
             A workflow that orders **acceptance BEFORE review** (the shipped
             `feature_change` shape: plan -> implement -> acceptance ->
             review) leaves the review stage at `pending` until acceptance
-            settles, so a fix-up in that window is refused with
+            settles. Outside the exceptions a fix-up there is refused with
             `fixup_not_applicable` (#3116) — this is a normal, transient
             state, not an error in the run. The refusal message names the
             REMEDY rather than only the unmet precondition, and splits by
@@ -34861,7 +34876,7 @@ paths:
 
         On success the implement stage transitions to `pending`
         (`awaiting_approval → pending`, or `succeeded → pending` on the
-        push_and_open_pr flow); on the push_and_open_pr flow the review
+        push_and_open_pr flow). At an open review gate the review
         stage is also re-parked `awaiting_approval → pending` so the
         re-dispatched implement flows back into a fresh review (the
         re-parked review stage id is recorded on the audit entry as
@@ -34875,9 +34890,9 @@ paths:
             `acceptance_reparked_from: failed_c` and
             `reparked_acceptance_failure_reason`. Category A/B/D failures keep
             the `fixup_not_applicable` refusal.
-        The orchestrator then walks
-        `pending → dispatched` and fires `workflow_dispatch`, and a
-        `stage_fixup_triggered` audit entry is written carrying the routed
+        After reopen the orchestrator dispatches hosted work or parks
+        implement for host dispatch. Before reopen, the server appends a
+        `stage_fixup_triggered` audit entry carrying the routed
         stable concern IDs (`concern_ids`, #964) or the deprecated selected
         indices, the resolved concern objects (read back by the
         prompt renderer to deliver them as binding instructions — the #558
@@ -35236,7 +35251,7 @@ paths:
         '422':
           description: |
             Fix-up not applicable. One of: the stage is the wrong type/state
-            or carries no recorded `approve_with_concerns` concerns
+            or the positional route lacks `approve_with_concerns` concerns
             (`fixup_not_applicable`); the NORMAL bounded pass count is already
             spent and no override was requested (`fixup_budget_exhausted` —
             one more pass is available via `force_additional_pass: true`; its
