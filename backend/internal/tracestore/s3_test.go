@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -28,6 +29,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/tracestore"
 )
 
@@ -159,6 +161,12 @@ type bucketLister interface {
 	ListBuckets(ctx context.Context, params *s3.ListBucketsInput, optFns ...func(*s3.Options)) (*s3.ListBucketsOutput, error)
 }
 
+type bucketListerFunc func(context.Context) error
+
+func (f bucketListerFunc) ListBuckets(ctx context.Context, _ *s3.ListBucketsInput, _ ...func(*s3.Options)) (*s3.ListBucketsOutput, error) {
+	return nil, f(ctx)
+}
+
 // s3ReadyRetry is how often waitForS3Ready retries a 503 while RustFS is still
 // bringing its S3 API up.
 const s3ReadyRetry = 250 * time.Millisecond
@@ -177,22 +185,38 @@ func s3ServiceUnavailable(err error) bool {
 // not call CreateBucket in the readiness window where RustFS answers 503
 // ServiceUnavailable (#5739). It retries only that transient error and returns
 // a clear error when the context deadline passes first.
+// A non-503 error returned after the context is done is reported as a readiness
+// timeout with its own text omitted.
 func waitForS3Ready(ctx context.Context, client bucketLister, retry time.Duration) error {
 	var last error
 	for {
-		if _, err := client.ListBuckets(ctx, &s3.ListBucketsInput{}); err == nil {
+		_, err := client.ListBuckets(ctx, &s3.ListBucketsInput{})
+		if err == nil {
 			return nil
-		} else if !s3ServiceUnavailable(err) {
-			return fmt.Errorf("list buckets: %w", err)
-		} else {
+		}
+		unavailable := s3ServiceUnavailable(err)
+		if unavailable {
 			last = err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return s3ReadinessError(ctxErr, last)
+		}
+		if !unavailable {
+			return fmt.Errorf("list buckets: %w", err)
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("S3 API did not become ready: %w (last error: %v)", ctx.Err(), last)
+			return s3ReadinessError(ctx.Err(), last)
 		case <-time.After(retry):
 		}
 	}
+}
+
+func s3ReadinessError(cause, last error) error {
+	if last == nil {
+		return fmt.Errorf("S3 API did not become ready: %w", cause)
+	}
+	return fmt.Errorf("S3 API did not become ready: %w (last error: %v)", cause, last)
 }
 
 // startRustFS returns an S3 client bound to the shared RustFS container plus a
@@ -372,9 +396,27 @@ func readinessServer(unavailable int32) (*httptest.Server, *atomic.Int32) {
 	return srv, &calls
 }
 
-// A stub that answers 503 for its first calls is waited out, then CreateBucket
-// succeeds. Without the wait, the same first CreateBucket fails with 503.
+func requireS3ReadinessError(t *testing.T, err, cause, last error) {
+	t.Helper()
+	const prefix = "S3 API did not become ready"
+	if err == nil || !strings.HasPrefix(err.Error(), prefix) {
+		t.Fatalf("waitForS3Ready error = %v, want prefix %q", err, prefix)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("waitForS3Ready error = %v, want wrapped %v", err, cause)
+	}
+	want := prefix + ": " + cause.Error()
+	if last != nil {
+		want += fmt.Sprintf(" (last error: %v)", last)
+	}
+	if err.Error() != want {
+		t.Fatalf("waitForS3Ready diagnostic = %q, want %q", err, want)
+	}
+}
+
 func TestWaitForS3ReadyRetriesServiceUnavailable(t *testing.T) {
+	const deadline = 60 * time.Millisecond
+	const retry = 10 * time.Millisecond
 	t.Run("wait retries and succeeds", func(t *testing.T) {
 		srv, calls := readinessServer(2)
 		defer srv.Close()
@@ -402,17 +444,138 @@ func TestWaitForS3ReadyRetriesServiceUnavailable(t *testing.T) {
 			t.Fatalf("CreateBucket without readiness wait = %v, want 503 ServiceUnavailable", err)
 		}
 	})
-	t.Run("deadline returns a clear error", func(t *testing.T) {
-		srv, _ := readinessServer(100)
+	t.Run("deadline_during_http_call", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
 		defer srv.Close()
+		// Close active connections first so any blocked handler can exit.
+		defer srv.CloseClientConnections()
 		client := readinessTestClient(t, srv.URL)
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), deadline)
 		defer cancel()
-		err := waitForS3Ready(ctx, client, 10*time.Millisecond)
-		if err == nil || !strings.Contains(err.Error(), "S3 API did not become ready") {
-			t.Fatalf("waitForS3Ready past deadline = %v, want clear readiness error", err)
-		}
+		err := waitForS3Ready(ctx, client, retry)
+		requireS3ReadinessError(t, err, context.DeadlineExceeded, nil)
 	})
+
+	first503 := &smithy.GenericAPIError{Code: "ServiceUnavailable", Message: "first 503"}
+	latest503 := &smithy.GenericAPIError{Code: "ServiceUnavailable", Message: "latest 503"}
+	t.Run("deadline_returns_a_clear_error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), timescale.D(deadline))
+			defer cancel()
+			calls := 0
+			client := bucketListerFunc(func(context.Context) error {
+				calls++
+				return first503
+			})
+			err := waitForS3Ready(ctx, client, timescale.D(2*deadline))
+			if calls != 1 {
+				t.Fatalf("ListBuckets calls = %d, want 1", calls)
+			}
+			requireS3ReadinessError(t, err, context.DeadlineExceeded, first503)
+		})
+	})
+	t.Run("deadline_during_first_call", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), timescale.D(deadline))
+			defer cancel()
+			calls := 0
+			client := bucketListerFunc(func(ctx context.Context) error {
+				calls++
+				if err := ctx.Err(); err != nil {
+					t.Fatalf("ListBuckets call %d entered with context error %v", calls, err)
+				}
+				<-ctx.Done()
+				return fmt.Errorf("request expired: %w", ctx.Err())
+			})
+			err := waitForS3Ready(ctx, client, timescale.D(retry))
+			if calls != 1 {
+				t.Fatalf("ListBuckets calls = %d, want 1", calls)
+			}
+			requireS3ReadinessError(t, err, context.DeadlineExceeded, nil)
+		})
+	})
+	t.Run("deadline_during_call_after_503", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), timescale.D(deadline))
+			defer cancel()
+			calls := 0
+			client := bucketListerFunc(func(ctx context.Context) error {
+				calls++
+				if err := ctx.Err(); err != nil {
+					t.Fatalf("ListBuckets call %d entered with context error %v", calls, err)
+				}
+				switch calls {
+				case 1:
+					return first503
+				case 2:
+					return latest503
+				}
+				<-ctx.Done()
+				return errors.New("transport failed")
+			})
+			err := waitForS3Ready(ctx, client, timescale.D(retry))
+			if calls != 3 {
+				t.Fatalf("ListBuckets calls = %d, want 3", calls)
+			}
+			requireS3ReadinessError(t, err, context.DeadlineExceeded, latest503)
+		})
+	})
+	t.Run("canceled_during_503", func(t *testing.T) {
+		// Characterization test for cancellation inside a call that returns 503.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		client := bucketListerFunc(func(context.Context) error {
+			calls++
+			cancel()
+			return first503
+		})
+		err := waitForS3Ready(ctx, client, timescale.D(retry))
+		if calls != 1 {
+			t.Fatalf("ListBuckets calls = %d, want 1", calls)
+		}
+		requireS3ReadinessError(t, err, context.Canceled, first503)
+	})
+
+	sentinel := errors.New("sentinel ListBuckets error")
+	for _, tc := range []struct {
+		name string
+		errs []error
+	}{
+		{name: "live_non_503", errs: []error{sentinel}},
+		{name: "live_non_503_after_503", errs: []error{first503, sentinel}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), timescale.D(deadline))
+				defer cancel()
+				calls := 0
+				client := bucketListerFunc(func(context.Context) error {
+					if calls == len(tc.errs) {
+						t.Fatalf("unexpected ListBuckets call %d", calls+1)
+					}
+					err := tc.errs[calls]
+					calls++
+					return err
+				})
+				err := waitForS3Ready(ctx, client, timescale.D(retry))
+				if calls != len(tc.errs) {
+					t.Fatalf("ListBuckets calls = %d, want %d", calls, len(tc.errs))
+				}
+				if err := ctx.Err(); err != nil {
+					t.Fatalf("context error after ListBuckets = %v, want live context", err)
+				}
+				if err == nil || !strings.HasPrefix(err.Error(), "list buckets: ") {
+					t.Fatalf("waitForS3Ready error = %v, want prefix %q", err, "list buckets: ")
+				}
+				if !errors.Is(err, sentinel) {
+					t.Fatalf("waitForS3Ready error = %v, want wrapped sentinel %v", err, sentinel)
+				}
+			})
+		})
+	}
 }
 
 // --- Pure unit tests of types ---
