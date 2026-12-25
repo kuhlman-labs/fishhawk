@@ -59,9 +59,32 @@ Bring up Postgres locally:
 
     docker compose up -d postgres
 
-Before applying migrations that cross 0136, run the
-[creator, default privilege and journal checks](internal/postgres/README.md).
-If migration fails, verify the actual schema before acting on a retry message.
+Before a fresh install or upgrade, rehearse each boundary you cross with
+the effective migration identity. Follow the
+[0136 progress checks](internal/postgres/README.md#before-crossing-0136)
+and [0137 receipt preflight](internal/postgres/README.md#before-crossing-0137).
+At clean 136 record the TRUE/NULL cursor and its `xmin`. Check public names,
+creator defaults, schema and journal privileges and REFERENCES on the
+`id` columns of `accounts`, `runs` and `audit_entries`. Schedule a quiet window.
+FK creation can block writers. The two-second ceiling applies per lock
+and preserves tighter limits.
+
+At [clean 137](internal/postgres/README.md#verify-0137) expect an empty,
+write-blocked table with forced RLS, only internal FK triggers and an
+unchanged cursor. Stop if visibility is incomplete. The
+[five refusal codes and audit link](internal/postgres/README.md#before-lifting-the-barrier)
+do not enable a writer. #6466 and #6233 still need a tested mapping of
+route decisions. Audit every receipted refusal in the same transaction
+or first review and migrate the schema.
+
+On failure, stop before starting the server. Save the first error and
+use the [0136](internal/postgres/README.md#failure-and-recovery)
+or [0137 recovery matrix](internal/postgres/README.md#0137-waits-and-recovery).
+Dirty 137 on up or dirty 136 on down can each accompany either schema.
+Never force a version based on retry text alone. Production repairs go forward only.
+[Local reversal](internal/postgres/README.md#disposable-0137-reversal)
+requires exclusive use of a disposable database and checks for both
+identity and owned sequences.
 
 Apply migrations and start the server:
 
