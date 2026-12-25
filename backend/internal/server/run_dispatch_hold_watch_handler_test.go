@@ -471,6 +471,8 @@ func watchHoldHandlerGetAs(t *testing.T, s *Server, runID uuid.UUID, id Identity
 	req.SetPathValue("run_id", runID.String())
 	req = withIdentity(req, id)
 	w := httptest.NewRecorder()
+	// An operator read can retry an owed notice on the shared server.
+	t.Cleanup(s.waitHoldNotices)
 	s.handleGetRun(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET = %d %s", w.Code, w.Body.String())
