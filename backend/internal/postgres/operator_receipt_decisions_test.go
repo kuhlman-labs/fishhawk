@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -99,6 +100,17 @@ func TestOperatorReceiptDecisions(t *testing.T) {
 		}
 		for _, tc := range allowed {
 			check("allowed/"+tc.name, tc.row, "")
+			if tc.row["disposition"] == "refused" {
+				continue
+			}
+			// Keep the recovery result ID fixed so only its own state is valid.
+			for _, state := range []string{"pending", "running", "awaiting_approval", "awaiting_children", "queued", "dispatched", "bogus", ""} {
+				if state == tc.row["result_state"] || (tc.row["verb"] == "retry" &&
+					slices.Contains([]string{"pending", "awaiting_approval", "awaiting_children"}, state)) {
+					continue
+				}
+				check("transition/"+tc.name+"/"+state, opDecWith(tc.row, op137Row{"result_state": state}), "transition")
+			}
 		}
 
 		// D1–16. Removing one discriminator, presence direction or value
@@ -225,12 +237,22 @@ func TestOperatorReceiptDecisions(t *testing.T) {
 		} {
 			check(tc.name, opDecWith(tc.row, op137Row{"dispatch_attempt_id": tc.value}), tc.suffix)
 		}
+		t.Run("null-code-with-attempt", func(t *testing.T) {
+			row := opDecWith(expired, op137Row{"refusal_code": nil})
+			opDecProbe(t, db, row, "attempt")
+			op137Savepoint(t, db, func() {
+				repositoryExec(t, db, "ALTER TABLE "+op137Table+" DROP CONSTRAINT operator_action_receipts_refusal")
+				opDecProbe(t, db, row, "attempt")
+			})
+		})
 		t.Run("D35/repeated-attempt", func(t *testing.T) {
 			op137Savepoint(t, db, func() {
 				repositoryExec(t, db, op137Insert, queued)
 				op137CheckRow(t, db, queued)
-				second := opDecWith(spawn, op137Row{"id": uuid.New(), "idempotency_key": uuid.NewString()})
-				opDecProbe(t, db, second, "attempt_idx")
+				for _, next := range []op137Row{spawn, expired} {
+					second := opDecWith(next, op137Row{"id": uuid.New(), "idempotency_key": uuid.NewString()})
+					opDecProbe(t, db, second, "attempt_idx")
+				}
 				op137CheckRow(t, db, queued)
 			})
 		})

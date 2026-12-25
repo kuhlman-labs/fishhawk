@@ -405,9 +405,12 @@ writers in place for reviewed forward repair under
    marker does not authenticate the caller. Down holds the exclusive lock
    on the receipt from before inspection through DROP. It checks shape
    and unfiltered emptiness before the barrier, then RLS, policies, ACLs
-   and dependencies. It permits the attached 0137 constraints and indexes
-   and verified row type and TOAST internals. DROP RESTRICT still rejects
-   normal dependents.
+   and dependencies. For attached 0137 constraints it matches local columns
+   and, for foreign keys, the parent table, referenced ID and delete action.
+   For indexes it checks key count as well as column order, uniqueness,
+   NULL treatment and predicate. An included column cannot replace a key.
+   It also permits verified row type and TOAST internals. DROP RESTRICT
+   still rejects normal dependents.
 3. Verify clean 136, absence of all 0137 additions and unchanged earlier
    catalog, data and seed xmin. Reapply with `fishhawkd migrate up` from the
    same 0137 release and [verify 0137](#verify-0137) again. Stop on drift.

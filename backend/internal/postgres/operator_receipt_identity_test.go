@@ -222,6 +222,7 @@ func TestOperatorReceiptScalars(t *testing.T) {
 		probe("I24-past", "decided_at", pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true}, "decided")
 		probe("I25-kind", "actor_kind", "robot", "actor_kind")
 		probe("I26-empty-subject", "actor_subject", "", "actor_subject")
+		probe("padded-subject", "actor_subject", " a b ", "")
 		probe("I27-version", "fingerprint_version", 2, "version")
 		probe("I28-short", "payload_fingerprint", make([]byte, 31), "fingerprint")
 		probe("I28-long", "payload_fingerprint", make([]byte, 33), "fingerprint")

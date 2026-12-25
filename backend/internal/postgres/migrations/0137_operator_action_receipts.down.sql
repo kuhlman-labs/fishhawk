@@ -116,19 +116,26 @@ BEGIN
                     ('c', 'operator_action_receipts_refusal', '{16,18,6}'),
                     ('c', 'operator_action_receipts_attempt', '{6,16,18,19}'),
                     ('c', 'operator_action_receipts_outcome', '{6,16,20,21,22,2}'))
+                AND (c.contype <> 'f' OR EXISTS (
+                    SELECT FROM pg_catalog.pg_attribute p
+                    WHERE p.attrelid = c.confrelid AND p.attname = 'id' AND c.confkey = ARRAY[p.attnum]
+                      AND (c.conname, c.confrelid, c.confdeltype) IN (
+                          ('operator_action_receipts_caller_account_id_fkey', 'public.accounts'::regclass, 'r'),
+                          ('operator_action_receipts_target_run_id_fkey', 'public.runs'::regclass, 'c'),
+                          ('operator_action_receipts_audit_entry_id_fkey', 'public.audit_entries'::regclass, 'r'))))
               UNION ALL
               SELECT FROM pg_catalog.pg_class r JOIN pg_catalog.pg_index i ON i.indexrelid = r.oid
               WHERE d.deptype = 'a' AND d.classid = 'pg_catalog.pg_class'::regclass
                 AND r.oid = d.objid AND r.relkind = 'i' AND i.indrelid = receipt
                 AND r.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'btree')
-                AND (r.relname, i.indkey::text, i.indisunique, i.indnullsnotdistinct,
+                AND (r.relname, i.indkey::text, i.indnkeyatts, i.indisunique, i.indnullsnotdistinct,
                      coalesce(pg_get_expr(i.indpred, i.indrelid), '')) IN (
-                    ('operator_action_receipts_caller_key_idx', '3 4', true, true, '(idempotency_key IS NOT NULL)'),
-                    ('operator_action_receipts_key_target_idx', '4 5', false, false, '(idempotency_key IS NOT NULL)'),
-                    ('operator_action_receipts_target_id_idx', '5 1', false, false, ''),
-                    ('operator_action_receipts_expiry_idx', '1', false, false,
+                    ('operator_action_receipts_caller_key_idx', '3 4', 2, true, true, '(idempotency_key IS NOT NULL)'),
+                    ('operator_action_receipts_key_target_idx', '4 5', 2, false, false, '(idempotency_key IS NOT NULL)'),
+                    ('operator_action_receipts_target_id_idx', '5 1', 2, false, false, ''),
+                    ('operator_action_receipts_expiry_idx', '1', 1, false, false,
                         '((idempotency_key IS NULL) OR (disposition = ''refused''::text))'),
-                    ('operator_action_receipts_attempt_idx', '19', true, false, '(dispatch_attempt_id IS NOT NULL)'))
+                    ('operator_action_receipts_attempt_idx', '19', 1, true, false, '(dispatch_attempt_id IS NOT NULL)'))
           )
     ) THEN
         RAISE EXCEPTION '0137 down: unexpected dependency on operator_action_receipts' USING DETAIL = advice;

@@ -127,6 +127,20 @@ func opCatFailure(t *testing.T, dsn string, observe func() *pgx.Conn, before opC
 }
 
 func TestOperatorReceiptCatalog(t *testing.T) {
+	t.Run("snapshot", func(t *testing.T) {
+		timer := pg16StartTiming(t)
+		defer timer.done()
+		db := op137Clone(t, timer)
+		before := opCatSnapshot(t, db.reader)
+		if opCatSnapshot(t, db.reader) != before {
+			t.Fatal("snapshot changed without a write")
+		}
+		// A rename keeps the same OID, dependencies, rows and journal.
+		repositoryExec(t, db.writer, "ALTER INDEX public.operator_action_receipts_target_id_idx RENAME TO op_cat_renamed")
+		if opCatSnapshot(t, db.reader) == before {
+			t.Fatal("snapshot missed committed index rename")
+		}
+	})
 	t.Run("upgrade", func(t *testing.T) {
 		timer := pg16StartTiming(t)
 		defer timer.done()

@@ -276,6 +276,15 @@ func TestOperatorReceiptClients(t *testing.T) {
 		// breaks the keyed projection. The 0132 projection has no binding.
 		crossReadProgressRuns(t, read, saved)
 		added := opClientWrites(t, db, phase)
+		if phase == "up" {
+			run := historicalInput(t, "up-bound", "running")
+			run.Repo = bound.Repo
+			got, err := historical0135.createRun(t.Context(), db.writer, run)
+			historicalCheck(t, "0135 before binding", got, err, run)
+			run.RepositoryID = bound.RepositoryID
+			repositoryExec(t, db.writer, "UPDATE public.runs SET repository_id=$1 WHERE id=$2", run.RepositoryID, run.ID)
+			added = append(added, run)
+		}
 		saved = append(saved, added...)
 		crossReadProgressRuns(t, db.reader, saved)
 		prefix.legacy = opClientCheckWrites(t, db.reader, before, added)

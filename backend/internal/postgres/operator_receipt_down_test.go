@@ -252,6 +252,18 @@ func TestOperatorReceiptDependencies(t *testing.T) {
 		idx = edge + `d.classid='pg_class'::regclass AND d.deptype='a' AND EXISTS (
 			SELECT FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=d.refobjid
 			AND c.oid=d.objid AND c.relkind='i' AND c.relowner=current_user::regrole AND `
+		attachedIndex      = "SELECT DISTINCT d.objid::text" + idx + "pg_get_indexdef(i.indexrelid)="
+		callerIndex        = "INDEX operator_action_receipts_caller_key_idx ON " + op137Table
+		callerKeys         = " (caller_account_id, idempotency_key)"
+		keyed              = " WHERE (idempotency_key IS NOT NULL)"
+		dropCaller         = "DROP INDEX public.operator_action_receipts_caller_key_idx; CREATE "
+		attachedConstraint = "SELECT d.objid::text" + edge + `d.classid='pg_constraint'::regclass AND d.deptype='a'
+			AND EXISTS (SELECT FROM pg_constraint c WHERE c.oid=d.objid AND c.conrelid=d.refobjid AND `
+		replaceFK = opDownAlter + "DROP CONSTRAINT operator_action_receipts_target_run_id_fkey, " +
+			"ADD CONSTRAINT operator_action_receipts_target_run_id_fkey FOREIGN KEY (target_run_id) REFERENCES public."
+		targetFK = attachedConstraint + `d.refobjsubid=5 AND c.contype='f' AND c.conkey::text='{5}'
+			AND c.conname='operator_action_receipts_target_run_id_fkey' AND EXISTS (
+				SELECT FROM pg_attribute p WHERE p.attrelid=c.confrelid AND c.confkey=ARRAY[p.attnum] AND `
 		wrong   = "DROP INDEX " + opDownTargetIndex + "; CREATE INDEX operator_action_receipts_target_id_idx ON " + op137Table + " (id,target_run_id)"
 		swapped = idx + `c.oid='public.operator_action_receipts_target_id_idx'::regclass AND i.indkey::text='1 5')
 			AND d.refobjsubid IN (1,5) GROUP BY d.objid HAVING count(DISTINCT d.refobjsubid)=2`
@@ -268,6 +280,23 @@ func TestOperatorReceiptDependencies(t *testing.T) {
 			"SELECT d.objid::text" + edge + `d.classid='pg_constraint'::regclass AND d.deptype='a' AND d.refobjsubid=6
 			AND EXISTS (SELECT FROM pg_constraint c WHERE c.oid=d.objid AND c.conrelid=d.refobjid
 			AND c.conname='op_down_extra' AND c.contype='c' AND c.conkey::text='{6}')`},
+		{"included-id", "DROP INDEX " + opDownTargetIndex + "; CREATE INDEX operator_action_receipts_target_id_idx ON " + op137Table + " (target_run_id) INCLUDE (id)",
+			attachedIndex + "'CREATE INDEX operator_action_receipts_target_id_idx ON public.operator_action_receipts USING btree (target_run_id) INCLUDE (id)')"},
+		{"wrong-parent", replaceFK + "accounts(id) ON DELETE CASCADE",
+			targetFK + "p.attname='id' AND c.confrelid='public.accounts'::regclass AND c.confdeltype='c'))"},
+		{"wrong-parent-column", "ALTER TABLE public.runs ADD COLUMN op_down_other uuid UNIQUE; " + replaceFK + "runs(op_down_other) ON DELETE CASCADE",
+			targetFK + "p.attname='op_down_other' AND c.confrelid='public.runs'::regclass AND c.confdeltype='c'))"},
+		{"wrong-delete", replaceFK + "runs(id) ON DELETE RESTRICT",
+			targetFK + "p.attname='id' AND c.confrelid='public.runs'::regclass AND c.confdeltype='r'))"},
+		{"non-unique", dropCaller + callerIndex + callerKeys + " NULLS NOT DISTINCT" + keyed,
+			attachedIndex + "'CREATE " + callerIndex + " USING btree" + callerKeys + " NULLS NOT DISTINCT" + keyed + "')"},
+		{"nulls-distinct", dropCaller + "UNIQUE " + callerIndex + callerKeys + " NULLS DISTINCT" + keyed,
+			attachedIndex + "'CREATE UNIQUE " + callerIndex + " USING btree" + callerKeys + keyed + "')"},
+		{"no-predicate", "DROP INDEX public.operator_action_receipts_key_target_idx; CREATE INDEX operator_action_receipts_key_target_idx ON " + op137Table + " (idempotency_key,target_run_id)",
+			attachedIndex + "'CREATE INDEX operator_action_receipts_key_target_idx ON public.operator_action_receipts USING btree (idempotency_key, target_run_id)')"},
+		{"wrong-check-column", opDownAlter + "DROP CONSTRAINT operator_action_receipts_target, " +
+			"ADD CONSTRAINT operator_action_receipts_target CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)",
+			attachedConstraint + "d.refobjsubid=1 AND c.conname='operator_action_receipts_target' AND c.contype='c' AND c.conkey::text='{1}')"},
 		{"wrong-attachment", wrong, "SELECT d.objid::text" + swapped},
 		{"owner-binding", wrong + `; CREATE SCHEMA op_down; CREATE TABLE op_down.decoy (LIKE public.operator_action_receipts);
 			CREATE INDEX operator_action_receipts_target_id_idx ON op_down.decoy (target_run_id,id)`,
