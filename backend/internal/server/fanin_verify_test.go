@@ -2064,6 +2064,18 @@ type fanInStartBarrier struct {
 	onVerdict        func(context.Context)
 }
 
+// auditFake omits sequence numbers on its full-chain read. Match the
+// category read so a later trigger can supersede an earlier comparison.
+func (b *fanInStartBarrier) ListForRun(ctx context.Context, id uuid.UUID) ([]*audit.Entry, error) {
+	rows, err := b.auditFake.ListForRun(ctx, id)
+	for i, row := range rows {
+		copy := *row
+		copy.Sequence = int64(i + 1)
+		rows[i] = &copy
+	}
+	return rows, err
+}
+
 func (b *fanInStartBarrier) ListForRunByCategory(ctx context.Context, id uuid.UUID, category string) ([]*audit.Entry, error) {
 	rows, err := b.auditFake.ListForRunByCategory(ctx, id, category)
 	if category == CategoryMergeCandidateVerified && b.onVerdict != nil {
@@ -2847,6 +2859,49 @@ func TestFirstFanInRecovery_PendingAndRelease(t *testing.T) {
 			rows := auditEntries(f.au, orchestrator.CategoryFanInVerifyUnavailable)
 			if len(rows) != 1 || !strings.Contains(string(rows[0].Payload), want) || f.slots.calls != 1 || f.state(acc.ID) != run.StageStateDispatched {
 				t.Fatalf("want deduplicated %s release and one dispatch, got %d rows, %d admits", want, len(rows), f.slots.calls)
+			}
+		})
+	}
+}
+
+func TestFanInVerifySpecScope(t *testing.T) {
+	for _, name := range []string{"ordinary", "post_start", "first", "id_before_type", "type_fallback"} {
+		t.Run(name, func(t *testing.T) {
+			p := newRecoveryParent(t, fanInVerifySpec)
+			p.parent.WorkflowSpec = nil
+			switch name {
+			case "ordinary":
+				for id := range p.rr.runs {
+					if id != p.parent.ID {
+						delete(p.rr.runs, id)
+					}
+				}
+			case "post_start":
+				p.appendRow(&p.impl.ID, "implement_review_started", map[string]string{"head_sha": mcvOtherHead})
+				p.parent.WorkflowSpec = []byte("bad: [")
+			case "id_before_type":
+				s := strings.Replace(string(fanInVerifySpec), "id: implement", "id: work", 1)
+				p.parent.WorkflowSpec = []byte(strings.Replace(s, "id: plan", "id: implement", 1))
+			case "type_fallback":
+				p.parent.WorkflowSpec = []byte(strings.Replace(string(fanInVerifySpec), "id: implement", "id: work", 1))
+				p.seedVerdict(fanInHead, "failed")
+			}
+			ctx := t.Context()
+			wantStrict := name == "first"
+			settled, err := p.s.FanInVerifySettled(ctx, p.parent.ID, "main", p.branch)
+			if (err != nil) != wantStrict || settled.Settled == wantStrict {
+				t.Errorf("settled=%+v err=%v%s", settled, err, firstFanInDocHint)
+			}
+			if held := p.s.holdConsolidatedReviewForFanInVerify(ctx, p.runRow(), "main", p.branch, fanInHead); held != (wantStrict || name == "type_fallback") {
+				t.Errorf("D5 held=%t%s", held, firstFanInDocHint)
+			}
+			out := p.s.rebaseMergeCandidateVerify(httptest.NewRequest("POST", "/", nil), p.runRow(), p.branch, "main", fanInHead, "", "", false, false, rebaseRerunRequest{})
+			want := mergeCandidateStateNotRequired
+			if name == "type_fallback" {
+				want = mergeCandidateStateFailed
+			}
+			if wantStrict && out.Refusal == "" || !wantStrict && (out.State != want || out.Refusal != "") {
+				t.Errorf("rebase=%+v%s", out, firstFanInDocHint)
 			}
 		})
 	}

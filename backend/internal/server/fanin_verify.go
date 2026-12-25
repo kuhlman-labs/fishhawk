@@ -84,21 +84,27 @@ func (s *Server) holdConsolidatedReviewForFanInVerify(ctx context.Context, runRo
 		slog.String("run_id", runRow.ID.String()),
 		slog.String("head_sha", headSHA),
 	}
-	decl, err := firstFanInSpec(runRow)
+	command, err := s.fanInVerifyCommand(ctx, runRow)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "consolidated review: cannot determine verify declaration, holding review",
 			append(logAttrs, slog.String("error", err.Error()))...)
 		return true
 	}
-	state, err := s.mergeCandidateVerifyStateForCommand(ctx, runRow, headSHA, fanInCommand(decl))
+	state, err := s.mergeCandidateVerifyStateForCommand(ctx, runRow, headSHA, command)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"consolidated review: merge-candidate verify state unreadable — holding the review (ADR-090 D5, fail-closed)",
 			append(logAttrs, slog.String("error", err.Error()))...)
 		return true
 	}
+	first, _ := ctx.Value(firstFanInRoundKey{}).(*firstFanInRound)
+	// A previous runner-gated push can also classify as not_required.
+	// It cannot vouch for an absent or different repair push.
+	needsPass := first != nil && first.repair && first.pushed != headSHA
 	switch state.State {
-	case mergeCandidateStateNotRequired, mergeCandidateStatePassed:
+	case mergeCandidateStateNotRequired:
+		return needsPass
+	case mergeCandidateStatePassed:
 		return false
 	case mergeCandidateStateFailed:
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
@@ -125,6 +131,9 @@ func (s *Server) holdConsolidatedReviewForFanInVerify(ctx context.Context, runRo
 			HeadSHA: headSHA,
 			Cause:   cause,
 		}, mergeCandidateSystemActor())
+		if needsPass && start != nil && start.State == mergeCandidateStateNotRequired {
+			return true
+		}
 		return s.fanInHoldOnStart(ctx, logAttrs, cause, start, refusal)
 	default:
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
@@ -231,12 +240,42 @@ func firstFanInSpec(r *run.Run) (spec.Stage, error) {
 	if !ok {
 		return spec.Stage{}, &fanInReadError{"missing workflow", nil}
 	}
+	// Match resolveVerifyConfig: prefer the stage ID, then fall back to type.
+	for _, st := range wf.Stages {
+		if st.ID == string(run.StageTypeImplement) {
+			return st, nil
+		}
+	}
 	for _, st := range wf.Stages {
 		if st.Type == spec.StageTypeImplement {
 			return st, nil
 		}
 	}
 	return spec.Stage{}, &fanInReadError{"missing implement declaration", nil}
+}
+
+// Preserve the legacy D4 answer on unusable snapshots outside the
+// never-started parent path. A valid declaration needs no extra reads.
+func (s *Server) fanInVerifyCommand(ctx context.Context, r *run.Run) (string, error) {
+	decl, err := firstFanInSpec(r)
+	if err == nil {
+		return fanInCommand(decl), nil
+	}
+	if first, _ := ctx.Value(firstFanInRoundKey{}).(*firstFanInRound); first != nil {
+		return "", err
+	}
+	if s.cfg.RunRepo == nil || r.DecomposedFrom != nil || r.PullRequestURL == nil {
+		return "", nil
+	}
+	stages, readErr := s.cfg.RunRepo.ListStagesForRun(ctx, r.ID)
+	if readErr != nil {
+		return "", readErr
+	}
+	first, readErr := orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, r, stages)
+	if !first {
+		return "", readErr
+	}
+	return "", err
 }
 
 func fanInCommand(decl spec.Stage) string {
@@ -565,7 +604,11 @@ func (s *Server) FanInVerifySettled(ctx context.Context, runID uuid.UUID, base, 
 			slog.String("live_head_sha", cmp.HeadSHA),
 			slog.String("ledger_head_sha", ledgerHead))
 	}
-	state, err := s.mergeCandidateVerifyState(ctx, runRow, cmp.HeadSHA)
+	command, err := s.fanInVerifyCommand(ctx, runRow)
+	if err != nil {
+		return orchestrator.FanInVerifyAnswer{}, err
+	}
+	state, err := s.mergeCandidateVerifyStateForCommand(ctx, runRow, cmp.HeadSHA, command)
 	if err != nil {
 		return orchestrator.FanInVerifyAnswer{}, fmt.Errorf("fan-in verify: merge-candidate verify state: %w", err)
 	}

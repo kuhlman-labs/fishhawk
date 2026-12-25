@@ -4606,6 +4606,8 @@ func consolidatedImplementStage(stages []*run.Stage) *run.Stage {
 // supplied its head. Only the initial producers carry this marker. Replay
 // inherits the recorded source and base, never a right to wake acceptance.
 type firstFanInRound struct {
+	trigger    int64
+	repair     bool
 	acceptance uuid.UUID
 	pushed     string
 	wake       bool
@@ -4614,8 +4616,9 @@ type firstFanInRound struct {
 
 type firstFanInRoundKey struct{}
 
-// firstFanInRoundFor returns nil for ordinary and already reviewed runs.
-// A read failure or an unfinished repair is a stop, never a delta fallback.
+// firstFanInRoundFor returns a non-nil target only after proving a
+// never-started parent. On a subsequent error callers must defer review.
+// A repair without a matching push must still reach D5 for the live head.
 func (s *Server) firstFanInRoundFor(ctx context.Context, r *run.Run, stageID uuid.UUID) (*firstFanInRound, error) {
 	if r.DecomposedFrom != nil || r.PullRequestURL == nil {
 		return nil, nil
@@ -4626,6 +4629,7 @@ func (s *Server) firstFanInRoundFor(ctx context.Context, r *run.Run, stageID uui
 		// that path if the child lookup positively excludes a parent.
 		children, childErr := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{DecomposedFrom: &r.ID, Limit: 1})
 		if childErr == nil && len(children) == 0 {
+			s.cfg.Logger.WarnContext(ctx, "first repair: stage list unavailable for ordinary run", "run_id", r.ID, "error", err)
 			return nil, nil
 		}
 		return nil, err
@@ -4635,49 +4639,45 @@ func (s *Server) firstFanInRoundFor(ctx context.Context, r *run.Run, stageID uui
 		return nil, err
 	}
 	impl, acc := run.FirstFanInStages(stages)
+	target := &firstFanInRound{acceptance: acc.ID}
 	if impl.ID != stageID || impl.State != run.StageStateSucceeded {
-		return nil, errors.New("first consolidated review awaits succeeded implement")
+		return target, errors.New("first consolidated review awaits succeeded implement")
 	}
 	rows, err := s.cfg.AuditRepo.ListForRun(ctx, r.ID)
 	if err != nil {
-		return nil, err
+		return target, err
 	}
 	recovering, failed := firstFanInHistory(rows, impl, acc, orchestrator.ConsolidatedBranch(r.ID))
-	target := &firstFanInRound{acceptance: acc.ID}
 	// As in FanInRecovery, a move off the initial failed head also counts.
 	// D5 below still has to release the actual comparison before any append.
 	target.wake = acc.State == run.StageStatePending && (recovering || failed != "")
 	if target.wake {
 		_, reopened, err := s.latestAcceptanceEpisodeRestartSeq(ctx, r.ID, acc.ID)
 		if err != nil {
-			return nil, err
+			return target, err
 		}
 		target.wake = !reopened
 	}
 	// Use the latest pass only. A pre-push trace or a failed push append
 	// must not borrow a previous pass's report.
-	var repair bool
 	for _, e := range rows {
 		if e.StageID == nil || *e.StageID != stageID {
 			continue
 		}
 		switch e.Category {
 		case CategoryStageFixupTriggered:
-			repair, target.pushed = true, ""
+			target.trigger, target.repair, target.pushed = e.Sequence, true, ""
 		case CategoryStageMergeCandidateVerifyTriggered:
-			repair, target.pushed = false, ""
+			target.trigger, target.repair, target.pushed = e.Sequence, false, ""
 		case "fixup_pushed":
 			var push struct {
 				Head string `json:"head_sha"`
 			}
-			if json.Unmarshal(e.Payload, &push) != nil || push.Head == "" || !repair {
-				return nil, errors.New("unproven first repair push")
+			if json.Unmarshal(e.Payload, &push) != nil || push.Head == "" || !target.repair {
+				return target, errors.New("unproven first repair push")
 			}
 			target.pushed = push.Head
 		}
-	}
-	if repair && target.pushed == "" {
-		return nil, errors.New("first consolidated review awaits fixup_pushed")
 	}
 	return target, nil
 }
@@ -4685,19 +4685,29 @@ func (s *Server) firstFanInRoundFor(ctx context.Context, r *run.Run, stageID uui
 // firstRepairTrace consumes only the first-round path. A legacy raw trace
 // can supply gate evidence but never the head, base or patch.
 func (s *Server) firstRepairTrace(ctx context.Context, runID, stageID uuid.UUID, body []byte) bool {
+	warn := func(cause any) {
+		s.cfg.Logger.WarnContext(ctx, "trace upload: first repair review deferred", "run_id", runID, "stage_id", stageID, "cause", cause)
+	}
 	r, err := s.cfg.RunRepo.GetRun(ctx, runID)
 	if err != nil {
-		return true
+		warn(err)
+		return false
 	}
 	target, err := s.firstFanInRoundFor(ctx, r, stageID)
-	if err != nil || target == nil {
-		return err != nil
+	if err != nil {
+		warn(err)
+		return target != nil
+	}
+	if target == nil {
+		return false
 	}
 	if target.pushed == "" {
+		warn("missing fixup_pushed")
 		return true
 	}
 	c, scope, repo, reason := s.forgeCompareFor(r)
 	if reason != "" {
+		warn(reason)
 		return true
 	}
 	if ev, err := bundle.ExtractGateEvidence(body); err == nil {
@@ -4705,7 +4715,9 @@ func (s *Server) firstRepairTrace(ctx context.Context, runID, stageID uuid.UUID,
 		target.evidence = gateEvidenceForReview(ev, folded)
 	}
 	ctx = context.WithValue(ctx, firstFanInRoundKey{}, target)
-	_, _ = s.runConsolidatedReviewRound(ctx, r, stageID, "", "", c, scope, repo)
+	if slug, _ := s.runConsolidatedReviewRound(ctx, r, stageID, "", "", c, scope, repo); slug != "" {
+		warn(slug)
+	}
 	return true
 }
 
@@ -4740,6 +4752,7 @@ func (s *Server) runConsolidatedReviewRound(ctx context.Context, runRow *run.Run
 	if first != nil {
 		base, cerr = s.resolveRunDefaultBranch(ctx, runRow)
 		if cerr != nil || base == "" {
+			s.cfg.Logger.WarnContext(ctx, "consolidated review: default branch unavailable", "run_id", parentRunID, "error", cerr)
 			return redispatchSlugCompareFailed, ""
 		}
 		head = orchestrator.ConsolidatedBranch(parentRunID)
@@ -4760,9 +4773,6 @@ func (s *Server) runConsolidatedReviewRound(ctx context.Context, runRow *run.Run
 	var cmp *forge.ComparePatchResult
 	if first != nil {
 		cmp, cerr = firstFanInCompare(ctx, comparer, scope, repo, base, head)
-		if cerr == nil && first.pushed != "" && cmp.HeadSHA != first.pushed {
-			cerr = errors.New("consolidated tip differs from fixup_pushed")
-		}
 	} else {
 		cmp, cerr = comparer.ComparePatch(ctx, scope, repo, base, head)
 	}
@@ -6104,13 +6114,13 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	reviewDispatchMu.Lock()
 	if first != nil {
 		// The other producer can win for any head while we build the
-		// prompt. Recheck the live run, ordered stages and pushed head.
+		// prompt. Even a failed reopen supersedes the prior comparison.
 		current, err := s.cfg.RunRepo.GetRun(ctx, runID)
 		var fresh *firstFanInRound
 		if err == nil {
 			fresh, err = s.firstFanInRoundFor(ctx, current, stageID)
 		}
-		if err != nil || fresh == nil || fresh.acceptance != first.acceptance || fresh.pushed != first.pushed {
+		if err != nil || fresh == nil || fresh.acceptance != first.acceptance || fresh.pushed != first.pushed || fresh.trigger != first.trigger {
 			reviewDispatchMu.Unlock()
 			treeCleanup()
 			return reviewDispatchOutcome{}

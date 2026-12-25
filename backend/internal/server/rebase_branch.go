@@ -795,7 +795,7 @@ func (s *Server) advanceRunBranch(ctx context.Context, runRow *run.Run,
 		republished, pubErr := s.recomputeAndPublishAuditCompleteAtHead(ctx, runID, out.NewHeadSHA)
 		out.AuditCheckRepublished = republished
 		if pubErr != nil {
-			out.AuditCheckRepublishWarning = "the base advance is recorded and durable, but re-posting the fishhawk_audit_complete check at the new head failed; the required check may be absent from the merge head — re-invoke fishhawk_rebase_run_branch to retry the re-post: " + pubErr.Error()
+			out.AuditCheckRepublishWarning = "the base advance is recorded and durable, but re-posting the fishhawk_audit_complete check at the new head failed; the required check may be absent from the merge head — re-invoke fishhawk_rebase_run_branch to retry the re-post."
 		}
 	}
 
@@ -926,11 +926,13 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 		// shadow).
 		defer s.scheduleMergeCandidateTransferShadow(req)
 	}
-	decl, err := firstFanInSpec(runRow)
-	if err != nil {
-		return rebaseMergeCandidateFields{Refusal: err.Error() + "; restore the pinned workflow and retry rebase-branch"}
+	failure := func(op string, err error) string {
+		return s.rebaseVerifyFailure(ctx, runRow.ID, op, err)
 	}
-	command := fanInCommand(decl)
+	command, err := s.fanInVerifyCommand(ctx, runRow)
+	if err != nil {
+		return rebaseMergeCandidateFields{Refusal: failure("cannot determine verify declaration", err) + "; restore the pinned workflow and retry rebase-branch"}
+	}
 	if command == "" {
 		return rebaseMergeCandidateFields{State: mergeCandidateStateNotRequired}
 	}
@@ -944,8 +946,8 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 		head = priorHead
 		st, err = s.mergeCandidateVerifyStateForCommand(ctx, runRow, head, command)
 		if err != nil {
-			return rebaseMergeCandidateFields{Refusal: "the merge-candidate verify state of " + head +
-				" could not be read (" + err.Error() + "), so no pass was triggered; re-invoke fishhawk_rebase_run_branch to retry"}
+			return rebaseMergeCandidateFields{Refusal: failure("the merge-candidate verify state could not be read", err) +
+				", so no pass was triggered; re-invoke fishhawk_rebase_run_branch to retry"}
 		}
 		rerunAttempted = rerun.Requested && st.State == mergeCandidateStateFailed
 		if st.State == mergeCandidateStateInFlight {
@@ -962,7 +964,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 	p := mergeCandidateVerifyParams{Branch: branch, BaseRef: baseRef, HeadSHA: head, Cause: st.Cause}
 	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runRow.ID)
 	if err != nil {
-		return rebaseVerifyRefused(st.State, "read stages: "+err.Error())
+		return rebaseVerifyRefused(st.State, failure("stages read failed", err))
 	}
 	impl := consolidatedImplementStage(stages)
 	if rerunAttempted && impl != nil && (impl.State == run.StageStatePending || impl.State == run.StageStateAwaitingHostDispatch) {
@@ -970,7 +972,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 	}
 	acc, err := s.firstRebaseAcceptance(ctx, runRow, stages)
 	if err != nil {
-		return rebaseVerifyRefused(st.State, err.Error())
+		return rebaseVerifyRefused(st.State, failure("first review proof unavailable: child lookup failed or review history unreadable", err))
 	}
 	if acc != nil {
 		p.Cause = mergeCandidateCauseFanIn
@@ -990,7 +992,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 		current, err := s.mergeCandidateVerifyStateForCommand(prep.ctx, prep.run, head, command)
 		if err != nil {
 			prep.release()
-			return rebaseVerifyRefused(st.State, err.Error())
+			return rebaseVerifyRefused(st.State, failure("verify state read failed", err))
 		}
 		if current.State != mergeCandidateStateUnverified {
 			prep.release()
@@ -1002,7 +1004,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 			// original unmarked context, only on a plain confirmed retry.
 			if settled(current.State) && !mergePerformed && !rerun.Requested && s.cfg.Orchestrator != nil {
 				if _, err := s.cfg.Orchestrator.Advance(ctx, runRow.ID); err != nil {
-					out.Refusal = "verify settled but advancing the first review failed: " + err.Error() + "; retry plain rebase-branch"
+					out.Refusal = failure("verify settled but advancing the first review failed", err) + "; retry plain rebase-branch"
 				}
 			}
 			return out
@@ -1019,7 +1021,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 			slog.String("run_id", runRow.ID.String()),
 			slog.String("head_sha", head),
 			slog.String("reason", refusal.Reason))
-		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Refusal: refusal.Reason}
+		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Refusal: "the verify pass could not be started or its admission could not be written; check run status and retry fishhawk_rebase_run_branch"}
 	}
 	if start.State == mergeCandidateStateNotQueued {
 		return s.rebaseNotQueuedFields(ctx, runRow, head, false)
@@ -1059,25 +1061,43 @@ func (s *Server) firstRebaseAcceptance(ctx context.Context, r *run.Run, stages [
 	return acc, nil
 }
 
+// Keep store and forge diagnostics in the log. fanInReadError carries
+// a server-defined operation separately from its wrapped cause.
+func (s *Server) rebaseVerifyFailure(ctx context.Context, id uuid.UUID, op string, err error) string {
+	var read *fanInReadError
+	if errors.As(err, &read) {
+		op = read.op
+	}
+	s.cfg.Logger.WarnContext(ctx, "branch rebase: verify admission failed", "run_id", id, "operation", op, "error", err)
+	return op
+}
+
 // Keep the chosen route fixed across fence acquisition. A review start
 // invalidates a first-round route even when the head has not moved.
 func (s *Server) validateRebaseRoute(prep *mergeCandidatePreparation, acc *run.Stage, p mergeCandidateVerifyParams, command string) error {
 	fresh, err := s.firstRebaseAcceptance(prep.ctx, prep.run, prep.stages)
 	if err != nil {
-		return err
+		return errors.New(s.rebaseVerifyFailure(prep.ctx, prep.run.ID, "first review proof unavailable", err))
 	}
 	if (acc == nil) != (fresh == nil) {
 		return errors.New("first review or stage layout changed during admission")
 	}
+	// The initial snapshot had a command. Losing it under the fences
+	// invalidates admission even on the ordinary route.
 	decl, err := firstFanInSpec(prep.run)
 	if err != nil {
-		return err
+		return errors.New(s.rebaseVerifyFailure(prep.ctx, prep.run.ID, "verify command changed or missing", err))
 	}
 	if command == "" || fanInCommand(decl) != command {
 		return errors.New("verify command changed or missing")
 	}
 	if acc != nil {
-		return s.validateFirstFanInTip(prep.ctx, prep.run, p)
+		err := s.validateFirstFanInTip(prep.ctx, prep.run, p)
+		var read *fanInReadError
+		if errors.As(err, &read) {
+			return errors.New(s.rebaseVerifyFailure(prep.ctx, prep.run.ID, read.op, err))
+		}
+		return err
 	}
 	return nil
 }
@@ -1102,7 +1122,7 @@ func (s *Server) validateRerunPR(prep *mergeCandidatePreparation, original *run.
 	}
 	pr, err := s.cfg.GitHub.GetPullRequest(prep.ctx, forge.FromGitHubInstallationID(*r.InstallationID), repo, number)
 	if err != nil {
-		return fmt.Errorf("re-read tracked pull request: %w", err)
+		return errors.New(s.rebaseVerifyFailure(prep.ctx, r.ID, "could not re-read tracked pull request", err))
 	}
 	if pr == nil || pr.HeadSHA != p.HeadSHA || pr.HeadRef != p.Branch || pr.BaseRef != p.BaseRef {
 		return errors.New("tracked pull request head, branch or base changed")
@@ -1113,9 +1133,13 @@ func (s *Server) validateRerunPR(prep *mergeCandidatePreparation, original *run.
 // Match serializeMergeCandidateVerifyPass: an active entry re-anchors
 // without a new eligibility decision. A different run may hold the line.
 func (s *Server) previewRerunQueueAdmission(ctx context.Context, r *run.Run, head string) error {
+	return s.checkRerunQueueAdmission(ctx, r, head, "queued repair: active queue lookup failed")
+}
+
+func (s *Server) checkRerunQueueAdmission(ctx context.Context, r *run.Run, head, readFailure string) error {
 	active, err := s.mergeCandidateQueueForRun(ctx, r.ID)
 	if err != nil {
-		return fmt.Errorf("read merge-candidate queue: %w", err)
+		return errors.New(s.rebaseVerifyFailure(ctx, r.ID, readFailure, err))
 	}
 	if active == nil {
 		if elig := s.mergeQueueAdmissionEligibility(ctx, r, head); !elig.Eligible {
@@ -1131,22 +1155,25 @@ func (s *Server) previewRerunStart(prep *mergeCandidatePreparation, first bool, 
 	ctx, r := prep.ctx, prep.run
 	live, err := s.liveMergeCandidateTrigger(ctx, r.ID, prep.impl.ID)
 	if err != nil {
-		return fmt.Errorf("read outstanding verify pass: %w", err)
+		return errors.New(s.rebaseVerifyFailure(ctx, r.ID, "could not read outstanding verify pass", err))
 	}
 	if live != nil {
 		return errors.New("an outstanding verify pass must settle first")
 	}
 	// #4785 alone permits an initial start, never an early operator void.
 	if _, _, err := s.previewMergeCandidateVerify(ctx, prep.impl.ID, first, false); err != nil {
-		return err
+		if errors.Is(err, run.ErrFixupNotApplicable) {
+			return err
+		}
+		return errors.New(s.rebaseVerifyFailure(ctx, r.ID, "verify admission preview failed", err))
 	}
 	if s.mergeCandidateQueueRoutes(p, actor) {
-		return s.previewRerunQueueAdmission(ctx, r, p.HeadSHA)
+		return s.checkRerunQueueAdmission(ctx, r, p.HeadSHA, "verify retry: merge queue read failed")
 	}
 	if p.Cause != mergeCandidateCauseFanIn {
 		window, err := s.mergeWindowStandsFor(ctx, mergequeue.Base{AccountID: r.AccountID, Repo: r.Repo, BaseRef: p.BaseRef})
 		if err != nil {
-			return fmt.Errorf("check standing merge window: %w", err)
+			return errors.New(s.rebaseVerifyFailure(ctx, r.ID, "standing merge window lookup failed", err))
 		}
 		if window != nil {
 			return fmt.Errorf("wait for standing merge window %s on %s to close", window.ID, p.BaseRef)
@@ -1187,14 +1214,14 @@ func (s *Server) rebaseRerunFailedMergeCandidateVerify(ctx context.Context, runR
 	}
 	current, err := s.mergeCandidateVerifyStateForCommand(ctx, prep.run, head, command)
 	if err != nil {
-		return refuse("re-read verify state: " + err.Error())
+		return refuse(s.rebaseVerifyFailure(ctx, runRow.ID, "could not re-read verify state", err))
 	}
 	if current.State != mergeCandidateStateFailed || current.Cause != st.Cause || current.VerdictSequence != st.VerdictSequence {
 		return rebaseVerifyRefused(current.State, "the failure or classification changed before admission")
 	}
 	_, failed, err := s.newestRecordedVerdict(ctx, runRow.ID, head)
 	if err != nil {
-		return refuse("read failed verdict: " + err.Error())
+		return refuse(s.rebaseVerifyFailure(ctx, runRow.ID, "could not read failed verdict", err))
 	}
 	if !validMergeCandidateCause(failed.Cause) || failed.Cause == mergeCandidateCauseTrainCandidate {
 		return refuse("invalid depth-one failed verdict cause")
@@ -1203,8 +1230,11 @@ func (s *Server) rebaseRerunFailedMergeCandidateVerify(ctx context.Context, runR
 		return refuse(err.Error())
 	}
 	if err := s.checkedVerifyVoid(ctx, runRow.ID, prep.impl.ID, head, st.VerdictSequence, actor, reason); err != nil {
-		return refuse("voiding the failed merge-candidate verdict for " + head + " failed (" + err.Error() +
-			"); no pass was started; check whether the head is still failed")
+		why := "voiding the failed merge-candidate verdict failed"
+		if errors.Is(err, errMergeCandidateVoidNotFailed) {
+			why += ": failed sequence or implement stage changed"
+		}
+		return refuse(s.rebaseVerifyFailure(ctx, runRow.ID, why, err) + "; no pass was started; check whether the head is still failed")
 	}
 	start, refusal := s.startMergeCandidateVerifyPass(ctx, runRow.ID, p, actor)
 	if refusal != nil {
@@ -1215,8 +1245,8 @@ func (s *Server) rebaseRerunFailedMergeCandidateVerify(ctx context.Context, runR
 			slog.String("reason", refusal.Reason))
 		// The atomic barrier's "nothing was written" applies only to
 		// the trigger transaction. The operator void already committed.
-		why := refusal.Reason
-		if strings.HasPrefix(why, mergeWindowReasonBarrier) {
+		why := "the verify pass could not be started"
+		if strings.HasPrefix(refusal.Reason, mergeWindowReasonBarrier) {
 			why = mergeWindowReasonBarrier + ": wait for the merge window to close"
 		}
 		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Rerun: true,
@@ -1541,7 +1571,7 @@ func (s *Server) writeRebaseLineageAttribution(ctx context.Context, actor mergeC
 		// The merge already happened, so this does not unwind the response —
 		// but it is NOT reported as a clean success either.
 		appendWarning := "the base merge SUCCEEDED, but persisting the operator_commit_vouched lineage attribution for " + sha +
-			" FAILED (" + err.Error() + "), so the ADR-035 ledger still classifies the merge commit as FOREIGN and the run stays wedged." + rebaseVouchRequiredNote
+			" FAILED, so the ADR-035 ledger still classifies the merge commit as FOREIGN and the run stays wedged." + rebaseVouchRequiredNote
 		if warning != "" {
 			return warning + " " + appendWarning
 		}

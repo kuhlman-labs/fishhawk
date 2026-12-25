@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -774,12 +775,21 @@ func TestRerunReview_FirstFanInUnconfirmedTrigger(t *testing.T) {
 	}
 }
 
+type failedFanInReopen struct{ *fanInRepo }
+
+func (r failedFanInReopen) TransitionStage(ctx context.Context, id uuid.UUID, to run.StageState, c *run.StageCompletion) (*run.Stage, error) {
+	if to == run.StageStatePending {
+		return nil, fmt.Errorf("injected reopen failure")
+	}
+	return r.fanInRepo.TransitionStage(ctx, id, to, c)
+}
+
 // Pause A either at the start append (inside the dispatch lock) or at
 // its verdict read (before that lock). B must never coexist with a stale
 // first start while implement is reopened.
 func TestFanInRecovery_ConcurrentFirstStart(t *testing.T) {
 	for _, route := range []string{"rebase", "D5"} {
-		for _, winner := range []string{"review", "verify"} {
+		for _, winner := range []string{"review", "verify", "failed_reopen"} {
 			t.Run(route+"/"+winner, func(t *testing.T) {
 				p := newRecoveryParent(t, specRerunFanInAdvisory)
 				p.seedRetry("passed")
@@ -793,12 +803,15 @@ func TestFanInRecovery_ConcurrentFirstStart(t *testing.T) {
 					if stageAdmissionHeldBy(ctx, p.impl.ID) {
 						signal()
 					}
-					if winner == "verify" && ctx.Value(reviewKey{}) != nil {
+					if winner != "review" && ctx.Value(reviewKey{}) != nil {
 						b.once.Do(func() { close(b.reached) })
 						<-b.release
 					}
 				}
 				p.s.cfg.AuditRepo = b
+				if winner == "failed_reopen" {
+					p.s.cfg.RunRepo = failedFanInReopen{p.rr}
+				}
 				p.s.DispatchConsolidatedReview(context.WithValue(t.Context(), reviewKey{}, true), p.parent.ID, "main", p.branch)
 				await := func(ch <-chan struct{}) {
 					t.Helper()
@@ -843,11 +856,129 @@ func TestFanInRecovery_ConcurrentFirstStart(t *testing.T) {
 					p.reviewed(fanInHead)
 					return
 				}
+				if winner == "failed_reopen" {
+					v := p.verdicts()
+					last := v[len(v)-1]
+					if last.HeadSHA != mcvOtherHead || last.Result != "not_executed" || !strings.Contains(last.Reason, "injected reopen failure") ||
+						p.state(p.impl.ID) != run.StageStateSucceeded || p.count("implement_review_started") != 0 {
+						t.Fatalf("after failed reopen: last=%+v starts=%d%s", last, p.count("implement_review_started"), firstFanInDocHint)
+					}
+					p.held("unverified")
+					return
+				}
 				if len(writes) != 1 || writes[0].Category != CategoryStageMergeCandidateVerifyTriggered || p.state(p.impl.ID) != run.StageStatePending {
 					t.Fatalf("missing verify for the new head: %v", deltaCategories(writes))
 				}
 				p.held("dispatch the parent implement")
 			})
 		}
+	}
+}
+
+func (f *fanInFixture) assertLiveTipVerify(head string) {
+	f.t.Helper()
+	rows := mcvTriggerRows(f.au)
+	var tr mergeCandidateVerifyTrigger
+	if len(rows) != 2 || json.Unmarshal(rows[1].Payload, &tr) != nil || tr.ExpectedHeadSHA != head ||
+		tr.Cause != mergeCandidateCauseFanIn || f.state(f.impl.ID) != run.StageStatePending ||
+		len(f.reviewerPrompts()) != 0 || f.count("implement_review_started") != 0 {
+		f.t.Fatalf("before live tip passed: triggers=%d latest=%+v starts=%d%s", len(rows), tr, f.count("implement_review_started"), firstFanInDocHint)
+	}
+}
+
+func TestFanInRecovery_RepairLiveTip(t *testing.T) {
+	for _, name := range []string{"delivered_nothing", "failed_before_push", "moved_after_push", "unrelated_runner_head"} {
+		t.Run(name, func(t *testing.T) {
+			p := newRecoveryParent(t, specRerunFanInAdvisory)
+			p.seedRepair()
+			switch name {
+			case "delivered_nothing":
+				p.appendRow(&p.impl.ID, CategoryStageFixupRecovered, map[string]any{"delivered_nothing": true, "restored_state": "succeeded"})
+			case "failed_before_push":
+				p.appendRow(&p.impl.ID, CategoryStageFixupRecovered, map[string]any{"source_failure_category": "C", "restored_state": "succeeded"})
+			case "moved_after_push":
+				p.appendRow(&p.impl.ID, CategoryFixupPushed, map[string]string{"head_sha": repairedHead})
+			case "unrelated_runner_head":
+				p.appendRow(&p.impl.ID, "pull_request_opened", map[string]string{"head_sha": mcvOtherHead})
+			}
+			p.move(mcvOtherHead)
+			p.dispatch()
+			if name == "unrelated_runner_head" {
+				if p.count("implement_review_started") != 0 || len(p.reviewerPrompts()) != 0 {
+					t.Fatal("reviewed an unrelated runner head" + firstFanInDocHint)
+				}
+				return
+			}
+			p.assertLiveTipVerify(mcvOtherHead)
+			p.impl.State = run.StageStateRunning
+			p.report("passed", mcvOtherHead)
+			p.reviewed(mcvOtherHead)
+		})
+	}
+}
+
+func TestFanInRecovery_RebaseReadRefusal(t *testing.T) {
+	for _, name := range []string{"stage", "verdict", "forge"} {
+		t.Run(name, func(t *testing.T) {
+			p := newRecoveryParent(t, specRerunFanInAdvisory)
+			var logs strings.Builder
+			p.s.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			private := "private stage fault"
+			switch name {
+			case "stage":
+				p.s.cfg.RunRepo = firstFanInStageFault{p.rr}
+			case "forge":
+				p.recordingForge(false, "compare")
+				private = "private compare error"
+			default:
+				p.au.listByCategoryErrCategory = CategoryMergeCandidateVerified
+				private = "injected ListForRunByCategory error"
+			}
+			w := postRebaseBranch(t, p.s, p.parent.ID, rebaseBranchRequest{Confirm: true}, withRebaseOperator)
+			out := decodeRebase(t, w)
+			if w.Code != 200 || out.MergeCandidateVerifyRefusal == "" || strings.Contains(w.Body.String(), private) || !strings.Contains(logs.String(), private) {
+				t.Fatalf("want static refusal and logged cause: %d %s logs=%s", w.Code, w.Body, logs.String())
+			}
+		})
+	}
+}
+
+type fanInNotifyProbe struct {
+	pageClassRecorder
+	unlocked bool
+}
+
+func (p *fanInNotifyProbe) NotifyStatusUpdateForRun(context.Context, uuid.UUID) error {
+	p.unlocked = reviewDispatchMu.TryLock()
+	if p.unlocked {
+		reviewDispatchMu.Unlock()
+	}
+	return nil
+}
+
+func TestFanInRecovery_NotifyAfterUnlock(t *testing.T) {
+	p := newRecoveryParent(t, specRerunFanInAdvisory)
+	probe := &fanInNotifyProbe{}
+	p.s.issueNotifier = probe
+	p.s.holdConsolidatedReviewForFanInVerify(t.Context(), p.runRow(), "main", p.branch, fanInHead)
+	if !probe.unlocked || p.state(p.impl.ID) != run.StageStatePending {
+		t.Fatal("verify notification missing or under reviewDispatchMu" + firstFanInDocHint)
+	}
+}
+
+func TestFanInRecovery_RepairCommandLostAtStart(t *testing.T) {
+	p := newRecoveryParent(t, specRerunFanInAdvisory)
+	p.seedRepair()
+	p.move(mcvOtherHead)
+	r := *p.runRow()
+	first, err := p.s.firstFanInRoundFor(t.Context(), &r, p.impl.ID)
+	if err != nil || first == nil {
+		t.Fatalf("first round proof: %v, %v", first, err)
+	}
+	// D5 sees a command, but the fenced start sees no command.
+	p.parent.WorkflowSpec = []byte(mcvNoVerifySpecYAML)
+	ctx := context.WithValue(t.Context(), firstFanInRoundKey{}, first)
+	if !p.s.holdConsolidatedReviewForFanInVerify(ctx, &r, "main", p.branch, mcvOtherHead) {
+		t.Fatal("a vanished verify command released an unpushed tip" + firstFanInDocHint)
 	}
 }

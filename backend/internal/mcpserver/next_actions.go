@@ -5036,17 +5036,10 @@ func firstFanInEvidenceFor(recent []AuditEntry, stageID string) firstFanInEviden
 	return e
 }
 
-func (e firstFanInEvidence) unusedRepair(recent []AuditEntry) bool {
-	if e.repair || e.decomposed <= 0 || e.decomposed >= e.verdict.Sequence {
-		return false
-	}
-	seen := make(map[int64]bool)
-	for _, row := range recent {
-		if row.Sequence >= e.decomposed && row.Sequence <= e.verdict.Sequence {
-			seen[row.Sequence] = true
-		}
-	}
-	return int64(len(seen)) == e.verdict.Sequence-e.decomposed+1
+// Recent rows are the newest N for this run. Audit sequences are global,
+// so sequence gaps do not indicate missing rows for this run.
+func (e firstFanInEvidence) unusedRepair() bool {
+	return !e.repair && e.decomposed > 0 && e.decomposed < e.verdict.Sequence
 }
 
 func foldFirstFanInRecovery(run *Run, stages []Stage, recent []AuditEntry, na *NextActions) {
@@ -5060,24 +5053,54 @@ func foldFirstFanInRecovery(run *Run, stages []Stage, recent []AuditEntry, na *N
 	if e.started || (rr != nil && rr.QueuedFixupSequence > 0) {
 		return
 	}
-	if st == nil && e.decomposed == 0 && e.verdict == nil && rr == nil {
+	if st == nil && e.decomposed == 0 {
 		return // ordinary #5298 guidance
 	}
 
-	// Both callers can already carry a flagged retry or a generic review
-	// suggestion. Keep the poll and unrelated advisories, then add only
-	// remedies supported by this snapshot.
+	// A missing compare or verdict does not disprove the generic advisory
+	// route. Replace it only with a concrete remedy or a known refusal.
+	var remedies NextActions
+	blocked := run.AllStop != nil || run.AllStopUnavailable || run.PullRequestURL == nil || *run.PullRequestURL == "" ||
+		(run.Forge != "" && run.Forge != "github")
+	if !blocked && impl.ID != "" && st != nil && st.HeadSHA != "" {
+		firstFanInRemedies(run, stages, impl, e, &remedies)
+	}
+	gating := slices.ContainsFunc(run.ReviewAuthority, func(a RunReviewAuthority) bool {
+		return a.StageType == "implement" && a.Authority == "gating"
+	})
+	failed := e.verdict != nil && e.verdict.Sequence > e.changed && st != nil &&
+		acceptancePayloadString(e.verdict.Payload, "head_sha") == st.HeadSHA && acceptancePayloadString(e.verdict.Payload, "result") == "failed"
+	// Only conflicting evidence invalidates the server's flagged retry.
+	// A missing verdict or an unavailable compare alone proves nothing.
+	v := e.verdict
+	invalidRetry := rr != nil && (rr.HeadSHA == "" || rr.FailedSequence <= e.changed ||
+		(st != nil && st.HeadSHA != "" && rr.HeadSHA != st.HeadSHA) ||
+		(v != nil && (v.Sequence != rr.FailedSequence || acceptancePayloadString(v.Payload, "result") != "failed" ||
+			acceptancePayloadString(v.Payload, "head_sha") != rr.HeadSHA || acceptancePayloadString(v.Payload, "cause") != rr.Cause)))
+	replace := blocked || len(remedies.Actions) > 0
 	na.Actions = slices.DeleteFunc(na.Actions, func(a SuggestedAction) bool {
 		switch a.Action {
-		case "fishhawk_rebase_run_branch", "fishhawk_rerun_review", "fishhawk_fixup_stage", "fishhawk_dispatch_stage":
-			return true
+		case "fishhawk_rerun_review":
+			return replace || gating || failed
+		case "fishhawk_rebase_run_branch":
+			return replace || (a.Params["rerun_failed_verify"] == "true" && invalidRetry)
+		case "fishhawk_fixup_stage", "fishhawk_dispatch_stage":
+			return replace
 		}
 		return false
 	})
-	if impl.ID == "" || st == nil || st.HeadSHA == "" || run.PullRequestURL == nil || *run.PullRequestURL == "" ||
-		run.AllStop != nil || run.AllStopUnavailable || (run.Forge != "" && run.Forge != "github") {
-		return
+	na.Actions = append(na.Actions, remedies.Actions...)
+	if rr != nil && rr.Cause == mergeCandidateCauseFanIn && e.decomposed == 0 && !e.repair {
+		for i := range na.Actions {
+			if na.Actions[i].Params["rerun_failed_verify"] == "true" {
+				na.Actions[i].Reason += " To check for an unused repair, re-read fishhawk_get_run_status with a larger audit_limit to include plan_decomposed."
+			}
+		}
 	}
+}
+
+func firstFanInRemedies(run *Run, stages []Stage, impl *Stage, e firstFanInEvidence, na *NextActions) {
+	st, rr := run.MergeCandidateStaleness, run.MergeCandidateRerun
 	var layout []*runpkg.Stage
 	for _, stage := range stages {
 		if stage.RunID != run.ID {
@@ -5096,6 +5119,12 @@ func foldFirstFanInRecovery(run *Run, stages []Stage, recent []AuditEntry, na *N
 		return
 	}
 	v := e.verdict
+	// The server checks the full chain. A failure older than the window
+	// still supports the flagged retry, but cannot prove a repair budget.
+	if st.State == "fresh" && v == nil && rr != nil && rr.HeadSHA == st.HeadSHA && rr.FailedSequence > e.changed {
+		foldMergeCandidateRerunAlternative(run, na)
+		return
+	}
 	if st.State != "fresh" || v == nil || v.Sequence <= e.changed || acceptancePayloadString(v.Payload, "head_sha") != st.HeadSHA {
 		return
 	}
@@ -5106,7 +5135,7 @@ func foldFirstFanInRecovery(run *Run, stages []Stage, recent []AuditEntry, na *N
 			return
 		}
 		foldMergeCandidateRerunAlternative(run, na)
-		if cause == mergeCandidateCauseFanIn && e.unusedRepair(recent) {
+		if cause == mergeCandidateCauseFanIn && e.unusedRepair() {
 			na.Actions = append(na.Actions, SuggestedAction{
 				Action: "fishhawk_fixup_stage", Params: map[string]string{"stage_id": impl.ID, "operator_concern": "<describe the required change>"},
 				Precondition: "A non-agent operator credential is required. Confirm a real fan_in failure at " + st.HeadSHA + " and remaining repair budget. Do not delegate.",

@@ -783,6 +783,24 @@ func TestAdvanceStageAfterTrace_PlanStage_NoArtifact_StaysRunning(t *testing.T) 
 	})
 }
 
+func TestShipTrace_OrdinaryFirstRepairReadFault(t *testing.T) {
+	s, sf, _, _ := newTraceServer(t)
+	rr := newApprovalRunRepo()
+	stage := rr.seedGatelessStage(run.StageStateDispatched)
+	s.cfg.RunRepo = failingGetRunRepo{rr}
+	var logs strings.Builder
+	s.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	priv, _ := sf.issue(t, stage.RunID)
+	raw := implementDiffBundleWithGateEvidence(t, []map[string]string{{"path": "ordinary.go", "status": "M"}})
+	w := shipRequest(t, s, stage.RunID, stage.ID, "raw", priv, raw, "")
+	if w.Code != http.StatusAccepted || rr.stages[stage.ID].State != run.StageStateSucceeded {
+		t.Fatalf("trace returned %d, stage=%s: %s%s", w.Code, rr.stages[stage.ID].State, w.Body, firstFanInDocHint)
+	}
+	if !strings.Contains(logs.String(), "first repair") || !strings.Contains(logs.String(), "run read fault") {
+		t.Errorf("missing first repair read warning: %s", logs.String())
+	}
+}
+
 func TestShipTrace_GatelessStage_TransitionsStraightToSucceeded(t *testing.T) {
 	// Implement stages have no approval gate per workflows.yaml.
 	// The trace upload handler must walk dispatched → running →
@@ -18751,10 +18769,14 @@ func TestFirstFanInReview_FullDiff(t *testing.T) {
 			switch name {
 			case "raw_run_error":
 				f.s.cfg.RunRepo = failingGetRunRepo{f.rr}
-				if !f.s.firstRepairTrace(ctx, id, sid, nil) {
-					t.Fatal("run read error allowed a WIP fallback")
+				if f.s.firstRepairTrace(ctx, id, sid, nil) {
+					t.Fatal("unclassified run read error consumed the trace")
 				}
 				f.s.cfg.RunRepo = f.rr
+				f.s.cfg.AuditRepo = firstFanInAuditFault{f.au}
+				if !f.s.firstRepairTrace(ctx, id, sid, nil) {
+					t.Fatal("proven first-round parent fell through on a history fault")
+				}
 			case "wrong_report":
 				f.s.maybeBackstopFixupReReview(ctx, id, f.impl, mcvOtherHead, repairPriorHead)
 			case "trace_eligible", "prepush_trace", "raw_without_push", "raw_without_forge":
@@ -18808,7 +18830,10 @@ func TestFirstFanInReview_FullDiff(t *testing.T) {
 					t.Fatalf("competing start on another head: %d prompts %d starts", len(calls), len(starts))
 				}
 				return
-			case "prepush_trace", "unresolved_base", "compare_failure", "changed_push_head", "missing_history", "unresolved_ref",
+			case "changed_push_head":
+				f.assertLiveTipVerify(mcvOtherHead)
+				return
+			case "prepush_trace", "unresolved_base", "compare_failure", "missing_history", "unresolved_ref",
 				"history_fault", "bad_push", "wrong_report", "missing_forge", "unreadable_stages", "raw_without_push", "raw_without_forge",
 				"raw_run_error", "push_replaced", "restart_read_error":
 				if len(calls) != 0 || len(starts) != 0 || f.count(CategoryStageMergeCandidateVerifyTriggered) != 1 {

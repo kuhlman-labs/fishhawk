@@ -1501,16 +1501,20 @@ an ordinary review.
 
 **First consolidated review after repair (#5920).** Advance, the push report
 and an eligible legacy raw trace converge on `runConsolidatedReviewRound`.
-Wait for succeeded implement and the repair's `fixup_pushed` receipt. Compare
-the resolved default base to the consolidated branch and require its tip to
-match the pushed SHA before D5. Missing proof, an unresolved ref, a failed
-comparison or a different head defers review. There is no WIP or repair-delta
+A raw trace needs a repair push receipt. A read fault before first-round
+parent proof logs a warning and leaves ordinary trace processing intact.
+After proof, a fault defers review without falling back to the trace diff.
+After implement succeeds, compare the resolved default base to the consolidated
+branch. If the repair delivered nothing or the tip moved after `fixup_pushed`,
+D5 can still start or await verification of the live tip. Only the repair's
+reported SHA or a tip with its own passed verdict can enter review. An unresolved
+ref or a failed comparison defers review. There is no WIP or repair-delta
 fallback. The full patch retains permission-drift checks, file truncation
 signals, routed concerns and uploaded verify evidence. A capped commit list
 requires a ref lookup and a new comparison against that immutable SHA.
 
 The `implement_review_started` payload records the consolidated origin, base,
-pushed SHA and full reviewed file inventory. A routed `addressed_pending`
+reviewed SHA and full reviewed file inventory. A routed `addressed_pending`
 concern cannot substitute a ledger delta on this source, including advisory
 rerun and boot replay. Subsequent fix-up rounds retain their delta.
 `TestFirstFanInReview_FullDiff` checks the actual prompt and audit feed.
@@ -1519,7 +1523,9 @@ The producers recheck first-start eligibility under `reviewDispatchMu`.
 First-round verify starts from rebase and D5 take implement admission,
 then acceptance admission, then this mutex. They recheck for a review
 start and keep the mutex through the trigger append and implement reopen.
-A delayed review sees the reopened stage and defers its start.
+A delayed review also checks the latest implement verify or fix-up trigger
+sequence. A newer trigger invalidates the comparison even when the reopen
+failed and implement stayed succeeded. Notification follows mutex release.
 Only a successful first append with a sequence wakes pending recovery.
 After unlocking and before waiting for reviewers, the writer rereads
 stages on a detached context and calls `AdvanceAfterFirstReviewStart` once

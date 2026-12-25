@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -498,11 +499,13 @@ func (s *Server) prepareMergeCandidateVerify(ctx context.Context, runID, implID 
 	}
 	r, err := s.cfg.RunRepo.GetRun(held, runID)
 	if err != nil {
-		return refuse("refresh run for verify: " + err.Error())
+		s.cfg.Logger.WarnContext(ctx, "refresh run for verify", "run_id", runID, "error", err)
+		return refuse("refresh run for verify failed")
 	}
 	rows, err := s.cfg.RunRepo.ListStagesForRun(held, runID)
 	if err != nil {
-		return refuse("refresh stages for verify: " + err.Error())
+		s.cfg.Logger.WarnContext(ctx, "refresh stages for verify", "run_id", runID, "error", err)
+		return refuse("refresh stages for verify failed")
 	}
 	impl := consolidatedImplementStage(rows)
 	if impl == nil || impl.ID != implID || impl.RunID != runID {
@@ -604,7 +607,7 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	}
 	if p.Cause == mergeCandidateCauseFanIn {
 		decl, err := firstFanInSpec(runRow)
-		if err != nil {
+		if first && err != nil {
 			return nil, &mergeCandidateVerifyRefusal{Reason: err.Error()}
 		}
 		command = fanInCommand(decl)
@@ -849,9 +852,11 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	// acceptance admission. A first review may have started during the
 	// forge reads. Serialize the final proof, preview, trigger and reopen
 	// with its recheck and start append. No admission locks below here.
+	var unlockReview func()
 	if first {
 		reviewDispatchMu.Lock()
-		defer reviewDispatchMu.Unlock()
+		unlockReview = sync.OnceFunc(reviewDispatchMu.Unlock)
+		defer unlockReview()
 		pending, err := orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, runRow, stages)
 		if err != nil {
 			return nil, &mergeCandidateVerifyRefusal{Reason: "recheck first fan-in: " + err.Error()}
@@ -931,6 +936,9 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		return nil, &mergeCandidateVerifyRefusal{Reason: "re-opening the implement stage for the merge-candidate verify pass failed (" + err.Error() + ")"}
 	}
 
+	if first {
+		unlockReview()
+	}
 	s.notifyStatusUpdate(ctx, runID, "merge_candidate_verify_start")
 	return &mergeCandidateVerifyStart{State: mergeCandidateStateInFlight, StageID: impl.ID, Triggered: true}, nil
 }
