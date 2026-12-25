@@ -24,11 +24,14 @@
 #                                            over the legs' merged profiles
 #
 # The partition is COMPLETE BY CONSTRUCTION, not by a hand-maintained list:
-#   backend-mcp / backend-server / backend-storage: slow packages separately
+#   backend-mcp / backend-storage: slow packages separately
+#   backend-server-a  backend/internal/server, tests matching SERVER_SPLIT
+#   backend-server-b  backend/internal/server, tests NOT matching it (#5802)
 #   backend-rest    every OTHER backend package (computed from `go list`)
 #   runner-main-a   runner/cmd/fishhawk-runner, tests matching ^TestRun
 #   runner-main-b   runner/cmd/fishhawk-runner, tests NOT matching ^TestRun
-#                   (-run X / -skip X of the same regex are exact complements)
+#                   (-run X / -skip X of the same regex are exact complements,
+#                   for fuzz seeds and examples as well as tests)
 #   rest            every other runner package, plus every go.work module that
 #                   is neither backend nor runner (computed from go.work)
 # so a new package or a new go.work module lands in a leg with no edit here.
@@ -61,11 +64,15 @@ unset FISHHAWK_TEST_LIB_ONLY
 # The slowest backend packages (CI seconds at #3881's merge: mcpserver 240,
 # server 199, postgres 84, integration/mcp 59). Module-relative.
 HEAVY_BACKEND="./internal/mcpserver ./internal/server ./internal/postgres ./internal/integration/mcp"
+SERVER_PKG="./internal/server"
 RUNNER_MAIN="./cmd/fishhawk-runner"
 MCP_SHIM="./cmd/fishhawk-mcp-shim"
 # ^TestRun splits fishhawk-runner's test time ~52/48.
 RUNNER_SPLIT='^TestRun'
-LEGS="backend-mcp backend-server backend-storage backend-rest runner-main-a runner-main-b rest"
+# SERVER_SPLIT splits internal/server ~47/53 by package time (486s / 541s in CI
+# run 51805361384, 2026-12-25; 857s unsplit). It must stay free of spaces and '|'.
+SERVER_SPLIT='^Test[A-LNO]'
+LEGS="backend-mcp backend-server-a backend-server-b backend-storage backend-rest runner-main-a runner-main-b rest"
 
 # _module_pkgs <module-dir>: every package of a module, module-relative
 # ("." for the module root, "./x/y" otherwise), one per line. Fails closed on an
@@ -128,8 +135,11 @@ _leg_parts() {
     backend-mcp)
       echo "backend||./internal/mcpserver"
       ;;
-    backend-server)
-      echo "backend||./internal/server"
+    backend-server-a)
+      echo "backend|-run $SERVER_SPLIT|$SERVER_PKG"
+      ;;
+    backend-server-b)
+      echo "backend|-skip $SERVER_SPLIT|$SERVER_PKG"
       ;;
     backend-storage)
       echo "backend||./internal/postgres ./internal/integration/mcp"
@@ -203,18 +213,22 @@ cmd_check_partition() {
     echo "$ghost" | sed 's/^/  /' >&2
     bad=1
   fi
-  # A package claimed twice must be exactly the -run X / -skip X pair.
-  local dup
-  dup="$(echo "$claimed" | cut -d'|' -f1 | sort | uniq -d)"
-  local argsets
+  # A package claimed twice, or claimed with a -run/-skip filter, must be
+  # claimed by exactly the -run X / -skip X pair of one regex. The filter case
+  # catches a lone half, which would silently drop the other half's tests.
+  local split argsets regex
+  split="$(echo "$claimed" | awk -F'|' '{ n[$1]++ } $2 ~ /(^| )-(run|skip)( |=|$)/ { f[$1] = 1 }
+    END { for (p in n) if (n[p] > 1 || (p in f)) print p }' | sort)"
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     argsets="$(echo "$claimed" | awk -F'|' -v p="$p" '$1 == p { print $2 }' | sort | tr '\n' ';')"
-    if [ "$argsets" != "-run $RUNNER_SPLIT;-skip $RUNNER_SPLIT;" ]; then
-      echo "ci-test-leg: $p is tested by more than one leg with args [$argsets] — only a -run/-skip complement of one regex may share a package" >&2
+    regex="${argsets#-run }"
+    regex="${regex%%;*}"
+    if [ -z "$regex" ] || [ "$argsets" != "-run $regex;-skip $regex;" ]; then
+      echo "ci-test-leg: $p is split with args [$argsets] — only the -run X / -skip X pair of one regex may share a package, and both halves are required" >&2
       bad=1
     fi
-  done <<< "$dup"
+  done <<< "$split"
   if [ "$bad" -ne 0 ]; then
     exit 1
   fi
@@ -240,9 +254,9 @@ cmd_run() {
     rm -f "$out"
     printf '>>> %s [%s] %s %s\n' "$leg" "$m" "$args" "$pkgs"
     # $args and $pkgs are deliberately unquoted: each is a space-separated word
-    # list built above with no glob characters.
+    # list built above. `set -f` keeps a split regex's [..] from globbing.
     # shellcheck disable=SC2086
-    if ! ( cd "$ROOT/$m" && go test -race -p "$TEST_P" -timeout "$TEST_TIMEOUT" \
+    if ! ( set -f; cd "$ROOT/$m" && go test -race -p "$TEST_P" -timeout "$TEST_TIMEOUT" \
         -covermode=atomic -coverprofile="$out" $args $pkgs ); then
       failed+=("$m ${args:-(all tests)}")
     fi
