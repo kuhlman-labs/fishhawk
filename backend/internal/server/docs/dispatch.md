@@ -1102,7 +1102,8 @@ consults the same read-only predicate Advance uses
      verify-only pass or repair is queued. Dispatch the IMPLEMENT stage
      (`fishhawk_dispatch_stage`), not acceptance. *Implement `dispatched` or
      `running`*: the pass is running; wait for its report.
-  2. *Unverified head or passed head awaiting first review.* Use plain
+  2. *Unverified head or missing first review after a pass or runner-gated
+     repair.* With a declared verify command, use plain
      confirmed `fishhawk_rebase_run_branch`. For eligible advisory reviewers
      `fishhawk_rerun_review` can also request the first round. D5 can start a
      direct fan-in pass on an unverified head. Wait for that pass if it starts.
@@ -1515,6 +1516,10 @@ rerun and boot replay. Subsequent fix-up rounds retain their delta.
 `TestFirstFanInReview_FullDiff` checks the actual prompt and audit feed.
 
 The producers recheck first-start eligibility under `reviewDispatchMu`.
+First-round verify starts from rebase and D5 take implement admission,
+then acceptance admission, then this mutex. They recheck for a review
+start and keep the mutex through the trigger append and implement reopen.
+A delayed review sees the reopened stage and defers its start.
 Only a successful first append with a sequence wakes pending recovery.
 After unlocking and before waiting for reviewers, the writer rereads
 stages on a detached context and calls `AdvanceAfterFirstReviewStart` once

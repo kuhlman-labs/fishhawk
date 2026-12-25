@@ -811,9 +811,10 @@ unnecessary.
     `fan_in` retry on the consolidated branch restoring succeeded implement
     without a review re-park, a stranded void or moved failed head, and a
     nondelegated repair over that stage's failed pass without downstream
-    restoration IDs. A report gap, restart or `fixup_pushed` does not erase
-    recovery. Train passes, supersessions and later manual acceptance
-    reopens confer no exception. Missing audit wiring or history adds no hold.
+    restoration IDs. Recovery survives a refund and another eligible repair,
+    a report gap, a restart or a `fixup_pushed` receipt. Train passes,
+    supersessions and later manual acceptance reopens confer no exception.
+    Missing audit wiring or history adds no hold.
   - **Release.** The first `implement_review_started` anywhere on the parent
     ends this extra hold permanently, including after a head move. A
     `review_round_rerun_requested` receipt alone cannot release it. With
@@ -828,8 +829,9 @@ unnecessary.
     nondelegated, budgeted repair with `operator_concern`. For an unverified
     head or a passed head without a start, use plain confirmed `rebase-branch`.
     Advisory reviewers also allow eligible `reviews/rerun`. Gating reviewers
-    require the plain rebase route. On a passed head it requests progress
-    through `Advance` without a void or another pass.
+    require the plain rebase route. For a passed head or a runner-gated
+    repair with a declared verify command, rebase requests the missing
+    first review through `Advance` without a void or another pass.
   - **Admission effects.** A hold logs the remedy and answers
     `200 {short_circuited: false}` without a target request, verdict, PR
     open or review dispatch. The marker refuses the spawn before any slot,

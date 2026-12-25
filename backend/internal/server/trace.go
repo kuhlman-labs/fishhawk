@@ -5133,6 +5133,9 @@ func (s *Server) wakeFirstFanInAcceptance(ctx context.Context, runID, acceptance
 // reviewDispatchMu serializes the implement-review dispatch dedup critical
 // section in runImplementReviews — the #797 (stage_id, head_sha) absence check
 // PLUS the implement_review_started emit, held together so the pair is atomic.
+// A first fan-in verify start takes this lock last, after both admissions,
+// through the implement reopen. Never acquire admission here. D5 runs before
+// locking and the acceptance wake runs after unlocking.
 //
 // The raw trace hook (#793), push backstop (#1932) and consolidated review
 // from Advance can converge on the same (stage, new head). The #797 guard is a

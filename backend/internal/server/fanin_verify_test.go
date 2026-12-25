@@ -2061,6 +2061,15 @@ type fanInStartBarrier struct {
 	*auditFake
 	reached, release chan struct{}
 	once             sync.Once
+	onVerdict        func(context.Context)
+}
+
+func (b *fanInStartBarrier) ListForRunByCategory(ctx context.Context, id uuid.UUID, category string) ([]*audit.Entry, error) {
+	rows, err := b.auditFake.ListForRunByCategory(ctx, id, category)
+	if category == CategoryMergeCandidateVerified && b.onVerdict != nil {
+		b.onVerdict(ctx)
+	}
+	return rows, err
 }
 
 func (b *fanInStartBarrier) AppendChained(ctx context.Context, p audit.ChainAppendParams) (*audit.Entry, error) {
@@ -2097,7 +2106,7 @@ func (f *fanInFixture) seedRepair() {
 	f.appendRow(&f.impl.ID, CategoryStageFixupTriggered, map[string]any{"prior_state": "succeeded"})
 }
 
-const firstFanInDocHint = " (if intentional, update server/docs/acceptance.md, endpoints.md, merge-queue.md and dispatch.md, plus docs/api/v0.md and v0.openapi.yaml)"
+const firstFanInDocHint = " (if intentional, update server/docs/acceptance.md, endpoints.md, merge.md, merge-queue.md and dispatch.md, orchestrator/README.md, docs/api/v0.md and v0.openapi.yaml)"
 
 func (f *fanInFixture) assertRecoveryHeld(acc *run.Stage, marker bool, remedy string) {
 	t := f.t
@@ -2677,7 +2686,7 @@ func (r *changedFirstFanInRepo) ListStagesForRun(ctx context.Context, runID uuid
 }
 
 func TestFirstFanInStart(t *testing.T) {
-	for _, tc := range []string{"ordinary", "prior_round", "wrong_branch", "non_fan_in", "wrong_stage", "changed_after_lock", "duplicate", "stale_replacement", "truncated_tip", "unresolved_ref", "invalid_spec", "tip_changed", "wrong_base", "no_command", "runner_gated", "unwired", "state_error", "proof_error", "initial_pending", "passed", "failed",
+	for _, tc := range []string{"ordinary", "prior_round", "wrong_branch", "non_fan_in", "wrong_stage", "changed_after_lock", "duplicate", "stale_replacement", "truncated_tip", "unresolved_ref", "invalid_spec", "tip_changed", "wrong_base", "no_command", "runner_gated", "unwired", "state_error", "proof_error", "recheck_error", "initial_pending", "passed", "failed",
 		"refresh_run", "refresh_stages", "changed_implement", "initial_list_error"} {
 		t.Run(tc, func(t *testing.T) {
 			f, acc := newFirstFanInFixture(t, specRerunFanInAdvisory)
@@ -2746,6 +2755,11 @@ func TestFirstFanInStart(t *testing.T) {
 			case "proof_error":
 				f.au.listByCategoryErrCategory = "implement_review_started"
 				detail = "check first fan-in"
+			case "recheck_error":
+				f.s.cfg.AuditRepo = &rerunHookAudit{auditFake: f.au, hookCategory: "implement_review_started", afterList: func(context.Context) {
+					f.au.listByCategoryErrCategory = "implement_review_started"
+				}}
+				detail = "recheck first fan-in"
 			case "initial_pending":
 				acc.State = run.StageStatePending
 				f.parent.WorkflowSpec = []byte(strings.Replace(string(specRerunFanInAdvisory), mcvCommand, "make verify-example", 1))

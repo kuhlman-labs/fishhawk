@@ -873,7 +873,8 @@ func mergeParentsAre(parents []string, first, second string) bool {
 //     conflict-resolution push, or a base advance whose pass never reported
 //     a verdict). A flagged failure must pass preflight before a void.
 //   - A proven first round runs required verification directly as fan_in.
-//     On plain re-entry a passed head can resume review through Advance.
+//     Plain re-entry can resume review through Advance on a passed or
+//     runner-gated head with a declared verify command.
 //
 // rerun_failed_verify on any other state, or on a PERFORMED merge (whose new
 // head gets its own pass), changes nothing; the note says it had no effect.
@@ -933,6 +934,11 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 	if command == "" {
 		return rebaseMergeCandidateFields{State: mergeCandidateStateNotRequired}
 	}
+	// With a declared command, a runner-gated push is as ready for
+	// first review as a recorded pass. Neither needs another verify.
+	settled := func(state string) bool {
+		return state == mergeCandidateStatePassed || state == mergeCandidateStateNotRequired
+	}
 	st := mergeCandidateState{State: mergeCandidateStateUnverified, Cause: mergeCandidateCauseBaseAdvance}
 	if !mergePerformed {
 		head = priorHead
@@ -945,7 +951,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 		if st.State == mergeCandidateStateInFlight {
 			return rebaseMergeCandidateFields{State: st.State, StageID: st.StageID.String(), Note: mergeCandidateVerifyTriggeredNote}
 		}
-		resumeReview := st.State == mergeCandidateStatePassed && !rerun.Requested
+		resumeReview := settled(st.State) && !rerun.Requested
 		if !rerunAttempted && !resumeReview && st.State != mergeCandidateStateUnverified {
 			return rebaseMergeCandidateFields{State: st.State}
 		}
@@ -994,16 +1000,16 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 			}
 			// Advance can dispatch D5 and re-enter both locks. Pass the
 			// original unmarked context, only on a plain confirmed retry.
-			if current.State == mergeCandidateStatePassed && !mergePerformed && !rerun.Requested && s.cfg.Orchestrator != nil {
+			if settled(current.State) && !mergePerformed && !rerun.Requested && s.cfg.Orchestrator != nil {
 				if _, err := s.cfg.Orchestrator.Advance(ctx, runRow.ID); err != nil {
-					out.Refusal = "verify passed but advancing the first review failed: " + err.Error() + "; retry plain rebase-branch"
+					out.Refusal = "verify settled but advancing the first review failed: " + err.Error() + "; retry plain rebase-branch"
 				}
 			}
 			return out
 		}
 		defer prep.release()
 		ctx = prep.ctx
-	} else if st.State == mergeCandidateStatePassed {
+	} else if settled(st.State) {
 		return rebaseMergeCandidateFields{State: st.State}
 	}
 	start, refusal := s.startMergeCandidateVerifyPass(ctx, runRow.ID, p, rebaseOperatorActor(ctx))

@@ -380,7 +380,7 @@ func firstFanInHistory(rows []*audit.Entry, impl, acc *run.Stage, branch string)
 				Reparked string `json:"reparked_acceptance_stage_id"`
 				Reopened string `json:"reopened_acceptance_stage_id"`
 			}
-			recovering = failedHead != "" && json.Unmarshal(e.Payload, &fix) == nil && fix.Delegated == "" &&
+			recovering = (recovering || failedHead != "") && json.Unmarshal(e.Payload, &fix) == nil && fix.Delegated == "" &&
 				fix.PriorState == string(run.StageStateSucceeded) && fix.ReparkedReviewStageID == "" && fix.Reparked == "" && fix.Reopened == ""
 			failedHead, trigger = "", mergeCandidateVerifyTrigger{}
 		case CategoryStageFixupSuperseded:

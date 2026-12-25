@@ -441,6 +441,49 @@ func TestFanInRecovery_RepairPushed(t *testing.T) {
 	}
 }
 
+func TestFanInRecovery_ResumeFirstReview(t *testing.T) {
+	for _, authority := range []string{"advisory", "gating"} {
+		workflow := specRerunFanInAdvisory
+		if authority == "gating" {
+			workflow = fanInVerifySpec
+		}
+		t.Run(authority+"/pushed", func(t *testing.T) {
+			p := newRecoveryParent(t, workflow)
+			p.initialFailure()
+			p.repair()
+			p.s.cfg.PlanReviewers = nil
+			p.push()
+			p.s.waitBackgroundReviews()
+			p.held("restore the reviewer backend")
+			p.s.cfg.PlanReviewers = singleReviewerSet{p.reviewer}
+			p.resumeReview(repairedHead, "not_required")
+		})
+		for _, state := range []string{"passed", "not_required"} {
+			t.Run(authority+"/"+state, func(t *testing.T) {
+				p := newRecoveryParent(t, workflow)
+				if state == "passed" {
+					p.seedVerdict(fanInHead, "passed")
+				} else {
+					p.appendRow(&p.impl.ID, "pull_request_opened", map[string]string{"head_sha": fanInHead})
+				}
+				p.resumeReview(fanInHead, state)
+			})
+		}
+	}
+}
+
+func (p *recoveryParent) resumeReview(head, state string) {
+	p.t.Helper()
+	before := chainLen(p.au)
+	for range 2 {
+		p.rebase(false, state, false)
+		p.reviewed(head)
+	}
+	if len(mcRows(chainDelta(p.au, before))) != 0 || p.state(p.acc.ID) != run.StageStateAwaitingHostDispatch {
+		p.t.Fatal("settled first review changed verification or acceptance" + firstFanInDocHint)
+	}
+}
+
 func TestFanInRecovery_HeldExits(t *testing.T) {
 	for _, name := range strings.Fields(`working_implement in_flight failed_flagged failed_operator_fixup unverified_rebase unverified_reviews_rerun passed_reviews_rerun passed_next_advance gating zero_agents`) {
 		t.Run(name, func(t *testing.T) {
@@ -548,11 +591,34 @@ func (p *recoveryParent) awaitReview(reviewer *blockingPlanReviewer) {
 	}
 }
 
+func (p *recoveryParent) refundedRetry() {
+	p.seedRepair()
+	p.appendRow(&p.impl.ID, CategoryStageFixupRecovered, map[string]any{
+		"source_failure_category": "C", "delivered_nothing": true, "restored_state": "succeeded",
+	})
+	p.appendRow(&p.impl.ID, CategoryStageFixupTriggered, map[string]any{"prior_state": "succeeded"})
+}
+
+func TestFanInRecovery_RefundedRetry(t *testing.T) {
+	p := newRecoveryParent(t, specRerunFanInAdvisory)
+	p.refundedRetry()
+	p.impl.State = run.StageStatePending
+	p.held("dispatch the parent implement")
+	p.impl.State = run.StageStateSucceeded
+	p.move(repairedHead)
+	p.appendRow(&p.impl.ID, CategoryFixupPushed, map[string]string{"base_sha": fanInHead, "head_sha": repairedHead, "branch": p.branch})
+	p.held("plain confirmed")
+}
+
 func TestFanInRecovery_HostedAfterStart(t *testing.T) {
-	for _, name := range []string{"advance_first", "backstop_first"} {
+	for _, name := range []string{"advance_first", "backstop_first", "refunded_retry"} {
 		t.Run(name, func(t *testing.T) {
 			p := newRecoveryParent(t, specRerunFanInAdvisory)
-			p.seedRepair()
+			if name == "refunded_retry" {
+				p.refundedRetry()
+			} else {
+				p.seedRepair()
+			}
 			p.move(repairedHead)
 			p.appendRow(&p.impl.ID, CategoryFixupPushed, map[string]string{"base_sha": fanInHead, "head_sha": repairedHead, "branch": p.branch})
 			p.acc.State = run.StageStatePending
@@ -705,5 +771,83 @@ func TestRerunReview_FirstFanInUnconfirmedTrigger(t *testing.T) {
 				t.Fatalf("unconfirmed trigger described as live: %d %s", w.Code, w.Body)
 			}
 		})
+	}
+}
+
+// Pause A either at the start append (inside the dispatch lock) or at
+// its verdict read (before that lock). B must never coexist with a stale
+// first start while implement is reopened.
+func TestFanInRecovery_ConcurrentFirstStart(t *testing.T) {
+	for _, route := range []string{"rebase", "D5"} {
+		for _, winner := range []string{"review", "verify"} {
+			t.Run(route+"/"+winner, func(t *testing.T) {
+				p := newRecoveryParent(t, specRerunFanInAdvisory)
+				p.seedRetry("passed")
+				b := &fanInStartBarrier{auditFake: p.au, reached: make(chan struct{}), release: make(chan struct{})}
+				release := sync.OnceFunc(func() { close(b.release) })
+				defer release()
+				reading := make(chan struct{})
+				signal := sync.OnceFunc(func() { close(reading) })
+				type reviewKey struct{}
+				b.onVerdict = func(ctx context.Context) {
+					if stageAdmissionHeldBy(ctx, p.impl.ID) {
+						signal()
+					}
+					if winner == "verify" && ctx.Value(reviewKey{}) != nil {
+						b.once.Do(func() { close(b.reached) })
+						<-b.release
+					}
+				}
+				p.s.cfg.AuditRepo = b
+				p.s.DispatchConsolidatedReview(context.WithValue(t.Context(), reviewKey{}, true), p.parent.ID, "main", p.branch)
+				await := func(ch <-chan struct{}) {
+					t.Helper()
+					select {
+					case <-ch:
+					case <-time.After(timescale.D(5 * time.Second)):
+						t.Fatal("first review and verify did not make progress")
+					}
+				}
+				await(b.reached)
+				p.move(mcvOtherHead)
+				p.held("unverified")
+				before := chainLen(p.au)
+				parent := p.runRow()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					if route == "rebase" {
+						postRebaseBranch(t, p.s, p.parent.ID, rebaseBranchRequest{Confirm: true}, withRebaseOperator)
+					} else {
+						p.s.holdConsolidatedReviewForFanInVerify(t.Context(), parent, "main", p.branch, mcvOtherHead)
+					}
+				}()
+				await(reading)
+				if winner == "review" {
+					select {
+					case <-done:
+						t.Error("verify escaped the paused review append")
+					case <-time.After(timescale.D(200 * time.Millisecond)):
+					}
+				} else {
+					await(done)
+				}
+				release()
+				await(done)
+				p.s.waitBackgroundReviews()
+				writes := mcRows(chainDelta(p.au, before))
+				if winner == "review" {
+					if len(writes) != 0 || p.state(p.impl.ID) != run.StageStateSucceeded {
+						t.Fatalf("verify reopened after the first start: %v%s", deltaCategories(writes), firstFanInDocHint)
+					}
+					p.reviewed(fanInHead)
+					return
+				}
+				if len(writes) != 1 || writes[0].Category != CategoryStageMergeCandidateVerifyTriggered || p.state(p.impl.ID) != run.StageStatePending {
+					t.Fatalf("missing verify for the new head: %v", deltaCategories(writes))
+				}
+				p.held("dispatch the parent implement")
+			})
+		}
 	}
 }

@@ -139,21 +139,31 @@ func noConsolidatedReviewStart(ctx context.Context, history audit.Repository, id
 // recoveryDecision is used only after actual children have been established.
 // It runs before the ordinary unresolved-base release, including for a park
 // whose original admission was invalidated by reopening implement.
-func (o *Orchestrator) recoveryDecision(ctx context.Context, r *run.Run, stages []*run.Stage) (fanInDecision, error) {
+func (o *Orchestrator) recoveryDecision(ctx context.Context, r *run.Run, stages []*run.Stage, reviewGate bool) (fanInDecision, error) {
 	hook, ok := o.FanInVerify.(FanInRecoveryGate)
 	impl := firstFanInCandidate(r, stages)
-	if !ok || o.Audit == nil || impl == nil {
+	if (!ok && !reviewGate) || o.Audit == nil || impl == nil {
 		return fanInDecision{}, nil
 	}
 	pending, err := noConsolidatedReviewStart(ctx, o.Audit, r.ID)
 	if err != nil || !pending {
 		return fanInDecision{}, err
 	}
-	answer, err := hook.FanInRecovery(ctx, r, stages)
-	if err != nil {
-		return fanInDecision{}, fmt.Errorf("fan-in recovery: %w", err)
+	var answer FanInRecoveryAnswer
+	if ok {
+		answer, err = hook.FanInRecovery(ctx, r, stages)
+		if err != nil {
+			return fanInDecision{}, fmt.Errorf("fan-in recovery: %w", err)
+		}
 	}
+	// A host park can outlive the initial review dispatch. Retry D5 at
+	// the human gate even without recovery evidence. Admission callers
+	// retain the ordinary park exemption.
 	if !answer.Applicable {
+		if reviewGate && impl.State == run.StageStateSucceeded && o.ConsolidatedReview != nil {
+			base, err := o.runBaseBranch(ctx, r)
+			return fanInDecision{requestReview: err == nil, base: base}, err
+		}
 		return fanInDecision{}, nil
 	}
 	d := fanInDecision{recovery: true, held: answer.Held, remedy: answer.Remedy, base: answer.Base,
@@ -202,7 +212,7 @@ func (o *Orchestrator) consolidatedPROpenSkips(r *run.Run) bool {
 // It is READ-ONLY: it writes no audit row, opens no PR, fires nothing and
 // touches no hold counter. The callers own those effects.
 func (o *Orchestrator) decideFanInAcceptance(ctx context.Context, r *run.Run, stages []*run.Stage) (fanInDecision, error) {
-	if recovery, err := o.recoveryDecision(ctx, r, stages); err != nil || recovery.recovery {
+	if recovery, err := o.recoveryDecision(ctx, r, stages, false); err != nil || recovery.recovery {
 		return recovery, err
 	}
 	switch {
@@ -281,7 +291,7 @@ func (o *Orchestrator) acceptanceFanInHold(ctx context.Context, r *run.Run, stag
 	}
 	var d fanInDecision
 	if parked {
-		d, err = o.recoveryDecision(ctx, r, stages)
+		d, err = o.recoveryDecision(ctx, r, stages, false)
 		if err == nil && !d.recovery {
 			return FanInHold{}, nil
 		}

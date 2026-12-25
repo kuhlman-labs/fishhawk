@@ -1032,14 +1032,13 @@ func (o *Orchestrator) runStagesAllTerminal(ctx context.Context, runID uuid.UUID
 
 // holdHumanReview enforces ordering independently of PR, verify and review
 // history. A local park leaves human review next in the walk. Re-enter D5
-// there only for a proven recovery, without dispatching acceptance again.
+// for a proven first round without dispatching acceptance again.
 func (o *Orchestrator) holdHumanReview(ctx context.Context, r *run.Run, stages []*run.Stage, next *run.Stage, mode advanceMode) (bool, error) {
 	for _, acc := range stages {
 		if acc.Type != run.StageTypeAcceptance || acc.Sequence >= next.Sequence || acc.State.IsTerminal() {
 			continue
 		}
-		_, recovery := o.FanInVerify.(FanInRecoveryGate)
-		if !recovery || acc.State != run.StageStateAwaitingHostDispatch || mode == afterFirstReviewStart {
+		if acc.State != run.StageStateAwaitingHostDispatch || mode == afterFirstReviewStart {
 			return hasDecomposedChildren(ctx, o.Runs, r.ID)
 		}
 		unlock := o.LockStageAdmission(acc.ID)
@@ -1051,7 +1050,7 @@ func (o *Orchestrator) holdHumanReview(ctx context.Context, r *run.Run, stages [
 		fresh, rows, target, err := o.readAcceptance(ctx, r.ID, acc.ID)
 		var d fanInDecision
 		if err == nil && target != nil && target.State == run.StageStateAwaitingHostDispatch {
-			d, err = o.recoveryDecision(ctx, fresh, rows)
+			d, err = o.recoveryDecision(ctx, fresh, rows, true)
 		}
 		unlock()
 		if d.requestReview {

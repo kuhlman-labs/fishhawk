@@ -1543,7 +1543,8 @@ func TestAdvance_FirstFanInRecovery(t *testing.T) {
 		}
 	})
 	for _, name := range []string{
-		"parked_again", "active_implement", "pending_implement", "acceptance_dispatched",
+		"parked_again", "inactive", "inactive_working", "inactive_no_dispatcher", "without_recovery_hook",
+		"active_implement", "pending_implement", "acceptance_dispatched",
 		"acceptance_running", "prior_round", "no_pr", "unresolved_base", "ordinary",
 		"child_read_error", "acceptance_settled", "hosted_pending", "pending_short_circuit", "wake_once",
 	} {
@@ -1567,6 +1568,20 @@ func TestAdvance_FirstFanInRecovery(t *testing.T) {
 			switch name {
 			case "parked_again":
 				steps, wantReview, wantQueries = 2, 2, 2
+			case "inactive":
+				h.answer.Applicable = false
+				wantReview, wantQueries = 1, 1
+			case "inactive_working":
+				h.answer.Applicable = false
+				p.implement.State = run.StageStateRunning
+				wantImpl, wantQueries = run.StageStateRunning, 1
+			case "inactive_no_dispatcher":
+				h.answer.Applicable = false
+				o.ConsolidatedReview = nil
+				wantQueries = 1
+			case "without_recovery_hook":
+				o.FanInVerify = legacy
+				wantReview = 1
 			case "active_implement":
 				p.implement.State = run.StageStateRunning
 				wantImpl, wantQueries = run.StageStateRunning, 1

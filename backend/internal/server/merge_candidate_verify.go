@@ -596,7 +596,8 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		}
 		defer prepared.release()
 		ctx, runRow, impl = prepared.ctx, prepared.run, prepared.impl
-		first, err = orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, runRow, prepared.stages)
+		stages = prepared.stages
+		first, err = orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, runRow, stages)
 		if err != nil {
 			return nil, &mergeCandidateVerifyRefusal{Reason: "check first fan-in: " + err.Error()}
 		}
@@ -843,6 +844,21 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	if priorState != run.StageStateSucceeded && priorState != run.StageStateAwaitingApproval {
 		return nil, &mergeCandidateVerifyRefusal{Reason: fmt.Sprintf(
 			"the implement stage is in state %q; only a stage parked at its review gate (succeeded or awaiting_approval) can be re-opened for a merge-candidate verify pass", priorState)}
+	}
+	// Both rebase and D5 reach this point holding implement then
+	// acceptance admission. A first review may have started during the
+	// forge reads. Serialize the final proof, preview, trigger and reopen
+	// with its recheck and start append. No admission locks below here.
+	if first {
+		reviewDispatchMu.Lock()
+		defer reviewDispatchMu.Unlock()
+		pending, err := orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, runRow, stages)
+		if err != nil {
+			return nil, &mergeCandidateVerifyRefusal{Reason: "recheck first fan-in: " + err.Error()}
+		}
+		if !pending {
+			return nil, &mergeCandidateVerifyRefusal{Reason: "first consolidated review already started during verify admission"}
+		}
 	}
 	// Preview fresh depth-one passes before writing a durable instruction.
 	// Keep trains on their existing candidate transaction and gate anchors.
