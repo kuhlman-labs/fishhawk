@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -6345,24 +6346,36 @@ func TestDriveRun_FeatureChangeAcceptance_HoldReleasedElsewhereNotNamedAtDeadlin
 	rec := &spawnRecorder{}
 	r, srv := newDriveResolver(t, f, rec)
 	defer srv.Close()
-	r.driveMaxWallclock = 2 * time.Second
+	synctest.Test(t, func(t *testing.T) {
+		r.api.http.Transport = awaitChildrenTransport{handler: srv.Config.Handler}
+		// driveSleep advances virtual time after each pass: reads at 0 and 2 ns
+		// see the hold, the 4 ns read releases it, and the 6 ns read sees it running.
+		// At 8 ns the After check exceeds the 7 ns deadline before a fifth read.
+		// No fixture timestamp is compared with the virtual clock on this path.
+		const tick = 2 * time.Nanosecond
+		r.drivePollInterval = tick
+		r.driveMaxWallclock = 4*tick - time.Nanosecond
 
-	_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
-	if err != nil {
-		t.Fatalf("driveRun: %v", err)
-	}
-	if reads < 4 {
-		t.Fatalf("stage reads = %d; the loop never iterated past the release", reads)
-	}
-	if got := rec.list(); len(got) != 0 {
-		t.Fatalf("spawned %v; acceptance ran elsewhere", got)
-	}
-	if w := strings.Join(out.Warnings, "\n"); strings.Contains(w, "held by the implement review round") {
-		t.Fatalf("warnings = %v; a released hold must not be named at the deadline", out.Warnings)
-	}
-	if out.NextActions != nil && (out.NextActions.State == "implement_review_pending" || out.NextActions.State == "implement_review_not_started") {
-		t.Fatalf("next_actions = %+v; a released hold must not set the round-hold arm", out.NextActions)
-	}
+		_, out, err := r.driveRun(context.Background(), nil, DriveRunInput{RunID: f.runID.String(), GitHubRepo: "x/y"})
+		if err != nil {
+			t.Fatalf("driveRun: %v", err)
+		}
+		if out.StoppedReason != stoppedTimeout {
+			t.Fatalf("stopped reason = %q; want %q", out.StoppedReason, stoppedTimeout)
+		}
+		if reads < 4 {
+			t.Fatalf("stage reads = %d; the loop never iterated past the release", reads)
+		}
+		if got := rec.list(); len(got) != 0 {
+			t.Fatalf("spawned %v; acceptance ran elsewhere", got)
+		}
+		if w := strings.Join(out.Warnings, "\n"); strings.Contains(w, "held by the implement review round") {
+			t.Fatalf("warnings = %v; a released hold must not be named at the deadline", out.Warnings)
+		}
+		if out.NextActions != nil && (out.NextActions.State == "implement_review_pending" || out.NextActions.State == "implement_review_not_started") {
+			t.Fatalf("next_actions = %+v; a released hold must not set the round-hold arm", out.NextActions)
+		}
+	})
 }
 
 // seedPlanDecomposed appends a plan_decomposed row through the fake's own audit

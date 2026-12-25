@@ -3094,6 +3094,8 @@ func runServe(args []string, logSink io.Writer) int {
 		captainRequestEvaluator = captainrequest.NewEvaluator(captainRequestDesk, captainrequest.EvaluatorOptions{Logger: logger})
 		captainrequest.InstallRetirementHooks(cfg.RunRepo, cfg.CampaignRepo, captainRequestEvaluator, logger)
 		cfg.CaptainRequestRetirer = captainRequestEvaluator
+		// The captain-request routes (#5934) serve on the SAME Desk.
+		cfg.CaptainRequestDesk = captainRequestDesk
 		cfg.ConcernRepo = concern.NewPostgresRepository(pool)
 		// Host-dispatcher heartbeats (#5489): POST /v0/host-dispatchers/heartbeat
 		// writes, the campaign status awaiting block reads. Nil (no pool) keeps

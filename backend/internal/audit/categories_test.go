@@ -234,6 +234,44 @@ func TestKnownCategories_CaptainRequest(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_CaptainRequestRefused pins the #5934 refusal row the
+// captain-request route guards append, and its INTERIM ADR-106
+// classification, so E89 #4537 can absorb it: the registry line must say
+// INTERNAL, withheld from callers without read:audit, run-bound READABLE with
+// the exact payload statement, that the actor_subject names the refused
+// identity (for a run-bound token, that run's id), and interim ADR-106.
+// Counterfactual: delete the map entry, or drop any pinned phrase from its
+// line, and this test goes RED naming it.
+func TestKnownCategories_CaptainRequestRefused(t *testing.T) {
+	const c = "captain_request_refused"
+	if !IsKnownCategory(c) {
+		t.Fatalf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+	}
+	src, err := os.ReadFile("categories.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line string
+	for _, l := range strings.Split(string(src), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), strconv.Quote(c)+":") {
+			line = l
+			break
+		}
+	}
+	for _, want := range []string{
+		"INTERNAL",
+		"run-bound READABLE (payload: refused_actor, code, method, fixed verb label; no request text, no other run id)",
+		"withheld from callers without read:audit",
+		"the actor_subject names the refused identity, for a run-bound token that run's id",
+		"interim ADR-106",
+		"#4537",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("%s registry line = %q; want it to say %q", c, line, want)
+		}
+	}
+}
+
 // TestKnownCategories_EscalationFired registers the E53.4 / #2227 category so
 // an operator can await it. An unregistered category is an un-awaitable audit
 // stream, which would leave "the operator sees why a gate got stricter" only

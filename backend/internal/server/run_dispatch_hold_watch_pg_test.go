@@ -71,6 +71,7 @@ func (f *watchHoldPG) server() *Server {
 	s := New(Config{Addr: "127.0.0.1:0", RunRepo: f.rr, AuditRepo: f.ar, WatchSeatRepo: f.seats,
 		CampaignRepo: campaign.NewPostgresRepository(f.pool), CrewMailbox: crewmessage.NewMailbox(f.pool, 0)})
 	s.nowFunc = f.clock
+	f.t.Cleanup(s.waitHoldNotices)
 	return s
 }
 
