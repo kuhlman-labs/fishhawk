@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/containerd/errdefs"
 	"github.com/google/uuid"
 	"github.com/testcontainers/testcontainers-go"
@@ -149,6 +154,47 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// bucketLister is the S3 operation waitForS3Ready needs; *s3.Client satisfies it.
+type bucketLister interface {
+	ListBuckets(ctx context.Context, params *s3.ListBucketsInput, optFns ...func(*s3.Options)) (*s3.ListBucketsOutput, error)
+}
+
+// s3ReadyRetry is how often waitForS3Ready retries a 503 while RustFS is still
+// bringing its S3 API up.
+const s3ReadyRetry = 250 * time.Millisecond
+
+// s3ServiceUnavailable reports whether err is S3's 503 ServiceUnavailable.
+func s3ServiceUnavailable(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "ServiceUnavailable" {
+		return true
+	}
+	var respErr *smithyhttp.ResponseError
+	return errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusServiceUnavailable
+}
+
+// waitForS3Ready retries ListBuckets until the S3 API answers, so a test does
+// not call CreateBucket in the readiness window where RustFS answers 503
+// ServiceUnavailable (#5739). It retries only that transient error and returns
+// a clear error when the context deadline passes first.
+func waitForS3Ready(ctx context.Context, client bucketLister, retry time.Duration) error {
+	var last error
+	for {
+		if _, err := client.ListBuckets(ctx, &s3.ListBucketsInput{}); err == nil {
+			return nil
+		} else if !s3ServiceUnavailable(err) {
+			return fmt.Errorf("list buckets: %w", err)
+		} else {
+			last = err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("S3 API did not become ready: %w (last error: %v)", ctx.Err(), last)
+		case <-time.After(retry):
+		}
+	}
+}
+
 // startRustFS returns an S3 client bound to the shared RustFS container plus a
 // fresh per-test bucket (the uuid-suffixed name keeps tests isolated even
 // though they share the container). It skips only for the environmental
@@ -177,7 +223,7 @@ func startRustFS(t *testing.T) (*s3.Client, string) {
 		t.Fatalf("start rustfs: %v", shared.err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	cfg, err := config.LoadDefaultConfig(ctx,
@@ -196,6 +242,12 @@ func startRustFS(t *testing.T) (*s3.Client, string) {
 		// the safe choice in either environment.
 		o.UsePathStyle = true
 	})
+
+	// RustFS can answer its health probe before bucket operations work and
+	// return 503 ServiceUnavailable to the first CreateBucket (#5739).
+	if err := waitForS3Ready(ctx, client, s3ReadyRetry); err != nil {
+		t.Fatalf("wait for S3 API readiness: %v", err)
+	}
 
 	// Per-test bucket name keeps tests isolated on the shared container.
 	bucket := "fishhawk-test-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:24]
@@ -278,6 +330,89 @@ func rustfsSkipReason(err error) (string, bool) {
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// readinessTestClient builds an S3 client against a plain HTTP test server with
+// SDK retries disabled, so each call reaches the server exactly once.
+func readinessTestClient(t *testing.T, endpoint string) *s3.Client {
+	t.Helper()
+	cfg, err := config.LoadDefaultConfig(context.Background(),
+		config.WithRegion("us-east-1"),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
+		config.WithRetryMaxAttempts(1),
+	)
+	if err != nil {
+		t.Fatalf("aws config: %v", err)
+	}
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = true
+	})
+}
+
+// readinessServer answers 503 ServiceUnavailable for the first unavailable
+// calls, then returns a successful empty response for every operation.
+func readinessServer(unavailable int32) (*httptest.Server, *atomic.Int32) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/xml")
+		if n <= unavailable {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>ServiceUnavailable</Code><Message>Service Unavailable</Message></Error>`)
+			return
+		}
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult>`)
+	}))
+	return srv, &calls
+}
+
+// A stub that answers 503 for its first calls is waited out, then CreateBucket
+// succeeds. Without the wait, the same first CreateBucket fails with 503.
+func TestWaitForS3ReadyRetriesServiceUnavailable(t *testing.T) {
+	t.Run("wait retries and succeeds", func(t *testing.T) {
+		srv, calls := readinessServer(2)
+		defer srv.Close()
+		client := readinessTestClient(t, srv.URL)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := waitForS3Ready(ctx, client, 10*time.Millisecond); err != nil {
+			t.Fatalf("waitForS3Ready: %v", err)
+		}
+		if got := calls.Load(); got < 3 {
+			t.Fatalf("ListBuckets calls = %d, want at least 3", got)
+		}
+		if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("ready-test")}); err != nil {
+			t.Fatalf("CreateBucket after readiness wait: %v", err)
+		}
+	})
+	t.Run("no wait fails on first 503", func(t *testing.T) {
+		srv, _ := readinessServer(1)
+		defer srv.Close()
+		client := readinessTestClient(t, srv.URL)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("ready-test")})
+		if err == nil || !s3ServiceUnavailable(err) {
+			t.Fatalf("CreateBucket without readiness wait = %v, want 503 ServiceUnavailable", err)
+		}
+	})
+	t.Run("deadline returns a clear error", func(t *testing.T) {
+		srv, _ := readinessServer(100)
+		defer srv.Close()
+		client := readinessTestClient(t, srv.URL)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		err := waitForS3Ready(ctx, client, 10*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "S3 API did not become ready") {
+			t.Fatalf("waitForS3Ready past deadline = %v, want clear readiness error", err)
+		}
+	})
 }
 
 // --- Pure unit tests of types ---

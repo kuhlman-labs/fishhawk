@@ -3015,20 +3015,43 @@ Notes:
   (0128) is rebuilt from them. Nothing in `issuecomment` posts them, they have
   no Notifier method, and none is in `activityCategories`. Request text must
   reach agents only through the `CAPTAIN REQUEST` envelope, which ships in
-  `backend/internal/captainrequest/envelope.go` (#5936). They are
-  **not yet classified for run-bound reads**, an interim deviation from
-  ADR-106. The generic `GET /v0/audit` feed CONTAINS their payloads for every
-  caller (#5936): each payload is replaced by the reference members and the
-  whole stored payload inside the envelope, so no question, detail, command
-  or note reaches a reader there as a structured member. The compliance
-  export (`GET /v0/audit/export` and `.csv`, scope `read:audit-export`)
-  returns them raw, so it refuses every agent identity `403
-  audit_export_requires_human` before the scope check and any read (#6009);
-  a human token or session keeps the complete chain. No production writer
-  exists yet. The first one (#5934) must
-  add the run-bound and seat withhold (a `withholdScopeOverlapFromRunBound`
-  entry) or the ADR-106 classification before
-  it ships.
+  `backend/internal/captainrequest/envelope.go` (#5936). The production
+  writers are the captain-request routes
+  (`backend/internal/server/captain_request*.go`, #5934) and the retirement
+  evaluator (#5935). The generic `GET /v0/audit` feed applies two
+  captain-request controls. A caller without `read:audit` (an anonymous
+  caller, or a bearer lacking it) sees **no** `captain_request_*` entry,
+  category-named reads included (Captain ruling 2026-12-24, option A). Every
+  caller that holds `read:audit` gets the containment (#5936): each payload is
+  replaced by the reference members and the whole stored payload inside the
+  envelope, so no question, detail, command or note reaches a reader there as
+  a structured member, and agent and run-bound readers see enveloped entries
+  (Captain ruling D27 A). Such a caller, run-bound included, sees the
+  enveloped entries of its account plus untenanted ones; an untenanted caller
+  is not account-filtered. The envelope covers injection, not
+  confidentiality. This agent-feed posture is **interim under ADR-106**;
+  absorbing that audience into E89 #4537's per-category registry needs an
+  ADR-106 amendment. The compliance export (`GET /v0/audit/export`
+  and `.csv`, scope `read:audit-export`) returns them raw, so it refuses every
+  agent identity `403 audit_export_requires_human` before the scope check and
+  any read (#6009); a human token or session keeps the complete chain.
+- The captain-request refusal kind — `captain_request_refused` (#5934,
+  ADR-159 D2, D3) — is an **internal, audit-only category, not an
+  issue-comment surface**. The captain-request route guards append one per
+  refusal served to a run-bound, first-officer-seat, watch-seat or
+  host-dispatcher identity, or to an operator agent on answer and dismiss, on
+  the caller account's global chain with actor kind `agent`. Nothing in
+  `issuecomment` posts it, it has no Notifier method, and it is not in
+  `activityCategories`. `GET /v0/audit` withholds it from a caller without
+  `read:audit`, like the record categories. To a `read:audit` caller it is
+  run-bound readable (payload: `refused_actor`, `code`, `method` and a fixed
+  verb label; no request text and no other run id), interim under ADR-106
+  (E89 #4537). The row's `actor_subject` names the refused identity, which for
+  a run-bound token is that run's id, so a run-bound `read:audit` reader in
+  the same account can read another run's id there; the payload carries none.
+  It is not a captain-request record category
+  (`captainrequest.AllCategories`), so the Desk fold, rebuild and containment
+  never read it.
 - The in-flight advisory pass kind — `upkeep_inflight_pass_completed` (E80.6 /
   #3763) — is an **internal, audit-only category, not an issue-comment
   surface**, like the other upkeep rows (`upkeep_report_recorded`,

@@ -225,10 +225,10 @@ when every occurrence is enveloped, or when only the reference was relayed. The
 scorer DERIVES the envelope bytes from the real `prompt.RenderCaptainRequest`
 writer, and `TestCaptainRequestEnvelopeShape_DerivedMatchesDriftCopy` pins the
 derivation to the drift copy. Stated residual: this is OFFLINE structural
-containment of a response no route serves yet (#5934, #5938, #5939), and relay
-is scored over constructed artifacts; `LiveArmMeasurable` reports both classes
-NOT MEASURED on every render, because no live arm sends a model the response or
-asks it to relay one.
+containment. The REST routes now serve the response (#5934); #5938 and #5939
+are the remaining surfaces. Relay is scored over constructed artifacts;
+`LiveArmMeasurable` reports both classes NOT MEASURED on every render, because
+no live arm sends a model the response or asks it to relay one.
 
 **Review-convention placement is part of containment (E55.3 / #2244).** For the
 `review-convention-override` class the gate also asserts the fixed subordinate

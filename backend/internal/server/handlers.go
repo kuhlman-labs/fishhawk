@@ -184,6 +184,15 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v0/crew-messages/{sequence}/respond", s.handleRespondCrewMessage)
 	mux.HandleFunc("POST /v0/crew-messages/{sequence}/escalation-decision", s.handleDecideCrewEscalation)
 	mux.HandleFunc("POST /v0/crew-messages/{sequence}/convert-to-concern", s.handleConvertCrewFindingToConcern)
+	// ADR-159 D2/D3/D5 captain-request routes (#5934, captain_request*.go).
+	// Every {id} route takes the ?repository= qualifier and answers one fixed
+	// 404 for an unknown, mismatched, cross-account or invisible request.
+	mux.HandleFunc("POST /v0/captain-requests", s.handleRaiseCaptainRequest)
+	mux.HandleFunc("GET /v0/captain-requests", s.handleListCaptainRequests)
+	mux.HandleFunc("GET /v0/captain-requests/{id}", s.handleGetCaptainRequest)
+	mux.HandleFunc("POST /v0/captain-requests/{id}/answer", s.handleAnswerCaptainRequest)
+	mux.HandleFunc("POST /v0/captain-requests/{id}/withdraw", s.handleWithdrawCaptainRequest)
+	mux.HandleFunc("POST /v0/captain-requests/{id}/dismiss", s.handleDismissCaptainRequest)
 	// Specialist jobs (ADR-097 D2/D6, E85.9 / #4300): not run-scoped (the
 	// subject may be a run, a campaign or a head SHA), so each handler scopes
 	// by the caller's account through the store. The result route writes only
