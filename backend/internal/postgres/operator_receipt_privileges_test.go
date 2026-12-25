@@ -69,22 +69,32 @@ func opPrivDenied(t *testing.T, db *pgx.Conn, reason, sql string, args ...any) {
 
 func opPrivCreator(t *testing.T, ctx context.Context, f *pg16Roles) *pgx.Conn {
 	t.Helper()
+	return opPrivCreateFor(t, ctx, f, op137Table, "", "public.accounts", "public.runs", "public.audit_entries")
+}
+
+// All object names are schema-qualified fixture constants. Grant only
+// column REFERENCES on the parents used by this migration.
+func opPrivCreateFor(t *testing.T, ctx context.Context, f *pg16Roles, table, routine string, parentTables ...string) *pgx.Conn {
+	t.Helper()
 	creator := opPrivLogin(t, ctx, f, "creator")
 	role := pgx.Identifier{creator.Config().User}.Sanitize()
-	const parents = "public.accounts, public.runs, public.audit_entries"
+	parents := strings.Join(parentTables, ", ")
 	// Run before the creator session closes and before pg16WithRoles drops
 	// the login. The independent observer remains open through both phases.
 	t.Cleanup(func() {
-		pg16Drop(t, creator, "DROP TABLE IF EXISTS "+op137Table)
+		if routine != "" {
+			pg16Drop(t, creator, "DROP FUNCTION IF EXISTS "+routine)
+		}
+		pg16Drop(t, creator, "DROP TABLE IF EXISTS "+table)
 		pg16Drop(t, f.admin, "REVOKE REFERENCES(id) ON "+parents+" FROM "+role)
 		pg16Drop(t, f.admin, "REVOKE SELECT, TRUNCATE, INSERT ON public.schema_migrations FROM "+role)
 		pg16Drop(t, f.admin, "REVOKE USAGE, CREATE ON SCHEMA public FROM "+role)
 		ctx, cancel := pg16Context()
 		defer cancel()
 		var clean bool
-		err := f.observer.QueryRow(ctx, `SELECT to_regclass('public.operator_action_receipts') IS NULL
+		err := f.observer.QueryRow(ctx, `SELECT to_regclass($2) IS NULL AND to_regprocedure(NULLIF($3::text,'')) IS NULL
 			AND NOT EXISTS (SELECT FROM pg_shdepend WHERE refclassid='pg_authid'::regclass
-				AND refobjid=$1::regrole AND dbid=(SELECT oid FROM pg_database WHERE datname=current_database()))`, role).Scan(&clean)
+				AND refobjid=$1::regrole AND dbid=(SELECT oid FROM pg_database WHERE datname=current_database()))`, role, table, routine).Scan(&clean)
 		if err != nil || !clean {
 			t.Errorf("creator objects or grants survived cleanup: clean=%t err=%v", clean, err)
 		}
@@ -96,20 +106,20 @@ func opPrivCreator(t *testing.T, ctx context.Context, f *pg16Roles) *pgx.Conn {
 		AND has_schema_privilege('public','USAGE') AND has_schema_privilege('public','CREATE')
 		AND has_table_privilege(oid,'SELECT') AND has_table_privilege(oid,'TRUNCATE') AND has_table_privilege(oid,'INSERT')
 		AND (SELECT bool_and(has_column_privilege(p,'id','REFERENCES') AND NOT has_table_privilege(p,'REFERENCES'))
-			FROM unnest(ARRAY['public.accounts','public.runs','public.audit_entries']) p)
-		FROM pg_class WHERE oid='public.schema_migrations'::regclass`) {
+			FROM unnest($1::text[]) p)
+		FROM pg_class WHERE oid='public.schema_migrations'::regclass`, parentTables) {
 		t.Fatal("expected separate journal owner and restricted creator with REFERENCES(id)")
 	}
 	return creator
 }
 
-func opPrivOwnerOnly(t *testing.T, db *pgx.Conn) {
+func opPrivOwnerOnly(t *testing.T, db *pgx.Conn, table string) {
 	t.Helper()
 	if !repositoryValue[bool](t, db, `SELECT relowner=current_user::regrole
 		AND coalesce(relacl,acldefault('r',relowner))=acldefault('r',relowner)
 		AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid=c.oid AND attacl IS NOT NULL)
 		AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid)
-		FROM pg_class c WHERE oid='public.operator_action_receipts'::regclass`) {
+		FROM pg_class c WHERE oid=$1::regclass`, table) {
 		t.Fatal("expected creator ownership, default owner-only ACL, no column grants or policies")
 	}
 }
@@ -118,9 +128,9 @@ func opPrivOwnerOnly(t *testing.T, db *pgx.Conn) {
 // profiles, outside the migration and the durable ACL/retry observations.
 func opPrivCount(t *testing.T, owner, read *pgx.Conn) {
 	t.Helper()
-	opPrivOwnerOnly(t, owner)
+	opPrivOwnerOnly(t, owner, op137Table)
 	role := pgx.Identifier{read.Config().User}.Sanitize()
-	defer opPrivOwnerOnly(t, owner)
+	defer opPrivOwnerOnly(t, owner, op137Table)
 	defer pg16Drop(t, owner, "REVOKE SELECT ON "+op137Table+" FROM "+role)
 	repositoryExec(t, owner, "GRANT SELECT ON "+op137Table+" TO "+role)
 	if !repositoryValue[bool](t, read, `SELECT NOT row_security_active(c.oid) AND EXISTS (
@@ -208,7 +218,7 @@ func TestOperatorReceiptVisibility(t *testing.T) {
 				}
 				owner := f.connect(t, ctx, creator.Config())
 				checkReceiptVersion(t, adminURL, owner, 137, false)
-				opPrivOwnerOnly(t, owner)
+				opPrivOwnerOnly(t, owner, op137Table)
 				if !repositoryValue[bool](t, owner, `SELECT current_setting('row_security')='on'
 					AND row_security_active('public.operator_action_receipts')`) {
 					t.Error("owner lacks active row security")
@@ -312,7 +322,7 @@ func TestOperatorReceiptDefaultACL(t *testing.T) {
 
 // Effective rights include inheritance. Count PUBLIC independently (grantee
 // zero) and policies even when RLS or a missing grant masks their effects.
-func opPrivInventory(t *testing.T, db *pgx.Conn, login string, want progressRights, wantPolicies int) {
+func opPrivInventory(t *testing.T, db *pgx.Conn, table, login string, want progressRights, wantPolicies int) {
 	t.Helper()
 	var got progressRights
 	var policies int
@@ -329,7 +339,7 @@ func opPrivInventory(t *testing.T, db *pgx.Conn, login string, want progressRigh
 			SELECT x.grantee,x.privilege_type FROM pg_attribute a, aclexplode(a.attacl) x WHERE a.attrelid=c.oid
 		) grants WHERE grantee=0),
 		(SELECT count(*) FROM pg_policy WHERE polrelid=c.oid)
-		FROM pg_class c WHERE c.oid='public.operator_action_receipts'::regclass`, login).
+		FROM pg_class c WHERE c.oid=$2::regclass`, login, table).
 		Scan(&got.table, &got.column, &got.public, &policies)
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +351,8 @@ func opPrivInventory(t *testing.T, db *pgx.Conn, login string, want progressRigh
 
 // P3–P6: each planted change is visible to the inventory in the granting
 // transaction, even when an unrelated session would still see a denial.
-func opPrivPlant(t *testing.T, admin *pgx.Conn, login, name string) {
+// The caller rolls back that transaction or the individual savepoint.
+func opPrivPlant(t *testing.T, admin *pgx.Conn, table, column, login, name string) {
 	t.Helper()
 	role := pgx.Identifier{login}.Sanitize()
 	var want progressRights
@@ -349,33 +360,31 @@ func opPrivPlant(t *testing.T, admin *pgx.Conn, login, name string) {
 	var stmt, witness string
 	switch name {
 	case "table":
-		stmt = "GRANT SELECT ON " + op137Table + " TO " + role
+		stmt = "GRANT SELECT ON " + table + " TO " + role
 		witness = "SELECT FROM aclexplode(c.relacl) WHERE grantee=$1::regrole AND privilege_type='SELECT'"
 		want.table, want.column = "SELECT", "SELECT"
 	case "column":
-		stmt = "GRANT UPDATE(id) ON " + op137Table + " TO " + role
+		stmt = "GRANT UPDATE(" + column + ") ON " + table + " TO " + role
 		witness = `SELECT FROM pg_attribute a, aclexplode(a.attacl) x WHERE a.attrelid=c.oid
-			AND a.attname='id' AND x.grantee=$1::regrole AND x.privilege_type='UPDATE'`
+			AND a.attname='` + column + `' AND x.grantee=$1::regrole AND x.privilege_type='UPDATE'`
 		want.column = "UPDATE"
 	case "public":
-		stmt = "GRANT SELECT ON " + op137Table + " TO PUBLIC"
+		stmt = "GRANT SELECT ON " + table + " TO PUBLIC"
 		witness = "SELECT FROM aclexplode(c.relacl) WHERE grantee=0 AND privilege_type='SELECT'"
 		want.table, want.column, want.public = "SELECT", "SELECT", "SELECT"
 	case "policy":
-		stmt = "CREATE POLICY readable ON " + op137Table + " FOR SELECT USING (true)"
+		stmt = "CREATE POLICY readable ON " + table + " FOR SELECT USING (true)"
 		witness = `SELECT FROM pg_policy WHERE polrelid=c.oid AND polname='readable'
 			AND polpermissive AND pg_get_expr(polqual,polrelid)='true'`
 		policies = 1
 	}
-	repositoryExec(t, admin, "BEGIN")
-	defer op137Rollback(t, admin, "ROLLBACK")
-	opPrivInventory(t, admin, login, progressRights{}, 0)
+	opPrivInventory(t, admin, table, login, progressRights{}, 0)
 	repositoryExec(t, admin, stmt)
 	if !repositoryValue[bool](t, admin, `SELECT relrowsecurity AND relforcerowsecurity AND relowner<>$1::regrole
-		AND EXISTS (`+witness+`) FROM pg_class c WHERE c.oid='public.operator_action_receipts'::regclass`, role) {
+		AND EXISTS (`+witness+`) FROM pg_class c WHERE c.oid=$2::regclass`, role, table) {
 		t.Fatalf("missing %s witness under forced RLS", name)
 	}
-	opPrivInventory(t, admin, login, want, policies)
+	opPrivInventory(t, admin, table, login, want, policies)
 }
 
 func TestOperatorReceiptPrivileges(t *testing.T) {
@@ -394,8 +403,8 @@ func TestOperatorReceiptPrivileges(t *testing.T) {
 					AND NOT pg_has_role(relowner,'MEMBER') FROM pg_class WHERE oid='public.operator_action_receipts'::regclass`) {
 					t.Fatal("expected public USAGE and no path to owner")
 				}
-				opPrivInventory(t, probe, login, progressRights{}, 0)
-				opPrivOwnerOnly(t, f.admin)
+				opPrivInventory(t, probe, op137Table, login, progressRights{}, 0)
+				opPrivOwnerOnly(t, f.admin, op137Table)
 				const reason = "permission denied for table operator_action_receipts"
 				opPrivDenied(t, probe, reason, "SELECT * FROM "+op137Table)
 				opPrivDenied(t, probe, reason, op137Insert, row)
@@ -404,11 +413,15 @@ func TestOperatorReceiptPrivileges(t *testing.T) {
 				opPrivDenied(t, probe, reason, "TRUNCATE "+op137Table)
 				if name == "app" {
 					for _, kind := range []string{"table", "column", "public", "policy"} {
-						t.Run(kind, func(t *testing.T) { opPrivPlant(t, f.admin, login, kind) })
+						t.Run(kind, func(t *testing.T) {
+							repositoryExec(t, f.admin, "BEGIN")
+							defer op137Rollback(t, f.admin, "ROLLBACK")
+							opPrivPlant(t, f.admin, op137Table, "id", login, kind)
+						})
 					}
 				}
 				read := observe()
-				opPrivInventory(t, read, login, progressRights{}, 0)
+				opPrivInventory(t, read, op137Table, login, progressRights{}, 0)
 				op137CheckInert(t, read)
 				if opCatSnapshot(t, read) != before {
 					t.Error("privilege probes changed durable schema, grants, journal, cursor or data")
