@@ -239,7 +239,10 @@ func newHoldNoticeFixture(t *testing.T) *holdNoticeFixture {
 	f.s.nowFunc = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return f.now }
 	prev := holdNoticeMailbox
 	holdNoticeMailbox = func(*Server) holdNoticeSender { return f.sender }
-	t.Cleanup(func() { holdNoticeMailbox = prev })
+	t.Cleanup(func() {
+		f.s.waitHoldNotices()
+		holdNoticeMailbox = prev
+	})
 	return f
 }
 
