@@ -692,6 +692,7 @@ func duplicateMigrationPrefixes(entries []string) []string {
 // the embed silently empties.
 func TestMigrations_EmbeddedFiles(t *testing.T) {
 	t.Parallel()
+	checkClockPair(t)
 	mfs := postgres.Migrations()
 	var entries []string
 	if err := fs.WalkDir(mfs, ".", func(path string, d fs.DirEntry, err error) error {
@@ -11870,6 +11871,10 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
 		         AND indrelid=to_regclass('public.receipt_expiry_progress')
 		         AND indexrelid=to_regclass('public.receipt_expiry_progress_pkey')))
+		 AND NOT (tablename='run_terminal_clocks' AND indexname='run_terminal_clocks_pkey'
+		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
+		         AND indrelid=to_regclass('public.run_terminal_clocks')
+		         AND indexrelid=to_regclass('public.run_terminal_clocks_pkey')))
 		 AND NOT (tablename='operator_action_receipts' AND indexname IN (
 		     'operator_action_receipts_pkey', 'operator_action_receipts_caller_key_idx',
 		     'operator_action_receipts_key_target_idx', 'operator_action_receipts_target_id_idx',
@@ -11884,6 +11889,9 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_expiry_progress')
 		      OR (contype,conname) NOT IN (('p','receipt_expiry_progress_pkey'),
 		          ('c','receipt_expiry_progress_singleton_true'),('c','receipt_expiry_progress_cursor_null')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.run_terminal_clocks')
+		      OR (contype,conname) NOT IN (('p','run_terminal_clocks_pkey'),('f','run_terminal_clocks_run_id_fkey'),
+		          ('c','run_terminal_clocks_finite'),('c','run_terminal_clocks_inert')))
 		 AND (conrelid IS DISTINCT FROM to_regclass('public.operator_action_receipts')
 		      OR (contype,conname) NOT IN (
 		          ('p','operator_action_receipts_pkey'),
@@ -13003,5 +13011,42 @@ func TestMigrateDown_OperatorActionReceiptsReversal(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(136, false)
+	up()
+}
+
+func checkClockPair(t *testing.T) {
+	t.Helper()
+	files, err := fs.Glob(postgres.Migrations(), "0138_*")
+	if err != nil || !reflect.DeepEqual(files, []string{clockDown, clockUp}) {
+		t.Fatalf("unexpected 0138 pair: %v, err=%v", files, err)
+	}
+}
+
+func TestMigrateDown_RunTerminalClocksReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	checkClockPair(t)
+	dsn := startContainer(t)
+	historicalPrefix(t, dsn, "0137")
+	db := historicalOpen(t, timer, dsn, 137)
+	before := clockPrefix(t, db)
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, dsn, "0138")
+		read := clockRead(t, dsn)
+		checkReceiptVersion(t, dsn, read, 138, false)
+		clockPrevious(t, read, before)
+	}
+	up()
+	if err := postgres.MigrateDown(dsn); err != nil {
+		t.Fatal(err)
+	}
+	read := clockRead(t, dsn)
+	checkReceiptVersion(t, dsn, read, 137, false)
+	after := opCatSnapshot(t, read)
+	before.journal = after.journal
+	if after != before {
+		t.Fatalf("clean 137 failed to restore prefix: clock=%d routine=%d", after.clockOID, after.trackerOID)
+	}
 	up()
 }

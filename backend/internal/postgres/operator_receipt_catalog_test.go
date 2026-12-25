@@ -22,6 +22,8 @@ type opCatState struct {
 	legacy, identities, seed, journal   string
 	oid                                 uint32
 	visibility, rows                    string
+	clockOID, trackerOID                uint32
+	clockVisibility, clockRows          string
 }
 
 func opCatSnapshot(t *testing.T, read *pgx.Conn) opCatState {
@@ -41,19 +43,31 @@ func opCatSnapshot(t *testing.T, read *pgx.Conn) opCatState {
 		// Retain both endpoints, class IDs, dependency kinds and column
 		// numbers, including internal as well as automatic dependencies.
 		edges: repositoryValue[string](t, read, `WITH rels AS (
-			SELECT oid FROM pg_class WHERE relnamespace='public'::regnamespace)
+			SELECT oid FROM pg_class WHERE relnamespace='public'::regnamespace),
+			routines AS (SELECT oid FROM pg_proc WHERE pronamespace='public'::regnamespace)
 			SELECT jsonb_agg(d ORDER BY classid,objid,objsubid,refclassid,refobjid,refobjsubid,deptype)::text
 			FROM pg_depend d WHERE (refclassid='pg_class'::regclass AND refobjid IN (SELECT oid FROM rels))
-				OR (classid='pg_class'::regclass AND objid IN (SELECT oid FROM rels))`),
+				OR (classid='pg_class'::regclass AND objid IN (SELECT oid FROM rels))
+				OR (refclassid='pg_proc'::regclass AND refobjid IN (SELECT oid FROM routines))
+				OR (classid='pg_proc'::regclass AND objid IN (SELECT oid FROM routines))`),
 		sequences: repositoryValue[string](t, read, `SELECT coalesce(jsonb_agg(jsonb_build_array(s,v.last_value)
 			ORDER BY seqrelid)::text,'[]') FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid
 			JOIN pg_sequences v ON v.schemaname='public' AND v.sequencename=c.relname
 			WHERE c.relnamespace='public'::regnamespace`),
-		oid:  repositoryValue[uint32](t, read, "SELECT coalesce(to_regclass('public.operator_action_receipts')::oid,0)"),
-		rows: "absent",
+		oid:        repositoryValue[uint32](t, read, "SELECT coalesce(to_regclass('public.operator_action_receipts')::oid,0)"),
+		clockOID:   repositoryValue[uint32](t, read, "SELECT coalesce(to_regclass('public.run_terminal_clocks')::oid,0)"),
+		trackerOID: repositoryValue[uint32](t, read, "SELECT coalesce(to_regprocedure('public.fishhawk_track_run_terminal_clock()')::oid,0)"),
 	}
-	if s.oid == 0 {
-		return s
+	s.visibility, s.rows = opCatRows(t, read, s.oid, op137Table)
+	s.clockVisibility, s.clockRows = opCatRows(t, read, s.clockOID, clockTable)
+	return s
+}
+
+// table is a schema-qualified fixture constant.
+func opCatRows(t *testing.T, read *pgx.Conn, oid uint32, table string) (visibility, rows string) {
+	t.Helper()
+	if oid == 0 {
+		return "", "absent"
 	}
 	// A BYPASSRLS observer may still lack SELECT on a restricted creator's
 	// table. Preserve that fact through both retries. An independent count
@@ -63,24 +77,24 @@ func opCatSnapshot(t *testing.T, read *pgx.Conn) opCatState {
 	err := read.QueryRow(t.Context(), `SELECT c.relkind, has_table_privilege(c.oid,'SELECT'), row_security_active(c.oid),
 		jsonb_build_array(current_user::regrole::oid,r.rolsuper,r.rolbypassrls,has_table_privilege(c.oid,'SELECT'),
 			row_security_active(c.oid),current_setting('row_security'),c.reltype,c.reltoastrelid)::text
-		FROM pg_class c JOIN pg_roles r ON r.rolname=current_user WHERE c.oid=$1`, s.oid).
-		Scan(&kind, &canRead, &filtered, &s.visibility)
+		FROM pg_class c JOIN pg_roles r ON r.rolname=current_user WHERE c.oid=$1`, oid).
+		Scan(&kind, &canRead, &filtered, &visibility)
 	if err != nil {
 		t.Fatal(err)
 	}
 	switch {
 	case !canRead:
-		s.rows = "no SELECT"
+		rows = "no SELECT"
 	case filtered:
-		s.rows = "RLS active"
+		rows = "RLS active"
 	case kind == "v":
-		s.rows = repositoryValue[string](t, read, `SELECT coalesce(jsonb_agg(r ORDER BY to_jsonb(r))::text,'[]')
-			FROM public.operator_action_receipts r`)
+		rows = repositoryValue[string](t, read, `SELECT coalesce(jsonb_agg(r ORDER BY to_jsonb(r))::text,'[]')
+			FROM `+table+` r`)
 	default:
-		s.rows = repositoryValue[string](t, read, `SELECT coalesce(jsonb_agg(jsonb_build_array(tableoid,xmin,r)
-			ORDER BY tableoid,ctid)::text,'[]') FROM public.operator_action_receipts r`)
+		rows = repositoryValue[string](t, read, `SELECT coalesce(jsonb_agg(jsonb_build_array(tableoid,xmin,r)
+			ORDER BY tableoid,ctid)::text,'[]') FROM `+table+` r`)
 	}
-	return s
+	return visibility, rows
 }
 
 // Supply a fresh connection factory so role fixtures can use f.connect and
@@ -423,6 +437,12 @@ func opCatPrevious(t *testing.T, read *pgx.Conn, before opCatState) {
 		after.seed != before.seed || after.defaults != before.defaults || after.sequences != before.sequences {
 		t.Error("0137 changed earlier data, audit, repository identity, defaults, sequences or progress xmin, or wrong receipt identity")
 	}
+	opCatDelta(t, read, before, after, oid, 0)
+}
+
+// A zero routine OID preserves the entire routine group at 0137.
+func opCatDelta(t *testing.T, read *pgx.Conn, before, after opCatState, oid, routine uint32) {
+	t.Helper()
 	if !repositoryValue[bool](t, read, `WITH rels AS (
 			SELECT $3::oid AS oid UNION ALL SELECT indexrelid FROM pg_index WHERE indrelid=$3
 		), types AS (
@@ -439,6 +459,7 @@ func opCatPrevious(t *testing.T, read *pgx.Conn, before opCatState) {
 			 WHEN 3 THEN (obj->>'attrelid')::oid IN (SELECT oid FROM rels)
 			 WHEN 5 THEN (obj->>'indexrelid')::oid IN (SELECT oid FROM rels)
 			 WHEN 6 THEN (obj->>'oid')::oid IN (SELECT oid FROM cons)
+			 WHEN 8 THEN (obj->>'oid')::oid=$6::oid
 			 WHEN 9 THEN (obj->>'oid')::oid IN (SELECT oid FROM ri)
 			 ELSE false END
 		) ORDER BY n)
@@ -449,10 +470,11 @@ func opCatPrevious(t *testing.T, read *pgx.Conn, before opCatState) {
 				UNION ALL SELECT 'pg_class'::regclass,reltoastrelid FROM pg_class WHERE oid=$3
 				UNION ALL SELECT 'pg_type'::regclass,oid FROM types
 				UNION ALL SELECT 'pg_constraint'::regclass,oid FROM cons
-				UNION ALL SELECT 'pg_trigger'::regclass,oid FROM ri))
+				UNION ALL SELECT 'pg_trigger'::regclass,oid FROM ri
+				UNION ALL SELECT 'pg_proc'::regclass,$6::oid WHERE $6<>0))
 		FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY groups(grp,n)`,
-		before.catalog, after.catalog, oid, before.edges, after.edges) {
-		t.Error("0137 changed the previous public catalog or dependencies outside the checked receipt OIDs")
+		before.catalog, after.catalog, oid, before.edges, after.edges, routine) {
+		t.Error("changed the previous public catalog or dependencies outside the checked OIDs")
 	}
 }
 
