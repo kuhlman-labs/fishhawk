@@ -95,14 +95,15 @@ func TestRunTerminalClockTransitions(t *testing.T) {
 		}
 	}
 	// Only accept a newly observed tuple on genuine entry. Keep the
-	// previous tuple (or its absence) for every other terminal write.
+	// previous tuple (or its absence) unless the run leaves a terminal state.
 	record := func(t *testing.T, id uuid.UUID, from, to string, lower time.Time) {
 		t.Helper()
 		clockRunState(t, read, id, to)
+		wasTerminal, isTerminal := run.State(from).IsTerminal(), run.State(to).IsTerminal()
 		switch {
-		case !run.State(to).IsTerminal():
+		case wasTerminal && !isTerminal:
 			delete(want, id)
-		case !run.State(from).IsTerminal():
+		case !wasTerminal && isTerminal:
 			stamp := clockSet(t, read)[id]
 			clockInterval(t, stamp, lower, clockNow(t, read))
 			want[id] = stamp
@@ -144,6 +145,15 @@ func TestRunTerminalClockTransitions(t *testing.T) {
 			})
 		}
 	}
+	t.Run("seeded-nonterminal", func(t *testing.T) {
+		id := uuid.New()
+		write(t, id, "", "pending")
+		repositoryExec(t, w, clockInsert, id)
+		want[id] = clockSet(t, read)[id]
+		check(t)
+		edit(t, id, "pending")
+		write(t, id, "pending", "running")
+	})
 	t.Run("mixed", func(t *testing.T) {
 		a, b, c, d := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 		write(t, a, "", "running")
@@ -177,6 +187,35 @@ func TestRunTerminalClockTransitions(t *testing.T) {
 			t.Errorf("want source-OID refusal, got %v", err)
 		}
 		check(t)
+	})
+	t.Run("shape", func(t *testing.T) {
+		id := uuid.New()
+		write(t, id, "", "failed")
+		repositoryExec(t, w, "DROP TRIGGER track_terminal ON public.runs")
+		const update = "UPDATE public.runs SET state='running' WHERE id=$1"
+		const remove = "DELETE FROM public.runs WHERE id=$1"
+		const message = "fishhawk_track_run_terminal_clock requires AFTER INSERT OR UPDATE FOR EACH ROW"
+		for _, tc := range []struct{ event, level, sql string }{
+			{"BEFORE UPDATE", "ROW", update},
+			{"AFTER UPDATE", "STATEMENT", update},
+			{"BEFORE DELETE", "ROW", remove},
+			{"AFTER DELETE", "ROW", remove},
+		} {
+			t.Run(tc.event+" "+tc.level, func(t *testing.T) {
+				repositoryExec(t, w, "CREATE TRIGGER wrong_shape "+tc.event+" ON public.runs FOR EACH "+tc.level+
+					" EXECUTE FUNCTION "+clockRoutine)
+				defer pg16Drop(t, w, "DROP TRIGGER wrong_shape ON public.runs")
+				before := clockSnapshot(t, read)
+				_, err := w.Exec(t.Context(), tc.sql, id)
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != "P0001" || pg.Message != message {
+					t.Errorf("want P0001 %q, got %v", message, err)
+				}
+				if clockSnapshot(t, read) != before {
+					t.Error("wrong trigger shape changed runs or clocks (values or xmin)")
+				}
+			})
+		}
 	})
 }
 

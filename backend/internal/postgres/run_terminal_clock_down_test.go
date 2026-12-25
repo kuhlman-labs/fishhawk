@@ -237,7 +237,7 @@ func clockWrongOwner(t *testing.T) {
 				reason := clockInvalidRoutine
 				if name == "table" {
 					reason = clockRelation
-					creator, _ = clockRestrictedCreator(t, ctx, f)
+					creator, _ = clockRestrictedCreator(t, ctx, f, "creator")
 					tableOwner, routineOwner = creator, f.admin
 					// TRUNCATE permits the initial ACCESS EXCLUSIVE lock.
 					repositoryExec(t, creator, "GRANT TRUNCATE ON "+clockTable+" TO "+pgx.Identifier{f.admin.Config().User}.Sanitize())
@@ -270,11 +270,49 @@ func clockWrongOwner(t *testing.T) {
 	}
 }
 
+func TestRunTerminalClockQuotedOwner(t *testing.T) {
+	for _, kind := range []string{"MixedOwner", "a.b"} {
+		t.Run(kind, func(t *testing.T) {
+			opPrivRoles(t, func(ctx context.Context, f *pg16Roles, observe func() *pgx.Conn) {
+				repositoryExec(t, f.admin, clockInsertRun, uuid.New(), "failed")
+				rows := receiptLegacyRows(t, f.observer)
+				owner, dsn := clockRestrictedCreator(t, ctx, f, kind)
+				// FORCE requires unfiltered visibility for the down emptiness check.
+				repositoryExec(t, f.admin, "ALTER ROLE "+pgx.Identifier{owner.Config().User}.Sanitize()+" BYPASSRLS")
+				if err := op137Step(dsn, clockPairs(t), false); err != nil {
+					t.Fatal(err)
+				}
+				read := observe()
+				checkReceiptVersion(t, dsn, read, 137, false)
+				if after := opCatSnapshot(t, read); after.clockOID != 0 || after.trackerOID != 0 || after.legacy != rows {
+					t.Fatal("quoted owner reversal left clock objects or changed earlier rows or xmin")
+				}
+
+				if err := op137Step(dsn, clockPairs(t), true); err != nil {
+					t.Fatal(err)
+				}
+				checkReceiptVersion(t, dsn, owner, 138, false)
+				repositoryExec(t, owner, clockRemoveBarrier)
+				verify := func() *pgx.Conn {
+					if len(clockSet(t, owner)) != 0 || repositoryValue[bool](t, owner,
+						"SELECT EXISTS(SELECT"+clockConstraints+"conname='run_terminal_clocks_inert')") {
+						t.Fatal("expected empty clock table without the barrier")
+					}
+					return observe()
+				}
+				before := opCatSnapshot(t, verify())
+				err := op137Step(dsn, clockPairs(t), false)
+				migrationRefusal{code: "P0001", reason: clockInvalidBarrier}.check(t, dsn, verify, before, 137, err)
+			})
+		})
+	}
+}
+
 func clockDownVisibility(t *testing.T) {
 	for _, name := range []string{"empty", "hidden"} {
 		t.Run(name, func(t *testing.T) {
 			opPrivRoles(t, func(ctx context.Context, f *pg16Roles, observe func() *pgx.Conn) {
-				owner, dsn := clockRestrictedCreator(t, ctx, f)
+				owner, dsn := clockRestrictedCreator(t, ctx, f, "creator")
 				want := map[uuid.UUID]clockStamp{}
 				if name == "hidden" {
 					id := uuid.New()
@@ -307,6 +345,9 @@ func TestRunTerminalClockDependencies(t *testing.T) {
 	const edge = `SELECT to_jsonb(d)::text FROM pg_depend d
 		WHERE d.refclassid='pg_class'::regclass AND d.refobjid='public.run_terminal_clocks'::regclass AND d.objsubid=0 AND `
 	const auto = edge + "d.deptype='a' AND "
+	const identity = clockAlter + "ADD COLUMN extra bigint GENERATED ALWAYS AS IDENTITY"
+	const internal = edge + `d.deptype='i' AND d.refobjsubid=3 AND d.classid='pg_class'::regclass
+			AND d.objid='public.run_terminal_clocks_extra_seq'::regclass`
 	for _, tc := range []struct{ name, setup, witness, reason string }{
 		{"index", "CREATE INDEX extra ON " + clockTable + " (terminal_since)",
 			auto + "d.refobjsubid=2 AND d.classid='pg_class'::regclass AND d.objid='public.extra'::regclass", clockDependency},
@@ -317,9 +358,7 @@ func TestRunTerminalClockDependencies(t *testing.T) {
 			auto + "d.refobjsubid=2 AND d.classid='pg_class'::regclass AND d.objid='public.extra'::regclass", clockDependency},
 		// Column shape must fire first. With just column 3 admitted, its
 		// identity sequence must still be caught by the internal edge.
-		{"identity", clockAlter + "ADD COLUMN extra bigint GENERATED ALWAYS AS IDENTITY",
-			edge + `d.deptype='i' AND d.refobjsubid=3 AND d.classid='pg_class'::regclass
-			AND d.objid='public.run_terminal_clocks_extra_seq'::regclass`, clockColumns},
+		{"identity", identity, internal, clockColumns},
 		{"trigger", `CREATE FUNCTION public.extra() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
 			CREATE TRIGGER extra AFTER INSERT ON ` + clockTable + " FOR EACH ROW EXECUTE FUNCTION public.extra()",
 			auto + `d.refobjsubid=0 AND d.classid='pg_trigger'::regclass AND
@@ -337,6 +376,27 @@ func TestRunTerminalClockDependencies(t *testing.T) {
 			clockDependent(t, tc.setup, tc.witness, want)
 		})
 	}
+	t.Run("internal", func(t *testing.T) {
+		timer := pg16StartTiming(t)
+		defer timer.done()
+		db := clockClone(t, timer)
+		populateProgressHistory(t, db)
+		repositoryExec(t, db.writer, identity)
+		// Exempt only this extra identity column from the earlier shape check.
+		pairs := migrationVariant(t, clockPairs(t), clockDown, "attnum > 0",
+			`attnum > 0 AND NOT (attnum=3 AND attname='extra' AND atttypid='pg_catalog.int8'::regtype AND attidentity='a')`)
+		before := opCatSnapshot(t, db.reader)
+		witness := repositoryValue[string](t, db.reader, internal)
+		verify := func() *pgx.Conn {
+			read := clockRead(t, db.url)
+			if repositoryValue[string](t, read, internal) != witness {
+				t.Error("identity dependency changed")
+			}
+			return read
+		}
+		err := op137Step(db.url, pairs, false)
+		migrationRefusal{code: "P0001", reason: clockDependency}.check(t, db.url, verify, before, 137, err)
+	})
 	for _, tc := range []struct{ name, table, enabled string }{
 		{"runs", "public.runs", "O"}, {"disabled-runs", "public.runs", "D"},
 		{"other", "other.source", "O"}, {"disabled-other", "other.source", "D"},

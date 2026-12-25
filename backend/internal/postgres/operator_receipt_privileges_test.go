@@ -69,14 +69,14 @@ func opPrivDenied(t *testing.T, db *pgx.Conn, reason, sql string, args ...any) {
 
 func opPrivCreator(t *testing.T, ctx context.Context, f *pg16Roles) *pgx.Conn {
 	t.Helper()
-	return opPrivCreateFor(t, ctx, f, op137Table, "", "public.accounts", "public.runs", "public.audit_entries")
+	return opPrivCreateFor(t, ctx, f, "creator", op137Table, "", "public.accounts", "public.runs", "public.audit_entries")
 }
 
 // All object names are schema-qualified fixture constants. Grant only
 // column REFERENCES on the parents used by this migration.
-func opPrivCreateFor(t *testing.T, ctx context.Context, f *pg16Roles, table, routine string, parentTables ...string) *pgx.Conn {
+func opPrivCreateFor(t *testing.T, ctx context.Context, f *pg16Roles, kind, table, routine string, parentTables ...string) *pgx.Conn {
 	t.Helper()
-	creator := opPrivLogin(t, ctx, f, "creator")
+	creator := opPrivLogin(t, ctx, f, kind)
 	role := pgx.Identifier{creator.Config().User}.Sanitize()
 	parents := strings.Join(parentTables, ", ")
 	// Run before the creator session closes and before pg16WithRoles drops
@@ -115,7 +115,7 @@ func opPrivCreateFor(t *testing.T, ctx context.Context, f *pg16Roles, table, rou
 
 func opPrivOwnerOnly(t *testing.T, db *pgx.Conn, table string) {
 	t.Helper()
-	if !repositoryValue[bool](t, db, `SELECT relowner=current_user::regrole
+	if !repositoryValue[bool](t, db, `SELECT pg_get_userbyid(relowner)=current_user
 		AND coalesce(relacl,acldefault('r',relowner))=acldefault('r',relowner)
 		AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid=c.oid AND attacl IS NOT NULL)
 		AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid)

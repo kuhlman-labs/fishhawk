@@ -28,7 +28,7 @@ BEGIN
         JOIN pg_catalog.pg_type r ON r.oid = c.reltype
         JOIN pg_catalog.pg_type a ON a.oid = r.typarray
         WHERE c.oid = clocks AND c.relkind = 'r' AND c.relpersistence = 'p'
-          AND c.relowner = current_user::pg_catalog.regrole AND NOT c.relispartition
+          AND pg_catalog.pg_get_userbyid(c.relowner) = current_user AND NOT c.relispartition
           AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap')
           AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhparent = clocks OR inhrelid = clocks)
           AND r.typrelid = clocks AND r.typtype = 'c' AND r.typname = c.relname
@@ -87,7 +87,7 @@ BEGIN
     JOIN pg_catalog.pg_class r ON r.oid = i.indexrelid
     WHERE c.conrelid = clocks AND c.conname = 'run_terminal_clocks_pkey' AND c.contype = 'p'
       AND c.conkey = ARRAY[1]::smallint[] AND c.conislocal AND c.convalidated AND NOT c.condeferrable
-      AND r.relkind = 'i' AND r.relpersistence = 'p' AND r.relowner = current_user::pg_catalog.regrole
+      AND r.relkind = 'i' AND r.relpersistence = 'p' AND pg_catalog.pg_get_userbyid(r.relowner) = current_user
       AND i.indisprimary AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
       AND pg_catalog.pg_get_indexdef(i.indexrelid) =
           'CREATE UNIQUE INDEX run_terminal_clocks_pkey ON public.run_terminal_clocks USING btree (run_id)';
@@ -120,7 +120,7 @@ BEGIN
     tracker := pg_catalog.to_regprocedure('public.fishhawk_track_run_terminal_clock()');
     IF NOT EXISTS (
         SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang
-        WHERE p.oid = tracker AND p.proowner = current_user::pg_catalog.regrole
+        WHERE p.oid = tracker AND pg_catalog.pg_get_userbyid(p.proowner) = current_user
           AND p.prokind = 'f' AND p.pronargs = 0 AND p.proallargtypes IS NULL
           AND p.prorettype = 'pg_catalog.trigger'::pg_catalog.regtype AND NOT p.proretset
           AND l.lanname = 'plpgsql' AND p.provolatile = 'v' AND p.prosecdef
@@ -133,6 +133,9 @@ DECLARE
 BEGIN
     IF TG_RELID <> 'public.runs'::pg_catalog.regclass THEN
         RAISE EXCEPTION 'fishhawk_track_run_terminal_clock requires public.runs';
+    END IF;
+    IF TG_WHEN <> 'AFTER' OR TG_LEVEL <> 'ROW' OR TG_OP NOT IN ('INSERT', 'UPDATE') THEN
+        RAISE EXCEPTION 'fishhawk_track_run_terminal_clock requires AFTER INSERT OR UPDATE FOR EACH ROW';
     END IF;
     IF TG_OP = 'UPDATE' THEN
         was_terminal := OLD.state IN ('succeeded', 'failed', 'cancelled');

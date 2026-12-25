@@ -22,19 +22,19 @@ const (
 // Start at the real 137 prefix. The restricted login creates both
 // objects through the driver. Leave the barrier in place for
 // callers testing denial or down, and register cleanup before migration.
-func clockRestrictedCreator(t *testing.T, ctx context.Context, f *pg16Roles) (*pgx.Conn, string) {
+func clockRestrictedCreator(t *testing.T, ctx context.Context, f *pg16Roles, kind string) (*pgx.Conn, string) {
 	t.Helper()
 	adminURL := f.admin.Config().ConnString()
 	downThrough(t, adminURL, "0138")
 	checkReceiptVersion(t, adminURL, f.observer, 137, false)
-	creator := opPrivCreateFor(t, ctx, f, clockTable, clockRoutine, "public.runs")
+	creator := opPrivCreateFor(t, ctx, f, kind, clockTable, clockRoutine, "public.runs")
 	dsn := progressCreatorURL(t, creator.Config())
 	if err := op137Step(dsn, clockPairs(t), true); err != nil {
 		t.Fatalf("restricted creator up: %s journal=%s", pg16ErrorCode(err), receiptJournal(t, f.observer))
 	}
 	checkReceiptVersion(t, adminURL, creator, 138, false)
 	opPrivOwnerOnly(t, creator, clockTable)
-	if !repositoryValue[bool](t, creator, `SELECT proowner=current_user::regrole AND
+	if !repositoryValue[bool](t, creator, `SELECT pg_get_userbyid(proowner)=current_user AND
 		coalesce(proacl,acldefault('f',proowner))=ARRAY[makeaclitem(proowner,proowner,'EXECUTE',false)]
 		FROM pg_proc WHERE oid=$1::regprocedure`, clockRoutine) {
 		t.Fatal("expected creator ownership and exclusive EXECUTE")
@@ -159,7 +159,7 @@ func clockInspectHidden(t *testing.T, owner *pgx.Conn) map[uuid.UUID]clockStamp 
 func TestRunTerminalClockOwners(t *testing.T) {
 	t.Run("barrier", func(t *testing.T) {
 		opPrivRoles(t, func(ctx context.Context, f *pg16Roles, _ func() *pgx.Conn) {
-			owner, _ := clockRestrictedCreator(t, ctx, f)
+			owner, _ := clockRestrictedCreator(t, ctx, f, "creator")
 			id := uuid.New()
 			repositoryExec(t, f.admin, clockInsertRun, id, "failed")
 			opPrivDenied(t, owner, `new row violates row-level security policy for table "run_terminal_clocks"`, clockInsert, id)
@@ -178,7 +178,7 @@ func TestRunTerminalClockOwners(t *testing.T) {
 			opPrivRoles(t, func(ctx context.Context, f *pg16Roles, _ func() *pgx.Conn) {
 				owner := f.admin
 				if name == "restricted" {
-					owner, _ = clockRestrictedCreator(t, ctx, f)
+					owner, _ = clockRestrictedCreator(t, ctx, f, "creator")
 				} else {
 					downThrough(t, f.admin.Config().ConnString(), "0139")
 					clockCheck(t, f.observer)

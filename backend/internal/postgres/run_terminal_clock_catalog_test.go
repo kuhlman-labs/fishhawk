@@ -19,6 +19,9 @@ BEGIN
     IF TG_RELID <> 'public.runs'::pg_catalog.regclass THEN
         RAISE EXCEPTION 'fishhawk_track_run_terminal_clock requires public.runs';
     END IF;
+    IF TG_WHEN <> 'AFTER' OR TG_LEVEL <> 'ROW' OR TG_OP NOT IN ('INSERT', 'UPDATE') THEN
+        RAISE EXCEPTION 'fishhawk_track_run_terminal_clock requires AFTER INSERT OR UPDATE FOR EACH ROW';
+    END IF;
     IF TG_OP = 'UPDATE' THEN
         was_terminal := OLD.state IN ('succeeded', 'failed', 'cancelled');
     END IF;

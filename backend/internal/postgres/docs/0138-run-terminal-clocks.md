@@ -29,18 +29,20 @@ SELECT current_database(), session_user, current_user, current_schema(),
        has_schema_privilege('public','USAGE') AS schema_usage,
        has_schema_privilege('public','CREATE') AS schema_create,
        has_language_privilege('plpgsql','USAGE') AS language_usage;
+WITH creator AS (SELECT oid AS creator_oid FROM pg_catalog.pg_roles WHERE rolname = current_user)
 SELECT rolname, rolsuper, rolbypassrls, rolcanlogin,
-       pg_has_role(oid, current_user::regrole, 'USAGE') AS inherits_owner,
-       pg_has_role(oid, current_user::regrole, 'SET') AS can_set_owner,
-       pg_has_role(current_user::regrole, oid, 'MEMBER') AS creator_is_member
-FROM pg_roles
-WHERE rolsuper OR rolbypassrls OR pg_has_role(oid, current_user::regrole, 'MEMBER')
-   OR pg_has_role(current_user::regrole, oid, 'MEMBER');
+       pg_has_role(oid, creator_oid, 'USAGE') AS inherits_owner,
+       pg_has_role(oid, creator_oid, 'SET') AS can_set_owner,
+       pg_has_role(creator_oid, oid, 'MEMBER') AS creator_is_member
+FROM pg_catalog.pg_roles CROSS JOIN creator
+WHERE rolsuper OR rolbypassrls OR pg_has_role(oid, creator_oid, 'MEMBER')
+   OR pg_has_role(creator_oid, oid, 'MEMBER');
 
 SELECT defaclobjtype, CASE WHEN defaclnamespace=0 THEN 'global' ELSE 'public' END AS scope,
        defaclacl
 FROM pg_default_acl
-WHERE defaclrole=current_user::regrole AND defaclobjtype IN ('r','f')
+WHERE defaclrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user)
+  AND defaclobjtype IN ('r','f')
   AND defaclnamespace IN (0,'public'::regnamespace);
 
 SELECT name, to_regclass(name) AS relation, to_regtype(name) AS type
@@ -205,10 +207,14 @@ and compatible clients in place for reviewed forward repair under
 
 ## Still required before use
 
-The dormant function accepts only the `public.runs` trigger source. Under a
-future AFTER INSERT OR UPDATE row trigger it samples database wall time
-on terminal insert or entry into succeeded, failed or cancelled. Edits and
-terminal switches preserve even an absent clock. Reopening clears it.
+The dormant function requires `public.runs` and an AFTER row trigger firing
+for INSERT or UPDATE. It cannot see a column list or a WHEN clause.
+The attachment increment (#6466) must verify the exact trigger definition,
+including both events and the absence of either filter.
+
+The function samples database wall time on terminal insert or entry into
+succeeded, failed or cancelled. Edits and switches within the terminal or
+nonterminal states preserve the clock or its absence. Reopening clears it.
 Re-entry starts a new interval. Clock errors abort the run write.
 
 Keep the [ADR-164 D1 and ADR-175–176 prerequisites](../README.md#before-lifting-the-barrier),
