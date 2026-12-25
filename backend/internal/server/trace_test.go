@@ -18769,12 +18769,12 @@ func TestFirstFanInReview_FullDiff(t *testing.T) {
 			switch name {
 			case "raw_run_error":
 				f.s.cfg.RunRepo = failingGetRunRepo{f.rr}
-				if f.s.firstRepairTrace(ctx, id, sid, nil) {
+				if consumed, unknown := f.s.firstRepairTrace(ctx, id, sid, nil); consumed || !unknown {
 					t.Fatal("unclassified run read error consumed the trace")
 				}
 				f.s.cfg.RunRepo = f.rr
 				f.s.cfg.AuditRepo = firstFanInAuditFault{f.au}
-				if !f.s.firstRepairTrace(ctx, id, sid, nil) {
+				if consumed, unknown := f.s.firstRepairTrace(ctx, id, sid, nil); !consumed || unknown {
 					t.Fatal("proven first-round parent fell through on a history fault")
 				}
 			case "wrong_report":
@@ -19023,6 +19023,110 @@ func TestFirstFanInReview_StartWake(t *testing.T) {
 			f.s.waitBackgroundReviews()
 			if f.count("implement_review_started") != wantStarts || int(gh.calls.Load()) != wantWalks {
 				t.Fatal("completion repeated review or acceptance dispatch")
+			}
+		})
+	}
+}
+
+// Arm after the running transition so audit metadata reads before the
+// legacy review hook cannot consume the one-shot classification fault.
+type traceClassificationFault struct {
+	run.Repository
+	armed, failed, stages bool
+}
+
+func (r *traceClassificationFault) TransitionStage(ctx context.Context, id uuid.UUID, state run.StageState, c *run.StageCompletion) (*run.Stage, error) {
+	r.armed = state == run.StageStateRunning
+	return r.Repository.TransitionStage(ctx, id, state, c)
+}
+
+func (r *traceClassificationFault) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if r.armed && !r.failed && !r.stages {
+		r.failed = true
+		return nil, errors.New("transient classification fault")
+	}
+	return r.Repository.GetRun(ctx, id)
+}
+
+func (r *traceClassificationFault) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	if r.armed && !r.failed && r.stages {
+		r.failed = true
+		return nil, errors.New("transient stage fault")
+	}
+	return r.Repository.ListStagesForRun(ctx, id)
+}
+
+func TestShipTrace_UnclassifiedRepair(t *testing.T) {
+	for _, name := range []string{"parent", "ordinary", "ordinary_reject", "stage_fault", "child_fault"} {
+		t.Run(name, func(t *testing.T) {
+			p := newRecoveryParent(t, fanInVerifySpec)
+			ordinary := strings.HasPrefix(name, "ordinary")
+			if ordinary {
+				for id := range p.rr.runs {
+					if id != p.parent.ID {
+						delete(p.rr.runs, id)
+					}
+				}
+			} else {
+				p.seedRepair()
+			}
+			want := run.StageStateSucceeded
+			if name == "ordinary_reject" {
+				p.reviewer.verdict.Verdict = planreview.VerdictReject
+				want = run.StageStateFailed
+			}
+			p.impl.State, p.impl.RequiresApproval = run.StageStateDispatched, false
+			p.s.cfg.TraceStore = newTraceStoreFake()
+			// Observe the trace independently of the next recovery walk.
+			o := p.s.cfg.Orchestrator
+			p.s.cfg.Orchestrator = nil
+			fault := &traceClassificationFault{Repository: p.rr, stages: name == "stage_fault"}
+			p.s.cfg.RunRepo = fault
+			if name == "child_fault" {
+				fault.Repository = &listErrRepo{p.rr.orchestratorRepo, errors.New("unreadable children")}
+			}
+			raw := implementDiffBundleWithGateEvidence(t, []map[string]string{{"path": "wip.go", "status": "M"}})
+			w := shipRequest(t, p.s, p.parent.ID, p.impl.ID, "raw", p.priv, raw, "")
+			p.s.waitBackgroundReviews()
+			if w.Code != 202 || p.state(p.impl.ID) != want || !fault.failed {
+				t.Fatalf("trace %d %s, state=%s want %s, fault=%t", w.Code, w.Body, p.state(p.impl.ID), want, fault.failed)
+			}
+			n := 0
+			if ordinary {
+				n = 1
+			}
+			if len(p.reviewerPrompts()) != n || p.count("implement_review_started") != n {
+				t.Fatalf("got %d prompts %d starts, want %d%s", len(p.reviewerPrompts()), p.count("implement_review_started"), n, firstFanInDocHint)
+			}
+			if !ordinary {
+				p.s.cfg.RunRepo, p.s.cfg.Orchestrator = p.rr, o
+				p.appendRow(&p.impl.ID, CategoryFixupPushed, map[string]string{"head_sha": repairedHead})
+				p.move(repairedHead)
+				p.advance()
+				p.reviewed(repairedHead)
+			}
+		})
+	}
+}
+
+func TestFirstFanInReview_VerifyAfterRepair(t *testing.T) {
+	for _, name := range []string{"trace", "backstop", "late_push"} {
+		t.Run(name, func(t *testing.T) {
+			f, _, _ := newRepairReviewFixture(t, specRerunFanInAdvisory)
+			f.recordFirstRepairPush()
+			f.seedVerdict(mcvOtherHead, mergeCandidateResultNotExecuted)
+			switch name {
+			case "trace":
+				f.s.firstRepairTrace(t.Context(), f.parent.ID, f.impl.ID, nil)
+			case "backstop":
+				f.startRepairReview(false)
+			case "late_push":
+				f.recordFirstRepairPush()
+				f.dispatch()
+			}
+			f.s.waitBackgroundReviews()
+			if f.count("implement_review_started") != 0 || len(f.reviewerPrompts()) != 0 {
+				t.Fatal("verify-only pass borrowed a repair receipt" + firstFanInDocHint)
 			}
 		})
 	}

@@ -4009,3 +4009,52 @@ func testRebasePassedFirstFanIn(t *testing.T) {
 		}
 	}
 }
+
+type rebaseStartFault struct {
+	rerunWindow
+	err error
+}
+
+func (w rebaseStartFault) StartEntryPass(context.Context, mergequeue.StartEntryPassRequest) (mergequeue.StartEntryPassResult, error) {
+	return mergequeue.StartEntryPassResult{}, w.err
+}
+
+func TestRebaseRunBranch_VerifyStartRefusals(t *testing.T) {
+	for _, name := range []string{"not_at_gate", "window", "store", "window_after_void", "store_after_void"} {
+		t.Run(name, func(t *testing.T) {
+			afterVoid := strings.HasSuffix(name, "_after_void")
+			stub := cleanRebaseStub()
+			if afterVoid {
+				stub = upToDateRebaseStub()
+			}
+			sd := seedMCVRebase(t, stub)
+			if afterVoid {
+				seedFailedRebaseHead(t, sd)
+			}
+			const private = "private append fault"
+			want := "the verify pass could not be started"
+			if name == "not_at_gate" {
+				crImplementStage(t, sd).State = run.StageStateRunning
+				want = "parked at its review gate"
+			} else {
+				w := rebaseStartFault{rerunWindow: rerunWindow{late: true}, err: errors.New(private)}
+				if strings.HasPrefix(name, "window") {
+					win := mergequeue.MergeWindow{ID: uuid.New(), PRNumber: 37, Repo: "x/y", BaseRef: "main"}
+					w.err = &mergequeue.MergeWindowBarrierError{Window: win}
+					want = win.ID.String()
+				}
+				sd.s.mergeWindows = &mergeWindowCapability{store: w, starter: w}
+			}
+			req := rebaseBranchRequest{Confirm: true}
+			if afterVoid {
+				req.RerunFailedVerify, req.Reason = true, rerunReason
+			}
+			rec := postRebaseBranch(t, sd.s, sd.runID, req, withRebaseOperator)
+			why := decodeRebase(t, rec).MergeCandidateVerifyRefusal
+			if !strings.Contains(why, want) || strings.Contains(rec.Body.String(), private) ||
+				strings.Contains(why, "WAS voided") != afterVoid || afterVoid && strings.Contains(why, "nothing was written") {
+				t.Fatalf("want public refusal containing %q, got %q%s", want, why, firstFanInDocHint)
+			}
+		})
+	}
+}

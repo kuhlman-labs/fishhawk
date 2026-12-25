@@ -847,7 +847,8 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 		} else if diff, derr := bundle.ExtractDiff(bundleBytes); derr == nil {
 			// Check only when the raw hook would review a diff. A legacy
 			// repair without push_fixup must not dispatch a WIP review.
-			if s.firstRepairTrace(r.Context(), runID, stageID, bundleBytes) {
+			consumed, unclassified := s.firstRepairTrace(r.Context(), runID, stageID, bundleBytes)
+			if consumed {
 				return false
 			}
 			// Surface runner-reported scope_drift to the reviewer so an
@@ -982,6 +983,9 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 				verifyHead = ""
 			}
 			reviewCtx := withReviewRoundSource(r.Context(), reviewRoundSource{Origin: reviewRoundOriginTrace, HeadSHA: verifyHead})
+			if unclassified {
+				reviewCtx = context.WithValue(reviewCtx, unclassifiedTraceKey{}, true)
+			}
 			// The returned reason is the gating failure (#3913): a reject
 			// verdict, a document-injection failure, or an escalation-attached
 			// persona that could not run — each under the
@@ -4606,12 +4610,13 @@ func consolidatedImplementStage(stages []*run.Stage) *run.Stage {
 // supplied its head. Only the initial producers carry this marker. Replay
 // inherits the recorded source and base, never a right to wake acceptance.
 type firstFanInRound struct {
-	trigger    int64
-	repair     bool
-	acceptance uuid.UUID
-	pushed     string
-	wake       bool
-	evidence   *prompt.GateEvidence
+	trigger      int64
+	repair       bool
+	latestVerify bool
+	acceptance   uuid.UUID
+	pushed       string
+	wake         bool
+	evidence     *prompt.GateEvidence
 }
 
 type firstFanInRoundKey struct{}
@@ -4658,57 +4663,65 @@ func (s *Server) firstFanInRoundFor(ctx context.Context, r *run.Run, stageID uui
 		}
 		target.wake = !reopened
 	}
-	// Use the latest pass only. A pre-push trace or a failed push append
-	// must not borrow a previous pass's report.
+	return target, target.readPasses(rows, stageID)
+}
+
+// Keep the latest repair push across verify-only retries. Only a latest
+// fix-up can supply a receipt for a legacy trace or push backstop.
+func (target *firstFanInRound) readPasses(rows []*audit.Entry, stageID uuid.UUID) error {
+	var invalid error
 	for _, e := range rows {
 		if e.StageID == nil || *e.StageID != stageID {
 			continue
 		}
 		switch e.Category {
 		case CategoryStageFixupTriggered:
-			target.trigger, target.repair, target.pushed = e.Sequence, true, ""
+			target.trigger, target.repair, target.latestVerify, target.pushed = e.Sequence, true, false, ""
 		case CategoryStageMergeCandidateVerifyTriggered:
-			target.trigger, target.repair, target.pushed = e.Sequence, false, ""
+			target.trigger, target.latestVerify = e.Sequence, true
 		case "fixup_pushed":
 			var push struct {
 				Head string `json:"head_sha"`
 			}
-			if json.Unmarshal(e.Payload, &push) != nil || push.Head == "" || !target.repair {
-				return target, errors.New("unproven first repair push")
+			if json.Unmarshal(e.Payload, &push) != nil || push.Head == "" || !target.repair || target.latestVerify {
+				invalid = errors.New("unproven first repair push")
+				continue
 			}
 			target.pushed = push.Head
 		}
 	}
-	return target, nil
+	return invalid
 }
+
+type unclassifiedTraceKey struct{}
 
 // firstRepairTrace consumes only the first-round path. A legacy raw trace
 // can supply gate evidence but never the head, base or patch.
-func (s *Server) firstRepairTrace(ctx context.Context, runID, stageID uuid.UUID, body []byte) bool {
+func (s *Server) firstRepairTrace(ctx context.Context, runID, stageID uuid.UUID, body []byte) (consumed, unclassified bool) {
 	warn := func(cause any) {
 		s.cfg.Logger.WarnContext(ctx, "trace upload: first repair review deferred", "run_id", runID, "stage_id", stageID, "cause", cause)
 	}
 	r, err := s.cfg.RunRepo.GetRun(ctx, runID)
 	if err != nil {
 		warn(err)
-		return false
+		return false, true
 	}
 	target, err := s.firstFanInRoundFor(ctx, r, stageID)
 	if err != nil {
 		warn(err)
-		return target != nil
+		return target != nil, target == nil
 	}
 	if target == nil {
-		return false
+		return false, false
 	}
-	if target.pushed == "" {
+	if target.latestVerify || target.pushed == "" {
 		warn("missing fixup_pushed")
-		return true
+		return true, false
 	}
 	c, scope, repo, reason := s.forgeCompareFor(r)
 	if reason != "" {
 		warn(reason)
-		return true
+		return true, false
 	}
 	if ev, err := bundle.ExtractGateEvidence(body); err == nil {
 		folded, _ := bundle.ExtractScopeAmendmentsFolded(body)
@@ -4718,7 +4731,7 @@ func (s *Server) firstRepairTrace(ctx context.Context, runID, stageID uuid.UUID,
 	if slug, _ := s.runConsolidatedReviewRound(ctx, r, stageID, "", "", c, scope, repo); slug != "" {
 		warn(slug)
 	}
-	return true
+	return true, false
 }
 
 // Outcome slugs runConsolidatedReviewRound returns when it did NOT reach
@@ -5008,7 +5021,7 @@ func (s *Server) maybeBackstopFixupReReview(ctx context.Context, runID uuid.UUID
 				return
 			}
 			if target != nil {
-				if target.pushed == "" || target.pushed != headSHA {
+				if target.latestVerify || target.pushed == "" || target.pushed != headSHA {
 					return
 				}
 				firstCtx := context.WithValue(reviewCtx, firstFanInRoundKey{}, target)
@@ -6112,6 +6125,18 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// same marker fails the re-verification and dedups like any other.
 	first, _ := ctx.Value(firstFanInRoundKey{}).(*firstFanInRound)
 	reviewDispatchMu.Lock()
+	// Only a trace whose first read failed needs a second classification.
+	// Use the run read for this dispatch. Only proven ordinary runs may
+	// start a round on the bundle diff.
+	if unclassified, _ := ctx.Value(unclassifiedTraceKey{}).(bool); unclassified {
+		target, err := s.firstFanInRoundFor(ctx, runRow, stageID)
+		if target != nil || err != nil {
+			reviewDispatchMu.Unlock()
+			treeCleanup()
+			s.cfg.Logger.WarnContext(ctx, "trace upload: deferring bundle review until first repair is resolved", "run_id", runID, "error", err)
+			return reviewDispatchOutcome{}
+		}
+	}
 	if first != nil {
 		// The other producer can win for any head while we build the
 		// prompt. Even a failed reopen supersedes the prior comparison.

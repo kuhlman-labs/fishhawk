@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -989,7 +990,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 			prep.release()
 			return rebaseVerifyRefused(st.State, err.Error())
 		}
-		current, err := s.mergeCandidateVerifyStateForCommand(prep.ctx, prep.run, head, command)
+		current, err := s.firstFanInVerifyState(prep.ctx, prep.run, prep.impl.ID, head, command, nil)
 		if err != nil {
 			prep.release()
 			return rebaseVerifyRefused(st.State, failure("verify state read failed", err))
@@ -1012,6 +1013,20 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 		defer prep.release()
 		ctx = prep.ctx
 	} else if settled(st.State) {
+		// A retry can observe implement already reopened for this tip.
+		// Report its pass without granting another start or Advance.
+		if st.State == mergeCandidateStateNotRequired && impl != nil && impl.State != run.StageStateSucceeded {
+			first, err := orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, runRow, stages)
+			if err == nil && first {
+				st, err = s.firstFanInVerifyState(ctx, runRow, impl.ID, head, command, nil)
+			}
+			if err != nil {
+				return rebaseVerifyRefused(st.State, failure("verify state read failed", err))
+			}
+			if st.State == mergeCandidateStateInFlight {
+				return rebaseMergeCandidateFields{State: st.State, StageID: st.StageID.String(), Note: mergeCandidateVerifyTriggeredNote}
+			}
+		}
 		return rebaseMergeCandidateFields{State: st.State}
 	}
 	start, refusal := s.startMergeCandidateVerifyPass(ctx, runRow.ID, p, rebaseOperatorActor(ctx))
@@ -1021,7 +1036,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 			slog.String("run_id", runRow.ID.String()),
 			slog.String("head_sha", head),
 			slog.String("reason", refusal.Reason))
-		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Refusal: "the verify pass could not be started or its admission could not be written; check run status and retry fishhawk_rebase_run_branch"}
+		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Refusal: cmp.Or(refusal.Public, "the verify pass could not be started or its admission could not be written; check run status and retry fishhawk_rebase_run_branch")}
 	}
 	if start.State == mergeCandidateStateNotQueued {
 		return s.rebaseNotQueuedFields(ctx, runRow, head, false)
@@ -1243,12 +1258,7 @@ func (s *Server) rebaseRerunFailedMergeCandidateVerify(ctx context.Context, runR
 			slog.String("run_id", runRow.ID.String()),
 			slog.String("head_sha", head),
 			slog.String("reason", refusal.Reason))
-		// The atomic barrier's "nothing was written" applies only to
-		// the trigger transaction. The operator void already committed.
-		why := "the verify pass could not be started"
-		if strings.HasPrefix(refusal.Reason, mergeWindowReasonBarrier) {
-			why = mergeWindowReasonBarrier + ": wait for the merge window to close"
-		}
+		why := cmp.Or(refusal.Public, "the verify pass could not be started")
 		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Rerun: true,
 			Refusal: why + "; the failed verdict WAS voided, so the head is now unverified — re-invoke fishhawk_rebase_run_branch (no flag needed) to start its pass"}
 	}

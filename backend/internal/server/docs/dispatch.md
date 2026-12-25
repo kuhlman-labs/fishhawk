@@ -1501,13 +1501,16 @@ an ordinary review.
 
 **First consolidated review after repair (#5920).** Advance, the push report
 and an eligible legacy raw trace converge on `runConsolidatedReviewRound`.
-A raw trace needs a repair push receipt. A read fault before first-round
-parent proof logs a warning and leaves ordinary trace processing intact.
-After proof, a fault defers review without falling back to the trace diff.
+A raw trace needs a repair push receipt. If the first read cannot classify
+the run, the trace dispatch rechecks under `reviewDispatchMu`. Only a proven
+ordinary run keeps its bundle review and gating result. A first-round parent
+or an unreadable classification logs a warning and skips the bundle review
+without blocking stage advancement.
 After implement succeeds, compare the resolved default base to the consolidated
 branch. If the repair delivered nothing or the tip moved after `fixup_pushed`,
-D5 can still start or await verification of the live tip. Only the repair's
-reported SHA or a tip with its own passed verdict can enter review. An unresolved
+D5 can still start or await verification of the live tip. With a declared verify
+command, only the repair's reported SHA or a tip with its own passed verdict
+can enter review. An unresolved
 ref or a failed comparison defers review. There is no WIP or repair-delta
 fallback. The full patch retains permission-drift checks, file truncation
 signals, routed concerns and uploaded verify evidence. A capped commit list

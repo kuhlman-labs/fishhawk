@@ -2221,7 +2221,7 @@ func TestFirstFanInStart_Fences(t *testing.T) {
 				go func() { _, refusal := start(ctx); done <- refusal }()
 				select {
 				case refusal := <-done:
-					if refusal == nil || !refusal.Transient || !strings.Contains(refusal.Reason, tc+" admission fence") || f.state(f.impl.ID) != run.StageStateSucceeded || len(mcvTriggerRows(f.au)) != 0 {
+					if refusal == nil || !refusal.Transient || refusal.Public != refusal.Reason || !strings.Contains(refusal.Reason, tc+" admission fence") || f.state(f.impl.ID) != run.StageStateSucceeded || len(mcvTriggerRows(f.au)) != 0 {
 						t.Errorf("busy %s: %+v, triggers=%d", tc, refusal, len(mcvTriggerRows(f.au)))
 					}
 				case <-time.After(timescale.D(4 * time.Second)):
@@ -2698,7 +2698,7 @@ func (r *changedFirstFanInRepo) ListStagesForRun(ctx context.Context, runID uuid
 }
 
 func TestFirstFanInStart(t *testing.T) {
-	for _, tc := range []string{"ordinary", "prior_round", "wrong_branch", "non_fan_in", "wrong_stage", "changed_after_lock", "duplicate", "stale_replacement", "truncated_tip", "unresolved_ref", "invalid_spec", "tip_changed", "wrong_base", "no_command", "runner_gated", "unwired", "state_error", "proof_error", "recheck_error", "initial_pending", "passed", "failed",
+	for _, tc := range []string{"ordinary", "prior_round", "wrong_branch", "non_fan_in", "wrong_stage", "changed_after_lock", "duplicate", "stale_replacement", "truncated_tip", "unresolved_ref", "invalid_spec", "tip_changed", "wrong_base", "no_command", "runner_gated", "unwired", "state_error", "proof_error", "recheck_error", "review_started", "initial_pending", "passed", "failed",
 		"refresh_run", "refresh_stages", "changed_implement", "initial_list_error"} {
 		t.Run(tc, func(t *testing.T) {
 			f, acc := newFirstFanInFixture(t, specRerunFanInAdvisory)
@@ -2767,6 +2767,11 @@ func TestFirstFanInStart(t *testing.T) {
 			case "proof_error":
 				f.au.listByCategoryErrCategory = "implement_review_started"
 				detail = "check first fan-in"
+			case "review_started":
+				f.s.cfg.AuditRepo = &rerunHookAudit{auditFake: f.au, hookCategory: "implement_review_started", afterList: func(context.Context) {
+					f.appendRow(&f.impl.ID, "implement_review_started", map[string]string{"head_sha": mcvOtherHead})
+				}}
+				detail = "review already started"
 			case "recheck_error":
 				f.s.cfg.AuditRepo = &rerunHookAudit{auditFake: f.au, hookCategory: "implement_review_started", afterList: func(context.Context) {
 					f.au.listByCategoryErrCategory = "implement_review_started"
@@ -2787,6 +2792,9 @@ func TestFirstFanInStart(t *testing.T) {
 			if want == "" {
 				if refusal == nil || !strings.Contains(refusal.Reason, detail) || len(rows) != before || f.state(f.impl.ID) != initial || f.count(CategoryMergeCandidateVerified) != 0 {
 					t.Fatalf("want clean refusal %q, got %+v / %+v, triggers=%d"+firstFanInDocHint, detail, answer, refusal, len(rows))
+				}
+				if (tc == "tip_changed" || tc == "wrong_base" || tc == "review_started") && refusal.Public != refusal.Reason {
+					t.Errorf("missing public verify guidance: %+v", refusal)
 				}
 				return
 			}
@@ -2882,6 +2890,21 @@ func TestFanInVerifySpecScope(t *testing.T) {
 			case "id_before_type":
 				s := strings.Replace(string(fanInVerifySpec), "id: implement", "id: work", 1)
 				p.parent.WorkflowSpec = []byte(strings.Replace(s, "id: plan", "id: implement", 1))
+				// The plan ID supplies D4, but its zero agents cannot release
+				// recovery or override the implement type's gating reviewer.
+				p.seedRetry("passed")
+				stages, err := p.rr.ListStagesForRun(t.Context(), p.parent.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, err := p.s.FanInRecovery(t.Context(), p.runRow(), stages)
+				if err != nil || !a.Held || !a.RequestReview || strings.Contains(a.Remedy, "reviews/rerun") {
+					t.Errorf("expected gating recovery, got %+v err=%v%s", a, err, firstFanInDocHint)
+				}
+				_, slug, err := p.s.firstRoundIneligibleSlug(t.Context(), p.runRow())
+				if err != nil || slug != redispatchSlugGatingAuthority {
+					t.Errorf("expected gating refusal, got %q err=%v%s", slug, err, firstFanInDocHint)
+				}
 			case "type_fallback":
 				p.parent.WorkflowSpec = []byte(strings.Replace(string(fanInVerifySpec), "id: implement", "id: work", 1))
 				p.seedVerdict(fanInHead, "failed")

@@ -53,6 +53,36 @@ import (
 // keeps acceptance held until the first review start, unless no reviewers
 // are declared and the live head is settled successfully.
 
+// A vouch or older runner receipt cannot discharge the first review's
+// verify requirement on a different tip. A verify trigger is not a repair.
+func (first *firstFanInRound) needsRepairVerify(head, command string) bool {
+	return first != nil && command != "" && first.repair && first.pushed != head
+}
+
+// Call only for a proven never-started parent. Reuse the recovery snapshot
+// when available. Fenced starts read the repair history under admission.
+func (s *Server) firstFanInVerifyState(ctx context.Context, r *run.Run, implID uuid.UUID, head, command string, rows []*audit.Entry) (mergeCandidateState, error) {
+	state, err := s.mergeCandidateVerifyStateForCommand(ctx, r, head, command)
+	if err != nil || state.State != mergeCandidateStateNotRequired || command == "" {
+		return state, err
+	}
+	if rows == nil {
+		rows, err = s.cfg.AuditRepo.ListForRun(ctx, r.ID)
+		if err != nil {
+			return mergeCandidateState{}, err
+		}
+	}
+	var first firstFanInRound
+	// A standalone runner receipt is not evidence of a repair trigger.
+	if err := first.readPasses(rows, implID); err != nil && first.repair {
+		return mergeCandidateState{}, err
+	}
+	if first.needsRepairVerify(head, command) {
+		return s.mergeCandidateVerdictState(ctx, r.ID, head, mergeCandidateCauseFanIn)
+	}
+	return state, nil
+}
+
 // holdConsolidatedReviewForFanInVerify reports whether the consolidated review
 // for headSHA must be held (ADR-090 D5). runRow is a decomposed parent (the
 // caller has already established it has children); base and branch are the
@@ -61,7 +91,8 @@ import (
 // Answers, by the head's merge-candidate state:
 //
 //   - not_required (no declared verify command, D4, or a head the runner
-//     already gated) and passed: no hold — the review dispatches.
+//     already gated) and passed: release, except a different or missing
+//     repair push requires verification of the live tip before first review.
 //   - failed: hold, and start nothing. The merge gate names fishhawk_fixup_stage
 //     and the report arm already applied D6; a fix-up's new head is runner-gated.
 //   - in_flight: hold; the live pass's report releases it.
@@ -90,21 +121,20 @@ func (s *Server) holdConsolidatedReviewForFanInVerify(ctx context.Context, runRo
 			append(logAttrs, slog.String("error", err.Error()))...)
 		return true
 	}
+	first, _ := ctx.Value(firstFanInRoundKey{}).(*firstFanInRound)
+	needsPass := first.needsRepairVerify(headSHA, command)
 	state, err := s.mergeCandidateVerifyStateForCommand(ctx, runRow, headSHA, command)
+	if err == nil && needsPass && state.State == mergeCandidateStateNotRequired {
+		state, err = s.mergeCandidateVerdictState(ctx, runRow.ID, headSHA, mergeCandidateCauseFanIn)
+	}
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"consolidated review: merge-candidate verify state unreadable — holding the review (ADR-090 D5, fail-closed)",
 			append(logAttrs, slog.String("error", err.Error()))...)
 		return true
 	}
-	first, _ := ctx.Value(firstFanInRoundKey{}).(*firstFanInRound)
-	// A previous runner-gated push can also classify as not_required.
-	// It cannot vouch for an absent or different repair push.
-	needsPass := first != nil && first.repair && first.pushed != headSHA
 	switch state.State {
-	case mergeCandidateStateNotRequired:
-		return needsPass
-	case mergeCandidateStatePassed:
+	case mergeCandidateStateNotRequired, mergeCandidateStatePassed:
 		return false
 	case mergeCandidateStateFailed:
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
@@ -230,7 +260,7 @@ func (e *fanInReadError) Error() string {
 
 func (e *fanInReadError) Unwrap() error { return e.err }
 
-// firstFanInSpec distinguishes D4 and zero agents from a broken declaration.
+// firstFanInSpec distinguishes D4 from a broken declaration.
 func firstFanInSpec(r *run.Run) (spec.Stage, error) {
 	parsed, err := spec.ParseBytes(r.WorkflowSpec)
 	if err != nil {
@@ -487,14 +517,14 @@ func (s *Server) FanInRecovery(ctx context.Context, r *run.Run, stages []*run.St
 	if err != nil {
 		return inactive, err
 	}
-	state, err := s.mergeCandidateVerifyStateForCommand(ctx, r, head, fanInCommand(decl))
+	state, err := s.firstFanInVerifyState(ctx, r, impl.ID, head, fanInCommand(decl), rows)
 	if err != nil {
 		return inactive, &fanInReadError{"read merge-candidate verdict state", err}
 	}
 	answer.Base, answer.HeadSHA, answer.Held = base, head, true
 	var reviewers spec.ReviewersConfig
-	if decl.Reviewers != nil {
-		reviewers = *decl.Reviewers
+	if cfg := s.resolveStageReviewers(ctx, r, spec.StageTypeImplement); cfg != nil {
+		reviewers = *cfg
 	}
 	remedy := "use plain confirmed POST rebase-branch (fishhawk_rebase_run_branch with confirm:true)"
 	if planreview.ResolveAuthority(reviewers) == planreview.AuthorityAdvisory && s.defaultPlanReviewer() != nil {

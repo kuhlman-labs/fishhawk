@@ -501,12 +501,11 @@ func (s *Server) firstRoundIneligibleSlug(ctx context.Context, runRow *run.Run) 
 	if s.defaultPlanReviewer() == nil {
 		return t, redispatchSlugReviewerUnwired, nil
 	}
-	decl, err := firstFanInSpec(runRow)
-	if err != nil {
+	if _, err := firstFanInSpec(runRow); err != nil {
 		return t, "", err
 	}
 	authority := planreview.AuthorityGateless
-	if cfg := decl.Reviewers; cfg != nil {
+	if cfg := s.resolveStageReviewers(ctx, runRow, spec.StageTypeImplement); cfg != nil {
 		t.agents = cfg.AgentCount()
 		authority = planreview.ResolveAuthority(*cfg)
 	}

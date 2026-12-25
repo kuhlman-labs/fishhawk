@@ -982,3 +982,70 @@ func TestFanInRecovery_RepairCommandLostAtStart(t *testing.T) {
 		t.Fatal("a vanished verify command released an unpushed tip" + firstFanInDocHint)
 	}
 }
+
+func TestFanInRecovery_VouchedRepairTip(t *testing.T) {
+	for _, name := range []string{"D5", "plain_rebase", "not_executed", "no_repair", "reviewed", "no_push", "failed", "reopen_failed"} {
+		t.Run(name, func(t *testing.T) {
+			p := newRecoveryParent(t, specRerunFanInAdvisory)
+			if name != "no_repair" {
+				p.seedRepair()
+			}
+			if name == "no_repair" || name == "no_push" {
+				p.appendRow(&p.impl.ID, "pull_request_opened", map[string]string{"head_sha": repairedHead})
+			} else {
+				p.appendRow(&p.impl.ID, CategoryFixupPushed, map[string]string{"head_sha": repairedHead})
+			}
+			p.move(mcvOtherHead)
+			p.appendRow(nil, CategoryOperatorCommitVouched, map[string]string{"vouched_sha": mcvOtherHead})
+			if name == "reviewed" {
+				p.appendRow(&p.impl.ID, "implement_review_started", map[string]string{"head_sha": repairedHead})
+			}
+			if name == "no_repair" || name == "reviewed" {
+				p.rebase(false, "not_required", false)
+				return
+			}
+			if name == "failed" {
+				p.seedVerdict(mcvOtherHead, "failed")
+				p.held("rerun_failed_verify:true")
+				p.rebase(false, "failed", false)
+				p.dispatch()
+				if p.count("implement_review_started") != 0 || len(mcvTriggerRows(p.au)) != 2 {
+					t.Fatal("failed tip released or retriggered" + firstFanInDocHint)
+				}
+				return
+			}
+			p.held("unverified")
+			if name == "reopen_failed" {
+				p.s.cfg.RunRepo = failedFanInReopen{p.rr}
+				rec := postRebaseBranch(t, p.s, p.parent.ID, rebaseBranchRequest{Confirm: true}, withRebaseOperator)
+				if why := decodeRebase(t, rec).MergeCandidateVerifyRefusal; !strings.Contains(why, "could not be re-opened") || strings.Contains(why, "injected reopen failure") {
+					t.Fatalf("expected static reopen refusal, got %q", why)
+				}
+				return
+			}
+			if name == "plain_rebase" {
+				p.rebase(false, "in_flight", true)
+			} else {
+				p.dispatch()
+			}
+			p.assertLiveTipVerify(mcvOtherHead)
+			if name == "plain_rebase" {
+				p.rebase(false, "in_flight", false)
+			}
+			p.impl.State = run.StageStateRunning
+			if name == "not_executed" {
+				p.report("not_executed", mcvOtherHead)
+				p.dispatch()
+				if len(mcvTriggerRows(p.au)) != 3 || p.count("implement_review_started") != 0 || len(p.reviewerPrompts()) != 0 {
+					t.Fatal("not_executed must leave the vouched tip awaiting verify" + firstFanInDocHint)
+				}
+				return
+			}
+			p.report("passed", mcvOtherHead)
+			p.reviewed(mcvOtherHead)
+			if len(mcvTriggerRows(p.au)) != 2 {
+				t.Fatal("duplicate live tip verify" + firstFanInDocHint)
+			}
+		})
+	}
+}
