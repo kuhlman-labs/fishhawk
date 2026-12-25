@@ -43,9 +43,63 @@ import (
 // epic-link and close mutation is dispatched through — are never legal on
 // either path. (workmgmt exposes no separate comment capability on a filing
 // provider: the GitHub provider's post-create writes all happen inside File.)
+//
+// A guard is bound to one test, so newPVGuard also undoes the registration of
+// the fake it guards (see restoreProviderAfter).
 type pvGuard struct {
 	t      *testing.T
 	fileOK atomic.Bool
+}
+
+func newPVGuard(t *testing.T) *pvGuard {
+	t.Helper()
+	restoreProviderAfter(t, workmgmt.Default().Provider)
+	return &pvGuard{t: t}
+}
+
+// restoreProviderAfter puts back, when t ends, the provider registered under id
+// now. The registry is process-global: a guarded fake left behind would serve a
+// later test and fail its own finished *testing.T, which panics the whole test
+// binary. Which test registers last depends on the -run/-skip filter, so
+// splitting the package across CI legs exposed this (#5802). The registry has no
+// deregister, so with nothing to restore a plain fake replaces the guarded one.
+func restoreProviderAfter(t *testing.T, id string) {
+	t.Helper()
+	prev, err := workmgmt.Get(id)
+	if err != nil {
+		prev = &fakeWorkProvider{name: id}
+	}
+	t.Cleanup(func() { workmgmt.Register(prev) })
+}
+
+// TestPVGuard_FakeDoesNotOutliveItsTest: the next test resolves the provider
+// registered before the guarded one, never the guarded fake itself.
+func TestPVGuard_FakeDoesNotOutliveItsTest(t *testing.T) {
+	id := workmgmt.Default().Provider
+	restoreProviderAfter(t, id)
+	before := &fakeWorkProvider{name: id}
+	workmgmt.Register(before)
+
+	t.Run("guarded", func(t *testing.T) {
+		p := pvRegisterRead(t, nil)
+		if got, err := workmgmt.Get(id); err != nil || got != workmgmt.Provider(p) {
+			t.Fatalf("provider during the test = %T, %v, want the guarded fake", got, err)
+		}
+	})
+	if got, err := workmgmt.Get(id); err != nil || got != workmgmt.Provider(before) {
+		t.Errorf("provider after the test = %T, %v, want the one registered before it", got, err)
+	}
+
+	const unused = "test_pv_no_previous"
+	guarded := &pvReadProvider{guard: &pvGuard{t: t}}
+	guarded.name = unused
+	t.Run("no previous registration", func(t *testing.T) {
+		restoreProviderAfter(t, unused)
+		workmgmt.Register(guarded)
+	})
+	if got, err := workmgmt.Get(unused); err != nil || got == workmgmt.Provider(guarded) {
+		t.Errorf("provider after the test = %T, %v, want a plain fake", got, err)
+	}
 }
 
 func (g *pvGuard) file() {
@@ -103,7 +157,7 @@ func (p *pvReadProvider) lists() int {
 // pvRegisterRead registers a tripwired reader whose window is items.
 func pvRegisterRead(t *testing.T, items []workmgmt.WorkItemRecord) *pvReadProvider {
 	t.Helper()
-	p := &pvReadProvider{guard: &pvGuard{t: t}}
+	p := &pvReadProvider{guard: newPVGuard(t)}
 	p.items = items
 	p.name = workmgmt.Default().Provider
 	workmgmt.Register(p)
@@ -423,7 +477,7 @@ func TestPreviewWorkItem_DegradedIntakeReported(t *testing.T) {
 	}{
 		"reader_unavailable": {
 			register: func(t *testing.T) func() bool {
-				p := &pvFileOnlyProvider{guard: &pvGuard{t: t}}
+				p := &pvFileOnlyProvider{guard: newPVGuard(t)}
 				p.name = workmgmt.Default().Provider
 				workmgmt.Register(p)
 				return func() bool { return p.called }
@@ -684,7 +738,7 @@ func pvLockBound() time.Duration { return timescale.D(2 * time.Second) }
 // cannot wedge an unrelated test's lock key.
 func TestPrepareWorkItem_ErrorAfterLockSelfReleases(t *testing.T) {
 	t.Run("apply error after the child-number lock", func(t *testing.T) {
-		fp := &pvChildProvider{guard: &pvGuard{t: t}}
+		fp := &pvChildProvider{guard: newPVGuard(t)}
 		fp.children = []workmgmt.EpicChild{{Number: 501, Title: "[E93.1] first"}}
 		registerFakeChildNumberProvider(t, &fp.fakeChildNumberProvider)
 		workmgmt.Register(fp)
@@ -712,7 +766,7 @@ func TestPrepareWorkItem_ErrorAfterLockSelfReleases(t *testing.T) {
 	})
 
 	t.Run("apply error after the sequential-number lock", func(t *testing.T) {
-		fp := &pvSeqProvider{guard: &pvGuard{t: t}}
+		fp := &pvSeqProvider{guard: newPVGuard(t)}
 		fp.discovered = []int{79}
 		registerFakeSequentialNumberProvider(t, &fp.fakeSequentialNumberProvider)
 		workmgmt.Register(fp)
@@ -739,7 +793,7 @@ func TestPrepareWorkItem_ErrorAfterLockSelfReleases(t *testing.T) {
 	})
 
 	t.Run("capacity refusal on the derived path", func(t *testing.T) {
-		fp := &pvChildProvider{guard: &pvGuard{t: t}}
+		fp := &pvChildProvider{guard: newPVGuard(t)}
 		fp.children = numberedChildCorpus("94", 3)
 		fp.childCap = 3
 		registerFakeChildNumberProvider(t, &fp.fakeChildNumberProvider)
@@ -798,7 +852,7 @@ func TestPrepareWorkItem_PanicAfterLockSelfReleases(t *testing.T) {
 	// No existing children: the first child is {n}=1, so derivation succeeds
 	// (and hands its lock over) without depending on how NextChildNumber
 	// parses this custom title_format.
-	fp := &pvPanicDiscoverProvider{pvChildProvider{guard: &pvGuard{t: t}}}
+	fp := &pvPanicDiscoverProvider{pvChildProvider{guard: newPVGuard(t)}}
 	fp.name = workmgmt.Default().Provider
 	workmgmt.Register(fp)
 	s := New(Config{})
@@ -841,7 +895,7 @@ func TestPrepareWorkItem_PanicAfterLockSelfReleases(t *testing.T) {
 // deleted, the follow-up filing times out.
 func TestPreviewWorkItem_LockTakingDraftReleasesLocks(t *testing.T) {
 	t.Run("epic child with derived n", func(t *testing.T) {
-		fp := &pvChildProvider{guard: &pvGuard{t: t}}
+		fp := &pvChildProvider{guard: newPVGuard(t)}
 		fp.children = []workmgmt.EpicChild{{Number: 501, Title: "[E96.1] first"}}
 		registerFakeChildNumberProvider(t, &fp.fakeChildNumberProvider)
 		workmgmt.Register(fp)
@@ -866,7 +920,7 @@ func TestPreviewWorkItem_LockTakingDraftReleasesLocks(t *testing.T) {
 	})
 
 	t.Run("numbered type with discovery", func(t *testing.T) {
-		fp := &pvSeqProvider{guard: &pvGuard{t: t}}
+		fp := &pvSeqProvider{guard: newPVGuard(t)}
 		fp.discovered = []int{79}
 		registerFakeSequentialNumberProvider(t, &fp.fakeSequentialNumberProvider)
 		workmgmt.Register(fp)
@@ -893,7 +947,7 @@ func TestPreviewWorkItem_LockTakingDraftReleasesLocks(t *testing.T) {
 // sync.Mutex is a fatal runtime error, not a recoverable panic) and safe when
 // no lock was taken; and after it runs the lock is genuinely free.
 func TestPrepareWorkItem_ReleaseIsIdempotentAndSafeWithoutLocks(t *testing.T) {
-	fp := &pvChildProvider{guard: &pvGuard{t: t}}
+	fp := &pvChildProvider{guard: newPVGuard(t)}
 	fp.children = []workmgmt.EpicChild{{Number: 501, Title: "[E97.1] first"}}
 	registerFakeChildNumberProvider(t, &fp.fakeChildNumberProvider)
 	workmgmt.Register(fp)
