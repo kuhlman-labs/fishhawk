@@ -1,7 +1,10 @@
 import { useCallback, useState } from 'react';
+import { useLocation } from 'react-router';
 import { api } from '@/api/client';
 import type { AttentionItem, AttentionList } from '@/api/types';
 import { useAsync } from '@/api/use-async';
+import { Notice } from '@/components/ui/notice';
+import type { DecidedState } from '@/decisions/decision-path';
 import { AttentionItemCard } from '@/attention/attention-item';
 
 /*
@@ -52,6 +55,7 @@ function IncompleteBanner({ list }: { list: AttentionList }) {
 
 export function Attention() {
   const state = useAsync(() => api.listAttention(), []);
+  const decided = (useLocation().state as DecidedState | null)?.decided;
 
   /*
    * Items resolved in-session leave the live list without a refetch or reload
@@ -79,6 +83,8 @@ export function Attention() {
           Decisions parked on a human across runs and campaigns, most urgent first.
         </p>
       </header>
+
+      {decided && <Notice>{decided}</Notice>}
 
       {state.status === 'loading' && (
         <div className="rounded-md border border-neutral-200 p-8 text-sm text-neutral-500 dark:border-neutral-800">

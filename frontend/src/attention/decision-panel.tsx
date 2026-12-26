@@ -41,7 +41,8 @@ export function DecisionPanel({
     case 'plan_gate':
       return <PlanGateDecision item={item} onResolved={onResolved} />;
     case 'scope_amendment':
-      return <ScopeAmendmentDecision item={item} onResolved={onResolved} onCancel={onCancel} />;
+      // Decided on its own screen; the card links there instead of expanding.
+      return <DecisionRefusal message="This decision opens on its own screen." />;
     case 'acceptance_disposition':
       return <AcceptanceDecision item={item} onResolved={onResolved} onCancel={onCancel} />;
     case 'split_verdict':
@@ -68,58 +69,6 @@ interface PanelProps {
   item: AttentionItem;
   onResolved: () => void;
   onCancel: () => void;
-}
-
-function ScopeAmendmentDecision({ item, onResolved, onCancel }: PanelProps) {
-  const [reason, setReason] = useState('');
-  const { submitting, error, submit } = useDecisionSubmit(onResolved);
-
-  if (!item.run_id || !item.amendment_id) {
-    return (
-      <DecisionRefusal message="Can't decide this amendment: it is missing its run or amendment id." />
-    );
-  }
-  const runId = item.run_id;
-  const amendmentId = item.amendment_id;
-  const verbs = DECISION_VERBS.scope_amendment; // ['Approve', 'Deny']
-
-  return (
-    <div className="flex flex-col gap-3 text-sm">
-      <ReasonField
-        label="Decision reason (optional)"
-        value={reason}
-        onChange={setReason}
-        disabled={submitting}
-      />
-      <DecisionActions
-        submitting={submitting}
-        onCancel={onCancel}
-        verbs={[
-          {
-            label: verbs[0],
-            onClick: () =>
-              submit(() =>
-                api.decideScopeAmendment(runId, amendmentId, {
-                  decision: 'approve',
-                  reason: reason.trim() || undefined,
-                }),
-              ),
-          },
-          {
-            label: verbs[1],
-            onClick: () =>
-              submit(() =>
-                api.decideScopeAmendment(runId, amendmentId, {
-                  decision: 'deny',
-                  reason: reason.trim() || undefined,
-                }),
-              ),
-          },
-        ]}
-      />
-      {error && <DecisionError message={error} />}
-    </div>
-  );
 }
 
 /*
