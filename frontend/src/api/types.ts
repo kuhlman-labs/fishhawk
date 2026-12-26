@@ -1178,3 +1178,45 @@ export interface AuditExportEntry {
   prev_hash: string | null;
   entry_hash: string;
 }
+
+/**
+ * One question or task for the captain (ADR-159), as a signed-in person receives
+ * it. Every text field was written by the asker: render it only as text.
+ */
+export interface CaptainRequest {
+  /** "owner/name D1" */
+  reference: string;
+  repository: string;
+  /** D1 for a decision, A1 for an action. Unique within the account. */
+  id: string;
+  kind: 'decision' | 'action';
+  state: 'open' | 'answered' | 'done' | 'declined' | 'withdrawn' | 'dismissed' | 'retired';
+  /** Open for longer than the server's limit. */
+  stale: boolean;
+  raised_by: string;
+  raised_by_actor_kind: string;
+  raised_at: string;
+  question?: string;
+  step?: string;
+  options?: { key: string; label: string; recommended?: boolean }[];
+  command?: string;
+  detail?: string;
+  blocks?: { kind: string; ref: string }[];
+  /** A name the asker gave itself. It proves nothing. */
+  seat_label?: { value: string; self_declared: boolean };
+}
+
+export interface CaptainRequestList {
+  items: CaptainRequest[];
+  next_cursor?: string;
+}
+
+/** An option key or `other` for a decision, `done` or `declined` for an action. */
+export interface CaptainRequestAnswer {
+  choice: string;
+  text?: string;
+  reason?: string;
+}
+
+export type CaptainRequestCloseReason =
+  'moot' | 'duplicate' | 'answered_elsewhere' | 'misaddressed';

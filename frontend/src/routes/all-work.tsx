@@ -10,6 +10,7 @@ import { Row } from '@/components/ui/row';
 import { StateText } from '@/components/ui/state-text';
 import { stateLabel } from '@/lib/state-labels';
 import { epicName, shortTime, workName } from '@/lib/words';
+import { campaignPath } from '@/work/paths';
 
 const PAGE_SIZE = 50;
 
@@ -123,7 +124,7 @@ export function AllCampaigns() {
         row={(campaign) => (
           <Row
             key={campaign.id}
-            to={`/campaigns/${campaign.id}`}
+            to={campaignPath(campaign.id)}
             name={epicName(campaign.epic_ref)}
             fact={`${campaign.repo}, started ${shortTime(campaign.created_at)}`}
             end={<StateText state={stateLabel(campaign.state)} />}

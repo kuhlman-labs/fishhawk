@@ -12,6 +12,10 @@ import type {
   RepoDelegation,
 } from './captain';
 import type {
+  CaptainRequest,
+  CaptainRequestAnswer,
+  CaptainRequestCloseReason,
+  CaptainRequestList,
   AcceptanceArbitrationRequest,
   AcceptanceArbitrationResult,
   ApiError,
@@ -130,6 +134,21 @@ function captainVerb(
   });
 }
 
+/** Answers and dismissals are marked as confirmed by a person in the Web UI (ADR-159 D3). */
+function closeCaptainRequest(
+  repository: string,
+  id: string,
+  verb: 'answer' | 'dismiss',
+  body: CaptainRequestAnswer | { reason: CaptainRequestCloseReason; note: string },
+): Promise<CaptainRequest> {
+  const q = new URLSearchParams({ repository });
+  return request(`/v0/captain-requests/${encodeURIComponent(id)}/${verb}?${q}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Fishhawk-Confirmation': 'web_ui' },
+    body: JSON.stringify(body),
+  });
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   // Auto-attach the CSRF token on state-changing methods. The
   // backend's csrf middleware (E4.6) requires X-CSRF-Token to match
@@ -226,6 +245,32 @@ async function exportFetch(path: string, selection: ExportSelection, accept: str
 }
 
 export const api = {
+  /** Open requests, most blocking first. */
+  listCaptainRequests(params?: { limit?: number }): Promise<CaptainRequestList> {
+    return request(`/v0/captain-requests${params?.limit ? `?limit=${params.limit}` : ''}`);
+  },
+
+  getCaptainRequest(repository: string, id: string): Promise<CaptainRequest> {
+    const q = new URLSearchParams({ repository });
+    return request(`/v0/captain-requests/${encodeURIComponent(id)}?${q}`);
+  },
+
+  answerCaptainRequest(
+    repository: string,
+    id: string,
+    answer: CaptainRequestAnswer,
+  ): Promise<CaptainRequest> {
+    return closeCaptainRequest(repository, id, 'answer', answer);
+  },
+
+  dismissCaptainRequest(
+    repository: string,
+    id: string,
+    body: { reason: CaptainRequestCloseReason; note: string },
+  ): Promise<CaptainRequest> {
+    return closeCaptainRequest(repository, id, 'dismiss', body);
+  },
+
   signOut(): Promise<void> {
     return request('/v0/auth/logout', { method: 'POST' });
   },

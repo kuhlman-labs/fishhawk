@@ -202,6 +202,22 @@ built to the [style guide](STYLE_GUIDE.md). The queue holds no forms.
 - **Agent text is only ever shown as text**, and is never sent as the person's
   reason.
 
+## Captain requests
+
+An agent can ask the captain a question or give the captain a task (ADR-159).
+Now lists the open ones after the decisions (`src/now/needs.ts`), and each has a
+screen at `/requests/<repository>/<number>` (`src/requests/`); the repository can have
+more than two parts.
+
+- **They aren't in the attention queue yet.** Now reads
+  `GET /v0/captain-requests` itself. If that read fails, Now never says that
+  nothing needs you. A server without the feature has none to miss.
+- **All of it is the asker's text**, including the command, which Fishhawk never
+  runs, and the name an asker gives itself, which proves nothing.
+- **An answer is an instruction to the asker.** It approves no work and changes
+  no step, and the screen says so.
+- Crew escalations aren't shown yet (#5937, #5940).
+
 ## Work pages
 
 | Route                   | File                      | Answers                                                |

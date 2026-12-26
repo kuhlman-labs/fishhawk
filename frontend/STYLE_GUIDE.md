@@ -327,6 +327,9 @@ Use these labels everywhere. The API value appears only in raw data.
 | `paged_concern`             | Waive the concern about "_title_"?                      | Waive concern, Defer to a follow-up                                               |
 | `attend_human_led_campaign` | "_title_" needs someone to lead it                      | None. Link to the campaign                                                        |
 
+A question or task for the captain uses the asker's own words as its title. The
+screen says who asks, what it holds up, and that an answer approves nothing.
+
 - The server supplies the title, which can be text an agent wrote. Put it in
   quotation marks and never build a claim from it.
 - The decision screen asks the same question without the title, then says what it

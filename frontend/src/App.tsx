@@ -19,6 +19,7 @@ import { CommandRoute } from './routes/command';
 import { LimitsRoute } from './routes/limits';
 import { DecisionShell } from './decisions/decision-shell';
 import { DecisionRoute } from './decisions/decision-route';
+import { RequestRoute } from './requests/request-route';
 import { workPath } from './work/paths';
 import { NotFound } from './routes/not-found';
 
@@ -75,6 +76,16 @@ export function App() {
           }
         >
           <Route path=":itemId" element={<DecisionRoute />} />
+        </Route>
+        <Route
+          path="/requests"
+          element={
+            <RequireAuth>
+              <DecisionShell />
+            </RequireAuth>
+          }
+        >
+          <Route path="*" element={<RequestRoute />} />
         </Route>
         <Route path="*" element={<NotFound />} />
       </Routes>
