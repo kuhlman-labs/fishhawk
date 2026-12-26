@@ -49,8 +49,57 @@ export interface Run {
    * as "Retry N/M" on the run-detail header.
    */
   max_retries_snapshot: number;
+  /** The issue as it was when the work started. Absent for other triggers. */
+  issue_context?: { title: string; body: string; url: string; number: number };
+  cost_usd_total?: number;
   created_at: string;
   updated_at: string;
+}
+
+/** A step a person recognizes. One can cover several stages. */
+export type WorkStep = 'plan' | 'build' | 'check' | 'merge' | 'deploy' | 'unknown';
+export type WorkState =
+  | 'not_started'
+  | 'starting'
+  | 'moving'
+  | 'waiting'
+  | 'needs_person'
+  | 'quiet'
+  | 'failed'
+  | 'unknown';
+
+/** One unfinished piece of work. Child runs are folded into their parent. */
+export interface WorkItem {
+  run_id: string;
+  campaign_id?: string;
+  repo: string;
+  title: string;
+  issue_ref?: string;
+  step: WorkStep;
+  steps_done: number;
+  steps_total: number;
+  state: WorkState;
+  state_since?: string;
+  last_report_at?: string;
+  started_at: string;
+}
+
+export interface ShippedWork {
+  run_id: string;
+  repo: string;
+  title: string;
+  merged_at: string;
+  pull_request_url?: string;
+}
+
+/** GET /v0/work. `total` is absent when the read was incomplete. */
+export interface WorkList {
+  items: WorkItem[];
+  shipped: ShippedWork[];
+  total?: number;
+  truncated: boolean;
+  degraded: { reason: string; run_id?: string; detail?: string }[];
+  checked_at: string;
 }
 
 export type StageState =

@@ -22,13 +22,13 @@ export function Pagination({ pageIndex, hasPrev, hasNext, onPrev, onNext, loadin
   const pageNumber = pageIndex + 1;
   return (
     <div className="flex items-center justify-end gap-3">
-      <span className="text-xs text-neutral-500">
+      <span className="text-small text-muted">
         {label ? `${label} · ` : ''}Page {pageNumber}
       </span>
       <div className="flex gap-2">
         <Button
-          variant="outline"
-          size="sm"
+          variant="secondary"
+          size="touch"
           onClick={onPrev}
           disabled={!hasPrev || loading}
           aria-label="Previous page"
@@ -37,8 +37,8 @@ export function Pagination({ pageIndex, hasPrev, hasNext, onPrev, onNext, loadin
           <span>Previous</span>
         </Button>
         <Button
-          variant="outline"
-          size="sm"
+          variant="secondary"
+          size="touch"
           onClick={onNext}
           disabled={!hasNext || loading}
           aria-label="Next page"

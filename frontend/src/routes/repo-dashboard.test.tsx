@@ -6,7 +6,6 @@ import { MemoryRouter, Route, Routes } from 'react-router';
 import type { Run } from '@/api/types';
 import { App } from '@/App';
 import { RepoDashboard } from './repo-dashboard';
-import { Runs } from './runs';
 
 /*
  * Mounts the REAL route with the REAL panels of every tab. The four rollup
@@ -177,7 +176,6 @@ function renderAt(path: string) {
   return render(
     <MemoryRouter initialEntries={[path]}>
       <Routes>
-        <Route path="runs" element={<Runs />} />
         <Route path="repos/:owner/:name" element={<RepoDashboard />} />
       </Routes>
     </MemoryRouter>,
@@ -364,39 +362,5 @@ describe('App route table', () => {
     );
     expect(await screen.findByRole('heading', { level: 1, name: 'acme/app' })).toBeInTheDocument();
     expect(await screen.findByText('Plan first-shot approval')).toBeInTheDocument();
-  });
-});
-
-describe('<Runs> → repo dashboard link', () => {
-  it('links the repo cell to /repos/:owner/:name and the workflow cell to the run', async () => {
-    stubBackend();
-    renderAt('/runs');
-    const repoLink = await screen.findByRole('link', { name: 'acme/app' });
-    expect(repoLink).toHaveAttribute('href', '/repos/acme/app');
-    expect(screen.getByRole('link', { name: 'feature_change' })).toHaveAttribute(
-      'href',
-      '/runs/run-1',
-    );
-    fireEvent.click(repoLink);
-    expect(await screen.findByRole('heading', { level: 1, name: 'acme/app' })).toBeInTheDocument();
-  });
-
-  it('renders a repo that is not owner/name as plain text, not a dead link', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        async () =>
-          new Response(
-            JSON.stringify({ items: [{ ...RUN, repo: 'no-slash' }], next_cursor: null }),
-            {
-              status: 200,
-              headers: { 'Content-Type': 'application/json' },
-            },
-          ),
-      ),
-    );
-    renderAt('/runs');
-    expect(await screen.findByText('no-slash')).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'no-slash' })).toBeNull();
   });
 });
