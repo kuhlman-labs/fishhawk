@@ -156,6 +156,12 @@ block the second lock. Both are held to transaction end. READ COMMITTED
 allows fresh checks after waiting. A newly committed attachment or index
 can veto down. There is no FK parent removal wait.
 
+The first lock conflicts with itself and stronger modes, so `VACUUM`,
+`ANALYZE`, `CREATE INDEX CONCURRENTLY`, and trigger or other DDL on
+`public.runs` can block it. Ordinary reads and row writes do not conflict.
+A normal autovacuum worker usually gives way to the waiter after
+`deadlock_timeout`, but an anti-wraparound worker does not.
+
 Lock timeout gives 55P03. A shorter inherited statement timeout can win
 (57014). Local settings unwind on success and abort. These limits do not
 bound driver startup, advisory locking, journal writes, commit, physical

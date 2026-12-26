@@ -117,7 +117,7 @@ func TestReceiptCutoverDown(t *testing.T) {
 	seen := make(map[string]bool)
 	cases := append(cutoverTrackingDefects(), cutoverShapeDefects(t)...)
 	cases = append(cases, cutoverProtectionDefects()...)
-	cases = append(cases, cutoverGuardDefects()...)
+	cases = append(cases, cutoverGuardDefects(t, pg16ReadFlags(t, t.Context(), w).super)...)
 	for _, tc := range cases {
 		committed := !seen[tc.reason]
 		seen[tc.reason] = true
@@ -186,6 +186,10 @@ func cutoverTrackingDefects() []cutoverDefect {
 			"SELECT tgfoid='public.fishhawk_keep_repo_bind_time()'::regprocedure" + baseline, cutoverRuns},
 		{"baseline-event", replace + "OR INSERT ON public.runs FOR EACH ROW" + fire, "SELECT tgtype=23" + baseline, cutoverRuns},
 		{"baseline-column", replace + "OF id ON public.runs FOR EACH ROW" + fire, "SELECT tgattr<>''::int2vector" + baseline, cutoverRuns},
+		{"repo-bind-column", `CREATE OR REPLACE TRIGGER zz_repo_bind_time BEFORE UPDATE OF id ON public.runs
+			FOR EACH ROW EXECUTE FUNCTION public.fishhawk_keep_repo_bind_time()`,
+			`SELECT tgtype=19 AND tgenabled='O' AND tgfoid='public.fishhawk_keep_repo_bind_time()'::regprocedure
+			 AND tgattr::text=(SELECT attnum::text FROM pg_attribute WHERE attrelid=tgrelid AND attname='id')` + runs + "tgname='zz_repo_bind_time'", cutoverRuns},
 		{"baseline-when", replace + "ON public.runs FOR EACH ROW WHEN (NEW.id IS NOT NULL)" + fire, "SELECT tgqual IS NOT NULL" + baseline, cutoverRuns},
 		{"baseline-arguments", replace + "ON public.runs FOR EACH ROW EXECUTE FUNCTION public.fishhawk_set_updated_at('extra')", "SELECT tgnargs=1" + baseline, cutoverRuns},
 	}
@@ -272,10 +276,18 @@ func cutoverProtectionDefects() []cutoverDefect {
 			cutoverDefect{"altered-" + check.suffix, drop + ", ADD CONSTRAINT " + name + " CHECK(" + check.column + " IS NOT NULL)",
 				fmt.Sprintf("SELECT convalidated AND conkey::text='{%d}' AND pg_get_expr(conbin,conrelid)='(%s IS NOT NULL)'", i+1, check.column) + where, cutoverInvalidValues})
 	}
-	return cases
+	// All seven value checks share the same validation and inheritance predicates.
+	const singleton = "receipt_cutover_observation_singleton"
+	const readd = cutoverAlter + "DROP CONSTRAINT " + singleton + ", ADD CONSTRAINT " + singleton + " CHECK (singleton IS TRUE) "
+	const exact = " AND contype='c' AND conislocal AND conkey::text='{1}' AND pg_get_expr(conbin,conrelid)='(singleton IS TRUE)'" +
+		cutoverConstraints + "conname='" + singleton + "'"
+	return append(cases,
+		cutoverDefect{"unvalidated-singleton", readd + "NOT VALID", "SELECT NOT convalidated AND NOT connoinherit" + exact, cutoverInvalidValues},
+		cutoverDefect{"no-inherit-singleton", readd + "NO INHERIT", "SELECT convalidated AND connoinherit" + exact, cutoverInvalidValues})
 }
 
-func cutoverGuardDefects() []cutoverDefect {
+func cutoverGuardDefects(t *testing.T, super bool) []cutoverDefect {
+	t.Helper()
 	const (
 		alter    = "ALTER FUNCTION " + cutoverRoutine + " "
 		drop     = cutoverDropGuard + "; DROP FUNCTION " + cutoverRoutine
@@ -301,6 +313,12 @@ func cutoverGuardDefects() []cutoverDefect {
 		{"routine-execute", "GRANT EXECUTE ON FUNCTION " + cutoverRoutine + " TO PUBLIC",
 			"SELECT EXISTS(SELECT FROM aclexplode(proacl) WHERE grantee=0 AND privilege_type='EXECUTE')" + cutoverProc,
 			"0139 down: fishhawk_reject_cutover_observation_change requires owner-only EXECUTE"},
+	}
+	if super {
+		cases = append(cases, cutoverDefect{"routine-leakproof", alter + "LEAKPROOF",
+			"SELECT oid=@guard AND proleakproof" + cutoverProc, cutoverInvalidRoutine})
+	} else {
+		t.Log("routine-leakproof not run: ALTER FUNCTION LEAKPROOF requires a superuser")
 	}
 	const events = "BEFORE UPDATE OR DELETE OR TRUNCATE"
 	// TRUNCATE cannot fire per row. Compare level with the same event

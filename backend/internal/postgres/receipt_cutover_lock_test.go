@@ -17,6 +17,8 @@ import (
 // Keep the operator guidance tied to the observed behavior, not its wording.
 const cutoverGuides = "check backend/internal/postgres/docs/0139-receipt-cutover-observation.md, backend/README.md and deploy/helm/fishhawk/README.md"
 
+const cutoverRunsLock = "LOCK TABLE ONLY public.runs IN SHARE UPDATE EXCLUSIVE MODE"
+
 func TestReceiptCutoverSettings(t *testing.T) {
 	cutoverBoundary().settings(t, []lockLimit{{0, 2000}, {3500, 2000}, {750, 750}})
 }
@@ -29,6 +31,7 @@ func TestReceiptCutoverLocks(t *testing.T) {
 		{name: "up-statement", up: true, statement: 750},
 		{name: "up-free", up: true, free: true},
 		{name: "down-default"},
+		{name: "down-runs"},
 		{name: "down-loose", inherited: 3500},
 		{name: "down-tight", inherited: 750},
 		{name: "down-statement", statement: 750},
@@ -93,6 +96,8 @@ func (tc opLockCase) checkCutover(t *testing.T) {
 	switch {
 	case tc.up:
 		repositoryExec(t, db.writer, "CREATE TABLE "+cutoverTable+" (peer int)")
+	case tc.name == "down-runs":
+		repositoryExec(t, db.writer, cutoverRunsLock)
 	case tc.late:
 		ddl := "CREATE INDEX cutover_peer ON " + cutoverTable + " (observed_at)"
 		witness := "SELECT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.cutover_peer') AND indrelid=$1 AND indisvalid)"
@@ -126,6 +131,8 @@ func (tc opLockCase) checkCutover(t *testing.T) {
 		}
 	} else if tc.up {
 		want.statement = "pg_type_typname_nsp_index"
+	} else if tc.name == "down-runs" {
+		want.statement = cutoverRunsLock
 	} else {
 		want.statement = "LOCK TABLE ONLY " + cutoverTable + " IN ACCESS EXCLUSIVE MODE"
 	}
@@ -146,12 +153,14 @@ func (tc opLockCase) cutoverWaiter(t *testing.T, ctx context.Context, db histori
 		held = "ShareLock"
 	case "late-attachment":
 		relation, mode, held = runs, "ShareUpdateExclusiveLock", "ShareRowExclusiveLock"
+	case "down-runs":
+		relation, mode, held = runs, "ShareUpdateExclusiveLock", "ShareUpdateExclusiveLock"
 	}
 	const sample = `WITH locks AS MATERIALIZED (SELECT * FROM pg_locks)
 		SELECT w.pid,w.waitstart,w.mode,b.mode,a.objid::text,
 			(SELECT string_agg(version||'/'||dirty,',') FROM public.schema_migrations),
 			EXISTS (SELECT FROM locks r WHERE r.pid=w.pid AND r.granted AND r.relation=$3
-				AND r.mode='ShareUpdateExclusiveLock'),
+				AND (r.relation=$2 OR r.mode='ShareUpdateExclusiveLock')),
 			EXISTS (SELECT FROM locks r WHERE r.pid=w.pid AND r.granted AND r.relation=$4)
 		FROM locks w JOIN locks b USING (database,relation,locktype)
 		JOIN locks a ON a.pid=w.pid AND a.database=w.database
@@ -224,9 +233,13 @@ func (tc opLockCase) cutoverWait(t *testing.T, db historicalDB, migrate func() e
 			if wait < want-50*time.Millisecond || wait > want+timescale.D(600*time.Millisecond) {
 				t.Errorf("DDL wait %s outside budget %s. "+cutoverGuides, wait, want)
 			}
+			relation, held := heap, "AccessShareLock"
+			if tc.name == "down-runs" {
+				relation, held = runs, "ShareUpdateExclusiveLock"
+			}
 			if !repositoryValue[bool](t, db.reader, `SELECT EXISTS (SELECT FROM pg_locks WHERE pid=$1 AND granted AND
 				CASE WHEN $2 THEN locktype='transactionid' AND mode='ExclusiveLock'
-				ELSE relation=$3 AND mode='AccessShareLock' END)`, db.writer.PgConn().PID(), tc.up, heap) {
+				ELSE relation=$3 AND mode=$4 END)`, db.writer.PgConn().PID(), tc.up, relation, held) {
 				t.Error("peer released before migration returned")
 			}
 		}

@@ -195,9 +195,9 @@ func TestReceiptCutoverImmutable(t *testing.T) {
 	repositoryExec(t, w, cutoverInsert, row)
 	xmin := cutoverCheckRow(t, db.reader, row)
 	before := opCatSnapshot(t, db.reader)
-	check := func(name, query string) {
+	check := func(name, query string, args ...any) {
 		t.Run(name, func(t *testing.T) {
-			_, err := w.Exec(t.Context(), query)
+			_, err := w.Exec(t.Context(), query, args...)
 			var pg *pgconn.PgError
 			if !errors.As(err, &pg) || pg.Code != "P0001" || pg.Message != "receipt_cutover_observation is immutable" ||
 				!strings.Contains(pg.Where, "fishhawk_reject_cutover_observation_change()") {
@@ -211,11 +211,16 @@ func TestReceiptCutoverImmutable(t *testing.T) {
 	}
 	check("update", "UPDATE "+cutoverTable+" SET migration_version=141")
 	check("same-value", "UPDATE "+cutoverTable+" SET singleton=singleton")
+	check("upsert", cutoverInsert+" ON CONFLICT (singleton) DO UPDATE SET migration_version=141", row)
+	check("merge", "MERGE INTO "+cutoverTable+` AS target USING (VALUES (true)) AS source(singleton)
+		ON target.singleton=source.singleton WHEN MATCHED THEN UPDATE SET migration_version=141`)
 	check("delete", "DELETE FROM "+cutoverTable)
 	check("truncate", "TRUNCATE "+cutoverTable)
 	if pg16ReadFlags(t, t.Context(), w).super {
 		repositoryExec(t, w, "SET session_replication_role=replica")
 		check("replica", "DELETE FROM "+cutoverTable)
+	} else {
+		t.Log("replica not run: session_replication_role change reserved for the superuser fixture")
 	}
 }
 
