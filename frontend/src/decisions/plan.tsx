@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import { api } from '@/api/client';
 import { isStandardV1Plan, type StandardV1Plan } from '@/api/plan';
-import type { Artifact, AttentionItem, AttentionReviewVerdict } from '@/api/types';
+import type { Artifact, AttentionItem } from '@/api/types';
 import { useAsync } from '@/api/use-async';
 import { DECISION_VERBS } from '@/attention/decision-verbs';
 import { Button } from '@/components/ui/button';
 import { Notice } from '@/components/ui/notice';
-import { latestVerdicts } from './latest-verdicts';
+import { latestVerdicts, verdictText } from './latest-verdicts';
 import {
   Answers,
   CannotAnswer,
@@ -26,16 +26,6 @@ function newestPlan(artifacts: Artifact[]): StandardV1Plan | null {
     .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   const content = plans[0]?.content;
   return isStandardV1Plan(content) ? content : null;
-}
-
-function verdictText(v: AttentionReviewVerdict): string {
-  const who = v.reviewer_model || 'A reviewer';
-  const concerns = `${v.concern_count} concern${v.concern_count === 1 ? '' : 's'}`;
-  if (v.verdict === 'reject') return `${who} rejected it with ${concerns}.`;
-  if (v.verdict === 'approve' || v.verdict === 'approve_with_concerns') {
-    return `${who} approved it${v.concern_count > 0 ? ` with ${concerns}` : ''}.`;
-  }
-  return `${who} answered "${v.verdict}" with ${concerns}.`;
 }
 
 export function PlanDecision({ item }: { item: AttentionItem }) {

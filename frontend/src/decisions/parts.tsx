@@ -1,11 +1,14 @@
 import type { ReactNode, TextareaHTMLAttributes } from 'react';
 import { Link } from 'react-router';
 import type { AttentionItem } from '@/api/types';
+import { Fact } from '@/components/ui/fact';
 import { Notice } from '@/components/ui/notice';
 import { PageTitle } from '@/components/ui/page-title';
 import { cn } from '@/lib/cn';
 import { waitedFor } from '@/lib/words';
 import type { Failure } from './use-answer';
+
+export { Fact };
 
 const FIELD =
   'mt-1 block w-full rounded-lg border border-control bg-page px-3 text-body text-ink focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-ink disabled:opacity-60';
@@ -28,16 +31,6 @@ export function Question({
         {item.repo}
         {waited && `, waiting ${waited}`}
       </p>
-    </div>
-  );
-}
-
-/** Text here may come from an agent, so it is always rendered as text. */
-export function Fact({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="border-line grid gap-x-4 border-t py-3 sm:grid-cols-[9rem_1fr]">
-      <dt className="text-muted">{label}</dt>
-      <dd className="break-words whitespace-pre-wrap">{children}</dd>
     </div>
   );
 }

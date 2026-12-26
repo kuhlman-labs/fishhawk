@@ -27,9 +27,19 @@ const things = (n: number) => `${n === 1 ? 'thing needs' : 'things need'} you`;
  * show an all-clear, a total or a current time that wasn't checked.
  */
 export function Now() {
+  const decided = (useLocation().state as DecidedState | null)?.decided;
+  return (
+    <Page>
+      {/* Outside the lists, so loading them doesn't announce it again. */}
+      {decided && <Notice>{decided}</Notice>}
+      <Lists />
+    </Page>
+  );
+}
+
+function Lists() {
   const decisions = useLive(() => api.listAttention({ limit: DECISION_LIMIT }), CHECK_EVERY_MS);
   const work = useLive(() => api.listWork(), CHECK_EVERY_MS);
-  const decided = (useLocation().state as DecidedState | null)?.decided;
 
   // Rows stay put while someone reads: a changed list waits for a click.
   const [shown, setShown] = useState<AttentionList | null>(null);
@@ -49,22 +59,17 @@ export function Now() {
   }, [count]);
 
   if (!list) {
-    return (
-      <Page>
-        {decided && <Notice>{decided}</Notice>}
-        {decisions.error ? (
-          <>
-            <PageTitle>Couldn&apos;t check what needs you</PageTitle>
-            <Notice tone="warning">
-              Fishhawk didn&apos;t answer, so something may be waiting. This page will keep trying.
-            </Notice>
-          </>
-        ) : (
-          <p role="status" className="text-muted">
-            Checking what needs you…
-          </p>
-        )}
-      </Page>
+    return decisions.error ? (
+      <>
+        <PageTitle>Couldn&apos;t check what needs you</PageTitle>
+        <Notice tone="warning">
+          Fishhawk didn&apos;t answer, so something may be waiting. This page will keep trying.
+        </Notice>
+      </>
+    ) : (
+      <p role="status" className="text-muted">
+        Checking what needs you…
+      </p>
     );
   }
 
@@ -86,9 +91,8 @@ export function Now() {
   else title = 'Nothing needs you';
 
   return (
-    <Page>
+    <>
       <section className="space-y-6">
-        {decided && <Notice>{decided}</Notice>}
         {offline && (
           <Notice tone="warning">
             Fishhawk can&apos;t be reached. This page shows what was true at {at}, and decisions
@@ -124,7 +128,7 @@ export function Now() {
         decisions={list}
         current={!offline && !partial && !changed}
       />
-    </Page>
+    </>
   );
 }
 

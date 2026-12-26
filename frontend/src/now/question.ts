@@ -19,6 +19,25 @@ export function questionFor(item: AttentionItem): QuestionRow {
   switch (item.kind) {
     case 'plan_gate':
       return { question: `Approve the plan for "${item.title}"?`, kind: 'Plan ready', to };
+    case 'clarification': {
+      const n = ctx.questions?.length ?? 0;
+      const what = n === 1 ? 'question' : n > 1 ? `${countWord(n)} questions` : 'questions';
+      return {
+        question: `Answer the agent's ${what} about "${item.title}"`,
+        kind: 'An agent is waiting',
+        to,
+      };
+    }
+    case 'scope_completeness':
+      return {
+        question: `Accept an incomplete change for "${item.title}"?`,
+        kind: "The change doesn't match its plan",
+        to,
+      };
+    case 'deploy_approval':
+      return { question: `Deploy "${item.title}"?`, kind: 'Ready to deploy', to };
+    case 'review_gate':
+      return { question: `Approve the change for "${item.title}"?`, kind: 'Ready for review', to };
     case 'scope_amendment': {
       const n = ctx.requested_paths?.length ?? 0;
       const files = n === 1 ? 'one more file' : n > 1 ? `${countWord(n)} more files` : 'more files';

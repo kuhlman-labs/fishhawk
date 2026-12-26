@@ -487,13 +487,13 @@ export type AttentionDegradedReason =
   | 'gate_view_history_incomplete'
   | 'gate_view_budget_exhausted'
   | 'plan_summary_unavailable'
+  | 'clarification_unreadable'
+  | 'scope_park_unreadable'
+  | 'review_gate_undetermined'
   | 'plan_reviews_unreadable'
   | 'campaign_read_failed'
   | 'campaign_scan_truncated'
-  | 'campaign_items_unreadable'
-  | 'clarification_unreadable'
-  | 'scope_park_unreadable'
-  | 'review_gate_undetermined';
+  | 'campaign_items_unreadable';
 
 export interface AttentionReviewVerdict {
   reviewer_model?: string;
@@ -601,6 +601,13 @@ export interface AttentionWaiveProposal {
   severity?: string;
   /** Always true: the reason, evidence and tradeoff text are agent-authored. */
   agent_authored: boolean;
+}
+
+export interface ScopeCompletenessDecision {
+  decision: 'exempt' | 'amend' | 'fail';
+  reason: string;
+  /** Only with `amend`. */
+  paths?: AttentionRequestedPath[];
 }
 
 export interface AttentionItem {

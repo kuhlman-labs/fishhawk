@@ -1,27 +1,21 @@
 import { decodeAcceptanceArtifact, type AcceptanceArtifactBody } from '@/api/acceptance';
 import { api } from '@/api/client';
 import type { Artifact, AuditEntry, GateView, PaginatedList, Run, Stage } from '@/api/types';
-import { useAsync, type AsyncState } from '@/api/use-async';
 import {
   MERGE_CATEGORIES,
   REVIEW_CATEGORIES,
-  TRANSITION_CATEGORIES,
   decodePolicyDiff,
   decodeReviewVerdicts,
   derivePlan,
   deriveAcceptanceRows,
   deriveApprovals,
-  deriveGateTimeline,
   deriveMerge,
   deriveScopeDivergence,
-  evidenceRefFor,
   joinConcernLifecycle,
   latestAcceptanceOutcome,
   type AcceptanceOutcome,
   type AcceptanceRow,
   type ApprovalRow,
-  type EvidenceRef,
-  type GateTimeline,
   type JoinedVerdict,
   type MergeModel,
   type PlanModel,
@@ -49,7 +43,7 @@ export type NarrativeClient = Pick<
 >;
 
 export type NarrativeSectionId =
-  'plan' | 'verdicts' | 'diff' | 'acceptance' | 'approvals' | 'merge' | 'timeline';
+  'plan' | 'verdicts' | 'diff' | 'acceptance' | 'approvals' | 'merge';
 
 export type DegradeKind =
   /** The read itself rejected (network, 4xx/5xx, unconfigured). */
@@ -89,8 +83,6 @@ export interface AcceptanceModel {
    */
   rows: AcceptanceRow[] | null;
   body: AcceptanceArtifactBody | null;
-  /** The acceptance artifact backing the rows, when it was read. */
-  artifact: EvidenceRef | null;
 }
 
 export interface MergeSectionModel {
@@ -120,10 +112,9 @@ export interface RunNarrativeSections {
 
 export interface RunNarrative {
   run: Run;
-  /** The run's stages, or [] when the stages read failed (see the timeline section's note). */
-  stages: Stage[];
+  /** The run's stages, or null when they couldn't be read. */
+  stages: Stage[] | null;
   sections: RunNarrativeSections;
-  timeline: SectionState<GateTimeline>;
   /** Every section's notes, flattened, in section order. */
   degraded: DegradeNote[];
 }
@@ -134,10 +125,8 @@ export const NARRATIVE_AUDIT_CATEGORIES: readonly string[] = [
     ...REVIEW_CATEGORIES,
     'policy_evaluated',
     ...MERGE_CATEGORIES,
-    // The full classifyTransition set (approval condition 3): gate AND
-    // auto-advance categories, including run_auto_driven and
-    // approval_predicate_rejected, so every classified transition is reachable.
-    ...TRANSITION_CATEGORIES,
+    'approval_submitted',
+    'acceptance_outcome_recorded',
   ]),
 ];
 
@@ -227,7 +216,6 @@ export async function loadRunNarrative(
     acceptance: [],
     approvals: [],
     merge: [],
-    timeline: [],
   };
   const note = (section: NarrativeSectionId, kind: DegradeKind, read: string, message: string) => {
     notes[section].push({ section, kind, read, message });
@@ -276,7 +264,7 @@ export async function loadRunNarrative(
   } else if (planR.value.artifact === null) {
     note('plan', 'absent', 'plan artifact', `no plan artifact (${planR.value.absent})`);
   } else {
-    plan = derivePlan(planR.value.artifact, runId);
+    plan = derivePlan(planR.value.artifact);
     if (plan === null) {
       note(
         'plan',
@@ -391,7 +379,6 @@ export async function loadRunNarrative(
         outcome: null,
         rows: deriveAcceptanceRows(planCriteria, null),
         body: null,
-        artifact: null,
       };
     } else if (acceptanceArtifactR.status === 'rejected') {
       note(
@@ -400,7 +387,7 @@ export async function loadRunNarrative(
         'acceptance artifact',
         `per-criterion evidence unavailable: ${errorText(acceptanceArtifactR.reason)}`,
       );
-      acceptance = { outcome, rows: null, body: null, artifact: null };
+      acceptance = { outcome, rows: null, body: null };
     } else {
       const artifact = acceptanceArtifactR.value as Artifact | null;
       const body = artifact ? decodeAcceptanceArtifact(artifact.content) : null;
@@ -415,14 +402,12 @@ export async function loadRunNarrative(
           outcome,
           rows: null,
           body: null,
-          artifact: artifact ? evidenceRefFor(artifact, runId) : null,
         };
       } else {
         acceptance = {
           outcome,
           rows: deriveAcceptanceRows(planCriteria, body),
           body,
-          artifact: evidenceRefFor(artifact, runId),
         };
       }
     }
@@ -463,33 +448,6 @@ export async function loadRunNarrative(
     if (readable > 0) merge = { merge: deriveMerge(mergeEntries), unavailable };
   }
 
-  // --- gate timeline ----------------------------------------------------
-  let timeline: GateTimeline | null = null;
-  if (stages === null) {
-    note(
-      'timeline',
-      'read_failed',
-      'listRunStages',
-      `stages unavailable: ${stagesR.status === 'rejected' ? errorText(stagesR.reason) : 'read failed'}`,
-    );
-  } else {
-    const transitionEntries: AuditEntry[] = [];
-    for (const c of TRANSITION_CATEGORIES) {
-      const es = entriesFor(c, ['timeline']);
-      if (es === null) {
-        note(
-          'timeline',
-          'read_failed',
-          `audit:${c}`,
-          `${c} transitions unavailable: ${failedRead(c)}`,
-        );
-      } else {
-        transitionEntries.push(...es);
-      }
-    }
-    timeline = deriveGateTimeline(stages, transitionEntries);
-  }
-
   const sections: RunNarrativeSections = {
     plan: { model: plan, notes: notes.plan },
     verdicts: { model: verdicts, notes: notes.verdicts },
@@ -500,16 +458,10 @@ export async function loadRunNarrative(
   };
   return {
     run,
-    stages: stages ?? [],
+    stages,
     sections,
-    timeline: { model: timeline, notes: notes.timeline },
     degraded: (Object.keys(notes) as NarrativeSectionId[]).flatMap((s) => notes[s]),
   };
-}
-
-/** Load the narrative for `runId`; refetches when the id changes. */
-export function useRunNarrative(runId: string): AsyncState<RunNarrative> {
-  return useAsync(() => loadRunNarrative(runId), [runId]);
 }
 
 /**
@@ -528,15 +480,4 @@ export async function loadAuditEntry(
   const res = await client.listRunAudit(runId, { sinceSequence: sequence - 1, limit: 1 });
   const entry = res.items[0];
   return entry && entry.sequence === sequence ? entry : null;
-}
-
-/** Hook form of loadAuditEntry; `sequence === null` resolves to null without a read. */
-export function useAuditEntry(
-  runId: string,
-  sequence: number | null,
-): AsyncState<AuditEntry | null> {
-  return useAsync(
-    () => (sequence === null ? Promise.resolve(null) : loadAuditEntry(runId, sequence)),
-    [runId, sequence],
-  );
 }

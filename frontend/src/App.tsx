@@ -6,19 +6,22 @@ import { Login } from './routes/login';
 import { AccessDenied } from './routes/access-denied';
 import { Now } from './routes/now';
 import { AllCampaigns, AllWork } from './routes/all-work';
-import { RunDetail } from './routes/run-detail';
-import { StageDetail } from './routes/stage-detail';
-import { CampaignDetail } from './routes/campaign-detail';
+import { Work } from './routes/work';
+import { Evidence } from './routes/evidence';
+import { Stage } from './routes/stage';
+import { CampaignPage } from './routes/campaign';
 import { Audit } from './routes/audit';
 import { Repositories } from './routes/repositories';
 import { RepoDashboard } from './routes/repo-dashboard';
 import { DecisionShell } from './decisions/decision-shell';
 import { DecisionRoute } from './decisions/decision-route';
+import { workPath } from './work/paths';
 import { NotFound } from './routes/not-found';
 
 function ToWork() {
   const { runId = '' } = useParams<{ runId: string }>();
-  return <Navigate to={`/runs/${encodeURIComponent(runId)}`} replace />;
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: workPath(runId), search, hash }} replace />;
 }
 
 function ToRecord() {
@@ -42,12 +45,13 @@ export function App() {
         >
           <Route index element={<Now />} />
           <Route path="runs" element={<AllWork />} />
-          <Route path="runs/:runId" element={<RunDetail />} />
+          <Route path="runs/:runId" element={<Work />} />
+          <Route path="runs/:runId/evidence" element={<Evidence />} />
           {/* Published GitHub comments can link here without a stage id. */}
           <Route path="runs/:runId/stages" element={<ToWork />} />
-          <Route path="runs/:runId/stages/:stageId" element={<StageDetail />} />
+          <Route path="runs/:runId/stages/:stageId" element={<Stage />} />
           <Route path="campaigns" element={<AllCampaigns />} />
-          <Route path="campaigns/:campaignId" element={<CampaignDetail />} />
+          <Route path="campaigns/:campaignId" element={<CampaignPage />} />
           <Route path="repos" element={<Repositories />} />
           <Route path="repos/:owner/:name" element={<RepoDashboard />} />
           <Route path="record" element={<Audit />} />
