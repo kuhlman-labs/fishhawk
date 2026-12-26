@@ -1,16 +1,26 @@
 import { api } from '@/api/client';
+import type { Stage } from '@/api/types';
 import { usePaginated } from '@/api/use-paginated';
 import { Pagination } from '@/components/pagination';
 import { PartFailed } from '@/components/ui/load-state';
 import { Row } from '@/components/ui/row';
-import { renderStageEvent } from '@/implement/stage-event';
 import { shortTime } from '@/lib/words';
-import { entryPath } from './paths';
+import { entryPath } from '@/record/paths';
+import { entryActor, entrySentence } from '@/record/sentences';
 
 const PAGE_SIZE = 50;
 
+interface Props {
+  runId: string;
+  /** Only this stage's entries. */
+  stageId?: string;
+  /** What is known of the run's stages, so a sentence can name the step. */
+  stages?: Pick<Stage, 'id' | 'type'>[];
+}
+
 /** Every recorded entry for a piece of work, or for one of its stages, oldest first. */
-export function History({ runId, stageId }: { runId: string; stageId?: string }) {
+export function History({ runId, stageId, stages = [] }: Props) {
+  const types = new Map(stages.map((s) => [s.id, s.type]));
   const { state, hasNext, hasPrev, next, prev, pageIndex } = usePaginated(
     (cursor) => api.listRunAudit(runId, { stageId, limit: PAGE_SIZE, cursor: cursor ?? undefined }),
     [runId, stageId],
@@ -30,9 +40,9 @@ export function History({ runId, stageId }: { runId: string; stageId?: string })
         {state.data.items.map((entry) => (
           <Row
             key={entry.id}
-            to={entryPath(runId, entry.sequence)}
-            name={renderStageEvent(entry).label}
-            fact={entry.actor_subject ?? entry.actor_kind ?? 'Unknown actor'}
+            to={entryPath(entry)}
+            name={entrySentence(entry, { stageType: types.get(entry.stage_id ?? '') }).text}
+            fact={entryActor(entry).label}
             end={shortTime(entry.ts)}
           />
         ))}

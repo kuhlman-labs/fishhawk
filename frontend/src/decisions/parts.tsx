@@ -98,6 +98,7 @@ export function TextInput({
   onChange,
   disabled,
   autoFocus,
+  type = 'text',
 }: {
   label: string;
   id: string;
@@ -105,12 +106,14 @@ export function TextInput({
   onChange: (value: string) => void;
   disabled?: boolean;
   autoFocus?: boolean;
+  type?: 'text' | 'date';
 }) {
   return (
     <div>
       <label htmlFor={id}>{label}</label>
       <input
         id={id}
+        type={type}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         disabled={disabled}

@@ -638,6 +638,26 @@ describe('api.getAuditExportDownload', () => {
   });
 });
 
+describe('error envelope', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reads the nested envelope the server sends', async () => {
+    const body =
+      '{"error":{"code":"stage_not_parked","message":"Too late.","details":{"stage":"s"}}}';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(body, { status: 409 })),
+    );
+    const err = (await api.getRun('r').catch((e: unknown) => e)) as ApiClientError;
+    expect(err.message).toBe('Too late.');
+    expect(err.body).toEqual({
+      error: 'stage_not_parked',
+      message: 'Too late.',
+      details: { stage: 's' },
+    });
+  });
+});
+
 describe('change of command on the bridge (E76.6 / #3769)', () => {
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
