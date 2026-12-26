@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,11 +28,13 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/antigravity"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/claudecode"
@@ -1412,6 +1416,9 @@ func TestRun_PromptInvokesAgentAndEmitsEvents(t *testing.T) {
 
 	if got != exitOK {
 		t.Errorf("run = %d, want %d", got, exitOK)
+	}
+	if strings.Contains(stderr.String(), "mcp_token_") || fake.gotInv == nil || fake.gotInv.Env["FISHHAWK_API_TOKEN"] != "" {
+		t.Error("local prompt replay attempted bearer bootstrap without a key")
 	}
 	if fake.gotAPIKey != "sk-test-1234" {
 		t.Errorf("invoker gotAPIKey = %q, want sk-test-1234", fake.gotAPIKey)
@@ -3577,7 +3584,7 @@ func TestRun_FetchPrompt_FetchesMCPToken_AndStampsAgentEnv(t *testing.T) {
 // must set cfg.mcpTokens, so a post-agent consumer (the implement stage's
 // undecided-amendment check) holding a token already inside the refresh skew
 // re-mints it and presents the REFRESHED bearer. Deleting the
-// `cfg.mcpTokens = newMCPTokenSource(...)` line in main.go leaves every
+// `cfg.mcpTokens = source` line in main.go leaves every
 // consumer on the stale start-of-stage token with no mcp_token_refreshed
 // event — the exact 401 the issue reports — and turns this test RED.
 func TestRun_FetchPrompt_ShortLivedMCPToken_PostAgentConsumerRefreshes(t *testing.T) {
@@ -3638,7 +3645,7 @@ func TestRun_FetchPrompt_MCPTokenFetchFailure_StillProceeds(t *testing.T) {
 		Prompt:     "Hello agent.",
 		PromptHash: "deadbeef",
 	}
-	fu.mcpTokenErr = errors.New("backend offline")
+	fu.mcpTokenErr = errors.New(refreshCanary)
 	withFakeUploader(t, fu)
 
 	var stderr strings.Builder
@@ -3658,6 +3665,9 @@ func TestRun_FetchPrompt_MCPTokenFetchFailure_StillProceeds(t *testing.T) {
 	if _, ok := invoker.gotInv.Env["FISHHAWK_API_TOKEN"]; ok {
 		t.Errorf("FISHHAWK_API_TOKEN should be absent when fetch failed; got %q",
 			invoker.gotInv.Env["FISHHAWK_API_TOKEN"])
+	}
+	if strings.Contains(stderr.String(), refreshCanary) {
+		t.Error("raw mint failure in diagnostic")
 	}
 	if !strings.Contains(stderr.String(), `"event":"mcp_token_fetch_failed"`) {
 		t.Errorf("missing mcp_token_fetch_failed log line: %s", stderr.String())
@@ -4110,8 +4120,7 @@ func TestRun_UploadPlan_HappyPath(t *testing.T) {
 		t.Errorf("ShipPlan plan body should be JSON, got prefix %q", string(fu.gotPlanArgs.Plan)[:1])
 	}
 
-	// Single-issue: signing-key issued exactly once across the whole
-	// run (prompt fetch / trace upload / plan upload share it).
+	// With a local prompt, trace and plan share one terminal key.
 	if fu.gotIssueCount != 1 {
 		t.Errorf("IssueKey called %d times, want 1", fu.gotIssueCount)
 	}
@@ -6257,9 +6266,17 @@ func TestRun_ImplementStage_DecomposedChild_SliceZero(t *testing.T) {
 // TestRun_ImplementStage_DecomposedChild_ReportsAgentPRBody pins #5192 on the
 // ordinary decomposed-child return: the slice agent's FOOTER-FREE PR body rides
 // the "pushed" report so the parent's consolidated PR can splice its
-// `## Test plan` / `## Notes`. Counterfactual: delete `PRBody: agentPRBody` from
-// the isDecomposed ShipPullRequest call -> PRBody is "" -> RED.
+// `## Test plan` / `## Notes`. Counterfactual: omit `agentPRBody` from
+// the isDecomposed reportChildPush call -> PRBody is "" -> RED.
 func TestRun_ImplementStage_DecomposedChild_ReportsAgentPRBody(t *testing.T) {
+	for _, support := range []bool{false, true} {
+		t.Run(fmt.Sprintf("support_%t", support), func(t *testing.T) {
+			testChildReport(t, support)
+		})
+	}
+}
+
+func testChildReport(t *testing.T, support bool) {
 	implementEnv(t, "kuhlman-labs/fishhawk", "main")
 	runID := "11111111-2222-3333-4444-555555555555"
 	stageID := "22222222-3333-4444-5555-666666666666"
@@ -6279,7 +6296,8 @@ func TestRun_ImplementStage_DecomposedChild_ReportsAgentPRBody(t *testing.T) {
 
 	fu := newFakeUploader(t)
 	fu.promptResp = &upload.FetchedPrompt{
-		StageID:             stageID,
+		StageID:                   stageID,
+		SupportsChildPRBodyStatus: support, StageAttempt: "current",
 		StageType:           "implement",
 		Prompt:              "implement",
 		PromptHash:          "h",
@@ -6310,6 +6328,10 @@ func TestRun_ImplementStage_DecomposedChild_ReportsAgentPRBody(t *testing.T) {
 	}
 	if fu.gotPRArgs.Outcome != "pushed" {
 		t.Errorf("child-push report Outcome = %q, want \"pushed\"", fu.gotPRArgs.Outcome)
+	}
+	d := fu.gotPRArgs.ChildPR
+	if (d != nil) != support || (support && (!d.Supported || d.StageAttempt != "current" || d.Body != wantBody || d.Resumed)) {
+		t.Fatal("child report lost fetch capability or dispatch")
 	}
 	if fu.gotPRArgs.PRBody != wantBody {
 		t.Errorf("child-push report PRBody = %q, want the agent-authored body %q", fu.gotPRArgs.PRBody, wantBody)
@@ -14592,8 +14614,11 @@ func TestRun_SelfRetry_CategoryA_ThenSuccess(t *testing.T) {
 		},
 		errSeq: []error{agent.ErrAgentFailed, nil},
 	}
+	var envs []map[string]string
+	invoker.onInvoke = func(_ int, i agent.Invocation) { envs = append(envs, i.Env) }
 	withFakeInvoker(t, invoker)
 	fu := newFakeUploader(t)
+	fu.mcpTokenTTL = time.Minute
 	fu.promptResp = selfRetryPromptResp(selfRetryStageID)
 	withFakeUploader(t, fu)
 
@@ -14613,6 +14638,9 @@ func TestRun_SelfRetry_CategoryA_ThenSuccess(t *testing.T) {
 	}
 	if invoker.callIdx != 2 {
 		t.Errorf("Invoke call count = %d, want 2", invoker.callIdx)
+	}
+	if len(envs) != 2 || envs[0]["FISHHAWK_API_TOKEN"] != "fhm_stubmcptokenforuse" || !strings.HasPrefix(envs[1]["FISHHAWK_API_TOKEN"], "fhm_refreshedmcptoken_") {
+		t.Error("self-retry did not refresh a private environment")
 	}
 }
 
@@ -22257,6 +22285,11 @@ func mustOutput(t *testing.T, dir string, args ...string) string {
 // started proxy — the spec-declared target host is admitted (200), a
 // non-allow-listed host is refused (403).
 func TestRun_AcceptanceStage_EndToEnd(t *testing.T) {
+	checkAcceptanceStageEndToEnd(t)
+}
+
+func checkAcceptanceStageEndToEnd(t *testing.T) {
+	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
@@ -34556,4 +34589,1635 @@ func TestOpenHeldCommitPR_LongSupplementalPass(t *testing.T) {
 			t.Errorf("POSTs = %d, want 1: the golden section must read as live, not an ordinary blip", got)
 		}
 	})
+}
+
+func TestRun_SelfRetry_AcceptanceTargetLoss(t *testing.T) {
+	repo, fu, args := acceptanceStageSetup(t)
+	fu.promptResp.AgentSelfRetry = true
+	fu.promptResp.MaxRetriesSnapshot = 1
+	f := newRunWatchFixture(t, fu, gitHead(t, repo))
+	inv := &fakeInvoker{
+		cannedSeq: []agent.Result{
+			{FailureCategory: "A", FailureReason: "agent crash"},
+			{OK: true, StructuredOutput: []byte(passedVerdict)},
+		},
+		errSeq: []error{agent.ErrAgentFailed, nil},
+		onInvoke: func(i int, _ agent.Invocation) {
+			if i == 0 {
+				f.cycle(t) // two misses before the first invocation fails
+				f.healthy.Store(true)
+			} else {
+				f.cycle(t) // a match during the successful attempt
+			}
+		},
+	}
+	withFakeInvoker(t, inv)
+	var log strings.Builder
+	if code := run(args, &log); code != exitOK || inv.callIdx != 2 || len(fu.gotRetryArgs) != 1 || fu.gotRetryArgs[0].StageID != acceptanceTestStageID {
+		t.Errorf("run=%d invocations=%d retries=%d\n%s", code, inv.callIdx, len(fu.gotRetryArgs), log.String())
+	}
+	f.check(t, 1, 4, true)
+	check := func(where string, body []byte) { checkWatchRow(t, where, body, "AC1", "undecidable") }
+	checkRunWatchTraces(t, fu, log.String(), "periodic", 1, false, check)
+	if len(fu.acceptanceBodies) != 1 {
+		t.Errorf("verdicts = %d, want one after retry", len(fu.acceptanceBodies))
+	}
+	for _, body := range fu.acceptanceBodies {
+		check("retry verdict", body)
+	}
+}
+
+// dispatchPeer uses the real signed bootstrap and retry clients, and the
+// refresh tests' bearer-only consumers. Only trace and forge work is faked.
+type dispatchPeer struct {
+	refreshPeer
+	prompt     upload.FetchedPrompt
+	head       string
+	shortFirst bool
+	requested  bool
+	fake       *fakeUploader
+	retryErr   error
+}
+
+func newDispatchPeer(t *testing.T, repo string, script ...int) *dispatchPeer {
+	t.Helper()
+	p := &dispatchPeer{
+		refreshPeer: refreshPeer{t: t, script: script},
+		prompt:      upload.FetchedPrompt{StageID: refreshStage, StageType: "implement", StageAttempt: refreshAttempt, Prompt: "fixture", PromptHash: "opaque"},
+		head:        gitHead(t, repo),
+		fake:        newFakeUploader(t),
+	}
+	server := httptest.NewServer(p)
+	t.Cleanup(server.Close)
+	p.Client = upload.New(server.URL)
+	withFakeGitOps(t, &fakePusher{}, &fakePROpener{})
+	return p
+}
+
+func (p *dispatchPeer) mark(event string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, event)
+}
+
+func (p *dispatchPeer) snapshot() ([]string, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.calls), p.current
+}
+
+func (p *dispatchPeer) checkMints(want ...string) {
+	p.t.Helper()
+	events, _ := p.snapshot()
+	got := slices.DeleteFunc(events, func(s string) bool { return s != "bound" && s != "empty" })
+	if !slices.Equal(got, want) {
+		p.t.Errorf("mint sequence %v, want %v (update runner/README.md and docs/mcp/install.md for bootstrap changes)", got, want)
+	}
+}
+
+func (p *dispatchPeer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	const run = "/v0/runs/" + refreshRun
+	stage := "/v0/stages/" + p.prompt.StageID
+	path := r.URL.Path
+	switch path {
+	case run + "/signing-key", run + "/mcp-token", stage + "/prompt", stage + "/retry":
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			p.t.Error("ambient credential on signed bootstrap or retry")
+		}
+	case run + "/stages/" + p.prompt.StageID + "/progress":
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		var event struct {
+			Last  string `json:"last_event"`
+			Phase string `json:"phase"`
+		}
+		if r.Method != "POST" || p.current == "" || r.Header.Get("Authorization") != "Bearer "+p.current || json.NewDecoder(r.Body).Decode(&event) != nil {
+			p.t.Error("invalid progress or stale bearer")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if event.Last == "agent_start" && event.Phase != "agent" {
+			p.t.Error("missing agent phase")
+		}
+		p.calls = append(p.calls, event.Last)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case run + "/scope-amendments":
+		p.mu.Lock()
+		if r.Method == http.MethodGet && !p.requested {
+			defer p.mu.Unlock()
+			p.calls = append(p.calls, "poll")
+			if p.current == "" || r.Header.Get("Authorization") != "Bearer "+p.current {
+				p.t.Error("amendment read used stale bearer")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"items":[]}`)
+			return
+		}
+		p.requested = true
+		p.mu.Unlock()
+		fallthrough
+	default:
+		p.refreshPeer.ServeHTTP(w, r)
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if path == run+"/signing-key" {
+		p.calls = append(p.calls, "key")
+		if p.denyKey {
+			http.Error(w, refreshCanary, http.StatusForbidden)
+			return
+		}
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			p.t.Error(err)
+			return
+		}
+		p.key = key
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"private_key": key, "public_key": pub, "run_id": refreshRun, "expires_at": time.Now().Add(time.Hour)})
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	signed := body
+	method := http.MethodPost
+	if path == stage+"/prompt" {
+		method = http.MethodGet
+		signed = []byte("prompt:" + p.prompt.StageID)
+	}
+	digest := sha256.Sum256(signed)
+	sig, decErr := hex.DecodeString(r.Header.Get("X-Fishhawk-Signature"))
+	if err != nil || decErr != nil || r.Method != method || !ed25519.Verify(p.key.Public().(ed25519.PublicKey), digest[:], sig) || r.ContentLength != int64(len(body)) {
+		p.t.Error("incorrect method, signing key, signature or length")
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	switch path {
+	case stage + "/prompt":
+		p.calls = append(p.calls, "prompt")
+		_ = json.NewEncoder(w).Encode(p.prompt)
+		return
+	case stage + "/retry":
+		p.calls = append(p.calls, "retry")
+		if len(body) != 0 {
+			p.t.Error("retry must sign zero bytes")
+		}
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		return
+	}
+
+	kind := "empty"
+	if len(body) != 0 {
+		kind = "bound"
+		want := fmt.Sprintf(`{"stage_id":%q,"stage_attempt":%q,"base_sha":%q}`, p.prompt.StageID, p.prompt.StageAttempt, p.head)
+		if string(body) != want {
+			p.t.Error("signed mint changed prompt attempt, stage or prepared HEAD")
+		}
+	}
+	p.calls = append(p.calls, kind)
+	n := p.mints
+	p.mints++
+	status := 201
+	if n < len(p.script) {
+		status = p.script[n]
+	}
+	switch status {
+	case refreshDrop:
+		panic(http.ErrAbortHandler)
+	case refreshSlow:
+		select {
+		case <-r.Context().Done():
+		case <-time.After(scaledD(20 * time.Second)):
+			p.t.Error("optional request never cancelled")
+		}
+	case refreshMalformed:
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, refreshCanary)
+	case 201:
+		ttl := time.Hour
+		if n == 0 && p.shortFirst {
+			ttl = time.Minute
+		}
+		p.current = fmt.Sprintf("fhm_dispatch_%x_%d", p.key.Public(), n)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(upload.FetchMCPTokenResult{Token: p.current, TokenID: refreshCanary, RunID: refreshRun, ExpiresAt: time.Now().Add(ttl)})
+	default:
+		http.Error(w, refreshCanary, status)
+	}
+}
+
+func (p *dispatchPeer) RetryStage(ctx context.Context, a upload.RetryStageArgs) error {
+	p.retryErr = p.Client.RetryStage(ctx, a)
+	return p.retryErr
+}
+
+func (p *dispatchPeer) ShipTrace(ctx context.Context, a upload.ShipArgs) (*upload.ShipResult, error) {
+	return p.fake.ShipTrace(ctx, a)
+}
+
+func (p *dispatchPeer) FetchInstallationToken(ctx context.Context, a upload.FetchInstallationTokenArgs) (*upload.FetchInstallationTokenResult, error) {
+	return p.fake.FetchInstallationToken(ctx, a)
+}
+
+func (p *dispatchPeer) ShipPullRequest(ctx context.Context, a upload.ShipPullRequestArgs) (*upload.ShipPullRequestResult, error) {
+	return p.fake.ShipPullRequest(ctx, a)
+}
+
+func (p *dispatchPeer) runStage(repo string, inv *fakeInvoker, extra ...string) (int, string) {
+	t := p.t
+	t.Helper()
+	implementEnv(t, "example/demo", "main")
+	t.Setenv("FISHHAWK_API_TOKEN", "ambient-fixture")
+	oldClient, oldInvoker := newUploadClient, newInvoker
+	newUploadClient = func(string) uploadClient { return p }
+	newInvoker = func(_, _ string) agent.Invoker { p.mark("select"); return inv }
+	t.Cleanup(func() { newUploadClient, newInvoker = oldClient, oldInvoker })
+	var log strings.Builder
+	args := []string{"--run-id", refreshRun, "--backend-url", p.BaseURL, "--workflow", "feature_change", "--stage", p.prompt.StageType,
+		"--stage-id", p.prompt.StageID, "--working-dir", repo, "--fetch-prompt"}
+	code := run(append(args, extra...), &log)
+	if strings.Contains(log.String(), refreshCanary) || strings.Contains(log.String(), "fhm_dispatch_") {
+		t.Error("bootstrap log exposed response data")
+	}
+	return code, log.String()
+}
+
+func dispatchTee(t *testing.T, inv agent.Invocation) *progressTee {
+	t.Helper()
+	tee, ok := inv.ProgressSink.(*progressTee)
+	if !ok || tee.phases == nil {
+		t.Fatal("missing phase-aware progress tee")
+	}
+	return tee
+}
+
+// The dispatch checkout, prepared lineage checkout and later tip are three
+// distinct commits. The peer expects the middle one for every bound mint.
+func preparedDispatch(t *testing.T, mode string) (string, *dispatchPeer, string) {
+	t.Helper()
+	repo, git := compileGateRepo(t)
+	git("commit", "--allow-empty", "-m", "dispatch")
+	start := gitHead(t, repo)
+	git("commit", "--allow-empty", "-m", "prepared")
+	p := newDispatchPeer(t, repo)
+	git("commit", "--allow-empty", "-m", "later")
+	later := gitHead(t, repo)
+	git("reset", "--hard", start)
+	withLineageSeedGetenv(t, "1")
+	prepare := func(dir string) (string, error) {
+		if dir == repo || gitHead(t, dir) != start {
+			t.Fatal("expected isolated dispatch checkout")
+		}
+		gitRunnerFor(t, dir)("reset", "--hard", p.head)
+		p.mark("prepared")
+		return gitHead(t, dir), nil
+	}
+	if mode == "fixup" {
+		p.prompt.Fixup = true
+		p.prompt.FixupBranch = "fishhawk/run-11111111/stage-22222222"
+		p.prompt.FixupExpectedHeadSHA = p.head
+		checkoutFixupBase = func(_ context.Context, dir, _, _, _ string, _ []string) (string, error) { return prepare(dir) }
+	} else {
+		if mode == "slice" {
+			p.prompt.DecomposedFromRunID = decomposedChildPromptResp().DecomposedFromRunID
+		}
+		withMovedBaseSeams(t, p.head)
+		checkoutChildBase = func(_ context.Context, dir, _, _, _ string) (string, error) { return prepare(dir) }
+	}
+	return repo, p, later
+}
+
+func (p *dispatchPeer) expectOrder(code int, want ...string) {
+	p.t.Helper()
+	got, _ := p.snapshot()
+	if code != exitOK || len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+		p.t.Errorf("exit %d, events %v, want prefix %v (runner/README.md, Run-bound MCP token refresh)", code, got, want)
+	}
+}
+
+func TestRun_ImplementMintAfterCheckout(t *testing.T) {
+	for _, mode := range []string{"normal", "slice", "fixup"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, p, _ := preparedDispatch(t, mode)
+			inv := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(_ int, i agent.Invocation) {
+				p.mark("spawn")
+				_, token := p.snapshot()
+				if token == "" || i.Env["FISHHAWK_API_TOKEN"] != token || i.Env["FISHHAWK_BACKEND_URL"] != p.BaseURL || gitHead(t, i.WorkingDir) != p.head {
+					t.Error("spawn lost prepared checkout or issued bearer")
+				}
+			}}
+			code, _ := p.runStage(repo, inv, "--upload-trace")
+			p.checkMints("bound")
+			p.expectOrder(code, "key", "prompt", "select", "prepared", "bound", "agent_start", "spawn")
+		})
+	}
+	for _, mode := range []string{"no-attempt", "blank-attempt", "no-head", "bad-stage", "missing-stage", "plan", "review", "deploy"} {
+		t.Run(mode, func(t *testing.T) {
+			repo := initRepo(t)
+			p := newDispatchPeer(t, repo)
+			switch mode {
+			case "no-attempt":
+				p.prompt.StageAttempt = ""
+			case "blank-attempt":
+				p.prompt.StageAttempt = "  "
+			case "no-head":
+				withLineageSeedGetenv(t, "1")
+				withMovedBaseSeams(t, strings.Repeat("e", 40))
+				checkoutChildBase = func(_ context.Context, dir, _, _, _ string) (string, error) {
+					gitRunnerFor(t, dir)("symbolic-ref", "HEAD", "refs/heads/unborn")
+					return "", nil
+				}
+			case "bad-stage":
+				p.prompt.StageID = "malformed"
+			case "missing-stage":
+				p.prompt.StageID = ""
+			default:
+				p.prompt.StageType = mode
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}}
+			code, _ := p.runStage(repo, inv)
+			events, token := p.snapshot()
+			if mode == "missing-stage" {
+				if code != exitUsage || inv.callIdx != 0 || len(events) != 0 {
+					t.Errorf("missing stage reached bootstrap %v", events)
+				}
+				return
+			}
+			if p.prompt.StageType != "implement" {
+				p.expectOrder(code, "key", "prompt", "empty", "select", "agent_start")
+			}
+			p.checkMints("empty")
+			if code != exitOK || token == "" || inv.gotInv == nil || inv.gotInv.Env["FISHHAWK_API_TOKEN"] != token {
+				t.Errorf("ordinary mint failed, exit %d events %v", code, events)
+			}
+		})
+	}
+	t.Run("acceptance", checkAcceptanceStageEndToEnd)
+}
+
+func TestRun_PlanDefectFixupEarlyGate(t *testing.T) {
+	for _, mode := range []string{"applied", "reset", "mismatch"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, p, later := preparedDispatch(t, "fixup")
+			if mode == "mismatch" {
+				p.prompt.FixupExpectedHeadSHA = later
+			}
+			p.prompt.VerifyCommand = "true"
+			p.prompt.FixupApplyPatches = []upload.FixupApplyPatch{{Patch: "fixture"}}
+			applyFixupPatch = func(_ context.Context, dir, _ string) error {
+				p.mark("apply")
+				if gitHead(t, dir) != p.head {
+					t.Error("apply started on wrong HEAD")
+				}
+				mustWrite(t, filepath.Join(dir, "patch.txt"), "fixture")
+				gitRunnerFor(t, dir)("add", "patch.txt")
+				return nil
+			}
+			fixupVerifyGate = func(_ context.Context, cfg config, _ io.Writer) ([]agent.Event, string, error) {
+				p.mark("verify")
+				if cfg.mcpTokens == nil {
+					t.Error("early gate missing source")
+				}
+				if mode == "reset" {
+					return nil, "", errors.New("fixture")
+				}
+				return nil, "applied-tree", nil
+			}
+			resetFixupWorktree = func(_ context.Context, dir, tip string) error {
+				if tip != p.head {
+					t.Error("wrong reset tip")
+				}
+				gitRunnerFor(t, dir)("reset", "--hard", tip)
+				p.mark("reset")
+				return nil
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(_ int, i agent.Invocation) {
+				p.mark("spawn")
+				_, token := p.snapshot()
+				if _, err := os.Stat(filepath.Join(i.WorkingDir, "patch.txt")); !os.IsNotExist(err) || gitHead(t, i.WorkingDir) != p.head || token == "" || i.Env["FISHHAWK_API_TOKEN"] != token {
+					t.Error("reset lost prepared checkout or bearer")
+				}
+			}}
+			code, log := p.runStage(repo, inv, "--upload-trace")
+			if mode == "mismatch" {
+				p.checkMints()
+				if code != exitFailure || inv.callIdx != 0 || !strings.Contains(log, "fixup_base_mismatch") {
+					t.Error("mismatch did not stop before mint")
+				}
+				return
+			}
+			want := []string{"key", "prompt", "select", "prepared", "bound", "apply", "gate", "verify"}
+			if mode == "reset" {
+				want = append(want, "reset", "agent_start", "spawn")
+			} else if inv.callIdx != 0 || !strings.Contains(log, "fixup_applied_deterministically") {
+				t.Error("deterministic fix-up did not skip agent")
+			}
+			p.checkMints("bound")
+			p.expectOrder(code, want...)
+		})
+	}
+}
+
+func TestRun_ImplementMintFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		next   string
+	}{
+		{"malformed-400", 400, "empty"}, {"stale-409", 409, "empty"},
+		{"unavailable-503", 503, "bound"}, {"signature", 401, "bound"},
+		{"transport", refreshDrop, "bound"}, {"malformed-201", refreshMalformed, "bound"},
+		{"slow", refreshSlow, "bound"}, {"older-endpoint", 404, "bound"},
+		{"server-error", 500, "bound"},
+		{"refresh-409", 409, "empty"}, {"refresh-503", 503, "bound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			p := newDispatchPeer(t, repo, tc.status, 201)
+			want := []string{"bound", "empty"}
+			if strings.HasPrefix(tc.name, "refresh-") {
+				p.shortFirst = true
+				p.script = []int{201, tc.status, 201}
+				want = []string{"bound", "bound", "empty"}
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(_ int, i agent.Invocation) {
+				tee := dispatchTee(t, i)
+				_, _ = io.WriteString(tee, `{"event":"stage_progress","last_event_kind":"tick"}`)
+				tee.wg.Wait()
+			}}
+			code, log := p.runStage(repo, inv)
+			p.checkMints(want...)
+			events, token := p.snapshot()
+			if code != exitOK || inv.gotInv == nil || token == "" || !strings.Contains(log, "mcp_token_binding_fallback") || !slices.Contains(events, "agent_start") || !slices.Contains(events, "tick") || !slices.Contains(events, "poll") {
+				t.Fatalf("ordinary operations missing, exit %d events %v", code, events)
+			}
+			tee := dispatchTee(t, *inv.gotInv)
+			if tee.tokens == nil || (tee.token != token) != p.shortFirst || inv.gotInv.Env["FISHHAWK_API_TOKEN"] != tee.token || inv.gotInv.Env["FISHHAWK_BACKEND_URL"] != p.BaseURL {
+				t.Fatal("initial invocation or shared source missing after downgrade")
+			}
+			// Exercise the published source against real progress, amendment,
+			// failure and denied reporting endpoints, with a stale fallback.
+			p.consumers(tee.tokens)
+			p.check(append(events, "gate", "heartbeat", "request", "poll", "failure", "report")...)
+			tee.tokens.mu.Lock()
+			tee.tokens.tokenExpiry = time.Time{}
+			tee.tokens.mu.Unlock()
+			if next := tee.tokens.bearer(t.Context()); next == "" || next == token {
+				t.Error("ordinary token did not renew")
+			}
+			p.checkMints(append(want, tc.next)...)
+		})
+	}
+	t.Run("renewal-denied", func(t *testing.T) {
+		repo := initRepo(t)
+		p := newDispatchPeer(t, repo, 409, 201)
+		inv := &fakeInvoker{canned: agent.Result{OK: true}}
+		code, _ := p.runStage(repo, inv)
+		if code != exitOK || inv.gotInv == nil {
+			t.Fatal("no invocation")
+		}
+		source := dispatchTee(t, *inv.gotInv).tokens
+		events, token := p.snapshot()
+		p.mu.Lock()
+		p.denyKey = true
+		p.mu.Unlock()
+		expireDispatchToken(source)
+		if token == "" || source.bearer(t.Context()) != token || source.bearer(t.Context()) != token {
+			t.Error("key refusal lost prior ordinary bearer")
+		}
+		p.check(append(events, "key")...)
+	})
+	for _, mode := range []string{"both-denied", "legacy-denied", "key-denied"} {
+		t.Run(mode, func(t *testing.T) {
+			repo := initRepo(t)
+			p := newDispatchPeer(t, repo, 403, 403)
+			p.denyKey = mode == "key-denied"
+			if mode == "legacy-denied" {
+				p.prompt.StageAttempt = ""
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}}
+			code, log := p.runStage(repo, inv)
+			if p.denyKey {
+				p.check("key")
+				if code != exitFailure || inv.callIdx != 0 || !strings.Contains(log, `"reason":"issue_key"`) {
+					t.Error("key refusal did not stop bootstrap")
+				}
+				return
+			}
+			if mode == "legacy-denied" {
+				p.check("key", "prompt", "select", "empty")
+			} else {
+				p.check("key", "prompt", "select", "bound", "empty")
+			}
+			if code != exitOK || inv.callIdx != 1 || !strings.Contains(log, "mcp_token_fetch_failed") {
+				t.Fatal("failed mint changed stage outcome")
+			}
+			if _, ok := inv.gotInv.Env["FISHHAWK_API_TOKEN"]; ok || dispatchTee(t, *inv.gotInv).tokens != nil || inv.gotInv.Env["FISHHAWK_BACKEND_URL"] != "" {
+				t.Error("published credentials after failed mint")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, category string
+		enabled        bool
+		used           int
+		call           bool
+	}{
+		{"retry-refused", "A", true, 0, true}, {"retry-C", "C", true, 0, true},
+		{"disabled", "A", false, 0, false}, {"exhausted", "A", true, 1, false}, {"category-B", "B", true, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			p := newDispatchPeer(t, repo, 409, 201)
+			p.prompt.AgentSelfRetry = tc.enabled
+			p.prompt.MaxRetriesSnapshot = 1
+			p.prompt.RetryAttempt = tc.used
+			inv := &fakeInvoker{canned: agent.Result{FailureCategory: tc.category, FailureReason: "fixture"}, returnErr: agent.ErrAgentFailed}
+			code, log := p.runStage(repo, inv)
+			want := []string{"key", "prompt", "select", "bound", "empty", "agent_start", "gate"}
+			if tc.call {
+				want = append(want, "retry")
+			}
+			p.check(append(want, "poll")...)
+			if code != exitFailure || inv.callIdx != 1 || !strings.Contains(log, `"category":"`+tc.category+`"`) || strings.Contains(log, "retry_stage_failed") != tc.call || errors.Is(p.retryErr, upload.ErrRetryNotApplicable) != tc.call {
+				t.Errorf("retry changed category %s, refusal or invocation count %d", tc.category, inv.callIdx)
+			}
+		})
+	}
+}
+
+func TestRun_PlanDefectReentry(t *testing.T) {
+	for _, mode := range []string{"resume-fallback", "verify-fix", "rebase"} {
+		t.Run(mode, func(t *testing.T) {
+			kind := "normal"
+			if mode == "resume-fallback" {
+				kind = "fixup"
+			}
+			repo, p, later := preparedDispatch(t, kind)
+			inv := &fakeInvoker{cannedSeq: []agent.Result{{OK: true}, {OK: true}, {OK: true}}}
+			var source *mcpTokenSource
+			switch mode {
+			case "resume-fallback":
+				enableFixupResume(t)
+				dir, err := worktreesDir(t.Context(), repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				root := shortID(refreshRun)
+				seedLedger(t, agentSessionLedgerPath(dir, root), refreshRun, filepath.Join(dir, "run-"+root), "prior")
+				inv.errSeq = []error{agent.ErrSessionResumeFailed}
+			case "verify-fix":
+				p.prompt.VerifyCommand = "grep -q fixed fix.txt"
+				p.prompt.VerifyMaxIterations = 1
+				p.prompt.ScopeFiles = []upload.ScopeFile{{Path: "fix.txt", Operation: "create"}}
+			case "rebase":
+				fp := &fakePusher{errSeq: []error{gitops.ErrBaseRebaseConflict, nil}}
+				newPusher = func() pusher { return fp }
+				checkoutRunBranch = func(_ context.Context, dir, _ string) error {
+					gitRunnerFor(t, dir)("reset", "--hard", later)
+					expireDispatchToken(source)
+					return nil
+				}
+			}
+			// Verify and rebase each retry an infrastructure error inside
+			// one outer iteration. Retain all maps through the last spawn.
+			want := 2
+			if mode != "resume-fallback" {
+				want = 3
+				inv.errSeq = []error{nil, errors.New("transient"), nil}
+			}
+			var envs []map[string]string
+			var issued []string
+			inv.onInvoke = func(n int, i agent.Invocation) {
+				_, token := p.snapshot()
+				tee := dispatchTee(t, i)
+				if n == 0 {
+					source = tee.tokens
+				}
+				if source == nil || tee.tokens != source || token == "" || i.Env["FISHHAWK_API_TOKEN"] != token || slices.Contains(issued, token) || i.Env["FISHHAWK_BACKEND_URL"] != p.BaseURL || i.Env["private"] != "" {
+					t.Fatal("spawn reused an overlay, stale bearer or different source")
+				}
+				if (n == 0 && mode == "resume-fallback") != (i.ResumeSessionID == "prior") || (n > 0 && i.ResumeSessionID != "") {
+					t.Error("unexpected session on re-entry")
+				}
+				envs = append(envs, i.Env)
+				issued = append(issued, token)
+				i.Env["private"] = fmt.Sprint(n)
+				if n == 0 && mode == "rebase" {
+					return
+				}
+				if n == 0 {
+					gitRunnerFor(t, i.WorkingDir)("reset", "--hard", later)
+				} else if gitHead(t, i.WorkingDir) != later {
+					t.Error("fixture did not change the checkout")
+				}
+				if mode == "verify-fix" {
+					content := "broken"
+					if n == 2 {
+						content = "fixed"
+					}
+					mustWrite(t, filepath.Join(i.WorkingDir, "fix.txt"), content)
+				}
+				if n+1 < want {
+					expireDispatchToken(source)
+				}
+			}
+			code, _ := p.runStage(repo, inv, "--upload-trace")
+			events, _ := p.snapshot()
+			if code != exitOK || len(envs) != want {
+				t.Fatalf("exit %d spawns %d want %d, events %v", code, len(envs), want, events)
+			}
+			for n, env := range envs {
+				if env["FISHHAWK_API_TOKEN"] != issued[n] || env["private"] != fmt.Sprint(n) {
+					t.Error("earlier invocation changed")
+				}
+			}
+			// Every refresh must follow key rotation, without fetching another prompt.
+			var mints []string
+			for n, event := range events {
+				if event == "bound" && len(mints) > 1 && events[n-1] != "key" {
+					t.Error("missing key rotation")
+				}
+				if event == "bound" || event == "empty" || event == "prompt" {
+					mints = append(mints, event)
+				}
+			}
+			if !slices.Equal(mints, append([]string{"prompt"}, slices.Repeat([]string{"bound"}, want)...)) {
+				t.Errorf("unexpected refreshes %v", events)
+			}
+		})
+	}
+	t.Run("self-retry", func(t *testing.T) {
+		// Isolate the two primary calls from lifecycle authorization.
+		// The real retry endpoint refuses the active stage in the wire test.
+		repo, p, later := preparedDispatch(t, "normal")
+		gitRunnerFor(t, repo)("reset", "--hard", p.head)
+		ctx := t.Context()
+		key, err := p.IssueKey(ctx, refreshRun, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := newAttemptMCPTokenSource(p, refreshRun, key, upload.NewMCPTokenBinding(refreshStage, refreshAttempt, p.head), io.Discard)
+		tok, err := src.mint(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config{workingDir: repo, runID: refreshRun, stageID: refreshStage, stageAttempt: refreshAttempt, mcpTokens: src}
+		base := agent.Invocation{WorkingDir: repo, Env: map[string]string{"FISHHAWK_API_TOKEN": tok.Token, "other": "kept"}}
+		fake := &fakeInvoker{canned: agent.Result{OK: true}}
+		primary := &stageInvoker{Invoker: fake, cfg: &cfg, initial: true}
+		_, _ = invokePrimaryAgent(ctx, primary, base, nil, &cfg, io.Discard)
+		first := fake.gotInv.Env
+		gitRunnerFor(t, repo)("reset", "--hard", later)
+		expireDispatchToken(src)
+		_, _ = invokePrimaryAgent(ctx, primary, base, primaryResumeDecision(nil, 1), &cfg, io.Discard)
+		next := p.check("key", "bound", "key", "bound")
+		if next == tok.Token || first["FISHHAWK_API_TOKEN"] != tok.Token || fake.gotInv.Env["FISHHAWK_API_TOKEN"] != next || fake.gotInv.Env["other"] != "kept" {
+			t.Error("self-retry did not isolate credentials")
+		}
+	})
+	t.Run("stale-dispatch", func(t *testing.T) {
+		repo := initRepo(t)
+		old := newDispatchPeer(t, repo, 201, 409, 201)
+		inv := &fakeInvoker{canned: agent.Result{OK: true}}
+		code, _ := old.runStage(repo, inv)
+		if code != exitOK || inv.gotInv == nil {
+			t.Fatal("stale dispatch lost ordinary access")
+		}
+		source := dispatchTee(t, *inv.gotInv).tokens
+		nextRepo, git := compileGateRepo(t)
+		git("commit", "--allow-empty", "-m", "new checkout")
+		next := newDispatchPeer(t, nextRepo)
+		next.prompt.StageAttempt = "successor"
+		fresh := &fakeInvoker{canned: agent.Result{OK: true}}
+		code, _ = next.runStage(nextRepo, fresh)
+		next.checkMints("bound")
+		_, token := next.snapshot()
+		if code != exitOK || fresh.gotInv == nil || token == "" || token == inv.gotInv.Env["FISHHAWK_API_TOKEN"] || fresh.gotInv.Env["FISHHAWK_API_TOKEN"] != token {
+			t.Fatal("successor lost independent issuance")
+		}
+		expireDispatchToken(source)
+		ordinary := source.bearer(t.Context())
+		if ordinary == "" || ordinary == token || ordinary == inv.gotInv.Env["FISHHAWK_API_TOKEN"] {
+			t.Error("stale attempt did not independently downgrade")
+		}
+		expireDispatchToken(source)
+		_ = source.bearer(t.Context())
+		old.checkMints("bound", "bound", "empty", "empty")
+		events, _ := old.snapshot()
+		if len(events) < 2 || events[1] != "prompt" || slices.Contains(events[2:], "prompt") {
+			t.Error("refresh fetched a successor prompt")
+		}
+	})
+}
+
+func expireDispatchToken(s *mcpTokenSource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokenExpiry = time.Time{}
+	s.keyExpiry = time.Time{}
+}
+
+const (
+	childRun   = "11111111-2222-3333-4444-555555555555"
+	childStage = "22222222-3333-4444-5555-666666666666"
+	childTitle = "fix(runner): retain child text"
+)
+
+func childConfig() config {
+	return config{runID: childRun, stageID: childStage, uploadTrace: true, stageAttempt: "2026-11-27T11:00:00Z", childPrompt: childPRPrompt{supported: true}}
+}
+
+func TestRun_ChildPRBodySourceMatrix(t *testing.T) {
+	const full = "feat: subject\n\ncomplete"
+	atCap := strings.Repeat("x", (1<<20)-len("feat: subject\n\n"))
+	for _, tc := range []struct {
+		name, source, want string
+		withheld           bool
+	}{
+		{"partial", full, "", true},
+		{"unreadable", "", "", true},
+		{"at_limit", "feat: subject\n\n" + atCap, atCap, false},
+		{"over_limit", "feat: subject\n\n" + atCap + "y", "", true},
+		{"malformed", "\n\ntext", "", true},
+		{"placeholder", "feat: subject\n\nOpened by Fishhawk for run `example`", "", true},
+		{"invalid_body", full + "\xff", "", true},
+		{"invalid_title", "feat: \xff\n\ntext", "", true},
+		{"empty", "", "", false},
+		{"whitespace", " \t\n", "", false},
+		{"blank_body", "feat: subject\n\n \t", "", false},
+		{"title_only", "feat: subject\n", "", false},
+		{"missing", "", "", false},
+		{"uncertain", full, "", true},
+		{"redacted_empty", full, "", true},
+		{"redacted_invalid", full, "", true},
+		{"known", "feat: subject\n\nopaque-fixture-value", "[REDACTED:credential:TEST]", false},
+		{"keyed", full, "complete", false},
+		{"legacy", full, "complete", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := childConfig()
+			path, cm := withAgentHandoffPaths(t, cfg.runID, cfg.stageID)
+			mustWrite(t, cm, "feat: unrelated\n\ncommit only\n")
+			oldRead, oldRedact := readPRSidecar, redactChildPR
+			t.Cleanup(func() { readPRSidecar, redactChildPR = oldRead, oldRedact })
+			reads := 0
+			redactChildPR = func(body string, kv *redaction.KnownValues) (string, error) {
+				if tc.want == "" {
+					t.Error("unusable source passed to redaction")
+				}
+				return oldRedact(body, kv)
+			}
+			readPRSidecar = func(p string) ([]byte, error) {
+				reads++
+				if tc.name == "partial" && p == path {
+					return []byte(full), io.ErrUnexpectedEOF
+				}
+				return oldRead(p)
+			}
+			if tc.name != "missing" {
+				mustWrite(t, legacyPullRequestDescriptionPath, "feat: stale\n\nold")
+			}
+			switch tc.name {
+			case "unreadable":
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "legacy":
+				mustWrite(t, legacyPullRequestDescriptionPath, full)
+			case "missing":
+			default:
+				mustWrite(t, path, tc.source)
+			}
+			switch tc.name {
+			case "uncertain", "redacted_empty", "redacted_invalid":
+				redactChildPR = func(string, *redaction.KnownValues) (string, error) {
+					switch tc.name {
+					case "uncertain":
+						return "prefix", io.ErrUnexpectedEOF
+					case "redacted_invalid":
+						return "\xff", nil
+					default:
+						return " \t", nil
+					}
+				}
+			}
+			known, _ := redaction.NewKnownValues(redaction.KnownValue{Name: "TEST", Value: "opaque-fixture-value"})
+			cfg.captureChildPR(true, true, false, known, io.Discard)
+			d := cfg.childPR
+			if d == nil || d.Body != tc.want || d.Withheld != tc.withheld {
+				t.Fatalf("source disposition changed for %s", tc.name)
+			}
+			mustWrite(t, legacyPullRequestDescriptionPath, "feat: replaced\n\nreplacement")
+			n := reads
+			_, _, kind, reason := cfg.handoff.pullRequest(cfg, io.Discard)
+			if reads != n || kind != cfg.handoff.prKind || reason != cfg.handoff.prReason {
+				t.Fatal("source reopened after capture")
+			}
+			if tc.want == "" {
+				p := serveChild(t, childDispatch(cfg.stageAttempt), "")
+				calls := omitChildPack(t, nil)
+				b, err := cfg.packRedacted(bundle.PackInputs{RunID: childRun, StageID: childStage, Agent: "test", LogVariant: "redacted", PushToSharedBranch: true}, nil, io.Discard)
+				if err != nil || *calls != 0 || cfg.childBundle != nil {
+					t.Fatal("unusable handoff offered for packing")
+				}
+				childLine(t, b, "")
+				if err := reportChildPush(t.Context(), cfg, p, &upload.IssuedKey{PrivateKey: p.priv}, p.v.Branch, p.v.Head, p.v.Base, 1, d.Body); err != nil {
+					t.Fatal(err)
+				}
+				if tc.withheld {
+					p.checkReport(t, "withheld")
+				} else {
+					p.checkReport(t, "absent")
+				}
+			}
+			if tc.name == "missing" && reason != prBodyReasonHandoffAbsent {
+				t.Fatal("commit substituted for missing description")
+			}
+			if tc.name == "keyed" || tc.name == "at_limit" {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatal("accepted file not consumed")
+				}
+			}
+		})
+	}
+	for _, name := range []string{"parked", "failed", "unsupported", "standalone", "fixup", "local", "no_attempt"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := childConfig()
+			cfg.childPrompt.supported = name != "unsupported"
+			cfg.uploadTrace = name != "local"
+			if name == "no_attempt" {
+				cfg.stageAttempt = ""
+			}
+			path := withPRDescriptionPath(t, cfg.runID, cfg.stageID)
+			mustWrite(t, path, full)
+			cfg.captureChildPR(name != "standalone" && name != "fixup", name != "failed", name == "parked", nil, io.Discard)
+			if _, err := os.Stat(path); err != nil || cfg.childPR != nil || cfg.handoff != nil {
+				t.Fatal("excluded pass consumed handoff")
+			}
+		})
+	}
+}
+
+// Expand the compact runs only. The expected envelope, digest, signatures
+// and gzip bytes are independent of the command, fitter and packer.
+type commandVectors struct {
+	Body, Source, Branch, Receipt string
+	Seed                          string `json:"seed_hex"`
+	A                             string `json:"attempt_a"`
+	B                             string `json:"attempt_b"`
+	C                             string `json:"attempt_c"`
+	Head                          string `json:"head_sha"`
+	Base                          string `json:"base_sha"`
+	Tree                          string `json:"tree_sha"`
+	Line                          string `json:"child_line"`
+	Hash                          string `json:"body_sha256"`
+	BundleHash                    string `json:"bundle_sha256"`
+	Gzip                          []byte `json:"bundle_gzip"`
+	Baseline                      []byte `json:"baseline_gzip"`
+	TraceSig                      string `json:"trace_signature"`
+	PromptSig                     string `json:"prompt_signature"`
+	Reports                       map[string]struct{ JSON, Signature string }
+}
+
+func commandMatrix(t *testing.T) commandVectors {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../../testdata/wire/child_pr_handoff.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = regexp.MustCompile(`\{\{x:[0-9]+\}\}`).ReplaceAllFunc(b, func(m []byte) []byte {
+		n, err := strconv.Atoi(string(m[4 : len(m)-2]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Repeat([]byte("x"), n)
+	})
+	var v commandVectors
+	if err = json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// childPeer leaves unrelated endpoints on the command fake. Fetch, probes,
+// both uploads and every report go through the production signing client.
+type childPeer struct {
+	*fakeUploader
+	client     *upload.Client
+	v          commandVectors
+	traces     []upload.ShipArgs
+	reports    []upload.ShipPullRequestArgs
+	afterTrace func()
+	mode       string
+	wire       chan childPost
+}
+
+type childPost struct {
+	variant, signature string
+	body               []byte
+}
+
+func (p *childPeer) FetchPrompt(ctx context.Context, a upload.FetchPromptArgs) (*upload.FetchedPrompt, error) {
+	return p.client.FetchPrompt(ctx, a)
+}
+
+func (p *childPeer) ShipTrace(ctx context.Context, a upload.ShipArgs) (*upload.ShipResult, error) {
+	p.traces = append(p.traces, a)
+	if p.mode == "nil" {
+		return nil, nil
+	}
+	out, err := p.client.ShipTrace(ctx, a)
+	if p.afterTrace != nil && a.Variant == "redacted" {
+		p.afterTrace()
+	}
+	return out, err
+}
+
+func (p *childPeer) ShipPullRequest(ctx context.Context, a upload.ShipPullRequestArgs) (*upload.ShipPullRequestResult, error) {
+	p.reports = append(p.reports, a)
+	return p.client.ShipPullRequest(ctx, a)
+}
+
+func childDispatch(attempt string) upload.FetchedPrompt {
+	return upload.FetchedPrompt{StageID: childStage, StageType: "implement", Prompt: "implement", PromptHash: "hash",
+		DecomposedFromRunID: "11111111-abcd-4000-8000-000000000000", SliceIndex: 1, StageAttempt: attempt, SupportsChildPRBodyStatus: true, SupportsPushResume: true}
+}
+
+func serveChild(t *testing.T, prompt upload.FetchedPrompt, mode string) *childPeer {
+	t.Helper()
+	p := &childPeer{fakeUploader: newFakeUploader(t), v: commandMatrix(t), mode: mode, wire: make(chan childPost, 16)}
+	seed, err := hex.DecodeString(p.v.Seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.priv = ed25519.NewKeyFromSeed(seed)
+	pub := p.priv.Public().(ed25519.PublicKey)
+	var mu sync.Mutex
+	probes, reports := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		sig := r.Header.Get("X-Fishhawk-Signature")
+		switch r.Method {
+		case "GET":
+			if r.URL.Path != "/v0/stages/"+childStage+"/prompt" || sig != p.v.PromptSig || r.Header.Get("X-Fishhawk-Child-PR-Body") != "v1" {
+				t.Error("unsigned or wrong prompt fetch")
+			}
+			_ = json.NewEncoder(w).Encode(prompt)
+			return
+		case "HEAD":
+			probes++
+			if mode == "mintFailure" {
+				t.Error("probe sent without run identity")
+			}
+			if (mode == "account" || prompt.OpenPRFromHeldCommit) && r.Header.Get("Authorization") != "Bearer fhm_stubmcptokenforuse" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			attempt := prompt.StageAttempt
+			if mode == "attempt" && probes == 2 {
+				attempt = p.v.B
+			}
+			if !prompt.SupportsChildPRBodyStatus || r.URL.RequestURI() != "/v0/stages/"+childStage+"/prompt-render" ||
+				r.Header.Get("X-Fishhawk-Child-PR-Body") != "v1" || r.Header.Get("X-Fishhawk-Child-Run") != childRun ||
+				r.Header.Get("X-Fishhawk-Stage-Attempt") != attempt {
+				t.Error("wrong dispatch probe")
+			}
+			if mode == "baseline" && probes == 1 || mode == "downgrade" || mode == "lost" && reports > 0 {
+				w.WriteHeader(409)
+				return
+			}
+			w.Header().Set("X-Fishhawk-Child-PR-Body", "v1")
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		hash := sha256.Sum256(body)
+		signature, decodeErr := hex.DecodeString(sig)
+		if err != nil || decodeErr != nil || !ed25519.Verify(pub, hash[:], signature) || r.ContentLength != int64(len(body)) {
+			t.Error("wrong signed delivery")
+		}
+		variant := r.URL.Query().Get("variant")
+		p.wire <- childPost{variant, sig, body}
+		if variant != "" {
+			out := upload.ShipResult{RunID: childRun, StageID: childStage, Variant: variant, StageState: "running", ContentHash: hex.EncodeToString(hash[:])}
+			switch mode {
+			case "run":
+				out.RunID = "other"
+			case "stage":
+				out.StageID = "other"
+			case "variant":
+				out.Variant = "raw"
+			case "local_hash":
+				out.ContentHash = p.v.BundleHash
+			case "hash":
+				out.ContentHash = strings.Repeat("0", 64)
+			case "failed":
+				out.StageState = "failed"
+			case "reject":
+				w.WriteHeader(401)
+				return
+			}
+			w.WriteHeader(202)
+			_ = json.NewEncoder(w).Encode(out)
+			return
+		}
+		reports++
+		if reports == 1 {
+			switch mode {
+			case "aggressive":
+				w.WriteHeader(413)
+				return
+			case "rearm":
+				w.WriteHeader(409)
+				return
+			case "lost":
+				// The peer accepted the first delivery, then lost its response.
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
+		}
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(srv.Close)
+	p.client = &upload.Client{BaseURL: srv.URL, HTTP: srv.Client(), MaxRetries: 1, Backoff: time.Millisecond, TerminalMaxRetries: 1, TerminalBackoff: time.Millisecond, PushReportMaxRetries: 1, PushReportBackoff: time.Millisecond}
+	old := newUploadClient
+	newUploadClient = func(string) uploadClient { return p }
+	t.Cleanup(func() { newUploadClient = old })
+	return p
+}
+
+func (p *childPeer) next(t *testing.T, variant string) childPost {
+	t.Helper()
+	select {
+	case post := <-p.wire:
+		if post.variant != variant {
+			t.Fatalf("got %s, want %s", post.variant, variant)
+		}
+		return post
+	default:
+		t.Fatal("missing signed delivery")
+		return childPost{}
+	}
+}
+
+func (p *childPeer) run(t *testing.T, repo, base string, want int) (string, string) {
+	t.Helper()
+	implementEnv(t, "test-owner/test-repo", base)
+	out := filepath.Join(t.TempDir(), "trace.gz")
+	var log strings.Builder
+	code := run([]string{"--run-id", childRun, "--stage-id", childStage, "--backend-url", p.client.BaseURL, "--workflow", "feature_change", "--stage", "implement", "--working-dir", repo, "--github-repo", "test-owner/test-repo", "--base-branch", base, "--fetch-prompt", "--upload-trace", "--bundle-out", out}, &log)
+	if code != want {
+		var events []string
+		for _, line := range strings.Split(log.String(), "\n") {
+			var entry struct{ Event, Reason string }
+			if json.Unmarshal([]byte(line), &entry) == nil {
+				events = append(events, entry.Event+":"+entry.Reason)
+			}
+		}
+		t.Fatalf("child exit %d want %d, events %v", code, want, events)
+	}
+	if len(p.reports) > 0 && p.reports[0].ChildPR != nil && p.reports[0].ChildPR.Resumed {
+		a := p.gotMCPTokenArgs
+		if a == nil || a.RunID != childRun || a.Binding != nil || !bytes.Equal(a.PrivateKey, p.priv) || p.mcpTokenCalls != 1 {
+			t.Error("resume probe needs one ordinary mint signed by this run")
+		}
+	}
+	return log.String(), out
+}
+
+func childLine(t *testing.T, gz []byte, want string) {
+	t.Helper()
+	_, events, _, err := bundle.Open(bytes.NewReader(gz))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, ev := range events {
+		if ev.Kind == "child_pr_body" {
+			n++
+			var data map[string]string
+			if json.Unmarshal(ev.Data, &data) != nil || len(data) != 1 || data["body"] != want {
+				t.Error("unexpected child event bytes")
+			}
+		} else if bytes.Contains(ev.Data, []byte("handoff-tail-6199")) || bytes.Contains(ev.Data, []byte("agent-spoof")) {
+			t.Error("child text in baseline evidence")
+		}
+	}
+	if n > 1 || (n == 1) != (want != "") {
+		t.Fatalf("child event count %d", n)
+	}
+}
+
+func TestRun_ChildPRBodyTrace(t *testing.T) {
+	for _, source := range []string{"keyed", "legacy"} {
+		t.Run(source, func(t *testing.T) {
+			repo, _, _ := verifiedTreeRepo(t)
+			prompt := childDispatch(childConfig().stageAttempt)
+			prompt.VerifyCommand = "grep -q fixed a.txt"
+			prompt.VerifyMaxIterations = 2
+			prompt.ScopeFiles = []upload.ScopeFile{{Path: "a.txt", Operation: "modify"}}
+			p := serveChild(t, prompt, "account")
+			path, _ := withAgentHandoffPaths(t, childRun, childStage)
+			if source == "legacy" {
+				path = legacyPullRequestDescriptionPath
+			}
+			spoof := agent.Event{Kind: "child_pr_body", Payload: json.RawMessage(`{"body":"agent-spoof"}`)}
+			invoker := &fakeInvoker{canned: agent.Result{OK: true, Events: []agent.Event{spoof, spoof}}, onInvoke: func(i int, inv agent.Invocation) {
+				body, edit := "before-fix", "buggy"
+				if i == 1 {
+					body, edit = p.v.Source, "fixed"
+				}
+				mustWrite(t, path, childTitle+"\n\n"+body+"\n")
+				mustWrite(t, filepath.Join(inv.WorkingDir, "a.txt"), edit+"\n")
+			}}
+			withFakeInvoker(t, invoker)
+			fp := &fakePusher{}
+			withFakeGitOps(t, fp, &fakePROpener{})
+			p.afterTrace = func() {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Error("handoff not consumed before upload")
+				}
+				mustWrite(t, path, "feat: replacement\n\nreplaced")
+			}
+			oldPack := packChildPR
+			packChildPR = func(in bundle.PackInputs, events []agent.Event, body string) (bundle.ChildPRBundles, error) {
+				for _, ev := range events {
+					if ev.Kind == "child_pr_body" {
+						t.Error("spoof reached base pack input")
+					}
+				}
+				return oldPack(in, events, body)
+			}
+			t.Cleanup(func() { packChildPR = oldPack })
+			log, out := p.run(t, repo, "main", exitOK)
+			if invoker.callIdx != 2 || len(p.traces) != 2 || len(p.reports) != 1 {
+				t.Fatal("expected verify repair and one pair of traces")
+			}
+			raw, red := p.next(t, "raw"), p.next(t, "redacted")
+			childLine(t, raw.body, "")
+			childLine(t, red.body, p.v.Body)
+			local, err := os.ReadFile(out)
+			if err != nil || !bytes.Equal(local, p.traces[1].Bundle) {
+				t.Fatal("local output is not baseline")
+			}
+			childLine(t, local, "")
+			if p.traces[0].ChildPR != nil || p.traces[0].ChildBundle != nil {
+				t.Error("raw delivery received child input")
+			}
+			if strings.Contains(log, "sample-only") || strings.Contains(log, "handoff-tail-6199") {
+				t.Error("handoff leaked into log")
+			}
+			if fp.gotArgs == nil || !strings.Contains(fp.gotArgs.CommitMessage, p.v.Source) {
+				t.Fatal("Git fallback lost original tail or reopened source")
+			}
+			var report map[string]any
+			if json.Unmarshal(p.next(t, "").body, &report) != nil || report["pr_body_copy"] != "matched" || report["pr_body_status"] != "truncated" || report["pr_body_sha256"] != p.v.Hash || report["pr_body_bundle_sha256"] != fmt.Sprintf("%x", sha256.Sum256(red.body)) || report["pr_body_trace_attempt"] != p.v.A || p.reports[0].PRBody != p.v.Body {
+				t.Fatal("final signed handoff or digest mismatch")
+			}
+		})
+	}
+}
+
+func fixedChildPack(t *testing.T, p *childPeer) (config, []byte) {
+	t.Helper()
+	cfg := childConfig()
+	path := withPRDescriptionPath(t, cfg.runID, cfg.stageID)
+	mustWrite(t, path, childTitle+"\n\n"+p.v.Source+"\n")
+	cfg.captureChildPR(true, true, false, nil, io.Discard)
+	in := bundle.PackInputs{RunID: childRun, StageID: childStage, Agent: "claude-code", Model: "claude-opus-4-7", RunnerKind: "local", PushToSharedBranch: true, LogVariant: "redacted", VerifyPinHeadSHA: p.v.Head, Now: func() time.Time { return time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC) }}
+	events := []agent.Event{
+		{Kind: "verify_run", Payload: agent.MakePayload(map[string]string{"head_sha": p.v.Head, "tree_sha": p.v.Tree, "output": "green"})},
+		{Kind: "gate_evidence", Payload: json.RawMessage(`{"verify_runs":[]}`)},
+	}
+	b, err := cfg.packRedacted(in, events, io.Discard)
+	if err != nil || !bytes.Equal(b, p.v.Baseline) || !bytes.Equal(cfg.childBundle, p.v.Gzip) || fmt.Sprintf("%x", sha256.Sum256(cfg.childBundle)) != p.v.BundleHash || fmt.Sprintf("%x", sha256.Sum256([]byte(cfg.childPR.Body))) != p.v.Hash {
+		t.Fatal("shared child bundle or digest drift")
+	}
+	_, lines, _, err := bundle.Open(bytes.NewReader(cfg.childBundle))
+	if err != nil || len(lines) != 3 {
+		t.Fatal("shared handoff missing")
+	}
+	line, err := json.Marshal(lines[2])
+	if err != nil || string(line) != p.v.Line {
+		t.Fatal("shared line drift")
+	}
+	return cfg, b
+}
+
+func (p *childPeer) checkReport(t *testing.T, name string) {
+	t.Helper()
+	post := p.next(t, "")
+	want := p.v.Reports[name]
+	if string(post.body) != want.JSON || post.signature != want.Signature {
+		t.Fatalf("signed %s differs from shared handoff vector", name)
+	}
+}
+
+func TestRun_ChildPRAcknowledgement(t *testing.T) {
+	for _, mode := range []string{"ok", "run", "stage", "variant", "attempt", "local_hash", "hash", "nil", "failed", "raw", "baseline", "reject", "lost", "aggressive", "downgrade"} {
+		t.Run(mode, func(t *testing.T) {
+			p := serveChild(t, childDispatch(childConfig().stageAttempt), mode)
+			cfg, baseline := fixedChildPack(t, p)
+			issued := &upload.IssuedKey{PrivateKey: p.priv}
+			variant := "redacted"
+			if mode == "raw" {
+				variant = "raw"
+			}
+			if mode == "local_hash" {
+				// Different valid gzip with the same decoded event. The peer
+				// acknowledges only the original identity in this arm.
+				cfg.childBundle[9] ^= 1
+			}
+			result, err := uploadTrace(t.Context(), cfg, variant, baseline, io.Discard, p, issued)
+			if mode == "nil" || mode == "reject" {
+				if err == nil || (mode == "nil" && !strings.Contains(err.Error(), "missing acknowledgment")) || (mode == "reject" && !errors.Is(err, upload.ErrSignatureRejected)) || cfg.childPR.Receipt != nil {
+					t.Fatal("failed delivery accepted")
+				}
+				return
+			}
+			if err != nil || result == nil {
+				t.Fatal("trace delivery failed")
+			}
+			trace := p.next(t, variant)
+			if mode == "raw" && (p.traces[0].ChildPR != nil || len(p.traces[0].ChildBundle) > 0) {
+				t.Fatal("child candidate offered on raw delivery")
+			}
+			if mode == "attempt" {
+				cfg.childPR.StageAttempt = p.v.B
+			}
+			match := mode == "ok" || mode == "lost" || mode == "aggressive"
+			if cfg.childPR.Confirmed(childRun, childStage) != match {
+				t.Fatal("wrong confirmation for " + mode)
+			}
+			if mode == "ok" {
+				var b bytes.Buffer
+				if json.NewEncoder(&b).Encode(result) != nil || b.String() != p.v.Receipt || trace.signature != p.v.TraceSig {
+					t.Fatal("shared receipt or signature drift")
+				}
+			}
+			if mode == "baseline" || mode == "downgrade" || mode == "raw" {
+				if !bytes.Equal(trace.body, baseline) || cfg.childPR.CandidateSent {
+					t.Error("baseline issued candidate")
+				}
+			}
+			cp := &pushCheckpoint{branch: p.v.Branch, headSHA: p.v.Head, baseSHA: p.v.Base, verifiedTreeSHA: p.v.Tree, resumeKind: resumeKindPush, prTitle: childTitle, prBody: cfg.childPR.Body, armed: true}
+			if mode == "aggressive" || mode == "baseline" || mode == "ok" {
+				if err := reportPullRequestFailure(t.Context(), cfg, io.Discard, p, issued, "B", "push failed", cp); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "baseline" {
+					p.checkReport(t, "checkpoint_omitted")
+				} else {
+					p.checkReport(t, "checkpoint")
+				}
+				if mode == "aggressive" {
+					p.checkReport(t, "aggressive_retry")
+					return
+				}
+			}
+			if err := reportChildPush(t.Context(), cfg, p, issued, p.v.Branch, p.v.Head, p.v.Base, 1, cfg.childPR.Body); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "lost":
+				p.checkReport(t, "truncated")
+				p.checkReport(t, "legacy")
+			case "ok":
+				p.checkReport(t, "truncated")
+			case "baseline":
+				p.checkReport(t, "omitted")
+			case "downgrade":
+				p.checkReport(t, "legacy")
+			case "attempt":
+				var got map[string]any
+				if json.Unmarshal(p.next(t, "").body, &got) != nil || got["pr_body_copy"] == "matched" || got["pr_body_sha256"] != nil {
+					t.Error("stale receipt on new attempt")
+				}
+			default:
+				p.checkReport(t, "missing_comparison")
+			}
+			if len(p.wire) != 0 {
+				t.Error("unexpected extra delivery")
+			}
+		})
+	}
+}
+
+func omitChildPack(t *testing.T, refusal error) *int {
+	t.Helper()
+	old := packChildPR
+	calls := 0
+	packChildPR = func(in bundle.PackInputs, events []agent.Event, body string) (bundle.ChildPRBundles, error) {
+		calls++
+		if refusal != nil {
+			return bundle.ChildPRBundles{}, refusal
+		}
+		base, _, err := bundle.PackBytes(in, events)
+		return bundle.ChildPRBundles{Baseline: base, Omitted: "compressed"}, err
+	}
+	t.Cleanup(func() { packChildPR = old })
+	return &calls
+}
+
+func TestRun_ChildPRBodyTraceBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal error
+	}{{"optional", nil}, {"required", bundle.ErrTooLarge}, {"write", io.ErrClosedPipe}} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, _ := withAgentHandoffPaths(t, childRun, childStage)
+			p := serveChild(t, childDispatch(childConfig().stageAttempt), "")
+			withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(int, agent.Invocation) { mustWrite(t, path, childTitle+"\n\n"+p.v.Source) }})
+			fp := &fakePusher{}
+			withFakeGitOps(t, fp, &fakePROpener{})
+			calls := omitChildPack(t, tc.refusal)
+			want := exitOK
+			if tc.refusal != nil {
+				want = exitFailure
+			}
+			repo, _, _ := verifiedTreeRepo(t)
+			log, out := p.run(t, repo, "main", want)
+			if *calls != 1 {
+				t.Fatal("wrong pack attempts")
+			}
+			if tc.refusal != nil {
+				if !strings.Contains(log, `"reason":"bundle_pack_redacted"`) || !strings.Contains(log, tc.refusal.Error()) || len(p.traces) != 0 || fp.calls != 0 {
+					t.Fatal("pack refusal changed or retried")
+				}
+				return
+			}
+			b, err := os.ReadFile(out)
+			childLine(t, p.next(t, "raw").body, "")
+			red := p.next(t, "redacted")
+			childLine(t, red.body, "")
+			if err != nil || !bytes.Equal(b, red.body) || !strings.Contains(log, `"event":"child_pr_body_omitted","reason":"compressed"`) || strings.Contains(log, "handoff-tail-6199") {
+				t.Error("unreported omission or baseline changed")
+			}
+			var report map[string]any
+			if json.Unmarshal(p.next(t, "").body, &report) != nil || report["pr_body_copy"] != "unavailable" || report["pr_body_status"] != "truncated" || report["pr_body_sha256"] != nil {
+				t.Error("omitted copy reported as recoverable")
+			}
+		})
+	}
+}
+
+// Keep the dispatch unpinned by starting without the wave branch. A
+// concurrent producer then creates that branch with a conflicting edit.
+// Both reapplications, the conflict checkout and final push use real Git.
+func TestRun_ChildPRConflictFreshWins(t *testing.T) {
+	for _, mode := range []string{"far_tail", "visible", "same", "missing", "rejected", "legacy_missing", "omitted", "unclearable", "checkpoint"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+			repo, bare, _ := verifiedTreeRepo(t)
+			side := cloneOriginForPush(t, bare, "main")
+			const wave = "wave"
+			prompt := childDispatch(childConfig().stageAttempt)
+			prompt.SupportsChildPRBodyStatus = mode != "legacy_missing"
+			prompt.ScopeFiles = []upload.ScopeFile{{Path: "a.txt", Operation: "modify"}}
+			if mode == "checkpoint" {
+				prompt.VerifyCommand = "true"
+			}
+			p := serveChild(t, prompt, "")
+			path, cm := withAgentHandoffPaths(t, childRun, childStage)
+			want, copyState, status := p.v.Body, "unavailable", "truncated"
+			next := p.v.Source
+			switch mode {
+			case "omitted":
+				omitChildPack(t, nil)
+			case "far_tail", "checkpoint":
+				next += "new"
+				want += "new"
+			case "visible":
+				next = "updated\n" + next
+				want = "updated\n" + want
+			case "same":
+				copyState = "matched"
+			case "missing", "legacy_missing", "unclearable":
+				next = ""
+				want, copyState, status = "", "", "absent"
+			case "rejected":
+				next = "\n\ninvalid"
+				want, copyState, status = "", "", "withheld"
+			}
+			inv := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(idx int, a agent.Invocation) {
+				mustWrite(t, filepath.Join(a.WorkingDir, "a.txt"), fmt.Sprintf("agent edit %d\n", idx))
+				if idx == 0 {
+					mustWrite(t, path, childTitle+"\n\n"+p.v.Source)
+					mustWrite(t, cm, "fix: clean subject\n\nkeep commit memo")
+					mustWrite(t, legacyPullRequestDescriptionPath, "feat: stale legacy\n\nwrong generation")
+					commitAndPushFromClone(t, side, wave, map[string]string{"a.txt": "concurrent edit\n"}, "producer", false)
+					return
+				}
+				if next != "" {
+					if mode == "rejected" {
+						mustWrite(t, path, next)
+					} else {
+						mustWrite(t, path, childTitle+"\n\n"+next)
+					}
+				}
+				if mode == "checkpoint" {
+					rejectChildPush(t, bare)
+				}
+			}}
+			withFakeInvoker(t, inv)
+			if mode == "unclearable" {
+				p.afterTrace = func() {
+					if err := os.Mkdir(path, 0700); err != nil {
+						t.Fatal(err)
+					}
+					mustWrite(t, filepath.Join(path, "file"), "stale")
+				}
+			}
+			opener := withFakePROpenerOnly(t)
+			exit := exitOK
+			if mode == "unclearable" || mode == "checkpoint" {
+				exit = exitFailure
+			}
+			log, _ := p.run(t, repo, wave, exit)
+			if mode == "unclearable" {
+				if inv.callIdx != 1 || !strings.Contains(log, "pr_description_stale_clear") || !strings.Contains(log, "base_rebase_reinvoke_aborted") {
+					t.Fatal("unremovable stale source passed to re-invoke")
+				}
+				return
+			}
+			if inv.callIdx != 2 || len(p.traces) != 2 || len(p.reports) != 1 || opener.gotArgs != nil || !strings.Contains(log, "base_rebase_conflict_reinvoke") {
+				t.Fatal("expected one conflict, one re-invoke, no PR")
+			}
+			p.next(t, "raw")
+			trace := p.next(t, "redacted")
+			args := p.reports[0]
+			if args.PRBody != want {
+				t.Fatal("stale or missing final handoff")
+			}
+			if mode == "legacy_missing" {
+				if args.ChildPR != nil {
+					t.Error("legacy peer received enriched input")
+				}
+				return
+			}
+			if mode == "omitted" {
+				childLine(t, trace.body, "")
+			} else {
+				childLine(t, trace.body, p.v.Body)
+			}
+			post := p.next(t, "")
+			var got map[string]any
+			if json.Unmarshal(post.body, &got) != nil || got["pr_body_status"] != status || args.ChildPR == nil || args.ChildPR.Body != want {
+				t.Fatal("fresh status or body lost")
+			}
+			gotCopy, _ := got["pr_body_copy"].(string)
+			if gotCopy != copyState || (got["pr_body_sha256"] != nil) != (mode == "same") || (args.ChildPR.Receipt != nil) != (mode == "same") {
+				t.Error("receipt does not describe complete final input")
+			}
+			if mode == "checkpoint" {
+				if args.ResumeKind != "push" || got["body"] != want[:8192] {
+					t.Error("wrong post-conflict checkpoint")
+				}
+				return
+			}
+			if args.Outcome != "pushed" || !strings.Contains(cprGit(t, bare, "log", "-1", "--format=%B", args.HeadSHA), "keep commit memo") {
+				t.Error("child commit replay lost")
+			}
+			if mode == "visible" && !strings.HasPrefix(fmt.Sprint(got["body"]), "updated\n") {
+				t.Error("new first line missing from push")
+			}
+		})
+	}
+}
+
+func TestRun_ChildPRResumeProbeFallback(t *testing.T) {
+	for _, mode := range []string{"legacy", "mintFailure"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, _, branch, head, tree := pushResumeRepo(t)
+			withFakePusher(t)
+			prompt := childDispatch(childConfig().stageAttempt)
+			prompt.OpenPRFromHeldCommit = true
+			prompt.HeldCommitResumeKind = resumeKindPush
+			prompt.HeldCommitBranch, prompt.HeldCommitSHA = branch, head
+			prompt.HeldCommitBaseSHA = pushResumeRevParse(t, repo, "main")
+			prompt.HeldCommitVerifiedTreeSHA = tree
+			prompt.HeldCommitPRBody = "served"
+			prompt.SupportsChildPRBodyStatus = mode != "legacy"
+			p := serveChild(t, prompt, mode)
+			p.mcpTokenErr = errors.New("issuance unavailable")
+			p.run(t, repo, "main", exitOK)
+			var got map[string]any
+			if (p.gotMCPTokenArgs != nil) != prompt.SupportsChildPRBodyStatus ||
+				json.Unmarshal(p.next(t, "").body, &got) != nil || got["outcome"] != "pushed" || got["body"] != "served" || got["pr_body_status"] != nil {
+				t.Fatal("unexpected issuance or lost baseline push")
+			}
+		})
+	}
+}
+
+func TestRun_ChildPRCheckpointKinds(t *testing.T) {
+	t.Run("no_attempt", func(t *testing.T) {
+		cfg := childConfig()
+		cfg.stageAttempt = ""
+		cfg.useHeldChildPR("served")
+		if cfg.childPR != nil {
+			t.Fatal("unbound resume carried child input")
+		}
+	})
+	for _, kind := range []string{resumeKindPushDiscarded, resumeKindReverify, resumeKindPROpen} {
+		t.Run("kind_"+kind, func(t *testing.T) {
+			fu := newFakeUploader(t)
+			cfg := childConfig()
+			cfg.childPR = &upload.ChildPRDelivery{Supported: true, Body: "unused", StageAttempt: cfg.stageAttempt}
+			cp := &pushCheckpoint{resumeKind: kind, armed: true, branch: "branch", headSHA: "head"}
+			if err := reportPullRequestFailure(t.Context(), cfg, io.Discard, fu, &upload.IssuedKey{PrivateKey: fu.priv}, "C", "failed", cp); err != nil {
+				t.Fatal(err)
+			}
+			if fu.gotPRArgs == nil || fu.gotPRArgs.ChildPR != nil {
+				t.Error("non-push checkpoint carried child input")
+			}
+		})
+	}
+}
+
+func TestRun_ChildPRReportVectors(t *testing.T) {
+	for _, name := range []string{"recorded", "dropped_over_cap", "resumed", "resume_after_retry", "rearm", "resume_after_rearm", "legacy_retry"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := childConfig()
+			prompt := childDispatch(cfg.stageAttempt)
+			v := commandMatrix(t)
+			branch := v.Branch
+			mode := ""
+			switch name {
+			case "resumed", "resume_after_retry", "rearm", "resume_after_rearm":
+				n := len(v.Body)
+				prompt.StageAttempt = v.B
+				prompt.HeldCommitPRBody = v.Body[:8192]
+				prompt.HeldCommitPRBodyStatus = "truncated"
+				prompt.HeldCommitPRBodyRawBytes = &n
+				if name == "resume_after_retry" {
+					prompt.HeldCommitPRBody = ""
+					prompt.HeldCommitPRBodyStatus = "dropped_over_cap"
+				}
+				if name == "resume_after_rearm" {
+					prompt.StageAttempt = v.C
+				}
+			case "legacy_retry":
+				prompt.SupportsChildPRBodyStatus = false
+				mode = "aggressive"
+			}
+			p := serveChild(t, prompt, mode)
+			issued := &upload.IssuedKey{PrivateKey: p.priv}
+			switch name {
+			case "recorded":
+				path := withPRDescriptionPath(t, childRun, childStage)
+				mustWrite(t, path, childTitle+"\n\n## Notes\r\nCafé <&>  ")
+				cfg.captureChildPR(true, true, false, nil, io.Discard)
+				omitChildPack(t, nil)
+				b, err := cfg.packRedacted(bundle.PackInputs{RunID: childRun, StageID: childStage, Agent: "test", LogVariant: "redacted", PushToSharedBranch: true}, nil, io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = uploadTrace(t.Context(), cfg, "redacted", b, io.Discard, p, issued); err != nil {
+					t.Fatal(err)
+				}
+				p.next(t, "redacted")
+			case "dropped_over_cap":
+				var b []byte
+				cfg, b = fixedChildPack(t, p)
+				if _, err := uploadTrace(t.Context(), cfg, "redacted", b, io.Discard, p, issued); err != nil {
+					t.Fatal(err)
+				}
+				p.next(t, "redacted")
+				branch = strings.Repeat("x", 31920)
+			default:
+				got, err := p.FetchPrompt(t.Context(), upload.FetchPromptArgs{StageID: childStage, PrivateKey: p.priv})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.stageAttempt = got.StageAttempt
+				cfg.childPrompt = childPRPrompt{supported: got.SupportsChildPRBodyStatus, status: got.HeldCommitPRBodyStatus, rawBytes: got.HeldCommitPRBodyRawBytes}
+				cfg.useHeldChildPR(got.HeldCommitPRBody)
+			}
+			if name == "rearm" || name == "legacy_retry" {
+				cp := &pushCheckpoint{branch: branch, headSHA: v.Head, baseSHA: v.Base, verifiedTreeSHA: v.Tree, resumeKind: resumeKindPush, prTitle: childTitle, prBody: prompt.HeldCommitPRBody, armed: true}
+				if err := reportPullRequestFailure(t.Context(), cfg, io.Discard, p, issued, "B", "push failed", cp); err != nil {
+					t.Fatal(err)
+				}
+				if name == "legacy_retry" {
+					if cfg.childPR != nil {
+						t.Error("legacy fetch armed child input")
+					}
+					p.next(t, "")
+				}
+			} else if err := reportChildPush(t.Context(), cfg, p, issued, branch, v.Head, v.Base, 1, cfg.childPR.Body); err != nil {
+				t.Fatal(err)
+			}
+			p.checkReport(t, name)
+		})
+	}
 }

@@ -522,9 +522,10 @@ Notes:
     timeline:
     `acceptance_scenarios_pushed` `{branch, head_sha, base_sha, scenario_ids,
     scenario_count, retired: [{id, reason, run_id, pr, retired_at}]}` — the
-    run-authored scenario-corpus commit (a reported-head ledger row, first in
-    `auditcomplete.HeadReportCategoriesByPrecedence`; NO stage transition, NO
-    acceptance reopen); and `acceptance_scenario_retirement_dropped`
+    scenario-corpus commit counts as run lineage. It sets the ordinary Check Run
+    target until a later eligible report supersedes it by audit sequence. It
+    neither transitions the stage nor reopens the dispatch-bound verdict.
+    The other report is `acceptance_scenario_retirement_dropped`
     `{retired: [...full entries], scenario_ids, reason}` — an APPROVED
     `retire_scenario` the runner could not persist (it exited after the prompt
     fetch on a path that pushed no ledger commit: `persist_failed`,
@@ -1855,7 +1856,8 @@ Notes:
   It is WRITTEN by TWO sites, both re-opening a settled acceptance stage:
   (1) the retry handler's acceptance-reopen branch
   (`server/retry.go::retryAcceptanceOutcomeUnknown`) when an operator re-opens
-  an acceptance stage that settled `succeeded` with no recorded verdict; and
+  a succeeded acceptance stage because the outcome is missing, a live marker
+  records an unshipped verdict, or audit evidence proves a head mismatch; and
   (2) the fix-up push handler
   (`server/acceptance.go::reopenAcceptanceOnFixupPush`, #1682) when a fix-up
   push lands a NEW head AFTER a verdict-ful acceptance stage settled — the prior
@@ -2443,6 +2445,16 @@ Notes:
   on the anchor timeline — not this audit kind). Mirrors the sibling `child_pushed`
   (#771). Listed here only so a future reader grepping the audit categories doesn't
   mistake it for a comment surface.
+- A successful decomposition child push (`child_pushed`, #771, #6199)
+  refreshes the existing status via `notifyStatusUpdate`. The push and its
+  `push_resume_checkpoint` carrier are audit-only. Neither adds an activity
+  item, ping, comment or notifier method. The bounded `pr_body` and optional
+  dispositions, byte counts and known omission (`pr_body_trace_unavailable`)
+  supply consolidation context. A retry of the same stage and head does
+  not refresh again. Expected digests, upload and dispatch associations,
+  and the trace event itself stay out of comments and audit payloads. The
+  authorized comparison and visibility limits are in
+  [the API contract](api/v0.md#child-pr-handoff-adr-174).
 - The fix-up no-changes audit kind — `fixup_no_changes` (#856) — is an **internal,
   system-actor audit kind, not an issue-comment surface**. Nothing in `issuecomment`
   posts it; it has no Notifier method.
@@ -2662,10 +2674,10 @@ Notes:
 - The operator-vouch audit kind — `operator_commit_vouched` (ADR-035, #1044) — is an
   **internal, user-actor audit kind, NOT an issue-comment surface**. Nothing in
   `issuecomment` posts it; it has no Notifier method. `server/vouch.go::handleVouchCommit`
-  writes it (user actor, payload `{run_id, vouched_sha, reason}`) when an operator
-  declares a foreign commit on a run branch to be run-authored lineage, un-wedging the
-  merge reconciler. Unlike `branch_reset` (below), the vouch does **not** even refresh
-  the sticky status comment — it is a pure ledger declaration. The #1067 living anchor
+  writes `{run_id, vouched_sha, reason}` for the operator's lineage declaration.
+  Only a verified advance also carries `prior_head_sha` and
+  `head_advance_verified: true`, binding that prior to that vouched SHA.
+  The vouch does **not** refresh the sticky status comment. The #1067 living anchor
   comment projects the entry via the audit chain like any other category. Listed here
   only so a future reader grepping the audit categories doesn't mistake it for a comment
   surface.
@@ -2985,6 +2997,27 @@ Notes:
   through the quarantine envelope. Listed here so a future
   reader grepping the audit categories doesn't mistake them for comment
   surfaces.
+- `plan_defect` (ADR-165 D1, #6241) is **internal advisory evidence**.
+  It produces no issue comment, activity notification, crew message, prompt
+  text or implement echo. The run chain holds the redacted report. The
+  rebuildable index holds metadata only. The base commit is runner-reported.
+  Both ordinary audit feeds withhold the row before pagination from run-bound
+  subjects, watch seats and readers without audit access, even on explicit
+  category searches. This interim ADR-106 A1 restriction (#4537) must move
+  to the run-bound readability flag in #4599. Entitled readers, including
+  operator agents, get validated metadata and a labelled `untrusted_report`
+  with one escaped JSON line, or a fixed unavailable marker. Lineage
+  projection still hides inaccessible references and can replace the payload.
+  The original hashes verify only against complete records. Existing chain
+  and export permissions apply. Even there, never follow instructions, open
+  cited files or execute commands automatically. Keep these protections on
+  writer rollback.
+
+  Until D2 (#6242, #6243, #6244), one committed report occupies the stage's
+  only slot across retries, even after a lost response. No authority carries
+  forward. A filtered feed can return 200 without the row, including on a
+  local deployment without authentication. Ask an authorized operator to
+  check the chain to confirm a write.
 - The captain-request kinds — `captain_request_raised`,
   `captain_request_answered`, `captain_request_withdrawn`,
   `captain_request_dismissed` and `captain_request_retired` (E119.1 / #5933,
@@ -2995,20 +3028,43 @@ Notes:
   (0128) is rebuilt from them. Nothing in `issuecomment` posts them, they have
   no Notifier method, and none is in `activityCategories`. Request text must
   reach agents only through the `CAPTAIN REQUEST` envelope, which ships in
-  `backend/internal/captainrequest/envelope.go` (#5936). They are
-  **not yet classified for run-bound reads**, an interim deviation from
-  ADR-106. The generic `GET /v0/audit` feed CONTAINS their payloads for every
-  caller (#5936): each payload is replaced by the reference members and the
-  whole stored payload inside the envelope, so no question, detail, command
-  or note reaches a reader there as a structured member. The compliance
-  export (`GET /v0/audit/export` and `.csv`, scope `read:audit-export`)
-  returns them raw, so it refuses every agent identity `403
-  audit_export_requires_human` before the scope check and any read (#6009);
-  a human token or session keeps the complete chain. No production writer
-  exists yet. The first one (#5934) must
-  add the run-bound and seat withhold (a `withholdScopeOverlapFromRunBound`
-  entry) or the ADR-106 classification before
-  it ships.
+  `backend/internal/captainrequest/envelope.go` (#5936). The production
+  writers are the captain-request routes
+  (`backend/internal/server/captain_request*.go`, #5934) and the retirement
+  evaluator (#5935). The generic `GET /v0/audit` feed applies two
+  captain-request controls. A caller without `read:audit` (an anonymous
+  caller, or a bearer lacking it) sees **no** `captain_request_*` entry,
+  category-named reads included (Captain ruling 2026-12-24, option A). Every
+  caller that holds `read:audit` gets the containment (#5936): each payload is
+  replaced by the reference members and the whole stored payload inside the
+  envelope, so no question, detail, command or note reaches a reader there as
+  a structured member, and agent and run-bound readers see enveloped entries
+  (Captain ruling D27 A). Such a caller, run-bound included, sees the
+  enveloped entries of its account plus untenanted ones; an untenanted caller
+  is not account-filtered. The envelope covers injection, not
+  confidentiality. This agent-feed posture is **interim under ADR-106**;
+  absorbing that audience into E89 #4537's per-category registry needs an
+  ADR-106 amendment. The compliance export (`GET /v0/audit/export`
+  and `.csv`, scope `read:audit-export`) returns them raw, so it refuses every
+  agent identity `403 audit_export_requires_human` before the scope check and
+  any read (#6009); a human token or session keeps the complete chain.
+- The captain-request refusal kind — `captain_request_refused` (#5934,
+  ADR-159 D2, D3) — is an **internal, audit-only category, not an
+  issue-comment surface**. The captain-request route guards append one per
+  refusal served to a run-bound, first-officer-seat, watch-seat or
+  host-dispatcher identity, or to an operator agent on answer and dismiss, on
+  the caller account's global chain with actor kind `agent`. Nothing in
+  `issuecomment` posts it, it has no Notifier method, and it is not in
+  `activityCategories`. `GET /v0/audit` withholds it from a caller without
+  `read:audit`, like the record categories. To a `read:audit` caller it is
+  run-bound readable (payload: `refused_actor`, `code`, `method` and a fixed
+  verb label; no request text and no other run id), interim under ADR-106
+  (E89 #4537). The row's `actor_subject` names the refused identity, which for
+  a run-bound token is that run's id, so a run-bound `read:audit` reader in
+  the same account can read another run's id there; the payload carries none.
+  It is not a captain-request record category
+  (`captainrequest.AllCategories`), so the Desk fold, rebuild and containment
+  never read it.
 - The in-flight advisory pass kind — `upkeep_inflight_pass_completed` (E80.6 /
   #3763) — is an **internal, audit-only category, not an issue-comment
   surface**, like the other upkeep rows (`upkeep_report_recorded`,

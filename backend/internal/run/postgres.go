@@ -172,8 +172,19 @@ func NewPostgresRepository(pool *pgxpool.Pool) Repository {
 // --- Run methods ---
 
 func (r *postgresRepo) CreateRun(ctx context.Context, p CreateRunParams) (*Run, error) {
-	q := rundb.New(r.pool)
+	return createRun(ctx, rundb.New(r.pool), p)
+}
 
+// CreateRunTx runs CreateRun on the caller's transaction.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func CreateRunTx(ctx context.Context, tx pgx.Tx, p CreateRunParams) (*Run, error) {
+	if err := requireRunTx(tx, "create run"); err != nil {
+		return nil, err
+	}
+	return createRun(ctx, rundb.New(tx), p)
+}
+
+func createRun(ctx context.Context, q *rundb.Queries, p CreateRunParams) (*Run, error) {
 	var snapshotBytes []byte
 	if p.RequiredChecksSnapshot != nil {
 		b, err := json.Marshal(p.RequiredChecksSnapshot)
@@ -254,7 +265,19 @@ func (r *postgresRepo) CreateRun(ctx context.Context, p CreateRunParams) (*Run, 
 }
 
 func (r *postgresRepo) GetRunByIdempotencyKey(ctx context.Context, repo, key string) (*Run, error) {
-	q := rundb.New(r.pool)
+	return getRunByIdempotencyKey(ctx, rundb.New(r.pool), repo, key)
+}
+
+// GetRunByIdempotencyKeyTx runs GetRunByIdempotencyKey on the caller's transaction.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func GetRunByIdempotencyKeyTx(ctx context.Context, tx pgx.Tx, repo, key string) (*Run, error) {
+	if err := requireRunTx(tx, "get run by idempotency_key"); err != nil {
+		return nil, err
+	}
+	return getRunByIdempotencyKey(ctx, rundb.New(tx), repo, key)
+}
+
+func getRunByIdempotencyKey(ctx context.Context, q *rundb.Queries, repo, key string) (*Run, error) {
 	row, err := q.GetRunByIdempotencyKey(ctx, rundb.GetRunByIdempotencyKeyParams{
 		Repo:           repo,
 		IdempotencyKey: &key,
@@ -269,7 +292,19 @@ func (r *postgresRepo) GetRunByIdempotencyKey(ctx context.Context, repo, key str
 }
 
 func (r *postgresRepo) GetRun(ctx context.Context, id uuid.UUID) (*Run, error) {
-	q := rundb.New(r.pool)
+	return getRun(ctx, rundb.New(r.pool), id)
+}
+
+// GetRunTx runs GetRun on the caller's transaction.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func GetRunTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Run, error) {
+	if err := requireRunTx(tx, "get run"); err != nil {
+		return nil, err
+	}
+	return getRun(ctx, rundb.New(tx), id)
+}
+
+func getRun(ctx context.Context, q *rundb.Queries, id uuid.UUID) (*Run, error) {
 	row, err := q.GetRun(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -300,13 +335,39 @@ func (r *postgresRepo) GetRunAccountID(ctx context.Context, id uuid.UUID) (strin
 }
 
 func (r *postgresRepo) ListRuns(ctx context.Context, f ListRunsFilter) ([]*Run, error) {
+	return listRuns(ctx, rundb.New(r.pool), f)
+}
+
+func requireRunTx(tx pgx.Tx, op string) error {
+	if tx == nil {
+		return fmt.Errorf("%s: a transaction is required", op)
+	}
+	return nil
+}
+
+// ListRunsTx is ListRuns on the caller's open transaction: the same query,
+// filter validation and ordering, read at the statement's snapshot with the
+// transaction's settings (app.account_id, row_security) in force. The
+// all-stop watch verbs page their notice audience with it under the record
+// lock (#6185). A pool read (ListRuns) carries no app.account_id.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func ListRunsTx(ctx context.Context, tx pgx.Tx, f ListRunsFilter) ([]*Run, error) {
+	if err := requireRunTx(tx, "list runs"); err != nil {
+		return nil, err
+	}
+	return listRuns(ctx, rundb.New(tx), f)
+}
+
+// listRuns is the one ListRuns body shared by the pool and transaction
+// reads, so both validate Limit/Offset and apply NonTerminal in SQL before
+// LIMIT/OFFSET (#5225) identically.
+func listRuns(ctx context.Context, q *rundb.Queries, f ListRunsFilter) ([]*Run, error) {
 	if f.Limit <= 0 {
 		return nil, fmt.Errorf("list runs: limit must be > 0")
 	}
 	if f.Offset < 0 {
 		return nil, fmt.Errorf("list runs: offset must be >= 0")
 	}
-	q := rundb.New(r.pool)
 	rows, err := q.ListRuns(ctx, rundb.ListRunsParams{
 		Repo:           f.Repo,
 		WorkflowID:     f.WorkflowID,
@@ -329,6 +390,48 @@ func (r *postgresRepo) ListRuns(ctx context.Context, f ListRunsFilter) ([]*Run, 
 		out = append(out, rowToRun(row))
 	}
 	return out, nil
+}
+
+// nonTerminalRunIDsSQL is the all-stop watch audience's decision-point
+// statement: every non-terminal run of repo, in one statement and one
+// snapshot, with NO LIMIT. $2 NULL spans every account; a set $2 keeps that
+// account's runs plus the untenanted (NULL-account) runs, exactly the runs a
+// stop in that partition binds (allstop.Binds). The state literal set
+// mirrors the sqlc non_terminal clause of ListRuns and State.IsTerminal,
+// pinned by TestNonTerminalLiteralTracksIsTerminal.
+const nonTerminalRunIDsSQL = `SELECT id FROM runs WHERE repo = $1 AND ($2::uuid IS NULL OR account_id = $2 OR account_id IS NULL) AND state NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY created_at DESC, id DESC`
+
+// ListNonTerminalRunIDsTx returns the ids of every non-terminal run of repo
+// visible in scope, on the caller's open transaction, in ONE statement with
+// no limit (created_at DESC, id DESC). accountID "" spans every account; a
+// non-empty accountID must be a UUID and keeps that account's runs plus the
+// untenanted ones. A malformed accountID or an empty repo is refused rather
+// than widened to every account. Rows the transaction's row-level security
+// hides are not returned (or the read raises, under row_security = off).
+func ListNonTerminalRunIDsTx(ctx context.Context, tx pgx.Tx, repo, accountID string) ([]uuid.UUID, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("list non-terminal run ids: a transaction is required")
+	}
+	if repo == "" {
+		return nil, fmt.Errorf("list non-terminal run ids: repo is required")
+	}
+	var acct *uuid.UUID
+	if accountID != "" {
+		id, err := uuid.Parse(accountID)
+		if err != nil {
+			return nil, fmt.Errorf("list non-terminal run ids: account id %q is not a UUID: %w", accountID, err)
+		}
+		acct = &id
+	}
+	rows, err := tx.Query(ctx, nonTerminalRunIDsSQL, repo, acct)
+	if err != nil {
+		return nil, fmt.Errorf("list non-terminal run ids: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return nil, fmt.Errorf("list non-terminal run ids: %w", err)
+	}
+	return ids, nil
 }
 
 func (r *postgresRepo) TransitionRun(ctx context.Context, id uuid.UUID, to State) (*Run, error) {
@@ -385,24 +488,29 @@ func (r *postgresRepo) RetryRun(ctx context.Context, id uuid.UUID, to State) (*R
 		if err != nil {
 			return fmt.Errorf("lock run: %w", err)
 		}
-		from := State(current.State)
-		if !ValidRunRetryTransition(from, to) {
-			return InvalidTransitionError{Kind: "run", From: string(from), To: string(to)}
-		}
-		updated, err := q.UpdateRunState(ctx, rundb.UpdateRunStateParams{
-			ID:    id,
-			State: string(to),
-		})
-		if err != nil {
-			return fmt.Errorf("update run state: %w", err)
-		}
-		result = rowToRun(updated)
-		return nil
+		result, err = retryLockedRun(ctx, q, current.ID, State(current.State), to)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+// retryLockedRun requires the row lock and state read on q's transaction.
+func retryLockedRun(ctx context.Context, q *rundb.Queries, id uuid.UUID, from, to State) (*Run, error) {
+	if !ValidRunRetryTransition(from, to) {
+		return nil, InvalidTransitionError{Kind: "run", From: string(from), To: string(to)}
+	}
+	updated, err := q.UpdateRunState(ctx, rundb.UpdateRunStateParams{
+		ID:    id,
+		State: string(to),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("update run state: %w", err)
+	}
+
+	return rowToRun(updated), nil
 }
 
 // ResolveRunnerKind reconciles a runner self-report (carried in the SIGNED
@@ -590,7 +698,19 @@ func (r *postgresRepo) DeletePendingAcceptanceStage(ctx context.Context, id uuid
 // handler consumes it through an optional capability assertion
 // (best-effort), so test fakes that don't sum cost need no stub.
 func (r *postgresRepo) SumWorkflowCostInRange(ctx context.Context, repo, workflowID string, from, to time.Time) (float64, error) {
-	q := rundb.New(r.pool)
+	return sumWorkflowCostInRange(ctx, rundb.New(r.pool), repo, workflowID, from, to)
+}
+
+// SumWorkflowCostInRangeTx runs SumWorkflowCostInRange on the caller's transaction.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func SumWorkflowCostInRangeTx(ctx context.Context, tx pgx.Tx, repo, workflowID string, from, to time.Time) (float64, error) {
+	if err := requireRunTx(tx, "sum workflow cost in range"); err != nil {
+		return 0, err
+	}
+	return sumWorkflowCostInRange(ctx, rundb.New(tx), repo, workflowID, from, to)
+}
+
+func sumWorkflowCostInRange(ctx context.Context, q *rundb.Queries, repo, workflowID string, from, to time.Time) (float64, error) {
 	total, err := q.SumWorkflowCostInRange(ctx, rundb.SumWorkflowCostInRangeParams{
 		Repo:        repo,
 		WorkflowID:  workflowID,
@@ -604,8 +724,19 @@ func (r *postgresRepo) SumWorkflowCostInRange(ctx context.Context, repo, workflo
 }
 
 func (r *postgresRepo) CreateStage(ctx context.Context, p CreateStageParams) (*Stage, error) {
-	q := rundb.New(r.pool)
+	return createStage(ctx, rundb.New(r.pool), p)
+}
 
+// CreateStageTx runs CreateStage on the caller's transaction.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func CreateStageTx(ctx context.Context, tx pgx.Tx, p CreateStageParams) (*Stage, error) {
+	if err := requireRunTx(tx, "create stage"); err != nil {
+		return nil, err
+	}
+	return createStage(ctx, rundb.New(tx), p)
+}
+
+func createStage(ctx context.Context, q *rundb.Queries, p CreateStageParams) (*Stage, error) {
 	var gateType *string
 	var approversBytes []byte
 	if p.Gate != nil {
@@ -640,7 +771,19 @@ func (r *postgresRepo) CreateStage(ctx context.Context, p CreateStageParams) (*S
 }
 
 func (r *postgresRepo) GetStage(ctx context.Context, id uuid.UUID) (*Stage, error) {
-	q := rundb.New(r.pool)
+	return getStage(ctx, rundb.New(r.pool), id)
+}
+
+// GetStageTx runs GetStage on the caller's transaction.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func GetStageTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Stage, error) {
+	if err := requireRunTx(tx, "get stage"); err != nil {
+		return nil, err
+	}
+	return getStage(ctx, rundb.New(tx), id)
+}
+
+func getStage(ctx context.Context, q *rundb.Queries, id uuid.UUID) (*Stage, error) {
 	row, err := q.GetStage(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -652,7 +795,19 @@ func (r *postgresRepo) GetStage(ctx context.Context, id uuid.UUID) (*Stage, erro
 }
 
 func (r *postgresRepo) ListStagesForRun(ctx context.Context, runID uuid.UUID) ([]*Stage, error) {
-	q := rundb.New(r.pool)
+	return listStagesForRun(ctx, rundb.New(r.pool), runID)
+}
+
+// ListStagesForRunTx runs ListStagesForRun on the caller's transaction.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func ListStagesForRunTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) ([]*Stage, error) {
+	if err := requireRunTx(tx, "list stages"); err != nil {
+		return nil, err
+	}
+	return listStagesForRun(ctx, rundb.New(tx), runID)
+}
+
+func listStagesForRun(ctx context.Context, q *rundb.Queries, runID uuid.UUID) ([]*Stage, error) {
 	rows, err := q.ListStagesForRun(ctx, runID)
 	if err != nil {
 		return nil, fmt.Errorf("list stages: %w", err)
@@ -1483,27 +1638,32 @@ func (r *postgresRepo) RetryStage(ctx context.Context, id uuid.UUID, to StageSta
 		if err != nil {
 			return fmt.Errorf("lock stage: %w", err)
 		}
-		from := StageState(current.State)
-		if !ValidStageRetryTransition(from, to) {
-			return InvalidTransitionError{Kind: "stage", From: string(from), To: string(to)}
-		}
-
-		// RetryStageState atomically clears failure_category,
-		// failure_reason, ended_at and increments self_retry_count.
-		updated, err := q.RetryStageState(ctx, rundb.RetryStageStateParams{
-			ID:    id,
-			State: string(to),
-		})
-		if err != nil {
-			return fmt.Errorf("retry stage state: %w", err)
-		}
-		result = rowToStage(updated)
-		return nil
+		result, err = retryLockedStage(ctx, q, current.ID, StageState(current.State), to)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+// retryLockedStage requires the row lock and state read on q's transaction.
+func retryLockedStage(ctx context.Context, q *rundb.Queries, id uuid.UUID, from, to StageState) (*Stage, error) {
+	if !ValidStageRetryTransition(from, to) {
+		return nil, InvalidTransitionError{Kind: "stage", From: string(from), To: string(to)}
+	}
+
+	// RetryStageState atomically clears failure_category,
+	// failure_reason, ended_at and increments self_retry_count.
+	updated, err := q.RetryStageState(ctx, rundb.RetryStageStateParams{
+		ID:    id,
+		State: string(to),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("retry stage state: %w", err)
+	}
+
+	return rowToStage(updated), nil
 }
 
 // --- Conversions between DB and domain types ---

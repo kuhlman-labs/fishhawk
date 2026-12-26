@@ -23,6 +23,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 )
 
 // watchClearanceStatusOverlapTAt is a creation time h hours before wsNow.
@@ -147,8 +148,8 @@ func TestWatchStatus_OverlapCodePairListed(t *testing.T) {
 		t.Fatalf("pairs = %+v, want %+v", got, want)
 	}
 	p := sec.Pairs[0]
-	if p.PathCount != 1 || !slices.Equal(p.Paths, []string{watchEnvelope("backend/x.go")}) {
-		t.Errorf("path_count %d paths %q, want 1 [enveloped backend/x.go]", p.PathCount, p.Paths)
+	if p.PathCount != 2 || !slices.Equal(p.Paths, []string{watchEnvelope("backend/x.go"), watchEnvelope("backend/x_test.go")}) {
+		t.Errorf("path_count %d paths %q, want 2 [enveloped backend/x.go, its coupled backend/x_test.go (#6192)]", p.PathCount, p.Paths)
 	}
 	campOf := map[uuid.UUID]uuid.UUID{a.ID: ca, b.ID: cb}
 	if p.CampaignA == nil || *p.CampaignA != campOf[p.RunA] || p.CampaignB == nil || *p.CampaignB != campOf[p.RunB] {
@@ -193,8 +194,8 @@ func TestWatchStatus_OverlapDocsOnlyPair(t *testing.T) {
 	if p := sec.Pairs[1]; p.PathCount != 2 || !slices.Equal(p.Paths, []string{watchEnvelope("README.md"), watchEnvelope("docs/a.md")}) {
 		t.Errorf("docs_only pair path_count %d paths %q, want 2 [README.md docs/a.md]", p.PathCount, p.Paths)
 	}
-	if p := sec.Pairs[0]; p.PathCount != 2 {
-		t.Errorf("mixed pair path_count %d, want 2", p.PathCount)
+	if p := sec.Pairs[0]; p.PathCount != 3 {
+		t.Errorf("mixed pair path_count %d, want 3 (docs/m.md, backend/m.go and its coupled backend/m_test.go)", p.PathCount)
 	}
 }
 
@@ -356,8 +357,8 @@ func TestWatchStatus_OverlapUnknownContract(t *testing.T) {
 	}
 }
 
-// TestWatchStatus_OverlapPathCapTwenty: a share of 25 paths reports
-// path_count 25 and lists only the first watchClearanceStatusPathCap sorted
+// TestWatchStatus_OverlapPathCapTwenty: a share of 25 .go paths and their 25
+// coupled *_test.go siblings reports path_count 50 and lists only the first watchClearanceStatusPathCap sorted
 // paths, enveloped.
 func TestWatchStatus_OverlapPathCapTwenty(t *testing.T) {
 	f := newWatchStatusFixture(t)
@@ -374,14 +375,19 @@ func TestWatchStatus_OverlapPathCapTwenty(t *testing.T) {
 	if len(sec.Pairs) != 1 {
 		t.Fatalf("pairs = %+v, want one", sec.Pairs)
 	}
+	// Each shared .go path brings its coupled *_test.go sibling (#6192), so
+	// the share is 50 paths.
+	for i := 0; i < 25; i++ {
+		shared = append(shared, fmt.Sprintf("backend/cap/f%02d_test.go", i))
+	}
 	sort.Strings(shared)
 	var want []string
 	for _, p := range shared[:watchClearanceStatusPathCap] {
 		want = append(want, watchEnvelope(p))
 	}
 	p := sec.Pairs[0]
-	if p.PathCount != 25 {
-		t.Errorf("path_count = %d, want 25 (the total)", p.PathCount)
+	if p.PathCount != 50 {
+		t.Errorf("path_count = %d, want 50 (the total)", p.PathCount)
 	}
 	if len(p.Paths) != watchClearanceStatusPathCap || !slices.Equal(p.Paths, want) {
 		t.Errorf("paths (%d) = %q\nwant the first %d sorted %q", len(p.Paths), p.Paths, watchClearanceStatusPathCap, want)
@@ -497,10 +503,10 @@ func TestWatchStatus_OverlapReaderParity(t *testing.T) {
 		if _, ev := direct.watchClearanceCampaignKey(ctx, itemFail); ev != watchClearanceEvidenceLineageUnresolved {
 			t.Errorf("campaign-items branch not reached: evidence %q", ev)
 		}
-		if p, _ := direct.clearanceResolveScope(ctx, own); !maps.Equal(p, map[string]struct{}{"backend/o.go": {}, "backend/added.go": {}}) {
+		if p, _ := direct.clearanceResolveScope(ctx, own); !maps.Equal(p, map[string]struct{}{"backend/o.go": {}, "backend/o_test.go": {}, "backend/added.go": {}, "backend/added_test.go": {}}) {
 			t.Errorf("own-stage approval branch not reached: scope %v", p)
 		}
-		if p, _ := direct.clearanceResolveScope(ctx, kid); !maps.Equal(p, map[string]struct{}{"backend/p.go": {}}) {
+		if p, _ := direct.clearanceResolveScope(ctx, kid); !maps.Equal(p, map[string]struct{}{"backend/p.go": {}, "backend/p_test.go": {}}) {
 			t.Errorf("inherited-plan branch not reached: scope %v", p)
 		}
 	})
@@ -527,7 +533,7 @@ func TestWatchStatus_OverlapReaderParity(t *testing.T) {
 				}
 				continue
 			}
-			if dev != "" || !maps.Equal(dp, map[string]struct{}{"backend/q.go": {}, "backend/widened.go": {}}) {
+			if dev != "" || !maps.Equal(dp, map[string]struct{}{"backend/q.go": {}, "backend/q_test.go": {}, "backend/widened.go": {}, "backend/widened_test.go": {}}) {
 				t.Errorf("run %s: unconfined resolver (%v, %q), want the widened scope (fixture validity)", r.ID, dp, dev)
 			}
 			if rev != watchClearanceEvidenceScopeUnresolved || rp != nil {
@@ -637,5 +643,200 @@ func TestWatchStatus_OverlapHiddenParentPlanNotInherited(t *testing.T) {
 				t.Errorf("the hidden parent's id is in the body")
 			}
 		})
+	}
+}
+
+// --- #6192: inherited scope, superset, seat and provenance arms ---
+
+// watchClearanceStatusOverlapTFanOut seeds a run of acct in state, created h
+// hours before wsNow, whose plan's top-level scope is top and whose sub_plans
+// are subs (clearanceScopePlan).
+func watchClearanceStatusOverlapTFanOut(f *wstFixture, acct string, state run.State, h int, top []string, subs ...[]string) *run.Run {
+	f.t.Helper()
+	r, _ := f.wstPlanRun(acct, state, watchClearanceStatusOverlapTAt(h))
+	body, err := json.Marshal(clearanceScopePlan(top, subs...))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	watchClearanceStatusOverlapTSeedRaw(f, r, string(body))
+	return r
+}
+
+// watchClearanceStatusOverlapTSliceChild seeds slice idx of parent (no plan
+// stage), of acct in state, created h hours before wsNow.
+func watchClearanceStatusOverlapTSliceChild(f *wstFixture, parent *run.Run, acct string, state run.State, h, idx int) *run.Run {
+	f.t.Helper()
+	r, _ := f.wstPlanRun(acct, state, watchClearanceStatusOverlapTAt(h))
+	r.DecomposedFrom, r.ParentRunID, r.SliceIndex = &parent.ID, &parent.ID, &idx
+	return r
+}
+
+// watchClearanceStatusOverlapTAmend seeds an APPROVED amendment of r on
+// stageID adding paths (modify).
+func watchClearanceStatusOverlapTAmend(f *wstFixture, r *run.Run, stageID uuid.UUID, paths ...string) {
+	f.t.Helper()
+	var entries []scopeamendment.PathEntry
+	for _, p := range paths {
+		entries = append(entries, scopeamendment.PathEntry{Path: p, Operation: scopeamendment.OperationModify})
+	}
+	a, err := f.sar.Create(context.Background(), scopeamendment.CreateParams{RunID: r.ID, StageID: stageID, Paths: entries, Reason: "r"})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.sar.mu.Lock()
+	f.sar.rows[a.ID].Status = scopeamendment.StatusApproved
+	f.sar.mu.Unlock()
+}
+
+// TestWatchStatus_OverlapSupersetOnlyPathPairs (#6192, condition 11): the
+// resolver may report a lifetime superset of served scope; it is never
+// narrower. Run a plans pkg/sup/a.yaml; its FIRST implement stage s1 holds an
+// approved amendment adding pkg/sup/shared.yaml, while its current dispatch
+// (implement stage s2) serves the top-level scope plus s2's own amendments
+// (none), so pkg/sup/shared.yaml is resolved but not served on the current
+// dispatch. Peer b in another campaign plans pkg/sup/shared.yaml: the
+// superset-only path yields a code pair, never a clear.
+func TestWatchStatus_OverlapSupersetOnlyPathPairs(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	a, aPlan := f.wstPlanRun("", run.StateRunning, watchClearanceStatusOverlapTAt(10), "pkg/sup/a.yaml")
+	s1 := &run.Stage{ID: uuid.New(), RunID: a.ID, Sequence: 2, Type: run.StageTypeImplement, State: run.StageStateSucceeded, UpdatedAt: watchClearanceStatusOverlapTAt(9)}
+	s2 := &run.Stage{ID: uuid.New(), RunID: a.ID, Sequence: 3, Type: run.StageTypeImplement, State: run.StageStateRunning, UpdatedAt: watchClearanceStatusOverlapTAt(8)}
+	f.runs.mu.Lock()
+	f.runs.stagesByRun[a.ID] = []*run.Stage{aPlan, s1, s2}
+	f.runs.mu.Unlock()
+	watchClearanceStatusOverlapTAmend(f, a, s1.ID, "pkg/sup/shared.yaml")
+	b, _ := f.wstPlanRun("", run.StateRunning, watchClearanceStatusOverlapTAt(7), "pkg/sup/shared.yaml", "pkg/sup/b.yaml")
+	f.wstLinkRun(f.campaign("", campaign.StateRunning), a)
+	f.wstLinkRun(f.campaign("", campaign.StateRunning), b)
+
+	sec, _ := watchClearanceStatusOverlapTRead(f)
+	want := []wstS0Pair{wstS0PairOf(a, b, watchClearanceStatusClassCode)}
+	if got := watchClearanceStatusOverlapTPairs(sec); !slices.Equal(got, want) {
+		t.Fatalf("pairs = %+v, want %+v (the superset-only pkg/sup/shared.yaml cleared the pair)", got, want)
+	}
+	if p := sec.Pairs[0]; p.PathCount != 1 || !slices.Equal(p.Paths, []string{watchEnvelope("pkg/sup/shared.yaml")}) {
+		t.Errorf("path_count %d paths %q, want 1 [enveloped pkg/sup/shared.yaml]", p.PathCount, p.Paths)
+	}
+	for _, r := range []*run.Run{a, b} {
+		if _, n := watchClearanceStatusOverlapTEvidence(sec, r.ID); n != 0 {
+			t.Errorf("run %s is unknown: %+v", r.ID, sec.Unknown)
+		}
+	}
+}
+
+// TestWatchStatus_OverlapSeatRefusesUntenantedParent (#6192, condition 9):
+// the resolver's own inherited-read rule is overlapSameTenant, which admits an
+// untenanted parent in the same repository, but the watch seat's confined
+// reader keeps its exact-match accountVisible and refuses it; the two rules
+// are not conflated. A child of account A inherits its plan from an
+// untenanted parent: the unconfined resolver and an operator read of account
+// A resolve the parent's plan, and the seat read is scope_unresolved.
+func TestWatchStatus_OverlapSeatRefusesUntenantedParent(t *testing.T) {
+	ctx := context.Background()
+	f := newWatchStatusFixture(t)
+	parent, _ := f.wstPlanRun("", run.StateSucceeded, watchClearanceStatusOverlapTAt(20), "pkg/u/u.yaml")
+	child, _ := f.wstPlanRun(wstAcctA, run.StateRunning, watchClearanceStatusOverlapTAt(19))
+	child.ParentRunID = &parent.ID
+	want := map[string]struct{}{"pkg/u/u.yaml": {}}
+	if p, ev := (&Server{cfg: f.cfg}).clearanceResolveScope(ctx, child); ev != "" || !maps.Equal(p, want) {
+		t.Fatalf("unconfined resolver (%v, %q), want %v (overlapSameTenant admits the untenanted parent)", p, ev, want)
+	}
+	for _, tc := range []struct {
+		name   string
+		seat   bool
+		wantEv string
+		want   map[string]struct{}
+	}{
+		{"operator", false, "", want},
+		{"watch seat", true, watchClearanceEvidenceScopeUnresolved, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := watchClearanceStatusOverlapTComposer(f)
+			c.caller, c.seat = wstAcctA, tc.seat
+			rd, reads := c.watchClearanceStatusReader(watchClearanceStatusArtifactBudget)
+			reads.scan(child.ID)
+			p, ev := rd.clearanceResolveScope(ctx, child)
+			if ev != tc.wantEv || !maps.Equal(p, tc.want) {
+				t.Errorf("reader (%v, %q), want (%v, %q)", p, ev, tc.want, tc.wantEv)
+			}
+		})
+	}
+}
+
+// TestWatchStatus_OverlapInheritedReadProvenance (#6192, plan step 9 and
+// condition 9): over a full composition, a VISIBLE inheriting parent's id
+// reaches AuditRepo.ListForRunByCategory (the approval fallback) and a hidden
+// one's never; a visible fan-out child's id reaches
+// ScopeAmendmentRepo.ListByRun and a foreign child's never, its parent being
+// unknown scope_unresolved instead.
+func TestWatchStatus_OverlapInheritedReadProvenance(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	vp, vpPlan := f.wstPlanRun("", run.StateSucceeded, watchClearanceStatusOverlapTAt(20), "pkg/v/v.yaml")
+	f.wstS0Approve(vp, vpPlan.ID, "pkg/v/add.yaml")
+	k, _ := f.wstPlanRun("", run.StateRunning, watchClearanceStatusOverlapTAt(19))
+	k.ParentRunID = &vp.ID
+	f.wstLinkRun(f.campaign("", campaign.StateRunning), k)
+	hp, _ := f.wstPlanRun(wstAcctB, run.StateSucceeded, watchClearanceStatusOverlapTAt(18), "pkg/h/h.yaml")
+	kh, _ := f.wstPlanRun("", run.StateRunning, watchClearanceStatusOverlapTAt(17))
+	kh.ParentRunID = &hp.ID
+	f.wstLinkRun(f.campaign("", campaign.StateRunning), kh)
+	fp := watchClearanceStatusOverlapTFanOut(f, "", run.StateRunning, 16, []string{"pkg/fp/top.yaml"}, []string{"pkg/fp/a.yaml"})
+	f.wstLinkRun(f.campaign("", campaign.StateRunning), fp)
+	vc := watchClearanceStatusOverlapTSliceChild(f, fp, "", run.StateSucceeded, 15, 0)
+	watchClearanceStatusOverlapTAmend(f, vc, uuid.New(), "pkg/fp/child.yaml")
+	fq := watchClearanceStatusOverlapTFanOut(f, "", run.StateRunning, 14, []string{"pkg/fq/top.yaml"}, []string{"pkg/fq/a.yaml"})
+	f.wstLinkRun(f.campaign("", campaign.StateRunning), fq)
+	fc := watchClearanceStatusOverlapTSliceChild(f, fq, wstAcctB, run.StateSucceeded, 13, 0)
+	watchClearanceStatusOverlapTAmend(f, fc, uuid.New(), "pkg/fq/child.yaml")
+
+	aud := &wstRecordingAudit{wstAudit: f.aud}
+	sar := &wstRecordingAmendments{Repository: f.sar}
+	f.cfg.AuditRepo, f.cfg.ScopeAmendmentRepo = aud, sar
+	var audFrom, audTo, sarFrom, sarTo int
+	prev := watchClearanceStatusObserve
+	watchClearanceStatusObserve = func(active bool) {
+		aud.mu.Lock()
+		sar.mu.Lock()
+		defer aud.mu.Unlock()
+		defer sar.mu.Unlock()
+		if active {
+			audFrom, sarFrom = len(aud.ids), len(sar.ids)
+		} else {
+			audTo, sarTo = len(aud.ids), len(sar.ids)
+		}
+	}
+	t.Cleanup(func() { watchClearanceStatusObserve = prev })
+
+	sec, _ := watchClearanceStatusOverlapTRead(f)
+	aud.mu.Lock()
+	gotAud := append([]uuid.UUID(nil), aud.ids[audFrom:audTo]...)
+	aud.mu.Unlock()
+	sar.mu.Lock()
+	gotSar := append([]uuid.UUID(nil), sar.ids[sarFrom:sarTo]...)
+	sar.mu.Unlock()
+
+	if !slices.Contains(gotAud, vp.ID) {
+		t.Errorf("the visible parent %s never reached AuditRepo.ListForRunByCategory (%v)", vp.ID, gotAud)
+	}
+	if !slices.Contains(gotSar, vc.ID) {
+		t.Errorf("the visible fan-out child %s never reached ScopeAmendmentRepo.ListByRun (%v)", vc.ID, gotSar)
+	}
+	for name, ids := range map[string][]uuid.UUID{"AuditRepo.ListForRunByCategory": gotAud, "ScopeAmendmentRepo.ListByRun": gotSar} {
+		for _, hidden := range []uuid.UUID{hp.ID, fc.ID} {
+			if slices.Contains(ids, hidden) {
+				t.Errorf("%s read hidden or foreign run %s", name, hidden)
+			}
+		}
+	}
+	for _, r := range []*run.Run{k, fp} {
+		if ev, n := watchClearanceStatusOverlapTEvidence(sec, r.ID); n != 0 {
+			t.Errorf("run %s is unknown %q, want resolved", r.ID, ev)
+		}
+	}
+	if ev, n := watchClearanceStatusOverlapTEvidence(sec, fq.ID); n != 1 || ev != watchClearanceEvidenceScopeUnresolved {
+		t.Errorf("parent of a foreign child: evidence %q (%d), want scope_unresolved", ev, n)
+	}
+	if ev, n := watchClearanceStatusOverlapTEvidence(sec, kh.ID); n != 1 || (ev != watchClearanceEvidenceScopeUnresolved && ev != watchClearanceEvidenceLineageUnresolved) {
+		t.Errorf("child of a hidden parent: evidence %q (%d), want unknown", ev, n)
 	}
 }

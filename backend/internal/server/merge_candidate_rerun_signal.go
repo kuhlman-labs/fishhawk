@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -56,16 +58,10 @@ var mergeCandidateRerunHeadWritingCategories = []string{
 //     operator_commit_vouched, a PERFORMED branch_rebased), follows it;
 //   - the run has no implement stage.
 //
-// At the review gate (succeeded or awaiting_approval) the block carries the
-// head, cause and failed sequence: the verb voids and starts the pass there,
-// and an occupied ADR-092 base HOLDS that pass rather than refusing it. When the
-// stage is pending or awaiting_host_dispatch it calls the verb's own
-// eligibility predicate (queuedMergeCandidateFixupFor, including its
-// occupied-base pre-check) with the base ref and branch the failed pass's
-// consumed trigger recorded, and carries the block plus queued_fixup_* ONLY
-// when the predicate admits, so the advertisement never offers a call the verb
-// would refuse up front. Any other state answers nil. Every read error is
-// returned for the caller's degrade (warn and omit the block).
+// Use the same structural preview as a flagged retry, including the
+// first-round proof. For queued D6 share the slot and occupied-base checks.
+// Live PR and forge-backed queue eligibility belong only to POST. A read
+// failure degrades to omission by the caller.
 func (s *Server) mergeCandidateRerunSignalFor(ctx context.Context, runRow *run.Run) (*runMergeCandidateRerunPayload, error) {
 	if runRow == nil || s.cfg.AuditRepo == nil || s.cfg.RunRepo == nil || runRow.State.IsTerminal() {
 		return nil, nil
@@ -123,39 +119,53 @@ func (s *Server) mergeCandidateRerunSignalFor(ctx context.Context, runRow *run.R
 	if err != nil {
 		return nil, err
 	}
-	var impl *run.Stage
-	for _, st := range stages {
-		if st.Type == run.StageTypeImplement {
-			impl = st
-			break
-		}
+	impl := consolidatedImplementStage(stages)
+	if impl == nil || parsePRNumberFromURL(runRow.PullRequestURL) <= 0 || failed.StageID == nil || *failed.StageID != impl.ID || !validMergeCandidateCause(verdict.Cause) ||
+		verdict.Cause == mergeCandidateCauseTrainCandidate || verdict.DiffBaseSHA != "" {
+		return nil, nil
 	}
-	if impl == nil {
+	decl, err := firstFanInSpec(runRow)
+	if err != nil {
+		return nil, err
+	}
+	if fanInCommand(decl) == "" {
 		return nil, nil
 	}
 	out := &runMergeCandidateRerunPayload{HeadSHA: verdict.HeadSHA, Cause: verdict.Cause, FailedSequence: failed.Sequence}
 	switch impl.State {
 	case run.StageStateSucceeded, run.StageStateAwaitingApproval:
-		out.Note = "the newest merge-candidate verdict for " + verdict.HeadSHA + " FAILED with the implement stage at its review gate; if the failure was infrastructure, not the change, fishhawk_rebase_run_branch rerun_failed_verify:true (with a reason) voids it and starts a verify-only pass (held behind another run's live pass on an occupied ADR-092 base). Advisory: the verb re-reads the live PR head."
+		acc, err := s.firstRebaseAcceptance(ctx, runRow, stages)
+		if err != nil {
+			return nil, err
+		}
+		if acc != nil && verdict.TriggerSequence > 0 && (!consumed.populated() || consumed.Branch != orchestrator.ConsolidatedBranch(runRow.ID) || consumed.ExpectedHeadSHA != verdict.HeadSHA) {
+			return nil, nil
+		}
+		if _, _, err := s.previewMergeCandidateVerify(ctx, impl.ID, acc != nil, false); err != nil {
+			if errors.Is(err, run.ErrFixupNotApplicable) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		out.Note = "The newest merge-candidate verdict for " + verdict.HeadSHA + " FAILED. If the failure was infrastructure, fishhawk_rebase_run_branch rerun_failed_verify:true (with a reason) requests a verify-only pass. The verb checks the live PR and admission before voiding the failure."
 		return out, nil
 	case run.StageStatePending, run.StageStateAwaitingHostDispatch:
 	default:
 		return nil, nil
 	}
 	if consumed == nil || consumed.BaseRef == "" || consumed.Branch == "" {
-		// The failed pass's trigger is unreadable, so the base the verb's
-		// queue pre-check needs is unknown: never advertise a call the verb
-		// might refuse.
+		// Without the consumed trigger the occupied-base check has no
+		// recorded branch and base to use.
 		return nil, nil
 	}
 	p := mergeCandidateVerifyParams{Branch: consumed.Branch, BaseRef: consumed.BaseRef, HeadSHA: verdict.HeadSHA, Cause: verdict.Cause}
-	q, refusal, err := s.queuedMergeCandidateFixupFor(ctx, runRow, impl, p, rebaseOperatorActor(ctx))
+	q, refusal, err := s.queuedMergeCandidateFixupPreview(ctx, runRow, impl, p, rebaseOperatorActor(ctx))
 	if err != nil || refusal != "" || q == nil {
 		return nil, err
 	}
 	out.QueuedFixupStageID = impl.ID.String()
 	out.QueuedFixupSequence = q.Trigger.Sequence
-	out.Note = "the newest merge-candidate verdict for " + verdict.HeadSHA + " FAILED and its ADR-090 D6 fix-up is queued, never dispatched; if the failure was infrastructure, not the change, fishhawk_rebase_run_branch rerun_failed_verify:true (with a reason) supersedes that fix-up IN PLACE with a verify-only pass and refunds its fix-up pass (the stage keeps its place). Advisory: the verb re-reads the live PR head and re-checks eligibility under the stage's admission fence."
+	out.Note = "the newest merge-candidate verdict for " + verdict.HeadSHA + " FAILED and its ADR-090 D6 fix-up is queued, never dispatched; if the failure was infrastructure, not the change, fishhawk_rebase_run_branch rerun_failed_verify:true (with a reason) supersedes that fix-up IN PLACE with a verify-only pass and refunds its fix-up pass (the stage keeps its place). Advisory: the verb re-checks eligibility under admission and can refuse before the marker or void."
 	return out, nil
 }
 

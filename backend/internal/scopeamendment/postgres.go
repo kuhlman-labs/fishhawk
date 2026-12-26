@@ -29,11 +29,26 @@ type postgresRepo struct {
 func NewPostgresRepository(pool *pgxpool.Pool) Repository {
 	return &postgresRepo{
 		pool: pool,
-		now:  func() time.Time { return time.Now().UTC() },
+		now:  utcNow,
 	}
 }
 
+func utcNow() time.Time { return time.Now().UTC() }
+
 func (r *postgresRepo) Create(ctx context.Context, p CreateParams) (*Amendment, error) {
+	return create(ctx, amendmentdb.New(r.pool), p)
+}
+
+// CreateTx creates a pending amendment on tx.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func CreateTx(ctx context.Context, tx pgx.Tx, p CreateParams) (*Amendment, error) {
+	if tx == nil {
+		return nil, errors.New("scopeamendment: create: a transaction is required")
+	}
+	return create(ctx, amendmentdb.New(tx), p)
+}
+
+func create(ctx context.Context, q *amendmentdb.Queries, p CreateParams) (*Amendment, error) {
 	if p.RunID == uuid.Nil {
 		return nil, errors.New("scopeamendment: run_id required")
 	}
@@ -48,7 +63,6 @@ func (r *postgresRepo) Create(ctx context.Context, p CreateParams) (*Amendment, 
 	if err != nil {
 		return nil, fmt.Errorf("scopeamendment: marshal paths: %w", err)
 	}
-	q := amendmentdb.New(r.pool)
 	row, err := q.CreateScopeAmendment(ctx, amendmentdb.CreateScopeAmendmentParams{
 		ID:      uuid.New(),
 		RunID:   p.RunID,
@@ -63,7 +77,19 @@ func (r *postgresRepo) Create(ctx context.Context, p CreateParams) (*Amendment, 
 }
 
 func (r *postgresRepo) GetByID(ctx context.Context, id uuid.UUID) (*Amendment, error) {
-	q := amendmentdb.New(r.pool)
+	return getByID(ctx, amendmentdb.New(r.pool), id)
+}
+
+// GetByIDTx reads an amendment in any state on tx.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func GetByIDTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Amendment, error) {
+	if tx == nil {
+		return nil, errors.New("scopeamendment: get: a transaction is required")
+	}
+	return getByID(ctx, amendmentdb.New(tx), id)
+}
+
+func getByID(ctx context.Context, q *amendmentdb.Queries, id uuid.UUID) (*Amendment, error) {
 	row, err := q.GetScopeAmendmentByID(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -75,7 +101,19 @@ func (r *postgresRepo) GetByID(ctx context.Context, id uuid.UUID) (*Amendment, e
 }
 
 func (r *postgresRepo) ListByRun(ctx context.Context, runID uuid.UUID) ([]*Amendment, error) {
-	q := amendmentdb.New(r.pool)
+	return listByRun(ctx, amendmentdb.New(r.pool), runID)
+}
+
+// ListByRunTx lists all requests in request time and ID order on tx.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func ListByRunTx(ctx context.Context, tx pgx.Tx, runID uuid.UUID) ([]*Amendment, error) {
+	if tx == nil {
+		return nil, errors.New("scopeamendment: list: a transaction is required")
+	}
+	return listByRun(ctx, amendmentdb.New(tx), runID)
+}
+
+func listByRun(ctx context.Context, q *amendmentdb.Queries, runID uuid.UUID) ([]*Amendment, error) {
 	rows, err := q.ListScopeAmendmentsByRun(ctx, runID)
 	if err != nil {
 		return nil, fmt.Errorf("scopeamendment: list: %w", err)
@@ -101,11 +139,23 @@ func (r *postgresRepo) CountByStage(ctx context.Context, stageID uuid.UUID) (int
 }
 
 func (r *postgresRepo) Decide(ctx context.Context, p DecideParams) (*Amendment, error) {
+	return decide(ctx, amendmentdb.New(r.pool), p, r.now)
+}
+
+// DecideTx decides a pending request and classifies conflicts on tx.
+// The caller owns postgres.SetTenant before use, commit and rollback.
+func DecideTx(ctx context.Context, tx pgx.Tx, p DecideParams) (*Amendment, error) {
+	if tx == nil {
+		return nil, errors.New("scopeamendment: decide: a transaction is required")
+	}
+	return decide(ctx, amendmentdb.New(tx), p, utcNow)
+}
+
+func decide(ctx context.Context, q *amendmentdb.Queries, p DecideParams, now func() time.Time) (*Amendment, error) {
 	if p.Status != StatusApproved && p.Status != StatusDenied {
 		return nil, fmt.Errorf("scopeamendment: decision status must be %q or %q, got %q",
 			StatusApproved, StatusDenied, p.Status)
 	}
-	q := amendmentdb.New(r.pool)
 	reason := p.Reason
 	decidedBy := p.DecidedBy
 	row, err := q.DecideScopeAmendment(ctx, amendmentdb.DecideScopeAmendmentParams{
@@ -113,14 +163,14 @@ func (r *postgresRepo) Decide(ctx context.Context, p DecideParams) (*Amendment, 
 		Status:         string(p.Status),
 		DecisionReason: &reason,
 		DecidedBy:      &decidedBy,
-		DecidedAt:      pgtype.Timestamptz{Time: r.now(), Valid: true},
+		DecidedAt:      pgtype.Timestamptz{Time: now(), Valid: true},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		// The pending-only WHERE matched nothing: the row lapsed
 		// undecided (#4127), is already decided, or never existed.
 		// Disambiguate with a plain read so handlers can map 409
 		// amendment_lapsed vs 409 already-decided vs 404.
-		existing, gerr := r.GetByID(ctx, p.ID)
+		existing, gerr := getByID(ctx, q, p.ID)
 		if gerr != nil {
 			return nil, ErrNotFound
 		}

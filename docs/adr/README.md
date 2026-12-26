@@ -207,13 +207,14 @@ characters cut to its first 99 plus `…` at render time (`adr-index-lines-v2`,
 line: the framing states the `docs/adr/<NNN>-<slug>.md` convention instead, and
 each record's path stays in this file. The stored title here and in the record
 is unchanged. It is that
-rendering, not the committed file, that must fit the 32,768-byte (32 KiB)
-decision-record index cap; `TestAssemble_ShippedIndex_RenderingFitsCap` (and
+rendering, not the committed file, that must fit the 49,152-byte (48 KiB)
+decision-record index budget, 1.5x the 32 KiB resolver cap (#6280);
+`TestAssemble_ShippedIndex_RenderingFitsCap` (and
 `TestShippedIndex_WithinInjectionCap`) in `backend/internal/decisionrecord`
 fail the change whose record makes it overflow, and
 `TestAssemble_ShippedIndex_HeadroomFloor` fails the change that leaves less
 than 10 of the largest rendered line of headroom — the signal to tier the
-index or raise the cap, an operator decision. Measured 2026-10-23: 113 records
+index or raise the budget, an operator decision. Measured 2026-10-23: 113 records
 render to 24,200 bytes (27,143 uncapped), leaving 8,568 bytes, about 21 more
 at the largest current line (405 bytes). Measured 2026-11-04 under v3: 136
 records (to ADR-139) render to 22,372 bytes, about 30 more lines of headroom. The gate compares the
@@ -226,6 +227,72 @@ scripts/check-adr --write-index
 ```
 
 which refuses (exit 1, writes nothing) while any record check fails.
+
+## Topic map (`topics.json`, ADR-120 D2)
+
+The optional [topic map](../spec/adr-topics-v1.md) lives beside the declared
+`index.json`. It groups record ids under named topics with path globs and
+lists standing records separately. This repository has no `topics.json`
+today. Absence means no topics, the product default.
+
+When the file exists, `scripts/check-adr` validates its shape, globs and
+references against the index. [ADR-120 D2](120-decision-record-scaling.md)
+also requires each record from ADR-121 onward to belong to a topic or declare
+non-empty `applies_to`. The standing list alone does not provide coverage.
+
+The Captain approves the vocabulary, assignments and standing list. Adding
+the file changes no reviewer prompt until the
+[#5033](https://github.com/kuhlman-labs/fishhawk/issues/5033) integration
+with [#5032](https://github.com/kuhlman-labs/fishhawk/issues/5032).
+
+## Records table check
+
+`scripts/check-adr` compares the [Records](#records) table with `index.json`
+by default, including during `scripts/test verify`. With an explicit directory,
+use `scripts/check-adr --records-table ADR_DIR` to include the table. A record
+or index violation stops the comparison. In table mode the gate prints
+`Records table was not compared` on stderr and emits no table diagnostics.
+
+Exactly one line must read `## Records`. The section ends at the next level-1
+or level-2 heading or at EOF. Start with the exact header and delimiter shown
+below, allowing only empty lines before the header. Every subsequent line is
+a row until the first empty line or the section ends. After that empty line,
+only empty lines may follow within the section. Use LF endings. A CR from a
+CRLF row remains part of the row and makes it invalid.
+
+```markdown
+| ID | Title | Status | Issue |
+|---|---|---|---|
+| [ADR-999](999-example.md) | Alpha \| beta | `accepted` | [#1](https://example.invalid/issues/1) |
+```
+
+Put the outer pipes at the line edges and exactly one space on each side of
+each non-empty cell. Link the ID to the record filename and put the status
+in backticks. The gate checks only the shape of the Issue link (a positive
+`#N` with no leading zero and an HTTPS target). It ignores row order.
+
+Spell the exact indexed title on one line, without trimming or normalizing it.
+Use `\e` for an empty title. For each character, write a literal backslash as
+`\\` and a pipe as `\|`. Keep interior ASCII spaces. Encode all other
+whitespace (including a space in the first or last position), C0 and C1
+controls, DEL and lone surrogates as `\u` followed by four lowercase hex
+digits. Copy all remaining characters unchanged. A line feed becomes
+`\u000a`, while the literal text `\u000a` becomes `\\u000a`.
+
+The key is `docs/adr/` plus the ID link target. Fix table violations in
+`README.md` to match the generated index. Never hand-edit `index.json`.
+
+- `C-table` flags a missing README, malformed section or row, or duplicate path.
+- `C-table-missing` means an index entry has no canonical row.
+- `C-table-extra` means a row has no index entry. A mistyped target can cause
+  both an extra row and a missing row.
+- `C-table-stale` reports each difference in ID link text, escaped title or status.
+
+`--write-index` generates the index from the records without opening
+`README.md`. In `scripts/test-adr`, h61a checks that a disagreeing row stays
+stale and the README bytes stay unchanged. h61b checks that the writer
+succeeds within the timeout with a FIFO at that path. It cannot rule out
+an ignored nonblocking open.
 
 ## Batch plan
 
@@ -285,7 +352,9 @@ one, never in batches:
   --write-index`), adds the row under "Records" below and, when the new ADR
   states a supersession, edits the superseded record's `superseded_by` — or,
   when it states an amendment and no supersession, the amended record's
-  `amended_by` — (front matter only) in the same change.
+  `amended_by` — (front matter only) in the same change. `scripts/check-adr`
+  compares the row with `index.json`. See
+  [Records table check](#records-table-check).
 - A record whose status the inference rule leaves `unknown` adds a bullet to
   "Status unknown" below, quoting its source verbatim.
 - Until its record lands, an ADR is read from the tracker (`gh issue list
@@ -442,6 +511,18 @@ Amendments recorded under the upkeep rule since:
 - ADR-160: `amends: [ADR-086]`. ADR-086 gains `amended_by: [ADR-160]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-160 replaces ADR-086 D4 and its rejection of option C: an acceptance stage declares its provisioner argv in the workflow spec (`target.provision`), fishhawkd holds the per-repository entitlement, each runner states whether it executes spec-declared provisioners, and both host-environment families are deprecated. It reverses #1953's command-source restriction.
 - ADR-161: `amends: [ADR-063, ADR-154]`. ADR-063 and ADR-154 gain `amended_by: [ADR-161]` and keep `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-161 gives every configuration value one owner, classified by authority: tenant entitlement in server-held account policy, runner supply in the runner's launcher configuration, repository demand in `.fishhawk/`, and server configuration in fishhawkd flags and environment. The amendments: ADR-154 D1's owner split now covers every configuration value (D3 unchanged), and ADR-063 #2136's `FISHHAWK_GATE_IMAGE` precedence rung becomes a deprecated fallback.
 - ADR-162: `amends: [ADR-050]`. ADR-050 gains `amended_by: [ADR-162]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-162 establishes the Google Antigravity (`agy`) coding harness contract: unified `"antigravity"` identity, stdin `stream-json` prompt transport, `GEMINI_API_KEY` + local login posture (keeping `GOOGLE_*` denied), `GEMINI.md`/`.agent`/`_agents`/`_agent` instruction-path protection, and measured backend reviewer confinement. The amendment to ADR-050: acceptance-stage credential isolation recognizes `GEMINI_API_KEY` for `antigravity`, and `egressproxy.DefaultModelHosts` admits `generativelanguage.googleapis.com`.
+- ADR-163: `amends: [ADR-080]`. ADR-080 gains `amended_by: [ADR-163]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-163 replaces ADR-080's per-seat alpha exit with six responsibilities demonstrated on this repository and one other, plus a fresh-operator recovery test at three interruption points; seats outside the responsibilities are built but are not exit criteria, and alpha claims no verified human presence.
+- ADR-164: `amends: [ADR-037, ADR-077]`. ADR-037 and ADR-077 gain `amended_by: [ADR-164]` and keep `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-164 gives run-mutating operator verbs idempotency receipts with a spawn claim fenced by admission, and adds one revision-bound situation read per run with a single freshness rule.
+- ADR-165: no edge added (`amends: []`). ADR-165 lets a working agent report that the approved plan is wrong, with evidence, through a server-validated `plan_defect` record, parks the stage for an atomic decision, and binds scope amendments to their plan revision.
+- ADR-166: `amends: [ADR-049, ADR-159]`. ADR-049 and ADR-159 gain `amended_by: [ADR-166]` and keep `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-166 settles a behaviour choice by one example through a server-raised ADR-159 request, requires acceptance to reject the excluded outcome, and gates every merge path on an undemonstrated settled criterion.
+- ADR-167: no edge added (`amends: []`). ADR-167 records a context manifest for each served stage prompt and shows capped hazard notes for touched paths to the driver and the captain only; delivery into a stage agent's prompt is a Direction.
+- ADR-168: `amends: [ADR-155]`. ADR-155 gains `amended_by: [ADR-168]` and keeps `status: accepted` (from its record-metadata line, ADR-113 D3). ADR-168 projects MCP `tools/list` to the tools a caller may call and moves the lookout seat's `first_officer` identifiers to `lookout` in three releases (R1 accept, R2 emit, R3 refuse).
+- ADR-172 amends ADR-050. The reciprocal link preserves ADR-050 as accepted and narrows the new model destination to opted-in local Codex acceptance.
+- ADR-174 amends ADR-007 with an optional bounded, redacted child PR handoff in the signed stage trace. ADR-007 gains the reciprocal amendment link and remains accepted.
+- ADR-173 amends ADR-090 D3 and D8, binding recovered depth-one verification to its trigger and dispatch. ADR-090 gains the reciprocal amendment link and remains accepted.
+- ADR-175 amends ADR-164 D1: a retained recovery receipt and a legacy binding conflict for the same repository and key. ADR-164 gains the reciprocal amendment link and remains accepted.
+- ADR-177 amends ADR-164 D1 retention timing: unkeyed or refused receipts become eligible after 720 continuous terminal hours of the target run, including equality; a retained key stays occupied through deletion commit. ADR-164 remains accepted.
+- ADR-178 amends ADR-177’s cutover timeout outcome. ADR-177 remains accepted; both strict deadlines govern cancellation and admission, and proof of timely installation is necessary but insufficient for activation.
 - ADR-090 and ADR-124: no edge added. ADR-090's in-body "Amendment A3: a decomposition child's runner gate is a scoped slice gate, and the fan-in pass is its full verify" and ADR-124's in-body "Amendment A1: a second, weaker consumer" (decided by the Captain 2026-11-21 on #5498, recorded with #5498; final text confirmed by the first officer before #5520 merges, on the Captain's 2026-11-22 confirmation of the D5 and scope positions) are part of the bodies. A3 narrows ADR-124 D3 and D5 for the slice-gate consumer only. No `amends` edge is recorded, because one would make selection follow ADR-090's supersession links from ADR-124 into superseded records, so `index.json` is unchanged. The #4170 and #4754 tracker bodies do not yet carry A3 and A1, so the records are not verbatim transcriptions until those bodies are updated.
 - ADR-090: no edge added. Its A3.7 "The ADR-063 boundary" is amended in-body (decided by the Captain 2026-11-23 as option 1 on #5524, recorded with #5524; final text confirmed by the first officer before that change merges). On the container gate path under a non-hosted profile the slice gate's reach load runs inside the gate image instead of widening. The host load, the hosted-profile refusal and ADR-149 D3's refusal of host paths for charter work are unchanged, and no other record is edited. It changes no front-matter field, so `index.json` is unchanged. The #4170 tracker body does not yet carry the amended A3.7, so the record is not a verbatim transcription until that body is updated.
 - ADR-051: its tracker body gained "## Amendment (2026-10-16)", an in-place amendment of its own text, so the body is re-transcribed and no `amends`/`amended_by` edge is added.
@@ -627,7 +708,7 @@ ADR-079, ADR-080, ADR-088, ADR-089, ADR-090, ADR-091 → no edge.
 | [ADR-103](103-adversarial-security-probe.md) | Adversarial security probe: a scheduled acceptance-stage variant drives a disposable target under ADR-050 containment, emits a runner-replayed security_probe artifact, and files findings through a captain gate on a confidential channel (amends ADR-050) | `accepted` | [#4518](https://github.com/kuhlman-labs/fishhawk/issues/4518) |
 | [ADR-104](104-host-dispatcher.md) | Host dispatcher: a host-side, dispatch-only process spawns the parked local stages of auto-started campaign runs | `accepted` | [#4524](https://github.com/kuhlman-labs/fishhawk/issues/4524) |
 | [ADR-105](105-repository-identity-forge-id.md) | Repository identity keyed on the forge's immutable repository id; names resolve through a time-bounded history; an owner change re-establishes trust (amends ADR-057, ADR-061) | `accepted` | [#4550](https://github.com/kuhlman-labs/fishhawk/issues/4550) |
-| [ADR-106](106-run-bound-subject-filtered-audit-read.md) | Run-bound agent tokens get a subject-filtered audit read: how cross-run audit categories are withheld | `accepted` | [#4575](https://github.com/kuhlman-labs/fishhawk/issues/4575) |
+| [ADR-106](106-run-bound-subject-filtered-audit-read.md) | Audit read access control: category withholding and run-reference projection | `accepted` | [#4575](https://github.com/kuhlman-labs/fishhawk/issues/4575) |
 | [ADR-107](107-split-stage-timeout-agent-and-gate-budgets.md) | Amend ADR-025: split the stage timeout into an agent budget and a project-derived verify-gate budget | `accepted` | [#4581](https://github.com/kuhlman-labs/fishhawk/issues/4581) |
 | [ADR-108](108-shared-postgres-lock-holder-budget.md) | Shared Postgres lock-holder budget: one pool-wide pglock budget with reserved headroom and enforced no-nesting for every connection-holding advisory-lock helper | `accepted` | [#4594](https://github.com/kuhlman-labs/fishhawk/issues/4594) |
 | [ADR-109](109-merge-queue-owns-the-merge.md) | Amend ADR-093 D1: the merge queue owns the merge — one database-enforced per-run dispatch ledger across inline, delegated and queue merges, plus the admission-epoch CAS protocol | `accepted` | [#4601](https://github.com/kuhlman-labs/fishhawk/issues/4601) |
@@ -683,6 +764,19 @@ ADR-079, ADR-080, ADR-088, ADR-089, ADR-090, ADR-091 → no edge.
 | [ADR-160](160-spec-declared-acceptance-provisioners.md) | Spec-declared acceptance provisioners, with server entitlement and runner supply | `accepted` | [#5986](https://github.com/kuhlman-labs/fishhawk/issues/5986) |
 | [ADR-161](161-configuration-ownership.md) | Configuration ownership: repository demand in the spec, runner supply, tenant entitlement | `accepted` | [#5994](https://github.com/kuhlman-labs/fishhawk/issues/5994) |
 | [ADR-162](162-antigravity-harness.md) | Antigravity (agy) harness: identity, credentials, confinement and instruction paths | `accepted` | [#6089](https://github.com/kuhlman-labs/fishhawk/issues/6089) |
+| [ADR-163](163-alpha-exit-responsibilities-and-recovery-test.md) | Alpha exits on six demonstrated responsibilities and a fresh-operator recovery test, not seats | `accepted` | [#6219](https://github.com/kuhlman-labs/fishhawk/issues/6219) |
+| [ADR-164](164-operator-action-receipts-and-situation-read.md) | Operator actions carry receipts, and one revision-bound read says what is true now | `accepted` | [#6220](https://github.com/kuhlman-labs/fishhawk/issues/6220) |
+| [ADR-165](165-plan-defect-reports.md) | A working agent can report that the approved plan is wrong, with evidence | `accepted` | [#6221](https://github.com/kuhlman-labs/fishhawk/issues/6221) |
+| [ADR-166](166-behaviour-choices-settled-by-example.md) | A behaviour choice is settled by one example; acceptance must show it rejects the wrong behaviour | `accepted` | [#6222](https://github.com/kuhlman-labs/fishhawk/issues/6222) |
+| [ADR-167](167-stage-prompt-context-manifest-and-hazard-notes.md) | Stage prompts carry a context manifest; the driver sees capped hazard notes for touched paths | `accepted` | [#6223](https://github.com/kuhlman-labs/fishhawk/issues/6223) |
+| [ADR-168](168-projected-tool-lists-and-lookout-identifiers.md) | MCP lists only the tools a caller may call, and the lookout's identifiers move to lookout | `accepted` | [#6224](https://github.com/kuhlman-labs/fishhawk/issues/6224) |
+| [ADR-172](172-codex-acceptance-login.md) | Allow opt-in ChatGPT login for Codex acceptance on the runner host | `accepted` | [#6373](https://github.com/kuhlman-labs/fishhawk/issues/6373) |
+| [ADR-173](173-merge-candidate-recovery.md) | Bind recovered merge-candidate verification to its trigger | `accepted` | [#6412](https://github.com/kuhlman-labs/fishhawk/issues/6412) |
+| [ADR-174](174-child-pr-handoff.md) | Keep a bounded, redacted child PR handoff in the signed stage trace | `accepted` | [#6422](https://github.com/kuhlman-labs/fishhawk/issues/6422) |
+| [ADR-175](175-repository-start-keys-and-account-receipts.md) | Define how repository start keys and account receipts interact | `accepted` | [#6436](https://github.com/kuhlman-labs/fishhawk/issues/6436) |
+| [ADR-176](176-recovery-receipt-writer-compatibility.md) | Prove writer compatibility before activating recovery receipts | `accepted` | [#6454](https://github.com/kuhlman-labs/fishhawk/issues/6454) |
+| [ADR-177](177-receipt-retention-clock-and-database-privileges.md) | Define the receipt retention clock and database privileges | `accepted` | [#6461](https://github.com/kuhlman-labs/fishhawk/issues/6461) |
+| [ADR-178](178-receipt-cutover-timeouts.md) | Handle receipt cutover timeouts when commit may be irreversible | `accepted` | [#6470](https://github.com/kuhlman-labs/fishhawk/issues/6470) |
 
 ## Status unknown — needs captain confirmation
 

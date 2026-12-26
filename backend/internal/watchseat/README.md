@@ -87,6 +87,9 @@ the mux.
 | `POST /v0/runs/{run_id}/dispatch-hold` | `hold_dispatch` | live | `run_path` |
 | `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | live | `payload` |
 | `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | live | `run_path` |
+| `GET /v0/all-stop` | `all_stop` | pending | `payload` |
+| `POST /v0/all-stop/engage` | `all_stop` | pending | `payload` |
+| `POST /v0/all-stop/release` | `all_stop` | pending | `payload` |
 | `POST /v0/specialist-jobs` | `verification_jobs` | pending | `payload` |
 
 - **Status.** The dispatch-hold entry is live since E116.5 (#5714): its
@@ -102,7 +105,12 @@ the mux.
   repository (403 `watch_repository_mismatch`). `pending` entries are the
   existing routes of grant verbs that later E116 items ship. They are refused `watch_verb_unavailable` for every
   seat until that item flips the entry live together with its handler
-  guardrails.
+  guardrails. The three all-stop entries are pending since #6185, which
+  ships their handlers' watch arm (bounded engage, generation-bound
+  release, the decision-point notice audience:
+  `backend/internal/server/repository_all_stop_watch.go`); #6186 flips them
+  live with the charter-lease ordering, the captain page and the expiry
+  sweep.
 - **Binding.** `run_path`: the `{run_id}` run must be in the seat's account
   and repository. `repository_query`: the `repository` query parameter must
   equal the seat's repository. `repository_path` (#5845): the `{owner}` and
@@ -115,7 +123,9 @@ the mux.
   resolves the target itself (the body's anchor, the stored row, or the
   stage's run), so the entry may flip live only with a handler-side
   repository check. The crew-message send is bound by `authorizeWatchSend`
-  and the read-one by `authorizeCrewRead`'s watch arm; the crew list's
+  and the read-one by `authorizeCrewRead`'s watch arm; the three all-stop
+  routes by `watchAllStopRepoBound`, which refuses a `repo` (query or body)
+  other than the seat's own 403 `watch_repository_mismatch`; the crew list's
   `repository_query` binding is also its anchor filter, so the watch lists
   only its own repository anchor.
 - **No query widening.** A live read is bound to its run, not just its path.
@@ -148,6 +158,7 @@ table is a reviewed contract change: update both pins and this README.
 | `fishhawk_hold_dispatch` | `hold_dispatch` | live |
 | `fishhawk_promote_queued_stage` | `promotion` | live |
 | `fishhawk_promote_merge_queue_entry` | `promotion` | live |
+| `fishhawk_all_stop` | `all_stop` | pending |
 
 A tool is live only if every REST route it dials is a live route entry.
 `fishhawk_list_audit` dials only `GET /v0/runs/{run_id}/audit`;
@@ -156,6 +167,11 @@ A tool is live only if every REST route it dials is a live route entry.
 /v0/runs/{run_id}/merge-queue/promote`; `fishhawk_promote_queued_stage`
 dials `POST /v0/stages/{stage_id}/concurrency/promote` and, for its next
 action, `GET /v0/runs/{run_id}/stages` (#6019).
+`fishhawk_all_stop` dials only `GET /v0/all-stop`, `POST
+/v0/all-stop/engage` and `POST /v0/all-stop/release`; it is pending with
+those three routes (#6185), so `/mcp` refuses it `watch_verb_unavailable` to
+a seat holding `all_stop` (`watch_grant_not_held` without it) until #6186
+flips the tool and the routes live together.
 `fishhawk_get_watch_status` dials `GET /v0/repos/{owner}/{name}/watch-status`
 and `fishhawk_await_watch_events` dials `.../watch-events` (#5845).
 `fishhawk_send_crew_message` dials `POST /v0/crew-messages`, and

@@ -45,6 +45,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/scopeamendment"
 )
 
 // watchClearanceStatusResolveCap bounds the runs resolved per read and
@@ -308,29 +309,43 @@ func watchClearanceStatusSort(sec *watchClearanceStatusSection) {
 // and watchHoldLineageRoot touch only s.cfg, so they run UNCHANGED on it.
 //
 // ID PROVENANCE. Every id the resolver reads by comes from a confined source:
-// AuditRepo.ListForRunByCategory and ScopeAmendmentRepo.ListByRun receive
-// only the scanned run's own id (a visible row listLiveRuns admitted);
-// ListCampaignItemsForRun is reached only for the scanned run or an ancestor
-// the confined GetRun returned; every link-following read (GetRun,
-// ListStagesForRun and ListForStage on a stage those listed) is confined to
-// the caller's visibility (accountVisible and this repository) and refused
-// with errClearanceScopeUnresolved otherwise; GetStage reads a stage id from
-// the scanned run's own approval row, its result is refused unless the stage
-// belongs to the scanned run or a confined ancestor OF THAT RUN (the admitted
-// set is per scanned run: scan empties it, so an ancestor an earlier run's
-// walk reached never admits a later run's approval stage), and it yields only
-// a plan/not-plan bit.
+// AuditRepo.ListForRunByCategory receives the scanned run's own id
+// (approval_submitted and stage_fixup_triggered, a visible row listLiveRuns
+// admitted) and an inheriting parent's id (approval_submitted only, after the
+// confined GetRun admitted it and clearanceInheritedRun accepted it);
+// ScopeAmendmentRepo.ListByRun receives the scanned run's id and, for a
+// scanned fan-out parent, each child's id only after the confined GetRun
+// admitted it and clearanceInheritedRun accepted it; RunRepo.ListRuns (a
+// pass-through) is called only with DecomposedFrom = the scanned run's id and
+// only the listed ids are used, each re-read through the confined GetRun
+// (which admits the child to the per-scan set; the resolver issues no
+// GetStage for a child); ListCampaignItemsForRun is reached only for the
+// scanned run or an ancestor the confined GetRun returned; every
+// link-following read (GetRun, ListStagesForRun and ListForStage on a stage
+// those listed) is confined to the caller's visibility (accountVisible and
+// this repository) and refused with errClearanceScopeUnresolved otherwise;
+// GetStage reads a stage id from the scanned run's or an admitted parent's
+// approval row, its result is refused unless the stage belongs to the scanned
+// run or a confined ancestor OF THAT RUN (the admitted set is per scanned run:
+// scan empties it, so an ancestor an earlier run's walk reached never admits a
+// later run's approval stage), and it yields only a plan/not-plan bit.
 //
-// MEMO. GetRun and ListStagesForRun are memoized per run id and ListForStage
-// per stage id for the composition, SUCCESS AND FAILURE (a refusal, a store
-// error and the budget error are all cached), so a failed read is issued at
-// most once per composition. Nothing is cached across requests.
+// MEMO. GetRun and ListStagesForRun are memoized per run id, ListForStage per
+// stage id and ScopeAmendmentRepo.ListByRun per run id for the composition,
+// SUCCESS AND FAILURE (a refusal, a store error and the budget error are all
+// cached), so a failed read is issued at most once per composition and a
+// fan-out child that is also scanned has its amendments read once. Nothing is
+// cached across requests.
 func (c *watchComposer) watchClearanceStatusReader(budget int) (*Server, *watchClearanceStatusRunReads) {
 	reads := &watchClearanceStatusRunReads{Repository: c.s.cfg.RunRepo, c: c,
 		runs: map[uuid.UUID]watchClearanceStatusRunMemo{}, stages: map[uuid.UUID]watchClearanceStatusStagesMemo{},
 		ancestors: map[uuid.UUID]bool{}, stageRun: map[uuid.UUID]uuid.UUID{}}
 	cfg := c.s.cfg
 	cfg.RunRepo = reads
+	if cfg.ScopeAmendmentRepo != nil {
+		cfg.ScopeAmendmentRepo = &watchClearanceStatusAmendmentReads{Repository: cfg.ScopeAmendmentRepo,
+			memo: map[uuid.UUID]watchClearanceStatusAmendmentMemo{}}
+	}
 	if cfg.ArtifactRepo != nil {
 		cfg.ArtifactRepo = &watchClearanceStatusArtifactReads{Repository: cfg.ArtifactRepo, runs: reads,
 			memo: map[uuid.UUID]watchClearanceStatusArtifactMemo{}, budget: budget}
@@ -351,6 +366,30 @@ type watchClearanceStatusStagesMemo struct {
 type watchClearanceStatusArtifactMemo struct {
 	arts []*artifact.Artifact
 	err  error
+}
+
+type watchClearanceStatusAmendmentMemo struct {
+	items []*scopeamendment.Amendment
+	err   error
+}
+
+// watchClearanceStatusAmendmentReads memoizes ScopeAmendmentRepo.ListByRun per
+// run id for the composition (#6192 condition 7): a scanned run and a scanned
+// fan-out parent's read of the same child share one store read. Methods it
+// does not override pass through; the resolver calls only ListByRun.
+type watchClearanceStatusAmendmentReads struct {
+	scopeamendment.Repository
+	memo map[uuid.UUID]watchClearanceStatusAmendmentMemo
+}
+
+// ListByRun reads a run's amendments once per composition.
+func (a *watchClearanceStatusAmendmentReads) ListByRun(ctx context.Context, runID uuid.UUID) ([]*scopeamendment.Amendment, error) {
+	if m, ok := a.memo[runID]; ok {
+		return m.items, m.err
+	}
+	items, err := a.Repository.ListByRun(ctx, runID)
+	a.memo[runID] = watchClearanceStatusAmendmentMemo{items: items, err: err}
+	return items, err
 }
 
 // watchClearanceStatusRunReads is the reader's confined, memoized run

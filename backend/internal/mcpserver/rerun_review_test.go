@@ -147,6 +147,31 @@ func TestRerunReview_BadUUIDRefusedLocally(t *testing.T) {
 // tool error carrying the backend code and details verbatim — never a false
 // success — plus the remedy hint for the codes that have one.
 func TestRerunReview_RefusalsSurfaceVerbatimWithHint(t *testing.T) {
+	description := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_rerun_review")), " ")
+	for state, hints := range map[string][]string{
+		"failed":     {"rerun_failed_verify", "infrastructure", "reason", "non-agent operator credential", "operator_concern", "budget"},
+		"in_flight":  {"may have started", "await", "pass"},
+		"unverified": {"plain confirmed", "fishhawk_rebase_run_branch"},
+		"unreadable": {"retry the read"},
+		"passed":     {"Advance", "fishhawk_rebase_run_branch"},
+	} {
+		t.Run(state, func(t *testing.T) {
+			detail := `"merge_candidate_state":"` + state + `","reason":"fanin_verify_held"`
+			stub := &rerunReviewStub{status: 502, body: `{"error":{"code":"review_rerun_not_started","message":"held","details":{` + detail + `}}}`}
+			_, out, err := stub.resolver(t).rerunReview(t.Context(), nil, RerunReviewInput{RunID: uuid.NewString()})
+			if err == nil || out.NextAction != nil || !strings.Contains(err.Error(), detail) || !strings.Contains(err.Error(), "review_rerun_not_started") {
+				t.Fatalf("want verbatim refusal, got %+v, %v", out, err)
+			}
+			for _, hint := range append(hints, "no round started") {
+				if !strings.Contains(err.Error(), hint) || !strings.Contains(description, hint) || !strings.Contains(description, state) {
+					t.Errorf("check shipped fishhawk_rerun_review description, remedy and docs/api/v0.{md,openapi.yaml} for %s: missing %q, error %v", state, hint, err)
+				}
+			}
+			if state != "failed" && strings.Contains(err.Error(), "fishhawk_fixup_stage") {
+				t.Errorf("spurious repair: %v", err)
+			}
+		})
+	}
 	cases := []struct {
 		status int
 		code   string
@@ -156,11 +181,9 @@ func TestRerunReview_RefusalsSurfaceVerbatimWithHint(t *testing.T) {
 		{http.StatusConflict, "no_review_round", "", "nothing to re-run"},
 		{http.StatusConflict, "review_round_in_flight", `"reason":"round_unsettled"`, "fishhawk_reconcile_reviews"},
 		{http.StatusConflict, "review_round_has_verdict", `"verdicts":1`, "needs no re-run"},
-		{http.StatusConflict, "review_rerun_ineligible", `"reason":"gating_authority"`, "fishhawk_fixup_stage on the parent implement stage"},
+		{http.StatusConflict, "review_rerun_ineligible", `"reason":"gating_authority"`, "fishhawk_rebase_run_branch"},
+		{http.StatusInternalServerError, "review_rerun_check_failed", "", "pinned workflow"},
 		{http.StatusBadGateway, "review_rerun_not_started", `"reason":"forge_compare_unavailable"`, "call fishhawk_rerun_review again"},
-		// The first-round fan-in hold (#4282): details.merge_candidate_state
-		// passes through verbatim and the hint names the await / fix-up remedy.
-		{http.StatusBadGateway, "review_rerun_not_started", `"merge_candidate_state":"failed","reason":"fanin_verify_held"`, "except fanin_verify_held"},
 		// The conflict-head arm (#4795): an arm refusal carries
 		// details.conflict_resolution_sequence and its reason-specific remedy.
 		{http.StatusConflict, "review_rerun_ineligible", `"conflict_resolution_sequence":7,"head_sha":"m1","reason":"conflict_base_unresolved"`, "fishhawk_fixup_stage on the implement stage"},

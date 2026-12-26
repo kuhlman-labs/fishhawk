@@ -4016,3 +4016,23 @@ func TestAwaitReviewDescribesFailedReviewIsNotAVerdict(t *testing.T) {
 		reviewFilingAssertRepoAgnostic(t, "fishhawk_get_run_status "+block+".status schema", status)
 	}
 }
+
+func TestAwaitReview_CampaignAmendmentMidPoll(t *testing.T) {
+	withAmendment(t, "review", campaignMidPoll)
+}
+
+func TestAwaitReview_AmendmentRearm(t *testing.T) {
+	withAmendment(t, "review", amendmentRearm)
+}
+
+func TestAwaitReview_AmendmentPrecedence(t *testing.T) {
+	for _, mode := range []string{"complete", "failed", "skipped", "none", "stranded", "campaign", "workspace", "extra_error", "extra_late"} {
+		t.Run(mode, func(t *testing.T) {
+			withAmendment(t, "review", func(f *amendmentFixture) { amendmentPrecedence(f, mode) })
+		})
+	}
+}
+
+func TestAwaitReview_AmendmentNestedTimeout(t *testing.T) {
+	withAmendment(t, "review", func(f *amendmentFixture) { nestedAmendment(f, false, "stall") })
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -176,10 +177,7 @@ func TestReleaseVerifyHeadRef(t *testing.T) {
 	}
 }
 
-// TestVerifyHeadNotAgentPass: only a head whose committed tree is the FIRST
-// committed verify's tree, with no scope fold, may be pinned. Two distinct
-// commits sharing one tree (a no-op fix iteration's re-commit) stay pinnable; a
-// changed tree, a fold, or a tree that cannot be resolved (fail CLOSED) is not.
+// Compare committed trees independently of any reverify veto.
 func TestVerifyHeadNotAgentPass(t *testing.T) {
 	repo, runGit := compileGateRepo(t)
 	mustWrite(t, filepath.Join(repo, "a.go"), "package a\n")
@@ -196,22 +194,114 @@ func TestVerifyHeadNotAgentPass(t *testing.T) {
 	const missing1, missing2 = "1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222"
 
 	cases := []struct {
-		name        string
-		events      []agent.Event
-		scopeFolded bool
-		want        string
+		name   string
+		events []agent.Event
+		want   string
 	}{
-		{"single_head", []agent.Event{verifyRunAt(agentPass)}, false, ""},
-		{"no_heads", nil, false, ""},
-		{"distinct_commit_same_tree", []agent.Event{verifyRunAt(agentPass), verifyRunAt(sameTree)}, false, ""},
-		{"tree_changed", []agent.Event{verifyRunAt(agentPass), verifyRunAt(changed)}, false, "tree_changed_after_agent_pass"},
-		{"scope_folded", []agent.Event{verifyRunAt(agentPass)}, true, "scope_amendment_folded"},
-		{"unresolvable_fails_closed", []agent.Event{verifyRunAt(missing1), verifyRunAt(missing2)}, false, "verify_tree_unresolvable"},
+		{"single_head", []agent.Event{verifyRunAt(agentPass)}, ""},
+		{"no_heads", nil, ""},
+		{"distinct_commit_same_tree", []agent.Event{verifyRunAt(agentPass), verifyRunAt(sameTree)}, ""},
+		{"tree_changed", []agent.Event{verifyRunAt(agentPass), verifyRunAt(changed)}, "tree_changed_after_agent_pass"},
+		{"unresolvable_fails_closed", []agent.Event{verifyRunAt(missing1), verifyRunAt(missing2)}, "verify_tree_unresolvable"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := verifyHeadNotAgentPass(context.Background(), repo, tc.events, tc.scopeFolded); got != tc.want {
+			if got := verifyHeadNotAgentPass(context.Background(), repo, tc.events); got != tc.want {
 				t.Fatalf("verifyHeadNotAgentPass = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPinFailedVerifyHead keeps HEAD at base, with sibling WIP commits like
+// the fix loop's soft resets. Only Git can distinguish the two trees here.
+func TestPinFailedVerifyHead(t *testing.T) {
+	repo := gateFailRepo(t)
+	base := gitHead(t, repo)
+	commit := func(msg string) string {
+		cprGit(t, repo, "add", "pkg/a/a.go")
+		tree := cprGit(t, repo, "write-tree")
+		return cprGit(t, repo, "commit-tree", tree, "-p", base, "-m", msg)
+	}
+	first, same := commit("agent"), commit("no-op")
+	mustWrite(t, filepath.Join(repo, "pkg/a/a.go"), fixedSource)
+	changed := commit("fix")
+	runAt := func(head string) agent.Event {
+		return verifyRunEvent("v", head, "identical-hint", 1, "FAIL", "failed")
+	}
+	for _, tc := range []struct {
+		name                      string
+		last                      string
+		folded, plumbing, expired bool
+		skip                      string
+		fail                      string
+	}{
+		{name: "changed", last: changed},
+		{name: "replace_existing", last: changed},
+		{name: "same_tree", last: same},
+		{name: "changed_folded", last: changed, folded: true},
+		{name: "changed_plumbing_after_red", last: changed, plumbing: true},
+		{name: "changed_wait_expired", last: changed, expired: true},
+		{name: "combined", last: changed, folded: true, plumbing: true, expired: true},
+		{name: "folded", last: same, folded: true, skip: "scope_amendment_folded"},
+		{name: "plumbing_after_red", last: same, plumbing: true, skip: "plumbing_failure_after_red_verify"},
+		{name: "wait_expired", last: same, expired: true, skip: "amendment_wait_expired_after_red_verify"},
+		{name: "unresolvable", last: changed, skip: "verify_tree_unresolvable"},
+		{name: "no_head", skip: "no_verify_run_head"},
+		{name: "parentless", last: base, fail: "resolve parent"},
+		{name: "write_failure", last: changed, fail: "injected write failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config{runID: verifyFixRunID, stageID: tc.name}
+			ref := "refs/fishhawk/checkpoints/" + cfg.runID + "/" + cfg.stageID + "-verify"
+			events := []agent.Event{runAt(first), runAt(tc.last), runAt("")}
+			switch tc.name {
+			case "replace_existing":
+				cprGit(t, repo, "update-ref", ref, first)
+			case "unresolvable":
+				events[0] = runAt(strings.Repeat("1", 40))
+			case "no_head":
+				events = []agent.Event{runAt("")}
+			case "write_failure":
+				orig := checkpointGitRun
+				checkpointGitRun = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+					if len(args) > 0 && args[0] == "update-ref" {
+						return nil, errors.New("injected write failure")
+					}
+					return orig(ctx, dir, args...)
+				}
+				t.Cleanup(func() { checkpointGitRun = orig })
+			}
+			if tc.plumbing {
+				events = append(events, agent.Event{Kind: "verify_summary", Payload: agent.MakePayload(map[string]any{"outcome": "skipped"})})
+			}
+			var log strings.Builder
+			clause, candidate := pinFailedVerifyHead(t.Context(), cfg, repo, events, tc.folded, tc.expired, &log)
+			target, exists := refTarget(repo, ref)
+			switch {
+			case tc.skip != "" || tc.fail != "":
+				if exists || clause != "" || candidate != nil {
+					t.Errorf("unexpected ref=%q clause=%q candidate=%+v", target, clause, candidate)
+				}
+				if tc.skip != "" && (!strings.Contains(log.String(), `"event":"verify_head_pin_skipped"`) || !strings.Contains(log.String(), `"reason":"`+tc.skip+`"`)) {
+					t.Errorf("want skip %s, got %s", tc.skip, log.String())
+				}
+				if tc.fail != "" && (!strings.Contains(log.String(), `"event":"verify_head_pin_failed"`) || !strings.Contains(log.String(), tc.fail)) {
+					t.Errorf("want pin failure %s, got %s", tc.fail, log.String())
+				}
+			case tc.last == same:
+				if target != same || clause != "; verified head "+same+" pinned at "+ref || candidate == nil ||
+					candidate.headSHA != same || candidate.baseSHA != base || candidate.ref != ref {
+					t.Errorf("same-tree reverify: ref=%q clause=%q candidate=%+v", target, clause, candidate)
+				}
+			default:
+				if target != changed || clause != "; inspection-only verify head "+changed+" pinned at "+ref || candidate != nil {
+					t.Errorf("want inspection only at %s, got ref=%q clause=%q candidate=%+v. Check runner/README.md, runner/cmd/fishhawk-runner/README.md and backend/internal/server/docs/dispatch.md", changed, target, clause, candidate)
+				}
+				if tc.name == "replace_existing" {
+					cprGit(t, repo, "show", ref)
+					cprGit(t, repo, "show", first)
+				}
 			}
 		})
 	}

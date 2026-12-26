@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -18,7 +22,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -5636,5 +5642,511 @@ func TestCreateRun_AutoDispatchRoundTrip(t *testing.T) {
 	}
 	if seen != len(created) {
 		t.Errorf("ListRuns returned %d of the %d created runs", seen, len(created))
+	}
+}
+
+// ---- Transaction reads for the all-stop watch audience (#6185) ----
+
+func seedAccount(t *testing.T, pool *pgxpool.Pool) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, id, "acct-"+id.String()[:8]); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	return id
+}
+
+// seedRuns inserts n runs of repo in state for account (NULL when nil),
+// created_at spaced one second apart from base.
+func seedRuns(t *testing.T, pool *pgxpool.Pool, repo string, state run.State, acct *uuid.UUID, n int, base time.Time) []uuid.UUID {
+	t.Helper()
+	ids := make([]uuid.UUID, n)
+	for i := range ids {
+		ids[i] = uuid.New()
+		if _, err := pool.Exec(context.Background(), `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, account_id, created_at)
+			VALUES ($1, $2, 'feature_change', 'sha', 'cli', $3, 'local', $4, $5)`,
+			ids[i], repo, string(state), acct, base.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("seed run: %v", err)
+		}
+	}
+	return ids
+}
+
+func idSet(ids []uuid.UUID) map[uuid.UUID]bool {
+	out := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out
+}
+
+func TestPostgres_ListRunsTx_SameAsListRuns(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := run.NewPostgresRepository(pool)
+	ctx := context.Background()
+	base := time.Now().UTC().Add(-time.Hour)
+	seedRuns(t, pool, "tx/same", run.StateRunning, nil, 7, base)
+	seedRuns(t, pool, "tx/same", run.StateSucceeded, nil, 5, base.Add(time.Minute))
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, f := range []run.ListRunsFilter{
+		{Repo: "tx/same", Limit: 100},
+		{Repo: "tx/same", NonTerminal: true, Limit: 3},
+		{Repo: "tx/same", NonTerminal: true, Limit: 3, Offset: 3},
+		{Repo: "tx/same", State: string(run.StateSucceeded), Limit: 2, Offset: 1},
+	} {
+		want, err := repo.ListRuns(ctx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := run.ListRunsTx(ctx, tx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("filter %+v: ListRunsTx returned %d runs, ListRuns %d", f, len(got), len(want))
+		}
+		for i := range got {
+			if got[i].ID != want[i].ID {
+				t.Fatalf("filter %+v: row %d = %s, ListRuns %s (same order required)", f, i, got[i].ID, want[i].ID)
+			}
+		}
+	}
+	// The same Limit/Offset validation.
+	for _, f := range []run.ListRunsFilter{{Repo: "tx/same"}, {Repo: "tx/same", Limit: 1, Offset: -1}} {
+		if _, err := run.ListRunsTx(ctx, tx, f); err == nil {
+			t.Errorf("ListRunsTx(%+v) = nil error, want the ListRuns validation error", f)
+		}
+	}
+	if _, err := run.ListRunsTx(ctx, nil, run.ListRunsFilter{Limit: 1}); err == nil {
+		t.Error("ListRunsTx(nil tx) = nil error, want refused")
+	}
+	// It reads ON the transaction: a run inserted inside tx is visible to
+	// ListRunsTx and not to the pool read.
+	inTx := uuid.New()
+	if _, err := tx.Exec(ctx, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind)
+		VALUES ($1, 'tx/same', 'feature_change', 'sha', 'cli', 'pending', 'local')`, inTx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := run.ListRunsTx(ctx, tx, run.ListRunsFilter{Repo: "tx/same", NonTerminal: true, Limit: 100})
+	if err != nil || !idSet(runIDs(got))[inTx] {
+		t.Fatalf("ListRunsTx did not see the run inserted on its own transaction (%v)", err)
+	}
+	pooled, err := repo.ListRuns(ctx, run.ListRunsFilter{Repo: "tx/same", NonTerminal: true, Limit: 100})
+	if err != nil || idSet(runIDs(pooled))[inTx] {
+		t.Fatalf("pool ListRuns saw an uncommitted run (%v)", err)
+	}
+}
+
+func TestPostgres_ListNonTerminalRunIDsTx_ScopeAndStates(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	ctx := context.Background()
+	const repoName = "scope/repo"
+	a, b := seedAccount(t, pool), seedAccount(t, pool)
+	base := time.Now().UTC().Add(-time.Hour)
+	// 230 untenanted live runs: more than any page, and no LIMIT applies.
+	nullLive := seedRuns(t, pool, repoName, run.StatePending, nil, 230, base)
+	aLive := seedRuns(t, pool, repoName, run.StateRunning, &a, 3, base.Add(10*time.Minute))
+	bLive := seedRuns(t, pool, repoName, run.StateRunning, &b, 2, base.Add(20*time.Minute))
+	seedRuns(t, pool, repoName, run.StateSucceeded, &a, 4, base.Add(30*time.Minute))
+	seedRuns(t, pool, repoName, run.StateCancelled, nil, 4, base.Add(40*time.Minute))
+	seedRuns(t, pool, "other/repo", run.StatePending, &a, 2, base)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	union := func(sets ...[]uuid.UUID) map[uuid.UUID]bool {
+		out := map[uuid.UUID]bool{}
+		for _, s := range sets {
+			for _, id := range s {
+				out[id] = true
+			}
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name string
+		acct string
+		want map[uuid.UUID]bool
+	}{
+		{"every account", "", union(nullLive, aLive, bLive)},
+		{"account A", a.String(), union(nullLive, aLive)},
+		{"account B", b.String(), union(nullLive, bLive)},
+	} {
+		got, err := run.ListNonTerminalRunIDsTx(ctx, tx, repoName, c.acct)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if len(got) != len(c.want) || len(idSet(got)) != len(got) {
+			t.Fatalf("%s: %d ids (%d distinct), want %d", c.name, len(got), len(idSet(got)), len(c.want))
+		}
+		for _, id := range got {
+			if !c.want[id] {
+				t.Fatalf("%s: unexpected run %s", c.name, id)
+			}
+		}
+	}
+	// Order: created_at DESC, so the newest live run (B's last) is first.
+	got, err := run.ListNonTerminalRunIDsTx(ctx, tx, repoName, "")
+	if err != nil || got[0] != bLive[len(bLive)-1] || got[len(got)-1] != nullLive[0] {
+		t.Fatalf("order: first %v last %v (%v); want newest B run first, oldest NULL run last", got[0], got[len(got)-1], err)
+	}
+	// Fail closed on a malformed scope instead of widening to every account.
+	if ids, err := run.ListNonTerminalRunIDsTx(ctx, tx, repoName, "not-a-uuid"); err == nil {
+		t.Fatalf("malformed account id = (%d ids, nil), want an error", len(ids))
+	}
+	if _, err := run.ListNonTerminalRunIDsTx(ctx, tx, "", ""); err == nil {
+		t.Fatal("empty repo = nil error, want refused")
+	}
+	if _, err := run.ListNonTerminalRunIDsTx(ctx, nil, repoName, ""); err == nil {
+		t.Fatal("nil tx = nil error, want refused")
+	}
+}
+
+// TestNonTerminalLiteralTracksIsTerminal pins the decision-point statement's
+// state literal set (and ListRunsTx's NonTerminal filter) to
+// State.IsTerminal over EVERY State constant declared in run.go, so a new
+// State that is not added to the SQL literal goes RED here.
+func TestNonTerminalLiteralTracksIsTerminal(t *testing.T) {
+	states := declaredRunStates(t)
+	if len(states) < 5 {
+		t.Fatalf("parsed %d State constants from run.go (%v), want at least 5", len(states), states)
+	}
+	pool := pgtest.NewPool(t)
+	ctx := context.Background()
+	const repoName = "literal/repo"
+	want := map[uuid.UUID]run.State{}
+	all := map[uuid.UUID]run.State{}
+	for _, st := range states {
+		id := seedRuns(t, pool, repoName, st, nil, 1, time.Now().UTC())[0]
+		all[id] = st
+		if !st.IsTerminal() {
+			want[id] = st
+		}
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	ids, err := run.ListNonTerminalRunIDsTx(ctx, tx, repoName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paged, err := run.ListRunsTx(ctx, tx, run.ListRunsFilter{Repo: repoName, NonTerminal: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]map[uuid.UUID]bool{"ListNonTerminalRunIDsTx": idSet(ids), "ListRunsTx NonTerminal": idSet(runIDs(paged))} {
+		for id, st := range all {
+			_, isOpen := want[id]
+			if got[id] != isOpen {
+				t.Errorf("%s: state %q returned=%v, want %v (State.IsTerminal=%v); update the state literal in run/postgres.go nonTerminalRunIDsSQL and queries.sql ListRuns non_terminal", name, st, got[id], isOpen, st.IsTerminal())
+			}
+		}
+	}
+}
+
+// declaredRunStates parses run.go for every constant of type State.
+func declaredRunStates(t *testing.T) []run.State {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "run.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []run.State
+	for _, d := range f.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs := spec.(*ast.ValueSpec)
+			if id, ok := vs.Type.(*ast.Ident); !ok || id.Name != "State" {
+				continue
+			}
+			for _, v := range vs.Values {
+				if lit, ok := v.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					out = append(out, run.State(strings.Trim(lit.Value, `"`)))
+				}
+			}
+		}
+	}
+	return out
+}
+
+func runAttempt(t *testing.T, pool *pgxpool.Pool, effect func(context.Context, pgx.Tx) error) error {
+	t.Helper()
+	return pglock.WithTxAttempt(t.Context(), pool, pglock.BudgetFor(pool),
+		pglock.Options{Name: t.Name(), FnTimeout: 3 * time.Second},
+		func(context.Context, pgx.Tx) (bool, error) { return true, nil }, effect)
+}
+
+func checkRunDB(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunOperationsTx(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := run.NewPostgresRepository(pool)
+	ctx := t.Context()
+	abort := errors.New("abort run creation")
+	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	to := from.Add(time.Hour)
+	params := func(repo, key string) run.CreateRunParams {
+		return run.CreateRunParams{Repo: repo, WorkflowID: "change", WorkflowSHA: "abc", TriggerSource: run.TriggerCLI, IdempotencyKey: &key}
+	}
+	for _, name := range []string{"commit", "abort", "defaults", "gate-fields", "parent-list", "key-miss", "id-miss", "stage-miss"} {
+		t.Run(name, func(t *testing.T) {
+			p := params("acme/"+name, "Key")
+			p.WorkflowSpec = []byte("version: 2\n# keep bytes\n")
+			p.IssueContext = &run.IssueContext{Title: "sample", Labels: []string{"urgent"}}
+			p.RequiredChecksSnapshot = &run.RequiredChecksSnapshot{Contexts: []string{"check"}}
+			p.RequiresCharter = new(false)
+			p.RetryAttempt = 2
+			if name == "defaults" {
+				p.MaxRetriesSnapshot = -1
+			}
+			var child *run.Run
+			var stages []*run.Stage
+			err := runAttempt(t, pool, func(ctx context.Context, tx pgx.Tx) error {
+				parent, err := run.CreateRunTx(ctx, tx, p)
+				checkRunDB(t, err)
+				if parent.ID == uuid.Nil || parent.State != run.StatePending || parent.MaxRetriesSnapshot != 1 || parent.RunnerKind != run.RunnerKindGitHubActions || parent.ParentRunID != nil || parent.InstallationRef != nil {
+					t.Fatalf("unexpected defaults: %+v", parent)
+				}
+				cp := run.ChildParamsFrom(parent)
+				cp.RetryAttempt = parent.RetryAttempt
+				cp.IdempotencyKey = new("child")
+				child, err = run.CreateRunTx(ctx, tx, cp)
+				checkRunDB(t, err)
+				if child.ID == parent.ID || child.RetryAttempt != 2 || child.ParentRunID == nil || *child.ParentRunID != parent.ID ||
+					!reflect.DeepEqual(child.WorkflowSpec, p.WorkflowSpec) || !reflect.DeepEqual(child.RequiredChecksSnapshot, p.RequiredChecksSnapshot) ||
+					!reflect.DeepEqual(child.IssueContext, p.IssueContext) || child.RequiresCharter == nil || *child.RequiresCharter {
+					t.Fatalf("child inheritance: %+v", child)
+				}
+				gotParent, err := run.GetRunTx(ctx, tx, *child.ParentRunID)
+				checkRunDB(t, err)
+				if !reflect.DeepEqual(parent, gotParent) {
+					t.Fatal("expected uncommitted parent")
+				}
+				_, err = tx.Exec(ctx, "UPDATE runs SET cost_usd_total=7, created_at=$2 WHERE id=$1", child.ID, from)
+				checkRunDB(t, err)
+				child, err = run.GetRunTx(ctx, tx, child.ID)
+				checkRunDB(t, err)
+				byKey, err := run.GetRunByIdempotencyKeyTx(ctx, tx, p.Repo, "child")
+				checkRunDB(t, err)
+				if name == "parent-list" {
+					// Same repo and workflow, different parent.
+					_, err = run.CreateRunTx(ctx, tx, run.ChildParamsFrom(child))
+					checkRunDB(t, err)
+				}
+				children, err := run.ListRunsTx(ctx, tx, run.ListRunsFilter{ParentRunID: &parent.ID, Limit: 5})
+				checkRunDB(t, err)
+				cost, err := run.SumWorkflowCostInRangeTx(ctx, tx, p.Repo, p.WorkflowID, from, to)
+				checkRunDB(t, err)
+				if cost != 7 || child.CostUSDTotal != 7 || !reflect.DeepEqual(child, byKey) || !reflect.DeepEqual(children, []*run.Run{child}) {
+					t.Fatalf("uncommitted reads: child=%v key=%v children=%v cost=%v", child, byKey, children, cost)
+				}
+				gate := &run.Gate{Kind: run.GateKindApproval, Approvers: &run.GateApprovers{AnyOf: []string{"maintainer"}}}
+				if name == "gate-fields" {
+					gate.Approvers = &run.GateApprovers{AllOf: []string{"admin", "owner"}}
+				}
+				sp := run.CreateStageParams{RunID: child.ID, Sequence: 2, Type: run.StageTypeImplement,
+					ExecutorKind: run.ExecutorAgent, ExecutorRef: "agent", Gate: gate, GateSLA: new("4_business_hours"), RequiresApproval: true}
+				second, err := run.CreateStageTx(ctx, tx, sp)
+				checkRunDB(t, err)
+				first, err := run.CreateStageTx(ctx, tx, run.CreateStageParams{RunID: child.ID, Sequence: 1, Type: run.StageTypePlan, ExecutorKind: run.ExecutorAgent})
+				checkRunDB(t, err)
+				got, err := run.GetStageTx(ctx, tx, second.ID)
+				checkRunDB(t, err)
+				stages, err = run.ListStagesForRunTx(ctx, tx, child.ID)
+				checkRunDB(t, err)
+				if first.ID == uuid.Nil || first.ID == second.ID || first.Gate != nil || first.State != run.StageStatePending ||
+					!got.RequiresApproval || !reflect.DeepEqual(got.GateSLA, sp.GateSLA) || !reflect.DeepEqual(got.Gate, gate) ||
+					!reflect.DeepEqual(got, second) || !reflect.DeepEqual(stages, []*run.Stage{first, second}) {
+					t.Fatalf("gate or sequence mismatch: %+v stages=%v", got, stages)
+				}
+				switch name {
+				case "abort":
+					return abort
+				case "key-miss":
+					for _, pair := range [][2]string{{p.Repo, "key"}, {p.Repo, " Key"}, {p.Repo + "-other", "Key"}} {
+						if _, err := run.GetRunByIdempotencyKeyTx(ctx, tx, pair[0], pair[1]); !errors.Is(err, run.ErrNotFound) {
+							t.Fatalf("key miss %v: %v", pair, err)
+						}
+					}
+				case "id-miss":
+					if _, err := run.GetRunTx(ctx, tx, uuid.New()); !errors.Is(err, run.ErrNotFound) {
+						t.Fatalf("run miss: %v", err)
+					}
+				case "stage-miss":
+					if _, err := run.GetStageTx(ctx, tx, uuid.New()); !errors.Is(err, run.ErrNotFound) {
+						t.Fatalf("stage miss: %v", err)
+					}
+				}
+				return nil
+			})
+			if name == "abort" {
+				if !errors.Is(err, abort) {
+					t.Fatalf("abort: %v", err)
+				}
+				if _, err := repo.GetRun(ctx, child.ID); !errors.Is(err, run.ErrNotFound) {
+					t.Fatalf("child survived abort: %v", err)
+				}
+				if _, err := repo.GetRun(ctx, *child.ParentRunID); !errors.Is(err, run.ErrNotFound) {
+					t.Fatalf("parent survived abort: %v", err)
+				}
+				if _, err := repo.GetStage(ctx, stages[0].ID); !errors.Is(err, run.ErrNotFound) {
+					t.Fatalf("stage survived abort: %v", err)
+				}
+				return
+			}
+			checkRunDB(t, err)
+			persisted, err := repo.GetRun(ctx, child.ID)
+			checkRunDB(t, err)
+			keyed, err := repo.GetRunByIdempotencyKey(ctx, p.Repo, "child")
+			checkRunDB(t, err)
+			gotStages, err := repo.ListStagesForRun(ctx, child.ID)
+			checkRunDB(t, err)
+			total, err := repo.(costRepo).SumWorkflowCostInRange(ctx, p.Repo, p.WorkflowID, from, to)
+			checkRunDB(t, err)
+			if !reflect.DeepEqual(persisted, child) || !reflect.DeepEqual(keyed, child) || !reflect.DeepEqual(gotStages, stages) || total != 7 {
+				t.Fatal("committed pool reads differ from transaction")
+			}
+		})
+	}
+	t.Run("cost-boundaries", func(t *testing.T) {
+		checkRunDB(t, runAttempt(t, pool, func(ctx context.Context, tx pgx.Tx) error {
+			for i, at := range []time.Time{from, from.Add(time.Minute), to, from.Add(-time.Second), from, from} {
+				p := params("acme/cost", fmt.Sprint(i))
+				if i == 4 {
+					p.Repo = "acme/other"
+				}
+				if i == 5 {
+					p.WorkflowID = "other"
+				}
+				row, err := run.CreateRunTx(ctx, tx, p)
+				checkRunDB(t, err)
+				_, err = tx.Exec(ctx, "UPDATE runs SET created_at=$2, cost_usd_total=$3 WHERE id=$1", row.ID, at, i+1)
+				checkRunDB(t, err)
+			}
+			cost, err := run.SumWorkflowCostInRangeTx(ctx, tx, "acme/cost", "change", from, to)
+			checkRunDB(t, err)
+			if cost != 3 {
+				t.Fatalf("half-open cost=%v, want 3", cost)
+			}
+			return nil
+		}))
+	})
+	for _, name := range []string{"duplicate-key", "duplicate-retry"} {
+		t.Run(name, func(t *testing.T) {
+			retry := name == "duplicate-retry"
+			want := "runs_idempotency_key_repo_idx"
+			if retry {
+				want = run.RetryChildOnceIndex
+			}
+			err := runAttempt(t, pool, func(ctx context.Context, tx pgx.Tx) error {
+				p := params("acme/"+name, "same")
+				p.RetryAttempt = 2
+				parent, err := run.CreateRunTx(ctx, tx, p)
+				checkRunDB(t, err)
+				if retry {
+					p = run.ChildParamsFrom(parent)
+					p.RetryAttempt = parent.RetryAttempt + 1
+					first, err := run.CreateRunTx(ctx, tx, p)
+					checkRunDB(t, err)
+					if first.RetryAttempt != 3 {
+						t.Fatalf("CI attempt=%d", first.RetryAttempt)
+					}
+				}
+				_, err = run.CreateRunTx(ctx, tx, p)
+				return err
+			})
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "23505" || pgErr.ConstraintName != want || run.IsRetryChildDuplicate(err) != retry {
+				t.Fatalf("want %s, got %v", want, err)
+			}
+		})
+	}
+	accounts := []string{uuid.NewString(), uuid.NewString(), ""}
+	var rows []*run.Run
+	var ids []uuid.UUID
+	for i, account := range accounts {
+		row, err := repo.CreateRun(ctx, params("acme/tenant", fmt.Sprint(i)))
+		checkRunDB(t, err)
+		if account != "" {
+			_, err = pool.Exec(ctx, "INSERT INTO accounts (id,account_key) VALUES ($1,$2)", account, "acct-"+account[:8])
+			checkRunDB(t, err)
+		}
+		_, err = pool.Exec(ctx, "UPDATE runs SET account_id=NULLIF($2,'')::uuid,cost_usd_total=$3,created_at=$4 WHERE id=$1", row.ID, account, i+1, from)
+		checkRunDB(t, err)
+		rows = append(rows, row)
+		ids = append(ids, makeStage(t, repo, row.ID, 1).ID)
+	}
+	for i, name := range []string{"tenant-a", "tenant-b", "accountless"} {
+		t.Run(name, func(t *testing.T) {
+			err := runAttempt(t, pool, func(ctx context.Context, tx pgx.Tx) error {
+				// Roll back the probe role and its grants with the transaction.
+				role := "run_probe_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+				for _, stmt := range []string{
+					"CREATE ROLE " + role + " NOSUPERUSER NOBYPASSRLS",
+					"GRANT " + role + " TO CURRENT_USER",
+					"GRANT USAGE ON SCHEMA public TO " + role,
+					"GRANT SELECT ON ALL TABLES IN SCHEMA public TO " + role,
+					"SET LOCAL ROLE " + role,
+				} {
+					_, err := tx.Exec(ctx, stmt)
+					checkRunDB(t, err)
+				}
+				var restricted bool
+				checkRunDB(t, tx.QueryRow(ctx, "SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user").Scan(&restricted))
+				if !restricted {
+					t.Fatal("test role bypasses RLS")
+				}
+				checkRunDB(t, postgres.SetTenant(ctx, tx, accounts[i]))
+				visible, err := run.ListRunsTx(ctx, tx, run.ListRunsFilter{Repo: "acme/tenant", Limit: 10})
+				checkRunDB(t, err)
+				cost, err := run.SumWorkflowCostInRangeTx(ctx, tx, "acme/tenant", "change", from, to)
+				checkRunDB(t, err)
+				var sum float64
+				var count int
+				for j, row := range rows {
+					byID, e1 := run.GetRunTx(ctx, tx, row.ID)
+					byKey, e2 := run.GetRunByIdempotencyKeyTx(ctx, tx, row.Repo, *row.IdempotencyKey)
+					stage, e3 := run.GetStageTx(ctx, tx, ids[j])
+					list, e4 := run.ListStagesForRunTx(ctx, tx, row.ID)
+					checkRunDB(t, e4)
+					listed := slices.ContainsFunc(visible, func(r *run.Run) bool { return r.ID == row.ID })
+					if j == i || accounts[j] == "" {
+						if e1 != nil || e2 != nil || e3 != nil || byID.ID != row.ID || byID.AccountID != accounts[j] || byKey.ID != row.ID || stage.ID != ids[j] || len(list) != 1 || list[0].ID != ids[j] || !listed {
+							t.Fatalf("invisible allowed row %d: %v %v %v", j, e1, e2, e3)
+						}
+						sum += float64(j + 1)
+						count++
+					} else if !errors.Is(e1, run.ErrNotFound) || !errors.Is(e2, run.ErrNotFound) || !errors.Is(e3, run.ErrNotFound) || len(list) != 0 || listed {
+						t.Fatalf("cross-tenant row %d: %v %v %v", j, e1, e2, e3)
+					}
+				}
+				if sum != cost || len(visible) != count {
+					t.Fatalf("tenant cost/count=%v/%d want %v/%d", cost, len(visible), sum, count)
+				}
+				return abort
+			})
+			if !errors.Is(err, abort) {
+				t.Fatalf("probe failed: %v", err)
+			}
+		})
 	}
 }

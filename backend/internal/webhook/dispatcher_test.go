@@ -5264,13 +5264,14 @@ func TestDispatcher_PersistsGroomingDetermination(t *testing.T) {
 	}
 }
 
-// seedSupersessionLedger seeds the parent's head-report ledger for the #4706
-// tests: pull_request_opened@abc000, then fixup_pushed@abc123, then
-// fixup_pushed@def456. auditcomplete.LatestReportedHeadSHA picks the newest
-// entry of the highest-precedence category present, so the current recorded
-// head is def456 and abc123 is a superseded head. No pull_request artifact
-// records abc123, so the step-3 head_sha dedup cannot swallow an event there.
+// Keep the original same-category control alongside S1 → F (#5160).
 func seedSupersessionLedger(au *stubAudit, runID uuid.UUID) {
+	seedRetryHeads(au, runID, "fixup_pushed")
+}
+
+// Neither abc123 nor def456 has a PR artifact. Only the audit sequence
+// distinguishes the superseded cancellation from the eligible retry.
+func seedRetryHeads(au *stubAudit, runID uuid.UUID, priorCategory string) {
 	rid := runID
 	entry := func(seq int64, category, sha string) *audit.Entry {
 		return &audit.Entry{
@@ -5285,7 +5286,7 @@ func seedSupersessionLedger(au *stubAudit, runID uuid.UUID) {
 	defer au.mu.Unlock()
 	au.seeded = append(au.seeded,
 		entry(10, "pull_request_opened", "abc000"),
-		entry(20, "fixup_pushed", "abc123"),
+		entry(20, priorCategory, "abc123"),
 		entry(30, "fixup_pushed", "def456"),
 	)
 }
@@ -5303,14 +5304,17 @@ func seedSupersessionLedger(au *stubAudit, runID uuid.UUID) {
 // abc123 has no pull_request artifact, so the step-3 dedup cannot mask it.
 func TestHandle_CIFailureRetry_SupersededCancellation_RefusedBeforeRetryAccounting(t *testing.T) {
 	cases := []struct {
-		name         string
-		conclusion   string
-		retryAttempt int
+		name          string
+		conclusion    string
+		retryAttempt  int
+		priorCategory string
 	}{
-		{"cancelled_uncapped", "cancelled", 0},
-		{"cancelled_capped", "cancelled", 1},
-		{"stale_uncapped", "stale", 0},
-		{"stale_capped", "stale", 1},
+		{"cancelled_uncapped", "cancelled", 0, "fixup_pushed"},
+		{"cancelled_capped", "cancelled", 1, "fixup_pushed"},
+		{"stale_uncapped", "stale", 0, "fixup_pushed"},
+		{"stale_capped", "stale", 1, "fixup_pushed"},
+		{"S1_then_F_cancelled_at_S1", "cancelled", 0, "acceptance_scenarios_pushed"},
+		{"S1_then_F_cancelled_at_S1_capped", "cancelled", 1, "acceptance_scenarios_pushed"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -5320,7 +5324,7 @@ func TestHandle_CIFailureRetry_SupersededCancellation_RefusedBeforeRetryAccounti
 			d.IssueNotifier = notifier
 			// ciRetrySpec caps at max_retries: 1, so retry_attempt 1 is capped.
 			parent := seedParentRunForRetry(t, runs, "kuhlman-labs/fishhawk", ciRetrySpec, c.retryAttempt)
-			seedSupersessionLedger(au, parent.ID)
+			seedRetryHeads(au, parent.ID, c.priorCategory)
 
 			if err := d.Handle(context.Background(), checkRunEventWith(t, c.conclusion, "abc123")); err != nil {
 				t.Fatalf("Handle: %v", err)
@@ -5366,26 +5370,33 @@ func TestHandle_CIFailureRetry_SupersededCancellation_RefusedBeforeRetryAccounti
 // positive control for Step 2b: a cancellation AT the current recorded head
 // (def456) was superseded by nothing, so today's retry still runs.
 func TestHandle_CIFailureRetry_CurrentHeadCancellation_StillRetries(t *testing.T) {
-	d, gh, runs, au := newDispatcherWithStubs(t)
-	d.Artifacts = &stubArtifacts{}
-	d.IssueNotifier = &stubIssueNotifier{}
-	parent := seedParentRunForRetry(t, runs, "kuhlman-labs/fishhawk", ciRetrySpec, 0)
-	seedSupersessionLedger(au, parent.ID)
+	for _, tc := range []struct{ name, priorCategory string }{
+		{"same_category", "fixup_pushed"},
+		{"S1_then_F_cancelled_at_F", "acceptance_scenarios_pushed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, gh, runs, au := newDispatcherWithStubs(t)
+			d.Artifacts = &stubArtifacts{}
+			d.IssueNotifier = &stubIssueNotifier{}
+			parent := seedParentRunForRetry(t, runs, "kuhlman-labs/fishhawk", ciRetrySpec, 0)
+			seedRetryHeads(au, parent.ID, tc.priorCategory)
 
-	if err := d.Handle(context.Background(), checkRunEventWith(t, "cancelled", "def456")); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
-	if len(runs.created) != 2 {
-		t.Fatalf("runs.created = %d, want 2 (parent + retry child for a current-head cancellation)", len(runs.created))
-	}
-	if child := runs.created[1]; child.ParentRunID == nil || *child.ParentRunID != parent.ID {
-		t.Errorf("child.ParentRunID = %v, want %s", child.ParentRunID, parent.ID)
-	}
-	if gh.dispatchCalls != 1 {
-		t.Errorf("DispatchWorkflow calls = %d, want 1", gh.dispatchCalls)
-	}
-	if rows, _ := ciRetrySkippedRows(t, au); len(rows) != 0 {
-		t.Errorf("ci_retry_skipped rows = %d, want 0 at the current head", len(rows))
+			if err := d.Handle(context.Background(), checkRunEventWith(t, "cancelled", "def456")); err != nil {
+				t.Fatalf("Handle: %v", err)
+			}
+			if len(runs.created) != 2 {
+				t.Fatalf("runs.created = %d, want 2 (parent + retry child for a current-head cancellation)", len(runs.created))
+			}
+			if child := runs.created[1]; child.ParentRunID == nil || *child.ParentRunID != parent.ID {
+				t.Errorf("child.ParentRunID = %v, want %s", child.ParentRunID, parent.ID)
+			}
+			if gh.dispatchCalls != 1 {
+				t.Errorf("DispatchWorkflow calls = %d, want 1", gh.dispatchCalls)
+			}
+			if rows, _ := ciRetrySkippedRows(t, au); len(rows) != 0 {
+				t.Errorf("ci_retry_skipped rows = %d, want 0 at the current head", len(rows))
+			}
+		})
 	}
 }
 

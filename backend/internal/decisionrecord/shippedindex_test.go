@@ -21,7 +21,7 @@ import (
 // and record bodies into the Go strict parser, selection, assembly and
 // framing (E78.13 / #4471). They read the real files, so a record re-encode, a
 // writer change or an index whose compact rendering (RenderIndex, #4478) is
-// past its injection cap fails verify here.
+// past its index budget (IndexMaxBytes, #6280) fails verify here.
 
 // shippedRepoRoot is the repository root relative to this package directory,
 // where `go test` runs.
@@ -271,7 +271,8 @@ func TestShippedIndex_FrontMatterDriftDetected(t *testing.T) {
 
 // injectedIndexHeadroom returns how many bytes raw is SHOWN as in a prompt —
 // its RenderIndex rendering, which is what Assemble derives the index document
-// from (#4478) — and the default injection cap minus that.
+// from (#4478) — and the index budget at the default resolver cap
+// (IndexMaxBytes(repodoc.DefaultMaxBytes), #6280) minus that.
 func injectedIndexHeadroom(t *testing.T, raw []byte) (shown, headroom int) {
 	t.Helper()
 	idx, err := ParseIndex(raw)
@@ -282,20 +283,21 @@ func injectedIndexHeadroom(t *testing.T, raw []byte) (shown, headroom int) {
 	if err != nil {
 		t.Fatalf("RenderIndex: %v", err)
 	}
-	return len(rendered), repodoc.DefaultMaxBytes - len(rendered)
+	return len(rendered), IndexMaxBytes(repodoc.DefaultMaxBytes) - len(rendered)
 }
 
 // TestShippedIndex_WithinInjectionCap is #4471's approval condition 9,
-// retargeted by #4478: the committed index's COMPACT RENDERING fits repodoc's
-// default injection cap, so it is never shown truncated. Every path that
+// retargeted by #4478 and #6280: the committed index's COMPACT RENDERING fits the
+// index's own budget, 1.5x repodoc's default resolver cap (IndexMaxBytes, 48 KiB
+// = 49,152 bytes), so it is never shown truncated. Every path that
 // injects docs/adr/index.json goes through decisionrecord.Assemble, which shows
 // RenderIndex's rendering and never the raw file: the architect persona's
 // decision_record (backend/internal/server/reviewer_persona.go) and the
 // catch-rate harness's persona arm (backend/internal/agenteval/planreviewpersona.go).
 // So the RENDERING, not the raw bytes, is what must fit. The synthetic arm is
-// the shipped index re-encoded PRETTY: its raw bytes exceed the cap while its
+// the shipped index re-encoded PRETTY: its raw bytes exceed the budget while its
 // rendering does not, so a check that measured the raw file again would fail
-// it. The next record that crosses the cap fails here and is an operator
+// it. The next record that crosses the budget fails here and is an operator
 // decision, never a silent truncation.
 func TestShippedIndex_WithinInjectionCap(t *testing.T) {
 	_, raw := shippedIndex(t)
@@ -307,18 +309,19 @@ func TestShippedIndex_WithinInjectionCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-encode shipped index: %v", err)
 	}
-	if len(pretty) <= repodoc.DefaultMaxBytes {
-		t.Fatalf("premise: the pretty re-encoding is %d bytes, want > the %d-byte cap", len(pretty), repodoc.DefaultMaxBytes)
+	budget := IndexMaxBytes(repodoc.DefaultMaxBytes)
+	if len(pretty) <= budget {
+		t.Fatalf("premise: the pretty re-encoding is %d bytes, want > the %d-byte index budget", len(pretty), budget)
 	}
 	for _, tc := range []struct {
 		name string
 		raw  []byte
-	}{{"shipped", raw}, {"shipped re-encoded pretty (raw over the cap)", pretty}} {
+	}{{"shipped", raw}, {"shipped re-encoded pretty (raw over the budget)", pretty}} {
 		shown, headroom := injectedIndexHeadroom(t, tc.raw)
-		t.Logf("%s %s: %d raw bytes, rendering %d bytes, cap %d, headroom %d bytes", tc.name, indexPath, len(tc.raw), shown, repodoc.DefaultMaxBytes, headroom)
+		t.Logf("%s %s: %d raw bytes, rendering %d bytes, index budget %d, headroom %d bytes", tc.name, indexPath, len(tc.raw), shown, budget, headroom)
 		if headroom < 0 {
-			t.Fatalf("%s %s renders to %d bytes, %d over repodoc.DefaultMaxBytes (%d): the index would be injected truncated; a more compact index format (or a larger cap) is an operator decision",
-				tc.name, indexPath, shown, -headroom, repodoc.DefaultMaxBytes)
+			t.Fatalf("%s %s renders to %d bytes, %d over the index budget IndexMaxBytes(repodoc.DefaultMaxBytes) (%d): the index would be injected truncated; a more compact index format (or a larger cap) is an operator decision",
+				tc.name, indexPath, shown, -headroom, budget)
 		}
 	}
 }
@@ -557,8 +560,8 @@ func TestShippedIndex_AssembleKeepsAmendedBodyAndFramesAmendments(t *testing.T) 
 	if sel.Index.Truncated {
 		t.Errorf("the shipped index was injected truncated at the production cap (%d bytes cut)", sel.Index.DroppedBytes)
 	}
-	if sel.Amendments != 11 {
-		t.Fatalf("Amendments = %d, want 11 (ADR-066, ADR-097, ADR-101, ADR-132, ADR-097's amendment ADR-155, ADR-101's amendments ADR-121, ADR-122, ADR-148, ADR-149, ADR-097's and ADR-148's amendment ADR-151, and ADR-066's amendment ADR-147)", sel.Amendments)
+	if sel.Amendments != 12 {
+		t.Fatalf("Amendments = %d, want 12 (ADR-066, ADR-097, ADR-101, ADR-132, ADR-097's amendment ADR-155, ADR-155's amendment ADR-168, ADR-101's amendments ADR-121, ADR-122, ADR-148, ADR-149, ADR-097's and ADR-148's amendment ADR-151, and ADR-066's amendment ADR-147)", sel.Amendments)
 	}
 	inc := includedIDs(sel)
 	if !slices.Equal(inc[:2], []string{"ADR-040", "ADR-097"}) {
@@ -603,11 +606,11 @@ func TestShippedIndex_ADR040ScopeShowsADR101DecisionExcerpt(t *testing.T) {
 	if got := includedIDs(sel); !slices.Equal(got, []string{"ADR-040", "ADR-097"}) {
 		t.Fatalf("included %v, want [ADR-040 ADR-097]", got)
 	}
-	if got := excerptedIDs(sel); !slices.Equal(got, []string{"ADR-132", "ADR-155", "ADR-101", "ADR-122", "ADR-149", "ADR-121", "ADR-148", "ADR-151", "ADR-066", "ADR-147"}) {
-		t.Fatalf("excerpted %v, want [ADR-132 ADR-155 ADR-101 ADR-122 ADR-149 ADR-121 ADR-148 ADR-151 ADR-066 ADR-147] (ADR-097's amendment ADR-155, ADR-101, then its amendments, ADR-148's amendment ADR-151, then ADR-066 and its amendment; dropped %v)", got, ids(sel.Dropped))
+	if got := excerptedIDs(sel); !slices.Equal(got, []string{"ADR-132", "ADR-155", "ADR-168", "ADR-101", "ADR-122", "ADR-149", "ADR-121", "ADR-148", "ADR-151", "ADR-066", "ADR-147"}) {
+		t.Fatalf("excerpted %v, want [ADR-132 ADR-155 ADR-168 ADR-101 ADR-122 ADR-149 ADR-121 ADR-148 ADR-151 ADR-066 ADR-147] (ADR-097's amendment ADR-155 and its amendment ADR-168, ADR-101, then its amendments, ADR-148's amendment ADR-151, then ADR-066 and its amendment; dropped %v)", got, ids(sel.Dropped))
 	}
-	if !slices.Equal(sel.Excerpted[2].AmendsVia, []string{"ADR-040", "ADR-097"}) {
-		t.Errorf("ADR-101 AmendsVia = %v, want [ADR-040 ADR-097]", sel.Excerpted[2].AmendsVia)
+	if !slices.Equal(sel.Excerpted[3].AmendsVia, []string{"ADR-040", "ADR-097"}) {
+		t.Errorf("ADR-101 AmendsVia = %v, want [ADR-040 ADR-097]", sel.Excerpted[3].AmendsVia)
 	}
 	if slices.Contains(ids(sel.Dropped), "ADR-101") {
 		t.Errorf("ADR-101 is both excerpted and dropped")
@@ -673,10 +676,82 @@ func TestShippedIndex_ADR040ScopeShowsADR101DecisionExcerpt(t *testing.T) {
 		t.Errorf("ADR-101's rendered document carries the Recommendation-only %q: the excerpt leaked Recommendation text", recommendationOnlyProbe)
 	}
 	all := rendered.String()
-	if want := "10 of them did not fit the record budget whole and are shown below as excerpts, their Decision section only, in rank order: ADR-132, ADR-155, ADR-101, ADR-122, ADR-149, ADR-121, ADR-148, ADR-151, ADR-066, ADR-147. "; !strings.Contains(all, want) {
+	if want := "11 of them did not fit the record budget whole and are shown below as excerpts, their Decision section only, in rank order: ADR-132, ADR-155, ADR-168, ADR-101, ADR-122, ADR-149, ADR-121, ADR-148, ADR-151, ADR-066, ADR-147. "; !strings.Contains(all, want) {
 		t.Errorf("the index framing lacks %q", want)
 	}
 	if strings.Contains(all, "- ADR-101 (docs/adr/101-charter-authorization-mode.md") {
 		t.Errorf("ADR-101 is still named as NOT INCLUDED")
+	}
+}
+
+func TestShippedIndex_SelectWithNoTopicsEqualsSelect(t *testing.T) {
+	idx, _ := shippedIndex(t)
+	paths := []string{
+		"scripts/check-adr", "docs/adr/README.md", indexPath,
+		"backend/internal/decisionrecord/assemble.go", operatorScope,
+		"runner/cmd/fishhawk-runner/fixupresume.go",
+	}
+	for _, path := range paths {
+		if _, err := os.Stat(filepath.Join(shippedRepoRoot, filepath.FromSlash(path))); err != nil {
+			t.Fatal(err)
+		}
+		checkNoTopics(t, idx, []string{path})
+	}
+	if checkNoTopics(t, idx, paths) == 0 {
+		t.Fatal("combined shipped paths selected no records")
+	}
+}
+
+func TestShippedIndex_TopicSelectsUntaggedRecord(t *testing.T) {
+	idx, _ := shippedIndex(t)
+	tm, err := ParseTopics([]byte(`{
+		"schema_version": "adr-topics-v1",
+		"topics": [
+			{"name":"decision-records","paths":["docs/adr/**"],"records":["ADR-110"]},
+			{"name":"frontend","paths":["frontend/**"],"records":["ADR-094"]}
+		],
+		"standing": ["ADR-113"]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateTopics(tm, idx); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"docs/adr/README.md"}
+	touched, err := TouchTopics(tm, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := SelectWithTopics(idx, touched, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pathIDs []string
+	var topicRank int
+	for _, m := range got {
+		switch m.Record.ID {
+		case "ADR-110":
+			if m.Record.Status != StatusAccepted || len(m.Record.AppliesTo) != 0 {
+				t.Fatalf("ADR-110 must be accepted with empty applies_to, got %+v", m.Record)
+			}
+			checkTopicMatch(t, m, "decision-records", 1)
+			topicRank = m.Rank
+		case "ADR-094", "ADR-113":
+			t.Errorf("unexpected selection from untouched topic or standing: %+v", m)
+		}
+		if m.Kind == MatchKindPath {
+			pathIDs = append(pathIDs, m.Record.ID)
+			if topicRank != 0 {
+				t.Errorf("path match %s ranks after ADR-110", m.Record.ID)
+			}
+		}
+	}
+	want, err := Select(idx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(pathIDs, "ADR-120") || !slices.Equal(pathIDs, ids(want)) || topicRank != len(want)+1 {
+		t.Errorf("path matches %v, ADR-110 rank %d, want %v including ADR-120 then ADR-110", pathIDs, topicRank, ids(want))
 	}
 }

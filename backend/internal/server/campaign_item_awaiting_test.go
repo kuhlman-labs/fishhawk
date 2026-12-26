@@ -362,6 +362,7 @@ func newAwaitingFixture(t *testing.T) *awaitingFixture {
 	ar := &pendingAmendAmendRepo{fakeScopeAmendmentRepo: newFakeScopeAmendmentRepo()}
 	au := newAwaitingAuditFake()
 	s := New(Config{Addr: "127.0.0.1:0", RunRepo: rr, CampaignRepo: cr, ScopeAmendmentRepo: ar, AuditRepo: au})
+	t.Cleanup(s.waitHoldNotices)
 	f := &awaitingFixture{s: s, rr: rr, au: au}
 	mk := func(repo string, marked bool, state run.StageState) (*run.Run, *run.Stage) {
 		r := seedPARun(rr.pendingAmendRunRepo, repo, nil, nil)

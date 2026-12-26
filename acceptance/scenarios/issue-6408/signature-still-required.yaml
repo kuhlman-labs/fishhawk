@@ -1,0 +1,14 @@
+id: scenario:issue-6408/signature-still-required
+statement: For an eligible local run, POST /v0/runs/{run_id}/mcp-token returns 401 auth_required without a signature and 401 signature_invalid when the submitted bytes differ from the signed bytes. Neither call returns a token or adds an issuance audit entry.
+verify_hint: Use a fresh implement-running target-run on localhost. Obtain a signing key, omit the signature on one request and use the POST /v0/dev/sign signature for {} with a trailing space added only to the submitted body on the other. Check both HTTP 401 error codes and unchanged GET /v0/runs/{run_id}/audit?category=mcp_token_issued results.
+steps: 'GET /v0/dev/fixtures. POST {"scenario": "implement-running"} to /v0/dev/fixtures. Use runs.target-run as the source of run_id R and stages. Set P=/v0/runs/R. POST {} to P/signing-key. For each signed request POST exact body bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key set from private_key and send identical bytes with returned X-Fishhawk-Signature. GET P/audit?category=mcp_token_issued before and after each issuance request. Sign {}. POST {} to P/mcp-token without signature, then POST the three bytes {} followed by one ASCII space using the signature for the two-byte body. Compare error codes and check for token fields.'
+assertions:
+    expected: Unsigned and modified bodies yield 401 auth_required and signature_invalid respectively with no token or success audit.
+    observed_at_record: Both 401 responses had only error with auth_required then signature_invalid. Audit counts were 0, 0, 0.
+    repro_handle: 'GET /v0/dev/fixtures. POST {"scenario": "implement-running"} to /v0/dev/fixtures. Use runs.target-run as the source of run_id R and stages. Set P=/v0/runs/R. POST {} to P/signing-key. For each signed request POST exact body bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key set from private_key and send identical bytes with returned X-Fishhawk-Signature. GET P/audit?category=mcp_token_issued before and after each issuance request. Sign {}. POST {} to P/mcp-token without signature, then POST the three bytes {} followed by one ASCII space using the signature for the two-byte body. Compare error codes and check for token fields.'
+origin:
+    issue: 6408
+    pr: 6413
+    run_id: c6421c02-d6c2-41c6-8c3a-af9e90878a95
+    head_sha: 37a8558fd5db4ef6511c608290117318aa500018
+    recorded_at: 2026-12-17T20:57:18Z

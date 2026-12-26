@@ -16,7 +16,7 @@ const createCampaign = `-- name: CreateCampaign :one
 
 INSERT INTO campaigns (id, repo, epic_ref, state, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-RETURNING id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind
+RETURNING id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind, repository_id
 `
 
 type CreateCampaignParams struct {
@@ -63,6 +63,7 @@ func (q *Queries) CreateCampaign(ctx context.Context, arg CreateCampaignParams) 
 		&i.WorkingDir,
 		&i.GroomingSource,
 		&i.RunnerKind,
+		&i.RepositoryID,
 	)
 	return i, err
 }
@@ -87,7 +88,7 @@ WHERE NOT EXISTS (
        AND EXISTS (SELECT 1 FROM approvals ap WHERE ap.stage_id = st.id AND ap.decision = 'approve')
        AND NOT EXISTS (SELECT 1 FROM approvals ap WHERE ap.stage_id = st.id AND ap.decision = 'reject')
 )
-RETURNING id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind
+RETURNING id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind, repository_id
 `
 
 type CreateCampaignGuardedByGroomingCurrencyParams struct {
@@ -154,6 +155,7 @@ func (q *Queries) CreateCampaignGuardedByGroomingCurrency(ctx context.Context, a
 		&i.WorkingDir,
 		&i.GroomingSource,
 		&i.RunnerKind,
+		&i.RepositoryID,
 	)
 	return i, err
 }
@@ -203,7 +205,7 @@ func (q *Queries) CreateCampaignItem(ctx context.Context, arg CreateCampaignItem
 }
 
 const getCampaign = `-- name: GetCampaign :one
-SELECT id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, account_id, working_dir, grooming_source, runner_kind FROM campaigns WHERE id = $1
+SELECT id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, account_id, working_dir, grooming_source, runner_kind, repository_id FROM campaigns WHERE id = $1
 `
 
 func (q *Queries) GetCampaign(ctx context.Context, id uuid.UUID) (Campaign, error) {
@@ -223,6 +225,7 @@ func (q *Queries) GetCampaign(ctx context.Context, id uuid.UUID) (Campaign, erro
 		&i.WorkingDir,
 		&i.GroomingSource,
 		&i.RunnerKind,
+		&i.RepositoryID,
 	)
 	return i, err
 }
@@ -243,7 +246,7 @@ func (q *Queries) GetCampaignAccountID(ctx context.Context, id uuid.UUID) (*uuid
 }
 
 const getCampaignByIdempotencyKey = `-- name: GetCampaignByIdempotencyKey :one
-SELECT id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind FROM campaigns
+SELECT id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind, repository_id FROM campaigns
  WHERE repo = $1
    AND idempotency_key = $2
 `
@@ -273,6 +276,7 @@ func (q *Queries) GetCampaignByIdempotencyKey(ctx context.Context, arg GetCampai
 		&i.WorkingDir,
 		&i.GroomingSource,
 		&i.RunnerKind,
+		&i.RepositoryID,
 	)
 	return i, err
 }
@@ -385,7 +389,7 @@ func (q *Queries) ListCampaignItemsForRun(ctx context.Context, runID *uuid.UUID)
 }
 
 const listCampaigns = `-- name: ListCampaigns :many
-SELECT id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, account_id, working_dir, grooming_source, runner_kind FROM campaigns
+SELECT id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, account_id, working_dir, grooming_source, runner_kind, repository_id FROM campaigns
  WHERE ($1::text = '' OR repo = $1)
    AND ($2::text = '' OR state = $2)
    AND ($3::uuid IS NULL OR account_id = $3 OR account_id IS NULL)
@@ -435,6 +439,7 @@ func (q *Queries) ListCampaigns(ctx context.Context, arg ListCampaignsParams) ([
 			&i.WorkingDir,
 			&i.GroomingSource,
 			&i.RunnerKind,
+			&i.RepositoryID,
 		); err != nil {
 			return nil, err
 		}
@@ -447,7 +452,7 @@ func (q *Queries) ListCampaigns(ctx context.Context, arg ListCampaignsParams) ([
 }
 
 const lockCampaignForUpdate = `-- name: LockCampaignForUpdate :one
-SELECT id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind FROM campaigns WHERE id = $1 FOR UPDATE
+SELECT id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind, repository_id FROM campaigns WHERE id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockCampaignForUpdate(ctx context.Context, id uuid.UUID) (Campaign, error) {
@@ -466,6 +471,7 @@ func (q *Queries) LockCampaignForUpdate(ctx context.Context, id uuid.UUID) (Camp
 		&i.WorkingDir,
 		&i.GroomingSource,
 		&i.RunnerKind,
+		&i.RepositoryID,
 	)
 	return i, err
 }
@@ -717,7 +723,7 @@ const updateCampaignState = `-- name: UpdateCampaignState :one
 UPDATE campaigns
    SET state = $2
  WHERE id = $1
-RETURNING id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind
+RETURNING id, repo, epic_ref, state, created_at, updated_at, pause_policy, operator_agent, idempotency_key, working_dir, grooming_source, runner_kind, repository_id
 `
 
 type UpdateCampaignStateParams struct {
@@ -741,6 +747,7 @@ func (q *Queries) UpdateCampaignState(ctx context.Context, arg UpdateCampaignSta
 		&i.WorkingDir,
 		&i.GroomingSource,
 		&i.RunnerKind,
+		&i.RepositoryID,
 	)
 	return i, err
 }

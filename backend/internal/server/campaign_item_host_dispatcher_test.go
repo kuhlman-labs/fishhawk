@@ -1,6 +1,9 @@
 package server
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/dispatcherheartbeat"
@@ -303,4 +307,50 @@ func hostDispatcherObservationKeys() []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// TestCampaignStatus_StaleParentUnreadableDetail_NoUUID (E116.48 / #6201,
+// D108 F1): a stale heartbeat from a pre-upgrade dispatcher whose
+// parent_unreadable detail names the parent run id is sanitized at the READ
+// site, whatever the writer's version: campaign status and watch status
+// (campaigns[].items[].awaiting.host_dispatcher.refusal_detail) keep the
+// refusal and read the detail as the reason code, never the parent uuid.
+func TestCampaignStatus_StaleParentUnreadableDetail_NoUUID(t *testing.T) {
+	f, mem := hbAwaitingFixture(t)
+	parent := uuid.New()
+	rec := hdhRec("e2e-host", 0, func(hb *hostdispatcher.Heartbeat) {
+		hb.RunRefusals = append(hb.RunRefusals, hostdispatcher.RunRefusal{
+			RunID: f.host.ID.String(), Code: "parent_unreadable", Disposition: hostdispatcher.DispositionRefusing,
+			Detail:  "parent run " + parent.String() + " unreadable: get run: boom",
+			FirstAt: hdhNow.Add(-10 * time.Minute), LastAt: hdhNow.Add(-time.Minute),
+		})
+	})
+	if err := mem.Upsert(context.Background(), rec); err != nil {
+		t.Fatalf("seed heartbeat: %v", err)
+	}
+	w := callCampaignStatusAs(f.s, f.c.ID, gateViewReadIdentity())
+	if strings.Contains(strings.ToLower(w.Body.String()), parent.String()) {
+		t.Fatalf("campaign status body names the parent run %s:\n%s", parent, w.Body.String())
+	}
+	got, _ := statusAwaitingByRef(t, w)
+	host := got["issue:1"]
+	if host == nil || host.HostDispatcher == nil || host.HostDispatcher.RefusalCode != "parent_unreadable" ||
+		host.HostDispatcher.RefusalDetail != "parent_unreadable" {
+		t.Fatalf("campaign status host item = %+v; want the parent_unreadable refusal kept with detail = code", host)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v0/repos/acme/widgets/watch-status", nil)
+	req.SetPathValue("owner", "acme")
+	req.SetPathValue("name", "widgets")
+	ww := httptest.NewRecorder()
+	f.s.handleGetWatchStatus(ww, withIdentity(req, Identity{Subject: "github:op", TokenID: "tok-op", Scopes: []string{"read:runs", "read:audit"}}))
+	if ww.Code != http.StatusOK {
+		t.Fatalf("watch status = %d:\n%s", ww.Code, ww.Body.String())
+	}
+	if !strings.Contains(ww.Body.String(), `"refusal_code":"parent_unreadable"`) {
+		t.Fatalf("watch status lost the parent_unreadable refusal:\n%s", ww.Body.String())
+	}
+	if strings.Contains(strings.ToLower(ww.Body.String()), parent.String()) {
+		t.Fatalf("watch status body names the parent run %s:\n%s", parent, ww.Body.String())
+	}
 }

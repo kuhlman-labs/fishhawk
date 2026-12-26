@@ -1,0 +1,14 @@
+id: scenario:issue-6228/start-replay-keeps-original-run
+statement: A repeated POST /v0/runs with the same repository and key and a different valid workflow_sha returns HTTP 200 with the original run ID.
+verify_hint: Compare the HTTP 201 and 200 response IDs in the repository-local in-process HTTP harness TestCreateRun_IdempotencyKeyReplaysChangedPayload in backend/internal/server/runs_create_test.go.
+steps: From the sanctioned checkout at 7a06198fa077a26b51a7d7aa7851290f8720624a run cd backend && go test ./internal/server -count=1 -v -run '^TestCreateRun_IdempotencyKeyReplaysChangedPayload$'. Start twice with one repository and key and different valid workflow_sha values.
+assertions:
+    expected: HTTP 201 then 200 with the original run ID.
+    observed_at_record: TestCreateRun_IdempotencyKeyReplaysChangedPayload passed on 7a06198fa077a26b51a7d7aa7851290f8720624a in the in-process HTTP harness for this assertion. HTTP 201 then 200 with the original run ID.
+    repro_handle: cd backend && go test ./internal/server -count=1 -v -run '^TestCreateRun_IdempotencyKeyReplaysChangedPayload$'
+origin:
+    issue: 6228
+    pr: 6370
+    run_id: a33c6365-75e3-49ff-8312-d3269acddb1f
+    head_sha: 7a06198fa077a26b51a7d7aa7851290f8720624a
+    recorded_at: 2026-12-14T01:52:47Z

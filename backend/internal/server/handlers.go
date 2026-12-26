@@ -184,6 +184,15 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v0/crew-messages/{sequence}/respond", s.handleRespondCrewMessage)
 	mux.HandleFunc("POST /v0/crew-messages/{sequence}/escalation-decision", s.handleDecideCrewEscalation)
 	mux.HandleFunc("POST /v0/crew-messages/{sequence}/convert-to-concern", s.handleConvertCrewFindingToConcern)
+	// ADR-159 D2/D3/D5 captain-request routes (#5934, captain_request*.go).
+	// Every {id} route takes the ?repository= qualifier and answers one fixed
+	// 404 for an unknown, mismatched, cross-account or invisible request.
+	mux.HandleFunc("POST /v0/captain-requests", s.handleRaiseCaptainRequest)
+	mux.HandleFunc("GET /v0/captain-requests", s.handleListCaptainRequests)
+	mux.HandleFunc("GET /v0/captain-requests/{id}", s.handleGetCaptainRequest)
+	mux.HandleFunc("POST /v0/captain-requests/{id}/answer", s.handleAnswerCaptainRequest)
+	mux.HandleFunc("POST /v0/captain-requests/{id}/withdraw", s.handleWithdrawCaptainRequest)
+	mux.HandleFunc("POST /v0/captain-requests/{id}/dismiss", s.handleDismissCaptainRequest)
 	// Specialist jobs (ADR-097 D2/D6, E85.9 / #4300): not run-scoped (the
 	// subject may be a run, a campaign or a head SHA), so each handler scopes
 	// by the caller's account through the store. The result route writes only
@@ -338,6 +347,7 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v0/runs/{run_id}/acceptance/transcript", s.requireRunAccount(memberWrite, s.handleShipAcceptanceTranscript))
 	mux.HandleFunc("POST /v0/runs/{run_id}/installation-token", s.requireRunAccount(adminWrite, s.handleIssueInstallationToken))
 	mux.HandleFunc("POST /v0/runs/{run_id}/mcp-token", s.requireRunAccount(adminWrite, s.handleIssueMCPToken))
+	mux.HandleFunc("POST /v0/runs/{run_id}/plan-defects", s.requireRunAccount(memberWrite, s.handlePlanDefect))
 	mux.HandleFunc("POST /v0/runs/{run_id}/scope-amendments", s.requireRunAccount(memberWrite, s.handleRequestScopeAmendment))
 	mux.HandleFunc("GET /v0/runs/{run_id}/scope-amendments", s.requireRunAccount(readAccess, s.handleListScopeAmendments))
 	mux.HandleFunc("POST /v0/runs/{run_id}/scope-amendments/{amendment_id}/decision", s.requireRunAccount(memberWrite, s.handleDecideScopeAmendment))

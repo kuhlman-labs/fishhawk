@@ -548,6 +548,14 @@ func (s *Server) handleListScopeAmendments(w http.ResponseWriter, r *http.Reques
 		items = s.awaitScopeAmendmentDecision(r, runID, pending, wait, items)
 	}
 
+	// Lineage projection (#6201 C5): ONE runLineageViewer per request
+	// projects every item's reason and decision_reason
+	// (projectAmendmentText).
+	viewer := s.newRunLineageViewer(r.Context())
+	for i := range items {
+		items[i].Reason, items[i].DecisionReason = projectAmendmentText(viewer, runID, items[i].Reason, items[i].DecisionReason)
+	}
+
 	s.writeJSON(w, r, http.StatusOK, scopeAmendmentListResponse{Items: items})
 }
 
@@ -779,7 +787,7 @@ func (s *Server) handleDecideScopeAmendment(w http.ResponseWriter, r *http.Reque
 					"(category B) or fishhawk_retry_stage (category C), on which the agent may re-request",
 				map[string]any{
 					"status":          string(scopeamendment.StatusLapsed),
-					"decision_reason": lapsedDecisionReason(existing),
+					"decision_reason": lapsedDecisionReason(s.newRunLineageViewer(r.Context()), runID, existing),
 					"stage_id":        existing.StageID.String(),
 				})
 			return
@@ -811,18 +819,39 @@ func (s *Server) handleDecideScopeAmendment(w http.ResponseWriter, r *http.Reque
 	s.resumeAmendmentParkIfSettled(r.Context(), decided.RunID, decided.StageID, id.Subject)
 
 	resp := amendmentToResponse(decided)
+	resp.Reason, resp.DecisionReason = projectAmendmentText(s.newRunLineageViewer(r.Context()), runID, resp.Reason, resp.DecisionReason)
 	resp.EffectiveScopeFilesAfterApproval = effective
 	resp.MaxFilesChanged = maxFiles
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
 // lapsedDecisionReason is the decision_reason the amendment_lapsed refusal
-// reports; "" when the row carries none.
-func lapsedDecisionReason(a *scopeamendment.Amendment) string {
-	if a.DecisionReason == nil {
+// reports, projected through viewer (projectAmendmentText); "" when the row
+// carries none.
+func lapsedDecisionReason(viewer *runLineageViewer, runID uuid.UUID, a *scopeamendment.Amendment) string {
+	_, dr := projectAmendmentText(viewer, runID, "", a.DecisionReason)
+	if dr == nil {
 		return ""
 	}
-	return *a.DecisionReason
+	return *dr
+}
+
+// projectAmendmentText projects an amendment's free text through the
+// request's lineage viewer (#6201 C5, D115 H2): a recovery-folded reason
+// embeds the PARENT run's id (recover.go "... recovery of run <id>",
+// "inherited ... from parent run <id>"), and an agent or operator can type
+// one. Every UUID in reason and decisionReason the viewer does not admit
+// renders as "[redacted run]"; runID (the amendment's own run) is kept and
+// never looked up; an unreadable run redacts (fail closed). GET
+// scope-amendments, the decision's 200 echo and its 409 amendment_lapsed
+// details all project through it, so a caller reads one rule everywhere.
+func projectAmendmentText(viewer *runLineageViewer, runID uuid.UUID, reason string, decisionReason *string) (string, *string) {
+	reason = viewer.projectText(reason, runID)
+	if decisionReason != nil {
+		dr := viewer.projectText(*decisionReason, runID)
+		decisionReason = &dr
+	}
+	return reason, decisionReason
 }
 
 // resolveExecutingImplementStage returns the run's active-or-next

@@ -1,0 +1,527 @@
+#!/usr/bin/env -S python3 -I
+"""Check manual consolidation syntax and occurrence. Select a group or G.render/accept."""
+
+import argparse
+from functools import partial
+import hashlib
+import json
+from pathlib import Path
+import runpy
+
+
+HERE = Path(__file__).resolve().parent
+fixtures = runpy.run_path(str(HERE / "adr_fixtures.py"))
+grammar = runpy.run_path(str(HERE / "adr_consolidation.py"))
+analyze, match = grammar["analyze"], grammar["match"]
+digest = runpy.run_path(str(HERE / "adr_text.py"))["body_sha256"]
+vector = fixtures["VECTOR"]
+ID = "ADR-901"
+DRAFT = fixtures["DRAFT"]
+FINAL = fixtures["FINALS"]["accepted"]
+STATUS = b"**Status: accepted (ratified 2026-12-15).**"
+MANUAL = b"**Accepted 2026-12-15** by the Captain (manual ratification)."
+HEADING = b"### Consolidated clauses"
+META = b'- **Record metadata.** amends: ["ADR-001"]; supersedes: ["ADR-002"]; applies_to: ["manual/**"]'
+ACCEPT = ("accepted", "2026-12-15")
+cases = {}
+
+
+def equal(field, got, expected):
+    if got != expected:
+        raise AssertionError("%s expected %r, got %r" % (field, expected, got))
+
+
+def error(kind, line, reason):
+    return ("C-d4-" + kind, line, reason)
+
+
+def rendered(final=FINAL, draft=None, errors=(), verdict=ACCEPT, shift=0):
+    # Bind even faulty finals to their own H. Keep the quoted historical
+    # acceptance and all three occurrences intact throughout these probes.
+    expected = hashlib.sha256(final.replace(b"\r\n", b"\n").rstrip() + b"\n").hexdigest()
+    equal("H", digest(final), expected)
+    result = analyze(final, ID, draft)
+    equal("errors", result.errors, errors)
+    equal("disposition", result.disposition, verdict)
+    equal("metadata", result.metadata, vector["metadata"])
+    equal("count", len(result.blocks), 3)
+    for n, (block, want) in enumerate(zip(result.blocks, vector["blocks"]), 1):
+        equal("block", (block.ordinal, block.line, block.source_id, block.section, block.quote),
+              (n, (15, 19, 28)[n - 1] + shift, want["source_id"], tuple(want["section"]),
+               tuple(want["quote"][:-1].split("\n"))))
+        source = fixtures["SOURCES"][want["source_id"]]
+        equal("match", match(block, source),
+              (tuple(want["source_span"]), tuple(want["source_lines"]), None))
+    return result
+
+
+def literal(verdict, offsets):
+    result = rendered(fixtures["FINALS"][verdict], DRAFT, verdict=(verdict, "2026-12-15"))
+    equal("Decision", result.decision_spans, (tuple(vector[verdict]["decision_span"]),))
+    equal("markers", [(m.number, m.marker) for m in result.markers],
+          [(11, "heading"), (15, "prefix"), (19, "prefix"), (28, "prefix")])
+    equal("spans", [b.span for b in result.blocks], offsets)
+
+
+cases["G.render/accept"] = partial(literal, "accepted", [(303, 440), (441, 576), (588, 652)])
+cases["G.render/reject"] = partial(literal, "rejected", [(294, 431), (432, 567), (579, 643)])
+cases["G.render/replace-status"] = partial(
+    rendered, FINAL + b"**Status: untouched\n",
+    DRAFT.replace(b"**Status: proposed.**", b"**Status: proposed.** more") + b"**Status: untouched\n")
+cases["G.render/insert-status"] = partial(rendered, FINAL, DRAFT.split(b"\n", 2)[2])
+cases["G.render/normalize"] = partial(rendered, FINAL.replace(b"\n", b"\r\n") + b" \t", DRAFT)
+cases["G.render/leap-day"] = partial(
+    rendered, FINAL.replace(b"2026-12-15", b"2024-02-29"), DRAFT, verdict=("accepted", "2024-02-29"))
+cases["G.render/child"] = partial(
+    rendered, FINAL.replace(b"#### Date", b"### Decision"),
+    DRAFT.replace(b"#### Date", b"### Decision"))
+
+
+def decision_change(old, new, reason="expected manual disposition first",
+                    shift=0, verdict=None, line=9):
+    rendered(fixtures["replace_once"](FINAL, old, new), None,
+             (error("decision", line, reason),), verdict, shift)
+
+
+cases["G.render/product-reject"] = partial(
+    rendered, fixtures["FINALS"]["rejected"].replace(
+        b"by the Captain (manual ratification).", b"by forge-verified approval."),
+    None, (error("decision", 9, "expected manual disposition first"),), None)
+cases["G.render/bad-calendar"] = partial(
+    rendered, FINAL.replace(b"2026-12-15", b"2026-02-30"), None,
+    (error("decision", 9, "invalid disposition date"),), None)
+cases["G.render/quoted-history"] = partial(
+    rendered, FINAL.replace(b"#### Date", b"#### Recommendation / Decision"),
+    DRAFT.replace(b"#### Date", b"#### Recommendation / Decision"))
+
+
+def historical_acceptance():
+    old = b"Print the date in UTC."
+    quote = MANUAL.replace(b"2026-12-15", b"2024-02-29")
+    final = fixtures["FINALS"]["rejected"].replace(old, quote)
+    result = analyze(final, ID, DRAFT.replace(old, quote))
+    equal("errors", result.errors, ())
+    equal("disposition", result.disposition, ("rejected", "2026-12-15"))
+    equal("historical acceptance", result.blocks[2].quote, (quote.decode(),))
+
+
+cases["G.render/historical-acceptance"] = historical_acceptance
+cases["G.render/fenced"] = partial(
+    rendered, FINAL + b"~~~\n## Decision\n~~~", DRAFT + b"~~~\n## Decision\n~~~")
+cases["G.render/status-position"] = partial(
+    rendered, b"Intro\n" + FINAL, b"Intro\n" + DRAFT, shift=1)
+cases["G.render/tab-blank"] = partial(
+    rendered, FINAL.replace(b"## Decision\n\n", b"## Decision\n \t\n"),
+    DRAFT.replace(b"## Decision\n\n", b"## Decision\n \t\n"))
+cases["G.render/status-late"] = partial(
+    rendered, FINAL + b"**Status: accepted (ratified 2026-12-15).**\n",
+    DRAFT.split(b"\n", 2)[2] + b"**Status: accepted (ratified 2026-12-15).**\n",
+    (error("draft", 1, "final differs from rendered draft"),))
+gap = "expected two LF before ### Consolidated clauses"
+for name, args in {
+    "quoted-disposition-only": (MANUAL, b"> " + MANUAL),
+    "product-accept": (MANUAL, b"**Accepted 2026-12-15** by forge-verified approval."),
+    "override": (MANUAL, MANUAL + b" Adopt my override."),
+    "quoted-date": (MANUAL, MANUAL.replace(b"2026-12-15", b'"2026-12-15"')),
+    "missing-disposition": (MANUAL, b"", "expected manual disposition first", 0, None, 11),
+    "leading-prose": (MANUAL, b"Accept.\n" + MANUAL, "expected manual disposition first", 1),
+    "one-lf": (MANUAL + b"\n\n", MANUAL + b"\n", gap, -1, ACCEPT),
+    "three-lf": (MANUAL, MANUAL + b"\n", gap, 1, ACCEPT),
+    "padded-lf": (MANUAL + b"\n\n", MANUAL + b"\n\t\n", gap, 0, ACCEPT),
+    "two-dispositions": (MANUAL + b"\n\n", MANUAL + b"\n" + MANUAL + b"\n", gap, 0, ACCEPT),
+    "two-decisions": (META, META + b"\n## Decision", "expected one exact ## Decision", 0, None, 1),
+}.items():
+    cases["G.render/" + name] = partial(decision_change, *args)
+
+for name, replacement in {
+    "status-date": STATUS.replace(b"12-15", b"12-14"),
+    "status-verdict": b"**Status: rejected (2026-12-15).**",
+    "missing-status": b"",
+}.items():
+    cases["G.render/" + name] = partial(
+        rendered, FINAL.replace(STATUS, replacement), None,
+        (error("status", 1, "expected " + STATUS.decode()),))
+
+for name, (draft, reason) in {
+    "draft-prose": (DRAFT.replace(HEADING, b"Prose\n" + HEADING),
+                    "draft must start Decision with ### Consolidated clauses"),
+    "draft-empty": (DRAFT.split(HEADING)[0], "draft must start Decision with ### Consolidated clauses"),
+    "draft-two": (DRAFT + b"## Decision\n", "expected one exact ## Decision in draft"),
+    "draft-missing": (DRAFT.replace(b"## Decision\n", b""), "expected one exact ## Decision in draft"),
+    "draft-fence": (DRAFT + b"~~~", "unclosed draft fence"),
+    "draft-utf8": (DRAFT + b"\xff", "invalid draft UTF-8"),
+    "draft-only": (DRAFT + b"Prose", "final differs from rendered draft"),
+}.items():
+    cases["G.render/" + name] = partial(rendered, FINAL, draft, (error("draft", 1, reason),))
+for name, old, new in [("retained-byte", b"#### Date", b"#### date"),
+                       ("outside-edit", b"appendix", b"Appendix")]:
+    cases["G.render/" + name] = partial(
+        rendered, FINAL.replace(old, new), DRAFT,
+        (error("draft", 1, "final differs from rendered draft"),))
+
+
+# One small Decision for line-local faults. The citation starts on line 9.
+HEAD = STATUS + b"\n\n## Decision\n\n" + MANUAL + b"\n\n" + HEADING + b"\n\n"
+PREFIX = b"> adr-quote: ADR-001 "
+CITE = PREFIX + b'["## Decision"]'
+BLOCK = CITE + b"\n>\n> Rule."
+TAIL = b"\n\n## Consequences\n\n" + META + b"\n"
+
+
+def syntax(body, errors, metadata=vector["metadata"]):
+    result = analyze(body, ID)
+    equal("errors", result.errors, errors)
+    equal("metadata", result.metadata, metadata)
+    return result
+
+
+def no_decision(heading):
+    result = syntax(HEAD.replace(b"## Decision\n", heading) + BLOCK + TAIL, (
+        error("decision", 1, "expected one exact ## Decision"),
+        error("marker", 7, "misplaced reserved heading"),
+        error("marker", 9, "misplaced citation")))
+    equal("absent", (result.decision_spans, result.disposition), ((), None))
+
+
+cases["G.render/missing-decision"] = partial(no_decision, b"\n")
+cases["G.render/inexact-decision"] = partial(no_decision, b" ## Decision\n")
+
+
+def metadata(row, reason, number=15):
+    syntax(HEAD + BLOCK + TAIL.replace(META, row), (error("metadata", number, reason),), None)
+
+
+missing = "expected one Record metadata line in ## Consequences"
+for name, args in {
+    "absent": (b"", missing, 1),
+    "duplicate": (META + b"\n" + META, missing, 16),
+    "wrong-section": (b"  # End\n" + META, missing, 1),
+    "fenced": (b"```\n" + META + b"\n```", missing, 1),
+    "quoted": (b"> " + META, missing, 1),
+    "order": (META.replace(b'amends: ["ADR-001"]; supersedes: ["ADR-002"]',
+                           b'supersedes: ["ADR-002"]; amends: ["ADR-001"]'), "expected amends"),
+    "later-key": (META.replace(b"applies_to:", b"applies:"), "expected applies_to"),
+    "second-section": (b"## Other\n" + META, missing, 1),
+    "bad-array": (META.replace(b'["ADR-002"]', b'["ADR-002",]'), "invalid JSON"),
+    "nonstring": (META.replace(b'["manual/**"]', b'[null]'), "expected strings"),
+    "trailing": (META + b".", "trailing metadata"),
+    "surrogate": (META.replace(b"manual/**", br"\udead"), "invalid Unicode"),
+}.items():
+    cases["G.metadata/" + name] = partial(metadata, *args)
+
+glob = 'a"]; supersedes: []; applies_to: ["b\\c,é/**'
+escaped = META.replace(b'["manual/**"]', json.dumps([glob]).encode())
+cases["G.metadata/escaped-delimiter"] = partial(
+    syntax, HEAD + BLOCK + TAIL.replace(META, b"### Detail\n> " + META + b"\n" + escaped),
+    (), dict(vector["metadata"], applies_to=[glob]))
+
+
+def metadata_tail(padding):
+    # Only the physical ending varies. H, reviewed bytes and spans stay fixed.
+    for ending in (b"", b"\n", b"\r\n"):
+        final = FINAL[:-1] + padding + ending
+        equal("final H", digest(final), vector["accepted"]["expectation"]["final_body_sha256"])
+        result = analyze(final, ID, DRAFT)
+        equal("errors", result.errors, ())
+        equal("proposal", result.metadata, vector["metadata"])
+        equal("last span", result.blocks[-1].span, (588, 652))
+
+
+def internal_tail(suffix):
+    # Put the same bytes in both copies so only metadata parsing can refuse.
+    final = FINAL[:-1] + suffix + b"\n"
+    draft = DRAFT[:-1] + suffix + b"\n"
+    equal("final H", digest(final), hashlib.sha256(final).hexdigest())
+    result = analyze(final, ID, draft)
+    equal("errors", result.errors, (error("metadata", 34, "trailing metadata"),))
+    equal("proposal", result.metadata, None)
+
+
+def changed_value():
+    final = FINAL.replace(b'["manual/**"]', b'["changed/**"]')
+    equal("final H", digest(final), hashlib.sha256(final).hexdigest())
+    result = analyze(final, ID, DRAFT)
+    equal("errors", result.errors, (error("draft", 1, "final differs from rendered draft"),))
+    equal("proposal", result.metadata, dict(vector["metadata"], applies_to=["changed/**"]))
+
+
+cases["G.metadata/eof-space"] = partial(metadata_tail, b" \t")
+cases["G.metadata/eof-line"] = partial(metadata_tail, b"\n \t")
+cases["G.metadata/eof-unicode"] = partial(metadata_tail, "\u2003\n\u3000".encode())
+cases["G.metadata/internal-space"] = partial(internal_tail, b" \nLater.")
+cases["G.metadata/internal-data"] = partial(internal_tail, b"x")
+cases["G.metadata/changed-value"] = changed_value
+
+
+def recovery(broken, *errors, head=HEAD, gap=b"\n\n"):
+    result = syntax(head + broken + gap + BLOCK + TAIL, errors)
+    equal("count", len(result.blocks), 2)
+    first, last = result.blocks
+    equal("first", (first.ordinal, first.line, first.errors), (1, 9, tuple(
+        item for item in errors if item[1] == 9)))
+    expected_id = "ADR-001" if broken.startswith(PREFIX) else (
+        "ADR-901" if broken.startswith(b"> adr-quote: ADR-901 ") else None)
+    equal("source", first.source_id, expected_id)
+    source = b"## Decision\nRule."
+    equal("invalid", match(first, source), (None, None, first.errors[0]))
+    equal("last", (last.ordinal, last.line, last.source_id, last.errors),
+          (2, 9 + (broken + gap).count(b"\n"), "ADR-001", ()))
+    equal("recovered", match(last, source), ((12, 17), (2, 2), None))
+
+
+bad_header = "expected ADR-NNN with single spaces"
+for name, (citation, reason) in {
+    "bad-id": (CITE.replace(b"001", b"01"), bad_header),
+    "nonascii-id": (CITE.replace(b"001", "00１".encode()), bad_header),
+    "self": (CITE.replace(b"001", b"901"), "self citation"),
+    "no-space": (CITE.replace(b": ", b":"), bad_header),
+    "extra-space": (CITE.replace(b" [", b"  ["), "invalid JSON"),
+    "tab-space": (CITE.replace(b" [", b"\t["), bad_header),
+    "bad-json": (CITE[:-1], "invalid JSON"),
+    "nonarray": (PREFIX + b'"## Decision"', "expected array"),
+    "empty-path": (PREFIX + b"[]", "empty section path"),
+    "nonstring": (PREFIX + b'["## Decision",0]', "expected strings"),
+    "surrogate": (PREFIX + br'["## \ud800"]', "invalid Unicode"),
+    "linebreak": (PREFIX + br'["## A\nB"]', "line break in section"),
+    "carriage": (PREFIX + br'["## A\rB"]', "line break in section"),
+    "trailing": (CITE + b" ", "trailing citation"),
+    "deep": (PREFIX + b"[" * 5000, "invalid JSON"),
+}.items():
+    cases["G.block/" + name] = partial(recovery, BLOCK.replace(CITE, citation),
+                                      error("citation", 9, reason))
+
+for name, (payload, reason) in {
+    "missing-separator": (b"> Rule.", "expected bare > separator"),
+    "padded-separator": (b"> \n> Rule.", "expected bare > separator"),
+    "no-payload": (b">", "missing quotation"),
+    "missing-prefix": (b">\nRule.", "missing > prefix"),
+    "padded-empty": (b">\n> Rule.\n> \n> End.", "padded empty line"),
+    "blank-start": (b">\n>\n> Rule.", "blank quotation boundary"),
+    "blank-end": (b">\n> Rule.\n>  \t", "blank quotation boundary"),
+}.items():
+    cases["G.block/" + name] = partial(recovery, CITE + b"\n" + payload, error("block", 9, reason))
+
+cases["G.block/citation-only"] = partial(
+    recovery, CITE, error("block", 9, "expected bare > separator"))
+cases["G.block/no-gap"] = partial(
+    recovery, BLOCK, error("block", 9, "missing gap between blocks"), gap=b"\n")
+cases["G.block/co-fault"] = partial(
+    recovery, CITE[:-1] + b"\n>\nRule.", error("decision", 5, "expected manual disposition first"),
+    error("citation", 9, "invalid JSON"), error("block", 9, "missing > prefix"),
+    head=HEAD.replace(MANUAL, b"Approved."))
+cases["G.block/no-block"] = partial(
+    syntax, HEAD + TAIL, (error("marker", 7, "missing citation"),))
+for kind, marker in [("heading", b" " + HEADING), ("prefix", b">ADR-QUOTE:")]:
+    cases["G.block/isolated-" + kind] = partial(
+        syntax, HEAD.split(HEADING)[0] + marker + TAIL, (
+            error("decision", 5, gap), error("marker", 1, "expected one ### Consolidated clauses"),
+            error("marker", 7, "inexact " + kind), error("marker", 1, "missing citation")))
+cases["G.block/near-heading"] = partial(
+    syntax, HEAD + HEADING.lower() + b"\n" + BLOCK + TAIL, (error("marker", 9, "inexact heading"),))
+cases["G.block/near-prefix"] = partial(
+    syntax, HEAD + CITE.upper() + b"\n" + BLOCK + TAIL, (error("marker", 9, "inexact prefix"),))
+cases["G.block/repeated"] = partial(
+    syntax, HEAD + HEADING + b"\n" + BLOCK + TAIL,
+    (error("marker", 9, "expected one ### Consolidated clauses"),))
+cases["G.block/erased"] = partial(
+    syntax, HEAD.split(HEADING)[0] + TAIL, (
+        error("decision", 5, gap), error("marker", 1, "expected one ### Consolidated clauses"),
+        error("marker", 1, "missing citation")))
+cases["G.block/unclosed"] = partial(
+    syntax, HEAD + BLOCK + TAIL + b"~~~\n" + CITE, (error("fence", 16, "unclosed fence"),))
+cases["G.block/fenced-decoy"] = partial(
+    syntax, b"~~~\n" + BLOCK + b"\n" + HEADING + b"\n~~~\n" + HEAD + BLOCK + TAIL, ())
+for name, data in [("free-text", b"Prose"), ("fenced-prose", b"~~~\n### Example\n~~~"),
+                   ("level-seven", b"####### Rule")]:
+    cases["G.block/" + name] = partial(
+        syntax, HEAD + data + b"\n" + BLOCK + TAIL,
+        tuple(error("block", n + 9, "expected heading, blank or citation")
+              for n in range(data.count(b"\n") + 1)))
+
+
+def misplaced():
+    result = syntax(BLOCK + b"\n\n" + HEAD + BLOCK + TAIL, (
+        error("marker", 1, "misplaced citation"),))
+    equal("positions", [(b.line, b.errors) for b in result.blocks],
+          [(1, result.errors), (13, ())])
+    equal("later", match(result.blocks[1], b"## Decision\nRule."), ((12, 17), (2, 2), None))
+
+
+cases["G.block/misplaced"] = misplaced
+cases["G.block/misplaced-heading"] = partial(
+    syntax, HEADING + b"\n" + HEAD + BLOCK + TAIL,
+    (error("marker", 8, "expected one ### Consolidated clauses"),
+     error("marker", 1, "misplaced reserved heading")))
+cases["G.block/after-decision"] = partial(
+    syntax, HEAD + BLOCK + TAIL + BLOCK, (error("marker", 16, "misplaced citation"),))
+cases["G.block/after-heading"] = partial(
+    syntax, HEAD + BLOCK + TAIL + HEADING,
+    (error("marker", 16, "expected one ### Consolidated clauses"),
+     error("marker", 16, "misplaced reserved heading")))
+cases["G.block/fence-boundary"] = partial(
+    syntax, HEAD + BLOCK + b"\n~~~\n~~~" + TAIL, tuple(
+        error("block", n, "expected heading, blank or citation") for n in (12, 13)))
+cases["G.render/truncated"] = partial(
+    syntax, TAIL + HEAD.split(MANUAL)[0] + MANUAL, (
+        error("decision", 10, gap), error("marker", 1, "expected one ### Consolidated clauses"),
+        error("marker", 1, "missing citation")))
+cases["G.render/empty"] = partial(
+    syntax, HEAD.split(MANUAL)[0] + TAIL, (
+        error("decision", 1, "expected manual disposition first"),
+        error("marker", 1, "expected one ### Consolidated clauses"),
+        error("marker", 1, "missing citation")))
+
+
+def eof_block():
+    result = syntax(TAIL + HEAD + BLOCK + b" \t", ())
+    equal("last quote", result.blocks[0].quote, ("Rule.",))
+
+
+def eof_lines():
+    body = TAIL + HEAD + BLOCK + b"\n"
+    result = syntax(body + "\n\u3000\n".encode(), ())
+    equal("last byte", result.blocks[0].span[1], len(body))
+
+
+cases["G.block/eof"] = eof_block
+cases["G.block/eof-lines"] = eof_lines
+
+
+def separated(gap_bytes):
+    result = syntax(HEAD + BLOCK + gap_bytes + BLOCK + TAIL, ())
+    equal("blocks", [(b.line, b.quote) for b in result.blocks], [(9, ("Rule.",)), (13, ("Rule.",))])
+
+
+def another_record():
+    result = syntax(HEAD + CITE + b"\n>\n> Print the date in UTC." + TAIL, ())
+    block, = result.blocks
+    equal("source", block.source_id, "ADR-001")
+    equal("other record", match(block, fixtures["SOURCES"][block.source_id]),
+          (None, None, error("quote", 10, "no contiguous whole-line match")))
+    equal("decoy", match(block, fixtures["SOURCES"]["ADR-002"]), ((54, 77), (5, 5), None))
+
+
+cases["G.match/other-record"] = another_record
+cases["G.match/blank-gap"] = partial(separated, b"\n\t\n")
+cases["G.match/heading-gap"] = partial(separated, b"\n###### Topic\n")
+
+
+def occurrence(source, path, quote, expected):
+    citation = b"> adr-quote: ADR-001 " + json.dumps(path).encode()
+    # A literal CR at line end needs a distinct CRLF terminator.
+    newline = b"\r\n" if "\r\n" in quote else b"\n"
+    payload = newline.join((b"> " + line if line else b">") for line in quote.encode().split(b"\n"))
+    result = syntax(HEAD + citation + b"\n>\n" + payload + TAIL, ())
+    block, = result.blocks
+    equal("section", block.section, tuple(path))
+    equal("quote", block.quote, tuple(quote.split("\n")))
+    equal("match", match(block, source.encode()), expected)
+
+
+root = ["## Decision"]
+child = root + ["### Text"]
+for name, (source, path, quote, span, lines) in {
+    "escaped-heading": ('## "é"\\u0041\nRule.', ['## "é"\\u0041'], "Rule.", (14, 19), (2, 2)),
+    "nested-list": ("## Decision\n - A\n   - B\n", root, " - A\n   - B", (12, 24), (2, 3)),
+    "internal-empty": ("## Decision\nA\n\nB\n", root, "A\n\nB", (12, 17), (2, 4)),
+    "whitespace-line": ("## Decision\nA\n \t\nB", root, "A\n \t\nB", (12, 18), (2, 4)),
+    "subsection": ("## Decision\n### Text\nRule.\n", root, "Rule.", (21, 27), (3, 3)),
+    "repeated": ("## Decision\nRule.\nRule.\n", root, "Rule.", (12, 18), (2, 2)),
+    "duplicate-elsewhere": ("## A\n### Text\nRule.\n## Decision\n### Text\nRule.", child,
+                            "Rule.", (41, 46), (6, 6)),
+    "recommendation": ("## Recommendation\nRule.", ["## Recommendation"], "Rule.", (18, 23), (2, 2)),
+    "amendment": ("## Amendment\nRule.", ["## Amendment"], "Rule.", (13, 18), (2, 2)),
+    "adopting-decision": ("## Decision\nAdopt A.", root, "Adopt A.", (12, 20), (2, 2)),
+    "crlf": ("## Decision\r\nA\r\nB\r\n", root, "A\nB", (13, 19), (2, 3)),
+    "eof": ("## Decision\nRule.\u3000\n\n", root, "Rule.", (12, 21), (2, 2)),
+    "literal-cr": ("## Decision\nA\rB\n", root, "A\rB", (12, 16), (2, 2)),
+    "double-cr": ("## Decision\nA\r\r\nB\n", root, "A\r\nB", (12, 18), (2, 3)),
+    "unicode-data": ("## Decision\nA\u2028B\n", root, "A\u2028B", (12, 18), (2, 2)),
+    "fenced-decoy": ("~~~\n## Decision\n~~~\n## Decision\nRule.", root, "Rule.", (32, 37), (5, 5)),
+}.items():
+    cases["G.match/" + name] = partial(occurrence, source, path, quote, (span, lines, None))
+
+for name, (source, path, line, reason) in {
+    "heading-case": ("## decision\nRule.", root, 1, "missing H2"),
+    "heading-indent": ("  ## Decision\nRule.", root, 1, "missing H2"),
+    "wrong-section": ("## Other\nRule.", root, 1, "missing H2"),
+    "ambiguous-root": ("## Decision\nRule.\n## Decision\nOther.", root, 1, "ambiguous H2"),
+    "ambiguous-eof": ("## Decision\nRule.\n## Decision \t", root, 1, "ambiguous H2"),
+    "ambiguous-child": ("## Decision\n### Text\nRule.\n### Text", child, 1, "ambiguous H3"),
+    "wrong-parent": ("## Decision\n## Other\n### Text\nRule.", child, 1, "missing H3"),
+    "skipped-level": ("## Decision\n#### Text\nRule.", root + ["#### Text"], 1, "missing H3"),
+    "nonchild": ("## Decision\n### Text\n### B\n#### C\nRule.", child + ["#### C"], 2, "missing H4"),
+    "not-h2": ("# Decision\nRule.", ["# Decision"], 1, "missing H2"),
+    "fenced-heading": ("~~~\n## Decision\nRule.\n~~~", root, 1, "missing H2"),
+    "quoted-heading": ("> ## Decision\nRule.", root, 1, "missing H2"),
+}.items():
+    cases["G.match/" + name] = partial(
+        occurrence, source, path, "Rule.", (None, None, error("section", line, reason)))
+
+for name, (actual, quote) in {
+    "cross-boundary": ("A\n## Other\nB", "A\n## Other\nB"),
+    "fragment": ("A Rule.", "Rule."),
+    "prefix": ("Rule. Full paragraph.", "Rule."),
+    "h1-end": ("A\n# Other\nRule.", "Rule."),
+    "noncontiguous": ("A\nX\nB", "A\nB"),
+    "one-byte": ("RulE.", "Rule."),
+    "indent": (" Rule.", "Rule."),
+    "tab": ("A\tB", "A B"),
+    "punctuation": ("Rule!", "Rule."),
+    "paraphrase": ("Use UTC.", "Print the date in UTC."),
+}.items():
+    cases["G.match/" + name] = partial(
+        occurrence, "## Decision\n" + actual + "\n## Decoy\n" + quote, root, quote,
+        (None, None, error("quote", 1, "no contiguous whole-line match")))
+cases["G.match/child-boundary"] = partial(
+    occurrence, "## Decision\n### Text\n### Other\nRule.", child, "Rule.",
+    (None, None, error("quote", 2, "no contiguous whole-line match")))
+cases["G.match/heading-only"] = partial(
+    occurrence, "## Decision\nOther.", root, "## Decision",
+    (None, None, error("quote", 1, "no contiguous whole-line match")))
+cases["G.match/unclosed"] = partial(
+    occurrence, "## Decision\nRule.\n~~~", root, "Rule.", (None, None, error("fence", 3, "unclosed fence")))
+
+
+def byte_case(variant, source_span, block_span, last_line):
+    layers = fixtures["byte_spec"](variant)["layers"]
+    proof, candidate = layers["external"], layers["candidate"]
+    record = candidate["901-manual.md"]
+    final = record[record.index(b"**Status:"):]
+    expected = hashlib.sha256(final.replace(b"\r\n", b"\n")).hexdigest()
+    for pair in (proof["expectations/901.json"], candidate["consolidations/901.json"]):
+        equal("final H", json.loads(pair)["final_body_sha256"], expected)
+    analysis = analyze(final, ID, proof["drafts/901.md"])
+    equal("render", analysis.errors, ())
+    block = analysis.blocks[2]
+    equal("physical citation", (block.ordinal, block.line, block.span), (3, 28, block_span))
+    want = ((source_span, (5, 5), None) if source_span else
+            (None, None, error("quote", 1, "no contiguous whole-line match")))
+    for layer in ("P", "B", "candidate"):
+        raw = layers[layer]["002-date.md"]
+        source = raw[raw.index(b"## Decision"):]
+        equal(layer, match(block, source), want)
+    equal("payload", block.quote, (last_line,))
+
+
+utc = "Print the date in UTC."
+for variant, args in {
+    "source-crlf": ((58, 82), (588, 652), utc),
+    "quote-crlf": ((54, 77), (615, 682), utc),
+    "source-space": (None, (588, 652), utc),
+    "quote-space": (None, (588, 653), utc + " "),
+    "both-space": ((54, 78), (588, 653), utc + " "),
+    "source-eof": ((54, 82), (588, 652), utc),
+}.items():
+    cases["G.match/" + variant] = partial(byte_case, variant, *args)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    groups = {name.split("/")[0] for name in cases}
+    parser.add_argument("case", nargs="?", choices=sorted(groups.union(cases)))
+    selected = parser.parse_args().case
+    for name, run in cases.items():
+        if selected is None or selected in (name, name.split("/")[0]):
+            run()
+            print("PASS:", name)

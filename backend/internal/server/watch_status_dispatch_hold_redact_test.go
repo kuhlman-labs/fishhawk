@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -246,5 +248,119 @@ func TestWatchStatusDispatchHoldRedaction_UntilMergedUnknownTargetHidden(t *test
 				t.Fatalf("dispatch_hold_until_merged entries = %v; want C %s and C2 %s named (fixture validity)", got, w.c.ID, w.c2.ID)
 			}
 		})
+	}
+}
+
+// wdrStrandedSince returns the since of runID's stranded_stages entry, or ""
+// with the run not listed.
+func wdrStrandedSince(t *testing.T, m map[string]any, runID uuid.UUID) string {
+	t.Helper()
+	st, ok := m["stranded_stages"].([]any)
+	if !ok {
+		t.Fatalf("stranded_stages absent: %v", m["unavailable"])
+	}
+	for _, e := range st {
+		row, _ := e.(map[string]any)
+		if row["run_id"] == runID.String() {
+			s, _ := row["since"].(string)
+			return s
+		}
+	}
+	return ""
+}
+
+// TestWatchStatusDispatchHoldRedaction_StrandedSinceIgnoresHiddenAncestorClear
+// (#6201 slice 2): the stranded since folds an ancestor's hold clears only
+// when runRowVisible admits the ancestor. Mechanism: C (account A, host-
+// spawnable) has a pending implement stage quiet for 30 minutes, far past the
+// 10-minute stranded bound, and is DecomposedFrom P, which carries a
+// set-then-cleared hold whose cleared row is ONE minute old (so P holds
+// nothing and C inherits no hold). Folding P's clear moves since to one
+// minute ago and drops C out of stranded_stages. Hidden arm (P in account B):
+// C IS stranded with since = the stage's own UpdatedAt, and the body names
+// neither P nor the clear time; deleting the runRowVisible skip in
+// latestHoldClear folds the fresh clear and C drops out (RED). Visible arm
+// (P in account A): C is NOT stranded, so a skip made unconditional (never
+// folding ancestors) goes RED here.
+func TestWatchStatusDispatchHoldRedaction_StrandedSinceIgnoresHiddenAncestorClear(t *testing.T) {
+	for _, tc := range []struct {
+		name, parentAcct string
+		wantStranded     bool
+	}{
+		{"hidden ancestor clear ignored", wstAcctB, true},
+		{"visible ancestor clear folded", wstAcctA, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchStatusFixture(t)
+			p := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateRunning, wsNow.Add(-2*time.Hour))
+			p.AccountID = tc.parentAcct
+			untilMergedWstSeed(f.aud, p.ID, CategoryRunDispatchHoldSet, 5,
+				runDispatchHoldAuditPayload{Action: runDispatchHoldActionSet, Reason: wdrReasonMarker, Actor: wdrHolder})
+			untilMergedWstSeed(f.aud, p.ID, CategoryRunDispatchHoldCleared, 6,
+				runDispatchHoldAuditPayload{Action: runDispatchHoldActionClear, Reason: wdrReasonMarker, Actor: wdrHolder})
+			c, impl := f.run(wstAcctA, true)
+			f.runs.mu.Lock()
+			c.DecomposedFrom = &p.ID
+			f.runs.mu.Unlock()
+
+			raw, m := f.body(wstIdentity(wstAcctA))
+			if h := untilMergedWstRunHold(t, m, c.ID); h != nil {
+				t.Fatalf("runs[C] dispatch_hold = %v; P's hold is cleared, so C holds nothing (fixture validity)", h)
+			}
+			since := wdrStrandedSince(t, m, c.ID)
+			if !tc.wantStranded {
+				if since != "" {
+					t.Fatalf("C stranded since %s; P is visible, so its fresh clear moves since past the bound", since)
+				}
+				return
+			}
+			want := impl.UpdatedAt.UTC().Format(time.RFC3339)
+			if since == "" {
+				t.Fatalf("C not stranded; a hidden ancestor's clear must not move since:\n%s", raw)
+			}
+			if got, err := time.Parse(time.RFC3339Nano, since); err != nil || !got.Equal(impl.UpdatedAt) {
+				t.Fatalf("C stranded since = %s; want the stage's own UpdatedAt %s", since, want)
+			}
+			if strings.Contains(raw, p.ID.String()) || strings.Contains(raw, wdrReasonMarker) {
+				t.Fatalf("watch body names the hidden ancestor or its hold:\n%s", raw)
+			}
+		})
+	}
+}
+
+// TestWatchStatusDispatchHoldRedaction_OwnHoldDelayKeyHiddenAncestor (#6201
+// C1, the watch-status render): C (account A, live) carries its OWN
+// watch-set hold whose setter.delay_key is "lineage:<P>" with P, C's
+// decomposition parent, in account B. An own hold passes forViewer's
+// visibility check intact; the composer's lineage admits (D108 R1, on
+// runRowVisible) rejects P, so the setter projection renders P as the
+// redacted token. Mechanism: mutating projectHoldSetter to return h unchanged puts
+// "lineage:<P>" in runs[C].dispatch_hold (RED on the delay_key and the
+// raw-body assertion).
+func TestWatchStatusDispatchHoldRedaction_OwnHoldDelayKeyHiddenAncestor(t *testing.T) {
+	f := newWatchStatusFixture(t)
+	p := seedRun(f.runs.fakeRepo, wstRepo, "feature_change", run.StateRunning, wsNow.Add(-2*time.Hour))
+	p.AccountID = wstAcctB
+	c, _ := f.run(wstAcctA, true)
+	f.runs.mu.Lock()
+	c.DecomposedFrom = &p.ID
+	f.runs.mu.Unlock()
+	untilMergedWstSeed(f.aud, c.ID, CategoryRunDispatchHoldSet, 5, runDispatchHoldAuditPayload{
+		Action: runDispatchHoldActionSet, Reason: "own watch hold", Actor: "watch:seat",
+		dispatchHoldSetFields: dispatchHoldSetFields{Setter: &dispatchHoldSetter{
+			Kind: dispatchHoldSetterWatch, SeatID: "seat-1", DelayKey: "lineage:" + p.ID.String(),
+		}},
+	})
+	raw, m := f.body(wstIdentity(wstAcctA))
+	h := untilMergedWstRunHold(t, m, c.ID)
+	if h == nil || h["inherited"] != false || h["held_run_id"] != c.ID.String() {
+		t.Fatalf("runs[C] dispatch_hold = %v; want C's OWN hold", h)
+	}
+	setter, _ := h["setter"].(map[string]any)
+	if setter == nil || setter["delay_key"] != "lineage:"+redactedRunToken {
+		t.Fatalf("runs[C] setter = %v; want delay_key %q", setter, "lineage:"+redactedRunToken)
+	}
+	if strings.Contains(strings.ToLower(raw), p.ID.String()) {
+		t.Fatalf("watch body names the hidden ancestor %s:\n%s", p.ID, raw)
 	}
 }

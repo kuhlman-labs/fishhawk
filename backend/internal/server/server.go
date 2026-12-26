@@ -32,6 +32,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/configsource"
@@ -984,6 +985,17 @@ type Config struct {
 	// refuses every watch token 503 watch_seat_unverifiable.
 	WatchSeatRepo watchseat.Repository
 
+	// WatchAllStopMaxExpiry bounds how far ahead an officer-of-the-watch
+	// repository all stop may set expires_at (ADR-151 D5, #6185): a watch
+	// engage beyond it is REFUSED 400 watch_all_stop_expiry_too_far, never
+	// clamped (Captain D23 A). The zero value is allstop.DefaultWatchMaxExpiry
+	// (embedders, tests); a negative value is passed through and refused 500
+	// watch_all_stop_bound_invalid by allstop.CheckWatchExpiry (fail closed).
+	// fishhawkd sets it from --watch-all-stop-max-expiry /
+	// FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY. Resolved by watchAllStopMaxExpiry
+	// (repository_all_stop_watch.go).
+	WatchAllStopMaxExpiry time.Duration
+
 	// UserReportCursors is the E81.1 user-report cursor store (#3771): the
 	// per-repository, per-source watermark over the forge's user-report
 	// feed. The comms gather (#3775 phase 4) reads it through a deferring
@@ -1328,6 +1340,12 @@ type Config struct {
 	// retires within one SweepInterval. Wired in serve.go from the one
 	// captainrequest.Evaluator. See captain_request_hooks.go.
 	CaptainRequestRetirer MergeEvidenceRetirer
+	// CaptainRequestDesk serves the six ADR-159 captain-request routes
+	// (#5934, captain_request*.go): raise, list, read, answer, withdraw and
+	// dismiss. nil answers 503 captain_requests_unconfigured on all six.
+	// Wired in serve.go from the ONE captainRequestDesk the evaluator above
+	// shares, so a route-closed request fires the request_closed cascade.
+	CaptainRequestDesk *captainrequest.Desk
 	// ConfigSources is the deprecated-configuration registry (ADR-161 D6,
 	// #5996) the trace ingest reads to synthesize an unreported demand source
 	// for a registered runner field the runner did not report. Nil means
@@ -1841,6 +1859,7 @@ func New(cfg Config) *Server {
 		// #4785: the read-only fan-in verify readiness hook that holds a
 		// decomposed parent's acceptance until the consolidated head settles.
 		cfg.Orchestrator.FanInVerify = s
+		cfg.Orchestrator.ChildPRRecovery = s.childPRRecovery
 		// #3389: completeRun's cancelled resolution (a PR closed without
 		// merge cancels the review stage, then the run) reaches the same
 		// dropped-retirement recorder the REST and budget cancel sinks call.

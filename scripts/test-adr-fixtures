@@ -1,0 +1,296 @@
+#!/usr/bin/env -S python3 -I
+"""Check the public ADR fixture builder against independent Git and disk reads."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+
+
+HERE = Path(__file__).resolve().parent
+EXAMPLE = json.loads((HERE.parent / "docs/spec/examples/adr-consolidations-v1.json").read_bytes())
+CHECK = unittest.TestCase()
+PIN = "0afe21fc1967151449db24ed550c68860cf93a03"
+COMPANION = "consolidations/901.json"
+# Verdict, explicit base, origin/main, detached HEAD. Swap the applied and
+# later commits so neither Git selector can stand in for the other.
+LAYERS = {
+    "F.layers-accepted": ("accepted", "B", "L", "A"),
+    "F.layers-rejected": ("rejected", "P", "A", "L"),
+}
+
+
+VARIANTS = ("source-crlf", "quote-crlf", "source-space", "quote-space", "both-space", "source-eof")
+CASES = (*LAYERS, "F.nested", "F.mixed", "F.two-pins", *("F.bytes/" + v for v in VARIANTS))
+
+
+def git(repo, *args, data=None):
+    env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.check_output(["git", "-C", str(repo), *args], env=env, input=data, timeout=10)
+
+
+def tree(repo, oid):
+    """Read the actual blobs named by the tree, including unexpected paths."""
+    entries = git(repo, "ls-tree", "-rz", oid + ":docs/adr").split(b"\0")
+    batch = git(repo, "cat-file", "--batch",
+                data=b"".join(e.split(b"\t", 1)[0].split()[2] + b"\n" for e in entries[:-1]))
+    files = {}
+    for entry in entries[:-1]:
+        info, path = entry.split(b"\t", 1)
+        header, _, batch = batch.partition(b"\n")
+        oid, kind, size = header.split()
+        CHECK.assertEqual((kind, info), (b"blob", b"100644 blob " + oid))
+        files[path.decode()] = batch[:int(size)]
+        batch = batch[int(size) + 1:]
+    CHECK.assertEqual(batch, b"")
+    return files
+
+
+def disk(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes()
+            for p in root.rglob("*") if p.is_file()}
+
+
+def check_case(build, root, case):
+    verdict, base, ref, head = LAYERS[case]
+    # Make B distinguishable from P by content as well as ancestry.
+    seed = {"verdict": verdict, "B": {"README.md": b"refreshed base\n"}}
+    clean = build(root / "clean", dict(seed, head="A"))
+    applied, refreshed, pin = git(clean.history, "rev-list", "HEAD").decode().split()
+    original = tree(clean.history, applied)
+    expected = dict(EXAMPLE[verdict]["expectation"], source_commit=PIN)
+
+    # Change the encoding of the external tuple only. The reviewed draft is
+    # removed, and opposite source files are edited/deleted in the two trees.
+    compact = json.dumps(EXAMPLE[verdict]["expectation"], sort_keys=True).encode()
+    f = build(root / "changed", dict(
+        seed, base=base, ref=ref, head=head,
+        candidate={"001-source.md": b"candidate\n", "002-date.md": None},
+        L={"001-source.md": None, "002-date.md": b"later\n"},
+        work={"README.md": b"working only\n"},
+        external={"drafts/901.md": None, "expectations/901.json": compact}))
+
+    check = CHECK
+    later, a, b, p = git(f.history, "rev-list", f.oids["L"]).decode().split()
+    check.assertEqual((a, b, p, pin), (applied, refreshed, PIN, PIN), case + " ancestors")
+    ids = {"P": PIN, "B": refreshed, "A": applied, "L": later}
+    check.assertEqual(f.oids, ids, case + " labels")
+    refs = git(f.history, "rev-parse", "refs/remotes/origin/main", "HEAD").decode().split()
+    check.assertEqual([f.base, *refs], [ids[base], ids[ref], ids[head]], case + " selectors")
+
+    check.assertEqual((f.history / ".git/HEAD").read_bytes(), (ids[head] + "\n").encode())
+    pinned = tree(f.history, PIN)
+    for source in EXAMPLE["sources"].values():
+        name = source["filename"]
+        check.assertEqual(pinned[name].split(b"\n\n", 2)[2], source["body"].encode(),
+                          case + " " + name)
+    check.assertEqual(tree(f.history, refreshed), {**pinned, "README.md": b"refreshed base\n"},
+                      case + " base")
+    check.assertEqual(tree(f.history, applied), original, case + " applied")
+    check.assertEqual(original["901-manual.md"].split(b"\n\n", 2)[2],
+                      EXAMPLE[verdict]["body"].encode(), case + " final")
+    check.assertEqual(json.loads(original[COMPANION]), expected, case + " tuple")
+
+    candidate = original.copy()
+    del candidate["002-date.md"]
+    candidate["001-source.md"] = b"candidate\n"
+    subsequent = original.copy()
+    del subsequent["001-source.md"]
+    subsequent["002-date.md"] = b"later\n"
+    check.assertEqual(disk(f.records), candidate, case + " candidate")
+    check.assertEqual(tree(f.history, later), subsequent, case + " later")
+    working = {"A": original, "L": subsequent}[head]
+    check.assertEqual(disk(f.history / "docs/adr"), {**working, "README.md": b"working only\n"},
+                      case + " working tree")
+    proof = disk(f.proof)
+    check.assertEqual(proof, {"expectations/901.json": compact.replace(b"1" * 40, PIN.encode())},
+                      case + " proof")
+
+
+def body(raw):
+    return raw.split(b"\n\n", 2)[2]
+
+
+def check_pair(files, proof, number, name, pin, expected):
+    raw = files["consolidations/" + number + ".json"]
+    CHECK.assertEqual(proof["expectations/" + number + ".json"], raw)
+    actual = body(files[name].replace(b"\r\n", b"\n"))
+    CHECK.assertEqual(actual, expected)
+    CHECK.assertEqual(json.loads(raw), {
+        "adr_id": "ADR-" + number, "block_count": 3, "source_commit": pin,
+        "final_body_sha256": hashlib.sha256(expected).hexdigest()})
+
+
+def check_surfaces(files):
+    """Reconcile the hand-built table and index with each actual header."""
+    rows = json.loads(files["index.json"])["records"]
+    names = sorted(n for n in files if n.endswith(".md") and n != "README.md")
+    CHECK.assertEqual([r["path"] for r in rows], ["docs/adr/" + n for n in names])
+    table = []
+    for row, name in zip(rows, names):
+        header = files[name].replace(b"\r\n", b"\n").split(b"\n---\n")[0]
+        fm = dict(line.split(": ", 1) for line in header.decode().splitlines()[1:])
+        rid, title, status = fm["id"], json.loads(fm["title"]), fm["status"]
+        CHECK.assertEqual((row["id"], row["title"], row["status"]), (rid, title, status))
+        for key in ("supersedes", "superseded_by", "amends", "amended_by", "applies_to"):
+            CHECK.assertEqual(row.get(key), json.loads(fm.get(key, "null")), rid + " " + key)
+        if "consolidations/" + rid[4:] + ".json" in files:
+            CHECK.assertEqual(fm["date"], "2026-12-15")
+        table.append(f'| [{rid}]({name}) | {title} | `{status}` | [#{int(rid[4:])}]({fm["issue"]}) |')
+    CHECK.assertEqual(files["README.md"].decode().splitlines()[4:], table)
+
+
+def history(build, root, spec, labels):
+    """Distinguish every read, including HEAD vs work and A vs candidate."""
+    for label in (*labels, "candidate", "work"):
+        spec.setdefault(label, {})["layer.txt"] = label.encode()
+    f = build(root, dict(spec, head="L", ref="A"))
+    CHECK.assertEqual(tuple(f.oids), labels)
+    chain = git(f.history, "rev-list", "HEAD").decode().split()
+    CHECK.assertEqual(chain, [f.oids[k] for k in reversed(labels)])
+    CHECK.assertEqual((f.history / ".git/HEAD").read_bytes(), (chain[0] + "\n").encode())
+    CHECK.assertEqual(git(f.history, "rev-parse", "refs/remotes/origin/main").decode().strip(),
+                      chain[1])
+    CHECK.assertEqual(f.base, chain[2])
+    layers = {k: tree(f.history, oid) for k, oid in f.oids.items()}
+    work = disk(f.history / "docs/adr")
+    candidate, proof = disk(f.records), disk(f.proof)
+    CHECK.assertEqual(work, {**layers["L"], "layer.txt": b"work"})
+    CHECK.assertEqual(candidate, {**layers["A"], "layer.txt": b"candidate"})
+    CHECK.assertEqual({**layers, "work": work, "candidate": candidate, "external": proof}, f.files)
+    for label, files in layers.items():
+        CHECK.assertEqual(files["layer.txt"], label.encode())
+        check_surfaces(files)
+    CHECK.assertEqual(layers["L"], {**layers["A"], "layer.txt": b"L"})
+    return f, layers, candidate, proof
+
+
+def check_nested(build, root, recipe):
+    third = "003-clock.md"
+    companion = "consolidations/002.json"
+    for bad in (False, True):
+        f, layers, files, proof = history(build, root / str(bad), recipe(bad),
+                                         ("Q0", "Q", "P", "B", "A", "L"))
+        CHECK.assertEqual(set(proof), {"expectations/002.json", "expectations/901.json",
+                                       "drafts/901.md"})
+        CHECK.assertNotIn(third, layers["Q0"])
+        for label in ("Q0", "Q"):
+            CHECK.assertEqual(json.loads(layers[label]["topics.json"])["standing"], [])
+        CHECK.assertEqual(layers["Q0"]["001-source.md"], layers["Q"]["001-source.md"])
+        CHECK.assertEqual(body(layers["Q"][third]), EXAMPLE["sources"]["ADR-002"]["body"].encode())
+        inner = EXAMPLE["accepted"]["body"].split("- **Record metadata.**")[0]
+        inner = inner.replace("ADR-002", "ADR-003")
+        inner += "- **Record metadata.** amends: []; supersedes: []; applies_to: []\n"
+        for snapshot in (layers["B"], files):
+            check_pair(snapshot, proof, "002", "002-date.md", f.oids["Q"], inner.encode())
+        want = dict(json.loads(layers["B"][companion]), source_commit=f.oids["Q0" if bad else "Q"])
+        CHECK.assertEqual(json.loads(layers["P"][companion]), want)
+        CHECK.assertEqual(layers["P"], {**layers["B"], companion: layers["P"][companion],
+                                        "layer.txt": b"P"})
+        final = EXAMPLE["accepted"]["body"].replace("> Print", "> > Print").encode()
+        check_pair(files, proof, "901", "901-manual.md", f.oids["P"], final)
+        CHECK.assertEqual(proof["drafts/901.md"], EXAMPLE["draft"].replace("> Print", "> > Print").encode())
+        CHECK.assertIn(b'superseded_by: ["ADR-901"]\n', files["002-date.md"])
+        CHECK.assertIn(b"status: superseded\n", files["002-date.md"])
+
+
+def check_two_pins(build, root, recipe):
+    for reverse in (False, True):
+        f, layers, files, proof = history(build, root / str(reverse), recipe(reverse),
+                                         ("Q", "P", "B", "A", "L"))
+        CHECK.assertEqual(set(proof), {"expectations/901.json", "expectations/902.json",
+                                       "drafts/901.md", "drafts/902.md"})
+        for name in ("001-source.md", "002-date.md"):
+            lf = layers["P"][name]
+            CHECK.assertEqual(layers["B"][name], lf + b"\n")
+            CHECK.assertNotIn(b"\r", lf)
+            CHECK.assertEqual(layers["Q"][name], lf.replace(b"\n", b"\r\n"))
+        CHECK.assertEqual(body(layers["P"]["002-date.md"])[54:77], b"Print the date in UTC.\n")
+        crlf = layers["Q"]["002-date.md"].split(b"\r\n\r\n", 2)[2]
+        CHECK.assertEqual(crlf[58:82], b"Print the date in UTC.\r\n")
+        for number, name, verdict, pin in (("901", "901-manual.md", "accepted", "Q" if reverse else "P"),
+                                           ("902", "902-review.md", "rejected", "P" if reverse else "Q")):
+            check_pair(files, proof, number, name, f.oids[pin], EXAMPLE[verdict]["body"].encode())
+            CHECK.assertEqual(proof["drafts/" + number + ".md"], EXAMPLE["draft"].encode())
+
+
+def check_mixed(build, root, recipe):
+    for key, inverse in (("amends", "amended_by"), ("amended_by", "amends"),
+                         ("supersedes", "superseded_by"), ("superseded_by", "supersedes")):
+        for reverse in (False, True):
+            f, layers, files, proof = history(build, root / (key + str(reverse)), recipe(key, reverse),
+                                             ("P", "B", "A", "L"))
+            check_pair(files, proof, "901", "901-manual.md", f.oids["P"], EXAMPLE["accepted"]["body"].encode())
+            for label in ("P", "B", "A"):
+                snapshot = layers[label]
+                rows = json.loads(snapshot["index.json"])["records"]
+                want = ["ADR-004", "ADR-003"] if reverse else ["ADR-003", "ADR-004"]
+                if label == "A" and key == "superseded_by":
+                    want.append("ADR-901")
+                CHECK.assertEqual(rows[1][key], want)
+                CHECK.assertIn(("\n%s: %s\n" % (key, json.dumps(want))).encode(), snapshot["002-date.md"])
+                for i in (3, 4, 5):
+                    name = "%03d-other.md" % i
+                    partner = snapshot[name]
+                    CHECK.assertEqual(layers["B"][name], files[name] + b"\n")
+                    CHECK.assertEqual(rows[i-1].get(inverse, []), ["ADR-002"] if i != 5 else [])
+                    CHECK.assertEqual((inverse + ': ["ADR-002"]\n').encode() in partner, i != 5)
+                    CHECK.assertIn(("Accepted at %s for ADR-%03d." % ("P" if label == "P" else "B", i)).encode(),
+                                   partner)
+                    CHECK.assertEqual(rows[i-1]["status"],
+                                      "superseded" if key == "supersedes" and i != 5 else "accepted")
+
+
+def check_bytes(build, root, recipe, variant):
+    f, layers, files, proof = history(build, root, recipe(variant), ("P", "B", "A", "L"))
+    line = b"Print the date in UTC."
+    source = EXAMPLE["sources"]["ADR-002"]["body"].encode()
+    if variant == "source-eof":
+        source = source[:76] + b" \t\xe2\x80\x83\n\n"
+    if variant in ("source-space", "both-space"):
+        source = source.replace(b"UTC.\n", b"UTC. \n")
+    for snapshot in (layers["P"], layers["B"], files):
+        sep = b"\r\n" if variant == "source-crlf" else b"\n"
+        CHECK.assertTrue(snapshot["002-date.md"].endswith(sep * 2 + source.replace(b"\n", sep)))
+    final, draft = EXAMPLE["accepted"]["body"].encode(), EXAMPLE["draft"].encode()
+    if variant in ("quote-space", "both-space"):
+        final, draft = (raw.replace(line, line + b" ") for raw in (final, draft))
+    check_pair(files, proof, "901", "901-manual.md", f.oids["P"], final)
+    if variant == "quote-crlf":
+        final, draft = (raw.replace(b"\n", b"\r\n") for raw in (final, draft))
+    CHECK.assertTrue(files["901-manual.md"].endswith(final))
+    CHECK.assertEqual(proof["drafts/901.md"], draft)
+
+
+def check_layers(helpers, cases=CASES):
+    build = helpers["build"]
+    recipes = {
+        "F.nested": (check_nested, helpers["nested_spec"]),
+        "F.mixed": (check_mixed, helpers["mixed_spec"]),
+        "F.two-pins": (check_two_pins, helpers["two_pins_spec"]),
+    }
+    for case in cases:
+        with tempfile.TemporaryDirectory() as root:
+            if case in LAYERS:
+                check_case(build, Path(root), case)
+            elif case.startswith("F.bytes/"):
+                check_bytes(build, Path(root), helpers["byte_spec"], case.split("/")[1])
+            else:
+                check, recipe = recipes[case]
+                check(build, Path(root), recipe)
+        print("PASS:", case)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", nargs="?", choices=CASES)
+    selected = parser.parse_args().case
+    cases = [selected] if selected else CASES
+    check_layers(runpy.run_path(str(HERE / "adr_fixtures.py")), cases)

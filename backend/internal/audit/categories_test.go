@@ -234,6 +234,44 @@ func TestKnownCategories_CaptainRequest(t *testing.T) {
 	}
 }
 
+// TestKnownCategories_CaptainRequestRefused pins the #5934 refusal row the
+// captain-request route guards append, and its INTERIM ADR-106
+// classification, so E89 #4537 can absorb it: the registry line must say
+// INTERNAL, withheld from callers without read:audit, run-bound READABLE with
+// the exact payload statement, that the actor_subject names the refused
+// identity (for a run-bound token, that run's id), and interim ADR-106.
+// Counterfactual: delete the map entry, or drop any pinned phrase from its
+// line, and this test goes RED naming it.
+func TestKnownCategories_CaptainRequestRefused(t *testing.T) {
+	const c = "captain_request_refused"
+	if !IsKnownCategory(c) {
+		t.Fatalf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+	}
+	src, err := os.ReadFile("categories.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line string
+	for _, l := range strings.Split(string(src), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), strconv.Quote(c)+":") {
+			line = l
+			break
+		}
+	}
+	for _, want := range []string{
+		"INTERNAL",
+		"run-bound READABLE (payload: refused_actor, code, method, fixed verb label; no request text, no other run id)",
+		"withheld from callers without read:audit",
+		"the actor_subject names the refused identity, for a run-bound token that run's id",
+		"interim ADR-106",
+		"#4537",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("%s registry line = %q; want it to say %q", c, line, want)
+		}
+	}
+}
+
 // TestKnownCategories_EscalationFired registers the E53.4 / #2227 category so
 // an operator can await it. An unregistered category is an un-awaitable audit
 // stream, which would leave "the operator sees why a gate got stricter" only
@@ -1187,6 +1225,52 @@ func TestKnownCategories_WatchPromotion(t *testing.T) {
 			}
 		}
 		for _, want := range []string{"INTERNAL", "WITHHELD from run-bound readers", "interim under ADR-106 (#4599 registry flag follow-up)"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s registry line = %q; want it to say %q", c, line, want)
+			}
+		}
+	}
+}
+
+// TestKnownCategories_AllStopWatch pins the #6185 (ADR-151 D5) repository
+// all stop registry lines: both categories stay registered (no new category),
+// and each line says a human OR a watch seat acts, that the row is INTERNAL,
+// that it is WITHHELD from run-bound readers and watch seats, that every
+// UNTENANTED row is also WITHHELD from tenanted readers
+// (server/reads.go's withholdUntenantedAllStopFromTenanted), that #4599 must
+// carry that tenant-partition rule into the registry flag, and that the entry
+// is interim under ADR-106.
+//
+// Counterfactual: delete a map entry, or drop one of the phrases from one
+// line, and this test goes RED naming it.
+func TestKnownCategories_AllStopWatch(t *testing.T) {
+	src, err := os.ReadFile("categories.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"repository_all_stop_engaged", "repository_all_stop_released"} {
+		if !IsKnownCategory(c) {
+			t.Errorf("%s is not in KnownCategories; fishhawk_await_audit would reject a wait armed on it", c)
+			continue
+		}
+		var line string
+		for _, l := range strings.Split(string(src), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), strconv.Quote(c)+":") {
+				line = l
+				break
+			}
+		}
+		for _, want := range []string{
+			"a human OR a watch seat",
+			"seat_id, seat_generation",
+			"notice_runs",
+			"INTERNAL",
+			"WITHHELD from run-bound readers",
+			"watch seats",
+			"every UNTENANTED row, whoever the actor, is also WITHHELD from tenanted readers (withholdUntenantedAllStopFromTenanted",
+			"#4599 must carry this tenant-partition rule into the registry flag",
+			"interim under ADR-106 (#4599 registry flag follow-up",
+		} {
 			if !strings.Contains(line, want) {
 				t.Errorf("%s registry line = %q; want it to say %q", c, line, want)
 			}

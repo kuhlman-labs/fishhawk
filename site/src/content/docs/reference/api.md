@@ -15,8 +15,14 @@ the human companion is
 `GET /healthz` and `GET /readyz` need no credential. `/healthz` is liveness:
 it reports the build's commit and its embedded schema hashes and never touches
 the database. `/readyz` is readiness: it pings the database and answers 503
-when the database is unreachable or not configured. Everything else requires a
-bearer token. A daemon with a dev-only surface mounted (`--dev-fixtures` /
+when the database is unreachable or not configured. Other operations have their
+own authentication requirements. The runner signs the exact `mcp-token`
+request body with the run key. Only a fresh bearer bound to the current
+implement attempt can report a [plan defect](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.md#implement-plan-defects).
+One committed report fills the stage's only slot across retries, even if
+the response is lost.
+
+A daemon with a dev-only surface mounted (`--dev-fixtures` /
 `--dev-stub-forge`, the shape `scripts/dev preview` runs) advertises
 `dev_mode: true` on `/healthz`; such a daemon
 refuses the host-dispatch spawn marker for every caller (403
@@ -322,6 +328,31 @@ them, and it cannot declare `{group: capacity, scope: host}`. Upgrade
 fishhawkd before setting `FISHHAWK_HOST_CAPACITY`: an older daemon refuses
 the field with 400.
 
+## Run lineage visibility
+
+A run's `parent_run_id` and `decomposed_from` are returned only when you
+could read the linked run directly. Otherwise the id is left out and
+`parent_run_id_redacted` or `decomposed_from_redacted` is `true`; treat
+either flag as a present link. With a hidden decomposition parent,
+`slice_depends_on`, `lineage_complete` and a `dispatch_budget`
+`override_run_id` naming that parent are also withheld. The list returns
+the same rows as before and projects each row's links.
+
+`GET /v0/runs/{run_id}/audit` (without `chain=true`) and `GET /v0/audit`
+apply the same rule inside audit payloads when they are read. A hidden id
+under a lineage key becomes the `<key>_redacted: true` marker (for
+example `parent_run_id_redacted`), and an id inside other text that is not
+a run the caller can read becomes `[redacted run]`. Hidden ids are
+redacted per entry, whatever the page or filter. A visible run id found in
+text is kept only while the response's bounded lookup budget lasts; after
+that it also reads `[redacted run]`. If the entry's run or
+its ancestry cannot be read, or the payload cannot be decoded, the payload
+is replaced by
+`{"redacted": true, "reason": "lineage_unverifiable"}`. A projected
+payload no longer matches its `entry_hash`: verify hashes with
+`chain=true` or the JSON `GET /v0/audit/export`. The CSV export truncates
+payloads and is not hash-complete.
+
 ## Generated operation reference
 
 <!-- BEGIN GENERATED api -->
@@ -332,7 +363,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **204 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **212 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -365,7 +396,7 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `DELETE` | `/v0/tokens/{token_id}` | Revoke an API token |
 | `GET` | `/v0/runs` | List workflow runs |
 | `POST` | `/v0/runs` | Create a workflow run |
-| `GET` | `/v0/runs/{run_id}` | Get a run |
+| `GET` | `/v0/runs/{run_id}` | Get a run and its unsettled implement fix-ups |
 | `POST` | `/v0/runs/{run_id}/cancel` | Cancel a run |
 | `POST` | `/v0/runs/{run_id}/consolidate` | Run the decomposed-parent fan-in (E24.2) on demand |
 | `POST` | `/v0/runs/{run_id}/integrate-wave` | Non-settling per-wave fan-in of a decomposed parent (E24.X / |
@@ -373,10 +404,10 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/redrive` | Re-drive a failed decomposition child run |
 | `POST` | `/v0/runs/{run_id}/revive` | Revive a terminal-failed run (one-verb batch re-park) |
 | `POST` | `/v0/runs/{run_id}/reset-branch` | Force-reset a run branch off a foreign on-top commit |
-| `POST` | `/v0/runs/{run_id}/rebase-branch` | Advance a run branch onto its declared base (operator-gated) |
+| `POST` | `/v0/runs/{run_id}/rebase-branch` | Advance the run branch onto its base and report fix-ups observed before rebase |
 | `POST` | `/v0/runs/{run_id}/vouch-commit` | Vouch a foreign commit as run-authored lineage |
 | `POST` | `/v0/runs/{run_id}/retrigger-ci` | Re-run a run PR's failed CI at the current head |
-| `POST` | `/v0/runs/{run_id}/merge` | Record an operator merge verdict and dispatch the forge merge (on GitHub a head-pinned merge is synchronous, never an auto-merge) with the repository's declared merge method, default squash (skipped when already merged) |
+| `POST` | `/v0/runs/{run_id}/merge` | Record a merge verdict and dispatch the forge merge, with fix-up guidance before PR approval |
 | `POST` | `/v0/runs/{run_id}/grooming-dispositions` | Record per-entry grooming dispositions (operator-only) |
 | `GET` | `/v0/runs/{run_id}/grooming-dispositions` | Read back the recorded grooming dispositions for a run |
 | `POST` | `/v0/runs/{run_id}/upkeep-dispositions` | Record per-finding upkeep dispositions (captain-only) |
@@ -391,10 +422,10 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/reviews/reconcile` | Terminate a review round orphaned by a fishhawkd restart |
 | `POST` | `/v0/runs/{run_id}/reviews/rerun` | Re-run a verdict-less implement-review round, or start a decomposed parent's first one |
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/reap-failure` | Report a runner failure so a stranded 'dispatched' or 'running' stage fails |
-| `POST` | `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch` | Mark a host-local spawn attempt so a parked stage becomes 'dispatched' |
+| `POST` | `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch` | Admit a local launch only when the marker returns transitioned=true |
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/progress` | Record a stage's mid-execution progress heartbeat |
 | `GET` | `/v0/runs/{run_id}/audit` | List audit entries for a run |
-| `GET` | `/v0/runs/{run_id}/gate-view` | Gate-scoped decision view for a run |
+| `GET` | `/v0/runs/{run_id}/gate-view` | Read the review gate, run-wide fix-ups and merge readiness |
 | `GET` | `/v0/runs/{run_id}/scope-overlap` | Live cross-run scope overlap for a run |
 | `GET` | `/v0/runs/{run_id}/campaign-pending-amendments` | Pending scope amendments on every run of this run's campaign |
 | `GET` | `/v0/runs/{run_id}/budget` | Current periodic-budget status for a run's workflow |
@@ -422,6 +453,12 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/captain/accept` | Accept a pending handover offer |
 | `POST` | `/v0/captain/relinquish` | Relinquish the captain seat |
 | `POST` | `/v0/captain/claim` | Claim a vacant captain seat |
+| `POST` | `/v0/captain-requests` | Raise a captain request |
+| `GET` | `/v0/captain-requests` | List captain requests |
+| `GET` | `/v0/captain-requests/{id}` | Read one captain request, optionally waiting for it to close |
+| `POST` | `/v0/captain-requests/{id}/answer` | Answer a captain request |
+| `POST` | `/v0/captain-requests/{id}/withdraw` | Withdraw a captain request (the raiser) |
+| `POST` | `/v0/captain-requests/{id}/dismiss` | Dismiss a captain request (a human) |
 | `POST` | `/v0/crew-messages` | Send a crew message |
 | `GET` | `/v0/crew-messages` | List crew messages by recipient or by anchor |
 | `GET` | `/v0/crew-messages/{sequence}` | Read one crew message in prompt-rendered form |
@@ -484,16 +521,17 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `GET` | `/v0/stages/{stage_id}` | Get a stage |
 | `GET` | `/v0/stages/{stage_id}/artifacts` | List artifacts for a stage |
 | `GET` | `/v0/stages/{stage_id}/prompt` | Fetch the constructed prompt for a stage |
+| `HEAD` | `/v0/stages/{stage_id}/prompt-render` | Check child PR handoff support for one dispatch |
 | `GET` | `/v0/stages/{stage_id}/prompt-render` | Fetch the constructed prompt for a stage (SPA-readable) |
 | `GET` | `/v0/stages/{stage_id}/trace` | Stream the redacted trace bundle for a stage |
 | `GET` | `/v0/stages/{stage_id}/checks` | Latest state per blocking check on a stage |
 | `POST` | `/v0/stages/{stage_id}/approvals` | Approve or reject the gate on a stage |
 | `POST` | `/v0/stages/{stage_id}/clarification` | Answer a plan stage parked at awaiting_input |
 | `POST` | `/v0/stages/{stage_id}/revise` | Re-plan a plan stage in place against a binding operator constraint |
-| `POST` | `/v0/stages/{stage_id}/retry` | Retry a failed stage |
+| `POST` | `/v0/stages/{stage_id}/retry` | Retry a failed stage or reopen an eligible acceptance stage |
 | `POST` | `/v0/stages/{stage_id}/acceptance-admission` | Pre-spawn acceptance short-circuit admission |
-| `POST` | `/v0/stages/{stage_id}/fixup` | Route advisory implement-review concerns back to the agent |
-| `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry to the head of its base's line, or directly behind an entry it may never displace |
+| `POST` | `/v0/stages/{stage_id}/fixup` | Route a bounded implement fix-up or first-round fan-in repair |
+| `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry or explain why it must wait |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
 | `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run |
 | `GET` | `/v0/all-stop` | Read the repository all stops binding runs the caller can see |
@@ -501,12 +539,12 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/all-stop/release` | Release a repository all stop |
 | `POST` | `/v0/runs/{run_id}/split-filing/resume` | Resume a stopped split-proposal child filing |
 | `POST` | `/v0/stages/{stage_id}/concurrency/promote` | Promote a queued waiter to the front of its concurrency group |
-| `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open review concern with an audited reason |
-| `POST` | `/v0/concerns/{concern_id}/waive-proposal` | Propose a waive of a server-check concern for a human to confirm |
-| `POST` | `/v0/concerns/{concern_id}/waive-proposal/confirm` | Confirm a pending waive proposal (Web UI session only) |
-| `POST` | `/v0/concerns/{concern_id}/waive-proposal/reject` | Reject a pending waive proposal (Web UI session only) |
-| `GET` | `/v0/runs/{run_id}/concerns` | List a run's review concerns, optionally with its decomposition children's |
-| `POST` | `/v0/runs/{run_id}/concerns/waive` | Waive several of one run's open concerns with one audited reason |
+| `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open concern with an audited reason and report affected fix-ups |
+| `POST` | `/v0/concerns/{concern_id}/waive-proposal` | Propose a server-check waiver for human confirmation and report affected fix-ups |
+| `POST` | `/v0/concerns/{concern_id}/waive-proposal/confirm` | Confirm a waiver and report affected fix-ups (Web UI session only) |
+| `POST` | `/v0/concerns/{concern_id}/waive-proposal/reject` | Reject a waiver proposal and report affected fix-ups (Web UI session only) |
+| `GET` | `/v0/runs/{run_id}/concerns` | List stored concerns for a run and optionally its decomposition children |
+| `POST` | `/v0/runs/{run_id}/concerns/waive` | Waive open concerns with one audited reason and identify live fix-up matches |
 | `POST` | `/v0/runs/{run_id}/concerns/resolve` | Resolve routed concerns as addressed on the operator's evidence (human-only) |
 | `POST` | `/v0/runs/{run_id}/escapes` | Record an escaped defect, or close a pending one with a human attestation |
 | `POST` | `/v0/runs/{run_id}/divergence/{sequence}/answer` | Answer a divergence question — one-off, or a change of doctrine |
@@ -516,13 +554,14 @@ The v0 REST API exposes **204 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/signing-key` | Issue a per-run Ed25519 signing key |
 | `POST` | `/v0/runs/{run_id}/trace` | Upload a signed trace bundle |
 | `POST` | `/v0/runs/{run_id}/plan` | Upload a plan-stage artifact (plan or a discriminated sibling) |
-| `POST` | `/v0/runs/{run_id}/pull-request` | Upload a pull-request artifact for an implement stage |
+| `POST` | `/v0/runs/{run_id}/pull-request` | Report a pull request, child push or other stage outcome |
 | `POST` | `/v0/runs/{run_id}/deployment` | Record a deployment artifact for a deploy stage |
 | `POST` | `/v0/runs/{run_id}/acceptance` | Record an acceptance-evidence artifact for an acceptance stage |
 | `POST` | `/v0/runs/{run_id}/acceptance/transcript` | Record an acceptance transcript artifact for an acceptance stage |
 | `POST` | `/v0/runs/{run_id}/deployment/rollback` | Re-dispatch a delegating deploy's rollback path |
 | `POST` | `/v0/runs/{run_id}/installation-token` | Mint a GitHub App installation token for the run's repo |
-| `POST` | `/v0/runs/{run_id}/mcp-token` | Mint a short-lived MCP bearer token for the run |
+| `POST` | `/v0/runs/{run_id}/mcp-token` | Issue an MCP token after checking run ownership and signature |
+| `POST` | `/v0/runs/{run_id}/plan-defects` | Report an approved plan defect from the current implement attempt |
 | `POST` | `/v0/runs/{run_id}/scope-amendments` | Request a mid-stage scope amendment (implement agent) |
 | `GET` | `/v0/runs/{run_id}/scope-amendments` | List a run's scope amendments |
 | `POST` | `/v0/runs/{run_id}/scope-amendments/{amendment_id}/decision` | Approve or deny a scope amendment (operator) |

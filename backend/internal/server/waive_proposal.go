@@ -524,6 +524,7 @@ func (p *waiveProposal) view() waiveProposalView {
 // proposeWaiveResponse is the 201 body. proposed_by and credential_kind are
 // the acting-identity echo (#5227).
 type proposeWaiveResponse struct {
+	waiveFixupObservation
 	Proposal       waiveProposalView `json:"proposal"`
 	ProposedBy     string            `json:"proposed_by"`
 	CredentialKind string            `json:"credential_kind"`
@@ -680,11 +681,14 @@ func (s *Server) handleProposeWaive(w http.ResponseWriter, r *http.Request) {
 			"reading waive-proposal state failed; nothing was recorded", map[string]any{"error": err.Error()})
 		return
 	}
-	if live := st.Live(row.ID); live != nil {
-		if live.HeadSHA == head {
-			s.writeWaiveProposalExists(w, r, row, live.Sequence)
-			return
-		}
+	live := st.Live(row.ID)
+	if live != nil && live.HeadSHA == head {
+		s.writeWaiveProposalExists(w, r, row, live.Sequence)
+		return
+	}
+	// Replacing an older proposal writes its drop before the new proposal.
+	advisory := s.sampleFixupAdvisory(ctx, row.RunID).forConcerns(row)
+	if live != nil {
 		if _, derr := s.dropStaleWaiveProposal(ctx, ga, row, live, head); derr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, "audit_append_failed",
 				"recording the stale proposal's drop failed; nothing was proposed", map[string]any{"error": derr.Error()})
@@ -774,6 +778,8 @@ func (s *Server) handleProposeWaive(w http.ResponseWriter, r *http.Request) {
 		Severity:            row.Severity,
 	}
 	s.writeJSON(w, r, http.StatusCreated, proposeWaiveResponse{
+		waiveFixupObservation: advisory.waiveObservation(),
+
 		Proposal:       prop.view(),
 		ProposedBy:     subject,
 		CredentialKind: approvalCredentialKind(id),

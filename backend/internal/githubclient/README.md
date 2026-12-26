@@ -38,10 +38,10 @@ GitHub REST operations (read workflow spec, fire workflow_dispatch, PR surfaces)
 
 ## Forge credential-scope surface (#2009 / ADR-058)
 
-Every exported `*Client` method takes a `forge.CredentialScope` as its first post-`ctx` argument. There is ONE surface: the `Scoped`-suffixed variants that phase 1 (EXPAND, #2009) added alongside the `int64` originals are gone, and the original names now carry the scope. This is the contract state — phase 5/5 of the #1855 forge-credential split (#2013).
+Every exported installation-scoped `*Client` method takes a `forge.CredentialScope` as its first post-`ctx` argument. There is ONE surface: the `Scoped`-suffixed variants that phase 1 (EXPAND, #2009) added alongside the `int64` originals are gone, and the original names now carry the scope. This is the contract state — phase 5/5 of the #1855 forge-credential split (#2013).
 
-- **One surface, resolved once at the boundary.** Each exported method resolves its scope to a GitHub installation id exactly once on entry via `installationIDForScope`, then hands the `int64` to the unexported plumbing (`buildRequest`, `doGraphQL`, `fetchRulesetContexts`). That plumbing stays `int64` by design: it is below the forge boundary and speaks GitHub's REST/GraphQL wire format.
-- **Zero-scope fail-closed rule.** Every method rejects a zero (`IsZero() == true`) or unparseable-ref scope BEFORE issuing any request — no outbound HTTP, no panic, an error naming the offending ref for a non-numeric ref. See `backend/internal/forge/README.md` for the scope contract.
+- **One surface, resolved once at the boundary.** Each installation-scoped method resolves its scope to a GitHub installation id exactly once on entry via `installationIDForScope`, then hands the `int64` to the unexported plumbing (`buildRequest`, `doGraphQL`, `fetchRulesetContexts`). That plumbing stays `int64` by design: it is below the forge boundary and speaks GitHub's REST/GraphQL wire format.
+- **Zero-scope fail-closed rule.** Every installation-scoped method rejects a zero (`IsZero() == true`) or unparseable scope before issuing any request. Serving reads identify nonnumeric refs in the error. Offline identity reads report an invalid credential scope without echoing input. See `backend/internal/forge/README.md` for the scope contract.
 - **Constructors.** `NewWithCredentialProvider(forge.CredentialProvider)` is the forge-neutral entry point. `New(githubapp.TokenProvider)` and `NewWithSigner` are kept as the GitHub-convenience constructors (`fishhawkd`'s `serve.go` builds via `NewWithSigner`); both feed the same scope-taking surface through the unexported `credentialTokens` adapter, which wraps the int64-taking `githubapp.TokenProvider`. The choice of constructor does not change the method surface.
 - **The gate.** `backend/internal/forge/credential_scope_gate_test.go` walks all three modules' non-test Go source and fails, naming `file:line`, if an `installationID int64` declaration reappears outside its sanctioned survivor allowlist (GitHub App token internals, this package's unexported plumbing, webhook ingest, run persistence, and the onboarding payload mirrors). A second assertion pins this package specifically: no exported `*Client` method may take a bare `int64` installation id.
 
@@ -49,10 +49,20 @@ Every exported `*Client` method takes a `forge.CredentialScope` as its first pos
 
 `*Client` carries two additive, backward-compatible fields — `ResolveBaseURL func(ctx, installationRef string) (string, error)` and `AllowedInstallationHosts []string` — that route installation-scoped requests to a per-installation forge endpoint (data-resident installs on `<slug>.ghe.com`, ADR-057 Amendment A1). This extends the githubapp mint precedent (#1826) to the whole REST surface.
 
-- **One choke point.** The override is applied ONLY in `buildRequest` (`applyInstallationBaseURL`), which is the sole request-construction path for every installation-scoped method. `codescanning.go`, `gitdata.go`, and `projects.go` build their URL via `endpoint(...)` and pass it here — so per-installation routing needed NO edit to any of those files. `scoped.go` constructs no requests of its own.
+- **Request construction.** Serving methods apply the override in `buildRequest` (`applyInstallationBaseURL`). Offline identity reads pin the override before calling the same builder so every page and numeric refetch uses the same base. `codescanning.go`, `gitdata.go`, and `projects.go` build their URL via `endpoint(...)` and pass it here — so per-installation routing needed NO edit to any of those files. `scoped.go` constructs no requests of its own.
 - **Fail-closed, before the token ships.** `applyInstallationBaseURL` runs BEFORE the token is minted. A resolver error, an override that is not a well-formed absolute https URL (`account.ValidateResolvedBaseURL`), or — when `AllowedInstallationHosts` is non-empty — a host outside the allowlist (`account.HostAllowed`) each return an error and issue NO request. The validation + allowlist contract is the shared forge-neutral one in `backend/internal/account/hostpolicy.go` (promoted verbatim from githubapp so it cannot drift).
-- **Backward-compatible.** A nil resolver, an empty resolved base (NULL column / unknown installation), or an empty allowlist leaves the request byte-identical to the deployment default (`BaseURL`, else `DefaultBaseURL`).
+- **Backward-compatible.** A nil resolver or an empty resolved base (NULL column / unknown installation) keeps the deployment default (`BaseURL`, else `DefaultBaseURL`).
 - **Rewrite gate is URL-prefix, not caller.** Only requests prefixed by the REST API base are rewritten (scheme+host+base-path swapped, path+query preserved). Release-asset uploads (`UploadBaseURL`/`DefaultUploadBaseURL`) and the static-token user-Projects GraphQL path (`buildStaticTokenRequest`, not installation-scoped) are left untouched; installation-scoped GraphQL issued via `buildRequest` IS rewritten because it targets the API base.
+
+## Offline repository identity
+
+ADR-105 D1/D2 and D7 step 2 (#5327) use concrete reads in `repository_identity.go`. The `RepoRef` alias gains optional decimal `ID` and authority `Host` fields. Empty fields are omitted from JSON and `String()` remains `Owner/Name`. Neither field routes requests. The `Forge` interface and serving readers are unchanged.
+
+- `ListInstallationRepositories(ctx, scope, pageLimit)` rebuilds each page on the pinned base. Use 50 for backfill. Count drift, duplicate ids or folded names, ambiguous continuation, truncation and page failures discard the entire list.
+- `LookupRepositoryIdentity(ctx, scope, repo)` requires a direct lowercase name match or one numeric move. For 301/302/307/308 it takes only the canonical id from a root-relative or HTTPS location and calls the same by-id read as `GetRepositoryByID(ctx, scope, id)`. A missing move target is a source failure. A direct `ErrNotFound` can mean invisible.
+- `GetRepositoryInstallation(ctx, expected, repo)` uses the App JWT on the current name. It returns a matching positive credential scope or an error, including `ErrNotInstalled` on 404. A zero expected scope is deployment-base discovery only. The caller must independently establish a known route before minting or binding. Serving code keeps using `GetRepoInstallation`.
+
+Each operation pins one HTTPS base with its API prefix and port, checks any override against the installation allowlist, and disables automatic redirects on a private HTTP client copy. The caller must supply the same frozen routing policy for mint, REST and App requests. API-specific residency authorities such as `api.<slug>.ghe.com` remain unsupported pending #5328 and #5329. Each success requires one JSON document of at most 8 MiB with unique members and a positive numeric id. Repository facts also require a two-component `full_name` in forge case and a nonzero `created_at`. These observations establish no historical validity window or authority.
 
 ## Forge vocabulary aliases (#1858 / E45.4)
 
@@ -118,6 +128,22 @@ The server's D1 merge-dispatch ledger RELEASES the run's claim on `precheck` and
 
 Pinned by `TestQueueMerge_*` in `client_test.go` (`PinnedNeverArmsAutoMerge`, `PinnedHasHooksMerges`, `PinnedNotReadyStatesSendNoPut`, `PinnedUnstableSendsNoPut`, `PinnedPrecheckHeadMoved`, `PinnedShaMismatchIsHeadMismatch`, `Pinned405IsNotMergeable`, `PinnedClosedPRFallsToFailure`, `PinnedGetFailureSendsNothing`, `WhitespaceHeadRefused`), which run over a recording fake (`pinFake`) whose PUT answers 200 by default, modelling a bypass-capable App so only the leaf's own readiness check keeps a not-ready PR from merging.
 
+## Single issue responses (#4635)
+
+`GetIssue` and `UpdateIssue` preserve every `updated_at` string in `Issue.UpdatedAt`,
+including fractional seconds, the original offset and invalid text. Missing,
+null and non-string values yield `""`. Call `UpdatedAtTime()` to parse RFC 3339
+on demand. Empty and invalid strings return a parse error. User-report listings
+still require valid timestamps to order their results.
+
+Both responses expose the opener's bare `user.login` and numeric `user.id` as
+`AuthorLogin` and `AuthorID`. Each field decodes independently. An absent, null
+or non-object `user` leaves both unknown. A non-string login yields `""` and anything
+except a positive JSON integer in the int64 range yields `0`. Consumers must
+treat either unknown as unusable for identity. These observations establish
+neither identity continuity nor repository authority. The offline repository
+identity checks above remain separate.
+
 ## Repository issue enumeration (#2230)
 
 `ListRepoIssues` (`projects.go`) enumerates a repository's ISSUES via the GraphQL `repository.issues` connection — the primitive the work-management read capability (`workmgmt.WorkItemReader`, see `../workmgmt/README.md`) lists through.
@@ -181,6 +207,10 @@ Both reads authenticate with the RUN's installation token (`installationIDForSco
 
 - **`PullRequestReviewSnapshot(scope, repo, number)` (`reviewsnapshot.go`)** — ONE GraphQL query (through `doGraphQL`) per page reading `repository { isPrivate pullRequest { merged state headRefOid reviewDecision mergeStateStatus author latestOpinionatedReviews(first:100, writersOnly:true) { databaseId state submittedAt commit{oid} author } } }`. Returns a typed `ReviewSnapshot`: enum fields verbatim, `""` for a GraphQL null (`reviewDecision` is null when the base requires no review, so `""` is NOT "not approved"); `ReviewActor{Present, Typename, Login, DatabaseID}` with `Present=false` for a null (deleted) author and `DatabaseID` only for a `User`. **Cost**: one GraphQL call per page, bounded by `reviewSnapshotMaxPages = 3`; a listing still advertising a next page at the cap (or with an empty cursor) returns `Truncated=true`, never silently cut. `writersOnly` is a GitHub-side pre-filter the fold does NOT rely on — it re-reads every candidate's permission. **Failure classes**: a zero scope, missing `TokenProvider`, blank owner/name or `number <= 0` is refused before any request; a GraphQL `errors` envelope is `ErrValidation`; a null `pullRequest` is `ErrNotFound`; HTTP statuses classify through `classifyStatus`.
 - **`CollaboratorPermission(scope, repo, login)` (`collaboratorpermission.go`, #4620)** — `GET /repos/{o}/{r}/collaborators/{login}/permission`, returning `role_name` and the legacy `permission` verbatim; `RepoPermission.EffectiveRole()` ranks them (`role_name` when it is one of admin/maintain/write/triage/read, else the legacy field — so a custom role falls back conservatively). **Cost**: one REST GET per reviewer. **Failure classes**: a blank login, or one containing `/`, a zero scope, missing `TokenProvider` or blank owner/name is refused before any request; the login is path-escaped; 404 is `ErrNotFound` (the CALLER decides — this is NOT the identity provider's 404→`PermissionNone` contract, which, like the review gate's quorum path, is untouched).
+  The response's `user.login` and `user.id` populate `UserLogin` and `UserID`
+  under the same independent rules as single issue responses. The request
+  login never fills a missing response login. Unknown values are unusable
+  for identity and have no effect on role ranking.
 - **`GetCommit` decodes `Parents`** (`parents[].sha`, in commit-object order) for the ADR-112 R1(a)(ii) clean-advance check: `server/rebase_branch.go` verifies a base-advance merge commit's parents are exactly `[prior head, base tip]` and records `clean_verified` on `branch_rebased`.
 
 ## Merge-settings read — `AllowedMergeMethods` (E93.2 / #4658)

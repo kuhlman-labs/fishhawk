@@ -1,0 +1,14 @@
+id: scenario:issue-6360/excerpt-comparison
+statement: The explicit real Go comparison exits 0 for byte-identical Decision excerpts, 1 with both excerpts for a boundary difference or additional section.
+verify_hint: Inspect --compare-excerpt stdout for accepted-links, indented and extra-decision. Derive length from actual bytes.
+steps: 'From candidate root with Go available and GOPROXY=off, for each c in accepted-links indented extra-decision use d=$(mktemp -d), scripts/test-adr-consolidations --fixture "$c" "$d" then scripts/test-adr-consolidations --compare-excerpt "$d/nested/records/901-manual.md". Count raw bytes from ## Decision up to ## Consequences in accepted-links.'
+assertions:
+    expected: Real Go reader agrees on exact excerpt and prints both excerpts for two boundary mismatches.
+    observed_at_record: Exit 0 for 475 bytes, independently counted including heading and blank lines. Both differences exited 1 and printed scanner and Go byte strings.
+    repro_handle: 'From candidate root with Go available and GOPROXY=off, for each c in accepted-links indented extra-decision use d=$(mktemp -d), scripts/test-adr-consolidations --fixture "$c" "$d" then scripts/test-adr-consolidations --compare-excerpt "$d/nested/records/901-manual.md". Count raw bytes from ## Decision up to ## Consequences in accepted-links.'
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

@@ -40,6 +40,23 @@ func Categories() []string {
 // trimming surrounding whitespace.
 const MaxTextBytes = 1000
 
+// DefaultWatchMaxExpiry is the default bound on how far ahead an officer of
+// the watch may set an engage's expires_at (ADR-151 D5, #6185). fishhawkd
+// overrides it with FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY
+// (--watch-all-stop-max-expiry). A request beyond the bound is REFUSED,
+// never clamped (Captain D23 A).
+const DefaultWatchMaxExpiry = 24 * time.Hour
+
+// WatchOwner names the officer-of-the-watch seat acting on a stop: the seat
+// row id (evidence) and the seat's grant generation. Together with the actor
+// subject and the partition, the generation names exactly one seat
+// (watch_seats_generation_idx, migration 0123), so ownership is decided by
+// (subject, partition, generation); SeatID is recorded, never compared.
+type WatchOwner struct {
+	SeatID     string
+	Generation int
+}
+
 // One typed sentinel per refusal mode. Each verb returns exactly one of these
 // (errors.Is-comparable) and the zero Event, so a refusal never also emits an
 // event.
@@ -83,7 +100,63 @@ var (
 	ErrAuthorityInvalid = errors.New("allstop: unrecognized release authority")
 	// ErrEventInvalid is returned when Payload was asked to render a malformed event.
 	ErrEventInvalid = errors.New("allstop: malformed event")
+	// ErrWatchOwnerInvalid refuses a watch verb whose WatchOwner names no seat
+	// or a generation below 1, or a WatchOwner on a non-agent actor.
+	ErrWatchOwnerInvalid = errors.New("allstop: the watch owner needs a seat id and a grant generation >= 1")
+	// ErrWatchExpiryRequired refuses a watch engage with no expires_at: a
+	// watch stop always carries an expiry within the server's bound.
+	ErrWatchExpiryRequired = errors.New("allstop: a watch engage needs an expires_at")
+	// ErrWatchExpiryTooFar refuses a watch engage whose expires_at lies beyond
+	// the server's bound. The request is refused, never clamped.
+	ErrWatchExpiryTooFar = errors.New("allstop: the watch engage expires_at is beyond the server's bound")
+	// ErrWatchBoundInvalid is returned when the server's watch expiry bound is
+	// not a positive duration: a server configuration fault, fail closed.
+	ErrWatchBoundInvalid = errors.New("allstop: the watch expiry bound is not a positive duration")
+	// ErrWatchStopNotOwned refuses a watch release of a stop that its own
+	// grant generation did not engage (a human-owned stop included).
+	ErrWatchStopNotOwned = errors.New("allstop: the watch may release only a stop its own grant generation engaged")
 )
+
+// CheckWatchExpiry is the ONE watch engage expiry predicate, called from
+// every site that admits a watch engage. It refuses a nil expiry
+// (ErrWatchExpiryRequired), a bound that is not positive
+// (ErrWatchBoundInvalid, fail closed), an expiry not after now
+// (ErrExpiryNotFuture) and an expiry more than max after now
+// (ErrWatchExpiryTooFar). An expiry exactly max after now is admitted. The
+// horizon is compared as an instant (now.Add(max)), never as a Sub: Sub
+// saturates at the largest time.Duration, so with that bound an expiry
+// beyond the horizon would compare equal to it.
+func CheckWatchExpiry(expiresAt *time.Time, now time.Time, max time.Duration) error {
+	if expiresAt == nil {
+		return ErrWatchExpiryRequired
+	}
+	if max <= 0 {
+		return fmt.Errorf("%w: %s", ErrWatchBoundInvalid, max)
+	}
+	if !expiresAt.After(now) {
+		return ErrExpiryNotFuture
+	}
+	if expiresAt.After(now.Add(max)) {
+		return fmt.Errorf("%w: expires_at %s is more than %s after %s", ErrWatchExpiryTooFar,
+			expiresAt.UTC().Format(time.RFC3339), max, now.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// WatchOwns is the ONE watch ownership predicate: true only for a
+// watch-owned stop engaged by the same subject, in the same partition, at
+// the same grant generation. A human-owned stop is never watch-owned.
+func WatchOwns(s Stop, actor string, partition *uuid.UUID, o WatchOwner) bool {
+	if !s.WatchOwned() || s.OwnerSubject != actor || !SamePartition(s.Partition, partition) {
+		return false
+	}
+	return s.OwnerSeatGeneration == o.Generation
+}
+
+// validWatchOwner reports whether o names a seat and a generation >= 1.
+func validWatchOwner(o *WatchOwner) bool {
+	return o != nil && strings.TrimSpace(o.SeatID) != "" && o.Generation >= 1
+}
 
 // ReleaseBasis names why a release was admitted. It is recorded on the
 // release row as release_basis.
@@ -145,7 +218,20 @@ type Event struct {
 	Acknowledgment    string
 	NoticeTo          string
 	NoticeToKind      string
+
+	// Watch acts only (#6185). SeatID and SeatGeneration name the acting
+	// watch seat; NoticeRuns is the decision-point notice audience, copied
+	// whole and never capped; StopExpiresAt (release only) is the stop's
+	// ORIGINAL expiry, so a restart rebuilds the release notice from the row.
+	// All are zero on a human act, so human rows stay byte-identical.
+	SeatID         string
+	SeatGeneration int
+	NoticeRuns     []uuid.UUID
+	StopExpiresAt  *time.Time
 }
+
+// watchAct reports whether the event carries a watch seat marker.
+func (e Event) watchAct() bool { return e.SeatID != "" || e.SeatGeneration != 0 }
 
 // engagePayload is the snake_case wire shape of an engage row.
 type engagePayload struct {
@@ -155,6 +241,10 @@ type engagePayload struct {
 	OwnerSubject string     `json:"owner_subject"`
 	OwnerKind    string     `json:"owner_kind"`
 	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	// Watch engage only; omitted on a human row.
+	SeatID         string      `json:"seat_id,omitempty"`
+	SeatGeneration int         `json:"seat_generation,omitempty"`
+	NoticeRuns     []uuid.UUID `json:"notice_runs,omitempty"`
 }
 
 // releasePayload is the snake_case wire shape of a release row.
@@ -172,6 +262,11 @@ type releasePayload struct {
 	Acknowledgment    string  `json:"acknowledgment"`
 	NoticeTo          string  `json:"notice_to"`
 	NoticeToKind      string  `json:"notice_to_kind"`
+	// Watch release only; omitted on a human row.
+	SeatID         string      `json:"seat_id,omitempty"`
+	SeatGeneration int         `json:"seat_generation,omitempty"`
+	NoticeRuns     []uuid.UUID `json:"notice_runs,omitempty"`
+	StopExpiresAt  *time.Time  `json:"stop_expires_at,omitempty"`
 }
 
 // Payload renders the event as the JSON stored on its chain entry. It refuses
@@ -181,15 +276,26 @@ func (e Event) Payload() (json.RawMessage, error) {
 	if e.Repo == "" || e.StopID == "" {
 		return nil, fmt.Errorf("%w: %s needs repo and stop_id (repo=%q stop_id=%q)", ErrEventInvalid, e.Kind, e.Repo, e.StopID)
 	}
+	if e.watchAct() {
+		if e.SeatID == "" || e.SeatGeneration < 1 {
+			return nil, fmt.Errorf("%w: a watch act needs seat_id and seat_generation >= 1", ErrEventInvalid)
+		}
+	} else if len(e.NoticeRuns) > 0 || e.StopExpiresAt != nil {
+		return nil, fmt.Errorf("%w: notice_runs and stop_expires_at are recorded only on a watch act", ErrEventInvalid)
+	}
 	var v any
 	switch e.Kind {
 	case CategoryEngaged:
 		if e.OwnerSubject == "" || e.Reason == "" {
 			return nil, fmt.Errorf("%w: engage needs owner_subject and reason", ErrEventInvalid)
 		}
+		if e.StopExpiresAt != nil {
+			return nil, fmt.Errorf("%w: stop_expires_at is recorded only on a release", ErrEventInvalid)
+		}
 		v = engagePayload{
 			Repo: e.Repo, StopID: e.StopID, Reason: e.Reason,
 			OwnerSubject: e.OwnerSubject, OwnerKind: e.OwnerKind, ExpiresAt: e.ExpiresAt,
+			SeatID: e.SeatID, SeatGeneration: e.SeatGeneration, NoticeRuns: e.NoticeRuns,
 		}
 	case CategoryReleased:
 		if e.ReleaserSubject == "" || e.ReleaseBasis == "" || e.Acknowledgment == "" {
@@ -202,6 +308,8 @@ func (e Event) Payload() (json.RawMessage, error) {
 			ReleaserPartition: partitionString(e.ReleaserPartition), CrossPartition: e.CrossPartition,
 			StopReason: e.StopReason, Acknowledgment: e.Acknowledgment,
 			NoticeTo: e.NoticeTo, NoticeToKind: e.NoticeToKind,
+			SeatID: e.SeatID, SeatGeneration: e.SeatGeneration, NoticeRuns: e.NoticeRuns,
+			StopExpiresAt: e.StopExpiresAt,
 		}
 	default:
 		return nil, fmt.Errorf("%w: kind %q is not an all-stop category", ErrEventInvalid, e.Kind)
@@ -244,6 +352,18 @@ type Stop struct {
 	ExpiresAt    *time.Time
 	Sequence     int64
 	EntryHash    string
+	// OwnerSeatID and OwnerSeatGeneration name the watch seat that engaged
+	// the stop (seat_id, seat_generation on the engage row); both are zero
+	// for a human-owned stop.
+	OwnerSeatID         string
+	OwnerSeatGeneration int
+}
+
+// WatchOwned reports whether the officer of the watch engaged the stop. A
+// row carrying either seat marker counts as watch-owned (fail closed: a
+// malformed watch row is never releasable through the human owner path).
+func (s Stop) WatchOwned() bool {
+	return s.OwnerSeatID != "" || s.OwnerSeatGeneration != 0
 }
 
 // Expired reports whether the stop's expiry has passed at now. An expired
@@ -349,6 +469,7 @@ func Derive(repo string, entries []ChainEntry) State {
 				StopID: p.StopID, Repo: p.Repo, Partition: copyUUID(e.AccountID),
 				Reason: p.Reason, OwnerSubject: p.OwnerSubject, OwnerKind: p.OwnerKind,
 				EngagedAt: e.Timestamp, ExpiresAt: p.ExpiresAt, Sequence: e.Sequence, EntryHash: e.EntryHash,
+				OwnerSeatID: p.SeatID, OwnerSeatGeneration: p.SeatGeneration,
 			}
 			engaged[key] = len(order)
 			order = append(order, s)
@@ -423,27 +544,43 @@ func Notices(released []ReleasedStop, partition *uuid.UUID, subject string, limi
 // the engager's account partition (nil = untenanted); the stop is recorded
 // there. Agent is the server's agent-subject classification of Actor.
 // StopID is minted (uuid v4) when empty.
+//
+// Watch is set only for an officer-of-the-watch engage (Agent true): the
+// acting seat. WatchMaxExpiry is the server's bound on expires_at for that
+// engage (CheckWatchExpiry) and NoticeRuns the decision-point notice
+// audience, recorded whole. Both are ignored without Watch.
 type EngageInput struct {
-	Repo      string
-	Actor     string
-	ActorKind string
-	Agent     bool
-	Partition *uuid.UUID
-	Reason    string
-	ExpiresAt *time.Time
-	Now       time.Time
-	StopID    string
+	Repo           string
+	Actor          string
+	ActorKind      string
+	Agent          bool
+	Partition      *uuid.UUID
+	Reason         string
+	ExpiresAt      *time.Time
+	Now            time.Time
+	StopID         string
+	Watch          *WatchOwner
+	WatchMaxExpiry time.Duration
+	NoticeRuns     []uuid.UUID
 }
 
 // Engage decides an engage. Any human credential the route accepts may
 // engage (ADR-151 D5, as ratified): there is no relation check. It refuses an
 // agent actor, an empty or over-long reason, and an expiry not in the future.
+// The officer of the watch (Agent with Watch) may engage only with an
+// expires_at inside in.WatchMaxExpiry (CheckWatchExpiry); its row records
+// the seat and the notice audience.
 func Engage(st State, in EngageInput) (Event, error) {
 	if strings.TrimSpace(in.Actor) == "" {
 		return Event{}, ErrActorRequired
 	}
-	if in.Agent {
-		return Event{}, ErrActorIsAgent
+	if err := checkWatchActor(in.Agent, in.Watch); err != nil {
+		return Event{}, err
+	}
+	if in.Watch != nil {
+		if err := CheckWatchExpiry(in.ExpiresAt, in.Now, in.WatchMaxExpiry); err != nil {
+			return Event{}, err
+		}
 	}
 	if in.Repo == "" {
 		return Event{}, ErrRepoRequired
@@ -477,10 +614,42 @@ func Engage(st State, in EngageInput) (Event, error) {
 		v := in.ExpiresAt.UTC()
 		exp = &v
 	}
-	return Event{
+	ev := Event{
 		Kind: CategoryEngaged, Repo: in.Repo, StopID: id, Partition: copyUUID(in.Partition),
 		Reason: reason, OwnerSubject: in.Actor, OwnerKind: in.ActorKind, ExpiresAt: exp,
-	}, nil
+	}
+	if in.Watch != nil {
+		ev.SeatID, ev.SeatGeneration = in.Watch.SeatID, in.Watch.Generation
+		ev.NoticeRuns = copyRuns(in.NoticeRuns)
+	}
+	return ev, nil
+}
+
+// checkWatchActor decides the agent gate shared by both verbs: a human
+// (Agent false) passes only without a WatchOwner; an agent passes only with
+// a valid one (the officer of the watch). Any other agent is ErrActorIsAgent.
+func checkWatchActor(agent bool, w *WatchOwner) error {
+	if !agent {
+		if w != nil {
+			return ErrWatchOwnerInvalid
+		}
+		return nil
+	}
+	if w == nil {
+		return ErrActorIsAgent
+	}
+	if !validWatchOwner(w) {
+		return ErrWatchOwnerInvalid
+	}
+	return nil
+}
+
+// copyRuns copies a notice audience whole: never truncated, never capped.
+func copyRuns(runs []uuid.UUID) []uuid.UUID {
+	if len(runs) == 0 {
+		return nil
+	}
+	return append([]uuid.UUID(nil), runs...)
 }
 
 // ReleaseInput is one release request, resolved by the server. Partition is
@@ -491,6 +660,11 @@ func Engage(st State, in EngageInput) (Event, error) {
 // a claim does not count. The server decides it: by the partition of the run
 // a trivial predicate was derived from, and by Store.Related for a captain
 // seated by a trivial claim.
+//
+// Watch is set only for an officer-of-the-watch release (Agent true): the
+// acting seat, which may release only a stop its own grant generation
+// engaged (WatchOwns). NoticeRuns is the decision-point notice audience,
+// recorded whole; it is ignored without Watch.
 type ReleaseInput struct {
 	Repo                        string
 	StopID                      string
@@ -501,6 +675,8 @@ type ReleaseInput struct {
 	Authority                   ReleaseAuthority
 	UnverifiedViaForeignNullRow bool
 	Acknowledgment              string
+	Watch                       *WatchOwner
+	NoticeRuns                  []uuid.UUID
 }
 
 // Release decides a release against st, the fold of the STOP's partition.
@@ -510,12 +686,18 @@ type ReleaseInput struct {
 // not is answered ErrStopNotFound. The event is written into the stop's
 // partition and carries the stop's reason, the acknowledgment and the
 // engager as notice_to.
+//
+// The officer of the watch (Agent with Watch) may release only a stop its
+// own grant generation engaged (WatchOwns, else ErrWatchStopNotOwned, a
+// human-owned stop included); it never reaches the captain-tier rule. A
+// human release of a watch-owned stop always needs captain tier: a human is
+// never the owner of a watch stop.
 func Release(st State, in ReleaseInput) (Event, error) {
 	if strings.TrimSpace(in.Actor) == "" {
 		return Event{}, ErrActorRequired
 	}
-	if in.Agent {
-		return Event{}, ErrActorIsAgent
+	if err := checkWatchActor(in.Agent, in.Watch); err != nil {
+		return Event{}, err
 	}
 	if in.Repo == "" {
 		return Event{}, ErrRepoRequired
@@ -549,9 +731,15 @@ func Release(st State, in ReleaseInput) (Event, error) {
 
 	var basis ReleaseBasis
 	verified := true
-	if stop.OwnerSubject == in.Actor && SamePartition(stop.Partition, in.Partition) {
+	switch {
+	case in.Watch != nil:
+		if !WatchOwns(*stop, in.Actor, in.Partition, *in.Watch) {
+			return Event{}, ErrWatchStopNotOwned
+		}
 		basis = BasisOwner
-	} else {
+	case !stop.WatchOwned() && stop.OwnerSubject == in.Actor && SamePartition(stop.Partition, in.Partition):
+		basis = BasisOwner
+	default:
 		if in.UnverifiedViaForeignNullRow {
 			return Event{}, ErrReleaseForbidden
 		}
@@ -569,12 +757,21 @@ func Release(st State, in ReleaseInput) (Event, error) {
 			return Event{}, fmt.Errorf("%w: %d", ErrAuthorityInvalid, int(in.Authority))
 		}
 	}
-	return Event{
+	ev := Event{
 		Kind: CategoryReleased, Repo: in.Repo, StopID: stop.StopID, Partition: copyUUID(stop.Partition),
 		ReleaserSubject: in.Actor, ReleaserKind: in.ActorKind,
 		ReleaseBasis: basis, IdentityVerified: verified,
 		ReleaserPartition: copyUUID(in.Partition), CrossPartition: !SamePartition(stop.Partition, in.Partition),
 		StopReason: stop.Reason, Acknowledgment: ack,
 		NoticeTo: stop.OwnerSubject, NoticeToKind: stop.OwnerKind,
-	}, nil
+	}
+	if in.Watch != nil {
+		ev.SeatID, ev.SeatGeneration = in.Watch.SeatID, in.Watch.Generation
+		ev.NoticeRuns = copyRuns(in.NoticeRuns)
+		if stop.ExpiresAt != nil {
+			v := stop.ExpiresAt.UTC()
+			ev.StopExpiresAt = &v
+		}
+	}
+	return ev, nil
 }

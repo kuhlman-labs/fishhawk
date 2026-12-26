@@ -154,17 +154,9 @@ func (s *Server) handleRetryStage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Acceptance-reopen branch (E31.16 / #1567). A failed acceptance VERDICT
-	// leaves the acceptance STAGE `succeeded` (E31.7), so the ordinary
-	// failed-stages-only retry path below can never re-run an acceptance stage
-	// that settled succeeded but recorded NO verdict (the run-f7a4b71b hole:
-	// the agent emitted a non-schema field, the ship failed closed, and the
-	// stage settled with no outcome). This operator-gated verb re-opens such a
-	// stage to pending via run.ReopenAcceptanceStage — the E31.8 class-2
-	// mechanic — WITHOUT widening the failed-stages-only run.RetryStage
-	// invariant. Handled entirely here, before the subject-binding guard and
-	// retryStageAs, so the verdict-ful acceptance failure keeps routing through
-	// the deterministic triage untouched.
+	// A failed acceptance verdict can leave the stage succeeded. The
+	// operator-only reopen arm handles recovery on settled acceptance stages
+	// before the ordinary failed-stage retry path.
 	if stage.Type == run.StageTypeAcceptance && stage.State == run.StageStateSucceeded {
 		s.retryAcceptanceOutcomeUnknown(w, r, id, stage)
 		return
@@ -268,15 +260,9 @@ func (s *Server) handleRetryStage(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, toStageResponse(stageOut))
 }
 
-// retryAcceptanceOutcomeUnknown handles the acceptance-reopen arm of POST
-// /v0/stages/{stage_id}/retry (E31.16 / #1567): a SUCCEEDED acceptance stage
-// with NO recorded outcome re-opens to pending for a re-run. It is
-// operator-gated (agent tokens refused), guards against reopening a
-// verdict-ful stage (that routing belongs to the deterministic triage), and
-// fails closed on an audit read error so a re-open never fires on unknown
-// evidence state. On success it re-opens via run.ReopenAcceptanceStage, writes
-// an acceptance_reopened chained audit entry audit-first, then mirrors
-// routeAcceptanceClass2's post-steps (orchestrator Advance, status notify).
+// retryAcceptanceOutcomeUnknown handles the operator-only acceptance reopen
+// for a missing outcome, a live unshipped verdict, or recorded evidence of a
+// head advance (Option C). An audit read error prevents the transition.
 func (s *Server) retryAcceptanceOutcomeUnknown(w http.ResponseWriter, r *http.Request, id Identity, stage *run.Stage) {
 	ctx := r.Context()
 
@@ -290,22 +276,6 @@ func (s *Server) retryAcceptanceOutcomeUnknown(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// (ii) Head-aware admit (E31.16 #1567 + #1682 Option C). The base rule: a
-	// stage with NO acceptance_outcome_recorded verdict may reopen (the #1567
-	// outcome-unknown hole); a verdict-ful stage normally belongs to the
-	// deterministic triage (422). The #1682 exception threads through here:
-	// when a fix-up push landed a NEW head AFTER the verdict was recorded, the
-	// verdict is bound to a STALE commit — admit the re-open so acceptance
-	// re-validates the final commit, rather than a blanket 422. Staleness is
-	// exactly recorded_head != current_head.
-	//
-	// Fail closed to today's 422 on every uncertainty so a re-open never fires
-	// on ambiguous evidence: the recorded verdict has no head_sha (a pre-#1682
-	// entry), the current head cannot be resolved, or the two heads are equal.
-	// A read error means we cannot prove the stage state, so refuse (500). This
-	// arm is genuinely reachable independent of Option A (binding condition 3):
-	// it admits a stale-head verdict reached via ANY route, keyed only on the
-	// recorded-vs-current head mismatch, not on a pre-reopen timing window.
 	entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, stage.RunID, CategoryAcceptanceOutcomeRecorded)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
@@ -313,39 +283,36 @@ func (s *Server) retryAcceptanceOutcomeUnknown(w http.ResponseWriter, r *http.Re
 			map[string]any{"error": err.Error()})
 		return
 	}
-	recordedHead, hasVerdict := latestAcceptanceVerdictHead(entries, stage.ID)
-	if hasVerdict {
-		// The current head is the acceptance head (#4874), unbounded, so a
-		// verdict recorded before a clean rebase reads stale against the merge
-		// commit and a verdict at the merge commit reads current.
-		currentHead, headErr := s.acceptanceHeadAsOf(ctx, stage.RunID, 0, false)
-		currentOK := currentHead != ""
+	recordedHead, verdictSeq, hasVerdict := latestAcceptanceVerdictHead(entries, stage.ID)
+	_, unshipped, err := s.acceptanceVerdictUnshippedLive(ctx, stage.RunID, stage.ID)
+	if err != nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"resolve unshipped acceptance verdict for retry failed",
+			map[string]any{"error": err.Error()})
+		return
+	}
+
+	var reason string
+	if hasVerdict && !unshipped {
+		// Option C admits only a proven mismatch. A branch tip can differ
+		// solely because of this stage's own post-verdict scenario reports.
+		effective, headErr := s.acceptanceRetryHead(ctx, stage.RunID, stage.ID, verdictSeq)
 		if headErr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 				"resolve current head for acceptance retry failed",
 				map[string]any{"error": headErr.Error()})
 			return
 		}
-		staleHead := recordedHead != "" && currentOK && currentHead != "" && recordedHead != currentHead
-		if !staleHead {
+		if recordedHead == "" || effective == "" || recordedHead == effective {
 			s.writeError(w, r, http.StatusUnprocessableEntity, "retry_not_applicable",
-				"a verdict was already recorded for this acceptance stage and it corresponds to the run's current head; verdict-ful routing belongs to the deterministic triage, not a re-open",
+				"a verdict was already recorded and the audit history does not establish a different acceptance head; this stage's own post-verdict scenario reports can change the branch tip without making the verdict stale",
 				map[string]any{"stage_id": stage.ID.String()})
 			return
 		}
-		// Stale-head verdict: the recorded head differs from the run's current
-		// head, so a fix-up push invalidated it. Fall through to the re-open.
-	}
-
-	// (ii.b) Skip-marker backstop (E38.3 / #1877). A no-verdict acceptance stage
-	// that carries a stage-scoped acceptance_skipped_out_of_scope marker was
-	// auto-terminated because the approved plan declared verification.out_of_scope
-	// with zero acceptance_criteria — there is no observable criterion for a
-	// re-run to validate, so a reopen would re-fire the same skip forever. Refuse
-	// with 422 retry_not_applicable; the run is already merge-eligible via the
-	// gate's acceptanceGateSkippedOutOfScope state. A marker read error 500s like
-	// the sibling verdict read above — never admit a reopen on unknown evidence.
-	if !hasVerdict {
+		reason = "recorded acceptance head differs from the verdict's validated head; operator re-opened for a re-run"
+	} else {
+		// A later unshipped episode shares the missing-outcome recovery path.
+		// A stage skipped for zero criteria has nothing a re-run can validate.
 		skipped, serr := s.acceptanceStageSkippedOutOfScope(ctx, stage.RunID, stage.ID)
 		if serr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
@@ -358,6 +325,10 @@ func (s *Server) retryAcceptanceOutcomeUnknown(w http.ResponseWriter, r *http.Re
 				"the acceptance stage was auto-terminated because the approved plan declared verification.out_of_scope with zero acceptance_criteria (E38.3); a reopen would re-fire the same skip with no observable criterion to validate, and the run is already merge-eligible",
 				map[string]any{"stage_id": stage.ID.String()})
 			return
+		}
+		reason = "acceptance stage settled succeeded with no recorded outcome; operator re-opened for a re-run"
+		if unshipped {
+			reason = "the latest acceptance episode settled succeeded but its verdict did not ship; operator re-opened for a re-run"
 		}
 	}
 
@@ -377,7 +348,7 @@ func (s *Server) retryAcceptanceOutcomeUnknown(w http.ResponseWriter, r *http.Re
 
 	// (iv) Audit-first: record the reopen before the orchestrator handoff so
 	// the intent is durable even if Advance below fails.
-	s.writeAcceptanceReopenAudit(ctx, id, dec)
+	s.writeAcceptanceReopenAudit(ctx, id, dec, reason)
 
 	// (v) Hand off to the orchestrator so it walks pending → dispatched and
 	// rebuilds a fresh preview. WARN-on-error: the stage stays pending for a
@@ -401,11 +372,10 @@ func (s *Server) retryAcceptanceOutcomeUnknown(w http.ResponseWriter, r *http.Re
 }
 
 // latestAcceptanceVerdictHead returns the head_sha payload field of the
-// highest-sequence acceptance_outcome_recorded entry scoped to stageID, and
-// whether any verdict exists for the stage (#1682 Option C). A verdict entry
-// with no head_sha (a pre-#1682 record) yields ("", true) — the caller then
-// fails closed to the 422 because an empty recorded head cannot prove staleness.
-func latestAcceptanceVerdictHead(entries []*audit.Entry, stageID uuid.UUID) (string, bool) {
+// highest-sequence acceptance_outcome_recorded entry scoped to stageID, its
+// sequence, and whether it exists. A headless verdict still sets the episode
+// boundary and cannot prove a mismatch for Option C.
+func latestAcceptanceVerdictHead(entries []*audit.Entry, stageID uuid.UUID) (string, int64, bool) {
 	var (
 		seq   int64
 		head  string
@@ -425,15 +395,14 @@ func latestAcceptanceVerdictHead(entries []*audit.Entry, stageID uuid.UUID) (str
 			found = true
 		}
 	}
-	return head, found
+	return head, seq, found
 }
 
 // writeAcceptanceReopenAudit appends the acceptance_reopened chained entry for
-// an operator-gated re-open of a settled-outcome-unknown acceptance stage
-// (#1567). Records the actor, the prior state (always succeeded on the
-// admitted path), and the reason. Best-effort: the transition is already
-// committed, so a failure here logs but doesn't unwind.
-func (s *Server) writeAcceptanceReopenAudit(ctx context.Context, id Identity, dec *run.AcceptanceReopenDecision) {
+// an operator-gated re-open of a settled acceptance stage. Records the actor,
+// the prior state (succeeded), and the basis that admitted the retry. The stage
+// is already reopened at this point, so an append failure is logged.
+func (s *Server) writeAcceptanceReopenAudit(ctx context.Context, id Identity, dec *run.AcceptanceReopenDecision, reason string) {
 	subject := id.Subject
 	if subject == "" {
 		subject = "anonymous"
@@ -443,7 +412,7 @@ func (s *Server) writeAcceptanceReopenAudit(ctx context.Context, id Identity, de
 	payload, _ := json.Marshal(map[string]any{
 		"stage_id":    dec.Stage.ID.String(),
 		"prior_state": string(dec.PriorState),
-		"reason":      "acceptance stage settled succeeded with no recorded outcome; operator re-opened for a re-run",
+		"reason":      reason,
 	})
 
 	if _, err := s.cfg.AuditRepo.AppendChained(ctx, audit.ChainAppendParams{

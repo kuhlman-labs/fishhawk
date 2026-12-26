@@ -1,0 +1,14 @@
+id: scenario:issue-5061/noncanonical-and-duplicate-rows-refused
+statement: 'On temporary copies of docs/adr, each of these makes scripts/check-adr --records-table <copy> exit 1 with a [C-table] stdout line naming the offending README.md line: an existing row duplicated verbatim inside the table (the line says ''duplicate''); a copy of an existing row inserted inside the table WITHOUT its opening pipe; the same copy with two leading spaces; and a canonical row placed after a blank line below the table (the line says ''unexpected content''). Each run also reports no clean result.'
+verify_hint: 'CLI: for each planted form, run scripts/check-adr --records-table <copy> and observe exit 1 and a [C-table] stdout line naming the README.md line number.'
+steps: 'Posture B: made separate temp copies of docs/adr from the sanctioned checkout. After the ADR-002 row, inserted: (a) the ADR-002 row verbatim; (b) the row without its opening pipe; (c) that pipeless copy prefixed by two spaces (also tried two spaces plus the full row). (d) After the ADR-168 row, added a blank line followed by the ADR-168 row. Ran scripts/check-adr --records-table on each.'
+assertions:
+    expected: exit 1 with a [C-table] line naming the README.md line for each form, and no clean result
+    observed_at_record: '(a) rc=1 with ''[C-table] line 585: duplicate row for docs/adr/002-... (first on line 584)''. (b), (c) and the two-space full-row variant each rc=1 with ''[C-table] line 585: expected four cells between outer pipes''. (d) rc=1 with ''[C-table] line 751: unexpected content after the Records table''. No run printed a consistency or agrees line.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

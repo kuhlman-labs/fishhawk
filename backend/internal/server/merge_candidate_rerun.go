@@ -278,7 +278,20 @@ func (s *Server) slotRefusal(ctx context.Context, stageID uuid.UUID) (string, er
 	return fmt.Sprintf("a host is waiting for a slot in group %s at position %d (waiter live %v), so the fix-up is already being dispatched", row.GroupKey, row.Position, row.WaiterLive), nil
 }
 
-// queuedMergeCandidateFixupFor is the SINGLE eligibility predicate the verb
+// queuedMergeCandidateFixupFor adds the serializer's admission check only on
+// the write path. It reads forge checks and can reconcile child concerns.
+func (s *Server) queuedMergeCandidateFixupFor(ctx context.Context, runRow *run.Run, impl *run.Stage,
+	p mergeCandidateVerifyParams, actor mergeCandidateActor) (*queuedMergeCandidateFixup, string, error) {
+	q, why, err := s.queuedMergeCandidateFixupPreview(ctx, runRow, impl, p, actor)
+	if q != nil && s.mergeCandidateQueueRoutes(p, actor) {
+		if err := s.previewRerunQueueAdmission(ctx, runRow, p.HeadSHA); err != nil {
+			return nil, err.Error(), nil
+		}
+	}
+	return q, why, err
+}
+
+// queuedMergeCandidateFixupPreview is the forge-free predicate the verb
 // (rerunQueuedMergeCandidateFixup) and the run-read advertisement call. impl
 // must be re-read by the caller (under the fence, for the verb). It answers
 // the fix-up, or a refusal naming the specific reason, or a read error (fail
@@ -293,7 +306,7 @@ func (s *Server) slotRefusal(ctx context.Context, stageID uuid.UUID) (string, er
 //	(d) no queuedFixupDisqualifyingCategories row on the stage follows T;
 //	(e) the concurrency slot store holds no queued or held row for the stage;
 //	(f) the ADR-092 queue would not hold the pass behind another run.
-func (s *Server) queuedMergeCandidateFixupFor(ctx context.Context, runRow *run.Run, impl *run.Stage,
+func (s *Server) queuedMergeCandidateFixupPreview(ctx context.Context, runRow *run.Run, impl *run.Stage,
 	p mergeCandidateVerifyParams, actor mergeCandidateActor) (*queuedMergeCandidateFixup, string, error) {
 	if s.cfg.AuditRepo == nil {
 		return nil, "no audit repository is wired", nil

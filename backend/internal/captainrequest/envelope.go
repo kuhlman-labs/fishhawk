@@ -3,11 +3,12 @@ package captainrequest
 // The agent-facing response contract (ADR-159 D6): every rendered form an
 // agent can receive sits inside the CAPTAIN REQUEST untrusted-text envelope
 // (prompt.RenderCaptainRequest), on a writer-owned attribution line that
-// names the repository-qualified reference. AgentView and LedgerView are the
-// only shapes a bearer or MCP response may carry a request in; no raiser or
-// answer text is ever a structured member. ContainAuditPayload applies the
-// same envelope to a stored captain_request_* audit payload for the generic
-// audit feed. README.md § "Agent-facing responses" is the contract.
+// names the qualified reference or marks it unresolved. AgentView and
+// LedgerView are the only shapes a bearer or MCP response may carry a
+// request in. No raiser or answer text is ever a structured member.
+// ContainAuditPayload applies the same envelope to a stored captain_request_*
+// audit payload for the generic audit feed. README.md § "Agent-facing
+// responses" is the contract.
 
 import (
 	"encoding/json"
@@ -23,8 +24,8 @@ import (
 // through Rendered, and each rendered form is a whole CAPTAIN REQUEST
 // envelope, not the bare renderer output.
 type AgentView struct {
-	Reference  string     `json:"reference"`
-	Repository string     `json:"repository"`
+	Reference  string     `json:"reference,omitempty"`
+	Repository string     `json:"repository,omitempty"`
 	ID         string     `json:"id"`
 	Kind       Kind       `json:"kind"`
 	State      State      `json:"state"`
@@ -44,14 +45,20 @@ type LedgerView struct {
 
 // View builds the agent-facing view of r: the block (expanded false) or the
 // expanded view (expanded true), each form enveloped under
-// QualifiedRef(repository, id). Stale is set for an open request raised more
-// than l.StaleAge before now (ADR-159 D4, display only). A nil request yields
-// the zero view, which carries no rendered text.
+// QualifiedRef(repository, id). A malformed repository stays inside the
+// rendered forms only. Both envelopes then name an unresolved reference.
+// Stale is set for an open request raised more than l.StaleAge before now
+// (ADR-159 D4, display only). A nil request yields the zero view.
 func View(r *Request, expanded bool, now time.Time, l Limits) AgentView {
 	if r == nil {
 		return AgentView{}
 	}
-	ref := QualifiedRef(r.Repository(), r.ID())
+	repo := r.Repository()
+	var repository, ref string
+	if validRepository(repo) {
+		repository = repo
+		ref = QualifiedRef(repo, r.ID())
+	}
 	stale := r.Open() && now.Sub(r.RaisedAt) > l.StaleAge
 	opts := RenderOptions{Stale: stale}
 
@@ -64,7 +71,7 @@ func View(r *Request, expanded bool, now time.Time, l Limits) AgentView {
 
 	v := AgentView{
 		Reference:  ref,
-		Repository: r.Repository(),
+		Repository: repository,
 		ID:         r.ID().String(),
 		Kind:       r.Raised.Kind,
 		State:      r.State,

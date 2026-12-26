@@ -72,6 +72,7 @@ func TestExtractGo_RealProductFiles(t *testing.T) {
 				"run_token.mcp:read@any_stage",
 				"run_token.scopeWriteMessages@plan",
 				"run_token.scopeWriteMessages@review",
+				"run_token.write:plan-defects@implement",
 				"run_token.write:retries@any_stage",
 				"run_token.write:scope-amendments@implement",
 			}, true},

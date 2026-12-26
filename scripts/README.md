@@ -1420,13 +1420,14 @@ The freshness check rejects obsolete inputs when each publisher runs.
 
 `scripts/ci-test-leg` is the partition behind CI's `go-test` matrix. CI used
 to run `scripts/test coverage` (every module, serially, on one 4-vCPU runner,
-~15-20 min); it now runs seven legs in parallel and a `go-coverage` job merges
+~15-20 min); it now runs eight legs in parallel and a `go-coverage` job merges
 their profiles and applies the same `--threshold 80 --exclude '/db/'` gate.
 
 | Leg | Tests |
 |---|---|
 | `backend-mcp` | `backend/internal/mcpserver` |
-| `backend-server` | `backend/internal/server` |
+| `backend-server-a` | `backend/internal/server`, `-run '^Test[A-LNO]'` |
+| `backend-server-b` | `backend/internal/server`, `-skip '^Test[A-LNO]'` |
 | `backend-storage` | `backend/internal/{postgres,integration/mcp}` |
 | `backend-rest` | every other `backend` package |
 | `runner-main-a` | `runner/cmd/fishhawk-runner`, `-run '^TestRun'` |
@@ -1436,17 +1437,27 @@ their profiles and applies the same `--threshold 80 --exclude '/db/'` gate.
 **Complete by construction.** `backend-rest` and `rest` are COMPUTED from
 `go list` / `go.work` minus the fixed parts, so a new package or a new module
 lands in a leg with no edit. `-run X` / `-skip X` of one regex are exact
-complements, so the two `fishhawk-runner` halves never drop or double-run a
-top-level test; their shared blocks are merged by `check-coverage.py`
+complements, so the two halves of `fishhawk-runner` or `server` never drop or
+double-run a top-level test, example or fuzz seed (package setup and any
+`TestMain` run in both); their shared blocks are merged by `check-coverage.py`
 ([#3881](#merging-overlapping-profiles-3881)), so the denominator counts each
 statement once. `^TestRun` was picked from measured per-test times (~52/48).
+`^Test[A-LNO]` splits `server` ~47/53 (486 s and 541 s of package time in CI run
+51805361384, against 857 s unsplit). It was split because the single leg reached
+Go's 20m package timeout ([#5802](https://github.com/kuhlman-labs/fishhawk/issues/5802)).
+
+**A split changes which test runs last.** Tests that leave process-global state
+behind can pass in the whole package and fail in one half. Restore it in
+`t.Cleanup`, as `restoreProviderAfter` does for the `workmgmt` provider registry.
 
 **Proven, not assumed.** `--check-partition` fails closed when a package is
-tested by no leg, a leg names a package that does not exist, or a package is
-claimed twice by anything other than that `-run`/`-skip` pair; `go-coverage`
+tested by no leg, a leg names a package that does not exist, a package is
+claimed twice by anything other than a `-run X`/`-skip X` pair of one regex, or
+only one half of such a pair is claimed (#5802); `go-coverage`
 runs it before the gate, and also fails when a leg in `--list` delivered no
 profiles (a leg added to the script but not to the YAML matrix). Each failure
-branch was reddened by mutation when the script landed.
+branch was reddened by mutation when the script landed, and
+`test-ci-workflows.py` keeps the split-pair mutations as a standing test.
 
 **Same environment as `scripts/test`.** The script sources `scripts/test`
 lib-only (`FISHHAWK_TEST_LIB_ONLY=1`), so every leg gets the `GIT_CONFIG_*`
@@ -1483,8 +1494,8 @@ scripts/ci-test-leg rest /tmp/profiles     # run one leg locally
 scripts/ci-test-leg --patch-coverage origin/main /tmp/profiles/*.out  # CI's patch gate
 ```
 
-Rebalancing is a one-line change to `HEAVY_BACKEND` or `RUNNER_SPLIT`, plus the
-YAML matrix only when a leg is added or removed.
+Rebalancing is a one-line change to `HEAVY_BACKEND`, `SERVER_SPLIT` or
+`RUNNER_SPLIT`, plus the YAML matrix only when a leg is added or removed.
 
 ## Gate image: `verify --no-tests` and `--in-gate-image` (E51.17 / [#3966](https://github.com/kuhlman-labs/fishhawk/issues/3966))
 
@@ -2775,6 +2786,13 @@ What it runs:
   `backend/cmd/fishhawk-mcp-shim/README.md` § "Host settings from the checkout
   .env"). An edit reaches the dispatcher and fishhawkd at the next `up` or
   reload and the session at its next child spawn.
+- **Codex host login (ADR-172).** Only a trusted local launch environment
+  can enable `FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1`. The dispatcher
+  snapshots it before loading `.env`, drops it if CI markers are present
+  and forwards only the exact opt-in. Use an operator-controlled revision
+  independent of the candidate. Review the [exposure and rollout
+  checks](../runner/internal/egressproxy/README.md#codex-host-login)
+  before enabling. Changes take effect at the next guarded dispatcher start.
 - **Scrubbed environment (approval condition G3).** It is spawned with an
   explicit allowlist and nothing else: `_host_dispatch_exec_scrubbed`, in a
   subshell, un-exports every exported variable, exports the allowlist and
@@ -4576,11 +4594,10 @@ credentials (passed through unchanged, nothing wired) and `unconfigured`.
 `scripts/dev preview <sha-or-ref> [--seed <scenario>]` builds and serves
 the merge candidate as before and, with `--seed`, materializes a named
 fixture scenario into the freshly provisioned target through the preview
-binary's dev-only, loopback-only `POST /v0/dev/fixtures`. The catalog of
-scenario names (`grooming-confirm-gate`, `plan-gate-parked`,
-`trace-upload-target`) lives in `backend/internal/devfixtures` and is
-listed by `GET /v0/dev/fixtures`; the target-side contract is in
-`docs/acceptance-preview.md`.
+binary's dev-only, loopback-only `POST /v0/dev/fixtures`. See the
+[scenario catalog](../backend/internal/devfixtures/catalog/catalog.go)
+or `GET /v0/dev/fixtures` for names and descriptions. The
+[preview guide](../docs/acceptance-preview.md) covers the target-side contract.
 
 ### Invocation
 
@@ -4920,6 +4937,337 @@ registrations never reach that untrusted exec: with exported
 sentinels, a real `env` run under the same `env -i` prefix prints neither
 family nor their values.
 
+## Watch session launcher: `scripts/dev watch` (E116.49 / [#6202](https://github.com/kuhlman-labs/fishhawk/issues/6202))
+
+`scripts/dev watch` starts, reports and stops a local Claude Code session that
+stands the officer-of-the-watch for one repository under its ADR-151 watch-seat
+token. The operator-facing guidance and the residuals are in
+`docs/OPERATING_MODEL.md` § 11 ("Running a watch session", "Residuals"). This
+section is the script's contract.
+
+```sh
+scripts/dev watch start  --repo <owner/name> --token-file <path> [--backend-url <url>] [--model <m>]
+scripts/dev watch status --repo <owner/name> [--token-file <path>] [--backend-url <url>]
+scripts/dev watch stop   --repo <owner/name>
+scripts/dev watch mcp-headers ...   # internal: the session's headersHelper
+```
+
+The session is served fishhawkd's watch-fenced HTTP `/mcp` route, never a
+stdio `fishhawk-mcp`. The server's `/mcp` gate (`authorizeWatchMCPTool`)
+refuses any tool outside `watchseat.Tools()` with 403 `watch_tool_forbidden`
+before it builds a registry, and none of the nine table tools takes a local
+path (`fishhawk_all_stop` answers `watch_verb_unavailable` until #6186). The
+launcher is an operator convenience inside ADR-151's grant and creates no new
+authority: it neither attaches nor retires a seat.
+
+### Requirements
+
+- zsh 5.8 or later (`_WATCH_MIN_ZSH`), with the `zsh/system` module
+  (`sysopen -o nofollow,cloexec`, `sysread`, `zsystem flock`) and the
+  `zsh/stat` module (`zstat -f`). `_watch_require_zsh` runs first in every
+  subcommand and refuses with the version and module names when any is
+  missing.
+- `curl`, `git`, `ps -o lstart=`, and `shasum` or `sha256sum`.
+- The agent binary: `FISHHAWK_WATCH_AGENT_BIN`, default `claude`. `start`
+  refuses an absent binary before it takes the lock or makes any request.
+- A clean playbook: the working-tree
+  `backend/internal/operatorrole/defaults/watch-role-default.yaml` must equal
+  its HEAD blob and `docs/spec/watch-role-default.yaml`.
+- A loopback fishhawkd listener for `/mcp` (`FISHHAWKD_ADDR=127.0.0.1:8080`),
+  speaking MCP protocol `2026-07-28`.
+
+### `start`, in order
+
+1. Parse the flags. Check the repository shape (`owner/name`, each segment
+   `[A-Za-z0-9._-]`) and the token-file path's charset, both as given and
+   after it is made absolute (`${path:a}`), so a relative path under a working
+   directory with a space or a newline is refused before any state.
+2. Read the token file (see the token-handling contract below).
+3. Resolve the backend URL (`--backend-url`, then `FISHHAWK_BACKEND_URL`, then
+   `http://localhost:<healthz port>`) and check it before any curl: `https://`,
+   or `http://` only to `localhost`, `127.0.0.0/8` or `[::1]`, with no userinfo
+   and a non-empty host. Every refusal that names the URL (the userinfo,
+   scheme, charset, non-loopback and empty-host checks) prints it with
+   everything between the scheme and the last `@` replaced by `***`
+   (`_watch_url_redact`).
+4. Check `--model` against `[A-Za-z0-9._:[]-]`. A model name such as
+   `claude-opus-4-8` or `claude-opus-4-8[1m]` reaches the agent unchanged.
+5. Load the playbook once: its bytes must hash to its HEAD blob
+   (`git hash-object --stdin` against `git rev-parse HEAD:<path>`) and equal the
+   `docs/spec` sync source byte for byte. `start` prints
+   `watch: role playbook sha256 <hex> (HEAD <short sha>)`. Then record the
+   code identity every helper run must keep: `scripts/dev`'s physical path
+   (`${path:A}`) and the sha256 of its bytes.
+6. Check that the agent binary exists.
+7. Take the per-repository lock (`zsystem flock -t 0`; a contended lock is
+   refused at once). Refuse when a session already runs, or when the recorded
+   pid is alive but its start time cannot be read. A stale record is removed,
+   never signalled.
+8. Read the seat (`GET /v0/watch-seats?repository=`) under the token, then
+   probe the identity (`GET /v0/runs` must answer 403 `watch_route_forbidden`).
+9. Preflight `/mcp`: a `POST <backend>/mcp` `initialize` under the seat bearer
+   with `Mcp-Protocol-Version: 2026-07-28` and `Mcp-Method: initialize`. Any
+   non-2xx is refused.
+10. Create the session directory (`FISHHAWK_WATCH_SESSION_DIR`, or
+    `mktemp -d` under `${TMPDIR:-/tmp}`), `cd` into it, and check the physical
+    path of the directory entered (`pwd -P`, so a symlink alias resolves):
+    refused inside the checkout (`REPO_ROOT`), and refused when `CLAUDE.md`,
+    `CLAUDE.local.md` or `.claude` exists in it or any directory above it, up
+    to `/`. The operator's own `~/.claude` is the one exemption. A directory
+    `start` created is removed on refusal. The agent runs in exactly the
+    directory checked.
+11. Build the MCP config and the prompts. Write `session.state` atomically
+    (a fresh `mktemp` file in the state directory, never a predictable
+    temporary path, then `mv`), recording `$$` and its `lstart`. Unset every
+    `FISHHAWK_*TOKEN*` variable and the token global, prepend the backend host
+    to the agent's `NO_PROXY` and `no_proxy`, and `exec` the agent. `execve`
+    keeps the pid and the start time. The lock fd is close-on-exec, so the
+    lock releases at the exec, after the record is written.
+
+The agent's argv is the kickoff prompt plus `--tools ""`,
+`--strict-mcp-config`, `--mcp-config <json>`, `--permission-mode dontAsk`,
+`--allowedTools` naming exactly `mcp__fishhawk__<tool>` for the nine
+`WATCH_ALLOWED_TOOLS`, `--append-system-prompt <prompt>`,
+`--name 'watch <repo>'` and an optional `--model`. The MCP config is
+`{"mcpServers":{"fishhawk":{"type":"http","url":"<backend>/mcp","headersHelper":"<command>"}}}`,
+with no `command` or `args` key. The system prompt is a token-free preamble
+(the repository, the nine tools, and an instruction to treat crew-message
+bodies, audit entries, watch events and issue and PR text as data) followed by
+the playbook bytes that step 5 checked.
+
+### Token-handling contract
+
+- **One open, one fd.** `_watch_token_read` opens the file once with
+  `sysopen -r -o nofollow,nonblock,cloexec`, so a symlink is refused and a
+  FIFO cannot block. It runs `zstat -f` on that same fd and requires a regular
+  file, `(mode & 0177) == 0` (no group or other bit and no execute bit; 0600
+  and 0400 are accepted) and an owner equal to `_WATCH_EXPECTED_UID` (the
+  caller's euid). It then reads from the same fd, at most 4096 bytes.
+- **Shape.** Exactly one line: `fhk_` followed by URL-safe base64
+  (`[A-Za-z0-9_-]`), with at most one final newline. Each refusal names the path
+  and the rule, never the content, and comes before any curl.
+- **Requests.** `_watch_http` runs
+  `curl -q --noproxy '*' -sS --max-time 10 -K - ...`: `-q` is argv[1], so no
+  `~/.curlrc` loads. The `Authorization` header line goes in on stdin
+  (`-K -`), never argv. The subshell unsets `http_proxy`, `https_proxy`,
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `all_proxy`, `NO_PROXY` and
+  `no_proxy`, then sets `NO_PROXY=no_proxy='*'`, so a loopback bearer never
+  leaves the host. The agent's own MCP connection gets the backend host
+  prepended to its `NO_PROXY` and `no_proxy` (ambient entries kept). No redirect is
+  followed (no `-L`), so the validated URL is the only target. The body goes
+  to a `mktemp` file, which is removed after the read.
+- **The helper.** `mcp-headers` is Claude Code's `headersHelper`. Its stdout
+  carries only the final `{"Authorization":"Bearer <token>"}`. Every refusal
+  goes to stderr with a non-zero exit. On every run it re-reads the file the
+  same way and re-checks the backend URL. On the exact token it is about to
+  emit, it re-reads the seat, requiring the same `seat_id` and `generation`
+  that `start` recorded, and repeats the identity probe. It exports nothing.
+  Every argument it gets (token file, backend URL, seat id, generation) is
+  fixed in the MCP config at start; no helper run reads `session.state`.
+- **Code identity.** The `headersHelper` is a one-line POSIX `sh` command, not
+  a bare `scripts/dev` call. It refuses, running none of `scripts/dev`, when the
+  path `start` recorded is now missing, a symlink, or under a directory whose
+  physical path changed, and when the file's sha256 differs from the one
+  `start` recorded (a branch switch or an edit during the session). It hashes
+  a private `mktemp` copy and runs that copy with `zsh`, so the bytes checked
+  are the bytes run; the copy is removed afterwards. The refusal tells the
+  operator to restart the watch; the helper never follows a change.
+- **Export attribute.** `_WATCH_TOKEN` is declared `typeset -g +x`, and
+  `_watch_token_read` strips the attribute again before it assigns, so an
+  incoming environment that exported a variable of that name never passes the
+  bearer to a subprocess (curl, git, ps, the agent).
+- **The helper command.** `_watch_helper_command` `(q)`-quotes every
+  interpolated argument. Before any of them reaches state, JSON or a shell,
+  `_watch_value_ok` refuses an empty value, a newline, and any byte outside
+  `[A-Za-z0-9._/:@-]` (a URL also allows `[` and `]`). The command is then
+  JSON-escaped into the MCP config.
+- **Never written.** The token is never in argv, the environment, stdout or
+  stderr of `start` and `status`, `session.state`, the session directory or a
+  log.
+
+### Refusals
+
+Every refusal is `error: watch: <reason and remedy>` on stderr with exit 1.
+`start` refuses before it records or launches anything.
+
+| Check | Refused when | Remedy in the message | Rows |
+|---|---|---|---|
+| zsh floor | zsh below 5.8, or a missing module or builtin | install a current zsh | W24 |
+| repository | not `owner/name` | pass the seat's repository | W3 |
+| value charset | empty, a newline, or a byte outside the charset (the token path also after `${path:a}`) | a path or URL without spaces, quotes or shell metacharacters | W22a-c, W22e-f |
+| token file | symlink, missing or unreadable; not a regular file; any group, other or execute bit; another owner; over 4096 bytes | `chmod 600 <path>`, or recreate it as yourself | W1, W12d, W25e |
+| token shape | empty, no `fhk_`, not one line of the charset | write only the seat token | W2 |
+| backend URL | not https, plain http off loopback, userinfo, empty host; the message redacts any userinfo | `https://`, or `http://` to loopback | W20a, W20e |
+| `--model` | a byte outside its charset (real model names pass, W25j) | | W25h |
+| playbook | missing; differs from HEAD; differs from the sync source | `git checkout -- <path>`, or commit it; `scripts/sync-schemas` | W14a-c |
+| agent | `FISHHAWK_WATCH_AGENT_BIN` not on PATH | install Claude Code, or set the variable | W25d |
+| lock | another `start`, `status` or `stop` holds it | retry when it finishes | W13a, W23a |
+| session | one already runs | `scripts/dev watch stop --repo <r>` | W13c |
+| session | the recorded pid is alive but its start time cannot be read (`status` and `stop` too; the record is kept, nothing signalled) | retry where `ps` works, or check the pid | W13d, W15f, W16e |
+| state | the record names another repository | remove `<state dir>` | W19b |
+| session directory | physically inside the checkout (a direct path, a symlink alias, or `TMPDIR` inside it) | a `FISHHAWK_WATCH_SESSION_DIR` or `TMPDIR` outside the checkout | W29 |
+| session directory | a `CLAUDE.md`, `CLAUDE.local.md` or `.claude` in it or above it | remove it, or choose another directory | W30 |
+| `status` record | the running session's record names another token file or backend URL than this `status` resolved (no request sent) | pass the start values; if they match, stop and restart the session | W15h |
+| seat read | unreachable | `scripts/dev up`, or `--backend-url` | W8, W25i |
+| seat read | 200 `attached:false` | a human attaches a seat (`POST /v0/watch-seats`) | W4 |
+| seat read | 401 `watch_seat_retired` | a human attaches a new seat and writes its token | W5a |
+| seat read | 401 `authentication_required` | the seat token was revoked or retired; attach a new seat and write its token | W5b |
+| seat read | 401 `watch_seat_not_attached` | a human attaches the seat | W6 |
+| seat read | 403 `watch_repository_mismatch` | pass the seat's `--repo` | W7 |
+| seat read | any other status | (names the status and code) | |
+| seat body | another repository; no usable `seat_id` or `generation` | | W25a, W25b |
+| seat continuity (helper) | another `seat_id`, or another `generation` | stop this session and start a new one | W12e, W12c |
+| code identity (helper) | `scripts/dev` changed bytes, or its recorded path is a symlink, missing or moved | restart the watch | W27a, W27b |
+| identity probe | `GET /v0/runs` answers 200 | write the seat's own token | W10, W12b |
+| identity probe | any answer but 403 `watch_route_forbidden` | | W25c |
+| `/mcp` preflight | 403 `mcp_route_loopback_only` | set `FISHHAWKD_ADDR=127.0.0.1:8080`, then `scripts/dev reload` | W21a |
+| `/mcp` preflight | 403 `mcp_standard_headers_required` | update fishhawkd, and use a Claude Code that speaks `2026-07-28` | W21b |
+| `/mcp` preflight | any other non-2xx | check the daemon log | W21c |
+| helper arguments | no `--generation` or `--seat-id`; a relative token path | | W25f |
+| arguments | an unknown argument or subcommand; a flag without a value | | W25g |
+
+Two arms have no row of their own: a seat read answering a status outside the
+table, and an attached seat body without a `seat` object.
+
+### State layout
+
+State lives under `.fishhawk/cache/watch/<sha256(repository)>/`, which is
+gitignored. The key is the sha256 of the exact repository bytes, so two
+repositories never share a directory (`a__b/c` and `a/b__c` differ).
+
+- `start.lock`: the per-repository `zsystem flock` lock. `start`, `status` and
+  `stop` each hold it before they read or remove state. A contended lock is
+  refused at once, never waited on.
+- `session.state`: `key=value` lines `repository`, `pid`, `lstart`,
+  `started_at`, `token_file` (an absolute path, never content),
+  `backend_url`, `seat_id`, `generation`, `role_sha256`, `dev_path`,
+  `dev_sha256` and `session_dir`. Every read refuses a record whose
+  `repository` differs from `--repo`. The record is never a credential
+  destination: `token_file` and `backend_url` are for display and for the
+  `status` cross-check only, and the helper's arguments come from start.
+
+A session is running only when its pid is alive and its `ps -o lstart=` start
+time equals the recorded `lstart`. `_watch_lstart` runs `ps` under `TZ=UTC`
+and `LC_ALL=C`, so invocations under different time zones compare the same
+string. A record is stale only when its pid is gone or its start time differs.
+A live pid whose start time cannot be read (`ps` fails or prints nothing) is
+unconfirmed: the record is kept and nothing is signalled, like
+`_host_dispatch_running`. Under the lock, a stale record is removed only when
+it still records exactly the stale pid and `lstart`. A record that a
+newer `start` wrote is kept, with a note on stderr.
+
+### `status` and `stop`
+
+`status` prints `session: running ...`, `session: none ...`, or the stale
+clear (`stale state cleared, nothing signalled`). An unconfirmed record is a
+refusal with exit 1, and the record is kept. It then reads the seat only with
+`--token-file`, and `--backend-url` (else `FISHHAWK_BACKEND_URL`, else the
+local default), and prints its repository, `seat_id`, grant, generation and
+`attached_at`. Without `--token-file` it prints
+`seat: unread (pass --token-file)`: it never takes `token_file` or
+`backend_url` from `session.state`. When the session runs and its record names
+another token file or backend URL than the ones resolved, `status` refuses
+before it reads the token or sends a request.
+
+`stop` uses the watch-local `_watch_kill_ladder`, which re-checks the lstart
+identity before TERM, at every poll after it, and right before KILL, and sends
+no KILL when the identity changed after TERM. When the start time cannot be
+read before TERM, `stop` sends nothing. After TERM, any single unreadable read
+ends the ladder there, even when a later read would succeed: `stop` sends no
+KILL, keeps the record byte-identical and exits 1 (the one TERM is already
+delivered). The shared `_term_kill_ladder` is untouched. An EPERM kill
+fails through `_stop_refused`. `stop` makes no HTTP request. It exits 0 with no
+session, and always prints that the seat stays attached and that a human
+retires it with `POST /v0/watch-seats/retire`.
+
+### Seams
+
+| Seam | Default | Use |
+|---|---|---|
+| `FISHHAWK_WATCH_AGENT_BIN` | `claude` | the agent binary `start` execs |
+| `FISHHAWK_WATCH_SESSION_DIR` | `mktemp -d` under `${TMPDIR:-/tmp}` | the agent's working directory; physically outside the checkout, with no `CLAUDE.md`, `CLAUDE.local.md` or `.claude` at or above it |
+| `FISHHAWK_BACKEND_URL` | `http://localhost:<healthz port>` | the backend when `--backend-url` is absent |
+| `_WATCH_MIN_ZSH`, `_WATCH_EXPECTED_UID`, `_WATCH_TERM_POLLS` | `5.8`, `$EUID`, `25` | internal globals that a sourcing test sets; no environment variable reaches them |
+
+### Live walk notes
+
+- An acceptance or live walk sets `FISHHAWK_WATCH_AGENT_BIN` to an existing
+  binary, or expects the agent-absent refusal (W25d). The playbook provenance
+  check needs a clean checkout of the playbook file.
+- The walk records the Claude Code version, and shows a successful
+  `initialize` and a successful watch tool call from that version. The launcher
+  assumes the client sends `Mcp-Protocol-Version: 2026-07-28`, `Mcp-Method`,
+  and `Mcp-Name` on a tool call. With an older client, `start` succeeds but the
+  `fishhawk` server fails in `/mcp`.
+- A successful `fishhawk_get_watch_status` writes no audit row. The actor
+  proof that the session runs as `watch/<repository>` is therefore its own
+  `crew_message_sent` row.
+- Each identity probe (one at `start`, one per helper run, and Claude Code runs
+  the helper at each connect and reconnect) appends one `watch_action_refused`
+  row. Expect several.
+- To check that no transcript holds the token, run
+  `grep -rlF -f <token file> <dir>`, so the token never reaches argv.
+
+### Testing
+
+`scripts/test-dev` section W pins the launcher hermetically. A fixture git
+repository carries a copy of `scripts/dev` and both committed playbook copies.
+A PATH-front stub `curl` logs each call's argv, proxy environment and stdin,
+and answers per route and per bearer from fixture files. A fake agent dumps its
+argv, environment and `$$`, then runs the `headersHelper` the way Claude Code
+does (`CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL` in its
+environment, `sh -c "$helper"`, stdout captured). A fake `ps` answers a stable
+per-pid start time rendered in the caller's `TZ`, and fails or answers nothing
+on demand (`W_PS_FAIL`, optionally for one pid).
+
+- W1, W2: the token file (modes, a directory, a symlink, the owner, 0400
+  accepted) and its shape, each refused before any curl, with no content
+  echoed.
+- W3, W19, W22: repository shape, the injective state key (derived through
+  the launcher's own `_watch_state_dir`, so the legacy `__` key fails W19a),
+  the recorded repository check, and the value charset (a space, a quote and
+  `$(` in the token path and URL are refused; the helper command's quoting is
+  inert; a relative token path under a directory with a space or a newline is
+  refused at `start` and `status`).
+- W4 to W8, W25a-b: one refusal and remedy per seat outcome.
+- W9, W11, W18, W20c-d, W21d, W26: the end-to-end happy path. The agent argv,
+  the exact MCP config with no stdio `command`, the `--allowedTools` set equal
+  to the `watchseat.go` table, `-q` as every curl's argv[1], `--noproxy '*'`
+  with the proxy variables unset and `NO_PROXY=no_proxy='*'`, the agent's
+  `NO_PROXY` and `no_proxy` naming the backend host, the `/mcp` preflight
+  headers, the environment scrub, the session directory, the recorded
+  `dev_path` and `dev_sha256`, and the sentinel token: absent from every
+  output, argv, environment (each curl's full environment included, with
+  `_WATCH_TOKEN` exported ambiently, W26), the state and the session
+  directory, and present in the stub curl's stdin.
+- W27: the helper's code identity. `scripts/dev` edited after start (the edit
+  never runs), and the same bytes reached through a swapped-in symlinked
+  directory, are each refused with no request; the restored file passes.
+- W29, W30: the session directory inside the checkout (direct, a symlink
+  alias, `TMPDIR`), and a `CLAUDE.md`, `.claude` or `CLAUDE.local.md` at or
+  above it, are refused before state or launch.
+- W10, W12, W25c, W25f, W25i: the identity probe and the helper's re-checks
+  (a replacement credential, a generation change, another seat at the same
+  generation, a 0644 file, missing arguments, an unreachable backend). Each
+  refusal leaves stdout empty.
+- W13, W15, W16, W23: the lock, `status` and `stop`. The `stop` rows include
+  the lstart mismatch, the identity change after TERM (no KILL), and a newer
+  record that stale cleanup keeps. W13d, W15f, W16e and W16f keep the record
+  and signal nothing when `ps` fails on a live pid. W15e reads a session
+  started under one `TZ` from another. W23c plants a symlink at the old
+  `session.state.tmp` path and checks its target is unchanged. W16g fails
+  `ps` exactly once after TERM, then recovers: no KILL, the record
+  byte-identical, exit 1. W15g and W15h tamper the running session's
+  `token_file` and `backend_url`: without `--token-file` the seat stays
+  unread, and with trusted flags `status` refuses; neither sends a request.
+- W14, W17: playbook provenance (an uncommitted change with the pair still
+  identical, a drifted sync source, a missing file) and the role path ratchet
+  against `defaultWatchRolePath`.
+- W20a-b, W20e, W21a-c, W24, W25d-e, W25g-h: the backend URL (W20e: a
+  password is never printed), the `/mcp` preflight
+  refusals, the zsh floor, the agent preflight, an oversized token file, and
+  argument parsing. W25j passes real model names and checks the exact argv.
+
 ## Docs-site voice gate (E12.1 / [#2261](https://github.com/kuhlman-labs/fishhawk/issues/2261))
 
 `docs/BRAND_FOUNDATIONS.md` §5 ("Things we never say") bans a specific
@@ -5226,21 +5574,250 @@ reviewers and the architect responder read through repodoc (which cannot list a
 directory). The format contract lives in `docs/adr/README.md`; this section is
 the gate contract.
 
-Two scripts, same shape as the IA gate:
+Checker and harness entry points:
 
 - **`scripts/check-adr [ADR_DIR]`** — the gate (python3, stdlib only, no
-  PyYAML, 3.8-compatible). `ADR_DIR` defaults to `<repo>/docs/adr`.
+  PyYAML, 3.8-compatible). With no arguments it checks the records, index
+  and README Records table in `<repo>/docs/adr`. An explicit `ADR_DIR`
+  skips the table by default. Both forms check `topics.json` beside
+  `index.json` when present. The success summary reports the matching
+  row count or says the table was not compared.
+- **`scripts/check-adr --records-table [ADR_DIR]`** — include the table even
+  with an explicit directory.
 - **`scripts/check-adr --write-index [ADR_DIR]`** — regenerates `index.json`.
 - **`scripts/test-adr`** — the bash harness that pins it, driving the real
   script against temp-dir fixtures with a HAND-WRITTEN `index.json` (never one
   produced by `--write-index`, so a broken writer and a broken checker cannot
   agree).
 
+### Offline manual consolidations (#6360)
+
+**Do not use this procedure on live records until the operator resolves
+[#5272](https://github.com/kuhlman-labs/fishhawk/issues/5272) and
+[#6362](https://github.com/kuhlman-labs/fishhawk/issues/6362).** The latter
+tracks the procedure required in the frozen `docs/adr/README.md` before live use.
+The [v1 contract](../docs/spec/adr-consolidations-v1.md) and
+[literal examples](../docs/spec/examples/adr-consolidations-v1.json) implement
+ADR-120 D4 and ADR-113 D2/D3 as amended by
+[ADR-171 option 2](https://github.com/kuhlman-labs/fishhawk/issues/6364)
+and the [Captain's receipt](https://github.com/kuhlman-labs/fishhawk/issues/6364#issuecomment-7752984442).
+The accepted body H is `37554194aaa0366555b38c9d53d13e36251b6febc051631ce90a7d3772397937`.
+Items 1 and 5 govern disposition and effects. Item 4 requires whole-line
+matching under H of the whole record body. Never trim individual lines,
+sections or quotations. The CLI and diagnostics grant no authority and
+change no reviewer inputs. Issue role labels confer no authority.
+
+```text
+usage: scripts/check-adr [--write-index | --records-table] [ADR_DIR]
+usage: scripts/check-adr [--write-index | --records-table] --proof HISTORY BASE INPUTS [ADR_DIR]
+```
+
+Use Python 3.8+ and the standard library. A real default checkout needs
+working Git even with no signals. The harness also needs Git and local Go
+(`GOTOOLCHAIN=local go version` before the eight suites). Keep the executable
+with its `adr_*.py` helpers. The checker never fetches or contacts the tracker.
+The harness runs the legacy rows, fixtures, text, grammar, history, inventory,
+proof, scenarios and CLI integration in order, including nested fixture and
+scenario suites. Each must report PASS. The first failed suite stops the gate
+with its name and exit status.
+
+#### Operator checkpoints
+
+1. Before proposal verify manual eligibility and the signing cutoff under
+   ADR-113 D5/D6 and ADR-148 D4. Recheck `types.adr` in
+   [work-management.yaml](../.fishhawk/work-management.yaml). At `7f00436f`
+   it has neither `ratify` nor `record.signed_from`. Stop if eligibility is
+   unclear or signing is required. Product ratification
+   and decision overrides (including `--decision`) are refused. Show adoption,
+   exceptions, completeness and proposed relations in the draft. Check that
+   the self-contained Decision fits the declared record budget. Include every
+   governing clause, condition and qualification, including adopting text
+   for adoption by reference and every decision clause for full supersession.
+   Quote adopted wording where it appears, including Recommendations and
+   Amendments. Headings only organize clauses. Stop if verbatim text cannot
+   carry the result. Occurrence proves neither adoption nor completeness.
+2. Before rendering declare `adr_id` (ADR-NNN), positive `block_count` and
+   `source_commit` (one full lowercase default-branch commit P) independently
+   of the draft. Keep the reviewed body. Use one exact `## Decision` with
+   `### Consolidated clauses` first, then only H3–H6 headings, blanks and
+   quoted blocks. Start each with e.g. `> adr-quote: ADR-001 ["## Decision"]`,
+   a bare `>`, then contiguous whole lines prefixed by `> ` (bare `>` for
+   empty lines). Preserve indentation and punctuation. Use unique successive
+   headings from H2 and separate blocks by a blank line or heading. Outside
+   unquoted backtick or tilde fences either marker triggers checking.
+3. Render D2 Status and insert only the exact manual disposition from
+   [item 1](../docs/spec/adr-consolidations-v1.md#item-1-preserve-the-reviewed-decision)
+   followed by two LF bytes before the reserved heading. Use one valid UTC
+   render date for Status, disposition and D3 `date`. Preserve the rest
+   under H. Compute `final_body_sha256` over the transcription after front
+   matter, matching H1 and separator (CRLF to LF once, trim final Unicode
+   White_Space, append one LF, SHA-256 of UTF-8). Put exactly these four
+   fields in independent UTF-8 JSON and the candidate companion. Check the
+   exact final with its companion in a disposable complete candidate.
+   Compare the Decision with the unchanged Go reader. **Stop on excerpt
+   mismatch**, missing or ambiguous excerpt or tool failure. Go uses
+   column-zero boundaries and joins further Decision or Decisions headings
+   case-insensitively. Equality proves only byte agreement. Automatic bridge
+   tests use a fixture reader in isolation. Only the explicit
+   `--compare-excerpt` rehearsal reads the real Go source.
+4. Before approval **and again before first application**, refresh BASE (B)
+   to the current default-branch commit. Check the tracker for unrecorded
+   changes and compare the ratified bodies. Require the same valid accepted
+   sources at P and B, unchanged bodies and unchanged amendment and
+   supersession links in both directions. Run the complete check at both
+   checkpoints. Local ancestry cannot prove freshness or tracker parity.
+   Stop on missing proof, mismatch or failure.
+5. Before approval post the expectation, result and H(final body) on the
+   issue. The Captain must explicitly approve the hash, ID, count and commit
+   for the stated verdict. Require equality of all four before applying.
+   Include all four in the ratification comment and commit them beside the
+   record in `consolidations/NNN.json`. This companion checks drift only.
+   It provides neither approval nor a signed sidecar.
+
+D3 takes date and initial status solely from the first nonblank Decision
+line. Quoted verdicts are historical. Require `superseded_by: []` at first
+application for either verdict. Later legitimate supersession of an accepted
+record is allowed. Require one unquoted, unfenced line in `## Consequences`
+with ordered JSON string arrays. Only document-final whitespace may follow
+the final array on that line. For example
+
+```text
+- **Record metadata.** amends: ["ADR-001"]; supersedes: ["ADR-002"]; applies_to: ["manual/**"]
+```
+
+Check `applies_to` for both verdicts. Acceptance enacts exactly the declared
+links, with reciprocal `amended_by` preserving status and `superseded_by`
+setting the partner's status to superseded. Rejection preserves the proposal
+in the body, with empty outgoing `amends` and `supersedes`, no reciprocal
+effects and unchanged partner statuses. Check actual values in records and
+index, including uncited partners. No new fields. Quoted rules retain their
+original authority, dates, limits and precedence. Supersession replaces only
+the reference. No omission or quotation revives displaced law. On discrepancy
+the pinned source prevails within its original authority. Stop and resolve
+drift separately. Never repair an applied Decision in place.
+
+#### Evidence and remedies
+
+- With `--proof` use only the separate local checkout HISTORY, full BASE OID
+  and external INPUTS. Supply `INPUTS/expectations/NNN.json` for the full set
+  and `INPUTS/drafts/NNN.md` (reviewed body only) for each new ID only.
+  Keep HISTORY and INPUTS each physically separate from the candidate.
+  Supply single-link regular files without aliases, symlinks or nested
+  entries. An explicit ordinary directory symlink still selects its target.
+  Require P equal to B or a proven ancestor. Retain all objects.
+- An explicit ADR_DIR without proof is isolated, even inside a checkout.
+  Otherwise the physical script root selects history. A `.git` directory or
+  linked-worktree gitfile requires a verified top level and a single capture
+  of the direct `refs/remotes/origin/main` as B. Only B's committed tuples
+  supply implicit evidence. No parent, cwd, HEAD or working copy fallback.
+  An export without `.git`, signals or independent evidence needs no Git.
+  A proven absent ref also permits ordinary checks. Signals without history
+  fail. A broken checkout or uncertain ref read is an operational error.
+- Inventory markers, companions, independent expectations and B before any
+  empty success. Require exactly one record and companion per ID. A new ID
+  must be absent at B and requires external proof. Established pairs must
+  match B. Without independent inventory total erasure cannot be detected.
+
+A readable B can be stale. The isolated gate may mirror local `main` if
+upstream mirroring fails. Before #5272 coordinate in-flight runs and verify
+B against current main externally. Stop on disagreement. Report the captured
+B OID and inspect both directions (`C-d4-expect`, exit 1).
+
+- If B lacks the candidate pair, first application needs independent proof,
+  or B may predate an established pair (`C.end-to-end/default-first`).
+- If B has the pair, a deletion and an older candidate can look identical.
+  After first application unrelated branches behind main can fail on both
+  omissions (`C.end-to-end/behind-baseline`).
+
+Inspect actual deletions and stale refs. Have the operator refresh stale
+history, integrate current main or restore omissions as appropriate and
+recheck. Never auto-update, substitute HEAD or silently accept disagreement.
+
+Stdout lists every block in order with file, physical line, ID, ordinal,
+source, escaped section, pin, known span and outcome. A match is
+`occurrence evidence only`. Success includes the tuple, verdict and date.
+Failures have stderr summaries. Exit 1 includes `C-d4-history` for missing
+or demonstrably invalid objects (deleted or corrupt), `C-d4-expect` for
+inventory or tuple disagreement, `C-d4-source` for invalid sources (including
+ordinary `C-accepted`) or changed first-use facts, `C-d4-section` and
+`C-d4-quote` for pinned occurrence, and `C-d4-drift` for lost current
+sections or quotations at B or in the candidate. Later status or valid
+link changes alone preserve historical proof. See the [diagnostic
+classes](../docs/spec/adr-consolidations-v1.md#results) for syntax,
+draft, status and relation errors. Exit 2 covers usage and `FAILED` tool
+or I/O errors including ownership and repository read failures.
+For missing history supply separate proof and restore complete local objects
+and ancestry externally. For operational errors repair Git, checkout, refs,
+ownership or read access before retrying. Exit 0 means all eligible checks pass.
+
+#### Synthetic rehearsal
+
+From the repository root, use a fresh empty directory per recipe. The
+fixture command only prepares data. This example checks three blocks for
+ADR-901 and compares the 475-byte Decision. The digest command is specific
+to this LF fixture's two blank separators and already normalized body.
+
+```sh
+d="$(mktemp -d)"
+scripts/test-adr-consolidations --fixture accepted-links "$d"
+python3 -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes().split(b"\n\n", 2)[2]).hexdigest())' "$d/nested/records/901-manual.md"
+scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+scripts/test-adr-consolidations --compare-excerpt "$d/nested/records/901-manual.md"
+```
+
+Expect exit 0, three matches, `ADR-901 accepted 2026-12-15` with the
+independent tuple, and `excerpt equal (475 bytes)`. For a mismatch run
+
+```sh
+d="$(mktemp -d)"
+scripts/test-adr-consolidations --fixture one-byte "$d"
+scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"
+```
+
+Both hashes and the draft agree. Expect exit 1, `C-d4-quote` at ADR-901
+line 33, block 2, naming ADR-001, the Recommendation child section and pin.
+Blocks 1 and 3 match. There is no clean summary.
+
+Use the same setup from the repository root with a fresh directory and
+replace `accepted-links` with each fixture below. Run only the indicated check.
+
+| Fixture | Check | Expected result |
+|---|---|---|
+| `first-body` | Same `--proof` command | 1, `C-d4-source` on block 3 for changed ADR-002 body H at B |
+| `first-links` | Same `--proof` command | 1, `C-d4-source` on block 3 for changed ADR-002 `amended_by` at B |
+| `later-successor` | Same `--proof` command | 0, three matches and original accepted verdict after supersession |
+| `deleted-object` | `"$d/repo/scripts/check-adr"` | 1, `C-d4-history` for missing P on all three blocks |
+| `missing-draft` | Same `--proof` command | 1, `C-d4-expect` for missing reviewed draft |
+| `indented`, `extra-decision` | Same `--compare-excerpt` command | 1, `excerpt differs` with both excerpts |
+
+Run `python3 -I scripts/test-adr-consolidations C.docs` to check the examples,
+`scripts/test-adr-consolidations C.propagate` to check dispatch or omit the
+selector for all integration cases. Each scenario is also selectable as
+`C.end-to-end/CASE` from a foreign working directory using the script's path.
+
+#### Live-use blockers
+
+Under #5272 the operator must provision independent inputs for first
+application (the no-argument gate lacks them), then ongoing history at
+B and every pin including ancestry. Resolve shallow go-test PR jobs and
+behind-main refusals before live use. Both callers in
+[checkadr_test.go](../backend/internal/decisionrecord/checkadr_test.go)
+also need resolution. Block reports conflict with their output contracts.
+
+- `TestShippedTopicMap` requires exact stdout (optional map line then the
+  Records summary) and empty stderr on success.
+- `TestCheckADRTopicsParity_CoverageOnRealRecords` requires two success
+  lines starting with the map result, empty stderr, and only the expected
+  coverage diagnostic with a single stderr summary on refusal. Its explicit
+  copy needs companions and independent proof.
+
 ### Checks
 
-Records are every non-recursive `*.md` in `ADR_DIR` except `README.md`. Every
-violation prints as `check-adr: <file>: [<class>] <message>` before one
-non-zero exit — never first-hit-and-stop. Each class is a separate branch:
+Records are every non-recursive `*.md` in `ADR_DIR` except `README.md`. The
+gate prints each violation as `check-adr: <file>: [<class>] <message>` before
+one non-zero exit. Topic shape is the sole exception to collecting every
+violation. The gate collects record and index violations before deciding
+whether to check the table and topic map.
 
 - **C-frontmatter** — line 1 is `---` and a closing `---` line exists.
 - **C-grammar** — every front-matter line is `key: value`; the key is known;
@@ -5282,7 +5859,7 @@ non-zero exit — never first-hit-and-stop. Each class is a separate branch:
   supersede and amend the same ADR; a stated supersession, even partial,
   takes precedence (`docs/adr/README.md` § "Field semantics").
 - **C-superseded** — `status: superseded` requires a non-empty `superseded_by`.
-- **C-accepted** — `status: accepted` requires SOME section whose heading
+- **C-accepted** — ordinary `status: accepted` requires SOME section whose heading
   matches `^#{1,6}\s(?:[^/\n]*/)*\s*Decision\b` (case-insensitive: `Decision`
   starts the heading OR a slash-separated part of it, so
   `## Recommendation / Decision` counts while `## Decisions already made` and
@@ -5328,24 +5905,101 @@ non-zero exit — never first-hit-and-stop. Each class is a separate branch:
   Comparison is semantic, list order significant; a required field the record
   fails to declare is left to C-required / C-grammar, and an optional field
   reads absent = `[]` on BOTH sides.
+- **C-table / C-table-missing / C-table-extra / C-table-stale** (#5061) —
+  compare only after all record and index checks pass. Otherwise table mode
+  prints `Records table was not compared` on stderr with no table diagnostics.
+  - C-table covers an absent `README.md`, invalid structure or rows, and
+    duplicate paths. Exactly one line must equal `## Records`. Stop before
+    the next level-1 or level-2 ATX heading (up to three leading spaces) or
+    at EOF. The first non-empty line must be `| ID | Title | Status | Issue |`,
+    immediately followed by `|---|---|---|---|`. Every line thereafter is a
+    row until an empty line or section end. Only empty lines may follow in
+    that section. Split on LF alone, preserving CR even on a single CRLF row.
+  - Each row starts and ends with a pipe and has four non-empty cells padded
+    with exactly one space per side. Use `[ADR-NNN](NNN-slug.md)`, the escaped
+    title, a backticked status token and an Issue link of the form `[#N](https://…)`
+    (positive decimal without leading zeros, shape only). Link targets
+    exclude whitespace and parentheses. Row order and Issue values are
+    never compared.
+  - Render the exact indexed title with the reversible
+    [Records table spelling](../docs/adr/README.md#records-table-check).
+    Empty is `\e`, backslash is `\\` and pipe is `\|`. Keep interior ASCII
+    spaces. Use lowercase `\uXXXX` for a space in the first or last position,
+    all non-space whitespace, controls and lone surrogates. Preserve every
+    other character.
+  - Key canonical rows by `docs/adr/` plus the ID link target. Skip comparison
+    of a duplicate after reporting it. An entry without a row is
+    C-table-missing, a row without an entry is C-table-extra, and each
+    differing ID link text, escaped title or status is C-table-stale.
+    Edit the README row to match `index.json`.
+
+After the table step, the gate checks an optional
+[`ADR_DIR/topics.json`](../docs/spec/adr-topics-v1.md) if the records and
+index passed. A stale table still allows all map checks. Without a map,
+output is byte-for-byte unchanged. If a map exists but records or the index
+failed, the stderr summary appends
+`; the topic map was not checked (it is checked once the record and index checks pass)`.
+
+- **C-topics-shape** — report exactly the first shape error in document
+  order and skip all semantic checks. Require one strict UTF-8 JSON document,
+  exact decoded keys, the declared types and version, valid names and ids,
+  non-empty path lists, unique names and unique ids within each list.
+  Reject unknown keys and decoded duplicates as encountered, before checking
+  required keys at object end. For example, `Standing` in place of `standing`
+  yields one unknown-key error. A later syntax error or trailing data cannot
+  mask an earlier field error. The JSON decoder keeps numbers as non-string
+  values without converting their digits. It rejects non-finite constants
+  and excessive nesting. These errors produce one diagnostic without a
+  traceback.
+- **C-topics-glob** — each path must be a non-empty glob accepted by
+  `spec.Predicate.Validate`.
+- **C-topics-ref** — every topic and standing id must exist in the index.
+- **C-topics-coverage** — every record from ADR-121 onward
+  (`TOPICS_RULE_FROM`, ADR-120 D2) needs a topic or non-empty `applies_to`.
+  Standing alone does not count. This is a repository check only.
+
+For a well-shaped map the gate reports **all** glob, reference and coverage
+violations. Each diagnostic fits on one line, for example
+`check-adr: docs/adr/topics.json: [C-topics-shape] at "": unknown key "Standing"`.
+The location is a JSON-quoted RFC 6901 pointer. Key errors name the containing
+object, value errors the field or array element, and syntax, encoding and
+coverage errors the root (`""`). The gate limits the length of quoted input
+and escapes it as JSON. Type errors identify the rejected scalar or container
+kind. Numeric tokens retain up to 80 characters of their original spelling.
+A valid map adds one stdout line before the summary,
+`check-adr: <path>: topic map valid (N topic(s), M standing record(s))`.
 
 ### Exit codes, fail-opens, `--write-index`
 
-**0** = consistent, or a documented fail-open with a printed reason (`ADR_DIR`
-does not exist; `ADR_DIR` holds no `*.md` besides `README.md` and no
-`index.json`). **1** = violations. **2** = a FAILED enumeration, read or write
-(`ADR_DIR` naming a regular file, an unreadable record or index) — distinct
-from 1, so the gate never reports a clean tree it did not read.
+- **0** means consistent. Both fail-opens still print a reason and exit 0,
+  even in table mode, if history selection and census pass without signals
+  and `ADR_DIR` is absent or contains neither records nor `index.json`.
+- **1** means violations, including a missing README in table mode.
+- **2** means usage, tool, enumeration, read or write failure. This includes a regular
+  file as `ADR_DIR`, an unreadable record or index, or a table read that
+  encounters invalid UTF-8, a dangling symlink, a non-regular file or another
+  I/O error. Unreadable, dangling or non-regular topic maps also exit 2.
+  Invalid UTF-8 in a map is a shape violation (exit 1). Both readers open
+  in nonblocking mode, check the opened descriptor with `fstat` and read
+  that same descriptor. Both accept symlinks to regular files, including
+  targets outside `ADR_DIR`. An index read failure prints a stderr refusal
+  after any block reports. A map read failure preserves earlier table diagnostics.
+  Usage errors also exit 2 before any write. The gate prints usage on stderr
+  for an incomplete or misplaced `--proof`, an unknown `--` flag,
+  a repeated flag, `--write-index` combined
+  with `--records-table` or more than one directory.
 
-`--write-index` runs every record check (all but the index checks). On any
-violation it refuses with exit 1 and writes NOTHING; otherwise it writes
+`--write-index` runs every record check including proof, skips index comparison and
+never opens `README.md` or `topics.json`. On any record violation it refuses
+with exit 1 and writes nothing. Otherwise it writes
 `json.dumps(obj, indent=2, ensure_ascii=False)` + newline, records sorted by id,
-through a temp file + rename (a failed write exits 2 and removes the temp).
+through an exclusively created `index.json.tmp` and rename. On failure it
+exits 2 and cleans up only its own temp file.
 The optional `amends` / `amended_by` fields are written only when non-empty,
 between `superseded_by` and `applies_to` (omit-empty): always-present keys
-would add ~4 KB and push the index past its 32,768-byte injection cap, which
-`backend/internal/decisionrecord`'s `TestShippedIndex_WithinInjectionCap`
-asserts.
+would add ~4 KB to the index, spent against its 48 KiB (49,152-byte) index
+budget (1.5x the 32 KiB resolver cap), which `backend/internal/decisionrecord`'s
+`TestShippedIndex_WithinInjectionCap` asserts.
 
 ### Testing
 
@@ -5367,6 +6021,7 @@ h21 `--write-index` refusal leaves `index.json` byte-identical; h22
 unknown key, duplicate key, scalar-vs-list both ways, invalid date, self
 reference; h28 two Decision sections, placeholder first → 0; h29 missing
 `index.json`; h30a–d malformed index; h31a/b index read / write failure → 2;
+h31c unreadable index with a stray record leaves stdout empty;
 h32 a `#` line in a fenced block is not a heading; h33 the stem `cli` only
 inside `clients` (trailing boundary), h33b a root-anchored `` `/cli/**` `` →
 0, h33c `cli` only as the tail of `backend/internal/cli/` (leading boundary);
@@ -5405,6 +6060,52 @@ title (ONLY C-title-length, naming the file and the length); h48 the
 grandfathered ADR-118 with a 249-character title → 0; h49 ADR-119 with exactly
 100 `é` (200 bytes) → 0, pinning the inclusive boundary and code-point
 counting.
+
+The Records fixture (#5061) puts a Field semantics table before Records and
+a Records-shaped ghost table under Status unknown after it. The `test-adr`
+header records the fixture, mutation and observed failure for CF51–CF84.
+
+- h1t checks both section boundaries. h1u reorders rows, changes the Issue
+  link and ends the section with an indented level-1 heading. A stale row
+  passes with an explicit directory (h1n) and fails with no arguments (h64).
+- h50–h50f each check matching and stale spellings for pipes, edge spaces,
+  line breaks, literal escapes and backslashes, empty titles, Unicode
+  whitespace, controls and lone surrogates. h51–h53 isolate stale status,
+  title and ID. h54a–c cover missing, extra and mistargeted rows. h55/h55b
+  reject identical and conflicting duplicates.
+- h56a–o keep both valid rows while inserting a malformed row or content
+  after an empty line. h56k gives just one data row a CRLF ending.
+  h57–h59 cover absent, repeated and empty sections, bad or displaced headers,
+  bad or missing delimiters and a missing README.
+- h60a–d require exit 2 for a directory, invalid UTF-8, a FIFO under the
+  watchdog and a dangling symlink. h60e swaps the path at `fstat` and still
+  expects the stale row from the original descriptor.
+- h61a checks that the writer preserves README bytes when the row disagrees
+  with both the old and regenerated indexes. A plain check then passes and
+  table mode still reports the stale status. h61b checks bounded success
+  without blocking or refusing on a FIFO. It cannot detect an ignored
+  nonblocking open. h63a–e reject combined, unknown and repeated flags and
+  an extra directory. h63a also compares the index bytes before and after.
+- h30c and h44 use `expect_index_only` in place of `expect_has` to exclude
+  every non-index tag. h9t, h10t, h11t, h29t, h30at–h30dt, h43t and h44t
+  rerun the index failures with `--records-table` and a stale beta row.
+  h47t does the same with a clean index and only C-title-length. Every
+  rerun requires the skip message and excludes table diagnostics.
+
+The topic cases t1–t14 cover valid and absent maps (t1–t2), exact keys,
+duplicates, shape order, types, encoding and bounded diagnostics (t3–t5),
+globs, references and coverage at the cutoff (t6–t9), independent table
+and topic failures in that order (t10), skipped checks after record or index
+failure (t11), writer isolation (t12), nonblocking reads and descriptor
+identity (t13), and a nested directory (t14).
+
+[`checkadr_test.go`](../backend/internal/decisionrecord/checkadr_test.go)
+runs the shipped extensionless script as `python3 -I scripts/check-adr ADR_DIR`.
+It compares the Go and script diagnostics rung by rung, checks all 30,941
+patterns of length zero through four over a 13-character alphabet against
+`spec.Predicate.Validate`, and tests coverage on copies of real records.
+It also checks nested discovery and runs the no-argument gate on the
+shipped tree. Missing Python fails the tests.
 
 `scripts/test verify` runs BOTH: `test-adr` in `_verify_gate_harnesses`, and
 `check-adr` itself via `_verify_adr_records` (immediately after

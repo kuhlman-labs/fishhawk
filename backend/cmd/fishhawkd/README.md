@@ -1,7 +1,7 @@
 # fishhawkd
 
 Fishhawk control-plane daemon binary: the backend HTTP API server plus its operational subcommands
-(`serve.go`, `migrate.go`, `token.go`, `audit_rehash.go`, `account.go`, `installation.go`, `member.go`, `oauthclient.go`, `approver_members.go`).
+(`serve.go`, `migrate.go`, `token.go`, `audit_rehash.go`, `account.go`, `installation.go`, `member.go`, `oauthclient.go`, `approver_members.go`, `repo.go`).
 
 ## `version` (E74.8 / #4117)
 
@@ -932,6 +932,70 @@ is EXPECTED to exit `1` refusing the pre-switch `brett@local-mcp` approvals: tha
 correct pre-switch result, never something to "fix" by widening `members`, special-casing a
 subject, or skipping the check.
 
+## `repo backfill` offline repository identity preview and apply (#5327)
+
+`fishhawkd repo backfill --help` prints usage to stderr without a database or
+credentials. `fishhawkd repo backfill` previews all NULL repository links across
+tenants. The default and `--apply=false` write nothing. Only `--apply` can bind
+rows. **Apply requires an offline maintenance window with quiescent writers**
+from inventory through commit. The command stops no services and runs no
+migrations.
+
+Use schema 0133 or later and an already authorized offline connection with
+superuser or BYPASSRLS and the necessary table privileges. Prefer
+`FISHHAWKD_DATABASE_URL` to putting a connection string in process arguments.
+`--db <url>` overrides it. Protect the report as cross-tenant data.
+
+| Forge | Environment |
+|---|---|
+| GitHub | Set both `FISHHAWKD_GITHUB_APP_ID` (positive integer) and `FISHHAWKD_GITHUB_APP_PRIVATE_KEY_FILE` (RSA PEM). `FISHHAWKD_GITHUB_API_URL` defaults to `https://api.github.com`. |
+| GitLab | Set both `FISHHAWKD_GITLAB_BASE_URL` and `FISHHAWKD_GITLAB_TOKEN`. A visible project still needs a matching registered project path. |
+| Installation overrides | `FISHHAWKD_GITHUB_INSTALLATION_HOST_ALLOWLIST` and `FISHHAWKD_GITLAB_INSTALLATION_HOST_ALLOWLIST` independently restrict HTTPS overrides by comma-separated exact host or leading-dot suffix. An empty list adds no host restriction. |
+
+Supply either or both complete pairs. There is no token flag. With neither
+pair, preview warns and inventories only. An incomplete pair or malformed
+deployment configuration blocks collection and writes. A safe inventory still
+lists each key with its refusal. API-specific residency hosts such as
+`api.<slug>.ghe.com` remain unresolved pending #5328/#5329.
+
+Stdout shows the mode, totals for all 19 tables and one result per typed key.
+Excluded rows lack repository text and count within unresolved. Planned and
+committed links identify provider, host, forge ID and local UUID when known.
+Unresolved reasons include missing parents, incomplete evidence, invisible
+names, ambiguous identities, ownership conflicts, name reuse and rows older
+than the repository. Late or absent keys are reported separately. Diagnostics
+go to stderr. A failed initial inventory emits no partial counts.
+
+The command bounds database and forge work to 30 minutes. After collection,
+a nonempty apply locks accounts and installations in SHARE mode and both
+identity tables in SHARE ROW EXCLUSIVE mode, with a five-second lock timeout.
+It rechecks the snapshot and locks parents before binding. Drift, a skipped
+update or a conflict rolls back the batch. On `changed since read`, repeat
+the preview with writers quiescent. Inspect persisted links on uncertain
+commit or readback.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Help or completed inventory, preview or apply, including ordinary unresolved rows. |
+| 1 | Configuration, database, source (including truncation), apply, readback or output failure. Apply without credentials is refused. Independent keys can commit despite a source failure. |
+| 2 | Usage error, including a missing database, unknown verb, bad flags or extra arguments. |
+
+If stdout fails, stderr reports the apply and commit status, including
+uncertainty. Never repeat a committed apply to recover lost output.
+
+The [inventory and proof rules](../../internal/repoidentity/README.md) follow
+ADR-057 and ADR-105. Links confer no authority and preserve text and partitions.
+Proven same-account moves can supply historical links. Observation times,
+including zero-width redirected aliases, establish no prior validity window.
+Before reader activation, #5329 must address scoped reads and policies, #5330
+must address historical interpretation, and D5 suspension and reconciliation
+remain mandatory.
+
+For rollback, stop invoking the command and revert to the preceding text-only
+binary. Retain the additive schema, links and history. Never run a production
+down migration or clear links automatically. Incorrect mappings require an
+operator-reviewed forward repair preserving partitions and history.
+
 ## `reconcile-orphan-children`: backfill decomposition children orphaned before the cancel cascade (#4186)
 
 ```sh
@@ -991,6 +1055,18 @@ A page-only ticker. It pages the operator when a failed stage, or a dispatchable
 - **Reporting.** `GET /v0/host-dispatchers/{host}/capacity` keeps `host_implement_limit` as the DECLARED value only; fishhawkd's default is not reported there until #5746 adds the implement group with its source.
 
 `scripts/dev up` does not derive it from `FISHHAWK_HOST_IMPLEMENT_LIMIT`; set `FISHHAWKD_DEFAULT_HOST_IMPLEMENT_LIMIT` in `.env` (sourced by `up`) to reach fishhawkd. Tests: `TestResolveDefaultHostImplementLimit`, `TestServe_InvalidDefaultHostImplementLimitRefusesStart` and `TestServe_ValidDefaultHostImplementLimitBoots` in `serve_test.go`; the ladder in `TestHostImplementDefault_*` and `TestResolveHostLimits_ImplementDefault` (`backend/internal/server/host_capacity_declaration_test.go`).
+
+## Watch all-stop expiry bound: `serve --watch-all-stop-max-expiry` (ADR-151 D5 / #6185)
+
+`--watch-all-stop-max-expiry` (`FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY`, a Go duration, default `24h` = `allstop.DefaultWatchMaxExpiry`) bounds how far ahead an officer-of-the-watch seat holding `all_stop` may set a repository all stop's `expires_at`. It sets `server.Config.WatchAllStopMaxExpiry`; the serving contract is in `backend/internal/allstop/README.md` and `docs/api/v0.md` § "Repository all stop".
+
+- **Refused, never clamped (Captain D23 A).** A watch engage with no `expires_at` is `400 watch_all_stop_expiry_required`; one beyond the bound is `400 watch_all_stop_expiry_too_far`. Each message and `details.setting` name both the variable and the flag, and `details` carries `max_expiry` and `latest_expires_at`. Exactly the bound is admitted. A human engage is not bounded by it.
+- **Start-up.** An unparseable or non-positive value **refuses startup** before any database dial (`invalid watch all-stop max expiry`), naming the flag, the variable and the value; there is no fallback to the default. An explicitly empty `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` is treated as unset (the `envOr` convention), so the default applies. The flag beats the variable. Read once at start-up; restart fishhawkd to apply a change.
+- **Seam.** `server.RegisterWatchAllStopMaxExpiry` / `Resolve` / `Apply` (`backend/internal/server/watch_all_stop_bound_flag.go`); `serve.go` calls exactly those three and does no parsing of its own.
+- **Pending.** The watch all-stop routes stay PENDING on the watch allow-list until #6186, so in production no watch token reaches this bound yet.
+- **Revert.** An older fishhawkd refuses the unknown flag at parse; the variable form is ignored. Remove the flag before reverting.
+
+Tests: `TestServe_WatchAllStopMaxExpiryStartup` and the supplementary source pin `TestServeGo_WiresWatchAllStopMaxExpiry` in `serve_test.go`; the flag/env to HTTP answer chain in `TestWatchAllStopBound_FlagOrEnvChangesHTTPAnswer` and `TestWatchAllStopBound_ResolveRefusals` (`backend/internal/server/watch_all_stop_bound_flag_test.go`).
 
 ## Spec-declared acceptance provisioner entitlement: `serve --acceptance-spec-provisioner-repos` (ADR-160 D3 / #5989)
 

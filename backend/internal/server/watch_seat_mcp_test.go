@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -103,34 +104,39 @@ func TestWatchSeat_MCPHTTPGate(t *testing.T) {
 	}
 }
 
-// TestWatchSeat_MCPPendingToolGate (#6019 C9, approval condition L1): every
-// PENDING tool on the watch table is refused watch_verb_unavailable to a seat
-// that holds its grant, with one refusal row naming the tool and grant, and
-// before the registry is built. No watch tool is pending today (asserted, so
-// the loop re-arms when one returns); the watchseat.PresentPendingToolForTest
-// seam presents one, so authorizeWatchMCPTool's Status != StatusLive branch
-// keeps a behavioural vehicle. Counterfactual: deleting that branch lets the
-// presented tool through the gate (the registry builds): RED.
+// TestWatchSeat_MCPPendingToolGate (#6019 C9, approval condition L1; #6185
+// C9 rework): every PENDING tool on the watch table is refused
+// watch_verb_unavailable to a seat that holds its grant, with one refusal row
+// naming the tool and grant, and before the registry is built. The real
+// pending set is exactly {fishhawk_all_stop} since #6185 (asserted, so the
+// test is updated when #6186 flips it live or another tool turns pending),
+// and the loop drives every real pending tool plus the
+// watchseat.PresentPendingToolForTest probe through the gate, so
+// authorizeWatchMCPTool's Status != StatusLive branch keeps a behavioural
+// vehicle whatever the real table holds. Counterfactual: deleting that branch
+// lets every pending tool through the gate (the registry builds): RED.
 func TestWatchSeat_MCPPendingToolGate(t *testing.T) {
-	var pending []watchseat.Tool
+	var realPending []string
 	for _, tool := range watchseat.Tools() {
 		if tool.Status != watchseat.StatusLive {
-			pending = append(pending, tool)
+			realPending = append(realPending, tool.Name+"/"+tool.Grant)
 		}
 	}
-	if len(pending) != 0 {
-		t.Fatalf("pending watch tools = %v; none is pending since #6019 flipped promotion live. If one returned, the loop below covers it: drop this assertion", pending)
+	if want := []string{"fishhawk_all_stop/" + watchseat.GrantAllStop}; !slices.Equal(realPending, want) {
+		t.Fatalf("real pending watch tools = %v, want exactly %v (#6185). When #6186 flips fishhawk_all_stop live, or another tool turns pending, update this set; the loop below covers every pending tool either way", realPending, want)
 	}
-	restore, err := watchseat.PresentPendingToolForTest("fishhawk_watch_pending_probe", watchseat.GrantAllStop)
+	const probe = "fishhawk_watch_pending_probe"
+	restore, err := watchseat.PresentPendingToolForTest(probe, watchseat.GrantAllStop)
 	if err != nil {
 		t.Fatalf("present pending tool: %v", err)
 	}
 	t.Cleanup(restore)
+	var visited []string
 	for _, tool := range watchseat.Tools() {
 		if tool.Status == watchseat.StatusLive {
 			continue
 		}
-		pending = append(pending, tool)
+		visited = append(visited, tool.Name)
 		f := newWatchFixture(t)
 		bearer, seat := f.attach("", tool.Grant)
 		status, body := mcpGateResult(t, f.s, newMCPToolCall(tool.Name, bearer))
@@ -146,8 +152,8 @@ func TestWatchSeat_MCPPendingToolGate(t *testing.T) {
 			t.Fatalf("%s: a pending tool built the registry %d time(s)", tool.Name, n)
 		}
 	}
-	if len(pending) != 1 {
-		t.Fatalf("the loop visited %d pending tools, want the presented one", len(pending))
+	if want := []string{"fishhawk_all_stop", probe}; !slices.Equal(visited, want) {
+		t.Fatalf("the loop visited %v, want every real pending tool and the presented probe %v", visited, want)
 	}
 }
 
