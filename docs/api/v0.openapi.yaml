@@ -2637,12 +2637,9 @@ components:
           type: string
           enum: [github_actions, local, gitlab_ci]
           description: |
-            Execution backend the run uses (ADR-022 / #388). Today's
-            published runner (`fishhawk/runner@v1`) on GitHub Actions
-            is `github_actions`; the operator-local dev-loop runner
-            (Phase C of E22 / #389) is `local`. The backend assigns
-            this at run-create time based on the dispatch path; the
-            runner never self-declares. Compliance consumers can
+            Execution channel (ADR-022 / #388). The creation-time hint
+            can change when a signed trace or the host-dispatch marker
+            confirms routing. Compliance consumers can
             filter to `github_actions` to reproduce the
             pre-pluggable-backends view via
             `GET /v0/runs?runner_kind=github_actions`.
@@ -2650,15 +2647,11 @@ components:
         runner_kind_resolved:
           type: boolean
           description: |
-            Whether `runner_kind` has been LOCKED by the run's first
-            signed runner self-report (#1346 / #1348). `false` for the
-            un-resolved create-time hint and for legacy rows; `true`
-            once the first dispatch's signed self-report fixed the
-            execution channel. The host-dispatch mismatch guardrail
-            (#1355) reads this so it engages only against an
-            already-resolved conflicting kind — an un-resolved run is
-            always allowed to dispatch so first-dispatch auto-resolve
-            still fires.
+            Whether routing is locked (#1346 / #1348). A signed trace or
+            an unstopped host-dispatch response can lock the channel, even
+            on `transitioned: false`. A resolved non-local channel blocks
+            host dispatch (#1355). A local lock alone cannot establish
+            ownership or exclude an outstanding hosted job.
           example: false
         drive:
           type: boolean
@@ -3145,12 +3138,10 @@ components:
         merge_candidate_rerun:
           $ref: '#/components/schemas/RunMergeCandidateRerun'
           description: |
-            ADVISORY verify-only re-run signal (E86.54 / #4391): the run's
-            newest merge-candidate verdict FAILED and nothing has re-opened or
-            rewritten the head since, so `POST /v0/runs/{run_id}/rebase-branch`
-            with `rerun_failed_verify: true` is legal. Emitted by
-            `GET /v0/runs/{run_id}` ONLY, audit-first with no forge call, and
-            best-effort (a read error omits it). Omitted otherwise.
+            Advisory verify-only retry after a depth-one failure (#4391,
+            #5920). Only the single-run GET includes this structural preview.
+            It makes no forge requests. Missing or unreadable evidence omits
+            it. POST rechecks the live head and admission.
         merge_candidate_staleness:
           $ref: '#/components/schemas/MergeCandidateStaleness'
           description: |
@@ -3173,18 +3164,16 @@ components:
     RunMergeCandidateRerun:
       type: object
       description: |
-        The advisory verify-only re-run signal (E86.54 / #4391). Present when
-        the run is non-terminal, its newest `merge_candidate_verified` row is
-        `failed`, no `stage_merge_candidate_verify_triggered` row and no
-        head-writing row (`fixup_pushed`, `conflict_resolution_pushed`,
-        `child_pushed`, `operator_commit_vouched`, a performed
-        `branch_rebased`) follows it, and the implement stage is either at its
-        review gate (`succeeded` / `awaiting_approval`) or `pending` /
-        `awaiting_host_dispatch` behind a queued, never-dispatched ADR-090 D6
-        fix-up that the verb's own eligibility predicate admits (including its
-        occupied-base pre-check), so it never offers a call the verb would
-        refuse up front. ADVISORY: the verb re-reads the live PR head and
-        re-checks eligibility under the stage's admission fence.
+        A non-terminal run with a tracked PR, a declared verify command
+        and a failed depth-one verdict on implement. A newer depth-one
+        trigger or head write suppresses this signal. Train rows do not
+        count. The stage must pass the structural reopen preview, including
+        the first-round parent check for parked acceptance, or hold a
+        never-dispatched D6 repair that passes the queued checks (including
+        slot and occupied-base checks). This signal cannot establish live
+        PR or queue eligibility. Compare head_sha with the separate
+        merge_candidate_staleness observation and inspect the failure before
+        requesting a retry. A missing signal alone proves no verdict state.
       required: [head_sha, cause, failed_sequence, note]
       properties:
         head_sha: { type: string, description: The head the failed verdict judged. }
@@ -10194,8 +10183,9 @@ components:
             (#1912): a runner_kind-locked-`local` agent stage the backend wants
             executed but cannot spawn (ADR-024). It is cleared to `dispatched`
             by the host-dispatch marker (POST
-            `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch`). Post-#1912
-            `dispatched` unambiguously means a spawn attempt exists.
+            `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch`).
+            `dispatched` records an in-flight attempt. It can precede local
+            process start or hosted submission and does not establish liveness.
 
             `superseded` (E64.2 / #3083) is TERMINAL and records that the
             merge of the change the stage was gating made the stage
@@ -15830,6 +15820,184 @@ components:
             (two or more `/`-separated segments), addressed to everyone on a
             repository and recorded on the account's global chain like the
             other run-less anchors.
+    CaptainRequestRaise:
+      type: object
+      description: |
+        A `captain-request-v1` raise body (`docs/spec/captain-request-v1.md`
+        is canonical; this is a summary). A decision names `question` and two
+        or more `options` (exactly one `recommended`); an action names `step`
+        and an optional `command`. Member names are compared exactly; a
+        duplicate, unknown, null or empty member is refused.
+      required: [kind, repository]
+      additionalProperties: false
+      properties:
+        kind: { type: string, enum: [decision, action] }
+        repository: { type: string, description: '`owner/name`.' }
+        question: { type: string }
+        step: { type: string }
+        options:
+          type: array
+          items:
+            type: object
+            required: [label]
+            additionalProperties: false
+            properties:
+              label: { type: string }
+              recommended: { type: boolean }
+        command: { type: string }
+        detail: { type: string }
+        blocks:
+          type: array
+          items:
+            type: object
+            required: [kind, ref]
+            additionalProperties: false
+            properties:
+              kind: { type: string, enum: [run, campaign, request, issue, pull_request] }
+              ref: { type: string }
+        retire_when:
+          type: array
+          items:
+            type: object
+            required: [predicate]
+            additionalProperties: false
+            properties:
+              predicate: { type: string, enum: [run_merged, run_terminal, campaign_terminal, request_closed, expires_at] }
+              ref: { type: string }
+              at: { type: string, format: date-time }
+        topic: { type: string }
+        supersedes: { type: string }
+        seat_label: { type: string, description: Self-declared; read by no authorization decision. }
+    CaptainRequestAnswer:
+      type: object
+      description: |
+        Exactly the declared members, each a non-empty string. A decision:
+        `choice` is an option key or `other` (with `text`). An action:
+        `choice` is `done` or `declined` (with `reason`).
+      required: [choice]
+      additionalProperties: false
+      properties:
+        choice: { type: string }
+        text: { type: string }
+        reason: { type: string }
+    CaptainRequestClose:
+      type: object
+      description: A withdrawal or dismissal body. Exactly these two members.
+      required: [reason, note]
+      additionalProperties: false
+      properties:
+        reason: { type: string, enum: [moot, duplicate, answered_elsewhere, misaddressed] }
+        note: { type: string }
+    CaptainRequestFlags:
+      type: object
+      description: Server-derived answer and dismissal flags (ADR-159 D3).
+      properties:
+        answered_by_raiser: { type: boolean }
+        non_session_credential: { type: boolean }
+        not_sitting_captain: { type: boolean }
+    CaptainRequest:
+      type: object
+      description: |
+        The structured record a SESSION credential receives: every record
+        field, the terminal record included. `answer`, `withdrawal`,
+        `dismissal` and `retirement` are the stored terminal payloads; an
+        answer and a dismissal carry `credential_kind`, `confirmed` and
+        `flags`.
+      required: [reference, repository, id, kind, state, stale, raised_by, raised_by_actor_kind, raised_at]
+      properties:
+        reference: { type: string, description: 'Repository-qualified reference, `owner/name D1`.' }
+        repository: { type: string }
+        id: { type: string }
+        kind: { type: string, enum: [decision, action] }
+        state: { type: string, enum: [open, answered, done, declined, withdrawn, dismissed, retired] }
+        stale: { type: boolean }
+        raised_by: { type: string }
+        raised_by_actor_kind: { type: string }
+        raised_at: { type: string, format: date-time }
+        question: { type: string }
+        step: { type: string }
+        options:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              label: { type: string }
+              recommended: { type: boolean }
+        command: { type: string }
+        detail: { type: string }
+        blocks: { type: array, items: { type: object, additionalProperties: true } }
+        retire_when: { type: array, items: { type: object, additionalProperties: true } }
+        topic: { type: string }
+        supersedes: { type: string }
+        seat_label:
+          type: object
+          properties:
+            value: { type: string }
+            self_declared: { type: boolean, description: Always true. }
+        closed_at: { type: string, format: date-time }
+        closed_by: { type: string }
+        closed_by_actor_kind: { type: string }
+        answer: { type: object, additionalProperties: true }
+        withdrawal: { type: object, additionalProperties: true }
+        dismissal: { type: object, additionalProperties: true }
+        retirement: { type: object, additionalProperties: true }
+        open_blocks: { type: integer, description: List items only. }
+        collapsed: { type: boolean, description: A raise that collapsed into this open request. }
+    CaptainRequestAgentView:
+      type: object
+      description: |
+        The ONE shape in which a request reaches a non-session credential
+        (ADR-159 D6, `captainrequest.AgentView`). Every structured member is
+        server-derived; everything a raiser or a captain wrote is only inside
+        `rendered`, each form a whole `CAPTAIN REQUEST` untrusted-text
+        envelope. A list item carries the block form, every other response the
+        expanded form.
+      required: [id, kind, state, raised_at, rendered]
+      properties:
+        reference: { type: string }
+        repository: { type: string }
+        id: { type: string }
+        kind: { type: string, enum: [decision, action] }
+        state: { type: string, enum: [open, answered, done, declined, withdrawn, dismissed, retired] }
+        stale: { type: boolean }
+        raised_at: { type: string, format: date-time }
+        closed_at: { type: string, format: date-time }
+        rendered:
+          type: object
+          required: [markdown, text]
+          properties:
+            markdown: { type: string }
+            text: { type: string }
+    CaptainRequestAgentResponse:
+      type: object
+      description: |
+        What every non-session credential receives: the request only as
+        `CaptainRequestAgentView`, with server-derived members beside it. On
+        an answered or dismissed request `credential_kind`, `confirmed` and
+        `flags` echo the recorded D3 fields; they are server-derived metadata,
+        not request text.
+      required: [request]
+      properties:
+        request: { $ref: '#/components/schemas/CaptainRequestAgentView' }
+        open_blocks: { type: integer }
+        collapsed: { type: boolean }
+        credential_kind: { type: string }
+        confirmed: { type: boolean }
+        flags: { $ref: '#/components/schemas/CaptainRequestFlags' }
+    CaptainRequestResponse:
+      description: A session credential receives `CaptainRequest`; every other credential `CaptainRequestAgentResponse`.
+      oneOf:
+        - $ref: '#/components/schemas/CaptainRequest'
+        - $ref: '#/components/schemas/CaptainRequestAgentResponse'
+    CaptainRequestList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        next_cursor: { type: string, description: Absent on the last page. }
     CrewMessage:
       type: object
       description: |
@@ -15991,6 +16159,22 @@ components:
         reason: { type: string, description: Recorded on the crew_message_disposed chain entry only. }
 
   responses:
+    CaptainRequestNotFound:
+      description: |
+        `captain_request_not_found` — ONE byte-identical body for an unknown or
+        malformed ID, a `repository` that does not hold the request, another
+        account's request and a repository the caller cannot see. It echoes
+        nothing from the request.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    CaptainRequestBodyTooLarge:
+      description: |
+        `captain_request_body_too_large` — the body exceeds 8 KiB; nothing is
+        appended. `details.limit_bytes` names the bound.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     BadRequest:
       description: Request body or query parameters were invalid.
       content:
@@ -19532,8 +19716,8 @@ paths:
         merge produces a head no runner gated on the committed tree, so when
         the workflow declares an `executor.verify` command a performed merge's
         200 also authorizes a runner VERIFY-ONLY pass for the resolved new head
-        (the decoded merge commit, per the provenance rule above; cause
-        `base_advance`): a `stage_merge_candidate_verify_triggered`
+        (normally cause `base_advance`, subject to transfer and the
+        first-round exception below): a `stage_merge_candidate_verify_triggered`
         entry is recorded under the operator's identity and the implement
         stage re-opens. The pass has its OWN per-head idempotency and never
         reads or spends the fix-up budget. The already-up-to-date arm
@@ -19546,42 +19730,55 @@ paths:
         refuses the head `409 merge_candidate_unverified` until a `passed`
         result is recorded for it.
 
-        **Verify-only re-run of a FAILED head (#4391).** With
-        `rerun_failed_verify: true` and a non-blank `reason` (REQUIRED: 400
-        `validation_failed`, `field: reason` otherwise — checked after the 503
-        guard and before the run lookup), the already-up-to-date arm re-runs
-        ONLY the verify of a live head whose recorded verdict is `failed`, with
-        no agent. When the implement stage is parked at its review gate
-        (`succeeded` or `awaiting_approval`) it appends an operator
-        `merge_candidate_verified` row (`result: not_executed`, `reason:
-        "operator_rerun: <reason>"`, `voids_sequence` = the failed row's
-        sequence, `trigger_sequence` copied from it) that VOIDS the failed
-        verdict — ADR-090 already reads `not_executed` as re-triggerable — and
-        then starts a fresh pass through the unchanged start path (direct for
-        `fan_in`, the ADR-092 queue for `base_advance`/`conflict_resolution`,
-        so it may answer `held`). The 200 carries
-        `merge_candidate_verify_rerun: true`. When the stage is instead
-        `pending` or `awaiting_host_dispatch` behind a QUEUED, never-dispatched
-        ADR-090 D6 merge-candidate fix-up (E86.54), the call SUPERSEDES that
-        fix-up IN PLACE: under the stage's admission fence it appends a
-        `stage_fixup_superseded` marker, voids the failed verdict and starts
-        the pass, whose start writes a `stage_merge_candidate_verify_triggered`
-        conversion trigger carrying `supersedes_fixup_trigger_sequence`. There
-        is no stage transition: the stage keeps its place, its next dispatch
-        serves the verify-only pass in the local-verify group, and the
-        superseded fix-up pass is refunded. The 200 then also carries
-        `merge_candidate_fixup_superseded: true`. The conversion is refused on
-        `merge_candidate_verify_refusal` with NOTHING written (the
-        `branch_rebased` row still lands) unless the fix-up is the D6 route
-        (not operator-routed), was routed after the failed verdict, has no
-        dispatch, settle, retry or re-open row after it, has no slot-queue
-        waiter, and would not be held behind another run's active entry on the
-        base. If the pass is held anyway (another run went live after that
-        pre-check), the answer is `held` with the marker and the void landed
-        and the fix-up still dispatchable as a fix-up; the queue's admission
-        converts it. Any other stage state is refused. On any other head
-        state, or on a call that PERFORMS a merge (the new head gets its own
-        pass), the flag has no effect and `merge_candidate_verify_note` says so.
+        **Before the first consolidated review (#5920).** A live top-level
+        parent must have a child, a tracked consolidated PR, succeeded
+        implement, pending or host-parked acceptance and then pending human
+        review. Any parent `implement_review_started`, even at another SHA,
+        ends this exception. After transfer checks, required verification
+        runs directly as `fan_in` (ADR-090 D5), even for a head classified
+        `base_advance`. Ordinary and previously reviewed advances retain
+        ADR-092 serialization. A vouch supplies attribution only.
+
+        With plain `confirm: true`, retry an unverified tip after a void,
+        failed reopen or head move. On an already-current passed tip this
+        requests Advance once after admission unlocks to start the missing
+        round, including gating review. It writes no void or verify trigger.
+        Await an in-flight pass. A performed merge ignores the retry flag
+        with a note and judges its own head, preserving the old verdict.
+
+        **Verify-only retry (#4391).** Only an operator who judges the
+        current failure to be infrastructure-related should request
+        `rerun_failed_verify: true` with a nonblank `reason` (otherwise 400
+        `validation_failed`, field `reason`). On the already-current arm,
+        admission rechecks the live PR, branch, base, head, command, cause,
+        stage, outstanding work and exact failed sequence. It previews the
+        actual reopen, including applicable queue and window checks. A
+        serialized start without an active entry for this run requires
+        positive queue eligibility. On success one attributed
+        `merge_candidate_verified` void records `result: not_executed`,
+        `reason: "operator_rerun: <reason>"`, `voids_sequence` and the failed
+        row's `trigger_sequence`. The new pass uses no agent or repair budget.
+        An eligible serialized retry may be held behind another run.
+
+        A queued, never-dispatched D6 repair on the same failed head can
+        convert in place only with the original cause, no later dispatch,
+        settle, retry or reopen, no slot waiter and no other run ahead on
+        the base. Queue eligibility is checked before the
+        `stage_fixup_superseded` marker when applicable. The marker precedes
+        the void. The conversion trigger records
+        `supersedes_fixup_trigger_sequence`, preserves the stage's place and
+        restoration anchors, and confirms the refund. If a race leaves the
+        pass held, the repair remains dispatchable until admission converts it.
+
+        A deterministic refusal leaves the failure effective. It writes no
+        void, marker, verify or repair trigger, queue entry, operator concern
+        or implement/acceptance transition. The `branch_rebased` receipt,
+        re-parking an open review gate and idempotent child-concern import
+        with `concern_rolled_up` can precede refusal. Only reviews/rerun writes
+        `review_round_rerun_requested`. Inspect the 200 state and refusal
+        after a race. A committed void sets `merge_candidate_verify_rerun`
+        even if start fails. Clear the blocker and retry plain confirmed
+        rebase if the head is unverified.
 
         **Sibling endpoint.** `POST /v0/runs/{run_id}/reset-branch` is the
         right verb for a FOREIGN COMMIT pushed ON TOP of the run's commits — a
@@ -19769,8 +19966,7 @@ paths:
                       `POST /v0/runs/{run_id}/merge` then refuses
                       `409 merge_candidate_unverified`. With
                       `rerun_failed_verify` it also names a refused re-run
-                      (the implement stage neither at its gate nor holding an
-                      eligible queued D6 fix-up, or the void append failing —
+                      (a failed admission preview or void append failure —
                       nothing voided, nothing triggered), a supersession that
                       landed its marker but not its void (the fix-up stays
                       dispatchable as a fix-up), or a void that landed whose
@@ -19781,8 +19977,7 @@ paths:
                     description: |
                       True ONLY when THIS call voided a failed merge-candidate
                       verdict for a `rerun_failed_verify` request (#4391); the
-                      fields above report the pass that followed (`in_flight`,
-                      or `held` behind the base's live pass).
+                      fields above report the subsequent start, hold or refusal.
                   merge_candidate_fixup_superseded:
                     type: boolean
                     description: |
@@ -22608,16 +22803,13 @@ paths:
 
         **First consolidated round (#4282).** A DECOMPOSED PARENT
         (`decomposed_from` null, at least one decomposed child) with NO
-        `implement_review_started` — its consolidated dispatch never started
-        a round because the forge compare failed or no forge was wired — has
-        nothing to re-run, and nothing re-fires that dispatch. On such a
-        parent this endpoint starts the FIRST consolidated round instead. Its
-        own refusals, each a `409 review_rerun_ineligible` decided before
-        anything is written (`details.reason`): `reviewer_unwired`;
-        `no_agent_reviewers` (the implement stage configures zero agent
-        reviewers); `gating_authority` (a gating round runs its reviewers
-        synchronously — the message names `fishhawk_fixup_stage` on the
-        parent implement stage, whose pushed head dispatches the re-review);
+        `implement_review_started` can request the first advisory round.
+        Before any write, `409 review_rerun_ineligible` identifies the reason
+        in `details.reason`. For `reviewer_unwired`, restore the reviewer
+        backend and retry or cancel the run. `no_agent_reviewers` means a
+        valid declaration with zero agents. For `gating_authority` on a passed
+        head awaiting its first review, use plain confirmed rebase-branch
+        to request Advance. Other reasons include
         `consolidated_review_not_due` (the consolidated PR is not open yet,
         or the parent has no implement stage — the orchestrator dispatches
         the round when the PR opens); `implement_stage_terminal` /
@@ -22794,9 +22986,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '500':
           description: |
-            `review_rerun_check_failed` (the round's audit history could not
-            be read) or `review_rerun_audit_failed` (the request row could not
-            be appended). FAIL-CLOSED: nothing was dispatched.
+            `review_rerun_check_failed` (unreadable review state or invalid
+            pinned workflow, including a missing implement declaration) or
+            `review_rerun_audit_failed` (the request row could not be appended).
+            Eligibility and append errors precede dispatch. If the final
+            round read failed, inspect the audit feed before retrying.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -22807,15 +23001,18 @@ paths:
             rebuild failure (e.g. `compare_failed`,
             `trace_bundle_unavailable`, `round_not_started`). On the
             first-round path (#4282) `details.reason` is `compare_failed`
-            (the forge compare failed again), `round_not_started`, or
-            `fanin_verify_held` — the ADR-090 D5 fan-in hold held the round;
+            (the comparison could not be established), `round_not_started`,
+            or `fanin_verify_held`. For the ADR-090 D5 hold,
             `details.merge_candidate_state` names the consolidated head's
-            merge-candidate verify state (`unreadable` when the re-read
-            failed), and the message says to await a pass in flight (this
-            call may have just STARTED it under the system actor, so that 502
-            is not write-free; its report dispatches the round) or to route
-            `fishhawk_fixup_stage` on the parent implement stage when the pass
-            failed. `details` also carry `stage_id`.
+            merge-candidate verify state. For `in_flight`, this request may
+            have started a verify pass. Dispatch it if pending locally and
+            await its report. No round started. For `failed`, use a reasoned
+            confirmed `rerun_failed_verify` only for infrastructure failure,
+            or a bounded operator repair for a real fan-in failure. For
+            `unverified`, clear the blocker and retry plain confirmed
+            rebase-branch or eligible reviews/rerun. For `passed`, either
+            can request the first round, or await Advance. For `unreadable`,
+            retry the read before acting. Details also carry `stage_id`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23156,33 +23353,35 @@ paths:
   /v0/runs/{run_id}/stages/{stage_id}/host-dispatch:
     post:
       operationId: hostDispatchStage
-      summary: Mark a host-local spawn attempt so a parked stage becomes 'dispatched'
+      summary: Admit a local launch only when the marker returns transitioned=true
       description: |
-        The spawn marker for a runner_kind-locked-`local` run (#1912). The
-        backend cannot spawn the host-local runner (ADR-024), so
-        `orchestrator.dispatchStage` parks an agent stage at
-        `awaiting_host_dispatch` rather than `dispatched`. The MCP host-spawn
-        verbs (`fishhawk_run_stage`, `fishhawk_dispatch_stage`,
-        `fishhawk_drive_run`) call this endpoint fail-closed IMMEDIATELY BEFORE
-        spawning the runner, so post-#1912 `dispatched` unambiguously means "a
-        spawn attempt exists".
+        The host starts the local runner (ADR-024). For an ordinary launch
+        require HTTP 200 with `transitioned: true` on this request. This
+        marker moves an eligible `pending` stage (including an initial plan)
+        or `awaiting_host_dispatch` park to `dispatched` by compare-and-swap.
+        With a slot store, admission and the stage write commit together.
+        Routing confirmation and process start come later.
 
-        It CAS-transitions `{pending, awaiting_host_dispatch} → dispatched`:
+        **Already dispatched.** The initial read or a reload after losing
+        the CAS can return 200 with `transitioned: false`. This preserves
+        `dispatched_at` and existing holdings and grants no ordinary launch.
+        Neither arm repeats the first admission's best-effort
+        `acceptance_dispatched` anchor. The decomposition wave-order guard
+        runs first, so an unmet dependency still returns 409
+        `dependency_not_satisfied`.
 
-        - `awaiting_host_dispatch → dispatched` — the parked-local common case.
-        - `pending → dispatched` — the first plan-stage spawn, which today sits
-          at `pending` until trace time; marking it here stamps the spawn
-          signal at spawn time.
-
-        **Idempotent.** A stage already `dispatched` returns 200 with
-        `transitioned: false` — the legal manual re-dispatch of a stage whose
-        spawned runner died; the caller proceeds and re-spawns. The
-        decomposition wave-order guard (below) runs AHEAD of this no-op, so a
-        fan-out child already `dispatched` whose declared dependency has since
-        regressed out of `succeeded` (a revived/re-opened sibling) is refused
-        409 `dependency_not_satisfied` on re-dispatch rather than returning the
-        200 no-op — wave order is re-validated even on the dead-runner
-        re-dispatch path.
+        **Routing and recovery.** An unresolved hint allows the marker to
+        confirm `local` and emit reconciliation audit even on false, unless
+        stopped or the stop read failed. After human approval, hosted work
+        can already be outstanding when a losing marker confirms local.
+        A missing or false transition, an error or a lost reply requires
+        inspection. Never replay a raw marker as recovery. Check run and
+        stage status, routing, slot and waiter, original host, logs, active
+        sessions and hosted jobs. Wait while activity is possible and
+        escalate uncertain ownership or liveness. Recovery need not yield
+        another local park. Older sessions and raw clients can still act on
+        false. Stale recovery cannot fence delayed or cross-host launches
+        (#6234).
 
         **Not admissible.** A `running`, terminal, or any `awaiting_*` gate
         state returns 409 `dispatch_not_admissible` so a live or settled stage
@@ -23329,16 +23528,19 @@ paths:
         `POST /v0/stages/{stage_id}/concurrency/promote`, #4191, which is
         ordered ahead of every unpromoted waiter): 409
         `concurrency_slot_queued`, `Retry-After: 5`, and the stage
-        is untouched at `awaiting_host_dispatch`. Queued is a 409, not a 2xx, so
-        a pre-change client fails closed. A queued caller re-POSTs every
+        stays in its prior state. There is no immediate launch.
+        The queued slot waiter polls the marker every
         `poll_interval_seconds` to keep its queue row live; a row not refreshed
         within `queue_ttl_seconds` is skipped by the stages behind it and
-        restarts at the tail when its owner polls again. A holder releases its
+        restarts at the tail when its owner polls again. After transport
+        loss, a waiter can recover its own admission on false only with a
+        dispatched stage holding its matching nonempty nonce. A received
+        5xx alone supplies no such evidence. A holder releases its
         slot when its stage leaves `dispatched`/`running` for the attempt it was
         admitted on (settled, parked, reaped), or by the liveness backstop
         (no heartbeat for 45 minutes while `running`, 15 minutes while
-        `dispatched`). The idempotent already-`dispatched` arm and a daemon
-        with no slot store admit unchanged (the body is not parsed when
+        `dispatched`). The already-`dispatched` arm takes no new slot.
+        A daemon without a slot store uses the bare CAS (the body is not parsed when
         neither a slot store nor the interim host memory hold below is
         wired). Audit:
         `stage_concurrency_queued` (once per queue episode) and
@@ -23357,20 +23559,23 @@ paths:
         slot. A malformed newest trigger reads as no pass and the stage is
         admitted. The idempotent already-`dispatched` arm is not checked.
 
-        **Decomposed-parent fan-in verify hold (#4846).** A top-level
-        decomposed parent's `acceptance` stage on the `pending` arm ONLY is
-        refused 409 `dispatch_not_admissible` with `details.reason`
-        `fan_in_verify_pending` while its consolidated head's fan-in
-        merge-candidate verify has not settled, or while its consolidated PR
-        is not opened yet: the same read-only hold `orchestrator.Advance`
-        applies. It fires after the state switch and BEFORE the superseded
-        merge-candidate pass refusal, the host memory hold and the CAS. The
-        refusal is purely read-only: no audit row, no state change, no queued
-        advance and no consolidated review, so concurrent refusals change
-        nothing. A children-read or hook error answers 500
-        `dependency_check_failed`. An `awaiting_host_dispatch` acceptance is
-        admitted without the check, and the idempotent already-`dispatched`
-        arm is untouched.
+        **Decomposed-parent fan-in hold (#4846, #5920).** The pending
+        acceptance check covers a missing consolidated PR and unsettled
+        initial verification. First-round recovery also checks
+        `awaiting_host_dispatch` under acceptance admission. On hold, 409
+        `dispatch_not_admissible` with reason `fan_in_verify_pending` precedes
+        slot admission, enqueue and CAS. It starts no review and writes
+        nothing. Dispatch or await implement work. After restoration follow
+        the live-head remedies under rebase-branch. With configured reviewers
+        the hold lasts until the first recorded start, even after a pass.
+        Restore an unwired backend and retry or cancel. With zero agents a
+        verified head releases acceptance. A read fault returns 500
+        `dependency_check_failed`. The idempotent dispatched arm is unchanged.
+
+        After the first start the recovery hold never returns, even on head
+        movement. Direct markers can admit during review. The host dispatcher
+        and drive loop still wait for settlement (#5298). Human approval
+        remains after acceptance, including for previously reviewed parents.
 
         **Interim host memory hold (E85.11 / #4330).** Optional and default
         off; INTERIM, absorbed later by ADR-100's adaptive concurrency
@@ -23403,8 +23608,8 @@ paths:
         is taken. The refused stage keeps its state: a parked local stage
         stays `awaiting_host_dispatch`, and the host dispatcher re-posts it on
         its first tick after the last binding stop is released. A slot waiter
-        and `drive_run` do NOT retry after release; anything other than the
-        host dispatcher is a manual re-dispatch. The idempotent
+        and `drive_run` do not retry after release. Consider dispatch only
+        for a fresh eligible local park without competing work. The idempotent
         already-`dispatched` arm, and the post-CAS `transitioned: false` arm
         of a stage another caller moved, still answer 200 but carry the
         `all_stop` block (or `all_stop_unavailable: true`), so a current
@@ -23427,7 +23632,9 @@ paths:
           description: |
             The marker was processed. `transitioned` is `true` when this call
             drove the stage `pending|awaiting_host_dispatch → dispatched`,
-            `false` on the idempotent already-`dispatched` no-op.
+            `false` when already dispatched, including a lost CAS. False
+            can confirm routing but grants no ordinary launch. Only a new
+            grouped admission carries `concurrency` and any `capacity_warning`.
           content:
             application/json:
               schema:
@@ -23453,8 +23660,8 @@ paths:
                       wave-0 child declaring no dependencies — and an absent
                       value means "keep the base you already had". The server
                       is the authority on the per-wave re-base; a caller must
-                      not derive one of its own. Returned on the idempotent
-                      already-`dispatched` arm too, since that caller re-spawns.
+                      not derive one of its own. Both false arms also carry
+                      this metadata for an independently authorized owner.
                   concurrency:
                     $ref: '#/components/schemas/HostDispatchConcurrency'
                   capacity_warning:
@@ -23511,11 +23718,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
-            One of five refusals, or the concurrency queue answer:
+            A refusal or the concurrency queue answer:
 
             - `concurrency_slot_queued` (#3964 / ADR-087) — NOT a refusal: the
               grouped stage is queued FIFO for a concurrency slot and its state
-              is untouched (`awaiting_host_dispatch`). `Retry-After: 5`.
+              is unchanged. `Retry-After: 5`.
               `details` carries `stage_id`, `group`, `limit`, `position`
               (1-based), `holders` (`[{run_id, stage_id, since}]`, always a
               list — `[]` when the stage waits behind earlier waiters rather
@@ -23536,7 +23743,9 @@ paths:
               terminal, or `awaiting_*` gate state, its run is terminal
               (`details.run_state`), a run locked to a non-local
               `runner_kind`, or a non-host-spawn stage, so a fresh spawn
-              marker cannot be applied. Also the post-deploy hold (E35.1 /
+              marker cannot be applied. A competing hosted lock can also
+              win at confirmation **after** the stage and slots commit.
+              That lock remains intact. Also the post-deploy hold (E35.1 /
               #1598, ADR-053): a `pending` or `awaiting_host_dispatch` stage
               (both admissible arms, E35.3 / #1600) behind a `deploy` stage
               that has not `succeeded` — in flight, `failed` or `cancelled` —
@@ -23566,11 +23775,13 @@ paths:
               settle stopped (`record_failed` leaves the stage and its trigger
               untouched; `restore_failed` leaves it `failed`), and
               `details.left_state` names the stage's state on
-              `before_restore_failed` (recover a stage left `running` or
-              `dispatched` with `fishhawk_reap_stage`). Never spawn on it.
+              `before_restore_failed`. For a stage left `running` or
+              `dispatched`, check status and independently confirm stable
+              abandonment before considering `fishhawk_reap_stage`.
+              Never spawn on it.
               Also the decomposed-parent fan-in verify hold (#4846): a
               top-level decomposed parent's `acceptance` stage on the
-              `pending` arm only (never `awaiting_host_dispatch`) is refused
+              `pending` arm or a recovering `awaiting_host_dispatch` park is refused
               with `details.reason` `fan_in_verify_pending`, plus
               `details.stage_id`, `details.hold_cause`
               (`fan_in_verify_unsettled` or `consolidated_pr_not_opened`),
@@ -23578,9 +23789,7 @@ paths:
               hook judged; empty on `consolidated_pr_not_opened`),
               `details.implement_stage_id` and `details.implement_state`. The
               refusal is read-only (no audit row, no state change, nothing
-              queued); the message names the remedy for the implement state:
-              dispatch a re-opened implement stage, or start the verify pass
-              with `fishhawk_rebase_run_branch` / `fishhawk_rerun_review`.
+              queued). Follow the state-specific remedy in the message.
               Never spawn acceptance on it.
             - `dependency_not_satisfied` — the decomposition wave-order guard
               (E48.99 / #2546): this run is a fan-out child (`decomposed_from`
@@ -23624,9 +23833,8 @@ paths:
               integration exists but is STALE, i.e. a non-empty consolidated
               branch is deliberately NOT sufficient on its own). The refusal
               fires BEFORE the state CAS, so no state is committed and the
-              child stays cleanly re-dispatchable. Nothing must be dispatched
-              first to clear it: the server integrates between waves, so the
-              action is to retry the dispatch shortly.
+              child keeps its state. Wait for server integration between
+              waves and check for a fresh eligible park.
             - `acceptance_integration_incomplete` — the decomposed-parent
               acceptance gate (#4080): this is an `acceptance` stage of a
               decomposed parent whose consolidated branch does not provably
@@ -23639,7 +23847,7 @@ paths:
               already-`dispatched` no-op included) BEFORE the state CAS, so the
               stage keeps its state. Do not retry blindly: wait for the fan-in
               to cover every child (`fishhawk_await_children` names a stuck
-              child and its recovery), then re-dispatch.
+              child and its recovery), then recheck eligibility.
             - `host_memory_pressure` — the interim host memory hold (E85.11 /
               #4330, default off): the ops monitor reads CRITICAL memory
               pressure on the measured host, so a `pending` or
@@ -23654,8 +23862,8 @@ paths:
               none). The message names the measured host. Fires BEFORE the CAS and
               the slot admission, so the stage keeps its state and no queue
               row is written; unlike `concurrency_slot_queued` it carries no
-              `Retry-After`, so a slot waiter stops and the operator
-              re-dispatches once the condition clears.
+              `Retry-After`, so a slot waiter stops. Recheck eligibility
+              once the condition clears.
             - `run_dispatch_held` — the operator per-run dispatch hold
               (E110.50 / #5486): the run, or a `decomposed_from` /
               `parent_run_id` ancestor (at most 8 hops), carries an active hold
@@ -23712,8 +23920,8 @@ paths:
               the slot admission, beside the host memory hold, so the stage
               keeps its state, no queue row is written and ADR-094's
               resource-group admission is unchanged. A plain 409 with no
-              `Retry-After`, so a slot waiter stops; re-dispatch once the hold
-              releases.
+              `Retry-After`, so a slot waiter stops. Recheck eligibility
+              once the hold releases.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -23736,19 +23944,19 @@ paths:
             merge-candidate pass refusal (#4811) could not list the run's
             stages or read its merge-candidate chain, including the settle's
             own trigger read (the stage is untouched and nothing is written).
-            Retryable: all six fail closed on a read error rather than
-            admitting out of order, on an unverified base, behind an
-            unchecked deploy, or onto an unproven consolidated tree, and
-            commit no state. `internal_error` — the state
-            CAS or (for a grouped stage) the concurrency admission failed; the
-            admission is one transaction, so a failure commits nothing and the
-            stage keeps its state and queue standing.
+            These guards fail closed before admission.
+            `internal_error` can indicate a failed CAS or slot transaction,
+            or a failed local confirmation **after** admission. In the
+            latter case the stage stays dispatched and slots can remain
+            held with routing unresolved. Inspect before recovery.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            The run repository is not wired (`host_dispatch_unconfigured`); or
+            `host_dispatch_unconfigured` indicates a missing run repository
+            before admission or a missing routing resolver after the stage
+            and any slots have committed. Inspect the run and stage.
             `campaign_audit_unavailable` — a DUE campaign dispatch hold (#4234)
             could not be released because its `campaign_hold_released` row
             could not be recorded, so the hold stays active and the stage is
@@ -24606,9 +24814,14 @@ paths:
         `seat_generation` and `notice_runs`; a watch release row adds
         `stop_expires_at`.
 
-        **Captain-request rows are contained (ADR-159 D6, E119.4 / #5936).**
-        For EVERY caller, category-named reads included, an entry of
-        category `captain_request_raised`, `captain_request_answered`,
+        **Captain-request rows are withheld without read:audit and contained
+        (ADR-159 D6, E119.4 / #5936, #5934).** A caller lacking `read:audit`
+        (anonymous included) receives NO entry of these five categories or of
+        `captain_request_refused`, category-named reads included, before
+        pagination. For every caller holding `read:audit` (run-bound
+        included: its account's entries plus untenanted ones; an untenanted
+        caller is not account-filtered), category-named reads included, an
+        entry of category `captain_request_raised`, `captain_request_answered`,
         `captain_request_withdrawn`, `captain_request_dismissed` or
         `captain_request_retired` carries
         `{repository, kind, number, id, reference, captain_request}` in
@@ -24617,7 +24830,10 @@ paths:
         attributed to the repository-qualified reference; the reference
         members are present only when the stored payload names a valid
         reference. No question, option, command, detail, answer or note
-        text is a structured member. The chain is not rewritten, so
+        text is a structured member. The envelope covers injection, not
+        confidentiality (interim under ADR-106). A `captain_request_refused`
+        row's `actor_subject` names the refused identity, for a run-bound
+        token that run's id. The chain is not rewritten, so
         `entry_hash` does not hash the response payload for these rows;
         `GET /v0/audit/export` keeps the raw payload bytes.
         The export refuses agent identities `403 audit_export_requires_human` (#6009).
@@ -25924,6 +26140,438 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '501':
           description: '`captain_unconfigured` — no captain store on this instance.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests:
+    post:
+      operationId: raiseCaptainRequest
+      summary: Raise a captain request
+      description: |
+        E119.2 / #5934 (ADR-159 D1, D2, D4, D6). Raises one decision or action
+        request addressed to the captain of `repository`. The body is a
+        `captain-request-v1` document (`docs/spec/captain-request-v1.md`);
+        `id` is server-assigned and may not be set. A raise identical to an
+        open request from the same subject COLLAPSES into it: 200 with
+        `collapsed: true`, nothing new recorded. Appends one
+        `captain_request_raised` global-chain entry and upserts the derived
+        projection in the same transaction. `seat_label` is displayed as
+        self-declared and read by no authorization decision. Handler contract:
+        `backend/internal/server/docs/crew.md` § Captain-request routes.
+
+        **Auth (one guard ladder).** The identity guard runs first: a
+        run-bound `mcp:run:` token, a first-officer seat, a watch seat and the
+        host dispatcher are refused `captain_request_identity_refused` with one
+        `captain_request_refused` row. Then the caller's account must resolve
+        (`account_unresolved`), the caller must hold `write:stages`
+        (`insufficient_scope`; cookie sessions are not scope-checked), and
+        must see `repository` (`repo_forbidden`). Operator-agent tokens may
+        raise.
+
+        **Response form (D6).** A session credential receives the structured
+        `CaptainRequest`. Every other credential receives
+        `CaptainRequestAgentResponse`: the request ONLY as the
+        `CAPTAIN REQUEST` envelope view, with server-derived members beside it.
+      tags: [audit]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptainRequestRaise' }
+      responses:
+        '201':
+          description: The new request (session form or envelope form, see the description).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '200':
+          description: The raise collapsed into an open identical request (`collapsed` true).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: |
+            `captain_request_identity_refused` (`details.refused_actor` is `run_token`, `first_officer_seat`, `watch_seat` or `host_dispatcher`), `account_unresolved`, `insufficient_scope` or `repo_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `captain_request_cap_reached` (the subject's open-request cap for the repository) or `captain_request_topic_open` (an open request already carries the topic; name it in `supersedes`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: '`captain_request_body_too_large` — body over 64 KiB; nothing appended. `details.limit_bytes` names the bound.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: |
+            `captain_request_invalid` (`details.field` and `details.rule` only; no value is echoed), `captain_request_id_not_settable`, `captain_request_predicate_met` (a retirement predicate already holds) or `captain_request_reference_not_found` (a run, campaign or request named in `blocks` or `retire_when` does not exist in the caller's account and the request's repository).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the operation failed; no request text is echoed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured` — no captain-request desk on this instance; `service_unavailable` — repository visibility could not be resolved.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    get:
+      operationId: listCaptainRequests
+      summary: List captain requests
+      description: |
+        E119.2 / #5934 (ADR-159 D5). Lists the caller's account's requests,
+        never another account's. Candidates are read without the state
+        filter; repositories the caller cannot see are dropped BEFORE the scan
+        cap; each candidate's state is re-checked against the chain fold; then
+        the matching set is ordered by open blocking references descending,
+        `raised_at` ascending, kind and number, and paged by offset cursor.
+        Appends nothing.
+
+        **Auth.** The identity guard runs first (as on raise). A token needs
+        `read:audit`. Operator-agent tokens may list. Each item is in the
+        caller's response form (D6): a session gets `CaptainRequest`, every
+        other credential the envelope block view.
+      tags: [audit]
+      parameters:
+        - name: state
+          in: query
+          required: false
+          description: A request state, `closed` (any terminal state) or `all`. Default `open`.
+          schema:
+            type: string
+            enum: [open, answered, done, declined, withdrawn, dismissed, retired, closed, all]
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string, enum: [decision, action] }
+        - name: repository
+          in: query
+          required: false
+          description: Narrow to one repository (`owner/name`); an invisible repository is 403 `repo_forbidden`.
+          schema: { type: string }
+        - name: raised_by
+          in: query
+          required: false
+          description: Narrow to one raising subject.
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          description: Page size, default 50, maximum 200.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string }
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestList' }
+        '400':
+          description: '`validation_failed` — `details.field` names `state`, `kind`, `limit` or `cursor`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused`, `insufficient_scope` or `repo_forbidden`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: |
+            `captain_request_list_too_broad` — more than the scan cap (2000) of the caller's visible requests match; narrow with `state`, `kind`, `repository` or `raised_by` (`details.narrow_by`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured` or `service_unavailable` (repository visibility unresolved).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests/{id}:
+    get:
+      operationId: getCaptainRequest
+      summary: Read one captain request, optionally waiting for it to close
+      description: |
+        E119.2 / #5934 (ADR-159 D5). Reads one request from the chain. With
+        `wait`, an open request is re-read every second until it closes, the
+        wait elapses (clamped to 60 s) or the client disconnects; the latest
+        state is returned either way. Appends nothing.
+
+        **Auth.** The identity guard runs first. A token needs `read:audit`.
+        An unknown or malformed ID, a `repository` that does not hold the
+        request, another account's request and a repository the caller cannot
+        see all answer the SAME 404 body.
+      tags: [audit]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The request's number with its kind letter, `D<n>` (decision) or `A<n>` (action).
+          schema: { type: string }
+        - name: repository
+          in: query
+          required: true
+          description: The repository (`owner/name`) that holds the request. A missing value is 400; a repository that does not hold it is the uniform 404.
+          schema: { type: string }
+        - name: wait
+          in: query
+          required: false
+          description: Seconds to wait for an open request to close. Default 0; above 60 is clamped to 60.
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: The request (session form or envelope form).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '400':
+          description: '`validation_failed` — `repository` missing, or `wait` negative or not an integer (`details.field`).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused` or `insufficient_scope`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/CaptainRequestNotFound' }
+        '503':
+          description: '`captain_requests_unconfigured` or `service_unavailable` (repository visibility unresolved).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests/{id}/answer:
+    post:
+      operationId: answerCaptainRequest
+      summary: Answer a captain request
+      description: |
+        E119.2 / #5934 (ADR-159 D3). Records the answer in one
+        `captain_request_answered` entry. A decision takes an option key
+        (`A`, `B`, …) or `other` with `text`; an action takes `done` or
+        `declined` with `reason`. The server derives, never reads from the
+        body, the credential kind, `not_sitting_captain` (the seated captain
+        of the repository is vacant or another subject) and `confirmed` (from
+        `X-Fishhawk-Confirmation`). Every answer response echoes them: a
+        session in `answer`, every other credential beside the envelope view.
+        An answer changes no run, gate, concern or delegation state.
+
+        **Auth (one guard ladder).** Identity guard, then the agent guard
+        (every remaining agent identity, operator-agent tokens included, is
+        refused `captain_request_requires_human` with one
+        `captain_request_refused` row), then the account (`account_unresolved`),
+        then `write:approvals`, then the target (the uniform 404), then the
+        bounded body.
+      tags: [audit]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The request's number with its kind letter, `D<n>` (decision) or `A<n>` (action).
+          schema: { type: string }
+        - name: repository
+          in: query
+          required: true
+          description: The repository (`owner/name`) that holds the request. A missing value is 400; a repository that does not hold it is the uniform 404.
+          schema: { type: string }
+        - name: X-Fishhawk-Confirmation
+          in: header
+          required: false
+          description: Client-asserted confirmation mark, honoured only as `web_ui` on a session credential or `cli_terminal_prompt` on a token. Absent records `confirmed` false. It confers nothing (ADR-159 D3).
+          schema: { type: string, enum: [web_ui, cli_terminal_prompt] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptainRequestAnswer' }
+      responses:
+        '200':
+          description: The answered request with the D3 echo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '400':
+          description: '`validation_failed` — `repository` missing, or `X-Fishhawk-Confirmation` is not `web_ui` on a session or `cli_terminal_prompt` on a token (`details.field`); nothing appended.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused`, `captain_request_requires_human` (`details.refused_actor` `agent_token`), `account_unresolved` or `insufficient_scope`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/CaptainRequestNotFound' }
+        '409':
+          description: '`captain_request_closed` — the request is no longer open.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413': { $ref: '#/components/responses/CaptainRequestBodyTooLarge' }
+        '422':
+          description: '`captain_request_invalid` — the body is not one JSON object of exactly the declared members (a duplicate, a case variant, an unknown member, a null or an empty value), or the form is incomplete (`other` without `text`, `declined` without `reason`). `details` names only a declared field and the rule.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the operation failed; no request text is echoed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured`, `service_unavailable` (repository visibility unresolved), or `captain_unavailable` (the captain record could not be read; nothing appended).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests/{id}/withdraw:
+    post:
+      operationId: withdrawCaptainRequest
+      summary: Withdraw a captain request (the raiser)
+      description: |
+        E119.2 / #5934 (ADR-159 D4). The raising subject closes its own open
+        request with a reason and a note, appending one
+        `captain_request_withdrawn` entry. The raiser must still hold its raise
+        eligibility: `write:stages` and visibility of the repository. Operator
+        agents may withdraw their own requests.
+
+        **Auth (one guard ladder).** Identity guard, account, `write:stages`,
+        target (the uniform 404), bounded body; another subject is
+        `captain_request_not_raiser`.
+      tags: [audit]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The request's number with its kind letter, `D<n>` (decision) or `A<n>` (action).
+          schema: { type: string }
+        - name: repository
+          in: query
+          required: true
+          description: The repository (`owner/name`) that holds the request. A missing value is 400; a repository that does not hold it is the uniform 404.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptainRequestClose' }
+      responses:
+        '200':
+          description: The withdrawn request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '400':
+          description: '`validation_failed` — `repository` missing.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused`, `account_unresolved`, `insufficient_scope` or `captain_request_not_raiser`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/CaptainRequestNotFound' }
+        '409':
+          description: '`captain_request_closed` — the request is no longer open.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413': { $ref: '#/components/responses/CaptainRequestBodyTooLarge' }
+        '422':
+          description: '`captain_request_invalid` — strict body refusal or an unknown reason.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured` or `service_unavailable` (repository visibility unresolved).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/captain-requests/{id}/dismiss:
+    post:
+      operationId: dismissCaptainRequest
+      summary: Dismiss a captain request (a human)
+      description: |
+        E119.2 / #5934 (ADR-159 D3, D4). A human closes an open request with a
+        reason and a note, appending one `captain_request_dismissed` entry
+        that records the same server-derived credential kind, confirmation
+        mark and flags as an answer, echoed in the response.
+
+        **Auth (one guard ladder).** As on answer: identity guard, agent guard
+        (`captain_request_requires_human`), account, `write:approvals`,
+        target, bounded body.
+      tags: [audit]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The request's number with its kind letter, `D<n>` (decision) or `A<n>` (action).
+          schema: { type: string }
+        - name: repository
+          in: query
+          required: true
+          description: The repository (`owner/name`) that holds the request. A missing value is 400; a repository that does not hold it is the uniform 404.
+          schema: { type: string }
+        - name: X-Fishhawk-Confirmation
+          in: header
+          required: false
+          description: Client-asserted confirmation mark, honoured only as `web_ui` on a session credential or `cli_terminal_prompt` on a token. Absent records `confirmed` false. It confers nothing (ADR-159 D3).
+          schema: { type: string, enum: [web_ui, cli_terminal_prompt] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaptainRequestClose' }
+      responses:
+        '200':
+          description: The dismissed request with the D3 echo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptainRequestResponse' }
+        '400':
+          description: '`validation_failed` — `repository` missing, or an invalid `X-Fishhawk-Confirmation`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`captain_request_identity_refused`, `captain_request_requires_human`, `account_unresolved` or `insufficient_scope`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/CaptainRequestNotFound' }
+        '409':
+          description: '`captain_request_closed` — the request is no longer open.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413': { $ref: '#/components/responses/CaptainRequestBodyTooLarge' }
+        '422':
+          description: '`captain_request_invalid` — strict body refusal or an unknown reason.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`captain_requests_unconfigured`, `service_unavailable` (repository visibility unresolved) or `captain_unavailable`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -34624,11 +35272,10 @@ paths:
 
         The admissible stage states are `pending` and
         `awaiting_host_dispatch`. A `dispatched` acceptance stage is NOT
-        admissible (#1936): it means the host-dispatch spawn marker already
-        stamped a spawn attempt, so short-circuiting it under a live runner
-        would double-drive the stage — the response is
-        `short_circuited: false` and the caller proceeds on its normal spawn
-        path. An admission that BEGINS its state walk always runs to
+        admissible (#1936). Work may be in flight. The response
+        `short_circuited: false` grants no launch. Ordinary callers still
+        require fresh host admission. An admission that BEGINS its state
+        walk always runs to
         completion (settle + verdict audit + advance) independent of the
         client connection: a client disconnect or request timeout can no
         longer abort the walk mid-flight, so the outcome is binary — nothing
@@ -34648,29 +35295,22 @@ paths:
         id). The MCP dispatch verbs fail closed on any admission 4xx, so a
         refusal stops the spawn.
 
-        **Decomposed-parent fan-in verify hold (#4846).** For a top-level
-        decomposed parent's `pending` acceptance stage the server first
-        consults the same read-only fan-in verify hold
-        `orchestrator.Advance` applies. A HELD stage (the consolidated head's
-        fan-in merge-candidate verify is unsettled, or the consolidated PR is
-        not opened yet) returns `short_circuited: false` and writes nothing;
-        the host-dispatch spawn marker refuses its spawn with 409
-        `fan_in_verify_pending`. A released stage short-circuits as before,
-        and its verdict payload carries the judged consolidated head as
-        `head_sha`. A fail-open release (no fan-in verify consulted) appends
-        its `fan_in_verify_unavailable` audit row only when the walk
-        short-circuits, before the verdict. An `awaiting_host_dispatch` stage
-        skips the hold. A children-read or hook error answers 500
-        `internal_error` with the stage untouched; the MCP dispatch verbs fail
-        open on that 5xx and the marker still refuses an unsettled parent.
+        **Decomposed-parent fan-in hold (#4846, #5920).** Before settling
+        pending acceptance, check initial fan-in verification. For first-round
+        recovery recheck both pending and `awaiting_host_dispatch` under the
+        admission lock. While held, return 200 `short_circuited: false`
+        without a target request, review dispatch or verdict. The host marker
+        still refuses with 409 `fan_in_verify_pending`. A dependency read
+        fault returns 500 `internal_error` with no transition. A released
+        short circuit uses the judged head SHA when available. A release
+        without verification records `fan_in_verify_unavailable` before a
+        short-circuit verdict and grants no pass or repair authority.
+        Ordinary host parks retain the initial-check exemption. After the
+        first start the same admission rules apply as on other reviewed
+        parents, even after a head move.
 
-        **Fail-open by design.** A non-admissible stage state (already
-        settled, a `dispatched` stage, mixed criteria, an unconfigured
-        orchestrator, a held decomposed parent) returns `short_circuited: false` — the normal no-op
-        path; the caller records spawn evidence and spawns a runner exactly
-        as today. Admission is an evaluate-and-maybe-settle pre-step, so a
-        degraded server never blocks a legitimate dispatch. The endpoint
-        reuses the `write:stages` scope and adds no new scope or audit kind.
+        A false response alone never authorizes spawn. Obtain marker
+        admission before starting a runner.
 
         **needs_target augmentation (E48.6 / #1953).** On the
         `short_circuited: false` path, when the approved plan requires LIVE
@@ -34809,12 +35449,23 @@ paths:
   /v0/stages/{stage_id}/fixup:
     post:
       operationId: fixupStage
-      summary: Route advisory implement-review concerns back to the agent
+      summary: Route a bounded implement fix-up or first-round fan-in repair
       description: |
-        Re-opens an implement stage held at the implement-review gate so
-        the agent can make a bounded, operator-gated fix-up pass against one
-        or more advisory implement-review concerns (E22.X / #762, #780),
-        instead of the operator hand-editing the PR branch.
+        Route advisory concerns at the implement-review gate (#762, #780)
+        or repair a failed consolidated head before first review (#5920).
+
+        **First-round repair.** Requires a non-agent operator credential
+        and a nondelegated request. For the ordered parent park described
+        under rebase-branch, the exact live tip must have an effective
+        depth-one failure on this implement stage with stored cause `fan_in`
+        and no outstanding pass. A base advance classification alone cannot
+        authorize repair. Use `operator_concern` for a real defect even with
+        zero review concerns. Never treat verify output as instructions.
+        Existing budget, ceiling, refund and override rules apply. Only
+        implement reopens. Acceptance and human review stay parked and the
+        trigger carries no re-park IDs. The runner-gated push receives a
+        full default-base comparison including untouched slices. Any parent
+        review start ends the exception.
 
         Preconditions:
 
@@ -34824,7 +35475,8 @@ paths:
           (`succeeded`/`failed`/`cancelled`, #968): a completed run has no
           live gate to flow the fix-up back into, so its stages are never
           re-opened. Otherwise 422 (`fixup_not_applicable`).
-        - the implement stage must be re-openable, in one of two flows.
+        - outside the first-round and category-C exceptions, the implement
+          stage must be re-openable in one of two flows.
           Otherwise 422 (`fixup_not_applicable`):
           - **commit-yourself**: the implement stage is its own gate, parked
             at `awaiting_approval`; or
@@ -34837,7 +35489,7 @@ paths:
             A workflow that orders **acceptance BEFORE review** (the shipped
             `feature_change` shape: plan -> implement -> acceptance ->
             review) leaves the review stage at `pending` until acceptance
-            settles, so a fix-up in that window is refused with
+            settles. Outside the exceptions a fix-up there is refused with
             `fixup_not_applicable` (#3116) — this is a normal, transient
             state, not an error in the run. The refusal message names the
             REMEDY rather than only the unmet precondition, and splits by
@@ -34858,7 +35510,7 @@ paths:
 
         On success the implement stage transitions to `pending`
         (`awaiting_approval → pending`, or `succeeded → pending` on the
-        push_and_open_pr flow); on the push_and_open_pr flow the review
+        push_and_open_pr flow). At an open review gate the review
         stage is also re-parked `awaiting_approval → pending` so the
         re-dispatched implement flows back into a fresh review (the
         re-parked review stage id is recorded on the audit entry as
@@ -34872,9 +35524,9 @@ paths:
             `acceptance_reparked_from: failed_c` and
             `reparked_acceptance_failure_reason`. Category A/B/D failures keep
             the `fixup_not_applicable` refusal.
-        The orchestrator then walks
-        `pending → dispatched` and fires `workflow_dispatch`, and a
-        `stage_fixup_triggered` audit entry is written carrying the routed
+        After reopen the orchestrator dispatches hosted work or parks
+        implement for host dispatch. Before reopen, the server appends a
+        `stage_fixup_triggered` audit entry carrying the routed
         stable concern IDs (`concern_ids`, #964) or the deprecated selected
         indices, the resolved concern objects (read back by the
         prompt renderer to deliver them as binding instructions — the #558
@@ -35233,7 +35885,7 @@ paths:
         '422':
           description: |
             Fix-up not applicable. One of: the stage is the wrong type/state
-            or carries no recorded `approve_with_concerns` concerns
+            or the positional route lacks `approve_with_concerns` concerns
             (`fixup_not_applicable`); the NORMAL bounded pass count is already
             spent and no override was requested (`fixup_budget_exhausted` —
             one more pass is available via `force_additional_pass: true`; its

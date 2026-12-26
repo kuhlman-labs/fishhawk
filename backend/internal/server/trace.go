@@ -748,6 +748,15 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 		return false
 	}
 
+	// A legacy trace can arrive after the push report restored implement.
+	// Never transition it back to running or review its temporary verify SHA.
+	if stage.Type == run.StageTypeImplement && stage.State == run.StageStateSucceeded && variant == tracestore.VariantRaw {
+		if m, err := bundle.ExtractManifest(bundleBytes); err == nil && !m.PushFixup && bundleUnreadableError(bundleBytes) == nil {
+			s.firstRepairTrace(r.Context(), runID, stageID, bundleBytes)
+		}
+		return false
+	}
+
 	// Local-runner runs skip the GHA dispatcher's
 	// pending → dispatched step (there's no workflow_dispatch fire
 	// to gate on), so the stage arrives here in `pending`. Walk it
@@ -799,22 +808,10 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	// implement review (2x cost, divergent verdicts, and #777's
 	// review_action_hint over-firing on the stale first verdict). Gating on
 	// raw mirrors the recordCost #678 gate above (trace.go ~line 218): raw is
-	// the first/authoritative upload and is always shipped in v0. This
-	// structurally cannot suppress a fix-up re-dispatch (#762/#788/#794):
-	// FixupStage re-opens the SAME stage_id with a NEW diff/head_sha and the
-	// runner re-uploads raw first, so the fix-up's own raw variant fires its
-	// own single review on the new diff.
-	//
-	// This raw-variant hook is the FIRST of two implement re-review dispatch
-	// paths. When it is SKIPPED for a fix-up head — the raw trace is routed to
-	// failStageCategoryB by a backend policy re-evaluation (a stale-base bundle
-	// diff over max_files_changed) so control never reaches this block, then #788
-	// recovery restores the stage — succeedFixupPushStage's backstop
-	// (maybeBackstopFixupReReview, #1932) is the SECOND path: it re-arms the
-	// re-review off the fixup_pushed report so the audit-complete merge gate does
-	// not wedge on a 'pending' review that no trace ever dispatched. On the normal
-	// path where this hook already dispatched for the head, the backstop detects
-	// the existing implement_review_started entry and is a no-op.
+	// the first/authoritative upload. A push_fixup manifest defers review
+	// to the report (#2884). Older bundles may still dispatch here, with
+	// #1957 dedup at the push and #1932 coverage on a trace-time miss.
+	// Before a parent's first round the legacy path also needs push proof.
 	if stage.Type == run.StageTypeImplement && variant == tracestore.VariantRaw {
 		// Control 2 (#2884): SKIP the trace-time implement re-review for a
 		// fix-up re-dispatch. A fix-up ships its trace BEFORE the push (the #794
@@ -824,9 +821,7 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 		// against an orphan on run 8ae65577. Fix-up re-reviews are consolidated
 		// onto the fixup_pushed /pull-request report (maybeBackstopFixupReReview),
 		// which sources its diff from ComparePatch(base, pushedHead) — the commit
-		// the PR will merge. An older bundle without the flag is
-		// indistinguishable from a non-fix-up one, and over-reviewing is the
-		// safe direction; a manifest READ error is an unreadable bundle
+		// the PR will merge. A manifest READ error is an unreadable bundle
 		// (#5535) and skips the review with a WARN below. This skip
 		// falls through to the fixupPushGated deferral below, which keeps the
 		// stage in `running` for the push report to drive terminally.
@@ -850,6 +845,12 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 				slog.String("error", bundleErrDetail(uerr)),
 			)
 		} else if diff, derr := bundle.ExtractDiff(bundleBytes); derr == nil {
+			// Check only when the raw hook would review a diff. A legacy
+			// repair without push_fixup must not dispatch a WIP review.
+			consumed, unclassified := s.firstRepairTrace(r.Context(), runID, stageID, bundleBytes)
+			if consumed {
+				return false
+			}
 			// Surface runner-reported scope_drift to the reviewer so an
 			// operator-staged required file in a drifted path is not
 			// false-rejected as missing (#695). Best-effort: an extraction
@@ -982,6 +983,9 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 				verifyHead = ""
 			}
 			reviewCtx := withReviewRoundSource(r.Context(), reviewRoundSource{Origin: reviewRoundOriginTrace, HeadSHA: verifyHead})
+			if unclassified {
+				reviewCtx = context.WithValue(reviewCtx, unclassifiedTraceKey{}, true)
+			}
 			// The returned reason is the gating failure (#3913): a reject
 			// verdict, a document-injection failure, or an escalation-attached
 			// persona that could not run — each under the
@@ -1079,10 +1083,7 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	// transition, so a fix-up commit/push/compile-gate failure lands the stage
 	// `failed` (firing #788 fix-up recovery) instead of reaching terminal
 	// succeeded with the implement re-review approving an unlanded diff (the
-	// #794 swallow). The advisory implement re-review above still fires at trace
-	// time on the bundle diff while the stage stays running — the gate defers
-	// only the TERMINAL transition, and on a later push failure #788 recovery
-	// un-advances the run.
+	// #794 swallow). Since #2884 push_fixup defers the review too.
 	if stage.Type == run.StageTypeImplement &&
 		(s.pushAndOpenPRGated(bundleBytes) || s.childPushGated(bundleBytes) || s.fixupPushGated(bundleBytes)) {
 		s.emitRuntimeObserved(r.Context(), runID, stageID, bundleBytes, "succeeded")
@@ -4605,6 +4606,134 @@ func consolidatedImplementStage(stages []*run.Stage) *run.Stage {
 	return nil
 }
 
+// A first round is a full consolidated comparison even when a repair
+// supplied its head. Only the initial producers carry this marker. Replay
+// inherits the recorded source and base, never a right to wake acceptance.
+type firstFanInRound struct {
+	trigger      int64
+	repair       bool
+	latestVerify bool
+	acceptance   uuid.UUID
+	pushed       string
+	wake         bool
+	evidence     *prompt.GateEvidence
+}
+
+type firstFanInRoundKey struct{}
+
+// firstFanInRoundFor returns a non-nil target only after proving a
+// never-started parent. On a subsequent error callers must defer review.
+// A repair without a matching push must still reach D5 for the live head.
+func (s *Server) firstFanInRoundFor(ctx context.Context, r *run.Run, stageID uuid.UUID) (*firstFanInRound, error) {
+	if r.DecomposedFrom != nil || r.PullRequestURL == nil {
+		return nil, nil
+	}
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, r.ID)
+	if err != nil {
+		// An ordinary push review needs no stage list. Only continue on
+		// that path if the child lookup positively excludes a parent.
+		children, childErr := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{DecomposedFrom: &r.ID, Limit: 1})
+		if childErr == nil && len(children) == 0 {
+			s.cfg.Logger.WarnContext(ctx, "first repair: stage list unavailable for ordinary run", "run_id", r.ID, "error", err)
+			return nil, nil
+		}
+		return nil, err
+	}
+	first, err := orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, r, stages)
+	if err != nil || !first {
+		return nil, err
+	}
+	impl, acc := run.FirstFanInStages(stages)
+	target := &firstFanInRound{acceptance: acc.ID}
+	if impl.ID != stageID || impl.State != run.StageStateSucceeded {
+		return target, errors.New("first consolidated review awaits succeeded implement")
+	}
+	rows, err := s.cfg.AuditRepo.ListForRun(ctx, r.ID)
+	if err != nil {
+		return target, err
+	}
+	recovering, failed := firstFanInHistory(rows, impl, acc, orchestrator.ConsolidatedBranch(r.ID))
+	// As in FanInRecovery, a move off the initial failed head also counts.
+	// D5 below still has to release the actual comparison before any append.
+	target.wake = acc.State == run.StageStatePending && (recovering || failed != "")
+	if target.wake {
+		_, reopened, err := s.latestAcceptanceEpisodeRestartSeq(ctx, r.ID, acc.ID)
+		if err != nil {
+			return target, err
+		}
+		target.wake = !reopened
+	}
+	return target, target.readPasses(rows, stageID)
+}
+
+// Keep the latest repair push across verify-only retries. Only a latest
+// fix-up can supply a receipt for a legacy trace or push backstop.
+func (target *firstFanInRound) readPasses(rows []*audit.Entry, stageID uuid.UUID) error {
+	var invalid error
+	for _, e := range rows {
+		if e.StageID == nil || *e.StageID != stageID {
+			continue
+		}
+		switch e.Category {
+		case CategoryStageFixupTriggered:
+			target.trigger, target.repair, target.latestVerify, target.pushed = e.Sequence, true, false, ""
+		case CategoryStageMergeCandidateVerifyTriggered:
+			target.trigger, target.latestVerify = e.Sequence, true
+		case "fixup_pushed":
+			var push struct {
+				Head string `json:"head_sha"`
+			}
+			if json.Unmarshal(e.Payload, &push) != nil || push.Head == "" || !target.repair || target.latestVerify {
+				invalid = errors.New("unproven first repair push")
+				continue
+			}
+			target.pushed = push.Head
+		}
+	}
+	return invalid
+}
+
+type unclassifiedTraceKey struct{}
+
+// firstRepairTrace consumes only the first-round path. A legacy raw trace
+// can supply gate evidence but never the head, base or patch.
+func (s *Server) firstRepairTrace(ctx context.Context, runID, stageID uuid.UUID, body []byte) (consumed, unclassified bool) {
+	warn := func(cause any) {
+		s.cfg.Logger.WarnContext(ctx, "trace upload: first repair review deferred", "run_id", runID, "stage_id", stageID, "cause", cause)
+	}
+	r, err := s.cfg.RunRepo.GetRun(ctx, runID)
+	if err != nil {
+		warn(err)
+		return false, true
+	}
+	target, err := s.firstFanInRoundFor(ctx, r, stageID)
+	if err != nil {
+		warn(err)
+		return target != nil, target == nil
+	}
+	if target == nil {
+		return false, false
+	}
+	if target.latestVerify || target.pushed == "" {
+		warn("missing fixup_pushed")
+		return true, false
+	}
+	c, scope, repo, reason := s.forgeCompareFor(r)
+	if reason != "" {
+		warn(reason)
+		return true, false
+	}
+	if ev, err := bundle.ExtractGateEvidence(body); err == nil {
+		folded, _ := bundle.ExtractScopeAmendmentsFolded(body)
+		target.evidence = gateEvidenceForReview(ev, folded)
+	}
+	ctx = context.WithValue(ctx, firstFanInRoundKey{}, target)
+	if slug, _ := s.runConsolidatedReviewRound(ctx, r, stageID, "", "", c, scope, repo); slug != "" {
+		warn(slug)
+	}
+	return true, false
+}
+
 // Outcome slugs runConsolidatedReviewRound returns when it did NOT reach
 // runImplementReviews. compare_failed reuses the re-dispatch slug.
 const consolidatedRoundSlugFanInVerifyHeld = "fanin_verify_held"
@@ -4624,6 +4753,24 @@ const consolidatedRoundSlugFanInVerifyHeld = "fanin_verify_held"
 // resolved head SHA ("" on a compare failure).
 func (s *Server) runConsolidatedReviewRound(ctx context.Context, runRow *run.Run, stageID uuid.UUID, base, head string, comparer patchComparer, scope forge.CredentialScope, repo forge.RepoRef) (string, string) {
 	parentRunID := runRow.ID
+	first, _ := ctx.Value(firstFanInRoundKey{}).(*firstFanInRound)
+	var cerr error
+	if first == nil {
+		first, cerr = s.firstFanInRoundFor(ctx, runRow, stageID)
+		if cerr != nil {
+			s.cfg.Logger.WarnContext(ctx, "consolidated review: first-round proof unavailable", "error", cerr)
+			return redispatchSlugCompareFailed, ""
+		}
+	}
+	if first != nil {
+		base, cerr = s.resolveRunDefaultBranch(ctx, runRow)
+		if cerr != nil || base == "" {
+			s.cfg.Logger.WarnContext(ctx, "consolidated review: default branch unavailable", "run_id", parentRunID, "error", cerr)
+			return redispatchSlugCompareFailed, ""
+		}
+		head = orchestrator.ConsolidatedBranch(parentRunID)
+		ctx = context.WithValue(ctx, firstFanInRoundKey{}, first)
+	}
 	// Permission-drift check over the consolidated change (E80.4 / #3761): the
 	// run that merges is the parent, so its base → consolidated head is the
 	// cumulative delta the children's `pushed` reports are not checked for. It
@@ -4636,7 +4783,12 @@ func (s *Server) runConsolidatedReviewRound(ctx context.Context, runRow *run.Run
 	if s.permissionDriftRunnable(ctx, driftReq) {
 		s.runPermissionDriftCheck(ctx, driftReq)
 	}
-	cmp, cerr := comparer.ComparePatch(ctx, scope, repo, base, head)
+	var cmp *forge.ComparePatchResult
+	if first != nil {
+		cmp, cerr = firstFanInCompare(ctx, comparer, scope, repo, base, head)
+	} else {
+		cmp, cerr = comparer.ComparePatch(ctx, scope, repo, base, head)
+	}
 	if cerr != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "consolidated review: compare patch failed — review not dispatched",
 			slog.String("run_id", parentRunID.String()),
@@ -4677,19 +4829,22 @@ func (s *Server) runConsolidatedReviewRound(ctx context.Context, runRow *run.Run
 	// The round source (#4077) records the compare base so a
 	// restart-orphaned round is re-dispatched as ComparePatch(base, head).
 	//
-	// The reviewed head (ADR-117 A1.7) is cmp.HeadSHA, unless the compare named
-	// no head or capped its commit listing (then the last LISTED commit is not
-	// the tip): the round then records head_unknown with that reason.
+	// The first-round compare pins a capped commit list to the actual ref.
+	// Other rounds retain ADR-117 A1.7 head_unknown on an unresolved listing.
 	src := reviewRoundSource{Origin: reviewRoundOriginConsolidated, BaseSHA: base}
 	switch {
 	case cmp.HeadSHA == "":
 		src.HeadUnresolvedReason = reviewedHeadReasonCompareNoCommits
-	case cmp.CommitsTruncated:
+	case cmp.CommitsTruncated && first == nil:
 		src.HeadUnresolvedReason = reviewedHeadReasonCompareCommitsTruncated
 	}
 	srcCtx := withReviewRoundSource(ctx, src)
 	// No stage edge here: the result is discarded, and an interrupted round is the boot sweep's.
-	s.runImplementReviews(srcCtx, parentRunID, stageID, diff, nil, cmp.HeadSHA, nil)
+	var evidence *prompt.GateEvidence
+	if first != nil {
+		evidence = first.evidence
+	}
+	s.runImplementReviews(srcCtx, parentRunID, stageID, diff, nil, cmp.HeadSHA, evidence)
 	return "", cmp.HeadSHA
 }
 
@@ -4744,9 +4899,9 @@ func (s *Server) runConsolidatedReviewRound(ctx context.Context, runRow *run.Run
 //	(d) GitHub client / run installation not wired → the same CLI/dev posture
 //	    DispatchConsolidatedReview carries (INFO-log and skip).
 //
-// When the guards pass it dispatches on a detached, shutdown-tracked goroutine
-// (context.WithoutCancel + s.bgReviews) exactly like DispatchConsolidatedReview:
-// ComparePatch(baseSHA, headSHA) IS the fix-up delta — baseSHA is the branch head
+// When the guards pass it dispatches on a detached, shutdown-tracked goroutine.
+// The first parent round uses the full consolidated comparison (#5920).
+// For a re-review ComparePatch(baseSHA, headSHA) IS the fix-up delta — baseSHA is the branch head
 // the fix-up committed onto (the fixup_pushed report's base_sha), coherent with
 // the #1725 delta re-review framing runImplementReviews applies — mapped through
 // consolidatedReviewDiff and handed to runImplementReviews for the new head. That
@@ -4778,13 +4933,11 @@ func (s *Server) maybeBackstopFixupReReview(ctx context.Context, runID uuid.UUID
 			slog.String("error", err.Error()))
 		return
 	}
-	// Same-pass guard (#1957): the fix-up's trace-time review hook (#793)
-	// dispatches THIS pass's re-review from the RAW trace variant, keyed on the
-	// throwaway WIP-commit verify SHA (documented on bundle.ExtractHeadSHA) — a
-	// DIFFERENT SHA namespace than the pushed PR head this backstop keys on, so
-	// guard (b) never matches on the normal path and the backstop would
-	// double-dispatch the same content on every fix-up push (the ff203d6e
-	// observation: started pairs at sequences 34951/34958 and 34998/35005). Skip
+	// Same-pass guard (#1957): a legacy trace-time review hook (#793)
+	// can key a later re-review on the throwaway WIP-commit verify SHA
+	// (bundle.ExtractHeadSHA). That differs from the pushed PR head, so
+	// checking only (stage, head) could dispatch the same content twice.
+	// Modern push_fixup manifests wait for the report (#2884). Skip
 	// when ANY implement_review_started entry for the stage was recorded AFTER
 	// this pass's newest stage_fixup_triggered entry — whatever SHA it keyed on,
 	// the trace-time hook already dispatched this pass's round. The genuine #1932
@@ -4861,6 +5014,21 @@ func (s *Server) maybeBackstopFixupReReview(ctx context.Context, runID uuid.UUID
 	s.bgReviews.Add(1)
 	go func() {
 		defer s.bgReviews.Done()
+		if len(started) == 0 {
+			target, err := s.firstFanInRoundFor(reviewCtx, runRow, stageID)
+			if err != nil {
+				s.cfg.Logger.WarnContext(reviewCtx, "fixup review: first-round proof unavailable", "error", err)
+				return
+			}
+			if target != nil {
+				if target.latestVerify || target.pushed == "" || target.pushed != headSHA {
+					return
+				}
+				firstCtx := context.WithValue(reviewCtx, firstFanInRoundKey{}, target)
+				_, _ = s.runConsolidatedReviewRound(firstCtx, runRow, stageID, "", "", comparer, scope, repo)
+				return
+			}
+		}
 		cmp, cerr := comparer.ComparePatch(reviewCtx, scope, repo, baseSHA, headSHA)
 		if cerr != nil {
 			s.cfg.Logger.LogAttrs(reviewCtx, slog.LevelWarn,
@@ -4966,14 +5134,34 @@ func (s *Server) emitConsolidatedReviewTruncated(ctx context.Context, runID, sta
 	}
 }
 
+// The winner alone walks still-pending acceptance, after publishing the
+// start and releasing reviewDispatchMu. Never re-dispatch a host park.
+func (s *Server) wakeFirstFanInAcceptance(ctx context.Context, runID, acceptanceID uuid.UUID) {
+	if s.cfg.Orchestrator == nil {
+		return
+	}
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+	if err == nil {
+		impl, acc := run.FirstFanInStages(stages)
+		if acc == nil || acc.ID != acceptanceID || acc.State != run.StageStatePending || impl.State != run.StageStateSucceeded {
+			return
+		}
+		_, err = s.cfg.Orchestrator.AdvanceAfterFirstReviewStart(ctx, runID)
+	}
+	if err != nil {
+		s.cfg.Logger.WarnContext(ctx, "first consolidated review: acceptance advance failed", "run_id", runID, "error", err)
+	}
+}
+
 // reviewDispatchMu serializes the implement-review dispatch dedup critical
 // section in runImplementReviews — the #797 (stage_id, head_sha) absence check
 // PLUS the implement_review_started emit, held together so the pair is atomic.
+// A first fan-in verify start takes this lock last, after both admissions,
+// through the implement reopen. Never acquire admission here. D5 runs before
+// locking and the acceptance wake runs after unlocking.
 //
-// Two dispatchers can call runImplementReviews for the SAME (stage, new head)
-// concurrently: the trace-time hook (#793, advanceStageAfterTrace, off the raw
-// trace upload) and the fix-up re-review backstop (#1932,
-// maybeBackstopFixupReReview, off the fixup_pushed report). The #797 guard is a
+// The raw trace hook (#793), push backstop (#1932) and consolidated review
+// from Advance can converge on the same (stage, new head). The #797 guard is a
 // read-then-append across two separate AuditRepo calls; without a lock spanning
 // them, a push report arriving while the trace-time dispatch is between its
 // absence check and its started-emit lets BOTH observe no started entry, both
@@ -4985,16 +5173,17 @@ func (s *Server) emitConsolidatedReviewTruncated(ctx context.Context, runID, sta
 //
 // Process-global: one backend serves both the trace upload and the pull-request
 // report for a run, so a single mutex closes the race for every (stage, head).
-// The critical section is one list + one append, plus — since #2797 — the
+// The ordinary check reads one list. A first consolidated round refreshes
+// the run, stages, child and audit proof here instead. Both paths include
+// the started append and — since #2797 — the
 // declared-document and review-convention resolution (resolveReviewDocuments,
 // E55.3 / #2244) and the prompt build, which sit between the guard and the emit
 // so a duplicate dispatch can never resolve, attribute or fail on documents.
 // With no declaration seam and no selected convention the resolution is inert
 // and reads nothing (not even the reviewed stage). Otherwise its RESOLVE phase
 // — the seam call, the credential scope and every forge read — is bounded by
-// reviewDocumentResolveTimeout, so the WORST-CASE hold is that bound plus the
-// attribution audit appends plus the prompt build; only runs that declare
-// documents or select review conventions pay it. Every exit from the section —
+// reviewDocumentResolveTimeout. Only runs that declare documents or select
+// review conventions pay that extra cost. Every exit from the section —
 // the duplicate early return, a resolution failure, a prompt-build failure and
 // the started emit — unlocks it (pinned by
 // TestRunImplementReviews_PromptBuildFailure_ReleasesDispatchLock). The coarse
@@ -5113,6 +5302,18 @@ func implementReviewGatingFailureReason(rejected bool, block string) string {
 // this head found its gating round lost (ADR-140 (#5047) D8). No stage decision
 // exists and the caller moves nothing.
 func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID uuid.UUID, diff policy.Diff, scopeDrift []string, headSHA, treeSHA, changeID string, gateEvidence *prompt.GateEvidence) reviewDispatchOutcome {
+	// Rebuild repair evidence on either producer and on replay. A pure
+	// verify round has no fix-up bundle and retains its D5 evidence below.
+	roundSrc, roundSrcOK := reviewRoundSourceFrom(ctx)
+	if roundSrc.Origin == reviewRoundOriginConsolidated && gateEvidence == nil {
+		if _, pushed := s.fixupPushedSequenceForHead(ctx, runID, stageID, headSHA); pushed {
+			var reason string
+			gateEvidence, reason = s.resolveStageGateEvidence(ctx, runID, stageID)
+			if gateEvidence == nil && reason != "" {
+				gateEvidence = &prompt.GateEvidence{VerifyEvidenceUnavailableReason: reason}
+			}
+		}
+	}
 	// #3400: decide whether this round's gate evidence came from an uploaded
 	// bundle at ENTRY, before any of the allocate-if-nil blocks below
 	// (operator-scope-undelivered, per-slice verify, obligations) can conjure a
@@ -5374,8 +5575,9 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// are resolved and the stable prefix caches across rounds. resolveFixupDeltaDiff
 	// fails closed to the full diff on ANY miss (not wired, no PR,
 	// unresolvable/degenerate prior head, compare error), so first-review coverage
-	// is unchanged. A first review has no prior concerns and never enters this
-	// branch.
+	// is unchanged. A repair before first review can already have routed
+	// concerns and two reported heads. A consolidated source always keeps
+	// its full comparison, including on operator rerun and boot replay.
 	//
 	// The trigger is specifically a ROUTED concern (addressed_pending), NOT any
 	// prior concern. Since #1913 waived concerns no longer ride trig.PriorConcerns
@@ -5397,7 +5599,7 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// merge brought in under delta framing. It reviews the full
 	// base...merge-head compare; its addressed_pending concerns still render.
 	reviewedDiff := diff
-	if hasFixupRoutedConcern(trig.PriorConcerns) && !isConflictResolutionRound(ctx) {
+	if hasFixupRoutedConcern(trig.PriorConcerns) && !isConflictResolutionRound(ctx) && roundSrc.Origin != reviewRoundOriginConsolidated {
 		if delta, ok := s.resolveFixupDeltaDiff(ctx, runRow, runID, stageID, headSHA); ok {
 			trig.Diff = renderDiffForReview(delta)
 			trig.DiffPatch = delta.Patch
@@ -5419,7 +5621,6 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// The round's reviewed-head record (ADR-117 A1.7), built from the diff the
 	// round ACTUALLY reviews and the round source the dispatcher set. It rides
 	// the implement_review_started entry only; the prompt is unchanged.
-	roundSrc, roundSrcOK := reviewRoundSourceFrom(ctx)
 	reviewedHead := buildReviewedHead(roundSrc, roundSrcOK, headSHA, treeSHA, changeID, reviewedDiff, trig.DeltaReReview)
 
 	// Diff-truncation notice + operator-facing audit (#2875). The reviewer sees a
@@ -5922,8 +6123,35 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	// exactly the round being re-run. The first dispatch carrying a marker
 	// emits a newer round before it unlocks, so a second dispatch carrying the
 	// same marker fails the re-verification and dedups like any other.
+	first, _ := ctx.Value(firstFanInRoundKey{}).(*firstFanInRound)
 	reviewDispatchMu.Lock()
-	if headSHA != "" && s.cfg.AuditRepo != nil && !redispatch && !s.rerunBypassApplies(ctx, runID, stageID, headSHA) {
+	// Only a trace whose first read failed needs a second classification.
+	// Use the run read for this dispatch. Only proven ordinary runs may
+	// start a round on the bundle diff.
+	if unclassified, _ := ctx.Value(unclassifiedTraceKey{}).(bool); unclassified {
+		target, err := s.firstFanInRoundFor(ctx, runRow, stageID)
+		if target != nil || err != nil {
+			reviewDispatchMu.Unlock()
+			treeCleanup()
+			s.cfg.Logger.WarnContext(ctx, "trace upload: deferring bundle review until first repair is resolved", "run_id", runID, "error", err)
+			return reviewDispatchOutcome{}
+		}
+	}
+	if first != nil {
+		// The other producer can win for any head while we build the
+		// prompt. Even a failed reopen supersedes the prior comparison.
+		current, err := s.cfg.RunRepo.GetRun(ctx, runID)
+		var fresh *firstFanInRound
+		if err == nil {
+			fresh, err = s.firstFanInRoundFor(ctx, current, stageID)
+		}
+		if err != nil || fresh == nil || fresh.acceptance != first.acceptance || fresh.pushed != first.pushed || fresh.trigger != first.trigger {
+			reviewDispatchMu.Unlock()
+			treeCleanup()
+			return reviewDispatchOutcome{}
+		}
+		first = fresh
+	} else if headSHA != "" && s.cfg.AuditRepo != nil && !redispatch && !s.rerunBypassApplies(ctx, runID, stageID, headSHA) {
 		started, lerr := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, "implement_review_started")
 		if lerr != nil {
 			s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "implement review: list implement_review_started failed — proceeding with dispatch",
@@ -6058,8 +6286,11 @@ func (s *Server) runImplementReviewsForTree(ctx context.Context, runID, stageID 
 	//
 	// configured_agents counts every persona invocation too (#3753): each one
 	// produces exactly one terminal entry, so the round settles at this count.
-	roundSeq, _ := s.emitReviewStarted(ctx, runID, stageID, "implement_review_started", authority, reviewersCfg.AgentCount()+len(personaInvs), personaNames(personaInvs), headSHA, treeSHA, changeID, reviewedHead)
+	roundSeq, recorded := s.emitReviewStarted(ctx, runID, stageID, "implement_review_started", authority, reviewersCfg.AgentCount()+len(personaInvs), personaNames(personaInvs), headSHA, treeSHA, changeID, reviewedHead)
 	reviewDispatchMu.Unlock()
+	if recorded && roundSeq > 0 && first != nil && first.wake {
+		s.wakeFirstFanInAcceptance(context.WithoutCancel(ctx), runID, first.acceptance)
+	}
 
 	// invocations were resolved above (before the prompt build) so the grounding
 	// decision could key on the loop's capability set.

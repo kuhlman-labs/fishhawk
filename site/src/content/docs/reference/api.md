@@ -363,7 +363,7 @@ _Generated from the canonical sources by `scripts/gen-site-reference`; do not ed
 
 ## Operations
 
-The v0 REST API exposes **206 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
+The v0 REST API exposes **212 operations** across the paths below, generated from [`docs/api/v0.openapi.yaml`](https://github.com/kuhlman-labs/fishhawk/blob/main/docs/api/v0.openapi.yaml). That document is the source of truth; this table is its published rendering.
 
 | Method | Path | Summary |
 |---|---|---|
@@ -422,7 +422,7 @@ The v0 REST API exposes **206 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/reviews/reconcile` | Terminate a review round orphaned by a fishhawkd restart |
 | `POST` | `/v0/runs/{run_id}/reviews/rerun` | Re-run a verdict-less implement-review round, or start a decomposed parent's first one |
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/reap-failure` | Report a runner failure so a stranded 'dispatched' or 'running' stage fails |
-| `POST` | `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch` | Mark a host-local spawn attempt so a parked stage becomes 'dispatched' |
+| `POST` | `/v0/runs/{run_id}/stages/{stage_id}/host-dispatch` | Admit a local launch only when the marker returns transitioned=true |
 | `POST` | `/v0/runs/{run_id}/stages/{stage_id}/progress` | Record a stage's mid-execution progress heartbeat |
 | `GET` | `/v0/runs/{run_id}/audit` | List audit entries for a run |
 | `GET` | `/v0/runs/{run_id}/gate-view` | Read the review gate, run-wide fix-ups and merge readiness |
@@ -453,6 +453,12 @@ The v0 REST API exposes **206 operations** across the paths below, generated fro
 | `POST` | `/v0/captain/accept` | Accept a pending handover offer |
 | `POST` | `/v0/captain/relinquish` | Relinquish the captain seat |
 | `POST` | `/v0/captain/claim` | Claim a vacant captain seat |
+| `POST` | `/v0/captain-requests` | Raise a captain request |
+| `GET` | `/v0/captain-requests` | List captain requests |
+| `GET` | `/v0/captain-requests/{id}` | Read one captain request, optionally waiting for it to close |
+| `POST` | `/v0/captain-requests/{id}/answer` | Answer a captain request |
+| `POST` | `/v0/captain-requests/{id}/withdraw` | Withdraw a captain request (the raiser) |
+| `POST` | `/v0/captain-requests/{id}/dismiss` | Dismiss a captain request (a human) |
 | `POST` | `/v0/crew-messages` | Send a crew message |
 | `GET` | `/v0/crew-messages` | List crew messages by recipient or by anchor |
 | `GET` | `/v0/crew-messages/{sequence}` | Read one crew message in prompt-rendered form |
@@ -524,7 +530,7 @@ The v0 REST API exposes **206 operations** across the paths below, generated fro
 | `POST` | `/v0/stages/{stage_id}/revise` | Re-plan a plan stage in place against a binding operator constraint |
 | `POST` | `/v0/stages/{stage_id}/retry` | Retry a failed stage or reopen an eligible acceptance stage |
 | `POST` | `/v0/stages/{stage_id}/acceptance-admission` | Pre-spawn acceptance short-circuit admission |
-| `POST` | `/v0/stages/{stage_id}/fixup` | Route advisory implement-review concerns back to the agent |
+| `POST` | `/v0/stages/{stage_id}/fixup` | Route a bounded implement fix-up or first-round fan-in repair |
 | `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry or explain why it must wait |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
 | `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run |

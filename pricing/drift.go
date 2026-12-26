@@ -71,6 +71,7 @@ const (
 var familyToLiteLLM = map[string]string{
 	"claude-opus":                  "claude-opus-5",
 	"claude-opus-5-5":              "claude-opus-5-5",
+	"claude-opus-5-6":              "claude-opus-5-6",
 	"claude-fable":                 "claude-fable-5",
 	"claude-fable-5-1":             "claude-fable-5-1",
 	"claude-fable-5-2":             "claude-fable-5-2",
@@ -79,6 +80,7 @@ var familyToLiteLLM = map[string]string{
 	"claude-mythos-5-2":            "claude-mythos-5-2",
 	"claude-sonnet":                "claude-sonnet-4-6",
 	"claude-sonnet-5":              "claude-sonnet-5-5",
+	"claude-sonnet-5-6":            "claude-sonnet-5-6",
 	"claude-haiku":                 "claude-haiku-4-5",
 	"gpt-5.5":                      "gpt-5.5",
 	"gpt-5.6-sol":                  "gpt-5.6-sol",
