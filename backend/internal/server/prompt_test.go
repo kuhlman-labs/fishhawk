@@ -18752,3 +18752,379 @@ workflows:
 		t.Errorf("/prompt and /prompt-render diverged for antigravity plan prompt")
 	}
 }
+
+func TestPrompt_SupportsChildPRBodyStatus(t *testing.T) {
+	for _, typ := range []run.StageType{run.StageTypeImplement, run.StageTypePlan} {
+		t.Run(string(typ), func(t *testing.T) {
+			s, id, sid, key := exemptPromptFixtureRun(t, nil, func(uuid.UUID) audit.Repository { return &exemptAuditFake{} }, func(r *run.Run) { off := false; r.RequiresCharter = &off })
+			rr := s.cfg.RunRepo.(*promptRunRepo)
+			rr.stage.Type = typ
+			for name, w := range map[string]*httptest.ResponseRecorder{"preview": promptRenderRequest(t, s, sid), "signed": promptRequest(t, s, id, sid, key, "")} {
+				keys := exemptBodyKeys(t, w, name)
+				v, ok := keys["supports_child_pr_body_status"]
+				if ok != (typ == run.StageTypeImplement) || (ok && string(v) != "true") {
+					t.Fatalf("%s support bit wrong", name)
+				}
+			}
+		})
+	}
+	for _, name := range []string{"live", "dispatched", "pending", "terminal", "standalone", "planProbe", "duplicateRun", "duplicateAttempt", "run", "attempt", "noAttempt", "version", "missing", "duplicate", "denied", "fallthrough", "changedStage", "wrongOwner"} {
+		t.Run(name, func(t *testing.T) {
+			s, rr, _, _ := newPromptServer(t)
+			parent, id, sid := uuid.New(), uuid.New(), uuid.New()
+			at := time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC)
+			rr.runRow = &run.Run{ID: id, Repo: "example/private", DecomposedFrom: &parent}
+			rr.stage = &run.Stage{ID: sid, RunID: id, Type: run.StageTypeImplement, State: run.StageStateRunning, DispatchedAt: &at}
+			req := httptest.NewRequest("HEAD", "/v0/stages/"+sid.String()+"/prompt-render", nil)
+			h := req.Header
+			h.Set("X-Fishhawk-Child-PR-Body", "v1")
+			h.Set("X-Fishhawk-Child-Run", id.String())
+			h.Set("X-Fishhawk-Stage-Attempt", at.Format(time.RFC3339))
+			status := 200
+			switch name {
+			case "dispatched":
+				rr.stage.State = run.StageStateDispatched
+			case "pending":
+				rr.stage.State = run.StageStatePending
+			case "terminal":
+				rr.stage.State = run.StageStateSucceeded
+				status = 409
+			case "standalone":
+				rr.runRow.DecomposedFrom = nil
+			case "duplicateRun":
+				h.Add("X-Fishhawk-Child-Run", parent.String())
+			case "duplicateAttempt":
+				h.Add("X-Fishhawk-Stage-Attempt", "old")
+			case "planProbe":
+				rr.stage.Type = run.StageTypePlan
+			case "run":
+				h.Set("X-Fishhawk-Child-Run", parent.String())
+			case "attempt":
+				h.Set("X-Fishhawk-Stage-Attempt", "old")
+			case "noAttempt":
+				rr.stage.DispatchedAt = nil
+				h.Del("X-Fishhawk-Stage-Attempt")
+			case "version":
+				h.Set(childPRHeader, "v2")
+			case "missing":
+				h.Del(childPRHeader)
+			case "duplicate":
+				h.Add(childPRHeader, "v2")
+			case "denied", "fallthrough":
+				rr.runRow.AccountID = "other"
+				if name == "fallthrough" {
+					s.cfg.RunRepo = &tracePROwner{Repository: rr}
+				}
+				status = 403
+			case "changedStage":
+				s.cfg.RunRepo = &tracePROwner{Repository: rr, mode: "changedStage"}
+			case "wrongOwner":
+				other := uuid.New()
+				rr.getRuns[id] = &run.Run{ID: parent, DecomposedFrom: &other}
+				h.Set("X-Fishhawk-Child-Run", parent.String())
+			}
+			before := rr.stage.State
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, req)
+			if w.Code != status || (w.Header().Get(childPRHeader) == "v1") != (name == "live" || name == "dispatched") {
+				t.Fatalf("wrong probe status or echo HTTP %d", w.Code)
+			}
+			if rr.stage.State != before || (status == 200 && (w.Body.Len() != 0 || w.Header().Get("Cache-Control") != "private, no-store")) {
+				t.Fatal("probe rendered, cached or advanced")
+			}
+		})
+	}
+}
+
+func (f *childWire) dispatch(t *testing.T, preview bool, version string) promptResponse {
+	t.Helper()
+	path := "/v0/stages/" + f.Stage.String() + "/prompt"
+	if preview {
+		path += "-render"
+	}
+	req := httptest.NewRequest("GET", path, nil)
+	if !preview {
+		req.Header.Set("X-Fishhawk-Signature", f.PromptSig)
+	}
+	req.Header.Set(runnerCapabilitiesHeader, trainRunnerCapabilities)
+	if version != "" {
+		req.Header.Set("X-Fishhawk-Child-PR-Body", version)
+	}
+	w := httptest.NewRecorder()
+	f.server.Handler().ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("prompt HTTP %d", w.Code)
+	}
+	for _, secret := range []string{"pr_body_copy", "pr_body_bundle_sha256", "pr_body_trace_attempt", "pr_body_sha256", f.Hash, f.Digest} {
+		if bytes.Contains(w.Body.Bytes(), []byte(secret)) {
+			t.Fatal("private proof in prompt")
+		}
+	}
+	var got promptResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func (f *childWire) redispatch(t *testing.T, at *time.Time) {
+	t.Helper()
+	f.stage.DispatchedAt = at
+	// 0072 stamps the transition. Pin the dispatch clock after that trigger.
+	f.exec(t, "UPDATE stages SET state='dispatched', failure_category=NULL,failure_reason=NULL WHERE id=$1", f.Stage)
+	f.exec(t, "UPDATE stages SET dispatched_at=$1 WHERE id=$2", at, f.Stage)
+}
+
+func TestPrompt_ChildPRCheckpointAssociation(t *testing.T) {
+	for _, name := range []string{"resume", "retry", "rearm", "omitted", "withheld", "legacy", "wrongVersion", "oldRunner", "changedText", "branch", "head", "base", "tree", "attempt", "intervening", "superseded", "noServe", "forgedPair", "forgedDigest", "forgedCopy", "forgedOrigin", "wrongRun", "wrongStage", "wrongAttempt", "changedCount", "falseDrop", "falseCut", "badStatus", "missingStatus", "bearerResume", "unknownPrior"} {
+		t.Run(name, func(t *testing.T) {
+			f := newChildWire(t)
+			upload := f.upload(t)
+			source := "checkpoint"
+			switch name {
+			case "retry":
+				source = "aggressive_retry"
+			case "omitted":
+				source = "checkpoint_omitted"
+			case "legacy", "wrongVersion", "oldRunner":
+				source = "legacy_retry"
+			}
+			switch name {
+			case "missingStatus", "unknownPrior":
+				f.post(t, "checkpoint", func(m map[string]any) {
+					for _, k := range []string{"pr_body_bundle_sha256", "pr_body_sha256", "pr_body_trace_attempt"} {
+						delete(m, k)
+					}
+					m["pr_body_copy"] = "unknown"
+					if name == "missingStatus" {
+						delete(m, "pr_body_status")
+					}
+				})
+			case "withheld":
+				f.post(t, "checkpoint", func(m map[string]any) {
+					for _, k := range []string{"body", "pr_body_raw_bytes", "pr_body_copy", "pr_body_trace_attempt", "pr_body_bundle_sha256", "pr_body_sha256"} {
+						delete(m, k)
+					}
+					m["pr_body_status"] = "withheld"
+				})
+			default:
+				f.post(t, source, nil)
+			}
+			cp, m := f.newest(t, CategoryPushResumeCheckpoint)
+			matched := source == "checkpoint" && name != "withheld" && name != "missingStatus" && name != "unknownPrior"
+			if matched && (m["pr_body_status"] != "truncated" || m["pr_body"] != f.Body[:8192]) {
+				t.Fatal("raw clamp not carried")
+			}
+			if matched || name == "retry" {
+				f.binding(t, cp, "checkpoint")
+			}
+			if source == "legacy_retry" {
+				f.exec(t, `UPDATE runs SET issue_context='{"number":42,"title":"legacy issue","body":"example"}' WHERE id=$1`, f.Run)
+			}
+			f.redispatch(t, &f.B)
+			preview := f.dispatch(t, true, "v1")
+			f.assertRows(t, cp, "served", 0)
+			if name == "noServe" {
+				f.exec(t, "UPDATE stages SET state='running' WHERE id=$1", f.Stage)
+			} else {
+				version := "v1"
+				switch name {
+				case "wrongVersion":
+					version = "v2"
+				case "oldRunner":
+					version = ""
+				}
+				got := f.dispatch(t, false, version)
+				if version != "v1" {
+					if got.HeldCommitPRBody == "" || got.HeldCommitPRBodyStatus != "" {
+						t.Fatal("legacy synthesis changed")
+					}
+					f.assertRows(t, cp, "served", 0)
+					return
+				}
+				if !got.OpenPRFromHeldCommit || got.HeldCommitPRBody != preview.HeldCommitPRBody || got.HeldCommitPRBodyStatus != preview.HeldCommitPRBodyStatus || !reflect.DeepEqual(got.HeldCommitPRBodyRawBytes, preview.HeldCommitPRBodyRawBytes) {
+					t.Fatal("preview differs from signed dispatch")
+				}
+				if name == "legacy" {
+					if got.HeldCommitPRBody != "" || got.HeldCommitPRBodyStatus != "" {
+						t.Fatal("legacy checkpoint fabricated a handoff")
+					}
+				} else {
+					f.assertRows(t, cp, "served", 1)
+				}
+				if name == "resume" || name == "retry" {
+					fields := f.Served
+					if name == "retry" {
+						fields = f.Retry
+					}
+					var want promptResponse
+					if err := json.Unmarshal([]byte(fields), &want); err != nil {
+						t.Fatal(err)
+					}
+					if got.StageAttempt != want.StageAttempt || got.HeldCommitPRBody != want.HeldCommitPRBody || got.HeldCommitPRBodyStatus != want.HeldCommitPRBodyStatus || !reflect.DeepEqual(got.HeldCommitPRBodyRawBytes, want.HeldCommitPRBodyRawBytes) || !got.SupportsChildPRBodyStatus {
+						t.Fatal("held projection differs from shared vector")
+					}
+				}
+			}
+			if name == "bearerResume" {
+				var pr pullRequestBody
+				if err := json.Unmarshal([]byte(f.Reports["resumed"].JSON), &pr); err != nil {
+					t.Fatal(err)
+				}
+				if f.server.childHandoff(t.Context(), f.stage, &pr, "bearer").fields != nil {
+					t.Fatal("unsigned resume accepted")
+				}
+				return
+			}
+			switch name {
+			case "retry":
+				f.post(t, "resume_after_retry", nil)
+			case "unknownPrior":
+				f.post(t, "resumed", func(m map[string]any) { m["pr_body_prior_status"] = "recorded"; m["pr_body_prior_bytes"] = 1 })
+				e, fields := f.newest(t, "child_pushed")
+				if fields["pr_body_prior_status"] != "truncated" || fields["pr_body_prior_bytes"] != float64(len(f.Body)) || f.server.childPRRecovery(t.Context(), e) != "unknown" {
+					t.Fatal("runner overrode prior loss or manufactured proof")
+				}
+				return
+			case "resume", "omitted":
+				f.post(t, "resumed", nil)
+			case "rearm", "tree", "withheld":
+				if name == "rearm" {
+					f.post(t, "rearm", nil)
+				} else {
+					f.post(t, "rearm", func(m map[string]any) {
+						if name == "tree" {
+							m["verified_tree_sha"] = f.Base
+							return
+						}
+						delete(m, "body")
+						delete(m, "pr_body_prior_bytes")
+						m["pr_body_status"], m["pr_body_prior_status"], m["pr_body_raw_bytes"] = "absent", "withheld", 0
+					})
+				}
+				newer, held := f.newest(t, CategoryPushResumeCheckpoint)
+				if newer.ID == cp.ID {
+					t.Fatal("missing new carrier")
+				}
+				if name == "tree" {
+					if held["pr_body_status"] != nil {
+						t.Fatal("foreign tree retained checkpoint status")
+					}
+					f.assertRows(t, newer, "checkpoint", 0)
+					return
+				}
+				if name == "withheld" {
+					if held["pr_body_status"] != "withheld" || held["pr_body_raw_bytes"] != nil {
+						t.Fatal("withheld cause lost")
+					}
+					return
+				}
+				f.binding(t, newer, "checkpoint")
+				f.redispatch(t, &f.C)
+				next := f.dispatch(t, false, "v1")
+				if next.HeldCommitPRBodyStatus != "truncated" || next.HeldCommitPRBodyRawBytes == nil || *next.HeldCommitPRBodyRawBytes != len(f.Body) {
+					t.Fatal("re-arm lost original loss")
+				}
+				f.post(t, "resume_after_rearm", nil)
+			default:
+				if name == "intervening" {
+					f.append(t, CategoryPushResumeCheckpoint, map[string]any{"push_checkpoint": m})
+				}
+				if name == "superseded" {
+					f.append(t, "fixup_pushed", map[string]any{})
+				}
+				if name == "attempt" {
+					f.exec(t, "UPDATE stages SET dispatched_at=$1 WHERE id=$2", f.C, f.Stage)
+				}
+				f.post(t, "resumed", func(m map[string]any) {
+					switch name {
+					case "changedText":
+						m["body"] = f.Body[:8191] + "y"
+					case "branch":
+						m["branch"] = "changed"
+					case "head":
+						m["head_sha"] = f.Base
+					case "base":
+						m["base_sha"] = f.Head
+					case "attempt":
+						m["pr_body_report_attempt"] = f.C
+					case "wrongRun":
+						m["pr_body_run_id"] = f.Stage
+					case "wrongStage":
+						m["pr_body_stage_id"] = f.Run
+					case "wrongAttempt":
+						m["pr_body_report_attempt"] = f.A
+					case "changedCount":
+						m["pr_body_raw_bytes"] = 1
+					case "forgedDigest":
+						m["pr_body_sha256"] = f.Digest
+					case "forgedCopy":
+						m["pr_body_copy"] = "unavailable"
+					case "forgedOrigin":
+						m["pr_body_trace_attempt"] = f.A
+					case "falseDrop":
+						delete(m, "body")
+						m["pr_body_status"] = "dropped_over_cap"
+					case "falseCut":
+						m["body"] = f.Body[:512] + orchestrator.ChildPRCutSuffix
+						m["pr_body_status"] = "truncated"
+					case "badStatus":
+						m["pr_body_status"] = "unknown"
+					case "forgedPair":
+						m["pr_body_bundle_sha256"] = f.Hash
+					case "legacy":
+						delete(m, "body")
+						m["pr_body_raw_bytes"] = 0
+						m["pr_body_status"] = "absent"
+					}
+				})
+			}
+			e, fields := f.newest(t, "child_pushed")
+			switch name {
+			case "resume", "retry", "rearm":
+				b := f.binding(t, e, "pushed")
+				if b.UploadEntryID == nil || *b.UploadEntryID != upload.ID || b.UploadAttempt == nil || *b.UploadAttempt != f.A.Format(time.RFC3339) || b.Attempt == *b.UploadAttempt {
+					t.Fatal("wrong origin")
+				}
+				want := "truncated"
+				if name == "retry" {
+					want = "dropped_over_cap"
+				}
+				if fields["pr_body_prior_status"] != want || fields["pr_body_prior_bytes"] != float64(len(f.Body)) {
+					t.Fatal("prior loss lost")
+				}
+			case "omitted":
+				if fields["pr_body_trace_unavailable"] != true {
+					t.Fatal("known unavailability lost")
+				}
+			default:
+				f.assertRows(t, e, "pushed", 0)
+				if fields["pr_body_status"] != nil {
+					t.Fatal("unproven resume promoted")
+				}
+			}
+		})
+	}
+}
+
+func TestChildPRCheckpointProjection(t *testing.T) {
+	for _, name := range []string{"negative", "invalid", "ordinary"} {
+		t.Run(name, func(t *testing.T) {
+			n := -1
+			cp := &pushCheckpointPayload{status: "not_valid", rawBytes: &n}
+			resp := promptResponse{}
+			if name == "ordinary" {
+				cp = nil
+				resp.HeldCommitPRBodyStatus = "prior"
+			}
+			(&Server{}).serveChildCheckpoint(nil, nil, &resp, cp, false)
+			if name == "ordinary" {
+				if resp.HeldCommitPRBodyStatus != "prior" {
+					t.Fatal("ordinary prompt changed")
+				}
+			} else if resp.HeldCommitPRBodyStatus != "" || resp.HeldCommitPRBodyRawBytes != nil {
+				t.Fatal("invalid checkpoint projection")
+			}
+		})
+	}
+}

@@ -674,6 +674,9 @@ type promptResponse struct {
 	// convention as the four fields above.
 	HeldCommitPRTitle string `json:"held_commit_pr_title,omitempty"`
 	HeldCommitPRBody  string `json:"held_commit_pr_body,omitempty"`
+	// CROSS-MODULE WIRE CONTRACT: prompt_response, exact child checkpoint only.
+	HeldCommitPRBodyStatus   string `json:"held_commit_pr_body_status,omitempty"`
+	HeldCommitPRBodyRawBytes *int   `json:"held_commit_pr_body_raw_bytes,omitempty"`
 	// HeldCommitReviewObligation is the required supplemental review a held-commit
 	// resume still owes (ADR-140 (#5047) D9), served only alongside the held-commit
 	// fields above. Its list has three states on the wire; see
@@ -718,6 +721,8 @@ type promptResponse struct {
 	// CROSS-MODULE WIRE CONTRACT: the json tag MUST stay byte-identical to the
 	// runner's upload.FetchedPrompt.SupportsPatchCoverageOutcome.
 	SupportsPatchCoverageOutcome bool `json:"supports_patch_coverage_outcome,omitempty"`
+	// CROSS-MODULE WIRE CONTRACT: prompt_response. Each delivery also needs a live probe.
+	SupportsChildPRBodyStatus bool `json:"supports_child_pr_body_status,omitempty"`
 	// ScopeConstraint is the decomposed child's agent-facing narrowing (#1669,
 	// slice-move gained/lost fold #2596), served ONLY for a fan-out slice child
 	// whose sub-plan resolved (trigger.ScopeConstraint != nil). Its ScopeFiles
@@ -2485,6 +2490,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 		// BACKEND half of the #5825 patch-coverage outcome handshake; a
 		// BUILD capability, set unconditionally like SupportsPushResume.
 		resp.SupportsPatchCoverageOutcome = true
+		resp.SupportsChildPRBodyStatus = true
 		// Scope-completeness EXEMPT resolution (#2501): emit the held-commit
 		// fields ONLY for a park whose newest decision entry is `exempted`, so the
 		// re-dispatched runner opens the PR from the held commit with no agent
@@ -2505,7 +2511,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 			resp.HeldCommitPRTitle = held.prTitle
 			resp.HeldCommitPRBody = held.prBody
 			resp.HeldCommitReviewObligation = held.reviewObligation
-		} else if held, resume := s.resolvePushCheckpointResume(r.Context(), runRow, stage, fixup, runnerAdvertises(r, capabilityPushResume), runnerAdvertises(r, capabilityChildPushResume), runnerAdvertises(r, capabilityReverifyResume), true); resume && s.admitHeldCommitObligation(r.Context(), r, runRow, stage, &held, true) {
+		} else if held, resume := s.resolveCheckpoint(r.Context(), runRow, stage, fixup, runnerAdvertises(r, capabilityPushResume), runnerAdvertises(r, capabilityChildPushResume), runnerAdvertises(r, capabilityReverifyResume), true, childPROptIn(r)); resume && s.admitHeldCommitObligation(r.Context(), r, runRow, stage, &held, true) {
 			// Held-commit CHECKPOINT resume (#2169 pr_open, E45.86 / #3621 push),
 			// taken ONLY when the exempt resolution above returned false. An
 			// exempt-resolved park always wins: #1231 keeps precedence, and the two
@@ -2523,6 +2529,7 @@ func (s *Server) handleGetStagePrompt(w http.ResponseWriter, r *http.Request) {
 			resp.HeldCommitPRTitle = held.prTitle
 			resp.HeldCommitPRBody = held.prBody
 			resp.HeldCommitReviewObligation = held.reviewObligation
+			s.serveChildCheckpoint(r, stage, &resp, held.childCheckpoint, true)
 		}
 	}
 	// Plan-stage model routing (#1416): resolve the plan-model ladder and carry
@@ -2815,6 +2822,26 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
 			"get run for stage failed", map[string]any{"error": err.Error()})
+		return
+	}
+
+	// GET also routes HEAD. Authorize the actual owner again on middleware
+	// lookup fall-through, before revealing even the dispatch capability.
+	if r.Method == http.MethodHead {
+		w.Header().Set("Cache-Control", "private, no-store")
+		if !s.enforceAccount(w, r, readAccess, runRow) {
+			return
+		}
+		if childPROptIn(r) && stage.ID == stageID && stage.RunID == runRow.ID &&
+			stage.Type == run.StageTypeImplement && runRow.DecomposedFrom != nil &&
+			(stage.State == run.StageStateRunning || stage.State == run.StageStateDispatched) &&
+			stage.DispatchedAt != nil && len(r.Header.Values("X-Fishhawk-Child-Run")) == 1 &&
+			len(r.Header.Values("X-Fishhawk-Stage-Attempt")) == 1 &&
+			r.Header.Get("X-Fishhawk-Child-Run") == runRow.ID.String() &&
+			r.Header.Get("X-Fishhawk-Stage-Attempt") == run.StageAttemptToken(stage.DispatchedAt) {
+			w.Header().Set(childPRHeader, "v1")
+		}
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
@@ -3346,6 +3373,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 		// BACKEND half of the #5825 patch-coverage outcome handshake; a
 		// BUILD capability, set unconditionally like SupportsPushResume.
 		resp.SupportsPatchCoverageOutcome = true
+		resp.SupportsChildPRBodyStatus = true
 		// Scope-completeness EXEMPT resolution (#2501), same derivation as the
 		// dispatch path so the rendered (SPA-readable) prompt response stays
 		// byte-consistent with the runner-facing one. A fix-up dispatch is refused
@@ -3361,7 +3389,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 			resp.HeldCommitPRTitle = held.prTitle
 			resp.HeldCommitPRBody = held.prBody
 			resp.HeldCommitReviewObligation = held.reviewObligation
-		} else if held, resume := s.resolvePushCheckpointResume(r.Context(), runRow, stage, fixup, runnerAdvertises(r, capabilityPushResume), runnerAdvertises(r, capabilityChildPushResume), runnerAdvertises(r, capabilityReverifyResume), false); resume && s.admitHeldCommitObligation(r.Context(), r, runRow, stage, &held, false) {
+		} else if held, resume := s.resolveCheckpoint(r.Context(), runRow, stage, fixup, runnerAdvertises(r, capabilityPushResume), runnerAdvertises(r, capabilityChildPushResume), runnerAdvertises(r, capabilityReverifyResume), false, childPROptIn(r)); resume && s.admitHeldCommitObligation(r.Context(), r, runRow, stage, &held, false) {
 			// Held-commit CHECKPOINT resume, same derivation + same exempt-wins
 			// precedence as the dispatch path so the rendered (SPA-readable) prompt
 			// response stays byte-consistent with it. recordDrop is FALSE here: a
@@ -3378,6 +3406,7 @@ func (s *Server) handleGetStagePromptRender(w http.ResponseWriter, r *http.Reque
 			resp.HeldCommitPRTitle = held.prTitle
 			resp.HeldCommitPRBody = held.prBody
 			resp.HeldCommitReviewObligation = held.reviewObligation
+			s.serveChildCheckpoint(r, stage, &resp, held.childCheckpoint, false)
 		}
 	}
 	// Plan-stage model routing (#1416), same derivation as the dispatch path so
@@ -6060,11 +6089,12 @@ func (s *Server) admitHeldCommitObligation(ctx context.Context, r *http.Request,
 // placeholder there, i.e. today's behavior. prBody is FOOTER-FREE; the opening
 // runner appends the attribution footer exactly once.
 type heldCommitResume struct {
-	sha     string
-	branch  string
-	baseSHA string
-	prTitle string
-	prBody  string
+	childCheckpoint *pushCheckpointPayload
+	sha             string
+	branch          string
+	baseSHA         string
+	prTitle         string
+	prBody          string
 	// resumeKind is the wire discriminator this resolution serves (E45.86 /
 	// #3621): resumeKindPROpen for the #2169 post-push checkpoint and the #1231
 	// exempt path (where the caller leaves it empty on the response),
@@ -6338,6 +6368,10 @@ const declineReasonFixupDispatch = "fixup_dispatch"
 // reverify checkpoint records none (its tree failed verify), so a discard of
 // one writes no row.
 type pushCheckpointPayload struct {
+	entry           *audit.Entry
+	status          string
+	rawBytes        *int
+	unavailable     bool
 	Branch          string
 	HeadSHA         string
 	BaseSHA         string
@@ -6362,9 +6396,12 @@ type checkpointEnvelope struct {
 		VerifiedTreeSHA string `json:"verified_tree_sha"`
 		// #2570: the agent-authored PR text the checkpoint carried, so the
 		// resume opens a real pull request. Absent on every pre-#2570
-		// checkpoint, where heldCommitPRTitleBody synthesizes instead.
-		PRTitle string `json:"pr_title"`
-		PRBody  string `json:"pr_body"`
+		// checkpoint. Only legacy and ordinary recovery synthesize text.
+		PRTitle     string `json:"pr_title"`
+		PRBody      string `json:"pr_body"`
+		Status      string `json:"pr_body_status"`
+		RawBytes    *int   `json:"pr_body_raw_bytes"`
+		Unavailable bool   `json:"pr_body_trace_unavailable"`
 		// ADR-140 (#5047) D9: absent on every carrier that recorded no obligation.
 		ReviewObligation *reviewObligation `json:"review_obligation"`
 	} `json:"push_checkpoint"`
@@ -6466,6 +6503,7 @@ func (s *Server) newestPushCheckpoint(ctx context.Context, runID, stageID uuid.U
 		}
 	}
 	out := pushCheckpointPayload{
+		entry: newestCarrier, status: cp.Status, rawBytes: cp.RawBytes, unavailable: cp.Unavailable,
 		Branch: cp.Branch, HeadSHA: cp.HeadSHA, BaseSHA: cp.BaseSHA,
 		VerifiedTreeSHA: cp.VerifiedTreeSHA,
 		PRTitle:         cp.PRTitle, PRBody: cp.PRBody,
@@ -6559,6 +6597,31 @@ func (s *Server) newestPushCheckpoint(ctx context.Context, runID, stageID uuid.U
 // unintended head; the cost of a wrong omission is today's agent re-run. Those
 // are not symmetric.
 func (s *Server) resolvePushCheckpointResume(ctx context.Context, runRow *run.Run, stage *run.Stage, fixup bool, runnerAdvertisesPushResume, runnerAdvertisesChildPushResume, runnerAdvertisesReverifyResume, recordDrop bool) (heldCommitResume, bool) {
+	return s.resolveCheckpoint(ctx, runRow, stage, fixup, runnerAdvertisesPushResume, runnerAdvertisesChildPushResume, runnerAdvertisesReverifyResume, recordDrop, false)
+}
+
+const childPRHeader = "X-Fishhawk-Child-PR-Body"
+
+func childPROptIn(r *http.Request) bool {
+	return len(r.Header.Values(childPRHeader)) == 1 && r.Header.Get(childPRHeader) == "v1"
+}
+
+func (s *Server) serveChildCheckpoint(r *http.Request, stage *run.Stage, resp *promptResponse, cp *pushCheckpointPayload, signed bool) {
+	if cp == nil {
+		return
+	}
+	if orchestrator.ValidChildPRStatus(cp.status) {
+		resp.HeldCommitPRBodyStatus = cp.status
+	}
+	if cp.rawBytes != nil && *cp.rawBytes >= 0 {
+		resp.HeldCommitPRBodyRawBytes = cp.rawBytes
+	}
+	if signed {
+		s.bindChildPRCheckpoint(r.Context(), stage, cp.entry)
+	}
+}
+
+func (s *Server) resolveCheckpoint(ctx context.Context, runRow *run.Run, stage *run.Stage, fixup bool, runnerAdvertisesPushResume, runnerAdvertisesChildPushResume, runnerAdvertisesReverifyResume, recordDrop, exactChild bool) (heldCommitResume, bool) {
 	if stage == nil || stage.Type != run.StageTypeImplement {
 		return heldCommitResume{}, false
 	}
@@ -6620,18 +6683,20 @@ func (s *Server) resolvePushCheckpointResume(ctx context.Context, runRow *run.Ru
 		// outright rather than guess.
 		return decline("unknown_resume_kind")
 	}
-	// #2570: resolve the PR text off the same checkpoint payload. Empty recovered
-	// fields fall through to the issue-context synthesis; nothing here can
-	// withhold the resume.
-	// E83.52 / #4085: a partial-delivery plan resumes with `Refs #N`.
-	_, partial := s.partialDeliveryPlan(ctx, runRow.ID)
-	title, body := heldCommitPRTitleBody(runRow, cp.PRTitle, cp.PRBody, partial)
 	held := heldCommitResume{
 		sha: cp.HeadSHA, branch: cp.Branch, baseSHA: cp.BaseSHA,
-		prTitle: title, prBody: body,
 		resumeKind:       cp.ResumeKind,
 		reviewObligation: cp.ReviewObligation,
 		discardTreeSHA:   cp.VerifiedTreeSHA,
+	}
+	// Only an opted-in child uses the admitted text verbatim. A missing
+	// body stays missing, even if the issue has a usable description.
+	if isChild && exactChild {
+		held.childCheckpoint = &cp
+		held.prTitle, held.prBody = cp.PRTitle, cp.PRBody
+	} else {
+		_, partial := s.partialDeliveryPlan(ctx, runRow.ID)
+		held.prTitle, held.prBody = heldCommitPRTitleBody(runRow, cp.PRTitle, cp.PRBody, partial)
 	}
 	if cp.ResumeKind == resumeKindPush {
 		held.verifiedTreeSHA = cp.VerifiedTreeSHA

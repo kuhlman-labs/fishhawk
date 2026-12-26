@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -32,31 +33,34 @@ import (
 //   - blocking budget over + no override → append a run_rejected_budget
 //     audit, write 402 budget_exhausted, refuse.
 func (s *Server) checkBlockingBudget(w http.ResponseWriter, r *http.Request, repo, workflowID string, budgets []spec.PeriodicBudget, override bool) (admit bool, grant *budgetOverrideGrant) {
-	if len(budgets) == 0 {
-		return true, nil
+	summer, _ := s.cfg.RunRepo.(webhook.CostSummer)
+	grant, failure := s.poolAdmission(r.Context()).blockingBudget(r.Context(), summer, s.cfg.BudgetLocation, repo, workflowID, budgets, override)
+	if failure != nil {
+		s.writeStartFailure(w, r, failure)
+		return false, nil
 	}
-	if s.cfg.RunRepo == nil || s.cfg.AuditRepo == nil {
-		return true, nil
-	}
-	summer, ok := s.cfg.RunRepo.(webhook.CostSummer)
-	if !ok {
-		// Capability-absent (e.g. an in-memory test fake that doesn't
-		// sum cost): admit, consistent with the warn path.
-		return true, nil
+	return true, grant
+}
+
+// Inherited best-effort budget audit: a failed grant append still returns
+// the grant for post-create binding. Receipt atomicity belongs to #6233.
+func (a startAdmission) blockingBudget(ctx context.Context, summer webhook.CostSummer, location *time.Location, repo, workflowID string, budgets []spec.PeriodicBudget, override bool) (*budgetOverrideGrant, *startFailure) {
+	if len(budgets) == 0 || summer == nil || a.global == nil {
+		return nil, nil
 	}
 
 	now := time.Now()
-	blocked, b, dec, err := webhook.CheckBlockingBudget(r.Context(), summer, repo, workflowID, budgets, now, s.cfg.BudgetLocation)
+	blocked, b, dec, err := webhook.CheckBlockingBudget(ctx, summer, repo, workflowID, budgets, now, location)
 	if err != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
+		a.logger.LogAttrs(ctx, slog.LevelWarn,
 			"blocking budget: sum period spend failed — admitting run (fail-open)",
 			slog.String("repo", repo),
 			slog.String("workflow_id", workflowID),
 			slog.String("error", err.Error()))
-		return true, nil
+		return nil, nil
 	}
 	if !blocked {
-		return true, nil
+		return nil, nil
 	}
 
 	systemKind := audit.ActorKind("system")
@@ -70,17 +74,17 @@ func (s *Server) checkBlockingBudget(w http.ResponseWriter, r *http.Request, rep
 			"limit_usd":   b.LimitUSD,
 			"spent":       dec.Spent,
 		})
-		if _, aerr := s.cfg.AuditRepo.AppendGlobalChained(r.Context(), audit.GlobalChainAppendParams{
+		if _, aerr := a.global.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
 			Timestamp: now.UTC(),
 			Category:  "run_admitted_budget_override",
 			ActorKind: &systemKind,
 			Payload:   payload,
-			AccountID: identityAccountID(r.Context()),
+			AccountID: a.accountID,
 		}); aerr != nil {
-			s.cfg.Logger.Warn("append run_admitted_budget_override audit entry failed",
+			a.logger.Warn("append run_admitted_budget_override audit entry failed",
 				"repo", repo, "workflow_id", workflowID, "error", aerr.Error())
 		}
-		return true, &budgetOverrideGrant{WorkflowID: workflowID, Repo: repo, Period: b.Period, LimitUSD: b.LimitUSD, Spent: dec.Spent}
+		return &budgetOverrideGrant{WorkflowID: workflowID, Repo: repo, Period: b.Period, LimitUSD: b.LimitUSD, Spent: dec.Spent}, nil
 	}
 
 	payload, _ := json.Marshal(map[string]any{
@@ -91,21 +95,20 @@ func (s *Server) checkBlockingBudget(w http.ResponseWriter, r *http.Request, rep
 		"limit_usd":   b.LimitUSD,
 		"spent":       dec.Spent,
 	})
-	if _, aerr := s.cfg.AuditRepo.AppendGlobalChained(r.Context(), audit.GlobalChainAppendParams{
+	if _, aerr := a.global.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
 		Timestamp: now.UTC(),
 		Category:  "run_rejected_budget",
 		ActorKind: &systemKind,
 		Payload:   payload,
-		AccountID: identityAccountID(r.Context()),
+		AccountID: a.accountID,
 	}); aerr != nil {
-		s.cfg.Logger.Warn("append run_rejected_budget audit entry failed",
+		a.logger.Warn("append run_rejected_budget audit entry failed",
 			"repo", repo, "workflow_id", workflowID, "error", aerr.Error())
 	}
 
-	s.writeError(w, r, http.StatusPaymentRequired, "budget_exhausted",
+	return nil, &startFailure{http.StatusPaymentRequired, "budget_exhausted",
 		fmt.Sprintf("workflow %q has exhausted its %s cost budget for the current period "+
 			"(limit $%.2f, spent $%.2f); raise limit_usd, set the budget's enforcement to advisory, "+
 			"or pass budget_override to force this run", workflowID, b.Period, b.LimitUSD, dec.Spent),
-		map[string]any{"workflow_id": workflowID, "period": b.Period, "limit_usd": b.LimitUSD, "spent": dec.Spent})
-	return false, nil
+		map[string]any{"workflow_id": workflowID, "period": b.Period, "limit_usd": b.LimitUSD, "spent": dec.Spent}}
 }

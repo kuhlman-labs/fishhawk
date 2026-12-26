@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -150,7 +151,11 @@ func TestRun_VerifyFailureC_PinsHeadAndReportsReverifyCheckpoint(t *testing.T) {
 	if !ok {
 		t.Fatalf("verify-head ref %s absent after a category-C gate failure:\n%s", ref, log)
 	}
-	if want := lastBundleVerifyRunHead(t, readBundleEvents(t, bundlePath)); pinned != want || want == "" {
+	heads := bundleVerifyRunHeads(t, readBundleEvents(t, bundlePath))
+	if len(heads) < 2 || cprGit(t, repo, "rev-parse", heads[0]+"^{tree}") != cprGit(t, repo, "rev-parse", pinned+"^{tree}") || !strings.Contains(log, "verify_fix_noop") {
+		t.Fatalf("want no-op on the same committed tree, got %v", heads)
+	}
+	if want := heads[len(heads)-1]; pinned != want || want == "" {
 		t.Fatalf("pinned %s = %s, want the last verify_run head %q", ref, pinned, want)
 	}
 	base := cprGit(t, repo, "rev-parse", pinned+"^")
@@ -323,37 +328,54 @@ func TestRun_ChildAndFixupVerifyFailureC_ReportWithoutReverifyKind(t *testing.T)
 // and the exit are unchanged, the failure report is still sent, and it carries
 // no resume_kind (there is no pinned head to resume).
 func TestRun_VerifyHeadPinFailure_FailOpen(t *testing.T) {
-	repo := gateFailRepo(t)
-	implementEnv(t, "kuhlman-labs/fishhawk", "main")
-	withFakeInvoker(t, &fakeInvoker{mirrorWorkingTreeFrom: repo, canned: agent.Result{OK: true}})
-	cmd, _ := formVerifyCmd(t, noopPassOut, 0, noopOutsideOut, 1)
-	fu := newFakeUploader(t)
-	fu.promptResp = gateFailPrompt(cmd, 2)
-	args := verifyFixRunArgs(repo, filepath.Join(t.TempDir(), "trace.jsonl.gz"))
-	const badRunID = "11111111-2222..3333-4444-555555555555"
-	for i := range args {
-		if args[i] == verifyFixRunID {
-			args[i] = badRunID
-		}
-	}
+	for _, name := range []string{"same_tree", "changed"} {
+		t.Run(name, func(t *testing.T) {
+			repo := gateFailRepo(t)
+			implementEnv(t, "kuhlman-labs/fishhawk", "main")
+			withFakeInvoker(t, &fakeInvoker{mirrorWorkingTreeFrom: repo, canned: agent.Result{OK: true}, onInvoke: func(idx int, _ agent.Invocation) {
+				if name == "changed" && idx == 1 {
+					mustWrite(t, filepath.Join(repo, "pkg/a/a.go"), fixedSource)
+				}
+			}})
+			cmd, _ := formVerifyCmd(t, noopPassOut, 0, noopOutsideOut, 1)
+			fu := newFakeUploader(t)
+			fu.promptResp = gateFailPrompt(cmd, 2)
+			fu.promptResp.SupportsReviewObligationResume = true
+			fu.promptResp.StageAttempt = "attempt-1"
+			bundlePath := filepath.Join(t.TempDir(), "trace.jsonl.gz")
+			args := verifyFixRunArgs(repo, bundlePath)
+			const badRunID = "11111111-2222..3333-4444-555555555555"
+			for i := range args {
+				if args[i] == verifyFixRunID {
+					args[i] = badRunID
+				}
+			}
 
-	code, log := runGateFail(t, repo, fu, args)
-	if code != exitFailure {
-		t.Fatalf("run = %d, want exitFailure:\n%s", code, log)
-	}
-	if !strings.Contains(log, `"event":"verify_head_pin_failed"`) {
-		t.Fatalf("missing verify_head_pin_failed (the fixture must refuse the refname):\n%s", log)
-	}
-	reports := failedReports(fu)
-	if len(reports) != 1 {
-		t.Fatalf("failed /pull-request reports = %d, want exactly 1:\n%s", len(reports), log)
-	}
-	got := reports[0]
-	if got.Category != "C" || got.ResumeKind != "" || got.HeadSHA != "" {
-		t.Errorf("report = category %q resume_kind %q head %q, want C with no checkpoint", got.Category, got.ResumeKind, got.HeadSHA)
-	}
-	if strings.Contains(got.Reason, "pinned at") {
-		t.Errorf("an unpinned failure's reason must not name a pin:\n%.400s", got.Reason)
+			fp, fpr := &fakePusher{}, &fakePROpener{}
+			code, log := runGateWith(t, repo, fu, fp, fpr, args)
+			if code != exitFailure || fp.calls != 0 || fpr.gotArgs != nil {
+				t.Fatalf("exit=%d push=%d open=%t", code, fp.calls, fpr.gotArgs != nil)
+			}
+			if !strings.Contains(log, `"event":"verify_head_pin_failed"`) || strings.Contains(log, "verify_head_pinned") || strings.Contains(log, "reverify_checkpoint_armed") {
+				t.Fatal("expected a failed ref write without a pin or reverify")
+			}
+			for _, call := range failedGateUploads(t, fu) {
+				_, events := failedGateBundle(t, call)
+				heads := bundleVerifyRunHeads(t, events)
+				if len(heads) < 2 {
+					t.Fatalf("want repeated verify attempts, got %v", heads)
+				}
+				first, last := heads[0], heads[len(heads)-1]
+				changed := cprGit(t, repo, "rev-parse", first+"^{tree}") != cprGit(t, repo, "rev-parse", last+"^{tree}")
+				if changed != (name == "changed") {
+					t.Fatalf("unexpected fixture trees for %s and %s", first, last)
+				}
+			}
+			reason := failedReportWithoutCheckpoint(t, fu, "C")
+			if !strings.HasPrefix(reason, outsideLead) || strings.Contains(reason, "pinned at") {
+				t.Error("failed pin must preserve the outside-change diagnosis without a pin claim")
+			}
+		})
 	}
 }
 
@@ -471,7 +493,7 @@ func assertNoReverifyArmed(t *testing.T, repo string, fu *fakeUploader, log, wan
 			got.Category, got.ResumeKind, got.HeadSHA, got.BaseSHA, got.Branch)
 	}
 	if target, ok := refTarget(repo, checkpointVerifyRef(verifyFixRunID, verifyFixStageID)); ok {
-		t.Errorf("verify head pinned at %s for a head that is not the agent pass's change", target)
+		t.Errorf("verify head pinned at %s despite veto %s", target, wantReason)
 	}
 	if strings.Contains(log, `"event":"reverify_checkpoint_armed"`) {
 		t.Errorf("reverify_checkpoint_armed logged:\n%s", log)
@@ -481,69 +503,322 @@ func assertNoReverifyArmed(t *testing.T, repo string, fu *fakeUploader, log, wan
 	}
 }
 
+const (
+	inspectionRef = "refs/fishhawk/checkpoints/" + verifyFixRunID + "/" + verifyFixStageID + "-verify"
+	fixedSource   = "package a\n\n// agent change\n// fix edit\n"
+	outsideLead   = "verify_failure_outside_change:"
+)
+
+func failedGateUploads(t *testing.T, fu *fakeUploader) []upload.ShipArgs {
+	t.Helper()
+	if len(fu.gotShipCalls) != 2 || fu.gotShipCalls[0].Variant != "raw" || fu.gotShipCalls[1].Variant != "redacted" {
+		t.Fatal("want raw and redacted uploads")
+	}
+	return fu.gotShipCalls
+}
+
+// Read the actual JSONL manifest too. Decoding into ManifestData alone would
+// accept a null or empty passing-pin field on a failed gate.
+func failedGateBundle(t *testing.T, call upload.ShipArgs) (bundle.ManifestData, []bundle.Line) {
+	t.Helper()
+	manifest, events, _, err := openBundleForTest(call.Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := gunzip(call.Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _, _ := bytes.Cut(plain, []byte("\n"))
+	var first struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(line, &first); err != nil || len(first.Data) == 0 {
+		t.Fatalf("%s: missing manifest data (%v)", call.Variant, err)
+	}
+	if _, ok := first.Data["verify_pin_head_sha"]; ok {
+		t.Errorf("%s: failed gate declared verify_pin_head_sha", call.Variant)
+	}
+	return manifest, events
+}
+
+func assertInspectionReason(t *testing.T, reason, lead, last string) {
+	t.Helper()
+	want := "; inspection-only verify head " + last + " pinned at " + inspectionRef
+	if !strings.HasPrefix(reason, lead) || !strings.HasSuffix(reason, want) ||
+		strings.Count(reason, "inspection-only verify head") != 1 || strings.Contains(reason, "verified head") {
+		t.Errorf("reason must start with %q and end with exactly one %q (verified wording=%t)", lead, want, strings.Contains(reason, "verified head"))
+	}
+}
+
+// Send exactly what run() handed to the uploader through the real encoder.
+func failedReportWithoutCheckpoint(t *testing.T, fu *fakeUploader, category string) string {
+	t.Helper()
+	if len(fu.gotPRCalls) != 1 {
+		t.Fatalf("got %d /pull-request calls, want one failure", len(fu.gotPRCalls))
+	}
+	a := fu.gotPRCalls[0]
+	if a.Outcome != "failed" || a.Category != category {
+		t.Fatalf("report = %s/%s, want failed/%s", a.Outcome, a.Category, category)
+	}
+	if a.ResumeKind != "" || a.HeadSHA != "" || a.BaseSHA != "" || a.Branch != "" ||
+		a.TreeSHA != "" || a.PRTitle != "" || a.PRBody != "" || a.ReviewObligation != nil {
+		t.Errorf("inspection report carries checkpoint data: kind=%q head=%s obligation=%t", a.ResumeKind, a.HeadSHA, a.ReviewObligation != nil)
+	}
+	client, bodies := shipPullRequestRecorder(t)
+	if _, err := client.ShipPullRequest(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	if len(*bodies) != 1 {
+		t.Fatalf("got %d POSTs, want one", len(*bodies))
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal((*bodies)[0], &body); err != nil {
+		t.Fatal(err)
+	}
+	var reason string
+	if err := json.Unmarshal(body["reason"], &reason); err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 3 || string(body["outcome"]) != `"failed"` || string(body["category"]) != fmt.Sprintf("%q", category) || reason != a.Reason {
+		t.Errorf("POST must contain only failed/%s and the original reason, got %d keys", category, len(body))
+	}
+	return reason
+}
+
+type failedGateWant struct {
+	category string
+	lead     string
+	summary  string
+	outcomes []string
+}
+
+// runChangedGate checks the shipped attempts against Git, independently of
+// the production head selectors. A no-op follow-up can recommit the fix.
+func runChangedGate(t *testing.T, repo string, fu *fakeUploader, invoker *fakeInvoker, want failedGateWant) ([]bundle.Line, string) {
+	t.Helper()
+	base := gitHead(t, repo)
+	if _, ok := refTarget(repo, inspectionRef); ok {
+		t.Fatal("fixture already has a verify pin")
+	}
+	implementEnv(t, "kuhlman-labs/fishhawk", "main")
+	invoker.mirrorWorkingTreeFrom = repo
+	withFakeInvoker(t, invoker)
+	fu.promptResp.VerifyScopedPrepass = "auto"
+	fu.promptResp.SupportsReviewObligationResume = true
+	fu.promptResp.StageAttempt = "attempt-1"
+	fp, fpr := &fakePusher{}, &fakePROpener{}
+	args := append(verifyFixRunArgs(repo, filepath.Join(t.TempDir(), "trace.jsonl.gz")), "--check-base-ref", base)
+	code, log := runGateWith(t, repo, fu, fp, fpr, args)
+	if code != exitFailure || fp.calls != 0 || fpr.gotArgs != nil || invoker.callIdx != 1+fu.promptResp.VerifyMaxIterations {
+		t.Fatalf("exit=%d push=%d open=%t invocations=%d", code, fp.calls, fpr.gotArgs != nil, invoker.callIdx)
+	}
+	var raw []bundle.Line
+	var heads []string
+	for i, call := range failedGateUploads(t, fu) {
+		m, events := failedGateBundle(t, call)
+		got := bundleVerifyRunHeads(t, events)
+		var runs, summaries []string
+		for _, ev := range events {
+			if ev.Kind != "verify_run" && ev.Kind != "verify_summary" {
+				continue
+			}
+			var p struct {
+				Head    string `json:"head_sha"`
+				Outcome string `json:"outcome"`
+			}
+			if err := json.Unmarshal(ev.Data, &p); err != nil {
+				t.Fatal(err)
+			}
+			if ev.Kind == "verify_summary" {
+				summaries = append(summaries, p.Outcome)
+			} else if p.Head != "" {
+				runs = append(runs, p.Outcome)
+			}
+		}
+		if len(got) < 2 || !slices.Equal(runs, want.outcomes) || !slices.Equal(summaries, []string{want.summary}) {
+			t.Fatalf("%s: heads=%v outcomes=%v summary=%v, want %v / %s", call.Variant, got, runs, summaries, want.outcomes, want.summary)
+		}
+		if i == 0 {
+			raw, heads = events, got
+		} else if !slices.Equal(got, heads) {
+			t.Fatalf("redacted heads %v differ from raw %v", got, heads)
+		}
+		if m.AgentFailed != (want.category == "A") {
+			t.Errorf("%s: agent_failed=%t for category %s", call.Variant, m.AgentFailed, want.category)
+		}
+		if want.category == "A" {
+			assertInspectionReason(t, m.AgentFailureReason, want.lead, got[len(got)-1])
+		}
+	}
+	first, last := heads[0], heads[len(heads)-1]
+	tree := func(sha string) string { return cprGit(t, repo, "rev-parse", sha+"^{tree}") }
+	lastTree := tree(last)
+	if first == base || last == base || tree(first) == lastTree ||
+		cprGit(t, repo, "show", first+":pkg/a/a.go") != "package a\n\n// agent change" ||
+		cprGit(t, repo, "show", last+":pkg/a/a.go") != strings.TrimSpace(fixedSource) {
+		t.Fatalf("want only the committed fix after the agent pass: base=%s heads=%v", base, heads)
+	}
+	for j := 1; j < len(heads); j++ {
+		if tree(heads[j]) != lastTree || (want.outcomes[j-1] == "passed" && heads[j-1] != heads[j]) {
+			t.Fatalf("scoped/full pair must judge the same fixed commit: %v", heads)
+		}
+	}
+	target, ok := refTarget(repo, inspectionRef)
+	if !ok || target != last {
+		t.Errorf("Git ref %s = %q, want final verify head %s (first %s)", inspectionRef, target, last, first)
+	}
+	if strings.Count(log, `"event":"verify_head_pinned"`) != 1 || strings.Contains(log, "verify_head_pin_skipped") ||
+		strings.Contains(log, "verify_head_pin_failed") || strings.Contains(log, "reverify_checkpoint_armed") {
+		t.Errorf("want one pin, no skip, failure or reverify_checkpoint_armed (target=%s)", target)
+	}
+	if want.category == "A" {
+		if len(fu.gotPRCalls) != 0 {
+			t.Errorf("category A sent %d /pull-request calls", len(fu.gotPRCalls))
+		}
+	} else {
+		assertInspectionReason(t, failedReportWithoutCheckpoint(t, fu, want.category), want.lead, last)
+	}
+	return raw, log
+}
+
+func TestRun_FixIterationEditThenVerifyFailureA_InspectionOnly(t *testing.T) {
+	for _, name := range []string{"standalone", "child"} {
+		t.Run(name, func(t *testing.T) {
+			repo := gateFailRepo(t)
+			cmd, calls := formVerifyCmd(t, noopPassOut, 0, noopInsideOut, 1)
+			fu := newFakeUploader(t)
+			fu.promptResp = gateFailPrompt(cmd, 1)
+			if name == "child" {
+				fu.promptResp.DecomposedFromRunID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+			}
+			invoker := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(idx int, _ agent.Invocation) {
+				if idx == 1 {
+					mustWrite(t, filepath.Join(repo, "pkg/a/a.go"), fixedSource)
+				}
+			}}
+			runChangedGate(t, repo, fu, invoker, failedGateWant{
+				category: "A", lead: "verify command", summary: "failed",
+				outcomes: []string{"failed", "passed", "failed"},
+			})
+			if got := readVerifyFormLog(t, calls); !slices.Equal(got, []string{"pkgs=[]", "pkgs=[pkg/a]", "pkgs=[]"}) {
+				t.Errorf("verify forms = %v, want full, pkg/a, full", got)
+			}
+		})
+	}
+}
+
+func TestRun_ChangedTreeWithReverifyVeto(t *testing.T) {
+	for _, name := range []string{"folded", "plumbing_after_red", "wait_expired"} {
+		t.Run(name, func(t *testing.T) {
+			pinAmendmentWatchInterval(t)
+			repo := gateFailRepo(t)
+			fu := newFakeUploader(t)
+			invoker := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(idx int, _ agent.Invocation) {
+				if idx == 1 {
+					mustWrite(t, filepath.Join(repo, "pkg/a/a.go"), fixedSource)
+					if name == "folded" {
+						fu.amendments = []upload.ScopeAmendment{{
+							ID: "amd-5596", RunID: verifyFixRunID, StageID: verifyFixStageID, Status: "approved",
+							Paths: []upload.ScopeAmendmentPath{{Path: "pkg/a/extra.go", Operation: "create"}},
+						}}
+						mustWrite(t, filepath.Join(repo, "pkg/a/extra.go"), "package a\n// granted\n")
+					}
+				}
+				if idx == 2 && name == "plumbing_after_red" {
+					mustWrite(t, filepath.Join(repo, "pkg/a/a.go"), fixedSource+"// uncommitted\n")
+				}
+			}}
+			if name == "folded" {
+				cmd, _ := formVerifyCmd(t, noopPassOut, 0, noopOutsideOut, 1)
+				fu.promptResp = gateFailPrompt(cmd, 2)
+				events, log := runChangedGate(t, repo, fu, invoker, failedGateWant{
+					category: "C", lead: outsideLead, summary: "failed",
+					outcomes: []string{"failed", "passed", "failed", "passed", "failed"},
+				})
+				heads := bundleVerifyRunHeads(t, events)
+				if !strings.Contains(log, "verify_fix_scope_refolded") || cprGit(t, repo, "show", heads[len(heads)-1]+":pkg/a/extra.go") != "package a\n// granted" {
+					t.Error("missing mid-fix grant or committed file")
+				}
+				return
+			}
+			cmd, _ := formVerifyCmd(t, noopInsideOut, 1, noopInsideOut, 1)
+			fu.promptResp = gateFailPrompt(cmd, 2)
+			if name == "plumbing_after_red" {
+				failCommitWIPFrom(t, 3)
+				runChangedGate(t, repo, fu, invoker, failedGateWant{
+					category: "C", lead: "verify_gate_skipped:", summary: "skipped",
+					outcomes: []string{"failed", "failed"},
+				})
+				if !strings.Contains(fu.gotPRCalls[0].Reason, "commit wip") {
+					t.Error("missing commit wip diagnosis")
+				}
+				return
+			}
+			fu.promptResp.SupportsAmendmentPark = true
+			invoker.cannedSeq = []agent.Result{{OK: true}, {OK: true}, {OK: false}}
+			invoker.errSeq = []error{nil, nil, agent.ErrAmendmentWaitExpired}
+			_, log := runChangedGate(t, repo, fu, invoker, failedGateWant{
+				category: "C", lead: "verify-fix: the fix re-invocation exceeded the sanctioned scope-amendment wait-poll bound", summary: "failed",
+				outcomes: []string{"failed", "failed"},
+			})
+			if !strings.Contains(log, "verify_fix_amendment_wait_expired") {
+				t.Error("missing wait-expired log")
+			}
+		})
+	}
+}
+
 // TestRun_FixIterationEditThenVerifyFailureC_ArmsNoCheckpoint reproduces the
 // #4190 review sequence: the first fix iteration EDITS a.go and CREATES fix.go,
 // a later no-op fix iteration turns the reproduced outside failure into
 // category C, so the last verify head carries both files while the trace's only
 // git_diff (re-emitted only on a passing stage) lists a.go alone. The reverify
 // consume ships no trace, so arming that head would publish fix.go with no
-// backend policy evaluation. Nothing is pinned and the C report carries no
+// backend policy evaluation. The inspection pin is local and the C report carries no
 // checkpoint: the next retry is an ordinary agent pass.
 func TestRun_FixIterationEditThenVerifyFailureC_ArmsNoCheckpoint(t *testing.T) {
 	repo := gateFailRepo(t)
-	baseSHA := gitHead(t, repo)
-	implementEnv(t, "kuhlman-labs/fishhawk", "main")
 	invoker := &fakeInvoker{
-		mirrorWorkingTreeFrom: repo,
-		canned:                agent.Result{OK: true},
+		canned: agent.Result{OK: true},
 		onInvoke: func(idx int, _ agent.Invocation) {
 			if idx == 1 { // the first fix iteration; idx 2 is a no-op
-				mustWrite(t, filepath.Join(repo, "pkg", "a", "a.go"), "package a\n\n// agent change\n// fix edit\n")
+				mustWrite(t, filepath.Join(repo, "pkg", "a", "a.go"), fixedSource)
 				mustWrite(t, filepath.Join(repo, "pkg", "a", "fix.go"), "package a\n\n// created by the fix agent\n")
 			}
 		},
 	}
-	withFakeInvoker(t, invoker)
 	cmd, _ := formVerifyCmd(t, noopPassOut, 0, noopOutsideOut, 1)
 	fu := newFakeUploader(t)
 	fu.promptResp = gateFailPrompt(cmd, 2)
 	fu.promptResp.ScopeFiles = append(fu.promptResp.ScopeFiles, upload.ScopeFile{Path: "pkg/a/fix.go", Operation: "create"})
-	bundlePath := filepath.Join(t.TempDir(), "trace.jsonl.gz")
-
-	code, log := runGateFail(t, repo, fu, append(verifyFixRunArgs(repo, bundlePath), "--check-base-ref", baseSHA))
-	if code != exitFailure {
-		t.Fatalf("run = %d, want exitFailure:\n%s", code, log)
+	events, log := runChangedGate(t, repo, fu, invoker, failedGateWant{
+		category: "C", lead: outsideLead, summary: "failed",
+		outcomes: []string{"failed", "passed", "failed", "passed", "failed"},
+	})
+	if !strings.Contains(log, "verify_fix_noop") || !strings.Contains(fu.gotPRCalls[0].Reason, "TestFlaky") {
+		t.Error("missing no-op or reproduced outside failure")
 	}
-
-	// Fixture preconditions: a fix iteration really changed the committed tree
-	// (the first head lacks fix.go, the last carries it) and the shipped git_diff
-	// never names fix.go.
-	events := readBundleEvents(t, bundlePath)
 	heads := bundleVerifyRunHeads(t, events)
-	if len(heads) < 2 {
-		t.Fatalf("fixture: want several verify_run heads, got %v:\n%s", heads, log)
-	}
 	first, last := heads[0], heads[len(heads)-1]
 	if err := exec.Command("git", "-C", repo, "cat-file", "-e", first+":pkg/a/fix.go").Run(); err == nil {
 		t.Fatalf("fixture: the first verify head %s already carries pkg/a/fix.go", first)
 	}
 	if err := exec.Command("git", "-C", repo, "cat-file", "-e", last+":pkg/a/fix.go").Run(); err != nil {
-		t.Fatalf("fixture: the last verify head %s lacks pkg/a/fix.go — no fix iteration edit landed:\n%s", last, log)
+		t.Fatalf("fixture: the last verify head %s lacks pkg/a/fix.go — no fix iteration edit landed", last)
 	}
 	sawDiff := false
 	for _, ev := range events {
 		if ev.Kind == "git_diff" {
 			sawDiff = true
 			if strings.Contains(string(ev.Data), "fix.go") {
-				t.Fatalf("fixture: a shipped git_diff names fix.go, so it is not the reproduced shape: %s", ev.Data)
+				t.Fatal("fixture: a shipped git_diff names fix.go")
 			}
 		}
 	}
 	if !sawDiff {
-		t.Fatalf("fixture: no git_diff shipped:\n%s", log)
+		t.Fatal("fixture: no git_diff shipped")
 	}
-
-	assertNoReverifyArmed(t, repo, fu, log, "tree_changed_after_agent_pass")
 }
 
 // singleShotInfraVerify is a verify command whose every run fails with the
@@ -568,7 +843,8 @@ func TestRun_NoFixIterationVerifyFailureC_ArmsCheckpoint(t *testing.T) {
 	fu := newFakeUploader(t)
 	fu.promptResp = gateFailPrompt(singleShotInfraVerify(t), 0)
 
-	code, log := runGateFail(t, repo, fu, verifyFixRunArgs(repo, filepath.Join(t.TempDir(), "trace.jsonl.gz")))
+	bundlePath := filepath.Join(t.TempDir(), "trace.jsonl.gz")
+	code, log := runGateFail(t, repo, fu, verifyFixRunArgs(repo, bundlePath))
 	if code != exitFailure {
 		t.Fatalf("run = %d, want exitFailure:\n%s", code, log)
 	}
@@ -583,7 +859,11 @@ func TestRun_NoFixIterationVerifyFailureC_ArmsCheckpoint(t *testing.T) {
 	if len(reports) != 1 {
 		t.Fatalf("failed /pull-request reports = %d, want exactly 1:\n%s", len(reports), log)
 	}
-	if got := reports[0]; got.Category != "C" || got.ResumeKind != resumeKindReverify || got.HeadSHA != pinned {
+	if pinned != lastBundleVerifyRunHead(t, readBundleEvents(t, bundlePath)) || !strings.Contains(log, `"event":"reverify_checkpoint_armed"`) {
+		t.Errorf("last verify head must be pinned and armed, got %s", pinned)
+	}
+	if got := reports[0]; got.Category != "C" || got.ResumeKind != resumeKindReverify || got.HeadSHA != pinned ||
+		got.BaseSHA != cprGit(t, repo, "rev-parse", pinned+"^") || got.Branch != "fishhawk/run-11111111/stage-22222222" || got.TreeSHA != "" {
 		t.Errorf("report = category %q resume_kind %q head %q, want C reverify at the pin %s:\n%s",
 			got.Category, got.ResumeKind, got.HeadSHA, pinned, log)
 	}
@@ -876,6 +1156,35 @@ func TestRun_HeldAgentFailureB_Reports(t *testing.T) {
 	}
 }
 
+func failDiffCoverageReset(t *testing.T, fu *fakeUploader) {
+	t.Helper()
+	fu.promptResp.DiffCoverage = &upload.DiffCoverageConfig{Command: "true", ReportPath: "coverage.lcov", MinNewLineCoverage: 80, BaseRef: "main"}
+	orig := diffCoverageGate
+	t.Cleanup(func() { diffCoverageGate = orig })
+	diffCoverageGate = func(context.Context, config, *upload.DiffCoverageConfig, string, string) (agent.Event, error) {
+		return agent.Event{Kind: "diff_coverage", Payload: json.RawMessage(`{"outcome":"measured"}`)}, errors.New("diff coverage: reset of the throwaway commit failed")
+	}
+}
+
+// A fatal coverage reset replaces the gate diagnosis after the failed gate
+// saved its head. The replacement must still end with the inspection ref.
+func TestRun_VerifyFailureDiffCoverageReplacement(t *testing.T) {
+	repo := gateFailRepo(t)
+	cmd, _ := formVerifyCmd(t, noopPassOut, 0, noopInsideOut, 1)
+	fu := newFakeUploader(t)
+	fu.promptResp = gateFailPrompt(cmd, 1)
+	failDiffCoverageReset(t, fu)
+	invoker := &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(idx int, _ agent.Invocation) {
+		if idx == 1 {
+			mustWrite(t, filepath.Join(repo, "pkg/a/a.go"), fixedSource)
+		}
+	}}
+	runChangedGate(t, repo, fu, invoker, failedGateWant{
+		category: "B", lead: "diff coverage: reset of the throwaway commit failed", summary: "failed",
+		outcomes: []string{"failed", "passed", "failed"},
+	})
+}
+
 // TestRun_HeldDiffCoverageDemotion_PinsAndReportsB (Y3): a passing verify
 // followed by the post-gate diff-coverage demotion (res.OK=false, B) still
 // pins before the trace and declares the pin; the held backstop reports B
@@ -883,13 +1192,8 @@ func TestRun_HeldAgentFailureB_Reports(t *testing.T) {
 func TestRun_HeldDiffCoverageDemotion_PinsAndReportsB(t *testing.T) {
 	repo := gateFailRepo(t)
 	fu := passingGate(t, repo)
-	fu.promptResp.DiffCoverage = &upload.DiffCoverageConfig{Command: "true", ReportPath: "coverage.lcov", MinNewLineCoverage: 80, BaseRef: "main"}
 	fu.traceStageState = "running"
-	orig := diffCoverageGate
-	t.Cleanup(func() { diffCoverageGate = orig })
-	diffCoverageGate = func(context.Context, config, *upload.DiffCoverageConfig, string, string) (agent.Event, error) {
-		return agent.Event{Kind: "diff_coverage", Payload: json.RawMessage(`{"outcome":"measured"}`)}, errors.New("diff coverage: reset of the throwaway commit failed")
-	}
+	failDiffCoverageReset(t, fu)
 	fp := &fakePusher{}
 
 	code, log := runGateWith(t, repo, fu, fp, &fakePROpener{}, verifyFixRunArgs(repo, filepath.Join(t.TempDir(), "trace.jsonl.gz")))
@@ -1253,28 +1557,30 @@ func TestRun_ManifestReasonRedactedBeforeTruncate(t *testing.T) {
 // before the trailing #4190 pin clause, which stays last.
 func TestManifestFailureReasons_KeepsInfraFlakeSignature(t *testing.T) {
 	filler := strings.Repeat("ok  \texample.com/m/pkg/x\t0.01s\n", (5<<20)/64)
-	clause := verifyHeadFailureSuffix(strings.Repeat("a", 40), checkpointVerifyRef(verifyFixRunID, verifyFixStageID))
-	full := `verify command "scripts/verify-change" still failing after 2 iteration(s):` + "\n" + filler +
-		"dial unix /var/run/docker.sock: connect: no such file or directory\n" + filler + clause
-	if !backendInfraFlakeSignature(full) {
-		t.Fatal("fixture: the full reason carries no backend-recognized signature")
-	}
-	if backendInfraFlakeSignature(upload.TruncateReason(full, upload.MaxFailureReportReasonBytes)) {
-		t.Fatal("fixture: the bare cut keeps the signature, so the marker is not what preserves it")
-	}
-	raw, redacted, _ := manifestFailureReasons(full)
-	for name, got := range map[string]string{"raw": raw, "redacted": redacted} {
-		if len(got) > upload.MaxFailureReportReasonBytes {
-			t.Errorf("%s: %d bytes, over the bound", name, len(got))
+	for _, lead := range []string{"; verified head ", "; inspection-only verify head "} {
+		clause := lead + strings.Repeat("a", 40) + " pinned at " + inspectionRef
+		full := `verify command "scripts/verify-change" still failing after 2 iteration(s):` + "\n" + filler +
+			"dial unix /var/run/docker.sock: connect: no such file or directory\n" + filler + clause
+		if !backendInfraFlakeSignature(full) {
+			t.Fatal("fixture: the full reason carries no backend-recognized signature")
 		}
-		if !strings.Contains(got, "verify_infra_flake_retry") || !backendInfraFlakeSignature(got) {
-			t.Errorf("%s: bounded reason lost the infra-flake classification", name)
+		if backendInfraFlakeSignature(upload.TruncateReason(full, upload.MaxFailureReportReasonBytes)) {
+			t.Fatal("fixture: the bare cut keeps the signature, so the marker is not what preserves it")
 		}
-		if !strings.HasSuffix(got, clause) {
-			t.Errorf("%s: the pin clause is no longer last: %.200q", name, got[len(got)-200:])
-		}
-		if !strings.HasPrefix(got, "verify command") {
-			t.Errorf("%s: lost the leading classification token", name)
+		raw, redacted, _ := manifestFailureReasons(full)
+		for name, got := range map[string]string{"raw": raw, "redacted": redacted} {
+			if len(got) > upload.MaxFailureReportReasonBytes {
+				t.Errorf("%s: %d bytes, over the bound", name, len(got))
+			}
+			if !strings.Contains(got, "verify_infra_flake_retry") || !backendInfraFlakeSignature(got) {
+				t.Errorf("%s: bounded reason lost the infra-flake classification", name)
+			}
+			if !strings.HasSuffix(got, manifestInfraFlakeMarker+clause) {
+				t.Errorf("%s: marker must precede the intact final %q clause", name, lead)
+			}
+			if !strings.HasPrefix(got, "verify command") {
+				t.Errorf("%s: lost the leading classification token", name)
+			}
 		}
 	}
 	// A reason that fits, or one with no signature, is untouched.

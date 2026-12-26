@@ -420,7 +420,7 @@ func TestFloor_IsConstantSizeUnderAdversarialInput(t *testing.T) {
 		{"html + separators", strings.Repeat("<&> ", 4096), "failed"},
 	}
 	for _, tc := range cases {
-		out, err := minimalRunStatusFrom(uuid.NewString(), tc.state, "implement", tc.state, tc.category, true, true, true, fixedBudget(8))
+		out, err := minimalRunStatusFrom(uuid.NewString(), tc.state, "implement", tc.state, tc.category, &NextActions{FixupWarning: strings.Repeat("w", fixupWarningCap-2)}, true, true, fixedBudget(8))
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -502,36 +502,10 @@ func TestImplementReviewsElidedIsClassifiedTierNever(t *testing.T) {
 // bandedElisions drives the whole matrix: every tier band from a generous
 // budget down to the floor, returning each band's emitted elisions.
 //
-// The 16 KiB band is inside the diagnosis-skeleton fit window (#3043). Adding
-// run.concerns.open_implement as an itemised skeleton omission (consistent with
-// its siblings run.concerns.open / by_state, since skeletonRunStatus never
-// copies Run.Concerns) grew the skeleton to a constant 12465 bytes, so it no
-// longer fit the 12 KiB band and its fit window shifted to [~12465, ~16383];
-// the three per-category grooming_apply_status elision entries (E54.77 /
-// #3232, T3) ride inside every skeleton measurement and grew it again to a
-// constant 13446 bytes, so the window moved to [~13446, ~17511] and the 13 KiB
-// band fell below its floor — hence 15 KiB. E45.83 / #3618 added
-// run.concerns.superseded_implement as a fourth itemised run.concerns omission,
-// growing the skeleton 13446 -> 13650 bytes; the T9 ceiling is unmoved (the T9
-// residue is a constant ~17512 bytes), so the window is now [~13650, ~17511]
-// and 15 KiB (15360) still sits INSIDE it — ~1.7 KiB above the floor (was
-// ~1.9 KiB) and ~2.1 KiB below the ceiling. The band is re-measured, not
-// relaxed: no assertion was weakened to restore green. #4758 classified
-// run.default_branch and run.default_branch_unresolved_reason as skeleton
-// rows, and the re-measured fit window moved to [15424, 17792) bytes (the
-// skeleton tier engages at a 15424-byte budget, T9 at 17792), so 15 KiB
-// (15360) fell to the floor tier — hence 16 KiB (16384), ~960 bytes above the
-// floor and ~1.4 KiB below the ceiling. Re-measured, not relaxed. #5710
-// (ADR-151 D5) classified run.all_stop and run.all_stop_unavailable as
-// skeleton rows, and the re-measured fit window moved to [16589, 18094) bytes
-// (the skeleton tier engages at a 16589-byte budget, T9 at 18094), so 16 KiB
-// (16384) fell to the floor tier — hence 17 KiB (17408), ~820 bytes above the
-// floor and ~690 bytes below the ceiling. Re-measured, not relaxed.
-// Without a band in that window no probe would engage the skeleton tier at all,
-// and the skeleton-ONLY next_actions.actions computed elision — which
-// TestElisions_ComputedCarryNoPointer requires — would vanish from the matrix.
-// TestElisions_SkeletonBandEngagesSkeletonTier pins that this band actually
-// engages the skeleton, so the coverage is restored, not merely the green.
+// The maximal fixture now fits the skeleton in [16763, 18156) bytes
+// (#5762). The 17 KiB probe must still cover next_actions.actions and
+// other per-field omissions. TestFixupAdvisoryResponseBudget also measures
+// both edges with a warning and an oversized route list.
 func bandedElisions(t *testing.T, runID string) map[int]*Elisions {
 	t.Helper()
 	out := map[int]*Elisions{}
@@ -555,18 +529,7 @@ func bandedElisions(t *testing.T, runID string) map[int]*Elisions {
 // pass by probing nothing. If a future field addition shifts the skeleton fit
 // window past the band, this fails LOUDLY (naming the tier it landed on and
 // the measured skeleton size to re-diagnose) instead of the coverage silently
-// evaporating — as it did when E54.77 / #3232's three grooming_apply_status
-// elision entries grew the skeleton from 12465 to 13446 bytes and the 13 KiB
-// band fell below the floor. E45.83 / #3618's run.concerns.superseded_implement
-// row grew it again, 13446 -> 13650 bytes, with the T9 ceiling unmoved. The
-// skeleton was then a constant 13650 bytes in a [~13650, ~17511] window. #4758's
-// run.default_branch / run.default_branch_unresolved_reason rows moved the
-// re-measured window to [15424, 17792) bytes, dropping 15 KiB (15360) to the
-// floor tier, so the band became 16 KiB (16384). #5710's run.all_stop /
-// run.all_stop_unavailable rows moved the re-measured window to
-// [16589, 18094) bytes, dropping 16 KiB to the floor tier, so the band is now
-// 17 KiB (17408): ~820 bytes above the floor and ~690 bytes below the T9
-// ceiling — inside, one band suffices.
+// evaporating when a new row grows the skeleton.
 func TestElisions_SkeletonBandEngagesSkeletonTier(t *testing.T) {
 	runID := uuid.NewString()
 	const band = 17 * 1024
@@ -579,7 +542,7 @@ func TestElisions_SkeletonBandEngagesSkeletonTier(t *testing.T) {
 	}
 	if bounded.Elisions.Tier != "skeleton" {
 		raw, _ := json.Marshal(bounded)
-		t.Fatalf("band %d engaged tier %q, want \"skeleton\"; the skeleton fit window shifted (measured fit window [16589, 18094) bytes, serialized here %dB) — re-pick the band inside the new window",
+		t.Fatalf("band %d engaged tier %q, want \"skeleton\"; the skeleton fit window shifted (measured fit window [16763, 18156) bytes, serialized here %dB) — re-pick the band inside the new window",
 			band, bounded.Elisions.Tier, len(raw))
 	}
 	found := false
@@ -1740,8 +1703,8 @@ func TestNextActionsSignature_SurvivesEveryTier(t *testing.T) {
 // retention.
 func TestElisions_SkeletonItemisesSupersededImplement(t *testing.T) {
 	runID := uuid.NewString()
-	// The skeleton band, inside the [16589, 18094) fit window re-measured for
-	// #5710 (see TestElisions_SkeletonBandEngagesSkeletonTier).
+	// The skeleton band, inside the [16763, 18156) fit window re-measured for
+	// #5762 (see TestElisions_SkeletonBandEngagesSkeletonTier).
 	const band = 17 * 1024
 	bounded, err := boundRunStatusOutput(maximalRunStatusOutput(runID), runID, fixedBudget(band))
 	if err != nil {
@@ -1907,4 +1870,256 @@ func TestBound_HeadOfLineWireMaxRefusalConverges(t *testing.T) {
 		}
 	}
 	t.Fatal("skeleton did not itemise run.merge_candidate_queue")
+}
+
+// TestFixupAdvisoryResponseBudget uses literal observations, independently
+// of the HTTP resolver and the run-status and post-stage readers.
+func TestFixupAdvisoryResponseBudget(t *testing.T) {
+	const runID = "e23f818a-3db1-427a-8c72-98c83ae78302"
+	const stageID = "aa5890ad-00ec-4d88-89cf-7d5c57b97276"
+	const warning = "WARNING — queued implement fix-up " + stageID + ", trigger 718 by operator-agent/campaign (convergent_concerns), 2 routed concerns and 1 other route. Dispatch may be needed. Pre-action observation. Fix-ups can move the head. Wait for settlement, refresh and verify the PR head, then reread gate-view for full routes before waiving, rebasing or approving."
+	const warningPath, routesPath = "next_actions.fixup_warning", "next_actions.fixup_routes"
+	first := fixupRoute{
+		StageID: stageID, StageType: "implement", StageState: "awaiting_host_dispatch", Phase: "queued", TriggerSequence: 718,
+		ActorKind: "agent", ActorSubject: "operator-agent/campaign", Delegated: "convergent_concerns",
+		ConcernIDs: []string{"f8d3b18a-5ef1-45f2-b9ed-d9d8073c561e", "247ee01d-5418-40e2-89d6-b3ea56d8efb1"},
+	}
+	second := fixupRoute{
+		StageID: "470b1b9a-2bbb-47aa-aff3-7730778b18cf", StageType: "implement", StageState: "running", Phase: "running",
+		TriggerSequence: 720, ActorKind: "user", ActorSubject: "github:operator", ConcernIDs: []string{},
+	}
+	t.Run("approval", func(t *testing.T) {
+		a := mergeRitualActions(naRun("running"), "review settled")[0]
+		pre := strings.ToLower(a.Precondition)
+		for _, part := range []string{
+			"reread fishhawk_get_gate_view", "fixup_warning", "fixup_routes", "queued or running", "move the head",
+			"wait", "settle", "refresh", "verify the pr head", "recheck the gate", "before approving",
+			"merge_candidate_verdict.head_sha", "except approval_dismissed", "undetermined[] is informational",
+		} {
+			_, rest, ok := strings.Cut(pre, part)
+			if !ok {
+				t.Fatalf("approve_pr checklist missing or out of order at %q. Check next_actions.go and mcpserver/README.md", part)
+			}
+			pre = rest
+		}
+	})
+	t.Run("classification", func(t *testing.T) {
+		if _, ok := skeletonRetainedPaths[warningPath]; !ok || mustPath(warningPath).Tier != tierNever {
+			t.Fatal("fixup_warning must be explicitly retained and tierNever")
+		}
+		if row := mustPath(routesPath); row.Tier != "T9" || row.Class != classComputed || row.Surfaces != nil {
+			t.Fatal("fixup_routes must be computed at T9 without a retrieval pointer. Check mcpserver/README.md")
+		}
+	})
+	t.Run("normal", func(t *testing.T) {
+		in := maximalRunStatusOutput(runID)
+		before := string(mustMarshal(t, in.NextActions))
+		foldFixupAdvisory(nil, warning, nil) // a failed fetch supplies no block
+		foldFixupAdvisory(in.NextActions, "", nil)
+		if string(mustMarshal(t, in.NextActions)) != before || strings.Contains(before, "fixup_warning") || strings.Contains(before, "fixup_routes") {
+			t.Fatal("an absent observation changed next_actions")
+		}
+		foldFixupAdvisory(in.NextActions, warning, []fixupRoute{first, second})
+		out, err := boundRunStatusOutput(in, runID, fixedBudget(marshalLen(t, in)))
+		if err != nil || out.Elisions != nil || out.NextActions == nil {
+			t.Fatalf("at-budget result lost next_actions or applied elisions: %v", err)
+		}
+		raw := string(mustMarshal(t, out.NextActions))
+		if !strings.HasPrefix(raw, `{"fixup_warning":`+string(mustMarshal(t, warning))+`,"fixup_routes":`) ||
+			!strings.Contains(raw, `"concern_ids":["f8d3b18a-5ef1-45f2-b9ed-d9d8073c561e","247ee01d-5418-40e2-89d6-b3ea56d8efb1"]`) ||
+			!strings.Contains(raw, `"concern_ids":[]`) || !reflect.DeepEqual(out.NextActions.FixupRoutes, []fixupRoute{first, second}) {
+			t.Fatal("expected warning first and full ordered routes with explicit ID-less pass")
+		}
+		if strings.Contains(string(mustMarshal(t, fixupRoute{Phase: "unknown"})), "concern_ids") {
+			t.Fatal("unknown membership must omit concern_ids")
+		}
+		out.NextActions.FixupWarning, out.NextActions.FixupRoutes = "", nil
+		if string(mustMarshal(t, out.NextActions)) != before {
+			t.Fatal("decorator changed classification, actions or signature")
+		}
+	})
+
+	// Start afresh for every budget. T7 caps failure reasons in the stage slice.
+	bound := func(t *testing.T, budget responseBudget, message string, routes []fixupRoute) GetRunStatusOutput {
+		t.Helper()
+		in := maximalRunStatusOutput(runID)
+		foldFixupAdvisory(in.NextActions, message, routes)
+		out, err := boundRunStatusOutput(in, runID, budget)
+		if err != nil || out.Elisions == nil || out.Elisions.Budget != budget.bytes || out.Elisions.BudgetSource != string(budget.source) {
+			t.Fatalf("missing or incorrect budget metadata for %+v: %v", budget, err)
+		}
+		if n := marshalLen(t, out); n > budget.bytes {
+			t.Fatalf("final JSON including %s ledger is %d bytes, limit %d", out.Elisions.Tier, n, budget.bytes)
+		}
+		if out.NextActions == nil || out.NextActions.FixupWarning != message || len(out.NextActions.FixupRoutes) != 0 {
+			t.Fatalf("%s lost warning or retained routes", out.Elisions.Tier)
+		}
+		if !out.Run.ParentRunIDRedacted || !out.Run.DecomposedFromRedacted || out.Run.ID != runID || out.Run.State != "failed" ||
+			len(out.Stages) == 0 || out.Stages[0].Type != "implement" || out.Stages[0].State != "failed" ||
+			out.Stages[0].FailureCategory == nil || *out.Stages[0].FailureCategory != "category_a" {
+			t.Fatal("lost redacted lineage or failure diagnosis")
+		}
+		return out
+	}
+	huge := second
+	for i := range 1200 {
+		huge.ConcernIDs = append(huge.ConcernIDs, fmt.Sprintf("fd83623c-89ad-487c-9341-%012d", i))
+	}
+	routes := []fixupRoute{first, huge}
+	for _, tc := range []struct {
+		name, message string
+		routes        []fixupRoute
+	}{
+		{"no_observation", "", nil},
+		{"warning_only", "WARNING — Fix-up evidence incomplete. Check status and recovery.", nil},
+		{"large_routes", warning, routes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const band = 17 * 1024
+			sk := bound(t, fixedBudget(band), tc.message, tc.routes)
+			t9 := bound(t, fixedBudget(19000), tc.message, tc.routes)
+			if sk.Elisions.Tier != "skeleton" || t9.Elisions.Tier != "T9" {
+				t.Fatalf("want skeleton and T9, got %s and %s", sk.Elisions.Tier, t9.Elisions.Tier)
+			}
+			low, high := marshalLen(t, sk), marshalLen(t, t9)
+			t.Logf("skeleton window [%d, %d)", low, high)
+			if band <= low || band >= high {
+				t.Fatal("17 KiB must be strictly inside the skeleton window")
+			}
+			for _, edge := range []struct {
+				n    int
+				tier string
+			}{{low - 1, "floor"}, {low, "skeleton"}, {high - 1, "skeleton"}, {high, "T9"}} {
+				if got := bound(t, fixedBudget(edge.n), tc.message, tc.routes).Elisions.Tier; got != edge.tier {
+					t.Errorf("at %d bytes got %s, want %s", edge.n, got, edge.tier)
+				}
+			}
+			for _, out := range []GetRunStatusOutput{t9, sk} {
+				el := out.Elisions
+				counts := map[string]int{}
+				for _, f := range el.Fields {
+					counts[f.Field]++
+					switch f.Field {
+					case routesPath:
+						if f.Class != "computed" || f.Pointer != "" || (el.Tier == "T9" && f.OmittedCount != len(tc.routes)) {
+							t.Errorf("wrong route elision: %+v", f)
+						}
+					case "run.concerns.items":
+						if f.Class != "stored" || f.Pointer != pointerGateView(runID).String() {
+							t.Errorf("lost stored gate retrieval: %+v", f)
+						}
+					}
+				}
+				if counts[warningPath] != 0 || counts["run.concerns.items"] != 1 || counts["next_actions.actions"] != 1 {
+					t.Errorf("false warning omission or missing concern/action entry at %s", el.Tier)
+				}
+				if el.Tier == "T9" {
+					if counts[routesPath] != min(1, len(tc.routes)) || out.NextActions.Signature == nil || len(out.NextActions.Actions) != nextActionsTierCap {
+						t.Fatal("T9 must elide only present routes once and preserve the signature and action cap")
+					}
+					continue
+				}
+				// Skeleton itemisation includes every classified omission,
+				// even fields absent before T1, unlike the ordinary tiers.
+				for _, row := range runStatusPathTable {
+					_, kept := skeletonRetainedPaths[row.Path]
+					want := 0
+					if row.Tier != tierNever && !kept {
+						want = 1
+					}
+					if counts[row.Path] != want {
+						t.Errorf("skeleton has %d entries for %s, want %d", counts[row.Path], row.Path, want)
+					}
+				}
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, source string
+		budget       responseBudget
+	}{
+		{"floor", "default", fixedBudget(4096)},
+		{"configured", "configured", resolveResponseBudget(nil, envFuncFromMap(map[string]string{mcpResponseBudgetEnvVar: "4096"}))},
+		{"advertised", "advertised", resolveResponseBudget(extCaps(float64(4096)), noEnv)},
+		{"below_floor", "advertised_below_floor", resolveResponseBudget(extCaps(float64(2048)), noEnv)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := bound(t, tc.budget, warning, routes)
+			el := out.Elisions
+			if el.Tier != "floor" || el.BudgetSource != tc.source || el.Budget != 4096 || len(el.Fields) != 2 ||
+				out.NextActions.State != floorNextActionsState || len(out.NextActions.Actions) != 0 {
+				t.Fatalf("lost floor contract at %s", tc.name)
+			}
+			stored, computed := el.Fields[0], el.Fields[1]
+			if !stored.Aggregate || stored.Class != "stored" || stored.Pointer != strings.Join(floorStoredSurfaceUnion(runID), "; ") ||
+				!computed.Aggregate || computed.Class != "computed" || computed.Pointer != "" || !strings.Contains(computed.Reason, warningPath) {
+				t.Fatal("floor must explain retained warning and preserve both aggregates")
+			}
+			again := bound(t, tc.budget, warning, routes)
+			if string(mustMarshal(t, out)) != string(mustMarshal(t, again)) {
+				t.Fatal("floor is not deterministic")
+			}
+		})
+	}
+	t.Run("escaped", func(t *testing.T) {
+		r := first
+		r.ActorSubject = strings.Repeat("<会", 1024)
+		r.Delegated = strings.Repeat("&>", 1024)
+		r.TriggerSequence = 9223372036854775807
+		// Raw bytes fit the warning cap, encoded bytes do not.
+		long := "WARNING — " + strings.Repeat("<", 800)
+		var na NextActions
+		foldFixupAdvisory(&na, long, []fixupRoute{r, huge})
+		got := na.FixupWarning
+		if !utf8.ValidString(got) || marshalLen(t, got) > fixupWarningCap || strings.ContainsAny(got, "\r\n") {
+			t.Fatal("escaped warning exceeds encoded cap or is invalid")
+		}
+		for _, part := range []string{
+			"queued implement fix-up " + stageID, "trigger 9223372036854775807", "by <会", "(&>", "2 routed concerns",
+			"1 other route.", "Wait for settlement", "refresh and verify the PR head", "reread fishhawk_get_gate_view",
+		} {
+			if !strings.Contains(got, part) {
+				t.Errorf("shortened warning lacks %q", part)
+			}
+		}
+		if !reflect.DeepEqual(na.FixupRoutes, []fixupRoute{r, huge}) {
+			t.Fatal("warning cap changed the detailed routes")
+		}
+		// Bypass the decorator so an initially under-budget literal still
+		// has to apply the encoded warning cap before its first measurement.
+		in := GetRunStatusOutput{NextActions: &NextActions{FixupWarning: long, FixupRoutes: []fixupRoute{r, huge}}}
+		out, err := boundRunStatusOutput(in, runID, fixedBudget(1<<20))
+		if err != nil || out.Elisions != nil || out.NextActions.FixupWarning != got || in.NextActions.FixupWarning != long {
+			t.Fatal("first measurement did not bound the warning on a copy")
+		}
+		floor, err := minimalRunStatus(in, runID, fixedBudget(4096))
+		if err != nil || floor.NextActions == nil || floor.NextActions.FixupWarning != got || marshalLen(t, floor) > 4096 {
+			t.Fatal("direct floor lost the compact warning")
+		}
+		in = maximalRunStatusOutput(runID)
+		in.NextActions.FixupWarning, in.NextActions.FixupRoutes = long, []fixupRoute{r, huge}
+		out, err = boundRunStatusOutput(in, runID, fixedBudget(4096))
+		if err != nil || out.Elisions.Tier != "floor" || out.NextActions.FixupWarning != got || marshalLen(t, out) > 4096 {
+			t.Fatal("escaped caution lost after dropping detailed routes at the floor")
+		}
+	})
+	t.Run("oversized_labels", func(t *testing.T) {
+		long := strings.Repeat("&", 4096)
+		for _, r := range []fixupRoute{{Phase: long, StageID: stageID}, {Phase: "unknown", StageID: long}} {
+			if got := boundedFixupWarning(long, []fixupRoute{r}); marshalLen(t, got) > fixupWarningCap {
+				t.Fatal("oversized phase or stage label exceeded the encoded warning cap")
+			}
+		}
+	})
+	t.Run("incomplete", func(t *testing.T) {
+		long := strings.Repeat("x", 1024)
+		for _, partial := range [][]fixupRoute{nil, {{StageID: stageID, Phase: "unknown"}}} {
+			got := boundedFixupWarning(long, partial)
+			if !strings.Contains(got, "Check status and recovery") || !strings.Contains(got, "reread fishhawk_get_gate_view") ||
+				strings.Contains(got, "trigger") || strings.Contains(got, "routed concerns") || strings.Contains(got, " by ") || strings.Contains(got, "()") || strings.Contains(got, "other routes") ||
+				(len(partial) == 0 && !strings.Contains(got, "incomplete")) || (len(partial) > 0 && !strings.Contains(got, stageID)) {
+				t.Fatalf("incorrect partial observation: %q", got)
+			}
+		}
+	})
 }

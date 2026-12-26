@@ -1,8 +1,8 @@
 # Fishhawk operator runbook
 
 You are the operator of a Fishhawk run. The agent proposes work and writes
-the code; you decide at every gate and own all version-control actions
-(approve the PR, then `fishhawk_merge_run`). This runbook is the in-band counterpart to
+the code. You decide at every gate and own all version-control actions,
+including PR review and merge. This runbook is the in-band counterpart to
 the operator-role contract (ADR-040): read it when you are driving a run
 without prior operator memory.
 
@@ -69,8 +69,10 @@ One issue → one run → one PR.
    healthy. `stage_deadline_exceeded` means the stage's per-attempt agent budget
    is spent while it is still unsettled, so check `fishhawk_get_run_status`
    instead of re-arming blindly.
-5. **`fishhawk_await_review`** — block until the implement review reaches a
-   terminal verdict. Re-poll `fishhawk_get_run_status` if it times out; that
+5. **`fishhawk_await_review`** — wait for the implement review verdict. If this
+   or an audit wait returns `amendment_pending`, use the supplied decision
+   on the filing run and re-arm the original wait. A decision leaves review
+   eligibility unchanged. Re-poll `fishhawk_get_run_status` if it times out; that
    poll is the authoritative path to a terminal status. Once the review
    settles, read the gate with **`fishhawk_get_gate_view`** (see below) to
    decide fix-up vs merge — one call carrying the full concern notes.
@@ -87,7 +89,10 @@ One issue → one run → one PR.
    keep-alive and also raises the cap. Without either the cap stays 600s and the
    resumable re-arm contract is unchanged. The same `long_wait` opt-in and
    `heartbeat`/`timeout_cap_seconds` fields apply to `fishhawk_await_audit`.
-6. **Approve the PR, then `fishhawk_merge_run`.** Approve the PR with an
+6. **Check the gate again.** Reread `fishhawk_get_gate_view` for
+   `fixup_warning` and `fixup_routes`. Queued or running fix-ups can move the
+   head. Wait for any fix-up to settle, refresh and verify the PR head, then
+   recheck the gate. Approve the PR with an
    operator verdict (`gh pr review --approve`, under your own GitHub identity —
    App-identity approval is deferred to E39) before every merge — no
    exceptions. Then call **`fishhawk_merge_run`**: one verb records your merge
@@ -131,6 +136,22 @@ to re-litigate. If `history_incomplete` is true, `history_gaps` names which audi
 join failed — the concerns are still complete; only the cross-references may be
 missing. This surface applies none of the compaction levers, so the notes are
 never truncated.
+
+Check `fixup_warning` and `fixup_routes` across the run, even with a stage
+filter or empty merge blockers. Match a concern's `routed_by` to the route by
+both `stage_id` and `trigger_sequence` to see who triggered the pass, any
+delegated rule and the original ordered concern IDs. A displayed
+`addressed_pending` can differ from `stored_state`. A superseded row can
+remain settled with separate pending `routing_state`. Neither proves delivery.
+A queued stage may still need dispatch. For a stopped pass or incomplete
+evidence, check status and recovery before acting.
+
+Before waiving or rebasing, wait for settlement, refresh and verify the PR
+head and reread the gate. A write warning describes the pre-action sample.
+The merge tool carries its initial observation through retries. Either can
+go stale. These warnings change no permissions and prevent no races. Use
+paired server and MCP versions. A legacy server may omit the warning and
+the advice before `details.next_step` in a yielded queue promotion error.
 
 ### Plan gate: approve, revise or reject
 
@@ -301,7 +322,9 @@ state `awaiting_host_dispatch` ([#1912](https://github.com/kuhlman-labs/fishhawk
 the parked-for-host-spawn state; the backend cannot spawn the host-local runner)
 but does **not** spawn the runner itself. It returns no `log_path`, and the
 "github_actions auto-dispatches / nothing to run" next-action hint is **false**
-for local drive. After a fixup, dispatch the parked stage: either call
+for local drive. First confirm a fresh eligible local park with no competing
+work. If the stage is already dispatched, inspect it as described below.
+For an eligible park, either call
 `fishhawk_dispatch_stage` (implement) by hand, or let **`fishhawk_drive_run`
 auto-dispatch it** — the driver now treats `awaiting_host_dispatch` as
 host-spawnable and dispatches a parked implement with no manual handoff (#1912).
@@ -442,11 +465,9 @@ Distinct from `fishhawk_retry_stage`, which re-opens **one** stage and hands it
 to the orchestrator: reach for **retry** when you want a single stage re-run
 immediately; reach for **revive** when a run has flipped terminal and you want a
 safe **batch** re-park (especially while sibling reviews are still settling).
-Note the runner-kind asymmetry ([#3624](https://github.com/kuhlman-labs/fishhawk/issues/3624)):
-retry auto-dispatches only for `runner_kind` **github_actions / gitlab_ci**; on
-`runner_kind local` the orchestrator has no channel to a host-spawned runner
-(ADR-024), so a retried stage normally parks at `awaiting_host_dispatch` and you
-dispatch it yourself — see the retry outcome table below.
+A retry can dispatch hosted work even with an unresolved local hint.
+A locked local run normally parks at `awaiting_host_dispatch`. Follow the
+observed state in the retry outcome table below.
 Each re-park consumes that stage's per-stage retry budget exactly like a retry —
 revive is a batch retry-shaped re-open, not a budget bypass. Revive is
 **operator-token only** (`write:stages` or `write:retries`); a run-bound agent
@@ -471,46 +492,60 @@ dispatch.
 
 ### Stage stranded in `dispatched`/`running` (`fishhawk_reap_stage`)
 
-A stage can end up in `dispatched` or `running` with **no live runner**: the
-runner exited without settling and the reaper's own `/reap-failure` POST
-exhausted its bounded retry, or `run_children`'s spawn-error compensation failed
-to reach that endpoint. The tell is a stage that never advances while
-`fishhawk_get_run_status` keeps reporting it in-flight, and **four verbs refusing
-it**:
+**Check `fishhawk_get_run_status` first.** Plan, implement and acceptance
+all show wait status `pending` for raw state `dispatched`. This records an
+attempt. A runner might still launch, be running elsewhere or have exited
+before fetching its prompt. A timeout, including a gate timeout, does not
+establish abandonment.
 
-- `fishhawk_retry_stage` — admits only a `failed` stage.
-- `fishhawk_revive_run` — admits only a terminal-`failed` run.
-- `fishhawk_fixup_stage` — the stage is not in a fix-up-able state.
-- `fishhawk_dispatch_stage` / `fishhawk_run_stage` — the sibling-in-flight guard
-  refuses a `running` target.
+1. Inspect `GET /v0/runs/{run_id}` and `GET /v0/runs/{run_id}/stages`.
+   Compare `runner_kind` and `runner_kind_resolved`, stage timestamps, slot
+   holder and waiter. Check the original host, `log_path`, active sessions
+   and hosted jobs independently. A local hint can still lead to hosted
+   submission after a human approval. Even a resolved local lock can follow
+   that submission.
+2. Wait with `fishhawk_await_stage` while activity is possible. A queued
+   `awaiting_host_dispatch` stage with a live waiter holds the wait. With
+   no live waiter the wait releases for reinspection. A 409
+   `concurrency_slot_queued` starts no immediate runner. The waiter can
+   launch after admission. A received 500 may follow committed admission.
+   If the waiter's next poll returns `transitioned=false` without prior
+   transport loss it exits without launching, even with its own nonce.
+   Verify whether the slot is still held. Escalate unclear ownership,
+   routing or liveness and any lingering hold.
+3. **Never replay a raw marker.** Manual launch refuses a failed stage-list
+   refresh, a missing target or a dispatched target. Ordinary launch needs
+   HTTP 200 and `transitioned=true`. A lost reply or Start error can leave
+   a dispatched stage with no runner. A submitted failure report does not
+   guarantee a state change or release. Older sessions and raw clients can
+   still act on false or confirm local routing over outstanding hosted work.
+   Coordinate spawning sessions. Stale recovery cannot fence cross-host or
+   delayed launches ([#6234](https://github.com/kuhlman-labs/fishhawk/issues/6234)).
+4. Consider `fishhawk_reap_stage` only with independent evidence of a
+   stable, quiescent abandoned attempt in `dispatched` or `running`. Do not
+   race a launch. The verb refuses a detected live local runner, a stable
+   `pending` stage and observed protected parks. It rechecks and pins
+   `expected_state` when observed. Unknown liveness can still proceed and
+   two unreadable stage reads can leave the report unpinned. Stop if the
+   evidence is incomplete.
+5. Refresh after a race, error or `transitioned=false`. A no-op establishes
+   no category. A recovered fix-up returns `succeeded` or `awaiting_approval`.
+   Read `fishhawk_get_gate_view` and follow the restored review gate. Only
+   after a confirmed eligible category C failure consider `fishhawk_retry_stage`.
+   Category B records a policy failure. Ordinary retry refuses it with
+   `422 retry_not_applicable`. The operator-only override requires
+   `POST /v0/stages/{stage_id}/retry` with `{"override":true,"reason":"…"}`.
+6. Check the run, stage and slot again even on handoff error. Hosted work
+   may already be dispatched. There is no guaranteed return to a park.
+   Dispatch only a fresh eligible local park without competing work,
+   with all stops cleared. Inspect dispatched attempts even after release.
 
-**Recovery: `fishhawk_reap_stage(run_id, stage_id, category:"C")` →
-`fishhawk_retry_stage` → re-dispatch** (`fishhawk_dispatch_stage` /
-`fishhawk_run_stage`, or `fishhawk_run_children` for a decomposition child). The
-reap reports the stage `failed`/category-C — the retryable infrastructure class —
-which is exactly the state `fishhawk_retry_stage` admits. Keep the default: the
-endpoint also accepts `category:"B"`, but B (constraint/policy) is NOT retryable,
-so a B reap lands a stage `fishhawk_retry_stage` refuses with `422
-retry_not_applicable` and re-opening then needs the operator-only category-B
-override (`POST /v0/stages/{stage_id}/retry` with `{"override":true,"reason":"…"}`).
-The verb's `next_step` tells you which of the two you got. The server refuses the
-five protected PARK states (`awaiting_children`, `awaiting_approval`,
-`awaiting_input`, `awaiting_scope_decision`, `awaiting_host_dispatch`), so this
-can never destroy a live park; if you get that refusal, the stage is parked and
-needs the park's own verb, not a reap.
-
-For a `runner_kind:local` run the verb probes this host and **refuses** if a
-runner is still alive — wait for it to settle instead. For a
-`github_actions` / `gitlab_ci` run it reports `runner_liveness:"unknown"` with a
-warning: a host-local process probe says nothing about a remote runner, so
-confirm on the CI side before reaping.
-
-It also re-reads the stage state and re-probes immediately before the POST, and
-refuses if the stage moved (`"it moved from ... to ..."`) or a runner appeared in
-between — a concurrent dispatch racing the reap. On that refusal, re-read the
-stage with `fishhawk_get_run_status` and re-invoke only if it is still stranded.
-That check narrows the race but does not eliminate it: **do not run a dispatch
-of the same stage concurrently with a reap of it.**
+After human approval on a review-first top-level run with an unresolved
+`local` hint, a missing GitHub client or installation can leave the agent
+stage `dispatched` without submitting a job. Retry can repeat this outcome.
+Both manual tools refuse it. After independently ruling out competing work,
+`fishhawk_drive_run` can recover via #1955 once the attempt is older than
+10 minutes and the local probe finds no runner.
 
 **Do NOT reach for `fishhawk_cancel_run` here — on a decomposition child it
 wedges the parent permanently.** `fishhawk_consolidate_slices` requires every
@@ -587,28 +622,22 @@ The contract is in `backend/internal/server/docs/dispatch.md`.
 
 ### What a retry actually reaches (`fishhawk_retry_stage`, [E45.89 / #3624](https://github.com/kuhlman-labs/fishhawk/issues/3624))
 
-`fishhawk_retry_stage` **never spawns a runner.** It re-opens the stage and hands
-it to the orchestrator; what that reaches depends on the run's execution channel,
-so the re-dispatch step above is **conditional, not automatic**:
+`fishhawk_retry_stage` **never spawns a runner.** The orchestrator can
+dispatch hosted work. Check `fishhawk_get_run_status` and inspect the run,
+stage and slot even after a handoff error.
 
-| `runner_kind` | post-retry `stage.state` | what you do next |
-|---|---|---|
-| `github_actions` / `gitlab_ci` | `dispatched` | nothing — the orchestrator fired a fresh `workflow_dispatch`; poll it |
-| `local` | `awaiting_host_dispatch` | **dispatch it**: `fishhawk_dispatch_stage` / `fishhawk_run_stage`, or `fishhawk_run_children` for a decomposition child |
-| any | `pending` | **dispatch it** — the orchestrator handoff was absent or errored (the backend logs and deliberately does not fail the retry), so the stage is equally un-driven |
-| any | `awaiting_approval` | **approve it, do not dispatch** — a category-D SLA-timeout gate re-open |
-| any | `awaiting_children` | **do not dispatch** — a decomposed-parent restore; the fan-in sweeper and `fishhawk_consolidate_slices` re-engage |
+| Observed `stage.state` | What to do next |
+|---|---|
+| `dispatched` | Poll and inspect ownership, including `github_actions` or `gitlab_ci` jobs |
+| `awaiting_host_dispatch` | Verify local eligibility and no competing work before `fishhawk_dispatch_stage` or `fishhawk_run_stage` |
+| `pending` | Check the handoff, routing, gates and waiter before considering the same local actions |
+| `awaiting_approval` | Follow the reopened approval gate |
+| `awaiting_children` | Follow the fan-in sweeper and `fishhawk_consolidate_slices` |
 
-A local retry does **not** always land at `awaiting_host_dispatch` — every row
-above is reachable — so **dispatch only on `awaiting_host_dispatch` (or
-`pending`)** and read the returned `stage.state` for anything else. You do not
-have to derive the row: the response carries **`parked`** (true exactly when
-nothing is driving the re-opened stage) and **`next_step`** (the follow-on call
-pre-filled, absent when the orchestrator genuinely dispatched, when the stage
-re-opened at a gate, or when the state is unrecognised). A `warnings` entry means
-the run row could not be read, so the decomposition-child check was skipped and
-`next_step` names `fishhawk_dispatch_stage` — prefer `fishhawk_run_children` if
-the stage belongs to a decomposed child.
+`parked` flags the two possible host parks. Treat `next_step` as a candidate
+until you have verified the current state. If a run read failed the child
+check was skipped. Resolve parentage first. For a decomposition child use
+`fishhawk_run_children` on the parent.
 
 Before retrying a failed implement stage, read any checkpoint ref its
 `failure_reason` names (also the `inspect_checkpoint_ref` `next_actions` entry's
@@ -624,9 +653,8 @@ parks in `awaiting_children` and its child slices own it. Do **NOT**
 `fishhawk_dispatch_stage` / `fishhawk_run_stage` the parent's implement stage:
 since [PR #1902](https://github.com/kuhlman-labs/fishhawk/pull/1902)
 `guardSiblingStageInFlight` **refuses** an `awaiting_children` target and its error
-names the correct verbs — a spawned runner would `409 stage_not_runnable` and the
-detached reaper's failure report would destroy the park (`awaiting_children →
-failed` is a legal sweeper edge). Drive the native path instead:
+names the correct verbs. A prompt fetch would fail with `409 stage_not_runnable`.
+The reap endpoint also protects this park. Follow the native path.
 
 1. **Approve the parent plan** as usual.
 2. **`fishhawk_run_children` (parent run_id)** — discovers the children from the
@@ -634,7 +662,11 @@ failed` is a legal sweeper edge). Drive the native path instead:
    topological **waves**, and provisions a per-child isolated worktree. A wave-1
    child bases on the wave-0 integration commit, so a producer→consumer slice pair
    typechecks against the already-integrated symbol. Re-invocation is idempotent
-   (in-flight and terminal children are reported as-is, only pending ones spawn).
+   (dispatched, running and terminal children are left alone). A false marker
+   neither launches nor compensates. If zero launches include dispatched child
+   IDs, inspect them sequentially using the procedure above. Never cancel
+   siblings. Recheck the stage and slot after either a submitted or a failed
+   spawn-error report.
 3. **Let the fan-in settle, then read `fishhawk_get_run_status` (parent
    run_id).** The server's event-driven fan-in normally merges each slice branch
    onto the consolidated branch, opens the consolidated PR and settles the
@@ -653,7 +685,7 @@ failed` is a legal sweeper edge). Drive the native path instead:
    it.** On a local runner, when the parent's implement stage reads `pending` or
    `awaiting_host_dispatch` after the fan-in, the server re-opened it for the
    fan-in verify-only pass (an unverified consolidated head and a declared verify
-   command; no agent runs). Nothing dispatches it on its own: dispatch it with
+   command; no agent runs). After confirming an eligible local park with no competing work, use
    `fishhawk_dispatch_stage` (or let `fishhawk_drive_run` do it) and await it
    before the consolidated review. A failed pass means the verify command is red
    on the integrated tree — read `fishhawk_get_gate_view`.
@@ -689,23 +721,25 @@ implement parks there and the driver treats it as host-spawnable). This
 **supersedes** the pre-#1912 manual handoff for the parked implement — that
 hand-dispatch is retired.
 
-It **stops** and returns on the first genuine decision, and every stop is
-resumable:
+Read the stop reason before resuming.
 
 - `decision_required:<state>` — an operator gate (a plan gate without
   `may_approve`, a split reviewer verdict, or a pending scope amendment).
 - `paged:<event>` — a paged disposition you arbitrate.
-- `dispatched_stale` — past the liveness threshold the driver **probes host
-  runner liveness itself** ([#1955](https://github.com/kuhlman-labs/fishhawk/issues/1955),
-  building on [#1924](https://github.com/kuhlman-labs/fishhawk/issues/1924)/[#1927](https://github.com/kuhlman-labs/fishhawk/issues/1927)):
-  a **dead** runner (no process matching the stage's `--stage-id`) is
-  **auto-recovered** — re-dispatched with **no operator action**. This stop now
-  fires **only when the probe is ambiguous** — a live-but-unregistered process,
-  or no `pgrep` on the host — and THAT is when you `pgrep -f fishhawk-runner`
-  (and read the dispatch `log_path`) by hand before re-dispatching.
+- `host_dispatch_failed` — an ordinary marker failed or did not grant a
+  fresh admission. No direct launch. Inspect the run, stage and slot.
+- `awaiting_concurrency_slot` — wait with `fishhawk_await_stage`. A waiter
+  that held the stage during selection may have exited. Check ownership.
+- `dispatched_stale` — past the liveness threshold the driver probes the
+  local host for the stage's `--stage-id`. A live or unknown probe stops
+  for inspection. Follow the procedure above. Fresh or undated attempts
+  are polled. The [#1955](https://github.com/kuhlman-labs/fishhawk/issues/1955)
+  exception allows a stale launch after a negative local probe and a
+  successful marker, even on false without a waiter. A local non-match
+  cannot exclude remote or delayed launches.
 
-**Every stop is resumable by re-invoking with the SAME `run_id`.** `max_minutes`
-clamps to **[1,240]** (default **60**); a timeout is itself a resumable stop.
+Once safe to resume, re-invoke with the same `run_id`. `max_minutes`
+clamps to **[1,240]** (default **60**).
 
 **An error mid-drive is a state signal, not a stop condition** (#5214).
 When the driver, or any verb you call between drives, returns an error or a 409
@@ -1159,9 +1193,9 @@ supersede the deferral and page.
 
 **LOCAL-runner re-open rule.** An auto-routed re-open (`fixup_dispatched` or
 `retry_dispatched`) re-opens the stage server-side but **never spawns the local
-runner** — the same rule as local-drive fixup above, generalized. You MUST
-`fishhawk_dispatch_stage` the re-opened stage explicitly: the **implement** stage
-after `fixup_dispatched`, the **acceptance** stage after `retry_dispatched`.
+runner**. Check the **implement** stage after `fixup_dispatched` and the
+**acceptance** stage after `retry_dispatched`. Use `fishhawk_dispatch_stage`
+only for a fresh eligible local park with no competing work.
 `next_actions` surfaces this as the `acceptance_triage_rerouting` state; on the
 next snapshot the re-opened stage's own dispatch arm serves the move.
 
@@ -1298,8 +1332,11 @@ other arms still apply: merge with a follow-up issue, or start a fresh run.
 The judgement half of step 6. The tool descriptions carry the mechanics; this
 is what to weigh before and around the merge.
 
-**Pre-approval checklist.** Read `fishhawk_get_gate_view` first and confirm,
-before you approve:
+**Pre-approval checklist.** Reread `fishhawk_get_gate_view` for `fixup_warning`
+and `fixup_routes`. Queued or running fix-ups can move the head. Wait for any
+fix-up to settle, refresh and verify the PR head, then recheck the gate.
+Repeat this check before every approval or reapproval, including after a
+vouch, conflict resolution or queue yield. Confirm before you approve:
 
 - the PR head is unmoved since the evidence: `merge_candidate_verdict.head_sha`
   is the head every piece of evidence is bound to, and it matches the PR head you
@@ -1318,9 +1355,9 @@ before you approve:
 checks to go green at the vouched head, approve, then `fishhawk_merge_run`. Any
 push, a vouch included, moves the head, restarts CI and, where branch protection
 dismisses stale approvals, dismisses the approval: approve after the last push,
-never before it, and re-approve after any push. When `fishhawk_merge_run` answers
-`forge_approval_required` on an approval-gated run after a vouch, that is the
-dismissed approval; the gate view reports it as `approval_dismissed`.
+never before it, and re-approve after any push. If `fishhawk_merge_run` answers
+`forge_approval_required` after a vouch, check the reason. A dismissed
+approval appears in the gate view as `approval_dismissed`.
 
 **Re-read the head after acceptance settles.** An acceptance stage can push a
 scenario commit after its verdict is recorded. That moves the head and restarts
@@ -1436,23 +1473,58 @@ companion), it does not edit it silently — it files an operator-gated
 scope amendment and waits. You decide with `fishhawk_decide_scope_amendment` (or
 `fishhawk_list_scope_amendments` to enumerate pending requests).
 
-The PRIMARY signal is `fishhawk_await_stage` (#2588): filing an amendment does
-NOT park the stage — it stays `running` — so the wait carries a second release
-condition and returns status `amendment_pending` with the amendment row (paths,
-reason, cap headroom) and a pre-filled `fishhawk_decide_scope_amendment`
-`next_step`. Decide from that response, then re-arm the wait. A blocked wait
-now also surfaces campaign-wide live amendments (#4486): `fishhawk_await_stage`
-and `fishhawk_await_children` on any run of a campaign release
-`amendment_pending` for the oldest pending amendment on ANOTHER campaign run
-whose stage has not settled, with `pending_amendment_campaign_id`,
-`pending_amendment_issue_ref` and `pending_amendment_run_id` naming it and
-`next_step` deciding it on the FILING run. `fishhawk_get_campaign_status`
-lists every pending one (`pending_amendments`, `decision_live` per entry;
-absent without `read:audit`). `fishhawk_await_review`, `fishhawk_await_audit`,
-`fishhawk_run_stage` and `fishhawk_drive_run` do NOT carry this release. The FALLBACK, when
-you are not holding a wait: watch the runner log for `scope_amendment_pending`
-(the runner-log event), not `scope_amendment_requested` (the audit category);
-missing it lets the agent loop on its wait-poll until the stage is killed.
+Scope decisions interrupt `fishhawk_await_stage`, `fishhawk_await_children`,
+`fishhawk_await_audit` and `fishhawk_await_review` with `amendment_pending`.
+Read `pending_amendment` for paths, operations, reason and any cap headroom.
+Use `fishhawk_decide_scope_amendment` promptly on the filing run
+(`pending_amendment_run_id`). The supplied `next_step` names that run and
+amendment, even for a slice under a campaign item. You choose the decision.
+Then re-arm the original wait with the same `since_sequence` (returned as
+`latest_sequence`) or review stage. Re-arming before deciding can return
+the same request immediately.
+
+A stage can still be running when it files. Stage and children waits check
+their own stage or fan-out and then the campaign. Audit and review prefer
+a confirmed primary outcome, then a live request on the awaited run, then
+the oldest live campaign peer, then the first confirmed visible workspace
+request in attention order. An own stage awaiting the scope decision
+qualifies, as does a queued stage with a live slot waiter. Peers must be
+unsettled. A pending request retained after failure can still be decided
+but does not interrupt these waits. Only a campaign hit adds
+`pending_amendment_campaign_id` and `pending_amendment_issue_ref`.
+
+Audit and review use the same bearer throughout. Run-bound callers get
+only own requests. A campaign 4xx blocks workspace lookup until a valid
+campaign read for this run, including explicit `campaign_id: null`.
+A transient failure alone still permits independently authorized attention,
+amendment and stage reads. Campaign scans cover up to 64 runs. Attention
+requires `read:audit` and considers 100 pending or running candidates,
+oldest first, before repository visibility filtering. Newer runs outside
+that window can be excluded repeatedly. At most 500 items across kinds
+are returned. Partial pages remain useful. Inaccessible or slow reads can
+hide higher priority requests. A fresh call starts over.
+
+The primary poll and heartbeat continue every 3s during discovery. After
+a miss the next search waits at least 15s, with at least 60s between
+finishing a workspace attempt and starting another. A full search costs
+at most 243 advisory GETs in 13 batches with eight readers, per wait.
+Reads get up to 5s each (10s for attention), capped at one third of the
+remaining time. With 3.5s reads, the test reaches an own request in 7s,
+a campaign request after two own misses in 10.5s and a workspace tail in
+121s with a 4s page and eight slow batches. These are fixture timings.
+The conservative allowance sum is 353s including a final primary check
+of up to 3s or half the remaining time, whichever is shorter. Scheduling
+and cleanup can consume the margin under the 360s default. A failed or
+expired final check preserves a confirmed amendment while the wait is live.
+If the terminal audit backstop cannot confirm the final anchored read or
+exclude an in-flight review, polling continues until a result, amendment
+or the original deadline. On expiry audit returns `timeout` and review
+returns `pending`.
+
+`fishhawk_run_stage` and `fishhawk_drive_run` lack this release. Outside
+a wait, check `fishhawk_list_scope_amendments` or the campaign status
+pending list. The runner log can also report `scope_amendment_pending`
+during implementation. The audit category is `scope_amendment_requested`.
 
 To **add** files at the plan-approval gate, name them explicitly as
 `dir/file.ext` in the approval reason (this folds them into scope) or use the

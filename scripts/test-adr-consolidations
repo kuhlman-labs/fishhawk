@@ -1,0 +1,1083 @@
+#!/usr/bin/env -S python3 -I
+"""Exercise the shipped offline checker. Select C.group[/case] or a recipe name.
+
+--fixture CASE DIR and --compare-excerpt RECORD use the standalone scenario CLI.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+S = runpy.run_path(str(HERE / "adr_scenarios.py"))
+F = S["F"]
+make = S["materialize"]
+run = F["run"]
+check = unittest.TestCase()
+check.maxDiff = None
+equal = check.assertEqual
+USAGE = b"""usage: scripts/check-adr [--write-index | --records-table] [ADR_DIR]
+usage: scripts/check-adr [--write-index | --records-table] --proof HISTORY BASE INPUTS [ADR_DIR]
+"""
+
+
+def expect(proc, result):
+    for label, actual, wanted in zip(("exit", "stdout", "stderr"),
+                                     (proc.returncode, proc.stdout, proc.stderr), result):
+        equal(actual, wanted, "%s %s\nstdout=%r\nstderr=%r" %
+              (proc.args, label, proc.stdout, proc.stderr))
+
+
+def invoke(s, mode="", *, isolated=False):
+    argv = s.argv[:1] + ([mode] if mode else []) + s.argv[1:]
+    if isolated:
+        argv = [sys.executable, "-I", *argv]
+    proc = run(argv, cwd=s.fixture.root, env=s.env)
+    expect(proc, S["streams"](s, mode))
+    return proc
+
+
+def recipe(case, root):
+    s = make(case, root)
+    f = s.fixture
+    for isolated in (False, True):
+        invoke(s, isolated=isolated)
+        F["assert_files"](f.records, f.files["candidate"])
+        F["assert_files"](f.proof, f.files["external"])
+    if case in ("accepted-links", "wrong-reciprocal"):
+        S["check_links"](f, case == "wrong-reciprocal")
+    if case in ("ordinary", "ordinary-table", "ordinary-index", "accepted-links", "rejected"):
+        invoke(s, "--records-table")
+
+
+def args(case, root):
+    s = make("accepted", root)
+    proof, directory = s.argv[1:-1], s.argv[-1]
+    forms = {
+        "decision": ["--decision", "Accepted", directory],
+        "override": [*proof, "--decision"],
+        "duplicate-proof": [*proof, *proof],
+        "incomplete-proof": ["--proof", "repo", "base"],
+        "unknown": ["--records-tabel"],
+        "repeated": ["--write-index", directory],
+        "combined": ["--records-table", directory],
+        "extra": [*proof, directory, directory],
+        "misplaced": ["--proof", "--records-table", "base", "inputs"],
+    }
+    before = F["readback"](root)
+    proc = run([s.argv[0], "--write-index", *forms[case]], cwd=root)
+    equal(F["readback"](root), before)
+    expect(proc, (2, b"", USAGE))
+
+
+# Observe actual opens (even ones that fail), temp creation and replacement.
+# The checker still runs in an isolated interpreter with its real arguments.
+TRACE = """
+import json, os, runpy, sys
+script, directory, log = sys.argv[1:4]
+events = []
+def trace(event, args):
+    if event == "open" and isinstance(args[0], str):
+        name = os.path.basename(args[0])
+        if name in ("index.json", "README.md", "topics.json") or (
+                os.path.dirname(args[0]) == directory and args[2] & os.O_CREAT):
+            events.append([event, args[0], args[1]])
+    if event == "os.rename":
+        events.append([event, *args[:2], *(os.path.samefile(fd, directory) for fd in args[2:])])
+    if event == "os.remove":
+        events.append([event, *args[:2]])
+sys.addaudithook(trace)
+status = runpy.run_path(script)["main"](sys.argv[4:])
+with open(log, "w") as out:
+    json.dump(events, out)
+sys.exit(status)
+"""
+WRITES = {"valid": "accepted-links", "rejected": "rejected", "failed-quote": "one-byte",
+          "missing-proof": "explicit-no-proof", "failed-rejection": "reject-supersedes",
+          "usage": "accepted", "ordinary": "ordinary-index", "history-io": "tool-error",
+          "temp-link": "accepted-links", "surrogate": "ordinary"}
+
+
+def writer(case, root):
+    s = make(WRITES[case], root)
+    f = s.fixture
+    index = f.records / "index.json"
+    index.write_bytes(b"old index\n")
+    temp = f.records / "index.json.tmp"
+    if case == "temp-link":
+        temp.symlink_to(index)
+    before = F["readback"](root)
+    log = root / "opens"
+    command = [sys.executable, "-I", "-c", TRACE, s.argv[0], f.records, log,
+               "--write-index", *s.argv[1:]]
+    result = S["streams"](s, "--write-index")
+    if case == "usage":
+        command.append("--decision")
+        result = (2, b"", USAGE)
+    proc = run(command, cwd=root, env=s.env)
+    events = json.loads(log.read_bytes())
+    log.unlink()
+    want = []
+    if case == "temp-link":
+        equal((proc.returncode, proc.stdout), (2, b"".join(result[1].splitlines(True)[:3])))
+        check.assertIn(b"writing " + os.fsencode(index) + b" FAILED", proc.stderr)
+        equal(os.readlink(temp), str(index))
+        equal(index.read_bytes(), b"old index\n")
+        equal(events, [["open", str(temp), "x"]])
+        equal(F["readback"](root), before)
+        return
+    if result[0] == 0:
+        tmp = str(index) + ".tmp"
+        want = [["open", tmp, "x"], ["os.rename", temp.name, index.name, True, True]]
+        before[index.relative_to(root).as_posix()] = s.index
+    after = F["readback"](root)
+    if case == "history-io":
+        equal(json.loads(after.pop("bin/git.jsonl"))["argv"], ["-C", str(f.repo), "rev-parse", "--show-toplevel"])
+    equal(after.get(index.relative_to(root).as_posix()), before[index.relative_to(root).as_posix()])
+    equal(events, want)
+    equal(after, before)
+    expect(proc, result)
+    if case == "valid":
+        equal(index.stat().st_mode & 0o111, 0, "published index must not be executable")
+        S["check_links"](f, False)
+    if case == "surrogate":
+        record = f.records / S["PAGE"]
+        raw = record.read_bytes()
+        record.write_bytes(S["replace"](raw, b'"Page layout"', br'"A\ud800"'))
+        failed = run([s.argv[0], "--write-index", *s.argv[1:]], cwd=root, env=s.env)
+        equal(failed.returncode, 2, failed.stderr)
+        check.assertIn(b"writing " + os.fsencode(index) + b" FAILED", failed.stderr,
+                       "check --write-index failure contract in scripts/README.md")
+        check.assertNotIn(b"Traceback", failed.stderr)
+        equal(index.read_bytes(), s.index)
+        check.assertFalse(temp.exists(), "check --write-index cleanup in scripts/README.md")
+        record.write_bytes(raw)
+        invoke(s, "--write-index")
+        equal(index.read_bytes(), s.index)
+    if case == "rejected":
+        equal(json.loads(index.read_bytes())["records"], F["REJECTED"])
+        for name in (S["PAGE"], S["DATE"]):
+            equal((f.records / name).read_bytes(), (root / "before" / name).read_bytes())
+
+
+def directory_swap(case, root):
+    # Retarget ADR_DIR immediately after enumeration, before the first record
+    # read. Keep both trees valid except for the one difference under test.
+    s = make("accepted", root)
+    f = s.fixture
+    alias, other = root / "alias", root / "other"
+    alias.symlink_to(f.records)
+    shutil.copytree(f.records, other)
+    mode = "--records-table"
+    history, inputs = f.history, f.proof
+    index = f.records / "index.json"
+    if case in ("inputs", "history", "writer", "cleanup"):
+        mode = "--write-index"
+        index.write_bytes(b"old")
+        (other / "index.json").write_bytes(b"decoy")
+        if case == "inputs":
+            inputs = inputs.rename(f.records / "inputs")
+        elif case == "history":
+            history = history.rename(f.records / "history")
+        elif case == "cleanup":
+            index.unlink()
+            index.mkdir()
+            (other / "index.json.tmp").write_bytes(b"unrelated")
+    else:
+        name = {"records": S["REC"], "companion": S["FILE"], "index": "index.json",
+                "table": "README.md", "topics": "topics.json"}[case]
+        (other / name).unlink()
+    before = F["readback"](other)
+    probe = """
+import os, runpy, sys
+alias, other = sys.argv[-1], sys.argv[1]
+original = os.listdir
+def swap(directory):
+    names = original(directory)
+    if os.path.samefile(directory, alias):
+        os.listdir = original
+        os.unlink(alias)
+        os.symlink(other, alias)
+    return names
+os.listdir = swap
+sys.exit(runpy.run_path(sys.argv[2])["main"](sys.argv[3:]))
+"""
+    proc = run([sys.executable, "-I", "-c", probe, other, s.argv[0], mode,
+                "--proof", history, f.base, inputs, alias], cwd=root, env=s.env)
+    sites = "check directory symlink rules in scripts/README.md and docs/spec/adr-consolidations-v1.md"
+    equal(os.readlink(alias), str(other), sites)
+    equal(F["readback"](other), before, sites)
+    check.assertFalse((f.records / "index.json.tmp").exists())
+    if case in ("inputs", "history"):
+        equal(proc.returncode, 1, proc.stderr)
+        check.assertIn(case.upper().encode() + b" must be separate from the candidate", proc.stdout)
+        equal(index.read_bytes(), b"old")
+    elif case == "cleanup":
+        equal(proc.returncode, 2, proc.stderr)
+        check.assertIn(b"writing " + os.fsencode(alias / "index.json") + b" FAILED", proc.stderr)
+    else:
+        code, out, err = S["streams"](s, mode)
+        expect(proc, (code, out.replace(os.fsencode(f.records), os.fsencode(alias)), err))
+        equal(index.read_bytes(), s.index)
+
+
+def ordinary(case, root):
+    if case == "no-writes":
+        return no_writes(root)
+    if case == "directory-link":
+        s = make("ordinary", root)
+        alias = root / "ordinary-link"
+        alias.symlink_to(root / "absent")
+        failed = run([s.argv[0], alias], cwd=root)
+        equal(failed.returncode, 2)
+        check.assertIn(b"enumerating " + os.fsencode(alias) + b" FAILED", failed.stderr)
+        alias.unlink()
+        alias.symlink_to(s.fixture.records)
+        code, out, err = s.result
+        expect(run([s.argv[0], alias], cwd=root),
+               (code, out.replace(os.fsencode(s.fixture.records), os.fsencode(alias)), err))
+        linked = make("explicit-no-proof", root / "linked")
+        alias.unlink()
+        alias.symlink_to(linked.fixture.records)
+        old = os.fsencode(linked.fixture.records)
+        code, out, err = linked.result
+        expect(run([s.argv[0], alias], cwd=root),
+               (code, out.replace(old, os.fsencode(alias)), err.replace(old, os.fsencode(alias))))
+        return
+    s = make("export" if case == "no-git" else "ordinary", root)
+    f = s.fixture
+    date = f.records / S["DATE"]
+    if case in ("explicit", "no-git", "missing", "empty"):
+        s.env["PATH"] = str(root / "no-tools")
+    if case in ("missing", "empty"):
+        shutil.rmtree(f.records)
+        msg = "ADR dir %s does not exist" % f.records
+        if case == "empty":
+            f.records.mkdir()
+            msg = "%s holds no records and no index.json" % f.records
+        expect(run([sys.executable, "-I", *s.argv], cwd=root, env=s.env),
+               (0, ("check-adr: %s — nothing to check\n" % msg).encode(), b""))
+        return
+    if case == "fenced-only":
+        with date.open("ab") as out:
+            out.write(b'~~~\n### Consolidated clauses\n> adr-quote: ADR-001 ["## Decision"]\n~~~\n')
+    if case == "universal-newlines":
+        date.write_bytes(date.read_bytes().replace(b"\n", b"\r"))
+    if case == "legacy-acceptance":
+        date.write_bytes(S["no_acceptance"](date.read_bytes()))
+        err = ("check-adr: %s: [C-accepted] status 'accepted' but no Decision section carries "
+               "an acceptance word (placeholder lines do not count)\n" % date)
+        summary = ("check-adr: 1 violation(s) in %s; the topic map was not checked "
+                   "(it is checked once the record and index checks pass)\n" % f.records)
+        expect(run(s.argv, cwd=root), (1, err.encode(), summary.encode()))
+        return
+    invoke(s, isolated=True)
+
+
+def defaults(case, root):
+    if case == "stale-baseline":
+        s = make("default-intact", root)
+        f = s.fixture
+        invoke(s)
+        # The same already established pair now sees a readable older B.
+        ref = f.history / ".git/refs/remotes/origin/main"
+        ref.write_text(f.oids["B"] + "\n")
+        old = f._replace(base=f.oids["B"])
+        want = S["CASES"]["default-first"][2]
+        errors, evidence, effective = S["oracle"](old, want, "accepted")
+        invoke(s._replace(fixture=old, case="default-first", violations=errors,
+                          evidence=evidence, effective=effective))
+        equal(ref.read_text().strip(), old.base)
+        ref.write_text(f.base + "\n")
+        invoke(s)
+    elif case == "git-missing":
+        s = make("no-ref", root)
+        s.env["PATH"] = str(root / "no-tools")
+        proc = run([sys.executable, "-I", *s.argv], cwd=root, env=s.env)
+        equal((proc.returncode, proc.stdout), (2, b""))
+        check.assertRegex(proc.stderr, rb"^check-adr: FAILED: .*'git'\n$")
+    elif case == "both-and-dir-gone":
+        s = make("default-erased", root)
+        shutil.rmtree(s.fixture.records)
+        code, out, err = s.result
+        expect(run(s.argv, cwd=root, env=s.env), (code, out, err.split(b"; the topic map")[0] + b"\n"))
+    elif case == "ownership":
+        s = make("foreign", root)
+        f = s.fixture
+        log = root / "bin/git.jsonl"
+        invoke(s)
+        calls = [json.loads(line) for line in log.read_bytes().splitlines()]
+        check.assertGreater(len(calls), 4)
+        for call in calls:
+            equal(call["argv"][:4], ["-C", str(f.repo), "-c", "safe.directory=" + str(f.repo)])
+            check.assertNotIn("GIT_CONFIG_VALUE_0", call["env"])
+        for value in ("/other", None):
+            env = dict(s.env, GIT_CONFIG_VALUE_0=value)
+            if value is None:
+                del env["GIT_CONFIG_VALUE_0"]
+            log.unlink()
+            expect(run(s.argv, cwd=root, env=env),
+                   (2, b"", b"check-adr: FAILED: git rev-parse (exit 1): dubious ownership\n"))
+            equal(json.loads(log.read_bytes())["argv"], ["-C", str(f.repo), "rev-parse", "--show-toplevel"])
+    elif case == "overrides":
+        s = make("default-intact", root)
+        s.env.update(GIT_DIR="wrong", GIT_WORK_TREE="decoy", GIT_OBJECT_DIRECTORY="absent",
+                     GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="true")
+        invoke(s)
+    elif case == "missing-base":
+        s = make("no-ref", root)
+        ref = s.fixture.repo / ".git/refs/remotes/origin/main"
+        ref.write_text("f" * 40 + "\n")
+        msg = "check-adr: %s: [C-d4-history] missing commit %s\n" % (s.fixture.records, "f" * 40)
+        summary = ("check-adr: 1 violation(s) in %s; the Records table was not compared "
+                   "(it is compared once the record and index checks pass); the topic map was "
+                   "not checked (it is checked once the record and index checks pass)\n" % s.fixture.records)
+        expect(run(s.argv, cwd=root), (1, msg.encode(), summary.encode()))
+
+
+def modes(case, root):
+    if case in EXTRA:
+        return EXTRA[case](root)
+    if case == "explicit-no-repo-fallback":
+        s = make("default-intact", root)
+        f = s.fixture
+        want = S["CASES"]["explicit-no-proof"][2]
+        errors, evidence, effective = S["oracle"](f, want, "accepted")
+        invoke(s._replace(case="explicit-no-proof", argv=[*s.argv, str(f.records)],
+                          violations=errors, evidence=evidence, effective=effective))
+    elif case == "default-with-proof":
+        s = make("export-signal", root)
+        f = s.fixture
+        errors, evidence, effective = S["oracle"](f, {}, "accepted")
+        expected = s._replace(case="accepted", violations=errors, evidence=evidence, effective=effective)
+        expect(run([*s.argv, "--proof", f.history, f.base, f.proof], cwd=root), expected.result)
+    elif case == "empty-with-expectation":
+        s = make("missing-record", root)
+        f = s.fixture
+        shutil.rmtree(f.records)
+        f.records.mkdir()
+        s.violations.insert(0, (str(f.records / S["FILE"]), "C-d4-expect", "ADR-901: missing companion"))
+        code, out, err = s.result
+        expect(run(s.argv, cwd=root), (code, out, err.split(b";")[0] + b"\n"))
+    elif case == "marker-only":
+        s = make("explicit-no-proof", root)
+        (s.fixture.records / S["FILE"]).unlink()
+        s.violations.insert(1, (str(s.fixture.records / S["FILE"]), "C-d4-expect",
+                                "ADR-901: missing companion"))
+        invoke(s)
+    elif case == "bad-base":
+        s = make("accepted", root)
+        s.argv[3] = "f" * 40
+        want = dict(S["CASES"]["explicit-no-proof"][2], unpinned=False)
+        errors, evidence, effective = S["oracle"](s.fixture, want, "accepted")
+        errors.insert(1, (str(s.fixture.records), "C-d4-history", "missing commit " + "f" * 40))
+        invoke(s._replace(violations=errors, evidence=evidence, effective=effective))
+    elif case == "record-error":
+        s = make("erased", root)
+        path = s.fixture.records / S["REC"]
+        # The manual errors replace C-accepted even without any acceptance word.
+        path.write_bytes(F["replace_once"](path.read_bytes(), b"Accepted for", b"Reviewed for"))
+        invoke(s)
+    elif case == "reviewed-draft":
+        s = make("accepted", root)
+        before = invoke(s).stdout.splitlines()[:3]
+        with (s.fixture.proof / S["DRAFT"]).open("ab") as draft:
+            draft.write(b"Extra.\n")
+        want = S["CASES"]["reviewed-draft"][2]
+        errors = S["paths"](s.fixture, want["problems"])
+        after = invoke(s._replace(violations=errors)).stdout
+        equal(after.splitlines()[:3], before)
+        F["assert_files"](s.fixture.records, s.fixture.files["candidate"])
+    elif case == "isolated-import":
+        s = make("default-intact", root)
+        # A non-isolated interpreter would run sitecustomize. A lexical
+        # script root would accept the empty export instead of checking A.
+        (root / "sitecustomize.py").write_text("print('decoy')\n")
+        alias = root / "export/scripts/check-adr"
+        alias.parent.mkdir(parents=True)
+        for name in S["HELPERS"][1:]:
+            shutil.copy(HERE / name, alias.parent)
+        alias.symlink_to(s.argv[0])
+        s.env["PYTHONPATH"] = str(root)
+        invoke(s._replace(argv=[str(alias)]))
+        invoke(s, isolated=True)
+        equal(list(root.rglob("*.pyc")), [])
+    elif case == "raw":
+        s = make("accepted", root)
+        f = s.fixture
+        # A lone CR in retained text is data for H and the draft comparison.
+        for path in (f.records / S["REC"], f.proof / S["DRAFT"]):
+            path.write_bytes(path.read_bytes().replace(b"For manual", b"For\rmanual"))
+        body = (f.records / S["REC"]).read_bytes().split(b"\n\n", 2)[2]
+        pair = dict(s.expectation, final_body_sha256=hashlib.sha256(body).hexdigest())
+        for path in (f.records / S["FILE"], f.proof / S["EXP"]):
+            path.write_bytes(F["json_bytes"](pair))
+        invoke(s._replace(expectation=pair))
+    elif case == "same-read":
+        s = make("accepted", root)
+        path = s.fixture.records / S["REC"]
+        probe = """
+import builtins, os, runpy, sys
+real = builtins.open
+def swap(path, *args, **kwargs):
+    fh = real(path, *args, **kwargs)
+    if str(path) == sys.argv[1] and os.path.exists('other'):
+        os.replace('other', path)
+    return fh
+builtins.open = swap
+sys.exit(runpy.run_path(sys.argv[2])['main'](sys.argv[3:]))
+"""
+        (root / "other").write_bytes(b"bad replacement")
+        expect(run([sys.executable, "-I", "-c", probe, path, *s.argv], cwd=root), s.result)
+        equal(path.read_bytes(), b"bad replacement")
+    elif case in ("table-and-topic", "index-error", "proof-error"):
+        s = make("one-byte" if case == "proof-error" else "accepted", root)
+        f = s.fixture
+        (f.records / "topics.json").write_bytes(b"{}")
+        table = f.records / "README.md"
+        table.write_bytes(F["TABLES"]["accepted"].replace(b"`accepted`", b"`rejected`", 1))
+        # Table and map are independently eligible only after a clean record and index.
+        if case == "proof-error":
+            invoke(s, "--records-table")
+            return
+        if case == "index-error":
+            (f.records / "index.json").unlink()
+            s.violations.append((str(f.records / "index.json"), "C-index-missing",
+                                 "index.json is missing but 3 record(s) exist "
+                                 "(regenerate with scripts/check-adr --write-index)"))
+            invoke(s, "--records-table")
+            return
+        messages = S["paths"](f, S["CASES"]["ordinary-table"][2]["table"])
+        messages.append((str(f.records / "topics.json"), "C-topics-shape",
+                         'at "": missing key "schema_version"'))
+        out = b"".join(s.result[1].splitlines(True)[:3])
+        out += "".join("check-adr: %s: [%s] %s\n" % e for e in messages).encode()
+        err = ("check-adr: 2 violation(s) in %s\n" % f.records).encode()
+        expect(run([s.argv[0], "--records-table", *s.argv[1:]], cwd=root), (1, out, err))
+
+
+# Exercise the actual dispatcher with short selections. No test selectors or
+# synthetic success paths in the shipped Bash harness.
+ROWS = {
+    "adr_fixtures.py": "F.vectors",
+    "test-adr-text": "G.hash/vectors",
+    "test-adr-grammar": "G.render/accept",
+    "test-adr-history": "H.git/good-pin",
+    "test-adr-inventory": "H.inventory/no-signals",
+    "test-adr-proof": "P.bind/file-id",
+    "adr_scenarios.py": "S.recipes/ids",
+    "test-adr-consolidations": "C.ordinary/explicit",
+}
+
+
+def dispatcher():
+    source = (HERE / "test-adr").read_text()
+    return source[source.index("# Offline consolidation suites."):]
+
+
+def dispatch(root, env, rows, timeout=10):
+    # The interactive user runs the entire harness. Here a shell function
+    # chooses one real row per suite without changing the dispatcher.
+    select = "python3() {\ncase \"${2##*/}\" in\n"
+    for suite, row in rows.items():
+        select += '%s) command python3 "$@" %s ;;\n' % (suite, row)
+    select += '*) exit 3 ;;\nesac\n}\n'
+    return run(["/bin/bash", "-uc", select + dispatcher()], cwd=root,
+               env=dict(env, REPO_ROOT=str(ROOT)), timeout=timeout)
+
+
+def propagate(case, root):
+    # Run the unmodified no-argument dispatcher against eight scratch children.
+    # A successful successor must never hide an earlier failure.
+    suites = list(ROWS)
+    failed = None if case == "all" else case[len("fail-"):]
+    trace = root / "trace"
+    for i, suite in enumerate(suites):
+        child = root / "scripts" / suite
+        child.parent.mkdir(exist_ok=True)
+        child.write_text("import sys\n"
+                         "assert sys.flags.isolated and len(sys.argv) == 1\n"
+                         "with open('trace', 'a') as out: print(%r, file=out)\n"
+                         "print('PASS: %s')\n"
+                         "sys.exit(%d)\n" % (suite, suite, 31 + i if suite == failed else 0))
+    result = run(["/bin/bash", "-uc", dispatcher()], cwd=root, env=dict(os.environ, REPO_ROOT=str(root)))
+    end = len(suites) if not failed else suites.index(failed) + 1
+    code = 30 + end if failed else 0
+    err = "scripts/test-adr: %s failed (%d)\n" % (failed, code) if failed else ""
+    expect(result, (code, "".join("PASS: %s\n" % v for v in suites[:end]).encode(), err.encode()))
+    equal(trace.read_text().splitlines(), suites[:end])
+    if case == "all":
+        expect(dispatch(root, os.environ, ROWS),
+               (0, "".join("PASS: %s\n" % v for v in ROWS.values()).encode(), b""))
+
+
+def errors(case, root):
+    env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"])
+    rows = ROWS.copy()
+    failed = "adr_fixtures.py"
+    code = 1
+
+    def tool(name, body):
+        path = root / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    if case == "copy":
+        source = (HERE / "test-adr").read_text()
+        line = next(line for line in source.splitlines() if line.startswith('cp "$CHECK"'))
+        # Even a partial copy must terminate the harness immediately.
+        proc = run(["/bin/bash", "-uc", "cp() { return 7; }\n" + line + "\necho continued"],
+                   cwd=root, env=dict(env, tmproot=str(root), CHECK="check-adr", REPO_ROOT=str(ROOT)))
+        expect(proc, (3, b"", b""))
+        return
+    if case == "checker-helper":
+        s = make("export", root)
+        (s.fixture.repo / "scripts/adr_text.py").unlink()
+        result = run(s.argv, cwd=root)
+        equal((result.returncode, result.stdout), (2, b""))
+        check.assertIn(b"FAILED:", result.stderr)
+        check.assertIn(b"/adr_text.py", result.stderr)
+        return
+    if case == "legacy":
+        source = (HERE / "test-adr").read_text()
+        # Exercise exactly the handoff from the ordinary harness.
+        handoff = source[source.index('[ "$FAIL" -eq 0 ]'):source.index("# Offline consolidation suites.")]
+        for count in (0, 1):
+            proc = run(["/bin/bash", "-uc", handoff + "echo suites"], cwd=root, env=dict(env, FAIL=str(count)))
+            expect(proc, (count, b"" if count else b"suites\n", b""))
+        return
+    if case == "go-missing":
+        env["PATH"] = str(root)
+    elif case == "go-fails":
+        tool("go", 'if [ "$1" = version ] && [ "$GOTOOLCHAIN" = local ]; then exit 7; fi\n'
+             'exec "%s" "$@"' % shutil.which("go"))
+        env["GOTOOLCHAIN"] = "auto"
+    elif case == "python":
+        tool("python3", "echo 'python failed' >&2; exit 9")
+        code = 9
+    elif case == "zero":
+        tool("python3", "exit 0")
+    elif case == "unknown":
+        rows[failed] = "F.unknown"
+        code = 2
+    elif case == "git":
+        tool("git", "exit 7")
+        rows[failed] = "F.parents"
+    elif case in ("helper", "vector"):
+        # Run the real suite in an incomplete installation.
+        scripts = root / "scripts"
+        scripts.mkdir()
+        shutil.copy(HERE / failed, scripts)
+        if case == "helper":
+            failed = "test-adr-text"
+            shutil.copy(HERE / failed, scripts)
+            vector = root / "docs/spec/examples/adr-consolidations-v1.json"
+            vector.parent.mkdir(parents=True)
+            shutil.copy(ROOT / vector.relative_to(root), vector)
+        tool("python3", 'exec "%s" -I "%s/${2##*/}" "$3"' % (sys.executable, scripts))
+    else:
+        failed = "adr_scenarios.py"
+        rows[failed] = "S.excerpt/equal"
+        if case == "timeout":
+            # Exercise the real bridge timeout handler with a short watchdog.
+            tool("go", 'if [ "$1" = test ]; then exec /bin/sleep 20; fi\nexec "%s" "$@"' % shutil.which("go"))
+            probe = root / "probe.py"
+            probe.write_text("""import runpy, subprocess, sys
+real = subprocess.run
+def short(argv, **kw):
+    return real(argv, **dict(kw, timeout=0.1))
+subprocess.run = short
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+""")
+            tool("python3", 'case "$2" in */adr_scenarios.py) exec "%s" -I "%s" "$2" "$3";; esac\n'
+                 'exec "%s" "$@"' % (sys.executable, probe, sys.executable))
+        else:
+            status = 7 if case == "bridge" else 0
+            tool("go", 'if [ "$1" = test ]; then exit %d; fi\nexec "%s" "$@"' %
+                 (status, shutil.which("go")))
+    proc = dispatch(root, env, rows)
+    if case in ("go-missing", "go-fails"):
+        equal((proc.returncode, proc.stdout), (2, b""))
+        check.assertIn(b"local go version failed", proc.stderr)
+        return
+    equal(proc.returncode, code, proc.stderr)
+    if case == "zero":
+        check.assertIn(b"adr_fixtures.py returned no test results", proc.stderr)
+        return
+    check.assertIn(("%s failed (%d)" % (failed, code)).encode(), proc.stderr)
+    reason = {"unknown": "F.unknown", "git": "git", "helper": "adr_text.py",
+              "python": "python failed", "vector": "adr-consolidations-v1.json",
+              "bridge": "go test exited 7", "missing-result": "/excerpt", "timeout": "go test timed out"}
+    check.assertIn(reason[case].encode(), proc.stderr)
+
+
+def docs(case, root):
+    spec = ROOT / "docs/spec"
+    contract = "adr-consolidations-v1.md"
+    example = "examples/adr-consolidations-v1.json"
+    readme = (HERE / "README.md").read_text(encoding="utf-8")
+    guide = readme.split("### Offline manual consolidations", 1)[-1].split("### Checks", 1)[0]
+    vector = json.loads((spec / example).read_bytes())
+    sites = "update scripts/README.md, docs/spec/{README.md,adr-consolidations-v1.md,examples/" \
+            "adr-consolidations-v1.json} and docs/ARCHITECTURE.md §10 together"
+    grammar = (spec / contract).read_text(encoding="utf-8")
+    if case == "facts":
+        index = (spec / "README.md").read_text(encoding="utf-8")
+        arch = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf-8").split("## 10. ")[1]
+        for target in (contract, example):
+            check.assertIn("](%s)" % target, index, sites)
+            check.assertIn("](../docs/spec/%s)" % target, guide, sites)
+        check.assertIn("](%s)" % example, grammar, sites)
+        check.assertIn("](spec/%s)" % contract, arch, sites)
+        check.assertIn("#6360", arch, sites)
+        check.assertIn("](../scripts/check-adr)", arch, sites)
+        for exit_code in (0, 1, 2):
+            check.assertIn("| %d |" % exit_code, grammar.split("### Results")[1], sites)
+        for page in (grammar, guide):
+            check.assertIn(USAGE.decode(), page, sites)
+            flat = " ".join(page.lower().split())
+            for fact in ("#issuecomment-7752984442", "37554194aaa0366555b38c9d53d13e36251b6febc051631ce90a7d3772397937",
+                         "items 1 and 5", "item 4", "whole record body", "one valid utc render date",
+                         "record.signed_from", "adr-148 d4", "fixture reader", "before rendering",
+                         "before approval", "before first application", "explicitly approve", "ratification comment",
+                         "precedence", "record budget", "adoption", "exceptions", "completeness",
+                         "in-flight runs", "upstream", "local `main`", "stale refs", "restore omissions",
+                         "current main externally", "substitute head", "repair git", "ownership",
+                         "first-body", "first-links", "later-successor", "deleted-object",
+                         "line 33", "block 2", "excerpt differs", "excerpt equal (475 bytes)"):
+                check.assertIn(fact, flat, sites + ": " + fact)
+            for fact in (*vector["accepted"]["expectation"], "C-d4-history", "C-d4-expect",
+                         "C-d4-source", "C-d4-drift", "C-d4-quote", "C-d4-section",
+                         "occurrence evidence only", "refs/remotes/origin/main", "consolidations/NNN.json",
+                         "INPUTS/drafts/NNN.md", "INPUTS/expectations/NNN.json", "## Consequences",
+                         "### Consolidated clauses", "Record metadata.", "superseded_by: []",
+                         "https://github.com/kuhlman-labs/fishhawk/issues/6364",
+                         "issues/5272", "issues/6362"):
+                check.assertIn(fact, page, sites)
+        for fact in ("signing cutoff", "authority", "tracker", "captain", "equality", "drift only",
+                     "stop on excerpt mismatch", "rejection", "behind main",
+                     "shallow", "independent proof", "no-argument gate", "ongoing history",
+                     "testshippedtopicmap", "testcheckadrtopicsparity_coverageonrealrecords",
+                     "python 3.8", "working git", "local go", "exit 0", "exit 1", "exit 2"):
+            check.assertIn(fact, " ".join(guide.lower().split()), sites)
+        return
+
+    # Run only the literal argv below. Never execute arbitrary repository prose.
+    digest = r'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes().split(b"\n\n", 2)[2]).hexdigest())'
+    for cmd in ('d="$(mktemp -d)"', 'scripts/test-adr-consolidations --fixture accepted-links "$d"',
+                'scripts/test-adr-consolidations --fixture one-byte "$d"',
+                "python3 -I -c '%s' \"$d/nested/records/901-manual.md\"" % digest,
+                'scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records"',
+                'scripts/test-adr-consolidations --compare-excerpt "$d/nested/records/901-manual.md"'):
+        check.assertIn(cmd, guide.splitlines(), sites)
+        if digest not in cmd:
+            check.assertIn(cmd, grammar.splitlines(), sites)
+    scripts = S["export_scripts"](root / "example")
+    for name in (*S["HELPERS"], "test-adr-consolidations"):
+        shutil.copy(HERE / name, scripts)
+    cli = scripts / "test-adr-consolidations"
+    root = root / "fixture"
+    root.mkdir()
+    f = root / "nested/records"
+    record = f / "901-manual.md"
+    pair = dict(vector["accepted"]["expectation"], source_commit=S["PIN"])
+    message = "accepted-links %s amend 001 and supersede 002 %s\n" % (json.dumps(pair, sort_keys=True), f)
+    expect(run([cli, "--fixture", "accepted-links", root], cwd=ROOT), (0, message.encode(), b""))
+    equal(record.read_bytes().split(b"\n\n", 2)[2], vector["accepted"]["body"].encode(), sites)
+    expect(run(["python3", "-I", "-c", digest, record], cwd=ROOT),
+           (0, (pair["final_body_sha256"] + "\n").encode(), b""))
+    base = (root / "base").read_text().strip()
+    proc = run(["scripts/check-adr", "--proof", root / "history", base, root / "proof", f], cwd=ROOT)
+    # Build independent expected streams at the documented paths.
+    with tempfile.TemporaryDirectory() as other:
+        s = make("accepted-links", other)
+        code, out, err = s.result
+        expect(proc, (code, out.replace(os.fsencode(s.fixture.root), os.fsencode(root)), err))
+    equal(proc.stdout.count(b"occurrence evidence only"), 3, sites)
+    start, end = vector["accepted"]["decision_span"]
+    S["install_reader"](scripts, S["YES"][S["REC"]], vector["accepted"]["body"].encode()[start:end])
+    expect(run([cli, "--compare-excerpt", record], cwd=ROOT, timeout=100),
+           (0, b"excerpt equal (475 bytes)\n", b""))
+    for case in ("one-byte", "first-body", "first-links", "later-successor", "missing-draft", "deleted-object"):
+        directory = root.parent / case
+        actual = run([cli, "--fixture", case, directory], cwd=ROOT)
+        equal(actual.returncode, 0, actual.stderr)
+        other = make(case, root.parent / ("oracle-" + case))
+        argv = [str(arg).replace(str(other.fixture.root), str(directory)) for arg in other.argv]
+        result = run(argv, cwd=ROOT)
+        code, out, err = other.result
+        expect(result, (code, out.replace(os.fsencode(other.fixture.root), os.fsencode(directory)),
+                        err.replace(os.fsencode(other.fixture.root), os.fsencode(directory))))
+
+
+# Install the hook before the entry point, including interpreter-startup cache
+# defaults. Audit exposes denied and transient attempts that readback misses.
+AUDIT = r"""
+import os, runpy, stat, sys
+def watch(event, args):
+    if event == "open":
+        if isinstance(args[0], int) and stat.S_ISFIFO(os.fstat(args[0]).st_mode):
+            return  # subprocess pipes to Git
+        if not args[2] & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND):
+            return
+    elif event not in ("os.mkdir", "os.remove", "os.rmdir", "os.rename", "os.link",
+                       "os.symlink", "os.truncate", "os.chmod", "os.utime"):
+        return
+    print("mutation", event, repr(args), file=sys.stderr)
+sys.addaudithook(watch)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def snapshot(repo):
+    return {path.relative_to(repo): (path.stat().st_mode, path.read_bytes() if path.is_file() else None)
+            for path in (repo, *repo.rglob("*"))}
+
+
+def no_writes(root):
+    # Interpose at the interpreter, preserving both launchers' real argv.
+    shim = root / "python3"
+    (root / "audit.py").write_text(AUDIT)
+    shim.write_text('#!/bin/bash\nexec "%s" "$1" "%s" "${@:2}"\n' % (sys.executable, root / "audit.py"))
+    shim.chmod(0o755)
+    for layout in ("export", "no-ref"):
+        for protected in (False, True):
+            s = make(layout, root / (layout + str(protected)))
+            repo = s.fixture.repo
+            script = repo / "scripts/check-adr"
+            if layout == "no-ref":
+                # Exercise the default check with readable ordinary history.
+                (repo / ".git/refs/remotes/origin/main").write_text(s.fixture.base + "\n")
+            initial = snapshot(repo)
+            try:
+                if protected:
+                    for path, (mode, _) in initial.items():
+                        (repo / path).chmod(mode & ~0o222)
+                audited = dict(s.env, PATH=str(root) + os.pathsep + s.env["PATH"])
+                for explicit in (False, True):
+                    args = [script] + (["docs/adr"] if explicit else [])
+                    expected = s.result
+                    if explicit:
+                        code, out, err = S["streams"](s._replace(argv=args))
+                        expected = code, out.replace(os.fsencode(s.fixture.records), b"docs/adr"), err
+                    for prefix in ([], ["python3", "-I"]):
+                        for env in (s.env, audited):
+                            before = snapshot(repo)
+                            expect(run(prefix + args, cwd=repo, env=env), expected)
+                            equal(snapshot(repo), before)
+            finally:
+                if protected:
+                    for path, (mode, _) in initial.items():
+                        (repo / path).chmod(mode)
+    # Positive detector. Run a real sibling import with caching enabled.
+    probe = root / "cache"
+    probe.mkdir()
+    shutil.copy(HERE / "adr_text.py", probe)
+    loader = probe / "loader.py"
+    loader.write_text("import sys, os\nsys.path.insert(0, os.path.dirname(__file__))\n"
+                      "sys.dont_write_bytecode = False\nimport adr_text\n")
+    proc = run([sys.executable, "-I", "-c", AUDIT, loader], cwd=root)
+    equal(proc.returncode, 0, proc.stderr)
+    check.assertIn(b"mutation open", proc.stderr)
+    check.assertTrue(list(probe.glob("__pycache__/adr_text.*.pyc")))
+
+
+def bridge_isolation(root):
+    # No backend in this export. Only bounded child selectors can run here.
+    scripts = S["export_scripts"](root)
+    for name in (*S["HELPERS"], "README.md", "test-adr", "test-adr-consolidations",
+                 "test-adr-text", "test-adr-grammar", "test-adr-history", "test-adr-inventory", "test-adr-proof"):
+        shutil.copy(HERE / name, scripts)
+    contract = "docs/spec/adr-consolidations-v1.md"
+    shutil.copy(ROOT / contract, root / contract)
+    cli = scripts / "test-adr-consolidations"
+    for selector in ("C.docs/commands", "C.errors/bridge", "C.errors/missing-result", "C.errors/timeout"):
+        expect(run([cli, selector], cwd=root, timeout=210), (0, ("PASS: " + selector + "\n").encode(), b""))
+    equal((root / "backend").exists(), False)
+    proc = run([cli, "--compare-excerpt", root / "scripts/README.md"], cwd=root)
+    equal((proc.returncode, proc.stdout), (2, b""))
+    check.assertIn(b"/backend/internal/decisionrecord/excerpt.go", proc.stderr)
+
+
+def front_newlines(root):
+    for key in (b"title:", b"status:"):
+        for ending in (b"\r", b"\n", b"\r\n"):
+            raw = F["replace_once"](S["YES"][S["REC"]], b"\n" + key, ending + key)
+            for old in (False, True):
+                spec = {"candidate": {S["REC"]: raw}}
+                if old:
+                    spec.update(base="A", A=spec["candidate"])
+                name = key.decode()[:-1] + ending.hex() + str(old)
+                f = F["build"](root / name, spec)
+                equal((f.proof / S["DRAFT"]).exists(), not old)
+                lines = (28, 32, 41) if ending == b"\r" else (29, 33, 42)
+                argv = [str(HERE / "check-adr"), "--proof", f.history, f.base, f.proof, f.records]
+                pair = dict(S["VECTOR"]["accepted"]["expectation"], source_commit=f.oids["P"])
+                invoke(S["Scenario"]("accepted", f, argv, F["git_env"](), name, pair,
+                                     S["YES"]["index.json"], *S["oracle"](f, dict(lines=lines), "accepted")))
+
+
+def early_closer(root):
+    s = make("accepted", root)
+    record = s.fixture.records / S["REC"]
+    hidden = b"\r---\r\r# ADR-901: Manual layout\r\rHIDDEN\n---\n"
+    record.write_bytes(S["replace"](record.read_bytes(), b"\n---\n", hidden))
+    proc = run(s.argv, cwd=root, env=s.env)
+    equal(proc.returncode, 1, proc.stdout)
+    check.assertIn(b"[C-d4-expect] ADR-901: ambiguous front matter boundary", proc.stdout,
+                   "check text boundaries in scripts/README.md and docs/spec/adr-consolidations-v1.md")
+
+
+def render_date(root):
+    s = make("accepted", root)
+    invoke(s)
+    record = s.fixture.records / S["REC"]
+    record.write_bytes(S["field"](record.read_bytes(), "date", "2026-12-14"))
+    s.violations.append((str(record), "C-d4-status", "ADR-901: expected date 2026-12-15"))
+    invoke(s)
+
+
+def metadata_tail(root):
+    s = make("accepted", root)
+    f = s.fixture
+    for tail in (b" ", b"\n\t", "\u2003".encode(), b" \n"):
+        for path, raw in ((f.records / S["REC"], S["YES"][S["REC"]]), (f.proof / S["DRAFT"], F["DRAFT"])):
+            path.write_bytes(raw.rstrip(b"\n") + tail)
+        invoke(s)
+    for old, new, reason in (
+            (b"]\n", b"] \nMore.\n", " line 48: trailing metadata"),
+            (b"]\n", b"]x\n", " line 48: trailing metadata"),
+            (b"manual/**", b"changed/**", ": applies_to differs from proposal")):
+        # Edit the final array only. Leave front matter and index in agreement.
+        for path, raw in ((f.records / S["REC"], S["YES"][S["REC"]]), (f.proof / S["DRAFT"], F["DRAFT"])):
+            head, sep, rest = raw.rpartition(old)
+            equal(sep, old)
+            path.write_bytes(head + new + rest)
+        body = (f.records / S["REC"]).read_bytes().split(b"\n\n", 2)[2]
+        pair = dict(s.expectation, final_body_sha256=hashlib.sha256(body).hexdigest())
+        for path in (f.records / S["FILE"], f.proof / S["EXP"]):
+            path.write_bytes(F["json_bytes"](pair))
+        problem = (str(f.records / S["REC"]), "C-d4-metadata", "ADR-901" + reason)
+        invoke(s._replace(violations=[problem], expectation=pair))
+
+
+def search_only(root):
+    check.assertNotEqual(os.geteuid(), 0, "requires unprivileged POSIX traversal")
+    s = make("accepted", root / "fixture")
+    parent = s.fixture.root
+    parent.chmod(0o111)
+    try:
+        check.assertTrue(os.access(parent, os.X_OK))
+        with check.assertRaises(PermissionError):
+            os.listdir(parent)
+        invoke(s)
+    finally:
+        parent.chmod(0o700)
+
+
+def aliases(root):
+    s = make("accepted", root)
+    invoke(s)
+    for path in (s.fixture.records / S["FILE"], s.fixture.proof / S["EXP"], s.fixture.proof / S["DRAFT"]):
+        actual = path.rename(root / "linked")
+        path.symlink_to(actual)
+        proc = run(s.argv, cwd=root)
+        equal(proc.returncode, 1, proc.stderr)
+        check.assertIn(os.fsencode(path) + b": [C-d4-expect]", proc.stdout)
+        check.assertIn(b"missing, linked or wrong type of proof entry", proc.stdout)
+        path.unlink()
+        actual.rename(path)
+        invoke(s)
+
+
+def drift(root):
+    for layer in ("B", "candidate"):
+        edit = {S["DATE"]: S["YES"][S["DATE"]].replace(b"UTC.", b"GMT.")}
+        spec = {"base": "L", "L" if layer == "B" else "candidate": edit}
+        f = F["build"](root / layer, spec)
+        reason = layer + " C-d4-quote line 1: no contiguous whole-line match"
+        want = dict(failures={3: ("drift", reason)})
+        argv = [str(HERE / "check-adr"), "--proof", f.history, f.base, f.proof, f.records]
+        invoke(S["Scenario"]("current-byte", f, argv, F["git_env"](), layer, {}, S["YES"]["index.json"],
+                             *S["oracle"](f, want, "accepted")))
+
+
+def structure(root):
+    for case in ("bad-json", "prose", "invalid-and-bad", "bad-id"):
+        invoke(make(case, root / case))
+
+    # Change draft and final together and bind the edited H. A misplaced
+    # first citation must not suppress evidence for the two later blocks.
+    first = F["DRAFT"].split(b"#### Title and byline\n\n")[1].split(b"\n\n")[0] + b"\n\n"
+    context = b"## Context"
+    problem = S["problem"]
+    for case, spec, problems, blocks in (
+            ("citation", S["edited"]((first, b""), (context, first + context)),
+             [problem("marker", "ADR-901 line 17: misplaced citation")],
+             dict(lines=(17, 33, 42), failures={1: ("marker", "misplaced citation")})),
+            ("heading", S["edited"]((context, b"### Consolidated clauses\n\n" + context)),
+             [problem("marker", "ADR-901 line 27: expected one ### Consolidated clauses"),
+              problem("marker", "ADR-901 line 17: misplaced reserved heading")],
+             dict(lines=(31, 35, 44))),
+            ("fence", S["edited"]((b'["manual/**"]\n', b'["manual/**"]\n\n~~~\n')),
+             [problem("fence", "ADR-901 line 50: unclosed fence"),
+              problem("draft", "ADR-901 line 15: unclosed draft fence")], {})):
+        f = F["build"](root / case, spec)
+        argv = [str(HERE / "check-adr"), "--proof", f.history, f.base, f.proof, f.records]
+        _, evidence, effective = S["oracle"](f, blocks, "accepted")
+        invoke(S["Scenario"]("accepted", f, argv, F["git_env"](), case, {}, S["YES"]["index.json"],
+                             S["paths"](f, problems), evidence, effective))
+
+
+INFLATE = b"error: inflate: data stream error (incorrect data check)\n"
+DELTA = INFLATE + b"error: delta data unpack-initial failed\n"
+
+
+def mixed_case(root):
+    s = make("accepted", root)
+    alias = root / "History"
+    if not alias.exists():
+        alias.symlink_to(s.fixture.history)
+    proc = run([*s.argv[:-1], alias / "docs/adr"], cwd=root, env=s.env)
+    equal(proc.returncode, 1, proc.stderr)
+    check.assertIn(b"[C-d4-history] HISTORY must be separate from the candidate", proc.stdout,
+                   "check physical separation in scripts/README.md and docs/spec/adr-consolidations-v1.md")
+
+
+def delta_history(root):
+    f = F["build"](root, {"head": "A", "ref": "A"})
+    argv = [str(HERE / "check-adr"), "--proof", f.history, f.base, f.proof, f.records]
+    pair = dict(json.loads(F["expectation"]("accepted")), source_commit=f.oids["P"])
+    s = S["Scenario"]("accepted", f, argv, F["git_env"](), "delta", pair, S["YES"]["index.json"],
+                      *S["oracle"](f, {}, "accepted"))
+    invoke(s)
+    git = F["git"]
+    oid = git(f.history, "rev-parse", f.oids["P"] + ":docs/adr/001-source.md").decode().strip()
+    objects = f.history / ".git/objects"
+    git(f.history, "repack", "-ad", "--threads=1")
+    check.assertFalse((objects / oid[:2] / oid[2:]).exists())
+    index, = (objects / "pack").glob("*.idx")
+    row, = (line.split() for line in git(f.history, "verify-pack", "-v", str(index)).splitlines()
+            if line.startswith(oid.encode()))
+    equal(len(row), 7, "expected a packed delta")
+    invoke(s)
+    pack = index.with_suffix(".pack")
+    saved = pack.read_bytes()
+    damaged = bytearray(saved)
+    damaged[int(row[4]) + int(row[3]) // 2] ^= 1
+    pack.chmod(0o600)
+    try:
+        pack.write_bytes(damaged)
+        failure = subprocess.run(["git", "-C", str(f.history), "cat-file", "--batch"],
+                                 input=(oid + "\n").encode(), env=s.env, capture_output=True, timeout=10)
+        expect(failure, (0, (oid + " missing\n").encode(), DELTA))
+        why = "unavailable Git object %s: %s" % (oid, DELTA.decode().strip())
+        errors = [(f.base + ":docs/adr/001-source.md", "C-d4-history", "incomplete B census: " + why)]
+        evidence = list(s.evidence)
+        for i, line in enumerate((29, 33)):
+            faults = tuple(("C-d4-history", layer + " 001-source.md: " + why) for layer in ("P", "B"))
+            evidence[i] = (*evidence[i][:7], None, None, faults)
+            for code, reason in faults:
+                errors.append((str(f.records / S["REC"]), code,
+                               "ADR-901 line %d block %d ADR-001: %s" % (line, i + 1, reason)))
+        invoke(s._replace(violations=errors, evidence=evidence))
+    finally:
+        pack.write_bytes(saved)
+    invoke(s)
+
+
+def uncertain_delta(case, root):
+    s = make("accepted", root)
+    f = s.fixture
+    oid = f.oids["P"] if case == "delta-oid" else f.base
+    err = {"delta-oid": DELTA, "delta-inflate": INFLATE, "delta-warning": DELTA + b"warning: ignored\n",
+           "delta-io": b"error: Input/output error\n" + DELTA}[case]
+    shim, _ = F["recording_git"](root, f"""
+if 'cat-file' in args:
+    assert sys.stdin.read() == {f.base!r} + '\\n'
+    print({oid!r}, 'missing')
+    sys.stderr.buffer.write({err!r})
+    sys.exit(0)
+""")
+    proc = run(s.argv, cwd=root, env=dict(s.env, PATH=str(shim) + os.pathsep + s.env["PATH"]))
+    expect(proc, (2, b"", b"check-adr: FAILED: git cat-file (exit 0): " + err))
+
+
+def packed_history(root):
+    s = make("accepted", root)
+    f = s.fixture
+    oid = f.oids["P"]
+    prefix = f.history / ".git/objects/pack/pack"
+    prefix.parent.mkdir(exist_ok=True)
+    result = subprocess.run(["git", "-C", str(f.history), "pack-objects", str(prefix)],
+                            input=(oid + "\n").encode(), env=s.env, capture_output=True, check=True, timeout=10)
+    pack = prefix.with_name("pack-" + result.stdout.strip().decode() + ".pack")
+    S["object_path"](f, "P").unlink()
+    saved = pack.read_bytes()
+    invoke(s)
+    pack.chmod(0o600)
+    pack.write_bytes(saved[:-23] + bytes([saved[-23] ^ 1]) + saved[-22:])
+    failure = subprocess.run(["git", "-C", str(f.history), "cat-file", "--batch"],
+                             input=(oid + "\n").encode(), env=s.env, capture_output=True, timeout=10)
+    check.assertNotEqual(failure.returncode, 0)
+    check.assertIn(b"fatal: packed object " + oid.encode(), failure.stderr)
+    why = "unavailable Git object %s: %s" % (oid, failure.stderr.decode().strip())
+    want = dict(failures={n: ("history", why) for n in (1, 2, 3)})
+    errors, evidence, effective = S["oracle"](f, want, "accepted")
+    invoke(s._replace(violations=errors, evidence=evidence, effective=effective))
+    pack.write_bytes(saved)
+    invoke(s)
+
+
+EXTRA = {"bridge-isolation": bridge_isolation, "front-newlines": front_newlines, "early-closer": early_closer,
+         "render-date": render_date,
+         "metadata-tail": metadata_tail, "search-only": search_only, "aliases": aliases, "drift": drift,
+         "structure": structure, "packed-history": packed_history, "delta-history": delta_history,
+         "mixed-case": mixed_case}
+
+
+def main():
+    if sys.argv[1:2] in (["--fixture"], ["--compare-excerpt"]):
+        return S["main"]()
+    tests = {"C.end-to-end/" + case: recipe for case in S["CASES"]}
+    for group, handler, names in (
+            ("docs", docs, "facts commands"),
+            ("history", uncertain_delta, "delta-oid delta-inflate delta-warning delta-io"),
+            ("propagate", propagate, ["all", *("fail-" + name for name in ROWS)]),
+            ("errors", errors, "copy checker-helper legacy go-missing go-fails git python helper vector unknown zero bridge missing-result timeout"),
+            ("args", args, "decision override duplicate-proof incomplete-proof unknown repeated combined extra misplaced"),
+            ("writer", writer, WRITES),
+            ("swap", directory_swap, "records companion inputs history index table topics writer cleanup"),
+            ("ordinary", ordinary, "no-git explicit missing empty fenced-only universal-newlines legacy-acceptance directory-link no-writes"),
+            ("default", defaults, "stale-baseline git-missing both-and-dir-gone ownership overrides missing-base"),
+            ("modes", modes, " ".join(EXTRA) + " explicit-no-repo-fallback default-with-proof empty-with-expectation "
+             "marker-only bad-base record-error reviewed-draft isolated-import raw same-read table-and-topic index-error proof-error")):
+        for name in names.split() if isinstance(names, str) else names:
+            tests["C." + group + "/" + name] = handler
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", nargs="?")
+    selected = parser.parse_args().case
+    if selected in S["CASES"]:
+        selected = "C.end-to-end/" + selected
+    cases = [name for name in tests if selected in (None, name, name.split("/")[0])]
+    if not cases:
+        parser.error("unknown case: " + selected)
+    for name in cases:
+        with tempfile.TemporaryDirectory() as root:
+            tests[name](name.split("/")[1], Path(root).resolve())
+        print("PASS:", name, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

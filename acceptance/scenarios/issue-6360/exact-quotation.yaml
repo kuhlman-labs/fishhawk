@@ -1,0 +1,14 @@
+id: scenario:issue-6360/exact-quotation
+statement: Changing one byte, indentation, punctuation or wording with consistent draft and hashes exits 1. Exact restoration exits 0.
+verify_hint: Inspect one-byte, indent, punctuation and paraphrase CLI stdout for C-d4-quote on ADR-901 block 2, ADR-001. Blocks 1 and 3 match.
+steps: From the designated candidate root with GOPROXY=off, run for c in one-byte indent punctuation paraphrase accepted-links; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+assertions:
+    expected: Isolated quote edits fail block 2 and exact restoration succeeds.
+    observed_at_record: Each mutation exited 1 with C-d4-quote at ADR-901 block 2 ADR-001. Blocks 1 and 3 matched. Exact control exited 0.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in one-byte indent punctuation paraphrase accepted-links; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

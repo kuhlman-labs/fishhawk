@@ -1,0 +1,14 @@
+id: scenario:issue-6228/recovery-key-bound-to-parent
+statement: After a keyed recovery of A creates a child, POST /v0/runs/{run_id}/recover for a different eligible parent B in the same repository with that key returns 409 idempotency_key_conflict and no run.
+verify_hint: Observe HTTP 201 for A and 409 with the specified error.code for B in the repository-local in-process HTTP harness TestRecoverRun_IdempotencyKeyRejectsDifferentParent in backend/internal/server/recover_test.go. A recovery_not_eligible response fails this check.
+steps: From the sanctioned checkout at 7a06198fa077a26b51a7d7aa7851290f8720624a run cd backend && go test ./internal/server -count=1 -v -run '^TestRecoverRun_IdempotencyKeyRejectsDifferentParent$'. Recover flat parent A into a new child, then recover eligible flat parent B with the same repository and key.
+assertions:
+    expected: HTTP 201 then 409 idempotency_key_conflict, no run, occupant or lineage IDs, or key value in the conflict response.
+    observed_at_record: TestRecoverRun_IdempotencyKeyRejectsDifferentParent passed on 7a06198fa077a26b51a7d7aa7851290f8720624a in the in-process HTTP harness for this assertion. HTTP 201 then 409 idempotency_key_conflict, no run, occupant or lineage IDs, or key value in the conflict response.
+    repro_handle: cd backend && go test ./internal/server -count=1 -v -run '^TestRecoverRun_IdempotencyKeyRejectsDifferentParent$'
+origin:
+    issue: 6228
+    pr: 6370
+    run_id: a33c6365-75e3-49ff-8312-d3269acddb1f
+    head_sha: 7a06198fa077a26b51a7d7aa7851290f8720624a
+    recorded_at: 2026-12-14T01:52:47Z

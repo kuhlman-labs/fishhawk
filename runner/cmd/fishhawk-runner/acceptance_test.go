@@ -21,10 +21,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/acceptenv"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/agent/claudecode"
@@ -2500,7 +2502,7 @@ func TestAcceptanceTargetGate_ResolvedSourceDerivedForHandBuiltConfig(t *testing
 		gcfg := fastGateConfig()
 		gcfg.provisionCmd = tc.provisionCmd
 		var log strings.Builder
-		_, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
+		_, _, reason, detail := acceptanceTargetGate(context.Background(), gcfg, []string{hostOf(ts)}, testExpectedSHA, "run-1", &log)
 		if reason != "" {
 			t.Fatalf("reason = %q (%s), want proceed", reason, detail)
 		}
@@ -4481,5 +4483,580 @@ func TestRun_AcceptanceStage_TempDirsRemoved_PreSpawnFailure(t *testing.T) {
 	}
 	if left := acceptanceTempEntries(t, tmp); len(left) != 0 {
 		t.Errorf("pre-spawn failure leaked acceptance temp dirs: %q", left)
+	}
+}
+
+const watchDocs = "check docs/acceptance-preview.md, runner/README.md, runner/cmd/fishhawk-runner/README.md and docs/ARCHITECTURE.md"
+
+// Exercise the real classifier and worker. The gate gets one match. After
+// that the target supplies no identity until the test restores it. Advancing
+// one interval waits for the complete cycle (including confirmation).
+type runWatchFixture struct {
+	hits        atomic.Int64
+	healthy     atomic.Bool
+	tick, ready chan struct{}
+	onConfirm   func()
+	watches     []*acceptanceTargetWatch
+	torn        string
+	ships       *[]string
+}
+
+func newRunWatchFixture(t *testing.T, fu *fakeUploader, head string) *runWatchFixture {
+	t.Helper()
+	clearLegacyPreviewEnv(t)
+	oldDir := acceptanceTreeDir
+	acceptanceTreeDir = t.TempDir()
+	t.Cleanup(func() { acceptanceTreeDir = oldDir })
+	f := &runWatchFixture{tick: make(chan struct{}), ready: make(chan struct{}, 1), torn: markerPath(t)}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(f.torn); !os.IsNotExist(err) {
+			t.Error("probe after teardown")
+		}
+		if f.hits.Add(1) == 1 || f.healthy.Load() {
+			_, _ = fmt.Fprintf(w, `{"git_sha":%q}`, head)
+		} else {
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	t.Cleanup(ts.Close)
+	fu.promptResp.EgressTargetHosts = []string{hostOf(ts)}
+	fu.promptResp.AcceptanceExpectedHeadSHA = head
+	t.Setenv(previewTeardownCmdEnv, "echo torn >> "+f.torn)
+	f.ships = markerAtShip(fu, f.torn)
+
+	old := startAcceptanceTargetWatch
+	t.Cleanup(func() { startAcceptanceTargetWatch = old })
+	startAcceptanceTargetWatch = func(ctx context.Context, seed targetWatchSeed, probe targetWatchProbe) *acceptanceTargetWatch {
+		if seed.authority != hostOf(ts) || seed.expectedSHA != head || !seed.everVerified || f.hits.Load() != 1 {
+			t.Errorf("watch started with %+v after %d requests, want gate match only", seed, f.hits.Load())
+		}
+		wait := func(ctx context.Context, d time.Duration) bool {
+			if d != targetWatchInterval {
+				if f.onConfirm != nil {
+					f.onConfirm()
+				}
+				return ctx.Err() == nil // confirmation
+			}
+			f.ready <- struct{}{}
+			select {
+			case <-f.tick:
+				return true
+			case <-ctx.Done():
+				if _, err := os.Stat(f.torn); !os.IsNotExist(err) {
+					t.Error("worker still running after teardown")
+				}
+				return false
+			}
+		}
+		w := newAcceptanceTargetWatch(ctx, seed, probe, time.Now, wait)
+		f.watches = append(f.watches, w)
+		t.Cleanup(func() { w.stop(false) })
+		f.waitReady(t)
+		return w
+	}
+	return f
+}
+
+func (f *runWatchFixture) waitReady(t *testing.T) {
+	t.Helper()
+	select {
+	case <-f.ready:
+	case <-time.After(scaledD(5 * time.Second)):
+		t.Fatal("watch did not arm its interval")
+	}
+}
+
+func (f *runWatchFixture) cycle(t *testing.T) {
+	t.Helper()
+	select {
+	case f.tick <- struct{}{}:
+	case <-time.After(scaledD(5 * time.Second)):
+		t.Fatal("no watch waiting for an interval")
+	}
+	f.waitReady(t)
+}
+
+func (f *runWatchFixture) check(t *testing.T, starts int, hits int64, teardown bool) {
+	t.Helper()
+	if len(f.watches) != starts || f.hits.Load() != hits {
+		t.Errorf("watch starts/probes = %d/%d, want %d/%d (%s)", len(f.watches), f.hits.Load(), starts, hits, watchDocs)
+	}
+	for _, w := range f.watches {
+		select {
+		case <-w.done:
+		default:
+			t.Error("watch still live when run returned", watchDocs)
+		}
+	}
+	want := ""
+	if teardown {
+		want = "torn\n"
+		if len(*f.ships) > 0 && (*f.ships)[0] != "trace:true" {
+			t.Errorf("teardown incomplete at first ship: %v (%s)", *f.ships, watchDocs)
+		}
+	}
+	if got := readMarker(t, f.torn); got != want {
+		t.Errorf("teardown marker %q, want %q", got, want)
+	}
+}
+
+// Inspect both uploaded packs even on failure. A model result event is
+// history, never a substitute for the runner's acceptance_evidence.
+func checkRunWatchTraces(t *testing.T, fu *fakeUploader, log, phase string, count int, agentFailed bool, evidence func(string, []byte)) {
+	t.Helper()
+	const lost = "acceptance_target_lost"
+	var want map[string]any
+	n := 0
+	if phase != "" {
+		n = 1
+	}
+	lines := logLines(log, lost)
+	if len(lines) != n {
+		t.Errorf("loss logs = %d, want %d", len(lines), n)
+	}
+	if len(lines) == 1 {
+		var fields map[string]any
+		if err := json.Unmarshal([]byte(lines[0]), &fields); err != nil {
+			t.Error(err)
+		}
+		stamp, _ := fields["time"].(string)
+		when, err := time.Parse(time.RFC3339Nano, stamp)
+		want = map[string]any{"event": lost, "time": stamp, "phase": phase, "outcome": "unverifiable",
+			"run_id": acceptanceTestRunID, "stage_id": acceptanceTestStageID, "demoted_count": float64(count)}
+		if err != nil || when.IsZero() || !strings.HasSuffix(stamp, "Z") || !reflect.DeepEqual(fields, want) {
+			t.Errorf("loss log %v, want %v", fields, want)
+		}
+		delete(want, "event")
+		want["check"] = lost
+	}
+	if len(fu.gotShipCalls) != 2 {
+		t.Errorf("trace calls = %d, want raw and redacted", len(fu.gotShipCalls))
+	}
+	for i, call := range fu.gotShipCalls {
+		if (i == 0 && call.Variant != "raw") || (i == 1 && call.Variant != "redacted") {
+			t.Errorf("trace %d variant %s", i, call.Variant)
+		}
+		m, events, _, err := openBundleForTest(call.Bundle)
+		if err != nil {
+			t.Errorf("open %s: %v", call.Variant, err)
+			continue
+		}
+		if m.AgentFailed != agentFailed || m.AgentFailureCategory != "" || (!agentFailed && m.AgentFailureReason != "") {
+			t.Errorf("%s agent_failed=%t reason=%q override=%q, want agent_failed=%t", call.Variant, m.AgentFailed, m.AgentFailureReason, m.AgentFailureCategory, agentFailed)
+		}
+		losses, reports := 0, 0
+		for _, e := range events {
+			switch e.Kind {
+			case "policy_event":
+				var fields map[string]any
+				if json.Unmarshal(e.Data, &fields) == nil && fields["check"] == lost {
+					losses++
+					if !reflect.DeepEqual(fields, want) || e.Timestamp.UTC().Format(time.RFC3339Nano) != fields["time"] {
+						t.Errorf("%s loss = %s, want %v", call.Variant, e.Data, want)
+					}
+				}
+			case "acceptance_evidence":
+				reports++
+				if evidence != nil {
+					evidence(call.Variant, e.Data)
+				}
+			}
+		}
+		if losses != n || reports > 1 || (reports == 1) != (evidence != nil) {
+			t.Errorf("%s loss events=%d (want %d), acceptance_evidence=%d (wanted=%t) (%s)", call.Variant, losses, n, reports, evidence != nil, watchDocs)
+		}
+	}
+}
+
+func checkWatchRow(t *testing.T, where string, body []byte, id, result string) {
+	t.Helper()
+	var v struct {
+		Verdict  string
+		Criteria []acceptanceCriterionResult
+	}
+	if json.Unmarshal(body, &v) != nil || v.Verdict != "passed" || len(v.Criteria) == 0 ||
+		v.Criteria[0].ID != id || v.Criteria[0].Result != result ||
+		(result == "undecidable" && !bytes.Contains(v.Criteria[0].UndecidableReason, []byte("Runner-confirmed target loss"))) {
+		t.Errorf("%s want passed envelope with %s %s, got %.300s (%s)", where, id, result, body, watchDocs)
+	}
+}
+
+func TestRun_AcceptanceStage_TargetWatch(t *testing.T) {
+	for _, name := range []string{
+		"noTarget", "preSpawnRefusal", "earlyReturn", "finalOnly", "periodicRecovered",
+		"cancelled", "agentFailure", "shortFailure", "zeroPass", "healthy", "redaction", "smallerLimit",
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, fu, args := acceptanceStageSetup(t)
+			f := newRunWatchFixture(t, fu, gitHead(t, repo))
+			inv := &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}}
+			wantExit, starts, invokes, ships := exitOK, 1, 1, 1
+			hits, teardown := int64(3), true
+			phase, count, result := "final", 1, "undecidable"
+			secret := "ghp_" + strings.Repeat("b", 36)
+			const middle = "middle-evidence-sentinel"
+			switch name {
+			case "noTarget":
+				fu.promptResp.EgressTargetHosts = nil
+				starts, hits, teardown = 0, 0, false
+				phase, count, result = "", 0, "passed"
+			case "preSpawnRefusal":
+				fu.promptResp.AcceptanceExpectedHeadSHA = "not-the-admitted-head"
+				wantExit, starts, hits, invokes, ships = exitFailure, 0, 1, 0, 0
+			case "earlyReturn":
+				if err := os.MkdirAll(filepath.Join(acceptanceKeyedVerdictPath(), "child"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				wantExit, hits, invokes, ships = exitFailure, 1, 0, 0
+			case "periodicRecovered":
+				inv.onInvoke = func(int, agent.Invocation) {
+					f.cycle(t)
+					f.healthy.Store(true)
+					f.cycle(t)
+				}
+				phase, hits = "periodic", 4
+			case "cancelled":
+				cancel := withCancelableRunnerContext(t)
+				inv.onInvoke = func(int, agent.Invocation) { cancel() }
+				inv.canned = agent.Result{FailureCategory: "A", FailureReason: "cancelled"}
+				inv.returnErr = context.Canceled
+				wantExit, hits, ships, phase, count = exitCancelled, 1, 0, "", 0
+			case "agentFailure", "shortFailure":
+				if name == "agentFailure" {
+					inv.onInvoke = func(int, agent.Invocation) { f.cycle(t) }
+					phase = "periodic"
+				} else {
+					hits, phase = 1, ""
+				}
+				inv.canned = agent.Result{FailureCategory: "A", FailureReason: "agent failed"}
+				inv.returnErr = agent.ErrAgentFailed
+				wantExit, ships, count = exitFailure, 0, 0
+			case "zeroPass":
+				inv.canned.StructuredOutput = []byte(`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed","Result":"skipped"}]}`)
+				count, result = 0, "skipped"
+			case "healthy":
+				f.healthy.Store(true)
+				phase, count, result, hits = "", 0, "passed", 2
+			case "redaction":
+				withKnownValues(t, redaction.KnownValue{Name: "ACC_TOKEN", Value: knownTestValue()})
+				inv.canned.StructuredOutput = []byte(`{"verdict":"passed","criteria":[{"id":"AC1","result":"passed","observed":"` + secret + " " + knownTestValue() + `"}]}`)
+			case "smallerLimit":
+				t.Setenv(previewTeardownCmdEnv, "")
+				teardown = false
+				inv.canned.StructuredOutput = oversizedAcceptanceVerdict(t, 54000, middle)
+				fu.acceptanceLimitBytes = 4000
+				ships = 2
+			}
+			withFakeInvoker(t, inv)
+			var log strings.Builder
+			code := run(args, &log)
+			if code != wantExit || inv.callIdx != invokes || len(fu.acceptanceBodies) != ships {
+				t.Errorf("exit/invocations/verdicts = %d/%d/%d, want %d/%d/%d\n%s", code, inv.callIdx, len(fu.acceptanceBodies), wantExit, invokes, ships, log.String())
+			}
+			f.check(t, starts, hits, teardown)
+			if invokes == 0 {
+				reason := acceptanceReasonTargetStale
+				if name == "earlyReturn" {
+					reason = "acceptance_stale_verdict_clear"
+				}
+				assertRunnerFailed(t, log.String(), reason)
+				return
+			}
+			if ships == 0 {
+				checkRunWatchTraces(t, fu, log.String(), phase, count, true, nil)
+				return
+			}
+			check := func(where string, body []byte) {
+				checkWatchRow(t, where, body, "AC1", result)
+				if name == "zeroPass" && (bytes.Contains(body, []byte(`"Result"`)) || bytes.Contains(body, []byte(`"result":"passed"`))) {
+					t.Errorf("%s retained shadow pass: %s", where, body)
+				}
+				if name == "redaction" && (bytes.Contains(body, []byte(secret)) || bytes.Contains(body, []byte(knownTestValue())) ||
+					!bytes.Contains(body, []byte(knownMarker)) || bytes.Count(body, []byte("[REDACTED:")) < 2) {
+					t.Errorf("%s missing scrubbed observation", where)
+				}
+				if name == "smallerLimit" && bytes.Contains(body, []byte(middle)) != (where != "wire") {
+					t.Errorf("%s expected full evidence only in packs", where)
+				}
+			}
+			checkRunWatchTraces(t, fu, log.String(), phase, count, false, check)
+			for i, body := range fu.acceptanceBodies {
+				check("wire", body)
+				if name == "smallerLimit" && ((len(body) > fu.acceptanceLimitBytes) != (i == 0) || len(body) > upload.MaxAcceptanceVerdictBytes || !bytes.Contains(body, []byte("truncated"))) {
+					t.Errorf("unexpected bounded attempt %d size %d", i+1, len(body))
+				}
+			}
+		})
+	}
+}
+
+// Keep the report eligible for persistence and supply a real transcript.
+// A fall-through on error can therefore change both deliveries and the ref.
+const (
+	watchPass       = `{"verdict":"passed","criteria":{"run-readable":{"result":"passed","steps_taken":"GET /runs/101","expected":"widget run","observed":"widget run 101"}}}`
+	watchTranscript = `{"criteria":[{"id":"run-readable","requests":[{"method":"GET","path":"/runs/101","status":200,"elapsed_ms":13}],"assertion":"run exists","outcome":"passed","wall_ms":19}]}`
+	watchLedger     = "acceptance/scenarios/retired.yaml"
+)
+
+func watchRetirementSetup(t *testing.T, report string) (string, *fakeUploader, []string, *runWatchFixture) {
+	t.Helper()
+	_, origin, fu, args := acceptanceReplayStageSetup(t)
+	p := fu.promptResp
+	p.AcceptanceCriteriaIDs = []string{"run-readable"}
+	p.AcceptanceCriteria = []upload.AcceptanceCriterionEntry{{ID: "run-readable", Statement: "Read the widget run", Drivable: true}}
+	f := newRunWatchFixture(t, fu, p.AcceptanceExpectedHeadSHA)
+	withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true}, onInvoke: func(int, agent.Invocation) {
+		if report != "" {
+			mustWrite(t, acceptanceKeyedVerdictPath(), report)
+		}
+		mustWrite(t, acceptanceTranscriptPath(acceptanceTestRunID, acceptanceTestStageID), watchTranscript)
+	}})
+	return origin, fu, args, f
+}
+
+// Only record deliveries the real upload client could make with this context.
+type watchContextUploader struct{ *fakeUploader }
+
+func (u watchContextUploader) ShipTrace(ctx context.Context, args upload.ShipArgs) (*upload.ShipResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return u.fakeUploader.ShipTrace(ctx, args)
+}
+
+func (u watchContextUploader) ShipAcceptance(ctx context.Context, args upload.ShipAcceptanceArgs) (*upload.ShipAcceptanceResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return u.fakeUploader.ShipAcceptance(ctx, args)
+}
+
+func TestRun_AcceptanceStage_CancelDuringFinalConfirmation(t *testing.T) {
+	origin, fu, args, f := watchRetirementSetup(t, watchPass)
+	// No periodic tick is released. Only a successful invocation starts
+	// the final probe, whose first miss enters the confirmation wait.
+	f.onConfirm = withCancelableRunnerContext(t)
+	newUploadClient = func(string) uploadClient { return watchContextUploader{fu} }
+
+	var log strings.Builder
+	code := run(args, &log)
+	f.check(t, 1, 2, true)
+	if code != exitCancelled || len(logLines(log.String(), "runner_cancelled")) != 1 || len(logLines(log.String(), "acceptance_target_lost")) != 0 {
+		t.Errorf("want cancellation without confirmed loss, exit=%d\n%s", code, log.String())
+	}
+	if len(fu.gotShipCalls) != 0 || len(fu.shipCallOrder) != 0 || pushedReport(fu) != nil {
+		t.Errorf("delivery after cancellation: traces=%d evidence=%v pushed=%t", len(fu.gotShipCalls), fu.shipCallOrder, pushedReport(fu) != nil)
+	}
+	if head := tgit(t, origin, "rev-parse", fu.promptResp.AcceptanceRunBranch); head != fu.promptResp.AcceptanceExpectedHeadSHA {
+		t.Errorf("cancellation changed scenario branch to %s", head)
+	}
+}
+
+func TestRun_AcceptanceStage_DemotionFailure(t *testing.T) {
+	for _, fault := range []string{"decode", "rewrite", "revalidation", "partialResult"} {
+		t.Run(fault, func(t *testing.T) {
+			checkTargetLossFailure(t, watchPass, "acceptance_verdict_demotion_failed", fault)
+		})
+	}
+}
+
+func TestRun_AcceptanceStage_TargetLossInvalid(t *testing.T) {
+	for _, tc := range []struct{ name, report, reason string }{
+		{"missing", "", "acceptance_verdict_missing"},
+		{"malformed", `{"verdict":`, "acceptance_verdict_invalid"},
+		{"unknownID", `{"verdict":"passed","criteria":[{"id":"not-served","result":"passed"}]}`, "acceptance_verdict_invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkTargetLossFailure(t, tc.report, tc.reason, "") })
+	}
+}
+
+func checkTargetLossFailure(t *testing.T, report, reason, fault string) {
+	t.Helper()
+	origin, fu, args, f := watchRetirementSetup(t, report)
+	p := fu.promptResp
+	branch := p.AcceptanceRunBranch
+	tree := tgit(t, origin, "ls-tree", "-r", branch)
+	old := demoteOnTargetLoss
+	t.Cleanup(func() { demoteOnTargetLoss = old })
+	calls := 0
+	demoteOnTargetLoss = func(body []byte, ids []string, loss *acceptanceTargetLoss) ([]byte, int, error) {
+		calls++
+		const normalized = `{"verdict":"passed","criteria":[{"id":"run-readable","result":"passed","observed":"widget run 101","expected":"widget run","steps_taken":"GET /runs/101"}]}`
+		if string(body) != normalized || !slices.Equal(ids, []string{"run-readable"}) || loss == nil || loss.phase != "final" || loss.outcome != probeUnverifiable {
+			t.Errorf("expected normalized pass before replay and confirmed loss, got %s ids=%v loss=%+v", body, ids, loss)
+		}
+		var out []byte
+		var count int
+		var err error
+		var want string
+		switch fault {
+		case "decode":
+			want = "decode verdict for target loss"
+			out, count, err = old(body[:len(body)-1], ids, loss)
+		case "rewrite":
+			want = "rewrite verdict for target loss"
+			rewritten, n, inner := old(body, ids, loss)
+			var fields map[string]any
+			if inner != nil || n != 1 || json.Unmarshal(rewritten, &fields) != nil {
+				t.Fatalf("expected one demoted pass before marshal fault: n=%d err=%v", n, inner)
+			}
+			fields["criteria"] = json.RawMessage("[")
+			out, count, err = encodeDemotedVerdict(fields, n, ids)
+		case "revalidation":
+			want = "revalidate verdict after target loss"
+			out, count, err = old(body, []string{"disjoint"}, loss)
+		case "partialResult":
+			return body, 7, errors.New("untrusted-demotion-detail")
+		default:
+			t.Error("demoter reached on invalid evidence")
+			return old(body, ids, loss)
+		}
+		if out != nil || count != 0 || err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s fault returned %s count=%d err=%v, want %s and no output", fault, out, count, err, want)
+		}
+		return out, count, fmt.Errorf("untrusted-demotion-detail: %w", err)
+	}
+	var log strings.Builder
+	code := run(args, &log)
+	out := log.String()
+	if code != exitFailure {
+		t.Errorf("run exit %d, want exitFailure", code)
+	}
+	if (fault != "" && calls != 1) || (fault == "" && calls != 0) {
+		t.Errorf("demoter calls=%d for fault %q", calls, fault)
+	}
+	var completed struct {
+		Outcome, Category, Reason string
+		ErrClass                  string `json:"err_class"`
+	}
+	lines := logLines(out, "runner_completed")
+	if len(lines) != 1 || json.Unmarshal([]byte(lines[0]), &completed) != nil ||
+		completed.Outcome != "failed" || completed.Category != "B" || completed.ErrClass != "other" ||
+		!strings.HasPrefix(completed.Reason, reason) {
+		t.Errorf("want failed category B %s, got %v (%s)", reason, lines, watchDocs)
+	}
+	if len(logLines(out, reason)) != 1 || strings.Contains(out, "untrusted-demotion-detail") {
+		t.Errorf("missing or unsafe %s diagnostic:\n%s", reason, out)
+	}
+	f.check(t, 1, 3, true)
+	checkRunWatchTraces(t, fu, out, "final", 0, false, nil)
+	if len(fu.shipCallOrder) != 0 || fu.gotTranscriptArgs != nil || fu.gotAcceptanceArgs != nil || strings.Contains(out, `"event":"acceptance_transcript_`) {
+		t.Errorf("unexpected capture or delivery after %s: %v", reason, fu.shipCallOrder)
+	}
+	if dr := dropReport(fu); len(fu.gotPRCalls) != 1 || dr == nil || dr.Reason != reason || !slices.Equal(dr.RetiredScenarios, p.AcceptanceRetiredScenarios) || pushedReport(fu) != nil {
+		t.Errorf("expected only retirement drop %q, got %d reports, pushed=%t", reason, len(fu.gotPRCalls), pushedReport(fu) != nil)
+	}
+	head := tgit(t, origin, "rev-parse", branch)
+	after := tgit(t, origin, "ls-tree", "-r", branch)
+	if head != p.AcceptanceExpectedHeadSHA || after != tree || strings.Contains(after, watchLedger) {
+		t.Errorf("private ref/tree changed: %s\n%s", head, after)
+	}
+}
+
+func TestRun_AcceptanceStage_TargetLossPersistence(t *testing.T) {
+	for _, name := range []string{"healthy", "retirementOnly", "replay"} {
+		t.Run(name, func(t *testing.T) {
+			report := watchPass
+			if name == "replay" {
+				report = `{"verdict":"passed","criteria":[{"id":"run-readable","result":"passed"},{"id":"scenario:issue-7/crit-c","result":"passed"}]}`
+			}
+			origin, fu, args, f := watchRetirementSetup(t, report)
+			p := fu.promptResp
+			phase, count, result := "final", 1, "undecidable"
+			hits := int64(3)
+			if name == "healthy" {
+				f.healthy.Store(true)
+				phase, count, result, hits = "", 0, "passed", 2
+				old := demoteOnTargetLoss
+				t.Cleanup(func() { demoteOnTargetLoss = old })
+				demoteOnTargetLoss = func(b []byte, ids []string, l *acceptanceTargetLoss) ([]byte, int, error) {
+					t.Error("healthy target reached demoter")
+					return old(b, ids, l)
+				}
+			}
+			if name == "replay" {
+				p.AcceptanceRetiredScenarios = nil
+				count = 2
+			}
+			var log strings.Builder
+			if code := run(args, &log); code != exitOK {
+				t.Errorf("run=%d\n%s", code, log.String())
+			}
+			f.check(t, 1, hits, true)
+			check := func(where string, body []byte) {
+				checkWatchRow(t, where, body, "run-readable", result)
+				var v struct {
+					Criteria   []acceptanceCriterionResult
+					Replay     scenario.ReplaySet
+					Transcript *upload.AcceptanceTranscriptRef
+				}
+				if json.Unmarshal(body, &v) != nil || (v.Transcript != nil) != (where == "wire") || (name == "replay" && (v.Replay.CorpusSize != 1 || v.Replay.Served != 1)) ||
+					(name != "replay" && (v.Replay.CorpusSize != 0 || v.Replay.RetiredExcluded != 1)) {
+					t.Errorf("%s missing replay or wrong transcript reference: %s", where, body)
+				}
+				if name == "replay" && (len(v.Criteria) != 2 || v.Criteria[1].ID != "scenario:issue-7/crit-c" || v.Criteria[1].Result != "undecidable" || len(v.Criteria[1].UndecidableReason) == 0 ||
+					len(v.Replay.Scenarios) != 1 || v.Replay.Scenarios[0].ScenarioID != v.Criteria[1].ID) {
+					t.Errorf("%s missed replay demotion or attribution: %s", where, body)
+				}
+			}
+			checkRunWatchTraces(t, fu, log.String(), phase, count, false, check)
+			if !slices.Equal(fu.shipCallOrder, []string{"transcript", "acceptance"}) || fu.gotTranscriptArgs == nil || !bytes.Contains(fu.gotTranscriptArgs.Body, []byte(`"outcome":"passed"`)) {
+				t.Errorf("want original passing transcript then verdict, deliveries=%v", fu.shipCallOrder)
+			}
+			for _, body := range fu.acceptanceBodies {
+				check("wire", body)
+			}
+			head := tgit(t, origin, "rev-parse", p.AcceptanceRunBranch)
+			if name == "replay" {
+				if head != p.AcceptanceExpectedHeadSHA || pushedReport(fu) != nil {
+					t.Error("withdrawn replay changed corpus")
+				}
+				return
+			}
+			var wantIDs []string
+			files := watchLedger
+			if name == "healthy" {
+				wantIDs = []string{"scenario:issue-101/run-readable"}
+				files = "acceptance/scenarios/issue-101/run-readable.yaml\n" + files
+			}
+			if pr := pushedReport(fu); pr == nil || dropReport(fu) != nil || !slices.Equal(pr.ScenarioIDs, wantIDs) ||
+				!slices.Equal(pr.RetiredScenarios, p.AcceptanceRetiredScenarios) || pr.HeadSHA != head || pr.BaseSHA != p.AcceptanceExpectedHeadSHA {
+				t.Errorf("want push of %v and retirement at %s\n%s", wantIDs, head, log.String())
+			}
+			ledger, err := ledgerAt(t.Context(), origin, head, watchLedger)
+			changed := tgit(t, origin, "diff", "--name-only", p.AcceptanceExpectedHeadSHA, head)
+			if err != nil || !slices.Equal(ledger, p.AcceptanceRetiredScenarios) || changed != files {
+				t.Errorf("private origin changed %q, want %q, ledger=%v err=%v", changed, files, ledger, err)
+			}
+		})
+	}
+}
+
+// The log is serialized separately from the event. Local CLI IDs are not
+// limited to the UUIDs the backend dispatches. Exercise each bound without
+// exceeding the filesystem's limit for a keyed verdict filename.
+func TestRun_AcceptanceStage_TargetLossLogBounds(t *testing.T) {
+	for flag, key := range map[string]string{"--run-id": "run_id", "--stage-id": "stage_id"} {
+		t.Run(key, func(t *testing.T) {
+			repo, fu, args := acceptanceStageSetup(t)
+			f := newRunWatchFixture(t, fu, gitHead(t, repo))
+			// Keep the lineage directory's eight-byte short ID ASCII.
+			long := "123456789" + strings.Repeat("界", 42)
+			args[slices.Index(args, flag)+1] = long
+			if key == "stage_id" {
+				fu.promptResp.StageID = long
+			}
+			withFakeInvoker(t, &fakeInvoker{canned: agent.Result{OK: true, StructuredOutput: []byte(passedVerdict)}})
+			var log strings.Builder
+			if code := run(args, &log); code != exitOK {
+				t.Fatalf("run=%d\n%s", code, log.String())
+			}
+			f.check(t, 1, 3, true)
+			line := gateEventLine(t, log.String(), "acceptance_target_lost")
+			var fields map[string]any
+			if json.Unmarshal([]byte(line), &fields) != nil || fields[key] != long[:126] {
+				t.Errorf("loss log must bound %s on rune boundaries: %s", key, line)
+			}
+		})
 	}
 }

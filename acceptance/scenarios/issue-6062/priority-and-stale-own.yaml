@@ -1,0 +1,15 @@
+id: scenario:issue-6062/priority-and-stale-own
+statement: Given competing requests, fishhawk_await_audit and fishhawk_await_review prefer a live own request, then a live campaign peer, then a visible workspace peer. A stale pending row on a failed or settled filing stage does not hide a later live request.
+verify_hint: Compare pending_amendment.id and pending_amendment_run_id in both MCP tool outputs as the first source settles in repository-local TestAwaitAmendment_OwnFirst, TestAwaitAmendment_StaleOwn, TestAwaitAmendment_CampaignOrder and TestAwaitAmendment_WorkspacePriority in await_amendment_test.go. With only a failed filing stage, expect timeout or pending.
+steps: Check GET /v0/dev/fixtures for amendment scenarios. Use the in-memory MCP sessions at bcd4ab287bb9d04f29f65ad4f061210d1133f4ed and evaluate their response assertions. Run cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAmendment_OwnFirst|TestAwaitAmendment_StaleOwn|TestAwaitAmendment_FilingStages|TestAwaitAmendment_CampaignOrder|TestAwaitAmendment_WorkspacePriority)$'
+steps_carried_from: head bcd4ab287bb9d04f29f65ad4f061210d1133f4ed recorded_at 2026-12-14T02:10:13Z
+assertions:
+    expected: Both waits prefer own, including matching awaiting_scope_decision, then live campaign, then visible workspace. Failed stale rows cannot mask eligible requests.
+    observed_at_record: Own-first, stale-own, campaign ordering and workspace priority passed, including distinct awaiting_scope_decision, failed, queued, absent and null stage cases. 436 passing test and subtest results across two runs.
+    repro_handle: cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAmendment_OwnFirst|TestAwaitAmendment_StaleOwn|TestAwaitAmendment_FilingStages|TestAwaitAmendment_CampaignOrder|TestAwaitAmendment_WorkspacePriority)$'
+origin:
+    issue: 6062
+    pr: 6378
+    run_id: 2cf42a2f-96fd-4547-926d-aa282bc860b8
+    head_sha: 3cb14c88c115021c8f1e2215cea82ce48eb72e38
+    recorded_at: 2026-12-14T18:38:32Z

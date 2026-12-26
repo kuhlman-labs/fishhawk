@@ -86,7 +86,7 @@ func (q *Queries) EnsureRepoACLPurgeWatermark(ctx context.Context, arg EnsureRep
 }
 
 const getRepoACLEntry = `-- name: GetRepoACLEntry :one
-SELECT id, provider, subject, repo, permission, checked_at, created_at, updated_at FROM repo_acl_entries
+SELECT id, provider, subject, repo, permission, checked_at, created_at, updated_at, repository_id FROM repo_acl_entries
  WHERE provider = $1
    AND subject = $2
    AND repo = $3
@@ -112,6 +112,7 @@ func (q *Queries) GetRepoACLEntry(ctx context.Context, arg GetRepoACLEntryParams
 		&i.CheckedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RepositoryID,
 	)
 	return i, err
 }
@@ -128,7 +129,7 @@ ON CONFLICT (provider, subject, repo) DO UPDATE
    SET permission = EXCLUDED.permission,
        checked_at = now(),
        updated_at = now()
-RETURNING id, provider, subject, repo, permission, checked_at, created_at, updated_at
+RETURNING id, provider, subject, repo, permission, checked_at, created_at, updated_at, repository_id
 `
 
 type UpsertRepoACLEntryGuardedParams struct {
@@ -171,6 +172,7 @@ func (q *Queries) UpsertRepoACLEntryGuarded(ctx context.Context, arg UpsertRepoA
 		&i.CheckedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RepositoryID,
 	)
 	return i, err
 }

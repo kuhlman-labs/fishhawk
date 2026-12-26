@@ -1,0 +1,21 @@
+{
+  "schema_version": "adr-clauses-v1",
+  "adr_id": "ADR-001",
+  "scope": ["src/**"],
+  "clauses": [
+    {"id": "ADR-001.store", "kind": "rule", "paths": ["src/**"], "heading_path": ["Decision", "Writes"],
+     "quote": "- Store each record.\n  - Preserve its key.", "qualifies": []},
+    {"id": "ADR-001.online", "kind": "condition", "paths": ["src/**"], "heading_path": ["Decision", "Writes"],
+     "quote": "  - When online, wait for confirmation.", "qualifies": ["ADR-001.store"]},
+    {"id": "ADR-001.offline", "kind": "exception", "paths": ["src/**"], "heading_path": ["Decision", "Writes"],
+     "quote": "  - When offline, queue the write instead.", "qualifies": ["ADR-001.store"]},
+    {"id": "ADR-001.format", "kind": "rule", "paths": ["src/**"], "heading_path": ["Decision", "Encoding"],
+     "quote": "- Encode records as UTF-8.", "qualifies": []}
+  ],
+  "relationships": [],
+  "exclusions": [],
+  "deviations": [
+    {"id": "ADR-001.import", "affected": ["ADR-001.store"], "owner_issue": 201, "closure_check": "Verify all imported records persist"},
+    {"id": "ADR-001.retry", "affected": ["ADR-001.store"], "owner_issue": 201, "closure_check": "Verify retries persist queued records"}
+  ]
+}

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auditcheckpublisher"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/invariantmonitor"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
@@ -1464,4 +1466,328 @@ func TestReportedHead_FormattersPinTheirBounds(t *testing.T) {
 	if len(d.forgeParents) != reportedHeadMaxParents {
 		t.Errorf("assert: forge parents = %d, want capped at %d", len(d.forgeParents), reportedHeadMaxParents)
 	}
+}
+
+// Test the actual structured record. Different observations (including
+// case-only changes) must remain distinguishable, even on an early exit.
+func TestVouchProofDiagnostics(t *testing.T) {
+	runID := uuid.New()
+	fingerprint := func(name string) string {
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(name)))[:16]
+	}
+	pr := forge.PullRequest{HeadSHA: proofV, HeadRepoFullName: "Other/App", HeadRef: "work/parent", BaseRef: "release/X"}
+	success := vouchProofDiagnostics{
+		Decision: vouchVerified, PRNumber: 5943, ExpectedRepo: pr.HeadRepoFullName,
+		Prior: evidenceMerge, FirstPR: pr, LastPR: pr, AheadCount: 5,
+		Base: vouchBaseProof{
+			Decision: vouchBaseProven, Parents: []string{evidenceMerge, proofB},
+			FirstTip: proofT, LastTip: proofT, BaseCount: 4, GapCount: 2, FirstGap: proofA,
+			Evidence: vouchBaseEvidence{
+				HeadRef: pr.HeadRef, BaseRef: pr.BaseRef,
+				Source: "slices_integrated+base_fold", Sequences: []int64{19, 23, 27},
+			},
+		},
+	}
+	check := func(t *testing.T, d vouchProofDiagnostics, sha string, want map[string]any) {
+		t.Helper()
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		logger.LogAttrs(t.Context(), slog.LevelInfo, "proof", d.logAttrs(runID, sha, d.Decision == vouchVerified)...)
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		// Only these proof attributes and the three standard slog fields.
+		if len(got) != 37+3 {
+			t.Errorf("assert: unexpected proof log fields: %s", buf.String())
+		}
+		for key, value := range want {
+			expected, _ := json.Marshal(value)
+			if !bytes.Equal(got[key], expected) {
+				t.Errorf("assert: %s = %s, want %s", key, got[key], expected)
+			}
+		}
+		if strings.Contains(buf.String(), "SENTINEL") || strings.Contains(d.refusalNote(sha), "SENTINEL") {
+			t.Errorf("assert: untrusted value escaped into log or note: %s", buf.String())
+		}
+	}
+	t.Run("success", func(t *testing.T) {
+		repo, head, base := fingerprint("Other/App"), fingerprint("work/parent"), fingerprint("release/X")
+		check(t, success, proofV, map[string]any{
+			"run_id": runID.String(), "pr_number": 5943, "recorded_head_advanced": true,
+			"proof_mode": "base_merge", "decision": "verified", "base_decision": "base_proven",
+			"evidence_source": "slices_integrated+base_fold", "evidence_refusal": "(absent)",
+			"evidence_count": 3, "evidence_seq_min": 19, "evidence_seq_max": 27,
+			"prior_head_sha": evidenceMerge, "vouched_sha": proofV, "first_live_sha": proofV, "last_live_sha": proofV,
+			"fixup_head_sha": "(absent)", "acceptance_head_sha": "(absent)",
+			"parent_count": 2, "first_parent_sha": evidenceMerge, "second_parent_sha": proofB,
+			"first_base_tip_sha": proofT, "last_base_tip_sha": proofT,
+			"behind_count": 0, "ahead_count": 5, "base_count": 4, "gap_count": 2,
+			"first_gap_sha": proofA, "remaining_gap_sha": "(absent)",
+			"expected_repo": repo, "expected_head_ref": head, "expected_base_ref": base,
+			"first_repo": repo, "first_head_ref": head, "first_base_ref": base,
+			"last_repo": repo, "last_head_ref": head, "last_base_ref": base,
+		})
+		if note := success.refusalNote(proofV); note != "" {
+			t.Errorf("assert: verified note = %q", note)
+		}
+	})
+	t.Run("partial-read", func(t *testing.T) {
+		d := success
+		d.Decision, d.LastPR = vouchRereadFailed, forge.PullRequest{}
+		check(t, d, proofV, map[string]any{
+			"decision": "pr_reread_failed", "base_decision": "base_proven", "recorded_head_advanced": false,
+			"first_live_sha": proofV, "last_live_sha": "(absent)", "first_gap_sha": proofA, "last_base_tip_sha": proofT,
+			"first_head_ref": fingerprint(pr.HeadRef), "last_head_ref": "(absent)",
+		})
+	})
+	t.Run("disagreement", func(t *testing.T) {
+		d := vouchProofDiagnostics{Decision: vouchWalksDisagree, FixupHead: evidenceMerge, AcceptanceHead: proofX}
+		check(t, d, proofV, map[string]any{
+			"proof_mode": "ledger", "decision": "walks_disagree", "base_decision": "(absent)",
+			"prior_head_sha": "(absent)", "fixup_head_sha": evidenceMerge, "acceptance_head_sha": proofX,
+		})
+	})
+	t.Run("unknown-base", func(t *testing.T) {
+		d := success
+		d.Decision, d.Base.Decision = vouchEvidenceRefused, vouchEvidenceRefused
+		d.Base.Evidence = vouchBaseEvidence{Source: "base_fold", Sequences: []int64{48, 16, 91, 23}, Refusal: vouchConflictingBase}
+		d.Base.FirstTip, d.Base.LastTip, d.LastPR = "", "", forge.PullRequest{}
+		check(t, d, proofV, map[string]any{
+			"evidence_source": "base_fold", "evidence_refusal": "conflicting_base", "expected_base_ref": "(absent)",
+			"evidence_count": 4, "evidence_seq_min": 16, "evidence_seq_max": 91, "first_base_tip_sha": "(absent)",
+		})
+	})
+	t.Run("retarget", func(t *testing.T) {
+		d := success
+		d.Decision = vouchPRMismatch
+		d.FirstPR = forge.PullRequest{HeadSHA: strings.ToUpper(proofV), HeadRepoFullName: "other/App", HeadRef: "Work/parent", BaseRef: "release/x"}
+		d.LastPR = forge.PullRequest{HeadSHA: proofX, HeadRepoFullName: "Other/app", HeadRef: "work/Parent", BaseRef: "Release/X"}
+		check(t, d, proofV, map[string]any{
+			"first_live_sha": strings.ToUpper(proofV), "last_live_sha": proofX,
+			"expected_repo": fingerprint("Other/App"), "expected_head_ref": fingerprint("work/parent"), "expected_base_ref": fingerprint("release/X"),
+			"first_repo": fingerprint("other/App"), "first_head_ref": fingerprint("Work/parent"), "first_base_ref": fingerprint("release/x"),
+			"last_repo": fingerprint("Other/app"), "last_head_ref": fingerprint("work/Parent"), "last_base_ref": fingerprint("Release/X"),
+		})
+	})
+	t.Run("foreign-gap", func(t *testing.T) {
+		d := success
+		d.Decision, d.Base.Decision, d.Base.Remaining = vouchForeignGap, vouchForeignGap, proofX
+		d.Base.LastTip, d.LastPR = "", forge.PullRequest{}
+		d.Base.Evidence.Source = "slices_integrated"
+		check(t, d, proofV, map[string]any{
+			"first_gap_sha": proofA, "remaining_gap_sha": proofX, "gap_count": 2,
+			"first_base_tip_sha": proofT, "last_base_tip_sha": "(absent)", "evidence_source": "slices_integrated",
+		})
+	})
+	t.Run("changed-tip", func(t *testing.T) {
+		d := success
+		d.Decision, d.Base.Decision, d.Base.LastTip, d.LastPR = vouchTipMoved, vouchTipMoved, proofX, forge.PullRequest{}
+		check(t, d, proofV, map[string]any{"first_base_tip_sha": proofT, "last_base_tip_sha": proofX, "decision": "base_moved"})
+	})
+	t.Run("unavailable", func(t *testing.T) {
+		d := vouchProofDiagnostics{Decision: vouchNotFastForward, BehindCount: 7}
+		check(t, d, proofV, map[string]any{
+			"behind_count": 7, "first_parent_sha": "(absent)", "second_parent_sha": "(absent)", "parent_count": 0,
+			"expected_repo": "(absent)", "first_base_ref": "(absent)", "last_repo": "(absent)",
+			"evidence_source": "(absent)", "evidence_seq_min": 0, "evidence_seq_max": 0,
+		})
+	})
+	const invalidID = "(invalid-or-absent-id)"
+	t.Run("malformed", func(t *testing.T) {
+		d := success
+		d.Decision = vouchForeignGap
+		d.Base.FirstGap, d.Base.Remaining = "SENTINEL"+strings.Repeat("b", 32), "SENTINEL"+strings.Repeat("a", 56)
+		d.Base.Parents = []string{proofB, proofA, "EXTRA_SENTINEL"}
+		d.FirstPR.HeadRepoFullName = "invalid repo/App"
+		check(t, d, strings.Repeat("A", 64), map[string]any{
+			"vouched_sha": strings.Repeat("A", 64), "first_gap_sha": invalidID, "remaining_gap_sha": invalidID,
+			"parent_count": 3, "first_parent_sha": proofB, "second_parent_sha": proofA, "first_repo": "(invalid)",
+		})
+	})
+	t.Run("short-id", func(t *testing.T) {
+		d := success
+		d.Decision, d.Prior, d.Base.FirstGap = vouchWrongFirst, "deadbeef", "cafe"
+		check(t, d, "babe", map[string]any{"prior_head_sha": invalidID, "vouched_sha": invalidID, "first_gap_sha": invalidID})
+		if note := d.refusalNote("babe"); strings.Contains(note, "cafe") || strings.Contains(note, "deadbeef") || strings.Contains(note, "babe") {
+			t.Errorf("assert: abbreviated id in note %q", note)
+		}
+	})
+	t.Run("overlong", func(t *testing.T) {
+		d := success
+		d.LastPR.HeadSHA, d.LastPR.HeadRef = strings.Repeat("a", 65), strings.Repeat("SENTINEL", 32)
+		check(t, d, proofV, map[string]any{"last_live_sha": invalidID, "last_head_ref": "(invalid)"})
+	})
+	t.Run("newline", func(t *testing.T) {
+		d := success
+		d.FirstPR.BaseRef, d.ExpectedRepo = "release/\nSENTINEL", "Other/\nApp"
+		check(t, d, proofV, map[string]any{"first_base_ref": "(invalid)", "expected_repo": "(invalid)"})
+	})
+	t.Run("valid-token-shaped-ref", func(t *testing.T) {
+		d := success
+		d.Base.Evidence.HeadRef = "ghp_SENTINEL" + strings.Repeat("t", 28)
+		check(t, d, proofV, map[string]any{"expected_head_ref": fingerprint(d.Base.Evidence.HeadRef)})
+	})
+	t.Run("raw-error", func(t *testing.T) {
+		d := success
+		d.Decision, d.Base.Decision = "read: SENTINEL", "base SENTINEL"
+		d.Base.Evidence.Source, d.Base.Evidence.Refusal = "body_SENTINEL", "error_SENTINEL"
+		d.FirstPR.HTMLURL, d.LastPR.Body = "https://SENTINEL.invalid/pull/1", "reason SENTINEL"
+		check(t, d, proofV, map[string]any{"decision": "(invalid)", "base_decision": "(invalid)", "evidence_source": "(invalid)", "evidence_refusal": "(invalid)"})
+	})
+	t.Run("remedy", testVouchProofRemedy)
+}
+
+func testVouchProofRemedy(t *testing.T) {
+	// A generic hold must not mask losing the particular refusal or its
+	// conditional advice. No raw input should become a suggested next target.
+	check := func(t *testing.T, d vouchProofDiagnostics, want string, retry bool) {
+		t.Helper()
+		note := d.refusalNote(proofV)
+		require := func(fragment string) {
+			t.Helper()
+			if !strings.Contains(note, fragment) {
+				t.Errorf("assert: missing %q in %q", fragment, note)
+			}
+		}
+		require("vouch is recorded")
+		require("fix-up")
+		require("acceptance")
+		require(want)
+		if d.Base.FirstGap != "" {
+			require("the commit " + proofA + " between the recorded head " + evidenceMerge + " and " + proofV)
+			require("is not run lineage")
+		}
+		if d.Decision == vouchAlreadyRecorded {
+			require("recorded_head_advanced=true")
+			require("verified audit edge")
+			require("publication separately")
+			require("Stop if the head changes")
+		} else {
+			require("Hold dispatch, approval and merge")
+			require("Preserve the evidence")
+			require("reviewed recovery or a fresh run")
+		}
+		if retry {
+			require("Retry only after a transient failure clears")
+			require("same recorded head")
+			require("same authorized live PR head")
+		} else if strings.Contains(strings.ToLower(note), "retry") {
+			t.Errorf("assert: unsafe retry in %q", note)
+		}
+		if len(d.Base.Parents) == 1 {
+			require("only be verified while it is the run's live pull-request head")
+			require("For future authorized edits")
+			require("vouch each commit as it is pushed")
+		} else if strings.Contains(note, "vouch each commit") {
+			t.Errorf("assert: suggested per-commit remedy for a non-linear gap: %q", note)
+		}
+		for _, bad := range []string{"reset", "fishhawk_rebase_run_branch", "later rebase", "fresh push", "new tip", "naming the live head", "re-vouch", "re-invoke", "move the branch back", "retry now", "sentinel", "%!"} {
+			if strings.Contains(strings.ToLower(note), bad) {
+				t.Errorf("assert: forbidden %q in %q", bad, note)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		code  vouchProofDecision
+		want  string
+		retry bool
+	}{
+		{vouchNoClient, "no GitHub client", false},
+		{vouchNoInstallation, "no installation", false},
+		{vouchBadRepo, "repo is unparseable", false},
+		{vouchPriorFailed, "recorded head could not be read", true},
+		{vouchWalksDisagree, "fix-up walk resolves the recorded head " + rhH1 + " but the acceptance-seeded walk resolves " + rhH2, false},
+		{vouchNoPrior, "no recorded head", false},
+		{vouchPriorInvalid, "not a full commit id", false},
+		{vouchAlreadyRecorded, proofV + " is already", false},
+		{vouchLiveFailed, "head could not be resolved", true},
+		{vouchLiveInvalid, "head is missing or invalid", false},
+		{vouchNotLive, proofV + " is not the run's live pull-request head " + rhH3, false},
+		{vouchBehindFailed, "vouched commit " + proofV + " against the recorded head " + evidenceMerge, true},
+		{vouchNotFastForward, "not a fast-forward", false},
+		{vouchCompareFailed, "recorded head " + evidenceMerge + " against the vouched commit " + proofV, true},
+		{vouchRangeEmpty, "vouched commit " + proofV + " is not ahead", false},
+		{vouchRangeCapped, "250-commit cap", false},
+		{vouchRangeInvalid, "invalid commit id", false},
+		{vouchRangeDuplicate, "repeats a commit", false},
+		{vouchRangeHasPrior, "includes the recorded head", false},
+		{vouchRangeMissingTip, "omits its tip", false},
+		{vouchLedgerIncomplete, "ledger could not be read completely", true},
+		{vouchCommitFailed, "vouched commit could not be read", true},
+		{vouchWrongCommit, "different commit", false},
+		{vouchWrongParents, "exactly two parents", false},
+		{vouchWrongFirst, "first parent is not the recorded head", false},
+		{vouchWrongSecond, "second parent is not a distinct commit", false},
+		{vouchEvidenceRefused, "base could not be established", false},
+		{vouchEvidenceWidth, "different object id widths", false},
+		{vouchPRMismatch, "fork or retarget", false},
+		{vouchTipFailed, "base tip could not be read", true},
+		{vouchTipAbsent, "base was not found", false},
+		{vouchTipInvalid, "base tip is not a valid full commit id", false},
+		{vouchParentOffBase, "second parent is not proved on the pinned base", false},
+		{vouchForeignGap, "remaining foreign commit is " + proofX, false},
+		{vouchTipMoved, "base tip moved", false},
+		{vouchRereadFailed, "head could not be re-read", true},
+		{vouchHeadMoved, "moved from " + proofV + " to " + proofX, false},
+		{vouchProofCancelled, "probe was cancelled", true},
+		{vouchDeadline, vouchHeadAdvanceProbeTimeout.String() + " deadline expired", true},
+		{vouchRangeValid, "comparison alone", false},
+		{vouchBaseProven, "needs final PR confirmation", false},
+		{"unknown_SENTINEL", "advance could not be verified", false},
+	} {
+		t.Run(string(tc.code), func(t *testing.T) {
+			d := vouchProofDiagnostics{Decision: tc.code, Prior: evidenceMerge, FixupHead: rhH1, AcceptanceHead: rhH2}
+			d.FirstPR.HeadSHA, d.LastPR.HeadSHA = rhH3, proofX
+			switch tc.code {
+			case vouchForeignGap:
+				d.Base = vouchBaseProof{Decision: tc.code, FirstGap: proofA, Remaining: proofX}
+			case vouchWrongParents:
+				d.Base = vouchBaseProof{Decision: tc.code, FirstGap: proofA, Parents: []string{rhH1, rhH2, rhH3}}
+			case vouchPriorInvalid:
+				d.Prior = "SENTINEL"
+			}
+			check(t, d, tc.want, tc.retry)
+		})
+	}
+	for _, tc := range []struct {
+		code vouchEvidenceRefusal
+		want string
+	}{
+		{vouchNotParent, "no decomposed parent"},
+		{vouchInvalidPR, "tracked PR identity is invalid"},
+		{vouchEvidenceRead, "audit evidence could not be read"},
+		{vouchBadEntry, "invalid provenance"},
+		{vouchBadActor, "actor is missing or untrusted"},
+		{vouchBadPayload, "payload is malformed"},
+		{vouchMixedOrigins, "mixed opening histories"},
+		{vouchOpeningMismatch, "opening disagrees"},
+		{vouchRebaseMismatch, "recorded rebase disagrees"},
+		{vouchBadIntegration, "integration record is incomplete"},
+		{vouchBadBaseRef, "base ref is invalid"},
+		{vouchConflictingBase, "conflicting bases"},
+		{vouchMissingBase, "fan-in base evidence is missing"},
+		{"bad_SENTINEL", "base could not be established"},
+	} {
+		t.Run(string(tc.code), func(t *testing.T) {
+			d := vouchProofDiagnostics{Decision: vouchEvidenceRefused, Prior: evidenceMerge}
+			d.Base = vouchBaseProof{Decision: d.Decision, FirstGap: proofA, Evidence: vouchBaseEvidence{Refusal: tc.code}}
+			check(t, d, tc.want, tc.code == vouchEvidenceRead)
+		})
+	}
+	t.Run("ordinary-gap", func(t *testing.T) {
+		d := vouchProofDiagnostics{Decision: vouchWrongParents, Prior: evidenceMerge}
+		d.Base = vouchBaseProof{Decision: d.Decision, FirstGap: proofA, Parents: []string{proofA}}
+		check(t, d, "exactly two parents", false)
+	})
+	t.Run("base-compare", func(t *testing.T) {
+		d := vouchProofDiagnostics{Decision: vouchCompareFailed, Prior: evidenceMerge}
+		d.Base = vouchBaseProof{Decision: d.Decision, FirstGap: proofA, FirstTip: proofT}
+		check(t, d, "pinned base tip "+proofT, true)
+	})
+	t.Run("empty-base-range", func(t *testing.T) {
+		d := vouchProofDiagnostics{Decision: vouchRangeEmpty, Prior: evidenceMerge}
+		d.Base = vouchBaseProof{Decision: d.Decision, FirstGap: proofA, FirstTip: proofT}
+		check(t, d, "pinned base tip "+proofT, false)
+	})
 }

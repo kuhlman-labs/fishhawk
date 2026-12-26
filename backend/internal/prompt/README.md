@@ -932,8 +932,9 @@ commit and uploads no bundle, so there is no parent chain for
 nil `GateEvidence`. The reviewer therefore judged the LARGEST diff the loop
 produces — the consolidated fan-in — with the tree's compile and test state
 entirely unknown. The per-slice verify DID run, on each child's own branch;
-`server.childSliceVerifyEvidence` resolves it per child through the same
-`resolveStageGateEvidence` seam and hands it over as `[]GateSliceVerify`. Like
+`server.childSliceGateEvidence` resolves it per child through the same
+`resolveStageGateEvidence` seam. Its verify-only view is
+`childSliceVerifyEvidence` (`[]GateSliceVerify` and an omitted count). Like
 `OperatorScopeUndelivered` and `ScopeProvenance` it is BACKEND-DERIVED, not
 bundle-carried, so a nil/empty slice keeps every ordinary run's prompt
 byte-identical (pinned by `TestBuildImplementReview_NilSliceVerifyByteIdentical`,
@@ -955,7 +956,7 @@ command with its outcome and exit code, and the verify summary. Four rules are B
   a dropped slice reads as "this slice does not exist", the silent-absence class
   the change closes;
 - **a PASSED row certifies that slice's OWN BRANCH and NOT the consolidated
-  fan-in tree.** No gate in the run ran against the merge result, so a
+  fan-in tree.** Without a separate parent or merge-candidate gate, a
   cross-slice integration break is squarely the reviewer's job. Showing three
   PASSED rows without this qualifier would replace an under-informed reviewer
   with an over-confident one, on exactly the large-diff shape that needs review
@@ -1013,6 +1014,47 @@ the audit ledger at ONE instant and cannot observe that ordering; a
 `trace_uploaded` row landing LATE degrades to `no_redacted_trace_for_stage` and
 the reviewer gets the named-absence block instead of the verify tail. That is
 honest-about-what-it-lacks, which is the whole point of the named literal.
+
+**Child counterfactuals in consolidated review (#6199, ADR-174).**
+`GateEvidence.SliceReports` has a separate entry for each succeeded, indexed
+child, including those beyond the passing verify cap. A parsed event with
+claims is `reported` even when the verify tail is absent. A parsed event
+without claims is `no_claims`. Neither state certifies the agent's work.
+A resolution failure carries the server's named reason instead. Within
+existing access the source is the child's redacted implement trace at
+`gate_evidence.data.fixup_counterfactuals`. Consult the child audit for
+context on gaps. Reviewers need no trace access.
+
+`writeSliceReports` reserves 8 KiB for framing, totals and references, plus
+8 KiB for complete claim rows. These allowances are independent of diff,
+persona, prior review and PR text. The index gives the slice and child run,
+resolution state, omitted distinct rows, adverse rows among those omissions
+and exact repeats collapsed within that child. Totals include every child,
+even at zero inline capacity. When necessary, compact all references to
+index, eight-character run prefix, state and counts. If those still overflow,
+show a complete prefix and the exact missing reference count. Use the
+parent's `fishhawk_get_run_status` field `children_status.children` for the
+remaining references. Counts describe the received tuples only. The runner
+can already have rejected entries or capped its sidecar at 20.
+
+The extra block labels outcomes and restorations as unwitnessed agent
+claims. It groups failed restorations, production green, unclassified green
+and `not_run` or unknown observations ahead of other rows. Within each child
+it cycles through those groups in source order within a group. Each round
+takes one row per child in stable slice order. All first occurrences of
+each adverse class across children precede second occurrences. A green
+test assertion is expected. Kind and observation use fixed labels with `unclassified` and
+`unknown` fallbacks. A path is untrusted data. After `sanitizeScopePath` and
+escaping markup and delimiters, its label keeps at most 96 UTF-8 bytes plus
+a visible cut marker. Identity comparisons use the original tuple before
+shortening. No narrative, private comparison metadata or PR copy enters
+this block. Standalone self-reports retain their existing rendering below.
+See the [server review contract](../server/docs/review.md#decomposed-parent-per-slice-verify-evidence-3132)
+for ADR-167 manifest treatment of compacted and omitted inputs.
+
+`TestWriteGateEvidence_SliceReports` and
+`TestBuild_ImplementReview_SliceReportLoss` pin the two budgets, ordering,
+loss counts, attribution and final prompt assembly.
 
 **Half B — agent CLAIM.** `GateEvidence.FixupCounterfactuals` carries the
 `{control_path, kind, observed, restored}` quads the runner validated out of the

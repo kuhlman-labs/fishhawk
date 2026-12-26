@@ -29,6 +29,8 @@ type ProposeWaiveInput struct {
 // acting-identity echo (proposed_by, credential_kind, #5227) and the server's
 // next_step, which names the human Web UI confirm.
 type ProposeWaiveOutput struct {
+	FixupWarning   string        `json:"fixup_warning,omitempty" jsonschema:"pre-action observation only. Reread fishhawk_get_gate_view for current fix-ups"`
+	FixupRefs      []fixupRef    `json:"fixup_refs,omitempty"`
 	Proposal       WaiveProposal `json:"proposal" jsonschema:"the recorded pending proposal; proposal_sequence is what a human's confirm or reject names"`
 	ProposedBy     string        `json:"proposed_by" jsonschema:"the subject the proposal was recorded under"`
 	CredentialKind string        `json:"credential_kind" jsonschema:"the credential kind the backend resolved for the caller"`
@@ -131,5 +133,5 @@ func (r *runResolver) proposeWaive(ctx context.Context, _ *mcp.CallToolRequest, 
 	if err != nil {
 		return nil, ProposeWaiveOutput{}, fmt.Errorf("propose waive: %w", err)
 	}
-	return nil, *out, nil
+	return fixupDisplay(*out, out.FixupWarning != "")
 }

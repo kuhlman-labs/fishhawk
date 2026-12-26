@@ -120,13 +120,11 @@ const (
 	// consumes. Open-set string — audit_entries.category has no CHECK, so no
 	// migration (same posture as acceptance_outcome_recorded).
 	CategoryAcceptanceTriageDecided = "acceptance_triage_decided"
-	// CategoryAcceptanceReopened records an operator-gated re-open of an
-	// acceptance stage that settled `succeeded` with NO
-	// acceptance_outcome_recorded verdict for that stage (E31.16 / #1567).
-	// Written by the retry handler's acceptance-reopen branch
-	// (server/retry.go) before the orchestrator handoff; no notifier ping of
-	// its own — the status refresh rides notifyStatusUpdate. Open-set string
-	// (audit_entries.category has no CHECK), so no migration.
+	// CategoryAcceptanceReopened records an operator retry or fix-up reopen
+	// of a succeeded acceptance stage. Operator retry records the admitting
+	// reason before the orchestrator handoff (missing outcome, unshipped
+	// verdict, or proven head mismatch). The status refresh rides
+	// notifyStatusUpdate. This category is an open-set audit string.
 	CategoryAcceptanceReopened = "acceptance_reopened"
 	// CategoryAcceptanceReopenAwaitingOperator is the operator-awaiting marker
 	// for a fix-up re-open of a settled acceptance stage that no dispatcher will
@@ -1188,8 +1186,8 @@ func (s *Server) handleShipAcceptance(w http.ResponseWriter, r *http.Request) {
 	// verdict-record time. A post-dispatch fixup_pushed / child_pushed must NOT
 	// re-bind this verdict — otherwise Option C's head comparison (retry.go)
 	// would see recorded==current for a verdict the fixup already invalidated.
-	// Empty ("", false) for a pre-anchor / dispatch-less ship — Option C then
-	// fails closed to today's 422 for that entry.
+	// Empty ("", false) for a pre-anchor or dispatch-less ship. Option C
+	// needs a known verdict head to prove a mismatch.
 	validatedHead, _ := s.acceptanceValidatedHeadSHA(r.Context(), runID, stageID)
 
 	// Retired-criterion neutralization (#2581): a FAILED verdict whose every
@@ -1474,7 +1472,7 @@ func (s *Server) handleShipAcceptance(w http.ResponseWriter, r *http.Request) {
 	// render contract (issuecomment/status_template.go); verdict/failure_mode +
 	// the per-result counts are the E31.8 triage carry-through. head_sha is the
 	// #1682 additive field (internal chained-audit map — no docs/spec schema
-	// change); older entries simply lack it and Option C fails closed on absence.
+	// change). Option C needs this field to prove a head mismatch.
 	buildOutcomePayload := func(artifactID string) []byte {
 		fields := map[string]any{
 			"run_id":       runID.String(),
@@ -2537,12 +2535,11 @@ func (s *Server) acceptanceStageSkippedOutOfScope(ctx context.Context, runID, st
 // sequences above M, so the recovery retires the marker by construction; a
 // verdict that ships after the marker (O > M) retires it the same way.
 //
-// Every read error is PROPAGATED so both callers fail closed: the gate never
-// resolves a merge-eligible state on an unreadable chain, and the reap handler
-// 500s (so the reaper's bounded retry re-attempts) rather than degrading to the
-// pre-#3447 silent no-op. latestAcceptanceDispatchSeq collapses its read error
-// into found=false by contract, so the dispatched anchor is read directly here
-// instead of through it.
+// The gate, reap handler and retry handler propagate read errors. The gate
+// cannot resolve a merge-eligible state on an unreadable chain, the reaper can
+// retry a 500, and the retry handler refuses before reopening. This helper
+// reads the dispatch anchor directly because latestAcceptanceDispatchSeq
+// reports read errors as found=false.
 func (s *Server) acceptanceVerdictUnshippedLive(ctx context.Context, runID, stageID uuid.UUID) (int64, bool, error) {
 	markerSeq, err := s.newestStageScopedSeq(ctx, runID, stageID, CategoryAcceptanceVerdictUnshipped)
 	if err != nil {
@@ -2670,8 +2667,7 @@ func acceptanceStageOf(stages []*run.Stage) *run.Stage {
 // with undecidable_basis=head_unresolved. The clamp is UNCONDITIONAL on an
 // unresolvable head, a #2581 retirement-neutralized pass included (#3124) — an
 // unbound head names no tree, so retirement (which decides which criteria count)
-// cannot rescue it. Option C still fails closed to today's 422 for such an
-// unanchored verdict.
+// cannot rescue it. Such a verdict cannot prove a head mismatch for Option C.
 func (s *Server) acceptanceValidatedHeadSHA(ctx context.Context, runID, stageID uuid.UUID) (string, bool) {
 	if s.cfg.AuditRepo == nil {
 		return "", false

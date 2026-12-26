@@ -320,3 +320,43 @@ func TestVouchCommit_DescriptionWarnsConsolidatedUnionMerge(t *testing.T) {
 	}
 	mergeGuidanceADR110(t, "fishhawk_vouch_commit CONSOLIDATED BRANCHES", section)
 }
+
+// Check the advice an MCP client receives, including the unsafe remedies it
+// must never recommend alongside the new procedure.
+func TestVouchCommit_DescriptionExplainsHandBaseMerge(t *testing.T) {
+	desc := fixupGuidanceFlatten(registeredToolDescription(t, "fishhawk_vouch_commit"))
+	section := fixupGuidanceSlice(t, desc, "returns the recorded declaration", "tool errors")
+	const sites = "check mcpserver/vouch.go, client.go and README.md, server/docs/{merge,acceptance}.md and docs/api/v0.{md,openapi.yaml}"
+	for _, tc := range []struct {
+		name string
+		want []string
+	}{
+		{"source", []string{"decomposed parent's system fan-in", "slices_integrated", "integration_commit_recorded", "kind=base_fold", "standalone runs have no fallback"}},
+		{"parents", []string{"exactly the ordered parents [p, b]", "b and every gap in p...t", "rechecks t"}},
+		{"identity", []string{"same tracked pr", "consolidated branch and target including case", "never infer ancestry from missing history"}},
+		{"timing", []string{"pause writes", "wait for delegated fix-ups", "confirm p and live v", "vouch v before another push or server rebase"}},
+		{"edits", []string{"exact tree", "arbitrary edits and conflict resolutions"}},
+		{"confirmation", []string{"recorded_head_advanced=true for v", "operator_commit_vouched", "prior_head_sha=p", "vouched_sha=v", "head_advance_verified=true", "gate view alone cannot confirm", "only the observed p and v"}},
+		{"hold", []string{"suspect stamp", "foreign history", "hold dispatch, approval and merge", "reviewed recovery or a fresh run"}},
+		{"retry", []string{"recorded_head_advance_note", "retry proof only after transient recovery at unchanged p and v"}},
+		{"reset", []string{"reset can refuse an attributed tip", "cannot repair missed edges or past pins", "revoke a stamp"}},
+		{"publication", []string{"audit_check_republished separately", "fresh live head read after append", "audit_check_republish_warning", "same confirmed, authorized live v"}},
+		{"candidate", []string{"only after confirming the edge", "up-to-date rebase", "adr-090 d8 amendment 1", "adr-093 queue passes", "actual candidate sha", "stop if the head changes"}},
+		{"approval", []string{"change author", "breaks adr-112 approval carry-forward", "fresh independent approval"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, fact := range tc.want {
+				if !strings.Contains(section, fact) {
+					t.Errorf("missing %q from fishhawk_vouch_commit, %s", fact, sites)
+				}
+			}
+		})
+	}
+	for _, advice := range []string{"fresh push or reset", "move the branch back", "re-vouch naming the live", "re-invoke naming the live", "use fishhawk_reset_run_branch", "re-vouch it"} {
+		t.Run(strings.ReplaceAll(advice, " ", "-"), func(t *testing.T) {
+			if strings.Contains(desc, advice) {
+				t.Errorf("unsafe advice %q in fishhawk_vouch_commit, %s", advice, sites)
+			}
+		})
+	}
+}

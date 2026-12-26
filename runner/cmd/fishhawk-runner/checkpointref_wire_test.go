@@ -80,13 +80,17 @@ func TestCheckpointRefClauses_MatchWireFixture(t *testing.T) {
 				if c.Ref != want {
 					t.Errorf("fixture ref = %q, producer ref = %q", c.Ref, want)
 				}
-			case "verify":
+			case "verify", "verify_inspection":
 				ref := checkpointVerifyRef(c.RunID, c.StageID)
 				if ref != c.Ref {
 					t.Errorf("fixture ref = %q, checkpointVerifyRef = %q", c.Ref, ref)
 				}
-				if got, want := verifyHeadFailureSuffix(fx.ExampleSHA, ref), renderClause(c.ClauseTemplate, fx.ExampleSHA); got != want {
-					t.Errorf("verifyHeadFailureSuffix = %q\nwant fixture %q", got, want)
+				suffix := verifyHeadFailureSuffix
+				if c.Kind == "verify_inspection" {
+					suffix = verifyHeadInspectionSuffix
+				}
+				if got, want := suffix(fx.ExampleSHA, ref), renderClause(c.ClauseTemplate, fx.ExampleSHA); got != want {
+					t.Errorf("%s suffix = %q\nwant fixture %q", c.Kind, got, want)
 				}
 			case "agent_kill_timeout", "agent_kill_killed":
 				// A timeout pins under -timeout-<n>; every other kill kind (here a
@@ -125,7 +129,7 @@ func TestCheckpointRefClauses_MatchWireFixture(t *testing.T) {
 			}
 		})
 	}
-	for _, k := range []string{"held", "stash", "verify", "agent_kill_timeout", "agent_kill_killed", "fixup"} {
+	for _, k := range []string{"held", "stash", "verify", "verify_inspection", "agent_kill_timeout", "agent_kill_killed", "fixup"} {
 		if !seen[k] {
 			t.Errorf("fixture is missing the %s checkpoint clause", k)
 		}

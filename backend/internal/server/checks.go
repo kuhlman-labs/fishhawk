@@ -572,12 +572,10 @@ func (s *Server) republishAuditCheckBeforeMerge(ctx context.Context, runID uuid.
 // the head the merge will land (E86.57 / #4397, #4440). liveHead is the head
 // mergeCandidateGate read from the live PR and admitted
 // (mergeCandidateGateResult.HeadSHA). Both merge dispatch sites pass it,
-// because findHeadSHA resolves only the head-report categories: a
-// conflict-resolution merge commit (#3673 keeps conflict_resolution_pushed
-// out of the precedence slice), a base-advance merge and an operator-vouched
-// base merge are in none of them, so the forced republish otherwise lands at
-// a stale recorded head and the live head keeps its missing or IN_PROGRESS
-// required check. An empty liveHead is the pre-#4397 findHeadSHA resolution:
+// because findHeadSHA can miss a conflict-resolution merge (#3673),
+// a base advance or a vouched merge. A forced publish without an override
+// could leave the required check missing or IN_PROGRESS at the live head.
+// An empty liveHead is the pre-#4397 findHeadSHA resolution:
 // the ungated ADR-090 D7 posture and a PR the forge already reports merged.
 //
 // #4617 (approval condition (f)): the recompute and publish run under
@@ -601,12 +599,11 @@ func (s *Server) republishAuditCheckBeforeMergeAtHead(ctx context.Context, runID
 // conflict_resolution, base_advance (an operator-vouched base merge and an
 // ADR-092 queue admission included), fan_in, and the #4391 verify-only re-run.
 //
-// The hole it closes: every unforced publish resolves its head through
-// auditcheckpublisher.findHeadSHA, which reads only the head-report
-// categories. #3673 deliberately keeps conflict_resolution_pushed out of that
-// precedence slice, and a base-advance or vouched head is in no head-report
-// category at all, so after the pass for such a head settled nothing ever
-// published AT it. GitHub then held the PR on a missing or IN_PROGRESS
+// Ordinary publishes target the newest eligible report by audit sequence
+// via auditcheckpublisher.findHeadSHA. A conflict push (#3673), fan-in,
+// base advance or vouch alone cannot move that target. Before this hook,
+// a pass for such a head could settle without a publish at that commit.
+// GitHub then held the PR on a missing or IN_PROGRESS
 // required check and fishhawk_merge_run queued a merge that could only time
 // out, until the operator re-invoked fishhawk_rebase_run_branch.
 //
@@ -636,10 +633,10 @@ const acceptanceVerdictRepublishTimeout = mergeOnPassForgeCallTimeout
 //
 // The hole it closes: a vouch made while the acceptance stage is still running
 // re-posts the check AT the vouched head, and the recompute there is pending
-// (stage_not_terminal). Every later unforced publish resolves its head through
-// auditcheckpublisher.findHeadSHA, which reads only the head-report categories.
-// operator_commit_vouched is not one of them, so the green never landed on the
-// vouched live head; only merge_run's forced pre-dispatch republish healed it.
+// (stage_not_terminal). Later ordinary publishes target the newest
+// eligible report by sequence via auditcheckpublisher.findHeadSHA.
+// That excludes operator_commit_vouched, so only merge_run's forced
+// pre-dispatch republish used to clear the pending state at the vouched head.
 // This publish re-reads the live head through the vouch publish bound's own
 // ladder (resolveVouchPublishHead), so it can only ever stamp the run's own PR
 // head, and it is forced past the dedup because the strand it clears is the

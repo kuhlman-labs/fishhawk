@@ -54,14 +54,28 @@ type AuditEntry struct {
 }
 
 type McpToken struct {
-	ID         uuid.UUID          `json:"id"`
-	RunID      uuid.UUID          `json:"run_id"`
-	TokenHash  string             `json:"token_hash"`
-	IssuedAt   pgtype.Timestamptz `json:"issued_at"`
-	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
-	LastUsedAt pgtype.Timestamptz `json:"last_used_at"`
-	RevokedAt  pgtype.Timestamptz `json:"revoked_at"`
-	Scopes     []string           `json:"scopes"`
+	ID           uuid.UUID          `json:"id"`
+	RunID        uuid.UUID          `json:"run_id"`
+	TokenHash    string             `json:"token_hash"`
+	IssuedAt     pgtype.Timestamptz `json:"issued_at"`
+	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
+	LastUsedAt   pgtype.Timestamptz `json:"last_used_at"`
+	RevokedAt    pgtype.Timestamptz `json:"revoked_at"`
+	Scopes       []string           `json:"scopes"`
+	StageID      *uuid.UUID         `json:"stage_id"`
+	StageAttempt *string            `json:"stage_attempt"`
+	BaseSha      *string            `json:"base_sha"`
+}
+
+type PlanDefect struct {
+	SourceSequence  int64      `json:"source_sequence"`
+	SourceEntryHash string     `json:"source_entry_hash"`
+	AccountID       *uuid.UUID `json:"account_id"`
+	RunID           uuid.UUID  `json:"run_id"`
+	StageID         uuid.UUID  `json:"stage_id"`
+	StageAttempt    string     `json:"stage_attempt"`
+	PlanArtifactID  uuid.UUID  `json:"plan_artifact_id"`
+	BaseSha         string     `json:"base_sha"`
 }
 
 type Run struct {

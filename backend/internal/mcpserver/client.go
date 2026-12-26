@@ -998,6 +998,9 @@ type RunConcerns struct {
 // UUID — the primary fix-up addressing scheme (positional indices are
 // deprecated).
 type RunConcernItem struct {
+	StoredState string     `json:"stored_state,omitempty" jsonschema:"ledger state when the displayed addressed_pending state differs"`
+	RoutedBy    *fixupLink `json:"routed_by,omitempty"`
+
 	ID        string `json:"id" jsonschema:"stable concern UUID — pass these to fishhawk_fixup_stage concern_ids"`
 	StageKind string `json:"stage_kind" jsonschema:"plan or implement; only implement-stage concerns can be routed into an implement fix-up"`
 	Severity  string `json:"severity"`
@@ -1263,6 +1266,24 @@ func (c *apiClient) GetRun(ctx context.Context, id uuid.UUID) (*Run, error) {
 	return &r, nil
 }
 
+// fixupLink joins a concern to its actor-bearing route or write reference.
+// Stage alone cannot distinguish consecutive passes on the same stage.
+type fixupLink struct {
+	StageID         string `json:"stage_id"`
+	TriggerSequence int64  `json:"trigger_sequence"`
+}
+
+// fixupRef is the compact pre-action observation. Only reads carry the
+// full fixupRoute with stage state and the ordered set of concern IDs.
+type fixupRef struct {
+	StageID         string `json:"stage_id,omitempty"`
+	TriggerSequence int64  `json:"trigger_sequence,omitempty"`
+	Phase           string `json:"phase"`
+	ActorKind       string `json:"actor_kind,omitempty"`
+	ActorSubject    string `json:"actor_subject,omitempty"`
+	Delegated       string `json:"delegated,omitempty"`
+}
+
 // GateView mirrors the backend's GET /v0/runs/{run_id}/gate-view body
 // (`backend/internal/server/gateview.go::gateViewResponse`, #1960): the
 // gate-scoped decision read carrying each OPEN concern with its FULL note
@@ -1273,6 +1294,8 @@ func (c *apiClient) GetRun(ctx context.Context, id uuid.UUID) (*Run, error) {
 // the MCP SDK's schema reflection sees a string, matching the other client
 // types.
 type GateView struct {
+	FixupWarning            string                      `json:"fixup_warning,omitempty" jsonschema:"run-wide observation of an unsettled or uncertain implement fix-up, independent of the merge verdict"`
+	FixupRoutes             []fixupRoute                `json:"fixup_routes,omitempty"`
 	RunID                   string                      `json:"run_id"`
 	StageKind               string                      `json:"stage_kind,omitempty"`
 	Open                    []GateViewConcern           `json:"open"`
@@ -1557,6 +1580,8 @@ type gateViewTransferShadow struct {
 // MUST byte-match the backend; TestGateViewMergeReadiness_WireShape pins them
 // against a REAL server response.
 type gateViewMergeReadiness struct {
+	FixupWarning string                 `json:"fixup_warning,omitempty" jsonschema:"run-wide observation of an unsettled or uncertain implement fix-up, independent of the merge verdict"`
+	FixupRoutes  []fixupRoute           `json:"fixup_routes,omitempty"`
 	Blockers     []gateViewMergeBlocker `json:"blockers" jsonschema:"each refusal the merge endpoint would return now, with its message and details verbatim; empty when none was determined"`
 	Undetermined []string               `json:"undetermined" jsonschema:"each merge-readiness check that could not reach a verdict and why (the approval check fails OPEN; an acceptance-history read failure is also a history_gaps entry) — an empty blockers list does not mean nothing blocks while this is non-empty"`
 }
@@ -1811,6 +1836,9 @@ type gateViewDiffSecretsMarkerLocation struct {
 // the reviewer's complete prose — the surface elides nothing (no compaction
 // levers apply).
 type GateViewConcern struct {
+	StoredState string     `json:"stored_state,omitempty" jsonschema:"ledger state when the displayed addressed_pending state differs"`
+	RoutedBy    *fixupLink `json:"routed_by,omitempty"`
+
 	ID                   string `json:"id"`
 	StageKind            string `json:"stage_kind"`
 	Round                int    `json:"round,omitempty"`
@@ -1923,6 +1951,9 @@ type GateViewResolution struct {
 
 // GateViewSettledConcern is one settled-ledger row.
 type GateViewSettledConcern struct {
+	RoutingState string     `json:"routing_state,omitempty" jsonschema:"addressed_pending when a superseded row was routed but remains settled in the ledger"`
+	RoutedBy     *fixupLink `json:"routed_by,omitempty"`
+
 	ID            string `json:"id"`
 	StageKind     string `json:"stage_kind"`
 	State         string `json:"state"`
@@ -2612,10 +2643,9 @@ type createRunRequest struct {
 }
 
 // StartRunParams is the typed input the apiClient takes for run
-// creation. `IdempotencyKey` is optional and travels in the HTTP
-// header per the backend's E8.2 contract — when set, a previously-
-// created run with the same `(repo, key)` returns 200 instead of a
-// fresh 201.
+// creation. The optional Idempotency-Key header replays a previous
+// start in this repository (200). A recovery holding the key yields
+// 409 idempotency_key_conflict without disclosing the key or run IDs.
 //
 // RunnerKind / WorkflowSpec / IssueContext mirror the CLI's
 // CreateRunInput surface (#411, #415, ADR-022) so an agent calling
@@ -3047,11 +3077,10 @@ func (c *apiClient) AcceptanceDispatchAdmission(ctx context.Context, stageID uui
 // HostDispatchResult mirrors the backend's host-dispatch 200 body (#1912):
 // whether this call drove the stage pending|awaiting_host_dispatch → dispatched
 // (the spawn marker) and the resulting stage state. Transitioned:true is the
-// common case (a parked stage marked as a spawn attempt); Transitioned:false is
-// the idempotent no-op — the stage was already 'dispatched', a legal manual
-// re-dispatch of a stage whose spawned runner died, which the caller proceeds on
-// — unless it carries all_stop / all_stop_unavailable (#5710), which
-// HostDispatchStage returns as a refusal instead, so no caller sees it.
+// common case (a parked stage marked as a spawn attempt). Transitioned:false
+// means the stage was already dispatched. This can still confirm local routing and
+// supply metadata, but grants no ordinary spawn. A stop or unreadable stop
+// on that arm is returned as a typed refusal instead.
 //
 // BaseBranch (#2363) is the branch a DECOMPOSED FAN-OUT CHILD must spawn
 // against — the parent's consolidated branch, returned only once every
@@ -3087,6 +3116,12 @@ type HostDispatchResult struct {
 	AllStopUnavailable bool        `json:"all_stop_unavailable,omitempty"`
 }
 
+// freshHostAdmission is required for ordinary launches. Stale recovery
+// and a waiter recovering its own lost admission have separate checks.
+func freshHostAdmission(res *HostDispatchResult) bool {
+	return res != nil && res.Transitioned
+}
+
 // The marker's repository all stop codes (ADR-151 D5, #5710): the 409 / 503
 // an admissible arm answers, and the codes HostDispatchStageWithNonce gives
 // the *apiError it builds from an idempotent arm's all_stop block.
@@ -3116,7 +3151,7 @@ func allStopIdempotentRefusal(res *HostDispatchResult) *apiError {
 		return &apiError{
 			StatusCode: http.StatusConflict,
 			Code:       allStopRefusalCode,
-			Message:    "a repository all stop is engaged on this repository; the stage is already dispatched, and its runner is not re-spawned until every binding stop is released (fishhawk_all_stop)",
+			Message:    "a repository all stop is engaged. Check fishhawk_all_stop and inspect the dispatched attempt even after release",
 			Details:    details,
 		}
 	}
@@ -3124,7 +3159,7 @@ func allStopIdempotentRefusal(res *HostDispatchResult) *apiError {
 		return &apiError{
 			StatusCode: http.StatusServiceUnavailable,
 			Code:       allStopUnavailableRefusalCode,
-			Message:    "the repository all stop could not be read, so the dispatched stage's runner is not re-spawned; retry, or read the stop with fishhawk_all_stop action=status",
+			Message:    "the repository all stop could not be read. Check fishhawk_all_stop action=status and inspect the dispatched attempt",
 		}
 	}
 	return nil
@@ -3163,9 +3198,9 @@ type StageConcurrency struct {
 	AcquiredAt *time.Time          `json:"acquired_at,omitempty" jsonschema:"when the slot was acquired, while holding"`
 	// WaiterLive is a pointer so an explicit false — the queue row has NOT
 	// been refreshed within the queue TTL — survives omitempty: that false is
-	// the operator's signal that no waiter will spawn the stage.
-	WaiterLive *bool  `json:"waiter_live,omitempty" jsonschema:"while awaiting_concurrency_slot: true when a slot waiter refreshed the queue row within the queue TTL (60s). The waiter may come from any host-spawn verb (fishhawk_dispatch_stage, fishhawk_run_stage, fishhawk_drive_run or fishhawk_run_children). false means NO live waiter will spawn the stage — re-invoke the verb that queued it: fishhawk_run_children for a fan-out child, otherwise fishhawk_dispatch_stage, fishhawk_run_stage or fishhawk_drive_run"`
-	Waiter     string `json:"waiter,omitempty" jsonschema:"on a queued host-spawn verb (fishhawk_dispatch_stage, fishhawk_run_stage, fishhawk_drive_run or fishhawk_run_children): started (this MCP session's slot waiter will spawn the stage on admission) or already_waiting (one already is: the FIRST queuing call's spawn inputs govern and this call's are dropped)"`
+	// a reason to refresh ownership before considering a new dispatch.
+	WaiterLive *bool  `json:"waiter_live,omitempty" jsonschema:"while awaiting_concurrency_slot: true when a slot waiter refreshed the queue row within the queue TTL (60s). The waiter may come from any host-spawn verb (fishhawk_dispatch_stage, fishhawk_run_stage, fishhawk_drive_run or fishhawk_run_children). false means the queue refresh has expired. Check fishhawk_get_run_status and ownership. Only at a fresh eligible local park without competing work, re-invoke the verb that queued it: fishhawk_run_children for a fan-out child, otherwise fishhawk_dispatch_stage, fishhawk_run_stage or fishhawk_drive_run"`
+	Waiter     string `json:"waiter,omitempty" jsonschema:"on a queued host-spawn verb (fishhawk_dispatch_stage, fishhawk_run_stage, fishhawk_drive_run or fishhawk_run_children): started (this MCP session's slot waiter will spawn the stage on admission) or already_waiting (a waiter held the stage during selection and may have exited. The FIRST queuing call's spawn inputs govern and this call's are dropped)"`
 	// QueuedBefore / WaitedSeconds ride the host-dispatch admission block.
 	QueuedBefore  bool `json:"queued_before,omitempty" jsonschema:"on an admission: true when the stage queued before it was admitted"`
 	WaitedSeconds int  `json:"waited_seconds,omitempty" jsonschema:"on an admission: seconds the stage spent queued"`
@@ -3362,7 +3397,7 @@ func asHostMemoryPressure(err error) bool {
 // other than the queued answer below, so post-#1912 'dispatched' unambiguously
 // means "a spawn attempt exists". The endpoint CAS-transitions {pending,
 // awaiting_host_dispatch} → dispatched. Callers fail closed on any other
-// non-nil error (transport / 4xx). 4xx surfaces:
+// non-nil error, including a 5xx or lost reply after the write. 4xx surfaces:
 //   - 401 authentication_required / 403 insufficient_scope (needs write:runs)
 //   - 404 stage_not_found (unknown stage, or the stage's run_id disagrees)
 //   - 409 dispatch_not_admissible — either a running/terminal/awaiting_* gate
@@ -3876,6 +3911,9 @@ type waiveConcernRequest struct {
 // concern row, now in state waived with the operator's reason as
 // state_reason.
 type WaivedConcern struct {
+	FixupWarning string     `json:"fixup_warning,omitempty" jsonschema:"pre-action observation only. Reread fishhawk_get_gate_view for current fix-ups"`
+	FixupRefs    []fixupRef `json:"fixup_refs,omitempty"`
+
 	ID          string `json:"id"`
 	RunID       string `json:"run_id"`
 	StageID     string `json:"stage_id"`
@@ -4341,6 +4379,9 @@ type rebaseBranchRequest struct {
 // THE RUN BRANCH. It leaves a MERGE COMMIT and does NOT produce linear
 // history. MechanismNote carries that sentence on every success.
 type RebaseBranchResult struct {
+	FixupWarning string     `json:"fixup_warning,omitempty" jsonschema:"pre-action observation only. Reread fishhawk_get_gate_view for current fix-ups"`
+	FixupRefs    []fixupRef `json:"fixup_refs,omitempty"`
+
 	RunID          string `json:"run_id"`
 	PRNumber       int    `json:"pr_number"`
 	Branch         string `json:"branch"`
@@ -5344,7 +5385,7 @@ type vouchCommitRequest struct {
 // VouchCommitResult mirrors the backend's vouch-commit 200 body
 // (server/vouch.go vouchCommitResponse): the recorded declaration, the
 // audit-check re-post outcome (E64.14 / #3109, #3129) and whether the vouch
-// advanced the run's recorded fix-up head (#4856).
+// advanced the run's recorded head (#4856, #5951).
 type VouchCommitResult struct {
 	RunID      string `json:"run_id"`
 	VouchedSHA string `json:"vouched_sha"`
@@ -5354,12 +5395,12 @@ type VouchCommitResult struct {
 	AuditCheckRepublished bool `json:"audit_check_republished"`
 	// AuditCheckRepublishWarning names why the re-post did not land.
 	AuditCheckRepublishWarning string `json:"audit_check_republish_warning,omitempty"`
-	// RecordedHeadAdvanced reports whether the server verified the vouched
-	// commit as the run's live pull-request head and a fast-forward of the
-	// recorded head whose new commits are all run lineage, so the next fix-up
-	// expects the vouched commit (a decomposed parent with only a fan-in
-	// integration head has no fix-up expectation; the advance is recorded for
-	// the acceptance walk).
+	// RecordedHeadAdvanced reports a verified fast-forward to the live PR
+	// head. Intermediates must be in the closure ledger or, for a decomposed
+	// parent's hand base merge, proved against the base independently named
+	// by system fan-in. Only the observed prior and vouched head are bound.
+	// Acceptance and fix-up can follow that edge from the prior. Fan-in
+	// alone seeds only acceptance.
 	RecordedHeadAdvanced bool `json:"recorded_head_advanced"`
 	// RecordedHeadAdvanceNote names why the recorded head did not advance and
 	// the remedy.
@@ -6288,8 +6329,10 @@ type recoverRunRequest struct {
 }
 
 // RecoverRunParams bundles the inputs to RecoverRun. IdempotencyKey
-// travels in the HTTP header per the backend's E8.2 contract, same
-// keyspace as StartRun.
+// shares the repository keyspace with StartRun. For a new recovery run,
+// only the same immediate parent can replay. A start or a different
+// parent yields 409 idempotency_key_conflict. An in-place decomposition
+// child re-drive neither checks nor stores the key.
 type RecoverRunParams struct {
 	ParentRunID      uuid.UUID
 	AddScopeFiles    []RecoverScopePath
@@ -6299,10 +6342,9 @@ type RecoverRunParams struct {
 	IdempotencyKey   string
 }
 
-// RecoverRun mints a category-B recovery run via
-// `POST /v0/runs/{run_id}/recover` (#978). Returns the created (or
-// replayed) child run plus an `idempotent` flag mirroring StartRun.
-// 4xx surfaces as *apiError; the tool layer maps the codes:
+// RecoverRun returns the created, replayed or re-opened child from
+// `POST /v0/runs/{run_id}/recover` (#978). Only a replay is idempotent.
+// The tool wraps *apiError for idempotency_key_conflict and maps these codes:
 //   - 404 run_not_found
 //   - 409 recovery_not_eligible (plan not succeeded / implement not
 //     failed category-B)
@@ -6336,7 +6378,7 @@ func (c *apiClient) RecoverRun(ctx context.Context, p RecoverRunParams) (*Run, b
 	if err != nil {
 		return nil, false, err
 	}
-	// 200 = idempotent replay; 201 = newly created. Both are success.
+	// 200 replays a recovery. A 201 creates a child or re-opens one in place.
 	return &run, status == http.StatusOK, nil
 }
 
@@ -9032,6 +9074,8 @@ func (c *apiClient) doWithStatusUsing(client *http.Client, ctx context.Context, 
 // backend's bulkWaiveItemResult; every json tag MUST byte-match or the field
 // decodes to its zero value silently.
 type BulkWaiveItem struct {
+	FixupRef *fixupLink `json:"fixup_ref,omitempty"`
+
 	ConcernID   string `json:"concern_id" jsonschema:"the concern this outcome belongs to"`
 	Applied     bool   `json:"applied" jsonschema:"true when this concern was waived; false when it failed mid-batch"`
 	State       string `json:"state,omitempty" jsonschema:"the concern's state after the waive (waived) — present only when applied"`
@@ -9045,6 +9089,10 @@ type BulkWaiveItem struct {
 // failure does NOT abort the remaining items (the batch is deliberately not a
 // transaction; each concern carries its own audit row).
 type BulkWaiveResult struct {
+	FixupWarning       string     `json:"fixup_warning,omitempty" jsonschema:"pre-action observation only. Reread fishhawk_get_gate_view for current fix-ups"`
+	FixupRefs          []fixupRef `json:"fixup_refs,omitempty"`
+	AffectedConcernIDs []string   `json:"affected_concern_ids,omitempty" jsonschema:"observed matches in request order, including failed items"`
+
 	RunID   string          `json:"run_id"`
 	Reason  string          `json:"reason" jsonschema:"the single rationale recorded on every concern_waived entry in the batch"`
 	Waived  int             `json:"waived" jsonschema:"how many concerns were waived"`

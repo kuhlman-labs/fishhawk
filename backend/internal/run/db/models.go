@@ -314,6 +314,7 @@ type Run struct {
 	RequiresCharter         *bool              `json:"requires_charter"`
 	DocumentBaseCommit      *string            `json:"document_base_commit"`
 	AutoDispatch            bool               `json:"auto_dispatch"`
+	RepositoryID            *uuid.UUID         `json:"repository_id"`
 }
 
 type ScopeAmendment struct {
@@ -371,6 +372,7 @@ type Stage struct {
 	ScopeCompletenessPark []byte             `json:"scope_completeness_park"`
 	Progress              []byte             `json:"progress"`
 	DispatchedAt          pgtype.Timestamptz `json:"dispatched_at"`
+	StateEnteredAt        pgtype.Timestamptz `json:"state_entered_at"`
 }
 
 type StageCheck struct {

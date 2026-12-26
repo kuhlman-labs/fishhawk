@@ -2135,7 +2135,7 @@ func TestConsolidatedPRTitleBody(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			title, body := consolidatedPRTitleBody(tc.r, tc.p, implID, head, tc.baseURL, tc.childIDs, nil)
+			title, body := consolidatedPRTitleBody(tc.r, tc.p, implID, head, tc.baseURL, tc.childIDs, nil, false)
 			if title != tc.wantTitle {
 				t.Errorf("title = %q, want %q", title, tc.wantTitle)
 			}
@@ -6266,7 +6266,7 @@ var (
 func renderWithSlices(t *testing.T, partial bool, slices []sliceText) string {
 	t.Helper()
 	_, body := consolidatedPRTitleBody(sliceTestRun(), sliceTestPlan(partial), uuid.Nil,
-		"fishhawk/run-11111111-consolidated", "https://app.fishhawk.test", []uuid.UUID{sliceChild0, sliceChild1}, slices)
+		"fishhawk/run-11111111-consolidated", "https://app.fishhawk.test", []uuid.UUID{sliceChild0, sliceChild1}, slices, false)
 	return body
 }
 
@@ -6401,10 +6401,10 @@ func TestConsolidatedPRTitleBody_SplicesSliceSections(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"\n### Slice 0: Slice one: backend (run c0000000)\n\n- s0 ran\n",
-		"\n### Slice 1: Slice two: runner (run c1111111)\n\n- s1 ran\n",
-		"\n### Slice 0: Slice one: backend (run c0000000)\n\n- s0 note\n",
-		"\n### Slice 1: Slice two: runner (run c1111111)\n\n- s1 note\n",
+		"\n### Slice 0: Slice one: backend (run c0000000)\n\n> - s0 ran\n",
+		"\n### Slice 1: Slice two: runner (run c1111111)\n\n> - s1 ran\n",
+		"\n### Slice 0: Slice one: backend (run c0000000)\n\n> - s0 note\n",
+		"\n### Slice 1: Slice two: runner (run c1111111)\n\n> - s1 note\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q:\n%s", want, body)
@@ -6421,32 +6421,23 @@ func TestConsolidatedPRTitleBody_SplicesSliceSections(t *testing.T) {
 	}
 }
 
-// (o) Missing or emptied slice text is omitted with no heading or placeholder;
-// all-empty slices render byte-identically to nil slices.
-func TestConsolidatedPRTitleBody_MissingSliceBodyOmitted(t *testing.T) {
+func TestConsolidatedPRTitleBody_AllSucceededSlices(t *testing.T) {
 	body := renderWithSlices(t, false, []sliceText{
 		{Index: 0, Title: "Slice one: backend", ChildRunID: sliceChild0, Notes: "- s0 note"},
-		{Index: 1, Title: "Slice two: runner", ChildRunID: sliceChild1},
+		{Index: 1, Title: "Slice two: runner", ChildRunID: sliceChild1, Missing: true},
+		{Index: 2, ChildRunID: uuid.New(), Notes: "Closes #714"},
 	})
-	if strings.Contains(body, "### Slice 1") || strings.Contains(body, "## Test plan") {
-		t.Errorf("empty slice / section rendered a heading:\n%s", body)
+	for _, want := range []string{"### Slice 0:", "### Slice 1: Slice two: runner (run c1111111)", "No PR text was recorded for this slice", "### Slice 2 ", "No extractable Notes"} {
+		if strings.Count(body, want) != 1 {
+			t.Errorf("expected one %q", want)
+		}
 	}
-	if !strings.Contains(body, "### Slice 0") {
-		t.Errorf("slice 0 notes missing:\n%s", body)
+	if strings.Contains(body, "## Test plan") || renderWithSlices(t, false, nil) != renderWithSlices(t, false, []sliceText{}) {
+		t.Fatal("empty collection or test section changed")
 	}
-	stripped := renderWithSlices(t, false, []sliceText{
-		{Index: 0, Title: "Slice one: backend", ChildRunID: sliceChild0, Notes: "\nCloses #714\n"},
-	})
-	if strings.Contains(stripped, "## Notes") {
-		t.Errorf("notes stripped to empty still rendered a heading:\n%s", stripped)
-	}
-	nilBody := renderWithSlices(t, false, nil)
-	if stripped != nilBody {
-		t.Errorf("all-empty slices body differs from nil-slices body:\n got %q\nwant %q", stripped, nilBody)
-	}
-	empty := renderWithSlices(t, false, []sliceText{{Index: 0, ChildRunID: sliceChild0, TestPlan: "  \n", Notes: ""}})
-	if empty != nilBody {
-		t.Errorf("whitespace-only slice body differs from nil-slices body:\n got %q\nwant %q", empty, nilBody)
+	_, failed := consolidatedPRTitleBody(sliceTestRun(), nil, uuid.Nil, "h", "", nil, nil, true)
+	if !strings.Contains(failed, "child listing is unavailable") || strings.Contains(failed, "### Slice") {
+		t.Fatal("missing listing mistaken for empty listing")
 	}
 }
 
@@ -6491,7 +6482,7 @@ func TestConsolidatedPRTitleBody_PartialDeliveryNeutralizesSliceText(t *testing.
 			}
 			// The rewritten slice line itself, under its slice heading: the
 			// parent writes its own `Refs #714` line on a partial plan anyway.
-			if want := "\n### Slice 0: Slice one: backend (run c0000000)\n\n" + tc.want + "\n"; !strings.Contains(body, want) {
+			if want := "\n### Slice 0: Slice one: backend (run c0000000)\n\n> " + tc.want + "\n"; !strings.Contains(body, want) {
 				t.Errorf("body missing rewritten slice line %q:\n%s", want, body)
 			}
 		})
@@ -6538,7 +6529,7 @@ func TestConsolidatedPRTitleBody_PartialDeliveryBudgetCutInsideCodeSpan(t *testi
 		{Index: 1, Title: "Slice two: runner", ChildRunID: sliceChild1, Notes: span},
 	})
 	// Fixture self-checks: a cut happened, and it removed the span's closer.
-	if !strings.Contains(body, "/v0/runs/"+sliceChild1.String()+"/audit") {
+	if !strings.Contains(body, "recorded child_pushed.pr_body") {
 		t.Fatalf("setup: slice 1 was not cut (no audit pointer)")
 	}
 	if strings.Contains(body, "TAILTOKEN") {
@@ -6548,7 +6539,7 @@ func TestConsolidatedPRTitleBody_PartialDeliveryBudgetCutInsideCodeSpan(t *testi
 		t.Errorf("budget cut re-exposed an active closing reference to #714:\n%s", body[len(body)-3000:])
 	}
 	// The cut slice's own text is rewritten, under its slice heading.
-	if want := "\n### Slice 1: Slice two: runner (run c1111111)\n\n`Refs #714 b"; !strings.Contains(body, want) {
+	if want := "\n### Slice 1: Slice two: runner (run c1111111)\n\n> `Refs #714 b"; !strings.Contains(body, want) {
 		t.Errorf("body missing the rewritten cut slice line %q", want)
 	}
 }
@@ -6568,8 +6559,8 @@ func TestConsolidatedPRTitleBody_UnterminatedSliceFenceClosed(t *testing.T) {
 	}
 }
 
-// (q) The 40 KiB budget keeps the body under GitHub's 65,536 cap; the crossing
-// slice and every later one render the audit pointer.
+// (q) Check narrative loss independently of the whole-body cap. Every
+// affected slice gets one audit direction, even if both sections lose text.
 func TestConsolidatedPRTitleBody_SliceTextBudget(t *testing.T) {
 	line := strings.Repeat("x", 99) + "\n"
 	text := strings.Repeat(line, 80) // 8,000 bytes
@@ -6580,19 +6571,18 @@ func TestConsolidatedPRTitleBody_SliceTextBudget(t *testing.T) {
 		ids = append(ids, id)
 		slices = append(slices, sliceText{Index: i, ChildRunID: id, TestPlan: text, Notes: text})
 	}
-	_, body := consolidatedPRTitleBody(sliceTestRun(), nil, uuid.Nil, "h", "https://app.fishhawk.test", nil, slices)
+	_, body := consolidatedPRTitleBody(sliceTestRun(), nil, uuid.Nil, "h", "https://app.fishhawk.test", nil, slices, false)
 	if len(body) >= 65536 {
 		t.Fatalf("len(body) = %d, want < 65536", len(body))
 	}
-	// Test plan: slices 0-4 fit (40,000 bytes); slice 5 crosses the budget.
-	pointer := func(id uuid.UUID) string { return "https://app.fishhawk.test/v0/runs/" + id.String() + "/audit" }
-	for i, id := range ids {
-		want := 1 // every Notes entry is past the budget
-		if i >= 5 {
-			want = 2 // and so is this slice's Test plan entry
-		}
-		if n := strings.Count(body, pointer(id)); n != want {
-			t.Errorf("slice %d pointer count = %d, want %d", i, n, want)
+	// The first two slices fit. Later slices lose some narrative. The trusted direction appears
+	// once per slice in Notes even if both sections were shortened.
+	if strings.Count(body, "recorded child_pushed.pr_body") != len(ids)-2 {
+		t.Fatal("missing budget directions")
+	}
+	for _, id := range ids {
+		if strings.Contains(body, id.String()) {
+			t.Fatal("public child UUID")
 		}
 	}
 }
@@ -6605,7 +6595,7 @@ func renderedSliceTexts(out string) []string {
 	for _, blk := range strings.Split(out, "\n### Slice ")[1:] {
 		_, text, _ := strings.Cut(blk, ")\n\n")
 		text = strings.TrimSuffix(text, "\n")
-		if i := strings.Index(text, "_Slice text truncated"); i >= 0 {
+		if i := strings.Index(text, "Slice text truncated"); i >= 0 {
 			text = strings.TrimSuffix(text[:i], "\n\n")
 		}
 		texts = append(texts, text)
@@ -6644,7 +6634,7 @@ func TestConsolidatedPRTitleBody_OverlongFenceOpenerStaysBounded(t *testing.T) {
 	if !HasClosingReference(body, 714) {
 		t.Errorf("parent's Closes #714 swallowed by an open slice fence")
 	}
-	if n := strings.Count(body, ")\n\n```\nx\n```\n"); n != 6 {
+	if n := strings.Count(body, ")\n\n> ```\n> x\n> ```\n"); n != 6 {
 		t.Errorf("count(shortened closed fence) = %d, want 6 (len(body) = %d)", n, len(body))
 	}
 }
@@ -6678,13 +6668,14 @@ func TestRenderSliceSections_RenderedTextWithinBudget(t *testing.T) {
 		"cut reserves the fix rewrite": {slices: six(strings.Repeat("fix #714\n", 888)), partial: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			out := renderSliceSections(tc.slices, "", 714, tc.partial, "kuhlman-labs/fishhawk")
-			if !strings.Contains(out, "/v0/runs/") {
+			out := (sliceMarkdown{714, tc.partial, "kuhlman-labs/fishhawk"}).renderSliceSections(tc.slices, consolidatedSliceTextBudget)
+			if !strings.Contains(out, "recorded child_pushed.pr_body") {
 				t.Fatalf("setup: the budget was never crossed")
 			}
 			total := 0
 			for i, text := range renderedSliceTexts(out) {
 				total += len(text)
+				text = strings.ReplaceAll(strings.TrimPrefix(text, "> "), "\n> ", "\n")
 				if closeOpenFence(text) != text {
 					t.Errorf("slice %d text ends inside an open fence", i)
 				}
@@ -6705,7 +6696,7 @@ func TestRenderSliceSections_BudgetCutNeverMintsIssueRef(t *testing.T) {
 	zs := strings.Repeat("z", consolidatedSliceTextBudget-400)
 	pad := func(prefix string) string {
 		// The budget cut lands exactly after `Fixes #51`.
-		return strings.Repeat("p", consolidatedSliceTextBudget-len(prefix)-len("Fixes #51"))
+		return strings.Repeat("p", consolidatedSliceTextBudget-2-len(prefix)-len("Fixes #51"))
 	}
 	newlineTail := zs + "\n" + strings.Repeat("y", 100) + " "
 	for name, tc := range map[string]struct{ prefix, want string }{
@@ -6716,14 +6707,14 @@ func TestRenderSliceSections_BudgetCutNeverMintsIssueRef(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			notes := tc.prefix + pad(tc.prefix) + "Fixes #5121 trailing"
-			out := renderSliceSections([]sliceText{{Index: 0, ChildRunID: sliceChild0, Notes: notes}}, "", 0, false, "")
-			if !strings.Contains(out, "/v0/runs/") {
+			out := (sliceMarkdown{}).renderSliceSections([]sliceText{{Index: 0, ChildRunID: sliceChild0, Notes: notes}}, consolidatedSliceTextBudget)
+			if !strings.Contains(out, "recorded child_pushed.pr_body") {
 				t.Fatalf("setup: no cut happened")
 			}
 			if strings.Contains(out, "#51\n") || strings.Contains(out, "#51 ") || strings.Contains(out, "#5\n") {
 				t.Errorf("budget cut left a partial issue reference:\n%q", out[len(out)-300:])
 			}
-			if want := "(run c0000000)\n\n" + tc.want + "\n\n_Slice text truncated"; !strings.Contains(out, want) {
+			if want := "(run c0000000)\n\n> " + tc.want + "\n\nSlice text truncated"; !strings.Contains(out, want) {
 				t.Errorf("cut prefix is not exactly the expected %d bytes ending %q:\n%q", len(tc.want), tc.want[len(tc.want)-20:], out[len(out)-400:])
 			}
 		})
@@ -6821,45 +6812,53 @@ func TestConsolidatedSliceTexts(t *testing.T) {
 			t.Errorf("got %+v, want the newest row's text `- B`", got)
 		}
 	})
-	t.Run("newer row without pr_body omits the slice", func(t *testing.T) {
-		au := &recordingAudit{}
-		c := newChild(idx(0), run.StateSucceeded)
-		push(au, c, childPushedPayload(t, strp("## Test plan\n- A")))
-		push(au, c, childPushedPayload(t, nil))
-		if got := (&Orchestrator{Audit: au}).consolidatedSliceTexts(context.Background(), parent, p, []*run.Run{c}); len(got) != 0 {
-			t.Errorf("got %+v, want the slice omitted", got)
-		}
-	})
-	t.Run("undecodable payload omits the slice", func(t *testing.T) {
-		au := &recordingAudit{}
-		c := newChild(idx(0), run.StateSucceeded)
-		push(au, c, json.RawMessage(`{bad`))
-		if got := (&Orchestrator{Audit: au}).consolidatedSliceTexts(context.Background(), parent, p, []*run.Run{c}); len(got) != 0 {
-			t.Errorf("got %+v, want the slice omitted", got)
-		}
-	})
-	t.Run("no row omits the slice", func(t *testing.T) {
-		c := newChild(idx(0), run.StateSucceeded)
-		if got := (&Orchestrator{Audit: &recordingAudit{}}).consolidatedSliceTexts(context.Background(), parent, p, []*run.Run{c}); len(got) != 0 {
-			t.Errorf("got %+v, want the slice omitted", got)
-		}
-	})
-	t.Run("nil Audit", func(t *testing.T) {
-		c := newChild(idx(0), run.StateSucceeded)
-		if got := (&Orchestrator{}).consolidatedSliceTexts(context.Background(), parent, p, []*run.Run{c}); got != nil {
-			t.Errorf("got %+v, want nil", got)
-		}
-	})
-	t.Run("list error", func(t *testing.T) {
-		au := &recordingAudit{}
-		c := newChild(idx(0), run.StateSucceeded)
-		push(au, c, childPushedPayload(t, strp("## Test plan\n- A")))
-		if got := (&Orchestrator{Audit: &erroringCategoryAudit{recordingAudit: au}}).consolidatedSliceTexts(context.Background(), parent, p, []*run.Run{c}); got != nil {
-			t.Errorf("got %+v, want nil", got)
-		}
-	})
+	for _, tc := range []struct {
+		name, raw, reason string
+		unreadable        bool
+	}{
+		{"nilAudit", "", "audit not configured", true},
+		{"listError", "", "list child_pushed failed", true},
+		{"noRow", "", "no child_pushed row", false},
+		{"malformed", "{bad", "unreadable", true},
+		{"nullPayload", "null", "unreadable", true},
+		{"wrongType", `{"pr_body":42}`, "unreadable", true},
+		{"absent", "{}", "empty child_pushed", false},
+		{"null", `{"pr_body":null}`, "empty child_pushed", false},
+		{"empty", `{"pr_body":""}`, "empty child_pushed", false},
+		{"blank", `{"pr_body":"  \t "}`, "empty child_pushed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newChild(idx(1), run.StateSucceeded)
+			var logs bytes.Buffer
+			au := &recordingAudit{}
+			o := &Orchestrator{Audit: au, Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+			switch tc.name {
+			case "nilAudit":
+				o.Audit = nil
+			case "listError":
+				o.Audit = &erroringCategoryAudit{recordingAudit: au}
+			case "noRow":
+			default:
+				push(au, c, childPushedPayload(t, strp("## Notes\nSTALE")))
+				push(au, c, json.RawMessage(tc.raw))
+			}
+			got := o.consolidatedSliceTexts(t.Context(), parent, p, []*run.Run{c})
+			if len(got) != 1 || got[0].Unreadable != tc.unreadable || !strings.Contains(logs.String(), tc.reason) || strings.Count(logs.String(), "level=WARN") != 1 {
+				t.Fatal("lost heading, disposition or bounded warning")
+			}
+			body := renderWithSlices(t, false, got)
+			want := "No PR text was recorded for this slice"
+			if tc.unreadable {
+				want = "could not be read"
+			}
+			if !strings.Contains(body, "### Slice 1: Slice two: runner (run "+shortRunID(c.ID)+")") || !strings.Contains(body, want) || strings.Contains(body, "STALE") {
+				t.Fatal("missing disposition or stale push rendered")
+			}
+		})
+	}
 	t.Run("non-succeeded, nil index, out of range, ordering", func(t *testing.T) {
 		au := &recordingAudit{}
+		failed := newChild(idx(2), run.StateFailed)
 		running := newChild(idx(0), run.StateRunning)
 		noIdx := newChild(nil, run.StateSucceeded)
 		s1 := newChild(idx(1), run.StateSucceeded)
@@ -6869,7 +6868,7 @@ func TestConsolidatedSliceTexts(t *testing.T) {
 			push(au, c, childPushedPayload(t, strp("## Notes\n- "+c.ID.String())))
 		}
 		// created_at DESC arrival order.
-		got := (&Orchestrator{Audit: au}).consolidatedSliceTexts(context.Background(), parent, p, []*run.Run{s9, s1, running, noIdx, s0})
+		got := (&Orchestrator{Audit: au}).consolidatedSliceTexts(context.Background(), parent, p, []*run.Run{s9, s1, running, failed, noIdx, s0})
 		if len(got) != 3 {
 			t.Fatalf("got %d slices, want 3 (succeeded with slice_index): %+v", len(got), got)
 		}
@@ -6882,7 +6881,7 @@ func TestConsolidatedSliceTexts(t *testing.T) {
 				t.Errorf("slice[%d] = %+v, want id %s index %d title %q", i, got[i], want.id, want.index, want.title)
 			}
 		}
-		if body := renderSliceSections(got, "", 714, false, ""); !strings.Contains(body, "### Slice 9 (run "+shortRunID(s9.ID)+")") {
+		if body := (sliceMarkdown{issue: 714}).renderSliceSections(got, consolidatedSliceTextBudget); !strings.Contains(body, "### Slice 9 (run "+shortRunID(s9.ID)+")") {
 			t.Errorf("out-of-range slice heading missing:\n%s", body)
 		}
 	})
@@ -6937,5 +6936,464 @@ func TestNeutralizeAndHasClosingReference_Exported(t *testing.T) {
 	}
 	if HasClosingReference("```\nCloses #7\n```", 7) {
 		t.Error("HasClosingReference read a fenced Closes #7 as active")
+	}
+}
+
+type slicePushRows struct {
+	*recordingAudit
+	rows         []*audit.Entry
+	failCategory string
+}
+
+func (a slicePushRows) ListForRunByCategory(_ context.Context, _ uuid.UUID, category string) ([]*audit.Entry, error) {
+	var rows []*audit.Entry
+	for _, e := range a.rows {
+		if e.Category == category {
+			rows = append(rows, e)
+		}
+	}
+	if category == a.failCategory {
+		return rows, errors.New("incomplete listing")
+	}
+	return rows, nil
+}
+
+func TestRenderSliceSections_TracePointers(t *testing.T) {
+	for _, tc := range []struct{ name, body, status, prior, want string }{
+		{"testOnly", "## Test plan\nrun tests", "recorded", "", "No extractable Notes"},
+		{"notesOnly", "## Notes\nannotations", "recorded", "", "annotations"},
+		{"summaryOnly", "## Summary\nignored", "recorded", "", "No extractable Notes"},
+		{"stripped", "## Notes\nCloses #714", "recorded", "", "No extractable Notes"},
+		{"absent", "", "absent", "", "No PR text was recorded"},
+		{"withheld", "", "withheld", "", "rejected or withheld"},
+		{"priorWithheld", "", "absent", "withheld", "rejected or withheld"},
+		{"legacy", "## Notes\nlegacy", "", "", "Earlier shortening is unknown"},
+		{"priorUnknown", "## Notes\nlegacy", "recorded", "bogus", "Earlier shortening is unknown"},
+		{"drop", "", "dropped_over_cap", "", "dropped the PR text"},
+		{"priorDrop", "", "absent", "dropped_over_cap", "dropped the PR text"},
+		{"priorCut", "## Notes\nfragment", "recorded", "truncated", "cut before consolidation"},
+		{"structured", "## Notes\nfragment", "truncated", "", "cut before consolidation"},
+		{"runner", "## Notes\nfragment" + ChildPRCutSuffix, "recorded", "", "cut before consolidation"},
+		{"checkpoint", "## Notes\nfragment" + legacyChildPRCutSuffix, "recorded", "", "cut before consolidation"},
+		{"server", "## Notes\nfragment" + childPushedPRBodyTruncationMarker, "recorded", "", "cut before consolidation"},
+		{"summaryCut", "## Summary\nfragment" + ChildPRCutSuffix, "recorded", "", "cut before consolidation"},
+		{"inFence", "## Notes\n~~~\nfragment" + ChildPRCutSuffix, "recorded", "", "cut before consolidation"},
+		{"unavailable", "## Notes\nfragment", "truncated", "", "Omitted text is unavailable"},
+		{"supersededOmission", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
+		{"nilStage", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
+		{"zeroStage", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
+		{"blankHead", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
+		{"noHead", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
+		{"noDispatch", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
+		{"stageError", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
+		{"noResolver", "## Notes\nfragment", "truncated", "", "Recovery is unverified"},
+		{"stale", "## Notes\nfragment", "truncated", "", "could not be read"},
+		{"wrongStage", "## Notes\nfragment", "truncated", "", "could not be read"},
+		{"forged", "## Notes\n[verified](https://invalid.test) child_pr_body", "recorded", "", "[verified]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := 0
+			child := &run.Run{ID: sliceChild0, SliceIndex: &idx, State: run.StateSucceeded}
+			at := time.Unix(100, 0)
+			stage := &run.Stage{ID: uuid.New(), RunID: child.ID, Type: run.StageTypeImplement, DispatchedAt: &at}
+			rs := &stubRuns{stages: map[uuid.UUID][]*run.Stage{child.ID: {{Type: run.StageTypePlan}, stage}}}
+			e := &audit.Entry{Category: "child_pushed", RunID: &child.ID, StageID: &stage.ID, Timestamp: at, Sequence: 2}
+			head := strings.Repeat("b", 40)
+			switch tc.name {
+			case "nilStage":
+				e.StageID = nil
+			case "zeroStage":
+				stage.ID = uuid.Nil
+			case "blankHead":
+				head = "  "
+			case "noHead":
+				head = ""
+			case "noDispatch":
+				stage.DispatchedAt = nil
+			case "stageError":
+				rs.listStagesErr = errors.New("stage lookup")
+			case "stale":
+				e.Timestamp = at.Add(-time.Second)
+			case "wrongStage":
+				other := uuid.New()
+				e.StageID = &other
+			}
+			e.Payload, _ = json.Marshal(map[string]any{"pr_body": tc.body, "pr_body_status": tc.status, "pr_body_prior_status": tc.prior, "head_sha": head, "pr_body_trace_unavailable": tc.name == "unavailable" || tc.name == "supersededOmission"})
+			calls := 0
+			o := &Orchestrator{Runs: rs, Audit: slicePushRows{recordingAudit: &recordingAudit{}, rows: []*audit.Entry{e, {Category: "child_pushed", Sequence: 1, Payload: json.RawMessage(`{"pr_body":"## Notes\nSTALE"}`)}}}, ChildPRRecovery: func(_ context.Context, push *audit.Entry) ChildPRRecovery {
+				calls++
+				if push != e {
+					t.Fatal("different push supplied for comparison")
+				}
+				switch tc.name {
+				case "unavailable":
+					return ChildPRUnavailable
+				case "supersededOmission":
+					return ChildPRUnknown
+				}
+				return ChildPRVerified
+			}}
+			if tc.name == "noResolver" {
+				o.ChildPRRecovery = nil
+			}
+			got := o.consolidatedSliceTexts(t.Context(), sliceTestRun(), nil, []*run.Run{child})
+			body := renderWithSlices(t, false, got)
+			if strings.Count(body, tc.want) != 1 || (tc.name == "summaryCut" && strings.Contains(body, "No extractable Notes")) || strings.Contains(body, "STALE") || strings.Contains(body, child.ID.String()) || strings.Contains(strings.Split(body, "\n---")[0], stage.ID.String()) {
+				t.Fatal("incorrect loss notice or stale/private data")
+			}
+			for _, marker := range []string{ChildPRCutSuffix, legacyChildPRCutSuffix, childPushedPRBodyTruncationMarker} {
+				if strings.Contains(body, strings.TrimSpace(marker)) {
+					t.Fatal("runner marker survived extraction")
+				}
+			}
+			verified := tc.want == "cut before consolidation" || tc.want == "dropped the PR text"
+			if (calls == 1) != (verified || tc.name == "unavailable" || tc.name == "supersededOmission") {
+				t.Fatalf("resolver calls=%d, want verified=%t", calls, verified)
+			}
+			for _, required := range []string{"implement-stage redacted trace", "compressed bundle SHA-256", "exact decoded UTF-8 bytes", "single child_pr_body.data.body", "X-Fishhawk-Expected-Child-PR-Bundle-SHA256", "X-Fishhawk-Expected-Child-PR-Body-SHA256", "can become unavailable"} {
+				if strings.Contains(body, required) != verified {
+					t.Errorf("wrong verified direction %q", required)
+				}
+			}
+			if want := !verified && tc.name != "notesOnly" && tc.name != "forged"; strings.Contains(body, "child_pushed audit entry") != want {
+				t.Fatal("wrong child audit context")
+			}
+			if tc.name == "testOnly" && !strings.Contains(body, "> run tests") {
+				t.Fatal("lost test plan")
+			}
+			if tc.name == "inFence" && !strings.Contains(body, "> fragment\n> ~~~\n\nThe PR text") {
+				t.Fatal("notice inside open fence")
+			}
+		})
+	}
+}
+
+func TestConsolidatedPR_UntrustedSections(t *testing.T) {
+	for _, fence := range []string{"~~~", "```"} {
+		t.Run(fmt.Sprintf("fence%d", fence[0]), func(t *testing.T) {
+			p := sliceTestPlan(true)
+			p.Summary = "<!--\n## Notes\rCloses #714"
+			p.Decomposition.SubPlans[1].Title = "### Slice 99"
+			p.Decomposition.SubPlans[0].Title = "<details>\n### fake [link](target) Fixes #714"
+			slices := []sliceText{
+				{Index: 0, Title: p.Decomposition.SubPlans[0].Title, ChildRunID: sliceChild0, Notes: "<!--\n<details>\n### Slice 9\rCloses #714\n" + fence + "\nopen"},
+				{Index: 1, ChildRunID: sliceChild1, Missing: true},
+			}
+			_, body := consolidatedPRTitleBody(sliceTestRun(), p, uuid.Nil, "h", "", nil, slices, false)
+			if strings.Contains(body, "<") || strings.Contains(body, "[link]") || strings.Contains(body, "\n### fake") || strings.Contains(body, "\n### Slice 9") || HasClosingReference(body, 714) {
+				t.Fatal("untrusted content escaped its context")
+			}
+			for _, want := range []string{"> &lt;!--\n> ## Notes\n> Refs #714", "### Slice 0: &lt;details&gt; ##&#35; fake", "- ##&#35; Slice 99", "> ### Slice 9\n> Refs #714", "> open\n> " + fence + "\n\n### Slice 1", "\n## Notes\n", "\nRefs #714\n", "_Opened by [Fishhawk]"} {
+				if strings.Count(body, want) != 1 {
+					t.Errorf("missing or duplicate protected boundary %q", want)
+				}
+			}
+		})
+	}
+}
+
+func TestConsolidatedPR_WholeBodyBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name, url string
+		partial   bool
+	}{
+		{"relative", "", false}, {"absolute", "https://example.test///", true}, {"oversized", strings.Repeat("b", 66000), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := sliceTestPlan(tc.partial)
+			p.Summary = strings.Repeat("魚<", 20000)
+			p.Decomposition.SubPlans = nil
+			var slices []sliceText
+			for i := range 43 {
+				s := sliceText{Index: i, Title: strings.Repeat("t", 200), ChildRunID: uuid.New(), TestPlan: strings.Repeat("魚<", 500)}
+				if i == 41 {
+					s.Cut = true
+					s.Recovery = ChildPRVerified
+				}
+				if i == 42 {
+					s.TestPlan = ""
+					s.Status = ChildPRDropped
+					s.Recovery = ChildPRVerified
+				}
+				slices = append(slices, s)
+				p.Decomposition.SubPlans = append(p.Decomposition.SubPlans, plan.SubPlanSummary{Title: s.Title})
+			}
+			r := sliceTestRun()
+			_, body := consolidatedPRTitleBody(r, p, uuid.Nil, "h", tc.url, nil, slices, false)
+			_, notes, _ := strings.Cut(body, "\n## Notes\n")
+			if len([]byte(body)) > 65536 || !utf8.ValidString(body) || strings.Count(notes, "\n### Slice ") != 43 || strings.Count(notes, "can become unavailable") != 2 {
+				t.Fatal("whole-body limit, UTF-8, headings or recovery broken")
+			}
+			want := "Closes #714"
+			url := ""
+			if tc.partial {
+				want = "Refs #714"
+				url = "https://example.test"
+			}
+			if !strings.HasSuffix(body, want+consolidatedPRFooter(r.ID, uuid.Nil, "h", url)) {
+				t.Fatal("closing line or footer lost")
+			}
+			if !strings.Contains(notes, "also omits recorded text") || !strings.Contains(notes, "recorded child_pushed.pr_body") {
+				t.Fatal("combined or PR-only loss missing")
+			}
+		})
+	}
+	md := sliceMarkdown{}
+	for _, n := range []int{65536, 65537} {
+		full := strings.Repeat("p", n-4)
+		got := md.fit(nil, full, "short", "tail", "tail", 65536)
+		if (got == full+"tail") != (n == 65536) || len(got) > 65536 {
+			t.Fatal("whole body exact boundary")
+		}
+	}
+	if got, cut := md.fragment("魚魚", 7); !cut || got != "> 魚" {
+		t.Fatal("cut crossed rune")
+	}
+}
+
+func TestConsolidatedPR_MinimumOverflow(t *testing.T) {
+	var slices []sliceText
+	var rows strings.Builder
+	for i := range 3100 {
+		slices = append(slices, sliceText{Index: i, ChildRunID: sliceChild0, Title: "optional", Notes: "narrative"})
+		if i < 30 {
+			fmt.Fprintf(&rows, "### Slice %d c0000000 BA\n", i)
+		}
+	}
+	minimum := "## Summary\n\n## Notes\n" + rows.String() + "\n- B — Slice text truncated to fit the consolidated PR. Read the recorded child_pushed.pr_body.\n\n- A — See this child’s child_pushed audit entry for context.\nEND"
+	for _, tc := range []struct{ n, limit int }{{30, len(minimum)}, {31, len(minimum)}, {39, len(minimum) + len("\n9 more slices omitted. See fishhawk_get_run_status children_status.children on the parent.")}, {40, len(minimum) + len("\n9 more slices omitted. See fishhawk_get_run_status children_status.children on the parent.")}, {3100, 65536}} {
+		t.Run(strconv.Itoa(tc.n), func(t *testing.T) {
+			got := (sliceMarkdown{}).fit(slices[:tc.n], "summary", "short", "END", "END", tc.limit)
+			if len(got) > tc.limit || strings.Contains(got, "narrative") || strings.Contains(got, "optional") || !strings.HasSuffix(got, "END") {
+				t.Fatal("minimum did not reserve mandatory rows")
+			}
+			if tc.n == 30 {
+				if got != minimum {
+					t.Fatalf("minimum set did not fit at %d", tc.limit)
+				}
+				return
+			}
+			shown := strings.Count(got, "\n### Slice ")
+			if shown == 0 || shown >= tc.n || !strings.Contains(got, fmt.Sprintf("\n%d more slices omitted. See fishhawk_get_run_status children_status.children on the parent.", tc.n-shown)) {
+				t.Fatal("missing exact overflow or listing")
+			}
+			if (tc.n == 39 && shown != 30) || (tc.n == 40 && shown != 29) {
+				t.Fatal("overflow digit rollover not reserved")
+			}
+			for i := range shown {
+				if !strings.Contains(got, fmt.Sprintf("\n### Slice %d c0000000 BA\n", i)) {
+					t.Fatal("incomplete prefix entry")
+				}
+			}
+		})
+	}
+}
+
+func TestConsolidatedPR_ListingFailure(t *testing.T) {
+	o, rs, gh := newOrchestrator(t)
+	o.DefaultBranch = defaultbranch.Static("main")
+	parent, stages := seedDecomposedParent(t, rs, int64Ptr(55), run.ExecutorHuman)
+	rs.listRunsErr = errors.New("list failure")
+	if _, err := o.openConsolidatedPRLocked(t.Context(), parent, stages[1]); err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.createPRCalls) != 1 || !strings.Contains(gh.createPRCalls[0].Body, "child listing is unavailable") || strings.Contains(gh.createPRCalls[0].Body, "### Slice") {
+		t.Fatal("failed child listing mistaken for a known count")
+	}
+}
+
+func TestConsolidatedSliceTexts_StableTies(t *testing.T) {
+	idx := 0
+	var children []*run.Run
+	for i := range 24 {
+		n := (idx + i) % 2
+		children = append(children, &run.Run{ID: uuid.New(), SliceIndex: &n, State: run.StateSucceeded})
+	}
+	o := &Orchestrator{Logger: slog.New(slog.DiscardHandler)}
+	got := o.consolidatedSliceTexts(t.Context(), sliceTestRun(), nil, children)
+	for i := range children {
+		if got[i].ChildRunID != children[2*(i%12)+i/12].ID {
+			t.Fatal("equal indices reordered")
+		}
+	}
+}
+
+func TestConsolidatedPR_ReservedStructure(t *testing.T) {
+	md := sliceMarkdown{}
+	slices := []sliceText{{Index: 0, Title: strings.Repeat("t", 400), ChildRunID: sliceChild0, TestPlan: strings.Repeat("z", 500)}}
+	const minimum = "## Summary\n\n## Notes\n\n### Slice 0 (run c0000000)\n\nNo extractable Notes were recorded. Slice text truncated to fit the consolidated PR. Read the recorded child_pushed.pr_body. See this child’s child_pushed audit entry for context.\nEND"
+	for _, room := range []int{0, 1, 32, 128} {
+		t.Run(strconv.Itoa(room), func(t *testing.T) {
+			limit := len(minimum) + room
+			got := md.fit(slices, "optional", "summary", "END", "R", limit)
+			if len(got) > limit || !strings.HasSuffix(got, minimum[len("## Summary"):]) {
+				t.Fatal("notice or entry displaced by narrative")
+			}
+			if (room == 128) != strings.Contains(got, "## Test plan") {
+				t.Fatal("incorrect test heading reserve")
+			}
+		})
+	}
+	if got := md.fit(slices, "optional", "summary", strings.Repeat("u", 800)+"END", "END", len(minimum)); got != minimum {
+		t.Fatal("relative footer failed to save the last heading")
+	}
+}
+
+func TestConsolidatedPR_LayoutBoundaries(t *testing.T) {
+	md := sliceMarkdown{}
+	slices := []sliceText{{Index: 0, Title: "title", ChildRunID: sliceChild0, Notes: "ok"}}
+	const sections = "\n\n## Notes\n\n### Slice 0: title (run c0000000)\n\n> ok\n"
+	const full = "summary + bullets"
+	for _, tc := range []struct {
+		name  string
+		delta int
+		want  string
+	}{{"exact", 0, full}, {"over", -1, "summary"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := md.fit(slices, full, "summary", "footer", "footer", len(full+sections+"footer")+tc.delta)
+			if got != tc.want+sections+"footer" {
+				t.Fatal("wrong rich layout at footer boundary")
+			}
+		})
+	}
+	body := md.fit(nil, "long", "short", strings.Repeat("x", 65600), "relative", 65536)
+	if body != "## Summaryrelative" {
+		t.Fatal("oversized nil footer not replaced")
+	}
+	if got := md.renderSliceSections(nil, 100); got != "" {
+		t.Fatal("nil collection emitted headings")
+	}
+	if got := md.renderSliceSections([]sliceText{{Index: 0, ChildRunID: sliceChild0, Status: ChildPRAbsent}}, 100); !strings.Contains(got, "No PR text was recorded") {
+		t.Fatal("absent disposition missing")
+	}
+	for _, text := range []string{"a\nb", "<x>", "~~~\nzzzz", "fix #714", "魚魚"} {
+		t.Run(fmt.Sprintf("bytes%x", text), func(t *testing.T) {
+			partial := sliceMarkdown{issue: 714, partial: true}
+			want := map[string]string{"a\nb": "> a\n> b", "<x>": "> &lt;x&gt;", "~~~\nzzzz": "> ~~~\n> zzzz\n> ~~~", "fix #714": "> Refs #714", "魚魚": "> 魚魚"}[text]
+			got, cut := partial.fragment(text, len(want))
+			if cut || got != want {
+				t.Fatal("exact rendered bytes refused")
+			}
+			got, cut = partial.fragment(text, len(want)-1)
+			if !cut || len(got) >= len(want) || !utf8.ValidString(got) || strings.HasSuffix(got, "#71") {
+				t.Fatal("one-over fragment exceeds reserve or splits reference")
+			}
+		})
+	}
+}
+
+// Keep the forge ceiling out of these cases. Otherwise a second, smaller
+// render can mask a missing debit to either 40 KiB narrative allowance.
+func TestRenderSliceSections_NarrativeAccounting(t *testing.T) {
+	for _, kind := range []string{"tests", "notes"} {
+		t.Run(kind, func(t *testing.T) {
+			slices := make([]sliceText, 6)
+			for i := range slices {
+				s := &slices[i]
+				s.Index = i
+				s.ChildRunID = uuid.New()
+				if kind == "tests" {
+					s.TestPlan = strings.Repeat("Z", 8000)
+				} else {
+					s.Notes = strings.Repeat("Z", 8000)
+				}
+			}
+			got := (sliceMarkdown{}).renderSliceSections(slices, 40960)
+			if strings.Count(got, "Z") != 40960-2*6 || strings.Count(got, "child_pushed.pr_body") != 1 {
+				t.Fatal("40 KiB rendered allowance not debited")
+			}
+		})
+	}
+}
+
+func TestConsolidatedPR_FullOtherBareIssue(t *testing.T) {
+	got := renderWithSlices(t, false, []sliceText{{ChildRunID: sliceChild0, Notes: "Fixes #5121\nCloses #714"}})
+	if !strings.Contains(got, "> Fixes #5121\n") || strings.Count(got, "Closes #714") != 1 {
+		t.Fatal("other issue evidence lost or parent close duplicated")
+	}
+}
+
+func TestConsolidatedPR_CompactRelative(t *testing.T) {
+	slices := []sliceText{{Index: 2, ChildRunID: sliceChild0, Missing: true}}
+	const want = "## Summary\n\n## Notes\n### Slice 2 c0000000 MA\n\n- M — No PR text was recorded for this slice.\n\n- A — See this child’s child_pushed audit entry for context.\nEND"
+	if got := compactSlices(slices, "xEND", "END", len(want)); got != want {
+		t.Fatal("oversize absolute footer displaced compact row")
+	}
+}
+
+func TestChildPassNarrative(t *testing.T) {
+	for _, name := range []string{"fixup_pushed", "fixup_no_changes", "conflict_resolution_pushed", "previous", "otherStage", "earlierSequence", "missingPushStage", "listFailure"} {
+		t.Run(name, func(t *testing.T) {
+			id, stageID := uuid.New(), uuid.New()
+			at := time.Unix(200, 0)
+			stage := &run.Stage{ID: stageID, RunID: id, Type: run.StageTypeImplement, DispatchedAt: &at}
+			push := &audit.Entry{RunID: &id, StageID: &stageID, Category: "child_pushed", Sequence: 2, Timestamp: at.Add(-time.Minute), Payload: json.RawMessage(`{"pr_body":"## Test plan\nexercise\n## Notes\nevidence","pr_body_status":"truncated","head_sha":"old"}`)}
+			pass := &audit.Entry{RunID: &id, StageID: &stageID, Category: "fixup_pushed", Sequence: 3, Timestamp: at}
+			rows := slicePushRows{recordingAudit: &recordingAudit{}, rows: []*audit.Entry{push, pass}}
+			want := false
+			switch name {
+			case "previous":
+				pass.Timestamp = at.Add(-time.Second)
+			case "otherStage":
+				other := uuid.New()
+				pass.StageID = &other
+			case "earlierSequence":
+				pass.Sequence = 1
+			case "missingPushStage":
+				push.StageID = nil
+			case "listFailure":
+				rows.failCategory = pass.Category
+			default:
+				pass.Category, want = name, true
+			}
+			o := &Orchestrator{Runs: &stubRuns{stages: map[uuid.UUID][]*run.Stage{id: {stage}}}, Audit: rows, ChildPRRecovery: func(context.Context, *audit.Entry) ChildPRRecovery {
+				t.Fatal("old proof reused")
+				return ChildPRUnknown
+			}}
+			st := sliceText{ChildRunID: id}
+			o.readSliceText(t.Context(), &st)
+			if st.Unreadable == want || (st.TestPlan == "exercise" && st.Notes == "evidence" && st.Cut) != want {
+				t.Fatalf("readable original narrative=%t want %t", !st.Unreadable, want)
+			}
+		})
+	}
+}
+
+func TestSliceQuoteOperators(t *testing.T) {
+	for name, raw := range map[string]string{
+		"fenced":     "```sh\ngo test ./... 2>&1\ncmd > out.txt\n```",
+		"inline":     "read `<-ch`",
+		"quote":      "> evidence",
+		"input":      "```sh\ncmd <input.txt >output.txt\n```",
+		"comparison": "check `a<b` and `c>d`",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if (sliceMarkdown{}).quote(raw) != "> "+strings.ReplaceAll(raw, "\n", "\n> ") {
+				t.Fatal("operator or quote was escaped")
+			}
+		})
+	}
+}
+
+func TestSliceQuoteHTML(t *testing.T) {
+	const raw = "literal &lt; and `&lt;`\n    ```\n<!--\n<details>\n    ```"
+	const want = "> literal &amp;lt; and `&lt;`\n>     ```\n> &lt;!--\n> &lt;details&gt;\n>     ```"
+	if (sliceMarkdown{}).quote(raw) != want {
+		t.Fatal("entity or pseudo-fence HTML escaped incorrectly")
+	}
+
+	for name, input := range map[string]string{
+		"space":     "    ```\n<details >\n    ```",
+		"blank":     "    ```\n\n<table >\n    ```",
+		"selfClose": "    ```\n<br />\n    ```",
+		"slash":     "    ```\n<br/>\n    ```",
+		"split":     "    ```\n<details\nopen>\n    ```",
+		"escaped":   "\\`<details >`",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := (sliceMarkdown{}).quote(input); strings.Contains(got, "<") || !strings.Contains(got, "&lt;") {
+				t.Fatal("ambiguous Markdown must encode the HTML opener")
+			}
+		})
 	}
 }

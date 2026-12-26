@@ -1159,7 +1159,9 @@ type reopenAuditFake struct {
 	byCategoryErr error
 	// catErr injects a read error on exactly one category (the #1682 Option C
 	// tests drive a head-category read failure while the outcome read succeeds).
-	catErr map[string]error
+	catErr            map[string]error
+	outcomeRecheckErr error
+	outcomeReads      int
 }
 
 func (a *reopenAuditFake) ListForRunByCategory(_ context.Context, _ uuid.UUID, category string) ([]*audit.Entry, error) {
@@ -1168,6 +1170,12 @@ func (a *reopenAuditFake) ListForRunByCategory(_ context.Context, _ uuid.UUID, c
 	}
 	if a.byCategoryErr != nil {
 		return nil, a.byCategoryErr
+	}
+	if category == CategoryAcceptanceOutcomeRecorded && a.outcomeRecheckErr != nil {
+		a.outcomeReads++
+		if a.outcomeReads == 2 {
+			return nil, a.outcomeRecheckErr
+		}
 	}
 	return a.byCategory[category], nil
 }
@@ -1266,6 +1274,9 @@ func TestRetryStage_AcceptanceReopen_HappyPath(t *testing.T) {
 	if payload["stage_id"] != stage.ID.String() {
 		t.Errorf("payload.stage_id = %v, want %s", payload["stage_id"], stage.ID)
 	}
+	if got := payload["reason"]; got != "acceptance stage settled succeeded with no recorded outcome; operator re-opened for a re-run" {
+		t.Errorf("missing outcome audit reason = %q", got)
+	}
 }
 
 // b1b: with an orchestrator wired, the reopen hands off to it — the reopened
@@ -1315,9 +1326,8 @@ func TestRetryStage_AcceptanceReopen_OrchestratorAdvances(t *testing.T) {
 	}
 }
 
-// b2: an acceptance_outcome_recorded entry EXISTS for the stage → 422
-// retry_not_applicable, no transition, no audit write (verdict-ful routing
-// belongs to the deterministic triage).
+// b2: a headless verdict with no unshipped marker → 422 retry_not_applicable,
+// no transition and no reopen audit write.
 func TestRetryStage_AcceptanceReopen_VerdictRecorded_422(t *testing.T) {
 	s, repo, au := reopenRetryServer(t)
 	stage := seedSucceededAcceptanceStage(repo, run.StateRunning)
@@ -2453,5 +2463,229 @@ func TestRetryReplaysLiveMergeCandidatePass_Preconditions(t *testing.T) {
 	unwired := New(Config{Addr: "127.0.0.1:0", RunRepo: newOrchestratorRepo()})
 	if unwired.retryReplaysLiveMergeCandidatePass(context.Background(), stage(run.StageTypeImplement, run.StageStatePending)) {
 		t.Error("nil AuditRepo: want false")
+	}
+}
+
+// assertAcceptanceRetryResult observes both the committed state and audit
+// append after the response, including when the response status is wrong.
+func assertAcceptanceRetryResult(t *testing.T, w *httptest.ResponseRecorder, repo *approvalRunRepo, au *reopenAuditFake, stageID uuid.UUID, status int, code, reason string) {
+	t.Helper()
+	if w.Code != status {
+		t.Errorf("retry status = %d, want %d: %s", w.Code, status, w.Body)
+	} else if code != "" {
+		if got := decodeErrorCode(t, w); got != code {
+			t.Errorf("retry code = %q, want %q", got, code)
+		}
+	}
+
+	wantState, wantReopens := run.StageStateSucceeded, 0
+	if status == http.StatusOK {
+		wantState, wantReopens = run.StageStatePending, 1
+	}
+	stage, err := repo.GetStage(context.Background(), stageID)
+	if err != nil {
+		t.Errorf("get stage after retry: %v", err)
+	} else if stage.State != wantState {
+		t.Errorf("stage state = %q, want %q", stage.State, wantState)
+	}
+	if len(au.appended) != wantReopens {
+		t.Errorf("new audit rows = %d, want %d", len(au.appended), wantReopens)
+	}
+	if wantReopens == 1 && len(au.appended) == 1 {
+		row := au.appended[0]
+		if row.Category != CategoryAcceptanceReopened || row.StageID == nil || *row.StageID != stageID {
+			t.Errorf("audit row = %+v, want stage-scoped acceptance_reopened", row)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(row.Payload, &payload); err != nil {
+			t.Errorf("decode reopen payload: %v", err)
+		}
+		if len(payload) != 3 || payload["stage_id"] != stageID.String() ||
+			payload["prior_state"] != string(run.StageStateSucceeded) || payload["reason"] != reason {
+			t.Errorf("audit payload = %+v, want stage_id, prior_state=succeeded and reason %q", payload, reason)
+		}
+	}
+}
+
+func TestRetryStage_AcceptanceReopen_Corpus(t *testing.T) {
+	const f, s2, g = ahF, ahC, ahV
+	const advanceReason = "recorded acceptance head differs from the verdict's validated head; operator re-opened for a re-run"
+	for _, tc := range []struct {
+		name    string
+		admit   bool
+		readErr string
+	}{
+		{name: "own_after"},
+		{name: "missing_prior"},
+		{name: "newest_outcome_missing_head"},
+		{name: "other_stage", admit: true},
+		{name: "nil_stage", admit: true},
+		{name: "before_latest_verdict", admit: true},
+		{name: "equal_sequence", admit: true},
+		{name: "different_category", admit: true},
+		{name: "fixup_before_report", admit: true},
+		{name: "fixup_after_report", admit: true},
+		{name: "rebase_from_s2", admit: true},
+		{name: "verified_vouch_from_s2", admit: true},
+		{name: "corpus_read_error", readErr: CategoryAcceptanceScenariosPushed},
+		{name: "integration_read_error", readErr: lineageIntegrationCommitCategory},
+		{name: "rebase_read_error", readErr: CategoryBranchRebased},
+		{name: "reset_read_error", readErr: CategoryBranchReset},
+		{name: "vouch_read_error", readErr: CategoryOperatorCommitVouched},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, repo, au := reopenRetryServer(t)
+			stage := seedSucceededAcceptanceStage(repo, run.StateRunning)
+			foreign := uuid.New()
+			verdict := func(seq int64, id uuid.UUID, head string) *audit.Entry {
+				e := acceptanceOutcomeEntryWithHead(id, head)
+				e.Sequence = seq
+				return e
+			}
+			corpus := &audit.Entry{
+				Category: CategoryAcceptanceScenariosPushed, StageID: &stage.ID, Sequence: 30,
+				Payload: []byte(`{"head_sha":"` + s2 + `","base_sha":"` + f + `","stage_id":"` + stage.ID.String() + `"}`),
+			}
+			au.byCategory = map[string][]*audit.Entry{
+				CategoryAcceptanceOutcomeRecorded: {verdict(20, stage.ID, f)},
+				"pull_request_opened":             {headReportEntry("pull_request_opened", f, 10)},
+			}
+			switch tc.name {
+			case "own_after":
+				au.byCategory[CategoryAcceptanceOutcomeRecorded] = []*audit.Entry{
+					verdict(70, foreign, ahX), verdict(20, stage.ID, f), verdict(15, stage.ID, g),
+				}
+			case "missing_prior":
+				delete(au.byCategory, "pull_request_opened")
+			case "newest_outcome_missing_head":
+				headless := acceptanceOutcomeEntryFor(stage.ID)
+				headless.Sequence = 40
+				au.byCategory[CategoryAcceptanceOutcomeRecorded] = []*audit.Entry{headless, verdict(20, stage.ID, g)}
+			case "other_stage":
+				corpus.StageID = &foreign
+			case "nil_stage":
+				corpus.StageID = nil
+			case "before_latest_verdict":
+				au.byCategory[CategoryAcceptanceOutcomeRecorded] = []*audit.Entry{verdict(40, stage.ID, f), verdict(20, stage.ID, f)}
+			case "equal_sequence":
+				corpus.Sequence = 20
+			case "different_category":
+				corpus.Category = "fixup_pushed"
+			case "fixup_before_report":
+				dispatch := retryCheckpointEntry(stage.ID, CategoryAcceptanceDispatched, 12, "{}")
+				au.byCategory[dispatch.Category] = []*audit.Entry{dispatch}
+				au.byCategory["fixup_pushed"] = []*audit.Entry{headReportEntry("fixup_pushed", g, 15)}
+			case "fixup_after_report":
+				au.byCategory["fixup_pushed"] = []*audit.Entry{headReportEntry("fixup_pushed", g, 40)}
+			case "rebase_from_s2":
+				au.byCategory[CategoryBranchRebased] = []*audit.Entry{retryRebaseRow(40, s2, g)}
+			case "verified_vouch_from_s2":
+				au.byCategory[CategoryOperatorCommitVouched] = []*audit.Entry{retryVerifiedVouchRow(40, s2, g)}
+			}
+			au.byCategory[corpus.Category] = append(au.byCategory[corpus.Category], corpus)
+
+			status, code, reason := http.StatusUnprocessableEntity, "retry_not_applicable", ""
+			switch {
+			case tc.readErr != "":
+				au.catErr = map[string]error{tc.readErr: errors.New("injected head audit read error")}
+				au.byCategory["fixup_pushed"] = []*audit.Entry{headReportEntry("fixup_pushed", g, 40)}
+				status, code = http.StatusInternalServerError, "internal_error"
+			case tc.admit:
+				status, code, reason = http.StatusOK, "", advanceReason
+			}
+			assertAcceptanceRetryResult(t, postRetry(t, s, stage.ID), repo, au, stage.ID, status, code, reason)
+		})
+	}
+}
+
+func TestRetryStage_AcceptanceReopen_Unshipped(t *testing.T) {
+	const f, s2 = ahF, ahC
+	const unshippedReason = "the latest acceptance episode settled succeeded but its verdict did not ship; operator re-opened for a re-run"
+	for _, tc := range []struct {
+		name    string
+		status  int
+		code    string
+		readErr string
+	}{
+		{name: "live_after_old_pass", status: 200},
+		{name: "live_without_outcome", status: 200},
+		{name: "foreign_marker", status: 422, code: "retry_not_applicable"},
+		{name: "no_marker", status: 422, code: "retry_not_applicable"},
+		{name: "retired_by_outcome", status: 422, code: "retry_not_applicable"},
+		{name: "retired_by_reopen", status: 422, code: "retry_not_applicable"},
+		{name: "retired_by_dispatch", status: 422, code: "retry_not_applicable"},
+		{name: "live_with_skip", status: 422, code: "retry_not_applicable"},
+		{name: "terminal_run", status: 422, code: "retry_not_applicable"},
+		{name: "agent_token", status: 403, code: "agent_token_forbidden"},
+		{name: "marker_read_error", status: 500, code: "internal_error", readErr: CategoryAcceptanceVerdictUnshipped},
+		{name: "dispatch_read_error", status: 500, code: "internal_error", readErr: CategoryAcceptanceDispatched},
+		{name: "reopen_read_error", status: 500, code: "internal_error", readErr: CategoryAcceptanceReopened},
+		{name: "outcome_recheck_error", status: 500, code: "internal_error"},
+		{name: "skip_read_error", status: 500, code: "internal_error", readErr: CategoryAcceptanceSkippedOutOfScope},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, repo, au := reopenRetryServer(t)
+			runState := run.StateRunning
+			if tc.name == "terminal_run" {
+				runState = run.StateSucceeded
+			}
+			stage := seedSucceededAcceptanceStage(repo, runState)
+			entry := func(category string, seq int64) *audit.Entry {
+				return retryCheckpointEntry(stage.ID, category, seq, "{}")
+			}
+			pass := acceptanceOutcomeEntryWithHead(stage.ID, f)
+			pass.Sequence = 20
+			report := headReportEntry(CategoryAcceptanceScenariosPushed, s2, 30)
+			report.StageID = &stage.ID
+			reopen := entry(CategoryAcceptanceReopened, 40)
+			dispatch := entry(CategoryAcceptanceDispatched, 50)
+			marker := entry(CategoryAcceptanceVerdictUnshipped, 60)
+			au.byCategory = map[string][]*audit.Entry{
+				"pull_request_opened":              {headReportEntry("pull_request_opened", f, 10)},
+				CategoryAcceptanceOutcomeRecorded:  {pass},
+				CategoryAcceptanceScenariosPushed:  {report},
+				CategoryAcceptanceReopened:         {reopen},
+				CategoryAcceptanceDispatched:       {entry(CategoryAcceptanceDispatched, 15), dispatch},
+				CategoryAcceptanceVerdictUnshipped: {marker},
+			}
+
+			switch tc.name {
+			case "live_without_outcome":
+				delete(au.byCategory, CategoryAcceptanceOutcomeRecorded)
+				delete(au.byCategory, CategoryAcceptanceScenariosPushed)
+			case "no_marker":
+				delete(au.byCategory, CategoryAcceptanceVerdictUnshipped)
+			case "foreign_marker":
+				foreign := uuid.New()
+				marker.StageID = &foreign
+			case "retired_by_outcome":
+				freshPass := acceptanceOutcomeEntryWithHead(stage.ID, f)
+				freshPass.Sequence = 70
+				report.Sequence = 80
+				au.byCategory[CategoryAcceptanceOutcomeRecorded] = append(au.byCategory[CategoryAcceptanceOutcomeRecorded], freshPass)
+			case "retired_by_reopen":
+				reopen.Sequence = 70
+			case "retired_by_dispatch":
+				dispatch.Sequence = 70
+			case "live_with_skip":
+				au.byCategory[CategoryAcceptanceSkippedOutOfScope] = []*audit.Entry{acceptanceSkipMarkerEntryFor(stage.ID)}
+			case "outcome_recheck_error":
+				au.outcomeRecheckErr = errors.New("injected second outcome read error")
+			}
+			if tc.readErr != "" {
+				au.catErr = map[string]error{tc.readErr: errors.New("injected unshipped audit read error")}
+			}
+			reason := ""
+			if tc.status == http.StatusOK {
+				reason = unshippedReason
+			}
+			var w *httptest.ResponseRecorder
+			if tc.name == "agent_token" {
+				w = postRetryMCP(t, s, stage.ID, stage.RunID)
+			} else {
+				w = postRetry(t, s, stage.ID)
+			}
+			assertAcceptanceRetryResult(t, w, repo, au, stage.ID, tc.status, tc.code, reason)
+		})
 	}
 }

@@ -73,7 +73,7 @@ type ScheduledRunParams struct {
 	// IdempotencyKey is the per-window key
 	// (`scheduled:<workflow_id>:<window start UTC RFC3339>`). It is what makes
 	// a window exactly-once across ticks and restarts: handleCreateRun replays
-	// a (repo, key) it has seen as 200. An EMPTY key is passed through as
+	// a prior start for (repo, key) as 200. An EMPTY key is passed through as
 	// "not idempotent" exactly as the HTTP header is — the caller owns the
 	// key's derivation.
 	IdempotencyKey string
@@ -97,7 +97,7 @@ const (
 	ScheduledStartAlreadyStarted ScheduledStartKind = "already_started"
 	// ScheduledStartRefused means an admission or validation gate refused the
 	// window definitively (any 4xx), e.g. 402 budget_exhausted or 422
-	// workflow_not_applicable. No run row exists.
+	// workflow_not_applicable. No new run is created.
 	ScheduledStartRefused ScheduledStartKind = "refused"
 )
 
@@ -116,7 +116,7 @@ type ScheduledStartOutcome struct {
 	// refusal for an occupied window key (scheduled_key_occupied) also sets it,
 	// to the OCCUPANT run; every other refusal leaves it nil.
 	RunID uuid.UUID
-	// Status is the HTTP status handleCreateRun answered with.
+	// Status is the HTTP status, or 409 for a synthesized scheduled_key_occupied.
 	Status int
 	// Code and Message are the error envelope's code and message (refused).
 	Code    string
@@ -133,13 +133,12 @@ type ScheduledStartOutcome struct {
 // that admits trigger_source=scheduled.
 //
 // Outcome mapping: 201 → started; 200 → already_started ONLY when the
-// replayed run is a scheduled run of THIS workflow (a pure (repo, key) lookup
-// answers any run holding the key, so a run an ordinary POST /v0/runs minted
-// under the window's key would otherwise be recorded as the window started and
-// the window would never run) — a replay of any other run is refused 409
-// scheduled_key_occupied, carrying the occupant's id; any other 4xx → refused,
-// carrying the envelope's code, message and status. A 5xx — or any status
-// this mapping does not recognise — is returned as an ERROR: it is transient, and the scheduler retries the
+// replayed start is a scheduled run of THIS workflow. A different start
+// yields scheduled_key_occupied (409) with the occupant's ID. A key held by
+// a recovery gets HTTP 409 idempotency_key_conflict without a run ID, even
+// when the child inherited the same trigger and workflow. All handler 4xx
+// responses pass through as refusals. A 5xx or unrecognized status is
+// transient and returned as an error, so the scheduler retries the
 // window on its next tick. The honest residual of reading the handler's
 // status: a future handler path answering 4xx for a transient condition would
 // be read as a definitive refusal for that window.

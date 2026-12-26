@@ -4,7 +4,7 @@ Run/stage domain model: state machines and transition tables, failure taxonomy, 
 
 ## `runner_kind` resolution model (#1346 / ADR-045)
 
-`runner_kind` (`github_actions` | `local`) is an OBSERVED fact, not a creation-time operator declaration. **This supersedes migration 0024's "the runner never self-declares" note for the channel tag** — a self-report carried INSIDE the SIGNED bundle manifest is attestable (Ed25519-tamper-evident), not falsifiable.
+`runner_kind` starts as a routing hint. Check `runner_kind_resolved` to distinguish the hint from a locked channel. **This supersedes migration 0024's "the runner never self-declares" note for the channel tag** — a self-report carried INSIDE the SIGNED bundle manifest is attestable (Ed25519-tamper-evident), not falsifiable.
 
 Detection — the runner observes its OWN environment (`runner/cmd/fishhawk-runner/runnerkind.go::detectRunnerKind`):
 
@@ -13,11 +13,11 @@ Detection — the runner observes its OWN environment (`runner/cmd/fishhawk-runn
 
 The runner stamps the value into the manifest (`runner_kind` field, lockstep `runner/internal/bundle/bundle.go::ManifestData` ↔ `backend/internal/bundle/bundle.go::Manifest`) and surfaces it on `runner_started`.
 
-An accepted host-dispatch marker confirms `local` before the host can spawn the runner. Both new admissions and eligible replays use the same row-locked `ResolveRunnerKind` operation as signed trace ingestion. Queueing, refusing or undoing a grant leaves the creation-time hint unresolved. A run whose first evidence arrives in a signed manifest locks to that manifest’s channel.
+The first signed manifest or unstopped host-dispatch confirmation locks the channel through the same row-locked `ResolveRunnerKind`. A marker can confirm `local` even on `transitioned:false`. Queueing, a pre-admission refusal, a stopped replay or an undone grant skips confirmation. A correction emits `runner_kind_resolved`. A conflict preserves the lock and emits `runner_kind_mismatch`.
 
-A first observation that corrects the hint emits `runner_kind_resolved`. A conflicting signed trace emits `runner_kind_mismatch` and preserves the existing lock. A competing host admission that loses to a hosted channel receives `dispatch_not_admissible`. If confirmation fails after the stage grant commits, the marker returns an error before authorizing the spawn and a replay retries confirmation.
+Stage admission commits before confirmation. A missing resolver, write failure or competing hosted lock can return an error with the stage already `dispatched` and slots held. Conversely, after a human-first approval, `Advance` can submit hosted work on an unresolved top-level local hint before a losing marker confirms local. The lock alone cannot identify an attempt's owner. See `TestHostDispatch_HostedWinnerAfterGuard`.
 
-A stage retried before its first trace therefore parks at `awaiting_host_dispatch` if the host already received admission. The retry audit records the retried stage’s disposition from the orchestrator walk (#6145).
+A retry before the first trace can park locally after a confirmed marker. The retry audit records the orchestrator's disposition (#6145). Check the run, stage and slots even on a handoff error. A retry need not return a park.
 
 ## `predicted_runtime_minutes` stamp (E48.62 / #2489)
 
@@ -99,6 +99,16 @@ Threaded through `CreateRunParams.AutoDispatch` → `postgres.CreateRun` → `ro
 
 **sqlc.** `db/queries.sql.go` was hand-edited, following the documented procedure: `sqlc generate` (v1.31.1) was run on the full `backend/sqlc.yaml` in a THROWAWAY copy of `backend/`, and only the generated `listRuns` constant, `ListRunsParams` and `ListRuns` function were copied back (byte-identical to sqlc's output; the rest of the regenerated file differs only by pre-existing hand-maintained drift, such as the preserve-on-regeneration `DeletePendingAcceptanceStage` block). The new arm takes `$10`, so `off`/`lim` moved to `$11`/`$12`, and `ListRunsParams.NonTerminal bool` (`json:"non_terminal"`) sits between `AccountID` and `Off`.
 
+## `ListRunsFilter.OldestFirst` — keep the oldest runs under a limit (#6518)
+
+`OldestFirst` (default `false`, newest first) orders by `created_at ASC, id ASC` BEFORE `LIMIT`/`OFFSET`, so a cut leaves out the newest runs. It is a second query, `ListRunsOldestFirst`, so every existing caller keeps its statement and plan. Its filter arms must match `ListRuns`; `listRuns` converts one params struct to the other, so a drifted arm fails to compile. The attention queue is the first consumer. `TestPostgres_ListRuns_OldestFirst` pins the order, the tie-break and the cut; the server's `fakeRepo.ListRuns` mirrors it.
+
+## `Stage.StateEnteredAt` — when a stage entered its state (#6519)
+
+`stages.state_entered_at` (migration 0140) is stamped by a trigger on insert and whenever `state` changes, on the database clock. A write that leaves `state` alone, including `RecordStageProgress`, does not move it, so on a parked stage it is when the wait began. `updated_at` cannot answer that: `stages_set_updated_at` bumps it on every update, and the heartbeat is accepted in parked states. Nil means not recorded (a row unchanged since before 0140); do not substitute another time. `TestMigrate_StagesStateEnteredAt` pins the trigger, the missing backfill and the rollback.
+
+**sqlc.** Same documented procedure (v1.31.1, throwaway copy): only `ListRunsOldestFirst` and the `state_entered_at` column in the `Stage` model, select lists and scans were copied back.
+
 ## Transaction reads for the all-stop watch audience (#6185)
 
 Two package functions read runs on a caller's open `pgx.Tx`, so the read sees
@@ -158,22 +168,20 @@ The TEST half (#3048) now reads as HISTORY on the write side: comparative seeds 
 
 ## Host-dispatch park state (`awaiting_host_dispatch`, #1912)
 
-`awaiting_host_dispatch` splits the old conflated local `dispatched` state into two explicit signals, resolving the #1905 no-spawn-evidence ambiguity at the source:
-
-- **`awaiting_host_dispatch`** — the backend wants this agent stage executed but the runner is host-spawned per ADR-024 and NO spawn attempt exists yet. A parked judgment awaiting a host/operator spawn action; `IsSettled()` true (mirrors `awaiting_approval`), `IsTerminal()` false.
-- **`dispatched`** — now unambiguously means a spawn attempt EXISTS: `workflow_dispatch` fired (github_actions) or a host spawn was marked (local). Stays in-flight (`IsSettled()` false).
+- **`awaiting_host_dispatch`** means the stage awaits a host decision (ADR-024). It is settled for polling but nonterminal and can have a queued waiter.
+- **`dispatched`** is in flight. The write can precede a local process start or hosted submission. It proves neither ownership nor liveness.
 
 State-machine edges (`transition.go`):
 
-- `pending → awaiting_host_dispatch` — the local park, written in exactly one place: `orchestrator.dispatchStage` for a `runner_kind`-locked-local agent stage (a sibling slice). All local parks (plan-approved dispatch, retry/fixup re-open, revise replan, children dispatch) flow through `Advance → dispatchStage`, so one branch covers every drive rule.
-- `awaiting_host_dispatch → dispatched` — the host spawn marker (`POST /v0/runs/{run_id}/stages/{stage_id}/host-dispatch`, a sibling slice) CAS-flips the park once a spawn attempt exists.
+- `pending → awaiting_host_dispatch` — `orchestrator.dispatchStage` parks an agent stage routed to the local backend, including eligible inherited child routing.
+- `pending | awaiting_host_dispatch → dispatched` — the host marker admits an eligible stage. An ordinary launch requires this caller's HTTP 200 with `transitioned:true`. An already-dispatched response leaves `dispatched_at` and any holding slots unchanged.
 - `awaiting_host_dispatch → cancelled` — run cancel halts the parked stage.
 
 `FailStage` (`failure.go`) walks a parked stage `awaiting_host_dispatch → dispatched → running → failed` (the base machine forbids a direct `→ failed` edge) in both the CAS and non-CAS arms, so a parked local spawn that is abandoned still lands `failed` through the canonical path. The up-front `awaiting_children` park refusal is unaffected — only that fan-in park is un-failable.
 
 Migration `0053_stages_awaiting_host_dispatch` widens `stages_state_check` to admit the value (the 0035/0038 CHECK-widening precedent) and backfills existing parked local rows (`state='dispatched'` + `started_at IS NULL` on a non-terminal `runner_kind='local'` run) to the new state; a re-opened row carrying a prior attempt's `started_at` is conservatively skipped (tolerated read-side). The down reverses the backfill then narrows the CHECK.
 
-This slice is purely additive — nothing writes `awaiting_host_dispatch` yet (the park writer, marker endpoint, and MCP consumers land in sibling slices), so the tree stays green standalone.
+After an uncertain attempt, check status and independently verify routing, ownership and liveness before recovery. Never replay a raw marker. See [host dispatch](../server/docs/dispatch.md#host-dispatch-admission-and-recovery-6229) for waiter and stale recovery limits (#6234).
 
 ## Merge-supersede terminal state (`superseded`, E64.2 / #3083)
 
@@ -297,7 +305,7 @@ The cross-process per-question exclusion for `POST /v0/runs/{run_id}/divergence/
 No code path moves a run out of run state `succeeded`. Enforcement points:
 
 - **One write site.** `runs.state` is written by exactly one query, `UpdateRunState` (`queries.sql`). Every other `UPDATE runs` in the tree touches other columns.
-- **Three gated callers, all under a row lock.** `postgresRepo.TransitionRun`, `postgresRepo.RetryRun` and `postgresRepo.ReviveRunOnReopen` (`postgres.go`) are the only callers, each inside `pgx.BeginFunc` + `LockRunForUpdate` (`SELECT … FOR UPDATE`). `TransitionRun` is gated by `ValidRunTransition`, which returns false whenever `from.IsTerminal()` — and `State.IsTerminal()` includes `StateSucceeded`. `RetryRun` is gated by `ValidRunRetryTransition`, whose `runRetryTransitions` table holds only `failed → running`. `ReviveRunOnReopen` is gated by `ValidRunReopenTransition`, whose `runReopenTransitions` table holds only `cancelled → running` (#4082, below).
+- **Three transition families under a row lock.** Each uses `LockRunForUpdate` before writing. Ordinary transitions use `ValidRunTransition`, which refuses state changes from terminal states including `succeeded`. Pool retry (`RetryRun`) and caller-owned recovery (`RedriveChildTx`) share `retryLockedRun` and its `ValidRunRetryTransition` gate for `failed → running` only. PR reopen (`ReviveRunOnReopen`) uses `ValidRunReopenTransition` for `cancelled → running` only (#4082).
 - **`ReviveRun` refuses outright.** A non-`failed` run gets `ErrReviveNotApplicable` before any mutation (`revive.go`).
 - **No deletion path.** There is no production `DELETE FROM runs`.
 
@@ -412,7 +420,11 @@ It refuses with `ErrFixupNotApplicable` (non-implement stage / wrong state / no 
 
 **`PreviewFixupStage` is the decision-returning pre-flight (#4815).** It runs the same `admitFixup` and returns the `FixupDecision` `FixupStage` would return, built by the shared `fixupAdmission.decision` from the PRE-transition rows, with no `TransitionStage` call. Its receipt fields (`PriorState`, `RemainingBudget`, `RemainingCeilingSlots`, `Forced`) equal the following `FixupStage`'s against the same state; its `Stage` / `ReparkedReview` / `ReopenedAcceptance` are valid for their ids only. A refusal carries the same sentinel and byte-identical message. Its caller is the fix-up handler (`server.triggerThenReopenFixup`), which appends `stage_fixup_triggered` from the preview BEFORE calling `FixupStage`, so a failed append refuses with no stage moved (`TestPreviewFixupStage_MatchesFixupStageAndMovesNothing`). One ordering change rode the split: the acceptance-mode acceptance-stage type check now runs in the admission, BEFORE the review re-park, so a wrong-type `AcceptanceStageID` refuses with no stage moved; it used to re-park the review to `pending` first (`TestFixupStage_AcceptanceModeWrongTypeRefusesBeforeRepark`).
 
-**The `fixup_not_applicable` refusal names the REMEDY, not only the unmet precondition (#3116).** `findOpenReviewStage` admits a review stage at `awaiting_approval` ALONE, so in a workflow that orders acceptance BEFORE review (the shipped `feature_change` shape) a succeeded implement stage sits with its review stage still `pending` — a normal, transient window in which the generic "the review gate is not open" sentence told the operator nothing actionable. The blocker is now CLASSIFIED into four branches, each with its own test in `fixup_test.go` asserting the shipped text (the sentinel and the 422 code are unchanged on every branch). Branch (f) is decided earlier, by `admitFixup`'s implement-state switch before any review lookup (`TestFixupStage_PendingImplementRefusalIsConditional`):
+**First consolidated review (#5920).** `FixupOptions.AdmitFirstFanIn` defaults to false. The caller must prove a live decomposed parent with a tracked PR, a real child and no recorded review start, and hold implement then acceptance admission. Only direct first-round fan-in verification and a bounded, nondelegated repair by a non-agent operator may supply that proof. The stage layout alone grants no authority.
+
+`FixupApplicable`, `PreviewFixupStage` and `FixupStage` all recheck `FirstFanInStages` through `admitFixup`. They require a single ordered sequence of succeeded agent implement (the exact target), agent acceptance at `pending` or `awaiting_host_dispatch`, then pending human review. An ambiguous or changed layout refuses even if `TolerateUndispatchedAcceptance` was also set. Only implement moves to `pending`. The receipt retains `prior_state: succeeded` with no review or acceptance restoration IDs. The existing terminal, budget, refund, force and ceiling checks still apply. Acceptance-driven mode keeps its own path. The independent #4785 option still tolerates only `pending` and the #5249 category-C repair still re-parks failed acceptance. See `TestFixupStage_FirstFanInAdmission` and `TestFirstFanInLayoutRecheck`.
+
+**The `fixup_not_applicable` refusal names the REMEDY, not only the unmet precondition (#3116).** The ordinary `findOpenReviewStage` path requires `awaiting_approval`, so in a workflow that orders acceptance BEFORE review (the shipped `feature_change` shape) a succeeded implement stage sits with its review stage still `pending` — a normal, transient window in which the generic "the review gate is not open" sentence told the operator nothing actionable. The blocker is now CLASSIFIED into four branches, each with its own test in `fixup_test.go` asserting the shipped text (the sentinel and the 422 code are unchanged on every branch). Branch (f) is decided earlier, by `admitFixup`'s implement-state switch before any review lookup (`TestFixupStage_PendingImplementRefusalIsConditional`):
 
 | Branch | Condition | What the message says |
 |---|---|---|
@@ -540,6 +552,35 @@ MCP verb `fishhawk_revise_plan` (`backend/cmd/fishhawk-mcp/revise.go`, resolves 
 
 Cross-component done-means seam: `backend/internal/integration/mcp/revise_test.go` drives plan → revise-with-constraint → re-dispatched plan prompt carries the binding constraint AND the prior plan as base → re-enters the review→approve gate → approve succeeds.
 
+## Caller-owned run transactions (#6453)
+
+The caller begins a transaction, sets tenant scope with `postgres.SetTenant`
+before the first operation, and owns commit and rollback. This applies to
+`CreateRunTx`, `GetRunTx`, `GetRunByIdempotencyKeyTx`, `ListRunsTx`,
+`CreateStageTx`, `GetStageTx`, `ListStagesForRunTx`, `SumWorkflowCostInRangeTx`,
+`LockRecoveryTx` and `RedriveChildTx`. They keep the supplied settings and
+share the pool mappings. An empty tenant leaves the GUC unchanged. Under RLS,
+NULL-account rows remain visible even to a named tenant. Recovery compares
+account identity exactly, including the accountless case.
+
+For recovery, supply the authorized target, its first implement ID and the
+ordered lineage captured with `RecoveryIdentityOf`. Use READ COMMITTED.
+Call `LockRecoveryTx` or the self-locking `RedriveChildTx` before any run
+lock or chained audit append. Both lock all discovered stages in UUID order
+with `FOR NO KEY UPDATE` (compatible with audit FK key share), then runs in
+UUID order with `FOR UPDATE`. They re-read sequence-ordered stages and check
+membership, ownership, lineage and selection. On `ErrRecoveryDrift`, roll
+back and re-evaluate in a fresh request. A local plan retains its ID and
+state even before success. The caller resolves approval on this transaction
+using the verified plan identities in `LockedRecovery.Lineage`.
+
+`RedriveChildTx` requires a failed decomposition child whose **first**
+implement stage failed in category B. It resets that stage and reopens the
+run together. Roll back on any error, including a failed second write.
+Advance only after commit. General `RedriveChild` still selects the first
+**failed** implement stage across categories and uses the pool retry calls.
+The live handlers continue to use their existing paths.
+
 ## Category-B recovery (plan reuse, no replan) (#978, E22.X)
 
 The operator recovery verb for a run whose implement stage failed category-B after its plan was approved — the gap between stage retry (refuses B) and a fresh run (replans).
@@ -551,9 +592,11 @@ The operator recovery verb for a run whose implement stage failed category-B aft
 - Operator-named `add_scope_files` land as a PRE-APPROVED #961 scope-amendment row on the child implement stage (Create + Decide(approved) in the handler — consumed unchanged by `mergeApprovedScopeAmendments` and the runner's pre-commit refresh; `operation:create` entries flow into the #818/#825 gates).
 - Provenance audit: `plan_reused_from` on the child (`{parent_run_id, parent_failure_category, added_paths, source:"operator_recovery", reason}`; internal kind, not an issue-comment surface).
 - Approval carryover: `prompt.go::resolveApprovalConditions` / `resolveApprovalAddScopeFiles` gain a single-level `ParentRunID` fallback (when the run's own lookup is empty and `DecomposedFrom` is nil) so the parent's binding conditions + #824 folded paths reach the recovery (and CI-retry) implement stage; the plan itself resolves via `loadApprovedPlanForRun`'s existing parent walk.
-- `Idempotency-Key` shares the `(repo, key)` keyspace with `POST /v0/runs`. Auth: `write:runs`, same as run create.
+- `Idempotency-Key` shares the `(repo, key)` keyspace with `POST /v0/runs` (ADR-164 D1). Among keyed rows, a start has no `ParentRunID` and a recovery records its immediate parent. A start replays only a start, and a flat recovery replays only a recovery of the same parent (200). Other hits return 409 `idempotency_key_conflict`. This depends on retained lineage because deleting the parent would clear the reference. Both operations require `write:runs`.
 
 ### Decomposition-child in-place recovery (#1081)
+
+An in-place decomposition child re-drive neither checks nor stores `Idempotency-Key`.
 
 When the recover target is itself a failed decomposition CHILD (`DecomposedFrom != nil`), `handleRecoverRun` branches BEFORE the new-child eligibility gate to `handleRecoverDecompositionChild`, which recovers the child IN PLACE rather than minting a new run — the SAME run id, re-opened via `run.RedriveChild` on the shared parent branch (`failed` implement → `pending`, `failed` run → `running`).
 
@@ -635,3 +678,105 @@ Before #4186, cancelling a decomposed parent transitioned only the parent, so ev
 - **Fired by:** `transitionStage` (`TransitionStage`, `TransitionStageFrom`, `TransitionStageFromAttempt` — every `FailStage`, cancel, trace-upload and fix-up recovery path), `TransitionStageFromAttemptGuarded`, `FailScopeParkAndAppend` and `SupersedeStrandedStageOnMerge`, whenever the committed stage state is terminal; `TransitionRun` whenever the committed run state is terminal. A same-state re-application fires again, so an observer must be idempotent.
 - **Not fired by:** the transaction-scoped `TransitionStageFromTx` / `TransitionStageFromLiveRunTx` (their only caller, `concurrency.Admit`, moves to dispatched), `RetryStage`, `RetryRun`, `ReviveRunOnReopen` (they leave a terminal state), or a refused transition.
 - **Contract:** runs AFTER the transaction commits, synchronously on the caller's goroutine, best-effort — it returns nothing, so it can never fail or roll back the transition. It takes its own locks in its own transaction, so a caller must not invoke a transition while holding a run-row lock in an open transaction on another connection.
+
+## Plan defect reports (ADR-165 D1, #6241)
+
+`PlanDefectStore` is an optional Postgres capability. The server authorizes
+the reporting run and current implement attempt, validates the request and
+probes `PlanDefectExistsForStage` before expensive reads. The request limits
+are 65,536 bytes for the complete entity and 12,000 UTF-8 bytes per decoded
+string before redaction, both inclusive. A positive probe means the stage
+already has a report. A negative result reserves nothing.
+
+`LoadPlanDefectSnapshot` takes the authorized reporter and explicit readers.
+Use the server's inherited-run clearance against the original reporter for
+every parent lookup. The loader checks the exact account (including NULL),
+repository and requested ID before reading that parent's stages. It stops
+at the first plan, including an invalid one, within eight runs. Read errors
+discard partial results. The reporting stage, dispatch stamp, credential
+and runner-reported base stay on the child. The server cannot attest the
+checkout.
+
+`ProvePlanDefect` binds one approved dispatch to the stored plan content,
+uploaded digest, generation and revision events, cached workflow and
+effective gate. It joins submissions by database time and decision evidence
+by chain sequence. A peer submitted before implement dispatch can publish
+its audit after the reached event. Amendments retain publication order.
+Only distinct eligible current humans count. For forge revalidation, an
+unresolved discarded human may explain part of a recorded aggregate.
+Agents and corroborated recorded-only delegated votes cannot. A proven
+count-only raise still needs the raised number of matching fresh humans.
+Ambiguous generations, joins or quorum fail closed.
+
+The caller supplies pure policy and target functions and a freshly built
+sanitized report. The proof holds copied pins including the original step
+and criterion digest. Redaction can change the criterion text while preserving
+its presence. The digest never enters the report. The store freezes the
+sanitized payload before waiting. Evidence remains untrusted data.
+
+### Transaction and query ownership
+
+Under ADR-002 the credential-bound queries form one feature in
+`mcptoken/queries.sql`. Issuance and reporting share ordered stage locks.
+The token, artifact lock, capacity, source and projection queries live there
+together to avoid a second generated query group. This package imports only
+the generated `mcptoken/db` leaf to avoid a cycle. Bind that leaf and the
+existing run, artifact, approval and audit queries to the same
+`postgres.WithTenant` transaction. No pool, live repository, forge or server
+lookup belongs in the locked proof.
+
+1. Bound lock waits with the transaction-local timeout. Visit only cleared
+   run IDs in UUID order. Check ownership and lock each ordered stage set
+   `FOR NO KEY UPDATE` before taking any run locks. Lock the runs in the same
+   order, check the accounts again and compare freshly read ordered stage
+   membership. A committed sibling insert invalidates the read even when
+   the executing stage is unchanged.
+2. Check the active dispatch and lineage, then lock the token `FOR SHARE`.
+   Check its identity, run, revocation, expiry, grant and entire binding.
+   Use a separate READ COMMITTED statement under the reporting run lock
+   to probe the chain again. The lock serializes chained appends through
+   commit. The projection has no say in capacity.
+3. Upgrade the plan stage to `FOR UPDATE` to exclude artifact and approval
+   FK inserts. Lock the approved artifact `FOR SHARE`. Read all artifacts,
+   submissions and ordered owner events and repeat the same proof and target
+   fold. Compare the complete pins, even if the new proof succeeds. Recheck
+   expiry after the waits, immediately before `audit.AppendChainedTx`.
+4. Project metadata from the returned agent entry and release the receipt
+   only after commit. A failed proof, lock or write aborts the transaction.
+   An uncertain commit or lost receipt requires an authorized chain check.
+
+Until #6242, #6243 and #6244, a committed report occupies the only slot for
+that run and stage. Token rotation, retry, failed child or fix-up, index
+loss and rollback of the schema cannot free it. Old dispatch authority
+expires on redispatch. A fresh valid grant still encounters the occupied
+slot. Both probes map an occupied slot to 422 `plan_defect_budget_exhausted`.
+Ask an authorized operator to check the audit chain. A new token or another
+attempt cannot free this slot. Further reports for this stage are unavailable
+until report closure is supported. Other stages remain independent. Recording
+changes no stage state, checkpoint, retry counter or disposition.
+
+### Reconstruction
+
+`RebuildPlanDefectsForRun` takes the same run lock and replaces just the
+exact tenant/run projection from ordered chain sources. The shared projector
+checks each envelope, owner, actor, binding, report shape, sequence and
+entry hash. Malformed input or a write failure rolls back the replacement.
+Replay needs no live credential or current approval. It neither changes
+history nor verifies continuity across the omitted categories. Verify the
+complete chain separately. After reapplying migration 0134 an authorized
+maintenance caller must enumerate affected tenant/run pairs and compare
+counts, sequences and hashes after rebuilding. There is no automatic replay
+or shipped rebuild command.
+
+## Work list reads (E40.22 / #6522)
+
+`WorkReader` (`work.go`) is an optional capability, kept off `Repository`. `GET /v0/work` uses it. Each method is one query whatever the number of runs.
+
+- **`ListWorkRuns`** returns unfinished work, oldest first. Every rule applies before the limit, so a cut drops the newest work.
+  - Listed: a run that is not terminal; a failed run, or a succeeded run whose pull request is neither merged nor closed, that settled inside the window. A run settles when its last stage ended (`updated_at` when it has none), so a later write does not bring it back.
+  - Not listed: a decomposition child; a merged run, unless a deploy stage is still open; a run with a newer attempt.
+  - A newer attempt is a later run in the same repository that was made from this one (`parent_run_id`) or has the same non-empty `trigger_ref`. It hides only a run that is itself terminal: an open run is never hidden, so two open runs on one issue are two rows. Any newer attempt replaces a failed run. A succeeded run is replaced only by one that is open, succeeded or settled inside the window, so a cancelled attempt does not hide its open pull request.
+- **`ListWorkChildren`** and **`ListWorkStages`** read the children of the given parents and the stages of the given runs. A stage's `LastReportAt` is its newest heartbeat from any attempt; the caller compares it with `DispatchedAt`.
+- **`ListShippedWork`** returns runs with merge evidence since a time. `MergedAt` is the earliest time on the chain, so a second observation of an old merge does not make it recent.
+
+An account id bounds each read as `ListRunsFilter.AccountID` does. A malformed one is an error here, not "no constraint".

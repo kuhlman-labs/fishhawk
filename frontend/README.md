@@ -5,6 +5,9 @@ run visualization. Vite + React 19 + React Router 8 + TypeScript,
 styled with Tailwind CSS v4 + shadcn/ui (per
 [ADR-004](https://github.com/kuhlman-labs/fishhawk/issues/68)).
 
+Read the [style guide](STYLE_GUIDE.md) before adding or changing a screen.
+Existing screens predate it.
+
 This directory is its own pnpm package, decoupled from the Go modules
 above it. CI's TS lane is path-filtered to `frontend/**` so backend-only
 changes don't pay the install/test cost.
@@ -660,6 +663,7 @@ operator-configured default. Constants in
 ## See also
 
 - `docs/MVP_SPEC.md` §5.1.3 (Web UI scope)
-- `docs/BRAND_FOUNDATIONS.md` §6 (UI principles: density, restraint,
+- [`STYLE_GUIDE.md`](STYLE_GUIDE.md) (color, type, components, states, wording)
+- `docs/BRAND_FOUNDATIONS.md` §6 (UI principles: restraint,
   audit log as a first-class surface)
 - `docs/api/v0.openapi.yaml` (the REST contract this UI consumes)

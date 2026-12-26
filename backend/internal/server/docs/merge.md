@@ -117,10 +117,11 @@ Mechanics:
   shared `lineageVouchedSHAField` constant — an alias of
   `auditcomplete.VouchedSHAField`, as `CategoryOperatorCommitVouched` is
   of `auditcomplete.CategoryOperatorCommitVouched`; auditcomplete owns
-  the literals because it cannot import this package).
-- The entry has TWO membership readers, and the union flows to BOTH
-  ledgers (a third reader, the recorded fix-up head walk, reads only a
-  server-verified row's advance keys; see § FIX-UP BASE, VERIFIED VOUCH):
+  the literals because it cannot import this package). Only a verified
+  advance adds `prior_head_sha` and `head_advance_verified: true`. The
+  fix-up and acceptance walks consume that pair as described under
+  **VERIFIED VOUCH** below.
+- The entry has two membership readers.
   - `lineage.go::buildReportedHeadLedger` unions vouched SHAs
     (`lineageVouchLedgerCategory`, read via `addVouchedSHAs` from the
     `vouched_sha` field — parallel to `addReportedHeads`/`head_sha`) into
@@ -148,7 +149,7 @@ Mechanics:
   `head_sha`s via `addConflictResolutionHeads` on each walked run's own chain and
   its decomposition children. Rule 5 was again a reader that would otherwise have
   omitted the union — see "Bounded conflict-resolution pass" above for the
-  precedence decision and the collateral readers.
+  publication boundary and the other readers.
 - The fan-in INTEGRATION categories now flow to both readers the same way
   (#3429). `buildReportedHeadLedger` and `gatherForeignCommitInputs` each
   union `slices_integrated` `integration_commit_shas` + `integration_commit_recorded`
@@ -170,7 +171,8 @@ Mechanics:
   required Check Run AT that commit via the publisher's head override.
   This is load-bearing for the base-advance
   wedge: an operator-pushed head appears in NO head-report audit category
-  (`fixup_pushed` / `child_pushed` / `pull_request_opened`), so the
+  (`acceptance_scenarios_pushed`, `fixup_pushed`, `child_pushed` or
+  `pull_request_opened`), so the
   publisher's normal `findHeadSHA` resolution would publish against a
   STALE sha — leaving the check absent from the merged head rather than
   red on it. The recompute itself reads the vouch through rule 5's known
@@ -180,50 +182,26 @@ Mechanics:
   the vouch's success but its outcome is REPORTED on the response
   (`audit_check_republished` / `audit_check_republish_warning`), NOT
   swallowed — the merge reconciler's heal (`RepublishAuditCheck`) uses
-  the SAME operator-vouched-blind head resolution and so cannot retry it,
-  which is why the failure is surfaced and why re-invoking the vouch is
-  the sanctioned idempotent retry (the publisher's dedup cache records
-  only successes, so a re-vouch re-posts exactly the dropped check and
-  no-ops once it is live). The sanctioned route out of a base advance is
-  now `fishhawk_rebase_run_branch` (E64.23 / #3125, below), which has the
-  RUNNER advance its own branch. Operator-resolve-then-vouch survives ONLY
-  as the fallback for a CONFLICTING base merge once the bounded
-  agent-driven conflict-resolution pass that verb now authorizes
-  (202, ceiling 1 — E64.62 / #3202, below) has been REFUSED or was never
-  startable, at which point it fails closed (`rebase_conflict`).
-
-- **The re-post is BOUND to the run's own live PR head (E64.26 /
-  #3129).** Read this together with the fail-closed invariant below —
-  the two properties are deliberately different. The RECORD is unverified
-  and unbounded: any well-formed full sha the operator names is appended
-  (canonicalized to lowercase) and the response is a 200. The PUBLISH is bounded: before republishing, the handler
-  resolves the run's live pull-request head via
-  `resolveVouchPublishHead` — the same determinability ladder
-  `rebase_branch.go` uses (installation → `parseRepoOwnerName` →
-  `parsePRNumberFromURL` → `GetPullRequest` → non-empty head sha, every
-  rung an ERROR, never an empty-string-means-ok) — and stamps the check
-  ONLY when the vouched sha equals that head (`shaEqualsHead`, a
-  case-insensitive FULL-string compare on the trimmed spellings; an
-  ABBREVIATED sha never reaches it, being refused at vouch time, #4435). A
-  MISMATCH skips the publish and reports it on
-  `audit_check_republish_warning` naming BOTH shas; an UNRESOLVABLE head
-  fails closed the same way, naming the resolution failure. The check is
-  NEVER posted at an unverified sha. Arm ORDERING is load-bearing: a nil
-  `auditCheckPublisher` (dev/CLI posture) is checked FIRST and keeps its
-  silent, warning-free skip, so a dev vouch is not newly warned about a
-  check it was never going to post. Without the bound an operator
-  carrying `write:stages` could have this run's recomputed check state
-  stamped onto ANY commit in the repository — including the head of an
-  unrelated pull request (the widening #3129 records).
-  - **Residual, stated honestly**: the bound narrows WHERE the check is
-    stamped, not what a vouch MEANS. An operator can still record a
-    declaration for any sha, and the ledger union it feeds is unchanged
-    — this is not a validity check on the vouched commit.
+  the same reported-head resolution and can miss the operator push.
+  Retry a failed post only after confirming the same authorized live
+  head, even if the edge already exists. The publisher deduplicates
+  successes. During acceptance a pending check can heal on settlement
+  (#5217).
+- **Publication is independent of advancement (#3129, #5951).** With no
+  publisher the handler skips the publication read and warning. Otherwise
+  only a verified ledger-only probe can reuse its final PR read. After
+  every base-proof attempt and every unverified probe, the handler
+  refreshes the same tracked PR after append under a fresh five-second
+  deadline within the request. A matching full SHA (case-insensitive)
+  permits publication even for a membership-only declaration. A read
+  failure, malformed head, timeout or cancellation skips publication with
+  a warning. A mismatch names both SHAs. None changes the durable row.
+  These observations cannot prevent a push after the final read.
 
 Invariants:
 
 - **Fail-closed preserved**: the handler records the declaration as the
-  canonical full sha without verifying the SHA exists on the branch, so an
+  canonical full SHA even if the probe cannot verify it on the branch. An
   UN-vouched foreign commit still fails category-B and still blocks
   resolution. A vouch read error sets `complete=false` (the ledger
   fails open at detection, matching the head-category contract).
@@ -248,6 +226,33 @@ branch that has fallen BEHIND its declared base. It closes the half of
 resolve in a worktree and PUSH to a branch ADR-035 declares runner-owned.
 The RUNNER (the App installation, sole writer) performs the write; the
 operator authorizes it.
+
+**Fix-ups observed before rebase (#5762).** After authorization and request
+validation, the handler samples the whole run once before the first forge
+read. A 200 (merged, already up to date or verify re-run) or 202 (conflict
+handoff) can carry `fixup_warning` and compact `fixup_refs`. Each reference
+identifies the stage, trigger sequence, phase and, when known, trigger actor
+and delegation rule. A pass with an empty concern list still matters. A
+failed history read can produce a caution without references. A clean
+sample omits both fields. Errors keep their existing envelopes.
+
+The warning describes the pre-action observation. For example, a queued D6
+pass can appear alongside `merge_candidate_fixup_superseded: true` because
+the re-run converted it after the sample. A pass can also start or settle
+during the request. The observation neither blocks a write nor reserves
+the head. The queue worker does not take this sample.
+
+**Before PR approval or reapproval**, reread
+`GET /v0/runs/{run_id}/gate-view` for `fixup_warning` and `fixup_routes`.
+Queued or running fix-ups can move the head. Wait for any fix-up to settle
+(a queued pass may need dispatch), refresh and verify the PR head, then
+recheck the gate. Follow this order even after a clean rebase sample.
+The `not_queued` note and the approval remedies in merge 409s, yielded
+merge 202s and yielded promotion 409s give this advice without another
+forge read. The refusal codes, `details.next_step`, merge intent and
+verdict rules are unchanged. A paired MCP client displays the promotion
+error message before the details and its hint. A legacy server may omit
+the gate reminder.
 
 **MECHANISM, stated plainly because the verb's NAME is misleading.** The
 forge REST API exposes NO rebase primitive, so this performs a forge-side
@@ -457,10 +462,10 @@ commit to the ADR-035 ledger, but `fixup_expected_head_sha` was resolved from
 the reported-head categories only, so after a rebase the runner refused every
 operator fix-up with `fixup_base_mismatch` (category C, run 3fa73698).
 `prompt.go::resolveFixupExpectedHeadSHA` now seeds at the newest reported head
-(unchanged, via `newestReportedHead`) and
+(by timestamp, then sequence, via `newestReportedHead`) and
 `fixup_expected_head.go::advanceFixupHeadThroughBaseMerges` walks the run's
-`branch_rebased` / `branch_reset` rows recorded AFTER the seed (chain
-`Sequence` above the seed's), in audit-sequence order
+`branch_rebased`, `branch_reset` and `operator_commit_vouched` rows after
+the seed (chain `Sequence` above the seed's), in audit-sequence order
 (`walkRecordedBaseMerges`). A `branch_rebased` row advances the head to its
 `merge_commit_sha` only when it is a clean advance under the shared ADR-112
 predicate `isCleanAdvance` (a merge performed, `new_head_sha` == merge commit,
@@ -474,7 +479,8 @@ parents [prior head, base tip] prove the merge carries none. A `branch_reset`
 row moves the head to its `reset_to_sha` when that sha is already on the
 walked chain; a reset anywhere else (or an undecodable reset row) RE-SEEDS the
 walk (head = seed, walked chain = {seed}) and the walk continues, so a later
-row from the seed still applies (#4856). A failed read of either category WARNs and resolves the SEED, never ""
+row from the seed still applies (#4856). A failed read of any walk category
+WARNs and resolves the SEED, never ""
 (which would switch the runner to its checkout-only path); with no reported
 head the field stays "" (a rebase alone never invents a head).
 `acceptance_expected_head_sha` now walks the same clean advances through its
@@ -488,59 +494,82 @@ rebase handler; also asserts the acceptance resolver names the merge commit),
 (`fixup_expected_head_test.go`) and the Postgres + MCP e2e
 `integration/mcp::TestE2E_Fixup_ExpectedHeadAdvancesThroughRecordedRebase`.
 
-**VERIFIED VOUCH (#4856, recorded against ADR-035; no separate ADR).** A
-vouch used to be membership-only, so after an operator remediation commit the
-next fix-up died `fixup_base_mismatch` while `fishhawk_reset_run_branch`
-already called the vouched tip the last run-authored HEAD. A server-verified
-fast-forward vouch is now an ADR-112-style step in the recorded walk; any
-other vouch stays membership-only. Before recording, `vouch.go` runs the
-read-only `vouch_head_advance.go::probeVouchHeadAdvance`, bounded by its own
-`defaultVouchHeadAdvanceProbeTimeout` (5s): an expired deadline is a
-non-advance note and the three-key row is still recorded, so a hanging forge
-never outlasts the caller's deadline and drops the vouch. The prior is the
-head BOTH recorded walks resolve (`vouchPriorHead`: the strict
-`recordedFixupHead`, and the `acceptanceHeadSeed` seed walked over the same
-rows; a disagreement records the vouch unverified, and a decomposed parent
-with only an integration seed uses that seed, which the acceptance walk reads
-once #4874 lands; such a parent has no fix-up expectation, so
-`fixup_expected_head_sha` stays empty and the runner keeps its checkout-only
-path). A prior that is not a full commit id (`isDeployCommitSHA`; a reported
-`head_sha` need only be non-empty) never reaches the forge, and notes render
-it through `formatReportedHeadObjectID`. The vouched commit must be the run's
-LIVE pull-request head (the Captain's 2026-11-14 ruling), resolved through the
-publish bound's ladder (`resolveVouchPublishHead`) before the compares and
-re-read after them, so a push during the probe refuses the stamp; the publish
-bound reuses that read. The vouch verifies only when
-`compare(vouched...prior)` is empty (a fast-forward; a history rewrite is
-never admitted), `compare(prior...vouched)` is non-empty and below the
-250-commit cap, and every commit between them is in `vouchClosureLedger`.
-That ledger is TRANSITIVELY CLOSED: it counts run-reported pushes, the merge
-commits of clean `branch_rebased` rows, fan-in integration merges and EARLIER
-verified vouches only, so a commit present only through an unverified vouch
-never lets a later vouch verify. A verified row also carries
-`prior_head_sha` and `head_advance_verified: true`
-(`auditcomplete.VouchPriorHeadSHAField` / `VouchHeadAdvanceVerifiedField`);
-`walkRecordedBaseMerges` advances to its `vouched_sha` only when
-`isVerifiedVouchAdvance` holds AND its prior is the head walked so far, and
-puts the vouched sha on the walked chain so a later reset to it stays there.
-`fixupHeadWalkCategories` adds `operator_commit_vouched` to the fix-up walk;
-the acceptance walk (`acceptanceBaseMergeRows`) does not read vouch rows until
-#4874 adds them. Commits are immutable and the chain append-only, so the stamp
-cannot go stale; a push or rebase between the probe and the append either
-re-seeds the walk or makes the stamped prior differ from the walked head, and
-the walk skips the vouch. No row ends the walk early (an unanchored reset
-re-seeds it), so a stamp whose prior is the head the walk resolved at probe
-time is always reached and `recorded_head_advanced` never reports an advance
-the walk does not apply: after "reported head H; legacy vouch V; reset to V"
-(reset picks the legacy-vouched V), re-vouching V stamps H→V and every reader
-answers V. LIMIT: a vouch recorded before #4856 carries no
-advance keys and never advances (re-vouch it), and on a run whose legacy vouch
-of V is followed by a `branch_rebased` row from V to M, re-vouching V ends the
-walk at V, not M, because the rebase row was walked before the re-vouch; the
-exit is to move the branch back to V and run `fishhawk_rebase_run_branch`
-again from it, whose clean row from V walks through to the new merge
-(`TestWalkRecordedBaseMerges` rows `(C7)` and `(C7 exit)`). Pinned by the
-`(1)`-`(11)` vouch rows of `TestWalkRecordedBaseMerges`,
+**VERIFIED VOUCH (#4856, #4874, #5951).** Before the single audit append,
+`probeVouchHeadAdvance` has five seconds to prove a fast-forward from the
+walked prior P to a distinct live head V. Both seeded walks must agree.
+Acceptance seeds by sequence, including integration commits. Fan-in alone
+gives no strict fix-up expectation. A later `fixup_pushed` can seed both.
+
+- Pin the installation, repository and positive PR number from the run.
+  The parsed URL path must agree with that repository and number. A query
+  or fragment cannot select another PR. Require V on the first and last
+  PR reads, an empty successful `V...P` and a positive `P...V`. Each
+  forward range must have fewer than 250 unique full IDs of the same
+  width, include its tip and exclude P. Object IDs compare without regard
+  to case. Preserve the original spelling of P for replay.
+- With a complete `vouchClosureLedger` covering every intermediate, two
+  PR reads and two compares suffice. Only reported pushes, recorded clean
+  merges, fan-in integration merges and earlier verified vouches count.
+  Membership alone cannot close a gap.
+- Only a gap can trigger `proveVouchBaseMerge`. V must have exactly the
+  ordered parents `[P, B]` with B in `P...V`. Only a decomposed parent
+  with minted children can supply independent evidence. Its system
+  `slices_integrated` or `integration_commit_recorded` (`kind=base_fold`)
+  records must establish one case-exact base ref and consolidated branch.
+  Historical `base_sha` values may differ. They cannot establish today's
+  tip. Ordinary slice merges provide no base. Opening and rebase history
+  can veto the proof but cannot supply it.
+- Both PR snapshots must match the expected head repository, consolidated
+  branch and independent target exactly, including case. Read the trusted
+  ref to pin T. Require B itself and every uncovered intermediate positively
+  in `P...T`, even if B is already attributed. B may be an older ancestor
+  of T. Recheck T before the final PR read and check cancellation before
+  success. Never infer ancestry from missing history or add base IDs to
+  either ledger. Missing, partial or conflicting evidence can therefore
+  refuse a legitimate hand merge, including after adoption or resume.
+  Standalone runs and children have only the ordinary ledger path.
+
+A successful append returns 200. Only `recorded_head_advanced=true` with
+the corresponding `operator_commit_vouched` row (`prior_head_sha=P`,
+`vouched_sha=V`, `head_advance_verified: true`) confirms the observed P → V
+edge. It binds only those IDs. Both walks apply it only at P, then follow
+later clean rebases with matching priors. Acceptance verdicts retain their
+dispatch cutoff even when a current prompt moves ahead. A refusal keeps
+the three membership keys and returns `recorded_head_advance_note`.
+If V is already recorded, check the earlier response and matching audit row.
+A later vouch or rebase cannot fill a missed edge, change a past pin or
+revoke a stamp. Reset can refuse an attributed tip.
+
+**Operator procedure.** Prefer `fishhawk_rebase_run_branch` for future
+updates. Keep the bounded conflict-resolution pass (202, ceiling one,
+#3202) first. Manual conflict resolution followed by vouch is the fallback
+only when that pass was refused or could not start. Never hand-merge a
+union of slices and vouch it (#5215). Use child redrive, resume or a
+parent fix-up for slice work.
+
+1. For a legitimate consolidated base merge already pushed, pause writes.
+   Read `fishhawk_get_gate_view`, wait for delegated fix-ups to settle,
+   refresh the gate and confirm P and live V. Inspect the exact tree for
+   arbitrary edits and conflict resolutions. Vouch V before another push
+   or server rebase. An intermediate can only be verified while live.
+2. Check the exact response and audit edge above, then the recorded head.
+   The gate view alone cannot confirm the edge. Check publication
+   separately. Retry proof only after transient recovery at unchanged P
+   and V. On missing proof, disagreement, foreign history, a suspect
+   stamp or any head change, hold dispatch, approval and merge. Preserve
+   refs, audit sequences, logs and checks for reviewed recovery or a fresh run.
+3. A vouch starts no review or acceptance pass. Only after confirming the
+   edge, an already-up-to-date rebase can request verification. Check the
+   actual candidate SHA and require the applicable ADR-090 D8 Amendment 1
+   and ADR-093 queue passes. Stop if the head changes. The voucher is a
+   change author and the vouch breaks ADR-112 approval carry-forward.
+   Follow the MCP `approval_note` and recheck the gate before approval.
+   Push, vouch, wait for green checks, obtain fresh independent approval,
+   then merge.
+
+`TestFixupPrompt_HandBaseMergeThenRebases` exercises the signed prompt and
+both readers across the vouch and two real advances. Other coverage includes
+the `(1)`-`(11)` vouch rows of `TestWalkRecordedBaseMerges`,
 `TestResolveFixupExpectedHeadSHA_AdvancesThroughVerifiedVouch` (the REAL
 vouch handler; also asserts `resolveLastRunAuthoredHead` agrees),
 `..._UnverifiedVouchKeepsRecordedHead`, `..._VouchReadErrorKeepsRecordedHead`,
@@ -642,28 +671,27 @@ never has to push to a branch ADR-035 declares runner-owned.
   decomposition children). `CategoryConflictResolutionPushed` is now an ALIAS of
   `auditcomplete.CategoryConflictResolutionPushed`, so ONE spelling covers the
   writer, the consumption set and both ledger readers and a rename on either
-  side is a compile-time drift. It is a LEDGER-ONLY membership category:
-  `auditcomplete.HeadReportCategoriesByPrecedence` is deliberately NOT widened,
-  because that slice is a static PRECEDENCE ordering and a successful pass
-  re-parks the review gate to `awaiting_approval` — so an ordinary fix-up can
-  follow, and a position above `fixup_pushed` would shadow the newer fix-up head
-  while a position below it would shadow the merge commit. With the union in
+  side is a compile-time drift. The four ordinary report categories are
+  ordered by audit sequence (#5160). Sequence could order conflict pushes too,
+  but conflict and fan-in merges require their own verification under ADR-090
+  D2. Including them would add fallible reads and retarget ordinary writes and
+  cancellations before the verified at-head publish (#4397), while still
+  missing clean base advances (#5087). Rule 5 collects every attributed head
+  and reads conflict rows once per chain. Acceptance can seed from the five
+  ledger categories or a separate integration `merge_sha` and walk recorded
+  advances. With the union in
   place, re-invoking `fishhawk_rebase_run_branch` (whose already-up-to-date arm
   republishes at the LIVE head) re-posts a `fishhawk_audit_complete` check
   carrying no `foreign_commit` item, with no manual vouch.
-- **Collateral, and deliberate: the other four readers of
-  `lineageLedgerCategories` see the category too.** The list is not exclusive to
+- **Other readers of `lineageLedgerCategories` see the category too.** The list is not exclusive to
   `buildReportedHeadLedger`; it is also walked by
-  `resolveNewestReportedHeadSHA` (prompt.go — `expected_head_sha` for a fix-up /
-  acceptance push), `resolveAcceptanceRunBranchAndPR` (prompt.go),
+  `resolveNewestReportedHeadSHA` (prompt.go), `resolveAcceptanceRunBranchAndPR` (prompt.go),
   `resolveStageCumulativeEval` (trace.go — the `stageBase` for the #3029
   cumulative implement-review evaluation) and
   `resolveSecondNewestReportedHeadSHA` (trace.go — the #1725 prior-reviewed-head
-  fallback). Each is either neutral or STRICTLY MORE CORRECT with the pass's push
-  admitted: the first two order by (timestamp, sequence) rather than by a static
-  precedence position, so after a pass the newest ledger head is the merge commit
-  that IS the branch tip — previously they resolved a stale pre-pass head, which
-  is a lease mismatch waiting to happen; `resolveStageCumulativeEval` takes the
+  fallback). The first two order by (timestamp, sequence) and can now see the
+  conflict push, avoiding a stale pre-pass lease when it is the newest row.
+  `resolveStageCumulativeEval` takes the
   OLDEST stage-scoped entry, which is still the PR-open one, and gains the pass as
   evidence a push happened on that stage; and the #1725 fallback's "prior head" is
   genuinely the pre-merge head. This is the collateral the #3091 note below warns
@@ -776,9 +804,9 @@ A speculative merge-train candidate pass verifies the candidate commit C(k) agai
 A `merge_candidate_verified` row records the form of the pass it settles in two additive keys, stamped by `mergeCandidateGateShape` on the record path (`recordMergeCandidateVerifiedEvidenceAt`) only:
 
 - `gate_shape: "full"` and `gate_shape_source: "contracted"` on a `passed` or `failed` row: an EXECUTED pass. The source is `contracted`, not an observation: the runner's merge-candidate report (`pullRequestMergeCandidateBody`) carries no form field, and its pass always verifies with a nil (full) package scope, so the row names ADR-090 D3's CONTRACTED form.
-- Both keys ABSENT (not empty) on a `not_executed` row and on the operator re-run's void row (`voidFailedMergeCandidateVerdict`, below). The read-side synthesized payload is untouched.
+- Both keys ABSENT (not empty) on a `not_executed` row and on the operator re-run's void row (`appendVerifyVoid`, below). The read-side synthesized payload is untouched.
 
-Why it matters: a decomposition child's non-fix-up implement gate runs ONE scoped verify over its slice's reverse-import reach (the slice gate; the config is `promptResponse.slice_gate`, resolved by `resolveSliceGateConfig` in `slice_gate.go`), so a decomposed parent's fan-in merge-candidate pass is the single FULL verify its merge rests on. That premise holds because the parent's chain never carries `child_pushed` (`succeedChildPushStage` appends it with the CHILD's run id) and its consolidated PR is `consolidated_pr_opened`, so a parent head always classifies `fan_in` and needs an exact-head passed pass. `TestMergeCandidateVerified_GateShapeOnlyOnExecutedResults` reads the appended rows back from the chain. A runner-reported form (a future `gate_shape_source: "runner_reported"`) is a follow-up.
+A decomposition child's non-fix-up implement gate verifies its slice's reverse-import reach (`promptResponse.slice_gate`, resolved by `resolveSliceGateConfig` in `slice_gate.go`). The parent's fan-in pass verifies the full combined tree. A child's `child_pushed` row belongs to the child, so it cannot exempt the consolidated head. The integrated head normally classifies as `fan_in`. A later base merge can classify as `base_advance` even when the first-round pass still executes directly as `fan_in`. `TestMergeCandidateVerified_GateShapeOnlyOnExecutedResults` checks the recorded gate shape. A runner-reported form (a future `gate_shape_source: "runner_reported"`) is a follow-up.
 
 ## Merge-candidate patch-coverage outcome (#5825)
 
@@ -793,24 +821,41 @@ The runner injects a fresh `FISHHAWK_VERIFY_ABSORB_NONCE` into every executed pa
 
 ## Operator verify-only re-run of a failed merge-candidate head (#4391)
 
-`POST /v0/runs/{run_id}/rebase-branch` with `rerun_failed_verify: true` (`rebase_branch.go` → `rebaseRerunFailedMergeCandidateVerify`, `merge_candidate_verify.go` → `voidFailedMergeCandidateVerdict`). It re-runs ONLY the ADR-090 verify of a head whose recorded verdict is `failed` (D3), with no agent and no fix-up budget.
+A confirmed `POST /v0/runs/{run_id}/rebase-branch` can retry ADR-090 verification without agent work or a fix-up debit. Use `rerun_failed_verify: true` only after judging the **current** failure to be infrastructure-related. The flag requires a nonblank `reason` (400 `validation_failed` before run lookup). A performed merge ignores the flag and says so. The resolved new head gets its own decision, including ADR-096 transfer precedence. The previous failure stands. A vouch supplies attribution. The normal head classification still decides whether verification is required.
 
-- **Reason required.** A blank `reason` with the flag is `400 validation_failed` (`field: reason`), checked AFTER the 503 `rebase_unconfigured` guard and BEFORE the run lookup — the reason is the operator's attestation that the failure was not the change's.
-- **Where it acts.** Only on the already-up-to-date arm, only when `mergeCandidateVerifyState` reads the live head `failed`. A performed merge ignores the flag (the new head gets its own pass); any other state takes today's path. Either way `merge_candidate_verify_note` says the flag had no effect.
-- **Order: pre-check → void → start.** (1) The implement stage must be parked at its review gate (`succeeded` / `awaiting_approval`), or hold a queued D6 fix-up (`pending` / `awaiting_host_dispatch`, below); any other state is refused on `merge_candidate_verify_refusal` having written NO verdict and NO trigger (the shared tail's `branch_rebased` row still lands), naming the stage and its state. (2) `voidFailedMergeCandidateVerdict` appends ONE `merge_candidate_verified{not_executed, reason "operator_rerun: <reason>", voids_sequence}` row on the failed row's stage; its error is a refusal with the verdict still failed. (3) `startMergeCandidateVerifyPass`, unchanged (direct for `fan_in`, the ADR-092 queue otherwise).
+**Before the first consolidated review (#5920).** A live top-level parent needs an actual child, a tracked consolidated PR, succeeded implement, pending or host-parked acceptance, then pending human review. Any parent `implement_review_started`, even at another SHA, ends this exception. For a required pass, `rebaseMergeCandidateVerify` selects direct D5 `fan_in` before serialization, even on a head classified `base_advance` or with an existing queue entry. It checks the pinned workflow and revalidates the parent, ordered stages, default base and live consolidated tip under implement then acceptance admission. This covers a server merge, a vouched hand merge, an unverified retry and a failed-head retry. Ordinary and reviewed base advances retain ADR-092. D5, acceptance and rebase
+select the verify declaration by implement ID first, then by stage type.
+Recovery and rerun eligibility take reviewers from the implement **type**,
+as dispatch does. An unusable snapshot blocks the proven first round.
+Ordinary runs and later rounds retain the legacy `not_required` answer.
+
+- **Unverified** heads can use plain confirmed rebase, including after a stranded void. With a declared verify command, a tip that differs from the latest repair push needs its own `fan_in` verification, even if vouched. The same applies if the repair pushed nothing. A later verify trigger or `not_executed` result does not clear that requirement. An in-flight pass should finish first. A valid declaration without a verify command answers `not_required`.
+- **Passed and runner-gated heads.** With a declared verify command, plain confirmed rebase can resume first review under either authority on an already-current head. This includes the latest repair's `fixup_pushed` tip classified as `not_required`. The handler releases both locks before calling `Advance` once so the normal consolidated review producer can start. It writes no void or verify trigger. Human approval stays last.
+- **Failed** heads require the flag for a verify-only retry. For a real change failure, use a bounded, nondelegated repair with a non-agent operator credential when eligible. See [acceptance recovery](acceptance.md).
+
+**Before the void.** On the already-current arm, `rebaseRerunFailedMergeCandidateVerify` carries the original effective failure sequence. Under bounded admission it refreshes the run, implement stage, PR head, branch, base, command and decision. It rejects outstanding work and calls `previewMergeCandidateVerify` with the first-round opt-in only on proven parents. The initial pending tolerance (#4785) alone cannot authorize a retry. A serialized pass checks `mergeCandidateQueueForRun` and, without an active entry, `mergeQueueAdmissionEligibility`. An eligible retry may wait behind another run. Direct non-fan-in starts check for a standing merge window. The atomic append barrier remains in force.
+
+For verify admission read failures, the HTTP 200 refusal names the operation and the server log records the underlying error. A deterministic refusal leaves the failure effective. It adds no void, supersession marker, verify or repair trigger, queue entry, operator concern, or implement or acceptance transition. The following effects can precede the decision.
+
+- `advanceRunBranch` calls `reparkReviewGateAfterHeadMove` to re-park and re-arm an already open review gate. It calls `writeBranchRebasedAudit` for the `branch_rebased` receipt, including on an already-current head. The shared tail calls `recomputeAndPublishAuditCompleteAtHead` for a resolved head and `notifyStatusUpdate` for the branch receipt.
+- Queue eligibility calls `openBlockingConcernIDs` and `reconcileSliceConcerns`. `importSliceConcerns` imports missed child concerns through `ImportRolledUp` and `appendConcernRolledUp` writes `concern_rolled_up` for new copies only. A repeated refusal imports each source once.
+- Only the separate `reviews/rerun` handler writes `review_round_rerun_requested`. A refused rebase cannot write this receipt.
+
+**Void and start.** `checkedVerifyVoid` rechecks the effective depth-one failure on the same implement stage, SHA and sequence immediately before `appendVerifyVoid` records one attributed `merge_candidate_verified` row with `not_executed`, `operator_rerun: <reason>` and `voids_sequence`. The marked context carries the fences through `startMergeCandidateVerifyPass`. A queued D6 conversion follows the separate marker protocol below.
+
 - **No reader change.** ADR-090 already reads `not_executed` as re-triggerable, so the merge gate, the fan-in hold, queue admission and the gate view see the head as `unverified`. The void deliberately calls neither `mergeCandidateQueueOnVerdict` (the failed verdict already ejected the queue entry) nor `detectMergeCandidateFalseTransfers`.
 - **Replay safety.** Copying `trigger_sequence` makes a late runner replay of the ORIGINAL failed report hit `recordMergeCandidateVerifiedEvidence`'s same-trigger-sequence duplicate arm (answered `not_executed`, nothing appended). A replay arriving after the NEW trigger binds to it — the exposure any stale report already has.
-- **TOCTOU.** A stage leaving its gate between the pre-check and the start leaves the head voided (`unverified`) with no pass; the refusal says so, and the merge gate already routes that state back to this verb.
+- **Residual races.** Process-local admission cannot make forge reads, queue admission, audit appends and stage transitions atomic. A committed void sets `merge_candidate_verify_rerun` even if a later step fails. Check the returned state and refusal. If unverified, retry plain confirmed rebase after clearing the blocker. A held entry can advance again at admission. Conversion keeps the repair's restoration anchors and confirms the refund only at the admitted tip. A queued repair whose head changed *before* the request remains separate follow-up work.
 - **Merge gate.** The `merge_candidate_verify_failed` 409 names the re-run in its message and `details.rerun_step: fishhawk_rebase_run_branch`; `next_step` stays `fishhawk_fixup_stage`.
 - **In-place conversion of a queued D6 fix-up (E86.54, `merge_candidate_rerun.go`).** At `pending` / `awaiting_host_dispatch` the verb calls `rerunQueuedMergeCandidateFixup`, which converts an already-queued, never-dispatched ADR-090 D6 fix-up IN PLACE into the verify-only pass: no stage transition, no new transition edge, no run-package change. `merge_candidate_fixup_superseded: true` on the 200 says THIS call converted it.
-  - **Eligibility** (`queuedMergeCandidateFixupFor`, the ONE predicate the verb and the run-read advertisement share; every read error fails closed): (a) stage `pending` or `awaiting_host_dispatch`; (b) the newest `merge_candidate_verified` row for EXACTLY the head is `failed` (sequence F; an already-voided one is refused naming its sequence); (c) the stage's NEWEST `stage_fixup_triggered` T carries `delegated: merge_candidate_verify_failed` (the key `writeFixupAudit` writes; an operator-routed fix-up is refused naming `fishhawk_dispatch_stage`), T > F, `prior_state` ∈ {succeeded, awaiting_approval}, a parseable `reparked_review_stage_id`; (d) no stage-bound row follows T in `queuedFixupDisqualifyingCategories` — fix-up settles (`fixup_pushed`, `fixup_no_changes`, `stage_fixup_recovered`, `stage_fixup_superseded`, `dispatch_reaper_failed`), retries (`stage_retried`, `stage_override_retried`), dispatch marks (`stage_concurrency_admitted`, `installation_token_issued`), the slot queue (`stage_concurrency_queued`) and later re-opens (`stage_merge_candidate_verify_triggered`, `stage_conflict_resolution_triggered`); (e) `Concurrency.StatusForStages` holds NO queued or held row for the stage (nil store = bare CAS, nothing to read); (f) the ADR-092 pre-check `mergeCandidateRerunWouldHold`: when the queue routes the cause, ANY active entry of ANOTHER run on the base refuses up front.
+  - **Eligibility** (`queuedMergeCandidateFixupFor`, the verb shares `queuedMergeCandidateFixupPreview` with GET through (f), and fails closed on read errors): (a) stage `pending` or `awaiting_host_dispatch`; (b) the newest `merge_candidate_verified` row for EXACTLY the head is `failed` (sequence F; an already-voided one is refused naming its sequence); (c) the stage's NEWEST `stage_fixup_triggered` T carries `delegated: merge_candidate_verify_failed` (the key `writeFixupAudit` writes; an operator-routed fix-up is refused naming `fishhawk_dispatch_stage`), T > F, `prior_state` ∈ {succeeded, awaiting_approval}, a parseable `reparked_review_stage_id`; (d) no stage-bound row follows T in `queuedFixupDisqualifyingCategories` — fix-up settles (`fixup_pushed`, `fixup_no_changes`, `stage_fixup_recovered`, `stage_fixup_superseded`, `dispatch_reaper_failed`), retries (`stage_retried`, `stage_override_retried`), dispatch marks (`stage_concurrency_admitted`, `installation_token_issued`), the slot queue (`stage_concurrency_queued`) and later re-opens (`stage_merge_candidate_verify_triggered`, `stage_conflict_resolution_triggered`); (e) `Concurrency.StatusForStages` holds NO queued or held row for the stage (nil store = bare CAS, nothing to read); (f) the ADR-092 pre-check `mergeCandidateRerunWouldHold`: when the queue routes the cause, ANY active entry of ANOTHER run on the base refuses up front. (g) Only for serialized starts without an active entry for this run, `previewRerunQueueAdmission` requires positive eligibility before the marker. A queue read failure or ineligible or undeterminable decision preserves the repair for dispatch. The refusal names the cause or eligibility codes.
   - **The fence.** `holdStageAdmission` takes the per-stage `orchestrator.LockStageAdmission` mutex host dispatch holds (#1936) across re-read → eligibility → marker → void → start, and stamps a context marker; it is re-entrant per request, so the pump admitting the run's OWN entry on the same goroutine (serialize → pump → admit → begin; `mergeCandidateAdmissionContext`'s `WithoutCancel` keeps the marker) never re-locks. No `Orchestrator` = no lock (the host_dispatch residual); the mutex is process-local (the `orchestrator.go` multi-replica residual). Since #4811 begin's PENDING REPLACEMENT arm takes the same implement-stage fence (bounded by `stageAdmissionTryWait`, re-entering begin on the marked context so every read is redone under it; a miss is a `Transient` refusal the admission un-admits back to held), because the stale-pass settle on a held / not_queued queue answer and the host-dispatch marker hold it across detect → pinned record → FailStage → restore (`merge_candidate_supersede.go`). The settle's record is ALSO a compare-and-swap on the checked trigger's sequence, so a replacement that lands before the record's read is never consumed; only the record's read-to-append window relies on the process-local fence (a declared residual).
   - **Lock order (approval condition C1).** While the verb holds stage S's fence, the pump on its goroutine CAN admit ANOTHER run's entry (the dropped-base pump in `serializeMergeCandidateVerifyPass` admits whatever heads that base), so an S holder can reach begin's arm for a different stage T. The arm therefore takes a fence its context does not already hold through `tryHoldStageAdmission`, bounded by `stageAdmissionTryWait` (2 s), and on a miss answers a `Transient` refusal that `admitMergeCandidateEntry` routes through its existing `unadmit` (the entry returns to held at its place for a later pump) instead of ejecting it `pass_not_startable`. It never blocks unboundedly while another stage's fence is held.
   - **Begin's SUPERSEDED-FIX-UP arm** (`beginSupersededFixupPass`, beside PENDING REPLACEMENT): with no live trigger on a `pending`/`awaiting_host_dispatch` stage whose newest D6 trigger T is named by a `stage_fixup_superseded` marker after it, it re-reads under the fence and refuses (nothing written) when the stage left its queued state, a conversion trigger already follows the marker, any OTHER disqualifying row follows T (the marker is then INERT), or the slot store holds a row. Otherwise it appends ONE `stage_merge_candidate_verify_triggered` carrying T's `prior_state` / `reparked_review_stage_id` plus `supersedes_fixup_trigger_sequence: T`, without `run.FixupStage`: the stage keeps its place, its next dispatch resolves to `local-verify:<host>` and is served the verify-only prompt, and the pass restores the gate as every verify pass does. Every producer reaches begin (the rerun, a plain rebase re-invoke, the fan-in hold, the queue admission), so a marker + void state converts on the next start for that head. Not handled falls through to the prior-state refusal byte-unchanged.
   - **Reader rule** (`confirmedFixupSupersessions`, pure): a marker M confirms only when a `stage_merge_candidate_verify_triggered` row on the same stage, sequenced after M, carries `supersedes_fixup_trigger_sequence` equal to M's `trigger_sequence`. The verify pass's own dispatch follows the marker, so "no later dispatch" cannot be the rule; only begin's arm writes that field, after proving under the fence that nothing disqualifying follows. An inert marker is never a supersession. The fix-up refund, the gate view and the MCP review floor apply this rule (the readers slice of #4391).
   - **Held coexistence.** The verb refuses up front when the base is occupied (f). If another run goes live between the pre-check and the enqueue (TOCTOU the stage fence cannot close), the start answers `held`: marker + void stand with NO conversion trigger, the fix-up is still dispatchable AS A FIX-UP and every reader treats it as live; the queue's later admission converts it through begin's arm. If the fix-up is dispatched first the arm refuses (inert marker) and the admission ejects the entry `pass_not_startable`.
   - **Partial failures** (each answer says exactly what landed): eligibility refusal → nothing; marker append failed → nothing, the fix-up still queued; void failed → the marker only (sequence named), the fix-up still dispatchable as a fix-up, and every later re-run on it is refused because its marker is spent; start refused → marker + void, no conversion trigger, re-invoke `fishhawk_rebase_run_branch` with no flag to convert; held → marker + void, converted at admission.
-- **Advertisement (`merge_candidate_rerun_signal.go`).** `GET /v0/runs/{run_id}` carries the advisory `merge_candidate_rerun` block built by `mergeCandidateRerunSignalFor` (audit-first, no forge call, best-effort): at the review gate it names the failed head; at `pending` / `awaiting_host_dispatch` it calls `queuedMergeCandidateFixupFor` (including the (f) occupied-base pre-check) and adds `queued_fixup_*` only when the predicate admits, so it never offers a call the verb would refuse up front. The MCP `next_actions` APPENDS the re-run as an alternative, never the default (`backend/internal/mcpserver/README.md` § "`run.merge_candidate_rerun`").
+- **Advertisement.** `mergeCandidateRerunSignalFor` builds GET run's advisory `merge_candidate_rerun` from depth-one history. A newer head write or depth-one trigger suppresses it. It checks the declaration, stage and structural reopen preview, including the first-round proof. A queued repair gets `queued_fixup_*` only after the shared dispatch, slot and occupied-base checks. Unreadable evidence suppresses advice. The signal makes no forge requests or concern imports. POST checks the live PR and full eligibility.
 - **Staleness (E85.4 / #4147).** The same run read also carries `merge_candidate_staleness`, which (unlike the re-run signal) reads the forge, bounded per cache entry; contract in the gate-view section's "Merge-candidate staleness block".
 - **Tests.** `merge_candidate_rerun_test.go` (handler arms, the void helper, the in-place conversion T1–T8 and the bounded other-stage fence, and the ADR-092 held case on real Postgres), `merge_candidate_rerun_e2e_test.go` (real Postgres: own-entry admission under the held fence, refused on an occupied base, held after the pre-check then converted at admission, both admission-fence arms), `merge_run_test.go` (`rerun_step`).
 

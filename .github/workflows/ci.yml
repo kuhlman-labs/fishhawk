@@ -241,8 +241,9 @@ jobs:
 
   # Test legs (#3882). scripts/ci-test-leg owns the partition: every package
   # of every go.work module lands in exactly one leg by construction (new
-  # packages and modules need no edit), runner/cmd/fishhawk-runner is split
-  # across two legs by `-run ^TestRun` / `-skip ^TestRun`, and every leg runs
+  # packages and modules need no edit), runner/cmd/fishhawk-runner and
+  # backend/internal/server are each split across two legs by the `-run X` /
+  # `-skip X` pair of one regex, and every leg runs
   # in scripts/test's environment (sourced lib-only) — the
   # TESTCONTAINERS_RYUK_DISABLED / GIT_CONFIG_* pins and the
   # fishhawk-test-postgres lease + reap that #1413 routed CI through
@@ -258,7 +259,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [backend-mcp, backend-server, backend-storage, backend-rest, runner-main-a, runner-main-b, rest]
+        leg: [backend-mcp, backend-server-a, backend-server-b, backend-storage, backend-rest, runner-main-a, runner-main-b, rest]
     steps:
       # ADR-157 head_checkout. go-coverage must check out the same tree: its
       # patch gate maps these profiles' line numbers onto its own diff.
@@ -314,7 +315,7 @@ jobs:
   # Merge every leg's profiles and apply the aggregate gate (≥ 80%, excl.
   # sqlc-generated `/db/` packages — identical to the old
   # `scripts/test coverage`). check-coverage.py merges blocks that recur
-  # across profiles (#3881), so the two fishhawk-runner halves count each
+  # across profiles (#3881), so the halves of a split package count each
   # statement once. Targets: ARCHITECTURE §9. On pull requests it also applies
   # the patch gate (≥ 85% of changed lines, #5827) over the same profiles.
   go-coverage:

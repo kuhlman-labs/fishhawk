@@ -898,16 +898,21 @@ func forgeApprovalRefusal(d forgeApprovalDecision, runRow *run.Run) *mergeReadin
 	return ref
 }
 
+// Approval advice is conditional even after a clean observation. A fix-up
+// can start or settle between the response and the operator's review.
+const restFixupApprovalAdvice = "First reread GET /v0/runs/{run_id}/gate-view for fixup_warning and fixup_routes. " +
+	"Queued or running fix-ups can move the head. Wait for any fix-up to settle, then refresh and verify the PR head and recheck the gate before approving. "
+
 // forgeApprovalNextStepProse renders the next step a refusal names.
 func forgeApprovalNextStepProse(d forgeApprovalDecision) string {
 	switch d.NextStep {
 	case forgeApprovalNextApprovePR:
-		return "Approve the pull request at the current head under a write-or-higher GitHub identity that satisfies the review gate (gh pr review --approve), then re-invoke the merge."
+		return restFixupApprovalAdvice + "Approve the pull request at the current head under a write-or-higher GitHub identity that satisfies the review gate (gh pr review --approve), then re-invoke the merge."
 	case forgeApprovalNextDismissReview:
 		if d.Reason == forgeApprovalReasonVetoUndetermined {
-			return "Reviewer " + d.VetoReviewer + "'s CHANGES_REQUESTED review could not be judged because their repository permission could not be read: have that review dismissed (or re-approved), then re-invoke the merge."
+			return restFixupApprovalAdvice + "Reviewer " + d.VetoReviewer + "'s CHANGES_REQUESTED review could not be judged because their repository permission could not be read: have that review dismissed (or re-approved), then re-invoke the merge."
 		}
-		return "Reviewer " + d.VetoReviewer + " requested changes: resolve them and have the review dismissed or re-approved, then re-invoke the merge."
+		return restFixupApprovalAdvice + "Reviewer " + d.VetoReviewer + " requested changes: resolve them and have the review dismissed or re-approved, then re-invoke the merge."
 	case forgeApprovalNextRetryAfter:
 		return "The approval could not be determined; re-invoke the merge after the forge recovers or the head settles."
 	case forgeApprovalNextConfigureIdentityProvider:

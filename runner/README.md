@@ -870,18 +870,70 @@ upload client).
 
 ## Run-bound MCP token refresh ([E68.38 / #3255](https://github.com/kuhlman-labs/fishhawk/issues/3255))
 
-The runner mints its run-bound `fhm_` bearer once at stage start with a fixed 60-minute TTL (`backend/internal/mcptoken.DefaultTTL`), but a stage's wall clock is unbounded by any fixed margin: each `runVerifyFixLoop` re-invocation gets the full `agent_timeout_seconds` again. So every post-agent consumer reads the bearer at its point of use through `mcpTokenSource.bearer()` (`cmd/fishhawk-runner/mcptokenrefresh.go`, reached as `cfg.freshMCPToken`): the scope-amendment settle wait and each of its polls, the approved-path fold, `detectUndecidedScopeAmendments`, the amendment watch poll, the verify-fix loop's per-iteration re-fold, the migration-renumber amendment POST and decision poll, `reportTerminalRunnerFailure`, and the `stage_progress` heartbeat tee. Each fix re-invocation is also handed a refreshed `FISHHAWK_API_TOKEN` — only when the inherited env already carries one.
+The runner asks for a run-bound `fhm_` bearer before spawning the agent.
+Plan, review and deploy keep the ordinary signed empty request before agent
+selection. Acceptance receives no bearer and ships evidence by signature
+alone (ADR-050 decision 2).
 
-Contract:
+**Implement checkout and reporting (ADR-165 D1, #6241).** After preparing
+the lineage worktree, including any standalone base advance or child branch
+checkout, the runner captures HEAD once. A fix-up does this after checking
+the fetched branch tip and before deterministic apply. Even the first gate
+can report progress if no agent runs. Reset and agent fallback reuse the
+same setup.
 
-- **Refresh window:** a credential is re-minted once less than `mcpTokenRefreshSkew` (5m) of its life remains; a fresh token costs zero network calls.
-- **Key before token:** the per-run Ed25519 signing key lives only 30 minutes (`signing.DefaultTTL`), SHORTER than the token's 60, so a mint signed with the start-of-stage key would itself 401. The source re-issues the key first when it is missing or inside its own skew window, and keeps its OWN key copy (never written back to `run()`'s `issuedKey`, which concurrent callers would race); the backend's signing Issue is multi-call-safe on migration 0012+.
-- **Detached, bounded mint:** each refresh runs under `context.WithTimeout(context.WithoutCancel(ctx), mcpTokenRefreshTimeout)` with `mcpTokenRefreshTimeout = 15s`. The source's mutex is held across the refresh, so a concurrent caller waits at most that bound; a caller cancelling its own context can never fail a refresh.
-- **Backoff:** a genuine mint failure (IssueKey or FetchMCPToken error, including the 15s bound firing) stamps a `mcpTokenRefreshRetryInterval` (30s) backoff and returns the STALE token; calls inside the backoff make no network call.
-- **Best-effort:** `bearer()` never errors and never fails a stage. Log events: `mcp_token_refreshed` on success, `mcp_token_refresh_degraded` (with `step`) on failure.
-- **Zero-credential posture:** the source is constructed only on the successful initial `FetchMCPToken` path. The acceptance stage (ADR-050 decision #2) and a failed initial fetch leave it nil, and every consumer keeps its `mcpToken == ""` guard first — so no token is ever minted for a credential-free stage.
+The runner signs the stage UUID, the prompt's exact `stage_attempt` and
+that starting commit as `base_sha`. The base is runner-reported. A signature
+proves possession of the run key and protects the request bytes. It cannot
+attest the checkout, identify a process or establish that evidence is true.
+Only fresh, eligible issuance can grant the REST-only `write:plan-defects`.
+Existing tokens retain their ordinary access. The server checks the current
+attempt again at submission. A new dispatch needs its own grant.
 
-Residual: the FIRST agent invocation's `FISHHAWK_API_TOKEN` is still the stage-start token, valid 60 minutes, and cannot be rewritten inside a live process — an initial invocation that runs past 60 minutes still sees its own `fishhawk_*` tool calls 401. Fix re-invocations get a fresh one.
+**Downgrade.** Missing or unusable binding coordinates select the ordinary
+request directly. Otherwise the optional request gets half the remaining
+mint budget (at most 7.5 seconds) with no redirects or automatic replay.
+If it fails and the key and deadline permit, the runner logs
+`mcp_token_binding_fallback` and independently signs one zero-byte request.
+HTTP 400 or 409 retires the binding even if fallback fails. Other failures
+allow the original tuple again only at a scheduled refresh. The runner
+never fetches a successor attempt. Even a 201 from an older server can
+provide only ordinary access. Progress and amendments remain available
+with the corresponding ordinary grants.
+
+Bootstrap supplies no ambient operator credential or session. Account checks
+can deny both requests. A denied signing key stops prompt bootstrap. Failed
+initial minting leaves the agent without a bearer or refresh source and
+progress becomes local only. Restrict access to deployments that allow
+unauthenticated signing-key issuance, since another key holder could file
+the stage's only report.
+
+**Refresh and re-entry.** The default bearer TTL is 60 minutes. The progress
+tee (heartbeat and phase), amendment watcher, settle polls, scope folds,
+undecided check, migration-renumber requests and terminal failure reporter
+read the same `mcpTokenSource` at use time. The first spawn takes the initial
+bearer. Each later spawn, including resume fallback, self-retry, verify fixes,
+infrastructure retries and rebase recovery, refreshes an existing bearer
+in a private environment copy. Changes to HEAD or the signing key leave the
+dispatch binding intact. A live process keeps its environment and may see
+401 after expiry.
+
+Within five minutes of bearer expiry, the source serializes renewal under
+its mutex. One detached 15-second deadline covers key renewal and both mint
+requests. The source renews its own copy of a missing or near-expiry
+Ed25519 key first (default TTL 30 minutes). On success it logs
+`mcp_token_refreshed`. On failure it logs `mcp_token_refresh_degraded`,
+keeps the previous bearer and backs off for 30 seconds.
+
+**Separate limits.** The ADR-023 retry POST signs an empty body independently.
+It requires an opted-in A or C failure and remaining retry budget. A 422
+leaves the failure intact without another invocation. Reporting consumes
+no retry budget. Report limits are 65,536 bytes for the complete request
+body and 12,000 UTF-8 bytes per decoded string before redaction. Until D2
+(#6242, #6243, #6244), one committed report occupies the run and stage's
+only slot, even after a lost response, a failed child or fix-up, a retry or
+a new token. On 422 `plan_defect_budget_exhausted`, ask an authorized
+operator to check the audit chain. There is no closure action yet.
 
 ## Terminal-egress retry budget ([E68.7 / #2897](https://github.com/kuhlman-labs/fishhawk/issues/2897))
 
@@ -890,10 +942,11 @@ the terminal-egress budget and the
 [request-local push-report budget](#the-request-local-push-report-budget-adr-141--4870).
 
 **The blip budget** (`DefaultMaxRetries = 3`, `DefaultBackoff = 500ms`, uncapped
-doubling) is ~3.5s of sleep across 4 attempts. It is what every non-settling
-call uses — `FetchPrompt`, `ShipAcceptanceTranscript`, `ShipPullRequest` for every
-outcome except the three push reports, `FetchMCPToken`, `FetchScopeAmendments`,
-and the single-attempt `ReportStageProgress`. A lost progress tick is cosmetic:
+doubling) is ~3.5s of sleep across 4 attempts. Examples include
+`FetchPrompt`, `ShipAcceptanceTranscript` and `ShipPullRequest` for outcomes
+other than the three push reports. `FetchMCPToken` makes one request per
+mint leg as described above. `ReportStageProgress` also makes one attempt.
+A lost progress tick is cosmetic:
 the next tick supersedes it. `ShipAcceptanceTranscript` stays here deliberately:
 it is best-effort, and on failure the verdict ships without the transcript ref.
 
@@ -1610,10 +1663,23 @@ Before the acceptance agent spawns, the runner verifies that the first spec-decl
 - **verified** — `git_sha` is a ≥7-char prefix of the expected head. Logged `acceptance_target_verified`; the agent spawns.
 - **stale** — a `git_sha` is exposed but mismatched, **including any `-dirty`-suffixed value** (a dirty build is not the committed merge candidate — fail closed). Stage fails pre-spawn, category C, reason `acceptance_target_stale`, expected-vs-got in the detail.
 - **unreachable** — no scheme produced an HTTP response. Stage fails pre-spawn, category C, reason `acceptance_target_unreachable`.
-- **unverifiable** — reachable but no comparable identity (non-200, non-JSON, missing/`unknown` `git_sha`). On a named, `none`, legacy or unconfigured stage it is logged `acceptance_target_unverified` and the agent **proceeds** — never a hard fail on a target that simply exposes no identifier. A `target.provision` stage is the exception: it fails pre-spawn, category C, reason `acceptance_target_unverifiable` (ADR-160 D2 item 5; "Spec-declared provisioner" below).
+- **unverifiable** — reachable but no comparable identity (non-200, non-JSON, missing/`unknown` `git_sha`). On a named, `none`, legacy or unconfigured stage it is logged `acceptance_target_unverified` and the agent **proceeds**. If the target later verifies, losing that identity can trigger demotion. A `target.provision` stage is the exception: it fails pre-spawn, category C, reason `acceptance_target_unverifiable` (ADR-160 D2 item 5; "Spec-declared provisioner" below).
 - **no expectation** — the backend sent no `acceptance_expected_head_sha` at all (an older backend, a backend-side ledger resolution failure, or — for a post-deploy stage — an unresolvable deployed SHA). Stage fails pre-spawn, category C, reason `acceptance_expected_head_unresolved`, BEFORE any provision command runs (#3091). This is deliberately NOT the unverifiable warn-and-proceed case: with no expectation there is nothing to compare against, so the gate could report success while unable to fail for the reason it named, and the stage would validate whatever build answered at the shared slot and record a verdict bound to no tree. The verb-side gate (`backend/internal/mcpserver/acceptance_target.go`) refuses with the same named reason before spawning.
 
 No declared target hosts skips the gate entirely — including on the missing-expectation path, which is checked after the no-hosts early return. A `target.provision` stage never skips: its supply refusal runs before the no-hosts return, and a served block with no target host fails `acceptance_target_unverifiable` (the validators already require exactly one host, so this is fail-closed defence in depth). The probe dials direct from the runner process — the egress proxy contains the agent, not the runner.
+
+#### Watching an admitted target (#4857)
+
+`acceptancetargetwatch.go` starts one serial watch after admission. It reuses the gate's effective first host and port, expected candidate or release SHA, and verification result across self-retries. No extra baseline probe runs. A skipped or refused gate starts no watch.
+
+- Sample with `probeTargetIdentity` after 5 seconds and again 5 seconds after each completed cycle. Unreachable and stale (including dirty) are suspect. Unverifiable (including 502/503) becomes suspect once any gate, periodic or confirmation sample has verified the build.
+- Confirm once after 500 ms. A second suspect sample suffices even if the cause changes. A good confirmation clears the miss. Keep the first confirmed loss through recovery.
+- Cancel and join the worker after the last attempt, before preview teardown and lease release. With a successful invocation, a live stage and no confirmed loss, finish any pending confirmation at its original deadline or run one final cycle, even without a hook. Cancellation, cleanup and failed invocations skip final work.
+- Budget up to **20.5 seconds** for a fresh final cycle (two samples × two schemes × 5 seconds plus 500 ms), separate from cancellation, scheduling and teardown. A pending confirmation costs only the remaining delay and one sample.
+
+Sampling can miss short outages, recovery before confirmation and failures visible only to the agent. A reachable target admitted without identification may never verify. On confirmed loss the runner withdraws all criterion and replay passes, including earlier ones. It logs `acceptance_target_lost` once and adds a separate non-violation policy event to both trace variants. `demoted_count` counts successfully rewritten passes. A rewrite failure leaves it zero and ends the run with category B, `acceptance_verdict_demotion_failed`, without verdict or transcript delivery.
+
+When a verdict ships, read the backend's `acceptance_outcome_recorded` for the effective verdict. The reported envelope may still say `passed` even when the outcome is `undecidable` or `not_validated`. Restore the expected clean build, confirm its `git_sha` on `/healthz` and rerun acceptance. See [target loss and recovery](../docs/acceptance-preview.md#if-the-target-changes-during-acceptance) for the evidence and sampling limits.
 
 #### Backend wire and gate internals
 
@@ -1638,7 +1704,7 @@ After the no-hosts and no-expectation returns and before any hook, the gate logs
 Legacy operator env vars (**deprecated**, ADR-160 D4; runner-process config for an undeclared stage; acceptenv excludes all of them from the agent env). A declared provisioner's registry variables carry the same contract, and a `target.provision` argv runs under the same hook contract without the shell:
 
 - **`FISHHAWK_ACCEPTANCE_PREVIEW_CMD`** — optional provisioning hook, run via `sh -c` in the operator's dispatch `working_dir` (falling back to the runner's cwd when none was dispatched) **before** the identity gate, with `FISHHAWK_PREVIEW_SHA` (the expected head) and `FISHHAWK_PREVIEW_TARGET_HOST` (the first declared target host) added to its env, plus the three `FISHHAWK_STAGE_*` variables for an opted-in stage (see "Per-stage environment" below). Anchoring to the dispatch checkout means a relative provision command like `scripts/dev preview` now resolves correctly from a worktree-launched MCP session — the operator's checkout carries the untracked `.env`, the runner-inherited fishhawk-mcp cwd does not (#1746). This repository's registered value is `scripts/dev preview`. A non-zero exit or timeout fails the stage pre-spawn, category C, reason `acceptance_preview_provision_failed` (exit state + output tail in the detail). After a successful provision the runner readiness-polls the probe every 2s until verified or the ready budget expires; without a provision command the gate is single-shot (3 quick attempts absorb connection blips, definitive answers gate immediately). The provisioned preview instance runs UNTRUSTED merge-candidate code, so this repository's `scripts/dev preview` hands that binary a **least-privilege** database credential — a dedicated non-superuser role that owns only the throwaway `<db>_preview` database and is denied `CONNECT` to the dev database — never the operator's superuser URL (E31.19 / #1577). An external operator wiring a custom provision command against a shared Postgres should mirror this: give the preview binary a role scoped to a throwaway database, not the admin credential.
-- **`FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD`** — optional teardown hook (same `sh -c` + env contract), run on **every** post-provision exit: on the spawn path SYNCHRONOUSLY once the agent exits and **before the first terminal egress** (trace, transcript, verdict), logging `acceptance_preview_released{outcome: ok|failed|timed_out}` — any terminal egress can settle the stage and free the shared local-acceptance slot, so the next acceptance's provision must not race this one's removal of the shared preview worktree (#4308); and via the retained defer before the stage failure returns on readiness-timeout/stale/any pre-spawn gate failure. The closure is idempotent (`sync.Once`), and because it now gates the verdict it is hard-bounded: own process group, group SIGKILL at the timeout, and a 5s `WaitDelay` so a pipe-holding grandchild cannot hold the release open. Best-effort — a teardown failure logs `acceptance_preview_teardown_failed` and never changes the stage outcome. It runs **detached from the runner's cancellation** (`context.WithoutCancel`) but still **bounded by `FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS`** (#3394): `exec.CommandContext` refuses to start on an already-done context, so a teardown bound to the runner context was refused before it forked on a cancelled stage (the SIGTERM chain from the MCP verb) and the preview leaked on exactly that path; the residual is a `SIGKILL` of the runner itself, which no defer survives — covered only when the provision hook reclaims its slot on the next provision (this repository's `scripts/dev preview` does, #1675). Nothing injects a teardown: `fishhawk_dispatch_stage(auto_preview:true)` and the host dispatcher append nothing to the runner env (#4659). The spawned runner resolves the declared registry, or this legacy pair, from the environment it inherits, so a provision command never receives a default teardown. Configuring a provision command with **no** teardown command leaks the provisioned instance; the runner emits an advisory `acceptance_preview_teardown_missing` warning on that path, naming the source's own teardown variable (`FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_TEARDOWN_CMD` for a declared provisioner, this variable otherwise). It does not block provisioning — a self-tearing-down provision command is legitimate.
+- **`FISHHAWK_ACCEPTANCE_PREVIEW_TEARDOWN_CMD`** — optional teardown hook (same `sh -c` + env contract), run on **every** post-provision exit: on the spawn path synchronously after the last attempt and target check, **before the first terminal egress** (trace, transcript, verdict), logging `acceptance_preview_released{outcome: ok|failed|timed_out}` — any terminal egress can settle the stage and free the shared local-acceptance slot, so the next acceptance's provision must not race this one's removal of the shared preview worktree (#4308); and via the retained defer before the stage failure returns on readiness-timeout/stale/any pre-spawn gate failure. The closure is idempotent (`sync.Once`), and because it now gates the verdict it is hard-bounded: own process group, group SIGKILL at the timeout, and a 5s `WaitDelay` so a pipe-holding grandchild cannot hold the release open. Best-effort — a teardown failure logs `acceptance_preview_teardown_failed` and never changes the stage outcome. It runs **detached from the runner's cancellation** (`context.WithoutCancel`) but still **bounded by `FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS`** (#3394): `exec.CommandContext` refuses to start on an already-done context, so a teardown bound to the runner context was refused before it forked on a cancelled stage (the SIGTERM chain from the MCP verb) and the preview leaked on exactly that path; the residual is a `SIGKILL` of the runner itself, which no defer survives — covered only when the provision hook reclaims its slot on the next provision (this repository's `scripts/dev preview` does, #1675). Nothing injects a teardown: `fishhawk_dispatch_stage(auto_preview:true)` and the host dispatcher append nothing to the runner env (#4659). The spawned runner resolves the declared registry, or this legacy pair, from the environment it inherits, so a provision command never receives a default teardown. Configuring a provision command with **no** teardown command leaks the provisioned instance; the runner emits an advisory `acceptance_preview_teardown_missing` warning on that path, naming the source's own teardown variable (`FISHHAWK_ACCEPTANCE_PROVISIONER_<NAME>_TEARDOWN_CMD` for a declared provisioner, this variable otherwise). It does not block provisioning — a self-tearing-down provision command is legitimate.
 - **`FISHHAWK_ACCEPTANCE_PREVIEW_TIMEOUT_SECS`** — provision/teardown command budget (default 300; the command typically includes a Go build).
 - **`FISHHAWK_ACCEPTANCE_PREVIEW_READY_TIMEOUT_SECS`** — post-provision readiness budget (default 60).
 
@@ -1827,13 +1893,19 @@ Beside the fix-up self-report above, EVERY implement pass kind (initial, decompo
 
 ## Replayable scenario corpus (E72.4 / [#3328](https://github.com/kuhlman-labs/fishhawk/issues/3328))
 
-The acceptance stage replays previously recorded scenarios (`acceptance/scenarios/**`) FIRST against each new preview head, then records this pass's drivable passes and merges approved retirements into `acceptance/scenarios/retired.yaml`, committing ONLY that directory onto the run branch after the verdict ships. Knobs (runner-process env, never agent env): `FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS` (default 25, `0` disables) and `FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS` (default 600). A served retirement that cannot be persisted is reported as `acceptance_scenario_retirement_dropped` on every exit path after the prompt fetch. Contract: `runner/cmd/fishhawk-runner/README.md` § "Replayable scenario corpus"; operator view: `docs/acceptance-preview.md`.
+The acceptance stage replays previously recorded scenarios (`acceptance/scenarios/**`) FIRST against each new preview head, then records only drivable passes that survive the target check and merges approved retirements into `acceptance/scenarios/retired.yaml`, committing ONLY that directory onto the run branch after the verdict ships. Knobs (runner-process env, never agent env): `FISHHAWK_ACCEPTANCE_REPLAY_MAX_SCENARIOS` (default 25, `0` disables) and `FISHHAWK_ACCEPTANCE_REPLAY_TIME_CAP_SECS` (default 600). A served retirement that cannot be persisted is reported as `acceptance_scenario_retirement_dropped` on every exit path after the prompt fetch. Contract: `runner/cmd/fishhawk-runner/README.md` § "Replayable scenario corpus"; operator view: `docs/acceptance-preview.md`.
 
 ## Zero-re-run resumes (#1231 exempt, #2169 PR-open, E45.86 / [#3621](https://github.com/kuhlman-labs/fishhawk/issues/3621) push-failure)
 
 Three recoveries reach the pre-agent short-circuit and open the PR from a commit the stage already produced, so no agent is re-invoked. The newest, the PUSH-FAILURE resume, covers the case where `CommitAndPush` made the gate-verified commit and only the transport failed: the commit exists on the runner's disk and NOT on the remote, so the resume PUBLISHES it (non-clobber ancestry check, `gitops.PushCommittedBranch`) and then opens the PR. It rides a BIDIRECTIONAL capability handshake — `X-Fishhawk-Runner-Capabilities` outbound (a current runner sends `push-resume,merge-candidate-verify,child-push-resume,reverify-resume,review-obligation-resume,merge-candidate-train-verify,stage-environment`, the build-time set, and appends `spec-provisioner` only when launched with `FISHHAWK_RUNNER_SPEC_PROVISIONERS=1`, a launch-time choice described in "Spec-declared provisioner" above; `child-push-resume`, E55.16 / #3916, is what lets the backend serve a decomposition child its push resume, which publishes the slice branch and never opens a PR; `reverify-resume`, #4190, is what lets it serve the verify-failure resume described next), `supports_push_resume` inbound — and its checkpoint is recorded under its OWN `push_resume_checkpoint` audit category so a REVERTED backend can never read a never-pushed commit as a `pr_open` checkpoint. A refusal is a NAMED token (permanent tokens discard and audit the verified tree; transient ones re-arm). Long-form contract, the five arming preconditions, the four consume guards and both skew directions: `runner/cmd/fishhawk-runner/README.md` § "Push-failure resume".
 
-A fourth, the VERIFY-FAILURE resume (#4190, `held_commit_resume_kind:"reverify"`), reaches the same early return but is not zero-work: a committed-tree verify gate that turned a successful agent pass into a failure pins the gate's WIP commit at `refs/fishhawk/checkpoints/<run>/<stage>-verify` and names it in the failure reason — only when that commit is the agent pass's own change (no fix-iteration or auto-format edit to the committed tree, no scope-amendment fold), since the reverify consume ships no trace for backend policy to evaluate; a category B/C gate failure on a push-gated stage now sends the `/pull-request` failure report (it used to strand the stage `running` until the reaper); and a standalone open-PR stage failing category C arms a `reverify` checkpoint. The retry re-runs the reproducible pre-push gates (#980 / #1151 / #1171, permanent category B on failure) and ONE full-form verify over that commit with no agent, then publishes a DCO-signed commit of the same tree and parent through the push-resume tail; a precheck miss (held commit absent, base mismatch, parent not on a freshly fetched base) falls back to the ordinary agent pass in the same dispatch. Long-form: `runner/cmd/fishhawk-runner/README.md` § "Verify-head pin and reverify resume".
+A fourth recovery, the **verify-failure resume** (#4190, `held_commit_resume_kind:"reverify"`), requires a recorded checkpoint. When a committed gate fails after a successful agent pass, the runner can pin the last nonempty `verify_run` head locally at `refs/fishhawk/checkpoints/<run>/<stage>-verify`. Category A names the pin in the manifest failure reason. Push-gated stages report B/C through `/pull-request`. Only a standalone open-PR stage failing C can arm reverify, with backend support, a resolved branch and an eligible pin of the original agent change.
+
+**Inspect before retry (#5596).** If a fix or auto-format changed the committed tree, the failure reason names the full SHA and ref as `inspection-only verify head`. This also preserves the last committed attempt after a scope fold, later Git failure or expired amendment wait. It excludes any later uncommitted work. The failed head can include unreviewed fix edits outside policy evaluation because the trace still describes the original agent diff. Reverify ships no new trace, so retry requires a fresh agent pass. Review and verify the edits before reuse.
+
+On the runner host, run `git show <ref>` in the local repository using `inspect_checkpoint_ref`’s `params.ref` and compare the SHA with the failure reason. A later pin for the same run and stage can replace the ref, including a previously verified head. Use `git show <earlier-sha>` for a displaced commit while Git retains it. A successful push releases the ref. Discarding the repository loses this recovery path.
+
+With a recorded reverify checkpoint, the retry re-runs the reproducible pre-push gates (#980 / #1151 / #1171, permanent category B on failure) and ONE full-form verify over that commit with no agent, then publishes a DCO-signed commit of the same tree and parent through the push-resume tail; a precheck miss (held commit absent, base mismatch, parent not on a freshly fetched base) falls back to the ordinary agent pass in the same dispatch. Long-form: `runner/cmd/fishhawk-runner/README.md` § "Verify-head pin and reverify resume".
 
 ## Releases
 

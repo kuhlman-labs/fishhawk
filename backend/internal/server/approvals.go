@@ -1960,7 +1960,9 @@ func (s *Server) checkApprovalPredicates(w http.ResponseWriter, r *http.Request,
 	var membersRes *predicateResolution
 	if membersGuarded {
 		principal := s.approvalPrincipal(r.Context(), stage, subject, delegated)
-		listed := identity.SubjectListed(effective.members, principal, forge)
+		listed := s.evaluateApprover(r.Context(), forge, repo, principal, approverInput{
+			escalatedApprovals: effective, Legs: approverMembers,
+		}).Admitted()
 		membersRes = &predicateResolution{MembersPrincipal: principal, MembersListed: &listed}
 		credentialBound := principal == subject // the principal IS the presenting credential's own subject
 		if credentialBound {
@@ -2019,7 +2021,10 @@ func (s *Server) checkApprovalPredicates(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
-	outcome, resolution, predicate := s.resolvePredicates(r.Context(), forge, repo, subject, effective)
+	evaluation := s.evaluateApprover(r.Context(), forge, repo, subject, approverInput{
+		escalatedApprovals: effective, Legs: approverPredicates,
+	})
+	outcome, resolution, predicate := outcomeForVerdict(evaluation.Verdict), evaluation.Resolution, evaluation.Leg
 	if membersRes != nil && resolution != nil {
 		resolution.MembersPrincipal = membersRes.MembersPrincipal
 		resolution.MembersListed = membersRes.MembersListed
