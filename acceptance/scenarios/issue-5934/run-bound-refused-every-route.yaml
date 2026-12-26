@@ -1,0 +1,14 @@
+id: scenario:issue-5934/run-bound-refused-every-route
+statement: A run-bound (mcp:run:*) token is refused 403 captain_request_identity_refused on all six captain-request routes, and each refusal appears as a captain_request_refused audit row naming refused_actor run_token.
+verify_hint: 'HTTP: call each route with an mcp:run token; then GET /v0/audit?category=captain_request_refused with a human bearer.'
+steps: 'POST http://localhost:8090/v0/dev/fixtures {"scenario":"trace-upload-target"} and read runs.target-run.run_id as R. POST /v0/runs/R/signing-key {} and take private_key. POST /v0/dev/sign with body {} and header X-Fishhawk-Dev-Private-Key: <private_key>, and take signature. POST /v0/runs/R/mcp-token with body {} and header X-Fishhawk-Signature: <signature>, and take token (subject mcp:run:R). Record the item ids of GET /v0/audit?category=captain_request_refused&limit=200. With Authorization: Bearer <token> send: POST /v0/captain-requests {"repository":"kuhlman-labs/fishhawk","kind":"decision","question":"zebra-quartz-81?","options":[{"label":"A","text":"x"},{"label":"B","text":"y"}]}; GET /v0/captain-requests; GET /v0/captain-requests/D1?repository=kuhlman-labs/fishhawk; POST /v0/captain-requests/D1/answer?repository=kuhlman-labs/fishhawk {"text":"zebra-quartz-81"}; POST the same path with /withdraw and with /dismiss, each with {"reason":"moot","note":"n"}. Read GET /v0/audit?category=captain_request_refused&limit=200 again without a bearer and compare.'
+assertions:
+    expected: 403 captain_request_identity_refused on all six routes and one captain_request_refused row naming run_token per refusal.
+    observed_at_record: All six calls returned 403 captain_request_identity_refused with details.refused_actor run_token. Exactly six new captain_request_refused rows appeared, one per verb (raise, list, read, answer, withdraw, dismiss), each with actor_kind agent, actor_subject mcp:run:R and payload refused_actor run_token, code, method and verb only. No other captain_request_* row was written and the submitted text appears nowhere in the audit feed.
+    repro_handle: 'curl -H ''Authorization: Bearer <mcp:run token>'' http://localhost:8090/v0/captain-requests; curl ''http://localhost:8090/v0/audit?category=captain_request_refused'''
+origin:
+    issue: 5934
+    pr: 6481
+    run_id: 95252da9-0923-4afe-bbc0-051d41fc818f
+    head_sha: a0ca57086beee6c90b426c0fb887db40fea0434d
+    recorded_at: 2026-12-24T17:53:49Z

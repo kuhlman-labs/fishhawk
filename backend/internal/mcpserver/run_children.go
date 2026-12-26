@@ -76,11 +76,11 @@ type ChildResult struct {
 	RunID      string `json:"run_id"`
 	StageID    string `json:"stage_id,omitempty"`
 	Dispatched bool   `json:"dispatched" jsonschema:"true when this call forked a detached runner for the child's implement stage; false when no runner was spawned this call — it was already in-flight/terminal at discovery, it is queued for a local concurrency slot (queued:true, not a failure), the host-dispatch marker failed closed or refused, the per-invocation dispatch budget was exhausted, or the spawn itself failed"`
-	StageState string `json:"stage_state,omitempty" jsonschema:"the child implement stage's state as read at discovery (or echoed by the host-dispatch marker); NOT a post-run state — the runner is still running when this call returns"`
+	StageState string `json:"stage_state,omitempty" jsonschema:"the child implement stage's state as read at discovery (or echoed by the host-dispatch marker); a snapshot only. Check fishhawk_get_run_status for current state and verify ownership independently"`
 	LogPath    string `json:"log_path,omitempty" jsonschema:"the detached runner's log file on the MCP server's host; present only for a child this call spawned"`
 	// Queued and ConcurrencySlot report a child queued for a local
 	// concurrency slot (#3969 / ADR-094 D1).
-	Queued          bool              `json:"queued,omitempty" jsonschema:"true when the child's implement stage is QUEUED for a local concurrency slot with a live slot waiter: this call's host-dispatch marker answered 409 concurrency_slot_queued and this session's waiter was started (or found already waiting), or discovery read the stage queued with waiter_live true. NOT a failure: NO runner was spawned yet, and the waiter spawns the child DETACHED exactly once on admission, against the ADMITTING marker response's base_branch. It counts against the per-invocation dispatch budget like a dispatched child"`
+	Queued          bool              `json:"queued,omitempty" jsonschema:"true when the child's implement stage is QUEUED for a local concurrency slot with a live slot waiter: this call's host-dispatch marker answered 409 concurrency_slot_queued and this session's waiter was started (or found already waiting), or discovery read the stage queued with waiter_live true. NOT a failure: NO runner was spawned yet, and the waiter can spawn the child DETACHED on admission, against the ADMITTING marker response's base_branch. It counts against the per-invocation dispatch budget like a dispatched child"`
 	ConcurrencySlot *StageConcurrency `json:"concurrency_slot,omitempty" jsonschema:"present when queued: the queue block (status awaiting_concurrency_slot, group, limit, position, holders) and, for a child queued by THIS call, waiter (started or already_waiting)"`
 	Warnings        []string          `json:"warnings,omitempty"`
 }
@@ -92,7 +92,7 @@ type RunChildrenOutput struct {
 	Children        []ChildResult `json:"children" jsonschema:"one entry per discovered child, in plan_decomposed order"`
 	DispatchedCount int           `json:"dispatched_count" jsonschema:"how many children this call actually spawned"`
 	// QueuedCount counts the children reported queued:true.
-	QueuedCount int `json:"queued_count,omitempty" jsonschema:"how many children are queued for a local concurrency slot with a live slot waiter (queued:true): queued by this call, or read queued at discovery. Their waiters spawn them on admission; wait with fishhawk_await_children, which does not announce a queued child with a live waiter as dispatchable"`
+	QueuedCount int `json:"queued_count,omitempty" jsonschema:"how many children are queued for a local concurrency slot with a live slot waiter (queued:true): queued by this call, or read queued at discovery. Their waiters can launch them on admission. Wait with fishhawk_await_children, which does not announce a queued child with a live waiter as dispatchable"`
 	// EffectiveCap is a PER-INVOCATION DISPATCH BUDGET, not a live-runner
 	// bound. See runChildrenCapDisclosure.
 	EffectiveCap int `json:"effective_cap" jsonschema:"the PER-INVOCATION dispatch budget this call ran under (0 == unlimited). It bounds how many children THIS call spawned against a point-in-time in-flight snapshot; it does NOT bound the number of live detached runners for the parent — two concurrent invocations can each spend a full budget against the same snapshot"`
@@ -161,24 +161,32 @@ Each child provisions its OWN isolated per-child git worktree
 already own distinct per-slice sole-writer branches — never race a shared
 checkout and the operator's tracked tree stays untouched. Children spawned here
 are registered in the detached-runner registry, so fishhawk_cancel_run reaps
-them.
+them on an explicit override in this process. Never cancel a child as
+recovery because cancellation prevents consolidation.
 
 A per-child dispatch problem is DATA, not a tool error: every discovered child
 surfaces in children[] with dispatched, stage_state, log_path and any warning.
 Re-invocation is idempotent — only children whose implement stage is
 pending|awaiting_host_dispatch are dispatched; in-flight and terminal children
-are reported as-is and left untouched.
+are reported as-is and left untouched. Only transitioned=true admits an
+immediate launch. A false marker never proves a runner started. ` + hostDispatchInspection + `
+Inspect children SEQUENTIALLY. Never cancel siblings as recovery. A submitted
+failure report need not change the stage or release a slot. Only an eligible
+category C failure warrants fishhawk_retry_stage after compensation.
+` + retryHandoffGuidance + `
 
 A child the host-dispatch marker QUEUES for a local concurrency slot (409
 concurrency_slot_queued, #3969) is NOT a failure: it is reported queued:true
 with its concurrency_slot block, and NO runner is spawned this call. This
-session's slot waiter re-POSTs the marker and spawns the child DETACHED exactly
-once on admission, against the ADMITTING response's base_branch (the server
-stays the authority on the per-wave re-base), re-resolving the runner binary
-and the token at that moment. queued_count counts them. fishhawk_await_children
+session's slot waiter re-POSTs the marker. On a successful grant and launch,
+it spawns the child DETACHED exactly once on admission, against the ADMITTING
+response's base_branch (the server stays the authority on the per-wave re-base),
+re-resolving the runner binary and token at admission. A confirmation error,
+failed preparation or Start error can leave a held slot without a launch.
+queued_count counts them. fishhawk_await_children
 does not announce a queued child with a live waiter as dispatchable; if the
-waiter dies (waiter_live false) it is announced again, and re-invoking
-re-queues it.
+waiter stops refreshing (waiter_live false) it can be announced again.
+Verify the park and ownership before re-invoking.
 
 effective_cap is a PER-INVOCATION DISPATCH BUDGET over a point-in-time snapshot
 of in-flight children (0 means unlimited). A child queued for a concurrency slot
@@ -189,7 +197,7 @@ NOT bound the number of live detached runners for this parent: two concurrent
 invocations can each spend a full budget against the same snapshot. The
 per-stage host-dispatch CAS prevents them double-spawning the SAME child, but
 the loser proceeds to a different one. Children left undispatched by the budget
-are named in a warning; re-invoke once slots free.
+are named in a warning. Check eligibility again once slots free.
 
 Requires the fishhawk-runner binary to resolve on the MCP server's host,
 exactly like fishhawk_run_stage.
@@ -230,7 +238,7 @@ type childDispatch struct {
 // advanced to 'running' but its implement STAGE left at
 // pending/awaiting_host_dispatch for a host dispatch, so keying on the run state
 // skipped every such child as in-flight (#1237). Post-#1912 'dispatched' means a
-// spawn attempt EXISTS — a runner is in flight — so a 'dispatched' child is
+// dispatch was recorded. Even without proof of a start, the child is
 // deliberately NOT dispatchable here: re-spawning would double-drive it. running
 // / terminal stages are likewise genuinely executing or done and left untouched.
 // This mirrors the next_actions implement_pending arm (which routes
@@ -241,11 +249,8 @@ func implementStageDispatchable(state string) bool {
 	return state == "pending" || state == "awaiting_host_dispatch"
 }
 
-// implementStageInFlight reports whether a discovered child's implement stage
-// already has a runner in flight — the population the per-invocation dispatch
-// budget debits against. Deliberately the exact complement of the dispatchable
-// and terminal sets on the states a fan-out child can be read in: a terminal
-// child consumes no budget because no runner is live for it.
+// implementStageInFlight counts recorded attempts against the dispatch
+// budget. The state does not prove that a runner is live.
 func implementStageInFlight(state string) bool {
 	return state == "dispatched" || state == "running"
 }
@@ -361,7 +366,7 @@ func (r *runResolver) runChildren(ctx context.Context, _ *mcp.CallToolRequest, i
 	// report in-flight (dispatched|running) and terminal children as-is. Keying on
 	// the stage state — not the run state — is what makes a local decomposed child
 	// (run='running', stage=pending/awaiting_host_dispatch after RuleChildrenDispatch)
-	// dispatchable here (#1237); a 'dispatched' child already has a runner in flight
+	// dispatchable here (#1237); a 'dispatched' child may have work in flight
 	// (#1912). Reading state fresh per call (not from the audit snapshot) is what
 	// makes re-invocation idempotent.
 	dispatches := make([]childDispatch, 0, len(pd.ChildRunIDs))
@@ -440,7 +445,7 @@ func (r *runResolver) runChildren(ctx context.Context, _ *mcp.CallToolRequest, i
 	}
 	if len(deferred) > 0 {
 		warnings = append(warnings, fmt.Sprintf(
-			"per-invocation dispatch budget (effective_cap %d minus %d already in flight, counting children queued for a concurrency slot with a live waiter) exhausted; %d dispatchable child(ren) NOT spawned this call: %s. Re-invoke fishhawk_run_children once slots free (fishhawk_await_children releases with children_dispatchable). Note: %s.",
+			"per-invocation dispatch budget (effective_cap %d minus %d already in flight, counting children queued for a concurrency slot with a live waiter) exhausted; %d dispatchable child(ren) NOT spawned this call: %s. Re-invoke fishhawk_run_children once slots free and eligible parks are confirmed (fishhawk_await_children releases with children_dispatchable). Note: %s.",
 			concurrencyCap, inFlight, len(deferred), strings.Join(deferred, ", "), runChildrenCapDisclosure))
 	}
 
@@ -492,7 +497,7 @@ func (r *runResolver) runChildren(ctx context.Context, _ *mcp.CallToolRequest, i
 	// success. Surface it. This is a WARNING, not a tool error: a concurrent
 	// run_children/drive_run invocation can legitimately own the in-flight
 	// children, and run_children has no host-process view for children it did not
-	// spawn — so the guidance is conditional on no live runner.
+	// spawn — so inspect ownership before considering recovery.
 	if out.DispatchedCount == 0 {
 		var stuck []string
 		for _, c := range out.Children {
@@ -502,7 +507,9 @@ func (r *runResolver) runChildren(ctx context.Context, _ *mcp.CallToolRequest, i
 		}
 		if len(stuck) > 0 {
 			out.Warnings = append(out.Warnings, fmt.Sprintf(
-				"dispatched_count=0 but %d child implement stage(s) read 'dispatched' (%s) and were treated as in-flight; if NO runner process is actually live for them (a legacy pre-#1980 park, not a concurrent run_children/drive_run invocation), recover by running fishhawk_dispatch_stage per child SEQUENTIALLY — concurrent manual dispatches share the parent lineage worktree and race the lineage lock",
+				"dispatched_count=0 but %d child implement stage(s) read 'dispatched' (%s). A legacy park and an active dispatch can look identical. "+
+					"Inspect children SEQUENTIALLY. Never cancel siblings. "+hostDispatchInspection+
+					" Use fishhawk_run_children on the parent only for fresh eligible local parks without competing work.",
 				len(stuck), strings.Join(stuck, ", ")))
 		}
 	}
@@ -549,15 +556,8 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 		return res
 	}
 
-	// (#1912) Mark the host spawn BEFORE spawning, exactly as
-	// fishhawk_run_stage / fishhawk_dispatch_stage do: the endpoint CAS-flips
-	// {pending, awaiting_host_dispatch} → dispatched so 'dispatched'
-	// unambiguously means a spawn attempt exists at spawn time. UNLIKE the
-	// single-stage verbs, run_children keys the spawn on the marker's
-	// transitioned signal: only transitioned:true (THIS call won the CAS)
-	// proceeds. FAIL CLOSED on any marker error but one: a 409
-	// concurrency_slot_queued (#3969 / ADR-094 D1) queued the child for a
-	// local concurrency slot, which is not a failure.
+	// As with the single-stage verbs, only transitioned:true admits
+	// an ordinary spawn. Handle 409 concurrency_slot_queued separately (#3969 / ADR-094 D1).
 	hdr, hderr := r.api.HostDispatchStage(ctx, childUUID, stageUUID)
 	if q, queued := asConcurrencySlotQueued(hderr); queued {
 		// A queued 409 can carry the marker's capacity_warning (ADR-094 A5).
@@ -577,16 +577,14 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 			return res
 		}
 		res.Warnings = append(res.Warnings, fmt.Sprintf(
-			"host-dispatch marker failed; NOT spawning (fail-closed): %v", hderr))
+			"host-dispatch marker failed; NOT spawning (fail-closed): %v. Admission may have committed. "+hostDispatchInspection, hderr))
 		return res
 	}
 	res.Warnings = appendCapacityWarning(res.Warnings, hdr.CapacityWarning, r.api.capacityWarningHost())
 	if !hdr.Transitioned {
-		// Idempotent already-'dispatched' no-op: a concurrent invocation won the
-		// CAS and a runner is already in flight. Do NOT spawn a second one (the
-		// #1912 double-spawn).
+		// The winner may not have launched. Leave its attempt alone.
 		res.StageState = hdr.StageState
-		res.Warnings = append(res.Warnings, "host-dispatch marker was a no-op (already 'dispatched' by a concurrent run_children/drive_run invocation; a runner is already in flight); NOT spawning to avoid a double-spawn")
+		res.Warnings = append(res.Warnings, "host-dispatch marker was a no-op. NOT spawning to avoid a double-spawn. "+hostDispatchInspection)
 		return res
 	}
 	if hdr.StageState != "" {
@@ -613,16 +611,7 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 		return res
 	}
 
-	// THE SPAWN-ERROR COMPENSATION (#2363). The host-dispatch CAS committed
-	// BEFORE the spawn (the #1912 fail-closed ordering, deliberately unchanged),
-	// so the stage is 'dispatched' right now. Nothing recovers it on its own:
-	// the reaper goroutine that handles a non-zero exit (#1747) and a zero-exit
-	// strand (#2630) starts only AFTER detachedRunners.startAndRegister
-	// succeeds, so a FAILED spawn has no reaper at all. Left uncompensated the
-	// stage sits 'dispatched' forever, every later invocation reads
-	// Transitioned:false and treats it as already-dispatched, and the child can
-	// never be retried — the permanent-strand class #2630 exists to remove.
-	//
+	// No reaper starts on a failed spawn. The admission may still hold a slot.
 	// BRANCH 1 — the cancel-refused spawn. errRunCancelledBeforeSpawn means a
 	// cancel for this run already landed and the registry refused the fork.
 	// Failing the stage would relabel a cancelled run as failed, and the cancel
@@ -633,51 +622,21 @@ func (r *runResolver) dispatchOneChild(ctx context.Context, p dispatchChildParam
 		return res
 	}
 
-	// BRANCH 2 — any other spawn error (missing/unexecutable runner binary, a
-	// fork failure, a log-file open failure). Invoke the SAME report closure the
-	// reaper would have used. This is authorized by construction and needs no
-	// new endpoint: reapProtectedParkStates (backend/internal/server/reap_failure.go)
-	// is a CLOSED allow-list of five PARK states the reap handler must never
-	// collapse, and 'dispatched' is deliberately NOT among them (the handler also
-	// refuses a terminal stage, so the endpoint's reap authority spans {pending,
-	// dispatched, running}) — and the stage is 'dispatched' at exactly this point,
-	// which is not a protected park. The stage lands failed/category-C, the retryable
-	// infrastructure class, which fishhawk_retry_stage recovers: for a
-	// runner_kind local run it parks the stage back at awaiting_host_dispatch,
-	// a state implementStageDispatchable admits, so a SUBSEQUENT
-	// fishhawk_run_children re-spawns the child.
-	// Report-BEFORE-claim ordering (#2695 item 4): call report FIRST and let its
-	// OUTCOME decide the single warning, so the disclosure never contradicts
-	// itself. A success and a failure are mutually exclusive branches — exactly
-	// one warning is appended — instead of an unconditional success claim followed
-	// by a possible "…that report ALSO failed" retraction.
+	// Report before choosing the single warning (#2695). The closure
+	// discards transitioned and stage_state, so even a successful request
+	// cannot tell us whether the stage failed or the slot was released.
 	rerr := report(ctx, "C", "runner_spawn_failed", spawnErr.Error(), 0)
 	if rerr == nil {
-		// The report SUCCEEDED: the stage lands failed/category-C, the retryable
-		// infrastructure class fishhawk_retry_stage recovers (for a local run it
-		// parks the stage back at awaiting_host_dispatch, which
-		// implementStageDispatchable admits, so a SUBSEQUENT fishhawk_run_children
-		// re-spawns the child). Only now is the claim TRUE.
 		res.Warnings = append(res.Warnings, fmt.Sprintf(
-			"spawn failed after the host-dispatch marker had already flipped the stage to 'dispatched': %v. Reported it as a category-C stage failure so the stage is retryable; recover with fishhawk_retry_stage (which parks a local child back at awaiting_host_dispatch) then re-invoke fishhawk_run_children.", spawnErr))
+			"Child run %s stage %s spawn failed after dispatch (%v). Submitted a category-C failure report. "+hostDispatchInspection+
+				" Verify the outcome. Follow a restored review gate. Only for a confirmed eligible category C failure consider fishhawk_retry_stage. "+retryHandoffGuidance,
+			d.runID, d.stageID, spawnErr))
 		return res
 	}
-	// The report FAILED: a single self-contained strand disclosure, with NO
-	// preceding success claim to contradict. The stage is genuinely STRANDED in
-	// 'dispatched' with no runner and no reaper. fishhawk_retry_stage does NOT
-	// clear it: run.RetryStage admits ONLY a stage in state 'failed'
-	// (backend/internal/run — a non-failed stage is refused ErrRetryNotApplicable),
-	// so a 'dispatched' stage is out of its reach. The verb that actually clears it
-	// is the reap-failure REST endpoint this compensation just failed to reach —
-	// POST /v0/runs/{run_id}/stages/{stage_id}/reap-failure with category C — whose
-	// authority IS {dispatched, running}; once that lands the stage is 'failed' and
-	// fishhawk_retry_stage becomes applicable. Since #2689 that endpoint HAS an MCP
-	// verb — fishhawk_reap_stage — so the warning prescribes the verb and keeps the
-	// literal endpoint only as the fallback for a client that has not picked it up
-	// yet.
 	res.Warnings = append(res.Warnings, fmt.Sprintf(
-		"spawn failed after the host-dispatch marker had already flipped the stage to 'dispatched' (%v), and the category-C failure report meant to make it retryable ALSO failed (%v), so this child's implement stage is STRANDED in 'dispatched' with no runner and no reaper. fishhawk_retry_stage will NOT clear it — it admits only a 'failed' stage. Recover with fishhawk_reap_stage(run_id:%q, stage_id:%q, category:\"C\"), then fishhawk_retry_stage, then re-invoke fishhawk_run_children. (Fallback for a client without that verb: POST %s/v0/runs/%s/stages/%s/reap-failure with {\"category\":\"C\",\"reason\":\"runner_spawn_failed\"}.)",
-		spawnErr, rerr, d.runID, d.stageID, r.api.baseURL, d.runID, d.stageID))
+		"Child run %s stage %s spawn failed after dispatch (%v) and reap-failure reporting failed (%v). The stage may be STRANDED. "+reapInspection+
+			" fishhawk_retry_stage will NOT clear it while dispatched. Retry only a confirmed eligible category C failure. "+retryHandoffGuidance,
+		d.runID, d.stageID, spawnErr, rerr))
 	return res
 }
 
@@ -727,8 +686,8 @@ func (r *runResolver) childSpawnInputs(p dispatchChildParams, agent string, hdr 
 // spawnRunnerStageDetachedFn, captured here synchronously, and its prepare
 // rebuilds the spawn inputs from the ADMITTING response, so a dependent child
 // spawns against the base_branch the server returns when it admits the
-// stage. A prepare or spawn failure after admission is reported category C
-// by the waiter, releasing the slot.
+// stage. After a prepare or spawn failure the waiter attempts a conditional
+// category C report. Check the stage and slot to verify release.
 func (r *runResolver) queueChildForSlot(p dispatchChildParams, agent string, childUUID, stageUUID uuid.UUID, q *concurrencySlotQueuedError, res *ChildResult) *ChildResult {
 	prepare := func(admit *HostDispatchResult) (slotSpawnInputs, error) {
 		return r.childSpawnInputs(p, agent, admit)

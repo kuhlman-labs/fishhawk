@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -104,6 +106,31 @@ func newAwaitResolver(t *testing.T) (*fakeBackend, *runResolver) {
 	return fb, r
 }
 
+type awaitChildrenTransport struct {
+	handler http.Handler
+}
+
+func (tr awaitChildrenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	recorder := httptest.NewRecorder()
+	tr.handler.ServeHTTP(recorder, req)
+	return recorder.Result(), nil
+}
+
+func withVirtualAwaitResolver(t *testing.T, test func(*testing.T, *fakeBackend, *runResolver)) {
+	t.Helper()
+	// The outer test owns server cleanup. Requests inside the bubble use the
+	// fake backend's HTTP handler directly so no socket I/O blocks virtual time.
+	fb, srv := newFakeBackend(t)
+	synctest.Test(t, func(t *testing.T) {
+		r := newResolver(srv, nil)
+		r.api.http.Transport = awaitChildrenTransport{handler: srv.Config.Handler}
+		// Poll at 240s and 480s for the default wait. Short waits can only
+		// release from the initial evaluation because their deadline comes first.
+		r.reviewPollInterval = 4 * time.Minute
+		test(t, fb, r)
+	})
+}
+
 func awaitIn(parent uuid.UUID) AwaitChildrenInput {
 	return AwaitChildrenInput{RunID: parent.String(), TimeoutSeconds: 2}
 }
@@ -115,31 +142,33 @@ func awaitIn(parent uuid.UUID) AwaitChildrenInput {
 // the call is armed must release on the FIRST poll — a transition-keyed release
 // would wait forever for a change that already happened.
 func TestAwaitChildren_DispatchableReleasesOnFirstPoll(t *testing.T) {
-	fb, r := newAwaitResolver(t)
-	parent, a := uuid.New(), uuid.New()
-	seedChildWithSlice(fb, a, "pending", "awaiting_host_dispatch", 0, nil)
-	seedPlanDecomposed(fb, parent, []string{a.String()}, 0)
+	withVirtualAwaitResolver(t, func(t *testing.T, fb *fakeBackend, r *runResolver) {
+		parent, a := uuid.New(), uuid.New()
+		seedChildWithSlice(fb, a, "pending", "awaiting_host_dispatch", 0, nil)
+		seedPlanDecomposed(fb, parent, []string{a.String()}, 0)
 
-	start := time.Now()
-	_, out, err := r.awaitChildren(context.Background(), nil, awaitIn(parent))
-	if err != nil {
-		t.Fatalf("awaitChildren: %v", err)
-	}
-	if out.Status != "children_dispatchable" {
-		t.Fatalf("status = %q, want children_dispatchable", out.Status)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("released after %v — the first-poll evaluation did not fire", elapsed)
-	}
-	if len(out.DispatchableChildRunIDs) != 1 || out.DispatchableChildRunIDs[0] != a.String() {
-		t.Errorf("dispatchable = %v, want [%s]", out.DispatchableChildRunIDs, a)
-	}
-	if out.NextStep == nil || out.NextStep.Action != "fishhawk_run_children" {
-		t.Errorf("next_step = %+v, want fishhawk_run_children", out.NextStep)
-	}
-	if out.Children == nil {
-		t.Error("release carried no ChildrenStatus snapshot")
-	}
+		start := time.Now()
+		_, out, err := r.awaitChildren(t.Context(), nil, awaitIn(parent))
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("awaitChildren: %v", err)
+		}
+		if out.Status != "children_dispatchable" {
+			t.Fatalf("status = %q, want children_dispatchable", out.Status)
+		}
+		if elapsed != 0 {
+			t.Errorf("virtual elapsed time = %v, want 0s for the first-poll release", elapsed)
+		}
+		if len(out.DispatchableChildRunIDs) != 1 || out.DispatchableChildRunIDs[0] != a.String() {
+			t.Errorf("dispatchable = %v, want [%s]", out.DispatchableChildRunIDs, a)
+		}
+		if out.NextStep == nil || out.NextStep.Action != "fishhawk_run_children" {
+			t.Errorf("next_step = %+v, want fishhawk_run_children", out.NextStep)
+		}
+		if out.Children == nil {
+			t.Error("release carried no ChildrenStatus snapshot")
+		}
+	})
 }
 
 // TestAwaitChildren_SucceededButNotCoveredDoesNotRelease is the load-bearing
@@ -431,41 +460,33 @@ func TestClampAwaitChildrenTimeout(t *testing.T) {
 	}
 }
 
-// TestAwaitChildren_OmittedTimeoutDefaultsTo600s is the BEHAVIORAL wiring test:
-// with timeout_seconds OMITTED against a parent that can never release, the
-// resolved timeout the message interpolates must be the 600s default. A wiring
-// regression that left the shared 360s clampAwaitTimeoutHeartbeat in place would
-// interpolate 360 and redden here — the done-means test for a default-VALUE change
-// compilation cannot enforce. The caller ctx is cancelled after a few poll
-// intervals to force the timeout path deterministically.
+// TestAwaitChildren_OmittedTimeoutDefaultsTo600s checks the displayed default
+// and the full virtual wait when timeout_seconds is omitted.
 func TestAwaitChildren_OmittedTimeoutDefaultsTo600s(t *testing.T) {
-	// Sequential (#5817): a 30ms timer cancels the caller context, which must land after the fast-path read.
-	fb, r := newAwaitResolver(t)
-	parent, a := uuid.New(), uuid.New()
-	// running: not dispatchable, not terminal, no amendment → never releases.
-	seedChildWithSlice(fb, a, "running", "running", 0, nil)
-	seedPlanDecomposed(fb, parent, []string{a.String()}, 0)
+	withVirtualAwaitResolver(t, func(t *testing.T, fb *fakeBackend, r *runResolver) {
+		parent, a := uuid.New(), uuid.New()
+		seedChildWithSlice(fb, a, "running", "running", 0, nil)
+		seedPlanDecomposed(fb, parent, []string{a.String()}, 0)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		cancel()
-	}()
-
-	in := AwaitChildrenInput{RunID: parent.String()} // timeout_seconds OMITTED
-	_, out, err := r.awaitChildren(ctx, nil, in)
-	if err != nil {
-		t.Fatalf("awaitChildren: %v", err)
-	}
-	if out.Status != "timeout" {
-		t.Fatalf("status = %q, want timeout", out.Status)
-	}
-	if !strings.Contains(out.Message, "600s") {
-		t.Errorf("timeout message = %q, want it to name the 600s default (a 360s-clamp wiring regression reddens here)", out.Message)
-	}
-	if out.TimeoutCapSeconds != 600 {
-		t.Errorf("timeout_cap_seconds = %d, want 600", out.TimeoutCapSeconds)
-	}
+		start := time.Now()
+		_, out, err := r.awaitChildren(t.Context(), nil, AwaitChildrenInput{RunID: parent.String()})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("awaitChildren: %v", err)
+		}
+		if out.Status != "timeout" {
+			t.Fatalf("status = %q, want timeout", out.Status)
+		}
+		if !strings.Contains(out.Message, "within 600s") {
+			t.Errorf("timeout message = %q, want it to contain %q", out.Message, "within 600s")
+		}
+		if out.TimeoutCapSeconds != 600 {
+			t.Errorf("timeout_cap_seconds = %d, want 600", out.TimeoutCapSeconds)
+		}
+		if elapsed != 600*time.Second {
+			t.Errorf("virtual elapsed time = %v, want 600s", elapsed)
+		}
+	})
 }
 
 // --- item 1 (#2695): the fan-in marker beyond the first audit page ---
@@ -1722,55 +1743,58 @@ func setChildImplementFailure(fb *fakeBackend, childID uuid.UUID, category, reas
 // (children_dispatchable is silent) and no fan-in failure exists — so without
 // the child_failed arm the call times out.
 func TestAwaitChildren_FailedSliceBlocksUndispatchedDependents_ReleasesChildFailed(t *testing.T) {
-	fb, r := newAwaitResolver(t)
-	parent := uuid.New()
-	kids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()}
-	stage0 := seedChildWithSlice(fb, kids[0], "failed", "failed", 0, nil)
-	setChildImplementFailure(fb, kids[0], "A", "agent exited non-zero")
-	ids := []string{kids[0].String()}
-	for i := 1; i < len(kids); i++ {
-		seedChildWithSlice(fb, kids[i], "running", "awaiting_host_dispatch", i, []int{0})
-		ids = append(ids, kids[i].String())
-	}
-	seedPlanDecomposed(fb, parent, ids, 0)
+	withVirtualAwaitResolver(t, func(t *testing.T, fb *fakeBackend, r *runResolver) {
+		parent := uuid.New()
+		kids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+		stage0 := seedChildWithSlice(fb, kids[0], "failed", "failed", 0, nil)
+		setChildImplementFailure(fb, kids[0], "A", "agent exited non-zero")
+		ids := []string{kids[0].String()}
+		for i := 1; i < len(kids); i++ {
+			seedChildWithSlice(fb, kids[i], "running", "awaiting_host_dispatch", i, []int{0})
+			ids = append(ids, kids[i].String())
+		}
+		seedPlanDecomposed(fb, parent, ids, 0)
 
-	_, out, err := r.awaitChildren(context.Background(), nil, awaitIn(parent))
-	if err != nil {
-		t.Fatalf("awaitChildren: %v", err)
-	}
-	if out.Status != "child_failed" {
-		t.Fatalf("status = %q, want child_failed — a failed wave-0 slice with every dependent parked must release, not wait out the timeout", out.Status)
-	}
-	if out.WaitedSeconds >= 1 {
-		t.Errorf("waited_seconds = %v, want a fast-path release (< 1s)", out.WaitedSeconds)
-	}
-	if len(out.FailedChildRunIDs) != 1 || out.FailedChildRunIDs[0] != kids[0].String() {
-		t.Errorf("failed_child_run_ids = %v, want [%s]", out.FailedChildRunIDs, kids[0])
-	}
-	wantBlocked := ids[1:]
-	if strings.Join(out.BlockedChildRunIDs, ",") != strings.Join(wantBlocked, ",") {
-		t.Errorf("blocked_child_run_ids = %v, want %v (slice order)", out.BlockedChildRunIDs, wantBlocked)
-	}
-	if out.NextStep == nil || out.NextStep.Action != "fishhawk_retry_stage" || out.NextStep.Params["stage_id"] != stage0.String() {
-		t.Errorf("next_step = %+v, want fishhawk_retry_stage {stage_id: %s}", out.NextStep, stage0)
-	}
-	if out.Children == nil {
-		t.Fatal("release carried no ChildrenStatus snapshot")
-	}
-	var got0 *ChildStatus
-	for i := range out.Children.Children {
-		if out.Children.Children[i].RunID == kids[0].String() {
-			got0 = &out.Children.Children[i]
+		start := time.Now()
+		_, out, err := r.awaitChildren(t.Context(), nil, awaitIn(parent))
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("awaitChildren: %v", err)
 		}
-	}
-	if got0 == nil || got0.ImplementFailureCategory != "A" {
-		t.Errorf("children[slice0] = %+v, want implement_failure_category A", got0)
-	}
-	for _, want := range []string{kids[0].String(), "category A", "Do NOT cancel the dependents", "re-invoke fishhawk_await_children"} {
-		if !strings.Contains(out.Message, want) {
-			t.Errorf("message %q missing %q", out.Message, want)
+		if out.Status != "child_failed" {
+			t.Fatalf("status = %q, want child_failed — a failed wave-0 slice with every dependent parked must release, not wait out the timeout", out.Status)
 		}
-	}
+		if elapsed != 0 {
+			t.Errorf("virtual elapsed time = %v, want 0s for the first-poll release", elapsed)
+		}
+		if len(out.FailedChildRunIDs) != 1 || out.FailedChildRunIDs[0] != kids[0].String() {
+			t.Errorf("failed_child_run_ids = %v, want [%s]", out.FailedChildRunIDs, kids[0])
+		}
+		wantBlocked := ids[1:]
+		if strings.Join(out.BlockedChildRunIDs, ",") != strings.Join(wantBlocked, ",") {
+			t.Errorf("blocked_child_run_ids = %v, want %v (slice order)", out.BlockedChildRunIDs, wantBlocked)
+		}
+		if out.NextStep == nil || out.NextStep.Action != "fishhawk_retry_stage" || out.NextStep.Params["stage_id"] != stage0.String() {
+			t.Errorf("next_step = %+v, want fishhawk_retry_stage {stage_id: %s}", out.NextStep, stage0)
+		}
+		if out.Children == nil {
+			t.Fatal("release carried no ChildrenStatus snapshot")
+		}
+		var got0 *ChildStatus
+		for i := range out.Children.Children {
+			if out.Children.Children[i].RunID == kids[0].String() {
+				got0 = &out.Children.Children[i]
+			}
+		}
+		if got0 == nil || got0.ImplementFailureCategory != "A" {
+			t.Errorf("children[slice0] = %+v, want implement_failure_category A", got0)
+		}
+		for _, want := range []string{kids[0].String(), "category A", "Do NOT cancel the dependents", "re-invoke fishhawk_await_children"} {
+			if !strings.Contains(out.Message, want) {
+				t.Errorf("message %q missing %q", out.Message, want)
+			}
+		}
+	})
 }
 
 // TestAwaitChildren_FailedSliceWithInFlightIndependentSiblingWaits (approval

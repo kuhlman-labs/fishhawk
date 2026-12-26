@@ -80,25 +80,81 @@ export FISHHAWK_DEV_HOST_DISPATCH=0
 unset FISHHAWK_HOST_DISPATCH_MAX_IN_FLIGHT FISHHAWK_HOST_DISPATCH_PER_TICK_CAP FISHHAWK_HOST_DISPATCH_DAILY_CAP FISHHAWK_HOST_CAPACITY FISHHAWK_HOST_IMPLEMENT_LIMIT FISHHAWKD_DEFAULT_HOST_CAPACITY FISHHAWK_HOST_GROUP_LIMITS FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS
 
 # A high port with no LISTEN socket, for the port-preflight fixtures (#965,
-# E69.6 / #2917). Prints nothing when it cannot find one in five tries, so
+# E69.6 / #2917). Prints nothing when it cannot find one in eight draws, so
 # callers assert on emptiness rather than proceeding on a squatted port.
 # _port_listeners is invoked in a tested context (its free-port exit is
 # lsof's no-match non-zero).
-# An optional <exclude> port is never returned, so two calls can be composed
-# into a distinct pair. NB: each `$( )` call forks, and a forked zsh inherits
-# the parent's RNG state — two substitutions would otherwise draw the SAME
-# candidate — so the caller passes the first result as the exclusion.
+# Pass any number of excluded ports. Adjacent `$( )` calls can draw the same
+# candidates because a forked zsh inherits the parent's RNG state.
 _free_high_port() {
-  local exclude="${1:-}"
+  local -a excluded=("$@")
   local cand _try
   for _try in 1 2 3 4 5 6 7 8; do
     cand=$(( 20000 + (RANDOM % 40000) ))
-    if [[ "$cand" == "$exclude" ]]; then continue; fi
+    if (( ${excluded[(Ie)$cand]} )); then continue; fi
     if [[ -z "$(_port_listeners "$cand")" ]]; then
       print "$cand"
       return 0
     fi
   done
+  return 1
+}
+
+_foreign_nc_has_lsof() {
+  if ! command -v lsof &>/dev/null; then
+    fail "lsof is missing for the foreign nc listener fixture"
+    return 1
+  fi
+}
+
+_foreign_nc_ready() {
+  local port="$1" expected_pid="$2" listeners
+  local -a lpids
+  listeners="$(_port_listeners "$port")" || return 1
+  lpids=( "${(@f)listeners}" )
+  (( ${lpids[(Ie)$expected_pid]} )) && kill -0 "$expected_pid" 2>/dev/null
+}
+
+# Call in the test shell so it can reap nc and the checks can update PASS/FAIL.
+# Args: <checks> <pid_file> <allocation diagnostic> [excluded ports...].
+_with_foreign_nc() {
+  local checks="$1" pid_file="$2" no_port="$3"
+  shift 3
+  local -a excluded=("$@")
+  local port="" nc_pid candidate attempt poll
+  for attempt in 1 2 3 4; do
+    if ! candidate="$(_free_high_port "${excluded[@]}")"; then break; fi
+    port="$candidate"
+    excluded+=("$port")
+    nc -l 127.0.0.1 "$port" >/dev/null 2>&1 &
+    nc_pid=$!
+    for (( poll = 0; ; ++poll )); do
+      if _foreign_nc_ready "$port" "$nc_pid"; then
+        "$checks" "$port" "$nc_pid" "$pid_file"
+        kill "$nc_pid" 2>/dev/null || true
+        wait "$nc_pid" 2>/dev/null || true
+        return 0
+      fi
+      if ! kill -0 "$nc_pid" 2>/dev/null; then
+        wait "$nc_pid" 2>/dev/null || true
+        break
+      fi
+      if (( poll == 20 )); then
+        kill "$nc_pid" 2>/dev/null || true
+        wait "$nc_pid" 2>/dev/null || true
+        break 2
+      fi
+      sleep 0.1
+    done
+    # Start the next fork farther into the sequence so each retry does not
+    # spend as many of its eight draws on the same rejected prefix.
+    : "$RANDOM"
+  done
+  if [[ -n "$port" ]]; then
+    fail "foreign nc listener did not start on :${port}"
+  else
+    fail "$no_port"
+  fi
   return 1
 }
 
@@ -1581,40 +1637,14 @@ else
 fi
 
 # 13. Listener-identity contract (#965), driven behaviorally with a REAL
-# squatter: an `nc -l` background listener on a random high port. lsof only
-# inspects (never connects), so nc stays listening for the section's duration.
-squat_port=""
-for _try in 1 2 3 4 5; do
-  cand=$(( 20000 + (RANDOM % 20000) ))
-  if [[ -z "$(_port_listeners "$cand")" ]]; then squat_port="$cand"; break; fi
-done
-free_port=""
-for _try in 1 2 3 4 5; do
-  cand=$(( 40001 + (RANDOM % 20000) ))
-  if [[ "$cand" != "$squat_port" && -z "$(_port_listeners "$cand")" ]]; then free_port="$cand"; break; fi
-done
-if [[ -z "$squat_port" || -z "$free_port" ]]; then
-  fail "could not find two free high ports for the squatter fixture"
-else
-  nc -l 127.0.0.1 "$squat_port" >/dev/null 2>&1 &
-  nc_pid=$!
-  # Wait for the bind (up to ~2s); the assertions below fail if nc never binds.
-  i=0
-  while (( i < 20 )); do
-    if [[ -n "$(_port_listeners "$squat_port")" ]]; then break; fi
-    sleep 0.1
-    (( ++i ))
-  done
-
+# squatter. The control port checks are independent of the listener startup.
+_check_down_foreign_nc() {
+  local squat_port="$1" nc_pid="$2" pid_file="$3"
+  local squat_log vout vrc dout drc
   if [[ "$(_port_listeners "$squat_port")" == *"$nc_pid"* ]]; then
     pass "_port_listeners finds the nc squatter pid on its port"
   else
     fail "_port_listeners should print the nc pid ${nc_pid} for port ${squat_port} (got: $(_port_listeners "$squat_port"))"
-  fi
-  if [[ -z "$(_port_listeners "$free_port")" ]]; then
-    pass "_port_listeners prints nothing for a free port"
-  else
-    fail "_port_listeners should be empty for free port ${free_port} (got: $(_port_listeners "$free_port"))"
   fi
 
   # Expected-pid mismatch: the function must return non-zero, name the actual
@@ -1653,7 +1683,7 @@ else
 
   # cmd_down port-fallback refuse-success leg: a non-fishhawkd listener (nc) is
   # reported, never killed, and the function returns non-zero.
-  dout="$(_down_port_fallback "$squat_port" "$stray_dir/unused.pid" 2>&1)"
+  dout="$(_down_port_fallback "$squat_port" "$pid_file" 2>&1)"
   drc=$?
   if (( drc != 0 )); then
     pass "_down_port_fallback refuses success for a non-fishhawkd squatter"
@@ -1670,16 +1700,32 @@ else
   else
     fail "_down_port_fallback must never kill a non-fishhawkd process"
   fi
-  if _down_port_fallback "$free_port" "$stray_dir/unused.pid" >/dev/null 2>&1; then
+  rm -f "$squat_log"
+}
+
+_test_down_foreign_nc() {
+  local pid_file="$1" free_port
+  _foreign_nc_has_lsof || return 1
+  if ! free_port="$(_free_high_port)"; then
+    fail "could not find a free control port for the squatter fixture"
+    return 1
+  fi
+  _with_foreign_nc _check_down_foreign_nc "$pid_file" \
+    "could not find a free port for the squatter fixture" "$free_port" || true
+  if [[ -z "$(_port_listeners "$free_port")" ]]; then
+    pass "_port_listeners prints nothing for a free port"
+  else
+    fail "_port_listeners should be empty for free port ${free_port} (got: $(_port_listeners "$free_port"))"
+  fi
+
+  if _down_port_fallback "$free_port" "$pid_file" >/dev/null 2>&1; then
     pass "_down_port_fallback returns 0 for a free port"
   else
     fail "_down_port_fallback should return 0 when the port is free"
   fi
+}
 
-  kill "$nc_pid" 2>/dev/null
-  wait "$nc_pid" 2>/dev/null
-  rm -f "$squat_log"
-fi
+_test_down_foreign_nc "$stray_dir/unused.pid" || true
 rm -rf "$stray_dir"
 
 # 13b. Call-site wiring (#965) — body-greps only; the control flow itself is
@@ -3651,6 +3697,36 @@ else
   fail "cmd_preview_down should call _preview_kill_tracked, _down_port_fallback, and _preview_remove_worktree"
 fi
 
+# Mode 2: a plain nc listener must be reported and survive. Like preview
+# reclaim, call the fallback with the pid file absent and without a nonce.
+_check_reclaim_foreign_nc() {
+  local foreign_port="$1" foreign_pid="$2" pid_file="$3"
+  local frout frrc
+  frout="$(_down_port_fallback "$foreign_port" "$pid_file" 2>&1)"
+  frrc=$?
+  if (( frrc != 0 )); then
+    pass "reclaim refuses success (rc!=0) for a foreign :8090 holder"
+  else
+    fail "reclaim should return non-zero for a non-fishhawkd listener (got rc=$frrc)"
+  fi
+  if [[ "$frout" == *"$foreign_pid"* ]]; then
+    pass "reclaim reports the foreign holder's pid"
+  else
+    fail "reclaim should name the foreign pid ${foreign_pid} (got: $frout)"
+  fi
+  if kill -0 "$foreign_pid" 2>/dev/null; then
+    pass "reclaim never kills the foreign (comm=nc) listener"
+  else
+    fail "reclaim must NOT kill a non-fishhawkd process (pid ${foreign_pid})"
+  fi
+}
+
+_test_reclaim_foreign_nc() {
+  _foreign_nc_has_lsof || return 1
+  _with_foreign_nc _check_reclaim_foreign_nc "$1" \
+    "could not find a free port for the foreign-safety reclaim fixture" "$2"
+}
+
 # 15g. Preview-port reclaim (#1675) — behavioral, driving BOTH enumerated modes
 # of the ownership heuristic through _down_port_fallback with NO nonce arg (the
 # comm-basename route preview daemons take, since they are git_sha-gated, not
@@ -3658,6 +3734,7 @@ fi
 # preflight compose to reclaim an orphaned :8090 whose pid file is already gone.
 if ! command -v nc &>/dev/null; then
   print "skip: nc not found — skipping preview-port reclaim behavioral tests"
+  _foreign_nc_has_lsof || true
 else
   reclaim_dir="$(mktemp -d -t test-dev-reclaim.XXXXXX)"
   reclaim_bin="$(mktemp -d -t test-dev-reclaimbin.XXXXXX)"
@@ -3724,47 +3801,193 @@ else
     fi
   fi
 
-  # -- Mode 2: reclaim FOREIGN-safety leg (binding condition 1). A plain nc
-  # listener (comm=nc) must be REPORTED and NOT killed, with the reclaim
-  # returning non-zero so preview-down/preflight cannot falsely claim success.
-  foreign_port=""
-  for _try in 1 2 3 4 5; do
-    cand=$(( 20000 + (RANDOM % 40000) ))
-    if [[ "$cand" != "$fhd_port" && -z "$(_port_listeners "$cand")" ]]; then foreign_port="$cand"; break; fi
-  done
-  if [[ -z "$foreign_port" ]]; then
-    fail "could not find a free port for the foreign-safety reclaim fixture"
-  else
-    nc -l 127.0.0.1 "$foreign_port" >/dev/null 2>&1 &
-    foreign_pid=$!
-    i=0
-    while (( i < 20 )); do
-      if [[ -n "$(_port_listeners "$foreign_port")" ]]; then break; fi
-      sleep 0.1
-      (( ++i ))
-    done
-    frout="$(_down_port_fallback "$foreign_port" "$absent_pid" 2>&1)"
-    frrc=$?
-    if (( frrc != 0 )); then
-      pass "reclaim refuses success (rc!=0) for a foreign :8090 holder"
-    else
-      fail "reclaim should return non-zero for a non-fishhawkd listener (got rc=$frrc)"
-    fi
-    if [[ "$frout" == *"$foreign_pid"* ]]; then
-      pass "reclaim reports the foreign holder's pid"
-    else
-      fail "reclaim should name the foreign pid ${foreign_pid} (got: $frout)"
-    fi
-    if kill -0 "$foreign_pid" 2>/dev/null; then
-      pass "reclaim never kills the foreign (comm=nc) listener"
-    else
-      fail "reclaim must NOT kill a non-fishhawkd process (pid ${foreign_pid})"
-    fi
-    kill "$foreign_pid" 2>/dev/null
-    wait "$foreign_pid" 2>/dev/null
-  fi
+  _test_reclaim_foreign_nc "$absent_pid" "$fhd_port" || true
   rm -rf "$reclaim_dir" "$reclaim_bin"
 fi
+
+# 15g regression rows. The exit rows run the real fixture checks and leave
+# _down_port_fallback in place. The other rows spy on the shared dispatch.
+# Guard-bypass RED: on the last port with dead nc, FNC-exit-reclaim got rc=0,
+# no PID and a dead child, triggering the original three reclaim failures.
+# FNC-exit-down got the same three fallback failures plus three listener
+# failures (no squatter PID, missing actual PID, and rejected matching PID).
+# Its two free-port checks still passed. Both rows went GREEN after restore.
+_test_foreign_nc_row() {
+  local row="$1" dir="$fnc_dir/$1" stream
+  local -a draws ports pids probes delays alloc
+  local reserved want_launches=0 want_pass=0 want_fail=1
+  local want_out="" want_dispatch="" want_signals="" want_fallback=""
+  local want_probes=0 want_delays=0 want_alloc=0 launch_port child_pid last_port last_pid
+  mkdir "$dir"
+  mkfifo "$dir/started"
+  for stream in launches dispatch signals waits fallback alloc probes delays survivors; do
+    : > "$dir/$stream"
+  done
+  # Derive the sequence on this zsh so the fixture is portable across RNG
+  # implementations. For retry, draw 1 is reserved and 2–6 are occupied.
+  # Four launches then require draws 7–10 across advancing eight-draw windows.
+  draws=( ${(f)"$(RANDOM=5588; repeat 10 do print $(( 20000 + RANDOM % 40000 )); done)"} )
+  reserved="${draws[1]}"
+  (
+    PASS=0 FAIL=0 RANDOM=5588
+    zmodload zsh/system
+    local started_pid=""
+    _fnc_live_child() {
+      case "$row" in
+        FNC-retry) (( attempt == 4 )) ;;
+        FNC-timeout|FNC-other-pid|FNC-lsof-error) return 0 ;;
+        *) return 1 ;;
+      esac
+    }
+    nc() {
+      print -r -- "${3:-none} ${sysparams[pid]}" >> "$dir/launches"
+      _fnc_live_child || return 1
+      print -r -- "${sysparams[pid]}" > "$dir/started"
+      exec /bin/sleep 30
+    }
+    # The exit rows, retry-no-port and the first three retry attempts wait for
+    # their exiting child. Retry's fourth child and the live timeout rows use
+    # no-op delays. No child is launched in the no-port or missing-lsof rows.
+    sleep() {
+      print -r -- "$*" >> "$dir/delays"
+      if ! _fnc_live_child; then builtin wait "$!" 2>/dev/null || true; fi
+    }
+    lsof() {
+      local queried="${2#-iTCP:}"
+      if (( ${funcstack[(Ie)_down_port_fallback]} )); then
+        print -r -- "$queried" >> "$dir/fallback"
+      fi
+      if (( ${funcstack[(Ie)_free_high_port]} )); then
+        print -r -- "$queried" >> "$dir/alloc"
+        case "$row" in
+          FNC-no-control-port|FNC-no-port) print 1; return 0 ;;
+          FNC-retry-no-port) if [[ -s "$dir/launches" ]]; then print 1; return 0; fi ;;
+          FNC-retry) if (( ${draws[(Ie)$queried]} >= 2 && ${draws[(Ie)$queried]} <= 6 )); then
+              print 1; return 0
+            fi ;;
+        esac
+      fi
+      if (( ${funcstack[(Ie)_foreign_nc_ready]} )); then
+        print -r -- "$queried" >> "$dir/probes"
+        case "$row" in
+          FNC-retry) if (( attempt == 4 && poll == 20 )); then print -l 1 "$expected_pid" 2; return 0; fi ;;
+          FNC-other-pid) print "${expected_pid}0"; return 0 ;;
+          FNC-lsof-error) print "$expected_pid"; return 1 ;;
+          FNC-stale-pid) print "$expected_pid"; return 0 ;;
+        esac
+      fi
+      return 1
+    }
+    kill() {
+      if [[ "$1" == -0 ]]; then
+        # With no-op delays, the parent could otherwise finish probing and
+        # signal the live child before it has recorded its own launch.
+        if [[ "$2" == "$!" && "$started_pid" != "$2" ]] && _fnc_live_child; then
+          read -r started_pid < "$dir/started"
+        fi
+      else
+        print -r -- "$*" >> "$dir/signals"
+        [[ "$*" == "$!" ]] || return 1
+      fi
+      builtin kill "$@"
+    }
+    wait() {
+      print -r -- "$*" >> "$dir/waits"
+      builtin wait "$@"
+    }
+    _record_foreign_nc_dispatch() {
+      print -r -- "$*" >> "$dir/dispatch"
+    }
+    case "$row" in
+      FNC-missing-*)
+        unfunction lsof
+        PATH="$dir"
+        ;;
+    esac
+    case "$row" in
+      FNC-exit-down|FNC-missing-down|FNC-no-control-port)
+        _test_down_foreign_nc "$dir/absent.pid" || true ;;
+      FNC-exit-reclaim|FNC-missing-reclaim)
+        _test_reclaim_foreign_nc "$dir/absent.pid" "$reserved" || true ;;
+      FNC-stale-pid)
+        /bin/sleep 0 &
+        child_pid=$!
+        builtin wait "$child_pid"
+        if _foreign_nc_ready "$reserved" "$child_pid"; then
+          _record_foreign_nc_dispatch "$reserved" "$child_pid"
+        fi
+        ;;
+      FNC-no-port)
+        _with_foreign_nc _record_foreign_nc_dispatch "$dir/absent.pid" \
+          "could not find a free port for the foreign nc test row" || true ;;
+      *)
+        _with_foreign_nc _record_foreign_nc_dispatch "$dir/absent.pid" \
+          "could not find a free port for the foreign nc test row" "$reserved" || true ;;
+    esac
+    print -r -- "$PASS $FAIL continued" > "$dir/counts"
+    while read -r launch_port child_pid; do
+      if builtin kill -0 "$child_pid" 2>/dev/null; then
+        print -r -- "$child_pid" >> "$dir/survivors"
+        builtin kill "$child_pid" 2>/dev/null || true
+        builtin wait "$child_pid" 2>/dev/null || true
+      fi
+    done < "$dir/launches"
+  ) > "$dir/out" 2>&1
+  while read -r launch_port child_pid; do
+    ports+=("$launch_port")
+    pids+=("$child_pid")
+  done < "$dir/launches"
+  probes=( ${(f)"$(<"$dir/probes")"} )
+  delays=( ${(f)"$(<"$dir/delays")"} )
+  alloc=( ${(f)"$(<"$dir/alloc")"} )
+  last_port="${ports[-1]-}"
+  last_pid="${pids[-1]-}"
+  want_out="FAIL: foreign nc listener did not start on :${last_port}"
+  case "$row" in
+    FNC-exit-*) want_launches=4 ;;
+    FNC-retry-no-port) want_launches=1 ;;
+    FNC-no-port)
+      want_alloc=8; want_out="FAIL: could not find a free port for the foreign nc test row" ;;
+    FNC-no-control-port)
+      want_alloc=8; want_out="FAIL: could not find a free control port for the squatter fixture" ;;
+    FNC-missing-*) want_out="FAIL: lsof is missing for the foreign nc listener fixture" ;;
+    FNC-stale-pid) want_fail=0; want_out=""; want_probes=1 ;;
+    FNC-timeout|FNC-other-pid|FNC-lsof-error)
+      want_launches=1; want_signals="$last_pid"; want_probes=21; want_delays=20 ;;
+    FNC-retry)
+      want_launches=4; want_fail=0; want_out=""
+      want_dispatch="$last_port $last_pid $dir/absent.pid"; want_signals="$last_pid"
+      ;;
+  esac
+  if [[ "$row" == FNC-exit-down ]]; then
+    want_pass=2
+    want_fallback="$reserved"
+    want_out+=$'\nPASS: _port_listeners prints nothing for a free port\nPASS: _down_port_fallback returns 0 for a free port'
+  fi
+  if (( ${#ports} == want_launches && ${#${(@u)ports}} == want_launches && ! ${ports[(Ie)$reserved]} )) \
+    && [[ "$(<"$dir/counts")" == "$want_pass $want_fail continued" \
+      && "$(<"$dir/out")" == "$want_out" \
+      && "$(<"$dir/dispatch")" == "$want_dispatch" \
+      && "$(<"$dir/fallback")" == "$want_fallback" \
+      && "$(<"$dir/signals")" == "$want_signals" \
+      && "$(<"$dir/waits")" == "${(F)pids}" && ! -s "$dir/survivors" ]] \
+    && { (( ! want_probes )) || (( ${#probes} == want_probes && ${#delays} == want_delays )); } \
+    && { (( ! want_alloc )) || (( ${#alloc} == want_alloc )); } \
+    && { [[ "$row" != FNC-retry ]] || [[ "${ports[*]}" == "${draws[7,10]}" ]]; }; then
+    pass "$row enforces the foreign nc fixture contract"
+  else
+    fail "$row fixture contract (counts=$(<"$dir/counts"), ports=${ports[*]}, probes=${#probes}, delays=${#delays}, dispatch=$(<"$dir/dispatch"))"
+    cat "$dir/out"
+  fi
+}
+
+fnc_dir="$(mktemp -d -t test-dev-fnc.XXXXXX)"
+for fnc_row in FNC-exit-reclaim FNC-exit-down FNC-retry FNC-no-port FNC-retry-no-port \
+    FNC-no-control-port FNC-missing-down FNC-missing-reclaim FNC-timeout FNC-other-pid \
+    FNC-lsof-error FNC-stale-pid; do
+  _test_foreign_nc_row "$fnc_row"
+done
+rm -rf "$fnc_dir"
 
 # 15h. _preview_branch_env: the credential-stripped prefix that runs the
 # UNTRUSTED merge-candidate binary (#1569 security fixup). It must be an

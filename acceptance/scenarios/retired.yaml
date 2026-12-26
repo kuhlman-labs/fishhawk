@@ -29,3 +29,8 @@ retired:
       run_id: f16c881e-146f-40ac-8a39-312294b347a1
       pr: 5849
       retired_at: "2026-11-30T13:10:27Z"
+    - id: scenario:issue-1516/onboarding-tools-name-skill
+      reason: 'The historic absolute count of 54 is superseded by intentional additions through #4512. Both base be328d0b5 and PR #6429 list 94 tools with the required links. Replace this replay with onboarding-discovery-stable, which checks discoverability and the declared registry without freezing the historic count.'
+      run_id: fe268c80-eb0e-44f4-b1a2-5788c958a7cc
+      pr: 6438
+      retired_at: "2026-12-19T13:09:45Z"

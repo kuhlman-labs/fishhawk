@@ -433,3 +433,7 @@ no audit row. Two independent controls pin it: a counting-fake test in the serve
 package (exactly one artifact read and one approval list per create, zero across
 a later status read and engine partition), and an AST guard over
 `backend/internal/campaigndriver`'s non-test sources.
+
+## Campaigns for many runs (`RunCampaignsReader`, #6522)
+
+`CampaignsForRuns` maps each run that an item links directly to its campaign, in one query; the newest item wins. It is an optional capability, kept off `Repository`. It returns the campaign's repository and account so the caller can check visibility before naming it.

@@ -124,35 +124,43 @@ func seedStages(fb *fakeBackend, runID uuid.UUID, stages ...Stage) {
 	fb.stagesByRun[runID] = stages
 }
 
+// settleOnLaunch keeps the requested snapshot out of resolution and the
+// guard. Let the shared marker handler advance the park to dispatched.
+// Install the snapshot at the command seam, before the post-exit reads.
+func settleOnLaunch(t *testing.T, fb *fakeBackend, runID, stageID uuid.UUID, state string) {
+	t.Helper()
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	for i := range fb.stagesByRun[runID] {
+		stage := &fb.stagesByRun[runID][i]
+		if stage.ID != stageID.String() {
+			continue
+		}
+		settled := *stage
+		settled.State = state
+		stage.State = "pending"
+		stage.FailureCategory, stage.FailureReason, stage.EndedAt = nil, nil, nil
+		original := runStageCommand
+		runStageCommand = func(binary string, args ...string) *exec.Cmd {
+			fb.mu.Lock()
+			if stage.State != "dispatched" || fb.hostDispatchCalledByID[stageID] != 1 {
+				t.Errorf("expected one admission before launch, got %s after %d markers", stage.State, fb.hostDispatchCalledByID[stageID])
+			}
+			*stage = settled
+			fb.mu.Unlock()
+			return original(binary, args...)
+		}
+		t.Cleanup(func() { runStageCommand = original })
+		return
+	}
+	t.Fatalf("missing fixture stage %s", stageID)
+}
+
 // TestRunStage_HostDispatchMarkerFails_NoSpawn pins the #1912 fail-closed
 // contract (plan test c): when the host-dispatch marker call 4xxes, blocking
 // fishhawk_run_stage returns a tool error and spawns NO runner.
 func TestRunStage_HostDispatchMarkerFails_NoSpawn(t *testing.T) {
-	fb, srv := newFakeBackend(t)
-	r := newResolver(srv, nil)
-	calls := captureAllArgv(t)
-
-	runID := uuid.New()
-	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "awaiting_host_dispatch")
-	fb.hostDispatchStatus = http.StatusConflict // the marker 4xx -> fail closed
-
-	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
-		RunID: runID.String(), Workflow: "feature_change", Stage: "implement",
-		GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
-	})
-	if err == nil {
-		t.Fatal("expected a fail-closed error when the host-dispatch marker 4xxes")
-	}
-	if !strings.Contains(err.Error(), "host-dispatch marker") || !strings.Contains(err.Error(), "NOT spawning") {
-		t.Errorf("error should name the fail-closed marker; got %v", err)
-	}
-	if len(*calls) != 0 {
-		t.Fatalf("runner spawned despite a failed host-dispatch marker: %v (must fail closed)", *calls)
-	}
-	if n := fb.hostDispatchCalledByID[stageID]; n != 1 {
-		t.Errorf("host-dispatch marker called %d times, want 1 (attempted once, then fail-closed)", n)
-	}
+	checkManualMarkerFailure(t, "fishhawk_run_stage")
 }
 
 // --- input validation ---
@@ -469,7 +477,8 @@ func TestRunStage_RunnerBinaryInputWins(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:        runID.String(),
@@ -508,7 +517,8 @@ func TestRunStage_ExecutableSiblingFallback(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -550,7 +560,8 @@ func TestRunStage_PathFallback(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -586,7 +597,8 @@ func TestRunStage_EnvOverridesLookPath(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -623,7 +635,8 @@ func TestRunStage_ArgvComposition_PlanStage(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "awaiting_approval")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "awaiting_approval")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -688,7 +701,8 @@ func TestRunStage_ArgvComposition_ImplementStageNoPlanOut(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "succeeded")
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -729,7 +743,8 @@ func TestRunStage_PushAndOpenPR_DropsNoPRFlag(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "succeeded")
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:         runID.String(),
@@ -773,7 +788,8 @@ func TestRunStage_PushAndOpenPR_OmittedDefaultsTrue(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "succeeded")
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -811,7 +827,8 @@ func TestRunStage_PushAndOpenPR_ExplicitFalseKeepsNoPR(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "succeeded")
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:         runID.String(),
@@ -850,7 +867,8 @@ func TestRunStage_GitHubRepoAutoDetectWhenEmpty(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:    runID.String(),
@@ -874,7 +892,8 @@ func TestRunStage_GitHubRepoAutoDetectFails_WarnsWithoutPush(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:    runID.String(),
@@ -930,7 +949,8 @@ func TestRunStage_PopulatesStageWaitStatus(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:         runID.String(),
@@ -965,7 +985,8 @@ func TestRunStage_JSONLAccumulation_OrderPreserved(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -1006,7 +1027,8 @@ func TestRunStage_NonJSONLineWarns(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -1036,29 +1058,38 @@ func TestRunStage_NonJSONLineWarns(t *testing.T) {
 // --- exit code propagation ---
 
 func TestRunStage_NonZeroExitPropagated(t *testing.T) {
-	fb, srv := newFakeBackend(t)
-	r := newResolver(srv, nil)
-	withFakeRunner(t, `printf '%s\n' '{"kind":"runner_started"}' >&2; exit 7`)
+	for _, state := range []string{"failed", "dispatched", "running"} {
+		t.Run(state, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			r := newResolver(srv, nil)
+			withFakeRunner(t, `printf '%s\n' '{"kind":"runner_started"}' >&2; exit 7`)
 
-	runID := uuid.New()
-	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "failed")
-
-	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
-		RunID:      runID.String(),
-		StageID:    stageID.String(),
-		Workflow:   "w",
-		Stage:      "plan",
-		GitHubRepo: "x/y",
-	})
-	if err != nil {
-		t.Fatalf("runStage: %v (a non-zero exit is a successful tool call with ExitCode set)", err)
-	}
-	if out.ExitCode != 7 {
-		t.Errorf("ExitCode = %d, want 7", out.ExitCode)
-	}
-	if out.StageState != "failed" {
-		t.Errorf("StageState = %q, want failed", out.StageState)
+			runID := uuid.New()
+			stageID := uuid.New()
+			seedStage(fb, runID, stageID, "pending")
+			if state != "dispatched" {
+				settleOnLaunch(t, fb, runID, stageID, state)
+			}
+			_, out, err := r.runStage(context.Background(), nil, RunStageInput{
+				RunID:      runID.String(),
+				StageID:    stageID.String(),
+				Workflow:   "w",
+				Stage:      "plan",
+				GitHubRepo: "x/y",
+			})
+			if err != nil {
+				t.Fatalf("runStage: %v (a non-zero exit is a successful tool call with ExitCode set)", err)
+			}
+			if out.ExitCode != 7 {
+				t.Errorf("ExitCode = %d, want 7", out.ExitCode)
+			}
+			if out.StageState != state {
+				t.Fatalf("got %s want %s", out.StageState, state)
+			}
+			if state != "failed" {
+				checkDispatchText(t, strings.Join(out.Warnings, " "), "exit", state, "fishhawk_get_run_status", runID.String(), stageID.String())
+			}
+		})
 	}
 }
 
@@ -1405,7 +1436,8 @@ func TestRunStage_CompactByDefault(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -1471,7 +1503,8 @@ func TestRunStage_VerboseRetainsHeartbeats(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -1618,7 +1651,8 @@ func TestRunStage_DiffSummary_NilWhenNoGitDiffEvent(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "awaiting_approval")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "awaiting_approval")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -1650,7 +1684,8 @@ func TestRunStage_DiffSummary_PopulatedFromGitDiffEvent(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "succeeded")
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -1690,7 +1725,8 @@ func TestRunStage_AuditPointer_NilOnBackend500(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "succeeded")
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	warningsBefore := 0
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
@@ -1739,7 +1775,8 @@ func TestRunStage_RunURL_ContainsRunID(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "succeeded")
+	seedStageOfType(fb, runID, stageID, "implement", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -1767,7 +1804,8 @@ func TestRunStage_SurfacesBudgetBlock(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 	warn := 0.8
 	seedBudget(fb, runID, BudgetStatus{
 		Period: "weekly", LimitUSD: 50, SpentUSD: 165.86, Fraction: 3.3172,
@@ -1803,7 +1841,8 @@ func TestRunStage_BudgetFetchError_WarnsNeverFails(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 	fb.budgetStatus = 500 // GET /budget returns 500 → GetRunBudget errors
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
@@ -1837,7 +1876,8 @@ func TestRunStage_OmitsBudgetWhenNoBudget(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStage(fb, runID, stageID, "succeeded")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 	// No seedBudget → backend returns {} → field omitted.
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
@@ -1871,7 +1911,8 @@ func TestRunStage_NextActions_SurfacedAfterStage(t *testing.T) {
 	fb.mu.Lock()
 	fb.getRunByID[runID] = Run{ID: runID.String(), Repo: "x/y", State: "running"}
 	fb.mu.Unlock()
-	seedStage(fb, runID, stageID, "awaiting_approval")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "awaiting_approval")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -2027,7 +2068,8 @@ func TestRunStage_ArgvComposition_AcceptanceStage(t *testing.T) {
 
 	runID := uuid.New()
 	stageID := uuid.New()
-	seedStageOfType(fb, runID, stageID, "acceptance", "succeeded")
+	seedStageOfType(fb, runID, stageID, "acceptance", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -3365,7 +3407,8 @@ func TestRunStage_TerminalStageOmitsPollInterval(t *testing.T) {
 		ID: runID.String(), Repo: "x/y", State: "running",
 		PredictedRuntimeMinutes: 115,
 	}
-	seedStageOfType(fb, runID, stageID, "plan", "succeeded")
+	seedStageOfType(fb, runID, stageID, "plan", "pending")
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -3655,7 +3698,8 @@ func TestRunStage_NextActions_AcceptanceVerdictArms(t *testing.T) {
 
 			runID := uuid.New()
 			acceptanceID := uuid.New()
-			seedAcceptanceArmRun(fb, runID, acceptanceID, "succeeded")
+			seedAcceptanceArmRun(fb, runID, acceptanceID, "pending")
+			settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 			fb.mu.Lock()
 			fb.auditByRun[runID] = []AuditEntry{naOutcomeEntry(10, tc.verdict)}
 			fb.mu.Unlock()
@@ -3683,7 +3727,8 @@ func TestRunStage_NextActions_AcceptanceTriagePaged(t *testing.T) {
 
 	runID := uuid.New()
 	acceptanceID := uuid.New()
-	seedAcceptanceArmRun(fb, runID, acceptanceID, "succeeded")
+	seedAcceptanceArmRun(fb, runID, acceptanceID, "pending")
+	settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 	fb.mu.Lock()
 	fb.auditByRun[runID] = []AuditEntry{
 		rsTriageEntry(11, acceptanceDispositionPaged),
@@ -3716,7 +3761,8 @@ func TestRunStage_NextActions_AcceptanceSkippedOutOfScope(t *testing.T) {
 
 	runID := uuid.New()
 	acceptanceID := uuid.New()
-	seedAcceptanceArmRun(fb, runID, acceptanceID, "succeeded")
+	seedAcceptanceArmRun(fb, runID, acceptanceID, "pending")
+	settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 	fb.mu.Lock()
 	fb.auditByRun[runID] = []AuditEntry{rsSkipEntry(10)}
 	fb.mu.Unlock()
@@ -3749,7 +3795,8 @@ func TestRunStage_NextActions_AcceptanceArbitrated(t *testing.T) {
 
 	runID := uuid.New()
 	acceptanceID := uuid.New()
-	seedAcceptanceArmRun(fb, runID, acceptanceID, "succeeded")
+	seedAcceptanceArmRun(fb, runID, acceptanceID, "pending")
+	settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 	fb.mu.Lock()
 	fb.auditByRun[runID] = []AuditEntry{
 		naArbitrationEntry(12, 10),
@@ -3791,7 +3838,8 @@ func TestRunStage_NextActions_AuditFetchError_FailsOpen(t *testing.T) {
 
 	runID := uuid.New()
 	acceptanceID := uuid.New()
-	seedAcceptanceArmRun(fb, runID, acceptanceID, "succeeded")
+	seedAcceptanceArmRun(fb, runID, acceptanceID, "pending")
+	settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 	fb.mu.Lock()
 	fb.auditByRun[runID] = []AuditEntry{naOutcomeEntry(10, acceptanceVerdictPassed)}
 	fb.auditStatus = http.StatusInternalServerError
@@ -3824,7 +3872,8 @@ func TestRunStage_NextActions_EmptyAuditWindow(t *testing.T) {
 
 	runID := uuid.New()
 	acceptanceID := uuid.New()
-	seedAcceptanceArmRun(fb, runID, acceptanceID, "succeeded")
+	seedAcceptanceArmRun(fb, runID, acceptanceID, "pending")
+	settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 	fb.mu.Lock()
 	fb.auditByRun[runID] = []AuditEntry{}
 	fb.mu.Unlock()
@@ -3855,7 +3904,8 @@ func TestRunStage_NextActions_NonAcceptanceStage_VerdictInWindowIgnored(t *testi
 	fb.getRunByID[runID] = Run{ID: runID.String(), Repo: "x/y", State: "running"}
 	fb.auditByRun[runID] = []AuditEntry{naOutcomeEntry(10, acceptanceVerdictPassed)}
 	fb.mu.Unlock()
-	seedStage(fb, runID, stageID, "awaiting_approval")
+	seedStage(fb, runID, stageID, "pending")
+	settleOnLaunch(t, fb, runID, stageID, "awaiting_approval")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -3983,6 +4033,7 @@ func TestRunStage_ReviewActionHint_CarriesGateOrderingSentence(t *testing.T) {
 		Stage{ID: uuid.NewString(), RunID: runID.String(), Sequence: 3, Type: "acceptance", State: "awaiting_host_dispatch"},
 		Stage{ID: uuid.NewString(), RunID: runID.String(), Sequence: 4, Type: "review", State: "pending"},
 	)
+	settleOnLaunch(t, fb, runID, stageID, "succeeded")
 	seedImplementReviewedAudit(fb, runID, stageID, 2)
 	openImplement := 2
 	fb.mu.Lock()
@@ -4104,7 +4155,8 @@ func TestRunStage_NextActions_CICancelledConflictSignalKeepsFinalState(t *testin
 
 			runID := uuid.New()
 			acceptanceID := uuid.New()
-			seedAcceptanceArmRun(fb, runID, acceptanceID, "succeeded")
+			seedAcceptanceArmRun(fb, runID, acceptanceID, "pending")
+			settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 			// The fixture carries the ci_cancelled run's surfaces (open PR,
 			// optional mismatch and yield); the seeded row keeps its id, repo and
 			// the settled four-stage list the acceptance call-site needs.
@@ -4179,6 +4231,7 @@ func TestRunStage_AcceptanceParkNamesDefaultPreviewCommand(t *testing.T) {
 	if implementStageID == "" {
 		t.Fatal("fixture precondition: no implement stage seeded")
 	}
+	settleOnLaunch(t, fb, runID, uuid.MustParse(implementStageID), "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
@@ -4219,6 +4272,7 @@ func TestRunStage_AcceptanceParkFoldNamesDeclaredProvisioner(t *testing.T) {
 	if implementStageID == "" {
 		t.Fatal("fixture precondition: no implement stage seeded")
 	}
+	settleOnLaunch(t, fb, runID, uuid.MustParse(implementStageID), "succeeded")
 
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID: runID.String(), StageID: implementStageID, Workflow: "feature_change", Stage: "implement", GitHubRepo: "x/y",
@@ -4710,13 +4764,11 @@ func TestRunStage_NextActions_AcceptanceHeldOnPartialIntegration(t *testing.T) {
 	seedPlanDecomposed(fb, runID, []string{a.String(), b.String()}, 0)
 	seedSlicesIntegrated(t, fb, runID, "fishhawk/run-x", []string{a.String()})
 
-	// Drive the already-SETTLED implement stage: the fake host-dispatch marker
-	// leaves a succeeded stage untouched, so the post-stage snapshot still sees
-	// the acceptance stage awaiting its host dispatch (driving the acceptance
-	// stage itself would flip it to dispatched and classify the poll arm).
+	// Settle implement after its admission, leaving acceptance parked.
 	fb.mu.Lock()
 	implID := fb.stagesByRun[runID][1].ID
 	fb.mu.Unlock()
+	settleOnLaunch(t, fb, runID, uuid.MustParse(implID), "succeeded")
 	_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 		RunID:      runID.String(),
 		StageID:    implID,
@@ -4755,7 +4807,8 @@ func TestRunStage_NextActions_AcceptanceVerdictPending(t *testing.T) {
 
 	runID := uuid.New()
 	acceptanceID := uuid.New()
-	seedAcceptanceArmRun(fb, runID, acceptanceID, "succeeded")
+	seedAcceptanceArmRun(fb, runID, acceptanceID, "pending")
+
 	ended := time.Now().UTC().Add(-2 * time.Second)
 	sid := acceptanceID.String()
 	fb.mu.Lock()
@@ -4763,6 +4816,7 @@ func TestRunStage_NextActions_AcceptanceVerdictPending(t *testing.T) {
 	fb.auditByRun[runID] = []AuditEntry{{Category: auditCategoryAcceptanceDispatched, Sequence: 10, StageID: &sid, Payload: map[string]any{}}}
 	fb.mu.Unlock()
 
+	settleOnLaunch(t, fb, runID, acceptanceID, "succeeded")
 	out := runAcceptanceStage(t, r, runID, acceptanceID)
 	if out.NextActions.State != "acceptance_verdict_pending" {
 		t.Errorf("next_actions.state = %q, want acceptance_verdict_pending", out.NextActions.State)
@@ -4932,6 +4986,7 @@ func TestRunStage_NextActions_BindingAssertionAndFanInVerifyFolds(t *testing.T) 
 			{ID: uuid.NewString(), Sequence: 5, RunID: runID.String(), StageID: &implStage, Category: auditCategoryScopeCompletenessParked, Payload: baAssertions},
 		}
 		fb.mu.Unlock()
+		settleOnLaunch(t, fb, runID, implID, "failed")
 		_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 			RunID: runID.String(), StageID: implStage, Workflow: "feature_change", Stage: "implement", GitHubRepo: "x/y",
 		})
@@ -4947,8 +5002,7 @@ func TestRunStage_NextActions_BindingAssertionAndFanInVerifyFolds(t *testing.T) 
 		}
 	})
 	// The post-stage snapshot is read after a stage settles, so this row drives
-	// the run's settled plan stage (the host-dispatch marker the fake applies
-	// flips THAT stage) and serves the parent implement stage re-opened at
+	// the run's plan stage through admission and settlement and serves the parent implement stage re-opened at
 	// awaiting_host_dispatch for the fan-in verify-only pass.
 	t.Run("fan_in_verify_pass_pending_parent", func(t *testing.T) {
 		fb, srv := newFakeBackend(t)
@@ -4966,6 +5020,7 @@ func TestRunStage_NextActions_BindingAssertionAndFanInVerifyFolds(t *testing.T) 
 			{ID: uuid.NewString(), Sequence: 7, RunID: runID.String(), StageID: &implStage, Category: categoryStageMergeCandidateVerifyTriggered, Payload: map[string]any{"cause": "fan_in"}},
 		}
 		fb.mu.Unlock()
+		settleOnLaunch(t, fb, runID, planID, "succeeded")
 		_, out, err := r.runStage(context.Background(), nil, RunStageInput{
 			RunID: runID.String(), StageID: planID.String(), Workflow: "feature_change", Stage: "plan", GitHubRepo: "x/y",
 		})
@@ -5261,19 +5316,18 @@ func TestRunStage_QueuedPrepareUsesAdmissionTimeInputs(t *testing.T) {
 // so run_stage spawns NOTHING and returns awaiting_concurrency_slot with the
 // await_stage next step. The marker flips the stage to dispatched itself
 // (hostDispatchForceNoop), modelling the waiter's admission landing inside
-// the window. With no waiter, transitioned:false keeps today's proceed (the
-// dead-runner re-dispatch spawns once).
+// the window. With no waiter the marker loser must refuse.
 func TestRunStage_LiveWaiterOwnsSpawnOnTransitionedFalse(t *testing.T) {
+	forbidNewSlotWaiter(t)
 	for _, tc := range []struct {
 		name string
 		// hold registers a live waiter before the call; exitAtMarker exits it
 		// on the marker POST, before the answer.
 		hold, exitAtMarker bool
-		wantSpawns         int
 	}{
-		{name: "waiter live through the marker", hold: true, wantSpawns: 0},
-		{name: "waiter exits inside the window", hold: true, exitAtMarker: true, wantSpawns: 0},
-		{name: "no waiter proceeds", wantSpawns: 1},
+		{name: "waiter live through the marker", hold: true},
+		{name: "waiter exits inside the window", hold: true, exitAtMarker: true},
+		{name: "no-waiter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fb, srv := newFakeBackend(t)
@@ -5305,17 +5359,21 @@ func TestRunStage_LiveWaiterOwnsSpawnOnTransitionedFalse(t *testing.T) {
 				RunID: runID.String(), Workflow: "feature_change", Stage: "implement",
 				WorkingDir: t.TempDir(), GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
 			})
-			if err != nil {
-				t.Fatalf("runStage: %v", err)
+			if got := len(*blocking) + len(detached.snapshot()); got != 0 {
+				t.Fatalf("spawns = %d, want 0", got)
 			}
-			if got := len(*blocking) + len(detached.snapshot()); got != tc.wantSpawns {
-				t.Fatalf("spawns = %d (blocking %d, detached %d), want %d", got, len(*blocking), len(detached.snapshot()), tc.wantSpawns)
+			if slotWaiters.heldSince(stageID, slotWaiters.mark()) != (tc.hold && !tc.exitAtMarker) {
+				t.Fatal("unexpected waiter after marker")
 			}
-			if tc.wantSpawns != 0 {
-				if out.Outcome == concurrencyStatusAwaitingSlot {
-					t.Fatalf("outcome = %q with no waiter, want the ordinary spawn return", out.Outcome)
+			if !tc.hold {
+				if err == nil {
+					t.Fatal("no waiter: expected refusal")
 				}
+				checkDispatchText(t, err.Error(), "transitioned", runID.String(), stageID.String(), "fishhawk_get_run_status")
 				return
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			if out.Outcome != concurrencyStatusAwaitingSlot || out.ConcurrencySlot == nil || out.ConcurrencySlot.Waiter != slotWaiterAlreadyWaiting {
 				t.Fatalf("outcome = %q, concurrency_slot = %+v; want awaiting_concurrency_slot with waiter already_waiting", out.Outcome, out.ConcurrencySlot)
@@ -5328,7 +5386,7 @@ func TestRunStage_LiveWaiterOwnsSpawnOnTransitionedFalse(t *testing.T) {
 				t.Errorf("stage_state = %q, want dispatched (the waiter's admission)", out.StageState)
 			}
 			joined := strings.Join(out.Warnings, "\n")
-			for _, want := range []string{"may own the spawn", "exited without admission", "re-invoke fishhawk_run_stage", "fishhawk_run_stage call are DROPPED"} {
+			for _, want := range []string{"may own the spawn", "fresh eligible local park", "fishhawk_get_run_status", "exited without admission", "re-invoke fishhawk_run_stage", "fishhawk_run_stage call are DROPPED"} {
 				if !strings.Contains(joined, want) {
 					t.Errorf("warnings missing %q: %s", want, joined)
 				}
@@ -5556,5 +5614,27 @@ func TestRunStage_SurfacesCapacityWarning(t *testing.T) {
 				t.Errorf("warning-free answer added a capacity_warning line: %q", out.Warnings)
 			}
 		})
+	}
+}
+
+func TestRunStage_StartFailureAfterAdmission(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	tr := new(hostToolTrace)
+	r := newResolver(tr.wrap(t, srv.Config.Handler), nil)
+	run, stage := uuid.New(), uuid.New()
+	seedStage(fb, run, stage, "pending")
+	withFakeRunner(t, "exit 0")
+	missing := filepath.Join(t.TempDir(), "no-executable")
+	runStageCommand = func(string, ...string) *exec.Cmd { return exec.Command(missing) }
+	_, _, err := r.runStage(t.Context(), nil, RunStageInput{RunID: run.String(), Workflow: "feature_change", Stage: "plan", GitHubRepo: "x/y"})
+	if err == nil {
+		t.Fatal("expected Start error")
+	}
+	checkDispatchText(t, err.Error(), "spawn fishhawk-runner", run.String(), stage.String(), "fishhawk_get_run_status")
+	tr.check(t, 2, "/v0/runs/"+run.String()+"/stages/"+stage.String()+"/host-dispatch")
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if got := fb.stagesByRun[run][0].State; got != "dispatched" {
+		t.Errorf("stored stage %s", got)
 	}
 }
