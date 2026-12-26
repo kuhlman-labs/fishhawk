@@ -767,3 +767,16 @@ complete chain separately. After reapplying migration 0134 an authorized
 maintenance caller must enumerate affected tenant/run pairs and compare
 counts, sequences and hashes after rebuilding. There is no automatic replay
 or shipped rebuild command.
+
+## Work list reads (E40.22 / #6522)
+
+`WorkReader` (`work.go`) is an optional capability, kept off `Repository`. `GET /v0/work` uses it. Each method is one query whatever the number of runs.
+
+- **`ListWorkRuns`** returns unfinished work, oldest first. Every rule applies before the limit, so a cut drops the newest work.
+  - Listed: a run that is not terminal; a failed run, or a succeeded run whose pull request is neither merged nor closed, that settled inside the window. A run settles when its last stage ended (`updated_at` when it has none), so a later write does not bring it back.
+  - Not listed: a decomposition child; a merged run, unless a deploy stage is still open; a run with a newer attempt.
+  - A newer attempt is a later run in the same repository that was made from this one (`parent_run_id`) or has the same non-empty `trigger_ref`. It hides only a run that is itself terminal: an open run is never hidden, so two open runs on one issue are two rows. Any newer attempt replaces a failed run. A succeeded run is replaced only by one that is open, succeeded or settled inside the window, so a cancelled attempt does not hide its open pull request.
+- **`ListWorkChildren`** and **`ListWorkStages`** read the children of the given parents and the stages of the given runs. A stage's `LastReportAt` is its newest heartbeat from any attempt; the caller compares it with `DispatchedAt`.
+- **`ListShippedWork`** returns runs with merge evidence since a time. `MergedAt` is the earliest time on the chain, so a second observation of an old merge does not make it recent.
+
+An account id bounds each read as `ListRunsFilter.AccountID` does. A malformed one is an error here, not "no constraint".

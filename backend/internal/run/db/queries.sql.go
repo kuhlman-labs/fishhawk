@@ -1110,6 +1110,327 @@ func (q *Queries) ListStagesForRun(ctx context.Context, runID uuid.UUID) ([]Stag
 	return items, nil
 }
 
+const listShippedWork = `-- name: ListShippedWork :many
+WITH recent AS (
+  SELECT a.run_id, max(a.ts)::timestamptz AS newest
+    FROM audit_entries a
+    JOIN runs r ON r.id = a.run_id
+   WHERE a.category = ANY($1::text[])
+     AND a.ts >= $2::timestamptz
+     AND r.decomposed_from IS NULL
+     AND ($3::uuid IS NULL OR r.account_id = $3 OR r.account_id IS NULL)
+   GROUP BY a.run_id
+   ORDER BY newest DESC, a.run_id ASC
+   LIMIT $4
+)
+SELECT r.id, r.repo, r.trigger_ref, r.pull_request_url, r.created_at,
+       COALESCE(r.issue_context->>'title', '')::text AS issue_title,
+       e.ts, COALESCE(e.payload->>'merged_at', '')::text AS payload_merged_at,
+       COALESCE(e.payload->>'pr_url', e.payload->>'pull_request_url', '')::text AS payload_pr_url
+  FROM recent
+  JOIN runs r ON r.id = recent.run_id
+  JOIN audit_entries e ON e.run_id = recent.run_id
+                      AND e.category = ANY($1::text[])
+ ORDER BY recent.newest DESC, r.id ASC, e.sequence ASC
+`
+
+type ListShippedWorkParams struct {
+	MergeCategories []string           `json:"merge_categories"`
+	Since           pgtype.Timestamptz `json:"since"`
+	AccountID       *uuid.UUID         `json:"account_id"`
+	Lim             int32              `json:"lim"`
+}
+
+type ListShippedWorkRow struct {
+	ID              uuid.UUID          `json:"id"`
+	Repo            string             `json:"repo"`
+	TriggerRef      *string            `json:"trigger_ref"`
+	PullRequestUrl  *string            `json:"pull_request_url"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	IssueTitle      string             `json:"issue_title"`
+	Ts              pgtype.Timestamptz `json:"ts"`
+	PayloadMergedAt string             `json:"payload_merged_at"`
+	PayloadPrUrl    string             `json:"payload_pr_url"`
+}
+
+// The merge-evidence rows of the runs that gained one since `since`, newest
+// merge first (E40.22 / #6522). The LIMIT counts runs, and every evidence row
+// of a kept run is returned, so the caller can take the EARLIEST merge time:
+// a repeated observation never makes an old merge look new.
+func (q *Queries) ListShippedWork(ctx context.Context, arg ListShippedWorkParams) ([]ListShippedWorkRow, error) {
+	rows, err := q.db.Query(ctx, listShippedWork,
+		arg.MergeCategories,
+		arg.Since,
+		arg.AccountID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListShippedWorkRow
+	for rows.Next() {
+		var i ListShippedWorkRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Repo,
+			&i.TriggerRef,
+			&i.PullRequestUrl,
+			&i.CreatedAt,
+			&i.IssueTitle,
+			&i.Ts,
+			&i.PayloadMergedAt,
+			&i.PayloadPrUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkChildren = `-- name: ListWorkChildren :many
+SELECT r.id, r.decomposed_from, r.slice_index, r.repo, r.trigger_ref, r.state,
+       r.runner_kind, r.auto_dispatch, r.account_id, r.created_at
+  FROM runs r
+ WHERE r.decomposed_from = ANY($1::uuid[])
+   AND ($2::uuid IS NULL OR r.account_id = $2 OR r.account_id IS NULL)
+ ORDER BY r.created_at ASC, r.id ASC
+`
+
+type ListWorkChildrenParams struct {
+	ParentIds []uuid.UUID `json:"parent_ids"`
+	AccountID *uuid.UUID  `json:"account_id"`
+}
+
+type ListWorkChildrenRow struct {
+	ID             uuid.UUID          `json:"id"`
+	DecomposedFrom *uuid.UUID         `json:"decomposed_from"`
+	SliceIndex     *int32             `json:"slice_index"`
+	Repo           string             `json:"repo"`
+	TriggerRef     *string            `json:"trigger_ref"`
+	State          string             `json:"state"`
+	RunnerKind     string             `json:"runner_kind"`
+	AutoDispatch   bool               `json:"auto_dispatch"`
+	AccountID      *uuid.UUID         `json:"account_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+// Every decomposition child of the given parents in one read (E40.22 / #6522).
+func (q *Queries) ListWorkChildren(ctx context.Context, arg ListWorkChildrenParams) ([]ListWorkChildrenRow, error) {
+	rows, err := q.db.Query(ctx, listWorkChildren, arg.ParentIds, arg.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWorkChildrenRow
+	for rows.Next() {
+		var i ListWorkChildrenRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DecomposedFrom,
+			&i.SliceIndex,
+			&i.Repo,
+			&i.TriggerRef,
+			&i.State,
+			&i.RunnerKind,
+			&i.AutoDispatch,
+			&i.AccountID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkRuns = `-- name: ListWorkRuns :many
+WITH work AS (
+  SELECT r.id, r.repo, r.trigger_ref, r.parent_run_id, r.state, r.created_at,
+         r.state NOT IN ('succeeded', 'failed', 'cancelled') AS is_open,
+         r.state IN ('succeeded', 'failed')
+           AND COALESCE((SELECT max(s.ended_at) FROM stages s WHERE s.run_id = r.id), r.updated_at)
+               >= $4::timestamptz AS is_recent
+    FROM runs r
+   WHERE r.decomposed_from IS NULL
+     AND ($5::uuid IS NULL OR r.account_id = $5 OR r.account_id IS NULL)
+)
+SELECT r.id, r.repo, r.trigger_ref, r.state, r.pull_request_url, r.runner_kind,
+       r.auto_dispatch, r.account_id, r.created_at,
+       COALESCE(r.issue_context->>'title', '')::text AS issue_title,
+       EXISTS (SELECT 1 FROM audit_entries a
+                WHERE a.run_id = r.id AND a.category = ANY($1::text[])) AS merged
+  FROM work w
+  JOIN runs r ON r.id = w.id
+ WHERE (w.is_open
+        OR (w.is_recent
+            AND (w.state = 'failed'
+                 OR (COALESCE(r.pull_request_url, '') <> ''
+                     AND NOT EXISTS (SELECT 1 FROM audit_entries a
+                                      WHERE a.run_id = r.id
+                                        AND a.category = $2::text)))))
+   AND (NOT EXISTS (SELECT 1 FROM audit_entries a
+                     WHERE a.run_id = r.id AND a.category = ANY($1::text[]))
+        OR EXISTS (SELECT 1 FROM stages s
+                    WHERE s.run_id = r.id AND s.stage_type = 'deploy'
+                      AND s.state NOT IN ('succeeded', 'cancelled', 'superseded')))
+   -- Two anti-joins, not one with an OR, so each can hash.
+   AND NOT EXISTS (
+     SELECT 1 FROM work n
+      WHERE n.parent_run_id = w.id AND n.repo = w.repo AND n.created_at > w.created_at
+        AND NOT w.is_open
+        AND (w.state = 'failed' OR n.is_open OR n.state = 'succeeded' OR n.is_recent))
+   AND NOT EXISTS (
+     SELECT 1 FROM work n
+      WHERE n.trigger_ref = w.trigger_ref AND n.trigger_ref <> ''
+        AND n.repo = w.repo AND n.created_at > w.created_at
+        AND NOT w.is_open
+        AND (w.state = 'failed' OR n.is_open OR n.state = 'succeeded' OR n.is_recent))
+ ORDER BY r.created_at ASC, r.id ASC
+ LIMIT $3
+`
+
+type ListWorkRunsParams struct {
+	MergeCategories []string           `json:"merge_categories"`
+	ClosedCategory  string             `json:"closed_category"`
+	Lim             int32              `json:"lim"`
+	SettledAfter    pgtype.Timestamptz `json:"settled_after"`
+	AccountID       *uuid.UUID         `json:"account_id"`
+}
+
+type ListWorkRunsRow struct {
+	ID             uuid.UUID          `json:"id"`
+	Repo           string             `json:"repo"`
+	TriggerRef     *string            `json:"trigger_ref"`
+	State          string             `json:"state"`
+	PullRequestUrl *string            `json:"pull_request_url"`
+	RunnerKind     string             `json:"runner_kind"`
+	AutoDispatch   bool               `json:"auto_dispatch"`
+	AccountID      *uuid.UUID         `json:"account_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	IssueTitle     string             `json:"issue_title"`
+	Merged         bool               `json:"merged"`
+}
+
+// The unfinished pieces of work behind GET /v0/work (E40.22 / #6522), oldest
+// first and one row each: README.md, "Work list reads". Every rule is applied
+// BEFORE the LIMIT, so a bite drops the newest work, never the oldest.
+//
+// A run is listed when it is not terminal, or it failed inside the window, or
+// it succeeded inside the window with a pull request that is neither merged
+// nor closed. "Inside the window" compares settled_after with the newest stage
+// end, not with updated_at, which any later write or migration bumps.
+//
+// A merged run is finished unless a deploy stage is still open. A
+// decomposition child is never listed. A run with a newer attempt (a run made
+// from it, or a later run on the same repo and trigger_ref) is not listed, but
+// only once it is itself terminal: an open run is never hidden, whatever came
+// after it. A succeeded run is replaced only by an attempt that is open,
+// succeeded or recent, so a cancelled one does not hide its open pull request.
+//
+// The columns are listed, not SELECT *: workflow_spec and the issue body are
+// large and unused here.
+func (q *Queries) ListWorkRuns(ctx context.Context, arg ListWorkRunsParams) ([]ListWorkRunsRow, error) {
+	rows, err := q.db.Query(ctx, listWorkRuns,
+		arg.MergeCategories,
+		arg.ClosedCategory,
+		arg.Lim,
+		arg.SettledAfter,
+		arg.AccountID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWorkRunsRow
+	for rows.Next() {
+		var i ListWorkRunsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Repo,
+			&i.TriggerRef,
+			&i.State,
+			&i.PullRequestUrl,
+			&i.RunnerKind,
+			&i.AutoDispatch,
+			&i.AccountID,
+			&i.CreatedAt,
+			&i.IssueTitle,
+			&i.Merged,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkStages = `-- name: ListWorkStages :many
+SELECT id, run_id, sequence, stage_type, state, started_at, ended_at,
+       dispatched_at, updated_at, state_entered_at, progress
+  FROM stages
+ WHERE run_id = ANY($1::uuid[])
+ ORDER BY run_id ASC, sequence ASC, id ASC
+`
+
+type ListWorkStagesRow struct {
+	ID             uuid.UUID          `json:"id"`
+	RunID          uuid.UUID          `json:"run_id"`
+	Sequence       int32              `json:"sequence"`
+	StageType      string             `json:"stage_type"`
+	State          string             `json:"state"`
+	StartedAt      pgtype.Timestamptz `json:"started_at"`
+	EndedAt        pgtype.Timestamptz `json:"ended_at"`
+	DispatchedAt   pgtype.Timestamptz `json:"dispatched_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	StateEnteredAt pgtype.Timestamptz `json:"state_entered_at"`
+	Progress       []byte             `json:"progress"`
+}
+
+// Every stage of the given runs in one read, with its last heartbeat payload
+// (E40.22 / #6522).
+func (q *Queries) ListWorkStages(ctx context.Context, runIds []uuid.UUID) ([]ListWorkStagesRow, error) {
+	rows, err := q.db.Query(ctx, listWorkStages, runIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWorkStagesRow
+	for rows.Next() {
+		var i ListWorkStagesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RunID,
+			&i.Sequence,
+			&i.StageType,
+			&i.State,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.DispatchedAt,
+			&i.UpdatedAt,
+			&i.StateEnteredAt,
+			&i.Progress,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockRunForUpdate = `-- name: LockRunForUpdate :one
 SELECT id, repo, workflow_id, workflow_sha, trigger_source, trigger_ref, state, created_at, updated_at, installation_id, idempotency_key, parent_run_id, pull_request_url, required_checks_snapshot, workflow_spec, retry_attempt, max_retries_snapshot, runner_kind, issue_context, decomposed_from, cost_usd_total, resolved_model, drive, slice_index, runner_kind_resolved, upstream_run_id, account_id, working_dir, predicted_runtime_minutes, installation_ref, requires_charter, document_base_commit, auto_dispatch, repository_id FROM runs WHERE id = $1 FOR UPDATE
 `
