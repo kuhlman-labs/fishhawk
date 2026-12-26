@@ -82,11 +82,14 @@ func opPrivCreateFor(t *testing.T, ctx context.Context, f *pg16Roles, kind, tabl
 	// Run before the creator session closes and before pg16WithRoles drops
 	// the login. The independent observer remains open through both phases.
 	t.Cleanup(func() {
+		// Drop the relation first in case a trigger depends on the routine.
+		pg16Drop(t, creator, "DROP TABLE IF EXISTS "+table)
 		if routine != "" {
 			pg16Drop(t, creator, "DROP FUNCTION IF EXISTS "+routine)
 		}
-		pg16Drop(t, creator, "DROP TABLE IF EXISTS "+table)
-		pg16Drop(t, f.admin, "REVOKE REFERENCES(id) ON "+parents+" FROM "+role)
+		if len(parentTables) > 0 {
+			pg16Drop(t, f.admin, "REVOKE REFERENCES(id) ON "+parents+" FROM "+role)
+		}
 		pg16Drop(t, f.admin, "REVOKE SELECT, TRUNCATE, INSERT ON public.schema_migrations FROM "+role)
 		pg16Drop(t, f.admin, "REVOKE USAGE, CREATE ON SCHEMA public FROM "+role)
 		ctx, cancel := pg16Context()
@@ -101,14 +104,16 @@ func opPrivCreateFor(t *testing.T, ctx context.Context, f *pg16Roles, kind, tabl
 	})
 	repositoryExec(t, f.admin, "GRANT USAGE, CREATE ON SCHEMA public TO "+role)
 	repositoryExec(t, f.admin, "GRANT SELECT, TRUNCATE, INSERT ON public.schema_migrations TO "+role)
-	repositoryExec(t, f.admin, "GRANT REFERENCES(id) ON "+parents+" TO "+role)
+	if len(parentTables) > 0 {
+		repositoryExec(t, f.admin, "GRANT REFERENCES(id) ON "+parents+" TO "+role)
+	}
 	if !repositoryValue[bool](t, creator, `SELECT NOT pg_has_role(relowner,'MEMBER')
 		AND has_schema_privilege('public','USAGE') AND has_schema_privilege('public','CREATE')
 		AND has_table_privilege(oid,'SELECT') AND has_table_privilege(oid,'TRUNCATE') AND has_table_privilege(oid,'INSERT')
-		AND (SELECT bool_and(has_column_privilege(p,'id','REFERENCES') AND NOT has_table_privilege(p,'REFERENCES'))
+		AND (SELECT count(*)=0 OR bool_and(has_column_privilege(p,'id','REFERENCES') AND NOT has_table_privilege(p,'REFERENCES'))
 			FROM unnest($1::text[]) p)
 		FROM pg_class WHERE oid='public.schema_migrations'::regclass`, parentTables) {
-		t.Fatal("expected separate journal owner and restricted creator with REFERENCES(id)")
+		t.Fatal("expected separate journal owner and restricted creator with REFERENCES(id) on each FK parent")
 	}
 	return creator
 }

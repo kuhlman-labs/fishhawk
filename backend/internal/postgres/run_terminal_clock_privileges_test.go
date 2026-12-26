@@ -345,6 +345,11 @@ func TestRunTerminalClockDefaultACL(t *testing.T) {
 // migration login. Global revocations and schema additions compose differently.
 func clockDefaults(t *testing.T, f *pg16Roles, name string) {
 	t.Helper()
+	clockDefaultsFor(t, f, name, clockTable, clockRoutine)
+}
+
+func clockDefaultsFor(t *testing.T, f *pg16Roles, name, table, routine string) {
+	t.Helper()
 	alter := "ALTER DEFAULT PRIVILEGES "
 	if strings.HasSuffix(name, "-schema") {
 		alter += "IN SCHEMA public "
@@ -370,8 +375,8 @@ func clockDefaults(t *testing.T, f *pg16Roles, name string) {
 	t.Cleanup(func() {
 		// A committed grant in an unexpectedly successful install can
 		// otherwise keep the named probe login alive.
-		pg16Drop(t, f.admin, "DROP FUNCTION IF EXISTS "+clockRoutine+", public.acl_witness()")
-		pg16Drop(t, f.admin, "DROP TABLE IF EXISTS "+clockTable+", public.acl_witness")
+		pg16Drop(t, f.admin, "DROP TABLE IF EXISTS "+table+", public.acl_witness")
+		pg16Drop(t, f.admin, "DROP FUNCTION IF EXISTS "+routine+", public.acl_witness()")
 		if undo != "" {
 			pg16Drop(t, f.admin, alter+undo)
 		}
@@ -380,9 +385,9 @@ func clockDefaults(t *testing.T, f *pg16Roles, name string) {
 		var clean bool
 		err := f.observer.QueryRow(ctx, `SELECT to_regclass('public.acl_witness') IS NULL
 			AND to_regprocedure('public.acl_witness()') IS NULL AND to_regclass($1) IS NULL
-			AND to_regprocedure($2) IS NULL AND (`+defaults+`)=$3`, clockTable, clockRoutine, original).Scan(&clean)
+			AND to_regprocedure($2) IS NULL AND (`+defaults+`)=$3`, table, routine, original).Scan(&clean)
 		if err != nil || !clean {
-			t.Errorf("clock defaults cleanup: clean=%t err=%v", clean, err)
+			t.Errorf("creator defaults cleanup: clean=%t err=%v", clean, err)
 		}
 	})
 	if change != "" {
