@@ -215,7 +215,7 @@ type Orchestrator struct {
 	// implement review for a decomposed parent run after Advance
 	// dispatches the parent's review stage with the consolidated PR
 	// present (#1060), or its acceptance stage when acceptance runs ahead
-	// of review (#4785). Nil disables the dispatch — ordinary (non-
+	// of review (#4785), or to re-enter D5 on recovery (#5920). Nil disables the dispatch — ordinary (non-
 	// decomposed) runs and the CLI/dev posture are unaffected.
 	ConsolidatedReview ConsolidatedReviewDispatcher
 
@@ -240,7 +240,8 @@ type Orchestrator struct {
 	// FanInVerify, when wired, holds a decomposed parent's never-dispatched
 	// acceptance stage `pending` until the consolidated head's fan-in
 	// merge-candidate verify settles (#4785), in a workflow that orders
-	// acceptance before review. Wired by server.New as a back-reference
+	// acceptance before review. It may also implement FanInRecoveryGate
+	// to protect a reopened first round (#5920). Wired by server.New as a back-reference
 	// exactly like ConsolidatedReview / EffectiveAcceptance. Nil = the
 	// CLI/dev posture: acceptance dispatches as before (the consolidated PR is
 	// still opened first and the consolidated review still fired).
@@ -287,11 +288,11 @@ type Orchestrator struct {
 	// matching the defensive nil-URL posture elsewhere in this file.
 	ExternalURL string
 
-	// stageAdmissionLocks fences the acceptance-admission short-circuit walk
-	// (TryShortCircuitAcceptance) against the concurrent host-dispatch spawn
+	// stageAdmissionLocks fences Advance and TryShortCircuitAcceptance
+	// against each other and the concurrent host-dispatch spawn
 	// marker (server.handleHostDispatchStage) WITHIN one fishhawkd process
 	// (#1936). It maps a stage UUID -> *sync.Mutex; LockStageAdmission is the
-	// shared accessor both call sites use. Zero-value usable — the struct-literal
+	// shared accessor. Zero-value usable — the struct-literal
 	// construction used throughout production wiring and tests needs no
 	// constructor change (sync.Map's zero value is ready, and each mutex is
 	// created lazily via LoadOrStore).
@@ -391,10 +392,10 @@ func (o *Orchestrator) withConsolidatedPROpenDBLock(ctx context.Context, runID u
 
 // LockStageAdmission acquires the per-stage admission mutex for stageID and
 // returns its unlock function (#1936). It is the single fence shared by the
-// acceptance-admission short-circuit walk (TryShortCircuitAcceptance) and the
+// acceptance paths in Advance, TryShortCircuitAcceptance and the
 // host-dispatch spawn marker (server.handleHostDispatchStage): holding it across
 // each side's read -> admissibility/eligibility check -> transition serializes
-// the two so the marker cannot observe a walk-intermediate 'dispatched' and
+// the callers so the marker cannot observe a walk-intermediate 'dispatched' and
 // proceed to spawn while the walk continues to succeeded. The mutex is created
 // lazily on first use (LoadOrStore) and never evicted — see the
 // stageAdmissionLocks field comment for the accepted-trade-off rationale.
@@ -480,14 +481,14 @@ const (
 // orchestrator is intended to be called from a request handler,
 // not from a background loop.
 func (o *Orchestrator) Advance(ctx context.Context, runID uuid.UUID) (Outcome, error) {
-	return o.advance(ctx, runID, false, nil)
+	return o.advance(ctx, runID, advanceNormal, nil)
 }
 
 // InitializeHumanReviewFirst only initializes the first human review. Unlike
 // Advance, it cannot dispatch a later stage if another publisher parks the
 // review between the caller's eligibility check and this fresh repository read.
 func (o *Orchestrator) InitializeHumanReviewFirst(ctx context.Context, runID uuid.UUID) (Outcome, error) {
-	return o.advance(ctx, runID, true, nil)
+	return o.advance(ctx, runID, firstHumanReviewOnly, nil)
 }
 
 // AdvanceRetriedStage also returns the dispatch disposition of the requested
@@ -496,7 +497,7 @@ func (o *Orchestrator) InitializeHumanReviewFirst(ctx context.Context, runID uui
 // the retry handler reads the stage back.
 func (o *Orchestrator) AdvanceRetriedStage(ctx context.Context, runID, stageID uuid.UUID) (run.StageState, error) {
 	receipt := retryDispatch{stageID: stageID}
-	_, err := o.advance(ctx, runID, false, &receipt)
+	_, err := o.advance(ctx, runID, advanceNormal, &receipt)
 	return receipt.state, err
 }
 
@@ -505,7 +506,22 @@ type retryDispatch struct {
 	state   run.StageState
 }
 
-func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanReviewOnly bool, retry *retryDispatch) (Outcome, error) {
+type advanceMode int
+
+const (
+	advanceNormal advanceMode = iota
+	firstHumanReviewOnly
+	afterFirstReviewStart
+)
+
+// AdvanceAfterFirstReviewStart wakes pending acceptance after the winning
+// first start append (#5920). The round already exists. Suppress its re-fire
+// even if a short circuit immediately advances to human review.
+func (o *Orchestrator) AdvanceAfterFirstReviewStart(ctx context.Context, runID uuid.UUID) (Outcome, error) {
+	return o.advance(ctx, runID, afterFirstReviewStart, nil)
+}
+
+func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, mode advanceMode, retry *retryDispatch) (Outcome, error) {
 	if o.Runs == nil {
 		return OutcomeNoOp, errors.New("orchestrator: Runs is nil")
 	}
@@ -524,7 +540,7 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanR
 		return OutcomeNoOp, fmt.Errorf("orchestrator: list stages: %w", err)
 	}
 
-	if firstHumanReviewOnly {
+	if mode == firstHumanReviewOnly {
 		if len(stages) == 0 {
 			return OutcomeNoOp, nil
 		}
@@ -608,7 +624,7 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanR
 		}
 	}
 
-	if firstHumanReviewOnly && next == nil {
+	if mode == firstHumanReviewOnly && next == nil {
 		return OutcomeNoOp, nil
 	}
 	if next == nil {
@@ -695,29 +711,57 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanR
 		return OutcomeDispatched, nil
 	}
 
-	// #4785 / #4846: a workflow that orders acceptance BEFORE review
-	// (feature_change) reaches a decomposed parent's acceptance stage first, and
-	// the ADR-032 review-gate block below never fires there. So the
-	// consolidation tail runs here instead: open the consolidated PR, hold
-	// acceptance `pending` until the consolidated head's fan-in verify settles,
-	// then dispatch it and fire the consolidated review (below). Placed BEFORE
-	// the acceptance short-circuit (#4846): a parent whose approved plan
-	// satisfies a short-circuit predicate must not record its acceptance verdict
-	// before the consolidated head exists or is verified. A released parent's
-	// short-circuit verdict carries the judged head (fanInHead) as head_sha, and
-	// its re-entered Advance reaches the review gate, which fires the
-	// consolidated review as before.
-	isParentAcceptance := false
-	fanInHead := ""
-	if next.Type == run.StageTypeAcceptance && r.DecomposedFrom == nil {
-		updated, gate, err := o.consolidateBeforeAcceptance(ctx, r, stages, next)
+	// A pending human gate cannot overtake a decomposed parent's earlier
+	// acceptance, even after the first review round (#5920).
+	if next.Type == run.StageTypeReview && next.ExecutorKind == run.ExecutorHuman && r.DecomposedFrom == nil {
+		held, err := o.holdHumanReview(ctx, r, stages, next, mode)
+		if err != nil || held {
+			return OutcomeNoOp, err
+		}
+	}
+
+	// Open the PR outside admission. Then re-read the target and decide
+	// under the same fence as the marker, keeping it through settlement or
+	// dispatch (including a hosted trigger). Never enter D5 under this lock.
+	var releaseAcceptance func()
+	var gate fanInDecision
+	if next.Type == run.StageTypeAcceptance {
+		if r.DecomposedFrom == nil && firstImplementStageID(stages) != uuid.Nil && (r.PullRequestURL == nil || *r.PullRequestURL == "") {
+			anchor := next
+			for _, stage := range stages {
+				if stage.Type == run.StageTypeReview {
+					anchor = stage
+					break
+				}
+			}
+			if _, err := o.maybeOpenConsolidatedPR(ctx, r, anchor); err != nil {
+				return OutcomeNoOp, fmt.Errorf("orchestrator: open consolidated pr: %w", err)
+			}
+		}
+
+		releaseAcceptance = sync.OnceFunc(o.LockStageAdmission(next.ID))
+		defer releaseAcceptance()
+		r, stages, next, err = o.readAcceptance(ctx, runID, next.ID)
+		if err != nil || next == nil || next.State != run.StageStatePending {
+			return OutcomeNoOp, err
+		}
+		for _, stage := range stages {
+			if stage.Sequence < next.Sequence && (stage.State == run.StageStatePending || stage.State == run.StageStateFailed || stage.State == run.StageStateCancelled) {
+				return OutcomeNoOp, nil
+			}
+		}
+		if DeployAheadNotSucceeded(stages, next) != nil {
+			return OutcomeNoOp, nil
+		}
+		gate, err = o.consolidateBeforeAcceptance(ctx, r, stages, next)
 		if err != nil {
 			return OutcomeNoOp, fmt.Errorf("orchestrator: consolidate before acceptance: %w", err)
 		}
-		r = updated
-		isParentAcceptance = gate.isParent
-		fanInHead = gate.headSHA
 		if gate.held {
+			releaseAcceptance()
+			if gate.requestReview && mode != afterFirstReviewStart {
+				o.ConsolidatedReview.DispatchConsolidatedReview(ctx, r.ID, gate.base, consolidatedBranch(r.ID))
+			}
 			return OutcomeNoOp, nil
 		}
 	}
@@ -755,7 +799,7 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanR
 	if next.Type == run.StageTypeAcceptance && o.Artifacts != nil {
 		// Advance passes no before-settle callback: consolidateBeforeAcceptance
 		// has already recorded any fail-open release above.
-		sc, _, err := o.tryShortCircuitAcceptanceCore(ctx, r, stages, next, fanInHead, nil)
+		sc, _, err := o.tryShortCircuitAcceptanceCore(ctx, r, stages, next, gate.headSHA, nil)
 		if err != nil {
 			return OutcomeNoOp, err
 		}
@@ -764,7 +808,8 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanR
 			// emitted; re-enter Advance so the now-terminal acceptance stage
 			// lets the run reach completeRun → succeeded (or the next stage)
 			// in the SAME call.
-			return o.Advance(ctx, runID)
+			releaseAcceptance()
+			return o.advance(ctx, runID, mode, nil)
 		}
 	}
 
@@ -833,6 +878,10 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanR
 		o.emitAcceptanceDispatched(ctx, r.ID, next.ID, next.Sequence, string(next.ExecutorKind))
 	}
 
+	if releaseAcceptance != nil {
+		releaseAcceptance()
+	}
+
 	// ADR-032 / #1060: once the decomposed parent's review stage is
 	// dispatched WITH the consolidated PR present, dispatch the gating
 	// implement review against the whole consolidated diff (the diff that
@@ -844,18 +893,20 @@ func (o *Orchestrator) advance(ctx context.Context, runID uuid.UUID, firstHumanR
 	// DecomposedFrom==nil run with a PR but no children, e.g. a normal
 	// feature run) and dedups its own re-fire. base/head match
 	// maybeOpenConsolidatedPR exactly. The acceptance arm (#4785) fires it
-	// too, once acceptance is released; the later review-gate re-fire dedups
+	// too, once initial acceptance is released. A recovery wake already
+	// has a round. The later review-gate re-fire dedups
 	// through the dispatcher's started-key guard.
 	//
 	// The base is the repository's resolved default branch (#4660). An
 	// unresolved read SKIPS the review dispatch with a WARN naming the
 	// reason — the stage dispatch above already happened, the run's review
-	// status stays none, and the operator's remedy is the first-round
-	// review re-run verb, which refuses with the same named reason until the
-	// forge read recovers.
-	if err == nil && (isParentReviewGate || isParentAcceptance) && o.ConsolidatedReview != nil &&
+	// status stays none until the forge read recovers and review is retried.
+	if err == nil && mode != afterFirstReviewStart && (isParentReviewGate || (gate.isParent && !gate.recovery)) && o.ConsolidatedReview != nil &&
 		r.PullRequestURL != nil && *r.PullRequestURL != "" {
-		base, berr := o.runBaseBranch(ctx, r)
+		base, berr := gate.base, gate.baseErr
+		if base == "" && berr == nil {
+			base, berr = o.runBaseBranch(ctx, r)
+		}
 		if berr != nil {
 			reason, _ := defaultbranch.ReasonOf(berr)
 			o.logger().LogAttrs(ctx, slog.LevelWarn, "orchestrator: consolidated review not dispatched: default branch unresolved",
@@ -979,72 +1030,59 @@ func (o *Orchestrator) runStagesAllTerminal(ctx context.Context, runID uuid.UUID
 	return true, nil
 }
 
-// consolidateBeforeAcceptance runs a decomposed parent's consolidation tail
-// ahead of its acceptance stage (#4785), returning (updated run, gate, err).
-//
-//	(a) A run with no implement stage, or no decomposed children, is
-//	    untouched: (r, fanInGate{}, nil).
-//	(b) The consolidated PR is opened when the run carries no URL yet, anchored
-//	    on the run's review-type stage (falling back to next) so
-//	    consolidated_pr_opened keeps its review-stage anchor. An open error is
-//	    returned so the next Advance retries — the review-gate posture.
-//	(c) decideFanInAcceptance (shared with DecomposedParentFanInHold, #4846)
-//	    decides. Held (the read-only FanInVerify hook answered unsettled): fire
-//	    DispatchConsolidatedReview (which starts the verify-only pass on an
-//	    unverified head and holds otherwise), log, and report held — acceptance
-//	    stays `pending`. A hook error is returned (acceptance stays pending).
-//	    The hook's base is the resolved default branch (#4660); an
-//	    unresolved one is WARN-logged with its reason and consults no hook.
-//	(d) Otherwise not held: the caller short-circuits or dispatches acceptance
-//	    and fires the consolidated review. Every release with no fan-in verify
-//	    consulted (a nil hook, no consolidated PR, an unresolved base, or a hook
-//	    answer carrying an UnavailableReason) is logged and recorded as
-//	    fan_in_verify_unavailable (#4792); it is a signal, never a hold. A
-//	    verified release carries the judged head in gate.headSHA.
-//
-// holdAttempts counts consecutive holds per parent in-process so a repeated
-// hold with no trigger row (the pass could not start) is distinguishable in
-// the log from the first one.
-func (o *Orchestrator) consolidateBeforeAcceptance(ctx context.Context, r *run.Run, stages []*run.Stage, next *run.Stage) (*run.Run, fanInGate, error) {
+// holdHumanReview enforces ordering independently of PR, verify and review
+// history. A local park leaves human review next in the walk. Re-enter D5
+// for a proven first round without dispatching acceptance again.
+func (o *Orchestrator) holdHumanReview(ctx context.Context, r *run.Run, stages []*run.Stage, next *run.Stage, mode advanceMode) (bool, error) {
+	for _, acc := range stages {
+		if acc.Type != run.StageTypeAcceptance || acc.Sequence >= next.Sequence || acc.State.IsTerminal() {
+			continue
+		}
+		if acc.State != run.StageStateAwaitingHostDispatch || mode == afterFirstReviewStart {
+			return hasDecomposedChildren(ctx, o.Runs, r.ID)
+		}
+		unlock := o.LockStageAdmission(acc.ID)
+		parent, err := hasDecomposedChildren(ctx, o.Runs, r.ID)
+		if err != nil || !parent {
+			unlock()
+			return parent, err
+		}
+		fresh, rows, target, err := o.readAcceptance(ctx, r.ID, acc.ID)
+		var d fanInDecision
+		if err == nil && target != nil && target.State == run.StageStateAwaitingHostDispatch {
+			d, err = o.recoveryDecision(ctx, fresh, rows, true)
+		}
+		unlock()
+		if d.requestReview {
+			o.ConsolidatedReview.DispatchConsolidatedReview(ctx, fresh.ID, d.base, consolidatedBranch(fresh.ID))
+		}
+		return true, err
+	}
+	return false, nil
+}
+
+// consolidateBeforeAcceptance decides under admission, after any PR open.
+// Record releases here, but leave any D5 dispatch to the unlocked caller.
+func (o *Orchestrator) consolidateBeforeAcceptance(ctx context.Context, r *run.Run, stages []*run.Stage, next *run.Stage) (fanInDecision, error) {
 	isParent, err := o.decomposedParentForAcceptance(ctx, r, stages)
+	if err != nil || !isParent {
+		return fanInDecision{}, err
+	}
+	d, err := o.decideFanInAcceptance(ctx, r, stages)
 	if err != nil {
-		return r, fanInGate{}, err
+		return fanInDecision{}, err
 	}
-	if !isParent {
-		return r, fanInGate{}, nil
-	}
-
-	if r.PullRequestURL == nil || *r.PullRequestURL == "" {
-		reviewStage := next
-		for _, s := range stages {
-			if s.Type == run.StageTypeReview {
-				reviewStage = s
-				break
-			}
-		}
-		updated, err := o.maybeOpenConsolidatedPR(ctx, r, reviewStage)
-		if err != nil {
-			return r, fanInGate{isParent: true}, fmt.Errorf("open consolidated pr: %w", err)
-		}
-		r = updated
-	}
-
-	// The PR open above already ran, so prOpenPending is false: a PR-less run
-	// here is one whose open skipped gracefully.
-	d, err := o.decideFanInAcceptance(ctx, r, false)
-	if err != nil {
-		return r, fanInGate{isParent: true}, err
-	}
+	d.isParent = true
 	if d.held {
-		o.ConsolidatedReview.DispatchConsolidatedReview(ctx, r.ID, d.base, consolidatedBranch(r.ID))
-		o.logger().LogAttrs(ctx, slog.LevelInfo, "orchestrator advance no-op: decomposed parent acceptance held until the consolidated fan-in verify settles; release it by dispatching the parent's re-opened IMPLEMENT stage (the verify-only pass), not the acceptance stage",
+		o.logger().LogAttrs(ctx, slog.LevelInfo, "orchestrator advance no-op: decomposed parent acceptance held until the consolidated fan-in verify settles",
+			slog.String("remedy", d.remedy),
 			slog.String("run_id", r.ID.String()),
 			slog.String("acceptance_stage_id", next.ID.String()),
 			slog.String("consolidated_branch", consolidatedBranch(r.ID)),
 			slog.String("head_sha", d.headSHA),
 			slog.Int("hold_attempt", o.noteFanInAcceptanceHold(r.ID)),
 		)
-		return r, fanInGate{isParent: true, held: true, headSHA: d.headSHA}, nil
+		return d, nil
 	}
 	// Every skip of the hold names itself (#4792): a release with no fan-in
 	// verify consulted is logged and recorded as fan_in_verify_unavailable,
@@ -1060,7 +1098,7 @@ func (o *Orchestrator) consolidateBeforeAcceptance(ctx context.Context, r *run.R
 		o.recordFanInVerifyUnavailable(ctx, r, next, d.unavailableReason, d.unavailableDetail)
 	}
 	o.clearFanInAcceptanceHold(r.ID)
-	return r, fanInGate{isParent: true, headSHA: d.headSHA}, nil
+	return d, nil
 }
 
 // noteFanInAcceptanceHold increments and returns the in-process consecutive
@@ -1122,15 +1160,9 @@ func (o *Orchestrator) clearFanInAcceptanceHold(runID uuid.UUID) {
 func (o *Orchestrator) maybeOpenConsolidatedPR(ctx context.Context, r *run.Run, reviewStage *run.Stage) (*run.Run, error) {
 	// (a) Only decomposed parents. A run with zero children is an
 	// ordinary PR-less / commit-yourself run — never open a PR for it.
-	children, err := o.Runs.ListRuns(ctx, run.ListRunsFilter{
-		DecomposedFrom: &r.ID,
-		Limit:          1,
-	})
-	if err != nil {
-		return r, fmt.Errorf("list decomposed children: %w", err)
-	}
-	if len(children) == 0 {
-		return r, nil
+	parent, err := hasDecomposedChildren(ctx, o.Runs, r.ID)
+	if err != nil || !parent {
+		return r, err
 	}
 
 	// Lock order: the in-process mutex FIRST, then the cross-process advisory
@@ -2086,6 +2118,30 @@ func (o *Orchestrator) effectiveAcceptanceVerification(ctx context.Context, runI
 	return v
 }
 
+// readAcceptance refreshes the admission snapshot under LockStageAdmission.
+// A missing or moved target (including a marker that won the CAS) is a no-op.
+func (o *Orchestrator) readAcceptance(ctx context.Context, runID, stageID uuid.UUID) (*run.Run, []*run.Stage, *run.Stage, error) {
+	r, err := o.Runs.GetRun(ctx, runID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("orchestrator: get run for acceptance admission: %w", err)
+	}
+	stages, err := o.Runs.ListStagesForRun(ctx, runID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("orchestrator: list stages for acceptance admission: %w", err)
+	}
+	var target *run.Stage
+	for _, s := range stages {
+		if s.ID == stageID {
+			target = s
+			break
+		}
+	}
+	if r.State.IsTerminal() || target == nil || target.Type != run.StageTypeAcceptance || !run.AcceptanceIsDispatchable(target.State) {
+		return nil, nil, nil, nil
+	}
+	return r, stages, target, nil
+}
+
 // TryShortCircuitAcceptance is the exported entry point (#1928) the acceptance-
 // admission endpoint calls BEFORE a local host dispatch spawns a runner. It
 // evaluates the same three short-circuit predicates the Advance arm does, but
@@ -2148,7 +2204,7 @@ func (o *Orchestrator) effectiveAcceptanceVerification(ctx context.Context, runI
 // the before-settle callback only when a short-circuit predicate matched, so its
 // fan_in_verify_unavailable row precedes the verdict (when the best-effort append
 // succeeds) and a non-matching plan records nothing here. An awaiting_host_dispatch
-// target skips the predicate: Advance parked it there only after the hold released.
+// target checks only first-round recovery (#5920), retaining R1 otherwise.
 func (o *Orchestrator) TryShortCircuitAcceptance(ctx context.Context, runID, stageID uuid.UUID) (*AcceptanceShortCircuit, bool, error) {
 	if o.Runs == nil {
 		return nil, false, errors.New("orchestrator: Runs is nil")
@@ -2168,60 +2224,25 @@ func (o *Orchestrator) TryShortCircuitAcceptance(ctx context.Context, runID, sta
 	}
 	defer releaseLock()
 
-	r, err := o.Runs.GetRun(ctx, runID)
-	if err != nil {
-		return nil, false, fmt.Errorf("orchestrator: get run for acceptance admission: %w", err)
-	}
-	stages, err := o.Runs.ListStagesForRun(ctx, runID)
-	if err != nil {
-		return nil, false, fmt.Errorf("orchestrator: list stages for acceptance admission: %w", err)
-	}
-	var target *run.Stage
-	for _, s := range stages {
-		if s.ID == stageID {
-			target = s
-			break
-		}
-	}
-	if target == nil {
-		return nil, false, nil
-	}
-	// Dispatch-admissible only: pending or the local 'awaiting_host_dispatch' park
-	// (#1912) an operator host dispatch finds. 'dispatched' is deliberately EXCLUDED
-	// post-#1936 — under the fence above, a 'dispatched' read here means the marker
-	// won the CAS (a spawn attempt exists), so short-circuiting would double-drive.
-	// Any other state — already succeeded/failed, a run in flight, or a
-	// migration-missed legacy 'dispatched' park — is a non-admissible no-op
-	// (short_circuited:false), never a state change; a legacy park degrades to the
-	// normal operator-dispatched spawn path (pre-#1928 behavior, safe).
-	if target.State != run.StageStatePending &&
-		target.State != run.StageStateAwaitingHostDispatch {
-		return nil, false, nil
+	r, stages, target, err := o.readAcceptance(ctx, runID, stageID)
+	if err != nil || target == nil {
+		return nil, false, err
 	}
 
-	// #4846: a top-level decomposed parent's PENDING acceptance is held until
-	// its consolidated head's fan-in verify settles, exactly as Advance holds it
-	// (the shared read-only predicate), so the admission walk cannot settle it
-	// behind Advance's back. Evaluated under the admission lock and before any
-	// mutation; an error returns with nothing mutated. An awaiting_host_dispatch
-	// target skips the predicate (R1): Advance parked it there only after the
-	// hold released, and run.FixupStage tolerates only a pending acceptance.
-	var hold FanInHold
-	if target.State == run.StageStatePending {
-		hold, err = o.DecomposedParentFanInHold(ctx, r, stages)
-		if err != nil {
-			return nil, false, fmt.Errorf("orchestrator: fan-in verify hold for acceptance admission: %w", err)
-		}
-		if hold.Held {
-			o.logger().LogAttrs(ctx, slog.LevelInfo, "orchestrator: acceptance admission held: decomposed parent acceptance waits for the consolidated fan-in verify to settle; see the orchestrator README (Consolidation before acceptance) for the remedy",
-				slog.String("run_id", r.ID.String()),
-				slog.String("stage_id", target.ID.String()),
-				slog.String("hold_cause", hold.HoldCause),
-				slog.String("consolidated_branch", hold.ConsolidatedBranch),
-				slog.String("head_sha", hold.HeadSHA),
-			)
-			return nil, false, nil
-		}
+	hold, err := o.AcceptanceFanInHold(ctx, r, stages, target)
+	if err != nil {
+		return nil, false, fmt.Errorf("orchestrator: fan-in verify hold for acceptance admission: %w", err)
+	}
+	if hold.Held {
+		o.logger().LogAttrs(ctx, slog.LevelInfo, "orchestrator: acceptance admission held: see the orchestrator README (Consolidation before acceptance) for the remedy",
+			slog.String("run_id", r.ID.String()),
+			slog.String("stage_id", target.ID.String()),
+			slog.String("hold_cause", hold.HoldCause),
+			slog.String("remedy", hold.Remedy),
+			slog.String("consolidated_branch", hold.ConsolidatedBranch),
+			slog.String("head_sha", hold.HeadSHA),
+		)
+		return nil, false, nil
 	}
 
 	// POINT OF NO RETURN (binding condition 1, #1936): from here the walk may

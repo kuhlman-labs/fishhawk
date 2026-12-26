@@ -824,7 +824,7 @@ func TestRerunReview_FirstRoundRefusals(t *testing.T) {
 		{
 			name: "reviewer unwired", opts: redispatchFixtureOpts{reviewerUnwired: true},
 			seed:     seedFirstRoundParent,
-			wantCode: rerunCodeIneligible, wantReason: redispatchSlugReviewerUnwired,
+			wantCode: rerunCodeIneligible, wantReason: redispatchSlugReviewerUnwired, wantInMsg: "restore the reviewer backend",
 		},
 		{
 			name: "no agent reviewers", opts: redispatchFixtureOpts{spec: specRedispatchNoReviewers},
@@ -834,7 +834,7 @@ func TestRerunReview_FirstRoundRefusals(t *testing.T) {
 		{
 			name: "gating authority", opts: redispatchFixtureOpts{spec: specRerunGatingImplement},
 			seed:     seedFirstRoundParent,
-			wantCode: rerunCodeIneligible, wantReason: redispatchSlugGatingAuthority, wantInMsg: "fishhawk_fixup_stage",
+			wantCode: rerunCodeIneligible, wantReason: redispatchSlugGatingAuthority, wantInMsg: "fishhawk_rebase_run_branch",
 		},
 		{
 			name: "consolidated PR not open",
@@ -949,7 +949,7 @@ func TestRerunReview_FirstRoundFanInHoldIs502(t *testing.T) {
 		wantInMsg string
 	}{
 		{
-			name: "failed verdict",
+			name: "failed",
 			seed: func(t *testing.T, f *redispatchFixture) {
 				seedRerunMergeCandidateTrigger(t, f)
 				f.appendAt(t, f.implStage.ID, beforeBoot, CategoryMergeCandidateVerified, mergeCandidateVerifiedPayload{
@@ -957,15 +957,21 @@ func TestRerunReview_FirstRoundFanInHoldIs502(t *testing.T) {
 					Result: mergeCandidateResultFailed, OutputTail: "x", OutputUntrusted: true,
 				})
 			},
-			wantState: mergeCandidateStateFailed, wantInMsg: "fishhawk_fixup_stage",
+			wantState: mergeCandidateStateFailed, wantInMsg: "rerun_failed_verify:true",
 		},
 		{
-			name:      "pass in flight",
+			name:      "in_flight",
 			seed:      seedRerunMergeCandidateTrigger,
-			wantState: mergeCandidateStateInFlight, wantInMsg: "await it",
+			wantState: mergeCandidateStateInFlight, wantInMsg: "await its report",
 		},
 		{
-			name: "state unreadable",
+			name: "unverified",
+			// A running implement stage cannot be reopened by D5.
+			seed:      func(*testing.T, *redispatchFixture) {},
+			wantState: mergeCandidateStateUnverified, wantInMsg: "plain confirmed",
+		},
+		{
+			name: "unreadable",
 			seed: func(t *testing.T, f *redispatchFixture) {
 				// The classifier's first read fails, so the hold fails
 				// closed AND the verb's re-read cannot name a state.
@@ -973,7 +979,7 @@ func TestRerunReview_FirstRoundFanInHoldIs502(t *testing.T) {
 				f.au.listByCategoryErrCategory = CategoryBranchRebased
 				f.au.mu.Unlock()
 			},
-			wantState: rerunMergeCandidateUnreadable, wantInMsg: "fishhawkd log",
+			wantState: rerunMergeCandidateUnreadable, wantInMsg: "retry the read",
 		},
 	}
 	for _, tc := range cases {
@@ -1002,6 +1008,13 @@ func TestRerunReview_FirstRoundFanInHoldIs502(t *testing.T) {
 			}
 			if !strings.Contains(rec.Body.String(), tc.wantInMsg) {
 				t.Errorf("message does not name %q:\n%s", tc.wantInMsg, rec.Body.String())
+			}
+			if tc.name == "failed" {
+				for _, part := range []string{"infrastructure", "reason", "fishhawk_fixup_stage", "non-agent operator credential", "operator_concern", "budget"} {
+					if !strings.Contains(rec.Body.String(), part) {
+						t.Errorf("missing %s: %s", part, rec.Body)
+					}
+				}
 			}
 			if rows, _ := firstRoundRows(t, f); len(rows) != 1 {
 				t.Errorf("%s rows = %d, want 1", categoryReviewRoundRerunRequested, len(rows))
@@ -1061,6 +1074,16 @@ func (a *startedReadCountingAudit) ListForRunByCategory(ctx context.Context, run
 // before any write; an append failure is a 500 with no compare; a failed
 // post-dispatch re-read is a 500 (the row stands, the round's fate unread).
 func TestRerunReview_FirstRoundReadAndAppendErrors(t *testing.T) {
+	t.Run("invalid_spec", func(t *testing.T) {
+		gh, paths := recordingCompareClient(t, cannedCompareOneFile)
+		f := newRedispatchFixture(t, redispatchFixtureOpts{github: gh, spec: []byte("invalid")})
+		seedFirstRoundParent(t, f)
+		rec := postRerun(t, f.s, f.runRow.ID.String(), rerunOperator())
+		if code, _ := rerunErr(t, rec); rec.Code != 500 || code != rerunCodeCheckFailed || len(paths()) != 0 {
+			t.Fatalf("want unreadable declaration before compare, got %d %s", rec.Code, rec.Body)
+		}
+		assertNothingRerun(t, f, 0)
+	})
 	t.Run("children list", func(t *testing.T) {
 		gh, paths := recordingCompareClient(t, cannedCompareOneFile)
 		f := newRedispatchFixture(t, redispatchFixtureOpts{github: gh})
