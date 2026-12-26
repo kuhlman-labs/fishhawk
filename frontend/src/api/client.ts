@@ -16,6 +16,7 @@ import type {
   AcceptanceArbitrationResult,
   ApiError,
   ApprovalRequest,
+  ApprovalResult,
   Artifact,
   AttentionList,
   AuditEntry,
@@ -225,17 +226,11 @@ export const api = {
     return request(`/v0/artifacts/${encodeURIComponent(artifactId)}`);
   },
 
-  submitApproval(stageId: string, body: ApprovalRequest): Promise<Stage> {
+  submitApproval(stageId: string, body: ApprovalRequest): Promise<ApprovalResult> {
     return request(`/v0/stages/${encodeURIComponent(stageId)}/approvals`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    });
-  },
-
-  retryStage(stageId: string): Promise<Stage> {
-    return request(`/v0/stages/${encodeURIComponent(stageId)}/retry`, {
-      method: 'POST',
     });
   },
 

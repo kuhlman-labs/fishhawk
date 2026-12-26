@@ -40,14 +40,10 @@ changes don't pay the install/test cost.
   (#1715): pure derivations (`narrative.ts`) and the composed loader
   (`use-run-narrative.ts`). See "Run-detail evidence narrative" below.
 - `src/decisions/` — one screen per decision at `/decisions/:itemId`, built to
-  the style guide. File requests (`scope_amendment`) are here; the other kinds
-  still expand inside their queue card. There is no single-item endpoint, so
-  the route reads the queue and never treats an item missing from an incomplete
-  list as answered.
-- `src/attention/` — the attention-queue item card
-  (`attention-item.tsx`), one per-kind context renderer, plus the
-  decision write surface (`decision-verbs.ts`, `decision-form.tsx`,
-  `decision-panel.tsx`, `plan-gate-decision.tsx`) wired in E40.2.
+  the style guide. See "Decision screens" below.
+- `src/attention/` — the attention-queue item card (`attention-item.tsx`),
+  the answers each kind may offer (`decision-verbs.ts`), and form state still
+  used by the bridge panels (`decision-form.tsx`).
 - `src/plan/` — the plan-document renderer (`plan-document.tsx`)
   and its section primitives (`sections.tsx`). Each `standard_v1`
   field is its own section so the side nav anchors line up
@@ -152,15 +148,12 @@ to come:
 - **Audit search** under `/audit` is still a placeholder. The
   per-run audit list at `/runs/:id#audit` is wired (E7.4) but the
   global search across runs is later in E7.
-- **Regenerate** in the plan-review header
-  ([#146](https://github.com/kuhlman-labs/fishhawk/issues/146)) — renders disabled until E8.3 wires re-execution.
 
 ## Attention queue — the home page (E40.1 / #1713)
 
 `/` renders `src/routes/attention.tsx` ("Needs You"), a ranked list from
 `GET /v0/attention` (`api.listAttention`) of every decision parked on a
-human across runs and campaigns. It was read-only in E40.1; E40.2 wired the
-inline decision write surface (below), so cards are now actionable. The runs
+human across runs and campaigns. Each card links to its decision screen. The runs
 list is unchanged at `/runs`; the shell's first nav entry points at `/`.
 
 - **Six item kinds**, rendered by `src/attention/attention-item.tsx`:
@@ -172,9 +165,7 @@ list is unchanged at `/runs`; the shell's first nav entry points at `/`.
   labelled "Unknown item" fallback).
 - **Links are server-emitted.** Each card links to the item's
   `detail_path` (`/runs/…` or `/campaigns/…`), never a client-derived
-  path. The card also carries an inline decision affordance (see the E40.2
-  section below); DISPATCH / re-execution affordances stay excluded, and
-  the link target is still never re-derived here.
+  path.
 - **Completeness is never silent.** `truncated: true` or a non-empty
   `degraded[]` renders a "This list is incomplete." banner listing each
   reason, INCLUDING when `items` is empty — in that case the "Nothing
@@ -186,39 +177,33 @@ list is unchanged at `/runs`; the shell's first nav entry points at `/`.
   field rename on either side of the wire fails a test. Do not
   hand-author a second copy of that payload.
 
-## Decision write surface (E40.2 / #1717)
+## Decision screens
 
-Each queue card with a decision endpoint gains a `Decide` disclosure
-(`src/attention/attention-item.tsx`) that expands an inline per-kind panel
-(`src/attention/decision-panel.tsx`). No new backend endpoint and no OpenAPI
-change — every write rides an EXISTING route through the shared `api` client
-(CSRF auto-attach covers all four POSTs):
+Every decision has its own screen at `/decisions/:itemId` (`src/decisions/`),
+built to the [style guide](STYLE_GUIDE.md). The queue holds no forms.
 
-| Kind                             | Verbs              | Endpoint                                                       |
-| -------------------------------- | ------------------ | -------------------------------------------------------------- |
-| `plan_gate`                      | Approve / Reject   | `POST /v0/stages/{id}/approvals` (reuses `ApprovalPanel`)      |
-| `scope_amendment` (own screen)   | Allow / Deny       | `POST /v0/runs/{run}/scope-amendments/{id}/decision`           |
-| `split_verdict`, `paged_concern` | Waive / Defer      | `POST /v0/concerns/{id}/waive`, `POST /v0/concerns/{id}/defer` |
-| `acceptance_disposition`         | Record arbitration | `POST /v0/runs/{run}/acceptance-arbitration`                   |
-| `attend_human_led_campaign`      | —                  | no decision endpoint; no submit control                        |
+| Kind                             | Answers          | Endpoint                                                   |
+| -------------------------------- | ---------------- | ---------------------------------------------------------- |
+| `plan_gate`                      | Approve / Reject | `POST /v0/stages/{id}/approvals`                           |
+| `scope_amendment`                | Allow / Deny     | `POST /v0/runs/{run}/scope-amendments/{id}/decision`       |
+| `split_verdict`, `paged_concern` | Waive / Defer    | `POST /v0/concerns/{id}/waive`, `/defer`                   |
+| a suggested waive on a concern   | Accept / Reject  | `POST /v0/concerns/{id}/waive-proposal/confirm`, `/reject` |
+| `acceptance_disposition`         | Accept           | `POST /v0/runs/{run}/acceptance-arbitration`               |
+| `attend_human_led_campaign`      | none             | no endpoint                                                |
 
-- **`DECISION_VERBS` (`decision-verbs.ts`) is the single source** of which
-  verbs each kind offers; the panels render their buttons from it, and
-  `isDrivePlaneVerb` proves no verb — and no rendered button/link — is a
-  re-execution ("drive-plane") affordance. Adding a drive-plane verb goes red.
-- **Remove only on a confirmed write.** A 2xx removes the resolved item from
-  the live list via route-local state (keyed on `item.id`) — no refetch, no
-  reload. Any non-2xx leaves the item and renders the error envelope inline.
-  For `plan_gate` the item is resolved from `ApprovalPanel`'s `onSubmitted`
-  (fired only after the POST resolves), NOT its optimistic `onUpdate`.
-- **Fail closed on a missing id.** `run_id` / `stage_id` / `concern_id` /
-  `amendment_id` are optional on the wire, so a panel whose required ids are
-  absent renders a named refusal and no submit button rather than building a
-  `/runs/undefined/...` URL.
-- **`ApprovalPanel` gained two optional props** — `onSubmitted` and
-  `showRegenerate` (default `true`) — both preserving every existing call
-  site. The queue passes `showRegenerate={false}` because Regenerate is a
-  drive-plane verb.
+- **`DECISION_VERBS` is the only source of answers.** Tests check that each
+  screen offers exactly those, and that no control restarts, retries or
+  dispatches work.
+- **Confirm only a recorded answer.** `useAnswer` returns to the queue after the
+  server accepts. If the connection fails, the screen says the outcome is
+  unknown and offers no second answer.
+- **Report what the server did.** An approval that leaves the plan waiting says
+  that it still needs more. A repeat submission reports the earlier answer.
+- **Fail closed.** A missing id, an unreadable plan or an unknown kind gets no
+  buttons. There is no single-item endpoint, so the route reads the queue and
+  never calls an item missing from an incomplete list answered.
+- **Agent text is only ever shown as text**, and is never sent as the person's
+  reason.
 
 ## Plan review surface
 

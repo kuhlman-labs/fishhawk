@@ -4,7 +4,11 @@ import { api } from '@/api/client';
 import { useAsync } from '@/api/use-async';
 import { Notice } from '@/components/ui/notice';
 import { PageTitle } from '@/components/ui/page-title';
+import type { AttentionItem } from '@/api/types';
+import { AcceptanceDecision } from './acceptance';
+import { ConcernDecision } from './concern';
 import { FileRequestDecision } from './file-request';
+import { PlanDecision } from './plan';
 
 // The server's maximum, so a decision isn't reported missing because it ranks low.
 const LIST_LIMIT = 500;
@@ -21,6 +25,27 @@ function Message({ title, children }: { title: string; children: ReactNode }) {
       </p>
     </div>
   );
+}
+
+/** The server owns the list of kinds, so an unknown one must not look decidable. */
+function DecisionScreen({ item }: { item: AttentionItem }) {
+  switch (item.kind) {
+    case 'scope_amendment':
+      return <FileRequestDecision item={item} />;
+    case 'paged_concern':
+    case 'split_verdict':
+      return <ConcernDecision item={item} />;
+    case 'acceptance_disposition':
+      return <AcceptanceDecision item={item} />;
+    case 'plan_gate':
+      return <PlanDecision item={item} />;
+    default:
+      return (
+        <Message title="This can't be answered here">
+          Open the work from the list to see what it needs.
+        </Message>
+      );
+  }
 }
 
 /*
@@ -60,13 +85,6 @@ export function DecisionRoute() {
       </Message>
     );
   }
-  if (item.kind !== 'scope_amendment') {
-    return (
-      <Message title="Open this one from the list">
-        This kind of decision doesn&apos;t have its own page yet.
-      </Message>
-    );
-  }
   return (
     <>
       {(state.data.truncated || state.data.degraded.length > 0) && (
@@ -76,7 +94,7 @@ export function DecisionRoute() {
           </Notice>
         </div>
       )}
-      <FileRequestDecision key={item.id} item={item} />
+      <DecisionScreen key={item.id} item={item} />
     </>
   );
 }

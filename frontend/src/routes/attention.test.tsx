@@ -1,13 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { Attention, ATTENTION_EMPTY_TEXT, ATTENTION_INCOMPLETE_TEXT } from './attention';
 import { api } from '@/api/client';
+import { DECISION_VERBS } from '@/attention/decision-verbs';
 import { decisionPath } from '@/decisions/decision-path';
 import { isDrivePlaneVerb } from '@/attention/decision-verbs';
-import type { AttentionItem, AttentionList } from '@/api/types';
+import type { AttentionList } from '@/api/types';
 
 /*
  * The shared wire golden (testdata/wire/attention_list.json) is the
@@ -184,7 +185,7 @@ describe('<Attention>', () => {
     // request also to its own decision screen.
     golden.items.forEach((item, i) => {
       const links = within(cards[i]).getAllByRole('link');
-      const own = item.kind === 'scope_amendment' ? [decisionPath(item.id)] : [];
+      const own = DECISION_VERBS[item.kind].length > 0 ? [decisionPath(item.id)] : [];
       expect(links.map((l) => l.getAttribute('href'))).toEqual([...own, item.detail_path]);
     });
 
@@ -236,79 +237,6 @@ describe('<Attention>', () => {
         expect(CONTEXT_KEYS.has(key), `unknown AttentionContext field "${key}"`).toBe(true);
       }
     }
-  });
-
-  describe('decision write surface (E40.2 / #1717)', () => {
-    function concernItem(over: Partial<AttentionItem>): AttentionItem {
-      const base = golden.items.find((i) => i.kind === 'split_verdict')!;
-      return structuredClone({ ...base, ...over });
-    }
-
-    function stubDecision(handler: (url: string) => { status: number; body: unknown }) {
-      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-        const r = handler(String(input));
-        return new Response(JSON.stringify(r.body), {
-          status: r.status,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      });
-      vi.stubGlobal('fetch', fetchMock);
-      return fetchMock;
-    }
-
-    function cardOf(title: string): HTMLElement {
-      const el = screen.getByText(title).closest('article');
-      if (!el) throw new Error(`no card for "${title}"`);
-      return el as HTMLElement;
-    }
-
-    it('submitting one of two same-kind items removes ONLY it, with no refetch', async () => {
-      const a = concernItem({ id: 'id-a', concern_id: 'c-a', title: 'Concern A' });
-      const b = concernItem({ id: 'id-b', concern_id: 'c-b', title: 'Concern B' });
-      const listSpy = vi.spyOn(api, 'listAttention').mockResolvedValue(list({ items: [a, b] }));
-      const fetchMock = stubDecision(() => ({ status: 200, body: {} }));
-      renderPage();
-
-      await screen.findByText('Concern A');
-      const cardA = cardOf('Concern A');
-      fireEvent.click(within(cardA).getByRole('button', { name: /^decide$/i }));
-      fireEvent.change(within(cardA).getByLabelText('Judgement'), {
-        target: { value: 'no_defect' },
-      });
-      fireEvent.change(within(cardA).getByLabelText('Waive reason'), { target: { value: 'ok' } });
-      fireEvent.click(within(cardA).getByRole('button', { name: 'Waive' }));
-
-      await waitFor(() => expect(screen.queryByText('Concern A')).not.toBeInTheDocument());
-      // The sibling with the same kind but a different id is untouched.
-      expect(screen.getByText('Concern B')).toBeInTheDocument();
-      // Exactly one POST landed, and the queue was NOT refetched or reloaded.
-      const posts = fetchMock.mock.calls.filter(([, i]) => (i as RequestInit)?.method === 'POST');
-      expect(posts).toHaveLength(1);
-      expect(String(posts[0][0])).toBe('/v0/concerns/c-a/waive');
-      expect(listSpy).toHaveBeenCalledTimes(1);
-    });
-
-    it('a failed concern waive (422) leaves the item in the list (C3)', async () => {
-      const split = golden.items.find((i) => i.kind === 'split_verdict')!;
-      vi.spyOn(api, 'listAttention').mockResolvedValue(list({ items: [structuredClone(split)] }));
-      stubDecision(() => ({ status: 422, body: { error: 'concern_waive_conflict' } }));
-      renderPage();
-
-      await screen.findByText(split.title);
-      const card = cardOf(split.title);
-      fireEvent.click(within(card).getByRole('button', { name: /^decide$/i }));
-      fireEvent.change(within(card).getByLabelText('Judgement'), {
-        target: { value: 'no_defect' },
-      });
-      fireEvent.change(within(card).getByLabelText('Waive reason'), {
-        target: { value: 'still open' },
-      });
-      fireEvent.click(within(card).getByRole('button', { name: 'Waive' }));
-
-      await within(card).findByRole('alert');
-      // The waive was rejected, so the item MUST remain in the queue.
-      expect(screen.getByText(split.title)).toBeInTheDocument();
-    });
   });
 
   it('does not render the empty state while still loading', async () => {

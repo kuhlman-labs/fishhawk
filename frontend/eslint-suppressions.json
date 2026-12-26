@@ -6,27 +6,12 @@
   },
   "src/attention/attention-item.tsx": {
     "fishhawk/no-raw-color": {
-      "count": 17
+      "count": 16
     }
   },
   "src/attention/decision-form.tsx": {
     "fishhawk/no-raw-color": {
-      "count": 7
-    }
-  },
-  "src/attention/decision-panel.test.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 7
-    }
-  },
-  "src/attention/decision-panel.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 17
-    }
-  },
-  "src/attention/plan-gate-decision.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 1
+      "count": 5
     }
   },
   "src/auth/require-auth.tsx": {

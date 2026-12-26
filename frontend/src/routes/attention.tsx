@@ -1,7 +1,6 @@
-import { useCallback, useState } from 'react';
 import { useLocation } from 'react-router';
 import { api } from '@/api/client';
-import type { AttentionItem, AttentionList } from '@/api/types';
+import type { AttentionList } from '@/api/types';
 import { useAsync } from '@/api/use-async';
 import { Notice } from '@/components/ui/notice';
 import type { DecidedState } from '@/decisions/decision-path';
@@ -11,9 +10,8 @@ import { AttentionItemCard } from '@/attention/attention-item';
  * The "Needs You" attention queue (E40.1 / #1713; write surface E40.2 /
  * #1717) — the SPA index route. One ranked list of every decision parked on a
  * human across runs and campaigns, from GET /v0/attention. Each card links to
- * its detail page AND (for a kind with a decision endpoint) expands an inline
- * decision panel; a successful decision removes the item from the live list
- * here, client-side, with no refetch or reload.
+ * the work and, when it can be answered, to its own decision screen, which
+ * comes back here with a confirmation once the server has recorded the answer.
  *
  * Completeness is never silent: `truncated: true` or a non-empty
  * `degraded` renders an "incomplete" banner, INCLUDING when `items` is
@@ -57,23 +55,7 @@ export function Attention() {
   const state = useAsync(() => api.listAttention(), []);
   const decided = (useLocation().state as DecidedState | null)?.decided;
 
-  /*
-   * Items resolved in-session leave the live list without a refetch or reload
-   * (E40.2 / #1717). Keyed on item.id ALONE — the stable subject identity, so
-   * two same-kind items resolve independently — and applied as a client-side
-   * filter over the loaded list; the loaded AttentionList is never mutated.
-   */
-  const [resolved, setResolved] = useState<Set<string>>(new Set());
-  const onResolved = useCallback((item: AttentionItem) => {
-    setResolved((prev) => {
-      const next = new Set(prev);
-      next.add(item.id);
-      return next;
-    });
-  }, []);
-
-  const visibleItems =
-    state.status === 'ok' ? state.data.items.filter((i) => !resolved.has(i.id)) : [];
+  const items = state.status === 'ok' ? state.data.items : [];
 
   return (
     <section className="space-y-4">
@@ -106,7 +88,7 @@ export function Attention() {
         <IncompleteBanner list={state.data} />
       )}
 
-      {state.status === 'ok' && visibleItems.length === 0 && (
+      {state.status === 'ok' && items.length === 0 && (
         <div className="rounded-md border border-dashed border-neutral-300 p-8 text-sm text-neutral-500 dark:border-neutral-700">
           {isAttentionIncomplete(state.data)
             ? 'No parked decisions were found in the part of the queue that could be read.'
@@ -114,11 +96,11 @@ export function Attention() {
         </div>
       )}
 
-      {state.status === 'ok' && visibleItems.length > 0 && (
+      {state.status === 'ok' && items.length > 0 && (
         <ol className="space-y-3">
-          {visibleItems.map((item) => (
+          {items.map((item) => (
             <li key={item.id}>
-              <AttentionItemCard item={item} onResolved={onResolved} />
+              <AttentionItemCard item={item} />
             </li>
           ))}
         </ol>
