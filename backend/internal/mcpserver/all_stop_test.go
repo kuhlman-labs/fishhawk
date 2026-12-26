@@ -180,6 +180,7 @@ func TestAllStopTool_ReleaseWire(t *testing.T) {
 		out.QueueResumeStarted == nil || !*out.QueueResumeStarted || out.Frozen || out.AuditSequence != 43 {
 		t.Fatalf("out = %+v, want identity_verified false, cross_partition true, queue_resume_started true, not frozen", out)
 	}
+	checkDispatchText(t, out.NextStep, "fishhawk_get_run_status", "already dispatched", "only for a fresh eligible local park", "no competing work")
 	for _, marker := range []string{"RSN-7f3c", "ACK-55d1"} {
 		if strings.Contains(out.NextStep, marker) {
 			t.Fatalf("next_step %q carries free text %q", out.NextStep, marker)
@@ -391,58 +392,61 @@ func TestGetCampaignStatus_AllStopFromServerJSON(t *testing.T) {
 	}
 }
 
-// TestDispatchStage_DeadRunnerRedispatchRefusedUnderAllStop: a dispatched
-// stage whose runner died is re-dispatched by hand; the marker answers 200
-// transitioned:false WITH the all_stop block, so fishhawk_dispatch_stage
-// spawns nothing and names repository_all_stop. Deleting the client
-// conversion lets transitioned:false proceed as a dead-runner re-dispatch and
-// the spawn seam is called (RED).
+// Both manual verbs select a park. The stop on a competing admission
+// must win over the generic no-transition refusal.
 func TestDispatchStage_DeadRunnerRedispatchRefusedUnderAllStop(t *testing.T) {
-	f, r := newSlotDispatchFake(t, http.StatusOK, allStopTestDispatchedBody)
-	f.mu.Lock()
-	f.stageState = "dispatched"
-	f.mu.Unlock()
-	spawns := countingSpawn(t, nil)
-	_, _, err := r.dispatchStage(context.Background(), nil, f.input())
-	var ae *apiError
-	if !errors.As(err, &ae) || ae.Code != allStopRefusalCode {
-		t.Errorf("err = %v, want the repository_all_stop refusal", err)
-	}
-	if *spawns != 0 {
-		t.Fatalf("spawn seam called %d time(s) under a repository all stop; want 0", *spawns)
+	for code, body := range map[string]string{allStopRefusalCode: allStopTestDispatchedBody, allStopUnavailableRefusalCode: allStopTestUnavailableBody} {
+		t.Run(code, func(t *testing.T) {
+			f, r := newSlotDispatchFake(t, http.StatusOK, body)
+			spawns := countingSpawn(t, nil)
+			_, _, err := r.dispatchStage(context.Background(), nil, f.input())
+			var ae *apiError
+			if !errors.As(err, &ae) || ae.Code != code {
+				t.Errorf("err = %v, want %s", err, code)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.markers != 1 || len(f.reaps) != 0 {
+				t.Errorf("markers=%d reaps=%v", f.markers, f.reaps)
+			}
+			if *spawns != 0 {
+				t.Fatalf("spawn seam called %d time(s) under a repository all stop; want 0", *spawns)
+			}
+		})
 	}
 }
 
-// TestRunStage_DeadRunnerRedispatchRefusedUnderAllStop: the same through
-// fishhawk_run_stage, with a stub runner that writes a sentinel file. Under
-// the same deletion the sentinel is written (RED).
 func TestRunStage_DeadRunnerRedispatchRefusedUnderAllStop(t *testing.T) {
-	fb, srv := newFakeBackend(t)
-	r := newResolver(srv, nil)
-	sentinel := filepath.Join(t.TempDir(), "spawned")
-	withFakeRunner(t, `touch "`+sentinel+`"`)
-	runID, stageID := uuid.New(), uuid.New()
-	seedStageOfType(fb, runID, stageID, "implement", "dispatched")
-	fb.mu.Lock()
-	fb.hostDispatchOKBody = allStopTestDispatchedBody
-	fb.mu.Unlock()
+	for code, body := range map[string]string{allStopRefusalCode: allStopTestDispatchedBody, allStopUnavailableRefusalCode: allStopTestUnavailableBody} {
+		t.Run(code, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			r := newResolver(srv, nil)
+			sentinel := filepath.Join(t.TempDir(), "spawned")
+			withFakeRunner(t, `touch "`+sentinel+`"`)
+			runID, stageID := uuid.New(), uuid.New()
+			seedStageOfType(fb, runID, stageID, "implement", "pending")
+			fb.mu.Lock()
+			fb.hostDispatchOKBody = body
+			fb.mu.Unlock()
 
-	_, _, err := r.runStage(context.Background(), nil, RunStageInput{
-		RunID: runID.String(), Workflow: "feature_change", Stage: "implement",
-		GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
-	})
-	var ae *apiError
-	if !errors.As(err, &ae) || ae.Code != allStopRefusalCode {
-		t.Errorf("err = %v, want the repository_all_stop refusal", err)
-	}
-	if _, serr := os.Stat(sentinel); serr == nil {
-		t.Fatal("the stub runner ran under a repository all stop; want no spawn")
-	}
-	fb.mu.Lock()
-	n := fb.hostDispatchCalledByID[stageID]
-	fb.mu.Unlock()
-	if n != 1 {
-		t.Fatalf("marker called %d times, want 1", n)
+			_, _, err := r.runStage(context.Background(), nil, RunStageInput{
+				RunID: runID.String(), Workflow: "feature_change", Stage: "implement",
+				GitHubRepo: "x/y", PushAndOpenPR: boolPtr(false),
+			})
+			var ae *apiError
+			if !errors.As(err, &ae) || ae.Code != code {
+				t.Errorf("err = %v, want %s", err, code)
+			}
+			if _, serr := os.Stat(sentinel); serr == nil {
+				t.Fatal("the stub runner ran under a repository all stop; want no spawn")
+			}
+			fb.mu.Lock()
+			n := fb.hostDispatchCalledByID[stageID]
+			fb.mu.Unlock()
+			if n != 1 {
+				t.Fatalf("marker called %d times, want 1", n)
+			}
+		})
 	}
 }
 
@@ -674,4 +678,19 @@ func TestAllStopRefusalHint_WatchCodes(t *testing.T) {
 	if !errors.As(err, &ae) || ae.Code != "watch_all_stop_expiry_too_far" || !strings.Contains(err.Error(), "never clamped") {
 		t.Fatalf("err = %v, want the 400 watch_all_stop_expiry_too_far with its hint", err)
 	}
+}
+
+func TestAllStopTool_ReleaseGuidance(t *testing.T) {
+	delayed := false
+	out := AllStopOutput{Action: allStopActionRelease, QueueResumeStarted: &delayed}
+	checkDispatchText(t, allStopNextStep(out), "one-minute periodic pump", "already dispatched", "fresh eligible local park")
+	out.Frozen = true
+	out.RemainingStops = []AllStopStop{{StopID: allStopTestStopID}}
+	msg := allStopNextStep(out)
+	checkDispatchText(t, msg, "still bind", allStopTestStopID)
+	if strings.Contains(msg, "fishhawk_dispatch_stage") {
+		t.Error(msg)
+	}
+	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_all_stop")), " ")
+	checkDispatchText(t, desc, "LAST binding stop", "fishhawk_get_run_status", "already dispatched", "only for a fresh eligible local park")
 }

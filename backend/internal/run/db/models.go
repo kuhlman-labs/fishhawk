@@ -372,6 +372,7 @@ type Stage struct {
 	ScopeCompletenessPark []byte             `json:"scope_completeness_park"`
 	Progress              []byte             `json:"progress"`
 	DispatchedAt          pgtype.Timestamptz `json:"dispatched_at"`
+	StateEnteredAt        pgtype.Timestamptz `json:"state_entered_at"`
 }
 
 type StageCheck struct {

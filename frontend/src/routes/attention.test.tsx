@@ -10,7 +10,7 @@ import type { AttentionItem, AttentionList } from '@/api/types';
 
 /*
  * The shared wire golden (testdata/wire/attention_list.json) is the
- * END-TO-END body the backend's TestAttention_EndToEnd_AllSixKinds pins.
+ * END-TO-END body the backend's TestAttention_EndToEnd_EveryKind pins.
  * Read as raw BYTES so the round-trip below goes through the real
  * api.listAttention decode, not a hand-authored copy of the payload.
  */
@@ -45,6 +45,12 @@ const CONTEXT_KEYS = new Set([
   'review_verdicts',
   'reason',
   'requested_paths',
+  'questions',
+  'missing_paths',
+  'unsatisfied_assertions',
+  'build_required_paths',
+  'pull_request_url',
+  'answered_on',
   'verdict',
   'criteria_failed',
   'criteria_skipped',
@@ -156,18 +162,22 @@ describe('<Attention>', () => {
     const cards = await screen.findAllByRole('article');
     expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toBe('/v0/attention');
 
-    // Six kinds, one card each, in the server's rank order — paged_concern
+    // Every kind, one card each, in the server's rank order — paged_concern
     // twice: a reviewer-raised concern and a server-check one (ADR-143 D1).
     expect(golden.items.map((i) => i.kind)).toEqual([
       'plan_gate',
+      'clarification',
       'scope_amendment',
+      'scope_completeness',
+      'deploy_approval',
       'acceptance_disposition',
       'split_verdict',
       'paged_concern',
       'paged_concern',
+      'review_gate',
       'attend_human_led_campaign',
     ]);
-    expect(cards).toHaveLength(7);
+    expect(cards).toHaveLength(11);
 
     // Every card links to exactly its item's server-emitted detail_path.
     golden.items.forEach((item, i) => {
@@ -177,32 +187,32 @@ describe('<Attention>', () => {
     });
 
     // Each kind's one-screen context prose reaches the page.
-    const [plan, amend, accept, split, paged, serverCheck, campaign] = cards;
+    const [plan, , amend, , , accept, split, paged, serverCheck, , campaign] = cards;
     expect(plan).toHaveTextContent(golden.items[0].context.plan_summary!);
     expect(plan).toHaveTextContent('claude-opus: approve · 1 concern');
-    expect(amend).toHaveTextContent(golden.items[1].context.reason!);
+    expect(amend).toHaveTextContent(golden.items[2].context.reason!);
     expect(amend).toHaveTextContent(
-      `${golden.items[1].context.requested_paths![0].operation} ${golden.items[1].context.requested_paths![0].path}`,
+      `${golden.items[2].context.requested_paths![0].operation} ${golden.items[2].context.requested_paths![0].path}`,
     );
-    expect(accept).toHaveTextContent(golden.items[2].context.verdict!);
+    expect(accept).toHaveTextContent(golden.items[5].context.verdict!);
     expect(accept).toHaveTextContent('2 failed · 1 skipped');
     // The card names WHICH criteria failed and each one's failing request
     // (the decision-relevant explanation) from the shared golden, so an
     // operator sees the disposition without a detail-page fetch.
-    const failed = golden.items[2].context.failed_criteria!;
+    const failed = golden.items[5].context.failed_criteria!;
     expect(failed.length).toBeGreaterThan(0);
     failed.forEach((c) => {
       expect(accept).toHaveTextContent(c.id);
       if (c.path) expect(accept).toHaveTextContent(c.path);
       if (c.status) expect(accept).toHaveTextContent(String(c.status));
     });
-    expect(split).toHaveTextContent(golden.items[3].context.note!);
-    expect(split).toHaveTextContent(golden.items[3].context.confirmation_note!);
-    expect(paged).toHaveTextContent(golden.items[4].context.note!);
-    expect(serverCheck).toHaveTextContent(golden.items[5].context.note!);
-    expect(campaign).toHaveTextContent(golden.items[6].context.epic_ref!);
-    expect(campaign).toHaveTextContent(golden.items[6].context.human_led_refs![0]);
-    expect(campaign).toHaveTextContent(golden.items[6].context.detail!);
+    expect(split).toHaveTextContent(golden.items[6].context.note!);
+    expect(split).toHaveTextContent(golden.items[6].context.confirmation_note!);
+    expect(paged).toHaveTextContent(golden.items[7].context.note!);
+    expect(serverCheck).toHaveTextContent(golden.items[8].context.note!);
+    expect(campaign).toHaveTextContent(golden.items[10].context.epic_ref!);
+    expect(campaign).toHaveTextContent(golden.items[10].context.human_led_refs![0]);
+    expect(campaign).toHaveTextContent(golden.items[10].context.detail!);
 
     // A complete golden renders no incomplete banner. The queue is now
     // actionable (E40.2), but NO rendered button or link is a drive-plane verb.

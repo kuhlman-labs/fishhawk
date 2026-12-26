@@ -21,6 +21,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // untilMergedTargetRun seeds a run in the fixture's repository carrying PR
@@ -565,14 +566,16 @@ func TestUntilMerged_NoPageInlineOnRead(t *testing.T) {
 			}()
 			select {
 			case <-returned:
-			case <-time.After(5 * time.Second):
+			case <-time.After(timescale.D(5 * time.Second)):
 				close(pager.release)
+				<-returned
 				t.Fatalf("%s did not return while the page was blocked: the page ran inline", via)
 			}
-			if n := len(f.aud.untilMergedRowsOf(held.ID, CategoryRunDispatchHoldUntilMergedUnsatisfiable)); n != 1 {
+			n := len(f.aud.untilMergedRowsOf(held.ID, CategoryRunDispatchHoldUntilMergedUnsatisfiable))
+			close(pager.release)
+			if n != 1 {
 				t.Fatalf("notices = %d, want 1", n)
 			}
-			close(pager.release)
 			f.s.waitHoldNotices()
 			pager.mu.Lock()
 			defer pager.mu.Unlock()

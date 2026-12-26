@@ -1,0 +1,13 @@
+{
+  "schema_version": "adr-index-v1",
+  "records": [
+    {"id": "ADR-001", "title": "Store", "path": "policy/log/001-store.md", "status": "accepted",
+     "supersedes": [], "superseded_by": [], "amended_by": ["ADR-003"], "applies_to": ["src/**"]},
+    {"id": "ADR-002", "title": "Legacy", "path": "policy/log/002-legacy.md", "status": "accepted",
+     "supersedes": [], "superseded_by": ["ADR-003"], "applies_to": ["src/**"]},
+    {"id": "ADR-003", "title": "Pack", "path": "policy/log/003-pack.md", "status": "accepted",
+     "supersedes": ["ADR-002"], "superseded_by": [], "amends": ["ADR-001"], "applies_to": []},
+    {"id": "ADR-004", "title": "Tools", "path": "policy/log/004-tools.md", "status": "accepted",
+     "supersedes": [], "superseded_by": [], "applies_to": ["tools/**"]}
+  ]
+}

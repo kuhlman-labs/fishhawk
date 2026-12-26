@@ -1,6 +1,35 @@
 // @ts-check
+import { copyFile, mkdir } from 'node:fs/promises';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+
+// `surface` from src/styles/blackwater.css. Code colors are adjusted for contrast
+// at build time, which needs the real value and not a CSS variable.
+const codeBackground = { light: '#e3e7e6', dark: '#38281d' };
+
+/**
+ * The Open Font License requires its text to travel with the font files.
+ *
+ * @returns {import('astro').AstroIntegration}
+ */
+function fontLicenses() {
+  return {
+    name: 'fishhawk:font-licenses',
+    hooks: {
+      'astro:build:done': async ({ dir }) => {
+        const out = new URL('licenses/', dir);
+        await mkdir(out, { recursive: true });
+        for (const font of ['inter', 'jetbrains-mono']) {
+          const license = new URL(
+            `./node_modules/@fontsource-variable/${font}/LICENSE`,
+            import.meta.url,
+          );
+          await copyFile(license, new URL(`${font}-OFL.txt`, out));
+        }
+      },
+    },
+  };
+}
 
 // GitHub Pages serves a PROJECT site from a subpath
 // (https://kuhlman-labs.github.io/fishhawk/), so both `site` and `base` are
@@ -10,11 +39,30 @@ import starlight from '@astrojs/starlight';
 export default defineConfig({
   site: 'https://kuhlman-labs.github.io',
   base: '/fishhawk',
+  vite: {
+    build: {
+      // Always emit fonts as files. Vite would inline the smallest one as a
+      // data URL, which a strict font-src policy blocks.
+      assetsInlineLimit: (file) => (file.endsWith('.woff2') ? false : undefined),
+    },
+  },
   integrations: [
+    fontLicenses(),
     starlight({
       title: 'Fishhawk',
       description:
         'The governed, auditable workflow for agent-driven software development.',
+      customCss: [
+        '@fontsource-variable/inter/wght.css',
+        '@fontsource-variable/jetbrains-mono/wght.css',
+        './src/styles/blackwater.css',
+      ],
+      expressiveCode: {
+        customizeTheme: (theme) => {
+          theme.colors['editor.background'] = codeBackground[theme.type];
+          return theme;
+        },
+      },
       social: [
         {
           icon: 'github',

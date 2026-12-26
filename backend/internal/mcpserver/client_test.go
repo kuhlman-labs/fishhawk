@@ -1210,8 +1210,8 @@ func TestHostDispatchStage_WireShape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("HostDispatchStage: %v", err)
 		}
-		if res.Transitioned {
-			t.Errorf("transitioned = true, want false (idempotent dead-runner re-dispatch)")
+		if res == nil || res.Transitioned || res.StageState != "dispatched" {
+			t.Errorf("marker = %+v, want false with dispatched metadata", res)
 		}
 	})
 
@@ -6166,6 +6166,25 @@ func TestAPIClientVouchCommit_HandBaseMerge(t *testing.T) {
 			want.RunID, want.VouchedSHA, want.Reason = runID.String(), vouchFullSHA, reason
 			if err != nil || got == nil || *got != want {
 				t.Fatalf("VouchCommit = %+v, %v, want %+v", got, err, want)
+			}
+		})
+	}
+}
+
+func TestFreshHostAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		res  *HostDispatchResult
+		want bool
+	}{
+		{"nil", nil, false},
+		{"zero", &HostDispatchResult{}, false},
+		{"false", &HostDispatchResult{StageState: "dispatched"}, false},
+		{"true", &HostDispatchResult{Transitioned: true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := freshHostAdmission(tc.res); got != tc.want {
+				t.Errorf("freshHostAdmission = %v, want %v", got, tc.want)
 			}
 		})
 	}

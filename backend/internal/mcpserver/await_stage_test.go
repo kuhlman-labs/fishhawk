@@ -1736,7 +1736,7 @@ func TestAwaitStageTimeoutOutput_MessageVariants(t *testing.T) {
 	if exceeded.TimeoutKind != awaitStageTimeoutKindStageDeadlineExceeded {
 		t.Errorf("TimeoutKind = %q, want %q", exceeded.TimeoutKind, awaitStageTimeoutKindStageDeadlineExceeded)
 	}
-	for _, want := range []string{"agent budget", "EXHAUSTED", "3600", "fishhawk_get_run_status", "fishhawk_reap_stage"} {
+	for _, want := range []string{"agent budget", "EXHAUSTED", "3600", "fishhawk_get_run_status", "fishhawk_reap_stage", "routing", "ownership", "hosted jobs", "quiescent"} {
 		if !strings.Contains(exceeded.Message, want) {
 			t.Errorf("stage_deadline_exceeded message missing %q: %q", want, exceeded.Message)
 		}
@@ -2202,7 +2202,7 @@ func TestAwaitStage_ReleasesWhenWaiterGone(t *testing.T) {
 			// #3969: the waiter may come from any host-spawn verb, so the
 			// message names the fan-out recovery (re-invoke
 			// fishhawk_run_children), not only a bare re-dispatch.
-			for _, want := range []string{"NO live waiter", "fishhawk_dispatch_stage", "re-invoke fishhawk_run_children", "fishhawk_run_stage", "fishhawk_drive_run", `"local-implement:h1"`, "position 1"} {
+			for _, want := range []string{"NO live waiter", "fishhawk_get_run_status", "ownership", "fresh eligible local park", "without competing work", "fishhawk_dispatch_stage", "re-invoke fishhawk_run_children", "fishhawk_run_stage", "fishhawk_drive_run", `"local-implement:h1"`, "position 1"} {
 				if tc.wantMsg && !strings.Contains(out.Message, want) {
 					t.Errorf("Message missing %q: %q", want, out.Message)
 				}
@@ -2305,7 +2305,7 @@ func TestAwaitStageToolDescription_NamesConcurrencyHold(t *testing.T) {
 	desc := strings.Join(strings.Fields(awaitStageToolDescription(t)), " ")
 	for _, want := range []string{
 		"awaiting_concurrency_slot", "waiter_live", "re-dispatch with fishhawk_dispatch_stage",
-		"any host-spawn verb", "fishhawk_run_children for a fan-out child",
+		"any host-spawn verb", "fishhawk_run_children for a fan-out child", "fresh eligible local park", "ownership",
 	} {
 		if !strings.Contains(desc, want) {
 			t.Errorf("fishhawk_await_stage description missing %q", want)
@@ -2726,7 +2726,7 @@ func TestAwaitStageTimeoutOutput_GatePhaseDeadlineExceededNamesGateBudget(t *tes
 		t.Fatalf("TimeoutKind = %q, want %q", out.TimeoutKind, awaitStageTimeoutKindStageDeadlineExceeded)
 	}
 	for _, want := range []string{"GATE phase", "agent phase already finished", "gate budget", "5400", "EXHAUSTED",
-		"within 600s", "fishhawk_get_run_status", "fishhawk_reap_stage"} {
+		"within 600s", "fishhawk_get_run_status", "fishhawk_reap_stage", "routing", "ownership", "hosted jobs", "quiescent"} {
 		if !strings.Contains(out.Message, want) {
 			t.Errorf("gate-phase stage_deadline_exceeded message missing %q: %q", want, out.Message)
 		}

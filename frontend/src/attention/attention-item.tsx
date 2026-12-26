@@ -29,16 +29,26 @@ const ATTENTION_KIND_LABELS: Record<AttentionItemKind, string> = {
   split_verdict: 'Split verdict',
   paged_concern: 'Open concern',
   attend_human_led_campaign: 'Human-led campaign item',
+  clarification: 'Agent question',
+  scope_completeness: 'Incomplete scope',
+  deploy_approval: 'Deploy approval',
+  review_gate: 'Review gate',
 };
+
+const plainStyle = 'bg-neutral-200 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300';
 
 const kindStyles: Record<AttentionItemKind, string> = {
   plan_gate: 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300',
   scope_amendment: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
   acceptance_disposition: 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300',
   split_verdict: 'bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-300',
-  paged_concern: 'bg-neutral-200 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300',
+  paged_concern: plainStyle,
   attend_human_led_campaign:
     'bg-violet-100 text-violet-800 dark:bg-violet-900/40 dark:text-violet-300',
+  clarification: plainStyle,
+  scope_completeness: plainStyle,
+  deploy_approval: plainStyle,
+  review_gate: plainStyle,
 };
 
 /** Coarse relative age ("3h ago"); the absolute timestamp rides in `title`. */
@@ -248,6 +258,11 @@ function KindContext({ item }: { item: AttentionItem }) {
       return <ConcernContext ctx={item.context} split={false} />;
     case 'attend_human_led_campaign':
       return <CampaignContext ctx={item.context} />;
+    case 'clarification':
+    case 'scope_completeness':
+    case 'deploy_approval':
+    case 'review_gate':
+      return null;
     default: {
       const unhandled: never = kind;
       return <Field label="Unknown item">{String(unhandled)}</Field>;
@@ -290,10 +305,10 @@ export function AttentionItemCard({
         <span className="font-medium text-neutral-900 dark:text-neutral-100">{item.title}</span>
         <time
           dateTime={item.since}
-          title={new Date(item.since).toLocaleString()}
+          title={item.since && new Date(item.since).toLocaleString()}
           className="ml-auto text-xs text-neutral-500 dark:text-neutral-400"
         >
-          {formatAge(item.since)}
+          {item.since && formatAge(item.since)}
         </time>
       </header>
       <dl className="space-y-2">

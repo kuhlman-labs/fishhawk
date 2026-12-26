@@ -33,6 +33,7 @@ This README is an INDEX (split 2026-10-29). Each section below lives, verbatim, 
 - Precedent at the gate (`gate_precedent.go`, E75.4 / #3732, ADR-082 #3728 decision (c))
 - Divergence at the gate (`gate_divergence.go`, E75.5 / #3733, ADR-082 #3728 decision (d), rule 5)
 - Attention queue (`attention.go`, E40.1 / #1713)
+- Work list (`work.go`, E40.22 / #6522)
 - Restart blockers (`restart_blockers.go`, E83.30 / #3974)
 - Repo dashboard rollups (`repodash.go`, E40.3 / #1714)
 - "Since you last looked" digest (`digest.go`, E75.6 / [#3734](https://github.com/kuhlman-labs/fishhawk/issues/3734))

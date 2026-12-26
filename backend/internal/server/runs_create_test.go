@@ -14,7 +14,9 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/modeloracle"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 )
 
 func TestCreateRun_HappyPath(t *testing.T) {
@@ -1672,5 +1674,215 @@ func TestCreateRun_HostDispatcherSubjectRefused(t *testing.T) {
 	repo.mu.Unlock()
 	if n != 1 {
 		t.Errorf("repository holds %d runs after the operator create, want 1", n)
+	}
+}
+
+// startOrderRepo makes the lookup, parked-groom scan, spend and insert
+// visible independently of the HTTP result. The key resolves even when the
+// submitted body would fail validation.
+type startOrderRepo struct {
+	*budgetRunRepo
+	calls     []string
+	prior     *run.Run
+	lookupErr error
+}
+
+func (r *startOrderRepo) GetRunByIdempotencyKey(_ context.Context, repo, key string) (*run.Run, error) {
+	r.calls = append(r.calls, "lookup:"+repo+":"+key)
+	return r.prior, r.lookupErr
+}
+func (r *startOrderRepo) ListRuns(ctx context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
+	r.calls = append(r.calls, "scan")
+	return r.fakeRepo.ListRuns(ctx, f)
+}
+func (r *startOrderRepo) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	r.calls = append(r.calls, "stages")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stagesByRun[id], nil
+}
+func (r *startOrderRepo) SumWorkflowCostInRange(ctx context.Context, repo, workflow string, from, to time.Time) (float64, error) {
+	r.calls = append(r.calls, "cost")
+	return r.budgetRunRepo.SumWorkflowCostInRange(ctx, repo, workflow, from, to)
+}
+func (r *startOrderRepo) CreateRun(ctx context.Context, p run.CreateRunParams) (*run.Run, error) {
+	r.calls = append(r.calls, "insert")
+	return r.fakeRepo.CreateRun(ctx, p)
+}
+
+func TestStartPoolOrder(t *testing.T) {
+	const lookup = "lookup:x/y:key"
+	const scan = lookup + ",scan"
+	const cost = scan + ",cost"
+	for _, tc := range []struct {
+		name                       string
+		status                     int
+		code, calls, audit, detail string
+	}{
+		{"scope", 403, "insufficient_scope", "", "", "required_scope"},
+		{"host-dispatcher", 403, "host_dispatcher_cannot_start_runs", "", "", ""},
+		{"no-repo", 503, "run_repo_unconfigured", "", "", ""},
+		{"decode", 400, "validation_failed", "", "", "error"},
+		{"scheduled-reserved", 400, "trigger_source_reserved", "", "", "trigger_source"},
+		{"alert-reserved", 400, "trigger_source_reserved", "", "", "trigger_source"},
+		{"field-order", 400, "validation_failed", "", "", "repo"},
+		{"forge", 400, "validation_failed", "", "", "forge"},
+		{"gitlab", 400, "validation_failed", "", "", "runner_kind"},
+		{"inline-invalid", 400, "validation_failed", "", "", "workflow_spec"},
+		{"fetch-error", 422, "spec_not_found", "", "", "workflow_sha"},
+		{"model-invalid", 422, "model_invalid", "", "", "workflow_spec"},
+		{"replay", 200, "", lookup, "", ""},
+		{"conflict", 409, "idempotency_key_conflict", lookup, "", ""},
+		{"lookup-error", 500, "internal_error", lookup, "", ""},
+		{"parked", 409, "grooming_run_parked", scan + ",stages", "", "parked_run_id"},
+		{"misconfigured", 400, "plan_reviewer_unconfigured", scan, "run_rejected_misconfigured", ""},
+		{"budget", 402, "budget_exhausted", cost, "run_rejected_budget", "spent"},
+		{"applies-to", 422, "workflow_not_applicable", cost, "run_rejected_applies_to", "criterion"},
+		{"charter", 422, "charter_required", cost + ",charter", "run_rejected_missing_charter", "reason"},
+		{"create", 201, "", cost + ",charter,insert", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := &run.Run{ID: uuid.New(), Repo: "x/y", WorkflowSHA: "old", WorkflowID: "old"}
+			repo := &startOrderRepo{budgetRunRepo: newBudgetRunRepo(), prior: prior}
+			if strings.Contains(tc.calls, ",scan") {
+				repo.prior = nil
+				repo.lookupErr = run.ErrNotFound
+			}
+			s := newServer(t, repo)
+			au := newAuditFake()
+			s.cfg.AuditRepo = au
+			prev := conventionsLoader
+			t.Cleanup(func() { conventionsLoader = prev })
+			conventionsLoader = func(context.Context, string) (workmgmt.Conventions, error) {
+				repo.calls = append(repo.calls, "charter")
+				if tc.name == "create" {
+					return conventionsWithCharter(t), nil
+				}
+				return conventionsWithoutCharter(t), nil
+			}
+			doc := strings.Replace(groomingSpecYAML, "    stages:", "    budgets: [{period: weekly, limit_usd: 5, enforcement: blocking}]\n    stages:", 1)
+			if tc.name != "charter" && tc.name != "create" {
+				doc = strings.Replace(doc, "    stages:", labelsGuard+"    stages:", 1)
+			}
+			switch tc.name {
+			case "replay", "conflict", "lookup-error", "parked", "misconfigured":
+				doc = strings.Replace(doc, "        produces:", "        reviewers: {agents: [{provider: codex}], human: 0}\n        produces:", 1)
+				repo.spent = 10
+			case "budget":
+				repo.spent = 10
+			}
+			body := groomBody(doc)
+			id := testOperatorIdentity()
+			var parked *run.Run
+			switch tc.name {
+			case "scope", "host-dispatcher", "no-repo", "decode":
+				body = map[string]any{"unknown": true, "trigger_source": "alert"}
+				if tc.name != "decode" {
+					s.cfg.RunRepo = nil
+				}
+				if tc.name == "scope" || tc.name == "host-dispatcher" {
+					id.Subject = "host-dispatcher/test"
+				}
+				if tc.name == "scope" {
+					id.TokenID = "missing-write"
+				}
+			case "scheduled-reserved", "alert-reserved":
+				body = map[string]any{"trigger_source": strings.TrimSuffix(tc.name, "-reserved")}
+			case "field-order":
+				body = map[string]any{}
+			case "forge":
+				body["forge"] = "unknown"
+				body["workflow_spec"] = "["
+			case "gitlab":
+				body["forge"] = "gitlab"
+				delete(body, "workflow_spec")
+			case "inline-invalid":
+				body["workflow_spec"] = "["
+			case "fetch-error":
+				delete(body, "workflow_spec")
+				gh := newFakeGitHubForRuns(doc)
+				gh.specStatus = 404
+				s.cfg.GitHub = newServerWithGitHub(t, repo, gh.server(t)).cfg.GitHub
+			case "model-invalid":
+				body = charterRunBody("trivial", modelValiditySpecYAML("claude-typo-9"))
+				s.cfg.ModelOracle = modeloracle.Static{Models: map[string][]string{"claudecode": {"claude-opus-4-8"}}, Fresh: true}
+			case "conflict":
+				parent := uuid.New()
+				prior.ParentRunID = &parent
+			case "lookup-error":
+				repo.prior = nil
+				repo.lookupErr = errors.New("private database cause")
+			case "parked", "replay":
+				parked = seedGroomRun(t, repo.fakeRepo, groomSeed{repo: "x/y", workflowID: groomGuardWorkflow, state: run.StateRunning, parked: run.StageTypePlan})
+			}
+			initial := runRowCount(repo.fakeRepo)
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest("POST", "/v0/runs", strings.NewReader(string(raw)))
+			req.Header.Set("Idempotency-Key", " key ")
+			w := httptest.NewRecorder()
+			s.handleCreateRun(w, req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, id)))
+			if w.Code != tc.status || strings.Join(repo.calls, ",") != tc.calls {
+				t.Fatalf("status %d calls %v, want %d %s: %s", w.Code, repo.calls, tc.status, tc.calls, w.Body)
+			}
+			if tc.code != "" {
+				e := decodeEnvelope(t, w)
+				if e.Code != tc.code || e.Message == "" || strings.Contains(w.Body.String(), prior.ID.String()) || strings.Contains(w.Body.String(), "private database cause") {
+					t.Fatalf("unexpected refusal %s", w.Body)
+				}
+				switch tc.detail {
+				case "required_scope":
+					if e.Details[tc.detail] != "write:runs" {
+						t.Fatal(e)
+					}
+				case "error":
+					if !strings.Contains(w.Body.String(), "unknown field") {
+						t.Fatal(e)
+					}
+				case "workflow_sha":
+					if e.Details[tc.detail] != "abc" {
+						t.Fatal(e)
+					}
+				case "spent":
+					if e.Details[tc.detail] != float64(10) {
+						t.Fatal(e)
+					}
+				case "reason":
+					if e.Details[tc.detail] != reasonCharterAbsent {
+						t.Fatal(e)
+					}
+				case "criterion":
+					if e.Details[tc.detail] != "labels" {
+						t.Fatal(e)
+					}
+				case "parked_run_id":
+					assertParkedRefusal(t, w, parked.ID, run.StageTypePlan)
+				case "":
+					if len(e.Details) != 0 {
+						t.Fatal(e)
+					}
+				default:
+					if e.Details["field"] != tc.detail {
+						t.Fatal(e)
+					}
+				}
+			} else if tc.name == "replay" && createdRunID(t, w) != prior.ID {
+				t.Fatal("changed input replaced replay")
+			}
+			if tc.name == "create" {
+				initial++
+				if k := repo.lastCreateRunParams.IdempotencyKey; k == nil || *k != "key" {
+					t.Fatal("untrimmed key")
+				}
+			}
+			if runRowCount(repo.fakeRepo) != initial || len(au.appended) != 0 {
+				t.Fatalf("unexpected durable effects: rows=%d audits=%v", runRowCount(repo.fakeRepo), au.appended)
+			}
+			if tc.audit == "" && len(au.globalAppended) != 0 || tc.audit != "" && (len(au.globalAppended) != 1 || au.globalAppended[0].Category != tc.audit) {
+				t.Fatalf("global audit %v, want %s", au.globalAppended, tc.audit)
+			}
+		})
 	}
 }

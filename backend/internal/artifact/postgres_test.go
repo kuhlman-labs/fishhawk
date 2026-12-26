@@ -6,13 +6,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
+	artifactdb "github.com/kuhlman-labs/fishhawk/backend/internal/artifact/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -602,5 +605,99 @@ func TestPostgres_ConflictResolutionDiff_RoundTripAndCrossCheck(t *testing.T) {
 	}
 	if _, cause := artifact.CheckConflictResolutionDiff(got, stageID, hash, "other-head"); cause != artifact.ConflictResolutionDiffCauseHeadMismatch {
 		t.Errorf("head mismatch cause = %q", cause)
+	}
+}
+
+func TestArtifactListForStageTx(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := artifact.NewPostgresRepository(pool)
+	ctx := t.Context()
+	other := makeStage(t, pool)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	insert := func(t *testing.T, db artifactdb.DBTX, stageID uuid.UUID, n int) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		body := fmt.Sprintf(`{"revision":%d}`, n)
+		_, err := db.Exec(ctx, `INSERT INTO artifacts
+			(id, stage_id, kind, schema_version, content, content_hash, created_at)
+			VALUES ($1, $2, 'plan', 'standard_v1', $3, $4, $5)`,
+			id, stageID, body, sha256Hex([]byte(body)), at.Add(time.Duration(n)*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	insert(t, pool, other, 1)
+	check := func(t *testing.T, stage uuid.UUID, rows []*artifact.Artifact, ids ...uuid.UUID) {
+		t.Helper()
+		if len(rows) != len(ids) {
+			t.Fatalf("got %d artifacts, want %d", len(rows), len(ids))
+		}
+		for i, a := range rows {
+			var content map[string]int
+			n := i + 1
+			hash := sha256Hex([]byte(fmt.Sprintf(`{"revision":%d}`, n)))
+			if a.ID != ids[i] || a.StageID != stage || a.Kind != artifact.KindPlan ||
+				a.SchemaVersion == nil || *a.SchemaVersion != "standard_v1" || a.ContentHash != hash ||
+				!a.CreatedAt.Equal(at.Add(time.Duration(n)*time.Minute)) ||
+				json.Unmarshal(a.Content, &content) != nil || len(content) != 1 || content["revision"] != n {
+				t.Fatalf("artifact %d = %+v, want revision %d, id %s", i, a, n, ids[i])
+			}
+		}
+	}
+	for _, name := range []string{"newest", "other-stage", "empty", "read-error", "rollback", "commit"} {
+		t.Run(name, func(t *testing.T) {
+			stage := makeStage(t, pool)
+			// Insert out of order so physical order cannot stand in for created_at.
+			second := insert(t, pool, stage, 2)
+			first := insert(t, pool, stage, 1)
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if name == "read-error" {
+				if err := tx.Rollback(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := artifact.ListForStageTx(ctx, tx, stage); !errors.Is(err, pgx.ErrTxClosed) {
+					t.Fatalf("closed artifact read = %v, want ErrTxClosed", err)
+				}
+				return
+			}
+			if name == "empty" {
+				got, err := artifact.ListForStageTx(ctx, tx, uuid.New())
+				if err != nil || got == nil || len(got) != 0 {
+					t.Fatalf("empty stage = %v, %v", got, err)
+				}
+				return
+			}
+			tail := insert(t, tx, stage, 3)
+			got, err := artifact.ListForStageTx(ctx, tx, stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, stage, got, first, second, tail)
+			outside, err := repo.ListForStage(ctx, stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, stage, outside, first, second)
+			want := []uuid.UUID{first, second}
+			if name == "commit" {
+				err = tx.Commit(ctx)
+				want = append(want, tail)
+			} else {
+				err = tx.Rollback(ctx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := repo.ListForStage(ctx, stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, stage, after, want...)
+		})
 	}
 }

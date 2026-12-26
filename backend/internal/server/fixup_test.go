@@ -7772,3 +7772,307 @@ func TestFixupAdvisoryGaps(t *testing.T) {
 		}
 	})
 }
+
+const firstRepairNote = "Add coverage for the uncovered branch (81.1% vs 85%)."
+
+func (f *fanInFixture) checkFirstRepair(acc *run.Stage, before int, admitted, retired bool) {
+	t := f.t
+	t.Helper()
+	rows, err := f.s.cfg.ConcernRepo.ListByRun(t.Context(), f.parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRows := 0
+	wantImpl := run.StageStateSucceeded
+	if retired || admitted {
+		wantRows = 1
+	}
+	if admitted {
+		before++
+		wantImpl = run.StageStateAwaitingHostDispatch
+	}
+	passes, err := f.s.countFixupPasses(t.Context(), f.parent.ID, f.impl.ID)
+	if err != nil || passes != before || f.count(CategoryStageFixupTriggered) != before || len(rows) != wantRows ||
+		f.state(f.impl.ID) != wantImpl || f.state(acc.ID) != run.StageStateAwaitingHostDispatch || f.state(f.review.ID) != run.StageStatePending {
+		t.Fatalf("admitted=%v: implement=%s acceptance=%s review=%s triggers=%d passes=%d concerns=%d err=%v%s", admitted,
+			f.state(f.impl.ID), f.state(acc.ID), f.state(f.review.ID), f.count(CategoryStageFixupTriggered), passes, len(rows), err, firstFanInDocHint)
+	}
+	if retired && rows[0].State != concern.StateSuperseded {
+		t.Fatalf("unrouted concern left %s", rows[0].State)
+	}
+	if !admitted {
+		return
+	}
+	if rows[0].State != concern.StateAddressedPending {
+		t.Errorf("operator concern %s", rows[0].State)
+	}
+	var anchors fixupTriggerAnchors
+	if err := json.Unmarshal(auditEntries(f.au, CategoryStageFixupTriggered)[0].Payload, &anchors); err != nil || anchors.PriorState != "succeeded" || anchors.Delegated != "" || anchors.ReparkedReviewStageID != "" {
+		t.Errorf("repair anchors %+v: %v", anchors, err)
+	}
+	f.s.promptIssueGetterOverride = &stubIssueGetter{}
+	w := promptRequest(t, f.s, f.parent.ID, f.impl.ID, f.priv, "")
+	var p promptResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || !p.Fixup || p.FixupBranch != f.branch ||
+		!strings.Contains(p.Prompt, firstRepairNote) || strings.Contains(string(auditEntries(f.au, CategoryStageFixupTriggered)[0].Payload), fanInTailSentinel) ||
+		!strings.Contains(p.Prompt, "<<<BEGIN UNTRUSTED VERIFY OUTPUT>>>\n"+fanInTailSentinel+"\n<<<END UNTRUSTED VERIFY OUTPUT>>>") {
+		t.Fatalf("expected consolidated operator instruction, status %d branch %q: %.500s", w.Code, p.FixupBranch, w.Body.String())
+	}
+}
+
+func TestRouteMergeCandidateFailure_FirstFanIn(t *testing.T) {
+	for _, name := range []string{"delegated", "operator_twin"} {
+		t.Run(name, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, []byte(mcvDelegatedV2SpecYAML))
+			f.seedVerdict(fanInHead, mergeCandidateResultFailed)
+			if name == "delegated" {
+				tr := &mergeCandidateVerifyTrigger{Branch: f.branch, BaseRef: "main", ExpectedHeadSHA: fanInHead, Cause: mergeCandidateCauseFanIn, VerifyCommand: "scripts/test verify"}
+				ok, why := f.s.routeMergeCandidateFailure(t.Context(), f.runRow(), f.impl.ID, tr)
+				if ok || !strings.Contains(why, "delegated fix-up route was refused") || strings.Contains(why, fanInTailSentinel) {
+					t.Errorf("D6 routed=%v refusal=%q", ok, why)
+				}
+			} else if w := postFixup(t, f.s, f.impl.ID, fixupRequest{OperatorConcern: firstRepairNote}); w.Code != 200 {
+				t.Errorf("operator: %d %s", w.Code, w.Body.String())
+			}
+			f.checkFirstRepair(acc, 0, name == "operator_twin", false)
+		})
+	}
+}
+
+// The red coverage result has no review concerns. Only the operator supplies
+// instructions. Vary one fact and read the durable effects even on refusal.
+func TestFixupStage_FirstFanIn(t *testing.T) {
+	for _, name := range strings.Fields(`coverage_red ordinary prior_round delegated_request run_bound operator_agent
+		internal_auto_drive triage conflict train_route wrong_stage older_head wrong_cause passed no_verdict
+		voided not_executed train_only newer_live_trigger missing_forge unresolved_base compare_error empty_head
+		verdict_read_error invalid_spec listed_failure tip_failure unresolved_ref base_classified_red
+		exhausted_budget acceptance_fence implement_fence trigger_failure`) {
+		t.Run(name, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, []byte(mcvDelegatedV2SpecYAML))
+			auth := withAuth
+			admit := name == "coverage_red" || name == "tip_failure" || name == "base_classified_red"
+			want := 422
+			if admit {
+				want = 200
+			}
+			head := fanInHead
+			sid := f.impl.ID
+			v := mergeCandidateVerifiedPayload{HeadSHA: head, Cause: mergeCandidateCauseFanIn, Result: mergeCandidateResultFailed, OutputTail: fanInTailSentinel, OutputUntrusted: true}
+			switch name {
+			case "ordinary":
+				for id := range f.rr.runs {
+					if id != f.parent.ID {
+						delete(f.rr.runs, id)
+					}
+				}
+			case "prior_round":
+				f.appendRow(&sid, "implement_review_started", map[string]string{"head_sha": "previous"})
+			case "delegated_request":
+				want = 403 // convergent_concerns requires a recorded review.
+			case "run_bound":
+				auth = withRunBoundAuth(f.parent.ID)
+			case "operator_agent":
+				auth = withOperatorAgentAuth
+			case "wrong_stage":
+				sid = uuid.New()
+			case "older_head":
+				v.HeadSHA = mcvOtherHead
+			case "wrong_cause":
+				v.Cause = mergeCandidateCauseBaseAdvance
+			case "passed":
+				v.Result = mergeCandidateResultPassed
+			case "not_executed":
+				v.Result = mergeCandidateResultNotExecuted
+			case "train_only":
+				v.Cause, v.CandidateID, v.DiffBaseSHA = mergeCandidateCauseTrainCandidate, mcvCandidateID, mcvDiffBase
+			case "missing_forge":
+				f.s.cfg.GitHub = nil
+			case "unresolved_base":
+				f.s.cfg.DefaultBranch = nil
+				want = 500
+			case "compare_error":
+				f.recordingForge(false, "compare")
+				want = 500
+			case "empty_head":
+				f.recordingForge(false, name)
+				want = 500
+			case "verdict_read_error":
+				f.au.listByCategoryErrCategory = CategoryMergeCandidateVerified
+				want = 500
+			case "invalid_spec":
+				f.parent.WorkflowSpec = []byte("invalid: [")
+				want = 500
+			case "listed_failure":
+				f.appendRow(&sid, "pull_request_opened", map[string]string{"head_sha": fanInHead})
+				f.recordingForge(true, "")
+			case "tip_failure":
+				f.recordingForge(true, "")
+				v.HeadSHA = mcvOtherHead
+			case "unresolved_ref":
+				f.recordingForge(true, "ref_error")
+				want = 500
+			case "base_classified_red":
+				f.seedBaseAdvanceHead()
+			case "exhausted_budget":
+				f.appendRow(&sid, CategoryStageFixupTriggered, map[string]string{"prior_state": "succeeded"})
+			case "trigger_failure":
+				f.au.appendErrCategory = CategoryStageFixupTriggered
+				want = 500
+			}
+			if name != "no_verdict" {
+				// Keep the wrong-stage verdict consumed on that other stage,
+				// so no outstanding trigger can mask the stage check.
+				f.appendRow(&sid, CategoryStageMergeCandidateVerifyTriggered, mergeCandidateVerifyTrigger{
+					Branch: f.branch, BaseRef: "main", ExpectedHeadSHA: v.HeadSHA, Cause: v.Cause,
+					VerifyCommand: "scripts/test verify", PriorState: string(run.StageStateSucceeded),
+					CandidateID: v.CandidateID, DiffBaseSHA: v.DiffBaseSHA,
+				})
+				f.appendRow(&sid, CategoryMergeCandidateVerified, v)
+			}
+			if name == "voided" {
+				f.appendRow(&sid, CategoryMergeCandidateVerified, mergeCandidateVerifiedPayload{HeadSHA: head, Cause: v.Cause, Result: mergeCandidateResultNotExecuted, VoidsSequence: int64(len(f.au.appended)), Reason: mergeCandidateRerunReasonPrefix + "infra"})
+			}
+			if name == "newer_live_trigger" {
+				f.seedTrigger(head)
+			}
+			before := f.count(CategoryStageFixupTriggered)
+			body, _ := json.Marshal(fixupRequest{OperatorConcern: firstRepairNote, Delegated: name == "delegated_request"})
+			req := auth(httptest.NewRequest(http.MethodPost, "/fixup", bytes.NewReader(body)))
+			req.SetPathValue("stage_id", f.impl.ID.String())
+			switch name {
+			case "internal_auto_drive", "triage":
+				p := fixupActionParams{StageID: f.impl.ID, Options: run.FixupOptions{MaxPasses: 1, HardCeiling: defaultFixupCeiling}, Selected: []planreview.Concern{{Severity: planreview.SeverityHigh, Note: "routed"}}, DelegatedRule: "convergent_concerns"}
+				id := testOperatorIdentity()
+				if name == "triage" {
+					p.Options.AcceptanceStageID = &acc.ID
+					id = Identity{Subject: acceptanceTriageSystemSubject}
+				}
+				if _, _, err := f.s.fixupStageAs(t.Context(), id, p); !errors.Is(err, run.ErrFixupNotApplicable) {
+					t.Errorf("internal route: %v", err)
+				}
+			case "conflict":
+				if _, ref := f.s.startConflictResolutionPass(req, f.parent.ID, f.branch, "main", head); ref == nil || !ref.Preflight || f.count(CategoryStageConflictResolutionTriggered) != 0 {
+					t.Errorf("conflict preflight: %+v", ref)
+				}
+			case "train_route":
+				tr := trainTrigger(head, mcvCandidateID)
+				if ok, why := f.s.routeTrainCandidateFailure(t.Context(), f.runRow(), f.impl.ID, &tr, trainRedContext{HeadSHA: head}); ok || !strings.Contains(why, "delegated fix-up route was refused") {
+					t.Errorf("train: %v %q", ok, why)
+				}
+			default:
+				w := httptest.NewRecorder()
+				if name == "acceptance_fence" || name == "implement_fence" {
+					lock := f.impl.ID
+					if name == "acceptance_fence" {
+						lock = acc.ID
+					}
+					unlock := f.s.cfg.Orchestrator.LockStageAdmission(lock)
+					ctx, cancel := context.WithTimeout(req.Context(), timescale.D(100*time.Millisecond))
+					defer cancel()
+					done := make(chan struct{})
+					go func() { f.s.handleFixupStage(w, req.WithContext(ctx)); close(done) }()
+					select {
+					case <-done:
+						unlock()
+					case <-time.After(timescale.D(time.Second)):
+						unlock()
+						<-done
+						t.Fatal("unbounded admission wait")
+					}
+					if !strings.Contains(w.Body.String(), "fence") {
+						t.Errorf("expected fence refusal: %s", w.Body.String())
+					}
+				} else {
+					f.s.handleFixupStage(w, req)
+				}
+				if w.Code != want {
+					t.Errorf("status %d want %d: %s", w.Code, want, w.Body.String())
+				}
+				if (name == "ordinary" || name == "prior_round") && !strings.Contains(w.Body.String(), "review gate has not opened yet") {
+					t.Errorf("lost ordinary #3116 refusal: %s", w.Body)
+				}
+				if name == "newer_live_trigger" && !strings.Contains(w.Body.String(), "outstanding verification") {
+					t.Errorf("live trigger: %s", w.Body)
+				}
+				if name == "delegated_request" && !strings.Contains(w.Body.String(), "delegation_condition_unmet") {
+					t.Errorf("delegation: %s", w.Body.String())
+				}
+				if (name == "operator_agent" || name == "run_bound") && !strings.Contains(w.Body.String(), "non-agent operator credential is required") {
+					t.Errorf("missing credential remedy: %s%s", w.Body.String(), firstFanInDocHint)
+				}
+				if name == "exhausted_budget" && !strings.Contains(w.Body.String(), "fixup_budget_exhausted") {
+					t.Errorf("budget: %s", w.Body.String())
+				}
+			}
+			f.checkFirstRepair(acc, before, admit, name == "trigger_failure")
+		})
+	}
+}
+
+// Make the second, fenced read disagree with the successful first read.
+func TestFirstFanInRepair_ProofFaults(t *testing.T) {
+	for _, name := range strings.Fields(`changed_sequence changed_stage changed_head bad_depth passed train_only read_error
+		changed_implement refresh_run refresh_stages stage stages history live_trigger pass_count refunds changed_budget no_command`) {
+		t.Run(name, func(t *testing.T) {
+			f, acc := newFirstFanInFixture(t, fanInVerifySpec)
+			f.seedVerdict(fanInHead, mergeCandidateResultFailed)
+			want, prior := 422, 0
+			switch name {
+			case "stage":
+				repo := &faultStageRepo{Repository: f.rr, stages: map[uuid.UUID]bool{f.impl.ID: true}}
+				repo.armed.Store(true)
+				f.s.cfg.RunRepo = repo
+				_, release, err := f.s.holdFixupAdmission(t.Context(), &fixupActionParams{StageID: f.impl.ID, firstFanInOperator: true})
+				if release != nil {
+					release()
+				}
+				if err == nil || !strings.Contains(err.Error(), "get stage") {
+					t.Errorf("lost stage read failure: %v", err)
+				}
+				f.checkFirstRepair(acc, prior, false, false)
+				return
+			case "no_command":
+				f.parent.WorkflowSpec = []byte(mcvNoVerifySpecYAML)
+			case "changed_implement", "refresh_run", "refresh_stages":
+				f.s.cfg.RunRepo = &changedFirstFanInRepo{fanInRepo: f.rr, implID: f.impl.ID, accID: acc.ID, fault: name}
+			case "stages":
+				f.s.cfg.RunRepo = firstFanInStageFault{f.rr}
+				want = 500
+			case "history", "live_trigger":
+				f.au.listByCategoryErrCategory = "implement_review_started"
+				if name == "live_trigger" {
+					f.au.listByCategoryErrCategory = CategoryStageMergeCandidateVerifyTriggered
+				}
+				want = 500
+			case "pass_count", "refunds":
+				at := 3
+				if name == "refunds" {
+					at++
+				}
+				f.s.cfg.AuditRepo = &nthListErrAudit{auditFake: f.au, category: CategoryStageFixupTriggered, failOn: at}
+				want = 500
+			case "changed_budget":
+				prior = 1
+				var once sync.Once
+				f.s.cfg.AuditRepo = &rerunHookAudit{auditFake: f.au, hookCategory: CategoryMergeCandidateVerified, afterList: func(ctx context.Context) {
+					if stageAdmissionHeldBy(ctx, acc.ID) && stageAdmissionHeldBy(ctx, f.impl.ID) {
+						once.Do(func() {
+							f.appendRow(&f.impl.ID, CategoryStageFixupTriggered, map[string]string{"prior_state": "succeeded"})
+						})
+					}
+				}}
+			default:
+				f.s.cfg.AuditRepo = &checkedVoidAudit{auditFake: f.au, last: name}
+				if name == "read_error" {
+					want = 500
+				}
+			}
+			w := postFixup(t, f.s, f.impl.ID, fixupRequest{OperatorConcern: firstRepairNote})
+			if w.Code != want || (name == "changed_budget" && !strings.Contains(w.Body.String(), "budget changed")) {
+				t.Errorf("want %d, got %d: %s", want, w.Code, w.Body)
+			}
+			f.s.cfg.AuditRepo = f.au
+			f.checkFirstRepair(acc, prior, false, false)
+		})
+	}
+}

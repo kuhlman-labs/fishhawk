@@ -1,0 +1,137 @@
+{
+  "items": [
+    {
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "repo": "acme/app",
+      "title": "Move sessions to the new store",
+      "step": "check",
+      "steps_done": 2,
+      "steps_total": 4,
+      "state": "quiet",
+      "state_since": "2026-12-25T09:00:00Z",
+      "last_report_at": "2026-12-25T09:00:00Z",
+      "started_at": "2026-12-23T12:00:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000002",
+      "repo": "acme/app",
+      "title": "Retry webhook deliveries",
+      "step": "build",
+      "steps_done": 1,
+      "steps_total": 4,
+      "state": "failed",
+      "state_since": "2026-12-25T06:00:00Z",
+      "started_at": "2026-12-24T12:00:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000003",
+      "campaign_id": "00000000-0000-4000-8000-000000000090",
+      "repo": "acme/app",
+      "title": "issue:42",
+      "issue_ref": "issue:42",
+      "step": "build",
+      "steps_done": 1,
+      "steps_total": 4,
+      "state": "waiting",
+      "state_since": "2026-12-25T10:00:00Z",
+      "started_at": "2026-12-25T06:00:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000004",
+      "repo": "acme/app",
+      "title": "Add an export button",
+      "issue_ref": "issue:57",
+      "step": "plan",
+      "steps_done": 0,
+      "steps_total": 4,
+      "state": "needs_person",
+      "state_since": "2026-12-26T07:00:00Z",
+      "started_at": "2026-12-26T03:00:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000005",
+      "repo": "acme/site",
+      "title": "Fix the pricing table",
+      "step": "build",
+      "steps_done": 1,
+      "steps_total": 4,
+      "state": "moving",
+      "state_since": "2026-12-26T11:20:00Z",
+      "last_report_at": "2026-12-26T11:59:40Z",
+      "started_at": "2026-12-26T09:00:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000006",
+      "repo": "acme/site",
+      "title": "Update the changelog",
+      "step": "merge",
+      "steps_done": 1,
+      "steps_total": 2,
+      "state": "waiting",
+      "state_since": "2026-12-26T11:00:00Z",
+      "started_at": "2026-12-26T10:00:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000007",
+      "repo": "acme/app",
+      "title": "Release 4.2",
+      "step": "deploy",
+      "steps_done": 2,
+      "steps_total": 3,
+      "state": "moving",
+      "state_since": "2026-12-26T11:50:00Z",
+      "started_at": "2026-12-26T11:00:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000008",
+      "repo": "acme/app",
+      "title": "Rename the settings page",
+      "step": "plan",
+      "steps_done": 0,
+      "steps_total": 4,
+      "state": "starting",
+      "state_since": "2026-12-26T11:59:30Z",
+      "started_at": "2026-12-26T11:40:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000009",
+      "repo": "acme/app",
+      "title": "Speed up search",
+      "step": "plan",
+      "steps_done": 0,
+      "steps_total": 4,
+      "state": "not_started",
+      "state_since": "2026-12-26T11:50:00Z",
+      "started_at": "2026-12-26T11:50:00Z"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000010",
+      "repo": "acme/app",
+      "title": "Tidy the docs",
+      "step": "plan",
+      "steps_done": 0,
+      "steps_total": 1,
+      "state": "unknown",
+      "started_at": "2026-12-26T11:55:00Z"
+    }
+  ],
+  "shipped": [
+    {
+      "run_id": "00000000-0000-4000-8000-000000000020",
+      "repo": "acme/app",
+      "title": "Show who approved a change",
+      "merged_at": "2026-12-26T10:00:00Z",
+      "pull_request_url": "https://github.com/acme/app/pull/118"
+    },
+    {
+      "run_id": "00000000-0000-4000-8000-000000000021",
+      "repo": "acme/site",
+      "title": "issue:31",
+      "merged_at": "2026-12-25T16:00:00Z"
+    }
+  ],
+  "total": 12,
+  "truncated": false,
+  "degraded": [],
+  "checked_at": "2026-12-26T12:00:00Z"
+}

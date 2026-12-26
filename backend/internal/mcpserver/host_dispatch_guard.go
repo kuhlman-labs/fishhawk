@@ -146,65 +146,23 @@ func (r *runResolver) guardNoPRImplement(ctx context.Context, runUUID uuid.UUID,
 // belt: it refuses to spawn a second local runner while a sibling stage is
 // mid-flight so the two runners never contend in the first place.
 //
-// targetStageID is the resolved stage the caller is about to spawn. Decision:
-//
-//   - A stage OTHER than the target in "dispatched" or "running": BLOCK — a
-//     sibling runner is (or is about to be) live. Its whole ship phase is spent
-//     in "running"; the incident dispatched acceptance while implement was still
-//     shipping.
-//   - The TARGET stage itself in "running": BLOCK — a second spawn would
-//     double-drive the stage. The refusal is UNCONDITIONAL; only its MESSAGE
-//     branches on the host runner-liveness verdict (#2689). Before #2689 this
-//     arm asserted "a live runner owns it" as a pure DB-state claim — precisely
-//     wrong in the strand case, where no runner exists at all and the operator
-//     was told to wait for a settle that can never come. Now classifyReapLiveness
-//     decides the wording: LIVE keeps the wait-for-it text; DEAD and UNKNOWN name
-//     fishhawk_reap_stage -> fishhawk_retry_stage -> re-dispatch as the recovery.
-//     Keeping the REFUSAL unconditional is the safety property: a probe
-//     misclassification can only change prose, never ADMIT a dispatch this guard
-//     would otherwise block. (Why the host-local probe is sound at THIS call site
-//     without the explicit runner_kind gate the reap verb needs: both callers
-//     run guardHostDispatch FIRST, which blocks a run locked to a known
-//     non-host-dispatched kind, and a stage reaches "running" only via a runner's
-//     signed prompt fetch — which is what LOCKS runner_kind. So a "running"
-//     target on a remote run is already refused upstream and this arm sees only
-//     local/unlocked runs. classifyReapLiveness gates on runner_kind anyway, so
-//     even that reasoning failing degrades to the UNKNOWN wording, never a false
-//     DEAD claim.)
-//   - The TARGET stage itself in "awaiting_children" (#1891): BLOCK — it is a
-//     decomposed parent's implement stage parked on its child slices. Spawning
-//     a runner here 409s (stage_not_runnable) and the reaper report would
-//     destroy the park; the error names fishhawk_run_children /
-//     fishhawk_consolidate_slices as the correct verbs.
-//   - The target stage in "awaiting_host_dispatch" (#1912) with every sibling
-//     settled: ALLOW — this is the local park-then-spawn state (plan-approved
-//     dispatch, retry_stage, fixup_stage all park the agent stage here for a
-//     host-side spawn); blocking it would wedge every local dispatch. A target
-//     merely "dispatched" is likewise ALLOW as the legacy/transitional
-//     re-dispatch park (a spawned runner died and the operator re-dispatches).
-//     A SIBLING in "awaiting_host_dispatch" is NOT in-flight (no spawn attempt
-//     exists yet), so it never blocks the target — only {dispatched, running}
-//     siblings do.
-//   - All stages settled (pending / awaiting_* / terminal): ALLOW.
-//   - Stage-list read error: FAIL OPEN with a warning, mirroring
-//     guardHostDispatch's #1355 posture — availability over strictness for the
-//     local loop, with the multi-key Verify fix as the correctness backstop.
-//
-// Returns (warnings, err): a non-nil err is the pre-execution block (the caller
-// must NOT spawn); warnings merge into the caller's warnings slice.
+// Re-read independently after resolution. An unreadable list or missing
+// target cannot establish eligibility. Neither a sibling nor the target may
+// be running or dispatched. A parked sibling is harmless. The marker still
+// has to grant a fresh admission, since selection can race another session.
 func (r *runResolver) guardSiblingStageInFlight(ctx context.Context, runUUID uuid.UUID, targetStageID string) ([]string, error) {
 	stages, err := r.api.ListRunStages(ctx, runUUID)
 	if err != nil {
-		// Fail OPEN: a transient backend read must not strand a legitimate local
-		// dispatch. The companion multi-key Verify fix is the correctness backstop.
-		return []string{fmt.Sprintf(
-			"sibling-in-flight dispatch guard skipped (could not list stages for run %s: %v); proceeding — the multi-key signature verify remains the backstop",
-			runUUID, err)}, nil
+		return nil, fmt.Errorf("cannot list stages for run %s before dispatch of stage %s. Refresh with fishhawk_get_run_status: %w", runUUID, targetStageID, err)
 	}
-
+	found := false
 	for _, s := range stages {
 		inFlight := s.State == "dispatched" || s.State == "running"
 		if s.ID == targetStageID {
+			found = true
+			if s.State == "dispatched" {
+				return nil, fmt.Errorf("stage %s (%s) of run %s is already dispatched. %s", s.ID, s.Type, runUUID, hostDispatchInspection)
+			}
 			// A target parked "awaiting_children" is a decomposed parent's
 			// implement stage waiting on its child slices (#1891). Spawning a
 			// runner here produces a doomed prompt-fetch (409 stage_not_runnable),
@@ -217,10 +175,6 @@ func (r *runResolver) guardSiblingStageInFlight(ctx context.Context, runUUID uui
 					"stage %s (%s) is a decomposed parent's implement stage parked awaiting_children for run %s — its child slices own it. Dispatching a runner here produces a doomed prompt fetch (409 stage_not_runnable) whose failure report would destroy the park. Use fishhawk_run_children to dispatch the child slices, then fishhawk_consolidate_slices for the final fan-in",
 					s.ID, s.Type, runUUID)
 			}
-			// The target's own park states — "awaiting_host_dispatch" (#1912, the
-			// plan-approved / retry / fixup local park) and legacy "dispatched"
-			// (transitional dead-runner re-dispatch) — are allowed. Only a live
-			// "running" target blocks.
 			if s.State == "running" {
 				return nil, r.targetRunningRefusal(ctx, runUUID, s)
 			}
@@ -232,30 +186,24 @@ func (r *runResolver) guardSiblingStageInFlight(ctx context.Context, runUUID uui
 				s.ID, s.Type, s.State, runUUID)
 		}
 	}
+	if !found {
+		return nil, fmt.Errorf("stage %s is missing from the refreshed stage list for run %s. Refresh with fishhawk_get_run_status", targetStageID, runUUID)
+	}
 	return nil, nil
 }
 
-// targetRunningRefusal renders the target-'running' refusal (#2689). The
-// refusal itself is UNCONDITIONAL — this function ALWAYS returns a non-nil
-// error, for every liveness verdict — and only the wording branches, so a
-// misclassified probe can never turn a block into an admission. LIVE keeps the
-// pre-#2689 wait-for-it-to-settle text; DEAD and UNKNOWN name the recovery
-// sequence the operator previously had to know by hand.
+const hostDispatchInspection = "Check fishhawk_get_run_status first. Inspect routing, the slot and waiter, original host, log_path, active sessions and hosted jobs. Wait with fishhawk_await_stage while work is possible. Escalate uncertain ownership or liveness."
+
+// A local probe informs the diagnosis only. It cannot establish ownership.
 func (r *runResolver) targetRunningRefusal(ctx context.Context, runUUID uuid.UUID, s Stage) error {
 	verdict, warnings := r.classifyReapLiveness(ctx, runUUID, s.ID)
 	switch verdict {
 	case runnerLive:
-		return fmt.Errorf(
-			"stage %s (%s) is already running for run %s — a live runner owns it; dispatching again would double-drive the stage. Wait for it to settle before re-dispatching",
-			s.ID, s.Type, runUUID)
+		return fmt.Errorf("stage %s (%s) is already running for run %s. A matching process is live on this host. Dispatching again risks a double-drive. Wait for it to settle with fishhawk_await_stage", s.ID, s.Type, runUUID)
 	case runnerDead:
-		return fmt.Errorf(
-			"stage %s (%s) is 'running' for run %s but NO process on this host carries stage id %s: the runner is GONE and the stage is STRANDED. Re-dispatching would not clear it. Recover with fishhawk_reap_stage (category C), then fishhawk_retry_stage, then re-dispatch",
-			s.ID, s.Type, runUUID, s.ID)
-	default: // runnerUnknown
-		return fmt.Errorf(
-			"stage %s (%s) is 'running' for run %s but runner liveness could not be verified from this host (%s). If no runner is alive the stage is STRANDED — recover with fishhawk_reap_stage (category C) then fishhawk_retry_stage; otherwise wait for it to settle before re-dispatching",
-			s.ID, s.Type, runUUID, strings.Join(warnings, "; "))
+		return fmt.Errorf("stage %s (%s) is running for run %s but no matching process was found on this host. %s Only after independently confirming an abandoned attempt consider fishhawk_reap_stage. Use fishhawk_retry_stage only after an actual category C failure, then check for a fresh eligible local park", s.ID, s.Type, runUUID, hostDispatchInspection)
+	default:
+		return fmt.Errorf("stage %s (%s) is running for run %s but runner liveness could not be verified from this host (%s). %s", s.ID, s.Type, runUUID, strings.Join(warnings, "; "), hostDispatchInspection)
 	}
 }
 
