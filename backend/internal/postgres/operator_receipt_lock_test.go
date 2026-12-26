@@ -19,6 +19,7 @@ import (
 )
 
 type opLockCase struct {
+	boundary             rollbackBoundary
 	name, parent         string
 	up, late, free       bool
 	inherited, statement int
@@ -26,14 +27,14 @@ type opLockCase struct {
 
 func (tc opLockCase) target() uint {
 	if tc.up {
-		return 137
+		return tc.boundary.version
 	}
-	return 136
+	return tc.boundary.version - 1
 }
 
 // Sample only lock metadata and the committed journal. Resolving a blocked
 // relation here, or calling MigrateVersion, could queue behind the migrator.
-func (tc opLockCase) waiter(t *testing.T, ctx context.Context, db historicalDB, key string, relation, receipt uint32) (int, time.Time) {
+func (tc opLockCase) waiter(t *testing.T, ctx context.Context, db historicalDB, key string, relation, heap uint32) (int, time.Time) {
 	t.Helper()
 	const sample = `WITH locks AS MATERIALIZED (SELECT * FROM pg_locks)
 		SELECT w.pid,w.waitstart,w.mode,b.mode,a.objid::text,
@@ -54,7 +55,7 @@ func (tc opLockCase) waiter(t *testing.T, ctx context.Context, db historicalDB, 
 		var since time.Time
 		var mode, held, advisory, journal string
 		var exclusive, read bool
-		err := db.reader.QueryRow(ctx, sample, blocker, relation, receipt).Scan(
+		err := db.reader.QueryRow(ctx, sample, blocker, relation, heap).Scan(
 			&pid, &since, &mode, &held, &advisory, &journal, &exclusive, &read)
 		if errors.Is(err, pgx.ErrNoRows) {
 			time.Sleep(20 * time.Millisecond)
@@ -64,8 +65,8 @@ func (tc opLockCase) waiter(t *testing.T, ctx context.Context, db historicalDB, 
 			t.Errorf("missing live wait on OID %d behind %d: %v", relation, blocker, err)
 			return 0, time.Time{}
 		}
-		t.Logf("blocker=%d/%s waiter=%d/%s oid=%d waitstart=%s advisory=%s journal=%s receipt=%d exclusive=%t read=%t",
-			blocker, held, pid, mode, relation, since, advisory, journal, receipt, exclusive, read)
+		t.Logf("blocker=%d/%s waiter=%d/%s oid=%d waitstart=%s advisory=%s journal=%s heap=%d exclusive=%t read=%t",
+			blocker, held, pid, mode, relation, since, advisory, journal, heap, exclusive, read)
 		want, peer := "AccessExclusiveLock", "AccessShareLock"
 		if tc.up {
 			want, peer = "ShareRowExclusiveLock", "RowExclusiveLock"
@@ -75,14 +76,14 @@ func (tc opLockCase) waiter(t *testing.T, ctx context.Context, db historicalDB, 
 		if mode != want || held != peer || advisory != key || journal != fmt.Sprintf("%d/true", tc.target()) {
 			t.Errorf("want %s behind %s with advisory=%s dirty=%d", want, peer, key, tc.target())
 		}
-		if exclusive != (tc.parent != "") || (relation == receipt && read) {
-			t.Errorf("receipt lock order: exclusive=%t prior AccessShare=%t while waiting on %d", exclusive, read, relation)
+		if exclusive != (tc.parent != "") || (relation == heap && read) {
+			t.Errorf("heap lock order: exclusive=%t prior AccessShare=%t while waiting on %d", exclusive, read, relation)
 		}
 		return pid, since
 	}
 }
 
-func opLockRelease(t *testing.T, db historicalDB, pid int, key string) {
+func (tc opLockCase) opLockRelease(t *testing.T, db historicalDB, pid int, key string) {
 	t.Helper()
 	ctx, cancel := pg16Context()
 	defer cancel()
@@ -103,9 +104,13 @@ func opLockRelease(t *testing.T, db historicalDB, pid int, key string) {
 	if !repositoryValue[bool](t, probe, "SELECT pg_try_advisory_xact_lock($1::text::bigint)", key) {
 		t.Error("journal advisory lock survived migration")
 	}
-	repositoryExec(t, probe, "LOCK TABLE public.accounts, public.runs, public.audit_entries IN ACCESS EXCLUSIVE MODE NOWAIT")
-	if repositoryValue[bool](t, probe, "SELECT to_regclass('public.operator_action_receipts') IS NOT NULL") {
-		repositoryExec(t, probe, "LOCK TABLE ONLY public.operator_action_receipts IN ACCESS EXCLUSIVE MODE NOWAIT")
+	parents := "public.accounts, public.runs, public.audit_entries"
+	if tc.boundary.table == clockTable {
+		parents = "public.runs"
+	}
+	repositoryExec(t, probe, "LOCK TABLE "+parents+" IN ACCESS EXCLUSIVE MODE NOWAIT")
+	if repositoryValue[bool](t, probe, "SELECT to_regclass($1) IS NOT NULL", tc.boundary.table) {
+		repositoryExec(t, probe, "LOCK TABLE ONLY "+tc.boundary.table+" IN ACCESS EXCLUSIVE MODE NOWAIT")
 	}
 	t.Logf("reacquired advisory=%s and exclusive relation locks", key)
 }
@@ -114,11 +119,11 @@ func opLockRelease(t *testing.T, db historicalDB, pid int, key string) {
 // preserving 3500ms exceeds the ceiling. L5/6: forcing 2000ms stretches
 // 750ms waits, including the parent at DROP. L15: resetting just before
 // DROP lets the parent wait outlive the cap and the reversal commit.
-func (tc opLockCase) run(t *testing.T, db historicalDB, key string, migrate func() error, relation, receipt uint32) error {
+func (tc opLockCase) run(t *testing.T, db historicalDB, key string, migrate func() error, relation, heap uint32) error {
 	t.Helper()
 	if tc.free {
 		err := migrate()
-		opLockRelease(t, db, 0, key)
+		tc.opLockRelease(t, db, 0, key)
 		return err
 	}
 	finished := make(chan error, 1)
@@ -126,7 +131,7 @@ func (tc opLockCase) run(t *testing.T, db historicalDB, key string, migrate func
 	go func() { finished <- migrate() }()
 	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(3*time.Second))
 	defer cancel()
-	pid, since := tc.waiter(t, ctx, db, key, relation, receipt)
+	pid, since := tc.waiter(t, ctx, db, key, relation, heap)
 	if tc.late {
 		if _, err := db.writer.Exec(ctx, "COMMIT"); err != nil {
 			t.Errorf("commit competing index: %v", err)
@@ -170,7 +175,7 @@ func (tc opLockCase) run(t *testing.T, db historicalDB, key string, migrate func
 	if db.writer.PgConn().TxStatus() != 'I' {
 		op137Rollback(t, db.writer, "ROLLBACK")
 	}
-	opLockRelease(t, db, pid, key)
+	tc.opLockRelease(t, db, pid, key)
 	return err
 }
 
@@ -178,9 +183,10 @@ func (tc opLockCase) check(t *testing.T) {
 	timer := pg16StartTiming(t)
 	defer timer.done()
 	dsn := pgtest.NewURL(t)
-	from := uint(137)
+	b := tc.boundary
+	from := b.version
 	if tc.up {
-		from = 136
+		from--
 	}
 	downThrough(t, dsn, fmt.Sprintf("%04d", from+1))
 	db := historicalOpen(t, timer, dsn, from)
@@ -188,7 +194,13 @@ func (tc opLockCase) check(t *testing.T) {
 	populateProgressHistory(t, db)
 	run := db.boundRun(t)
 	before := opCatSnapshot(t, db.reader)
-	if !tc.up {
+	heap, column := before.oid, "verb"
+	if b.table == clockTable {
+		heap, column = before.clockOID, "terminal_since"
+		if !tc.up {
+			clockCheck(t, db.reader)
+		}
+	} else if !tc.up {
 		opCatCheck(t, db.reader)
 	}
 	u, err := url.Parse(dsn)
@@ -205,11 +217,11 @@ func (tc opLockCase) check(t *testing.T) {
 	}
 	migrate := func() error { return postgres.MigrateDown(u.String()) }
 	if tc.up {
-		pairs := op137Pairs(t)
+		pairs := b.pairs(t)
 		migrate = func() error { return op137Step(u.String(), pairs, true) }
 	}
 
-	relation := before.oid
+	relation := heap
 	if !tc.free {
 		repositoryExec(t, db.writer, "BEGIN")
 		switch {
@@ -223,11 +235,11 @@ func (tc opLockCase) check(t *testing.T) {
 			relation = repositoryValue[uint32](t, db.reader, "SELECT $1::regclass::oid", parent)
 			repositoryExec(t, db.writer, "LOCK TABLE ONLY "+parent+" IN ACCESS SHARE MODE")
 		case tc.late:
-			// L14: without early locking, DROP queues after a receipt
+			// L14: without early locking, DROP queues after a heap
 			// read and can silently remove the newly committed index.
-			repositoryExec(t, db.writer, "CREATE INDEX op_lock_peer ON public.operator_action_receipts (verb)")
-			t.Logf("uncommitted index oid=%d on receipt=%d", repositoryValue[uint32](t, db.writer,
-				"SELECT indexrelid FROM pg_index WHERE indexrelid='public.op_lock_peer'::regclass AND indrelid=$1 AND indisvalid", before.oid), before.oid)
+			repositoryExec(t, db.writer, "CREATE INDEX op_lock_peer ON "+b.table+" ("+column+")")
+			t.Logf("uncommitted index oid=%d on heap=%d", repositoryValue[uint32](t, db.writer,
+				"SELECT indexrelid FROM pg_index WHERE indexrelid='public.op_lock_peer'::regclass AND indrelid=$1 AND indisvalid", heap), heap)
 			// Predict the durable catalog from the creating session. Release
 			// the snapshot's journal read lock before dirty marking.
 			repositoryExec(t, db.writer, "SAVEPOINT witness")
@@ -237,10 +249,10 @@ func (tc opLockCase) check(t *testing.T) {
 				t.Fatal("peer index visible before commit")
 			}
 		default:
-			repositoryExec(t, db.writer, "LOCK TABLE ONLY public.operator_action_receipts IN ACCESS SHARE MODE")
+			repositoryExec(t, db.writer, "LOCK TABLE ONLY "+b.table+" IN ACCESS SHARE MODE")
 		}
 	}
-	err = tc.run(t, db, key, migrate, relation, before.oid)
+	err = tc.run(t, db, key, migrate, relation, heap)
 	observe := func() *pgx.Conn { return migrationConn(t, dsn) }
 	if tc.free {
 		if err != nil {
@@ -249,37 +261,39 @@ func (tc opLockCase) check(t *testing.T) {
 		read := observe()
 		checkReceiptVersion(t, dsn, read, tc.target(), false)
 		if tc.up {
-			opCatPrevious(t, read, before)
+			b.previous(t, read, before)
 		} else {
 			after := opCatSnapshot(t, read)
-			if after.oid != 0 || after.legacy != before.legacy || after.seed != before.seed || after.identities != before.identities {
-				t.Error("uncontended DROP left receipts or changed earlier data")
+			if b.table == clockTable {
+				opCatCheck(t, read)
+				if after.clockOID != 0 || after.trackerOID != 0 || after.oid != before.oid || after.rows != before.rows {
+					t.Error("uncontended DROP left clock objects or changed receipts")
+				}
+			} else if after.oid != 0 {
+				t.Error("uncontended DROP left receipts")
+			}
+			if after.legacy != before.legacy || after.seed != before.seed || after.identities != before.identities {
+				t.Error("uncontended DROP changed earlier data")
 			}
 		}
 		return
 	}
 
-	code, reason := "55P03", "canceling statement due to lock timeout"
+	want := migrationRefusal{code: "55P03", reason: "canceling statement due to lock timeout"}
 	switch {
 	case tc.late:
-		code, reason = "P0001", "0137 down: unexpected dependency on operator_action_receipts"
+		want.code = "P0001"
+		want.reason = fmt.Sprintf("%04d down: unexpected dependency on %s", b.version, strings.TrimPrefix(b.table, "public."))
 	case tc.statement != 0:
-		code, reason = "57014", "canceling statement due to statement timeout"
+		want.code, want.reason = "57014", "canceling statement due to statement timeout"
 	}
 	if !tc.up && !tc.late {
-		stmt := "LOCK TABLE ONLY public.operator_action_receipts IN ACCESS EXCLUSIVE MODE"
+		want.statement = "LOCK TABLE ONLY " + b.table + " IN ACCESS EXCLUSIVE MODE"
 		if tc.parent != "" {
-			stmt = "DROP TABLE public.operator_action_receipts RESTRICT"
-		}
-		var body database.Error
-		var pg *pgconn.PgError
-		if !errors.As(err, &body) || !errors.As(body.OrigErr, &pg) || !strings.Contains(pg.Where, stmt) {
-			t.Errorf("missing server context at %s", stmt)
-		} else {
-			t.Logf("context=%s", pg.Where)
+			want.statement = "DROP TABLE " + b.table + " RESTRICT"
 		}
 	}
-	opCatFailure(t, dsn, observe, before, tc.target(), err, code, reason)
+	want.check(t, dsn, observe, before, tc.target(), err)
 }
 
 func TestOperatorReceiptLockTiming(t *testing.T) {
@@ -300,6 +314,7 @@ func TestOperatorReceiptLockTiming(t *testing.T) {
 		{name: "free-up", up: true, free: true},
 		{name: "free-down", free: true},
 	} {
+		tc.boundary = receiptBoundary()
 		t.Run(tc.name, tc.check)
 	}
 }
@@ -309,6 +324,13 @@ func TestOperatorReceiptLockTiming(t *testing.T) {
 // leak on success but roll back on error. L9/10 leave the inherited path
 // visible inside the message. Odd/even pairs exercise up/down respectively.
 func TestOperatorReceiptSettings(t *testing.T) {
+	receiptBoundary().settings(t, []lockLimit{{0, 2000}, {30000, 2000}, {125, 125}})
+}
+
+type lockLimit struct{ inherited, effective int }
+
+func (b rollbackBoundary) settings(t *testing.T, cases []lockLimit) {
+	t.Helper()
 	const settings = `SELECT concat_ws('|', (SELECT setting FROM pg_settings WHERE name='lock_timeout'),
 		(SELECT setting FROM pg_settings WHERE name='statement_timeout'),current_setting('search_path'),
 		current_setting('row_security')) AS observed_settings;`
@@ -316,8 +338,8 @@ func TestOperatorReceiptSettings(t *testing.T) {
 		dir, file, boundary, security string
 		version                       uint
 	}{
-		{"up", op137Up, "CREATE TABLE public.operator_action_receipts", "on", 136},
-		{"down", op137Down, "DO $$", "off", 137},
+		{"up", b.up, "CREATE TABLE " + b.table, "on", b.version - 1},
+		{"down", b.down, "DO $$", "off", b.version},
 	} {
 		t.Run(tc.dir, func(t *testing.T) {
 			timer := pg16StartTiming(t)
@@ -326,11 +348,11 @@ func TestOperatorReceiptSettings(t *testing.T) {
 			downThrough(t, dsn, fmt.Sprintf("%04d", tc.version+1))
 			db := historicalOpen(t, timer, dsn, tc.version)
 			before := opCatSnapshot(t, db.reader)
-			prefix, _, ok := strings.Cut(string(op137Pairs(t)[tc.file].Data), tc.boundary)
+			prefix, _, ok := strings.Cut(string(b.pairs(t)[tc.file].Data), tc.boundary)
 			if !ok {
 				t.Fatalf("missing protected statement %q", tc.boundary)
 			}
-			for _, limits := range []struct{ inherited, effective int }{{0, 2000}, {30000, 2000}, {125, 125}} {
+			for _, limits := range cases {
 				for _, fault := range []string{"", "SELECT 1/0;"} {
 					repositoryExec(t, db.writer, fmt.Sprintf(`SET search_path=public, pg_catalog; SET row_security=on;
 						SET statement_timeout=9000; SET lock_timeout=%d`, limits.inherited))
