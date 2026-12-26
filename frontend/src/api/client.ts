@@ -44,6 +44,7 @@ import type {
   ScopeAmendmentDecisionRequest,
   Stage,
   WaivedConcern,
+  WorkList,
 } from './types';
 
 /*
@@ -204,6 +205,10 @@ export const api = {
     if (params?.triggerRef) q.set('trigger_ref', params.triggerRef);
     const qs = q.toString();
     return request(`/v0/runs${qs ? `?${qs}` : ''}`);
+  },
+
+  listWork(params?: { limit?: number }): Promise<WorkList> {
+    return request(`/v0/work${params?.limit ? `?limit=${params.limit}` : ''}`);
   },
 
   getRun(runId: string): Promise<Run> {

@@ -21,6 +21,15 @@ const itemOf = (kind: AttentionItemKind) =>
 const proposed = () =>
   structuredClone(golden.items.find((i) => i.context.waive_proposal !== undefined)!);
 
+const NO_WORK = {
+  items: [],
+  shipped: [],
+  total: 0,
+  truncated: false,
+  degraded: [],
+  checked_at: '2026-09-02T00:00:00Z',
+};
+
 type Reply = { status: number; body?: unknown } | 'network-error';
 
 const stage = {
@@ -74,6 +83,7 @@ function open(
       return send(reply);
     }
     if (url === '/v0/auth/me') return send({ status: 200, body: { github_login: 'sample' } });
+    if (url === '/v0/work') return send({ status: 200, body: NO_WORK });
     if (url.endsWith('/artifacts')) return send({ status: 200, body: { items: artifacts } });
     if (url.startsWith('/v0/stages/')) return send(stageReply);
     return send({
@@ -100,7 +110,7 @@ const verbs = () =>
   [...document.querySelectorAll('[data-decision-verb]')].map((el) =>
     el.getAttribute('data-decision-verb'),
   );
-const onQueue = () => screen.findByRole('heading', { name: 'Needs You' });
+const onQueue = () => screen.findByRole('heading', { level: 1, name: /needs? you$/ });
 
 beforeEach(() => {
   vi.unstubAllGlobals();

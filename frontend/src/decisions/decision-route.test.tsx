@@ -18,6 +18,15 @@ const golden = JSON.parse(
 const request = golden.items.find((i) => i.kind === 'scope_amendment')!;
 const decisionUrl = `/v0/runs/${request.run_id}/scope-amendments/${request.amendment_id}/decision`;
 
+const NO_WORK = {
+  items: [],
+  shipped: [],
+  total: 0,
+  truncated: false,
+  degraded: [],
+  checked_at: '2026-09-02T00:00:00Z',
+};
+
 type Reply = { status: number; body: unknown } | 'network-error';
 
 function open(
@@ -35,6 +44,7 @@ function open(
     const url = String(input);
     if (url === '/v0/auth/me') return send({ status: 200, body: { github_login: 'sample' } });
     if (init?.method === 'POST') return send(reply);
+    if (url === '/v0/work') return send({ status: 200, body: NO_WORK });
     if (list === 'network-error' || 'status' in list) return send(list as Reply);
     return send({
       status: 200,
@@ -111,8 +121,8 @@ describe('file request decision', () => {
     fireEvent.click(button);
     fireEvent.click(button);
 
-    expect(await screen.findByText(/^Allowed one more file for "Amendment run"\.$/)).toBeVisible();
-    expect(screen.getByRole('heading', { name: 'Needs You' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: /need/ })).toBeInTheDocument();
+    expect(screen.getByText(/^Allowed one more file for "Amendment run"\.$/)).toBeVisible();
     expect(posts()).toHaveLength(1);
     const [url, init] = posts()[0];
     expect(url).toBe(decisionUrl);
@@ -126,7 +136,8 @@ describe('file request decision', () => {
       target: { value: '  Reuse the existing event.  ' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Deny' }));
-    expect(await screen.findByText(/^Denied one more file/)).toBeVisible();
+    await screen.findByRole('heading', { level: 1, name: /need/ });
+    expect(screen.getByText(/^Denied one more file/)).toBeVisible();
     expect(JSON.parse(String(posts()[0][1]!.body))).toEqual({
       decision: 'deny',
       reason: 'Reuse the existing event.',

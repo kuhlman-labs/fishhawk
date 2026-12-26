@@ -67,18 +67,9 @@
   color-scheme: dark;
 }
 
-/*
- * The canvas stays neutral until the app shell is rebuilt. Older screens pair
- * their text with these grays, and lose contrast on the new page color.
- */
 html,
 body,
 #root {
-  background: var(--color-neutral-50);
-  color: var(--color-neutral-950);
-
-  @variant dark {
-    background: var(--color-neutral-950);
-    color: var(--color-neutral-100);
-  }
+  background: var(--color-page);
+  color: var(--color-ink);
 }

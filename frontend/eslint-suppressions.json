@@ -4,11 +4,6 @@
       "count": 2
     }
   },
-  "src/attention/attention-item.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 16
-    }
-  },
   "src/attention/decision-form.tsx": {
     "fishhawk/no-raw-color": {
       "count": 5
@@ -65,11 +60,6 @@
     }
   },
   "src/components/failure-banner.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 1
-    }
-  },
-  "src/components/pagination.tsx": {
     "fishhawk/no-raw-color": {
       "count": 1
     }
@@ -169,11 +159,6 @@
       "count": 2
     }
   },
-  "src/routes/attention.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 5
-    }
-  },
   "src/routes/audit-list.tsx": {
     "fishhawk/no-raw-color": {
       "count": 4
@@ -187,11 +172,6 @@
   "src/routes/campaign-detail.tsx": {
     "fishhawk/no-raw-color": {
       "count": 61
-    }
-  },
-  "src/routes/campaigns.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 19
     }
   },
   "src/routes/login.tsx": {
@@ -209,11 +189,6 @@
       "count": 4
     }
   },
-  "src/routes/root.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 6
-    }
-  },
   "src/routes/run-detail.test.tsx": {
     "fishhawk/no-raw-color": {
       "count": 3
@@ -222,11 +197,6 @@
   "src/routes/run-detail.tsx": {
     "fishhawk/no-raw-color": {
       "count": 11
-    }
-  },
-  "src/routes/runs.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 18
     }
   },
   "src/routes/stage-detail.tsx": {
