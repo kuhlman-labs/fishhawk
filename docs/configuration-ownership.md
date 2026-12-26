@@ -310,6 +310,7 @@ colocated runner host and apply only when the resolved deployment is `local`.
 | `FISHHAWKD_SINGLE_TENANT_PROVIDER` | `backend/cmd/fishhawkd/serve.go:2035` | Server configuration | forge the single-tenant account key belongs to (flag `--single-tenant-provider`) |
 | `FISHHAWKD_START_NONCE` | `backend/cmd/fishhawkd/serve.go:1917` | Server configuration | per-start opaque identity token echoed by GET /healthz as start_nonce (flag `--start-nonce`) |
 | `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` | `backend/internal/server/watch_all_stop_bound_flag.go:42` | Server configuration | ADR-151 D5 watch all stop engage expiry bound (flag `--watch-all-stop-max-expiry`, default 24h); a request beyond it is refused, never clamped (Captain D23 A); an empty value is unset |
+| `FISHHAWKD_WEB_DIR` | `backend/cmd/fishhawkd/serve.go:2337` | Server configuration | directory with the built Web UI (flag `--web-dir`) |
 
 ## Client configuration
 

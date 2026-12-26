@@ -2362,6 +2362,20 @@ on Tuesdays at 09:00 UTC.
 - **Pins.** `scripts/test-dev` pins the three flags and pins that they reach
   the `serve` argv.
 
+They also serve the Web UI on fishhawkd's own port, at
+`http://localhost:8080/` (#6531). Before the spawn, `_wire_web_ui` builds
+`frontend/` and exports `FISHHAWKD_WEB_DIR`.
+
+- **Skips.** Nothing is built when `frontend/` is clean and unchanged since the
+  last build.
+- **Never fatal.** A failed or missing build prints a warning and the backend
+  starts anyway, with the previous build if there is one.
+- **Overrides.** `FISHHAWKD_WEB_DIR` in `.env` serves another build.
+  `FISHHAWK_DEV_WEB_UI=0` turns the step off.
+- **Links.** Set `FISHHAWKD_EXTERNAL_URL=http://localhost:8080` in `.env`, so
+  links from GitHub open this UI. An older `.env` may name port 5173.
+- **Pins.** `scripts/test-dev` WU1-WU6.
+
 They also pass `--auto-start-runner-kind local` (#4525), so `fishhawk.yml`
 fires only on an explicit operator dispatch (Captain decision 2026-10-16).
 

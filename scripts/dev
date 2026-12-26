@@ -3623,6 +3623,61 @@ _merge_diff_inputs() {
 # cannot inject a state.
 typeset -g +x _SHIM_REGISTERED_PRECOMPUTED=""
 
+# Build the Web UI and export FISHHAWKD_WEB_DIR, so fishhawkd serves the UI and
+# the API on one port (#6531). Runs before the fishhawkd spawn, from cmd_up.
+#
+# Never fatal: a UI that can't be built must not keep the backend down, so every
+# failure warns and returns 0. The last finished build is still served then, and
+# the warning says so. An operator-set FISHHAWKD_WEB_DIR wins and builds nothing;
+# FISHHAWK_DEV_WEB_UI=0 turns the whole step off. The setting travels as an env
+# var, never a flag, so a reverted fishhawkd that lacks --web-dir still boots.
+#
+# The build is skipped when frontend/ is clean and its git tree is the one that
+# was built last. Dependencies install with --ignore-scripts, as in
+# _frontend_deps_refresh, and both steps are bounded.
+_WEB_UI_INSTALL_TIMEOUT=300
+_WEB_UI_BUILD_TIMEOUT=300
+_WEB_UI_GRACE=5
+_wire_web_ui() {
+  local dir="${REPO_ROOT}/frontend" dist="" stamp="" tree="" why="" out="" rc=0
+  dist="${dir}/dist"
+  stamp="${dir}/node_modules/.fishhawk-web-ui-tree"
+  if [[ -n "${FISHHAWKD_WEB_DIR:-}" ]]; then
+    print "web ui: using FISHHAWKD_WEB_DIR=${FISHHAWKD_WEB_DIR}"
+    return 0
+  fi
+  if [[ "${FISHHAWK_DEV_WEB_UI:-1}" == "0" || ! -f "${dir}/package.json" ]]; then return 0; fi
+
+  if [[ -z "$(git -C "$REPO_ROOT" status --porcelain -- frontend 2>/dev/null)" ]]; then
+    tree="$(git -C "$REPO_ROOT" rev-parse -q --verify HEAD:frontend 2>/dev/null)" || tree=""
+  fi
+  if [[ -n "$tree" && -f "${dist}/index.html" && -f "$stamp" && "$(<"$stamp")" == "$tree" ]]; then
+    print "web ui: up to date"
+  elif ! command -v pnpm >/dev/null 2>&1; then
+    why="pnpm is not on PATH"
+  else
+    print "building the web ui..."
+    rm -f "$stamp" 2>/dev/null || true
+    if out="$(cd "$dir" && _run_bounded_capture "$_WEB_UI_INSTALL_TIMEOUT" "$_WEB_UI_GRACE" pnpm install --frozen-lockfile --ignore-scripts)"; then rc=0; else rc=$?; fi
+    if (( rc != 0 )); then
+      why="pnpm install failed (exit ${rc})"
+    else
+      if out="$(cd "$dir" && _run_bounded_capture "$_WEB_UI_BUILD_TIMEOUT" "$_WEB_UI_GRACE" pnpm build)"; then rc=0; else rc=$?; fi
+      if (( rc != 0 )); then why="pnpm build failed (exit ${rc})"; fi
+    fi
+    if [[ -z "$why" && -n "$tree" ]]; then print -r -- "$tree" > "$stamp" 2>/dev/null || true; fi
+  fi
+
+  if [[ -n "$why" ]]; then
+    print -u2 "warning: web ui not built: ${why} — run (cd ${dir} && pnpm install && pnpm build)"
+    if [[ -n "$out" ]]; then print -r -- "$out" | tail -n 5 >&2; fi
+  fi
+  if [[ ! -f "${dist}/index.html" ]]; then return 0; fi
+  if [[ -n "$why" ]]; then print -u2 "warning: web ui: serving the previous build"; fi
+  export FISHHAWKD_WEB_DIR="$dist"
+  return 0
+}
+
 cmd_up() {
   # Before the .env load below, which could otherwise set the carrier.
   local shim_precomputed="$_SHIM_REGISTERED_PRECOMPUTED"
@@ -3959,6 +4014,8 @@ cmd_up() {
   if [[ -n "$fishhawkd_default_host_group_limits" ]]; then
     export FISHHAWKD_DEFAULT_HOST_GROUP_LIMITS="$fishhawkd_default_host_group_limits"
   fi
+  # The Web UI on fishhawkd's own port (#6531). scripts/test-dev pins WU1-WU6.
+  _wire_web_ui
   FISHHAWKD_START_NONCE="$start_nonce" "${BIN}" serve --enable-child-completion-sweeper "${ops_monitor_flags[@]}" "${scheduler_flags[@]}" "${auto_start_flags[@]}" "${merge_outcome_flags[@]}" "${campaign_driver_flags[@]}" "${stall_watch_flags[@]}" >> "$LOG_FILE" 2>&1 &
   local pid=$!
   disown
@@ -4006,6 +4063,9 @@ cmd_up() {
   fi
 
   print "fishhawkd started (pid ${pid}) — logs: ${LOG_FILE}"
+  if [[ -n "${FISHHAWKD_WEB_DIR:-}" ]]; then
+    print "web ui: http://localhost:${hport}/"
+  fi
 
   # Opt-in TLS front end (E66.28 / #2453). Runs AFTER the plain-http /healthz
   # gate and the #1018 nonce round-trip succeed — the nonce identity proof stays
