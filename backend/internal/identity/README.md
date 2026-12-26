@@ -27,7 +27,7 @@ The `IdentityProvider` interface (`identity.go`) speaks provider-qualified subje
 
 ### Approver allow-list matching: `CanonicalMember` / `SubjectListed` (#4116)
 
-The ONE implementation of the workflow spec's `approvals.members` rule; the server's approval gate (`checkApprovalPredicates` pre-Submit, `filterListedSubjects` at count time) and `fishhawkd approver-members` both call it, so the gate and the dry-run inventory cannot disagree.
+The approval gate and `fishhawkd approver-members` share one implementation of the workflow spec's `approvals.members` rule. Before submission, `checkApprovalPredicates` calls `evaluateApprover` with just the members leg on the principal. It handles the credential itself before any second call, which runs only the forge predicates on the submitter through `resolvePredicates`. At count time `filterListedSubjects` still calls `SubjectListed` directly. `TestEvaluateApprover_GateParity` and `TestEvaluateApprover_Forwarding` in the server package check the split and the identity and targets sent to the provider.
 
 1. A member with a provider prefix (`ProviderOf(m) != ""`, e.g. `github:kuhlman-labs`) is used **verbatim**.
 2. A plain member (`alice`) is qualified with the RUN's forge family: `CanonicalMember("alice", "github") == "github:alice"`.
