@@ -751,3 +751,7 @@ Rollout ordering for per-account verification: **backfill `account_id`
 onto historical run-less rows → run `fishhawkd audit-rehash` → rely on
 per-account verification.** Until the backfill lands, every historical
 row is untenanted and the per-account re-anchor is a no-op.
+
+## Newest entry per run (`NewestForRunsReader`, #6522)
+
+`NewestForRuns` returns the newest entry of each asked category on each asked run's chain, in one query. It is an optional capability, kept off `Repository`. The caller must already be allowed to read those runs.

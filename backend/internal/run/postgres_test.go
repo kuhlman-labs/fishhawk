@@ -5855,6 +5855,52 @@ func TestNonTerminalLiteralTracksIsTerminal(t *testing.T) {
 	}
 }
 
+// TestPostgres_ListRuns_OldestFirst (#6518): OldestFirst reverses the order
+// before the LIMIT, so a cut keeps the oldest rows, breaks created_at ties by
+// id, and applies the same filter arms; the zero value keeps newest first.
+func TestPostgres_ListRuns_OldestFirst(t *testing.T) {
+	t.Parallel()
+	pool := pgtest.NewPool(t)
+	repo := run.NewPostgresRepository(pool)
+	ctx := context.Background()
+
+	var oldest []uuid.UUID
+	for i := range 4 {
+		r, err := repo.CreateRun(ctx, run.CreateRunParams{Repo: "order/one", WorkflowID: "w", WorkflowSHA: "sha", TriggerSource: run.TriggerCLI})
+		checkRunDB(t, err)
+		// Runs 2 and 3 share a created_at.
+		_, err = pool.Exec(ctx, `UPDATE runs SET created_at = '2026-01-01T00:00:00Z'::timestamptz + make_interval(hours => $1) WHERE id = $2`, min(i, 2), r.ID)
+		checkRunDB(t, err)
+		oldest = append(oldest, r.ID)
+	}
+	if oldest[2].String() > oldest[3].String() {
+		oldest[2], oldest[3] = oldest[3], oldest[2]
+	}
+	older, err := repo.CreateRun(ctx, run.CreateRunParams{Repo: "order/two", WorkflowID: "w", WorkflowSHA: "sha", TriggerSource: run.TriggerCLI})
+	checkRunDB(t, err)
+	_, err = pool.Exec(ctx, `UPDATE runs SET created_at = '2025-01-01T00:00:00Z' WHERE id = $1`, older.ID)
+	checkRunDB(t, err)
+
+	newest := slices.Clone(oldest)
+	slices.Reverse(newest)
+	for _, tc := range []struct {
+		name string
+		f    run.ListRunsFilter
+		want []uuid.UUID
+	}{
+		{"oldest first, cut", run.ListRunsFilter{Repo: "order/one", State: "pending", OldestFirst: true, Limit: 3}, oldest[:3]},
+		{"oldest first, offset", run.ListRunsFilter{Repo: "order/one", OldestFirst: true, Limit: 3, Offset: 3}, oldest[3:]},
+		{"oldest first, filtered out", run.ListRunsFilter{Repo: "order/one", State: "failed", OldestFirst: true, Limit: 3}, nil},
+		{"default, cut", run.ListRunsFilter{Repo: "order/one", Limit: 3}, newest[:3]},
+	} {
+		got, err := repo.ListRuns(ctx, tc.f)
+		checkRunDB(t, err)
+		if ids := runIDs(got); !slices.Equal(ids, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, ids, tc.want)
+		}
+	}
+}
+
 // declaredRunStates parses run.go for every constant of type State.
 func declaredRunStates(t *testing.T) []run.State {
 	t.Helper()

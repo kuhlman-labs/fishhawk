@@ -12527,6 +12527,128 @@ components:
         landed:
           type: integer
           description: '`review_in_flight` only — verdicts landed after the current round started.'
+    WorkList:
+      type: object
+      description: GET /v0/work body (E40.22 / #6522).
+      required: [items, shipped, truncated, degraded, checked_at]
+      properties:
+        items:
+          type: array
+          description: Work that is not finished, oldest `started_at` first.
+          items: { $ref: '#/components/schemas/WorkItem' }
+        shipped:
+          type: array
+          description: Work merged in the last 24 hours, newest merge first.
+          items: { $ref: '#/components/schemas/ShippedWorkItem' }
+        total:
+          type: integer
+          description: |
+            `items` plus `shipped` over the whole read. OMITTED when the read
+            is not complete (`truncated` is true or `degraded` is not empty).
+        truncated:
+          type: boolean
+          description: |
+            A scan reached its cap, or a list was cut at `limit`. `items`
+            keeps the oldest unfinished work and `shipped` the newest merges.
+        degraded:
+          type: array
+          description: |
+            Reads the response could not include. Not empty means the list is
+            INCOMPLETE; render it as such even when `items` is empty.
+          items: { $ref: '#/components/schemas/WorkDegraded' }
+        checked_at:
+          type: string
+          format: date-time
+          description: When the server read the list.
+    WorkDegraded:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          enum:
+            - shipped_read_failed
+            - child_read_failed
+            - scope_amendment_store_unconfigured
+            - scope_amendment_read_failed
+            - decision_store_unconfigured
+            - decision_read_failed
+            - campaign_store_unconfigured
+            - campaign_read_failed
+        run_id: { type: string, format: uuid }
+        detail: { type: string }
+    WorkItem:
+      type: object
+      description: One piece of unfinished work.
+      required: [run_id, repo, title, step, steps_done, steps_total, state, started_at]
+      properties:
+        run_id:
+          type: string
+          format: uuid
+          description: The run. For split work, the parent run.
+        campaign_id:
+          type: string
+          format: uuid
+          description: The campaign that links this run directly. Absent when none does or the caller cannot see it.
+        repo: { type: string }
+        title:
+          type: string
+          description: The issue title, else the trigger ref, else `run <id>`. Never empty.
+        issue_ref:
+          type: string
+          description: The trigger ref when it names an issue (`issue:42`).
+        step:
+          type: string
+          enum: [plan, build, check, merge, deploy, unknown]
+          description: |
+            `check` covers the acceptance and review stages. `merge` means
+            every stage finished and the change has not merged.
+        steps_done:
+          type: integer
+          description: Visible steps that have finished. Never a prediction.
+        steps_total:
+          type: integer
+          description: Visible steps this workflow has.
+        state:
+          type: string
+          enum: [not_started, starting, moving, waiting, needs_person, quiet, failed, unknown]
+          description: |
+            `needs_person`: only a person can release it (a plan approval, a
+            clarification, a scope decision, a pending scope amendment, a
+            deploy approval, or a current campaign decision). `waiting`: waits
+            for something else (parts of split work, a dispatch, the merge) or
+            is parked at an implement or review gate, where agent reviewers or
+            the merge queue may still have the next move; `GET /v0/attention`
+            lists the gates a person must answer. `failed`: a failed run or stage with no newer attempt.
+            `quiet`: a dispatched or running stage with no recorded activity
+            for 24 hours. `unknown`: the recorded state cannot be named; never
+            read it as healthy.
+        state_since:
+          type: string
+          format: date-time
+          description: When the state began. Absent when no true time is recorded.
+        last_report_at:
+          type: string
+          format: date-time
+          description: The current attempt's newest runner heartbeat.
+        started_at:
+          type: string
+          format: date-time
+          description: When the run was created.
+    ShippedWorkItem:
+      type: object
+      required: [run_id, repo, title, merged_at]
+      properties:
+        run_id: { type: string, format: uuid }
+        repo: { type: string }
+        title: { type: string }
+        merged_at:
+          type: string
+          format: date-time
+          description: |
+            The earliest merge time on the run's audit chain: the forge's own
+            time where one is recorded, else when Fishhawk recorded the merge.
+        pull_request_url: { type: string }
     AttentionList:
       type: object
       description: GET /v0/attention body (E40.1 / #1713).
@@ -12534,7 +12656,9 @@ components:
       properties:
         items:
           type: array
-          description: Ranked by `priority` ASC, then `since` ASC, then `id` ASC.
+          description: |
+            Ranked by `priority` ASC, then `since` ASC, then `id` ASC. An item
+            without `since` ranks before every timed item of its priority.
           items: { $ref: '#/components/schemas/AttentionItem' }
         degraded:
           type: array
@@ -12545,8 +12669,8 @@ components:
         truncated:
           type: boolean
           description: |
-            The candidate-run scan hit its 100-run cap, or the ranked list was
-            cut at `limit`. Campaign-scan truncation is reported in `degraded`
+            The candidate-run scan hit its 100-run cap (the oldest runs are
+            kept, the newest left out), or the ranked list was cut at `limit`. Campaign-scan truncation is reported in `degraded`
             as `campaign_scan_truncated` instead.
         scanned_runs:
           type: integer
@@ -12572,12 +12696,15 @@ components:
             - campaign_read_failed
             - campaign_scan_truncated
             - campaign_items_unreadable
+            - clarification_unreadable
+            - scope_park_unreadable
+            - review_gate_undetermined
         run_id: { $ref: '#/components/schemas/UUID' }
         campaign_id: { $ref: '#/components/schemas/UUID' }
         detail: { type: string, description: 'Human-readable detail: an error message, a gap list, or a count.' }
     AttentionItem:
       type: object
-      required: [id, kind, priority, repo, title, context, detail_path, since]
+      required: [id, kind, priority, repo, title, context, detail_path]
       properties:
         id:
           type: string
@@ -12586,15 +12713,19 @@ components:
           type: string
           enum:
             - plan_gate
+            - clarification
             - scope_amendment
+            - scope_completeness
+            - deploy_approval
             - acceptance_disposition
             - split_verdict
             - paged_concern
+            - review_gate
             - attend_human_led_campaign
         priority:
           type: integer
           minimum: 1
-          maximum: 6
+          maximum: 10
           description: Fixed per kind, 1 = most urgent (order as in the `kind` enum).
         run_id: { $ref: '#/components/schemas/UUID' }
         campaign_id: { $ref: '#/components/schemas/UUID' }
@@ -12613,13 +12744,39 @@ components:
         since:
           type: string
           format: date-time
-          description: When the decision parked (stage end, amendment request, concern creation, or campaign update).
+          description: |
+            When the wait on a person began (#6519). It is never when the work
+            started and never moves while the item waits; a stage that parks
+            again (a revised plan) reads its latest park.
+
+            - `plan_gate`, `clarification`, `scope_completeness`,
+              `deploy_approval`, `review_gate`: when the stage entered its
+              parked state. For a `review_gate` the agent reviews that follow
+              the park are included in the wait.
+            - `scope_amendment`: when the agent requested it.
+            - `acceptance_disposition`: when the acceptance stage ended.
+            - `split_verdict`, `paged_concern`: when the concern was raised.
+            - `attend_human_led_campaign`: the campaign's last update, which
+              can be later than the start of the wait. No earlier time is
+              recorded.
+
+            ABSENT when the time was never recorded: a stage that parked
+            before the server recorded it and has not changed state since, an
+            acceptance disposition with no ended acceptance stage, or a
+            campaign that is not in `awaiting_human` (when its human-led item
+            became ready is not recorded). Show it
+            as unknown; no other time is sent in its place.
     AttentionContext:
       type: object
       description: |
         One-screen decision context. Fields present depend on `kind`:
-        `plan_gate` → `plan_summary`, `review_verdicts`; `scope_amendment` →
-        `reason`, `requested_paths`; `acceptance_disposition` → `verdict`,
+        `plan_gate` → `plan_summary`, `review_verdicts`; `clarification` →
+        `questions`; `scope_amendment` → `reason`, `requested_paths`;
+        `scope_completeness` → at most one of `missing_paths`,
+        `unsatisfied_assertions`, `build_required_paths`; `deploy_approval` →
+        `stage_kind`; `review_gate` → `stage_kind`,
+        `answered_on`, `pull_request_url`;
+        `acceptance_disposition` → `verdict`,
         `criteria_failed`, `criteria_skipped`, `failed_criteria` (which
         criteria failed + each one's failing request); `split_verdict` /
         `paged_concern` → `stage_kind`, `severity`, `category`,
@@ -12636,6 +12793,12 @@ components:
             required: [verdict, concern_count]
             properties:
               reviewer_model: { type: string }
+              persona:
+                type: string
+                description: |
+                  The reviewer persona. Absent for a standard reviewer, which
+                  can run on the same model as a persona, so do not merge
+                  verdicts by `reviewer_model` alone.
               verdict: { type: string }
               concern_count: { type: integer }
         reason: { type: string }
@@ -12647,6 +12810,47 @@ components:
             properties:
               path: { type: string }
               operation: { type: string, enum: [modify, create] }
+        questions:
+          type: array
+          description: |
+            The questions the agent parked on, in its order. Absent (with
+            `clarification_unreadable` in `degraded`) when they could not be
+            read.
+          items:
+            type: object
+            required: [id, question]
+            properties:
+              id: { type: string }
+              question: { type: string }
+              recommended_default: { type: string, description: What the agent would do without an answer. }
+        missing_paths:
+          type: array
+          description: Declared scope files the held commit never changed.
+          items: { type: string }
+        unsatisfied_assertions:
+          type: array
+          description: Binding assertions the held commit does not satisfy.
+          items:
+            type: object
+            required: [type, path, literal]
+            properties:
+              type: { type: string }
+              path: { type: string }
+              literal: { type: string }
+        build_required_paths:
+          type: array
+          description: Files outside the slice's scope its commit needs to build.
+          items: { type: string }
+        pull_request_url: { type: string, description: The run's pull request; absent when it has none. }
+        answered_on:
+          type: string
+          enum: [github, fishhawk]
+          description: |
+            `review_gate` only, always set there: where the gate takes its
+            answer. `github`: approving the pull request;
+            `POST /v0/stages/{stage_id}/approvals` refuses the stage with 409.
+            `fishhawk`: that endpoint (every implement gate, and a human review
+            gate with no pull request, such as the grooming confirm stage).
         verdict: { type: string }
         criteria_failed: { type: integer }
         criteria_skipped: { type: integer }
@@ -24889,14 +25093,45 @@ paths:
         E40.1 / #1713. One prioritized list of every decision currently parked
         on a human, across runs and campaigns. A pure read-only PROJECTION of
         already-recorded state: it writes nothing and mints no audit entry.
-        Six item kinds, ranked by a fixed priority then oldest-first then `id`:
-        `plan_gate` (1, a plan stage in `awaiting_approval`), `scope_amendment`
-        (2, a mid-stage amendment still `pending`), `acceptance_disposition`
-        (3, the acceptance gate parked at triage), `split_verdict` (4, an open
-        concern a reviewer recorded as confirmed), `paged_concern` (5, any
-        other open concern at a parked implement/review gate, or an open
-        server-check concern on any scanned run) and
-        `attend_human_led_campaign` (6, a campaign in `awaiting_human`).
+        Ten item kinds, ranked by a fixed priority then oldest-first then `id`:
+        `plan_gate` (1, a plan stage in `awaiting_approval`), `clarification`
+        (2, a stage in `awaiting_input`), `scope_amendment` (3, a mid-stage
+        amendment still `pending`), `scope_completeness` (4, a stage in
+        `awaiting_scope_decision`, unless the park is only a pending amendment,
+        which is listed as that), `deploy_approval` (5, a stage in
+        `awaiting_deploy_approval`), `acceptance_disposition` (6, the
+        acceptance gate parked at triage), `split_verdict` (7, an open concern
+        a reviewer recorded as confirmed), `paged_concern` (8, any other open
+        concern at a parked implement/review gate, or an open server-check
+        concern on any scanned run), `review_gate` (9, an implement or review
+        stage in `awaiting_approval` with no open concern, when a person is
+        next) and `attend_human_led_campaign` (10, a campaign in
+        `awaiting_human`, or any other unfinished campaign with a ready
+        human-led item: one whose dependencies are met and that only a person
+        can do. One item per campaign; `human_led_refs` names the ready items).
+
+        **When a person is next (`review_gate`, #6518).** A gate is parked from
+        the moment its work is delivered, so it is NOT listed while an agent or
+        the system still has the next move: an implement stage before it is
+        being redone or failed, an agent review of the latest round is
+        outstanding, a fix-up is queued or running, a slice of a decomposed run
+        is still being reviewed, acceptance does not yet admit the merge (pull-request
+        review gates only), or the merge queue holds the run for anything but
+        an approval or a merge decision. When one of these cannot be read or
+        told, the gate is not listed and `degraded` carries
+        `review_gate_undetermined`; so it does when a slice has no review and
+        none is running, which nothing clears by itself. Required CI checks do
+        not hold it back.
+
+        **Deliberately not listed.** Work for the driving session, which the Web
+        UI does not offer: a stage waiting for an operator dispatch, a failed
+        stage waiting for a retry, a dispatch hold, a stopped host dispatcher,
+        and a campaign's run-level decision marker.
+
+        **Not in this list.** Open captain requests: read
+        `GET /v0/captain-requests`, as the Web UI does. Open crew escalations
+        addressed to the captain: not listed anywhere here yet (#5937, #5940).
+        An empty, complete list says nothing about either.
 
         **Server-check concerns (ADR-143 D1 / #5228).** A concern with
         `provenance: server_check` can be cleared only from a Web UI session,
@@ -24917,14 +25152,15 @@ paths:
         `concern_store_unconfigured`, and `concern_read_failed`.
 
         **Bounded scans, visible completeness.** At most 100 non-terminal runs
-        (`pending` + `running`, oldest first) are scanned — a bite sets
-        `truncated: true`, as does cutting the ranked list at `limit`. At most
+        (`pending` + `running`) are scanned, and the OLDEST are kept — a bite
+        sets `truncated: true`, as does cutting the ranked list at `limit`. At most
         25 runs build a gate view for concern items per request; the rest
         contribute no reviewer-raised concern items and are reported as a
         `gate_view_budget_exhausted` entry in `degraded` (their server-check
         concerns are still listed). The open-concern read runs once for every
         scanned run. At most
-        50 `awaiting_human` campaigns are scanned; a bite appends
+        50 campaigns are scanned in each of `pending`, `running`, `paused` and
+        `awaiting_human`, the newest kept; a bite appends
         `campaign_scan_truncated` to `degraded`. A client MUST treat
         `truncated: true` or a non-empty `degraded` as "this list is
         incomplete", including when `items` is empty.
@@ -24974,6 +25210,80 @@ paths:
         '503':
           description: |
             `run_repo_unconfigured` — no run repository on this instance; or
+            `service_unavailable` — repo visibility could not be resolved
+            (#2071), so no partially-narrowed page is returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/work:
+    get:
+      operationId: listWork
+      summary: Work in progress and recently shipped
+      description: |
+        E40.22 / #6522. The pieces of work that are not finished, and what
+        merged in the last 24 hours. A read-only PROJECTION of recorded state:
+        it writes nothing and mints no audit entry.
+
+        **One row per piece of work.** Parts of split work are folded into
+        their parent. A finished run is left out when the same repository has a
+        later run made from it (`parent_run_id`) or a later run on the same
+        `trigger_ref`. An open run is always listed, so two open runs on one
+        issue are two rows. A succeeded run with an open pull request is not
+        left out for a later run that was cancelled or failed more than 7 days
+        ago.
+
+        **How long finished work stays.** A failed run stays for 7 days after
+        its last stage ended, and so does a succeeded run whose pull request is
+        neither merged nor closed. An open run stays however old it is. A
+        merged run moves to `shipped`, unless a deploy stage is still open.
+
+        **Completeness.** At most 500 unfinished runs and 200 merged runs are
+        scanned. A cap that is reached, or a cut at `limit`, sets `truncated`;
+        a read that failed is named in `degraded`. Either one omits `total`,
+        and a client MUST show the list as incomplete, also when `items` is
+        empty.
+
+        **Narrowing.** Mirrors `GET /v0/attention`: the caller's workspace
+        account bounds every scan, and for a non-admin cookie-session caller
+        rows are narrowed to repositories the caller can read at the forge
+        (ADR-057 Amendment A2 / #2071). A repo-visibility fault fails the WHOLE
+        request closed (503).
+
+        **Auth.** A token must hold `read:audit`, as for `GET /v0/attention`;
+        cookie-session operators are not scope-checked.
+      tags: [runs]
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum rows in each of `items` and `shipped`. A cut sets `truncated`.
+          schema: { type: integer, minimum: 1, default: 100, maximum: 200 }
+      responses:
+        '200':
+          description: The work list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkList' }
+        '400':
+          description: '`validation_failed` — `limit` not an integer in 1..200.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`insufficient_scope` — the token lacks `read:audit`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the run or stage read failed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            `run_repo_unconfigured` or `work_list_unsupported` — this instance
+            has no run repository that can serve the list; or
             `service_unavailable` — repo visibility could not be resolved
             (#2071), so no partially-narrowed page is returned.
           content:

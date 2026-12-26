@@ -368,7 +368,7 @@ func listRuns(ctx context.Context, q *rundb.Queries, f ListRunsFilter) ([]*Run, 
 	if f.Offset < 0 {
 		return nil, fmt.Errorf("list runs: offset must be >= 0")
 	}
-	rows, err := q.ListRuns(ctx, rundb.ListRunsParams{
+	params := rundb.ListRunsParams{
 		Repo:           f.Repo,
 		WorkflowID:     f.WorkflowID,
 		State:          f.State,
@@ -381,7 +381,16 @@ func listRuns(ctx context.Context, q *rundb.Queries, f ListRunsFilter) ([]*Run, 
 		NonTerminal:    f.NonTerminal,
 		Lim:            int32(f.Limit),
 		Off:            int32(f.Offset),
-	})
+	}
+	var rows []rundb.Run
+	var err error
+	if f.OldestFirst {
+		// The conversion compiles only while the two queries take the same
+		// filter arms.
+		rows, err = q.ListRunsOldestFirst(ctx, rundb.ListRunsOldestFirstParams(params))
+	} else {
+		rows, err = q.ListRuns(ctx, params)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list runs: %w", err)
 	}
@@ -1834,6 +1843,10 @@ func rowToStage(s rundb.Stage) *Stage {
 		// re-dispatch/retry, unlike started_at.
 		t := s.DispatchedAt.Time
 		out.DispatchedAt = &t
+	}
+	if s.StateEnteredAt.Valid {
+		t := s.StateEnteredAt.Time
+		out.StateEnteredAt = &t
 	}
 	if s.EndedAt.Valid {
 		t := s.EndedAt.Time

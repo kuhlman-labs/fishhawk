@@ -100,6 +100,10 @@ The `fishhawk-mcp` `runStageEventMessage` relay (`backend/internal/mcpserver/run
 
 This supersedes the older "delivery is poll-based, no push channel" note for the locally-driven case; the runner-emit→relay-decode seam is a literal-JSONL field-name contract pinned on both ends (#618). The `?wait`-absent / non-local path is unchanged (ADR-021 best-effort degradation).
 
+## Pending requests for many runs (`PendingForRunsReader`, #6522)
+
+`PendingForRuns` returns the undecided amendments of the asked runs, oldest first, in one query. It is an optional capability, kept off `Repository`.
+
 ## Related
 
 MCP verbs: `fishhawk_list_scope_amendments` + `fishhawk_decide_scope_amendment` (`backend/cmd/fishhawk-mcp/scope_amendment.go`). #730 `add_scope_files` and fix-up `allow_create` paths are untouched siblings.

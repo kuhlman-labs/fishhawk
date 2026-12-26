@@ -15,6 +15,12 @@
             "reviewer_model": "claude-opus",
             "verdict": "approve",
             "concern_count": 1
+          },
+          {
+            "reviewer_model": "claude-opus",
+            "persona": "architect",
+            "verdict": "reject",
+            "concern_count": 0
           }
         ]
       },
@@ -22,9 +28,34 @@
       "since": "2026-09-01T21:00:00Z"
     },
     {
+      "id": "00000000-0000-4000-8000-000000000081",
+      "kind": "clarification",
+      "priority": 2,
+      "run_id": "00000000-0000-4000-8000-000000000080",
+      "stage_id": "00000000-0000-4000-8000-000000000081",
+      "repo": "acme/app",
+      "title": "Clarification run",
+      "context": {
+        "questions": [
+          {
+            "id": "auth-backend",
+            "question": "Which auth backend should the new route use?",
+            "recommended_default": "the existing session store"
+          },
+          {
+            "id": "rollout",
+            "question": "Ship it behind a flag?",
+            "recommended_default": "no"
+          }
+        ]
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000080/stages/00000000-0000-4000-8000-000000000081",
+      "since": "2026-09-01T22:01:00Z"
+    },
+    {
       "id": "00000000-0000-4000-8000-000000000022",
       "kind": "scope_amendment",
-      "priority": 2,
+      "priority": 3,
       "run_id": "00000000-0000-4000-8000-000000000020",
       "stage_id": "00000000-0000-4000-8000-000000000021",
       "amendment_id": "00000000-0000-4000-8000-000000000022",
@@ -43,9 +74,39 @@
       "since": "2026-09-01T19:00:00Z"
     },
     {
+      "id": "00000000-0000-4000-8000-000000000083",
+      "kind": "scope_completeness",
+      "priority": 4,
+      "run_id": "00000000-0000-4000-8000-000000000082",
+      "stage_id": "00000000-0000-4000-8000-000000000083",
+      "repo": "acme/app",
+      "title": "Scope run",
+      "context": {
+        "missing_paths": [
+          "docs/api/v0.md"
+        ]
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000082/stages/00000000-0000-4000-8000-000000000083",
+      "since": "2026-09-01T23:01:00Z"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000085",
+      "kind": "deploy_approval",
+      "priority": 5,
+      "run_id": "00000000-0000-4000-8000-000000000084",
+      "stage_id": "00000000-0000-4000-8000-000000000085",
+      "repo": "acme/app",
+      "title": "Deploy run",
+      "context": {
+        "stage_kind": "deploy"
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000084/stages/00000000-0000-4000-8000-000000000085",
+      "since": "2026-09-02T00:01:00Z"
+    },
+    {
       "id": "00000000-0000-4000-8000-000000000031",
       "kind": "acceptance_disposition",
-      "priority": 3,
+      "priority": 6,
       "run_id": "00000000-0000-4000-8000-000000000030",
       "stage_id": "00000000-0000-4000-8000-000000000031",
       "repo": "acme/app",
@@ -75,7 +136,7 @@
     {
       "id": "00000000-0000-4000-8000-000000000042",
       "kind": "split_verdict",
-      "priority": 4,
+      "priority": 7,
       "run_id": "00000000-0000-4000-8000-000000000040",
       "stage_id": "00000000-0000-4000-8000-000000000041",
       "concern_id": "00000000-0000-4000-8000-000000000042",
@@ -95,7 +156,7 @@
     {
       "id": "00000000-0000-4000-8000-000000000043",
       "kind": "paged_concern",
-      "priority": 5,
+      "priority": 8,
       "run_id": "00000000-0000-4000-8000-000000000040",
       "stage_id": "00000000-0000-4000-8000-000000000041",
       "concern_id": "00000000-0000-4000-8000-000000000043",
@@ -114,7 +175,7 @@
     {
       "id": "00000000-0000-4000-8000-000000000024",
       "kind": "paged_concern",
-      "priority": 5,
+      "priority": 8,
       "run_id": "00000000-0000-4000-8000-000000000020",
       "stage_id": "00000000-0000-4000-8000-000000000021",
       "concern_id": "00000000-0000-4000-8000-000000000024",
@@ -148,9 +209,25 @@
       "since": "2026-09-01T18:30:00Z"
     },
     {
+      "id": "00000000-0000-4000-8000-000000000087",
+      "kind": "review_gate",
+      "priority": 9,
+      "run_id": "00000000-0000-4000-8000-000000000086",
+      "stage_id": "00000000-0000-4000-8000-000000000087",
+      "repo": "acme/app",
+      "title": "Review gate run",
+      "context": {
+        "pull_request_url": "https://github.com/acme/app/pull/7",
+        "answered_on": "github",
+        "stage_kind": "review"
+      },
+      "detail_path": "/runs/00000000-0000-4000-8000-000000000086/stages/00000000-0000-4000-8000-000000000087",
+      "since": "2026-09-02T01:01:00Z"
+    },
+    {
       "id": "00000000-0000-4000-8000-000000000060",
       "kind": "attend_human_led_campaign",
-      "priority": 6,
+      "priority": 10,
       "campaign_id": "00000000-0000-4000-8000-000000000060",
       "repo": "acme/app",
       "title": "campaign issue:900",
@@ -167,5 +244,5 @@
   ],
   "degraded": [],
   "truncated": false,
-  "scanned_runs": 4
+  "scanned_runs": 8
 }

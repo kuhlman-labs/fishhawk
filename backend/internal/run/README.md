@@ -99,6 +99,16 @@ Threaded through `CreateRunParams.AutoDispatch` → `postgres.CreateRun` → `ro
 
 **sqlc.** `db/queries.sql.go` was hand-edited, following the documented procedure: `sqlc generate` (v1.31.1) was run on the full `backend/sqlc.yaml` in a THROWAWAY copy of `backend/`, and only the generated `listRuns` constant, `ListRunsParams` and `ListRuns` function were copied back (byte-identical to sqlc's output; the rest of the regenerated file differs only by pre-existing hand-maintained drift, such as the preserve-on-regeneration `DeletePendingAcceptanceStage` block). The new arm takes `$10`, so `off`/`lim` moved to `$11`/`$12`, and `ListRunsParams.NonTerminal bool` (`json:"non_terminal"`) sits between `AccountID` and `Off`.
 
+## `ListRunsFilter.OldestFirst` — keep the oldest runs under a limit (#6518)
+
+`OldestFirst` (default `false`, newest first) orders by `created_at ASC, id ASC` BEFORE `LIMIT`/`OFFSET`, so a cut leaves out the newest runs. It is a second query, `ListRunsOldestFirst`, so every existing caller keeps its statement and plan. Its filter arms must match `ListRuns`; `listRuns` converts one params struct to the other, so a drifted arm fails to compile. The attention queue is the first consumer. `TestPostgres_ListRuns_OldestFirst` pins the order, the tie-break and the cut; the server's `fakeRepo.ListRuns` mirrors it.
+
+## `Stage.StateEnteredAt` — when a stage entered its state (#6519)
+
+`stages.state_entered_at` (migration 0140) is stamped by a trigger on insert and whenever `state` changes, on the database clock. A write that leaves `state` alone, including `RecordStageProgress`, does not move it, so on a parked stage it is when the wait began. `updated_at` cannot answer that: `stages_set_updated_at` bumps it on every update, and the heartbeat is accepted in parked states. Nil means not recorded (a row unchanged since before 0140); do not substitute another time. `TestMigrate_StagesStateEnteredAt` pins the trigger, the missing backfill and the rollback.
+
+**sqlc.** Same documented procedure (v1.31.1, throwaway copy): only `ListRunsOldestFirst` and the `state_entered_at` column in the `Stage` model, select lists and scans were copied back.
+
 ## Transaction reads for the all-stop watch audience (#6185)
 
 Two package functions read runs on a caller's open `pgx.Tx`, so the read sees
@@ -757,3 +767,16 @@ complete chain separately. After reapplying migration 0134 an authorized
 maintenance caller must enumerate affected tenant/run pairs and compare
 counts, sequences and hashes after rebuilding. There is no automatic replay
 or shipped rebuild command.
+
+## Work list reads (E40.22 / #6522)
+
+`WorkReader` (`work.go`) is an optional capability, kept off `Repository`. `GET /v0/work` uses it. Each method is one query whatever the number of runs.
+
+- **`ListWorkRuns`** returns unfinished work, oldest first. Every rule applies before the limit, so a cut drops the newest work.
+  - Listed: a run that is not terminal; a failed run, or a succeeded run whose pull request is neither merged nor closed, that settled inside the window. A run settles when its last stage ended (`updated_at` when it has none), so a later write does not bring it back.
+  - Not listed: a decomposition child; a merged run, unless a deploy stage is still open; a run with a newer attempt.
+  - A newer attempt is a later run in the same repository that was made from this one (`parent_run_id`) or has the same non-empty `trigger_ref`. It hides only a run that is itself terminal: an open run is never hidden, so two open runs on one issue are two rows. Any newer attempt replaces a failed run. A succeeded run is replaced only by one that is open, succeeded or settled inside the window, so a cancelled attempt does not hide its open pull request.
+- **`ListWorkChildren`** and **`ListWorkStages`** read the children of the given parents and the stages of the given runs. A stage's `LastReportAt` is its newest heartbeat from any attempt; the caller compares it with `DispatchedAt`.
+- **`ListShippedWork`** returns runs with merge evidence since a time. `MergedAt` is the earliest time on the chain, so a second observation of an old merge does not make it recent.
+
+An account id bounds each read as `ListRunsFilter.AccountID` does. A malformed one is an error here, not "no constraint".
