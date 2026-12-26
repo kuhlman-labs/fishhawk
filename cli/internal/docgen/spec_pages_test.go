@@ -103,3 +103,40 @@ func TestDeltaTablesCompareShape(t *testing.T) {
 		t.Errorf("delta between v1 and v2 shows no differences:\n%s", delta)
 	}
 }
+
+func TestDeltaReportsChangedFacets(t *testing.T) {
+	oldSchema := []byte(`type: object
+properties:
+  count: {type: string}
+  name: {type: string}
+  mode: {type: string, enum: [fast]}
+  retries: {type: integer, default: 1}
+  label: {type: string, description: Old wording}
+`)
+	newSchema := []byte(`type: object
+required: [name]
+properties:
+  count: {type: integer}
+  name: {type: string}
+  mode: {type: string, enum: [fast, slow]}
+  retries: {type: integer, default: 3}
+  label: {type: string, description: New wording}
+`)
+	delta, err := renderDelta(oldSchema, newSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []string{
+		"| `/properties/count` | changed | type \"string\"→\"integer\" |",
+		"| `/properties/name` | changed | requiredness false→true |",
+		"| `/properties/mode` | changed | enum members differ |",
+		"| `/properties/retries` | changed | default \"1\"→\"3\" |",
+	} {
+		if !strings.Contains(delta, row) {
+			t.Errorf("missing row %q in delta:\n%s", row, delta)
+		}
+	}
+	if strings.Contains(delta, "/properties/label") {
+		t.Errorf("description-only edit produced a delta row:\n%s", delta)
+	}
+}

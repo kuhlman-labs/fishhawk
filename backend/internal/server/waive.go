@@ -63,8 +63,20 @@ type waiveConcernRequest struct {
 	TradeoffCost string `json:"tradeoff_cost"`
 }
 
-// waiveConcernResponse is the 200 body: the updated concern row.
+// waiveFixupObservation is sampled before mutation and only returned on
+// success. The observation never participates in a proposal guard or intent.
+type waiveFixupObservation struct {
+	FixupWarning string     `json:"fixup_warning,omitempty"`
+	FixupRefs    []fixupRef `json:"fixup_refs,omitempty"`
+}
+
+func (a fixupAdvisory) waiveObservation() waiveFixupObservation {
+	return waiveFixupObservation{FixupWarning: a.warning(), FixupRefs: a.refs()}
+}
+
+// waiveConcernResponse carries the updated row and any pre-waive warning.
 type waiveConcernResponse struct {
+	waiveFixupObservation
 	ID          uuid.UUID `json:"id"`
 	RunID       uuid.UUID `json:"run_id"`
 	StageID     uuid.UUID `json:"stage_id"`
@@ -213,6 +225,7 @@ func (s *Server) handleWaiveConcern(w http.ResponseWriter, r *http.Request) {
 	// Delegation shadow stamp (E82.1 / #3778): captured on the PRE-decision
 	// state (the concern still open), recorded only after the waive landed.
 	shadow := s.captureDelegationShadow(r.Context(), row.RunID, delegation.ActionWaive, subject, reqBody.Delegated)
+	advisory := s.sampleFixupAdvisory(r.Context(), row.RunID).forConcerns(row)
 	updated, err := s.applyConcernWaive(r.Context(), row, reqBody.Reason, subject,
 		actorKindForSubject(subject), delegatedRule, false, false, judgement, tradeoffCost)
 	if err != nil {
@@ -243,6 +256,8 @@ func (s *Server) handleWaiveConcern(w http.ResponseWriter, r *http.Request) {
 	stageID := row.StageID
 	s.recordDelegationShadow(r.Context(), shadow, &stageID, "waive", CategoryConcernWaived, []uuid.UUID{updated.ID})
 	s.writeJSON(w, r, http.StatusOK, waiveConcernResponse{
+		waiveFixupObservation: advisory.waiveObservation(),
+
 		ID:          updated.ID,
 		RunID:       updated.RunID,
 		StageID:     updated.StageID,

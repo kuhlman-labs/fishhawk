@@ -1,0 +1,12 @@
+{
+  "schema_version": "adr-clauses-v1",
+  "adr_id": "ADR-004",
+  "scope": ["tools/**"],
+  "clauses": [
+    {"id": "ADR-004.inspect", "kind": "rule", "paths": ["tools/**"], "heading_path": ["Decision"],
+     "quote": "- Open archives read-only.", "qualifies": []}
+  ],
+  "relationships": [],
+  "exclusions": ["src/**"],
+  "deviations": []
+}

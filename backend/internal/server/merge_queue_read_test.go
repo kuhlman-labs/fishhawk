@@ -1577,3 +1577,378 @@ func mwQueueWindowOn(t *testing.T, f *mcqFixture, ref string) *mergeWindowView {
 	}
 	return nil
 }
+
+// The #5721 queue-read fields: a base's occupancies[] (ADR-152 D2, with the
+// in-effect merge window of ADR-156 D1/D5) and external_advances[] (ADR-152
+// D4). Rows are seeded BY CONSTRUCTION (direct SQL), so each read control is
+// the only thing between the row and the wire.
+
+// mqrOccupy inserts r's dispatch occupancy on baseRef, occupied ago, in r's
+// account; uncertain marks it uncertain.
+func (f *mcqFixture) mqrOccupy(r *mcqRun, baseRef, head string, ago time.Duration, uncertain bool) {
+	f.t.Helper()
+	f.exec(`INSERT INTO merge_base_occupancies (run_id, account_id, repo, base_ref, path, head_sha, occupied_since, claimed_at, uncertain_at)
+SELECT id, account_id, repo, $2, 'inline', $3, c.ts - make_interval(secs => $4::float8), c.ts - make_interval(secs => $4::float8),
+  CASE WHEN $5 THEN c.ts END
+FROM runs, (SELECT clock_timestamp() AS ts) c WHERE id = $1`, r.id, baseRef, head, ago.Seconds(), uncertain)
+}
+
+// mqrAdvance is one direct-SQL external-advance row.
+type mqrAdvance struct {
+	account                          *uuid.UUID
+	repo, baseRef, tip, actor, basis string
+	attribution                      string
+	ago                              time.Duration
+	pr                               int64
+	runID, windowID                  *uuid.UUID
+	prior, pushed, prescan, delivery string
+}
+
+// mqrRecordAdvance inserts a BY CONSTRUCTION, bypassing the store's ingress
+// validation and the observer's ingress sanitiser, and returns its id.
+func (f *mcqFixture) mqrRecordAdvance(a mqrAdvance) uuid.UUID {
+	f.t.Helper()
+	if a.repo == "" {
+		a.repo = "x/y"
+	}
+	if a.attribution == "" {
+		a.attribution, a.basis = "external", "merged_by"
+	}
+	var prURL *string
+	if a.pr > 0 {
+		u := "https://github.com/" + a.repo + "/pull/" + itoa64(a.pr)
+		prURL = &u
+	}
+	id := uuid.New()
+	f.exec(`INSERT INTO merge_queue_external_advances (id, account_id, repo, base_ref, observed_tip_sha, prior_tip_sha,
+  pr_number, pr_url, pushed_commit_sha, actor, attribution, attribution_basis, attributed_run_id, window_id,
+  prescan_read_failed, delivery_id, observed_at)
+VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, 0::bigint), $8, NULLIF($9, ''), NULLIF($10, ''), $11, $12, $13, $14,
+  NULLIF($15, ''), NULLIF($16, ''), clock_timestamp() - make_interval(secs => $17::float8))`,
+		id, a.account, a.repo, a.baseRef, a.tip, a.prior, a.pr, prURL, a.pushed, a.actor, a.attribution, a.basis,
+		a.runID, a.windowID, a.prescan, a.delivery, a.ago.Seconds())
+	return id
+}
+
+// mqrBase returns ref's block from a read, or nil when it is not listed.
+func mqrBase(resp mergeQueueReadResponse, ref string) *mergeQueueBaseView {
+	for i := range resp.Bases {
+		if resp.Bases[i].BaseRef == ref {
+			return &resp.Bases[i]
+		}
+	}
+	return nil
+}
+
+// TestMergeQueueRead_OccupanciesWithRunPRAndAge is the #5721 criterion "the
+// queue read shows an occupancy's run, PR and age": two dispatch occupancies
+// on main (oldest first, the second uncertain) carry their run, the run's PR,
+// path, head and age; a WAITING window on release is no occupancy, and once
+// it takes effect it is one (kind merge_window, its window and named PR, aged
+// from take-effect). Counterfactuals: dropping the in_effect conjunct lists
+// the waiting window (RED); deleting the OccupanciesForBase projection loses
+// the dispatch rows (RED).
+func TestMergeQueueRead_OccupanciesWithRunPRAndAge(t *testing.T) {
+	f := newMCQFixture(t)
+	r1 := f.seed("occ1", "o1", []byte(mcvUndelegatedSpecYAML))
+	r2 := f.seed("occ2", "o2", []byte(mcvUndelegatedSpecYAML))
+	f.mqrOccupy(r1, mcqBase, "o1", 90*time.Second, false)
+	f.mqrOccupy(r2, mcqBase, "o2", 30*time.Second, true)
+
+	w := getMergeQueue(t, f.srv, "base_ref="+mcqBase, mqrOperator(""))
+	resp := decodeMergeQueue(t, w)
+	occ := resp.Bases[0].Occupancies
+	if len(occ) != 2 {
+		t.Fatalf("occupancies = %+v, want the two dispatch occupancies:\n%s", occ, w.Body.String())
+	}
+	for i, tc := range []struct {
+		r         *mcqRun
+		head      string
+		minAge    int64
+		uncertain bool
+	}{{r1, "o1", 90, false}, {r2, "o2", 30, true}} {
+		o := occ[i]
+		if o.Kind != mergeQueueOccupancyDispatch || o.RunID != tc.r.id.String() || o.PRNumber != int64(tc.r.pr) ||
+			o.PullRequestURL != tc.r.prURL || o.PullRequestUnavailable != "" || o.Path != "inline" || o.HeadSHA != tc.head ||
+			o.WindowID != "" {
+			t.Fatalf("occupancies[%d] = %+v, want run %s with PR %d (%s)", i, o, tc.r.id, tc.r.pr, tc.r.prURL)
+		}
+		if o.AgeSeconds < tc.minAge || o.AgeSeconds > tc.minAge+60 || o.OccupiedSince.IsZero() {
+			t.Fatalf("occupancies[%d] age = %d since %v, want about %ds", i, o.AgeSeconds, o.OccupiedSince, tc.minAge)
+		}
+		if (o.UncertainAt != nil) != tc.uncertain {
+			t.Fatalf("occupancies[%d] uncertain_at = %v, want set=%v", i, o.UncertainAt, tc.uncertain)
+		}
+	}
+
+	win := f.openWindow(mergequeue.Base{Repo: "x/y", BaseRef: "release"}, 701)
+	w = getMergeQueue(t, f.srv, "base_ref=release", mqrOperator(""))
+	if got := decodeMergeQueue(t, w).Bases[0]; got.MergeWindow == nil || len(got.Occupancies) != 0 ||
+		!strings.Contains(w.Body.String(), `"occupancies":[]`) {
+		t.Fatalf("a waiting window = %s, want the window shown and occupancies []", w.Body.String())
+	}
+	f.exec(`UPDATE merge_windows SET opened_at = clock_timestamp() - interval '2 minutes', effective_at = clock_timestamp() - interval '45 seconds' WHERE id = $1`, win.ID)
+	occ = decodeMergeQueue(t, getMergeQueue(t, f.srv, "base_ref=release", mqrOperator(""))).Bases[0].Occupancies
+	if len(occ) != 1 || occ[0].Kind != mergeQueueOccupancyMergeWindow || occ[0].WindowID != win.ID.String() ||
+		occ[0].PRNumber != 701 || occ[0].PullRequestURL != "https://github.com/x/y/pull/701" || occ[0].RunID != "" ||
+		occ[0].AgeSeconds < 45 || occ[0].AgeSeconds > 105 {
+		t.Fatalf("in-effect window occupancies = %+v, want one merge_window occupancy for window %s, PR 701, about 45s", occ, win.ID)
+	}
+}
+
+// TestMergeQueueRead_OccupancyPullRequestDegrades: the occupancy's PR read
+// is best-effort. A failing run read and an unwired run repository name
+// run_read_failed, a run with no PR names pull_request_unresolvable; each
+// answers 200 with the run id kept and no PR. Counterfactual: returning ""
+// from either degrade arm leaves the reason empty (RED).
+func TestMergeQueueRead_OccupancyPullRequestDegrades(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(f *mcqFixture, r *mcqRun)
+		want   string
+	}{
+		{"run read error", func(f *mcqFixture, _ *mcqRun) { f.srv.cfg.RunRepo = mqrFailGetRun{f.repo} }, mergeQueueHeadRunReadFailed},
+		{"no run repository", func(f *mcqFixture, _ *mcqRun) { f.srv.cfg.RunRepo = nil }, mergeQueueHeadRunReadFailed},
+		{"no pull request", func(f *mcqFixture, r *mcqRun) {
+			f.exec(`UPDATE runs SET pull_request_url = NULL WHERE id = $1`, r.id)
+		}, mergeQueueHeadPullRequestUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMCQFixture(t)
+			r := f.seed("deg", "d0", []byte(mcvUndelegatedSpecYAML))
+			f.mqrOccupy(r, mcqBase, "d0", time.Minute, false)
+			tc.mutate(f, r)
+			occ := decodeMergeQueue(t, getMergeQueue(t, f.srv, "base_ref="+mcqBase, mqrOperator(""))).Bases[0].Occupancies
+			if len(occ) != 1 || occ[0].RunID != r.id.String() || occ[0].PRNumber != 0 || occ[0].PullRequestURL != "" ||
+				occ[0].PullRequestUnavailable != tc.want {
+				t.Fatalf("occupancies = %+v, want run %s with pull_request_unavailable %q and no PR", occ, r.id, tc.want)
+			}
+		})
+	}
+}
+
+// TestMergeQueueRead_ListsOccupiedBaseWithoutEntry is the occupied-base
+// union (approval condition K1: the existing OccupiedBases filtered by
+// account and repository in the handler). main has entries (the positive
+// control); release has only an occupancy in the caller's account and is
+// reachable only through the union; an occupancy in another account and one
+// on another repository are not listed. Counterfactuals: deleting the union
+// loses release (RED); replacing the account/repo filter with true lists
+// the other account's and repository's bases (RED).
+func TestMergeQueueRead_ListsOccupiedBaseWithoutEntry(t *testing.T) {
+	f := newMCQFixture(t)
+	f.wave()
+	r := f.seed("rel", "r0", []byte(mcvUndelegatedSpecYAML))
+	f.mqrOccupy(r, "release", "r0", time.Minute, false)
+	other := f.seed("other", "x0", []byte(mcvUndelegatedSpecYAML))
+	f.exec(`UPDATE runs SET account_id = $1 WHERE id = $2`, f.mqrAccount(), other.id)
+	f.mqrOccupy(other, "rel-other-account", "x0", time.Minute, false)
+	elsewhere := f.seed("elsewhere", "e0", []byte(mcvUndelegatedSpecYAML))
+	f.exec(`UPDATE runs SET repo = 'x/z' WHERE id = $1`, elsewhere.id)
+	f.mqrOccupy(elsewhere, "rel-other-repo", "e0", time.Minute, false)
+
+	resp := decodeMergeQueue(t, getMergeQueue(t, f.srv, "", mqrOperator("")))
+	var refs []string
+	for _, b := range resp.Bases {
+		refs = append(refs, b.BaseRef)
+	}
+	if !slices.Equal(refs, []string{mcqBase, "release"}) {
+		t.Fatalf("listed bases = %v, want [%s release]", refs, mcqBase)
+	}
+	rel := mqrBase(resp, "release")
+	if len(rel.Entries) != 0 || len(rel.Occupancies) != 1 || rel.Occupancies[0].RunID != r.id.String() {
+		t.Fatalf("release block = %+v, want no entry and r's occupancy", rel)
+	}
+	if mb := mqrBase(resp, mcqBase); len(mb.Entries) != 2 || len(mb.Occupancies) != 0 {
+		t.Fatalf("main block = %+v, want two entries and no occupancy", mb)
+	}
+}
+
+// TestMergeQueueRead_ExternalAdvancesNewestFirstAccountScoped: twelve
+// records on main read as the newest ten, newest first, every field mapped;
+// another account's record on the same base is not shown, and a base with no
+// record answers external_advances []. Counterfactuals: raising the limit
+// shows twelve (RED); dropping the window_id or attributed_run_id
+// projection empties it (RED).
+func TestMergeQueueRead_ExternalAdvancesNewestFirstAccountScoped(t *testing.T) {
+	f := newMCQFixture(t)
+	runID, windowID := uuid.New(), uuid.New()
+	newest := f.mqrRecordAdvance(mqrAdvance{baseRef: mcqBase, tip: "t-0", prior: "p-0", pr: 9, actor: "alice",
+		attribution: "fishhawk", basis: "dispatch_claim", runID: &runID, windowID: &windowID, prescan: "ownership",
+		delivery: "g-0", ago: time.Second})
+	for i := 1; i < 12; i++ {
+		f.mqrRecordAdvance(mqrAdvance{baseRef: mcqBase, tip: "t-" + itoa64(int64(i)), pushed: "t-" + itoa64(int64(i)),
+			actor: "bob", attribution: "external", basis: "push_sender", ago: time.Duration(i+1) * time.Minute})
+	}
+	acctB := f.mqrAccount()
+	f.mqrRecordAdvance(mqrAdvance{account: &acctB, baseRef: mcqBase, tip: "t-b", pr: 4, actor: "carol"})
+
+	w := getMergeQueue(t, f.srv, "base_ref="+mcqBase, mqrOperator(""))
+	adv := decodeMergeQueue(t, w).Bases[0].ExternalAdvances
+	if len(adv) != mergeQueueExternalAdvanceLimit {
+		t.Fatalf("external_advances = %d rows, want the newest %d:\n%s", len(adv), mergeQueueExternalAdvanceLimit, w.Body.String())
+	}
+	for i, a := range adv {
+		if want := "t-" + itoa64(int64(i)); a.ObservedTipSHA != want {
+			t.Fatalf("external_advances[%d] tip = %q, want %q (newest first)", i, a.ObservedTipSHA, want)
+		}
+		if a.Actor == "carol" {
+			t.Fatalf("external_advances[%d] is account B's record", i)
+		}
+	}
+	got := adv[0]
+	want := mergeQueueExternalAdvanceView{ID: newest.String(), ObservedTipSHA: "t-0", PriorTipSHA: "p-0", PRNumber: 9,
+		PullRequestURL: "https://github.com/x/y/pull/9", Actor: "alice", Attribution: "fishhawk", AttributionBasis: "dispatch_claim",
+		AttributedRunID: runID.String(), WindowID: windowID.String(), PrescanReadFailed: "ownership", DeliveryID: "g-0",
+		ObservedAt: got.ObservedAt}
+	if got != want || got.ObservedAt.IsZero() {
+		t.Fatalf("newest record = %+v, want %+v", got, want)
+	}
+	if adv[1].PushedCommitSHA != "t-1" || adv[1].PRNumber != 0 || adv[1].PullRequestURL != "" || adv[1].AttributedRunID != "" {
+		t.Fatalf("push record = %+v, want pushed_commit_sha t-1 and no PR or run", adv[1])
+	}
+	if w := getMergeQueue(t, f.srv, "base_ref=release", mqrOperator("")); !strings.Contains(w.Body.String(), `"external_advances":[]`) {
+		t.Fatalf("a base with no record = %s, want external_advances []", w.Body.String())
+	}
+}
+
+// TestMergeQueueRead_ExternalAdvanceActorResanitised is CF8: the actor is
+// forge-derived, so the read sanitises it again on egress. Rows written by
+// direct SQL (bypassing the observer's ingress sanitiser) with a control
+// character, a second line and a bearer token read clean. Counterfactual:
+// deleting the egress sanitiser call renders them raw (RED).
+func TestMergeQueueRead_ExternalAdvanceActorResanitised(t *testing.T) {
+	f := newMCQFixture(t)
+	tok, tokBody, _, _, bearer := forgeDetailFixtureTokens()
+	f.mqrRecordAdvance(mqrAdvance{baseRef: mcqBase, tip: "t-esc", pr: 3, actor: "ali\x1bce\ninjected", ago: time.Minute})
+	f.mqrRecordAdvance(mqrAdvance{baseRef: mcqBase, tip: "t-tok", pr: 4, actor: bearer + " " + tok, ago: time.Second})
+	adv := decodeMergeQueue(t, getMergeQueue(t, f.srv, "base_ref="+mcqBase, mqrOperator(""))).Bases[0].ExternalAdvances
+	if len(adv) != 2 {
+		t.Fatalf("external_advances = %+v, want two rows", adv)
+	}
+	if adv[1].Actor != "alice" {
+		t.Fatalf("actor = %q, want %q (control character dropped, cut at the line break)", adv[1].Actor, "alice")
+	}
+	if strings.Contains(adv[0].Actor, tokBody) || !strings.Contains(adv[0].Actor, "[redacted]") {
+		t.Fatalf("actor = %q renders the token; the read must sanitise on egress", adv[0].Actor)
+	}
+}
+
+// TestMergeQueueRead_OccupancyAndAdvanceCapabilityAbsent: a store without
+// the mergequeue.OccupancyStore and mergequeue.ExternalAdvanceStore
+// capabilities (a fake embedding only mergequeue.Store) answers 200 with
+// occupancies [] and external_advances [] (never null) and lists no
+// occupied-only base. Counterfactual: initialising either slice as nil
+// renders null (RED).
+func TestMergeQueueRead_OccupancyAndAdvanceCapabilityAbsent(t *testing.T) {
+	f := newMCQFixture(t)
+	f.wave()
+	r := f.seed("cap", "c0", []byte(mcvUndelegatedSpecYAML))
+	f.mqrOccupy(r, "release", "c0", time.Minute, false)
+	f.mqrRecordAdvance(mqrAdvance{baseRef: mcqBase, tip: "t-cap", pr: 3, actor: "alice"})
+	f.srv.cfg.MergeQueue = &mqrFaultStore{Store: f.store}
+	w := getMergeQueue(t, f.srv, "", mqrOperator(""))
+	resp := decodeMergeQueue(t, w)
+	if len(resp.Bases) != 1 || resp.Bases[0].BaseRef != mcqBase ||
+		!strings.Contains(w.Body.String(), `"occupancies":[]`) || !strings.Contains(w.Body.String(), `"external_advances":[]`) {
+		t.Fatalf("queue read = %s, want only main with occupancies [] and external_advances []", w.Body.String())
+	}
+}
+
+// mqrOccupancyFaultStore is the REAL store with the #5721 reads failing on
+// demand; it keeps every capability through the embedded store.
+type mqrOccupancyFaultStore struct {
+	*mergequeue.PostgresStore
+	failOccupied, failOccupancies, failAdvances bool
+}
+
+func (s *mqrOccupancyFaultStore) OccupiedBases(ctx context.Context) ([]mergequeue.Base, error) {
+	if s.failOccupied {
+		return nil, errMCQStore
+	}
+	return s.PostgresStore.OccupiedBases(ctx)
+}
+
+func (s *mqrOccupancyFaultStore) OccupanciesForBase(ctx context.Context, b mergequeue.Base) ([]mergequeue.OccupancyStatus, error) {
+	if s.failOccupancies {
+		return nil, errMCQStore
+	}
+	return s.PostgresStore.OccupanciesForBase(ctx, b)
+}
+
+func (s *mqrOccupancyFaultStore) ExternalAdvancesForBase(ctx context.Context, b mergequeue.Base, limit int) ([]mergequeue.ExternalAdvance, error) {
+	if s.failAdvances {
+		return nil, errMCQStore
+	}
+	return s.PostgresStore.ExternalAdvancesForBase(ctx, b, limit)
+}
+
+// TestMergeQueueRead_OccupancyAndAdvanceReadErrorsFailClosed: each #5721
+// store read error is a 500 with no partial body, never a 200 that drops an
+// occupied base, an occupancy or a record. Counterfactual: swallowing any
+// one error answers 200 (RED).
+func TestMergeQueueRead_OccupancyAndAdvanceReadErrorsFailClosed(t *testing.T) {
+	f := newMCQFixture(t)
+	f.wave()
+	for _, tc := range []struct {
+		name  string
+		query string
+		store *mqrOccupancyFaultStore
+	}{
+		{"occupied bases", "", &mqrOccupancyFaultStore{PostgresStore: f.store, failOccupied: true}},
+		{"occupancies for base", "base_ref=" + mcqBase, &mqrOccupancyFaultStore{PostgresStore: f.store, failOccupancies: true}},
+		{"external advances", "base_ref=" + mcqBase, &mqrOccupancyFaultStore{PostgresStore: f.store, failAdvances: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.srv.cfg.MergeQueue = tc.store
+			w := getMergeQueue(t, f.srv, tc.query, mqrOperator(""))
+			requireErrorCode(t, w, http.StatusInternalServerError, "internal_error")
+			if strings.Contains(w.Body.String(), `"bases"`) {
+				t.Fatalf("a failed read carries a partial body:\n%s", w.Body.String())
+			}
+		})
+	}
+}
+
+// TestOpenAPIDocumentsMergeQueueOccupancyAndExternalAdvance pins the #5721
+// schemas' property names in docs/api/v0.openapi.yaml to the Go json tags
+// (MergeQueueBase itself is pinned by TestOpenAPIDocumentsMergeQueueTrainRead)
+// and the closed vocabularies to the code.
+func TestOpenAPIDocumentsMergeQueueOccupancyAndExternalAdvance(t *testing.T) {
+	doc := mqrOpenAPI(t)
+	for _, tc := range []struct {
+		schema string
+		v      any
+	}{
+		{"MergeQueueOccupancy", mergeQueueOccupancyView{}},
+		{"MergeQueueExternalAdvance", mergeQueueExternalAdvanceView{}},
+	} {
+		if got, want := mqtOpenAPIProperties(t, doc, tc.schema), mqtJSONTags(tc.v); !slices.Equal(got, want) {
+			t.Errorf("%s properties = %v, want the Go json tags %v", tc.schema, got, want)
+		}
+	}
+	bases := []mergequeue.AttributionBasis{
+		mergequeue.BasisQueueClaimOtherHead, mergequeue.BasisQueueClaimDispatchFailed, mergequeue.BasisDispatchClaim,
+		mergequeue.BasisDispatchSettled, mergequeue.BasisMergedBy, mergequeue.BasisPushSender,
+		mergequeue.BasisPREvidenceUnreadable, mergequeue.BasisRunsUnreadable, mergequeue.BasisClaimUnreadable,
+		mergequeue.BasisSettledUnreadable, mergequeue.BasisEvidenceTimeout, mergequeue.BasisNoActor,
+		mergequeue.BasisPRAssociationMissing,
+	}
+	var basis []string
+	for _, b := range bases {
+		basis = append(basis, string(b))
+	}
+	for _, want := range []string{
+		"occupancies:", "external_advances:", "#/components/schemas/MergeQueueOccupancy", "#/components/schemas/MergeQueueExternalAdvance",
+		"enum: [" + mergeQueueOccupancyDispatch + ", " + mergeQueueOccupancyMergeWindow + "]",
+		"enum: [" + mergeQueueHeadRunReadFailed + ", " + mergeQueueHeadPullRequestUnknown + "]",
+		"enum: [" + strings.Join([]string{string(mergequeue.AttributionFishhawk), string(mergequeue.AttributionExternal),
+			string(mergequeue.AttributionUnknown)}, ", ") + "]",
+		"enum: [" + strings.Join(basis, ", ") + "]",
+		"enum: [" + string(mergequeue.PrescanOwnershipReadFailed) + ", " + string(mergequeue.PrescanMergeWindowsReadFailed) + "]",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("docs/api/v0.openapi.yaml does not document %q", want)
+		}
+	}
+}

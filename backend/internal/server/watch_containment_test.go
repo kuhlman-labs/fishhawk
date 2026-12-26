@@ -219,6 +219,9 @@ var watchTrustedStringPaths = map[string]string{
 	"pending_amendments[].paths[].operation": "closed enum (modify|create)",
 	"pending_amendments[].status":            "closed enum",
 	"pending_amendments[].decided_by":        "token subject",
+	// Cross-campaign overlap (#6187).
+	"cross_campaign_overlap.pairs[].class":      "closed enum (code|docs_only)",
+	"cross_campaign_overlap.unknown[].evidence": "closed enum (watch clearance evidence vocabulary)",
 	// Stranded section.
 	"stranded_stages[].run_id":                      "uuid",
 	"stranded_stages[].stage_id":                    "uuid",

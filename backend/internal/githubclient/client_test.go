@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -881,6 +882,130 @@ func TestGetIssue_HappyPath(t *testing.T) {
 	}
 	if fg.gotAuth != "Bearer ghs_canned_token" {
 		t.Errorf("auth = %q", fg.gotAuth)
+	}
+}
+
+// Keep the wire fragments literal to distinguish missing, null and wrong types
+// across both issue methods and CollaboratorPermission.
+type forgeUserCase struct {
+	name, fields, login string
+	id                  int64
+}
+
+var octocatUser = forgeUserCase{"octocat", `,"user":{"login":"octocat","id":583231}`, "octocat", 583231}
+
+var malformedUsers = []forgeUserCase{
+	{"user-absent", "", "", 0},
+	{"user-null", `,"user":null`, "", 0},
+	{"user-empty", `,"user":{}`, "", 0},
+	{"user-number", `,"user":123`, "", 0},
+	{"user-string", `,"user":"octocat"`, "", 0},
+	{"user-array", `,"user":[]`, "", 0},
+	{"login-absent", `,"user":{"id":583231}`, "", 583231},
+	{"login-null", `,"user":{"login":null,"id":583231}`, "", 583231},
+	{"login-number", `,"user":{"login":123,"id":583231}`, "", 583231},
+	{"id-absent", `,"user":{"login":"octocat"}`, "octocat", 0},
+	{"id-null", `,"user":{"login":"octocat","id":null}`, "octocat", 0},
+	{"id-quoted", `,"user":{"login":"octocat","id":"583231"}`, "octocat", 0},
+	{"id-zero", `,"user":{"login":"octocat","id":0}`, "octocat", 0},
+	{"id-negative", `,"user":{"login":"octocat","id":-1}`, "octocat", 0},
+	{"id-fraction", `,"user":{"login":"octocat","id":1.5}`, "octocat", 0},
+	{"id-exponent", `,"user":{"login":"octocat","id":1e3}`, "octocat", 0},
+	{"id-overflow", `,"user":{"login":"octocat","id":9223372036854775808}`, "octocat", 0},
+}
+
+func forgeResponseClient(t *testing.T, method, path, body string) *Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method || r.URL.RequestURI() != path {
+			t.Errorf("request = %s %s, want %s %s", r.Method, r.URL.RequestURI(), method, path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	c, _ := newTestClient(t, srv, nil)
+	return c
+}
+
+const validUpdatedAt = `,"updated_at":"2026-12-13T14:15:00.120+00:00"`
+
+func TestGetIssue_DecodesUpdatedAtAndAuthor(t *testing.T) {
+	checkIssueResponse(t, http.MethodGet, octocatUser, validUpdatedAt, "2026-12-13T14:15:00.120+00:00")
+}
+
+func TestUpdateIssue_DecodesUpdatedAtAndAuthor(t *testing.T) {
+	checkIssueResponse(t, http.MethodPatch, octocatUser, validUpdatedAt, "2026-12-13T14:15:00.120+00:00")
+}
+
+func TestGetIssue_MalformedIdentityFieldsDoNotBreakReaders(t *testing.T) {
+	checkMalformedIssueFields(t, http.MethodGet)
+}
+
+func TestUpdateIssue_MalformedIdentityFieldsDoNotBreak(t *testing.T) {
+	checkMalformedIssueFields(t, http.MethodPatch)
+}
+
+func checkMalformedIssueFields(t *testing.T, method string) {
+	t.Helper()
+	for _, tc := range []struct{ name, field, want string }{
+		{"invalid", `,"updated_at":"not-a-time"`, "not-a-time"},
+		{"empty", `,"updated_at":""`, ""},
+		{"absent", "", ""},
+		{"null", `,"updated_at":null`, ""},
+		{"number", `,"updated_at":123`, ""},
+		{"boolean", `,"updated_at":true`, ""},
+		{"array", `,"updated_at":[]`, ""},
+		{"object", `,"updated_at":{}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkIssueResponse(t, method, octocatUser, tc.field, tc.want)
+		})
+	}
+	for _, user := range malformedUsers {
+		t.Run(user.name, func(t *testing.T) {
+			checkIssueResponse(t, method, user, validUpdatedAt, "2026-12-13T14:15:00.120+00:00")
+		})
+	}
+}
+
+func checkIssueResponse(t *testing.T, method string, user forgeUserCase, timestamp, wantRaw string) {
+	t.Helper()
+	const doc = " (see githubclient/README.md, Single issue responses)"
+	body := `{"number":42,"title":"Title","body":"Text","state":"closed","state_reason":"completed",` +
+		`"html_url":"https://example.com/x/y/issues/42","labels":[{"name":"one"},"two"]` + timestamp + user.fields + "}"
+	c := forgeResponseClient(t, method, "/repos/x/y/issues/42", body)
+	scope, repo := forge.FromGitHubInstallationID(7), RepoRef{Owner: "x", Name: "y"}
+	var got *Issue
+	var err error
+	var wantURL string
+	if method == http.MethodGet {
+		wantURL = "https://example.com/x/y/issues/42"
+		got, err = c.GetIssue(t.Context(), scope, repo, 42)
+	} else {
+		got, err = c.UpdateIssue(t.Context(), scope, repo, 42, UpdateIssueParams{Body: strPtr("Text")})
+	}
+	if err != nil {
+		t.Fatalf("%s issue: %v"+doc, method, err)
+	}
+	if got.Number != 42 || got.Title != "Title" || got.Body != "Text" || got.State != "closed" ||
+		got.StateReason != "completed" || got.HTMLURL != wantURL || !slices.Equal(got.Labels, []string{"one", "two"}) {
+		t.Errorf("%s changed existing issue fields: %+v", method, got)
+	}
+	if got.AuthorLogin != user.login || got.AuthorID != user.id {
+		t.Errorf("author = %q/%d, want %q/%d"+doc, got.AuthorLogin, got.AuthorID, user.login, user.id)
+	}
+	if got.UpdatedAt != wantRaw {
+		t.Errorf("UpdatedAt = %q, want %q"+doc, got.UpdatedAt, wantRaw)
+	}
+	parsed, err := got.UpdatedAtTime()
+	if timestamp == validUpdatedAt {
+		want := time.Date(2026, 12, 13, 14, 15, 0, 120000000, time.UTC)
+		if err != nil || !parsed.Equal(want) {
+			t.Errorf("UpdatedAtTime = %v, %v, want %v"+doc, parsed, err, want)
+		}
+	} else if err == nil {
+		t.Errorf("UpdatedAtTime(%q) succeeded, want error"+doc, wantRaw)
 	}
 }
 

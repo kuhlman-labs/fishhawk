@@ -286,8 +286,8 @@ func (s *Server) handleRecoverRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Idempotency-Key (E8.2): replay returns the existing run with
-	// 200 so a network-hiccup re-call can't mint two recovery runs.
+	// Idempotency-Key (ADR-164 D1): only a recovery of this immediate
+	// parent can replay. In-place child re-drives bypass keys entirely.
 	// Same (repo, key) keyspace as POST /v0/runs. Replay is honored
 	// BEFORE the budget gate: a successful recovery followed by a
 	// network retry must return the existing run even when the
@@ -298,7 +298,11 @@ func (s *Server) handleRecoverRun(w http.ResponseWriter, r *http.Request) {
 		existing, err := s.cfg.RunRepo.GetRunByIdempotencyKey(r.Context(), parent.Repo, idempKey)
 		switch {
 		case err == nil:
-			s.writeJSON(w, r, http.StatusOK, toRunResponse(existing))
+			if existing.ParentRunID == nil || *existing.ParentRunID != parentID {
+				s.writeRunKeyConflict(w, r, existing.ID)
+				return
+			}
+			s.writeJSON(w, r, http.StatusOK, s.runResponseForViewer(r.Context(), existing))
 			return
 		case errors.Is(err, run.ErrNotFound):
 			// First call with this key — fall through to create.
@@ -421,7 +425,7 @@ func (s *Server) handleRecoverRun(w http.ResponseWriter, r *http.Request) {
 	// A1). The recovery is a ParentRunID child, so it never inherits its
 	// parent's exemption (ruling C2): only its own grant exempts it. A failed
 	// append is surfaced as recorded:false with a remedy, never fatal.
-	resp := toRunResponse(child)
+	resp := s.runResponseForViewer(r.Context(), child)
 	binding := s.bindBudgetOverride(r.Context(), child.ID, budgetGrant, "recover")
 	resp.BudgetOverrideBinding = binding
 	s.writeJSON(w, r, http.StatusCreated, resp)
@@ -767,7 +771,7 @@ func (s *Server) handleRecoverDecompositionChild(w http.ResponseWriter, r *http.
 			"get re-opened child failed", map[string]any{"error": err.Error()})
 		return
 	}
-	s.writeJSON(w, r, http.StatusCreated, toRunResponse(updated))
+	s.writeJSON(w, r, http.StatusCreated, s.runResponseForViewer(r.Context(), updated))
 }
 
 // recordDriveDecompositionChildRecovery stamps the drive engine's

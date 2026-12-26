@@ -26,6 +26,41 @@ at parse time, so an acceptance stage declaring either spelling reaches
 seam and is enforced identically; a non-acceptance stage's declaration
 never reaches this package.
 
+## Codex host login
+
+[ADR-172](../../../docs/adr/172-codex-acceptance-login.md) permits one
+additional model destination for local Codex acceptance. A trusted runner
+launcher must supply exactly `FISHHAWK_ACCEPTANCE_CODEX_CHATGPT=1`.
+Keep it out of workflow targets and candidate-controlled configuration.
+The [development dispatcher](../../../scripts/README.md) snapshots the
+operator environment before reading checkout settings.
+
+The runner requires automatic credential isolation and the
+`model_credential_not_env_carried` fallback. An environment-carried
+OpenAI key, including a target passthrough key, excludes the grant.
+The fallback cannot identify a file-based key or prove subscription
+status. GitHub Actions, GitLab CI and a nonempty `CI` marker exclude it.
+The operator must keep this setting off other CI and untrusted launchers.
+
+The runner adds only `chatgpt.com:443` to a private list after rebinding
+the preview target. The proxy and sandbox consume that same list.
+The common model list stays unchanged. Without an OS wrapper the runner
+closes the expanded proxy and fails before spawning the agent. The agent
+never receives the switch. A grant does not admit another port, a
+subdomain or a separate login refresh endpoint.
+
+**Validation and rollback**
+
+1. With authorization, start the trusted dispatcher with the setting and
+   a dedicated subscription profile. Record the deployed runner revision.
+2. Check `acceptance_codex_chatgpt` for `granted=true`, the proxy log
+   for admitted model traffic and `acceptance_target_verified` for the
+   expected commit. Require a signed verdict with evidence. A login error
+   leaves validation incomplete. Renew outside the run if necessary.
+3. Remove the setting and restart the dispatcher through the guarded
+   deployment process. Check a fresh invocation without a separately
+   declared grant for restored denial. Do not restart beside live runs.
+
 ## Egress proxy
 
 - `Start(Config)` binds a default-deny filtering proxy on
@@ -178,18 +213,18 @@ against a running instance rendering untrusted data — so it is treated
 as prompt-injected and contained on every leg:
 
 - **Egress** is default-deny through the proxy above; the allow-list is
-  exactly the spec-declared `egress.target_hosts` + model API endpoint
+  the spec-declared `egress.target_hosts` + runner model destinations
   + Fishhawk backend (CONNECT-tunneled, DNS-pinned, rebinding-shaped
   resolutions refused).
 - **Credentials** are minimized via `acceptenv` (model key +
   operator-declared `FISHHAWK_ACCEPTANCE_ENV_*` target creds only; no
   MCP/Fishhawk token — evidence ships signature-authed; repo/deploy/
   broad-API tokens denied, and the deny set outranks the passthrough).
-- **Authority** is advisory zero-write, so a fully-compromised agent
-  can at worst emit a wrong verdict.
-
-The model endpoint is a necessarily-open channel bounded by the egress
-lock + zero-write authority.
+- **Authority** is advisory. The agent cannot merge or approve. For the
+  opt-in above, the shared origin also exposes other services at that
+  destination. HTTP and CONNECT authorization cannot constrain paths in
+  TLS. Operators must accept the risk to readable files and sessions on
+  that account. A separate login profile alone cannot isolate local files.
 
 ## Downstream free-text containment (E31.8 / #1613)
 

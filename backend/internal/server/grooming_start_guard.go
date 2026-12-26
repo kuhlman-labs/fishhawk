@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
+
+	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
@@ -69,14 +73,27 @@ var groomGuardLaterGatesNotEvaluated = []string{"plan_review_capability", "block
 //     is not weakened: the request is refused either way, and once the parked
 //     groom clears it meets every later gate unchanged.
 func (s *Server) checkNoParkedGroom(w http.ResponseWriter, r *http.Request, repo, workflowID string, wf spec.Workflow) bool {
+	if failure := parkedGroomFailure(r.Context(), s.cfg.RunRepo, s.cfg.Logger, identityAccountID(r.Context()), repo, workflowID, wf); failure != nil {
+		s.writeStartFailure(w, r, failure)
+		return false
+	}
+	return true
+}
+
+type groomStartReader interface {
+	ListRuns(context.Context, run.ListRunsFilter) ([]*run.Run, error)
+	ListStagesForRun(context.Context, uuid.UUID) ([]*run.Stage, error)
+}
+
+func parkedGroomFailure(ctx context.Context, reader groomStartReader, logger *slog.Logger, accountID *uuid.UUID, repo, workflowID string, wf spec.Workflow) *startFailure {
 	if !WorkflowRequiresCharter(wf) {
-		return true
+		return nil
 	}
 	callerAcct := ""
-	if acct := identityAccountID(r.Context()); acct != nil {
+	if acct := accountID; acct != nil {
 		callerAcct = acct.String()
 	}
-	runs, err := s.cfg.RunRepo.ListRuns(r.Context(), run.ListRunsFilter{
+	runs, err := reader.ListRuns(ctx, run.ListRunsFilter{
 		Repo:        repo,
 		WorkflowID:  workflowID,
 		AccountID:   callerAcct,
@@ -84,17 +101,17 @@ func (s *Server) checkNoParkedGroom(w http.ResponseWriter, r *http.Request, repo
 		Limit:       groomStartGuardScanLimit,
 	})
 	if err != nil {
-		s.cfg.Logger.Warn("groom start guard: list runs failed; admitting (fail-open)",
+		logger.Warn("groom start guard: list runs failed; admitting (fail-open)",
 			"repo", repo, "workflow_id", workflowID, "error", err.Error())
-		return true
+		return nil
 	}
 	for _, rn := range runs {
 		if rn == nil || !groomGuardTenantVisible(rn, callerAcct) {
 			continue
 		}
-		stages, serr := s.cfg.RunRepo.ListStagesForRun(r.Context(), rn.ID)
+		stages, serr := reader.ListStagesForRun(ctx, rn.ID)
 		if serr != nil {
-			s.cfg.Logger.Warn("groom start guard: list stages failed; skipping this run (fail-open)",
+			logger.Warn("groom start guard: list stages failed; skipping this run (fail-open)",
 				"repo", repo, "workflow_id", workflowID, "run_id", rn.ID.String(), "error", serr.Error())
 			continue
 		}
@@ -102,10 +119,10 @@ func (s *Server) checkNoParkedGroom(w http.ResponseWriter, r *http.Request, repo
 		if parked == nil {
 			continue
 		}
-		s.cfg.Logger.Warn("groom start guard: refusing a new groom while another is parked at its gate; later admission gates (budget, applies_to, charter, capability) were not evaluated",
+		logger.Warn("groom start guard: refusing a new groom while another is parked at its gate; later admission gates (budget, applies_to, charter, capability) were not evaluated",
 			"repo", repo, "workflow_id", workflowID, "run_id", rn.ID.String(),
 			"parked_stage_id", parked.ID.String(), "parked_stage_type", string(parked.Type))
-		s.writeError(w, r, http.StatusConflict, groomingRunParkedCode,
+		return &startFailure{http.StatusConflict, groomingRunParkedCode,
 			groomingRunParkedMessage(rn.ID.String(), parked.Type),
 			map[string]any{
 				"workflow_id":               workflowID,
@@ -113,14 +130,13 @@ func (s *Server) checkNoParkedGroom(w http.ResponseWriter, r *http.Request, repo
 				"parked_stage_id":           parked.ID.String(),
 				"parked_stage_type":         string(parked.Type),
 				"later_gates_not_evaluated": groomGuardLaterGatesNotEvaluated,
-			})
-		return false
+			}}
 	}
 	if len(runs) == groomStartGuardScanLimit {
-		s.cfg.Logger.Warn("groom start guard: scan window full with no parked stage; a parked groom past the window may exist unseen; admitting (fail-open)",
+		logger.Warn("groom start guard: scan window full with no parked stage; a parked groom past the window may exist unseen; admitting (fail-open)",
 			"repo", repo, "workflow_id", workflowID, "scan_limit", groomStartGuardScanLimit)
 	}
-	return true
+	return nil
 }
 
 // groomGuardTenantVisible reports whether a candidate run is visible to the

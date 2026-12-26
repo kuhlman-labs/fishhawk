@@ -31,6 +31,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -572,6 +573,9 @@ type ShipArgs struct {
 	Variant    string // "raw" or "redacted"
 	Bundle     []byte
 	PrivateKey ed25519.PrivateKey
+	// Bundle stays the baseline. ChildBundle is the optional complete redacted variant.
+	ChildBundle []byte
+	ChildPR     *ChildPRDelivery
 }
 
 // ShipResult is the (run, stage, variant, content_hash) tuple the
@@ -605,16 +609,22 @@ type ShipResult struct {
 // errors); a 401 signature_invalid is permanent and bubbles up as
 // ErrSignatureRejected.
 func (c *Client) ShipTrace(ctx context.Context, args ShipArgs) (*ShipResult, error) {
+	// Pin the input for all retries and the eventual receipt. Never associate
+	// an in-flight delivery with a later pass's body or attempt.
+	var child *ChildPRDelivery
+	if args.ChildPR != nil && args.Variant == "redacted" {
+		args.ChildPR.Receipt = nil
+		args.ChildPR.CandidateSent = false
+		pinned := *args.ChildPR
+		child = &pinned
+	}
+
 	if len(args.Bundle) == 0 {
 		return nil, errors.New("upload: empty bundle")
 	}
 	if len(args.PrivateKey) != ed25519.PrivateKeySize {
 		return nil, errors.New("upload: invalid private key length")
 	}
-
-	digest := sha256.Sum256(args.Bundle)
-	signature := ed25519.Sign(args.PrivateKey, digest[:])
-	sigHex := hex.EncodeToString(signature)
 
 	endpoint := fmt.Sprintf("%s/v0/runs/%s/trace?stage_id=%s&variant=%s",
 		c.BaseURL,
@@ -646,7 +656,14 @@ func (c *Client) ShipTrace(ctx context.Context, args ShipArgs) (*ShipResult, err
 			backoff = capBackoff(backoff, backoffCap)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(args.Bundle))
+		selected := args.Bundle
+		enriched := len(args.ChildBundle) != 0 && c.childSupported(ctx, args.RunID, args.StageID, child)
+		if enriched {
+			selected = args.ChildBundle
+		}
+		digest := sha256.Sum256(selected)
+		sigHex := hex.EncodeToString(ed25519.Sign(args.PrivateKey, digest[:]))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(selected))
 		if err != nil {
 			return nil, fmt.Errorf("upload: build request: %w", err)
 		}
@@ -655,9 +672,9 @@ func (c *Client) ShipTrace(ctx context.Context, args ShipArgs) (*ShipResult, err
 		req.Header.Set("Accept", "application/json")
 		// Set Content-Length explicitly so server-side limits engage
 		// before we stream a giant body. The server caps at 64 MiB.
-		req.ContentLength = int64(len(args.Bundle))
+		req.ContentLength = int64(len(selected))
 
-		resp, err := c.HTTP.Do(req)
+		resp, err := c.deliver(req, enriched)
 		if err != nil {
 			lastErr = fmt.Errorf("upload: ship trace: %w", err)
 			continue
@@ -670,6 +687,12 @@ func (c *Client) ShipTrace(ctx context.Context, args ShipArgs) (*ShipResult, err
 			_ = resp.Body.Close()
 			if err != nil {
 				return nil, fmt.Errorf("upload: decode response: %w", err)
+			}
+			if child != nil {
+				args.ChildPR.CandidateSent = enriched
+			}
+			if enriched {
+				args.ChildPR.Receipt = verifiedChildPRReceipt(&out, args.RunID, args.StageID, child.StageAttempt, child.Body, digest)
 			}
 			// The trace landed: the outage this phase bounds is over, so
 			// close it rather than leaving a later terminal call to inherit
@@ -1181,6 +1204,9 @@ type FetchedPrompt struct {
 	// resume back to the placeholder — the exact defect #2570 fixes.
 	HeldCommitPRTitle string `json:"held_commit_pr_title,omitempty"`
 	HeldCommitPRBody  string `json:"held_commit_pr_body,omitempty"`
+	// CROSS-MODULE WIRE CONTRACT: prompt_response, exact child checkpoint only.
+	HeldCommitPRBodyStatus   string `json:"held_commit_pr_body_status,omitempty"`
+	HeldCommitPRBodyRawBytes *int   `json:"held_commit_pr_body_raw_bytes,omitempty"`
 	// HeldCommitVerifiedTreeSHA is the gate-certified TREE object id the held
 	// commit carries (E45.86 / #3621). Served ONLY alongside a
 	// HeldCommitResumeKind of "push", where the runner has not yet published the
@@ -1252,6 +1278,8 @@ type FetchedPrompt struct {
 	// backend's promptResponse.SupportsPatchCoverageOutcome
 	// (backend/internal/server/prompt.go).
 	SupportsPatchCoverageOutcome bool `json:"supports_patch_coverage_outcome,omitempty"`
+	// CROSS-MODULE WIRE CONTRACT: prompt_response. Each delivery also needs a live probe.
+	SupportsChildPRBodyStatus bool `json:"supports_child_pr_body_status,omitempty"`
 	// EgressTargetHosts is the acceptance stage's full spec-declared
 	// egress.target_hosts list (E31.4 / #1532 grammar), served ONLY on
 	// acceptance-stage prompt responses (E31.7 / #1535). It is the
@@ -1594,6 +1622,7 @@ func (c *Client) FetchPrompt(ctx context.Context, args FetchPromptArgs) (*Fetche
 		// Runner half of the E45.86 / #3621 capability handshake, on EVERY prompt
 		// fetch. See RunnerCapabilitiesHeader.
 		req.Header.Set(RunnerCapabilitiesHeader, c.capabilitiesValue())
+		req.Header.Set(childPRHeader, "v1")
 
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
@@ -2828,7 +2857,8 @@ type ShipPullRequestArgs struct {
 	// and on every pre-push failure, where the body stays byte-identical to today.
 	// The decomposed child's Outcome=="pushed" report (#5192) also carries
 	// PRBody (never PRTitle), bounded by fitChildPushPRBody, so the parent's
-	// consolidated PR can splice the slice's `## Test plan` / `## Notes`; the
+	// consolidated PR can splice the slice's `## Test plan` / `## Notes`.
+	// With ADR-174, ChildPR.Body is the supported input instead. The
 	// other push-shaped outcomes ignore it.
 	// ResumeKind is the CHECKPOINT DISCRIMINATOR on an Outcome=="failed" report
 	// (E45.86 / #3621). Empty — the legacy value — means the PR-OPEN checkpoint
@@ -2937,6 +2967,9 @@ type ShipPullRequestArgs struct {
 	ResolutionPatchTruncated         bool
 	ResolutionPatchUnavailableReason string
 	ResolutionPatchUnavailableDetail string
+	// ChildPR is supplied only for a child push or its push checkpoint.
+	// PRBody remains the legacy input for a peer without support.
+	ChildPR *ChildPRDelivery
 }
 
 // ResolutionPatchExceedsReportCap is the resolution_patch_unavailable_reason a
@@ -3126,12 +3159,9 @@ type pullRequestFailureBody struct {
 	// and the prompt-time resume gate then re-dispatches the stage to re-attempt
 	// only the idempotent OpenPR from this exact head — no agent re-invocation.
 	//
-	// ALL omitempty, and the runner populates them ONLY once the push succeeded:
-	// a PRE-push failure (mint, commit, or the push itself) leaves every one
-	// empty, so its body marshals BYTE-IDENTICALLY to the legacy
-	// {outcome,category,reason} shape and can never claim a resumable branch.
-	// The backend decodes them off the same pullRequestBody it already uses for
-	// the pushed / scope_park variants, so no new decode field is added.
+	// A push-kind checkpoint also carries these before a successful push
+	// when the runner holds a recoverable local commit. Without a checkpoint
+	// every field is omitted, preserving the original failure envelope.
 	Branch          string `json:"branch,omitempty"`
 	HeadSHA         string `json:"head_sha,omitempty"`
 	BaseSHA         string `json:"base_sha,omitempty"`
@@ -3153,17 +3183,32 @@ type pullRequestFailureBody struct {
 	ResumeKind string `json:"resume_kind,omitempty"`
 
 	// HeldCommitPRText is the agent-authored PR title + body the checkpoint
-	// carries (#2570), appended LAST and fully omitempty so every pre-#2570
+	// carries (#2570), fully omitempty so every pre-#2570
 	// failure body — and therefore every signature and content hash over it — is
 	// BYTE-IDENTICAL. Populated only alongside a real checkpoint.
 	HeldCommitPRText
 
 	// ReviewObligation is the required review the checkpoint retains (ADR-140
-	// (#5047) D9), declared LAST and omitempty so a report without one keeps its
+	// (#5047) D9), omitempty so a report without one keeps its
 	// bytes, signature and content hash. shrinkFailureBodyFields never touches it:
 	// a truncated set would read as a smaller obligation. A report that cannot fit
 	// it gives up the whole checkpoint instead (clearFailureCheckpoint).
 	ReviewObligation *ReviewObligation `json:"review_obligation,omitempty"`
+
+	// CROSS-MODULE WIRE CONTRACT: flat ADR-174 fields shared by ship_child_push
+	// and ship_failure with the server pullRequestBody union.
+	PRBodyStatus        string `json:"pr_body_status,omitempty"`
+	PRBodyRawBytes      *int   `json:"pr_body_raw_bytes,omitempty"`
+	PRBodyCopy          string `json:"pr_body_copy,omitempty"`
+	PRBodyPriorStatus   string `json:"pr_body_prior_status,omitempty"`
+	PRBodyPriorBytes    *int   `json:"pr_body_prior_bytes,omitempty"`
+	PRBodyRunID         string `json:"pr_body_run_id,omitempty"`
+	PRBodyStageID       string `json:"pr_body_stage_id,omitempty"`
+	PRBodyReportAttempt string `json:"pr_body_report_attempt,omitempty"`
+	PRBodyTraceAttempt  string `json:"pr_body_trace_attempt,omitempty"`
+	PRBodyBundleSHA256  string `json:"pr_body_bundle_sha256,omitempty"`
+	PRBodySHA256        string `json:"pr_body_sha256,omitempty"`
+	PRBodyResumed       bool   `json:"pr_body_resumed,omitempty"`
 }
 
 // clearFailureCheckpoint empties every checkpoint coordinate, the resume kind and
@@ -3828,9 +3873,8 @@ type pullRequestChildPushBody struct {
 	// populated ONLY on the "pushed" child-push report and only when the agent
 	// authored one. The backend persists it on the child's child_pushed audit
 	// entry and splices its `## Test plan` / `## Notes` into the parent's
-	// consolidated PR. omitempty keeps every other outcome, and every pushed
-	// report without authored text, byte-identical. It is bounded by
-	// fitChildPushPRBody before marshalling. The `body` tag matches the
+	// consolidated PR. Legacy delivery uses fitChildPushPRBody. Capable
+	// delivery fits with optional status and proof fields inside the cap. The `body` tag matches the
 	// backend's pullRequestBody.Body, so DisallowUnknownFields accepts it.
 	Body string `json:"body,omitempty"`
 
@@ -3865,6 +3909,21 @@ type pullRequestChildPushBody struct {
 	// backend's pullRequestBody.PatchCoverageOutcome (the ship_child_push pair
 	// in backend/internal/wirecontract).
 	PatchCoverageOutcome string `json:"patch_coverage_outcome,omitempty"`
+
+	// CROSS-MODULE WIRE CONTRACT: flat ADR-174 fields shared by ship_child_push
+	// and ship_failure with the server pullRequestBody union.
+	PRBodyStatus        string `json:"pr_body_status,omitempty"`
+	PRBodyRawBytes      *int   `json:"pr_body_raw_bytes,omitempty"`
+	PRBodyCopy          string `json:"pr_body_copy,omitempty"`
+	PRBodyPriorStatus   string `json:"pr_body_prior_status,omitempty"`
+	PRBodyPriorBytes    *int   `json:"pr_body_prior_bytes,omitempty"`
+	PRBodyRunID         string `json:"pr_body_run_id,omitempty"`
+	PRBodyStageID       string `json:"pr_body_stage_id,omitempty"`
+	PRBodyReportAttempt string `json:"pr_body_report_attempt,omitempty"`
+	PRBodyTraceAttempt  string `json:"pr_body_trace_attempt,omitempty"`
+	PRBodyBundleSHA256  string `json:"pr_body_bundle_sha256,omitempty"`
+	PRBodySHA256        string `json:"pr_body_sha256,omitempty"`
+	PRBodyResumed       bool   `json:"pr_body_resumed,omitempty"`
 }
 
 // shrinkConflictResolutionSummary budgets a conflict_resolution_pushed
@@ -3996,6 +4055,10 @@ func cutChildPushPRBody(s string, max int) string {
 // fits, the body is dropped (""): this report drives the child stage's terminal
 // transition and must never be refused over optional text.
 func fitChildPushPRBody(env pullRequestChildPushBody, raw string) string {
+	return fitMarkedChildBody(env, raw, heldCommitPRBodyTruncationMarker)
+}
+
+func fitMarkedChildBody(env pullRequestChildPushBody, raw, marker string) string {
 	if raw == "" {
 		return ""
 	}
@@ -4010,9 +4073,9 @@ func fitChildPushPRBody(env pullRequestChildPushBody, raw string) string {
 	// A cut happens: reserve the marker's bytes so the marked result stays
 	// within MaxHeldCommitPRBodyBytes, and never retain the whole raw text.
 	candidate := func(n int) string {
-		return cutChildPushPRBody(raw, n) + heldCommitPRBodyTruncationMarker
+		return cutChildPushPRBody(raw, n) + marker
 	}
-	hi := min(len(raw)-1, MaxHeldCommitPRBodyBytes-len(heldCommitPRBodyTruncationMarker))
+	hi := min(len(raw)-1, MaxHeldCommitPRBodyBytes-len(marker))
 	if hi >= MinHeldCommitPRBodyBytes && fits(candidate(hi)) {
 		return candidate(hi)
 	}
@@ -4031,6 +4094,268 @@ func fitChildPushPRBody(env pullRequestChildPushBody, raw string) string {
 		return ""
 	}
 	return candidate(best)
+}
+
+const (
+	childPRHeader    = "X-Fishhawk-Child-PR-Body"
+	childPRCutSuffix = "\n\n_[Child PR text cut. Use the child reference to check the authorized redacted trace. Recover only if both comparisons match.]_"
+)
+
+// ChildPRDelivery is local to one child implement pass. Body is the complete
+// accepted, already redacted text, or the exact served text on resume.
+// ShipTrace updates Receipt on redacted delivery. ShipPullRequest sets Fit on
+// enriched success. A fresh conflict pass may reuse only Receipt.
+type ChildPRDelivery struct {
+	ProbeToken            func() string `json:"-"` // existing run bearer, HEAD only
+	Supported             bool
+	StageAttempt          string
+	Body                  string
+	Withheld, Unavailable bool
+	Resumed               bool
+	PriorStatus           string
+	PriorBytes            *int
+	CandidateSent         bool // selected at the accepted redacted POST, independent of receipt validity
+	Receipt               *ChildPRReceipt
+	Fit                   ChildPRFit
+}
+
+// ChildPRReceipt is opaque. A baseline delivery can never issue one.
+type ChildPRReceipt struct {
+	run, stage, attempt, bundle, body string
+}
+
+// ChildPRFit describes the selected report, independently of trace recovery.
+type ChildPRFit struct {
+	Status, Copy string
+	RawBytes     *int
+}
+
+// Confirmed reports whether the exact upload still describes this pass.
+func (d *ChildPRDelivery) Confirmed(runID, stageID string) bool {
+	r := d.Receipt
+	return r != nil && r.run == runID && r.stage == stageID && r.attempt == d.StageAttempt &&
+		r.body == fmt.Sprintf("%x", sha256.Sum256([]byte(d.Body)))
+}
+
+func verifiedChildPRReceipt(out *ShipResult, runID, stageID, attempt, body string, digest [32]byte) *ChildPRReceipt {
+	if out == nil || out.RunID != runID || out.StageID != stageID || out.Variant != "redacted" ||
+		out.StageState != "running" || out.ContentHash != hex.EncodeToString(digest[:]) {
+		return nil
+	}
+	return &ChildPRReceipt{runID, stageID, attempt, out.ContentHash, fmt.Sprintf("%x", sha256.Sum256([]byte(body)))}
+}
+
+// Never carry a probe or an enriched payload across a redirect. A redirect
+// target has not confirmed support for this dispatch.
+func (c *Client) deliver(req *http.Request, pinned bool) (*http.Response, error) {
+	if !pinned {
+		return c.HTTP.Do(req)
+	}
+	client := *c.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client.Do(req)
+}
+
+func (c *Client) childSupported(ctx context.Context, runID, stageID string, d *ChildPRDelivery) bool {
+	if d == nil || !d.Supported || d.StageAttempt == "" {
+		return false
+	}
+	// Reserve time for baseline delivery even on a short terminal budget.
+	limit := time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline)/4)
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.BaseURL+"/v0/stages/"+url.PathEscape(stageID)+"/prompt-render", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	req.Header.Set(childPRHeader, "v1")
+	if d.ProbeToken != nil {
+		if token := d.ProbeToken(); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
+	req.Header.Set("X-Fishhawk-Child-Run", runID)
+	req.Header.Set("X-Fishhawk-Stage-Attempt", d.StageAttempt)
+	resp, err := c.deliver(req, true)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK && len(resp.Header.Values(childPRHeader)) == 1 && resp.Header.Get(childPRHeader) == "v1"
+}
+
+// A rolling downgrade can land between HEAD and POST. Only the old strict
+// decoder's rejection of an extension field warrants a baseline retry.
+func childFieldRejected(full string) bool {
+	var e struct {
+		Error struct {
+			Code    string
+			Details struct{ Error string }
+		}
+	}
+	if json.Unmarshal([]byte(full), &e) != nil || e.Error.Code != "pull_request_invalid" {
+		return false
+	}
+	switch e.Error.Details.Error {
+	case `json: unknown field "pr_body_status"`, `json: unknown field "pr_body_run_id"`,
+		`json: unknown field "pr_body_raw_bytes"`, `json: unknown field "pr_body_copy"`,
+		`json: unknown field "pr_body_prior_status"`, `json: unknown field "pr_body_prior_bytes"`,
+		`json: unknown field "pr_body_stage_id"`, `json: unknown field "pr_body_report_attempt"`,
+		`json: unknown field "pr_body_trace_attempt"`, `json: unknown field "pr_body_bundle_sha256"`,
+		`json: unknown field "pr_body_sha256"`, `json: unknown field "pr_body_resumed"`:
+		return true
+	}
+	return false
+}
+
+// Non-wire fitting state. Keep the two wire shapes flat for wirecontract.
+type childReport struct {
+	ChildPRFit
+	run, stage, attempt, prior string
+	priorBytes                 *int
+	resumed                    bool
+	receipt                    ChildPRReceipt
+}
+
+func newChildReport(args ShipPullRequestArgs) (childReport, string) {
+	d := args.ChildPR
+	m := childReport{run: args.RunID, stage: args.StageID, attempt: d.StageAttempt, resumed: d.Resumed}
+	body := d.Body
+	switch {
+	case d.Withheld || !utf8.ValidString(body):
+		m.Status = "withheld"
+		return m, ""
+	case body == "" || (!d.Resumed && strings.TrimSpace(body) == ""):
+		body = ""
+		m.Status = "absent"
+	default:
+		m.Status = "recorded"
+	}
+	n := len(body)
+	m.RawBytes = &n
+	switch {
+	case d.Resumed:
+		m.Copy = "unknown"
+		m.prior, m.priorBytes = d.PriorStatus, d.PriorBytes
+	case body == "":
+	case d.Confirmed(args.RunID, args.StageID):
+		m.Copy, m.receipt = "matched", *d.Receipt
+	case d.Unavailable || d.Receipt != nil:
+		m.Copy = "unavailable"
+	default:
+		m.Copy = "unknown"
+	}
+	return m, body
+}
+
+// Preserve the disposition ahead of optional detail. Never shed just
+// one digest or send a positive claim without its comparison coordinates.
+func (m *childReport) shed() bool {
+	switch {
+	case m.Copy == "matched":
+		m.Copy, m.receipt = "unknown", ChildPRReceipt{}
+	case m.Copy != "":
+		m.Copy = ""
+	case m.priorBytes != nil || m.RawBytes != nil:
+		m.priorBytes, m.RawBytes = nil, nil
+	case m.prior != "":
+		m.prior = ""
+	default:
+		return false
+	}
+	return true
+}
+
+func (m childReport) push(p *pullRequestChildPushBody) {
+	p.PRBodyStatus, p.PRBodyRawBytes, p.PRBodyCopy = m.Status, m.RawBytes, m.Copy
+	p.PRBodyPriorStatus, p.PRBodyPriorBytes = m.prior, m.priorBytes
+	p.PRBodyRunID, p.PRBodyStageID, p.PRBodyReportAttempt = m.run, m.stage, m.attempt
+	p.PRBodyTraceAttempt, p.PRBodyBundleSHA256, p.PRBodySHA256 = m.receipt.attempt, m.receipt.bundle, m.receipt.body
+	p.PRBodyResumed = m.resumed
+}
+
+func (m childReport) checkpoint(p *pullRequestFailureBody) {
+	p.PRBodyStatus, p.PRBodyRawBytes, p.PRBodyCopy = m.Status, m.RawBytes, m.Copy
+	p.PRBodyPriorStatus, p.PRBodyPriorBytes = m.prior, m.priorBytes
+	p.PRBodyRunID, p.PRBodyStageID, p.PRBodyReportAttempt = m.run, m.stage, m.attempt
+	p.PRBodyTraceAttempt, p.PRBodyBundleSHA256, p.PRBodySHA256 = m.receipt.attempt, m.receipt.bundle, m.receipt.body
+	p.PRBodyResumed = m.resumed
+}
+
+func fitChildReport(args ShipPullRequestArgs, p pullRequestChildPushBody) ([]byte, ChildPRFit) {
+	m, raw := newChildReport(args)
+	// Test the actual escaped envelope at every step, including the longer
+	// drop reason, before deciding which optional fields survive.
+	for {
+		m.push(&p)
+		if len(raw) <= MaxHeldCommitPRBodyBytes {
+			p.Body = raw
+			if b, _ := json.Marshal(p); len(b) <= MaxPullRequestReportBytes {
+				return b, m.ChildPRFit
+			}
+		}
+		if raw != "" {
+			p.PRBodyStatus = "truncated"
+			p.Body = fitMarkedChildBody(p, raw, childPRCutSuffix)
+			if p.Body == "" {
+				p.PRBodyStatus = "dropped_over_cap"
+			}
+			if b, _ := json.Marshal(p); len(b) <= MaxPullRequestReportBytes {
+				m.Status = p.PRBodyStatus
+				return b, m.ChildPRFit
+			}
+		}
+		if !m.shed() {
+			return nil, ChildPRFit{}
+		}
+	}
+}
+
+// Re-run the original ladder with metadata inside the actual envelope.
+// Refit the original body and review set, but never restore a longer
+// reason. A one-byte label change can move an escape across the middle
+// elision and otherwise oscillate between recorded and truncated.
+func fitChildCheckpoint(args ShipPullRequestArgs, original pullRequestFailureBody, aggressive bool) ([]byte, ChildPRFit) {
+	m, raw := newChildReport(args)
+	sourceStatus := m.Status
+	if !aggressive {
+		original.PRBody = raw
+	}
+	for {
+		p := original
+		m.checkpoint(&p)
+		if shrinkFailureBodyFields(&p, MaxPullRequestReportBytes) && p.Reason != "" {
+			// The legacy JSON shrink appends its marker after the raw
+			// clamp. Keep the complete marker inside the capable bound.
+			if len(p.PRBody) > MaxHeldCommitPRBodyBytes {
+				p.PRBody = clampRunes(raw, MaxHeldCommitPRBodyBytes-len(heldCommitPRBodyTruncationMarker)) + heldCommitPRBodyTruncationMarker
+			}
+			p.PRBodyStatus = sourceStatus
+			switch {
+			case raw != "" && p.PRBody == "":
+				p.PRBodyStatus = "dropped_over_cap"
+			case p.PRBody != raw:
+				p.PRBodyStatus = "truncated"
+			}
+			// Repeat after a disposition change so the final label,
+			// including its escape budget, governs the retained text.
+			if p.PRBodyStatus != m.Status {
+				original.Reason = p.Reason
+				m.Status = p.PRBodyStatus
+				continue
+			}
+			b, _ := json.Marshal(p)
+			return b, m.ChildPRFit
+		}
+		if !m.shed() {
+			return nil, ChildPRFit{}
+		}
+		m.Status = sourceStatus
+	}
 }
 
 // HeldCommitPRText is the agent-authored pull-request title + body a park or
@@ -4163,6 +4488,15 @@ type ShipPullRequestResult struct {
 // or resets the shared terminal-egress phase.
 func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) (*ShipPullRequestResult, error) {
 	body := args.Body
+	var extended []byte
+	var fit ChildPRFit
+	result := args.ChildPR
+	if result != nil {
+		result.Fit = ChildPRFit{}
+		pinned := *result
+		args.ChildPR = &pinned
+	}
+	child := args.ChildPR
 	failureCheckpointCleared := false
 	switch args.Outcome {
 	case "failed":
@@ -4197,6 +4531,7 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		// than dropping the report the stage's recovery depends on. A body that
 		// cannot fit a required review gives up its whole checkpoint instead, and
 		// the ladder then re-runs so the report keeps its diagnosis.
+		original := failure
 		if !shrinkFailureBodyFields(&failure, MaxPullRequestReportBytes) && failure.ReviewObligation != nil && len(failure.ReviewObligation.SupplementalScopeExemptions) > 0 {
 			clearFailureCheckpoint(&failure)
 			failureCheckpointCleared = true
@@ -4208,6 +4543,9 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 			return nil, fmt.Errorf("upload: marshal pull-request failure body: %w", err)
 		}
 		body = marshalled
+		if child != nil && failure.ResumeKind == "push" {
+			extended, fit = fitChildCheckpoint(args, original, false)
+		}
 	case "pushed", "fixup_pushed", "fixup_no_changes", "conflict_resolution_pushed":
 		// Child-push (#771) / fix-up-push (#794) / fix-up no-changes (#856) /
 		// conflict-resolution push (#3202) success report: build the push body from the pushed commit details
@@ -4225,8 +4563,10 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 			ApplyPath:         args.ApplyPath,
 		}
 		// #5192: only the decomposed child's "pushed" report carries the
-		// agent's PR body — every other outcome sharing this shape, and every
-		// pushed report without authored text, keeps today's signed bytes.
+		// agent's PR body. Prepare both forms before picking one per POST.
+		if args.Outcome == "pushed" && child != nil {
+			extended, fit = fitChildReport(args, push)
+		}
 		if args.Outcome == "pushed" && args.PRBody != "" {
 			push.Body = fitChildPushPRBody(push, args.PRBody)
 		}
@@ -4382,10 +4722,6 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		return nil, errors.New("upload: invalid private key length")
 	}
 
-	digest := sha256.Sum256(body)
-	signature := ed25519.Sign(args.PrivateKey, digest[:])
-	sigHex := hex.EncodeToString(signature)
-
 	endpoint := fmt.Sprintf("%s/v0/runs/%s/pull-request?stage_id=%s",
 		c.BaseURL,
 		url.PathEscape(args.RunID),
@@ -4435,7 +4771,14 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 			backoff = capBackoff(backoff, backoffCap)
 		}
 
-		req, err := http.NewRequestWithContext(opCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+		selected := body
+		enriched := len(extended) > 0 && c.childSupported(opCtx, args.RunID, args.StageID, child)
+		if enriched {
+			selected = extended
+		}
+		digest := sha256.Sum256(selected)
+		sigHex := hex.EncodeToString(ed25519.Sign(args.PrivateKey, digest[:]))
+		req, err := http.NewRequestWithContext(opCtx, http.MethodPost, endpoint, bytes.NewReader(selected))
 		if err != nil {
 			return nil, fmt.Errorf("upload: build pull-request request: %w", err)
 		}
@@ -4448,9 +4791,9 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 		// observation on a merge_candidate_verified row; an older fishhawkd
 		// ignores it.
 		req.Header.Set(RunnerCapabilitiesHeader, c.capabilitiesValue())
-		req.ContentLength = int64(len(body))
+		req.ContentLength = int64(len(selected))
 
-		resp, err := c.HTTP.Do(req)
+		resp, err := c.deliver(req, enriched)
 		if err != nil {
 			lastErr = fmt.Errorf("upload: ship pull-request: %w", err)
 			continue
@@ -4467,10 +4810,18 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 				}
 				return nil, fmt.Errorf("upload: decode pull-request response: %w", err)
 			}
+			if enriched {
+				result.Fit = fit
+			}
 			return &out, nil
 		case resp.StatusCode == http.StatusBadRequest:
-			detail := readBriefBody(resp)
+			detail, full := readClassifiableBody(resp)
 			_ = resp.Body.Close()
+			if enriched && attempt < maxRetries && childFieldRejected(full) {
+				extended = nil
+				lastErr = ErrPullRequestInvalid
+				continue
+			}
 			if strings.Contains(detail, "pull_request_invalid") {
 				return nil, fmt.Errorf("%w: %s", ErrPullRequestInvalid, detail)
 			}
@@ -4549,9 +4900,8 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 					// This rung exists because even the budgeted body was rejected,
 					// so it ships the minimum that still makes the stage recoverable:
 					// the checkpoint coordinates (without which the retry re-runs the
-					// whole agent) and a 2 KiB reason. The PR text costs only the
-					// placeholder title the backend's issue-context fallback then
-					// covers — the cheapest field to lose.
+					// whole agent) and a 2 KiB reason. Capable children report the loss
+					// explicitly and never recover it from issue text.
 					//
 					// The obligation (ADR-140 (#5047) D9) is NOT droppable here:
 					// coordinates without it would read as owing no review.
@@ -4566,8 +4916,9 @@ func (c *Client) ShipPullRequest(ctx context.Context, args ShipPullRequestArgs) 
 					return nil, fmt.Errorf("upload: marshal aggressive pull-request failure body: %w", mErr)
 				}
 				body = marshalled
-				d := sha256.Sum256(body)
-				sigHex = hex.EncodeToString(ed25519.Sign(args.PrivateKey, d[:]))
+				if extended != nil {
+					extended, fit = fitChildCheckpoint(args, aggressive, true)
+				}
 				continue
 			}
 			return nil, lastErr
@@ -4692,17 +5043,57 @@ func livePassWait(raw string) time.Duration {
 	return max(time.Duration(seconds)*time.Second, minLivePassWait)
 }
 
+// CROSS-MODULE WIRE CONTRACT with backend/internal/server/mcptoken.go.
+type mcpTokenBindingRequest struct {
+	StageID      string `json:"stage_id"`
+	StageAttempt string `json:"stage_attempt"`
+	BaseSHA      string `json:"base_sha"`
+}
+
+// MCPTokenBinding pins the prompt attempt and runner-reported checkout for
+// one invocation. Keep the exact signed representation across key renewals.
+type MCPTokenBinding struct {
+	body string
+}
+
+var (
+	mintUUID = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+	mintSHA  = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
+)
+
+// NewMCPTokenBinding returns nil to select ordinary issuance if any
+// coordinate is unusable. Never trim or normalize the opaque attempt.
+func NewMCPTokenBinding(stageID, stageAttempt, baseSHA string) *MCPTokenBinding {
+	if !mintUUID.MatchString(stageID) || stageID == "00000000-0000-0000-0000-000000000000" ||
+		strings.TrimSpace(stageAttempt) == "" || !utf8.ValidString(stageAttempt) || !mintSHA.MatchString(baseSHA) {
+		return nil
+	}
+	// A struct containing only strings is always JSON encodable.
+	raw, _ := json.Marshal(mcpTokenBindingRequest{
+		StageID: stageID, StageAttempt: stageAttempt, BaseSHA: baseSHA,
+	})
+	return &MCPTokenBinding{body: string(raw)}
+}
+
+// MCPTokenBindingError indicates a permanent refusal of the supplied tuple.
+// Callers may retire that binding without inspecting a response body.
+type MCPTokenBindingError struct {
+	StatusCode int
+}
+
+func (e *MCPTokenBindingError) Error() string {
+	return fmt.Sprintf("upload: mcp-token binding refused (HTTP %d)", e.StatusCode)
+}
+
 // FetchMCPTokenArgs collects the inputs for FetchMCPToken.
 type FetchMCPTokenArgs struct {
 	RunID      string
 	PrivateKey ed25519.PrivateKey
+	Binding    *MCPTokenBinding // nil signs the ordinary zero-byte body
 }
 
-// FetchMCPTokenResult is the wire shape the backend echoes when
-// the runner POSTs the empty body. Token is the plaintext bearer
-// the runner stamps into the agent's environment as
-// FISHHAWK_API_TOKEN; the agent passes it to the MCP server which
-// authenticates against the backend on its behalf.
+// FetchMCPTokenResult carries a one-time bearer. Older servers may issue
+// ordinary grants even for a signed tuple. A 201 does not prove a grant.
 type FetchMCPTokenResult struct {
 	Token     string    `json:"token"`
 	TokenID   string    `json:"token_id"`
@@ -4710,17 +5101,8 @@ type FetchMCPTokenResult struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// FetchMCPToken calls POST /v0/runs/{run_id}/mcp-token (E19.8 / #348)
-// and returns the short-lived bearer token scoped to the run. Uses
-// the same Ed25519 signing-key auth as FetchInstallationToken — the
-// runner already has the per-run private key from its IssueKey call
-// at stage start; signing over the empty body proves possession.
-//
-// Single-attempt: token issuance is cheap on the backend (a single
-// row insert + audit append); a transient failure here should
-// surface so the caller can degrade gracefully (the agent loses its
-// FISHHAWK_API_TOKEN but the run continues — MCP awareness is best-
-// effort per ADR-021).
+// FetchMCPToken signs exactly one POST. The caller owns any subsequent
+// request for an ordinary token and must sign its empty body independently.
 func (c *Client) FetchMCPToken(ctx context.Context, args FetchMCPTokenArgs) (*FetchMCPTokenResult, error) {
 	if args.RunID == "" {
 		return nil, errors.New("upload: run_id required")
@@ -4729,7 +5111,13 @@ func (c *Client) FetchMCPToken(ctx context.Context, args FetchMCPTokenArgs) (*Fe
 		return nil, errors.New("upload: invalid private key length")
 	}
 
-	body := []byte{}
+	var body []byte
+	if args.Binding != nil {
+		body = []byte(args.Binding.body)
+		if len(body) == 0 {
+			return nil, errors.New("upload: empty mcp-token binding")
+		}
+	}
 	digest := sha256.Sum256(body)
 	signature := ed25519.Sign(args.PrivateKey, digest[:])
 	sigHex := hex.EncodeToString(signature)
@@ -4739,37 +5127,52 @@ func (c *Client) FetchMCPToken(ctx context.Context, args FetchMCPTokenArgs) (*Fe
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("upload: build mcp-token request: %w", err)
+		return nil, errors.New("upload: cannot build mcp-token request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Fishhawk-Signature", sigHex)
 	req.Header.Set("Accept", "application/json")
-	req.ContentLength = 0
 
-	resp, err := c.HTTP.Do(req)
+	client := c.HTTP
+	if args.Binding != nil {
+		// Block both a transport rewind and forwarding to another hop.
+		req.GetBody = nil
+		client = c.boundMintClient()
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("upload: fetch mcp token: %w", err)
+		return nil, errors.New("upload: mcp-token transport failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	switch resp.StatusCode {
 	case http.StatusCreated:
 		var out FetchMCPTokenResult
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			return nil, fmt.Errorf("upload: decode mcp-token response: %w", err)
+		dec := json.NewDecoder(resp.Body)
+		if dec.Decode(&out) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+			return nil, errors.New("upload: invalid mcp-token response")
 		}
 		if out.Token == "" {
 			return nil, errors.New("upload: mcp-token response missing token")
 		}
 		return &out, nil
 	case http.StatusUnauthorized:
-		detail := readBriefBody(resp)
-		return nil, fmt.Errorf("%w: %s", ErrSignatureRejected, detail)
+		return nil, ErrSignatureRejected
 	case http.StatusNotFound:
 		return nil, ErrNotFound
 	default:
-		return nil, statusError("fetch mcp token", resp)
+		if args.Binding != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) {
+			return nil, &MCPTokenBindingError{StatusCode: resp.StatusCode}
+		}
+		return nil, fmt.Errorf("upload: fetch mcp token: HTTP %d", resp.StatusCode)
 	}
+}
+
+// boundMintClient leaves the shared client's ordinary redirect policy intact.
+func (c *Client) boundMintClient() *http.Client {
+	client := *c.HTTP
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client
 }
 
 // FetchScopeAmendmentsArgs collects the inputs for FetchScopeAmendments.

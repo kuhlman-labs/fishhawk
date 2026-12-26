@@ -8,6 +8,47 @@ Split out of `backend/internal/server/README.md` (the index) on 2026-10-29 so co
 
 The static gate `operator_visible_gate_test.go` (in-loop via `go test -race ./...`) type-checks this package's non-test files with `go/types` (`importer.ForCompiler(fset, "source", nil)`, one cached check shared by both gate tests, ~25s) and sweeps every call of both helpers. `resolveStringArg` accepts ONLY a string `BasicLit` or an `Ident`/`SelectorExpr` whose `types.Info.Uses` object is a string-kinded `*types.Const` (value via `constant.StringVal`) — a `*types.Var`, parameter, shadowing local, call or concatenation fails closed naming `file:line`; resolution is never by identifier name, and `TestCollectNotifyCalls_ShapeCoverage`'s two-package fixture (literal, in-package const, cross-package selector, local, parameter, field, call, concatenation, conversion, and a SHADOWING row whose local `category` must never resolve to the package const `"fixup_pushed"`) is the counterfactual for that. `TestNotifyOperatorVisibleCategoriesRender` asserts each marked category is admitted by `issuecomment.RendersActivity` AND `audit.IsKnownCategory` (floor 5 sites). `TestNotifyStatusUpdateSourceIsNotAnAuditCategory` asserts no `notifyStatusUpdate` source (outside the delegating call in `operator_visible.go`) is an `audit.KnownCategories` member unless the `auditOnlyStatusRefreshSources` table names it with a per-category reason (floor 30 sites); the table is kept honest by three checks — a key that is now `RendersActivity` fails as STALE (convert the site to `notifyOperatorVisible`, drop the exemption), a key no site references fails as ORPHANED, and a key that is not a Known category fails as inert. Every degrade (parse error, type error, no files, unresolvable argument) is `t.Fatalf`/`t.Errorf`, never a skip. The runtime branch is pinned by `operator_visible_test.go` (unrenderable → ERROR + refresh still fires; renderable → silent + one refresh; nil notifier → ERROR still emitted). Residual, stated: a writer that appends a new category and refreshes with a non-category transition tag is bound by neither half.
 
+## Host dispatch admission and recovery (#6229)
+
+An ordinary launch requires **HTTP 200 and `transitioned:true` on this request**.
+`fishhawk_dispatch_stage` and `fishhawk_run_stage` refresh the stage list after
+resolution. An unreadable list, a missing target or a dispatched target
+stops them before attribution, admission or launch. A later race can still
+leave an attribution row. The [marker](endpoints.md#host-dispatch-spawn-marker-host_dispatchgo-1912)
+decides admission. A false result can confirm local routing even over an
+outstanding hosted submission. It grants no ordinary launch.
+
+- **Queued.** On `409 concurrency_slot_queued` the caller starts no runner.
+  A deduplicated waiter polls the same marker with its own nonce and can
+  launch once on admission. A received 5xx is transient and neither sets
+  nor clears transport-loss evidence. A definite queue clears it. Only
+  after transport loss can the waiter use a false response and a fresh
+  `dispatched` read with a holding slot and matching nonempty nonce to
+  recover its own admission. A clean 500 followed by false can leave even
+  that waiter's slot held without a start.
+- **Uncertain.** Start with `fishhawk_get_run_status`, `GET /v0/runs/{run_id}`
+  and its `/stages` list. Check `runner_kind`, `runner_kind_resolved`, the
+  attempt stamp, slot, waiter, original host, `log_path`, active sessions
+  and hosted jobs. A process can fail to start or exit before its first
+  prompt. Either can leave `dispatched`. A conditional failure report
+  can also fail, lose its precondition or leave a terminal winner intact.
+  Read back the stage and slot. Wait with `fishhawk_await_stage` while
+  activity is possible. Escalate unclear ownership, routing or liveness.
+- **Abandoned.** Only consider `fishhawk_reap_stage` after independent
+  checks establish a stable, quiescent abandoned attempt. Refresh on a
+  race or false result. Follow a restored fix-up back to its review gate.
+  Use `fishhawk_retry_stage` for an actual eligible category C failure.
+  Check the run, stage and slot even on a handoff error. Hosted work may
+  already be dispatched. There is no guaranteed return to a park. Only
+  dispatch a fresh eligible local park with stops settled and no competing work.
+
+Never replay a raw marker as recovery. Coordinate upgrades across spawning
+sessions. Older sessions and raw clients can still act on false or confirm
+local routing. Drive's stale dead-probe recovery (#1955) and the eligible
+host dispatcher's one dead-probe respawn per stage and marker epoch
+(ADR-104 Q2) cannot fence delayed or cross-host launches. See
+[#6234](https://github.com/kuhlman-labs/fishhawk/issues/6234).
+
 ## Preview/dev-mode host-dispatch refusal (`devmode.go`, E72.13 / #3500)
 
 #3500: the acceptance agent host-dispatched stages on the PREVIEW fishhawkd
@@ -117,11 +158,9 @@ remaining scope).
   request_host}`; `host` is the measured label (also named in the message) and
   `request_host` the marker's. A plain
   409, not the queued `concurrency_slot_queued`: an MCP slot waiter stops on
-  it and the operator re-dispatches once the condition clears; the stage stays
-  where it was.
-- **What it never touches.** The idempotent already-`dispatched` arm returns
-  before the hold is consulted (a spawn attempt exists; a dead-runner
-  re-dispatch proceeds), and nothing in flight is refused or killed.
+  it. Recheck eligibility after the condition clears.
+- **What it never touches.** The already-`dispatched` arm returns before
+  the hold is consulted. It grants no new admission and kills no work.
 - **Tests** (`host_dispatch_test.go`):
   `TestHostDispatch_HostMemoryHold_RefusesBothAdmissibleArms` (a held hold on a
   `pending` and on an `awaiting_host_dispatch` stage: 409 with reason + retry,
@@ -270,14 +309,20 @@ same tick its predecessor integrates.
   the depth bound stops the walk with a WARN naming the run and decides on the
   runs read so far (a hold is only ever placed through a readable run, and
   failing closed would wedge a broken lineage with no remedy). Any other read
-  error is returned. With no `AuditRepo` the resolver is inert.
+  error is returned. With no `AuditRepo` the resolver is inert. The walk reads
+  every ancestor whatever the caller can see, and records the held run on the
+  payload (`heldRun`, never serialized) so each render site can redact
+  (**Visibility**, below); visibility never changes the walk or the decision.
 - **Marker placement.** `guardRunDispatchHold` runs right after the marker's
   state switch (the idempotent `dispatched` arm is exempt, so in-flight work is
   never touched) and BEFORE the fan-in verify hold, the superseded-pass
   settle, the host memory hold, the campaign dispatch hold and the CAS / slot
   admission, for every stage type. A hold answers a plain `409
   run_dispatch_held` (details `run_id, stage_id, held_run_id, inherited,
-  reason, held_by, held_at, audit_sequence`), so an MCP slot waiter re-POSTing
+  reason, held_by, held_at, audit_sequence`; for an inherited hold whose
+  ancestor the caller could not GET, exactly `run_id, stage_id, held,
+  inherited` with `runDispatchHeldRedactedMessage`, which names no ancestor
+  and carries no reason), so an MCP slot waiter re-POSTing
   the marker stops (#4826) and its stale queue row stops counting after
   `concurrency.QueueTTL`. A resolver read error answers `500
   dependency_check_failed` (fail closed).
@@ -285,8 +330,9 @@ same tick its predecessor integrates.
   the explicit operator override, so every bypass is on the chain.
 - **Reads.** `GET /v0/runs/{run_id}` projects `dispatch_hold` (own or
   inherited) for a non-terminal run, or `dispatch_hold_unavailable` on a read
-  error (the read still answers 200; the marker re-checks fail closed). For a
-  run-bound `mcp:run:` caller an INHERITED hold's `reason` and `held_by` are
+  error (the read still answers 200; the marker re-checks fail closed). The
+  hold is projected through `forViewer` first (**Visibility**, below). For a
+  run-bound `mcp:run:` caller a VISIBLE INHERITED hold's `reason` and `held_by` are
   emptied (they come from another run's chain), and `until_merged` /
   `until_merged_unsatisfiable` are emptied on an own or inherited hold (they
   name other runs). `run_dispatch_hold_set` and
@@ -301,6 +347,188 @@ same tick its predecessor integrates.
   campaign status `awaiting` block attaches it for a readable caller and reads
   `human`/`dispatch_held` for a block waiting on a dispatch or on its
   children; a running stage keeps `in_flight`.
+- **Visibility (#6198, `run_dispatch_hold_redact.go`).** Each render site
+  passes the walked hold through `forViewer(visible)`. An own hold, and an
+  inherited hold whose held run `visible` admits, render byte-for-byte as
+  before; any other inherited hold (a hidden ancestor, or an unknown held run)
+  renders as exactly `{"held":true,"inherited":true}`
+  (`redactedInheritedDispatchHold`, OpenAPI `RunDispatchHoldRedacted`).
+  `forViewer` never returns nil for a non-nil hold, so redaction never drops
+  the hold. The rule is "could this caller GET the ancestor directly"
+  (`requestHoldViewer`): a watch seat needs the EXACT account (an untenanted
+  ancestor is not the seat's) and the seat's repository, as `fenceWatchRun`
+  decides, and a watch subject with no seat sees nothing; every other caller
+  needs `enforceAccount` ownership (`watchRowVisible`) plus the request's
+  repository filter, resolved lazily once per viewer, and a resolution or
+  evaluation fault reads hidden. Surface inventory:
+  - `GET /v0/runs/{run_id}` `dispatch_hold`, the marker's 409
+    `run_dispatch_held` details and message, the hold verb's post-act 200
+    `dispatch_hold`, and the campaign status `awaiting.dispatch_hold`
+    (`campaignItemAwaitingForStatus`, one viewer per request): the request
+    rule above.
+  - Watch status `runs[].dispatch_hold` and `items[].awaiting.dispatch_hold`:
+    the watch composer's `runRowVisible` (the same rule for a seat). The
+    `dispatch_hold_until_merged` `unavailable` entries come from the
+    PROJECTED hold on both watch paths, so a hidden ancestor's unknown target
+    names nothing. A redacted hold is still a hold: the run never reads
+    stranded.
+  - Watch `plan_gate`: presence only. It keeps the UNREDACTED hold to decide
+    suppression and renders no hold field.
+  - Campaign and watch `awaiting`: a redacted hold leaves the classification
+    alone (a `gate_approval` or `in_flight` block keeps its reason, and
+    `plan_gate` stays suppressed); a `dispatch_held` block's `next_step` is
+    the inherited-hold wording, which names no ancestor.
+  - Host dispatcher refusal detail (stored in the heartbeat's `run_refusals`
+    and re-served by the watch status) and the MCP overlay's `next_step`:
+    never name an inherited hold's ancestor, reason or holder, whatever the
+    dispatcher can see; a legacy or unrecognized detail is rendered with the
+    generic inherited wording (`backend/internal/mcpserver/README.md`).
+  - Hold verb refusals render no ancestor hold field, but not every one is
+    confined to the run's own chain: a watch `set` / `renew` consults the
+    run's campaign ancestry (`watchHoldLineage`,
+    `run_dispatch_hold_watch_policy.go`), so its `watch_hold_hotfix_item`
+    refusal returns the `campaign_item_id` of a hotfix item found on an
+    ANCESTOR's campaign link; the `until_merged` `decomposition_child`
+    target refusal's remedy names the target's parent run
+    (`run_dispatch_hold_until_merged.go`). Both are named residuals below.
+    The campaign hotfix's host-dispatch refusal (`campaign_dispatch_hold.go`)
+    names the holding campaign's hotfix item and the refused item under the
+    campaign-account rule, never a run id.
+  - `GET /v0/runs` (the list): no hold read. Run-anchored hold notices: the
+    held run's own chain only.
+  - Watch-set `setter.delay_key` (#6201 C1): outside a campaign it is
+    `lineage:<topmost ancestor run id>`, so an OWN hold of a visible run can
+    name a hidden root. `forViewer` projects it on every hold it passes
+    through (`projectHoldLineage` / `projectHoldSetter`,
+    `run_lineage_redact.go`): an id other than the held run's own is kept
+    only when the request's lineage viewer admits it, else it renders as
+    `[redacted run]`. Every hold render passes the request's viewer (D108
+    R1): GET run, the hold-verb echo, the host-dispatch hold guard, watch
+    status and campaign status, so a visible root reads the same everywhere;
+    a site passing no viewer would keep only the held run's own id (fail
+    closed). The MCP mirror renders the server's projected value.
+  - The operator-typed hold `reason` (D115 H1) and the scope-amendment
+    decision echo (D115 H2: the decision's 200 `reason` / `decision_reason`
+    and the 409 `amendment_lapsed` `details.decision_reason`) are projected
+    through the request viewer's text rule (`projectText`, keyed to the
+    held / amendment run's own id; `projectAmendmentText` for amendments).
+- **Run lineage visibility (#6201).** The run's own lineage links use the
+  same direct-GET rule (`requestRunViewer`, which `requestHoldViewer` wraps,
+  so the two cannot drift):
+  - Lineage projection (`runLineageViewer`, `run_lineage_redact.go`):
+    `parent_run_id` and `decomposed_from` are serialized only when the viewer
+    admits the linked run; a rejected, missing or unreadable target is
+    omitted and flagged `parent_run_id_redacted` / `decomposed_from_redacted`
+    (absent = no link, id = visible link, flag = link outside visibility).
+    A redacted `decomposed_from` also withholds `slice_depends_on` and
+    `lineage_complete`. `include=dispatch_budget` blanks `override_run_id`
+    when it names another run the viewer rejects (status stays exempt). A
+    visibility REJECTION on a successful read answers 200 redacted; an
+    ancestor read ERROR that reaches `include=campaign_link` keeps its
+    fail-closed 503 (C4). The list projects links per row with page
+    membership unchanged (a listed row can be another row's redacted link),
+    one memoized `GetRun` per distinct off-page ancestor. Every `runResponse`
+    site goes through the viewer: GET, the list, and the create / replay,
+    cancel, recover (three), redrive, revive and campaign start-item echoes;
+    `toRunResponse` has exactly one caller. `GET
+    /v0/runs/{run_id}/scope-amendments` replaces every run uuid the viewer
+    rejects in `reason` / `decision_reason` with `[redacted run]` (the
+    recovery reasons embed the parent id); watch status
+    `pending_amendments` and the campaign pending-amendments read (and so
+    campaign status) project `reason` the same way (D108 R3). That text
+    projection is BOUNDED: more than 8 distinct foreign uuids in one text
+    redact them all unread, a response spends at most 32 memo-miss reads on
+    text (ONE viewer per response: watch status shares its viewer across the
+    top-level `pending_amendments` and every campaign's, D108 F6), and one
+    unverifiable id (a run read error, a repository-visibility or role
+    store error, D108 F2, or the spent budget) redacts every foreign uuid of
+    that text. A watch-set `setter.delay_key` is
+    projected ONLY in its `lineage:<root run id>` form, through the
+    request's viewer at every hold render (GET run, the hold verb echo, the
+    host-dispatch hold guard, watch status, campaign status), so a visible
+    root reads the same everywhere; `campaign:<campaign id>` is verbatim and
+    never looked up (D108 R1).
+  - Audit read-time projection (`run_lineage_audit_redact.go`): the non-chain
+    `GET /v0/runs/{run_id}/audit` and every `GET /v0/audit` page (the MCP
+    `recent_audit` read) rewrite response copies, never stored rows.
+    Hidden-id CONFIDENTIALITY is per entry and never page-dependent (D108
+    R2): no hidden id's redaction depends on another row of the page, so a
+    category filter or a page boundary cannot reveal one. RETENTION of a
+    visible non-ancestor run id in prose is budget-dependent (D108 F5): the
+    response shares one text lookup budget (32 memo-miss reads), and once
+    it is spent an unchecked id reads `[redacted run]` (over-redaction);
+    exhaustion always redacts and never reveals. One helper
+    (`resolveLineage`: visible / hidden / deleted / unverifiable) decides
+    every id. A uuid under a lineage key (`parent_run_id`, `decomposed_from`,
+    `decomposed_from_run_id`, root / lineage / ancestor ids, a
+    `lineage:`-form `delay_key`; case-insensitive) is kept only when the
+    viewer admits THAT id, the entry's own run included, so a deleted
+    parent, a grand-ancestor or a root is judged on its own; an exact value
+    becomes `<key>_redacted: true` (`plan_reused_from.parent_run_id` →
+    `parent_run_id_redacted: true`). A uuid in PROSE is kept only when the
+    viewer admits it as a run (the bounded text rule above), so a deleted
+    parent named only in a reason redacts on its own page; a non-run uuid in
+    prose (a stage or concern id) also reads `[redacted run]` there. A
+    BARE uuid value under a free-text key (`reason`, `detail`, `message`,
+    `note`, `error`, `summary`, ...) takes the same value check as prose
+    (D108 F3: a reason that is only a deleted parent's id redacts read
+    alone). Under an identifier key (`stage_id`, `run_id`, `duplicate_of`,
+    `concern_ids`, ...) it is redacted only when it is a hidden ancestor of
+    the entry's run, so consumers still correlate by id. This covers the
+    `plan_reused_from`,
+    `ci_failure_retry_dispatched` and child-cancel rows that copy the parent
+    id onto the child's chain. The fixed envelope
+    `{"redacted":true,"reason":"lineage_unverifiable"}` replaces the payload
+    (whatever it names, a uuid-free one included) when the entry's run
+    cannot be loaded, when the ancestor walk meets any read error but
+    not-found (a deleted ancestor is a terminal hidden link) or still has a
+    frontier at 16 hops, when a lineage-key id is unverifiable, and on an
+    undecodable payload (decoded before any uuid check, so a malformed
+    uuid-free payload too, D108 F4) or a re-marshal failure; never the
+    original. Each
+    distinct entry run costs one `GetRun` per response, shared with the
+    global feed's repository filter.
+  - Host dispatcher `parent_unreadable` (D108 R4): the refusal detail is
+    the code only, never the parent id (the dispatcher may see a parent its
+    readers cannot). The MCP overlay and REST watch status also replace a
+    pre-upgrade dispatcher's detail with the code.
+    Named residuals: `chain=true` (behind `read:audit`, refused to run-bound
+    subjects) and the JSON export `GET /v0/audit/export` stay byte-complete
+    for hash verification; a projected payload no longer hashes to its
+    `entry_hash`. `export.csv` truncates `payload_summary`, so it is not
+    hash-complete either.
+  - Watch stranded `since`: `latestHoldClear` folds an ancestor's
+    `run_dispatch_hold_cleared` rows only when `runRowVisible` admits that
+    ancestor; the walk continues past a hidden one, so a visible
+    grand-ancestor's clear still counts.
+  - Other surfaces carrying lineage, with their disposition:
+    `restartBlocker.parent_run_id` (`restart_blockers.go`, `GET
+    /v0/restart-blockers`): account-filtered on the child, the parent is the
+    actionable `run_children` target; cross-account case is a residual.
+    `merge_candidate_pass.go` `headOfLineWireRefusalBlocker`,
+    `merge_overlap_guard.go` `mergeOverlapBlocker` and `scope_overlap.go`:
+    blocker payloads naming OTHER runs and their `decomposed_from` under
+    their own contracts (withheld from run-bound subjects, operator-gated);
+    unchanged. Consolidate and integrate-wave `not_a_decomposed_parent`
+    refusals (`consolidate.go`) return `details.decomposed_from`, and the
+    `until_merged` `decomposition_child` remedy names the target's parent:
+    residuals (the caller names the run itself, but its parent may still be
+    outside the caller's visibility). The watch-set hotfix refusal
+    above is a residual of the same kind. Watch-status rows carry no lineage
+    field. The run-bound prompt's `decomposed_from_run_id` is the runner's
+    own stage. `campaign_link` names campaign and item ids under the
+    campaign-account rule, never a run id. These residuals are for one
+    operator-filed follow-up (restart blockers, refusal details, the
+    mixed-version guard).
+  - MIXED VERSIONS, a deploy-ordering GATE: an older `fishhawk-mcp` or CLI
+    ignores `*_redacted`, so its lineage-keyed guards (cancel decomposition
+    refusal, unbound-local-child refusal, no-PR implement guard, lineage-lock
+    probe, CLI shared-branch routing) see "no lineage" and open. Before
+    serving tenanted runs from the new server, rebuild `fishhawk-mcp` and the
+    CLI with it (`scripts/dev`), reconnect every MCP session, and confirm the
+    running version with `scripts/dev`'s version check (a version-returning
+    tool call reports the new GitSHA). In the default local deployment the
+    runs and the operator token are untenanted, so no link redacts there.
 - **Untrusted text.** The reason is operator free text. It is rendered only as
   a data field (`details.reason`, `dispatch_hold.reason`); no message and no
   `next_step` embeds it.
@@ -323,6 +551,28 @@ same tick its predecessor integrates.
   pure projection); `TestRunDispatchHoldPG_*` (`run_dispatch_hold_pg_test.go`,
   the real run-row lock); `TestGetRun_DispatchHold` (`runs_get_test.go`);
   `TestCampaignItemAwaiting_DispatchHeld` (`campaign_item_awaiting_test.go`).
+  Visibility (#6198): `TestRunDispatchHoldRedaction_*` and
+  `TestRequestHoldViewer_*` (`run_dispatch_hold_redact_test.go`: one per
+  hidden mode, account, repository, visibility fault, seat account, seat
+  repository, run-bound, plus the visible and own-hold no-over-redaction
+  cases on GET, the marker and the verb); the watch and campaign surfaces in
+  `watch_status_dispatch_hold_redact_test.go` and
+  `campaign_item_awaiting_test.go`; the OpenAPI oneOf in
+  `TestOpenAPI_RunDispatchHoldRedactedShapeDocumented`
+  (`run_dispatch_hold_openapi_test.go`). Carried into #6201:
+  `TestRunDispatchHoldRedaction_VerbSeatPostActUntenantedAncestor` (a seat
+  holding `write:runs` reaches the post-act render),
+  `TestRunDispatchHoldRedaction_RoutedRoleFaultRedacts` (through
+  `s.Handler()` with a session cookie), the strengthened
+  `TestRunDispatchHeldRefusal_ReadBackThroughWatchStatus` and the isolated
+  own-detail arms of `TestObserveHostDispatch_RunDispatchHeldInheritedNextStep`
+  (`backend/internal/mcpserver`). Lineage (#6201): `TestRunLineageRedaction_*`
+  (`run_lineage_redact_test.go`), `TestRunLineageAuditRedaction_*` and
+  `TestOpenAPI_RunLineageRedactionDocumented`
+  (`run_lineage_audit_redact_test.go`),
+  `TestWatchStatusDispatchHoldRedaction_StrandedSinceIgnoresHiddenAncestorClear`
+  and `_OwnHoldDelayKeyHiddenAncestor`, and
+  `TestRunDispatchHoldRedaction_VerbEchoOwnHoldDelayKeyHidden`.
 
 ### Watch-set holds, expiry, renew and supersede (E116.5 / [#5714](https://github.com/kuhlman-labs/fishhawk/issues/5714), ADR-151 D2(a))
 
@@ -458,16 +708,49 @@ INTERNAL categories only.
   `until_merged_satisfied`, superseded), a human clear of one and a supersede
   owe an OPERATOR notice; a human clear and a supersede also owe a WATCH
   notice. Protocol per (act_sequence, recipient), each a
-  `run_dispatch_hold_notice` row: CLAIM (guarded; refused when a sent or
-  exhausted row exists, a claim younger than the 2-minute lease has no
-  outcome, a FAILED attempt is still inside its retry backoff, or 5 attempts
-  were spent), SEND only after a winning claim, OUTCOME (`sent` or `failed`).
-  RETRY SPACING (#5714 concern 0a59b183): a failed attempt n (1-4) admits the
-  next claim only from its claim time + 30 s, 1 m, 2 m or 4 m
-  (`holdNoticeRetryBackoff`), so passes at one instant (the verb, every
-  write-capable walk, the sweep) spend at most one attempt. After 5 claims
-  with no `sent` row the obligation is EXHAUSTED: one `exhausted` row names it
-  and a WARN is logged. CONTENT (#5714
+  `run_dispatch_hold_notice` row, is the SHARED notice-obligation model
+  (`notice_obligation.go`, #6184: its header is the contract): an
+  obligation is OWED, SENT or REFUSED. CLAIM (`noticeClaim`: the attempt is
+  derived under the held run's row lock; refused when the obligation is sent
+  or refused, or before its `retry_at`), SEND only after a winning claim and
+  under the claim's ABSOLUTE lease-derived deadline (`noticeSendDeadline`:
+  stamp + lease - 30 s margin, applied with `context.WithDeadline`, so a pause
+  before the send shortens it and never moves its end; below 10 s left, checked
+  again immediately before the mailbox call, a `failed` `lease_short` row is
+  written instead and the mailbox is not called), OUTCOME (`sent`; `refused` for `message_invalid`, logged at ERROR
+  and never retried; else `failed` with `retry_at`). RETRY SPACING (#5714
+  concern 0a59b183, capped by #6184): a failed attempt n admits the next
+  claim from its claim time + `noticeRetryBackoff(n)` (30 s, 1 m, 2 m, 4 m,
+  8 m, 16 m, then 30 min), an outcome-less claim from its claim time + max(2
+  m lease, that backoff); there is no attempt bound, so a recoverable failure
+  stays owed and is delivered once the mailbox recovers. Passes at one instant
+  (the verb, every write-capable walk, the sweep) spend at most one attempt.
+  A pre-#6184 `exhausted` row reopens the obligation unless its newest failed
+  class is `message_invalid` (D60 Q2); a terminal held run is notified as any
+  other. Every claim and outcome row and the notice detail carry the stable
+  `dedupe_key`. PATHS: the verb and the clearance commit run one inline pass
+  per committed act; a walk-committed release and a walk read finding a due
+  obligation run one detached pass (`holdNoticeDetachedBudget` 30 s; each
+  outcome append has its own `noticeOutcomeTimeout` deadline, so the drain
+  bound is 30 s + 30 s). The sweep marks its context sweep-owned, so a release
+  it commits spawns no detached pass: the tick's fair scheduler
+  (`scheduleNotices`, 100 fresh + 100 retry shares, 200 per tick, 45 s wall
+  budget after discovery) delivers it, and a failed pre-read or claim append
+  parks the obligation in the sweep's in-memory park cache (kept while its
+  run's evaluation or read fails). A deadline derived from the rows (a
+  durable backoff, an outcome-less claim) never passes the earliest instant
+  the obligation could become due. A failure-ladder park (30 s doubling to
+  30 min) is independent of that instant; it is overridden only when a tick
+  reads a newer row of the obligation (discovery or the settle read), and
+  the durable state then decides. A run cached past such a row waits at most
+  the park's due, bounded by the 30-minute cap. Every obligation read also returns the newest `exhausted`
+  and `failed` rows outside its 32-row window, so bounded and full reads fold
+  the legacy rule the same. RESIDUALS: the lease is
+  stamp-relative on the claimant's clock, so a replica whose clock leads by
+  more than the 30 s margin can claim while a send is in flight; under an
+  RLS-enforced runtime role the guarded appends and `Mailbox.Send` set no
+  tenant GUC, so tenanted delivery fails and the obligation stays owed (H2,
+  #6191). CONTENT (#5714
   Q3): the operator notice is run-anchored (the crew schema admits only a run
   anchor for the `operator` recipient, and a run-bound reader of the held run
   can read that lane), so it carries the act's REASON INLINE (`GET
@@ -547,11 +830,13 @@ INTERNAL categories only.
 - **Known limits.** Delivery of notices and escalations is AT-LEAST-ONCE, not
   exactly-once: `Mailbox.Send` owns its own transaction, so a crash after a
   committed send and before its outcome row re-sends once the 2-minute lease
-  passes (#5714 Q4). The retry spacing bounds how fast the 5 attempts can be
-  spent, not how long a send may stay down: a mailbox failure lasting past
-  about 7.5 minutes (30 s + 1 m + 2 m + 4 m after the first failure) still
-  records the obligation `exhausted` (approver-accepted, #5714 Q4/Q5); the
-  `exhausted` row and the WARN are its surfaced state. The escalation guarantee is AT MOST ONE escalation per
+  passes (#5714 Q4). A NOTICE has no attempt bound (#6184): a mailbox outage
+  of any length leaves it owed, retried at most once per 30 minutes, and it is
+  delivered after recovery within its next due plus the sweep's fairness
+  bound. A DELAY ESCALATION keeps the 5-attempt bound until #6190: a mailbox
+  failure lasting past about 7.5 minutes (30 s + 1 m + 2 m + 4 m after the
+  first failure) still records its multiple `exhausted` (approver-accepted,
+  #5714 Q4/Q5). The escalation guarantee is AT MOST ONE escalation per
   (key, multiple) under IN-ORDER audit commits. Otherwise it is at most 1 +
   the number of times the anchor moves to a lower sequence (#5714 Q2,
   operator ruling): audit sequences are allocated at insert and transactions
@@ -736,20 +1021,20 @@ record the runner's `head_moved` not_executed.
   `TestHostDispatch_UnreadableTriggerRoutesAsImplement`).
 - **Malformed trigger (R6).** A malformed or half-populated newest trigger
   reads as no live pass, matching `resolveMergeCandidateVerifyTrigger`, so
-  the marker admits and the prompt serves no pass, as before. A dispatch
-  never loops on a 500.
+  the marker admits and the prompt serves no pass, as before. A manual caller
+  stops on a 500. The slot waiter handles transient responses as above.
 - **FailStage walk residual (R5).** `run.FailStage` walks
   `awaiting_host_dispatch → dispatched → running → failed`. When a step of
   that walk fails after the not_executed row landed (`before_restore_failed`),
   the trigger is consumed and the stage is left EXACTLY where the walk
   stopped (`running` or `dispatched`; a `pending` stage stays `pending`) with
-  no runner. Recover it with `fishhawk_reap_stage` (`POST
+  no runner. Confirm abandonment as above before considering `fishhawk_reap_stage` (`POST
   /v0/runs/{run_id}/stages/{stage_id}/reap-failure`); a stage left
   `dispatched` is also failed by the dispatch watchdog when
   `--enable-dispatch-watchdog` is set. The WARN names both.
-- **Dispatched arm (R3).** The idempotent `dispatched` arm is untouched: a
-  spawn attempt exists, and a dead runner's re-spawn still fetches the stale
-  pass. Its guard remains the runner's `head_moved` not_executed. Follow-up
+- **Dispatched arm (R3).** The `dispatched` arm grants no new launch. An
+  independently authorized stale recovery can still fetch the stale pass.
+  Its guard remains the runner's `head_moved` not_executed. Follow-up
   [#5164](https://github.com/kuhlman-labs/fishhawk/issues/5164).
 - **Tests** (`host_dispatch_test.go`, fake-backed over `newSupFixture`):
   `TestHostDispatch_SupersededMergeCandidatePass_RefusesAndSettles`,
@@ -774,9 +1059,10 @@ consults the same read-only predicate Advance uses
 `decideFanInAcceptance` with Advance) and refuses a held stage
 (`refuseFanInVerifyPending`).
 
-- **Placement.** The `pending` arm of an ACCEPTANCE stage only, after the state
-  switch and BEFORE the #4811 superseded-pass refusal, the host memory hold,
-  the campaign dispatch hold and the CAS / slot admission. It reuses the
+- **Placement.** Check pending acceptance and, during first-round recovery
+  (#5920), also `awaiting_host_dispatch`. Check under the acceptance admission
+  lock after the state switch and before the #4811 superseded-pass refusal,
+  host memory hold, campaign dispatch hold and CAS / slot admission. It reuses the
   post-deploy hold's stage list when that block ran (one read otherwise; a
   read error answers 500 `dependency_check_failed`). A child run is never
   held and costs no read.
@@ -790,14 +1076,11 @@ consults the same read-only predicate Advance uses
   implement state (below).
 - **Read-only (R7).** The refusal appends NO audit row, performs NO CAS,
   queues NO `Orchestrator.Advance` and fires NO `DispatchConsolidatedReview`.
-  Its only reads are the stage list, the children read and the hook's
-  read-only forge compare, which runs synchronously under the per-stage
-  admission lock (the #4080 guard's posture). Two concurrent refusals are two
-  identical reads that change nothing, so they need no bound. Release is owned
-  by the event-driven paths: the children settle and Advance starts the
-  `fan_in` pass through the D5 hold; the pass's `merge_candidate_verified`
-  report runs the post-verify Advance, which releases the hold. The #4811
-  superseded-pass `postUnlock` Advance is unrelated and unchanged.
+  The checks read the current stage layout, parent and children, audit history
+  and live forge comparison. The initial #4785 hold releases on a settled
+  verdict, including the first failure. A recovery can hold beyond settlement
+  until the first review starts. See [acceptance admission](acceptance.md).
+  The #4811 superseded-pass `postUnlock` Advance is unchanged.
 - **Fail-closed reads (approval condition C5).** With the Orchestrator wired, a
   children-read (`ListRuns`) error or a hook error answers 500
   `dependency_check_failed` and mutates nothing. The hook-error message names
@@ -816,39 +1099,33 @@ consults the same read-only predicate Advance uses
   `backend/internal/orchestrator/README.md` § "Consolidation before
   acceptance"):
   1. *Implement re-opened* (`pending` or `awaiting_host_dispatch`): the
-     verify-only pass is queued. Dispatch the IMPLEMENT stage
+     verify-only pass or repair is queued. Dispatch the IMPLEMENT stage
      (`fishhawk_dispatch_stage`), not acceptance. *Implement `dispatched` or
      `running`*: the pass is running; wait for its report.
-  2. *No pass in flight* (implement settled, no trigger row for the head): run
-     `fishhawk_rebase_run_branch` with `confirm: true` on the up-to-date
-     consolidated branch; its already-up-to-date arm classifies the head
-     `fan_in` and starts the pass directly, re-opening implement. The
-     non-mutating alternative is `fishhawk_rerun_review`, whose first
-     consolidated round runs the D5 hold that starts the `fan_in` pass. If the
-     rebase verb instead merged an advanced base and the queue answered
-     `not_queued`, use `fishhawk_rerun_review` (the D5 hold forces cause
-     `fan_in`). Cancel with `fishhawk_cancel_run` only where `rerun_review` is
-     ineligible (`firstRoundIneligibleSlug`: gating reviewer authority, no
-     agent reviewers, no PR).
-  3. *A persistent hook or compare error* (500): fix the forge cause the error
-     names (GitHub App installation, permissions, repository access). On an
-     unverified head, then re-drive as in (2). On a head whose verify already
-     settled, dispatch the pending acceptance stage
-     (`fishhawk_dispatch_stage`): once the hook reads settled the marker admits
-     `pending` and the admission walk short-circuits. Cancel only where the
-     hook can never read settled.
+  2. *Unverified head or missing first review after a pass or runner-gated
+     repair.* With a declared verify command, use plain
+     confirmed `fishhawk_rebase_run_branch`. For eligible advisory reviewers
+     `fishhawk_rerun_review` can also request the first round. D5 can start a
+     direct fan-in pass on an unverified head. Wait for that pass if it starts.
+     On another failure choose a reasoned, confirmed `rerun_failed_verify` for
+     infrastructure or a [bounded operator repair](#first-round-operator-repair-5920)
+     for a real defect. No automation infers which applies.
+  3. *Persistent dependency error* (500). Restore the missing read or forge
+     access and retry. If reviewers are configured but unavailable, restore
+     the reviewer backend and retry, or cancel the run.
   4. *`consolidated_pr_not_opened`*: the open is retried only by Advance, and
      both `fishhawk_rebase_run_branch` and `fishhawk_rerun_review` need the PR.
      Fix the cause the Advance error names (`open consolidated pr`:
      installation id, App permission, default-branch read); if the open keeps
      failing, cancel with `fishhawk_cancel_run` and start a fresh run.
-- **The `awaiting_host_dispatch` carve-out (R1).** An `awaiting_host_dispatch`
-  acceptance is admitted without consulting the hook: Advance parks it there
-  only after the hold released, and the operator re-open path that could leave
-  a held parent there is blocked upstream, because `run.FixupStage`'s
-  `TolerateUndispatchedAcceptance` admits past a `pending` acceptance only.
-  Dispatching acceptance therefore stays the recovery for a parent already past
-  the hold (run 819c130f). The idempotent `dispatched` arm is untouched.
+- **The `awaiting_host_dispatch` carve-out (#4846 R1).** An ordinary park
+  retains its earlier admission, including the PR-less park in run 819c130f.
+  Reopening implement before first review invalidates that assumption.
+  During evidenced recovery both the marker and the admission walk recheck
+  the hold on either dispatchable state. The first `implement_review_started`
+  on the parent ends this extra hold permanently, even if the head later moves.
+  A rerun request alone starts nothing. A verified release with no declared
+  agent reviewers needs no start. The idempotent dispatched arm is unchanged.
 - **No Orchestrator wired.** The marker reads the children (Limit 1) and, for a
   decomposed parent, WARN-logs `host-dispatch: decomposed parent acceptance
   admitted with no fan-in verify hold: no orchestrator wired` with `run_id`,
@@ -886,9 +1163,9 @@ precedent on a different surface.
 
 - **Authority**: the parent's approved plan, loaded via `loadApprovedPlanForRun(*decomposed_from)` — the parent OWNS the plan stage, so the walk resolves on its first hop. Siblings are enumerated with the paged `listDecomposedSiblings` (mandatory explicit page size: `postgresRepo.ListRuns` rejects `Limit<=0`), mirroring `listAllDecomposedChildren`.
 - **The absent / errored / unmet partition** (`resolveSliceDependencies`): an ABSENT input is NOT a violation — admit and log (not a fan-out child, plan resolves nil / no decomposition, or `slice_index` out of range, the same defensive degrade `matchDecomposedSubPlan` takes; the prompt-fetch path stays the fail-closed authority for a slice/plan mismatch via `409 decomposed_scope_unresolved`). An ERRORED read is retryable — `500 dependency_check_failed`, never a silent admit. Only a positively-UNMET dependency refuses. Refusing on absence instead would wedge every legitimate dispatch behind an unresolvable plan — a strictly worse failure than the operator error being guarded.
-- **Ordering relative to the CAS**: wired into `handleHostDispatchStage` AFTER the runner_kind/executor eligibility checks and BEFORE the state switch/CAS, inside the already-held stage-admission lock. A refusal commits NO state and the stage stays parked at `awaiting_host_dispatch` (pinned by the committed-state handler assertion — error identity alone is insufficient, since a guard placed after the CAS would 409 with the stage already flipped). Because it precedes the `switch stage.State`, it also runs AHEAD of the idempotent already-`dispatched` no-op branch: a fan-out child already `dispatched` whose dependency has since regressed out of `succeeded` (a revived/re-opened sibling) is refused `409 dependency_not_satisfied` on re-dispatch rather than returning the `200 {transitioned:false}` dead-runner no-op — wave order is re-validated on the re-dispatch path, and the `dispatched` state is left unchanged (pinned by `TestHostDispatch_DecompositionAlreadyDispatched_RegressedDependency_Refuses`).
+- **Ordering relative to the CAS**: wired into `handleHostDispatchStage` AFTER the runner_kind/executor eligibility checks and BEFORE the state switch/CAS, inside the already-held stage-admission lock. A refusal commits NO state and the stage stays parked at `awaiting_host_dispatch` (pinned by the committed-state handler assertion — error identity alone is insufficient, since a guard placed after the CAS would 409 with the stage already flipped). Because it precedes the `switch stage.State`, it also runs AHEAD of the idempotent already-`dispatched` no-op branch: a fan-out child already `dispatched` whose dependency has since regressed out of `succeeded` (a revived/re-opened sibling) is refused `409 dependency_not_satisfied` before the `200 {transitioned:false}` response, and the `dispatched` state is left unchanged (pinned by `TestHostDispatch_DecompositionAlreadyDispatched_RegressedDependency_Refuses`).
 - **The deliberate no-N+1 split**: `slice_index` is a pure row projection surfaced by `toRunResponse` (so it rides both `GET /v0/runs/{id}` and the list endpoint), while `slice_depends_on` is resolved by `handleGetRun` ONLY (the single-run read, best-effort like Concerns/Delegation) — the list endpoint never pays the per-row plan load.
-- **Atomicity of the predicate vs the CAS (#2586)**: the guard's `ListRuns` sibling snapshot is NOT atomic with the caller's stage CAS, and NO lock spans the two rows — the guard reads sibling RUN rows while the caller writes this child's STAGE row, and the held stage-admission lock is keyed to the stage and serializes no sibling-run write. The window is real. What makes it safe is run-state MONOTONICITY, not serialization: run state `succeeded` is **absorbing** — `runs.state` is written by exactly one query (`UpdateRunState`) reached by exactly two repository methods, each inside a `SELECT … FOR UPDATE` transaction (`TransitionRun`, gated by `ValidRunTransition`, which refuses any terminal `from`; `RetryRun`, gated by `ValidRunRetryTransition`, which admits only `failed → running`), `ReviveRun` refuses a non-failed run outright, and there is no run-deletion path. Enumerated window directions: a dependency **reaching** `succeeded`, or a dependency slice gaining a freshly-minted (`pending`) sibling, leaves the guard deciding on a stale snapshot and **refusing** — fail closed, a spurious 409 the operator clears by re-dispatching; a dependency **leaving** `succeeded` would admit out of wave order and is the dangerous direction, unreachable precisely because `succeeded` is absorbing. Because enforcement is repository-layer under a row lock rather than an in-process mutex, this argument survives multiple `fishhawkd` replicas — unlike the #1936 stage-admission fence, whose residual is single-process by construction. **Scope**: this covers SIBLING-RUN-STATE staleness only. NOT covered — the dependency SET is read from the parent's approved plan, so a parent plan revised between that read and the CAS can change `depends_on` and leave the guard deciding against a stale dependency set; the absorbing-succeeded argument constrains run STATE, not plan CONTENT. That plan-revision window is an operator-level anomaly rather than a caller-drivable race, and it is untested and unfixed here.
+- **Atomicity of the predicate vs the CAS (#2586)**: the guard's `ListRuns` sibling snapshot is NOT atomic with the caller's stage CAS, and NO lock spans the two rows — the guard reads sibling RUN rows while the caller writes this child's STAGE row, and the held stage-admission lock is keyed to the stage and serializes no sibling-run write. The window is real. What makes it safe is run-state MONOTONICITY, not serialization: run state `succeeded` is **absorbing** — all three transition families guard `UpdateRunState` under `SELECT … FOR UPDATE`. `ValidRunTransition` refuses moves out of terminal states. `RetryRun` and `RedriveChildTx` share `ValidRunRetryTransition` for `failed → running` only. `ReviveRunOnReopen` uses `ValidRunReopenTransition` for `cancelled → running` only. `ReviveRun` refuses a non-failed run outright, and there is no run-deletion path. Enumerated window directions: a dependency **reaching** `succeeded`, or a dependency slice gaining a freshly-minted (`pending`) sibling, leaves the guard deciding on a stale snapshot and **refusing** — fail closed, a spurious 409 the operator clears by re-dispatching; a dependency **leaving** `succeeded` would admit out of wave order and is the dangerous direction, unreachable precisely because `succeeded` is absorbing. Because enforcement is repository-layer under a row lock rather than an in-process mutex, this argument survives multiple `fishhawkd` replicas — unlike the #1936 stage-admission fence, whose residual is single-process by construction. **Scope**: this covers SIBLING-RUN-STATE staleness only. NOT covered — the dependency SET is read from the parent's approved plan, so a parent plan revised between that read and the CAS can change `depends_on` and leave the guard deciding against a stale dependency set; the absorbing-succeeded argument constrains run STATE, not plan CONTENT. That plan-revision window is an operator-level anomaly rather than a caller-drivable race, and it is untested and unfixed here.
 - **What the concurrency test does and does not pin (#2586)**: `TestHostDispatch_ConcurrentDecomposedDispatch_AdmitsExactlyOne` fires 8 concurrent host-dispatch POSTs at one fan-out child stage and asserts exactly one `transitioned:true`, with the rest 200-idempotent or 409 and the stage settled at `dispatched`. That pins **the stage CAS admits one dispatcher** — and nothing more. Deleting the `LockStageAdmission` acquisition was run as a counterfactual and the test still PASSES without `-race` (under `-race` the deletion fails, but on an unsynchronized counter in the `guardCountingRepo` test fake, not on a second transition). So no admission-lock serialization claim is made from it; the #1936 fence's own contract is pinned separately by `TestHostDispatch_AdmissionWalkInFlight_MarkerBlocksThen409`.
 
 Tests: `decomposition_dispatch_guard_test.go` (one case per branch, plus the three window directions — `TestGuard_Window_DependencyReachesSucceeded_StillRefuses`, `TestGuard_Window_DependencySiblingMintedLate_StillRefuses`, `TestGuard_Window_DependencyLeavesSucceeded_AdmitsOnSnapshot` — driven through a deterministic `onListRuns` hook rather than sleep-based racing), `host_dispatch_test.go` (the handler refusal/admit + committed-state, `TestHostDispatch_ConcurrentDecomposedDispatch_AdmitsExactlyOne`, and the pgtest-backed cross-layer round trip whose step (c) asserts a satisfied dependency cannot be falsified after the fact), `runs_get_test.go` / `runs_list_test.go` (the run-row surface + the no-N+1 pin). The absorbing-succeeded premise itself is pinned in the run package by `TestRunSucceededIsAbsorbing` and `TestPostgres_SucceededRunNeverLeavesSucceeded`.
@@ -932,7 +1209,7 @@ nothing.
   refusal still decides first when a dependency has not succeeded (a
   wave-order violation must never be reported as an integration wait, since
   waiting would never clear it). `base_branch` also rides the idempotent
-  already-`dispatched` arm, because that caller re-spawns.
+  already-`dispatched` arm for a waiter independently recovering its own lost admission.
 - **Absent vs errored**, the same partition the wave-order guard uses: a
   non-fan-out run, an empty `depends_on`, or an unresolvable parent plan are
   ABSENT — admit with no `base_branch`, i.e. byte-identical to pre-#2363
@@ -976,7 +1253,7 @@ decode and the `wave_not_integrated` annotation).
 
 - **What.** `promptResponse.fixup_policy_increment` (`prompt.go`) is set ONLY on a decomposed PARENT's fix-up serve — the runner-facing dispatch and the SPA preview — and is the parent analogue of [#765](https://github.com/kuhlman-labs/fishhawk/issues/765)'s per-child increment base. A parent fix-up commits onto the consolidated head, which already carries every slice's fan-in commit, so a policy diff measured against the base branch counts the WHOLE fan-out and fails `max_files_changed` on an over-cap decomposed change however small the fix-up is.
 - **One predicate.** The flag and `fixup_branch`'s consolidated branch both derive from `isDecomposedParentRun`, so they cannot disagree. A verify-only merge-candidate pass, an ordinary implement dispatch, an ordinary run's fix-up and a decomposed CHILD's fix-up never carry it; a probe error omits it (today's cumulative diff).
-- **Effect.** The runner measures both `git_diff` emitters against the consolidated tip it fetched for the pass (`runner/cmd/fishhawk-runner/README.md` § "Decomposed-parent fix-up policy increment"), so the in-band constraint check and `reEvaluatePolicy` — which reads the bundle's LAST `git_diff` — see only the increment, with no backend policy change. The backend keeps re-evaluating the runner-reported diff, exactly as for #765's child increments; a runner predating the field ignores it and keeps the cumulative diff. Fix-up re-reviews are unaffected: they source their diff from `ComparePatch(base, pushedHead)`, not the bundle. `prompt_fixup_increment_test.go` pins the serve and, through the trace-upload path, the persisted policy result.
+- **Effect.** The runner measures both `git_diff` emitters against the consolidated tip it fetched for the pass (`runner/cmd/fishhawk-runner/README.md` § "Decomposed-parent fix-up policy increment"), so the in-band constraint check and `reEvaluatePolicy` — which reads the bundle's LAST `git_diff` — see only the increment, with no backend policy change. The backend keeps re-evaluating the runner-reported diff, exactly as for #765's child increments; a runner predating the field ignores it and keeps the cumulative diff. Reviewers still see a forge comparison. The first consolidated review covers the default base through the pushed head, and a later fix-up review covers the repair delta. `prompt_fixup_increment_test.go` pins the serve and, through the trace-upload path, the persisted policy result.
 
 ## Plan-revision dispatch signal (#4867)
 
@@ -987,10 +1264,10 @@ decode and the `wave_not_integrated` annotation).
 
 ### Decomposed-parent fix-up scope union (#4338)
 
-- **What.** `parent_fixup_scope.go::decomposedParentFixupScope` widens a decomposed PARENT's fix-up `scope_files` on BOTH prompt surfaces (`handleGetStagePrompt`, `handleGetStagePromptRender`), called in the fix-up block just before `effectiveFixupScope`. The parent's own sources are its plan's TOP-LEVEL `scope.files`, its flat `add_scope_files` and its own stage's amendments, so a fix-up editing a path a SLICE owned or was granted was drift-excluded and failed category B (run af08d34e / #4250). The union adds: every sub_plan's declared scope (`scopeFilesFromApprovedPlanFull`, operations preserved); every slice's `add_scope_files_to_slice` paths (`parentSliceGrantPaths`, read from the parent's plan-stage approval behind the #2598 wall, flattened in ascending slice-index order so the served order never follows Go map order); and every child's APPROVED mid-stage amendment with its operation preserved (`childApprovedAmendmentEntries`, the operation-preserving projection of the #2820 walk). The gate-time `remove_scope_files` is then subtracted AGAIN, because the sub_plan union can re-introduce a removed path and a removal must win exactly as it does in each child's slice scope. `effectiveFixupScope`'s coupled `*_test.go`, `allow_create` and stage-amendment folds run over the union.
+- **What.** `parent_fixup_scope.go::decomposedParentFixupScope` widens a decomposed PARENT's fix-up `scope_files` on BOTH prompt surfaces (`handleGetStagePrompt`, `handleGetStagePromptRender`), called in the fix-up block just before `effectiveFixupScope`. The parent's own sources are its plan's TOP-LEVEL `scope.files`, its flat `add_scope_files` and its own stage's amendments, so a fix-up editing a path a SLICE owned or was granted was drift-excluded and failed category B (run af08d34e / #4250). The union adds: every sub_plan's declared scope (`scopeFilesFromApprovedPlanFull`, operations preserved); every slice's `add_scope_files_to_slice` paths (`parentSliceGrantRecords`, read STRICTLY from the parent's plan-stage approval behind the #2598 wall, flattened in ascending slice-index order so the served order never follows Go map order); and every child's APPROVED mid-stage amendment with its operation preserved (`childApprovedAmendmentEntries`, the operation-preserving projection of the #2820 walk). The gate-time `remove_scope_files` is then subtracted AGAIN, because the sub_plan union can re-introduce a removed path and a removal must win exactly as it does in each child's slice scope. `effectiveFixupScope`'s coupled `*_test.go`, `allow_create` and stage-amendment folds run over the union.
 - **Why `modify` is the right operation for a slice grant.** On the consolidated branch the slice's commit has already made the granted path TRACKED, so the runner's #818 untracked-path (created-out-of-scope) gate does not apply to it, and drift exclusion is decided by path membership in `cfg.scopeFiles` alone, never by the declared operation.
 - **One predicate.** Gated on `isDecomposedParentRun`, the same predicate behind `fixupBranchForRun`'s consolidated branch and the `fixup_policy_increment` flag (#4391). A non-fix-up parent dispatch, a merge-candidate verify-only pass (no fix-up block), an ordinary run and a decomposed CHILD keep today's `scope_files` byte-for-byte; a child's slice narrowing and single-owner-file property are untouched.
-- **Degrade: fail toward today.** A children-probe error reads the predicate false and serves today's narrower scope; a per-child amendment list error makes only that child contribute nothing. An empty scope or a missing plan stays unchanged (the runner's `git add -A` fallback). Refusing the prompt would block every parent fix-up on a transient read error.
+- **Degrade: fail toward today.** A children-probe error reads the predicate false and serves today's narrower scope; a per-child amendment list error makes only that child contribute nothing. An empty scope or a missing plan stays unchanged (the runner's `git add -A` fallback). Refusing the prompt would block every parent fix-up on a transient read error. The slice-grant read is the exception: it is strict (#6192 D96, § "Watch clearance effective scope"), because a failed stage lookup would widen the union.
 - **No runner or backend-policy change.** The runner's `cfg.scopeFiles` has a single writer: the served `scope_files` plus `refreshScopeAmendments` over the run's OWN amendments (which never sees a child's). `reEvaluatePolicy` and the plan-gate scope precheck evaluate `forbidden_paths`, `allowed_paths`, `max_files_changed` and `agent_instruction_paths` against the diff or plan, never `scope.files` membership.
 - **`max_files_changed` stays bounded.** The approval gate already counted every slice grant (`checkPlanScopeCap`, with `effectiveScopePathSet` folding a prior approval's per-slice paths), and on a parent fix-up the cap measures the fix-up's own increment (#4391), so widening the permission set cannot let a pass exceed it; `forbidden_paths` and `agent_instruction_paths` still run on the real diff. The conflict-resolution pass is authorized by its conflicted-path set, not `scope_files`.
 - **Review baseline.** The sub_plan and slice-grant channels come from `decomposedParentScopeChannels`, the same resolver the parent's implement-review baseline reads, so serve and review cannot disagree on them: § "Decomposed-parent review scope baseline (#4425)" below.
@@ -998,13 +1275,37 @@ decode and the `wave_not_integrated` annotation).
 
 ### Decomposed-parent review scope baseline (#4425)
 
-- **What.** A decomposed parent's implement review — the first consolidated round and every fix-up re-review — reads a diff carrying every slice's commit, but its baseline was only the plan's top-level `scope.files` plus the flat approval adds. An edit to a sub_plan-only path or a slice-granted path (both admitted by the #4338 serve) read as scope drift under criterion 4 and as an `unexplained by provenance` residual. `parent_fixup_scope.go::parentFanOutScopeForReview` projects the fan-out for the review: sub_plan-only paths (operation preserved, Detail naming the first declaring sub_plan) then slice grants (`modify`, Detail naming the slice), skipping top-level plan paths and flat approval adds, deduped first-wins.
+- **What.** A decomposed parent's first consolidated review covers every slice. Later fix-up deltas can touch any of those paths. The old baseline used only the plan's top-level `scope.files` plus the flat approval adds. An edit to a sub_plan-only path or a slice-granted path (both admitted by the #4338 serve) read as scope drift under criterion 4 and as an `unexplained by provenance` residual. `parent_fixup_scope.go::parentFanOutScopeForReview` projects the fan-out for the review: sub_plan-only paths (operation preserved, Detail naming the first declaring sub_plan) then slice grants (`modify`, Detail naming the slice), skipping top-level plan paths and flat approval adds, deduped first-wins.
 - **One resolver, two consumers.** `decomposedParentScopeChannels` owns the two plan/approval channels (the indexed full-plan walk `subPlanScopeChannel`, which applies `scopeFilesFromApprovedPlanFull`'s first-seen rule and records each path's first sub_plan in the same walk, and `parentSliceGrantRecords`, whose path projection `parentSliceGrantPaths` keeps its order and dedup). It is gated on `isDecomposedParentRun` and subtracts the gate-time `remove_scope_files` from both channels, so a removal wins on the review side too (the serve keeps its trailing re-subtraction for the top-level and child-amendment entries). The child-amendment channel keeps its own shared walk (`childApprovedAmendmentRecords`).
 - **Where the paths land.** `runImplementReviewsForTree` appends the fan-out paths to `trig.AmendedScopeFiles` (`appendFanOutPaths`), so they render in the 'Scope amended at approval' section criterion 4 reads, and threads them into `scopeProvenanceForReview`, which folds them under `parent-sub-plan-scope` / `parent-slice-add-scope-files` with a per-path Detail. The fold order mirrors the serve: plan, the flat approval adds (`approval-add-scope-files`, as `modify`), `scope-amendment`, then the fan-out, then `child-scope-amendment` and the fix-up folds. The declared operation rides into the coupled-test fold, so a sub_plan `delete` yields no `*_test.go` sibling — unless a flat add already declared the path `modify`, exactly as on the serve side.
 - **Deliberate #1407 omission.** The operator-scope-undelivered union reads the UNWIDENED approval list (`approvalScopeAdds`): a fan-out path is a slice's permission, not a work-order on the parent (the #2820 precedent), so an untouched sub_plan path or slice grant never surfaces as an undelivered operator path.
 - **Degrade: fail toward today.** A children-probe error reads the predicate false and the review keeps today's narrower baseline (the false drift can reappear on a transient error); it never blocks review dispatch. An ordinary run and a decomposed CHILD are untouched — a child keeps exactly its own slice grant through `resolveApprovalSliceAddScopeFiles`.
 - **Prompt README follow-up.** `backend/internal/prompt/README.md` is deliberately NOT edited here (that path triggers `scripts/check-review-prompt-eval`, and `backend/internal/prompt/` is frozen until 2026-11-01). Its fold-source list does not yet name `parent-sub-plan-scope` / `parent-slice-add-scope-files`, and its line-415 sentence calling `child-scope-amendment` "the only channel that populates `GateScopeFold.Detail`" is now false (both parent channels populate it): operator follow-up.
 - **Tests.** `parent_review_scope_test.go` drives the real `runImplementReviews` builder over the #4338 fixture with `DeclaredFiles` taken from the SERVED scope (no-drift on a fix-up re-review and on the first consolidated round, serve/review set parity, removal-wins, ordinary/child unchanged, the #1407 omission); `trace_test.go::TestScopeProvenanceForReview_ParentFanOutFold` pins labels, Detail, operation-driven siblings and the residual; `parent_fixup_scope_test.go` pins the projection and the indexed walk.
+
+## Watch clearance effective scope (`scope_overlap.go::clearanceResolveScope`, [#6192](https://github.com/kuhlman-labs/fishhawk/issues/6192))
+
+- **What.** `clearanceResolveScope` is the strict effective scope both watch-clearance consumers read: the clearance's pair classification (`watch_overlap.go::watchClearancePairs`, for the subject and every peer) and the watch-status `cross_campaign_overlap` section (`watch_status_overlap.go`, over the confined reader: `endpoints.md` § "Cross-campaign overlap"). It is a read-only COPY of the implement stage's scope composition above over the run's whole lifetime. Contract (coordinator D77): the resolver may report a lifetime superset of served scope; it is never narrower. Where it cannot mirror implement exactly it returns unknown evidence, never a narrower set (D75). An unknown run is never clear and never in a pair, and a superset-only path (resolved, but not served on the current dispatch) still pairs, never clears.
+- **Composition, in order.**
+  1. Plan: `clearanceLoadApprovedPlanForRun`, the `ParentRunID` walk, each hop admitted by `clearanceInheritedRun` (below).
+  2. Approval channels: ONE strict `approval_submitted` read (`clearanceLoadApprovalScope`, newest first; each channel takes the first `approve` entry carrying it whose stage is verified as the plan stage, the per-channel rule of the `loadApproval*` readers). A channel the run leaves empty falls back to its parent (`DecomposedFrom`, else `ParentRunID`), read only after `clearanceInheritedRun` admits it: `add_scope_files` and `remove_scope_files` for every run, `add_scope_files_to_slice` and `move_scope_files_to_slice` only for a slice child (`DecomposedFrom` and `SliceIndex` set), as the `resolveApproval*` walks do.
+  3. Base: a decomposed child under implement's narrowing predicate (`DecomposedFrom` and either `SliceIndex` or a decomposed plan) takes its slice (`clearanceSliceFiles`: the moved-away paths are dropped BEFORE the slice's coupled `*_test.go` fold, as `resolveDecomposedScopeFiles` does). Any other run takes the full plan union, top-level plus every sub_plan: a deliberate superset covering the recovery-child and decomposed-parent fix-up shapes.
+  4. Pre: the base plus the flat add, the slice's grant, the paths the slice gained by a move and, for a fan-out parent, every slice's grant (ascending numeric key, #4338).
+  5. Removal: `remove_scope_files` is subtracted under `subtractScopePaths`' would-empty guard, judged on the amendment-free set implement's guard sees: a slice child's pre, and for every other run the plan's top-level scope plus the flat add (`prompt.go`'s `approval-remove-scope-files` subtraction, which every non-slice pass runs, including those that skip `decomposedParentFixupScope`: a merge-candidate verify, a conflict resolution and the `split_proposal` backstop). A removal that would empty that set keeps every path.
+  6. Lifetime re-folds, AFTER the subtraction (a fix-up serves an amended path the gate removed, through `effectiveFixupScope` and the runner's `refreshScopeAmendments`): every stage's APPROVED amendments (`clearanceRunAmendments`), the union of every `stage_fixup_triggered` `allow_create` on the run's own chain (`clearanceLoadFixupAllowCreate`) and, for a fan-out parent, every child's APPROVED amendments (`clearanceChildAmendments`, the strict twin of `childApprovedAmendmentEntries`).
+  7. The final coupled `*_test.go` sibling fold (#1214). It is operation-insensitive: a path any channel declares create or modify derives its sibling even when another channel declared it delete or rename (a sub_plan delete plus a flat add, a stage-1 delete plus a stage-2 modify, an amendment re-fold); an own amendment counts as modify because the fix-up re-folds it through `foldScopePaths`.
+- **Superset argument.** For every implement stage, served = guard(base + adds + that stage's amendments) plus the fix-up folds. Every base is inside the full union or the slice; the resolver's guard fires whenever implement's does (a stage's amendments only make implement's guard fire less); and every amendment, `allow_create` path and child amendment is folded after the subtraction. So each served set is inside the resolved one. The lifetime widenings (the full-plan union for a non-slice run, every stage's amendments, every `allow_create` entry, a fan-out parent's grants and child amendments, the final sibling fold) mean more code pairs: a run planning `foo.go` now pairs with one planning `foo_test.go`.
+- **Visibility.** Every inherited or child read goes through `clearanceInheritedRun(origin, id)`, judged against the ORIGIN run on every hop and for every child: `GetRun`, then refuse a nil row, a row `overlapSameTenant` rejects, or a row in another repository (`errClearanceScopeUnresolved`), so a foreign parent's stages, plan and approval and a foreign child's amendments are never read. `overlapSameTenant` admits an untenanted row, so an untenanted parent in the same repository IS read (D75 item 11): the widening is conservative for clearance. This is not the watch seat's rule: on a seat's watch-status read the confined reader's `GetRun` applies `accountVisible`, an EXACT account match for a seat, and refuses an untenanted parent before `clearanceInheritedRun` is reached. A `GetRun` error is returned wrapped (`scope_read_failed`, or `scope_unresolved` when it wraps the confined reader's refusal).
+- **Unknown shapes.** Evidence is `""` on success, else one value and no set:
+  - `plan_absent`: no plan on the run or its `ParentRunID` walk;
+  - `scope_unresolved`: an unwired artifact, run, audit or scope amendment repository; a depth-capped walk; an approval entry whose plan stage cannot be verified; a parent, ancestor or fan-out child in another account or repository; a decomposed child whose slice does not resolve (an out-of-range `slice_index`, a sub_plan with no scope, or a slice the moves emptied: `requireDecomposedScope`'s 409); a non-slice run whose top-level plan scope is empty (implement serves it unbounded, the runner's `git add -A` fallback);
+  - `scope_read_failed`: any read error (plan, approval, `stage_fixup_triggered`, amendments, the children list, a child's amendments, a parent `GetRun`), a malformed plan (never a walk to the parent), or an undecodable approval or `stage_fixup_triggered` payload.
+- **Every approval read feeding implement's served scope fails closed at dispatch (#6192 H1, D92).** A partial approval read can serve a WIDER scope than a later successful clearance read resolves, leaving the runner holding a path the clearance no longer reports. A missing `remove_scope_files` leaves the removal unsubtracted. A missing `move_scope_files_to_slice` leaves a moved-away path, and its `*_test.go` sibling, in the source slice. A missing `add_scope_files` or `add_scope_files_to_slice` can trip `subtractScopePaths`' would-empty guard on a set the clearance's guard does not judge empty, so a removed path is kept. A failed `GetStage` lookup would count a row recorded on a non-plan stage as a plan row. So both prompt endpoints read every channel strictly (`prompt.go::readApprovalScopeChannel`, strict): `resolveApprovalAddScopeFilesStrict` for the flat add, the slice grant and the moves' gained side, `requireDecomposedScope` for the moves' lost side, `resolveApprovalRemoveScopeFilesStrict` for the removal, and, on a decomposed parent's fix-up, `parentSliceGrantRecords` (strict) for the union's slice grants (D96). Each walks the run's own read and then its `DecomposedFrom` or `ParentRunID` parent, and each candidate row's stage goes through `approvalEntryStageIsPlanStrict`. Any read or lookup error refuses an implement stage with a retryable 503 `scope_approval_unreadable` and no scope set (`writeScopeApprovalUnreadable`; the message names the failed read, never its cause; the runner's `FetchPrompt` retries a 5xx). `scope_removal_unreadable`, the code the removal-only refusal carried, is a documented alias: treat the two alike. A genuinely absent row (no matching row, or no audit repository) is empty, not an error. A stage the store reports as not found, or a row with no `stage_id`, still folds: a retry cannot change that answer, and the clearance reads such a row as unknown (`clearanceApprovalEntryStageIsPlan`). `scope_overlap_parity_test.go::TestClearanceResolveScope_DispatchApprovalReadsFailClosed` fails exactly ONE read per serve (a per-call selector), swept over every approval read and every lookup of an approval row's stage on both surfaces, in five shapes (the move, add, slice-grant, stage-lookup and removal reads). The sweep (`sweepSingleReadFailures`) rejects a 200 with an empty scope (the runner treats it as unbounded) and requires the named refusal on the dispatch and the render surface independently. `TestClearanceResolveScope_ParentFixupGrantReadFailsClosed` fails only a decomposed parent fix-up's grant row lookup, or one of its approval reads, and `TestClearanceResolveScope_RecoveryChildParentReadsFailClosed` fails each of a recovery child's `ParentRunID` reads alone. `TestClearanceResolveScope_DispatchRemovalReadFailsClosed` fails every read of the run's own, a slice child's parent and a recovery child's parent.
+- **Fail-open consumers stay fail-open.** They are advisory or verdict inputs, not served scope, so a refusal would block an acceptance or a review for no scope gain. They are the acceptance prompt's dropped paths (`loadApprovalRemoveScopeFilesFailOpen` on both acceptance surfaces: a missing removal drops the contested-path context, never a criterion), the advisory `overlayOverlapScope`, and the implement-review baseline (`parent_fixup_scope.go::parentFanOutScopeForReview`, through `resolveApprovalRemoveScopeFiles`). A failed read applies no removal. The prompt text's shown set (`shownScopeFilesForPrompt`), trace provenance, the approve-time cap gate's `effectiveScopePathSet` and the acceptance amendment fold also keep the fail-open loaders: none is served scope. The decomposed-parent fix-up union's grant read (`parentSliceGrantRecords`) is NOT fail-open: it is strict on both prompt surfaces (#6192 D96), because a failed stage lookup would count a grant row recorded on a non-plan stage as a plan row and widen the union past the resolved set. Only the review baseline's read of the same channel (`parentFanOutScopeForReview`) stays fail-open. Pinned by `prompt_test.go::TestAcceptancePrompt_ApprovalReadFailsOpen` and `scope_overlap_parity_test.go::TestApprovalRemoveReadFailOpenConsumers`.
+- **Why a strict copy, not shared code.** Apart from the approval reads above, implement's readers swallow read errors and log per fold (they degrade toward a narrower serve rather than block a dispatch); the clearance must turn every failed or unconfinable read into unknown evidence and never log (the watch read polls). The resolver reuses the pure helpers (`matchDecomposedSubPlan`, `scopeFilesFromScope`, `scopeFilesFromApprovedPlanFull`, `pathIsLost`, `coupledTestSiblings`) and pins parity by test instead.
+- **Read cost.** Per resolved run: one `approval_submitted` and one `stage_fixup_triggered` read, at most one `approval_submitted` read for an inheriting parent, one amendment read and, for a fan-out parent only (a plan with non-empty `decomposition.sub_plans`, the only shape the orchestrator mints children for), one paged children list plus one `GetRun` and one amendment read per child. An ordinary run issues no `ListRuns`. The indexed folds are linear in the declared entries: each fold chain (the full-plan fold, the pre chain, the post-subtraction re-folds) folds into ONE `clearanceScopeIndex` built once, so a wide plan's sub_plans and per-slice grants each cost their own size rather than a copy of the union, and a slice child never computes the full-plan fold (#6192 H2). The `clearanceWorkObserved` seam counts those folds only. Outside them, the slice-grant keys and the lost paths are sorted, and a slice child's move filter (`pathIsLost` in `clearanceSliceFiles`) compares every slice entry with every lost path: slice entries × lost paths comparisons. The watch-status cost and memoization are in `endpoints.md` § "Cross-campaign overlap".
+- **Residuals.** (i) `writeApprovalAudit` logs and returns on an append failure (`approvals.go`), so an empty approval read cannot prove that no grant exists; implement shares that blind spot and the resolver mirrors it. (ii) The combined approval scan reads past a channel's first match, so an older undecodable approval row yields `scope_read_failed` where implement would ignore it. (iii) Conservative unknowns allowed by D75: a plan-stage-less recovery child whose top-level scope is empty reads `scope_unresolved` though implement serves the full union; an older undecodable `stage_fixup_triggered` row is `scope_read_failed`; one foreign or unreadable child makes its fan-out parent unknown.
+- **Tests.** `scope_overlap_test.go` (`TestClearanceResolveScope_*`: one behavioural arm per fold and guard, each with a by-hand counterfactual recorded in the PR); `scope_overlap_parity_test.go` (`TestClearanceResolveScope_ImplementParity`) serves the REAL implement prompt endpoint (dispatch and render surfaces, dispatch and fix-up passes) and runs the resolver on the same server state per row, asserting served ⊆ resolved plus an explicit want set, or `scope_unresolved`, plus the dispatch-time approval-read refusals (`TestClearanceResolveScope_DispatchApprovalReadsFailClosed`, `TestClearanceResolveScope_DispatchRemovalReadFailsClosed`, `TestClearanceResolveScope_ParentFixupGrantReadFailsClosed`, `TestClearanceResolveScope_RecoveryChildParentReadsFailClosed`), the fail-open consumers (`TestApprovalRemoveReadFailOpenConsumers`) and the linear indexed-fold bound counted through the `clearanceWorkObserved` seam (`TestClearanceResolveScope_BoundedCompositionWork`, no moves seeded); `watch_status_overlap_test.go` pins the reader's id provenance (`TestWatchStatus_OverlapInheritedReadProvenance`: a visible parent's or child's id reaches the audit or amendment read, a hidden or foreign one's never), the seat's refusal of an untenanted parent (`TestWatchStatus_OverlapSeatRefusesUntenantedParent`), a superset-only path pairing (`TestWatchStatus_OverlapSupersetOnlyPathPairs`) and, over `GET watch-status`, the slice-grant, parent-removal and foreign-parent arms (`TestWatchStatus_OverlapInheritedScope`); `watch_status_overlap_bounds_test.go` pins one amendment read per run per composition (`TestWatchStatus_OverlapChildAmendmentReadOnce`).
 
 ## Concurrency-group promote (`stage_concurrency_promote.go`, E83.81 / [#4191](https://github.com/kuhlman-labs/fishhawk/issues/4191))
 
@@ -1019,6 +1320,18 @@ decode and the `wave_not_integrated` annotation).
 - **Read surface.** `stageConcurrency.Promoted` (`promoted,omitempty`) mirrors `concurrency.Status.Promoted` on the queued arm only; `position` already reflects the new order with no read-path change.
 - **Not the merge queue.** This verb never touches `backend/internal/mergequeue`; ADR-093 D7's `merge_queue_promoted` belongs to #4297's own verb.
 - **Tests** (`stage_concurrency_promote_test.go`, the `newSCPG` real-Postgres harness): the cross-layer case (handler → store → Postgres → audit → stage reads → host-dispatch marker), one case per auth/body rung and per store refusal (each reads back `order_key` NULL and zero audit rows), the injected append failure (500 and `order_key` read back NULL), the operator-agent admission, the no-op, a mux-level route check, and the OpenAPI assertion for the path and `StageConcurrency.promoted`.
+
+### Watch promotion of a queued stage (`watch_promotion.go`, ADR-151 D2(c) / [#6019](https://github.com/kuhlman-labs/fishhawk/issues/6019))
+
+A watch seat holding `promotion` runs an extra arm on this verb; every other caller is unchanged (no Guard, no new payload keys, no notice). The `promoteQueuedStageRecorded` callers (campaign hotfix, A7 head-of-line) never run it.
+
+- **Before any write.** 401 `watch_seat_invalid` (a watch subject with no resolved seat on the context); 403 `watch_grant_not_held` (defense in depth behind the fence); the stage's run is resolved because this route's binding is payload: missing or of another account is 404 `stage_not_found`, another repository of the seat's account is 403 `watch_repository_mismatch`; a live merge-candidate verify trigger on the stage (a held verify pass, ADR-092 Q4) is 403 `watch_promotion_not_granted`, and an unreadable trigger is 503 `watch_promotion_unverifiable`.
+- **Commit.** The store's promote runs INSIDE `WatchSeatRepo.WithLiveSeat`, ON its transaction (`PromoteRequest.Tx`, a savepoint; a seat retired first answers 401 `watch_seat_retired`, nothing recorded) with `PromoteRequest.Guard` (concurrency README § "Promote guard"), under every group lock and before the order-key write, so a refusal writes nothing. The order key, the act row and the seat's FOR SHARE lock commit or roll back together: a failed seat commit leaves nothing committed (`TestWatchTraffic_SeatTxFailureRollsBackPromotion`). The Guard reads only on the transaction it is handed, so one act holds ONE connection and never waits for a second while holding it: concurrent watch promotes progress on a saturated pool (`TestWatchTraffic_SaturatedPoolWatchPromotesProgress`).
+- **Guard rules.** The held verify pass is re-checked first, under the locks (403 `watch_promotion_not_granted`). A passed waiter of another repository is 403 `watch_promotion_crosses_repository`, with no details: the refusal names no foreign stage, run or repository. A passed waiter carrying an order key is checked against its LATEST `stage_concurrency_promoted` row for that `stage_id`: an agent row admits; the ADR-094 A7 head-of-line row admits, exactly actor kind `system` AND reason `head_of_line` AND subject `system:merge-queue-head-of-line-promote` (an A7 promote does not count as a non-agent promotion, ADR-094 A7); every other non-agent row, the campaign-hotfix auto-promote included (it carries the operator's expedite intent), stands: 403 `watch_promotion_past_human_promotion` with `details.basis` `non_agent_promotion`; a newer row on that run whose payload cannot be read is the latest and is not passable (basis `non_agent_promotion`); no matching row fails closed with the same code and basis `promotion_record_missing`. A chain read error is 503 `watch_promotion_unverifiable`.
+- **Refusal rows.** 403s write their `watch_action_refused` row through `writeError`'s hook; the 401s, the 404 and the 503s append it explicitly, so each refusal writes exactly one.
+- **Act and notices.** A changed watch act's `stage_concurrency_promoted` row adds `seat_id`, `seat_generation`, `passed` (stage ids) and `notice_runs` (the promoted run plus every passed run, deduplicated, never capped); after commit `startWatchActNoticeDelivery` owes each a notice (`watch_act_notice.go`). A no-change promote writes no act and sends nothing. The act takes effect at the next admission only: holders are never preempted (`concurrency_slot_held`).
+- **Host-group counts.** When the binding group is host-scoped (`host:*`, `local-implement:*`, `local-verify:*`), the watch's 200 and `promoted:false` bodies withhold `limit`, `old_position`, `new_position` and `holders[]` (zero values and `[]`), and so does the act row's payload (`watchWithholdHostGroupCounts`' rule): those groups count other repositories' work.
+- **Tests** (`watch_promotion_test.go`): one per rung and Guard rule, the A7 exemption and its near misses, the in-Guard held-pass re-check, the host-group redaction, the retired seat, the notice fan-out, the no-change path and the unchanged human caller.
 
 ## Head-of-line admission (`stage_concurrency_head_of_line.go`, ADR-094 A7 / [#5683](https://github.com/kuhlman-labs/fishhawk/issues/5683))
 
@@ -1082,7 +1395,11 @@ The #788 fix-up recovery (`fixup.go::maybeRecoverFixupFailure`) had two callers:
 
 ## Verify-failure (reverify) held-commit resume (`prompt.go` / `pullrequest.go`, E83.80 / [#4190](https://github.com/kuhlman-labs/fishhawk/issues/4190))
 
-A verify failure after a SUCCESSFUL implement agent pass used to discard the agent's work: the retry re-ran the whole agent. The runner now pins the last `verify_run` head (the throwaway `fishhawk verify wip` commit) at `refs/fishhawk/checkpoints/<run>/<stage>-verify` when it is the agent pass's own change (no fix-iteration edit, no scope fold), and a standalone open-PR stage whose committed gate failed category C reports it as a third held-commit resume kind, `reverify`. The backend half is a sibling of the #3621 push resume, and every decision mirrors that kind's.
+A standalone open-PR stage whose committed gate failed category C after a successful agent pass can report a `reverify` checkpoint for the original agent change. Dispatch requires a recorded `verify_resume_checkpoint`. The runner's local `refs/fishhawk/checkpoints/<run>/<stage>-verify` ref alone cannot authorize a resume.
+
+If the first and last committed verify trees differ (#5596), the runner can save the last headed `verify_run` for inspection even after a scope fold, later Git failure or amendment wait expiry. It excludes later uncommitted edits. The category A manifest or B/C failure report names the full SHA and ref as `inspection-only verify head`. The failed head can contain unreviewed fix or auto-format edits outside policy evaluation. The failed trace can describe only the original diff and reverify sends no replacement trace. Retry needs a fresh agent pass. Review and verify the edits before reuse.
+
+Before retry, use `inspect_checkpoint_ref`’s `params.ref` with `git show <ref>` in the runner host's repository. Compare the commit with the failure SHA. The next pin for this run and stage can replace even a previously verified head, and a successful push releases the ref. Look up a displaced commit with `git show <earlier-sha>` while the local repository retains it.
 
 - **Recording (`pullrequest.go`).** A `/pull-request` failure report with `resume_kind: "reverify"` records `{branch, head_sha, base_sha}` (+ the optional agent PR text) under its OWN audit category, `verify_resume_checkpoint` (`CategoryVerifyResumeCheckpoint`), appended AFTER `pull_request_failed` so it wins newest-wins — and ONLY when the report newly fails the stage category C (`newlyFailedC`: the handler-loaded state is not `failed` and `FailStage` succeeded). A stage the trace upload already failed (a category-B policy violation or gating-review reject, or a trace-time category C: `no_diff_captured`, the #5264 `verify_infra_tempfail` exit-75 reclassification, the #5812 `verify_gate_no_verdict` runner-declared no-verdict reclassification or the #5807 `diff_coverage_not_measured` OOM-attested coverage reclassification), a category-B report, or a `FailStage` error records nothing, so a later override retry is never served a rejected tree. A trace-time `verify_infra_tempfail`, `verify_gate_no_verdict` or `diff_coverage_not_measured` stage therefore retries as a full agent re-run with the full review path, never a reverify resume: for `verify_gate_no_verdict` the runner still sends its `/pull-request` failure report (its committed gate failed, so the #5535 short-circuit does not apply), but `failPullRequestStageWith` sees the stage already failed, keeps the trace-time C and arms no checkpoint. For `diff_coverage_not_measured` the #4190 report does not fire: the runner computes `committedGateFailed` before the post-gate diff-coverage demotion, so it is false. The runner sends a report only through the #5535 held-stage backstop, and only when the trace 202 left the stage `running`; when the trace arm has already failed the stage C, it sends no report. Either way no checkpoint arms. It cannot loop: each failure is one infra-park episode, and once `run.InfraFailureParkRetryBudget` parks are spent the next exit-75 failure fails the run with a `stage_infra_park_budget_exhausted` row (`TestShipTrace_VerifyInfraTempFail_ParkBudgetExhaustsToTerminal`). The loaded state decides because `FailStage` on an already-failed stage is a same-state no-op that returns nil. `recordPushResumeCheckpoint` is generalized over `(category, kind)`; the push call's payload is byte-identical. A reverify checkpoint records NO `verified_tree_sha`, even when the report sends one: the held tree is the one that FAILED verify, and a recorded tree would be named as "verified" by any later `verified_tree_discarded` row. The empty-kind allow-list on the `pull_request_failed` payload is unchanged, so `reverify` can never be laundered into a `pr_open` `push_checkpoint`.
 - **Rollback property.** Same as `push_resume_checkpoint`: a backend that predates the category never queries it, so a reverted resolver sees only a checkpoint-less `pull_request_failed` and the retry is a full agent re-run. An OLD backend receiving `resume_kind: reverify` records nothing (the allow-list skips it and the post-append switch has no default).
@@ -1136,11 +1453,37 @@ A fix-up trigger writes NO `implement_review_started` entry — the "round" it o
 - **Gate view** (`gateview.go`): `stage_fixup_recovered` joins as a third fix-up outcome `recovered` so a delivered-nothing pass stops rendering `pending` forever; only the entry's sequence/stage are read (a malformed payload cannot hide it), and `earliestOutcomeAfter` still lets a `fixup_pushed` that precedes the recovery win as `pushed`.
 - Tests: `TestMaybeRecoverFixupFailure_DeliveredNothing_ReopensRoutedConcerns` / `_PushedPass_KeepsConcernsAddressedPending` / `_PushBeforeTriggerStillDeliveredNothing` / `_PushedReadError_OmitsDeliveredNothing` / `_NilConcernRepo_StillStampsDeliveredNothing` / `_ApplyResolutionError_ContinuesBestEffort` / `_NoRoutedConcerns_NoReopenError` (one per branch), `TestReconcileStageOrphanedReviews_SkipReasons` (the two after-boot rows), `TestGateView_FixupJoin_RecoveredOutcome`, and end to end over real Postgres + the real `fishhawk-mcp` binary `TestE2E_Fixup_FailedRedispatchRestoresReviewGate` / `TestE2E_Fixup_DeliveredNothingRecoveryReopensConcern` (`integration/mcp/fixup_test.go`).
 
+## First-round operator repair (#5920)
+
+A non-agent operator credential is required. Only a nondelegated stage fix-up
+request can reopen a succeeded parent implement stage ahead of acceptance.
+A run-bound or operator-agent credential cannot use this exception. Neither
+can auto-drive, acceptance triage, conflict resolution or a delegated D6 or
+train route. Ordinary route authorization and #5249 category C stay unchanged.
+
+`holdFixupAdmission` takes bounded implement then acceptance locks for this
+layout. It refreshes the live parent, tracked PR, actual child, ordered
+implement → pending or host-parked acceptance → pending human review, and
+absence of any parent review start. The pinned workflow must declare verify.
+The live consolidated tip needs an effective failed depth-one verdict on this
+implement stage with stored cause `fan_in`, even if the current classification
+is `base_advance`. A live verify trigger blocks repair. On capped commit lists
+the forge ref supplies the tip and the comparison is pinned to that SHA.
+Uncertain reads, changed budget or missing proof cannot authorize repair.
+
+An operator can supply `operator_concern` without review concerns. Verify
+output remains untrusted evidence. The normal budget, refunds, ceiling,
+force choice, concern checks and append ordering apply. Only implement
+reopens, with prior state `succeeded` and no downstream restoration IDs.
+The prompt targets the consolidated branch. Both locks release before
+Advance. See `TestFixupStage_FirstFanIn` and
+`TestRouteMergeCandidateFailure_FirstFanIn`.
+
 ## Fix-up trigger ordering: append-then-reopen (#4815)
 
 `fixupStageAs` used to re-open the implement stage first and append `stage_fixup_triggered` after, logging a failed append. That left a re-opened stage with no trigger on the chain: no budget slot consumed, no routed concerns for the prompt, no review floor, and a dispatch that ran as a plain implement re-run. The fix-up now records the trigger BEFORE the re-open, for the reason the conflict-resolution pass's ORDERING comment gives (`conflictresolution_trigger.go`): a re-open cannot be walked back, so a trigger that cannot be recorded must refuse the pass with every stage untouched.
 
-- **Order (`fixup.go::triggerThenReopenFixup`).** Under the stage admission fence (`holdStageAdmission`, held for the helper's scope only): (1) `run.PreviewFixupStage`, the read-only pre-flight sharing `admitFixup` with `run.FixupStage`, so a deterministic refusal still mints, appends and spends nothing; (2) `mintOperatorConcern`; (3) the `stage_fixup_triggered` append, built from the preview's receipt fields (`fixupTriggerPayload` is byte-identical for the preview and the post-transition decision); (4) `run.FixupStage`, whose own admission re-decides the call. The fence is released before `fixupStageAs` continues, so `Advance` never runs under it. The four callers (HTTP handler, AutoDrive `route_fixup`, acceptance triage, the merge-candidate verdict route) hold no admission fence at the call site: acceptance's `appendAcceptanceOutcomeSerialized` releases its narrow hold before triage runs.
+- **Order (`fixup.go::triggerThenReopenFixup`).** Under the admission locks (`holdFixupAdmission`, held for the helper's scope only): (1) `run.PreviewFixupStage`, the read-only pre-flight sharing `admitFixup` with `run.FixupStage`, so a deterministic refusal still mints, appends and spends nothing; (2) `mintOperatorConcern`; (3) the `stage_fixup_triggered` append, built from the preview's receipt fields (`fixupTriggerPayload` is byte-identical for the preview and the post-transition decision); (4) `run.FixupStage`, whose own admission re-decides the call. The fence is released before `fixupStageAs` continues, so `Advance` never runs under it. The four callers (HTTP handler, AutoDrive `route_fixup`, acceptance triage, the merge-candidate verdict route) hold no admission fence at the call site: acceptance's `appendAcceptanceOutcomeSerialized` releases its narrow hold before triage runs.
 - **Unrecorded trigger.** A failed append (or payload marshal) retires the minted operator concern and refuses with `fixupTriggerNotRecorded`: HTTP 500 `internal_error` whose message says the fix-up was refused, nothing was re-opened and no pass was spent; in-process callers see a non-sentinel error (AutoDrive propagates it, merge-candidate reports `routed=false` with the cause).
 - **Re-open failure after the trigger.** `settleUnopenedFixupTrigger` (on a cancellation-detached context) retires the minted concern and appends a `stage_fixup_recovered` void row: `delivered_nothing: true`, `source_failure_category: "C"`, `source_failure_reason` naming the failed re-open, and `restored_state` = the implement stage's ACTUAL state read back from the repository (no transition is made, so the row claims no restoration; only when that read fails does it record the preview's pre-trigger state, saying so in the reason and a WARN). The existing refund (`fixupRefundedPasses`), MCP review-floor void and gate-view `recovered` outcome readers honour it, so the settled trigger refunds its slot. Repeated settlements are still bounded by the absolute ceiling (`defaultFixupCeiling + maxCeilingRefundCredits`). The caller gets the re-open error verbatim, so every sentinel mapping is unchanged. No audit category was added.
 - **Retired operator concerns.** A minted-but-unrouted operator concern moves `raised → superseded` with a self-contained `state_reason` naming the refusal, so it does not wedge the open-concern gate. The row stays in the concern ledger and its history and can still be routed by id (`superseded` is routable). A failed retirement WARN-logs and the fix-up still refuses (fail-closed).
@@ -1150,7 +1493,49 @@ A fix-up trigger writes NO `implement_review_started` entry — the "round" it o
 
 ## Fix-up re-review backstop (#1932)
 
-Post-fix-up implement re-review is dispatched from `succeedFixupPushStage`'s path (`trace.go::maybeBackstopFixupReReview`) against the PUSHED head. **Since #2884 this is the PRIMARY path, not a backstop:** `trace.go::advanceStageAfterTrace` now SKIPS the trace-time review hook (the `#793` raw-variant gate) for any `push_fixup` manifest. That hook keyed on `bundle.ExtractHeadSHA` — the throwaway `fishhawk verify wip` verify sha, which the fix-up ships BEFORE the push and which may never reach the branch. On run 8ae65577 (PR #2883) it certified fixes against that orphan sha: `implement_review_started` recorded the verify sha, the review read the fixed code from the dangling commit, and the concern ledger marked all three routed concerns `addressed` — while the PR head carried none of it. Sourcing the re-review diff from `ComparePatch(base, pushedHead)` — the commit the PR will merge — is the fix. A manifest read error leaves the old trace-time dispatch (an older bundle without the flag is indistinguishable from a non-fix-up one; over-reviewing is the safe direction).
+Since #2884 a `push_fixup` manifest defers review to the push report.
+The trace can name a temporary verify commit that never reaches the PR.
+For an ordinary re-review the report drives `maybeBackstopFixupReReview`
+against the pushed head. A legacy trace without that flag can still trigger
+an ordinary review.
+
+**First consolidated review after repair (#5920).** Advance, the push report
+and an eligible legacy raw trace converge on `runConsolidatedReviewRound`.
+A raw trace needs a repair push receipt. If the first read cannot classify
+the run, the trace dispatch rechecks under `reviewDispatchMu`. Only a proven
+ordinary run keeps its bundle review and gating result. A first-round parent
+or an unreadable classification logs a warning and skips the bundle review
+without blocking stage advancement.
+After implement succeeds, compare the resolved default base to the consolidated
+branch. If the repair delivered nothing or the tip moved after `fixup_pushed`,
+D5 can still start or await verification of the live tip. With a declared verify
+command, only the repair's reported SHA or a tip with its own passed verdict
+can enter review. An unresolved
+ref or a failed comparison defers review. There is no WIP or repair-delta
+fallback. The full patch retains permission-drift checks, file truncation
+signals, routed concerns and uploaded verify evidence. A capped commit list
+requires a ref lookup and a new comparison against that immutable SHA.
+
+The `implement_review_started` payload records the consolidated origin, base,
+reviewed SHA and full reviewed file inventory. A routed `addressed_pending`
+concern cannot substitute a ledger delta on this source, including advisory
+rerun and boot replay. Subsequent fix-up rounds retain their delta.
+`TestFirstFanInReview_FullDiff` checks the actual prompt and audit feed.
+
+The producers recheck first-start eligibility under `reviewDispatchMu`.
+First-round verify starts from rebase and D5 take implement admission,
+then acceptance admission, then this mutex. They recheck for a review
+start and keep the mutex through the trigger append and implement reopen.
+A delayed review also checks the latest implement verify or fix-up trigger
+sequence. A newer trigger invalidates the comparison even when the reopen
+failed and implement stayed succeeded. Notification follows mutex release.
+Only a successful first append with a sequence wakes pending recovery.
+After unlocking and before waiting for reviewers, the writer rereads
+stages on a detached context and calls `AdvanceAfterFirstReviewStart` once
+for still-pending acceptance. This walk suppresses repeat review dispatch.
+Duplicates, failed appends and replays do not wake acceptance. A host park
+waits for its normal marker. Human approval remains behind acceptance.
+See `TestFirstFanInReview_StartWake`.
 
 **Accepted consequence (#2884 condition 2): a fix-up stage no longer has a trace-time GATING-reject path.** `runImplementReviews` returns "gating reject" only when reviewers reject AND `human == 0`, which the trace handler turns into a category-B stage failure. The push-report path deliberately IGNORES that return (the stage is terminal/restored at push-report time, so there is no in-flight transition to fail — the `#1932` rationale). So suppressing the trace-time dispatch removes the only path by which a rejecting fix-up re-review could FAIL the stage under a spec with zero human approvers on implement. **Every implement stage in this repo declares `reviewers: agents:[…] human: 1`** (`.fishhawk/workflows.yaml` and all three `backend/internal/spec/presets/workflow-preset-*.yaml`), so agent reviewers are ADVISORY and the practical regression is NIL here — this is a real semantic change only for a hypothetical spec with zero human approvers on implement. The protection that holds in an advisory-reviewer deployment is that a rejecting re-review still leaves its concerns OPEN, so they surface at the operator's merge gate (pinned by `TestImplementReviewLoop_AdvisoryReject_LeavesConcernOpenForMergeGate`: a rejecting advisory review's raised concern stays in an `IsOpen()` state that `ListOpenByRun` — the merge gate's source — returns). The trace-time dispatch is NOT preserved as a fallback: it read the wrong artifact, so it is not a safety property worth keeping.
 
@@ -1158,10 +1543,18 @@ Post-fix-up implement re-review is dispatched from `succeedFixupPushStage`'s pat
 
 - **Why a second path (the run-1-vs-run-3 distinction).** The trace-time hook only runs when control reaches the review block. On the observed wedge (run 98020210, audit seq 34408–34418) the retried fix-up's raw trace failed backend **policy re-evaluation as category-B** — the bundle diff spanned 79 files against `max_files_changed: 45`, a **stale-base diff** — so the handler routed to `failStageCategoryB` and never reached the hook. `#788` fix-up recovery then restored the implement stage to `succeeded` (`stage_fixup_recovered`), and the later `fixup_pushed` report (new head `5d33d25f`) recorded the head with **nothing re-arming the review**, so `implement_review_status` stayed `pending` forever and the `fishhawk_audit_complete` merge gate wedged. A DIFFERENT run whose fix-up raw trace passed policy re-eval fired the trace-time hook normally and never wedged — the category-B-on-stale-base-diff is the whole difference. The separate runner-side stale-base-diff defect (the spurious policy violation) is out of scope here; the backstop makes the re-review contract robust to ANY trace-time miss, whatever its cause.
 - **Trigger.** `fixup_pushed` report with no `implement_review_started` entry for the new head (`implementReviewAlreadyStarted(started, stage.ID, headSHA)` false).
-- **Four skip modes**, each fail-closed to no-second-review (a double dispatch is the worse failure — 2× cost, divergent verdicts, `#777` hint over-fire): (a) nil `AuditRepo` (started ledger unreadable — a list error skips too); (b) an `implement_review_started` entry already exists for `(stage, new head)` — the normal path where the trace-time hook already dispatched, so the backstop is a no-op and review cost is unchanged; (c) the NEWEST `implement_review_started` for the stage carries an empty `head_sha` (`newestImplementReviewStartedHead`) — an unkeyed prior round is indistinguishable from a missed one, WARN-logged; (d) GitHub client / run installation not wired (CLI/dev posture). When NO started entry exists for the stage the trace-time hook never fired at all, so the backstop proceeds (a genuine miss).
-- **Delta diff source.** `githubclient.ComparePatch(base_sha, head_sha)` where `base_sha` is the `fixup_pushed` report's base (the branch head the fix-up committed onto), so the compare result IS the fix-up delta — coherent with the `#1725` delta re-review framing — mapped through `consolidatedReviewDiff`. It reuses the existing `implement_review_started` audit kind via `emitReviewStarted` inside `runImplementReviews` (NO new audit or comment surface). The backstop review carries `gateEvidence=nil` — the PR-report path has no bundle in hand, and the failed attempt's trace-time evidence would be misleading (it described a bundle that failed policy re-evaluation); nil is the documented byte-identical omit case in `prompt.Build`.
+- **Ordinary re-review skip modes**, each fail-closed to no-second-review (a double dispatch is the worse failure — 2× cost, divergent verdicts, `#777` hint over-fire): (a) nil `AuditRepo` (started ledger unreadable — a list error skips too); (b) an `implement_review_started` entry already exists for `(stage, new head)` — the normal path where the trace-time hook already dispatched, so the backstop is a no-op and review cost is unchanged; (c) the NEWEST `implement_review_started` for the stage carries an empty `head_sha` (`newestImplementReviewStartedHead`) — an unkeyed prior round is indistinguishable from a missed one, WARN-logged; (d) GitHub client / run installation not wired (CLI/dev posture). When NO started entry exists for the stage the trace-time hook never fired at all, so the backstop proceeds (a genuine miss).
+- **Later rounds.** Compare the repair base and pushed head from `fixup_pushed` for the #1725 delta. Load the stage's own stored bundle with `resolveStageGateEvidence` and render a named absence on a load failure (#3042).
 - **Dispatch shape.** Detached, shutdown-tracked goroutine (`context.WithoutCancel` + `s.bgReviews`), mirroring `DispatchConsolidatedReview`; the `runImplementReviews` `(stage_id, head_sha)` guard (`#797`) is the second line against a double dispatch, and the gating-reject return is intentionally ignored (the stage is already terminal/restored at push-report time). Called AFTER the `fixup_pushed` audit entry so a `fishhawk_await_audit` anchored on `fixup_pushed` observes the backstop's `implement_review_started` strictly after its anchor; the handler's `(stage_id, head_sha)` dedup early-return structurally prevents the backstop from running twice on a redelivered report.
-- **Check-and-start atomicity across the two dispatchers.** The backstop's pre-goroutine absence check (skip mode (b)) is only a fast no-op path — it does NOT by itself make the combined check-and-start atomic against the trace-time hook. A `fixup_pushed` report arriving while the trace-time hook is between its own `#797` absence check and its `emitReviewStarted` could otherwise slip past both and double-dispatch. The load-bearing guarantee is `trace.go::reviewDispatchMu`, a process-global mutex held across the `#797` read-then-append **inside `runImplementReviews`** — where both dispatchers converge. The loser of the race observes the winner's `implement_review_started` under the lock and returns without a second review. Process-global because one backend serves both the trace upload and the PR report for a run; the critical section is a single list + append, so the coarse scope is throughput-neutral at v0 review volumes (mirrors `p95CacheMu`). A multi-replica deployment splitting the two reports across replicas would need a DB-level uniqueness guard for the durable dedup; the in-process lock is the proportionate v0 fix. `TestRunImplementReviews_ConcurrentDispatch_SingleStarted` pins it (N concurrent same-head dispatchers → exactly one started + one reviewer invocation).
+- **Check-and-start atomicity.** The pre-goroutine check is a fast path.
+  All producers converge on `reviewDispatchMu` in `runImplementReviewsForTree`.
+  Ordinary reviews check the stage and head. First consolidated reviews also
+  refresh the parent, stages, child proof and audit history under the lock.
+  The winner records its start before unlocking. A losing producer skips
+  dispatch. The mutex covers one backend process. Multiple replicas would
+  need database-level deduplication. See
+  `TestRunImplementReviews_ConcurrentDispatch_SingleStarted` and
+  `TestFirstFanInReview_FullDiff`.
 
 ## Default-branch resolution (`default_branch.go`, #4660)
 

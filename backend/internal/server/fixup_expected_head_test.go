@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +15,9 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auditcomplete"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge/stub"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
 // --- E89.6 / #4574: a recorded base merge counts as fix-up lineage ---
@@ -497,5 +503,187 @@ func TestRecordedFixupHead_NoAuditRepo(t *testing.T) {
 	got, err := s.recordedFixupHead(context.Background(), uuid.New())
 	if got != "" || err != nil {
 		t.Errorf("recordedFixupHead = (%q, %v), want (\"\", nil)", got, err)
+	}
+}
+
+// advanceHandRebases continues the vouch graph with two real server advances.
+// The callback lets acceptance dispatch between them. Even on refusal the
+// forge starts at V, so both clean rows would advance a walk that trusted
+// membership alone. Only the merge POST can move the live PR.
+func advanceHandRebases(t *testing.T, s *Server, g *vouchProofGraph, after func(step int, head string)) {
+	t.Helper()
+	graph := newCommitGraph()
+	graph.commit(g.prior, []string{evidenceTip})
+	graph.commit(proofB, []string{proofA})
+	graph.commit(g.vouched, g.parents)
+	graph.setBranch(g.head, g.vouched)
+	base := g.last.BaseRef
+	previous := evidenceTip
+	for _, id := range g.base.ids {
+		graph.commit(id, []string{previous})
+		previous = id
+	}
+	const (
+		r1 = "8c454d3e00000000000000000000000000000000"
+		r2 = "2d08c3a800000000000000000000000000000000"
+		t1 = "1111000000000000000000000000000000000001"
+		t2 = "2222000000000000000000000000000000000002"
+	)
+	prefix := "/repos/" + g.run.Repo + "/"
+	pr := "GET " + prefix + "pulls/" + strconv.Itoa(g.number)
+	ref := "GET " + prefix + "git/ref/heads/" + base
+	post := "POST " + prefix + "merges"
+	actor := mergeCandidateActor{Kind: audit.ActorUser, Subject: "github:ops"}
+	for i, step := range []struct{ prior, tip, merge string }{{g.vouched, t1, r1}, {r1, t2, r2}} {
+		graph.commit(step.tip, []string{previous})
+		graph.setBranch(base, step.tip)
+		previous = step.tip
+		pair := compareKey(step.prior, base)
+		compare := "GET " + prefix + "compare/" + pair
+		commit := "GET " + prefix + "git/commits/" + step.merge
+		var calls []string
+		client := g.client()
+		client.HTTP.Transport = stub.Transport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			graph.mu.Lock()
+			defer graph.mu.Unlock()
+			call := r.Method + " " + r.URL.Path
+			calls = append(calls, call)
+			switch call {
+			case pr:
+				graphJSON(w, 200, map[string]any{
+					"node_id": "PR_5943", "state": "open",
+					"head": map[string]any{"sha": graph.branches[g.head], "ref": g.head, "repo": map[string]string{"full_name": g.run.Repo}},
+					"base": map[string]string{"ref": base},
+				})
+			case compare:
+				graph.serveCompareLocked(w, pair)
+			case ref:
+				graphJSON(w, 200, map[string]any{"object": map[string]string{"sha": graph.branches[base]}})
+			case post:
+				var body struct{ Base, Head string }
+				if json.NewDecoder(r.Body).Decode(&body) != nil || body.Base != g.head || body.Head != base {
+					t.Errorf("wrong merge direction: %+v", body)
+					w.WriteHeader(400)
+					return
+				}
+				graph.commits[step.merge] = &graphCommit{parents: []string{graph.branches[body.Base], graph.branches[body.Head]}}
+				graph.branches[body.Base] = step.merge
+				graphJSON(w, 201, map[string]string{"sha": step.merge})
+			case commit:
+				if graph.commits[step.merge] == nil {
+					graphNotFound(w)
+					return
+				}
+				parents := graph.commits[step.merge].parents
+				graphJSON(w, 200, map[string]any{"sha": step.merge, "tree": map[string]string{"sha": g.tree},
+					"parents": []map[string]string{{"sha": parents[0]}, {"sha": parents[1]}}})
+			default:
+				graphNotFound(w)
+			}
+		}))
+		s.cfg.GitHub = client
+		out, refusal := s.advanceRunBranch(t.Context(), g.run, actor, "advance base")
+		if refusal != nil || !out.MergePerformed || !out.CleanVerified || out.NewHeadSHA != step.merge {
+			t.Fatalf("advance %d: outcome=%+v refusal=%+v", i+1, out, refusal)
+		}
+		if want := []string{pr, compare, pr, ref, post, pr, commit}; !slices.Equal(calls, want) {
+			t.Errorf("advance %d calls = %v, want %v", i+1, calls, want)
+		}
+		rows := g.audit.snapshot(g.run.ID, CategoryBranchRebased)
+		var row map[string]any
+		if len(rows) != i+1 || json.Unmarshal(rows[i].Payload, &row) != nil ||
+			row["prior_head_sha"] != step.prior || row["base_tip_sha"] != step.tip ||
+			row["new_head_sha"] != step.merge || row["merge_commit_sha"] != step.merge ||
+			row["already_up_to_date"] != false || row["clean_verified"] != true {
+			t.Fatalf("advance %d: %d branch_rebased rows, payload %v", i+1, len(rows), row)
+		}
+		attrs := g.audit.snapshot(g.run.ID, CategoryOperatorCommitVouched)
+		var attr map[string]any
+		if len(attrs) != i+2 || json.Unmarshal(attrs[i+1].Payload, &attr) != nil || len(attr) != 3 ||
+			attr["vouched_sha"] != step.merge || attr["run_id"] != g.run.ID.String() || attr["reason"] == nil {
+			t.Fatalf("advance %d: %d vouches, want separate membership-only attribution, got %v", i+1, len(attrs), attr)
+		}
+		t.Logf("branch_rebased seq=%d prior=%s base_tip=%s merge=%s clean=%t attribution=%s",
+			rows[i].Sequence, row["prior_head_sha"], row["base_tip_sha"], row["merge_commit_sha"], row["clean_verified"], attr["vouched_sha"])
+		after(i+1, step.merge)
+	}
+}
+
+func TestFixupPrompt_HandBaseMergeThenRebases(t *testing.T) {
+	for _, tc := range []struct {
+		name, refusal string
+		stop          int
+	}{
+		{"verified", "", finalVouchRead},
+		{"no-proof", "independent parent fan-in base evidence is missing", proofCommitRead},
+		{"partial-evidence", "incomplete or malformed", proofCommitRead},
+		{"foreign-parent", "second parent is not proved on the pinned base", proofBaseRead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newVouchProofGraph(40)
+			// Keep the fan-in seed distinct from the newer fixup_pushed P.
+			g.witness["integration_commit_shas"] = []string{evidenceFold}
+			switch tc.name {
+			case "no-proof":
+				g.witness = nil
+			case "partial-evidence":
+				delete(g.witness, "base_sha")
+			case "foreign-parent":
+				g.base.ids = []string{proofA, proofT}
+			}
+			g.seedProof(t)
+			slice := g.slice()
+			slice["merge_sha"] = evidenceFold
+			g.seed(t, lineageIntegrationCommitCategory, slice)
+			id := g.run.ID
+			g.audit.seed(t, id, "fixup_pushed", audit.ActorAgent, map[string]any{"head_sha": g.prior})
+			g.run.WorkflowID = "feature_change"
+			planStage := &run.Stage{ID: uuid.New(), RunID: id, Type: run.StageTypePlan, State: run.StageStateSucceeded}
+			impl := &run.Stage{ID: uuid.New(), RunID: id, Type: run.StageTypeImplement, State: run.StageStateDispatched}
+			g.runs.getStages[impl.ID] = impl
+			g.runs.stagesByRunID = map[uuid.UUID][]*run.Stage{id: {planStage, impl}}
+			signing := newSigningFake()
+			priv, _ := signing.issue(t, id)
+			s := New(Config{
+				Addr: "127.0.0.1:0", RunRepo: g.runs, AuditRepo: g.audit, GitHub: g.client(),
+				SigningRepo: signing, ArtifactRepo: seedNarrowedPlanArtifact(t, planStage.ID, []string{"widget.go"}),
+			})
+			verified := tc.refusal == ""
+			want := g.prior
+			check := func() {
+				t.Helper()
+				checkHandWalks(t, s, g, want, true)
+				if got := s.resolveFixupExpectedHeadSHA(t.Context(), id, impl.ID); got != want {
+					t.Errorf("fix-up expectation = %s, want %s", got, want)
+				}
+			}
+			check()
+			resp := postHandVouch(t, s, g, verified, withVouchOperator)
+			checkHandCalls(t, g, tc.stop)
+			if verified {
+				want = g.vouched
+			} else if !strings.Contains(resp.RecordedHeadAdvanceNote, tc.refusal) {
+				t.Errorf("want refusal %q, got %s", tc.refusal, resp.RecordedHeadAdvanceNote)
+			}
+			check()
+			advanceHandRebases(t, s, g, func(_ int, head string) {
+				if verified {
+					want = head
+				}
+				check()
+			})
+
+			trigger := makeFixupEntry(id, impl.ID, []planreview.Concern{{Severity: planreview.SeverityHigh, Category: "coverage", Note: "Test the widget"}})
+			g.audit.record(id, trigger.StageID, trigger.Category, trigger.Payload)
+			w := promptRequest(t, s, id, impl.ID, priv, "")
+			var prompt struct {
+				Fixup bool   `json:"fixup"`
+				Head  string `json:"fixup_expected_head_sha"`
+			}
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &prompt) != nil || !prompt.Fixup || prompt.Head != want {
+				t.Errorf("signed prompt HTTP %d fixup=%t head=%s, want 200 true %s", w.Code, prompt.Fixup, prompt.Head, want)
+			}
+			t.Logf("signed prompt HTTP %d fixup=%t head=%s", w.Code, prompt.Fixup, prompt.Head)
+		})
 	}
 }

@@ -1,0 +1,116 @@
+{
+  "encoding": "UTF-8. After outer JSON decoding replace each {{x:N}} with N ASCII x bytes. Requests are compact Go encoding/json with HTML escaping in the exact order shown, no trailing LF. Sign the binary SHA-256 of expanded request or compressed trace bytes with Ed25519. Prompt fetch signs prompt:STAGE_ID the same way. Response projections and probe headers are unsigned. Receipt ends in LF.",
+  "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "run_id": "11111111-2222-3333-4444-555555555555",
+  "stage_id": "22222222-3333-4444-5555-666666666666",
+  "attempt_a": "2026-11-27T11:00:00Z",
+  "attempt_b": "2026-11-27T13:00:00Z",
+  "attempt_c": "2026-11-27T14:00:00Z",
+  "clock": "2026-11-27T12:00:00Z",
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "tree_sha": "cccccccccccccccccccccccccccccccccccccccc",
+  "branch": "fishhawk/run-11111111/slice-1",
+  "source": "## Summary\r\nCafé 🐟 <&> \"quoted\" \\ path  \nAuthorization: Bearer sample-only\r\n## Test plan\n- [ ] {{x:8300}}\r\n## Notes\nhandoff-tail-6199  ",
+  "body": "## Summary\r\nCafé 🐟 <&> \"quoted\" \\ path  \n[REDACTED:authorization-bearer]\r\n## Test plan\n- [ ] {{x:8300}}\r\n## Notes\nhandoff-tail-6199  ",
+  "body_bytes": 8427,
+  "body_sha256": "b1a2d7b988f17f52a367ff526b0889d92b20204707da1cd72ca3f7cca0a6b47b",
+  "child_line": "{\"seq\":4,\"ts\":\"2026-11-27T12:00:00Z\",\"kind\":\"child_pr_body\",\"data\":{\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:8300}}\\r\\n## Notes\\nhandoff-tail-6199  \"}}",
+  "trailer": "{\"seq\":5,\"ts\":\"2026-11-27T12:00:00Z\",\"kind\":\"trailer\",\"data\":{\"event_count\":3,\"content_hash\":\"766ac7bb584c82bddc6fa9d9ea06d3764955ccb8168c311e7f61cdf69959ed22\"}}",
+  "bundle_gzip": "H4sIAAAAAAAA/+zaQW6cMBQG4H1OYb3ZggSGYQZ2VZJtF21WDRF62I8BlbEnxh41jeYOvUHWPUcv1CNUtCMFVYo07fp9CyRb9m8/vH3PMNEjVGkEfoIKZCKLOE1jublLZZUkVZJ8ggg+D0ZDBXs0Q0eThwg0eoTqGdpg9EjNpHraI1RwTCECF0wzzBvSs1hKKeMsy7I4z/M8Xi9ABJPHHf3ZIc/+WhwXCxAB7sh4qECNGDTFymqCCPZW0/g6aw9hivN4AxHsyJBDT7pB/3aZLhhDrjlXO1qFI0RwCFPfeNtMPTrSTevQqB4q7wJFcCQ3dE/NYTBNT6jnRVBBksosXxebbYmt0tS9NYbT6er8AvKiFzgf54JZvMH/HByBDf4Q5p+xc0RznHdE5xh1ocX9s4vuv0NPDR0HTUbRooTXuiao7h9eY/OLYlU/jLo5uKa1+mkR+3tYwWolPob9Ht1T7Wpzjd2P7+Lny7cXUYckydT8lcX8zUjU8BisJ12DqGtxQN8LUZv7D7c3767vbm8qDL63bviKfrAmbgkduYc5drUSdzR5cRjR1CYW9+JBfGGMMcYYY4wxxhhjjDHGGGOMMcYY+wfnHoT31tNUmx6Ntl0XexzGuEjLUohFs8b6oq4K73AYyS36KehIxjfKhrn5JotAWePnmR6nHirYFAWqTduut7naylZrVXRY6pIwKXS2KfJyvVaq3abFVmVpSpuuSJXuirJcl6SlhNPp6tcA6ByNFZEkAAA=",
+  "bundle_sha256": "a42deeb660c59e90556a0e0a105bfcf2d58b011fd4f3df95cf0c90ee5bb3f053",
+  "baseline_gzip": "H4sIAAAAAAAA/5ySz6rbPBDF9/cxzloGSVbiWM/xrb5SxFgax6aOnOpPoFzy7sXUEFO4EHp2HmZ+M8dHn8j8E1YJlAwLLfW5UarR3X9KWymtlP9D4MccAyxuFOeRc4FAoEKwnxhqDAu77Ce+ESweCgKpRjdvA2pXo7XWTdu2bWOMMc3pIAjkQlf+M6F3/dXcnA+CAF05Flj4hWrgxq+BIXBbAy+v6nqvuTFNB4ErR05UODgqX9tMNUZObne7rJ4WCNxrnlxZXZ4ocXBDougn2JIqCzw4zeMvd5+jm5jC1gQLqXRrTufu0tPgA49ffeP5/NgT0G8lsK9LNR4y+JfFAmst97r9jGti3nAlMe8Y/6YO97dv3X+lwo4fc+Do+WDh5SvDfvv+wpq3sCXRvHA6APnBsTi/1u2ZaAG/xrJVJsoTLNoQVC9NFzoapL/oUStDZ+XlwL43p0voBtXLfmA+qTBwG0grOYx976W6jKHF8/nxewANO20kOwMAAA==",
+  "baseline_sha256": "b304eb76ba4ab5210b0ad62e146cba035d86da0218499d890f142333c3471031",
+  "cut_suffix": "\n\n_[Child PR text cut. Use the child reference to check the authorized redacted trace. Recover only if both comparisons match.]_",
+  "legacy_suffix": "\n\n_[truncated by the runner to fit the report size cap]_",
+  "server_suffix": "\n\n_[truncated by Fishhawk to fit the child_pushed audit bound]_",
+  "capability": {
+    "prompt_request": {
+      "X-Fishhawk-Child-PR-Body": "v1"
+    },
+    "prompt_fields": "{\"stage_attempt\":\"2026-11-27T11:00:00Z\",\"supports_child_pr_body_status\":true}",
+    "head_path": "/v0/stages/22222222-3333-4444-5555-666666666666/prompt-render",
+    "head_request": {
+      "X-Fishhawk-Child-PR-Body": "v1",
+      "X-Fishhawk-Child-Run": "11111111-2222-3333-4444-555555555555",
+      "X-Fishhawk-Stage-Attempt": "2026-11-27T11:00:00Z"
+    },
+    "head_response": {
+      "X-Fishhawk-Child-PR-Body": "v1"
+    }
+  },
+  "receipt": "{\"run_id\":\"11111111-2222-3333-4444-555555555555\",\"stage_id\":\"22222222-3333-4444-5555-666666666666\",\"variant\":\"redacted\",\"content_hash\":\"a42deeb660c59e90556a0e0a105bfcf2d58b011fd4f3df95cf0c90ee5bb3f053\",\"stage_state\":\"running\"}\n",
+  "baseline_receipt": "{\"run_id\":\"11111111-2222-3333-4444-555555555555\",\"stage_id\":\"22222222-3333-4444-5555-666666666666\",\"variant\":\"redacted\",\"content_hash\":\"b304eb76ba4ab5210b0ad62e146cba035d86da0218499d890f142333c3471031\",\"stage_state\":\"running\"}\n",
+  "reports": {
+    "absent": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"pr_body_status\":\"absent\",\"pr_body_raw_bytes\":0,\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\"}",
+      "signature": "3b14552cb7b8a6b543b6ef70b88f9f2fe62b923b08f6206955269a26a1302ae900b7d5c16cd7dae1926bb343dec85d2fdabfe330b67007efada629928950b20c"
+    },
+    "withheld": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"pr_body_status\":\"withheld\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\"}",
+      "signature": "6cf12b22bb2509c3d71871a88e73b05eed989bdd1f2cf26db30a1a36fdde491e13600a597f8194ad6b5fe9af40bd1b5a41e0b834525ec98ce0890c73d55f4f0c"
+    },
+    "recorded": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"body\":\"## Notes\\r\\nCafé \\u003c\\u0026\\u003e  \",\"pr_body_status\":\"recorded\",\"pr_body_raw_bytes\":21,\"pr_body_copy\":\"unavailable\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\"}",
+      "signature": "53431a767791cb8c4e617880f9d65fe44a56d382de38bb650410106f401979e1b9343609a62b261e9595bf04bf0c468a978b60dcef3511ccaa0d4dc1b697b604"
+    },
+    "truncated": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:7967}}\\n\\n_[Child PR text cut. Use the child reference to check the authorized redacted trace. Recover only if both comparisons match.]_\",\"pr_body_status\":\"truncated\",\"pr_body_raw_bytes\":8427,\"pr_body_copy\":\"matched\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\",\"pr_body_trace_attempt\":\"2026-11-27T11:00:00Z\",\"pr_body_bundle_sha256\":\"a42deeb660c59e90556a0e0a105bfcf2d58b011fd4f3df95cf0c90ee5bb3f053\",\"pr_body_sha256\":\"b1a2d7b988f17f52a367ff526b0889d92b20204707da1cd72ca3f7cca0a6b47b\"}",
+      "signature": "4e13fef791e27d42cac213756d542e855f93c68213244427c8686ec4e10da008943b4bc7d37523b07bb2da3d1e53b911d8bff80481b6d94c88dc69d51a51720b"
+    },
+    "omitted": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:7967}}\\n\\n_[Child PR text cut. Use the child reference to check the authorized redacted trace. Recover only if both comparisons match.]_\",\"pr_body_status\":\"truncated\",\"pr_body_raw_bytes\":8427,\"pr_body_copy\":\"unavailable\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\"}",
+      "signature": "feb9e9ae9324687403c2c780de47c9e98cb0c6ac344a8d330535d5e324d81198c8bddf3fd61ed3f36dce8020d2d35459520496fe594f5dad3dcd3d86b30d1605"
+    },
+    "missing_comparison": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:7967}}\\n\\n_[Child PR text cut. Use the child reference to check the authorized redacted trace. Recover only if both comparisons match.]_\",\"pr_body_status\":\"truncated\",\"pr_body_raw_bytes\":8427,\"pr_body_copy\":\"unknown\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\"}",
+      "signature": "9363e44262bb3063dd68f7c8a9b253f0a1dd04f9d1b386858c14f194de6dce4a86fd212b7d76a0892c60a68e0a652df81d7d7cd3aacbd58868ee3155010af40f"
+    },
+    "dropped_over_cap": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"{{x:31920}}\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"pr_body_status\":\"dropped_over_cap\",\"pr_body_raw_bytes\":8427,\"pr_body_copy\":\"matched\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\",\"pr_body_trace_attempt\":\"2026-11-27T11:00:00Z\",\"pr_body_bundle_sha256\":\"a42deeb660c59e90556a0e0a105bfcf2d58b011fd4f3df95cf0c90ee5bb3f053\",\"pr_body_sha256\":\"b1a2d7b988f17f52a367ff526b0889d92b20204707da1cd72ca3f7cca0a6b47b\"}",
+      "signature": "2dd8f4b4364117ce6b2c1b601eaac475b8acf0a6e7a1896aac9f14ae396ec7f269cf28d49a7ae18cee6b0a3de3b932e6df4a9e48030ebad849648c609262d30f"
+    },
+    "legacy": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:8039}}\\n\\n_[truncated by the runner to fit the report size cap]_\"}",
+      "signature": "a53aa6477588f62c59d672343fa3fbb9ed4c049178d895c0ad3abff9d48e9e548bd40015892da1600840aa5a3afcf974266c7ef4058e831dc096caef8b7cdc0a"
+    },
+    "checkpoint": {
+      "json": "{\"outcome\":\"failed\",\"category\":\"B\",\"reason\":\"push failed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"verified_tree_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"resume_kind\":\"push\",\"title\":\"fix(runner): retain child text\",\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:8095}}\",\"pr_body_status\":\"truncated\",\"pr_body_raw_bytes\":8427,\"pr_body_copy\":\"matched\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\",\"pr_body_trace_attempt\":\"2026-11-27T11:00:00Z\",\"pr_body_bundle_sha256\":\"a42deeb660c59e90556a0e0a105bfcf2d58b011fd4f3df95cf0c90ee5bb3f053\",\"pr_body_sha256\":\"b1a2d7b988f17f52a367ff526b0889d92b20204707da1cd72ca3f7cca0a6b47b\"}",
+      "signature": "eedfc2607b3b249025e7b118559a615cf2aeaf81f251656fe8d72ecd03e8df1b1e57c1d7cc21f398e96340bf2b147cc5be11533d540e41f8ba904c584651ab0a"
+    },
+    "checkpoint_omitted": {
+      "json": "{\"outcome\":\"failed\",\"category\":\"B\",\"reason\":\"push failed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"verified_tree_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"resume_kind\":\"push\",\"title\":\"fix(runner): retain child text\",\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:8095}}\",\"pr_body_status\":\"truncated\",\"pr_body_raw_bytes\":8427,\"pr_body_copy\":\"unavailable\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\"}",
+      "signature": "b91e09fefd7789964e54554b43294ab5e9f005e6548b9dad516f05e5afe65f72f78e0faa3a46df9a4a1154bbda189f5ebe97e9eeb14d8fbcbcc7b9b084300301"
+    },
+    "aggressive_retry": {
+      "json": "{\"outcome\":\"failed\",\"category\":\"B\",\"reason\":\"push failed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"verified_tree_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"resume_kind\":\"push\",\"pr_body_status\":\"dropped_over_cap\",\"pr_body_raw_bytes\":8427,\"pr_body_copy\":\"matched\",\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T11:00:00Z\",\"pr_body_trace_attempt\":\"2026-11-27T11:00:00Z\",\"pr_body_bundle_sha256\":\"a42deeb660c59e90556a0e0a105bfcf2d58b011fd4f3df95cf0c90ee5bb3f053\",\"pr_body_sha256\":\"b1a2d7b988f17f52a367ff526b0889d92b20204707da1cd72ca3f7cca0a6b47b\"}",
+      "signature": "65284d8511de5104eab51f6ac5c3acf93ce85701da5a31b7b57a88cf1ce4b63ddfbb044d44446bc36263fd837972a535f00ece072d266d8444eb1963b3831b0b"
+    },
+    "legacy_retry": {
+      "json": "{\"outcome\":\"failed\",\"category\":\"B\",\"reason\":\"push failed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"verified_tree_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"resume_kind\":\"push\"}",
+      "signature": "f56f4ff9a6822d82172373694dba0cd21356844b0f5d96bd128328ce3dd0874a55e6ebe3b2b9d65d1c162e608d7af847a775d1743e514e8ff611ed9d3d329c01"
+    },
+    "resumed": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:8095}}\",\"pr_body_status\":\"recorded\",\"pr_body_raw_bytes\":8192,\"pr_body_copy\":\"unknown\",\"pr_body_prior_status\":\"truncated\",\"pr_body_prior_bytes\":8427,\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T13:00:00Z\",\"pr_body_resumed\":true}",
+      "signature": "75641dd06e2a9833921ed54295a2655d2fc25a22cdc9c8a9786bfdcee6f4c7b7db2c9dba60fa46d7902824e9e7569408ee90718801a3790d484fe8ff8c620702"
+    },
+    "resume_after_retry": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"pr_body_status\":\"absent\",\"pr_body_raw_bytes\":0,\"pr_body_copy\":\"unknown\",\"pr_body_prior_status\":\"dropped_over_cap\",\"pr_body_prior_bytes\":8427,\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T13:00:00Z\",\"pr_body_resumed\":true}",
+      "signature": "2a57187a8e06f48bb51b385579e0813c775442ccb4c070f86da91edac2acf1c7b65814a5e9ff0bbb6e5077f9f8eab97a077b39fcbd2605cb05016c16a5bd5d0a"
+    },
+    "rearm": {
+      "json": "{\"outcome\":\"failed\",\"category\":\"B\",\"reason\":\"push failed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"verified_tree_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"resume_kind\":\"push\",\"title\":\"fix(runner): retain child text\",\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:8095}}\",\"pr_body_status\":\"recorded\",\"pr_body_raw_bytes\":8192,\"pr_body_copy\":\"unknown\",\"pr_body_prior_status\":\"truncated\",\"pr_body_prior_bytes\":8427,\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T13:00:00Z\",\"pr_body_resumed\":true}",
+      "signature": "3d7f206331096c396205ac335fb418ee9a25c0db9433fe91756ee95a3e63474f116cd1de1d4f5304a70b27fe3031a39582a8fd9b597ef6e8c797e1ee11e8ad09"
+    },
+    "resume_after_rearm": {
+      "json": "{\"outcome\":\"pushed\",\"branch\":\"fishhawk/run-11111111/slice-1\",\"head_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"files_changed_count\":1,\"body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:8095}}\",\"pr_body_status\":\"recorded\",\"pr_body_raw_bytes\":8192,\"pr_body_copy\":\"unknown\",\"pr_body_prior_status\":\"truncated\",\"pr_body_prior_bytes\":8427,\"pr_body_run_id\":\"11111111-2222-3333-4444-555555555555\",\"pr_body_stage_id\":\"22222222-3333-4444-5555-666666666666\",\"pr_body_report_attempt\":\"2026-11-27T14:00:00Z\",\"pr_body_resumed\":true}",
+      "signature": "ea0fad222322e18bf19a9de5921f78ff5016014f4c4b336bd3e70930291468b126ed8365a4920ce82717f5b8f34473e8e2e1e5fa35a5137e107dfa0d21c3c00b"
+    }
+  },
+  "served_fields": "{\"stage_attempt\":\"2026-11-27T13:00:00Z\",\"held_commit_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"held_commit_branch\":\"fishhawk/run-11111111/slice-1\",\"held_commit_base_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"held_commit_resume_kind\":\"push\",\"held_commit_verified_tree_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"supports_push_resume\":true,\"held_commit_pr_title\":\"fix(runner): retain child text\",\"held_commit_pr_body\":\"## Summary\\r\\nCafé 🐟 \\u003c\\u0026\\u003e \\\"quoted\\\" \\\\ path  \\n[REDACTED:authorization-bearer]\\r\\n## Test plan\\n- [ ] {{x:8095}}\",\"held_commit_pr_body_status\":\"truncated\",\"held_commit_pr_body_raw_bytes\":8427,\"supports_child_pr_body_status\":true}",
+  "served_after_retry_fields": "{\"stage_attempt\":\"2026-11-27T13:00:00Z\",\"held_commit_pr_body_status\":\"dropped_over_cap\",\"held_commit_pr_body_raw_bytes\":8427,\"supports_child_pr_body_status\":true}",
+  "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "trace_signature": "9ee0cc3e006b1efdc2d9a600af36b7e64daead8ad7a5f346fce2256c7b9c34da02dbbf5bf0720022f3d819e41c7660c5c71302645e81353f22c6e7aee08f000b",
+  "baseline_signature": "834da2f0dcde82413cea50fc4452e75dd4401193b2c0b59c2c5516a4418e1254032bc8685e3df57ecebb6d525bd249206d47c26edb6f746e9de4f0b8585e2c0c",
+  "prompt_signature": "37e280584156413e3dea04bdb411fe761ab5096063ec3b4682449bda06ca5d3d76647ac607e7b5081219bec3359cfa043137c6056a097cd0adc22ea18af0cb07"
+}

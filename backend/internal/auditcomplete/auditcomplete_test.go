@@ -910,6 +910,11 @@ func TestCompute_Rule5_FixupPushedHead_NotForeign(t *testing.T) {
 	if containsKind(missing, auditcomplete.MissingForeignCommit) {
 		t.Errorf("fixup_pushed head should be a known SHA, not foreign_commit; got %+v", missing)
 	}
+	// A later winner must not erase earlier provenance from rule 5.
+	ar.appendChained(t, runID, &implID, "fixup_pushed", json.RawMessage(`{"head_sha":"later"}`))
+	if state, missing, err := auditcomplete.Compute(context.Background(), runID, d); err != nil || state != stagecheck.StatePass {
+		t.Errorf("earlier fix-up lost after newer report: %s, missing=%+v, err=%v", state, missing, err)
+	}
 }
 
 // --- #3415: rule 5 honors operator_commit_vouched ---
@@ -1613,9 +1618,6 @@ func TestIntegrationSeamConstants_MatchStoredRowLiterals(t *testing.T) {
 	}
 }
 
-// TestLatestReportedHeadSHA covers the shared resolver's precedence + ordering
-// (#1682): fixup_pushed wins over child_pushed wins over pull_request_opened;
-// within a category the highest-sequence entry wins; no head → (_, false).
 func TestLatestReportedHeadSHA(t *testing.T) {
 	entry := func(cat, sha string, seq int64) *audit.Entry {
 		return &audit.Entry{Category: cat, Sequence: seq,
@@ -1627,6 +1629,13 @@ func TestLatestReportedHeadSHA(t *testing.T) {
 		want    string
 		wantOK  bool
 	}{
+		{"no usable report", []*audit.Entry{nil, entry("fixup_pushed", "", 4), entry("other", "x", 5)}, "", false},
+		// Synthetic signed sequence isolates an absent category's zero value.
+		{"absent category cannot win", []*audit.Entry{entry("fixup_pushed", "only", -1)}, "only", true},
+		{"sequence zero", []*audit.Entry{entry("pull_request_opened", "zero", 0)}, "zero", true},
+		{"first usable at equal sequence", []*audit.Entry{
+			entry("fixup_pushed", "", 3), entry("fixup_pushed", "first", 3), entry("fixup_pushed", "second", 3),
+		}, "first", true},
 		{"empty", nil, "", false},
 		{"pr only", []*audit.Entry{entry("pull_request_opened", "pr", 1)}, "pr", true},
 		{"fixup beats pr", []*audit.Entry{
@@ -1637,11 +1646,11 @@ func TestLatestReportedHeadSHA(t *testing.T) {
 			entry("pull_request_opened", "pr", 1),
 			entry("child_pushed", "child", 3),
 		}, "child", true},
-		{"fixup beats child and pr", []*audit.Entry{
+		{"child after fixup", []*audit.Entry{
 			entry("pull_request_opened", "pr", 1),
 			entry("child_pushed", "child", 3),
 			entry("fixup_pushed", "fix", 2),
-		}, "fix", true},
+		}, "child", true},
 		{"newest fixup by sequence", []*audit.Entry{
 			entry("fixup_pushed", "old", 2),
 			entry("fixup_pushed", "new", 9),
@@ -1661,6 +1670,23 @@ func TestLatestReportedHeadSHA(t *testing.T) {
 			got, ok := auditcomplete.LatestReportedHeadSHA(tc.entries)
 			if got != tc.want || ok != tc.wantOK {
 				t.Errorf("LatestReportedHeadSHA = (%q, %v); want (%q, %v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+	for name, ignored := range map[string]*audit.Entry{
+		"nil":        nil,
+		"malformed":  {Category: "fixup_pushed", Sequence: 9, Payload: json.RawMessage(`{"head_sha":"bad"}!`)},
+		"missing":    {Category: "fixup_pushed", Sequence: 9, Payload: json.RawMessage(`{}`)},
+		"null":       {Category: "fixup_pushed", Sequence: 9, Payload: json.RawMessage(`{"head_sha":null}`)},
+		"empty SHA":  entry("fixup_pushed", "", 9),
+		"outcome":    entry("acceptance_outcome_recorded", "bad", 9),
+		"not pushed": entry("acceptance_scenarios_not_pushed", "bad", 9),
+		"conflict":   entry("conflict_resolution_pushed", "bad", 9),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := auditcomplete.LatestReportedHeadSHA([]*audit.Entry{entry("fixup_pushed", "F", 2), ignored})
+			if !ok || got != "F" {
+				t.Errorf("got (%q, %v), want earlier F", got, ok)
 			}
 		})
 	}
@@ -3154,24 +3180,28 @@ func TestCompute_SupersededStageExemptsTraceRule(t *testing.T) {
 	})
 }
 
-// TestHeadReportCategories_AcceptanceScenariosPushedWinsPrecedence (E72.4 /
-// #3328): the acceptance runner's post-verdict scenario-corpus commit is the
-// newest run-authored commit, so its head wins over a fixup_pushed head even
-// at a lower sequence — and it sits FIRST in HeadReportCategoriesByPrecedence.
-func TestHeadReportCategories_AcceptanceScenariosPushedWinsPrecedence(t *testing.T) {
-	if auditcomplete.HeadReportCategoriesByPrecedence[0] != "acceptance_scenarios_pushed" {
-		t.Fatalf("HeadReportCategoriesByPrecedence[0] = %q, want acceptance_scenarios_pushed", auditcomplete.HeadReportCategoriesByPrecedence[0])
-	}
+func TestHeadReportCategories_NewestSequenceWins(t *testing.T) {
 	entry := func(cat, sha string, seq int64) *audit.Entry {
-		return &audit.Entry{Category: cat, Sequence: seq, Payload: json.RawMessage(`{"head_sha":"` + sha + `"}`)}
+		return &audit.Entry{Category: cat, Sequence: seq, Timestamp: time.Unix(100-seq, 0),
+			Payload: json.RawMessage(`{"head_sha":"` + sha + `"}`)}
 	}
-	got, ok := auditcomplete.LatestReportedHeadSHA([]*audit.Entry{
-		entry("pull_request_opened", "pr", 1),
-		entry("fixup_pushed", "fix", 9),
-		entry("acceptance_scenarios_pushed", "scenario", 5),
-	})
-	if !ok || got != "scenario" {
-		t.Errorf("LatestReportedHeadSHA = (%q, %v), want (scenario, true)", got, ok)
+	check := func(want string, rows ...*audit.Entry) {
+		t.Helper()
+		if got, ok := auditcomplete.LatestReportedHeadSHA(rows); !ok || got != want {
+			t.Errorf("got (%q, %v), want %q by sequence (#5160). Check auditcomplete, auditcheckpublisher, webhook and drive READMEs, server/docs/{acceptance,review,merge}.md, docs/architecture/{audit-complete,webhook-dispatcher}.md, docs/issue-comment-surfaces.md and docs/api/{v0.md,v0.openapi.yaml}", got, ok, want)
+		}
+	}
+	s1 := entry("acceptance_scenarios_pushed", "S1", 5)
+	f := entry("fixup_pushed", "F", 9)
+	s2 := entry("acceptance_scenarios_pushed", "S2", 10)
+	check("F", f, s1)
+	check("S2", s2, f, s1)
+	// Synthetic ties alone use the historical category order. Reverse
+	// input order so that picking the first row globally would fail.
+	order := []string{"acceptance_scenarios_pushed", "fixup_pushed", "child_pushed", "pull_request_opened"}
+	for i, cat := range order[:3] {
+		check("P", entry("pull_request_opened", "P", 11), entry(cat, "push", 10))
+		check(cat, entry(order[i+1], "other", 5), entry(cat, cat, 5))
 	}
 }
 
@@ -3392,12 +3422,9 @@ func TestCompute_Rule5_MalformedConflictResolutionPayload_Skipped(t *testing.T) 
 //     succeedConflictResolutionPushStage writes, and that row carries the merge
 //     commit in head_sha — so the alias in server/conflictresolution.go and both
 //     ledger readers name the same rows.
-//  2. HeadReportCategoriesByPrecedence does NOT contain it. Nothing in the
-//     compiler stops a later edit from folding the category into that precedence
-//     ordering, which would silently shadow a newer fixup_pushed head for the
-//     acceptance head binding, Option C's head-aware retry and the Check Run
-//     target. The exact contents are asserted so an in-place mutation of the
-//     shared package-level slice fails here too.
+//  2. Keep the ordinary target and read order exact. Including conflict
+//     heads would introduce a second conflict read in rule 5 and retarget
+//     ordinary publishes before the verified at-head path (ADR-090 D2).
 func TestConflictResolutionSeamConstant_MatchesStoredRowLiteral(t *testing.T) {
 	if auditcomplete.CategoryConflictResolutionPushed != "conflict_resolution_pushed" {
 		t.Errorf("CategoryConflictResolutionPushed = %q, want the stored-row literal",
@@ -3423,7 +3450,7 @@ func TestConflictResolutionSeamConstant_MatchesStoredRowLiteral(t *testing.T) {
 	for _, c := range got {
 		if c == auditcomplete.CategoryConflictResolutionPushed {
 			t.Errorf("conflict_resolution_pushed must stay OUT of HeadReportCategoriesByPrecedence "+
-				"(it is a ledger-only membership category; a precedence position would shadow a newer fixup head): %v", got)
+				"(use the separate conflict read and verified at-head publish): %v", got)
 		}
 	}
 }

@@ -2151,7 +2151,7 @@ func (d *Dispatcher) decomposedParentSkipReason(ctx context.Context, r *run.Run)
 }
 
 // currentRunHeadSHA returns the run's CURRENT RECORDED head (#4706): the head
-// auditcomplete.LatestReportedHeadSHA resolves over the run's head-report
+// auditcomplete.LatestReportedHeadSHA selects by greatest sequence across four
 // categories (auditcomplete.HeadReportCategoriesByPrecedence), the same
 // resolver and membership server.latestRunHeadSHA reads. It is Fishhawk's
 // audit-ledger head, NOT a forge read: when the ledger lags the forge (an
@@ -2240,7 +2240,7 @@ func (d *Dispatcher) supersededCheckSkipReason(ctx context.Context, r *run.Run, 
 //     cancelled/stale check whose supersession is PROVEN — the check's head
 //     and the run's current recorded head are both non-empty and differ
 //     (check_superseded_by_newer_head). The current head is Fishhawk's
-//     audit-ledger head (auditcomplete precedence), not forge authority; no
+//     audit-ledger head by sequence, not forge authority; no
 //     artifact or payload cross-check is made. Two cases stay separate: a
 //     CLEAN MISS (no ledger head and no pull_request artifact head) leaves the
 //     head unknown, proves nothing, and the retry proceeds as before; a ledger

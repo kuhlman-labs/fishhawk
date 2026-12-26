@@ -1,0 +1,14 @@
+id: scenario:issue-5061/unreadable-readme-exits-2
+statement: On a temporary copy of docs/adr whose README.md is replaced by a directory, scripts/check-adr --records-table <copy> exits 2 (not 0 or 1). Stderr says reading README.md FAILED and that the gate refuses to report a clean tree, and stdout carries no consistency line.
+verify_hint: 'CLI: rm the copy''s README.md, mkdir README.md, run scripts/check-adr --records-table <copy>; observe exit 2, ''FAILED'' and ''refusing to report a clean tree'' on stderr.'
+steps: 'Posture B: copied docs/adr from the sanctioned checkout to a temp dir. Ran rm README.md, then mkdir README.md. Ran scripts/check-adr --records-table <copy>.'
+assertions:
+    expected: exit 2, 'FAILED' and 'refusing to report a clean tree' on stderr, and no consistency line
+    observed_at_record: 'rc=2 with empty stdout. stderr: ''check-adr: reading <copy>/README.md FAILED: not a regular file — refusing to report a clean tree''.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

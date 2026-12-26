@@ -1156,17 +1156,15 @@ type AwaitReviewInput struct {
 	LongWait bool `json:"long_wait,omitempty" jsonschema:"unlock the 7200s timeout cap WITHOUT a progressToken (default false = 600s cap). There is no keep-alive on this path, so your MCP client's own idle timeout may still cut the call short — but the wait holds no state and is resumable, so a cut-short call is a safe no-op to re-issue"`
 }
 
-// AwaitReviewOutput is the fishhawk_await_review response. Status mirrors
-// ReviewStatus.Status. WaitedSeconds reports the elapsed wall time so the
-// caller can see whether it returned immediately or polled. Message is
-// populated only on a pending-after-timeout result and names the
-// actionable next step.
+// AwaitReviewOutput includes wait-only diagnostics and interruptions.
+// Neither stranded nor amendment_pending changes ReviewStatus or eligibility.
 type AwaitReviewOutput struct {
+	amendmentOutput
 	Stage         string       `json:"stage"`
-	Status        string       `json:"status" jsonschema:"one of none, pending, complete, skipped, failed, stranded"`
+	Status        string       `json:"status" jsonschema:"one of none, pending, complete, skipped, failed, stranded, amendment_pending"`
 	Reviews       []PlanReview `json:"reviews,omitempty" jsonschema:"decoded verdicts when status=complete; synthesized skipped verdict(s) when status=skipped; synthesized failure reason when status=failed"`
 	WaitedSeconds float64      `json:"waited_seconds" jsonschema:"elapsed wall time spent waiting"`
-	Message       string       `json:"message,omitempty" jsonschema:"actionable explanation when status=pending after the timeout"`
+	Message       string       `json:"message,omitempty" jsonschema:"actionable advice for pending, stranded or amendment_pending"`
 	// PollIntervalSeconds carries the server-suggested poll cadence (#879)
 	// on a pending-after-timeout result so a resuming/idempotent re-caller
 	// (or an agent switching to fishhawk_get_run_status polling) uses the
@@ -1246,8 +1244,7 @@ func clampAwaitTimeoutHeartbeat(n int, heartbeat, longWait bool) int {
 // the ergonomic replacement for curl-polling GET /v0/runs/{id}/audit for a
 // plan_reviewed / implement_reviewed entry: the tool blocks until the
 // verdict lands (or the review is skipped / was never configured) or the
-// timeout elapses. Read-only per ADR-021 — it only polls the audit
-// endpoint, server-side, on an injectable interval.
+// timeout elapses or a pending amendment interrupts. Read-only per ADR-021.
 func registerAwaitReview(srv *mcp.Server, resolver *runResolver) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "fishhawk_await_review",
@@ -1272,6 +1269,12 @@ Resolves the review_status from the audit trail and:
     terminal WHILE the review is still in flight, the wait keeps polling (#1915):
     a dispatched review's verdict is recorded with no run-state guard, so it WILL
     land — the run flip is derived bookkeeping, not a review gate.
+
+  - "amendment_pending" interrupts a pending review for a scope request on
+    this run, its campaign or a visible workspace run. A partial scan can
+    miss requests. Use fishhawk_decide_scope_amendment on the filing run
+    (pending_amendment_run_id), then re-arm at the same review stage.
+    Review status and gate eligibility are unchanged.
 
 Idempotent / resumable: a timeout returns status "pending" plus
 poll_interval_seconds; the wait holds nothing — re-call to resume it, or
@@ -1445,74 +1448,99 @@ func (r *runResolver) awaitReview(ctx context.Context, req *mcp.CallToolRequest,
 	capSeconds := effectiveAwaitCap(heartbeat, in.LongWait)
 	timeout := clampAwaitTimeoutHeartbeat(in.TimeoutSeconds, heartbeat, in.LongWait)
 	start := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, start.Add(time.Duration(timeout)*time.Second))
+	probe := amendmentProbe{r: r, anchor: runID}
+	defer func() {
+		cancel()
+		probe.wg.Wait()
+	}()
 
-	// Fast path: terminal / none returns immediately without polling. The
-	// round is read ONCE and both the status and the #2712 strand diagnostic
-	// are derived from it, so the diagnostic costs no extra audit round-trip.
-	round, err := r.loadReviewRound(ctx, runID, in.Stage)
+	// Keep the last observed terminal state across transient GetRun errors
+	// (#1915, #4101), and re-probe the restart boundary on its per-call TTL.
+	var terminalState string
+	var boundaryCache healthBoundary
+	var lastStrand *reviewStrand
+	primary := func(ctx context.Context) (AwaitReviewOutput, bool, error) {
+		round, err := r.loadReviewRound(ctx, runID, in.Stage)
+		if err != nil {
+			return AwaitReviewOutput{}, false, err
+		}
+		st := r.reviewStatusFromRound(in.Stage, round)
+		if st.Status != "pending" {
+			return r.awaitTerminalOutput(in.Stage, st, start, heartbeat, capSeconds), true, nil
+		}
+		if out, done, ts := r.awaitRunTerminalBackstop(ctx, runID, in.Stage, st, start, heartbeat, capSeconds); done {
+			return out, true, nil
+		} else if ts != "" {
+			terminalState = ts
+		}
+		lastStrand = reviewRoundStrandFrom(round, r.resolveHealthBoundary(ctx, &boundaryCache, time.Now()))
+		if lastStrand.Stranded {
+			return r.awaitStrandedOutput(in.Stage, lastStrand, start, heartbeat, capSeconds), true, nil
+		}
+		return AwaitReviewOutput{}, false, nil
+	}
+	timedOut := func() AwaitReviewOutput {
+		return r.awaitPendingTimeoutOutput(in.Stage, timeout, start, terminalState, heartbeat, capSeconds, lastStrand)
+	}
+
+	out, done, err := primary(ctx)
+	if waitExpired(ctx) {
+		return nil, timedOut(), nil
+	}
 	if err != nil {
 		return nil, AwaitReviewOutput{}, fmt.Errorf("review status: %w", err)
 	}
-	st := r.reviewStatusFromRound(in.Stage, round)
-	if st.Status != "pending" {
-		return nil, r.awaitTerminalOutput(in.Stage, st, start, heartbeat, capSeconds), nil
-	}
-
-	// Pending: poll until a terminal entry lands, the run itself goes
-	// terminal WITHOUT a review in flight (the ADR-036 #874 non-stranding
-	// backstop), or the deadline fires. Check the run-terminal backstop once
-	// before the loop so a run that is already terminal at call time resolves
-	// (or, with an in-flight review, is flagged) without a poll tick.
-	//
-	// terminalState tracks the #1915 case: the run went terminal while the
-	// review is still in flight. The verdict is recorded with no run-state
-	// guard so it WILL land, so we keep polling — but a subsequent timeout must
-	// give advice for the observed terminal state rather than the ordinary
-	// still-running message (fishhawk_revive_run only for a failed run, #4101).
-	// Terminality is captured HERE (with a live context) rather than re-queried
-	// at timeout, where the poll context is already cancelled. It is
-	// overwritten only by a NON-EMPTY observation, so a transient GetRun error
-	// on a later tick never clears it.
-	terminalState := ""
-	if out, done, ts := r.awaitRunTerminalBackstop(ctx, runID, in.Stage, st, start, heartbeat, capSeconds); done {
+	if done {
 		return nil, out, nil
-	} else if ts != "" {
-		terminalState = ts
-	}
-
-	// Restart-strand probe (#2712). boundaryCache is PER-CALL state with a
-	// bounded TTL, re-probed across ticks: the restart that strands a review
-	// typically happens DURING this wait (an operator lands a sibling item
-	// with `scripts/dev post-merge` while this review is in flight), so a
-	// boundary pinned at call start could never see it. lastStrand carries the
-	// most recent verdict into the timeout message.
-	var boundaryCache healthBoundary
-	lastStrand := reviewRoundStrandFrom(round, r.resolveHealthBoundary(ctx, &boundaryCache, time.Now()))
-	if lastStrand.Stranded {
-		return nil, r.awaitStrandedOutput(in.Stage, lastStrand, start, heartbeat, capSeconds), nil
 	}
 
 	interval := r.reviewPollInterval
 	if interval <= 0 {
 		interval = defaultReviewPollInterval
 	}
-	pollCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-	defer cancel()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-
+	amendmentRelease := probe.start
+	var ready <-chan *amendmentHit
+	ready = amendmentRelease(ctx)
+	pollCtx := ctx
 	var progress float64
-	for {
+	for !waitExpired(pollCtx) {
 		select {
 		case <-pollCtx.Done():
-			return nil, r.awaitPendingTimeoutOutput(in.Stage, timeout, start, terminalState, heartbeat, capSeconds, lastStrand), nil
+			return nil, timedOut(), nil
+		case hit := <-ready:
+			ready = nil
+			if hit == nil || waitExpired(pollCtx) {
+				continue
+			}
+			// A conclusive primary read wins. Failure or expiry of this extra
+			// check alone must not erase a confirmed filing.
+			child, stop := awaitChild(pollCtx, defaultReviewPollInterval, 2)
+			out, done, err := primary(child)
+			confirmed := err == nil && done && !waitExpired(child)
+			stop()
+			if waitExpired(pollCtx) {
+				return nil, timedOut(), nil
+			}
+			if confirmed {
+				return nil, out, nil
+			}
+			fields, msg := hit.output(fmt.Sprintf("The %s review wait on run %s", in.Stage, runID), runID)
+			return nil, AwaitReviewOutput{
+				amendmentOutput:   fields,
+				Status:            "amendment_pending",
+				Stage:             in.Stage,
+				Message:           msg,
+				WaitedSeconds:     time.Since(start).Seconds(),
+				Heartbeat:         heartbeat,
+				TimeoutCapSeconds: capSeconds,
+			}, nil
 		case <-ticker.C:
-			// Best-effort progress heartbeat once per tick (opt-in): keeps a
-			// long wait from being aborted by the client's idle timeout. Emitted
-			// only when the caller supplied a progressToken AND the request
-			// carries a live session. A failed notify is SWALLOWED — the await is
-			// authoritative, the heartbeat advisory; a notify error must never
-			// terminate or fail the wait.
+			if waitExpired(pollCtx) {
+				return nil, timedOut(), nil
+			}
 			if progToken != nil && req != nil && req.Session != nil {
 				progress++
 				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
@@ -1521,40 +1549,22 @@ func (r *runResolver) awaitReview(ctx context.Context, req *mcp.CallToolRequest,
 					Message:       awaitReviewProgressMessage(in.Stage, time.Since(start), terminalState),
 				})
 			}
-			round, err := r.loadReviewRound(pollCtx, runID, in.Stage)
+			out, done, err := primary(pollCtx)
+			if waitExpired(pollCtx) {
+				return nil, timedOut(), nil
+			}
 			if err != nil {
-				// A deadline hit mid-poll cancels the in-flight request;
-				// that is a timeout, not a transport failure — return
-				// pending rather than surfacing the cancellation as an error.
-				if pollCtx.Err() != nil {
-					return nil, r.awaitPendingTimeoutOutput(in.Stage, timeout, start, terminalState, heartbeat, capSeconds, lastStrand), nil
-				}
 				return nil, AwaitReviewOutput{}, fmt.Errorf("poll review status: %w", err)
 			}
-			st := r.reviewStatusFromRound(in.Stage, round)
-			if st.Status != "pending" {
-				return nil, r.awaitTerminalOutput(in.Stage, st, start, heartbeat, capSeconds), nil
-			}
-			// Still pending: re-derive the strand verdict, re-probing the
-			// restart boundary on the TTL so a restart landing MID-WAIT is seen
-			// by THIS call rather than only by a subsequent one (#2712).
-			lastStrand = reviewRoundStrandFrom(round, r.resolveHealthBoundary(pollCtx, &boundaryCache, time.Now()))
-			if lastStrand.Stranded {
-				return nil, r.awaitStrandedOutput(in.Stage, lastStrand, start, heartbeat, capSeconds), nil
-			}
-			// Still pending: the review hasn't landed a verdict. If the run
-			// itself has gone terminal with NO review in flight the review
-			// never will — resolve now (#874). With a review still in flight
-			// keep polling (its verdict is recorded unguarded and WILL land)
-			// but record the terminal state so a timeout gives state-specific
-			// advice (#1915, #4101).
-			if out, done, ts := r.awaitRunTerminalBackstop(pollCtx, runID, in.Stage, st, start, heartbeat, capSeconds); done {
+			if done {
 				return nil, out, nil
-			} else if ts != "" {
-				terminalState = ts
+			}
+			if ready == nil {
+				ready = amendmentRelease(pollCtx)
 			}
 		}
 	}
+	return nil, timedOut(), nil
 }
 
 // awaitTerminalOutput builds the response for a resolved (non-pending)

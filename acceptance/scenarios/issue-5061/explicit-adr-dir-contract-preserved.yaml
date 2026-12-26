@@ -1,0 +1,14 @@
+id: scenario:issue-5061/explicit-adr-dir-contract-preserved
+statement: On a temporary copy of docs/adr where ADR-118's title is rewritten to the same new string in both its record front matter and its index.json entry, with README.md untouched (the issue-4699 repro shape), scripts/check-adr <copy> without --records-table exits 0. Its stdout says the Records table was not compared. The same copy with --records-table exits 1 with a [C-table-stale] line naming ADR-118's record and the title field.
+verify_hint: 'CLI: run scripts/check-adr <copy> and scripts/check-adr --records-table <copy>; observe exit 0 with ''the Records table was not compared'' on stdout, then exit 1 with the [C-table-stale] ''title'' stdout line.'
+steps: 'Posture B: copied docs/adr from the sanctioned checkout to a temp dir. Rewrote ADR-118''s title to ''Review changes are judged by a renamed rule'' in both its record front matter and its index.json entry, leaving README.md untouched. Ran scripts/check-adr <copy>, then scripts/check-adr --records-table <copy>.'
+assertions:
+    expected: exit 0 with 'the Records table was not compared' on stdout, then exit 1 with a [C-table-stale] title line
+    observed_at_record: 'Without the flag: rc=0 with ''167 record(s) consistent with ...; the Records table was not compared (pass --records-table to compare it for an explicit ADR_DIR)''. With the flag: rc=1 with ''[C-table-stale] line 700: docs/adr/118-review-changes-judged-not-repinned.md field ''title'' ...''.'
+    repro_handle: scripts/check-adr <copy>; scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

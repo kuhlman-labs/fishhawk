@@ -728,6 +728,52 @@ type PromoteRequest struct {
 	// appends merge_queue_promoted through it (on tx), so a promotion never
 	// commits unaudited.
 	Record func(ctx context.Context, tx pgx.Tx, p Promotion) error
+	// Guard is OPTIONAL (nil: no check). It runs inside the promotion
+	// transaction, under the base lock, only on a CHANGED write: after the
+	// order key is written and the ADR-150 D4 invalidation set is computed,
+	// and BEFORE the invalidation hook and Record (README.md § "Promote
+	// guard"). Its reads must run on tx, never on another pooled connection
+	// while the base lock is held. A non-nil error is returned wrapped (%w)
+	// and rolls the whole promotion back: the order key, the invalidations
+	// and the train revision bump; neither the hook nor Record runs. The
+	// no-change paths (already at the promote target) and the no-room refusal
+	// never call it.
+	Guard func(ctx context.Context, tx pgx.Tx, c PromoteCheck) error
+	// Tx is OPTIONAL. When non-nil, the Postgres store runs the promotion on
+	// a savepoint of Tx (pgx.BeginFunc on Tx) instead of beginning its own
+	// transaction on the pool: it takes no second connection, and the
+	// promotion commits or rolls back with the caller's transaction. The
+	// watch promote passes WithLiveSeat's transaction (#6019, approval
+	// condition T2). Tx's tenant GUC, when set, applies to the promotion's
+	// statements; their account scoping stays explicit. The memory store
+	// ignores it.
+	Tx pgx.Tx
+}
+
+// PromoteCheck is what a promote Guard decides on.
+type PromoteCheck struct {
+	Base Base
+	// Entry is the promoted entry after the order-key write.
+	Entry Entry
+	// OldPosition and NewPosition are Promotion's.
+	OldPosition int
+	NewPosition int
+	// Passed is every unmarked held entry of the base that was ahead of the
+	// promoted entry before the write and is behind it after, in the old
+	// queue order: complete, never capped. Never nil.
+	Passed []PassedEntry
+	// Invalidated is the promotion's ADR-150 D4 invalidation set (cause
+	// promoted), the set Promotion.Invalidated reports; nil when none.
+	Invalidated []Invalidation
+}
+
+// PassedEntry is one held entry a promote passes.
+type PassedEntry struct {
+	EntryID uuid.UUID
+	RunID   uuid.UUID
+	// Promoted reports the entry carries an order key (an earlier promote
+	// keyed it; order_key IS NOT NULL).
+	Promoted bool
 }
 
 // Promotion is Promote's verdict.

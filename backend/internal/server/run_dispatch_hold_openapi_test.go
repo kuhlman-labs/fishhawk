@@ -27,9 +27,11 @@ type untilMergedOpenAPIProp struct {
 }
 
 type untilMergedOpenAPISchema struct {
+	Description          string                            `yaml:"description"`
 	AdditionalProperties *bool                             `yaml:"additionalProperties"`
 	Required             []string                          `yaml:"required"`
 	Properties           map[string]untilMergedOpenAPIProp `yaml:"properties"`
+	OneOf                []untilMergedOpenAPIProp          `yaml:"oneOf"`
 }
 
 type untilMergedOpenAPIOp struct {
@@ -123,18 +125,23 @@ func TestOpenAPI_RunDispatchHoldUntilMergedDocumented(t *testing.T) {
 		ExpiresAt:                &time.Time{},
 		EvidencePaths:            []string{"p"},
 	}
-	hold := schemas["RunDispatchHold"]
+	// RunDispatchHold is a oneOf since #6198: the visible payload is its
+	// closed RunDispatchHoldFull branch.
+	hold := schemas["RunDispatchHoldFull"]
 	if got, want := untilMergedPropKeys(hold), untilMergedJSONKeys(t, full); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("RunDispatchHold properties = %v; want the payload's keys %v", got, want)
+		t.Errorf("RunDispatchHoldFull properties = %v; want the payload's keys %v", got, want)
+	}
+	if hold.AdditionalProperties == nil || *hold.AdditionalProperties {
+		t.Error("RunDispatchHoldFull must set additionalProperties: false (a mixed payload must match neither oneOf branch)")
 	}
 	for _, k := range []string{"until_merged", "until_merged_unsatisfiable"} {
 		p := hold.Properties[k]
 		if p.Type != "array" || p.Items["$ref"] != "#/components/schemas/RunDispatchHoldTarget" {
-			t.Errorf("RunDispatchHold.%s = %+v; want an array of RunDispatchHoldTarget", k, p)
+			t.Errorf("RunDispatchHoldFull.%s = %+v; want an array of RunDispatchHoldTarget", k, p)
 		}
 	}
 	if hold.Properties["until_merged_satisfied"].Type != "boolean" {
-		t.Error("RunDispatchHold.until_merged_satisfied must be a boolean")
+		t.Error("RunDispatchHoldFull.until_merged_satisfied must be a boolean")
 	}
 
 	// Target: exactly untilMergedTargetState's keys; the state and reason
@@ -231,5 +238,136 @@ func TestOpenAPI_RunDispatchHoldWatchCodesDocumented(t *testing.T) {
 		if !strings.Contains(op.Description, want) {
 			t.Errorf("route description does not name %q", want)
 		}
+	}
+}
+
+// untilMergedFlatten collapses runs of whitespace, so a YAML block scalar's
+// line wrapping does not decide a phrase match.
+func untilMergedFlatten(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// TestOpenAPI_RunDispatchHoldRedactedShapeDocumented (#6198): RunDispatchHold
+// is exactly oneOf [RunDispatchHoldFull, RunDispatchHoldRedacted]; the
+// redacted branch is closed and carries exactly the keys the server marshals
+// for redactedInheritedDispatchHold(), both required and both enum [true];
+// the full branch is closed and has no held key, so a mixed payload matches
+// neither branch; and the schema and the marker's 409 name the redaction.
+func TestOpenAPI_RunDispatchHoldRedactedShapeDocumented(t *testing.T) {
+	doc := untilMergedLoadOpenAPI(t)
+	schemas := doc.Components.Schemas
+
+	wrapper, ok := schemas["RunDispatchHold"]
+	if !ok {
+		t.Fatal("RunDispatchHold is not documented")
+	}
+	refs := make([]string, 0, len(wrapper.OneOf))
+	for _, b := range wrapper.OneOf {
+		refs = append(refs, b.Ref)
+	}
+	wantRefs := []string{"#/components/schemas/RunDispatchHoldFull", "#/components/schemas/RunDispatchHoldRedacted"}
+	if strings.Join(refs, ",") != strings.Join(wantRefs, ",") {
+		t.Errorf("RunDispatchHold oneOf = %v; want exactly %v", refs, wantRefs)
+	}
+	if len(wrapper.Properties) != 0 || len(wrapper.Required) != 0 {
+		t.Errorf("RunDispatchHold must carry only the oneOf, got properties %v required %v", untilMergedPropKeys(wrapper), wrapper.Required)
+	}
+	desc := untilMergedFlatten(wrapper.Description)
+	for _, want := range []string{
+		`{"held": true, "inherited": true}`,
+		"could this caller GET the ancestor directly",
+		"EXACT account match",
+		"repository visibility",
+		"A visibility evaluation fault redacts",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("RunDispatchHold description does not name %q", want)
+		}
+	}
+
+	// Redacted: exactly the server's redacted marshal keys, closed, both
+	// required, both a boolean pinned to true.
+	red, ok := schemas["RunDispatchHoldRedacted"]
+	if !ok {
+		t.Fatal("RunDispatchHoldRedacted is not documented")
+	}
+	wantKeys := untilMergedJSONKeys(t, redactedInheritedDispatchHold())
+	if got := untilMergedPropKeys(red); strings.Join(got, ",") != strings.Join(wantKeys, ",") {
+		t.Errorf("RunDispatchHoldRedacted properties = %v; want the server's redacted keys %v", got, wantKeys)
+	}
+	if red.AdditionalProperties == nil || *red.AdditionalProperties {
+		t.Error("RunDispatchHoldRedacted must set additionalProperties: false")
+	}
+	req := append([]string(nil), red.Required...)
+	sort.Strings(req)
+	if strings.Join(req, ",") != strings.Join(wantKeys, ",") {
+		t.Errorf("RunDispatchHoldRedacted required = %v; want %v", red.Required, wantKeys)
+	}
+	var redEnums struct {
+		Components struct {
+			Schemas struct {
+				Redacted struct {
+					Properties map[string]struct {
+						Type string `yaml:"type"`
+						Enum []any  `yaml:"enum"`
+					} `yaml:"properties"`
+				} `yaml:"RunDispatchHoldRedacted"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	raw, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "docs", "api", "v0.openapi.yaml"))
+	if err != nil {
+		t.Fatalf("read openapi: %v", err)
+	}
+	if err := yaml.Unmarshal(raw, &redEnums); err != nil {
+		t.Fatalf("parse openapi: %v", err)
+	}
+	for _, k := range wantKeys {
+		p := redEnums.Components.Schemas.Redacted.Properties[k]
+		if p.Type != "boolean" || len(p.Enum) != 1 || p.Enum[0] != true {
+			t.Errorf("RunDispatchHoldRedacted.%s = %+v; want type boolean, enum [true]", k, p)
+		}
+	}
+
+	// Full: closed, and no held key (the key that marks the redacted branch).
+	full := schemas["RunDispatchHoldFull"]
+	if full.AdditionalProperties == nil || *full.AdditionalProperties {
+		t.Error("RunDispatchHoldFull must set additionalProperties: false")
+	}
+	if _, ok := full.Properties["held"]; ok {
+		t.Error("RunDispatchHoldFull must not declare held (it marks RunDispatchHoldRedacted)")
+	}
+
+	// The marker's 409 names the redacted details and the rule.
+	node, ok := doc.Paths["/v0/runs/{run_id}/stages/{stage_id}/host-dispatch"]["post"]
+	if !ok {
+		t.Fatal("POST /v0/runs/{run_id}/stages/{stage_id}/host-dispatch is not documented")
+	}
+	var marker untilMergedOpenAPIOp
+	if err := node.Decode(&marker); err != nil {
+		t.Fatalf("decode the host-dispatch operation: %v", err)
+	}
+	r409 := untilMergedFlatten(marker.Responses["409"].Description)
+	for _, want := range []string{
+		"`details` is exactly `{run_id, stage_id, held: true, inherited: true}`",
+		"could not GET directly",
+		"the message names no ancestor",
+	} {
+		if !strings.Contains(r409, want) {
+			t.Errorf("host-dispatch 409 description does not name %q", want)
+		}
+	}
+
+	// The dispatch-hold route names the redacted shape on its own response.
+	hnode, ok := doc.Paths["/v0/runs/{run_id}/dispatch-hold"]["post"]
+	if !ok {
+		t.Fatal("POST /v0/runs/{run_id}/dispatch-hold is not documented")
+	}
+	var hop untilMergedOpenAPIOp
+	if err := hnode.Decode(&hop); err != nil {
+		t.Fatalf("decode the dispatch-hold operation: %v", err)
+	}
+	if !strings.Contains(untilMergedFlatten(hop.Description), "redacted to `{\"held\": true, \"inherited\": true}`") {
+		t.Error("dispatch-hold route description does not name the redacted shape")
 	}
 }

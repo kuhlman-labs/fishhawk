@@ -138,7 +138,9 @@ ELIGIBILITY (each refusal is decided before anything is written):
     set over a watch-protected episode, which supersedes it (SUPERSEDE below)
   - clear releases only the run's OWN hold: when the run still inherits an
     ancestor's hold, dispatch_hold names that ancestor (held_run_id); clear it
-    there
+    there. When that ancestor is outside your visibility, dispatch_hold is
+    exactly {held: true, inherited: true}: the ancestor is not named and only
+    a caller who can see it can clear it
   - a clear releases the hold EPISODE it observed: when a newer hold landed in
     between, the clear records nothing (changed false) and dispatch_hold names
     the newer hold (its audit_sequence)
@@ -453,6 +455,11 @@ func (r *runResolver) holdDispatch(ctx context.Context, _ *mcp.CallToolRequest, 
 	return nil, out, nil
 }
 
+// holdDispatchRedactedInheritedClause completes a next_step for the redacted
+// hold shape {held, inherited} (E116.46 / #6198): the ancestor is outside
+// the caller's visibility and is not named.
+const holdDispatchRedactedInheritedClause = "an operator dispatch hold from an ancestor run outside your visibility; the ancestor is not named (dispatch_hold is {held, inherited} only), so this run's new dispatches stay parked. It can be cleared only on that ancestor, by a caller who can see it (fishhawk_hold_dispatch action clear there); do not dispatch past it."
+
 // holdDispatchNextStep names what happens next. It is built from ids, flags
 // and sequences only: the operator's reason, the evidence paths and the
 // expiry timestamp never enter it. Pure so a table test pins it. A
@@ -481,6 +488,10 @@ func holdDispatchNextStepBase(out HoldDispatchOutput) string {
 			return fmt.Sprintf("Dispatch hold on run %s renewed (audit sequence %d): dispatch_hold.expires_at is its new expiry, after which the hold lapses on its own. Renew again before then with a fresh reason, or release it early with fishhawk_hold_dispatch action clear.",
 				out.RunID, out.AuditSequence)
 		}
+		if hold.redacted() {
+			return fmt.Sprintf("Run %s's hold was not renewed: the run carries no current hold of its own to renew, and it inherits %s Nothing was recorded.",
+				out.RunID, holdDispatchRedactedInheritedClause)
+		}
 		if hold != nil {
 			return fmt.Sprintf("Run %s's hold was not renewed: the episode you named is no longer current; dispatch_hold names the current hold (audit sequence %d). Nothing was recorded. Re-read it with fishhawk_get_run_status and renew that episode only if it should be extended.",
 				out.RunID, hold.AuditSequence)
@@ -504,6 +515,16 @@ func holdDispatchNextStepBase(out HoldDispatchOutput) string {
 			return fmt.Sprintf("Run %s already carries its own dispatch hold; nothing was recorded and the until_merged condition was NOT applied. To change the release condition, clear the hold with fishhawk_hold_dispatch action clear and re-set it with until_merged.", out.RunID)
 		}
 		return fmt.Sprintf("Run %s already carries its own dispatch hold; nothing was recorded. Release it with fishhawk_hold_dispatch action clear.", out.RunID)
+	}
+	if hold.redacted() {
+		// E116.46 / #6198: the redacted shape {held, inherited} names no
+		// held run and no audit sequence, so every clear arm that would name
+		// them renders the inherited-hold wording instead.
+		prefix := fmt.Sprintf("Run %s carried no dispatch hold of its own; nothing was recorded.", out.RunID)
+		if out.Changed {
+			prefix = fmt.Sprintf("Run %s's own dispatch hold is cleared (audit sequence %d).", out.RunID, out.AuditSequence)
+		}
+		return fmt.Sprintf("%s It still inherits %s", prefix, holdDispatchRedactedInheritedClause)
 	}
 	if hold != nil && hold.Inherited {
 		prefix := fmt.Sprintf("Run %s carried no dispatch hold of its own; nothing was recorded.", out.RunID)

@@ -15,7 +15,7 @@ import (
 // acceptanceAdmissionWalkTimeout bounds the context-cancellable part of the
 // pre-mutation phase of the short-circuit walk — the orchestrator's
 // admissibility reads (GetRun / ListStagesForRun) and, for a top-level
-// decomposed parent's PENDING acceptance stage, the fan-in verify hold's
+// decomposed parent's dispatchable acceptance stage, the fan-in verify hold's
 // children read and the hook's forge compare of the consolidated head (#4846),
 // all of which run under this deadline (#1936, binding condition 1). It does NOT bound the per-stage lock acquisition
 // that precedes those reads: LockStageAdmission blocks on a plain, non-context-
@@ -87,24 +87,23 @@ type acceptanceAdmissionResponse struct {
 // error is 500 internal_error.
 //
 // Decomposed-parent fan-in verify hold (#4846): for a top-level decomposed
-// parent's PENDING acceptance stage, TryShortCircuitAcceptance first consults
-// the shared read-only hold (orchestrator.DecomposedParentFanInHold, the same
+// parent's dispatchable acceptance stage, TryShortCircuitAcceptance first consults
+// the shared read-only hold (orchestrator.AcceptanceFanInHold, the same
 // arms Advance evaluates) under the stage admission lock and before any
-// mutation. A HELD stage (the consolidated head's fan-in verify is unsettled,
-// or the consolidated PR is not opened yet) is the normal short_circuited:false
+// mutation. A hold for verification, PR open or the first review start
+// during recovery (#5920) is the normal short_circuited:false
 // no-op: nothing is written, no PR is opened and no consolidated review fires.
 // A released stage short-circuits as before, and its verdict carries the judged
 // consolidated head as head_sha. A fail-open release (#4792: no fan-in verify
 // consulted) appends its fan_in_verify_unavailable row only when the walk
 // actually short-circuits, before the verdict; a plan that matches no
-// predicate records nothing here. An awaiting_host_dispatch stage skips the
-// hold: Advance parked it there only after the hold released. This endpoint
-// only declines to settle a held stage; the host-dispatch marker is the
-// authority that refuses its spawn (409 fan_in_verify_pending). A children-read
+// predicate records nothing here. A host park skips the initial hold,
+// but first-round recovery can invalidate that park. The host-dispatch
+// marker is the authority that refuses its spawn (409 fan_in_verify_pending). A children-read
 // or hook error answers 500 internal_error with the stage untouched, like every
 // TryShortCircuitAcceptance error. The MCP dispatch verbs fail OPEN on a 5xx
 // admission answer and proceed to the marker, which still refuses an unsettled
-// parent's pending acceptance.
+// parent's held acceptance.
 //
 // Fail-open by design (the reconciliation binding condition): a non-admissible
 // stage state (already settled, mixed criteria, an un-wired orchestrator, a
@@ -198,14 +197,14 @@ func (s *Server) handleAcceptanceAdmission(w http.ResponseWriter, r *http.Reques
 	runRow, err := s.cfg.RunRepo.GetRun(r.Context(), stage.RunID)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"could not load the stage's run to validate decomposed-parent integration coverage",
+			"could not load the stage's run to validate decomposed-parent integration coverage. Retry after restoring access.",
 			map[string]any{"run_id": stage.RunID.String(), "error": err.Error()})
 		return
 	}
 	accErr, err := s.guardDecomposedParentAcceptance(r.Context(), runRow, stage)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"could not read the decomposed parent's children or slices_integrated record to validate acceptance integration coverage",
+			"could not read the decomposed parent's children or slices_integrated record to validate acceptance integration coverage. Retry after restoring access.",
 			map[string]any{"run_id": stage.RunID.String(), "error": err.Error()})
 		return
 	}
@@ -238,7 +237,7 @@ func (s *Server) handleAcceptanceAdmission(w http.ResponseWriter, r *http.Reques
 	sc, liveValidationRequired, err := s.cfg.Orchestrator.TryShortCircuitAcceptance(walkCtx, stage.RunID, stage.ID)
 	if err != nil {
 		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"acceptance admission failed", map[string]any{"error": err.Error()})
+			acceptanceReadMessage(err)+" Retry acceptance admission after correcting the cause.", map[string]any{"error": err.Error()})
 		return
 	}
 	if sc == nil {
@@ -288,4 +287,19 @@ func (s *Server) handleAcceptanceAdmission(w http.ResponseWriter, r *http.Reques
 		resp.Stage = &sr
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
+}
+
+// Render only known operation names. Raw causes may include forge credentials
+// or untrusted response bodies and belong in writeError's redacted details.
+func acceptanceReadMessage(err error) string {
+	var read *fanInReadError
+	if errors.As(err, &read) {
+		return "Acceptance admission failed to evaluate fan-in recovery (" + read.op + ")."
+	}
+	for _, op := range []string{"get run for acceptance admission", "list stages for acceptance admission", "list decomposed children", "list implement_review_started"} {
+		if strings.Contains(err.Error(), op+":") {
+			return "Acceptance admission failed (" + op + ")."
+		}
+	}
+	return "Acceptance admission failed while checking stage or fan-in dependencies."
 }

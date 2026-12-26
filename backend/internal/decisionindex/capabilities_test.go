@@ -73,6 +73,11 @@ func TestIndexingRepository_ForwardsEveryOptionalCapability(t *testing.T) {
 	if len(names) < 4 {
 		t.Fatalf("source scan found only %v — the scan is broken, not the decorator", names)
 	}
+	// ObligationReader (#6184) is a read capability, so the *Appender scan
+	// cannot see it; it is asserted explicitly.
+	if _, ok := any((*IndexingRepository)(nil)).(audit.ObligationReader); !ok {
+		t.Error("decorator does not satisfy audit.ObligationReader: every per-obligation notice read would take the unbounded fallback")
+	}
 	var dec any
 	d, err := NewIndexingRepository(audit.NewPostgresRepository(nil), NewStore(nil), failingResolver{}, nil)
 	if err != nil {
@@ -92,6 +97,8 @@ func TestIndexingRepository_ForwardsEveryOptionalCapability(t *testing.T) {
 			_, ok = dec.(audit.GroomingWindowAppender)
 		case "GuardedChainAppender":
 			_, ok = dec.(audit.GuardedChainAppender)
+		case "GuardedStampAppender":
+			_, ok = dec.(audit.GuardedStampAppender)
 		case "RetryBudgetAppender":
 			_, ok = dec.(audit.RetryBudgetAppender)
 		case "UpkeepWindowAppender":
@@ -353,6 +360,89 @@ func TestIndexingRepository_CapabilityPathsIndex(t *testing.T) {
 		}
 		if n := countIndexRows(t, f); n != beforeIdx {
 			t.Fatalf("decision_index rows %d -> %d: a refused guarded append was indexed", beforeIdx, n)
+		}
+	})
+
+	// GuardedStampAppender (#6184): the notice-obligation claim path. The
+	// stamp runs on the locked reader and its payload is what persists; a
+	// stamp refusal writes and indexes nothing. concern_waived is used as the
+	// stamped category only because it is decision-bearing, so the index
+	// call is observable.
+	//
+	// Counterfactual (performed): delete only r.index(ctx, e) from
+	// IndexingRepository.AppendChainedGuardedStamped's BODY → RED with
+	// "concern_waived entry N committed but NOT indexed".
+	t.Run("GuardedStampAppender/stamp-indexes", func(t *testing.T) {
+		g, ok := any(d).(audit.GuardedStampAppender)
+		if !ok {
+			t.Fatal("decorator does not forward audit.GuardedStampAppender: every notice claim would take the non-stamped fallback")
+		}
+		concern := uuid.NewString()
+		e, err := g.AppendChainedGuardedStamped(ctx, params("concern_waived", nil), func(ctx context.Context, read audit.ChainReader) (json.RawMessage, error) {
+			if _, rerr := read.ListForRunByCategory(ctx, f.runA, "concern_waive_proposed"); rerr != nil {
+				return nil, rerr
+			}
+			return json.Marshal(map[string]any{
+				"concern_id": concern, "reason": "stamped under the lock", "severity": "high", "category": "diff_secrets_detected",
+			})
+		})
+		if err != nil {
+			t.Fatalf("AppendChainedGuardedStamped: %v", err)
+		}
+		var p struct {
+			ConcernID string `json:"concern_id"`
+		}
+		if json.Unmarshal(e.Payload, &p) != nil || p.ConcernID != concern {
+			t.Fatalf("persisted payload %s is not the stamped one", e.Payload)
+		}
+		indexed(t, e, ClassConcernWaive)
+	})
+
+	t.Run("GuardedStampAppender/refusal-writes-and-indexes-nothing", func(t *testing.T) {
+		g, ok := any(d).(audit.GuardedStampAppender)
+		if !ok {
+			t.Fatal("decorator does not forward audit.GuardedStampAppender")
+		}
+		var before int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE run_id = $1`, f.runA).Scan(&before); err != nil {
+			t.Fatal(err)
+		}
+		beforeIdx := countIndexRows(t, f)
+		sentinel := errors.New("stamp refused: claim lost")
+		e, err := g.AppendChainedGuardedStamped(ctx, params("concern_waived", nil), func(context.Context, audit.ChainReader) (json.RawMessage, error) {
+			return nil, sentinel
+		})
+		if !errors.Is(err, sentinel) || e != nil {
+			t.Fatalf("err = %v, entry %+v; want the stamp's sentinel and no entry", err, e)
+		}
+		var after int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE run_id = $1`, f.runA).Scan(&after); err != nil {
+			t.Fatal(err)
+		}
+		if after != before {
+			t.Fatalf("audit entries %d -> %d: a refused stamped append wrote a row", before, after)
+		}
+		if n := countIndexRows(t, f); n != beforeIdx {
+			t.Fatalf("decision_index rows %d -> %d: a refused stamped append was indexed", beforeIdx, n)
+		}
+	})
+
+	// ObligationReader (#6184) is forwarded unchanged by the embedded
+	// FullRepository: the decorator's read returns the inner store's rows.
+	t.Run("ObligationReader/forwards", func(t *testing.T) {
+		or, ok := any(d).(audit.ObligationReader)
+		if !ok {
+			t.Fatal("decorator does not forward audit.ObligationReader")
+		}
+		act := f.appendEntry(t, f.runA, &f.implStageA, "pull_request_opened", map[string]any{"head_sha": "act"})
+		n1 := f.appendEntry(t, f.runA, nil, "watch_act_notice", map[string]any{"phase": "claimed", "act_sequence": act.Sequence, "attempt": 1})
+		f.appendEntry(t, f.runA, nil, "watch_act_notice", map[string]any{"phase": "claimed", "act_sequence": act.Sequence + 1000000, "attempt": 1})
+		rows, err := or.ReadObligationRows(ctx, audit.ObligationQuery{RunID: f.runA, Category: "watch_act_notice", ActSequence: act.Sequence, Limit: 32})
+		if err != nil {
+			t.Fatalf("ReadObligationRows: %v", err)
+		}
+		if len(rows) != 1 || rows[0].Sequence != n1.Sequence {
+			t.Fatalf("%d rows, want exactly the obligation's row %d", len(rows), n1.Sequence)
 		}
 	})
 

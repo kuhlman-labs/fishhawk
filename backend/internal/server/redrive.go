@@ -131,7 +131,7 @@ func (s *Server) handleRedriveChild(w http.ResponseWriter, r *http.Request) {
 	// failed back to running, so the status comment should re-render.
 	s.notifyStatusUpdate(r.Context(), runID, "child_redrive")
 
-	s.writeJSON(w, r, http.StatusOK, toRunResponse(dec.Run))
+	s.writeJSON(w, r, http.StatusOK, s.runResponseForViewer(r.Context(), dec.Run))
 }
 
 // writeRedriveAudit appends a child_redriven entry capturing the prior

@@ -262,12 +262,30 @@ const DelegatedApprovalActorSubject = TokenSubjectPrefix + "delegated"
 //     because the gated plan declares a new_architectural_decision (or its plan
 //     artifact could not be read, fail-closed); the captain decides whether the
 //     direction needs an ADR (#5265).
+//   - exclusivity_refused: the gated plan carries both a decomposition and a
+//     split_proposal, which are mutually exclusive; there is no override and
+//     the remedy is to reject the plan and re-plan with exactly one (#5392,
+//     #5684). Neither exclusivity state starts with "plan_" so drive_run's
+//     decision-action mapper never suggests fishhawk_approve_plan.
+//   - exclusivity_unverifiable: the decomposition / split_proposal exclusivity
+//     check could not read or decode the gated plan, so it fails closed (#5392,
+//     #5684).
+//   - plan_violates_scope_cap: the gated plan's effective scope exceeds the
+//     implement stage's max_files_changed cap; delegated approval never
+//     self-grants --override-scope-cap (#5684).
+//   - plan_violates_budget: the gated plan's predicted runtime exceeds the
+//     resolved implement-stage budget without a decomposition; delegated
+//     approval never self-grants --override-budget (#5684).
 const (
 	DecisionStateHumanQuorumRequired                  = "human_quorum_required"
 	DecisionStateDelegatedApprovalNoProgress          = "delegated_approval_no_progress"
 	DecisionStateServerCheckAwaitingHuman             = "server_check_awaiting_human"
 	DecisionStateFixupNoChangesUnaddressed            = "fixup_no_changes_unaddressed"
 	DecisionStateArchitecturalDecisionAwaitingCaptain = "architectural_decision_awaiting_captain"
+	DecisionStateExclusivityRefused                   = "exclusivity_refused"
+	DecisionStateExclusivityUnverifiable              = "exclusivity_unverifiable"
+	DecisionStatePlanViolatesScopeCap                 = "plan_violates_scope_cap"
+	DecisionStatePlanViolatesBudget                   = "plan_violates_budget"
 )
 
 // CampaignActorScopes returns the write scopes the campaign auto-driver's

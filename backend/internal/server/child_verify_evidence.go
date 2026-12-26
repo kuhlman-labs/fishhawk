@@ -31,21 +31,18 @@ const (
 // childSliceVerifyEvidence returns a decomposed PARENT run's per-slice
 // committed-tree verify evidence (#3132), one record per fan-out CHILD, plus how
 // many PASSING records the MaxSliceVerifyEntries bound dropped.
-//
-// A decomposed parent's implement stage is a FAN-OUT: it spawns no agent, writes
-// no commit, and uploads no trace bundle, so bundle.ExtractGateEvidence has
-// nothing to read on the parent's own chain and DispatchConsolidatedReview passes
-// a nil GateEvidence. The consequence is the defect: the reviewer judges the
-// consolidated diff — the LARGEST diffs the loop produces — with the tree's
-// compile and test state entirely unknown. The per-slice verify DID run; each
-// child uploads its own redacted trace carrying a gate_evidence event, and the
-// existing resolveStageGateEvidence(runID, stageID) seam already reads exactly
-// that, per run and per stage. This function propagates it.
-//
+func (s *Server) childSliceVerifyEvidence(ctx context.Context, parentRunID uuid.UUID) ([]prompt.GateSliceVerify, int) {
+	ev := s.childSliceGateEvidence(ctx, parentRunID)
+	return ev.SliceVerify, ev.SliceVerifyOmitted
+}
+
+// childSliceGateEvidence resolves both review projections in one ordered
+// walk. Only SliceVerify, SliceVerifyOmitted and SliceReports are set. The
+// dispatcher retains authority over parent and fan-in evidence (#6199).
 // It mirrors childApprovedAmendmentScopePaths' best-effort, fail-open posture
 // (#2820) — an evidence rollup must NEVER block a review. A nil RunRepo /
 // AuditRepo / TraceStore or a listAllDecomposedChildren error contributes nothing
-// (nil, 0); an ordinary non-decomposed run has no children and returns nil with
+// (zero value). An ordinary run has no children and needs
 // no allocation, keeping the prompt byte-identical.
 //
 // NAMED-ABSENCE INVARIANT: every per-child degrade produces a ROW carrying a
@@ -68,9 +65,10 @@ const (
 // omits zero; the prompt-size bound is honoured for the case it exists for (a
 // wide GREEN fan-out) and deliberately yielded when the alternative is a hidden
 // failure.
-func (s *Server) childSliceVerifyEvidence(ctx context.Context, parentRunID uuid.UUID) ([]prompt.GateSliceVerify, int) {
+func (s *Server) childSliceGateEvidence(ctx context.Context, parentRunID uuid.UUID) prompt.GateEvidence {
+	var out prompt.GateEvidence
 	if s.cfg.RunRepo == nil || s.cfg.AuditRepo == nil || s.cfg.TraceStore == nil {
-		return nil, 0
+		return out
 	}
 	// listAllDecomposedChildren pages past the 100-row ListRuns cap
 	// (consolidate.go), so a wide fan-out is fully covered rather than silently
@@ -78,16 +76,16 @@ func (s *Server) childSliceVerifyEvidence(ctx context.Context, parentRunID uuid.
 	children, err := s.listAllDecomposedChildren(ctx, parentRunID)
 	if err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
-			"implement review: list decomposition children failed — per-slice verify evidence contributes nothing for this run",
+			"implement review: list decomposition children failed — per-slice gate evidence contributes nothing for this run",
 			slog.String("run_id", parentRunID.String()),
 			slog.String("error", err.Error()),
 		)
-		return nil, 0
+		return out
 	}
 	if len(children) == 0 {
 		// Not a decomposed parent — an ordinary run pays nothing and renders
 		// nothing (byte-identical prompt).
-		return nil, 0
+		return out
 	}
 
 	// The SAME deterministic comparator childApprovedAmendmentScopePaths uses, so
@@ -119,7 +117,22 @@ func (s *Server) childSliceVerifyEvidence(ctx context.Context, parentRunID uuid.
 	nonPassing := make([]prompt.GateSliceVerify, 0, len(children))
 	passing := make([]prompt.GateSliceVerify, 0, len(children))
 	for _, child := range children {
-		rec := s.sliceVerifyForChild(ctx, parentRunID, child)
+		rec, ev := s.sliceVerifyForChild(ctx, parentRunID, child)
+		// A partial verify tail says nothing about the presence of claims.
+		// Index the same decoded event before pruning passing verify rows.
+		if child.State == run.StateSucceeded && rec.SliceIndex != nil {
+			report := prompt.GateSliceReport{
+				SliceIndex: *rec.SliceIndex, ChildRunID: rec.ChildRunID, State: rec.UnavailableReason,
+			}
+			if ev != nil {
+				report.State = "no_claims"
+				if len(ev.FixupCounterfactuals) > 0 {
+					report.State = "reported"
+					report.FixupCounterfactuals = ev.FixupCounterfactuals
+				}
+			}
+			out.SliceReports = append(out.SliceReports, report)
+		}
 		if sliceVerifyNonPassing(rec) {
 			nonPassing = append(nonPassing, rec)
 			continue
@@ -130,17 +143,17 @@ func (s *Server) childSliceVerifyEvidence(ctx context.Context, parentRunID uuid.
 	if budget < 0 {
 		budget = 0
 	}
-	omitted := 0
 	if len(passing) > budget {
-		omitted = len(passing) - budget
+		out.SliceVerifyOmitted = len(passing) - budget
 		passing = passing[:budget]
 	}
-	return append(nonPassing, passing...), omitted
+	out.SliceVerify = append(nonPassing, passing...)
+	return out
 }
 
 // sliceVerifyForChild resolves ONE child's record. It always returns a record —
 // never an "omit this slice" signal — per the named-absence invariant.
-func (s *Server) sliceVerifyForChild(ctx context.Context, parentRunID uuid.UUID, child *run.Run) prompt.GateSliceVerify {
+func (s *Server) sliceVerifyForChild(ctx context.Context, parentRunID uuid.UUID, child *run.Run) (prompt.GateSliceVerify, *prompt.GateEvidence) {
 	rec := prompt.GateSliceVerify{ChildRunID: child.ID.String()}
 	if child.SliceIndex != nil {
 		v := *child.SliceIndex
@@ -158,7 +171,7 @@ func (s *Server) sliceVerifyForChild(ctx context.Context, parentRunID uuid.UUID,
 			slog.String("error", err.Error()),
 		)
 		rec.UnavailableReason = childStageListFailedReason
-		return rec
+		return rec, nil
 	}
 	var impl *run.Stage
 	for _, st := range stages {
@@ -169,7 +182,7 @@ func (s *Server) sliceVerifyForChild(ctx context.Context, parentRunID uuid.UUID,
 	}
 	if impl == nil {
 		rec.UnavailableReason = childHasNoImplementStage
-		return rec
+		return rec, nil
 	}
 	rec.ChildStageState = string(impl.State)
 
@@ -184,7 +197,7 @@ func (s *Server) sliceVerifyForChild(ctx context.Context, parentRunID uuid.UUID,
 			reason = childEvidenceUnresolvedReason
 		}
 		rec.UnavailableReason = reason
-		return rec
+		return rec, nil
 	}
 	rec.UnavailableReason = reason // "" on a full success; a partial literal otherwise
 
@@ -223,7 +236,7 @@ func (s *Server) sliceVerifyForChild(ctx context.Context, parentRunID uuid.UUID,
 		rec.VerifyRuns = rec.VerifyRuns[len(rec.VerifyRuns)-prompt.MaxSliceVerifyRunsPerSlice:]
 	}
 	rec.VerifySummary = ev.VerifySummary
-	return rec
+	return rec, ev
 }
 
 // sliceVerifyNonPassing reports whether a record must be ordered ahead of the

@@ -222,6 +222,28 @@ func (s *Server) HandleApprovalCommand(ctx context.Context, p webhook.ApprovalCo
 			}
 			return nil
 		}
+		// Plan scope-cap and runtime-budget gates (#5684): share the exact
+		// evaluatePlanScopeCap and evaluatePlanBudget classifiers (with their
+		// --override-scope-cap / --override-budget semantics) with the HTTP
+		// approve route and auto-drive may_approve arm. Refused before
+		// captureDelegationShadow and Submit so no approval row, shadow, or
+		// transition is recorded.
+		if v := s.evaluatePlanScopeCap(ctx, stage, p.Comment, nil, nil, true); v.refused {
+			s.writeApprovalCommentRefusedAudit(ctx, stage, subject, decision, p.Source, silent,
+				approvalCommentRefusedReasonPlanScopeCap, planGateRefusalExtra(v))
+			if !silent {
+				s.replyApproval(ctx, p, planGateRefusedReply(v, subject))
+			}
+			return nil
+		}
+		if v := s.evaluatePlanBudget(ctx, stage, p.Comment, true); v.refused {
+			s.writeApprovalCommentRefusedAudit(ctx, stage, subject, decision, p.Source, silent,
+				approvalCommentRefusedReasonPlanBudget, planGateRefusalExtra(v))
+			if !silent {
+				s.replyApproval(ctx, p, planGateRefusedReply(v, subject))
+			}
+			return nil
+		}
 	}
 
 	var commentPtr *string
@@ -532,6 +554,30 @@ const approvalCommentRefusedReasonOverCap = "over_cap_approve_comment"
 // (artifact_store_unconfigured, artifact_read_failed,
 // plan_artifact_undecodable, no_plan_artifact).
 const approvalCommentRefusedReasonPlanExclusivity = "plan_exclusivity"
+
+// approvalCommentRefusedReasonPlanScopeCap and
+// approvalCommentRefusedReasonPlanBudget are the approval_comment_refused
+// payload `reason` values for #5684's shared scope-cap and runtime-budget
+// refusals on the legacy issue-comment channel.
+const (
+	approvalCommentRefusedReasonPlanScopeCap = "plan_scope_cap"
+	approvalCommentRefusedReasonPlanBudget   = "plan_budget"
+)
+
+func planGateRefusalExtra(v planGateVerdict) map[string]any {
+	extra := map[string]any{"cause": v.code}
+	for k, val := range v.details {
+		if k == "stage_id" {
+			continue
+		}
+		extra[k] = val
+	}
+	return extra
+}
+
+func planGateRefusedReply(v planGateVerdict, subject string) string {
+	return fmt.Sprintf("Cannot approve (`%s`): %s. Nothing was recorded; the stage is still awaiting approval. (Caller: @%s)", v.code, v.message, subject)
+}
 
 // planExclusivityRefusalExtra is the approval_comment_refused payload extension
 // for a #5392 exclusivity refusal: the verdict reason as `cause`, plus the

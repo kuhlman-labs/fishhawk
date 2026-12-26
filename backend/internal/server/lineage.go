@@ -29,10 +29,8 @@ import (
 //
 // The conflict-resolution member is the alias, never a literal, so a rename
 // on either side of the write→read seam is a compile-time drift exactly as
-// lineageIntegrationLedgerCategory already arranges. It is a LEDGER-ONLY
-// membership category: it is deliberately absent from
-// auditcomplete.HeadReportCategoriesByPrecedence (see that slice's doc
-// comment for why no fixed precedence position is correct).
+// lineageIntegrationLedgerCategory already arranges. Conflict heads also seed
+// acceptance. Ordinary publication leaves them to the ADR-090 D2 path.
 //
 // The list itself lives in auditcomplete.ReportedHeadLedgerCategories (#4874)
 // so the MCP acceptance preview mirror shares it; this alias keeps membership
@@ -793,21 +791,14 @@ func (s *Server) emitForeignCommitInvariant(ctx context.Context, runID uuid.UUID
 		slog.String("offending_sha", offendingSHA))
 }
 
-// latestRunHeadSHA resolves the run's newest recorded head SHA (#1682) through
-// the shared category precedence in auditcomplete.LatestReportedHeadSHA
-// (acceptance_scenarios_pushed > fixup_pushed > child_pushed >
-// pull_request_opened, each by highest audit sequence), the same ordering
-// auditcheckpublisher.findHeadSHA targets. Its remaining callers are the
-// pull-request reopen and in-flight upkeep paths. Acceptance's verdict binding
-// and Option C's retry no longer read it: since #4874 they read
-// acceptanceHeadAsOf, which walks clean recorded base merges, so after a clean
-// rebase the publisher can target the pre-rebase ledger head while acceptance
-// names the merge commit.
+// latestRunHeadSHA serves PR reopen, in-flight upkeep and drive cancellation.
+// The highest audit sequence across the four eligible categories wins, as
+// for the ordinary publisher and webhook retry (#5160). There is no artifact
+// fallback here. Acceptance binding and Option C retain their own wider
+// seeds, recorded walk and corpus boundary (#4874, #6379).
 //
 // Returns ("", false, nil) when the run has recorded no head yet. A read error
-// on any head-report category is returned so the caller can fail closed (the
-// retry admit path treats an unresolvable head as "keep the 422", never as a
-// spurious admit).
+// on any head-report category is returned so callers can fail closed.
 func (s *Server) latestRunHeadSHA(ctx context.Context, runID uuid.UUID) (string, bool, error) {
 	if s.cfg.AuditRepo == nil {
 		return "", false, nil

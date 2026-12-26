@@ -3,6 +3,7 @@ package watchseat
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -12,7 +13,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 )
 
@@ -656,5 +659,615 @@ func TestMemoryRepository_InjectedErrors(t *testing.T) {
 	}
 	if n := len(m.Seats()); n != 1 {
 		t.Errorf("rows after injected failures = %d, want 1", n)
+	}
+}
+
+// ---- The watch clearance lock (E5717.1, #6036) ----
+
+const repoS = "kuhlman-labs/other"
+
+// clearancePool opens one more pool on dbURL: a second "replica" whose
+// pglock budget is its own, so a lock test never lets one pool's budget
+// mask the advisory lock.
+func clearancePool(t *testing.T, dbURL string, maxConns int32) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = maxConns
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+// inSection counts fn bodies running at once and keeps the maximum.
+type inSection struct {
+	cur, peak, entered atomic.Int64
+}
+
+func (s *inSection) enter() {
+	s.entered.Add(1)
+	n := s.cur.Add(1)
+	for {
+		p := s.peak.Load()
+		if n <= p || s.peak.CompareAndSwap(p, n) {
+			return
+		}
+	}
+}
+
+func (s *inSection) leave() { s.cur.Add(-1) }
+
+// TestClearanceLockKey (W3): the Go-computed key is deterministic, separates
+// accounts (an untenanted call hashes its own literal, never a NULL key) and
+// repositories, and is disjoint from the seat gate key, which a clearance
+// holder's own transaction takes shared while it holds this key.
+func TestClearanceLockKey(t *testing.T) {
+	x, y := uuid.MustParse(acctX), uuid.MustParse(acctY)
+	x2 := uuid.MustParse(acctX)
+	if clearanceLockKey(&x, repoR) != clearanceLockKey(&x2, repoR) {
+		t.Fatal("key is not deterministic")
+	}
+	keys := map[int64]string{}
+	for name, k := range map[string]int64{
+		"tenanted X, R":        clearanceLockKey(&x, repoR),
+		"tenanted Y, R":        clearanceLockKey(&y, repoR),
+		"untenanted, R":        clearanceLockKey(nil, repoR),
+		"tenanted X, S":        clearanceLockKey(&x, repoS),
+		"untenanted, S":        clearanceLockKey(nil, repoS),
+		"seat gate X, R":       seatGateKey(&x, repoR),
+		"seat gate untenanted": seatGateKey(nil, repoR),
+	} {
+		if prev, ok := keys[k]; ok {
+			t.Errorf("key %d shared by %q and %q", k, prev, name)
+		}
+		keys[k] = name
+	}
+}
+
+// TestWithLiveSeatClearance_SerializesPerRepository (S1, W3): concurrent
+// clearances on one (account, repository), split across TWO pools on one
+// database, never overlap in fn, for a tenanted and an untenanted account;
+// a clearance in another repository does overlap.
+func TestWithLiveSeatClearance_SerializesPerRepository(t *testing.T) {
+	dbURL := pgtest.NewURL(t)
+	stores := []*PostgresRepository{
+		NewPostgresRepository(clearancePool(t, dbURL, 10)),
+		NewPostgresRepository(clearancePool(t, dbURL, 10)),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for _, account := range []string{acctX, ""} {
+		name := "tenanted"
+		if account == "" {
+			name = "untenanted"
+		}
+		t.Run(name, func(t *testing.T) {
+			seat, err := stores[0].Attach(ctx, attachParams(account, repoR))
+			if err != nil {
+				t.Fatalf("Attach: %v", err)
+			}
+			var sec inSection
+			var wg sync.WaitGroup
+			errs := make(chan error, 8)
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func(store *PostgresRepository) {
+					defer wg.Done()
+					errs <- store.WithLiveSeatClearance(ctx, account, seat.ID, repoR, func(ctx context.Context, tx pgx.Tx, s Seat) error {
+						sec.enter()
+						defer sec.leave()
+						time.Sleep(30 * time.Millisecond)
+						_, err := tx.Exec(ctx, `SELECT 1`)
+						return err
+					})
+				}(stores[i%2])
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil {
+					t.Errorf("clearance: %v", err)
+				}
+			}
+			if sec.peak.Load() != 1 || sec.entered.Load() != 8 {
+				t.Fatalf("peak in-section = %d over %d entries, want 1 over 8 (the clearance lock serializes)", sec.peak.Load(), sec.entered.Load())
+			}
+
+			// Another repository is another lock: it runs while R is held.
+			other, err := stores[0].Attach(ctx, attachParams(account, repoS))
+			if err != nil {
+				t.Fatalf("Attach S: %v", err)
+			}
+			held, release := make(chan struct{}), make(chan struct{})
+			releaseAll := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseAll) // a failed assertion never strands the holder
+			holdErr := make(chan error, 1)
+			go func() {
+				holdErr <- stores[0].WithLiveSeatClearance(ctx, account, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error {
+					close(held)
+					<-release
+					return nil
+				})
+			}()
+			<-held
+			if err := stores[1].WithLiveSeatClearance(ctx, account, other.ID, repoS, func(context.Context, pgx.Tx, Seat) error { return nil }); err != nil {
+				t.Errorf("clearance in another repository while R is held: %v", err)
+			}
+			releaseAll()
+			if err := <-holdErr; err != nil {
+				t.Errorf("holder: %v", err)
+			}
+		})
+	}
+}
+
+// TestWithLiveSeatClearance_RetiredSeat: a retired seat is ErrSeatRetired,
+// fn never runs, and the lock is released for the next clearance.
+func TestWithLiveSeatClearance_RetiredSeat(t *testing.T) {
+	for name, repo := range map[string]Repository{
+		"postgres": NewPostgresRepository(pgtest.NewPool(t)),
+		"memory":   NewMemoryRepository(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			seat, err := repo.Attach(ctx, attachParams(acctX, repoR))
+			if err != nil {
+				t.Fatalf("Attach: %v", err)
+			}
+			if _, err := repo.Retire(ctx, acctX, seat.ID, human); err != nil {
+				t.Fatalf("Retire: %v", err)
+			}
+			ran := false
+			err = repo.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error {
+				ran = true
+				return nil
+			})
+			if !errors.Is(err, ErrSeatRetired) || ran {
+				t.Fatalf("retired seat: err = %v, fn ran = %v; want ErrSeatRetired, not run", err, ran)
+			}
+			next, err := repo.Attach(ctx, attachParams(acctX, repoR))
+			if err != nil {
+				t.Fatalf("re-attach: %v", err)
+			}
+			start := time.Now()
+			if err := repo.WithLiveSeatClearance(ctx, acctX, next.ID, repoR, func(context.Context, pgx.Tx, Seat) error { return nil }); err != nil || time.Since(start) > 2*time.Second {
+				t.Fatalf("next clearance = %v after %s, want nil promptly (the lock was released)", err, time.Since(start))
+			}
+		})
+	}
+}
+
+// TestWithLiveSeatClearance_RepositoryMismatch: a clearance naming another
+// repository than the seat's took another repository's lock, so fn is
+// refused with ErrClearanceRepositoryMismatch and never runs.
+func TestWithLiveSeatClearance_RepositoryMismatch(t *testing.T) {
+	for name, repo := range map[string]Repository{
+		"postgres": NewPostgresRepository(pgtest.NewPool(t)),
+		"memory":   NewMemoryRepository(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			seat, err := repo.Attach(ctx, attachParams(acctX, repoR))
+			if err != nil {
+				t.Fatalf("Attach: %v", err)
+			}
+			ran := false
+			err = repo.WithLiveSeatClearance(ctx, acctX, seat.ID, repoS, func(context.Context, pgx.Tx, Seat) error {
+				ran = true
+				return nil
+			})
+			if !errors.Is(err, ErrClearanceRepositoryMismatch) || ran {
+				t.Fatalf("err = %v, fn ran = %v; want ErrClearanceRepositoryMismatch, not run", err, ran)
+			}
+		})
+	}
+}
+
+// TestWithLiveSeatClearance_LockRefusals: a call pglock refuses before the
+// lock is held (a pool below pglock.MinPoolConns, a call nested inside a
+// pglock fn) wraps both ErrClearanceLockUnavailable and pglock's error, and
+// fn never runs.
+func TestWithLiveSeatClearance_LockRefusals(t *testing.T) {
+	dbURL := pgtest.NewURL(t)
+	ctx := context.Background()
+	big := clearancePool(t, dbURL, 10)
+	seat, err := NewPostgresRepository(big).Attach(ctx, attachParams(acctX, repoR))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	ran := false
+	fn := func(context.Context, pgx.Tx, Seat) error { ran = true; return nil }
+
+	small := NewPostgresRepository(clearancePool(t, dbURL, pglock.MinPoolConns-1))
+	if err := small.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, fn); !errors.Is(err, ErrClearanceLockUnavailable) || !errors.Is(err, pglock.ErrPoolTooSmall) || ran {
+		t.Errorf("small pool: err = %v, ran = %v; want ErrClearanceLockUnavailable wrapping ErrPoolTooSmall, not run", err, ran)
+	}
+
+	var nested error
+	if err := pglock.WithSessionLock(ctx, big, pglock.BudgetFor(big), 42, pglock.Options{Name: "outer", FnTimeout: 5 * time.Second}, func(lctx context.Context) error {
+		nested = NewPostgresRepository(big).WithLiveSeatClearance(lctx, acctX, seat.ID, repoR, fn)
+		return nil
+	}); err != nil {
+		t.Fatalf("outer lock: %v", err)
+	}
+	if !errors.Is(nested, ErrClearanceLockUnavailable) || !errors.Is(nested, pglock.ErrNestedLock) || ran {
+		t.Errorf("nested: err = %v, ran = %v; want ErrClearanceLockUnavailable wrapping ErrNestedLock, not run", nested, ran)
+	}
+}
+
+// TestWithLiveSeatClearance_CancelledWaiterReleases (U3): a waiter on pool B
+// queued behind a holder on pool A returns within 1s of its caller's cancel,
+// holding no connection afterwards, and the next waiter proceeds once the
+// holder commits.
+func TestWithLiveSeatClearance_CancelledWaiterReleases(t *testing.T) {
+	dbURL := pgtest.NewURL(t)
+	poolA, poolB := clearancePool(t, dbURL, 10), clearancePool(t, dbURL, 10)
+	a, b := NewPostgresRepository(poolA), NewPostgresRepository(poolB)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	seat, err := a.Attach(ctx, attachParams(acctX, repoR))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	held, release := make(chan struct{}), make(chan struct{})
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseAll) // a failed assertion never strands the holder
+	holdErr := make(chan error, 1)
+	go func() {
+		holdErr <- a.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	baseline := poolB.Stat().AcquiredConns()
+
+	wctx, wcancel := context.WithCancel(ctx)
+	waitErr := make(chan error, 1)
+	var waiterRan atomic.Bool
+	go func() {
+		waitErr <- b.WithLiveSeatClearance(wctx, acctX, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error {
+			waiterRan.Store(true)
+			return nil
+		})
+	}()
+	time.Sleep(200 * time.Millisecond) // the waiter is polling the held lock
+	wcancel()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, ErrClearanceLockUnavailable) || !errors.Is(err, context.Canceled) || waiterRan.Load() {
+			t.Fatalf("cancelled waiter = %v, ran = %v; want ErrClearanceLockUnavailable wrapping context.Canceled, not run", err, waiterRan.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled waiter did not return within 1s")
+	}
+	if got := poolB.Stat().AcquiredConns(); got != baseline {
+		t.Errorf("pool B acquired connections after the cancel = %d, want baseline %d", got, baseline)
+	}
+
+	thirdErr := make(chan error, 1)
+	var thirdRan atomic.Bool
+	go func() {
+		thirdErr <- b.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error {
+			thirdRan.Store(true)
+			return nil
+		})
+	}()
+	time.Sleep(100 * time.Millisecond)
+	releaseAll()
+	if err := <-holdErr; err != nil {
+		t.Fatalf("holder: %v", err)
+	}
+	if err := <-thirdErr; err != nil || !thirdRan.Load() {
+		t.Fatalf("third waiter = %v, ran = %v; want nil, run", err, thirdRan.Load())
+	}
+}
+
+// TestWithLiveSeatClearance_FnDeadlineDetached (U1d): fn's context carries
+// the ClearanceFnBudget deadline, not the caller's shorter one, so fn keeps
+// running and its statements succeed after the caller's deadline passes.
+func TestWithLiveSeatClearance_FnDeadlineDetached(t *testing.T) {
+	repo := NewPostgresRepository(pgtest.NewPool(t))
+	seat, err := repo.Attach(context.Background(), attachParams(acctX, repoR))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	callerDeadline, _ := ctx.Deadline()
+	var fnDeadline time.Time
+	start := time.Now()
+	err = repo.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, func(fctx context.Context, tx pgx.Tx, _ Seat) error {
+		fnDeadline, _ = fctx.Deadline()
+		<-ctx.Done() // the caller's deadline passes while fn runs
+		if fctx.Err() != nil {
+			return fmt.Errorf("fn ctx ended with the caller's: %w", fctx.Err())
+		}
+		_, err := tx.Exec(fctx, `SELECT 1`)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("clearance after the caller's deadline: %v", err)
+	}
+	if !fnDeadline.After(callerDeadline.Add(time.Second)) || fnDeadline.After(start.Add(ClearanceFnBudget+time.Second)) {
+		t.Fatalf("fn deadline = %s after start, want about ClearanceFnBudget (%s), independent of the caller's %s",
+			fnDeadline.Sub(start), ClearanceFnBudget, callerDeadline.Sub(start))
+	}
+}
+
+// TestWithLiveSeatClearance_CommitSurvivesCallerCancel (V7): fn writes, the
+// caller is cancelled, fn returns nil: the call returns nil and the write is
+// READ back, so a nil return means COMMIT succeeded.
+func TestWithLiveSeatClearance_CommitSurvivesCallerCancel(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := NewPostgresRepository(pool)
+	bg := context.Background()
+	if _, err := pool.Exec(bg, `CREATE TABLE clearance_probe (seat_id UUID NOT NULL)`); err != nil {
+		t.Fatalf("create probe table: %v", err)
+	}
+	seat, err := repo.Attach(bg, attachParams(acctX, repoR))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	err = repo.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, func(fctx context.Context, tx pgx.Tx, s Seat) error {
+		if _, err := tx.Exec(fctx, `INSERT INTO clearance_probe (seat_id) VALUES ($1)`, s.ID); err != nil {
+			return err
+		}
+		cancel()
+		<-ctx.Done()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("clearance with the caller cancelled mid-fn = %v, want nil (the commit ignores the caller's cancel)", err)
+	}
+	var n int
+	if err := pool.QueryRow(bg, `SELECT count(*) FROM clearance_probe WHERE seat_id = $1`, seat.ID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("committed rows = %d (%v), want 1", n, err)
+	}
+}
+
+// clearanceOutcome is one concurrent clearance's result.
+type clearanceOutcome struct {
+	err     error
+	elapsed time.Duration
+}
+
+// TestWithLiveSeatClearance_SaturationProgressesOrRefuses (X2/U1): N =
+// MaxConns+2 concurrent clearances on one repository of a production-sized
+// pool (MaxConns 10, pglock HolderLimit 4), each holding the lock 700ms. Every
+// call returns within ClearanceLockWait + ClearanceFnBudget + 2s, either
+// committed or refused ErrClearanceLockUnavailable on its wait deadline; at
+// least one commits; fn never overlaps; the pool's acquired connections never
+// exceed the pglock budget's 2*HolderLimit; and an unrelated query completes
+// within 300ms meanwhile.
+func TestWithLiveSeatClearance_SaturationProgressesOrRefuses(t *testing.T) {
+	dbURL := pgtest.NewURL(t)
+	pool := clearancePool(t, dbURL, 10)
+	repo := NewPostgresRepository(pool)
+	ctx := context.Background()
+	seat, err := repo.Attach(ctx, attachParams(acctX, repoR))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	n := int(pool.Config().MaxConns) + 2
+	bound := ClearanceLockWait + ClearanceFnBudget + 2*time.Second
+
+	var sec inSection
+	var peakConns atomic.Int32
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+				if c := pool.Stat().AcquiredConns(); c > peakConns.Load() {
+					peakConns.Store(c)
+				}
+			}
+		}
+	}()
+	out := make(chan clearanceOutcome, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			start := time.Now()
+			err := repo.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, func(fctx context.Context, tx pgx.Tx, _ Seat) error {
+				sec.enter()
+				defer sec.leave()
+				time.Sleep(700 * time.Millisecond)
+				_, err := tx.Exec(fctx, `SELECT 1`)
+				return err
+			})
+			out <- clearanceOutcome{err, time.Since(start)}
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	qctx, qcancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	_, qerr := pool.Exec(qctx, `SELECT 1`)
+	qcancel()
+	if qerr != nil {
+		t.Errorf("unrelated query during saturation: %v (want completion within 300ms)", qerr)
+	}
+
+	committed := 0
+	for i := 0; i < n; i++ {
+		o := <-out
+		switch {
+		case o.elapsed > bound:
+			t.Errorf("a clearance returned after %s, want within %s", o.elapsed, bound)
+		case o.err == nil:
+			committed++
+		case errors.Is(o.err, ErrClearanceLockUnavailable) && errors.Is(o.err, context.DeadlineExceeded):
+		default:
+			t.Errorf("clearance = %v, want nil or ErrClearanceLockUnavailable on its wait deadline", o.err)
+		}
+	}
+	close(stop)
+	if committed == 0 {
+		t.Error("no clearance committed")
+	}
+	if sec.peak.Load() != 1 {
+		t.Errorf("peak in-section = %d, want 1", sec.peak.Load())
+	}
+	if limit := int32(2 * pglock.HolderLimit(pool)); peakConns.Load() > limit {
+		t.Errorf("peak acquired connections = %d, want at most the pglock budget's %d", peakConns.Load(), limit)
+	}
+	t.Logf("%d of %d committed", committed, n)
+}
+
+// TestWithLiveSeatClearance_PglockHoldersShareTheBudget (W2): four other
+// pglock holders on the pool's ONE budget (MaxConns 10, HolderLimit 4) each
+// hold a pooled transaction open, taking every slot and 8 connections. Six
+// clearances on one repository start meanwhile: none enters fn while the
+// holders keep the slots, an unrelated query completes within 300ms, and once
+// the holders release, every clearance commits, one at a time.
+func TestWithLiveSeatClearance_PglockHoldersShareTheBudget(t *testing.T) {
+	dbURL := pgtest.NewURL(t)
+	pool := clearancePool(t, dbURL, 10)
+	repo := NewPostgresRepository(pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	seat, err := repo.Attach(ctx, attachParams(acctX, repoR))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	holders := pglock.HolderLimit(pool)
+	release := make(chan struct{})
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseAll) // a failed assertion never strands the holders
+	var holding sync.WaitGroup
+	holderErrs := make(chan error, holders)
+	for i := 0; i < holders; i++ {
+		holding.Add(1)
+		go func(key int64) {
+			holderErrs <- pglock.WithSessionLock(ctx, pool, pglock.BudgetFor(pool), key, pglock.Options{Name: "foreign", FnTimeout: 30 * time.Second}, func(lctx context.Context) error {
+				tx, err := pool.Begin(lctx)
+				holding.Done()
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback(context.Background()) }()
+				<-release
+				return nil
+			})
+		}(int64(9000 + i))
+	}
+	holding.Wait()
+
+	var sec inSection
+	out := make(chan error, 6)
+	for i := 0; i < 6; i++ {
+		go func() {
+			out <- repo.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, func(fctx context.Context, tx pgx.Tx, _ Seat) error {
+				sec.enter()
+				defer sec.leave()
+				time.Sleep(20 * time.Millisecond)
+				_, err := tx.Exec(fctx, `SELECT 1`)
+				return err
+			})
+		}()
+	}
+	time.Sleep(300 * time.Millisecond)
+	qctx, qcancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	_, qerr := pool.Exec(qctx, `SELECT 1`)
+	qcancel()
+	if qerr != nil {
+		t.Errorf("unrelated query beside 4 pglock holders and 6 clearances: %v (want completion within 300ms)", qerr)
+	}
+	if got := sec.entered.Load(); got != 0 {
+		t.Errorf("%d clearance(s) entered fn while the pglock holders kept every budget slot, want 0", got)
+	}
+	releaseAll()
+	for i := 0; i < holders; i++ {
+		if err := <-holderErrs; err != nil {
+			t.Errorf("foreign holder: %v", err)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		if err := <-out; err != nil {
+			t.Errorf("clearance after the holders released: %v", err)
+		}
+	}
+	if sec.entered.Load() != 6 || sec.peak.Load() != 1 {
+		t.Errorf("entered %d, peak %d; want 6, 1", sec.entered.Load(), sec.peak.Load())
+	}
+}
+
+// TestMemoryWithLiveSeatClearance_Serializes: the memory store serializes one
+// (account, repository), lets another repository overlap, refuses a
+// cancelled waiter with ErrClearanceLockUnavailable, and runs fn on a context
+// the caller's cancel does not reach.
+func TestMemoryWithLiveSeatClearance_Serializes(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemoryRepository()
+	seat, err := m.Attach(ctx, attachParams(acctX, repoR))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	other, err := m.Attach(ctx, attachParams(acctX, repoS))
+	if err != nil {
+		t.Fatalf("Attach S: %v", err)
+	}
+	var sec inSection
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := m.WithLiveSeatClearance(ctx, acctX, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error {
+				sec.enter()
+				defer sec.leave()
+				time.Sleep(5 * time.Millisecond)
+				return nil
+			}); err != nil {
+				t.Errorf("clearance: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if sec.peak.Load() != 1 || sec.entered.Load() != 8 {
+		t.Fatalf("peak %d over %d, want 1 over 8", sec.peak.Load(), sec.entered.Load())
+	}
+
+	held, release := make(chan struct{}), make(chan struct{})
+	holdErr := make(chan error, 1)
+	cctx, ccancel := context.WithCancel(ctx)
+	go func() {
+		holdErr <- m.WithLiveSeatClearance(cctx, acctX, seat.ID, repoR, func(fctx context.Context, _ pgx.Tx, _ Seat) error {
+			close(held)
+			<-release
+			return fctx.Err() // the caller's cancel must not reach fn
+		})
+	}()
+	<-held
+	if err := m.WithLiveSeatClearance(ctx, acctX, other.ID, repoS, func(context.Context, pgx.Tx, Seat) error { return nil }); err != nil {
+		t.Errorf("another repository while R is held: %v", err)
+	}
+	wctx, wcancel := context.WithCancel(ctx)
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- m.WithLiveSeatClearance(wctx, acctX, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error { return nil })
+	}()
+	time.Sleep(50 * time.Millisecond)
+	wcancel()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, ErrClearanceLockUnavailable) || !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelled waiter = %v, want ErrClearanceLockUnavailable wrapping context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled waiter did not return within 1s")
+	}
+	ccancel()
+	close(release)
+	if err := <-holdErr; err != nil {
+		t.Errorf("holder whose caller was cancelled mid-fn = %v, want nil", err)
 	}
 }

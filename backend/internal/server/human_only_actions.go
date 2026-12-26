@@ -85,8 +85,8 @@ var humanOnlyActions = []humanOnlyAction{serverCheckClearAction, watchSeatAttach
 
 // humanOnlyExclusions are ADR-143 D2's recorded exclusions (i)–(vii). A site
 // is the package-qualified function name ("pkg.Func"; methods drop the
-// receiver). Exclusion (i) names actions whose guard is not a subject or
-// delegated refusal, so it carries no sites. Exclusion (v) carries the
+// receiver). Exclusion (i) lists the shared evaluator. Only its ratification
+// eligibility leg refuses agents. Exclusion (v) carries the
 // repository all stop's credential ladder (server.allStopVerbGuard), which
 // the operator ruled at #5710's plan gate falls under it: ADR-151 D5 states
 // the credential rule for engage and release. It also carries the watch-hold
@@ -97,10 +97,20 @@ var humanOnlyActions = []humanOnlyAction{serverCheckClearAction, watchSeatAttach
 // credential rule; the guard admits human api tokens, so it is not D1's
 // session-only test, and it refuses more than (iv)'s run-bound and
 // operator-agent tokens.
+// It also carries the captain-request answer and dismiss agent refusal
+// (server.refuseAgentCaptainRequestReply, #5934): ADR-159 D3's decided record
+// states the credential kind and the channel of a reply, and the guard admits
+// a human api token as well as a session, so it is not D1's session-only
+// test.
+// #5920 first fan-in repair exception (Captain ruling 2026-12-24 on #5920: every agent identity refused the exception, a non-agent operator admitted; ordinary fix-ups unchanged)
+// First Officer condition C5 on run f2a0a6bf admits a nondelegated non-agent
+// operator and refuses every agent identity the exception. Ordinary fix-ups
+// by agents and delegated callers are unchanged.
 var humanOnlyExclusions = []humanOnlyExclusion{
 	{
 		Clause: "(i)",
-		Reason: "ADR ratification: ADR-113 D2(a) admits only an oauth api token and refuses a cookie session, the reverse of D1; D2(b) admits an SSH signature whatever credential submits it (ADR-139 keeps both)",
+		Reason: "ADR ratification: ADR-113 D2(a) admits only an oauth api token and refuses a cookie session, the reverse of D1; D2(b) admits an SSH signature whatever credential submits it (ADR-139 keeps both). Only the shared evaluator's ratification eligibility leg refuses agents.",
+		Sites:  []string{"server.evaluateApprover"},
 	},
 	{
 		Clause: "(ii)",
@@ -124,8 +134,11 @@ var humanOnlyExclusions = []humanOnlyExclusion{
 	},
 	{
 		Clause: "(v)",
-		Reason: "actions whose own decided record states a credential kind or a channel (ADR-126 D5 security dispositions, ADR-139 human acts, ADR-151 D2(a) watch-hold clear and renew authority, ADR-151 D5 repository all stop engage and release), and the compliance export's agent refusal (#6009, Captain ruling D25 A: every agent identity refused, a human token or session admitted)",
-		Sites:  []string{"server.dispatchHoldClearAuthority", "server.allStopVerbGuard", "server.refuseAgentAuditExport"},
+		Reason: "actions whose own decided record states a credential kind or a channel (ADR-126 D5 security dispositions, ADR-139 human acts, ADR-151 D2(a) watch-hold clear and renew authority, ADR-151 D5 repository all stop engage and release), and the compliance export's agent refusal (#6009, Captain ruling D25 A: every agent identity refused, a human token or session admitted), and the captain-request answer and dismiss agent refusal (ADR-159 D3 states the credential kind and channel of a reply: every agent identity refused, a human token or session admitted; #5934). #5920 first fan-in repair exception (Captain ruling 2026-12-24 on #5920: every agent identity refused the exception, a non-agent operator admitted; ordinary fix-ups unchanged). Only a nondelegated non-agent operator is admitted to the exception. Every agent identity is refused the exception. Ordinary fix-ups by agents and delegated callers are unchanged.",
+		Sites: []string{
+			"server.dispatchHoldClearAuthority", "server.allStopVerbGuard", "server.refuseAgentAuditExport",
+			"server.refuseAgentCaptainRequestReply", "server.handleFixupStage",
+		},
 	},
 	{
 		Clause: "(vi)",

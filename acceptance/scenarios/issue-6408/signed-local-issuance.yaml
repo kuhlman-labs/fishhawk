@@ -1,0 +1,14 @@
+id: scenario:issue-6408/signed-local-issuance
+statement: A correctly signed POST /v0/runs/{run_id}/mcp-token on an untenanted local run without a workspace credential returns 201 with token, token_id, run_id and expires_at. The run audit gains one mcp_token_issued entry matching the token ID and omitting the plaintext.
+verify_hint: On localhost POST /v0/dev/fixtures with implement-running and select target-run. Use POST /v0/runs/{run_id}/signing-key and POST /v0/dev/sign for the exact {} bytes. Send them with X-Fishhawk-Signature. Compare HTTP 201 with GET /v0/runs/{run_id}/audit?category=mcp_token_issued before and after. Redact keys and bearer values in evidence.
+steps: 'GET /v0/dev/fixtures. POST {"scenario": "implement-running"} to /v0/dev/fixtures. Use runs.target-run as the source of run_id R and stages. Set P=/v0/runs/R. POST {} to P/signing-key. For each signed request POST exact body bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key set from private_key and send identical bytes with returned X-Fishhawk-Signature. GET P/audit?category=mcp_token_issued before and after each issuance request. Signed POST exact {} to P/mcp-token without workspace credentials. Compare token_id, run_id, expires_at and token presence, then check the audit for matching ID and absence of the token.'
+assertions:
+    expected: Signed local issuance returns 201 with all four fields and one matching audit entry without plaintext.
+    observed_at_record: 201 with nonempty token, matching run f4415a67-ba15-4e74-b83e-0d577c277925, expiry 2026-12-17T16:54:46.632976-05:00 and token_id f8db87b6-60a2-4553-8d06-b3cef678cd4a. Audit went from zero to one with matching ID and no plaintext.
+    repro_handle: 'GET /v0/dev/fixtures. POST {"scenario": "implement-running"} to /v0/dev/fixtures. Use runs.target-run as the source of run_id R and stages. Set P=/v0/runs/R. POST {} to P/signing-key. For each signed request POST exact body bytes to /v0/dev/sign with X-Fishhawk-Dev-Private-Key set from private_key and send identical bytes with returned X-Fishhawk-Signature. GET P/audit?category=mcp_token_issued before and after each issuance request. Signed POST exact {} to P/mcp-token without workspace credentials. Compare token_id, run_id, expires_at and token presence, then check the audit for matching ID and absence of the token.'
+origin:
+    issue: 6408
+    pr: 6413
+    run_id: c6421c02-d6c2-41c6-8c3a-af9e90878a95
+    head_sha: 37a8558fd5db4ef6511c608290117318aa500018
+    recorded_at: 2026-12-17T20:57:18Z

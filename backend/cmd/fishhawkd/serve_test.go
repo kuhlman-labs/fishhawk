@@ -359,6 +359,16 @@ func TestNewAuditRepository_WiredRepoKeepsEveryCapability(t *testing.T) {
 	if _, ok := repo.(audit.GuardedChainAppender); !ok {
 		t.Error("wired audit repository lost audit.GuardedChainAppender (waive-proposal propose/confirm/reject would answer 503)")
 	}
+	// #6184: every notice-obligation claim stamps its attempt under the run
+	// lock through this capability, and every per-obligation notice read is
+	// bounded through ObligationReader. Dropping either puts the notice
+	// engines on their fallbacks (a pre-read attempt hint, an unbounded read).
+	if _, ok := repo.(audit.GuardedStampAppender); !ok {
+		t.Error("wired audit repository lost audit.GuardedStampAppender (notice claims would lose the locked attempt stamp)")
+	}
+	if _, ok := repo.(audit.ObligationReader); !ok {
+		t.Error("wired audit repository lost audit.ObligationReader (per-obligation notice reads would be unbounded)")
+	}
 }
 
 // TestNewAuditRepository_GuardedWaiveIndexes drives the wired repository's
@@ -1430,6 +1440,69 @@ func TestServeGo_StartsMergeCandidateQueuePump(t *testing.T) {
 	if !found {
 		t.Error("runServe has no `go srv.RunMergeCandidateQueuePump(ctx, server.MergeCandidateQueuePumpInterval)` " +
 			"inside `if cfg.MergeQueue != nil`; the held-pass queue would lose its boot sweep and its one-tick liveness bound")
+	}
+}
+
+// TestServeGo_StartsWatchActNoticeSweep pins the #6019 (ADR-151 D2(c)) watch
+// act-notice wiring in runServe, following
+// TestServeGo_StartsMergeCandidateQueuePump's AST precedent: runServe assigns
+// cfg.AuditSequence = audit.NewSequenceReader(pool) (the sweep's act and
+// notice reads) and calls srv.StartWatchActNoticeSweep(ctx,
+// server.WatchActNoticeSweepInterval) as a plain statement, never a bare `go`
+// (the Start registers with the server's drain before its goroutine starts).
+// COUNTERFACTUAL: delete the Start call or the AuditSequence assignment, or
+// wrap the Start in `go` -> RED.
+func TestServeGo_StartsWatchActNoticeSweep(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse serve.go: %v", err)
+	}
+	var fn *ast.FuncDecl
+	for _, d := range file.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "runServe" {
+			fn = fd
+			break
+		}
+	}
+	if fn == nil || fn.Body == nil {
+		t.Fatal("serve.go has no runServe function body to inspect")
+	}
+	isSel := func(e ast.Expr, pkg, name string) bool {
+		sel, ok := e.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != name {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == pkg
+	}
+	var started, assigned bool
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.GoStmt:
+			return false // a bare `go` Start does not count
+		case *ast.ExprStmt:
+			call, ok := n.X.(*ast.CallExpr)
+			if ok && isSel(call.Fun, "srv", "StartWatchActNoticeSweep") && len(call.Args) == 2 {
+				if id, ok := call.Args[0].(*ast.Ident); ok && id.Name == "ctx" && isSel(call.Args[1], "server", "WatchActNoticeSweepInterval") {
+					started = true
+				}
+			}
+		case *ast.AssignStmt:
+			if len(n.Lhs) == 1 && len(n.Rhs) == 1 && isSel(n.Lhs[0], "cfg", "AuditSequence") {
+				if call, ok := n.Rhs[0].(*ast.CallExpr); ok && isSel(call.Fun, "audit", "NewSequenceReader") {
+					assigned = true
+				}
+			}
+		}
+		return true
+	})
+	if !started {
+		t.Error("runServe has no `srv.StartWatchActNoticeSweep(ctx, server.WatchActNoticeSweepInterval)` statement; " +
+			"watch act notices the detached inline delivery missed would never be delivered")
+	}
+	if !assigned {
+		t.Error("runServe does not assign cfg.AuditSequence = audit.NewSequenceReader(...); " +
+			"the watch act-notice sweep would log a WARN and never start")
 	}
 }
 
@@ -9849,6 +9922,81 @@ func TestServe_MergeWindowBounds(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestServe_WatchAllStopMaxExpiryStartup binds the ADR-151 D5 watch all-stop
+// expiry bound (#6185) to the REAL runServe flag set and process environment:
+// an unparseable or non-positive value through FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY
+// or through --watch-all-stop-max-expiry fails startup naming the flag, the
+// env var and the value; an explicitly EMPTY env value is unset (approval
+// condition 10), so startup gets past the check to the later
+// bootstrapAbortFlag backstop without the refusal log.
+func TestServe_WatchAllStopMaxExpiryStartup(t *testing.T) {
+	const logLine = "invalid watch all-stop max expiry"
+	for _, tc := range []struct {
+		name, env, value string
+		args             []string
+	}{
+		{name: "env abc", env: "abc", value: "abc"},
+		{name: "env -1h", env: "-1h", value: "-1h"},
+		{name: "flag 0s", args: []string{"-watch-all-stop-max-expiry", "0s"}, value: "0s"},
+		{name: "flag abc beats env 48h", env: "48h", args: []string{"-watch-all-stop-max-expiry", "abc"}, value: "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(server.WatchAllStopMaxExpiryEnv, tc.env)
+			code, log := serveWithProfile(t, append(tc.args, bootstrapAbortFlag)...)
+			if code != exitFailure {
+				t.Fatalf("exit = %d, want %d; log:\n%s", code, exitFailure, log)
+			}
+			for _, want := range []string{logLine, "--watch-all-stop-max-expiry", server.WatchAllStopMaxExpiryEnv, tc.value} {
+				if !strings.Contains(log, want) {
+					t.Errorf("log does not name %q:\n%s", want, log)
+				}
+			}
+		})
+	}
+	for _, env := range []string{"", "48h"} {
+		t.Run("env ["+env+"] passes", func(t *testing.T) {
+			t.Setenv(server.WatchAllStopMaxExpiryEnv, env)
+			code, log := serveWithProfile(t, bootstrapAbortFlag)
+			if code != exitFailure {
+				t.Fatalf("exit = %d, want %d (aborts at the later --review-resolution backstop); log:\n%s", code, exitFailure, log)
+			}
+			if strings.Contains(log, logLine) {
+				t.Fatalf("a valid or empty (unset) env value was refused:\n%s", log)
+			}
+		})
+	}
+}
+
+// TestServeGo_WiresWatchAllStopMaxExpiry is a SUPPLEMENTARY source pin
+// (#6185): serve.go registers the watch all-stop bound through the server
+// seam, resolves it before the first database dial, and applies it to the
+// server.Config. The behavioural flag/env -> HTTP answer chain is
+// TestWatchAllStopBound_FlagOrEnvChangesHTTPAnswer in the server package.
+func TestServeGo_WiresWatchAllStopMaxExpiry(t *testing.T) {
+	src, err := os.ReadFile("serve.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	register := strings.Index(body, "server.RegisterWatchAllStopMaxExpiry(fs, os.Getenv)")
+	parse := strings.Index(body, "if err := fs.Parse(args); err != nil {")
+	resolve := strings.Index(body, "watchAllStopMaxExpiry.Resolve()")
+	dial := strings.Index(body, "pgxpool.New(")
+	apply := strings.Index(body, "watchAllStopMaxExpiry.Apply(&cfg)")
+	cfg := strings.Index(body, "cfg := server.Config{")
+	if register < 0 || resolve < 0 || apply < 0 || parse < 0 || dial < 0 || cfg < 0 {
+		t.Fatalf("serve.go wiring missing: register=%d parse=%d resolve=%d dial=%d cfg=%d apply=%d",
+			register, parse, resolve, dial, cfg, apply)
+	}
+	if register >= parse || parse >= resolve || resolve >= dial || cfg >= apply {
+		t.Fatalf("serve.go order wrong: register=%d parse=%d resolve=%d dial=%d cfg=%d apply=%d; want register < parse < resolve < first dial, and apply after cfg",
+			register, parse, resolve, dial, cfg, apply)
+	}
+	if strings.Contains(body, "FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY") {
+		t.Fatal("serve.go reads FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY itself; the seam owns the env read (no duplicate parsing)")
 	}
 }
 

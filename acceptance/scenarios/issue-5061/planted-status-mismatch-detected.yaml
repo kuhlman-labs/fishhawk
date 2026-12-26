@@ -1,0 +1,14 @@
+id: scenario:issue-5061/planted-status-mismatch-detected
+statement: On a temporary copy of docs/adr where only ADR-001's Records row status is changed from superseded to accepted (record and index.json untouched), scripts/check-adr --records-table <copy> exits 1. Stdout carries a [C-table-stale] line naming README.md, ADR-001's record file, the status field and both values, and no other violation class.
+verify_hint: 'CLI: cp -R docs/adr to a temp dir, edit the ADR-001 row''s status cell, run scripts/check-adr --records-table <copy>; observe exit 1 and the [C-table-stale] stdout line naming ''status'', "accepted" and "superseded".'
+steps: 'Posture B: copied docs/adr from the sanctioned checkout to a temp dir outside the repository. Changed only the ADR-001 row''s status cell in README.md from `superseded` to `accepted`. Ran the checkout''s scripts/check-adr --records-table <copy>.'
+assertions:
+    expected: exit 1 with [C-table-stale] naming README.md, ADR-001's file, the status field and both values
+    observed_at_record: 'rc=1 with a single stdout line: ''<copy>/README.md: [C-table-stale] line 583: docs/adr/001-cloud-target-aws-gcp-other.md field ''status'' is "accepted" but expected "superseded"''. stderr: ''1 violation(s)''. No other violation class.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

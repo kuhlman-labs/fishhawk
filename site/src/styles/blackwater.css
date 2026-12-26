@@ -1,0 +1,134 @@
+/*
+ * The Blackwater palette, mapped to Starlight's variables.
+ *
+ * frontend/STYLE_GUIDE.md owns these values. They are copied here because this
+ * package imports nothing from outside site/. Change the guide first.
+ *
+ * `needs-you` is left out on purpose: in the product it means "waiting for
+ * you", and nothing on this site is.
+ */
+:root {
+  --bw-page: #f1f3f2;
+  --bw-surface: #e3e7e6;
+  --bw-ink: #33241a;
+  --bw-muted: #6a5d53;
+  --bw-line: #cfd4d2;
+  --bw-control: #85807a;
+  --bw-failed: #a3182f;
+  --bw-warning: #855600;
+  --bw-success: #59611c;
+}
+
+/* Starlight prints in light colors whichever theme is on screen, so skip print. */
+@media not print {
+  :root:not([data-theme='light']) {
+    --bw-page: #2a1c13;
+    --bw-surface: #38281d;
+    --bw-ink: #ece7e0;
+    --bw-muted: #b3a599;
+    --bw-line: #493a2e;
+    --bw-control: #8d7d70;
+    --bw-failed: #ff8f8a;
+    --bw-warning: #e3b45c;
+    --bw-success: #bcc48a;
+  }
+}
+
+/* Unlayered, so these win over Starlight's layered defaults in both themes. */
+:root {
+  --sl-font: 'Inter Variable';
+  --sl-font-mono: 'JetBrains Mono Variable';
+
+  /* Starlight's grays run from strongest text (white) to page (black). */
+  --sl-color-white: var(--bw-ink);
+  --sl-color-gray-1: var(--bw-ink);
+  --sl-color-gray-2: var(--bw-ink);
+  --sl-color-gray-3: var(--bw-muted);
+  --sl-color-gray-4: var(--bw-control);
+  --sl-color-gray-5: var(--bw-line);
+  --sl-color-gray-6: var(--bw-surface);
+  --sl-color-gray-7: var(--bw-surface);
+  --sl-color-black: var(--bw-page);
+
+  --sl-color-accent-low: var(--bw-surface);
+  --sl-color-accent: var(--bw-ink);
+  --sl-color-accent-high: var(--bw-ink);
+
+  --sl-color-text: var(--bw-ink);
+  --sl-color-text-accent: var(--bw-ink);
+  --sl-color-text-invert: var(--bw-page);
+  --sl-color-bg: var(--bw-page);
+  --sl-color-bg-nav: var(--bw-page);
+  --sl-color-bg-sidebar: var(--bw-page);
+  --sl-color-bg-inline-code: var(--bw-surface);
+  --sl-color-bg-accent: var(--bw-ink);
+  --sl-color-hairline-light: var(--bw-line);
+  --sl-color-hairline: var(--bw-line);
+  --sl-color-hairline-shade: var(--bw-line);
+
+  /* Asides and badges. Notes and tips carry no status, so they stay neutral. */
+  --sl-color-blue-low: var(--bw-surface);
+  --sl-color-blue: var(--bw-control);
+  --sl-color-blue-high: var(--bw-ink);
+  --sl-color-purple-low: var(--bw-surface);
+  --sl-color-purple: var(--bw-control);
+  --sl-color-purple-high: var(--bw-ink);
+  --sl-color-orange-low: var(--bw-surface);
+  --sl-color-orange: var(--bw-warning);
+  --sl-color-orange-high: var(--bw-warning);
+  --sl-color-red-low: var(--bw-surface);
+  --sl-color-red: var(--bw-failed);
+  --sl-color-red-high: var(--bw-failed);
+  --sl-color-green-low: var(--bw-surface);
+  --sl-color-green: var(--bw-success);
+  --sl-color-green-high: var(--bw-success);
+}
+
+/* Starlight sets this on ::backdrop itself, so inheriting from :root is not enough. */
+:root,
+::backdrop {
+  --sl-color-backdrop-overlay: rgb(42 28 19 / 0.66);
+}
+
+/* In a layer below Starlight's components, which inset the ring where it would be clipped. */
+@layer starlight.base {
+  :focus-visible {
+    outline: 2px solid var(--bw-ink);
+    outline-offset: 3px;
+  }
+}
+
+/*
+ * gray-5 draws both dividers and control borders. `line` is too faint for a
+ * border that shows where a control is, so those get `control`.
+ */
+site-search button[data-open-modal],
+.pagination-links a,
+mobile-starlight-toc .toggle {
+  border-color: var(--bw-control);
+}
+#starlight__search {
+  --pagefind-ui-border: var(--bw-control);
+}
+/* Pagefind resets outlines to the browser default, which is too dark on the dark theme. */
+#starlight__search :focus-visible {
+  outline: 2px solid var(--bw-ink);
+  outline-offset: 3px;
+}
+/* Setting the borders above also outranks Starlight's stronger hover and open states. */
+site-search button[data-open-modal]:hover,
+.pagination-links a:hover,
+mobile-starlight-toc :is(details[open] .toggle, .toggle:hover) {
+  border-color: var(--bw-ink);
+}
+
+/* Links in an aside are ink like every other link, not the aside's status color. */
+.starlight-aside__content a {
+  color: var(--bw-ink);
+}
+
+/* Whole-row links show an underline on hover and focus. */
+.sidebar-content a:is(:hover, :focus-visible),
+:is(starlight-toc, mobile-starlight-toc) a:is(:hover, :focus-visible) {
+  text-decoration: underline;
+}

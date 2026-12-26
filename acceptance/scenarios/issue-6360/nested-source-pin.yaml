@@ -1,0 +1,14 @@
+id: scenario:issue-6360/nested-source-pin
+statement: A healthy manual chain with distinct pins exits 0. Replacing only the inner pin with a readable ancestor lacking one source exits 1 despite valid later proof.
+verify_hint: Compare nested-pin and nested-ok stdout. Require C-d4-source on ADR-901 block 3, ADR-002, P and source_commit. Inner matches remain.
+steps: From the designated candidate root with GOPROXY=off, run for c in nested-ok nested-pin; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+assertions:
+    expected: Accept distinct legitimate pins and reject an inner pin substituted at P.
+    observed_at_record: Healthy chain exited 0 with six occurrences. Substitution exited 1 with five matches and C-d4-source at ADR-901 block 3 ADR-002 naming P manual companion source_commit differing from B.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in nested-ok nested-pin; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

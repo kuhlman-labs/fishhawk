@@ -1,0 +1,14 @@
+{
+  "schema_version": "adr-clauses-v1",
+  "adr_id": "ADR-002",
+  "scope": ["src/**"],
+  "clauses": [
+    {"id": "ADR-002.legacy", "kind": "rule", "paths": ["src/**"], "heading_path": ["Decision"],
+     "quote": "- Write one file per record.", "qualifies": []},
+    {"id": "ADR-002.keep", "kind": "rule", "paths": ["src/**"], "heading_path": ["Decision"],
+     "quote": "- Keep the original timestamp.", "qualifies": []}
+  ],
+  "relationships": [],
+  "exclusions": [],
+  "deviations": []
+}

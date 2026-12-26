@@ -1,0 +1,14 @@
+id: scenario:issue-5061/planted-path-mismatch-detected
+statement: On a temporary copy of docs/adr where one Records row's link target names a file that is not the record's path, scripts/check-adr --records-table <copy> exits 1. Stdout reports the row's wrong path as [C-table-extra] and the record's real path as [C-table-missing].
+verify_hint: 'CLI: change one row''s link target in a temp copy of docs/adr, run scripts/check-adr --records-table <copy>; observe exit 1 with [C-table-extra] and [C-table-missing] stdout lines naming the two paths.'
+steps: 'Posture B: copied docs/adr from the sanctioned checkout to a temp dir outside the repository. Changed the ADR-002 row''s link target to 002-wrong-target.md. Ran scripts/check-adr --records-table <copy>.'
+assertions:
+    expected: exit 1 with [C-table-extra] naming the wrong path and [C-table-missing] naming the real path
+    observed_at_record: 'rc=1 with ''[C-table-extra] line 584: no index entry for docs/adr/002-wrong-target.md'' and ''[C-table-missing] missing row for docs/adr/002-postgres-access-layer-sqlc-pgx-vs-orm.md (ADR-002)''.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

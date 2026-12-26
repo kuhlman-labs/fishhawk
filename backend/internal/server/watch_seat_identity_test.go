@@ -536,14 +536,54 @@ func TestWatchSeat_GrantAndPendingFence(t *testing.T) {
 		t.Fatalf("row = %v", row)
 	}
 
-	// A held grant on a still-pending entry: the promotion verbs stay
-	// withheld after hold_dispatch flipped live (E116.5 / #5714).
+	// A held grant on a still-pending entry: the verification_jobs verb
+	// stays withheld after hold_dispatch (#5714) and promotion (#6019)
+	// flipped live.
 	g := newWatchFixture(t)
-	runID = g.seedRun(watchTestRepo, "")
-	promote, _ := g.attach("", watchseat.GrantPromotion)
-	row = requireWatchRefusal(t, g, 0, g.do(http.MethodPost, "/v0/runs/"+runID.String()+"/merge-queue/promote", promote, `{}`), http.StatusForbidden, "watch_verb_unavailable")
-	if row["grant"] != watchseat.GrantPromotion {
+	jobs, _ := g.attach("", watchseat.GrantVerificationJobs)
+	row = requireWatchRefusal(t, g, 0, g.do(http.MethodPost, "/v0/specialist-jobs", jobs, `{}`), http.StatusForbidden, "watch_verb_unavailable")
+	if row["grant"] != watchseat.GrantVerificationJobs {
 		t.Fatalf("row = %v", row)
+	}
+}
+
+// TestWatchSeat_PromotionRoutesLive (#6019, F2): a seat holding promotion
+// passes the fence on both promote routes and reaches each handler (here the
+// handler's own unconfigured-store answer, never watch_verb_unavailable and
+// with no refusal row); a seat without the grant is refused
+// watch_grant_not_held by the fence with one row naming the grant.
+// Counterfactual: leaving either route StatusPending answers
+// watch_verb_unavailable.
+func TestWatchSeat_PromotionRoutesLive(t *testing.T) {
+	f := newWatchFixture(t)
+	runID := f.seedRun(watchTestRepo, "")
+	routes := []struct{ path, handlerCode string }{
+		{"/v0/runs/" + runID.String() + "/merge-queue/promote", mqPromoteCodeUnconfigured},
+		{"/v0/stages/" + uuid.NewString() + "/concurrency/promote", promoteCodeUnconfigured},
+	}
+	promote, _ := f.attach("", watchseat.GrantPromotion)
+	for _, rt := range routes {
+		w := f.do(http.MethodPost, rt.path, promote, `{"reason":"watch promotes"}`)
+		var env struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		if env.Error.Code != rt.handlerCode || w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("POST %s with promotion = %d %s; want the handler's 503 %s (the fence admitted it)", rt.path, w.Code, w.Body.String(), rt.handlerCode)
+		}
+	}
+	if n := len(f.refusals()); n != 0 {
+		t.Fatalf("an admitted promote wrote %d refusal rows", n)
+	}
+	g := newWatchFixture(t)
+	hold, _ := g.attach("", watchseat.GrantHoldDispatch)
+	for i, rt := range routes {
+		row := requireWatchRefusal(t, g, i, g.do(http.MethodPost, rt.path, hold, `{"reason":"watch promotes"}`), http.StatusForbidden, "watch_grant_not_held")
+		if row["grant"] != watchseat.GrantPromotion {
+			t.Fatalf("POST %s: row = %v, want grant promotion", rt.path, row)
+		}
 	}
 }
 
@@ -566,17 +606,19 @@ func watchRegisteredWriteRoutes(t *testing.T) []string {
 	return out
 }
 
-// TestWatchSeat_WriteRoutesFencedExceptDispatchHold (Q8, #5714): write:runs
-// is in the watch profile, so the route fence is the only thing between a
-// watch bearer and every write:runs handler. Over the REGISTERED route table
-// (handlers.go), a seat holding every grant and the full profile is admitted
-// by the fence on exactly three write routes: POST /mcp (the transport, fenced
-// per tool), POST /v0/crew-messages (write:messages, bound by its handler) and
-// POST /v0/runs/{run_id}/dispatch-hold (the one write:runs route). Every
-// other write route is refused 403 before its handler with one
-// watch_action_refused row: watch_route_forbidden, or watch_verb_unavailable
-// for a still-pending grant entry.
-func TestWatchSeat_WriteRoutesFencedExceptDispatchHold(t *testing.T) {
+// TestWatchSeat_WriteRoutesFencedExceptWatchVerbs (Q8, #5714; #6019):
+// write:runs is in the watch profile, so the route fence is the only thing
+// between a watch bearer and every write:runs handler. Over the REGISTERED
+// route table (handlers.go), a seat holding every grant and the full profile
+// is admitted by the fence on exactly five write routes: POST /mcp (the
+// transport, fenced per tool), POST /v0/crew-messages (write:messages, bound
+// by its handler) and the three write:runs watch verbs: POST
+// /v0/runs/{run_id}/dispatch-hold, POST /v0/runs/{run_id}/merge-queue/promote
+// and POST /v0/stages/{stage_id}/concurrency/promote (the last bound by its
+// handler's watch arm). Every other write route is refused 403 before its
+// handler with one watch_action_refused row: watch_route_forbidden, or
+// watch_verb_unavailable for a still-pending grant entry.
+func TestWatchSeat_WriteRoutesFencedExceptWatchVerbs(t *testing.T) {
 	f := newWatchFixture(t)
 	acct := uuid.NewString()
 	_, seat := f.attach(acct, watchseat.GrantNames()...)
@@ -615,13 +657,15 @@ func TestWatchSeat_WriteRoutesFencedExceptDispatchHold(t *testing.T) {
 		}
 	}
 	want := map[string]bool{
-		"POST /mcp":                            true,
-		"POST /v0/crew-messages":               true,
-		"POST /v0/runs/{run_id}/dispatch-hold": true,
+		"POST /mcp":                                      true,
+		"POST /v0/crew-messages":                         true,
+		"POST /v0/runs/{run_id}/dispatch-hold":           true,
+		"POST /v0/runs/{run_id}/merge-queue/promote":     true,
+		"POST /v0/stages/{stage_id}/concurrency/promote": true,
 	}
 	for route := range admitted {
 		if !want[route] {
-			t.Errorf("the fence admits %s for a watch bearer; the only write:runs route a watch seat reaches is POST /v0/runs/{run_id}/dispatch-hold", route)
+			t.Errorf("the fence admits %s for a watch bearer; the only write:runs routes a watch seat reaches are the dispatch hold and the two promotions", route)
 		}
 	}
 	for route := range want {

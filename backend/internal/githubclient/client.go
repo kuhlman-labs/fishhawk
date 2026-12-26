@@ -703,10 +703,7 @@ func (c *Client) ListDirectory(ctx context.Context, scope forge.CredentialScope,
 	return entries, nil
 }
 
-// Issue is the slice of an issue payload Fishhawk surfaces for
-// prompt construction. We deliberately don't expose the full
-// GitHub Issue type — adding fields here is opt-in as new prompt
-// templates need them.
+// Issue is the subset of a GitHub issue that Fishhawk reads.
 type Issue struct {
 	Number int
 	Title  string
@@ -730,6 +727,36 @@ type Issue struct {
 	// Additive (E45.42 / #3347): empty when the payload carries none;
 	// consumers must not fabricate one from repo + number in its place.
 	HTMLURL string
+	// GetIssue and UpdateIssue preserve updated_at strings even when invalid.
+	UpdatedAt string
+	// AuthorLogin is the bare user.login. Empty login and zero ID are unknown.
+	AuthorLogin string
+	AuthorID    int64
+}
+
+// UpdatedAtTime parses UpdatedAt on demand. Missing or invalid values return an error.
+func (i Issue) UpdatedAtTime() (time.Time, error) {
+	return time.Parse(time.RFC3339, i.UpdatedAt)
+}
+
+// decodeOptionalString leaves the zero value for absent, null or non-string fields.
+func decodeOptionalString(raw json.RawMessage) string {
+	var s string
+	_ = json.Unmarshal(raw, &s)
+	return s
+}
+
+// decodeForgeUser reads each optional field independently so a malformed
+// field cannot discard its sibling or invalidate the enclosing response.
+func decodeForgeUser(raw json.RawMessage) (string, int64) {
+	var user struct {
+		Login json.RawMessage `json:"login"`
+		ID    json.RawMessage `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &user)
+	var id int64
+	_ = json.Unmarshal(user.ID, &id) // Only JSON integers in int64 range populate id.
+	return decodeOptionalString(user.Login), max(id, 0)
 }
 
 // GetIssue fetches a single issue by number.
@@ -775,12 +802,14 @@ func (c *Client) GetIssue(ctx context.Context, scope forge.CredentialScope, repo
 	}
 
 	var body struct {
-		Number      int    `json:"number"`
-		Title       string `json:"title"`
-		Body        string `json:"body"`
-		State       string `json:"state"`
-		StateReason string `json:"state_reason"`
-		HTMLURL     string `json:"html_url"`
+		Number      int             `json:"number"`
+		Title       string          `json:"title"`
+		Body        string          `json:"body"`
+		State       string          `json:"state"`
+		StateReason string          `json:"state_reason"`
+		HTMLURL     string          `json:"html_url"`
+		UpdatedAt   json.RawMessage `json:"updated_at"`
+		User        json.RawMessage `json:"user"`
 		// labels entries are string-or-object per the REST Issues schema;
 		// json.RawMessage defers the shape decision to decodeLabelNames.
 		Labels []json.RawMessage `json:"labels"`
@@ -788,6 +817,7 @@ func (c *Client) GetIssue(ctx context.Context, scope forge.CredentialScope, repo
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return nil, fmt.Errorf("githubclient: decode issue: %w", err)
 	}
+	login, id := decodeForgeUser(body.User)
 	return &Issue{
 		Number:      body.Number,
 		Title:       body.Title,
@@ -796,6 +826,9 @@ func (c *Client) GetIssue(ctx context.Context, scope forge.CredentialScope, repo
 		StateReason: body.StateReason,
 		Labels:      decodeLabelNames(body.Labels),
 		HTMLURL:     body.HTMLURL,
+		UpdatedAt:   decodeOptionalString(body.UpdatedAt),
+		AuthorLogin: login,
+		AuthorID:    id,
 	}, nil
 }
 
@@ -939,10 +972,13 @@ func (c *Client) UpdateIssue(ctx context.Context, scope forge.CredentialScope, r
 		State       string            `json:"state"`
 		StateReason string            `json:"state_reason"`
 		Labels      []json.RawMessage `json:"labels"`
+		UpdatedAt   json.RawMessage   `json:"updated_at"`
+		User        json.RawMessage   `json:"user"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return nil, fmt.Errorf("githubclient: decode issue update: %w", err)
 	}
+	login, id := decodeForgeUser(body.User)
 	return &Issue{
 		Number:      body.Number,
 		Title:       body.Title,
@@ -950,6 +986,9 @@ func (c *Client) UpdateIssue(ctx context.Context, scope forge.CredentialScope, r
 		State:       body.State,
 		StateReason: body.StateReason,
 		Labels:      decodeLabelNames(body.Labels),
+		UpdatedAt:   decodeOptionalString(body.UpdatedAt),
+		AuthorLogin: login,
+		AuthorID:    id,
 	}, nil
 }
 

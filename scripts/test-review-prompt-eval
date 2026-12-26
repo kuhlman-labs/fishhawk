@@ -526,6 +526,44 @@ else
   fail "c34 cmd_verify wiring (go=[$c34calls] order=[$c34order] out=$c34out)"
 fi
 
+# c34b — cmd_verify --no-tests fails closed when the tripwire leg exits non-zero
+# (catches swallowing its failure with `|| true`).
+: > "$tmproot/go.log"
+c34bout="$(
+  FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test" >/dev/null 2>&1
+  set +e
+  (
+    ROOT="$tmproot/trip-verify"
+    PATH="$WITHGO:$PATH"
+    export STUB_GO_LOG="$tmproot/go.log" STUB_GO_EXIT=1 FISHHAWK_VERIFY_LOCK_PATH="$tmproot/c34b-verify.lock"
+    unset FISHHAWK_VERIFY_LOCK_OWNER
+    cmd_lint() { :; }
+    _verify_doc_line_budget() { :; }
+    _verify_schema_sync() { :; }
+    _verify_gate_harnesses() { :; }
+    _verify_site_voice() { :; }
+    _verify_site_ia() { :; }
+    _verify_adr_records() { echo LEG:adr; }
+    _verify_gate_image_pins() { echo LEG:pins; }
+    _verify_pipefail_grep() { :; }
+    _verify_agent_context() { :; }
+    _verify_skill_facts() { :; }
+    cmd_test() { echo LEG:test; }
+    cmd_test_scoped() { echo LEG:test; }
+    cmd_test_with_patch_coverage() { echo LEG:test; }
+    _verify_patch_coverage() { echo LEG:test; }
+    _parse_verify_args --no-tests
+    ( set -e; cmd_verify )
+  ) 2>&1
+  printf 'STATUS=%s\n' "$?"
+)"
+if [[ "$c34bout" != *"STATUS=0"* ]] && [[ "$c34bout" == *"STATUS=1"* ]] &&
+  [[ "$c34bout" == *"LEG:adr"* ]] && [[ "$c34bout" != *"LEG:pins"* ]] && [[ "$c34bout" != *"LEG:test"* ]]; then
+  pass "c34b cmd_verify --no-tests aborts when the tripwire leg fails"
+else
+  fail "c34b cmd_verify tripwire failure propagation (out=$c34bout)"
+fi
+
 # c35 — the directory PRESENT without main.go: the leg FAILS naming the refusal
 # and never runs go (a deleted gate must not read as a skip).
 mk_trip_root "$tmproot/trip-nomain" no

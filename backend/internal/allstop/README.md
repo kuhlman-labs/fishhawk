@@ -15,10 +15,20 @@ per the operator's ruling (V4), from anonymous callers on the global audit feed.
 
 | Category | Partition | Payload keys |
 |---|---|---|
-| `repository_all_stop_engaged` | the engager's account (NULL when untenanted) | `repo`, `stop_id` (uuid v4), `reason`, `owner_subject`, `owner_kind`, `expires_at?` |
-| `repository_all_stop_released` | the **stop's** partition | `repo`, `stop_id`, `releaser_subject`, `releaser_kind`, `release_basis` (`owner` \| `captain` \| `strictest_gate_predicate`), `identity_verified`, `releaser_partition` (null when untenanted), `cross_partition`, `stop_reason`, `acknowledgment`, `notice_to`, `notice_to_kind` |
+| `repository_all_stop_engaged` | the engager's account (NULL when untenanted) | `repo`, `stop_id` (uuid v4), `reason`, `owner_subject`, `owner_kind`, `expires_at?`; watch only: `seat_id`, `seat_generation`, `notice_runs?` |
+| `repository_all_stop_released` | the **stop's** partition | `repo`, `stop_id`, `releaser_subject`, `releaser_kind`, `release_basis` (`owner` \| `captain` \| `strictest_gate_predicate`), `identity_verified`, `releaser_partition` (null when untenanted), `cross_partition`, `stop_reason`, `acknowledgment`, `notice_to`, `notice_to_kind`; watch only: `seat_id`, `seat_generation`, `notice_runs?`, `stop_expires_at?` |
 
 `reason` and `acknowledgment` are trimmed and bounded to 1000 bytes.
+
+The watch-only keys (#6185) are written only on an officer-of-the-watch act and
+are omitted otherwise, so a human row is byte-identical to its pre-watch shape
+(`TestPayload_HumanRowsByteIdentical`). `seat_id` and `seat_generation` name the
+acting seat. `notice_runs` is the decision-point notice audience: every
+non-terminal run the stop binds, recorded whole and never capped (omitted when
+empty). `stop_expires_at` is the stop's **original** expiry on a watch release,
+so a restart rebuilds the release notice from the row alone. `Payload` refuses a
+row with only one seat marker, and `notice_runs` or `stop_expires_at` on a
+human row.
 
 ## Fold and binding
 
@@ -74,18 +84,70 @@ per the operator's ruling (V4), from anonymous callers on the global audit feed.
   - The row copies the stop's reason, records the acknowledgment, and names the
     engager as `notice_to`. `Notices` lists those for the engager's GET.
 
+### Officer of the watch (#6185, ADR-151 D5)
+
+The watch verbs pass `Agent: true` with a `WatchOwner{SeatID, Generation}`. Any
+other agent actor stays `ErrActorIsAgent`; a `WatchOwner` with an empty seat id
+or a generation below 1, or on a non-agent actor, is `ErrWatchOwnerInvalid`.
+The server enables these verbs only through its PENDING allow-list entries.
+
+- **Expiry, refused never clamped.** `CheckWatchExpiry(expiresAt, now, max)` is
+  the one predicate: no expiry is `ErrWatchExpiryRequired`; a bound that is not
+  positive is `ErrWatchBoundInvalid` (a server configuration fault, fail
+  closed); an expiry not after now is `ErrExpiryNotFuture`; an expiry more than
+  `max` after now is `ErrWatchExpiryTooFar`. An expiry exactly `max` ahead is
+  admitted. The bound is the fishhawkd setting
+  `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` (`--watch-all-stop-max-expiry`),
+  default `DefaultWatchMaxExpiry` (24h). A human engage is not bounded by it.
+- **Ownership by generation.** `WatchOwns(stop, actor, partition, owner)` is the
+  one predicate: true only for a watch-owned stop (`Stop.WatchOwned`, from the
+  engage row's seat markers) of the same subject, the same partition and the
+  same grant generation. `watch_seats_generation_idx` (migration 0123) makes
+  (partition, subject, generation) name one seat; `seat_id` is evidence and is
+  not compared. A watch release of a stop it does not own, a human-owned stop
+  included, is `ErrWatchStopNotOwned`, whatever captain tier the caller passes:
+  the watch never reaches the captain-tier rule. Its release records basis
+  `owner`, `identity_verified: true`.
+- **A human release of a watch stop** always needs captain tier: a human is
+  never the owner of a watch-owned stop, even one naming the same subject. Its
+  row carries no watch-only keys.
+
 ## Store
 
 - `Apply` runs one verb in a `WithTenant(stop partition)` transaction under
   `pg_advisory_xact_lock` on a domain-separated sha256 key over partition and
   repo, then read, decide and `audit.AppendGlobalChainedTx` into the stop's
-  partition. An event for another repo or partition is refused.
+  partition. An event for another repo or partition is refused. The order under
+  the lock is fixed: lock, fold read, `Derive`, `InLock`, decide, append.
+- `ApplyParams.Tx` (the mergequeue `PromoteRequest.Tx` precedent): with a
+  caller's open transaction, `Apply` takes no second connection. It first
+  checks that the transaction's `app.account_id` is the stop's partition (unset
+  or empty for the untenanted partition), else `ErrTxTenantMismatch` with
+  nothing appended, then runs its body in a savepoint of `Tx`. The append
+  commits or rolls back with the caller's transaction, and the record lock is
+  held until that transaction ends. The watch verbs pass the seat transaction
+  `WithLiveSeat` holds; that seat `FOR SHARE` lock is taken before the record
+  lock, so the lock order has no cycle.
+- `ApplyParams.InLock` runs under the record lock, after the fold and before
+  decide; the watch verbs compute their notice audience there. An `InLock`
+  error rolls back with nothing appended and is returned wrapped (`errors.Is`
+  finds it), and it wins over a failing savepoint rollback (a connection pgx
+  closed at a deadline). On the `Tx` path that rollback runs on a context
+  detached from the caller's cancellation with its own short deadline
+  (`applyCleanupTimeout`, 5s), so a PostgreSQL that stops answering cannot hold
+  the caller, or the record lock, past it. `InLock` may open its own nested
+  savepoint on the tx it is given; rolling that back keeps the record lock,
+  which was taken before it. Apart from that cleanup bound, `Apply` sets no
+  deadline of its own: the record-lock wait and `InLock` are bounded only by
+  the caller's context.
 - `Read(partition, repo)`: one partition, lock-free.
 - `ReadAdmission(AdmissionScope)`: backs every admission point. A tenanted scope
   reads its own partition plus NULL inside `WithTenant`. An untenanted scope
   reads every partition in a read-only transaction that first runs
-  `SET LOCAL row_security = off`, so a role the `audit_entries` policy applies
-  to errors (fail closed) instead of seeing a filtered list.
+  `SET LOCAL row_security = off`. The `SET` itself succeeds under any role;
+  under a NOSUPERUSER NOBYPASSRLS role the subsequent **query** on the
+  policy-bearing `audit_entries` table raises (SQLSTATE 42501, fail closed)
+  instead of returning a filtered list.
 - `ReadVisible(account, repo)`: backs GET; the union of the caller's own and the
   untenanted admission reads, each stop tagged with the scopes it binds.
 - `Related(partition, repo)`: a strict `account_id IS NOT DISTINCT FROM` read
@@ -100,6 +162,17 @@ per the operator's ruling (V4), from anonymous callers on the global audit feed.
   read when an engage commits can still complete. The merge-candidate pump
   re-reads the stop before every fresh admission (operator ruling V1), which
   narrows the window to one admission.
+- **Watch notice audience residual (#6185):** the audience is the set of
+  non-terminal runs read under the record lock before the append. A run whose
+  first admission read precedes the engage COMMIT and whose row is created
+  after the audience statement may start work and receives no notice for this
+  act. Admission does not close that window.
+- **KNOWN RESIDUAL H2 (#6191; Captain D55 deferred it from #6184):** under an
+  RLS-enforced runtime role, watch-notice delivery for a TENANTED act fails
+  (`AppendChainedGuarded` and `Mailbox.Send` open transactions without the
+  tenant GUC) and stays owed forever, and a tenanted watch refusal row can be
+  refused by the audit WITH CHECK, so a tenanted expiry refusal may write no
+  audit row. It is latent while the runtime role is a superuser.
 
 ## Where it binds
 
