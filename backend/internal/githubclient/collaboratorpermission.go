@@ -21,6 +21,9 @@ type RepoPermission struct {
 	// Permission is the legacy permission field verbatim: admin, write, read
 	// or none. A maintain role reports write here; triage reports read.
 	Permission string
+	// UserLogin is the bare login from the response. Empty login and zero ID are unknown.
+	UserLogin string
+	UserID    int64
 }
 
 // EffectiveRole ranks the two fields into one role (#4620): role_name when
@@ -85,11 +88,18 @@ func (c *Client) CollaboratorPermission(ctx context.Context, scope forge.Credent
 		return RepoPermission{}, err
 	}
 	var body struct {
-		Permission string `json:"permission"`
-		RoleName   string `json:"role_name"`
+		Permission string          `json:"permission"`
+		RoleName   string          `json:"role_name"`
+		User       json.RawMessage `json:"user"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return RepoPermission{}, fmt.Errorf("githubclient: decode collaborator permission: %w", err)
 	}
-	return RepoPermission{RoleName: body.RoleName, Permission: body.Permission}, nil
+	userLogin, userID := decodeForgeUser(body.User)
+	return RepoPermission{
+		RoleName:   body.RoleName,
+		Permission: body.Permission,
+		UserLogin:  userLogin,
+		UserID:     userID,
+	}, nil
 }
