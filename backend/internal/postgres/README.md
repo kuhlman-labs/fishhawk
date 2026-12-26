@@ -8,6 +8,8 @@ disposable copy when one up command will cross several versions.
 2. [0137 operator action receipts](#before-crossing-0137)
 3. [0138 dormant run terminal clocks](docs/0138-run-terminal-clocks.md)
    and [recovery](docs/0138-run-terminal-clocks.md#waits-and-recovery)
+4. [0139 dormant receipt cutover observation](docs/0139-receipt-cutover-observation.md)
+   and [recovery](docs/0139-receipt-cutover-observation.md#waits-and-recovery)
 
 For exclusive disposable reversal, check these boundaries in reverse order.
 Identify the attempted file and direction before interpreting a dirty marker.
@@ -159,7 +161,7 @@ For a longer local rollback through 0118, also follow the
 stages, check outstanding workflow specs and stop incompatible binaries.
 The specific held-stage refusal leaves dirty 117 with 118 still applied.
 Only verified 118 explains that historical force-118 advice. It supplies
-no recovery number for 0136, 0137 or 0138.
+no recovery number for 0136 through 0139.
 
 ## 0137 operator action receipts
 

@@ -160,6 +160,7 @@ applied, and the upgrade restores their replica counts on the new image.
 With the `post-upgrade` hook the new pods start before the Job, so the
 window lasts until the Job completes. Production repairs are forward-only.
 For a disposable local rollback, follow the
+[0139 reversal checks](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#disposable-reversal-only),
 [0138 reversal checks](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#disposable-reversal-only),
 [0137 reversal checks](../../../backend/internal/postgres/README.md#disposable-0137-reversal)
 and [0136 reversal checks](../../../backend/internal/postgres/README.md#disposable-local-reversal-only)
@@ -174,7 +175,7 @@ then `helm rollback`. The queries for both checks are in the header of
 and in `backend/internal/concurrency/README.md`.
 The specific 0118 held-stage refusal leaves dirty 117 with 118 still applied.
 Verify that schema before considering the historical `migrate force 118`
-advice. It never determines the recovery version for 0136, 0137 or 0138.
+advice. It never determines the recovery version for 0136 through 0139.
 
 **Chart 0.5.0 adds the `checksum/config` / `checksum/secret` pod-template
 annotations** ([#3577](https://github.com/kuhlman-labs/fishhawk/issues/3577)).
@@ -726,12 +727,13 @@ commented split-mode example.
 
 Before installing or upgrading, rehearse the
 [0136 checks](../../../backend/internal/postgres/README.md#before-crossing-0136),
-[0137 preflight](../../../backend/internal/postgres/README.md#before-crossing-0137)
-and [0138 preflight](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#before-crossing-0138)
+[0137 preflight](../../../backend/internal/postgres/README.md#before-crossing-0137),
+[0138 preflight](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#before-crossing-0138)
+and [0139 preflight](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#before-crossing-0139)
 in order for each boundary crossed, using the Job's image, connection settings and
 effective identity. Check public names, schema and journal rights, creator
 defaults and REFERENCES on `accounts(id)`, `runs(id)` and `audit_entries(id)`.
-For 0138 check PL/pgSQL USAGE and function defaults too. Extra table
+For 0138 and 0139 check PL/pgSQL USAGE and function defaults too. Extra table
 grants, named EXECUTE grants or lost owner rights can stop the hook
 after dirty marking.
 `serve` cannot repair a failed Job.
@@ -742,7 +744,11 @@ verify the unchanged seed, empty table, validated false check, forced RLS,
 owner-only access and internal FK triggers on both ends. At
 [clean 138](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#verify-0138)
 verify the same progress row and receipt barrier, the empty protected
-clock table and the unattached owner-only function. A filtered zero
+clock table and the unattached owner-only function. At
+[clean 139](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#verify-0139)
+verify the empty owner-only observation table, validated false check,
+forced RLS and ALWAYS statement guard. Both earlier barriers and the
+`runs` triggers must remain unchanged. A filtered zero
 cannot prove emptiness. Stop if complete visibility is unavailable. The Job
 neither enables receipts nor starts observation or cleanup. Before activation,
 #6466 and #6233 must address the
@@ -823,14 +829,17 @@ generous enough for a slow but legitimate migration cannot also be
 tight enough to beat the failure path, and when it fires it reports
 `DeadlineExceeded`, hiding the migration error. The trade-off is
 explicit. Without a Job deadline, an unbounded lock wait can outlast
-Helm's `--timeout`. Inside 0136 through 0138 the two-second limit applies to
+Helm's `--timeout`. Inside 0136 through 0139 the two-second limit applies to
 each lock wait, preserves tighter positive settings and leaves statement
 timeouts unchanged. It does not bound serialization, journal writes,
 commit, physical lock release or total Job time. Schedule a quiet window.
 0137 FK installation can wait on writes to any of the three parents.
-0138 FK installation can wait on writes to `runs`. Disposable down locks
-the respective heap exclusively before inspection and can then wait on
-readers of each parent at DROP while removing FK triggers.
+0138 FK installation can wait on writes to `runs`. For those two files,
+disposable down locks the respective heap exclusively before inspection.
+Removing FK triggers at DROP can then wait on readers of each parent.
+0139 has no foreign key. Up can wait on a competing same-name CREATE.
+Local down takes SHARE UPDATE EXCLUSIVE on `runs` before ACCESS EXCLUSIVE
+on the observation table. These waits give no cutover timing guarantee.
 An operator who LOWERS `--timeout` below the derived time-to-Failed
 sees a Helm timeout instead of the migration error; `--timeout` is a
 client-side flag the chart cannot observe at render time, so that is
@@ -854,14 +863,15 @@ write can fail after the SQL commits. Stop promotion and save the first
 failing pod's logs before another hook replaces the Job. Verify completion,
 the actual schema and the durable journal independently using the
 [0136](../../../backend/internal/postgres/README.md#failure-and-recovery),
-[0137](../../../backend/internal/postgres/README.md#0137-waits-and-recovery)
-or [0138 recovery matrix](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#waits-and-recovery).
+[0137](../../../backend/internal/postgres/README.md#0137-waits-and-recovery),
+[0138](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#waits-and-recovery)
+or [0139 recovery matrix](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#waits-and-recovery).
 For 0137, dirty 137 after up and dirty 136 after down can each accompany
 either applied prefix. For 0138 the corresponding destinations are 138
-and 137. Identify the file and direction from the logs. Never blindly
-force the retry's version. Keep compatible writers and repair
-production forward. Helm rollback does not
-reverse the database. Only consider down on an exclusive disposable copy
+and 137. For 0139 they are 139 and 138. Identify the file and direction
+from the logs. Never blindly force the retry's version. Keep compatible
+writers and repair production forward. Helm rollback does not reverse
+the database. Only consider down on an exclusive disposable copy
 after checking all dependents, including identity and ordinary owned sequences.
 
 ## Optional in-cluster Postgres + RustFS
