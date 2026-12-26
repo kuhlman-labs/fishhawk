@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +16,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auditcomplete"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/delegation"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
@@ -401,6 +403,9 @@ type mergeCandidateVerifyStart struct {
 // started, and why. Reason is always populated.
 type mergeCandidateVerifyRefusal struct {
 	Reason string
+	// Public is optional server-authored guidance. Reason may contain
+	// private store or forge diagnostics and is never its fallback.
+	Public string
 	// Transient marks a refusal the next start may not repeat (#4391, approval
 	// condition C1: begin's SUPERSEDED-FIX-UP arm could not acquire the stage
 	// admission fence within its bound). The queue admission returns such an
@@ -410,6 +415,28 @@ type mergeCandidateVerifyRefusal struct {
 	// #5647): the candidate's newest verdict is a capability_absent settle, so
 	// it is never re-triggered. It is never Transient.
 	CapabilityAbsent bool
+}
+
+func publicVerifyRefusal(text string) *mergeCandidateVerifyRefusal {
+	return &mergeCandidateVerifyRefusal{Reason: text, Public: text}
+}
+
+func busyVerifyFence(reason string) *mergeCandidateVerifyRefusal {
+	return &mergeCandidateVerifyRefusal{Transient: true, Reason: reason, Public: reason}
+}
+
+// The barrier describes only the trigger transaction. A preceding operator
+// void may already have committed, so never claim nothing was written.
+func verifyWindowRefusal(err error) *mergeCandidateVerifyRefusal {
+	refusal := mergeWindowBarrierRefusal(err)
+	if refusal != nil {
+		refusal.Public = mergeWindowReasonBarrier + ": wait for the merge window to close"
+		var barrier *mergequeue.MergeWindowBarrierError
+		if errors.As(err, &barrier) {
+			refusal.Public = fmt.Sprintf("%s: wait for operator merge window %s (pull request #%d) to close", mergeWindowReasonBarrier, barrier.Window.ID, barrier.Window.PRNumber)
+		}
+	}
+	return refusal
 }
 
 // startMergeCandidateVerifyPass authorizes a verify-only pass for one head
@@ -434,7 +461,9 @@ type mergeCandidateVerifyRefusal struct {
 // verify settles. It is not cause-restricted: mergeCandidateVerifyState can
 // report another cause (e.g. base_advance) for the consolidated head, and a
 // cause-restricted tolerance would wedge the hold. No review is re-parked
-// there (openReviewStageFor answers nil for a pending review).
+// there. Only the proven direct first-round path may also pass a host
+// park (#5920). Its preview rechecks the ordered layout and supplies the
+// same restoration anchors and options as the subsequent mutation.
 //
 // ADR-092 (#4200): with Config.MergeQueue (and a forge) wired, a serialized
 // cause (base_advance, conflict_resolution) is routed through the held-pass
@@ -461,6 +490,92 @@ func (s *Server) startMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 // start calls it right after its live-trigger read, so a test can interleave
 // two concurrent starts inside the authorization interval. Nil in production.
 var trainStartAfterLiveRead func()
+
+type mergeCandidatePreparation struct {
+	ctx     context.Context
+	release func()
+	run     *run.Run
+	stages  []*run.Stage
+	impl    *run.Stage
+}
+
+// prepareMergeCandidateVerify holds implement, then (for a first-round
+// exception) acceptance. The caller must release before dispatch or Advance.
+// The returned context carries BOTH markers through nested starts. Reload
+// under the fences so a moved stage cannot inherit a different stage's lock.
+func (s *Server) prepareMergeCandidateVerify(ctx context.Context, runID, implID uuid.UUID, acc *run.Stage) (*mergeCandidatePreparation, *mergeCandidateVerifyRefusal) {
+	held, unlockImpl, ok := s.tryHoldStageAdmission(ctx, implID, stageAdmissionTryWait)
+	if !ok {
+		return nil, busyVerifyFence("implement admission fence is busy, retry the start")
+	}
+	release := unlockImpl
+	if acc != nil {
+		var unlockAcc func()
+		held, unlockAcc, ok = s.tryHoldStageAdmission(held, acc.ID, stageAdmissionTryWait)
+		if !ok {
+			unlockImpl()
+			return nil, busyVerifyFence("acceptance admission fence is busy, retry the start")
+		}
+		release = func() { unlockAcc(); unlockImpl() }
+	}
+	refuse := func(reason string) (*mergeCandidatePreparation, *mergeCandidateVerifyRefusal) {
+		release()
+		return nil, &mergeCandidateVerifyRefusal{Reason: reason}
+	}
+	r, err := s.cfg.RunRepo.GetRun(held, runID)
+	if err != nil {
+		s.cfg.Logger.WarnContext(ctx, "refresh run for verify", "run_id", runID, "error", err)
+		return refuse("refresh run for verify failed")
+	}
+	rows, err := s.cfg.RunRepo.ListStagesForRun(held, runID)
+	if err != nil {
+		s.cfg.Logger.WarnContext(ctx, "refresh stages for verify", "run_id", runID, "error", err)
+		return refuse("refresh stages for verify failed")
+	}
+	impl := consolidatedImplementStage(rows)
+	if impl == nil || impl.ID != implID || impl.RunID != runID {
+		return refuse("implement stage changed during verify admission")
+	}
+	if acc != nil {
+		_, fresh := run.FirstFanInStages(rows)
+		if fresh == nil || fresh.ID != acc.ID {
+			return refuse("first fan-in layout changed during verify admission")
+		}
+	}
+	return &mergeCandidatePreparation{held, release, r, rows, impl}, nil
+}
+
+// previewMergeCandidateVerify is the forge-free structural check shared by
+// begin, the operator preflight and run advice. Only the original start can
+// rely on #4785 alone. Early retries must prove the exception instead.
+func (s *Server) previewMergeCandidateVerify(ctx context.Context, implID uuid.UUID, first, toleratePending bool) (*run.FixupDecision, run.FixupOptions, error) {
+	opts := run.FixupOptions{PriorPassCount: 0, MaxPasses: 1, HardCeiling: 1, TolerateUndispatchedAcceptance: toleratePending, AdmitFirstFanIn: first}
+	preview, err := run.PreviewFixupStage(ctx, s.cfg.RunRepo, implID, opts)
+	return preview, opts, err
+}
+
+type fanInTipChanged string
+
+func (e fanInTipChanged) Error() string { return string(e) }
+
+// A first-round D5 pass executes directly as fan_in, even when the head
+// classifies as base_advance. Bind the admission to the same live tip as D5.
+func (s *Server) validateFirstFanInTip(ctx context.Context, r *run.Run, p mergeCandidateVerifyParams) error {
+	if p.Branch != orchestrator.ConsolidatedBranch(r.ID) || p.Cause != mergeCandidateCauseFanIn {
+		return errors.New("first fan-in requires the consolidated branch and fan_in cause")
+	}
+	base, head, reason, err := s.firstFanInTip(ctx, r)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		return fmt.Errorf("first fan-in compare unavailable: %s", reason)
+	}
+	if p.BaseRef != base || p.HeadSHA != head {
+		return fanInTipChanged(fmt.Sprintf("first fan-in base or tip changed (now %s at %s), retry on the current consolidated head", base, head))
+	}
+	return nil
+}
 
 // beginMergeCandidateVerifyPass is the direct start: the trigger append and
 // the implement-stage re-open (or, for a pending pass, the trigger
@@ -489,16 +604,63 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		return nil, &mergeCandidateVerifyRefusal{Reason: "the run could not be read (" + err.Error() + ")"}
 	}
 
-	// D4: no declared verify command means nothing is required and nothing is
-	// started.
-	command, _, _ := s.resolveVerifyConfig(ctx, runRow, run.StageTypeImplement)
-	if command == "" {
-		return &mergeCandidateVerifyStart{State: mergeCandidateStateNotRequired}, nil
+	// Preserve the ordinary D4 short circuit without any stage reads.
+	var command string
+	if p.Cause != mergeCandidateCauseFanIn {
+		command, _, _ = s.resolveVerifyConfig(ctx, runRow, run.StageTypeImplement)
+		if command == "" {
+			return &mergeCandidateVerifyStart{State: mergeCandidateStateNotRequired}, nil
+		}
 	}
 
-	impl := s.findImplementStage(ctx, runID)
+	// D5 takes both admission locks before the live-trigger and verdict
+	// reads. Keep #4785's pending-only tolerance for ordinary starts.
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+	if err != nil {
+		return nil, &mergeCandidateVerifyRefusal{Reason: "list stages for verify: " + err.Error()}
+	}
+	impl := consolidatedImplementStage(stages)
+	first := false
+	if candidate, acc := run.FirstFanInStages(stages); candidate != nil && p.Cause == mergeCandidateCauseFanIn {
+		prepared, refusal := s.prepareMergeCandidateVerify(ctx, runID, candidate.ID, acc)
+		if refusal != nil {
+			return nil, refusal
+		}
+		defer prepared.release()
+		ctx, runRow, impl = prepared.ctx, prepared.run, prepared.impl
+		stages = prepared.stages
+		first, err = orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, runRow, stages)
+		if err != nil {
+			return nil, &mergeCandidateVerifyRefusal{Reason: "check first fan-in: " + err.Error()}
+		}
+	}
+	if p.Cause == mergeCandidateCauseFanIn {
+		decl, err := firstFanInSpec(runRow)
+		if first && err != nil {
+			return nil, &mergeCandidateVerifyRefusal{Reason: err.Error()}
+		}
+		command = fanInCommand(decl)
+		if command == "" {
+			return &mergeCandidateVerifyStart{State: mergeCandidateStateNotRequired}, nil
+		}
+	}
 	if impl == nil {
 		return nil, &mergeCandidateVerifyRefusal{Reason: "the run has no implement stage to re-open, so no merge-candidate verify pass can be started"}
+	}
+	if first {
+		if err := s.validateFirstFanInTip(ctx, runRow, p); err != nil {
+			if changed, ok := err.(fanInTipChanged); ok {
+				return nil, publicVerifyRefusal(string(changed))
+			}
+			return nil, &mergeCandidateVerifyRefusal{Reason: err.Error()}
+		}
+		state, err := s.firstFanInVerifyState(ctx, runRow, impl.ID, p.HeadSHA, command, nil)
+		if err != nil {
+			return nil, &mergeCandidateVerifyRefusal{Reason: "read first fan-in state: " + err.Error()}
+		}
+		if state.State == mergeCandidateStateNotRequired {
+			return &mergeCandidateVerifyStart{State: state.State}, nil
+		}
 	}
 
 	// TRAIN START FENCE (ADR-150 D3, #5648 S2). A train start takes the
@@ -516,9 +678,9 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 	if p.isTrain() && s.cfg.Orchestrator != nil && !stageAdmissionHeldBy(ctx, impl.ID) {
 		fctx, unlock, acquired := s.tryHoldStageAdmission(ctx, impl.ID, stageAdmissionTryWait)
 		if !acquired {
-			return nil, &mergeCandidateVerifyRefusal{Transient: true, Reason: fmt.Sprintf(
+			return nil, busyVerifyFence(fmt.Sprintf(
 				"the implement stage %s's admission fence is busy (a host dispatch, a stale-pass settle or another start holds it), so train candidate %s was not started at %s; nothing was written; the next queue pump retries",
-				impl.ID, p.CandidateID, p.HeadSHA)}
+				impl.ID, p.CandidateID, p.HeadSHA))
 		}
 		defer unlock()
 		return s.beginMergeCandidateVerifyPass(fctx, runID, p, actor)
@@ -605,9 +767,9 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 			if !stageAdmissionHeldBy(ctx, impl.ID) {
 				fctx, unlock, acquired := s.tryHoldStageAdmission(ctx, impl.ID, stageAdmissionTryWait)
 				if !acquired {
-					return nil, &mergeCandidateVerifyRefusal{Transient: true, Reason: fmt.Sprintf(
+					return nil, busyVerifyFence(fmt.Sprintf(
 						"the implement stage %s's admission fence is busy, so its undispatched train candidate pass %s was not superseded and no depth-1 pass was started for %s; nothing was written",
-						impl.ID, live.payload.CandidateID, p.HeadSHA)}
+						impl.ID, live.payload.CandidateID, p.HeadSHA))
 				}
 				defer unlock()
 				return s.beginMergeCandidateVerifyPass(fctx, runID, p, actor)
@@ -658,9 +820,9 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		if !stageAdmissionHeldBy(ctx, impl.ID) && s.cfg.Orchestrator != nil {
 			fctx, unlock, acquired := s.tryHoldStageAdmission(ctx, impl.ID, stageAdmissionTryWait)
 			if !acquired {
-				return nil, &mergeCandidateVerifyRefusal{Transient: true, Reason: fmt.Sprintf(
+				return nil, busyVerifyFence(fmt.Sprintf(
 					"the implement stage %s's admission fence is busy (a host dispatch or a stale-pass settle holds it), so the pending pass was not re-targeted and still targets %s; nothing was written; re-invoke fishhawk_rebase_run_branch",
-					impl.ID, live.payload.ExpectedHeadSHA)}
+					impl.ID, live.payload.ExpectedHeadSHA))
 			}
 			defer unlock()
 			return s.beginMergeCandidateVerifyPass(fctx, runID, p, actor)
@@ -675,7 +837,7 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 			ReparkedReviewStageID: live.payload.ReparkedReviewStageID,
 		}
 		if err := s.appendMergeCandidateTriggerGated(ctx, runID, impl.ID, replacement, actor, p); err != nil {
-			if refusal := mergeWindowBarrierRefusal(err); refusal != nil { // ADR-156 D3 pending-replacement barrier
+			if refusal := verifyWindowRefusal(err); refusal != nil { // ADR-156 D3 pending-replacement barrier
 				return nil, refusal
 			}
 			return nil, &mergeCandidateVerifyRefusal{Reason: "recording the replacement merge-candidate verify trigger failed (" + err.Error() + "), so the pending pass still targets " + live.payload.ExpectedHeadSHA}
@@ -715,11 +877,54 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 
 	priorState := impl.State
 	if priorState != run.StageStateSucceeded && priorState != run.StageStateAwaitingApproval {
-		return nil, &mergeCandidateVerifyRefusal{Reason: fmt.Sprintf(
-			"the implement stage is in state %q; only a stage parked at its review gate (succeeded or awaiting_approval) can be re-opened for a merge-candidate verify pass", priorState)}
+		return nil, publicVerifyRefusal(fmt.Sprintf(
+			"the implement stage is in state %q; only a stage parked at its review gate (succeeded or awaiting_approval) can be re-opened for a merge-candidate verify pass", priorState))
 	}
+	// Both rebase and D5 reach this point holding implement then
+	// acceptance admission. A first review may have started during the
+	// forge reads. Serialize the final proof, preview, trigger and reopen
+	// with its recheck and start append. No admission locks below here.
+	var unlockReview func()
+	if first {
+		reviewDispatchMu.Lock()
+		unlockReview = sync.OnceFunc(reviewDispatchMu.Unlock)
+		defer unlockReview()
+		pending, err := orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, runRow, stages)
+		if err != nil {
+			return nil, &mergeCandidateVerifyRefusal{Reason: "recheck first fan-in: " + err.Error()}
+		}
+		if !pending {
+			return nil, publicVerifyRefusal("first consolidated review already started during verify admission")
+		}
+	}
+	// Preview fresh depth-one passes before writing a durable instruction.
+	// Keep trains on their existing candidate transaction and gate anchors.
+	opts := run.FixupOptions{MaxPasses: 1, HardCeiling: 1, TolerateUndispatchedAcceptance: true}
 	reviewStageID := ""
-	if priorState == run.StageStateSucceeded {
+	if !p.isTrain() {
+		var preview *run.FixupDecision
+		preview, opts, err = s.previewMergeCandidateVerify(ctx, impl.ID, first, true)
+		if err != nil {
+			// Preserve ADR-156 refusal precedence. A standing window
+			// keeps the entry in place even if reopening would also
+			// fail. Successful previews still use the atomic barrier.
+			if p.Cause != mergeCandidateCauseFanIn {
+				base := mergequeue.Base{AccountID: runRow.AccountID, Repo: runRow.Repo, BaseRef: p.BaseRef}
+				window, werr := s.mergeWindowStandsFor(ctx, base)
+				if werr != nil {
+					return nil, &mergeCandidateVerifyRefusal{Transient: true, Reason: "check standing merge window before verify: " + werr.Error()}
+				}
+				if window != nil {
+					return nil, verifyWindowRefusal(&mergequeue.MergeWindowBarrierError{Window: *window})
+				}
+			}
+			return nil, &mergeCandidateVerifyRefusal{Public: "the implement stage could not be re-opened for merge-candidate verify", Reason: "cannot re-open implement for merge-candidate verify: " + err.Error()}
+		}
+		priorState = preview.PriorState
+		if preview.ReparkedReview != nil {
+			reviewStageID = preview.ReparkedReview.ID.String()
+		}
+	} else if priorState == run.StageStateSucceeded {
 		if review := s.openReviewStageFor(ctx, runID); review != nil {
 			reviewStageID = review.ID.String()
 		}
@@ -737,18 +942,13 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 		DiffBaseSHA:           p.DiffBaseSHA,
 	}
 	if err := s.appendMergeCandidateTriggerGated(ctx, runID, impl.ID, trigger, actor, p); err != nil {
-		if refusal := mergeWindowBarrierRefusal(err); refusal != nil { // ADR-156 D3 fresh-append barrier
+		if refusal := verifyWindowRefusal(err); refusal != nil { // ADR-156 D3 fresh-append barrier
 			return nil, refusal
 		}
 		return nil, &mergeCandidateVerifyRefusal{Reason: "recording the merge-candidate verify trigger failed (" + err.Error() + "), so no pass was authorized and the implement stage was not re-opened"}
 	}
 
-	if _, err := run.FixupStage(ctx, s.cfg.RunRepo, impl.ID, run.FixupOptions{
-		PriorPassCount:                 0,
-		MaxPasses:                      1,
-		HardCeiling:                    1,
-		TolerateUndispatchedAcceptance: true,
-	}); err != nil {
+	if _, err := run.FixupStage(ctx, s.cfg.RunRepo, impl.ID, opts); err != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"merge-candidate verify: re-opening the implement stage failed; settling the trigger as not_executed",
 			slog.String("run_id", runID.String()),
@@ -765,9 +965,12 @@ func (s *Server) beginMergeCandidateVerifyPass(ctx context.Context, runID uuid.U
 				slog.String("run_id", runID.String()),
 				slog.String("error", rerr.Error()))
 		}
-		return nil, &mergeCandidateVerifyRefusal{Reason: "re-opening the implement stage for the merge-candidate verify pass failed (" + err.Error() + ")"}
+		return nil, &mergeCandidateVerifyRefusal{Public: "the implement stage could not be re-opened for merge-candidate verify", Reason: "re-opening the implement stage for the merge-candidate verify pass failed (" + err.Error() + ")"}
 	}
 
+	if first {
+		unlockReview()
+	}
 	s.notifyStatusUpdate(ctx, runID, "merge_candidate_verify_start")
 	return &mergeCandidateVerifyStart{State: mergeCandidateStateInFlight, StageID: impl.ID, Triggered: true}, nil
 }
@@ -1496,6 +1699,12 @@ var mergeCandidateRunnerGatedCategories = []string{"pull_request_opened", "fixup
 // error is returned, never read as "no requirement".
 func (s *Server) mergeCandidateVerifyState(ctx context.Context, runRow *run.Run, headSHA string) (mergeCandidateState, error) {
 	command, _, _ := s.resolveVerifyConfig(ctx, runRow, run.StageTypeImplement)
+	return s.mergeCandidateVerifyStateForCommand(ctx, runRow, headSHA, command)
+}
+
+// mergeCandidateVerifyStateForCommand shares the classification and verdict
+// decision with D5 using the validated verify declaration.
+func (s *Server) mergeCandidateVerifyStateForCommand(ctx context.Context, runRow *run.Run, headSHA, command string) (mergeCandidateState, error) {
 	if command == "" {
 		return mergeCandidateState{State: mergeCandidateStateNotRequired}, nil
 	}
@@ -1513,7 +1722,11 @@ func (s *Server) mergeCandidateVerifyState(ctx context.Context, runRow *run.Run,
 		return mergeCandidateState{State: mergeCandidateStateNotRequired}, nil
 	}
 
-	verdict, err := s.newestMergeCandidateVerdict(ctx, runRow.ID, headSHA)
+	return s.mergeCandidateVerdictState(ctx, runRow.ID, headSHA, cause)
+}
+
+func (s *Server) mergeCandidateVerdictState(ctx context.Context, runID uuid.UUID, headSHA, cause string) (mergeCandidateState, error) {
+	verdict, err := s.newestMergeCandidateVerdict(ctx, runID, headSHA)
 	if err != nil {
 		return mergeCandidateState{}, err
 	}
@@ -1521,7 +1734,7 @@ func (s *Server) mergeCandidateVerifyState(ctx context.Context, runRow *run.Run,
 		return mergeCandidateState{State: verdict.Result, Cause: cause, Source: verdict.Source,
 			TransferredFrom: verdict.TransferredFrom, RootHead: verdict.RootHead, VerdictSequence: verdict.Sequence}, nil
 	}
-	stageID, live, err := s.liveMergeCandidateTriggerForHead(ctx, runRow.ID, headSHA)
+	stageID, live, err := s.liveMergeCandidateTriggerForHead(ctx, runID, headSHA)
 	if err != nil {
 		return mergeCandidateState{}, err
 	}
@@ -2124,6 +2337,35 @@ func (s *Server) voidFailedMergeCandidateVerdict(ctx context.Context, runID uuid
 	if failed.StageID == nil {
 		return errors.New("the failed merge-candidate verdict carries no stage, so it cannot be voided on its stage")
 	}
+	return s.appendVerifyVoid(ctx, runID, failed, payload, actor, reason)
+}
+
+// checkedVerifyVoid re-reads the effective depth-one failure immediately
+// before appending. A changed decision requires a fresh operator request.
+// The original #4391 entry point retains its own row selection.
+func (s *Server) checkedVerifyVoid(ctx context.Context, runID, stageID uuid.UUID, head string, sequence int64, actor mergeCandidateActor, reason string) error {
+	if s.cfg.AuditRepo == nil || stageID == uuid.Nil || head == "" || sequence <= 0 || actor.Subject == "" || strings.TrimSpace(reason) == "" {
+		return errors.New("missing checked verify void anchor, actor or reason")
+	}
+	effective, err := s.newestMergeCandidateVerdict(ctx, runID, head)
+	if err != nil {
+		return err
+	}
+	if effective == nil || effective.Result != mergeCandidateResultFailed || effective.Sequence != sequence {
+		return errMergeCandidateVoidNotFailed
+	}
+	row, p, err := s.newestRecordedVerdict(ctx, runID, head)
+	if err != nil {
+		return err
+	}
+	if row == nil || row.StageID == nil || *row.StageID != stageID || row.Sequence != sequence ||
+		p.Result != mergeCandidateResultFailed || p.Cause == mergeCandidateCauseTrainCandidate || p.DiffBaseSHA != "" {
+		return fmt.Errorf("%w: failed sequence or implement stage changed", errMergeCandidateVoidNotFailed)
+	}
+	return s.appendVerifyVoid(ctx, runID, row, p, actor, reason)
+}
+
+func (s *Server) appendVerifyVoid(ctx context.Context, runID uuid.UUID, failed *audit.Entry, payload mergeCandidateVerifiedPayload, actor mergeCandidateActor, reason string) error {
 	raw, err := json.Marshal(mergeCandidateVerifiedPayload{
 		HeadSHA:         payload.HeadSHA,
 		Cause:           payload.Cause,

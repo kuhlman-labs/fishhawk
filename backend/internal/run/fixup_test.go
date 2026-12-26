@@ -1869,3 +1869,128 @@ func assertStatesUnchanged(t *testing.T, repo *fixupRepo, before map[uuid.UUID]r
 		}
 	}
 }
+
+func TestFixupStage_FirstFanInAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		admit bool
+	}{
+		{"pending", true}, {"awaiting_host_dispatch", true}, {"option_off", false},
+		{"wrong_order", false}, {"wrong_implement", false}, {"wrong_executor", false},
+		{"review_dispatched", false}, {"review_terminal", false}, {"missing_review", false},
+		{"acceptance_dispatched", false}, {"acceptance_running", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			impl, acc, review := firstFanInLayout()
+			opts := run.FixupOptions{MaxPasses: 1, HardCeiling: 1, AdmitFirstFanIn: true}
+			switch tc.name {
+			case "awaiting_host_dispatch":
+				acc.State = run.StageStateAwaitingHostDispatch
+			case "option_off":
+				opts.AdmitFirstFanIn = false
+			case "wrong_order":
+				review.Sequence, acc.Sequence = acc.Sequence, review.Sequence
+			case "wrong_implement":
+				impl.State = run.StageStateAwaitingApproval
+			case "wrong_executor":
+				review.ExecutorKind = run.ExecutorAgent
+			case "review_dispatched":
+				review.State = run.StageStateDispatched
+			case "review_terminal":
+				review.State = run.StageStateSucceeded
+			case "missing_review":
+				review.RunID = uuid.New()
+			case "acceptance_dispatched":
+				acc.State = run.StageStateDispatched
+			case "acceptance_running":
+				acc.State = run.StageStateRunning
+			}
+			repo := newFixupRepo(impl, acc, review)
+			before := repo.stageStates()
+			err := run.FixupApplicable(t.Context(), repo, impl.ID, opts)
+			preview, perr := run.PreviewFixupStage(t.Context(), repo, impl.ID, opts)
+			if repo.transitions+repo.retries != 0 {
+				t.Fatal("preflight moved a stage")
+			}
+			got, gerr := run.FixupStage(t.Context(), repo, impl.ID, opts)
+			if !tc.admit {
+				if !errors.Is(err, run.ErrFixupNotApplicable) || perr == nil || gerr == nil || err.Error() != perr.Error() || err.Error() != gerr.Error() || repo.transitions+repo.retries != 0 {
+					t.Fatalf("want identical refusals without writes, got %v / %v / %v, writes=%d", err, perr, gerr, repo.transitions+repo.retries)
+				}
+				return
+			}
+			if err != nil || perr != nil || gerr != nil {
+				t.Fatalf("first fan-in should admit (run/README.md): %v / %v / %v", err, perr, gerr)
+			}
+			for _, d := range []*run.FixupDecision{preview, got} {
+				if d.PriorState != run.StageStateSucceeded || d.Stage.ID != impl.ID || d.ReparkedReview != nil || d.ReopenedAcceptance != nil || d.ReparkedAcceptance != nil || d.RemainingBudget != 0 || d.RemainingCeilingSlots != 0 {
+					t.Fatalf("wrong first fan-in anchors: %+v", d)
+				}
+			}
+			after := repo.stageStates()
+			if repo.transitions != 1 || repo.retries != 0 || after[impl.ID] != run.StageStatePending || after[acc.ID] != before[acc.ID] || after[review.ID] != before[review.ID] {
+				t.Fatalf("only implement may move: before=%v after=%v", before, after)
+			}
+		})
+	}
+}
+
+func firstFanInLayout() (*run.Stage, *run.Stage, *run.Stage) {
+	id := uuid.New()
+	impl := &run.Stage{ID: uuid.New(), RunID: id, Type: run.StageTypeImplement, ExecutorKind: run.ExecutorAgent, State: run.StageStateSucceeded}
+	acc := &run.Stage{ID: uuid.New(), RunID: id, Sequence: 1, Type: run.StageTypeAcceptance, ExecutorKind: run.ExecutorAgent, State: run.StageStatePending}
+	review := &run.Stage{ID: uuid.New(), RunID: id, Sequence: 2, Type: run.StageTypeReview, ExecutorKind: run.ExecutorHuman, State: run.StageStatePending}
+
+	return impl, acc, review
+}
+
+type firstFanInRows struct {
+	*fixupRepo
+	rows []*run.Stage
+	err  error
+}
+
+func (r firstFanInRows) ListStagesForRun(context.Context, uuid.UUID) ([]*run.Stage, error) {
+	return r.rows, r.err
+}
+
+func TestFirstFanInLayoutRecheck(t *testing.T) {
+	for _, name := range []string{"list_error", "changed_implement", "changed_state", "before_implement", "absent_acceptance", "foreign_acceptance", "human_implement", "human_acceptance", "duplicate_implement", "duplicate_acceptance", "duplicate_review"} {
+		t.Run(name, func(t *testing.T) {
+			impl, acc, review := firstFanInLayout()
+			repo := firstFanInRows{fixupRepo: newFixupRepo(impl, acc, review)}
+			fresh := *impl
+			repo.rows = []*run.Stage{&fresh, acc, review}
+			want := run.ErrFixupNotApplicable
+			switch name {
+			case "list_error":
+				repo.err = errors.New("stage read failed")
+				want = repo.err
+			case "changed_implement":
+				fresh.ID = uuid.New()
+			case "changed_state":
+				fresh.State = run.StageStateRunning
+			case "before_implement":
+				fresh.Sequence = acc.Sequence
+			case "absent_acceptance":
+				repo.rows = []*run.Stage{&fresh, review}
+			case "foreign_acceptance":
+				acc.RunID = uuid.New()
+			case "human_implement":
+				fresh.ExecutorKind = run.ExecutorHuman
+			case "human_acceptance":
+				acc.ExecutorKind = run.ExecutorHuman
+			case "duplicate_implement":
+				repo.rows = append(repo.rows, &fresh)
+			case "duplicate_acceptance":
+				repo.rows = append(repo.rows, acc)
+			case "duplicate_review":
+				repo.rows = append(repo.rows, review)
+			}
+			_, err := run.FixupStage(t.Context(), repo, impl.ID, run.FixupOptions{MaxPasses: 1, HardCeiling: 1, AdmitFirstFanIn: true, TolerateUndispatchedAcceptance: true})
+			if !errors.Is(err, want) || repo.transitions != 0 {
+				t.Fatalf("first-round proof changed: got %v, want %v with no writes, transitions=%d", err, want, repo.transitions)
+			}
+		})
+	}
+}

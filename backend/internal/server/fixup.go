@@ -21,6 +21,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/delegation"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/drive"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/fixupobligation"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -917,7 +918,8 @@ func (s *Server) handleFixupStage(w http.ResponseWriter, r *http.Request) {
 	// state, recorded below only after the fix-up succeeded.
 	shadow := s.captureDelegationShadow(r.Context(), stage.RunID, delegation.ActionRouteFixup, id.Subject, reqBody.Delegated)
 	dec, prBodyObligations, err := s.fixupStageAs(r.Context(), id, fixupActionParams{
-		StageID: stageID,
+		firstFanInOperator: !reqBody.Delegated && !isAgentSubject(id.Subject),
+		StageID:            stageID,
 		Options: run.FixupOptions{
 			PriorPassCount:        priorPasses,
 			MaxPasses:             defaultMaxFixupPasses + refundedPasses,
@@ -1104,6 +1106,10 @@ func toFixupResponse(s *run.Stage, obligations []fixupPRBodyObligation) fixupRes
 // accounting, model gate); the in-process campaign auto-driver (E25.6)
 // supplies them directly.
 type fixupActionParams struct {
+	// Only the authorized, nondelegated HTTP route can request this proof.
+	// An internal caller's system identity does not imply operator intent.
+	firstFanInOperator bool
+
 	StageID         uuid.UUID
 	Options         run.FixupOptions
 	Selected        []planreview.Concern
@@ -1267,6 +1273,95 @@ func (s *Server) fixupStageAs(ctx context.Context, id Identity, p fixupActionPar
 	return dec, prBodyObligations, nil
 }
 
+// holdFixupAdmission uses the ordinary implement lock except when a
+// first-round repair could be needed. The initial read selects locks only.
+// Reuse D5's bounded implement → acceptance fences through compensation.
+func (s *Server) holdFixupAdmission(ctx context.Context, p *fixupActionParams) (context.Context, func(), error) {
+	stage, err := s.cfg.RunRepo.GetStage(ctx, p.StageID)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if stage.State == run.StageStateSucceeded {
+		stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, stage.RunID)
+		if err != nil {
+			return ctx, nil, err
+		}
+		if impl, acc := run.FirstFanInStages(stages); impl != nil && impl.ID == stage.ID {
+			prep, refusal := s.prepareMergeCandidateVerify(ctx, stage.RunID, stage.ID, acc)
+			if refusal != nil {
+				return ctx, nil, fmt.Errorf("%w: cannot fence first fan-in repair, retry after checking implement and acceptance", run.ErrFixupNotApplicable)
+			}
+			first, err := orchestrator.FirstConsolidatedReviewPending(prep.ctx, s.cfg.RunRepo, s.cfg.AuditRepo, prep.run, prep.stages)
+			if err == nil && first {
+				err = s.authorizeFirstFanInRepair(prep, p)
+			}
+			if err != nil {
+				prep.release()
+				return ctx, nil, err
+			}
+			return prep.ctx, prep.release, nil
+		}
+	}
+	held, unlock := s.holdStageAdmission(ctx, p.StageID)
+	return held, unlock, nil
+}
+
+// authorizeFirstFanInRepair checks the execution cause on the exact
+// effective failure. Classification may independently say base_advance.
+// No output from the verify run becomes an instruction.
+func (s *Server) authorizeFirstFanInRepair(prep *mergeCandidatePreparation, p *fixupActionParams) error {
+	if !p.firstFanInOperator {
+		return fmt.Errorf("%w: a non-agent operator credential is required for a nondelegated first fan-in repair", run.ErrFixupNotApplicable)
+	}
+	ctx, r := prep.ctx, prep.run
+	decl, err := firstFanInSpec(r)
+	if err != nil {
+		return err
+	}
+	_, head, unavailable, err := s.firstFanInTip(ctx, r)
+	if err != nil {
+		return err
+	}
+	if unavailable != "" {
+		return fmt.Errorf("%w: restore forge access to check the consolidated tip before repair", run.ErrFixupNotApplicable)
+	}
+	state, err := s.mergeCandidateVerifyStateForCommand(ctx, r, head, fanInCommand(decl))
+	if err != nil {
+		return err
+	}
+	row, verdict, err := s.newestRecordedVerdict(ctx, r.ID, head)
+	if err != nil {
+		return err
+	}
+	if state.State != mergeCandidateStateFailed || row == nil || row.Sequence <= 0 || row.StageID == nil || *row.StageID != p.StageID ||
+		row.Sequence != state.VerdictSequence || verdict.Result != mergeCandidateResultFailed ||
+		verdict.Cause != mergeCandidateCauseFanIn || verdict.DiffBaseSHA != "" {
+		return fmt.Errorf("%w: first repair requires a failed fan_in verification on this implement stage at the live consolidated tip", run.ErrFixupNotApplicable)
+	}
+	live, err := s.liveMergeCandidateTrigger(ctx, r.ID, p.StageID)
+	if err != nil {
+		return err
+	}
+	if live != nil {
+		return fmt.Errorf("%w: await the outstanding verification report before repair", run.ErrFixupNotApplicable)
+	}
+	// Refuse a stale budget snapshot so both the preview and audit use the
+	// exact same counts, refund credits and force choice as the mutation.
+	prior, err := s.countFixupPasses(ctx, r.ID, p.StageID)
+	if err != nil {
+		return err
+	}
+	refunded, _, err := s.fixupRefundedPasses(ctx, r.ID, p.StageID)
+	if err != nil {
+		return err
+	}
+	if prior != p.PriorPasses || min(prior, refunded) != p.RefundedPasses {
+		return fmt.Errorf("%w: fix-up budget changed, refresh and retry", run.ErrFixupNotApplicable)
+	}
+	p.Options.AdmitFirstFanIn = true
+	return nil
+}
+
 // triggerThenReopenFixup is fixupStageAs' append-then-reopen core (#4815). It
 // holds the stage admission fence for its own scope only — the fence and its
 // context marker end at this function's return, so the caller's Advance never
@@ -1288,10 +1383,13 @@ func (s *Server) fixupStageAs(ctx context.Context, id Identity, p fixupActionPar
 // Lock order: no fixupStageAs caller holds a stage admission fence (the HTTP
 // handler, AutoDrive's route_fixup arm, acceptance triage — whose outcome
 // append releases its own narrow hold before triage — and the merge-candidate
-// verdict route), so the blocking acquisition here waits with no other fence
-// held, as holdStageAdmission's contract requires.
+// verdict route). Ordinary calls can wait for implement. First fan-in calls
+// bound both waits and release acceptance before implement.
 func (s *Server) triggerThenReopenFixup(ctx context.Context, id Identity, p fixupActionParams, fullFit prompt.FixupConcernFit) (*run.FixupDecision, []uuid.UUID, error) {
-	ctx, unlock := s.holdStageAdmission(ctx, p.StageID)
+	ctx, unlock, err := s.holdFixupAdmission(ctx, &p)
+	if err != nil {
+		return nil, nil, err
+	}
 	defer unlock()
 
 	preview, err := run.PreviewFixupStage(ctx, s.cfg.RunRepo, p.StageID, p.Options)

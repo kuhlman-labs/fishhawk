@@ -530,7 +530,7 @@ The v0 REST API exposes **212 operations** across the paths below, generated fro
 | `POST` | `/v0/stages/{stage_id}/revise` | Re-plan a plan stage in place against a binding operator constraint |
 | `POST` | `/v0/stages/{stage_id}/retry` | Retry a failed stage or reopen an eligible acceptance stage |
 | `POST` | `/v0/stages/{stage_id}/acceptance-admission` | Pre-spawn acceptance short-circuit admission |
-| `POST` | `/v0/stages/{stage_id}/fixup` | Route advisory implement-review concerns back to the agent |
+| `POST` | `/v0/stages/{stage_id}/fixup` | Route a bounded implement fix-up or first-round fan-in repair |
 | `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry or explain why it must wait |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
 | `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run |
