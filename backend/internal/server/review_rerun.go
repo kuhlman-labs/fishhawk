@@ -42,7 +42,7 @@ import (
 // FIRST ROUND (#4282). A decomposed parent whose consolidated dispatch never
 // started a round (the forge compare failed, or was not wired when the
 // orchestrator fired DispatchConsolidatedReview) is held by the coverage hold
-// with nothing to re-run, and nothing re-fires that dispatch. On such a parent
+// with nothing to re-run. Advance can retry dispatch (#5920). On such a parent
 // — once its consolidated PR is open — the verb starts the FIRST consolidated
 // round instead: it runs the same round body (runConsolidatedReviewRound)
 // synchronously. That round carries NO re-run marker: it is a first dispatch of
@@ -54,8 +54,8 @@ import (
 // Registered in audit/categories.go.
 const categoryReviewRoundRerunRequested = "review_round_rerun_requested"
 
-// Re-run refusal codes. Every refusal is decided before the audit append, so a
-// refused call writes nothing.
+// Re-run refusal codes. Eligibility refusals precede the receipt. A 502
+// can follow the receipt and a D5 verify trigger.
 const (
 	rerunCodeNoReviewRound     = "no_review_round"
 	rerunCodeRoundInFlight     = "review_round_in_flight"
@@ -480,14 +480,14 @@ type firstRoundTarget struct {
 // any write, in this order:
 //
 //   - reviewer_unwired: no reviewer backend is wired.
+//   - An unreadable workflow or missing declaration fails the check.
 //   - no_agent_reviewers: the implement stage configures zero agent reviewers.
 //     It precedes the authority rung because zero agents resolve to
 //     AuthorityGateless, and that rung refuses only AuthorityGating.
 //   - gating_authority: a gating round runs its reviewers synchronously and
 //     transitions the stage on a reject, behind the operator's back (the same
-//     reason rerunIneligibleSlug refuses a gating round). The remedy is a
-//     fix-up on the parent implement stage, whose pushed head dispatches the
-//     re-review.
+//     reason rerunIneligibleSlug refuses a gating round). Plain confirmed
+//     rebase can request Advance on a passed first-round head.
 //   - consolidated_review_not_due: the parent has no implement stage or its
 //     consolidated PR is not open yet. The orchestrator dispatches the
 //     consolidated round when the PR opens.
@@ -495,11 +495,14 @@ type firstRoundTarget struct {
 //     on the parent implement stage, the boot re-dispatch's stage check.
 //   - forge_compare_unavailable: forgeCompareFor names a reason.
 //
-// "" means the round may start; err is non-nil only when a read failed.
+// An empty slug and nil error mean the round may start.
 func (s *Server) firstRoundIneligibleSlug(ctx context.Context, runRow *run.Run) (firstRoundTarget, string, error) {
 	var t firstRoundTarget
 	if s.defaultPlanReviewer() == nil {
 		return t, redispatchSlugReviewerUnwired, nil
+	}
+	if _, err := firstFanInSpec(runRow); err != nil {
+		return t, "", err
 	}
 	authority := planreview.AuthorityGateless
 	if cfg := s.resolveStageReviewers(ctx, runRow, spec.StageTypeImplement); cfg != nil {
@@ -539,13 +542,13 @@ func (s *Server) firstRoundIneligibleSlug(ctx context.Context, runRow *run.Run) 
 func firstRoundRefusalHint(slug string) string {
 	switch slug {
 	case redispatchSlugGatingAuthority:
-		return "the parent's implement reviewers are gating, and a gating round runs its reviewers synchronously and transitions the stage on a reject, so this verb does not start one. Route fishhawk_fixup_stage on the parent implement stage: the fix-up's pushed head dispatches the re-review"
+		return "the parent's implement reviewers are gating, and a gating round runs its reviewers synchronously and transitions the stage on a reject, so this verb does not start one. For a passed head awaiting its first review, use plain confirmed rebase-branch (fishhawk_rebase_run_branch) to request Advance"
 	case rerunSlugConsolidatedDue:
 		return "the consolidated PR is not open yet (or the parent has no implement stage); the orchestrator dispatches the consolidated round when the PR opens, so await it with fishhawk_await_review"
 	case rerunSlugNoAgentReviewers:
 		return "the implement stage configures no agent reviewers, so there is no round to start"
 	case redispatchSlugReviewerUnwired:
-		return "no reviewer backend is wired on this deployment"
+		return "restore the reviewer backend and then retry, or cancel the run"
 	case redispatchSlugForgeCompareUnavail:
 		return "the forge compare that sources the consolidated diff is not wired for this run"
 	case rerunSlugDefaultBranchUnresolved:
@@ -679,12 +682,26 @@ func (s *Server) rerunFirstConsolidatedRound(w http.ResponseWriter, r *http.Requ
 		})
 		return
 	}
+	// A repeat request while D5 has reopened implement stops before the
+	// round body can compare. Report the outstanding pass only if its
+	// trigger still names the consolidated tip. Never infer a pass from
+	// the stage state alone, or turn a failed read into a review start.
+	if failSlug == redispatchSlugCompareFailed && target.implStage.State != run.StageStateSucceeded {
+		branch := orchestrator.ConsolidatedBranch(runID)
+		live, readErr := s.liveMergeCandidateTrigger(ctx, runID, stageID)
+		if readErr == nil && live != nil && live.payload.Cause == mergeCandidateCauseFanIn && live.payload.Branch == branch {
+			cmp, compareErr := firstFanInCompare(ctx, target.comparer, target.scope, target.repo, base, branch)
+			if compareErr == nil && cmp.HeadSHA == live.payload.ExpectedHeadSHA {
+				failSlug, headSHA = consolidatedRoundSlugFanInVerifyHeld, cmp.HeadSHA
+			}
+		}
+	}
 	if failSlug == "" {
 		failSlug = redispatchSlugRoundNotStarted
 	}
 	details["reason"] = failSlug
 	details["stage_id"] = stageID.String()
-	msg := "the first consolidated round was recorded but started no round: " + failSlug
+	msg := "the first consolidated review request was recorded but no round started: " + failSlug
 	if failSlug == consolidatedRoundSlugFanInVerifyHeld {
 		state := rerunMergeCandidateUnreadable
 		if st, serr := s.mergeCandidateVerifyState(ctx, runRow, headSHA); serr == nil {
@@ -701,11 +718,15 @@ func (s *Server) rerunFirstConsolidatedRound(w http.ResponseWriter, r *http.Requ
 func fanInHeldHint(state string) string {
 	switch state {
 	case mergeCandidateStateFailed:
-		return "the consolidated head's merge-candidate verify FAILED; route fishhawk_fixup_stage on the parent implement stage (details.stage_id): the fix-up's pushed head is runner-gated and dispatches the review"
+		return "if the operator judges this an infrastructure failure, use fishhawk_rebase_run_branch with confirm:true, rerun_failed_verify:true and a reason. For a real fan_in failure with repair budget, use a non-agent operator credential for nondelegated fishhawk_fixup_stage on details.stage_id with operator_concern"
 	case mergeCandidateStateInFlight:
-		return "a merge-candidate verify pass is in flight for the consolidated head (this call may have just started it); await it: its report dispatches the round"
+		return "this call may have started the in-flight verify pass. Dispatch it if pending locally and await its report before checking for the first round"
+	case mergeCandidateStateUnverified:
+		return "after clearing the start blocker use plain confirmed rebase-branch or retry fishhawk_rerun_review"
+	case mergeCandidateStatePassed, mergeCandidateStateNotRequired:
+		return "await Advance, use plain confirmed rebase-branch or retry fishhawk_rerun_review"
 	}
-	return "the merge-candidate verify state is " + state + ", so the fan-in hold could neither start nor confirm a pass; read the fishhawkd log for the hold's reason"
+	return "verify state is unreadable. Inspect the fishhawkd log and retry the read before acting"
 }
 
 // countReviewVerdictsAfter counts the run's implement_reviewed entries

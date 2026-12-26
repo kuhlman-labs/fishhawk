@@ -321,3 +321,108 @@ func TestRerunQueuedFixup_Postgres_HeldThenConvertedAtAdmission(t *testing.T) {
 		t.Errorf("B phase = %q, want verifying", e.Phase)
 	}
 }
+
+// A held pass may be re-anchored by the hand-off after the marker and
+// void. This is distinct from a head that moved before the operator call.
+func TestRerunQueuedFixup_Postgres_HeldAdmissionAdvancesBranch(t *testing.T) {
+	f := newMCQFixture(t)
+	f.srv.cfg.Orchestrator = &orchestrator.Orchestrator{Runs: f.repo}
+	a := f.seed("a", "a0", []byte(mcvUndelegatedSpecYAML))
+	b := f.seed("b", "b0", []byte(mcvUndelegatedSpecYAML))
+	seq := f.queuedD6(b, "b0", "b1")
+	failed := f.rows(b, CategoryMergeCandidateVerified)[0]
+	f.behind(a, "a0", "a1")
+	f.srv.cfg.MergeQueue = &rerunListHook{Store: f.store, after: func() {
+		if resp := f.rebase(a); !resp.MergeCandidateVerifyTriggered {
+			t.Fatalf("occupy base: %+v", resp)
+		}
+	}}
+	resp := f.rerun(b)
+	if resp.MergeCandidateVerifyState != mergeCandidateStateHeld || resp.MergeCandidateFixupSuperseded || !resp.MergeCandidateVerifyRerun ||
+		len(f.conversionTriggers(b)) != 0 {
+		t.Fatalf("expected held supersession, got %+v", resp)
+	}
+	checkRefund := func(want int) {
+		t.Helper()
+		got, crashed, err := f.srv.fixupRefundedPasses(t.Context(), b.id, b.impl.ID)
+		if err != nil || got != want || crashed != 0 {
+			t.Fatalf("refund=%d crashes=%d err=%v, want %d/0", got, crashed, err, want)
+		}
+	}
+	checkRefund(0)
+	f.behind(b, "b1", "b2")
+	f.verdict(a, mergeCandidateResultPassed)
+	f.closePR(a, true)
+	entry := f.requireState(b, mergequeue.StateLive, "")
+	tr := f.conversionTriggers(b)
+	if entry.AnchoredHeadSHA != "b2" || len(tr) != 1 || tr[0].ExpectedHeadSHA != "b2" || tr[0].PriorState != "succeeded" ||
+		tr[0].ReparkedReviewStageID != b.review.ID.String() || tr[0].SupersedesFixupTriggerSequence != seq ||
+		f.stageState(b.impl.ID) != run.StageStateAwaitingHostDispatch {
+		t.Fatalf("admitted entry=%+v conversion=%+v", entry, tr)
+	}
+	verdicts := f.rows(b, CategoryMergeCandidateVerified)
+	markers := f.rows(b, CategoryStageFixupSuperseded)
+	confirmed := confirmedFixupSupersessions(markers, f.rows(b, CategoryStageMergeCandidateVerifyTriggered))
+	if len(verdicts) != 2 || decodeVerified(t, verdicts[1].Payload).VoidsSequence != failed.Sequence || len(markers) != 1 || len(confirmed) != 1 {
+		t.Fatalf("verdicts=%d markers=%d confirmed=%v", len(verdicts), len(markers), confirmed)
+	}
+	checkRefund(1)
+}
+
+func TestRebaseRunBranch_FirstFanInControls(t *testing.T) {
+	for _, name := range []string{"ordinary", "prior_round"} {
+		t.Run(name, func(t *testing.T) {
+			f := newMCQFixture(t)
+			a := f.seed("a", "a0", []byte(mcvUndelegatedSpecYAML))
+			b := f.seed("b", "b0", []byte(mcvUndelegatedSpecYAML))
+			if name == "prior_round" {
+				mqeSeedLostImport(t, f, b)
+				f.mcqAppend(b, "implement_review_started", map[string]any{"head_sha": "older"})
+			} else {
+				f.raiseConcern(b, "high", "")
+			}
+			f.behind(a, "a0", "a1")
+			if resp := f.rebase(a); !resp.MergeCandidateVerifyTriggered {
+				t.Fatalf("occupy base: %+v", resp)
+			}
+			f.behind(b, "b0", "b1")
+			resp := f.rebase(b)
+			if resp.MergeCandidateVerifyState != mergeCandidateStateNotQueued || !strings.Contains(resp.MergeCandidateVerifyNote, mergeQueueReasonBlockingConcernOpen) || len(f.entries(b)) != 0 {
+				t.Fatalf("ineligible base advance bypassed queue: %+v", resp)
+			}
+			f.exec("UPDATE review_concerns SET state='addressed' WHERE run_id=$1", b.id)
+			resp = f.rebase(b)
+			if resp.MergeCandidateVerifyState != mergeCandidateStateHeld || len(f.triggers(b)) != 0 || f.stageState(b.impl.ID) != run.StageStateSucceeded {
+				t.Fatalf("eligible retry should hold: %+v", resp)
+			}
+			f.requireState(b, mergequeue.StateHeld, "")
+		})
+	}
+}
+
+// The serializer still checks eligibility after the void. A late concern
+// is a partial success and needs a different recovery instruction.
+func TestRebaseRerunFailedVerify_EligibilityChangesAfterVoid(t *testing.T) {
+	f := newMCQFixture(t)
+	b := f.seed("late", "b0", []byte(mcvUndelegatedSpecYAML))
+	f.behind(b, "b0", "b1")
+	if resp := f.rebase(b); !resp.MergeCandidateVerifyTriggered {
+		t.Fatalf("start: %+v", resp)
+	}
+	f.verdict(b, mergeCandidateResultFailed)
+	f.setStage(b.impl.ID, run.StageStateSucceeded)
+	f.setStage(b.review.ID, run.StageStateAwaitingApproval)
+	var once sync.Once
+	f.srv.cfg.MergeQueue = &mcqFaultStore{Store: f.store, activeForRun: func(id uuid.UUID) (mergequeue.Status, bool, error) {
+		if len(f.rows(b, CategoryMergeCandidateVerified)) == 2 {
+			once.Do(func() { f.raiseConcern(b, "high", "") })
+		}
+		return f.store.ActiveForRun(t.Context(), id)
+	}}
+	resp := f.rerun(b)
+	if !resp.MergeCandidateVerifyRerun || resp.MergeCandidateVerifyTriggered || resp.MergeCandidateVerifyState != mergeCandidateStateNotQueued ||
+		!strings.Contains(resp.MergeCandidateVerifyNote, "WAS voided") || !strings.Contains(resp.MergeCandidateVerifyNote, "plain rebase-branch") ||
+		len(f.rows(b, CategoryMergeCandidateVerified)) != 2 || len(f.triggers(b)) != 1 || len(f.entries(b)) != 1 {
+		t.Fatalf("late queue refusal did not report void and plain retry: %+v", resp)
+	}
+}

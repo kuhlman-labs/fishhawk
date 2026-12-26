@@ -1,0 +1,13 @@
+id: scenario:issue-5920/full-first-review-after-repair
+statement: After repair GET /v0/runs/{run_id}/audit shows exactly one consolidated implement_review_started at the pushed SHA covering an integrated file untouched by the repair, whichever producer wins.
+verify_hint: In trace_test.go TestFirstFanInReview_FullDiff inspect the audit round_origin, round_base_sha and reviewed_head SHA, full diff_mode and files slice-only.go and repair.go.
+steps: GET /v0/dev/fixtures. Check for the required first-review history. In the designated read-only candidate /tmp/fishhawk-acceptance-tree-f2a0a6bf-d472-4c0d-91cf-0eced8fd18f6-cc635709-513f-4ab5-8e1c-d235162b1e3f at ba02a27365e73adc7a4eb140c066f0a90ba9048b set GOPROXY=off. From backend run go test ./internal/server -count=1 -v -run '^(TestFirstFanInReview_FullDiff)$'.  Check the named test outcomes against this requirement. One consolidated implement_review_started at the pushed SHA with full diff covering slice-only.go and repair.go whichever producer wins.
+assertions:
+    expected: One consolidated implement_review_started at the pushed SHA with full diff covering slice-only.go and repair.go whichever producer wins.
+    observed_at_record: No matching preview fixture. Candidate test results follow. Standalone test passed all 25 subcases including backstop_first, advance_first and trace_eligible. The log recorded 25 successful GET audit responses. The full-diff assertion is from the named test, with no live preview audit payload available.
+origin:
+    issue: 5920
+    pr: 6484
+    run_id: f2a0a6bf-d472-4c0d-91cf-0eced8fd18f6
+    head_sha: ba02a27365e73adc7a4eb140c066f0a90ba9048b
+    recorded_at: 2026-12-25T16:43:27Z
