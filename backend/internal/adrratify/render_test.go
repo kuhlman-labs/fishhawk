@@ -145,6 +145,7 @@ func TestRender_InputRefused(t *testing.T) {
 		{"negative", "count", RenderInput{"accept", "ok", "2026-12-13", -1}},
 		{"empty-date", "date", RenderInput{"accept", "ok", "", 2}},
 		{"impossible", "date", RenderInput{"accept", "ok", "2026-02-30", 2}},
+		{"year-zero", "date", RenderInput{"accept", "ok", "0000-01-01", 2}},
 		{"unpadded", "date", RenderInput{"accept", "ok", "2026-1-05", 2}},
 		{"verdict-first", "verdict", RenderInput{}},
 		{"count-before-date", "count", RenderInput{Verdict: "accept"}},

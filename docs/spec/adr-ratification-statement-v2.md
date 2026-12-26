@@ -63,7 +63,8 @@ handling, nonce consumption and expiry enforcement.
 
 Host labels are nonempty lowercase ASCII letters, digits or hyphens, separated
 by dots. No edge hyphens or all-digit final label. Refuse unsupported hosts
-as `unsupported_forge_host`, including ports, IP literals and Unicode labels.
+as `unsupported_forge_host`, including ports, dotted-decimal and bracketed IP
+literals and Unicode labels. Hex-form labels such as `0x7f000001` are accepted.
 [#5327 offline identity](../../backend/internal/repoidentity/README.md)
 preserves ports. Never strip a port or treat an allow-list as identity.
 #5329 must settle serving authority and host compatibility before activation.

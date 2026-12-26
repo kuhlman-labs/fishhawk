@@ -33,6 +33,7 @@ func approverGateCases() []approverGateCase {
 		{name: "members-listed-oauth", members: alice},
 		{name: "members-unlisted-oauth", members: alice, subject: "github:mallory"},
 		{name: "members-listed-static", members: alice, authMethod: "static"},
+		{name: "members-listed-static-min-permission", members: alice, authMethod: "static", minPermission: "write"},
 		{name: "members-unlisted-static", members: alice, subject: "github:mallory", authMethod: "static"},
 		{name: "members-listed-min-permission-satisfied", members: alice, minPermission: "write"},
 		{name: "min-permission-rejected", minPermission: "write", provider: read},
@@ -202,7 +203,7 @@ func approverGateExpectations() map[string]approverGateWant {
 			},
 		}
 	}
-	return map[string]approverGateWant{
+	wants := map[string]approverGateWant{
 		"count-only-oauth":       {status: 200, state: run.StageStateSucceeded, snapshot: alice()},
 		"members-listed-oauth":   {status: 200, state: run.StageStateSucceeded, snapshot: listed},
 		"members-unlisted-oauth": unlisted("oauth"),
@@ -263,6 +264,12 @@ func approverGateExpectations() map[string]approverGateWant {
 		},
 		"bare-subject-min-permission-satisfied": {status: 200, state: run.StageStateSucceeded, permCalls: 1, snapshot: bareWrite},
 	}
+	staticWrite := wants["members-listed-static"]
+	staticWrite.snapshot = maps.Clone(staticWrite.snapshot)
+	staticWrite.snapshot["min_permission"] = "write"
+	staticWrite.snapshot["resolved_permission"] = ""
+	wants["members-listed-static-min-permission"] = staticWrite
+	return wants
 }
 
 // TestApproverGateCharacterization drives handleSubmitApproval directly,

@@ -92,8 +92,8 @@ type approverCall struct {
 	want evaluationWant
 }
 
-// These are the calls at the two insertion points, independent of the HTTP
-// expectations. In particular the listed static credential passes call one.
+// This hand-written table specifies the expected evaluator calls independently
+// of the HTTP expectations. A listed static credential passes call one.
 func approverParityCalls() map[string][]approverCall {
 	listed := approverCall{approverMembers, evaluationWant{verdict: approverAdmitted}}
 	unlisted := approverCall{approverMembers, evaluationWant{verdict: approverRejected, leg: "members", reason: "not_listed"}}
@@ -105,6 +105,7 @@ func approverParityCalls() map[string][]approverCall {
 		"members-listed-oauth":                       {listed},
 		"members-unlisted-oauth":                     {unlisted},
 		"members-listed-static":                      {listed},
+		"members-listed-static-min-permission":       {listed},
 		"members-unlisted-static":                    {unlisted},
 		"members-listed-min-permission-satisfied":    {listed, write},
 		"min-permission-rejected":                    {read},
@@ -140,6 +141,11 @@ func TestEvaluateApprover_GateParityCoversEveryRow(t *testing.T) {
 func TestEvaluateApprover_GateParity(t *testing.T) {
 	calls := approverParityCalls()
 	for _, c := range approverGateCases() {
+		// TestApproverGateCharacterization pins the five no-call rows.
+		// Keep them in the table for GateParityCoversEveryRow only.
+		if calls[c.name] == nil {
+			continue
+		}
 		t.Run(c.name, func(t *testing.T) {
 			s, _, _, _, p := c.server(t)
 			repo := "acme/repo"
@@ -154,9 +160,6 @@ func TestEvaluateApprover_GateParity(t *testing.T) {
 			for _, call := range calls[c.name] {
 				in := approverInput{escalatedApprovals: effective, Legs: call.legs}
 				call.want.check(t, s.evaluateApprover(t.Context(), "github", repo, c.subject, in), p)
-			}
-			if len(calls[c.name]) == 0 && p != nil && (p.permCalls != 0 || p.memberCalls != 0) {
-				t.Errorf("unexpected reads on skipped row: %d/%d", p.permCalls, p.memberCalls)
 			}
 		})
 	}
@@ -237,6 +240,10 @@ func TestEvaluateApprover_AuthorUnresolvedFailsClosed(t *testing.T) {
 func TestEvaluateApprover_AuthorExcluded(t *testing.T) {
 	in := approverInput{Legs: approverEligibility, Author: "github:alice", ExcludeAuthor: true}
 	checkApprover(t, "github", "github:alice", in, evaluationWant{verdict: approverRejected, leg: "author", reason: "change_author"})
+	// Byte-exact exclusion fails open on a case change or rename.
+	// #6358 must compare immutable IDs first.
+	in.Author = "github:Alice"
+	checkApprover(t, "github", "github:alice", in, evaluationWant{verdict: approverAdmitted})
 }
 
 func TestEvaluateApprover_AuthorIgnoredWithoutExclusion(t *testing.T) {

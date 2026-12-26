@@ -246,8 +246,8 @@ func supportedForgeHost(host string) bool {
 }
 
 func validDate(date string) bool {
-	_, err := time.Parse(time.DateOnly, date)
-	return err == nil
+	parsed, err := time.Parse(time.DateOnly, date)
+	return err == nil && parsed.Year() > 0
 }
 
 func unsafeRune(r rune, multiline bool) bool {

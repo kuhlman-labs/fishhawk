@@ -272,6 +272,7 @@ func TestValues(t *testing.T) {
 		{"bare", "subject", "octocat", "invalid_subject"},
 		{"empty-login", "subject", "github:", "invalid_subject"},
 		{"calendar", "date", "2026-02-29", "invalid_date"},
+		{"year-zero", "date", "0000-01-01", "invalid_date"},
 		{"unpadded", "date", "2026-1-05", "invalid_date"},
 		{"alphabet", "nonce", "+/8=", "invalid_nonce"},
 		{"length", "nonce", "A", "invalid_nonce"},

@@ -94,6 +94,9 @@ func TestValidateBody_Accepted(t *testing.T) {
 		}
 	}
 
+	t.Run("first-line-delimiter", func(t *testing.T) {
+		requireBody(t, "---\n"+bodyDecision+bodyConsequences, bodyDecision, bodyMetadata+"\n")
+	})
 	t.Run("mixed-and-EOF", func(t *testing.T) {
 		const meta = `- **Record metadata.** amends: [ "ADR-999", "ADR-1000" ]; supersedes: ["ADR-998"]; applies_to: ["src/**/*.go","x; applies_to: y"]`
 		const rec = "## Recommendation\r\nKeep.\n"

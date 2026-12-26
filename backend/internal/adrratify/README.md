@@ -136,18 +136,24 @@ prior application (ADR-169 item 5). The caller needs independent evidence.
 These checks are **STRICTER than ADR-113**. They refuse ADR-113's own body
 because of its indented fences. The campaign coordinator allowed this subset
 on 2026-12-25 for inert code only. Activation is blocked until the Captain
-rules on the stricter checks under #6358.
+rules on the stricter checks under #6358. That issue must also address the
+following limits before activation.
 
 - Incidental unfenced hash headings containing “decision” trigger
   `decision_alias`, even after Consequences. Folding includes dotted and
   dotless i. Indented and container fences, setext headings and line-start
   HTML can prevent rendering. A complete single-line HTML comment with
   only space or TAB after its first closer is allowed. An unclosed inline
-  comment is refused. #6358 must address mid-line HTML and compatibility
-  before activation. There is no general Markdown parity guarantee.
+  comment is refused. Mid-line HTML is possible in the base body and in
+  supplied decision text, including its first line, which follows the
+  generated disposition. There is no general Markdown parity guarantee.
 - A decorated Recommendation heading can render ordinarily but fails D6.
-- Control, format and bidi characters in the **base body** are hashed but
-  are not refused as a class. #6358 must settle this before activation.
+- Control, format and bidi characters and invalid UTF-8 in the **base body**
+  are hashed but are not refused as a class.
+- Status or disposition look-alikes can pass with one to three leading
+  spaces or different emphasis (for example, `__Accepted`). In supplied
+  decision text, `**Accepted` and `**Rejected` are still refused anywhere.
+- `Parse` has no input size limit. The caller must cap the input before parsing.
 
 Activation also needs the operator declaration, #5329 authority reads,
 #6355 credentials and verified identity, #6356 grants and admission,

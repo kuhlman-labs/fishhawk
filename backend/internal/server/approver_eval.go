@@ -97,6 +97,9 @@ func canonicalApprover(forge, subject string) bool {
 // ratification caller (#6358) must supply the unraised declaration, all legs
 // and the verified issue opener, and enforce ADR-169 items 1–3 separately,
 // including immutable host/user continuity across login changes.
+// Admission says nothing about how the credential was presented. Before
+// counting it, #6358 must separately require a forge-verified OAuth
+// credential (ADR-113 D2(a), ADR-123).
 func (s *Server) evaluateApprover(ctx context.Context, forge, repo, subject string, approvals approverInput) approverEvaluation {
 	legs := approvals.Legs
 	empty := &predicateResolution{}
