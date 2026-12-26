@@ -2,13 +2,19 @@ import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import path from 'node:path';
+import { fontLicenses } from './font-licenses.ts';
 import { resolveFsDeny } from './vite-fs-deny.ts';
 
 // Backend talks on :8080 by default (see backend/cmd/fishhawkd serve).
 // Proxying /v0 here means the dev server can carry the session cookie
 // without CORS gymnastics — same-origin from the browser's perspective.
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), fontLicenses()],
+  build: {
+    // Always emit fonts as files. Vite would inline the smallest one as a data
+    // URL, which a `font-src 'self'` policy blocks.
+    assetsInlineLimit: (file: string) => (file.endsWith('.woff2') ? false : undefined),
+  },
   resolve: {
     alias: {
       '@': path.resolve(import.meta.dirname, './src'),

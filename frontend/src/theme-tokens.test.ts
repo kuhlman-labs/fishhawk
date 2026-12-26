@@ -54,6 +54,22 @@ describe('color tokens', () => {
   });
 });
 
+describe('font tokens', () => {
+  it.each([
+    ['sans', 'inter'],
+    ['mono', 'jetbrains-mono'],
+  ])('--font-%s names the family that %s defines', (token, name) => {
+    const source = `@fontsource-variable/${name}/wght.css`;
+    expect(css).toContain(`@import '${source}';`);
+
+    const faces = readFileSync(path.join(root, 'node_modules', source), 'utf8');
+    const family = /font-family:\s*('[^']+')/.exec(faces)?.[1];
+    const first = new RegExp(`--font-${token}:\\s*('[^']+')`).exec(css)?.[1];
+    expect(family).toBeDefined();
+    expect(first).toBe(family);
+  });
+});
+
 describe('type tokens', () => {
   it('are all registered with cn', () => {
     const declared = [...css.matchAll(/--text-([a-z-]+?):/g)]

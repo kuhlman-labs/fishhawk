@@ -58,6 +58,10 @@ changes don't pay the install/test cost.
 - `src/index.css` — Tailwind v4 entry and the design tokens from
   [`STYLE_GUIDE.md`](STYLE_GUIDE.md). `src/theme-tokens.test.ts` checks the
   values against the guide and the contrast against WCAG.
+- `font-licenses.ts` — copies the font licenses into the build. Inter and
+  JetBrains Mono come from `@fontsource-variable/*`, imported in `src/index.css`.
+  `pnpm build` writes them to `dist/assets/` as `.woff2` files, never data URLs,
+  so the app loads no third-party font and works under `font-src 'self'`.
 - `src/lib/theme.ts` — the System, Light or Dark choice. CSS follows the
   operating system by itself; a choice sets `data-theme` on `<html>`.
   `public/theme-init.js` applies a saved choice before the first paint.
