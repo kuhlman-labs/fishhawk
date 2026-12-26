@@ -48,6 +48,8 @@ const copies = (n: number) =>
     title: `Item ${i}`,
   }));
 
+/** What agents ask the captain. Set it before opening the page. */
+let requests: unknown;
 let answers: { attention: unknown; work: unknown };
 
 async function open(attention: unknown, workList: unknown = work(), state?: unknown) {
@@ -63,12 +65,19 @@ const nextCheck = () => act(() => vi.advanceTimersByTimeAsync(30_000));
 const title = () => screen.getByRole('heading', { level: 1 }).textContent;
 
 beforeEach(() => {
+  requests = undefined;
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-26T12:00:00Z'));
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => {
-      const answer = url.startsWith('/v0/work') ? answers.work : answers.attention;
+      const answer = url.startsWith('/v0/work')
+        ? answers.work
+        : url.startsWith('/v0/captain-requests')
+          ? (requests ?? { items: [] })
+          : answers.attention;
+      if (answer instanceof Response) return answer.clone();
+      if (answer === 'hangs') return new Promise<Response>(() => {});
       if (answer === 'down') throw new TypeError('Failed to fetch');
       return new Response(JSON.stringify(answer), { status: 200 });
     }),
@@ -111,6 +120,19 @@ describe('what needs you', () => {
     expect(within(list).getAllByRole('link')).toHaveLength(7);
     fireEvent.click(screen.getByRole('button', { name: 'Show 3 more' }));
     expect(within(list).getAllByRole('link')).toHaveLength(10);
+  });
+
+  it('shows the decisions when the requests never arrive, and gives no all-clear', async () => {
+    requests = 'hangs';
+    await open(decisions(copies(1)));
+    await act(() => vi.advanceTimersByTimeAsync(8_000));
+    expect(
+      within(screen.getByRole('list', { name: 'Needs you' })).getAllByRole('link'),
+    ).toHaveLength(1);
+    answers.attention = decisions([]);
+    await nextCheck();
+    await act(() => vi.advanceTimersByTimeAsync(8_000));
+    expect(screen.queryByText(/Nothing needs you/)).toBeNull();
   });
 
   it('leaves out a waiting time the server did not give', async () => {
@@ -168,6 +190,47 @@ describe('never a false all-clear', () => {
     answers.attention = decisions(copies(2));
     await nextCheck();
     expect(title()).toBe('Two things need you');
+  });
+});
+
+describe('requests to the captain', () => {
+  const ask = {
+    reference: 'acme/app D7',
+    repository: 'acme/app',
+    id: 'D7',
+    kind: 'decision',
+    state: 'open',
+    question: 'Keep the old export page?',
+    raised_at: '2026-12-26T10:00:00Z',
+  };
+
+  it('come after the decisions, and count', async () => {
+    requests = { items: [ask] };
+    await open(decisions(copies(1)));
+    expect(title()).toBe('Two things need you');
+    const links = within(screen.getByRole('list', { name: 'Needs you' })).getAllByRole('link');
+    expect(links[1]).toHaveTextContent('Keep the old export page?');
+    expect(links[1]).toHaveAttribute('href', '/requests/acme/app/D7');
+    // They aren't work, so the total doesn't include them.
+    expect(screen.getByText(/^1 piece of work in all/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ['a failed read', new Response('{}', { status: 500 })],
+    ['a list cut short', { items: [], next_cursor: 'x' }],
+  ])('never read as "nothing" after %s', async (_, reply) => {
+    requests = reply;
+    await open(decisions());
+    expect(title()).toBe("Couldn't check everything");
+  });
+
+  it('are not missing from a server that has none', async () => {
+    requests = new Response(
+      JSON.stringify({ error: { code: 'captain_requests_unconfigured', message: '' } }),
+      { status: 503 },
+    );
+    await open(decisions());
+    expect(title()).toBe('Nothing needs you');
   });
 });
 

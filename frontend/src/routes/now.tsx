@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import { api } from '@/api/client';
-import type { AttentionItem, AttentionList, WorkList } from '@/api/types';
+import type { WorkList } from '@/api/types';
 import { useLive } from '@/api/use-live';
 import { Button } from '@/components/ui/button';
 import { Notice } from '@/components/ui/notice';
@@ -10,16 +10,14 @@ import { PageTitle } from '@/components/ui/page-title';
 import { Row } from '@/components/ui/row';
 import type { DecidedState } from '@/decisions/decision-path';
 import { countWord, countWordCap, shortTime, waitedFor } from '@/lib/words';
-import { questionFor } from '@/now/question';
+import { loadNeeds, type Need, type Needs } from '@/now/needs';
 import { WorkRow } from '@/now/work-row';
 import { movingTitle } from '@/now/work-state';
 
 const CHECK_EVERY_MS = 30_000;
-// The server's maximum, so the count in the title is the real one.
-const DECISION_LIMIT = 500;
 const SHOWN_DECISIONS = 7;
 
-const incomplete = (list: AttentionList | WorkList) => list.truncated || list.degraded.length > 0;
+const incomplete = (list: WorkList) => list.truncated || list.degraded.length > 0;
 const things = (n: number) => `${n === 1 ? 'thing needs' : 'things need'} you`;
 
 /*
@@ -38,11 +36,11 @@ export function Now() {
 }
 
 function Lists() {
-  const decisions = useLive(() => api.listAttention({ limit: DECISION_LIMIT }), CHECK_EVERY_MS);
+  const decisions = useLive(loadNeeds, CHECK_EVERY_MS);
   const work = useLive(() => api.listWork(), CHECK_EVERY_MS);
 
   // Rows stay put while someone reads: a changed list waits for a click.
-  const [shown, setShown] = useState<AttentionList | null>(null);
+  const [shown, setShown] = useState<Needs | null>(null);
   const latest = decisions.data;
   const known = new Set(shown?.items.map((i) => i.id));
   const added = shown && latest ? latest.items.filter((i) => !known.has(i.id)).length : 0;
@@ -78,7 +76,7 @@ function Lists() {
     );
   }
 
-  const partial = incomplete(latest);
+  const partial = !latest.complete;
   const offline = decisions.error !== null;
   const at = decisions.checkedAt ? shortTime(decisions.checkedAt) : 'an unknown time';
 
@@ -137,7 +135,7 @@ function Lists() {
   );
 }
 
-function Decisions({ items, linked }: { items: AttentionItem[]; linked: boolean }) {
+function Decisions({ items, linked }: { items: Need[]; linked: boolean }) {
   const [all, setAll] = useState(false);
   if (items.length === 0) return null;
   const visible = all ? items : items.slice(0, SHOWN_DECISIONS);
@@ -145,27 +143,24 @@ function Decisions({ items, linked }: { items: AttentionItem[]; linked: boolean 
   return (
     <div>
       <ol aria-label="Needs you">
-        {visible.map((item) => {
-          const { question, kind, to } = questionFor(item);
-          return (
-            <Row
-              key={item.id}
-              to={linked ? to : undefined}
-              strong
-              name={
-                <>
-                  <span
-                    aria-hidden
-                    className="bg-needs-you mr-3 inline-block size-2.5 rounded-full"
-                  />
-                  {question}
-                </>
-              }
-              fact={`${kind}, ${item.repo}`}
-              end={waitedFor(item.since)}
-            />
-          );
-        })}
+        {visible.map((item) => (
+          <Row
+            key={item.id}
+            to={linked ? item.to : undefined}
+            strong
+            name={
+              <>
+                <span
+                  aria-hidden
+                  className="bg-needs-you mr-3 inline-block size-2.5 rounded-full"
+                />
+                {item.question}
+              </>
+            }
+            fact={`${item.kind}, ${item.repo}`}
+            end={waitedFor(item.since)}
+          />
+        ))}
       </ol>
       {hidden > 0 && (
         <Button variant="secondary" onClick={() => setAll(true)}>
@@ -186,7 +181,7 @@ function WorkSections({
   work: WorkList | null;
   failed: boolean;
   checkedAt: Date | null;
-  decisions: AttentionList;
+  decisions: Needs;
   current: boolean;
 }) {
   if (!work) {
@@ -201,7 +196,7 @@ function WorkSections({
     );
   }
   // Work with a decision above isn't listed twice.
-  const needing = new Set(decisions.items.map((i) => i.run_id ?? i.id));
+  const needing = new Set(decisions.items.flatMap((i) => i.work ?? []));
   const moving = work.items.filter((i) => !needing.has(i.run_id));
   const complete = current && !failed && !incomplete(work);
   const total = needing.size + moving.length + work.shipped.length;
