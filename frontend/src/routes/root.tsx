@@ -1,6 +1,7 @@
 import { NavLink, Outlet, useNavigate } from 'react-router';
 import { Inbox, ListChecks, LogOut, Network, ScrollText } from 'lucide-react';
 import { cn } from '@/lib/cn';
+import { ThemePicker } from '@/components/theme-picker';
 import { Button } from '@/components/ui/button';
 import { useAuth } from '@/auth/use-auth';
 
@@ -56,6 +57,7 @@ export function Root() {
               <div className="truncate">@{user.github_login}</div>
             </div>
           )}
+          <ThemePicker />
           <Button
             variant="ghost"
             size="sm"

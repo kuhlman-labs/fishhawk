@@ -50,7 +50,12 @@ changes don't pay the install/test cost.
 - `src/components/ui/` — shadcn-copied primitives (currently just
   `Button`; add more on demand, never as a library dep).
 - `src/lib/cn.ts` — `clsx + tailwind-merge` class helper.
-- `src/index.css` — Tailwind v4 entry + `@theme` token overrides.
+- `src/index.css` — Tailwind v4 entry and the design tokens from
+  [`STYLE_GUIDE.md`](STYLE_GUIDE.md). `src/theme-tokens.test.ts` checks the
+  values against the guide and the contrast against WCAG.
+- `src/lib/theme.ts` — the System, Light or Dark choice. CSS follows the
+  operating system by itself; a choice sets `data-theme` on `<html>`.
+  `public/theme-init.js` applies a saved choice before the first paint.
 
 ## Develop
 
