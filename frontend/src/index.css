@@ -1,29 +1,83 @@
 @import 'tailwindcss';
 
 /*
- * Tailwind v4 theme tokens. Brand Foundations §6 calls for restraint
- * and density — keep the palette neutral until a designer is engaged
- * (per ADR-004). Custom tokens go in @theme blocks; we override a few
- * defaults here and lean on shadcn's neutral palette for the rest.
+ * `dark:` follows the operating system unless the person picked a theme, in
+ * which case `data-theme` on <html> decides (see src/lib/theme.ts). Screens
+ * built to the style guide don't need `dark:`, because the color roles below
+ * switch by themselves. Older screens still use it.
  */
-@theme {
+@custom-variant dark {
+  @media (prefers-color-scheme: dark) {
+    &:where(:not([data-theme='light'], [data-theme='light'] *)) {
+      @slot;
+    }
+  }
+  &:where([data-theme='dark'], [data-theme='dark'] *) {
+    @slot;
+  }
+}
+
+/*
+ * Design tokens. STYLE_GUIDE.md owns these values and says when to use each
+ * role; src/theme-tokens.test.ts fails if the two disagree. `static` emits
+ * every token even before a screen uses it.
+ */
+@theme static {
   --font-sans:
     'Inter Variable', 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto,
     sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+
+  --color-page: light-dark(#f1f3f2, #2a1c13);
+  --color-surface: light-dark(#e3e7e6, #38281d);
+  --color-ink: light-dark(#33241a, #ece7e0);
+  --color-muted: light-dark(#6a5d53, #b3a599);
+  --color-line: light-dark(#cfd4d2, #493a2e);
+  --color-control: light-dark(#85807a, #8d7d70);
+  --color-needs-you: light-dark(#1a6a90, #93cfe8);
+  --color-failed: light-dark(#a3182f, #ff8f8a);
+  --color-warning: light-dark(#855600, #e3b45c);
+  --color-success: light-dark(#59611c, #bcc48a);
+
+  /* Type sizes. Register new names in src/lib/cn.ts. */
+  --text-page-title: 2.25rem;
+  --text-page-title--line-height: 2.625rem;
+  --text-page-title-phone: 1.75rem;
+  --text-page-title-phone--line-height: 2.0625rem;
+  --text-decision: 1.125rem;
+  --text-decision--line-height: 1.5625rem;
+  --text-section: 1.0625rem;
+  --text-section--line-height: 1.625rem;
+  --text-body: 1rem;
+  --text-body--line-height: 1.5625rem;
+  --text-small: 0.9375rem;
+  --text-small--line-height: 1.4375rem;
+  --text-code: 0.875rem;
+  --text-code--line-height: 1.375rem;
 }
 
+/* `color-scheme` picks the side of light-dark() and themes native controls. */
+:root {
+  color-scheme: light dark;
+}
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+/*
+ * The canvas stays neutral until the app shell is rebuilt. Older screens pair
+ * their text with these grays, and lose contrast on the new page color.
+ */
 html,
 body,
 #root {
   background: var(--color-neutral-50);
   color: var(--color-neutral-950);
-}
 
-@media (prefers-color-scheme: dark) {
-  html,
-  body,
-  #root {
+  @variant dark {
     background: var(--color-neutral-950);
     color: var(--color-neutral-100);
   }
