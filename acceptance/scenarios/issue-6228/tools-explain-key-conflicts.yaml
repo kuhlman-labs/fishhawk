@@ -1,0 +1,14 @@
+id: scenario:issue-6228/tools-explain-key-conflicts
+statement: The MCP tools/list result for fishhawk_start_run and fishhawk_resume_run describes cross-operation key conflicts, and the recovery tool identifies the same-parent requirement for replay.
+verify_hint: Inspect the MCP tools/list descriptions and idempotency_key input properties using the repository-local in-memory listing in TestRunIdempotencyToolDescriptions in backend/internal/mcpserver/tools_test.go.
+steps: From the sanctioned checkout at 7a06198fa077a26b51a7d7aa7851290f8720624a run cd backend && go test ./internal/mcpserver -count=1 -v -run '^TestRunIdempotencyToolDescriptions$'. List tools in memory and check fishhawk_start_run and fishhawk_resume_run help and idempotency_key properties.
+assertions:
+    expected: Both tools explain cross-operation conflicts and the in-place child exception. Recovery replay requires the same parent.
+    observed_at_record: TestRunIdempotencyToolDescriptions passed on 7a06198fa077a26b51a7d7aa7851290f8720624a in the in-memory MCP listing for this assertion. Both tools explain cross-operation conflicts and the in-place child exception. Recovery replay requires the same parent.
+    repro_handle: cd backend && go test ./internal/mcpserver -count=1 -v -run '^TestRunIdempotencyToolDescriptions$'
+origin:
+    issue: 6228
+    pr: 6370
+    run_id: a33c6365-75e3-49ff-8312-d3269acddb1f
+    head_sha: 7a06198fa077a26b51a7d7aa7851290f8720624a
+    recorded_at: 2026-12-14T01:52:47Z

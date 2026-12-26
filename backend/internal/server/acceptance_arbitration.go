@@ -71,11 +71,9 @@ type acceptanceArbitrationResponse struct {
 //
 // It is the missing discharge for a PAGED acceptance triage. Before this verb a
 // paged run had no blessed path: acceptanceGateState mapped ANY recorded failed
-// verdict to acceptance_triage, fishhawk_merge_run 409'd on it, and
-// fishhawk_retry_stage's acceptance-reopen arm requires NO recorded verdict — so
-// the operator the product explicitly told to "arbitrate before merging" could
-// only leave the blessed path and hand-merge, losing the merge_verdict_recorded
-// audit entry. This endpoint records the arbitration as a chained
+// verdict to acceptance_triage and fishhawk_merge_run returned 409. A current
+// failed verdict with no live unshipped marker still requires arbitration
+// to discharge the page for merge. This endpoint records it as a chained
 // acceptance_triage_arbitrated entry, after which the gate reads
 // acceptance_arbitrated and the ordinary merge verb works.
 //

@@ -59,6 +59,52 @@ Bring up Postgres locally:
 
     docker compose up -d postgres
 
+Before a fresh install or upgrade, rehearse each boundary you cross with
+the effective migration identity. Follow the
+[0136 progress checks](internal/postgres/README.md#before-crossing-0136),
+[0137 receipt preflight](internal/postgres/README.md#before-crossing-0137),
+[0138 clock preflight](internal/postgres/docs/0138-run-terminal-clocks.md#before-crossing-0138)
+and [0139 observation preflight](internal/postgres/docs/0139-receipt-cutover-observation.md#before-crossing-0139)
+in order.
+At clean 136 record the TRUE/NULL cursor and its `xmin`. Check public names,
+creator defaults, schema and journal privileges and REFERENCES on the
+`id` columns of `accounts`, `runs` and `audit_entries`. Schedule a quiet window.
+FK creation can block writers. The two-second ceiling applies per lock
+and preserves tighter limits.
+
+At [clean 137](internal/postgres/README.md#verify-0137) expect an empty,
+write-blocked table with forced RLS, only internal FK triggers and an
+unchanged cursor. Stop if visibility is incomplete. The
+[five refusal codes and audit link](internal/postgres/README.md#before-lifting-the-barrier)
+do not enable a writer. #6466 and #6233 still need a tested mapping of
+route decisions. Audit every receipted refusal in the same transaction
+or first review and migrate the schema.
+
+For 0138 and 0139 check PL/pgSQL USAGE and function defaults too. At
+[clean 138](internal/postgres/docs/0138-run-terminal-clocks.md#verify-0138)
+verify the same seed and receipt barrier, empty protected clocks and an
+unattached owner-only function. The new FK adds internal triggers on
+`runs` and the clock. No observation or cleanup begins.
+
+At [clean 139](internal/postgres/docs/0139-receipt-cutover-observation.md#verify-0139)
+verify an empty, owner-only observation table with a validated false check,
+forced RLS and an ALWAYS statement guard. Both earlier barriers and all
+`runs` triggers must be unchanged. No installer is present. Tracking stays off.
+
+On failure, stop before starting the server. Save the first error,
+identify the file and direction and use the recovery matrix for
+[0136](internal/postgres/README.md#failure-and-recovery),
+[0137](internal/postgres/README.md#0137-waits-and-recovery),
+[0138](internal/postgres/docs/0138-run-terminal-clocks.md#waits-and-recovery)
+or [0139](internal/postgres/docs/0139-receipt-cutover-observation.md#waits-and-recovery).
+For 0137, dirty 137 on up or dirty 136 on down can accompany either
+prefix. For 0138 the corresponding destinations are 138 and 137.
+For 0139 they are 139 and 138. Verify schema and journal separately. Never
+force based on retry text. Production repairs go forward only.
+[Local reversal](internal/postgres/docs/0139-receipt-cutover-observation.md#disposable-reversal-only)
+requires exclusive disposable use. Check 0139, 0138, 0137 and 0136 in that
+order, including attachments, identity sequences and other owned sequences.
+
 Apply migrations and start the server:
 
     export FISHHAWKD_DATABASE_URL='postgres://fishhawk:fishhawk@localhost:5432/fishhawk?sslmode=disable'
@@ -184,3 +230,26 @@ The image's entrypoint is `/fishhawkd serve`; override with the `migrate` subcom
 ## See also
 
 Larger context: `docs/MVP_SPEC.md` §5.1.1 (component) and §5.2 (execution flow); `docs/ARCHITECTURE.md` §4–§6 for the workflow lifecycle, storage model, and invariants.
+
+## Report model usage for an adopted PR
+
+Use the external coding tool's usage for the individual turns spent on the
+change. Give each turn a durable ID including its tool and session. When a
+provider's input count includes cache hits, subtract those hits to obtain
+fresh input. The following example reports 900 fresh input tokens, 100 cache
+reads and 60 output tokens. Replace the example ID, model and counts with
+the session's actual evidence.
+
+```sh
+curl --fail-with-body -X POST "$FISHHAWK_URL/v0/runs/$RUN_ID/external-usage" \
+  -H "Authorization: Bearer $FISHHAWK_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"turn_id":"codex/session-123/turn-7","model":"gpt-6.2-sol","input_tokens":900,"cache_read_input_tokens":100,"output_tokens":60}'
+curl --fail-with-body "$FISHHAWK_URL/v0/runs/$RUN_ID/cost" -H "Authorization: Bearer $FISHHAWK_TOKEN"
+```
+
+Use an operator token with `write:runs`. Submit one request per attributable
+turn. An identical retry returns 204, including after the run ends. Reusing the
+ID with changed counts or for another run in the same workspace returns 409.
+The cost report shows known external estimates under `operator_reported` and
+includes them in run and merged-PR totals. Check `unpriced_turns` for partial
+coverage. Reported usage leaves runtime budget and authorization inputs unchanged.

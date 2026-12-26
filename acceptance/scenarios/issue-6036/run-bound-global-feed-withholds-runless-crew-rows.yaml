@@ -1,0 +1,14 @@
+id: scenario:issue-6036/run-bound-global-feed-withholds-runless-crew-rows
+statement: A run-bound token's read of the global audit feed returns no crew message row that has no run id, while an operator token's read of the same feed still returns it and the run-bound token still sees crew rows anchored on its own run.
+verify_hint: 'HTTP surface: send a repository-anchored crew message with an operator token (POST /v0/crew-messages), then GET /v0/audit?category=crew_message_sent with the run-bound token (no row with an empty run_id) and with the operator token (the row is present). Also decided by TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew.'
+steps: '1) POST http://localhost:8090/v0/dev/fixtures {"scenario":"plan-gate-parked"}; read runs[''parked-run''].run_id. 2) POST /v0/runs/{run}/signing-key {}; POST /v0/dev/sign with body ''{}'' and X-Fishhawk-Dev-Private-Key; POST /v0/runs/{run}/mcp-token with X-Fishhawk-Signature to get an fhm_ run-bound token. 3) POST /v0/crew-messages with crew-message-v1 notices: repository anchor (recipient watch), issue_ref anchor (recipient captain), own-run anchor (recipient operator). 4) Anonymous POST /v0/crew-messages with a repository anchor. 5) GET /v0/audit?category=crew_message_sent&limit=200 and GET /v0/audit?limit=500 with the run-bound token; GET /v0/runs/{run}/audit?category=crew_message_sent. 6) Posture B for the operator half: in the sanctioned checkout at 9ced98e4c, cd backend && go test ./internal/server -run TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew -count=1 -v.'
+assertions:
+    expected: 'Run-bound feed: no run-less crew row, own-run crew rows visible; operator feed: the run-less row present'
+    observed_at_record: 'Run-less sends with the run-bound token: 403 cross_run_crew_message. Anonymous send: 401. The own-run send: 201. The run-bound global feed (category-named and unfiltered) returned 0 run-less crew rows and the own-run crew_message_sent row. The test PASSED: it seeds four run-less crew categories plus an own-run row, the run-bound feed withholds every run-less row both unfiltered and category-named, and the operator and watch-seat feeds return all four.'
+    repro_handle: GET /v0/audit?category=crew_message_sent with a run-bound fhm_ bearer; go test ./internal/server -run TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew -count=1 -v
+origin:
+    issue: 6036
+    pr: 6068
+    run_id: ca52f2d9-7cc4-4864-98fd-082dc94778f3
+    head_sha: 9ced98e4ca56ed6e8ad67306d6bfc9ff5a0d790e
+    recorded_at: 2026-12-04T17:51:24Z

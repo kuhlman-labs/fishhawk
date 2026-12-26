@@ -37,7 +37,8 @@ import (
  *               prompt-injected instance, so it is treated as hostile.
  *   evidence  — the redacted verdict rides into the trace bundle as an
  *               acceptance_evidence event, appended before PackBytes so
- *               both bundle variants carry it.
+ *               both variants receive it. Oversized evidence may be
+ *               elided independently of the target-loss policy event.
  *
  * A VALID verdict of "failed" is NOT a runner failure: the validation
  * completed and produced evidence; routing the failure is E31.8's scope.
@@ -442,6 +443,134 @@ func validateAcceptanceVerdict(raw []byte, servedCriteriaIDs []string, warn func
 	return raw, nil
 }
 
+// demoteOnTargetLoss runs on normalized bytes before any runner-owned
+// fields are injected. Replaceable so run can exercise a rewrite failure
+// even when the agent supplied a perfectly valid pass.
+var demoteOnTargetLoss = func(normalized []byte, servedIDs []string, loss *acceptanceTargetLoss) ([]byte, int, error) {
+	if loss == nil {
+		return normalized, 0, nil
+	}
+	var v acceptanceVerdict
+	dec := json.NewDecoder(bytes.NewReader(normalized))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		return nil, 0, fmt.Errorf("decode verdict for target loss: %w", err)
+	}
+	rows, _, err := coerceAcceptanceCriteria(v.Criteria)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Read presence from the same bytes, including only the effective
+	// criteria array. A second decode into a reused slice could merge
+	// fields from an earlier, shadowed array into the selected rows.
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(normalized, &raw); err != nil {
+		return nil, 0, fmt.Errorf("read verdict fields: %w", err)
+	}
+	body := acceptanceStringFields(raw, map[string]string{
+		"verdict": v.Verdict, "failure_mode": v.FailureMode, "target_url": v.TargetURL, "notes": v.Notes,
+	})
+	if v.EvidenceHashes != nil {
+		body["evidence_hashes"] = v.EvidenceHashes
+	}
+	count := 0
+	if v.Criteria != nil {
+		var originals []map[string]json.RawMessage
+		if err := json.Unmarshal(v.Criteria, &originals); err != nil {
+			return nil, 0, fmt.Errorf("read normalized criteria array: %w", err)
+		}
+		var rewritten []map[string]any
+		if rows != nil {
+			rewritten = make([]map[string]any, len(rows))
+		}
+		// Only watch constants enter the reason. Even the longest pair
+		// fits upload.MinAcceptanceEvidenceFieldBytes after JSON decoding.
+		reason := agent.MakePayload(fmt.Sprintf("Runner-confirmed target loss (%s, %s). Restore preview and revalidate.",
+			loss.diagnosticPhase(), loss.outcome))
+		for i, row := range rows {
+			fields := acceptanceStringFields(originals[i], map[string]string{
+				"id": row.ID, "result": row.Result, "observed": row.Observed, "expected": row.Expected,
+				"steps_taken": row.StepsTaken, "expectation_basis": row.ExpectationBasis, "repro_handle": row.ReproHandle,
+			})
+			if row.Result == "passed" {
+				fields["result"] = "undecidable"
+				row.UndecidableReason = reason
+				count++
+			}
+			if row.UndecidableReason != nil {
+				fields["undecidable_reason"] = row.UndecidableReason
+			}
+			rewritten[i] = fields
+		}
+		body["criteria"] = rewritten
+	}
+	return encodeDemotedVerdict(body, count, servedIDs)
+}
+
+func encodeDemotedVerdict(body map[string]any, count int, servedIDs []string) ([]byte, int, error) {
+	out, err := json.Marshal(body)
+	if err != nil {
+		return nil, 0, fmt.Errorf("rewrite verdict for target loss: %w", err)
+	}
+	checked, err := validateAcceptanceVerdict(out, servedIDs, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("revalidate verdict after target loss: %w", err)
+	}
+	return checked, count, nil
+}
+
+// Use the typed decoder's ordered, case-insensitive values (a later null
+// does not clear a string). Keep explicit empty fields and emit each key
+// just once, even with zero passes, before upload can sort conflicting keys.
+func acceptanceStringFields(raw map[string]json.RawMessage, values map[string]string) map[string]any {
+	fields := make(map[string]any, len(raw))
+	for key, value := range values {
+		for name, data := range raw {
+			if !strings.EqualFold(name, key) {
+				continue
+			}
+			if value == "" && string(data) == "null" {
+				fields[key] = nil
+				continue
+			}
+			fields[key] = value
+			break
+		}
+	}
+	return fields
+}
+
+// Keep the free-form phase field on the same closed vocabulary as the
+// probe outcome, even if a future watch adds diagnostic detail.
+func (loss *acceptanceTargetLoss) diagnosticPhase() string {
+	switch loss.phase {
+	case "periodic", "final":
+		return loss.phase
+	default:
+		return "unknown"
+	}
+}
+
+// A small non-violation policy_event survives either pack even if the
+// ordinary evidence line is elided. The watch retains no probe detail.
+func composeAcceptanceTargetLoss(runID, stageID string, loss *acceptanceTargetLoss, count int) *agent.Event {
+	if loss == nil {
+		return nil
+	}
+	return &agent.Event{
+		Kind:      "policy_event",
+		Timestamp: loss.time.UTC(),
+		Payload: agent.MakePayload(map[string]any{
+			"check": "acceptance_target_lost",
+			// Dispatched IDs are UUIDs. Bound arbitrary local CLI inputs too.
+			"run_id": clampUTF8(runID, 128), "stage_id": clampUTF8(stageID, 128),
+			"time": loss.time.UTC().Format(time.RFC3339Nano), "phase": loss.diagnosticPhase(),
+			"outcome": loss.outcome.String(), "demoted_count": count,
+		}),
+	}
+}
+
 // coerceAcceptanceEvidenceHashes normalizes the verdict's evidence_hashes
 // field. It returns the flat slice, whether a coercion occurred, and an
 // error on any lossy shape. The twin of the backend coerceEvidenceHashes
@@ -641,7 +770,7 @@ func redactAcceptanceVerdict(raw []byte, known *redaction.KnownValues) ([]byte, 
 
 // composeAcceptanceEvidence wraps the (already redacted) verdict bytes
 // in the acceptance_evidence trace event. Appended to res.Events before
-// PackBytes so BOTH bundle variants carry the evidence record.
+// PackBytes so both variants receive it, subject to bundle elision.
 func composeAcceptanceEvidence(redactedVerdict []byte) agent.Event {
 	return agent.Event{
 		Kind:      "acceptance_evidence",

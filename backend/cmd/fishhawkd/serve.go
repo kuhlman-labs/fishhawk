@@ -2243,6 +2243,10 @@ func runServe(args []string, logSink io.Writer) int {
 	mergeWindowOpenBound := fs.String("merge-window-open-bound",
 		envOr("FISHHAWKD_MERGE_WINDOW_OPEN_BOUND", server.DefaultMergeWindowOpenBound.String()),
 		"ADR-156 operator merge window open bound (#5753): how long a window may stay in effect before the server closes it open_bound_expired and admission resumes. A Go duration; default 15m. A per-request open_bound_seconds (60..86400) overrides it. A non-positive or unparseable value fails startup. Contract: backend/README.md.")
+	// ADR-151 D5 watch all-stop expiry bound (#6185): the register / resolve /
+	// apply seam lives in the server package (watch_all_stop_bound_flag.go)
+	// so a server test drives the same chain into server.New.
+	watchAllStopMaxExpiry := server.RegisterWatchAllStopMaxExpiry(fs, os.Getenv)
 	enableInvariantMonitor := fs.Bool("enable-invariant-monitor",
 		envOr("FISHHAWKD_ENABLE_INVARIANT_MONITOR", "false") == "true",
 		"start the self-consistency invariant monitor (#764); periodically auto-reconciles the safe {all stages terminal, run non-terminal} class and surfaces (audit + WARN log) the unrecoverable {review awaiting_approval, null pull_request_url on a push-and-open-pr run} class. Off by default to match the other tickers' dev-loop posture.")
@@ -2626,6 +2630,13 @@ func runServe(args []string, logSink io.Writer) int {
 		logger.Error("invalid merge-window open bound", slog.String("error", err.Error()))
 		return exitFailure
 	}
+	// ADR-151 D5 watch all-stop expiry bound (#6185), resolved before any
+	// database dial: an unparseable or non-positive bound refuses startup
+	// naming the flag, the env var and the value; never a silent default.
+	if _, err := watchAllStopMaxExpiry.Resolve(); err != nil {
+		logger.Error("invalid watch all-stop max expiry", slog.String("error", err.Error()))
+		return exitFailure
+	}
 
 	// OAuth token-mint authz minimum (E39.3 / #1708). Fail closed on an
 	// unrecognized tier rather than silently defaulting — a typo must not
@@ -2795,6 +2806,7 @@ func runServe(args []string, logSink io.Writer) int {
 	cfg.MergeQueueGateWait = gateWait
 	cfg.MergeWindowWaitBound = windowWaitBound
 	cfg.MergeWindowOpenBound = windowOpenBound
+	watchAllStopMaxExpiry.Apply(&cfg)
 	cfg.AcceptanceSpecProvisionerRepos = specProvisionerRepos
 
 	// Wire the MCP tool registry into the /mcp route (ADR-076 / #2390). The
@@ -2994,6 +3006,10 @@ func runServe(args []string, logSink io.Writer) int {
 		// The ADR-151 D3 / #5716 repository audit feed behind the watch
 		// events read. Pinned by TestServeGo_WiresWatchEventsAuditFeed.
 		cfg.AuditFeed = audit.NewRepositoryFeedReader(pool)
+		// The #6019 ascending sequence-cursor system read behind the watch
+		// act-notice sweep (audit README "Sequence read"). Pinned by
+		// TestServeGo_StartsWatchActNoticeSweep.
+		cfg.AuditSequence = audit.NewSequenceReader(pool)
 		// The E75.6 / #3734 digest reads (GET /v0/digest, POST
 		// /v0/digest/mark-read): the watermark + chain store and the same
 		// decision_index store newAuditRepository projects into.
@@ -3078,6 +3094,8 @@ func runServe(args []string, logSink io.Writer) int {
 		captainRequestEvaluator = captainrequest.NewEvaluator(captainRequestDesk, captainrequest.EvaluatorOptions{Logger: logger})
 		captainrequest.InstallRetirementHooks(cfg.RunRepo, cfg.CampaignRepo, captainRequestEvaluator, logger)
 		cfg.CaptainRequestRetirer = captainRequestEvaluator
+		// The captain-request routes (#5934) serve on the SAME Desk.
+		cfg.CaptainRequestDesk = captainRequestDesk
 		cfg.ConcernRepo = concern.NewPostgresRepository(pool)
 		// Host-dispatcher heartbeats (#5489): POST /v0/host-dispatchers/heartbeat
 		// writes, the campaign status awaiting block reads. Nil (no pool) keeps
@@ -4558,6 +4576,14 @@ func runServe(args []string, logSink io.Writer) int {
 	// held run. It enumerates every set row each tick (no window).
 	srv.StartWatchHoldSweep(ctx, server.WatchHoldSweepInterval)
 	logger.Info("watch-hold sweep started", slog.Duration("interval", server.WatchHoldSweepInterval))
+	// The #6019 (ADR-151 D2(c)) watch act-notice sweep: delivers every
+	// notice a watch promotion owes that its detached inline delivery did not
+	// finish. It pages every watch act from sequence 0 each tick (no window,
+	// no newest-N), registers with the server's drain before its goroutine
+	// starts, and logs a WARN and starts nothing without the sequence reader,
+	// the guarded append or the crew mailbox. Pinned by
+	// TestServeGo_StartsWatchActNoticeSweep.
+	srv.StartWatchActNoticeSweep(ctx, server.WatchActNoticeSweepInterval)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Start() }()

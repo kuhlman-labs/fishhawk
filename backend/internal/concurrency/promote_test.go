@@ -768,3 +768,233 @@ func TestPromoteAndAdmit_StatementFailureRollsBack(t *testing.T) {
 	// The fixture survives every injected failure: the real promote works.
 	f.mustPromote(c.ID, 2)
 }
+
+// ---- Promote guard (#6019; README.md § "Promote guard") ----
+
+// errGuardRefused is the test Guard's refusal.
+var errGuardRefused = errors.New("test guard refused")
+
+// guardCapture is a recording Guard: it counts calls, keeps the last passed
+// set, and refuses when refuse is set.
+type guardCapture struct {
+	mu     sync.Mutex
+	calls  int
+	passed []PassedWaiter
+	refuse bool
+}
+
+func (g *guardCapture) guard(_ context.Context, _ pgx.Tx, passed []PassedWaiter) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls++
+	g.passed = passed
+	if g.refuse {
+		return errGuardRefused
+	}
+	return nil
+}
+
+func (g *guardCapture) snapshot() (int, []PassedWaiter) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls, g.passed
+}
+
+func (f *fixture) guardedPromote(id uuid.UUID, g *guardCapture, rec *recorder) (Promotion, error) {
+	f.t.Helper()
+	return f.store.Promote(context.Background(), PromoteRequest{StageID: id, Record: rec.record, Guard: g.guard})
+}
+
+// passedIDs is the passed set's stage ids, in order.
+func passedIDs(ws []PassedWaiter) []uuid.UUID {
+	out := []uuid.UUID{}
+	for _, w := range ws {
+		out = append(out, w.StageID)
+	}
+	return out
+}
+
+// TestPromote_GuardRefusalWritesNothing (A5): W1 is ahead of W2 behind
+// holder H; a refusing Guard returns its error wrapped, the COMMITTED W2
+// row carries no order key, and Record never ran. An already-first promote
+// never calls the Guard.
+func TestPromote_GuardRefusalWritesNothing(t *testing.T) {
+	f := newFixture(t)
+	h, w1, w2 := f.stage(), f.stage(), f.stage()
+	f.queueBehindHolder(h, w1, w2)
+	before := f.rowJSON(w2.ID)
+	g, rec := &guardCapture{refuse: true}, &recorder{}
+	if _, err := f.guardedPromote(w2.ID, g, rec); !errors.Is(err, errGuardRefused) {
+		t.Fatalf("Promote err = %v, want the guard's refusal (wrapped)", err)
+	}
+	if k := f.orderKey(w2.ID); k != nil {
+		t.Fatalf("W2 order_key = %v after a refused promote, want NULL", k)
+	}
+	if after := f.rowJSON(w2.ID); after != before {
+		t.Fatalf("W2 row changed by a refused promote:\n before %s\n after  %s", before, after)
+	}
+	if n, passed := g.snapshot(); n != 1 || len(passed) != 1 || passed[0].StageID != w1.ID {
+		t.Fatalf("guard calls = %d, passed = %+v; want one call passing W1", n, passed)
+	}
+	if rec.count() != 0 {
+		t.Fatalf("Record calls = %d, want 0", rec.count())
+	}
+
+	first := &guardCapture{refuse: true}
+	p, err := f.guardedPromote(w1.ID, first, &recorder{})
+	if n, _ := first.snapshot(); err != nil || p.Changed || n != 0 {
+		t.Fatalf("already-first Promote = %+v, %v with %d guard calls; want promoted:false and 0 calls", p, err, n)
+	}
+}
+
+// TestPromote_GuardSeesPassedWaitersAcrossGroups (A6): W2 waits in G1 and
+// G2; W1 (this repository) is ahead in G1 only and W3 (another repository)
+// in G2 only. The Guard sees both, each once, with its run and repository.
+func TestPromote_GuardSeesPassedWaitersAcrossGroups(t *testing.T) {
+	f := newFixture(t)
+	h1, h2, w1 := f.stage(), f.stage(), f.stage()
+	w3 := f.stageInRepo("other-org/other-repo")
+	w2 := f.stage()
+	f.mustAdmitSet(h1, gr(mg1, 1))
+	f.mustAdmitSet(h2, gr(mg2, 1))
+	f.mustQueueSet(w1, 1, gr(mg1, 1))
+	f.mustQueueSet(w3, 1, gr(mg2, 1))
+	f.mustQueueSet(w2, 2, gr(mg1, 1), gr(mg2, 1))
+	g := &guardCapture{}
+	if _, err := f.guardedPromote(w2.ID, g, &recorder{}); err != nil {
+		t.Fatalf("Promote(W2): %v", err)
+	}
+	_, passed := g.snapshot()
+	want := []PassedWaiter{
+		{StageID: w1.ID, RunID: w1.RunID, Repo: "kuhlman-labs/fishhawk"},
+		{StageID: w3.ID, RunID: w3.RunID, Repo: "other-org/other-repo"},
+	}
+	if len(passed) != len(want) {
+		t.Fatalf("guard passed = %+v, want %+v", passed, want)
+	}
+	for _, w := range want {
+		found := false
+		for _, p := range passed {
+			found = found || p == w
+		}
+		if !found {
+			t.Fatalf("guard passed = %+v, missing %+v", passed, w)
+		}
+	}
+}
+
+// TestPromote_GuardSeesEveryPassedWaiter (A7, C1): 205 fresh waiters ahead
+// are every one passed; the Guard sees all 205, each once.
+func TestPromote_GuardSeesEveryPassedWaiter(t *testing.T) {
+	f := newFixture(t)
+	const ahead = 205
+	h := f.stage()
+	f.mustAdmit(h)
+	for i := range ahead {
+		f.mustQueue(f.stage(), i+1)
+	}
+	w := f.stage()
+	f.mustQueue(w, ahead+1)
+	g := &guardCapture{}
+	if _, err := f.guardedPromote(w.ID, g, &recorder{}); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	_, passed := g.snapshot()
+	seen := map[uuid.UUID]bool{}
+	for _, id := range passedIDs(passed) {
+		seen[id] = true
+	}
+	if len(passed) != ahead || len(seen) != ahead {
+		t.Fatalf("guard saw %d passed waiters (%d distinct), want all %d (never capped)", len(passed), len(seen), ahead)
+	}
+}
+
+// TestPromote_GuardPromotedFlag (A8): W1 carries an order key from an
+// earlier promote and W3 does not; only W1 reads Promoted.
+func TestPromote_GuardPromotedFlag(t *testing.T) {
+	f := newFixture(t)
+	h, w1, w3, w2 := f.stage(), f.stage(), f.stage(), f.stage()
+	f.queueBehindHolder(h, w1, w3, w2)
+	f.exec(`UPDATE stage_concurrency_slots SET order_key = enqueued_at - interval '1 millisecond' WHERE stage_id = $1`, w1.ID)
+	g := &guardCapture{}
+	if _, err := f.guardedPromote(w2.ID, g, &recorder{}); err != nil {
+		t.Fatalf("Promote(W2): %v", err)
+	}
+	_, passed := g.snapshot()
+	want := []PassedWaiter{
+		{StageID: w1.ID, RunID: w1.RunID, Repo: "kuhlman-labs/fishhawk", Promoted: true},
+		{StageID: w3.ID, RunID: w3.RunID, Repo: "kuhlman-labs/fishhawk", Promoted: false},
+	}
+	if len(passed) != 2 || passed[0] != want[0] || passed[1] != want[1] {
+		t.Fatalf("guard passed = %+v, want %+v in queue order", passed, want)
+	}
+}
+
+// TestPromote_GuardWithBehindPromotedInvalid (A9): a Guard on an ADR-094 A7
+// PlaceBehindPromoted request is ErrInvalidRequest before any SQL, and
+// nothing is written.
+func TestPromote_GuardWithBehindPromotedInvalid(t *testing.T) {
+	f := newFixture(t)
+	h, w1, w2 := f.stage(), f.stage(), f.stage()
+	f.queueBehindHolder(h, w1, w2)
+	g, rec := &guardCapture{}, &recorder{}
+	_, err := f.store.Promote(context.Background(), PromoteRequest{StageID: w2.ID, Record: rec.record, Guard: g.guard, Placement: PlaceBehindPromoted})
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Promote(Guard + PlaceBehindPromoted) err = %v, want ErrInvalidRequest", err)
+	}
+	if n, _ := g.snapshot(); n != 0 || rec.count() != 0 || f.orderKey(w2.ID) != nil {
+		t.Fatalf("refused request ran the guard %d times, Record %d times, or wrote a key", n, rec.count())
+	}
+}
+
+// TestPromote_GuardOnSmallPoolCompletes (approval condition T2): the Guard
+// reads on the transaction it is handed, so a promote holds ONE connection
+// under its group locks. Six concurrent guarded promotes plus a non-watch
+// admission on a 3-connection pool all complete before the deadline.
+func TestPromote_GuardOnSmallPoolCompletes(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.pool.Config()
+	cfg.MaxConns = 3
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	defer pool.Close()
+	store := NewPostgresStore(pool)
+	h := f.stage()
+	f.mustAdmit(h)
+	const promotes = 6
+	waiters := make([]*run.Stage, promotes)
+	for i := range waiters {
+		waiters[i] = f.stage()
+		f.mustQueue(waiters[i], i+1)
+	}
+	late := f.stage()
+	ctx, cancel := context.WithTimeout(context.Background(), timescale.D(20*time.Second))
+	defer cancel()
+	guard := func(ctx context.Context, tx pgx.Tx, _ []PassedWaiter) error {
+		var n int
+		// The tx-scoped read a watch guard makes (its latest promoted row).
+		return tx.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE category = 'stage_concurrency_promoted'`).Scan(&n)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, promotes+1)
+	for _, w := range waiters {
+		id := w.ID
+		wg.Go(func() {
+			_, err := store.Promote(ctx, PromoteRequest{StageID: id, Record: (&recorder{}).record, Guard: guard})
+			errs <- err
+		})
+	}
+	wg.Go(func() {
+		_, err := store.Admit(ctx, req(late, 1))
+		errs <- err
+	})
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("a mutation on the 3-connection pool failed: %v (want every one to complete)", err)
+		}
+	}
+}

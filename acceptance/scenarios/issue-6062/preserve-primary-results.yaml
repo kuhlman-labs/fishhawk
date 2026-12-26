@@ -1,0 +1,15 @@
+id: scenario:issue-6062/preserve-primary-results
+statement: An interrupted fishhawk_await_audit echoes since_sequence as latest_sequence without an entry. A matching event or a resolved review wins if confirmed during discovery, and after decision the MCP waits resume at the original cursor or stage.
+verify_hint: Compare the MCP results in the repository-local in-memory TestAwaitAudit_AmendmentRearm and TestAwaitReview_AmendmentRearm sessions. Check the original cursor followed by the first eligible event or the final review. Inspect found and complete in TestAwaitAudit_AmendmentPrecedence and TestAwaitReview_AmendmentPrecedence when the primary result races a request.
+steps: Check GET /v0/dev/fixtures for amendment scenarios. Use the in-memory MCP sessions at bcd4ab287bb9d04f29f65ad4f061210d1133f4ed and evaluate their response assertions. Run cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAudit_AmendmentRearm|TestAwaitReview_AmendmentRearm|TestAwaitAudit_AmendmentPrecedence|TestAwaitReview_AmendmentPrecedence)$'
+steps_carried_from: head bcd4ab287bb9d04f29f65ad4f061210d1133f4ed recorded_at 2026-12-14T02:10:13Z
+assertions:
+    expected: An interrupt returns latest_sequence equal to since_sequence without an entry or keeps the original review stage. A confirmed primary result wins and the original anchor works after decision.
+    observed_at_record: Cursor, stage, precedence and post-decision checks passed for both verbs. 38 passing test and subtest results across two runs.
+    repro_handle: cd /tmp/fishhawk-acceptance-tree-2cf42a2f-96fd-4547-926d-aa282bc860b8-5a9d4cf0-c6ea-477c-a539-3b624666c9e3/backend && GOPROXY=off go test ./internal/mcpserver -count=2 -v -run '^(TestAwaitAudit_AmendmentRearm|TestAwaitReview_AmendmentRearm|TestAwaitAudit_AmendmentPrecedence|TestAwaitReview_AmendmentPrecedence)$'
+origin:
+    issue: 6062
+    pr: 6378
+    run_id: 2cf42a2f-96fd-4547-926d-aa282bc860b8
+    head_sha: 3cb14c88c115021c8f1e2215cea82ce48eb72e38
+    recorded_at: 2026-12-14T18:38:32Z

@@ -18,6 +18,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // hookCall is one InvalidationHook call: the set, plus each candidate's
@@ -977,5 +980,220 @@ func TestPromote_NoKeyRoomRefuses(t *testing.T) {
 	f.expectLive(candA)
 	if got, want := f.heldOrder(), []uuid.UUID{a, b, c}; !slices.Equal(got, want) {
 		t.Fatalf("held order = %v, want %v unchanged", got, want)
+	}
+}
+
+// ---- Promote guard (#6019; README.md § "Promote guard") ----
+
+// errGuardRefused is the test Guard's refusal.
+var errGuardRefused = errors.New("test guard refused")
+
+// guardCapture is a recording Guard: it counts calls, keeps the last
+// PromoteCheck, and refuses when refuse reports true for the check.
+type guardCapture struct {
+	mu     sync.Mutex
+	calls  int
+	last   PromoteCheck
+	refuse func(PromoteCheck) bool
+}
+
+func (g *guardCapture) guard(_ context.Context, _ pgx.Tx, c PromoteCheck) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls++
+	g.last = c
+	if g.refuse != nil && g.refuse(c) {
+		return errGuardRefused
+	}
+	return nil
+}
+
+func (g *guardCapture) snapshot() (int, PromoteCheck) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls, g.last
+}
+
+// TestPromote_GuardRefusalRollsBackInvalidation (A1): promoting C past B's
+// VERIFYING candidate is the move TestReorder_PromoteInvalidatesFromNewPosition
+// proves invalidates B. A Guard refusing on a non-empty Invalidated rolls the
+// whole promotion back: the COMMITTED order is [A, B, C], C carries no order
+// key, B's candidate is still verifying, the train revision is unchanged, and
+// neither the invalidation hook nor Record ran. The guard's own view is
+// asserted too, so moving its call above trainStep (an empty Invalidated, a
+// nil verdict and a committed promote) is RED.
+func TestPromote_GuardRefusalRollsBackInvalidation(t *testing.T) {
+	f := newFixture(t)
+	tr := f.abc(StateHeld, "verifying")
+	rev := f.trainRevision(tr.trainID)
+	s, h := f.hooked()
+	g := &guardCapture{refuse: func(c PromoteCheck) bool { return len(c.Invalidated) > 0 }}
+	_, err := s.Promote(context.Background(), PromoteRequest{RunID: f.runOf(tr.c), Record: noRecord(t), Guard: g.guard})
+	if !errors.Is(err, errGuardRefused) {
+		t.Fatalf("Promote err = %v, want the guard's refusal (wrapped)", err)
+	}
+	if got, want := f.heldOrder(), []uuid.UUID{tr.a, tr.b, tr.c}; !slices.Equal(got, want) {
+		t.Fatalf("committed held order = %v, want %v (the refused promote rolled back)", got, want)
+	}
+	if f.entry(tr.c).Promoted() {
+		t.Fatalf("C's order_key was committed by a refused promote")
+	}
+	if st, _ := f.candidateState(tr.candB); st != "verifying" {
+		t.Fatalf("B's candidate = %q, want verifying (the in-flight pass stands)", st)
+	}
+	if got := f.trainRevision(tr.trainID); got != rev {
+		t.Fatalf("train revision = %d, want %d unchanged", got, rev)
+	}
+	if calls := h.all(); len(calls) != 0 {
+		t.Fatalf("invalidation hook ran %d times, want 0 (the guard runs before it)", len(calls))
+	}
+	n, c := g.snapshot()
+	if n != 1 || !sameSet(invalidatedIDs(c.Invalidated), []uuid.UUID{tr.candB, tr.candC}) {
+		t.Fatalf("guard calls = %d, Invalidated = %v; want one call seeing the D4 set [B C]", n, invalidatedIDs(c.Invalidated))
+	}
+	if c.OldPosition != 3 || c.NewPosition != 2 || c.Entry.ID != tr.c || c.Base != mainBase() {
+		t.Fatalf("guard check = %+v, want C at 3 → 2 on main", c)
+	}
+	if len(c.Passed) != 1 || c.Passed[0].EntryID != tr.b || c.Passed[0].RunID != f.runOf(tr.b) {
+		t.Fatalf("guard Passed = %+v, want [B]", c.Passed)
+	}
+}
+
+// TestPromote_GuardSeesPassedEntries (A2): held [B (keyed by an earlier
+// promote), D (no key), C]; promoting C to the head passes B then D, in the
+// old order, with Promoted read from a non-NULL order_key.
+func TestPromote_GuardSeesPassedEntries(t *testing.T) {
+	f := newFixture(t)
+	b := f.seedTrainEntry(StateHeld, 30*time.Second)
+	d := f.seedTrainEntry(StateHeld, 20*time.Second)
+	c := f.seedTrainEntry(StateHeld, 10*time.Second)
+	f.exec(`UPDATE merge_candidate_queue_entries SET order_key = enqueued_at - interval '1 millisecond' WHERE id = $1`, b)
+	g := &guardCapture{}
+	p, err := f.store.Promote(context.Background(), PromoteRequest{RunID: f.runOf(c), Record: okRecord, Guard: g.guard})
+	if err != nil || !p.Changed || p.NewPosition != 1 {
+		t.Fatalf("Promote = %+v, %v; want C to the head", p, err)
+	}
+	_, check := g.snapshot()
+	want := []PassedEntry{{EntryID: b, RunID: f.runOf(b), Promoted: true}, {EntryID: d, RunID: f.runOf(d), Promoted: false}}
+	if !slices.Equal(check.Passed, want) {
+		t.Fatalf("guard Passed = %+v, want %+v", check.Passed, want)
+	}
+	if check.Invalidated != nil {
+		t.Fatalf("guard Invalidated = %+v, want nil (no train)", check.Invalidated)
+	}
+}
+
+// TestPromote_GuardPassedIsUncapped (A3, C1): 205 unmarked held entries
+// ahead of C are every one passed; the Guard sees all 205.
+func TestPromote_GuardPassedIsUncapped(t *testing.T) {
+	f := newFixture(t)
+	const ahead = 205
+	for i := range ahead {
+		f.seedTrainEntry(StateHeld, time.Duration(ahead+10-i)*time.Second)
+	}
+	c := f.seedTrainEntry(StateHeld, time.Second)
+	g := &guardCapture{}
+	if _, err := f.store.Promote(context.Background(), PromoteRequest{RunID: f.runOf(c), Record: okRecord, Guard: g.guard}); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if _, check := g.snapshot(); len(check.Passed) != ahead {
+		t.Fatalf("guard saw %d passed entries, want all %d (never capped)", len(check.Passed), ahead)
+	}
+}
+
+// TestPromote_NoChangeNeverCallsGuard (A4): an entry already first, or
+// already directly behind the protected entries, answers Changed=false
+// without calling the Guard.
+func TestPromote_NoChangeNeverCallsGuard(t *testing.T) {
+	t.Run("already first", func(t *testing.T) {
+		f := newFixture(t)
+		c := f.seedTrainEntry(StateHeld, 30*time.Second)
+		f.seedTrainEntry(StateHeld, 20*time.Second)
+		g := &guardCapture{}
+		p, err := f.store.Promote(context.Background(), PromoteRequest{RunID: f.runOf(c), Record: noRecord(t), Guard: g.guard})
+		if n, _ := g.snapshot(); err != nil || p.Changed || n != 0 {
+			t.Fatalf("Promote = %+v, %v with %d guard calls; want promoted:false and 0 calls", p, err, n)
+		}
+	})
+	t.Run("directly behind the protected entry", func(t *testing.T) {
+		f := newFixture(t)
+		trainID := f.seedTrainRow(mainBase())
+		a := f.seedTrainEntry(StateHeld, 30*time.Second)
+		b := f.seedTrainEntry(StateHeld, 20*time.Second)
+		f.seedCandidate(trainID, a, 1, "building")
+		g := &guardCapture{}
+		p, err := f.store.Promote(context.Background(), PromoteRequest{RunID: f.runOf(b), Record: noRecord(t), Guard: g.guard})
+		if n, _ := g.snapshot(); err != nil || p.Changed || n != 0 {
+			t.Fatalf("Promote = %+v, %v with %d guard calls; want promoted:false and 0 calls", p, err, n)
+		}
+	})
+	t.Run("no key room", func(t *testing.T) {
+		// TestPromote_NoKeyRoomRefuses's fixture: no key fits behind A.
+		f := newFixture(t)
+		trainID := f.seedTrainRow(mainBase())
+		a := uuid.MustParse("00000000-0000-0000-0000-00000000000a")
+		b := uuid.MustParse("00000000-0000-0000-0000-00000000000b")
+		c := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+		f.seed(a, f.run(), StateHeld, 30*time.Second)
+		f.seed(b, f.run(), StateHeld, 20*time.Second)
+		f.seed(c, f.run(), StateHeld, 10*time.Second)
+		f.exec(`UPDATE merge_candidate_queue_entries SET enqueued_at = (SELECT enqueued_at FROM merge_candidate_queue_entries WHERE id = $1) WHERE id = $2`, a, b)
+		f.seedCandidate(trainID, a, 1, "building")
+		g := &guardCapture{}
+		_, err := f.store.Promote(context.Background(), PromoteRequest{RunID: f.runOf(c), Record: noRecord(t), Guard: g.guard})
+		if n, _ := g.snapshot(); !errors.Is(err, ErrPromoteNoRoom) || n != 0 {
+			t.Fatalf("Promote err = %v with %d guard calls; want ErrPromoteNoRoom and 0 calls", err, n)
+		}
+	})
+}
+
+// TestPromote_GuardOnSmallPoolCompletes (approval condition T2): the Guard
+// reads on the transaction it is handed, so a promote holds ONE connection
+// under its base lock. Six concurrent guarded promotes plus a non-watch base
+// mutation (an Enqueue) on a 3-connection pool all complete before the
+// deadline. A guard that read on another pooled connection while the base
+// lock is held would starve: waiters on the lock hold every connection.
+func TestPromote_GuardOnSmallPoolCompletes(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.pool.Config()
+	cfg.MaxConns = 3
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	defer pool.Close()
+	store := NewPostgresStore(pool)
+	const promotes = 6
+	entries := make([]uuid.UUID, promotes)
+	for i := range entries {
+		entries[i] = f.seedTrainEntry(StateHeld, time.Duration(promotes+10-i)*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timescale.D(20*time.Second))
+	defer cancel()
+	guard := func(ctx context.Context, tx pgx.Tx, _ PromoteCheck) error {
+		var n int
+		// The tx-scoped read a watch guard makes (its latest promoted row).
+		return tx.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE category = 'merge_queue_promoted'`).Scan(&n)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, promotes+1)
+	for _, id := range entries {
+		runID := f.runOf(id)
+		wg.Go(func() {
+			_, err := store.Promote(ctx, PromoteRequest{RunID: runID, Record: okRecord, Guard: guard})
+			errs <- err
+		})
+	}
+	other := f.run()
+	wg.Go(func() {
+		_, err := store.Enqueue(ctx, EnqueueRequest{RunID: other, BaseRef: "main", HeadSHA: "h-other", BaseSHA: "b-other"})
+		errs <- err
+	})
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("a mutation on the 3-connection pool failed: %v (want every one to complete)", err)
+		}
 	}
 }

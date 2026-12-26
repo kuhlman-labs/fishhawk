@@ -50,10 +50,12 @@ before E116.4 holds a `read:runs` + `read:audit` token: it is inside the
 profile, so it still reads, but its send is `insufficient_scope` until the
 captain retires the seat and attaches again. `write:runs` (E116.5 / #5714,
 ADR-151 D2(a)) admits only `POST /v0/runs/{run_id}/dispatch-hold` under the
-`hold_dispatch` grant: every other `write:runs` route is off the route table
-and refused `watch_route_forbidden` before its handler
-(`TestWatchSeat_WriteRoutesFencedExceptDispatchHold` walks the registered
-route table). A seat attached before E116.5 holds a token without
+`hold_dispatch` grant and the two promotion routes under `promotion` (#6019,
+D2(c)): every other `write:runs` route is off the route table and refused
+`watch_route_forbidden` before its handler
+(`TestWatchSeat_WriteRoutesFencedExceptWatchVerbs` walks the registered
+route table). The promotion verbs needed no profile change: `write:runs`
+shipped with #5714. A seat attached before E116.5 holds a token without
 `write:runs`: it still reads and sends, but its hold verb is 403
 `insufficient_scope` until the captain retires the seat and attaches again.
 `ClampScopes(in)` returns `in ∩ Scopes()`. `OutsideProfile` names what a
@@ -83,17 +85,32 @@ the mux.
 | `GET /v0/crew-messages` | | live | `repository_query` |
 | `GET /v0/crew-messages/{sequence}` | | live | `payload` |
 | `POST /v0/runs/{run_id}/dispatch-hold` | `hold_dispatch` | live | `run_path` |
-| `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | pending | `payload` |
-| `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | pending | `run_path` |
+| `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | live | `payload` |
+| `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | live | `run_path` |
+| `GET /v0/all-stop` | `all_stop` | pending | `payload` |
+| `POST /v0/all-stop/engage` | `all_stop` | pending | `payload` |
+| `POST /v0/all-stop/release` | `all_stop` | pending | `payload` |
 | `POST /v0/specialist-jobs` | `verification_jobs` | pending | `payload` |
 
 - **Status.** The dispatch-hold entry is live since E116.5 (#5714): its
   handler's watch arm (setter generation, release condition, evidence,
   lineage bound, own-generation clear and renew) commits under the live seat
-  (`backend/internal/server/docs/dispatch.md`). `pending` entries are the
+  (`backend/internal/server/docs/dispatch.md`). The two promotion entries
+  are live since #6019: each handler's watch arm (in-flight pass, latest
+  non-agent or unrecorded promotion, cross-repository waiter, held verify
+  pass, grant) decides inside the store's promotion, which runs on the live
+  seat's own transaction (one connection; it commits or rolls back with the
+  seat lock) (`backend/internal/server/watch_promotion.go`); the stage route
+  is `payload` bound, so that arm binds the stage's run to the seat's
+  repository (403 `watch_repository_mismatch`). `pending` entries are the
   existing routes of grant verbs that later E116 items ship. They are refused `watch_verb_unavailable` for every
   seat until that item flips the entry live together with its handler
-  guardrails.
+  guardrails. The three all-stop entries are pending since #6185, which
+  ships their handlers' watch arm (bounded engage, generation-bound
+  release, the decision-point notice audience:
+  `backend/internal/server/repository_all_stop_watch.go`); #6186 flips them
+  live with the charter-lease ordering, the captain page and the expiry
+  sweep.
 - **Binding.** `run_path`: the `{run_id}` run must be in the seat's account
   and repository. `repository_query`: the `repository` query parameter must
   equal the seat's repository. `repository_path` (#5845): the `{owner}` and
@@ -106,7 +123,9 @@ the mux.
   resolves the target itself (the body's anchor, the stored row, or the
   stage's run), so the entry may flip live only with a handler-side
   repository check. The crew-message send is bound by `authorizeWatchSend`
-  and the read-one by `authorizeCrewRead`'s watch arm; the crew list's
+  and the read-one by `authorizeCrewRead`'s watch arm; the three all-stop
+  routes by `watchAllStopRepoBound`, which refuses a `repo` (query or body)
+  other than the seat's own 403 `watch_repository_mismatch`; the crew list's
   `repository_query` binding is also its anchor filter, so the watch lists
   only its own repository anchor.
 - **No query widening.** A live read is bound to its run, not just its path.
@@ -137,12 +156,22 @@ table is a reviewed contract change: update both pins and this README.
 | `fishhawk_send_crew_message` | | live |
 | `fishhawk_read_crew_messages` | | live |
 | `fishhawk_hold_dispatch` | `hold_dispatch` | live |
-| `fishhawk_promote_queued_stage` | `promotion` | pending |
-| `fishhawk_promote_merge_queue_entry` | `promotion` | pending |
+| `fishhawk_promote_queued_stage` | `promotion` | live |
+| `fishhawk_promote_merge_queue_entry` | `promotion` | live |
+| `fishhawk_all_stop` | `all_stop` | pending |
 
 A tool is live only if every REST route it dials is a live route entry.
 `fishhawk_list_audit` dials only `GET /v0/runs/{run_id}/audit`;
 `fishhawk_hold_dispatch` dials only `POST /v0/runs/{run_id}/dispatch-hold`.
+`fishhawk_promote_merge_queue_entry` dials only `POST
+/v0/runs/{run_id}/merge-queue/promote`; `fishhawk_promote_queued_stage`
+dials `POST /v0/stages/{stage_id}/concurrency/promote` and, for its next
+action, `GET /v0/runs/{run_id}/stages` (#6019).
+`fishhawk_all_stop` dials only `GET /v0/all-stop`, `POST
+/v0/all-stop/engage` and `POST /v0/all-stop/release`; it is pending with
+those three routes (#6185), so `/mcp` refuses it `watch_verb_unavailable` to
+a seat holding `all_stop` (`watch_grant_not_held` without it) until #6186
+flips the tool and the routes live together.
 `fishhawk_get_watch_status` dials `GET /v0/repos/{owner}/{name}/watch-status`
 and `fishhawk_await_watch_events` dials `.../watch-events` (#5845).
 `fishhawk_send_crew_message` dials `POST /v0/crew-messages`, and
@@ -170,6 +199,10 @@ cause (`state`, `host`, the refusal fields, `tick_failure_code`,
 `cap_resets_at`, `stranded_stages` and `dispatcher_blocked_stages`) and its
 own holders. The full contract is the "Watch seat" paragraph under each
 read in `backend/internal/server/docs/endpoints.md`.
+The watch's own stage promote on a host-scoped group (#6019) follows the
+same rule: its 200 and `promoted:false` bodies, the tool's message and the
+`stage_concurrency_promoted` act row withhold `limit`, `old_position`,
+`new_position` and `holders[]`.
 A lookout seat, on either anchor (`first_officer/` subjects), stays refused
 the reads `watch_status_subject_forbidden`.
 `fishhawk_get_run_status` also reads routes outside the table, so it is not
@@ -233,3 +266,78 @@ bound for both verbs.
 The grant verbs (#5714, #5715) commit their acts under it. This item has no
 production caller. `MemoryRepository.WithLiveSeat` gives the same exclusion
 with a nil `pgx.Tx`.
+
+## `WithLiveSeatClearance`: the watch clearance lock (E5717.1, #6036)
+
+`WithLiveSeatClearance(account, seatID, repository, fn)` is `WithLiveSeat`
+under one advisory lock per (account, repository). The watch clearance
+(`backend/internal/server/watch_clearance_commit.go`) re-reads peer holds,
+decides and commits a dispatch hold or its release inside it. Two clearances
+in one repository therefore cannot interleave and both commit reciprocal
+holds. The trigger lands in phase 2 (#6037); until then nothing calls it.
+
+- **ADR-108 shape.** The lock is a `pglock.WithSessionLock` session lock on
+  the pool's ONE `pglock.BudgetFor(pool)` budget, taken in
+  `NewPostgresRepository`. It adds no private connection budget, and the
+  `pglock.ReservedConns` reserve stays intact. A holder uses one lock
+  connection plus one fn connection: `WithLiveSeat`'s transaction. `fn`
+  does every locked read and write on that `tx`
+  (`audit.ListForRunByCategoryTx` reads peer chains on it). It never
+  acquires from the pool, never takes another pglock lock (the context
+  carries pglock's nesting marker, so one is refused `ErrNestedLock`) and
+  never calls back into the store.
+- **Key.** `clearanceLockKey` is the first 8 bytes of sha256 over
+  `fishhawk:watch-clearance:`, the account UUID (or the literal
+  `untenanted`), `0x00` and the repository. It is computed in Go, so an
+  untenanted call has a key of its own, never a NULL one. It uses the
+  `seatGateKey` encoding under its own prefix. Disjointness from the seat
+  gate is load-bearing: the holder's own transaction takes the seat gate
+  SHARED while its session holds this key EXCLUSIVE.
+  `TestClearanceLockKey` pins both.
+- **Order.** Clearance lock, then (in fn's transaction) the shared seat
+  gate, the seat row FOR SHARE, then the row locks fn takes. The hold verb
+  and `Retire` never take the clearance lock, so no cycle exists.
+- **Wait.** The budget slot, connection and try-lock poll run on the
+  caller's context, bounded by `ClearanceLockWait` (5s). A call that never
+  held the lock (the wait ended, the budget stayed full, the pool is below
+  `pglock.MinPoolConns`, or the call is nested) returns an error wrapping
+  `ErrClearanceLockUnavailable` and pglock's or the context's error, and fn
+  never ran. The clearance maps that to unknown /
+  `clearance_lock_unavailable`, never to a clearance. A cancelled waiter
+  returns within one `pglock.Poll` and holds no connection.
+- **fn budget and commit.** Once the lock is held, BEGIN, the seat reads,
+  fn and COMMIT run on a context that keeps pglock's values, drops the
+  caller's cancellation and is bounded by `ClearanceFnBudget` (5s, also the
+  pglock `FnTimeout`). The caller can abandon the wait, but it cannot abandon
+  a transaction that holds the lock. A nil return therefore means COMMIT
+  succeeded, and an outcome is claimed only from a nil return (V7). A
+  non-nil return after the lock was held is fn's, the transaction's or
+  `pglock.ErrLockLapsed`. A lapse means fn's writes committed, but the
+  exclusion may have lapsed, so the clearance reports unknown /
+  `clearance_lock_lapsed` (never `commit_failed`) and still runs the
+  committed row's notice and delay calls.
+- **Repository check.** `repository` must be the seat's, because the lock
+  is keyed by it. Otherwise the call returns `ErrClearanceRepositoryMismatch`
+  and fn never runs.
+- **Memory.** `MemoryRepository` keeps one 1-slot channel per (account,
+  repository). The wait is cancellable and bounded the same way, fn runs on
+  the same detached context with a nil `pgx.Tx`, and there is no connection
+  budget.
+
+Pins (`store_test.go`; the Postgres ones use two pools on one database, so
+one pool's budget never masks the lock):
+`TestWithLiveSeatClearance_SerializesPerRepository` (tenanted and
+untenanted), `_RetiredSeat`, `_RepositoryMismatch`, `_LockRefusals`,
+`_CancelledWaiterReleases`, `_FnDeadlineDetached`,
+`_CommitSurvivesCallerCancel`, `_SaturationProgressesOrRefuses` (MaxConns+2
+callers on a production-sized pool: each commits or is refused within the
+stated bound, connections stay within the pglock budget, and an unrelated
+query completes), `_PglockHoldersShareTheBudget` (pglock holders beside
+clearance callers), and `TestMemoryWithLiveSeatClearance_Serializes`.
+
+**The clearance row.** The clearance records `watch_clearance_answered`
+(INTERNAL). The row carries exact-account run ids and per-run path counts
+only: no path strings, and untenanted peers as a count. It is withheld from
+run-bound readers, but unlike the scope-overlap set it stays readable on the
+seat's own run audit read (ADR-151 D4). The server's
+`TestWatchClearanceAnswered_SeatReadableNoPathsNoUntenanted` pins this.

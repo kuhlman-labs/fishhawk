@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -637,7 +638,11 @@ type fakeGitHubForRuns struct {
 	specStatus         int
 	specBody           string
 
-	// call counters let tests assert which endpoints were hit.
+	// call counters let tests assert which endpoints were hit. mu guards
+	// the increments: concurrent requests are served on separate httptest
+	// connection goroutines, so an unguarded ++ is a -race data race
+	// (TestStatus_CachedHoldDoesNotReblockDroppedEdge).
+	mu                sync.Mutex
 	installationCalls int
 	specCalls         int
 }
@@ -658,13 +663,17 @@ func (f *fakeGitHubForRuns) server(t *testing.T) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{owner}/{repo}/installation", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
 		f.installationCalls++
+		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(f.installationStatus)
 		_, _ = io.WriteString(w, f.installationBody)
 	})
 	mux.HandleFunc("GET /repos/{owner}/{repo}/contents/", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
 		f.specCalls++
+		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(f.specStatus)
 		if f.specBody != "" {

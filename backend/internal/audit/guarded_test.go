@@ -360,3 +360,164 @@ func TestPostgres_AppendChainedGuarded_UnknownRun(t *testing.T) {
 		t.Error("the guard ran before the run-row lock was granted")
 	}
 }
+
+// --- Stamped guarded append (#6184) ---
+//
+// Hand-run counterfactuals (performed; each restored byte-identically):
+//
+//   - S1 (stamp under the lock): move the stamp call above lockGuardedRun in
+//     AppendChainedGuardedStampedTx. B's plain append commits while A's stamp
+//     is parked — _StampHoldsRunLock goes RED.
+//   - S2 (stamp refusal aborts): ignore the stamp's error — _StampRefusal
+//     WritesNothing goes RED on the appended row.
+
+func stamped(pool *pgxpool.Pool) audit.GuardedStampAppender {
+	return audit.NewPostgresRepository(pool).(audit.GuardedStampAppender)
+}
+
+// The stamp runs on the locked reader: it sees the committed chain, and the
+// payload it returns is exactly what persists, chained and verifying.
+func TestPostgres_AppendChainedGuardedStamped_PayloadFromLockedRead(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := audit.NewPostgresRepository(pool)
+	runID := makeRun(t, pool)
+	prior := appendHead(t, repo, runID, "pull_request_opened", "aaaa")
+	appendHead(t, repo, runID, "fixup_pushed", "bbbb")
+
+	e, err := stamped(pool).AppendChainedGuardedStamped(context.Background(), guardedWaiveParams(runID),
+		func(ctx context.Context, read audit.ChainReader) (json.RawMessage, error) {
+			head, err := newestHead(ctx, read, runID)
+			if err != nil {
+				return nil, err
+			}
+			if _, ok := read.(audit.ObligationReader); !ok {
+				return nil, errors.New("the locked reader does not carry ObligationReader")
+			}
+			return json.Marshal(map[string]any{"stamped_head": head})
+		})
+	if err != nil {
+		t.Fatalf("AppendChainedGuardedStamped: %v", err)
+	}
+	var p struct {
+		StampedHead string `json:"stamped_head"`
+	}
+	if json.Unmarshal(e.Payload, &p) != nil || p.StampedHead != "bbbb" {
+		t.Fatalf("persisted payload %s, want the stamp's payload naming the committed head bbbb", e.Payload)
+	}
+	if e.Sequence <= prior.Sequence {
+		t.Fatalf("entry seq %d not after %d", e.Sequence, prior.Sequence)
+	}
+	es := verifyRunChain(t, repo, runID)
+	if last := es[len(es)-1]; last.ID != e.ID || string(last.Payload) != string(e.Payload) {
+		t.Errorf("chain tail %s %s, want the stamped entry", last.ID, last.Payload)
+	}
+}
+
+// A stamp error is returned unwrapped and nothing is written.
+func TestPostgres_AppendChainedGuardedStamped_StampRefusalWritesNothing(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := audit.NewPostgresRepository(pool)
+	runID := makeRun(t, pool)
+	appendHead(t, repo, runID, "pull_request_opened", "aaaa")
+	before := len(verifyRunChain(t, repo, runID))
+	moved := &guardedHeadMovedError{Want: "x", Got: "y"}
+	e, err := stamped(pool).AppendChainedGuardedStamped(context.Background(), guardedWaiveParams(runID),
+		func(context.Context, audit.ChainReader) (json.RawMessage, error) { return nil, moved })
+	var got *guardedHeadMovedError
+	if !errors.As(err, &got) || got != moved {
+		t.Errorf("err = %v, want the stamp's typed error unwrapped", err)
+	}
+	if e != nil {
+		t.Errorf("refused append returned an entry %+v", e)
+	}
+	if after := len(verifyRunChain(t, repo, runID)); after != before {
+		t.Errorf("chain length %d -> %d: a refused stamped append wrote a row", before, after)
+	}
+}
+
+// The stamp runs UNDER the run-row lock: B's plain append blocks while A's
+// stamp is parked and is ordered after A.
+func TestPostgres_AppendChainedGuardedStamped_StampHoldsRunLock(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := audit.NewPostgresRepository(pool)
+	runID := makeRun(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	inStamp, release := make(chan struct{}), make(chan struct{})
+	type result struct {
+		e   *audit.Entry
+		err error
+	}
+	aDone, bDone := make(chan result, 1), make(chan result, 1)
+	go func() {
+		e, err := stamped(pool).AppendChainedGuardedStamped(ctx, guardedWaiveParams(runID),
+			func(context.Context, audit.ChainReader) (json.RawMessage, error) {
+				close(inStamp)
+				select {
+				case <-release:
+					return json.RawMessage(`{"stamped":true}`), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+		aDone <- result{e, err}
+	}()
+	select {
+	case <-inStamp:
+	case <-ctx.Done():
+		t.Fatal("A's stamp was never entered")
+	}
+	go func() {
+		e, err := repo.AppendChained(ctx, audit.ChainAppendParams{
+			RunID: runID, Timestamp: time.Now().UTC(), Category: "fixup_pushed", Payload: json.RawMessage(`{"head_sha":"bbbb"}`),
+		})
+		bDone <- result{e, err}
+	}()
+	select {
+	case b := <-bDone:
+		close(release)
+		<-aDone
+		t.Fatalf("B returned while A's stamp held the run lock (entry %+v, err %v)", b.e, b.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	a, b := <-aDone, <-bDone
+	if a.err != nil || b.err != nil {
+		t.Fatalf("A: %v, B: %v", a.err, b.err)
+	}
+	if b.e.Sequence <= a.e.Sequence {
+		t.Fatalf("B.Sequence %d <= A.Sequence %d", b.e.Sequence, a.e.Sequence)
+	}
+}
+
+// The stamp's reader stays scoped to the locked run (both read methods); a
+// nil stamp and an unknown run are refused before anything runs.
+func TestPostgres_AppendChainedGuardedStamped_ReaderScopedNilAndUnknownRun(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	runID, other := makeRun(t, pool), makeRun(t, pool)
+	var listErr, oblErr error
+	_, err := stamped(pool).AppendChainedGuardedStamped(context.Background(), guardedWaiveParams(runID),
+		func(ctx context.Context, read audit.ChainReader) (json.RawMessage, error) {
+			_, listErr = read.ListForRunByCategory(ctx, other, "pull_request_opened")
+			_, oblErr = read.(audit.ObligationReader).ReadObligationRows(ctx,
+				audit.ObligationQuery{RunID: other, Category: "watch_act_notice", ActSequence: 1, Limit: 1})
+			return nil, oblErr
+		})
+	if !errors.Is(listErr, audit.ErrGuardReaderRunScope) || !errors.Is(oblErr, audit.ErrGuardReaderRunScope) || !errors.Is(err, audit.ErrGuardReaderRunScope) {
+		t.Errorf("list %v, obligation %v, append %v; want ErrGuardReaderRunScope", listErr, oblErr, err)
+	}
+	if n := countGuardedRows(t, pool, runID, guardedWaiveCat); n != 0 {
+		t.Errorf("committed %s rows = %d, want 0", guardedWaiveCat, n)
+	}
+	if _, err := stamped(pool).AppendChainedGuardedStamped(context.Background(), guardedWaiveParams(runID), nil); !errors.Is(err, audit.ErrNilAppendStamp) {
+		t.Errorf("nil stamp: %v, want ErrNilAppendStamp", err)
+	}
+	ran := false
+	if _, err := stamped(pool).AppendChainedGuardedStamped(context.Background(), guardedWaiveParams(uuid.New()),
+		func(context.Context, audit.ChainReader) (json.RawMessage, error) {
+			ran = true
+			return json.RawMessage(`{}`), nil
+		}); err == nil || ran {
+		t.Errorf("unknown run: err %v, stamp ran %v; want refused at the lock", err, ran)
+	}
+}

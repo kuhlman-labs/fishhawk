@@ -17,8 +17,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -4537,6 +4541,9 @@ func TestReportRunnerFailure_TruncatesOversizeReason(t *testing.T) {
 func TestFetchPrompt_SendsRunnerCapabilities(t *testing.T) {
 	var gotHeader string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Fishhawk-Child-PR-Body") != "v1" {
+			t.Error("missing child opt-in")
+		}
 		gotHeader = r.Header.Get(RunnerCapabilitiesHeader)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"stage_id":"s","stage_type":"implement","prompt":"hi"}`))
@@ -8020,4 +8027,645 @@ func TestFetchPrompt_VerifyScopedPrepassOmittedWhenAbsent(t *testing.T) {
 	if got.VerifyScopedPrepass != "" {
 		t.Errorf("VerifyScopedPrepass = %q, want empty when absent", got.VerifyScopedPrepass)
 	}
+}
+
+const (
+	mintStageID        = "531bc5cc-1b16-4a6e-a88d-f587a83045f0"
+	mintBaseSHA        = "A0123456789B0123456789C0123456789D012345"
+	mintSignedBody     = `{"stage_id":"` + mintStageID + `","stage_attempt":"pin","base_sha":"` + mintBaseSHA + `"}`
+	legacyMintResponse = `{"token":"fhm_fixture","run_id":"example","token_id":"test","expires_at":"2026-12-01T00:00:00Z"}`
+)
+
+func TestNewMCPTokenBinding(t *testing.T) {
+	for _, tc := range []struct{ name, id, attempt, base string }{
+		{"stage-empty", "", "pin", mintBaseSHA},
+		{"stage-invalid", "g" + mintStageID[1:], "pin", mintBaseSHA},
+		{"stage-compact", strings.ReplaceAll(mintStageID, "-", ""), "pin", mintBaseSHA},
+		{"stage-zero", "00000000-0000-0000-0000-000000000000", "pin", mintBaseSHA},
+		{"attempt-empty", mintStageID, "", mintBaseSHA},
+		{"attempt-space", mintStageID, " \t\u2003", mintBaseSHA},
+		{"attempt-invalid", mintStageID, "\xff", mintBaseSHA},
+		{"base-empty", mintStageID, "pin", ""},
+		{"base-short", mintStageID, "pin", mintBaseSHA[1:]},
+		{"base-long", mintStageID, "pin", mintBaseSHA + "0"},
+		{"base-invalid", mintStageID, "pin", "g" + mintBaseSHA[1:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if NewMCPTokenBinding(tc.id, tc.attempt, tc.base) != nil {
+				t.Error("unusable coordinates selected bound mint")
+			}
+		})
+	}
+}
+
+func checkMintPost(t *testing.T, r *http.Request, pub ed25519.PublicKey, want string) {
+	t.Helper()
+	data, err := io.ReadAll(r.Body)
+	if err != nil || string(data) != want || r.ContentLength != int64(len(want)) || r.Method != "POST" || r.URL.Path != "/v0/runs/example/mcp-token" ||
+		r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Accept") != "application/json" {
+		t.Error("unexpected mint method, endpoint, length, headers or signed bytes")
+	}
+	if r.Header.Values("Authorization") != nil || r.Header.Values("Cookie") != nil {
+		t.Error("mint sent ambient credentials")
+	}
+	sig, err := hex.DecodeString(r.Header.Get("X-Fishhawk-Signature"))
+	sum := sha256.Sum256(data)
+	other := sha256.Sum256(append(data, ' '))
+	if err != nil || !ed25519.Verify(pub, sum[:], sig) || ed25519.Verify(pub, other[:], sig) {
+		t.Error("signature did not bind exact received body")
+	}
+}
+
+func TestFetchMCPToken_SignedBinding(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	for _, tc := range []struct {
+		name    string
+		binding *MCPTokenBinding
+		want    string
+	}{
+		{"bound", NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA), mintSignedBody},
+		{"opaque", NewMCPTokenBinding(mintStageID, " pin<&> ", mintBaseSHA), strings.Replace(mintSignedBody, "pin", ` pin\u003c\u0026\u003e `, 1)},
+		{"empty", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				checkMintPost(t, r, pub, tc.want)
+				w.WriteHeader(201)
+				_, _ = io.WriteString(w, legacyMintResponse)
+			}))
+			defer peer.Close()
+			result, err := New(peer.URL).FetchMCPToken(t.Context(), FetchMCPTokenArgs{RunID: "example", PrivateKey: priv, Binding: tc.binding})
+			if err != nil || calls.Load() != 1 || result.Token != "fhm_fixture" {
+				t.Fatal("expected one successful signed mint")
+			}
+		})
+	}
+}
+
+func TestPlanDefectMintMixedVersions(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkMintPost(t, r, pub, mintSignedBody)
+		w.WriteHeader(201)
+		_, _ = io.WriteString(w, legacyMintResponse)
+	}))
+	defer peer.Close()
+	out, err := New(peer.URL).FetchMCPToken(t.Context(), FetchMCPTokenArgs{RunID: "example", PrivateKey: priv, Binding: NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA)})
+	if err != nil || out.Token != "fhm_fixture" || out.TokenID != "test" || out.RunID != "example" || out.ExpiresAt.IsZero() {
+		t.Fatal("legacy ordinary 201 should remain usable")
+	}
+}
+
+func TestFetchMCPToken_BoundStatus(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	const secret = "fhm_private-canary"
+	for _, tc := range []struct {
+		name                string
+		status              int
+		ordinary, permanent bool
+		sentinel            error
+	}{
+		{"invalid", 400, false, true, nil}, {"stale", 409, false, true, nil}, {"unavailable", 503, false, false, nil},
+		{"denied", 403, false, false, nil}, {"unsupported", 405, false, false, nil}, {"signature", 401, false, false, ErrSignatureRejected},
+		{"missing", 404, false, false, ErrNotFound}, {"legacy-invalid", 400, true, false, nil}, {"legacy-conflict", 409, true, false, nil},
+		{"malformed", 201, false, false, nil}, {"bad-expiry", 201, false, false, nil}, {"missing-token", 201, false, false, nil}, {"trailing", 201, false, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := FetchMCPTokenArgs{RunID: "example", PrivateKey: priv, Binding: NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA)}
+			want := mintSignedBody
+			if tc.ordinary {
+				args.Binding = nil
+				want = ""
+			}
+			var calls atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				checkMintPost(t, r, pub, want)
+				w.WriteHeader(tc.status)
+				body := secret
+				switch tc.name {
+				case "bad-expiry":
+					body = `{"token":"x","expires_at":"` + secret + `"}`
+				case "missing-token":
+					body = `{"token_id":"` + secret + `"}`
+				case "trailing":
+					body = legacyMintResponse + `{}`
+				case "malformed":
+					body = `{"token":"` + secret + `",`
+				}
+				_, _ = io.WriteString(w, body)
+			}))
+			defer peer.Close()
+			out, err := New(peer.URL).FetchMCPToken(t.Context(), args)
+			if calls.Load() != 1 || out != nil || err == nil || strings.Contains(err.Error(), secret) {
+				t.Fatal("missing safe single-attempt failure")
+			}
+			var refused *MCPTokenBindingError
+			if errors.As(err, &refused) != tc.permanent || (tc.permanent && refused.StatusCode != tc.status) {
+				t.Error("wrong binding refusal classification")
+			}
+			if tc.sentinel != nil && !errors.Is(err, tc.sentinel) {
+				t.Error("lost mint sentinel")
+			}
+			if tc.status != 201 && tc.sentinel == nil && !strings.Contains(err.Error(), fmt.Sprint(tc.status)) {
+				t.Error("missing HTTP status")
+			}
+		})
+	}
+}
+
+func TestFetchMCPToken_BoundSingleAttempt(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	args := FetchMCPTokenArgs{RunID: "example", PrivateKey: priv, Binding: NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA)}
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var starts, hops atomic.Int32
+			recipient := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hops.Add(1)
+				w.WriteHeader(201)
+				_, _ = io.WriteString(w, legacyMintResponse)
+			}))
+			defer recipient.Close()
+			redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				starts.Add(1)
+				checkMintPost(t, r, pub, mintSignedBody)
+				http.Redirect(w, r, recipient.URL, status)
+			}))
+			defer redirect.Close()
+			c := New(redirect.URL)
+			out, err := c.FetchMCPToken(t.Context(), args)
+			if hops.Load() != 0 || starts.Load() != 1 || err == nil || out != nil || !strings.Contains(err.Error(), fmt.Sprint(status)) || c.HTTP.CheckRedirect != nil {
+				t.Errorf("redirect policy changed or followed, requests=%d hops=%d", starts.Load(), hops.Load())
+			}
+		})
+	}
+	// With GetBody nil the transport itself blocks 307/308. Exercise
+	// the redirect policy independently with a replayable signed POST.
+	for _, status := range []int{307, 308} {
+		t.Run(fmt.Sprintf("rewindable-%d", status), func(t *testing.T) {
+			var hops atomic.Int32
+			recipient := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hops.Add(1)
+				checkMintPost(t, r, pub, mintSignedBody)
+				w.WriteHeader(201)
+				_, _ = io.WriteString(w, legacyMintResponse)
+			}))
+			defer recipient.Close()
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				checkMintPost(t, r, pub, mintSignedBody)
+				http.Redirect(w, r, recipient.URL+r.URL.Path, status)
+			}))
+			defer peer.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, peer.URL+"/v0/runs/example/mcp-token", strings.NewReader(mintSignedBody))
+			if err != nil || req.GetBody == nil {
+				t.Fatal("expected replayable request")
+			}
+			digest := sha256.Sum256([]byte(mintSignedBody))
+			req.Header.Set("X-Fishhawk-Signature", hex.EncodeToString(ed25519.Sign(priv, digest[:])))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json")
+			resp, err := New(peer.URL).boundMintClient().Do(req)
+			if err != nil {
+				t.Fatal("redirect request failed")
+			}
+			defer resp.Body.Close()
+			if hops.Load() != 0 || resp.StatusCode != status {
+				t.Errorf("replayed signed POST, hops=%d status=%d", hops.Load(), resp.StatusCode)
+			}
+		})
+	}
+	t.Run("transport", func(t *testing.T) {
+		c := New("http://example.invalid")
+		calls := 0
+		c.HTTP.Transport = livePassRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.GetBody != nil {
+				t.Error("transport can replay bound request")
+			}
+			return nil, errors.New("fhm_transport-canary")
+		})
+		out, err := c.FetchMCPToken(t.Context(), args)
+		if err == nil || out != nil || calls != 1 || strings.Contains(err.Error(), "canary") {
+			t.Error("transport failure retried or leaked")
+		}
+	})
+	for _, name := range []string{"missing-key", "invalid-key", "zero-binding", "invalid-url", "missing-run"} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			defer peer.Close()
+			c := New(peer.URL)
+			bad := args
+			want := "private key"
+			switch name {
+			case "missing-key":
+				bad.PrivateKey = nil
+			case "invalid-key":
+				bad.PrivateKey = priv[:1]
+			case "zero-binding":
+				bad.Binding = &MCPTokenBinding{}
+				want = "empty mcp-token binding"
+			case "invalid-url":
+				c.BaseURL = "http://[canary"
+				want = "cannot build"
+			case "missing-run":
+				bad.RunID = ""
+				want = "run_id"
+			}
+			out, err := c.FetchMCPToken(t.Context(), bad)
+			if calls.Load() != 0 || out != nil || err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "canary") {
+				t.Fatal("missing safe pre-transport refusal")
+			}
+		})
+	}
+}
+
+func TestPlanDefectRunnerBootstrapHeaders(t *testing.T) {
+	t.Setenv("FISHHAWK_API_TOKEN", "fhk_ambient-canary")
+	for _, owned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("owned=%t", owned), func(t *testing.T) {
+			fb := &fakeBackend{}
+			_, pub := makeKey(t, fb)
+			var calls atomic.Int32
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if r.Header.Values("Authorization") != nil || r.Header.Values("Cookie") != nil {
+					t.Error("unexpected ambient authentication")
+				}
+				switch r.URL.Path {
+				case "/v0/runs/example/signing-key":
+					body, _ := io.ReadAll(r.Body)
+					if n != 1 || string(body) != "{}" || r.Header.Get("X-Fishhawk-Signature") != "" {
+						t.Error("unexpected signing-key request")
+					}
+					if owned {
+						w.WriteHeader(403)
+						return
+					}
+					w.WriteHeader(201)
+					_ = json.NewEncoder(w).Encode(fb.issueResponse)
+				case "/v0/runs/example/mcp-token":
+					if n != 2 {
+						t.Error("unexpected mint order")
+					}
+					checkMintPost(t, r, pub, mintSignedBody)
+					w.WriteHeader(201)
+					_, _ = io.WriteString(w, legacyMintResponse)
+				default:
+					t.Error("unexpected bootstrap path")
+				}
+			}))
+			defer peer.Close()
+			c := New(peer.URL)
+			key, err := c.IssueKey(t.Context(), "example", 0)
+			if owned {
+				if err == nil || key != nil || !strings.Contains(err.Error(), "403") || calls.Load() != 1 {
+					t.Error("owned signing-key denial lost")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("local signing key failed")
+			}
+			_, err = c.FetchMCPToken(t.Context(), FetchMCPTokenArgs{RunID: "example", PrivateKey: key.PrivateKey, Binding: NewMCPTokenBinding(mintStageID, "pin", mintBaseSHA)})
+			if err != nil || calls.Load() != 2 {
+				t.Error("local signed bootstrap failed")
+			}
+		})
+	}
+}
+
+// Shared, independently signed ADR-174 vectors. Expand only the fixture's
+// documented ASCII run lengths, never parse/re-encode an expected request.
+type childVectors struct {
+	Legacy      string `json:"legacy_suffix"`
+	Seed        string `json:"seed_hex"`
+	Run         string `json:"run_id"`
+	Stage       string `json:"stage_id"`
+	A           string `json:"attempt_a"`
+	B           string `json:"attempt_b"`
+	C           string `json:"attempt_c"`
+	Head        string `json:"head_sha"`
+	Base        string `json:"base_sha"`
+	Tree        string `json:"tree_sha"`
+	Gzip        []byte `json:"bundle_gzip"`
+	Baseline    []byte `json:"baseline_gzip"`
+	TraceSig    string `json:"trace_signature"`
+	BaseSig     string `json:"baseline_signature"`
+	PromptSig   string `json:"prompt_signature"`
+	BaseReceipt string `json:"baseline_receipt"`
+	Served      string `json:"served_fields"`
+	Cut         string `json:"cut_suffix"`
+	Capability  struct {
+		Fields   string            `json:"prompt_fields"`
+		Path     string            `json:"head_path"`
+		Request  map[string]string `json:"head_request"`
+		Response map[string]string `json:"head_response"`
+		Prompt   map[string]string `json:"prompt_request"`
+	}
+	Body, Branch, Receipt string
+	Reports               map[string]struct{ JSON, Signature string }
+	key                   ed25519.PrivateKey
+}
+
+func childMatrix(t *testing.T) childVectors {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../../testdata/wire/child_pr_handoff.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = regexp.MustCompile(`\{\{x:[0-9]+\}\}`).ReplaceAllFunc(data, func(in []byte) []byte {
+		n, err := strconv.Atoi(string(in[4 : len(in)-2]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Repeat([]byte("x"), n)
+	})
+	var v childVectors
+	if err = json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	seed, err := hex.DecodeString(v.Seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.key = ed25519.NewKeyFromSeed(seed)
+	return v
+}
+
+func (v childVectors) args() ShipPullRequestArgs {
+	return ShipPullRequestArgs{RunID: v.Run, StageID: v.Stage, PrivateKey: v.key, Outcome: "pushed", Branch: v.Branch, HeadSHA: v.Head, BaseSHA: v.Base, FilesChangedCount: 1, PRBody: v.Body, ChildPR: &ChildPRDelivery{Supported: true, StageAttempt: v.A, Body: v.Body}}
+}
+
+func (v childVectors) trace(d *ChildPRDelivery) ShipArgs {
+	return ShipArgs{RunID: v.Run, StageID: v.Stage, PrivateKey: v.key, Variant: "redacted", Bundle: v.Baseline, ChildBundle: v.Gzip, ChildPR: d}
+}
+
+func childClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return &Client{BaseURL: srv.URL, HTTP: srv.Client(), MaxRetries: 1, Backoff: time.Millisecond, TerminalMaxRetries: 1, TerminalBackoff: time.Millisecond, PushReportMaxRetries: 1, PushReportBackoff: time.Millisecond}
+}
+
+func (v childVectors) probe(t *testing.T, w http.ResponseWriter, r *http.Request, attempt string) {
+	t.Helper()
+	if r.Method != "HEAD" || r.URL.RequestURI() != v.Capability.Path || !strings.Contains(r.Header.Get("Cache-Control"), "no-store") {
+		t.Error("wrong probe route or cache policy")
+	}
+	for k, value := range v.Capability.Request {
+		if k == "X-Fishhawk-Stage-Attempt" {
+			value = attempt
+		}
+		if r.Header.Get(k) != value {
+			t.Errorf("probe missing %s", k)
+		}
+	}
+	for k, value := range v.Capability.Response {
+		w.Header().Set(k, value)
+	}
+}
+
+func TestFetchPrompt_DecodesSupportsChildPRBodyStatus(t *testing.T) {
+	v := childMatrix(t)
+	for name, body := range map[string]string{"yes": v.Capability.Fields, "no": `{"supports_child_pr_body_status":false}`, "null": `{"supports_child_pr_body_status":null}`, "old": "{}", "held": v.Served} {
+		t.Run(name, func(t *testing.T) {
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				for k, value := range v.Capability.Prompt {
+					if r.Header.Get(k) != value {
+						t.Error("prompt opt-in missing")
+					}
+				}
+				if r.Header.Get("X-Fishhawk-Signature") != v.PromptSig {
+					t.Error("prompt signature changed")
+				}
+				_, _ = io.WriteString(w, body)
+			})
+			out, err := c.FetchPrompt(t.Context(), FetchPromptArgs{StageID: v.Stage, PrivateKey: v.key})
+			if err != nil || out.SupportsChildPRBodyStatus != (name == "yes" || name == "held") {
+				t.Fatal("support decode", err)
+			}
+			if name == "held" && (out.HeldCommitPRBodyStatus != "truncated" || out.HeldCommitPRBodyRawBytes == nil || *out.HeldCommitPRBodyRawBytes != len(v.Body) || out.StageAttempt != v.B || out.HeldCommitPRBody != v.Body[:8192]) {
+				t.Fatal("held input changed")
+			}
+		})
+	}
+}
+
+func TestShipTrace_ChildPRRetryCapability(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"upgrade", "downgrade", "false", "attempt", "raw", "missing", "version", "duplicate", "denied", "transport", "timeout", "redirect", "postRedirect", "failed", "run", "stage", "variant", "hash", "staleReceipt", "error"} {
+		t.Run(name, func(t *testing.T) {
+			d := v.args().ChildPR
+			args := v.trace(d)
+			probes, posts, hops := 0, 0, 0
+			retry := name == "upgrade" || name == "downgrade"
+			skip := name == "false" || name == "attempt" || name == "raw"
+			switch name {
+			case "false":
+				d.Supported = false
+			case "attempt":
+				d.StageAttempt = ""
+			case "raw":
+				args.Variant = "raw"
+			}
+			candidate := !skip && !slices.Contains([]string{"downgrade", "missing", "version", "duplicate", "denied", "transport", "timeout", "redirect"}, name)
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/other" {
+					hops++
+					w.Header().Set(childPRHeader, "v1")
+					return
+				}
+				if r.Method == "HEAD" {
+					probes++
+					v.probe(t, w, r, v.A)
+					switch name {
+					case "redirect":
+						http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+					case "timeout":
+						<-r.Context().Done()
+					case "transport":
+						panic(http.ErrAbortHandler)
+					case "denied":
+						w.WriteHeader(403)
+					case "duplicate":
+						w.Header().Add(childPRHeader, "v2")
+					case "version":
+						w.Header().Set(childPRHeader, "v2")
+					case "missing":
+						w.Header().Del(childPRHeader)
+					case "downgrade", "upgrade":
+						if (posts == 0) == (name == "upgrade") {
+							w.Header().Del(childPRHeader)
+						}
+					}
+					return
+				}
+				posts++
+				want, sig, receipt := v.Baseline, v.BaseSig, v.BaseReceipt
+				if candidate != (retry && posts == 1) {
+					want, sig, receipt = v.Gzip, v.TraceSig, v.Receipt
+				}
+				b, _ := io.ReadAll(r.Body)
+				if !bytes.Equal(want, b) || r.Header.Get("X-Fishhawk-Signature") != sig || r.ContentLength != int64(len(want)) {
+					t.Error("wrong trace variant, length or signature")
+				}
+				if retry && posts == 1 {
+					w.WriteHeader(503)
+					return
+				}
+				if name == "postRedirect" {
+					http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+					return
+				}
+				if name == "error" {
+					w.WriteHeader(401)
+					return
+				}
+				var response map[string]any
+				_ = json.Unmarshal([]byte(receipt), &response)
+				switch name {
+				case "failed":
+					response["stage_state"] = "failed"
+				case "run":
+					response["run_id"] = v.Stage
+				case "stage":
+					response["stage_id"] = v.Run
+				case "variant":
+					response["variant"] = "raw"
+				case "hash":
+					response["content_hash"] = strings.Repeat("a", 64)
+				}
+				w.WriteHeader(202)
+				_ = json.NewEncoder(w).Encode(response)
+			})
+			if name == "timeout" {
+				c.TerminalEgressBudget = 2 * time.Second
+				c.TerminalEgressReserve = time.Second
+			}
+			_, err := c.ShipTrace(t.Context(), args)
+			if (err != nil) != (name == "error" || name == "postRedirect") {
+				t.Fatalf("unexpected trace error %v", err)
+			}
+			wantPosts := 1
+			if retry {
+				wantPosts++
+			}
+			wantProbes := wantPosts
+			if skip {
+				wantProbes = 0
+			}
+			if probes != wantProbes || posts != wantPosts || hops != 0 {
+				t.Fatalf("probes=%d posts=%d redirects=%d", probes, posts, hops)
+			}
+			if name == "staleReceipt" {
+				d.StageAttempt = v.B
+			}
+			if d.CandidateSent != (candidate && name != "postRedirect" && name != "error") {
+				t.Fatal("wrong accepted variant")
+			}
+			if d.Confirmed(v.Run, v.Stage) != (name == "upgrade") {
+				t.Fatal("incorrect confirmation")
+			}
+		})
+	}
+}
+
+func TestChildPRReceiptPinned(t *testing.T) {
+	v := childMatrix(t)
+	for _, name := range []string{"nil", "run", "stage", "changedTail", "replaceDuringPost", "invalidURL", "baseline", "stale", "refused", "none"} {
+		t.Run(name, func(t *testing.T) {
+			a := v.args()
+			d := a.ChildPR
+			args := v.trace(d)
+			if name == "nil" {
+				if verifiedChildPRReceipt(nil, v.Run, v.Stage, v.A, v.Body, sha256.Sum256(v.Gzip)) != nil {
+					t.Fatal("nil receipt matched")
+				}
+				return
+			}
+			if name == "invalidURL" {
+				if New("://").childSupported(t.Context(), v.Run, v.Stage, d) {
+					t.Fatal("invalid probe URL accepted")
+				}
+				return
+			}
+			if name == "baseline" {
+				args.ChildBundle = nil
+			}
+			if name == "none" {
+				args.ChildPR = nil
+			}
+			probes := 0
+			c := childClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "HEAD" {
+					probes++
+					v.probe(t, w, r, v.A)
+					return
+				}
+
+				w.WriteHeader(202)
+				_, _ = io.WriteString(w, v.Receipt)
+			})
+			if name == "none" && c.childSupported(t.Context(), v.Run, v.Stage, nil) {
+				t.Fatal("nil delivery was supported")
+			}
+			if name == "replaceDuringPost" {
+				c.HTTP.Transport = childSwapTransport{c.HTTP.Transport, d, v.B}
+			}
+			if name == "stale" || name == "refused" {
+				d.CandidateSent = true
+				d.Receipt = &ChildPRReceipt{v.Run, v.Stage, v.A, "", fmt.Sprintf("%x", sha256.Sum256([]byte(v.Body)))}
+				args.ChildBundle = nil
+				if name == "refused" {
+					args.Bundle = nil
+					if _, err := c.ShipTrace(t.Context(), args); err == nil || d.CandidateSent || d.Receipt != nil {
+						t.Fatal("refused upload left stale confirmation")
+					}
+					return
+				}
+			}
+			if _, err := c.ShipTrace(t.Context(), args); err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "run":
+				a.RunID = v.Stage
+			case "stage":
+				a.StageID = v.Run
+			case "changedTail":
+				d.Body += "later"
+			case "baseline", "stale", "none":
+				if probes != 0 || d.CandidateSent {
+					t.Fatal("probed without candidate")
+				}
+			}
+			if d.Confirmed(a.RunID, a.StageID) {
+				t.Fatal("receipt rebound to a different input")
+			}
+			if name == "changedTail" {
+				got := v.childExchange(t, a, false, 0)
+				var m pullRequestChildPushBody
+				if err := json.Unmarshal(got, &m); err != nil || m.PRBodyCopy != "unavailable" || m.PRBodyBundleSHA256 != "" || m.PRBodySHA256 != "" {
+					t.Fatal("same-prefix replacement reused proof")
+				}
+			}
+		})
+	}
+}
+
+type childSwapTransport struct {
+	http.RoundTripper
+	d    *ChildPRDelivery
+	next string
+}
+
+func (c childSwapTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == "POST" {
+		c.d.Body += "later"
+		c.d.StageAttempt = c.next
+	}
+	return c.RoundTripper.RoundTrip(r)
 }

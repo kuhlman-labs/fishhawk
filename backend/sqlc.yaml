@@ -338,3 +338,22 @@ sql:
             go_type:
               type: "uuid.UUID"
               pointer: true
+
+  - engine: "postgresql"
+    queries: "internal/repoidentity/queries.sql"
+    schema: "internal/postgres/migrations"
+    gen:
+      go:
+        package: "repoidentitydb"
+        out: "internal/repoidentity/db"
+        sql_package: "pgx/v5"
+        omit_unused_structs: true
+        emit_pointers_for_null_types: true
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              type: "uuid.UUID"
+              pointer: true

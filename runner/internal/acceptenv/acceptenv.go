@@ -122,11 +122,15 @@ var modelKeys = map[string]struct{}{
 	"GEMINI_API_KEY":          {},
 }
 
+// CodexChatGPTVar is the runner operator's local model access decision (ADR-172).
+const CodexChatGPTVar = "FISHHAWK_ACCEPTANCE_CODEX_CHATGPT"
+
 // deny is the belt-and-suspenders explicit denylist. These keys never
 // appear on the invocation env — not from the base env (the allow-list
 // already drops them) and not via the passthrough channel (refused by
 // name).
 var deny = map[string]struct{}{
+	CodexChatGPTVar:         {},
 	"FISHHAWK_API_TOKEN":    {},
 	"FISHHAWK_GITHUB_TOKEN": {},
 	"FISHHAWK_GITLAB_TOKEN": {},

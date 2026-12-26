@@ -204,11 +204,15 @@ func TestReapStage_CategoryBAcceptedWithItsOwnNextStep(t *testing.T) {
 	if bodyB.Category != "B" {
 		t.Errorf("wire category = %q, want B (an accepted category must reach the backend verbatim)", bodyB.Category)
 	}
-	if outB.StageState != "failed" {
+	if !outB.Transitioned || outB.StageState != "failed" {
 		t.Errorf("stage_state = %q, want failed", outB.StageState)
 	}
 
 	outC, _ := reap(t, "C")
+	if !outC.Transitioned || outC.StageState != "failed" {
+		t.Fatalf("want true/failed: %+v", outC)
+	}
+	checkDispatchText(t, outC.NextStep, "eligible", "handoff error", "Hosted work", "fresh eligible local park", "slot")
 	if outB.NextStep == outC.NextStep {
 		t.Errorf("category B and C returned the SAME next_step (%q); B is not retryable, so its recovery path differs", outB.NextStep)
 	}
@@ -441,6 +445,7 @@ func TestReapStage_RaceStageAdvancedUnderProbeRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("a stage that advanced dispatched -> running under the probe must refuse the reap")
 	}
+	checkDispatchText(t, err.Error(), "fishhawk_get_run_status", "ownership", "quiescent")
 	if !strings.Contains(err.Error(), `"dispatched"`) || !strings.Contains(err.Error(), `"running"`) {
 		t.Errorf("the refusal must name both observed states: %v", err)
 	}
@@ -605,6 +610,7 @@ func TestReapStage_StablePendingRefused(t *testing.T) {
 	if !strings.Contains(err.Error(), `"pending"`) {
 		t.Errorf("refusal must name the observed pending state: %v", err)
 	}
+	checkDispatchText(t, err.Error(), "fresh eligible local park", "without competing work")
 	if !strings.Contains(err.Error(), "fishhawk_dispatch_stage") {
 		t.Errorf("refusal must point at fishhawk_dispatch_stage to move a pending stage: %v", err)
 	}
@@ -754,30 +760,21 @@ func TestReapStage_BackendRefusalSurfaces(t *testing.T) {
 }
 
 // (D) TestReapStage_IdempotentNoOp: the endpoint's already-terminal no-op is
-// mirrored, not turned into an error — a second reap of an already-failed stage
-// is a legitimate operator retry.
+// mirrored. It says nothing about which category, if any, settled the stage.
 func TestReapStage_IdempotentNoOp(t *testing.T) {
-	fb, srv := newFakeBackend(t)
-	runID, stageID := uuid.New(), uuid.New()
-	fb.mu.Lock()
-	fb.reapFailureRespBody = `{"transitioned":false,"stage_state":"failed"}`
-	fb.mu.Unlock()
-	r, _ := reapResolver(t, srv, runnerDead)
-
-	_, out, err := r.reapStage(context.Background(), nil, ReapStageInput{
-		RunID: runID.String(), StageID: stageID.String(),
-	})
-	if err != nil {
-		t.Fatalf("the idempotent no-op must not be an error: %v", err)
-	}
-	if out.Transitioned {
-		t.Error("transitioned = true, want the mirrored false")
-	}
-	if out.StageState != "failed" {
-		t.Errorf("stage_state = %q, want failed", out.StageState)
-	}
-	if out.NextStep == "" || !strings.Contains(out.NextStep, "fishhawk_retry_stage") {
-		t.Errorf("next_step must name fishhawk_retry_stage: %q", out.NextStep)
+	for _, state := range []string{"failed", "succeeded"} {
+		t.Run(state, func(t *testing.T) {
+			out := reapWithBackendBody(t, `{"transitioned":false,"stage_state":"`+state+`"}`, "")
+			if out.Transitioned || out.StageState != state {
+				t.Fatalf("want false/%s, got %+v", state, out)
+			}
+			checkDispatchText(t, out.NextStep, "Refresh", "fishhawk_get_run_status", "slot")
+			for _, bad := range []string{"category C", "category B", "fishhawk_retry_stage", "fix-up"} {
+				if strings.Contains(out.NextStep, bad) {
+					t.Errorf("no-op inferred a disposition: %q", out.NextStep)
+				}
+			}
+		})
 	}
 }
 
@@ -968,7 +965,7 @@ func TestReapStage_PreconditionLostSurfacesToOperator(t *testing.T) {
 	if err == nil {
 		t.Fatal("a lost precondition must surface as a tool error")
 	}
-	for _, want := range []string{"dispatched", "running", "fishhawk_get_run_status"} {
+	for _, want := range []string{"dispatched", "running", "fishhawk_get_run_status", "ownership", "quiescent"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error must name %q: %v", want, err)
 		}
@@ -1317,6 +1314,7 @@ func TestReapStage_RecoveredFixupReapNamesRestoredGate(t *testing.T) {
 			if !out.Transitioned || out.StageState != tc.state {
 				t.Errorf("output = {transitioned:%v stage_state:%q}, want the mirrored {true %q}", out.Transitioned, out.StageState, tc.state)
 			}
+			checkDispatchText(t, out.NextStep, tc.state, "fishhawk_get_gate_view")
 			if out.NextStep != reapStageNextStepHintRecovered {
 				t.Errorf("next_step = %q, want the recovered-gate guidance", out.NextStep)
 			}
@@ -1328,12 +1326,12 @@ func TestReapStage_RecoveredFixupReapNamesRestoredGate(t *testing.T) {
 }
 
 // (D) TestReapStage_FailedReapNextStepUnchanged: a reap that FAILED the stage,
-// and the idempotent no-op, keep the category-derived guidance byte-for-byte.
+// keeps category-specific guidance. A no-op cannot establish a category.
 func TestReapStage_FailedReapNextStepUnchanged(t *testing.T) {
 	cases := []struct{ name, body, category, want string }{
 		{"failed at C", `{"transitioned":true,"stage_state":"failed"}`, "", reapStageNextStepHintC},
 		{"failed at B", `{"transitioned":true,"stage_state":"failed"}`, "B", reapStageNextStepHintB},
-		{"idempotent no-op", `{"transitioned":false,"stage_state":"succeeded"}`, "", reapStageNextStepHintC},
+		{"idempotent no-op", `{"transitioned":false,"stage_state":"succeeded"}`, "", reapStageNextStepNoop},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

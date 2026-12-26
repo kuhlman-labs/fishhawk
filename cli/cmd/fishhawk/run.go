@@ -548,14 +548,9 @@ func runOpen(args []string, stdout, stderr io.Writer) int {
 }
 
 // runRetry implements `fishhawk run retry <stage-id> [--output text|json]`.
-// Takes a STAGE id, not a run id: retry is stage-scoped per
-// docs/MVP_SPEC §6 (only failed stages are retryable, and the
-// retryable failure categories differ). The CLI doesn't try to
-// resolve which stage the user means — they pass the failed stage's
-// id directly. Server-side rejections (non-failed stage,
-// non-retryable failure category) come back as *APIError with the
-// envelope's code (e.g. `retry_not_applicable`); the CLI surfaces
-// the API error message verbatim.
+// The caller supplies the stage ID. The server handles retryable failed
+// stages and operator recovery of eligible succeeded acceptance stages.
+// The CLI surfaces the API's refusal code and message.
 func runRetry(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fishhawk run retry", flag.ContinueOnError)
 	fs.SetOutput(stderr)

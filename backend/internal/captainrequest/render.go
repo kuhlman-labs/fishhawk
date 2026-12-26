@@ -180,14 +180,14 @@ func blockLines(r *Request, o RenderOptions) []line {
 	}
 
 	// 1. Kind word and ID, repository, blocks, attribution (and the stale mark).
-	repoMD, repoTX := repositoryForms(p.Repository)
+	repoMD, repoTX := repositoryForms(headerValue(p.Repository))
 	hMD := glyph + " **" + word + " " + id + "**" + sep + repoMD
 	hTX := glyph + " " + word + " " + id + sep + repoTX
 	if bMD, bTX := blockForms(p.Blocks); bTX != "" {
 		hMD += sep + labelBlocks + bMD
 		hTX += sep + labelBlocks + bTX
 	}
-	subject := r.RaisedBySubject
+	subject := headerValue(r.RaisedBySubject)
 	if subject == "" {
 		hMD += sep + labelFrom + labelUnknownSub
 		hTX += sep + labelFrom + labelUnknownSub
@@ -196,8 +196,9 @@ func blockLines(r *Request, o RenderOptions) []line {
 		hTX += sep + labelFrom + tx(subject)
 	}
 	if p.SeatLabel != "" {
-		hMD += labelSelfDecl + md(p.SeatLabel) + labelSelfDeclZ
-		hTX += labelSelfDecl + tx(p.SeatLabel) + labelSelfDeclZ
+		seat := headerValue(p.SeatLabel)
+		hMD += labelSelfDecl + md(seat) + labelSelfDeclZ
+		hTX += labelSelfDecl + tx(seat) + labelSelfDeclZ
 	}
 	if o.Stale {
 		hMD += sep + labelStale
@@ -237,8 +238,9 @@ func optionsLine(opts []PayloadOption) line {
 		if op.Recommended {
 			key += labelRecommend
 		}
-		mdParts[i] = "**" + key + "**" + labelOptionSep + md(op.Label)
-		txParts[i] = key + labelOptionSep + tx(op.Label)
+		label := segmentValue(op.Label)
+		mdParts[i] = "**" + key + "**" + labelOptionSep + md(label)
+		txParts[i] = key + labelOptionSep + tx(label)
 	}
 	return line{strings.Join(mdParts, sep), strings.Join(txParts, sep)}
 }
@@ -429,6 +431,7 @@ func blockForms(blocks []Block) (string, string) {
 		default:
 			prefix, ref = "", string(b.Kind)+" "+b.Ref
 		}
+		ref = headerValue(ref)
 		mdParts = append(mdParts, prefix+md(ref))
 		txParts = append(txParts, prefix+tx(ref))
 	}
@@ -490,6 +493,17 @@ func codeSpan(s string) string {
 		pad = " "
 	}
 	return fence + pad + s + pad + fence
+}
+
+// Only the writer may separate header segments or decision options, or
+// close the quoted seat label. Substitute before md so the visible escapes
+// survive Markdown punctuation unescaping.
+func segmentValue(s string) string {
+	return strings.ReplaceAll(s, "·", `\u00B7`)
+}
+
+func headerValue(s string) string {
+	return strings.ReplaceAll(segmentValue(s), `"`, `\u0022`)
 }
 
 // md is the markdown value path: neutralize, then backslash-escape every

@@ -239,8 +239,8 @@ func (c *Check) RedVerdict() bool {
 // run would otherwise wait forever. A red verdict is RedVerdict's business, not
 // this predicate's: a failure conclusion is false here.
 //
-// currentHead is Fishhawk's audit-ledger head (auditcomplete precedence), not a
-// forge read. An empty currentHead is unknown and never equals anything, so an
+// Drive supplies the newest eligible report by audit sequence (#5160).
+// An empty currentHead is unknown and never equals anything, so an
 // empty check head cannot match an unknown current head. The drive observer
 // never calls this with an empty head (its headKnown gate skips the call), so
 // the empty-head arm is isolatable only at the predicate itself.
@@ -254,8 +254,8 @@ func (c *Check) CancelledAtHead(currentHead string) bool {
 // anything, so it proves nothing and the result is false. Every
 // non-supersession conclusion (failure, timed_out, nil, ...) is false.
 //
-// currentHead is Fishhawk's audit-ledger head, not forge authority; when the
-// ledger lags the forge, a check at an unrecorded newer head reads as
+// The webhook uses the newest eligible report by sequence, falling back to
+// the PR artifact on a clean miss. A check at an unrecorded newer head reads as
 // superseded. See backend/internal/webhook/README.md for that limit.
 func SupersededByHead(conclusion *string, checkHead, currentHead string) bool {
 	return ConclusionSuperseded(conclusion) && checkHead != "" && currentHead != "" && checkHead != currentHead

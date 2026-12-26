@@ -47,6 +47,12 @@ Inputs:
   - stage_kind — 'plan' or 'implement' to scope the concerns to one stage.
 
 Response (gate_view):
+  - fixup_warning and fixup_routes — run-wide even with stage_kind, repeated
+    on merge_readiness when present. Match routed_by to stage_id and
+    trigger_sequence for actor, delegated rule and original ordered concern_ids.
+    An open addressed_pending row can show a different stored_state. A settled
+    superseded row can carry routing_state without changing its disposition.
+    These observations do not block a write or guarantee the head stays put.
   - open[]                     — open concerns, each with note (full), round,
                                  origin_review_sequence, reviewer_model,
                                  reviewer_role, severity, category, state,
@@ -201,7 +207,7 @@ Response (gate_view):
     overlap, conflict or forge-approval refusals. Never call fishhawk_merge_run
     with a placeholder verdict to probe, because every merge call is a real merge
     attempt.
-    PRE-APPROVAL CHECKLIST. Before you approve the pull request, confirm in this
+    PRE-APPROVAL CHECKLIST. ` + fixupPreApprovalAdvice + `Before you approve the pull request, confirm in this
     view: merge_candidate_verdict.head_sha is the head every piece of evidence is
     bound to and matches the PR head you are about to approve (re-read the PR
     head once acceptance settles — an acceptance scenario commit moves it);
@@ -316,5 +322,5 @@ func (r *runResolver) getGateView(ctx context.Context, _ *mcp.CallToolRequest, i
 	if err != nil {
 		return nil, GetGateViewOutput{}, fmt.Errorf("get gate view: %w", err)
 	}
-	return nil, GetGateViewOutput{GateView: gv}, nil
+	return fixupDisplay(GetGateViewOutput{GateView: gv}, gv.FixupWarning != "")
 }

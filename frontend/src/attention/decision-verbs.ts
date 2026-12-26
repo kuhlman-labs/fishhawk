@@ -19,6 +19,10 @@ export const DECISION_VERBS: Record<AttentionItemKind, readonly string[]> = {
   split_verdict: ['Waive', 'Defer'],
   paged_concern: ['Waive', 'Defer'],
   attend_human_led_campaign: [],
+  clarification: [],
+  scope_completeness: [],
+  deploy_approval: [],
+  review_gate: [],
 };
 
 /*

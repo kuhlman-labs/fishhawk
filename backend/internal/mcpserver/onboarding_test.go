@@ -228,6 +228,7 @@ func TestOnboarding_InstructionsDeliveredOnInitialize(t *testing.T) {
 	if strings.TrimSpace(got) == "" {
 		t.Fatal("InitializeResult().Instructions is empty; want the onboarding guide")
 	}
+	assertAmendmentGuidance(t, got)
 	for _, anchor := range []string{
 		"fishhawk_start_run",
 		"fishhawk_approve_plan",
@@ -442,6 +443,7 @@ func TestOnboarding_RunbookResourceListedAndReadable(t *testing.T) {
 	if strings.TrimSpace(c.Text) == "" {
 		t.Fatal("runbook content is empty")
 	}
+	assertAmendmentGuidance(t, c.Text)
 	// Edge-case anchors the binding conditions require the runbook to carry.
 	for _, anchor := range []string{
 		"runner_kind:local",
@@ -762,6 +764,20 @@ func TestOnboardingInstructions_PointAtGroomingLoop(t *testing.T) {
 	} {
 		if !strings.Contains(lower, strings.ToLower(c.anchor)) {
 			t.Errorf("onboardingInstructions missing %q — the grooming pointer must %s; got:\n%s", c.anchor, c.claim, got)
+		}
+	}
+}
+
+func assertAmendmentGuidance(t *testing.T, text string) {
+	t.Helper()
+	start := strings.Index(text, "Scope decisions interrupt")
+	if start < 0 {
+		t.Fatal("missing scope decision guidance in onboarding.go or runbook.md")
+	}
+	paragraph, _, _ := strings.Cut(text[start:], "\n\n")
+	for _, key := range []string{"fishhawk_await_stage", "fishhawk_await_children", "fishhawk_await_audit", "fishhawk_await_review", "amendment_pending", "fishhawk_decide_scope_amendment", "filing run", "pending_amendment_run_id", "re-arm", "since_sequence", "review stage"} {
+		if !strings.Contains(paragraph, key) {
+			t.Errorf("missing %s from amendment guidance; update onboarding.go, runbook.md, await descriptions, both MCP READMEs, runner README and driving-a-run.md", key)
 		}
 	}
 }

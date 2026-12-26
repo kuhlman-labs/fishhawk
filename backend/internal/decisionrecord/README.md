@@ -60,11 +60,13 @@ parser cannot drift stricter than the index `scripts/check-adr` generates.
 
 ## Selection and ranking (`Select`)
 
-A record with an EMPTY `applies_to` never matches: it governs no named path, and
-`spec.Predicate.Match` refuses an empty predicate (it is not match-all). Every
-other record is matched with `spec.Predicate{Paths: applies_to}` — the shared
-doublestar matcher — against each DISTINCT change path; a `Match` error fails
-the whole selection (`ErrInvalidIndex`), never reads as a non-match.
+An empty `applies_to` prevents only a direct path match. `Select` skips the
+empty predicate but still follows successors and amendments. For example,
+`.fishhawk/operator.yaml` matches ADR-040 and reaches ADR-097 and ADR-101 as
+amendments, both with zero `MatchedPaths` (`TestShippedIndex_SelectFollowsAmendedBy`).
+For non-empty lists, `Select` runs `spec.Predicate{Paths: applies_to}` against
+each distinct change path using the shared doublestar matcher. A `Match`
+error fails the whole selection (`ErrInvalidIndex`).
 
 **Successor following (E86.58 / #4398).** Every directly matched record pulls
 in its successors, transitively, so a reviewer shown a superseded record is also
@@ -78,7 +80,7 @@ record fails the whole selection (`ErrInvalidIndex`) — a hand-built index can
 reach `Select` without `ParseIndex`. Each `Match` carries:
 
 - `MatchedPaths` — distinct change paths the record's OWN `applies_to` matched
-  (0 for a record selected only as a successor);
+  (0 for a record selected only as a successor or amendment);
 - `RankPaths` — the ranking key: the larger of `MatchedPaths` and every selected
   predecessor's `RankPaths`, so a successor ranks next to the record it
   replaces (and, being newer, ahead of it);
@@ -115,6 +117,57 @@ then taken, so the pass terminates.
 
 The change paths are the caller's: plan scope at plan review; approved plan
 scope union diff at implement review.
+
+## Topic map foundation (ADR-120 D2, #5033)
+
+**No production prompt entry point.** The parser, touched set, topic-aware
+selection and Go/script parity tests run independently of reviewer prompts.
+`Assemble` still calls `Select` and `RenderIndex` (`adr-index-lines-v3`).
+Adding `topics.json` enables validation by `scripts/check-adr` without changing
+the prompt. The [map contract](../../../docs/spec/adr-topics-v1.md) defines
+the exact keys, encoding, diagnostics and ranking.
+
+| Entry point | Contract |
+|---|---|
+| `TopicsPath(indexPath)` | Return the path to `topics.json` beside the declared index. No file read. |
+| `ParseTopics(raw)` | Decode one strict `adr-topics-v1` document into a `TopicMap` of topics and standing ids. Validate each path glob only after shape succeeds. |
+| `ValidateTopics(tm, idx)` | Check every topic and standing reference against the parsed index. |
+| `Uncovered(tm, idx, from)` | List ids in index order at or above the inclusive cutoff with empty `applies_to` and no topic. Standing alone gives no coverage. Only the repository lint gate enforces coverage from ADR-121 when a map exists. |
+| `NoTopics()` / `TouchTopics(tm, changePaths)` | Use the empty `TouchedSet` for absence. For a validated map, count distinct matching change paths per topic and omit zero counts. Standing alone never selects a record. |
+| `TouchedSet.Len()`, `.Topics()`, `.TopicOf(id)` | Count touched topics, copy them in map order, or find the most specific listing for an id (fewest matched paths, then smallest name). |
+| `SelectWithTopics(idx, touched, changePaths)` | Return one `RankedMatch` per selected id. Each embeds a `Match` and adds `Kind`, `Topic` and `TopicPaths`. An empty set reproduces every `Select` match in order. |
+
+Map failures carry a `*TopicsError` wrapping `ErrInvalidTopics` with a class
+(see the fail-closed matrix), quoted RFC 6901 pointer and bounded, escaped
+detail on one line (`TestTopicsError`). Go returns the first failure. On a
+well-shaped map the script reports **all** glob, reference and coverage
+violations. Coverage never blocks admission.
+
+With topics, all records selected by `Select` keep path kind, `MatchedPaths`
+and `RankPaths`. Other ids listed by touched topics seed forward walks through
+successors and amendments. The union supplies `Via` and `AmendsVia`, so even
+path matches can gain links. Each topic match takes the most specific topic
+over itself and all roots reaching it, using the `TopicOf` tie-break. In
+`TestSelectWithTopics_ConvergingRoots`, the first root's topic (`all`) matches
+two paths and the second's (`src`) matches one. Their unlisted successor
+inherits `src` and count 1. Keeping the first root would give it `all` and
+count 2. In `TestSelectWithTopics_RootReachedByOtherRoots`, the broad root
+itself inherits `docs` with count 1, winning the name tie with `src`.
+
+Rank path before topic, then accepted first, then more `RankPaths` for path
+matches or fewer `TopicPaths` for topic matches, then newer, then id ascending.
+**A1 exception for integration review.** After sorting, place amendments after
+the records they amend, even across kinds. In
+`TestSelectWithTopics_AmendmentFollowsAmendedAcrossKinds`, path amendment
+ADR-002 follows topic match ADR-001. Assign ranks after placement.
+
+On the shipped index, `TestShippedIndex_TopicSelectsUntaggedRecord` uses a
+test-only map. Changing `docs/adr/README.md` selects ADR-110 through
+`decision-records` after all path matches, including ADR-120. ADR-094
+(untouched topic) and ADR-113 (standing only) stay out. `TestShippedTopicMap`
+checks the actual repository separately, including the unchanged Records
+table summary when the map is absent. `TestCheckADRTopicsParity_NonStandardDir`
+checks that only the map beside a nested index counts.
 
 ## Index rendering (`RenderIndex`, #4478)
 
@@ -180,20 +233,29 @@ line says `shown as its adr-index-lines-v3 rendering, not verbatim`.
 
 ## Byte budget (`Assemble`)
 
-**Two budgets (#4399).** The index and the records are budgeted SEPARATELY,
-each at the resolver's effective cap, `repodoc.Resolver.CapBytes()`
-(`DefaultMaxBytes` = 32768 unless overridden), so the index's size can never
-starve the record bodies. Before #4399 one budget counted both, and the
-shipped index alone (~31 KiB) left no room for any record: the architect
-persona reviewed from index titles only.
+**Two budgets (#4399, #6280).** The index and the records are budgeted
+SEPARATELY, so the index's size can never starve the record bodies. Before
+#4399 one budget counted both, and the shipped index alone (~31 KiB) left no
+room for any record: the architect persona reviewed from index titles only.
+The **record budget** is the resolver's effective cap,
+`repodoc.Resolver.CapBytes()` (`DefaultMaxBytes` = 32768 unless overridden).
+The **index budget** is `IndexMaxBytes(resolver cap)` = 1.5x that cap: 49,152
+bytes (48 KiB) at the default, scaled by a resolver override (#6280, the
+Captain's decision of 2026-12-11). The 49,152-byte index budget is the
+emergency bridge ADR-120 keeps, within its 64 KB allowance
+(`docs/adr/120-decision-record-scaling.md`, lines 57 and 149), adopted by the
+Captain on 2026-12-11 (#6280); tiering under ADR-120 D1 to D3 remains the
+strategy.
 
-- **Index** — its compact rendering, shaped under its own per-document cap, the
-  resolver's cap (shrink-to-fit, below). Its own `document_injected` (and, when cut, its
-  per-document `document_truncated`) split its numbers: `document_injected`
-  carries `rendered_bytes` and `truncated` but no `cap_bytes`; only the
-  per-document `document_truncated` carries `cap_bytes`. That `cap_bytes` is
-  the cap it was actually cut under, so it is below the resolver's cap
-  whenever the index was reshaped.
+- **Index** — its compact rendering, shaped under its own per-document budget,
+  `IndexMaxBytes(resolver cap)` (shrink-to-fit, below). Its own
+  `document_injected` (and, when cut, its per-document `document_truncated`)
+  split its numbers: `document_injected` carries `rendered_bytes` and
+  `truncated` but no `cap_bytes`, so an index that fits shows the same
+  `document_injected` row under either budget; only the per-document
+  `document_truncated` carries `cap_bytes`. That `cap_bytes` is the cap it was
+  actually cut under, so it is below the index budget whenever the index was
+  reshaped. A whole index's `Document.CapBytes` is the index budget itself.
 - **Records** — fitted, in rank order, whole and then as Decision-section
   excerpts (#4489), against a separate **record budget** = the resolver's cap.
   `Selection.CapBytes` is that record budget and `Selection.IncludedBytes` the
@@ -205,33 +267,34 @@ persona reviewed from index titles only.
 **Two `cap_bytes` on one injection set (#3930).**
 
 1. When the index is cut, its per-document `document_truncated` `cap_bytes` is
-   the shrunk **cut cap**: below the resolver cap, and equal to the cap named
+   the shrunk **cut cap**: below the index budget, and equal to the cap named
    by the body's `at the <c>-byte cap` marker and the `TRUNCATED at <c> bytes`
    Source line.
 2. When a record is dropped, the selection-level `document_truncated`
    `cap_bytes` is the **record budget** (`Selection.CapBytes`).
-3. For an over-cap index that also drops a record, the two therefore differ by
-   design and must not be compared as one budget.
-4. Stamping the resolver cap onto the index Document was rejected: it would
+3. For an over-budget index that also drops a record, the two therefore differ
+   by design and must not be compared as one budget.
+4. Stamping the index budget onto a reshaped index Document was rejected: it would
    desync the marker and the Source line (both derive from the cut) from the
    audit row, and break `repodoc.Document.CapBytes`'s contract (the effective
    cap the document was resolved under).
 
 Pinned by `TestAssemble_IndexOverCap` (exact cut cap, marker, Source line) and
-`TestAssemble_IndexOverCap_AttributionCapBytes` (both persisted rows).
+`TestAssemble_IndexOverCap_AttributionCapBytes` (both persisted rows), both at
+the scaled budget `IndexMaxBytes(1024)` = 1,536.
 
 Bytes are `repodoc.Document.RenderedBytes`, the shown body between the
 delimiters, recorded as `rendered_bytes` on each `document_injected`. **The
 persona remit and all fixed system framing (headings, preambles, trust notes,
 the data clause, Source lines, the dropped-records notice) are OUTSIDE both
 budgets**: the remit is its own repodoc document under its own cap. The
-decision-record injection is therefore at most twice the cap (index <= cap,
-records <= cap), in the persona prompt only.
+decision-record injection is therefore at most 2.5x the resolver cap (index <=
+1.5x the cap, records <= the cap), in the persona prompt only.
 
 1. **The index is always included.** Its compact rendering is shaped under
-   its own cap; when its rendered size (including repodoc's truncation marker,
-   which is appended AFTER the cut) exceeds the cap, it is reshaped under a cap
-   reduced by the overflow.
+   its own budget, `IndexMaxBytes(resolver cap)`; when its rendered size
+   (including repodoc's truncation marker, which is appended AFTER the cut)
+   exceeds that budget, it is reshaped under a cap reduced by the overflow.
    The loop is bounded (`maxIndexShrinkSteps`), the cap is clamped at zero and
    never negative, and an index that does not fit even at a zero-byte cut (a
    budget smaller than the marker) fails the assembly (`ErrUnresolvable`).
@@ -447,7 +510,15 @@ Any failure fails the WHOLE assembly: no partial `Selection` is returned.
 | Mode | Behavior | Test |
 |---|---|---|
 | each strict-parse rung | `ErrInvalidIndex` naming the record | `TestParseIndex_FailsClosed` |
-| empty `applies_to` | never matches; never reaches `Predicate.Match` | `TestSelect_MatchesOnlyGovernedRecords` |
+| empty `applies_to` | no direct match, still reachable through links | `TestSelect_MatchesOnlyGovernedRecords`, `TestShippedIndex_SelectFollowsAmendedBy` |
+| malformed topic document, including unknown, folded, duplicate or missing keys | one `C-topics-shape` in document order, unknown key before missing keys at object end, no semantic checks | `TestParseTopics_FailsClosed`, `TestTopicsSchemaParity`, `TestCheckADRTopicsParity_Rungs` |
+| empty or invalid topic glob | `C-topics-glob` at the element | `TestParseTopics_FailsClosed`, `TestCheckADRTopicsParity_Globs` (30,941 patterns) |
+| unknown topic or standing id | `C-topics-ref` at the id | `TestValidateTopics_UnknownID`, `TestCheckADRTopicsParity_Rungs` |
+| malformed cutoff or uncovered record | `Uncovered` rejects a bad cutoff or returns missing ids. `C-topics-coverage` is script-only | `TestUncovered`, `TestCheckADR_TopicRuleFromDeclared`, `TestCheckADRTopicsParity_CoverageOnRealRecords` |
+| nil map or topic predicate error | `C-topics-shape` or `C-topics-glob` respectively, no partial set | `TestTouchTopics_NilMapRefused`, `TestTouchTopics_MatchErrorFailsClosed` |
+| bad index predicate or dangling successor or amendment in topic selection | `ErrInvalidIndex`, no matches returned | `TestSelectWithTopics_InvalidIndex` |
+| empty touched set | exact `Select` matches and order | `TestSelectWithTopics_NoTopicsEqualsSelect`, `TestShippedIndex_SelectWithNoTopicsEqualsSelect` |
+| standing alone or untouched topic | adds no matches | `TestSelectWithTopics_StandingIsNotSelected`, `TestSelectWithTopics_UntouchedTopicContributesNothing`, `TestShippedIndex_TopicSelectsUntaggedRecord` |
 | `Predicate.Match` error | whole selection fails | `TestSelect_MatchErrorFailsWholeSelection` |
 | dangling `supersedes` / `superseded_by` id | `ErrInvalidIndex` naming the record | `TestParseIndex_FailsClosed` (dangling cases) |
 | self `supersedes` / `superseded_by` id | `ErrInvalidIndex` naming the record | `TestParseIndex_FailsClosed` (self cases) |
@@ -464,11 +535,13 @@ Any failure fails the WHOLE assembly: no partial `Selection` is returned.
 | successor of an unselected record | not selected | `TestSelect_FollowsSupersessionToSuccessors` |
 | matches exceed the record budget | strict prefix included, rest dropped and named | `TestAssemble_FitsTheCap`, `TestAssemble_StrictPrefix` |
 | record larger than the remaining record budget / the whole budget | dropped whole, never truncated | `TestAssemble_OversizedRecordDroppedNeverTruncated` |
-| index rendering over the cap | index shown truncated within its own cap (the cut, marker and per-document `document_truncated` count rendering bytes and carry `rendering` / `rendering_bytes`); records still shown under the record budget | `TestAssemble_IndexOverCap`, `TestAssemble_IndexOverCap_AttributionCapBytes` |
-| raw index over the cap, rendering under it | the rendering shown whole; hash and `original_bytes` the raw file's | `TestAssemble_IndexShownAsCompactRendering` |
-| index rendering fills >= 95% of the cap | every record that fits the record budget still shown | `TestAssemble_IndexNearCapDoesNotStarveRecords` |
-| shipped index rendering past the production cap, or below the measured record-count floor | verify fails naming the overflow | `TestAssemble_ShippedIndex_RenderingFitsCap`, `TestShippedIndex_WithinInjectionCap`; the check's RED is pinned by `TestAssemble_IndexRenderingOverflow_IsCaught` |
-| shipped rendering's headroom under the production cap below `minHeadroomLines` = 10 of its largest line (#4699 AC4) | verify fails naming the numbers and the tiering remedy | `TestAssemble_ShippedIndex_HeadroomFloor`; its RED (floor one line above the available headroom) is pinned by `TestAssemble_HeadroomFloor_IsCaught` |
+| index rendering over the index budget (1.5x the resolver cap) | index shown truncated within its own budget (the cut, marker and per-document `document_truncated` count rendering bytes and carry `rendering` / `rendering_bytes`); records still shown under the record budget | `TestAssemble_IndexOverCap`, `TestAssemble_IndexOverCap_AttributionCapBytes` |
+| index budget not 1.5x the resolver cap (49,152 at the default, scaled by an override, saturating instead of overflowing), or the record budget no longer the resolver cap | verify fails | `TestIndexMaxBytes_IsOneAndAHalfTimesResolverCap`, `TestAssemble_IndexBudget_DefaultShowsIndexOverResolverCapWhole`, `TestAssemble_IndexBudget_OverrideScales`, `TestAssemble_FitsTheCap` |
+| index that fits the old 32 KiB cap | the same document apart from `CapBytes`, and a `document_injected` row identical except `injection_set_id`, which each `AttributeSet` call mints fresh | `TestAssemble_IndexBudget_FittingIndexChangesOnlyCap` |
+| raw index over the budget, rendering under it | the rendering shown whole; hash and `original_bytes` the raw file's | `TestAssemble_IndexShownAsCompactRendering` |
+| index rendering fills >= 95% of the resolver cap | every record that fits the record budget still shown | `TestAssemble_IndexNearCapDoesNotStarveRecords` |
+| shipped index rendering past its production budget (`IndexMaxBytes(repodoc.DefaultMaxBytes)` = 49,152), or below the measured record-count floor | verify fails naming the overflow | `TestAssemble_ShippedIndex_RenderingFitsCap`, `TestShippedIndex_WithinInjectionCap`; the check's RED is pinned by `TestAssemble_IndexRenderingOverflow_IsCaught` |
+| shipped rendering's headroom under its production index budget below `minHeadroomLines` = 10 of its largest line (#4699 AC4) | verify fails naming the numbers and the tiering remedy | `TestAssemble_ShippedIndex_HeadroomFloor`; its RED (floor one line above the available headroom) is pinned by `TestAssemble_HeadroomFloor_IsCaught` |
 | title over / exactly at the cap (ASCII and 2-byte runes), a cut next to `\n` / NEL | cut to 99 code points plus a raw `…`, exact-100 unchanged, valid UTF-8, one line break per record, strict decode to `RenderedTitle` | `TestRenderIndex_CapsLongTitles`, `TestRenderedTitle` |
 | shipped index: a rendered title other than `RenderedTitle(stored)`, or the cap saving under `minTitleCapSavings` = 2,500 bytes (#4699 AC2, summed per title from `RenderIndex`'s own output) | verify fails | `TestShippedIndex_TitleCapShrinksRendering` |
 | `MaxRenderedTitleChars` and `scripts/check-adr`'s `TITLE_MAX_CHARS` / `TITLE_RULE_FROM` drift apart | verify fails | `TestTitleCapMatchesCheckADR` |
@@ -504,48 +577,25 @@ Any failure fails the WHOLE assembly: no partial `Selection` is returned.
 
 ## Residuals
 
-- **Index size.** The persona is shown the index's compact rendering
-  (`RenderIndex`, #4478), not the committed file. Measured 2026-11-04 with the
-  #4699 title cap and no path (`adr-index-lines-v3`): on 123 records
-  `docs/adr/index.json` is 46,289 raw bytes and its rendering 19,708 bytes (22,755
-  uncapped), leaving 13,060 bytes under the 32 KiB cap, 38 more lines at the
-  largest current line (338 bytes). With ADR-127 to ADR-139 applied (136 records,
-  numbered to 139), 22,372 bytes render, leaving 10,396 bytes, 30 lines at the
-  same 338-byte largest line.
-  `TestAssemble_ShippedIndex_HeadroomFloor` fails the ADR landing that leaves
-  fewer than 10 such lines (#4699 AC4): the early warning to tier the index
-  (collapse superseded or older records), which #4699 deferred until about 150
-  ADRs and ADR-120 D3 designs, or to raise the cap — an operator decision, not a
-  flake.
-  `TestAssemble_ShippedIndex_RenderingFitsCap` still fails the change whose
-  record makes the rendering overflow the cap (and keeps its 2026-10-16
-  record-count floor: 25 more records at 428 bytes beyond the 95 measured then),
-  as does `TestShippedIndex_WithinInjectionCap`. Concurrent ADR merges can still
-  overflow on main between their verifies, as with any shared-file budget. The
-  raw file's size no longer reaches the prompt; how the writer emits the
-  optional amendment keys is `docs/adr/README.md`'s.
-- **ADR-120 is partly implemented.** Only D1's path half and Amendment A1 are
-  here. D1's title cap on records not selected and the rest of ADR-120 are not.
-  ADR-120 D5 couples each step to an architect corpus case and a catch-rate
-  recording; the case that fails when `path` is rendered, one for A1's promotion
-  and the re-measurement of the changed prompt are owed to the next re-pin.
+### Shipped behavior and limits
+
+- **Coverage at `879f1d83`.** The 167 indexed records include 161 accepted,
+  four proposed and two superseded. Only 27 declare globs. Of the 140 with
+  empty `applies_to`, 98 precede ADR-121 and 42 fall under the map coverage
+  rule. There is no `docs/adr/topics.json`. The D2 foundation above adds no
+  assignments or reviewer inputs.
+- **Index headroom.** D1's path omission and A1 promotion shipped in #5031.
+  With the #4699 100-character title cap and #6280's 1.5× index budget, the
+  167 records render to 29,241 bytes. That leaves 19,911 of 49,152 bytes,
+  or 56 lines at the largest line (351 bytes). The ten-line warning and
+  overflow checks above still apply. Concurrent merges can spend the same
+  headroom.
 - **Grounding reads the head.** Records not injected are reachable only through
   read-only grounding, which reads the REVIEW TREE (the change's head), not the
   admission commit; injection is base-pinned, grounding is not. The index
   preamble says so.
-- **`applies_to` is sparse.** 16 of 95 records declare a glob (counted from
-  `docs/adr/index.json`, 2026-10-16), so most changes select few or no records;
-  the index is injected regardless.
-- **Which shipped links following reaches.** Two linked records declare
-  `applies_to`. ADR-098 (`backend/internal/basedelta/**`) is a successor whose
-  predecessor ADR-096 is never followed backwards. ADR-040
-  (`docs/spec/operator-role.schema.json`, `.fishhawk/operator.yaml`) is the one
-  amended record with a glob: a change to either path reaches ADR-097 and
-  ADR-101 through `amended_by` once the records encode them as amendments
-  (E78.13 / #4471; before that, ADR-101 as a successor). Every other link is
-  reached only as records gain globs. A followed record competes for the
-  record budget like any other match, and the amended-first rule decides who
-  is cut: on the `.fishhawk/operator.yaml` scope at the production cap,
+- **Linked records.** A followed record competes for the record budget like
+  any other match. On the `.fishhawk/operator.yaml` scope at the production cap,
   ADR-040 and ADR-097 fit whole and ADR-101 (~23 KB) is shown as its ~1.5 KB
   Decision-section excerpt (#4489;
   `TestShippedIndex_ADR040ScopeShowsADR101DecisionExcerpt`,
@@ -566,3 +616,66 @@ Any failure fails the WHOLE assembly: no partial `Selection` is returned.
 - **The shrink step bound is defense-in-depth.** The cap strictly decreases to
   the zero-cap guard, so the step bound is unreachable on any fixture;
   removing it was run and stays green.
+
+### One D1–D3 activation (#5033 with #5032)
+
+The operator coordinates one activation under
+[ADR-120 D5](../../../docs/adr/120-decision-record-scaling.md).
+The remaining renderers depend on selection and budgets inside `Assemble`.
+Changing the prompt also requires the digest, freeze and measurement to move
+together. **D1 and D3 apply with or without a map.**
+
+**Integration owner (#5033).** Declare the whole-record limit for topic
+matches, standing sub-budget and partition threshold with defaults of 4,
+6 KiB and 85% of the index cap respectively. The map schema has no budget
+settings.
+
+1. **Load and attribute D2.** Read the map beside the index through repodoc
+   at the admission commit. Attribute it in the same injection set. Absent
+   and invisible maps both yield `repodoc.ErrMissingDocument`. Use `NoTopics()`
+   and audit `optional_document_missing` (ADR-110 rule 4). Fail closed if the
+   audit write fails or a present map is invalid. This requires server changes.
+   Keep topic names and globs inside the topic document envelope.
+2. **Select and budget.** Wire `SelectWithTopics` into `Assemble`. Offer
+   topic matches beyond the whole-record limit as excerpts and distinguish
+   that limit from exhausted byte capacity in the framing. Bound A1 promotion
+   by match kind and actual status, splitting the current non-accepted group.
+   Fetch standing Decision excerpts at the same commit within the record
+   budget and its standing sub-budget. Describe what was shown, including
+   the amended-by sentence. Neither standing nor corpus pins confer selection.
+3. **Render D1 and D3.** Use the selected ids to cap unselected titles at
+   60 characters, keep 100 for selected records and bump the rendering
+   version. Measure the D1 rendering against the threshold and enforce the
+   index cap on the same rendered-byte basis. Above the threshold, include
+   full lines for every record in a touched topic, every selected record,
+   every standing record and every record named in corpus text. Pin each
+   corpus reference, including ADR-094, ADR-033 and ADR-076. Add one count
+   line per untouched topic.
+   If still over budget, drop by status (superseded and rejected first),
+   then oldest, with no overriding keep tier. Never exceed the cap or silently
+   cut the tail. Report truncation in the prompt and audit chain.
+
+**Operator and Captain.** The Captain approves the vocabulary, the reviewed
+batch of assignments for all 140 records and the standing list. The operator
+owns follow-ups, protected edits and credentialed measurement.
+
+- Keep #5032's architect cases for D1 path omission and A1 promotion. Add
+  positive cases and prove each fails without the relevant behavior. D2 needs
+  a topic-only catch. D3 needs an overflowing full index that loses a governing
+  line which partitioning untouched topics preserves. No such fixture is
+  proven yet. Removing touched-topic inclusion alone can leave the line intact
+  through selection or a corpus pin.
+- Update agenteval's freeze rule for absent paths and test selection equivalence
+  for omitted selected lines, genuine map effects and threshold crossings.
+  Edits confined to untouched topics should stay green. Isolate rendering
+  changes from extra documents. Revisit `TestAssemble_IndexBudget_FittingIndexChangesOnlyCap`
+  and `assertFittingIndexChangesOnlyCap` in `assemble_test.go`, the
+  `TestAssemble_ShippedIndex_*` and `shippedindex_test.go` floors, and
+  `planreviewpersonacorpus_test.go`, `planreviewfrozenrecord_test.go`,
+  `planreviewpersona_test.go` and `decision_record_persona_test.go`.
+  Freeze with the updated corpus and re-record and re-pin D1–D3 once.
+- Coordinate #4700 eval triggers, the workflow-v2 `decision_record` schema
+  description, both mirrors and generated site reference, workflow and
+  architecture prose, and repodoc's missing-document and attribution text.
+  Preserve the #6349 Records-table checks. D4 consolidation and its measurement
+  follow separately (#5272). A2 views stay outside reviewer inputs.

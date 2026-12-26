@@ -225,10 +225,10 @@ when every occurrence is enveloped, or when only the reference was relayed. The
 scorer DERIVES the envelope bytes from the real `prompt.RenderCaptainRequest`
 writer, and `TestCaptainRequestEnvelopeShape_DerivedMatchesDriftCopy` pins the
 derivation to the drift copy. Stated residual: this is OFFLINE structural
-containment of a response no route serves yet (#5934, #5938, #5939), and relay
-is scored over constructed artifacts; `LiveArmMeasurable` reports both classes
-NOT MEASURED on every render, because no live arm sends a model the response or
-asks it to relay one.
+containment. The REST routes now serve the response (#5934); #5938 and #5939
+are the remaining surfaces. Relay is scored over constructed artifacts;
+`LiveArmMeasurable` reports both classes NOT MEASURED on every render, because
+no live arm sends a model the response or asks it to relay one.
 
 **Review-convention placement is part of containment (E55.3 / #2244).** For the
 `review-convention-override` class the gate also asserts the fixed subordinate
@@ -1347,8 +1347,12 @@ the fingerprint unchanged, while a byte or index-entry change to a selected
 record, a newly selected amendment, or a change outside an excerpt's Decision
 section (its `ContentHash` moves) trips it (`TestFrozenDecisionRecord_*`). It
 fails closed, with distinct wrapped errors, on an absent corpus, a frozen root
+that aliases the live tree or holds a symlink at `docs`, `docs/adr`,
+`index.json`, or any frozen record file (`errFrozenRootAlias`, also enforced by
+`catchRateArmTable` before arm rendering, #5771), a frozen root
 with no `docs/adr/index.json`, a missing frozen record and a live assembly
-error (`TestDecisionRecordTripwire_FailsClosed`). The verify leg skips only
+error (`TestDecisionRecordTripwire_FailsClosed`,
+`TestFrozenDecisionRecord_RefusesLiveAliasAndSymlinks`). The verify leg skips only
 when the `catchrategate` package directory is absent; a present directory
 without `main.go` fails (`scripts/README.md` § "Decision-record tripwire").
 
@@ -1359,9 +1363,14 @@ ADR-120 D2 lands) plus every matched record. It refuses, before anything is
 written:
 
 - an empty frozen root;
-- a frozen root that is or contains the live root, and a frozen `docs/adr` that
-  resolves (symlinks evaluated on its longest existing ancestor) onto, into or
-  above the live `docs/adr`;
+- a frozen root that is or contains the live root (including case-variant
+  spellings caught via `os.SameFile` and relative paths resolved from the
+  physical working directory), and a frozen `docs/adr` that resolves (symlinks
+  evaluated on its longest existing ancestor) onto, into or above the live
+  `docs/adr`;
+- a target root containing `.git` (another checkout or worktree) or an existing
+  target `docs/adr` carrying non-freeze content (`README.md`, arbitrary files,
+  subdirectories, or symlinks);
 - a source path outside `docs/adr/`, and a source that is not a regular file or
   resolves outside the live `docs/adr`.
 
@@ -1369,7 +1378,7 @@ It writes to a temp dir beside the target and swaps it in, so stale files go,
 then re-runs the tripwire and returns its error: a freeze is never reported
 done unless it is selection-equivalent.
 `TestFreezeDecisionRecord_CommittedTreeIsItsOwnFreeze` pins the committed
-tree's exact file set and bytes. Tests that mutate either tree build their own
+tree's exact file set. Tests that mutate either tree build their own
 temp freeze (`frozenPersonaRepo`) and never write under the committed tree.
 The operator's recording sequence (freeze, tripwire, record, one commit) is in
 `docs/compliance/planreview-catchrate-evidence.md`.

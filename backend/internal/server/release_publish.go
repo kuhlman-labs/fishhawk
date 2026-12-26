@@ -15,6 +15,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
 // CategoryReleasePublished is the audit category the publish endpoint appends
@@ -147,17 +148,25 @@ type releasePublishResponse struct {
 // asset's reported sha256 digest to equal that hash, so an asset left holding
 // other notes (or reporting no digest) is rewritten.
 //
-// Auth mirrors handleReleaseNotesPersist exactly: anonymous → 401; an
-// authenticated bearer token additionally requires write:runs → 403; a cookie
-// session (empty TokenID) is not scope-gated. A new endpoint, so no existing
-// token is tightened (auth-change impact inventory empty). No App permission
-// change: the Releases REST endpoints are covered by the App's existing
-// contents:write grant (ADR-051 accepted-condition 3, confirmed on #1588).
+// Auth (#5676): anonymous → 401; run-bound (`mcp:run:`) subjects → 403
+// run_token_forbidden even with write:runs; an authenticated bearer token
+// additionally requires write:runs → 403; a cookie session (empty TokenID) is
+// not scope-gated. The supplied run_id is loaded and checked against the
+// caller's workspace account via enforceAccount(memberWrite), and the supplied
+// artifact_id (and optional stage_id) must belong to that run. No App
+// permission change: the Releases REST endpoints are covered by the App's
+// existing contents:write grant (ADR-051 accepted-condition 3, confirmed on
+// #1588).
 func (s *Server) handleReleasePublish(w http.ResponseWriter, r *http.Request) {
 	id := IdentityFrom(r.Context())
 	if id.IsAnonymous() {
 		s.writeError(w, r, http.StatusUnauthorized, "authentication_required",
 			"an authenticated token is required", nil)
+		return
+	}
+	if isRunBoundSubject(id.Subject) {
+		s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
+			"run-bound agent tokens cannot publish releases", nil)
 		return
 	}
 	if id.TokenID != "" && !hasScope(id, "write:runs") {
@@ -216,7 +225,48 @@ func (s *Server) handleReleasePublish(w http.ResponseWriter, r *http.Request) {
 		stageID = &parsed
 	}
 
-	// Load the persisted release_notes artifact and decode its markdown.
+	// Bind run_id to the caller's workspace account (#5676) before reading
+	// artifacts or touching GitHub.
+	runRow, err := s.cfg.RunRepo.GetRun(r.Context(), runID)
+	if err != nil {
+		if errors.Is(err, run.ErrNotFound) {
+			s.writeError(w, r, http.StatusNotFound, "run_not_found",
+				"no run with that id",
+				map[string]any{"run_id": runID.String()})
+			return
+		}
+		s.writeError(w, r, http.StatusInternalServerError, "release_publish_failed",
+			"load run failed",
+			map[string]any{"error": err.Error(), "run_id": runID.String()})
+		return
+	}
+	if !s.enforceAccount(w, r, memberWrite, runRow) {
+		return
+	}
+	if stageID != nil {
+		stageRow, err := s.cfg.RunRepo.GetStage(r.Context(), *stageID)
+		if err != nil {
+			if errors.Is(err, run.ErrNotFound) {
+				s.writeError(w, r, http.StatusNotFound, "stage_not_found",
+					"no stage with that id",
+					map[string]any{"stage_id": stageID.String()})
+				return
+			}
+			s.writeError(w, r, http.StatusInternalServerError, "release_publish_failed",
+				"load stage failed",
+				map[string]any{"error": err.Error(), "stage_id": stageID.String()})
+			return
+		}
+		if stageRow == nil || stageRow.RunID != runID {
+			s.writeError(w, r, http.StatusNotFound, "stage_not_found",
+				"stage does not belong to the supplied run",
+				map[string]any{"stage_id": stageID.String(), "run_id": runID.String()})
+			return
+		}
+	}
+
+	// Load the persisted release_notes artifact, verify it belongs to runID
+	// (#5676), and decode its markdown.
 	art, err := s.cfg.ArtifactRepo.Get(r.Context(), artifactID)
 	if err != nil {
 		if errors.Is(err, artifact.ErrNotFound) {
@@ -228,6 +278,25 @@ func (s *Server) handleReleasePublish(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusInternalServerError, "release_publish_failed",
 			"load release_notes artifact failed",
 			map[string]any{"error": err.Error(), "artifact_id": artifactID.String()})
+		return
+	}
+	artStage, err := s.cfg.RunRepo.GetStage(r.Context(), art.StageID)
+	if err != nil {
+		if errors.Is(err, run.ErrNotFound) {
+			s.writeError(w, r, http.StatusConflict, "artifact_run_mismatch",
+				"artifact does not belong to the supplied run",
+				map[string]any{"artifact_id": artifactID.String(), "run_id": runID.String()})
+			return
+		}
+		s.writeError(w, r, http.StatusInternalServerError, "release_publish_failed",
+			"load artifact stage failed",
+			map[string]any{"error": err.Error(), "artifact_id": artifactID.String()})
+		return
+	}
+	if artStage == nil || artStage.RunID != runID {
+		s.writeError(w, r, http.StatusConflict, "artifact_run_mismatch",
+			"artifact does not belong to the supplied run",
+			map[string]any{"artifact_id": artifactID.String(), "run_id": runID.String()})
 		return
 	}
 	if art.Kind != artifact.KindReleaseNotes {
@@ -468,14 +537,15 @@ func (s *Server) releasePublisher() releasePublisher {
 }
 
 // releasePublishConfigured writes a 503 and returns false when a dependency the
-// publish handler needs (artifact repo, audit repo, or a GitHub publisher) is
-// nil — the nil-dependency fail-closed posture the sibling handlers share. Runs
-// AFTER the auth ladder so an anonymous caller on an unconfigured server still
-// gets 401 rather than leaking configuration state.
+// publish handler needs (run repo, artifact repo, audit repo, or a GitHub
+// publisher) is nil — the nil-dependency fail-closed posture the sibling
+// handlers share. Runs AFTER the auth ladder so an anonymous or run-bound
+// caller on an unconfigured server still gets 401/403 rather than leaking
+// configuration state.
 func (s *Server) releasePublishConfigured(w http.ResponseWriter, r *http.Request) bool {
-	if s.cfg.ArtifactRepo == nil || s.cfg.AuditRepo == nil || s.releasePublisher() == nil {
+	if s.cfg.RunRepo == nil || s.cfg.ArtifactRepo == nil || s.cfg.AuditRepo == nil || s.releasePublisher() == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "release_publish_unconfigured",
-			"release-publish endpoint requires artifact + audit repositories and a configured GitHub client", nil)
+			"release-publish endpoint requires run, artifact, and audit repositories and a configured GitHub client", nil)
 		return false
 	}
 	return true

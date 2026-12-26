@@ -87,6 +87,9 @@ type stageConcurrencyPromotedPayload struct {
 	NewPosition int    `json:"new_position"`
 	Reason      string `json:"reason"`
 	Actor       string `json:"actor"`
+	// watchActFields is set only for a watch act (watch_promotion.go):
+	// seat_id, seat_generation, passed and notice_runs. nil omits them.
+	*watchActFields
 }
 
 // parsePromoteBody is parseReasonBody with the promote verbs' missing-reason
@@ -166,6 +169,21 @@ func (s *Server) parseReasonBody(w http.ResponseWriter, r *http.Request, missing
 // controls' tier). A delegated operator-agent token IS admitted, unlike
 // review_rerun.go: this is an operational ordering control like dispatch and
 // retry, not an approval, and the audit row records the actor and actor_kind.
+//
+// The officer of the watch (a watch seat holding promotion, #6019) runs the
+// watch arm (watch_promotion.go) before the store: 401 watch_seat_invalid,
+// 403 watch_grant_not_held, 404 stage_not_found (another account), 403
+// watch_repository_mismatch (another repository: this route's binding is
+// payload), 403 watch_promotion_not_granted (a held verify pass) or 503
+// watch_promotion_unverifiable. Then the store's promote under the seat's
+// WithLiveSeat lock with an in-transaction Guard: 403
+// watch_promotion_crosses_repository, 403
+// watch_promotion_past_human_promotion (a passed waiter whose latest
+// promotion is non-agent, other than the ADR-094 A7 head-of-line row, or is
+// unrecorded), 403 watch_promotion_not_granted (re-checked under the locks),
+// 503 watch_promotion_unverifiable, 401 watch_seat_retired. On a host-scoped
+// binding group the watch's response and act row withhold limit, positions
+// and holders.
 func (s *Server) handlePromoteQueuedStage(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Concurrency == nil || s.cfg.RunRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, promoteCodeUnconfigured,
@@ -201,8 +219,32 @@ func (s *Server) handlePromoteQueuedStage(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	p, auditSeq, err := s.promoteQueuedStageRecorded(r.Context(), stageID, reason, actorKindForSubject(id.Subject), id.Subject)
+	wp, ok := s.watchPromotionArm(w, r, id)
+	if !ok {
+		return
+	}
+	var (
+		p        concurrency.Promotion
+		auditSeq int64
+	)
+	if wp == nil {
+		p, auditSeq, err = s.promoteQueuedStageRecorded(r.Context(), stageID, reason, actorKindForSubject(id.Subject), id.Subject)
+	} else {
+		if !s.watchStagePrecheck(w, r, id, wp, stageID) {
+			return
+		}
+		err = s.watchPromotionCommit(r.Context(), wp, func(ctx context.Context, tx pgx.Tx) error {
+			var perr error
+			// Tx: one connection, the seat transaction (T2).
+			p, auditSeq, perr = s.promoteQueuedStageCore(ctx, concurrency.PromoteRequest{StageID: stageID, Guard: s.watchStageGuard(wp, stageID), Tx: tx},
+				reason, actorKindForSubject(id.Subject), id.Subject, wp)
+			return perr
+		})
+	}
 	if err != nil {
+		if wp != nil && s.writeWatchPromotionError(w, r, id, wp, err) {
+			return
+		}
 		s.writePromoteError(w, r, stageID, err)
 		return
 	}
@@ -219,6 +261,12 @@ func (s *Server) handlePromoteQueuedStage(w http.ResponseWriter, r *http.Request
 	if p.Changed {
 		resp.AuditSequence = &auditSeq
 	}
+	if wp != nil {
+		watchWithholdPromoteCounts(&resp)
+		if p.Changed && wp.act != nil {
+			s.startWatchActNoticeDelivery(r.Context(), wp.act)
+		}
+	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
@@ -234,8 +282,21 @@ func (s *Server) handlePromoteQueuedStage(w http.ResponseWriter, r *http.Request
 // names the row and is meaningful only when p.Changed (a default-mode stage
 // already first is a no-op: nothing appended).
 func (s *Server) promoteQueuedStageRecorded(ctx context.Context, stageID uuid.UUID, reason string, actorKind audit.ActorKind, subject string, placement ...concurrency.PromotePlacement) (p concurrency.Promotion, auditSeq int64, err error) {
+	req := concurrency.PromoteRequest{StageID: stageID}
+	if len(placement) > 0 {
+		req.Placement = placement[0]
+	}
+	return s.promoteQueuedStageCore(ctx, req, reason, actorKind, subject, nil)
+}
+
+// promoteQueuedStageCore runs req (its Record is set here) and appends the
+// stage_concurrency_promoted row inside the promotion. wp is non-nil only for
+// a watch act: the row then carries the Guard's watchActFields (a watch act
+// never commits without them), withholds a host-scoped binding group's
+// counts (approval condition T3), and is captured on wp.act for delivery.
+func (s *Server) promoteQueuedStageCore(ctx context.Context, req concurrency.PromoteRequest, reason string, actorKind audit.ActorKind, subject string, wp *watchPromotion) (p concurrency.Promotion, auditSeq int64, err error) {
 	record := func(ctx context.Context, tx pgx.Tx, p concurrency.Promotion) error {
-		raw, err := json.Marshal(stageConcurrencyPromotedPayload{
+		payload := stageConcurrencyPromotedPayload{
 			StageID:     p.StageID.String(),
 			RunID:       p.RunID.String(),
 			Group:       p.GroupKey,
@@ -244,7 +305,17 @@ func (s *Server) promoteQueuedStageRecorded(ctx context.Context, stageID uuid.UU
 			NewPosition: p.NewPosition,
 			Reason:      reason,
 			Actor:       subject,
-		})
+		}
+		if wp != nil {
+			if wp.fields == nil {
+				return errors.New("watch promotion: the guard did not record the act's notice obligations")
+			}
+			payload.watchActFields = wp.fields
+			if watchHostScopedGroup(p.GroupKey, "") {
+				payload.Limit, payload.OldPosition, payload.NewPosition = 0, 0, 0
+			}
+		}
+		raw, err := json.Marshal(payload)
 		if err != nil {
 			return fmt.Errorf("marshal %s payload: %w", CategoryStageConcurrencyPromoted, err)
 		}
@@ -262,12 +333,12 @@ func (s *Server) promoteQueuedStageRecorded(ctx context.Context, stageID uuid.UU
 			return fmt.Errorf("append %s: %w", CategoryStageConcurrencyPromoted, err)
 		}
 		auditSeq = entry.Sequence
+		if wp != nil {
+			wp.act = entry
+		}
 		return nil
 	}
-	req := concurrency.PromoteRequest{StageID: stageID, Record: record}
-	if len(placement) > 0 {
-		req.Placement = placement[0]
-	}
+	req.Record = record
 	p, err = s.cfg.Concurrency.Promote(ctx, req)
 	return p, auditSeq, err
 }

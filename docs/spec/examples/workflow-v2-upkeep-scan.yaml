@@ -7,29 +7,15 @@
 # cli/cmd/fishhawk read THESE bytes from disk, so a schema-invalid or drifted
 # file fails those tests rather than only a manual check-jsonschema run.
 #
-# NOT RUNNABLE YET. This workflow declares a stage that produces an
-# upkeep_report. The ingest route exists (#3921): it binds an uploaded
-# upkeep_report to this stage's `produces: upkeep_report` declaration, and the
-# plan-path guard refuses a plan or grooming_report from it. The scan prompt
-# exists too (#3922): this stage is served the upkeep scan prompt with the
-# server-gathered pin-drift and flake facts. Two pieces are still missing:
+# RUNNING THE SCAN. Register upkeep_scan in .fishhawk/workflows.yaml to run it
+# on demand. For weekly scheduled runs, start fishhawkd with --enable-scheduler
+# and include the repository in --scheduler-repos. With --scheduler-runner-kind
+# local, a scheduled run waits at awaiting_host_dispatch until a host dispatches
+# the scan stage.
 #
-#   #3923  recording the captain's per-finding dispositions on the report.
-#   #3924  the `file` stage that applies the approved findings as issues.
-#
-# DO NOT register this workflow in .fishhawk/workflows.yaml until they land.
-# Declaring it here (an example under docs/spec/examples/) starts nothing: the
-# scheduler is opt-in (--enable-scheduler) and reads only the registered spec.
-#
-# WHAT IT DOES. The `scan` stage is a `plan`-typed PROPOSE stage (ADR-067 §2:
-# the v0 stage-type names are retained but general). It emits an upkeep_report —
-# recorded-run flake, toolchain-pin drift, deprecation and dependency-advisory
-# findings to file — instead of a plan, and a captain approves it. The `file` stage then applies
-# the approved findings by filing them as issues. No stage declares the
-# pull_request artifact, so this workflow produces NO diff; at major >= 2 an
-# absent produces list reads as "produces no diff", and a post-hoc diff
-# constraint (max_files_changed, forbidden_paths, ...) on any stage here would
-# be refused at parse time.
+# The single plan-typed scan stage emits an upkeep_report. The captain reviews
+# the findings and records per-finding dispositions. On gate approval the server
+# files the approved findings as issues. The workflow produces no code diff.
 #
 # NO CHARTER. WorkflowRequiresCharter keys on the grooming_report artifact
 # only. An upkeep scan ranks nothing against a vision document, so
@@ -63,7 +49,7 @@ workflows:
       Scan for repository upkeep work — recorded-run flakes, toolchain-pin
       drift, deprecations and dependency vulnerability advisories (govulncheck
       reachability, pnpm audit) — propose it as an upkeep report, gate the
-      report on a human approval, then file the approved findings as issues.
+      report on a human approval, and let the server file the approved findings.
       Produces no code diff at any stage.
     auto_advance: true
 
@@ -98,13 +84,3 @@ workflows:
             approvals:
               count: 1
               not: [author, agent]
-
-      # APPLY. An `implement`-typed stage files the approved findings as issues
-      # — tracker writes, not source edits. It declares no produces, so it
-      # produces no diff and opens no pull request.
-      - id: file
-        type: implement
-        executor:
-          agent: claude-code
-          timeout: 30m
-        needs: [scan]

@@ -374,8 +374,9 @@ func (s *Server) appendClarificationAnswered(ctx context.Context, p audit.ChainA
 // in a clarification_request. Used to validate operator answers and to
 // render them into the binding-conditions blob.
 type parkedQuestion struct {
-	ID       string
-	Question string
+	ID                 string
+	Question           string
+	RecommendedDefault string
 }
 
 // loadParkedQuestions returns the questions from the newest
@@ -398,8 +399,9 @@ func (s *Server) loadParkedQuestions(ctx context.Context, runID uuid.UUID) ([]pa
 	var entryPayload struct {
 		ClarificationRequest struct {
 			Questions []struct {
-				ID       string `json:"id"`
-				Question string `json:"question"`
+				ID                 string `json:"id"`
+				Question           string `json:"question"`
+				RecommendedDefault string `json:"recommended_default"`
 			} `json:"questions"`
 		} `json:"clarification_request"`
 	}
@@ -408,7 +410,7 @@ func (s *Server) loadParkedQuestions(ctx context.Context, runID uuid.UUID) ([]pa
 	}
 	out := make([]parkedQuestion, 0, len(entryPayload.ClarificationRequest.Questions))
 	for _, q := range entryPayload.ClarificationRequest.Questions {
-		out = append(out, parkedQuestion{ID: q.ID, Question: q.Question})
+		out = append(out, parkedQuestion(q))
 	}
 	return out, nil
 }

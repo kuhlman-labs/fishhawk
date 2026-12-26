@@ -146,9 +146,9 @@ flake — it fails with the exact refresh command.
 
 ## Account-ownership authorization (ADR-057 / E44.5, #1829)
 
-Handler authorization is tenant-scoped through ONE centralized middleware layer
-(`middleware.go`), applied at route registration (`handlers.go`) — never
-scattered per-handler. `Identity.AccountID` is the caller's tenant workspace
+Run authorization uses the shared account policy in `middleware.go`. The route
+wrappers in `handlers.go` apply it before calling the handler when they can
+resolve the run. `Identity.AccountID` is the caller's tenant workspace
 account, populated on every auth path in `bearerAuth`: the cookie path from the
 session row's `account_id` (#1827); the api_token bearer path from the resolved
 token's `AccountID` (selected by `apitoken` `GetTokenByHash`); the `mcp:run`
@@ -171,14 +171,96 @@ found, load error) the wrapper **falls through** to the handler unchanged, so
 each visible in `handlers.go`'s route table (the tier of every write route
 encodes the operator's admin-vs-member founder decision, reviewable there):
 `readAccess` (GET run/stage/gate views — ownership only), `memberWrite`
-(operator-decision writes + the runner `ship-*` uploads), `adminWrite`
+(operator decisions, runner `ship-*` uploads and plan defect reports), `adminWrite`
 (destructive/admin sub-actions, 13 routes: cancel, recover, redrive, revive,
 reset-branch, rebase-branch, reviews/reconcile, reviews/rerun, reap-failure, signing-key,
 deployment rollback, installation-token, mcp-token).
 
+**MCP token issuance (#6408).** Fall-through leaves ownership undecided.
+`handleIssueMCPToken` always reapplies `enforceAccount(adminWrite)` to the
+row it loads for scope selection and issuance. Even a successful wrapper
+lookup could have seen a different owner. A missing row returns `404
+run_not_found`. A failed, nil or wrong-ID result returns `500 internal_error`. Only a
+successfully resolved untenanted row permits a signed local request without
+an account. Cookie sessions can require a second role lookup and a role
+lookup failure returns `503 service_unavailable`. After authorization, every
+caller must still sign the exact body with the run key. Account denial stops
+before signature verification, stage reads, issuance and `mcp_token_issued`.
+
+**Binding an implement grant (ADR-165 D1).** Both `signing-key` and
+`mcp-token` use `adminWrite`. A matching bearer still needs the run key
+at mint. A cookie write also needs CSRF, a bound account and admin where
+configured. Runner bootstrap adds no operator or session identity. OIDC
+verification at key issuance, where configured, is independent. Restrict
+access to local key issuance when OIDC is off.
+
+`X-Fishhawk-Signature` is the hex Ed25519 signature over SHA-256 of the
+exact body (0–4,096 bytes). Decode only those verified bytes. Zero bytes,
+`{}` or an object without reporting keys requests ordinary scopes. Any
+reporting key requires a single closed object with exactly three unique
+strings, a nonzero `stage_id` UUID, the nonblank prompt `stage_attempt`
+matched byte for byte, and a 40-hex `base_sha` stored lowercase. This is
+the runner-reported prepared HEAD. Key possession cannot attest a checkout
+or distinguish processes. Deny malformed tuples before stage selection.
+
+One ordered snapshot selects the first dispatched/running stage. Ordinary
+grants may use the first nonterminal stage if none executes. Every mint
+carries `mcp:read`, with `write:retries` on spec opt-in, `write:messages`
+only on plan/review and `write:scope-amendments` on implement. Only a
+fresh matching tuple for an executing implement on a running run adds
+`write:plan-defects`. No pending fallback, backfill, OAuth scope or MCP
+tool rule grants it. Bound issuance rechecks owner (including NULL),
+ordered membership and dispatch under lock. Refuse a stale tuple with
+409 and an unavailable stage snapshot with 503. A successful mint returns
+the plaintext once. Audit failure cannot undo it. Use `error_ref` matching
+`X-Request-ID` for 5xx diagnostics.
+
+The runner can independently sign one empty fallback within budget. An
+ordinary credential retains progress and applicable amendment access.
+400/409 retire the binding. Transient failures permit the same tuple only
+at scheduled refresh. A legacy 201 proves no reporting grant. Failed
+initial minting leaves no bearer. Failed refresh retains the old value
+with backoff. Acceptance receives no credential.
+
+**Using the grant.** `POST /v0/runs/{run_id}/plan-defects` repeats
+`memberWrite` on the actual URL run after the wrapper. Before any body
+read, require the `fhm_` bearer header, exact `mcp:run:<run_id>` subject,
+nonzero token ID, matching active stored row, exact grant in both scope
+sets and a valid binding to the current implement dispatch. Operator and
+session authority cannot substitute. Recheck the same pins and expiry in
+the append transaction. Never transfer authority to a successor attempt.
+
+The [v0 contract](../../../../docs/api/v0.md#implement-plan-defects)
+defines the closed report, inclusive 65,536 wire bytes and 12,000 UTF-8
+bytes per decoded string value before redaction. Prove the same approved
+generation, eligible votes and effective targets before and under lock.
+An inherited plan must stay in the same repository and exact account.
+Use only pinned inputs in the proof. Ambiguity gives 409. The
+[store contract](../../run/README.md#transaction-and-query-ownership)
+covers locking and the atomic sanitized chain entry and metadata index.
+One commit occupies the run/stage across retries, failed children or
+fix-ups, remints and lost responses until D2. On 422 ask an authorized
+operator to check the chain. There is no closure action.
+
+Treat even scrubbed evidence as untrusted data. Never execute it or send
+it to an implement prompt, crew, notifier or issue activity. Both ordinary
+audit feeds withhold the entire `plan_defect` row before pagination from
+run subjects, watch seats and readers without audit access, even on explicit
+search. On entitled response copies contain the report as labelled,
+escaped single-line JSON in `untrusted_report` (or mark it unavailable)
+**before** lineage projection. Keep hidden references concealed. Only
+authorized complete chain and JSON export reads preserve the stored bytes.
+
+**Rollout.** Apply 0134, deploy protected readers everywhere, then enable
+the writer and finally the runner. Retain reader protection while historical
+reports exist. The operator's deployment dry run of `fishhawkd token migrate`
+inventories unrevoked `api_tokens` excluding `mcp:%` subjects, with profile
+exclusions from promotion. It cannot measure `mcp_tokens` or confer
+reporting. Existing `fhm_` credentials keep their ordinary access.
+
 **`enforceAccount` — two checks.** (1) OWNERSHIP (all tiers): a tenanted run
 (`AccountID != ""`) whose account disagrees with the caller's → `403
-account_forbidden`; an untenanted run (`AccountID == ""`, every row today) is
+account_forbidden`; an untenanted run (`AccountID == ""`) is
 allowed — the NULL-allow window #1830 closes once every row is populated. (2)
 COOKIE ROLE-BOUNDING (write tiers only, resolved OAuth cookie only:
 `SessionID != "" && TokenID == ""`): an empty `AccountID` on a write → `403
@@ -366,14 +448,21 @@ A non-empty `approvals.members` list is an exact-match approver allow-list (`ide
 
 **Two enforcement seams.**
 
-- **Pre-Submit (`checkApprovalPredicates`).** After the escalation resolution and the #2374 `ferr` handling, the members leg runs BEFORE the delegated/agent forge skip and before any forge call. The run row is read ONCE by a direct `s.cfg.RunRepo.GetRun` in the function's own body (shared with the forge leg); a failure is the retryable `503 forge_unavailable` `reason: run_row_unreadable` with `predicate: members` — never a guessed github forge. Unlisted → `403 approver_predicate_unmet` (`details.predicate: members`, `members`, `members_principal`, `subject`, `escalated`, `result`, `next_actions`) plus an `approval_predicate_rejected` audit row whose snapshot carries `members` / `members_principal` / `members_listed: false`; no approval row. Listed and no forge predicate (or a delegated/agent submission) → returns `(&predicateResolution{MembersPrincipal, MembersListed:&true}, true)` BEFORE `resolvePredicates`; otherwise the forge leg runs and its satisfied resolution carries the same two fields. A listed delegated submission is ADMITTED (row recorded) and never COUNTED — the #1709 agent floor in `eligibleApprover` is untouched.
+- **Pre-Submit (`checkApprovalPredicates`).** After escalation resolution and #2374 fetch-error handling, one direct `s.cfg.RunRepo.GetRun` supplies the forge and repository for both checks. A failed read on a members gate yields retryable `503 forge_unavailable` with `reason: run_row_unreadable` and `predicate: members`. The first `evaluateApprover` call checks only members on `approvalPrincipal`, before the delegated/agent skip or any forge read. The handler records the listing and classifies a bound credential. It refuses an unlisted principal first with `403 approver_predicate_unmet` (`details.predicate: members`, `members`, `members_principal`, `subject`, `escalated`, `result`, `next_actions`) and an `approval_predicate_rejected` snapshot with `members_listed: false`. No approval row is written. For listed principals the handler applies ADR-123's credential rule below. It returns the members resolution immediately for delegated/agent submissions or absent forge predicates. A delegated approval is recorded and never counted.
+
+  **Forge predicates.** Where required, `checkApprovalPredicates` calls `evaluateApprover` with only the predicate leg on the submitting subject. This can be the only call on a gate without members. It preserves the outcome, failing predicate and resolution from `resolvePredicates`. The handler copies the principal, listing and credential from any members check into that resolution for both submission and rejection snapshots. Neither stage call requests ratification eligibility. Stage author separation and quorum rules stay in place.
+
 - **Count time (`approveStageAs`).** The distinct eligible subjects pass through `filterListedSubjects` before the escalated forge re-validation, so a row that reached the table without the pre-Submit leg (the in-process campaign auto-driver, or a row recorded before deploy) cannot count. The forge comes from a direct `GetRun` in `approveStageAs`' own body; a failure sets `gateUnreachable` (fail toward NOT advancing). `predicate_snapshot.members` (+ `members_principal` / `members_listed` when the handler resolved them) is additive and `omitempty`.
 
-**The credential leg (#4633; ADR-123, #4750, RATIFIED 2026-10-27).** `identity.SubjectListed` admits any `github:`/`gitlab:` subject, and a static API token (`fishhawkd token issue`, or a child token from `POST /v0/tokens`) carries whatever subject its minter wrote, so the members leg also checks the credential. Inside the members leg, `credentialBound := principal == subject`: the principal IS the presenting credential's own subject for a direct submission and a delegated human-kind one (#2381 remap), and is NOT for a delegated agent-kind one (principal = the seated captain), which is therefore not credential-evaluated. When bound, `approvalCredentialKind(IdentityFrom(ctx))` (`approval_credential.go`, a thin adapter) passes the fields `bearerAuth` and the cookie path set to `identity.CredentialKind`, the ONE classifier (ADR-123 D1) — `SessionID` without `TokenID` → `session`; `OAuthAudience` → `oauth_as`; no `TokenID` → `unknown`; an `mcp:run:` subject → `mcp_run`; else the token's `auth_method` (`oauth` / `static` / empty → `unrecorded` / other → `unknown`) — and `identity.ForgeVerifiedCredential` (the one allow-list: `session`, `oauth`, `oauth_as`) decides. A LISTED principal on a non-verified kind is refused `403 approver_predicate_unmet` with `details.reason: credential_not_forge_verified`, `details.credential_kind`, `details.forge_verified_kinds` and the usual members fields; the `approval_predicate_rejected` snapshot records `members_listed: true` and `members_credential`; no approval row. The kind is threaded on `predicateResolution.MembersCredential` — copied into the forge resolution when a forge predicate also runs — so an admitted approval's `approval_submitted` snapshot and a forge-predicate rejection's snapshot record `members_credential` too (omitempty). **Surfaces covered:** every approval-row gate (plan, deploy, approval-row review, grooming/upkeep/comms) — all reach `checkApprovalPredicates` through `POST /v0/stages/{stage_id}/approvals`, which the MCP approve tools call. **Forge-verified by construction:** the merge-settled review gate (`merge_members.go`) checks forge-read identities, not a credential. **Residual:** the count-time half (`approveStageAs`, `filterListedSubjects`) does not re-check the credential, so an approval that reached the table without the pre-Submit leg (the in-process campaign auto-driver, or a row recorded before deploy) counts on its subject alone. The impact inventory `fishhawkd approver-members` carries the same credential leg (`backend/cmd/fishhawkd/README.md`).
+**The credential leg (#4633; ADR-123, #4750, RATIFIED 2026-10-27).** `identity.SubjectListed` matches a listed `github:` or `gitlab:` subject by spelling, and a static API token (`fishhawkd token issue`, or a child token from `POST /v0/tokens`) carries whatever subject its minter wrote, so the members leg also checks the credential. Inside the members leg, `credentialBound := principal == subject`: the principal IS the presenting credential's own subject for a direct submission and a delegated human-kind one (#2381 remap), and is NOT for a delegated agent-kind one (principal = the seated captain), which is therefore not credential-evaluated. When bound, `approvalCredentialKind(IdentityFrom(ctx))` (`approval_credential.go`, a thin adapter) passes the fields `bearerAuth` and the cookie path set to `identity.CredentialKind`, the ONE classifier (ADR-123 D1) — `SessionID` without `TokenID` → `session`; `OAuthAudience` → `oauth_as`; no `TokenID` → `unknown`; an `mcp:run:` subject → `mcp_run`; else the token's `auth_method` (`oauth` / `static` / empty → `unrecorded` / other → `unknown`) — and `identity.ForgeVerifiedCredential` (the one allow-list: `session`, `oauth`, `oauth_as`) decides. A LISTED principal on a non-verified kind is refused `403 approver_predicate_unmet` with `details.reason: credential_not_forge_verified`, `details.credential_kind`, `details.forge_verified_kinds` and the usual members fields; the `approval_predicate_rejected` snapshot records `members_listed: true` and `members_credential`; no approval row. The kind is threaded on `predicateResolution.MembersCredential` — copied into the forge resolution when a forge predicate also runs — so an admitted approval's `approval_submitted` snapshot and a forge-predicate rejection's snapshot record `members_credential` too (omitempty). **Surfaces covered:** every approval-row gate (plan, deploy, approval-row review, grooming/upkeep/comms) — all reach `checkApprovalPredicates` through `POST /v0/stages/{stage_id}/approvals`, which the MCP approve tools call. **Forge-verified by construction:** the merge-settled review gate (`merge_members.go`) checks forge-read identities, not a credential. **Residual:** the count-time half (`approveStageAs`, `filterListedSubjects`) does not re-check the credential, so an approval that reached the table without the pre-Submit leg (the in-process campaign auto-driver, or a row recorded before deploy) counts on its subject alone. The impact inventory `fishhawkd approver-members` carries the same credential leg (`backend/cmd/fishhawkd/README.md`).
 
 **Escalations cannot widen it.** `escalatedApprovals.members` is a fresh copy of the BASELINE list only; `spec.ComposedRequirements` has no members field and the schema gives an escalation's `require.approvals` no `members` key (`TestParseRefusesEscalationMembers`). Narrowing would need a schema key (out of scope).
 
 **Merge-settled review gates (`merge_members.go`, E39.17 / #4132).** A review gate that settles on PR merge records no approval row; it resolves through `resolveReviewStageOnMerge` (`pullrequest_review_events.go`), whose three callers — the GitHub `pull_request` webhook, the merge-status poll `ResolveReviewFromPollState` (GitHub and, through `forge.Get`, GitLab) and the GitLab merge-request webhook (`webhook_gitlab.go`) — share ONE seam, `mergeSettledMembersAdmit`, called in the merged arm after the ADR-036 `checkImplementReviewSettled` hold and before `writePRMergedAudit`. Rungs: a terminal review stage admits; `approvalsForRun(target, …)` (`quorum.go`, the pure spec walk `fetchApprovalsForStage` now delegates to) — `errNoCachedWorkflowSpec` or a typed `stageTypeNotInWorkflowError` (`stageTypeMissing`) admits with no forge call, any other error holds `members_unevaluable`; nil/empty `members` admits with no forge call; the merger is read from the forge through the merge-observation ladder (`resolveObservationTarget` + `prStateReaderFor` + `mergeObservationScope`, `forge.PullRequest.MergedBy`), falling back to `meta.actorLogin` only when the forge yields none AND `meta.actorKind` is user; on GitHub the approver leg lists reviews (`approvingReviewers`, the latest-per-reviewer fold of `latestReviewVerdict`); each identity is qualified with `identity.CanonicalMember` and matched by `listedIdentity` → `identity.SubjectListed`. A hold returns false and appends `merge_settle_members_refused` (reason `members_unevaluable` \| `identity_unavailable` \| `no_listed_identity`), deduplicated on `(stage_id, fingerprint)`; a list error appends anyway, an append error still holds. INTERNAL: not in `issuecomment` `activityCategories`. Approval condition C1: the merged arm reads the review stage through `findReviewStageStrict`, and a stage-list read ERROR holds the merge (no `pr_merged`, no no-review-stage tail, no supersede sweep) instead of being read as "no review stage". Counterfactual vehicles: the call site forced false → `TestResolveReviewStageOnMerge_MembersWebhookUnlistedHeld` / `TestGitLabMergeRequest_MembersUnlistedMergerHeld` settle; `listedIdentity` admitting any non-empty id → `TestMergeSettledMembers_Verdicts` rows 09/14/25/30; dropping `COMMENTED` from the fold skip → row 11; deleting `|| stageTypeMissing(err)` → row 04 (secondary, pgtest: `TestMergeCandidateQueue_MergeOnSpecWithoutReviewStageAppendsNoMembersRefusal`); `merger = pr.MergedBy` → `""` → rows 08/24 and `TestGitLabMergeRequest_MembersPollResolvesFromForgeMerger`; restoring the nil-on-error stage lookup → `TestResolveReviewStageOnMerge_StageLookupFailureHoldsMerge`; dropping the dedup scan → `TestMergeSettledMembers_AuditDedup`. Also not yet members-aware: the captain seating predicate fold, the delegation preview, and the permission-drift extraction.
+
+**Evaluator evidence (#4635).** `TestEvaluateApprover_GateParity` checks the evaluator against a hand-written call table. Three tests pin the handler's choice of calls. `TestApproverGateCharacterization` checks HTTP responses, persisted rows, audit snapshots and forge reads. `TestEvaluateApprover_Forwarding` records repo, group and subject directly and through the handler. T7 (`TestSubmitApproval_Members_DelegatedAgentKindUsesCaptain`) distinguishes the seated Captain as principal from the presenting agent subject. Reversing refusals gives an unlisted static caller a credential reason. Selecting eligibility on the second call rejects the bare `octocat` permission case.
+
+The run-free evaluator's optional eligibility leg refuses agents and requires a qualified login on the selected forge. When author exclusion applies, an unresolved author makes evaluation unavailable. Ratification remains disabled. The future caller (#6358) must verify immutable host and user continuity across login changes and apply ADR-169 items 1–3 outside this login comparison. It supplies all legs, the unraised declaration and the verified issue opener as author. Admission says nothing about how the credential was presented, so #6358 must separately require a forge-verified OAuth credential (ADR-113 D2(a), ADR-123) before counting it.
 
 **Counterfactual vehicles** (`approval_members_test.go`, `approval_members_pg_test.go`): the members-leg condition forced false → T1/T13 (200 + a row); `filterListedSubjects` returning its input → T11 advances (T1 stays green — the arms are isolated); `approvalPrincipal` returning the synthetic subject → T5 refused; a delegated early return before the leg → T6 records a row; the captain branch returning `""` → T7's seated arm refused (vacant arm green); qualifying the subject → T4 (`TestSubmitApproval_Members_NonForgeSubjectUnlisted`) + `TestSubjectListed` admit; `effectiveApprovals` dropping members → T8/T1 admit; a github fallback on either run-row read failure → T10 200 / T12 advances (both assert the `callerScopedGetRunFailRepo` fault `Fired() >= 1`). Credential leg (#4633, `approval_members_test.go`, `approval_credential_test.go`, `approval_credential_pg_test.go`, `identity/credential_test.go`): the credential guard forced false → `TestSubmitApproval_Members_StaticCredentialRefused` / `…UnrecordedCredentialRefused` / `…UnknownAuthMethodRefused` / `…NoCredentialRefused`, `…DelegatedHumanStaticRefused` and `TestApprovalCredential_PostgresCrossBoundary` admit (200 + a row); `ForgeVerifiedCredential`'s default returning true → `TestForgeVerifiedCredential`; an empty or static `auth_method` mapped to the device flow → `TestApprovalCredentialKind` + the matching members test; `credentialBound` narrowed with `&& !delegated` → `…DelegatedHumanStaticRefused`; dropping the `MembersCredential` copy into the forge resolution → `TestSubmitApproval_Members_WithForgePredicateRecordsCredential`.
 
@@ -843,9 +932,11 @@ each inner REST call still enforces its own predicate. An unmapped name fails
 CLOSED.
 
 **The `fhm_` interaction is the sharpest hazard.** A run-bound MCP token
-(subject `mcp:run:<uuid>`, minted by `handleIssueMCPToken`) carries only
+(subject `mcp:run:<uuid>`, minted by `handleIssueMCPToken`) carries
 `mcp:read`, plus `write:retries` when the stage's spec sets
-`executor.agent_self_retry`, plus `write:scope-amendments` on implement stages.
+`executor.agent_self_retry`. Plan and review can receive `write:messages`.
+Implement receives `write:scope-amendments` and, only with an executing
+attempt binding, REST-only `write:plan-defects`.
 An entry demanding an operator-vocabulary scope for a tool the in-run agent
 calls would break the agent loop with no compile error — mapping
 `fishhawk_retry_stage` to `write:stages` alone would refuse a self-retrying
@@ -855,7 +946,7 @@ rather than by scope (`gateview.go`, `product_report.go`).
 `TestMCPToolScopeTable_RunBoundAgentLoopIntact` pins it.
 
 `TestMCPToolScopeTable_VocabularyIsNotParallel` additionally pins every `anyOf`
-member to `oauthas.SupportedScopes`, the three run-bound `fhm_` scopes, or an
+member to `oauthas.SupportedScopes`, the four tool-facing `fhm_` scopes, or an
 existing named constant, so no parallel MCP-only scope language can appear.
 
 The verdict is computed ONCE at `New()` from the immutable `Config` and stored

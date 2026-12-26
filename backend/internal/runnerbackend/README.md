@@ -44,7 +44,7 @@ type Backend interface {
 `Resolver.Resolve(ctx, r) Backend` ports the former `orchestrator.runLockedLocal` decision:
 
 - **Resolved lock is authoritative**: `r.RunnerKind` → its registry backend (a resolved `gitlab_ci` run now routes to the `GitLabCI` backend). An **unknown** resolved kind — one not in the registry — falls to the trigger (github_actions) backend, today's fire-through.
-- **Un-resolved top-level run** → github_actions (legacy first-dispatch auto-resolve, #1346 decision-1).
+- **Unresolved top-level run** → github_actions. A successful host admission confirms local routing before returning to the spawner, so subsequent retries park even if the first attempt exits before trace upload (#6145).
 - **Un-resolved decomposed child** (`DecomposedFrom != nil`, minted `runner_kind`-UNRESOLVED with the parent's kind copied):
   - inherited kind **not** local → github_actions (fires unchanged);
   - inherited **local** kind → consult the parent via `GetRun`:

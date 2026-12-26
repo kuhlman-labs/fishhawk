@@ -1,6 +1,7 @@
 package forge_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -114,6 +115,26 @@ func TestErrUnsupportedIdentity(t *testing.T) {
 		if errors.Is(other, forge.ErrUnsupported) {
 			t.Errorf("ErrUnsupported collides with %v; it must be a distinct value", other)
 		}
+	}
+}
+
+func TestRepoRef_StringIgnoresIDAndHost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ref  forge.RepoRef
+		wire string
+	}{
+		{"legacy", forge.RepoRef{Owner: "Org", Name: "Repo"}, `{"Owner":"Org","Name":"Repo"}`},
+		{"identity", githubclient.RepoRef{Owner: "Org", Name: "Repo", ID: "202", Host: "forge.example:8443"}, `{"Owner":"Org","Name":"Repo","ID":"202","Host":"forge.example:8443"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.ref.String(); got != "Org/Repo" {
+				t.Fatalf("name=%q; update forge and githubclient READMEs and ADR-105 D1", got)
+			}
+			if b, err := json.Marshal(tc.ref); err != nil || string(b) != tc.wire {
+				t.Fatalf("wire=%s err=%v; check forge/README.md and githubclient/README.md", b, err)
+			}
+		})
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -289,9 +290,12 @@ func TestRunMirror_DispatchHoldDecodes(t *testing.T) {
 // on a decomposed parent through the real client and the real POST handler
 // (Postgres audit chain); the host dispatcher's consumer (fetchRunDriveView)
 // reads the child through the real GET /v0/runs/{id} handler and the real
-// client decode, and the dispatcher refuses run_dispatch_held (inherited,
-// naming the parent) with no spawn and the stage still parked. After the
-// clear, the same evaluation is no longer refused for the hold.
+// client decode, and the dispatcher refuses run_dispatch_held (inherited)
+// with no spawn and the stage still parked. The GET names the parent (it is
+// visible to this caller), but the recorded refusal detail names neither the
+// parent nor the reason (E116.46 / #6198, D78 condition 1: the heartbeat
+// re-serves it to readers who may not see the ancestor). After the clear, the
+// same evaluation is no longer refused for the hold.
 func TestRunDispatchHold_RealServerRefusesDispatcher(t *testing.T) {
 	f := newE2ESlotFixture(t)
 	root := t.TempDir()
@@ -345,8 +349,11 @@ func TestRunDispatchHold_RealServerRefusesDispatcher(t *testing.T) {
 		return hostDispatchLineageLock{}
 	}
 	o := d.evaluate(f.ctx, child.ID)
-	if o.Spawned || o.Refusal != hdRefuseRunDispatchHeld || o.StageID != st.ID.String() || !strings.Contains(o.Detail, parent.ID.String()) {
-		t.Fatalf("held child = %+v; want run_dispatch_held on stage %s naming parent %s", o, st.ID, parent.ID)
+	if o.Spawned || o.Refusal != hdRefuseRunDispatchHeld || o.StageID != st.ID.String() {
+		t.Fatalf("held child = %+v; want run_dispatch_held on stage %s", o, st.ID)
+	}
+	if strings.Contains(o.Detail, parent.ID.String()) || strings.Contains(o.Detail, "hold wave 2 until wave 1 merges") {
+		t.Fatalf("held child detail %q names the parent %s or the hold reason; an inherited hold's detail names neither", o.Detail, parent.ID)
 	}
 	if sp.n() != 0 || gate.admits != 0 {
 		t.Fatalf("held child: spawns=%d admits=%d; want 0, 0", sp.n(), gate.admits)
@@ -1011,5 +1018,179 @@ func TestRunDispatchHold_RealServerExpiryAndRenew(t *testing.T) {
 	view, err := f.r.fetchRunDriveView(f.ctx, held.ID)
 	if err != nil || view.DispatchHold == nil || view.DispatchHold.ExpiresAt == nil || !view.DispatchHold.ExpiresAt.Equal(*renewed.DispatchHold.ExpiresAt) {
 		t.Fatalf("GET hold = %+v, %v; want the renewed expires_at %v", view.DispatchHold, err, renewed.DispatchHold.ExpiresAt)
+	}
+}
+
+// dhRedactedJSON is the backend's redacted inherited-hold shape (E116.46 /
+// #6198): held and inherited, nothing that names the ancestor.
+const dhRedactedJSON = `{"held":true,"inherited":true}`
+
+// dhKeys decodes raw into its top-level key set.
+func dhKeys(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	return m
+}
+
+// dhAssertRedacted fails unless raw is exactly {"held":true,"inherited":true}.
+func dhAssertRedacted(t *testing.T, what string, raw []byte) {
+	t.Helper()
+	m := dhKeys(t, raw)
+	if len(m) != 2 || m["held"] != true || m["inherited"] != true {
+		t.Fatalf("%s re-encoded as %s; want exactly %s", what, raw, dhRedactedJSON)
+	}
+}
+
+// TestRunMirror_DispatchHoldRedactedDecodes (E116.46 / #6198): the redacted
+// shape decodes through every mirror that carries a dispatch hold (Run,
+// campaignItemAwaiting, the verb result and the watch run), reads redacted(),
+// and re-encodes as exactly the two keys, never with zero-valued identity
+// fields.
+func TestRunMirror_DispatchHoldRedactedDecodes(t *testing.T) {
+	var run Run
+	if err := json.Unmarshal([]byte(`{"id":"r","state":"running","dispatch_hold":`+dhRedactedJSON+`}`), &run); err != nil {
+		t.Fatal(err)
+	}
+	var blk campaignItemAwaiting
+	if err := json.Unmarshal([]byte(`{"kind":"human","reason":"dispatch_held","run_id":"r","next_step":"x","dispatch_hold":`+dhRedactedJSON+`}`), &blk); err != nil {
+		t.Fatal(err)
+	}
+	var res runDispatchHoldResult
+	if err := json.Unmarshal([]byte(`{"run_id":"r","action":"clear","changed":false,"dispatch_hold":`+dhRedactedJSON+`}`), &res); err != nil {
+		t.Fatal(err)
+	}
+	var wr watchStatusRun
+	if err := json.Unmarshal([]byte(`{"id":"r","dispatch_hold":`+dhRedactedJSON+`}`), &wr); err != nil {
+		t.Fatal(err)
+	}
+	for name, h := range map[string]*RunDispatchHold{"run": run.DispatchHold, "awaiting": blk.DispatchHold, "verb": res.DispatchHold, "watch run": wr.DispatchHold} {
+		if h == nil || !h.redacted() || !h.Inherited || h.HeldRunID != "" {
+			t.Fatalf("%s decoded hold = %+v; want the redacted shape", name, h)
+		}
+		raw, err := json.Marshal(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dhAssertRedacted(t, name, raw)
+	}
+	// Re-encoded inside its parent, too (the value receiver applies).
+	raw, _ := json.Marshal(res)
+	if got := dhKeys(t, raw)["dispatch_hold"].(map[string]any); len(got) != 2 {
+		t.Fatalf("verb result re-encoded dispatch_hold %v; want two keys", got)
+	}
+	// Stray populated fields never leak past the redacted branch.
+	stray := RunDispatchHold{Held: true, Inherited: true, Reason: "SECRET", HeldBy: "github:hidden-holder", AuditSequence: 9}
+	raw, _ = json.Marshal(stray)
+	dhAssertRedacted(t, "stray-populated redacted hold", raw)
+}
+
+// TestRunMirror_DispatchHoldVisibleShapeUnchanged: the FULL shape, including
+// a run-bound reader's blanked visible inherited hold (reason "" and
+// held_by ""), re-encodes byte-identically to what the backend sent: the
+// omitempty tags that let the schema admit the redacted shape never drop a
+// visible key.
+func TestRunMirror_DispatchHoldVisibleShapeUnchanged(t *testing.T) {
+	for name, in := range map[string]string{
+		"blanked visible inherited": `{"held_run_id":"11111111-1111-1111-1111-111111111111","inherited":true,"reason":"","held_by":"","held_at":"2026-11-22T10:00:00Z","audit_sequence":17}`,
+		"full":                      `{"held_run_id":"11111111-1111-1111-1111-111111111111","inherited":false,"reason":"wave gate","held_by":"github:op","held_at":"2026-11-22T10:00:00Z","audit_sequence":17,"until_merged":[{"ref":"#7","run_id":"22222222-2222-2222-2222-222222222222","pr_number":7,"state":"pending"}]}`,
+		"zero sequence":             `{"held_run_id":"11111111-1111-1111-1111-111111111111","inherited":false,"reason":"","held_by":"","held_at":"0001-01-01T00:00:00Z","audit_sequence":0}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var h RunDispatchHold
+			if err := json.Unmarshal([]byte(in), &h); err != nil {
+				t.Fatal(err)
+			}
+			if h.redacted() {
+				t.Fatalf("full shape %s reads redacted", in)
+			}
+			raw, err := json.Marshal(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(raw) != in {
+				t.Fatalf("re-encoded\n %s\nwant\n %s", raw, in)
+			}
+		})
+	}
+}
+
+// TestRunMirror_DispatchHoldOutputSchemaBothShapes: the output schema the MCP
+// SDK infers (jsonschema.For, which marks every non-omitempty field
+// required and closes the object) admits the redacted shape, the blanked
+// visible shape and the full shape, standalone and inside the verb's output.
+func TestRunMirror_DispatchHoldOutputSchemaBothShapes(t *testing.T) {
+	schema, err := jsonschema.For[RunDispatchHold](nil)
+	if err != nil {
+		t.Fatalf("infer RunDispatchHold schema: %v", err)
+	}
+	rs, err := schema.Resolve(nil)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	out, err := jsonschema.For[HoldDispatchOutput](nil)
+	if err != nil {
+		t.Fatalf("infer HoldDispatchOutput schema: %v", err)
+	}
+	ors, err := out.Resolve(nil)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	for name, in := range map[string]string{
+		"redacted":        dhRedactedJSON,
+		"blanked visible": `{"held_run_id":"11111111-1111-1111-1111-111111111111","inherited":true,"reason":"","held_by":"","held_at":"2026-11-22T10:00:00Z","audit_sequence":17}`,
+		"full":            `{"held_run_id":"11111111-1111-1111-1111-111111111111","inherited":false,"reason":"wave gate","held_by":"github:op","held_at":"2026-11-22T10:00:00Z","audit_sequence":17}`,
+	} {
+		var h RunDispatchHold
+		if err := json.Unmarshal([]byte(in), &h); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(h)
+		var inst map[string]any
+		_ = json.Unmarshal(raw, &inst)
+		if err := rs.Validate(inst); err != nil {
+			t.Errorf("%s hold %s fails the inferred schema: %v", name, raw, err)
+		}
+		raw, _ = json.Marshal(HoldDispatchOutput{RunID: "r", Action: "clear", DispatchHold: &h, NextStep: "x"})
+		inst = nil
+		_ = json.Unmarshal(raw, &inst)
+		if err := ors.Validate(inst); err != nil {
+			t.Errorf("%s hold inside HoldDispatchOutput %s fails the inferred schema: %v", name, raw, err)
+		}
+	}
+}
+
+// TestHoldDispatchNextStep_RedactedInherited: every holdDispatchNextStep arm
+// that would name the held run or its audit sequence renders the
+// inherited-hold wording for the redacted shape, never "ancestor run " with
+// an empty id or "audit sequence 0".
+func TestHoldDispatchNextStep_RedactedInherited(t *testing.T) {
+	red := &RunDispatchHold{Held: true, Inherited: true}
+	cases := map[string]HoldDispatchOutput{
+		"clear no-op":     {RunID: "child", Action: holdDispatchActionClear, DispatchHold: red},
+		"clear changed":   {RunID: "child", Action: holdDispatchActionClear, Changed: true, AuditSequence: 12, DispatchHold: red},
+		"renew not taken": {RunID: "child", Action: holdDispatchActionRenew, DispatchHold: red},
+	}
+	for name, out := range cases {
+		t.Run(name, func(t *testing.T) {
+			next := holdDispatchNextStep(out)
+			for _, want := range []string{"outside your visibility", "not named", "caller who can see it", "fishhawk_hold_dispatch action clear"} {
+				if !strings.Contains(next, want) {
+					t.Errorf("next_step %q lacks %q", next, want)
+				}
+			}
+			for _, bad := range []string{"ancestor run  ", "held_run_id ", "audit sequence 0", "run_id  action"} {
+				if strings.Contains(next, bad) {
+					t.Errorf("next_step %q contains %q", next, bad)
+				}
+			}
+		})
+	}
+	// A visible inherited hold keeps today's wording naming the ancestor.
+	vis := holdDispatchNextStep(HoldDispatchOutput{RunID: "child", Action: holdDispatchActionClear, DispatchHold: &RunDispatchHold{HeldRunID: "parent", Inherited: true, AuditSequence: 3}})
+	if !strings.Contains(vis, "ancestor run parent") || strings.Contains(vis, "outside your visibility") {
+		t.Errorf("visible inherited next_step %q; want today's wording naming the ancestor", vis)
 	}
 }

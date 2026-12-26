@@ -24,10 +24,10 @@
 // The run row's exactly-once guarantee is the (idempotency_key, repo) unique
 // index behind POST /v0/runs' Idempotency-Key replay, which a restarted
 // process (with an empty mark) reaches and which answers already_started — but
-// only when the replayed run is a scheduled run of the same workflow. A run an
-// ordinary POST /v0/runs minted under the window's key is a squat, answered
-// as a refusal (scheduled_key_occupied) carrying the occupant's run_id, never
-// as an already_started skip.
+// only when the replayed start is a scheduled run of the same workflow.
+// Other start replays yield scheduled_key_occupied with the occupant's
+// run_id. A recovery holding the key yields HTTP 409 idempotency_key_conflict
+// without a run_id, even if it inherited the same trigger and workflow.
 //
 // The package never imports backend/internal/server: the RunStarter,
 // SpecSource and AuditAppender seams are defined HERE and bound by serve.go
@@ -68,12 +68,9 @@ const (
 	// matched: a restart, or a second instance, already started this window).
 	// A key held by any other run is a refusal, not a skip.
 	CategoryScheduledRunSkipped = "scheduled_run_skipped"
-	// CategoryScheduledRunRefused records a due window whose start was
-	// refused by an admission control (e.g. budget_exhausted, the applies_to
-	// or charter gates) or because the window's Idempotency-Key is occupied by
-	// a run that is not a scheduled run of this workflow
-	// (scheduled_key_occupied), carrying the refusal's code, message and
-	// status — and, for the occupied key, the occupant's run_id.
+	// CategoryScheduledRunRefused records the code, message and status of
+	// an admission refusal or key conflict. Only scheduled_key_occupied
+	// carries a run_id. The handler's idempotency_key_conflict omits it.
 	CategoryScheduledRunRefused = "scheduled_run_refused"
 )
 

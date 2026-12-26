@@ -63,3 +63,12 @@ Day 5 — **met**.
 
 ---
 Parent epic: #15
+
+## Amendment A1 — The Web UI style guide governs visual decisions (#6516)
+
+**Ratified by the Captain 2026-12-26.**
+
+1. `frontend/STYLE_GUIDE.md` is the source for the Web UI's color, type, spacing, components, state labels and wording. It replaces this record's interim choice of shadcn's neutral palette.
+2. Fishhawk uses its own palette, Blackwater. Exact values live in the guide and can change there without another amendment.
+3. Inter remains the interface typeface. JetBrains Mono is used for code and identifiers.
+4. The rest of this decision stands: Tailwind CSS v4, shadcn/ui components copied into the repository, Radix primitives, lucide-react, and no additional component library.

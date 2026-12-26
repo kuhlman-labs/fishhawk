@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -330,7 +331,7 @@ func stripInlineCode(line string) string {
 
 // ChildPushedPRBodyKey is the child_pushed audit payload key carrying the slice
 // agent's footer-free PR description. The server writes it (succeedChildPushStage)
-// and consolidatedSliceTexts reads it, through this one constant.
+// and readSliceText decodes the same field alongside the loss metadata.
 const ChildPushedPRBodyKey = "pr_body"
 
 // MaxChildPushedPRBodyBytes bounds the pr_body persisted on a child_pushed row
@@ -340,11 +341,12 @@ const MaxChildPushedPRBodyBytes = 8 * 1024
 // childPushedPRBodyTruncationMarker ends a pr_body ClampChildPushedPRBody cut.
 const childPushedPRBodyTruncationMarker = "\n\n_[truncated by Fishhawk to fit the child_pushed audit bound]_"
 
-// consolidatedSliceTextBudget bounds the total slice text spliced into one
-// consolidated PR body, counted as rendered (renderSliceSections), keeping it
-// well inside GitHub's 65,536-character body limit alongside the summary,
-// bullets and footer.
-const consolidatedSliceTextBudget = 40 * 1024
+// Independent UTF-8 byte ceilings for rendered narrative and the actual
+// forge request body including the attribution footer.
+const (
+	consolidatedSliceTextBudget = 40 * 1024
+	consolidatedBodyBudget      = 65536
+)
 
 // safeCutTail is how far back a size cut looks for a newline to end on.
 const safeCutTail = 512
@@ -406,75 +408,137 @@ func ChildPushedPRBody(payload []byte) string {
 	return s
 }
 
-// sliceText is one succeeded slice's PR text, extracted from its newest
-// child_pushed row's pr_body.
+// sliceText exists even when the child has no readable push report.
+// Only the bounded report contributes prose. Recovery never supplies text.
 type sliceText struct {
-	Index      int
-	Title      string
-	ChildRunID uuid.UUID
-	TestPlan   string
-	Notes      string
+	Index           int
+	Title           string
+	ChildRunID      uuid.UUID
+	TestPlan, Notes string
+
+	Status, Prior string
+	Cut           bool
+	Unreadable    bool
+	Missing       bool
+	Uncertain     bool
+	Recovery      ChildPRRecovery
 }
 
-// consolidatedSliceTexts reads each succeeded slice's PR text for the
-// consolidated body: State == succeeded children with a non-nil SliceIndex,
-// in ascending SliceIndex order (the set and order integrateSlices merges).
-// Each slice's text is the NEWEST child_pushed row's pr_body (audit entries
-// list oldest-first), so a re-run's latest push wins; a newest row without
-// pr_body omits the slice rather than falling back to superseded text. Every
-// failure (nil Audit, list error, no row, absent or undecodable pr_body)
-// WARN-logs and omits the slice; none fails the open.
+// Allocate from the authoritative child listing before doing any optional
+// reads. A failure can change a disposition, never the set of headings.
 func (o *Orchestrator) consolidatedSliceTexts(ctx context.Context, r *run.Run, p *plan.Plan, children []*run.Run) []sliceText {
-	if o.Audit == nil {
-		if len(children) > 0 {
-			o.logger().LogAttrs(ctx, slog.LevelWarn, "orchestrator: Audit not configured; consolidated PR body omits slice text",
-				slog.String("run_id", r.ID.String()))
-		}
-		return nil
-	}
-	succeeded := make([]*run.Run, 0, len(children))
-	for _, c := range children {
-		if c.State == run.StateSucceeded && c.SliceIndex != nil {
-			succeeded = append(succeeded, c)
-		}
-	}
-	sort.SliceStable(succeeded, func(i, j int) bool {
-		return *succeeded[i].SliceIndex < *succeeded[j].SliceIndex
-	})
 	var out []sliceText
-	for _, c := range succeeded {
+	for _, c := range children {
+		if c.State != run.StateSucceeded || c.SliceIndex == nil {
+			continue
+		}
 		idx := *c.SliceIndex
-		warn := func(reason string, extra ...slog.Attr) {
-			attrs := append([]slog.Attr{
-				slog.String("run_id", r.ID.String()),
-				slog.String("child_run_id", c.ID.String()),
-				slog.Int("slice_index", idx),
-				slog.String("reason", reason),
-			}, extra...)
-			o.logger().LogAttrs(ctx, slog.LevelWarn, "orchestrator: consolidated PR body omits slice text", attrs...)
-		}
-		entries, err := o.Audit.ListForRunByCategory(ctx, c.ID, "child_pushed")
-		if err != nil {
-			warn("list child_pushed failed", slog.String("error", err.Error()))
-			continue
-		}
-		if len(entries) == 0 {
-			warn("no child_pushed row")
-			continue
-		}
-		body := ChildPushedPRBody(entries[len(entries)-1].Payload)
-		if body == "" {
-			warn("newest child_pushed row carries no decodable pr_body")
-			continue
-		}
 		st := sliceText{Index: idx, ChildRunID: c.ID}
 		if p != nil && p.Decomposition != nil && idx >= 0 && idx < len(p.Decomposition.SubPlans) {
 			st.Title = p.Decomposition.SubPlans[idx].Title
 		}
-		st.TestPlan, st.Notes = extractPRSections(body)
 		out = append(out, st)
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Index < out[j].Index })
+	for i := range out {
+		st := &out[i]
+		if reason := o.readSliceText(ctx, st); reason != "" {
+			o.logger().LogAttrs(ctx, slog.LevelWarn, "orchestrator: consolidated PR slice text unavailable",
+				slog.String("run_id", r.ID.String()), slog.String("child_run_id", st.ChildRunID.String()),
+				slog.Int("slice_index", st.Index), slog.String("reason", reason))
+		}
+	}
 	return out
+}
+
+func (o *Orchestrator) readSliceText(ctx context.Context, st *sliceText) string {
+	st.Unreadable = true
+	if o.Audit == nil {
+		return "audit not configured"
+	}
+	rows, err := o.Audit.ListForRunByCategory(ctx, st.ChildRunID, "child_pushed")
+	if err != nil {
+		return "list child_pushed failed"
+	}
+	var push *audit.Entry
+	for _, e := range rows {
+		if push == nil || e.Sequence >= push.Sequence {
+			push = e
+		}
+	}
+	if push == nil {
+		st.Missing, st.Unreadable = true, false
+		return "no child_pushed row"
+	}
+	var report *struct {
+		Body   string `json:"pr_body"`
+		Status string `json:"pr_body_status"`
+		Prior  string `json:"pr_body_prior_status"`
+		Head   string `json:"head_sha"`
+	}
+	if json.Unmarshal(push.Payload, &report) != nil || report == nil {
+		return "unreadable child_pushed payload"
+	}
+	// The stage edge may succeed even if its audit append failed. Reject
+	// demonstrably old data. Dates alone can never establish a match.
+	current := false
+	if o.Runs != nil {
+		stages, err := o.Runs.ListStagesForRun(ctx, st.ChildRunID)
+		if err == nil {
+			for _, stage := range stages {
+				if stage.Type != run.StageTypeImplement {
+					continue
+				}
+				matches := push.StageID != nil && *push.StageID == stage.ID && stage.ID != uuid.Nil
+				if stage.DispatchedAt != nil && push.Timestamp.Before(*stage.DispatchedAt) {
+					if !matches || !o.childNarrativePass(ctx, stage, push) {
+						return "push predates dispatch"
+					}
+					break
+				}
+				if push.StageID != nil && *push.StageID != uuid.Nil && !matches {
+					return "stale child_pushed row"
+				}
+				current = matches && stage.DispatchedAt != nil
+				break
+			}
+		}
+	}
+	body, marked := StripChildPRCut(report.Body)
+	st.Unreadable = false
+	st.Status, st.Prior = report.Status, report.Prior
+	st.Cut = marked || report.Status == ChildPRTruncated || report.Prior == ChildPRTruncated
+	st.Missing = strings.TrimSpace(report.Body) == ""
+	st.Uncertain = !ValidChildPRStatus(report.Status) || (report.Prior != "" && !ValidChildPRStatus(report.Prior))
+	st.TestPlan, st.Notes = extractPRSections(body)
+	if (st.Cut || st.dropped()) && current && strings.TrimSpace(report.Head) != "" && o.ChildPRRecovery != nil {
+		st.Recovery = o.ChildPRRecovery(ctx, push)
+	}
+	if st.Missing {
+		return "empty child_pushed pr_body"
+	}
+	return ""
+}
+
+// These passes publish no new child_pushed narrative. Keep the original
+// sections only with evidence of this dispatch, never its old copy verdict.
+func (o *Orchestrator) childNarrativePass(ctx context.Context, stage *run.Stage, push *audit.Entry) bool {
+	for _, category := range []string{"fixup_pushed", "fixup_no_changes", "conflict_resolution_pushed"} {
+		rows, err := o.Audit.ListForRunByCategory(ctx, stage.RunID, category)
+		if err != nil {
+			continue
+		}
+		for _, e := range rows {
+			if e.StageID != nil && *e.StageID == stage.ID && e.Sequence > push.Sequence && !e.Timestamp.Before(*stage.DispatchedAt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s sliceText) dropped() bool {
+	return s.Status == ChildPRDropped || s.Prior == ChildPRDropped
 }
 
 // extractPRSections returns the `## Test plan` and `## Notes` sections of a PR
@@ -557,28 +621,6 @@ func closeOpenFence(s string) string {
 		s += "\n"
 	}
 	return s + strings.Repeat(string(fenceChar), fenceLen)
-}
-
-// bareFixRe matches the one closing keyword shorter than its `Refs`
-// replacement: a bare `fix` followed by whitespace.
-var bareFixRe = regexp.MustCompile(`(?i)\bfix\s`)
-
-// sliceTextReserve bounds what renderSliceSections' finish step
-// (closeOpenFence, then the partial-delivery rewrite) can add to any cut of s:
-// a fence closer (its newline plus a run no longer than the longest fence run
-// in s, since closeOpenFence never lengthens an opener) and, when rewrite is
-// set, one byte per bare `fix` the rewrite can turn into `Refs`.
-func sliceTextReserve(s string, rewrite bool) int {
-	r := 0
-	for _, line := range strings.Split(s, "\n") {
-		if _, n, _, ok := fenceDelimiter(strings.TrimLeft(line, " \t")); ok && n+1 > r {
-			r = n + 1
-		}
-	}
-	if rewrite {
-		r += len(bareFixRe.FindAllStringIndex(s, -1))
-	}
-	return r
 }
 
 // closingKeywords is GitHub's closing keyword set as a bare regexp
@@ -688,92 +730,269 @@ func trimBlankLines(s string) string {
 	return s
 }
 
-// renderSliceSections renders the consolidated body's `## Test plan` and
-// `## Notes` sections from the slices' extracted text. Each slice text goes
-// through, IN THIS ORDER: (1) extraction (done by consolidatedSliceTexts);
-// (2) on a FULL delivery with issue > 0, stripOwnIssueClosingLines; (3) trim,
-// omitting a text left empty (no heading, no placeholder); (4) the
-// consolidatedSliceTextBudget cut — the slice that crosses it is cut (safeCut,
-// first reserving sliceTextReserve) and it and every later slice render a
-// pointer to the child's audit log; the budget counts each text as rendered,
-// after steps 5 and 6; (5) closeOpenFence; (6) LAST, only on a
-// partial-delivery parent with issue > 0, the qualified own-issue pre-pass and
-// then NeutralizeClosingReferences, so no later step can cut the text and
-// re-expose a reference the rewrite skipped. A section heading is written only
-// when at least one slice contributes; nil or empty slices render "".
-func renderSliceSections(slices []sliceText, baseURL string, issue int, partial bool, repo string) string {
-	type entry struct {
-		s         sliceText
-		text      string
-		truncated bool
+// Short codes are used only when spelling out the notices would cost a
+// heading. The same vocabulary supplies both forms. Never interpolate an
+// audit value into a trusted notice.
+const (
+	childListUnavailable = "\n\n## Notes\n\nThe child listing is unavailable. Check the parent’s fishhawk_get_run_status children_status.children."
+	childListing         = "See fishhawk_get_run_status children_status.children on the parent."
+)
+
+var sliceNotices = map[byte]string{
+	'M': "No PR text was recorded for this slice.",
+	'R': "The child push report could not be read.",
+	'W': "The handoff was rejected or withheld.",
+	'D': "The report dropped the PR text for size.",
+	'C': "The PR text was cut before consolidation.",
+	'L': "Earlier shortening is unknown.",
+	'N': "No extractable Notes were recorded.",
+	'P': "The consolidated PR also omits recorded text.",
+	'B': "Slice text truncated to fit the consolidated PR. Read the recorded child_pushed.pr_body.",
+	'U': "Recovery is unverified. A draft is not proof.",
+	'X': "Omitted text is unavailable.",
+	'A': "See this child’s child_pushed audit entry for context.",
+	'V': "Authorized readers can use the listed child run to find its implement-stage redacted trace. Before use, compare the returned compressed bundle SHA-256 and the SHA-256 of the exact decoded UTF-8 bytes of the single child_pr_body.data.body with the corresponding X-Fishhawk-Expected-Child-PR-Bundle-SHA256 and X-Fishhawk-Expected-Child-PR-Body-SHA256 headers. Require both matches and verified copy status. The copy can become unavailable.",
+}
+
+func (s sliceText) notices(budgetLoss bool) string {
+	var codes string
+	switch {
+	case s.Unreadable:
+		return "RA"
+	case s.Status == ChildPRWithheld || s.Prior == ChildPRWithheld:
+		codes = "W"
+	case s.dropped():
+		codes = "D"
+	case s.Missing || s.Status == ChildPRAbsent:
+		codes = "M"
+	case s.Notes == "" && !s.Cut:
+		codes = "N"
 	}
-	sections := [2][]entry{}
-	for _, s := range slices {
-		for i, raw := range [2]string{s.TestPlan, s.Notes} {
-			text := raw
-			if !partial && issue > 0 {
-				text = stripOwnIssueClosingLines(text, issue, repo)
-			}
-			if text = trimBlankLines(text); text != "" {
-				sections[i] = append(sections[i], entry{s: s, text: text})
-			}
+	if s.Cut {
+		codes += "C"
+	}
+	if s.Uncertain {
+		codes += "L"
+	}
+	if s.Cut || s.dropped() {
+		if budgetLoss {
+			codes += "P"
+		}
+		switch s.Recovery {
+		case ChildPRVerified:
+			return codes + "V"
+		case ChildPRUnavailable:
+			return codes + "XA"
+		default:
+			return codes + "UA"
 		}
 	}
-	rewrite := partial && issue > 0
-	finish := func(text string) string {
-		text = closeOpenFence(text)
-		if rewrite {
-			text = neutralizeQualifiedOwnIssueRefs(text, issue, repo)
-			text, _ = NeutralizeClosingReferences(text, issue)
-		}
-		return text
+	if budgetLoss {
+		codes += "B"
 	}
-	// The budget counts each text AS RENDERED (fence closer and rewrite
-	// included), so the spliced slice text never exceeds it.
-	used := 0
-	for i := range sections {
-		for j := range sections[i] {
-			e := &sections[i][j]
-			room := consolidatedSliceTextBudget - used
-			if room <= 0 {
-				e.text, e.truncated = "", true
-				continue
-			}
-			if text := finish(e.text); len(text) <= room {
-				e.text = text
-				used += len(text)
-				continue
-			}
-			e.text = finish(trimBlankLines(safeCut(e.text, room-sliceTextReserve(e.text, rewrite))))
-			e.truncated = true
-			used = consolidatedSliceTextBudget
-		}
+	if codes != "" {
+		codes += "A"
 	}
-	var b strings.Builder
-	for i, heading := range [2]string{"Test plan", "Notes"} {
-		if len(sections[i]) == 0 {
+	return codes
+}
+
+type sliceMarkdown struct {
+	issue   int
+	partial bool
+	repo    string
+}
+
+func (m sliceMarkdown) clean(s string) string {
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	if s != "" && !m.partial && m.issue > 0 {
+		s = stripOwnIssueClosingLines(s, m.issue, m.repo)
+	}
+	return trimBlankLines(s)
+}
+
+// Rewrite after the last possible cut. A cut can remove an inline-code
+// closer and expose a previously inactive reference.
+func (m sliceMarkdown) rewrite(s string) string {
+	if m.partial && m.issue > 0 {
+		s = neutralizeQualifiedOwnIssueRefs(s, m.issue, m.repo)
+		s, _ = NeutralizeClosingReferences(s, m.issue)
+	}
+	return s
+}
+
+// A heading marker followed by a space can create a heading inside a
+// Summary bullet. Preserve numbered references for the final rewrite.
+var titleEscapes = strings.NewReplacer("# ", "&#35; ", "&", "&amp;", "<", "&lt;", ">", "&gt;", "`", "&#96;", "[", "&#91;", "]", "&#93;", "*", "&#42;", "_", "&#95;", "\\", "&#92;", "~", "&#126;")
+
+func (m sliceMarkdown) label(s string) string {
+	return m.rewrite(titleEscapes.Replace(strings.Join(strings.Fields(s), " ")))
+}
+
+// Escape tag openers even in pseudo-fences or mispaired code spans.
+// A tag name can end at whitespace, a slash, '>' or a line break
+// without the rest of the tag appearing on the same line.
+// The capture group matches potential operators and entities that Markdown
+// would display literally inside code.
+var sliceHTML = regexp.MustCompile(`(?m)</?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t\r\f/][^<>\n]*>?|>|$)|<[!/?]|` +
+	`(<[a-zA-Z]|&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#[xX][a-fA-F0-9]+);)`)
+var sliceEscapes = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+func (m sliceMarkdown) quote(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = m.rewrite(closeOpenFence(s))
+	mask := maskCodeContexts(s)
+	var out strings.Builder
+	last := 0
+	for _, span := range sliceHTML.FindAllStringSubmatchIndex(s, -1) {
+		start, end := span[0], span[1]
+		if span[2] >= 0 && mask[start] != s[start] {
 			continue
 		}
-		fmt.Fprintf(&b, "\n\n## %s\n", heading)
-		for _, e := range sections[i] {
-			if e.s.Title != "" {
-				fmt.Fprintf(&b, "\n### Slice %d: %s (run %s)\n\n", e.s.Index, e.s.Title, shortRunID(e.s.ChildRunID))
-			} else {
-				fmt.Fprintf(&b, "\n### Slice %d (run %s)\n\n", e.s.Index, shortRunID(e.s.ChildRunID))
+		out.WriteString(s[last:start])
+		out.WriteString(sliceEscapes.Replace(s[start:end]))
+		last = end
+	}
+	out.WriteString(s[last:])
+	return "> " + strings.ReplaceAll(out.String(), "\n", "\n> ")
+}
+
+// Recompute the entire fragment after backing off. Neither a partial
+// escape nor an incomplete reference can survive a byte-budget cut.
+func (m sliceMarkdown) fragment(raw string, room int) (string, bool) {
+	original := raw
+	for room > 0 && raw != "" {
+		text := m.quote(raw)
+		if len(text) <= room {
+			return text, raw != original
+		}
+		raw = trimBlankLines(safeCut(raw, min(len(raw)-1, room-2, len(raw)*room/len(text))))
+	}
+	return "", original != ""
+}
+
+func (s sliceText) heading() string {
+	title := ""
+	if s.Title != "" {
+		title = ": " + s.Title
+	}
+	return fmt.Sprintf("\n### Slice %d%s (run %s)\n\n", s.Index, title, shortRunID(s.ChildRunID))
+}
+
+// Tests are selective. Notes account for every entry and every narrative
+// loss, including removal of a test-only contribution.
+func (m sliceMarkdown) renderSliceSections(slices []sliceText, room int) string {
+	if len(slices) == 0 {
+		return ""
+	}
+	var tests, notes strings.Builder
+	notes.WriteString("\n\n## Notes\n")
+	for _, s := range slices {
+		heading := s.heading()
+		test, testCut := m.fragment(s.TestPlan, room)
+		if test != "" {
+			if tests.Len() == 0 {
+				tests.WriteString("\n\n## Test plan\n")
 			}
-			text := e.text
-			if e.truncated {
-				pointer := fmt.Sprintf("_Slice text truncated to fit the consolidated PR; the full text is on the child_pushed entry at `%s/v0/runs/%s/audit`._",
-					strings.TrimRight(baseURL, "/"), e.s.ChildRunID)
-				if text != "" {
-					text += "\n\n" + pointer
-				} else {
-					text = pointer
+			tests.WriteString(heading + test + "\n")
+		}
+		room -= len(test)
+		note, noteCut := m.fragment(s.Notes, room)
+		room -= len(note)
+		notes.WriteString(heading)
+		notes.WriteString(note)
+		codes := s.notices(testCut || noteCut)
+		if codes != "" {
+			if note != "" {
+				notes.WriteString("\n\n")
+			}
+			for i := range len(codes) {
+				if i > 0 {
+					notes.WriteByte(' ')
 				}
+				notes.WriteString(sliceNotices[codes[i]])
 			}
-			b.WriteString(text)
-			b.WriteString("\n")
+		}
+		notes.WriteByte('\n')
+	}
+	return tests.String() + notes.String()
+}
+
+// Try the exact rich layout first. Reserve the complete zero-narrative
+// layout (including newly necessary loss notices) before spending any
+// smaller allowance. Test headings and separators also cost bytes, so
+// measure the final strings again. Never slice assembled Markdown.
+func (m sliceMarkdown) fit(input []sliceText, full, summary, footer, relative string, limit int) string {
+	slices := append([]sliceText(nil), input...)
+	for i := range slices {
+		s := &slices[i]
+		s.Title = m.label(s.Title)
+		s.TestPlan, s.Notes = m.clean(s.TestPlan), m.clean(s.Notes)
+	}
+	const minimal = "## Summary"
+	sections := m.renderSliceSections(slices, consolidatedSliceTextBudget)
+	for _, prefix := range []string{full, summary, minimal} {
+		if len(prefix)+len(sections)+len(footer) <= limit {
+			return prefix + sections + footer
 		}
 	}
-	return b.String()
+	for i := range slices {
+		slices[i].Title = ""
+	}
+	room := limit - len(minimal) - len(footer)
+	empty := m.renderSliceSections(slices, 0)
+	if len(empty) <= room {
+		allowance := min(consolidatedSliceTextBudget, room-len(empty))
+		for allowance > 0 {
+			sections = m.renderSliceSections(slices, allowance)
+			if len(sections) <= room {
+				return minimal + sections + footer
+			}
+			allowance -= len(sections) - room
+		}
+		return minimal + empty + footer
+	}
+	if len(minimal)+len(empty)+len(relative) <= limit {
+		return minimal + empty + relative
+	}
+	return compactSlices(slices, footer, relative, limit)
+}
+
+// Each prefix pays only for the legend it uses. Reserve the actual count
+// (including digit rollovers) and prefer a relative footer to losing a row.
+func compactSlices(slices []sliceText, footer, relative string, limit int) string {
+	const start = "## Summary\n\n## Notes\n"
+	var rows, legend strings.Builder
+	seen := map[byte]bool{}
+	var best, suffix string
+	for i := 0; i <= len(slices); i++ {
+		overflow := ""
+		if i < len(slices) {
+			overflow = fmt.Sprintf("\n%d more slices omitted. %s", len(slices)-i, childListing)
+		}
+		size := len(start) + rows.Len() + legend.Len() + len(overflow)
+		if size+len(relative) <= limit {
+			end := footer
+			if size+len(end) > limit {
+				end = relative
+			}
+			best = rows.String()
+			suffix = legend.String() + overflow + end
+		}
+		if i == len(slices) {
+			break
+		}
+		s := slices[i]
+		codes := s.notices(s.TestPlan != "" || s.Notes != "")
+		fmt.Fprintf(&rows, "### Slice %d %s %s\n", s.Index, shortRunID(s.ChildRunID), codes)
+		for j := range len(codes) {
+			c := codes[j]
+			if !seen[c] {
+				seen[c] = true
+				fmt.Fprintf(&legend, "\n- %c — %s\n", c, sliceNotices[c])
+			}
+		}
+	}
+	return start + best + suffix
 }

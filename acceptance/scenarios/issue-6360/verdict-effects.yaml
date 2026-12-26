@@ -1,0 +1,14 @@
+id: scenario:issue-6360/verdict-effects
+statement: Quoted history cannot change the verdict. Missing accepted effects, initial successors and enacted rejected edges fail. Partial quotation alone creates no relation.
+verify_hint: Compare accepted-links, rejected and partial CLI exit 0 with wrong-reciprocal, new-successor and reject-amends exit 1 and C-d4-relations or C-d4-metadata.
+steps: From the designated candidate root with GOPROXY=off, run for c in accepted-links rejected partial wrong-reciprocal new-successor reject-amends; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+assertions:
+    expected: Retain chosen verdict, enforce reciprocal effects and infer no automatic relation.
+    observed_at_record: First three exited 0, including partial with two matches. All three invalid cases exited 1 with C-d4-relations, rejected amendment also C-d4-metadata.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in accepted-links rejected partial wrong-reciprocal new-successor reject-amends; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

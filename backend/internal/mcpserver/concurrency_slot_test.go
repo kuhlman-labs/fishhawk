@@ -22,6 +22,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/defaultbranch"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	runpkg "github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
@@ -214,7 +215,7 @@ func TestSlotWaiter_NoSpawnWhenAnotherSessionWins(t *testing.T) {
 }
 
 func TestSlotWaiter_RetriesTransient(t *testing.T) {
-	for name, transient := range map[string]markerAnswer{"5xx": unavailableAnswr, "transport": transportAnswer} {
+	for name, transient := range map[string]markerAnswer{"5xx": unavailableAnswr, "transport": transportAnswer, "500": {err: &apiError{StatusCode: 500, Code: "internal_error"}}} {
 		t.Run(name, func(t *testing.T) {
 			m := &seqMarker{answers: []markerAnswer{transient, transient, admittedAnswer}}
 			rec := &slotSpawnRecorder{}
@@ -295,6 +296,34 @@ func TestSlotWaiter_LostResponse(t *testing.T) {
 		})
 	}
 
+	failure := markerAnswer{err: &apiError{StatusCode: 500, Code: "internal_error"}}
+	for _, tc := range []struct {
+		name    string
+		answers []markerAnswer
+		want    int
+	}{
+		{"500 then false", []markerAnswer{failure, otherWinsAnswer}, 0},
+		{"loss then 500 then false", []markerAnswer{transportAnswer, failure, otherWinsAnswer}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &seqMarker{answers: tc.answers, stageWait: holding(testSlotNonce, "dispatched")}
+			rec := &slotSpawnRecorder{}
+			spec := testSlotSpec(m, rec)
+			var log string
+			spec.logf = func(f string, a ...any) { log = fmt.Sprintf(f, a...) }
+			ctx, cancel := context.WithTimeout(t.Context(), timescale.D(time.Second))
+			defer cancel()
+			runSlotWaiter(ctx, spec)
+			calls, reports, reads := m.snapshot()
+			if calls != len(tc.answers) || len(reports) != 0 || reads != tc.want || len(rec.spawned()) != tc.want {
+				t.Fatalf("calls=%d reports=%v reads=%d spawns=%v", calls, reports, reads, rec.spawned())
+			}
+			if tc.want == 0 {
+				checkDispatchText(t, log, "ownership unconfirmed", "slot", "fishhawk_get_run_status")
+			}
+		})
+	}
+
 	// A waiter with no nonce never claims a lost admission, not even one
 	// whose recorded nonce is also empty (a direct dispatch's).
 	t.Run("an empty nonce never claims", func(t *testing.T) {
@@ -322,6 +351,9 @@ func TestSlotWaiter_LostResponse(t *testing.T) {
 		rec := &slotSpawnRecorder{}
 		_, done := slotWaiters.start(testSlotSpec(m, rec))
 		waitDone(t, done)
+		if _, _, reads := m.snapshot(); reads != 0 {
+			t.Errorf("queue did not clear lost evidence: reads=%d", reads)
+		}
 		if got := rec.spawned(); len(got) != 0 {
 			t.Fatalf("spawns = %v, want none", got)
 		}
@@ -583,6 +615,9 @@ func TestStartQueuedSlotWaiter_NamesTheVerb(t *testing.T) {
 	if len(logged) != 1 || !strings.Contains(logged[0], "cap") || !strings.Contains(logged[0], "re-invoke fishhawk_run_children") {
 		t.Fatalf("cap-expiry log = %q, want one line naming fishhawk_run_children as the recovery", logged)
 	}
+	for _, msg := range []string{warning, logged[0]} {
+		checkDispatchText(t, msg, "fishhawk_get_run_status", "fresh eligible local park", "without competing work")
+	}
 	if got := rec.spawned(); len(got) != 0 {
 		t.Fatalf("spawns = %v, want none (always queued)", got)
 	}
@@ -795,8 +830,14 @@ func TestSlotWaiter_SpawnFailureReleasesSlot(t *testing.T) {
 			rec := &slotSpawnRecorder{}
 			spec := testSlotSpec(m, rec)
 			mutate(&spec, rec)
+			var log string
+			spec.logf = func(f string, a ...any) { log = fmt.Sprintf(f, a...) }
 			_, done := slotWaiters.start(spec)
 			waitDone(t, done)
+			checkDispatchText(t, log, "submitted", "conditional category C", "fishhawk_get_run_status", "slot")
+			if strings.Contains(log, "slot released") {
+				t.Fatalf("unverified release: %s", log)
+			}
 			_, reports, _ := m.snapshot()
 			if len(reports) != 1 || !strings.HasPrefix(reports[0], "dispatched|C|concurrency slot waiter: spawn failed after admission: ") {
 				t.Fatalf("reap reports = %q, want one pinned to dispatched, category C", reports)
@@ -808,10 +849,11 @@ func TestSlotWaiter_SpawnFailureReleasesSlot(t *testing.T) {
 	rec := &slotSpawnRecorder{err: errors.New("boom")}
 	spec := testSlotSpec(m, rec)
 	var logged string
-	spec.logf = func(f string, a ...any) { logged = f }
+	spec.logf = func(f string, a ...any) { logged = fmt.Sprintf(f, a...) }
 	_, done := slotWaiters.start(spec)
 	waitDone(t, done)
-	if !strings.Contains(logged, "slot release failed") {
+	checkDispatchText(t, logged, "reap boom", "fishhawk_get_run_status", "slot")
+	if !strings.Contains(logged, "report failed") {
 		t.Fatalf("log = %q, want the failed release named", logged)
 	}
 }
@@ -1665,4 +1707,61 @@ func TestSlotWaiter_StopsOnRunDispatchHeld(t *testing.T) {
 	if got := rec.spawned(); len(got) != 0 {
 		t.Fatalf("spawns = %v, want none under a dispatch hold", got)
 	}
+}
+
+// Only this controlled fixture proves absence. The sole client admits via
+// HTTP and deliberately starts no runner, waiter or hosted work. A real
+// operator must establish those facts independently before considering reap.
+func TestConcurrencySlot_E2E_ConfirmedAbandonmentThenFreshAdmission(t *testing.T) {
+	f := newE2ESlotFixture(t)
+	st := f.park(t, nil)
+	admitted, err := f.r.api.HostDispatchStage(f.ctx, st.RunID, st.ID)
+	if err != nil || admitted == nil || !admitted.Transitioned {
+		t.Fatalf("initial marker %+v: %v", admitted, err)
+	}
+	check := func(state string, held bool) {
+		t.Helper()
+		row, err := f.r.api.GetRun(f.ctx, st.RunID)
+		if err != nil || !row.RunnerKindResolved || row.RunnerKind != "local" {
+			t.Fatalf("local confirmation: %v, %v", row, err)
+		}
+		sw, err := f.r.api.GetRunStageWait(f.ctx, st.RunID, st.ID, 0)
+		if err != nil || sw.State != state || (sw.Concurrency != nil && sw.Concurrency.Status == concurrencyStatusHolding) != held {
+			t.Fatalf("want %s holding=%v, got %+v, %v", state, held, sw, err)
+		}
+		if state == "failed" && (sw.FailureCategory == nil || *sw.FailureCategory != "C") {
+			t.Fatalf("expected category C: %+v", sw)
+		}
+	}
+	check("dispatched", true)
+	if f.spawnCount(st) != 0 || slotWaiters.heldSince(st.ID, slotWaiters.mark()) {
+		t.Fatal("unexpected launch or waiter")
+	}
+	f.r.driveProbeRunnerLiveness = func(context.Context, string) runnerLivenessVerdict { return runnerDead }
+	_, reaped, err := f.r.reapStage(f.ctx, nil, ReapStageInput{RunID: st.RunID.String(), StageID: st.ID.String()})
+	if err != nil || reaped.RunnerLiveness != "dead" || !reaped.Transitioned || reaped.StageState != "failed" {
+		t.Fatalf("reap %+v, %v", reaped, err)
+	}
+	check("failed", false)
+
+	// Supply retry authority and a local orchestrator on the same database.
+	// Other routing or a failed handoff need not return a local park.
+	repo := runpkg.NewPostgresRepository(f.pool)
+	au := audit.NewPostgresRepository(f.pool)
+	retry := server.New(server.Config{RunRepo: repo, AuditRepo: au, Concurrency: concurrency.NewPostgresStore(f.pool),
+		Orchestrator: &orchestrator.Orchestrator{Runs: repo, Audit: au},
+		APITokenRepo: &stubMCPAPITokens{tok: &apitoken.Token{ID: uuid.New(), Subject: "github:op", Scopes: []string{"read:runs", "write:stages"}, PlainText: f.bearer}}})
+	ts := httptest.NewServer(retry.Handler())
+	defer ts.Close()
+	r := &runResolver{api: newAPIClient(config{backendURL: ts.URL, apiToken: f.bearer}), getenv: f.r.getenv}
+	_, retried, err := r.retryStage(f.ctx, nil, RetryStageInput{StageID: st.ID.String()})
+	if err != nil || !retried.Parked || retried.Stage.ID != st.ID.String() || retried.Stage.State != "awaiting_host_dispatch" {
+		t.Fatalf("retry %+v, %v", retried, err)
+	}
+	check("awaiting_host_dispatch", false)
+	out := f.dispatch(t, st)
+	if out.ConcurrencySlot == nil || f.spawnCount(st) != 1 {
+		t.Fatalf("want exactly one admitted launch: %+v spawns=%d", out, f.spawnCount(st))
+	}
+	check("dispatched", true)
 }

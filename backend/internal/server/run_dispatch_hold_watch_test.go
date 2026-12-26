@@ -392,8 +392,8 @@ func TestHoldVocab_PayloadKeysPinned(t *testing.T) {
 			[]string{"authority", "cleared_setter_kind", "release", "superseded_by_set_sequence"}},
 		{"renewed", dispatchHoldRenewedPayload{}, []string{"actor", "expires_at", "reason", "renews_set_sequence"}},
 		{"clear refused", dispatchHoldClearRefusedPayload{}, []string{"action", "actor", "code", "set_sequence", "setter_kind"}},
-		{"notice", dispatchHoldNoticePayload{Phase: "p", ActSequence: 1, Act: "a", Recipient: "r", Attempt: 1, ClaimSequence: 1, CrewSequence: 1, ErrorClass: "e"},
-			[]string{"act", "act_sequence", "attempt", "claim_sequence", "crew_sequence", "error_class", "phase", "recipient"}},
+		{"notice", dispatchHoldNoticePayload{Phase: "p", ActSequence: 1, Act: "a", Recipient: "r", Attempt: 1, ClaimSequence: 1, CrewSequence: 1, ErrorClass: "e", DedupeKey: "k", RetryAt: &at},
+			[]string{"act", "act_sequence", "attempt", "claim_sequence", "crew_sequence", "dedupe_key", "error_class", "phase", "recipient", "retry_at"}},
 		{"delay", dispatchHoldDelayPayload{Phase: "p", DelayKey: "k", Multiple: 1, ThresholdMinutes: 1, TotalMinutes: 1, SeatID: "s", SeatGeneration: 1, HeldRuns: []string{"r"}, SetSequences: []int64{1}, Attempt: 1, ClaimSequence: 1, CrewSequence: 1, ErrorClass: "e"},
 			[]string{"attempt", "claim_sequence", "crew_sequence", "delay_key", "error_class", "held_runs", "multiple", "phase", "seat_generation", "seat_id", "set_sequences", "threshold_minutes", "total_minutes"}},
 	} {

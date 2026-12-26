@@ -630,6 +630,9 @@ independently, so one exec's worst case is the SUM of the gate's and the
 service's bounds. `BuildArgv` and the service argv refuse a malformed or
 non-normalized hand-built `Resources` (`ErrContainerSpec`) with no argv.
 
+The [verify command environment](../../../docs/spec/workflow-v2.md#verify-command-environment)
+defines the repository-facing contract for `FISHHAWK_TEST_P` and `FISHHAWK_TEST_OVERLAP`.
+
 **The cgroup flags are the control.** A CPU bound also pins two DEFAULTS into
 the gate container's env (`Resources.GateEnv`, applied by `WithResourceEnv`):
 

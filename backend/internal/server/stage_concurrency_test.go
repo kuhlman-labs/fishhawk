@@ -20,6 +20,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -275,6 +276,10 @@ func TestHostDispatch_SecondLocalImplementQueued(t *testing.T) {
 	}
 
 	d, msg, _ := f.queued(b, hostBody("h1"))
+	waiter, err := f.repo.GetRun(t.Context(), b.RunID)
+	if err != nil || waiter.RunnerKindResolved {
+		t.Fatalf("queued run should remain unresolved: %+v, err=%v", waiter, err)
+	}
 	if d.Position != 1 || !sameStageIDs(holderIDs(d.Holders), a.ID) || d.Holders[0].RunID != a.RunID {
 		t.Fatalf("queued details = %+v, want position 1 behind holder A", d)
 	}
@@ -286,6 +291,49 @@ func TestHostDispatch_SecondLocalImplementQueued(t *testing.T) {
 	}
 	if row, ok := f.slot(b.ID); !ok || row.state != "queued" {
 		t.Fatalf("B slot row = %+v (present %v), want queued", row, ok)
+	}
+}
+
+// A local attempt can die before it uploads any trace. Exercise the real
+// admission and retry handlers and observe both the forge and the audit log.
+func TestRetryStage_BeforeFirstTrace(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		hostAdmission  bool
+		wantState      run.StageState
+		wantDispatches int
+	}{
+		{"admitted locally", true, run.StageStateAwaitingHostDispatch, 0},
+		{"local hint only", false, run.StageStateDispatched, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gh, client := newDeployTriggerGitHub(t)
+			f := newSCPGWith(t, pgStore, func(cfg *Config, _ *pgxpool.Pool) {
+				cfg.Orchestrator = &orchestrator.Orchestrator{Runs: cfg.RunRepo, GitHub: client}
+			})
+			stage := f.stage("customer/example", run.StageTypePlan)
+			f.exec(`UPDATE runs SET runner_kind='local', installation_id=42, drive=true, max_retries_snapshot=1 WHERE id=$1`, stage.RunID)
+			if tc.hostAdmission {
+				f.admitted(stage, hostBody("dev"))
+			} else {
+				f.to(stage.ID, run.StageStateDispatched)
+			}
+			f.to(stage.ID, run.StageStateRunning, run.StageStateFailed)
+			w := postRetry(t, f.srv, stage.ID)
+			if w.Code != http.StatusOK {
+				t.Fatalf("retry = %d: %s", w.Code, w.Body.String())
+			}
+			if got := f.state(stage.ID); got != tc.wantState {
+				t.Errorf("retried stage = %s, want %s", got, tc.wantState)
+			}
+			if got := gh.hits(); got != tc.wantDispatches {
+				t.Errorf("GitHub requests = %d, want %d", got, tc.wantDispatches)
+			}
+			rows := f.listRunAuditPayloads(stage.RunID, "run_auto_advanced")
+			if len(rows) != 1 || rows[0]["to"] != "plan:"+string(tc.wantState) {
+				t.Fatalf("retry disposition = %+v, want %s", rows, tc.wantState)
+			}
+		})
 	}
 }
 

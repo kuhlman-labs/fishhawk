@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fishhawk.dev/spec/adr-clauses-v1.schema.json",
+  "title": "ADR clause declaration (adr-clauses-v1)",
+  "description": "One record's inventory. See adr-clauses-v1.md for strict decoding, ownership, uniqueness, glob syntax and reference checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "adr_id", "scope", "clauses", "relationships", "exclusions", "deviations"],
+  "properties": {
+    "schema_version": {"const": "adr-clauses-v1"},
+    "adr_id": {"type": "string", "pattern": "^ADR-[0-9]{3,}$"},
+    "scope": {"type": "array", "items": {"$ref": "#/$defs/glob"}},
+    "clauses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "paths", "heading_path", "quote", "qualifies"],
+        "properties": {
+          "id": {"$ref": "#/$defs/id"},
+          "kind": {"enum": ["rule", "condition", "exception"]},
+          "paths": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/glob"}},
+          "heading_path": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}},
+          "quote": {"$ref": "#/$defs/text"},
+          "qualifies": {"type": "array", "items": {"$ref": "#/$defs/id"}}
+        },
+        "if": {"properties": {"kind": {"const": "rule"}}},
+        "then": {"properties": {"qualifies": {"maxItems": 0}}},
+        "else": {"properties": {"qualifies": {"minItems": 1}}}
+      }
+    },
+    "relationships": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "from", "to"],
+        "properties": {
+          "id": {"$ref": "#/$defs/id"},
+          "kind": {"enum": ["amends", "supersedes", "incorporates"]},
+          "from": {"$ref": "#/$defs/id"},
+          "to": {"$ref": "#/$defs/id"}
+        }
+      }
+    },
+    "exclusions": {"type": "array", "items": {"$ref": "#/$defs/glob"}},
+    "deviations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "affected", "owner_issue", "closure_check"],
+        "properties": {
+          "id": {"$ref": "#/$defs/id"},
+          "affected": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/id"}},
+          "owner_issue": {"type": "integer", "minimum": 1},
+          "closure_check": {"$ref": "#/$defs/text"}
+        }
+      }
+    }
+  },
+  "if": {"properties": {"scope": {"maxItems": 0}}},
+  "then": {
+    "properties": {
+      "exclusions": {"minItems": 1},
+      "clauses": {"maxItems": 0},
+      "relationships": {"maxItems": 0},
+      "deviations": {"maxItems": 0}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^ADR-[0-9]{3,}\\.[a-z0-9][a-z0-9-]*$"},
+    "glob": {"type": "string", "minLength": 1, "not": {"pattern": "\ufffd"}},
+    "text": {
+      "type": "string",
+      "description": "Contains a character outside Unicode White_Space.",
+      "pattern": "[^\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]",
+      "not": {"pattern": "\ufffd"}
+    }
+  }
+}

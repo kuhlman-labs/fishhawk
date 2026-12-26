@@ -47,6 +47,10 @@ export function DecisionPanel({
     case 'split_verdict':
     case 'paged_concern':
       return <ConcernDecision item={item} onResolved={onResolved} onCancel={onCancel} />;
+    case 'clarification':
+    case 'scope_completeness':
+    case 'deploy_approval':
+    case 'review_gate':
     case 'attend_human_led_campaign':
       // Work for a human to lead, not a decision to submit — no endpoint, no
       // submit control. (The card also renders no Decide toggle for this kind.)

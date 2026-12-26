@@ -67,8 +67,7 @@ func (r *upkeepRunRepo) listCalls() int {
 
 const upkeepTestRepo = "kuhlman-labs/fishhawk"
 
-// upkeepScanSpec is the SHIPPED upkeep-scan declaration: plan stage `scan`
-// declares produces: upkeep_report; implement stage `file` declares nothing.
+// upkeepScanSpec reads the shipped single-stage upkeep workflow.
 func upkeepScanSpec(t *testing.T) []byte {
 	t.Helper()
 	b, err := os.ReadFile("../../../docs/spec/examples/workflow-v2-upkeep-scan.yaml")
@@ -123,7 +122,11 @@ func TestResolveUpkeepStageBinding(t *testing.T) {
 	})
 
 	t.Run("non-declaring stage of an upkeep workflow", func(t *testing.T) {
-		s, _, runRow, _, implStage, _ := upkeepBindingFixture(t, upkeepScanSpec(t), "upkeep_scan", true)
+		workflow := append(upkeepScanSpec(t), `      - id: other
+        type: implement
+        executor: {agent: claude-code}
+`...)
+		s, _, runRow, _, implStage, _ := upkeepBindingFixture(t, workflow, "upkeep_scan", true)
 		b, err := s.resolveUpkeepStageBinding(ctx, runRow.ID, implStage)
 		if err != nil {
 			t.Fatalf("err = %v", err)

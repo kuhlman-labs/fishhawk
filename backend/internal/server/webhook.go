@@ -227,8 +227,13 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	// LAST and outside the dispatcher's bot-sender skip, so a revert pushed
 	// by the GitHub App is still observed; the observation runs detached,
 	// so it never delays or influences the 202.
+	//
+	// The same push also reaches the ADR-152 D4 external-advance observer
+	// (#5721; merge_queue_external_advance.go): a base advance the queue did
+	// not land is recorded, bot pushes included.
 	if ev.Type == "push" {
 		s.observeDefaultBranchPush(r.Context(), ev)
+		s.observeExternalAdvancePush(r.Context(), ev)
 	}
 
 	w.WriteHeader(http.StatusAccepted)

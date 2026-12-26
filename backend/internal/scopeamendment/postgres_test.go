@@ -7,14 +7,23 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
+	artifactdb "github.com/kuhlman-labs/fishhawk/backend/internal/artifact/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionindex"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -1095,4 +1104,458 @@ func TestPostgres_ScopeAmendmentsHasNoDeadlineColumn(t *testing.T) {
 	if cols["deadline"] {
 		t.Errorf("scope_amendments has a deadline column: the ops monitor's derived deadline (requested_at + window, backend/internal/opsmonitor/README.md) must read it instead")
 	}
+}
+
+func evidenceRequest(runID, stageID uuid.UUID) scopeamendment.CreateParams {
+	return scopeamendment.CreateParams{
+		RunID: runID, StageID: stageID, Reason: "include the coupled test",
+		Paths: []scopeamendment.PathEntry{{Path: "  pkg/helper_test.go ", Operation: scopeamendment.OperationCreate}},
+	}
+}
+
+func evidenceDecision(id uuid.UUID) scopeamendment.DecideParams {
+	return scopeamendment.DecideParams{
+		ID: id, Status: scopeamendment.StatusApproved, DecidedBy: "github:operator", Reason: "coupled test",
+	}
+}
+
+func TestEvidenceTxRequiresTransaction(t *testing.T) {
+	ctx := t.Context()
+	id := uuid.New()
+	request := evidenceRequest(uuid.New(), uuid.New())
+	cases := []struct {
+		name, op string
+		call     func(pgx.Tx) error
+	}{
+		{"CreateTx", "scopeamendment: create", func(tx pgx.Tx) error { _, err := scopeamendment.CreateTx(ctx, tx, request); return err }},
+		{"GetByIDTx", "scopeamendment: get", func(tx pgx.Tx) error { _, err := scopeamendment.GetByIDTx(ctx, tx, id); return err }},
+		{"ListByRunTx", "scopeamendment: list", func(tx pgx.Tx) error { _, err := scopeamendment.ListByRunTx(ctx, tx, request.RunID); return err }},
+		{"DecideTx", "scopeamendment: decide", func(tx pgx.Tx) error { _, err := scopeamendment.DecideTx(ctx, tx, evidenceDecision(id)); return err }},
+		{"ListForStageTx", "list artifacts", func(tx pgx.Tx) error { _, err := artifact.ListForStageTx(ctx, tx, request.StageID); return err }},
+		{"ListAllForRunByCategoryTx", "list audit entries by category", func(tx pgx.Tx) error {
+			_, err := audit.ListAllForRunByCategoryTx(ctx, tx, request.RunID, "plan_reused_from")
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.call(nil); err == nil || err.Error() != tc.op+": a transaction is required" {
+				t.Fatalf("nil transaction = %v, want early refusal from %s", err, tc.name)
+			}
+		})
+	}
+	t.Run("closed", func(t *testing.T) {
+		tx, err := pgtest.NewPool(t).Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := tc.call(tx); !errors.Is(err, pgx.ErrTxClosed) {
+					t.Fatalf("%s closed transaction = %v, want ErrTxClosed", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
+// Observe the write before PostgreSQL normalizes timestamptz to an instant.
+type decisionClockTx struct {
+	pgx.Tx
+	stamp time.Time
+}
+
+func (tx *decisionClockTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	for _, arg := range args {
+		if at, ok := arg.(pgtype.Timestamptz); ok && at.Valid {
+			tx.stamp = at.Time
+		}
+	}
+	return tx.Tx.QueryRow(ctx, sql, args...)
+}
+
+func TestAmendmentTx(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	for _, name := range []string{
+		"approved", "denied", "twice", "missing", "lapsed", "bad-status", "bad-path",
+		"missing-run", "missing-stage", "other-run", "rollback", "commit", "malformed",
+	} {
+		t.Run(name, func(t *testing.T) {
+			runID, stageID := h.newRunStage(t)
+			tx, err := h.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			p := evidenceRequest(runID, stageID)
+			var refusal string
+			switch name {
+			case "missing-run":
+				p.RunID = uuid.Nil
+				refusal = "scopeamendment: run_id required"
+			case "missing-stage":
+				p.StageID = uuid.Nil
+				refusal = "scopeamendment: stage_id required"
+			case "bad-path":
+				p.Paths[0].Path = "../escape.go"
+				refusal = "scopeamendment: path \"../escape.go\" must not contain '..'"
+			case "missing":
+				id := uuid.New()
+				if _, err := scopeamendment.GetByIDTx(ctx, tx, id); !errors.Is(err, scopeamendment.ErrNotFound) {
+					t.Fatalf("missing get = %v, want ErrNotFound", err)
+				}
+				if _, err := scopeamendment.DecideTx(ctx, tx, evidenceDecision(id)); !errors.Is(err, scopeamendment.ErrNotFound) {
+					t.Fatalf("missing decision = %v, want ErrNotFound", err)
+				}
+				return
+			}
+			a, err := scopeamendment.CreateTx(ctx, tx, p)
+			if refusal != "" {
+				if err == nil || err.Error() != refusal || a != nil {
+					t.Fatalf("create = %+v, %v, want %s", a, err, refusal)
+				}
+				return
+			}
+			if err != nil || a == nil || a.ID == uuid.Nil || a.RunID != runID || a.StageID != stageID ||
+				a.Status != scopeamendment.StatusPending || a.RequestedAt.IsZero() || a.Reason != p.Reason ||
+				len(a.Paths) != 1 || a.Paths[0].Path != "pkg/helper_test.go" || a.Paths[0].Operation != scopeamendment.OperationCreate {
+				t.Fatalf("normalized pending request = %+v, %v", a, err)
+			}
+			d := evidenceDecision(a.ID)
+			switch name {
+			case "denied":
+				d.Status = scopeamendment.StatusDenied
+			case "bad-status":
+				d.Status = scopeamendment.StatusPending
+				_, err := scopeamendment.DecideTx(ctx, tx, d)
+				if err == nil || err.Error() != `scopeamendment: decision status must be "approved" or "denied", got "pending"` {
+					t.Fatalf("invalid status = %v, want decision status refusal", err)
+				}
+				got, err := scopeamendment.GetByIDTx(ctx, tx, a.ID)
+				if err != nil || !reflect.DeepEqual(got, a) {
+					t.Fatalf("invalid decision changed request: %+v, %v", got, err)
+				}
+				return
+			case "lapsed":
+				if _, err := tx.Exec(ctx, `UPDATE scope_amendments SET status='lapsed', decided_at=now(),
+					decision_reason='lapsed undecided: stage succeeded before an operator decision' WHERE id=$1`, a.ID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := scopeamendment.DecideTx(ctx, tx, d); !errors.Is(err, scopeamendment.ErrLapsed) {
+					t.Fatalf("uncommitted lapse = %v, want ErrLapsed", err)
+				}
+				got, err := scopeamendment.GetByIDTx(ctx, tx, a.ID)
+				if err != nil || got == nil || got.Status != scopeamendment.StatusLapsed || got.DecidedBy != nil || got.DecidedAt == nil {
+					t.Fatalf("lapse overwritten: %+v, %v", got, err)
+				}
+				return
+			case "malformed":
+				// A read failure during conflict classification retains the pool's ErrNotFound fallback.
+				if _, err := tx.Exec(ctx, `UPDATE scope_amendments SET paths='{}', status='denied',
+					decision_reason='no', decided_by='operator', decided_at=now() WHERE id=$1`, a.ID); err != nil {
+					t.Fatal(err)
+				}
+				var decode *json.UnmarshalTypeError
+				if _, err := scopeamendment.GetByIDTx(ctx, tx, a.ID); !errors.As(err, &decode) {
+					t.Fatalf("get malformed paths = %v", err)
+				}
+				if _, err := scopeamendment.ListByRunTx(ctx, tx, runID); !errors.As(err, &decode) {
+					t.Fatalf("list malformed paths = %v", err)
+				}
+				if _, err := scopeamendment.DecideTx(ctx, tx, d); !errors.Is(err, scopeamendment.ErrNotFound) {
+					t.Fatalf("fallback = %v, want ErrNotFound", err)
+				}
+				return
+			}
+			clock := &decisionClockTx{Tx: tx}
+			decided, err := scopeamendment.DecideTx(ctx, clock, d)
+			if err != nil || decided == nil || decided.ID != a.ID || decided.Status != d.Status ||
+				decided.DecidedBy == nil || *decided.DecidedBy != d.DecidedBy || decided.DecisionReason == nil ||
+				*decided.DecisionReason != d.Reason || decided.DecidedAt == nil || clock.stamp.Location() != time.UTC ||
+				!decided.DecidedAt.Equal(clock.stamp.Truncate(time.Microsecond)) || clock.stamp.IsZero() {
+				t.Fatalf("decision = %+v, %v, UTC write = %v", decided, err, clock.stamp)
+			}
+			if name == "twice" {
+				d.Status = scopeamendment.StatusDenied
+				d.DecidedBy = "github:other"
+				if _, err := scopeamendment.DecideTx(ctx, tx, d); !errors.Is(err, scopeamendment.ErrAlreadyDecided) {
+					t.Errorf("second decision = %v, want ErrAlreadyDecided", err)
+				}
+			}
+			got, err := scopeamendment.GetByIDTx(ctx, tx, a.ID)
+			if err != nil || !reflect.DeepEqual(got, decided) {
+				t.Fatalf("get after decision = %+v, %v, want %+v", got, err, decided)
+			}
+			if name == "other-run" {
+				checkAmendmentOrder(t, tx, h, a)
+				return
+			}
+			list, err := scopeamendment.ListByRunTx(ctx, tx, runID)
+			if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0], decided) {
+				t.Fatalf("transaction list = %+v, %v, want decision", list, err)
+			}
+			if _, err := h.repo.GetByID(ctx, a.ID); !errors.Is(err, scopeamendment.ErrNotFound) {
+				t.Fatalf("outside before commit = %v", err)
+			}
+			if name == "rollback" {
+				if err := tx.Rollback(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.repo.GetByID(ctx, a.ID); !errors.Is(err, scopeamendment.ErrNotFound) {
+					t.Fatalf("outside after rollback = %v", err)
+				}
+				return
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := h.repo.GetByID(ctx, a.ID); err != nil || !reflect.DeepEqual(got, decided) {
+				t.Fatalf("committed get = %+v, %v", got, err)
+			}
+			if got, err := h.repo.ListByRun(ctx, runID); err != nil || !reflect.DeepEqual(got, list) {
+				t.Fatalf("committed list = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func checkAmendmentOrder(t *testing.T, tx pgx.Tx, h harness, last *scopeamendment.Amendment) {
+	t.Helper()
+	// Oppose insertion order and UUID order for the tie. The earlier pair
+	// must also precede the original request regardless of its random ID.
+	low := uuid.MustParse("ffffffff-ffff-ffff-ffff-fffffffffffe")
+	high := uuid.MustParse("ffffffff-ffff-ffff-ffff-ffffffffffff")
+	_, err := tx.Exec(t.Context(), `INSERT INTO scope_amendments (id,run_id,stage_id,paths,reason,requested_at)
+		VALUES ($1,$3,$4,'[]','high',now()-interval '1 day'),
+		       (gen_random_uuid(),$5,$6,'[]','foreign',now()),
+		       ($2,$3,$4,'[]','low',now()-interval '1 day')`, high, low, last.RunID, last.StageID, h.runID, h.stageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := scopeamendment.ListByRunTx(t.Context(), tx, last.RunID)
+	if err != nil || len(got) != 3 || got[0].ID != low || got[1].ID != high || got[2].ID != last.ID ||
+		!got[0].RequestedAt.Equal(got[1].RequestedAt) || !got[1].RequestedAt.Before(got[2].RequestedAt) {
+		t.Fatalf("list = %+v, %v, want only target in (requested_at,id) order", got, err)
+	}
+}
+
+func TestEvidenceDecisionCategories(t *testing.T) {
+	for category, want := range map[string]bool{
+		"scope_amendment_decided":         true,
+		"scope_amendment_refused":         false,
+		"plan_reused_from":                false,
+		"reviewer_capability_unavailable": false,
+		"run_rejected_misconfigured":      false,
+	} {
+		if got := decisionindex.IsDecisionBearing(category); got != want {
+			t.Errorf("IsDecisionBearing(%q) = %t, want %t", category, got, want)
+		}
+	}
+}
+
+// One statement observes all stores and both heads at the same snapshot
+// in a fresh test database. A partial commit changes at least one field.
+type evidenceState struct {
+	runs, stages, plans, approved, amendments, entries int
+	runHead, globalHead                                string
+}
+
+func readEvidence(ctx context.Context, db auditdb.DBTX, account uuid.UUID) (evidenceState, error) {
+	var s evidenceState
+	err := db.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM runs),
+		(SELECT count(*) FROM stages),
+		(SELECT count(*) FROM artifacts),
+		(SELECT count(*) FROM scope_amendments WHERE status='approved'),
+		(SELECT count(*) FROM scope_amendments),
+		(SELECT count(*) FROM audit_entries),
+		COALESCE((SELECT entry_hash FROM audit_entries WHERE run_id IS NOT NULL ORDER BY sequence DESC LIMIT 1),''),
+		COALESCE((SELECT entry_hash FROM audit_entries WHERE run_id IS NULL AND account_id=$1 ORDER BY sequence DESC LIMIT 1),'')`,
+		account).Scan(&s.runs, &s.stages, &s.plans, &s.approved, &s.amendments, &s.entries, &s.runHead, &s.globalHead)
+	return s, err
+}
+
+func checkEvidenceDB(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEvidenceTransaction(t *testing.T) {
+	for _, outcome := range []string{"commit", "abort", "append-fault"} {
+		t.Run(outcome, func(t *testing.T) {
+			pool := pgtest.NewPool(t)
+			ctx := t.Context()
+			account := uuid.New()
+			_, err := pool.Exec(ctx, `INSERT INTO accounts(id,account_key) VALUES ($1,'evidence')`, account)
+			checkEvidenceDB(t, err)
+			repo := audit.NewPostgresRepository(pool)
+			at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			actor, subject := audit.ActorUser, "github:operator"
+			global := audit.GlobalChainAppendParams{AccountID: &account, Category: "reviewer_capability_unavailable",
+				Timestamp: at, ActorKind: &actor, ActorSubject: &subject, Payload: json.RawMessage(`{"provider":"first"}`)}
+			seed, err := repo.AppendGlobalChained(ctx, global)
+			checkEvidenceDB(t, err)
+			// A newer global entry in another partition cannot be our predecessor.
+			_, err = repo.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{Timestamp: at, Category: global.Category, Payload: global.Payload})
+			checkEvidenceDB(t, err)
+			before := evidenceState{entries: 2, globalHead: seed.EntryHash}
+			observer, err := pool.Acquire(ctx)
+			checkEvidenceDB(t, err)
+			defer observer.Release()
+
+			// The observer belongs to the harness. Neither callback checks out a
+			// connection or runs any SQL outside the supplied transaction.
+			probe, stop := context.WithCancel(ctx)
+			ready, done := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+				select {
+				case <-probe.Done():
+					return
+				case <-ready:
+					if got, err := readEvidence(probe, observer, account); err != nil || got != before {
+						t.Errorf("visible before completion: %+v, %v, want %+v", got, err, before)
+					}
+				}
+			}()
+			defer func() { stop(); <-done }()
+			abort := errors.New("abort staged evidence")
+			var staged evidenceState
+			err = pglock.WithTxAttempt(ctx, pool, pglock.BudgetFor(pool), pglock.Options{Name: t.Name(), FnTimeout: 3 * time.Second},
+				func(context.Context, pgx.Tx) (bool, error) { return true, nil },
+				func(ctx context.Context, tx pgx.Tx) error {
+					last := stageRunEvidence(t, ctx, tx, account, at)
+					global.Timestamp = at.Add(time.Minute)
+					appended := stageGlobalEvidence(t, ctx, tx, global, seed)
+					staged = evidenceState{runs: 1, stages: 2, plans: 1, approved: 1, amendments: 1, entries: 5, runHead: last.EntryHash, globalHead: appended.EntryHash}
+					if inside, err := readEvidence(ctx, tx, account); err != nil || inside != staged {
+						t.Fatalf("staged evidence = %+v, %v, want %+v", inside, err, staged)
+					}
+					close(ready)
+					select {
+					case <-done:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					switch outcome {
+					case "abort":
+						return abort
+					case "append-fault":
+						bad := audit.ActorKind("invalid")
+						global.ActorKind = &bad
+						_, err := audit.AppendGlobalChainedTx(ctx, tx, global)
+						return err
+					}
+					return nil
+				})
+			want := before
+			switch outcome {
+			case "commit":
+				checkEvidenceDB(t, err)
+				want = staged
+			case "abort":
+				if !errors.Is(err, abort) {
+					t.Fatalf("abort = %v, want staged abort", err)
+				}
+			case "append-fault":
+				var pgErr *pgconn.PgError
+				if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "audit_entries_actor_kind_check" {
+					t.Fatalf("last append = %v, want actor constraint violation", err)
+				}
+			}
+			if after, err := readEvidence(ctx, observer, account); err != nil || after != want {
+				t.Fatalf("durable evidence = %+v, %v, want %+v", after, err, want)
+			}
+		})
+	}
+}
+
+// stageRunEvidence consumes the uncommitted plan and decision as the
+// provenance payload, then reads the linked entry on the same transaction.
+func stageRunEvidence(t *testing.T, ctx context.Context, tx pgx.Tx, account uuid.UUID, at time.Time) *audit.Entry {
+	t.Helper()
+	actor, subject := audit.ActorUser, "github:operator"
+	checkEvidenceDB(t, postgres.SetTenant(ctx, tx, account.String()))
+	r, err := run.CreateRunTx(ctx, tx, run.CreateRunParams{Repo: "acme/app", WorkflowID: "change", WorkflowSHA: "abc", TriggerSource: run.TriggerCLI})
+	checkEvidenceDB(t, err)
+	// CreateRun does not assign a tenant. Seed the account stamp explicitly.
+	_, err = tx.Exec(ctx, "UPDATE runs SET account_id=$1 WHERE id=$2", account, r.ID)
+	checkEvidenceDB(t, err)
+	stage := func(seq int, typ run.StageType) uuid.UUID {
+		s, err := run.CreateStageTx(ctx, tx, run.CreateStageParams{RunID: r.ID, Sequence: seq, Type: typ, ExecutorKind: run.ExecutorAgent, ExecutorRef: "runner"})
+		checkEvidenceDB(t, err)
+		return s.ID
+	}
+	plan, impl := stage(1, run.StageTypePlan), stage(2, run.StageTypeImplement)
+	version := "standard_v1"
+	planRow, err := artifactdb.New(tx).CreateArtifact(ctx, artifactdb.CreateArtifactParams{
+		ID: uuid.New(), StageID: plan, Kind: string(artifact.KindPlan), SchemaVersion: &version,
+		Content: []byte(`{"summary":"coupled test"}`), ContentHash: "plan-hash"})
+	checkEvidenceDB(t, err)
+	plans, err := artifact.ListForStageTx(ctx, tx, plan)
+	checkEvidenceDB(t, err)
+	if len(plans) != 1 || plans[0].ID != planRow.ID || plans[0].ContentHash != planRow.ContentHash {
+		t.Fatalf("transaction plan = %+v, want %s", plans, planRow.ID)
+	}
+	a, err := scopeamendment.CreateTx(ctx, tx, evidenceRequest(r.ID, impl))
+	checkEvidenceDB(t, err)
+	approved, err := scopeamendment.DecideTx(ctx, tx, evidenceDecision(a.ID))
+	checkEvidenceDB(t, err)
+	got, err := scopeamendment.GetByIDTx(ctx, tx, a.ID)
+	checkEvidenceDB(t, err)
+	list, err := scopeamendment.ListByRunTx(ctx, tx, r.ID)
+	checkEvidenceDB(t, err)
+	if approved == nil || approved.Status != scopeamendment.StatusApproved || !reflect.DeepEqual(got, approved) || len(list) != 1 || !reflect.DeepEqual(list[0], approved) {
+		t.Fatalf("transaction amendment = %+v, list = %+v", got, list)
+	}
+	first, err := audit.AppendChainedTx(ctx, tx, audit.ChainAppendParams{
+		RunID: r.ID, StageID: &plan, Category: "plan_generated", Timestamp: at, Payload: json.RawMessage(`{}`)})
+	checkEvidenceDB(t, err)
+	payload := map[string]uuid.UUID{"plan_artifact_id": plans[0].ID, "amendment_id": got.ID}
+	body, err := json.Marshal(payload)
+	checkEvidenceDB(t, err)
+	at = at.Add(time.Minute)
+	last, err := audit.AppendChainedTx(ctx, tx, audit.ChainAppendParams{
+		RunID: r.ID, StageID: &impl, Category: "plan_reused_from", Timestamp: at,
+		ActorKind: &actor, ActorSubject: &subject, Payload: body})
+	checkEvidenceDB(t, err)
+	entries, err := audit.ListAllForRunByCategoryTx(ctx, tx, r.ID, "plan_reused_from")
+	checkEvidenceDB(t, err)
+	if len(entries) != 1 {
+		t.Fatalf("transaction provenance count = %d, want 1", len(entries))
+	}
+	entry := entries[0]
+	var decoded map[string]uuid.UUID
+	if entry.Category != "plan_reused_from" || entry.ID != last.ID || entry.Sequence <= first.Sequence || entry.RunID == nil || *entry.RunID != r.ID ||
+		entry.StageID == nil || *entry.StageID != impl || entry.AccountID == nil || *entry.AccountID != account ||
+		entry.PrevHash == nil || *entry.PrevHash != first.EntryHash || first.PrevHash != nil ||
+		entry.ActorKind == nil || *entry.ActorKind != actor || entry.ActorSubject == nil || *entry.ActorSubject != subject ||
+		!entry.Timestamp.Equal(at) || json.Unmarshal(entry.Payload, &decoded) != nil || !reflect.DeepEqual(decoded, payload) {
+		t.Fatalf("run chain evidence = %+v", entry)
+	}
+	return last
+}
+
+func stageGlobalEvidence(t *testing.T, ctx context.Context, tx pgx.Tx, global audit.GlobalChainAppendParams, seed *audit.Entry) *audit.Entry {
+	t.Helper()
+
+	global.Payload = json.RawMessage(`{"provider":"second"}`)
+	appended, err := audit.AppendGlobalChainedTx(ctx, tx, global)
+	checkEvidenceDB(t, err)
+	head, err := auditdb.New(tx).GetLastGlobalAuditEntryForAccount(ctx, global.AccountID)
+	checkEvidenceDB(t, err)
+	var diagnostic map[string]string
+	if head.ID != appended.ID || head.Sequence <= seed.Sequence || head.RunID != nil || head.StageID != nil || head.AccountID == nil || *head.AccountID != *global.AccountID ||
+		head.Category != global.Category || head.PrevHash == nil || *head.PrevHash != seed.EntryHash ||
+		head.ActorKind == nil || *head.ActorKind != string(*global.ActorKind) || head.ActorSubject == nil || *head.ActorSubject != *global.ActorSubject ||
+		!head.Ts.Time.Equal(global.Timestamp) || json.Unmarshal(head.Payload, &diagnostic) != nil || diagnostic["provider"] != "second" {
+		t.Fatalf("global chain evidence = %+v", head)
+	}
+	return appended
 }

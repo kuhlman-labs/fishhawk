@@ -19,6 +19,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 const (
@@ -38,33 +39,54 @@ const (
 // 403 account_unresolved, as memberWrite answers. It returns the caller's
 // partition (nil = untenanted). Registered under ADR-143 D2 exclusion (v)
 // (human_only_actions.go): ADR-151 D5 states the credential rule.
-func (s *Server) allStopVerbGuard(w http.ResponseWriter, r *http.Request) (*uuid.UUID, bool) {
+//
+// The officer of the watch's arm (ADR-151 D2(b)/D5, #6185) sits after
+// write:runs and BEFORE the agent refusal: a watch subject (watchseat.IsSubject)
+// with a seat on the context holding all_stop passes with partition = the
+// seat's account and the seat returned; without the grant it is 403
+// watch_grant_not_held. A watch subject with no seat on the context falls
+// through to the agent refusal (403 all_stop_agent_forbidden). A human caller
+// returns a nil seat.
+func (s *Server) allStopVerbGuard(w http.ResponseWriter, r *http.Request) (*uuid.UUID, *watchseat.Seat, bool) {
 	id := IdentityFrom(r.Context())
 	if isRunBoundSubject(id.Subject) {
 		s.writeError(w, r, http.StatusForbidden, "run_token_forbidden",
 			"a run-bound token cannot engage or release a repository all stop; use a human credential", nil)
-		return nil, false
+		return nil, nil, false
 	}
 	if !s.requireWriteScope(w, r, "write:runs") {
-		return nil, false
+		return nil, nil, false
+	}
+	if _, hasSeat := watchSeatFrom(r.Context()); hasSeat && watchseat.IsSubject(id.Subject) {
+		seat, ok := s.allStopWatchSeat(w, r)
+		if !ok {
+			return nil, nil, false
+		}
+		partition, err := allStopPartition(seat.AccountID)
+		if err != nil {
+			s.writeError(w, r, http.StatusForbidden, "account_unresolved",
+				"this watch seat's workspace account could not be resolved", nil)
+			return nil, nil, false
+		}
+		return partition, seat, true
 	}
 	if isAgentSubject(id.Subject) {
 		s.writeError(w, r, http.StatusForbidden, "all_stop_agent_forbidden",
 			"an agent subject cannot engage or release a repository all stop (ADR-151 D5); use a human credential", nil)
-		return nil, false
+		return nil, nil, false
 	}
 	if id.SessionID != "" && id.TokenID == "" && id.AccountID == "" {
 		s.writeError(w, r, http.StatusForbidden, "account_unresolved",
 			"this session has no resolved workspace account; sign in again before engaging or releasing an all stop", nil)
-		return nil, false
+		return nil, nil, false
 	}
 	partition, err := allStopPartition(id.AccountID)
 	if err != nil {
 		s.writeError(w, r, http.StatusForbidden, "account_unresolved",
 			"this credential's workspace account could not be resolved", nil)
-		return nil, false
+		return nil, nil, false
 	}
-	return partition, true
+	return partition, nil, true
 }
 
 // allStopStoreOr503 answers 503 repository_all_stop_unavailable when no store
@@ -77,11 +99,18 @@ func (s *Server) allStopStoreOr503(w http.ResponseWriter, r *http.Request, repo 
 	return false
 }
 
-// allStopValidRepo reports whether repo is a single owner/name coordinate,
-// compared as exact text (no ADR-105 case folding).
+// allStopValidRepo reports whether repo is an owner/name coordinate,
+// compared as exact text (no ADR-105 case folding), OR a nested
+// group/sub/project coordinate the watch-seat grammar admits (#6185). It only
+// widens the owner/name rule, decided per input shape: a TWO-segment input is
+// decided by the unchanged owner/name rule, which admits `group/..` (owner
+// "group", name "..") as it did before; a THREE-or-more segment input fails
+// that rule (the name holds a '/') and is decided by
+// watchseat.ValidateRepository, which refuses any empty, '.' or '..'
+// segment (`a/b/..`, `a//b`, `a/./b`).
 func allStopValidRepo(repo string) bool {
 	owner, name, ok := splitRepoFullName(repo)
-	return ok && owner+"/"+name == repo
+	return (ok && owner+"/"+name == repo) || watchseat.ValidateRepository(repo) == nil
 }
 
 // decodeAllStopBody strictly decodes a verb body: unknown keys and trailing
@@ -102,9 +131,70 @@ func (s *Server) decodeAllStopBody(w http.ResponseWriter, r *http.Request, into 
 	return true
 }
 
+// allStopReadScope is the scope GET /v0/all-stop requires.
+const allStopReadScope = "read:runs"
+
+// allStopReadVerdict is allStopReadAuthz's answer: granted, or the first leg
+// that refused.
+type allStopReadVerdict uint8
+
+const (
+	allStopReadGranted        allStopReadVerdict = iota
+	allStopReadScopeMissing                      // anonymous, or a bearer without read:runs
+	allStopReadRepoHidden                        // the repository-visibility mirror denies repo
+	allStopReadRepoUnresolved                    // the mirror or its role lookup faulted
+)
+
+// allStopReadAuthz is the ONE read authorization of a repository's all-stop
+// record, writing nothing: the read:runs scope (requireWriteScope's rule: a
+// cookie session carries no scope list), then, when repo is non-empty, the
+// repository-visibility mirror. handleGetAllStop answers its refusals
+// (writeAllStopReadRefusal); writeAllStopVerbError names a release
+// refusal's owner only on allStopReadGranted, so a caller GET refuses (a
+// write:runs-only bearer, a mirror-denied session, a mirror fault) never
+// learns the engager from the 403 (#6185). The mirror never decides a
+// mutation (repovisibility.go): the release's own answer does not depend on
+// this verdict.
+func (s *Server) allStopReadAuthz(r *http.Request, repo string) allStopReadVerdict {
+	id := IdentityFrom(r.Context())
+	if id.IsAnonymous() || (id.TokenID != "" && !hasScope(id, allStopReadScope)) {
+		return allStopReadScopeMissing
+	}
+	if repo == "" {
+		return allStopReadGranted
+	}
+	f, err := s.repoFilterFor(r.Context())
+	if err != nil {
+		return allStopReadRepoUnresolved
+	}
+	ok, err := f.allows(r.Context(), repo)
+	switch {
+	case err != nil:
+		return allStopReadRepoUnresolved
+	case !ok:
+		return allStopReadRepoHidden
+	}
+	return allStopReadGranted
+}
+
+// writeAllStopReadRefusal writes GET's answer to a refusing verdict through
+// the canonical writers: requireWriteScope's 401/403 and the point read's
+// 403 repo_forbidden (repoVisibleOr403 over a deny-all filter, which asks
+// nothing) or 503.
+func (s *Server) writeAllStopReadRefusal(w http.ResponseWriter, r *http.Request, repo string, v allStopReadVerdict) {
+	switch v {
+	case allStopReadScopeMissing:
+		s.requireWriteScope(w, r, allStopReadScope)
+	case allStopReadRepoHidden:
+		s.repoVisibleOr403(w, r, &repoFilter{denyAll: true}, repo)
+	case allStopReadRepoUnresolved:
+		s.writeRepoFilterUnavailable(w, r)
+	}
+}
+
 func (s *Server) writeAllStopRepoInvalid(w http.ResponseWriter, r *http.Request) {
 	s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-		"repo is required as owner/name", map[string]any{"field": "repo"})
+		"repo is required as owner/name or group/sub/project", map[string]any{"field": "repo"})
 }
 
 // --- GET /v0/all-stop -------------------------------------------------------
@@ -127,10 +217,13 @@ type allStopNoticePayload struct {
 }
 
 type allStopStatusResponse struct {
-	Repo    string                      `json:"repo"`
-	Frozen  bool                        `json:"frozen"`
-	Stops   []allStopVisibleStopPayload `json:"stops"`
-	Notices []allStopNoticePayload      `json:"notices"`
+	Repo   string                      `json:"repo"`
+	Frozen bool                        `json:"frozen"`
+	Stops  []allStopVisibleStopPayload `json:"stops"`
+	// ReleaseBy is present when frozen: allStopReleaseByFor over every
+	// listed stop (the same visibility the stops' prose follows).
+	ReleaseBy *allStopReleaseBy      `json:"release_by,omitempty"`
+	Notices   []allStopNoticePayload `json:"notices"`
 }
 
 // handleGetAllStop is GET /v0/all-stop?repo=owner/name: every stop an
@@ -139,6 +232,15 @@ type allStopStatusResponse struct {
 // and the release notices addressed to the caller. A run-bound caller is
 // refused by subject prefix; the repository-visibility mirror gates THIS read
 // only (it must never decide a mutation, repovisibility.go).
+//
+// A watch subject (#6185) reads only with a seat holding all_stop
+// (allStopWatchSeat), only its own repository (watchAllStopRepoBound), in the
+// seat's partition, and every refusal it receives makes its ONE
+// watch_action_refused append attempt: a writeError 403 through writeError's
+// hook, any other refusal (a non-writeError 403 included) through
+// watchAllStopRefusalWriter.
+// release_by (present when frozen) is allStopReleaseByFor over every listed
+// stop.
 func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
 	id := IdentityFrom(r.Context())
 	if isRunBoundSubject(id.Subject) {
@@ -146,21 +248,43 @@ func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
 			"a run-bound token cannot read the repository all stop record", nil)
 		return
 	}
-	if !s.requireWriteScope(w, r, "read:runs") {
+	// The scope leg first (repo is not yet validated), the mirror leg below:
+	// both through allStopReadAuthz, the authorization the release refusal's
+	// owner naming also applies.
+	if v := s.allStopReadAuthz(r, ""); v != allStopReadGranted {
+		s.writeAllStopReadRefusal(w, r, "", v)
 		return
+	}
+	var seat *watchseat.Seat
+	if watchseat.IsSubject(id.Subject) {
+		var ok bool
+		if seat, ok = s.allStopWatchSeat(w, r); !ok {
+			return
+		}
+		ww, rec := s.watchAllStopRefusals(w, r, *seat)
+		defer rec.record()
+		w = ww
 	}
 	repo := r.URL.Query().Get("repo")
 	if !allStopValidRepo(repo) {
 		s.writeAllStopRepoInvalid(w, r)
 		return
 	}
-	if !s.enforceRepoVisibility(w, r, repo) {
+	if !s.watchAllStopRepoBound(w, r, seat, repo) {
+		return
+	}
+	if v := s.allStopReadAuthz(r, repo); v != allStopReadGranted {
+		s.writeAllStopReadRefusal(w, r, repo, v)
 		return
 	}
 	if !s.allStopStoreOr503(w, r, repo) {
 		return
 	}
-	partition, err := allStopPartition(id.AccountID)
+	accountID := id.AccountID
+	if seat != nil {
+		accountID = seat.AccountID
+	}
+	partition, err := allStopPartition(accountID)
 	if err != nil {
 		s.writeRepositoryAllStopUnavailable(w, r, repo, err)
 		return
@@ -179,6 +303,14 @@ func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	out.Frozen = len(out.Stops) > 0
+	if out.Frozen {
+		listed := make([]allstop.Stop, 0, len(vis.Stops))
+		for _, vs := range vis.Stops {
+			listed = append(listed, vs.Stop)
+		}
+		rb := allStopReleaseByFor(id, listed, false)
+		out.ReleaseBy = &rb
+	}
 	for _, n := range allstop.Notices(vis.Released, partition, id.Subject, allStopNoticeLimit) {
 		out.Notices = append(out.Notices, allStopNoticePayload{
 			StopID: n.Stop.StopID, ReleasedAt: n.ReleasedAt.UTC(), ReleaserSubject: n.ReleaserSubject,
@@ -247,11 +379,17 @@ type allStopEngageRequest struct {
 // relation rule). Residual: a human holding any credential, including one
 // from another account, may engage a stop on any repository name (#5742).
 // The stop is recorded in the engager's partition. The repository-visibility
-// mirror is NOT consulted: it must never decide a mutation.
+// mirror is NOT consulted: it must never decide a mutation. A watch seat
+// (allStopVerbGuard's watch arm) engages through watchAllStopEngage.
 func (s *Server) handleAllStopEngage(w http.ResponseWriter, r *http.Request) {
-	partition, ok := s.allStopVerbGuard(w, r)
+	partition, seat, ok := s.allStopVerbGuard(w, r)
 	if !ok {
 		return
+	}
+	if seat != nil {
+		ww, rec := s.watchAllStopRefusals(w, r, *seat)
+		defer rec.record()
+		w = ww
 	}
 	var req allStopEngageRequest
 	if !s.decodeAllStopBody(w, r, &req) {
@@ -259,6 +397,10 @@ func (s *Server) handleAllStopEngage(w http.ResponseWriter, r *http.Request) {
 	}
 	if !allStopValidRepo(req.Repo) {
 		s.writeAllStopRepoInvalid(w, r)
+		return
+	}
+	if seat != nil {
+		s.watchAllStopEngage(w, r, *seat, partition, req)
 		return
 	}
 	if !s.allStopStoreOr503(w, r, req.Repo) {
@@ -279,7 +421,7 @@ func (s *Server) handleAllStopEngage(w http.ResponseWriter, r *http.Request) {
 		})
 	})
 	if err != nil {
-		s.writeAllStopVerbError(w, r, req.Repo, err, "")
+		s.writeAllStopVerbError(w, r, req.Repo, err, "", nil)
 		return
 	}
 	stop := allstop.Stop{
@@ -442,9 +584,14 @@ func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UU
 // stop_reason and notice_to (operator ruling). After it commits, every active
 // merge-queue base of the repository is pumped.
 func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
-	partition, ok := s.allStopVerbGuard(w, r)
+	partition, seat, ok := s.allStopVerbGuard(w, r)
 	if !ok {
 		return
+	}
+	if seat != nil {
+		ww, rec := s.watchAllStopRefusals(w, r, *seat)
+		defer rec.record()
+		w = ww
 	}
 	var req allStopReleaseRequest
 	if !s.decodeAllStopBody(w, r, &req) {
@@ -452,6 +599,9 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	if !allStopValidRepo(req.Repo) {
 		s.writeAllStopRepoInvalid(w, r)
+		return
+	}
+	if !s.watchAllStopRepoBound(w, r, seat, req.Repo) {
 		return
 	}
 	if _, err := uuid.Parse(req.StopID); err != nil {
@@ -486,11 +636,15 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	if target == nil {
 		for _, rel := range scope.Released {
 			if rel.Stop.StopID == req.StopID {
-				s.writeAllStopVerbError(w, r, req.Repo, allstop.ErrStopAlreadyReleased, "")
+				s.writeAllStopVerbError(w, r, req.Repo, allstop.ErrStopAlreadyReleased, "", nil)
 				return
 			}
 		}
-		s.writeAllStopVerbError(w, r, req.Repo, allstop.ErrStopNotFound, "")
+		s.writeAllStopVerbError(w, r, req.Repo, allstop.ErrStopNotFound, "", nil)
+		return
+	}
+	if seat != nil {
+		s.watchAllStopRelease(w, r, *seat, partition, req, *target)
 		return
 	}
 
@@ -534,11 +688,17 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 		return allstop.Release(st, in)
 	})
 	if err != nil {
-		s.writeAllStopVerbError(w, r, req.Repo, err, predicateBasis)
+		s.writeAllStopVerbError(w, r, req.Repo, err, predicateBasis, target)
 		return
 	}
 	resumed := s.resumeMergeQueueAfterAllStopRelease(ctx, req.Repo)
-	out := s.allStopVerbBody(ctx, id, partition, req.Repo, *target, applied)
+	s.writeAllStopReleased(w, r, id, partition, req.Repo, *target, applied, resumed)
+}
+
+// writeAllStopReleased writes a release's 200 body (the human and the watch
+// release share it).
+func (s *Server) writeAllStopReleased(w http.ResponseWriter, r *http.Request, id Identity, partition *uuid.UUID, repo string, target allstop.Stop, applied *allstop.Applied, resumed bool) {
+	out := s.allStopVerbBody(r.Context(), id, partition, repo, target, applied)
 	ev := applied.Event
 	verified, cross := ev.IdentityVerified, ev.CrossPartition
 	// Operator ruling (#5710 final fix-up): the caller whose release just
@@ -578,17 +738,49 @@ func (s *Server) resumeMergeQueueAfterAllStopRelease(ctx context.Context, repo s
 }
 
 // writeAllStopVerbError maps an allstop verb error to its wire answer. Free
-// text never enters a message string.
-func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, repo string, err error, predicateBasis string) {
+// text never enters a message string. target, when known, is the stop a
+// release named: all_stop_release_forbidden's release_by is
+// allStopReleaseByFor over it, under the caller's visibility, and names its
+// owner only when the caller passes GET /v0/all-stop's own authorization
+// (allStopReadAuthz: read:runs AND the repository-visibility mirror): a
+// caller GET refuses (a write:runs-only bearer, a mirror denial or fault)
+// reads the withheld rule and no owner_subjects. The 403 itself is unchanged.
+func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, repo string, err error, predicateBasis string, target *allstop.Stop) {
+	if s.writeWatchAllStopExpiryRefusal(w, r, err, time.Now().UTC()) {
+		return
+	}
 	switch {
 	case errors.Is(err, allstop.ErrReleaseForbidden):
+		rb := allStopReleaseBy{Rule: allStopReleaseRule, Verb: allStopReleaseVerb}
+		if target != nil {
+			idsOnly := s.allStopReadAuthz(r, repo) != allStopReadGranted
+			rb = allStopReleaseByFor(IdentityFrom(r.Context()), []allstop.Stop{*target}, idsOnly)
+		}
 		s.writeError(w, r, http.StatusForbidden, "all_stop_release_forbidden",
 			"releasing a stop you did not engage needs captain tier in your own partition",
 			map[string]any{
 				"predicate_basis": predicateBasis,
-				"release_by":      allStopReleaseBy{Rule: allStopReleaseRule, Verb: allStopReleaseVerb},
+				"release_by":      rb,
 				"next_step":       allStopNextStep,
 			})
+	case errors.Is(err, allstop.ErrWatchStopNotOwned):
+		s.writeError(w, r, http.StatusForbidden, "watch_all_stop_not_owned",
+			"the officer of the watch may release only a stop its own grant generation engaged, from the stop's own partition",
+			map[string]any{"repo": repo, "next_step": allStopNextStep})
+	case errors.Is(err, allstop.ErrWatchOwnerInvalid):
+		s.writeError(w, r, http.StatusUnauthorized, "watch_seat_invalid",
+			"the watch seat carries no seat id or grant generation, so it cannot act on an all stop", nil)
+	case errors.Is(err, errWatchAllStopSeatRetired):
+		s.writeError(w, r, http.StatusUnauthorized, "watch_seat_retired",
+			"the watch seat retired before the all-stop act committed; nothing was recorded", nil)
+	case errors.Is(err, errWatchAllStopSeatStoreMissing):
+		s.writeError(w, r, http.StatusServiceUnavailable, "watch_seat_unverifiable",
+			"the watch seat store is not configured, so the seat's liveness cannot be locked; nothing was recorded",
+			map[string]any{internalCauseKey: err.Error()})
+	case errors.Is(err, errWatchAudienceUnverifiable):
+		s.writeError(w, r, http.StatusServiceUnavailable, "watch_notice_audience_unverifiable",
+			"the all stop's notice audience (every non-terminal run it binds) could not be read completely, so nothing was recorded; retry shortly",
+			map[string]any{"repo": repo, internalCauseKey: err.Error()})
 	case errors.Is(err, allstop.ErrActorIsAgent):
 		s.writeError(w, r, http.StatusForbidden, "all_stop_agent_forbidden",
 			"an agent subject cannot engage or release a repository all stop (ADR-151 D5)", nil)

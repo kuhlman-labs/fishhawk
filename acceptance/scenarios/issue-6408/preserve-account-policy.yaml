@@ -1,0 +1,14 @@
+id: scenario:issue-6408/preserve-account-policy
+statement: With a valid signature after the initial lookup fails, POST /v0/runs/{run_id}/mcp-token returns 201 for a matching account bearer or authorized admin session. It returns 403 insufficient_role for a member session on that account and 403 account_unresolved for an unbound session on an untenanted run.
+verify_hint: Use the repository-local HTTP harness TestHandleIssueMCPToken_ResolvedAccount in backend/internal/server/mcptoken_test.go on the sanctioned candidate tree. Compare HTTP 201 run_id and issuance count with exact 403 codes and zero success entries on denials.
+steps: In the sanctioned checkout at 37a8558fd5db4ef6511c608290117318aa500018, run cd backend && GOPROXY=off go test ./internal/server -count=1 -v -run '^TestHandleIssueMCPToken_ResolvedAccount$'. Verify individual PASS lines for transient-owner cookie-admin cookie-member cookie-unbound transient-local.
+assertions:
+    expected: Matching bearer and admin get 201 with matching run and one issuance. Member and unbound session get 403 insufficient_role and account_unresolved respectively with no issuance.
+    observed_at_record: Candidate HTTP harness passed transient-owner, cookie-admin, cookie-member, cookie-unbound, transient-local. All 17 subtests passed. The verbose output reports assertion outcomes only.
+    repro_handle: In the sanctioned checkout at 37a8558fd5db4ef6511c608290117318aa500018, run cd backend && GOPROXY=off go test ./internal/server -count=1 -v -run '^TestHandleIssueMCPToken_ResolvedAccount$'. Verify individual PASS lines for transient-owner cookie-admin cookie-member cookie-unbound transient-local.
+origin:
+    issue: 6408
+    pr: 6413
+    run_id: c6421c02-d6c2-41c6-8c3a-af9e90878a95
+    head_sha: 37a8558fd5db4ef6511c608290117318aa500018
+    recorded_at: 2026-12-17T20:57:18Z

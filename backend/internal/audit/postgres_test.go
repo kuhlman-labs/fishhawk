@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -2493,6 +2494,113 @@ func TestIsStageSupersededByMergeDuplicate(t *testing.T) {
 			if got := audit.IsStageSupersededByMergeDuplicate(tt.err); got != tt.want {
 				t.Errorf("IsStageSupersededByMergeDuplicate(%v) = %v, want %v", tt.err, got, tt.want)
 			}
+		})
+	}
+}
+
+func TestAuditListAllForRunByCategoryTx(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := audit.NewPostgresRepository(pool)
+	ctx := t.Context()
+	const category = "plan_reused_from"
+	other := makeRun(t, pool)
+	for _, name := range []string{"other-run", "other-category", "full-history", "empty", "read-error", "commit", "rollback"} {
+		t.Run(name, func(t *testing.T) {
+			id := makeRun(t, pool)
+			n := 2
+			if name == "full-history" {
+				n = 500 // The uncommitted match will be beyond the watch page.
+			}
+			if name == "empty" {
+				n = 0
+			}
+			// Seed the expected IDs and sequence independently of both readers.
+			// Timestamps run backwards and unrelated rows separate the matches.
+			base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			rows, err := pool.Query(ctx, `WITH seeded AS (
+				INSERT INTO audit_entries (id, run_id, ts, category, payload, entry_hash)
+				SELECT gen_random_uuid(), CASE WHEN i%3=1 THEN $2::uuid ELSE $1::uuid END,
+					$3::timestamptz - (i/3)*interval '1 second',
+					CASE WHEN i%3=2 THEN 'plan_generated' ELSE $4::text END,
+					jsonb_build_object('n',i/3), 'hash-' || i
+				FROM generate_series(1, $5::int) i ORDER BY i
+				RETURNING id, sequence, run_id, category
+			) SELECT id, sequence FROM seeded WHERE run_id=$1 AND category=$4 ORDER BY sequence`,
+				id, other, base, category, n*3+2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type position struct {
+				ID       uuid.UUID
+				Sequence int64
+			}
+			want, err := pgx.CollectRows(rows, pgx.RowToStructByPos[position])
+			if err != nil || len(want) != n {
+				t.Fatalf("seeded %d matches, want %d: %v", len(want), n, err)
+			}
+			check := func(got []*audit.Entry, count int) {
+				t.Helper()
+				if got == nil || len(got) != count {
+					t.Fatalf("got %d entries, want %d in sequence order", len(got), count)
+				}
+				for i, e := range got {
+					var payload map[string]int
+					if e.ID != want[i].ID || e.Sequence != want[i].Sequence ||
+						e.RunID == nil || *e.RunID != id || e.Category != category ||
+						!e.Timestamp.Equal(base.Add(-time.Duration(i+1)*time.Second)) ||
+						json.Unmarshal(e.Payload, &payload) != nil || len(payload) != 1 || payload["n"] != i+1 {
+						t.Fatalf("entry %d = %+v, want %+v", i, e, want[i])
+					}
+				}
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			if name == "read-error" {
+				if err := tx.Rollback(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := audit.ListAllForRunByCategoryTx(ctx, tx, id, category); !errors.Is(err, pgx.ErrTxClosed) {
+					t.Fatalf("closed audit read = %v, want ErrTxClosed", err)
+				}
+				return
+			}
+			if n != 0 {
+				tail, err := audit.AppendChainedTx(ctx, tx, audit.ChainAppendParams{
+					RunID: id, Category: category, Timestamp: base.Add(-time.Duration(n+1) * time.Second),
+					Payload: json.RawMessage(fmt.Sprintf(`{"n":%d}`, n+1)),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, position{tail.ID, tail.Sequence})
+			}
+			got, err := audit.ListAllForRunByCategoryTx(ctx, tx, id, category)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(got, len(want))
+			checkPool := func(count int) {
+				t.Helper()
+				entries, err := repo.ListForRunByCategory(ctx, id, category)
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(entries, count)
+			}
+			checkPool(n)
+			if name == "commit" {
+				err = tx.Commit(ctx)
+				n++
+			} else {
+				err = tx.Rollback(ctx)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkPool(n)
 		})
 	}
 }

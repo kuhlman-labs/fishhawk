@@ -43,6 +43,7 @@ import (
 // are returned intact with HistoryIncomplete=true and HistoryGaps naming
 // each unreadable category.
 type gateViewResponse struct {
+	fixupReadView
 	RunID uuid.UUID `json:"run_id"`
 	// StageKind echoes the optional stage_kind filter (plan|implement). Empty
 	// when the caller asked for the whole run.
@@ -452,12 +453,14 @@ const gateViewGapSpecialistJobs = "specialist_jobs"
 // first-officer concern read failure — so an empty Blockers list is never read as "nothing blocks" when a check did
 // not run. Both arrays are always present (possibly empty) when the block is.
 type gateViewMergeReadiness struct {
+	fixupReadView
 	Blockers     []gateViewMergeBlocker `json:"blockers"`
 	Undetermined []string               `json:"undetermined"`
 }
 
 // gateViewMergeBlocker is one merge-readiness blocker: the 409 code the merge
-// endpoint would return, its message verbatim and its details object.
+// endpoint would return, its message and its details object. The advisory
+// dismissal remedy also carries the read-side pre-approval check.
 type gateViewMergeBlocker struct {
 	Code    string         `json:"code"`
 	Message string         `json:"message"`
@@ -809,10 +812,14 @@ func (s *Server) gateViewMergeReadinessFor(ctx context.Context, runRow *run.Run,
 	approval := s.approvalDismissedCheck(ctx, runRow)
 	switch {
 	case approval.Refusal != nil:
-		block.Blockers = append(block.Blockers, gateViewMergeBlockerOf(approval.Refusal))
+		dismissal := gateViewMergeBlockerOf(approval.Refusal)
+		dismissal.Message = fixupReadApprovalAdvice + dismissal.Message
+		block.Blockers = append(block.Blockers, dismissal)
 	case !approval.Determined:
 		block.Undetermined = append(block.Undetermined, "approval dismissal: "+approval.Undetermined)
 	}
+	// Attach the observation after the verdicts, even on an undetermined read.
+	block.fixupReadView = resp.fixupReadView
 	return block
 }
 
@@ -940,8 +947,8 @@ type gateViewConcern struct {
 	ReviewerModel        string `json:"reviewer_model,omitempty"`
 	Severity             string `json:"severity"`
 	Category             string `json:"category"`
-	State                string `json:"state"`
-	StateReason          string `json:"state_reason,omitempty"`
+	openConcernState
+	StateReason string `json:"state_reason,omitempty"`
 	// Note is the FULL reviewer prose — deliberately NOT elided (the whole
 	// point of this surface). The MCP tool passes it through with none of the
 	// compaction levers applied.
@@ -1120,14 +1127,17 @@ type gateViewResolution struct {
 // reports false for superseded — because this ledger is exactly where an
 // operator reads the discarded rows' ids, reviewers, severities and notes.
 type gateViewSettledConcern struct {
-	ID            uuid.UUID `json:"id"`
-	StageKind     string    `json:"stage_kind"`
-	State         string    `json:"state"`
-	Severity      string    `json:"severity"`
-	Category      string    `json:"category"`
-	ReviewerModel string    `json:"reviewer_model,omitempty"`
-	Note          string    `json:"note"`
-	StateReason   string    `json:"state_reason,omitempty"`
+	// A live reroute can outlast a failed best-effort ledger update.
+	RoutingState  string     `json:"routing_state,omitempty"`
+	RoutedBy      *fixupLink `json:"routed_by,omitempty"`
+	ID            uuid.UUID  `json:"id"`
+	StageKind     string     `json:"stage_kind"`
+	State         string     `json:"state"`
+	Severity      string     `json:"severity"`
+	Category      string     `json:"category"`
+	ReviewerModel string     `json:"reviewer_model,omitempty"`
+	Note          string     `json:"note"`
+	StateReason   string     `json:"state_reason,omitempty"`
 	// NewEvidence / SettledRef mirror gateViewConcern's fields (E60.8 /
 	// #2353): the settled ledger is the surface the operator re-reads when
 	// deciding whether a re-raise is legitimate, so the evidence that backed
@@ -1307,7 +1317,7 @@ func (s *Server) handleGetRunGateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := s.buildGateView(r.Context(), runID, stageKind, rows)
+	resp := s.buildGateViewForRead(r.Context(), runID, stageKind, rows, runRow)
 	resp.Captain = s.gateViewCaptainFor(r.Context(), runRow, &resp)
 	// After the concern read, so the concern-gate arm has its signals.
 	resp.Precedent = s.gatePrecedentFor(r.Context(), runRow, rows, true)
@@ -1753,11 +1763,58 @@ func (s *Server) gateViewCaptainFor(ctx context.Context, ru *run.Run, resp *gate
 	return block
 }
 
+// The same snapshot accompanies both reads and the optional readiness block.
+// A filter on the displayed concerns must never narrow this run-wide warning.
+type fixupReadView struct {
+	FixupWarning string       `json:"fixup_warning,omitempty"`
+	FixupRoutes  []fixupRoute `json:"fixup_routes,omitempty"`
+}
+
+func (a fixupAdvisory) readView(rows []*concern.Concern) fixupReadView {
+	view := fixupReadView{FixupWarning: a.warning(), FixupRoutes: a.Routes}
+	if slices.ContainsFunc(rows, func(c *concern.Concern) bool {
+		return c.State == concern.StateSuperseded && a.match(c) != nil
+	}) {
+		view.FixupWarning += " Routing mismatch. A routed concern is still superseded in the ledger."
+	}
+	return view
+}
+
+// fixupLink identifies one actor-bearing route without repeating its payload.
+type fixupLink struct {
+	StageID         uuid.UUID `json:"stage_id"`
+	TriggerSequence int64     `json:"trigger_sequence"`
+}
+
+type openConcernState struct {
+	State       string     `json:"state"`
+	StoredState string     `json:"stored_state,omitempty"`
+	RoutedBy    *fixupLink `json:"routed_by,omitempty"`
+}
+
+// Call only for rows already selected by IsOpen. Never change the ledger
+// inputs to judgements, gate decisions, or the open/settled partition.
+func (a fixupAdvisory) openState(c *concern.Concern) openConcernState {
+	out := openConcernState{State: string(c.State)}
+	if ref := a.match(c); ref != nil {
+		out.RoutedBy = &fixupLink{ref.StageID, ref.TriggerSequence}
+		if c.State != concern.StateAddressedPending {
+			out.StoredState, out.State = out.State, string(concern.StateAddressedPending)
+		}
+	}
+	return out
+}
+
 // buildGateView assembles the gate-view response from the run's concern rows
 // plus the audit-reconstructed history. It never fails: an unreadable audit
 // history degrades visibly (HistoryIncomplete + HistoryGaps) with the concerns
 // intact.
 func (s *Server) buildGateView(ctx context.Context, runID uuid.UUID, stageKind string, rows []*concern.Concern) gateViewResponse {
+	return s.buildGateViewForRead(ctx, runID, stageKind, rows, nil)
+}
+
+// The attention scan supplies no run row and pays no advisory reads.
+func (s *Server) buildGateViewForRead(ctx context.Context, runID uuid.UUID, stageKind string, rows []*concern.Concern, rn *run.Run) gateViewResponse {
 	resp := gateViewResponse{
 		RunID:                   runID,
 		StageKind:               stageKind,
@@ -1770,6 +1827,11 @@ func (s *Server) buildGateView(ctx context.Context, runID uuid.UUID, stageKind s
 	// Fetch the audit history, category by category, so a single-category read
 	// failure names that gap while the rest of the joins still build.
 	history := s.loadGateViewHistory(ctx, runID, &resp)
+	var advisory fixupAdvisory
+	if rn != nil {
+		advisory = s.resolveFixupAdvisory(ctx, rn, history.byCategory, resp.HistoryGaps)
+		resp.fixupReadView = advisory.readView(rows)
+	}
 	// Judgements resolve ONCE over the run's FULL ledger, before the
 	// stage_kind filter, so a duplicate whose root is a concern of the other
 	// stage kind still inherits (E94.2 / #4693).
@@ -1783,7 +1845,7 @@ func (s *Server) buildGateView(ctx context.Context, runID uuid.UUID, stageKind s
 			continue
 		}
 		if c.State.IsOpen() {
-			open := gateViewOpenConcern(c, history)
+			open := gateViewOpenConcern(c, history, advisory)
 			open.concernJudgementView = newConcernJudgementView(c, judgements)
 			if p := proposals[c.ID]; p != nil {
 				v := p.view()
@@ -1792,7 +1854,7 @@ func (s *Server) buildGateView(ctx context.Context, runID uuid.UUID, stageKind s
 			resp.Open = append(resp.Open, open)
 			continue
 		}
-		resp.Settled = append(resp.Settled, gateViewSettledConcern{
+		settled := gateViewSettledConcern{
 			ID:            c.ID,
 			StageKind:     c.StageKind,
 			State:         string(c.State),
@@ -1809,7 +1871,14 @@ func (s *Server) buildGateView(ctx context.Context, runID uuid.UUID, stageKind s
 			SeverityClampedFrom:  c.SeverityClampedFrom,
 			ResolutionBasis:      gateViewResolutionBasis(c, history),
 			concernJudgementView: newConcernJudgementView(c, judgements),
-		})
+		}
+		if c.State == concern.StateSuperseded {
+			if ref := advisory.match(c); ref != nil {
+				settled.RoutingState = string(concern.StateAddressedPending)
+				settled.RoutedBy = &fixupLink{ref.StageID, ref.TriggerSequence}
+			}
+		}
+		resp.Settled = append(resp.Settled, settled)
 	}
 
 	resp.SuppressedRelitigations = history.suppressed
@@ -2282,6 +2351,7 @@ func gateViewSafeText(v string) string {
 
 // gateViewHistory holds the sorted, decoded audit joins the concern loop reads.
 type gateViewHistory struct {
+	byCategory  map[string][]*audit.Entry // includes successful empty reads
 	triggers    []gateViewTrigger
 	outcomes    []gateViewOutcome
 	resolutions []gateViewReviewResolution
@@ -2338,6 +2408,7 @@ func (s *Server) loadGateViewHistory(ctx context.Context, runID uuid.UUID, resp 
 	}
 
 	byCategory := make(map[string][]*audit.Entry, len(gateViewHistoryCategories))
+	h.byCategory = byCategory
 	for _, cat := range gateViewHistoryCategories {
 		entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, cat)
 		if err != nil {
@@ -2483,7 +2554,7 @@ func (s *Server) warnGateViewPayload(runID uuid.UUID, category string, seq int64
 
 // gateViewOpenConcern renders one open concern with its full note plus the
 // per-concern fix-up and resolution joins.
-func gateViewOpenConcern(c *concern.Concern, h gateViewHistory) gateViewConcern {
+func gateViewOpenConcern(c *concern.Concern, h gateViewHistory, advisory fixupAdvisory) gateViewConcern {
 	out := gateViewConcern{
 		ID:                   c.ID,
 		StageKind:            c.StageKind,
@@ -2491,7 +2562,7 @@ func gateViewOpenConcern(c *concern.Concern, h gateViewHistory) gateViewConcern 
 		ReviewerModel:        derefStr(c.ReviewerModel),
 		Severity:             c.Severity,
 		Category:             c.Category,
-		State:                string(c.State),
+		openConcernState:     advisory.openState(c),
 		StateReason:          c.StateReason,
 		// DisplayNote, not the raw field (#2555): a legacy blank-note row would
 		// otherwise render an empty note at the gate the operator decides from.

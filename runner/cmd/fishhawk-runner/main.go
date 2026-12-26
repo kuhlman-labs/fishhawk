@@ -26,17 +26,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/acceptenv"
@@ -89,6 +92,24 @@ var newInvoker = func(apiKey, binary string) agent.Invoker {
 	inv := claudecode.New(apiKey)
 	inv.Binary = binary
 	return inv
+}
+
+// stageInvoker gives each spawn its own overlay. Only the first primary
+// invocation gets the initial mint. Refresh inside Invoke so even a refused
+// resume followed by a fresh spawn, or an infra retry, gets a new snapshot.
+type stageInvoker struct {
+	agent.Invoker
+	cfg     *config
+	initial bool
+}
+
+func (s *stageInvoker) Invoke(ctx context.Context, inv agent.Invocation) (agent.Result, error) {
+	inv.Env = maps.Clone(inv.Env)
+	if token := inv.Env["FISHHAWK_API_TOKEN"]; !s.initial && token != "" {
+		inv.Env["FISHHAWK_API_TOKEN"] = s.cfg.freshMCPToken(ctx, token)
+	}
+	s.initial = false
+	return s.Invoker.Invoke(ctx, inv)
 }
 
 // deriveStructuredOutputSchema is the seam that produces the plan-stage
@@ -503,9 +524,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// paths. Constructed lazily so the scaffold-mode short-circuit
 	// below doesn't pay for a client it never uses.
 	var client uploadClient
-	// One IssuedKey reused across fetch-prompt and upload-trace. The
-	// signing-key endpoint is one-shot (409 on second call), so we
-	// must issue exactly once per runner invocation.
+	// Keep the prompt key independent of the refresh source's key copy
+	// and the later terminal upload renewal (#1182).
 	var issuedKey *upload.IssuedKey
 	// stageAttempt is THIS dispatch's attempt token from the prompt envelope
 	// (stage_attempt, #3598) — the anchor the terminal-failure self-report
@@ -741,12 +761,12 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		client = newUploadClient(cfg.backendURL)
 		key, fetchErr := issueSigningKey(ctx, client, cfg, logSink)
 		if fetchErr != nil {
-			_, _ = fmt.Fprintf(logSink,
-				`{"event":"runner_failed","reason":"issue_key","detail":%q}`+"\n", fetchErr.Error())
+			_, _ = fmt.Fprintln(logSink,
+				`{"event":"runner_failed","reason":"issue_key","detail":"signing key unavailable"}`)
 			return exitFailure
 		}
 		issuedKey = key
-		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptAcceptanceProvisioner, promptSupportsAmendmentPark, promptSupportsPatchCoverage, promptVerifyScopedPrepass, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
+		path, sType, agentTimeoutSecs, specVerifyCmd, specVerifyTimeoutSecs, specVerifyMaxIterations, decomposedFromRunID, minRunnerVersion, agentVersionRange, agentSelfRetry, maxRetriesSnapshot, retryAttempt, scopeFiles, commitAuthorName, commitAuthorEmail, fixup, fixupBranch, expectedHeadSHA, promptBindingAssertions, applyPatches, sliceIndex, promptScopeExemptions, openPRFromHeldCommit, heldCommitSHA, heldCommitBranch, heldCommitBaseSHA, heldCommitResumeKind, heldCommitVerifiedTreeSHA, promptSupportsPushResume, heldCommitPRTitle, heldCommitPRBody, promptImplementModel, promptPlanModel, promptEgressTargetHosts, promptAcceptanceCriteriaIDs, promptAcceptanceExpectedHeadSHA, promptDiffCoverage, promptConflictResolution, promptAcceptanceReplay, promptForgeWrites, promptStageAttempt, promptReasoningEffort, promptGateContainer, promptMergeCandidateVerify, fetchedCounterfactuals, promptFixupPolicyIncrement, promptHeldCommitReviewObligation, promptSupportsReviewObligationResume, promptPlanRevision, promptSliceGate, promptAcceptanceProvisioner, promptSupportsAmendmentPark, promptSupportsPatchCoverage, promptVerifyScopedPrepass, childPrompt, fetchErr := fetchPromptToFile(ctx, client, cfg, key, logSink)
 		stageAttempt = promptStageAttempt
 		// Arm the retirement-drop reporter IMMEDIATELY (E72.4 / #3328, binding
 		// condition 1) — and BEFORE the fetchErr check (#3396): the guarantee
@@ -864,6 +884,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		cfg.heldReviewObligation = promptHeldCommitReviewObligation
 		cfg.backendSupportsReviewObligation = promptSupportsReviewObligationResume
 		cfg.stageAttempt = promptStageAttempt
+		cfg.childPrompt = childPrompt
 		exemptPRTitle = heldCommitPRTitle
 		exemptPRBody = heldCommitPRBody
 		fixupExpectedHeadSHA = expectedHeadSHA
@@ -1194,8 +1215,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		exemptOpenPR = false
 	}
 	// REVERIFY RESUME (#4190). A standalone open-PR stage whose committed-tree
-	// verify failed category C after a successful agent pass is served its
-	// pinned verify head as a `reverify` held commit. Instead of re-running the
+	// verify failed category C can be served an eligible agent-pass pin
+	// from a recorded `reverify` checkpoint. Instead of re-running the
 	// agent, re-run the reproducible pre-push gates and ONE full-form verify
 	// over that commit (runReverifyResume). reverifyPrecheck decides whether the
 	// commit can be resumed at all; a miss is a FALLBACK — the ordinary agent
@@ -1391,77 +1412,49 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 	}
 
-	// E19.8 / #348: mint a short-lived MCP token for the agent and
-	// layer it onto the invocation env. Best-effort — if the token
-	// fetch fails we log and continue. The agent loses Fishhawk
-	// MCP awareness but the run still produces a valid trace /
-	// plan / PR per the rest of the stage flow.
-	//
-	// mcpBearerToken retains the run-bound fhm_ bearer for the
-	// pre-commit scope-amendment refresh (E22.X / #961) — the runner
-	// starts from the SAME token the agent's poll loop holds, keeping one
-	// agent-side auth path on the amendment surface. Consumers read it
-	// through cfg.freshMCPToken, which re-mints it once it nears its
-	// 60-minute expiry (#3255). Empty when the
-	// fetch failed or never ran; the refresh then skips and the
-	// original scope stays authoritative.
+	// Install the source and both progress hooks together, exactly once.
+	// Fix-ups can enter a gate before the common post-checkout call below.
 	mcpBearerToken := ""
-	switch {
-	case stageType == "acceptance":
-		// ADR-050 decision #2: the acceptance agent gets NO Fishhawk MCP
-		// token — its verdict ships via the signature-authed evidence
-		// upload after the invocation, and withholding FISHHAWK_API_TOKEN
-		// removes the credential leg an injected agent could turn against
-		// the run's own control plane. The explicit event makes the
-		// omission deliberate-and-visible in the stage log.
-		_, _ = fmt.Fprintf(logSink,
-			`{"event":"acceptance_no_mcp_token","run_id":%q,"stage_id":%q}`+"\n",
-			cfg.runID, cfg.stageID)
-	case issuedKey != nil:
-		mcpTok, err := client.FetchMCPToken(ctx, upload.FetchMCPTokenArgs{
-			RunID:      cfg.runID,
-			PrivateKey: issuedKey.PrivateKey,
-		})
-		if err != nil {
+	setupMCP := sync.OnceFunc(func() {
+		switch {
+		case stageType == "acceptance":
+			// ADR-050 decision 2: evidence ships under signature alone.
 			_, _ = fmt.Fprintf(logSink,
-				`{"event":"mcp_token_fetch_failed","run_id":%q,"detail":%q}`+"\n",
-				cfg.runID, err.Error())
-		} else {
-			inv.Env["FISHHAWK_API_TOKEN"] = mcpTok.Token
-			inv.Env["FISHHAWK_BACKEND_URL"] = cfg.backendURL
-			mcpBearerToken = mcpTok.Token
-			// Every post-agent consumer and the heartbeat tee read the bearer
-			// through this source, so a stage outliving the token's 60-minute
-			// TTL re-mints instead of 401ing (#3255).
-			cfg.mcpTokens = newMCPTokenSource(client, cfg.runID, mcpTok.Token, mcpTok.ExpiresAt, issuedKey, logSink)
-			_, _ = fmt.Fprintf(logSink,
-				`{"event":"mcp_token_issued","run_id":%q,"token_id":%q,"expires_at":%q}`+"\n",
-				cfg.runID, mcpTok.TokenID, mcpTok.ExpiresAt.Format(time.RFC3339))
+				`{"event":"acceptance_no_mcp_token","run_id":%q,"stage_id":%q}`+"\n",
+				cfg.runID, cfg.stageID)
+		case issuedKey != nil:
+			var binding *upload.MCPTokenBinding
+			if stageType == "implement" {
+				// Pin this dispatch's prepared HEAD, even if a later spawn
+				// moves it. An unavailable HEAD selects ordinary issuance.
+				head, _ := gitRevParseHEAD(ctx, baseAdvanceRepoDir(cfg))
+				binding = upload.NewMCPTokenBinding(cfg.stageID, stageAttempt, head)
+			}
+			source := newAttemptMCPTokenSource(client, cfg.runID, issuedKey, binding, logSink)
+			tok, err := source.mint(ctx)
+			if err != nil {
+				_, _ = fmt.Fprintf(logSink, `{"event":"mcp_token_fetch_failed","run_id":%q}`+"\n", cfg.runID)
+			} else {
+				cfg.mcpTokens = source
+				mcpBearerToken = tok.Token
+				inv.Env["FISHHAWK_API_TOKEN"] = tok.Token
+				inv.Env["FISHHAWK_BACKEND_URL"] = cfg.backendURL
+				_, _ = fmt.Fprintf(logSink, `{"event":"mcp_token_issued","run_id":%q,"expires_at":%q}`+"\n",
+					cfg.runID, tok.ExpiresAt.Format(time.RFC3339))
+			}
 		}
-	}
 
-	// Tee the progress sink so each stage_progress heartbeat also POSTs to the
-	// backend (#2541), projecting last_event / turns / tokens onto the stage row.
-	// The tee forwards the incoming bytes to the wrapped sink UNCHANGED (the
-	// heartbeat line stays byte-identical on stderr) and its failure diagnostics
-	// go through logSink — the SAME mutex-guarded syncWriter that carries the
-	// heartbeat forwarding, so an async report's error log and a later heartbeat
-	// write share one synchronization boundary (approval condition 1). Ordering
-	// is deliberate: the acceptance stage is issued NO MCP token (ADR-050
-	// decision #2) and a failed token fetch also leaves mcpBearerToken empty — in
-	// both cases the tee degrades to a pure pass-through, so acceptance keeps its
-	// zero-credential posture and nothing regresses.
-	tee := newProgressTee(inv.ProgressSink, client, cfg.runID, cfg.stageID, mcpBearerToken, logSink)
-	// No context plumbing needed: bearer() mints under its own detached,
-	// mcpTokenRefreshTimeout-bounded context (#3255).
-	tee.tokens = cfg.mcpTokens
-	// #4023: every heartbeat carries the stage clock's phase snapshot, and
-	// every phase transition (agent start, gate start, verify start/end) posts
-	// one synchronous, ordered phase report. A pass-through tee (no token)
-	// makes reportPhase a no-op.
-	tee.phases = phaseClock
-	phaseClock.report = tee.reportPhase
-	inv.ProgressSink = tee
+		// Heartbeats and diagnostics share the synchronized log sink.
+		// Without a bearer the tee only forwards the original bytes.
+		tee := newProgressTee(inv.ProgressSink, client, cfg.runID, cfg.stageID, mcpBearerToken, logSink)
+		tee.tokens = cfg.mcpTokens
+		tee.phases = phaseClock
+		phaseClock.report = tee.reportPhase
+		inv.ProgressSink = tee
+	})
+	if stageType != "implement" {
+		setupMCP()
+	}
 
 	// Acceptance-agent containment (E31.7 / #1535, ADR-050 / ADR-049 #4).
 	// The acceptance agent validates the RUNNING INSTANCE from intent +
@@ -1513,8 +1506,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	//      by acceptenv.IsolateCredentials. Refused passthrough names are
 	//      logged, never honored.
 	//   4. The verdict schema constrains claudecode structured output;
-	//      other backends fall back to the /tmp/fishhawk-acceptance.json
-	//      file transport named in the prompt's output contract.
+	//      other backends fall back to the keyed verdict file named
+	//      in the prompt, then the legacy fixed path.
 	//   5. Known-value redaction (E72.41 / #3793): the values bound into
 	//      the agent (acceptanceKnownValueSource) compile into
 	//      acceptanceKnown, which scrubs the shipped verdict, the shipped
@@ -1530,9 +1523,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	var acceptanceKnown *redaction.KnownValues
 	// releaseAcceptancePreview is the acceptance preview teardown, assigned
 	// inside the block below when a teardown command is configured and called
-	// SYNCHRONOUSLY after the agent invocation loop, before the first terminal
+	// SYNCHRONOUSLY after the watch joins, before the first terminal
 	// egress (#4308). nil on every other stage and whenever no teardown runs.
 	var releaseAcceptancePreview func() string
+	var targetWatch *acceptanceTargetWatch
 	if stageType == "acceptance" {
 		tmpDir, err := os.MkdirTemp("", "fishhawk-acceptance-*")
 		if err != nil {
@@ -1587,8 +1581,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			acceptanceReplayIn.restoreAuthority = se.restoreAuthority
 		}
 
+		destinations, chatGPT := acceptanceDestinations(os.Getenv, cfg.agent, credIso, egressTargetHosts, cfg.backendURL)
 		proxy, err := egressproxy.Start(egressproxy.Config{
-			AllowHosts: egressproxy.BuildAllowlist(egressTargetHosts, cfg.backendURL),
+			AllowHosts: destinations,
 			Logf: func(format string, args ...any) {
 				_, _ = fmt.Fprintf(logSink,
 					`{"event":"acceptance_egress","run_id":%q,"detail":%q}`+"\n",
@@ -1625,8 +1620,15 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 		sandboxWrapper, sandboxFailReason, sandboxFailDetail := configureAcceptanceNetSandbox(
 			ctx, os.Getenv, proxy.URL(),
-			egressproxy.BuildAllowlist(egressTargetHosts, cfg.backendURL),
+			destinations,
 			credIso, probeNetSandbox, logSink, sandboxExtraOpts...)
+		// ADR-172 disallows the normal env-only fallback for this grant.
+		// On failure the deferred Close runs before any preview or agent spawn.
+		if chatGPT && sandboxFailReason == "" && len(sandboxWrapper) == 0 {
+			sandboxFailReason = "acceptance_net_sandbox_required"
+			sandboxFailDetail = "Codex ChatGPT access requires the OS network sandbox"
+		}
+		_, _ = fmt.Fprintf(logSink, `{"event":"acceptance_codex_chatgpt","granted":%t}`+"\n", chatGPT && sandboxFailReason == "")
 		if sandboxFailReason != "" {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"runner_failed","reason":%q,"category":"C","detail":%q}`+"\n",
@@ -1643,13 +1645,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// provision → readiness poll → /healthz git_sha identity check against the
 		// backend-resolved merge-candidate head. Stale, unreachable, or a
 		// provision failure fails the stage category-C BEFORE any spawn —
-		// acceptance must never validate the wrong build. Unverifiable
-		// (no build identifier, or no expectation from an older backend)
-		// warns and proceeds; no declared hosts skips the gate. The
+		// acceptance must never validate the wrong build. Missing expected
+		// heads fail closed. An unverifiable identity warns and proceeds
+		// unless spec provisioning requires verification. The
 		// teardown hook is deferred IMMEDIATELY so it runs on every
 		// post-provision return before the spawn — the failure paths right
 		// below and the cancel path — and is ALSO released synchronously
-		// (releaseAcceptancePreview) once the agent exits and BEFORE the
+		// (releaseAcceptancePreview) once the watch stops and BEFORE the
 		// trace / transcript / verdict ship: any of those can settle the
 		// stage and free the shared local-acceptance slot, so the next
 		// acceptance's provision would otherwise race this one's removal of
@@ -1685,7 +1687,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		if stageEnv != nil {
 			gcfg.stageEnv = stageEnv.lease.Env()
 		}
-		gateTeardown, gateFailReason, gateFailDetail := acceptanceTargetGate(
+		gateTeardown, seed, gateFailReason, gateFailDetail := acceptanceTargetGate(
 			ctx, gcfg, egressTargetHosts, acceptanceExpectedHeadSHA, cfg.runID, logSink)
 		if gateTeardown != nil {
 			defer gateTeardown()
@@ -1696,6 +1698,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				`{"event":"runner_failed","reason":%q,"category":"C","detail":%q}`+"\n",
 				gateFailReason, gateFailDetail)
 			return exitFailure
+		}
+
+		if seed != nil {
+			// One admission spans every self-retry. On an early return the
+			// worker must join before the preview and its lease are released.
+			targetWatch = startAcceptanceTargetWatch(ctx, *seed, probeTargetIdentity)
+			defer targetWatch.stop(false)
 		}
 
 		// Provision the disposable merge-candidate checkout the acceptance
@@ -2147,6 +2156,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				cfg.runID, cfg.stageID, cfg.fixupBranch, tipSHA)
 		}
 
+		setupMCP()
+
 		// Near-deterministic fix-up apply (#1165): when the backend served an
 		// apply-list (every routed concern carried a suggested_patch) AND a
 		// committed-tree verify gate is configured, try git-applying the patches
@@ -2438,6 +2449,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 	}
 
+	setupMCP()
+
 	// Plan seed (#4436): the commit the plan agent's tree sits at as it starts
 	// — after the lineage-worktree relocation of cfg.workingDir and every
 	// pre-agent HEAD move. The only one that applies to a plan stage is the
@@ -2527,6 +2540,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		fixupResume = &d
 	}
 
+	primary := &stageInvoker{Invoker: invoker, cfg: &cfg, initial: true}
 	invokeStart := time.Now()
 	// When appliedFixup is set, the near-deterministic fix-up apply (#1165)
 	// already produced the change and passed the committed-tree verify gate
@@ -2544,7 +2558,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// single-shot gate and the strict re-verify) is charged to ONE fresh
 		// gate budget, untouched by the agent's own time.
 		phaseClock.beginAgent()
-		res, invokeErr = invokePrimaryAgent(ctx, invoker, inv,
+		res, invokeErr = invokePrimaryAgent(ctx, primary, inv,
 			primaryResumeDecision(fixupResume, selfRetryCount), &cfg, logSink)
 		phaseClock.beginGate()
 		// #5147: pin a timed-out / killed implement agent's uncommitted tree
@@ -2812,6 +2826,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		res.Events = append(res.Events, fixupApplyEvents...)
 	}
 
+	// Finish sampling while the admitted target is still available, even
+	// for a fixed target with no teardown hook. A failed invocation keeps
+	// any periodic loss but does not need a final probe.
+	targetLoss := targetWatch.stop(res.OK)
+
 	// Release the acceptance preview (#4308) NOW: after the agent loop (so
 	// no self-retry can still be driving the preview) and BEFORE the first
 	// terminal egress below — uploadTrace (whose agent_failed manifest
@@ -2833,9 +2852,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 
 	// Acceptance verdict capture + validation (E31.7 / #1535). On a
 	// successful acceptance invocation, capture the structured verdict
-	// (StructuredOutput preferred, /tmp/fishhawk-acceptance.json file
-	// fallback), validate it against the backend-mirrored rules + the
-	// served criteria-id set, and redact it BEFORE it is embedded in the
+	// (StructuredOutput preferred, keyed then legacy file fallback),
+	// validate against the served IDs, withdraw passes on confirmed
+	// loss, and redact the result BEFORE it is embedded in the
 	// trace bundle (acceptance_evidence event) or shipped. A missing or
 	// invalid verdict demotes to category-B: the agent ran but did not
 	// produce the contracted artifact. A VALID verdict of "failed" is NOT
@@ -2847,6 +2866,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// acceptance transcript (E72.5 / #3329) to the post-trace ship below;
 	// nil when the agent wrote none or it was dropped (never a failure).
 	var acceptanceTranscriptRedacted []byte
+	demotedCount := 0
 	if stageType == "acceptance" && res.OK {
 		// Shared runner-log seam for the capture (legacy-path deprecation) and
 		// validate (coercion) events.
@@ -2855,6 +2875,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				`{"event":%q,"run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 				event, cfg.runID, cfg.stageID, detail)
 		}
+		servedIDs := acceptanceServedVerdictIDs(acceptanceCriteriaIDs, acceptanceReplaySet)
+		var verdict []byte
 		rawVerdict, capErr := captureAcceptanceVerdict(res,
 			acceptanceVerdictPath(cfg.runID, cfg.stageID), legacyAcceptanceVerdictPath, acceptanceWarn)
 		if capErr != nil {
@@ -2866,8 +2888,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"acceptance_verdict_missing","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 				cfg.runID, cfg.stageID, capErr.Error())
-		} else if coercedVerdict, valErr := validateAcceptanceVerdict(rawVerdict,
-			acceptanceServedVerdictIDs(acceptanceCriteriaIDs, acceptanceReplaySet), acceptanceWarn); valErr != nil {
+		} else if coercedVerdict, valErr := validateAcceptanceVerdict(rawVerdict, servedIDs, acceptanceWarn); valErr != nil {
 			retirementDrop.note("acceptance_verdict_invalid")
 			res.OK = false
 			res.FailureCategory = "B"
@@ -2876,10 +2897,26 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"acceptance_verdict_invalid","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 				cfg.runID, cfg.stageID, valErr.Error())
+		} else if targetLoss != nil {
+			// Publish neither provisional bytes nor a count until the
+			// rewrite has passed validation against the same served IDs.
+			checked, count, err := demoteOnTargetLoss(coercedVerdict, servedIDs, targetLoss)
+			if err != nil {
+				const reason = "acceptance_verdict_demotion_failed"
+				retirementDrop.note(reason)
+				res.OK = false
+				res.FailureCategory = "B"
+				res.FailureReason = reason
+				invokeErr = err
+				// Decode errors can contain agent-supplied text.
+				logEvent(logSink, reason, map[string]string{"run_id": cfg.runID, "stage_id": cfg.stageID})
+			} else {
+				verdict, demotedCount = checked, count
+			}
 		} else {
-			// Use the normalized (possibly coerced) verdict bytes for redaction
-			// and ship so downstream carries the canonical shape.
-			rawVerdict = coercedVerdict
+			verdict = coercedVerdict
+		}
+		if verdict != nil {
 			// Inject the runner-computed `replay` set AFTER validation (the
 			// closed agent-facing schema refuses an agent-authored replay) and
 			// BEFORE redaction, so the backend's attribution source is the
@@ -2892,7 +2929,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// cannot carry the cap evidence the backend records verbatim.
 			replayInjected := false
 			if replaySetHasCorpus(acceptanceReplaySet) {
-				if injected, injErr := upload.InjectReplay(rawVerdict, acceptanceReplaySet); injErr != nil {
+				if injected, injErr := upload.InjectReplay(verdict, acceptanceReplaySet); injErr != nil {
 					retirementDrop.note("acceptance_replay_inject_failed")
 					res.OK = false
 					res.FailureCategory = "B"
@@ -2902,11 +2939,11 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 						`{"event":"acceptance_replay_inject_failed","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 						cfg.runID, cfg.stageID, injErr.Error())
 				} else {
-					rawVerdict = injected
+					verdict = injected
 					replayInjected = true
 				}
 			}
-			redacted, hits := redactAcceptanceVerdict(rawVerdict, acceptanceKnown)
+			redacted, hits := redactAcceptanceVerdict(verdict, acceptanceKnown)
 			acceptanceVerdictRedacted = redacted
 			if len(hits) > 0 {
 				hitsJSON, _ := json.Marshal(hits)
@@ -2934,8 +2971,19 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// transcript ref — it is composed pre-trace, before the ship.
 			acceptanceTranscriptRedacted = captureAcceptanceTranscript(
 				acceptanceTranscriptPath(cfg.runID, cfg.stageID),
-				acceptanceServedVerdictIDs(acceptanceCriteriaIDs, acceptanceReplaySet), acceptanceKnown, acceptanceWarn)
+				servedIDs, acceptanceKnown, acceptanceWarn)
 		}
+	}
+
+	// Independent of the report, including when the agent failed or the
+	// evidence was unusable. Both packs must retain the same observation.
+	if lossEvent := composeAcceptanceTargetLoss(cfg.runID, cfg.stageID, targetLoss, demotedCount); lossEvent != nil {
+		res.Events = append(res.Events, *lossEvent)
+		_ = json.NewEncoder(logSink).Encode(map[string]any{
+			"event": "acceptance_target_lost", "run_id": clampUTF8(cfg.runID, 128), "stage_id": clampUTF8(cfg.stageID, 128),
+			"time": lossEvent.Timestamp, "phase": targetLoss.diagnosticPhase(),
+			"outcome": targetLoss.outcome.String(), "demoted_count": demotedCount,
+		})
 	}
 
 	// Mid-stage scope-amendment refresh (E22.X / #961). Immediately before
@@ -2973,7 +3021,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	amendmentsFolded := false
 	// scopeFilesAtAgentExit is the scope size the shipped git_diff was computed
 	// against (#4190). The verify-head pin compares it with the post-gate size,
-	// so a fold at agent exit OR mid-loop (#3434) withholds the pin.
+	// so a fold at agent exit OR mid-loop (#3434) rules out reverify.
 	scopeFilesAtAgentExit := len(cfg.scopeFiles)
 	if res.OK && stageType == "implement" && !cfg.noPR {
 		res.Events = append(res.Events, awaitPendingScopeAmendmentSettle(ctx, client, cfg, mcpBearerToken, stageType, logSink)...)
@@ -3051,7 +3099,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	amendWaitFailC := waitExpired && !parkBound
 	// verifyFixAmendWaitExpired is set when a verify-fix re-invoke hit the
 	// wait-poll bound (approval condition 4): the stage fails category C and the
-	// red verify head is never pinned or armed as a reverify checkpoint.
+	// red verify head cannot be armed as a reverify checkpoint.
 	verifyFixAmendWaitExpired := false
 	if amendWaitFailC {
 		res.OK = false
@@ -3101,8 +3149,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// #5412: the fix re-invoke hit the wait-poll bound. The loop already
 			// failed the stage category C with nothing pushed; it is NOT a
 			// category-B demotion. The head verify judged is RED and the fix
-			// never landed, so the verify-head pin and the reverify checkpoint
-			// below are withheld.
+			// never landed, so only an inspection pin is possible.
 			verifyFixAmendWaitExpired = true
 		} else if ferr != nil {
 			res.OK = false
@@ -3223,32 +3270,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 	}
 
-	// VERIFY-HEAD PIN (#4190). When a committed-tree gate above turned a
-	// successful agent pass into a failure, the agent's complete output exists
-	// only as the throwaway `fishhawk verify wip` commit the gate judged — reset
-	// away and reachable from nothing. Pin the LAST verify_run head at
-	// refs/fishhawk/checkpoints/<run>/<stage>-verify and append the clause naming
-	// it to the failure reason, so the SHA reaches the stage's failure audit
-	// (the pull_request_failed reason for B/C, the bundle manifest's
-	// agent_failure_reason for A). Placed after every reason annotation so the
-	// clause is the LAST one (TruncateReason keeps the tail), and before the
-	// bundle is packed. FAIL-OPEN: a pin failure never changes the category or
-	// the exit. committedGateFailed is read again by the B/C report below.
-	//
-	// Only the agent pass's OWN change is pinned (verifyHeadNotAgentPass): a
-	// head a fix iteration, the auto-format absorb or a scope-amendment fold
-	// changed differs from the git_diff the trace shipped, so it is not pinned,
-	// and with no pin the B/C report below arms no reverify checkpoint — the
-	// next retry is an ordinary agent pass.
-	//
-	// Nor is a head verify already judged RED when the fix loop then ended on a
-	// pre-verify plumbing failure (#5172, verifyHeadJudgedRedThenUnjudged): that
-	// category-C failure is about the NEXT tree, never judged, so arming a
-	// reverify on the red head would re-verify a known-red commit and drop
-	// the fix re-invoke's work. The retry re-runs the agent instead. The same
-	// holds when the fix re-invoke stopped at the scope-amendment wait-poll
-	// bound (#5412, verifyFixAmendWaitExpired): the retry must re-run the agent
-	// with the operator's amendment decision folded, never re-verify the red head.
+	// Snapshot the committed gate verdict before diff coverage can demote a
+	// pass. A failure can preserve the last committed attempt for inspection
+	// even when it cannot supply a reverify checkpoint (#4190, #5596).
 	committedGateFailed := okBeforeCommittedGates && !res.OK && stageType == "implement" && !cfg.noPR
 	// committedVerifyPassed is the complement the pre-trace pin (#5535) reads:
 	// the committed gates judged the agent pass's tree and passed it. Captured
@@ -3256,27 +3280,15 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// post-gate demotion after a passing verify still pins (Y3). The two pins
 	// are disjoint: #4190's runs only when the gate failed.
 	committedVerifyPassed := okBeforeCommittedGates && res.OK && stageType == "implement" && !cfg.noPR
-	var verifyPin verifyHeadPin
-	verifyPinned := false
+	var verifyClause string
+	var reverifyPin *verifyHeadPin
 	if committedGateFailed {
 		repoDir := cfg.workingDir
 		if repoDir == "" {
 			repoDir = "."
 		}
-		why := verifyHeadNotAgentPass(ctx, repoDir, res.Events, len(cfg.scopeFiles) > scopeFilesAtAgentExit)
-		if why == "" && verifyHeadJudgedRedThenUnjudged(res.Events) {
-			why = verifyPinSkipRedHeadUnjudged
-		}
-		if why == "" && verifyFixAmendWaitExpired {
-			why = verifyPinSkipAmendmentWaitExpired
-		}
-		if why != "" {
-			_, _ = fmt.Fprintf(logSink,
-				`{"event":"verify_head_pin_skipped","run_id":%q,"stage_id":%q,"reason":%q}`+"\n",
-				cfg.runID, cfg.stageID, why)
-		} else if verifyPin, verifyPinned = pinVerifyHead(ctx, cfg, repoDir, res.Events, logSink); verifyPinned {
-			res.FailureReason += verifyHeadFailureSuffix(verifyPin.headSHA, verifyPin.ref)
-		}
+		verifyClause, reverifyPin = pinFailedVerifyHead(ctx, cfg, repoDir, res.Events,
+			len(cfg.scopeFiles) > scopeFilesAtAgentExit, verifyFixAmendWaitExpired, logSink)
 	}
 
 	// Diff-coverage measurement (#1888 / ADR-059). Placed AFTER the
@@ -3324,6 +3336,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		}
 		applyDiffCoverageNotMeasured(&res, ev)
 	}
+
+	// Keep the pin last after all annotations and any coverage failure
+	// replacement, for both the A manifest and the B/C failure report.
+	res.FailureReason += verifyClause
 
 	// Binding-assertion gate evidence (#1171). The authoritative gate runs in
 	// openPRAndShipArtifact's verifyCommit closure (category-B before the
@@ -3496,8 +3512,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	// Both variants ship per stage (E2.4): the raw bundle stays
 	// gated by S3 Object Lock for compliance; the redacted bundle
 	// is what default-readable surfaces (the SPA transcript view
-	// from #218) read. Identical event order, identical manifest
-	// timestamps — the only difference is `redaction.RedactDefault`
+	// from #218) read. The redacted upload may append a complete child handoff
+	// (ADR-174). The shared baseline has `redaction.RedactDefault`
 	// applied to each event's payload + the manifest's
 	// agent_failure_reason. The one exception to the raw variant's
 	// verbatim contract (E72.41 / #3793): on an acceptance stage the
@@ -3676,9 +3692,13 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			cfEvents, cfObservations = runPlanCounterfactuals(ctx, cfg, repoDir, res.Events, verifiedTreeSHA, planCounterfactuals, logSink)
 			res.Events = append(res.Events, cfEvents...)
 		}
+		// The reserved record must never enter gate evidence or the base stream.
+		res.Events = slices.DeleteFunc(res.Events, func(ev agent.Event) bool { return ev.Kind == bundle.KindChildPRBody })
 		if ev := composeGateEvidence(res.Events, len(scopePaths(cfg.scopeFiles)), gateIsolationEvidenceFor(gateIsolation), runnerCounterfactualObservations(cfObservations), runnerDemandSources(demandSources.Resolutions())); ev != nil {
 			res.Events = append(res.Events, *ev)
 		}
+
+		cfg.captureChildPR(willPushChild, res.OK, parkBound, acceptanceKnown, logSink)
 
 		// Scrub acceptance-bound values from the events BOTH variants are
 		// packed from (#3793). res.Events itself is not mutated; with no
@@ -3713,7 +3733,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		manifestRedacted := manifestRaw
 		manifestRedacted.AgentFailureReason = redactedReason
 		manifestRedacted.LogVariant = "redacted"
-		redBytes, _, err := bundle.PackBytes(manifestRedacted, redactedEvents)
+		redBytes, err := cfg.packRedacted(manifestRedacted, redactedEvents, logSink)
 		if err != nil {
 			_, _ = fmt.Fprintf(logSink,
 				`{"event":"runner_failed","reason":"bundle_pack_redacted","detail":%q}`+"\n", err.Error())
@@ -3739,10 +3759,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 	}
 
 	if cfg.uploadTrace {
-		// Hoist signing-key issuance so trace + plan share the same
-		// key. The /v0/runs/{id}/signing-key endpoint is one-shot per
-		// run; without this, plan upload issues a second key and the
-		// backend's idempotent-issuance check responds 409.
+		// Trace and plan share one terminal signing key, independent
+		// of any rotations by the bearer source.
 		if issuedKey == nil {
 			if client == nil {
 				client = newUploadClient(cfg.backendURL)
@@ -4096,7 +4114,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				`{"event":"acceptance_shipped","run_id":%q,"stage_id":%q,"artifact_id":%q,"verdict":%q,"content_hash":%q,"idempotent":%t}`+"\n",
 				cfg.runID, cfg.stageID, shipRes.ID, shipRes.Verdict, shipRes.ContentHash, shipRes.Idempotent)
 			// Scenario-corpus persistence (E72.4 / #3328), AFTER the verdict is
-			// shipped and bound to the pre-scenario head: record the pass, merge
+			// shipped and bound to the pre-scenario head: record surviving passes, merge
 			// the served retirements, commit acceptance/scenarios/** onto the run
 			// branch and report acceptance_scenarios_pushed. Best-effort — the
 			// verdict outcome is settled; every non-pushed path notes its reason
@@ -4115,7 +4133,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// gate's real category and reason. Category A is unchanged: the trace
 		// manifest's agent_failed already fails the stage.
 		//
-		// A standalone open-PR stage failing category C with a pinned verify head
+		// A standalone open-PR stage failing category C with an eligible agent-pass pin
 		// additionally carries a `reverify` checkpoint (head = the pinned WIP
 		// commit, base = its parent, branch = the stage's run branch, plus any
 		// agent-authored PR text, footer-free), so the retry re-verifies that
@@ -4126,7 +4144,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		if committedGateFailed && (res.FailureCategory == "B" || res.FailureCategory == "C") &&
 			(willOpenPR || willPushChild || willPushFixup) {
 			var cp *pushCheckpoint
-			if willOpenPR && res.FailureCategory == "C" && verifyPinned && supportsPushResume {
+			if willOpenPR && res.FailureCategory == "C" && reverifyPin != nil && supportsPushResume {
 				routing, rerr := resolveImplementBranchRouting(ctx, cfg, cfg.workingDir, resolveImplementBaseRef(cfg))
 				if rerr == nil && routing.branch != "" {
 					title, body, agentAuthored, _ := prTitleAndBodyParts(cfg, routing.branch, logSink)
@@ -4134,7 +4152,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 						title, body = "", ""
 					}
 					cp = &pushCheckpoint{
-						branch: routing.branch, headSHA: verifyPin.headSHA, baseSHA: verifyPin.baseSHA, armed: true,
+						branch: routing.branch, headSHA: reverifyPin.headSHA, baseSHA: reverifyPin.baseSHA, armed: true,
 						resumeKind: resumeKindReverify,
 						prTitle:    title, prBody: body,
 					}
@@ -4143,7 +4161,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 					bindReviewObligation(cfg, logSink, cp, nil)
 					_, _ = fmt.Fprintf(logSink,
 						`{"event":"reverify_checkpoint_armed","run_id":%q,"stage_id":%q,"branch":%q,"head_sha":%q,"base_sha":%q,"ref":%q}`+"\n",
-						cfg.runID, cfg.stageID, routing.branch, verifyPin.headSHA, verifyPin.baseSHA, verifyPin.ref)
+						cfg.runID, cfg.stageID, routing.branch, reverifyPin.headSHA, reverifyPin.baseSHA, reverifyPin.ref)
 				}
 			}
 			_, _ = fmt.Fprintf(logSink,
@@ -4177,17 +4195,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// standalone no-changes arm can report a held stage instead of
 			// returning nil over it.
 			prCheckpoint.traceHeldForPush = heldForPush
-			// Arm the per-stage agent-handoff memo (#2840) immediately before
-			// the FIRST openPRAndShipArtifact call. Arming here — rather than
-			// capturing eagerly above the retry — is what keeps the first pass
-			// byte-identical: the first read still happens INSIDE
-			// openPRAndShipArtifact, at the same point in the log, with the same
-			// emits in the same order. Only a SECOND pass (the base-rebase
-			// re-invoke retry below, or any future third) consults the memo.
-			// Nothing else in the process is armed, so the plan/acceptance
-			// stages, the held-commit resume and the fix-up-only paths are
-			// unchanged.
-			cfg.handoff = &agentHandoff{}
+			// Preserve the one-shot child snapshot through commit and report.
+			if cfg.handoff == nil {
+				cfg.handoff = &agentHandoff{}
+			}
 			// Migration-number collision park (#2748). Placed HERE, immediately
 			// before the ship, and NOT inside verifyCommit: by the time that
 			// closure runs, CommitAndPush has already staged the scope-only
@@ -4292,6 +4303,7 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 					supplemental := diffExemptions(reinvokeExemptions, sealedExemptions)
 					// Re-assert the caller-set held flag: no arm assignment preserves it.
 					prCheckpoint.traceHeldForPush = heldForPush
+					cfg.captureChildPR(willPushChild, res.OK, parkBound, acceptanceKnown, logSink)
 					// The re-invoke ship reuses the SAME checkpoint out-parameter: the
 					// first attempt failed before the push (a base-rebase conflict is a
 					// commit-time failure), so nothing was armed, and the re-invoke's
@@ -4466,9 +4478,8 @@ func bundleStageID(cfg config) string {
 
 // uploadTrace ships the bundle bytes to the backend's trace
 // endpoint. If `client` is nil, a fresh client is constructed; if
-// `issued` is nil, a signing key is issued. Both are reused from
-// the prompt-fetch path when --fetch-prompt is set, since the
-// signing-key endpoint is one-shot per run.
+// `issued` is nil, a signing key is issued. run normally supplies
+// the client and the terminal signing key.
 //
 // Returns the backend's 202 result on accepted, whose StageState and
 // StageFailureKind (#5535) tell run() whether the stage is held for its push
@@ -4498,15 +4509,27 @@ func uploadTrace(ctx context.Context, cfg config, variant string, bundleBytes []
 		issued = key
 	}
 
-	res, err := client.ShipTrace(ctx, upload.ShipArgs{
+	args := upload.ShipArgs{
 		RunID:      cfg.runID,
 		StageID:    cfg.stageID,
 		Variant:    variant,
 		Bundle:     bundleBytes,
 		PrivateKey: issued.PrivateKey,
-	})
+	}
+	if variant == "redacted" {
+		args.ChildPR, args.ChildBundle = cfg.childPR, cfg.childBundle
+	}
+	res, err := client.ShipTrace(ctx, args)
 	if err != nil {
 		return nil, fmt.Errorf("ship trace (%s): %w", variant, err)
+	}
+	if res == nil {
+		return nil, fmt.Errorf("ship trace (%s): missing acknowledgment", variant)
+	}
+	if args.ChildPR != nil {
+		// ShipTrace checks the actual 202 against the selected bytes. A
+		// baseline success proves omission, a bad receipt leaves uncertainty.
+		args.ChildPR.Unavailable = !args.ChildPR.CandidateSent
 	}
 	_, _ = fmt.Fprintf(logSink,
 		`{"event":"trace_uploaded","run_id":%q,"stage_id":%q,"variant":%q,"content_hash":%q,"stage_state":%q,"stage_failure_kind":%q}`+"\n",
@@ -4516,8 +4539,7 @@ func uploadTrace(ctx context.Context, cfg config, variant string, bundleBytes []
 }
 
 // uploadPlan ships the validated plan-out file to /v0/runs/{run_id}/plan.
-// Reuses the signing key issued earlier in the run (during prompt
-// fetch or by uploadTrace). Returns nil on 201/200.
+// Reuses the terminal signing key when supplied. Returns nil on 201/200.
 //
 // The plan is read fresh from disk rather than handed in; the
 // upstream call site already validated the file and we want one
@@ -4531,8 +4553,6 @@ func uploadPlan(ctx context.Context, cfg config, logSink io.Writer, client uploa
 	}
 
 	if issued == nil {
-		// One-shot per run; if neither --fetch-prompt nor uploadTrace
-		// have run, this branch is the issuer.
 		key, err := issueSigningKey(ctx, client, cfg, logSink)
 		if err != nil {
 			return fmt.Errorf("issue key: %w", err)
@@ -4741,13 +4761,13 @@ type reasoningEffort struct {
 // The temp file is 0o600 — bundle-style defense in depth, since prompts
 // may include issue bodies that the customer would prefer not to leave on
 // the runner's filesystem world-readable.
-func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, supportsAmendmentPark bool, supportsPatchCoverageOutcome bool, verifyScopedPrepass string, err error) {
+func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key *upload.IssuedKey, logSink io.Writer) (path string, stageType string, agentTimeoutSecs int, verifyCmd string, verifyTimeoutSecs int, verifyMaxIterations int, decomposedFromRunID string, minRunnerVersion string, agentVersionRange string, agentSelfRetry bool, maxRetriesSnapshot int, retryAttempt int, scopeFiles []upload.ScopeFile, commitAuthorName string, commitAuthorEmail string, fixup bool, fixupBranch string, fixupExpectedHeadSHA string, bindingAssertions []upload.BindingAssertion, fixupApplyPatches []upload.FixupApplyPatch, sliceIndex int, scopeExemptions []upload.ScopeExemption, openPRFromHeldCommit bool, heldCommitSHA string, heldCommitBranch string, heldCommitBaseSHA string, heldCommitResumeKind string, heldCommitVerifiedTreeSHA string, supportsPushResume bool, heldCommitPRTitle string, heldCommitPRBody string, implementModel string, planModel string, egressTargetHosts []string, acceptanceCriteriaIDs []string, acceptanceExpectedHeadSHA string, diffCoverage *upload.DiffCoverageConfig, conflictResolution *conflictResolutionRequest, acceptanceReplay acceptanceReplayInputs, forgeWrites string, stageAttempt string, effort reasoningEffort, gateContainer *upload.GateContainerConfig, mergeCandidate *mergeCandidateVerifyRequest, counterfactuals []upload.CounterfactualSpec, fixupPolicyIncrement bool, heldCommitReviewObligation *upload.ReviewObligation, supportsReviewObligationResume bool, planRevision bool, sliceGate *upload.SliceGateConfig, acceptanceProvisioner string, supportsAmendmentPark bool, supportsPatchCoverageOutcome bool, verifyScopedPrepass string, childPrompt childPRPrompt, err error) {
 	got, fetchErr := client.FetchPrompt(ctx, upload.FetchPromptArgs{
 		StageID:    cfg.stageID,
 		PrivateKey: key.PrivateKey,
 	})
 	if fetchErr != nil {
-		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", fetchErr
+		return "", "", 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplayInputs{}, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fetchErr
 	}
 	_, _ = fmt.Fprintf(logSink,
 		`{"event":"prompt_fetched","stage_id":%q,"stage_type":%q,"prompt_hash":%q,"prompt_bytes":%d}`+"\n",
@@ -4762,20 +4782,20 @@ func fetchPromptToFile(ctx context.Context, client uploadClient, cfg config, key
 	acceptanceReplay = acceptanceReplayInputsFromPrompt(got)
 	tmp, tmpErr := os.CreateTemp("", "fishhawk-prompt-*.txt")
 	if tmpErr != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", fmt.Errorf("create prompt temp file: %w", tmpErr)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("create prompt temp file: %w", tmpErr)
 	}
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", fmt.Errorf("chmod prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("chmod prompt temp file: %w", err)
 	}
 	if _, err := tmp.WriteString(got.Prompt); err != nil {
 		_ = tmp.Close()
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", fmt.Errorf("write prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("write prompt temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", fmt.Errorf("close prompt temp file: %w", err)
+		return "", stageType, 0, "", 0, 0, "", "", "", false, 0, 0, nil, "", "", false, "", "", nil, nil, 0, nil, false, "", "", "", "", "", false, "", "", "", "", nil, nil, "", nil, nil, acceptanceReplay, "", "", reasoningEffort{}, nil, nil, nil, false, nil, false, false, nil, "", false, false, "", childPRPrompt{}, fmt.Errorf("close prompt temp file: %w", err)
 	}
-	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, got.SupportsAmendmentPark, got.SupportsPatchCoverageOutcome, got.VerifyScopedPrepass, nil
+	return tmp.Name(), got.StageType, got.AgentTimeoutSeconds, got.VerifyCommand, got.VerifyTimeoutSeconds, got.VerifyMaxIterations, got.DecomposedFromRunID, got.MinRunnerVersion, got.AgentVersionRange, got.AgentSelfRetry, got.MaxRetriesSnapshot, got.RetryAttempt, got.ScopeFiles, got.CommitAuthorName, got.CommitAuthorEmail, got.Fixup, got.FixupBranch, got.FixupExpectedHeadSHA, got.BindingAssertions, got.FixupApplyPatches, got.SliceIndex, got.ScopeExemptions, got.OpenPRFromHeldCommit, got.HeldCommitSHA, got.HeldCommitBranch, got.HeldCommitBaseSHA, got.HeldCommitResumeKind, got.HeldCommitVerifiedTreeSHA, got.SupportsPushResume, got.HeldCommitPRTitle, got.HeldCommitPRBody, got.ImplementModel, got.PlanModel, got.EgressTargetHosts, got.AcceptanceCriteriaIDs, got.AcceptanceExpectedHeadSHA, got.DiffCoverage, conflictResolutionFromPrompt(got), acceptanceReplayInputsFromPrompt(got), got.ForgeWrites, got.StageAttempt, reasoningEffort{value: got.ReasoningEffort, source: got.ReasoningEffortSource}, got.GateContainer, mergeCandidateVerifyFromPrompt(got), got.Counterfactuals, got.FixupPolicyIncrement, got.HeldCommitReviewObligation, got.SupportsReviewObligationResume, got.PlanRevision, got.SliceGate, got.AcceptanceProvisioner, got.SupportsAmendmentPark, got.SupportsPatchCoverageOutcome, got.VerifyScopedPrepass, childPRPrompt{supported: got.SupportsChildPRBodyStatus, status: got.HeldCommitPRBodyStatus, rawBytes: got.HeldCommitPRBodyRawBytes}, nil
 }
 
 func logStartup(w io.Writer, cfg config) {
@@ -6484,7 +6504,7 @@ func verifyFailureExcerpt(out string) string {
 // empty tree would silently disable the invariant. A fix re-invoke stopped at
 // the scope-amendment wait-poll bound (#5412) returns an error wrapping
 // agent.ErrAmendmentWaitExpired with res already failed category C; the call
-// site keeps C and withholds the verify-head pin. Empty is returned only on
+// site keeps C and withholds reverify. Empty is returned only on
 // the no-verdict paths: nothing-staged pass, failure, and exhaustion.
 //
 // cfg is a POINTER (#3434): the mid-loop re-fold writes approved amendment
@@ -6496,6 +6516,7 @@ func verifyFailureExcerpt(out string) string {
 // (ErrPushedTreeNotVerified). client + mcpToken are the fold's fetch seam; a
 // nil client or empty token makes the re-fold a guaranteed no-op.
 func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcpToken string, invoker agent.Invoker, baseInv agent.Invocation, res *agent.Result, logSink io.Writer) (bool, string, error) {
+	invoker = &stageInvoker{Invoker: invoker, cfg: cfg}
 	repoDir := cfg.workingDir
 	if repoDir == "" {
 		repoDir = "."
@@ -7266,19 +7287,6 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		// next iteration re-commits scope-only onto the same base.
 		reinvoked = true
 		fixInv := baseInv
-		// Each re-invocation gets the full agent timeout again, so hand it a
-		// refreshed bearer rather than the (possibly expired) inherited one
-		// (#3255). Only when the inherited Env already CARRIES a token — a
-		// credential-free stage is never handed one here. The map is cloned
-		// so baseInv's Env is not mutated in place.
-		if _, ok := baseInv.Env["FISHHAWK_API_TOKEN"]; ok && cfg.mcpTokens != nil {
-			env := make(map[string]string, len(baseInv.Env))
-			for k, v := range baseInv.Env {
-				env[k] = v
-			}
-			env["FISHHAWK_API_TOKEN"] = cfg.freshMCPToken(ctx, baseInv.Env["FISHHAWK_API_TOKEN"])
-			fixInv.Env = env
-		}
 		// The embedded verify output is BOUNDED (#3408): the adapters pass the
 		// whole prompt as one argv string, so an unbounded CombinedOutput can
 		// push the spawn past the OS argument-size limit (E2BIG). The full
@@ -7505,8 +7513,8 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		res.FailureReason = "verify-fix: the fix re-invocation exceeded the sanctioned scope-amendment wait-poll bound; " +
 			"decide the pending amendment, then fishhawk_retry_stage re-runs the stage: " + amendWaitErr.Error()
 		// Returned (it wraps agent.ErrAmendmentWaitExpired) so run() can withhold
-		// the verify-head pin and the reverify checkpoint; run() does NOT demote
-		// it to category B.
+		// the reverify checkpoint even if it pins a changed head for inspection.
+		// It does NOT demote it to category B.
 		return reinvoked, "", amendWaitErr
 	}
 
@@ -7528,8 +7536,8 @@ func runVerifyFixLoop(ctx context.Context, cfg *config, client uploadClient, mcp
 		// compile gate is Go-only and runs no tests, so proceeding would push
 		// an unverified tree. The stage fails category C instead, the same
 		// treatment as a refused / unavailable / timed-out gate; there is no
-		// in-place re-run (fishhawk_retry_stage re-runs it). run() never pins
-		// an earlier red head for this failure (verifyHeadJudgedRedThenUnjudged).
+		// in-place re-run (fishhawk_retry_stage re-runs it). An earlier changed
+		// head can be inspected but never resumed (verifyHeadJudgedRedThenUnjudged).
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"verify_fix_skipped","run_id":%q,"stage_id":%q,"detail":%q}`+"\n",
 			cfg.runID, cfg.stageID, lastIterErr.Error())
@@ -8419,6 +8427,7 @@ were CONSUMED by the attempt that failed, so they no longer exist on disk:
 // ORIGINAL conflict error rather than retrying the push with a tree the agent
 // itself did not vouch for.
 func reinvokeOnBaseRebaseConflict(ctx context.Context, cfg config, invoker agent.Invoker, baseInv agent.Invocation, res *agent.Result, conflictErr error, logSink io.Writer) error {
+	invoker = &stageInvoker{Invoker: invoker, cfg: &cfg}
 	repoDir := cfg.workingDir
 	if repoDir == "" {
 		repoDir = "."
@@ -8474,6 +8483,17 @@ func reinvokeOnBaseRebaseConflict(ctx context.Context, cfg config, invoker agent
 	for attempt := 1; attempt <= maxFixInvokeInfraRetries; attempt++ {
 		// #4023: the re-land is an agent phase of its own.
 		stagePhasesFrom(ctx).beginAgent()
+		// A child starts a new generation, including on an infra retry.
+		// Clear both disk candidates. Never replay a prior PR on a miss.
+		if cfg.decomposedFromRunID != "" {
+			if !sweepStalePullRequestDescription(cfg, logSink) {
+				return errors.New("base-rebase re-invoke: cannot clear stale child PR handoff")
+			}
+			// Preserve only the commit-message memo across generations.
+			if h := cfg.handoff; h != nil {
+				*h = agentHandoff{cmSubject: h.cmSubject, cmBody: h.cmBody, cmStored: h.cmStored}
+			}
+		}
 		reRes, reErr = invoker.Invoke(ctx, reinvokeInv)
 		if reErr == nil {
 			break
@@ -9294,7 +9314,7 @@ func verifyRunEvent(command, headSHA, treeSHA string, exitCode int, output, outc
 }
 
 // verifyPinSkipRedHeadUnjudged is the verify_head_pin_skipped reason for a
-// head withheld by verifyHeadJudgedRedThenUnjudged (#5172).
+// head with an unchanged tree withheld by verifyHeadJudgedRedThenUnjudged (#5172).
 const verifyPinSkipRedHeadUnjudged = "plumbing_failure_after_red_verify"
 
 // verifyPinSkipAmendmentWaitExpired is the verify_head_pin_skipped reason when
@@ -10746,6 +10766,9 @@ func openHeldCommitPR(ctx context.Context, cfg config, heldSHA, heldBranch, held
 	// of falling into the PR-open + artifact tail. Every non-push kind is
 	// refused for a child before any token mint or forge touch.
 	isChildResume := cfg.decomposedFromRunID != ""
+	if isChildResume && isPushResume {
+		cfg.useHeldChildPR(servedPRBody)
+	}
 	pushed := false
 	failedReason := "scope_exempt_open_pr"
 	switch {
@@ -10877,6 +10900,18 @@ func openHeldCommitPR(ctx context.Context, cfg config, heldSHA, heldBranch, held
 	}
 	if client == nil {
 		client = newUploadClient(cfg.backendURL)
+	}
+
+	// Held pushes bypass setupMCP. Use ordinary signed run issuance once
+	// for both the push report and any re-arm, without a checkout binding
+	// or agent environment. A failed mint leaves only the baseline report.
+	if cfg.childPR != nil {
+		source := newAttemptMCPTokenSource(client, cfg.runID, issued, nil, logSink)
+		if _, err := source.mint(ctx); err != nil {
+			cfg.childPR = nil
+		} else {
+			cfg.childPR.ProbeToken = source.probeToken
+		}
 	}
 
 	repoSlug := cfg.githubRepo
@@ -11019,17 +11054,7 @@ func openHeldCommitPR(ctx context.Context, cfg config, heldSHA, heldBranch, held
 		// re-publishes idempotently and re-reports.
 		if isChildResume {
 			filesChanged := heldCommitFilesChanged(ctx, cfg.workingDir, heldBaseSHA, heldSHA, cfg.runID, cfg.stageID, logSink)
-			if _, err := client.ShipPullRequest(ctx, upload.ShipPullRequestArgs{
-				RunID:             cfg.runID,
-				StageID:           cfg.stageID,
-				PrivateKey:        issued.PrivateKey,
-				Outcome:           "pushed",
-				Branch:            branch,
-				HeadSHA:           heldSHA,
-				BaseSHA:           heldBaseSHA,
-				FilesChangedCount: filesChanged,
-				PRBody:            servedPRBody,
-			}); err != nil {
+			if err := reportChildPush(ctx, cfg, client, issued, branch, heldSHA, heldBaseSHA, filesChanged, servedPRBody); err != nil {
 				return fail(heldCommitShipCategory(err), fmt.Sprintf("report child push from held commit: %v", err))
 			}
 			_, _ = fmt.Fprintf(logSink,
@@ -11760,6 +11785,11 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 	// the (run/stage-keyed, #1777) PR-description handoff unchanged. Overridden
 	// below on the isFixup path.
 	commitMessage, cmSource := implementCommitMessageParts(cfg, title, body, logSink)
+	// Keep the historical Git fallback above. Both checkpoint arms and
+	// the push report use the same footer-free, pre-redacted input.
+	if cfg.childPR != nil {
+		agentPRBody = cfg.childPR.Body
+	}
 	// #3012. ORDERING IS LOAD-BEARING: the marker is applied AFTER
 	// implementCommitMessageParts, which on the no-sidecar path composes the
 	// commit message from title + body. Marking first would stamp the marker into
@@ -12962,22 +12992,12 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 		// the backend persists it on the child_pushed audit entry (no PR
 		// artifact) and splices the slice's `## Test plan` / `## Notes` into
 		// the parent's consolidated PR. agentPRBody is empty when the agent
-		// wrote no handoff, keeping the report byte-identical. No title is
+		// wrote no handoff. Capable reports also describe that absence. No title is
 		// sent — the consolidated heading uses the approved sub_plan title. A
 		// report error is category-C (network) and is surfaced like the
 		// success ShipPullRequest error below so the failure path reports it.
 		filesChanged := childPushFilesChanged(ctx, cap.BaseSHA, baseRef, repoDir, cfg.runID, cfg.stageID, logSink)
-		if _, err := client.ShipPullRequest(ctx, upload.ShipPullRequestArgs{
-			RunID:             cfg.runID,
-			StageID:           cfg.stageID,
-			PrivateKey:        issued.PrivateKey,
-			Outcome:           "pushed",
-			Branch:            branch,
-			HeadSHA:           cap.HeadSHA,
-			BaseSHA:           cap.BaseSHA,
-			FilesChangedCount: filesChanged,
-			PRBody:            agentPRBody,
-		}); err != nil {
+		if err := reportChildPush(ctx, cfg, client, issued, branch, cap.HeadSHA, cap.BaseSHA, filesChanged, agentPRBody); err != nil {
 			return fmt.Errorf("report child push: %w", err)
 		}
 		_, _ = fmt.Fprintf(logSink,
@@ -13171,6 +13191,17 @@ func childNoChangesReason(sliceIndex int) string {
 		sliceIndex, sliceIndex-1)
 }
 
+// reportChildPush uses the same delivery path for an ordinary child and
+// a held publish. PRBody remains the legacy input if a probe fails.
+func reportChildPush(ctx context.Context, cfg config, client uploadClient, issued *upload.IssuedKey, branch, head, base string, filesChanged int, body string) error {
+	_, err := client.ShipPullRequest(ctx, upload.ShipPullRequestArgs{
+		RunID: cfg.runID, StageID: cfg.stageID, PrivateKey: issued.PrivateKey,
+		Outcome: "pushed", Branch: branch, HeadSHA: head, BaseSHA: base,
+		FilesChangedCount: filesChanged, PRBody: body, ChildPR: cfg.childPR,
+	})
+	return err
+}
+
 // reportPullRequestFailure POSTs a failure-outcome body to
 // /v0/runs/{run_id}/pull-request so the backend fails the implement stage
 // its trace gate left in `running` (#742). In push_and_open_pr mode the
@@ -13179,11 +13210,8 @@ func childNoChangesReason(sliceIndex int) string {
 // reported here — otherwise the gated stage hangs in `running` until the
 // SLA watchdog reaps it, instead of landing `failed` (retryable for C).
 //
-// category is "B" (ErrPullRequestInvalid / ErrCommitWouldNotCompile) or
-// "C" (network, git, GitHub API). Best-effort: a report failure is logged
-// but never changes the runner's exit — the failed exit already stands.
-// reportPullRequestFailure ships a {outcome:"failed"} report so the backend
-// fails a stage the trace gate left in `running`. It returns nil when the report
+// Category is "B" (ErrPullRequestInvalid / ErrCommitWouldNotCompile) or
+// "C" (network, git, GitHub API). It returns nil when the report
 // landed (or when there is nothing to report against — no signing key/client),
 // and the report error otherwise. Proposal (c) of #1791: a terminal-reporter
 // path that today reports 'failed' then `return nil` (exit 0) can propagate this
@@ -13191,11 +13219,9 @@ func childNoChangesReason(sliceIndex int) string {
 // report itself failed. ShipPullRequest truncates the reason to the 32*1024 body
 // cap (#1791), so a normal oversized reason no longer 413s here.
 //
-// checkpoint, when non-nil, is the #2169 PR-open checkpoint: the coordinates of
-// a commit CommitAndPush already landed on the run branch before the failure.
-// It rides the failure report so the backend can record it and a later
-// retry_stage resumes the PR open with no agent re-invocation. nil on every
-// pre-push failure path, which keeps those report bodies byte-identical.
+// A checkpoint can describe an already published commit, a locally
+// verified push (including a synthesized child commit), or a reverify pin.
+// Only a child push checkpoint carries handoff evidence.
 func reportPullRequestFailure(ctx context.Context, cfg config, logSink io.Writer, client uploadClient, issued *upload.IssuedKey, category, reason string, checkpoint *pushCheckpoint) error {
 	if issued == nil || client == nil {
 		return nil
@@ -13213,11 +13239,12 @@ func reportPullRequestFailure(ctx context.Context, cfg config, logSink io.Writer
 		args.HeadSHA = checkpoint.headSHA
 		args.BaseSHA = checkpoint.baseSHA
 		args.TreeSHA = checkpoint.verifiedTreeSHA
-		// #2570: the checkpoint's PR text rides the report too, so the resume
-		// opens a real pull request. Empty on every pre-push failure (the
-		// checkpoint is the zero value there), keeping that body byte-identical.
+		// #2570: preserve the text for a standalone PR or a child report.
 		args.PRTitle = checkpoint.prTitle
 		args.PRBody = checkpoint.prBody
+		if checkpoint.resumeKind == resumeKindPush {
+			args.ChildPR = cfg.childPR
+		}
 		// E45.86 / #3621: emit resume_kind ONLY for the NEW kinds. The legacy
 		// pr_open checkpoint and every pre-push failure emit NO key at all, so
 		// today's report body is BYTE-IDENTICAL and an old backend's
@@ -15541,7 +15568,9 @@ func emitPRBodyNotComposed(logSink io.Writer, cfg config, reason prBodyReason, c
 // body AND the initial commit message — losing the agent's `Closes #N` and the
 // issue auto-close (PRs #2741/#2755/#2776/#2779).
 //
-// THREE RULES, each a separate control with its own counterfactual test:
+// A capable child freezes even a miss for one agent generation (ADR-174).
+// A new child invocation replaces its PR snapshot. Commit sidecars and
+// standalone PR descriptions keep the following three rules:
 //
 //	(a) ALWAYS attempt the FRESH read first; never short-circuit on a stored
 //	    value. baseRebaseConflictPrompt re-requests both handoffs by absolute
@@ -15578,6 +15607,7 @@ func emitPRBodyNotComposed(logSink io.Writer, cfg config, reason prBodyReason, c
 // nothing. That is what keeps every un-armed path — the plan and acceptance
 // stages, the held-commit resume, every fix-up pass — byte-identical to before.
 type agentHandoff struct {
+	childFrozen bool
 	// Captured PR-description handoff (rule b: written only on prSourceAgent).
 	prTitle  string
 	prBody   string
@@ -15596,6 +15626,9 @@ type agentHandoff struct {
 // applied. Signature-identical to the loader so the call site does not change
 // shape; nil-tolerant so an un-armed stage is a pure load.
 func (h *agentHandoff) pullRequest(cfg config, logSink io.Writer) (title, body string, kind prSource, reason prBodyReason) {
+	if h != nil && h.childFrozen {
+		return h.prTitle, h.prBody, h.prKind, h.prReason
+	}
 	// Rule (a): the fresh read ALWAYS runs, and it runs FIRST — including its
 	// own delete-after-read, its pr_template_* warnings and its
 	// pr_description_legacy_path deprecation event. This is what makes the
@@ -15686,7 +15719,7 @@ func (h *agentHandoff) commitMessage(cfg config, logSink io.Writer) (subject, bo
 // are already accurate.
 func loadAgentAuthoredPR(cfg config, logSink io.Writer) (title, body string, kind prSource, reason prBodyReason) {
 	keyed := pullRequestDescriptionPath(cfg.runID, cfg.stageID)
-	raw, err := readSidecarBounded(keyed)
+	raw, err := readPRSidecar(keyed)
 	path := keyed
 	if err != nil {
 		if errors.Is(err, errSidecarTooLarge) {
@@ -15717,7 +15750,7 @@ func loadAgentAuthoredPR(cfg config, logSink io.Writer) (title, body string, kin
 		}
 		// Keyed path absent: fall back to the legacy fixed path so a fixed-path
 		// prompt render (an older agent/prompt) still lands its PR text.
-		legacyRaw, legacyErr := readSidecarBounded(legacyPullRequestDescriptionPath)
+		legacyRaw, legacyErr := readPRSidecar(legacyPullRequestDescriptionPath)
 		if legacyErr != nil {
 			if errors.Is(legacyErr, errSidecarTooLarge) {
 				// Over the ceiling on the legacy path: same treatment as the
@@ -15785,10 +15818,13 @@ func loadAgentAuthoredPR(cfg config, logSink io.Writer) (title, body string, kin
 	}
 
 	// Split into title (first line) + body (rest after blank line).
-	// We tolerate either CRLF or LF; normalize to LF for the body.
+	// Split on LF. Preserve internal CRLF and trailing spaces in the body.
 	lines := strings.SplitN(text, "\n", 2)
 	title = strings.TrimSpace(lines[0])
 	if title == "" {
+		if cfg.childPR != nil && strings.TrimSpace(text) == "" {
+			return "", "", prSourceFallback, prBodyReasonEmptyFile
+		}
 		_, _ = fmt.Fprintf(logSink,
 			`{"event":"pr_template_invalid","reason":%q,"path":%q}`+"\n",
 			"empty title line", path)
@@ -15827,4 +15863,100 @@ func loadAgentAuthoredPR(cfg config, logSink io.Writer) (title, body string, kin
 	}
 
 	return title, rest, prSourceAgent, prBodyReasonNone
+}
+
+// childPRPrompt is local to one signed fetch. Prior loss applies only to
+// the held commit, never to a new invocation.
+type childPRPrompt struct {
+	supported bool
+	status    string
+	rawBytes  *int
+}
+
+// Seams for an incomplete read, uncertain redaction and pack refusals.
+var (
+	readPRSidecar = readSidecarBounded
+	redactChildPR = func(body string, known *redaction.KnownValues) (string, error) {
+		out, _ := redaction.RedactDefaultKnown([]byte(body), known)
+		return string(out), nil
+	}
+	packChildPR = bundle.PackWithChildPRBody
+)
+
+// probeToken reads the existing run credential without minting or refreshing
+// one on the terminal budget. Credential-free runs retain baseline fallback.
+func (s *mcpTokenSource) probeToken() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.token
+}
+
+// captureChildPR consumes the final handoff once per successful agent
+// generation. The original stays in the memo for the Git fallback. Only
+// the complete, redacted text goes to the delivery client.
+func (cfg *config) captureChildPR(willPushChild, success, parked bool, known *redaction.KnownValues, logSink io.Writer) {
+	if !willPushChild || !success || parked || !cfg.uploadTrace || !cfg.childPrompt.supported || cfg.stageAttempt == "" {
+		return
+	}
+	if cfg.handoff == nil {
+		cfg.handoff = &agentHandoff{}
+	}
+	h := cfg.handoff
+	previous := cfg.childPR
+	d := &upload.ChildPRDelivery{Supported: true, StageAttempt: cfg.stageAttempt, ProbeToken: cfg.mcpTokens.probeToken}
+	cfg.childPR = d
+	h.prTitle, h.prBody, h.prKind, h.prReason = loadAgentAuthoredPR(*cfg, logSink)
+	h.childFrozen = true
+	if h.prKind != prSourceAgent {
+		d.Withheld = h.prReason != prBodyReasonHandoffAbsent && h.prReason != prBodyReasonEmptyFile
+		return
+	}
+	if !utf8.ValidString(h.prTitle) || !utf8.ValidString(h.prBody) || bundle.ChildPRPlaceholder(h.prBody) {
+		d.Withheld = true
+		return
+	}
+	if strings.TrimSpace(h.prBody) == "" {
+		return
+	}
+	body, err := redactChildPR(h.prBody, known)
+	if err != nil || !utf8.ValidString(body) || strings.TrimSpace(body) == "" {
+		d.Withheld = true
+		return
+	}
+	d.Body = body
+	if previous != nil {
+		// The trace is sealed. Only the same complete text can reuse
+		// the opaque receipt, even when both fitted prefixes are equal.
+		d.Unavailable = previous.Unavailable || previous.Body != body
+		if !d.Unavailable {
+			d.Receipt = previous.Receipt
+		}
+	}
+}
+
+func (cfg *config) packRedacted(in bundle.PackInputs, events []agent.Event, logSink io.Writer) ([]byte, error) {
+	if cfg.childPR == nil || cfg.childPR.Body == "" {
+		b, _, err := bundle.PackBytes(in, events)
+		return b, err
+	}
+	packed, err := packChildPR(in, events, cfg.childPR.Body)
+	if packed.Omitted != "" {
+		_, _ = fmt.Fprintf(logSink, `{"event":"child_pr_body_omitted","reason":%q}`+"\n", packed.Omitted)
+	}
+	cfg.childBundle = packed.Candidate
+	return packed.Baseline, err
+}
+
+// useHeldChildPR binds only what this fetch served. The controller owns
+// the link from the consuming dispatch to the original trace attempt.
+func (cfg *config) useHeldChildPR(body string) {
+	if cfg.childPrompt.supported && cfg.stageAttempt != "" {
+		cfg.childPR = &upload.ChildPRDelivery{
+			Supported: true, StageAttempt: cfg.stageAttempt, Resumed: true, ProbeToken: cfg.mcpTokens.probeToken,
+			Body: body, PriorStatus: cfg.childPrompt.status, PriorBytes: cfg.childPrompt.rawBytes,
+		}
+	}
 }

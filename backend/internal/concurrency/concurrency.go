@@ -377,6 +377,39 @@ type PromoteRequest struct {
 	// Placement is the keying mode (promote_placement.go); the zero value,
 	// PlaceAheadOfAll, is the operator promote's.
 	Placement PromotePlacement
+	// Guard is OPTIONAL (nil: no check). It runs inside the promotion
+	// transaction, under every group lock and the stage row lock, after the
+	// old positions are read (step 5) and BEFORE the order key is written
+	// (step 6), and only when the stage is not already first. It sees every
+	// fresh waiter the promote passes: complete and uncapped (README.md §
+	// "Promote", "Promote guard"). Its reads must run on tx, never on another
+	// pooled connection while the group locks are held. A non-nil error is
+	// returned wrapped (%w) and rolls the whole promotion back: nothing is
+	// written and Record is not called. Guard with PlaceBehindPromoted is
+	// ErrInvalidRequest.
+	Guard func(ctx context.Context, tx pgx.Tx, passed []PassedWaiter) error
+	// Tx is OPTIONAL. When non-nil, the Postgres store runs the promotion on
+	// a savepoint of Tx (pgx.BeginFunc on Tx) instead of beginning its own
+	// transaction on the pool: it takes no second connection, and the
+	// promotion commits or rolls back with the caller's transaction. The
+	// watch promote passes WithLiveSeat's transaction (#6019, approval
+	// condition T2). Tx's tenant GUC, when set, applies to the promotion's
+	// statements; their account scoping stays explicit. The memory store
+	// ignores it.
+	Tx pgx.Tx
+}
+
+// PassedWaiter is one fresh waiter a promote passes: strictly ahead of the
+// promoted stage, before the write, in ANY group of its set and account.
+// Each stage appears once, however many of the set's groups it waits in.
+type PassedWaiter struct {
+	StageID uuid.UUID
+	RunID   uuid.UUID
+	// Repo is the waiter's run repository (runs.repo).
+	Repo string
+	// Promoted reports the waiter carries an order key in its current queue
+	// episode (an earlier promote keyed it), on any of its rows.
+	Promoted bool
 }
 
 // Promotion is Promote's verdict. Its top-level GroupKey, Limit, positions

@@ -1,0 +1,14 @@
+id: scenario:issue-6360/ordinary-records
+statement: Unchanged records exit 0. Default checks the Records table, a directory alone skips it and explicit table mode restores it.
+verify_hint: Compare check-adr stdout row counts and skip notice. No stderr or block output.
+steps: From candidate root run scripts/check-adr, scripts/check-adr docs/adr and scripts/check-adr --records-table docs/adr. Compare both streams and statuses.
+assertions:
+    expected: All exit 0 with table compared by default and on request only for explicit directory.
+    observed_at_record: 168 records each, 168 table rows in default and explicit table mode. Directory alone printed skip notice. No stderr or blocks.
+    repro_handle: From candidate root run scripts/check-adr, scripts/check-adr docs/adr and scripts/check-adr --records-table docs/adr. Compare both streams and statuses.
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

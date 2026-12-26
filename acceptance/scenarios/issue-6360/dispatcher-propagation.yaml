@@ -1,0 +1,14 @@
+id: scenario:issue-6360/dispatcher-propagation
+statement: Each failed suite stops the no-argument dispatcher with its status, output and name. All eight successes run in order.
+verify_hint: Check C.propagate CLI exit, named stderr and invocation order for each injected failure and all-success control.
+steps: 'From the designated candidate root with GOPROXY=off, run for c in C.propagate; do scripts/test-adr-consolidations "$c" || exit 1; done. '
+assertions:
+    expected: All eight suites run in order on success and each injected failure stops at the named suite with its status and output.
+    observed_at_record: Nine PASS lines including all and eight distinct failures from adr_fixtures.py through test-adr-consolidations.
+    repro_handle: 'From the designated candidate root with GOPROXY=off, run for c in C.propagate; do scripts/test-adr-consolidations "$c" || exit 1; done. '
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z
