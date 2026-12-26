@@ -1,0 +1,297 @@
+{
+  "src/api/client.test.ts": {
+    "fishhawk/no-raw-color": {
+      "count": 2
+    }
+  },
+  "src/attention/attention-item.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 17
+    }
+  },
+  "src/attention/decision-form.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 7
+    }
+  },
+  "src/attention/decision-panel.test.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 7
+    }
+  },
+  "src/attention/decision-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 17
+    }
+  },
+  "src/attention/plan-gate-decision.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 1
+    }
+  },
+  "src/auth/require-auth.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 1
+    }
+  },
+  "src/bridge/bridge-tab.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 2
+    }
+  },
+  "src/bridge/captain-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 13
+    }
+  },
+  "src/bridge/delegation-lower-form.test.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 2
+    }
+  },
+  "src/bridge/delegation-lower-form.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 11
+    }
+  },
+  "src/bridge/delegation-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 19
+    }
+  },
+  "src/bridge/handover-brief.test.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 1
+    }
+  },
+  "src/bridge/handover-brief.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 21
+    }
+  },
+  "src/bridge/handover-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 14
+    }
+  },
+  "src/components/audit-entry-row.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 8
+    }
+  },
+  "src/components/failure-banner.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 1
+    }
+  },
+  "src/components/pagination.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 1
+    }
+  },
+  "src/components/required-checks-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 9
+    }
+  },
+  "src/components/stage-state-badge.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 10
+    }
+  },
+  "src/components/ui/button.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 4
+    }
+  },
+  "src/deploy/deploy-document.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 24
+    }
+  },
+  "src/implement/policy-section.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 22
+    }
+  },
+  "src/implement/session-document.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 18
+    }
+  },
+  "src/implement/transcript-section.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 25
+    }
+  },
+  "src/plan/approval-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 9
+    }
+  },
+  "src/plan/plan-document.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 15
+    }
+  },
+  "src/plan/sections.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 16
+    }
+  },
+  "src/pull-request/pr-summary.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 6
+    }
+  },
+  "src/repo/economics-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 4
+    }
+  },
+  "src/repo/health-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 2
+    }
+  },
+  "src/repo/in-flight-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 9
+    }
+  },
+  "src/repo/posture-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 9
+    }
+  },
+  "src/repo/record-tab.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 17
+    }
+  },
+  "src/repo/throughput-panel.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 11
+    }
+  },
+  "src/review/review-document.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 18
+    }
+  },
+  "src/routes/access-denied.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 2
+    }
+  },
+  "src/routes/attention.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 5
+    }
+  },
+  "src/routes/audit-list.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 4
+    }
+  },
+  "src/routes/audit.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 7
+    }
+  },
+  "src/routes/campaign-detail.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 61
+    }
+  },
+  "src/routes/campaigns.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 19
+    }
+  },
+  "src/routes/login.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 2
+    }
+  },
+  "src/routes/not-found.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 1
+    }
+  },
+  "src/routes/repo-dashboard.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 4
+    }
+  },
+  "src/routes/root.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 6
+    }
+  },
+  "src/routes/run-detail.test.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 3
+    }
+  },
+  "src/routes/run-detail.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 11
+    }
+  },
+  "src/routes/runs.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 18
+    }
+  },
+  "src/routes/stage-detail.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 19
+    }
+  },
+  "src/run-narrative/acceptance-block.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 17
+    }
+  },
+  "src/run-narrative/decision-blocks.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 5
+    }
+  },
+  "src/run-narrative/diff-summary-block.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 6
+    }
+  },
+  "src/run-narrative/evidence.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 16
+    }
+  },
+  "src/run-narrative/plan-block.test.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 4
+    }
+  },
+  "src/run-narrative/plan-block.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 5
+    }
+  },
+  "src/run-narrative/run-narrative.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 11
+    }
+  },
+  "src/run-narrative/verdicts-block.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 18
+    }
+  },
+  "src/runs/related-runs.tsx": {
+    "fishhawk/no-raw-color": {
+      "count": 15
+    }
+  }
+}
