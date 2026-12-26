@@ -1,0 +1,16 @@
+fishhawk-adr-ratification v2
+account: 3f2a6c1e-8b4d-4e7a-9c5f-1d2e3f4a5b6c
+forge: github:github.com
+forge_repo_id: 123456789
+repo: octo-example/decisions
+issue: 4242
+adr: ADR-999
+verdict: accept
+subject: github:octo-approver
+subject_id: 583231
+approvals_sha256: 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b
+base_body_sha256: 911169ddaaf146aff539f58c26c489af3b892dff0fe283c1c264c65ae5aa59a2
+final_body_sha256: 12df02156625bc3e04c2cfcb5460807a07fd50199a41abf30aa1bf78abd444fe
+date: 2026-12-13
+nonce: Zm9yZ2UtdmVyaWZpZWQtcmF0aWZpY2F0aW9u
+expires: 2026-12-13T14:15:00Z

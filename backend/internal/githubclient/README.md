@@ -128,6 +128,22 @@ The server's D1 merge-dispatch ledger RELEASES the run's claim on `precheck` and
 
 Pinned by `TestQueueMerge_*` in `client_test.go` (`PinnedNeverArmsAutoMerge`, `PinnedHasHooksMerges`, `PinnedNotReadyStatesSendNoPut`, `PinnedUnstableSendsNoPut`, `PinnedPrecheckHeadMoved`, `PinnedShaMismatchIsHeadMismatch`, `Pinned405IsNotMergeable`, `PinnedClosedPRFallsToFailure`, `PinnedGetFailureSendsNothing`, `WhitespaceHeadRefused`), which run over a recording fake (`pinFake`) whose PUT answers 200 by default, modelling a bypass-capable App so only the leaf's own readiness check keeps a not-ready PR from merging.
 
+## Single issue responses (#4635)
+
+`GetIssue` and `UpdateIssue` preserve every `updated_at` string in `Issue.UpdatedAt`,
+including fractional seconds, the original offset and invalid text. Missing,
+null and non-string values yield `""`. Call `UpdatedAtTime()` to parse RFC 3339
+on demand. Empty and invalid strings return a parse error. User-report listings
+still require valid timestamps to order their results.
+
+Both responses expose the opener's bare `user.login` and numeric `user.id` as
+`AuthorLogin` and `AuthorID`. Each field decodes independently. An absent, null
+or non-object `user` leaves both unknown. A non-string login yields `""` and anything
+except a positive JSON integer in the int64 range yields `0`. Consumers must
+treat either unknown as unusable for identity. These observations establish
+neither identity continuity nor repository authority. The offline repository
+identity checks above remain separate.
+
 ## Repository issue enumeration (#2230)
 
 `ListRepoIssues` (`projects.go`) enumerates a repository's ISSUES via the GraphQL `repository.issues` connection — the primitive the work-management read capability (`workmgmt.WorkItemReader`, see `../workmgmt/README.md`) lists through.
@@ -191,6 +207,10 @@ Both reads authenticate with the RUN's installation token (`installationIDForSco
 
 - **`PullRequestReviewSnapshot(scope, repo, number)` (`reviewsnapshot.go`)** — ONE GraphQL query (through `doGraphQL`) per page reading `repository { isPrivate pullRequest { merged state headRefOid reviewDecision mergeStateStatus author latestOpinionatedReviews(first:100, writersOnly:true) { databaseId state submittedAt commit{oid} author } } }`. Returns a typed `ReviewSnapshot`: enum fields verbatim, `""` for a GraphQL null (`reviewDecision` is null when the base requires no review, so `""` is NOT "not approved"); `ReviewActor{Present, Typename, Login, DatabaseID}` with `Present=false` for a null (deleted) author and `DatabaseID` only for a `User`. **Cost**: one GraphQL call per page, bounded by `reviewSnapshotMaxPages = 3`; a listing still advertising a next page at the cap (or with an empty cursor) returns `Truncated=true`, never silently cut. `writersOnly` is a GitHub-side pre-filter the fold does NOT rely on — it re-reads every candidate's permission. **Failure classes**: a zero scope, missing `TokenProvider`, blank owner/name or `number <= 0` is refused before any request; a GraphQL `errors` envelope is `ErrValidation`; a null `pullRequest` is `ErrNotFound`; HTTP statuses classify through `classifyStatus`.
 - **`CollaboratorPermission(scope, repo, login)` (`collaboratorpermission.go`, #4620)** — `GET /repos/{o}/{r}/collaborators/{login}/permission`, returning `role_name` and the legacy `permission` verbatim; `RepoPermission.EffectiveRole()` ranks them (`role_name` when it is one of admin/maintain/write/triage/read, else the legacy field — so a custom role falls back conservatively). **Cost**: one REST GET per reviewer. **Failure classes**: a blank login, or one containing `/`, a zero scope, missing `TokenProvider` or blank owner/name is refused before any request; the login is path-escaped; 404 is `ErrNotFound` (the CALLER decides — this is NOT the identity provider's 404→`PermissionNone` contract, which, like the review gate's quorum path, is untouched).
+  The response's `user.login` and `user.id` populate `UserLogin` and `UserID`
+  under the same independent rules as single issue responses. The request
+  login never fills a missing response login. Unknown values are unusable
+  for identity and have no effect on role ranking.
 - **`GetCommit` decodes `Parents`** (`parents[].sha`, in commit-object order) for the ADR-112 R1(a)(ii) clean-advance check: `server/rebase_branch.go` verifies a base-advance merge commit's parents are exactly `[prior head, base tip]` and records `clean_verified` on `branch_rebased`.
 
 ## Merge-settings read — `AllowedMergeMethods` (E93.2 / #4658)

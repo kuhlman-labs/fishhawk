@@ -67,6 +67,35 @@ func TestCollaboratorPermission_RoleNamePrecedence(t *testing.T) {
 	}
 }
 
+func TestCollaboratorPermission_DecodesUser(t *testing.T) {
+	checkPermissionUser(t, octocatUser)
+}
+
+func TestCollaboratorPermission_MalformedUserDoesNotBreak(t *testing.T) {
+	for _, user := range malformedUsers {
+		t.Run(user.name, func(t *testing.T) {
+			checkPermissionUser(t, user)
+		})
+	}
+}
+
+func checkPermissionUser(t *testing.T, user forgeUserCase) {
+	t.Helper()
+	const doc = " (see githubclient/README.md, Forge-approval reads)"
+	body := `{"permission":"write","role_name":"maintain"` + user.fields + "}"
+	c := forgeResponseClient(t, http.MethodGet, "/repos/x/y/collaborators/alice/permission", body)
+	got, err := c.CollaboratorPermission(t.Context(), forge.FromGitHubInstallationID(7), RepoRef{Owner: "x", Name: "y"}, "alice")
+	if err != nil {
+		t.Fatalf("CollaboratorPermission: %v"+doc, err)
+	}
+	if got.UserLogin != user.login || got.UserID != user.id {
+		t.Errorf("user = %q/%d, want %q/%d"+doc, got.UserLogin, got.UserID, user.login, user.id)
+	}
+	if got.Permission != "write" || got.RoleName != "maintain" || got.EffectiveRole() != "maintain" {
+		t.Errorf("permission = %+v, effective role = %q", got, got.EffectiveRole())
+	}
+}
+
 func TestCollaboratorPermission_InstallationTokenAndPath(t *testing.T) {
 	c, f, tok := permClient(t)
 	f.body = `{"permission":"write","role_name":"write"}`

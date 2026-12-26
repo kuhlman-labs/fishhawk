@@ -85,8 +85,8 @@ var humanOnlyActions = []humanOnlyAction{serverCheckClearAction, watchSeatAttach
 
 // humanOnlyExclusions are ADR-143 D2's recorded exclusions (i)–(vii). A site
 // is the package-qualified function name ("pkg.Func"; methods drop the
-// receiver). Exclusion (i) names actions whose guard is not a subject or
-// delegated refusal, so it carries no sites. Exclusion (v) carries the
+// receiver). Exclusion (i) lists the shared evaluator. Only its ratification
+// eligibility leg refuses agents. Exclusion (v) carries the
 // repository all stop's credential ladder (server.allStopVerbGuard), which
 // the operator ruled at #5710's plan gate falls under it: ADR-151 D5 states
 // the credential rule for engage and release. It also carries the watch-hold
@@ -109,7 +109,8 @@ var humanOnlyActions = []humanOnlyAction{serverCheckClearAction, watchSeatAttach
 var humanOnlyExclusions = []humanOnlyExclusion{
 	{
 		Clause: "(i)",
-		Reason: "ADR ratification: ADR-113 D2(a) admits only an oauth api token and refuses a cookie session, the reverse of D1; D2(b) admits an SSH signature whatever credential submits it (ADR-139 keeps both)",
+		Reason: "ADR ratification: ADR-113 D2(a) admits only an oauth api token and refuses a cookie session, the reverse of D1; D2(b) admits an SSH signature whatever credential submits it (ADR-139 keeps both). Only the shared evaluator's ratification eligibility leg refuses agents.",
+		Sites:  []string{"server.evaluateApprover"},
 	},
 	{
 		Clause: "(ii)",
