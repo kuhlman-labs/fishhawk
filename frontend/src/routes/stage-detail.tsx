@@ -97,7 +97,7 @@ function StageDetailView({
         </Link>
       </div>
 
-      <FailureBanner stage={stage} onStageUpdate={setStage} onStageRollback={setStage} />
+      <FailureBanner stage={stage} />
 
       {stage.resolved_model && (
         <p className="font-mono text-xs text-neutral-500" data-testid="stage-resolved-model">

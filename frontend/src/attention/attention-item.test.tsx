@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { AttentionItemCard } from './attention-item';
 import { decisionPath } from '@/decisions/decision-path';
@@ -149,7 +149,7 @@ describe('<AttentionItemCard>', () => {
       renderCard(item);
       const card = screen.getByRole('article');
       const links = within(card).getAllByRole('link');
-      const own = kind === 'scope_amendment' ? [decisionPath(item.id)] : [];
+      const own = DECISION_VERBS[kind].length > 0 ? [decisionPath(item.id)] : [];
       expect(links.map((l) => l.getAttribute('href'))).toEqual([...own, item.detail_path]);
     },
   );
@@ -164,21 +164,7 @@ describe('<AttentionItemCard>', () => {
   it.each(ALL_KINDS)('%s shows a Decide control iff it has a decision endpoint', (kind) => {
     renderCard(itemOf(kind));
     const decidable = DECISION_VERBS[kind].length > 0;
-    const role = kind === 'scope_amendment' ? 'link' : 'button';
-    expect(!!screen.queryByRole(role, { name: /^decide$/i })).toBe(decidable);
-  });
-
-  it('expanding a decidable card reveals exactly DECISION_VERBS[kind] as submit verbs', () => {
-    const { container } = renderCard(itemOf('split_verdict'));
-    fireEvent.click(screen.getByRole('button', { name: /^decide$/i }));
-    const verbLabels = Array.from(container.querySelectorAll('[data-decision-verb]'))
-      .map((el) => (el.textContent ?? '').trim())
-      .sort();
-    expect(verbLabels).toEqual([...DECISION_VERBS.split_verdict].sort());
-    // Still no drive-plane verb once expanded.
-    for (const el of [...screen.queryAllByRole('button'), ...screen.queryAllByRole('link')]) {
-      expect(isDrivePlaneVerb(el.textContent ?? '')).toBe(false);
-    }
+    expect(!!screen.queryByRole('link', { name: /^decide$/i })).toBe(decidable);
   });
 
   it('renders a labelled fallback, not a blank card, for a kind the client does not know', () => {

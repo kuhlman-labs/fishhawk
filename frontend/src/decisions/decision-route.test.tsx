@@ -171,7 +171,7 @@ describe('file request decision', () => {
     ['files', { context: { reason: 'x', requested_paths: [] } }],
   ])('refuses to answer when the %s is missing', async (_, missing) => {
     const { posts } = open({ items: [{ ...structuredClone(request), ...missing }] });
-    expect(await screen.findByText("This request can't be answered here")).toBeInTheDocument();
+    expect(await screen.findByText("This can't be answered here")).toBeInTheDocument();
     expect(verbs()).toHaveLength(0);
     expect(posts()).toHaveLength(0);
   });
@@ -220,10 +220,11 @@ describe('finding a decision', () => {
     expect(verbs()).toHaveLength(0);
   });
 
-  it('sends kinds without a screen back to the list', async () => {
-    const other = golden.items.find((i) => i.kind === 'plan_gate')!;
-    open(golden, { itemId: other.id });
-    expect(await screen.findByText('Open this one from the list')).toBeInTheDocument();
+  it('offers no answer for a kind this client does not know', async () => {
+    const item = { ...request, kind: 'future_kind' as unknown as AttentionItem['kind'] };
+    open({ items: [item] });
+    expect(await screen.findByText("This can't be answered here")).toBeInTheDocument();
+    expect(verbs()).toHaveLength(0);
   });
 });
 

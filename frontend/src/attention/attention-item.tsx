@@ -1,26 +1,18 @@
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { Link } from 'react-router';
 import { Button } from '@/components/ui/button';
 import type { AttentionContext, AttentionItem, AttentionItemKind } from '@/api/types';
 import { cn } from '@/lib/cn';
 import { DECISION_VERBS } from './decision-verbs';
-import { DecisionPanel } from './decision-panel';
 import { decisionPath } from '@/decisions/decision-path';
 
 /*
- * One attention-queue card (E40.1 / #1713; decision write-surface E40.2 /
- * #1717): kind badge, repo + title, the one-screen decision context, relative
- * age, and a link to the item's detail page.
+ * One card in the attention queue: what kind of decision it is, its context,
+ * how long it has waited, and links to decide it and to open the work.
+ * Answers are given on the decision's own screen (src/decisions/). A kind with
+ * no DECISION_VERBS entry has nothing to submit, so it gets no Decide link.
  *
- * The card is no longer read-only: a "Decide" disclosure expands an inline
- * per-kind decision panel (DecisionPanel) beside the retained detail link, for
- * every kind whose DECISION_VERBS entry is non-empty. A human-led campaign
- * item has no decision endpoint (its verb list is empty), so it keeps its
- * E40.1 shape with no Decide toggle. Re-execution ("drive-plane") affordances
- * are still excluded — see decision-verbs.ts.
- *
- * The link target is the server-emitted `detail_path`, never re-derived here,
- * so the six link rules live in one place (the backend).
+ * The work link is the server's `detail_path`, never re-derived here.
  */
 
 const ATTENTION_KIND_LABELS: Record<AttentionItemKind, string> = {
@@ -271,22 +263,9 @@ function KindContext({ item }: { item: AttentionItem }) {
   }
 }
 
-export function AttentionItemCard({
-  item,
-  onResolved,
-}: {
-  item: AttentionItem;
-  /** Called when this item's decision was successfully submitted (E40.2 / #1717). */
-  onResolved?: (item: AttentionItem) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  // Only kinds with a decision endpoint get the Decide disclosure; a
-  // human-led campaign item (empty verb list) keeps its E40.1 read-only shape.
-  // `?? []` guards a runtime-unknown kind (the labelled-fallback path), which
-  // has no DECISION_VERBS entry — it stays read-only.
+export function AttentionItemCard({ item }: { item: AttentionItem }) {
+  // `?? []` guards a kind this client doesn't know: it stays read-only.
   const decidable = (DECISION_VERBS[item.kind] ?? []).length > 0;
-
-  const ownScreen = item.kind === 'scope_amendment';
 
   return (
     <article
@@ -318,32 +297,18 @@ export function AttentionItemCard({
         <KindContext item={item} />
       </dl>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        {ownScreen && (
+        {decidable && (
           <Button variant="outline" size="sm" asChild>
             <Link to={decisionPath(item.id)}>Decide</Link>
-          </Button>
-        )}
-        {decidable && !ownScreen && (
-          <Button variant="outline" size="sm" onClick={() => setExpanded((v) => !v)}>
-            {expanded ? 'Hide' : 'Decide'}
           </Button>
         )}
         <Link
           to={item.detail_path}
           className="inline-block text-sm text-neutral-900 underline underline-offset-2 dark:text-neutral-100"
         >
-          {ownScreen ? 'Open the work' : 'Open to decide →'}
+          Open the work
         </Link>
       </div>
-      {decidable && expanded && (
-        <div className="rounded-md border border-neutral-200 bg-neutral-50 p-3 dark:border-neutral-800 dark:bg-neutral-900">
-          <DecisionPanel
-            item={item}
-            onResolved={() => onResolved?.(item)}
-            onCancel={() => setExpanded(false)}
-          />
-        </div>
-      )}
     </article>
   );
 }

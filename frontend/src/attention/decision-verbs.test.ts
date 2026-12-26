@@ -41,7 +41,7 @@ describe('isDrivePlaneVerb', () => {
   });
 
   it('does NOT match the decision verbs the panels render', () => {
-    for (const label of ['Approve', 'Reject', 'Deny', 'Waive', 'Defer', 'Record arbitration']) {
+    for (const label of ['Approve', 'Reject', 'Deny', 'Waive', 'Defer', 'Accept']) {
       expect(isDrivePlaneVerb(label), `"${label}" should not match`).toBe(false);
     }
   });

@@ -894,6 +894,18 @@ export interface ApprovalRequest {
   comment?: string;
 }
 
+/**
+ * The 200 body of POST /v0/stages/{id}/approvals: the stage, plus labels for a
+ * repeat submission. On a repeat the earlier answer stands and this one was
+ * not recorded. A stage still in `awaiting_approval` after a first submission
+ * needs more approvals.
+ */
+export interface ApprovalResult extends Stage {
+  duplicate_submission?: boolean;
+  prior_decision?: ApprovalDecision;
+  prior_submitted_at?: string;
+}
+
 /*
  * Human-decision write surfaces wired into the attention queue (E40.2 /
  * #1717). Each mirrors an existing OpenAPI request/response shape in
