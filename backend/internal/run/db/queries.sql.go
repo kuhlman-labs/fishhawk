@@ -195,7 +195,7 @@ INSERT INTO stages (
     gate_type, gate_approvers
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at
+RETURNING id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at
 `
 
 type CreateStageParams struct {
@@ -249,6 +249,7 @@ func (q *Queries) CreateStage(ctx context.Context, arg CreateStageParams) (Stage
 		&i.ScopeCompletenessPark,
 		&i.Progress,
 		&i.DispatchedAt,
+		&i.StateEnteredAt,
 	)
 	return i, err
 }
@@ -370,7 +371,7 @@ func (q *Queries) GetRunByIdempotencyKey(ctx context.Context, arg GetRunByIdempo
 }
 
 const getStage = `-- name: GetStage :one
-SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at FROM stages WHERE id = $1
+SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at FROM stages WHERE id = $1
 `
 
 func (q *Queries) GetStage(ctx context.Context, id uuid.UUID) (Stage, error) {
@@ -398,6 +399,7 @@ func (q *Queries) GetStage(ctx context.Context, id uuid.UUID) (Stage, error) {
 		&i.ScopeCompletenessPark,
 		&i.Progress,
 		&i.DispatchedAt,
+		&i.StateEnteredAt,
 	)
 	return i, err
 }
@@ -416,7 +418,7 @@ func (q *Queries) GetStageProgress(ctx context.Context, id uuid.UUID) ([]byte, e
 }
 
 const listDeployStagesAwaitingDeployment = `-- name: ListDeployStagesAwaitingDeployment :many
-SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at FROM stages
+SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at FROM stages
  WHERE state = 'awaiting_deployment'
    AND stage_type = 'deploy'
  ORDER BY updated_at ASC
@@ -458,6 +460,7 @@ func (q *Queries) ListDeployStagesAwaitingDeployment(ctx context.Context) ([]Sta
 			&i.ScopeCompletenessPark,
 			&i.Progress,
 			&i.DispatchedAt,
+			&i.StateEnteredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -470,7 +473,7 @@ func (q *Queries) ListDeployStagesAwaitingDeployment(ctx context.Context) ([]Sta
 }
 
 const listDeployStagesRollbackPending = `-- name: ListDeployStagesRollbackPending :many
-SELECT s.id, s.run_id, s.sequence, s.stage_type, s.executor_kind, s.executor_ref, s.state, s.started_at, s.ended_at, s.failure_category, s.failure_reason, s.created_at, s.updated_at, s.gate_sla, s.requires_approval, s.gate_type, s.gate_approvers, s.self_retry_count, s.scope_completeness_park, s.progress, s.dispatched_at FROM stages s
+SELECT s.id, s.run_id, s.sequence, s.stage_type, s.executor_kind, s.executor_ref, s.state, s.started_at, s.ended_at, s.failure_category, s.failure_reason, s.created_at, s.updated_at, s.gate_sla, s.requires_approval, s.gate_type, s.gate_approvers, s.self_retry_count, s.scope_completeness_park, s.progress, s.dispatched_at, s.state_entered_at FROM stages s
  WHERE s.stage_type = 'deploy'
    AND EXISTS (
      SELECT 1 FROM audit_entries ai
@@ -523,6 +526,7 @@ func (q *Queries) ListDeployStagesRollbackPending(ctx context.Context) ([]Stage,
 			&i.ScopeCompletenessPark,
 			&i.Progress,
 			&i.DispatchedAt,
+			&i.StateEnteredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -583,7 +587,7 @@ func (q *Queries) ListDispatchedStageLiveness(ctx context.Context) ([]ListDispat
 }
 
 const listReviewStagesAwaitingApproval = `-- name: ListReviewStagesAwaitingApproval :many
-SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at FROM stages
+SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at FROM stages
  WHERE state = 'awaiting_approval'
    AND stage_type = 'review'
  ORDER BY updated_at ASC
@@ -627,6 +631,7 @@ func (q *Queries) ListReviewStagesAwaitingApproval(ctx context.Context) ([]Stage
 			&i.ScopeCompletenessPark,
 			&i.Progress,
 			&i.DispatchedAt,
+			&i.StateEnteredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -751,6 +756,109 @@ func (q *Queries) ListRuns(ctx context.Context, arg ListRunsParams) ([]Run, erro
 	return items, nil
 }
 
+const listRunsOldestFirst = `-- name: ListRunsOldestFirst :many
+SELECT id, repo, workflow_id, workflow_sha, trigger_source, trigger_ref, state, created_at, updated_at, installation_id, idempotency_key, parent_run_id, pull_request_url, required_checks_snapshot, workflow_spec, retry_attempt, max_retries_snapshot, runner_kind, issue_context, decomposed_from, cost_usd_total, resolved_model, drive, slice_index, runner_kind_resolved, upstream_run_id, account_id, working_dir, predicted_runtime_minutes, installation_ref, requires_charter, document_base_commit, auto_dispatch, repository_id FROM runs
+ WHERE ($1::text = '' OR repo = $1)
+   AND ($2::text = '' OR workflow_id = $2)
+   AND ($3::text = '' OR state = $3)
+   AND ($4::text IS NULL OR pull_request_url = $4)
+   AND ($5::text IS NULL OR trigger_ref = $5)
+   AND ($6::text IS NULL OR runner_kind = $6)
+   AND ($7::uuid IS NULL OR decomposed_from = $7)
+   AND ($8::uuid IS NULL OR parent_run_id = $8)
+   AND ($9::uuid IS NULL OR account_id = $9 OR account_id IS NULL)
+   AND (NOT $10::boolean OR state NOT IN ('succeeded', 'failed', 'cancelled'))
+ ORDER BY created_at ASC, id ASC
+ LIMIT $12 OFFSET $11
+`
+
+type ListRunsOldestFirstParams struct {
+	Repo           string     `json:"repo"`
+	WorkflowID     string     `json:"workflow_id"`
+	State          string     `json:"state"`
+	PullRequestUrl *string    `json:"pull_request_url"`
+	TriggerRef     *string    `json:"trigger_ref"`
+	RunnerKind     *string    `json:"runner_kind"`
+	DecomposedFrom *uuid.UUID `json:"decomposed_from"`
+	ParentRunID    *uuid.UUID `json:"parent_run_id"`
+	AccountID      *uuid.UUID `json:"account_id"`
+	NonTerminal    bool       `json:"non_terminal"`
+	Off            int32      `json:"off"`
+	Lim            int32      `json:"lim"`
+}
+
+// ListRuns with the order reversed (#6518): created_at ASC, id ASC, so a
+// LIMIT keeps the OLDEST matching runs. The filter arms and parameters must
+// stay identical to ListRuns; run/postgres.go converts one params struct to
+// the other, so a drifted arm fails to compile.
+func (q *Queries) ListRunsOldestFirst(ctx context.Context, arg ListRunsOldestFirstParams) ([]Run, error) {
+	rows, err := q.db.Query(ctx, listRunsOldestFirst,
+		arg.Repo,
+		arg.WorkflowID,
+		arg.State,
+		arg.PullRequestUrl,
+		arg.TriggerRef,
+		arg.RunnerKind,
+		arg.DecomposedFrom,
+		arg.ParentRunID,
+		arg.AccountID,
+		arg.NonTerminal,
+		arg.Off,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Run
+	for rows.Next() {
+		var i Run
+		if err := rows.Scan(
+			&i.ID,
+			&i.Repo,
+			&i.WorkflowID,
+			&i.WorkflowSha,
+			&i.TriggerSource,
+			&i.TriggerRef,
+			&i.State,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.InstallationID,
+			&i.IdempotencyKey,
+			&i.ParentRunID,
+			&i.PullRequestUrl,
+			&i.RequiredChecksSnapshot,
+			&i.WorkflowSpec,
+			&i.RetryAttempt,
+			&i.MaxRetriesSnapshot,
+			&i.RunnerKind,
+			&i.IssueContext,
+			&i.DecomposedFrom,
+			&i.CostUsdTotal,
+			&i.ResolvedModel,
+			&i.Drive,
+			&i.SliceIndex,
+			&i.RunnerKindResolved,
+			&i.UpstreamRunID,
+			&i.AccountID,
+			&i.WorkingDir,
+			&i.PredictedRuntimeMinutes,
+			&i.InstallationRef,
+			&i.RequiresCharter,
+			&i.DocumentBaseCommit,
+			&i.AutoDispatch,
+			&i.RepositoryID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStageProgressForRun = `-- name: ListStageProgressForRun :many
 SELECT id, progress FROM stages WHERE run_id = $1
 `
@@ -784,7 +892,7 @@ func (q *Queries) ListStageProgressForRun(ctx context.Context, runID uuid.UUID) 
 }
 
 const listStagesAwaitingApproval = `-- name: ListStagesAwaitingApproval :many
-SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at FROM stages
+SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at FROM stages
  WHERE state IN ('awaiting_approval', 'awaiting_deploy_approval')
    AND gate_sla IS NOT NULL
  ORDER BY updated_at ASC
@@ -837,6 +945,7 @@ func (q *Queries) ListStagesAwaitingApproval(ctx context.Context) ([]Stage, erro
 			&i.ScopeCompletenessPark,
 			&i.Progress,
 			&i.DispatchedAt,
+			&i.StateEnteredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -849,7 +958,7 @@ func (q *Queries) ListStagesAwaitingApproval(ctx context.Context) ([]Stage, erro
 }
 
 const listStagesAwaitingChildren = `-- name: ListStagesAwaitingChildren :many
-SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at FROM stages
+SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at FROM stages
  WHERE state = 'awaiting_children'
  ORDER BY updated_at ASC
 `
@@ -888,6 +997,7 @@ func (q *Queries) ListStagesAwaitingChildren(ctx context.Context) ([]Stage, erro
 			&i.ScopeCompletenessPark,
 			&i.Progress,
 			&i.DispatchedAt,
+			&i.StateEnteredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -900,7 +1010,7 @@ func (q *Queries) ListStagesAwaitingChildren(ctx context.Context) ([]Stage, erro
 }
 
 const listStagesDispatched = `-- name: ListStagesDispatched :many
-SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at FROM stages
+SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at FROM stages
  WHERE state = 'dispatched'
  ORDER BY updated_at ASC
 `
@@ -941,6 +1051,7 @@ func (q *Queries) ListStagesDispatched(ctx context.Context) ([]Stage, error) {
 			&i.ScopeCompletenessPark,
 			&i.Progress,
 			&i.DispatchedAt,
+			&i.StateEnteredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -953,7 +1064,7 @@ func (q *Queries) ListStagesDispatched(ctx context.Context) ([]Stage, error) {
 }
 
 const listStagesForRun = `-- name: ListStagesForRun :many
-SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at FROM stages WHERE run_id = $1 ORDER BY sequence ASC
+SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at FROM stages WHERE run_id = $1 ORDER BY sequence ASC
 `
 
 func (q *Queries) ListStagesForRun(ctx context.Context, runID uuid.UUID) ([]Stage, error) {
@@ -987,6 +1098,7 @@ func (q *Queries) ListStagesForRun(ctx context.Context, runID uuid.UUID) ([]Stag
 			&i.ScopeCompletenessPark,
 			&i.Progress,
 			&i.DispatchedAt,
+			&i.StateEnteredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1045,7 +1157,7 @@ func (q *Queries) LockRunForUpdate(ctx context.Context, id uuid.UUID) (Run, erro
 }
 
 const lockStageForUpdate = `-- name: LockStageForUpdate :one
-SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at FROM stages WHERE id = $1 FOR UPDATE
+SELECT id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at FROM stages WHERE id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockStageForUpdate(ctx context.Context, id uuid.UUID) (Stage, error) {
@@ -1073,6 +1185,7 @@ func (q *Queries) LockStageForUpdate(ctx context.Context, id uuid.UUID) (Stage, 
 		&i.ScopeCompletenessPark,
 		&i.Progress,
 		&i.DispatchedAt,
+		&i.StateEnteredAt,
 	)
 	return i, err
 }
@@ -1082,7 +1195,7 @@ UPDATE stages
    SET state                   = $2,
        scope_completeness_park = $3
  WHERE id = $1
-RETURNING id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at
+RETURNING id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at
 `
 
 type ParkScopeCompletenessParams struct {
@@ -1122,6 +1235,7 @@ func (q *Queries) ParkScopeCompleteness(ctx context.Context, arg ParkScopeComple
 		&i.ScopeCompletenessPark,
 		&i.Progress,
 		&i.DispatchedAt,
+		&i.StateEnteredAt,
 	)
 	return i, err
 }
@@ -1213,7 +1327,7 @@ UPDATE stages
        ended_at         = NULL,
        self_retry_count = self_retry_count + 1
  WHERE id = $1
-RETURNING id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at
+RETURNING id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at
 `
 
 type RetryStageStateParams struct {
@@ -1249,6 +1363,7 @@ func (q *Queries) RetryStageState(ctx context.Context, arg RetryStageStateParams
 		&i.ScopeCompletenessPark,
 		&i.Progress,
 		&i.DispatchedAt,
+		&i.StateEnteredAt,
 	)
 	return i, err
 }
@@ -1528,7 +1643,7 @@ UPDATE stages
        failure_category = $5,
        failure_reason   = $6
  WHERE id = $1
-RETURNING id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at
+RETURNING id, run_id, sequence, stage_type, executor_kind, executor_ref, state, started_at, ended_at, failure_category, failure_reason, created_at, updated_at, gate_sla, requires_approval, gate_type, gate_approvers, self_retry_count, scope_completeness_park, progress, dispatched_at, state_entered_at
 `
 
 type UpdateStageStateParams struct {
@@ -1572,6 +1687,7 @@ func (q *Queries) UpdateStageState(ctx context.Context, arg UpdateStageStatePara
 		&i.ScopeCompletenessPark,
 		&i.Progress,
 		&i.DispatchedAt,
+		&i.StateEnteredAt,
 	)
 	return i, err
 }

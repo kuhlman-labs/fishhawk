@@ -5438,6 +5438,93 @@ func TestStagesDispatchedAt_InsertDirectlyDispatched(t *testing.T) {
 	}
 }
 
+// TestMigrate_StagesStateEnteredAt pins 0140 (#6519): a row parked before the
+// migration keeps NULL rather than a made-up time, a write that leaves state
+// alone never stamps, a transition does, an INSERT takes the arm with no OLD,
+// and the rollback removes the column, function and trigger while the 0001 and
+// 0072 triggers survive.
+func TestMigrate_StagesStateEnteredAt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	downThrough(t, url, "0140")
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	stageIDs := []uuid.UUID{uuid.New(), uuid.New()}
+	runID := uuid.New()
+	const insert = `INSERT INTO stages (id, run_id, sequence, stage_type, executor_kind, executor_ref, state)
+		 VALUES ($1, $2, $3, 'plan', 'agent', 'claude-code', 'awaiting_approval')`
+	exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind)
+		 VALUES ($1, 'r', 'feature_change', 'sha', 'cli', 'running', 'local')`, runID)
+	exec(insert, stageIDs[0], runID, 0)
+
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("re-apply 0140: %v", err)
+	}
+	// read returns state_entered_at and whether it equals updated_at, both
+	// stamped by triggers from the same transaction's now().
+	read := func(id uuid.UUID) (*time.Time, bool) {
+		t.Helper()
+		var at *time.Time
+		var same *bool
+		if err := pool.QueryRow(ctx, `SELECT state_entered_at, state_entered_at = updated_at FROM stages WHERE id = $1`, id).Scan(&at, &same); err != nil {
+			t.Fatalf("read stage: %v", err)
+		}
+		return at, same != nil && *same
+	}
+	const heartbeat = `UPDATE stages SET progress = '{"last_event":"assistant"}' WHERE id = $1`
+	exec(heartbeat, stageIDs[0])
+	if at, _ := read(stageIDs[0]); at != nil {
+		t.Errorf("a stage parked before 0140 reads %v, want NULL until its next transition", at)
+	}
+	exec(`UPDATE stages SET state = 'pending' WHERE id = $1`, stageIDs[0])
+	if at, same := read(stageIDs[0]); at == nil || !same {
+		t.Errorf("after a transition state_entered_at = %v (equal to updated_at: %v), want the transition's now()", at, same)
+	}
+
+	exec(insert, stageIDs[1], runID, 1)
+	inserted, _ := read(stageIDs[1])
+	if inserted == nil {
+		t.Fatal("state_entered_at is NULL after an INSERT")
+	}
+	exec(heartbeat, stageIDs[1])
+	exec(`UPDATE stages SET state = state WHERE id = $1`, stageIDs[1])
+	if at, same := read(stageIDs[1]); at == nil || !at.Equal(*inserted) || same {
+		t.Errorf("state_entered_at moved from %v to %v on writes that kept the state", inserted, at)
+	}
+
+	const objects = `SELECT
+		(SELECT count(*) FROM information_schema.columns WHERE table_name = 'stages' AND column_name = 'state_entered_at'),
+		(SELECT count(*) FROM pg_proc WHERE proname = 'fishhawk_stamp_stage_state_entered_at'),
+		(SELECT count(*) FROM pg_trigger WHERE tgname = 'stages_stamp_state_entered_at'),
+		(SELECT count(*) FROM pg_trigger WHERE tgname IN ('stages_set_updated_at', 'stages_stamp_dispatched_at'))`
+	check := func(when string, want [4]int) {
+		t.Helper()
+		var got [4]int
+		if err := pool.QueryRow(ctx, objects).Scan(&got[0], &got[1], &got[2], &got[3]); err != nil {
+			t.Fatalf("count objects: %v", err)
+		}
+		if got != want {
+			t.Errorf("%s: column, function, trigger, older triggers = %v, want %v", when, got, want)
+		}
+	}
+	check("after MigrateUp", [4]int{1, 1, 1, 2})
+	downThrough(t, url, "0140")
+	check("after the rollback", [4]int{0, 0, 0, 2})
+}
+
 // TestMigrateDown_ConcernNewEvidenceReversal pins 0069 (#2353, E60.8) in BOTH
 // directions: review_concerns.new_evidence AND review_concerns.settled_ref
 // EXIST after MigrateUp and are BOTH gone after exactly one MigrateDown, with
@@ -11891,7 +11978,11 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 AND (tgrelid IS DISTINCT FROM to_regclass('public.receipt_cutover_observation')
 		      OR tgname<>'receipt_cutover_observation_immutable'
 		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_reject_cutover_observation_change()')
-		      OR tgtype<>58 OR tgenabled<>'A' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)),
+		      OR tgtype<>58 OR tgenabled<>'A' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)
+		 AND (tgrelid<>'public.stages'::regclass
+		      OR tgname<>'stages_stamp_state_entered_at'
+		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_stamp_stage_state_entered_at()')
+		      OR tgtype<>23 OR tgenabled<>'O' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)),
 		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
 		 WHERE connamespace='public'::regnamespace AND conrelid<>coalesce(to_regclass('plan_defects'),0)
 		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
@@ -11945,7 +12036,7 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 FROM pg_class WHERE relname IN ('repositories','repository_names')),
 		(SELECT count(*) FROM pg_policies WHERE tablename IN ('repositories','repository_names')),
 		(SELECT to_jsonb(r) FROM repositories r), (SELECT to_jsonb(n) FROM repository_names n),
-		(SELECT to_jsonb(r) FROM runs r), (SELECT to_jsonb(s) FROM stages s),
+		(SELECT to_jsonb(r) FROM runs r), (SELECT to_jsonb(s)-'state_entered_at' FROM stages s),
 		(SELECT jsonb_agg(a ORDER BY sequence) FROM audit_entries a),
 		(SELECT jsonb_agg((to_jsonb(m)-'stage_id'-'stage_attempt'-'base_sha') ||
 		 CASE WHEN $1 THEN jsonb_build_object('scopes',to_jsonb(scopes)-'write:plan-defects')

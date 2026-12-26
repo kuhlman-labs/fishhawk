@@ -228,6 +228,10 @@ type ListRunsFilter struct {
 	// misses an open run sitting behind a page of newer terminal ones. False
 	// (the zero value) is no constraint.
 	NonTerminal bool
+	// OldestFirst, when true, orders the listing created_at ASC, id ASC, so
+	// Limit keeps the OLDEST matching runs (#6518). False (the zero value) is
+	// the default newest-first order.
+	OldestFirst bool
 	Limit       int
 	Offset      int
 }

@@ -67,6 +67,25 @@ SELECT * FROM runs
  ORDER BY created_at DESC, id DESC
  LIMIT sqlc.arg('lim') OFFSET sqlc.arg('off');
 
+-- name: ListRunsOldestFirst :many
+-- ListRuns with the order reversed (#6518): created_at ASC, id ASC, so a
+-- LIMIT keeps the OLDEST matching runs. The filter arms and parameters must
+-- stay identical to ListRuns; run/postgres.go converts one params struct to
+-- the other, so a drifted arm fails to compile.
+SELECT * FROM runs
+ WHERE (sqlc.arg('repo')::text = '' OR repo = sqlc.arg('repo'))
+   AND (sqlc.arg('workflow_id')::text = '' OR workflow_id = sqlc.arg('workflow_id'))
+   AND (sqlc.arg('state')::text = '' OR state = sqlc.arg('state'))
+   AND (sqlc.narg('pull_request_url')::text IS NULL OR pull_request_url = sqlc.narg('pull_request_url'))
+   AND (sqlc.narg('trigger_ref')::text IS NULL OR trigger_ref = sqlc.narg('trigger_ref'))
+   AND (sqlc.narg('runner_kind')::text IS NULL OR runner_kind = sqlc.narg('runner_kind'))
+   AND (sqlc.narg('decomposed_from')::uuid IS NULL OR decomposed_from = sqlc.narg('decomposed_from'))
+   AND (sqlc.narg('parent_run_id')::uuid IS NULL OR parent_run_id = sqlc.narg('parent_run_id'))
+   AND (sqlc.narg('account_id')::uuid IS NULL OR account_id = sqlc.narg('account_id') OR account_id IS NULL)
+   AND (NOT sqlc.arg('non_terminal')::boolean OR state NOT IN ('succeeded', 'failed', 'cancelled'))
+ ORDER BY created_at ASC, id ASC
+ LIMIT sqlc.arg('lim') OFFSET sqlc.arg('off');
+
 -- name: LockRunForUpdate :one
 SELECT * FROM runs WHERE id = $1 FOR UPDATE;
 
