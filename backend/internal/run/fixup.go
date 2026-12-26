@@ -135,6 +135,12 @@ type FixupOptions struct {
 	// caller BYTE-IDENTICAL.
 	TolerateUndispatchedAcceptance bool
 
+	// AdmitFirstFanIn is a caller's proof of a decomposed parent before
+	// its first consolidated review (#5920). Only fenced fan-in verification
+	// and the bounded operator repair may supply it. Recheck the exact park
+	// on every admission, without falling back to another gate if it moved.
+	AdmitFirstFanIn bool
+
 	// AdmitInfraParkedAcceptance, when true, admits a push_and_open_pr fix-up
 	// over an acceptance stage PARKED failed with failure_category C (#4356)
 	// while the run's review stage is still exactly `pending` (#5249): the
@@ -245,7 +251,7 @@ type FixupDecision struct {
 //     pending; no separate review stage to re-park.
 //   - succeeded — the push_and_open_pr flow (#780): the implement
 //     stage committed and opened the PR, and the human gate is a
-//     SEPARATE review stage. Applicable ONLY while that review stage
+//     SEPARATE review stage. Normally applicable while that review stage
 //     is still parked at awaiting_approval (the PR is open, not
 //     merged); refused once the review stage has merged/succeeded or
 //     when the run has no review stage at all. With
@@ -253,7 +259,9 @@ type FixupDecision struct {
 //     applicable while the review stage is exactly `pending` and the
 //     run's acceptance stage is parked failed with category C: the
 //     acceptance stage is re-parked failed → pending and the review stage
-//     is left pending.
+//     is left pending. TolerateUndispatchedAcceptance (#4785) tolerates
+//     pending acceptance. AdmitFirstFanIn (#5920) instead checks the
+//     ordered park, including awaiting_host_dispatch, and moves only implement.
 //   - an implement stage in pending or awaiting_host_dispatch is refused
 //     with a CONDITIONAL remedy (#5212): if a pass is queued, dispatch it
 //     and route the fix-up once it settles at the review gate; otherwise
@@ -533,6 +541,41 @@ func (adm *fixupAdmission) decision(opts FixupOptions, stage, review, acceptance
 	return dec
 }
 
+// FirstFanInStages identifies the ordered first-round layout (#5920).
+// Sequence, not slice order, determines precedence. Implement may be working
+// during recovery. Starting a pass additionally requires it to have succeeded.
+// Neither the layout nor a dispatch timestamp proves parentage or round history.
+func FirstFanInStages(stages []*Stage) (implement, acceptance *Stage) {
+	var review *Stage
+	for _, s := range stages {
+		switch s.Type {
+		case StageTypeImplement:
+			if implement != nil {
+				return nil, nil
+			}
+			implement = s
+		case StageTypeAcceptance:
+			if acceptance != nil {
+				return nil, nil
+			}
+			acceptance = s
+		case StageTypeReview:
+			if review != nil {
+				return nil, nil
+			}
+			review = s
+		}
+	}
+	if implement == nil || acceptance == nil || review == nil ||
+		implement.RunID != acceptance.RunID || implement.RunID != review.RunID ||
+		implement.ExecutorKind != ExecutorAgent || acceptance.ExecutorKind != ExecutorAgent || review.ExecutorKind != ExecutorHuman ||
+		implement.Sequence >= acceptance.Sequence || acceptance.Sequence >= review.Sequence ||
+		!AcceptanceIsDispatchable(acceptance.State) || review.State != StageStatePending {
+		return nil, nil
+	}
+	return implement, acceptance
+}
+
 // admitFixup is FixupStage's ADMISSION phase: every refusal FixupStage can
 // reach before its first mutation, performed with reads only and NO
 // TransitionStage call (#4304). FixupStage and FixupApplicable both call it,
@@ -574,10 +617,20 @@ func admitFixup(ctx context.Context, repo Repository, stageID uuid.UUID, opts Fi
 	// Decide applicability and, on the push_and_open_pr flow, locate the
 	// review stage that must be re-parked alongside the implement re-open.
 	var reviewToRepark, parkedAcceptance *Stage
-	switch stage.State {
-	case StageStateAwaitingApproval:
+	switch {
+	case opts.AdmitFirstFanIn && !acceptanceMode:
+		stages, err := repo.ListStagesForRun(ctx, stage.RunID)
+		if err != nil {
+			return nil, fmt.Errorf("FixupStage: list stages for first fan-in: %w", err)
+		}
+		impl, _ := FirstFanInStages(stages)
+		if impl == nil || impl.ID != stageID || impl.State != StageStateSucceeded || stage.State != StageStateSucceeded {
+			return nil, fmt.Errorf("%w: first fan-in requires succeeded implement, pending or host-parked acceptance and pending human review in order", ErrFixupNotApplicable)
+		}
+		// Only implement moves. There are no downstream restoration IDs.
+	case stage.State == StageStateAwaitingApproval:
 		// Commit-yourself flow: the implement stage is its own gate.
-	case StageStateSucceeded:
+	case stage.State == StageStateSucceeded:
 		if acceptanceMode {
 			// Acceptance-driven mode (E31.8): at acceptance time the review
 			// stage has normally already succeeded, so locate it tolerantly
@@ -604,7 +657,7 @@ func admitFixup(ctx context.Context, repo Repository, stageID uuid.UUID, opts Fi
 			reviewToRepark = review
 			parkedAcceptance = parked
 		}
-	case StageStatePending, StageStateAwaitingHostDispatch:
+	case stage.State == StageStatePending || stage.State == StageStateAwaitingHostDispatch:
 		// E106.27 / #5212 (R10): a pending implement stage is EITHER one that
 		// holds a queued pass (a decomposed parent's fan-in or merge-candidate
 		// verify pass, an earlier fix-up, a retry) OR one that has not run

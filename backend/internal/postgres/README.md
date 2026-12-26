@@ -1,9 +1,16 @@
 # PostgreSQL migrations
 
-For a fresh install or an upgrade spanning both receipt migrations, check
-[0136](#before-crossing-0136) and [0137](#before-crossing-0137) before
-starting. Each file commits separately. Rehearse intermediate boundaries
-on a disposable copy when one up command will cross several versions.
+Before a fresh install or upgrade, check each boundary in order.
+Each file commits separately. Rehearse intermediate boundaries on a
+disposable copy when one up command will cross several versions.
+
+1. [0136 receipt expiry progress](#before-crossing-0136)
+2. [0137 operator action receipts](#before-crossing-0137)
+3. [0138 dormant run terminal clocks](docs/0138-run-terminal-clocks.md)
+   and [recovery](docs/0138-run-terminal-clocks.md#waits-and-recovery)
+
+For exclusive disposable reversal, check these boundaries in reverse order.
+Identify the attempted file and direction before interpreting a dirty marker.
 
 ## 0136 receipt expiry progress
 
@@ -152,7 +159,7 @@ For a longer local rollback through 0118, also follow the
 stages, check outstanding workflow specs and stop incompatible binaries.
 The specific held-stage refusal leaves dirty 117 with 118 still applied.
 Only verified 118 explains that historical force-118 advice. It supplies
-no recovery number for 0136 or 0137.
+no recovery number for 0136, 0137 or 0138.
 
 ## 0137 operator action receipts
 

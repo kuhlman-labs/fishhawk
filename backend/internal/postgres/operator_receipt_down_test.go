@@ -44,45 +44,64 @@ func opDownProbe(setup, witness string) string {
 `
 }
 
-// Witness returns the fixture's identity or query result. Re-read it alongside
-// the full snapshot on every new session, including after each dirty retry.
+type migrationRefusal struct {
+	code, reason         string
+	statement, dependent string
+}
+
 func opDownRefuse(t *testing.T, db historicalDB, probe, code, reason string, witness func(*pgx.Conn) string) {
 	t.Helper()
-	checkReceiptVersion(t, db.url, db.reader, 137, false)
+	want := migrationRefusal{code: code, reason: reason}
+	switch code {
+	case "42P01":
+		want.statement = "LOCK TABLE ONLY public.operator_action_receipts IN ACCESS EXCLUSIVE MODE"
+	case "2BP01":
+		want.statement = "DROP TABLE public.operator_action_receipts RESTRICT"
+		want.dependent = "view public.op_down_view depends on table public.operator_action_receipts"
+	}
+	receiptBoundary().refuse(t, db, probe, want, witness)
+}
+
+// Witness returns the fixture's identity or query result. Re-read it alongside
+// the full snapshot on every new session, including after each dirty retry.
+func (b rollbackBoundary) refuse(t *testing.T, db historicalDB, probe string, refusal migrationRefusal, witness func(*pgx.Conn) string) {
+	t.Helper()
+	checkReceiptVersion(t, db.url, db.reader, b.version, false)
 	before := opCatSnapshot(t, db.reader)
 	want := witness(db.reader)
-	t.Logf("before receipt=%d witness=%s", before.oid, want)
+	t.Logf("before receipt=%d clock=%d tracker=%d witness=%s", before.oid, before.clockOID, before.trackerOID, want)
 	var err error
 	if probe == "" {
 		err = postgres.MigrateDown(db.url)
 	} else {
-		pairs := op137Pairs(t)
-		down := pairs[op137Down]
-		down.Data = []byte(probe + string(down.Data) + opDownAbort)
+		pairs := b.pairs(t)
+		down := pairs[b.down]
+		down.Data = []byte(probe + string(down.Data) + b.abort)
 		err = op137Step(db.url, pairs, false)
 	}
-	var body database.Error
-	var pg *pgconn.PgError
-	if errors.As(err, &body) && errors.As(body.OrigErr, &pg) {
-		t.Logf("server context=%s", pg.Where)
-		if code == "P0001" && (pg.Message != reason || pg.Detail != opDownAdvice) {
-			t.Errorf("want exact refusal %q with recovery detail, got %q %q", reason, pg.Message, pg.Detail)
-		}
-		if code == "42P01" && !strings.Contains(pg.Where, "LOCK TABLE ONLY public.operator_action_receipts IN ACCESS EXCLUSIVE MODE") {
-			t.Errorf("missing relation was not diagnosed at LOCK: %q", pg.Where)
-		}
-		if code == "2BP01" && (!strings.Contains(pg.Where, "DROP TABLE public.operator_action_receipts RESTRICT") ||
-			!strings.Contains(pg.Detail, "view public.op_down_view depends on table public.operator_action_receipts")) {
-			t.Errorf("missing dependent view or DROP context: %q %q", pg.Detail, pg.Where)
-		}
-	}
-	opCatFailure(t, db.url, func() *pgx.Conn {
-		read := migrationConn(t, db.url)
+	refusal.check(t, db.url, func() *pgx.Conn {
+		read := clockRead(t, db.url)
 		if got := witness(read); got != want {
 			t.Errorf("drift or dependent changed: got %s, want %s", got, want)
 		}
 		return read
-	}, before, 136, err, code, reason)
+	}, before, b.version-1, err)
+}
+
+// Also usable after a blocked step, when the caller drives the migration
+// and releases its peer before checking the committed state.
+func (want migrationRefusal) check(t *testing.T, dsn string, observe func() *pgx.Conn, before opCatState, target uint, err error) {
+	t.Helper()
+	var body database.Error
+	var pg *pgconn.PgError
+	if errors.As(err, &body) && errors.As(body.OrigErr, &pg) {
+		t.Logf("server context=%s", pg.Where)
+		if pg.Message != want.reason || (want.code == "P0001" && pg.Detail != opDownAdvice) ||
+			!strings.Contains(pg.Where, want.statement) || !strings.Contains(pg.Detail, want.dependent) {
+			t.Errorf("want exact refusal %+v, got %s %q detail=%q context=%q", want, pg.Code, pg.Message, pg.Detail, pg.Where)
+		}
+	}
+	opCatFailure(t, dsn, observe, before, target, err, want.code, want.reason)
 }
 
 func opDownPristine(t *testing.T) func(*pgx.Conn) string {

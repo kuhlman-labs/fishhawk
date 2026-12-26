@@ -10100,3 +10100,307 @@ func TestNextActions_ImplementReviewNotStarted(t *testing.T) {
 		}
 	})
 }
+
+func firstFanInSnapshot() (*Run, []Stage, []AuditEntry) {
+	r := naRun("running")
+	pr := "https://github.com/x/y/pull/4"
+	r.RunnerKind, r.Forge, r.PullRequestURL = "local", "github", &pr
+	r.ReviewAuthority = []RunReviewAuthority{{Stage: "implement", StageType: "implement", Authority: "advisory"}}
+	r.MergeCandidateStaleness = &runMergeCandidateStaleness{State: "fresh", HeadSHA: "H", BaseRef: "main"}
+	r.MergeCandidateRerun = &runMergeCandidateRerun{HeadSHA: "H", Cause: "fan_in", FailedSequence: 13}
+	stages := []Stage{naStage("plan", "succeeded"), naStage("implement", "succeeded"), naStage("acceptance", "awaiting_host_dispatch"), naStage("review", "pending")}
+	for i := range stages {
+		stages[i].Sequence, stages[i].RunID, stages[i].Executor.Kind = i+1, r.ID, "agent"
+	}
+	stages[3].Executor.Kind = "human"
+	now, count := time.Now(), 1
+	stages[1].DispatchedAt, stages[1].ReviewAgentsConfigured = &now, &count
+	id := &stages[1].ID
+	rows := []AuditEntry{
+		{RunID: r.ID, Sequence: 13, StageID: id, Category: categoryMergeCandidateVerified, Payload: map[string]any{"cause": "fan_in", "result": "failed", "head_sha": "H"}},
+		{RunID: r.ID, Sequence: 12, StageID: id, Category: categoryStageMergeCandidateVerifyTriggered, Payload: map[string]any{"cause": "fan_in"}},
+		{RunID: r.ID, Sequence: 7, Category: "slices_integrated"},
+		{RunID: r.ID, Sequence: 2, Category: "plan_decomposed", Payload: map[string]any{"child_run_ids": []string{uuid.NewString()}}},
+	}
+	return r, stages, rows
+}
+
+func TestNextActions_FirstFanIn(t *testing.T) {
+	const poll = "fishhawk_get_run_status"
+	const retry = "fishhawk_rebase_run_branch"
+	const repair = "fishhawk_fixup_stage"
+	const review = "fishhawk_rerun_review"
+	for _, name := range strings.Fields(`failed_fresh coverage_no_concerns rebase_unverified voided passed_no_start stale_base mismatched_sha partial_history exhausted_budget new_trigger prior_round ordinary child unknown_shape gating_authority all_stop unsupported_forge queued
+        all_stop_unavailable head_write performed_merge integration other_stage train train_trigger newer_failure missing_pr wrong_order
+        undetermined missing_authority gap missing_verdict contradictory_signal run_stage different_run no_stage_id empty_head
+        base_advance wrong_cause missing_signal newer_verdict unknown_result stale_signal wrong_verdict_head
+        ordinary_verdict ordinary_rerun ordinary_gitlab no_command compare_failed aged_out`) {
+		t.Run(name, func(t *testing.T) {
+			r, stages, rows := firstFanInSnapshot()
+			v := rows[0].Payload.(map[string]any)
+			want := []string{poll}
+			flagged := false
+			switch name {
+			case "failed_fresh", "coverage_no_concerns", "train", "train_trigger", "run_stage":
+				if name == "coverage_no_concerns" {
+					v["output_tail"] = "81.1% vs 85%"
+					r.Concerns = &RunConcerns{}
+				}
+				if name == "train_trigger" {
+					rows = append(rows, AuditEntry{Sequence: 14, StageID: rows[0].StageID, Category: categoryStageMergeCandidateVerifyTriggered, Payload: map[string]any{"cause": "train_candidate"}})
+				}
+				if name == "train" {
+					rows = append(rows, AuditEntry{Sequence: 14, StageID: rows[0].StageID, Category: categoryMergeCandidateVerified, Payload: map[string]any{"candidate_id": "C", "result": "passed"}})
+				}
+				want = append(want, retry, repair)
+				flagged = true
+			case "voided", "rebase_unverified", "passed_no_start", "gating_authority", "missing_authority":
+				r.MergeCandidateRerun = nil
+				v["result"] = "not_executed"
+				if name == "voided" {
+					v["voids_sequence"] = 9
+				}
+				if name == "rebase_unverified" {
+					rows = append(rows, AuditEntry{Sequence: 14, Category: "branch_rebased", Payload: map[string]any{"already_up_to_date": true}})
+				}
+				if name == "passed_no_start" || name == "gating_authority" {
+					v["result"] = "passed"
+				}
+				want = append(want, retry)
+				switch name {
+				case "gating_authority":
+					r.ReviewAuthority[0].Authority = "gating"
+				case "missing_authority":
+					r.ReviewAuthority = nil
+				default:
+					want = append(want, review)
+				}
+			case "stale_base":
+				r.MergeCandidateStaleness.State = "stale"
+				want = append(want, retry)
+			case "mismatched_sha":
+				want = append(want, review)
+				r.MergeCandidateStaleness.HeadSHA = "B"
+			case "wrong_verdict_head":
+				want = append(want, review)
+				v["head_sha"] = "B"
+			case "stale_signal":
+				r.MergeCandidateRerun.HeadSHA = "B"
+			case "partial_history", "exhausted_budget", "gap":
+				switch name {
+				case "partial_history":
+					rows = rows[:2]
+				case "gap":
+					rows = append(rows[:2], rows[3])
+				default:
+					rows[2].Category = categoryStageFixupTriggered
+					rows[2].StageID = rows[0].StageID
+				}
+				want = append(want, retry)
+				if name == "gap" {
+					want = append(want, repair)
+				}
+				flagged = true
+			case "new_trigger":
+				want = append(want, review)
+				rows = append(rows, AuditEntry{Sequence: 14, StageID: rows[0].StageID, Category: categoryStageMergeCandidateVerifyTriggered})
+			case "prior_round":
+				rows = append(rows, AuditEntry{Sequence: 9, Category: "implement_review_started"})
+				r.MergeCandidateRerun = nil
+				want = append(want, review)
+			case "ordinary_gitlab":
+				r.MergeCandidateStaleness, r.MergeCandidateRerun = nil, nil
+				r.Forge = "gitlab"
+				rows = rows[:1]
+				v["cause"] = "base_advance"
+				want = append(want, "fishhawk_dispatch_stage")
+			case "ordinary_verdict", "ordinary_rerun":
+				r.MergeCandidateStaleness = nil
+				r.MergeCandidateRerun.Cause, v["cause"] = "base_advance", "base_advance"
+				rows = rows[:1]
+				want = append(want, "fishhawk_dispatch_stage")
+				if name == "ordinary_rerun" {
+					rows = nil
+					want = append(want, retry)
+					flagged = true
+				} else {
+					r.MergeCandidateRerun = nil
+				}
+			case "no_command", "compare_failed":
+				rows = rows[2:]
+				r.MergeCandidateRerun = nil
+				if name == "compare_failed" {
+					r.MergeCandidateStaleness.State = "undetermined"
+					r.MergeCandidateStaleness.HeadSHA = ""
+				}
+				want = append(want, review)
+			case "aged_out":
+				rows = nil
+				want = append(want, retry)
+				flagged = true
+			case "ordinary", "child":
+				rows = nil
+				r.MergeCandidateStaleness, r.MergeCandidateRerun = nil, nil
+				want = append(want, review)
+				if name == "child" {
+					r.DecomposedFrom = &r.ID
+					want[1] = "fishhawk_dispatch_stage"
+				}
+			case "unknown_shape":
+				want = append(want, review, retry)
+				flagged = true
+				r.MergeCandidateStaleness = nil
+				rows = rows[:2]
+			case "all_stop":
+				r.AllStop = &RunAllStop{}
+			case "all_stop_unavailable":
+				r.AllStopUnavailable = true
+			case "unsupported_forge":
+				r.Forge = "gitlab"
+			case "queued":
+				stages[1].State = "pending"
+				r.MergeCandidateRerun.QueuedFixupSequence = 14
+				r.MergeCandidateRerun.QueuedFixupStageID = stages[1].ID
+				want = []string{"fishhawk_dispatch_stage", "fishhawk_run_stage", retry}
+				flagged = true
+			case "head_write", "performed_merge", "integration":
+				want = append(want, review)
+				v["result"] = "not_executed"
+				r.MergeCandidateRerun = nil
+				cat := "fixup_pushed"
+				if name == "integration" {
+					cat = "integration_commit_recorded"
+				}
+				if name == "performed_merge" {
+					cat = "branch_rebased"
+				}
+				rows = append(rows, AuditEntry{Sequence: 14, Category: cat})
+			case "other_stage":
+				want = append(want, review)
+				rows[0].StageID = &stages[0].ID
+			case "newer_failure":
+				r.MergeCandidateRerun.FailedSequence++
+			case "missing_pr":
+				r.PullRequestURL = nil
+			case "wrong_order":
+				want = append(want, retry)
+				flagged = true
+				stages[3].Sequence = 2
+			case "undetermined":
+				want = append(want, retry)
+				flagged = true
+				r.MergeCandidateStaleness.State = "undetermined"
+			case "missing_verdict":
+				want = append(want, retry)
+				flagged = true
+				rows = rows[1:]
+			case "contradictory_signal":
+				want = append(want, review)
+				v["result"] = "passed"
+			case "different_run":
+				want = append(want, retry)
+				flagged = true
+				stages[2].RunID = uuid.NewString()
+			case "no_stage_id":
+				want = append(want, retry)
+				flagged = true
+				stages[1].ID = ""
+			case "empty_head":
+				r.MergeCandidateStaleness.HeadSHA, r.MergeCandidateRerun.HeadSHA, v["head_sha"] = "", "", ""
+			case "base_advance":
+				r.MergeCandidateRerun.Cause, v["cause"] = "base_advance", "base_advance"
+				want = append(want, retry)
+				flagged = true
+			case "wrong_cause":
+				r.MergeCandidateRerun.Cause = "base_advance"
+			case "missing_signal":
+				r.MergeCandidateRerun = nil
+			case "unknown_result":
+				want = append(want, review)
+				r.MergeCandidateRerun = nil
+				v["result"] = "unknown"
+			case "newer_verdict":
+				want = append(want, review)
+				rows = append(rows, AuditEntry{Sequence: 14, StageID: rows[0].StageID, Category: categoryMergeCandidateVerified, Payload: map[string]any{"head_sha": "B", "result": "passed"}})
+			}
+			na := nextActionsFor(r, stages, nil, naReviewStatus("implement", "none"), nil, nil, false, false, false, "", "", releaseSignals{})
+			if name == "ordinary_verdict" || name == "ordinary_rerun" || name == "ordinary_gitlab" {
+				na = implementReviewNotStartedNextActions(r, implementReviewShapeNotDecomposed)
+				foldMergeCandidateRerunAlternative(r, na)
+			}
+			if name == "run_stage" {
+				// Same post-stage snapshot order as run_stage.go, without the status-only shape read.
+				resolver := &runResolver{}
+				resolver.gateAcceptanceOnIntegration(t.Context(), uuid.MustParse(r.ID), r, stages, na)
+				foldAcceptanceRedispatchAdvisory(r, stages, rows, na)
+				foldConflictResolutionAdvisory(r, rows, na)
+				foldBindingAssertionRecoveryAdvisory(r, stages, rows, na)
+				foldFanInVerifyPassAdvisory(r, stages, rows, na)
+				foldAcceptancePreviewAdvisory(r, resolveAcceptanceProvisioning(func(string) string { return "" }, acceptanceProvisionerOf(stages)), latestReportedHeadSHA(rows), na)
+				(&runDriveView{Run: *r}).finishNextActions(na)
+			} else {
+				foldFanInVerifyPassAdvisory(r, stages, rows, na)
+			}
+			if got := actionNames(na); !slices.Equal(got, want) {
+				t.Fatalf("actions %v want %v. Check both snapshot folds, docs/api/v0.md and v0.openapi.yaml", got, want)
+			}
+			if slices.Contains(want, retry) {
+				a := findAction(t, na, retry)
+				if a.Params["run_id"] != r.ID || a.Params["confirm"] != "true" || (a.Params["rerun_failed_verify"] == "true") != flagged || (a.Params["reason"] != "") != flagged || a.Consumes != consumesNone || flagged && !strings.Contains(a.Precondition, "operator judges") {
+					t.Errorf("retry: %+v", a)
+				}
+				if (name == "partial_history" || name == "aged_out") && !strings.Contains(a.Reason, "larger audit_limit") {
+					t.Errorf("missing repair history advice: %+v", a)
+				}
+				if name == "passed_no_start" && !strings.Contains(a.Reason, "Advance") {
+					t.Error("missing Advance")
+				}
+			}
+			if slices.Contains(want, repair) {
+				a := findAction(t, na, repair)
+				if a.Params["stage_id"] != stages[1].ID || a.Params["operator_concern"] == "" || !strings.Contains(a.Precondition, "non-agent operator credential") || !strings.Contains(a.Precondition, "budget") || a.Consumes != consumesFixupBudget || strings.Contains(a.Params["operator_concern"], "81.1%") {
+					t.Errorf("repair: %+v", a)
+				}
+			}
+			if slices.Contains(want, review) {
+				a := findAction(t, na, review)
+				if a.Params["run_id"] != r.ID || a.Consumes != consumesNone {
+					t.Errorf("review: %+v", a)
+				}
+			}
+		})
+	}
+}
+
+func TestGetRunStatus_FirstFanInRemedies(t *testing.T) {
+	for _, name := range []string{"failed", "unverified"} {
+		t.Run(name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			r, stages, rows := firstFanInSnapshot()
+			id := uuid.MustParse(r.ID)
+			want := []string{"fishhawk_get_run_status", "fishhawk_rebase_run_branch", "fishhawk_fixup_stage"}
+			if name == "unverified" {
+				r.MergeCandidateRerun = nil
+				rows[0].Payload.(map[string]any)["result"] = "not_executed"
+				want[2] = "fishhawk_rerun_review"
+			}
+			seedPlanDecomposed(fb, id, []string{uuid.NewString()}, 0)
+			fb.mu.Lock()
+			fb.getRunByID[id], fb.stagesByRun[id], fb.auditByRun[id] = *r, stages, rows
+			fb.mu.Unlock()
+			_, out, err := newResolver(srv, nil).getRunStatus(t.Context(), nil, GetRunStatusInput{RunID: r.ID})
+			if err != nil || out.NextActions == nil || out.NextActions.State != "implement_review_not_started" || !slices.Equal(actionNames(out.NextActions), want) {
+				t.Fatalf("served next_actions %+v, err %v, want %v", out.NextActions, err, want)
+			}
+			retry := findAction(t, out.NextActions, "fishhawk_rebase_run_branch")
+			if (retry.Params["rerun_failed_verify"] == "true") != (name == "failed") {
+				t.Errorf("wrong retry %+v", retry)
+			}
+			fb.mu.Lock()
+			defer fb.mu.Unlock()
+			if fb.getRunCalledByID[id] != 1 || fb.stagesCalledByID[id] != 1 || fb.auditCalledByID[id] != 1 || fb.perRunAuditCategoryReads["plan_decomposed"] != 2 || fb.perRunAuditCategoryReads[categoryMergeCandidateVerified] != 0 {
+				t.Errorf("reads run=%d stages=%d audit=%d categories=%v", fb.getRunCalledByID[id], fb.stagesCalledByID[id], fb.auditCalledByID[id], fb.perRunAuditCategoryReads)
+			}
+		})
+	}
+}

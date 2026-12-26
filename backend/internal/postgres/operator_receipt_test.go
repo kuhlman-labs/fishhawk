@@ -44,7 +44,11 @@ func op137Pairs(t *testing.T) fstest.MapFS {
 
 func op137Variant(t *testing.T, name, old, replacement string) fstest.MapFS {
 	t.Helper()
-	pairs := op137Pairs(t)
+	return migrationVariant(t, op137Pairs(t), name, old, replacement)
+}
+
+func migrationVariant(t *testing.T, pairs fstest.MapFS, name, old, replacement string) fstest.MapFS {
+	t.Helper()
 	file := pairs[name]
 	if file == nil || old == "" || old == replacement || strings.Count(string(file.Data), old) != 1 {
 		t.Fatalf("%s: expected exactly one distinct migration edit", name)
@@ -54,7 +58,7 @@ func op137Variant(t *testing.T, name, old, replacement string) fstest.MapFS {
 }
 
 // Use the real journal and the driver's single-message transaction for each
-// file. The caller verifies clean 136 (up) or clean 137 (down) before entry.
+// file. The caller verifies the clean starting version before entry.
 func op137Step(dsn string, pairs fstest.MapFS, up bool) error {
 	if up {
 		return postgres.MigrateUpFS(pairs, dsn)

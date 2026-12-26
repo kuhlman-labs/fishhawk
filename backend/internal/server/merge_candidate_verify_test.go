@@ -466,26 +466,51 @@ func TestStartMergeCandidateVerifyPass_Refusals(t *testing.T) {
 	})
 }
 
-// TestStartMergeCandidateVerifyPass_ReopenFailureSettlesTrigger: a re-open
-// refused after the trigger landed (here: a terminal run) must not wedge the
-// head as in flight with nothing running — the trigger is consumed by a
-// not_executed row, so the head reads unverified and is re-triggerable.
+// Terminal runs refuse before append. A real transition failure after a
+// successful preview must consume its trigger and leave the head retryable.
 func TestStartMergeCandidateVerifyPass_ReopenFailureSettlesTrigger(t *testing.T) {
-	f := newMCVFixture(t, mcvUndelegatedSpecYAML)
-	f.runRow(t).State = run.StateSucceeded
-	f.seedRebased(mcvHead, mcvHead, false)
-
-	_, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
-	if refusal == nil {
-		t.Fatal("want a refusal when the re-open fails")
-	}
-	verdicts := auditEntries(f.au, CategoryMergeCandidateVerified)
-	if len(verdicts) != 1 {
-		t.Fatalf("merge_candidate_verified rows = %d, want 1 (the not_executed settlement)", len(verdicts))
-	}
-	st, err := f.s.mergeCandidateVerifyState(context.Background(), f.runRow(t), mcvHead)
-	if err != nil || st.State != mergeCandidateStateUnverified {
-		t.Fatalf("state = %+v err=%v, want unverified (not wedged in_flight)", st, err)
+	for _, tc := range []string{"terminal", "transition_fault", "window_unreadable"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+			f.seedRebased(mcvHead, mcvHead, false)
+			if tc != "transition_fault" {
+				f.runRow(t).State = run.StateSucceeded
+				if tc == "window_unreadable" {
+					f.s.mergeWindowWiringErr = errors.New("unavailable window store")
+				}
+			} else {
+				f.repo.refuseTo = run.StageStatePending
+			}
+			_, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator())
+			if refusal == nil || f.impl.State != run.StageStateAwaitingApproval {
+				t.Fatalf("refusal=%+v implement=%s", refusal, f.impl.State)
+			}
+			verdicts := auditEntries(f.au, CategoryMergeCandidateVerified)
+			if tc == "window_unreadable" {
+				if !refusal.Transient || !strings.Contains(refusal.Reason, "unavailable window store") || len(verdicts) != 0 || len(mcvTriggerRows(f.au)) != 0 {
+					t.Fatalf("window preflight: %+v verdicts %d triggers %d", refusal, len(verdicts), len(mcvTriggerRows(f.au)))
+				}
+				return
+			}
+			if tc == "terminal" {
+				if !strings.Contains(refusal.Reason, "terminal") || len(verdicts) != 0 || len(mcvTriggerRows(f.au)) != 0 {
+					t.Fatalf("terminal preflight: %+v verdicts %d triggers %d", refusal, len(verdicts), len(mcvTriggerRows(f.au)))
+				}
+				return
+			}
+			var v mergeCandidateVerifiedPayload
+			if len(verdicts) != 1 || json.Unmarshal(verdicts[0].Payload, &v) != nil || v.Result != mergeCandidateResultNotExecuted || !strings.HasPrefix(v.Reason, "reopen_failed:") || len(mcvTriggerRows(f.au)) != 1 {
+				t.Fatalf("want one compensated trigger, got %+v", verdicts)
+			}
+			st, err := f.s.mergeCandidateVerifyState(t.Context(), f.runRow(t), mcvHead)
+			if err != nil || st.State != mergeCandidateStateUnverified {
+				t.Fatalf("state=%+v err=%v", st, err)
+			}
+			f.repo.refuseTo = ""
+			if start, refusal := f.start(t, mcvHead, mergeCandidateCauseBaseAdvance, mcvOperator()); refusal != nil || !start.Triggered || len(mcvTriggerRows(f.au)) != 2 {
+				t.Fatalf("retry: %+v / %+v", start, refusal)
+			}
+		})
 	}
 }
 
@@ -2753,4 +2778,85 @@ func TestShipPullRequest_MergeCandidateVerified_PatchCoverageOutcome(t *testing.
 			t.Errorf("demoted not_executed row carries patch_coverage_outcome %q; want absent", v)
 		}
 	})
+}
+
+// Return a different final row after the effective verdict read. Even a
+// replacement with exactly the same failure text must not be voided.
+type checkedVoidAudit struct {
+	*auditFake
+	last  string
+	reads int
+}
+
+func (a *checkedVoidAudit) ListForRunByCategory(ctx context.Context, id uuid.UUID, category string) ([]*audit.Entry, error) {
+	rows, err := a.auditFake.ListForRunByCategory(ctx, id, category)
+	if category != CategoryMergeCandidateVerified || err != nil {
+		return rows, err
+	}
+	a.reads++
+	if a.reads != 2 {
+		return rows, nil
+	}
+	switch a.last {
+	case "changed_stage":
+		other := uuid.New()
+		rows[0].StageID = &other
+	case "changed_sequence":
+		rows[0].Sequence++
+	case "train_only", "changed_head", "passed", "bad_depth":
+		var p mergeCandidateVerifiedPayload
+		_ = json.Unmarshal(rows[0].Payload, &p)
+		switch a.last {
+		case "train_only":
+			p.Cause = mergeCandidateCauseTrainCandidate
+			p.CandidateID = "candidate"
+			p.DiffBaseSHA = mcvOtherHead
+		case "changed_head":
+			p.HeadSHA = mcvOtherHead
+		case "bad_depth":
+			p.DiffBaseSHA = mcvOtherHead
+		case "passed":
+			p.Result = mergeCandidateResultPassed
+		}
+		rows[0].Payload, _ = json.Marshal(p)
+	case "read_error":
+		return nil, errors.New("final read failed")
+	}
+	return rows, nil
+}
+
+func TestCheckedVerifyVoid(t *testing.T) {
+	for _, tc := range []string{"changed_sequence", "changed_stage", "train_only", "changed_head", "passed", "bad_depth", "read_error", "same", "missing_anchor", "effective_pass", "effective_error"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newMCVFixture(t, mcvUndelegatedSpecYAML)
+			f.seedVerdict(mcvHead, mergeCandidateResultFailed)
+			history := &checkedVoidAudit{auditFake: f.au, last: tc}
+			f.s.cfg.AuditRepo = history
+			seq := int64(1)
+			switch tc {
+			case "missing_anchor":
+				seq = 0
+			case "effective_pass":
+				f.seedVerdict(mcvHead, mergeCandidateResultPassed)
+			case "effective_error":
+				f.au.listByCategoryErrCategory = CategoryMergeCandidateVerified
+			}
+			before := len(auditEntries(f.au, CategoryMergeCandidateVerified))
+			err := f.s.checkedVerifyVoid(t.Context(), f.runID, f.impl.ID, mcvHead, seq, mcvOperator(), "transient")
+			verdicts := auditEntries(f.au, CategoryMergeCandidateVerified)
+			if tc == "same" {
+				var p mergeCandidateVerifiedPayload
+				if err != nil || len(verdicts) != 2 || json.Unmarshal(verdicts[1].Payload, &p) != nil || p.VoidsSequence != seq || p.HeadSHA != mcvHead || p.Result != mergeCandidateResultNotExecuted || p.Reason != mergeCandidateRerunReasonPrefix+"transient" || *verdicts[1].StageID != f.impl.ID || *verdicts[1].ActorSubject != mcvOperator().Subject {
+					t.Fatalf("void: %+v %v", p, err)
+				}
+				return
+			}
+			if err == nil || len(verdicts) != before || len(mcvTriggerRows(f.au)) != 0 {
+				t.Fatalf("unexpected void: %v rows=%d", err, len(verdicts))
+			}
+			if !strings.HasPrefix(tc, "effective") && tc != "missing_anchor" && history.reads != 2 {
+				t.Errorf("missed final read, count=%d", history.reads)
+			}
+		})
+	}
 }

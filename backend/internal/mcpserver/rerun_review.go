@@ -118,8 +118,8 @@ Advisory reviewers then run detached: await them with fishhawk_await_review
 
 FIRST ROUND. A decomposed parent whose consolidated dispatch never started a
 round at all (the forge compare failed, or no forge was wired when the
-orchestrator fired it) has nothing to re-run, and nothing re-fires that
-dispatch. On such a parent — once its consolidated PR is open — this verb
+orchestrator fired it) can retry through Advance. Once the consolidated PR
+is open, this verb
 starts the parent's FIRST consolidated implement-review round instead: it
 records review_round_rerun_requested (rerun_of_sequence 0, first_round true)
 and runs the same consolidated round the orchestrator runs (permission-drift
@@ -128,9 +128,10 @@ ADR-090 D5 fan-in verify hold, then the reviewers). The result then carries
 rerun_of_sequence 0 and the new round's sequence; await it the same way. A
 concurrent orchestrator dispatch of the same head dedups, so at most one round
 starts. Its own refusals (review_rerun_ineligible, details.reason):
-reviewer_unwired, no_agent_reviewers, gating_authority (a gating parent —
-route fishhawk_fixup_stage on the parent implement stage instead; its pushed
-head dispatches the review), consolidated_review_not_due (the consolidated PR
+reviewer_unwired (restore the backend and retry or cancel the run),
+no_agent_reviewers (a valid declaration with zero agents), gating_authority
+(on a passed first-round head use plain confirmed fishhawk_rebase_run_branch
+to request Advance), consolidated_review_not_due (the consolidated PR
 is not open yet — await it), implement_stage_terminal, advanced_past_review,
 forge_compare_unavailable.
 
@@ -193,13 +194,16 @@ Tool errors (the backend refusal verbatim, plus a remedy hint):
     review_rerun_ineligible (409)
   - review_rerun_not_started (502 — the request was recorded but no round
     started; details.reason names the failure. On the first-round path:
-    compare_failed (the forge compare failed again), fanin_verify_held (the
-    ADR-090 D5 merge-candidate verify holds the round; details.
-    merge_candidate_state in_flight → await the pass, whose report dispatches
-    the round — this call may have just started it; failed → route
-    fishhawk_fixup_stage on the parent implement stage) or round_not_started.
-    A fanin_verify_held 502 is not write-free: the hold may have started a
-    merge-candidate verify pass.)
+    compare_failed, round_not_started or fanin_verify_held. For the last,
+    details.merge_candidate_state determines the next step. Even though
+    no round started, the request may have written a verify trigger.)
+    in_flight — ` + fanInFlightHint + `
+    failed — ` + fanInFailedHint + `
+    unverified — ` + fanInUnverifiedHint + `
+    passed — ` + fanInPassedHint + `
+    unreadable — ` + fanInReadHint + `
+  - review_rerun_check_failed (500, for example an invalid pinned workflow
+    or a failed state read). Restore readable inputs and retry.
 `),
 	}, resolver.rerunReview)
 }
@@ -215,6 +219,10 @@ func (r *runResolver) rerunReview(ctx context.Context, _ *mcp.CallToolRequest, i
 		var ae *apiError
 		if errors.As(err, &ae) {
 			hint := rerunReviewRefusalHint(ae.Code)
+			if ae.Code == "review_rerun_not_started" && ae.Details["reason"] == "fanin_verify_held" {
+				state, _ := ae.Details["merge_candidate_state"].(string)
+				hint = "request recorded but no round started. " + fanInReviewHint(state)
+			}
 			if _, arm := ae.Details["conflict_resolution_sequence"]; arm {
 				if reason, _ := ae.Details["reason"].(string); rerunConflictArmHint(reason) != "" {
 					hint = rerunConflictArmHint(reason)
@@ -262,6 +270,30 @@ func (r *runResolver) rerunReview(ctx context.Context, _ *mcp.CallToolRequest, i
 	}, nil
 }
 
+// Keep the registered tool and the state-specific refusal in sync.
+const (
+	fanInFlightHint     = "this call may have started the verify pass. Dispatch it if pending locally and await its report before checking for a review"
+	fanInFailedHint     = "use fishhawk_rebase_run_branch with confirm:true, rerun_failed_verify:true and a reason only if the operator attributes the failure to infrastructure. For a real fan_in failure with repair budget use a non-agent operator credential for nondelegated fishhawk_fixup_stage with stage_id and operator_concern"
+	fanInUnverifiedHint = "clear the blocker and use plain confirmed fishhawk_rebase_run_branch or retry fishhawk_rerun_review"
+	fanInPassedHint     = "await Advance, use plain confirmed fishhawk_rebase_run_branch or retry fishhawk_rerun_review"
+	fanInReadHint       = "inspect the server log and retry the read before acting"
+)
+
+func fanInReviewHint(state string) string {
+	switch state {
+	case "failed":
+		return fanInFailedHint
+	case "in_flight":
+		return fanInFlightHint
+	case "unverified":
+		return fanInUnverifiedHint
+	case "passed", "not_required":
+		return fanInPassedHint
+	default:
+		return fanInReadHint
+	}
+}
+
 // rerunReviewRefusalHint names the verb that resolves each re-run refusal, so
 // the tool error tells the operator what to do instead of only what failed.
 // Empty for a code with no specific remedy (the error is passed through
@@ -275,9 +307,11 @@ func rerunReviewRefusalHint(code string) string {
 	case "review_round_has_verdict":
 		return "the round already recorded a reviewer verdict, so it needs no re-run; read it with fishhawk_get_gate_view"
 	case "review_rerun_ineligible":
-		return "details.reason names why this round cannot be re-run; a superseded or advanced round is reviewed by its successor, not re-run; on a decomposed parent with no round, gating_authority is cleared by fishhawk_fixup_stage on the parent implement stage and consolidated_review_not_due by awaiting the consolidated review"
+		return "details.reason names why this round cannot be re-run; a superseded or advanced round is reviewed by its successor, not re-run; on a decomposed parent with no round, use plain confirmed fishhawk_rebase_run_branch for gating_authority on a passed head, or await the consolidated PR for consolidated_review_not_due"
 	case "review_rerun_not_started":
-		return "the request was recorded (review_round_rerun_requested) but no round started; fix the cause named in details.reason and call fishhawk_rerun_review again — except fanin_verify_held, which is cleared by awaiting the in-flight merge-candidate verify pass (its report dispatches the round) or, when details.merge_candidate_state is failed, by fishhawk_fixup_stage on the parent implement stage"
+		return "the request was recorded (review_round_rerun_requested) but no round started; fix the cause named in details.reason and call fishhawk_rerun_review again"
+	case "review_rerun_check_failed":
+		return "check the pinned workflow and restore readable review state before retrying"
 	}
 	return ""
 }

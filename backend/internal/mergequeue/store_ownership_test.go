@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // ADR-152 D1-D2 base ownership (#4832): the read-only pre-check and the
@@ -506,49 +508,147 @@ func TestBaseOwnClaimAt_UncertainOccupancyNeverMoves(t *testing.T) {
 	})
 }
 
-// TestBaseOwnClaimAt_BaseLockSerializesEnqueue (T0j): a claim parked after
-// its ownership read holds the base lock, so a concurrent Enqueue on the base
-// returns only after the claim commits.
+// TestBaseOwnClaimAt_BaseLockSerializesEnqueue (T0j, ADR-152 D2) observes
+// Enqueue waiting on the same base lock while the claim is parked after its
+// ownership read. pg_advisory_xact_lock is transaction-scoped, so the
+// successful claim holds it until commit. Goroutine scheduling after each
+// call returns can reverse the order of the result notifications.
 func TestBaseOwnClaimAt_BaseLockSerializesEnqueue(t *testing.T) {
-	ctx := context.Background()
 	f := newFixture(t)
 	me, other := f.run(), f.run()
+	req := baseOwnInline(me, "main")
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(5*time.Second))
 	parked, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unpark := func() { releaseOnce.Do(func() { close(release) }) }
-	afterOwnershipReadHook = func() { close(parked); <-release }
-	// Registered after the fixture's pool cleanup, so it runs first: a
-	// failing assertion never leaves the claim parked on a pooled connection.
-	t.Cleanup(func() { unpark(); afterOwnershipReadHook = nil })
+	afterOwnershipReadHook = func() {
+		close(parked)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
 
-	order := make(chan string, 2)
-	claimDone := make(chan error, 1)
+	claimStopped := make(chan struct{})
+	var enqStopped chan struct{}
+	t.Cleanup(func() {
+		unpark()
+		cancel()
+		cleanupCtx, stopCleanup := context.WithTimeout(context.Background(), timescale.D(5*time.Second))
+		defer stopCleanup()
+		join := func(name string, stopped <-chan struct{}) bool {
+			select {
+			case <-stopped:
+				return true
+			case <-cleanupCtx.Done():
+				t.Errorf("cleanup: join %s worker: %v", name, cleanupCtx.Err())
+				return false
+			}
+		}
+		if join("claim", claimStopped) {
+			afterOwnershipReadHook = nil
+		}
+		if enqStopped != nil {
+			join("enqueue", enqStopped)
+		}
+	})
+
+	type claimResult struct {
+		value DispatchClaim
+		err   error
+	}
+	claimDone := make(chan claimResult, 1)
 	go func() {
-		_, err := f.store.ClaimMergeDispatchAt(ctx, baseOwnInline(me, "main"))
-		order <- "claim"
-		claimDone <- err
-	}()
-	<-parked
-	enqDone := make(chan error, 1)
-	go func() {
-		_, err := f.store.Enqueue(ctx, EnqueueRequest{RunID: other, BaseRef: "main", HeadSHA: "h2", BaseSHA: "b2"})
-		order <- "enqueue"
-		enqDone <- err
+		defer close(claimStopped)
+		value, err := f.store.ClaimMergeDispatchAt(ctx, req)
+		claimDone <- claimResult{value, err}
 	}()
 	select {
-	case err := <-enqDone:
-		t.Fatalf("Enqueue returned (%v) while the claim held the base lock", err)
-	case <-time.After(300 * time.Millisecond):
+	case <-parked:
+	case result := <-claimDone:
+		t.Fatalf("park claim: ClaimMergeDispatchAt returned (%+v, %v) before the hook", result.value, result.err)
+	case <-ctx.Done():
+		t.Fatalf("park claim: %v", ctx.Err())
+	}
+
+	type enqueueResult struct {
+		value EnqueueResult
+		err   error
+	}
+	enqDone := make(chan enqueueResult, 1)
+	enqStopped = make(chan struct{})
+	go func() {
+		defer close(enqStopped)
+		value, err := f.store.Enqueue(ctx, EnqueueRequest{RunID: other, BaseRef: req.BaseRef, HeadSHA: "h2", BaseSHA: "b2"})
+		enqDone <- enqueueResult{value, err}
+	}()
+
+	key := uint64(lockKey("", testRepo, req.BaseRef))
+	poll := time.NewTicker(20 * time.Millisecond)
+	defer poll.Stop()
+	var holder, waiter int32
+	for {
+		// The claim and Enqueue are the only contenders for this key in the fixture database.
+		var observedHolder, observedWaiter int32
+		err := f.pool.QueryRow(ctx, `SELECT COALESCE(max(pid) FILTER (WHERE granted), 0),
+       COALESCE(max(pid) FILTER (WHERE NOT granted), 0)
+FROM pg_locks
+WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND locktype = 'advisory' AND mode = 'ExclusiveLock' AND objsubid = 1
+  AND classid = $1::bigint::oid AND objid = $2::bigint::oid`,
+			int64(key>>32), int64(key&0xffffffff)).Scan(&observedHolder, &observedWaiter)
+		if err != nil {
+			t.Fatalf("observe base lock: query pg_locks: %v (last holder PID %d, waiter PID %d)", err, holder, waiter)
+		}
+		holder, waiter = observedHolder, observedWaiter
+		if holder != 0 && waiter != 0 && holder != waiter {
+			break
+		}
+		select {
+		case result := <-enqDone:
+			t.Fatalf("observe base lock: Enqueue returned (%+v, %v) while the claim was parked (holder PID %d, waiter PID %d)",
+				result.value, result.err, holder, waiter)
+		case <-ctx.Done():
+			t.Fatalf("observe base lock: no distinct holder and waiter (holder PID %d, waiter PID %d): %v", holder, waiter, ctx.Err())
+		case <-poll.C:
+		}
 	}
 	unpark()
-	if err := <-claimDone; err != nil {
-		t.Fatalf("claim: %v", err)
+
+	var claim claimResult
+	var enq enqueueResult
+	claimPending, enqPending := claimDone, enqDone
+	for range 2 {
+		select {
+		case claim = <-claimPending:
+			claimPending = nil
+		case enq = <-enqPending:
+			enqPending = nil
+		case <-ctx.Done():
+			t.Fatalf("collect results after releasing claim (holder PID %d, waiter PID %d): %v", holder, waiter, ctx.Err())
+		}
 	}
-	if err := <-enqDone; err != nil {
-		t.Fatalf("enqueue: %v", err)
+	if c := claim.value; claim.err != nil || c.RunID != me || c.State != DispatchDispatched || c.Path != req.Path || c.HeadSHA != req.HeadSHA {
+		t.Errorf("ClaimMergeDispatchAt = (%+v, %v), want dispatched %s at %s for %s", c, claim.err, req.Path, req.HeadSHA, me)
 	}
-	if first, second := <-order, <-order; first != "claim" || second != "enqueue" {
-		t.Fatalf("order = %s, %s; want claim then enqueue", first, second)
+	if e := enq.value.Entry; enq.err != nil || enq.value.Outcome != EnqueueInserted ||
+		e.RunID != other || e.State != StateHeld || e.AccountID != "" || e.Repo != testRepo || e.BaseRef != req.BaseRef {
+		t.Errorf("Enqueue = (%+v, %v), want inserted held entry for %s on %s/%s", enq.value, enq.err, other, testRepo, req.BaseRef)
+	}
+
+	snap, err := f.store.BaseOwnership(ctx, OwnershipRequest{RunID: me, BaseRef: req.BaseRef})
+	if err != nil {
+		t.Fatalf("read committed base ownership: %v", err)
+	}
+	if c := snap.OwnClaim; c == nil || c.RunID != me || c.State != DispatchDispatched || c.Path != req.Path || c.HeadSHA != req.HeadSHA {
+		t.Errorf("committed OwnClaim = %+v, want dispatched %s at %s for %s", c, req.Path, req.HeadSHA, me)
+	}
+	if o := snap.OwnOccupancy; o == nil || o.RunID != me || o.AccountID != "" || o.Repo != testRepo ||
+		o.BaseRef != req.BaseRef || o.Path != req.Path || o.HeadSHA != req.HeadSHA {
+		t.Errorf("committed OwnOccupancy = %+v, want %s at %s for %s on %s/%s", o, req.Path, req.HeadSHA, me, testRepo, req.BaseRef)
+	}
+	if !slices.Equal(snap.OtherHeld, []uuid.UUID{other}) {
+		t.Errorf("committed OtherHeld = %v, want [%s]", snap.OtherHeld, other)
 	}
 }
 
