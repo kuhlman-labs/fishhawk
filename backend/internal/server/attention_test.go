@@ -72,9 +72,33 @@ func (r *attnRunRepo) seed(id uuid.UUID, repo string, state run.State, created t
 	return ru
 }
 
-func (r *attnRunRepo) addStage(runID, stageID uuid.UUID, typ run.StageType, state run.StageState, ended time.Time) *run.Stage {
-	st := &run.Stage{ID: stageID, RunID: runID, Type: typ, State: state, EndedAt: &ended}
+// GetStage finds a stage in either table: the fix-up route fold looks one up
+// by id, and other tests seed the embedded fake's own.
+func (r *attnRunRepo) GetStage(ctx context.Context, id uuid.UUID) (*run.Stage, error) {
+	if st, err := r.fakeRepo.GetStage(ctx, id); err == nil {
+		return st, nil
+	}
 	r.smu.Lock()
+	defer r.smu.Unlock()
+	for _, stages := range r.stages {
+		for _, st := range stages {
+			if st.ID == id {
+				return st, nil
+			}
+		}
+	}
+	return nil, run.ErrNotFound
+}
+
+// addStage appends a stage that entered state at entered; its Sequence is its
+// position. EndedAt is set only on a terminal state, as the real store does.
+func (r *attnRunRepo) addStage(runID, stageID uuid.UUID, typ run.StageType, state run.StageState, entered time.Time) *run.Stage {
+	st := &run.Stage{ID: stageID, RunID: runID, Type: typ, State: state, StateEnteredAt: &entered}
+	if state.IsTerminal() {
+		st.EndedAt = &entered
+	}
+	r.smu.Lock()
+	st.Sequence = len(r.stages[runID])
 	r.stages[runID] = append(r.stages[runID], st)
 	r.smu.Unlock()
 	return st
@@ -177,7 +201,7 @@ workflows:
           target_hosts: ["staging.example.com:8443"]
 `
 
-// seedAllSixKinds seeds exactly one item of every kind. Creation timestamps
+// seedAllSixKinds seeds one item of each of the six original kinds. Creation timestamps
 // are deliberately INVERTED against priority (the lowest-priority kind is the
 // oldest) so a sort by `since` alone would produce the reverse order.
 func (f *attnFixture) seedAllSixKinds(t *testing.T) {
@@ -307,6 +331,53 @@ func (f *attnFixture) seedAllSixKinds(t *testing.T) {
 		ID: attnID(13), Sequence: 9, RunID: &planRun, StageID: &planStage, Timestamp: attnT0.Add(9 * time.Hour),
 		Category: "plan_reviewed", Payload: review,
 	})
+	// A persona on the SAME model disagrees: only persona tells the two apart.
+	personaReview, _ := json.Marshal(map[string]any{
+		"reviewer_kind": "agent", "reviewer_model": "claude-opus", "persona": "architect", "verdict": "reject",
+		"concerns": []map[string]string{},
+	})
+	f.audit.seeded = append(f.audit.seeded, &audit.Entry{
+		ID: attnID(14), Sequence: 10, RunID: &planRun, StageID: &planStage, Timestamp: attnT0.Add(9 * time.Hour),
+		Category: "plan_reviewed", Payload: personaReview,
+	})
+}
+
+// seedEveryKind is seedAllSixKinds plus one item of each kind #6518 added.
+func (f *attnFixture) seedEveryKind(t *testing.T) {
+	t.Helper()
+	f.seedAllSixKinds(t)
+
+	// Clarification: a plan stage parked on two questions.
+	f.runs.seed(attnID(80), "acme/app", run.StateRunning, attnT0.Add(10*time.Hour), "Clarification run")
+	f.runs.addStage(attnID(80), attnID(81), run.StageTypePlan, run.StageStateAwaitingInput, attnT0.Add(10*time.Hour+time.Minute))
+	f.audit.seeded = append(f.audit.seeded, attnClarificationEntry(attnID(80), attnID(81), 50, attnT0.Add(10*time.Hour+time.Minute)))
+
+	// Scope completeness: a held commit that missed a declared file.
+	f.runs.seed(attnID(82), "acme/app", run.StateRunning, attnT0.Add(11*time.Hour), "Scope run")
+	f.runs.addStage(attnID(82), attnID(83), run.StageTypeImplement, run.StageStateAwaitingScopeDecision, attnT0.Add(11*time.Hour+time.Minute)).
+		ScopeCompletenessPark = &run.ScopeCompletenessPark{MissingPaths: []string{"docs/api/v0.md"}}
+
+	// Deploy approval.
+	f.runs.seed(attnID(84), "acme/app", run.StateRunning, attnT0.Add(12*time.Hour), "Deploy run")
+	f.runs.addStage(attnID(84), attnID(85), run.StageTypeDeploy, run.StageStateAwaitingDeployApproval, attnT0.Add(12*time.Hour+time.Minute))
+
+	// Review gate: delivered, nothing open against it, no reviewer configured.
+	pr := "https://github.com/acme/app/pull/7"
+	f.runs.seed(attnID(86), "acme/app", run.StateRunning, attnT0.Add(13*time.Hour), "Review gate run").PullRequestURL = &pr
+	f.runs.addStage(attnID(86), attnID(88), run.StageTypeImplement, run.StageStateSucceeded, attnT0.Add(13*time.Hour))
+	f.runs.addStage(attnID(86), attnID(87), run.StageTypeReview, run.StageStateAwaitingApproval, attnT0.Add(13*time.Hour+time.Minute))
+}
+
+func attnClarificationEntry(runID, stageID uuid.UUID, seq int64, at time.Time) *audit.Entry {
+	payload, _ := json.Marshal(map[string]any{"clarification_request": map[string]any{
+		"kind": "clarification_request", "summary": "Two facts are missing.",
+		"questions": []map[string]string{
+			{"id": "auth-backend", "question": "Which auth backend should the new route use?", "recommended_default": "the existing session store", "tradeoffs": "none"},
+			{"id": "rollout", "question": "Ship it behind a flag?", "recommended_default": "no", "tradeoffs": "none"},
+		},
+	}})
+	return &audit.Entry{ID: uuid.New(), Sequence: seq, RunID: &runID, StageID: &stageID, Timestamp: at,
+		Category: "clarification_requested", Payload: payload}
 }
 
 // attnGoldenPath resolves the shared wire golden the SPA's tests also read.
@@ -315,15 +386,15 @@ func attnGoldenPath(t *testing.T) string {
 	return filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "attention_list.json")
 }
 
-// TestAttention_EndToEnd_AllSixKinds drives the REAL mux (s.Handler(), bearer
-// auth included) across all six kinds and compares the serialized body
+// TestAttention_EndToEnd_EveryKind drives the REAL mux (s.Handler(), bearer
+// auth included) across every kind and compares the serialized body
 // byte-for-byte (after indentation) against the shared wire golden
 // testdata/wire/attention_list.json — the same file the SPA renders — so a
 // field rename on the backend side fails here. Regenerate with
 // FISHHAWK_UPDATE_WIRE_GOLDEN=1.
-func TestAttention_EndToEnd_AllSixKinds(t *testing.T) {
+func TestAttention_EndToEnd_EveryKind(t *testing.T) {
 	f := newAttnFixture()
-	f.seedAllSixKinds(t)
+	f.seedEveryKind(t)
 	cfg := f.config()
 	cfg.APITokenRepo = stubToken(scopeGateViewRead)
 	s := New(cfg)
@@ -335,21 +406,29 @@ func TestAttention_EndToEnd_AllSixKinds(t *testing.T) {
 	got := decodeAttention(t, rec)
 
 	want := []string{
-		attentionKindPlanGate, attentionKindScopeAmendment, attentionKindAcceptanceDisposition,
-		attentionKindSplitVerdict, attentionKindPagedConcern, attentionKindPagedConcern, attentionKindAttendHumanLed,
+		attentionKindPlanGate, attentionKindClarification, attentionKindScopeAmendment, attentionKindScopeCompleteness,
+		attentionKindDeployApproval, attentionKindAcceptanceDisposition, attentionKindSplitVerdict,
+		attentionKindPagedConcern, attentionKindPagedConcern, attentionKindReviewGate, attentionKindAttendHumanLed,
+	}
+	distinct := map[string]bool{}
+	for _, k := range want {
+		distinct[k] = true
+	}
+	if len(distinct) != len(attentionPriority) {
+		t.Fatalf("the golden covers %d kinds, attentionPriority declares %d; seed the new one", len(distinct), len(attentionPriority))
 	}
 	if k := attnKinds(got.Items); strings.Join(k, ",") != strings.Join(want, ",") {
 		t.Fatalf("kinds = %v, want %v", k, want)
 	}
 	// The second paged_concern is the server-check row on the run with no
 	// parked gate, carrying its provenance across the wire.
-	if sc := got.Items[5]; sc.ConcernID != attnID(24).String() || sc.Context.Provenance != concern.ProvenanceServerCheck {
+	if sc := got.Items[8]; sc.ConcernID != attnID(24).String() || sc.Context.Provenance != concern.ProvenanceServerCheck {
 		t.Errorf("server-check item = %+v, want concern %s with provenance %q", sc, attnID(24), concern.ProvenanceServerCheck)
 	}
 	// Both the pending (plan gate) and running runs contributed: a scan of only
 	// one state would drop the plan_gate or every running-run item.
-	if got.ScannedRuns != 4 {
-		t.Errorf("scanned_runs = %d, want 4 (pending + running scans merged)", got.ScannedRuns)
+	if got.ScannedRuns != 8 {
+		t.Errorf("scanned_runs = %d, want 8 (pending + running scans merged)", got.ScannedRuns)
 	}
 	if len(got.Degraded) != 0 || got.Truncated {
 		t.Errorf("degraded = %+v truncated = %v, want a complete page", got.Degraded, got.Truncated)
@@ -379,15 +458,16 @@ func TestAttention_EndToEnd_AllSixKinds(t *testing.T) {
 // oldest-first tiebreak.
 func TestAttention_PriorityOrdering(t *testing.T) {
 	f := newAttnFixture()
-	f.seedAllSixKinds(t)
+	f.seedEveryKind(t)
 	// A second, OLDER plan gate must sort ahead of the seeded one.
 	f.seedPlanGateRun(attnID(70), attnID(71), "acme/app", run.StatePending, attnT0.Add(-time.Hour))
 	got := decodeAttention(t, getAttention(t, New(f.config()), attnReader(""), ""))
 
 	want := []string{
-		attentionKindPlanGate, attentionKindPlanGate, attentionKindScopeAmendment,
-		attentionKindAcceptanceDisposition, attentionKindSplitVerdict, attentionKindPagedConcern,
-		attentionKindPagedConcern, attentionKindAttendHumanLed,
+		attentionKindPlanGate, attentionKindPlanGate, attentionKindClarification, attentionKindScopeAmendment,
+		attentionKindScopeCompleteness, attentionKindDeployApproval, attentionKindAcceptanceDisposition,
+		attentionKindSplitVerdict, attentionKindPagedConcern, attentionKindPagedConcern, attentionKindReviewGate,
+		attentionKindAttendHumanLed,
 	}
 	if k := attnKinds(got.Items); strings.Join(k, ",") != strings.Join(want, ",") {
 		t.Fatalf("kinds = %v, want %v", k, want)

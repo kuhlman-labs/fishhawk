@@ -414,13 +414,17 @@ export interface CampaignStatus {
  * docs/api/v0.openapi.yaml (GET /v0/attention) field-for-field.
  */
 
-/** The closed six-member item-kind set, in priority order (1 = most urgent). */
+/** The closed item-kind set, in priority order (1 = most urgent). */
 export type AttentionItemKind =
   | 'plan_gate'
+  | 'clarification'
   | 'scope_amendment'
+  | 'scope_completeness'
+  | 'deploy_approval'
   | 'acceptance_disposition'
   | 'split_verdict'
   | 'paged_concern'
+  | 'review_gate'
   | 'attend_human_led_campaign';
 
 export type AttentionDegradedReason =
@@ -437,10 +441,15 @@ export type AttentionDegradedReason =
   | 'plan_reviews_unreadable'
   | 'campaign_read_failed'
   | 'campaign_scan_truncated'
-  | 'campaign_items_unreadable';
+  | 'campaign_items_unreadable'
+  | 'clarification_unreadable'
+  | 'scope_park_unreadable'
+  | 'review_gate_undetermined';
 
 export interface AttentionReviewVerdict {
   reviewer_model?: string;
+  /** The reviewer persona; absent for a standard reviewer, which can share its model. */
+  persona?: string;
   verdict: string;
   concern_count: number;
 }
@@ -473,12 +482,25 @@ export interface AttentionContext {
   // scope_amendment
   reason?: string;
   requested_paths?: AttentionRequestedPath[];
+  // clarification
+  questions?: { id: string; question: string; recommended_default?: string }[];
+  // scope_completeness
+  missing_paths?: string[];
+  unsatisfied_assertions?: { type: string; path: string; literal: string }[];
+  build_required_paths?: string[];
+  // review_gate
+  pull_request_url?: string;
+  /**
+   * Where the gate is answered: 'github' (approve the pull request) or
+   * 'fishhawk' (POST /v0/stages/{id}/approvals). Always set on review_gate.
+   */
+  answered_on?: 'github' | 'fishhawk';
   // acceptance_disposition
   verdict?: string;
   criteria_failed?: number;
   criteria_skipped?: number;
   failed_criteria?: AttentionFailedCriterion[];
-  // split_verdict / paged_concern
+  // split_verdict / paged_concern (stage_kind: also deploy_approval, review_gate)
   stage_kind?: string;
   severity?: string;
   category?: string;
@@ -547,7 +569,8 @@ export interface AttentionItem {
   context: AttentionContext;
   /** SPA-relative link target: /runs/{id}, /runs/{id}/stages/{id} or /campaigns/{id}. */
   detail_path: string;
-  since: string;
+  /** When the wait began. Absent when that was never recorded: say so, never show another time. */
+  since?: string;
 }
 
 export interface AttentionDegraded {

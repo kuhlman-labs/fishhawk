@@ -12534,7 +12534,9 @@ components:
       properties:
         items:
           type: array
-          description: Ranked by `priority` ASC, then `since` ASC, then `id` ASC.
+          description: |
+            Ranked by `priority` ASC, then `since` ASC, then `id` ASC. An item
+            without `since` ranks before every timed item of its priority.
           items: { $ref: '#/components/schemas/AttentionItem' }
         degraded:
           type: array
@@ -12545,8 +12547,8 @@ components:
         truncated:
           type: boolean
           description: |
-            The candidate-run scan hit its 100-run cap, or the ranked list was
-            cut at `limit`. Campaign-scan truncation is reported in `degraded`
+            The candidate-run scan hit its 100-run cap (the oldest runs are
+            kept, the newest left out), or the ranked list was cut at `limit`. Campaign-scan truncation is reported in `degraded`
             as `campaign_scan_truncated` instead.
         scanned_runs:
           type: integer
@@ -12572,12 +12574,15 @@ components:
             - campaign_read_failed
             - campaign_scan_truncated
             - campaign_items_unreadable
+            - clarification_unreadable
+            - scope_park_unreadable
+            - review_gate_undetermined
         run_id: { $ref: '#/components/schemas/UUID' }
         campaign_id: { $ref: '#/components/schemas/UUID' }
         detail: { type: string, description: 'Human-readable detail: an error message, a gap list, or a count.' }
     AttentionItem:
       type: object
-      required: [id, kind, priority, repo, title, context, detail_path, since]
+      required: [id, kind, priority, repo, title, context, detail_path]
       properties:
         id:
           type: string
@@ -12586,15 +12591,19 @@ components:
           type: string
           enum:
             - plan_gate
+            - clarification
             - scope_amendment
+            - scope_completeness
+            - deploy_approval
             - acceptance_disposition
             - split_verdict
             - paged_concern
+            - review_gate
             - attend_human_led_campaign
         priority:
           type: integer
           minimum: 1
-          maximum: 6
+          maximum: 10
           description: Fixed per kind, 1 = most urgent (order as in the `kind` enum).
         run_id: { $ref: '#/components/schemas/UUID' }
         campaign_id: { $ref: '#/components/schemas/UUID' }
@@ -12613,13 +12622,39 @@ components:
         since:
           type: string
           format: date-time
-          description: When the decision parked (stage end, amendment request, concern creation, or campaign update).
+          description: |
+            When the wait on a person began (#6519). It is never when the work
+            started and never moves while the item waits; a stage that parks
+            again (a revised plan) reads its latest park.
+
+            - `plan_gate`, `clarification`, `scope_completeness`,
+              `deploy_approval`, `review_gate`: when the stage entered its
+              parked state. For a `review_gate` the agent reviews that follow
+              the park are included in the wait.
+            - `scope_amendment`: when the agent requested it.
+            - `acceptance_disposition`: when the acceptance stage ended.
+            - `split_verdict`, `paged_concern`: when the concern was raised.
+            - `attend_human_led_campaign`: the campaign's last update, which
+              can be later than the start of the wait. No earlier time is
+              recorded.
+
+            ABSENT when the time was never recorded: a stage that parked
+            before the server recorded it and has not changed state since, an
+            acceptance disposition with no ended acceptance stage, or a
+            campaign that is not in `awaiting_human` (when its human-led item
+            became ready is not recorded). Show it
+            as unknown; no other time is sent in its place.
     AttentionContext:
       type: object
       description: |
         One-screen decision context. Fields present depend on `kind`:
-        `plan_gate` → `plan_summary`, `review_verdicts`; `scope_amendment` →
-        `reason`, `requested_paths`; `acceptance_disposition` → `verdict`,
+        `plan_gate` → `plan_summary`, `review_verdicts`; `clarification` →
+        `questions`; `scope_amendment` → `reason`, `requested_paths`;
+        `scope_completeness` → at most one of `missing_paths`,
+        `unsatisfied_assertions`, `build_required_paths`; `deploy_approval` →
+        `stage_kind`; `review_gate` → `stage_kind`,
+        `answered_on`, `pull_request_url`;
+        `acceptance_disposition` → `verdict`,
         `criteria_failed`, `criteria_skipped`, `failed_criteria` (which
         criteria failed + each one's failing request); `split_verdict` /
         `paged_concern` → `stage_kind`, `severity`, `category`,
@@ -12636,6 +12671,12 @@ components:
             required: [verdict, concern_count]
             properties:
               reviewer_model: { type: string }
+              persona:
+                type: string
+                description: |
+                  The reviewer persona. Absent for a standard reviewer, which
+                  can run on the same model as a persona, so do not merge
+                  verdicts by `reviewer_model` alone.
               verdict: { type: string }
               concern_count: { type: integer }
         reason: { type: string }
@@ -12647,6 +12688,47 @@ components:
             properties:
               path: { type: string }
               operation: { type: string, enum: [modify, create] }
+        questions:
+          type: array
+          description: |
+            The questions the agent parked on, in its order. Absent (with
+            `clarification_unreadable` in `degraded`) when they could not be
+            read.
+          items:
+            type: object
+            required: [id, question]
+            properties:
+              id: { type: string }
+              question: { type: string }
+              recommended_default: { type: string, description: What the agent would do without an answer. }
+        missing_paths:
+          type: array
+          description: Declared scope files the held commit never changed.
+          items: { type: string }
+        unsatisfied_assertions:
+          type: array
+          description: Binding assertions the held commit does not satisfy.
+          items:
+            type: object
+            required: [type, path, literal]
+            properties:
+              type: { type: string }
+              path: { type: string }
+              literal: { type: string }
+        build_required_paths:
+          type: array
+          description: Files outside the slice's scope its commit needs to build.
+          items: { type: string }
+        pull_request_url: { type: string, description: The run's pull request; absent when it has none. }
+        answered_on:
+          type: string
+          enum: [github, fishhawk]
+          description: |
+            `review_gate` only, always set there: where the gate takes its
+            answer. `github`: approving the pull request;
+            `POST /v0/stages/{stage_id}/approvals` refuses the stage with 409.
+            `fishhawk`: that endpoint (every implement gate, and a human review
+            gate with no pull request, such as the grooming confirm stage).
         verdict: { type: string }
         criteria_failed: { type: integer }
         criteria_skipped: { type: integer }
@@ -24889,14 +24971,45 @@ paths:
         E40.1 / #1713. One prioritized list of every decision currently parked
         on a human, across runs and campaigns. A pure read-only PROJECTION of
         already-recorded state: it writes nothing and mints no audit entry.
-        Six item kinds, ranked by a fixed priority then oldest-first then `id`:
-        `plan_gate` (1, a plan stage in `awaiting_approval`), `scope_amendment`
-        (2, a mid-stage amendment still `pending`), `acceptance_disposition`
-        (3, the acceptance gate parked at triage), `split_verdict` (4, an open
-        concern a reviewer recorded as confirmed), `paged_concern` (5, any
-        other open concern at a parked implement/review gate, or an open
-        server-check concern on any scanned run) and
-        `attend_human_led_campaign` (6, a campaign in `awaiting_human`).
+        Ten item kinds, ranked by a fixed priority then oldest-first then `id`:
+        `plan_gate` (1, a plan stage in `awaiting_approval`), `clarification`
+        (2, a stage in `awaiting_input`), `scope_amendment` (3, a mid-stage
+        amendment still `pending`), `scope_completeness` (4, a stage in
+        `awaiting_scope_decision`, unless the park is only a pending amendment,
+        which is listed as that), `deploy_approval` (5, a stage in
+        `awaiting_deploy_approval`), `acceptance_disposition` (6, the
+        acceptance gate parked at triage), `split_verdict` (7, an open concern
+        a reviewer recorded as confirmed), `paged_concern` (8, any other open
+        concern at a parked implement/review gate, or an open server-check
+        concern on any scanned run), `review_gate` (9, an implement or review
+        stage in `awaiting_approval` with no open concern, when a person is
+        next) and `attend_human_led_campaign` (10, a campaign in
+        `awaiting_human`, or any other unfinished campaign with a ready
+        human-led item: one whose dependencies are met and that only a person
+        can do. One item per campaign; `human_led_refs` names the ready items).
+
+        **When a person is next (`review_gate`, #6518).** A gate is parked from
+        the moment its work is delivered, so it is NOT listed while an agent or
+        the system still has the next move: an implement stage before it is
+        being redone or failed, an agent review of the latest round is
+        outstanding, a fix-up is queued or running, a slice of a decomposed run
+        is still being reviewed, acceptance does not yet admit the merge (pull-request
+        review gates only), or the merge queue holds the run for anything but
+        an approval or a merge decision. When one of these cannot be read or
+        told, the gate is not listed and `degraded` carries
+        `review_gate_undetermined`; so it does when a slice has no review and
+        none is running, which nothing clears by itself. Required CI checks do
+        not hold it back.
+
+        **Deliberately not listed.** Work for the driving session, which the Web
+        UI does not offer: a stage waiting for an operator dispatch, a failed
+        stage waiting for a retry, a dispatch hold, a stopped host dispatcher,
+        and a campaign's run-level decision marker.
+
+        **Not in this list.** Open captain requests: read
+        `GET /v0/captain-requests`, as the Web UI does. Open crew escalations
+        addressed to the captain: not listed anywhere here yet (#5937, #5940).
+        An empty, complete list says nothing about either.
 
         **Server-check concerns (ADR-143 D1 / #5228).** A concern with
         `provenance: server_check` can be cleared only from a Web UI session,
@@ -24917,14 +25030,15 @@ paths:
         `concern_store_unconfigured`, and `concern_read_failed`.
 
         **Bounded scans, visible completeness.** At most 100 non-terminal runs
-        (`pending` + `running`, oldest first) are scanned — a bite sets
-        `truncated: true`, as does cutting the ranked list at `limit`. At most
+        (`pending` + `running`) are scanned, and the OLDEST are kept — a bite
+        sets `truncated: true`, as does cutting the ranked list at `limit`. At most
         25 runs build a gate view for concern items per request; the rest
         contribute no reviewer-raised concern items and are reported as a
         `gate_view_budget_exhausted` entry in `degraded` (their server-check
         concerns are still listed). The open-concern read runs once for every
         scanned run. At most
-        50 `awaiting_human` campaigns are scanned; a bite appends
+        50 campaigns are scanned in each of `pending`, `running`, `paused` and
+        `awaiting_human`, the newest kept; a bite appends
         `campaign_scan_truncated` to `degraded`. A client MUST treat
         `truncated: true` or a non-empty `degraded` as "this list is
         incomplete", including when `items` is empty.

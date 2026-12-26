@@ -9,10 +9,14 @@ const ALL_KINDS: AttentionItemKind[] = [
   'split_verdict',
   'paged_concern',
   'attend_human_led_campaign',
+  'clarification',
+  'scope_completeness',
+  'deploy_approval',
+  'review_gate',
 ];
 
 describe('DECISION_VERBS', () => {
-  it('is exhaustive over all six attention-item kinds', () => {
+  it('is exhaustive over all attention-item kinds', () => {
     expect(Object.keys(DECISION_VERBS).sort()).toEqual([...ALL_KINDS].sort());
   });
 

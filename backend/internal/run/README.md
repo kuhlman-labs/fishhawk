@@ -99,6 +99,16 @@ Threaded through `CreateRunParams.AutoDispatch` → `postgres.CreateRun` → `ro
 
 **sqlc.** `db/queries.sql.go` was hand-edited, following the documented procedure: `sqlc generate` (v1.31.1) was run on the full `backend/sqlc.yaml` in a THROWAWAY copy of `backend/`, and only the generated `listRuns` constant, `ListRunsParams` and `ListRuns` function were copied back (byte-identical to sqlc's output; the rest of the regenerated file differs only by pre-existing hand-maintained drift, such as the preserve-on-regeneration `DeletePendingAcceptanceStage` block). The new arm takes `$10`, so `off`/`lim` moved to `$11`/`$12`, and `ListRunsParams.NonTerminal bool` (`json:"non_terminal"`) sits between `AccountID` and `Off`.
 
+## `ListRunsFilter.OldestFirst` — keep the oldest runs under a limit (#6518)
+
+`OldestFirst` (default `false`, newest first) orders by `created_at ASC, id ASC` BEFORE `LIMIT`/`OFFSET`, so a cut leaves out the newest runs. It is a second query, `ListRunsOldestFirst`, so every existing caller keeps its statement and plan. Its filter arms must match `ListRuns`; `listRuns` converts one params struct to the other, so a drifted arm fails to compile. The attention queue is the first consumer. `TestPostgres_ListRuns_OldestFirst` pins the order, the tie-break and the cut; the server's `fakeRepo.ListRuns` mirrors it.
+
+## `Stage.StateEnteredAt` — when a stage entered its state (#6519)
+
+`stages.state_entered_at` (migration 0140) is stamped by a trigger on insert and whenever `state` changes, on the database clock. A write that leaves `state` alone, including `RecordStageProgress`, does not move it, so on a parked stage it is when the wait began. `updated_at` cannot answer that: `stages_set_updated_at` bumps it on every update, and the heartbeat is accepted in parked states. Nil means not recorded (a row unchanged since before 0140); do not substitute another time. `TestMigrate_StagesStateEnteredAt` pins the trigger, the missing backfill and the rollback.
+
+**sqlc.** Same documented procedure (v1.31.1, throwaway copy): only `ListRunsOldestFirst` and the `state_entered_at` column in the `Stage` model, select lists and scans were copied back.
+
 ## Transaction reads for the all-stop watch audience (#6185)
 
 Two package functions read runs on a caller's open `pgx.Tx`, so the read sees
