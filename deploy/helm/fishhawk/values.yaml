@@ -442,7 +442,7 @@ rustfs:
   # tag, and `scripts/dev k8s` dumps hook pod state on a helm failure. Verify a
   # new pin is pullable before bumping, per CLAUDE.md's run-time image-pinning
   # rule.
-  bootstrapImage: amazon/aws-cli:2.42.4
+  bootstrapImage: amazon/aws-cli:2.44.3
   pullPolicy: IfNotPresent
   # RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY. The default secretKey is DEV-ONLY:
   # fishhawk.validateSecrets fails the render outside profile: local.
