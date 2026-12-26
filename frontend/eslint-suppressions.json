@@ -54,11 +54,6 @@
       "count": 14
     }
   },
-  "src/components/audit-entry-row.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 8
-    }
-  },
   "src/components/ui/button.tsx": {
     "fishhawk/no-raw-color": {
       "count": 4
@@ -97,16 +92,6 @@
   "src/routes/access-denied.tsx": {
     "fishhawk/no-raw-color": {
       "count": 2
-    }
-  },
-  "src/routes/audit-list.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 4
-    }
-  },
-  "src/routes/audit.tsx": {
-    "fishhawk/no-raw-color": {
-      "count": 7
     }
   },
   "src/routes/login.tsx": {

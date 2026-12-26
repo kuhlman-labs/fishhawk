@@ -115,7 +115,7 @@ function LiveWork({ runId }: { runId: string }) {
 
       <div>
         <Details id="audit" label="Every recorded entry">
-          <History runId={run.id} />
+          <History runId={run.id} stages={stages ?? []} />
         </Details>
         <Details label="Technical details">
           <dl>

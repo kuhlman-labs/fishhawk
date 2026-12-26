@@ -113,7 +113,7 @@ function LiveStage({ runId, stageId }: { runId: string; stageId: string }) {
           </Details>
         )}
         <Details label="Every recorded entry for this step">
-          <History runId={runId} stageId={stageId} />
+          <History runId={runId} stageId={stageId} stages={[stage]} />
         </Details>
         <Details label="Technical details">
           <dl>

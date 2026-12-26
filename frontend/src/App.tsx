@@ -10,7 +10,9 @@ import { Work } from './routes/work';
 import { Evidence } from './routes/evidence';
 import { Stage } from './routes/stage';
 import { CampaignPage } from './routes/campaign';
-import { Audit } from './routes/audit';
+import { RecordPage } from './routes/record';
+import { RecordEntry } from './routes/record-entry';
+import { RecordExport } from './routes/record-export';
 import { Repositories } from './routes/repositories';
 import { RepoDashboard } from './routes/repo-dashboard';
 import { DecisionShell } from './decisions/decision-shell';
@@ -54,7 +56,10 @@ export function App() {
           <Route path="campaigns/:campaignId" element={<CampaignPage />} />
           <Route path="repos" element={<Repositories />} />
           <Route path="repos/:owner/:name" element={<RepoDashboard />} />
-          <Route path="record" element={<Audit />} />
+          <Route path="record" element={<RecordPage />} />
+          <Route path="record/export" element={<RecordExport />} />
+          <Route path="record/runs/:runId/:sequence" element={<RecordEntry />} />
+          <Route path="record/entries/:sequence" element={<RecordEntry />} />
           <Route path="audit" element={<ToRecord />} />
         </Route>
         <Route

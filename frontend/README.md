@@ -22,10 +22,11 @@ changes don't pay the install/test cost.
   `work`, `evidence`, `stage` and `campaign` show one piece of work or one
   campaign;
   `repo-dashboard` is the per-repo dashboard at `/repos/:owner/:name`;
-  `audit` is still a stub; `not-found` catches the rest).
+  `record`, `record-entry` and `record-export` are the record;
+  `not-found` catches the rest).
 - `src/repo/` — the repo dashboard's Overview panels (in-flight,
-  throughput, economics, health, posture) plus the Record tab
-  (`record-tab.tsx`) and its pure export fold (`chain-verification.ts`).
+  throughput, economics, health, posture), plus the pure export fold behind
+  the record's tampering check (`chain-verification.ts`).
 - `src/bridge/` — the repo dashboard's Bridge tab (`bridge-tab.tsx`):
   captain, handover, handover brief and delegation-confirmation panels,
   plus the pure `viewer.ts` helpers (see "Change of command on the
@@ -43,6 +44,8 @@ changes don't pay the install/test cost.
   (`use-run-narrative.ts`). See "Evidence data layer" below.
 - `src/decisions/` — one screen per decision at `/decisions/:itemId`, built to
   the style guide. See "Decision screens" below.
+- `src/record/` — the record: sentences for entries (`sentences.ts`), filters,
+  the merged feed and the tampering check. See "The record" below.
 - `src/now/` — what each row on Now says: the question for a decision, and the
   state of a piece of work.
 - `src/attention/` — the answers each kind of decision may offer
@@ -146,12 +149,9 @@ segment, and never in a normal checkout.
 
 ## What's stubbed
 
-The plan-review vertical slice (E7.1 → E7.2 → E7.3) is in. Still
-to come:
-
-- **Audit search** under `/record` is still a placeholder. The
-  per-run audit list at `/runs/:id#audit` is wired (E7.4) but the
-  global search across runs is later in E7.
+- **Text search of the record.** `GET /v0/audit` filters by one category and one
+  run, so `/record` says it can't search text instead of searching only the
+  entries it has loaded.
 
 ## Now, the home page
 
@@ -266,65 +266,54 @@ renders one panel-scoped alert, never a blank page:
   them through the real client, so a field rename on either side fails a
   test. Do not hand-author a second copy.
 
-### Record tab (E40.6 / #1718)
+## The record (E40.24 / #6525)
 
-`?tab=record` selects it (`?tab=bridge` selects the Bridge tab); anything
-else — including the absent param — selects Overview, so every existing
-deep link is unchanged. Each branch renders only its own panels, so the
-Record tab never fires the four rollup fetches and Overview never fetches
-the export. Three sections:
+| Route                           | Shows                                                  |
+| ------------------------------- | ------------------------------------------------------ |
+| `/record`                       | Entries as sentences, by day, with the tampering check |
+| `/record/runs/:runId/:sequence` | One entry: facts, hashes and raw JSON                  |
+| `/record/entries/:sequence`     | An entry without a run. Needs `?category=`             |
+| `/record/export`                | Downloads                                              |
 
-- **Chain verification** — one page of `GET /v0/audit/export?repo=…&limit=25`
-  folded through `src/repo/chain-verification.ts`, a PURE, fetch-free,
-  React-free module. What it checks: per-run chain STRUCTURE (genesis,
-  `prev_hash` linkage, strict sequence monotonicity) and SIGNING-KEY
-  COVERAGE (a run with entries carries a key whose window covers
-  `exported_at`; `issued_at <= exported_at <= expires_at`), mirroring the
-  external verifier's `chain_broken` / `first_entry_has_prev_hash` /
-  `sequence_not_monotonic` / `missing_signing_key` kinds plus its own
-  `signing_key_expired` / `signing_key_not_yet_valid`.
+`/record` reads `?show=` (a filter), `?category=` (one audit category, for old
+links) and `?repo=owner/name`. `/audit` redirects to it with its query. Build
+links with `src/record/paths.ts`.
 
-  What it does NOT check, and why the badge says so in its own wording:
-  it does **not** recompute entry hashes (the verifier's `hash_mismatch`)
-  — that needs byte-exact reproduction of Go's `encoding/json` over the
-  canonical `HashInputs`, and a third implementation with no shared
-  `(input, expected-hash)` fixture would drift silently; it is also
-  outside ADR-008's trust model, whose point is that verification does
-  not run code the backend served. It does **not** verify Ed25519 bundle
-  signatures — structurally impossible here, because the export is
-  POINTER-ONLY (ADR-054: trace bundle bytes are never inlined), so there
-  is nothing to verify a signature over. The badge therefore says
-  "signing-key coverage", never "signatures verified", and points at the
-  offline `fishhawk-verify` CLI for cryptographic proof.
+- **It opens on the main events.** Routine entries and categories without wording
+  are left out, the page says so, and "Everything" shows them. A known failure is
+  never left out.
+- **Sentences claim only what the payload says.** `sentences.ts` maps a category
+  and payload to fixed words, counts and short identifiers. An unreadable payload
+  gives a shorter sentence. A category without wording gets a generic sentence
+  and is never dropped. Free text comes from `entryReason`, with whose words it
+  is, and is always rendered as text.
+- **Who acted** follows `isAgentSubject` in `backend/internal/server/actor.go`: an
+  agent's subject is an agent even where the entry recorded `user`.
+- **The feed has no gaps.** The API takes one category at a time and no
+  repository, so `feed.ts` reads one list per category and merges them, and looks
+  up each run's repository. It shows an entry only when every list has been read
+  back to that time. One press reads a bounded amount, then the page says how far
+  back it looked. Entries whose repository can't be read are counted in a notice.
+- **An entry without a run** has no read of its own, so its page looks through
+  the newest 5,000 entries of its category.
 
-  **Fail-closed shape guard.** A body that is not Export v1 — wrong
-  `schema`, non-object `runs`, a run without an `audit_entries` array, an
-  entry with a non-string `entry_hash` / non-numeric `sequence` /
-  non-string-non-null `prev_hash`, an unparseable `exported_at`, or a
-  present `signing_key` missing a string `public_key` or a parseable
-  `issued_at`/`expires_at` — yields `unverifiable`, never `pass`. That
-  guard is what stands in for a shared backend/SPA wire golden, which the
-  export's live `exported_at` and random run UUIDs make awkward to pin.
-  Partiality rides the `X-Fishhawk-Export-Complete` RESPONSE header (the
-  verifier strict-decodes the three-field body, so no marker can live in
-  it); the client treats only the exact string `true` as complete, so a
-  missing header renders the "Partial data" note.
+**Tampering check** (`integrity-check.tsx`). It runs when asked, over
+`GET /v0/audit/export`, 25 pieces of work at a time, through the pure
+`src/repo/chain-verification.ts`. It checks each chain's first entry, links and
+order, and whether a signing key covers the export time. It does **not** recompute
+entry hashes, because that needs a byte-exact copy of Go's JSON encoding and code
+served by the backend proves nothing about the backend (ADR-008). It can't verify
+signatures, because the export holds no trace bundles (ADR-054). So the page never
+says the record is intact, and points to `fishhawk-verify` for proof.
 
-  No anchored-checkpoint field is rendered: ADR-056 / #1699 has not
-  landed and nothing in the tree exposes one. An absence test on the
-  badge's rendered text pins that, and must be updated deliberately when
-  ADR-056 ships.
+It fails closed: a body that isn't Export v1 counts as not checked, a failed read
+says nothing is known, a check of no entries isn't a pass, and only the exact
+header `X-Fishhawk-Export-Complete: true` counts as everything. Expired keys are
+reported apart from broken links, because keys last 30 minutes.
 
-- **Export** — a one-click Export v1 download of the same endpoint via a
-  Blob + object URL. A **403** gets a dedicated re-auth panel naming the
-  required scope from `details.required_scope` (falling back to the
-  literal `read:audit-export`) and telling the operator to re-authenticate
-  with a token that carries it; every other status renders the generic
-  inline error. A cookie-session operator normally never sees the 403 —
-  `requireWriteScope` enforces the scope only for token identities — so
-  the branch matters for bearer-token contexts.
-- **Release evidence** — a visibly disabled placeholder, always rendered,
-  wired when E33 (#1583) ships.
+**Export** offers the full record, a CSV, and the agent-changes report as Markdown
+or JSON. Each file holds up to 50 pieces of work. The page says when more match
+and downloads the next part. A 403 names the missing permission.
 
 ## Change of command on the bridge (E76.6 / #3769)
 
