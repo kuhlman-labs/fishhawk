@@ -14,7 +14,9 @@ import { RecordPage } from './routes/record';
 import { RecordEntry } from './routes/record-entry';
 import { RecordExport } from './routes/record-export';
 import { Repositories } from './routes/repositories';
-import { RepoDashboard } from './routes/repo-dashboard';
+import { RepositoryRoute } from './routes/repository';
+import { CommandRoute } from './routes/command';
+import { LimitsRoute } from './routes/limits';
 import { DecisionShell } from './decisions/decision-shell';
 import { DecisionRoute } from './decisions/decision-route';
 import { workPath } from './work/paths';
@@ -55,7 +57,9 @@ export function App() {
           <Route path="campaigns" element={<AllCampaigns />} />
           <Route path="campaigns/:campaignId" element={<CampaignPage />} />
           <Route path="repos" element={<Repositories />} />
-          <Route path="repos/:owner/:name" element={<RepoDashboard />} />
+          <Route path="repos/:owner/:name" element={<RepositoryRoute />} />
+          <Route path="repos/:owner/:name/command" element={<CommandRoute />} />
+          <Route path="repos/:owner/:name/limits" element={<LimitsRoute />} />
           <Route path="record" element={<RecordPage />} />
           <Route path="record/export" element={<RecordExport />} />
           <Route path="record/runs/:runId/:sequence" element={<RecordEntry />} />

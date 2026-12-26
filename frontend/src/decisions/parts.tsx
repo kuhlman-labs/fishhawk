@@ -93,6 +93,7 @@ export function TextArea({
 
 export function TextInput({
   label,
+  help,
   id,
   value,
   onChange,
@@ -101,6 +102,7 @@ export function TextInput({
   type = 'text',
 }: {
   label: string;
+  help?: string;
   id: string;
   value: string;
   onChange: (value: string) => void;
@@ -119,8 +121,14 @@ export function TextInput({
         disabled={disabled}
         autoFocus={autoFocus}
         autoComplete="off"
+        aria-describedby={help ? `${id}-help` : undefined}
         className={cn(FIELD, 'min-h-11')}
       />
+      {help && (
+        <p id={`${id}-help`} className="text-small text-muted mt-2">
+          {help}
+        </p>
+      )}
     </div>
   );
 }

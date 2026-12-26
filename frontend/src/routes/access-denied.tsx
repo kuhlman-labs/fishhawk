@@ -1,66 +1,42 @@
 import { useNavigate, useSearchParams } from 'react-router';
-import { Button } from '@/components/ui/button';
 import { useAuth } from '@/auth/use-auth';
+import { QuietFrame } from '@/components/quiet-frame';
+import { Button } from '@/components/ui/button';
+import { PageTitle } from '@/components/ui/page-title';
 
 /*
- * Public terminal page for a denied session (E44.3 #1827): the user
- * is signed in to GitHub, but no workspace account on this Fishhawk
- * instance admits them (no invited membership and no matching
- * auto-join policy). Sending them back to /login would loop — the
- * OAuth flow succeeds and the membership gate denies again — so the
- * only offered action is signing out to try a different account.
+ * For someone who signed in but has no account here. Going back to sign-in
+ * would loop, so the only action is to sign out.
  *
- * E44.31 / #2467: the callback now classifies its denial into a stable
- * `reason` code and carries it on the redirect, so this page explains WHICH
- * branch fired instead of always showing the no-workspace copy. The code is
- * matched against a closed allow-list — the raw parameter is never rendered
- * — and an absent or unrecognized value falls through to the generic body,
- * which is what the client-side RequireAuth navigation (it passes no query)
- * has always shown.
- *
- * NO topology names the login. This page cannot verify who signed in — the
- * value would be a query parameter on an unauthenticated page, so stating
- * "you signed in as X" would let a crafted URL show a misleading login on
- * the deployment's own denial page. fishhawkd's own GET /access-denied (the
- * split-origin topology) is a separate unauthenticated request from the
- * callback and has exactly the same non-authority, so it renders no identity
- * either and the deny redirect no longer carries `provider` or `login` at
- * all; see backend/internal/server/README.md. The test below keeps this
- * pinned against a crafted query.
+ * `reason` picks from a fixed list and is never shown. The page also never says
+ * who signed in: anyone can write a query, so a name from it could be false.
  */
+const SETTING = 'FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY';
 
-const DENIAL_REASONS = ['no_membership_resolver', 'no_admitting_account'] as const;
-type DenialReason = (typeof DENIAL_REASONS)[number];
-
-function parseReason(raw: string | null): DenialReason | null {
-  return DENIAL_REASONS.includes(raw as DenialReason) ? (raw as DenialReason) : null;
-}
-
-const EXPLANATION: Record<DenialReason, { why: string; remedy: string }> = {
+const REASONS = {
   no_membership_resolver: {
-    why: 'The login gate has no membership resolver wired on this deployment, so every sign-in is denied. This is a deployment-configuration fault, not a problem with your account.',
-    remedy:
-      'An operator must configure the database and the workspace profile. For a single-tenant self-host, set FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY to the forge login or organization that owns the deployment.',
+    why: 'This Fishhawk server has no way to look up who has access, so it turns everyone away. This is a setup problem, not a problem with your account.',
+    remedy: `The person who runs the server needs to set up its database and workspace. If one person or organization uses it, they can set ${SETTING} to that GitHub login or organization.`,
   },
   no_admitting_account: {
-    why: 'No workspace account on this deployment admits your login: there is no invited membership for it, and no auto-join policy matched.',
-    remedy:
-      'Either set FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY to your login (single-tenant self-host), or ask an existing workspace admin to invite you.',
+    why: 'No workspace here includes your account.',
+    remedy: `Ask a workspace admin to invite you. If you run this server for yourself, you can set ${SETTING} to your GitHub login instead.`,
   },
-};
-
-const GENERIC = {
-  why: "Your account isn't a member of any workspace on this Fishhawk instance.",
-  remedy:
-    'Ask a workspace admin to invite you, then sign in again. If every sign-in on this deployment is denied, the login gate has no membership resolver configured and an operator must wire the database.',
+  unknown: {
+    why: "Your account isn't a member of any workspace here.",
+    remedy:
+      'Ask a workspace admin to invite you, then sign in again. If nobody can sign in, the person who runs this server needs to finish setting it up.',
+  },
 };
 
 export function AccessDenied() {
   const { signOut } = useAuth();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const reason = parseReason(searchParams.get('reason'));
-  const copy = reason ? EXPLANATION[reason] : GENERIC;
+  const reason = useSearchParams()[0].get('reason');
+  const { why, remedy } =
+    reason === 'no_membership_resolver' || reason === 'no_admitting_account'
+      ? REASONS[reason]
+      : REASONS.unknown;
 
   async function handleSignOut() {
     await signOut();
@@ -68,15 +44,17 @@ export function AccessDenied() {
   }
 
   return (
-    <div className="flex min-h-full items-center justify-center px-4 py-16">
-      <div className="max-w-md space-y-4 text-center">
-        <h1 className="text-2xl font-semibold tracking-tight">Access denied</h1>
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">{copy.why}</p>
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">{copy.remedy}</p>
-        <Button variant="outline" onClick={handleSignOut}>
+    <QuietFrame>
+      <div className="space-y-6">
+        <PageTitle>You don&apos;t have access</PageTitle>
+        <div className="space-y-3 break-words">
+          <p>{why}</p>
+          <p>{remedy}</p>
+        </div>
+        <Button variant="primary" size="touch" onClick={handleSignOut}>
           Sign out
         </Button>
       </div>
-    </div>
+    </QuietFrame>
   );
 }
