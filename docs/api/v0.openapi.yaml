@@ -12527,6 +12527,128 @@ components:
         landed:
           type: integer
           description: '`review_in_flight` only — verdicts landed after the current round started.'
+    WorkList:
+      type: object
+      description: GET /v0/work body (E40.22 / #6522).
+      required: [items, shipped, truncated, degraded, checked_at]
+      properties:
+        items:
+          type: array
+          description: Work that is not finished, oldest `started_at` first.
+          items: { $ref: '#/components/schemas/WorkItem' }
+        shipped:
+          type: array
+          description: Work merged in the last 24 hours, newest merge first.
+          items: { $ref: '#/components/schemas/ShippedWorkItem' }
+        total:
+          type: integer
+          description: |
+            `items` plus `shipped` over the whole read. OMITTED when the read
+            is not complete (`truncated` is true or `degraded` is not empty).
+        truncated:
+          type: boolean
+          description: |
+            A scan reached its cap, or a list was cut at `limit`. `items`
+            keeps the oldest unfinished work and `shipped` the newest merges.
+        degraded:
+          type: array
+          description: |
+            Reads the response could not include. Not empty means the list is
+            INCOMPLETE; render it as such even when `items` is empty.
+          items: { $ref: '#/components/schemas/WorkDegraded' }
+        checked_at:
+          type: string
+          format: date-time
+          description: When the server read the list.
+    WorkDegraded:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          enum:
+            - shipped_read_failed
+            - child_read_failed
+            - scope_amendment_store_unconfigured
+            - scope_amendment_read_failed
+            - decision_store_unconfigured
+            - decision_read_failed
+            - campaign_store_unconfigured
+            - campaign_read_failed
+        run_id: { type: string, format: uuid }
+        detail: { type: string }
+    WorkItem:
+      type: object
+      description: One piece of unfinished work.
+      required: [run_id, repo, title, step, steps_done, steps_total, state, started_at]
+      properties:
+        run_id:
+          type: string
+          format: uuid
+          description: The run. For split work, the parent run.
+        campaign_id:
+          type: string
+          format: uuid
+          description: The campaign that links this run directly. Absent when none does or the caller cannot see it.
+        repo: { type: string }
+        title:
+          type: string
+          description: The issue title, else the trigger ref, else `run <id>`. Never empty.
+        issue_ref:
+          type: string
+          description: The trigger ref when it names an issue (`issue:42`).
+        step:
+          type: string
+          enum: [plan, build, check, merge, deploy, unknown]
+          description: |
+            `check` covers the acceptance and review stages. `merge` means
+            every stage finished and the change has not merged.
+        steps_done:
+          type: integer
+          description: Visible steps that have finished. Never a prediction.
+        steps_total:
+          type: integer
+          description: Visible steps this workflow has.
+        state:
+          type: string
+          enum: [not_started, starting, moving, waiting, needs_person, quiet, failed, unknown]
+          description: |
+            `needs_person`: only a person can release it (a plan approval, a
+            clarification, a scope decision, a pending scope amendment, a
+            deploy approval, or a current campaign decision). `waiting`: waits
+            for something else (parts of split work, a dispatch, the merge) or
+            is parked at an implement or review gate, where agent reviewers or
+            the merge queue may still have the next move; `GET /v0/attention`
+            lists the gates a person must answer. `failed`: a failed run or stage with no newer attempt.
+            `quiet`: a dispatched or running stage with no recorded activity
+            for 24 hours. `unknown`: the recorded state cannot be named; never
+            read it as healthy.
+        state_since:
+          type: string
+          format: date-time
+          description: When the state began. Absent when no true time is recorded.
+        last_report_at:
+          type: string
+          format: date-time
+          description: The current attempt's newest runner heartbeat.
+        started_at:
+          type: string
+          format: date-time
+          description: When the run was created.
+    ShippedWorkItem:
+      type: object
+      required: [run_id, repo, title, merged_at]
+      properties:
+        run_id: { type: string, format: uuid }
+        repo: { type: string }
+        title: { type: string }
+        merged_at:
+          type: string
+          format: date-time
+          description: |
+            The earliest merge time on the run's audit chain: the forge's own
+            time where one is recorded, else when Fishhawk recorded the merge.
+        pull_request_url: { type: string }
     AttentionList:
       type: object
       description: GET /v0/attention body (E40.1 / #1713).
@@ -25088,6 +25210,80 @@ paths:
         '503':
           description: |
             `run_repo_unconfigured` — no run repository on this instance; or
+            `service_unavailable` — repo visibility could not be resolved
+            (#2071), so no partially-narrowed page is returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v0/work:
+    get:
+      operationId: listWork
+      summary: Work in progress and recently shipped
+      description: |
+        E40.22 / #6522. The pieces of work that are not finished, and what
+        merged in the last 24 hours. A read-only PROJECTION of recorded state:
+        it writes nothing and mints no audit entry.
+
+        **One row per piece of work.** Parts of split work are folded into
+        their parent. A finished run is left out when the same repository has a
+        later run made from it (`parent_run_id`) or a later run on the same
+        `trigger_ref`. An open run is always listed, so two open runs on one
+        issue are two rows. A succeeded run with an open pull request is not
+        left out for a later run that was cancelled or failed more than 7 days
+        ago.
+
+        **How long finished work stays.** A failed run stays for 7 days after
+        its last stage ended, and so does a succeeded run whose pull request is
+        neither merged nor closed. An open run stays however old it is. A
+        merged run moves to `shipped`, unless a deploy stage is still open.
+
+        **Completeness.** At most 500 unfinished runs and 200 merged runs are
+        scanned. A cap that is reached, or a cut at `limit`, sets `truncated`;
+        a read that failed is named in `degraded`. Either one omits `total`,
+        and a client MUST show the list as incomplete, also when `items` is
+        empty.
+
+        **Narrowing.** Mirrors `GET /v0/attention`: the caller's workspace
+        account bounds every scan, and for a non-admin cookie-session caller
+        rows are narrowed to repositories the caller can read at the forge
+        (ADR-057 Amendment A2 / #2071). A repo-visibility fault fails the WHOLE
+        request closed (503).
+
+        **Auth.** A token must hold `read:audit`, as for `GET /v0/attention`;
+        cookie-session operators are not scope-checked.
+      tags: [runs]
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum rows in each of `items` and `shipped`. A cut sets `truncated`.
+          schema: { type: integer, minimum: 1, default: 100, maximum: 200 }
+      responses:
+        '200':
+          description: The work list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkList' }
+        '400':
+          description: '`validation_failed` — `limit` not an integer in 1..200.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`insufficient_scope` — the token lacks `read:audit`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: '`internal_error` — the run or stage read failed.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            `run_repo_unconfigured` or `work_list_unsupported` — this instance
+            has no run repository that can serve the list; or
             `service_unavailable` — repo visibility could not be resolved
             (#2071), so no partially-narrowed page is returned.
           content:

@@ -150,6 +150,9 @@ func (s *Server) registerRoutes(mux routeRegistrar) {
 	// Cross-run attention queue (E40.1 / #1713): account-scoped, non-run-scoped
 	// read — narrowing is inside the handler, like GET /v0/runs.
 	mux.HandleFunc("GET /v0/attention", s.handleListAttention)
+	// Work list (E40.22 / #6522): read-only, non-run-scoped, narrowed inside
+	// the handler with the attention queue's scope and filters.
+	mux.HandleFunc("GET /v0/work", s.handleListWork)
 	// Restart blockers (E83.30 / #3974): read-only, non-run-scoped; anonymous
 	// accepted like GET /v0/runs, so scripts/dev reload/post-merge can ask it
 	// with no token. Narrowing is inside the handler.
