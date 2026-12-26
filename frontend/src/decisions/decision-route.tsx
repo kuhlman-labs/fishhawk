@@ -6,9 +6,12 @@ import { Notice } from '@/components/ui/notice';
 import { PageTitle } from '@/components/ui/page-title';
 import type { AttentionItem } from '@/api/types';
 import { AcceptanceDecision } from './acceptance';
+import { ClarificationDecision } from './clarification';
 import { ConcernDecision } from './concern';
 import { FileRequestDecision } from './file-request';
+import { IncompleteChangeDecision } from './incomplete-change';
 import { PlanDecision } from './plan';
+import { StageApprovalDecision } from './stage-approval';
 
 // The server's maximum, so a decision isn't reported missing because it ranks low.
 const LIST_LIMIT = 500;
@@ -37,6 +40,13 @@ function DecisionScreen({ item }: { item: AttentionItem }) {
       return <ConcernDecision item={item} />;
     case 'acceptance_disposition':
       return <AcceptanceDecision item={item} />;
+    case 'clarification':
+      return <ClarificationDecision item={item} />;
+    case 'scope_completeness':
+      return <IncompleteChangeDecision item={item} />;
+    case 'deploy_approval':
+    case 'review_gate':
+      return <StageApprovalDecision item={item} />;
     case 'plan_gate':
       return <PlanDecision item={item} />;
     default:

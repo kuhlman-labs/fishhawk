@@ -4,19 +4,19 @@ import { DECISION_VERBS, isDrivePlaneVerb } from './decision-verbs';
 
 const ALL_KINDS: AttentionItemKind[] = [
   'plan_gate',
+  'clarification',
   'scope_amendment',
+  'scope_completeness',
+  'deploy_approval',
+  'review_gate',
   'acceptance_disposition',
   'split_verdict',
   'paged_concern',
   'attend_human_led_campaign',
-  'clarification',
-  'scope_completeness',
-  'deploy_approval',
-  'review_gate',
 ];
 
 describe('DECISION_VERBS', () => {
-  it('is exhaustive over all attention-item kinds', () => {
+  it('is exhaustive over every attention-item kind', () => {
     expect(Object.keys(DECISION_VERBS).sort()).toEqual([...ALL_KINDS].sort());
   });
 

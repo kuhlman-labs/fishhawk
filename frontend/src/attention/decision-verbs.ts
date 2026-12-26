@@ -14,15 +14,15 @@ import type { AttentionItemKind } from '@/api/types';
  */
 export const DECISION_VERBS: Record<AttentionItemKind, readonly string[]> = {
   plan_gate: ['Approve', 'Reject'],
+  clarification: ['Send'],
   scope_amendment: ['Allow', 'Deny'],
+  scope_completeness: ['Accept', 'Allow', 'Reject'],
+  deploy_approval: ['Approve', 'Reject'],
+  review_gate: ['Approve', 'Reject'],
   acceptance_disposition: ['Accept'],
   split_verdict: ['Waive', 'Defer'],
   paged_concern: ['Waive', 'Defer'],
   attend_human_led_campaign: [],
-  clarification: [],
-  scope_completeness: [],
-  deploy_approval: [],
-  review_gate: [],
 };
 
 /*

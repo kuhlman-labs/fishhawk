@@ -42,6 +42,7 @@ import type {
   Run,
   ScopeAmendment,
   ScopeAmendmentDecisionRequest,
+  ScopeCompletenessDecision,
   Stage,
   WaivedConcern,
   WorkList,
@@ -544,6 +545,25 @@ export const api = {
         body: JSON.stringify(body),
       },
     );
+  },
+
+  answerClarification(
+    stageId: string,
+    body: { answers: { id: string; answer: string }[] },
+  ): Promise<Stage> {
+    return request(`/v0/stages/${encodeURIComponent(stageId)}/clarification`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  },
+
+  decideScopeCompleteness(runId: string, body: ScopeCompletenessDecision): Promise<unknown> {
+    return request(`/v0/runs/${encodeURIComponent(runId)}/scope-completeness/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
   },
 
   waiveConcern(concernId: string, body: ConcernWaiveRequest): Promise<WaivedConcern> {
