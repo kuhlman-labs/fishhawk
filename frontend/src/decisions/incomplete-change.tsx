@@ -97,7 +97,6 @@ export function IncompleteChangeDecision({ item }: { item: AttentionItem }) {
             {needsFiles ? (
               <Button
                 variant="primary"
-                size="touch"
                 data-decision-verb={allow}
                 disabled={submitting || !text}
                 onClick={() => text && answer('amend', 'Allowed more files')}
@@ -107,7 +106,6 @@ export function IncompleteChangeDecision({ item }: { item: AttentionItem }) {
             ) : (
               <Button
                 variant="primary"
-                size="touch"
                 data-decision-verb={accept}
                 disabled={submitting || !text}
                 onClick={() => text && answer('exempt', 'Accepted the change')}
@@ -117,7 +115,6 @@ export function IncompleteChangeDecision({ item }: { item: AttentionItem }) {
             )}
             <Button
               variant="secondary"
-              size="touch"
               data-decision-verb={reject}
               disabled={submitting || !text}
               onClick={() => text && answer('fail', 'Rejected the change')}

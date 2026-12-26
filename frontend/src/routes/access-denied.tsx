@@ -51,7 +51,7 @@ export function AccessDenied() {
           <p>{why}</p>
           <p>{remedy}</p>
         </div>
-        <Button variant="primary" size="touch" onClick={handleSignOut}>
+        <Button variant="primary" onClick={handleSignOut}>
           Sign out
         </Button>
       </div>

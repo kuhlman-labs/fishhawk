@@ -201,7 +201,6 @@ function PlanQuestion({
           >
             <Button
               variant="primary"
-              size="touch"
               data-decision-verb={approve}
               disabled={submitting}
               onClick={() => answer('approve')}
@@ -210,7 +209,6 @@ function PlanQuestion({
             </Button>
             <Button
               variant="secondary"
-              size="touch"
               data-decision-verb={reject}
               disabled={submitting || !text}
               onClick={() => text && answer('reject')}

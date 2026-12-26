@@ -463,21 +463,3 @@ export async function loadRunNarrative(
     degraded: (Object.keys(notes) as NarrativeSectionId[]).flatMap((s) => notes[s]),
   };
 }
-
-/**
- * Resolve the single audit entry at `sequence` INDEPENDENTLY of list
- * pagination (approval condition 1): `since_sequence = sequence - 1` with
- * `limit = 1` returns the first entry strictly after N-1. The returned entry
- * is accepted only when its sequence IS N — the next entry after a gap is
- * not the one the link named — so a missing sequence resolves to null (the
- * render's "entry not found" state).
- */
-export async function loadAuditEntry(
-  runId: string,
-  sequence: number,
-  client: Pick<NarrativeClient, 'listRunAudit'> = api,
-): Promise<AuditEntry | null> {
-  const res = await client.listRunAudit(runId, { sinceSequence: sequence - 1, limit: 1 });
-  const entry = res.items[0];
-  return entry && entry.sequence === sequence ? entry : null;
-}

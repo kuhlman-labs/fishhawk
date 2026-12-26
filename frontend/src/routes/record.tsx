@@ -209,7 +209,6 @@ function Entries({
         {!done && !(loading && items.length === 0) && (
           <Button
             variant="secondary"
-            size="touch"
             disabled={loading}
             onClick={() => feed.current && void load(feed.current)}
           >

@@ -93,7 +93,6 @@ export function FileRequestDecision({ item }: { item: AttentionItem }) {
           <Answers submitting={submitting} hint="You can't undo this here.">
             <Button
               variant="primary"
-              size="touch"
               data-decision-verb={allow}
               disabled={submitting}
               onClick={() => answer('approve')}
@@ -102,7 +101,6 @@ export function FileRequestDecision({ item }: { item: AttentionItem }) {
             </Button>
             <Button
               variant="secondary"
-              size="touch"
               data-decision-verb={deny}
               disabled={submitting}
               onClick={() => answer('deny')}

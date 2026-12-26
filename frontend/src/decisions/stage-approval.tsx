@@ -162,7 +162,6 @@ function Approval({
           >
             <Button
               variant="primary"
-              size="touch"
               data-decision-verb={approve}
               disabled={submitting}
               onClick={() => answer('approve')}
@@ -171,7 +170,6 @@ function Approval({
             </Button>
             <Button
               variant="secondary"
-              size="touch"
               data-decision-verb={reject}
               disabled={submitting || !text}
               onClick={() => text && answer('reject')}

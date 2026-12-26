@@ -28,7 +28,6 @@ export function Pagination({ pageIndex, hasPrev, hasNext, onPrev, onNext, loadin
       <div className="flex gap-2">
         <Button
           variant="secondary"
-          size="touch"
           onClick={onPrev}
           disabled={!hasPrev || loading}
           aria-label="Previous page"
@@ -38,7 +37,6 @@ export function Pagination({ pageIndex, hasPrev, hasNext, onPrev, onNext, loadin
         </Button>
         <Button
           variant="secondary"
-          size="touch"
           onClick={onNext}
           disabled={!hasNext || loading}
           aria-label="Next page"

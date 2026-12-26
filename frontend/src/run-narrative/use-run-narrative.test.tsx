@@ -18,7 +18,7 @@ vi.mock('@/api/client', () => ({
 }));
 
 import { api } from '@/api/client';
-import { AUDIT_MAX_PAGES, loadAuditEntry, loadRunNarrative } from './use-run-narrative';
+import { AUDIT_MAX_PAGES, loadRunNarrative } from './use-run-narrative';
 
 const m = vi.mocked(api);
 const RUN = 'rrrrrrrr-0000-0000-0000-000000000000';
@@ -529,27 +529,5 @@ describe('loadRunNarrative — per-section degrade', () => {
       expect.objectContaining({ category: 'pr_merged', cursor: 'c2' }),
     );
     expect(n.sections.merge.notes.filter((x) => x.read === 'audit:pr_merged')).toEqual([]);
-  });
-});
-
-describe('loadAuditEntry (approval condition 1)', () => {
-  it('resolves entry N via since_sequence=N-1&limit=1, independent of pagination', async () => {
-    const target = { ...entry('approval_submitted', {}), sequence: 742, entry_hash: 'hash-742' };
-    m.listRunAudit.mockResolvedValue({ items: [target], next_cursor: 'x' });
-    await expect(loadAuditEntry(RUN, 742)).resolves.toBe(target);
-    expect(m.listRunAudit).toHaveBeenCalledWith(RUN, { sinceSequence: 741, limit: 1 });
-  });
-
-  it('returns null ("entry not found") when nothing comes back', async () => {
-    m.listRunAudit.mockResolvedValue({ items: [], next_cursor: null });
-    await expect(loadAuditEntry(RUN, 9999)).resolves.toBeNull();
-  });
-
-  it('returns null when the next entry after N-1 is NOT N (a gap)', async () => {
-    m.listRunAudit.mockResolvedValue({
-      items: [{ ...entry('x', {}), sequence: 743 }],
-      next_cursor: null,
-    });
-    await expect(loadAuditEntry(RUN, 742)).resolves.toBeNull();
   });
 });

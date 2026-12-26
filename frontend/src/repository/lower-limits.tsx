@@ -75,7 +75,7 @@ export function LowerLimits({
             ? `Agents already have the lowest level for ${label}, where a person decides.`
             : `The rules set no overall level for ${label}, so there is nothing to lower from. Edit the rules file instead.`}
         </p>
-        <Button variant="secondary" size="touch" onClick={onCancel}>
+        <Button variant="secondary" onClick={onCancel}>
           Go back
         </Button>
       </>
@@ -184,14 +184,13 @@ export function LowerLimits({
           <Answers submitting={submitting} hint={hint}>
             <Button
               variant="primary"
-              size="touch"
               data-delegation-verb="lower"
               disabled={submitting || !ready}
               onClick={submit}
             >
               Ask for stricter limits
             </Button>
-            <Button variant="secondary" size="touch" disabled={submitting} onClick={onCancel}>
+            <Button variant="secondary" disabled={submitting} onClick={onCancel}>
               Go back
             </Button>
           </Answers>

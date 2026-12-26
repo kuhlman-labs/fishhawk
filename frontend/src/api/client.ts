@@ -31,7 +31,6 @@ import type {
   DeferredConcernResult,
   GateView,
   GateViewStageKind,
-  HealthStatus,
   PaginatedList,
   RejectedWaiveProposal,
   RejectWaiveProposalRequest,
@@ -495,10 +494,6 @@ export const api = {
     return request(`/v0/campaigns${qs ? `?${qs}` : ''}`);
   },
 
-  getCampaign(campaignId: string): Promise<Campaign> {
-    return request(`/v0/campaigns/${encodeURIComponent(campaignId)}`);
-  },
-
   /**
    * The campaign rollup surface: campaign + items (DAG edges via
    * depends_on, run links via run_id) + readiness rollup + the distilled
@@ -546,11 +541,6 @@ export const api = {
   /** Workflow posture from the newest run's cached spec. `{}` when none is cached. */
   getRepoPosture(owner: string, name: string): Promise<RepoPostureResponse> {
     return request(repoDashPath(owner, name, 'posture'));
-  },
-
-  /** GET /healthz — carries the embedded schema-hash map the posture panel reads. */
-  getHealth(): Promise<HealthStatus> {
-    return request('/healthz');
   },
 
   /*
