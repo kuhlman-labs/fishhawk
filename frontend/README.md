@@ -21,16 +21,14 @@ changes don't pay the install/test cost.
   `all-work` lists runs and campaigns; `repositories` lists repositories;
   `work`, `evidence`, `stage` and `campaign` show one piece of work or one
   campaign;
-  `repo-dashboard` is the per-repo dashboard at `/repos/:owner/:name`;
+  `repository`, `command` and `limits` are the three pages of one repository;
   `record`, `record-entry` and `record-export` are the record;
   `not-found` catches the rest).
-- `src/repo/` — the repo dashboard's Overview panels (in-flight,
-  throughput, economics, health, posture), plus the pure export fold behind
-  the record's tampering check (`chain-verification.ts`).
-- `src/bridge/` — the repo dashboard's Bridge tab (`bridge-tab.tsx`):
-  captain, handover, handover brief and delegation-confirmation panels,
-  plus the pure `viewer.ts` helpers (see "Change of command on the
-  bridge" below).
+- `src/repo/chain-verification.ts` — the pure export fold behind the record's
+  tampering check.
+- `src/repository/` — the parts of the three repository pages: the captain,
+  agent limits, results, rules and the summary for the next captain. See
+  "Repository" below.
 - `src/auth/` — auth context, provider, `RequireAuth` gate, hook.
   The provider fetches `/v0/auth/me`; routes inside `<Root />` are
   gated behind it.
@@ -49,8 +47,7 @@ changes don't pay the install/test cost.
 - `src/now/` — what each row on Now says: the question for a decision, and the
   state of a piece of work.
 - `src/attention/` — the answers each kind of decision may offer
-  (`decision-verbs.ts`), and form state still used by the bridge panels
-  (`decision-form.tsx`).
+  (`decision-verbs.ts`).
 - `src/plan/` — the plan-document renderer (`plan-document.tsx`)
   and its section primitives (`sections.tsx`). Each `standard_v1`
   field is its own section so the side nav anchors line up
@@ -232,39 +229,55 @@ Shared parts live in `src/work/`. The rules they keep:
 - **A campaign's `operator_agent` replaces** each run's agent limits. It is never
   merged with them, and the page says so.
 
-## Repo dashboard (E40.3 / #1714)
+## Repository (#6526)
 
-`/repos/:owner/:name` renders `src/routes/repo-dashboard.tsx`, reached from
-the repo cell of the `/runs` list (the workflow cell links to the run). Three
-tabs, selected by the `?tab=` search param: **Overview** (the default),
-**Record** (`?tab=record`, below) and **Bridge** (`?tab=bridge`, see
-"Change of command on the bridge" below). Overview renders five panels, in order,
-each with its OWN fetch and its own loading/error surface — one failing read
-renders one panel-scoped alert, never a blank page:
+Three pages, each with its own address. Every read has its own loading and
+error state, so one failure never blanks a page, and a missing figure says
+"Unknown" or "Not recorded", never zero.
 
-- **In flight** (`src/repo/in-flight-panel.tsx`) — composed from EXISTING
-  surfaces, no backend of its own: `GET /v0/runs?repo=` (pending/running
-  runs, current stage from `/v0/runs/{id}/stages`) and
-  `GET /v0/campaigns?repo=` (active campaigns, wave progress derived from
-  the items' `depends_on` DAG, the readiness rollup, and each blocked item
-  with its unresolved blockers from `/v0/campaigns/{id}/status`). A failed
-  per-run or per-campaign read degrades only that row; a list read with a
-  further page renders a "Partial data" note.
-- **Throughput / Economics / Health** (`throughput-panel.tsx`,
-  `economics-panel.tsx`, `health-panel.tsx`) — `GET
-/v0/repos/{owner}/{name}/{throughput,economics,health}`; `truncated: true`
-  renders a "Partial data" note; the wait-on-human sub-panel renders only
-  when the key is present.
-- **Posture** (`posture-panel.tsx`) — `GET /v0/repos/{owner}/{name}/posture`:
-  stages, gates + approvers, reviewers, autonomy and budgets from the
-  newest run's cached spec. The drift warning fires on
-  `schema_supported: false` or `spec_valid: false` (naming the declared
-  version and `spec_error`) — NOT on a hash comparison with `/healthz`,
-  which serves the same binary's hashes and so could never disagree.
-- **One wire fixture per endpoint.** The panel and route tests read the
-  backend's goldens `testdata/wire/repodash_*.json` via `node:fs` and serve
-  them through the real client, so a field rename on either side fails a
-  test. Do not hand-author a second copy.
+| Address                       | Route            | What it is for                                                                     |
+| ----------------------------- | ---------------- | ---------------------------------------------------------------------------------- |
+| `/repos/:owner/:name`         | `repository.tsx` | who is captain, what agents may do alone, results, the rules                       |
+| `/repos/:owner/:name/command` | `command.tsx`    | offer, accept, withdraw, step down, take command                                   |
+| `/repos/:owner/:name/limits`  | `limits.tsx`     | confirm agent limits or ask for stricter ones; `?workflow=` picks one kind of work |
+
+Old links keep working: `?tab=record` goes to `/record?repo=owner/name` and
+`?tab=bridge` to the command page, with other parameters and the hash kept.
+
+- **Results** ask for `weeks=2`: the server counts whole weeks from Monday
+  (UTC), so one week would be empty every Monday. The heading states the start
+  that the server reports. `truncated: true` shows a warning and "At least".
+- **Rules** come from the newest run's cached spec. The page warns on
+  `schema_supported: false` or `spec_valid: false`. The API reports no approvers
+  for version 2 rules, so the page says that instead of implying there are none.
+- **One wire fixture per endpoint.** `repository.test.tsx` serves the backend's
+  goldens `testdata/wire/repodash_*.json` through the real client, so a renamed
+  field fails a test. Do not write a second copy by hand.
+
+**The server decides authority.** `GET /v0/auth/me` has no sign-in provider and
+a captain is `github:octo` or `gitlab:octo`, so the page can't know whether the
+viewer is captain. The record's state decides which answers are offered;
+"(you)" is only a hint. `src/repository/refusals.ts` has a sentence for each
+refusal code, and an unknown code shows the server's own message.
+
+**Unread is never confirmed.** `src/repository/confirmation.ts` checks the
+view's `confirmation` block before any verdict: when it is absent or carries
+`unavailable`, its workflow list is empty exactly as if all were confirmed. A
+501 `delegation_confirm_unconfigured`, or no captain, removes both answers and
+says why. A part of the handover summary that failed or is missing says
+"Unknown", and only a part that was read says "None".
+
+**A confirmation names what was on the screen.** It sends that workflow's own
+`content_hash`, never the hash of the whole view, which the server recomputes
+and refuses. After a 409 `delegation_hash_stale` the page reads the limits
+again, so the next confirmation covers the new ones.
+
+**Limits only go down here.** The form offers levels below the current one, and
+nothing when the level is `low` or not set. The answer files one issue and
+changes nothing in force, and the page says so. If the issue was filed but not
+recorded (`details.filed_ref`), the form closes so nobody files a second one.
+
+Types are mirrored by hand in `src/api/captain.ts`; change both sides together.
 
 ## The record (E40.24 / #6525)
 
@@ -314,69 +327,6 @@ reported apart from broken links, because keys last 30 minutes.
 **Export** offers the full record, a CSV, and the agent-changes report as Markdown
 or JSON. Each file holds up to 50 pieces of work. The page says when more match
 and downloads the next part. A 403 names the missing permission.
-
-## Change of command on the bridge (E76.6 / #3769)
-
-`?tab=bridge` on the repo dashboard renders `src/bridge/bridge-tab.tsx`.
-Every action calls an EXISTING REST verb (`backend/internal/server/captain.go`,
-`delegation_confirm.go`); the tab adds no endpoint and no authority. Types are
-hand-mirrored in `src/api/captain.ts` (drift is silent — change both sides
-together). Three surfaces, each panel owning its own loading/error surface so
-one failing read never blanks the tab:
-
-- **Captain + handover** (`captain-panel.tsx`, `handover-panel.tsx`,
-  `handover-brief.tsx`) — ONE `GET /v0/captain` read shared by both panels and
-  the unconfirmed-delegation badge. Verbs (offer / withdraw / accept /
-  relinquish / claim) are offered by the RECORD'S STATE, and the brief
-  (`GET /v0/handover-brief`) is in view next to Accept.
-- **Unconfirmed-delegation badge** (in `bridge-tab.tsx`) — counts
-  `CaptainResponse.delegation_unconfirmed.workflows`.
-- **Delegation** (`delegation-panel.tsx`, `delegation-lower-form.tsx`) — the
-  resolved view (`GET /v0/repos/{owner}/{name}/delegation`) and the verdicts
-  (`GET …/delegation/confirmation`) read INDEPENDENTLY (default `source=ref`,
-  never a silent `run_cache` fallback) and joined by workflow id, with
-  "Confirm as shown" (`POST …/confirm`) and "Propose lower" (`POST …/lower`).
-
-**No client-side authority.** `GET /v0/auth/me` carries no identity provider
-(the `User` schema is `id` + `github_login` + `name`), while a captain subject
-is provider-qualified (`github:octo`, `gitlab:octo`). The SPA therefore cannot
-compute the viewer's real subject, so NO verb is gated on an identity match:
-`viewer.ts`'s `viewerMatchesSubject` adds a cosmetic "(you)" marker only, and
-the server's refusal — rendered through `captainRefusalMessage` as a named
-sentence alongside the raw `{status} · {error}`, with a raw-only fallback for
-an unmapped code — is the only gate.
-
-**Fail-closed "unavailable" readings.** An empty list is never read as "all
-confirmed" when the wire says the read failed:
-
-- the badge renders the named unavailability when `delegation_unconfirmed` is
-  absent (store not wired) or carries `unavailable` / `inventory_unavailable`
-  (whose `workflows` is then EMPTY); even its all-clear states that hash
-  staleness is not checked there (`source: run_cache`);
-- the delegation panel renders "confirmation state could not be read" and NO
-  status badge when the view-level `confirmation` block is absent or carries
-  `unavailable`; a 501 `delegation_confirm_unconfigured` disables both verbs
-  with the reason named;
-- a brief part's `unavailable` renders its `unavailable_reason`, and an offer's
-  `brief_unavailable` states that the offer committed without a recorded hash.
-
-**Per-workflow hash binding.** "Confirm as shown" POSTs THAT workflow's OWN
-`content_hash`, never the view-level one — per-workflow hashes are stamped
-before any `workflow` filter while the view-level hash is recomputed over the
-retained set, so binding the view-level hash 409s every confirm. A 409
-`delegation_hash_stale` renders `details.current_content_hash` and re-reads the
-view so the next confirm binds the current hash.
-
-**Lower only.** The proposal form offers tiers STRICTLY below the current one
-(`medium` ⇒ `{low}`, `high` ⇒ `{medium, low}`), an escalation ceiling at or
-below the effective proposed tier, and nothing at all for an undeclared tier.
-A resolved lower files ONE `autonomy:low` work item and changes nothing in
-force until a human lands the edit.
-
-**Seat changes refresh delegation.** A resolved accept, claim or relinquish
-bumps the delegation panel's `generation`, re-reading the verdicts: the server
-voids every earlier confirmation at a seat change, so a stale "confirmed"
-badge never survives one.
 
 ## Evidence data layer (E40.4 / #1715)
 
@@ -453,7 +403,9 @@ throwing. `use-run-narrative.ts` is the composed loader.
 `location.pathname + location.search` and forwards it to `/login` as
 `?next=…` when an unauthenticated visitor hits a deep link. The Login
 route (`src/routes/login.tsx`) reads `next` and appends it to
-`/v0/auth/github/login?next=…`.
+`/v0/auth/github/login?next=…`. `safeNext` (`src/auth/safe-next.ts`) drops
+anything that isn't a path on this site first, and also guards the redirect
+for someone who is already signed in.
 
 The backend stashes the value in a short-lived `fishhawk_oauth_next`
 cookie at login (`server.handleGitHubLogin`) — only after

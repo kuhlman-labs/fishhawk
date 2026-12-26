@@ -102,6 +102,27 @@ describe('App routing + auth', () => {
       );
     });
 
+    it.each([
+      ['/repos/acme/app?tab=bridge', '/v0/captain?repo=acme%2Fapp'],
+      ['/repos/acme/app/command', '/v0/captain?repo=acme%2Fapp'],
+      ['/repos/acme/app/limits', '/v0/repos/acme/app/delegation/confirmation'],
+    ])('opens %s', async (path, read) => {
+      const fetchMock = mockAuth({ ok: true, user: sampleUser });
+      renderAt(path);
+      await waitFor(() => expect(fetchMock.mock.calls.map(([u]) => String(u))).toContain(read));
+      expect(await screen.findByRole('link', { name: 'Back to acme/app' })).toBeInTheDocument();
+    });
+
+    it('sends the old record tab to the record', async () => {
+      renderAt('/repos/acme/app?tab=record');
+      await waitFor(() =>
+        expect(screen.getByRole('link', { name: 'Record' })).toHaveAttribute(
+          'aria-current',
+          'page',
+        ),
+      );
+    });
+
     it('opens the work for a published link with no stage id', async () => {
       const fetchMock = mockAuth({ ok: true, user: sampleUser });
       renderAt('/runs/abc-123/stages');

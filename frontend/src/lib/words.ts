@@ -57,3 +57,36 @@ export function epicName(ref: string): string {
   const number = ref.match(/(\d+)$/)?.[1];
   return number ? `Epic #${number}` : ref;
 }
+
+/** "18 min", "5 h 12 min" or "2 days 3 h", for a length of time in seconds. */
+export function durationWords(seconds: number): string {
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 1) return 'less than a minute';
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `${hours} h ${minutes % 60} min` : `${hours} h`;
+  const days = Math.floor(hours / 24);
+  const whole = days === 1 ? '1 day' : `${days} days`;
+  return hours % 24 ? `${whole} ${hours % 24} h` : whole;
+}
+
+/** "a", "a and b" or "a, b and c". */
+export function listWords(items: readonly string[]): string {
+  if (items.length < 2) return items.join('');
+  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+}
+
+/** "feature_change" reads as "feature change". */
+export function plainId(id: string): string {
+  return id.replaceAll('_', ' ');
+}
+
+/** Starts a line with a capital: "docs change" reads as "Docs change". */
+export function capitalized(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** "github:octo" reads as "octo". A name with no sign-in service is unchanged. */
+export function personName(subject: string): string {
+  return subject.replace(/^(github|gitlab):/, '');
+}
