@@ -110,7 +110,7 @@ function Lists() {
         <PageTitle>{title}</PageTitle>
         <div aria-live="polite">
           {changed && (
-            <Button variant="secondary" size="touch" onClick={() => setShown(latest)}>
+            <Button variant="secondary" onClick={() => setShown(latest)}>
               {added > 0 ? `Show ${added} new` : 'Show the latest list'}
             </Button>
           )}
@@ -163,7 +163,7 @@ function Decisions({ items, linked }: { items: AttentionItem[]; linked: boolean 
         })}
       </ol>
       {hidden > 0 && (
-        <Button variant="secondary" size="touch" onClick={() => setAll(true)}>
+        <Button variant="secondary" onClick={() => setAll(true)}>
           Show {hidden} more
         </Button>
       )}

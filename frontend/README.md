@@ -82,10 +82,7 @@ pnpm build        # tsc -b + vite build → dist/
 ### Colors
 
 `pnpm lint` rejects raw colors such as `text-neutral-500` or `#33241a` in
-`src/`; use the roles in [`STYLE_GUIDE.md`](STYLE_GUIDE.md). Files that predate
-the guide are counted in `eslint-suppressions.json`. When you remove a raw color
-from one, lint fails until you run `pnpm lint --prune-suppressions` and commit
-the smaller list. Never add to that list by hand.
+`src/`; use the roles in [`STYLE_GUIDE.md`](STYLE_GUIDE.md).
 
 ### Lint dependency override
 

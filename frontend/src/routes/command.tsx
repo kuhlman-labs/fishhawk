@@ -136,7 +136,6 @@ function Command({
       >
         <Button
           variant={primary ? 'primary' : 'secondary'}
-          size="touch"
           data-captain-verb="offer"
           disabled={submitting || !successor.trim()}
           onClick={makeOffer}
@@ -155,7 +154,6 @@ function Command({
       >
         <Button
           variant="secondary"
-          size="touch"
           data-captain-verb="relinquish"
           disabled={submitting}
           onClick={relinquish}
@@ -176,7 +174,6 @@ function Command({
       <Answers submitting={submitting} hint="The record will name you as captain.">
         <Button
           variant={primary ? 'primary' : 'secondary'}
-          size="touch"
           data-captain-verb="claim"
           disabled={submitting}
           onClick={claim}
@@ -215,7 +212,6 @@ function Command({
             >
               <Button
                 variant="primary"
-                size="touch"
                 data-captain-verb="accept"
                 disabled={submitting}
                 onClick={accept}
@@ -224,7 +220,6 @@ function Command({
               </Button>
               <Button
                 variant="secondary"
-                size="touch"
                 data-captain-verb="withdraw"
                 disabled={submitting}
                 onClick={withdraw}

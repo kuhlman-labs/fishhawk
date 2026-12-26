@@ -42,9 +42,6 @@ export default tseslint.config(
     },
   },
   {
-    // Screens not yet rebuilt are listed in eslint-suppressions.json. ESLint
-    // fails when a file gains a raw color, and also when it has fewer than
-    // recorded, until `pnpm lint --prune-suppressions` shrinks the list.
     files: ['src/**/*.{ts,tsx}'],
     plugins: { fishhawk: { rules: { 'no-raw-color': noRawColor } } },
     rules: { 'fishhawk/no-raw-color': 'error' },

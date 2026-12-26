@@ -929,20 +929,6 @@ export interface RepoPosture {
 /** GET /v0/repos/{owner}/{name}/posture body: `{}` when no run carries a cached spec. */
 export type RepoPostureResponse = RepoPosture | Record<string, never>;
 
-/** GET /healthz body (backend/internal/server/handlers.go healthResponse). */
-export interface HealthStatus {
-  status: string;
-  version: string;
-  git_sha: string;
-  min_runner_version: string;
-  /** Embedded schema hashes keyed by id, e.g. `workflow-v2`. */
-  schemas: Record<string, string>;
-  start_nonce?: string;
-  process_start?: string;
-  dev_mode?: boolean;
-  push_sinks: string[];
-}
-
 export type ApprovalDecision = 'approve' | 'reject';
 
 export interface ApprovalRequest {

@@ -222,18 +222,6 @@ describe('api.getCampaignStatus (ADR-047 / #1437)', () => {
   });
 });
 
-describe('api.getCampaign (ADR-047 / #1437)', () => {
-  beforeEach(() => vi.unstubAllGlobals());
-  afterEach(() => vi.unstubAllGlobals());
-
-  it('hits /v0/campaigns/{id} with a GET', async () => {
-    const fetchMock = mockFetch();
-    await api.getCampaign('cccccccc-1111-1111-1111-111111111111');
-    const url = fetchMock.mock.calls.at(-1)?.[0] as string;
-    expect(url).toBe('/v0/campaigns/cccccccc-1111-1111-1111-111111111111');
-  });
-});
-
 describe('api.listAttention (E40.1 / #1713)', () => {
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
@@ -320,7 +308,7 @@ describe('api decision write surfaces (E40.2 / #1717)', () => {
     const fetchMock = okFetch();
     await api.deferConcern('concern-4', {
       judgement: 'defect_pre_existing',
-      parent_epic: '#1196',
+      parent_epic: '#12',
       note: 'later',
     });
     expect(fetchMock.mock.calls[0][0]).toBe('/v0/concerns/concern-4/defer');
@@ -328,7 +316,7 @@ describe('api decision write surfaces (E40.2 / #1717)', () => {
     expect(init.method).toBe('POST');
     expect(JSON.parse(String(init.body))).toEqual({
       judgement: 'defect_pre_existing',
-      parent_epic: '#1196',
+      parent_epic: '#12',
       note: 'later',
     });
   });
@@ -507,12 +495,6 @@ describe('repo dashboard rollups (E40.3 / #1714)', () => {
     const fetchMock = mockFetch();
     await api.getRepoHealth('a/b', 'c d?');
     expect(fetchMock.mock.calls[0][0]).toBe('/v0/repos/a%2Fb/c%20d%3F/health');
-  });
-
-  it('getHealth hits /healthz', async () => {
-    const fetchMock = mockFetch();
-    await api.getHealth();
-    expect(fetchMock.mock.calls[0][0]).toBe('/healthz');
   });
 });
 

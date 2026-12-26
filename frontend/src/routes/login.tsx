@@ -26,7 +26,7 @@ export function Login() {
           You need a GitHub account that has been given access here.
           {next && ' After you sign in, the page you were opening comes back.'}
         </p>
-        <Button asChild variant="primary" size="touch">
+        <Button asChild variant="primary">
           <a href={next ? `${start}?next=${encodeURIComponent(next)}` : start}>
             <GithubIcon className="size-4" aria-hidden />
             <span>Continue with GitHub</span>

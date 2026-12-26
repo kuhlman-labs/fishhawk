@@ -73,7 +73,6 @@ export function ClarificationDecision({ item }: { item: AttentionItem }) {
               {q.recommended_default && (
                 <Button
                   variant="secondary"
-                  size="touch"
                   disabled={submitting}
                   onClick={() =>
                     setAnswers((prev) => ({ ...prev, [q.id]: q.recommended_default ?? '' }))
@@ -96,7 +95,6 @@ export function ClarificationDecision({ item }: { item: AttentionItem }) {
           >
             <Button
               variant="primary"
-              size="touch"
               data-decision-verb={verb}
               disabled={submitting || !complete}
               onClick={() => complete && submit()}

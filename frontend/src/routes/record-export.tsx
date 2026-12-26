@@ -197,7 +197,7 @@ export function RecordExport() {
             </p>
           )}
           <div className="flex flex-wrap items-center gap-3">
-            <Button type="submit" variant="primary" size="touch" disabled={busy || backwards}>
+            <Button type="submit" variant="primary" disabled={busy || backwards}>
               Download
             </Button>
             <span role="status" className="text-small text-muted">
@@ -228,7 +228,6 @@ export function RecordExport() {
         {saved && !saved.complete && saved.nextCursor && (
           <Button
             variant="secondary"
-            size="touch"
             disabled={busy}
             onClick={() =>
               void download({

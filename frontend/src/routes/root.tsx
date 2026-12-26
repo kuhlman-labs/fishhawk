@@ -61,7 +61,7 @@ export function Root() {
               </p>
             )}
             <ThemePicker />
-            <Button variant="secondary" size="touch" className="w-full" onClick={handleSignOut}>
+            <Button variant="secondary" className="w-full" onClick={handleSignOut}>
               Sign out
             </Button>
           </div>

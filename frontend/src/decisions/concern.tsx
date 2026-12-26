@@ -215,7 +215,6 @@ function OwnAnswer({ item, concernId }: { item: AttentionItem; concernId: string
           <Answers submitting={submitting} hint={hint}>
             <Button
               variant="primary"
-              size="touch"
               data-decision-verb={waive}
               disabled={submitting || !ready}
               onClick={submitWaive}
@@ -224,7 +223,6 @@ function OwnAnswer({ item, concernId }: { item: AttentionItem; concernId: string
             </Button>
             <Button
               variant="secondary"
-              size="touch"
               data-decision-verb={defer}
               disabled={submitting || !ready || (deferring && !epic.trim())}
               onClick={submitDefer}
@@ -300,7 +298,6 @@ function ProposedWaive({
           >
             <Button
               variant="primary"
-              size="touch"
               disabled={submitting || !ready}
               onClick={() =>
                 ready &&
@@ -314,7 +311,6 @@ function ProposedWaive({
             </Button>
             <Button
               variant="secondary"
-              size="touch"
               disabled={submitting || !ready}
               onClick={() =>
                 ready && send(() => api.rejectWaiveProposal(concernId, body()), onRejected)

@@ -112,7 +112,6 @@ export function AcceptanceDecision({ item }: { item: AttentionItem }) {
           >
             <Button
               variant="primary"
-              size="touch"
               data-decision-verb={accept}
               disabled={submitting || !ready}
               onClick={() =>

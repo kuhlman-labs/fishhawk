@@ -25,7 +25,7 @@ export function AgentLog({ stageId }: { stageId: string }) {
   const [open, setOpen] = useState(false);
   if (open) return <LoadedLog stageId={stageId} />;
   return (
-    <Button variant="secondary" size="touch" onClick={() => setOpen(true)}>
+    <Button variant="secondary" onClick={() => setOpen(true)}>
       Show the agent&apos;s log
     </Button>
   );

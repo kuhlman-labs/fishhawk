@@ -223,7 +223,6 @@ function OneLimit({ id, ...repository }: Repository & { id: string }) {
             {!confirmed && (
               <Button
                 variant="primary"
-                size="touch"
                 data-delegation-verb="confirm"
                 disabled={submitting}
                 onClick={() => confirm(workflow)}
@@ -233,7 +232,6 @@ function OneLimit({ id, ...repository }: Repository & { id: string }) {
             )}
             <Button
               variant={confirmed ? 'primary' : 'secondary'}
-              size="touch"
               disabled={submitting}
               onClick={() => setLowering(true)}
             >

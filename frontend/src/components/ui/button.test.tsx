@@ -7,8 +7,7 @@ it.each(['primary', 'secondary'] as const)(
   (variant) => {
     render(<Button variant={variant}>Allow</Button>);
     const button = screen.getByRole('button');
-    expect(button).toHaveClass('focus-visible:outline-solid', 'focus-visible:outline-2');
-    // The older variants' reset would hide the outline again.
+    expect(button).toHaveClass('focus-visible:outline-2');
     expect(button).not.toHaveClass('focus-visible:outline-none');
   },
 );

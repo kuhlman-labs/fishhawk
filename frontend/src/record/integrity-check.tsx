@@ -125,11 +125,11 @@ export function IntegrityCheck({ repo }: { repo?: string }) {
       </div>
       <div className="flex flex-wrap items-center gap-3">
         {canContinue && (
-          <Button variant="secondary" size="touch" disabled={busy} onClick={() => void run(check)}>
+          <Button variant="secondary" disabled={busy} onClick={() => void run(check)}>
             Check older work
           </Button>
         )}
-        <Button variant="secondary" size="touch" disabled={busy} onClick={() => void run(null)}>
+        <Button variant="secondary" disabled={busy} onClick={() => void run(null)}>
           {check || error ? 'Check again' : 'Check for tampering'}
         </Button>
         <span role="status" className="text-small text-muted">

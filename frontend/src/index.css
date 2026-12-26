@@ -1,23 +1,6 @@
 @import 'tailwindcss';
 
 /*
- * `dark:` follows the operating system unless the person picked a theme, in
- * which case `data-theme` on <html> decides (see src/lib/theme.ts). Screens
- * built to the style guide don't need `dark:`, because the color roles below
- * switch by themselves. Older screens still use it.
- */
-@custom-variant dark {
-  @media (prefers-color-scheme: dark) {
-    &:where(:not([data-theme='light'], [data-theme='light'] *)) {
-      @slot;
-    }
-  }
-  &:where([data-theme='dark'], [data-theme='dark'] *) {
-    @slot;
-  }
-}
-
-/*
  * Design tokens. STYLE_GUIDE.md owns these values and says when to use each
  * role; src/theme-tokens.test.ts fails if the two disagree. `static` emits
  * every token even before a screen uses it.
