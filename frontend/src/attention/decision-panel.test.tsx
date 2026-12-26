@@ -482,34 +482,6 @@ describe('DecisionPanel — happy paths (one per kind)', () => {
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
 
-  it('scope_amendment: Approve POSTs the decision and resolves the item', async () => {
-    const item = itemOf('scope_amendment');
-    const fetchMock = stubFetch((url) => ({ status: 200, body: { id: url } }));
-    const { onResolved } = renderPanel(item);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
-
-    await waitFor(() => expect(onResolved).toHaveBeenCalledTimes(1));
-    const calls = postCalls(fetchMock);
-    expect(calls).toHaveLength(1);
-    expect(String(calls[0][0])).toBe(
-      `/v0/runs/${item.run_id}/scope-amendments/${item.amendment_id}/decision`,
-    );
-    expect(bodyOf(calls[0])).toEqual({ decision: 'approve' });
-  });
-
-  it('scope_amendment: Deny POSTs decision:deny with the optional reason', async () => {
-    const item = itemOf('scope_amendment');
-    const fetchMock = stubFetch(() => ({ status: 200, body: {} }));
-    renderPanel(item);
-
-    fireEvent.change(screen.getByLabelText(/decision reason/i), { target: { value: 'no' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Deny' }));
-
-    await waitFor(() => expect(postCalls(fetchMock)).toHaveLength(1));
-    expect(bodyOf(postCalls(fetchMock)[0])).toEqual({ decision: 'deny', reason: 'no' });
-  });
-
   it('split_verdict: Waive POSTs the reason to the waive URL and resolves', async () => {
     const item = itemOf('split_verdict');
     const fetchMock = stubFetch(() => ({ status: 200, body: {} }));
@@ -582,12 +554,8 @@ describe('DecisionPanel — precise verb equality (both directions)', () => {
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
 
-  const KINDS: AttentionItemKind[] = [
-    'scope_amendment',
-    'acceptance_disposition',
-    'split_verdict',
-    'paged_concern',
-  ];
+  // scope_amendment has its own screen: see src/decisions/decision-route.test.tsx.
+  const KINDS: AttentionItemKind[] = ['acceptance_disposition', 'split_verdict', 'paged_concern'];
 
   it.each(KINDS)('%s renders exactly DECISION_VERBS[kind] as its submit verbs', (kind) => {
     stubFetch(() => ({ status: 200, body: {} }));
@@ -793,15 +761,6 @@ describe('DecisionPanel — failure modes leave the item (onResolved not called)
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
 
-  it('F1: scope_amendment 409 amendment_already_decided surfaces the error, no resolve', async () => {
-    stubFetch(() => ({ status: 409, body: { error: 'amendment_already_decided' } }));
-    const { onResolved } = renderPanel(itemOf('scope_amendment'));
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
-    await screen.findByRole('alert');
-    expect(screen.getByRole('alert')).toHaveTextContent(/409 · amendment_already_decided/);
-    expect(onResolved).not.toHaveBeenCalled();
-  });
-
   it('F2: concern waive 422 concern_waive_conflict surfaces the error, no resolve', async () => {
     stubFetch(() => ({ status: 422, body: { error: 'concern_waive_conflict' } }));
     const { onResolved } = renderPanel(itemOf('split_verdict'));
@@ -855,16 +814,6 @@ describe('DecisionPanel — failure modes leave the item (onResolved not called)
 describe('DecisionPanel — fail-closed missing id (F6 / C5)', () => {
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
-
-  it('scope_amendment with amendment_id absent renders a refusal, no button, zero fetches', () => {
-    const item = itemOf('scope_amendment');
-    delete item.amendment_id;
-    const fetchMock = stubFetch(() => ({ status: 200, body: {} }));
-    renderPanel(item);
-    expect(screen.getByRole('note')).toHaveTextContent(/missing its run or amendment id/i);
-    expect(screen.queryByRole('button')).not.toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
 
   it('concern with concern_id absent renders a refusal, no button, zero fetches', () => {
     const item = itemOf('split_verdict');

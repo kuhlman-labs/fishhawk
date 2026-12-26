@@ -5,6 +5,7 @@ import type { AttentionContext, AttentionItem, AttentionItemKind } from '@/api/t
 import { cn } from '@/lib/cn';
 import { DECISION_VERBS } from './decision-verbs';
 import { DecisionPanel } from './decision-panel';
+import { decisionPath } from '@/decisions/decision-path';
 
 /*
  * One attention-queue card (E40.1 / #1713; decision write-surface E40.2 /
@@ -285,6 +286,8 @@ export function AttentionItemCard({
   // has no DECISION_VERBS entry — it stays read-only.
   const decidable = (DECISION_VERBS[item.kind] ?? []).length > 0;
 
+  const ownScreen = item.kind === 'scope_amendment';
+
   return (
     <article
       aria-label={`${ATTENTION_KIND_LABELS[item.kind] ?? item.kind}: ${item.title}`}
@@ -315,7 +318,12 @@ export function AttentionItemCard({
         <KindContext item={item} />
       </dl>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        {decidable && (
+        {ownScreen && (
+          <Button variant="outline" size="sm" asChild>
+            <Link to={decisionPath(item.id)}>Decide</Link>
+          </Button>
+        )}
+        {decidable && !ownScreen && (
           <Button variant="outline" size="sm" onClick={() => setExpanded((v) => !v)}>
             {expanded ? 'Hide' : 'Decide'}
           </Button>
@@ -324,7 +332,7 @@ export function AttentionItemCard({
           to={item.detail_path}
           className="inline-block text-sm text-neutral-900 underline underline-offset-2 dark:text-neutral-100"
         >
-          Open to decide →
+          {ownScreen ? 'Open the work' : 'Open to decide →'}
         </Link>
       </div>
       {decidable && expanded && (

@@ -9,12 +9,15 @@ import type { AttentionItemKind } from '@/api/types';
  * nothing beyond it), and `isDrivePlaneVerb` proves no declared verb is a
  * re-execution verb. Adding a drive-plane verb here goes red.
  *
+ * scope_amendment is decided on its own screen (src/decisions/), whose test
+ * holds this record to account the same way.
+ *
  * attend_human_led_campaign maps to [] — it is work for a human to lead,
  * not a decision to submit, and has no decision endpoint.
  */
 export const DECISION_VERBS: Record<AttentionItemKind, readonly string[]> = {
   plan_gate: ['Approve', 'Reject'],
-  scope_amendment: ['Approve', 'Deny'],
+  scope_amendment: ['Allow', 'Deny'],
   acceptance_disposition: ['Record arbitration'],
   split_verdict: ['Waive', 'Defer'],
   paged_concern: ['Waive', 'Defer'],

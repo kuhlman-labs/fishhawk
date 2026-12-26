@@ -39,6 +39,11 @@ changes don't pay the install/test cost.
 - `src/run-narrative/` — the run-detail evidence narrative's data layer
   (#1715): pure derivations (`narrative.ts`) and the composed loader
   (`use-run-narrative.ts`). See "Run-detail evidence narrative" below.
+- `src/decisions/` — one screen per decision at `/decisions/:itemId`, built to
+  the style guide. File requests (`scope_amendment`) are here; the other kinds
+  still expand inside their queue card. There is no single-item endpoint, so
+  the route reads the queue and never treats an item missing from an incomplete
+  list as answered.
 - `src/attention/` — the attention-queue item card
   (`attention-item.tsx`), one per-kind context renderer, plus the
   decision write surface (`decision-verbs.ts`, `decision-form.tsx`,
@@ -192,7 +197,7 @@ change — every write rides an EXISTING route through the shared `api` client
 | Kind                             | Verbs              | Endpoint                                                       |
 | -------------------------------- | ------------------ | -------------------------------------------------------------- |
 | `plan_gate`                      | Approve / Reject   | `POST /v0/stages/{id}/approvals` (reuses `ApprovalPanel`)      |
-| `scope_amendment`                | Approve / Deny     | `POST /v0/runs/{run}/scope-amendments/{id}/decision`           |
+| `scope_amendment` (own screen)   | Allow / Deny       | `POST /v0/runs/{run}/scope-amendments/{id}/decision`           |
 | `split_verdict`, `paged_concern` | Waive / Defer      | `POST /v0/concerns/{id}/waive`, `POST /v0/concerns/{id}/defer` |
 | `acceptance_disposition`         | Record arbitration | `POST /v0/runs/{run}/acceptance-arbitration`                   |
 | `attend_human_led_campaign`      | —                  | no decision endpoint; no submit control                        |

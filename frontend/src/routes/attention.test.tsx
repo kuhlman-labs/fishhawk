@@ -5,6 +5,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router';
 import { Attention, ATTENTION_EMPTY_TEXT, ATTENTION_INCOMPLETE_TEXT } from './attention';
 import { api } from '@/api/client';
+import { decisionPath } from '@/decisions/decision-path';
 import { isDrivePlaneVerb } from '@/attention/decision-verbs';
 import type { AttentionItem, AttentionList } from '@/api/types';
 
@@ -179,11 +180,12 @@ describe('<Attention>', () => {
     ]);
     expect(cards).toHaveLength(11);
 
-    // Every card links to exactly its item's server-emitted detail_path.
+    // Every card links to its item's server-emitted detail_path, and a file
+    // request also to its own decision screen.
     golden.items.forEach((item, i) => {
       const links = within(cards[i]).getAllByRole('link');
-      expect(links).toHaveLength(1);
-      expect(links[0]).toHaveAttribute('href', item.detail_path);
+      const own = item.kind === 'scope_amendment' ? [decisionPath(item.id)] : [];
+      expect(links.map((l) => l.getAttribute('href'))).toEqual([...own, item.detail_path]);
     });
 
     // Each kind's one-screen context prose reaches the page.
@@ -237,8 +239,8 @@ describe('<Attention>', () => {
   });
 
   describe('decision write surface (E40.2 / #1717)', () => {
-    function scopeItem(over: Partial<AttentionItem>): AttentionItem {
-      const base = golden.items.find((i) => i.kind === 'scope_amendment')!;
+    function concernItem(over: Partial<AttentionItem>): AttentionItem {
+      const base = golden.items.find((i) => i.kind === 'split_verdict')!;
       return structuredClone({ ...base, ...over });
     }
 
@@ -261,24 +263,28 @@ describe('<Attention>', () => {
     }
 
     it('submitting one of two same-kind items removes ONLY it, with no refetch', async () => {
-      const a = scopeItem({ id: 'id-a', amendment_id: 'am-a', title: 'Amendment A' });
-      const b = scopeItem({ id: 'id-b', amendment_id: 'am-b', title: 'Amendment B' });
+      const a = concernItem({ id: 'id-a', concern_id: 'c-a', title: 'Concern A' });
+      const b = concernItem({ id: 'id-b', concern_id: 'c-b', title: 'Concern B' });
       const listSpy = vi.spyOn(api, 'listAttention').mockResolvedValue(list({ items: [a, b] }));
       const fetchMock = stubDecision(() => ({ status: 200, body: {} }));
       renderPage();
 
-      await screen.findByText('Amendment A');
-      const cardA = cardOf('Amendment A');
+      await screen.findByText('Concern A');
+      const cardA = cardOf('Concern A');
       fireEvent.click(within(cardA).getByRole('button', { name: /^decide$/i }));
-      fireEvent.click(within(cardA).getByRole('button', { name: 'Approve' }));
+      fireEvent.change(within(cardA).getByLabelText('Judgement'), {
+        target: { value: 'no_defect' },
+      });
+      fireEvent.change(within(cardA).getByLabelText('Waive reason'), { target: { value: 'ok' } });
+      fireEvent.click(within(cardA).getByRole('button', { name: 'Waive' }));
 
-      await waitFor(() => expect(screen.queryByText('Amendment A')).not.toBeInTheDocument());
+      await waitFor(() => expect(screen.queryByText('Concern A')).not.toBeInTheDocument());
       // The sibling with the same kind but a different id is untouched.
-      expect(screen.getByText('Amendment B')).toBeInTheDocument();
+      expect(screen.getByText('Concern B')).toBeInTheDocument();
       // Exactly one POST landed, and the queue was NOT refetched or reloaded.
       const posts = fetchMock.mock.calls.filter(([, i]) => (i as RequestInit)?.method === 'POST');
       expect(posts).toHaveLength(1);
-      expect(String(posts[0][0])).toBe('/v0/runs/' + a.run_id + '/scope-amendments/am-a/decision');
+      expect(String(posts[0][0])).toBe('/v0/concerns/c-a/waive');
       expect(listSpy).toHaveBeenCalledTimes(1);
     });
 
