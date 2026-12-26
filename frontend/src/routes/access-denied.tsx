@@ -1,6 +1,6 @@
-import { useNavigate, useSearchParams } from 'react-router';
-import { useAuth } from '@/auth/use-auth';
+import { useSearchParams } from 'react-router';
 import { QuietFrame } from '@/components/quiet-frame';
+import { STILL_SIGNED_IN, useSignOut } from '@/auth/use-sign-out';
 import { Button } from '@/components/ui/button';
 import { PageTitle } from '@/components/ui/page-title';
 
@@ -30,18 +30,13 @@ const REASONS = {
 };
 
 export function AccessDenied() {
-  const { signOut } = useAuth();
-  const navigate = useNavigate();
   const reason = useSearchParams()[0].get('reason');
   const { why, remedy } =
     reason === 'no_membership_resolver' || reason === 'no_admitting_account'
       ? REASONS[reason]
       : REASONS.unknown;
 
-  async function handleSignOut() {
-    await signOut();
-    navigate('/login', { replace: true });
-  }
+  const { leave, failed } = useSignOut();
 
   return (
     <QuietFrame>
@@ -51,9 +46,10 @@ export function AccessDenied() {
           <p>{why}</p>
           <p>{remedy}</p>
         </div>
-        <Button variant="primary" onClick={handleSignOut}>
+        <Button variant="primary" onClick={() => void leave()}>
           Sign out
         </Button>
+        {failed && <p role="alert">{STILL_SIGNED_IN}</p>}
       </div>
     </QuietFrame>
   );

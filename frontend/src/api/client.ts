@@ -226,6 +226,10 @@ async function exportFetch(path: string, selection: ExportSelection, accept: str
 }
 
 export const api = {
+  signOut(): Promise<void> {
+    return request('/v0/auth/logout', { method: 'POST' });
+  },
+
   listRuns(params?: {
     limit?: number;
     cursor?: string;
@@ -406,14 +410,7 @@ export const api = {
       headers: { Accept: 'application/x-ndjson' },
     });
     if (!res.ok) {
-      let body: ApiError | null = null;
-      try {
-        body = (await res.json()) as ApiError;
-      } catch {
-        // Non-JSON error body. Fine.
-      }
-      const msg = body?.message ?? body?.error ?? `request failed: ${res.status}`;
-      throw new ApiClientError(res.status, body, msg);
+      throw await responseError(res);
     }
     return res;
   },

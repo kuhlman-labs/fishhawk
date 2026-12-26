@@ -180,7 +180,7 @@ built to the [style guide](STYLE_GUIDE.md). The queue holds no forms.
 | `scope_amendment`                | Allow / Deny     | `POST /v0/runs/{run}/scope-amendments/{id}/decision`       |
 | `split_verdict`, `paged_concern` | Waive / Defer    | `POST /v0/concerns/{id}/waive`, `/defer`                   |
 | a suggested waive on a concern   | Accept / Reject  | `POST /v0/concerns/{id}/waive-proposal/confirm`, `/reject` |
-| `acceptance_disposition`         | Accept           | `POST /v0/runs/{run}/acceptance-arbitration`               |
+| `acceptance_disposition`         | none             | the server refuses this answer from a browser session      |
 | `attend_human_led_campaign`      | none             | no endpoint                                                |
 
 - **`DECISION_VERBS` is the only source of answers.** Tests check that each
@@ -189,6 +189,11 @@ built to the [style guide](STYLE_GUIDE.md). The queue holds no forms.
 - **Confirm only a recorded answer.** `useAnswer` returns to the queue after the
   server accepts. If the connection fails, the screen says the outcome is
   unknown and offers no second answer.
+- **Never call an answer unrecorded on a guess.** After a server error or a lost
+  race the answer may be stored, so the screen says that it couldn't confirm it.
+- **Answer only what was read.** The plan and incomplete-change screens read the
+  current version again before they send, and refuse if it changed. A small gap
+  remains until the server checks it (#6529).
 - **Report what the server did.** An approval that leaves the plan waiting says
   that it still needs more. A repeat submission reports the earlier answer.
 - **Fail closed.** A missing id, an unreadable plan or an unknown kind gets no
@@ -218,7 +223,9 @@ Shared parts live in `src/work/`. The rules they keep:
   GitHub check without a result and a rules check without a recorded pass are all
   named as such. `steps.ts` never drops a step it doesn't know.
 - **The newest attempt speaks for a step** (`newestStages`). Review and
-  acceptance are one step, "Check", and a failure in either wins.
+  acceptance are one step, "Check", and a failure in either wins. The acceptance stage ends as `succeeded` even when
+  its checks failed, so its label comes from the recorded result
+  (`src/work/acceptance-result.ts`).
 - **Agent logs load on request**, with failed tool calls open.
   `src/implement/transcript-bundle.ts` splits the stream and
   `transcript-event.ts` adapts one agent's format. The server sends the redacted

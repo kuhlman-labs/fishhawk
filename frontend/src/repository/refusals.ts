@@ -43,7 +43,6 @@ export const LIMITS_REFUSED: Refusals = {
   delegation_nothing_proposed: 'This would change nothing.',
   work_item_invalid:
     "The issue doesn't fit this repository's rules for issues. Check the details for the issue.",
-  work_item_filing_failed: "The issue couldn't be filed.",
   repo_forbidden: "You don't have access to this repository.",
   insufficient_scope: "Your sign-in doesn't allow this.",
 };

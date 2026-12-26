@@ -29,6 +29,8 @@ export interface Run {
    * its follow-up (#216).
    */
   parent_run_id?: string | null;
+  /** The run whose plan was split to make this one. */
+  decomposed_from?: string | null;
   /**
    * Set when the implement stage produced a pull_request artifact
    * (#216). The threaded-runs view groups by this column to render
@@ -437,6 +439,8 @@ export interface CampaignRollup {
   paused: string[];
   /** Items whose plan an approver rejected (#5379); never folded into failed. */
   replanning: string[];
+  /** Items only a person may do. */
+  human_led?: string[];
 }
 
 export interface CampaignNextAction {

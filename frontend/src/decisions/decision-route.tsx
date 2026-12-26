@@ -16,6 +16,14 @@ import { StageApprovalDecision } from './stage-approval';
 // The server's maximum, so a decision isn't reported missing because it ranks low.
 const LIST_LIMIT = 500;
 
+/** Gaps in campaigns, or in work that isn't on the list. Neither is about a listed decision. */
+const ELSEWHERE = new Set([
+  'gate_view_budget_exhausted',
+  'campaign_read_failed',
+  'campaign_scan_truncated',
+  'campaign_items_unreadable',
+]);
+
 function Message({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="space-y-4">
@@ -31,7 +39,7 @@ function Message({ title, children }: { title: string; children: ReactNode }) {
 }
 
 /** The server owns the list of kinds, so an unknown one must not look decidable. */
-function DecisionScreen({ item }: { item: AttentionItem }) {
+function DecisionScreen({ item, incomplete }: { item: AttentionItem; incomplete: boolean }) {
   switch (item.kind) {
     case 'scope_amendment':
       return <FileRequestDecision item={item} />;
@@ -48,7 +56,7 @@ function DecisionScreen({ item }: { item: AttentionItem }) {
     case 'review_gate':
       return <StageApprovalDecision item={item} />;
     case 'plan_gate':
-      return <PlanDecision item={item} />;
+      return <PlanDecision item={item} incomplete={incomplete} />;
     default:
       return (
         <Message title="This can't be answered here">
@@ -95,16 +103,23 @@ export function DecisionRoute() {
       </Message>
     );
   }
+  // The server names the work a gap belongs to. One without a name could be about this,
+  // unless its reason is about something else.
+  const incomplete = state.data.degraded.some((d) =>
+    d.run_id ? d.run_id === item.run_id : !ELSEWHERE.has(d.reason),
+  );
   return (
     <>
       {(state.data.truncated || state.data.degraded.length > 0) && (
         <div className="mb-6">
           <Notice tone="warning">
-            Part of the list didn&apos;t load. This decision is current, but others may be missing.
+            {incomplete
+              ? "Fishhawk couldn't read everything about this decision, so what you see here may leave something out."
+              : "Part of the list didn't load. This decision is current, but others may be missing."}
           </Notice>
         </div>
       )}
-      <DecisionScreen key={item.id} item={item} />
+      <DecisionScreen key={item.id} item={item} incomplete={incomplete} />
     </>
   );
 }

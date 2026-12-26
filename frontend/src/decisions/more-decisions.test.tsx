@@ -186,6 +186,23 @@ describe('a deploy or a finished change', () => {
   });
 });
 
+describe('a review step', () => {
+  const change = { '/v0/stages/s1': { id: 's1', state: 'awaiting_approval' } };
+
+  it('is answered here when the server says so, and says what was checked', async () => {
+    const { sent } = open(item('review_gate', { stage_kind: 'review', answered_on: 'fishhawk' }), {
+      ...change,
+      '/v0/stages/s1/approvals': { id: 's1', state: 'succeeded' },
+    });
+    expect(await title()).toBe('Approve this change?');
+    expect(screen.getByRole('button', { name: 'Approve change' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('What did you check?'), { target: { value: 'All.' } });
+    press('Approve change');
+    await screen.findByText(/^Approved the change/);
+    expect(sent().body).toEqual({ decision: 'approve', comment: 'All.' });
+  });
+});
+
 describe('every new screen', () => {
   it.each([
     item('clarification', { questions }),

@@ -10,23 +10,50 @@ export interface Failure {
   code?: string;
 }
 
+/** Thrown before sending, when what the person read is no longer what waits. */
+export class OutdatedError extends Error {}
+
+/** Runs a check before sending. When it fails, nothing was sent, so say that. */
+export async function beforeSending<T>(check: () => Promise<T>): Promise<T> {
+  try {
+    return await check();
+  } catch (error) {
+    throw new NotSentError('', { cause: error });
+  }
+}
+
+class NotSentError extends Error {}
+
 /** What a server refusal means, by error code. */
 export type Refusals = Record<string, string>;
 
+const UNCONFIRMED =
+  "Couldn't confirm that your answer was recorded. Reload the page to see whether this is still waiting.";
+
+const UNFILED =
+  "Couldn't confirm that the issue was filed. Look for it on GitHub. If it isn't there, reload the page and try again.";
+
 function describeFailure(error: unknown, final: Refusals, retryable: Refusals): Failure {
-  if (!(error instanceof ApiClientError)) {
-    // The request may have reached the server before the connection failed.
+  if (error instanceof OutdatedError) {
+    return { message: `${error.message} Your answer was not sent.`, canAnswer: false };
+  }
+  if (error instanceof NotSentError) {
     return {
       message:
-        "Couldn't confirm that your answer was recorded. Reload the page to see whether this is still waiting.",
-      canAnswer: false,
+        "Couldn't check that this is still what waits for you, so your answer was not sent. Try again.",
+      canAnswer: true,
     };
   }
+  if (!(error instanceof ApiClientError)) {
+    // The request may have reached the server before the connection failed.
+    return { message: UNCONFIRMED, canAnswer: false };
+  }
   const code = error.body?.error;
-  const filed = error.body?.details?.filed_ref;
+  const details = error.body?.details;
+  const filed = details?.filed_ref ?? details?.filed_issue;
   if (typeof filed === 'string' && filed) {
     return {
-      message: `An issue was filed (${filed}), but Fishhawk couldn't record it as your request. Use that issue instead of sending this again.`,
+      message: `An issue was filed (${filed}), but Fishhawk couldn't record your answer with it. Use that issue instead of sending this again.`,
       canAnswer: false,
       code,
     };
@@ -36,6 +63,15 @@ function describeFailure(error: unknown, final: Refusals, retryable: Refusals): 
   }
   if (code && Object.hasOwn(retryable, code)) {
     return { message: `${retryable[code]} Your answer was not recorded.`, canAnswer: true, code };
+  }
+  // The same code covers a refusal by GitHub and an answer that got lost on the way.
+  if (code === 'work_item_filing_failed') return { message: UNFILED, canAnswer: false, code };
+  // An approval is stored before the step moves on, so either of these can follow
+  // a recorded answer. These codes mean that nothing was stored.
+  const nothingStored = code?.endsWith('_unconfigured');
+  const lostRace = code === 'invalid_state_transition';
+  if (lostRace || (error.status >= 500 && !nothingStored)) {
+    return { message: UNCONFIRMED, canAnswer: false, code };
   }
   return {
     message: `Your answer was not recorded. ${error.body?.message ?? 'The server gave no reason.'}`,

@@ -166,6 +166,7 @@ function resetFixture() {
         'st-acc',
       ),
     ],
+    acceptance_verdict_unshipped: [],
     approval_submitted: [
       entry(
         'approval_submitted',
@@ -376,6 +377,46 @@ describe('loadRunNarrative — per-section degrade', () => {
       expect.objectContaining({ kind: 'absent', message: 'staged scope not yet evaluated' }),
     ]);
     expect(n.sections.diff.model).toMatchObject({ declared: ['a.ts', 'b.ts'], staged: null });
+  });
+
+  it('keeps the built files when a later step reports none', async () => {
+    const [built] = audit.policy_evaluated;
+    Object.assign(built.payload as object, { stage_type: 'implement' });
+    audit.policy_evaluated.push(
+      entry('policy_evaluated', { stage_type: 'acceptance', diff: [] }, 'st-acc'),
+    );
+    const narrative = await loadRunNarrative(RUN);
+    expect(narrative.sections.diff.notes).toEqual([]);
+    expect(JSON.stringify(narrative.sections.diff.model)).toContain('z.ts');
+  });
+
+  it('marks a result from before a round that is running or never reported', async () => {
+    const earlier = async () => (await loadRunNarrative(RUN)).sections.acceptance.model?.earlier;
+    expect(await earlier()).toBeUndefined();
+    audit.acceptance_verdict_unshipped = [entry('acceptance_verdict_unshipped', {}, 'st-acc')];
+    expect(await earlier()).toBe('no_new_result');
+    m.listRunStages.mockResolvedValue({
+      items: stages.map((s) => (s.id === 'st-acc' ? { ...s, state: 'running' } : s)),
+    });
+    expect(await earlier()).toBe('running_again');
+  });
+
+  it('reads a plan with nothing to check without a warning', async () => {
+    audit.acceptance_outcome_recorded = [
+      entry('acceptance_outcome_recorded', { verdict: 'not_validated' }, 'st-acc'),
+    ];
+    const { model, notes } = (await loadRunNarrative(RUN)).sections.acceptance;
+    expect(notes).toEqual([]);
+    expect(model?.outcome?.verdict).toBe('not_validated');
+  });
+
+  it('never hides one stage that failed behind another that passed', async () => {
+    const failed = { ...audit.acceptance_outcome_recorded[0], id: 'e0', sequence: 0 };
+    failed.stage_id = 'st-acc-1';
+    failed.payload = { ...(failed.payload as object), verdict: 'failed' };
+    audit.acceptance_outcome_recorded.push(failed);
+    const { model } = (await loadRunNarrative(RUN)).sections.acceptance;
+    expect(model?.outcome?.verdict).toBe('failed');
   });
 
   it('an undecodable policy_evaluated payload → staged scope unreadable', async () => {

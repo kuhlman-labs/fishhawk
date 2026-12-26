@@ -216,7 +216,7 @@ describe('answers', () => {
   it.each([
     ['accept', { pending_offer: OFFER }, 'someone is now captain. Earlier confirmations'],
     ['withdraw', { pending_offer: OFFER }, 'Withdrew the offer. The captain has not changed.'],
-    ['relinquish', {}, 'Stepped down. Nobody is captain of acme/app now. Earlier confirmations'],
+    ['relinquish', {}, 'Stepped down. Nobody is captain of acme/app now.'],
     ['claim', { captain: null }, 'someone is now captain. Earlier confirmations'],
   ])('%s sends only the repository, then confirms it', async (name, over, message) => {
     const s = stub({ captain: { body: record(over) } });

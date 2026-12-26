@@ -1,6 +1,7 @@
-import { Link, NavLink, Outlet, useNavigate } from 'react-router';
+import { Link, NavLink, Outlet } from 'react-router';
 import { useAuth } from '@/auth/use-auth';
 import { ThemePicker } from '@/components/theme-picker';
+import { STILL_SIGNED_IN, useSignOut } from '@/auth/use-sign-out';
 import { Button } from '@/components/ui/button';
 
 const FOCUS =
@@ -13,13 +14,9 @@ const NAV = [
 ];
 
 export function Root() {
-  const { user, signOut } = useAuth();
-  const navigate = useNavigate();
+  const { user } = useAuth();
 
-  async function handleSignOut() {
-    await signOut();
-    navigate('/login', { replace: true });
-  }
+  const { leave, failed } = useSignOut();
 
   return (
     <div className="bg-page text-body text-ink min-h-full font-sans">
@@ -61,9 +58,10 @@ export function Root() {
               </p>
             )}
             <ThemePicker />
-            <Button variant="secondary" className="w-full" onClick={handleSignOut}>
+            <Button variant="secondary" className="w-full" onClick={() => void leave()}>
               Sign out
             </Button>
+            {failed && <p role="alert">{STILL_SIGNED_IN}</p>}
           </div>
         </details>
       </header>

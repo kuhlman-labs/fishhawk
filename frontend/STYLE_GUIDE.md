@@ -322,7 +322,7 @@ Use these labels everywhere. The API value appears only in raw data.
 | `scope_completeness`        | Accept an incomplete change for "_title_"?              | What the server allows: accept it, allow the files, or reject it                  |
 | `deploy_approval`           | Deploy "_title_"?                                       | Approve deploy, Reject deploy                                                     |
 | `review_gate`               | Approve the change for "_title_"?                       | Approve change, Reject change. None when GitHub decides: link to the pull request |
-| `acceptance_disposition`    | Accept "_title_" with _number_ failed checks?           | What the server allows                                                            |
+| `acceptance_disposition`    | Accept "_title_" with _number_ failed checks?           | None in the browser. Say what failed and where it is answered                     |
 | `split_verdict`             | Waive the concern about "_title_"?                      | Waive concern, Defer to a follow-up                                               |
 | `paged_concern`             | Waive the concern about "_title_"?                      | Waive concern, Defer to a follow-up                                               |
 | `attend_human_led_campaign` | "_title_" needs someone to lead it                      | None. Link to the campaign                                                        |

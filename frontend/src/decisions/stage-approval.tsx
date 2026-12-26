@@ -20,7 +20,8 @@ export function StageApprovalDecision({ item }: { item: AttentionItem }) {
     );
   }
   // GitHub holds the approval of a pull request, so there is no answer to record here.
-  if (item.kind === 'review_gate' && item.context.stage_kind !== 'implement') {
+  const { answered_on: where, stage_kind: step } = item.context;
+  if (item.kind === 'review_gate' && (where ? where === 'github' : step !== 'implement')) {
     return <OnGithub item={item} runId={item.run_id} />;
   }
   return <Loaded item={item} stageId={item.stage_id} runId={item.run_id} />;
@@ -32,8 +33,8 @@ function OnGithub({ item, runId }: { item: AttentionItem; runId: string }) {
     <article className="space-y-6">
       <Question title="Review this change on GitHub" item={item}>
         <p>
-          &ldquo;{item.title}&rdquo; is finished, and reviewers left no open concerns. It is
-          approved and merged on GitHub, not here.
+          &ldquo;{item.title}&rdquo; is finished, and no concern is open. It is approved and merged
+          on GitHub, not here.
         </p>
       </Question>
       {url ? (
@@ -93,6 +94,8 @@ function Approval({
   const [earlier, setEarlier] = useState<string | null>(null);
   const { submitting, failure, send, returnToQueue } = useAnswer();
   const deploy = item.kind === 'deploy_approval';
+  // The server refuses to approve a review step without saying what was checked.
+  const mustSay = item.context.stage_kind === 'review';
   const what = deploy ? 'deploy' : 'change';
   const text = message.trim();
   const [approve, reject] = DECISION_VERBS[item.kind];
@@ -120,7 +123,7 @@ function Approval({
         <p>
           {deploy
             ? `The change for "${item.title}" is ready to deploy.`
-            : `The change for "${item.title}" is finished, and reviewers left no open concerns.`}
+            : `The change for "${item.title}" is finished, and no concern is open.`}
         </p>
       </Question>
       <dl>
@@ -150,7 +153,7 @@ function Approval({
         <div className="space-y-4">
           <TextArea
             id="message"
-            label="Comment"
+            label={mustSay ? 'What did you check?' : 'Comment'}
             help={`This is kept in the record. To reject the ${what}, say why.`}
             value={message}
             onChange={setMessage}
@@ -158,13 +161,19 @@ function Approval({
           />
           <Answers
             submitting={submitting}
-            hint={text ? "You can't undo this here." : 'To reject it, say why.'}
+            hint={
+              text
+                ? "You can't undo this here."
+                : mustSay
+                  ? 'Say what you checked first.'
+                  : 'To reject it, say why.'
+            }
           >
             <Button
               variant="primary"
               data-decision-verb={approve}
-              disabled={submitting}
-              onClick={() => answer('approve')}
+              disabled={submitting || (mustSay && !text)}
+              onClick={() => (text || !mustSay) && answer('approve')}
             >
               {approve} {what}
             </Button>

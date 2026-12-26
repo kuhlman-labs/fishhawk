@@ -250,7 +250,7 @@ describe('an unread confirmation is never shown as confirmed', () => {
 
 describe('one kind of work', () => {
   it.each([
-    [{ status: 'unconfirmed', reason: 'handover' }, 'The captain changed'],
+    [{ status: 'unconfirmed', reason: 'handover' }, 'since the captain last changed'],
     [{ status: 'unconfirmed', reason: 'hash_stale' }, 'changed after they were confirmed'],
     [{ status: 'unconfirmed' }, 'The captain has not confirmed'],
     [{ status: 'no_captain' }, 'never been a captain'],
@@ -520,7 +520,6 @@ describe('asking for stricter limits', () => {
     [400, 'delegation_raise_refused', 'This would not lower the limits.'],
     [400, 'delegation_nothing_proposed', 'This would change nothing.'],
     [422, 'work_item_invalid', "doesn't fit this repository's rules for issues"],
-    [502, 'work_item_filing_failed', "The issue couldn't be filed."],
     [418, 'brand_new_refusal', 'server says no'],
   ])('keeps the form after %i %s', async (status, code, sentence) => {
     const s = await form({ answer: refusal(status, code) });
@@ -533,13 +532,22 @@ describe('asking for stricter limits', () => {
     expect(screen.queryByText(/Filed issue/)).toBeNull();
   });
 
+  it('does not invite a second issue when the first may have been filed', async () => {
+    await form({ answer: refusal(502, 'work_item_filing_failed') });
+    fill(LEVEL, 'low');
+    fill(REASON, 'why');
+    press(ASK);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Look for it on GitHub');
+    expect(button(ASK)).toBeNull();
+  });
+
   it('does not invite a second issue when one was filed but not recorded', async () => {
     await form({ answer: refusal(500, 'internal', { filed_ref: 'acme/app#4243' }) });
     fill(LEVEL, 'low');
     fill(REASON, 'why');
     press(ASK);
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      "An issue was filed (acme/app#4243), but Fishhawk couldn't record it",
+      "An issue was filed (acme/app#4243), but Fishhawk couldn't record your answer",
     );
     expect(button(ASK)).toBeNull();
   });

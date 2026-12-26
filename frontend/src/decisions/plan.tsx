@@ -17,18 +17,22 @@ import {
   TextArea,
   WorkLink,
 } from './parts';
-import { useAnswer } from './use-answer';
+import { beforeSending, OutdatedError, useAnswer } from './use-answer';
 
 /** The plan being decided is the newest one; earlier rounds stay listed. */
-function newestPlan(artifacts: Artifact[]): StandardV1Plan | null {
-  const plans = artifacts
+function newestPlan(artifacts: Artifact[]): Artifact | undefined {
+  return artifacts
     .filter((a) => a.kind === 'plan' && a.schema_version === 'standard_v1')
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-  const content = plans[0]?.content;
-  return isStandardV1Plan(content) ? content : null;
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
 }
 
-export function PlanDecision({ item }: { item: AttentionItem }) {
+interface Props {
+  item: AttentionItem;
+  /** True when Fishhawk couldn't read everything it knows about this work. */
+  incomplete: boolean;
+}
+
+export function PlanDecision({ item, incomplete }: Props) {
   if (!item.stage_id || !item.run_id) {
     return (
       <CannotAnswer>
@@ -36,10 +40,10 @@ export function PlanDecision({ item }: { item: AttentionItem }) {
       </CannotAnswer>
     );
   }
-  return <LoadedPlan item={item} stageId={item.stage_id} />;
+  return <LoadedPlan item={item} incomplete={incomplete} stageId={item.stage_id} />;
 }
 
-function LoadedPlan({ item, stageId }: { item: AttentionItem; stageId: string }) {
+function LoadedPlan({ item, incomplete, stageId }: Props & { stageId: string }) {
   const state = useAsync(
     () => Promise.all([api.getStage(stageId), api.listStageArtifacts(stageId)]),
     [stageId],
@@ -67,26 +71,33 @@ function LoadedPlan({ item, stageId }: { item: AttentionItem; stageId: string })
       </CannotAnswer>
     );
   }
-  const plan = newestPlan(artifacts.items);
-  if (!plan) {
+  const artifact = newestPlan(artifacts.items);
+  const plan = artifact?.content;
+  if (!artifact || !isStandardV1Plan(plan)) {
     return (
       <CannotAnswer>
         Fishhawk can&apos;t show this plan, so it shouldn&apos;t be approved from here.
       </CannotAnswer>
     );
   }
-  return <PlanQuestion item={item} stageId={stageId} plan={plan} />;
+  return (
+    <PlanQuestion
+      item={item}
+      incomplete={incomplete}
+      stageId={stageId}
+      planId={artifact.id}
+      plan={plan}
+    />
+  );
 }
 
 function PlanQuestion({
   item,
+  incomplete,
   stageId,
+  planId,
   plan,
-}: {
-  item: AttentionItem;
-  stageId: string;
-  plan: StandardV1Plan;
-}) {
+}: Props & { stageId: string; planId: string; plan: StandardV1Plan }) {
   const [message, setMessage] = useState('');
   const [earlier, setEarlier] = useState<string | null>(null);
   const { submitting, failure, send, returnToQueue } = useAnswer();
@@ -99,7 +110,17 @@ function PlanQuestion({
 
   const answer = (decision: 'approve' | 'reject') =>
     send(
-      () => api.submitApproval(stageId, { decision, comment: text || undefined }),
+      async () => {
+        // An answer names the step, not the plan, and a revision keeps the step.
+        // This narrows the gap; only the server can close it (#6529).
+        const { items } = await beforeSending(() => api.listStageArtifacts(stageId));
+        if (newestPlan(items)?.id !== planId) {
+          throw new OutdatedError(
+            'The plan was revised while this page was open. Reload the page to read the new one.',
+          );
+        }
+        return api.submitApproval(stageId, { decision, comment: text || undefined });
+      },
       (result) => {
         // The server kept the earlier answer and dropped this one.
         if (result.duplicate_submission) {
@@ -138,7 +159,14 @@ function PlanQuestion({
             : 'None. The plan names no risks or assumptions.'}
         </Fact>
         <Fact label="Reviews">
-          {verdicts.length ? verdicts.map(verdictText).join('\n') : 'No review is recorded.'}
+          {[
+            ...verdicts.map(verdictText),
+            incomplete
+              ? "Unknown whether there are more. Part of this work's record couldn't be read."
+              : verdicts.length === 0 && 'No review is recorded.',
+          ]
+            .filter(Boolean)
+            .join('\n')}
         </Fact>
         <Fact label="Not checked">The code. None has been written yet.</Fact>
       </dl>
