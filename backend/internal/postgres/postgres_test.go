@@ -693,6 +693,7 @@ func duplicateMigrationPrefixes(entries []string) []string {
 func TestMigrations_EmbeddedFiles(t *testing.T) {
 	t.Parallel()
 	checkClockPair(t)
+	checkCutoverPair(t)
 	mfs := postgres.Migrations()
 	var entries []string
 	if err := fs.WalkDir(mfs, ".", func(path string, d fs.DirEntry, err error) error {
@@ -11871,6 +11872,10 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
 		         AND indrelid=to_regclass('public.receipt_expiry_progress')
 		         AND indexrelid=to_regclass('public.receipt_expiry_progress_pkey')))
+		 AND NOT (tablename='receipt_cutover_observation' AND indexname='receipt_cutover_observation_pkey'
+		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary AND indkey='1'::int2vector
+		         AND indrelid=to_regclass('public.receipt_cutover_observation')
+		         AND indexrelid=to_regclass('public.receipt_cutover_observation_pkey')))
 		 AND NOT (tablename='run_terminal_clocks' AND indexname='run_terminal_clocks_pkey'
 		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
 		         AND indrelid=to_regclass('public.run_terminal_clocks')
@@ -11882,13 +11887,24 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		     AND EXISTS (SELECT FROM pg_index WHERE indrelid=to_regclass('public.operator_action_receipts')
 		         AND indexrelid=to_regclass('public.' || quote_ident(indexname))))),
 		(SELECT jsonb_agg(pg_get_triggerdef(oid) ORDER BY oid) FROM pg_trigger
-		 WHERE NOT tgisinternal AND tgrelid<>coalesce(to_regclass('child_pr_evidence'),0)),
+		 WHERE NOT tgisinternal AND tgrelid<>coalesce(to_regclass('child_pr_evidence'),0)
+		 AND (tgrelid IS DISTINCT FROM to_regclass('public.receipt_cutover_observation')
+		      OR tgname<>'receipt_cutover_observation_immutable'
+		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_reject_cutover_observation_change()')
+		      OR tgtype<>58 OR tgenabled<>'A' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)),
 		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
 		 WHERE connamespace='public'::regnamespace AND conrelid<>coalesce(to_regclass('plan_defects'),0)
 		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
 		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_expiry_progress')
 		      OR (contype,conname) NOT IN (('p','receipt_expiry_progress_pkey'),
 		          ('c','receipt_expiry_progress_singleton_true'),('c','receipt_expiry_progress_cursor_null')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_cutover_observation')
+		      OR (contype,conname) NOT IN (
+		          ('p','receipt_cutover_observation_pkey'),('c','receipt_cutover_observation_singleton'),
+		          ('c','receipt_cutover_observation_service'),('c','receipt_cutover_observation_version'),
+		          ('c','receipt_cutover_observation_id'),('c','receipt_cutover_observation_instant'),
+		          ('c','receipt_cutover_observation_pid'),('c','receipt_cutover_observation_start'),
+		          ('c','receipt_cutover_observation_inert')))
 		 AND (conrelid IS DISTINCT FROM to_regclass('public.run_terminal_clocks')
 		      OR (contype,conname) NOT IN (('p','run_terminal_clocks_pkey'),('f','run_terminal_clocks_run_id_fkey'),
 		          ('c','run_terminal_clocks_finite'),('c','run_terminal_clocks_inert')))
@@ -13047,6 +13063,46 @@ func TestMigrateDown_RunTerminalClocksReversal(t *testing.T) {
 	before.journal = after.journal
 	if after != before {
 		t.Fatalf("clean 137 failed to restore prefix: clock=%d routine=%d", after.clockOID, after.trackerOID)
+	}
+	up()
+}
+
+func checkCutoverPair(t *testing.T) {
+	t.Helper()
+	files, err := fs.Glob(postgres.Migrations(), "0139_*")
+	if err != nil || !reflect.DeepEqual(files, []string{cutoverDown, cutoverUp}) {
+		t.Fatalf("unexpected 0139 pair: %v, err=%v", files, err)
+	}
+}
+
+func TestMigrateDown_ReceiptCutoverObservationReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	checkCutoverPair(t)
+	db := clockClone(t, timer)
+	populateProgressHistory(t, db)
+	db.boundRun(t)
+	repositoryExec(t, db.writer, clockInsertRun, uuid.New(), "succeeded")
+	before := opCatSnapshot(t, db.reader)
+	up := func() {
+		t.Helper()
+		if err := op137Step(db.url, cutoverPairs(t), true); err != nil {
+			t.Fatal(err)
+		}
+		read := clockRead(t, db.url)
+		checkReceiptVersion(t, db.url, read, 139, false)
+		cutoverPrevious(t, read, before)
+	}
+	up()
+	if err := postgres.MigrateDown(db.url); err != nil {
+		t.Fatal(err)
+	}
+	read := clockRead(t, db.url)
+	checkReceiptVersion(t, db.url, read, 138, false)
+	after := clockCheck(t, read)
+	before.journal = after.journal
+	if after != before {
+		t.Fatalf("0139 down changed the clean 138 prefix: heap=%d guard=%d trigger=%d", after.cutoverOID, after.guardOID, after.triggerOID)
 	}
 	up()
 }

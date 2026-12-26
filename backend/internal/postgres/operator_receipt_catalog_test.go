@@ -24,6 +24,8 @@ type opCatState struct {
 	visibility, rows                    string
 	clockOID, trackerOID                uint32
 	clockVisibility, clockRows          string
+	cutoverOID, guardOID, triggerOID    uint32
+	cutoverVisibility, cutoverRows      string
 }
 
 func opCatSnapshot(t *testing.T, read *pgx.Conn) opCatState {
@@ -58,6 +60,15 @@ func opCatSnapshot(t *testing.T, read *pgx.Conn) opCatState {
 		clockOID:   repositoryValue[uint32](t, read, "SELECT coalesce(to_regclass('public.run_terminal_clocks')::oid,0)"),
 		trackerOID: repositoryValue[uint32](t, read, "SELECT coalesce(to_regprocedure('public.fishhawk_track_run_terminal_clock()')::oid,0)"),
 	}
+	err := read.QueryRow(t.Context(), `SELECT coalesce(rel,0), coalesce(fn,0),
+		coalesce((SELECT oid FROM pg_trigger WHERE tgrelid=rel AND tgname='receipt_cutover_observation_immutable'),0)
+		FROM (SELECT to_regclass('public.receipt_cutover_observation')::oid rel,
+			to_regprocedure('public.fishhawk_reject_cutover_observation_change()')::oid fn) objects`).
+		Scan(&s.cutoverOID, &s.guardOID, &s.triggerOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cutoverVisibility, s.cutoverRows = opCatRows(t, read, s.cutoverOID, cutoverTable)
 	s.visibility, s.rows = opCatRows(t, read, s.oid, op137Table)
 	s.clockVisibility, s.clockRows = opCatRows(t, read, s.clockOID, clockTable)
 	return s
@@ -443,12 +454,20 @@ func opCatPrevious(t *testing.T, read *pgx.Conn, before opCatState) {
 // A zero routine OID preserves the entire routine group at 0137.
 func opCatDelta(t *testing.T, read *pgx.Conn, before, after opCatState, oid, routine uint32) {
 	t.Helper()
+	opCatDeltaWithTrigger(t, read, before, after, oid, routine, 0)
+}
+
+// Only 0139 subtracts a noninternal trigger. Its caller verifies the binding
+// and passes the exact trigger OID, never a table-wide exclusion.
+func opCatDeltaWithTrigger(t *testing.T, read *pgx.Conn, before, after opCatState, oid, routine, trigger uint32) {
+	t.Helper()
 	if !repositoryValue[bool](t, read, `WITH rels AS (
 			SELECT $3::oid AS oid UNION ALL SELECT indexrelid FROM pg_index WHERE indrelid=$3
 		), types AS (
 			SELECT oid FROM pg_type WHERE typrelid=$3 UNION ALL SELECT typarray FROM pg_type WHERE typrelid=$3
 		), cons AS (SELECT oid FROM pg_constraint WHERE conrelid=$3),
-		ri AS (SELECT oid FROM pg_trigger WHERE tgisinternal AND tgconstraint IN
+		triggers AS (SELECT $7::oid AS oid WHERE $7<>0
+			UNION ALL SELECT oid FROM pg_trigger WHERE tgisinternal AND tgconstraint IN
 			(SELECT oid FROM pg_constraint WHERE conrelid=$3 AND contype='f'))
 		SELECT $1::jsonb=jsonb_agg((
 			SELECT jsonb_agg(obj ORDER BY pos)
@@ -460,7 +479,7 @@ func opCatDelta(t *testing.T, read *pgx.Conn, before, after opCatState, oid, rou
 			 WHEN 5 THEN (obj->>'indexrelid')::oid IN (SELECT oid FROM rels)
 			 WHEN 6 THEN (obj->>'oid')::oid IN (SELECT oid FROM cons)
 			 WHEN 8 THEN (obj->>'oid')::oid=$6::oid
-			 WHEN 9 THEN (obj->>'oid')::oid IN (SELECT oid FROM ri)
+			 WHEN 9 THEN (obj->>'oid')::oid IN (SELECT oid FROM triggers)
 			 ELSE false END
 		) ORDER BY n)
 		AND $4::jsonb=(SELECT jsonb_agg(edge ORDER BY pos)
@@ -470,10 +489,10 @@ func opCatDelta(t *testing.T, read *pgx.Conn, before, after opCatState, oid, rou
 				UNION ALL SELECT 'pg_class'::regclass,reltoastrelid FROM pg_class WHERE oid=$3
 				UNION ALL SELECT 'pg_type'::regclass,oid FROM types
 				UNION ALL SELECT 'pg_constraint'::regclass,oid FROM cons
-				UNION ALL SELECT 'pg_trigger'::regclass,oid FROM ri
+				UNION ALL SELECT 'pg_trigger'::regclass,oid FROM triggers
 				UNION ALL SELECT 'pg_proc'::regclass,$6::oid WHERE $6<>0))
 		FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY groups(grp,n)`,
-		before.catalog, after.catalog, oid, before.edges, after.edges, routine) {
+		before.catalog, after.catalog, oid, before.edges, after.edges, routine, trigger) {
 		t.Error("changed the previous public catalog or dependencies outside the checked OIDs")
 	}
 }
