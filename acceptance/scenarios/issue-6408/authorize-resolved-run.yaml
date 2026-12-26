@@ -1,0 +1,14 @@
+id: scenario:issue-6408/authorize-resolved-run
+statement: Even with a valid signature, POST /v0/runs/{run_id}/mcp-token returns 403 account_forbidden for a missing or foreign account when the handler resolves an owned run after an inconclusive or stale lookup. No token or success audit entry results.
+verify_hint: Use the repository-local HTTP harness TestHandleIssueMCPToken_ResolvedAccount in backend/internal/server/mcptoken_test.go on the sanctioned candidate tree. Preview seeds only untenanted runs. Check the HTTP 403 envelope and absence of mcp_token_issued for each two-read case.
+steps: In the sanctioned checkout at 37a8558fd5db4ef6511c608290117318aa500018, run cd backend && GOPROXY=off go test ./internal/server -count=1 -v -run '^TestHandleIssueMCPToken_ResolvedAccount$'. Verify individual PASS lines for transient-foreign transient-anonymous transient-unbound-bearer missing-foreign owner-changed stable-foreign.
+assertions:
+    expected: Signed missing or foreign accounts after uncertain or stale lookup get 403 account_forbidden with no token or success event.
+    observed_at_record: Candidate HTTP harness passed transient-foreign, transient-anonymous, transient-unbound-bearer, missing-foreign, owner-changed, stable-foreign. All 17 subtests passed. The verbose output reports assertion outcomes only.
+    repro_handle: In the sanctioned checkout at 37a8558fd5db4ef6511c608290117318aa500018, run cd backend && GOPROXY=off go test ./internal/server -count=1 -v -run '^TestHandleIssueMCPToken_ResolvedAccount$'. Verify individual PASS lines for transient-foreign transient-anonymous transient-unbound-bearer missing-foreign owner-changed stable-foreign.
+origin:
+    issue: 6408
+    pr: 6413
+    run_id: c6421c02-d6c2-41c6-8c3a-af9e90878a95
+    head_sha: 37a8558fd5db4ef6511c608290117318aa500018
+    recorded_at: 2026-12-17T20:57:18Z

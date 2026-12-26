@@ -1,0 +1,14 @@
+id: scenario:issue-6360/partner-errors
+statement: An absent and an unavailable linked partner give both findings. Each survives repair of the other.
+verify_hint: Inspect mixed-partners CLI exit 1, C-d4-source/C-ref and C-d4-history naming distinct targets and OID. Repair gives 0.
+steps: From the designated candidate root with GOPROXY=off, run for c in mixed-partners mixed-absent mixed-lost mixed-clean mixed-unrelated; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+assertions:
+    expected: Independently report both broken links and preserve each after repairing the other.
+    observed_at_record: Block 3 showed C-ref ADR-003 and C-d4-history ADR-004 blob 23979cee2816827f153f5853799a0d80fd4ebbae. Singles retained only their respective errors. Clean 0. Unrelated census loss left three matches.
+    repro_handle: From the designated candidate root with GOPROXY=off, run for c in mixed-partners mixed-absent mixed-lost mixed-clean mixed-unrelated; do scripts/test-adr-consolidations "$c" || exit 1; done. For each named recipe use a new d=$(mktemp -d), run scripts/test-adr-consolidations --fixture "$c" "$d" and scripts/check-adr --proof "$d/history" "$(cat "$d/base")" "$d/proof" "$d/nested/records".
+origin:
+    issue: 6360
+    pr: 6396
+    run_id: a5219a0b-8088-4ce4-a395-8c0ec1210a50
+    head_sha: 80e074f70930844749a0877bcb99765286bd0dac
+    recorded_at: 2026-12-17T18:10:41Z

@@ -1,0 +1,15 @@
+id: scenario:issue-6184/stuck-outcome-duplicates-capped
+statement: When an obligation's outcome append keeps failing, its claims follow max(lease, backoff(attempt)) and reach one claim per 30 minutes from attempt 7, never one per 2-minute lease. Sends never exceed claims.
+verify_hint: The claimed-row timestamps on GET /v0/runs/{id}/audit. Decided by StuckOutcomeAppendCapped (repository-local harness).
+steps: 'Posture B in the sanctioned checkout: cd backend && go test ./internal/server -count=1 -v -run ''StuckOutcomeAppendCapped|SendCommittedOutcomeMissingRecoversAtLeastOnce''.'
+steps_carried_from: head f1988384af83290b4e32fa6f0b202d24f80033b3 recorded_at 2026-12-11T09:52:51Z
+assertions:
+    expected: Claims follow max(lease, backoff); one per 30 min from attempt 7; sends never exceed claims
+    observed_at_record: Watch and hold StuckOutcomeAppendCapped and TestHoldNotice_SendCommittedOutcomeMissingRecoversAtLeastOnce PASS
+    repro_handle: cd backend && go test ./internal/server -count=1 -v -run StuckOutcomeAppendCapped
+origin:
+    issue: 6184
+    pr: 6195
+    run_id: ee676259-bd5e-414a-983c-a78e9d54d04c
+    head_sha: 2a6e51e8af8fda652b39515801e877ac7e6b896b
+    recorded_at: 2026-12-11T10:51:57Z

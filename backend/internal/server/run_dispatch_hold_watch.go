@@ -34,7 +34,9 @@ package server
 //     per anchor, and no claim on an anchor once a lower row is visible).
 //   - commitWatchHoldAct: every watch act commits under the seat's
 //     WithLiveSeat lock (ADR-151 D1), so a retire between authentication and
-//     commit records nothing.
+//     commit records nothing. Its body is commitWatchHoldActWith, whose fn
+//     runs on the live-seat transaction; the verb's watch set passes the
+//     grant-checked clearanceCommitHoldSet core (run_dispatch_hold.go).
 
 import (
 	"context"
@@ -87,8 +89,11 @@ const (
 	dispatchHoldReleaseSuperseded           = "superseded"
 )
 
-// Notice and escalation protocol phases. exhausted is the surfaced state of
-// an obligation whose holdNoticeMaxAttempts all failed.
+// Notice and escalation protocol phases. A hold NOTICE obligation is OWED,
+// SENT or REFUSED (noticePhaseRefused, notice_obligation.go, #6184): no new
+// notice row is exhausted, and a pre-#6184 exhausted notice row is read only
+// as legacy (D60 Q2). exhausted stays the delay escalation's terminal
+// (run_dispatch_hold_delay.go, until #6190).
 const (
 	holdNoticePhaseClaimed   = "claimed"
 	holdNoticePhaseSent      = "sent"
@@ -109,12 +114,13 @@ const (
 	// claim blocks a competing claim. After it, a crash between a committed
 	// send and its outcome row can re-send: delivery is AT-LEAST-ONCE.
 	holdNoticeClaimLease = 2 * time.Minute
-	// holdNoticeMaxAttempts bounds the claims of one notice obligation.
+	// holdNoticeMaxAttempts bounds the claims of one DELAY ESCALATION
+	// (run_dispatch_hold_delay.go only, until #6190). A hold notice has no
+	// attempt bound: it stays owed under noticeRetryBackoff (#6184).
 	holdNoticeMaxAttempts = 5
-	// holdNoticeRetryBackoffBase spaces the attempts of a notice or an
-	// escalation: after attempt n (1-4) records FAILED, the next claim is
-	// admitted only from that claim's time + base*2^(n-1), so 30 s, 1 m, 2 m
-	// and 4 m (holdNoticeRetryBackoff, #5714 concern 0a59b183). A transient
+	// holdNoticeRetryBackoffBase is the first step of both ladders: a delay
+	// escalation's holdNoticeRetryBackoff (30 s, 1 m, 2 m, 4 m) and a notice's
+	// capped noticeRetryBackoff (30 s doubling to the 30 m cap). A transient
 	// send failure cannot spend every attempt in one instant.
 	holdNoticeRetryBackoffBase = 30 * time.Second
 	// holdDelayAnchorSettle is the age a watch-set row needs before it can be
@@ -190,6 +196,11 @@ type dispatchHoldNoticePayload struct {
 	ClaimSequence int64  `json:"claim_sequence,omitempty"`
 	CrewSequence  int64  `json:"crew_sequence,omitempty"`
 	ErrorClass    string `json:"error_class,omitempty"`
+	// DedupeKey is the obligation's holdNoticeKey, on every claim and outcome
+	// row and in the notice's detail (#6184).
+	DedupeKey string `json:"dedupe_key,omitempty"`
+	// RetryAt is a failed row's next admissible claim (#6184).
+	RetryAt *time.Time `json:"retry_at,omitempty"`
 }
 
 // dispatchHoldDelayPayload is a run_dispatch_hold_delay_escalated row: one
@@ -419,11 +430,26 @@ var watchHoldBeforeCommit func(ctx context.Context, seat watchseat.Seat)
 // the guarded append runs on WithLiveSeat's own READ COMMITTED transaction
 // (audit.AppendChainedGuardedTx, the run-row lock then guard then append); on
 // the memory store (nil tx) it goes through the repository's
-// GuardedChainAppender. A guard refusal is returned unwrapped.
+// GuardedChainAppender. A guard refusal is returned unwrapped. It is a thin
+// wrapper over commitWatchHoldActWith (#6036 slice 2): the nil-guard check,
+// then the store checks, then the watchHoldBeforeCommit hook, in that order.
 func (s *Server) commitWatchHoldAct(ctx context.Context, seat watchseat.Seat, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
 	if guard == nil {
 		return nil, audit.ErrNilAppendGuard
 	}
+	return s.commitWatchHoldActWith(ctx, seat, func(ctx context.Context, tx pgx.Tx, _ watchseat.Seat) (*audit.Entry, error) {
+		return s.watchHoldAppendTx(ctx, tx, p, guard)
+	})
+}
+
+// commitWatchHoldActWith runs fn under seat's WithLiveSeat lock and returns
+// the row fn committed. fn receives WithLiveSeat's transaction (nil on the
+// memory store) and the seat as read under the lock. A seat retired before
+// the lock is errWatchHoldSeatRetired with nothing recorded; no seat store or
+// audit repository is errWatchHoldCommitUnavailable. The verb's watch set
+// passes fn = clearanceCommitHoldSet; every other watch act passes
+// watchHoldAppendTx through commitWatchHoldAct.
+func (s *Server) commitWatchHoldActWith(ctx context.Context, seat watchseat.Seat, fn func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) (*audit.Entry, error)) (*audit.Entry, error) {
 	if s.cfg.WatchSeatRepo == nil || s.cfg.AuditRepo == nil {
 		return nil, errWatchHoldCommitUnavailable
 	}
@@ -431,18 +457,10 @@ func (s *Server) commitWatchHoldAct(ctx context.Context, seat watchseat.Seat, p 
 		hook(ctx, seat)
 	}
 	var entry *audit.Entry
-	err := s.cfg.WatchSeatRepo.WithLiveSeat(ctx, seat.AccountID, seat.ID, func(ctx context.Context, tx pgx.Tx, _ watchseat.Seat) error {
-		var aerr error
-		if tx != nil {
-			entry, aerr = audit.AppendChainedGuardedTx(ctx, tx, p, guard)
-			return aerr
-		}
-		ga, ok := s.cfg.AuditRepo.(audit.GuardedChainAppender)
-		if !ok {
-			return errWatchHoldCommitUnavailable
-		}
-		entry, aerr = ga.AppendChainedGuarded(ctx, p, guard)
-		return aerr
+	err := s.cfg.WatchSeatRepo.WithLiveSeat(ctx, seat.AccountID, seat.ID, func(ctx context.Context, tx pgx.Tx, live watchseat.Seat) error {
+		var ferr error
+		entry, ferr = fn(ctx, tx, live)
+		return ferr
 	})
 	if errors.Is(err, watchseat.ErrSeatRetired) {
 		return nil, errWatchHoldSeatRetired
@@ -451,6 +469,21 @@ func (s *Server) commitWatchHoldAct(ctx context.Context, seat watchseat.Seat, p 
 		return nil, err
 	}
 	return entry, nil
+}
+
+// watchHoldAppendTx appends p under guard on the caller's live-seat
+// transaction: audit.AppendChainedGuardedTx on a non-nil tx (Postgres), else
+// the audit repository's GuardedChainAppender (the memory store), else
+// errWatchHoldCommitUnavailable. A guard refusal is returned unwrapped.
+func (s *Server) watchHoldAppendTx(ctx context.Context, tx pgx.Tx, p audit.ChainAppendParams, guard audit.AppendGuard) (*audit.Entry, error) {
+	if tx != nil {
+		return audit.AppendChainedGuardedTx(ctx, tx, p, guard)
+	}
+	ga, ok := s.cfg.AuditRepo.(audit.GuardedChainAppender)
+	if !ok {
+		return nil, errWatchHoldCommitUnavailable
+	}
+	return ga.AppendChainedGuarded(ctx, p, guard)
 }
 
 // watchHoldCommitRefusal maps a commitWatchHoldAct infrastructure error to its

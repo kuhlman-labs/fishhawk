@@ -6,6 +6,7 @@ date: 2026-04-30
 issue: https://github.com/kuhlman-labs/fishhawk/issues/71
 supersedes: []
 superseded_by: []
+amended_by: ["ADR-174"]
 applies_to: []
 ---
 

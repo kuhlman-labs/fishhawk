@@ -1,10 +1,9 @@
-# implement-running — a feature_change run whose plan stage SUCCEEDED and
-# whose implement stage is RUNNING, ahead of a pending acceptance stage and
-# a pending human review (#4426). It makes the implement category-C park
-# drivable on the acceptance preview.
+# implement-running — target-run exercises the category C park (#4426).
+# Plan succeeded and implement is running, ahead of pending acceptance
+# and human review.
 #
 # The stages follow the real feature_change order (plan, implement,
-# acceptance, review). The scenario carries NO artifacts and NO audit rows,
+# acceptance, review). This run carries NO artifacts and NO audit rows,
 # so the run's infrastructure-park history is empty: no plan_decomposed row
 # (not a decomposed parent), no stage-scoped pass-trigger row (not a
 # re-opened pass) and no prior park. A first-execution category-C implement
@@ -31,6 +30,10 @@
 # The workflow_spec's acceptance stage is shaped after
 # .fishhawk/workflows.yaml (agent executor, egress.target_hosts naming the
 # preview host, produces: acceptance) so spec parse accepts it.
+#
+# Two independent runs show unsettled fix-ups (#5762). Each implement stage
+# is its own review gate. Apply binds the trigger envelope to its fresh stage
+# UUID. The ordered concern IDs are audit data only, with no disposition rows.
 #
 # Handles (`key`) are scenario-local; every Apply mints fresh ids.
 runs:
@@ -96,6 +99,34 @@ runs:
                   approvals:
                     count: 1
                     not: [author, agent]
+  - key: with-running-fixup
+    repo: kuhlman-labs/fishhawk
+    workflow_id: feature_change
+    trigger_ref: "issue:5762"
+    state: running
+    workflow_spec: &fixup_workflow |
+      version: "2"
+      workflows:
+        feature_change:
+          autonomy: low
+          stages:
+            - id: implement
+              type: implement
+              executor:
+                agent: claude-code
+              produces:
+                - artifact: pull_request
+              gates:
+                - type: approval
+                  approvals:
+                    count: 1
+                    not: [author, agent]
+  - key: with-queued-fixup
+    repo: kuhlman-labs/fishhawk
+    workflow_id: feature_change
+    trigger_ref: "issue:5762"
+    state: running
+    workflow_spec: *fixup_workflow
 
 stages:
   - key: plan
@@ -128,3 +159,67 @@ stages:
     executor_ref: human
     requires_approval: true
     state: pending
+  - key: fixup-running
+    run: with-running-fixup
+    sequence: 1
+    type: implement
+    executor_kind: agent
+    executor_ref: claude-code
+    requires_approval: true
+    state: running
+  - key: fixup-queued
+    run: with-queued-fixup
+    sequence: 1
+    type: implement
+    executor_kind: agent
+    executor_ref: claude-code
+    requires_approval: true
+    state: pending
+
+audit:
+  - run: with-running-fixup
+    stage: fixup-running
+    category: stage_fixup_triggered
+    actor_kind: agent
+    actor_subject: operator-agent/campaign
+    payload: |
+      {
+        "prior_state": "awaiting_approval",
+        "pass_ordinal": 1,
+        "delegated": "convergent_concerns",
+        "concern_ids": [
+          "57620001-0000-4000-8000-000000000011",
+          "57620001-0000-4000-8000-000000000002",
+          "57620001-0000-4000-8000-000000000003",
+          "57620001-0000-4000-8000-000000000004",
+          "57620001-0000-4000-8000-000000000005",
+          "57620001-0000-4000-8000-000000000006",
+          "57620001-0000-4000-8000-000000000007",
+          "57620001-0000-4000-8000-000000000008",
+          "57620001-0000-4000-8000-000000000009",
+          "57620001-0000-4000-8000-000000000010",
+          "57620001-0000-4000-8000-000000000001"
+        ]
+      }
+  - run: with-queued-fixup
+    stage: fixup-queued
+    category: stage_fixup_triggered
+    actor_kind: user
+    actor_subject: github:preview-operator
+    payload: |
+      {
+        "prior_state": "awaiting_approval",
+        "pass_ordinal": 1,
+        "concern_ids": [
+          "57620002-0000-4000-8000-000000000010",
+          "57620002-0000-4000-8000-000000000002",
+          "57620002-0000-4000-8000-000000000003",
+          "57620002-0000-4000-8000-000000000004",
+          "57620002-0000-4000-8000-000000000005",
+          "57620002-0000-4000-8000-000000000006",
+          "57620002-0000-4000-8000-000000000007",
+          "57620002-0000-4000-8000-000000000008",
+          "57620002-0000-4000-8000-000000000009",
+          "57620002-0000-4000-8000-000000000001"
+        ]
+      }

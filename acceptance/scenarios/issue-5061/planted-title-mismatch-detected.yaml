@@ -1,0 +1,14 @@
+id: scenario:issue-5061/planted-title-mismatch-detected
+statement: On a temporary copy of docs/adr where one Records row's title cell differs from its index.json title, scripts/check-adr --records-table <copy> exits 1 with a [C-table-stale] stdout line naming that record's path and the title field.
+verify_hint: 'CLI: edit one row''s title cell in a temp copy of docs/adr, run scripts/check-adr --records-table <copy>; observe exit 1 and the [C-table-stale] stdout line naming ''title''.'
+steps: 'Posture B: copied docs/adr from the sanctioned checkout to a temp dir outside the repository. Changed the ADR-002 row''s title cell to ''Postgres access layer STALE''. Ran scripts/check-adr --records-table <copy>.'
+assertions:
+    expected: exit 1 with [C-table-stale] naming the record's path and the title field
+    observed_at_record: 'rc=1 with ''[C-table-stale] line 584: docs/adr/002-postgres-access-layer-sqlc-pgx-vs-orm.md field ''title'' is "Postgres access layer STALE" but expected "Postgres access layer (sqlc + pgx vs. ORM)"''.'
+    repro_handle: scripts/check-adr --records-table <copy>
+origin:
+    issue: 5061
+    pr: 6349
+    run_id: 98588fbc-0cf8-4424-894a-4f0518747a71
+    head_sha: 643cbd4e010d8c29727657b7f78fd82aa07e0852
+    recorded_at: 2026-12-13T00:30:45Z

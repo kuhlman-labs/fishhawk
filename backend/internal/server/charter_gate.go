@@ -172,24 +172,31 @@ func charterRefusalMessage(repo, workflowID, reason string) string {
 	return message
 }
 
-// evaluateCharterAdmission is the DECISION CORE both admission arms share. It
-// returns "" to ADMIT, or the refusal reason — having already appended the
-// best-effort refusal audit entry.
-//
-// Sharing the core is what makes "every run-minting seam is gated" a property
-// of one function rather than of two copies that can drift: the HTTP arm and
-// the campaign arm differ only in how they REPORT the verdict, never in the
-// verdict.
-func (s *Server) evaluateCharterAdmission(ctx context.Context, repo, workflowID string, wf spec.Workflow) string {
+// A nil input means this workflow does not require a charter. A read
+// error, unlike a missing requirement, participates in the refusal.
+type charterInput struct {
+	conventions workmgmt.Conventions
+	err         error
+}
+
+func captureCharter(ctx context.Context, repo string, wf spec.Workflow) *charterInput {
 	if !WorkflowRequiresCharter(wf) {
-		// Narrow by construction: an ordinary code-change workflow never
-		// reaches the conventions loader, so this gate cannot refuse a run it
-		// has no business refusing.
+		return nil
+	}
+	conv, err := conventionsLoader(ctx, repo)
+	return &charterInput{conventions: conv, err: err}
+}
+
+func (s *Server) evaluateCharterAdmission(ctx context.Context, repo, workflowID string, wf spec.Workflow) string {
+	return s.poolAdmission(ctx).charter(ctx, repo, workflowID, captureCharter(ctx, repo, wf))
+}
+
+// The HTTP and campaign arms report the same decision differently.
+func (a startAdmission) charter(ctx context.Context, repo, workflowID string, input *charterInput) string {
+	if input == nil {
 		return ""
 	}
-
-	conv, err := conventionsLoader(ctx, repo)
-	reason := charterAdmissionReason(conv, err)
+	reason := charterAdmissionReason(input.conventions, input.err)
 	if reason == "" {
 		return ""
 	}
@@ -199,7 +206,7 @@ func (s *Server) evaluateCharterAdmission(ctx context.Context, repo, workflowID 
 	// so failing to record it must not convert an audit outage into a
 	// governance outage; a GRANT records an exception being made and its
 	// append is a precondition. This gate issues no grants.
-	if s.cfg.AuditRepo != nil {
+	if a.global != nil {
 		payload, _ := json.Marshal(map[string]any{
 			"reason":            reason,
 			"repo":              repo,
@@ -208,14 +215,14 @@ func (s *Server) evaluateCharterAdmission(ctx context.Context, repo, workflowID 
 			"required_artifact": string(spec.ArtifactGroomingReport),
 		})
 		systemKind := audit.ActorKind("system")
-		if _, aerr := s.cfg.AuditRepo.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+		if _, aerr := a.global.AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
 			Timestamp: time.Now().UTC(),
 			Category:  "run_rejected_missing_charter",
 			ActorKind: &systemKind,
 			Payload:   payload,
-			AccountID: identityAccountID(ctx),
+			AccountID: a.accountID,
 		}); aerr != nil {
-			s.cfg.Logger.Warn("append run_rejected_missing_charter audit entry failed",
+			a.logger.Warn("append run_rejected_missing_charter audit entry failed",
 				"repo", repo, "workflow_id", workflowID, "reason", reason, "error", aerr.Error())
 		}
 	}

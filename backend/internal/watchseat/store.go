@@ -35,6 +35,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 )
 
@@ -152,6 +153,18 @@ type Repository interface {
 	// commits: an act committed under WithLiveSeat either commits before the
 	// seat's retired_at or is refused (ADR-151 D1).
 	WithLiveSeat(ctx context.Context, accountID, seatID string, fn func(ctx context.Context, tx pgx.Tx, seat Seat) error) error
+	// WithLiveSeatClearance is WithLiveSeat under the per-(account,
+	// repository) watch clearance lock (E5717.1, #6036). repository must be
+	// the seat's repository (ErrClearanceRepositoryMismatch otherwise, fn
+	// never run). The lock wait is cancellable and bounded by
+	// ClearanceLockWait; a lock never taken returns an error wrapping
+	// ErrClearanceLockUnavailable and fn never ran. Once the lock is held, fn
+	// and the transaction's BEGIN and COMMIT run on a context that ignores the
+	// caller's cancellation and is bounded by ClearanceFnBudget, so a nil
+	// return means fn's writes COMMITTED. fn must use only tx (one pooled
+	// transaction: ADR-108 invariant 1), must not take a pglock lock (refused
+	// ErrNestedLock) and must not call back into this repository.
+	WithLiveSeatClearance(ctx context.Context, accountID, seatID, repository string, fn func(ctx context.Context, tx pgx.Tx, seat Seat) error) error
 }
 
 func accountParam(accountID string) (*uuid.UUID, error) {
@@ -210,6 +223,9 @@ func validateRetire(p RetireParams) error {
 // PostgresRepository is the pgx-backed Repository.
 type PostgresRepository struct {
 	pool *pgxpool.Pool
+	// locks is the pool's ONE pglock holder budget (pglock.BudgetFor), which
+	// the watch clearance lock shares with every other pglock helper.
+	locks *pglock.Budget
 	// afterGeneration, when set (tests only), runs inside Attach's
 	// transaction after the generation is read and before the insert, so a
 	// test can interleave a concurrent attach deterministically.
@@ -218,7 +234,7 @@ type PostgresRepository struct {
 
 // NewPostgresRepository returns a Repository over pool.
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
-	return &PostgresRepository{pool: pool}
+	return &PostgresRepository{pool: pool, locks: pglock.BudgetFor(pool)}
 }
 
 var _ Repository = (*PostgresRepository)(nil)
@@ -501,6 +517,13 @@ func (p *PostgresRepository) WithLiveSeat(ctx context.Context, accountID, seatID
 	if err != nil {
 		return ErrNotFound
 	}
+	return p.withLiveSeat(ctx, accountID, acct, id, fn)
+}
+
+// withLiveSeat is WithLiveSeat's transaction after argument parsing: the
+// shared seat gate, the FOR SHARE row lock, the live check, then fn, all on
+// one postgres.WithTenant transaction begun and committed on ctx.
+func (p *PostgresRepository) withLiveSeat(ctx context.Context, accountID string, acct *uuid.UUID, id uuid.UUID, fn func(ctx context.Context, tx pgx.Tx, seat Seat) error) error {
 	return postgres.WithTenant(ctx, p.pool, accountID, func(tx pgx.Tx) error {
 		if err := gateSeatByID(ctx, tx, acct, id, gateShared); err != nil {
 			return err
@@ -516,6 +539,118 @@ func (p *PostgresRepository) WithLiveSeat(ctx context.Context, accountID, seatID
 	})
 }
 
+// The watch clearance lock (E5717.1, #6036). A clearance decides whether a
+// run's planned scope overlaps live work and commits a dispatch hold (or its
+// release) under the watch seat; two clearances in one repository must not
+// interleave their read-decide-commit, or two runs waiting on each other could
+// both commit reciprocal holds. So every clearance in an (account, repository)
+// runs under one advisory lock.
+//
+// ADR-108 shape: the lock is a pglock SESSION lock taken through
+// pglock.WithSessionLock on pglock.BudgetFor(pool), the budget every lock
+// holder on the pool shares, so the clearance adds no private connection
+// budget and the ADR-108 reserve of pglock.ReservedConns stays intact. A
+// holder uses one lock connection plus one fn connection: WithLiveSeat's
+// transaction, on which fn does every locked read and write.
+//
+// Lock order: the clearance lock, then (inside fn's transaction) the shared
+// seat gate and the seat row FOR SHARE, then whatever row locks fn takes. The
+// hold verb and Retire never take the clearance lock, so no cycle exists.
+const (
+	// ClearanceLockWait bounds the wait for the clearance lock (budget slot,
+	// connection and lock). The wait also ends when the caller's ctx does.
+	ClearanceLockWait = 5 * time.Second
+	// ClearanceFnBudget bounds fn's transaction once the lock is held: the
+	// pglock FnTimeout, and the deadline of the detached context fn's
+	// BEGIN, statements and COMMIT run on.
+	ClearanceFnBudget = 5 * time.Second
+	// clearanceLockName names the lock in pglock errors.
+	clearanceLockName = "watch clearance"
+)
+
+var (
+	// ErrClearanceLockUnavailable is a WithLiveSeatClearance call that never
+	// held the clearance lock: the wait ended (ClearanceLockWait or the
+	// caller's ctx; the pglock budget full or the lock held throughout), or
+	// pglock refused the call (a pool below pglock.MinPoolConns, a nested
+	// lock). It wraps the pglock or context error. fn never ran.
+	ErrClearanceLockUnavailable = errors.New("watchseat: watch clearance lock unavailable")
+	// ErrClearanceRepositoryMismatch is a WithLiveSeatClearance call whose
+	// repository is not the seat's: the lock it took is not the seat's
+	// repository lock, so fn is refused.
+	ErrClearanceRepositoryMismatch = errors.New("watchseat: clearance repository is not the seat's repository")
+)
+
+// clearanceLockKey is the clearance lock's int64 key, computed in Go: the
+// first 8 bytes of sha256("fishhawk:watch-clearance:" ||
+// account-or-"untenanted" || 0x00 || repository), the seatGateKey encoding
+// under its own domain prefix. The prefix keeps it disjoint from the seat
+// gate: a clearance holder's own transaction takes the seat gate SHARED while
+// the holder's session holds this key EXCLUSIVE, so a shared key would
+// self-block. An untenanted call hashes the literal "untenanted", so it has a
+// key of its own and never a NULL one.
+func clearanceLockKey(accountID *uuid.UUID, repository string) int64 {
+	h := sha256.New()
+	h.Write([]byte("fishhawk:watch-clearance:"))
+	if accountID != nil {
+		h.Write(accountID[:])
+	} else {
+		h.Write([]byte("untenanted"))
+	}
+	h.Write([]byte{0})
+	h.Write([]byte(repository))
+	sum := h.Sum(nil)
+	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // deliberate wrap: advisory-lock keys are opaque int64s
+}
+
+// clearanceFnContext is the context fn's transaction runs on once the lock is
+// held: lockCtx's values (the pglock nesting marker among them) without its
+// cancellation, bounded by ClearanceFnBudget. The caller can abandon the
+// wait, but not a transaction that already holds the lock, so a commit is
+// never cut off by the caller and a nil return always means COMMIT
+// succeeded.
+func clearanceFnContext(lockCtx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(lockCtx), ClearanceFnBudget)
+}
+
+// clearanceSeatFn wraps fn with the repository check: the lock is keyed by
+// the caller's repository, so fn runs only when that is the seat's.
+func clearanceSeatFn(repository string, fn func(ctx context.Context, tx pgx.Tx, seat Seat) error) func(ctx context.Context, tx pgx.Tx, seat Seat) error {
+	return func(ctx context.Context, tx pgx.Tx, seat Seat) error {
+		if seat.Repository != repository {
+			return fmt.Errorf("%w: seat %s is %q, clearance named %q", ErrClearanceRepositoryMismatch, seat.ID, seat.Repository, repository)
+		}
+		return fn(ctx, tx, seat)
+	}
+}
+
+// WithLiveSeatClearance implements Repository.
+func (p *PostgresRepository) WithLiveSeatClearance(ctx context.Context, accountID, seatID, repository string, fn func(ctx context.Context, tx pgx.Tx, seat Seat) error) error {
+	acct, err := accountParam(accountID)
+	if err != nil {
+		return err
+	}
+	id, err := uuid.Parse(seatID)
+	if err != nil {
+		return ErrNotFound
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, ClearanceLockWait)
+	defer cancel()
+	locked := false
+	err = pglock.WithSessionLock(waitCtx, p.pool, p.locks, clearanceLockKey(acct, repository),
+		pglock.Options{Name: clearanceLockName, FnTimeout: ClearanceFnBudget},
+		func(lockCtx context.Context) error {
+			locked = true
+			fnCtx, cancel := clearanceFnContext(lockCtx)
+			defer cancel()
+			return p.withLiveSeat(fnCtx, accountID, acct, id, clearanceSeatFn(repository, fn))
+		})
+	if err != nil && !locked {
+		return fmt.Errorf("%w: %w", ErrClearanceLockUnavailable, err)
+	}
+	return err
+}
+
 // MemoryRepository is an in-memory Repository with the same account,
 // uniqueness, retire and WithLiveSeat semantics, for tests. WithLiveSeat
 // passes a nil pgx.Tx; fn must not call back into the repository's Retire
@@ -527,6 +662,9 @@ type MemoryRepository struct {
 	live sync.RWMutex // WithLiveSeat holds it shared across fn; Retire exclusive
 	rows []Seat
 	now  func() time.Time
+	// clearance holds one 1-slot channel per (account, repository): the
+	// in-memory clearance lock (guarded by mu).
+	clearance map[string]chan struct{}
 
 	AttachErr     error
 	GetByTokenErr error
@@ -757,4 +895,40 @@ func (m *MemoryRepository) WithLiveSeat(ctx context.Context, accountID, seatID s
 		return ErrSeatRetired
 	}
 	return fn(ctx, nil, seat)
+}
+
+// clearanceSlot returns the (account, repository) clearance lock channel.
+func (m *MemoryRepository) clearanceSlot(accountID, repository string) chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.clearance == nil {
+		m.clearance = map[string]chan struct{}{}
+	}
+	k := accountID + "\x00" + repository
+	ch, ok := m.clearance[k]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		m.clearance[k] = ch
+	}
+	return ch
+}
+
+// WithLiveSeatClearance implements Repository with a per-(account,
+// repository) lock and a nil pgx.Tx. It has no connection budget: the wait is
+// bounded by ClearanceLockWait and the caller's ctx, and an ended wait
+// returns ErrClearanceLockUnavailable. fn runs on the same detached,
+// ClearanceFnBudget-bounded context as the Postgres store's.
+func (m *MemoryRepository) WithLiveSeatClearance(ctx context.Context, accountID, seatID, repository string, fn func(ctx context.Context, tx pgx.Tx, seat Seat) error) error {
+	slot := m.clearanceSlot(accountID, repository)
+	waitCtx, cancel := context.WithTimeout(ctx, ClearanceLockWait)
+	defer cancel()
+	select {
+	case slot <- struct{}{}:
+	case <-waitCtx.Done():
+		return fmt.Errorf("%w: %s: %w", ErrClearanceLockUnavailable, clearanceLockName, waitCtx.Err())
+	}
+	defer func() { <-slot }()
+	fnCtx, fnCancel := clearanceFnContext(ctx)
+	defer fnCancel()
+	return m.WithLiveSeat(fnCtx, accountID, seatID, clearanceSeatFn(repository, fn))
 }

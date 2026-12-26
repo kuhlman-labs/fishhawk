@@ -16,12 +16,11 @@ import (
 
 // The reverify resume's building blocks (#4190).
 //
-// A standalone open-PR stage whose committed-tree verify failed category C
-// after a SUCCESSFUL agent pass pins the last verify_run head
-// (verifyheadpin.go) — only when that head is the agent pass's own change,
-// verifyHeadNotAgentPass — and reports a `reverify` held-commit checkpoint. The next
-// dispatch is served that checkpoint and, instead of re-running the agent, runs
-// the helpers below over the pinned commit, in this order:
+// A standalone open-PR stage that fails committed verify category C can
+// report a reverify checkpoint only for an eligible agent-pass pin. A local
+// inspection pin can contain unreviewed fix edits and requires a fresh agent
+// pass. When served a recorded checkpoint, the next dispatch runs these
+// helpers over its commit without re-running the agent:
 //
 //  1. reverifyPrecheck — can this held commit be resumed at all? A miss is a
 //     FALLBACK token: the ordinary agent pass runs in the same dispatch.

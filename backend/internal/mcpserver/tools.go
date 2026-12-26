@@ -99,7 +99,7 @@ type runResolver struct {
 	// driveDispatchedStaleAfter, when non-zero, OVERRIDES the runner-liveness
 	// threshold (defaultDriveDispatchedStaleAfter) past which a stage this
 	// invocation did not spawn but that sits in 'dispatched' is treated as
-	// runner-less (dispatched_stale) rather than in-flight. Tests inject a tiny
+	// stale enough to probe for liveness. Tests inject a tiny
 	// value to exercise the stale stop without a 10-minute wait.
 	driveDispatchedStaleAfter time.Duration
 
@@ -301,12 +301,16 @@ func (r *runResolver) resolveWorkingDirForRun(ctx context.Context, runUUID uuid.
 // process's own directory (#1866). It returns nil for every other shape — a
 // non-child run, a child on a non-local backend, or a run we could not read.
 func refuseUnboundLocalDecompositionChild(runUUID uuid.UUID, runObj *Run) error {
-	if runObj == nil || runObj.DecomposedFrom == nil || runObj.RunnerKind != driveRunnerKindLocal {
+	// isDecompositionChild, not DecomposedFrom alone (E116.48 / #6201): a
+	// child whose parent is outside this token's visibility arrives with
+	// decomposed_from omitted and decomposed_from_redacted set, and must be
+	// refused exactly as a visible one rather than default to the process cwd.
+	if runObj == nil || !runObj.isDecompositionChild() || runObj.RunnerKind != driveRunnerKindLocal {
 		return nil
 	}
 	return fmt.Errorf(
-		"run %s is a local decomposition child of run %s and carries no bound working_dir, so its checkout cannot be resolved by inheritance; refusing rather than defaulting to this process's own directory (#1866). Pass working_dir explicitly as an absolute path for this call; children minted after E48.100 / #2547 inherit the parent's binding at mint and need no per-call value",
-		runUUID, *runObj.DecomposedFrom)
+		"run %s is a local decomposition child of %s and carries no bound working_dir, so its checkout cannot be resolved by inheritance; refusing rather than defaulting to this process's own directory (#1866). Pass working_dir explicitly as an absolute path for this call; children minted after E48.100 / #2547 inherit the parent's binding at mint and need no per-call value",
+		runUUID, runObj.decomposedFromLabel())
 }
 
 // runForWorkingDir reads the run backing the working_dir ladder (E66.42 /
@@ -404,6 +408,7 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	registerFixupStage(srv, resolver)
 	registerWaiveConcern(srv, resolver)
 	registerWaiveConcerns(srv, resolver)
+	srv.AddReceivingMiddleware(bulkWaiveDisplay)
 	// E83.53 / #4086: the human-only resolve-with-evidence counterpart to the
 	// operator_evidence_routed veto, adjacent to the waive it is NOT.
 	registerResolveConcerns(srv, resolver)
@@ -1887,14 +1892,94 @@ type DriveStatus struct {
 }
 
 // runDriveView decodes GET /v0/runs/{run_id} into the thin Run mirror
-// plus the drive read surfaces (#1023) the client.go Run shape does
-// not carry. Local to the get_run_status tool — its only consumer.
+// plus the drive and fix-up observations shared by status and post-stage
+// snapshots. Keep the advisory off the thin Run used by lists and writes.
 type runDriveView struct {
 	Run
+	FixupWarning  string           `json:"fixup_warning"`
+	FixupRoutes   []fixupRoute     `json:"fixup_routes"`
 	Drive         bool             `json:"drive"`
 	DerivedStatus string           `json:"derived_status"`
 	NextAction    *RunNextAction   `json:"next_action"`
 	AutoAdvanced  []RunAutoAdvance `json:"auto_advanced"`
+}
+
+// The SDK sorts object keys when it validates structured content. Its
+// default text would therefore put actions, events or long route lists
+// before the warning. Render the same typed output in declaration order,
+// after any budgeting, without adding a second copy of the warning.
+func fixupDisplay[T any](out T, warned bool) (*mcp.CallToolResult, T, error) {
+	if !warned {
+		return nil, out, nil
+	}
+	data, err := json.Marshal(out)
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, out, err
+}
+
+// bulkWaiveDisplay restores declaration order after SDK validation so even
+// a full batch of affected IDs follows the warning. Keep the SDK's structured
+// result and leave other tools, refusals and clean batches untouched.
+func bulkWaiveDisplay(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		result, err := next(ctx, method, req)
+		call, ok := req.(*mcp.CallToolRequest)
+		if !ok || call.Params.Name != "fishhawk_waive_concerns" {
+			return result, err
+		}
+		reply, ok := result.(*mcp.CallToolResult)
+		if !ok || reply.IsError {
+			return result, err
+		}
+		raw, _ := reply.StructuredContent.(json.RawMessage)
+		var out WaiveConcernsOutput
+		if json.Unmarshal(raw, &out) == nil && out.Result.FixupWarning != "" {
+			display, _, err := fixupDisplay(out, true)
+			if err == nil {
+				reply.Content = display.Content
+			}
+		}
+		return result, err
+	}
+}
+
+// finishNextActions runs once after all folds, including queue rewrites.
+// Only decorate display text on the freshly classified actions. Even on an
+// older response or a clean sample the head can move before approval.
+func (v *runDriveView) finishNextActions(na *NextActions) {
+	foldFixupAdvisory(na, v.FixupWarning, v.FixupRoutes)
+	for i, a := range na.Actions {
+		switch a.Action {
+		case "approve_pr":
+			// The ordinary ritual already starts with the checklist.
+			if a.Precondition != approvePRPreApprovalChecklist {
+				na.Actions[i].Reason = fixupPreApprovalAdvice + a.Reason
+			}
+		case "dismiss_review", "merge_and_file_follow_up", "review_pull_request":
+			na.Actions[i].Reason = fixupPreApprovalAdvice + a.Reason
+		case "fishhawk_get_merge_queue":
+			if q := v.MergeCandidateQueue; q != nil && q.DispatchClaimOrphan == "orphaned" && q.Phase != "merging" && q.ApprovalWaitStartedAt != nil {
+				na.Actions[i].Reason = fixupPreApprovalAdvice + a.Reason
+			}
+		case "fishhawk_merge_run":
+			na.Actions[i].Precondition = fixupPreApprovalAdvice + a.Precondition
+			// Make room for the checklist in compact status. Only shorten
+			// the stock explanation, never a queue remedy or drive detail.
+			if a.Reason == mergeRunAction(&v.Run).Reason {
+				na.Actions[i].Reason = "Records your verdict in the audit chain, merges by the declared method, waits for completion and shows the dev-host step."
+			}
+		}
+	}
+}
+
+// The review hint also survives a failed post-stage run read. Keep the
+// classifier's input intact and qualify its approval alternative on display.
+func reviewHintForDisplay(h *ReviewActionHint) *ReviewActionHint {
+	if h == nil {
+		return nil
+	}
+	display := *h
+	display.Message = fixupPreApprovalAdvice + h.Message
+	return &display
 }
 
 // driveStatus distills the view into the tool's drive_status block.
@@ -1942,7 +2027,7 @@ type GetRunStatusInput struct {
 	// values with a marker pointing at fishhawk_list_audit, where the full
 	// shape always remains available. verdict/severity/category keys are
 	// retained regardless of this flag.
-	IncludeAuditHashes bool `json:"include_audit_hashes,omitempty" jsonschema:"include each recent_audit entry's verifier-only hash-chain fields (entry_hash + prev_hash) AND its full untruncated payload string values; both are dropped/truncated by default to stay within the tool-result token budget. The full shape always remains available on fishhawk_list_audit. verdict/severity/category keys are present regardless of this flag"`
+	IncludeAuditHashes bool `json:"include_audit_hashes,omitempty" jsonschema:"include each recent_audit entry's verifier-only hash-chain fields (entry_hash + prev_hash) AND its full untruncated payload string values; both are dropped/truncated by default to stay within the tool-result token budget. The full shape always remains available on fishhawk_list_audit, but a payload the server projected for run-lineage visibility (a <key>_redacted marker or [redacted run]) no longer hashes to its entry_hash: verify with fishhawk_verify_run (chain=true) or the JSON export. verdict/severity/category keys are present regardless of this flag"`
 	// IncludeCacheStages restores cache_efficiency.stages[] — the per-stage
 	// (plan_review / implement_review / agent) breakdown. Defaults false: the
 	// compact default collapses it to the run-level rollup scalars.
@@ -1954,6 +2039,15 @@ type GetRunStatusInput struct {
 // the agent reads them in the order the pipeline executes; audit
 // rows come back time-descending so "most recent" is item 0.
 type GetRunStatusOutput struct {
+	// NextActions is the server-suggested next-action block (#1024): the
+	// classified run lifecycle state plus at least one legal next action
+	// for every non-terminal run, generalizing review_action_hint across
+	// the whole lifecycle. Computed entirely from the data fetched above
+	// (pure function — never fails the snapshot). Display-only, never
+	// gates the run. For drive-enabled runs the drive next_action is
+	// folded in as the first entry so the two surfaces agree.
+	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Every non-terminal run carries at least one action; terminal runs carry the state with no actions. Display-only — never gates the run"`
+
 	Run         Run          `json:"run"`
 	Stages      []Stage      `json:"stages" jsonschema:"ordered by sequence ascending"`
 	RecentAudit []AuditEntry `json:"recent_audit" jsonschema:"time-descending; item 0 is the most recent"`
@@ -2018,15 +2112,9 @@ type GetRunStatusOutput struct {
 	// Omitted when no gate interval has resolved yet or the fetch failed —
 	// DISPLAY-ONLY, never gates a run.
 	Latency *RunLatency `json:"latency,omitempty" jsonschema:"per-run gate-latency (wait-on-human) rollup derived from the audit-chain timestamps (#1702): a gates[] breakdown of the time parked at each human gate (plan_approval, implement_review_to_dispatch, checks_green_to_merge) with each gate's opened_at/closed_at/wait_seconds, plus total_wait_on_human_seconds and the run's end-to-end wall_clock_seconds. Omitted when no gate interval has resolved. Display-only — never blocks the run"`
-	// ReviewActionHint is a display-only next-action pointer (#777) surfaced
-	// when the implement review has landed with unresolved approve_with_concerns
-	// concerns and the bounded fix-up budget is not yet spent. It points at
-	// fishhawk_fixup_stage (route the concerns back to the agent) vs approving
-	// to merge, plus the concern count and remaining fix-up budget. Omitted
-	// when there is no actionable concern or the budget is exhausted — never
-	// gates the run (mirrors the periodic-budget block). Not surfaced on
-	// fishhawk_start_run: no implement review exists at run start.
-	ReviewActionHint *ReviewActionHint `json:"review_action_hint,omitempty" jsonschema:"display-only next-action pointer when an implement review returned unresolved approve_with_concerns concerns and the fix-up budget is not spent; points at fishhawk_fixup_stage vs approving to merge. Omitted when there is nothing to act on. Never gates the run"`
+	// ReviewActionHint explains available options, including when the
+	// normal fix-up budget is spent. It never gates the run.
+	ReviewActionHint *ReviewActionHint `json:"review_action_hint,omitempty" jsonschema:"display-only options for open implement concerns and the remaining fix-up budget. Check fishhawk_get_gate_view before acting. Omitted when there is nothing to act on."`
 	// ImplementReviewMergeHint is a display-only merge-readiness warning (#947
 	// local-loop parity) surfaced while the implement-stage agent review is
 	// 'pending' (dispatched, no terminal verdict). It mirrors the backend's
@@ -2047,14 +2135,6 @@ type GetRunStatusOutput struct {
 	// operator sees which transitions advanced themselves and what
 	// the run waits on them for. Omitted for non-drive runs.
 	DriveStatus *DriveStatus `json:"drive_status,omitempty" jsonschema:"drive-mode read view (#1023): which transitions auto-advanced (auto_advanced, oldest first), the distilled operator next step (next_action), and the derived awaiting_merge presentation status when every gate is resolved and required checks are green. Omitted entirely for non-drive runs"`
-	// NextActions is the server-suggested next-action block (#1024): the
-	// classified run lifecycle state plus at least one legal next action
-	// for every non-terminal run, generalizing review_action_hint across
-	// the whole lifecycle. Computed entirely from the data fetched above
-	// (pure function — never fails the snapshot). Display-only, never
-	// gates the run. For drive-enabled runs the drive next_action is
-	// folded in as the first entry so the two surfaces agree.
-	NextActions *NextActions `json:"next_actions,omitempty" jsonschema:"server-suggested next actions (#1024): the classified run lifecycle state plus the legal next moves — each entry names the tool to call (with key params), its precondition, what it consumes (none, fixup_budget, retry_budget, approval_slot, new_run), and a one-line reason. Every non-terminal run carries at least one action; terminal runs carry the state with no actions. Display-only — never gates the run"`
 	// Precedent is the bounded precedent block for the run's open human gate
 	// (E75.4 / #3732, ADR-082 decision (c)), hoisted off the single-run read's
 	// run.precedent so it sits beside next_actions and appears once. It is
@@ -2241,6 +2321,20 @@ the full ordered stage list (each stage's id / type / state /
 executor / timing / failure category if any), and the N most-recent
 audit entries time-descending (default 5; capped at 50).
 
+When plan, implement or acceptance reads dispatched, poll this tool first.
+The wait status is pending. Dispatch does not prove a runner started.
+Check GET /v0/runs/{run_id} (runner_kind and runner_kind_resolved) and
+GET /v0/runs/{run_id}/stages. Even resolved local routing can coexist with
+hosted work. ` + hostDispatchInspection + `
+A 500 followed by transitioned=false can leave a slot held. Verify the
+holder and escalate unclear routing or a lingering hold. Never replay the
+marker. Dispatch only a fresh eligible local park without competing work.
+
+Check next_actions.fixup_warning and fixup_routes for unsettled implement
+passes across the run, independent of audit_limit and review prose. The
+warning survives compaction. Retrieve omitted routes with fishhawk_get_gate_view.
+` + fixupPreApprovalAdvice + `
+
 The response is compact by default to stay within the tool-result token
 budget: the heavy issue_context (issue body + all comments) and reviewer
 free-text prose (implement_reviews[] free_form + concern notes, plus
@@ -2259,7 +2353,8 @@ include_audit_hashes=true to restore the recent_audit hash-chain fields
 AND the untruncated payload values together (one flag, not split), and
 include_cache_stages=true to restore the cache_efficiency per-stage
 breakdown. The full audit/hash shape always remains available on
-fishhawk_list_audit.
+fishhawk_list_audit; a payload projected for run-lineage visibility no
+longer hashes to its entry_hash (verify with fishhawk_verify_run).
 
 Also returns plan_stage_wait_status + implement_stage_wait_status — each a
 StageWaitStatus whose status is one of
@@ -2355,11 +2450,9 @@ view and the originating plan_reviewed / implement_reviewed audit entry
 remain the surfaces for the full untruncated note.
 
 Also returns review_action_hint when the implement review landed with
-unresolved approve_with_concerns concerns and the bounded fix-up budget
-is not yet spent: a one-line pointer at fishhawk_fixup_stage (route the
-concerns back to the agent) vs approving to merge, with the concern
-count and remaining fix-up budget. Display-only — never gates the run;
-omitted when there is nothing to act on or the budget is exhausted.
+unresolved approve_with_concerns concerns. It names the open count,
+remaining fix-up budget and available options even when the normal budget
+is spent. This hint never gates the run.
 
 Also returns implement_review_merge_hint while the implement-stage agent
 review is still pending (dispatched, no verdict yet): a display-only
@@ -2665,6 +2758,11 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 	// mistake this surface exists to prevent.
 	groomingApplyStatus := r.groomingApplyStatusFor(ctx, runID)
 	foldGroomingApplyAdvisory(runRow, groomingApplyStatus, nextActions)
+	view.finishNextActions(nextActions)
+	mergeHint := implementReviewMergeHint(implementReviewStatus)
+	if mergeHint != "" {
+		mergeHint = fixupPreApprovalAdvice + mergeHint
+	}
 
 	// Compact-by-default projection (#1727), applied AFTER all reads and
 	// helper computations (next_actions/wait-status/hints saw the full
@@ -2712,8 +2810,8 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 		CacheEfficiency:           cacheEfficiency,
 		Cost:                      runCost,
 		Latency:                   runLatency,
-		ReviewActionHint:          reviewActionHint,
-		ImplementReviewMergeHint:  implementReviewMergeHint(implementReviewStatus),
+		ReviewActionHint:          reviewHintForDisplay(reviewActionHint),
+		ImplementReviewMergeHint:  mergeHint,
 		DriveStatus:               view.driveStatus(),
 		NextActions:               nextActions,
 		ChildrenStatus:            childrenStatus,
@@ -2794,7 +2892,7 @@ func (r *runResolver) getRunStatus(ctx context.Context, req *mcp.CallToolRequest
 	if err != nil {
 		return nil, GetRunStatusOutput{}, fmt.Errorf("bound run status response: %w", err)
 	}
-	return nil, bounded, nil
+	return fixupDisplay(bounded, view.FixupWarning != "")
 }
 
 // securityFindingsFor distills the run's unresolved high-severity
@@ -3457,7 +3555,7 @@ type StartRunInput struct {
 	WorkflowSHA    string `json:"workflow_sha,omitempty" jsonschema:"blob SHA of the spec file; auto-computed from the discovered spec when omitted and working_dir resolves a checkout. The spec bytes are pinned at creation and fixed for the run's life: a later .fishhawk/workflows.yaml edit needs a new run"`
 	TriggerSource  string `json:"trigger_source,omitempty" jsonschema:"one of 'cli', 'github_issue', 'ui', 'on_demand'; defaults to 'cli' when omitted, auto-flips to 'github_issue' when issue or issue_context is set. Pass 'on_demand' explicitly to start a NON-DIFF run (e.g. backlog_grooming, whose applies_to declares trigger: [scheduled, on_demand]); an explicit value is never overridden by the auto-flip, so 'on_demand' can be combined with issue/issue_context"`
 	TriggerRef     string `json:"trigger_ref,omitempty" jsonschema:"optional reference (e.g. 'issue:42') threading the run to its trigger; auto-derived from issue when omitted"`
-	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"E8.2 idempotency token; a second call with the same (repo, key) returns the existing run with Idempotent=true instead of fresh-creating"`
+	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema:"Retry a start in the same repository with this key for Idempotent=true. A recovery key is bound to its immediate parent and conflicts here (409 idempotency_key_conflict). Use a fresh key for a new operation. An in-place decomposition child re-drive neither checks nor stores this key."`
 
 	// RunnerKind tags the execution backend (ADR-022 / #388).
 	// Empty defaults to github_actions at the backend; the local-
@@ -3661,10 +3759,12 @@ remote default branch as last fetched), comments over the per-comment
 cap, and comments over the total comment budget (how many of the oldest
 the plan prompt drops). Warnings never block the create.
 
-Idempotency: when idempotency_key is set, a previously-created run
-with the same (repo, key) returns 200 with Idempotent=true instead
-of fresh-creating a duplicate. Re-running this call after a network
-hiccup is safe.
+Retry a start with the same repository and idempotency_key to get
+the original run with Idempotent=true, even if valid inputs changed.
+Use a fresh key for a new run. A key used to create a recovery run
+is bound to its immediate parent and returns 409 idempotency_key_conflict
+here. An in-place decomposition child re-drive neither checks nor
+stores this key.
 
 Returns the canonical Run row + an Idempotent flag.
 `),
@@ -4168,9 +4268,8 @@ decomposition child, and FAILS CLOSED — refusing too — when the
 run row cannot be read to determine parentage, because the
 mutation it guards is irreversible. orphan_parent_ok:true is the
 single override for both refusals and surfaces a warning naming
-the orphaned parent. To clear a stage stranded in
-dispatched/running, use fishhawk_reap_stage then
-fishhawk_retry_stage instead of cancelling.
+the orphaned parent. For a suspected strand, inspect the child first.
+` + reapInspection + `
 
 Restarting after a fix-up dead end (fixup_ceiling_reached, or a route
 that keeps delivering nothing): fold the verified findings into the
@@ -4218,15 +4317,17 @@ func (r *runResolver) cancelRun(ctx context.Context, req *mcp.CallToolRequest, i
 // verb that un-cancels a run. Decision table:
 //
 //   - GetRun error + no override  -> REFUSE naming the read error and the
-//     override. This is deliberately the OPPOSITE posture from guardHostDispatch
-//     / guardSiblingStageInFlight, which fail OPEN: those guard a NON-destructive
-//     dispatch decision where failing open costs at most a retry, while this
-//     guards an irreversible mutation. The cost of a backend hiccup is now one
-//     flag, not an unrecoverable parent.
+//     override. Like guardSiblingStageInFlight on a failed stage-list
+//     read, this fails closed. The separate guardHostDispatch GetRun
+//     advisory cannot establish parentage for an irreversible cancel.
 //   - GetRun error + override     -> proceed with a warning naming the run and
 //     the read error.
-//   - DecomposedFrom == nil       -> proceed unchanged, no warning. The common
-//     non-child path; the cost is one extra read.
+//   - not a child                 -> proceed unchanged, no warning. The common
+//     non-child path; the cost is one extra read. "Child" is
+//     isDecompositionChild: decomposed_from present OR decomposed_from_redacted
+//     (E116.48 / #6201), so a child whose parent is outside this token's
+//     visibility is refused like a visible one and its message names no
+//     ancestor id (decomposedFromLabel).
 //   - a child + no override       -> REFUSE naming the parent run id and the
 //     override.
 //   - a child + override          -> proceed with a warning naming the parent
@@ -4239,24 +4340,24 @@ func (r *runResolver) guardDecompositionChildCancel(ctx context.Context, runID u
 	if err != nil {
 		if !orphanParentOK {
 			return nil, fmt.Errorf(
-				"refusing to cancel run %s: its decomposition parentage could not be read (%v), and cancelling a decomposition CHILD permanently wedges its parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can. Retry once the backend read recovers, or pass orphan_parent_ok:true to cancel anyway. To clear a stage stranded in dispatched/running, use fishhawk_reap_stage then fishhawk_retry_stage instead",
+				"refusing to cancel run %s: its decomposition parentage could not be read (%v), and cancelling a decomposition CHILD permanently wedges its parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can. Retry once the backend read recovers, or pass orphan_parent_ok:true to cancel anyway. "+reapInspectionErr,
 				runID, err)
 		}
 		return []string{fmt.Sprintf(
 			"orphan_parent_ok overrode the fail-closed decomposition-child guard: run %s's parentage could not be read (%v), so if this run IS a decomposition child its parent is now permanently unconsolidatable",
 			runID, err)}, nil
 	}
-	if got.DecomposedFrom == nil {
+	if !got.isDecompositionChild() {
 		return nil, nil
 	}
 	if !orphanParentOK {
 		return nil, fmt.Errorf(
-			"refusing to cancel run %s: it is a decomposition CHILD of parent run %s, and cancelling it permanently wedges that parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can, and no verb un-cancels a run. To clear a stage stranded in dispatched/running use fishhawk_reap_stage then fishhawk_retry_stage; to abandon the whole decomposition cancel the PARENT run. Pass orphan_parent_ok:true to cancel this child anyway",
-			runID, *got.DecomposedFrom)
+			"refusing to cancel run %s: it is a decomposition CHILD of %s, and cancelling it permanently wedges that parent — fishhawk_consolidate_slices requires every child to have SUCCEEDED, which a cancelled child never can, and no verb un-cancels a run. To abandon the whole decomposition cancel the PARENT run. Pass orphan_parent_ok:true to cancel this child anyway. "+reapInspectionErr,
+			runID, got.decomposedFromLabel())
 	}
 	return []string{fmt.Sprintf(
-		"orphan_parent_ok overrode the decomposition-child guard: run %s is a child of parent run %s, which is now permanently unconsolidatable — fishhawk_consolidate_slices can never complete for it because a cancelled child can never be SUCCEEDED",
-		runID, *got.DecomposedFrom)}, nil
+		"orphan_parent_ok overrode the decomposition-child guard: run %s is a child of %s, which is now permanently unconsolidatable — fishhawk_consolidate_slices can never complete for it because a cancelled child can never be SUCCEEDED",
+		runID, got.decomposedFromLabel())}, nil
 }
 
 // runStateProbe reads a run's live state for the detached registry's cancel
@@ -4512,6 +4613,11 @@ declared base, so an operator whose branch fell BEHIND never has to resolve
 in a worktree and push to a runner-owned branch (ADR-035 sole-writer
 invariant preserved — the operator authorizes, the App installation writes).
 
+Before rebasing, check fishhawk_get_gate_view. result.fixup_warning and
+result.fixup_refs describe the pre-rebase observation, even on a conflict
+handoff or a queued pass converted to verify-only. They cannot prevent races.
+` + fixupPreApprovalAdvice + `
+
 MECHANISM, stated plainly because this verb's NAME is misleading: the forge
 REST API exposes no rebase primitive, so this
 merges the declared base INTO the run branch
@@ -4693,7 +4799,7 @@ func (r *runResolver) rebaseRunBranch(ctx context.Context, _ *mcp.CallToolReques
 	if err != nil {
 		return nil, RebaseRunBranchOutput{}, fmt.Errorf("rebase run branch: %w", err)
 	}
-	return nil, RebaseRunBranchOutput{Result: *res}, nil
+	return fixupDisplay(RebaseRunBranchOutput{Result: *res}, res.FixupWarning != "")
 }
 
 // RetryStageInput is the fishhawk_retry_stage tool's input schema
@@ -4705,30 +4811,12 @@ type RetryStageInput struct {
 // RetryStageOutput surfaces the post-retry Stage row plus what (if
 // anything) has to happen next (E45.89 / #3624).
 //
-// Category-A/C retries re-open the stage to `pending` and the backend
-// hands it to the orchestrator, which RE-FETCHES the stage before the
-// response returns — so the state you get back is the outcome, and it
-// depends on the run's execution channel. For runner_kind
-// github_actions / gitlab_ci the orchestrator fires the fresh CI
-// dispatch and the state is `dispatched`. For runner_kind local there
-// is no workflow to dispatch (ADR-024: the runner is host-spawned), so
-// the state is `awaiting_host_dispatch` and NOTHING is driving the
-// stage. Category-D SLA-timeout retries land in `awaiting_approval` (a
-// gate re-opened, no dispatch), and a decomposed-parent implement
-// restore lands in `awaiting_children`. Category-B / gate-rejected
-// don't reach this output — they surface as a tool error from the
-// backend's 422.
-//
-// Read Parked / NextStep rather than assuming any one of those: they
-// are derived from the returned Stage.State, so the caller never has to
-// poll a stage nothing is driving.
+// Parked and NextStep describe the observed retry disposition. A stage
+// snapshot alone cannot rule out a concurrent launch or a queued waiter.
 type RetryStageOutput struct {
-	Stage Stage `json:"stage"`
-	// Parked is true when the retry re-opened the stage but nothing is
-	// driving it, so the caller MUST make a separate host-dispatch call.
-	Parked bool `json:"parked" jsonschema:"true when the retry re-opened the stage but nothing is driving it (stage.state awaiting_host_dispatch, the runner_kind local park, or pending when the orchestrator handoff was absent or errored) — the caller must dispatch it from the host; false when the orchestrator genuinely dispatched it or the stage re-opened at a gate"`
-	// NextStep is the single pre-filled follow-on call on a park.
-	NextStep *SuggestedAction `json:"next_step,omitempty" jsonschema:"the single pre-filled call to make when parked is true: fishhawk_dispatch_stage (or fishhawk_run_children keyed on the parent run id when this stage belongs to a decomposed child). Absent when the orchestrator genuinely dispatched the stage, when it re-opened at a gate (awaiting_approval / awaiting_children), or when the state is unrecognised"`
+	Stage    Stage            `json:"stage"`
+	Parked   bool             `json:"parked" jsonschema:"true for pending or awaiting_host_dispatch. Check fishhawk_get_run_status, routing, ownership and the slot before acting"`
+	NextStep *SuggestedAction `json:"next_step,omitempty" jsonschema:"candidate call on a park only. Use fishhawk_dispatch_stage or fishhawk_run_children on the parent for a child only after verifying a fresh eligible local park without competing work"`
 	// Warnings carries best-effort degradations that did not fail the retry.
 	Warnings []string `json:"warnings,omitempty" jsonschema:"best-effort degradations that did NOT fail the retry — e.g. the run row could not be read, so the decomposition-child check was skipped and next_step names fishhawk_dispatch_stage"`
 }
@@ -4776,35 +4864,20 @@ category:
                          to awaiting_approval), gate-rejected does
                          not (file a fresh run instead).
 
-THIS TOOL NEVER SPAWNS A RUNNER. What an A/C retry reaches depends on
-runner_kind:
+THIS TOOL NEVER SPAWNS A RUNNER. Check fishhawk_get_run_status after an
+A/C retry. ` + retryHandoffGuidance + `
 
-  - runner_kind github_actions / gitlab_ci: the orchestrator fires a
-    fresh workflow_dispatch and the stage lands dispatched. Nothing
-    more to do — poll it.
-  - runner_kind local: there is NO workflow to dispatch (ADR-024 — the
-    runner is a host-spawned subprocess the backend has no channel to
-    start), so the re-opened stage normally parks at
-    awaiting_host_dispatch and NOTHING is driving it until you make a
-    separate fishhawk_dispatch_stage (or fishhawk_run_stage) call —
-    fishhawk_run_children for a decomposition child.
-
-A local retry does not ALWAYS land at awaiting_host_dispatch: it can
-also land at pending (the orchestrator handoff was absent or errored,
-equally un-driven and needing the same host dispatch),
-awaiting_approval (a category-D SLA-timeout gate re-open — approve it,
-do not dispatch it) or awaiting_children (a decomposed-parent restore
-— the fan-in sweeper and fishhawk_consolidate_slices re-engage, so no
-host dispatch belongs there). So DISPATCH ONLY on
-awaiting_host_dispatch (or pending); for any other state read the
-returned stage.state and next_step and act on those.
-
-Read them off the response rather than deriving them: parked is true
-exactly when nothing is driving the re-opened stage, and next_step
-carries that follow-on call pre-filled (absent when the orchestrator
-genuinely dispatched, when the stage re-opened at a gate, or when the
-state is unrecognised) — so the park is never discovered by polling for
-a dispatch that will not come.
+  - For github_actions / gitlab_ci the orchestrator can submit hosted
+    work (workflow_dispatch on GitHub). Poll dispatched attempts and
+    check hosted jobs. A local hint alone does not rule them out.
+  - For runner_kind local a retry can reach awaiting_host_dispatch.
+    pending is also possible after an incomplete handoff. parked reflects
+    either state. Treat next_step as a candidate. DISPATCH ONLY on a
+    verified fresh local park with no active waiter or competing work.
+    Use fishhawk_dispatch_stage (or fishhawk_run_stage), or
+    fishhawk_run_children on the parent for a decomposition child.
+  - Follow awaiting_approval at its gate. For awaiting_children follow
+    fan-in and fishhawk_consolidate_slices. Neither calls for dispatch.
 
 CHECKPOINT REFS (#5215). A failed implement stage's failure_reason, and the
 inspect_checkpoint_ref next_actions entry's params.ref, may name a
@@ -4831,7 +4904,7 @@ func (r *runResolver) retryStage(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 	retried, err := r.api.RetryStage(ctx, stageID)
 	if err != nil {
-		return nil, RetryStageOutput{}, fmt.Errorf("retry stage: %w", err)
+		return nil, RetryStageOutput{}, fmt.Errorf("retry stage: %w. Check fishhawk_get_run_status. "+retryHandoffErr, err)
 	}
 	out := RetryStageOutput{Stage: *retried}
 	// The extra run read is paid ONLY on a park (E45.89 / #3624): the

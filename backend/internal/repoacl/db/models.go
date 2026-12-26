@@ -10,14 +10,15 @@ import (
 )
 
 type RepoAclEntry struct {
-	ID         uuid.UUID          `json:"id"`
-	Provider   string             `json:"provider"`
-	Subject    string             `json:"subject"`
-	Repo       string             `json:"repo"`
-	Permission string             `json:"permission"`
-	CheckedAt  pgtype.Timestamptz `json:"checked_at"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	ID           uuid.UUID          `json:"id"`
+	Provider     string             `json:"provider"`
+	Subject      string             `json:"subject"`
+	Repo         string             `json:"repo"`
+	Permission   string             `json:"permission"`
+	CheckedAt    pgtype.Timestamptz `json:"checked_at"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	RepositoryID *uuid.UUID         `json:"repository_id"`
 }
 
 type RepoAclPurgeWatermark struct {

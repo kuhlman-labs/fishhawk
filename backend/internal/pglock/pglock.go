@@ -1,8 +1,13 @@
-// Package pglock runs Postgres SESSION-level advisory locks that hold one
-// pooled connection while the caller's fn runs on others, and puts every such
-// lock holder on ONE holder budget per pool (#4591).
+// Package pglock shares ONE holder budget per Postgres pool (#4591).
 //
-// The hazard it closes: a holder keeps its lock connection for as long as fn
+// Store lock helpers such as mergequeue.(*PostgresStore).WithMergeIntentLock use the
+// WithSessionLock contract: the dedicated lock connection runs no
+// transaction while fn runs on other connections.
+//
+// WithTxAttempt owns a local transaction and takes no lock of its own.
+// The caller chooses locks in try and uses the same Tx in effect.
+//
+// The session-lock hazard: a holder keeps its lock connection for as long as fn
 // runs, and fn acquires further connections from the SAME pool. With enough
 // concurrent holders the lock connections alone exhaust the pool and every fn
 // waits forever for a connection only another waiting fn could release
@@ -18,27 +23,28 @@
 // connections stay free for non-lock work (health checks, the boot sweep,
 // tickers, handlers) even when every holder slot is taken. A pool smaller
 // than MinPoolConns (ReservedConns + one lock connection + one fn connection)
-// cannot run a holder without eating into that headroom, so WithSessionLock
-// refuses it with ErrPoolTooSmall rather than risk a stall.
+// cannot run a holder without eating into that headroom, so both helpers
+// refuse it with ErrPoolTooSmall.
 //
 // The sizing is deadlock-free only under two invariants:
 //
-//  1. At most ONE extra connection per fn. A holder's fn holds at most one
+//  1. At most ONE extra connection per session fn. It holds at most one
 //     further pool connection at a time (sequential queries, or one
 //     transaction at a time). A fn that holds a transaction open while it
-//     acquires a second connection reopens hold-and-wait.
+//     acquires a second connection reopens hold-and-wait. Transaction
+//     callbacks use only the supplied Tx.
 //  2. No nesting. A fn never takes another pglock lock. This is ENFORCED: fn
-//     runs on a context marked by this package, and WithSessionLock refuses a
+//     runs on a context marked by this package, and either helper refuses a
 //     marked context with ErrNestedLock before it takes a slot or a
 //     connection.
 //
-// Goroutines spawned from fn and detached from it (for example the server's
+// Goroutines detached from a session fn (for example the server's
 // pumpMergeCandidateQueueDetached) are ordinary NON-lock load bounded by their
 // own contexts; they are NOT fn's one extra connection. Such work must start
 // from Detach(ctx), which drops fn's cancellation and clears the nesting
 // marker, so a lock it legitimately takes later is not refused as nested.
 //
-// # Acquisition
+// # Session acquisition
 //
 // Each attempt takes a budget slot, then a pooled connection, then TRIES the
 // lock (pg_try_advisory_lock). A held lock releases both the slot and the
@@ -48,7 +54,7 @@
 // its error even when pgx reports the interrupted write as a net timeout
 // (both are wrapped).
 //
-// # fn deadline, unlock, lapse
+// # Session fn deadline, unlock, lapse
 //
 // fn runs on a context bounded by Options.FnTimeout (required, and applied
 // even when the caller's ctx has no deadline). The bound is cooperative: it
@@ -73,6 +79,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -83,9 +90,9 @@ const (
 	// MinPoolConns is the smallest pool a holder may run on: the reserve
 	// plus one lock connection and one fn connection.
 	MinPoolConns = ReservedConns + 2
-	// Poll is how often WithSessionLock re-tries a held lock.
+	// Poll is the interval between busy attempts.
 	Poll = 25 * time.Millisecond
-	// UnlockTimeout bounds the unlock after fn.
+	// UnlockTimeout bounds session unlock or transaction cleanup.
 	UnlockTimeout = 5 * time.Second
 )
 
@@ -96,7 +103,7 @@ var (
 	// overlapped fn. fn's writes stand; the caller decides.
 	ErrLockLapsed = errors.New("pglock: advisory lock lapsed")
 	// ErrInvalidOptions is a call refused before any slot or connection is
-	// taken: a nil pool or a non-positive FnTimeout. fn never ran.
+	// taken: a nil pool, non-positive FnTimeout or nil transaction callback.
 	ErrInvalidOptions = errors.New("pglock: invalid lock options")
 	// ErrBudgetMismatch is a nil budget, or one BudgetFor built for another
 	// pool. fn never ran.
@@ -168,7 +175,8 @@ func forget(key weak.Pointer[pgxpool.Pool]) {
 type Options struct {
 	// Name prefixes every error and names the lock in an ErrNestedLock.
 	Name string
-	// FnTimeout bounds fn's context. Required (> 0).
+	// FnTimeout bounds the session fn or the combined transaction callbacks.
+	// Required (> 0).
 	FnTimeout time.Duration
 }
 
@@ -187,7 +195,7 @@ func heldBy(ctx context.Context) *held {
 // handed and not since passed through Detach.
 func InLock(ctx context.Context) bool { return heldBy(ctx) != nil }
 
-// Detach returns a context for work spawned from fn that outlives or runs
+// Detach returns a context for work spawned from a session fn that outlives or runs
 // beside it: fn's cancellation and deadline are dropped (context values are
 // kept) and the nesting marker is cleared. The caller must bound the detached
 // work with its own deadline; it is ordinary non-lock load, not fn's extra
@@ -200,6 +208,25 @@ func Detach(ctx context.Context) context.Context {
 // key, under budget b (which must be BudgetFor(pool)). See the package doc
 // for the acquisition, deadline, unlock and lapse contract.
 func WithSessionLock(ctx context.Context, pool *pgxpool.Pool, b *Budget, key int64, opts Options, fn func(context.Context) error) error {
+	if err := validate(ctx, pool, b, opts); err != nil {
+		return err
+	}
+	for {
+		ran, err := attempt(ctx, pool, b, key, opts, fn)
+		if ran || err != nil {
+			return err
+		}
+		t := time.NewTimer(Poll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return fmt.Errorf("%s: %w", opts.Name, ctx.Err())
+		case <-t.C:
+		}
+	}
+}
+
+func validate(ctx context.Context, pool *pgxpool.Pool, b *Budget, opts Options) error {
 	if outer := heldBy(ctx); outer != nil {
 		return fmt.Errorf("%w: %s requested inside %s's fn (a lock fn must not take another pglock lock)",
 			ErrNestedLock, opts.Name, outer.name)
@@ -217,19 +244,7 @@ func WithSessionLock(ctx context.Context, pool *pgxpool.Pool, b *Budget, key int
 		return fmt.Errorf("%w: %s: pool MaxConns=%d, need at least %d (%d reserved for non-lock work + one lock connection + one fn connection)",
 			ErrPoolTooSmall, opts.Name, b.maxConns, MinPoolConns, ReservedConns)
 	}
-	for {
-		ran, err := attempt(ctx, pool, b, key, opts, fn)
-		if ran || err != nil {
-			return err
-		}
-		t := time.NewTimer(Poll)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return fmt.Errorf("%s: %w", opts.Name, ctx.Err())
-		case <-t.C:
-		}
-	}
+	return nil
 }
 
 // attempt is one try: ran reports fn ran. The slot and the connection are
@@ -268,7 +283,7 @@ func attempt(ctx context.Context, pool *pgxpool.Pool, b *Budget, key int64, opts
 // through errors.Is and errors.As. The guard keys on net.Error, and
 // context.DeadlineExceeded is itself one, so an error carrying a DeadlineExceeded
 // from a different ctx would also be relabelled with a canceled ctx's error;
-// this helper's one caller runs the query on the same ctx it passes here.
+// callers use the same context for the operation and this check.
 func ctxTimeoutErr(ctx context.Context, err error) error {
 	cerr := ctx.Err()
 	var nerr net.Error
@@ -306,4 +321,150 @@ func endLock(ctx context.Context, conn *pgxpool.Conn, key int64, name string, er
 		uerr = errors.New("the unlock found no lock held")
 	}
 	*err = fmt.Errorf("%w: %s: %v", ErrLockLapsed, name, uerr)
+}
+
+// WithTxAttempt runs a lock-only try and at most one effect on the same
+// READ COMMITTED transaction under BudgetFor(pool). Only (false, nil) from
+// try followed by clean rollback retries. A commit error may mean the
+// effect committed. Never infer that replay is safe from the error.
+//
+// Trusted internal callbacks must use only the supplied context and Tx,
+// sequentially. Choose and order transaction locks in try. No session locks,
+// nested transactions, commit, rollback, extra checkout, detached work or
+// external calls. The 10s overall, 3s attempt and shorter FnTimeout bounds
+// are cooperative. See README.md for the ownership and cleanup contract.
+func WithTxAttempt(ctx context.Context, pool *pgxpool.Pool, b *Budget, opts Options,
+	try func(context.Context, pgx.Tx) (bool, error), effect func(context.Context, pgx.Tx) error,
+) error {
+	return withTxAttempt(ctx, pool, b, opts, try, effect, defaultTxOps())
+}
+
+// Per-call dependencies let tests wrap a real checkout and transaction
+// without installing hooks on a pool, its shared budget or Options.
+type txConn interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	Conn() *pgx.Conn
+	Release()
+}
+
+type txOps struct {
+	acquire func(context.Context, *pgxpool.Pool) (txConn, error)
+	wait    func(context.Context, time.Duration) error
+	close   func(*pgx.Conn, context.Context) error
+}
+
+func defaultTxOps() txOps {
+	return txOps{
+		acquire: func(ctx context.Context, pool *pgxpool.Pool) (txConn, error) {
+			return pool.Acquire(ctx)
+		},
+		wait: func(ctx context.Context, d time.Duration) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(d):
+				return nil
+			}
+		},
+		close: (*pgx.Conn).Close,
+	}
+}
+
+func withTxAttempt(ctx context.Context, pool *pgxpool.Pool, b *Budget, opts Options,
+	try func(context.Context, pgx.Tx) (bool, error), effect func(context.Context, pgx.Tx) error, ops txOps,
+) error {
+	if err := validate(ctx, pool, b, opts); err != nil {
+		return err
+	}
+	if try == nil || effect == nil {
+		return fmt.Errorf("%w: %s: try and effect are required", ErrInvalidOptions, opts.Name)
+	}
+	overall, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		busy, err := attemptTx(overall, pool, b, opts, try, effect, ops)
+		if err != nil {
+			return fmt.Errorf("%s: %w", opts.Name, err)
+		}
+		if !busy {
+			return nil
+		}
+		if err := ops.wait(overall, Poll); err != nil {
+			return fmt.Errorf("%s: wait: %w", opts.Name, err)
+		}
+	}
+}
+
+// All defers run before a busy result can start a wait. In particular a
+// rollback error turns even a clean miss into a terminal failure.
+func attemptTx(overall context.Context, pool *pgxpool.Pool, b *Budget, opts Options,
+	try func(context.Context, pgx.Tx) (bool, error), effect func(context.Context, pgx.Tx) error, ops txOps,
+) (busy bool, err error) {
+	ctx, cancel := context.WithTimeout(overall, 3*time.Second)
+	defer cancel()
+	select {
+	case b.slots <- struct{}{}:
+	case <-ctx.Done():
+		return false, fmt.Errorf("slot: %w", ctx.Err())
+	}
+	defer func() { <-b.slots }()
+	conn, err := ops.acquire(ctx, pool)
+	if err != nil {
+		return false, fmt.Errorf("acquire connection: %w", ctxTimeoutErr(ctx, err))
+	}
+	defer conn.Release()
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin: %w", ctxTimeoutErr(ctx, err))
+	}
+	var committing, committed bool
+	defer func() {
+		if committed {
+			return
+		}
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), UnlockTimeout)
+		defer stop()
+		rb := tx.Rollback(cleanup)
+		// pgx closes the Tx even on a failed commit. A missing reply
+		// leaves the outcome unknown regardless of the rollback result.
+		if rb != nil && (!committing || rb != pgx.ErrTxClosed) {
+			err = errors.Join(err, fmt.Errorf("rollback: %w", rb))
+		}
+		if committing || rb != nil {
+			if cerr := ops.close(conn.Conn(), cleanup); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("discard: %w", cerr))
+			}
+		}
+	}()
+
+	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '500ms'; SET LOCAL statement_timeout = '2s'"); err != nil {
+		return false, fmt.Errorf("setup: %w", ctxTimeoutErr(ctx, err))
+	}
+	work, stop := context.WithTimeout(context.WithValue(ctx, heldKey{}, &held{name: opts.Name}), opts.FnTimeout)
+	defer stop()
+	if err := work.Err(); err != nil {
+		return false, fmt.Errorf("before try: %w", err)
+	}
+	ready, err := try(work, tx)
+	if err != nil {
+		return false, fmt.Errorf("try: %w", ctxTimeoutErr(work, err))
+	}
+	if err := work.Err(); err != nil {
+		return false, fmt.Errorf("after try: %w", err)
+	}
+	if !ready {
+		return true, nil
+	}
+	if err := effect(work, tx); err != nil {
+		return false, fmt.Errorf("effect: %w", ctxTimeoutErr(work, err))
+	}
+	if err := work.Err(); err != nil {
+		return false, fmt.Errorf("before commit: %w", err)
+	}
+	committing = true
+	if err := tx.Commit(work); err != nil {
+		return false, fmt.Errorf("commit: %w", ctxTimeoutErr(work, err))
+	}
+	committed = true
+	return false, nil
 }

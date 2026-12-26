@@ -29,8 +29,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -79,6 +81,9 @@ var (
 	// errFreezeSource: a freeze source is not a regular file inside the live
 	// docs/adr.
 	errFreezeSource = errors.New("agenteval: freeze decision record: a source is outside the live decision record")
+	// errFrozenRootAlias: the frozen decision-record root aliases the live
+	// tree or contains a symlink under docs/adr.
+	errFrozenRootAlias = errors.New("agenteval: frozen decision record: the frozen tree aliases the live decision record or contains a symlink")
 )
 
 // selectionSection is one of a Selection's three record sections, by name.
@@ -217,6 +222,9 @@ func CheckDecisionRecordTripwire(corpusDir, liveRoot, frozenRoot string) error {
 	cases, err := LoadPersonaCatchCorpus(corpusDir, liveRoot, ArmArchitect)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errDecisionRecordCorpus, err)
+	}
+	if err := checkFrozenRootNotLiveAlias(liveRoot, frozenRoot); err != nil {
+		return err
 	}
 	frozenIndex := filepath.Join(frozenRoot, filepath.FromSlash(personaArchitectIndexPath))
 	if _, err := os.Stat(frozenIndex); err != nil {
@@ -379,6 +387,10 @@ func differingHalves(a, b selectionEntry) ([]string, error) {
 	return out, nil
 }
 
+// frozenADRFilenamePattern matches the numbered ADR filenames FreezeDecisionRecord
+// writes under docs/adr.
+var frozenADRFilenamePattern = regexp.MustCompile(`^[0-9]+-[a-z0-9-]+\.md$`)
+
 // pathWithin reports whether a equals b or lies under b; both are cleaned
 // absolute paths.
 func pathWithin(a, b string) bool {
@@ -386,6 +398,95 @@ func pathWithin(a, b string) bool {
 		return true
 	}
 	return strings.HasPrefix(a, strings.TrimSuffix(b, string(filepath.Separator))+string(filepath.Separator))
+}
+
+// sameOrAncestorBySameFile reports whether a equals b or has an existing
+// ancestor referring to the same filesystem entry as b via os.SameFile. It
+// complements pathWithin on case-insensitive filesystems (macOS APFS), where
+// filepath.EvalSymlinks can preserve caller-supplied casing.
+func sameOrAncestorBySameFile(a, b string) bool {
+	bInfo, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	for cur := filepath.Clean(a); ; cur = filepath.Dir(cur) {
+		if info, err := os.Stat(cur); err == nil && os.SameFile(info, bInfo) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+	}
+}
+
+func pathWithinOrSameFile(a, b string) bool {
+	return pathWithin(a, b) || sameOrAncestorBySameFile(a, b)
+}
+
+// absFromPhysicalCWD resolves p against the symlink-resolved current working
+// directory when p is relative, so a relative path containing ".." under a
+// symlinked working directory agrees with what the kernel resolves.
+func absFromPhysicalCWD(p string) (string, error) {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p), nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	cwdR, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(filepath.Join(cwdR, p)), nil
+}
+
+// isAllowedFreezeFilename reports whether name is a file FreezeDecisionRecord
+// itself produces (index.json, the ADR-120 topics file, or a numbered ADR
+// markdown file). Anything else — notably README.md or hand-authored notes —
+// indicates a non-freeze directory that must not be replaced.
+func isAllowedFreezeFilename(name string) bool {
+	switch name {
+	case "index.json", "topics.yaml", "topics.yml", "topics.json":
+		return true
+	}
+	return frozenADRFilenamePattern.MatchString(name)
+}
+
+// checkFreezeTargetContents refuses to replace a target root carrying .git
+// (another checkout or worktree) or an existing <frozenAbs>/docs/adr holding
+// non-freeze content (README.md, arbitrary files, subdirectories, or symlinks).
+func checkFreezeTargetContents(frozenAbs string) error {
+	if _, err := os.Lstat(filepath.Join(frozenAbs, ".git")); err == nil {
+		return fmt.Errorf("%w: refusing to freeze into %s: target root contains .git (another checkout or worktree)", errFreezeTarget, frozenAbs)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("agenteval: freeze decision record: stat %s/.git: %w", frozenAbs, err)
+	}
+	target := filepath.Join(frozenAbs, filepath.FromSlash(frozenRecordADRDir))
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("agenteval: freeze decision record: stat %s: %w", target, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: refusing to replace %s: target is not a real directory", errFreezeTarget, target)
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return fmt.Errorf("agenteval: freeze decision record: read %s: %w", target, err)
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			return fmt.Errorf("%w: refusing to replace %s: entry %q is not a regular file", errFreezeTarget, target, e.Name())
+		}
+		if !isAllowedFreezeFilename(e.Name()) {
+			return fmt.Errorf("%w: refusing to replace %s: entry %q is not a frozen decision-record file", errFreezeTarget, target, e.Name())
+		}
+	}
+	return nil
 }
 
 // resolveExisting resolves every symlink in the longest existing ancestor of
@@ -412,39 +513,85 @@ func resolveExisting(p string) (string, error) {
 
 // freezeTargetGuard refuses a freeze whose frozen root equals or contains the
 // live root, or whose <frozenRoot>/docs/adr resolves onto, into or above the
-// live docs/adr (a symlinked frozen docs dir included). It returns the
-// resolved (absolute, Abs then EvalSymlinks) live root, and the resolved live
-// docs/adr the source guard confines every source to.
-func freezeTargetGuard(liveRoot, frozenRoot string) (string, string, error) {
-	liveAbs, err := filepath.Abs(liveRoot)
+// live docs/adr (including symlinked frozen docs dirs, symlinked working
+// directories, and case-variant spellings on case-insensitive filesystems). It
+// returns the resolved (physical-cwd Abs then EvalSymlinks) live root, the
+// resolved live docs/adr the source guard confines every source to, and the
+// physical-cwd-resolved frozen root so the swap and post-swap tripwire operate
+// on the exact target the guard inspected.
+func freezeTargetGuard(liveRoot, frozenRoot string) (string, string, string, error) {
+	liveAbs, err := absFromPhysicalCWD(liveRoot)
 	if err != nil {
-		return "", "", fmt.Errorf("agenteval: freeze decision record: live root %q: %w", liveRoot, err)
+		return "", "", "", fmt.Errorf("agenteval: freeze decision record: live root %q: %w", liveRoot, err)
 	}
 	liveR, err := filepath.EvalSymlinks(liveAbs)
 	if err != nil {
-		return "", "", fmt.Errorf("agenteval: freeze decision record: live root %q: %w", liveRoot, err)
+		return "", "", "", fmt.Errorf("agenteval: freeze decision record: live root %q: %w", liveRoot, err)
 	}
 	liveADRR, err := filepath.EvalSymlinks(filepath.Join(liveR, filepath.FromSlash(frozenRecordADRDir)))
 	if err != nil {
-		return "", "", fmt.Errorf("agenteval: freeze decision record: live docs/adr under %q: %w", liveRoot, err)
+		return "", "", "", fmt.Errorf("agenteval: freeze decision record: live docs/adr under %q: %w", liveRoot, err)
 	}
-	frozenAbs, err := filepath.Abs(frozenRoot)
+	frozenAbs, err := absFromPhysicalCWD(frozenRoot)
 	if err != nil {
-		return "", "", fmt.Errorf("agenteval: freeze decision record: frozen root %q: %w", frozenRoot, err)
+		return "", "", "", fmt.Errorf("agenteval: freeze decision record: frozen root %q: %w", frozenRoot, err)
 	}
 	frozenR, err := resolveExisting(frozenAbs)
 	if err != nil {
-		return "", "", fmt.Errorf("agenteval: freeze decision record: frozen root %q: %w", frozenRoot, err)
+		return "", "", "", fmt.Errorf("agenteval: freeze decision record: frozen root %q: %w", frozenRoot, err)
 	}
 	targetR, err := resolveExisting(filepath.Join(frozenR, filepath.FromSlash(frozenRecordADRDir)))
 	if err != nil {
-		return "", "", fmt.Errorf("agenteval: freeze decision record: frozen docs/adr under %q: %w", frozenRoot, err)
+		return "", "", "", fmt.Errorf("agenteval: freeze decision record: frozen docs/adr under %q: %w", frozenRoot, err)
 	}
-	if pathWithin(liveR, frozenR) || pathWithin(targetR, liveADRR) || pathWithin(liveADRR, targetR) {
-		return "", "", fmt.Errorf("%w: refusing to freeze into %s (its docs/adr resolves to %s): it is, contains or resolves onto the live tree %s (live docs/adr %s)",
+	if pathWithinOrSameFile(liveR, frozenR) || pathWithinOrSameFile(targetR, liveADRR) || pathWithinOrSameFile(liveADRR, targetR) {
+		return "", "", "", fmt.Errorf("%w: refusing to freeze into %s (its docs/adr resolves to %s): it is, contains or resolves onto the live tree %s (live docs/adr %s)",
 			errFreezeTarget, frozenRoot, targetR, liveR, liveADRR)
 	}
-	return liveR, liveADRR, nil
+	return liveR, liveADRR, frozenAbs, nil
+}
+
+// checkFrozenRootNotLiveAlias refuses a frozen decision-record root that is
+// empty, aliases the live tree (via direct path or symlinks onto liveRoot,
+// docs, or docs/adr), or carries any symlink at docs, docs/adr, or anywhere
+// inside docs/adr (such as a symlinked index.json or individual record file).
+// personaFSFetcher follows symlinks, so any symlink inside the frozen tree
+// could silently read live records while leaving the tripwire green and the
+// architect arm fingerprint unchanged (#5771).
+func checkFrozenRootNotLiveAlias(liveRoot, frozenRoot string) error {
+	if frozenRoot == "" {
+		return fmt.Errorf("%w: the frozen root is empty", errFrozenRootAlias)
+	}
+	_, _, frozenAbs, err := freezeTargetGuard(liveRoot, frozenRoot)
+	if err != nil {
+		if errors.Is(err, errFreezeTarget) {
+			return fmt.Errorf("%w: %w", errFrozenRootAlias, err)
+		}
+		return err
+	}
+	for _, rel := range []string{"docs", frozenRecordADRDir} {
+		p := filepath.Join(frozenAbs, filepath.FromSlash(rel))
+		info, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("%w: stat %s: %w", errFrozenRootAlias, p, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink (frozen decision-record trees must hold real directories and regular files)", errFrozenRootAlias, p)
+		}
+	}
+	frozenADR := filepath.Join(frozenAbs, filepath.FromSlash(frozenRecordADRDir))
+	return filepath.WalkDir(frozenADR, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("%w: walk %s: %w", errFrozenRootAlias, p, err)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink (frozen decision-record files must be regular files, not symlinks)", errFrozenRootAlias, p)
+		}
+		return nil
+	})
 }
 
 // recordingFetcher wraps a fetcher and records every path requested of it.
@@ -471,14 +618,20 @@ func (r *recordingFetcher) FetchFile(ctx context.Context, scope forge.Credential
 // CheckDecisionRecordTripwire, returning its error: a freeze is never reported
 // done unless it is selection-equivalent.
 func FreezeDecisionRecord(corpusDir, liveRoot, frozenRoot string) ([]string, error) {
+	return freezeDecisionRecordWith(corpusDir, liveRoot, frozenRoot, CheckDecisionRecordTripwire)
+}
+
+func freezeDecisionRecordWith(corpusDir, liveRoot, frozenRoot string, verifyFn func(corpusDir, liveRoot, frozenRoot string) error) ([]string, error) {
 	if frozenRoot == "" {
 		return nil, fmt.Errorf("%w: the frozen root is empty", errFreezeTarget)
 	}
-	// The guard resolves the live root once (Abs, then EvalSymlinks) and every
-	// later read uses that root: liveADRR is absolute, so a source resolved
-	// from a raw relative root (--repo-root ..) never lies within it.
-	liveR, liveADRR, err := freezeTargetGuard(liveRoot, frozenRoot)
+	// The guard resolves live and frozen roots once against the physical cwd
+	// so every later read, write and verification uses the exact paths checked.
+	liveR, liveADRR, frozenAbs, err := freezeTargetGuard(liveRoot, frozenRoot)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkFreezeTargetContents(frozenAbs); err != nil {
 		return nil, err
 	}
 	cases, err := LoadPersonaCatchCorpus(corpusDir, liveR, ArmArchitect)
@@ -524,10 +677,10 @@ func FreezeDecisionRecord(corpusDir, liveRoot, frozenRoot string) ([]string, err
 		}
 		contents[p] = b
 	}
-	if err := swapFrozenADR(frozenRoot, contents); err != nil {
+	if err := swapFrozenADR(frozenAbs, contents); err != nil {
 		return nil, err
 	}
-	if err := CheckDecisionRecordTripwire(corpusDir, liveR, frozenRoot); err != nil {
+	if err := verifyFn(corpusDir, liveR, frozenAbs); err != nil {
 		return paths, fmt.Errorf("agenteval: freeze decision record: the written tree is not selection-equivalent: %w", err)
 	}
 	return paths, nil
@@ -536,6 +689,10 @@ func FreezeDecisionRecord(corpusDir, liveRoot, frozenRoot string) ([]string, err
 // swapFrozenADR writes contents (repo-relative docs/adr/... paths) into a temp
 // dir beside <frozenRoot>/docs/adr and swaps it in for that directory.
 func swapFrozenADR(frozenRoot string, contents map[string][]byte) error {
+	return swapFrozenADRWith(frozenRoot, contents, os.Rename)
+}
+
+func swapFrozenADRWith(frozenRoot string, contents map[string][]byte, renameFn func(oldpath, newpath string) error) error {
 	target := filepath.Join(frozenRoot, filepath.FromSlash(frozenRecordADRDir))
 	parent := filepath.Dir(target)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
@@ -562,12 +719,12 @@ func swapFrozenADR(frozenRoot string, contents map[string][]byte) error {
 	old := tmp + ".old"
 	hadOld := false
 	if _, err := os.Lstat(target); err == nil {
-		if err := os.Rename(target, old); err != nil {
+		if err := renameFn(target, old); err != nil {
 			return fmt.Errorf("agenteval: freeze decision record: move the previous tree aside: %w", err)
 		}
 		hadOld = true
 	}
-	if err := os.Rename(tmp, target); err != nil {
+	if err := renameFn(tmp, target); err != nil {
 		if hadOld {
 			_ = os.Rename(old, target)
 		}

@@ -63,21 +63,19 @@ The date the Decision section states. Omit it if none is stated; it is not the i
 - **Check:** the gate verifies that each glob's literal stem appears in the body as a bounded path token.
 - **When in doubt:** `[]`.
 
-### Supersession
+### Supersession and amendments
 
-Supersession is reciprocal. If the new ADR states it supersedes ADR-X:
+Both relations are reciprocal, and both records must exist:
 
-- add `ADR-X` to the new record's `supersedes`
-- add the new id to ADR-X's `superseded_by`
-- set ADR-X's `status: superseded` if the source says so
-
-Both records must exist.
+- **Supersession:** if the new ADR states it supersedes ADR-X, add `ADR-X` to the new record's `supersedes`, add the new id to ADR-X's `superseded_by`, and set ADR-X's `status: superseded` if the source says so.
+- **Amendments:** if the new ADR states it amends ADR-X (and does not supersede it), add `ADR-X` to the new record's optional `amends` list and add the new id to ADR-X's optional `amended_by` list. Omit empty `amends` / `amended_by` keys.
 
 ## 3. Index and table
 
 ```sh
 scripts/check-adr --write-index      # regenerates docs/adr/index.json; never hand-edit it
 scripts/check-adr                    # the gate; must pass
+scripts/test single -run TestShippedIndex ./backend/internal/decisionrecord/
 ```
 
 In `docs/adr/README.md`:
@@ -90,6 +88,6 @@ In `docs/adr/README.md`:
 
 ## 4. Gate and ship
 
-- **Gate:** `scripts/check-adr` also runs inside `scripts/test verify`.
+- **Gate:** `scripts/check-adr` runs inside `scripts/test verify`, and `TestShippedIndex_*` (run by `Go (test backend-rest)` in CI whenever `docs/adr/**` changes) checks strict parsing, front-matter relation parity (`TestShippedIndex_EncodesAmendments`), injection-cap headroom, and ADR-040 assembly.
 - **Timing:** commit in the same change that records the ratification, or the one right after. ADR-081 onward are added one at a time under the upkeep rule.
 - **Tracker:** if the ADR was just resolved, also edit the issue's Decision section and close it (Git flow step 7).

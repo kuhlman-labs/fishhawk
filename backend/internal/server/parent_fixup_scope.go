@@ -50,18 +50,28 @@ import (
 // and serves today's narrower scope (fail-toward-today). An empty scope or a
 // missing plan stays as it is, so a plan_missing_for_implement fix-up keeps the
 // runner's git add -A fallback.
-func (s *Server) decomposedParentFixupScope(ctx context.Context, runRow *run.Run, approvedPlan *plan.Plan, scopeFiles []scopeFile, removed []string) []scopeFile {
+//
+// The slice-grant read is STRICT (#6192 D96): a failed approval_submitted list
+// read or a failed stage lookup of a grant row is an *approvalScopeReadError,
+// and both prompt endpoints refuse on it (503 scope_approval_unreadable). A
+// failed stage lookup read fail-open would count a non-plan row as a plan row
+// and WIDEN the union past what the watch clearance resolves (D75). A
+// genuinely absent grant row is an empty channel.
+func (s *Server) decomposedParentFixupScope(ctx context.Context, runRow *run.Run, approvedPlan *plan.Plan, scopeFiles []scopeFile, removed []string) ([]scopeFile, error) {
 	if len(scopeFiles) == 0 {
-		return scopeFiles
+		return scopeFiles, nil
 	}
-	ch, ok := s.decomposedParentScopeChannels(ctx, runRow, approvedPlan, removed)
+	ch, ok, err := s.decomposedParentScopeChannels(ctx, runRow, approvedPlan, removed, true)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
-		return scopeFiles
+		return scopeFiles, nil
 	}
 	scoped := s.foldScopeEntries(ctx, scopeFiles, ch.subPlanEntries(), "parent-sub-plan-scope")
 	scoped = s.foldScopePaths(ctx, scoped, ch.sliceGrantPaths(), "parent-slice-add-scope-files")
 	scoped = s.foldScopeEntries(ctx, scoped, s.childApprovedAmendmentEntries(ctx, runRow.ID), "parent-child-scope-amendment")
-	return s.subtractScopePaths(ctx, scoped, removed, "parent-approval-remove-scope-files")
+	return s.subtractScopePaths(ctx, scoped, removed, "parent-approval-remove-scope-files"), nil
 }
 
 // parentSubPlanEntry is one entry of the plan's FULL declared scope with the
@@ -152,16 +162,24 @@ func (c parentScopeChannels) without(removed []string) parentScopeChannels {
 // PARENT (isDecomposedParentRun: not itself a child, WITH minted children) and
 // an approved plan is in hand. A children-probe error reads false, so every
 // reader falls back to today's narrower scope (fail-toward-today).
-func (s *Server) decomposedParentScopeChannels(ctx context.Context, runRow *run.Run, approvedPlan *plan.Plan, removed []string) (parentScopeChannels, bool) {
+//
+// strict selects the slice-grant read (parentSliceGrantRecords): the fix-up
+// serve reads it strictly and returns its error (#6192 D96); the review
+// baseline reads it fail-open and never sees one.
+func (s *Server) decomposedParentScopeChannels(ctx context.Context, runRow *run.Run, approvedPlan *plan.Plan, removed []string, strict bool) (parentScopeChannels, bool, error) {
 	if approvedPlan == nil || !s.isDecomposedParentRun(ctx, runRow) {
-		return parentScopeChannels{}, false
+		return parentScopeChannels{}, false, nil
+	}
+	grants, err := s.parentSliceGrantRecords(ctx, runRow.ID, strict)
+	if err != nil {
+		return parentScopeChannels{}, false, err
 	}
 	ch := parentScopeChannels{
 		subPlan:     subPlanScopeChannel(approvedPlan),
-		sliceGrants: s.parentSliceGrantRecords(ctx, runRow.ID),
+		sliceGrants: grants,
 	}
 	ch = ch.without(removed)
-	return ch, true
+	return ch, true, nil
 }
 
 // subPlanScopeChannel is the indexed form of scopeFilesFromApprovedPlanFull: it
@@ -211,14 +229,19 @@ func subPlanScopeEntries(p *plan.Plan) []scopeamendment.PathEntry {
 // parentSliceGrantPaths returns EVERY slice's add_scope_files_to_slice paths
 // recorded on the parent's plan-stage approval, flattened and deduped: the
 // path projection of parentSliceGrantRecords, with its ordering and dedup.
+// Fail-open: it serves no scope (no production caller reads it).
 func (s *Server) parentSliceGrantPaths(ctx context.Context, parentRunID uuid.UUID) []string {
-	return parentScopeChannels{sliceGrants: s.parentSliceGrantRecords(ctx, parentRunID)}.sliceGrantPaths()
+	grants, _ := s.parentSliceGrantRecords(ctx, parentRunID, false)
+	return parentScopeChannels{sliceGrants: grants}.sliceGrantPaths()
 }
 
 // parentSliceGrantRecords returns EVERY slice's add_scope_files_to_slice paths
-// recorded on the parent's plan-stage approval (loadApprovalSliceAddScopeFiles,
-// behind its #2598 approvalEntryStageIsPlan wall), flattened and deduped, each
-// with the slice key whose grant first named it. Unlike
+// recorded on the parent's plan-stage approval (readApprovalSliceAddScopeFiles,
+// behind its #2598 plan-stage wall), flattened and deduped, each with the slice
+// key whose grant first named it. strict is the served fix-up scope's read
+// (#6192 D96): a failed list read or a failed stage lookup of a candidate row
+// is returned as an *approvalScopeReadError. Fail-open (the review baseline), a
+// list error reads as no grants and a failed stage lookup folds the row. Unlike
 // resolveApprovalSliceAddScopeFiles, which selects ONE slice's key to keep
 // single-owner-file across children, the parent reads the whole map: the
 // parent is the integrating branch every slice's grant already landed on.
@@ -227,10 +250,13 @@ func (s *Server) parentSliceGrantPaths(ctx context.Context, parentRunID uuid.UUI
 // (strconv.Itoa of a slice index) sort in ascending numeric order, and any
 // non-numeric key sorts after them lexicographically, defensively. A path
 // named by two slices is kept once, under the first key in that order.
-func (s *Server) parentSliceGrantRecords(ctx context.Context, parentRunID uuid.UUID) []parentSliceGrant {
-	m := s.loadApprovalSliceAddScopeFiles(ctx, parentRunID)
+func (s *Server) parentSliceGrantRecords(ctx context.Context, parentRunID uuid.UUID, strict bool) ([]parentSliceGrant, error) {
+	m, err := s.readApprovalSliceAddScopeFiles(ctx, parentRunID, strict)
+	if err != nil {
+		return nil, err
+	}
 	if len(m) == 0 {
-		return nil
+		return nil, nil
 	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -262,7 +288,7 @@ func (s *Server) parentSliceGrantRecords(ctx context.Context, parentRunID uuid.U
 			out = append(out, parentSliceGrant{path: p, sliceKey: k})
 		}
 	}
-	return out
+	return out, nil
 }
 
 // parentFanOutScopePath is one path a decomposed parent's fan-out authorized,
@@ -303,7 +329,8 @@ func (s *Server) parentFanOutScopeForReview(ctx context.Context, runRow *run.Run
 		return nil
 	}
 	removed := s.resolveApprovalRemoveScopeFiles(ctx, runRow)
-	ch, ok := s.decomposedParentScopeChannels(ctx, runRow, approvedPlan, removed)
+	// Fail-open grant read: a review baseline is a verdict input, not served scope.
+	ch, ok, _ := s.decomposedParentScopeChannels(ctx, runRow, approvedPlan, removed, false)
 	if !ok {
 		return nil
 	}

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 
 	"github.com/google/uuid"
 
@@ -22,10 +24,10 @@ type acceptanceHeadResolution struct {
 	fanInSeed bool
 }
 
-// acceptanceHeadAsOf is THE acceptance head resolution (#4874): the head the
-// acceptance stage is served (acceptance_expected_head_sha), the head its
-// verdict binds to (acceptanceValidatedHeadSHA, bounded by the dispatch
-// anchor) and the head Option C's retry compares against all read it.
+// acceptanceHeadAsOf is THE acceptance head resolution (#4874): the physical head
+// served to the acceptance stage (acceptance_expected_head_sha) and the head
+// its verdict binds to (acceptanceValidatedHeadSHA, bounded by the dispatch
+// anchor). Option C shares the seed and walk rules to resolve a comparison head.
 //
 // The seed is the newest row by CHAIN SEQUENCE across the run's reported-head
 // ledger rows (lineageLedgerCategories) AND its integration_commit_recorded
@@ -80,27 +82,11 @@ func (s *Server) acceptanceHeadResolved(ctx context.Context, runID uuid.UUID, ma
 	}, nil
 }
 
-// acceptanceHeadSeed ALWAYS reads both seed sets: every lineageLedgerCategories
-// row and every integration_commit_recorded row. The integration category is
-// read beside that list, never added to it, so lineageLedgerCategories
-// membership is unchanged. A read error on EITHER set fails closed even when
-// the other set already holds a candidate, because the unreadable set may hold
-// the newer head.
+// acceptanceHeadSeed selects the physical seed without reading any walk rows.
 func (s *Server) acceptanceHeadSeed(ctx context.Context, runID uuid.UUID, maxSeq int64, bounded bool) (*audit.Entry, string, error) {
-	if s.cfg.AuditRepo == nil {
-		return nil, "", nil
-	}
-	var reported []*audit.Entry
-	for _, cat := range lineageLedgerCategories {
-		entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, cat)
-		if err != nil {
-			return nil, "", fmt.Errorf("list reported-head rows (%s): %w", cat, err)
-		}
-		reported = append(reported, entries...)
-	}
-	integrations, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, lineageIntegrationCommitCategory)
+	reported, integrations, err := s.acceptanceSeedRows(ctx, runID)
 	if err != nil {
-		return nil, "", fmt.Errorf("list integration rows: %w", err)
+		return nil, "", err
 	}
 	if bounded {
 		reported = rowsAtOrBefore(reported, maxSeq)
@@ -110,6 +96,100 @@ func (s *Server) acceptanceHeadSeed(ctx context.Context, runID uuid.UUID, maxSeq
 	fan, fanSHA := newestFanInHead(integrations)
 	seed, sha := newerAcceptanceSeed(rep, repSHA, fan, fanSHA)
 	return seed, sha, nil
+}
+
+// acceptanceSeedRows reads both seed sets. Either read can fail closed because
+// either set may hold the newer head. The integration category stays separate
+// from the reported-head ledger.
+func (s *Server) acceptanceSeedRows(ctx context.Context, runID uuid.UUID) (reported, integrations []*audit.Entry, err error) {
+	if s.cfg.AuditRepo == nil {
+		return nil, nil, nil
+	}
+	for _, cat := range lineageLedgerCategories {
+		entries, err := s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, cat)
+		if err != nil {
+			return nil, nil, fmt.Errorf("list reported-head rows (%s): %w", cat, err)
+		}
+		reported = append(reported, entries...)
+	}
+	integrations, err = s.cfg.AuditRepo.ListForRunByCategory(ctx, runID, lineageIntegrationCommitCategory)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list integration rows: %w", err)
+	}
+	return reported, integrations, nil
+}
+
+// acceptanceRetryHead resolves the head Option C compares to a recorded
+// verdict. A stage's own post-verdict scenario report is a physical seed for
+// future advances, but its SHA alone is no evidence the verdict went stale.
+func (s *Server) acceptanceRetryHead(ctx context.Context, runID, stageID uuid.UUID, verdictSeq int64) (string, error) {
+	reported, integrations, err := s.acceptanceSeedRows(ctx, runID)
+	if err != nil {
+		return "", err
+	}
+	// Concat and acceptanceBaseMergeRows build private slices; sorting them
+	// leaves the repository's order intact. For ties, reported rows come first.
+	ordered := orderAcceptanceRows(slices.Concat(reported, integrations))
+	type seedHead struct {
+		entry *audit.Entry
+		sha   string
+	}
+	var seeds []seedHead
+	for start := 0; start < len(ordered); {
+		end := start + 1
+		for end < len(ordered) && ordered[end].Sequence == ordered[start].Sequence {
+			end++
+		}
+		group := ordered[start:end]
+		split := 0
+		for split < len(group) && group[split].Category != lineageIntegrationCommitCategory {
+			split++
+		}
+		rep, repSHA := newestReportedHeadBySequence(group[:split])
+		fan, fanSHA := newestFanInHead(group[split:])
+		seed, sha := newerAcceptanceSeed(rep, repSHA, fan, fanSHA)
+		if seed != nil {
+			seeds = append(seeds, seedHead{entry: seed, sha: sha})
+		}
+		start = end
+	}
+	if len(seeds) == 0 {
+		return "", nil
+	}
+
+	walkRows, err := s.acceptanceBaseMergeRows(ctx, runID)
+	if err != nil {
+		return "", fmt.Errorf("list base-merge rows: %w", err)
+	}
+	walkRows = orderAcceptanceRows(walkRows)
+	var effective string
+	end := 0
+	for i, candidate := range seeds {
+		seed, sha := candidate.entry, candidate.sha
+		own := seed.Category == CategoryAcceptanceScenariosPushed &&
+			seed.StageID != nil && *seed.StageID == stageID && seed.Sequence > verdictSeq
+
+		// Each seed replaces the physical head. Keep every step between valid
+		// seeds together so the walker can resolve resets within that interval.
+		for end < len(walkRows) && walkRows[end].Sequence <= seed.Sequence {
+			end++
+		}
+		start := end
+		for end < len(walkRows) && (i == len(seeds)-1 || walkRows[end].Sequence < seeds[i+1].entry.Sequence) {
+			end++
+		}
+		walked := walkRecordedBaseMerges(walkRows[start:end], seed.Sequence, sha)
+		if !own || walked != sha {
+			effective = walked
+		}
+	}
+	return effective, nil
+}
+
+func orderAcceptanceRows(rows []*audit.Entry) []*audit.Entry {
+	rows = slices.DeleteFunc(rows, func(e *audit.Entry) bool { return e == nil })
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Sequence < rows[j].Sequence })
+	return rows
 }
 
 // advanceAcceptanceSeed walks the seed through the run's recorded base merges

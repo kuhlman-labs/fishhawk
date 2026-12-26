@@ -7,8 +7,24 @@ import (
 	"io"
 	"net/url"
 
+	"github.com/kuhlman-labs/fishhawk/runner/internal/acceptenv"
+	"github.com/kuhlman-labs/fishhawk/runner/internal/egressproxy"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/netsandbox"
 )
+
+// acceptanceDestinations builds one invocation's list after target rebinding.
+// Host login is a fallback posture, not evidence of a particular login type.
+// ADR-172 requires successful OS confinement before using the expanded proxy.
+func acceptanceDestinations(getenv func(string) string, agentID string, iso acceptanceCredentialIsolation, targets []string, backend string) ([]string, bool) {
+	hosts := egressproxy.BuildAllowlist(targets, backend)
+	if getenv(acceptenv.CodexChatGPTVar) != "1" || agentID != "codex" ||
+		detectRunnerKind(getenv) != runnerKindLocal || getenv("CI") != "" ||
+		iso.mode != netsandbox.ModeAuto || iso.skipReason != skipReasonModelCredentialNotEnvCarried ||
+		getenv(acceptenv.PassthroughPrefix+"OPENAI_API_KEY") != "" {
+		return hosts, false
+	}
+	return append(hosts, "chatgpt.com:443"), true
+}
 
 // acceptanceNetSandboxEnvVar is the operator policy for the OS-level
 // acceptance egress confinement (#3393): auto (default — apply when the

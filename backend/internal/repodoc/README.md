@@ -628,7 +628,8 @@ learn about conventions or charters.
 
 The decision-record consumer injects an index under its own per-document cap
 plus a ranked selection of whole records, then Decision-section excerpts, under
-a SEPARATE record budget (each the resolver's `CapBytes()`, #4399). The index
+a SEPARATE record budget (the index at 1.5x the resolver's `CapBytes()`, #6280;
+the records at `CapBytes()` itself, #4399). The index
 is shown as its compact rendering through `Fetched.Derive` (#4478), so the
 index cap is spent on the rendering while the index's hash stays the file's;
 a record that does not fit whole is shown as its Decision section(s) through

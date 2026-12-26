@@ -149,6 +149,24 @@ Tool errors (the backend refusal verbatim, plus a remedy hint):
   - merge_queue_promote_failed (500 — rolled back, the order is unchanged;
     also no order-key room directly behind a protected entry)
   - merge_queue_unconfigured (503)
+
+OFFICER OF THE WATCH (a watch seat holding the promotion grant, ADR-151
+D2(c), #6019). The same verb, under server-enforced guardrails decided inside
+the promote's own transaction; each refusal changes nothing and records one
+watch_action_refused row:
+  - watch_promotion_invalidates_pass (403): the promote would invalidate an
+    in-flight speculative verify pass (ADR-150 D4; details.invalidated_run_ids);
+    the watch never cancels an in-flight pass
+  - watch_promotion_past_human_promotion (403): a passed entry's LATEST
+    promotion was not an agent's — a human's or any system writer's (basis
+    non_agent_promotion) — or is unrecorded (basis promotion_record_missing)
+  - watch_repository_mismatch (403): the run is another repository's
+  - watch_grant_not_held (403), watch_seat_invalid / watch_seat_retired
+    (401), watch_promotion_unverifiable (503 — a guardrail read failed; retry)
+The promote changes ORDER only and takes effect at the next admission; the
+live entry is never preempted. Every watch act owes a run-anchored notice to
+the operator of EVERY run it affects (the promoted run and each passed run),
+delivered at least once.
 `),
 	}, resolver.promoteMergeQueueEntry)
 }

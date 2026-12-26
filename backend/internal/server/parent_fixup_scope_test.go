@@ -442,15 +442,15 @@ func TestDecomposedParentFixupScope_SliceGrantOrderDeterministic(t *testing.T) {
 func TestDecomposedParentFixupScope_EmptyScopeOrNilPlanUnchanged(t *testing.T) {
 	f := newParentFixupScopeFixture(t, "parent", nil)
 	runRow := &run.Run{ID: f.parentRunID}
-	if got := f.s.decomposedParentFixupScope(context.Background(), runRow, &plan.Plan{}, nil, nil); got != nil {
-		t.Errorf("empty scope: got %+v, want nil", got)
+	if got, err := f.s.decomposedParentFixupScope(context.Background(), runRow, &plan.Plan{}, nil, nil); err != nil || got != nil {
+		t.Errorf("empty scope: got %+v (err %v), want nil", got, err)
 	}
 	if got := subPlanScopeEntries(&plan.Plan{}); got != nil {
 		t.Errorf("plan with no declared files: subPlanScopeEntries = %+v, want nil", got)
 	}
 	base := wantScope(nil, "backend/internal/server/prompt.go")
-	if got := f.s.decomposedParentFixupScope(context.Background(), runRow, nil, base, nil); !reflect.DeepEqual(got, base) {
-		t.Errorf("nil plan: got %+v, want the base scope unchanged", got)
+	if got, err := f.s.decomposedParentFixupScope(context.Background(), runRow, nil, base, nil); err != nil || !reflect.DeepEqual(got, base) {
+		t.Errorf("nil plan: got %+v (err %v), want the base scope unchanged", got, err)
 	}
 }
 

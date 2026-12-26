@@ -1,14 +1,14 @@
-// Every top-level test in this package calls t.Parallel(): each provisions its
-// OWN throwaway Postgres container — or, inside the runner's gate container, its
-// own fresh raw database on the runner-provided server (#2137) — (this is the
-// documented pgtest exemption — it needs raw un-migrated databases), so there is
-// no shared schema to race on (#3881). A new test that needs t.Setenv / t.Chdir CANNOT call t.Parallel — Go
+// Parallel tests use isolated databases. Use pgtest clones for tests that
+// can start at the migration tip. Raw migration tests need an empty database
+// in their own container or on the runner-provided server (#2137, #3881).
+// A new test that needs t.Setenv / t.Chdir CANNOT call t.Parallel — Go
 // panics ("test using t.Setenv or t.Chdir can not use t.Parallel") — so put it
 // in (or alongside) startcontainer_test.go, which is deliberately NOT parallel.
 package postgres_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,6 +23,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -31,8 +32,15 @@ import (
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
+	campaigndb "github.com/kuhlman-labs/fishhawk/backend/internal/campaign/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
+	refinementdb "github.com/kuhlman-labs/fishhawk/backend/internal/refinement/db"
+	repoacldb "github.com/kuhlman-labs/fishhawk/backend/internal/repoacl/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	rundb "github.com/kuhlman-labs/fishhawk/backend/internal/run/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
@@ -684,6 +692,8 @@ func duplicateMigrationPrefixes(entries []string) []string {
 // the embed silently empties.
 func TestMigrations_EmbeddedFiles(t *testing.T) {
 	t.Parallel()
+	checkClockPair(t)
+	checkCutoverPair(t)
 	mfs := postgres.Migrations()
 	var entries []string
 	if err := fs.WalkDir(mfs, ".", func(path string, d fs.DirEntry, err error) error {
@@ -5426,6 +5436,93 @@ func TestStagesDispatchedAt_InsertDirectlyDispatched(t *testing.T) {
 	if !dispatchedAt.Equal(*createdAt) {
 		t.Errorf("dispatched_at %v != created_at %v after a direct-dispatched INSERT; the trigger did not stamp now() at insert time", dispatchedAt, createdAt)
 	}
+}
+
+// TestMigrate_StagesStateEnteredAt pins 0140 (#6519): a row parked before the
+// migration keeps NULL rather than a made-up time, a write that leaves state
+// alone never stamps, a transition does, an INSERT takes the arm with no OLD,
+// and the rollback removes the column, function and trigger while the 0001 and
+// 0072 triggers survive.
+func TestMigrate_StagesStateEnteredAt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	downThrough(t, url, "0140")
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	stageIDs := []uuid.UUID{uuid.New(), uuid.New()}
+	runID := uuid.New()
+	const insert = `INSERT INTO stages (id, run_id, sequence, stage_type, executor_kind, executor_ref, state)
+		 VALUES ($1, $2, $3, 'plan', 'agent', 'claude-code', 'awaiting_approval')`
+	exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind)
+		 VALUES ($1, 'r', 'feature_change', 'sha', 'cli', 'running', 'local')`, runID)
+	exec(insert, stageIDs[0], runID, 0)
+
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("re-apply 0140: %v", err)
+	}
+	// read returns state_entered_at and whether it equals updated_at, both
+	// stamped by triggers from the same transaction's now().
+	read := func(id uuid.UUID) (*time.Time, bool) {
+		t.Helper()
+		var at *time.Time
+		var same *bool
+		if err := pool.QueryRow(ctx, `SELECT state_entered_at, state_entered_at = updated_at FROM stages WHERE id = $1`, id).Scan(&at, &same); err != nil {
+			t.Fatalf("read stage: %v", err)
+		}
+		return at, same != nil && *same
+	}
+	const heartbeat = `UPDATE stages SET progress = '{"last_event":"assistant"}' WHERE id = $1`
+	exec(heartbeat, stageIDs[0])
+	if at, _ := read(stageIDs[0]); at != nil {
+		t.Errorf("a stage parked before 0140 reads %v, want NULL until its next transition", at)
+	}
+	exec(`UPDATE stages SET state = 'pending' WHERE id = $1`, stageIDs[0])
+	if at, same := read(stageIDs[0]); at == nil || !same {
+		t.Errorf("after a transition state_entered_at = %v (equal to updated_at: %v), want the transition's now()", at, same)
+	}
+
+	exec(insert, stageIDs[1], runID, 1)
+	inserted, _ := read(stageIDs[1])
+	if inserted == nil {
+		t.Fatal("state_entered_at is NULL after an INSERT")
+	}
+	exec(heartbeat, stageIDs[1])
+	exec(`UPDATE stages SET state = state WHERE id = $1`, stageIDs[1])
+	if at, same := read(stageIDs[1]); at == nil || !at.Equal(*inserted) || same {
+		t.Errorf("state_entered_at moved from %v to %v on writes that kept the state", inserted, at)
+	}
+
+	const objects = `SELECT
+		(SELECT count(*) FROM information_schema.columns WHERE table_name = 'stages' AND column_name = 'state_entered_at'),
+		(SELECT count(*) FROM pg_proc WHERE proname = 'fishhawk_stamp_stage_state_entered_at'),
+		(SELECT count(*) FROM pg_trigger WHERE tgname = 'stages_stamp_state_entered_at'),
+		(SELECT count(*) FROM pg_trigger WHERE tgname IN ('stages_set_updated_at', 'stages_stamp_dispatched_at'))`
+	check := func(when string, want [4]int) {
+		t.Helper()
+		var got [4]int
+		if err := pool.QueryRow(ctx, objects).Scan(&got[0], &got[1], &got[2], &got[3]); err != nil {
+			t.Fatalf("count objects: %v", err)
+		}
+		if got != want {
+			t.Errorf("%s: column, function, trigger, older triggers = %v, want %v", when, got, want)
+		}
+	}
+	check("after MigrateUp", [4]int{1, 1, 1, 2})
+	downThrough(t, url, "0140")
+	check("after the rollback", [4]int{0, 0, 0, 2})
 }
 
 // TestMigrateDown_ConcernNewEvidenceReversal pins 0069 (#2353, E60.8) in BOTH
@@ -11135,4 +11232,1968 @@ WHERE conrelid = 'stage_concurrency_slots'::regclass AND conname IN (
 	if limit != 3 || state != "queued" {
 		t.Errorf("seeded slot row after rollback = (slot_limit %d, state %q), want (3, queued)", limit, state)
 	}
+}
+
+func TestMigrateDown_OperatorModelUsageReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatal(err)
+	}
+	if !tableExists(t, url, "operator_model_usage") {
+		t.Fatal("operator usage table missing")
+	}
+	downThrough(t, url, "0131")
+	if tableExists(t, url, "operator_model_usage") || !tableExists(t, url, "runs") {
+		t.Fatal("rollback must remove only usage storage")
+	}
+}
+
+// TestMigrate_0132_MergeQueueExternalAdvances pins ADR-152 D4's
+// merge_queue_external_advances table (#5721): its columns, its CHECKs (the
+// closed attribution set, a pull request or a pushed commit named, a run
+// named only by a fishhawk attribution, no window after a failed window
+// read, the 256-byte actor backstop, the two pre-scan read names), RLS off,
+// and the (COALESCE(account_id, nil UUID), repo, base_ref, observed_tip_sha)
+// unique identity: a second untenanted row for one tip is refused, another
+// account's row for the same tip is admitted.
+func TestMigrate_0132_MergeQueueExternalAdvances(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+
+	var cols []string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(array_agg(column_name::text ORDER BY ordinal_position), '{}')
+FROM information_schema.columns WHERE table_name = 'merge_queue_external_advances'`).Scan(&cols); err != nil {
+		t.Fatalf("read columns: %v", err)
+	}
+	wantCols := []string{"id", "account_id", "repo", "base_ref", "observed_tip_sha", "prior_tip_sha", "pr_number", "pr_url",
+		"pushed_commit_sha", "actor", "attribution", "attribution_basis", "attributed_run_id", "window_id",
+		"prescan_read_failed", "delivery_id", "observed_at", "repository_id"}
+	if strings.Join(cols, ",") != strings.Join(wantCols, ",") {
+		t.Fatalf("columns = %v, want %v", cols, wantCols)
+	}
+	var rls bool
+	if err := pool.QueryRow(ctx, `SELECT relrowsecurity FROM pg_class WHERE relname = 'merge_queue_external_advances'`).Scan(&rls); err != nil || rls {
+		t.Errorf("relrowsecurity = %v (%v), want false (explicit account scoping, as 0126/0127)", rls, err)
+	}
+
+	// insert writes one row at tip: the base row is a valid untenanted
+	// external/merged_by record; extraCols/extraVals (comma-separated SQL
+	// literals) override base columns or add others.
+	insert := func(tip string, extraCols, extraVals string) error {
+		set := map[string]string{"repo": "'o/r'", "base_ref": "'main'", "observed_tip_sha": "$1",
+			"attribution": "'external'", "attribution_basis": "'merged_by'"}
+		order := []string{"repo", "base_ref", "observed_tip_sha", "attribution", "attribution_basis"}
+		if extraCols != "" {
+			vals := strings.Split(extraVals, ", ")
+			for i, c := range strings.Split(extraCols, ", ") {
+				if _, ok := set[c]; !ok {
+					order = append(order, c)
+				}
+				set[c] = vals[i]
+			}
+		}
+		vals := make([]string, len(order))
+		for i, c := range order {
+			vals[i] = set[c]
+		}
+		_, err := pool.Exec(ctx, `INSERT INTO merge_queue_external_advances (`+strings.Join(order, ", ")+`)
+VALUES (`+strings.Join(vals, ", ")+`)`, tip)
+		return err
+	}
+	for name, err := range map[string]error{
+		"empty repo":            insert("t", "pr_number, repo", "7, ''"),
+		"empty base":            insert("t", "pr_number, base_ref", "7, ''"),
+		"empty tip":             insert("", "pr_number", "7"),
+		"zero pr":               insert("t", "pr_number", "0"),
+		"no pr, no pushed sha":  insert("t", "", ""),
+		"unknown attribution":   insert("t", "pr_number, attribution", "7, 'maybe'"),
+		"empty basis":           insert("t", "pr_number, attribution_basis", "7, ''"),
+		"run on external":       insert("t", "pr_number, attributed_run_id", "7, gen_random_uuid()"),
+		"257-byte actor":        insert("t", "pr_number, actor", "7, repeat('a',257)"),
+		"empty actor":           insert("t", "pr_number, actor", "7, ''"),
+		"unknown pre-scan read": insert("t", "pr_number, prescan_read_failed", "7, 'forge'"),
+		"window after a failed window read": insert("t", "pr_number, prescan_read_failed, window_id",
+			"7, 'merge_windows', gen_random_uuid()"),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "23514") {
+			t.Errorf("%s: insert err = %v, want a CHECK violation (23514)", name, err)
+		}
+	}
+	for name, err := range map[string]error{
+		"direct push":                       insert("t-push", "pushed_commit_sha", "'t-push'"),
+		"fishhawk naming a run":             insert("t-run", "pr_number, attribution, attribution_basis, attributed_run_id", "7, 'fishhawk', 'dispatch_claim', gen_random_uuid()"),
+		"256-byte actor":                    insert("t-actor", "pr_number, actor", "7, repeat('a',256)"),
+		"ownership read failed with window": insert("t-own", "pr_number, prescan_read_failed, window_id", "7, 'ownership', gen_random_uuid()"),
+		"window read failed, no window":     insert("t-win", "pr_number, prescan_read_failed", "7, 'merge_windows'"),
+	} {
+		if err != nil {
+			t.Errorf("%s: insert err = %v, want accepted", name, err)
+		}
+	}
+
+	if err := insert("t1", "pr_number", "7"); err != nil {
+		t.Fatalf("first untenanted row: %v", err)
+	}
+	if err := insert("t1", "pr_number", "8"); err == nil || !strings.Contains(err.Error(), "23505") {
+		t.Errorf("second untenanted row for one tip = %v, want the unique identity (23505)", err)
+	}
+	acct := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, acct, "xa-"+acct.String()); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	if err := insert("t1", "pr_number, account_id", "7, '"+acct.String()+"'"); err != nil {
+		t.Errorf("another account's row for the same tip: %v", err)
+	}
+	if err := insert("t1", "pr_number, account_id", "7, '"+acct.String()+"'"); err == nil || !strings.Contains(err.Error(), "23505") {
+		t.Errorf("second tenanted row for one tip = %v, want the unique identity (23505)", err)
+	}
+	if err := insert("t1", "pr_number, base_ref", "7, 'release'"); err != nil {
+		t.Errorf("same tip on another base: %v", err)
+	}
+	var observed *string
+	if err := pool.QueryRow(ctx, `SELECT observed_at::text FROM merge_queue_external_advances WHERE observed_tip_sha = 't1' AND account_id IS NULL AND base_ref = 'main'`).
+		Scan(&observed); err != nil || observed == nil {
+		t.Errorf("observed_at %v (%v); want a defaulted instant", observed, err)
+	}
+}
+
+// TestMigrateDown_MergeQueueExternalAdvancesReversal pins 0132's down
+// migration: rolling back through 0132 drops merge_queue_external_advances,
+// lands on 0128, and leaves rows seeded first in the tables 0127
+// (merge_windows) and 0128 (captain_requests) created untouched.
+func TestMigrateDown_MergeQueueExternalAdvancesReversal(t *testing.T) {
+	t.Parallel()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx, `INSERT INTO merge_windows (repo, base_ref, pr_number, pr_url, opened_by, wait_bound_seconds, open_bound_seconds)
+VALUES ('o/r', 'main', 7, 'https://github.com/o/r/pull/7', 'operator:a', 60, 60)`); err != nil {
+		t.Fatalf("seed 0127 merge_windows row: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO captain_requests (raised_sequence, raised_entry_hash, kind, number,
+		repository, raised_by_subject, state, raised_at, last_applied_sequence)
+		VALUES (1, 'h', 'action', 1, 'o/r', 'user:a', 'open', now(), 1)`); err != nil {
+		t.Fatalf("seed 0128 captain_requests row: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO merge_queue_external_advances (repo, base_ref, observed_tip_sha, pr_number, attribution, attribution_basis)
+VALUES ('o/r', 'main', 't', 7, 'external', 'merged_by')`); err != nil {
+		t.Fatalf("seed 0132 row: %v", err)
+	}
+
+	downThrough(t, url, "0132")
+
+	var table bool
+	var windows, requests int
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('merge_queue_external_advances') IS NOT NULL`).Scan(&table); err != nil {
+		t.Fatalf("read table: %v", err)
+	}
+	if table {
+		t.Error("after rolling back 0132: merge_queue_external_advances still exists, want it dropped")
+	}
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM merge_windows WHERE pr_number = 7), (SELECT count(*) FROM captain_requests)`).
+		Scan(&windows, &requests); err != nil {
+		t.Fatalf("re-read 0127/0128 rows: %v", err)
+	}
+	if windows != 1 || requests != 1 {
+		t.Errorf("after rolling back 0132: merge_windows rows %d, captain_requests rows %d; want 1 and 1 (untouched)", windows, requests)
+	}
+}
+
+// Keep the observer on another connection so it sees only committed state.
+func repositoryFixture(t *testing.T) (string, *pgx.Conn, *pgx.Conn) {
+	t.Helper()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatal(err)
+	}
+	return url, migrationConn(t, url), migrationConn(t, url)
+}
+
+func migrationConn(t *testing.T, url string) *pgx.Conn {
+	t.Helper()
+	c, err := pgx.Connect(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	return c
+}
+
+func repositoryExec(t *testing.T, c *pgx.Conn, query string, args ...any) {
+	t.Helper()
+	if _, err := c.Exec(t.Context(), query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+}
+
+func repositoryValue[T any](t *testing.T, c *pgx.Conn, query string, args ...any) T {
+	t.Helper()
+	var v T
+	if err := c.QueryRow(t.Context(), query, args...).Scan(&v); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return v
+}
+
+func repositoryReject(t *testing.T, c *pgx.Conn, code, constraint, query string, args ...any) {
+	t.Helper()
+	_, err := c.Exec(t.Context(), query, args...)
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != code || pg.ConstraintName != constraint {
+		t.Fatalf("want %s %s, got %v", code, constraint, err)
+	}
+}
+
+const insertRepository = `INSERT INTO repositories (id, provider, forge_host, forge_repo_id, display_name)
+	VALUES ($1, $2, $3, $4, $5)`
+
+const insertRepositoryName = `INSERT INTO repository_names
+	(provider, forge_host, name_folded, display_name, repository_id, first_seen, verified_at)
+	VALUES ($1, $2, $3, $4, $5, now(), now())`
+
+const insertRepositoryRun = `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, updated_at)
+	VALUES ($1, 'Owner/Repo', 'wf', 'sha', 'cli', '2001-01-01 UTC')`
+
+func TestMigrate_0133_RepositoryIdentity(t *testing.T) {
+	t.Parallel()
+	_, db, read := repositoryFixture(t)
+	ctx := t.Context()
+	id := uuid.New()
+	repositoryExec(t, db, insertRepository, id, "github", "github.com", "42", "Owner/Repo")
+
+	t.Run("shape", func(t *testing.T) {
+		for table, want := range map[string]string{
+			"repositories":     "id uuid,provider text,forge_host text,forge_repo_id text,account_id uuid?,display_name text",
+			"repository_names": "provider text,forge_host text,name_folded text,display_name text,repository_id uuid,first_seen timestamptz,verified_at timestamptz,superseded_at timestamptz?",
+		} {
+			got := repositoryValue[string](t, read, `SELECT coalesce(string_agg(a.attname || ' ' || typ.typname ||
+				CASE WHEN a.attnotnull THEN '' ELSE '?' END, ',' ORDER BY a.attnum), '')
+				FROM pg_attribute a JOIN pg_type typ ON typ.oid = a.atttypid
+				WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped`, table)
+			if got != want {
+				t.Errorf("%s columns = %q, want %q", table, got, want)
+			}
+		}
+		keys := repositoryValue[[]string](t, read, `SELECT array_agg(pg_get_constraintdef(oid) ORDER BY pg_get_constraintdef(oid))
+			FROM pg_constraint WHERE conrelid IN ('repositories'::regclass, 'repository_names'::regclass)
+			AND contype IN ('p','u','f')`)
+		wantKeys := []string{
+			"FOREIGN KEY (repository_id, provider, forge_host) REFERENCES repositories(id, provider, forge_host)",
+			"PRIMARY KEY (id)", "UNIQUE (id, provider, forge_host)", "UNIQUE (provider, forge_host, forge_repo_id)",
+		}
+		if !reflect.DeepEqual(keys, wantKeys) {
+			t.Errorf("identity keys = %v, want %v", keys, wantKeys)
+		}
+		indexes := repositoryValue[[]string](t, read, `SELECT array_agg(indexrelid::regclass::text ORDER BY indexrelid::regclass::text)
+			FROM pg_index WHERE indrelid='repository_names'::regclass AND indisunique AND indisvalid
+			AND pg_get_expr(indpred,indrelid) = '(superseded_at IS NULL)'`)
+		if !reflect.DeepEqual(indexes, []string{"repository_names_live_claim", "repository_names_live_repository"}) {
+			t.Errorf("live unique indexes = %v", indexes)
+		}
+		links := repositoryValue[[]string](t, read, `SELECT array_agg(c.relname::text ORDER BY c.relname)
+			FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+			JOIN pg_constraint fk ON fk.conrelid = c.oid AND fk.conkey = ARRAY[a.attnum]
+			WHERE a.attname = 'repository_id' AND a.atttypid = 'uuid'::regtype AND NOT a.attnotnull AND NOT a.atthasdef
+			AND fk.convalidated AND pg_get_constraintdef(fk.oid) = 'FOREIGN KEY (repository_id) REFERENCES repositories(id)'`)
+		wantLinks := strings.Fields(`alert_incidents campaigns captain_read_watermarks captain_requests crew_messages decision_index
+			merge_base_occupancies merge_candidate_queue_entries merge_queue_external_advances merge_queue_trains merge_queue_verdicts
+			merge_windows refinement_drafts refinement_filing_sessions repo_acl_entries runs specialist_jobs user_report_cursors watch_seats`)
+		if !reflect.DeepEqual(links, wantLinks) {
+			t.Errorf("nullable repository links = %v, want %v", links, wantLinks)
+		}
+	})
+
+	t.Run("lastOwner", func(t *testing.T) {
+		owner, repo := uuid.New(), uuid.New()
+		repositoryExec(t, db, "INSERT INTO accounts (id,account_key) VALUES ($1,'owner')", owner)
+		repositoryExec(t, db, `INSERT INTO repositories (id,provider,forge_host,forge_repo_id,account_id,display_name)
+			VALUES ($1,'github','github.com','99',$2,'Owner/Gone')`, repo, owner)
+		repositoryExec(t, db, "DELETE FROM accounts WHERE id=$1", owner)
+		if !repositoryValue[bool](t, read, "SELECT EXISTS (SELECT FROM repositories WHERE id=$1 AND account_id=$2)", repo, owner) {
+			t.Error("account deletion lost last observed owner")
+		}
+	})
+	t.Run("identity", func(t *testing.T) {
+		repositoryReject(t, db, "23505", "repositories_identity_key", insertRepository, uuid.New(), "github", "github.com", "42", "Owner/Repo")
+		repositoryReject(t, db, "23505", "repositories_pkey", insertRepository, id, "github", "other.example", "43", "Other/Repo")
+		// Equal numeric ids are independent across providers and hosts.
+		repositoryExec(t, db, insertRepository, uuid.New(), "gitlab", "github.com", "42", "Owner/Repo")
+		repositoryExec(t, db, insertRepository, uuid.New(), "github", "git.example:8443", "42", "Owner/Repo")
+	})
+	for _, tc := range []struct{ name, column, provider, host, number, display string }{
+		{"provider", "provider", "other", "github.com", "1", "Owner/Repo"},
+		{"decimal/zero", "forge_repo_id", "github", "github.com", "0", "Owner/Repo"},
+		{"decimal/negative", "forge_repo_id", "github", "github.com", "-1", "Owner/Repo"},
+		{"decimal/leadingZero", "forge_repo_id", "github", "github.com", "01", "Owner/Repo"},
+		{"decimal/node", "forge_repo_id", "github", "github.com", "R_abc", "Owner/Repo"},
+		{"host/empty", "forge_host", "github", "", "1", "Owner/Repo"},
+		{"host/uppercase", "forge_host", "github", "GitHub.com", "1", "Owner/Repo"},
+		{"host/path", "forge_host", "github", "github.com/api", "1", "Owner/Repo"},
+		{"display", "display_name", "github", "github.com", "1", "  "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repositoryReject(t, db, "23514", "repositories_"+tc.column+"_check", insertRepository, uuid.New(), tc.provider, tc.host, tc.number, tc.display)
+		})
+	}
+	t.Run("FK", func(t *testing.T) {
+		runID := uuid.New()
+		repositoryExec(t, db, insertRepositoryRun, runID)
+		repositoryReject(t, db, "23503", "runs_repository_id_fkey", `UPDATE runs SET repository_id=$1 WHERE id=$2`, uuid.New(), runID)
+		repositoryReject(t, db, "23503", "repository_names_route_fkey", insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", uuid.New())
+	})
+	t.Run("crossRoute", func(t *testing.T) {
+		repositoryReject(t, db, "23503", "repository_names_route_fkey", insertRepositoryName, "github", "other.example", "owner/repo", "Owner/Repo", id)
+		repositoryReject(t, db, "23503", "repository_names_route_fkey", insertRepositoryName, "gitlab", "github.com", "owner/repo", "Owner/Repo", id)
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", id)
+		// Roll back the disposable role and its test-only grants together.
+		repositoryExec(t, read, "BEGIN")
+		defer repositoryExec(t, read, "ROLLBACK")
+		role := pgx.Identifier{"probe_" + uuid.NewString()}.Sanitize()
+		repositoryExec(t, read, "CREATE ROLE "+role+" NOSUPERUSER NOBYPASSRLS")
+		repositoryExec(t, read, "GRANT "+role+" TO CURRENT_USER")
+		for _, table := range []string{"repositories", "repository_names"} {
+			closed := repositoryValue[bool](t, read, `SELECT relrowsecurity AND relforcerowsecurity
+				AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid)
+				AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) WHERE grantee <> c.relowner)
+				FROM pg_class c WHERE oid=to_regclass($1)`, table)
+			if !closed {
+				t.Errorf("%s requires ENABLE + FORCE RLS, no policies or grants", table)
+			}
+		}
+		repositoryExec(t, read, "GRANT SELECT ON repositories, repository_names TO "+role)
+		repositoryExec(t, read, "SET LOCAL ROLE "+role)
+		if n := repositoryValue[int](t, read, `SELECT (SELECT count(*) FROM repositories)+(SELECT count(*) FROM repository_names)`); n != 0 {
+			t.Errorf("probe saw %d offline rows", n)
+		}
+	})
+
+	t.Run("scans", func(t *testing.T) {
+		key := uuid.New()
+		repositoryExec(t, db, insertRepositoryRun, key)
+		repositoryExec(t, db, `INSERT INTO campaigns (id,repo,epic_ref) VALUES ($1,'Owner/Repo','issue:1')`, key)
+		repositoryExec(t, db, `INSERT INTO refinement_drafts (id,session_id,brief,draft,repo) VALUES ($1,$1,'brief','{}','Owner/Repo')`, key)
+		repositoryExec(t, db, `INSERT INTO refinement_filing_sessions (draft_id,session_id,repo) VALUES ($1,$1,'Owner/Repo')`, key)
+		repositoryExec(t, db, `INSERT INTO repo_acl_entries (id,provider,subject,repo,permission) VALUES ($1,'github','user','Owner/Repo','read')`, key)
+		check := func(want *uuid.UUID) {
+			assertID := func(table string, got *uuid.UUID, err error) {
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Errorf("%s RepositoryID = %v (%v), want %v", table, got, err, want)
+				}
+			}
+			r, err := rundb.New(read).GetRun(ctx, key)
+			assertID("runs", r.RepositoryID, err)
+			c, err := campaigndb.New(read).GetCampaign(ctx, key)
+			assertID("campaigns", c.RepositoryID, err)
+			d, err := refinementdb.New(read).GetRefinementDraft(ctx, key)
+			assertID("drafts", d.RepositoryID, err)
+			s, err := refinementdb.New(read).GetRefinementFilingSession(ctx, key)
+			assertID("filings", s.RepositoryID, err)
+			a, err := repoacldb.New(read).GetRepoACLEntry(ctx, repoacldb.GetRepoACLEntryParams{Provider: "github", Subject: "user", Repo: "Owner/Repo"})
+			assertID("ACL", a.RepositoryID, err)
+		}
+		check(nil)
+		for _, table := range []string{"runs", "campaigns", "refinement_drafts", "repo_acl_entries"} {
+			repositoryExec(t, db, "UPDATE "+pgx.Identifier{table}.Sanitize()+" SET repository_id=$1 WHERE id=$2", id, key)
+		}
+		repositoryExec(t, db, `UPDATE refinement_filing_sessions SET repository_id=$1 WHERE draft_id=$2`, id, key)
+		check(&id)
+	})
+}
+
+func TestMigrate_0133_RepositoryNamesLiveClaimUnique(t *testing.T) {
+	t.Parallel()
+	_, db, read := repositoryFixture(t)
+	a, b := uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepository, a, "github", "github.com", "1", "Owner/Repo")
+	repositoryExec(t, db, insertRepository, b, "github", "github.com", "2", "owner/repo")
+	repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", a)
+	t.Run("case", func(t *testing.T) {
+		repositoryReject(t, db, "23505", "repository_names_live_claim", insertRepositoryName, "github", "github.com", "owner/repo", "owner/repo", b)
+	})
+	t.Run("wrongFold", func(t *testing.T) {
+		repositoryReject(t, db, "23514", "repository_names_name_folded_check", insertRepositoryName, "github", "github.com", "forged", "owner/repo", b)
+	})
+	t.Run("empty", func(t *testing.T) {
+		repositoryReject(t, db, "23514", "repository_names_name_folded_check", insertRepositoryName, "github", "github.com", "", "", b)
+	})
+	t.Run("secondName", func(t *testing.T) {
+		repositoryReject(t, db, "23505", "repository_names_live_repository", insertRepositoryName, "github", "github.com", "owner/new", "Owner/New", a)
+	})
+	t.Run("otherRoute", func(t *testing.T) {
+		for _, route := range []struct{ provider, host string }{{"github", "git.example:8443"}, {"gitlab", "github.com"}} {
+			id := uuid.New()
+			repositoryExec(t, db, insertRepository, id, route.provider, route.host, "1", "Owner/Repo")
+			repositoryExec(t, db, insertRepositoryName, route.provider, route.host, "owner/repo", "Owner/Repo", id)
+			if got := repositoryValue[string](t, read, `SELECT display_name FROM repository_names WHERE repository_id=$1`, id); got != "Owner/Repo" {
+				t.Errorf("display = %q", got)
+			}
+		}
+	})
+	t.Run("history", func(t *testing.T) {
+		repositoryExec(t, db, `UPDATE repository_names SET superseded_at=verified_at WHERE repository_id=$1`, a)
+		repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "owner/repo", b)
+		repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/new", "Owner/New", a)
+		got := repositoryValue[bool](t, read, `SELECT
+			count(*) FILTER (WHERE repository_id=$1 AND display_name='Owner/Repo' AND superseded_at=first_seen)=1 AND
+			count(*) FILTER (WHERE repository_id=$2 AND display_name='owner/repo' AND superseded_at IS NULL)=1 AND
+			count(*) FILTER (WHERE repository_id=$1 AND display_name='Owner/New' AND superseded_at IS NULL)=1
+			FROM repository_names`, a, b)
+		if !got {
+			t.Error("lost superseded spelling or live replacement")
+		}
+	})
+}
+
+func TestMigrate_0133_RepositoryBindKeepsUpdatedAt(t *testing.T) {
+	t.Parallel()
+	_, db, read := repositoryFixture(t)
+	id, key := uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepository, id, "github", "github.com", "42", "Owner/Repo")
+	repositoryExec(t, db, insertRepositoryRun, key)
+	repositoryExec(t, db, `INSERT INTO campaigns (id,repo,epic_ref,updated_at)
+		VALUES ($1,'Owner/Repo','issue:1','2001-01-01 UTC')`, key)
+	repositoryExec(t, db, `INSERT INTO repo_acl_entries (id,provider,subject,repo,permission,updated_at)
+		VALUES ($1,'github','user','Owner/Repo','read','2001-01-01 UTC')`, key)
+	repositoryExec(t, db, `INSERT INTO merge_candidate_queue_entries (id,run_id,repo,base_ref,state,anchored_head_sha,updated_at)
+		VALUES ($1,$1,'Owner/Repo','main','held','head','2001-01-01 UTC')`, key)
+	repositoryExec(t, db, `INSERT INTO merge_queue_trains (id,repo,base_ref,updated_at)
+		VALUES ($1,'Owner/Repo','main','2001-01-01 UTC')`, key)
+
+	for _, table := range []string{"runs", "campaigns", "repo_acl_entries", "merge_candidate_queue_entries", "merge_queue_trains"} {
+		t.Run(table, func(t *testing.T) {
+			triggers := repositoryValue[[]string](t, read, `SELECT array_agg(tgname::text ORDER BY tgname)
+				FROM pg_trigger WHERE tgrelid=to_regclass($1) AND NOT tgisinternal AND octet_length(tgname)<64
+				AND tgfoid IN ('fishhawk_set_updated_at()'::regprocedure,'fishhawk_keep_repo_bind_time()'::regprocedure)`, table)
+			if !reflect.DeepEqual(triggers, []string{table + "_set_updated_at", "zz_repo_bind_time"}) {
+				t.Errorf("trigger order on %s = %v", table, triggers)
+			}
+			name := pgx.Identifier{table}.Sanitize()
+			before := repositoryValue[string](t, read, "SELECT (to_jsonb(r)-'repository_id')::text FROM "+name+" r WHERE id=$1", key)
+			repositoryExec(t, db, "UPDATE "+name+" SET repository_id=$1 WHERE id=$2", id, key)
+			if !repositoryValue[bool](t, read, `SELECT repository_id IS NOT DISTINCT FROM $1 AND updated_at='2001-01-01 UTC'
+				AND to_jsonb(r)-'repository_id'=$2::jsonb FROM `+name+" r WHERE id=$3", id, before, key) {
+				t.Errorf("%s bind changed clock or row, or missed ID", table)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, set, repo string
+		from, to        *uuid.UUID
+		arg             any
+	}{
+		{"mixed", "repo='Other/Repo', repository_id=$2", "Other/Repo", nil, &id, id},
+		{"ordinary", "repo=$2", "Other/Repo", nil, nil, "Other/Repo"},
+		{"stillNull", "repository_id=$2", "Owner/Repo", nil, nil, nil},
+		{"alreadyBound", "repository_id=$2", "Owner/Repo", &id, &id, id},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := uuid.New()
+			repositoryExec(t, db, `INSERT INTO runs (id,repo,workflow_id,workflow_sha,trigger_source,updated_at,repository_id)
+				VALUES ($1,'Owner/Repo','wf','sha','cli','2001-01-01 UTC',$2)`, runID, tc.from)
+			repositoryExec(t, db, "UPDATE runs SET "+tc.set+" WHERE id=$1", runID, tc.arg)
+			if !repositoryValue[bool](t, read, `SELECT updated_at>'2001-01-01 UTC' AND repo=$2 AND repository_id IS NOT DISTINCT FROM $3
+				FROM runs WHERE id=$1`, runID, tc.repo, tc.to) {
+				t.Errorf("%s clock stalled or changes lost", tc.name)
+			}
+		})
+	}
+}
+
+func TestMigrateDown_RepositoryIdentityReversal(t *testing.T) {
+	t.Parallel()
+	url, db, read := repositoryFixture(t)
+	down := func() {
+		t.Helper()
+		downThrough(t, url, "0133")
+		if !repositoryValue[bool](t, read, `SELECT to_regclass('repositories') IS NULL AND to_regclass('repository_names') IS NULL
+		AND to_regprocedure('fishhawk_keep_repo_bind_time()') IS NULL
+		AND NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public' AND column_name='repository_id')`) {
+			t.Fatal("0133 objects survived reversal")
+		}
+	}
+	down()
+	// Compare the actual pre-up constraints and triggers, including the five
+	// existing setters and watch_seats_immutable, across a populated round trip.
+	schema := func() []string {
+		return repositoryValue[[]string](t, read, `SELECT array_agg(def ORDER BY def) FROM (
+			SELECT conrelid::regclass::text || ':' || conname || ':' || pg_get_constraintdef(oid) AS def
+			FROM pg_constraint WHERE connamespace='public'::regnamespace
+			UNION ALL SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal
+		) catalog`)
+	}
+	before := schema()
+	key, id := uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepositoryRun, key)
+	up := func() {
+		t.Helper()
+		if err := postgres.MigrateUp(url); err != nil {
+			t.Fatal(err)
+		}
+		if !repositoryValue[bool](t, read, `SELECT repo='Owner/Repo' AND repository_id IS NULL AND updated_at='2001-01-01 UTC' FROM runs WHERE id=$1`, key) {
+			t.Fatal("up lost legacy text/time or assigned a binding")
+		}
+	}
+	up()
+	repositoryExec(t, db, insertRepository, id, "github", "github.com", "42", "Owner/Repo")
+	repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", id)
+	repositoryExec(t, db, "UPDATE runs SET repository_id=$1 WHERE id=$2", id, key)
+	down()
+	if !reflect.DeepEqual(before, schema()) {
+		t.Error("0132 constraints or triggers changed")
+	}
+	if !repositoryValue[bool](t, read, `SELECT repo='Owner/Repo' AND updated_at='2001-01-01 UTC' FROM runs WHERE id=$1`, key) {
+		t.Fatal("down changed legacy row")
+	}
+	up()
+}
+
+const insertPlanDefectToken = `INSERT INTO mcp_tokens
+	(id, run_id, token_hash, expires_at, scopes, stage_id, stage_attempt, base_sha)
+	VALUES (gen_random_uuid(), $1, gen_random_uuid()::text, now() + interval '1 hour', $2, $3, $4, $5)`
+
+const insertPlanDefectIndex = `INSERT INTO plan_defects
+	(source_sequence, source_entry_hash, account_id, run_id, stage_id, stage_attempt, plan_artifact_id, base_sha)
+	VALUES ($1, $2, $3, $4, $5, 'attempt', gen_random_uuid(), repeat('a',40))`
+
+func TestPlanDefectBindingConstraint(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db, read := migrationConn(t, url), migrationConn(t, url)
+	id, stage := uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepositoryRun, id)
+	sha := strings.Repeat("ab12", 10)
+	legacy := []string{"mcp:read", "write:scope-amendments"}
+	bound := []string{"mcp:read", "write:plan-defects", "write:scope-amendments"}
+	const binding = "mcp_tokens_plan_defect_binding"
+	const grant = "mcp_tokens_plan_defect_grant"
+
+	// Match the grant to stage_id in every partial row. Without the binding
+	// check each insert commits, even when its other predicates evaluate NULL.
+	for _, tc := range []struct {
+		name                 string
+		scopes               []string
+		stage, attempt, base any
+		reject               string
+	}{
+		{"unbound", legacy, nil, nil, nil, ""},
+		{"bound", bound, stage, " v ", sha, ""},
+		{"partial/stage-only", bound, stage, nil, nil, binding},
+		{"partial/attempt-only", legacy, nil, "attempt", nil, binding},
+		{"partial/base-only", legacy, nil, nil, sha, binding},
+		{"partial/missing-stage", legacy, nil, "attempt", sha, binding},
+		{"partial/missing-attempt", bound, stage, nil, sha, binding},
+		{"partial/missing-base", bound, stage, "attempt", nil, binding},
+		{"zero-id", bound, uuid.Nil, "attempt", sha, binding},
+		{"blank/empty", bound, stage, "", sha, binding},
+		{"blank/ascii", bound, stage, " \t\n\v\f\r", sha, binding},
+		{"blank/unicode", bound, stage, "\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000", sha, binding},
+		{"hash/short", bound, stage, "attempt", sha[1:], binding},
+		{"hash/long", bound, stage, "attempt", sha + "a", binding},
+		{"hash/uppercase", bound, stage, "attempt", strings.ToUpper(sha), binding},
+		{"hash/nonhex", bound, stage, "attempt", "g" + sha[1:], binding},
+		{"scope/unbound-grant", bound, nil, nil, nil, grant},
+		{"scope/bound-no-grant", legacy, stage, "attempt", sha, grant},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count := func() int {
+				return repositoryValue[int](t, read, "SELECT count(*) FROM mcp_tokens WHERE run_id=$1", id)
+			}
+			want := count()
+			_, err := db.Exec(t.Context(), insertPlanDefectToken, id, tc.scopes, tc.stage, tc.attempt, tc.base)
+			if tc.reject == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				want++
+			} else {
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != "23514" || pg.ConstraintName != tc.reject {
+					t.Errorf("want 23514 %s, got %v", tc.reject, err)
+				}
+			}
+			if got := count(); got != want {
+				t.Fatalf("committed tokens = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestPlanDefectIndexTenantIsolation(t *testing.T) {
+	t.Parallel()
+	db := migrationConn(t, pgtest.NewURL(t))
+	a, b := uuid.New(), uuid.New()
+	repositoryExec(t, db, "INSERT INTO accounts (id,account_key) VALUES ($1,'owner-a'), ($2,'owner-b')", a, b)
+	seed := func(seq int, account any, repo string) uuid.UUID {
+		id := uuid.New()
+		repositoryExec(t, db, `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, account_id)
+			VALUES ($1,$2,'wf','sha','cli',$3)`, id, repo, account)
+		repositoryExec(t, db, insertPlanDefectIndex, seq, "hash", account, id, uuid.New())
+		return id
+	}
+	runA := seed(1, a, "example/a")
+	runB := seed(2, b, "example/a")
+	local := seed(3, nil, "example/a")
+	seed(4, a, "example/b")
+
+	// FORCE matters for the owner. Undo the cluster-wide role, grants and
+	// ownership change in one rollback, even when a subtest fails.
+	repositoryExec(t, db, "BEGIN")
+	defer repositoryExec(t, db, "ROLLBACK")
+	role := pgx.Identifier{"defects_" + uuid.NewString()}.Sanitize()
+	repositoryExec(t, db, "CREATE ROLE "+role+" NOSUPERUSER NOBYPASSRLS")
+	repositoryExec(t, db, "GRANT "+role+" TO CURRENT_USER")
+	repositoryExec(t, db, "GRANT CREATE ON SCHEMA public TO "+role)
+	repositoryExec(t, db, "ALTER TABLE plan_defects OWNER TO "+role)
+	repositoryExec(t, db, "SET LOCAL ROLE "+role)
+	t.Run("using", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, account string
+			want          []int64
+		}{
+			{"unset", "", []int64{3}},
+			{"owner-a", a.String(), []int64{1, 3, 4}},
+			{"owner-b", b.String(), []int64{2, 3}},
+			{"empty", "", []int64{3}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.name != "unset" {
+					repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", tc.account)
+				}
+				got := repositoryValue[[]int64](t, db, "SELECT array_agg(source_sequence ORDER BY source_sequence) FROM plan_defects")
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("visible sequences = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
+	t.Run("check", func(t *testing.T) {
+		repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", a.String())
+		for _, tc := range []struct {
+			name    string
+			seq     int
+			account any
+			run     uuid.UUID
+		}{{"own", 5, a, runA}, {"local", 6, nil, local}} {
+			t.Run(tc.name, func(t *testing.T) {
+				tag, err := db.Exec(t.Context(), insertPlanDefectIndex, tc.seq, "hash", tc.account, tc.run, uuid.New())
+				if err != nil || tag.RowsAffected() != 1 {
+					t.Fatalf("want one permitted insert, got %v (%v)", tag, err)
+				}
+			})
+		}
+		for _, tc := range []struct {
+			name, account string
+			seq           int
+		}{{"foreign", a.String(), 7}, {"empty", "", 8}} {
+			t.Run(tc.name, func(t *testing.T) {
+				repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", tc.account)
+				repositoryExec(t, db, "SAVEPOINT foreign_write")
+				_, err := db.Exec(t.Context(), insertPlanDefectIndex, tc.seq, "hash", b, runB, uuid.New())
+				if err != nil {
+					repositoryExec(t, db, "ROLLBACK TO foreign_write")
+				}
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != pgInsufficientPrivilege || !strings.Contains(pg.Message, "row-level security") {
+					t.Errorf("want RLS refusal, got %v", err)
+				}
+			})
+		}
+		repositoryExec(t, db, "RESET ROLE")
+		if got := repositoryValue[int](t, db, "SELECT count(*) FROM plan_defects WHERE source_sequence>=7"); got != 0 {
+			t.Errorf("foreign inserts = %d, want 0", got)
+		}
+	})
+}
+
+func appendMigrationAudit(t *testing.T, db *pgx.Conn, id, stage uuid.UUID, category, payload string) *audit.Entry {
+	t.Helper()
+	tx, err := db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	kind := audit.ActorAgent
+	entry, err := audit.AppendChainedTx(t.Context(), tx, audit.ChainAppendParams{
+		RunID: id, StageID: &stage, Timestamp: time.Now(), Category: category,
+		ActorKind: &kind, Payload: []byte(payload),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return entry
+}
+
+// Compare the old schema and populated rows across 0134 in both directions.
+// A5/A6: omitting either 0137 exclusion exposes the new indexes or
+// constraints as a change to the populated 0133 snapshot on upgrade.
+// Compute the expected downgrade independently of PostgreSQL array_remove.
+func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) string {
+	t.Helper()
+	return repositoryValue[string](t, read, `SELECT jsonb_build_array(
+		(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes
+		 WHERE schemaname='public' AND tablename NOT IN ('plan_defects','child_pr_evidence')
+		 AND NOT (tablename='receipt_expiry_progress' AND indexname='receipt_expiry_progress_pkey'
+		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
+		         AND indrelid=to_regclass('public.receipt_expiry_progress')
+		         AND indexrelid=to_regclass('public.receipt_expiry_progress_pkey')))
+		 AND NOT (tablename='receipt_cutover_observation' AND indexname='receipt_cutover_observation_pkey'
+		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary AND indkey='1'::int2vector
+		         AND indrelid=to_regclass('public.receipt_cutover_observation')
+		         AND indexrelid=to_regclass('public.receipt_cutover_observation_pkey')))
+		 AND NOT (tablename='run_terminal_clocks' AND indexname='run_terminal_clocks_pkey'
+		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
+		         AND indrelid=to_regclass('public.run_terminal_clocks')
+		         AND indexrelid=to_regclass('public.run_terminal_clocks_pkey')))
+		 AND NOT (tablename='operator_action_receipts' AND indexname IN (
+		     'operator_action_receipts_pkey', 'operator_action_receipts_caller_key_idx',
+		     'operator_action_receipts_key_target_idx', 'operator_action_receipts_target_id_idx',
+		     'operator_action_receipts_expiry_idx', 'operator_action_receipts_attempt_idx')
+		     AND EXISTS (SELECT FROM pg_index WHERE indrelid=to_regclass('public.operator_action_receipts')
+		         AND indexrelid=to_regclass('public.' || quote_ident(indexname))))),
+		(SELECT jsonb_agg(pg_get_triggerdef(oid) ORDER BY oid) FROM pg_trigger
+		 WHERE NOT tgisinternal AND tgrelid<>coalesce(to_regclass('child_pr_evidence'),0)
+		 AND (tgrelid IS DISTINCT FROM to_regclass('public.receipt_cutover_observation')
+		      OR tgname<>'receipt_cutover_observation_immutable'
+		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_reject_cutover_observation_change()')
+		      OR tgtype<>58 OR tgenabled<>'A' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)
+		 AND (tgrelid<>'public.stages'::regclass
+		      OR tgname<>'stages_stamp_state_entered_at'
+		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_stamp_stage_state_entered_at()')
+		      OR tgtype<>23 OR tgenabled<>'O' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)),
+		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
+		 WHERE connamespace='public'::regnamespace AND conrelid<>coalesce(to_regclass('plan_defects'),0)
+		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_expiry_progress')
+		      OR (contype,conname) NOT IN (('p','receipt_expiry_progress_pkey'),
+		          ('c','receipt_expiry_progress_singleton_true'),('c','receipt_expiry_progress_cursor_null')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_cutover_observation')
+		      OR (contype,conname) NOT IN (
+		          ('p','receipt_cutover_observation_pkey'),('c','receipt_cutover_observation_singleton'),
+		          ('c','receipt_cutover_observation_service'),('c','receipt_cutover_observation_version'),
+		          ('c','receipt_cutover_observation_id'),('c','receipt_cutover_observation_instant'),
+		          ('c','receipt_cutover_observation_pid'),('c','receipt_cutover_observation_start'),
+		          ('c','receipt_cutover_observation_inert')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.run_terminal_clocks')
+		      OR (contype,conname) NOT IN (('p','run_terminal_clocks_pkey'),('f','run_terminal_clocks_run_id_fkey'),
+		          ('c','run_terminal_clocks_finite'),('c','run_terminal_clocks_inert')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.operator_action_receipts')
+		      OR (contype,conname) NOT IN (
+		          ('p','operator_action_receipts_pkey'),
+		          ('f','operator_action_receipts_caller_account_id_fkey'),
+		          ('f','operator_action_receipts_target_run_id_fkey'),
+		          ('f','operator_action_receipts_audit_entry_id_fkey'),
+		          ('c','operator_action_receipts_inert'),
+		          ('c','operator_action_receipts_id'),
+		          ('c','operator_action_receipts_decided'),
+		          ('c','operator_action_receipts_caller'),
+		          ('c','operator_action_receipts_key'),
+		          ('c','operator_action_receipts_target'),
+		          ('c','operator_action_receipts_verb'),
+		          ('c','operator_action_receipts_actor_kind'),
+		          ('c','operator_action_receipts_actor_subject'),
+		          ('c','operator_action_receipts_head'),
+		          ('c','operator_action_receipts_version'),
+		          ('c','operator_action_receipts_fingerprint'),
+		          ('c','operator_action_receipts_audit'),
+		          ('c','operator_action_receipts_sequence'),
+		          ('c','operator_action_receipts_stage_id'),
+		          ('c','operator_action_receipts_result_id'),
+		          ('c','operator_action_receipts_attempt_id'),
+		          ('c','operator_action_receipts_disposition'),
+		          ('c','operator_action_receipts_queue'),
+		          ('c','operator_action_receipts_stage'),
+		          ('c','operator_action_receipts_state'),
+		          ('c','operator_action_receipts_result'),
+		          ('c','operator_action_receipts_transition'),
+		          ('c','operator_action_receipts_refusal'),
+		          ('c','operator_action_receipts_attempt'),
+		          ('c','operator_action_receipts_outcome')))
+		 AND conname NOT IN ('mcp_tokens_plan_defect_binding','mcp_tokens_plan_defect_grant')),
+		(SELECT jsonb_agg(ARRAY[relname::text,relrowsecurity::text,relforcerowsecurity::text] ORDER BY relname)
+		 FROM pg_class WHERE relname IN ('repositories','repository_names')),
+		(SELECT count(*) FROM pg_policies WHERE tablename IN ('repositories','repository_names')),
+		(SELECT to_jsonb(r) FROM repositories r), (SELECT to_jsonb(n) FROM repository_names n),
+		(SELECT to_jsonb(r) FROM runs r), (SELECT to_jsonb(s)-'state_entered_at' FROM stages s),
+		(SELECT jsonb_agg(a ORDER BY sequence) FROM audit_entries a),
+		(SELECT jsonb_agg((to_jsonb(m)-'stage_id'-'stage_attempt'-'base_sha') ||
+		 CASE WHEN $1 THEN jsonb_build_object('scopes',to_jsonb(scopes)-'write:plan-defects')
+		 ELSE '{}'::jsonb END ORDER BY id) FROM mcp_tokens m)
+	)::text`, stripGrant)
+}
+
+func checkPlanDefectCatalog(t *testing.T, read *pgx.Conn, applied bool) {
+	t.Helper()
+	columns := repositoryValue[string](t, read, `SELECT coalesce(string_agg(column_name||' '||data_type||
+		CASE is_nullable WHEN 'YES' THEN '?' ELSE '' END, ',' ORDER BY table_name,ordinal_position),'')
+		FROM information_schema.columns WHERE table_schema='public' AND (table_name='plan_defects' OR
+		(table_name='mcp_tokens' AND column_name IN ('stage_id','stage_attempt','base_sha')))`)
+	checks := repositoryValue[int](t, read, `SELECT count(*) FROM pg_constraint WHERE conrelid='mcp_tokens'::regclass
+		AND contype='c' AND convalidated AND conname IN ('mcp_tokens_plan_defect_grant','mcp_tokens_plan_defect_binding')`)
+	if !applied {
+		if columns != "" || checks != 0 || repositoryValue[bool](t, read, "SELECT to_regclass('plan_defects') IS NOT NULL") {
+			t.Fatalf("0134 survived downgrade, columns %q, checks %d", columns, checks)
+		}
+		return
+	}
+	if checks != 2 || columns != "stage_id uuid?,stage_attempt text?,base_sha text?,"+
+		"source_sequence bigint,source_entry_hash text,account_id uuid?,run_id uuid,"+
+		"stage_id uuid,stage_attempt text,plan_artifact_id uuid,base_sha text" {
+		t.Errorf("unexpected 0134 columns %q, checks %d", columns, checks)
+	}
+	if !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid='plan_defects'::regclass
+		AND pg_get_constraintdef(oid)='PRIMARY KEY (source_sequence)')`) {
+		t.Error("missing source sequence primary key")
+	}
+	if !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM pg_indexes WHERE schemaname='public' AND tablename='plan_defects'
+		AND indexname='plan_defects_run_stage_idx' AND indexdef LIKE '% (run_id, stage_id, source_sequence)')`) {
+		t.Error("missing run/stage/sequence index")
+	}
+	if !repositoryValue[bool](t, read, `SELECT relrowsecurity AND relforcerowsecurity AND EXISTS (
+		SELECT FROM pg_policies WHERE schemaname='public' AND tablename='plan_defects'
+		AND policyname='plan_defects_tenant_isolation' AND qual IS NOT NULL AND with_check IS NOT NULL)
+		FROM pg_class WHERE oid='plan_defects'::regclass`) {
+		t.Error("missing forced RLS or explicit tenant read/write policy")
+	}
+}
+
+func TestMigrateDown_PlanDefectsReversal(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db, read := migrationConn(t, url), migrationConn(t, url)
+	checkVersion := func(want uint) {
+		t.Helper()
+		version, dirty, err := postgres.MigrateVersion(url)
+		if err != nil || dirty || version != want {
+			t.Fatalf("want clean migration %d, got %d dirty=%t err=%v", want, version, dirty, err)
+		}
+	}
+	down := func() {
+		t.Helper()
+		downThrough(t, url, "0134")
+		checkVersion(migrationVersion(t, "0133"))
+		checkPlanDefectCatalog(t, read, false)
+	}
+	down()
+	id, repo, stage := uuid.New(), uuid.New(), uuid.New()
+	repositoryExec(t, db, insertRepository, repo, "github", "github.com", "42", "Owner/Repo")
+	repositoryExec(t, db, insertRepositoryName, "github", "github.com", "owner/repo", "Owner/Repo", repo)
+	repositoryExec(t, db, insertRepositoryRun, id)
+	repositoryExec(t, db, "UPDATE runs SET repository_id=$1 WHERE id=$2", repo, id)
+	repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+		VALUES ($1,$2,0,'implement','agent','claude-code')`, stage, id)
+	repositoryExec(t, db, `INSERT INTO mcp_tokens (id,run_id,token_hash,expires_at,scopes,last_used_at)
+		VALUES (gen_random_uuid(),$1,gen_random_uuid()::text,now()+interval '1 hour','{mcp:read,write:scope-amendments}',now())`, id)
+	legacyVersion := repositoryValue[string](t, read, "SELECT xmin::text FROM mcp_tokens")
+	first := appendMigrationAudit(t, db, id, stage, "stage_started", `{}`)
+	up := func(want string) {
+		t.Helper()
+		if err := postgres.MigrateUp(url); err != nil {
+			t.Fatal(err)
+		}
+		checkVersion(highestEmbeddedMigration(t))
+		checkPlanDefectCatalog(t, read, true)
+		if planDefectLegacySnapshot(t, read, false) != want {
+			t.Fatal("up changed 0133 catalog, repository identity, run, stage, tokens or audit chain")
+		}
+		if !repositoryValue[bool](t, read, `SELECT bool_and(stage_id IS NULL AND stage_attempt IS NULL AND base_sha IS NULL)
+			FROM mcp_tokens`) {
+			t.Fatal("up conferred a binding")
+		}
+		if repositoryValue[int](t, read, "SELECT count(*) FROM plan_defects") != 0 {
+			t.Fatal("expected empty projection on up")
+		}
+	}
+	before := planDefectLegacySnapshot(t, read, false)
+	up(before)
+	up(before)
+
+	grants := []string{"mcp:read", "write:plan-defects", "write:scope-amendments", "write:plan-defects"}
+	repositoryExec(t, db, insertPlanDefectToken, id, grants, stage, "attempt", strings.Repeat("a", 40))
+	source := appendMigrationAudit(t, db, id, stage, "plan_defect", `{"report":{"assumption":"fixture"}}`)
+	repositoryExec(t, db, insertPlanDefectIndex, source.Sequence, source.EntryHash, nil, id, stage)
+	if !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM plan_defects p JOIN audit_entries a
+		ON a.sequence=p.source_sequence AND a.entry_hash=p.source_entry_hash
+		WHERE a.prev_hash=$1 AND p.run_id=$2 AND p.stage_id=$3)`, first.EntryHash, id, stage) {
+		t.Fatal("projection did not reference the chained report")
+	}
+	for _, column := range []string{"source_sequence", "source_entry_hash", "run_id", "stage_id", "stage_attempt", "plan_artifact_id", "base_sha"} {
+		t.Run("required/"+column, func(t *testing.T) {
+			_, err := db.Exec(t.Context(), "UPDATE plan_defects SET "+pgx.Identifier{column}.Sanitize()+"=NULL")
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Code != "23502" || pg.ColumnName != column {
+				t.Errorf("want 23502 for %s, got %v", column, err)
+			}
+		})
+	}
+	t.Run("primary-key", func(t *testing.T) {
+		repositoryReject(t, db, "23505", "plan_defects_pkey", insertPlanDefectIndex, source.Sequence, "other", nil, id, uuid.New())
+	})
+	t.Run("foreign-key", func(t *testing.T) {
+		repositoryReject(t, db, "23503", "plan_defects_run_id_fkey", insertPlanDefectIndex, 99, "hash", nil, uuid.New(), uuid.New())
+	})
+	t.Run("cascade", func(t *testing.T) {
+		other := uuid.New()
+		repositoryExec(t, db, insertRepositoryRun, other)
+		repositoryExec(t, db, insertPlanDefectIndex, 100, "hash", nil, other, uuid.New())
+		repositoryExec(t, db, "DELETE FROM runs WHERE id=$1", other)
+		if !repositoryValue[bool](t, read, "SELECT count(*)=1 AND min(source_sequence)=$1 FROM plan_defects", source.Sequence) {
+			t.Error("run deletion must remove only its own projection")
+		}
+	})
+	want := planDefectLegacySnapshot(t, read, true)
+	down()
+	if repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM mcp_tokens WHERE 'write:plan-defects'=ANY(scopes))`) {
+		t.Fatal("reporting grant survived down")
+	}
+	if !repositoryValue[bool](t, read, "SELECT EXISTS (SELECT FROM mcp_tokens WHERE xmin::text=$1)", legacyVersion) {
+		t.Error("down rewrote the legacy token")
+	}
+	if planDefectLegacySnapshot(t, read, false) != want {
+		t.Fatal("down changed 0133 catalog, repository identity, run, stage, ordinary grants, token fields or audit chain")
+	}
+	up(want)
+}
+
+// Use real chain appends throughout. In particular a second stage may have
+// identical payload bytes, and two reports can share a head and fitted prefix.
+type childPRFixture struct {
+	run, stage uuid.UUID
+}
+
+func newChildPRFixture(t *testing.T, db *pgx.Conn, account *uuid.UUID) childPRFixture {
+	t.Helper()
+	f := childPRFixture{run: uuid.New(), stage: uuid.New()}
+	parent := uuid.New()
+	repositoryExec(t, db, `INSERT INTO runs(id,repo,workflow_id,workflow_sha,trigger_source,account_id,decomposed_from,slice_index)
+		VALUES ($1,'example/demo','wf','sha','cli',$3,NULL,NULL), ($2,'example/demo','wf','sha','cli',$3,$1,0)`, parent, f.run, account)
+	repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+		VALUES ($1,$2,0,'implement','agent','claude-code')`, f.stage, f.run)
+	return f
+}
+
+func childPRDigest(s string) []byte {
+	sum := sha256.Sum256([]byte(s))
+	return sum[:]
+}
+
+func (f childPRFixture) source(t *testing.T, db *pgx.Conn, category string) *audit.Entry {
+	t.Helper()
+	payload := `{"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"example","pr_body":"same prefix"}`
+	switch category {
+	case "trace_uploaded":
+		payload = fmt.Sprintf(`{"variant":"redacted","content_hash":"%x"}`, childPRDigest("bundle"))
+	case "push_resume_checkpoint":
+		payload = `{"resume_kind":"push","push_checkpoint":` + payload + `}`
+	}
+	return appendMigrationAudit(t, db, f.run, f.stage, category, payload)
+}
+
+func childPRParams(e *audit.Entry, role, attempt string, parent *auditdb.ChildPrEvidence) auditdb.InsertChildPREvidenceParams {
+	p := auditdb.InsertChildPREvidenceParams{
+		EntryID: e.ID, EntryHash: e.EntryHash, RunID: *e.RunID, StageID: *e.StageID, Role: role, Attempt: attempt,
+		BundleSha256: childPRDigest("bundle"), BodySha256: childPRDigest("same prefix: tail one"),
+	}
+	if parent != nil {
+		p.ParentID, p.ParentRole = &parent.ID, parent.Role
+	}
+	return p
+}
+
+func childPRLookup(e auditdb.ChildPrEvidence) auditdb.GetChildPREvidenceParams {
+	return auditdb.GetChildPREvidenceParams{EntryID: e.EntryID, EntryHash: e.EntryHash, RunID: e.RunID, StageID: e.StageID, Role: e.Role, Attempt: e.Attempt}
+}
+
+func TestChildPREvidenceBindings(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db, read := migrationConn(t, url), migrationConn(t, url)
+	q, reader := auditdb.New(db), auditdb.New(read)
+	a, b := uuid.New(), uuid.New()
+	repositoryExec(t, db, "INSERT INTO accounts (id,account_key) VALUES ($1,'owner-a'), ($2,'owner-b')", a, b)
+	f, other := newChildPRFixture(t, db, &a), newChildPRFixture(t, db, &b)
+	count := func() int { return repositoryValue[int](t, read, "SELECT count(*) FROM child_pr_evidence") }
+	check := func(t *testing.T, e auditdb.ChildPrEvidence, err error) auditdb.ChildPrEvidence {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := reader.GetChildPREvidence(t.Context(), childPRLookup(e))
+		if err != nil || !reflect.DeepEqual(auditdb.ChildPrEvidence(got), e) {
+			t.Fatalf("exact committed binding missing or changed: %v", err)
+		}
+		return e
+	}
+	insert := func(t *testing.T, p auditdb.InsertChildPREvidenceParams) auditdb.ChildPrEvidence {
+		t.Helper()
+		e, err := q.InsertChildPREvidence(t.Context(), p)
+		return check(t, e, err)
+	}
+	upload := insert(t, childPRParams(f.source(t, db, "trace_uploaded"), "upload", "A", nil))
+	if upload.AccountID == nil || *upload.AccountID != a || upload.ParentID != nil {
+		t.Fatal("wrong upload ownership or parent")
+	}
+	cp := insert(t, childPRParams(f.source(t, db, "push_resume_checkpoint"), "checkpoint", "A", &upload))
+	serve := func(cp auditdb.ChildPrEvidence, attempt string) auditdb.ServeChildPRCheckpointParams {
+		return auditdb.ServeChildPRCheckpointParams{EntryID: cp.EntryID, EntryHash: cp.EntryHash, RunID: cp.RunID, StageID: cp.StageID, Attempt: attempt}
+	}
+	mustServe := func(t *testing.T, cp auditdb.ChildPrEvidence, attempt string) auditdb.ChildPrEvidence {
+		t.Helper()
+		e, err := q.ServeChildPRCheckpoint(t.Context(), serve(cp, attempt))
+		return check(t, e, err)
+	}
+	t.Run("chain", func(t *testing.T) {
+		s := mustServe(t, cp, "B")
+		rearm := insert(t, childPRParams(f.source(t, db, "push_resume_checkpoint"), "checkpoint", "B", &s))
+		s2 := mustServe(t, rearm, "C")
+		push := insert(t, childPRParams(f.source(t, db, "child_pushed"), "pushed", "C", &s2))
+		parent := upload
+		for _, e := range []auditdb.ChildPrEvidence{cp, s, rearm, s2, push} {
+			if e.ParentID == nil || *e.ParentID != parent.ID || e.UploadEntryID == nil || *e.UploadEntryID != upload.EntryID ||
+				e.UploadAttempt == nil || *e.UploadAttempt != "A" || !reflect.DeepEqual(e.BundleSha256, childPRDigest("bundle")) ||
+				!reflect.DeepEqual(e.BodySha256, childPRDigest("same prefix: tail one")) {
+				t.Fatalf("lost original upload or exact parent on %s", e.Role)
+			}
+			parent = e
+		}
+		if push.Attempt != "C" || s.EntryID != cp.EntryID || s2.EntryID != rearm.EntryID {
+			t.Fatal("wrong dispatch association")
+		}
+	})
+	t.Run("unconfirmed", func(t *testing.T) {
+		p := childPRParams(f.source(t, db, "push_resume_checkpoint"), "checkpoint", "A", nil)
+		p.BundleSha256, p.BodySha256 = nil, nil
+		before := count()
+		unlinked, err := q.InsertChildPREvidence(t.Context(), p)
+		if count() != before+1 {
+			t.Fatalf("unconfirmed checkpoint not recorded: %v", err)
+		}
+		s := mustServe(t, check(t, unlinked, err), "D")
+		if s.UploadEntryID != nil || s.BundleSha256 != nil || s.BodySha256 != nil {
+			t.Fatal("inferred a copy from a checkpoint")
+		}
+	})
+	// The candidate is always a fresh entry. Without the indicated filter the
+	// INSERT commits, rather than hitting an unrelated uniqueness constraint.
+	reject := func(t *testing.T, before int, err error) {
+		t.Helper()
+		if n := count() - before; n != 0 {
+			t.Fatalf("unexpected committed bindings = %d", n)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("want no matching source, got %v", err)
+		}
+	}
+	t.Run("insert", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			change func(*auditdb.InsertChildPREvidenceParams)
+		}{
+			{"entry", func(p *auditdb.InsertChildPREvidenceParams) { p.EntryID = upload.EntryID }},
+			{"hash", func(p *auditdb.InsertChildPREvidenceParams) { p.EntryHash = upload.EntryHash }},
+			{"child", func(p *auditdb.InsertChildPREvidenceParams) { p.RunID = other.run }},
+			{"stage", func(p *auditdb.InsertChildPREvidenceParams) { p.StageID = other.stage }},
+			{"category", func(p *auditdb.InsertChildPREvidenceParams) { p.Role = "checkpoint" }},
+			{"origin", func(p *auditdb.InsertChildPREvidenceParams) { p.Attempt = "B" }},
+			{"parent-role", func(p *auditdb.InsertChildPREvidenceParams) { p.ParentRole = "served" }},
+			{"unserved", func(p *auditdb.InsertChildPREvidenceParams) { p.ParentID, p.ParentRole = &cp.ID, "checkpoint" }},
+			{"parent", func(p *auditdb.InsertChildPREvidenceParams) { p.ParentID = &cp.ID }},
+			{"bundle", func(p *auditdb.InsertChildPREvidenceParams) { p.BundleSha256 = childPRDigest("replacement") }},
+			{"body", func(p *auditdb.InsertChildPREvidenceParams) { p.BodySha256 = childPRDigest("same prefix: tail two") }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := childPRParams(f.source(t, db, "child_pushed"), "pushed", "A", &upload)
+				tc.change(&p)
+				before := count()
+				_, err := q.InsertChildPREvidence(t.Context(), p)
+				reject(t, before, err)
+			})
+		}
+	})
+	t.Run("serve", func(t *testing.T) {
+		push := insert(t, childPRParams(f.source(t, db, "child_pushed"), "pushed", "A", &upload))
+		for _, tc := range []struct {
+			name   string
+			change func(*auditdb.ServeChildPRCheckpointParams)
+		}{
+			{"entry", func(p *auditdb.ServeChildPRCheckpointParams) { p.EntryID = upload.EntryID }},
+			{"hash", func(p *auditdb.ServeChildPRCheckpointParams) { p.EntryHash = upload.EntryHash }},
+			{"child", func(p *auditdb.ServeChildPRCheckpointParams) { p.RunID = other.run }},
+			{"stage", func(p *auditdb.ServeChildPRCheckpointParams) { p.StageID = other.stage }},
+			{"category", func(p *auditdb.ServeChildPRCheckpointParams) {
+				// Use a fully linked push. An upload would hit the comparison constraint.
+				*p = serve(push, "E")
+			}},
+			{"same-attempt", func(p *auditdb.ServeChildPRCheckpointParams) { p.Attempt = "A" }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := serve(cp, "E")
+				tc.change(&p)
+				before := count()
+				_, err := q.ServeChildPRCheckpoint(t.Context(), p)
+				reject(t, before, err)
+			})
+		}
+	})
+	t.Run("lookup", func(t *testing.T) {
+		s := mustServe(t, cp, "F")
+		next := childPRParams(f.source(t, db, "trace_uploaded"), "upload", "G", nil)
+		next.BodySha256 = childPRDigest("same prefix: tail two")
+		newUpload := insert(t, next)
+		nextCP := childPRParams(f.source(t, db, "push_resume_checkpoint"), "checkpoint", "G", &newUpload)
+		nextCP.BodySha256 = next.BodySha256
+		replacement := insert(t, nextCP)
+		for _, tc := range []struct {
+			name   string
+			change func(*auditdb.GetChildPREvidenceParams)
+		}{
+			{"entry", func(p *auditdb.GetChildPREvidenceParams) { p.EntryID = replacement.EntryID }},
+			{"hash", func(p *auditdb.GetChildPREvidenceParams) { p.EntryHash = upload.EntryHash }},
+			{"child", func(p *auditdb.GetChildPREvidenceParams) { p.RunID = other.run }},
+			{"stage", func(p *auditdb.GetChildPREvidenceParams) { p.StageID = other.stage }},
+			{"role", func(p *auditdb.GetChildPREvidenceParams) { p.Role = "pushed" }},
+			{"consumer", func(p *auditdb.GetChildPREvidenceParams) { p.Attempt = "G" }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := childPRLookup(s)
+				tc.change(&p)
+				if _, err := reader.GetChildPREvidence(t.Context(), p); !errors.Is(err, pgx.ErrNoRows) {
+					t.Fatalf("unexpected private read: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("source", func(t *testing.T) {
+		for _, name := range []string{"ordinary", "plan", "foreign-stage", "audit-run", "audit-stage", "account", "raw", "content", "unrelated", "foreign-parent", "second-stage"} {
+			t.Run(name, func(t *testing.T) {
+				x := newChildPRFixture(t, db, &a)
+				e := x.source(t, db, "trace_uploaded")
+				p := childPRParams(e, "upload", "A", nil)
+				switch name {
+				case "ordinary":
+					repositoryExec(t, db, "UPDATE runs SET decomposed_from=NULL WHERE id=$1", x.run)
+				case "plan":
+					repositoryExec(t, db, "UPDATE stages SET stage_type='plan' WHERE id=$1", x.stage)
+				case "foreign-stage":
+					// The audit FKs separately admit an existing stage of another run.
+					x.stage = other.stage
+					p = childPRParams(x.source(t, db, "trace_uploaded"), "upload", "A", nil)
+				case "audit-run":
+					x.stage = f.stage
+					p = childPRParams(x.source(t, db, "trace_uploaded"), "upload", "A", nil)
+					p.RunID = f.run
+				case "audit-stage":
+					p.StageID = uuid.New()
+					repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+						VALUES ($1,$2,1,'implement','agent','claude-code')`, p.StageID, x.run)
+				case "account":
+					repositoryExec(t, db, "UPDATE runs SET account_id=$1 WHERE id=$2", b, x.run)
+				case "raw":
+					raw := fmt.Sprintf(`{"variant":"raw","content_hash":"%x"}`, p.BundleSha256)
+					p = childPRParams(appendMigrationAudit(t, db, x.run, x.stage, "trace_uploaded", raw), "upload", "A", nil)
+				case "unrelated":
+					p = childPRParams(x.source(t, db, "stage_started"), "pushed", "A", nil)
+					p.BundleSha256, p.BodySha256 = nil, nil
+				case "content":
+					p.BundleSha256 = childPRDigest("other bundle")
+				case "foreign-parent":
+					p = childPRParams(other.source(t, db, "child_pushed"), "pushed", "A", &upload)
+				case "second-stage":
+					x = f
+					x.stage = uuid.New()
+					repositoryExec(t, db, `INSERT INTO stages (id,run_id,sequence,stage_type,executor_kind,executor_ref)
+						VALUES ($1,$2,1,'implement','agent','claude-code')`, x.stage, x.run)
+					p = childPRParams(x.source(t, db, "child_pushed"), "pushed", "A", &upload)
+				}
+				before := count()
+				_, err := q.InsertChildPREvidence(t.Context(), p)
+				reject(t, before, err)
+			})
+		}
+	})
+
+	// Seed inconsistent metadata directly. Match every supplied coordinate
+	// to that metadata, so only rejoining the chain can reject it.
+	t.Run("anchor", func(t *testing.T) {
+		for _, name := range []string{"entry", "hash", "child", "stage", "account", "category"} {
+			t.Run(name, func(t *testing.T) {
+				e := childPRRow(f.source(t, db, "child_pushed"), "pushed", "A")
+				switch name {
+				case "entry":
+					e.EntryID = f.source(t, db, "child_pushed").ID
+				case "hash":
+					e.EntryHash = upload.EntryHash
+				case "child":
+					e.RunID = other.run
+				case "stage":
+					e.StageID = other.stage
+				case "account":
+					e.AccountID = &b
+				case "category":
+					e.Role = "checkpoint"
+				}
+				repositoryExec(t, db, insertChildPRRow, childPRValues(e)...)
+				if _, err := reader.GetChildPREvidence(t.Context(), childPRLookup(e)); !errors.Is(err, pgx.ErrNoRows) {
+					t.Fatalf("unexpected private read: %v", err)
+				}
+			})
+		}
+	})
+}
+
+const insertChildPRRow = `INSERT INTO child_pr_evidence
+	(id,entry_id,entry_hash,run_id,stage_id,account_id,role,attempt,parent_id,upload_entry_id,upload_attempt,bundle_sha256,body_sha256)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`
+
+func childPRRow(e *audit.Entry, role, attempt string) auditdb.ChildPrEvidence {
+	return auditdb.ChildPrEvidence{ID: uuid.New(), EntryID: e.ID, EntryHash: e.EntryHash, RunID: *e.RunID, StageID: *e.StageID, AccountID: e.AccountID, Role: role, Attempt: attempt}
+}
+
+func childPRValues(e auditdb.ChildPrEvidence) []any {
+	return []any{e.ID, e.EntryID, e.EntryHash, e.RunID, e.StageID, e.AccountID, e.Role, e.Attempt, e.ParentID, e.UploadEntryID, e.UploadAttempt, e.BundleSha256, e.BodySha256}
+}
+
+func TestChildPREvidenceConstraints(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db, read := migrationConn(t, url), migrationConn(t, url)
+	f := newChildPRFixture(t, db, nil)
+	up := childPRRow(f.source(t, db, "trace_uploaded"), "upload", "A")
+	up.BundleSha256, up.BodySha256 = childPRDigest("bundle"), childPRDigest("same prefix: tail one")
+	repositoryExec(t, db, insertChildPRRow, childPRValues(up)...)
+	linked := func(role string) auditdb.ChildPrEvidence {
+		t.Helper()
+		category := "child_pushed"
+		if role == "checkpoint" {
+			category = "push_resume_checkpoint"
+		}
+		e := childPRRow(f.source(t, db, category), role, "A")
+		e.UploadEntryID, e.UploadAttempt, e.ParentID = &up.EntryID, &up.Attempt, &up.ID
+		e.BundleSha256, e.BodySha256 = up.BundleSha256, up.BodySha256
+		return e
+	}
+	served := func() auditdb.ChildPrEvidence {
+		t.Helper()
+		e := linked("checkpoint")
+		repositoryExec(t, db, insertChildPRRow, childPRValues(e)...)
+		parent := e.ID
+		e.ID, e.Role, e.Attempt, e.ParentID = uuid.New(), "served", "B", &parent
+		return e
+	}
+	first := served()
+	repositoryExec(t, db, insertChildPRRow, childPRValues(first)...)
+	snapshot := func() string {
+		return repositoryValue[string](t, read, "SELECT jsonb_agg(e ORDER BY id)::text FROM child_pr_evidence e")
+	}
+	// Each rejected insert must leave the previously committed rows intact,
+	// including the selected checkpoint and both original digests.
+	for _, tc := range []struct {
+		name, constraint string
+		change           func(*auditdb.ChildPrEvidence)
+	}{
+		{"no-body", "hash_pair", func(e *auditdb.ChildPrEvidence) { e.BodySha256 = nil }},
+		{"no-bundle", "hash_pair", func(e *auditdb.ChildPrEvidence) {
+			e.BundleSha256 = nil
+			e.UploadEntryID = nil
+			e.UploadAttempt = nil
+			e.ParentID = nil
+		}},
+		{"short-body", "body_size", func(e *auditdb.ChildPrEvidence) { e.BodySha256 = make([]byte, 31) }},
+		{"long-body", "body_size", func(e *auditdb.ChildPrEvidence) { e.BodySha256 = make([]byte, 33) }},
+		{"short-bundle", "bundle_size", func(e *auditdb.ChildPrEvidence) { e.BundleSha256 = make([]byte, 31) }},
+		{"long-bundle", "bundle_size", func(e *auditdb.ChildPrEvidence) { e.BundleSha256 = make([]byte, 33) }},
+		{"blank", "attempt", func(e *auditdb.ChildPrEvidence) { e.Attempt = " \t\n\u00a0" }},
+		{"blank-origin", "upload_attempt", func(e *auditdb.ChildPrEvidence) { blank := ""; e.UploadAttempt = &blank }},
+		{"no-origin-attempt", "origin", func(e *auditdb.ChildPrEvidence) { e.UploadAttempt = nil }},
+		{"no-origin-entry", "origin", func(e *auditdb.ChildPrEvidence) {
+			e.UploadEntryID = nil
+			e.BundleSha256 = nil
+			e.BodySha256 = nil
+			e.ParentID = nil
+		}},
+		{"no-pair", "comparison", func(e *auditdb.ChildPrEvidence) { e.BundleSha256 = nil; e.BodySha256 = nil }},
+		{"no-origin", "comparison", func(e *auditdb.ChildPrEvidence) { e.UploadAttempt = nil; e.UploadEntryID = nil; e.ParentID = nil }},
+		{"role", "role", func(e *auditdb.ChildPrEvidence) { e.Role = "other" }},
+		{"missing-parent", "role", func(e *auditdb.ChildPrEvidence) { e.ParentID = nil }},
+		{"orphan-parent", "role", func(e *auditdb.ChildPrEvidence) {
+			e.UploadEntryID = nil
+			e.UploadAttempt = nil
+			e.BundleSha256 = nil
+			e.BodySha256 = nil
+		}},
+		{"served-parent", "role", func(e *auditdb.ChildPrEvidence) { *e = served(); e.Attempt = "C"; e.ParentID = nil }},
+		{"upload-parent", "role", func(e *auditdb.ChildPrEvidence) { e.Role = "upload"; e.UploadEntryID = nil; e.UploadAttempt = nil }},
+		{"upload-origin", "role", func(e *auditdb.ChildPrEvidence) { e.Role = "upload"; e.ParentID = nil }},
+		{"upload-pair", "role", func(e *auditdb.ChildPrEvidence) { *e = childPRRow(f.source(t, db, "trace_uploaded"), "upload", "A") }},
+		{"source", "evidence_entry_id_fkey", func(e *auditdb.ChildPrEvidence) { e.EntryID = uuid.New() }},
+		{"parent", "evidence_parent_id_fkey", func(e *auditdb.ChildPrEvidence) { id := uuid.New(); e.ParentID = &id }},
+		{"upload", "evidence_upload_entry_id_fkey", func(e *auditdb.ChildPrEvidence) { id := uuid.New(); e.UploadEntryID = &id }},
+		{"duplicate", "entry", func(e *auditdb.ChildPrEvidence) {
+			*e = up
+			e.ID = uuid.New()
+			e.Attempt = "C"
+			e.BodySha256 = childPRDigest("same prefix: tail two")
+		}},
+		{"dispatch", "dispatch", func(e *auditdb.ChildPrEvidence) { *e = served() }},
+		{"id", "evidence_pkey", func(e *auditdb.ChildPrEvidence) { e.ID = first.ID }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := linked("pushed")
+			tc.change(&e)
+			before := snapshot()
+			_, err := db.Exec(t.Context(), insertChildPRRow, childPRValues(e)...)
+			if snapshot() != before {
+				t.Fatal("invalid association committed")
+			}
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.ConstraintName != "child_pr_"+tc.constraint {
+				t.Fatalf("want child_pr_%s, got %v", tc.constraint, err)
+			}
+		})
+	}
+	// Positions match the direct insert above. account_id is nullable.
+	for _, field := range []struct {
+		col   string
+		index int
+	}{
+		{"entry_id", 1}, {"entry_hash", 2}, {"run_id", 3}, {"stage_id", 4}, {"role", 6}, {"attempt", 7},
+	} {
+		col := field.col
+		t.Run("required-"+col, func(t *testing.T) {
+			e := childPRRow(f.source(t, db, "child_pushed"), "pushed", "A")
+			values := childPRValues(e)
+			values[field.index] = nil
+			before := snapshot()
+			_, err := db.Exec(t.Context(), insertChildPRRow, values...)
+			if snapshot() != before {
+				t.Fatal("null coordinate committed")
+			}
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Code != "23502" || pg.ColumnName != col {
+				t.Fatalf("want missing %s, got %v", col, err)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, query string }{
+		{"update", "UPDATE child_pr_evidence SET attempt='C' WHERE id=$1"},
+		{"delete", "DELETE FROM child_pr_evidence WHERE id=$1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := snapshot()
+			_, err := db.Exec(t.Context(), tc.query, first.ID)
+			if snapshot() != before {
+				t.Fatal("immutable evidence changed")
+			}
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Message != "child_pr_evidence is append-only" {
+				t.Fatalf("want immutable refusal, got %v", err)
+			}
+		})
+	}
+}
+
+func TestChildPREvidenceTenantIsolation(t *testing.T) {
+	t.Parallel()
+	db := migrationConn(t, pgtest.NewURL(t))
+	a, b := uuid.New(), uuid.New()
+	repositoryExec(t, db, "INSERT INTO accounts (id,account_key) VALUES ($1,'owner-a'), ($2,'owner-b')", a, b)
+	own, other, local := newChildPRFixture(t, db, &a), newChildPRFixture(t, db, &b), newChildPRFixture(t, db, nil)
+	seed := func(f childPRFixture) auditdb.ChildPrEvidence {
+		t.Helper()
+		return childPRRow(f.source(t, db, "child_pushed"), "pushed", "A")
+	}
+	for _, f := range []childPRFixture{own, other, local} {
+		repositoryExec(t, db, insertChildPRRow, childPRValues(seed(f))...)
+	}
+	writes := []struct {
+		name, tenant string
+		row          auditdb.ChildPrEvidence
+		allow        bool
+	}{
+		{"own", a.String(), seed(own), true},
+		{"other", b.String(), seed(other), true},
+		{"local", a.String(), seed(local), true},
+		{"unset-local", "", seed(local), true},
+		{"foreign", a.String(), seed(other), false},
+		{"unset", "", seed(own), false},
+	}
+	// Roll back cluster-wide objects and ownership even on a failed assertion.
+	repositoryExec(t, db, "BEGIN")
+	defer repositoryExec(t, db, "ROLLBACK")
+	role := pgx.Identifier{"child_pr_" + uuid.NewString()}.Sanitize()
+	repositoryExec(t, db, "CREATE ROLE "+role+" NOSUPERUSER NOBYPASSRLS")
+	repositoryExec(t, db, "GRANT "+role+" TO CURRENT_USER")
+	repositoryExec(t, db, "GRANT CREATE ON SCHEMA public TO "+role)
+	repositoryExec(t, db, "GRANT SELECT ON child_pr_sources,child_pr_bindings,runs,stages,audit_entries TO "+role)
+	repositoryExec(t, db, "SET LOCAL ROLE "+role)
+	t.Run("invoker", func(t *testing.T) {
+		repositoryExec(t, db, "SAVEPOINT private_read")
+		var n int
+		err := db.QueryRow(t.Context(), "SELECT count(*) FROM child_pr_bindings").Scan(&n)
+		repositoryExec(t, db, "ROLLBACK TO private_read")
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != pgInsufficientPrivilege || !strings.Contains(pg.Message, "child_pr_evidence") {
+			t.Fatalf("unprivileged view read returned %d rows, err=%v", n, err)
+		}
+	})
+	repositoryExec(t, db, "RESET ROLE")
+	repositoryExec(t, db, "ALTER TABLE child_pr_evidence OWNER TO "+role)
+	repositoryExec(t, db, "SET LOCAL ROLE "+role)
+	for _, tc := range []struct {
+		name, tenant string
+		want         []uuid.UUID
+	}{
+		{"unset", "", []uuid.UUID{local.run}},
+		{"owner-a", a.String(), []uuid.UUID{own.run, local.run}},
+		{"owner-b", b.String(), []uuid.UUID{other.run, local.run}},
+		{"empty", "", []uuid.UUID{local.run}},
+	} {
+		t.Run("using/"+tc.name, func(t *testing.T) {
+			if tc.name != "unset" {
+				repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", tc.tenant)
+			}
+			for _, table := range []string{"child_pr_evidence", "child_pr_sources", "child_pr_bindings"} {
+				if !repositoryValue[bool](t, db, "SELECT count(DISTINCT run_id)=cardinality($1::uuid[]) AND bool_and(run_id=ANY($1)) FROM "+table, tc.want) {
+					t.Errorf("wrong visible tenants in %s", table)
+				}
+			}
+		})
+	}
+	for _, tc := range writes {
+		t.Run("check/"+tc.name, func(t *testing.T) {
+			repositoryExec(t, db, "SELECT set_config('app.account_id',$1,true)", tc.tenant)
+			repositoryExec(t, db, "SAVEPOINT tenant_write")
+			_, err := db.Exec(t.Context(), insertChildPRRow, childPRValues(tc.row)...)
+			if err != nil {
+				repositoryExec(t, db, "ROLLBACK TO tenant_write")
+			}
+			repositoryExec(t, db, "RESET ROLE")
+			defer repositoryExec(t, db, "SET LOCAL ROLE "+role)
+			if got := repositoryValue[bool](t, db, "SELECT EXISTS (SELECT FROM child_pr_evidence WHERE id=$1)", tc.row.ID); got != tc.allow {
+				t.Fatalf("persisted insert = %t, want %t", got, tc.allow)
+			}
+			if !tc.allow {
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != pgInsufficientPrivilege || !strings.Contains(pg.Message, "row-level security") {
+					t.Fatalf("want RLS refusal, got %v", err)
+				}
+			}
+		})
+	}
+	t.Run("catalog", func(t *testing.T) {
+		if !repositoryValue[bool](t, db, `SELECT relrowsecurity AND relforcerowsecurity AND pg_get_userbyid(relowner)=current_user AND EXISTS (
+			SELECT FROM pg_policies WHERE schemaname='public' AND tablename='child_pr_evidence'
+			AND policyname='child_pr_tenant_isolation' AND qual IS NOT NULL AND with_check IS NOT NULL)
+			FROM pg_class WHERE oid='child_pr_evidence'::regclass`) {
+			t.Fatal("missing owner-enforced tenant policy")
+		}
+	})
+}
+
+func TestMigrateDown_ChildPREvidenceReversal(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	db, read := migrationConn(t, url), migrationConn(t, url)
+	f := newChildPRFixture(t, db, nil)
+	repositoryExec(t, db, insertPlanDefectToken, f.run, []string{"write:plan-defects"}, f.stage, "attempt", strings.Repeat("a", 40))
+	report := appendMigrationAudit(t, db, f.run, f.stage, "plan_defect", `{"report":{"assumption":"fixture"}}`)
+	repositoryExec(t, db, insertPlanDefectIndex, report.Sequence, report.EntryHash, nil, f.run, f.stage)
+	upload := f.source(t, db, "trace_uploaded")
+	original, err := auditdb.New(db).InsertChildPREvidence(t.Context(), childPRParams(upload, "upload", "A", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() string {
+		return repositoryValue[string](t, read, `SELECT jsonb_build_array(
+			(SELECT jsonb_agg(a ORDER BY sequence) FROM audit_entries a),
+			(SELECT to_jsonb(p) FROM plan_defects p),
+			(SELECT to_jsonb(m) FROM mcp_tokens m))::text`)
+	}
+	before := snapshot()
+	check := func() {
+		t.Helper()
+		checkPlanDefectCatalog(t, read, true)
+		if snapshot() != before || !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM plan_defects p
+			JOIN audit_entries a ON a.sequence=p.source_sequence AND a.entry_hash=p.source_entry_hash
+			JOIN audit_entries next ON next.prev_hash=a.entry_hash
+			JOIN mcp_tokens m ON m.run_id=p.run_id AND m.stage_id=p.stage_id AND m.stage_attempt=p.stage_attempt
+			WHERE next.id=$1 AND next.entry_hash=$2)`, upload.ID, upload.EntryHash) {
+			t.Fatal("0134 token, report or chain changed")
+		}
+	}
+	downThrough(t, url, "0135")
+	if !repositoryValue[bool](t, read, `SELECT to_regclass('child_pr_evidence') IS NULL AND
+		to_regclass('child_pr_sources') IS NULL AND to_regclass('child_pr_bindings') IS NULL AND
+		to_regprocedure('fishhawk_child_pr_immutable()') IS NULL`) {
+		t.Fatal("0135 objects survived downgrade")
+	}
+	check()
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if _, err := auditdb.New(read).GetChildPREvidence(t.Context(), childPRLookup(original)); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("old proof after reapply: %v", err)
+	}
+	if repositoryValue[int](t, read, "SELECT count(*) FROM child_pr_evidence") != 0 {
+		t.Fatal("unexpected backfill")
+	}
+}
+
+// Keep the journal rows separate. SetVersion truncates the journal, so compare
+// logical relation properties and identities, not storage files or statistics.
+// Only the reversal's 136 side omits the separately checked additions.
+func receiptCatalog(t *testing.T, db *pgx.Conn, omitProgress bool) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `WITH rels AS (
+		SELECT * FROM pg_class WHERE relnamespace='public'::regnamespace
+		AND NOT ($1 AND relname IN ('receipt_expiry_progress','receipt_expiry_progress_pkey'))
+	)
+	SELECT jsonb_build_array(
+		(SELECT jsonb_agg(jsonb_build_array(oid,relname,relkind,relowner,relacl,relam,relpersistence,
+			relrowsecurity,relforcerowsecurity,reloptions) ORDER BY oid) FROM rels),
+		(SELECT jsonb_agg(t ORDER BY oid) FROM pg_type t WHERE typnamespace='public'::regnamespace
+			AND NOT ($1 AND typname IN ('receipt_expiry_progress','_receipt_expiry_progress'))),
+		(SELECT jsonb_agg(a ORDER BY attrelid,attnum) FROM pg_attribute a WHERE attrelid IN (SELECT oid FROM rels)),
+		(SELECT jsonb_agg(d ORDER BY oid) FROM pg_attrdef d WHERE adrelid IN (SELECT oid FROM rels)),
+		(SELECT jsonb_agg(i ORDER BY indexrelid) FROM pg_index i WHERE indexrelid IN (SELECT oid FROM rels)),
+		(SELECT jsonb_agg(c ORDER BY oid) FROM pg_constraint c WHERE connamespace='public'::regnamespace
+			AND NOT ($1 AND conrelid IS NOT DISTINCT FROM to_regclass('public.receipt_expiry_progress'))),
+		(SELECT jsonb_agg(v ORDER BY viewname) FROM pg_views v WHERE schemaname='public'),
+		(SELECT jsonb_agg(p ORDER BY oid) FROM pg_proc p WHERE pronamespace='public'::regnamespace),
+		(SELECT jsonb_agg(t ORDER BY t.oid) FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid
+			WHERE r.relnamespace='public'::regnamespace),
+		(SELECT jsonb_agg(p ORDER BY p.oid) FROM pg_policy p JOIN pg_class r ON r.oid=p.polrelid
+			WHERE r.relnamespace='public'::regnamespace)
+	)::text`, omitProgress)
+}
+
+func receiptLegacyRows(t *testing.T, db *pgx.Conn) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `SELECT jsonb_build_array(
+		(SELECT jsonb_agg(jsonb_build_array(xmin,r) ORDER BY id) FROM runs r),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,s) ORDER BY id) FROM stages s),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,m) ORDER BY id) FROM mcp_tokens m),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,a) ORDER BY sequence) FROM audit_entries a),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,p) ORDER BY source_sequence) FROM plan_defects p),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,e) ORDER BY id) FROM child_pr_evidence e)
+	)::text`)
+}
+
+func receiptJournal(t *testing.T, db *pgx.Conn) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `SELECT coalesce(string_agg(version||'/'||dirty, ',' ORDER BY version,dirty),'')
+		FROM public.schema_migrations`)
+}
+
+func checkReceiptVersion(t *testing.T, url string, db *pgx.Conn, version uint, dirty bool) {
+	t.Helper()
+	rows := receiptJournal(t, db)
+	got, marked, err := postgres.MigrateVersion(url)
+	if rows != fmt.Sprintf("%d/%t", version, dirty) || got != version || marked != dirty || err != nil {
+		t.Fatalf("journal %q, MigrateVersion %d/%t err=%v, want %d/%t", rows, got, marked, err, version, dirty)
+	}
+}
+
+// Read all committed rows before inspecting definitions or attempting down.
+func receiptSeed(t *testing.T, db *pgx.Conn) string {
+	t.Helper()
+	var count int
+	var xmin string
+	err := db.QueryRow(t.Context(), `SELECT count(*), coalesce(string_agg(xmin::text, ',')
+		FILTER (WHERE singleton IS TRUE AND cursor_id IS NULL),'') FROM public.receipt_expiry_progress`).Scan(&count, &xmin)
+	if err != nil || count != 1 || xmin == "" {
+		t.Fatalf("progress rows=%d TRUE/NULL xmin=%q err=%v, want one seed", count, xmin, err)
+	}
+	return xmin
+}
+
+func checkReceiptAdditions(t *testing.T, db *pgx.Conn) {
+	t.Helper()
+	if !repositoryValue[bool](t, db, `SELECT c.relkind='r' AND c.relpersistence='p' AND am.amname='heap'
+		AND c.relrowsecurity AND NOT c.relforcerowsecurity AND c.relowner=current_user::regrole
+		AND t.oid='public.receipt_expiry_progress'::regtype AND t.typrelid=c.oid
+		AND t.typarray='public._receipt_expiry_progress'::regtype
+		FROM pg_class c JOIN pg_am am ON am.oid=c.relam JOIN pg_type t ON t.oid=c.reltype
+		WHERE c.oid='public.receipt_expiry_progress'::regclass`) {
+		t.Fatal("wrong progress heap, owner, RLS or composite/array types")
+	}
+	if !repositoryValue[bool](t, db, `SELECT array_agg(attname||':'||atttypid::regtype||':'||attnotnull ORDER BY attnum)
+		= ARRAY['singleton:boolean:true','cursor_id:uuid:false'] AND NOT bool_or(atthasdef)
+		FROM pg_attribute WHERE attrelid='public.receipt_expiry_progress'::regclass AND attnum>0 AND NOT attisdropped`) {
+		t.Fatal("unexpected progress columns")
+	}
+	if !repositoryValue[bool](t, db, `SELECT count(*)=1 AND bool_and(indisprimary AND indisunique
+		AND indexrelid='public.receipt_expiry_progress_pkey'::regclass)
+		FROM pg_index WHERE indrelid='public.receipt_expiry_progress'::regclass`) {
+		t.Fatal("expected precisely the progress primary index")
+	}
+	if !repositoryValue[bool](t, db, `SELECT array_agg(conname||':'||pg_get_constraintdef(oid) ORDER BY conname) = ARRAY[
+		'receipt_expiry_progress_cursor_null:CHECK ((cursor_id IS NULL))',
+		'receipt_expiry_progress_pkey:PRIMARY KEY (singleton)',
+		'receipt_expiry_progress_singleton_true:CHECK ((singleton IS TRUE))']
+		FROM pg_constraint WHERE conrelid='public.receipt_expiry_progress'::regclass`) {
+		t.Fatal("unexpected progress constraints")
+	}
+}
+
+func TestMigrateDown_ReceiptExpiryProgressReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	files, err := fs.Glob(postgres.Migrations(), "0136_*")
+	if err != nil || !reflect.DeepEqual(files, []string{"0136_receipt_expiry_progress.down.sql", "0136_receipt_expiry_progress.up.sql"}) {
+		t.Fatalf("unexpected 0136 pair: %v, err=%v", files, err)
+	}
+	url := startContainer(t)
+	historicalPrefix(t, url, "0135")
+	db := historicalOpen(t, timer, url, 135)
+	checkReceiptVersion(t, url, db.reader, 135, false)
+	f := newChildPRFixture(t, db.writer, nil)
+	repositoryExec(t, db.writer, insertPlanDefectToken, f.run, []string{"write:plan-defects"}, f.stage, "attempt", strings.Repeat("a", 40))
+	report := appendMigrationAudit(t, db.writer, f.run, f.stage, "plan_defect", `{"report":{"assumption":"fixture"}}`)
+	repositoryExec(t, db.writer, insertPlanDefectIndex, report.Sequence, report.EntryHash, nil, f.run, f.stage)
+	upload := f.source(t, db.writer, "trace_uploaded")
+	proof, err := auditdb.New(db.writer).InsertChildPREvidence(t.Context(), childPRParams(upload, "upload", "A", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, rows := receiptCatalog(t, db.reader, false), receiptLegacyRows(t, db.reader)
+	check := func(read *pgx.Conn, applied bool) {
+		t.Helper()
+		checkPlanDefectCatalog(t, read, true)
+		got, err := auditdb.New(read).GetChildPREvidence(t.Context(), childPRLookup(proof))
+		if err != nil || !reflect.DeepEqual(auditdb.ChildPrEvidence(got), proof) {
+			t.Fatalf("0135 evidence binding changed: %v", err)
+		}
+		if receiptLegacyRows(t, read) != rows {
+			t.Fatal("0136 changed earlier rows or xmin")
+		}
+		if receiptCatalog(t, read, applied) != catalog {
+			t.Fatal("0136 changed earlier public catalog or left unexpected objects")
+		}
+	}
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, url, "0136")
+		read := migrationConn(t, url)
+		checkReceiptVersion(t, url, read, 136, false)
+		receiptSeed(t, read)
+		checkReceiptAdditions(t, read)
+		check(read, true)
+	}
+	up()
+	downThrough(t, url, "0137")
+	if err := postgres.MigrateDown(url); err != nil {
+		t.Fatal(err)
+	}
+	read := migrationConn(t, url)
+	checkReceiptVersion(t, url, read, 135, false)
+	if repositoryValue[bool](t, read, "SELECT to_regclass('public.receipt_expiry_progress') IS NOT NULL") {
+		t.Fatal("progress table survived clean 135")
+	}
+	check(read, false)
+	up()
+}
+
+func receiptJournalIdentity(t *testing.T, db *pgx.Conn) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `SELECT coalesce(jsonb_agg(jsonb_build_array(version,dirty,xmin)
+		ORDER BY version,dirty,xmin::text)::text,'[]') FROM public.schema_migrations`)
+}
+
+func TestReceiptProgressMarker(t *testing.T) {
+	sql, err := fs.ReadFile(postgres.Migrations(), "0136_receipt_expiry_progress.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, setup, journal string
+	}{
+		{"clean-136", "", "136/false"},
+		{"clean-135", "UPDATE public.schema_migrations SET version=135", "135/false"},
+		{"dirty-136", "UPDATE public.schema_migrations SET dirty=true", "136/true"},
+		{"multiple", "INSERT INTO public.schema_migrations VALUES (135,true)", "135/true,136/false"},
+		{"empty", "DELETE FROM public.schema_migrations", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timer := pg16StartTiming(t)
+			defer timer.done()
+			url := startContainer(t)
+			historicalPrefix(t, url, "0136")
+			db := historicalOpen(t, timer, url, 136)
+			if tc.setup != "" {
+				repositoryExec(t, db.writer, tc.setup)
+			}
+			if got := receiptJournal(t, db.reader); got != tc.journal {
+				t.Fatalf("arranged journal %q, want %q", got, tc.journal)
+			}
+			before := receiptJournalIdentity(t, db.reader)
+			catalog, xmin := receiptCatalog(t, db.reader, false), receiptSeed(t, db.reader)
+			_, err := db.writer.Exec(t.Context(), string(sql), pgx.QueryExecModeSimpleProtocol)
+			read := migrationConn(t, url)
+			after := receiptJournalIdentity(t, read)
+			present := repositoryValue[bool](t, read, "SELECT to_regclass('public.receipt_expiry_progress') IS NOT NULL")
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Code != "P0001" ||
+				pg.Message != "0136 down: expected exactly one dirty 135 migration marker" ||
+				!strings.Contains(pg.Detail, "Stop and check the actual schema and migration journal separately") {
+				t.Errorf("want 0136 marker refusal with recovery advice, got %v, journal %s -> %s, table present=%t", err, before, after, present)
+			} else {
+				t.Logf("%s %s: %s", pg.Code, pg.Message, pg.Detail)
+			}
+			if after != before || !present || receiptSeed(t, read) != xmin || receiptCatalog(t, read, false) != catalog {
+				t.Fatalf("direct down changed journal %s -> %s, table present=%t or seed/catalog changed", before, after, present)
+			}
+			switch tc.name {
+			case "clean-136":
+				checkReceiptVersion(t, url, read, 136, false)
+			case "clean-135":
+				checkReceiptVersion(t, url, read, 135, false)
+			case "dirty-136":
+				checkReceiptVersion(t, url, read, 136, true)
+			}
+		})
+	}
+}
+
+func TestReceiptProgressDependentView(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	url := startContainer(t)
+	historicalPrefix(t, url, "0136")
+	db := historicalOpen(t, timer, url, 136)
+	downThrough(t, url, "0137")
+	checkReceiptVersion(t, url, db.reader, 136, false)
+	repositoryExec(t, db.writer, `CREATE VIEW public.progress_reader AS
+		SELECT singleton,cursor_id FROM public.receipt_expiry_progress`)
+	checkView := func(read *pgx.Conn) {
+		t.Helper()
+		if !repositoryValue[bool](t, read, `SELECT count(*)=1 AND bool_and(singleton IS TRUE AND cursor_id IS NULL)
+			FROM public.progress_reader`) {
+			t.Fatal("dependent view must return the seed")
+		}
+	}
+	checkView(db.reader)
+	catalog, xmin := receiptCatalog(t, db.reader, false), receiptSeed(t, db.reader)
+	err := postgres.MigrateDown(url)
+	read := migrationConn(t, url)
+	var body database.Error
+	var pg *pgconn.PgError
+	if !errors.As(err, &body) || !errors.As(body.OrigErr, &pg) || pg.Code != "2BP01" ||
+		!strings.Contains(pg.Message, "receipt_expiry_progress") || !strings.Contains(pg.Detail, "progress_reader") {
+		objects := repositoryValue[string](t, read, `SELECT jsonb_build_array(to_regclass('public.receipt_expiry_progress'),
+			to_regclass('public.progress_reader'))::text`)
+		t.Fatalf("want 2BP01 naming dependent view, got %v, journal=%s table/view=%s", pg, receiptJournal(t, read), objects)
+	}
+	t.Logf("%s %s: %s", pg.Code, pg.Message, pg.Detail)
+	journal := receiptJournalIdentity(t, read)
+	check := func(read *pgx.Conn) {
+		t.Helper()
+		checkReceiptVersion(t, url, read, 135, true)
+		checkView(read)
+		if receiptJournalIdentity(t, read) != journal || receiptSeed(t, read) != xmin || receiptCatalog(t, read, false) != catalog {
+			t.Fatal("refusal or retry rewrote the dirty marker, seed, table or view")
+		}
+	}
+	check(read)
+	for _, retry := range []func(string) error{postgres.MigrateUp, postgres.MigrateDown} {
+		var dirty migrate.ErrDirty
+		if err := retry(url); !errors.As(err, &dirty) || dirty.Version != 135 {
+			t.Fatalf("retry: want ErrDirty at 135, got %v", err)
+		}
+		check(migrationConn(t, url))
+	}
+}
+
+func TestReceiptProgressSnapshotExclusions(t *testing.T) {
+	for _, tc := range []struct{ name, ddl, witness string }{
+		{"near-index", "CREATE INDEX receipt_expiry_progress_pkey_extra ON public.receipt_expiry_progress(cursor_id)",
+			"SELECT to_regclass('public.receipt_expiry_progress_pkey_extra') IS NOT NULL"},
+		{"other-relation", "ALTER TABLE public.runs ADD CONSTRAINT receipt_expiry_progress_cursor_null CHECK (repo IS NOT NULL)",
+			`SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.runs'::regclass
+				AND contype='c' AND conname='receipt_expiry_progress_cursor_null')`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timer := pg16StartTiming(t)
+			defer timer.done()
+			url := startContainer(t)
+			historicalPrefix(t, url, "0135")
+			db := historicalOpen(t, timer, url, 135)
+			repositoryExec(t, db.writer, insertRepositoryRun, uuid.New())
+			before := planDefectLegacySnapshot(t, db.reader, false)
+			historicalPrefix(t, url, "0136")
+			read := migrationConn(t, url)
+			checkReceiptVersion(t, url, read, 136, false)
+			checkReceiptAdditions(t, read)
+			if planDefectLegacySnapshot(t, read, false) != before {
+				t.Fatal("the progress PK index or its three constraints leaked into the legacy snapshot")
+			}
+			repositoryExec(t, db.writer, tc.ddl)
+			after := migrationConn(t, url)
+			if !repositoryValue[bool](t, after, tc.witness) {
+				t.Fatalf("missing committed object after %s", tc.ddl)
+			}
+			if planDefectLegacySnapshot(t, after, false) == before {
+				t.Fatalf("legacy snapshot hid committed %s", tc.ddl)
+			}
+		})
+	}
+}
+
+// A3/A4: a no-op up or an omitted final DROP advances the journal but
+// leaves the wrong physical schema. Verify both independently at each step.
+func TestMigrateDown_OperatorActionReceiptsReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	files, err := fs.Glob(postgres.Migrations(), "0137_*")
+	if err != nil || !reflect.DeepEqual(files, []string{op137Down, op137Up}) {
+		t.Fatalf("unexpected 0137 pair: %v, err=%v", files, err)
+	}
+	url := startContainer(t)
+	historicalPrefix(t, url, "0136")
+	db := historicalOpen(t, timer, url, 136)
+	checkReceiptVersion(t, url, db.reader, 136, false)
+	populateProgressHistory(t, db)
+	before, rows, seed := receiptCatalog(t, db.reader, false), receiptLegacyRows(t, db.reader), receiptSeed(t, db.reader)
+	check := func(version uint, applied bool) {
+		t.Helper()
+		read := migrationConn(t, url)
+		checkReceiptVersion(t, url, read, version, false)
+		present := repositoryValue[bool](t, read, "SELECT to_regclass('public.operator_action_receipts') IS NOT NULL")
+		t.Logf("journal=%s heap=%t cursor xmin=%s", receiptJournal(t, read), present, receiptSeed(t, read))
+		if present != applied {
+			t.Fatalf("operator_action_receipts present=%t at clean %d, want %t", present, version, applied)
+		}
+		if receiptLegacyRows(t, read) != rows || receiptSeed(t, read) != seed {
+			t.Fatal("0137 changed earlier data, audit chain or progress xmin")
+		}
+		after := receiptCatalog(t, read, false)
+		if !applied {
+			if after != before {
+				t.Fatal("0137 objects survived reversal or earlier catalog changed")
+			}
+			return
+		}
+		op137CheckInert(t, read)
+		// The new FKs add internal triggers on earlier relations too. Each
+		// original catalog entry must still be present in its original group.
+		if repositoryValue[bool](t, read, `SELECT EXISTS (
+			SELECT ordinality, jsonb_array_elements(nullif(value, 'null')) FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY
+			EXCEPT ALL
+			SELECT ordinality, jsonb_array_elements(nullif(value, 'null')) FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY
+		)`, before, after) {
+			t.Fatal("0137 changed earlier public catalog")
+		}
+	}
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, url, "0137")
+		downThrough(t, url, "0138")
+		check(137, true)
+	}
+	up()
+	if err := postgres.MigrateDown(url); err != nil {
+		t.Fatal(err)
+	}
+	check(136, false)
+	up()
+}
+
+func checkClockPair(t *testing.T) {
+	t.Helper()
+	files, err := fs.Glob(postgres.Migrations(), "0138_*")
+	if err != nil || !reflect.DeepEqual(files, []string{clockDown, clockUp}) {
+		t.Fatalf("unexpected 0138 pair: %v, err=%v", files, err)
+	}
+}
+
+func TestMigrateDown_RunTerminalClocksReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	checkClockPair(t)
+	dsn := startContainer(t)
+	historicalPrefix(t, dsn, "0137")
+	db := historicalOpen(t, timer, dsn, 137)
+	before := clockPrefix(t, db)
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, dsn, "0138")
+		read := clockRead(t, dsn)
+		checkReceiptVersion(t, dsn, read, 138, false)
+		clockPrevious(t, read, before)
+	}
+	up()
+	if err := postgres.MigrateDown(dsn); err != nil {
+		t.Fatal(err)
+	}
+	read := clockRead(t, dsn)
+	checkReceiptVersion(t, dsn, read, 137, false)
+	after := opCatSnapshot(t, read)
+	before.journal = after.journal
+	if after != before {
+		t.Fatalf("clean 137 failed to restore prefix: clock=%d routine=%d", after.clockOID, after.trackerOID)
+	}
+	up()
+}
+
+func checkCutoverPair(t *testing.T) {
+	t.Helper()
+	files, err := fs.Glob(postgres.Migrations(), "0139_*")
+	if err != nil || !reflect.DeepEqual(files, []string{cutoverDown, cutoverUp}) {
+		t.Fatalf("unexpected 0139 pair: %v, err=%v", files, err)
+	}
+}
+
+func TestMigrateDown_ReceiptCutoverObservationReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	checkCutoverPair(t)
+	db := clockClone(t, timer)
+	populateProgressHistory(t, db)
+	db.boundRun(t)
+	repositoryExec(t, db.writer, clockInsertRun, uuid.New(), "succeeded")
+	before := opCatSnapshot(t, db.reader)
+	up := func() {
+		t.Helper()
+		if err := op137Step(db.url, cutoverPairs(t), true); err != nil {
+			t.Fatal(err)
+		}
+		read := clockRead(t, db.url)
+		checkReceiptVersion(t, db.url, read, 139, false)
+		cutoverPrevious(t, read, before)
+	}
+	up()
+	if err := postgres.MigrateDown(db.url); err != nil {
+		t.Fatal(err)
+	}
+	read := clockRead(t, db.url)
+	checkReceiptVersion(t, db.url, read, 138, false)
+	after := clockCheck(t, read)
+	before.journal = after.journal
+	if after != before {
+		t.Fatalf("0139 down changed the clean 138 prefix: heap=%d guard=%d trigger=%d", after.cutoverOID, after.guardOID, after.triggerOID)
+	}
+	up()
 }

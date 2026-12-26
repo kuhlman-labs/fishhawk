@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,11 +21,11 @@ import (
 const mcpTokenRefreshSkew = 5 * time.Minute
 
 // mcpTokenRefreshRetryInterval is the minimum gap between refresh attempts
-// after a GENUINE mint failure. Without it every consumer poll during a
-// backend outage would issue its own IssueKey + FetchMCPToken pair.
+// after a failed renewal or exhausted mint. Otherwise every consumer poll
+// during a backend outage could repeat the entire refresh.
 const mcpTokenRefreshRetryInterval = 30 * time.Second
 
-// mcpTokenRefreshTimeout bounds one refresh (IssueKey + FetchMCPToken). The
+// mcpTokenRefreshTimeout bounds one refresh (key renewal and both mints). The
 // refresh runs under context.WithTimeout(context.WithoutCancel(ctx), …) — a
 // context DETACHED from the caller's cancellation — so the mutex held across
 // it is held for at most this long, and a caller cancelling its own context
@@ -59,25 +62,79 @@ type mcpTokenSource struct {
 	mu          sync.Mutex
 	token       string
 	tokenExpiry time.Time
-	key         *upload.IssuedKey
+	privateKey  ed25519.PrivateKey
+	keyExpiry   time.Time
+	binding     *upload.MCPTokenBinding
 	nextAttempt time.Time
 }
 
 // newMCPTokenSource seeds a source with the stage-start token, its expiry and
 // the signing key that minted it.
 func newMCPTokenSource(client mcpTokenClient, runID, token string, expiry time.Time, key *upload.IssuedKey, logSink io.Writer) *mcpTokenSource {
+	s := newAttemptMCPTokenSource(client, runID, key, nil, logSink)
+	s.token, s.tokenExpiry = token, expiry
+	return s
+}
+
+// newAttemptMCPTokenSource pins the prepared checkout and prompt attempt.
+// Call mint once before publishing the source, and publish only on success.
+func newAttemptMCPTokenSource(client mcpTokenClient, runID string, key *upload.IssuedKey, binding *upload.MCPTokenBinding, logSink io.Writer) *mcpTokenSource {
 	if logSink == nil {
 		logSink = io.Discard
 	}
-	return &mcpTokenSource{
-		client:      client,
-		runID:       runID,
-		logSink:     logSink,
-		now:         time.Now,
-		token:       token,
-		tokenExpiry: expiry,
-		key:         key,
+	s := &mcpTokenSource{client: client, runID: runID, logSink: logSink, now: time.Now}
+	if key != nil {
+		s.setKey(key)
 	}
+	if binding != nil {
+		pinned := *binding
+		s.binding = &pinned
+	}
+	return s
+}
+
+func (s *mcpTokenSource) setKey(key *upload.IssuedKey) {
+	s.privateKey = slices.Clone(key.PrivateKey)
+	s.keyExpiry = key.ExpiresAt
+}
+
+// mint runs before publication or under mu. A successful response supplies a
+// bearer only. Legacy peers may accept a tuple without granting reporting.
+func (s *mcpTokenSource) mint(ctx context.Context) (*upload.FetchMCPTokenResult, error) {
+	if len(s.privateKey) != ed25519.PrivateKeySize {
+		return nil, errors.New("mcp token: invalid signing key")
+	}
+	ctx, cancel := context.WithTimeout(ctx, mcpTokenRefreshTimeout)
+	defer cancel()
+	args := upload.FetchMCPTokenArgs{RunID: s.runID, PrivateKey: s.privateKey, Binding: s.binding}
+	first := ctx
+	if args.Binding != nil {
+		// Reserve half of the remaining budget after any key renewal for
+		// one independently signed, zero-byte request.
+		deadline, _ := ctx.Deadline()
+		var stop context.CancelFunc
+		first, stop = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer stop()
+	}
+	tok, err := s.client.FetchMCPToken(first, args)
+	if err != nil && args.Binding != nil {
+		// Retire a refused tuple even when ordinary issuance also fails.
+		// Other errors leave it pinned until the next scheduled refresh.
+		if _, refused := errors.AsType[*upload.MCPTokenBindingError](err); refused {
+			s.binding = nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		_, _ = fmt.Fprintln(s.logSink, `{"event":"mcp_token_binding_fallback"}`)
+		args.Binding = nil
+		tok, err = s.client.FetchMCPToken(ctx, args)
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.token, s.tokenExpiry = tok.Token, tok.ExpiresAt
+	return tok, nil
 }
 
 // bearer returns a bearer valid for at least mcpTokenRefreshSkew, re-minting
@@ -114,38 +171,33 @@ func (s *mcpTokenSource) bearer(ctx context.Context) string {
 	// (d) The signing key's 30-minute TTL is SHORTER than the token's 60, so a
 	// mint signed with the start-of-stage key would itself be rejected —
 	// refresh the key FIRST when it is missing or near its own expiry.
-	if s.key == nil || !now.Before(s.key.ExpiresAt.Add(-mcpTokenRefreshSkew)) {
+	if len(s.privateKey) != ed25519.PrivateKeySize || !now.Before(s.keyExpiry.Add(-mcpTokenRefreshSkew)) {
 		key, err := s.client.IssueKey(mintCtx, s.runID, 0)
-		if err != nil {
-			return s.degrade(now, "issue_key", err)
+		if err != nil || key == nil {
+			return s.degrade(now, "issue_key")
 		}
-		s.key = key
+		s.setKey(key)
 	}
 
 	// (e) Mint the token with the (possibly fresh) key.
-	tok, err := s.client.FetchMCPToken(mintCtx, upload.FetchMCPTokenArgs{
-		RunID:      s.runID,
-		PrivateKey: s.key.PrivateKey,
-	})
+	tok, err := s.mint(mintCtx)
 	if err != nil {
-		return s.degrade(now, "fetch_mcp_token", err)
+		return s.degrade(now, "fetch_mcp_token")
 	}
-	s.token = tok.Token
-	s.tokenExpiry = tok.ExpiresAt
 	s.nextAttempt = time.Time{}
 	_, _ = fmt.Fprintf(s.logSink,
-		`{"event":"mcp_token_refreshed","run_id":%q,"token_id":%q,"expires_at":%q}`+"\n",
-		s.runID, tok.TokenID, tok.ExpiresAt.Format(time.RFC3339))
+		`{"event":"mcp_token_refreshed","run_id":%q,"expires_at":%q}`+"\n",
+		s.runID, tok.ExpiresAt.Format(time.RFC3339))
 	return s.token
 }
 
 // degrade logs a failed refresh, stamps the retry backoff and returns the
 // stale token. Caller holds s.mu.
-func (s *mcpTokenSource) degrade(now time.Time, step string, err error) string {
+func (s *mcpTokenSource) degrade(now time.Time, step string) string {
 	s.nextAttempt = now.Add(mcpTokenRefreshRetryInterval)
 	_, _ = fmt.Fprintf(s.logSink,
-		`{"event":"mcp_token_refresh_degraded","run_id":%q,"step":%q,"detail":%q}`+"\n",
-		s.runID, step, err.Error())
+		`{"event":"mcp_token_refresh_degraded","run_id":%q,"step":%q}`+"\n",
+		s.runID, step)
 	return s.token
 }
 

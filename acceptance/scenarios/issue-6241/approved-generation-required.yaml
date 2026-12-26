@@ -1,0 +1,15 @@
+id: scenario:issue-6241/approved-generation-required
+statement: POST /v0/runs/{run_id}/plan-defects rejects a succeeded gateless plan even when the artifact exists.
+verify_hint: Use each run's own 201 mint. Compare target-run 201 with gateless-run/ungated-implement 409 plan_defect_plan_unavailable and no receipt. GET /v0/stages/{stage_id}/artifacts shows each candidate. GET /v0/runs/{run_id}/audit shows matching generations and a later approval only for the target.
+steps: GET /v0/dev/fixtures then POST {"scenario":"plan-defect-ready"} to /v0/dev/fixtures. Use runs["target-run"] unless specified. Set P=/v0/runs/{run_id}. POST {} to P/signing-key. Sign each exact byte string by POST /v0/dev/sign with X-Fishhawk-Dev-Private-Key from private_key and send the signature in X-Fishhawk-Signature. Use stages.implement by default. GET /v0/stages/{stage_id}. For a bound mint, signed POST to P/mcp-token with stage_id, stage_attempt set to dispatched_at in full UTC RFC3339Nano and base_sha set to forty 1 characters. Use identical bytes for signing and minting. Submit POST P/plan-defects with the resulting bearer and {"step":1,"assumption":"The helper exists","remedy":"contract","evidence":[{"kind":"path","path":"./dir//a..b","start_line":1,"end_line":1,"lines":"sample"}]}. Seed and mint afresh for each independent success. Compare target-run against fresh gateless-run using ungated-implement and ungated-plan. GET plan stage and its /artifacts and P/audit. Compare generated artifact IDs, hashes and later approval to receipt.
+steps_carried_from: head d25b1debb419de54ccc02aa631e9cab33db70054 recorded_at 2026-12-18T22:38:39Z
+assertions:
+    expected: Only the approved plan accepts a report.
+    observed_at_record: Both plans succeeded with matching generation hashes. Only the approved artifact got 201. Gateless returned 409 plan_defect_plan_unavailable without receipt.
+    repro_handle: POST /v0/runs/5d1738f4-3a7e-463e-b02e-f365e967c0c5/plan-defects
+origin:
+    issue: 6241
+    pr: 6431
+    run_id: d4fad1fd-6fec-4502-b640-658fe2f909ff
+    head_sha: 408149a6e112eacadd9f3d1294b32dcd0c2d7e5c
+    recorded_at: 2026-12-19T00:10:43Z

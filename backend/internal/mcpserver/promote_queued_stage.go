@@ -141,6 +141,31 @@ Tool errors (the backend refusal verbatim, plus a remedy hint):
   - concurrency_slot_held / concurrency_slot_not_queued /
     concurrency_waiter_not_live / concurrency_slot_changed (409)
   - concurrency_promote_failed (500 — rolled back, the order is unchanged)
+
+OFFICER OF THE WATCH (a watch seat holding the promotion grant, ADR-151
+D2(c), #6019). The same verb, under server-enforced guardrails decided inside
+the promote's own transaction; each refusal changes nothing and records one
+watch_action_refused row:
+  - watch_promotion_crosses_repository (403): a waiter of another repository
+    would be passed; the watch reorders only its own repository's work
+  - watch_promotion_past_human_promotion (403): a passed waiter's LATEST
+    promotion was not an agent's — a human's, or the campaign-hotfix
+    auto-promote's (basis non_agent_promotion) — or is unrecorded (basis
+    promotion_record_missing). The one non-agent promotion the watch may pass
+    is the ADR-094 A7 head-of-line promote (actor system, reason
+    head_of_line): an A7 promote does not count as a non-agent promotion
+  - watch_promotion_not_granted (403): the stage holds a merge-candidate
+    verify pass (ADR-092 Q4); the watch never promotes a held verify pass
+  - watch_repository_mismatch (403): the stage's run is another
+    repository's; stage_not_found (404): missing or another account's
+  - watch_grant_not_held (403), watch_seat_invalid / watch_seat_retired
+    (401), watch_promotion_unverifiable (503 — a guardrail read failed; retry)
+The promote changes ORDER only and takes effect at the next admission.
+Every watch act owes a run-anchored notice to the operator of EVERY run it
+affects (the promoted run and each passed run), delivered at least once. On
+a host-scoped group (host:*, local-implement:*, local-verify:*) the watch's
+response withholds limit, old_position, new_position and holders (they
+count other repositories' work).
 `),
 	}, resolver.promoteQueuedStage)
 }
@@ -169,7 +194,23 @@ func (r *runResolver) promoteQueuedStage(ctx context.Context, _ *mcp.CallToolReq
 		res.StageID = stageUUID.String()
 	}
 	out := PromoteQueuedStageOutput{Result: *res}
-	if res.Promoted {
+	if promoteCountsWithheld(res) {
+		// A watch caller on a host-scoped group (#6019 approval condition
+		// T3): the server withheld the group's counts, so the message names
+		// no position, limit or holder.
+		if res.Promoted {
+			seq := "unreported"
+			if res.AuditSequence != nil {
+				seq = strconv.FormatInt(*res.AuditSequence, 10)
+			}
+			out.Message = fmt.Sprintf("promoted stage %s in concurrency group %q (stage_concurrency_promoted audit sequence %s); the group's positions, limit and holders are withheld from a watch seat on a host-scoped group. "+
+				"It is admitted when a slot frees, through its own slot waiter; holders were not preempted. Await it with fishhawk_await_stage.",
+				res.StageID, res.Group, seq)
+		} else {
+			out.Message = fmt.Sprintf("stage %s was not reordered in concurrency group %q; nothing was changed or recorded (the group's positions are withheld from a watch seat on a host-scoped group). Await it with fishhawk_await_stage.",
+				res.StageID, res.Group)
+		}
+	} else if res.Promoted {
 		seq := "unreported"
 		if res.AuditSequence != nil {
 			seq = strconv.FormatInt(*res.AuditSequence, 10)
@@ -185,6 +226,15 @@ func (r *runResolver) promoteQueuedStage(ctx context.Context, _ *mcp.CallToolReq
 		out.NextAction = r.promoteNextAction(ctx, res)
 	}
 	return nil, out, nil
+}
+
+// promoteCountsWithheld reports a response whose group counts the server
+// withheld from a watch caller on a host-scoped group (#6019): limit,
+// old_position and new_position zero. A served group always admits at least
+// one stage and a waiter's position is 1-based, so no other response carries
+// a zero limit.
+func promoteCountsWithheld(res *PromoteQueuedStageResult) bool {
+	return res.Limit == 0 && res.OldPosition == 0 && res.NewPosition == 0
 }
 
 // promoteNextAction names fishhawk_await_stage on the promoted stage. The

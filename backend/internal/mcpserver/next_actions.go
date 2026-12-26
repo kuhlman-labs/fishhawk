@@ -68,6 +68,21 @@ type SuggestedAction struct {
 	Reason       string            `json:"reason" jsonschema:"one-line why-this-now"`
 }
 
+// fixupRoute mirrors one observed trigger from the single-run and gate reads.
+// An ID-less pass has an explicit empty list. Missing IDs mean membership is
+// unknown, so omitempty would lose information here.
+type fixupRoute struct {
+	StageID         string   `json:"stage_id,omitempty"`
+	StageType       string   `json:"stage_type,omitempty"`
+	StageState      string   `json:"stage_state,omitempty"`
+	Phase           string   `json:"phase"`
+	TriggerSequence int64    `json:"trigger_sequence,omitempty"`
+	ActorKind       string   `json:"actor_kind,omitempty"`
+	ActorSubject    string   `json:"actor_subject,omitempty"`
+	Delegated       string   `json:"delegated,omitempty"`
+	ConcernIDs      []string `json:"concern_ids,omitzero" jsonschema:"original routed concern IDs in trigger order. Empty for an ID-less pass, absent for unknown membership"`
+}
+
 // NextActions is the classified run lifecycle state plus its legal next
 // moves. Actions is nil ONLY on a terminal SUCCESS-shaped state (the block
 // still names the state); every non-terminal state carries at least one
@@ -75,8 +90,10 @@ type SuggestedAction struct {
 // the operator-gated fishhawk_report_product_issue filing suggestion (E32.11 /
 // #1737).
 type NextActions struct {
-	State   string            `json:"state" jsonschema:"the classified run lifecycle state, e.g. plan_gate_parked, plan_awaiting_input, implement_failed_category_b, succeeded_pr_open, terminal states by run state name, or unclassified when no table arm matched"`
-	Actions []SuggestedAction `json:"actions,omitempty" jsonschema:"the legal next moves, ordered (first is the suggested default). Nil only on a terminal SUCCESS-shaped run state; every non-terminal state carries at least one entry, and a terminal failed/cancelled run carries the operator-gated fishhawk_report_product_issue filing suggestion. Display-only — never gates the run"`
+	FixupWarning string            `json:"fixup_warning,omitempty" jsonschema:"point-in-time warning about unsettled or uncertain implement fix-ups. Check fishhawk_get_gate_view for current routes before acting"`
+	FixupRoutes  []fixupRoute      `json:"fixup_routes,omitempty" jsonschema:"observed implement fix-up routes in trigger order. When elided, reread fishhawk_get_gate_view for current evidence"`
+	State        string            `json:"state" jsonschema:"the classified run lifecycle state, e.g. plan_gate_parked, plan_awaiting_input, implement_failed_category_b, succeeded_pr_open, terminal states by run state name, or unclassified when no table arm matched"`
+	Actions      []SuggestedAction `json:"actions,omitempty" jsonschema:"the legal next moves, ordered (first is the suggested default). Nil only on a terminal SUCCESS-shaped run state; every non-terminal state carries at least one entry, and a terminal failed/cancelled run carries the operator-gated fishhawk_report_product_issue filing suggestion. Display-only — never gates the run"`
 	// Signature is the failure-signature registry's match on the run's failed
 	// stage (#1703): what the failure MEANS plus the recommended recovery
 	// sequence. ADDITIVE and DISPLAY-ONLY — it never gates a run and never
@@ -84,6 +101,16 @@ type NextActions struct {
 	// matched (the fail-open contract), in which case every other field is
 	// byte-identical to what it would be without the registry.
 	Signature *failuresig.Hint `json:"signature,omitempty" jsonschema:"a display-only recovery hint for the run's failed stage: the matched failure-signature id, what the failure means, and the recommended recovery steps. Advisory — it never gates the run and never changes the actions list. Omitted when nothing matched. Catalog: docs/architecture/failure-signatures.md"`
+}
+
+// foldFixupAdvisory decorates the final display after classification. The
+// server can report incomplete evidence even without an identifiable route.
+func foldFixupAdvisory(na *NextActions, warning string, routes []fixupRoute) {
+	if na == nil {
+		return
+	}
+	na.FixupWarning = boundedFixupWarning(warning, routes)
+	na.FixupRoutes = routes
 }
 
 // nextActionsFor classifies the run's lifecycle state and returns the
@@ -512,9 +539,9 @@ func foldMergeQueueOrphanedClaim(run *Run, na *NextActions) {
 // rerun_failed_verify:true as an ALTERNATIVE — never the default, never
 // prepended — when the run read carries the advisory merge_candidate_rerun
 // block (E86.54 / #4391) and the run is non-terminal. The backend builds that
-// block from the verb's own eligibility predicate, so the action is never one
-// the verb would refuse up front; whether the failure was infrastructure is the
-// operator's judgement, which is why it is an alternative and carries a reason
+// block from a structural preview. POST rechecks the live tip and admission.
+// Whether the failure was infrastructure is the operator's judgement,
+// which is why it is an alternative and carries a reason
 // placeholder. De-duplicated: an action already carrying rerun_failed_verify
 // is left alone. A no-op (na unchanged) without the block, on a terminal run,
 // or with a nil na.
@@ -1440,13 +1467,9 @@ func planStageNextActions(run *Run, plan *Stage, planReviewStatus *ReviewStatus)
 			},
 		}
 	case "dispatched":
-		// A spawn attempt exists (#1912) — a runner is in flight. Poll rather than
-		// offering a dispatch that would double-drive the stage.
 		return &NextActions{
-			State: "plan_dispatched",
-			Actions: []SuggestedAction{pollAction(run,
-				derivedStageWaitPollInterval(run, plan),
-				"the plan stage is dispatched — a spawn attempt exists (#1912) and a runner is in flight; re-poll until plan_stage_wait_status goes terminal")},
+			State:   "plan_dispatched",
+			Actions: []SuggestedAction{dispatchedStagePoll(run, "plan")},
 		}
 	default: // pending | awaiting_host_dispatch | awaiting_children
 		return &NextActions{State: "plan_pending", Actions: dispatchOrPollActions(run, "plan", plan)}
@@ -1628,17 +1651,12 @@ func implementStageNextActions(run *Run, impl, review, acceptance *Stage, implem
 	switch impl.State {
 	case "pending", "awaiting_host_dispatch":
 		// pending and awaiting_host_dispatch (#1912) both await a host spawn — the
-		// operator host dispatches. Post-#1912 'dispatched' is a distinct state (a
-		// spawn attempt exists), routed to poll-only below.
+		// operator host may dispatch an eligible park. Poll dispatched attempts.
 		return &NextActions{State: "implement_pending", Actions: dispatchOrPollActions(run, "implement", impl)}
 	case "dispatched":
-		// A spawn attempt exists (#1912) — a runner is in flight. Poll rather than
-		// offering a dispatch that would double-drive the stage.
 		return &NextActions{
-			State: "implement_dispatched",
-			Actions: []SuggestedAction{pollAction(run,
-				derivedStageWaitPollInterval(run, impl),
-				"the implement stage is dispatched — a spawn attempt exists (#1912) and a runner is in flight; re-poll until implement_stage_wait_status goes terminal (fishhawk_drive_run auto-re-dispatches a probed-dead runner; a live-but-unregistered process stops for inspection with NO re-dispatch, and only an unprobeable/UNKNOWN result — pgrep unavailable — hands back a manual re-dispatch)")},
+			State:   "implement_dispatched",
+			Actions: []SuggestedAction{dispatchedStagePoll(run, "implement")},
 		}
 	case "awaiting_children":
 		// A DECOMPOSED PARENT parked at awaiting_children (#1147): the legal
@@ -2596,13 +2614,9 @@ func acceptanceStageNextActions(run *Run, acceptance *Stage, skippedOutOfScope, 
 			}
 		}
 		if acceptance.State == "dispatched" {
-			// A spawn attempt exists (#1912) — a runner is in flight. Poll rather
-			// than offering a dispatch that would double-drive the stage.
 			return &NextActions{
-				State: "acceptance_dispatched",
-				Actions: []SuggestedAction{pollAction(run,
-					derivedStageWaitPollInterval(run, acceptance),
-					"the acceptance stage is dispatched — a spawn attempt exists (#1912) and a runner is in flight; re-poll until acceptance_stage_wait_status goes terminal")},
+				State:   "acceptance_dispatched",
+				Actions: []SuggestedAction{dispatchedStagePoll(run, "acceptance")},
 			}
 		}
 		// pending | awaiting_host_dispatch (#1912): the operator host dispatches.
@@ -3199,11 +3213,13 @@ func mergeRitualActions(run *Run, why string) []SuggestedAction {
 			Params:       prParams(run),
 			Precondition: approvePRPreApprovalChecklist,
 			Consumes:     consumesNone,
-			Reason:       why + " — record an operator verdict (gh pr review --approve) under your own GitHub identity before merging. Approve after any vouch or hardening push, never before it: a push moves the PR head and, where branch protection dismisses stale approvals, dismisses the approval",
+			Reason:       why + " — use gh pr review --approve under your own GitHub identity before merging. Approve after any vouch or hardening push, never before it. A push moves the head and can dismiss stale approvals",
 		},
 		mergeRunAction(run),
 	}
 }
+
+const fixupPreApprovalAdvice = "Reread fishhawk_get_gate_view for fixup_warning and fixup_routes. Queued or running fix-ups can move the head. Wait for any fix-up to settle, refresh and verify the PR head, then recheck the gate before approving or reapproving. "
 
 // approvePRPreApprovalChecklist is the approve_pr action's Precondition: the
 // compact pre-approval checklist (E106.28 / #5213, rules 1, 2, 3 and 9). It
@@ -3212,7 +3228,11 @@ func mergeRitualActions(run *Run, why string) []SuggestedAction {
 // undetermined[] is informational and never blocks approval, because a healthy
 // unblocked PR reports undetermined (its approval check is not the thing
 // holding the merge).
-const approvePRPreApprovalChecklist = "the implement review is terminal and the diff is reviewed; before approving, confirm in fishhawk_get_gate_view: the PR head is unmoved since the evidence (compare merge_candidate_verdict.head_sha against the PR head, and re-read the PR head after acceptance settles because an acceptance scenario commit moves it); required checks are green at that head (bound the wait with a timeout, never watch unbounded); reviews are settled with no open blocking concern; declared counterfactuals were observed RED, so no control_unpinned concern is open; the acceptance outcome is named in your merge verdict; merge_readiness.blockers is empty except approval_dismissed, which approving clears (a non-empty undetermined[] is informational and does not block approval)"
+const approvePRPreApprovalChecklist = fixupPreApprovalAdvice +
+	"Diff reviewed, implement review settled, no open blocking concern. Match PR head to merge_candidate_verdict.head_sha. " +
+	"Re-read the PR head after acceptance settles. An acceptance scenario commit moves it. Required checks green there (bound the wait with a timeout, never watch unbounded). " +
+	"Declared counterfactuals were observed RED. No control_unpinned concern is open. The acceptance outcome is named in your merge verdict. " +
+	"merge_readiness.blockers empty except approval_dismissed (approval clears it). undetermined[] is informational."
 
 // acceptanceAllSkipExpectation is appended to the acceptance dispatch action's
 // Reason (E106.28 / #5213, rule 12). It is scoped to the acceptance dispatch
@@ -3429,7 +3449,7 @@ func foldAcceptanceRedispatchAdvisory(run *Run, stages []Stage, recent []AuditEn
 	na.Actions = append(na.Actions, SuggestedAction{
 		Action:       "fishhawk_await_stage",
 		Params:       map[string]string{"run_id": run.ID, "stage_id": acc.ID},
-		Precondition: "the acceptance stage is already in flight (dispatched / running / any other awaiting_*), so there is no dispatch to take — only the settle to wait on",
+		Precondition: "the acceptance stage is dispatched, running or otherwise awaiting progress. Check its state and ownership before taking action",
 		Consumes:     consumesNone,
 		Reason:       advisory,
 	})
@@ -3719,6 +3739,18 @@ func foldGroomingApplyCompletedAdvisory(run *Run, status *GroomingApplyStatus, n
 		Consumes:     consumesNone,
 		Reason:       reason,
 	})
+}
+
+// dispatchedStagePoll keeps the cadence on the wait status. Only run_id
+// belongs in a callable get_run_status request.
+func dispatchedStagePoll(run *Run, stage string) SuggestedAction {
+	return SuggestedAction{
+		Action:       "fishhawk_get_run_status",
+		Params:       map[string]string{"run_id": run.ID},
+		Precondition: "always legal (read-only)",
+		Consumes:     consumesNone,
+		Reason:       "The " + stage + " stage is dispatched. This does not prove a runner started. Poll at the " + stage + "_stage_wait_status cadence. " + hostDispatchInspection,
+	}
 }
 
 // pollAction is the re-poll entry: always legal (read-only), carrying
@@ -4903,16 +4935,16 @@ const categoryMergeCandidateVerified = "merge_candidate_verified"
 // mergeCandidateCauseFanIn mirrors server mergeCandidateCauseFanIn.
 const mergeCandidateCauseFanIn = "fan_in"
 
-// foldFanInVerifyPassAdvisory names a decomposed parent's fan-in verify-only
-// pass on a local runner (#5215 rule 6). Display-only, additive, fail-open. It
-// appends a wait-shaped fishhawk_await_stage only when the run is non-terminal
-// and not on a hosted runner, the newest implement stage is pending or
-// awaiting_host_dispatch, and the newest stage_merge_candidate_verify_triggered
-// row for that stage has cause fan_in with no newer merge_candidate_verified
-// row. Distinct from foldFanInVerifyUnavailableAdvisory (acceptance released
-// with no verify consulted).
+// foldFanInVerifyPassAdvisory refines first-round remedies after #5298
+// shape replacement on get_run_status, or directly after the other snapshot
+// folds on run_stage. It also appends a local wait for active fan-in work
+// (#5215). Both paths use only the supplied snapshot.
 func foldFanInVerifyPassAdvisory(run *Run, stages []Stage, recent []AuditEntry, na *NextActions) {
 	if run == nil || na == nil || runStateIsTerminal(run.State) {
+		return
+	}
+	if na.State == "implement_review_not_started" {
+		foldFirstFanInRecovery(run, stages, recent, na)
 		return
 	}
 	if run.RunnerKind == "github_actions" || run.RunnerKind == "gitlab_ci" {
@@ -4951,6 +4983,187 @@ func foldFanInVerifyPassAdvisory(run *Run, stages []Stage, recent []AuditEntry, 
 		Params:       map[string]string{"run_id": run.ID, "stage_id": impl.ID},
 		Precondition: "the decomposed parent's implement stage was re-opened for the fan-in verify-only pass and has not settled",
 		Consumes:     consumesNone,
-		Reason:       "this is the decomposed parent's fan-in verify-only pass on the consolidated head (the declared verify command, no agent), which the server starts only for an unverified head when a verify command is declared. On a local runner nothing dispatches it: dispatch it first with the fishhawk_dispatch_stage action this block already carries (or let fishhawk_drive_run dispatch it), then await it. The consolidated review and acceptance stay held until it settles; a failed pass means the verify command is red on the integrated tree, so read fishhawk_get_gate_view",
+		Reason:       "this is the decomposed parent's fan-in verify-only pass on the consolidated head (the declared verify command, no agent), including a confirmed infrastructure retry. On a local runner nothing dispatches it: dispatch it first with the fishhawk_dispatch_stage action this block already carries (or let fishhawk_drive_run dispatch it), then await it. The consolidated review and acceptance stay held until it settles; a failed pass means the verify command is red on the integrated tree, so read fishhawk_get_gate_view",
 	})
+}
+
+// The recent window can be in either order. A missing verdict proves
+// nothing. Even an explicit not_executed is obsolete after a head write or
+// another trigger. A complete window back to decomposition is also needed
+// to prove an unused repair pass (review_action_hint is nil before review).
+type firstFanInEvidence struct {
+	verdict             *AuditEntry
+	decomposed, changed int64
+	started, repair     bool
+}
+
+func firstFanInEvidenceFor(recent []AuditEntry, stageID string) firstFanInEvidence {
+	var e firstFanInEvidence
+	for i := range recent {
+		row := &recent[i]
+		switch row.Category {
+		case "plan_decomposed":
+			e.decomposed = row.Sequence
+		case "implement_review_started":
+			e.started = true
+		case categoryStageFixupTriggered:
+			if row.StageID == nil || *row.StageID == stageID {
+				e.repair = true
+				e.changed = max(e.changed, row.Sequence)
+			}
+		case acceptancePreviewBranchRebased:
+			payload, _ := row.Payload.(map[string]any)
+			if payload["already_up_to_date"] != true {
+				e.changed = max(e.changed, row.Sequence)
+			}
+		case acceptancePreviewIntegrationCategory, acceptancePreviewBranchReset, "operator_commit_vouched":
+			e.changed = max(e.changed, row.Sequence)
+		case categoryStageMergeCandidateVerifyTriggered, categoryMergeCandidateVerified:
+			if acceptancePayloadString(row.Payload, "candidate_id") != "" || acceptancePayloadString(row.Payload, "diff_base_sha") != "" || acceptancePayloadString(row.Payload, "cause") == "train_candidate" {
+				continue
+			}
+			if row.Category == categoryStageMergeCandidateVerifyTriggered || row.StageID == nil || *row.StageID != stageID {
+				e.changed = max(e.changed, row.Sequence)
+			} else if e.verdict == nil || row.Sequence > e.verdict.Sequence {
+				e.verdict = row
+			}
+		default:
+			if acceptancePreviewLedgerCategories[row.Category] {
+				e.changed = max(e.changed, row.Sequence)
+			}
+		}
+	}
+	return e
+}
+
+// Recent rows are the newest N for this run. Audit sequences are global,
+// so sequence gaps do not indicate missing rows for this run.
+func (e firstFanInEvidence) unusedRepair() bool {
+	return !e.repair && e.decomposed > 0 && e.decomposed < e.verdict.Sequence
+}
+
+func foldFirstFanInRecovery(run *Run, stages []Stage, recent []AuditEntry, na *NextActions) {
+	impl := stageByType(stages, "implement")
+	if !implementReviewExpected(impl) || impl.State != "succeeded" || run.DecomposedFrom != nil {
+		return
+	}
+	e := firstFanInEvidenceFor(recent, impl.ID)
+	st := run.MergeCandidateStaleness
+	rr := run.MergeCandidateRerun
+	if e.started || (rr != nil && rr.QueuedFixupSequence > 0) {
+		return
+	}
+	if st == nil && e.decomposed == 0 {
+		return // ordinary #5298 guidance
+	}
+
+	// A missing compare or verdict does not disprove the generic advisory
+	// route. Replace it only with a concrete remedy or a known refusal.
+	var remedies NextActions
+	blocked := run.AllStop != nil || run.AllStopUnavailable || run.PullRequestURL == nil || *run.PullRequestURL == "" ||
+		(run.Forge != "" && run.Forge != "github")
+	if !blocked && impl.ID != "" && st != nil && st.HeadSHA != "" {
+		firstFanInRemedies(run, stages, impl, e, &remedies)
+	}
+	gating := slices.ContainsFunc(run.ReviewAuthority, func(a RunReviewAuthority) bool {
+		return a.StageType == "implement" && a.Authority == "gating"
+	})
+	failed := e.verdict != nil && e.verdict.Sequence > e.changed && st != nil &&
+		acceptancePayloadString(e.verdict.Payload, "head_sha") == st.HeadSHA && acceptancePayloadString(e.verdict.Payload, "result") == "failed"
+	// Only conflicting evidence invalidates the server's flagged retry.
+	// A missing verdict or an unavailable compare alone proves nothing.
+	v := e.verdict
+	invalidRetry := rr != nil && (rr.HeadSHA == "" || rr.FailedSequence <= e.changed ||
+		(st != nil && st.HeadSHA != "" && rr.HeadSHA != st.HeadSHA) ||
+		(v != nil && (v.Sequence != rr.FailedSequence || acceptancePayloadString(v.Payload, "result") != "failed" ||
+			acceptancePayloadString(v.Payload, "head_sha") != rr.HeadSHA || acceptancePayloadString(v.Payload, "cause") != rr.Cause)))
+	replace := blocked || len(remedies.Actions) > 0
+	na.Actions = slices.DeleteFunc(na.Actions, func(a SuggestedAction) bool {
+		switch a.Action {
+		case "fishhawk_rerun_review":
+			return replace || gating || failed
+		case "fishhawk_rebase_run_branch":
+			return replace || (a.Params["rerun_failed_verify"] == "true" && invalidRetry)
+		case "fishhawk_fixup_stage", "fishhawk_dispatch_stage":
+			return replace
+		}
+		return false
+	})
+	na.Actions = append(na.Actions, remedies.Actions...)
+	if rr != nil && rr.Cause == mergeCandidateCauseFanIn && e.decomposed == 0 && !e.repair {
+		for i := range na.Actions {
+			if na.Actions[i].Params["rerun_failed_verify"] == "true" {
+				na.Actions[i].Reason += " To check for an unused repair, re-read fishhawk_get_run_status with a larger audit_limit to include plan_decomposed."
+			}
+		}
+	}
+}
+
+func firstFanInRemedies(run *Run, stages []Stage, impl *Stage, e firstFanInEvidence, na *NextActions) {
+	st, rr := run.MergeCandidateStaleness, run.MergeCandidateRerun
+	var layout []*runpkg.Stage
+	for _, stage := range stages {
+		if stage.RunID != run.ID {
+			return
+		}
+		layout = append(layout, &runpkg.Stage{
+			Sequence: stage.Sequence, Type: runpkg.StageType(stage.Type),
+			State: runpkg.StageState(stage.State), ExecutorKind: runpkg.ExecutorKind(stage.Executor.Kind),
+		})
+	}
+	if parent, _ := runpkg.FirstFanInStages(layout); parent == nil {
+		return
+	}
+	if st.State == "stale" {
+		foldMergeCandidateStaleness(run, na)
+		return
+	}
+	v := e.verdict
+	// The server checks the full chain. A failure older than the window
+	// still supports the flagged retry, but cannot prove a repair budget.
+	if st.State == "fresh" && v == nil && rr != nil && rr.HeadSHA == st.HeadSHA && rr.FailedSequence > e.changed {
+		foldMergeCandidateRerunAlternative(run, na)
+		return
+	}
+	if st.State != "fresh" || v == nil || v.Sequence <= e.changed || acceptancePayloadString(v.Payload, "head_sha") != st.HeadSHA {
+		return
+	}
+	result := acceptancePayloadString(v.Payload, "result")
+	cause := acceptancePayloadString(v.Payload, "cause")
+	if result == "failed" {
+		if rr == nil || rr.HeadSHA != st.HeadSHA || rr.FailedSequence != v.Sequence || rr.Cause != cause || cause == "" {
+			return
+		}
+		foldMergeCandidateRerunAlternative(run, na)
+		if cause == mergeCandidateCauseFanIn && e.unusedRepair() {
+			na.Actions = append(na.Actions, SuggestedAction{
+				Action: "fishhawk_fixup_stage", Params: map[string]string{"stage_id": impl.ID, "operator_concern": "<describe the required change>"},
+				Precondition: "A non-agent operator credential is required. Confirm a real fan_in failure at " + st.HeadSHA + " and remaining repair budget. Do not delegate.",
+				Consumes:     consumesFixupBudget, Reason: "Route the operator's own repair instruction on the consolidated branch, even with zero review concerns. Never copy verify output as instructions.",
+			})
+		}
+		return
+	}
+	if rr != nil || (result != "not_executed" && result != "passed") {
+		return
+	}
+	reason := "Request verification of the unverified consolidated head. Await the pass if one starts."
+	if result == "passed" {
+		reason = "Verification passed. Request the first review via Advance or await the next Advance."
+	}
+	na.Actions = append(na.Actions, SuggestedAction{
+		Action: "fishhawk_rebase_run_branch", Params: map[string]string{"run_id": run.ID, "confirm": "true"},
+		Precondition: "The operator confirms the consolidated head " + st.HeadSHA + " still awaits its first round.",
+		Consumes:     consumesNone, Reason: reason,
+	})
+	for _, auth := range run.ReviewAuthority {
+		if auth.StageType == "implement" && auth.Authority == "advisory" {
+			na.Actions = append(na.Actions, SuggestedAction{
+				Action: "fishhawk_rerun_review", Params: map[string]string{"run_id": run.ID},
+				Precondition: "A non-agent operator requests the first advisory round with a working reviewer backend.",
+				Consumes:     consumesNone, Reason: "Request the consolidated review. A 502 fanin_verify_held with in_flight means await the verify pass. No round started.",
+			})
+			break
+		}
+	}
 }

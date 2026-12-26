@@ -97,8 +97,10 @@ type AutoDriveOutcome struct {
 	// DecisionStateDelegatedApprovalNoProgress; the #5477 route_fixup state
 	// DecisionStateServerCheckAwaitingHuman; the #5390 route_fixup state
 	// DecisionStateFixupNoChangesUnaddressed; the #5265 may_approve state
-	// DecisionStateArchitecturalDecisionAwaitingCaptain; the #5392 may_approve
-	// states exclusivity_refused / exclusivity_unverifiable) and Action names the
+	// DecisionStateArchitecturalDecisionAwaitingCaptain; the #5392/#5684
+	// may_approve states DecisionStateExclusivityRefused /
+	// DecisionStateExclusivityUnverifiable / DecisionStatePlanViolatesScopeCap /
+	// DecisionStatePlanViolatesBudget) and Action names the
 	// delegated verb whose arm surfaced it. Set with Acted=false and
 	// Paged=false. Introduced by the E48.41 / #2091 fix so an exhausted
 	// fix-up budget on the delegated route_fixup arm parks the operator with
@@ -252,6 +254,14 @@ func (s *Server) AutoDriveRunGate(ctx context.Context, runRow *run.Run, id Ident
 			// unverifiable plan fails closed to the same hand-off. No approval
 			// is submitted either way.
 			if out, held := s.planExclusivityAutoDriveHold(ctx, gated); held {
+				return out, nil
+			}
+			// #5684: enforce the plan scope-cap and runtime-budget gates on
+			// delegated auto-approve too (sharing evaluatePlanScopeCap and
+			// evaluatePlanBudget with the HTTP and issue-comment channels).
+			// Delegated auto-approve never self-grants --override-scope-cap or
+			// --override-budget; no approval or audit row is written on decline.
+			if out, held := s.planCapAndBudgetAutoDriveHold(ctx, gated); held {
 				return out, nil
 			}
 			result, aerr := s.approveStageAs(ctx, id, approveActionParams{
@@ -538,39 +548,16 @@ func (s *Server) architecturalDecisionAutoDriveHold(ctx context.Context, stage *
 	}
 }
 
-// The auto-drive decision states of the #5392 exclusivity hold
-// (planExclusivityAutoDriveHold), handed back on the may_approve arm.
-//
-// NEITHER may start with "plan_" (#5392 PP4): the drive verb's decision-action
-// mapper (backend/internal/mcpserver/drive_run.go driveDecisionActions, the
-// strings.HasPrefix(state, "plan_") arm at ~:2179) turns any plan_-prefixed
-// state into a fishhawk_approve_plan suggestion, which would tell the operator
-// to approve the very plan this hold refused. Both fall through to that
-// mapper's default arm (fishhawk_get_run_status).
-//
-// Placement deviation (#5392 QQ9): these belong beside the shared
-// operatorrole.DecisionState* constants (backend/internal/operatorrole/
-// operatorrole.go), which the driver side can import. They live here because
-// the #5392 change was already at its 45-file scope cap, so operatorrole.go
-// could not be added; the move to operatorrole is an operator follow-up.
-const (
-	// autoDriveDecisionStateExclusivityRefused: the gated plan carries both a
-	// decomposition and a split_proposal. There is no override; the remedy is
-	// to reject the plan and re-plan with exactly one of the two.
-	autoDriveDecisionStateExclusivityRefused = "exclusivity_refused"
-	// autoDriveDecisionStateExclusivityUnverifiable: the exclusivity check
-	// could not read or decode the gated plan, so it fails closed.
-	autoDriveDecisionStateExclusivityUnverifiable = "exclusivity_unverifiable"
-)
-
 // planExclusivityAutoDriveHold declines a delegated approve of a PLAN gate that
 // the #5392 exclusivity classifier (planDecompositionSplitExclusivity, shared
 // with the HTTP approve route, the issue-comment channel and the split-filing
 // resume verb) refuses. A plan carrying both a decomposition and a
-// split_proposal returns decision_required exclusivity_refused; a plan the
-// classifier cannot verify (no artifact store, a list error, an undecodable
-// plan, no plan artifact on an agent-executed stage) returns decision_required
-// exclusivity_unverifiable. Action is approve in both cases.
+// split_proposal returns decision_required
+// operatorrole.DecisionStateExclusivityRefused; a plan the classifier cannot
+// verify (no artifact store, a list error, an undecodable plan, no plan
+// artifact on an agent-executed stage) returns decision_required
+// operatorrole.DecisionStateExclusivityUnverifiable. Action is approve in both
+// cases.
 //
 // It submits nothing and appends nothing: no approval row, no
 // approval_submitted, and no plan_decomposition_with_split_proposal row, so a
@@ -588,11 +575,11 @@ func (s *Server) planExclusivityAutoDriveHold(ctx context.Context, stage *run.St
 	if !v.refused {
 		return AutoDriveOutcome{}, false
 	}
-	state := autoDriveDecisionStateExclusivityUnverifiable
+	state := operatorrole.DecisionStateExclusivityUnverifiable
 	note := "the decomposition / split_proposal exclusivity check (#5392) could not verify the gated plan (" + v.reason +
 		", fail-closed); no delegated approval was submitted. Ship or repair the plan artifact, then decide the gate"
 	if v.carriesBoth() {
-		state = autoDriveDecisionStateExclusivityRefused
+		state = operatorrole.DecisionStateExclusivityRefused
 		note = "the gated plan carries both a decomposition and a split_proposal, which are mutually exclusive (#5392); " +
 			"there is no override and no delegated approval was submitted. Reject the plan and re-plan with exactly one of the two"
 	}
@@ -612,6 +599,44 @@ func (s *Server) planExclusivityAutoDriveHold(ctx context.Context, stage *run.St
 		Action:           delegation.ActionApprove,
 		Note:             note,
 	}, true
+}
+
+// planCapAndBudgetAutoDriveHold enforces the shared plan scope-cap and
+// runtime-budget gates (#5684) on the auto-drive may_approve arm. Delegated
+// approvals never pass --override-scope-cap or --override-budget and write no
+// approval or audit row on decline (so polling passes stay idempotent); each
+// decline WARN-logs run_id, stage_id, and decision_state and hands the gate
+// back to the operator with a static note (never echoing plan content).
+func (s *Server) planCapAndBudgetAutoDriveHold(ctx context.Context, stage *run.Stage) (AutoDriveOutcome, bool) {
+	if v := s.evaluatePlanScopeCap(ctx, stage, "", nil, nil, false); v.refused {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "auto-drive: plan scope-cap gate refused the delegated approve",
+			slog.String("run_id", stage.RunID.String()),
+			slog.String("stage_id", stage.ID.String()),
+			slog.String("decision_state", operatorrole.DecisionStatePlanViolatesScopeCap),
+			slog.String("code", v.code),
+		)
+		return AutoDriveOutcome{
+			DecisionRequired: true,
+			DecisionState:    operatorrole.DecisionStatePlanViolatesScopeCap,
+			Action:           delegation.ActionApprove,
+			Note:             "the gated plan exceeds the implement stage's max_files_changed cap; delegated approval does not grant --override-scope-cap. Re-scope, trim via remove_scope_files, or approve explicitly on the HTTP/MCP route with --override-scope-cap when physical file count fits",
+		}, true
+	}
+	if v := s.evaluatePlanBudget(ctx, stage, "", false); v.refused {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "auto-drive: plan budget gate refused the delegated approve",
+			slog.String("run_id", stage.RunID.String()),
+			slog.String("stage_id", stage.ID.String()),
+			slog.String("decision_state", operatorrole.DecisionStatePlanViolatesBudget),
+			slog.String("code", v.code),
+		)
+		return AutoDriveOutcome{
+			DecisionRequired: true,
+			DecisionState:    operatorrole.DecisionStatePlanViolatesBudget,
+			Action:           delegation.ActionApprove,
+			Note:             "the gated plan's runtime estimate exceeds the resolved implement-stage budget without a decomposition; delegated approval does not grant --override-budget. Re-plan with decomposition.sub_plans or approve explicitly on the HTTP/MCP route with --override-budget",
+		}, true
+	}
+	return AutoDriveOutcome{}, false
 }
 
 // architecturalHold classifies a gated stage for the delegated-approval

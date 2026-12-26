@@ -166,7 +166,7 @@ func (s *Server) handleAutoDrive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	runRow, ok := s.autoDriveResolveRun(w, r)
+	runRow, ok := s.resolveRequestRun(w, r)
 	if !ok {
 		return
 	}
@@ -268,7 +268,7 @@ func (s *Server) handleAutoDriveRecordAct(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	runRow, ok := s.autoDriveResolveRun(w, r)
+	runRow, ok := s.resolveRequestRun(w, r)
 	if !ok {
 		return
 	}
@@ -339,9 +339,9 @@ func (s *Server) handleAutoDriveRecordAct(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// autoDriveResolveRun parses the run_id path value and loads the run,
+// resolveRequestRun parses the run_id path value and loads the run,
 // writing the 400/404/500 envelope and returning ok=false on any failure.
-func (s *Server) autoDriveResolveRun(w http.ResponseWriter, r *http.Request) (*run.Run, bool) {
+func (s *Server) resolveRequestRun(w http.ResponseWriter, r *http.Request) (*run.Run, bool) {
 	runID, err := uuid.Parse(r.PathValue("run_id"))
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",

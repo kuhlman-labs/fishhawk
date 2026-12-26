@@ -1,0 +1,14 @@
+id: scenario:issue-5327/discover-backfill
+statement: On the disposable preview, fishhawkd help and fishhawkd repo backfill --help each exit 0. Their stderr identifies repo backfill and the dry-run default with --apply as the write switch. Stdout is empty.
+verify_hint: CLI exit code, stderr help text and empty stdout with no database or forge configuration.
+steps: Use the absolute path B of the fishhawkd executable listening on localhost:8090. Run env -i "$B" help then env -i "$B" repo backfill --help with separate stdout and stderr captures and record each exit status.
+assertions:
+    expected: Both exit 0, empty stdout, stderr identifies repo backfill, dry-run default and --apply write switch.
+    observed_at_record: 'help exited 0, stdout 0 bytes. repo backfill              Preview repository identity links. Use --apply only offline with quiescent writers (#5327). Preview describes the default dry run, with --apply reserved for offline use. repo backfill --help exited 0, stdout 0 bytes. Usage: fishhawkd repo backfill [--db <url>] [--apply] Preview repository identity links by default. --db overrides FISHHAWKD_DATABASE_URL. Use an authorized offline connection with schema 0133 or later. Without forge credentials only a dry-run inventory is available. --apply writes proven links and requires an offline maintenance window with quiescent writers.'
+    repro_handle: Use the absolute path B of the fishhawkd executable listening on localhost:8090. Run env -i "$B" help then env -i "$B" repo backfill --help with separate stdout and stderr captures and record each exit status.
+origin:
+    issue: 5327
+    pr: 6381
+    run_id: 132f848f-9dbc-4d25-945a-39ac9d6f50af
+    head_sha: 83309ead99b1fa24bbb7faf41bbe85025bdeee5b
+    recorded_at: 2026-12-14T15:30:18Z

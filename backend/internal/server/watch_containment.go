@@ -111,6 +111,9 @@ var watchUntrustedFieldPaths = []string{
 	"merge_queue[].entries[].merge_refusal.blocking[].paths[]",
 	"merge_queue[].head_of_line.merge_refusal.blocking[].issue_ref",
 	"merge_queue[].head_of_line.merge_refusal.blocking[].paths[]",
+	// Cross-campaign overlap (#6187): shared paths come from agent-authored
+	// plans, approval add_scope_files and amendment paths.
+	"cross_campaign_overlap.pairs[].paths[]",
 }
 
 // containWatchStatus envelopes every inventoried field of resp. resp's own

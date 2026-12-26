@@ -32,6 +32,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/configsource"
@@ -209,6 +210,13 @@ type Config struct {
 	// GET /v0/repos/{owner}/{name}/watch-events. Wired from serve.go
 	// beside AuditRepo; nil leaves the route 503 watch_events_unconfigured.
 	AuditFeed audit.RepositoryFeedReader
+
+	// AuditSequence is the ascending sequence-cursor system read (#6019;
+	// audit README "Sequence read") behind the watch act-notice sweep
+	// (watch_act_notice.go). Wired from serve.go beside AuditRepo; nil
+	// leaves the sweep unstarted (a WARN), so watch act notices are then
+	// delivered inline only.
+	AuditSequence audit.SequenceReader
 
 	// ApprovalRepo persists gate decisions. Wired by
 	// POST /v0/stages/{id}/approvals; nil leaves it 503.
@@ -977,6 +985,17 @@ type Config struct {
 	// refuses every watch token 503 watch_seat_unverifiable.
 	WatchSeatRepo watchseat.Repository
 
+	// WatchAllStopMaxExpiry bounds how far ahead an officer-of-the-watch
+	// repository all stop may set expires_at (ADR-151 D5, #6185): a watch
+	// engage beyond it is REFUSED 400 watch_all_stop_expiry_too_far, never
+	// clamped (Captain D23 A). The zero value is allstop.DefaultWatchMaxExpiry
+	// (embedders, tests); a negative value is passed through and refused 500
+	// watch_all_stop_bound_invalid by allstop.CheckWatchExpiry (fail closed).
+	// fishhawkd sets it from --watch-all-stop-max-expiry /
+	// FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY. Resolved by watchAllStopMaxExpiry
+	// (repository_all_stop_watch.go).
+	WatchAllStopMaxExpiry time.Duration
+
 	// UserReportCursors is the E81.1 user-report cursor store (#3771): the
 	// per-repository, per-source watermark over the forge's user-report
 	// feed. The comms gather (#3775 phase 4) reads it through a deferring
@@ -1321,6 +1340,12 @@ type Config struct {
 	// retires within one SweepInterval. Wired in serve.go from the one
 	// captainrequest.Evaluator. See captain_request_hooks.go.
 	CaptainRequestRetirer MergeEvidenceRetirer
+	// CaptainRequestDesk serves the six ADR-159 captain-request routes
+	// (#5934, captain_request*.go): raise, list, read, answer, withdraw and
+	// dismiss. nil answers 503 captain_requests_unconfigured on all six.
+	// Wired in serve.go from the ONE captainRequestDesk the evaluator above
+	// shares, so a route-closed request fires the request_closed cascade.
+	CaptainRequestDesk *captainrequest.Desk
 	// ConfigSources is the deprecated-configuration registry (ADR-161 D6,
 	// #5996) the trace ingest reads to synthesize an unreported demand source
 	// for a registered runner field the runner did not report. Nil means
@@ -1467,6 +1492,12 @@ type Server struct {
 	// inline on a read or marker path. Shutdown drains it alongside
 	// bgBranchSweeps, bounded by the shutdown context.
 	bgHoldNotices sync.WaitGroup
+
+	// bgWatchActNotices tracks the DETACHED watch act-notice deliveries and
+	// the watch act-notice sweep (#6019, watch_act_notice.go). Every Add runs
+	// on the caller's goroutine before its goroutine starts. Shutdown drains
+	// it beside bgHoldNotices, bounded by the shutdown context.
+	bgWatchActNotices sync.WaitGroup
 
 	// bgCampaignBoardSweeps tracks the DETACHED campaign_started board sweep
 	// (#5266): the pending -> running edge moves the campaign's still-queued
@@ -1828,6 +1859,7 @@ func New(cfg Config) *Server {
 		// #4785: the read-only fan-in verify readiness hook that holds a
 		// decomposed parent's acceptance until the consolidated head settles.
 		cfg.Orchestrator.FanInVerify = s
+		cfg.Orchestrator.ChildPRRecovery = s.childPRRecovery
 		// #3389: completeRun's cancelled resolution (a PR closed without
 		// merge cancels the review stage, then the run) reaches the same
 		// dropped-retirement recorder the REST and budget cancel sinks call.
@@ -2035,6 +2067,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.bgUpkeepInflight.Wait()
 		s.bgBranchSweeps.Wait()
 		s.bgHoldNotices.Wait()
+		s.bgWatchActNotices.Wait()
 		s.bgCampaignBoardSweeps.Wait()
 		s.bgRefinementFiling.Wait()
 		s.bgSplitFiling.Wait()
@@ -2598,6 +2631,15 @@ type implementRoundState struct {
 	// nil/erroring ConcernRepo takes, so Known cannot stay true on the
 	// strength of the concern read alone while the verdict read is broken.
 	verdictsUnreadable bool
+	// startedSequence is the audit sequence of the round's started entry; 0
+	// when no round was dispatched.
+	startedSequence int64
+}
+
+// outstanding reports whether configured agent reviewers still owe the round a
+// terminal entry. A configured round that never started is outstanding (#1060).
+func (r implementRoundState) outstanding() bool {
+	return r.configured > 0 && (!r.started || r.terminal < r.configured)
 }
 
 // implementReviewRound reports the run's LATEST implement-review
@@ -2639,7 +2681,7 @@ func (s *Server) implementReviewRound(ctx context.Context, runRow *run.Run) impl
 		}
 	}
 
-	st := implementRoundState{started: true, ok: true}
+	st := implementRoundState{started: true, ok: true, startedSequence: latest.Sequence}
 	var startedPayload planreview.ReviewStartedPayload
 	if uerr := json.Unmarshal(latest.Payload, &startedPayload); uerr == nil {
 		st.configured = startedPayload.ConfiguredAgents

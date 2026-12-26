@@ -15,8 +15,8 @@ import (
 // fixupHeadWalkCategories are the audit categories the recorded fix-up head
 // walk reads after its seed: the recorded base merges (E89.6 / #4574) and the
 // operator vouches (#4856), of which only a server-verified fast-forward vouch
-// moves the head (isVerifiedVouchAdvance). The acceptance walk
-// (acceptanceBaseMergeRows) does not read the vouch category yet; #4874 adds it.
+// moves the head (isVerifiedVouchAdvance). Acceptance reads the same
+// categories, with a dispatch cutoff for verdicts (#4874).
 var fixupHeadWalkCategories = []string{CategoryBranchRebased, CategoryBranchReset, CategoryOperatorCommitVouched}
 
 // vouchAdvanceRow is the decoded slice of an operator_commit_vouched payload
@@ -32,10 +32,9 @@ type vouchAdvanceRow struct {
 }
 
 // isVerifiedVouchAdvance is the ONE predicate over a recorded vouch row that
-// makes it a head edge (#4856): the handler proved, against the forge, that
-// vouched_sha fast-forwards prior_head_sha and that every commit between them
-// is already run lineage, and stamped head_advance_verified true. Every other
-// vouch row is membership-only.
+// makes it a head edge (#4856). The handler stamps only the observed
+// prior_head_sha → vouched_sha pair. Both readers still require the walked
+// head to match that prior. Unstamped rows convey membership only.
 func isVerifiedVouchAdvance(p vouchAdvanceRow) bool {
 	return p.VouchedSHA != "" && p.PriorHeadSHA != "" && p.HeadAdvanceVerified != nil && *p.HeadAdvanceVerified
 }
@@ -87,10 +86,8 @@ func (s *Server) advanceFixupHeadThroughBaseMerges(ctx context.Context, runID, s
 // walkRecordedBaseMerges is the pure recorded base walk shared by the fix-up
 // seed (E89.6 / #4574) and the acceptance head (acceptanceHeadAsOf, #4874). rows
 // are the run's branch_rebased, branch_reset and operator_commit_vouched
-// entries (any other category is ignored; the acceptance resolvers deliver no
-// vouch rows until #4874 adds them); only those recorded AFTER the seed
-// (Sequence > seedSeq) take part, walked in AUDIT-SEQUENCE order whatever order
-// they are delivered in.
+// entries. Both readers apply only rows recorded AFTER the seed
+// (Sequence > seedSeq), in audit-sequence order regardless of delivery order.
 //
 //   - A branch_rebased row advances the head to its merge commit ONLY when it
 //     is a CLEAN advance under the shared ADR-112 predicate (isCleanAdvance:
@@ -133,17 +130,13 @@ func (s *Server) advanceFixupHeadThroughBaseMerges(ctx context.Context, runID, s
 //
 // A vouch is operator-authored and the handler records it for ANY well-formed
 // sha, so the row alone proves nothing. Only the handler's forge-verified stamp
-// (probeVouchHeadAdvance: the vouched commit is a fast-forward of the recorded
-// head, and every commit between them is already run lineage, counting only
-// run-reported pushes, recorded clean merges and EARLIER verified vouches)
-// makes it an edge. Commits are immutable and the audit chain is append-only,
-// so the stamp's ancestry and closure proof cannot go stale; a push after the
-// vouched tip still fails the runner's unchanged equality check, and a vouch
-// whose stamped prior is no longer the walked head (a newer seed, a rebase in
-// between) is skipped. Because no row ends the walk early, a vouch stamped
-// with the prior this walk resolved at probe time and appended after every
-// row the walk read is always reached: the response's recorded_head_advanced
-// never reports an advance the walk does not apply.
+// makes it an edge. probeVouchHeadAdvance requires a live fast-forward
+// with intermediates covered by the closure ledger or, for a consolidated
+// parent, positively proved on the independently established base (#5951).
+// The proof adds no base commits to the ledger and says nothing about edits
+// in the merge tree. A later push still faces the runner's tip check. A
+// changed seed or intervening rebase can leave the stamped prior unmatched,
+// and the walk never replays earlier rows to fill a missed edge.
 func walkRecordedBaseMerges(rows []*audit.Entry, seedSeq int64, seed string) string {
 	ordered := make([]*audit.Entry, 0, len(rows))
 	for _, e := range rows {

@@ -33,6 +33,20 @@ const (
 	allStopReleaseRule = "the human who engaged the stop, from the stop's own partition; " +
 		"or a captain-tier human (the sitting captain, or a human meeting the repository's " +
 		"strictest human gate predicate) in a partition the stop binds"
+	// allStopReleaseRuleWatch is the rule when a prose-visible stop was
+	// engaged by the officer of the watch (#6185): its owner is the watch
+	// seat of the engaging grant generation. It names no subject.
+	allStopReleaseRuleWatch = allStopReleaseRule + "; for a stop the officer of the watch engaged: " +
+		"the watch seat whose current grant generation engaged it, from the stop's own partition, " +
+		"in place of the human who engaged it"
+	// allStopReleaseRuleOwnerWithheld is the rule whenever a render withholds
+	// any stop's owner (renderIDsOnly, or a stop whose prose the caller may not
+	// read). It is the SAME text for a withheld human stop and a withheld
+	// watch stop, so it discloses no owner kind.
+	allStopReleaseRuleOwnerWithheld = "the owner who engaged the stop, from the stop's own partition " +
+		"(a human, or the watch seat whose current grant generation engaged it); " +
+		"or a captain-tier human (the sitting captain, or a human meeting the repository's " +
+		"strictest human gate predicate) in a partition the stop binds"
 	// allStopReleaseVerb is how a release is asked for.
 	allStopReleaseVerb = "fishhawk_all_stop action=release (POST /v0/all-stop/release) with the stop_id and an acknowledgment of its reason"
 )
@@ -113,9 +127,10 @@ type allStopStopPayload struct {
 	OwnerKind    string     `json:"owner_kind,omitempty"`
 }
 
-// allStopReleaseBy names who can release. OwnerSubjects lists ONLY the
-// owner subjects this render also shows as a stop's owner_subject, so a
-// render that withholds owner_subject carries no subject here either.
+// allStopReleaseBy names who can release (allStopReleaseByFor). OwnerSubjects
+// lists ONLY the owner subjects this render also shows as a stop's
+// owner_subject, so a render that withholds owner_subject carries no subject
+// here either.
 type allStopReleaseBy struct {
 	Rule          string   `json:"rule"`
 	Verb          string   `json:"verb"`
@@ -156,9 +171,44 @@ func allStopProseVisible(id Identity, stop allstop.Stop) bool {
 	return allstop.SamePartition(stop.Partition, callerPartition)
 }
 
+// allStopReleaseByFor is the caller-aware release_by of stops. The rule is
+// allStopReleaseRuleOwnerWithheld when idsOnly or when ANY stop's prose is
+// withheld from id; else allStopReleaseRuleWatch when any stop is
+// watch-owned; else allStopReleaseRule. owner_subjects lists only the owners
+// of prose-visible stops, deduplicated, in stop order. Because the withheld
+// text is chosen whenever any owner is withheld, whatever its kind, the rule
+// never discloses that a withheld stop is watch-owned; a prose-visible
+// human-only render keeps the human rule byte-identically.
+func allStopReleaseByFor(id Identity, stops []allstop.Stop, idsOnly bool) allStopReleaseBy {
+	rb := allStopReleaseBy{Rule: allStopReleaseRule, Verb: allStopReleaseVerb}
+	withheld, watch := false, false
+	seen := map[string]bool{}
+	for _, st := range stops {
+		if idsOnly || !allStopProseVisible(id, st) {
+			withheld = true
+			continue
+		}
+		if st.WatchOwned() {
+			watch = true
+		}
+		if st.OwnerSubject != "" && !seen[st.OwnerSubject] {
+			seen[st.OwnerSubject] = true
+			rb.OwnerSubjects = append(rb.OwnerSubjects, st.OwnerSubject)
+		}
+	}
+	switch {
+	case withheld:
+		rb.Rule = allStopReleaseRuleOwnerWithheld
+	case watch:
+		rb.Rule = allStopReleaseRuleWatch
+	}
+	return rb
+}
+
 // renderAllStopBlock is the one caller-aware render of the stops binding
 // repo. Free text never enters a message string; it is only ever a field of
-// this block, and only per allStopProseVisible.
+// this block, and only per allStopProseVisible. release_by is
+// allStopReleaseByFor over the same stops and the same visibility.
 func renderAllStopBlock(id Identity, repo string, stops []allstop.Stop, now time.Time, opts ...allStopRenderOption) *allStopBlock {
 	idsOnly := false
 	for _, o := range opts {
@@ -169,10 +219,9 @@ func renderAllStopBlock(id Identity, repo string, stops []allstop.Stop, now time
 	b := &allStopBlock{
 		Repo:      repo,
 		Stops:     make([]allStopStopPayload, 0, len(stops)),
-		ReleaseBy: allStopReleaseBy{Rule: allStopReleaseRule, Verb: allStopReleaseVerb},
+		ReleaseBy: allStopReleaseByFor(id, stops, idsOnly),
 		NextStep:  allStopNextStep,
 	}
-	seen := map[string]bool{}
 	for _, st := range stops {
 		p := allStopStopPayload{
 			StopID:    st.StopID,
@@ -182,10 +231,6 @@ func renderAllStopBlock(id Identity, repo string, stops []allstop.Stop, now time
 		}
 		if !idsOnly && allStopProseVisible(id, st) {
 			p.Reason, p.OwnerSubject, p.OwnerKind = st.Reason, st.OwnerSubject, st.OwnerKind
-			if st.OwnerSubject != "" && !seen[st.OwnerSubject] {
-				seen[st.OwnerSubject] = true
-				b.ReleaseBy.OwnerSubjects = append(b.ReleaseBy.OwnerSubjects, st.OwnerSubject)
-			}
 		}
 		b.Stops = append(b.Stops, p)
 	}

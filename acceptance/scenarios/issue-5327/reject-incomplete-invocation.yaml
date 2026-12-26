@@ -1,0 +1,14 @@
+id: scenario:issue-5327/reject-incomplete-invocation
+statement: With no database configured, fishhawkd repo backfill exits 2 with stderr naming --db or FISHHAWKD_DATABASE_URL and no stdout report. An unknown repo verb also exits 2 with repo usage.
+verify_hint: CLI stderr, empty stdout and exit code on the disposable preview decide both cases.
+steps: Use the absolute path B of the fishhawkd executable listening on localhost:8090. Run env -i "$B" repo backfill then env -i "$B" repo unknown with separate stdout and stderr captures and record each exit status.
+assertions:
+    expected: Both exit 2 with empty stdout. Missing DB names --db or FISHHAWKD_DATABASE_URL. Unknown verb prints repo usage.
+    observed_at_record: 'repo backfill exited 2, stdout 0 bytes. fishhawkd repo: --db or FISHHAWKD_DATABASE_URL is required Usage: fishhawkd repo backfill [--db <url>] [--apply] Preview repository identity links by default. --db overrides FISHHAWKD_DATABASE_URL. repo unknown exited 2, stdout 0 bytes. Usage: fishhawkd repo backfill [--db <url>] [--apply] Preview repository identity links by default. --db overrides FISHHAWKD_DATABASE_URL.'
+    repro_handle: Use the absolute path B of the fishhawkd executable listening on localhost:8090. Run env -i "$B" repo backfill then env -i "$B" repo unknown with separate stdout and stderr captures and record each exit status.
+origin:
+    issue: 5327
+    pr: 6381
+    run_id: 132f848f-9dbc-4d25-945a-39ac9d6f50af
+    head_sha: 83309ead99b1fa24bbb7faf41bbe85025bdeee5b
+    recorded_at: 2026-12-14T15:30:18Z

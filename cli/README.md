@@ -113,7 +113,11 @@ A worked example of this flow, run against Fishhawk's own development audit log
 and published with provenance + verification instructions, lives at
 [`docs/compliance/`](../docs/compliance/) (E9.6 / #1609).
 
-`run retry` takes a **stage** id, not a run id — retry is stage-scoped per the state machine. Pick the failed stage from `fishhawk run status <run-id> --output json` (`.stages[].id`).
+`run retry` takes the **stage** id from `fishhawk run status <run-id> --output json` (`.stages[].id`).
+An operator can also reopen a succeeded acceptance stage if its verdict is
+missing, a later verdict did not ship, or the audit history establishes a
+different head to validate. The stage's own post-verdict scenario reports
+alone leave the retry ineligible.
 
 `run start --upstream-run-id UUID` names the upstream `feature_change` run whose `ci_green` / `review_merged` a standalone deploy-only `release` run's `required_upstream` pre-flight gate evaluates (E23.11 / #1417). Distinct from `parent_run_id` — a deploy-gate safety reference, not a lineage link. The value is validated locally as a well-formed UUID before the round-trip; a malformed value exits with usage error without calling the backend.
 

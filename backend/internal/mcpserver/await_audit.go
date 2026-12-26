@@ -53,6 +53,7 @@ type AwaitAuditInput struct {
 
 // AwaitAuditOutput is the fishhawk_await_audit response. Status is one of:
 //
+//   - "amendment_pending" — decide on the filing run, then resume at the same cursor.
 //   - "found"        — an entry with the requested category and sequence >
 //     since_sequence landed; Entry carries it.
 //   - "timeout"      — nothing landed within the window. LatestSequence is
@@ -63,7 +64,8 @@ type AwaitAuditInput struct {
 //     a final since-anchored read found nothing, so the entry will most
 //     likely never land. Do not re-arm blindly.
 type AwaitAuditOutput struct {
-	Status string `json:"status" jsonschema:"one of found, timeout, run_terminal"`
+	amendmentOutput
+	Status string `json:"status" jsonschema:"one of found, timeout, run_terminal, amendment_pending"`
 	// Entry is the matched audit entry, present only on status=found.
 	Entry *AuditEntry `json:"entry,omitempty" jsonschema:"the matched audit entry; present only on status=found"`
 	// LatestSequence is always set: the matched entry's sequence on
@@ -71,7 +73,7 @@ type AwaitAuditOutput struct {
 	// (== since_sequence when nothing landed) — the gapless re-arm anchor.
 	LatestSequence      int64   `json:"latest_sequence" jsonschema:"the matched entry's sequence on found; otherwise the gapless re-arm anchor (== since_sequence when nothing landed). Re-call with since_sequence set to this value to resume the wait with no gap"`
 	WaitedSeconds       float64 `json:"waited_seconds" jsonschema:"elapsed wall time spent waiting"`
-	Message             string  `json:"message,omitempty" jsonschema:"actionable explanation on the timeout / run_terminal statuses"`
+	Message             string  `json:"message,omitempty" jsonschema:"actionable explanation on timeout, run_terminal or amendment_pending"`
 	PollIntervalSeconds int     `json:"poll_interval_seconds,omitempty" jsonschema:"server-suggested cadence (seconds) for switching to fishhawk_get_run_status polling; present only on the timeout status"`
 	// Heartbeat reports whether the CLIENT supplied a progressToken and a
 	// per-tick keep-alive was therefore emitted (#2490). A false value is the
@@ -86,8 +88,8 @@ type AwaitAuditOutput struct {
 
 // registerAwaitAudit wires the fishhawk_await_audit tool (#962): the
 // sequence-anchored await primitive underlying the category-specific
-// waits. Read-only per ADR-021 — it only polls the per-run audit
-// endpoint, server-side, on an injectable interval.
+// waits. Read-only per ADR-021 — the primary audit poll runs independently
+// of advisory amendment discovery.
 func registerAwaitAudit(srv *mcp.Server, resolver *runResolver) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "fishhawk_await_audit",
@@ -104,6 +106,11 @@ sequence — pass that as since_sequence and a stale pre-fix-up verdict
 can never satisfy the wait (the #894 class of stale-read race).
 
 Statuses:
+  - "amendment_pending" — before a match, a scope request on this run,
+                     its campaign or a visible workspace run can interrupt.
+                     Use fishhawk_decide_scope_amendment on the filing run
+                     (pending_amendment_run_id), then re-arm at the same
+                     since_sequence. A partial scan can miss requests.
   - "found"        — Entry carries the matched audit entry;
                      latest_sequence is its sequence.
   - "timeout"      — nothing landed within the window. Gapless re-arm:
@@ -121,7 +128,8 @@ Statuses:
                      implement_reviewed) whose review is still in flight
                      keeps polling instead — the verdict is recorded with
                      no run-state guard, so it WILL land despite the
-                     terminal run.
+                     terminal run. A failed final audit or in-flight read
+                     keeps polling until a result, amendment or timeout.
 
 Inputs:
   - run_id          (required) — Fishhawk run UUID.
@@ -216,23 +224,36 @@ func (r *runResolver) awaitAudit(ctx context.Context, req *mcp.CallToolRequest, 
 	capSeconds := effectiveAwaitCap(heartbeat, in.LongWait)
 	timeout := clampAwaitTimeoutHeartbeat(in.TimeoutSeconds, heartbeat, in.LongWait)
 	start := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, start.Add(time.Duration(timeout)*time.Second))
+	probe := amendmentProbe{r: r, anchor: runID}
+	defer func() {
+		cancel()
+		probe.wg.Wait()
+	}()
 
-	// Fast path: an entry may already exist. The endpoint is
-	// sequence-ascending and the anchor filter applies before pagination,
-	// so the first entry past the anchor is the answer — and across
-	// categories the OR-resolution returns the lowest-sequence hit.
-	entry, err := r.nextAuditEntry(ctx, runID, cats, in.SinceSequence, in.AllowUnknown)
+	primary := func(ctx context.Context) (AwaitAuditOutput, bool, error) {
+		entry, err := r.nextAuditEntry(ctx, runID, cats, in.SinceSequence, in.AllowUnknown)
+		if err != nil {
+			return AwaitAuditOutput{}, false, err
+		}
+		if entry != nil {
+			return awaitAuditFoundOutput(entry, in, cats, start, heartbeat, capSeconds), true, nil
+		}
+		out, done := r.awaitAuditRunTerminalBackstop(ctx, runID, in, cats, start, heartbeat, capSeconds)
+		return out, done, nil
+	}
+	timedOut := func() AwaitAuditOutput {
+		return awaitAuditTimeoutOutput(in, cats, timeout, start, heartbeat, capSeconds)
+	}
+
+	out, done, err := primary(ctx)
+	if waitExpired(ctx) {
+		return nil, timedOut(), nil
+	}
 	if err != nil {
 		return nil, AwaitAuditOutput{}, fmt.Errorf("list audit: %w", err)
 	}
-	if entry != nil {
-		return nil, awaitAuditFoundOutput(entry, in, cats, start, heartbeat, capSeconds), nil
-	}
-
-	// Nothing yet: check the run-terminal backstop once before the loop
-	// so a run that is already terminal at call time resolves without a
-	// poll tick (ADR-036 — the wait never strands past a dead run).
-	if out, done := r.awaitAuditRunTerminalBackstop(ctx, runID, in, cats, start, heartbeat, capSeconds); done {
+	if done {
 		return nil, out, nil
 	}
 
@@ -240,23 +261,48 @@ func (r *runResolver) awaitAudit(ctx context.Context, req *mcp.CallToolRequest, 
 	if interval <= 0 {
 		interval = defaultReviewPollInterval
 	}
-	pollCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-	defer cancel()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-
+	amendmentRelease := probe.start
+	var ready <-chan *amendmentHit
+	ready = amendmentRelease(ctx)
+	pollCtx := ctx
 	var progress float64
-	for {
+	for !waitExpired(pollCtx) {
 		select {
 		case <-pollCtx.Done():
-			return nil, awaitAuditTimeoutOutput(in, cats, timeout, start, heartbeat, capSeconds), nil
+			return nil, timedOut(), nil
+		case hit := <-ready:
+			ready = nil
+			if hit == nil || waitExpired(pollCtx) {
+				continue
+			}
+			// A conclusive primary read wins. Failure or expiry of this extra
+			// check alone must not erase a confirmed filing.
+			child, stop := awaitChild(pollCtx, defaultReviewPollInterval, 2)
+			out, done, err := primary(child)
+			confirmed := err == nil && done && !waitExpired(child)
+			stop()
+			if waitExpired(pollCtx) {
+				return nil, timedOut(), nil
+			}
+			if confirmed {
+				return nil, out, nil
+			}
+			fields, msg := hit.output(fmt.Sprintf("The audit wait for %s on run %s since_sequence %d", categoriesDisplay(cats), runID, in.SinceSequence), runID)
+			return nil, AwaitAuditOutput{
+				amendmentOutput:   fields,
+				Status:            "amendment_pending",
+				LatestSequence:    in.SinceSequence,
+				Message:           msg,
+				WaitedSeconds:     time.Since(start).Seconds(),
+				Heartbeat:         heartbeat,
+				TimeoutCapSeconds: capSeconds,
+			}, nil
 		case <-ticker.C:
-			// Best-effort progress heartbeat once per tick (opt-in): keeps a
-			// long wait from being aborted by the client's idle timeout. Emitted
-			// only when the caller supplied a progressToken AND the request
-			// carries a live session. A failed notify is SWALLOWED — the await is
-			// authoritative, the heartbeat advisory; a notify error must never
-			// terminate or fail the wait.
+			if waitExpired(pollCtx) {
+				return nil, timedOut(), nil
+			}
 			if progToken != nil && req != nil && req.Session != nil {
 				progress++
 				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
@@ -265,24 +311,22 @@ func (r *runResolver) awaitAudit(ctx context.Context, req *mcp.CallToolRequest, 
 					Message:       awaitAuditProgressMessage(cats, in.SinceSequence, time.Since(start)),
 				})
 			}
-			entry, err := r.nextAuditEntry(pollCtx, runID, cats, in.SinceSequence, in.AllowUnknown)
+			out, done, err := primary(pollCtx)
+			if waitExpired(pollCtx) {
+				return nil, timedOut(), nil
+			}
 			if err != nil {
-				// A deadline hit mid-poll cancels the in-flight request;
-				// that is a timeout, not a transport failure — return
-				// the gapless re-arm point rather than an error.
-				if pollCtx.Err() != nil {
-					return nil, awaitAuditTimeoutOutput(in, cats, timeout, start, heartbeat, capSeconds), nil
-				}
 				return nil, AwaitAuditOutput{}, fmt.Errorf("poll audit: %w", err)
 			}
-			if entry != nil {
-				return nil, awaitAuditFoundOutput(entry, in, cats, start, heartbeat, capSeconds), nil
-			}
-			if out, done := r.awaitAuditRunTerminalBackstop(pollCtx, runID, in, cats, start, heartbeat, capSeconds); done {
+			if done {
 				return nil, out, nil
+			}
+			if ready == nil {
+				ready = amendmentRelease(pollCtx)
 			}
 		}
 	}
+	return nil, timedOut(), nil
 }
 
 // requestedCategories is the deduplicated, trimmed union of the singular
@@ -359,8 +403,8 @@ func (r *runResolver) nextAuditEntry(ctx context.Context, runID uuid.UUID, cats 
 // read before resolving — some categories (e.g. run-completion entries)
 // land at or just after the terminal transition, and that read must win
 // over the backstop. Returns (output, true) to resolve the wait; (zero,
-// false) to keep polling. Best-effort — a GetRun error or a non-terminal
-// run leaves the normal poll/timeout path in charge.
+// false) to keep polling. An inconclusive GetRun, final audit or review read
+// leaves the wait polling until a result, amendment or the original deadline.
 func (r *runResolver) awaitAuditRunTerminalBackstop(ctx context.Context, runID uuid.UUID, in AwaitAuditInput, cats []string, start time.Time, heartbeat bool, capSeconds int) (AwaitAuditOutput, bool) {
 	runRow, err := r.api.GetRun(ctx, runID)
 	if err != nil || runRow == nil {
@@ -372,7 +416,10 @@ func (r *runResolver) awaitAuditRunTerminalBackstop(ctx context.Context, runID u
 	// Final read: an entry that landed at/after the terminal transition
 	// still resolves as found.
 	entry, err := r.nextAuditEntry(ctx, runID, cats, in.SinceSequence, in.AllowUnknown)
-	if err == nil && entry != nil {
+	if err != nil || waitExpired(ctx) {
+		return AwaitAuditOutput{}, false
+	}
+	if entry != nil {
 		return awaitAuditFoundOutput(entry, in, cats, start, heartbeat, capSeconds), true
 	}
 	// In-flight-review-aware (#1915): if the wait is on a review-verdict
@@ -380,10 +427,8 @@ func (r *runResolver) awaitAuditRunTerminalBackstop(ctx context.Context, runID u
 	// flight, the verdict WILL land — the server records it with no run-state
 	// guard, so the terminal run flip is derived bookkeeping, not a review
 	// gate. Keep polling to the bounded timeout instead of resolving
-	// run_terminal. EVERY non-review category keeps today's byte-identical
-	// early resolve, so the shared drive_run.go / next_actions.go callers are
-	// unaffected for non-review waits.
-	if r.reviewCategoryInFlight(ctx, runID, cats) {
+	// run_terminal.
+	if pending, err := r.reviewCategoryInFlight(ctx, runID, cats); err != nil || pending {
 		return AwaitAuditOutput{}, false
 	}
 	return AwaitAuditOutput{
@@ -420,20 +465,24 @@ func reviewStageForCategory(category string) (string, bool) {
 // fewer than the configured verdicts landed). This is the #1915 signal that a
 // terminal-run wait on a review verdict must keep polling rather than resolve
 // run_terminal, because the verdict is recorded server-side with no run-state
-// guard and WILL land. Best-effort: a query error reports not-in-flight, so a
-// transient failure falls back to today's terminal resolve rather than spinning.
-func (r *runResolver) reviewCategoryInFlight(ctx context.Context, runID uuid.UUID, cats []string) bool {
+// guard and WILL land.
+// A failed lookup cannot establish absence. Keep polling to the deadline
+// unless a primary result or confirmed amendment resolves the wait.
+func (r *runResolver) reviewCategoryInFlight(ctx context.Context, runID uuid.UUID, cats []string) (bool, error) {
 	for _, c := range cats {
 		stage, ok := reviewStageForCategory(c)
 		if !ok {
 			continue
 		}
 		st, err := r.reviewStatusFor(ctx, runID, stage)
-		if err == nil && st != nil && st.Status == "pending" {
-			return true
+		if err != nil {
+			return false, err
+		}
+		if st.Status == "pending" {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // awaitAuditFoundOutput builds the resolved response for a matched entry.
