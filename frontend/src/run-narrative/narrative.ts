@@ -152,6 +152,7 @@ export interface ReviewVerdictRow {
   stageKind: GateViewStageKind;
   reviewerKind: string;
   reviewerModel: string;
+  persona?: string;
   authority: string;
   verdict: string;
   concerns: ReviewConcern[];
@@ -186,6 +187,7 @@ export function decodeReviewVerdict(entry: AuditEntry): ReviewVerdictRow | null 
     stageKind,
     reviewerKind: str(p.reviewer_kind) ?? '',
     reviewerModel: str(p.reviewer_model) ?? '',
+    persona: nonEmpty(p.persona),
     authority: str(p.authority) ?? '',
     verdict: p.verdict,
     concerns,
@@ -345,10 +347,12 @@ export interface PolicyDiffEntry {
 
 /**
  * Decode a policy_evaluated payload's `diff` (backend/internal/policy
- * EvaluationPayload.Diff). null when the payload has no readable diff array.
+ * EvaluationPayload.Diff). null when the payload has no readable diff array, or
+ * when the check was skipped: its empty diff means unread, not unchanged.
  */
 export function decodePolicyDiff(payload: unknown): PolicyDiffEntry[] | null {
   if (!isRecord(payload) || !Array.isArray(payload.diff)) return null;
+  if (nonEmpty(payload.skip_reason) !== undefined) return null;
   const out: PolicyDiffEntry[] = [];
   for (const d of payload.diff) {
     if (!isRecord(d) || typeof d.path !== 'string') return null;
@@ -423,8 +427,12 @@ export interface AcceptanceTallies {
 
 export interface AcceptanceOutcome {
   verdict: string;
+  sequence: number;
+  /** Replayed scenarios that failed. The tallies count only the plan's checks. */
+  failedScenarios: string[];
   failureMode?: string;
-  artifactId: string;
+  /** Absent when Fishhawk skipped the run because nothing could be checked. */
+  artifactId?: string;
   contentHash: string;
   stageId: string | null;
   tallies: AcceptanceTallies;
@@ -434,12 +442,15 @@ export interface AcceptanceOutcome {
 export function decodeAcceptanceOutcome(entry: AuditEntry): AcceptanceOutcome | null {
   if (entry.category !== 'acceptance_outcome_recorded') return null;
   const p = entry.payload;
-  if (!isRecord(p) || typeof p.verdict !== 'string' || typeof p.artifact_id !== 'string') {
-    return null;
-  }
+  if (!isRecord(p) || typeof p.verdict !== 'string') return null;
+  const artifactId = nonEmpty(p.artifact_id);
+  if (artifactId === undefined && p.verdict !== 'not_validated') return null;
   const out: AcceptanceOutcome = {
     verdict: p.verdict,
-    artifactId: p.artifact_id,
+    sequence: entry.sequence,
+    failedScenarios: Array.isArray(p.failed_scenario_ids)
+      ? p.failed_scenario_ids.filter((id): id is string => typeof id === 'string')
+      : [],
     contentHash: str(p.content_hash) ?? '',
     stageId: entry.stage_id ?? str(p.stage_id) ?? null,
     tallies: {
@@ -450,6 +461,7 @@ export function decodeAcceptanceOutcome(entry: AuditEntry): AcceptanceOutcome | 
       total: num(p.criteria_total) ?? 0,
     },
   };
+  if (artifactId !== undefined) out.artifactId = artifactId;
   const failureMode = nonEmpty(p.failure_mode);
   if (failureMode !== undefined) out.failureMode = failureMode;
   return out;

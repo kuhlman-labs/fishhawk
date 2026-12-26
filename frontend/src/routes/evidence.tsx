@@ -15,7 +15,12 @@ import { StateText } from '@/components/ui/state-text';
 import { OutLink, TextLink } from '@/components/ui/text-link';
 import type { StateLabel } from '@/lib/state-labels';
 import { countWord, countWordCap, shortTime, workName } from '@/lib/words';
-import type { AcceptanceRow, AcceptanceRowStatus, ApprovalRow } from '@/run-narrative/narrative';
+import type {
+  AcceptanceOutcome,
+  AcceptanceRow,
+  AcceptanceRowStatus,
+  ApprovalRow,
+} from '@/run-narrative/narrative';
 import {
   loadRunNarrative,
   type AcceptanceModel,
@@ -25,11 +30,12 @@ import {
   type SectionState,
   type VerdictsModel,
 } from '@/run-narrative/use-run-narrative';
+import { acceptanceSentence } from '@/work/acceptance-result';
 import { FileList } from '@/work/file-list';
 import { findingState, findingsOf, type Finding } from '@/work/findings';
 import { entryPath, stagePath, workPath } from '@/work/paths';
 import { Rules } from '@/work/rules';
-import { newestStages, stageName } from '@/work/steps';
+import { inOrder, lastOfType, stageName } from '@/work/steps';
 
 /** Everything behind the decisions on one piece of work, worst news first. */
 export function Evidence() {
@@ -47,9 +53,9 @@ function LoadedEvidence({ runId }: { runId: string }) {
 
 function EvidencePage({ narrative }: { narrative: RunNarrative }) {
   const { run, stages, sections } = narrative;
-  const newest = stages && newestStages(stages);
-  const buildStage = newest?.find((s) => s.type === 'implement');
-  const planStage = newest?.find((s) => s.type === 'plan');
+  const steps = stages && inOrder(stages);
+  const buildStage = steps && lastOfType(steps, 'implement');
+  const planStage = steps && lastOfType(steps, 'plan');
   const plan = sections.plan.model;
   return (
     <Page>
@@ -86,13 +92,13 @@ function EvidencePage({ narrative }: { narrative: RunNarrative }) {
 
       <section>
         <SectionTitle>What the agents did</SectionTitle>
-        {newest === null ? (
+        {steps === null ? (
           <Notice tone="warning">The steps didn&apos;t load. Reload the page to try again.</Notice>
-        ) : newest.length === 0 ? (
+        ) : steps.length === 0 ? (
           <p>No steps yet.</p>
         ) : (
           <ol>
-            {newest.map((stage) => (
+            {steps.map((stage) => (
               <Row
                 key={stage.id}
                 to={stagePath(run.id, stage.id)}
@@ -162,6 +168,7 @@ function Findings({ section, runId }: { section: SectionState<VerdictsModel>; ru
                 .filter((v) => v.stageKind === about)
                 .map((v) => ({
                   reviewer_model: v.reviewerModel,
+                  persona: v.persona,
                   verdict: v.verdict,
                   concern_count: v.concerns.length,
                 })),
@@ -173,7 +180,7 @@ function Findings({ section, runId }: { section: SectionState<VerdictsModel>; ru
                     {about === 'plan' ? 'Latest on the plan' : 'Latest on the change'}
                   </h3>
                   {latest.map((v) => (
-                    <p key={v.reviewer_model}>{verdictText(v)}</p>
+                    <p key={`${v.reviewer_model} ${v.persona}`}>{verdictText(v)}</p>
                   ))}
                 </div>
               )
@@ -236,12 +243,17 @@ function FindingList({ findings, runId }: { findings: Finding[]; runId: string }
 
 function Files({ narrative }: { narrative: RunNarrative }) {
   const { model, notes } = narrative.sections.diff;
+  const noPlan = notes.some((n) => n.read === 'plan artifact' && n.kind === 'absent');
   return (
     <Part id="files" title="Files" notes={notes}>
       {model && model.staged === null && <p>The changed files aren&apos;t known yet.</p>}
       {model?.staged && model.declared === null && (
         <>
-          <p>There is no plan to compare these with.</p>
+          <p>
+            {noPlan
+              ? 'There is no plan to compare these with.'
+              : "The plan couldn't be read, so these aren't compared with it."}
+          </p>
           <FileList files={model.staged.map((path) => ({ path }))} />
         </>
       )}
@@ -286,15 +298,24 @@ function Tests({ section }: { section: SectionState<AcceptanceModel> }) {
   const rows = [...(model?.rows ?? [])].sort(
     (a, b) => TEST_ORDER.indexOf(a.status) - TEST_ORDER.indexOf(b.status),
   );
-  const tallies = model?.outcome?.tallies;
+  const outcome = model?.outcome;
+  const tallies = outcome?.tallies;
   return (
     <Part id="tests" title="Tests" notes={section.notes}>
-      {model && !model.outcome && <p>The acceptance checks have no result yet.</p>}
+      {model && !model.outcome && <p>The acceptance checks have no result.</p>}
+      {model?.earlier && (
+        <Notice tone="warning">
+          {model.earlier === 'running_again'
+            ? 'The acceptance checks are running again. This is from an earlier round:'
+            : 'The acceptance checks ran again, but no result arrived. This is from an earlier round:'}
+        </Notice>
+      )}
+      {outcome && <Verdict outcome={outcome} />}
       {tallies && (
         <p>
           {tallies.total === 0
-            ? 'The acceptance checks finished, but nothing was checked.'
-            : `${countWordCap(tallies.passed)} of ${countWord(tallies.total)} acceptance checks passed.`}
+            ? "None of the plan's checks ran."
+            : `${countWordCap(tallies.passed)} of the plan's ${countWord(tallies.total)} checks passed.`}
           {tallies.failed > 0 && ` ${countWordCap(tallies.failed)} failed.`}
           {tallies.undecidable > 0 && ` ${countWordCap(tallies.undecidable)} couldn't be decided.`}
           {tallies.skipped > 0 && ` ${countWordCap(tallies.skipped)} skipped.`}
@@ -308,6 +329,30 @@ function Tests({ section }: { section: SectionState<AcceptanceModel> }) {
         </ul>
       )}
     </Part>
+  );
+}
+
+function Verdict({ outcome }: { outcome: AcceptanceOutcome }) {
+  const { verdict, failedScenarios } = outcome;
+  if (verdict === 'passed') return <p>The acceptance checks passed.</p>;
+  if (verdict !== 'failed') {
+    return (
+      <Notice tone="warning">
+        {verdict === 'undecidable' || verdict === 'not_validated'
+          ? acceptanceSentence(verdict)
+          : `The acceptance checks ended with a result this page doesn't know: "${verdict}".`}
+      </Notice>
+    );
+  }
+  return (
+    <Notice tone="failed">
+      The acceptance checks failed.
+      {failedScenarios.length > 0 && (
+        <span className="mt-1 block break-words">
+          Failed when repeating earlier checks: {failedScenarios.join(', ')}
+        </span>
+      )}
+    </Notice>
   );
 }
 

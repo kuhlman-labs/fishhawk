@@ -1,18 +1,34 @@
 import { describe, expect, it } from 'vitest';
-import type { CampaignItemAwaitingHostDispatcher, Stage } from '@/api/types';
+import type { CampaignItemAwaitingHostDispatcher, Run, Stage } from '@/api/types';
 import { starterProblem } from './campaign-item';
-import { failureSentence, stepsOf } from './steps';
+import type { AcceptanceResult } from './acceptance-result';
+import { failureSentence, progressSentence, stepsOf } from './steps';
 
 const stage = (type: string, state: string, sequence = 1, over = {}) =>
   ({ id: `${type}${sequence}`, type, state, sequence, failure_category: null, ...over }) as Stage;
-const words = (stages: Stage[]) =>
-  stepsOf(stages, 'not_merged').map((s) => `${s.name}: ${s.state.label}`);
+const words = (stages: Stage[], acceptance: AcceptanceResult = 'passed') =>
+  stepsOf(stages, 'not_merged', () => acceptance).map((s) => `${s.name}: ${s.state.label}`);
 
 describe('stepsOf', () => {
-  it('lets the newest attempt speak for a step', () => {
-    expect(words([stage('plan', 'succeeded', 2), stage('plan', 'failed', 1)])).toEqual([
-      'Plan: Done',
+  it('never hides a failed deploy behind a later one', () => {
+    expect(words([stage('deploy', 'pending', 2), stage('deploy', 'failed', 1)])).toEqual([
+      'Deploy 1 of 2: Failed',
+      'Deploy 2 of 2: Not started',
     ]);
+  });
+
+  it.each([
+    ['failed', 'Failed'],
+    ['accepted', 'Failed, then accepted'],
+    ['undecidable', "Couldn't tell"],
+    ['not_validated', 'Nothing checked'],
+    ['skipped', 'Done'],
+    ['none', 'No result'],
+    ['unknown', 'Unknown result'],
+    ['passed', 'Done'],
+  ] as const)('reads finished acceptance checks that ended as %s', (result, label) => {
+    const stages = [stage('review', 'succeeded', 1), stage('acceptance', 'succeeded', 2)];
+    expect(words(stages, result)).toEqual([`Check: ${label}`]);
   });
 
   it.each([
@@ -37,6 +53,26 @@ describe('stepsOf', () => {
     expect(failureSentence(stage('plan', 'failed'))).toBe(
       'Planning failed. Fishhawk has no category for the cause.',
     );
+  });
+});
+
+describe('progressSentence', () => {
+  const sentence = (acceptance: AcceptanceResult, state = 'succeeded') =>
+    progressSentence(
+      { state: 'running' } as Run,
+      stepsOf(
+        [stage('implement', 'succeeded', 1), stage('acceptance', state, 2)],
+        'not_merged',
+        () => acceptance,
+      ),
+      'not_merged',
+    );
+
+  it('moves on from checks that are over, but not from failed ones', () => {
+    expect(sentence('skipped')).toBe('Merge: not merged.');
+    expect(sentence('not_validated')).toBe('Merge: not merged.');
+    expect(sentence('failed')).toBe('Check: failed.');
+    expect(sentence('passed', 'pending')).toBe('Check: not started.');
   });
 });
 

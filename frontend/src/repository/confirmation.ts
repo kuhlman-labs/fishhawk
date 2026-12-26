@@ -70,7 +70,7 @@ export function statusSentence(status: DelegationWorkflowStatus | undefined): st
       return 'There has never been a captain here, so nobody has confirmed these limits.';
     case 'unconfirmed':
       if (status.reason === 'handover') {
-        return 'The captain changed, and the new one has not confirmed these limits.';
+        return 'Nobody has confirmed these limits since the captain last changed.';
       }
       if (status.reason === 'hash_stale') return 'These limits changed after they were confirmed.';
       return 'The captain has not confirmed these limits.';

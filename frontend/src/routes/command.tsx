@@ -99,7 +99,7 @@ function Command({
   const relinquish = () =>
     send(
       () => api.captainRelinquish(repo),
-      () => returnTo(path, `Stepped down. Nobody is captain of ${repo} now. ${LAPSED}`),
+      () => returnTo(path, `Stepped down. Nobody is captain of ${repo} now.`),
     );
   const makeOffer = () => {
     const to = successor.trim();

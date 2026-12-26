@@ -9,6 +9,19 @@ export interface Live<T> {
   error: Error | null;
 }
 
+const TIMEOUT_MS = 20_000;
+
+/** Fails when nothing arrives in time, so a request that hangs can't stop the checks. */
+function inTime<T>(answer: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('Fishhawk took too long to answer.')),
+      TIMEOUT_MS,
+    );
+    void answer.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
 /*
  * Reads now and then every `intervalMs` while the tab is visible, and again
  * when it becomes visible. A failed check keeps the last answer and says so
@@ -27,7 +40,7 @@ export function useLive<T>(fetcher: () => Promise<T>, intervalMs: number): Live<
     if (busy.current) return;
     busy.current = true;
     try {
-      const data = await latest.current();
+      const data = await inTime(latest.current());
       if (mounted.current) setLive({ data, checkedAt: new Date(), error: null });
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));

@@ -12,11 +12,12 @@ import { StateText } from '@/components/ui/state-text';
 import { OutLink, TextLink } from '@/components/ui/text-link';
 import { shortTime, workName } from '@/lib/words';
 import { ENTRY_QUERY_PARAM, parseEntryParam } from '@/run-narrative/narrative';
+import { acceptanceSentence } from '@/work/acceptance-result';
 import { Attempts } from '@/work/attempts';
 import { History } from '@/work/history';
 import { loadWork } from '@/work/load-work';
 import { entryPath, evidencePath, stagePath, workPath } from '@/work/paths';
-import { failureSentence, newestStages, progressSentence, stepsOf } from '@/work/steps';
+import { failureSentence, inOrder, progressSentence, stepsOf } from '@/work/steps';
 import { Waiting } from '@/work/waiting';
 
 const CHECK_EVERY_MS = 30_000;
@@ -38,9 +39,18 @@ function LiveWork({ runId }: { runId: string }) {
     return error ? <FailedPage what="this work" error={error} /> : <LoadingPage what="this work" />;
   }
 
-  const { run, stages, merge } = data;
-  const steps = stages && stepsOf(stages, merge);
-  const failed = stages ? newestStages(stages).filter((s) => s.state === 'failed') : [];
+  const { run, stages, merge, acceptance } = data;
+  const steps = stages && stepsOf(stages, merge, acceptance);
+  const failed = stages ? inOrder(stages).filter((s) => s.state === 'failed') : [];
+  // While the checks run again, an earlier failure is no longer where things stand.
+  const checksFailed = stages
+    ? stages.some(
+        (s) =>
+          (s.type as string) === 'acceptance' &&
+          s.state === 'succeeded' &&
+          acceptance(s.id) === 'failed',
+      )
+    : acceptance() === 'failed';
   const name = workName(run);
 
   return (
@@ -48,7 +58,7 @@ function LiveWork({ runId }: { runId: string }) {
       <header className="space-y-3">
         <BackLink to="/">Now</BackLink>
         <PageTitle>{name}</PageTitle>
-        {failed.length === 0 && <p>{progressSentence(run, steps, merge)}</p>}
+        {failed.length === 0 && !checksFailed && <p>{progressSentence(run, steps, merge)}</p>}
         <p className="text-small text-muted">
           {run.repo}, started {shortTime(run.created_at)}
         </p>
@@ -71,6 +81,13 @@ function LiveWork({ runId }: { runId: string }) {
         </Notice>
       ))}
 
+      {checksFailed && (
+        <Notice tone="failed">
+          {acceptanceSentence('failed')}{' '}
+          <TextLink to={`${evidencePath(run.id)}#tests`}>See which ones</TextLink>
+        </Notice>
+      )}
+
       <Waiting items={data.decisions} complete={data.decisionsComplete} />
 
       <section>
@@ -85,7 +102,7 @@ function LiveWork({ runId }: { runId: string }) {
           <ol>
             {steps.map((step) => (
               <Row
-                key={step.name}
+                key={step.stage?.id ?? step.name}
                 to={step.stage && stagePath(run.id, step.stage.id)}
                 name={step.name}
                 end={<StateText state={step.state} />}

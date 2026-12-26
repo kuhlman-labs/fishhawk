@@ -46,11 +46,16 @@ function Lists() {
   const latest = decisions.data;
   const known = new Set(shown?.items.map((i) => i.id));
   const added = shown && latest ? latest.items.filter((i) => !known.has(i.id)).length : 0;
-  const changed = !!shown && !!latest && (added > 0 || latest.items.length !== shown.items.length);
+  // An empty list holds nothing to keep in place, so it never hides new decisions.
+  const changed =
+    !!shown?.items.length &&
+    !!latest?.items.length &&
+    (added > 0 || latest.items.length !== shown.items.length);
   const list = changed ? shown : latest;
   if (!changed && latest !== shown) setShown(latest);
 
-  const count = list?.items.length ?? 0;
+  // What the page claims comes from the newest answer, even while the rows wait.
+  const count = latest?.items.length ?? 0;
   useEffect(() => {
     document.title = count > 0 ? `(${count}) Fishhawk` : 'Fishhawk';
     return () => {
@@ -58,7 +63,7 @@ function Lists() {
     };
   }, [count]);
 
-  if (!list) {
+  if (!list || !latest) {
     return decisions.error ? (
       <>
         <PageTitle>Couldn&apos;t check what needs you</PageTitle>
@@ -73,7 +78,7 @@ function Lists() {
     );
   }
 
-  const partial = incomplete(list);
+  const partial = incomplete(latest);
   const offline = decisions.error !== null;
   const at = decisions.checkedAt ? shortTime(decisions.checkedAt) : 'an unknown time';
 
@@ -201,6 +206,7 @@ function WorkSections({
   const complete = current && !failed && !incomplete(work);
   const total = needing.size + moving.length + work.shipped.length;
   const shipped = work.shipped.length;
+  const shippedUnknown = work.degraded.some((d) => d.reason === 'shipped_read_failed');
 
   return (
     <>
@@ -220,7 +226,11 @@ function WorkSections({
         </ul>
       </section>
       <section>
-        <SectionTitle>{countWordCap(shipped)} shipped in the last 24 hours</SectionTitle>
+        <SectionTitle>
+          {shippedUnknown
+            ? 'What shipped is unknown'
+            : `${work.truncated ? `At least ${countWord(shipped)}` : countWordCap(shipped)} shipped in the last 24 hours`}
+        </SectionTitle>
         {shipped > 0 && <p className="text-muted">{work.shipped.map((s) => s.title).join(', ')}</p>}
       </section>
       <p className="text-small text-muted">

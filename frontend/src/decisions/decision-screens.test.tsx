@@ -67,6 +67,7 @@ function open(
     stageReply = { status: 200, body: stage } as Reply,
     artifacts = [planArtifact()] as unknown[],
     gate = undefined as Promise<void> | undefined,
+    degraded = [] as unknown[],
   } = {},
 ) {
   const send = (r: Reply) => {
@@ -88,7 +89,7 @@ function open(
     if (url.startsWith('/v0/stages/')) return send(stageReply);
     return send({
       status: 200,
-      body: { items: [item], truncated: false, degraded: [], scanned_runs: 1 },
+      body: { items: [item], truncated: false, degraded, scanned_runs: 1 },
     });
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -119,12 +120,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('every decision screen', () => {
-  const kinds: AttentionItemKind[] = [
-    'plan_gate',
-    'acceptance_disposition',
-    'split_verdict',
-    'paged_concern',
-  ];
+  const kinds: AttentionItemKind[] = ['plan_gate', 'split_verdict', 'paged_concern'];
   it.each(kinds)('%s offers exactly its declared answers and never restarts work', async (kind) => {
     open(itemOf(kind));
     const heading = await title();
@@ -138,7 +134,6 @@ describe('every decision screen', () => {
 
   it.each([
     ['split_verdict', 'concern_id'],
-    ['acceptance_disposition', 'run_id'],
     ['plan_gate', 'stage_id'],
     ['plan_gate', 'run_id'],
   ] as const)('%s refuses to answer without its %s', async (kind, id) => {
@@ -250,7 +245,6 @@ describe('concern', () => {
     [400, 'validation_failed'],
     [403, 'concern_requires_session'],
     [422, 'concern_waive_conflict'],
-    [502, 'work_item_filing_failed'],
   ])('keeps the question and the text after a %s', async (status, error) => {
     await judged(itemOf('split_verdict'), {
       reply: { status, body: { error, message: 'The server said no.' } },
@@ -261,6 +255,40 @@ describe('concern', () => {
     expect(alert).toHaveTextContent(error);
     expect(button('Waive concern')).toBeEnabled();
     expect(screen.getByLabelText('What did you check?')).toHaveValue('  Ran the case by hand.  ');
+  });
+
+  it.each([
+    [500, 'internal_error'],
+    [409, 'invalid_state_transition'],
+    [502, undefined],
+  ])('never says a %s %s was not recorded', async (status, error) => {
+    await judged(itemOf('split_verdict'), { reply: { status, body: { error } } });
+    press('Waive concern');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("Couldn't confirm that your answer was recorded.");
+    expect(verbs()).toEqual([]);
+  });
+
+  it('does not invite a second issue when the first may have been filed', async () => {
+    await judged(itemOf('split_verdict'), {
+      reply: { status: 502, body: { error: 'work_item_filing_failed' } },
+    });
+    press('Waive concern');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent("Couldn't confirm that the issue was filed.");
+    expect(verbs()).toEqual([]);
+  });
+
+  it('never files a second issue after one was filed', async () => {
+    await judged(itemOf('split_verdict'), {
+      reply: {
+        status: 500,
+        body: { error: { code: 'internal_error', message: 'x', details: { filed_issue: 'URL' } } },
+      },
+    });
+    press('Waive concern');
+    expect(await screen.findByRole('alert')).toHaveTextContent('An issue was filed (URL)');
+    expect(verbs()).toEqual([]);
   });
 
   it('shows both sides when reviewers disagree', async () => {
@@ -354,18 +382,12 @@ describe("an agent's suggested waive", () => {
 });
 
 describe('failed acceptance checks', () => {
-  it('needs the reason and the acknowledgement, then sends both', async () => {
-    const item = itemOf('acceptance_disposition');
-    expect(item.context.criteria_failed).toBe(2);
-    const { posts, sent } = open(item);
+  it('offers no answer, because the server never takes one from a browser', async () => {
+    const { posts } = open(itemOf('acceptance_disposition'));
     expect(await title()).toHaveTextContent('Accept this work with two failed checks?');
-    type('What did you check?', ' Known gap. ');
-    expect(button('Accept this work')).toBeDisabled();
-    fireEvent.click(screen.getByLabelText('I accept that two checks failed'));
-    press('Accept this work');
-    await onQueue();
-    expect(posts()[0][0]).toBe(`/v0/runs/${item.run_id}/acceptance-arbitration`);
-    expect(sent()).toEqual({ reason: 'Known gap.', acknowledge_failed_criteria: true });
+    expect(screen.getByText(/You can't accept this in the browser/)).toBeInTheDocument();
+    expect(verbs()).toEqual([]);
+    expect(posts()).toHaveLength(0);
   });
 
   it('names each failed check', async () => {
@@ -376,34 +398,24 @@ describe('failed acceptance checks', () => {
     for (const c of item.context.failed_criteria!) expect(list).toHaveTextContent(c.id);
   });
 
-  it('has no acknowledgement when no failed check is counted', async () => {
+  it('says when the failed checks are not known', async () => {
     const item = itemOf('acceptance_disposition');
     item.context = { verdict: 'failed', criteria_failed: 0, criteria_skipped: 3 };
-    const { sent } = open(item);
+    open(item);
     await title();
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
     expect(screen.getByText('3 checks were skipped.')).toBeInTheDocument();
     expect(screen.getByText(/didn't record which checks failed/)).toBeInTheDocument();
-    type('What did you check?', 'Tried it.');
-    press('Accept this work');
-    await onQueue();
-    expect(sent()).toEqual({ reason: 'Tried it.', acknowledge_failed_criteria: false });
-  });
-
-  it('stays on the question when the server refuses', async () => {
-    open(itemOf('acceptance_disposition'), {
-      reply: { status: 409, body: { error: 'acceptance_arbitration_requires_acknowledgement' } },
-    });
-    await title();
-    type('What did you check?', 'x');
-    fireEvent.click(screen.getByRole('checkbox'));
-    press('Accept this work');
-    expect(await screen.findByRole('alert')).toHaveTextContent('Your answer was not recorded.');
   });
 });
 
 describe('plan', () => {
   const approve = 'Approve plan';
+  /** A plan without a rejection, whose warning would be the first alert. */
+  const cleanPlan = () => {
+    const item = itemOf('plan_gate');
+    item.context.review_verdicts = [];
+    return item;
+  };
 
   it('shows the newest plan and what it costs to say yes', async () => {
     open(itemOf('plan_gate'), {
@@ -431,6 +443,55 @@ describe('plan', () => {
     expect(posts()).toHaveLength(1);
     expect(posts()[0][0]).toBe(`/v0/stages/${item.stage_id}/approvals`);
     expect(sent()).toEqual({ decision: 'approve' });
+  });
+
+  it('does not approve a plan that was revised while the page was open', async () => {
+    const artifacts = [planArtifact()] as { id: string }[];
+    const { posts } = open(cleanPlan(), { artifacts });
+    await screen.findByRole('button', { name: approve });
+    artifacts[0] = { ...artifacts[0], id: 'a-newer-plan' };
+    press(approve);
+    expect(await screen.findByRole('alert')).toHaveTextContent('The plan was revised');
+    expect(posts()).toHaveLength(0);
+    expect(verbs()).toEqual([]);
+  });
+
+  it('says that nothing was sent when the last check before sending fails', async () => {
+    open(itemOf('plan_gate'));
+    const button = await screen.findByRole('button', { name: /^Approve/ });
+    vi.stubGlobal('fetch', async () => {
+      throw new TypeError('network');
+    });
+    fireEvent.click(button);
+    expect(await screen.findByText(/your answer was not sent/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Approve/ })).toBeEnabled();
+  });
+
+  it("doesn't blame a gap in campaigns or other work on this plan", async () => {
+    open(itemOf('plan_gate'), {
+      degraded: [{ reason: 'campaign_read_failed' }, { reason: 'gate_view_budget_exhausted' }],
+    });
+    expect(await screen.findByText(/This decision is current/)).toBeInTheDocument();
+    expect(screen.queryByText(/Unknown whether there are more/)).toBeNull();
+  });
+
+  it('keeps a rejection by a persona that shares a model with another reviewer', async () => {
+    const item = itemOf('plan_gate');
+    item.context.review_verdicts = [
+      { reviewer_model: 'opus', persona: 'architect', verdict: 'reject', concern_count: 1 },
+      { reviewer_model: 'opus', verdict: 'approve', concern_count: 0 },
+    ];
+    open(item);
+    expect(await screen.findByText(/A reviewer rejected this plan/)).toBeInTheDocument();
+    expect(screen.getByText(/opus \(architect\) rejected it/)).toBeInTheDocument();
+  });
+
+  it('says that reviews may be missing when their read failed', async () => {
+    const item = itemOf('plan_gate');
+    item.context.review_verdicts = [];
+    open(item, { degraded: [{ reason: 'plan_reviews_unavailable', run_id: item.run_id }] });
+    expect(await screen.findByText(/Unknown whether there are more/)).toBeInTheDocument();
+    expect(screen.queryByText('No review is recorded.')).toBeNull();
   });
 
   it('says on the button that the text becomes a condition', async () => {
@@ -516,10 +577,7 @@ describe('plan', () => {
   });
 
   it('keeps the condition after a refusal', async () => {
-    // A rejection's warning would be the first alert.
-    const item = itemOf('plan_gate');
-    item.context.review_verdicts = [];
-    open(item, {
+    open(cleanPlan(), {
       reply: { status: 403, body: { error: 'forbidden', message: 'You are not an approver.' } },
     });
     await screen.findByRole('button', { name: approve });

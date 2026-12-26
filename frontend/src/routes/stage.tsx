@@ -14,13 +14,14 @@ import { Notice } from '@/components/ui/notice';
 import { Page, SectionTitle } from '@/components/ui/page';
 import { PageTitle } from '@/components/ui/page-title';
 import { StateText } from '@/components/ui/state-text';
-import { OutLink } from '@/components/ui/text-link';
+import { OutLink, TextLink } from '@/components/ui/text-link';
 import { stateLabel } from '@/lib/state-labels';
 import { shortTime } from '@/lib/words';
+import { acceptanceLabel, acceptanceSentence, readAcceptance } from '@/work/acceptance-result';
 import { AgentLog } from '@/work/agent-log';
 import { GithubChecks } from '@/work/github-checks';
 import { History } from '@/work/history';
-import { workPath } from '@/work/paths';
+import { evidencePath, workPath } from '@/work/paths';
 import { PlanDocument } from '@/work/plan-document';
 import { Rules } from '@/work/rules';
 import { failureSentence, stageName } from '@/work/steps';
@@ -36,28 +37,32 @@ export function Stage() {
   return <LiveStage key={stageId} runId={runId} stageId={stageId} />;
 }
 
-async function loadStage(stageId: string) {
-  const [stage, artifacts, queue] = await Promise.all([
+async function loadStage(runId: string, stageId: string) {
+  const [stage, artifacts, acceptance, queue] = await Promise.all([
     api.getStage(stageId),
     api.listStageArtifacts(stageId),
+    readAcceptance(runId),
     api.listAttention({ limit: 500 }).catch(() => null),
   ]);
   return {
     stage,
     artifacts: artifacts.items,
+    acceptance,
     decisions: queue?.items.filter((item) => item.stage_id === stageId) ?? [],
     decisionsComplete: queue !== null && !queue.truncated && queue.degraded.length === 0,
   };
 }
 
 function LiveStage({ runId, stageId }: { runId: string; stageId: string }) {
-  const { data, error, checkedAt } = useLive(() => loadStage(stageId), CHECK_EVERY_MS);
+  const { data, error, checkedAt } = useLive(() => loadStage(runId, stageId), CHECK_EVERY_MS);
   if (!data) {
     return error ? <FailedPage what="this step" error={error} /> : <LoadingPage what="this step" />;
   }
   const { stage, artifacts } = data;
   // The wire also carries `acceptance`, which the type doesn't list.
   const type: string = stage.type;
+  const checked = type === 'acceptance' && stage.state === 'succeeded';
+  const result = data.acceptance(stageId);
   const byAgent = stage.executor.kind === 'agent';
 
   return (
@@ -66,7 +71,9 @@ function LiveStage({ runId, stageId }: { runId: string; stageId: string }) {
         <BackLink to={workPath(runId)}>Back to the work</BackLink>
         <PageTitle>{stageName(type)}</PageTitle>
         <p>
-          <StateText state={stateLabel(stage.state, type)} />
+          <StateText
+            state={(checked && acceptanceLabel(result)) || stateLabel(stage.state, type)}
+          />
           {stage.ended_at
             ? `, ended ${shortTime(stage.ended_at)}`
             : stage.started_at && `, started ${shortTime(stage.started_at)}`}
@@ -90,6 +97,15 @@ function LiveStage({ runId, stageId }: { runId: string; stageId: string }) {
       )}
       <Waiting items={data.decisions} complete={data.decisionsComplete} />
 
+      {checked && (
+        <section>
+          <SectionTitle>Result</SectionTitle>
+          <p>
+            {acceptanceSentence(result)}{' '}
+            <TextLink to={`${evidencePath(runId)}#tests`}>See each check</TextLink>
+          </p>
+        </section>
+      )}
       {type === 'plan' && <Plan artifact={newest(artifacts, 'plan')} />}
       {type === 'implement' && (
         <>

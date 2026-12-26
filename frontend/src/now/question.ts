@@ -14,7 +14,8 @@ export interface QuestionRow {
 export function questionFor(item: AttentionItem): QuestionRow {
   const { context: ctx } = item;
   // Kinds with nothing to submit, or that this client doesn't know, open the work.
-  const answerable = (DECISION_VERBS[item.kind] ?? []).length > 0;
+  const answerable =
+    item.kind === 'acceptance_disposition' || (DECISION_VERBS[item.kind] ?? []).length > 0;
   const to = answerable ? decisionPath(item.id) : item.detail_path;
   switch (item.kind) {
     case 'plan_gate':

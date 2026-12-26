@@ -88,7 +88,11 @@ describe('what needs you', () => {
     if (more) fireEvent.click(more);
     const links = within(screen.getByRole('list', { name: 'Needs you' })).getAllByRole('link');
     expect(links.map((l) => l.getAttribute('href'))).toEqual(
-      golden.items.map((i) => (DECISION_VERBS[i.kind].length ? decisionPath(i.id) : i.detail_path)),
+      golden.items.map((i) =>
+        DECISION_VERBS[i.kind].length || i.kind === 'acceptance_disposition'
+          ? decisionPath(i.id)
+          : i.detail_path,
+      ),
     );
     expect(document.title).toBe(`(${count}) Fishhawk`);
     for (const el of [...screen.queryAllByRole('button'), ...screen.getAllByRole('link')]) {
@@ -172,10 +176,20 @@ describe('while someone is reading', () => {
     await open(decisions(copies(1)));
     answers.attention = decisions(copies(3));
     await nextCheck();
-    expect(title()).toBe('One thing needs you');
+    expect(title()).toBe('Three things need you');
+    expect(screen.getAllByRole('link', { name: /Let the agent|Approve/ })).toHaveLength(1);
     expect(screen.getByText(/Total unknown/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Show 2 new' }));
     expect(title()).toBe('Three things need you');
+  });
+
+  it('shows the first decision at once, because nothing is on screen to keep in place', async () => {
+    await open(decisions());
+    expect(title()).toBe('Nothing needs you');
+    answers.attention = decisions(copies(1));
+    await nextCheck();
+    expect(title()).toBe('One thing needs you');
+    expect(screen.queryByRole('button', { name: /new$/ })).toBeNull();
   });
 
   it('offers the latest list when a decision has gone', async () => {

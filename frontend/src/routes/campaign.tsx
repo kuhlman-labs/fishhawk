@@ -46,20 +46,24 @@ const PARTS: [key: keyof CampaignRollup, label: string][] = [
   ['paused', 'paused'],
   ['replanning', 'being replanned'],
   ['eligible', 'ready to start'],
+  ['human_led', 'for a person to do'],
   ['blocked', 'waiting for other work'],
   ['failed', 'failed'],
   ['cancelled', 'cancelled'],
 ];
 
 function progress(rollup: CampaignRollup, total: number): string {
-  const rest = PARTS.filter(([key]) => rollup[key].length > 0).map(
-    ([key, label]) => `${countWord(rollup[key].length)} ${label}`,
-  );
+  const rest = PARTS.flatMap(([key, label]) => {
+    const n = rollup[key]?.length ?? 0;
+    return n > 0 ? [`${countWord(n)} ${label}`] : [];
+  });
   return `${[`${countWordCap(rollup.done.length)} of ${countWord(total)} done`, ...rest].join(', ')}.`;
 }
 
 function nextSentence(next: CampaignNextAction): string {
-  switch (next.action) {
+  // The server can add actions before this page knows them.
+  const action: string = next.action;
+  switch (action) {
     case 'complete':
       return 'Every piece of work has finished.';
     case 'start_run':
@@ -70,8 +74,12 @@ function nextSentence(next: CampaignNextAction): string {
       return "This campaign is paused. It won't go on until someone resumes it.";
     case 'attention':
       return `${next.issue_ref ? issueName(next.issue_ref) : 'Something here'} needs a person.`;
+    case 'attend_human_led':
+      return `${next.issue_ref ? issueName(next.issue_ref) : 'The next issue'} is for a person to do.`;
+    case 'closed':
+      return 'This campaign is closed, so nothing more will start.';
     default:
-      return `Next: ${String(next.action)}.`;
+      return `This page doesn't know what comes next here ("${action}").`;
   }
 }
 
@@ -85,7 +93,8 @@ function LiveCampaign({ campaignId }: { campaignId: string }) {
     );
   }
   const { campaign, items, rollup, next_action: next } = data.status;
-  const explained = next.action === 'attention' || next.action === 'resume';
+  // These sentences already say everything the server's explanation does.
+  const explained = !['complete', 'start_run', 'wait'].includes(next.action);
   return (
     <Page>
       <header className="space-y-3">

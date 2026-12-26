@@ -4,7 +4,7 @@ import type { AttentionItem, ScopeCompletenessDecision } from '@/api/types';
 import { DECISION_VERBS } from '@/attention/decision-verbs';
 import { Button } from '@/components/ui/button';
 import { Answers, CannotAnswer, Fact, FailureNotice, Question, TextArea, WorkLink } from './parts';
-import { useAnswer } from './use-answer';
+import { beforeSending, OutdatedError, useAnswer } from './use-answer';
 
 const FINAL = {
   stage_not_parked: 'This is no longer waiting. Someone may have answered it.',
@@ -34,14 +34,24 @@ export function IncompleteChangeDecision({ item }: { item: AttentionItem }) {
   const [accept, allow, reject] = DECISION_VERBS.scope_completeness;
   const answer = (decision: ScopeCompletenessDecision['decision'], done: string) =>
     send(
-      () =>
-        api.decideScopeCompleteness(runId, {
+      async () => {
+        // The answer applies to whatever waits when it arrives, so check that it
+        // is still what this page shows.
+        const queue = await beforeSending(() => api.listAttention({ limit: 500 }));
+        const now = queue.items.find((other) => other.id === item.id);
+        if (!now || JSON.stringify(now.context) !== JSON.stringify(context)) {
+          throw new OutdatedError(
+            'What is missing has changed, or this is no longer waiting. Reload the page.',
+          );
+        }
+        return api.decideScopeCompleteness(runId, {
           decision,
           reason: text,
           ...(decision === 'amend' && {
             paths: needed.map((path) => ({ path, operation: 'modify' as const })),
           }),
-        }),
+        });
+      },
       () => returnToQueue(`${done} for "${item.title}".`),
     );
 

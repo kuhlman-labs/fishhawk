@@ -198,6 +198,41 @@ describe('work page', () => {
     expect(rowTexts('One thing needs you')).toHaveLength(1);
   });
 
+  describe('when the work was split', () => {
+    const child = {
+      id: 'd3',
+      kind: 'scope_amendment',
+      priority: 3,
+      run_id: 'part',
+      repo: 'acme/app',
+      title: 'One part',
+      context: {},
+      detail_path: '/runs/part',
+    };
+    const split = {
+      '/v0/runs/r1/stages': list(
+        stage('plan', 'succeeded'),
+        stage('implement', 'awaiting_children'),
+      ),
+      '/v0/attention': queue([child]),
+    };
+
+    it('lists what its parts need', async () => {
+      open('/runs/r1', {
+        ...split,
+        '/v0/runs?': list(run(), run({ id: 'part', decomposed_from: 'r1' })),
+      });
+      await title();
+      expect(rowTexts('One thing needs you')[0]).toContain('One part');
+    });
+
+    it('says so when its parts are unreadable', async () => {
+      open('/runs/r1', { ...split, '/v0/runs?': 500 });
+      await title();
+      expect(screen.getByText(/a decision\s+may be missing here/)).toBeInTheDocument();
+    });
+  });
+
   it.each([
     ['a failed read', 503],
     ['an incomplete list', queue([], { truncated: true })],
@@ -430,6 +465,33 @@ describe('evidence page', () => {
     expect(second).toBe('Search answers in a secondNo result yet');
   });
 
+  it('names a failure that only repeated an earlier check', async () => {
+    open('/runs/r1/evidence', {
+      '/v0/runs/r1/audit?limit=500&category=acceptance_outcome_recorded': list(
+        entry(8, 'acceptance_outcome_recorded', {
+          verdict: 'failed',
+          artifact_id: 'a-acc',
+          criteria_passed: 5,
+          criteria_total: 5,
+          failed_scenario_ids: ['sign-in-again'],
+        }),
+      ),
+    });
+    await title();
+    expect(screen.getByText(/The acceptance checks failed/)).toHaveTextContent('sign-in-again');
+  });
+
+  it('does not read a skipped rules check as a change that followed the plan', async () => {
+    open('/runs/r1/evidence', {
+      '/v0/runs/r1/audit?limit=500&category=policy_evaluated': list(
+        entry(8, 'policy_evaluated', { diff: [], skip_reason: 'bundle_unreadable' }),
+      ),
+    });
+    await title();
+    expect(screen.queryByText('Every changed file was in the plan.')).toBeNull();
+    expect(screen.getByText("The changed files aren't known yet.")).toBeInTheDocument();
+  });
+
   it('says that nothing was checked instead of "0 of 0 passed"', async () => {
     open('/runs/r1/evidence', {
       '/v0/runs/r1/audit?limit=500&category=acceptance_outcome_recorded': list(
@@ -441,7 +503,7 @@ describe('evidence page', () => {
       ),
     });
     await title();
-    expect(screen.getByText(/finished, but nothing was checked/)).toBeInTheDocument();
+    expect(screen.getByText(/None of the plan's checks ran/)).toBeInTheDocument();
   });
 
   it('says who decided, and marks an agent that answered within its limits', async () => {
