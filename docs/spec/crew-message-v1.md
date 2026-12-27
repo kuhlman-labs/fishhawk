@@ -118,7 +118,7 @@ Every refusal writes one `watch_action_refused` row on the account's global chai
 
 **Ruling as advice.** A captain ruling on a watch escalation is advice to the watch. It is never folded into binding plan text (`resolveDecidedCrewEscalations` skips a watch-sent root), unlike a planner or reviewer escalation.
 
-**No page yet.** A watch escalation pages nobody until ADR-151 D10 paging lands (#5769): the root-escalation page needs a run anchor, and every watch escalation is repository-anchored. The repository anchor also keeps watch escalations off run chains, where an open escalation would hold that run's auto-drive without the `hold_dispatch` grant.
+**Captain page.** A watch escalation, always repository-anchored and addressed to `captain`, pages the sitting captain (ADR-151 D10, #5769) through every configured push sink and records one `crew_escalation_page` row on the account's global chain: `paged`, `claim_failed`, `queue_full`, `vacant`, `unavailable`, or `no_channel` when no push sink is configured (a GitHub-only deployment, whose comment channel has no repository thread). Sinks are operator-owned and deployment-scoped; per-captain routing is a follow-up (#6205). An `issue_ref` or `decision_record_id` anchor still pages nothing. The repository anchor also keeps watch escalations off run chains, where an open escalation would hold that run's auto-drive without the `hold_dispatch` grant.
 
 ## Example
 

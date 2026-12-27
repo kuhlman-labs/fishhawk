@@ -3,6 +3,8 @@ package issuecomment
 import (
 	"context"
 	"errors"
+	"sort"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -189,9 +191,139 @@ func (r *Router) ArtifactListerWired() bool {
 	return false
 }
 
-// Compile-time assertions: both the GitHub-comment channel and the Router
-// satisfy Channel.
+// RepositoryPage is one run-less page: a ROOT crew escalation anchored on a
+// repository and addressed to the sitting captain (ADR-151 D10, #5769). It
+// carries no run, so a pager chains its delivery rows on the account's
+// GLOBAL chain partition.
+type RepositoryPage struct {
+	// AccountID is the tenant account partition the escalation chained in;
+	// nil selects the untenanted partition.
+	AccountID *uuid.UUID
+	// Repository is the escalation's repository anchor (`owner/name`).
+	Repository string
+	// SourceSequence is the escalation's crew_message_sent sequence: the
+	// page's dedup key and its `global:<source_sequence>` delivery id.
+	SourceSequence int64
+	// Event is the page-class kind token (crew_escalation_sent).
+	Event string
+	// CaptainSubject is the sitting captain the page addresses.
+	CaptainSubject string
+	// Decision is the one-line ask. It deliberately omits the repository:
+	// renderers append `on <repository>`, so it is named exactly once.
+	Decision   string
+	OccurredAt time.Time
+}
+
+// RepositoryPageResult reports what a RepositoryPage committed. Sinks names
+// the sink kinds the page was handed to (empty unless it was enqueued);
+// ClaimSequences are the audit sequences of the push_notification_sent claim
+// rows the page appended — present on success AND on a queue-full drop,
+// because the claim row is committed before the enqueue is attempted.
+type RepositoryPageResult struct {
+	Sinks          []string
+	ClaimSequences []int64
+}
+
 var (
-	_ Channel = (*Notifier)(nil)
-	_ Channel = (*Router)(nil)
+	// ErrRepositoryPageClaimFailed reports that the claim row could not be
+	// appended, so NOTHING was sent (fail toward silence) and nothing was committed.
+	ErrRepositoryPageClaimFailed = errors.New("repository page: claim row append failed; nothing sent")
+	// ErrRepositoryPageQueueFull reports that the claim row was committed,
+	// then the dispatcher queue was full and the page was dropped; a
+	// push_notification_failed row (sink "*", queue_full) records the drop.
+	// The result still carries the committed claim sequence.
+	ErrRepositoryPageQueueFull = errors.New("repository page: claimed, then dropped on a full dispatcher queue")
+)
+
+// RepositoryPager is the OPTIONAL run-less page seam (#5769). It is kept
+// separate from Channel, so no existing Channel implementation changes: a
+// channel opts in by implementing it, and the Router fans out only to the
+// channels that do. The push channel implements it; the GitHub-comment
+// *Notifier deliberately does not — a repository anchor has no issue thread
+// to post on.
+type RepositoryPager interface {
+	// RepositoryPageSinks names the sink kinds a page would reach; empty
+	// means no page channel is configured.
+	RepositoryPageSinks() []string
+	// PageRepository hands p to the channel. It returns the committed result
+	// or a typed error (ErrRepositoryPageClaimFailed /
+	// ErrRepositoryPageQueueFull), never an always-nil error.
+	PageRepository(ctx context.Context, p RepositoryPage) (RepositoryPageResult, error)
+}
+
+// pagers returns the non-nil channels that implement RepositoryPager.
+func (r *Router) pagers() []RepositoryPager {
+	if r == nil {
+		return nil
+	}
+	var out []RepositoryPager
+	for _, c := range r.channels {
+		if c == nil {
+			continue
+		}
+		if p, ok := c.(RepositoryPager); ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// RepositoryPageSinks is the sorted, de-duplicated union of the sink kinds
+// across the Router's RepositoryPager channels. nil for a nil Router or a
+// Router with no pager.
+func (r *Router) RepositoryPageSinks() []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, p := range r.pagers() {
+		for _, s := range p.RepositoryPageSinks() {
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// PageRepository fans p out to the RepositoryPager channels only. The
+// result's Sinks are the union over pagers that returned nil; its
+// ClaimSequences are the union over EVERY pager's committed claims — a
+// queue-full pager's claim sequence is propagated beside its
+// ErrRepositoryPageQueueFull, so the caller can cite the committed claim.
+// The error joins every pager's failure (errors.Is sees each sentinel). A
+// nil Router, or one without a pager, returns a zero result and nil.
+func (r *Router) PageRepository(ctx context.Context, p RepositoryPage) (RepositoryPageResult, error) {
+	var (
+		out  RepositoryPageResult
+		errs []error
+		seen = map[string]struct{}{}
+	)
+	for _, pg := range r.pagers() {
+		res, err := pg.PageRepository(ctx, p)
+		out.ClaimSequences = append(out.ClaimSequences, res.ClaimSequences...)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, s := range res.Sinks {
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			out.Sinks = append(out.Sinks, s)
+		}
+	}
+	sort.Strings(out.Sinks)
+	return out, errors.Join(errs...)
+}
+
+// Compile-time assertions: both the GitHub-comment channel and the Router
+// satisfy Channel; the Router and the push channel satisfy RepositoryPager.
+var (
+	_ Channel         = (*Notifier)(nil)
+	_ Channel         = (*Router)(nil)
+	_ RepositoryPager = (*Router)(nil)
+	_ RepositoryPager = (*PushChannel)(nil)
 )

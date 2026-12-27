@@ -111,8 +111,14 @@ func (s *WebhookSink) Deliver(ctx context.Context, e Event) error {
 	return postJSON(ctx, s.client, WebhookKind, s.target, body, h)
 }
 
-// DeliveryID is the X-Fishhawk-Delivery value: `<run_id>:<source_sequence>`.
+// DeliveryID is the X-Fishhawk-Delivery value: `<run_id>:<source_sequence>`
+// for a run event, and `global:<source_sequence>` for a run-less event (a
+// repository-anchored escalation page, #5769). The audit sequence is a global
+// BIGSERIAL, so the run-less form is unique across every chain partition.
 func DeliveryID(e Event) string {
+	if e.RunID == "" {
+		return "global:" + strconv.FormatInt(e.SourceSequence, 10)
+	}
 	return e.RunID + ":" + strconv.FormatInt(e.SourceSequence, 10)
 }
 

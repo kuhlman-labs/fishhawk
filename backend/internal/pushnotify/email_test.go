@@ -667,3 +667,35 @@ func TestEmailSink_ProtocolFailuresClassified(t *testing.T) {
 		})
 	}
 }
+
+// emailGoldenBodyRunLess is the rendering of a run-less repository
+// escalation page (#5769): a Captain line, no Run line, no run link.
+const emailGoldenBodyRunLess = `Crew escalation to the captain on o/r
+
+Repository:   o/r
+Captain:      github:captain
+Event:        crew_escalation_sent (source sequence 41)
+Occurred:     2026-12-11T09:30:00Z
+`
+
+func TestEmailRender_RunLessEvent(t *testing.T) {
+	subject, body := RenderEmail(runLessFixtureEvent())
+	if subject != "[Fishhawk] Crew escalation to the captain on o/r" {
+		t.Fatalf("run-less subject = %q", subject)
+	}
+	if n := strings.Count(subject, "o/r"); n != 1 {
+		t.Fatalf("subject %q names the repository %d times; want exactly once", subject, n)
+	}
+	if body != emailGoldenBodyRunLess {
+		t.Fatalf("run-less body drifted.\n got:\n%s\nwant:\n%s", body, emailGoldenBodyRunLess)
+	}
+	// A stray run short id or links.run on a run-less event renders neither a
+	// Run line nor a run link: the RunID guard alone decides.
+	e := runLessFixtureEvent()
+	e.RunShortID = "deadbeef"
+	e.Links.Run = "https://fishhawk.example.com/runs/stray"
+	_, body = RenderEmail(e)
+	if strings.Contains(body, "Run:") || strings.Contains(body, "deadbeef") || strings.Contains(body, "runs/stray") {
+		t.Fatalf("run-less body rendered run context:\n%s", body)
+	}
+}

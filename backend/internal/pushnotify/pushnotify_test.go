@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
@@ -593,5 +595,39 @@ func TestMarshalEvent_NormalizesNilSlices(t *testing.T) {
 	}
 	if _, ok := m["issue"]; ok {
 		t.Fatal("issue must be omitted when nil")
+	}
+}
+
+// A run-less event serializes its captain but NEVER its routing-only
+// AccountID (json:"-"): the AccountID is a freshly generated uuid, so it
+// cannot appear in the bytes by coincidence.
+func TestMarshalEvent_RunLessOmitsAccountAndKeepsCaptain(t *testing.T) {
+	acct := uuid.NewString()
+	e := Event{
+		SchemaVersion: SchemaVersion, Event: "crew_escalation_sent", SourceSequence: 41,
+		Repo: "o/r", Captain: "github:captain", AccountID: acct,
+		Decision: "Crew escalation to the captain",
+	}
+	b, err := MarshalEvent(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), acct) {
+		t.Fatalf("MarshalEvent leaked the routing-only AccountID %s: %s", acct, b)
+	}
+	if strings.Contains(string(b), "account") {
+		t.Fatalf("MarshalEvent emitted an account field: %s", b)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["captain"] != "github:captain" || m["run_id"] != "" || m["repo"] != "o/r" {
+		t.Fatalf("run-less payload = %v; want captain github:captain, empty run_id, repo o/r", m)
+	}
+	// A run event (no captain) omits the field: the run payload is unchanged.
+	b, _ = MarshalEvent(Event{RunID: "r"})
+	if strings.Contains(string(b), "captain") {
+		t.Fatalf("run event carries a captain field: %s", b)
 	}
 }
