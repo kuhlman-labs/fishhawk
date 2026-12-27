@@ -1,0 +1,14 @@
+id: scenario:issue-6355/device-flow-only
+statement: Combining --oauth and --adr-ratify on fishhawk token login exits 2 and names the incompatible options on stderr without printing a login URL or a credential.
+verify_hint: Inspect the CLI usage exit code and stderr for the conflicting options, with no device or browser prompt.
+steps: In the designated read-only candidate ce5a44b9eec73897ca4f50662b95ac6ec0b5a8d2 set GOPROXY=off and GOFLAGS=-buildvcs=false. From cli run go build -o "$TMPDIR/fishhawk" ./cmd/fishhawk. Capture stdout, stderr and exit status of "$TMPDIR/fishhawk" token login --oauth --adr-ratify.
+assertions:
+    expected: Exit 2 naming both flags without URL, credential or prompt.
+    observed_at_record: Exit 2 with empty stdout. Stderr says --oauth cannot be combined with --adr-ratify (a device-flow flag). No URL or secret.
+    repro_handle: In the designated read-only candidate ce5a44b9eec73897ca4f50662b95ac6ec0b5a8d2 set GOPROXY=off and GOFLAGS=-buildvcs=false. From cli run go build -o "$TMPDIR/fishhawk" ./cmd/fishhawk. Capture stdout, stderr and exit status of "$TMPDIR/fishhawk" token login --oauth --adr-ratify.
+origin:
+    issue: 6355
+    pr: 6550
+    run_id: 1a80a6a7-224c-48cd-9842-5425c8b377fe
+    head_sha: ce5a44b9eec73897ca4f50662b95ac6ec0b5a8d2
+    recorded_at: 2026-12-27T15:52:49Z

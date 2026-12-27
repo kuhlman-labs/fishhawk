@@ -1,0 +1,14 @@
+id: scenario:issue-6355/discover-opt-in
+statement: The fishhawk token login help exits 0 and describes --adr-ratify as a separate device-flow credential while retaining the ordinary and --oauth login options.
+verify_hint: Inspect the CLI help exit code and stderr for the dedicated scope, separate storage and available login modes.
+steps: In the designated read-only candidate ce5a44b9eec73897ca4f50662b95ac6ec0b5a8d2 set GOPROXY=off and GOFLAGS=-buildvcs=false. From cli run go build -o "$TMPDIR/fishhawk" ./cmd/fishhawk. Capture stdout, stderr and exit status of "$TMPDIR/fishhawk" token login --help.
+assertions:
+    expected: Exit 0 with separate device credential, ordinary and OAuth options.
+    observed_at_record: Exit 0, empty stdout. Help on stderr names device defaults, --oauth and --adr-ratify with only adr:ratify in a separate provider file omitted from token list.
+    repro_handle: In the designated read-only candidate ce5a44b9eec73897ca4f50662b95ac6ec0b5a8d2 set GOPROXY=off and GOFLAGS=-buildvcs=false. From cli run go build -o "$TMPDIR/fishhawk" ./cmd/fishhawk. Capture stdout, stderr and exit status of "$TMPDIR/fishhawk" token login --help.
+origin:
+    issue: 6355
+    pr: 6550
+    run_id: 1a80a6a7-224c-48cd-9842-5425c8b377fe
+    head_sha: ce5a44b9eec73897ca4f50662b95ac6ec0b5a8d2
+    recorded_at: 2026-12-27T15:52:49Z
