@@ -5,11 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // fakeGitHub stands in for github.com / api.github.com. Tests
@@ -439,4 +445,375 @@ func TestWebOAuthFlow_DeploymentDefaultHostOnly(t *testing.T) {
 			t.Errorf("%s targeted host %q, want deployment default %q", path, got, defaultHost)
 		}
 	}
+}
+
+type sessionOAuth interface {
+	ExchangeForSession(context.Context, string) (OAuthExchange, error)
+	FetchSessionProfile(context.Context, OAuthExchange) (*GitHubProfile, error)
+	FetchProfile(context.Context, string) (*GitHubProfile, error)
+}
+
+type sessionClient func(OAuthURLs, ...OAuthOption) (sessionOAuth, *http.Client)
+
+func TestGitHubSessionProfile(t *testing.T) {
+	testSessionProfile(t, "github", func(urls OAuthURLs, opts ...OAuthOption) (sessionOAuth, *http.Client) {
+		g := NewGitHubOAuth("id", "secret", "https://app.example/callback", urls, opts...)
+		return g, g.http
+	})
+}
+
+const sessionProfileID = 9007199254740993
+
+type sessionForge struct {
+	home, other, plain *httptest.Server
+	transport          *http.Transport
+	hits, profiles     atomic.Int32
+}
+
+func (f *sessionForge) expectReads(t *testing.T, requests, profiles int32) {
+	t.Helper()
+	start, reads := f.hits.Load(), f.profiles.Load()
+	t.Cleanup(func() {
+		if got, count := f.hits.Load()-start, f.profiles.Load()-reads; got != requests || count != profiles {
+			t.Errorf("requests = %d, profile reads = %d, want %d and %d", got, count, requests, profiles)
+		}
+	})
+}
+
+// Both providers use the same numeric ID and different wire login fields.
+// Virtual authorities dial only the private listeners, even for public URLs.
+func newSessionForge(t *testing.T) *sessionForge {
+	t.Helper()
+	f := &sessionForge{}
+	mux := http.NewServeMux()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.hits.Add(1)
+		mux.ServeHTTP(w, r)
+	})
+	home := httptest.NewTLSServer(handler)
+	t.Cleanup(home.Close)
+	other := httptest.NewTLSServer(handler)
+	t.Cleanup(other.Close)
+	plain := httptest.NewServer(handler)
+	t.Cleanup(plain.Close)
+	host := home.Listener.Addr().String()
+	transport := home.Client().Transport.(*http.Transport).Clone()
+	t.Cleanup(transport.CloseIdleConnections)
+	transport.TLSClientConfig.ServerName = "example.com"
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch addr {
+		case other.Listener.Addr().String(), "other.example:443":
+			addr = other.Listener.Addr().String()
+		case plain.Listener.Addr().String(), "forge.example:80":
+			addr = plain.Listener.Addr().String()
+		default:
+			addr = host
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	token := func(w http.ResponseWriter, r *http.Request) {
+		code := r.FormValue("code")
+		if code == "no-token" {
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		if code == "denied" {
+			fmt.Fprint(w, `{"error":"access_denied","error_description":"declined"}`)
+			return
+		}
+		if code == "indirect" && r.URL.Path == "/token" {
+			http.Redirect(w, r, other.URL+"/issue", http.StatusTemporaryRedirect)
+			return
+		}
+		fmt.Fprintf(w, `{"access_token":"token-%s"}`, code)
+	}
+	mux.HandleFunc("/token", token)
+	mux.HandleFunc("/issue", token)
+	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
+		f.profiles.Add(1)
+		id := int64(sessionProfileID)
+		switch r.Header.Get("Authorization") {
+		case "Bearer token-ok":
+		case "Bearer token-indirect":
+			id++
+		case "Bearer token-negative":
+			id = -7
+		case "Bearer token-zero":
+			id = 0
+		case "Bearer token-missing-id":
+			fmt.Fprint(w, `{"login":"Alice_org","username":"Lab.User"}`)
+			return
+		case "Bearer token-missing-login":
+			fmt.Fprint(w, `{"id":12}`)
+			return
+		case "Bearer token-blank-login":
+			fmt.Fprint(w, `{"id":12,"login":"  ","username":"  "}`)
+			return
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		fmt.Fprintf(w, `{"id":%d,"login":" Alice_org ","username":" Lab.User ","email":""}`, id)
+	})
+	for path, target := range map[string]string{
+		"/jump/": other.URL, "/away/": other.URL + "/back", "/back/": home.URL,
+		"/same/": home.URL, "/downgrade/": plain.URL, "/loop/": home.URL + "/loop",
+	} {
+		mux.HandleFunc(path+"{leg}", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target+"/"+r.PathValue("leg"), http.StatusTemporaryRedirect)
+		})
+	}
+	f.home, f.other, f.plain, f.transport = home, other, plain, transport
+	return f
+}
+
+func testSessionProfile(t *testing.T, provider string, newClient sessionClient) {
+	login, missing, denial := "Alice_org", "auth: user response missing id or login", "auth: user endpoint returned 403"
+	if provider == "gitlab" {
+		login, missing, denial = "Lab.User", "auth: gitlab user response missing id or username", "auth: gitlab user endpoint returned 403"
+	}
+	want := func(host string, id int64) identity.ForgeUser {
+		return identity.ForgeUser{Provider: provider, Host: host, Subject: provider + ":" + login, UserID: id}
+	}
+
+	defaultTransport := http.DefaultTransport
+	f := newSessionForge(t)
+	home, other, plain := f.home, f.other, f.plain
+	host := home.Listener.Addr().String()
+	option := WithOAuthTransport(f.transport)
+	urls := OAuthURLs{AuthorizeURL: home.URL + "/authorize", TokenURL: home.URL + "/token", UserURL: home.URL + "/user"}
+	exchange := func(t *testing.T, c sessionOAuth, code string) OAuthExchange {
+		t.Helper()
+		e, err := c.ExchangeForSession(t.Context(), code)
+		if err != nil || e.AccessToken() != "token-"+code {
+			t.Fatalf("exchange %q: unexpected token or error %v", code, err)
+		}
+		return e
+	}
+	checkProfile := func(t *testing.T, p *GitHubProfile, err error, id int64, observation identity.ForgeUser) {
+		t.Helper()
+		if err != nil || p == nil || p.ID != id || p.Login != login || p.Name != login {
+			t.Errorf("ordinary profile = %+v, err = %v", p, err)
+			return
+		}
+		if provider == "gitlab" && p.Email != nil || provider == "github" && (p.Email == nil || *p.Email != "") {
+			t.Errorf("unexpected %s email normalization: %+v", provider, p)
+		}
+		if p.observation != observation {
+			t.Errorf("raw observation = %+v, want %+v", p.observation, observation)
+		}
+	}
+	const forge = "https://Forge.Example:8443"
+	const secure = "https://forge.example"
+	const insecure = "http://forge.example"
+	const alt = "https://other.example"
+	const api = "https://api.github.com"
+	const public = "https://github.com"
+	const residency = "https://api.tenant.ghe.com"
+	type originCase struct {
+		name, authorize, token, user, wantHost string
+		requests                               int32
+	}
+	cases := []originCase{
+		{"direct", home.URL, home.URL, home.URL, host, 2},
+		{"canonical-port", forge, forge, forge, "forge.example:8443", 2},
+		{"login-normalization", secure, secure, secure, "forge.example", 2},
+		{"authorize-mismatch", alt, home.URL, home.URL, "", 2},
+		{"authority-mismatch", home.URL, alt, home.URL, "", 2},
+		{"user-mismatch", home.URL, home.URL, alt, "", 2},
+		{"distinct-ports", home.URL, other.URL, home.URL, "", 2},
+		{"insecure-url", plain.URL, plain.URL, plain.URL, "", 2},
+		{"insecure-authorize", insecure, secure, secure, "", 2},
+		{"insecure-token", secure, insecure, secure, "", 2},
+		{"insecure-user", secure, secure, insecure, "", 2},
+		{"invalid-authority", "https://user@" + host, home.URL, home.URL, "", 2},
+		{"residency-mismatch", "https://tenant.ghe.com", "https://tenant.ghe.com", residency, "", 2},
+		{"token-redirect", home.URL, home.URL + "/jump", home.URL, "", 3},
+		{"profile-redirect", home.URL, home.URL, home.URL + "/jump", "", 3},
+		{"same-host-token-redirect", home.URL, home.URL + "/same", home.URL, "", 3},
+		{"same-host-profile-redirect", home.URL, home.URL, home.URL + "/same", "", 3},
+		{"return-to-origin", home.URL, home.URL, home.URL + "/away", "", 4},
+		{"token-return-to-origin", home.URL, home.URL + "/away", home.URL, "", 4},
+		{"token-downgrade", home.URL, home.URL + "/downgrade", home.URL, "", 3},
+		{"profile-downgrade", home.URL, home.URL, home.URL + "/downgrade", "", 3},
+	}
+	if provider == "github" {
+		cases = append(cases,
+			originCase{"public-mapping", public, public, api, "github.com", 2},
+			originCase{"explicit-public-port", public, public, api + ":443", "", 2},
+			originCase{"api-as-authorize", api, public, api, "", 2},
+			originCase{"api-as-token", public, api, api, "", 2},
+			originCase{"residency", residency, residency, residency, "", 2},
+		)
+	} else {
+		cases = append(cases,
+			originCase{"no-public-mapping", public, public, api, "", 2},
+			originCase{"literal-api-host", api, api, api, "api.github.com", 2},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f.expectReads(t, tc.requests, 1)
+			u := OAuthURLs{AuthorizeURL: tc.authorize + "/authorize", TokenURL: tc.token + "/token", UserURL: tc.user + "/user"}
+			c, client := newClient(u, option)
+			e := exchange(t, c, "ok")
+			p, err := c.FetchSessionProfile(t.Context(), e)
+			var observation identity.ForgeUser
+			if tc.wantHost != "" {
+				observation = want(tc.wantHost, sessionProfileID)
+			}
+			checkProfile(t, p, err, sessionProfileID, observation)
+			// Inspect endpoint eligibility separately from ForgeUser.Valid.
+			if tc.requests == 2 {
+				if got, ok := e.sessionHost(client, u.UserURL); ok != (tc.wantHost != "") || ok && got != tc.wantHost {
+					t.Errorf("endpoint eligibility = (%q, %t), want host %q", got, ok, tc.wantHost)
+				}
+			}
+		})
+	}
+
+	t.Run("invalid-syntax", func(t *testing.T) {
+		client := &http.Client{}
+		e := OAuthExchange{client: client, provider: provider, authorizeURL: "://bad", tokenURL: "://bad"}
+		if got, ok := e.sessionHost(client, "://bad"); ok {
+			t.Errorf("malformed endpoint yielded %q", got)
+		}
+	})
+	t.Run("negative-id", func(t *testing.T) {
+		f.expectReads(t, 2, 1)
+		c, _ := newClient(urls, option)
+		p, err := c.FetchSessionProfile(t.Context(), exchange(t, c, "negative"))
+		checkProfile(t, p, err, -7, identity.ForgeUser{})
+	})
+	for _, tc := range []struct{ code, message string }{
+		{"missing-id", missing}, {"zero", missing}, {"missing-login", missing}, {"blank-login", missing}, {"forbidden", denial},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			f.expectReads(t, 2, 1)
+			c, _ := newClient(urls, option)
+			p, err := c.FetchSessionProfile(t.Context(), exchange(t, c, tc.code))
+			if p != nil || err == nil || err.Error() != tc.message {
+				t.Errorf("profile = %+v, error = %v, want nil and %q", p, err, tc.message)
+			}
+		})
+	}
+	noToken := "auth: token response missing access_token"
+	if provider == "gitlab" {
+		noToken = "auth: gitlab token response missing access_token"
+	}
+	for _, tc := range []struct {
+		name, code, message string
+		requests            int32
+	}{
+		{"exchange-denied", "denied", "auth: " + provider + " oauth error: access_denied: declined", 1},
+		{"missing-token", "no-token", noToken, 1},
+		{"empty-code", "", "auth: empty OAuth code", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.expectReads(t, tc.requests, 0)
+			c, _ := newClient(urls, option)
+			e, err := c.ExchangeForSession(t.Context(), tc.code)
+			if e != (OAuthExchange{}) || err == nil || err.Error() != tc.message {
+				t.Errorf("expected empty exchange and %q, got error %v", tc.message, err)
+			}
+		})
+	}
+	t.Run("standalone", func(t *testing.T) {
+		f.expectReads(t, 1, 1)
+		c, _ := newClient(urls, option)
+		p, err := c.FetchProfile(t.Context(), "token-ok")
+		checkProfile(t, p, err, sessionProfileID, identity.ForgeUser{})
+	})
+	t.Run("sibling-exchange", func(t *testing.T) {
+		f.expectReads(t, 2, 1)
+		c, _ := newClient(urls, option)
+		sibling, _ := newClient(urls, option)
+		p, err := sibling.FetchSessionProfile(t.Context(), exchange(t, c, "ok"))
+		checkProfile(t, p, err, sessionProfileID, identity.ForgeUser{})
+	})
+	t.Run("transport", func(t *testing.T) {
+		f.expectReads(t, 2, 1)
+		_, sibling := newClient(urls)
+		c, client := newClient(urls, option)
+		p, err := c.FetchSessionProfile(t.Context(), exchange(t, c, "ok"))
+		checkProfile(t, p, err, sessionProfileID, want(host, sessionProfileID))
+		copyClient, _ := observeOAuth(client)
+		if copyClient == client || copyClient.Timeout != 30*time.Second ||
+			client.Transport != f.transport || client.Timeout != 30*time.Second || client.CheckRedirect != nil ||
+			sibling.Transport != nil || sibling.Timeout != 30*time.Second || sibling.CheckRedirect != nil ||
+			http.DefaultTransport != defaultTransport {
+			t.Error("transport option changed timeout, redirect policy, sibling or process defaults")
+		}
+	})
+	t.Run("default-transport", func(t *testing.T) {
+		f.expectReads(t, 2, 1)
+		u := OAuthURLs{AuthorizeURL: plain.URL + "/authorize", TokenURL: plain.URL + "/token", UserURL: plain.URL + "/user"}
+		c, _ := newClient(u)
+		p, err := c.FetchSessionProfile(t.Context(), exchange(t, c, "ok"))
+		checkProfile(t, p, err, sessionProfileID, identity.ForgeUser{})
+	})
+	t.Run("redirect-limit", func(t *testing.T) {
+		f.expectReads(t, 11, 0)
+		u := urls
+		u.UserURL = home.URL + "/loop/user"
+		c, _ := newClient(u, option)
+		p, err := c.FetchSessionProfile(t.Context(), exchange(t, c, "ok"))
+		if p != nil || err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+			t.Errorf("redirect loop: profile = %+v, error = %v", p, err)
+		}
+	})
+	t.Run("redirect-policy", func(t *testing.T) {
+		f.expectReads(t, 2, 0)
+		u := urls
+		u.UserURL = home.URL + "/jump/user"
+		c, client := newClient(u, option)
+		stop := errors.New("test policy refused hop")
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return stop }
+		p, err := c.FetchSessionProfile(t.Context(), exchange(t, c, "ok"))
+		if p != nil || !errors.Is(err, stop) {
+			t.Errorf("redirect refusal: profile = %+v, err = %v", p, err)
+		}
+	})
+	t.Run("same-id-distinct-providers", func(t *testing.T) {
+		f.expectReads(t, 4, 2)
+		gh := NewGitHubOAuth("id", "secret", "cb", urls, option)
+		gl := NewGitLabOAuth(home.URL, "id", "secret", "cb", GitLabOAuthURLs{
+			AuthorizeURL: urls.AuthorizeURL, TokenURL: urls.TokenURL, UserURL: urls.UserURL,
+		}, option)
+		a, err := gh.FetchSessionProfile(t.Context(), exchange(t, gh, "ok"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := gl.FetchSessionProfile(t.Context(), exchange(t, gl, "ok"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.observation != (identity.ForgeUser{Provider: "github", Subject: "github:Alice_org", Host: host, UserID: sessionProfileID}) ||
+			b.observation != (identity.ForgeUser{Provider: "gitlab", Subject: "gitlab:Lab.User", Host: host, UserID: sessionProfileID}) {
+			t.Errorf("provider collision: %+v and %+v", a.observation, b.observation)
+		}
+	})
+	t.Run("concurrent-callbacks", func(t *testing.T) {
+		f.expectReads(t, 5, 2)
+		c, _ := newClient(urls, option)
+		// Both exchanges finish before either profile read starts.
+		var direct, indirect OAuthExchange
+		var directErr, indirectErr error
+		var wg sync.WaitGroup
+		wg.Go(func() { direct, directErr = c.ExchangeForSession(t.Context(), "ok") })
+		wg.Go(func() { indirect, indirectErr = c.ExchangeForSession(t.Context(), "indirect") })
+		wg.Wait()
+		if directErr != nil || indirectErr != nil || direct.AccessToken() != "token-ok" || indirect.AccessToken() != "token-indirect" {
+			t.Fatalf("concurrent exchange failed or mixed tokens: %v, %v", directErr, indirectErr)
+		}
+		wg.Go(func() {
+			p, err := c.FetchSessionProfile(t.Context(), direct)
+			checkProfile(t, p, err, sessionProfileID, want(host, sessionProfileID))
+		})
+		wg.Go(func() {
+			p, err := c.FetchSessionProfile(t.Context(), indirect)
+			checkProfile(t, p, err, sessionProfileID+1, identity.ForgeUser{})
+		})
+		wg.Wait()
+	})
 }
