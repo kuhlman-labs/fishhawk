@@ -11,11 +11,10 @@ VALUES ($1, $2, $3, $4, $5)
 RETURNING *;
 
 -- name: CreateOAuthToken :one
--- OAuth device-flow path (E39.3 / #1708): stamp auth_method='oauth'
--- and the originating provider explicitly. The static Issue path
--- uses CreateToken and relies on the auth_method DEFAULT.
-INSERT INTO api_tokens (id, subject, token_hash, scopes, auth_method, provider)
-VALUES ($1, $2, $3, $4, 'oauth', $5)
+-- Device logins are accountless. Only dedicated ratification tokens
+-- carry a verified forge host and immutable user ID.
+INSERT INTO api_tokens (id, subject, token_hash, scopes, auth_method, provider, forge_host, forge_user_id)
+VALUES ($1, $2, $3, $4, 'oauth', $5, $6, $7)
 RETURNING *;
 
 -- name: GetTokenByHash :one
@@ -29,9 +28,8 @@ SELECT * FROM api_tokens
    AND revoked_at IS NULL;
 
 -- name: GetTokenByID :one
--- Returns the row regardless of revocation state — callers (the
--- DELETE handler) need to see revoked rows to return idempotent
--- 204s.
+-- Include revoked rows for idempotent DELETE and explicit revocation
+-- checks when re-reading a ratification credential.
 SELECT * FROM api_tokens
  WHERE id = $1;
 

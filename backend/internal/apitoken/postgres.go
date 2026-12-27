@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	tokendb "github.com/kuhlman-labs/fishhawk/backend/internal/apitoken/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // postgresRepo is the production Repository implementation.
@@ -83,6 +84,28 @@ func (r *postgresRepo) IssueOAuth(ctx context.Context, subject string, scopes []
 	if provider == "" {
 		return nil, errors.New("apitoken: provider required")
 	}
+	if scopes == nil {
+		scopes = []string{}
+	}
+	return r.issueOAuth(ctx, tokendb.CreateOAuthTokenParams{
+		Subject: subject, Scopes: scopes, Provider: &provider,
+	})
+}
+
+func (r *postgresRepo) IssueRatificationOAuth(ctx context.Context, user identity.ForgeUser) (*Token, error) {
+	if !user.Valid() {
+		return nil, identity.ErrInvalidForgeUser
+	}
+	return r.issueOAuth(ctx, tokendb.CreateOAuthTokenParams{
+		Subject:     user.Subject,
+		Scopes:      []string{RatificationScope},
+		Provider:    &user.Provider,
+		ForgeHost:   &user.Host,
+		ForgeUserID: &user.UserID,
+	})
+}
+
+func (r *postgresRepo) issueOAuth(ctx context.Context, params tokendb.CreateOAuthTokenParams) (*Token, error) {
 	plaintext, err := generatePlaintext()
 	if err != nil {
 		return nil, err
@@ -92,17 +115,9 @@ func (r *postgresRepo) IssueOAuth(ctx context.Context, subject string, scopes []
 		return nil, err
 	}
 
-	if scopes == nil {
-		scopes = []string{}
-	}
-	q := tokendb.New(r.pool)
-	row, err := q.CreateOAuthToken(ctx, tokendb.CreateOAuthTokenParams{
-		ID:        uuid.New(),
-		Subject:   subject,
-		TokenHash: hash,
-		Scopes:    scopes,
-		Provider:  pgtype.Text{String: provider, Valid: true},
-	})
+	params.ID = uuid.New()
+	params.TokenHash = hash
+	row, err := tokendb.New(r.pool).CreateOAuthToken(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("apitoken: create oauth: %w", err)
 	}
@@ -187,17 +202,18 @@ func rowToToken(r tokendb.ApiToken) *Token {
 		Scopes:    r.Scopes,
 		CreatedAt: r.CreatedAt.Time,
 	}
-	if r.AuthMethod.Valid {
-		out.AuthMethod = r.AuthMethod.String
+	if r.AuthMethod != nil {
+		out.AuthMethod = *r.AuthMethod
 	}
-	if r.Provider.Valid {
-		out.Provider = r.Provider.String
+	if r.Provider != nil {
+		out.Provider = *r.Provider
 	}
-	// NULL account_id → "" (untenanted, ADR-057 / E44.5). Only GetTokenByHash
-	// and CreateToken (#4506) select the column; the other ApiToken-returning
-	// queries (CreateOAuthToken, GetTokenByID, ListTokensForSubject,
-	// RevokeToken) leave it nil, which maps to "" here — those paths don't
-	// consume the account.
+	if r.ForgeHost != nil {
+		out.ForgeHost = *r.ForgeHost
+	}
+	if r.ForgeUserID != nil {
+		out.ForgeUserID = *r.ForgeUserID
+	}
 	if r.AccountID != nil {
 		out.AccountID = r.AccountID.String()
 	}
@@ -212,9 +228,9 @@ func rowToToken(r tokendb.ApiToken) *Token {
 	return out
 }
 
-// Compile-time checks: the production repo satisfies both the base
-// Repository and the additive OAuthIssuer capability seam.
+// The production repository implements both device-login capabilities.
 var (
-	_ Repository  = (*postgresRepo)(nil)
-	_ OAuthIssuer = (*postgresRepo)(nil)
+	_ Repository         = (*postgresRepo)(nil)
+	_ OAuthIssuer        = (*postgresRepo)(nil)
+	_ RatificationIssuer = (*postgresRepo)(nil)
 )
