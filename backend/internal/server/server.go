@@ -760,6 +760,10 @@ type Config struct {
 	// in-Fishhawk gates still work without it.
 	ExternalURL string
 
+	// WebDir holds the built Web UI. When set, the server answers page
+	// addresses the API doesn't own with it (webui.go). Empty serves the API only.
+	WebDir string
+
 	// RoleResolver expands `@org/team` references in the workflow
 	// spec to a GitHub-login allowlist and decides whether an
 	// approver subject is authorized for a gate. Wired by the
@@ -2206,6 +2210,7 @@ func (s *Server) buildHandler() http.Handler {
 	var h http.Handler = mux
 	h = s.csrf(h)
 	h = s.bearerAuth(s.cfg.APITokenRepo, s.cfg.MCPTokenRepo, s.cfg.AuthRepo)(h)
+	h = s.webUI(h)
 	h = logging(s.cfg.Logger)(h)
 	h = requestID(h)
 	h = recovery(s.cfg.Logger)(h)
