@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -123,6 +125,10 @@ func (f *fakeGitLab) serveGitLabTokenTable(table map[string]glIssued) {
 	})
 }
 
+func glMember(username string, level int) gitLabMember {
+	return gitLabMember{gitLabUser: gitLabUser{Username: username}, AccessLevel: &level}
+}
+
 // membersPage renders a members-endpoint page body.
 func membersPage(members ...gitLabMember) string {
 	b, err := json.Marshal(members)
@@ -139,10 +145,7 @@ func membersPage(members ...gitLabMember) string {
 func prefixCollisionPage(login string) string {
 	members := make([]gitLabMember, 0, gitLabMembersPerPage)
 	for i := 1; i <= gitLabMembersPerPage; i++ {
-		members = append(members, gitLabMember{
-			Username:    login + "-" + strconv.Itoa(i),
-			AccessLevel: gitLabAccessOwner,
-		})
+		members = append(members, glMember(login+"-"+strconv.Itoa(i), gitLabAccessOwner))
 	}
 	return membersPage(members...)
 }
@@ -168,8 +171,8 @@ func TestNewGitLabIdentityProvider_NormalizesBaseURL(t *testing.T) {
 			if !ok {
 				t.Fatal("NewGitLabIdentityProvider did not return *GitLabIdentityProvider")
 			}
-			if p.baseURL != tc.want {
-				t.Errorf("baseURL = %q, want %q", p.baseURL, tc.want)
+			if p.base() != tc.want {
+				t.Errorf("baseURL = %q, want %q", p.base(), tc.want)
 			}
 		})
 	}
@@ -602,8 +605,8 @@ func TestGitLabVerifyAccessToken(t *testing.T) {
 		{name: "happy path", token: "glpat-x", status: http.StatusOK, body: `{"id":7,"username":"alice"}`, want: "gitlab:alice"},
 		{name: "username is trimmed", token: "glpat-x", status: http.StatusOK, body: `{"id":7,"username":"  alice  "}`, want: "gitlab:alice"},
 		{name: "non-200 is an error", token: "glpat-x", status: http.StatusUnauthorized, body: `{"message":"401 Unauthorized"}`, wantErr: "gitlab get user: 401"},
-		{name: "missing username is an error", token: "glpat-x", status: http.StatusOK, body: `{"id":7}`, wantErr: "carried no id/username"},
-		{name: "missing id is an error", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice"}`, wantErr: "carried no id/username"},
+		{name: "missing username is an error", token: "glpat-x", status: http.StatusOK, body: `{"id":7}`, wantErr: ErrInvalidForgeUser.Error()},
+		{name: "ordinary login needs no id", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice"}`, want: "gitlab:alice"},
 		{name: "undecodable body is an error", token: "glpat-x", status: http.StatusOK, body: `not json`, wantErr: "decode gitlab user"},
 		// The empty-token case is served by a HAPPY handler on purpose:
 		// if the pre-flight refusal were removed, the call would SUCCEED
@@ -800,7 +803,7 @@ func TestGitLabPermissionLevel_AccessLevelMapping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeGitLab(t)
 			f.route("/api/v4/projects/owner%2Frepo/members/all", func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: tc.level})))
+				_, _ = w.Write([]byte(membersPage(glMember("alice", tc.level))))
 			})
 			p := newTestGitLabProvider(f)
 
@@ -829,7 +832,7 @@ func TestGitLabPermissionLevel_GuestDoesNotSatisfyWrite(t *testing.T) {
 func TestGitLabPermissionLevel_NotAMember(t *testing.T) {
 	f := newFakeGitLab(t)
 	f.route("/api/v4/projects/owner%2Frepo/members/all", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "bob", AccessLevel: gitLabAccessOwner})))
+		_, _ = w.Write([]byte(membersPage(glMember("bob", gitLabAccessOwner))))
 	})
 	p := newTestGitLabProvider(f)
 
@@ -916,9 +919,9 @@ func TestGitLabMembers_ServerError(t *testing.T) {
 	})
 	p := newTestGitLabProvider(f)
 
-	if _, err := p.PermissionLevel(context.Background(), "owner/repo", "gitlab:alice"); err == nil ||
-		!strings.Contains(err.Error(), "gitlab members: 500") {
-		t.Fatalf("err = %v, want a 'gitlab members: 500' error", err)
+	var status *ForgeStatusError
+	if _, err := p.PermissionLevel(context.Background(), "owner/repo", "gitlab:alice"); !errors.As(err, &status) || status.StatusCode != 500 {
+		t.Fatalf("err = %v, want forge status 500", err)
 	}
 }
 
@@ -929,8 +932,7 @@ func TestGitLabMembers_UndecodableBody(t *testing.T) {
 	})
 	p := newTestGitLabProvider(f)
 
-	if _, err := p.PermissionLevel(context.Background(), "owner/repo", "gitlab:alice"); err == nil ||
-		!strings.Contains(err.Error(), "decode gitlab members") {
+	if _, err := p.PermissionLevel(context.Background(), "owner/repo", "gitlab:alice"); !errors.Is(err, ErrInvalidPermissionResponse) {
 		t.Fatalf("err = %v, want a decode error", err)
 	}
 }
@@ -1024,7 +1026,7 @@ func TestGitLabPermissionLevel_ExactMatchOnSecondPage(t *testing.T) {
 					_, _ = w.Write([]byte(prefixCollisionPage("alice")))
 					return
 				}
-				_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessDeveloper})))
+				_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessDeveloper))))
 			})
 			p := newTestGitLabProvider(f)
 
@@ -1063,7 +1065,7 @@ func TestGitLabResolveMembership_ExactMatchOnSecondPage(t *testing.T) {
 					_, _ = w.Write([]byte(prefixCollisionPage("alice")))
 					return
 				}
-				_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessReporter})))
+				_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessReporter))))
 			})
 			p := newTestGitLabProvider(f)
 
@@ -1091,10 +1093,10 @@ func TestGitLabPermissionLevel_ExactMatchBeforePrefixCollision(t *testing.T) {
 			t.Errorf("query = %q, want alice (the narrowing filter is still sent)", got)
 		}
 		_, _ = w.Write([]byte(membersPage(
-			gitLabMember{Username: "alice-1", AccessLevel: gitLabAccessOwner},
-			gitLabMember{Username: "alicia", AccessLevel: gitLabAccessMaintainer},
-			gitLabMember{Username: "alice", AccessLevel: gitLabAccessGuest},
-			gitLabMember{Username: "alice-2", AccessLevel: gitLabAccessOwner},
+			glMember("alice-1", gitLabAccessOwner),
+			glMember("alicia", gitLabAccessMaintainer),
+			glMember("alice", gitLabAccessGuest),
+			glMember("alice-2", gitLabAccessOwner),
 		)))
 	})
 	p := newTestGitLabProvider(f)
@@ -1113,7 +1115,7 @@ func TestGitLabPermissionLevel_ExactMatchBeforePrefixCollision(t *testing.T) {
 func TestGitLabPermissionLevel_ExactMatchIsCaseSensitive(t *testing.T) {
 	f := newFakeGitLab(t)
 	f.route("/api/v4/projects/owner%2Frepo/members/all", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "Alice", AccessLevel: gitLabAccessOwner})))
+		_, _ = w.Write([]byte(membersPage(glMember("Alice", gitLabAccessOwner))))
 	})
 	p := newTestGitLabProvider(f)
 
@@ -1148,10 +1150,10 @@ func TestGitLabMembers_ForeignSubject_NoNetworkCall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeGitLab(t)
 			f.route("/api/v4/projects/owner%2Frepo/members/all", func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessOwner})))
+				_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessOwner))))
 			})
 			f.route("/api/v4/groups/acme/members/all", func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessOwner})))
+				_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessOwner))))
 			})
 			p := newTestGitLabProvider(f)
 
@@ -1176,7 +1178,7 @@ func TestGitLabMembers_ForeignSubject_NoNetworkCall(t *testing.T) {
 func TestGitLabResolveMembership_NonPositiveAccessLevel(t *testing.T) {
 	f := newFakeGitLab(t)
 	f.route("/api/v4/groups/acme/members/all", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: 0})))
+		_, _ = w.Write([]byte(membersPage(glMember("alice", 0))))
 	})
 	p := newTestGitLabProvider(f)
 
@@ -1202,7 +1204,7 @@ func TestGitLabMembers_DeploymentCredentialAttached(t *testing.T) {
 	f.route("/api/v4/projects/owner%2Frepo/members/all", func(w http.ResponseWriter, r *http.Request) {
 		gotPrivate = r.Header.Get("PRIVATE-TOKEN")
 		gotAuth = r.Header.Get("Authorization")
-		_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessDeveloper})))
+		_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessDeveloper))))
 	})
 	p := newTestGitLabProvider(f)
 	p.token = func(context.Context) (string, error) { return "deployment-token", nil }
@@ -1245,7 +1247,7 @@ func TestGitLabMembers_CrossOriginRedirect_RefusedAndCredentialNotLeaked(t *test
 		// Answer the authorization question wrongly-in-our-favour, so a
 		// followed redirect is visible as a granted permission and not
 		// merely as a transport error.
-		_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessOwner})))
+		_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessOwner))))
 	}))
 	t.Cleanup(attacker.Close)
 
@@ -1622,7 +1624,7 @@ func TestGitLabMembers_SameOriginRedirect_Followed(t *testing.T) {
 	})
 	f.route("/api/v4/projects/owner%2Frepo/members/all/", func(w http.ResponseWriter, r *http.Request) {
 		gotPrivate = r.Header.Get("PRIVATE-TOKEN")
-		_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessDeveloper})))
+		_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessDeveloper))))
 	})
 	p := newTestGitLabProvider(f)
 	p.token = func(context.Context) (string, error) { return "deployment-token", nil }
@@ -1680,7 +1682,7 @@ func TestGitLabMembers_AnonymousWhenUnconfigured(t *testing.T) {
 	var sawAuth bool
 	f.route("/api/v4/projects/owner%2Frepo/members/all", func(w http.ResponseWriter, r *http.Request) {
 		sawAuth = r.Header.Get("PRIVATE-TOKEN") != "" || r.Header.Get("Authorization") != ""
-		_, _ = w.Write([]byte(membersPage()))
+		_, _ = w.Write([]byte("[]"))
 	})
 	p := newTestGitLabProvider(f) // token accessor left nil
 
@@ -1700,7 +1702,7 @@ func TestGitLabMembers_EmptyTokenSendsNoHeader(t *testing.T) {
 	var hadHeader bool
 	f.route("/api/v4/projects/owner%2Frepo/members/all", func(w http.ResponseWriter, r *http.Request) {
 		_, hadHeader = r.Header["Private-Token"]
-		_, _ = w.Write([]byte(membersPage()))
+		_, _ = w.Write([]byte("[]"))
 	})
 	p := newTestGitLabProvider(f)
 	p.token = func(context.Context) (string, error) { return "", nil }
@@ -1726,8 +1728,8 @@ func TestGitLabMembers_TokenAccessorError(t *testing.T) {
 	p.token = func(context.Context) (string, error) { return "", errors.New("vault down") }
 
 	_, err := p.PermissionLevel(context.Background(), "owner/repo", "gitlab:alice")
-	if err == nil || !strings.Contains(err.Error(), "resolve gitlab token") {
-		t.Fatalf("err = %v, want an 'identity: resolve gitlab token' wrap", err)
+	if !errors.Is(err, ErrCredentialAccessor) {
+		t.Fatalf("err = %v, want ErrCredentialAccessor", err)
 	}
 	if n := f.requestCount(); n != 0 {
 		t.Errorf("made %d request(s); a failing accessor must abort before the HTTP call", n)
@@ -1744,10 +1746,10 @@ func TestGitLabMembers_TokenAccessorError(t *testing.T) {
 func TestGitLabProvider_ConcurrentReads(t *testing.T) {
 	f := newFakeGitLab(t)
 	f.route("/api/v4/projects/owner%2Frepo/members/all", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessDeveloper})))
+		_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessDeveloper))))
 	})
 	f.route("/api/v4/groups/acme/members/all", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(membersPage(gitLabMember{Username: "alice", AccessLevel: gitLabAccessDeveloper})))
+		_, _ = w.Write([]byte(membersPage(glMember("alice", gitLabAccessDeveloper))))
 	})
 	p := newTestGitLabProvider(f)
 	p.token = func(context.Context) (string, error) { return "deployment-token", nil }
@@ -1815,5 +1817,526 @@ func TestGitLabLoginFromSubject(t *testing.T) {
 				t.Errorf("gitLabLoginFromSubject(%q) = (%q, %v), want (%q, %v)", tc.subject, got, ok, tc.want, tc.wantOK)
 			}
 		})
+	}
+}
+
+type glTransport func(*http.Request) (*http.Response, error)
+
+func (f glTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+const (
+	glRoot        = "https://GL.Example:8443/team/"
+	glHost        = "gl.example:8443"
+	glInfo        = `{"application":{"uid":"device-client"}}`
+	glOwner       = `{"username":"Alice","id":9007199254740993}`
+	glMembers     = `[{"username":"Alice","id":9007199254740995,"access_level":40}]`
+	glUserPath    = "/api/v4/user"
+	glProjectPath = "/api/v4/projects/acme%2Fwidgets/members/all"
+)
+
+func glReply(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+}
+
+// A valid response precedes the read error, so ignoring it would succeed.
+func glInterruptedBody(body string) io.ReadCloser {
+	return io.NopCloser(io.MultiReader(strings.NewReader(body), iotest.ErrReader(errors.New("private-marker"))))
+}
+
+func glSuccess(path string) string {
+	switch {
+	case strings.HasSuffix(path, tokenInfoPath):
+		return glInfo
+	case strings.HasSuffix(path, glUserPath):
+		return glOwner
+	default:
+		return glMembers
+	}
+}
+
+func deviceGitLab(base string, transport glTransport) *GitLabIdentityProvider {
+	p := NewGitLabIdentityProvider(base, "device-client", nil).(*GitLabIdentityProvider)
+	p.httpClient.Transport = transport
+	return p
+}
+
+func TestGitLabDeviceIdentity(t *testing.T) {
+	ctx := t.Context()
+	owner := ForgeUser{Provider: ProviderGitLab, Subject: "gitlab:Alice", Host: glHost, UserID: 9007199254740993}
+	holder := ForgeUser{Provider: ProviderGitLab, Subject: "gitlab:Alice", Host: glHost, UserID: 9007199254740995}
+
+	t.Run("member_pages", func(t *testing.T) {
+		var paths []string
+		var accesses int
+		p := deviceGitLab(glRoot, func(r *http.Request) (*http.Response, error) {
+			path := r.URL.EscapedPath()
+			paths = append(paths, path)
+			if r.Method != http.MethodGet || r.URL.Scheme != "https" || r.URL.Host != glHost {
+				t.Error("request left canonical HTTPS root, check identity/README.md")
+			}
+			if path == "/team"+glProjectPath {
+				q := r.URL.Query()
+				page := len(paths) - 2
+				if q.Get("query") != "Alice" || q.Get("per_page") != "100" || q.Get("page") != strconv.Itoa(page) || len(q) != 3 {
+					t.Fatal("members query did not follow the bounded walk")
+				}
+				if r.Header.Get("PRIVATE-TOKEN") != "deployment" || r.Header.Get("Authorization") != "" || accesses != page {
+					t.Error("member read must use only the deployment credential")
+				}
+				if page == 1 {
+					resp := glReply(200, `[{"username":"Alice-x","id":1,"access_level":50},{"username":"alice","id":2,"access_level":50}]`)
+					// Only the relation is authoritative. Never fetch the advertised URL.
+					resp.Header.Set("Link", `<https://other.example/wrong>; rel="next"`)
+					return resp, nil
+				}
+			} else if r.Header.Get("Authorization") != "Bearer submitted" || r.Header.Get("PRIVATE-TOKEN") != "" || accesses != 0 || r.URL.RawQuery != "" {
+				t.Error("token-info and owner reads must use only the submitted bearer")
+			}
+			return glReply(200, glSuccess(path)), nil
+		})
+		p.token = func(context.Context) (string, error) {
+			accesses++
+			return "deployment", nil
+		}
+		got, err := p.VerifyDeviceIdentity(ctx, "submitted")
+		if err != nil || got != owner {
+			t.Fatalf("owner = %+v, %v, want %+v", got, err, owner)
+		}
+		got, tier, err := p.PermissionIdentity(ctx, "acme/widgets", owner.Subject)
+		if err != nil || got != holder || tier != PermissionMaintain {
+			t.Errorf("member = %+v, %s, %v, want exact page-two holder and maintain", got, tier, err)
+		}
+		if strings.Join(paths, " ") != "/team/oauth/token/info /team/api/v4/user /team"+glProjectPath+" /team"+glProjectPath {
+			t.Errorf("wrong order, prefix or page count: %v", paths)
+		}
+	})
+
+	t.Run("exact_login", func(t *testing.T) {
+		p := deviceGitLab(glRoot, func(r *http.Request) (*http.Response, error) {
+			switch r.URL.EscapedPath() {
+			case "/team" + glUserPath:
+				return glReply(200, `{"username":" Alice ","id":7}`), nil
+			case "/team" + glProjectPath:
+				return glReply(200, `[{"username":"Alice","id":7,"access_level":50}]`), nil
+			}
+			return glReply(200, glInfo), nil
+		})
+		user, err := p.VerifyDeviceIdentity(ctx, "submitted")
+		if err != nil || user.Subject != "gitlab: Alice " {
+			t.Fatalf("owner username changed: %+v, %v", user, err)
+		}
+		got, tier, err := p.PermissionIdentity(ctx, "acme/widgets", user.Subject)
+		if !errors.Is(err, ErrInvalidForgeUser) || got != (ForgeUser{}) || tier != PermissionNone {
+			t.Fatalf("inexact match: %+v, %s, %v", got, tier, err)
+		}
+	})
+
+	t.Run("default_instance", func(t *testing.T) {
+		p := deviceGitLab("", func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "gitlab.com" || r.URL.Scheme != "https" {
+				t.Error("expected the HTTPS GitLab SaaS default")
+			}
+			return glReply(200, glSuccess(r.URL.Path)), nil
+		})
+		got, err := p.VerifyDeviceIdentity(ctx, "submitted")
+		if err != nil || got.Host != "gitlab.com" {
+			t.Fatalf("default instance: %+v, %v", got, err)
+		}
+	})
+
+	t.Run("transport_copy", func(t *testing.T) {
+		var calls [2]int
+		record := func(i int) glTransport {
+			return func(r *http.Request) (*http.Response, error) {
+				calls[i]++
+				return glReply(200, glSuccess(r.URL.Path)), nil
+			}
+		}
+		p := deviceGitLab(glRoot, record(0))
+		other := p.WithTransport(record(1))
+		if other == p || other.httpClient == p.httpClient || other.httpClient.Timeout != p.httpClient.Timeout {
+			t.Fatal("WithTransport must preserve timeout on a private client copy")
+		}
+		for _, provider := range []*GitLabIdentityProvider{other, p} {
+			if got, err := provider.VerifyDeviceIdentity(ctx, "submitted"); got != owner || err != nil {
+				t.Fatalf("owner = %+v, %v", got, err)
+			}
+		}
+		if calls != [2]int{2, 2} {
+			t.Errorf("transport calls = %v, want two per copy", calls)
+		}
+	})
+
+	for _, root := range []string{"http://gl.example", "https://gl.example/team//", " https://gl.example", "   ", "https://user@gl.example", "https://gl.example:0", "https://gl.example/%"} {
+		t.Run("bad_root/"+root, func(t *testing.T) {
+			calls := 0
+			p := deviceGitLab(root, func(r *http.Request) (*http.Response, error) {
+				calls++
+				return glReply(200, glSuccess(r.URL.Path)), nil
+			})
+			p.token = func(context.Context) (string, error) {
+				t.Error("invalid root reached deployment credential")
+				return "deployment", nil
+			}
+			got, err := p.VerifyDeviceIdentity(ctx, "submitted")
+			member, tier, permErr := p.PermissionIdentity(ctx, "acme/widgets", owner.Subject)
+			if !errors.Is(err, ErrUnsafeBase) || !errors.Is(permErr, ErrUnsafeBase) || calls != 0 ||
+				got != (ForgeUser{}) || member != (ForgeUser{}) || tier != PermissionNone {
+				t.Errorf("bad root: owner err=%v, member err=%v, calls=%d, want typed refusals before HTTP", err, permErr, calls)
+			}
+		})
+	}
+
+	for _, subject := range []string{"Alice", "github:Alice", "gitlab:", "gitlab: "} {
+		t.Run("bad_subject/"+subject, func(t *testing.T) {
+			p := deviceGitLab(glRoot, func(*http.Request) (*http.Response, error) {
+				t.Error("invalid subject reached members endpoint")
+				return glReply(200, glMembers), nil
+			})
+			got, tier, err := p.PermissionIdentity(ctx, "acme/widgets", subject)
+			if !errors.Is(err, ErrInvalidForgeUser) || got != (ForgeUser{}) || tier != PermissionNone {
+				t.Fatalf("bad subject: %+v, %s, %v", got, tier, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, info string
+		status     int
+		want       error
+	}{
+		{"missing_client", glInfo, 200, ErrClientCredentialUnconfigured},
+		{"foreign", `{"application":{"uid":"Device-client"}}`, 200, ErrTokenClientMismatch},
+		{"absent", `{}`, 200, ErrTokenClientMismatch},
+		{"null", `{"application":null}`, 200, ErrTokenClientMismatch},
+		{"null_uid", `{"application":{"uid":null}}`, 200, ErrTokenClientMismatch},
+		{"refused", glInfo, 401, ErrIntrospectionRefused},
+		{"invalid_json", `{`, 200, ErrIntrospectionFailed},
+		{"unreadable", glInfo, 200, ErrIntrospectionFailed},
+		{"limited", glInfo, 429, ErrRateLimited},
+	} {
+		t.Run("binding/"+tc.name, func(t *testing.T) {
+			calls := 0
+			p := deviceGitLab(glRoot, func(r *http.Request) (*http.Response, error) {
+				calls++
+				if strings.HasSuffix(r.URL.Path, tokenInfoPath) {
+					resp := glReply(tc.status, tc.info)
+					if tc.name == "unreadable" {
+						resp.Body = glInterruptedBody(tc.info)
+					}
+					resp.Header.Set("Retry-After", "private-marker")
+					return resp, nil
+				}
+				return glReply(200, glSuccess(r.URL.Path)), nil
+			})
+			wantCalls := 1
+			if tc.name == "missing_client" {
+				p.deviceClientID = ""
+				wantCalls = 0
+			}
+			got, err := p.VerifyDeviceIdentity(ctx, "submitted")
+			if got != (ForgeUser{}) || !errors.Is(err, tc.want) || calls != wantCalls || strings.Contains(err.Error(), "private-marker") {
+				t.Fatalf("binding: %+v, %v, calls=%d, want %v and %d calls", got, err, calls, tc.want, wantCalls)
+			}
+		})
+	}
+
+	t.Run("empty_token", func(t *testing.T) {
+		p := deviceGitLab(glRoot, func(r *http.Request) (*http.Response, error) {
+			t.Error("empty token reached forge")
+			return glReply(200, glSuccess(r.URL.Path)), nil
+		})
+		if got, err := p.VerifyDeviceIdentity(ctx, ""); got != (ForgeUser{}) || err == nil || !strings.Contains(err.Error(), "access token is empty") {
+			t.Fatalf("empty token: %+v, %v", got, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"refused", 401, glOwner, ErrInvalidForgeUser},
+		{"limited", 429, glOwner, ErrRateLimited},
+		{"trailing", 200, glOwner + "{}", ErrInvalidForgeUser},
+		{"oversized", 200, glOwner + strings.Repeat(" ", 4<<20), ErrInvalidForgeUser},
+		{"unreadable", 200, glOwner, ErrTransport},
+	} {
+		t.Run("owner/"+tc.name, func(t *testing.T) {
+			p := deviceGitLab(glRoot, func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, tokenInfoPath) {
+					return glReply(200, glInfo), nil
+				}
+				resp := glReply(tc.status, tc.body)
+				resp.Header.Set("Retry-After", "private-marker")
+				if tc.name == "unreadable" {
+					resp.Body = glInterruptedBody(tc.body)
+				}
+				return resp, nil
+			})
+			got, err := p.VerifyDeviceIdentity(ctx, "submitted")
+			if got != (ForgeUser{}) || !errors.Is(err, tc.want) || strings.Contains(err.Error(), "private-marker") {
+				t.Errorf("owner: %+v, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct{ name, fields string }{
+		{"missing_id", `"username":"Alice"`},
+		{"null_id", `"username":"Alice","id":null`},
+		{"string_id", `"username":"Alice","id":"12"`},
+		{"fractional_id", `"username":"Alice","id":1.5`},
+		{"overflow", `"username":"Alice","id":9223372036854775808`},
+		{"zero", `"username":"Alice","id":0`},
+		{"negative", `"username":"Alice","id":-1`},
+		{"missing_login", `"id":12`},
+		{"null_login", `"id":12,"username":null`},
+		{"empty_login", `"id":12,"username":""`},
+		{"blank_login", `"id":12,"username":" "`},
+		{"malformed", `"id":12,"username":"Alice",`},
+	} {
+		t.Run("fields/"+tc.name, func(t *testing.T) {
+			calls := 0
+			p := deviceGitLab(glRoot, func(r *http.Request) (*http.Response, error) {
+				calls++
+				switch r.URL.EscapedPath() {
+				case "/team" + tokenInfoPath:
+					return glReply(200, glInfo), nil
+				case "/team" + glUserPath:
+					return glReply(200, "{"+tc.fields+"}"), nil
+				default:
+					return glReply(200, "[{"+tc.fields+`,"access_level":50}]`), nil
+				}
+			})
+			got, err := p.VerifyDeviceIdentity(ctx, "submitted")
+			if got != (ForgeUser{}) || !errors.Is(err, ErrInvalidForgeUser) || calls != 2 {
+				t.Errorf("invalid owner: %+v, %v, calls=%d", got, err, calls)
+			}
+			want := ErrInvalidForgeUser
+			if tc.name == "malformed" {
+				want = ErrInvalidPermissionResponse
+			}
+			got, tier, err := p.PermissionIdentity(ctx, "acme/widgets", owner.Subject)
+			if got != (ForgeUser{}) || tier != PermissionNone || !errors.Is(err, want) || calls != 3 {
+				t.Errorf("invalid member: %+v, %s, %v, calls=%d, want %v", got, tier, err, calls, want)
+			}
+		})
+	}
+}
+
+// Each bound hides a usable privileged match. Removing the cap must admit
+// it, rather than merely failing later on truncated JSON or a timeout.
+func TestGitLabDeviceIdentityBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name, diagnostic string
+		calls            int
+	}{
+		{"page_cap", "50 pages", 50},
+		{"byte_cap", "4194304 bytes", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			p := deviceGitLab(glRoot, func(r *http.Request) (*http.Response, error) {
+				calls++
+				if tc.name == "byte_cap" {
+					return glReply(200, glMembers+strings.Repeat(" ", (4<<20)+1-len(glMembers))), nil
+				}
+				if calls > 50 {
+					return glReply(200, glMembers), nil
+				}
+				resp := glReply(200, "[]")
+				resp.Header.Set("Link", `</next>; rel="next"`)
+				return resp, nil
+			})
+			got, tier, err := p.PermissionIdentity(t.Context(), "acme/widgets", "gitlab:Alice")
+			if got != (ForgeUser{}) || tier != PermissionNone || calls != tc.calls || !errors.Is(err, ErrInvalidPermissionResponse) || !strings.Contains(err.Error(), tc.diagnostic) {
+				t.Fatalf("bound: %+v, %s, %v, calls=%d, want %s after %d calls", got, tier, err, calls, tc.diagnostic, tc.calls)
+			}
+		})
+	}
+}
+
+func TestGitLabDeviceIdentityOrigins(t *testing.T) {
+	for _, leg := range []struct {
+		name, path string
+		refusal    error
+	}{
+		{"binding", tokenInfoPath, ErrIntrospectionFailed},
+		{"owner", glUserPath, ErrTransport},
+		{"members", glProjectPath, ErrTransport},
+	} {
+		for _, kind := range []string{"cross_origin", "downgrade", "userinfo", "same_origin", "cap"} {
+			t.Run(leg.name+"/"+kind, func(t *testing.T) {
+				var hops, hits atomic.Int32
+				target := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hits.Add(1)
+					_, _ = io.WriteString(w, glSuccess(leg.path))
+				})
+				var destination string
+				switch kind {
+				case "cross_origin":
+					other := httptest.NewTLSServer(target)
+					t.Cleanup(other.Close)
+					destination = other.URL + "/final"
+				case "downgrade":
+					plain := httptest.NewServer(target)
+					t.Cleanup(plain.Close)
+					destination = plain.URL + "/final"
+				}
+				instance := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					path := r.URL.EscapedPath()
+					switch path {
+					case "/final":
+						target.ServeHTTP(w, r)
+					case leg.path, "/hop":
+						n := hops.Add(1)
+						if leg.path == glProjectPath {
+							if r.Header.Get("PRIVATE-TOKEN") != "deployment" || r.Header.Get("Authorization") != "" {
+								t.Error("member redirect changed credential")
+							}
+						} else if r.Header.Get("Authorization") != "Bearer submitted" || r.Header.Get("PRIVATE-TOKEN") != "" {
+							t.Error("verification redirect changed credential")
+						}
+						// Make the unsafe redirect the second hop. The cap fixture
+						// terminates successfully on request 11 if the guard is gone.
+						next := destination
+						switch {
+						case n == 1 || (kind == "cap" && n < 10):
+							next = "/hop"
+						case kind == "userinfo":
+							next = "https://user@" + r.Host + "/final"
+						case kind == "cap" || kind == "same_origin":
+							next = "/final"
+						}
+						http.Redirect(w, r, next, http.StatusFound)
+					default:
+						_, _ = io.WriteString(w, glSuccess(path))
+					}
+				}))
+				t.Cleanup(instance.Close)
+				p := NewGitLabIdentityProvider(instance.URL, "device-client", func(context.Context) (string, error) {
+					return "deployment", nil
+				}).(*GitLabIdentityProvider).WithTransport(instance.Client().Transport)
+				var user ForgeUser
+				tier := PermissionNone
+				var err error
+				if leg.path == glProjectPath {
+					user, tier, err = p.PermissionIdentity(t.Context(), "acme/widgets", "gitlab:Alice")
+				} else {
+					user, err = p.VerifyDeviceIdentity(t.Context(), "submitted")
+				}
+				if kind == "same_origin" {
+					if err != nil || !user.Valid() || user.Host != strings.TrimPrefix(instance.URL, "https://") || hops.Load() != 2 || hits.Load() != 1 ||
+						(leg.path == glProjectPath && tier != PermissionMaintain) {
+						t.Fatalf("same origin: %+v, %s, %v, hops=%d hits=%d", user, tier, err, hops.Load(), hits.Load())
+					}
+					return
+				}
+				wantHops := int32(2)
+				if kind == "cap" {
+					wantHops = 10
+				}
+				if hits.Load() != 0 || hops.Load() != wantHops || !errors.Is(err, leg.refusal) || user != (ForgeUser{}) || tier != PermissionNone {
+					t.Errorf("redirect: %+v, %s, %v, hops=%d hits=%d, want %d requests and zero target hits", user, tier, err, hops.Load(), hits.Load(), wantHops)
+				}
+			})
+		}
+	}
+}
+
+func TestGitLabPermissionFailureClass(t *testing.T) {
+	t.Run("invalid_request", func(t *testing.T) {
+		p := deviceGitLab("https://gl.example/%", func(r *http.Request) (*http.Response, error) {
+			t.Error("malformed request reached transport")
+			return glReply(200, glSuccess(r.URL.Path)), nil
+		})
+		if _, err := p.VerifyAccessToken(t.Context(), "submitted"); !errors.Is(err, ErrIntrospectionFailed) {
+			t.Errorf("token-info request build error = %v, want ErrIntrospectionFailed", err)
+		}
+		if member, err := p.ResolveMembership(t.Context(), "acme", "gitlab:Alice"); !errors.Is(err, ErrTransport) || member {
+			t.Errorf("group request build error = %v, member=%v, want ErrTransport and false", err, member)
+		}
+		if _, err := p.readUser(t.Context(), p.base(), "submitted"); !errors.Is(err, ErrTransport) {
+			t.Errorf("user request build error = %v, want ErrTransport", err)
+		}
+		if tier, err := p.PermissionLevel(t.Context(), "acme/widgets", "gitlab:Alice"); !errors.Is(err, ErrTransport) || tier != PermissionNone {
+			t.Errorf("permission request build error = %v, tier=%s, want ErrTransport and none", err, tier)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"limited403", 403, glMembers, ErrRateLimited},
+		{"limited429", 429, glMembers, ErrRateLimited},
+		{"unauthorized", 401, "private-marker", nil},
+		{"unavailable", 502, "private-marker", nil},
+		{"transport", 0, "", ErrTransport},
+		{"read_failure", 200, glMembers, ErrTransport},
+		{"accessor", 200, glMembers, ErrCredentialAccessor},
+		{"malformed", 200, "private-marker", ErrInvalidPermissionResponse},
+		{"null_page", 200, "null", ErrInvalidPermissionResponse},
+		{"missing_level", 200, "[" + glOwner + "]", ErrInvalidPermissionResponse},
+		{"null_level", 200, `[{"id":12,"username":"Alice","access_level":null}]`, ErrInvalidPermissionResponse},
+		{"invalid_level", 200, `[{"id":12,"username":"Alice","access_level":"50"}]`, ErrInvalidPermissionResponse},
+		{"missing_id", 200, `[{"username":"Alice","access_level":50}]`, ErrInvalidForgeUser},
+		{"not_found", 404, glMembers, ErrInvalidForgeUser},
+		{"no_match", 200, "[]", ErrInvalidForgeUser},
+	} {
+		for _, mode := range []string{"ordinary", "strict"} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				calls := 0
+				p := deviceGitLab(glRoot, func(*http.Request) (*http.Response, error) {
+					calls++
+					if tc.status == 0 {
+						return nil, errors.New("private-marker")
+					}
+					resp := glReply(tc.status, tc.body)
+					if tc.name == "read_failure" {
+						resp.Body = glInterruptedBody(tc.body)
+					}
+					resp.Header.Set("RateLimit-Remaining", "0")
+					resp.Header.Set("RateLimit-Reset", "private-marker")
+					return resp, nil
+				})
+				wantCalls := 1
+				if tc.name == "accessor" {
+					wantCalls = 0
+					p.token = func(context.Context) (string, error) { return "", errors.New("private-marker") }
+				}
+				want, wantTier := tc.want, PermissionNone
+				var user ForgeUser
+				var tier Permission
+				var err error
+				if mode == "strict" {
+					user, tier, err = p.PermissionIdentity(t.Context(), "acme/widgets", "gitlab:Alice")
+				} else {
+					tier, err = p.PermissionLevel(t.Context(), "acme/widgets", "gitlab:Alice")
+					if tc.want == ErrInvalidForgeUser {
+						want = nil
+						if tc.name == "missing_id" {
+							wantTier = PermissionAdmin
+						}
+					}
+				}
+				if err != nil && strings.Contains(err.Error(), "private-marker") {
+					t.Fatal("permission error exposed upstream detail")
+				}
+				if calls != wantCalls || user != (ForgeUser{}) || tier != wantTier {
+					t.Errorf("calls=%d user=%+v tier=%s, want %d calls, no holder and tier=%s", calls, user, tier, wantCalls, wantTier)
+				}
+				if tc.want == nil {
+					var status *ForgeStatusError
+					if !errors.As(err, &status) || status.StatusCode != tc.status {
+						t.Errorf("got %v, want typed refusal %d", err, tc.status)
+					}
+				} else if !errors.Is(err, want) {
+					t.Errorf("got %v, want %v", err, want)
+				}
+			})
+		}
 	}
 }
