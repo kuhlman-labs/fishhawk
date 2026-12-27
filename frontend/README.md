@@ -106,6 +106,12 @@ session cookie set by `/v0/auth/github/callback` is same-origin from
 the browser's perspective. Override the proxy target by editing
 `vite.config.ts` if the backend runs elsewhere.
 
+A local deployment needs no dev server: `scripts/dev up` builds this package,
+and `fishhawkd` serves `dist/` at `http://localhost:8080`
+(`backend/internal/server/webui.go`). It sends a content security policy that
+allows only our own files, so an inline script or a file from another address
+works in `pnpm dev` but is blocked there.
+
 ### Running from a run worktree (#3030)
 
 A Fishhawk run executes in a git worktree nested under `.git/` — e.g.

@@ -26,7 +26,8 @@ Pulling `main` after a merge is the `sync-main` skill, not this one.
 | Default — "deploy locally", "start the stack" | `scripts/dev up --start-deps` |
 | Rebuild everything + restart (after a pull / code change) | `scripts/dev reload --start-deps` |
 | Kubernetes (Docker Desktop) — "deploy to k8s", "helm" | `scripts/dev k8s` |
-| Web UI dev server too | additionally `make dev-frontend` (`:5173`, proxies `/v0` → `:8080`), run in background |
+| Web UI | nothing extra: `up` and `reload` build it and fishhawkd serves it at `http://localhost:8080/`. A `web ui not built` warning names the fix |
+| Web UI dev server too (live reload while editing `frontend/`) | additionally `make dev-frontend` (`:5173`, proxies `/v0` → `:8080`), run in background |
 | Tear down | Use the `teardown-local` skill (ordered stop of every layer; `make nuke` only on explicit request) |
 
 If the intent is ambiguous between process and k8s, use the process mode (`up`) — it is the daily dev loop. Never run `make nuke` (drops volumes) unless the user explicitly asks to destroy data.

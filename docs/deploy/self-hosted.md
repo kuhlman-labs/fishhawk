@@ -265,7 +265,7 @@ nothing else.
 
 **Neither page names the login, in any topology.** In the split-origin layout
 (the SPA served on its own origin — Vite dev, or a self-host that does not
-proxy the SPA), the deny redirect is relative and resolves against
+proxy the SPA), and when fishhawkd serves the SPA itself (`--web-dir`), the deny redirect is relative and resolves against
 **fishhawkd**, so fishhawkd's own `GET /access-denied` renders it. Behind a
 same-origin reverse proxy that routes non-`/v0` paths to the SPA, the React
 page renders instead. Both show the same branch-specific explanation, and
