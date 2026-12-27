@@ -2297,7 +2297,8 @@
         "ADR-164"
       ],
       "amended_by": [
-        "ADR-178"
+        "ADR-178",
+        "ADR-179"
       ],
       "applies_to": []
     },
@@ -2310,6 +2311,22 @@
       "superseded_by": [],
       "amends": [
         "ADR-177"
+      ],
+      "amended_by": [
+        "ADR-179"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-179",
+      "title": "Run the receipt cutover from an administrative command",
+      "path": "docs/adr/179-receipt-cutover-administrative-command.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-177",
+        "ADR-178"
       ],
       "applies_to": []
     }
