@@ -452,16 +452,14 @@ type Config struct {
 	// identity.NewNoOp(), the deny-by-default provider, so an
 	// OAuth-unconfigured backend fails closed rather than granting
 	// access. serve.go constructs the GitHub implementation only when
-	// OAuth client config is present (E39.1 / #1706). No handler
-	// consumes it yet; this issue stands up the seam.
+	// OAuth client config is present (E39.1 / #1706). New seeds the GitHub
+	// token-login entry from this provider and OAuthClientID.
 	IdentityProvider identity.IdentityProvider
 
 	// OAuthClientID is the GitHub OAuth App client_id the token-login
 	// discovery endpoint (GET /v0/tokens/login) advertises so the CLI can
-	// drive the device flow (E39.3 / #1708). Empty leaves the discovery
-	// endpoint at 503 tokens_unconfigured — the same config-gate that
-	// selects the NoOp IdentityProvider, so a backend without OAuth wired
-	// can neither advertise a client_id nor mint an OAuth token. Wired from
+	// drive the device flow (E39.3 / #1708). An empty ID disables this GitHub entry.
+	// Discovery returns 503 when no device provider is configured. Wired from
 	// FISHHAWKD_OAUTH_CLIENT_ID in serve.go (the same client_id the
 	// browser sign-in flow uses).
 	OAuthClientID string
@@ -505,8 +503,7 @@ type Config struct {
 
 	// OperatorRepo is the "owner/name" repository the token-mint authz
 	// gate reads the verified subject's permission tier on (E39.3 / #1708):
-	// POST /v0/tokens/login mints only when
-	// IdentityProvider.PermissionLevel(OperatorRepo, subject) is at least
+	// Both ordinary and dedicated login require at least
 	// OperatorMinPermission. Empty leaves the mint endpoint at 503
 	// tokens_unconfigured — with no repo to gate against, an OAuth mint
 	// would authorize any GitHub user, so the endpoint fails closed. Wired
@@ -522,17 +519,11 @@ type Config struct {
 	// serve.go.
 	OperatorMinPermission identity.Permission
 
-	// OperatorDefaultScopes is the allow-set the token-mint endpoint
-	// rejects requested scopes against (E39.3 / #1708): a POST
-	// /v0/tokens/login whose scopes list names anything outside this set is
-	// refused, so an OAuth-minted token can never exceed the operator
-	// default surface. Wired from the fishhawkd operatorDefaultScopes set
-	// in serve.go (the same set `fishhawkd token issue` applies), keeping
-	// the two mint paths' scope ceilings identical. The check is
-	// deny-by-default: an empty set admits no explicitly-requested scope
-	// (an empty scopes list still defaults to this set, i.e. mints nothing
-	// extra), so a deployment that wires OAuth but leaves this unset cannot
-	// mint an arbitrary scope. serve.go always wires it in production.
+	// OperatorDefaultScopes supplies ordinary login defaults and the ceiling
+	// for ordinary login and cookie-created tokens. Neither can grant
+	// adr:ratify. A nonempty ordinary set also enables explicit, singleton
+	// adr:ratify login with a DeviceIdentityProvider and RatificationIssuer.
+	// An empty effective set admits no explicit login scopes.
 	OperatorDefaultScopes []string
 
 	// OIDCVerifier authenticates GitHub Actions OIDC tokens on
