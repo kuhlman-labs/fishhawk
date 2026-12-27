@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { decodeAcceptanceArtifact } from '@/api/acceptance';
-import type { Artifact, AuditEntry, GateView, Stage } from '@/api/types';
+import type { Artifact, AuditEntry, GateView } from '@/api/types';
 import {
-  classifyStage,
-  classifyTransition,
   decodeAcceptanceOutcome,
   decodeApproval,
   decodePolicyDiff,
@@ -11,18 +9,14 @@ import {
   decodeReviewVerdicts,
   deriveAcceptanceRows,
   deriveApprovals,
-  deriveGateTimeline,
   deriveMerge,
   derivePlan,
   deriveScopeDivergence,
-  evidenceHref,
-  evidenceRefFor,
   joinConcernLifecycle,
   latestAcceptanceOutcome,
   parseEntryParam,
   readPlanAcceptanceCriteria,
   safeExternalHref,
-  sequenceEvidenceRef,
 } from './narrative';
 
 const RUN = 'rrrrrrrr-0000-0000-0000-000000000000';
@@ -46,28 +40,6 @@ function entry(
     prev_hash: null,
     entry_hash: `hash-${sequence}`,
     ...extra,
-  };
-}
-
-function stage(
-  id: string,
-  sequence: number,
-  state: Stage['state'],
-  type: Stage['type'] = 'implement',
-): Stage {
-  return {
-    id,
-    run_id: RUN,
-    sequence,
-    type,
-    executor: { kind: 'agent', ref: 'claude' },
-    state,
-    started_at: null,
-    ended_at: null,
-    failure_category: null,
-    failure_reason: null,
-    created_at: '2026-09-28T00:00:00Z',
-    updated_at: '2026-09-28T00:00:00Z',
   };
 }
 
@@ -107,26 +79,7 @@ const planArtifact: Artifact = {
   created_at: '2026-09-28T00:00:00Z',
 };
 
-describe('evidence references (approval condition 1)', () => {
-  it('links an audit-backed claim to ?entry=<sequence> plus an in-page anchor, never a bare #audit', () => {
-    const ref = evidenceRefFor(entry(742, 'approval_submitted', {}), RUN);
-    expect(ref).toEqual({
-      kind: 'audit',
-      runId: RUN,
-      sequence: 742,
-      entryHash: 'hash-742',
-      category: 'approval_submitted',
-    });
-    expect(evidenceHref(ref)).toBe(`/runs/${RUN}?entry=742#entry-742`);
-    expect(evidenceHref(ref)).not.toMatch(/#audit$/);
-  });
-
-  it('links an artifact-backed claim to its stage page', () => {
-    const ref = evidenceRefFor(planArtifact, RUN);
-    expect(ref.kind).toBe('artifact');
-    expect(evidenceHref(ref)).toBe(`/runs/${RUN}/stages/st-plan`);
-  });
-
+describe('parseEntryParam', () => {
   it.each([
     ['742', 742],
     [null, null],
@@ -143,7 +96,7 @@ describe('evidence references (approval condition 1)', () => {
 
 describe('derivePlan / readPlanAcceptanceCriteria', () => {
   it('derives the plan block model with its criteria inventory', () => {
-    const m = derivePlan(planArtifact, RUN);
+    const m = derivePlan(planArtifact);
     expect(m?.summary).toBe('Do the thing');
     expect(m?.ticketId).toBe('1');
     expect(m?.scopeFiles).toHaveLength(3);
@@ -155,9 +108,7 @@ describe('derivePlan / readPlanAcceptanceCriteria', () => {
   });
 
   it('returns null for a non-standard_v1 artifact', () => {
-    expect(
-      derivePlan({ ...planArtifact, content: { plan_version: 'standard_v2' } }, RUN),
-    ).toBeNull();
+    expect(derivePlan({ ...planArtifact, content: { plan_version: 'standard_v2' } })).toBeNull();
   });
 
   it('returns [] criteria for a plan that declares none, or a malformed verification', () => {
@@ -384,14 +335,13 @@ describe('acceptance outcome + rows (approval condition 2)', () => {
     criteria_total: 2,
   };
 
-  it('decodes the outcome tallies and keeps the entry as evidence', () => {
+  it('decodes the outcome tallies', () => {
     const o = decodeAcceptanceOutcome(
       entry(50, 'acceptance_outcome_recorded', outcomePayload, { stage_id: 'st-acc' }),
     );
     expect(o?.verdict).toBe('failed');
     expect(o?.tallies).toEqual({ passed: 1, failed: 1, skipped: 0, undecidable: 0, total: 2 });
     expect(o?.stageId).toBe('st-acc');
-    expect(o?.evidence).toMatchObject({ kind: 'audit', sequence: 50 });
   });
 
   it('picks the newest decodable outcome', () => {
@@ -565,55 +515,6 @@ describe('deriveMerge', () => {
   });
 });
 
-describe('classifyTransition / classifyStage / deriveGateTimeline (approval condition 3)', () => {
-  it.each([
-    ['approval_submitted', 'gate'],
-    ['acceptance_outcome_recorded', 'gate'],
-    ['approval_predicate_rejected', 'gate'],
-    ['run_auto_advanced', 'auto_advance'],
-    ['run_auto_driven', 'auto_advance'],
-    ['plan_reviewed', 'other'],
-  ])('classifyTransition(%s) → %s', (category, want) => {
-    expect(classifyTransition({ category })).toBe(want);
-  });
-
-  it.each([
-    ['awaiting_approval', 'gate'],
-    ['awaiting_deploy_approval', 'gate'],
-    ['running', 'other'],
-    ['succeeded', 'other'],
-  ] as const)('classifyStage(%s) → %s', (state, want) => {
-    expect(classifyStage({ state })).toBe(want);
-  });
-
-  it('composes a timeline with a parked gate stage, a predicate-rejected gate and a run_auto_driven auto-advance', () => {
-    const stages = [
-      stage('st-impl', 2, 'awaiting_approval'),
-      stage('st-plan', 1, 'succeeded', 'plan'),
-    ];
-    const t = deriveGateTimeline(stages, [
-      entry(5, 'approval_predicate_rejected', {}, { stage_id: 'st-plan' }),
-      entry(3, 'approval_submitted', {}, { stage_id: 'st-plan' }),
-      entry(6, 'run_auto_driven', {}),
-      entry(7, 'plan_reviewed', {}, { stage_id: 'st-plan' }),
-    ]);
-    expect(t.stages.map((s) => [s.stage.id, s.treatment])).toEqual([
-      ['st-plan', 'other'],
-      ['st-impl', 'gate'],
-    ]);
-    // The parked stage is a gate from its STATE alone — it has no audit entry.
-    expect(t.stages[1].transitions).toEqual([]);
-    expect(t.stages[0].transitions.map((x) => [x.category, x.treatment])).toEqual([
-      ['approval_submitted', 'gate'],
-      ['approval_predicate_rejected', 'gate'],
-    ]);
-    expect(t.runTransitions.map((x) => [x.category, x.treatment])).toEqual([
-      ['run_auto_driven', 'auto_advance'],
-    ]);
-    expect(t.runTransitions[0].evidence).toMatchObject({ kind: 'audit', sequence: 6 });
-  });
-});
-
 describe('safeExternalHref', () => {
   it('passes http(s) urls through and refuses every other value', () => {
     expect(safeExternalHref('https://example.test/a?b=1#c')).toBe('https://example.test/a?b=1#c');
@@ -634,13 +535,5 @@ describe('safeExternalHref', () => {
     }
     expect(safeExternalHref(undefined)).toBeNull();
     expect(safeExternalHref(null)).toBeNull();
-  });
-});
-
-describe('sequenceEvidenceRef', () => {
-  it('resolves a sequence-only claim through the same ?entry= path', () => {
-    const ref = sequenceEvidenceRef('run-1', 12);
-    expect(ref).toEqual({ kind: 'audit', runId: 'run-1', sequence: 12 });
-    expect(evidenceHref(ref)).toBe('/runs/run-1?entry=12#entry-12');
   });
 });

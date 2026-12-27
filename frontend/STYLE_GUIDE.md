@@ -5,8 +5,7 @@ reduce that to the few things a person must decide, with enough evidence to
 decide well.
 
 The captain chose the color palette and the layout direction on 2026-12-26.
-This guide describes the redesigned UI. Screens that haven't been rebuilt yet
-don't follow it, and new or rebuilt screens must.
+Every screen must follow it.
 
 Rules say **must**. Defaults say **should**, and a pull request can depart from
 one by saying why. Limits marked _(starting point)_ are judgment calls to test
@@ -33,8 +32,10 @@ with real users, not measured facts.
 | Record     | What happened, and who decided? | Searchable history, integrity status, export                         |
 | Repository | What are the rules and results? | Captain and handover, agent limits, workflow rules, cost and results |
 
-- Now and Record are the main navigation. Repository opens from the repository
-  name in the header.
+- The header links to Now, Record and Repositories. Repositories is quieter,
+  because people open it to look something up, not to keep up.
+- Now covers every repository the person can see.
+- "All work" and "All campaigns" open from Now.
 - Decisions, evidence and individual pieces of work open from Now. They are not
   navigation items.
 - A person must reach any fact in at most two steps from the screen that raised
@@ -245,12 +246,17 @@ Ask "What did you check?" and require an answer when a person:
 
 - waives or defers a concern;
 - decides what to do about failed acceptance checks;
-- approves against a reviewer's rejection;
+- approves against a reviewer's rejection. Until the API can store that reason
+  apart from what the agent reads, the screen warns instead;
 - gives agents more freedom.
 
 This applies even when every reviewer agrees. Don't ask for a reason on routine
 approvals, because a box that is always required gets filled with noise. When
-someone rejects a plan, ask what should change, since the agent will use it.
+someone rejects a plan or a change, require what should change, since the agent
+will use it.
+
+Say who will see the answer. A reason for deferring a concern goes into the
+follow-up issue, which may be public.
 
 ## Evidence
 
@@ -265,10 +271,12 @@ someone rejects a plan, ask what should change, since the agent will use it.
 ## Record
 
 - Each entry is a sentence: what happened, who did it and when. Group by day.
-- People search in their own words. Filters use plain names, not audit category
-  names.
-- The top of the page says when the record was last checked for tampering and
-  the result. Never say "intact" unless a check completed.
+- Filters use plain names, not audit category names. The API can't search the
+  text yet, so the page says so.
+- The top of the page says whether the record has been checked for tampering, when
+  and with what result. The server keeps no result, so a new visit starts "Not
+  checked". Say what was compared. Never say "intact": a check can't prove that
+  nothing changed.
 - An entry's page shows the raw data, sequence number and hashes.
 - Always make clear whether a person or an agent acted.
 
@@ -283,9 +291,9 @@ Use these labels everywhere. The API value appears only in raw data.
 | `pending`                  | Not started            | `muted`     |
 | `dispatched`               | Starting               | `muted`     |
 | `running`                  | See the stage names    | `muted`     |
-| `awaiting_approval`        | Needs you              | `needs-you` |
-| `awaiting_deploy_approval` | Needs you              | `needs-you` |
-| `awaiting_human`           | Needs you              | `needs-you` |
+| `awaiting_approval`        | Needs a person         | `needs-you` |
+| `awaiting_deploy_approval` | Needs a person         | `needs-you` |
+| `awaiting_human`           | Needs a person         | `needs-you` |
 | `awaiting_deployment`      | Deploying              | `muted`     |
 | `blocked`                  | Waiting for other work | `muted`     |
 | `paused`                   | Paused                 | `muted`     |
@@ -295,24 +303,38 @@ Use these labels everywhere. The API value appears only in raw data.
 | `cancelled`                | Cancelled              | `muted`     |
 | `superseded`               | No longer needed       | `muted`     |
 
-- While running, name the stage: Planning, Building, Checking, Merging or
-  Deploying.
-- Show "Needs you" only to someone who can act. Show others "Waiting for", then
-  a name or role.
+- While running, name the stage: Planning, Building, Checking or Deploying.
+  Review and acceptance are both "Check". Merging happens on GitHub, so its step
+  reads "Not merged", "Done" or "Closed without merging".
+- Say "Needs a person", not "Needs you", beside a state. The server doesn't say
+  who may act, only that someone must. Titles on Now can say "needs you".
 - An unknown value shows as "Unknown state" in `warning`, never as healthy.
 - "! Quiet for 40 min" means no report has arrived for longer than expected. It
   doesn't mean failed. The server should decide when work counts as quiet.
 
 ### Decisions
 
-| API value                   | Question pattern                                       | Answers                                             |
-| --------------------------- | ------------------------------------------------------ | --------------------------------------------------- |
-| `plan_gate`                 | Build _outcome_?                                       | Approve plan, Approve with a condition, Reject plan |
-| `scope_amendment`           | Let the agent change _number_ more files?              | Allow these files, Deny                             |
-| `acceptance_disposition`    | Accept _outcome_ with _number_ failed checks?          | Set by the answers the API allows                   |
-| `split_verdict`             | Reviewers disagree about _subject_. Waive the concern? | Waive concern, Defer to a follow-up                 |
-| `paged_concern`             | Waive the concern about _subject_?                     | Waive concern, Defer to a follow-up                 |
-| `attend_human_led_campaign` | _Campaign_ needs someone to lead it                    | None. Link to the campaign                          |
+| API value                   | Question on Now                                         | Answers                                                                           |
+| --------------------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `plan_gate`                 | Approve the plan for "_title_"?                         | Approve plan, Approve with a condition, Reject plan                               |
+| `clarification`             | Answer the agent's _number_ questions about "_title_"   | Send answers                                                                      |
+| `scope_amendment`           | Let the agent change _number_ more files for "_title_"? | Allow these files, Deny                                                           |
+| `scope_completeness`        | Accept an incomplete change for "_title_"?              | What the server allows: accept it, allow the files, or reject it                  |
+| `deploy_approval`           | Deploy "_title_"?                                       | Approve deploy, Reject deploy                                                     |
+| `review_gate`               | Approve the change for "_title_"?                       | Approve change, Reject change. None when GitHub decides: link to the pull request |
+| `acceptance_disposition`    | Accept "_title_" with _number_ failed checks?           | None in the browser. Say what failed and where it is answered                     |
+| `split_verdict`             | Waive the concern about "_title_"?                      | Waive concern, Defer to a follow-up                                               |
+| `paged_concern`             | Waive the concern about "_title_"?                      | Waive concern, Defer to a follow-up                                               |
+| `attend_human_led_campaign` | "_title_" needs someone to lead it                      | None. Link to the campaign                                                        |
+
+A question or task for the captain uses the asker's own words as its title. The
+screen says who asks, what it holds up, and that an answer approves nothing.
+
+- The server supplies the title, which can be text an agent wrote. Put it in
+  quotation marks and never build a claim from it.
+- The decision screen asks the same question without the title, then says what it
+  is about below.
+- A kind this client doesn't know reads "needs a person" and links to the work.
 
 ### Product terms
 
