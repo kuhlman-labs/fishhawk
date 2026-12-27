@@ -7,7 +7,7 @@ issue: https://github.com/kuhlman-labs/fishhawk/issues/6461
 supersedes: []
 superseded_by: []
 amends: ["ADR-164"]
-amended_by: ["ADR-178"]
+amended_by: ["ADR-178", "ADR-179"]
 applies_to: []
 ---
 
