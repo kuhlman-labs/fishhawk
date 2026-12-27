@@ -560,7 +560,7 @@ func canonicalGitHubLogin(login string) string {
 // 404 (no access) → PermissionNone. A rate-limit signal → ErrRateLimited.
 func (p *GitHubIdentityProvider) PermissionLevel(ctx context.Context, repo, subject string) (Permission, error) {
 	out, err := p.permission(ctx, repo, subject)
-	if err != nil {
+	if err != nil || out == nil {
 		return PermissionNone, err
 	}
 	return mapRoleName(out.RoleName), nil
@@ -581,9 +581,17 @@ func (p *GitHubIdentityProvider) PermissionIdentity(ctx context.Context, repo, s
 	if err != nil {
 		return ForgeUser{}, PermissionNone, err
 	}
+	if out == nil { // A 404 supplies no holder.
+		return ForgeUser{}, PermissionNone, ErrInvalidForgeUser
+	}
+	if strings.TrimSpace(out.RoleName) == "" {
+		if out.Permission == "none" {
+			return ForgeUser{}, PermissionNone, nil
+		}
+		return ForgeUser{}, PermissionNone, ErrInvalidPermissionResponse
+	}
 	var user githubUser
 	if json.Unmarshal(out.User, &user) != nil {
-		// Includes a 404: no access also means no observed holder.
 		return ForgeUser{}, PermissionNone, ErrInvalidForgeUser
 	}
 	holder, err := user.forgeUser(host)
@@ -594,33 +602,34 @@ func (p *GitHubIdentityProvider) PermissionIdentity(ctx context.Context, repo, s
 }
 
 type githubPermission struct {
-	RoleName string          `json:"role_name"`
-	User     json.RawMessage `json:"user"`
+	Permission string          `json:"permission"`
+	RoleName   string          `json:"role_name"`
+	User       json.RawMessage `json:"user"`
 }
 
-func (p *GitHubIdentityProvider) permission(ctx context.Context, repo, subject string) (githubPermission, error) {
+func (p *GitHubIdentityProvider) permission(ctx context.Context, repo, subject string) (*githubPermission, error) {
 	login := strings.TrimPrefix(subject, subjectPrefix)
 	endpoint := p.apiBase() + "/repos/" + repo + "/collaborators/" + url.PathEscape(login) + "/permission"
 	resp, err := p.get(ctx, endpoint)
 	if err != nil {
-		return githubPermission{}, err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if rateLimitError(resp) != nil {
-		return githubPermission{}, ErrRateLimited
+		return nil, ErrRateLimited
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return githubPermission{}, nil
+		return nil, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return githubPermission{}, &ForgeStatusError{StatusCode: resp.StatusCode}
+		return nil, &ForgeStatusError{StatusCode: resp.StatusCode}
 	}
 	var out githubPermission
-	if !decodeGitHubJSON(resp.Body, &out) || strings.TrimSpace(out.RoleName) == "" {
-		return githubPermission{}, ErrInvalidPermissionResponse
+	if !decodeGitHubJSON(resp.Body, &out) {
+		return nil, ErrInvalidPermissionResponse
 	}
-	return out, nil
+	return &out, nil
 }
 
 // mapRoleName maps GitHub's role_name to the forge-neutral Permission.

@@ -317,7 +317,7 @@ func tokenLogin(args []string, stdout, stderr io.Writer) int {
 		// checks the response's provider, subject, scope and bearer.
 		cred.RefreshToken = minted.RefreshToken
 		if err := credstore.StoreRatification(backend, req.Provider, cred); err != nil {
-			_, _ = fmt.Fprintln(stderr, name+": cannot store ADR credential. Check the mint response and local credential file.")
+			_, _ = fmt.Fprintf(stderr, "%s: cannot store ADR credential. Revoke it with DELETE /v0/tokens/%s and check the local credential file.\n", name, id)
 			return exitFailure
 		}
 		path, _ := credstore.RatificationPath(req.Provider)

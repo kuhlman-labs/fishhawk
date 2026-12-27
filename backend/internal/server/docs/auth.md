@@ -1804,17 +1804,18 @@ prevent the same human from minting with another client's token.
   `FISHHAWKD_GITLAB_DEVICE_CLIENT_ID` for gitlab, a generic wording otherwise.
 
 **Refusal logging is a closed set (#4627 C1).** A refused verification writes
-one WARN line, `token-login verification refused`, carrying ONLY `provider` and
-`reason`, one of the `tokenLoginReason*` constants in `tokens.go`, classified
-by sentinel (`errors.Is`), never by text:
+one WARN line, `token-login verification refused`, with `provider` and a
+closed `reason`. The handler adds `repo` for `identity_mismatch`. It classifies
+provider errors by sentinel (`errors.Is`).
 
-| `reason` | Sentinel |
+| `reason` | Cause |
 |---|---|
 | `rate_limited` | `identity.ErrRateLimited` (either request) |
 | `issuer_mismatch` | `identity.ErrTokenClientMismatch` |
 | `introspection_refused` | `identity.ErrIntrospectionRefused` |
 | `introspection_failed` | `identity.ErrIntrospectionFailed` |
-| `subject_resolution_failed` | anything else (the subject lookup) |
+| `identity_mismatch` | the dedicated owner differs from the selected provider or the observed permission holder |
+| `subject_resolution_failed` | other verification failures, including a provider returning `ErrInvalidForgeUser` |
 
 The error text never reaches the log, the response body or an audit row: a
 provider error can embed up to 256 bytes of a forge response body, and a forge
@@ -1834,7 +1835,7 @@ repository or token store without OAuth issuance yields
 | Requested `scopes` | Result |
 |---|---|
 | Omitted, `null` or `[]` | `IssueOAuth` uses a copy of the operator defaults in order, excluding every `adr:ratify`. |
-| Nonempty ordinary subset | `IssueOAuth` grants the requested scopes. Ordinary login needs no numeric forge ID. |
+| Nonempty ordinary subset | `IssueOAuth` grants the requested scopes. Ordinary GitLab login requires a positive integer owner ID. GitHub needs only the login. |
 | Exactly `["adr:ratify"]` | With nonempty ordinary defaults, use `IssueRatificationOAuth` only. Never retry as ordinary login. |
 | Mixed or repeated `adr:ratify`, excess scopes or any nonempty list with no ordinary defaults | `403 scope_not_allowed` before verification. `error.details.scope` identifies the first excess scope, even if blank. |
 
@@ -1874,19 +1875,21 @@ host or numeric user ID.
 The best-effort global audit events `api_token_issued` and `api_token_revoked`
 carry token ID, subject, scopes, actor, actor token ID and request ID. Only
 bound issuance adds `forge_host` and an exact integer `forge_user_id`.
-An append failure logs a warning and leaves the committed change intact.
+An append failure leaves the committed change intact. The warning includes
+SQLSTATE and constraint name when available, otherwise `database_unavailable`.
 
 **The `api_tokens` row is authoritative.** The issuance event cannot establish
 current authority. Later authorization must re-read the row by token UUID.
 `Server.RatificationCredential` requires a device bearer and an active
-`oauth` row with the same ID and account. Both must have exactly
+`oauth` row with the same ID. Both must be untenanted and have exactly
 `["adr:ratify"]`. Provider, subject, host and numeric ID must match across
 the request snapshot, that row and a fresh, independent forge observation
 supplied by the caller. Never source that observation from the request or
 the stored binding. Revocation, missing evidence, a recycled login or a
 changed host invalidates proof. An unavailable lookup returns an error and
 no proof. This prerequisite for #6358 grants no workspace
-membership or scoped write. Existing authenticated-only routes still apply.
+membership or scoped write. Both login modes mint untenanted, operator-class
+tokens. Authenticated-only reads are therefore not limited to one account.
 The challenge, ratification, apply and read routes remain inactive. Manual
 ratification and the human plan approval gate are unchanged.
 

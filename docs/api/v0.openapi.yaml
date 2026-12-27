@@ -937,8 +937,9 @@ components:
                 non-sensitive keys (product-owned enums / identifiers /
                 booleans / integers, caller-echoed request fields, static
                 literals). The raw error cause is NEVER placed under
-                `details` on a 5xx. Use `error_ref` to find the operator
-                diagnostic. Device login records only classified causes.
+                `details` on a 5xx. The server log holds the full cause keyed
+                by `error_ref`. Device login is the exception and records
+                only classified causes.
                 On a 4xx `details` is returned verbatim.
             error_ref:
               type: string

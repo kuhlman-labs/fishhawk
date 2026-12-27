@@ -894,6 +894,7 @@ type fakeIdentityProvider struct {
 	// no forge result is cached or reused across approval events.
 	member      bool
 	memberErr   error
+	verifyCalls int
 	permCalls   int
 	memberCalls int
 }
@@ -903,6 +904,7 @@ func (f *fakeIdentityProvider) VerifyUser(context.Context, identity.DeviceCodePr
 }
 
 func (f *fakeIdentityProvider) VerifyAccessToken(context.Context, string) (string, error) {
+	f.verifyCalls++
 	if f.verifyErr != nil {
 		return "", f.verifyErr
 	}
@@ -1563,8 +1565,20 @@ func TestIdentityEndpointAccountParity(t *testing.T) {
 const (
 	loginSecret      = "synthetic-submitted-marker"
 	deploymentSecret = "synthetic-deployment-marker"
-	dedicatedLogin   = `{"access_token":"synthetic-submitted-marker","scopes":["adr:ratify"]}`
 )
+
+func loginJSON(t *testing.T, token, scopes string) string {
+	t.Helper()
+	body := map[string]any{"access_token": token}
+	if scopes != "" {
+		body["scopes"] = json.RawMessage(scopes)
+	}
+	data, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
 
 type loginDevice struct {
 	fakeIdentityProvider
@@ -1673,40 +1687,45 @@ func TestTokenLoginRatification_Scopes(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw     string
 		ceiling, want []string
+		excess        string
 	}{
-		{"omitted", "", defaults, ordinary},
-		{"null", "null", defaults, ordinary},
-		{"empty", "[]", defaults, ordinary},
-		{"subset", `["read:runs"]`, defaults, []string{"read:runs"}},
-		{"singleton", `["adr:ratify"]`, defaults, []string{"adr:ratify"}},
-		{"repeated", `["adr:ratify","adr:ratify"]`, defaults, nil},
-		{"mixed", `["adr:ratify","read:runs"]`, defaults, nil},
-		{"mixed_reverse", `["read:runs","adr:ratify"]`, defaults, nil},
-		{"blank_reserved", `["","adr:ratify"]`, defaults, nil},
-		{"blank_unknown", `["","unknown"]`, defaults, nil},
-		{"excess", `["read:runs","unknown"]`, defaults, nil},
-		{"nil_ceiling", `["adr:ratify"]`, nil, nil},
-		{"empty_ceiling", `["adr:ratify"]`, []string{}, nil},
-		{"reserved_only", `["adr:ratify"]`, []string{"adr:ratify"}, nil},
-		{"ordinary_unwired", `["read:runs"]`, nil, nil},
-		{"omitted_unwired", "", nil, []string{}},
+		{"omitted", "", defaults, ordinary, ""},
+		{"null", "null", defaults, ordinary, ""},
+		{"empty", "[]", defaults, ordinary, ""},
+		{"subset", `["read:runs"]`, defaults, []string{"read:runs"}, ""},
+		{"singleton", `["adr:ratify"]`, defaults, []string{"adr:ratify"}, ""},
+		{"repeated", `["adr:ratify","adr:ratify"]`, defaults, nil, "adr:ratify"},
+		{"mixed", `["adr:ratify","read:runs"]`, defaults, nil, "adr:ratify"},
+		{"mixed_reverse", `["read:runs","adr:ratify"]`, defaults, nil, "adr:ratify"},
+		{"blank_reserved", `["","adr:ratify"]`, defaults, nil, ""},
+		{"blank_unknown", `["","unknown"]`, defaults, nil, ""},
+		{"excess", `["read:runs","unknown"]`, defaults, nil, "unknown"},
+		{"nil_ceiling", `["adr:ratify"]`, nil, nil, "adr:ratify"},
+		{"empty_ceiling", `["adr:ratify"]`, []string{}, nil, "adr:ratify"},
+		{"reserved_only", `["adr:ratify"]`, []string{"adr:ratify"}, nil, "adr:ratify"},
+		{"ordinary_unwired", `["read:runs"]`, nil, nil, "read:runs"},
+		{"omitted_unwired", "", nil, []string{}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			device := newLoginDevice()
 			cfg, issuer := ratifyConfig(pool, "github", device, &logs)
 			cfg.OperatorDefaultScopes = slices.Clone(tc.ceiling)
-			body := `{"access_token":"synthetic"`
-			if tc.raw != "" {
-				body += `,"scopes":` + tc.raw
-			}
-			w := rawLogin(New(cfg), body+"}")
+			const scopedToken = "synthetic"
+			w := rawLogin(New(cfg), loginJSON(t, scopedToken, tc.raw))
 			if !slices.Equal(cfg.OperatorDefaultScopes, tc.ceiling) {
 				t.Error("changed operator defaults")
 			}
 			if tc.want == nil {
 				checkLoginFailure(t, w, 403, "scope_not_allowed", "", logs.String())
-				if issuer.ordinary+issuer.dedicated+device.verifications+device.permCalls != 0 {
+				var env errorEnvelope
+				if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+					t.Fatal(err)
+				}
+				if got, present := env.Error.Details["scope"]; !present || got != tc.excess {
+					t.Errorf("scope detail = %#v, want %q (see docs/api/v0.{md,openapi.yaml} and server/docs/auth.md)", got, tc.excess)
+				}
+				if issuer.ordinary+issuer.dedicated+device.verifications+device.permissions+device.verifyCalls+device.permCalls != 0 {
 					t.Error("invalid scopes reached login dependencies")
 				}
 			} else {
@@ -1784,6 +1803,7 @@ type loginTransport func(*http.Request) (*http.Response, error)
 func (f loginTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestTokenLoginRatification_Refusals(t *testing.T) {
+	dedicatedLogin := loginJSON(t, loginSecret, `["adr:ratify"]`)
 	pool := pgtest.NewPool(t)
 	const (
 		invalid      = "token_verification_failed"
@@ -1840,6 +1860,16 @@ func TestTokenLoginRatification_Refusals(t *testing.T) {
 			tc.change(d, &cfg)
 			w := rawLogin(New(cfg), dedicatedLogin)
 			checkLoginFailure(t, w, tc.status, tc.code, "", logs.String())
+			switch tc.name {
+			case "wrong_host", "wrong_id", "selected_provider":
+				if !strings.Contains(logs.String(), "repo="+acmeRepo) || !strings.Contains(logs.String(), "reason=identity_mismatch") || strings.Contains(w.Body.String(), "identity_mismatch") {
+					t.Error("expected identity_mismatch and repo only in the refusal log (see server/docs/auth.md)")
+				}
+			case "permission_error":
+				if !strings.Contains(logs.String(), "reason=subject_resolution_failed") {
+					t.Error("provider refusal misclassified as a mismatch")
+				}
+			}
 			if d.verifications != tc.verify || d.permissions != tc.permission || d.permCalls != 0 || issuer.ordinary+issuer.dedicated != 0 {
 				t.Errorf("strict verification/permission = %d/%d, ordinary permission = %d, issue calls = %d/%d", d.verifications, d.permissions, d.permCalls, issuer.ordinary, issuer.dedicated)
 			}
@@ -2181,7 +2211,7 @@ func TestTokenLoginRatification_Postgres(t *testing.T) {
 				}
 				cfg.APITokenRepo = apitoken.NewPostgresRepository(pool)
 				s = New(cfg)
-				checkList := func(c apiTokenCreatedResponse, want int, ids ...string) {
+				checkList := func(c apiTokenCreatedResponse, want int, issued ...apiTokenCreatedResponse) {
 					t.Helper()
 					w := tokenRequest(t, s, "GET", "/v0/tokens", c.Token, nil)
 					sinks.WriteString(w.Body.String())
@@ -2194,20 +2224,21 @@ func TestTokenLoginRatification_Postgres(t *testing.T) {
 					var list struct {
 						Items []apiTokenResponse `json:"items"`
 					}
-					if json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Items) != len(ids) || strings.Contains(w.Body.String(), `"forge_`) ||
+					if json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Items) != len(issued) || strings.Contains(w.Body.String(), `"forge_`) ||
 						strings.Contains(w.Body.String(), `"token"`) || strings.Contains(w.Body.String(), "token_hash") {
 						t.Fatal("unsafe or incomplete token list")
 					}
-					for _, id := range ids {
+					for _, token := range issued {
 						if !slices.ContainsFunc(list.Items, func(item apiTokenResponse) bool {
-							return item.ID == id && item.Subject == c.Subject && item.Provider == provider && item.AuthMethod == "oauth"
+							return item.ID == token.ID && slices.Equal(item.Scopes, token.Scopes) &&
+								item.Subject == c.Subject && item.Provider == provider && item.AuthMethod == "oauth"
 						}) {
 							t.Error("missing sibling metadata")
 						}
 					}
 				}
-				checkList(ordinary, 200, ordinary.ID, dedicated.ID)
-				checkList(dedicated, 200, ordinary.ID, dedicated.ID)
+				checkList(ordinary, 200, ordinary, dedicated)
+				checkList(dedicated, 200, ordinary, dedicated)
 				check := func(t *testing.T, c apiTokenCreatedResponse, user identity.ForgeUser, want bool) {
 					t.Helper()
 					ctx := authenticatedRatificationContext(t, s, &apitoken.Token{ID: uuid.MustParse(c.ID), PlainText: c.Token})
@@ -2240,8 +2271,8 @@ func TestTokenLoginRatification_Postgres(t *testing.T) {
 				}
 				sinks.WriteString(checkLoginAudit(t, pool, "api_token_revoked", w.Header().Get("X-Request-ID"), ordinary.ID, dedicated, "", 0))
 				checkList(dedicated, 401)
-				checkList(ordinary, 200, ordinary.ID, replacement.ID)
-				checkList(replacement, 200, ordinary.ID, replacement.ID)
+				checkList(ordinary, 200, ordinary, replacement)
+				checkList(replacement, 200, ordinary, replacement)
 				checkLoginCounts(t, pool, 3, 4)
 				rejectLoginSecrets(t, logs.String()+sinks.String(), secrets...)
 			})
@@ -2266,7 +2297,7 @@ func TestTokenLoginRatification_Diagnostics(t *testing.T) {
 				{"missing_identity", ""},
 				{"404", ""},
 			} {
-				// Ordinary login needs no numeric ID.
+				// Ordinary permission reads need no holder ID.
 				if tc.fault == "missing_identity" && !dedicated {
 					continue
 				}
@@ -2345,13 +2376,37 @@ func TestTokenLoginRatification_Diagnostics(t *testing.T) {
 	}
 }
 
-type failingLoginAudit struct{ audit.Repository }
+type failingLoginAudit struct {
+	audit.Repository
+	err error
+}
 
-func (failingLoginAudit) AppendGlobalChained(context.Context, audit.GlobalChainAppendParams) (*audit.Entry, error) {
-	return nil, errors.New("audit-unsafe-marker")
+func (a failingLoginAudit) AppendGlobalChained(context.Context, audit.GlobalChainAppendParams) (*audit.Entry, error) {
+	return nil, a.err
+}
+
+func TestLogTokenEvent_AppendFailure(t *testing.T) {
+	for _, tc := range []struct{ name, event, actorToken string }{
+		{"issue", "api_token_issued", ""},
+		{"child", "api_token_issued", uuid.NewString()},
+		{"revoke", "api_token_revoked", uuid.NewString()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cause := &pgconn.PgError{Code: "23514", ConstraintName: "audit_check", Message: "unsafe-marker", Detail: "unsafe-marker"}
+			s := &Server{cfg: Config{Logger: slog.New(slog.NewTextHandler(&logs, nil)), AuditRepo: failingLoginAudit{err: fmt.Errorf("unsafe-marker: %w", cause)}}}
+			tok := &apitoken.Token{ID: uuid.New()}
+			s.logTokenEvent(httptest.NewRequest("POST", "/", nil), tc.event, tok, Identity{TokenID: tc.actorToken})
+			if !strings.Contains(logs.String(), "event="+tc.event+" token_id="+tok.ID.String()) || !strings.Contains(logs.String(), "sqlstate=23514 constraint=audit_check") {
+				t.Error("missing safe audit append diagnostic")
+			}
+			rejectLoginSecrets(t, logs.String())
+		})
+	}
 }
 
 func TestTokenLoginRatification_Redaction(t *testing.T) {
+	dedicatedLogin := loginJSON(t, loginSecret, `["adr:ratify"]`)
 	pool := pgtest.NewPool(t)
 	var logs bytes.Buffer
 	for _, fault := range []string{"verification", "502", "issuer"} {
@@ -2394,10 +2449,13 @@ func TestTokenLoginRatification_Redaction(t *testing.T) {
 	sinks += checkLoginAudit(t, pool, "api_token_revoked", del.Header().Get("X-Request-ID"), c.ID, c, "", 0)
 	checkLoginCounts(t, pool, 1, 2)
 
-	cfg.AuditRepo = failingLoginAudit{cfg.AuditRepo}
+	sinks += logs.String()
+	logs.Reset()
+	cfg.AuditRepo = failingLoginAudit{cfg.AuditRepo, errors.New("audit-unsafe-marker")}
 	w = rawLogin(New(cfg), dedicatedLogin)
 	var second apiTokenCreatedResponse
-	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &second) != nil || !strings.Contains(logs.String(), "level=WARN msg=\"audit append failed for token event\" event=api_token_issued token_id="+second.ID) {
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &second) != nil || !strings.Contains(logs.String(), "level=WARN msg=\"audit append failed for token event\" event=api_token_issued token_id="+second.ID) ||
+		!strings.Contains(logs.String(), "database=database_unavailable") {
 		t.Fatal("audit append failure must warn and preserve issuance")
 	}
 	secondHash := checkLoginRow(t, pool, second, host, loginUserID)

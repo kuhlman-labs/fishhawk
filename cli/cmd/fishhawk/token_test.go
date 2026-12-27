@@ -209,7 +209,8 @@ func readForm(r *http.Request) url.Values {
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	data, _ := json.Marshal(body)
+	_, _ = w.Write(append(data, '\n'))
 }
 
 func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
@@ -299,13 +300,17 @@ func TestTokenLogin_ClientIDOverrideSkipsDiscovery(t *testing.T) {
 	}
 }
 
-const dedicatedID = "07d77677-554e-48f0-aea6-648794bb39c2"
+const (
+	dedicatedID     = "07d77677-554e-48f0-aea6-648794bb39c2"
+	dedicatedBearer = "fhk_dedicated-secret"
+	ordinaryBearer  = "fhk_ordinary-secret"
+)
 
 // Keep the wire keys independent of the CLI decoder, including the ID
 // needed to revoke a credential that token list deliberately omits.
 func dedicatedReply(provider string) map[string]any {
 	return map[string]any{
-		"id": dedicatedID, "token": "fhk_dedicated-secret", "auth_method": "oauth",
+		"id": dedicatedID, "token": dedicatedBearer, "auth_method": "oauth",
 		"subject": provider + ":alex", "provider": provider, "scopes": []string{"adr:ratify"},
 	}
 }
@@ -323,7 +328,7 @@ func TestTokenLogin_Ratification(t *testing.T) {
 						return
 					}
 					writeJSON(w, http.StatusCreated, map[string]any{
-						"token": "fhk_ordinary-secret", "scopes": []string{"read:runs"},
+						"token": ordinaryBearer, "scopes": []string{"read:runs"},
 						"provider": provider, "subject": provider + ":alex", "auth_method": "oauth",
 					})
 				}
@@ -337,7 +342,7 @@ func TestTokenLogin_Ratification(t *testing.T) {
 						flag = "--adr-ratify"
 						haveDedicated = true
 					} else {
-						wantDefault = "fhk_ordinary-secret"
+						wantDefault = ordinaryBearer
 					}
 					var stdout, stderr strings.Builder
 					code := run([]string{"token", "login", "--backend-url", backend + "/", "--provider", provider, flag}, &stdout, &stderr)
@@ -382,7 +387,7 @@ func TestTokenLogin_Ratification(t *testing.T) {
 					}
 					if haveDedicated {
 						c, err := credstore.LoadRatification(backend, provider)
-						if err != nil || c.Token != "fhk_dedicated-secret" || c.Subject != provider+":alex" || !slices.Equal(c.Scopes, []string{"adr:ratify"}) {
+						if err != nil || c.Token != dedicatedBearer || c.Subject != provider+":alex" || !slices.Equal(c.Scopes, []string{"adr:ratify"}) {
 							t.Error("dedicated credential missing or changed")
 						}
 					}
@@ -449,10 +454,20 @@ func TestTokenLogin_RatificationRefusals(t *testing.T) {
 			}
 			// Seed both destinations directly. A corrupt map forces a real
 			// storage error even with an otherwise usable 201.
+			const oldOrdinary, oldDedicated = "fhk_old-ordinary", "fhk_old-dedicated"
+			fixture := func(entry map[string]any) string {
+				data, err := json.Marshal(map[string]any{ts.srv.URL: entry})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(data)
+			}
 			before := map[string]string{
-				"credentials":                   fmt.Sprintf(`{"%s":{"token":"fhk_old-ordinary"}}`, ts.srv.URL),
-				"credentials-adr-ratify-github": fmt.Sprintf(`{"%s":{"token":"fhk_old-dedicated","provider":"github","subject":"github:alex","scopes":["adr:ratify"]}}`, ts.srv.URL),
-				"credentials.lock":              "",
+				"credentials": fixture(map[string]any{"token": oldOrdinary}),
+				"credentials-adr-ratify-github": fixture(map[string]any{
+					"token": oldDedicated, "provider": "github", "subject": "github:alex", "scopes": []string{"adr:ratify"},
+				}),
+				"credentials.lock": "",
 			}
 			if tc.name == "storage_error" {
 				before["credentials-adr-ratify-github"] = "{"
@@ -470,6 +485,10 @@ func TestTokenLogin_RatificationRefusals(t *testing.T) {
 			code := run(args, &stdout, &stderr)
 			if code != exitFailure || !strings.Contains(stderr.String(), tc.want) || stdout.Len() != 0 || strings.Contains(stderr.String(), "marker") || strings.Contains(stderr.String(), "fhk_") {
 				t.Errorf("exit %d, want refusal containing %q and no secret or success output", code, tc.want)
+			}
+			if tc.want == "cannot store" && (!strings.Contains(stderr.String(), "DELETE /v0/tokens/"+dedicatedID) ||
+				strings.Contains(stderr.String(), reply["token"].(string))) {
+				t.Error("storage refusal must give a revocation path with the validated ID and omit the bearer")
 			}
 			if len(ts.mintRequests) != 1 {
 				t.Errorf("mint attempts = %d, want 1", len(ts.mintRequests))
@@ -1328,6 +1347,8 @@ func neverDialedBackend(t *testing.T) (*httptest.Server, *int32) {
 func TestTokenLogin_OAuthRefusesDeviceFlowFlags(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("FISHHAWK_OAUTH_CLIENT_ID", "")
+	const secret = "fhk_conflict-marker"
+	t.Setenv("FISHHAWK_TOKEN", secret)
 	srv, calls := neverDialedBackend(t)
 	prev := oauthOpenBrowser
 	oauthOpenBrowser = func(string) error { t.Error("browser launched despite a refused flag combination"); return nil }
@@ -1355,8 +1376,11 @@ func TestTokenLogin_OAuthRefusesDeviceFlowFlags(t *testing.T) {
 			if got != exitUsage {
 				t.Fatalf("exit=%d, want exitUsage\nstderr=%s", got, stderr.String())
 			}
-			if !strings.Contains(stderr.String(), tc.want) {
-				t.Errorf("stderr does not name %q:\n%s", tc.want, stderr.String())
+			if !strings.Contains(stderr.String(), tc.want) || !strings.Contains(stderr.String(), "--oauth") {
+				t.Errorf("expected stderr to name --oauth and %q", tc.want)
+			}
+			if stdout.Len() != 0 || strings.Contains(stderr.String(), "://") || strings.Contains(stderr.String(), secret) {
+				t.Error("flag conflict printed a URL, credential or success output")
 			}
 		})
 	}

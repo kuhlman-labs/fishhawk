@@ -230,6 +230,15 @@ func TestGitLabVerifyUser_Success(t *testing.T) {
 	if !strings.Contains(tokenBody, "grant_type=urn") {
 		t.Errorf("token body = %q, want the RFC 8628 device grant_type", tokenBody)
 	}
+
+	t.Run("missing_id", func(t *testing.T) {
+		f.route("/api/v4/user", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"username":"alice"}`))
+		})
+		if subject, err := p.VerifyUser(t.Context(), nil); subject != "" || !errors.Is(err, ErrInvalidForgeUser) {
+			t.Errorf("missing GitLab ID: subject=%q err=%v (see identity/README.md and server/docs/auth.md)", subject, err)
+		}
+	})
 }
 
 // TestGitLabDeviceFlow_SendsNoClientSecret is the structural half of
@@ -606,7 +615,12 @@ func TestGitLabVerifyAccessToken(t *testing.T) {
 		{name: "username is trimmed", token: "glpat-x", status: http.StatusOK, body: `{"id":7,"username":"  alice  "}`, want: "gitlab:alice"},
 		{name: "non-200 is an error", token: "glpat-x", status: http.StatusUnauthorized, body: `{"message":"401 Unauthorized"}`, wantErr: "gitlab get user: 401"},
 		{name: "missing username is an error", token: "glpat-x", status: http.StatusOK, body: `{"id":7}`, wantErr: ErrInvalidForgeUser.Error()},
-		{name: "ordinary login needs no id", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice"}`, want: "gitlab:alice"},
+		{name: "missing id is an error", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice"}`, wantErr: ErrInvalidForgeUser.Error()},
+		{name: "null id is an error", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice","id":null}`, wantErr: ErrInvalidForgeUser.Error()},
+		{name: "zero id is an error", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice","id":0}`, wantErr: ErrInvalidForgeUser.Error()},
+		{name: "negative id is an error", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice","id":-1}`, wantErr: ErrInvalidForgeUser.Error()},
+		{name: "fractional id is an error", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice","id":1.5}`, wantErr: ErrInvalidForgeUser.Error()},
+		{name: "string id is an error", token: "glpat-x", status: http.StatusOK, body: `{"username":"alice","id":"42"}`, wantErr: ErrInvalidForgeUser.Error()},
 		{name: "undecodable body is an error", token: "glpat-x", status: http.StatusOK, body: `not json`, wantErr: "decode gitlab user"},
 		// The empty-token case is served by a HAPPY handler on purpose:
 		// if the pre-flight refusal were removed, the call would SUCCEED
@@ -1168,6 +1182,25 @@ func TestGitLabMembers_ForeignSubject_NoNetworkCall(t *testing.T) {
 			if n := f.requestCount(); n != 0 {
 				t.Errorf("made %d request(s) for subject %q; a subject this provider must not resolve "+
 					"has to deny with ZERO network calls", n, tc.subject)
+			}
+		})
+	}
+}
+
+func TestGitLabResolveMembership_InvalidResponse(t *testing.T) {
+	for name, body := range map[string]string{
+		"null_page":     "null",
+		"missing_level": `[{"username":"alice"}]`,
+		"null_level":    `[{"username":"alice","access_level":null}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeGitLab(t)
+			f.route("/api/v4/groups/acme/members/all", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			})
+			member, err := newTestGitLabProvider(f).ResolveMembership(t.Context(), "acme", "gitlab:alice")
+			if member || !errors.Is(err, ErrInvalidPermissionResponse) {
+				t.Errorf("membership = %t, %v, want false and ErrInvalidPermissionResponse (see identity/README.md)", member, err)
 			}
 		})
 	}

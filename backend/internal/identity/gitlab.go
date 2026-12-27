@@ -484,17 +484,25 @@ func (p *GitLabIdentityProvider) verifyTokenApplication(ctx context.Context, roo
 	return nil
 }
 
-// Ordinary device login only needs the username. Decode the ID directly
-// into int64 for strict reads, without passing through a floating-point value.
+// Decode the ID only for identity reads. Ordinary membership checks
+// also use this struct but require only the username and access level.
 type gitLabUser struct {
 	Username string          `json:"username"`
 	ID       json.RawMessage `json:"id"`
 }
 
-func (u gitLabUser) forgeUser(host string) (ForgeUser, error) {
+func (u gitLabUser) userID() (int64, error) {
 	var id int64
 	if json.Unmarshal(u.ID, &id) != nil || id <= 0 {
-		return ForgeUser{}, ErrInvalidForgeUser
+		return 0, ErrInvalidForgeUser
+	}
+	return id, nil
+}
+
+func (u gitLabUser) forgeUser(host string) (ForgeUser, error) {
+	id, err := u.userID()
+	if err != nil {
+		return ForgeUser{}, err
 	}
 	return ForgeUser{Provider: ProviderGitLab, Subject: subjectPrefixGitLab + u.Username, Host: host, UserID: id}, nil
 }
@@ -502,6 +510,9 @@ func (u gitLabUser) forgeUser(host string) (ForgeUser, error) {
 func (p *GitLabIdentityProvider) resolveUser(ctx context.Context, accessToken string) (string, error) {
 	user, err := p.readUser(ctx, p.base(), accessToken)
 	if err != nil {
+		return "", err
+	}
+	if _, err := user.userID(); err != nil {
 		return "", err
 	}
 	return subjectPrefixGitLab + strings.TrimSpace(user.Username), nil

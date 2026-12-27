@@ -143,6 +143,30 @@ func TestListEmptyWhenNoFile(t *testing.T) {
 	}
 }
 
+func TestOrdinaryNullStore(t *testing.T) {
+	const backend = "https://one"
+	path := withXDG(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if all, err := List(); err != nil || len(all) != 0 {
+		t.Fatalf("List on null store: count %d, err %v", len(all), err)
+	}
+	if _, err := Load(backend); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Load on null store: %v, want ErrNotFound", err)
+	}
+	want := Credential{Token: "fhk_ordinary"}
+	if err := Store(backend, want); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Load(backend); err != nil || got.Token != want.Token {
+		t.Error("ordinary credential missing after Store on null")
+	}
+}
+
 // A corrupt store file surfaces an error rather than silently
 // degrading to "no credentials".
 func TestListCorruptFileErrors(t *testing.T) {
@@ -498,7 +522,18 @@ func TestRatificationStoreRefusals(t *testing.T) {
 	if _, err := LoadRatification(backend, "github"); !errors.Is(err, ErrNotFound) {
 		t.Error("missing file must return ErrNotFound without ordinary fallback")
 	}
-	write(t, []byte(`{"https://two":{"token":"fhk_other-backend","provider":"github","subject":"github:user","scopes":["adr:ratify"]}}`))
+	write(t, record(t, good))
+	if _, err := LoadRatification(backend, "gitlab"); !errors.Is(err, ErrNotFound) {
+		t.Error("GitLab read must not fall back to the GitHub file")
+	}
+	const otherToken = "fhk_other-backend"
+	other, err := json.Marshal(map[string]Credential{"https://two": {
+		Token: otherToken, Provider: "github", Subject: "github:user", Scopes: []string{"adr:ratify"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, other)
 	if _, err := LoadRatification(backend, "github"); !errors.Is(err, ErrNotFound) {
 		t.Error("missing backend must return ErrNotFound without fallback")
 	}
@@ -596,9 +631,9 @@ func TestRatificationStoreLockAndModes(t *testing.T) {
 		// Umask is process-wide. Use a child so even unrelated file
 		// creation in this test binary keeps the caller's mask.
 		if os.Getenv("CREDSTORE_TEST_UMASK") != "1" {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestRatificationStoreLockAndModes$/^modes$")
+			cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestRatificationStoreLockAndModes$/^modes$")
 			cmd.Env = append(os.Environ(), "CREDSTORE_TEST_UMASK=1")
-			if out, err := cmd.CombinedOutput(); err != nil {
+			if out, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" (")) {
 				t.Fatalf("mode check: %v\n%s", err, out)
 			}
 			return

@@ -118,6 +118,7 @@ const (
 	// the provider has none) but resolving the subject failed — every
 	// refusal not matched above.
 	tokenLoginReasonSubjectResolutionFailed = "subject_resolution_failed"
+	tokenLoginReasonIdentityMismatch        = "identity_mismatch"
 )
 
 // tokenLoginRefusalReason maps a VerifyAccessToken error onto the closed
@@ -250,7 +251,11 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 		}
 		owner, err = device.VerifyDeviceIdentity(r.Context(), req.AccessToken)
 		subject = owner.Subject
-		if err == nil && (!owner.Valid() || owner.Provider != provider) {
+		if err == nil && owner.Provider != provider {
+			s.tokenVerificationRefused(w, r, provider, tokenLoginReasonIdentityMismatch)
+			return
+		}
+		if err == nil && !owner.Valid() {
 			err = identity.ErrInvalidForgeUser
 		}
 	} else {
@@ -269,7 +274,8 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 		var holder identity.ForgeUser
 		holder, perm, err = device.PermissionIdentity(r.Context(), s.cfg.OperatorRepo, subject)
 		if err == nil && !owner.Matches(holder) {
-			err = identity.ErrInvalidForgeUser
+			s.tokenVerificationRefused(w, r, provider, tokenLoginReasonIdentityMismatch)
+			return
 		}
 	} else {
 		perm, err = idp.PermissionLevel(r.Context(), s.cfg.OperatorRepo, subject)
@@ -301,14 +307,7 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 		tok, err = issuer.IssueOAuth(r.Context(), subject, scopes, provider)
 	}
 	if err != nil {
-		// PostgreSQL messages and Detail can contain the failing row.
-		var db []slog.Attr
-		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code != "" {
-			db = append(db, slog.String("sqlstate", pg.Code), slog.String("constraint", pg.ConstraintName))
-		} else {
-			db = append(db, slog.String("database", "database_unavailable"))
-		}
-		s.tokenLoginError(w, r, provider, "issue token failed", "issuance_failed", db...)
+		s.tokenLoginError(w, r, provider, "issue token failed", "issuance_failed", tokenDatabaseAttrs(err)...)
 		return
 	}
 
@@ -320,6 +319,14 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 		apiTokenResponse: toTokenResponse(tok),
 		Token:            tok.PlainText,
 	})
+}
+
+// PostgreSQL messages and Detail can contain the failing row.
+func tokenDatabaseAttrs(err error) []slog.Attr {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code != "" {
+		return []slog.Attr{slog.String("sqlstate", pg.Code), slog.String("constraint", pg.ConstraintName)}
+	}
+	return []slog.Attr{slog.String("database", "database_unavailable")}
 }
 
 func isTokenConfigError(err error) bool {
@@ -338,8 +345,16 @@ func (s *Server) tokenVerificationFailure(w http.ResponseWriter, r *http.Request
 		s.writeError(w, r, http.StatusServiceUnavailable, "tokens_unconfigured", message, map[string]any{"provider": provider})
 		return
 	}
-	s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "token-login verification refused",
-		slog.String("provider", provider), slog.String("reason", tokenLoginRefusalReason(err)))
+	s.tokenVerificationRefused(w, r, provider, tokenLoginRefusalReason(err))
+}
+
+func (s *Server) tokenVerificationRefused(w http.ResponseWriter, r *http.Request, provider, reason string) {
+	logger := s.cfg.Logger
+	if reason == tokenLoginReasonIdentityMismatch {
+		logger = logger.With("repo", s.cfg.OperatorRepo)
+	}
+	logger.LogAttrs(r.Context(), slog.LevelWarn, "token-login verification refused",
+		slog.String("provider", provider), slog.String("reason", reason))
 	s.writeError(w, r, http.StatusUnauthorized, "token_verification_failed",
 		"the presented access token could not be verified", nil)
 }
@@ -694,11 +709,12 @@ func (s *Server) logTokenEvent(r *http.Request, event string, tok *apitoken.Toke
 		Payload:      payload,
 		AccountID:    identityAccountID(r.Context()),
 	}); err != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"audit append failed for token event",
+		attrs := []slog.Attr{
 			slog.String("event", event),
 			slog.String("token_id", tok.ID.String()),
 			slog.String("request_id", RequestIDFrom(r.Context())),
-		)
+		}
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "audit append failed for token event",
+			append(attrs, tokenDatabaseAttrs(err)...)...)
 	}
 }

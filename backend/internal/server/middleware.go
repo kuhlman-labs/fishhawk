@@ -144,7 +144,7 @@ func (s *Server) RatificationCredential(ctx context.Context, current identity.Fo
 	}
 	id := IdentityFrom(ctx)
 	soleScope := []string{apitoken.RatificationScope}
-	if approvalCredentialKind(id) != identity.CredentialDeviceFlow || !slices.Equal(id.Scopes, soleScope) {
+	if id.AccountID != "" || approvalCredentialKind(id) != identity.CredentialDeviceFlow || !slices.Equal(id.Scopes, soleScope) {
 		return false, nil
 	}
 	tokenID, err := uuid.Parse(id.TokenID)
@@ -164,7 +164,7 @@ func (s *Server) RatificationCredential(ctx context.Context, current identity.Fo
 		return false, errRatificationLookup
 	}
 	if row.ID != tokenID || row.IsRevoked() || row.AuthMethod != identity.CredentialDeviceFlow ||
-		!slices.Equal(row.Scopes, soleScope) || row.AccountID != id.AccountID {
+		!slices.Equal(row.Scopes, soleScope) || row.AccountID != "" {
 		return false, nil
 	}
 	request := identity.ForgeUser{

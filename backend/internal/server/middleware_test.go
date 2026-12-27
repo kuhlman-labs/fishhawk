@@ -1094,6 +1094,7 @@ func TestRatificationCredential_Recheck(t *testing.T) {
 	// Keep all other evidence valid, including a successful lookup behind
 	// each early refusal. A malformed last byte leaves a nonzero partial UUID.
 	for name, change := range map[string]func(*Identity){
+		"request_account":        func(i *Identity) { i.AccountID = uuid.NewString() },
 		"request_method":         func(i *Identity) { i.AuthMethod = "static" },
 		"request_audience":       func(i *Identity) { i.OAuthAudience = testResource },
 		"request_no_scope":       func(i *Identity) { i.Scopes = nil },
@@ -1116,6 +1117,13 @@ func TestRatificationCredential_Recheck(t *testing.T) {
 	}
 
 	ctx := context.WithValue(t.Context(), ctxKeyIdentity, id)
+	t.Run("both_tenanted", func(t *testing.T) {
+		request, stored := id, row
+		request.AccountID = uuid.NewString()
+		stored.AccountID = request.AccountID
+		s := &Server{cfg: Config{APITokenRepo: &ratificationLookup{row: &stored}}}
+		checkRatification(t, s, context.WithValue(t.Context(), ctxKeyIdentity, request), user, false, nil)
+	})
 	t.Run("absent_context", func(t *testing.T) {
 		s := &Server{}
 		var absent context.Context

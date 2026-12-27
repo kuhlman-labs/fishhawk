@@ -19,7 +19,7 @@ The `IdentityProvider` interface (`identity.go`) speaks provider-qualified subje
 
 ### Device identity for ADR credentials (#6355)
 
-GitHub and GitLab implement the optional `DeviceIdentityProvider`. Ordinary device login still uses `VerifyAccessToken` and `PermissionLevel` and can succeed without a numeric user ID. The dedicated, accountless `adr:ratify` credential requires two independent observations.
+GitHub and GitLab implement the optional `DeviceIdentityProvider`. Ordinary device login uses `VerifyAccessToken` and `PermissionLevel`. GitHub needs only the login for ordinary verification. GitLab requires a nonblank username and a positive integer `id` from `/api/v4/user` for both `VerifyAccessToken` and `VerifyUser`. The dedicated, accountless `adr:ratify` credential requires two independent observations.
 
 1. `VerifyDeviceIdentity` checks the issuing application [before resolving the owner](#client-binding-4627). It reads the login and positive signed 64-bit integer ID together using the submitted bearer.
 2. `PermissionIdentity` looks up the subject in the configured operator repository. It returns the observed holder and permission tier together. Only permission and membership reads use the deployment repository credential.
@@ -33,7 +33,15 @@ The caller checks the selected provider, compares both observations with `ForgeU
 
 Both strict methods call `IdentityEndpoint` before sending credentials. They use its HTTPS root, retaining the deployment path prefix and explicit port, and record its lowercase authority. GitHub maps only the exact public API authority `api.github.com` to `github.com`, requires the effective OAuth authority to agree and refuses residency API hosts. GitHub follows no redirect on any strict read. GitLab uses one configured root and checks every redirect as described below. An unusable root yields an `*EndpointError` for `503 tokens_unconfigured`. The request host, redirect and login supply no authority. Each provider's `WithTransport` copies the provider and HTTP client, replacing only the transport.
 
-A hidden repository (404) or absent holder yields `ErrInvalidForgeUser` for strict permission reads. Ordinary reads return `PermissionNone` for 404. A missing or invalid ID cannot prove identity, even when the tier is high. Both permission paths distinguish `ErrRateLimited` first, then HTTP refusal (`*ForgeStatusError`), `ErrTransport`, `ErrCredentialAccessor` and `ErrInvalidPermissionResponse`. The mint can report a closed reason without logging raw forge causes, credentials or response bodies.
+A hidden repository (404) yields `ErrInvalidForgeUser` for strict permission reads. Ordinary reads return `PermissionNone` for 404 or a blank or missing GitHub `role_name`. A strict GitHub read accepts a blank role only with `permission: "none"`, returning `PermissionNone` with no holder. This cannot establish a binding. A missing or invalid ID cannot prove identity, even when the tier is high. Both permission paths distinguish `ErrRateLimited` first, then HTTP refusal (`*ForgeStatusError`), `ErrTransport`, `ErrCredentialAccessor` and `ErrInvalidPermissionResponse`. The mint can report a closed reason without logging raw forge causes, credentials or response bodies.
+
+The closed errors also reach callers outside device login.
+
+- **Quorum.** GitHub's no-access reply remains a denial. A GitLab null member page or an exact match with missing or null `access_level` now makes the permission or membership check unavailable. Approval submission returns `503 forge_unavailable` and quorum cannot count that evidence.
+- **repoacl.** A forge error means unknown visibility. The mirror warns and hides the repository without caching a denial.
+- **Forge approvals.** A membership error leaves the candidate undetermined. If the decision depends on that candidate, the caller can retry.
+
+The shared GET helpers discard DNS, TLS, cancellation and installation-token acquisition errors. Permission errors also omit response bodies, decoder details and rate-limit hints. Callers retain the error class and, for HTTP refusals, the status.
 
 `TestGitHubDeviceIdentity`, `TestGitLabDeviceIdentity`, `TestDeviceIdentityOrigins`, `TestGitLabDeviceIdentityOrigins` and each provider's permission failure tests exercise these contracts.
 

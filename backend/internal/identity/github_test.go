@@ -1272,11 +1272,15 @@ func TestGitHubDeviceIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
+		body   string
 		want   error
 	}{
-		{"refused", 401, ErrInvalidForgeUser},
-		{"limited", 403, ErrRateLimited},
-		{"transport", 0, ErrTransport},
+		{"unavailable", 502, ghOwner, ErrInvalidForgeUser},
+		{"oversized", 200, ghOwner + strings.Repeat(" ", 1<<20), ErrInvalidForgeUser},
+		{"trailing", 200, ghOwner + " {}", ErrInvalidForgeUser},
+		{"refused", 401, ghOwner, ErrInvalidForgeUser},
+		{"limited", 403, ghOwner, ErrRateLimited},
+		{"transport", 0, "", ErrTransport},
 	} {
 		t.Run("owner/"+tc.name, func(t *testing.T) {
 			calls := 0
@@ -1288,7 +1292,7 @@ func TestGitHubDeviceIdentity(t *testing.T) {
 				if tc.status == 0 {
 					return nil, errors.New("private-marker")
 				}
-				resp := ghReply(tc.status, ghOwner)
+				resp := ghReply(tc.status, tc.body)
 				resp.Header.Set("Retry-After", "private-marker")
 				return resp, nil
 			}))
@@ -1383,7 +1387,11 @@ func TestGitHubPermissionFailureClass(t *testing.T) {
 		{"limited403", 403, ghPermission, ErrRateLimited},
 		{"limited429", 429, ghPermission, ErrRateLimited},
 		{"unauthorized", 401, "private-marker", nil},
-		{"unavailable", 502, "private-marker", nil},
+		{"unavailable", 502, ghPermission, nil},
+		{"oversized", 200, ghPermission + strings.Repeat(" ", 1<<20), ErrInvalidPermissionResponse},
+		{"trailing", 200, ghPermission + " {}", ErrInvalidPermissionResponse},
+		{"no_access", 200, `{"permission":"none","role_name":""}`, nil},
+		{"inconsistent_role", 200, `{"permission":"write","role_name":"","user":` + ghOwner + `}`, ErrInvalidPermissionResponse},
 		{"transport", 0, "", ErrTransport},
 		{"accessor", 200, ghPermission, ErrCredentialAccessor},
 		{"invalid", 200, "private-marker", ErrInvalidPermissionResponse},
@@ -1424,7 +1432,8 @@ func TestGitHubPermissionFailureClass(t *testing.T) {
 					holder, tier, err = p.PermissionIdentity(t.Context(), "acme/widgets", "github:Alice_acme")
 				} else {
 					tier, err = p.PermissionLevel(t.Context(), "acme/widgets", "github:Alice_acme")
-					if tc.name == "not_found" || tc.name == "missing_holder" {
+					switch tc.name {
+					case "not_found", "missing_holder", "blank_role", "missing_role", "inconsistent_role":
 						want = nil
 						if tc.name == "missing_holder" {
 							wantTier = PermissionWrite
@@ -1437,7 +1446,7 @@ func TestGitHubPermissionFailureClass(t *testing.T) {
 				if err != nil && strings.Contains(err.Error(), "private-marker") {
 					t.Fatal("permission error exposed upstream detail")
 				}
-				if tc.want == nil {
+				if tc.want == nil && tc.status != 200 {
 					var refused *ForgeStatusError
 					if !errors.As(err, &refused) || refused.StatusCode != tc.status {
 						t.Errorf("got %v, want typed refusal %d", err, tc.status)
