@@ -30,11 +30,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // TokenPrefix marks every plaintext token so they're easy to grep
 // for in customer-side logs and revoke if leaked.
 const TokenPrefix = "fhk_"
+
+// RatificationScope is the sole scope of a dedicated device credential.
+// The scope alone provides no evidence of a verified forge user.
+const RatificationScope = "adr:ratify"
 
 // tokenSecretBytes is the entropy we ask crypto/rand for. The
 // total token length is ~ len(TokenPrefix) + base64(32) chars.
@@ -58,9 +64,7 @@ var (
 	ErrForbidden = errors.New("apitoken: caller cannot revoke this token")
 )
 
-// Token is the public-facing record. PlainText is set ONLY by
-// Issue, exactly once. Any later read returns it as the empty
-// string — the plaintext is never re-derivable.
+// Token is the repository record. PlainText is returned only at issuance.
 type Token struct {
 	ID         uuid.UUID
 	Subject    string
@@ -80,19 +84,20 @@ type Token struct {
 	// token (e.g. "github"). Empty for static tokens.
 	Provider string
 
+	// ForgeHost and ForgeUserID bind a dedicated device credential to
+	// its issuer's canonical authority and immutable user ID. Both are
+	// zero for ordinary and legacy tokens.
+	ForgeHost   string
+	ForgeUserID int64
+
 	// AccountID is the tenant workspace account this token acts within
 	// (ADR-057 / E44.5, migration 0055's nullable api_tokens.account_id).
-	// Empty string when the token is untenanted (NULL account_id: every
-	// token minted through Issue or IssueOAuth, and every legacy row).
-	// Populated by Authenticate (GetTokenByHash selects the column) and by
-	// Issue / IssueForAccount's return value (CreateToken returns it,
-	// #4506); the bearer-auth path threads it onto Identity.AccountID so
-	// the account-ownership middleware can bound a bearer request to its
-	// account.
+	// All reads preserve it. NULL maps to "" for untenanted tokens,
+	// including both device-login paths.
 	AccountID string
 
 	// PlainText is the bearer string the caller stores. Set only
-	// on Issue's return value; empty for tokens loaded from the
+	// on issuance; empty for tokens loaded from the
 	// repository.
 	PlainText string
 }
@@ -102,9 +107,8 @@ func (t Token) IsRevoked() bool {
 	return t.RevokedAt != nil
 }
 
-// Repository persists tokens. Implementations MUST treat the
-// token_hash as the index of record — Authenticate looks up by
-// hash and never has the plaintext.
+// Repository persists tokens. Authenticate looks up by token_hash
+// and never returns the plaintext.
 type Repository interface {
 	// Issue mints a fresh UNTENANTED token (NULL account_id) for
 	// subject with the given scopes and returns the populated Token
@@ -167,6 +171,13 @@ type OAuthIssuer interface {
 	// account context, and is authorized by the operator-repo permission
 	// gate, so its tokens are operator-class credentials.
 	IssueOAuth(ctx context.Context, subject string, scopes []string, provider string) (*Token, error)
+}
+
+// RatificationIssuer mints an accountless, single-scope credential for
+// a user independently verified by the device and permission checks.
+type RatificationIssuer interface {
+	Repository
+	IssueRatificationOAuth(ctx context.Context, user identity.ForgeUser) (*Token, error)
 }
 
 // generatePlaintext produces a fresh random bearer string with
