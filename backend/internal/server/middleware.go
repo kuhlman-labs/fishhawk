@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,7 +65,7 @@ const (
 //   - Bearer-token (CLI) flow: TokenID + Scopes are set; UserID +
 //     SessionID stay empty.
 //   - Cookie session (browser, E4.2) flow: UserID + SessionID
-//     are set; Subject is "github:<login>"; TokenID + Scopes
+//     are set; Subject is "<provider>:<login>"; TokenID + Scopes
 //     stay empty.
 //
 // Subject "anonymous" means no auth credential was presented (or
@@ -76,11 +78,9 @@ type Identity struct {
 	UserID    string
 	SessionID string
 
-	// AccountID is the workspace account the session's membership
-	// gate resolved at sign-in (E44.3). Set only on the cookie path,
-	// from the sessions row; empty for bearer-token identities (their
-	// account enforcement is E44.5) and for sessions whose account
-	// binding is gone (deleted account → /v0/auth/me denies).
+	// AccountID is the workspace account resolved from the session,
+	// token or run. It is empty for untenanted credentials, including
+	// device login, and sessions whose account binding is gone.
 	AccountID string
 
 	// AuthMethod records how a bearer api_token was authenticated at
@@ -91,6 +91,13 @@ type Identity struct {
 	// approval audit records it (approvals.go) so a decision's provenance
 	// includes which credential kind acted.
 	AuthMethod string
+
+	// Together with Subject these are the API token's forge binding at
+	// authentication time. Keep the numeric forge ID separate from the
+	// session's local UserID. The snapshot alone grants no authority.
+	forgeProvider string
+	forgeHost     string
+	forgeUserID   int64
 
 	// OAuthAudience is the RFC 8707 resource identifier an AS-issued (`fho_`)
 	// access token was minted for. Set ONLY on the AS-issued bearer path in
@@ -122,6 +129,51 @@ func RequestIDFrom(ctx context.Context) string {
 func IdentityFrom(ctx context.Context) Identity {
 	v, _ := ctx.Value(ctxKeyIdentity).(Identity)
 	return v
+}
+
+var errRatificationLookup = errors.New("ratification credential lookup unavailable")
+
+// RatificationCredential reports whether the presenting device credential
+// still belongs to current. Callers must supply a fresh, independent forge
+// observation at each decision, never request fields or a stored identity.
+// A missing or mismatched credential returns false. An unavailable lookup
+// returns false and an error. This check alone does not authorize approval.
+func (s *Server) RatificationCredential(ctx context.Context, current identity.ForgeUser) (bool, error) {
+	if ctx == nil {
+		return false, nil
+	}
+	id := IdentityFrom(ctx)
+	soleScope := []string{apitoken.RatificationScope}
+	if approvalCredentialKind(id) != identity.CredentialDeviceFlow || !slices.Equal(id.Scopes, soleScope) {
+		return false, nil
+	}
+	tokenID, err := uuid.Parse(id.TokenID)
+	if err != nil || tokenID == uuid.Nil {
+		return false, nil
+	}
+	if s.cfg.APITokenRepo == nil {
+		return false, errRatificationLookup
+	}
+	// GetByID includes revoked rows. Never substitute another active token
+	// for the same subject, or trust a row returned alongside an error.
+	row, err := s.cfg.APITokenRepo.GetByID(ctx, tokenID)
+	if errors.Is(err, apitoken.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil || row == nil {
+		return false, errRatificationLookup
+	}
+	if row.ID != tokenID || row.IsRevoked() || row.AuthMethod != identity.CredentialDeviceFlow ||
+		!slices.Equal(row.Scopes, soleScope) || row.AccountID != id.AccountID {
+		return false, nil
+	}
+	request := identity.ForgeUser{
+		Provider: id.forgeProvider, Subject: id.Subject, Host: id.forgeHost, UserID: id.forgeUserID,
+	}
+	stored := identity.ForgeUser{
+		Provider: row.Provider, Subject: row.Subject, Host: row.ForgeHost, UserID: row.ForgeUserID,
+	}
+	return request == stored && request.Matches(current), nil
 }
 
 // requireWriteScope checks that the caller is authenticated and holds
@@ -414,10 +466,13 @@ func (s *Server) bearerAuth(tokens apitokenAuthenticator, mcpTokens mcptokenAuth
 						}
 						if err == nil {
 							id = Identity{
-								Subject:    rec.Subject,
-								TokenID:    rec.ID.String(),
-								Scopes:     append([]string(nil), rec.Scopes...),
-								AuthMethod: rec.AuthMethod,
+								Subject:       rec.Subject,
+								TokenID:       rec.ID.String(),
+								Scopes:        append([]string(nil), rec.Scopes...),
+								AuthMethod:    rec.AuthMethod,
+								forgeProvider: rec.Provider,
+								forgeHost:     rec.ForgeHost,
+								forgeUserID:   rec.ForgeUserID,
 								// The token's own tenant account (ADR-057 /
 								// E44.5): the ownership middleware bounds a
 								// bearer request to it. Empty for untenanted /
