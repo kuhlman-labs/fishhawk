@@ -470,26 +470,36 @@ func TestRunlessEscalationPageRows_WithheldWithoutReadAudit(t *testing.T) {
 
 // TestRunlessEscalationPageRows_WithheldAfterSimulatedRevert (#5769,
 // approval condition 1): the withhold outlives a revert of the page feature.
-// The simulated revert is a server with NO page writer wired (no issue
-// notifier, no captain reader, no crew mailbox: nothing pages and nothing
-// writes a page row) whose chain still holds run-less page rows written
-// before the revert, under their persisted category strings. A run-bound
-// bearer reads none of them through the public route, the global feed and
-// every category-named read; an operator still reads them.
+// What makes it survive is that reads.go names the PERSISTED category
+// strings (runlessCrewEscalationPageCategory is a literal, the push
+// categories predate the feature), so neither withhold depends on any
+// page-feature declaration a revert deletes; this test seeds the pre-revert
+// rows by the same literal strings. The page writers are unwired below as a
+// revert leaves them, but the handler reads none of those fields: the
+// property rests on the literal strings, not on the unwiring. Every reader the withholds cover reads none of them
+// through the public route, the global feed and every category-named read:
+// a run-bound bearer (runlessWithheldFromRunBound), an anonymous caller and a
+// bearer lacking read:audit (withholdRestrictedAuditWithoutScope); an
+// operator still reads them.
 //
-// Counterfactual: remove the three categories from
-// runlessWithheldFromRunBound (the pre-revert rows return: RED).
+// Counterfactuals: remove the three categories from
+// runlessWithheldFromRunBound (the run-bound reads return the rows: RED);
+// delete the runlessEscalationPageCategories clause from
+// withholdRestrictedAuditWithoutScope (the anonymous and scopeless reads
+// return them: RED).
 func TestRunlessEscalationPageRows_WithheldAfterSimulatedRevert(t *testing.T) {
 	f, bearerRun := runlessPageTestFixture(t)
-	// The revert: the page feature's writers are gone; only the rows remain.
 	f.s.issueNotifier = nil
 	f.s.watchCaptainRead = nil
 	f.s.cfg.CrewMailbox = nil
 	runBound, _ := f.mintWatch("mcp:run:"+bearerRun.String(), "", "read:audit", "read:runs")
+	scopeless, _ := f.mintWatch("github:dev", "", "read:runs")
 	operator, _ := f.mintWatch("github:ops", "", "read:audit", "read:runs")
-	for _, category := range append([]string{""}, runlessPageTestCategories...) {
-		if body := runlessPageTestGet(t, f, runBound, category); strings.Contains(body, runlessPageTestMarker) {
-			t.Errorf("after the revert, run-bound GET /v0/audit category=%q = %s; want the pre-revert run-less page rows withheld", category, body)
+	for name, bearer := range map[string]string{"run-bound": runBound, "anonymous": "", "bearer without read:audit": scopeless} {
+		for _, category := range append([]string{""}, runlessPageTestCategories...) {
+			if body := runlessPageTestGet(t, f, bearer, category); strings.Contains(body, runlessPageTestMarker) {
+				t.Errorf("after the revert, %s GET /v0/audit category=%q = %s; want the pre-revert run-less page rows withheld", name, category, body)
+			}
 		}
 	}
 	if n := strings.Count(runlessPageTestGet(t, f, operator, ""), runlessPageTestMarker); n != len(runlessPageTestCategories) {

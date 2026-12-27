@@ -24,8 +24,9 @@ A RUN-LESS Event (#5769) pages the sitting captain for a root crew escalation
 anchored on a repository. The issuecomment push channel builds it in
 `PageRepository`; this package only transports and renders it.
 
-- `run_id` and `run_short_id` are empty; `issue`, `stage`, `workflow_id` and
-  `links` are omitted; `verdicts` and `gate_latency.gates` are `[]`. `captain`
+- `run_id` and `run_short_id` are empty; `issue`, `stage` and `workflow_id`
+  are omitted; `links` is always serialized and is `{}` (every entry inside
+  it is omitted); `verdicts` and `gate_latency.gates` are `[]`. `captain`
   carries the captain subject and `repo` the repository. Both new fields are
   additive, so `schema_version` stays 1.
 - `DeliveryID` returns `global:<source_sequence>` when `RunID` is empty (the

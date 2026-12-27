@@ -627,6 +627,7 @@ func TestNotifyRootEscalationPage_OnlyRootEscalationNotifies(t *testing.T) {
 			rec := &pageClassRecorder{}
 			s.issueNotifier = rec
 			s.notifyRootEscalationPage(context.Background(), tc.msg, tc.threadRoot, tc.row)
+			s.waitHoldNotices() // the repository route pages on a detached goroutine
 			if got := len(rec.pageClass) > 0; got != tc.want {
 				t.Errorf("notified = %v, want %v (recorded %v)", got, tc.want, rec.pageClass)
 			}

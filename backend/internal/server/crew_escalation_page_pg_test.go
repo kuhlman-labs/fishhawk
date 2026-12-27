@@ -61,6 +61,7 @@ func (e *escalationPagePG) send(bearer, summary string) int64 {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		e.t.Fatal(err)
 	}
+	waitDetachedPages(e.t, e.srv)
 	if err := e.d.Close(context.Background()); err != nil {
 		e.t.Fatalf("drain: %v", err)
 	}
@@ -68,7 +69,8 @@ func (e *escalationPagePG) send(bearer, summary string) int64 {
 }
 
 // pageRow reads the committed crew_escalation_page rows for source_sequence
-// seq; each must be run-less.
+// seq; each must be run-less. An iteration error fails the test, so an
+// absence assertion is conclusive only over a completed read.
 func (e *escalationPagePG) pageRows(seq int64) []crewEscalationPagePayload {
 	e.t.Helper()
 	rows, err := e.pool.Query(context.Background(),
@@ -94,6 +96,9 @@ func (e *escalationPagePG) pageRows(seq int64) []crewEscalationPagePayload {
 		}
 		out = append(out, p)
 	}
+	if err := rows.Err(); err != nil {
+		e.t.Fatalf("crew_escalation_page rows: %v", err)
+	}
 	return out
 }
 
@@ -115,6 +120,9 @@ func (e *escalationPagePG) claimSequences(seq int64) []int64 {
 			e.t.Fatal(err)
 		}
 		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		e.t.Fatalf("push claim rows: %v", err)
 	}
 	return out
 }

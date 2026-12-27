@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -43,21 +44,30 @@ func (l *pageEventLog) all() []string {
 }
 
 // pageAudit is an auditFake whose GLOBAL appends get real sequences and can
-// fail for one category.
+// fail for one category. Like the pool, it refuses a done context, and an
+// append of stallCategory blocks until its context is done (a held advisory
+// lock).
 type pageAudit struct {
 	*auditFake
-	log          *pageEventLog
-	failCategory string
-	gmu          sync.Mutex
-	seq          int64
-	global       []*audit.Entry
+	log           *pageEventLog
+	failCategory  string
+	stallCategory string
+	gmu           sync.Mutex
+	seq           int64
+	global        []*audit.Entry
 }
 
 func newPageAudit(log *pageEventLog) *pageAudit {
 	return &pageAudit{auditFake: newAuditFake(), log: log}
 }
 
-func (a *pageAudit) AppendGlobalChained(_ context.Context, p audit.GlobalChainAppendParams) (*audit.Entry, error) {
+func (a *pageAudit) AppendGlobalChained(ctx context.Context, p audit.GlobalChainAppendParams) (*audit.Entry, error) {
+	if a.stallCategory != "" && p.Category == a.stallCategory {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if a.failCategory != "" && p.Category == a.failCategory {
 		return nil, errors.New("pageAudit: injected global append failure")
 	}
@@ -117,25 +127,31 @@ func claimSequenceOf(t *testing.T, a *pageAudit, seq int64) int64 {
 }
 
 // stubRepositoryPager is a run-page recorder that is ALSO a RepositoryPager
-// with a configurable sink list and return.
+// with a configurable sink list and return. block makes PageRepository wait
+// for its context to be done and fail as a stalled claim append does.
 type stubRepositoryPager struct {
 	*pageClassRecorder
 	log   *pageEventLog
 	sinks []string
 	res   issuecomment.RepositoryPageResult
 	err   error
+	block bool
 	mu    sync.Mutex
 	pages []issuecomment.RepositoryPage
 }
 
 func (p *stubRepositoryPager) RepositoryPageSinks() []string { return p.sinks }
 
-func (p *stubRepositoryPager) PageRepository(_ context.Context, pg issuecomment.RepositoryPage) (issuecomment.RepositoryPageResult, error) {
+func (p *stubRepositoryPager) PageRepository(ctx context.Context, pg issuecomment.RepositoryPage) (issuecomment.RepositoryPageResult, error) {
 	p.mu.Lock()
 	p.pages = append(p.pages, pg)
 	p.mu.Unlock()
 	if p.log != nil {
 		p.log.add("page")
+	}
+	if p.block {
+		<-ctx.Done()
+		return issuecomment.RepositoryPageResult{}, fmt.Errorf("%w: %v", issuecomment.ErrRepositoryPageClaimFailed, ctx.Err())
 	}
 	return p.res, p.err
 }
@@ -153,7 +169,8 @@ type captainLookup struct {
 }
 
 // captainStub is the watchCaptainRead seam: it records every lookup and
-// answers per (account, repository), or with err.
+// answers per (account, repository), or with err. Like the real store, it
+// refuses a done context.
 type captainStub struct {
 	mu    sync.Mutex
 	calls []captainLookup
@@ -177,10 +194,13 @@ func (c *captainStub) seat(account *uuid.UUID, repo, subject string, verified bo
 	c.seats[captainKey(account, repo)] = &captain.Record{Subject: subject, IdentityVerified: verified}
 }
 
-func (c *captainStub) read(_ context.Context, account *uuid.UUID, repo string) (*captain.Record, error) {
+func (c *captainStub) read(ctx context.Context, account *uuid.UUID, repo string) (*captain.Record, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, captainLookup{account: account, repo: repo})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.err != nil {
 		return nil, c.err
 	}
@@ -196,6 +216,7 @@ func (c *captainStub) lookups() []captainLookup {
 // pageHarness is a hermetic server with the captain seam stubbed, a
 // sequence-assigning audit fake and a captured log.
 type pageHarness struct {
+	t    *testing.T
 	s    *Server
 	aud  *pageAudit
 	log  *pageEventLog
@@ -205,7 +226,7 @@ type pageHarness struct {
 
 func newPageHarness(t *testing.T) *pageHarness {
 	t.Helper()
-	h := &pageHarness{log: &pageEventLog{}, cap: &captainStub{}, logs: &bytes.Buffer{}}
+	h := &pageHarness{t: t, log: &pageEventLog{}, cap: &captainStub{}, logs: &bytes.Buffer{}}
 	h.aud = newPageAudit(h.log)
 	h.s = New(Config{Addr: "127.0.0.1:0", AuditRepo: h.aud,
 		Logger: slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
@@ -223,9 +244,45 @@ func (h *pageHarness) pager(sinks ...string) *stubRepositoryPager {
 	return p
 }
 
-// send drives the ONE page hook a send site calls, as a root escalation.
+// send drives the ONE page hook a send site calls, as a root escalation,
+// then waits for the detached page.
 func (h *pageHarness) send(row *crewmessage.Row) {
 	h.s.notifyRootEscalationPage(context.Background(), &crewmessage.Message{Type: crewmessage.TypeEscalation}, nil, row)
+	h.waitPages()
+}
+
+// waitPages waits for every detached page, failing when one is still
+// running after pageWaitLimit (a stalled page never released).
+func (h *pageHarness) waitPages() {
+	h.t.Helper()
+	waitDetachedPages(h.t, h.s)
+}
+
+// pageWaitLimit bounds a test's wait for a detached page. Every budget a
+// test shortens is far below it.
+const pageWaitLimit = 20 * time.Second
+
+func waitDetachedPages(t *testing.T, s *Server) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		s.waitHoldNotices()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(pageWaitLimit):
+		t.Fatalf("a detached escalation page is still running after %s: a stalled append was never released", pageWaitLimit)
+	}
+}
+
+// shortenPageBudget sets crewEscalationPageBudget for one test. Register it
+// BEFORE the harness, so the restore runs after the harness drains.
+func shortenPageBudget(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := crewEscalationPageBudget
+	crewEscalationPageBudget = d
+	t.Cleanup(func() { crewEscalationPageBudget = prev })
 }
 
 var pageSentAt = time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
@@ -411,20 +468,28 @@ func TestRepositoryEscalationPage_NoChannelRecordsWhy(t *testing.T) {
 			t.Fatalf("row = %+v; want no_channel naming the captain", row)
 		}
 	})
-	t.Run("pager reports no sink and no error", func(t *testing.T) {
-		h := newPageHarness(t)
-		acct := uuid.New()
-		h.cap.seat(&acct, "o/r", "github:captain", true)
-		p := h.pager("webhook")
-		p.res = issuecomment.RepositoryPageResult{}
-		h.send(repoEscalationRow(&acct, "o/r", crewmessage.RoleCaptain, 74))
-		if n := len(p.calls()); n != 1 {
-			t.Fatalf("pager calls = %d; want 1", n)
-		}
-		if row := onlyPageRow(t, h); row.Outcome != "no_channel" {
-			t.Fatalf("row = %+v; want no_channel (nothing was handed to a sink)", row)
-		}
-	})
+}
+
+// A configured sink whose pager reports neither a sink nor an error is a
+// delivery that was never confirmed: claim_failed / page_unconfirmed with a
+// WARN, never no_channel (approval condition 5 reserves no_channel for a
+// deployment with no sink configured).
+func TestRepositoryEscalationPage_EmptyPagerResultIsNotNoChannel(t *testing.T) {
+	h := newPageHarness(t)
+	acct := uuid.New()
+	h.cap.seat(&acct, "o/r", "github:captain", true)
+	p := h.pager("webhook")
+	p.res = issuecomment.RepositoryPageResult{}
+	h.send(repoEscalationRow(&acct, "o/r", crewmessage.RoleCaptain, 74))
+	if n := len(p.calls()); n != 1 {
+		t.Fatalf("pager calls = %d; want 1", n)
+	}
+	if row := onlyPageRow(t, h); row.Outcome != "claim_failed" || row.Reason != "page_unconfirmed" || len(row.Sinks) != 0 {
+		t.Fatalf("row = %+v; want claim_failed / page_unconfirmed (a sink is configured; nothing was confirmed sent)", row)
+	}
+	if !strings.Contains(h.logs.String(), "the pager confirmed no sink and no error") {
+		t.Errorf("no WARN for the unconfirmed page; logs:\n%s", h.logs.String())
+	}
 }
 
 // --- the pager's failures -------------------------------------------------------
@@ -725,6 +790,7 @@ func TestRepositoryEscalationPage_ThreadedReplyAndNonEscalationPageNobody(t *tes
 			p := h.pager("webhook")
 			h.s.notifyRootEscalationPage(context.Background(), c.msg, c.threadRoot,
 				repoEscalationRow(&acct, "o/r", crewmessage.RoleCaptain, 141))
+			h.waitPages()
 			if n := len(p.calls()); n != 0 {
 				t.Errorf("pager calls = %d; want 0", n)
 			}
@@ -759,5 +825,91 @@ func TestRepositoryEscalationPage_RunAnchoredPathUnchanged(t *testing.T) {
 	}
 	if rows := pageRowsOf(t, h.aud); len(rows) != 0 {
 		t.Errorf("rows = %+v; want none", rows)
+	}
+}
+
+// --- the detached page lifetime (#5769 review) ------------------------------------
+
+// A client disconnect AFTER the escalation committed never suppresses the
+// page. The send context is already cancelled when the hook runs; the
+// captain reader and the audit fake refuse a done context as the captain
+// store and the pool do, so only the page's detached context lets the
+// lookup, the real PushChannel's claim and the outcome row through: one
+// claim, one delivery, one paged row citing that claim.
+func TestRepositoryEscalationPage_CallerCancellationAfterCommitStillPages(t *testing.T) {
+	h := newPageHarness(t)
+	acct := uuid.New()
+	h.cap.seat(&acct, "o/r", "github:captain", true)
+	sink := &gatedPushSink{name: "webhook"}
+	d := realPushRouter(t, h.s, h.aud, sink, pushnotify.Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	h.s.notifyRootEscalationPage(ctx, &crewmessage.Message{Type: crewmessage.TypeEscalation}, nil,
+		repoEscalationRow(&acct, "o/r", crewmessage.RoleCaptain, 161))
+	h.waitPages()
+	if err := d.Close(context.Background()); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+
+	if n := len(h.cap.lookups()); n != 1 {
+		t.Fatalf("captain lookups = %d; want 1", n)
+	}
+	if n := len(h.aud.globalRows(issuecomment.CategoryPushNotificationSent)); n != 1 {
+		t.Fatalf("push claim rows = %d; want exactly 1", n)
+	}
+	claim := claimSequenceOf(t, h.aud, 161)
+	if row := onlyPageRow(t, h); row.Outcome != "paged" || len(row.ClaimSequences) != 1 || row.ClaimSequences[0] != claim {
+		t.Fatalf("row = %+v; want paged citing claim %d (the cancelled send must not suppress the page)", row, claim)
+	}
+	if evs := sink.delivered(); len(evs) != 1 || evs[0].Captain != "github:captain" {
+		t.Fatalf("deliveries = %+v; want exactly one page to github:captain", evs)
+	}
+}
+
+// A pager that runs out the page budget (a claim append stalled until the
+// deadline) still gets its outcome recorded: the outcome append runs on a
+// FRESH budget. The audit fake refuses a done context as the pool does, so
+// an outcome append reusing the spent page context would write nothing.
+func TestRepositoryEscalationPage_OutcomeRecordedAfterPagerSpendsBudget(t *testing.T) {
+	shortenPageBudget(t, 100*time.Millisecond)
+	h := newPageHarness(t)
+	acct := uuid.New()
+	h.cap.seat(&acct, "o/r", "github:captain", true)
+	p := h.pager("webhook")
+	p.block = true
+
+	h.send(repoEscalationRow(&acct, "o/r", crewmessage.RoleCaptain, 171))
+
+	if n := len(p.calls()); n != 1 {
+		t.Fatalf("pager calls = %d; want 1", n)
+	}
+	if row := onlyPageRow(t, h); row.Outcome != "claim_failed" || row.Reason != "claim_append_failed" {
+		t.Fatalf("row = %+v; want claim_failed / claim_append_failed recorded on the fresh budget", row)
+	}
+}
+
+// A stalled outcome append (the account's advisory lock held) is released at
+// its budget: the hook returns, the page stands, and the WARN names the lost
+// outcome.
+func TestRepositoryEscalationPage_StalledOutcomeAppendReleasedAtBudget(t *testing.T) {
+	shortenPageBudget(t, 100*time.Millisecond)
+	h := newPageHarness(t)
+	h.aud.stallCategory = CategoryCrewEscalationPage
+	acct := uuid.New()
+	h.cap.seat(&acct, "o/r", "github:captain", true)
+	p := h.pager("webhook")
+
+	h.send(repoEscalationRow(&acct, "o/r", crewmessage.RoleCaptain, 181))
+
+	if n := len(p.calls()); n != 1 {
+		t.Fatalf("pager calls = %d; want 1", n)
+	}
+	if rows := pageRowsOf(t, h.aud); len(rows) != 0 {
+		t.Fatalf("rows = %+v; want none (the append was stalled, then released)", rows)
+	}
+	if logs := h.logs.String(); !strings.Contains(logs, "outcome record append failed") || !strings.Contains(logs, "outcome=paged") ||
+		!strings.Contains(logs, "deadline exceeded") {
+		t.Errorf("WARN does not name the lost outcome and the deadline; logs:\n%s", logs)
 	}
 }

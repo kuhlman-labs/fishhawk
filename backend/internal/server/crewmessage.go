@@ -675,8 +675,10 @@ func (s *Server) handleSendCrewMessage(w http.ResponseWriter, r *http.Request) {
 // decision_record_id anchor still pages nothing. A REPOSITORY anchor (every
 // watch escalation is one, authorizeWatchSend) addressed to the captain pages
 // the sitting captain through the run-less pager and records one
-// crew_escalation_page row (pageRepositoryEscalation, ADR-151 D10 / #5769).
-// Every send site goes through this one function: the HTTP send, the threaded
+// crew_escalation_page row (pageRepositoryEscalation, ADR-151 D10 / #5769),
+// DETACHED on a bounded budget (pageRepositoryEscalationDetached), so a
+// client disconnect never suppresses the page and a stalled page never pins
+// the send. Every send site goes through this one function: the HTTP send, the threaded
 // responder reply (a reply, so it pages nothing) and a successful hold-delay
 // escalation send (escalateHoldDelayOnAnchor).
 func (s *Server) notifyRootEscalationPage(ctx context.Context, msg *crewmessage.Message, threadRoot *int64, row *crewmessage.Row) {
@@ -687,7 +689,7 @@ func (s *Server) notifyRootEscalationPage(ctx context.Context, msg *crewmessage.
 		return
 	}
 	if row.RunID == nil {
-		s.pageRepositoryEscalation(ctx, row)
+		s.pageRepositoryEscalationDetached(ctx, row)
 		return
 	}
 	s.notifyPageClass(ctx, *row.RunID, crewmessage.CategorySent)

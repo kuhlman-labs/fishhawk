@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -947,6 +948,7 @@ func TestHoldDelay_SentEscalationPagesCaptain(t *testing.T) {
 		if err != nil || phase != holdNoticePhaseSent {
 			t.Fatalf("= %q, %v; want sent", phase, err)
 		}
+		waitDetachedPages(t, f.s)
 		if err := d.Close(ctx); err != nil {
 			t.Fatalf("drain: %v", err)
 		}
@@ -994,6 +996,7 @@ func TestHoldDelay_SentEscalationPagesCaptain(t *testing.T) {
 			if _, _, err := f.s.escalateHoldDelayOnAnchor(ctx, anchor, "campaign:c", 1, ev, f.clock()); err != nil {
 				t.Fatalf("escalate: %v", err)
 			}
+			waitDetachedPages(t, f.s)
 			if err := d.Close(ctx); err != nil {
 				t.Fatalf("drain: %v", err)
 			}
@@ -1011,4 +1014,153 @@ func TestHoldDelay_SentEscalationPagesCaptain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// holdDelayStallingAudit wraps the fixture's audit for the REAL PushChannel:
+// its run-less push_notification_sent claim append blocks, as one waiting on
+// the account's global-chain advisory lock does, until release is closed or
+// the append's context is done (recorded in released).
+type holdDelayStallingAudit struct {
+	audit.Repository
+	release  chan struct{}
+	once     sync.Once
+	entered  chan struct{}
+	mu       sync.Mutex
+	released []error
+}
+
+// releaseAll unblocks every stalled append; idempotent.
+func (a *holdDelayStallingAudit) releaseAll() { a.once.Do(func() { close(a.release) }) }
+
+func (a *holdDelayStallingAudit) AppendGlobalChained(ctx context.Context, p audit.GlobalChainAppendParams) (*audit.Entry, error) {
+	if p.Category == issuecomment.CategoryPushNotificationSent {
+		a.entered <- struct{}{}
+		select {
+		case <-ctx.Done():
+			a.mu.Lock()
+			a.released = append(a.released, ctx.Err())
+			a.mu.Unlock()
+			return nil, ctx.Err()
+		case <-a.release:
+		}
+	}
+	return a.Repository.AppendGlobalChained(ctx, p)
+}
+
+func (a *holdDelayStallingAudit) releasedBy() []error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]error(nil), a.released...)
+}
+
+// TestHoldDelay_StalledPageAppendDoesNotPinTheEvaluator (#5769 review): a
+// committed hold-delay escalation whose page claim append is stalled on the
+// real Router -> PushChannel never pins the evaluator, so the serial sweep's
+// next delay key is evaluated and sent at once; and the stalled append is
+// released within the page budget, its outcome still recorded.
+//
+// Counterfactuals: call the page inline instead of detached (the first
+// subtest times out on delay key campaign:a: RED); drop the page budget, or
+// detach PageRepository's appends from the deadline again (the second
+// subtest's stalled append is never released: RED).
+func TestHoldDelay_StalledPageAppendDoesNotPinTheEvaluator(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T, budget time.Duration) (*holdNoticeFixture, *run.Run, holdDelayEvaluation, *holdDelayStallingAudit, *gatedPushSink, *pushnotify.Dispatcher) {
+		t.Helper()
+		shortenPageBudget(t, budget)
+		f, anchor, ev := holdDelayAnchorFixture(t)
+		w := &holdDelayFillingSender{inner: f.sender, now: f.clock}
+		holdNoticeMailbox = func(*Server) holdNoticeSender { return w }
+		f.s.watchCaptainRead = func(context.Context, *uuid.UUID, string) (*captain.Record, error) {
+			return &captain.Record{Subject: "github:captain", IdentityVerified: true}, nil
+		}
+		stall := &holdDelayStallingAudit{Repository: f.aud, release: make(chan struct{}), entered: make(chan struct{}, 8)}
+		// Registered after the fixture, so it runs BEFORE the fixture drains
+		// its detached pages: a failing run never hangs on a stalled append.
+		t.Cleanup(stall.releaseAll)
+		sink := &gatedPushSink{name: "webhook"}
+		d := realPushRouter(t, f.s, stall, sink, pushnotify.Options{})
+		return f, anchor, ev, stall, sink, d
+	}
+	awaitEnteredN := func(t *testing.T, stall *holdDelayStallingAudit, n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			select {
+			case <-stall.entered:
+			case <-time.After(pageWaitLimit):
+				t.Fatalf("page claim append %d of %d never started", i+1, n)
+			}
+		}
+	}
+
+	t.Run("the evaluator and the next delay key proceed", func(t *testing.T) {
+		f, anchor, ev, stall, sink, d := setup(t, time.Hour)
+		for _, key := range []string{"campaign:a", "campaign:b"} {
+			done := make(chan string, 1)
+			go func() {
+				phase, _, err := f.s.escalateHoldDelayOnAnchor(ctx, anchor, key, 1, ev, f.clock())
+				done <- fmt.Sprintf("%s/%v", phase, err)
+			}()
+			select {
+			case got := <-done:
+				if got != holdNoticePhaseSent+"/<nil>" {
+					t.Fatalf("delay key %s = %s; want sent", key, got)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the stalled page claim append pinned the evaluator on delay key %s", key)
+			}
+		}
+		awaitEnteredN(t, stall, 2)
+		if n := len(holdDelayEscalations(f)); n != 2 {
+			t.Fatalf("escalations sent = %d; want one per delay key", n)
+		}
+		if got := stall.releasedBy(); len(got) != 0 {
+			t.Fatalf("stalled appends released by %v before the test released them", got)
+		}
+		stall.releaseAll()
+		waitDetachedPages(t, f.s)
+		if err := d.Close(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		rows := holdDelayGlobalRows(f, CategoryCrewEscalationPage)
+		if len(rows) != 2 {
+			t.Fatalf("crew_escalation_page rows = %d; want 2", len(rows))
+		}
+		for _, r := range rows {
+			var p crewEscalationPagePayload
+			if err := json.Unmarshal(r.Payload, &p); err != nil || p.Outcome != "paged" {
+				t.Fatalf("row = %s (%v); want paged once released", r.Payload, err)
+			}
+		}
+		if n := len(sink.delivered()); n != 2 {
+			t.Fatalf("deliveries = %d; want 2", n)
+		}
+	})
+
+	t.Run("the stalled append is released within the budget", func(t *testing.T) {
+		f, anchor, ev, stall, sink, d := setup(t, 200*time.Millisecond)
+		phase, _, err := f.s.escalateHoldDelayOnAnchor(ctx, anchor, "campaign:a", 1, ev, f.clock())
+		if err != nil || phase != holdNoticePhaseSent {
+			t.Fatalf("= %q, %v; want sent", phase, err)
+		}
+		awaitEnteredN(t, stall, 1)
+		waitDetachedPages(t, f.s)
+		if got := stall.releasedBy(); len(got) != 1 || !errors.Is(got[0], context.DeadlineExceeded) {
+			t.Fatalf("stalled append released by %v; want exactly one context.DeadlineExceeded", got)
+		}
+		if err := d.Close(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		rows := holdDelayGlobalRows(f, CategoryCrewEscalationPage)
+		if len(rows) != 1 {
+			t.Fatalf("crew_escalation_page rows = %d; want 1", len(rows))
+		}
+		var p crewEscalationPagePayload
+		if err := json.Unmarshal(rows[0].Payload, &p); err != nil || p.Outcome != "claim_failed" || p.Reason != "claim_append_failed" {
+			t.Fatalf("row = %s (%v); want claim_failed / claim_append_failed", rows[0].Payload, err)
+		}
+		if n := len(sink.delivered()); n != 0 {
+			t.Fatalf("deliveries = %d; want none (the claim never committed)", n)
+		}
+	})
 }

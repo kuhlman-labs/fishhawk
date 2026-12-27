@@ -487,7 +487,9 @@ func (s *Server) escalateHoldDelayOnAnchor(ctx context.Context, anchor *run.Run,
 		case row != nil:
 			outcome.CrewSequence = row.SentSequence
 			// ADR-151 D10 / #5769: a committed escalation pages the sitting
-			// captain through the SAME hook as the HTTP send. Only this arm
+			// captain through the SAME hook as the HTTP send, detached on its
+			// own bounded budget, so a stalled page never pins this evaluator
+			// or the serial sweep's next delay key. Only this arm
 			// pages: a failed send returned no row, and a ProjectionError send
 			// (on the chain, unprojected) is a stated residual, unpaged. The
 			// mailbox accepted these exact bytes, so Parse cannot fail here.

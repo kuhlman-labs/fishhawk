@@ -184,13 +184,15 @@ func (p *PushChannel) RepositoryPageSinks() []string {
 // queue_full) on the same global chain and returns
 // ErrRepositoryPageQueueFull beside the committed claim sequence. Success
 // returns the sink kinds and the claim sequence. A nil channel or dispatcher
-// is a no-op (zero result, nil error). The appends are detached from ctx's
-// cancellation: the escalation is already committed when this runs.
+// is a no-op (zero result, nil error). The appends run under ctx, deadline
+// included: the CALLER owns the page's lifetime (the server passes a context
+// detached from the request and bounded by its page budget), so a global
+// chain append stalled on the account's advisory lock is released at that
+// deadline instead of pinning the caller.
 func (p *PushChannel) PageRepository(ctx context.Context, pg RepositoryPage) (RepositoryPageResult, error) {
 	if p == nil || p.dispatcher == nil {
 		return RepositoryPageResult{}, nil
 	}
-	ctx = context.WithoutCancel(ctx)
 	sinks := p.dispatcher.SinkNames()
 	claimSeq, err := p.appendRepositoryClaim(ctx, pg, sinks)
 	if err != nil {
