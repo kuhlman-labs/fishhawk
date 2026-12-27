@@ -219,6 +219,117 @@ func TestRunTerminalClockTransitions(t *testing.T) {
 	})
 }
 
+func TestRunTerminalClockIDChanges(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	db := clockClone(t, timer)
+	w, read := db.writer, db.reader
+	historical, witness := uuid.New(), uuid.New()
+	repositoryExec(t, w, clockInsertRun, historical, "failed")
+	repositoryExec(t, w, clockRemoveBarrier+"; "+clockAttach)
+	repositoryExec(t, w, clockInsertRun, witness, "cancelled")
+	if _, ok := clockSet(t, read)[witness]; !ok {
+		t.Fatal("missing clock for the unrelated cancelled run")
+	}
+
+	const (
+		foreignKey = "run_terminal_clocks_run_id_fkey"
+		runCount   = "SELECT count(*) FROM public.runs WHERE id=$1"
+		otherRuns  = `SELECT jsonb_agg(jsonb_build_array(r.xmin,r) ORDER BY id)::text
+			FROM public.runs r WHERE id NOT IN ($1,$2)`
+	)
+	for _, tc := range []struct {
+		name, from, to string
+		refused, entry bool
+	}{
+		{name: "terminal-id-only", from: "failed", refused: true},
+		{name: "id-and-reopen", from: "failed", to: "running", refused: true},
+		{name: "nonterminal-id-only", from: "running"},
+		{name: "id-and-enter", from: "running", to: "failed", entry: true},
+		{name: "historical-id-only", from: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldID, newID := historical, uuid.New()
+			if tc.name != "historical-id-only" {
+				oldID = uuid.New()
+				repositoryExec(t, w, clockInsertRun, oldID, tc.from)
+			}
+			clockRunState(t, read, oldID, tc.from)
+			if n := repositoryValue[int](t, read, runCount, newID); n != 0 {
+				t.Fatalf("new run ID %s is already present", newID)
+			}
+			clocks := clockSet(t, read)
+			if _, ok := clocks[oldID]; ok != tc.refused {
+				t.Fatalf("old run ID %s clock present=%t, want %t", oldID, ok, tc.refused)
+			}
+			if _, ok := clocks[newID]; ok {
+				t.Fatalf("new run ID %s already has a clock", newID)
+			}
+
+			update := "UPDATE public.runs SET id=$2 WHERE id=$1"
+			args := []any{oldID, newID}
+			wantState := tc.from
+			if tc.to != "" {
+				update = "UPDATE public.runs SET id=$2,state=$3 WHERE id=$1"
+				args = append(args, tc.to)
+				wantState = tc.to
+			}
+			if tc.refused {
+				before := clockSnapshot(t, read)
+				repositoryReject(t, w, "23503", foreignKey, update, args...)
+				if after := clockSnapshot(t, read); after != before {
+					t.Fatalf("refused update changed committed runs or clocks (values or xmin)\nbefore: %s\nafter: %s", before, after)
+				}
+				return
+			}
+
+			preimage := repositoryValue[string](t, read, "SELECT to_jsonb(r)::text FROM public.runs r WHERE id=$1", oldID)
+			unrelated := repositoryValue[string](t, read, otherRuns, oldID, newID)
+			lower := clockNow(t, read)
+			rows, err := w.Query(t.Context(), update+" RETURNING transaction_timestamp(),xmin::text", args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type updatedRun struct {
+				At   time.Time
+				Xmin string
+			}
+			updated, err := pgx.CollectExactlyOneRow(rows, pgx.RowToStructByPos[updatedRun])
+			if err != nil {
+				t.Fatalf("expected exactly one updated run: %v", err)
+			}
+			upper := clockNow(t, read)
+
+			if n := repositoryValue[int](t, read, runCount, oldID); n != 0 {
+				t.Fatalf("old run ID %s is still present", oldID)
+			}
+			wantRun := repositoryValue[string](t, read, `SELECT jsonb_build_array($1::text,
+				$2::jsonb || jsonb_build_object('id',$3::uuid,'state',$4::text,'updated_at',$5::timestamptz))::text`,
+				updated.Xmin, preimage, newID, wantState, updated.At)
+			gotRun := repositoryValue[string](t, read, `SELECT jsonb_build_array(r.xmin,r)::text
+				FROM public.runs r WHERE id=$1`, newID)
+			if gotRun != wantRun {
+				t.Fatalf("committed run (values and xmin)=%s, want %s", gotRun, wantRun)
+			}
+			if after := repositoryValue[string](t, read, otherRuns, oldID, newID); after != unrelated {
+				t.Fatalf("unrelated runs changed (values or xmin)\nbefore: %s\nafter: %s", unrelated, after)
+			}
+			gotClocks := clockSet(t, read)
+			if tc.entry {
+				stamp := gotClocks[newID]
+				clockInterval(t, stamp, lower, upper)
+				if stamp.xmin != updated.Xmin {
+					t.Fatalf("new clock xmin=%s, want updated run xmin=%s", stamp.xmin, updated.Xmin)
+				}
+				clocks[newID] = stamp
+			}
+			if !maps.Equal(gotClocks, clocks) {
+				t.Fatalf("clock set (instant and xmin)=%v, want %v", gotClocks, clocks)
+			}
+		})
+	}
+}
+
 // Include the full run and both physical tuples so that rewriting the same
 // values cannot pass for a rollback.
 func clockSnapshot(t *testing.T, db *pgx.Conn) string {

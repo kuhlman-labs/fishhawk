@@ -213,9 +213,19 @@ The attachment increment (#6466) must verify the exact trigger definition,
 including both events and the absence of either filter.
 
 The function samples database wall time on terminal insert or entry into
-succeeded, failed or cancelled. Edits and switches within the terminal or
-nonterminal states preserve the clock or its absence. Reopening clears it.
-Re-entry starts a new interval. Clock errors abort the run write.
+succeeded, failed or cancelled. With the run ID unchanged, edits and switches
+within the terminal or nonterminal states preserve the clock or its absence.
+Reopening with the same ID clears it, and re-entry starts a new interval.
+Clock errors abort the run write.
+
+With `track_terminal` attached, an ID-only update or an ID change combined
+with reopening fails with `23503` on `run_terminal_clocks_run_id_fkey` for a
+run that holds a clock row. The reopening refusal depends on the foreign key's
+internal trigger firing before `track_terminal` because PostgreSQL fires
+same-event row triggers in name order. #6466 must keep `track_terminal` or
+recheck this case under the name it attaches. A clockless running or
+historical terminal run can change its ID alone and stay clockless, and a
+clockless run that changes its ID on terminal entry gets a clock under the new ID.
 
 Keep the [ADR-164 D1 and ADR-175–176 prerequisites](../README.md#before-lifting-the-barrier),
 including decision mapping and audit, authorization before lookup,
