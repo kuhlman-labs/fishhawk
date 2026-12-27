@@ -92,6 +92,24 @@ grep -o '/fishhawk/concepts/[^"]*' site/dist/index.html | head -3
 
 Both greps must print matches. They are empty without the `base` setting.
 
+## Palette and fonts
+
+`src/styles/blackwater.css` maps the Blackwater palette to Starlight's variables
+in both themes. [`frontend/STYLE_GUIDE.md`](../frontend/STYLE_GUIDE.md) owns the
+values, and this package keeps a copy because it imports nothing from outside
+`site/`. When the guide changes, update that file and `codeBackground` in
+`astro.config.mjs`, which code highlighting uses to keep its text readable.
+
+Links and focus are `ink`. The guide's `needs-you` blue is left out because it
+means "waiting for you" in the product.
+
+Inter and JetBrains Mono are served from the build, not a third-party host. The
+build copies their licenses to `dist/licenses/`.
+
+Astro caches rendered pages. After changing `expressiveCode` in the config,
+delete `site/.astro/` and `site/node_modules/.astro/` before building, or cached
+pages link to a code stylesheet that no longer exists.
+
 ## Dependency pins
 
 Exact versions, no floating majors, per the executable-tooling pin rule in
@@ -99,10 +117,12 @@ Exact versions, no floating majors, per the executable-tooling pin rule in
 
 | Package | Pin | Why this version |
 |---|---|---|
-| `astro` | `7.4.12` | Declares `engines.node >= 22.23.4`, which is why this package's `engines.node` is `>=22.23.4` — **tighter than `frontend/`'s `>=22`**, and honest about what the toolchain needs. |
-| `@astrojs/starlight` | `0.43.1` | Peers `astro: ^7.2.10`, satisfied by the pin above. |
+| `astro` | `7.4.13` | Declares `engines.node >= 22.23.4`, which is why this package's `engines.node` is `>=22.23.4`. |
+| `@astrojs/starlight` | `0.43.2` | Peers `astro: ^7.2.10`, satisfied by the pin above. |
 | `@astrojs/check` | `0.9.12` | Backs the `check` script. `astro check` is a thin front for this **separate** package; without it the script fails at runtime. |
 | `typescript` | `6.0.3` | **Not the latest.** `@astrojs/check@0.9.12` peers `typescript: ^5.0.0 \|\| ^6.0.0`, so a 7.x pin is an unmet peer and a failing `check`. `6.0.3` is the latest 6.x and the version `frontend/` already floats on (`^6.0.3`), so the two pnpm projects agree without being coupled. |
+| `@fontsource-variable/inter` | `5.3.2` | The version `frontend/` resolves. OFL-1.1. |
+| `@fontsource-variable/jetbrains-mono` | `5.3.1` | The version `frontend/` resolves. OFL-1.1. |
 
 **Read this before bumping.** Bumping `typescript` past 6.x requires bumping
 `@astrojs/check` to a version whose peer range admits it. Bumping one without

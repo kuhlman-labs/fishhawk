@@ -350,7 +350,7 @@ func (s *Server) mergeQueueReviewLeg(ctx context.Context, runRow *run.Run, headS
 		if !round.ok {
 			return "", "", "", errors.New("the latest implement-review round could not be read")
 		}
-		if round.configured > 0 && (!round.started || round.terminal < round.configured) {
+		if round.outstanding() {
 			if !round.started {
 				return mergeQueueReasonReviewPending,
 					fmt.Sprintf("no implement-review round has started for the %d configured agent implement reviewer(s)", round.configured), "", nil

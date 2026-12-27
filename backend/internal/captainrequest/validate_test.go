@@ -836,6 +836,7 @@ func TestCode_MapsEverySentinel(t *testing.T) {
 		ErrPredicateMet:      CodePredicateMet,
 		ErrReferenceNotFound: CodeReferenceNotFound,
 		ErrDuplicateID:       CodeDuplicateID,
+		ErrListTooBroad:      CodeListTooBroad,
 	} {
 		if got := Code(err); got != want {
 			t.Fatalf("Code(%v) = %q, want %q", err, got, want)
@@ -890,9 +891,20 @@ func TestDefaultLimits(t *testing.T) {
 		TopicMax: 64, SeatLabelMax: 40, ReasonMax: 500, BlocksMax: 16, RetireWhenMax: 8, Cap: 10,
 		StaleAge: 7 * 24 * time.Hour, ExpiresHorizon: 30 * 24 * time.Hour, LedgerWindow: 5,
 		WaitMax: 60 * time.Second, SweepInterval: 5 * time.Minute, RecheckTimeout: 5 * time.Second,
-		SweepBatch: 200, HookTimeout: 2 * time.Second,
+		SweepBatch: 200, HookTimeout: 2 * time.Second, ListScanMax: 2000,
 	}
 	if got != want {
 		t.Fatalf("DefaultLimits() = %+v\nwant %+v (update README.md § Defaults with any change)", got, want)
+	}
+}
+
+// TestListPageBounds pins the list route's page bounds (ADR-159 D5
+// "Pagination is bounded"; README.md § Defaults).
+func TestListPageBounds(t *testing.T) {
+	if ListPageDefault != 50 || ListPageMax != 200 {
+		t.Fatalf("ListPageDefault, ListPageMax = %d, %d, want 50, 200 (update README.md § Defaults with any change)", ListPageDefault, ListPageMax)
+	}
+	if ListPageDefault > ListPageMax {
+		t.Fatal("the default page exceeds the maximum")
 	}
 }

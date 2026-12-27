@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 // holdSweepCountEvaluate replaces the sweep's per-run evaluation with a
@@ -254,8 +255,8 @@ func holdSweepStubEvaluate(t *testing.T, err error) *int {
 	return &calls
 }
 
-// The loop sweeps at boot and on each tick, and returns (drained by the
-// notice group) when ctx is cancelled.
+// The loop sweeps at boot and on each tick. This direct launch is outside
+// the notice group, so join it before draining work and restoring the hooks.
 func TestHoldSweep_RunLoopTicksUntilCancelled(t *testing.T) {
 	f := newHoldNoticeFixture(t)
 	r := f.newRun()
@@ -277,18 +278,21 @@ func TestHoldSweep_RunLoopTicksUntilCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { f.s.runWatchHoldSweep(ctx, time.Millisecond); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(timescale.D(10 * time.Second)):
+			t.Error("the sweep did not return after cancel")
+			<-done
+		}
+		f.s.waitHoldNotices()
+	})
 	select {
 	case <-ticked:
-	case <-time.After(10 * time.Second):
+	case <-time.After(timescale.D(10 * time.Second)):
 		t.Fatal("the sweep never ran a tick after its boot sweep")
 	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the sweep did not return after cancel")
-	}
-	f.s.waitHoldNotices()
 }
 
 // No audit repository, and junk listing rows (nil, run-less, other

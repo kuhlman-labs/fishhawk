@@ -43,6 +43,10 @@ for schema in "$REPO_ROOT"/docs/spec/*.schema.json; do
       # No mirror (ADR-120 D2). decisionrecord.TestTopicsSchemaParity
       # reads the canonical schema directly.
       ;;
+    adr-clauses-v1.schema.json)
+      # No mirror (ADR-120 A2). adrclause.TestDeclarationSchema
+      # validates examples against the canonical schema directly.
+      ;;
     specialist-job-*.schema.json)
       # The ADR-097 D2 (#4300) specialist-job contract is BACKEND-OWNED and
       # gets exactly ONE mirror: fishhawkd validates the request and the

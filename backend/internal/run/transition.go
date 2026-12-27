@@ -48,21 +48,17 @@ func ValidRunTransition(from, to State) bool {
 // the child via POST /v0/runs/{run_id}/redrive, which un-terminals
 // the run so orchestrator.Advance (a no-op on terminal runs) can
 // re-dispatch the reset implement stage. This mirrors the
-// stageRetryTransitions pattern exactly: a separate table consulted
-// only by RetryRun, so it does not loosen ValidRunTransition for
-// ordinary callers.
+// stageRetryTransitions pattern. Pool retry and caller-owned recovery
+// share this override without loosening ValidRunTransition.
 //
 // `succeeded` IS DELIBERATELY ABSENT FROM THIS TABLE, and its absence is
-// LOAD-BEARING FOR A DOWNSTREAM READER (#2586). runs.state is written by
-// exactly one query (UpdateRunState, queries.sql), reached by exactly three
-// repository methods — postgresRepo.TransitionRun (gated by
-// ValidRunTransition, which returns false for any terminal `from`, and
-// State.IsTerminal() includes StateSucceeded), postgresRepo.RetryRun
-// (gated by ValidRunRetryTransition, i.e. this table) and
-// postgresRepo.ReviveRunOnReopen (gated by ValidRunReopenTransition, i.e.
-// runReopenTransitions below, which admits only cancelled → running, #4082)
-// — each inside a SELECT ... FOR UPDATE transaction; ReviveRun refuses any
-// non-failed run outright (revive.go), and there is no run-deletion path.
+// LOAD-BEARING FOR A DOWNSTREAM READER (#2586). The UpdateRunState query
+// has three transition families under SELECT ... FOR UPDATE.
+// ValidRunTransition refuses moves out of terminal states.
+// RetryRun and RedriveChildTx share ValidRunRetryTransition (this table,
+// failed → running only). ReviveRunOnReopen uses ValidRunReopenTransition
+// (cancelled → running only, #4082). ReviveRun refuses a non-failed run
+// outright (revive.go), and there is no run-deletion path.
 // Together those make run state `succeeded` ABSORBING: no code path moves a
 // run out of it.
 //

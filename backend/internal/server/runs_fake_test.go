@@ -264,8 +264,12 @@ func (f *fakeRepo) ListRuns(_ context.Context, fil run.ListRunsFilter) ([]*run.R
 		}
 		matched = append(matched, r)
 	}
-	// Order matches the SQL: created_at DESC, id DESC.
+	// Order matches the SQL: created_at DESC, id DESC, or both ASC under
+	// OldestFirst (#6518), applied before the limit below.
 	sort.Slice(matched, func(i, j int) bool {
+		if fil.OldestFirst {
+			i, j = j, i
+		}
 		if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
 			return matched[i].CreatedAt.After(matched[j].CreatedAt)
 		}

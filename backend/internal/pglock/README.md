@@ -1,12 +1,15 @@
 # pglock
 
-Postgres SESSION-level advisory locks that hold one pooled connection while
-the caller's `fn` runs on others, with every such holder on ONE holder budget
-per pool (#4591). Package doc (`pglock.go`) carries the same contract.
+Postgres session locks and local transaction attempts share one holder
+budget per pool (#4591, ADR-108). The store lock helpers, including
+[merge intent](../mergequeue/README.md), share the `WithSessionLock`
+contract. The lock session runs no transaction while `fn` runs on other
+connections. `WithTxAttempt` owns one transaction on one connection and
+leaves lock acquisition to the caller.
 
 ## Hazard
 
-A holder keeps its lock connection for as long as `fn` runs, and `fn`
+A session holder keeps its lock connection for as long as `fn` runs, and `fn`
 acquires further connections from the SAME pool. With enough concurrent
 holders the lock connections alone exhaust the pool and every `fn` waits for
 a connection only another waiting `fn` could release (hold-and-wait). A
@@ -30,14 +33,14 @@ pool.
   tickers, handlers) even when every slot is taken. fishhawkd's pool
   (`MaxConns` = 10, `backend/internal/postgres`) admits 4 holders.
 - `MinPoolConns` = R + 2 = 4. A smaller pool cannot run a holder without
-  eating into the reserve, so `WithSessionLock` refuses it with
-  `ErrPoolTooSmall`, fn never run, instead of risking a stall.
+  eating into the reserve, so both APIs refuse it with `ErrPoolTooSmall`
+  before running any callback.
 
 ## Invariants the sizing relies on
 
-1. **At most ONE extra connection per fn.** A holder's `fn` holds at most one
-   further pool connection at a time (sequential queries, or one transaction
-   at a time). A `fn` that holds a transaction open while it acquires a
+1. **At most one extra connection per session fn.** A session holder's `fn`
+   holds at most one further pool connection at a time (sequential queries
+   or one transaction at a time). A `fn` that holds a transaction open while it acquires a
    second connection reopens hold-and-wait. Not enforced at runtime; pinned
    for the merge-intent, consolidated-PR-open and refinement filing fns by
    the mixed-helper test. The divergence-answer fn (sequential audit reads, a
@@ -45,12 +48,12 @@ pool.
    transaction) shares the run repo's budget with the consolidated-PR-open
    helper the mixed test already drives; it is exercised end to end by
    `server.TestDivergenceAnswerPG_ConcurrentDoctrineChangeFilesOnce`.
-2. **No nesting — ENFORCED.** `fn` runs on a context marked by this package;
-   `WithSessionLock` on a marked context (or any context derived from it)
-   fails closed with `ErrNestedLock` before it takes a slot or a connection.
-   `InLock(ctx)` reports the marker.
+2. **No nesting.** The session `fn` and both transaction callbacks run on
+   marked contexts. Both APIs refuse a marked context or its descendants
+   with `ErrNestedLock` before taking a slot or connection. `InLock(ctx)`
+   reports the marker.
 
-**Detached work is not fn's extra connection.** Goroutines spawned from `fn`
+**Detached work from a session fn.** Goroutines spawned from `fn`
 and detached from it — e.g. the server's `pumpMergeCandidateQueueDetached`
 from the merge-intent decision — are ordinary NON-lock load bounded by their
 own contexts. They must start from `Detach(ctx)`: it drops fn's cancellation
@@ -58,7 +61,46 @@ and deadline (`context.WithoutCancel`, values kept) and CLEARS the nesting
 marker, so a lock the detached work legitimately takes later is not refused
 as nested. `context.WithoutCancel` alone keeps the marker.
 
-## Acquisition
+## Local transaction attempts
+
+`WithTxAttempt(ctx, pool, BudgetFor(pool), opts, try, effect)` owns the
+transaction. It applies the session validation below in the same order,
+then rejects either nil callback with `ErrInvalidOptions` before acquisition.
+The following limits and callback rules apply only to this API.
+
+- The earlier of caller expiry and 10s bounds the whole retry loop. Each
+  attempt has at most 3s starting **before** waiting for the shared slot.
+  It then checks out one connection, begins at READ COMMITTED and sets
+  transaction-local `lock_timeout` to 500ms and `statement_timeout` to 2s.
+  A shorter positive `FnTimeout` further bounds both callbacks together
+  and commit. Cancellation is checked before each callback and commit.
+- The caller chooses the keys and their order. The lock-only
+  `try(ctx, tx) (ready bool, err error)` may take several sequential
+  `pg_try_advisory_xact_lock` locks. Only `(false, nil)` with a live
+  context and successful rollback requests a retry. After releasing the
+  connection and then the slot, wait for `Poll` (25ms) or overall cancellation.
+  A fresh attempt starts with no locks from the previous one.
+- On `(true, nil)`, `effect(ctx, tx) error` runs once on the same transaction.
+  A nil result permits commit. Errors retain their phase and wrapped cause.
+  **Never replay on error.** In particular, a commit error can mean the
+  server committed and the reply was lost. Session lapse semantics apply
+  only to `WithSessionLock`.
+- Unfinished work rolls back even after cancellation or panic. Rollback
+  and any necessary close share a fresh cancellation-independent
+  `UnlockTimeout` (5s) outside the work deadline. A failed rollback or
+  uncertain commit discards the connection before release. Cleanup errors
+  accompany the primary error, including on a busy attempt. Panics propagate
+  after cleanup.
+
+These are **trusted internal callbacks**. A raw `pgx.Tx` exposes transaction
+control and its underlying connection, and Go deadlines require cooperation.
+Use only the supplied context and transaction, sequentially, including any
+required tenant setup before tenant-scoped access. Never begin a nested
+transaction, commit, roll back, take a session lock, check out another
+connection, detach work, make external calls or retain the transaction.
+The helper waits for callbacks to return before releasing their locks.
+
+## Session acquisition
 
 `WithSessionLock(ctx, pool, b, key, Options{Name, FnTimeout}, fn)`. Refused
 before any slot or connection (fn never run): a marked ctx
@@ -75,7 +117,7 @@ connection before release (the lock may have been granted). Trade-off: no
 FIFO fairness for same-key waiters (same-key contention is one run or one
 draft).
 
-## fn deadline, unlock, lapse
+## Session fn deadline, unlock, lapse
 
 - `fn` runs on a context bounded by `FnTimeout` (required), applied even when
   the caller's ctx has no deadline. Cooperative: it reaches fn only through
@@ -90,17 +132,17 @@ draft).
   session died mid-fn, so the exclusion may have lapsed. fn's own error
   always wins.
 
-## Helpers on the budget
+## Session helpers on the budget
 
 | Helper | Key domain | FnTimeout | Lapse surfaces as |
 |---|---|---|---|
-| `mergequeue.(*PostgresStore).WithMergeIntentLock` | per-run intent key | `intentFnTimeout` 30s | `ErrIntentLockLapsed` wrapping `ErrLockLapsed` |
+| `mergequeue.(*PostgresStore).WithMergeIntentLock` | per-run intent key | `intentFnTimeout` 90s | `ErrIntentLockLapsed` wrapping `ErrLockLapsed` |
 | `run` postgres repo `WithConsolidatedPROpenLock` | sha256 `fishhawk:consolidated-pr-open:` + run | `consolidatedPROpenFnTimeout` 5m | `ErrLockLapsed` (was swallowed) |
 | `refinement` postgres repo `WithFilingLock` | draft UUID first 8 bytes | `filingLockFnTimeout` 30m | `ErrLockLapsed` (was discarded) |
 | `run` postgres repo `WithDivergenceAnswerLock` (#3891) | sha256 `fishhawk:divergence-answer:` + run + sequence | `divergenceAnswerFnTimeout` 5m | `ErrLockLapsed`, logged at WARN by the server's answer handler |
 
-Each store takes `BudgetFor(pool)` in its constructor. A new helper on the
-pool must go through `WithSessionLock` with the shared budget; a hand-rolled
+Each store takes `BudgetFor(pool)` in its constructor. A new session lock
+helper must go through `WithSessionLock` with the shared budget; a hand-rolled
 session lock bypasses both the budget and the nesting check.
 
 Separate from the ADR-094 admission groups: those are server-coordinated,
@@ -109,6 +151,12 @@ rounds; this is an in-memory bound on connection holders inside one process's
 pool, and admits nothing.
 
 ## Pins
+
+`TestWithTxAttemptValidation`, `TestWithTxAttemptLimits`,
+`TestWithTxAttemptBusy` and `TestWithTxAttemptOutcome` exercise PostgreSQL
+and per-call faults, including a real commit followed by a lost reply.
+`TestSharedBudget_MixedTxAndSession` checks checkout order, progress and
+reserved headroom with both APIs on the same six-connection pool.
 
 `pglock_test.go` (real Postgres): `TestHolderLimit`,
 `TestBudgetFor_OneBudgetPerPool`, `TestBudgetFor_ForgetDropsEntry`,

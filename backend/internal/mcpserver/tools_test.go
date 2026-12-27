@@ -4706,6 +4706,137 @@ func listToolDescriptions(t *testing.T) map[string]string {
 	return toolRegCacheDescriptions(t)
 }
 
+// TestHostDispatchGuidance_CallTool checks the actual registered output,
+// including the difference between the raw state and the wait bucket.
+func TestHostDispatchGuidance_CallTool(t *testing.T) {
+	for i, stage := range []string{"plan", "implement", "acceptance"} {
+		for _, state := range []string{"dispatched", "awaiting_host_dispatch"} {
+			t.Run(stage+"/"+state, func(t *testing.T) {
+				fb, srv := newFakeBackend(t)
+				id := uuid.New()
+				seedAcceptancePendingRun(fb, id)
+				fb.mu.Lock()
+				stages := fb.stagesByRun[id][:i+1]
+				stages[i].State = state
+				fb.stagesByRun[id] = stages
+				fb.mu.Unlock()
+				raw := callBoundedToolOverSDK(t, srv, nil, registerGetRunStatus, "fishhawk_get_run_status", map[string]any{"run_id": id.String()})
+				var out GetRunStatusOutput
+				if err := json.Unmarshal(raw, &out); err != nil {
+					t.Fatal(err)
+				}
+				wait := []*StageWaitStatus{out.PlanStageWaitStatus, out.ImplementStageWaitStatus, out.AcceptanceStageWaitStatus}[i]
+				if len(out.Stages) != i+1 || out.Stages[i].State != state || wait == nil || wait.Status != "pending" || wait.PollIntervalSeconds <= 0 {
+					t.Fatalf("want raw %s, pending wait and cadence, got %+v / %+v", state, out.Stages, wait)
+				}
+				na := out.NextActions
+				if na == nil || len(na.Actions) == 0 {
+					t.Fatal("missing next actions")
+				}
+				first := na.Actions[0]
+				if state == "awaiting_host_dispatch" {
+					want := "fishhawk_dispatch_stage"
+					if stage == "plan" {
+						want = "fishhawk_run_stage"
+					}
+					if stage == "acceptance" {
+						// The registered status read prepends the preview advisory.
+						if len(na.Actions) != 3 || first.Action != "run_preview" || first.Params["provisioner_source"] != "unconfigured" || na.Actions[2].Action != "fishhawk_run_stage" {
+							t.Fatalf("missing preview or blocking alternative: %+v", na)
+						}
+						first = na.Actions[1]
+					}
+					if na.State != stage+"_pending" || first.Action != want || !reflect.DeepEqual(first.Params, map[string]string{"run_id": id.String(), "stage": stage}) {
+						t.Fatalf("wrong fresh park action: %+v", na)
+					}
+					return
+				}
+				if na.State != stage+"_dispatched" || first.Action != "fishhawk_get_run_status" || !reflect.DeepEqual(first.Params, map[string]string{"run_id": id.String()}) {
+					t.Fatalf("want status first with run_id only: %+v", na)
+				}
+				checkDispatchText(t, first.Reason, "does not prove a runner started", "fishhawk_await_stage", "routing", "slot", "waiter", "original host", "log_path", "active sessions", "hosted jobs", "Escalate", "ownership")
+				for _, a := range na.Actions {
+					for _, bad := range []string{"runner is in flight", "manual re-dispatch", "fishhawk_reap_stage", "fishhawk_dispatch_stage", "fishhawk_run_stage", "fishhawk_retry_stage"} {
+						if strings.Contains(a.Action+" "+a.Reason, bad) {
+							t.Errorf("unsafe dispatched guidance %q: %+v", bad, a)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// Force multiple pages even when the SDK default fits the entire operator
+// registry. Reject duplicate names before the map can hide them (#1516).
+func TestOperatorDiscovery_HostDispatchGuidance(t *testing.T) {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "operator", Version: "0"}, &mcp.ServerOptions{PageSize: 13})
+	_, backend := newFakeBackend(t)
+	registerTools(srv, newResolver(backend, nil))
+	cs := toolSessionWithCapabilities(t, srv, nil)
+	descriptions := map[string]string{}
+	seen := map[string]bool{}
+	params := &mcp.ListToolsParams{}
+	for {
+		page, err := cs.ListTools(t.Context(), params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tool := range page.Tools {
+			if _, ok := descriptions[tool.Name]; ok {
+				t.Fatalf("duplicate tool %q", tool.Name)
+			}
+			descriptions[tool.Name] = strings.Join(strings.Fields(tool.Description), " ")
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		if seen[page.NextCursor] {
+			t.Fatalf("repeated tools/list cursor %q", page.NextCursor)
+		}
+		seen[page.NextCursor] = true
+		params.Cursor = page.NextCursor
+	}
+	if len(seen) == 0 {
+		t.Fatal("expected multiple pages")
+	}
+	want := toolRegCacheTools(t)
+	if len(descriptions) != len(want) {
+		t.Fatalf("listed %d tools, registry has %d", len(descriptions), len(want))
+	}
+	for _, tool := range want {
+		if _, ok := descriptions[tool.Name]; !ok {
+			t.Errorf("missing registered tool %q", tool.Name)
+		}
+	}
+	checks := map[string][]string{
+		"doctor":         {"fishhawk://onboarding-skill"},
+		"init":           {"fishhawk://onboarding-skill"},
+		"dispatch_stage": {"failed stage read", "missing target", "already dispatched", "transitioned=true", "fishhawk_get_run_status"},
+		"run_stage":      {"unreadable stage list", "missing target", "already dispatched", "transitioned=true", "fishhawk_get_run_status"},
+		"drive_run":      {"transitioned=true", "host_dispatch_failed without launching", "LIVE or UNKNOWN", "dispatched_stale", "negative local probe", "successful false marker", "awaiting_concurrency_slot without spawning", "fishhawk_get_run_status", "cross-host", "delayed launches", "#6234"},
+		"get_run_status": {"dispatched -> pending", "runner_kind_resolved", "hosted jobs", "slot", "ownership", "Never replay"},
+		"await_stage":    {"waiter_live", "fresh eligible local park", "fishhawk_get_run_status", "quiescent"},
+		"run_children":   {"transitioned=true", "SEQUENTIALLY", "fishhawk_get_run_status", "Never cancel siblings", "fresh eligible local park"},
+		"cancel_run":     {"orphan_parent_ok", "fishhawk_get_run_status", "ownership", "quiescent"},
+		"retry_stage":    {"fishhawk_get_run_status", "handoff error", "Hosted work", "fresh eligible local park"},
+		"reap_stage":     {"fishhawk_get_run_status", "quiescent", "transitioned=false", "awaiting_approval", "eligible category C", "handoff error", "expected_state"},
+	}
+	for name, anchors := range checks {
+		desc := descriptions["fishhawk_"+name]
+		for _, anchor := range anchors {
+			if !strings.Contains(desc, anchor) {
+				t.Errorf("%s missing %q. Keep tool guidance, README.md and runbook.md aligned", name, anchor)
+			}
+		}
+		for _, bad := range []string{"manual re-dispatch", "fishhawk_reap_stage then fishhawk_retry_stage", "fishhawk_reap_stage -> fishhawk_retry_stage", "fishhawk_reap_stage if the runner is gone", "then re-dispatch", "NOTHING is driving it until"} {
+			if strings.Contains(desc, bad) {
+				t.Errorf("%s still advises %q", name, bad)
+			}
+		}
+	}
+}
+
 // TestAwaitStage_RegisteredAndAdvertised is the #2491 done-means test: over a
 // real in-memory MCP session, ListTools carries fishhawk_await_stage with a
 // non-empty description and the documented input properties (run_id, stage,
@@ -10729,6 +10860,17 @@ func TestRetryStage_LocalPark_RunReadFails_StillPointsAtDispatch(t *testing.T) {
 	}
 }
 
+func TestRetryStage_HandoffErrorRequiresInspection(t *testing.T) {
+	fb, srv := newFakeBackend(t)
+	fb.retryStatus = http.StatusInternalServerError
+	fb.retryErrBody = `{"error":{"code":"internal_error","message":"handoff uncertain"}}`
+	_, _, err := newResolver(srv, nil).retryStage(t.Context(), nil, RetryStageInput{StageID: uuid.NewString()})
+	if err == nil {
+		t.Fatal("retry handoff error was lost")
+	}
+	checkDispatchText(t, err.Error(), "handoff uncertain", "fishhawk_get_run_status", "handoff error", "slot", "Hosted work", "fresh eligible local park")
+}
+
 // TestRetryStageDescription_IsRunnerKindAware is the #1169 done-means
 // behavioral test: it reads the REGISTERED tool's Description off the
 // mcp.Server tool listing (not the source literal), so a comment-only or
@@ -10809,6 +10951,7 @@ func TestRetryStage_NotApplicable_CategoryB_PropagatesAs422(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error from backend 422; got nil")
 	}
+	checkDispatchText(t, err.Error(), "fishhawk_get_run_status", "handoff error", "slot", "Hosted work")
 	if !strings.Contains(err.Error(), "retry_not_applicable") {
 		t.Errorf("err = %v, want retry_not_applicable", err)
 	}
@@ -15463,6 +15606,7 @@ func TestCancelRun_DecomposedChildRefusedWithoutOverride(t *testing.T) {
 	if !strings.Contains(err.Error(), parent.String()) {
 		t.Errorf("refusal must name the parent run id: %v", err)
 	}
+	checkDispatchText(t, err.Error(), "fishhawk_get_run_status", "routing", "ownership", "quiescent")
 	if !strings.Contains(err.Error(), "orphan_parent_ok") {
 		t.Errorf("refusal must name the override: %v", err)
 	}
@@ -15497,8 +15641,7 @@ func TestCancelRun_DecomposedChildProceedsWithOverride(t *testing.T) {
 }
 
 // TestCancelRun_GetRunErrorFailsClosed is the counterfactual vehicle for the
-// FAIL-CLOSED read-error branch — the deliberate inversion of the fail-open
-// posture the dispatch guards take, because this mutation is irreversible.
+// fail-closed parentage read before an irreversible cancel.
 func TestCancelRun_GetRunErrorFailsClosed(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	r := newResolver(srv, nil)
@@ -15515,6 +15658,7 @@ func TestCancelRun_GetRunErrorFailsClosed(t *testing.T) {
 	if !strings.Contains(err.Error(), "could not be read") {
 		t.Errorf("refusal must name the unreadable state: %v", err)
 	}
+	checkDispatchText(t, err.Error(), "fishhawk_get_run_status", "routing", "ownership", "quiescent")
 	if !strings.Contains(err.Error(), "orphan_parent_ok") {
 		t.Errorf("refusal must name the override: %v", err)
 	}

@@ -6,6 +6,26 @@ Mid-stage scope amendments (#961, E22.X): the operator-gated escape hatch for a 
 
 This package: domain `Amendment`/`PathEntry`/`Status` + `Repository` {Create, GetByID, ListByRun, CountByStage, Decide} + the separate `Lapser` capability {LapseForStage, LapseForRun, LapseStranded} (#4127, kept off `Repository` so handler fakes need no stub); sqlc `db/`; migrations `0029_scope_amendments` + `0105_scope_amendments_lapsed` — paths jsonb of `{path, operation: modify|create}`, status `pending|approved|denied|lapsed`, pending-only atomic decide and lapse. A third, read-only capability, `PendingLister` {ListPendingWithStage} (`NewPendingLister`, E85.2 / #4146), is the ops monitor's amendment scan: pending rows within a lookback, LEFT JOINed to the stage state (NULL when the stage is hidden by RLS), with the database's `now()` as `ObservedAt`, newest first, bounded. It is NOT on `Repository` (handler fakes need no stub); consumer: `backend/internal/opsmonitor/README.md` § "Scope amendments".
 
+### Caller-owned transactions
+
+`CreateTx`, `GetByIDTx`, `ListByRunTx` and `DecideTx` require an open
+`pgx.Tx`. The owner begins the transaction, establishes the tenant with
+`postgres.SetTenant` before tenant-scoped access and commits or rolls back.
+Use the supplied transaction throughout a `pglock.WithTxAttempt` callback
+and return any error to the owner. The helpers share validation, SQL and
+row conversion with the pool methods. If the pending-only update misses,
+`DecideTx` reads through the same transaction to distinguish a lapse, an
+earlier decision and a missing request, including uncommitted changes.
+
+Read related plans with `artifact.ListForStageTx` and complete single-category
+history with `audit.ListAllForRunByCategoryTx` on that same transaction.
+The watch clearance reader `audit.ListForRunByCategoryTx` retains its category
+set and row limit. Explicit run and global appends participate through
+`audit.AppendChainedTx` and `audit.AppendGlobalChainedTx`. The operator handler
+emits the decision-bearing `scope_amendment_decided` separately. Recovery's
+`createApprovedScopeAmendment` only creates and decides the row. Lapse
+operations still own their transactions and chained entries.
+
 ## HTTP surface
 
 `backend/internal/server/scope_amendment.go`:
@@ -79,6 +99,10 @@ Both that watcher and the agent heartbeat write the shared `logSink` through a m
 The `fishhawk-mcp` `runStageEventMessage` relay (`backend/internal/mcpserver/run_stage.go`) has an explicit `scope_amendment_pending` case that surfaces the `amendment_id` + paths as an in-band progress notification, so an operator driving a SECOND session can `fishhawk_decide_scope_amendment` during the agent's wait and the agent resumes WITH the decision.
 
 This supersedes the older "delivery is poll-based, no push channel" note for the locally-driven case; the runner-emit→relay-decode seam is a literal-JSONL field-name contract pinned on both ends (#618). The `?wait`-absent / non-local path is unchanged (ADR-021 best-effort degradation).
+
+## Pending requests for many runs (`PendingForRunsReader`, #6522)
+
+`PendingForRuns` returns the undecided amendments of the asked runs, oldest first, in one query. It is an optional capability, kept off `Repository`.
 
 ## Related
 

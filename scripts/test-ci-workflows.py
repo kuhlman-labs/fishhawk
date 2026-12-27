@@ -135,8 +135,55 @@ class WorkflowContracts(unittest.TestCase):
     def test_test_matrix_matches_partition_authority(self):
         legs = subprocess.check_output([str(ROOT / "scripts/ci-test-leg"), "--list"], text=True).split()
         self.assertEqual(CI["jobs"]["go-test"]["strategy"]["matrix"]["leg"], legs)
-        self.assertIn("backend-server", legs)
+        self.assertIn("backend-server-a", legs)
+        self.assertIn("backend-server-b", legs)
         self.assertIn("backend-mcp", legs)
+
+    def test_partition_check_requires_both_halves_of_a_split_package(self):
+        # #5802: a lone -run or -skip half would silently drop the other half's
+        # tests. Mutate a copy of the script in a small fixture workspace.
+        source = (ROOT / "scripts/ci-test-leg").read_text()
+
+        def replace(old, new):
+            self.assertEqual(source.count(old), 1, old)
+            return source.replace(old, new)
+
+        server = "backend ./internal/server is split with args"
+        runner = "runner ./cmd/fishhawk-runner is split with args"
+        cases = {
+            "unchanged": (source, None),
+            "server half a dropped": (replace('LEGS="backend-mcp backend-server-a ', 'LEGS="backend-mcp '), server),
+            "server half b dropped": (replace(" backend-server-b backend-storage", " backend-storage"), server),
+            "server regexes differ": (replace("|-skip $SERVER_SPLIT|", "|-skip ^TestOther|"), server),
+            "server half unfiltered": (replace("|-skip $SERVER_SPLIT|", "||"), server),
+            "runner half dropped": (replace(" runner-main-b rest", " rest"), runner),
+        }
+        packages = {
+            "backend": ["internal/mcpserver", "internal/server", "internal/postgres",
+                        "internal/integration/mcp", "cmd/fishhawk-mcp-shim", "internal/other"],
+            "runner": ["cmd/fishhawk-runner", "internal/other"],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "scripts").mkdir()
+            shutil.copy(ROOT / "scripts/test", root / "scripts/test")
+            (root / "go.work").write_text("go 1.21\n\nuse (\n\t./backend\n\t./runner\n)\n")
+            for module, dirs in packages.items():
+                for name in dirs:
+                    (root / module / name).mkdir(parents=True)
+                    (root / module / name / "p.go").write_text("package p\n")
+                (root / module / "go.mod").write_text(f"module example.com/{module}\n\ngo 1.21\n")
+            script = root / "scripts/ci-test-leg"
+            for name, (text, error) in cases.items():
+                with self.subTest(name):
+                    script.write_text(text)
+                    result = subprocess.run(["bash", str(script), "--check-partition"],
+                                            capture_output=True, text=True)
+                    if error is None:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertIn(error, result.stderr)
 
     def test_pull_requests_gate_patch_coverage_against_their_base(self):
         # #5827: the coverage job applies scripts/test verify's patch gate.

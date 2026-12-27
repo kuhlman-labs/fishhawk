@@ -50,6 +50,14 @@ requires this table. It starts from ADR-161 Appendix A.
 
 A fishhawkd flag and its `FISHHAWKD_*` twin are one row.
 
+## Repository documents
+
+These spec fields sit outside the environment variable counts below.
+
+| Spec and fields | Reader | Owner | Meaning |
+|---|---|---|---|
+| [adr-clauses-v1](spec/adr-clauses-v1.md) · `schema_version`, `adr_id`, `scope`, `clauses`, `relationships`, `exclusions`, `deviations` and all nested fields | `adrclause.ParseDeclaration` | Repository demand | Non-executable policy beside the declared index. A closure check names evidence to verify and grants no execution or approval authority. |
+
 ## Counts
 
 | Owner | This table | Appendix A | Difference |

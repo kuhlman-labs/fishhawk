@@ -849,7 +849,14 @@ type Stage struct {
 	// deadline_seconds_remaining reflects the full per-attempt agent budget the
 	// runner actually granted, not a cumulative clock reporting 0. Nil for a
 	// legacy row or a stage that never passed through 'dispatched'.
-	DispatchedAt    *time.Time
+	DispatchedAt *time.Time
+	// StateEnteredAt is when the stage entered its CURRENT state (#6519),
+	// stamped by the migration 0140 trigger on insert and on every change of
+	// State, on the database clock. Unlike UpdatedAt, a progress heartbeat or
+	// any other write that leaves State alone does not move it, so on a parked
+	// stage it is when the wait began. Nil when that time was never recorded:
+	// a row that has not changed state since 0140 landed.
+	StateEnteredAt  *time.Time
 	EndedAt         *time.Time
 	FailureCategory *FailureCategory
 	FailureReason   *string

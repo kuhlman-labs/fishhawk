@@ -1364,8 +1364,8 @@ transaction with the write.
 - **Lock.** A SESSION-level `pg_try_advisory_lock` on
   `sha256("fishhawk:mergequeue-intent:" + run id)`, taken through
   `pglock.WithSessionLock` and held on one dedicated pooled connection that
-  runs no transaction while `fn` runs on others (the shape every pglock
-  helper shares; contract in the `backend/internal/pglock` package doc). The
+  runs no transaction while `fn` runs on others (the pattern shared by pglock
+  session-lock helpers, documented in `backend/internal/pglock`). The
   session is never idle in a transaction, so a server-side
   `idle_in_transaction_session_timeout` cannot end it mid-`fn`
   (`TestWithMergeIntentLock_SurvivesIdleInTransactionTimeout`). The domain

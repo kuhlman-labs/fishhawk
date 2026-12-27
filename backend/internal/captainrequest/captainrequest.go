@@ -314,6 +314,10 @@ var (
 	// ErrDuplicateID is two raised entries with one (account, kind, number).
 	// Only a rebuild returns it.
 	ErrDuplicateID = errors.New("captainrequest: duplicate request id on the chain")
+	// ErrListTooBroad is a list whose visible, state-matching requests exceed
+	// Limits.ListScanMax. The caller narrows by repository, kind, raiser or
+	// state (README.md § Listing).
+	ErrListTooBroad = errors.New("captainrequest: list matches too many requests")
 )
 
 // The stable wire codes, one per sentinel.
@@ -328,6 +332,7 @@ const (
 	CodePredicateMet      = "captain_request_predicate_met"
 	CodeReferenceNotFound = "captain_request_reference_not_found"
 	CodeDuplicateID       = "captain_request_duplicate_id"
+	CodeListTooBroad      = "captain_request_list_too_broad"
 )
 
 // codes maps each sentinel to its wire code. No sentinel wraps another, so at
@@ -347,6 +352,7 @@ var codes = []struct {
 	{ErrPredicateMet, CodePredicateMet},
 	{ErrReferenceNotFound, CodeReferenceNotFound},
 	{ErrDuplicateID, CodeDuplicateID},
+	{ErrListTooBroad, CodeListTooBroad},
 }
 
 // Code returns the stable wire code for err, or "" when err is nil or carries
@@ -459,7 +465,20 @@ type Limits struct {
 	// also the deadline of each sweep Retire call. The evaluator replaces a
 	// non-positive value with the default.
 	HookTimeout time.Duration
+	// ListScanMax bounds the visible, state-matching requests one List may
+	// return; more is ErrListTooBroad. It bounds the RESULT, not the scan
+	// (README.md § Listing). Desk.List replaces a non-positive value with
+	// the default.
+	ListScanMax int
 }
+
+// The list page bounds the route applies (ADR-159 D5 "Pagination is
+// bounded"): the page size when limit is absent, and the largest limit
+// accepted. README.md § Defaults documents both.
+const (
+	ListPageDefault = 50
+	ListPageMax     = 200
+)
 
 // minOptions is ADR-159 D1's "at least 2 entries".
 const minOptions = 2
@@ -491,6 +510,7 @@ func DefaultLimits() Limits {
 		RecheckTimeout: 5 * time.Second,
 		SweepBatch:     200,
 		HookTimeout:    2 * time.Second,
+		ListScanMax:    2000,
 	}
 }
 

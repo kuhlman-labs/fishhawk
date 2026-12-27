@@ -21,20 +21,18 @@ import (
 type driveSpawnFunc func(binary string, argv, env []string, runID, stageID string, report detachedFailureReporter, probe detachedStageStateProbe) (string, error)
 
 // runnerLivenessVerdict is the three-valued result of the host runner-liveness
-// probe fishhawk_drive_run runs on a stale 'dispatched' stage (#1955). The MCP
-// server runs on the same host that spawned every local runner (ADR-024), so
-// the driver can decide whether the runner is genuinely dead before choosing
-// between an auto-recovery re-dispatch and a manual hand-back.
+// probe fishhawk_drive_run runs on a stale dispatched stage (#1955).
+// A host-local match cannot establish ownership across hosts or sessions.
 type runnerLivenessVerdict int
 
 const (
 	// runnerUnknown is the fail-SAFE default: pgrep is absent from PATH, exited
 	// with a syntax/fatal code, timed out, or failed to exec — the driver cannot
-	// confirm the runner dead, so it degrades to today's manual verify-first
+	// establish local liveness, so it stops for inspection with a
 	// dispatched_stale stop. It is the zero value so any un-probed path is safe.
 	runnerUnknown runnerLivenessVerdict = iota
-	// runnerDead: pgrep exited 1 (no process carries the stale stage's id), so the
-	// spawned runner genuinely died — the driver auto-recovers by re-dispatching.
+	// runnerDead means pgrep found no local match. This permits the existing
+	// stale recovery, even though remote or delayed work can still exist.
 	runnerDead
 	// runnerLive: pgrep exited 0 (a process carrying the stage id exists) yet the
 	// stage never flipped 'running' — anomalous; the driver stops dispatched_stale
@@ -129,17 +127,8 @@ const (
 	// counter and keeps driving; the queued-merge path never reaches a second
 	// identical act (mergeQueued short-circuits the gate call).
 	driveNoProgressThreshold = 2
-	// defaultDriveDispatchedStaleAfter is the runner-liveness threshold: a stage
-	// this invocation did not spawn that has sat in 'dispatched' longer than this
-	// (with no runner observed) is treated as genuinely runner-less rather than
-	// in-flight. The backend flips dispatched->running on the runner's signed
-	// prompt fetch (#1924), which lands within seconds of spawn for BOTH runner
-	// kinds — so a stage still reading 'dispatched' past this threshold means the
-	// runner never reached its prompt fetch (it died at or just after spawn) or a
-	// mixed-version backend without the flip is in play; 10 minutes of headroom
-	// cannot misclassify a live runner that has fetched its prompt. Overridable
-	// via the runResolver.driveDispatchedStaleAfter seam (tests inject a tiny
-	// value).
+	// A signed prompt fetch normally flips dispatched to running. An aged
+	// marker triggers the #1955 local probe, but cannot prove a runner died.
 	defaultDriveDispatchedStaleAfter = 10 * time.Minute
 )
 
@@ -165,25 +154,11 @@ const (
 	// runner while the first is in flight. Halt rather than risk concurrent
 	// repository command execution.
 	stoppedDispatchCheckFailed = "dispatch_check_failed"
-	// stoppedDispatchedStale is the stop when a stage this invocation did not
-	// spawn has sat in 'dispatched' past the runner-liveness threshold AND the
-	// driver's own host liveness probe (pgrep -f on the stage id, #1955) could
-	// NOT confirm the runner dead — either a process matching the stage id is
-	// LIVE yet never flipped 'running' (anomalous) or the probe was UNPROBEABLE
-	// (pgrep absent / errored / timed out). A DEAD probe does NOT stop here — the
-	// driver auto-recovers by re-dispatching. Post-#1912 'dispatched' means a
-	// spawn attempt EXISTS, so this is never a parked-for-host-dispatch handoff
-	// (that is 'awaiting_host_dispatch', which the loop auto-dispatches). The
-	// driver hands the manual verify-first re-dispatch to the operator via
-	// next_actions only on the ambiguous probe results.
+	// An aged dispatched stage and a live or unknown probe require
+	// inspection. Only a dead local probe permits #1955 recovery.
 	stoppedDispatchedStale = "dispatched_stale"
-	// stoppedHostDispatchFailed is the fail-CLOSED stop when the host-dispatch
-	// spawn-marker call (POST .../host-dispatch) errors between record-act and
-	// spawn (#1912): the marker is the core 'dispatched' signal on the
-	// code-execution path, so an unmarked spawn would recreate the ambiguity #1912
-	// removes. NO runner is spawned — the operator re-invokes once the transient
-	// clears. A 409 concurrency_slot_queued is NOT this stop: it is
-	// stoppedAwaitingConcurrencySlot.
+	// The ordinary marker errored or did not admit this invocation.
+	// A queued 409 has its own stop below.
 	stoppedHostDispatchFailed = "host_dispatch_failed"
 	// stoppedAwaitingConcurrencySlot is the stop when the host-dispatch marker
 	// QUEUES the dispatchable stage for this host's local concurrency slot (409
@@ -194,8 +169,7 @@ const (
 	// waiter already held the stage, through that waiter's own inputs). It is
 	// also the stop when the marker answers transitioned:false while this
 	// process's waiter held the stage in the iteration: that waiter may own the
-	// spawn (or may have exited without admission; re-invoke if no runner
-	// appears). next_actions (driveSlotQueuedActions) lead with
+	// spawn or may have exited without admission. next_actions (driveSlotQueuedActions) lead with
 	// fishhawk_await_stage on the queued stage, then fishhawk_drive_run to
 	// resume once it settles.
 	stoppedAwaitingConcurrencySlot = "awaiting_concurrency_slot"
@@ -301,29 +275,28 @@ type DriveRunInput struct {
 	GitHubRepo   string `json:"github_repo,omitempty" jsonschema:"repo slug (owner/name, or the GitLab path_with_namespace); defaults to the run row's repo for a gitlab run, else auto-detected from working_dir's origin remote when empty"`
 	BaseBranch   string `json:"base_branch,omitempty" jsonschema:"base branch for the implement-stage PR; when omitted, the run's forge default_branch (GET /v0/runs/{run_id}) is used, and the call is refused (stopped_reason base_branch_unresolved, naming default_branch_unresolved_reason) when it is unresolved (a gitlab run always reports forge_unsupported, so pass it) On a DEPENDENT decomposition child the host-dispatch marker's base_branch (the parent's consolidated branch, #2363) wins over this value and over the default branch, and the marker refuses wave_not_integrated until the predecessor slices are merged"`
 	RunnerBinary string `json:"runner_binary,omitempty" jsonschema:"path to fishhawk-runner; on stdio resolved in order: this input, FISHHAWK_RUNNER_BIN env, sibling to this binary, then PATH. Over the HTTP MCP transport a supplied value is refused runner_binary_not_allowed_over_http and the daemon resolves only from its own FISHHAWK_RUNNER_BIN, sibling, then PATH"`
-	MaxMinutes   int    `json:"max_minutes,omitempty" jsonschema:"wall-clock budget in minutes for this drive; clamped to [1,240], default 60. Every return is resumable by re-invoking with the same run_id"`
+	MaxMinutes   int    `json:"max_minutes,omitempty" jsonschema:"wall-clock budget in minutes for this drive; clamped to [1,240], default 60. Inspect the stop before resuming with the same run_id"`
 }
 
 // DriveStep is one act the driver took, labeled mechanical (a stage
 // dispatch) vs delegated (a gate action taken under an ADR-040 rule).
 type DriveStep struct {
-	Kind      string `json:"kind" jsonschema:"dispatch (a mechanical stage spawn) or gate (a delegated gate action)"`
+	Kind      string `json:"kind" jsonschema:"dispatch (a mechanical attempt, including queue or waiter handoff) or gate (a delegated gate action)"`
 	Stage     string `json:"stage,omitempty" jsonschema:"the dispatched stage name (plan|implement|acceptance|fixup_redispatch) for a dispatch step"`
 	Action    string `json:"action,omitempty" jsonschema:"the delegation verb for a gate step (approve|route_fixup|retry|merge)"`
 	Delegated bool   `json:"delegated" jsonschema:"true for a delegated gate action, false for a mechanical dispatch"`
 	Note      string `json:"note,omitempty"`
 }
 
-// DriveRunOutput is the drive verb's terminal report. Every outcome is
-// resumable by re-invoking with the same run_id.
+// DriveRunOutput is the drive verb's terminal report. Inspect its stop before resuming.
 type DriveRunOutput struct {
 	RunID              string       `json:"run_id"`
-	ResolvedWorkingDir string       `json:"resolved_working_dir,omitempty" jsonschema:"the absolute checkout directory the driver spawned runners against, after transport-conditional working_dir resolution (#2479)"`
+	ResolvedWorkingDir string       `json:"resolved_working_dir,omitempty" jsonschema:"the absolute checkout directory selected for the drive, after transport-conditional working_dir resolution (#2479)"`
 	StoppedReason      string       `json:"stopped_reason" jsonschema:"why the drive stopped: merged | paged:<event> | decision_required:<state> | timeout | stalled | stage_failed | unrecorded_act | host_dispatch_failed | awaiting_concurrency_slot | forge_unresolved | base_branch_unresolved | run_failed | cancelled | gate_error | amendment_check_failed | dispatch_check_failed | dispatched_stale | acceptance_needs_target | acceptance_stage_failed | implement_stage_failed | executor_agent_unsupported | context_cancelled"`
 	RunState           string       `json:"run_state"`
-	StepsTaken         []DriveStep  `json:"steps_taken,omitempty" jsonschema:"the ordered acts the driver performed; each dispatch and gate act also landed a run_auto_driven audit row"`
+	StepsTaken         []DriveStep  `json:"steps_taken,omitempty" jsonschema:"ordered drive steps. Pre-marker attribution can survive a refusal without a completed step or runner launch"`
 	PageEvent          string       `json:"page_event,omitempty" jsonschema:"the must_page_human event, set only on a paged stop"`
-	NextActions        *NextActions `json:"next_actions,omitempty" jsonschema:"the legal next operator moves, set on a decision_required / paged / stalled stop. fishhawk_get_run_status carries the full lifecycle block"`
+	NextActions        *NextActions `json:"next_actions,omitempty" jsonschema:"next operator moves, including status inspection on host_dispatch_failed and dispatched_stale. fishhawk_get_run_status carries the full lifecycle block"`
 	// Captain is the hand-off's addressee (E76.3 / #3766, ADR-083 rule 4):
 	// on a decision_required / paged stop the driver makes ONE best-effort
 	// gate-view read and copies its captain block here verbatim — the note
@@ -369,8 +342,7 @@ operator judgment (a plan gate without may_approve, a split verdict / open
 concerns / undelegated merge, a pending scope amendment) — never a state whose
 authoritative next act is a bare dispatch or a poll. For that
 dispatchable stage it FIRST records the dispatch (POST
-/v0/runs/{id}/auto-drive/acts) and only on a successful record host-spawns the
-runner (record-before-dispatch makes an unaudited mechanical act impossible by
+/v0/runs/{id}/auto-drive/acts) and only on a successful record seeks host admission (record-before-dispatch makes an unaudited mechanical act impossible by
 construction); it polls stages/reviews
 to settle; and at every gate it calls POST /v0/runs/{id}/auto-drive, continuing
 on a delegated act (approve/route_fixup/retry/merge) and returning immediately
@@ -380,8 +352,8 @@ knob covers amendments, so every one is a decision).
 
 A clean run under fully delegated knobs goes start_run -> merged with no
 operator tool calls in between, and its audit trail carries a delegated-context
-run_auto_driven row for EVERY driver dispatch and gate act. Every return is
-resumable — re-invoke with the same run_id. stopped_reason names why it
+run_auto_driven row for EVERY driver dispatch and gate act. Inspect the stop before
+resuming with the same run_id. stopped_reason names why it
 stopped; next_actions names the legal moves at a decision. merge is
 queued-not-landed, so merged is reported only after the webhook-settled
 terminal run state.
@@ -397,19 +369,30 @@ with the same run_id — which is the mechanism that makes a >30-min drive safe
 without the heartbeat. At a parked approval gate the driver waits for the stage's
 advisory agent reviews to settle before calling the gate, so a delegated
 approve fires only on settled reviews. A parked implement stage
-(awaiting_host_dispatch) after a delegated plan approval is AUTO-DISPATCHED by
-the loop — record-act, host-dispatch marker, then one spawn — with no manual
-handoff (#1912). A stage left 'dispatched' (a spawn attempt exists) with no
-runner ever observed past the liveness threshold triggers the driver's OWN host
-liveness probe (pgrep -f scoped to the stage's --stage-id argv, #1955): a
-NEGATIVE probe (no runner process) is auto-recovered in place — the driver
-re-dispatches through its record + host-dispatch marker + spawn path with no
-operator action. A LIVE-but-unregistered process stops dispatched_stale for
-INSPECTION with NO re-dispatch (a second runner into the same lineage lock is
-the failure this prevents); only an UNPROBEABLE result (pgrep absent / errored /
-timed out) hands the manual verify-first re-dispatch to the operator.
-A fresh manual fishhawk_dispatch_stage marks a new spawn so a re-invoked drive
-reads it as live and polls to convergence rather than re-reporting stale.
+(awaiting_host_dispatch) after a delegated plan approval is selected by
+the loop. A run_auto_driven act records provenance before admission. An
+ordinary launch needs a fresh host-dispatch marker with transitioned=true.
+On a lost race or reply the drive stops host_dispatch_failed without
+launching. A 5xx can follow a committed admission and leave a slot held.
+A Start error stops stage_failed without a failure report. Check the stored
+stage and slot even when the drive reports failure.
+
+A dispatched attempt can be delayed or hosted. Fresh or undated attempts
+are polled. Past the liveness threshold a LIVE or UNKNOWN local probe stops
+dispatched_stale for inspection. The #1955 stale recovery exception can
+launch on a successful false marker after a negative local probe. Neither
+this recovery nor a local routing lock fences cross-host or delayed launches.
+Old sessions and raw clients can still launch on false or confirm local
+routing over outstanding hosted work. Coordinate spawning sessions (#6234).
+
+Check fishhawk_get_run_status first. Independently verify ownership, routing
+and liveness on the original host and in active sessions, logs and hosted
+jobs. Check the slot and waiter. Wait with fishhawk_await_stage while work
+is possible and escalate uncertainty. Never replay a raw marker. Consider
+fishhawk_reap_stage only for a confirmed abandoned attempt. After an actual
+category C failure, fishhawk_retry_stage may already dispatch hosted work.
+There is no guaranteed return to a park. Dispatch manually only from a
+fresh eligible local park without competing work.
 
 A dispatch the host-dispatch marker QUEUES for this host's local concurrency
 slot (409 concurrency_slot_queued, ADR-087; #3969) is not a failure, for a
@@ -419,12 +402,12 @@ waiter keeps the queue row live and, once the stage is admitted, spawns its
 runner DETACHED exactly once through the drive's own spawn path, with the
 runner binary, argv and token resolved at admission. When this MCP process
 already had a waiter for the stage (waiter already_waiting), that FIRST
-waiter's spawn inputs govern and the drive's are dropped. A drive re-invoked
-while the stage is queued spawns nothing: if the marker answers transitioned:false
+waiter's spawn inputs govern and the drive's are dropped. If the marker answers transitioned:false
 while this process's waiter held the stage, the drive stops
-awaiting_concurrency_slot again: that waiter may own the spawn, but it may also
+awaiting_concurrency_slot without spawning. That waiter may own the spawn, but it may also
 have exited without admission (cap expiry, a terminal refusal, or another
-session dispatched the stage), so re-invoke after it exits if no runner appears. next_actions lead with
+session dispatched the stage). Inspect status and ownership after it exits.
+Only requeue a fresh eligible local park. next_actions lead with
 fishhawk_await_stage on the queued stage, then fishhawk_drive_run to resume once
 it settles. Any other marker failure still stops host_dispatch_failed with no
 spawn.
@@ -436,7 +419,7 @@ fishhawk_get_run_status and act on its next_actions before ending the turn
 
 Requires the fishhawk-runner binary to resolve on the MCP server's host, like
 fishhawk_run_stage / fishhawk_dispatch_stage (local-only by design, ADR-024).
-Reach for fishhawk_dispatch_stage instead to drive a single stage by hand.
+Use fishhawk_dispatch_stage for a single eligible local park.
 `),
 	}, resolver.driveRun)
 }
@@ -850,20 +833,9 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				out.NextActions = driveDecisionActions("stalled", runUUID, in.WorkingDir)
 				return nil, out, nil
 			}
-			// Cross-invocation in-flight guard (#1912): post-#1912 a 'dispatched'
-			// stage THIS invocation did not spawn (dispatchedCount==0) has a runner
-			// in flight — the host-dispatch spawn marker CAS-flipped it 'dispatched'
-			// from a PRIOR driver invocation OR a manual fishhawk_dispatch_stage. A
-			// fresh invocation's per-run `spawned` map cannot see it, and
-			// driveDispatchableStage returns it. Treat it as in-flight and POLL;
-			// never host-spawn a SECOND runner for the same stage. Only past the
-			// liveness threshold with no running flip do we probe host liveness
-			// (#1955): a DEAD probe auto-recovers by falling through to the
-			// record+spawn path below; a LIVE or UNPROBEABLE result stops
-			// dispatched_stale and NEVER spawns. A 'pending'/'awaiting_host_dispatch'
-			// stage never reaches here (its state is not 'dispatched'); it is recorded
-			// + host-spawned below, which is the auto-dispatch of a parked implement
-			// (#1912).
+			// A dispatched row is an attempt, not evidence of a running process.
+			// Poll it unless #1955 permits recovery. Do not infer ownership from
+			// an act, a local routing decision or another host's silence.
 			staleRedispatch := false
 			if disp.State == "dispatched" && dispatchedCount[disp.ID] == 0 {
 				staleAfter := r.driveDispatchedStaleAfter
@@ -884,54 +856,28 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 				}
 				if !anchor.IsZero() && time.Since(anchor) > staleAfter {
 					age := time.Since(anchor).Round(time.Second)
-					// Past the threshold: probe host runner liveness ourselves rather
-					// than unconditionally handing the pgrep to the operator (#1955). The
-					// MCP server runs on the host that spawned the runner (ADR-024) and the
-					// runner argv carries `--stage-id <uuid>`, so the probe is precise.
+					// The stage-id probe only sees processes on this host.
 					probe := r.driveProbeRunnerLiveness
 					if probe == nil {
 						probe = probeRunnerLiveness
 					}
 					switch probe(ctx, disp.ID) {
 					case runnerDead:
-						// Negative probe: no process carries this stage id, so the spawned
-						// runner genuinely died. AUTO-RECOVER — do NOT stop; warn and fall
-						// through to the record-act → host-dispatch marker → spawn sequence
-						// below, carrying a stale-re-dispatch note. dispatchedCount stays 0
-						// here so the fixup-attribution computation below still runs; the
-						// spawn then marks spawned[disp.ID]/dispatchedCount so this guard
-						// cannot re-trip this invocation and driveAnyInFlight polls the fresh
-						// runner.
+						// Keep fix-up attribution and the per-invocation spawn guard.
 						out.Warnings = append(out.Warnings, fmt.Sprintf(
-							"stage %s (%s) sat in 'dispatched' for %s, past the %s runner-liveness threshold; a host liveness probe (pgrep -f on the stage id) found NO matching runner process, so the spawn died at or just after launch — auto-re-dispatching (stale re-dispatch: liveness probe found no runner process).",
+							"stage %s (%s) sat in 'dispatched' for %s, past the %s runner-liveness threshold; a host liveness probe (pgrep -f on the stage id) found NO matching runner process, auto-re-dispatching despite the risk of a delayed or remote launch (#6234) (stale re-dispatch: liveness probe found no runner process).",
 							disp.Type, disp.ID, age, staleAfter))
 						staleRedispatch = true
 						// fall through (NOT continue/return) to record + spawn below.
 					case runnerLive:
-						// A process carrying this stage id IS alive yet never flipped
-						// 'running' — anomalous (a live process stuck past the prompt-fetch
-						// window). STOP and NEVER spawn: a second runner into the same lineage
-						// lock stays impossible by construction.
 						out.StoppedReason = stoppedDispatchedStale
-						out.Warnings = append(out.Warnings, fmt.Sprintf(
-							"stage %s (%s) has sat in 'dispatched' for %s, past the %s runner-liveness threshold, yet a host process matching this stage id IS live (pgrep -f on the stage id) and never fetched its prompt to flip it to 'running' — anomalous. Inspect the dispatch's log_path; do NOT re-dispatch while that process lives, because a second runner into the same lineage lock is the failure this driver exists to prevent.",
-							disp.Type, disp.ID, age, staleAfter))
-						// A LIVE process is confirmed present, so the manual verify-and-
-						// re-dispatch instruction MUST NOT survive here (it belongs only to
-						// the UNKNOWN/unprobeable branch): re-dispatching would spawn the very
-						// second runner this driver exists to prevent. Hand back an
-						// inspect-only next action instead.
-						out.NextActions = driveDecisionActions("dispatched_stale_live", runUUID, in.WorkingDir)
+						out.Warnings = append(out.Warnings, fmt.Sprintf("stage %s (%s) remained dispatched for %s, exceeding the %s runner-liveness threshold. A matching process IS live on this host. %s", disp.Type, disp.ID, age, staleAfter, hostDispatchInspection))
+						out.NextActions = driveDecisionActions("dispatched_stale_live", runUUID, "")
 						return nil, out, nil
 					default: // runnerUnknown
-						// pgrep absent / exit ≥2 / timeout / other exec error: we cannot
-						// confirm the runner dead, so DEGRADE to today's manual verify-first
-						// stop verbatim — never auto-spawn on an ambiguous probe.
 						out.StoppedReason = stoppedDispatchedStale
-						out.Warnings = append(out.Warnings, fmt.Sprintf(
-							"stage %s (%s) has sat in 'dispatched' for %s (newest spawn timestamp), past the %s runner-liveness threshold, and no prompt fetch flipped it to 'running' — the spawned runner never reached its prompt fetch (it died at or just after spawn). Before re-dispatching, FIRST verify no runner process is live on this host — check `pgrep -f fishhawk-runner` and the dispatch's log_path — because a second runner into the same lineage lock is the failure this driver exists to prevent. Only if none is live, re-dispatch by hand with fishhawk_dispatch_stage, then re-invoke fishhawk_drive_run.",
-							disp.Type, disp.ID, age, staleAfter))
-						out.NextActions = driveDecisionActions("dispatched_stale", runUUID, in.WorkingDir)
+						out.Warnings = append(out.Warnings, fmt.Sprintf("stage %s (%s) remained dispatched for %s, exceeding the %s runner-liveness threshold. No observed prompt fetch flipped it to 'running'. Liveness is unknown. %s Inspect pgrep -f fishhawk-runner on the original host.", disp.Type, disp.ID, age, staleAfter, hostDispatchInspection))
+						out.NextActions = driveDecisionActions("dispatched_stale", runUUID, "")
 						return nil, out, nil
 					}
 				} else {
@@ -1087,32 +1033,9 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			if perr != nil {
 				return nil, out, fmt.Errorf("drive: resolved stage_id %q not a UUID: %w", disp.ID, perr)
 			}
-			// Mark the host spawn BEFORE spawning (#1912), between record-act and
-			// spawn: the endpoint CAS-flips {pending, awaiting_host_dispatch} →
-			// dispatched so post-#1912 'dispatched' unambiguously means a spawn
-			// attempt exists — the signal the in-flight/stale guard above anchors on.
-			// FAIL CLOSED — a transport error or 4xx means NO spawn (an unmarked
-			// spawn would recreate the ambiguity #1912 removes). transitioned:false
-			// (already 'dispatched') proceeds — unless this process's slot waiter
-			// held the stage in this iteration (below); the guard above already
-			// handled the unspawned-this-invocation dispatched case, so reaching
-			// here means a pending/awaiting_host_dispatch stage the marker flips
-			// forward.
-			//
-			// A 409 concurrency_slot_queued (#3969 / ADR-094 D1) is NOT a marker
-			// failure: the stage was queued for this host's local concurrency
-			// slot and left at awaiting_host_dispatch. This one site serves plan,
-			// implement and acceptance dispatches alike. Spawn nothing; hand the
-			// stage to this session's slot waiter and stop
-			// awaiting_concurrency_slot.
-			//
-			// transitioned:false while a slot waiter in this process held the
-			// stage since this iteration's stage read is NOT the dead-runner
-			// re-dispatch: the waiter may have been admitted inside that window
-			// and own the spawn, so spawning here could be a SECOND runner
-			// (#3969). Stop awaiting_concurrency_slot instead; an admitted
-			// waiter's own spawn inputs govern, and a waiter that exited without
-			// admission leaves the re-invoke as the recovery (liveWaiterHeldNote).
+			// Keep attribution even on a lost race. Queue and waiter ownership
+			// take precedence over ordinary admission. Only #1955 stale recovery
+			// can proceed here on a successful idempotent marker.
 			hdRes, hderr := r.api.HostDispatchStage(ctx, runUUID, stageUUID)
 			report := func(ctx context.Context, category, reason, detail string, exitCode int) error {
 				_, e := r.api.ReportStageFailure(ctx, runUUID, stageUUID, category, reason, detail, exitCode)
@@ -1147,7 +1070,8 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			if hderr != nil {
 				out.StoppedReason = stoppedHostDispatchFailed
 				out.Warnings = append(out.Warnings, fmt.Sprintf(
-					"host-dispatch marker for %s failed; NOT spawning (fail-closed): %v", recordName, hderr))
+					"host-dispatch marker for run %s stage %s (%s) failed, NOT spawning: %v. %s", runUUID, stageUUID, recordName, hderr, hostDispatchInspection))
+				out.NextActions = driveDecisionActions(stoppedHostDispatchFailed, runUUID, "")
 				return nil, out, nil
 			}
 			if hdRes != nil && hdRes.CapacityWarning != nil {
@@ -1156,11 +1080,17 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			if liveWaiterOwnsSpawn(hdRes, stageUUID, waiterMark) {
 				out.StepsTaken = append(out.StepsTaken, DriveStep{
 					Kind: "dispatch", Stage: recordName, Delegated: false,
-					Note: "the host-dispatch marker answered transitioned:false while this session's slot waiter held the stage; NO runner spawned by the drive — the waiter may own the spawn; if no runner appears, re-invoke after it exits",
+					Note: "the host-dispatch marker answered transitioned:false while this session's slot waiter held the stage; NO runner spawned by the drive — the waiter may own the spawn; inspect status and ownership after it exits",
 				})
 				out.StoppedReason = stoppedAwaitingConcurrencySlot
 				out.Warnings = append(out.Warnings, fmt.Sprintf("%s: %s", recordName, liveWaiterHeldNote("fishhawk_drive_run")))
 				out.NextActions = driveSlotQueuedActions(runUUID, disp.ID, disp.Type, in.WorkingDir)
+				return nil, out, nil
+			}
+			if !staleRedispatch && !freshHostAdmission(hdRes) {
+				out.StoppedReason = stoppedHostDispatchFailed
+				out.Warnings = append(out.Warnings, fmt.Sprintf("host-dispatch marker for run %s stage %s did not confirm transitioned=true. %s", runUUID, stageUUID, hostDispatchInspection))
+				out.NextActions = driveDecisionActions(stoppedHostDispatchFailed, runUUID, "")
 				return nil, out, nil
 			}
 			// A DEPENDENT decomposition child spawns against the marker's
@@ -1176,7 +1106,7 @@ func (r *runResolver) driveRunLoop(ctx context.Context, req *mcp.CallToolRequest
 			if _, spwErr := spawn(binary, argv, env, runUUID.String(), disp.ID, report, probe); spwErr != nil {
 				out.StoppedReason = stoppedStageFailed
 				out.Warnings = append(out.Warnings,
-					fmt.Sprintf("spawn of %s stage failed: %v", disp.Type, spwErr))
+					fmt.Sprintf("spawn of %s stage failed for run %s stage %s: %v. No report was sent. %s", disp.Type, runUUID, stageUUID, spwErr, hostDispatchInspection))
 				return nil, out, nil
 			}
 			spawned[disp.ID] = true
@@ -1405,9 +1335,8 @@ func driveSleep(ctx context.Context, d time.Duration) {
 // already spawned, with its gate preconditions satisfied, whose state is one the
 // caller acts on: {pending, awaiting_host_dispatch} (host-SPAWNABLE — the loop
 // records + host-spawns it, #1912) OR 'dispatched' (in-flight — the caller's
-// dispatched-guard polls it or, past the liveness threshold, hands back a manual
-// re-dispatch; it is NEVER spawned). It returns nil when nothing here is
-// actionable: the earliest non-terminal stage is a review stage (server-driven,
+// guard polls it or, past the threshold, applies the #1955 probe).
+// It returns nil when nothing here is actionable: the earliest non-terminal stage is a review stage (server-driven,
 // polled by driveAnyInFlight) or a plan/implement/acceptance stage parked in
 // awaiting_approval/running/blocked (the gate branch / poll own those).
 //
@@ -1416,7 +1345,7 @@ func driveSleep(ctx context.Context, d time.Duration) {
 // implement after a delegated plan approval). Returning it here is what lets the
 // loop AUTO-DISPATCH it with no manual handoff — the issue's primary done-means.
 // 'dispatched' is returned only so the caller's in-flight/stale guard can route
-// it; it is never carried through to a spawn.
+// it. Only stale recovery can spawn from that selection.
 //
 // Gating on the EARLIEST non-terminal stage is the load-bearing fix (run
 // fdcc17cd): a fresh run creates every stage 'pending', and the prior lowest-
@@ -1941,10 +1870,7 @@ func driveSlotQueuedActions(runID uuid.UUID, stageID, stage, workingDir string) 
 			Params:       params,
 			Precondition: "the queued stage has settled (fishhawk_await_stage released on a terminal or parked state)",
 			Consumes:     consumesNone,
-			Reason: "resume the drive from the settled stage. Re-invoking while the stage is still queued records one more dispatch act and spawns nothing: " +
-				"the existing slot waiter owns the spawn when the marker re-queues the stage and the waiter reports already_waiting, and a waiter that held the stage " +
-				"when the marker answers transitioned:false may own it (or may have exited without admission: re-invoke after it exits if no runner appears); " +
-				"either way the drive stops awaiting_concurrency_slot again, with an admitted waiter's spawn inputs governing",
+			Reason:       "resume the drive after settlement. A waiter may own the spawn with its original inputs. If it exited without admission, check status and ownership. Requeue only a fresh eligible local park without competing work.",
 		},
 	}}
 }
@@ -2015,26 +1941,13 @@ func driveDecisionActions(state string, runID uuid.UUID, workingDir string) *Nex
 			Consumes:     consumesNone,
 			Reason:       "the gate was handed to you; arbitrate, then re-invoke fishhawk_drive_run",
 		}}}
-	case state == "dispatched_stale_live":
-		// The driver's own probe found a LIVE process carrying the stage id, so
-		// the manual verify-and-re-dispatch instruction is deliberately WITHHELD
-		// here (it survives only on the UNKNOWN/unprobeable branch below): a
-		// re-dispatch while that process lives is the second-runner failure this
-		// driver exists to prevent. Point the operator at inspection only.
+	case state == stoppedHostDispatchFailed, state == "dispatched_stale_live", state == stoppedDispatchedStale:
 		return &NextActions{State: state, Actions: []SuggestedAction{{
 			Action:       "fishhawk_get_run_status",
-			Params:       params,
-			Precondition: "the stage sat in 'dispatched' beyond the runner-liveness threshold and the driver's own liveness probe found a LIVE host process matching the stage id that never flipped 'running' — anomalous",
+			Params:       map[string]string{"run_id": runID.String()},
+			Precondition: "the driver stopped before launch and an attempt may already exist",
 			Consumes:     consumesNone,
-			Reason:       "inspect the dispatch's log_path; do NOT re-dispatch while that process lives, because a second runner into the same lineage lock is the failure this driver exists to prevent — once the process exits or you terminate it, re-invoke fishhawk_drive_run",
-		}}}
-	case state == "dispatched_stale":
-		return &NextActions{State: state, Actions: []SuggestedAction{{
-			Action:       "fishhawk_dispatch_stage",
-			Params:       params,
-			Precondition: "the stage sat in 'dispatched' beyond the runner-liveness threshold and the driver's own liveness probe could NOT confirm the runner dead (pgrep unavailable / errored / timed out)",
-			Consumes:     consumesNone,
-			Reason:       "verify by hand that no runner process is live (pgrep -f fishhawk-runner + the dispatch log_path); only if none is, re-dispatch the stage and re-invoke fishhawk_drive_run",
+			Reason:       hostDispatchInspection,
 		}}}
 	case state == stoppedAcceptanceNeedsTarget:
 		return &NextActions{State: state, Actions: []SuggestedAction{{
