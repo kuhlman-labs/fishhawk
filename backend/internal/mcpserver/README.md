@@ -3637,6 +3637,8 @@ Drive the child like any local run: `fishhawk_run_stage` executes the implement 
 
 `fishhawk_retry_stage` **never spawns a runner.** It wraps `POST /v0/stages/{stage_id}/retry`, which re-opens the stage to `pending`, hands the run to `Orchestrator.Advance`, and then **RE-FETCHES** the stage — so the `stage.state` on the response is the OUTCOME of that handoff, not the intermediate `pending`. Before #3624 the tool description asserted the CI outcome unconditionally (`failed → pending → dispatched (orchestrator fires fresh workflow_dispatch)`), which on `runner_kind local` sent a caller off to poll a stage nothing was driving — the E45.73 / [#3598](https://github.com/kuhlman-labs/fishhawk/issues/3598) shape, reached from the docs.
 
+A pre-transition refusal such as `422 retry_not_applicable` means this call reopened nothing, and the error retains the `fishhawk_get_run_status` hint. After a lost response, a second retry can receive that refusal because the stage is no longer failed while the first call has already dispatched hosted work; read `fishhawk_get_run_status` to inspect the run, stage and slot for possible hosted work before acting.
+
 **Possible retry outcomes.** `parked` reflects the returned stage snapshot. Before following `next_step` check current routing, ownership and liveness. Even on a handoff error inspect the run, stage and slot. An unresolved local hint can still lead to hosted work.
 
 | `runner_kind` | post-retry `stage.state` | `parked` | `next_step` |

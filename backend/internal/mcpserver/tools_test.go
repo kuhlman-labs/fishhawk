@@ -10922,38 +10922,110 @@ func TestRetryStage_InvalidUUID_FailsLocally(t *testing.T) {
 	}
 }
 
-func TestRetryStage_NotFound_PropagatesAsToolError(t *testing.T) {
+func assertRetryRefusal(t *testing.T, status int, code, message string) {
+	t.Helper()
 	fb, srv := newFakeBackend(t)
-	fb.retryStatus = http.StatusNotFound
-	fb.retryErrBody = `{"error":{"code":"stage_not_found","message":"no stage with that id"}}`
-	r := newResolver(srv, nil)
-
-	_, _, err := r.retryStage(context.Background(), nil, RetryStageInput{StageID: uuid.NewString()})
-	if err == nil {
-		t.Fatal("expected error from backend 404; got nil")
+	fb.retryStatus = status
+	fb.retryErrBody = fmt.Sprintf(`{"error":{"code":%q,"message":%q}}`, code, message)
+	_, _, err := newResolver(srv, nil).retryStage(t.Context(), nil, RetryStageInput{StageID: uuid.NewString()})
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("error = %v, want wrapped apiError", err)
 	}
-	if !strings.Contains(err.Error(), "stage_not_found") {
-		t.Errorf("err = %v, want it to mention stage_not_found", err)
+	if apiErr.StatusCode != status || apiErr.Code != code || apiErr.Message != message {
+		t.Errorf("apiError = %+v, want status %d code %q message %q", apiErr, status, code, message)
+	}
+	checkDispatchText(t, err.Error(), code, message, "fishhawk_get_run_status")
+	for _, forbidden := range []string{"handoff error", "slot", "Hosted work", "fresh eligible local park"} {
+		if strings.Contains(err.Error(), forbidden) {
+			t.Errorf("unexpected handoff advice %q in %s", forbidden, err)
+		}
 	}
 }
 
-func TestRetryStage_NotApplicable_CategoryB_PropagatesAs422(t *testing.T) {
-	// Category-B (constraint / policy) retries are explicitly NOT
-	// applicable — the workflow or spec needs to change first. The
-	// backend surfaces this as a 422 with code retry_not_applicable;
-	// the MCP tool propagates the error envelope verbatim.
-	fb, srv := newFakeBackend(t)
-	fb.retryStatus = http.StatusUnprocessableEntity
-	fb.retryErrBody = `{"error":{"code":"retry_not_applicable","message":"category B failures require a workflow change"}}`
-	r := newResolver(srv, nil)
+func TestRetryStage_NotFound_PropagatesAsToolError(t *testing.T) {
+	assertRetryRefusal(t, http.StatusNotFound, "stage_not_found", "no stage with that id")
+}
 
-	_, _, err := r.retryStage(context.Background(), nil, RetryStageInput{StageID: uuid.NewString()})
-	if err == nil {
-		t.Fatal("expected error from backend 422; got nil")
+func TestRetryStage_NotApplicable_CategoryB_PropagatesAs422(t *testing.T) {
+	assertRetryRefusal(t, http.StatusUnprocessableEntity, "retry_not_applicable", "category B failures require a workflow change")
+}
+
+func TestRetryStage_ErrorGuidance(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		code    string
+		warning bool
+	}{
+		{"bad-request", 400, "validation_failed", false},
+		{"unauthorized", 401, "authentication_required", false},
+		{"forbidden", 403, "insufficient_scope", false},
+		{"not-found", 404, "stage_not_found", false},
+		{"category-b", 422, "retry_not_applicable", false},
+		{"server-error", 500, "internal_error", true},
+		{"mismatched-status", 503, "retry_not_applicable", true},
+		{"unknown-4xx", 409, "unfamiliar", true},
+		{"unknown-code-400", 400, "unfamiliar", true},
+		{"unknown-code-404", 404, "unfamiliar", true},
+		{"unknown-code-422", 422, "unfamiliar", true},
+		{"missing-code-401", 401, "", true},
+		{"missing-code-403", 403, "", true},
+		{"missing-code-422", 422, "", true},
+		{"transport", 0, "", true},
+		{"decode", 200, "", true},
 	}
-	checkDispatchText(t, err.Error(), "fishhawk_get_run_status", "handoff error", "slot", "Hosted work")
-	if !strings.Contains(err.Error(), "retry_not_applicable") {
-		t.Errorf("err = %v, want retry_not_applicable", err)
+	const warning = "Refresh the run, stage and slot even on handoff error. Hosted work may already be dispatched. Dispatch only a fresh eligible local park without competing work. Escalate lingering holds or unclear routing"
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fb, srv := newFakeBackend(t)
+			r := newResolver(srv, nil)
+			if tc.name == "transport" {
+				r.api.http.Transport = sentinelRoundTripper{}
+			} else {
+				fb.retryStatus = tc.status
+				switch {
+				case tc.name == "decode":
+					fb.retryErrBody = "{"
+				case tc.code == "":
+					fb.retryErrBody = `{"error":{}}`
+				default:
+					fb.retryErrBody = fmt.Sprintf(`{"error":{"code":%q,"message":"backend refusal detail"}}`, tc.code)
+				}
+			}
+			server := mcp.NewServer(&mcp.Implementation{Name: "fishhawk", Version: "test"}, nil)
+			registerRetryStage(server, r)
+			session := toolSessionWithCapabilities(t, server, nil)
+			result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "fishhawk_retry_stage", Arguments: map[string]any{"stage_id": uuid.NewString()}})
+			if err != nil {
+				t.Fatalf("CallTool: %v", err)
+			}
+			if !result.IsError {
+				t.Fatal("expected tool error")
+			}
+			text := rejectResultText(t, result)
+			checkDispatchText(t, text, "fishhawk_get_run_status")
+			if tc.code != "" {
+				checkDispatchText(t, text, tc.code, "backend refusal detail")
+			}
+			if tc.name == "transport" {
+				checkDispatchText(t, text, "sentinel: issue-set client")
+			}
+			if tc.name == "decode" {
+				checkDispatchText(t, text, "decode response")
+			}
+			if tc.warning {
+				if !strings.Contains(text, warning) {
+					t.Errorf("missing full handoff advice %q in %s", warning, text)
+				}
+			} else {
+				for _, forbidden := range []string{"handoff error", "slot", "Hosted work", "fresh eligible local park"} {
+					if strings.Contains(text, forbidden) {
+						t.Errorf("unexpected handoff advice %q in %s", forbidden, text)
+					}
+				}
+			}
+		})
 	}
 }
 
