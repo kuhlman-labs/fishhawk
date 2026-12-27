@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +17,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubapp"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/gitlabclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // SourceConfig supplies offline credentials and deployment defaults. Only
@@ -40,8 +39,8 @@ func (c SourceConfig) githubBase() string {
 }
 
 var (
-	errUnsafeBase = errors.New("unsafe repository API base")
-	errResidency  = errors.New("unsupported GitHub residency authority")
+	errUnsafeBase = identity.ErrUnsafeBase
+	errResidency  = identity.ErrResidency
 	errRegistry   = errors.New("invalid or noncanonical installation registration")
 )
 
@@ -59,34 +58,7 @@ type sourceRoute struct {
 }
 
 func identityEndpoint(provider, base string) (host, root string, err error) {
-	if account.ValidateResolvedBaseURL(base) != nil {
-		return "", "", errUnsafeBase
-	}
-	u, _ := url.Parse(base) // parsed by ValidateResolvedBaseURL above
-	if u.User != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || strings.Contains(u.Path, "//") ||
-		strings.ContainsAny(base, "?#%\\") || u.EscapedPath() != u.Path ||
-		(u.Path != "" && u.Path != "/" && path.Clean(u.Path) != strings.TrimSuffix(u.Path, "/")) {
-		return "", "", errUnsafeBase
-	}
-	if port := u.Port(); port != "" {
-		n, _ := strconv.ParseUint(port, 10, 16)
-		if n == 0 || strconv.FormatUint(n, 10) != port {
-			return "", "", errUnsafeBase
-		}
-	}
-	u.Host = strings.ToLower(u.Host)
-	u.Path = strings.TrimSuffix(u.Path, "/")
-	host, root = u.Host, u.String()
-	if provider == "github" {
-		dns := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-		if strings.HasPrefix(dns, "api.") && strings.HasSuffix(dns, ".ghe.com") {
-			return "", "", errResidency
-		}
-		if host == "api.github.com" {
-			host = "github.com"
-		}
-	}
-	return host, root, nil
+	return identity.IdentityEndpoint(provider, base)
 }
 
 func (c SourceConfig) route(provider string, scope forge.CredentialScope, override *string) sourceRoute {
