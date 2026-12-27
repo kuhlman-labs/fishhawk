@@ -4,10 +4,10 @@ Split out of `backend/internal/server/README.md` (the index) on 2026-10-29 so co
 
 ## 5xx information-disclosure chokepoint (`errors.go`, E67.15 / #2587)
 
-`writeError` is the single runtime control that keeps a 5xx caller from seeing
-raw plan/artifact/database/third-party causes while the operator keeps the full
-cause. Because it reads the ACTUAL status int at every call site, no
-endpoint-local code is needed and the runtime-resolved-status sites
+`writeError` keeps raw plan, artifact, database and third-party causes out of
+5xx responses. It logs the details it receives, so endpoints such as device
+login must classify sensitive causes before calling it. The actual status
+at each call site determines redaction, so the runtime-resolved-status sites
 (`derr.status` / `herr.status` / `werr.status` in deploy_rollback.go,
 release_notes.go, defer_concern.go, workitems.go) are handled correctly — which
 a static per-endpoint sweep could not do.
@@ -18,8 +18,9 @@ On `status >= 500` it:
    Every detail key not on the list is dropped from the response. Membership
    rule: a key is admitted only when its value is a product-owned enum /
    identifier / boolean / integer, a caller-echoed request field, or a static
-   literal; NEVER a value derived from an error, a subprocess, or a third-party
-   API response. The `error` key is deliberately absent. As of E54.59 / #3113 the
+   literal. Never forward raw errors, subprocess output or third-party
+   responses. Device login maps typed errors to a closed set of reasons.
+   The `error` key is deliberately absent. As of E54.59 / #3113 the
    list also admits `resolved` / `items_total` /
    `suggested_grooming_order_limit` / `budget_seconds` — the counts the `504
    issue_set_resolution_timeout` refusal is made of, each a product-owned
@@ -29,10 +30,9 @@ On `status >= 500` it:
    correlation handle with no new plumbing. `error_ref` is the caller's own
    `X-Request-ID` echoed back, so it is a correlation handle, NOT a
    server-authenticated identifier.
-3. **Logs ONE record joining `error_ref` with the FULL pre-redaction cause** —
-   the client details before redaction plus a dedicated `cause` attribute — so
-   the redaction is lossless for the operator: the caller gets the ref, the log
-   line keyed by that ref gets everything.
+3. **Logs one record joining `error_ref` with the supplied details** before
+   redaction, plus a dedicated `cause` attribute when supplied. Device login
+   passes only safe diagnostics to this logger.
 
 4xx responses are byte-identical to the pre-#2587 shape: no allow-list, no
 `error_ref`, details verbatim.
@@ -1781,20 +1781,18 @@ Zero configured providers → `503 tokens_unconfigured`.
 
 ### `POST /v0/tokens/login` mint
 
-The posted `provider` selects which configured provider re-verifies the token,
-and the **resolved** provider — not a constant — is what `IssueOAuth` stamps on
-the row. An omitted `provider` defaults to the **SOLE** configured entry when
-exactly one is configured (so a GitLab-only deployment is drivable by an old
-CLI rather than locked out), and to `github` otherwise. An unconfigured
-provider is refused `400` naming the configured set. A verified subject whose
-`identity.ProviderOf` disagrees with the selected provider is refused `401`
-rather than minted — defence in depth against a mis-stamped row.
+The posted `provider` selects which configured provider re-verifies the token.
+Omitting it selects the sole configured provider, including GitLab on a
+GitLab-only deployment, or `github` when both are configured. With no provider
+the server returns `503 tokens_unconfigured`. An unsupported name yields
+`400 validation_failed` with the configured set. A verified subject with a
+different provider qualifier yields `401 token_verification_failed`.
+Both issuers record the resolved provider on an accountless `oauth` row.
 
-**Client binding (#4627).** `VerifyAccessToken` binds the token to the
-deployment's OWN device OAuth client before resolving the subject (GitHub
-check-a-token, GitLab token-info; contract in
-`backend/internal/identity/README.md` § "Client binding"), so a token the same
-human obtained through any other client cannot mint. Outcomes:
+**Client binding (#4627).** Both `VerifyAccessToken` and `VerifyDeviceIdentity`
+bind the token to the deployment's own device OAuth client before resolving
+the subject. [GitHub check-a-token and GitLab token-info](../../identity/README.md#client-binding-4627)
+prevent the same human from minting with another client's token.
 
 - every refusal (foreign or undeterminable issuer, failed introspection,
   failed subject lookup) is ONE generic `401 token_verification_failed`; the
@@ -1824,6 +1822,81 @@ body can echo the submitted access token. Pinned by
 `TestTokenLoginMint_VerificationErrorNeverLeaksUpstreamBody`
 (`tokens_clientbinding_test.go`), which reads all three sinks.
 
+#### Ordinary and dedicated login (#6355)
+
+The body accepts only `access_token`, `provider` and `scopes`. Invalid JSON,
+a missing or empty access token or client-supplied identity fields yield
+`400 validation_failed`. Both modes require at least
+`OperatorMinPermission` on the operator repository. A missing operator
+repository or token store without OAuth issuance yields
+`503 tokens_unconfigured`.
+
+| Requested `scopes` | Result |
+|---|---|
+| Omitted, `null` or `[]` | `IssueOAuth` uses a copy of the operator defaults in order, excluding every `adr:ratify`. |
+| Nonempty ordinary subset | `IssueOAuth` grants the requested scopes. Ordinary login needs no numeric forge ID. |
+| Exactly `["adr:ratify"]` | With nonempty ordinary defaults, use `IssueRatificationOAuth` only. Never retry as ordinary login. |
+| Mixed or repeated `adr:ratify`, excess scopes or any nonempty list with no ordinary defaults | `403 scope_not_allowed` before verification. `error.details.scope` identifies the first excess scope, even if blank. |
+
+Dedicated login requires both `identity.DeviceIdentityProvider` and
+`apitoken.RatificationIssuer`. Missing capabilities or an unusable configured
+forge root yield `503 tokens_unconfigured`. The handler maps a typed
+`identity.EndpointError` to a static configuration remedy. Before sending
+credentials, the provider rejects malformed or non-HTTPS roots, unsupported
+residency hosts and mismatched GitHub API and OAuth authorities. Configure a
+supported HTTPS root with matching authorities. See [provider rules](../../identity/README.md#device-identity-for-adr-credentials-6355).
+
+`VerifyDeviceIdentity` resolves the device token owner. `PermissionIdentity`
+independently reads the operator repository permission holder and tier.
+The selected provider, fully qualified subject (including any EMU suffix),
+canonical forge host with explicit port retained and positive integer user ID
+must agree exactly. Missing or conflicting identity yields the same generic
+401 as failed verification. A permission 404 means no permission on ordinary
+login and missing identity on dedicated login. An observed tier below the
+minimum yields `403 insufficient_permission`.
+
+**Operational errors (#1753).** Ordinary login now uses the same closed
+reason set as dedicated login. The raw forge cause no longer reaches the
+server log. For `500 internal_error`, correlate `error.error_ref` with the
+provider and repository in the log. `error.details.reason` is one of
+`rate_limited` (takes precedence), `forge_refused_NNN` (HTTP 300–599),
+`transport_failure`, `credential_accessor_failure`, `invalid_permission_response`,
+`permission_check_failed` (unknown cause) or `issuance_failed`. On issuance
+failure only the log adds SQLSTATE and constraint name when available or
+`database_unavailable` otherwise. Keep query arguments, tokens, hashes and
+upstream bodies out of diagnostics and audit.
+
+#### Dedicated credential lifecycle
+
+The 201 response returns the bearer once. `GET /v0/tokens` lists the subject's
+active tokens, including dedicated ones. Neither response exposes the forge
+host or numeric user ID.
+The best-effort global audit events `api_token_issued` and `api_token_revoked`
+carry token ID, subject, scopes, actor, actor token ID and request ID. Only
+bound issuance adds `forge_host` and an exact integer `forge_user_id`.
+An append failure logs a warning and leaves the committed change intact.
+
+**The `api_tokens` row is authoritative.** The issuance event cannot establish
+current authority. Later authorization must re-read the row by token UUID.
+`Server.RatificationCredential` requires a device bearer and an active
+`oauth` row with the same ID and account. Both must have exactly
+`["adr:ratify"]`. Provider, subject, host and numeric ID must match across
+the request snapshot, that row and a fresh, independent forge observation
+supplied by the caller. Never source that observation from the request or
+the stored binding. Revocation, missing evidence, a recycled login or a
+changed host invalidates proof. An unavailable lookup returns an error and
+no proof. This prerequisite for #6358 grants no workspace
+membership or scoped write. Existing authenticated-only routes still apply.
+The challenge, ratification, apply and read routes remain inactive. Manual
+ratification and the human plan approval gate are unchanged.
+
+Migration 0141 leaves both binding columns NULL on every existing row.
+A literal scope or scope promotion cannot create proof. To rotate, have the
+owner revoke the old ID with `DELETE /v0/tokens/{token_id}` and run
+`fishhawk token login --provider <github|gitlab> --adr-ratify` for the chosen
+provider. Keep the new ID and provider file path. Replacing a local entry
+does not revoke it on the server. See [inventory and rollback](../../apitoken/README.md#inventory-and-rotation).
+
 ### `POST /v0/tokens` mint ceiling
 
 `handleCreateToken` (#4503) mints for the caller's OWN subject and refuses, in
@@ -1838,9 +1911,11 @@ de-duplicated, request order; `details.ceiling` names the ceiling applied).
   seat) is bounded by its own resolved `Identity.Scopes` (`token_scopes`), so
   an `fho_` token cannot widen its AS grant. A cookie session (`TokenID`
   empty) carries no scope list and no role-to-scope mapping exists, so it is
-  bounded by `Config.OperatorDefaultScopes` (`operator_default_scopes`), the
-  set `POST /v0/tokens/login` mints within for the same humans; an unwired set
-  admits no explicit scope. An empty `scopes` list is a subset of any ceiling.
+  bounded by `Config.OperatorDefaultScopes` (`operator_default_scopes`).
+  Both ceilings exclude `adr:ratify`, even for a bearer holding it or a
+  deployment listing it in defaults (`TestCreateToken_ReservedScope`).
+  An unwired ceiling admits no explicit scope. An empty `scopes` list is a
+  subset of any ceiling.
 - **Run-bound refusal.** bearerAuth resolves an `fhm_` agent token to
   `mcp:run:<run_id>`, and the route has no wrapper, so before #4503 an in-run
   agent could mint itself an untenanted `fhk_` token with operator scopes.
@@ -1855,8 +1930,8 @@ de-duplicated, request order; `details.ceiling` names the ceiling applied).
   caller's account and the minted bearer resolves to that account's view;
   an untenanted caller (operator token, accountless session) mints through
   `Issue`, an untenanted row. A repository failure on the tenanted path is
-  `500 internal_error` with no row. `POST /v0/tokens/login` (`IssueOAuth`)
-  and `fishhawkd token issue` stay untenanted by design; the posture and a
+  `500 internal_error` with no row. Both device login modes and
+  `fishhawkd token issue` stay untenanted by design. The posture and a
   read-only inventory query for pre-existing untenanted rows are in
   [`../apitoken/README.md`](../../apitoken/README.md). Counterfactual vehicles:
   `TestCreateToken_TenantedBearerMintStampsAccount`,
