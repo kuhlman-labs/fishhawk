@@ -11986,6 +11986,8 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
 		 WHERE connamespace='public'::regnamespace AND conrelid<>coalesce(to_regclass('plan_defects'),0)
 		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
+		 AND NOT (conrelid='public.api_tokens'::regclass AND contype='c'
+		          AND conname='api_tokens_forge_identity_check')
 		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_expiry_progress')
 		      OR (contype,conname) NOT IN (('p','receipt_expiry_progress_pkey'),
 		          ('c','receipt_expiry_progress_singleton_true'),('c','receipt_expiry_progress_cursor_null')))
@@ -13194,6 +13196,126 @@ func TestMigrateDown_ReceiptCutoverObservationReversal(t *testing.T) {
 	before.journal = after.journal
 	if after != before {
 		t.Fatalf("0139 down changed the clean 138 prefix: heap=%d guard=%d trigger=%d", after.cutoverOID, after.guardOID, after.triggerOID)
+	}
+	up()
+}
+
+func TestAPITokensForgeIdentityCheck(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	write, read := migrationConn(t, url), migrationConn(t, url)
+	const insert = `INSERT INTO api_tokens
+		(id, subject, token_hash, scopes, auth_method, provider, forge_host, forge_user_id)
+		VALUES ($1, 'github:operator', $2, '{adr:ratify}', 'oauth', 'github', $3, $4)`
+	for _, tc := range []struct {
+		name         string
+		host, userID any
+		valid        bool
+	}{
+		{"unbound", nil, nil, true},
+		{"bound", "github.com", int64(1), true},
+		{"host_only", "github.com", nil, false},
+		{"id_only", nil, 1, false},
+		{"empty_host", "", 1, false},
+		{"whitespace_host", " \t\n\r", 1, false},
+		{"unicode_space_host", "\u00a0\u2003", 1, false},
+		{"zero_id", "github.com", 0, false},
+		{"negative_id", "github.com", -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := uuid.New()
+			_, err := write.Exec(t.Context(), insert, id, tc.name, tc.host, tc.userID)
+			if tc.valid {
+				if err != nil {
+					t.Fatalf("legal pair rejected: %v", err)
+				}
+			} else {
+				var pg *pgconn.PgError
+				if !errors.As(err, &pg) || pg.Code != "23514" || pg.ConstraintName != "api_tokens_forge_identity_check" {
+					t.Errorf("want 23514 api_tokens_forge_identity_check, got %v", err)
+				}
+			}
+			if committed := repositoryValue[bool](t, read, "SELECT EXISTS (SELECT FROM api_tokens WHERE id=$1)", id); committed != tc.valid {
+				t.Errorf("insert committed=%t, want %t", committed, tc.valid)
+			}
+		})
+	}
+}
+
+func TestMigrateDown_APITokensForgeIdentityReversal(t *testing.T) {
+	t.Parallel()
+	url := pgtest.NewURL(t)
+	write, read := migrationConn(t, url), migrationConn(t, url)
+	down := func() {
+		t.Helper()
+		downThrough(t, url, "0141")
+		checkReceiptVersion(t, url, read, 140, false)
+		if repositoryValue[bool](t, read, `SELECT EXISTS (
+			SELECT FROM information_schema.columns WHERE table_schema='public' AND table_name='api_tokens'
+				AND column_name IN ('forge_host','forge_user_id')
+		) OR EXISTS (
+			SELECT FROM pg_constraint WHERE conrelid='public.api_tokens'::regclass AND conname='api_tokens_forge_identity_check'
+		)`) {
+			t.Fatal("0141 columns or constraint survived rollback")
+		}
+	}
+	down()
+	account := uuid.New()
+	repositoryExec(t, write, "INSERT INTO accounts (id, account_key) VALUES ($1, 'tenant')", account)
+	repositoryExec(t, write, `INSERT INTO api_tokens
+		(id, subject, token_hash, scopes, auth_method, provider, revoked_at, account_id) VALUES
+		(gen_random_uuid(), 'active', 'active', '{read:runs}', 'static', NULL, NULL, NULL),
+		(gen_random_uuid(), 'revoked', 'revoked', '{}', 'static', NULL, now(), NULL),
+		(gen_random_uuid(), 'gitlab:old', 'oauth', '{read:runs,read:audit}', 'oauth', 'gitlab', NULL, NULL),
+		(gen_random_uuid(), 'legacy', 'legacy', '{}', NULL, NULL, NULL, NULL),
+		(gen_random_uuid(), 'tenant', 'tenant', '{read:runs}', 'static', NULL, NULL, $1),
+		(gen_random_uuid(), 'github:operator', 'literal', '{adr:ratify}', 'oauth', 'github', NULL, NULL)`, account)
+
+	// Compare every pre-0141 field, including the hash, revocation and account,
+	// without logging token material or depending on JSON object key order.
+	tokens := func() []map[string]any {
+		t.Helper()
+		return repositoryValue[[]map[string]any](t, read, `SELECT jsonb_agg(
+			to_jsonb(t) - 'forge_host' - 'forge_user_id' ORDER BY id) FROM api_tokens t`)
+	}
+	before := tokens()
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, url, "0141")
+		checkReceiptVersion(t, url, read, 141, false)
+		if !repositoryValue[bool](t, read, `SELECT count(*)=2 FROM information_schema.columns
+			WHERE table_schema='public' AND table_name='api_tokens' AND is_nullable='YES' AND column_default IS NULL
+			AND (column_name, data_type) IN (('forge_host','text'), ('forge_user_id','bigint'))`) {
+			t.Fatal("want nullable forge_host text and forge_user_id bigint without defaults")
+		}
+		if n := repositoryValue[int](t, read, `SELECT count(*) FROM api_tokens
+			WHERE forge_host IS NOT NULL OR forge_user_id IS NOT NULL`); n != 0 {
+			t.Fatalf("0141 supplied proof to %d existing tokens", n)
+		}
+		if !reflect.DeepEqual(tokens(), before) {
+			t.Fatal("0141 changed existing token data")
+		}
+	}
+	up()
+	// Issue a separate bound row alongside the legacy literal scope.
+	repositoryExec(t, write, `INSERT INTO api_tokens
+		(id, subject, token_hash, scopes, auth_method, provider, forge_host, forge_user_id)
+		VALUES (gen_random_uuid(), 'github:operator', 'bound', '{adr:ratify}', 'oauth', 'github', 'github.com', 9007199254740993)`)
+	if !repositoryValue[bool](t, read, `SELECT forge_host='github.com' AND forge_user_id=9007199254740993
+		FROM api_tokens WHERE token_hash='bound'`) {
+		t.Fatal("bound token did not retain its exact forge identity")
+	}
+	before = tokens()
+	down()
+	if !reflect.DeepEqual(tokens(), before) {
+		t.Fatal("0141 rollback changed token data outside the forge identity pair")
+	}
+	runID := uuid.New()
+	repositoryExec(t, write, insertRepositoryRun, runID)
+	if !repositoryValue[bool](t, write, `INSERT INTO stages (id, run_id, sequence, stage_type, executor_kind, executor_ref, state)
+		VALUES (gen_random_uuid(), $1, 0, 'plan', 'agent', 'claude-code', 'pending')
+		RETURNING state_entered_at IS NOT NULL`, runID) {
+		t.Fatal("0141 rollback broke the 0140 stage clock")
 	}
 	up()
 }
