@@ -45,8 +45,8 @@ Every command below is rendered from the `cli/internal/cmdinfo` inventory, which
 | `fishhawk plan approve` | `<run-id>` | Approve the plan stage on a run. |
 | `fishhawk plan reject` | `<run-id>` | Reject the plan stage on a run (category-D failure). |
 | `fishhawk plan revise` | `<run-id>` | Force a constrained replan pass. |
-| `fishhawk token login` | — | Log in via the OAuth device flow, or --oauth for the OAuth 2.1 browser flow; mint + store a user-bound token. |
-| `fishhawk token list` | — | List locally stored credentials (per backend URL). |
+| `fishhawk token login` | — | Use device login (add --adr-ratify for a separate adr:ratify credential) or --oauth for the OAuth 2.1 browser flow. |
+| `fishhawk token list` | — | List ordinary local credentials by backend URL. Dedicated ADR credentials are excluded. |
 | `fishhawk deploy status` | `<run-id>` | Show the deploy stage state and the deployment artifact. |
 | `fishhawk deploy approve` | `<run-id>` | Approve the deploy stage's pre-execution gate (needs write:deploy). |
 | `fishhawk deploy reject` | `<run-id>` | Reject the deploy stage's pre-execution gate (category-D failure). |
@@ -116,7 +116,7 @@ Flags: `--backend-url`, `--token`, `--timeout`, `--constraint`, `--force`, `--ou
 
 #### `fishhawk token login`
 
-Flags: `--backend-url`, `--token`, `--timeout`, `--provider`, `--client-id`, `--oauth`, `--oauth-client-id`
+Flags: `--backend-url`, `--token`, `--timeout`, `--provider`, `--client-id`, `--adr-ratify`, `--oauth`, `--oauth-client-id`
 
 #### `fishhawk token list`
 

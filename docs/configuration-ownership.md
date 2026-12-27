@@ -314,12 +314,15 @@ colocated runner host and apply only when the resolved deployment is `local`.
 
 ## Client configuration
 
+The `--adr-ratify` flag has no environment variable and is outside the environment-name counts.
+
 | Name | Reader | Owner | Controls |
 |---|---|---|---|
 | `FISHHAWK_API_TOKEN` | `backend/cmd/fishhawk-mcp/main.go:361`, `runner/cmd/fishhawk-runner/specialistjob.go:203` | Client configuration | bearer credential `fishhawk-mcp` presents, and a runner specialist job's fallback bearer |
 | `FISHHAWK_BACKEND_URL` | `backend/cmd/fishhawk-distill-corpus/main.go:115`, `backend/cmd/fishhawk-mcp/main.go:360`, `cli/cmd/fishhawk/run.go:65` | Client configuration | backend a client talks to |
 | `FISHHAWK_TOKEN` | `backend/cmd/fishhawk-distill-corpus/main.go:116`, `cli/cmd/fishhawk/run.go:68` | Client configuration | bearer credential for `fishhawk-distill-corpus` and the `fishhawk` CLI |
 | `FISHHAWK_OAUTH_CLIENT_ID` | `cli/cmd/fishhawk/token.go:175` | Client configuration | OAuth client id for `fishhawk token login` |
+| `fishhawk token login --adr-ratify` | `cli/cmd/fishhawk/token.go` | Client configuration | Request only `adr:ratify` during device login and store it separately for the selected provider and backend. Off by default. |
 
 ## Secret
 

@@ -1941,7 +1941,7 @@ func TestCustomUsageCommandsArePinned(t *testing.T) {
 	pinned := map[string][]string{
 		"validate":     {"emit-resolved"},
 		"migrate-spec": {"out", "in-place", "report-only"},
-		"token login":  commonPlus("provider", "client-id", "oauth", "oauth-client-id"),
+		"token login":  commonPlus("provider", "client-id", "adr-ratify", "oauth", "oauth-client-id"),
 		"init":         commonPlus("preset", "shape", "working-dir", "budget-usd", "single-reviewer", "human-gates", "force", "repo", "project-number", "project-owner", "gitlab-project", "skip-mcp-register"),
 	}
 	// Each pinned command names the function that installs its override.

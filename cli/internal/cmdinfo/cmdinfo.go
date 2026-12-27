@@ -107,9 +107,9 @@ func Commands() []Command {
 			Flags: withCommon("constraint", "force", "output", "o")},
 
 		// token
-		{Key: "token login", Synopsis: "Log in via the OAuth device flow, or --oauth for the OAuth 2.1 browser flow; mint + store a user-bound token.", Args: "",
-			Flags: withCommon("provider", "client-id", "oauth", "oauth-client-id")},
-		{Key: "token list", Synopsis: "List locally stored credentials (per backend URL).", Args: "",
+		{Key: "token login", Synopsis: "Use device login (add --adr-ratify for a separate adr:ratify credential) or --oauth for the OAuth 2.1 browser flow.", Args: "",
+			Flags: withCommon("provider", "client-id", "adr-ratify", "oauth", "oauth-client-id")},
+		{Key: "token list", Synopsis: "List ordinary local credentials by backend URL. Dedicated ADR credentials are excluded.", Args: "",
 			Flags: []string{}},
 
 		// deploy

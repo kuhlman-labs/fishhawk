@@ -79,9 +79,9 @@ func TestTokenLoginListsBothLoginPaths(t *testing.T) {
 	for _, f := range flags {
 		have[f] = true
 	}
-	for _, want := range []string{"provider", "client-id", "oauth", "oauth-client-id"} {
+	for _, want := range []string{"provider", "client-id", "adr-ratify", "oauth", "oauth-client-id"} {
 		if !have[want] {
-			t.Errorf("token login omits flag %q", want)
+			t.Errorf("token login omits flag %q (check cli/README.md, docs/configuration-ownership.md and regenerate the CLI reference)", want)
 		}
 	}
 }
