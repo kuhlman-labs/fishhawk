@@ -7387,6 +7387,89 @@ else
   fail "HG4 cmd_up passes --default-host-group-limit as a flag; a reverted fishhawkd would refuse the unknown flag"
 fi
 
+# WU. The Web UI on fishhawkd's port (#6531): the real _wire_web_ui against a
+# fixture repo with a fake pnpm that logs its argv and, on `build`, writes dist/.
+_wu_new() {
+  wu_dir="$(mktemp -d "${TMPDIR:-/tmp}/fishhawk-wu.XXXXXX")"
+  wu_log="${wu_dir}/pnpm.log"
+  mkdir -p "${wu_dir}/repo/frontend/node_modules" "${wu_dir}/bin"
+  print '{}' > "${wu_dir}/repo/frontend/package.json"
+  print -l dist node_modules > "${wu_dir}/repo/.gitignore"
+  git -C "${wu_dir}/repo" init -q
+  git -C "${wu_dir}/repo" add -A
+  git -C "${wu_dir}/repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm x
+  cat > "${wu_dir}/bin/pnpm" <<'FAKE'
+#!/bin/sh
+echo "$*" >> "$WU_LOG"
+if [ "$1" = "${WU_FAIL:-none}" ]; then echo "boom: $1"; exit 3; fi
+if [ "$1" = build ]; then mkdir -p dist && echo built > dist/index.html; fi
+exit 0
+FAKE
+  chmod +x "${wu_dir}/bin/pnpm"
+}
+_wu_run() {   # [VAR=value ...] -> wu_rc wu_out ; last line is dir=<FISHHAWKD_WEB_DIR>
+  : > "$wu_log"
+  wu_out="$(
+    setopt errexit
+    unset FISHHAWKD_WEB_DIR FISHHAWK_DEV_WEB_UI WU_FAIL
+    export WU_LOG="$wu_log" PATH="${wu_dir}/bin:${PATH}"
+    local kv
+    for kv in "$@"; do export "$kv"; done
+    REPO_ROOT="${wu_dir}/repo"
+    _wire_web_ui 2>&1
+    print -r -- "dir=${FISHHAWKD_WEB_DIR:-}"
+  )"
+  wu_rc=$?
+}
+_wu_new
+wu_dist="${wu_dir}/repo/frontend/dist"
+
+_wu_run
+if (( wu_rc == 0 )) && [[ "$(<"$wu_log")" == $'install --frozen-lockfile --ignore-scripts\nbuild' && "$wu_out" == *"dir=${wu_dist}" ]]; then
+  pass "WU1 the first up installs without lifecycle scripts, builds, and exports FISHHAWKD_WEB_DIR"
+else
+  fail "WU1 (rc=${wu_rc} log=$(<"$wu_log") out=${wu_out})"
+fi
+
+_wu_run
+if (( wu_rc == 0 )) && [[ ! -s "$wu_log" && "$wu_out" == *"up to date"* && "$wu_out" == *"dir=${wu_dist}" ]]; then
+  pass "WU2 an unchanged frontend is served without a rebuild"
+else
+  fail "WU2 (rc=${wu_rc} log=$(<"$wu_log") out=${wu_out})"
+fi
+
+print '{"a":1}' > "${wu_dir}/repo/frontend/package.json"
+_wu_run WU_FAIL=build
+if (( wu_rc == 0 )) && [[ "$wu_out" == *"pnpm build failed (exit 3)"*"boom: build"*"serving the previous build"*"dir=${wu_dist}" ]]; then
+  pass "WU3 a failed build warns, serves the previous build, and never fails up"
+else
+  fail "WU3 (rc=${wu_rc} out=${wu_out})"
+fi
+
+rm -rf "$wu_dist"
+_wu_run WU_FAIL=install
+if (( wu_rc == 0 )) && [[ "$wu_out" == *"pnpm install failed (exit 3)"* && "$wu_out" == *"dir=" ]] && ! grep -q '^build' "$wu_log"; then
+  pass "WU4 with no build to serve, a failed install warns and leaves FISHHAWKD_WEB_DIR unset"
+else
+  fail "WU4 (rc=${wu_rc} log=$(<"$wu_log") out=${wu_out})"
+fi
+
+_wu_run FISHHAWKD_WEB_DIR=/srv/ui
+wu_a="$wu_out"; wu_a_calls="$(<"$wu_log")"
+_wu_run FISHHAWK_DEV_WEB_UI=0
+if [[ "$wu_a" == *"dir=/srv/ui" && -z "$wu_a_calls" && "$wu_out" == "dir=" && ! -s "$wu_log" ]]; then
+  pass "WU5 an operator FISHHAWKD_WEB_DIR wins, and FISHHAWK_DEV_WEB_UI=0 turns the step off; neither builds"
+else
+  fail "WU5 (operator=${wu_a} calls=${wu_a_calls} off=${wu_out})"
+fi
+rm -rf "$wu_dir"
+
+if typeset -f cmd_up | grep_q '_wire_web_ui' && ! typeset -f cmd_up | grep_q -- '--web-dir'; then
+  pass "WU6 cmd_up wires the web ui, as an env var and never a flag"
+else
+  fail "WU6 cmd_up should call _wire_web_ui and never pass --web-dir"
+fi
+
 # ---------------------------------------------------------------------------
 # Live-run guard for reload / post-merge (E68.7 / #2897)
 # ---------------------------------------------------------------------------
