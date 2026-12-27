@@ -12,10 +12,15 @@ import type {
   RepoDelegation,
 } from './captain';
 import type {
+  CaptainRequest,
+  CaptainRequestAnswer,
+  CaptainRequestCloseReason,
+  CaptainRequestList,
   AcceptanceArbitrationRequest,
   AcceptanceArbitrationResult,
   ApiError,
   ApprovalRequest,
+  ApprovalResult,
   Artifact,
   AttentionList,
   AuditEntry,
@@ -30,7 +35,6 @@ import type {
   DeferredConcernResult,
   GateView,
   GateViewStageKind,
-  HealthStatus,
   PaginatedList,
   RejectedWaiveProposal,
   RejectWaiveProposalRequest,
@@ -41,8 +45,10 @@ import type {
   Run,
   ScopeAmendment,
   ScopeAmendmentDecisionRequest,
+  ScopeCompletenessDecision,
   Stage,
   WaivedConcern,
+  WorkList,
 } from './types';
 
 /*
@@ -128,6 +134,21 @@ function captainVerb(
   });
 }
 
+/** Answers and dismissals are marked as confirmed by a person in the Web UI (ADR-159 D3). */
+function closeCaptainRequest(
+  repository: string,
+  id: string,
+  verb: 'answer' | 'dismiss',
+  body: CaptainRequestAnswer | { reason: CaptainRequestCloseReason; note: string },
+): Promise<CaptainRequest> {
+  const q = new URLSearchParams({ repository });
+  return request(`/v0/captain-requests/${encodeURIComponent(id)}/${verb}?${q}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Fishhawk-Confirmation': 'web_ui' },
+    body: JSON.stringify(body),
+  });
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   // Auto-attach the CSRF token on state-changing methods. The
   // backend's csrf middleware (E4.6) requires X-CSRF-Token to match
@@ -152,14 +173,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!res.ok) {
-    let body: ApiError | null = null;
-    try {
-      body = (await res.json()) as ApiError;
-    } catch {
-      // Non-JSON error body (e.g., plain text from a proxy). Fine.
-    }
-    const msg = body?.message ?? body?.error ?? `request failed: ${res.status}`;
-    throw new ApiClientError(res.status, body, msg);
+    throw await responseError(res);
   }
 
   if (res.status === 204) {
@@ -169,23 +183,98 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 /*
- * Shared non-2xx → ApiClientError conversion for the header-reading
- * export fetches, which cannot go through `request` (it discards the
- * Response). Mirrors `request`'s envelope parsing so a 403 still carries
- * the parsed `details.required_scope` the Record tab's re-auth panel names.
+ * The server nests the error, as `{"error":{"code","message","details"}}`
+ * (errorEnvelope in backend/internal/server/errors.go), and callers read the
+ * flat ApiError. A flat body passes through unchanged.
  */
-async function exportError(res: Response): Promise<ApiClientError> {
+function readApiError(body: unknown): ApiError | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const { error } = body as { error?: unknown };
+  if (typeof error !== 'object' || error === null) return body as ApiError;
+  const { code, message, details } = error as {
+    code?: string;
+    message?: string;
+    details?: Record<string, unknown>;
+  };
+  return { error: code ?? '', message, details };
+}
+
+/** Turns any answer that isn't 2xx into an ApiClientError. */
+async function responseError(res: Response): Promise<ApiClientError> {
   let body: ApiError | null = null;
   try {
-    body = (await res.json()) as ApiError;
+    body = readApiError(await res.json());
   } catch {
-    // Non-JSON error body (e.g. plain text from a proxy). Fine.
+    // Not JSON, such as plain text from a proxy.
   }
-  const msg = body?.message ?? body?.error ?? `request failed: ${res.status}`;
+  const msg = body?.message || body?.error || `request failed: ${res.status}`;
   return new ApiClientError(res.status, body, msg);
 }
 
+/** Which runs an export covers. `from` and `to` bound when a run was created. */
+export interface ExportSelection {
+  repo?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+const EXPORT_PATHS = {
+  record: '/v0/audit/export',
+  spreadsheet: '/v0/audit/export.csv',
+  report: '/v0/reports/agent-changes.md',
+  'report-data': '/v0/reports/agent-changes',
+} as const;
+
+export type ExportKind = keyof typeof EXPORT_PATHS;
+
+async function exportFetch(path: string, selection: ExportSelection, accept: string) {
+  const q = new URLSearchParams();
+  for (const key of ['repo', 'from', 'to', 'limit', 'cursor'] as const) {
+    const value = selection[key];
+    if (value !== undefined && value !== '') q.set(key, String(value));
+  }
+  const qs = q.toString();
+  const res = await fetch(`${path}${qs ? `?${qs}` : ''}`, {
+    credentials: 'include',
+    headers: { Accept: accept },
+  });
+  if (!res.ok) throw await responseError(res);
+  return res;
+}
+
 export const api = {
+  /** Open requests, most blocking first. */
+  listCaptainRequests(params?: { limit?: number }): Promise<CaptainRequestList> {
+    return request(`/v0/captain-requests${params?.limit ? `?limit=${params.limit}` : ''}`);
+  },
+
+  getCaptainRequest(repository: string, id: string): Promise<CaptainRequest> {
+    const q = new URLSearchParams({ repository });
+    return request(`/v0/captain-requests/${encodeURIComponent(id)}?${q}`);
+  },
+
+  answerCaptainRequest(
+    repository: string,
+    id: string,
+    answer: CaptainRequestAnswer,
+  ): Promise<CaptainRequest> {
+    return closeCaptainRequest(repository, id, 'answer', answer);
+  },
+
+  dismissCaptainRequest(
+    repository: string,
+    id: string,
+    body: { reason: CaptainRequestCloseReason; note: string },
+  ): Promise<CaptainRequest> {
+    return closeCaptainRequest(repository, id, 'dismiss', body);
+  },
+
+  signOut(): Promise<void> {
+    return request('/v0/auth/logout', { method: 'POST' });
+  },
+
   listRuns(params?: {
     limit?: number;
     cursor?: string;
@@ -203,6 +292,10 @@ export const api = {
     if (params?.triggerRef) q.set('trigger_ref', params.triggerRef);
     const qs = q.toString();
     return request(`/v0/runs${qs ? `?${qs}` : ''}`);
+  },
+
+  listWork(params?: { limit?: number }): Promise<WorkList> {
+    return request(`/v0/work${params?.limit ? `?limit=${params.limit}` : ''}`);
   },
 
   getRun(runId: string): Promise<Run> {
@@ -225,17 +318,11 @@ export const api = {
     return request(`/v0/artifacts/${encodeURIComponent(artifactId)}`);
   },
 
-  submitApproval(stageId: string, body: ApprovalRequest): Promise<Stage> {
+  submitApproval(stageId: string, body: ApprovalRequest): Promise<ApprovalResult> {
     return request(`/v0/stages/${encodeURIComponent(stageId)}/approvals`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    });
-  },
-
-  retryStage(stageId: string): Promise<Stage> {
-    return request(`/v0/stages/${encodeURIComponent(stageId)}/retry`, {
-      method: 'POST',
     });
   },
 
@@ -368,21 +455,14 @@ export const api = {
       headers: { Accept: 'application/x-ndjson' },
     });
     if (!res.ok) {
-      let body: ApiError | null = null;
-      try {
-        body = (await res.json()) as ApiError;
-      } catch {
-        // Non-JSON error body. Fine.
-      }
-      const msg = body?.message ?? body?.error ?? `request failed: ${res.status}`;
-      throw new ApiClientError(res.status, body, msg);
+      throw await responseError(res);
     }
     return res;
   },
 
   /**
    * One page of the compliance export (Export v1, ADR-054 / #1604), for
-   * the repo Record tab's chain-verification badge.
+   * the record's browser check (src/record/integrity-check.tsx).
    *
    * Bypasses `request` because partiality and continuation ride RESPONSE
    * HEADERS (X-Fishhawk-Export-Complete / X-Fishhawk-Export-Next-Cursor)
@@ -393,17 +473,11 @@ export const api = {
    * than silently claiming a whole-corpus verification.
    */
   async getAuditExportPage(params: {
-    repo: string;
+    repo?: string;
     limit?: number;
+    cursor?: string;
   }): Promise<{ data: AuditExport; complete: boolean; nextCursor: string | null }> {
-    const q = new URLSearchParams();
-    q.set('repo', params.repo);
-    if (params.limit !== undefined) q.set('limit', String(params.limit));
-    const res = await fetch(`/v0/audit/export?${q.toString()}`, {
-      credentials: 'include',
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) throw await exportError(res);
+    const res = await exportFetch('/v0/audit/export', params, 'application/json');
     return {
       data: (await res.json()) as AuditExport,
       complete: res.headers.get('X-Fishhawk-Export-Complete') === 'true',
@@ -412,18 +486,14 @@ export const api = {
   },
 
   /**
-   * The same export page as a RAW Response, so the caller can read both
-   * the body bytes (for a Blob download) and Content-Disposition.
+   * One part of an export or report as a RAW Response, so the caller can read
+   * the body bytes, Content-Disposition and the two continuation headers. All
+   * four endpoints select runs the same way (resolveExportPage in
+   * backend/internal/server/audit_export.go).
    */
-  async getAuditExportDownload(params: { repo: string }): Promise<Response> {
-    const q = new URLSearchParams();
-    q.set('repo', params.repo);
-    const res = await fetch(`/v0/audit/export?${q.toString()}`, {
-      credentials: 'include',
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) throw await exportError(res);
-    return res;
+  async getAuditExportDownload(params: ExportSelection & { kind?: ExportKind }): Promise<Response> {
+    const { kind = 'record', ...selection } = params;
+    return exportFetch(EXPORT_PATHS[kind], selection, '*/*');
   },
 
   /**
@@ -464,10 +534,6 @@ export const api = {
     if (params?.state) q.set('state', params.state);
     const qs = q.toString();
     return request(`/v0/campaigns${qs ? `?${qs}` : ''}`);
-  },
-
-  getCampaign(campaignId: string): Promise<Campaign> {
-    return request(`/v0/campaigns/${encodeURIComponent(campaignId)}`);
   },
 
   /**
@@ -519,11 +585,6 @@ export const api = {
     return request(repoDashPath(owner, name, 'posture'));
   },
 
-  /** GET /healthz — carries the embedded schema-hash map the posture panel reads. */
-  getHealth(): Promise<HealthStatus> {
-    return request('/healthz');
-  },
-
   /*
    * Human-decision write surfaces for the attention queue (E40.2 / #1717).
    * Each is a thin POST in the same style as submitApproval: CSRF
@@ -544,6 +605,25 @@ export const api = {
         body: JSON.stringify(body),
       },
     );
+  },
+
+  answerClarification(
+    stageId: string,
+    body: { answers: { id: string; answer: string }[] },
+  ): Promise<Stage> {
+    return request(`/v0/stages/${encodeURIComponent(stageId)}/clarification`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  },
+
+  decideScopeCompleteness(runId: string, body: ScopeCompletenessDecision): Promise<unknown> {
+    return request(`/v0/runs/${encodeURIComponent(runId)}/scope-completeness/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
   },
 
   waiveConcern(concernId: string, body: ConcernWaiveRequest): Promise<WaivedConcern> {

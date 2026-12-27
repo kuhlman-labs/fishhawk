@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  eventLines,
-  findManifest,
-  findTrailer,
-  parseBundle,
-  type BundleLine,
-} from './transcript-bundle';
+import { eventLines, findManifest, parseBundle, type BundleLine } from './transcript-bundle';
 
 function streamOf(text: string): ReadableStream<Uint8Array> {
   const bytes = new TextEncoder().encode(text);
@@ -85,7 +79,7 @@ describe('parseBundle', () => {
   });
 });
 
-describe('findManifest / findTrailer / eventLines', () => {
+describe('findManifest / eventLines', () => {
   const lines: BundleLine[] = [
     { seq: 1, ts: 't', kind: 'manifest', data: { agent: 'claude-code' } },
     { seq: 2, ts: 't', kind: 'assistant', data: {} },
@@ -95,10 +89,6 @@ describe('findManifest / findTrailer / eventLines', () => {
 
   it('finds the manifest', () => {
     expect(findManifest(lines)?.agent).toBe('claude-code');
-  });
-
-  it('finds the trailer (walking from the end)', () => {
-    expect(findTrailer(lines)?.event_count).toBe(2);
   });
 
   it('eventLines excludes manifest and trailer', () => {

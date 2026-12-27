@@ -76,4 +76,31 @@ describe('Login', () => {
     expect(screen.getByText('home')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /continue with github/i })).not.toBeInTheDocument();
   });
+
+  it('says the page someone was opening comes back', () => {
+    renderPage('unauthenticated', '/login?next=%2Fruns');
+    expect(screen.getByText(/the page you were opening comes back/)).toBeInTheDocument();
+  });
+
+  it('goes straight to that page when already signed in', () => {
+    renderPage('authenticated', '/login?next=%2Fruns');
+    expect(screen.getByText('runs page')).toBeInTheDocument();
+  });
+
+  it.each(['//evil.example', '/\\evil.example', 'https://evil.example', '/\t/evil.example'])(
+    'drops the unsafe address %j',
+    (next) => {
+      renderPage('unauthenticated', `/login?next=${encodeURIComponent(next)}`);
+      expect(screen.getByRole('link', { name: 'Continue with GitHub' })).toHaveAttribute(
+        'href',
+        '/v0/auth/github/login',
+      );
+      expect(screen.queryByText(/comes back/)).toBeNull();
+    },
+  );
+
+  it('goes home instead of to an unsafe address when already signed in', () => {
+    renderPage('authenticated', '/login?next=%2F%2Fevil.example');
+    expect(screen.getByText('home')).toBeInTheDocument();
+  });
 });

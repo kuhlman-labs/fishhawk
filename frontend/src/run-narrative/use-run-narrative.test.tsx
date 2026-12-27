@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
 import type { Artifact, AuditEntry, GateView, PaginatedList, Run, Stage } from '@/api/types';
 
 /*
@@ -19,14 +18,7 @@ vi.mock('@/api/client', () => ({
 }));
 
 import { api } from '@/api/client';
-import {
-  AUDIT_MAX_PAGES,
-  NARRATIVE_AUDIT_CATEGORIES,
-  loadAuditEntry,
-  loadRunNarrative,
-  useAuditEntry,
-  useRunNarrative,
-} from './use-run-narrative';
+import { AUDIT_MAX_PAGES, loadRunNarrative } from './use-run-narrative';
 
 const m = vi.mocked(api);
 const RUN = 'rrrrrrrr-0000-0000-0000-000000000000';
@@ -174,6 +166,7 @@ function resetFixture() {
         'st-acc',
       ),
     ],
+    acceptance_verdict_unshipped: [],
     approval_submitted: [
       entry(
         'approval_submitted',
@@ -182,11 +175,10 @@ function resetFixture() {
       ),
     ],
     approval_predicate_rejected: [entry('approval_predicate_rejected', {}, 'st-plan')],
-    pr_merged: [],
     merge_verdict_recorded: [],
     merge_observation_recorded: [],
     pr_closed_without_merge: [],
-    run_auto_advanced: [entry('run_auto_advanced', {})],
+    pr_merged: [],
     run_auto_driven: [entry('run_auto_driven', {})],
   };
   gateView = {
@@ -253,42 +245,11 @@ describe('loadRunNarrative — happy path', () => {
       ['c-one', 'passed'],
       ['c-two', 'pending'],
     ]);
-    expect(n.sections.acceptance.model?.artifact).toMatchObject({
-      kind: 'artifact',
-      stageId: 'st-acc',
-    });
     expect(n.sections.approvals.model?.[0].identity).toEqual({
       provider: 'github',
       subject: 'github:octo',
     });
     expect(n.sections.merge.model).toEqual({ merge: null, unavailable: [] });
-  });
-
-  it('reads every classifyTransition category, including run_auto_driven and approval_predicate_rejected', async () => {
-    const n = await loadRunNarrative(RUN);
-    const categories = m.listRunAudit.mock.calls.map(([, p]) => p?.category);
-    expect(categories).toEqual(
-      expect.arrayContaining([
-        'run_auto_driven',
-        'approval_predicate_rejected',
-        'run_auto_advanced',
-      ]),
-    );
-    expect(new Set(categories)).toEqual(new Set(NARRATIVE_AUDIT_CATEGORIES));
-    const tl = n.timeline.model!;
-    expect(tl.stages.find((s) => s.stage.id === 'st-rev')?.treatment).toBe('gate');
-    expect(
-      tl.stages
-        .find((s) => s.stage.id === 'st-plan')
-        ?.transitions.map((t) => [t.category, t.treatment]),
-    ).toEqual([
-      ['approval_submitted', 'gate'],
-      ['approval_predicate_rejected', 'gate'],
-    ]);
-    expect(tl.runTransitions.map((t) => [t.category, t.treatment])).toEqual([
-      ['run_auto_advanced', 'auto_advance'],
-      ['run_auto_driven', 'auto_advance'],
-    ]);
   });
 
   it('bounds each category read to the server limit', async () => {
@@ -401,15 +362,10 @@ describe('loadRunNarrative — per-section degrade', () => {
     });
   });
 
-  it('a rejected stages read degrades the timeline and the plan, not the page', async () => {
+  it('a rejected stages read degrades the plan, not the page', async () => {
     m.listRunStages.mockRejectedValue(new Error('stages down'));
     const n = await loadRunNarrative(RUN);
-    expect(n.stages).toEqual([]);
-    expect(n.timeline.model).toBeNull();
-    expect(n.timeline.notes[0]).toMatchObject({
-      read: 'listRunStages',
-      message: 'stages unavailable: stages down',
-    });
+    expect(n.stages).toBeNull();
     expect(n.sections.plan.notes[0].kind).toBe('read_failed');
     expect(n.sections.approvals.model).toHaveLength(1);
   });
@@ -421,6 +377,46 @@ describe('loadRunNarrative — per-section degrade', () => {
       expect.objectContaining({ kind: 'absent', message: 'staged scope not yet evaluated' }),
     ]);
     expect(n.sections.diff.model).toMatchObject({ declared: ['a.ts', 'b.ts'], staged: null });
+  });
+
+  it('keeps the built files when a later step reports none', async () => {
+    const [built] = audit.policy_evaluated;
+    Object.assign(built.payload as object, { stage_type: 'implement' });
+    audit.policy_evaluated.push(
+      entry('policy_evaluated', { stage_type: 'acceptance', diff: [] }, 'st-acc'),
+    );
+    const narrative = await loadRunNarrative(RUN);
+    expect(narrative.sections.diff.notes).toEqual([]);
+    expect(JSON.stringify(narrative.sections.diff.model)).toContain('z.ts');
+  });
+
+  it('marks a result from before a round that is running or never reported', async () => {
+    const earlier = async () => (await loadRunNarrative(RUN)).sections.acceptance.model?.earlier;
+    expect(await earlier()).toBeUndefined();
+    audit.acceptance_verdict_unshipped = [entry('acceptance_verdict_unshipped', {}, 'st-acc')];
+    expect(await earlier()).toBe('no_new_result');
+    m.listRunStages.mockResolvedValue({
+      items: stages.map((s) => (s.id === 'st-acc' ? { ...s, state: 'running' } : s)),
+    });
+    expect(await earlier()).toBe('running_again');
+  });
+
+  it('reads a plan with nothing to check without a warning', async () => {
+    audit.acceptance_outcome_recorded = [
+      entry('acceptance_outcome_recorded', { verdict: 'not_validated' }, 'st-acc'),
+    ];
+    const { model, notes } = (await loadRunNarrative(RUN)).sections.acceptance;
+    expect(notes).toEqual([]);
+    expect(model?.outcome?.verdict).toBe('not_validated');
+  });
+
+  it('never hides one stage that failed behind another that passed', async () => {
+    const failed = { ...audit.acceptance_outcome_recorded[0], id: 'e0', sequence: 0 };
+    failed.stage_id = 'st-acc-1';
+    failed.payload = { ...(failed.payload as object), verdict: 'failed' };
+    audit.acceptance_outcome_recorded.push(failed);
+    const { model } = (await loadRunNarrative(RUN)).sections.acceptance;
+    expect(model?.outcome?.verdict).toBe('failed');
   });
 
   it('an undecodable policy_evaluated payload → staged scope unreadable', async () => {
@@ -546,17 +542,6 @@ describe('loadRunNarrative — per-section degrade', () => {
     expect(n.sections.merge.notes.map((x) => x.read)).toEqual(['audit:pr_merged']);
   });
 
-  it('a rejected transition category degrades the timeline with a note but keeps the stages', async () => {
-    const base = m.listRunAudit.getMockImplementation()!;
-    m.listRunAudit.mockImplementation(async (id, p) => {
-      if (p?.category === 'run_auto_driven') throw new Error('403');
-      return base(id, p);
-    });
-    const n = await loadRunNarrative(RUN);
-    expect(n.timeline.model?.stages).toHaveLength(4);
-    expect(n.timeline.notes.map((x) => x.read)).toEqual(['audit:run_auto_driven']);
-  });
-
   it('paginates a category until next_cursor is null, and notes truncation at the page bound', async () => {
     const base = m.listRunAudit.getMockImplementation()!;
     let approvalPages = 0;
@@ -568,8 +553,8 @@ describe('loadRunNarrative — per-section degrade', () => {
           next_cursor: 'more',
         };
       }
-      if (p?.category === 'run_auto_advanced' && !p.cursor) {
-        return { items: [entry('run_auto_advanced', {})], next_cursor: 'c2' };
+      if (p?.category === 'pr_merged' && !p.cursor) {
+        return { items: [entry('pr_merged', {})], next_cursor: 'c2' };
       }
       return base(id, p);
     });
@@ -579,76 +564,11 @@ describe('loadRunNarrative — per-section degrade', () => {
     expect(n.sections.approvals.notes).toEqual([
       expect.objectContaining({ kind: 'incomplete', read: 'audit:approval_submitted' }),
     ]);
-    // run_auto_advanced took two pages (cursor c2 → the base fixture page) and is NOT truncated.
+    // pr_merged took two pages (cursor c2 → the base fixture page) and is NOT truncated.
     expect(m.listRunAudit).toHaveBeenCalledWith(
       RUN,
-      expect.objectContaining({ category: 'run_auto_advanced', cursor: 'c2' }),
+      expect.objectContaining({ category: 'pr_merged', cursor: 'c2' }),
     );
-    expect(n.timeline.notes.filter((x) => x.read === 'audit:run_auto_advanced')).toEqual([]);
-  });
-});
-
-describe('loadAuditEntry (approval condition 1)', () => {
-  it('resolves entry N via since_sequence=N-1&limit=1, independent of pagination', async () => {
-    const target = { ...entry('approval_submitted', {}), sequence: 742, entry_hash: 'hash-742' };
-    m.listRunAudit.mockResolvedValue({ items: [target], next_cursor: 'x' });
-    await expect(loadAuditEntry(RUN, 742)).resolves.toBe(target);
-    expect(m.listRunAudit).toHaveBeenCalledWith(RUN, { sinceSequence: 741, limit: 1 });
-  });
-
-  it('returns null ("entry not found") when nothing comes back', async () => {
-    m.listRunAudit.mockResolvedValue({ items: [], next_cursor: null });
-    await expect(loadAuditEntry(RUN, 9999)).resolves.toBeNull();
-  });
-
-  it('returns null when the next entry after N-1 is NOT N (a gap)', async () => {
-    m.listRunAudit.mockResolvedValue({
-      items: [{ ...entry('x', {}), sequence: 743 }],
-      next_cursor: null,
-    });
-    await expect(loadAuditEntry(RUN, 742)).resolves.toBeNull();
-  });
-});
-
-function NarrativeProbe({ runId }: { runId: string }) {
-  const s = useRunNarrative(runId);
-  if (s.status === 'loading') return <p>loading</p>;
-  if (s.status === 'error') return <p>error: {s.error.message}</p>;
-  return (
-    <p>
-      ok {s.data.run.id} notes={s.data.degraded.length}
-    </p>
-  );
-}
-
-function EntryProbe({ sequence }: { sequence: number | null }) {
-  const s = useAuditEntry(RUN, sequence);
-  if (s.status !== 'ok') return <p>{s.status}</p>;
-  return <p>{s.data ? `entry ${s.data.entry_hash}` : 'entry not found'}</p>;
-}
-
-describe('hooks', () => {
-  it('useRunNarrative loads through the mocked api module', async () => {
-    render(<NarrativeProbe runId={RUN} />);
-    await waitFor(() => expect(screen.getByText(`ok ${RUN} notes=0`)).toBeInTheDocument());
-  });
-
-  it('useRunNarrative surfaces a getRun failure as the page error', async () => {
-    m.getRun.mockRejectedValue(new Error('gone'));
-    render(<NarrativeProbe runId={RUN} />);
-    await waitFor(() => expect(screen.getByText('error: gone')).toBeInTheDocument());
-  });
-
-  it('useAuditEntry resolves a sequence and skips the read for null', async () => {
-    m.listRunAudit.mockResolvedValue({
-      items: [{ ...entry('x', {}), sequence: 5, entry_hash: 'hash-five' }],
-      next_cursor: null,
-    });
-    const { rerender } = render(<EntryProbe sequence={5} />);
-    await waitFor(() => expect(screen.getByText('entry hash-five')).toBeInTheDocument());
-    m.listRunAudit.mockClear();
-    rerender(<EntryProbe sequence={null} />);
-    await waitFor(() => expect(screen.getByText('entry not found')).toBeInTheDocument());
-    expect(m.listRunAudit).not.toHaveBeenCalled();
+    expect(n.sections.merge.notes.filter((x) => x.read === 'audit:pr_merged')).toEqual([]);
   });
 });

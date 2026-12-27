@@ -1,73 +1,71 @@
-import { NavLink, Outlet, useNavigate } from 'react-router';
-import { Inbox, ListChecks, LogOut, Network, ScrollText } from 'lucide-react';
-import { cn } from '@/lib/cn';
-import { Button } from '@/components/ui/button';
+import { Link, NavLink, Outlet } from 'react-router';
 import { useAuth } from '@/auth/use-auth';
+import { ThemePicker } from '@/components/theme-picker';
+import { STILL_SIGNED_IN, useSignOut } from '@/auth/use-sign-out';
+import { Button } from '@/components/ui/button';
 
-const navItems = [
-  // The attention queue is the index route (E40.1 / #1713). It is not
-  // active on /runs etc.: NavLink matches on a segment boundary, and every
-  // entry below also sets `end`.
-  { to: '/', label: 'Needs You', icon: Inbox },
-  { to: '/runs', label: 'Runs', icon: ListChecks },
-  { to: '/campaigns', label: 'Campaigns', icon: Network },
-  { to: '/audit', label: 'Audit', icon: ScrollText },
+const FOCUS =
+  'focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-ink rounded-sm';
+
+const NAV = [
+  { to: '/', label: 'Now', end: true },
+  { to: '/record', label: 'Record', end: false },
+  { to: '/repos', label: 'Repositories', end: false },
 ];
 
 export function Root() {
-  const { user, signOut } = useAuth();
-  const navigate = useNavigate();
+  const { user } = useAuth();
 
-  async function handleSignOut() {
-    await signOut();
-    navigate('/login', { replace: true });
-  }
+  const { leave, failed } = useSignOut();
 
   return (
-    <div className="grid min-h-full grid-cols-[14rem_1fr]">
-      <aside className="flex flex-col border-r border-neutral-200 bg-neutral-100 px-3 py-4 dark:border-neutral-800 dark:bg-neutral-900">
-        <div className="px-2 pb-4 font-mono text-sm font-semibold tracking-tight">fishhawk</div>
-        <nav className="flex flex-col gap-1">
-          {navItems.map(({ to, label, icon: Icon }) => (
+    <div className="bg-page text-body text-ink min-h-full font-sans">
+      <a
+        href="#content"
+        className="focus:bg-page sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:p-3"
+      >
+        Skip to content
+      </a>
+      <header className="flex flex-wrap items-center gap-x-6 px-4 sm:px-10">
+        <Link to="/" className={`${FOCUS} inline-flex min-h-16 items-center font-semibold`}>
+          fishhawk
+        </Link>
+        <nav aria-label="Main" className="order-last flex gap-x-6 sm:order-none">
+          {NAV.map(({ to, label, end }) => (
             <NavLink
               key={to}
               to={to}
-              end
+              end={end}
               className={({ isActive }) =>
-                cn(
-                  'flex items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors',
-                  isActive
-                    ? 'bg-neutral-200 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-50'
-                    : 'text-neutral-700 hover:bg-neutral-200 dark:text-neutral-300 dark:hover:bg-neutral-800',
-                )
+                `${FOCUS} inline-flex min-h-11 items-center underline-offset-8 ${
+                  isActive ? 'font-medium underline' : 'text-muted hover:text-ink'
+                }`
               }
             >
-              <Icon className="size-4" aria-hidden />
-              <span>{label}</span>
+              {label}
             </NavLink>
           ))}
         </nav>
-        <div className="mt-auto space-y-2 border-t border-neutral-200 pt-3 dark:border-neutral-800">
-          {user && (
-            <div className="px-2 text-xs text-neutral-600 dark:text-neutral-400">
-              <div className="truncate font-medium text-neutral-800 dark:text-neutral-200">
+        <details className="relative ml-auto">
+          <summary className={`${FOCUS} text-muted flex min-h-11 cursor-pointer items-center`}>
+            Account
+          </summary>
+          <div className="border-control bg-page absolute right-0 z-10 w-64 space-y-3 rounded-lg border p-4 shadow-lg">
+            {user && (
+              <p className="break-words">
                 {user.name || user.github_login}
-              </div>
-              <div className="truncate">@{user.github_login}</div>
-            </div>
-          )}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="w-full justify-start"
-            onClick={handleSignOut}
-          >
-            <LogOut className="size-4" aria-hidden />
-            <span>Sign out</span>
-          </Button>
-        </div>
-      </aside>
-      <main className="px-8 py-6">
+                <span className="text-small text-muted block">@{user.github_login}</span>
+              </p>
+            )}
+            <ThemePicker />
+            <Button variant="secondary" className="w-full" onClick={() => void leave()}>
+              Sign out
+            </Button>
+            {failed && <p role="alert">{STILL_SIGNED_IN}</p>}
+          </div>
+        </details>
+      </header>
+      <main id="content" tabIndex={-1} className="px-4 pt-6 pb-20 outline-none sm:px-10 sm:pt-12">
         <Outlet />
       </main>
     </div>

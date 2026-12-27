@@ -27,7 +27,7 @@ export function RequireAuth({ children }: Props) {
       <div
         role="status"
         aria-live="polite"
-        className="flex min-h-full items-center justify-center text-sm text-neutral-500"
+        className="bg-page text-body text-muted flex min-h-full items-center justify-center font-sans"
       >
         Checking session…
       </div>

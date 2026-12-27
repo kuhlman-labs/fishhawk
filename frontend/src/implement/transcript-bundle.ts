@@ -122,17 +122,6 @@ export function findManifest(lines: BundleLine[]): ManifestData | null {
   return null;
 }
 
-/** Picks the trailer line. Same fallthrough behaviour as findManifest. */
-export function findTrailer(lines: BundleLine[]): TrailerData | null {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (line.kind === 'trailer' && line.data && typeof line.data === 'object') {
-      return line.data as TrailerData;
-    }
-  }
-  return null;
-}
-
 /**
  * Returns the lines that aren't manifest / trailer / blank — the
  * actual agent events the transcript renders.
