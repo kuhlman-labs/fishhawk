@@ -32,6 +32,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/campaign"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concurrency"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/configsource"
@@ -759,6 +760,10 @@ type Config struct {
 	// in-Fishhawk gates still work without it.
 	ExternalURL string
 
+	// WebDir holds the built Web UI. When set, the server answers page
+	// addresses the API doesn't own with it (webui.go). Empty serves the API only.
+	WebDir string
+
 	// RoleResolver expands `@org/team` references in the workflow
 	// spec to a GitHub-login allowlist and decides whether an
 	// approver subject is authorized for a gate. Wired by the
@@ -1339,6 +1344,12 @@ type Config struct {
 	// retires within one SweepInterval. Wired in serve.go from the one
 	// captainrequest.Evaluator. See captain_request_hooks.go.
 	CaptainRequestRetirer MergeEvidenceRetirer
+	// CaptainRequestDesk serves the six ADR-159 captain-request routes
+	// (#5934, captain_request*.go): raise, list, read, answer, withdraw and
+	// dismiss. nil answers 503 captain_requests_unconfigured on all six.
+	// Wired in serve.go from the ONE captainRequestDesk the evaluator above
+	// shares, so a route-closed request fires the request_closed cascade.
+	CaptainRequestDesk *captainrequest.Desk
 	// ConfigSources is the deprecated-configuration registry (ADR-161 D6,
 	// #5996) the trace ingest reads to synthesize an unreported demand source
 	// for a registered runner field the runner did not report. Nil means
@@ -2199,6 +2210,7 @@ func (s *Server) buildHandler() http.Handler {
 	var h http.Handler = mux
 	h = s.csrf(h)
 	h = s.bearerAuth(s.cfg.APITokenRepo, s.cfg.MCPTokenRepo, s.cfg.AuthRepo)(h)
+	h = s.webUI(h)
 	h = logging(s.cfg.Logger)(h)
 	h = requestID(h)
 	h = recovery(s.cfg.Logger)(h)
@@ -2624,6 +2636,15 @@ type implementRoundState struct {
 	// nil/erroring ConcernRepo takes, so Known cannot stay true on the
 	// strength of the concern read alone while the verdict read is broken.
 	verdictsUnreadable bool
+	// startedSequence is the audit sequence of the round's started entry; 0
+	// when no round was dispatched.
+	startedSequence int64
+}
+
+// outstanding reports whether configured agent reviewers still owe the round a
+// terminal entry. A configured round that never started is outstanding (#1060).
+func (r implementRoundState) outstanding() bool {
+	return r.configured > 0 && (!r.started || r.terminal < r.configured)
 }
 
 // implementReviewRound reports the run's LATEST implement-review
@@ -2665,7 +2686,7 @@ func (s *Server) implementReviewRound(ctx context.Context, runRow *run.Run) impl
 		}
 	}
 
-	st := implementRoundState{started: true, ok: true}
+	st := implementRoundState{started: true, ok: true, startedSequence: latest.Sequence}
 	var startedPayload planreview.ReviewStartedPayload
 	if uerr := json.Unmarshal(latest.Payload, &startedPayload); uerr == nil {
 		st.configured = startedPayload.ConfiguredAgents

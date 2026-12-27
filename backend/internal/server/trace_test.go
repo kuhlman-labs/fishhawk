@@ -40,6 +40,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/decisionindex"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/defaultbranch"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/fixupobligation"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
@@ -202,7 +203,7 @@ type auditFake struct {
 	// reads cost_recorded entries via ListAll to build its rolling
 	// baseline, so tests seed prior-hour samples here.
 	seeded []*audit.Entry
-	// stampSequence, when set, makes ListForRunByCategory stamp each
+	// stampSequence, when set, makes AppendChained and ListForRunByCategory stamp each
 	// APPENDED entry with its 1-based append index as Sequence, the way the
 	// real chain orders entries. Opt-in so every existing caller keeps its
 	// zero sequences; a test driving a newest-wins reader across categories
@@ -231,9 +232,13 @@ func (a *auditFake) AppendChained(_ context.Context, p audit.ChainAppendParams) 
 	}
 	a.mu.Lock()
 	a.appended = append(a.appended, p)
+	var seq int64
+	if a.stampSequence {
+		seq = int64(len(a.appended))
+	}
 	a.mu.Unlock()
 	rid := p.RunID
-	return &audit.Entry{ID: uuid.New(), RunID: &rid}, nil
+	return &audit.Entry{ID: uuid.New(), RunID: &rid, Sequence: seq}, nil
 }
 
 func (a *auditFake) AppendGlobalChained(_ context.Context, p audit.GlobalChainAppendParams) (*audit.Entry, error) {
@@ -776,6 +781,24 @@ func TestAdvanceStageAfterTrace_PlanStage_NoArtifact_StaysRunning(t *testing.T) 
 			t.Errorf("stage state = %q, want awaiting_approval (plan artifact present → gate passes)", got)
 		}
 	})
+}
+
+func TestShipTrace_OrdinaryFirstRepairReadFault(t *testing.T) {
+	s, sf, _, _ := newTraceServer(t)
+	rr := newApprovalRunRepo()
+	stage := rr.seedGatelessStage(run.StageStateDispatched)
+	s.cfg.RunRepo = failingGetRunRepo{rr}
+	var logs strings.Builder
+	s.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	priv, _ := sf.issue(t, stage.RunID)
+	raw := implementDiffBundleWithGateEvidence(t, []map[string]string{{"path": "ordinary.go", "status": "M"}})
+	w := shipRequest(t, s, stage.RunID, stage.ID, "raw", priv, raw, "")
+	if w.Code != http.StatusAccepted || rr.stages[stage.ID].State != run.StageStateSucceeded {
+		t.Fatalf("trace returned %d, stage=%s: %s%s", w.Code, rr.stages[stage.ID].State, w.Body, firstFanInDocHint)
+	}
+	if !strings.Contains(logs.String(), "first repair") || !strings.Contains(logs.String(), "run read fault") {
+		t.Errorf("missing first repair read warning: %s", logs.String())
+	}
 }
 
 func TestShipTrace_GatelessStage_TransitionsStraightToSucceeded(t *testing.T) {
@@ -18614,5 +18637,497 @@ func TestChildPRPrivateTenant(t *testing.T) {
 	c := f.server.childPRExpectation(t.Context(), f.stage, push, []*audit.Entry{upload})
 	if !c.needsRead() || c.bundle != f.Hash {
 		t.Fatal("tenant comparison missing")
+	}
+}
+
+// Both compares are reachable. The fix-up delta intentionally lacks the
+// slice-only hunk, so substituting it changes the prompt AND reviewed_head.
+type repairReviewForge struct {
+	*firstFanInForge
+	branch       string
+	afterCompare func()
+}
+
+const repairReviewBase = "release"
+const repairPriorHead = "parent-before-repair"
+
+func (g *repairReviewForge) ComparePatch(ctx context.Context, scope forge.CredentialScope, repo forge.RepoRef, base, head string) (*forge.ComparePatchResult, error) {
+	c, err := g.firstFanInForge.ComparePatch(ctx, scope, repo, base, head)
+	if err != nil {
+		return nil, err
+	}
+	c.Truncated, c.TruncationReason = false, ""
+	if g.afterCompare != nil {
+		g.afterCompare()
+	}
+	c.Patch = "diff --git a/repair.go b/repair.go\n@@ -0,0 +1 @@\n+repairHunk\n"
+	c.Files = []forge.ComparePatchFile{{Path: "repair.go", Status: "modified"}}
+	if base == repairReviewBase && (head == g.branch || head == fanInHead) && !c.CommitsTruncated {
+		c.Patch += "diff --git a/slice-only.go b/slice-only.go\n@@ -0,0 +1 @@\n+untouchedSliceHunk\n"
+		c.Files = append(c.Files, forge.ComparePatchFile{Path: "slice-only.go", Status: "added"})
+		if g.capped {
+			c.Truncated, c.TruncationReason = true, "files"
+		}
+	}
+	return c, nil
+}
+
+func newRepairReviewFixture(t *testing.T, workflow []byte) (*fanInFixture, *run.Stage, *repairReviewForge) {
+	t.Helper()
+	f, acc := newFirstFanInFixture(t, workflow)
+	f.s.cfg.DefaultBranch = defaultbranch.Static(repairReviewBase)
+	f.s.cfg.Orchestrator.DefaultBranch = f.s.cfg.DefaultBranch
+	g := &repairReviewForge{firstFanInForge: f.recordingForge(false, ""), branch: f.branch}
+	g.tip = fanInHead
+	f.s.cfg.ForgeResolver = func(string) (forge.Forge, error) { return g, nil }
+	f.appendRow(&f.impl.ID, "pull_request_opened", map[string]string{"head_sha": repairPriorHead})
+	f.seedVerdict(repairPriorHead, mergeCandidateResultFailed)
+	f.appendRow(&f.impl.ID, CategoryStageFixupTriggered, map[string]string{"prior_state": "succeeded"})
+	cr := f.s.cfg.ConcernRepo.(*fakeConcernRepo)
+	row := seedConcernRow(t, cr, f.parent.ID, f.impl.ID, concern.StageKindImplement, 1, firstRepairNote)
+	if err := cr.MarkAddressedPending(t.Context(), []uuid.UUID{row.ID}, "repair"); err != nil {
+		t.Fatal(err)
+	}
+	f.s.cfg.TraceStore = &priorDiffTraceStore{body: buildFixupReReviewBundle(t)}
+	seedTraceUploaded(t, f.au, f.parent.ID, f.impl.ID, strings.Repeat("d", 64))
+	return f, acc, g
+}
+
+func (f *fanInFixture) recordFirstRepairPush() {
+	f.appendRow(&f.impl.ID, "fixup_pushed", map[string]string{"base_sha": repairPriorHead, "head_sha": fanInHead, "branch": f.branch})
+}
+
+func (f *fanInFixture) startRepairReview(advance bool) {
+	f.t.Helper()
+	if advance {
+		if _, err := f.s.cfg.Orchestrator.Advance(f.t.Context(), f.parent.ID); err != nil {
+			f.t.Fatal(err)
+		}
+	} else {
+		f.s.maybeBackstopFixupReReview(f.t.Context(), f.parent.ID, f.impl, fanInHead, repairPriorHead)
+	}
+}
+
+func TestFirstFanInReview_FullDiff(t *testing.T) {
+	for _, name := range strings.Fields(`backstop_first advance_first trace_eligible prepush_trace unresolved_base
+		compare_failure changed_push_head missing_history truncated_tip unresolved_ref
+		ordinary_delta later_delta rerun_full redispatch_full history_fault bad_push
+		wrong_report missing_forge unreadable_stages raw_without_push raw_without_forge
+		raw_run_error push_replaced start_appears restart_read_error`) {
+		t.Run(name, func(t *testing.T) {
+			f, acc, g := newRepairReviewFixture(t, specRerunFanInAdvisory)
+			ctx := t.Context()
+			evidence := "FIXUP_VERIFY_TAIL_SENTINEL"
+			id, sid := f.parent.ID, f.impl.ID
+			if name == "later_delta" {
+				// A prior round predates this repair trigger.
+				seedImplementReviewStartedSeq(f.au, id, sid, repairPriorHead, 1)
+			}
+			if name != "prepush_trace" && name != "missing_history" && name != "raw_without_push" {
+				f.recordFirstRepairPush()
+			}
+			switch name {
+			case "ordinary_delta":
+				for child := range f.rr.runs {
+					if child != id {
+						delete(f.rr.runs, child)
+					}
+				}
+			case "history_fault":
+				f.s.cfg.AuditRepo = firstFanInAuditFault{f.au}
+			case "restart_read_error":
+				acc.State = run.StageStatePending
+				f.au.listByCategoryErrCategory = CategoryAcceptanceReopened
+			case "bad_push":
+				f.appendRow(&sid, "fixup_pushed", map[string]string{"head_sha": ""})
+			case "unreadable_stages":
+				f.s.cfg.RunRepo = firstFanInStageFault{f.rr}
+			case "missing_forge", "raw_without_forge":
+				f.parent.InstallationRef = nil
+				f.s.cfg.GitHub = nil
+			case "unresolved_base":
+				f.s.cfg.DefaultBranch = nil
+			case "compare_failure":
+				g.fail = "compare"
+			case "changed_push_head":
+				g.listed = mcvOtherHead
+			case "push_replaced", "start_appears":
+				// After the producer chose a head, before the locked check.
+				g.afterCompare = sync.OnceFunc(func() {
+					category := "fixup_pushed"
+					if name == "start_appears" {
+						category = "implement_review_started"
+					}
+					f.appendRow(&sid, category, map[string]string{"head_sha": mcvOtherHead})
+				})
+			case "truncated_tip", "unresolved_ref":
+				g.capped, g.listed = true, mcvOtherHead
+				if name == "unresolved_ref" {
+					g.fail = "ref_missing"
+				}
+			}
+			switch name {
+			case "raw_run_error":
+				f.s.cfg.RunRepo = failingGetRunRepo{f.rr}
+				if consumed, unknown := f.s.firstRepairTrace(ctx, id, sid, nil); consumed || !unknown {
+					t.Fatal("unclassified run read error consumed the trace")
+				}
+				f.s.cfg.RunRepo = f.rr
+				f.s.cfg.AuditRepo = firstFanInAuditFault{f.au}
+				if consumed, unknown := f.s.firstRepairTrace(ctx, id, sid, nil); !consumed || unknown {
+					t.Fatal("proven first-round parent fell through on a history fault")
+				}
+			case "wrong_report":
+				f.s.maybeBackstopFixupReReview(ctx, id, f.impl, mcvOtherHead, repairPriorHead)
+			case "trace_eligible", "prepush_trace", "raw_without_push", "raw_without_forge":
+				if name == "prepush_trace" {
+					f.impl.State = run.StageStateRunning
+				}
+				raw := implementPushGatedBundleWithHeadSHA(t, 1, "never-review-wip")
+				if name == "trace_eligible" {
+					raw = implementDiffBundleWithGateEvidence(t, []map[string]string{{"path": "wip.go", "status": "M"}})
+					evidence = "github.com/kuhlman-labs/fishhawk/backend/internal/foo [build failed]"
+				}
+				w := shipRequest(t, f.s, id, sid, "raw", f.priv, raw, "")
+				if w.Code != 202 {
+					t.Fatalf("trace status %d: %s", w.Code, w.Body)
+				}
+			case "rerun_full", "redispatch_full":
+				acc.State = run.StageStatePending
+				pl := advisoryImplementStarted(reviewRoundOriginConsolidated, repairReviewBase, fanInHead)
+				f.appendRow(&sid, "implement_review_started", pl)
+				seq := int64(len(f.au.appended))
+				if name == "rerun_full" {
+					ctx = withReviewRerun(ctx, reviewRerun{Of: seq, StageID: sid, HeadSHA: fanInHead})
+				} else {
+					ctx = withReviewRedispatch(ctx, reviewRedispatch{Of: seq, Depth: 1})
+				}
+				if slug := f.s.redispatchImplementRound(ctx, id, seq, pl); slug != "" {
+					t.Fatal(slug)
+				}
+			case "advance_first", "backstop_first":
+				b := &fanInStartBarrier{auditFake: f.au, reached: make(chan struct{}), release: make(chan struct{})}
+				f.s.cfg.AuditRepo = b
+				release := sync.OnceFunc(func() { close(b.release) })
+				defer release()
+				f.startRepairReview(name == "advance_first")
+				select {
+				case <-b.reached:
+				case <-time.After(timescale.D(5 * time.Second)):
+					t.Fatal("winner did not reach start")
+				}
+				f.startRepairReview(name != "advance_first")
+				release()
+			default:
+				f.startRepairReview(false)
+			}
+			f.s.waitBackgroundReviews()
+			calls := f.reviewerPrompts()
+			starts := getAuditFeed(t, f.s, id, "implement_review_started")
+			switch name {
+			case "start_appears":
+				if len(calls) != 0 || len(starts) != 1 {
+					t.Fatalf("competing start on another head: %d prompts %d starts", len(calls), len(starts))
+				}
+				return
+			case "changed_push_head":
+				f.assertLiveTipVerify(mcvOtherHead)
+				return
+			case "prepush_trace", "unresolved_base", "compare_failure", "missing_history", "unresolved_ref",
+				"history_fault", "bad_push", "wrong_report", "missing_forge", "unreadable_stages", "raw_without_push", "raw_without_forge",
+				"raw_run_error", "push_replaced", "restart_read_error":
+				if len(calls) != 0 || len(starts) != 0 || f.count(CategoryStageMergeCandidateVerifyTriggered) != 1 {
+					t.Fatalf("uncertain head dispatched: %d prompts %d starts %d verifies", len(calls), len(starts), f.count(CategoryStageMergeCandidateVerifyTriggered))
+				}
+				return
+			}
+			if (name == "rerun_full" || name == "redispatch_full") && f.state(acc.ID) != run.StageStatePending {
+				t.Error("replay woke acceptance")
+			}
+			count := 1
+			if name == "later_delta" || name == "rerun_full" || name == "redispatch_full" {
+				count++
+			}
+			if len(calls) != 1 || len(starts) != count {
+				t.Fatalf("got %d prompts %d starts want 1/%d, compares %v", len(calls), len(starts), count, g.reads)
+			}
+			var payload planreview.ReviewStartedPayload
+			if err := json.Unmarshal(starts[count-1].Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			rh := payload.ReviewedHead
+			got := calls[0]
+			if payload.HeadSHA != fanInHead || rh == nil || !strings.Contains(got, "repairHunk") || !strings.Contains(got, evidence) {
+				t.Fatalf("missing pushed head, repair or evidence: %+v, compares %v, evidence=%v repair=%v", payload, g.reads, strings.Contains(got, evidence), strings.Contains(got, "repairHunk"))
+			}
+			if name == "ordinary_delta" || name == "later_delta" {
+				if strings.Contains(got, "untouchedSliceHunk") || payload.RoundOrigin != reviewRoundOriginFixupPush || payload.RoundBaseSHA != repairPriorHead || rh.DiffMode != planreview.ReviewedHeadDiffDelta {
+					t.Fatalf("lost later delta: %+v %+v", payload, rh)
+				}
+				return
+			}
+			if !strings.Contains(got, "untouchedSliceHunk") || !strings.Contains(got, firstRepairNote) {
+				t.Errorf("full prompt lost untouched slice or routed concern: compares %v%s", g.reads, firstFanInDocHint)
+			}
+			sliceInventory := rh.Files
+			if name == "truncated_tip" {
+				sliceInventory = rh.PartialFiles
+			}
+			if payload.RoundOrigin != reviewRoundOriginConsolidated || payload.RoundBaseSHA != repairReviewBase || rh.DiffMode != planreview.ReviewedHeadDiffFull || rh.SHA != fanInHead || !slices.Contains(sliceInventory, "slice-only.go") || !slices.Contains(rh.Files, "repair.go") {
+				t.Errorf("full audit inventory missing: origin=%s base=%s reviewed_head=%+v%s", payload.RoundOrigin, payload.RoundBaseSHA, rh, firstFanInDocHint)
+			}
+			if name == "truncated_tip" && (!slices.Contains(g.reads, "ref "+f.branch) || !slices.Contains(g.reads, repairReviewBase+"..."+fanInHead) || f.count(consolidatedReviewTruncatedCategory) != 1) {
+				t.Errorf("missing pinned comparison or truncation signal: %v", g.reads)
+			}
+		})
+	}
+}
+
+// The server's post-append read precedes the orchestrator's own locked
+// admission read. Probe the former separately so a second walk that no-ops
+// on a dispatched stage cannot hide behind a single workflow dispatch.
+type firstReviewWakeRepo struct {
+	*fanInRepo
+	au       *auditFake
+	walks    atomic.Int32
+	check    func()
+	failRead bool
+}
+
+func (r *firstReviewWakeRepo) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	if countAuditCategory(r.au, "implement_review_started") > 0 {
+		r.walks.Add(1)
+		r.check()
+		if r.failRead {
+			return nil, errors.New("post-append stage read failed")
+		}
+	}
+	return r.fanInRepo.ListStagesForRun(ctx, id)
+}
+
+type firstReviewDispatch struct {
+	*consolidateGitHub
+	calls    atomic.Int32
+	check    func()
+	released chan struct{}
+}
+
+func (g *firstReviewDispatch) DispatchWorkflow(context.Context, forge.CredentialScope, githubclient.RepoRef, string, string, githubclient.DispatchInputs) error {
+	g.calls.Add(1)
+	// The hosted start itself holds the acceptance mutex (#5920 step 5).
+	// Reacquire from this double asynchronously, after the trigger returns.
+	go func() { g.check(); g.released <- struct{}{} }()
+	return nil
+}
+
+func TestFirstFanInReview_StartWake(t *testing.T) {
+	for _, name := range []string{"advance_first", "backstop_first", "failed_append", "duplicate", "host_park", "verify_retry", "manual_reopen", "park_after_append", "no_sequence", "wake_read_error"} {
+		t.Run(name, func(t *testing.T) {
+			var f *fanInFixture
+			var acc *run.Stage
+			if name == "verify_retry" {
+				f, acc = newFirstFanInFixture(t, fanInVerifySpec)
+				f.seedRetry(mergeCandidateResultPassed)
+			} else {
+				f, acc, _ = newRepairReviewFixture(t, fanInVerifySpec)
+				f.recordFirstRepairPush()
+			}
+			o := f.s.cfg.Orchestrator
+			o.Artifacts = nil
+			if name != "host_park" {
+				acc.State = run.StageStatePending
+				f.parent.RunnerKind = run.RunnerKindGitHubActions
+			}
+			if name == "manual_reopen" {
+				f.appendRow(&acc.ID, CategoryAcceptanceReopened, map[string]string{})
+			}
+			if name == "failed_append" {
+				f.au.appendErrCategory = "implement_review_started"
+			}
+			if name == "no_sequence" {
+				f.au.stampSequence = false
+			}
+			check := func() {
+				unlockImpl := o.LockStageAdmission(f.impl.ID)
+				unlockAcc := o.LockStageAdmission(acc.ID)
+				unlockAcc()
+				unlockImpl()
+			}
+			gh := &firstReviewDispatch{consolidateGitHub: newConsolidateGitHub(), check: check, released: make(chan struct{}, 4)}
+			o.GitHub = gh
+			o.ActionsWorkflowFile = "run.yml"
+			r := &firstReviewWakeRepo{fanInRepo: f.rr, au: f.au, failRead: name == "wake_read_error", check: func() {
+				if !reviewDispatchMu.TryLock() {
+					t.Error("review lock still held on post-start stage read")
+				} else {
+					reviewDispatchMu.Unlock()
+				}
+				check()
+				if name == "park_after_append" {
+					f.rr.mu.Lock()
+					acc.State = run.StageStateAwaitingHostDispatch
+					f.rr.mu.Unlock()
+				}
+			}}
+			f.s.cfg.RunRepo = r
+			reviewer := newBlockingPlanReviewer(&planreview.ReviewVerdict{Verdict: planreview.VerdictApprove}, "claude-opus-4-8")
+			f.s.cfg.PlanReviewers = singleReviewerSet{reviewer}
+			release := sync.OnceFunc(func() { close(reviewer.release) })
+			defer release()
+			f.startRepairReview(name == "advance_first" || name == "verify_retry")
+			select {
+			case <-reviewer.started:
+			case <-time.After(timescale.D(5 * time.Second)):
+				t.Fatal("reviewer never reached after start")
+			}
+			wantWalks, wantStarts := 1, 1
+			wantState := run.StageStateDispatched
+			if name == "failed_append" {
+				wantWalks, wantStarts, wantState = 0, 0, run.StageStatePending
+			}
+			if name == "host_park" {
+				wantWalks, wantState = 0, run.StageStateAwaitingHostDispatch
+			}
+			if name == "manual_reopen" || name == "no_sequence" {
+				wantWalks, wantState = 0, run.StageStatePending
+			}
+			wantReads := wantWalks
+			if name == "wake_read_error" {
+				wantWalks, wantState = 0, run.StageStatePending
+			}
+			if name == "park_after_append" {
+				wantWalks, wantState = 0, run.StageStateAwaitingHostDispatch
+			}
+			if wantWalks == 1 {
+				select {
+				case <-gh.released:
+				case <-time.After(timescale.D(5 * time.Second)):
+					t.Fatal("hosted trigger did not release both locks before reviewer completion")
+				}
+			}
+			if name == "duplicate" {
+				// Replay the same report while the reviewer is still paused.
+				f.startRepairReview(false)
+			}
+			if int(r.walks.Load()) != wantReads || int(gh.calls.Load()) != wantWalks || f.count("acceptance_dispatched") != wantWalks || f.count("implement_review_started") != wantStarts || f.state(acc.ID) != wantState || f.state(f.review.ID) != run.StageStatePending {
+				t.Fatalf("while paused: walks=%d dispatches=%d starts=%d acceptance=%s review=%s%s", r.walks.Load(), gh.calls.Load(), f.count("implement_review_started"), f.state(acc.ID), f.state(f.review.ID), firstFanInDocHint)
+			}
+			if wantWalks != 0 {
+				start := getAuditFeed(t, f.s, f.parent.ID, "implement_review_started")
+				dispatched := getAuditFeed(t, f.s, f.parent.ID, "acceptance_dispatched")
+				if len(start) != 1 || len(dispatched) != 1 || start[0].Sequence >= dispatched[0].Sequence {
+					t.Fatalf("dispatch before start: %v / %v", start, dispatched)
+				}
+			}
+			release()
+			f.s.waitBackgroundReviews()
+			if f.count("implement_review_started") != wantStarts || int(gh.calls.Load()) != wantWalks {
+				t.Fatal("completion repeated review or acceptance dispatch")
+			}
+		})
+	}
+}
+
+// Arm after the running transition so audit metadata reads before the
+// legacy review hook cannot consume the one-shot classification fault.
+type traceClassificationFault struct {
+	run.Repository
+	armed, failed, stages bool
+}
+
+func (r *traceClassificationFault) TransitionStage(ctx context.Context, id uuid.UUID, state run.StageState, c *run.StageCompletion) (*run.Stage, error) {
+	r.armed = state == run.StageStateRunning
+	return r.Repository.TransitionStage(ctx, id, state, c)
+}
+
+func (r *traceClassificationFault) GetRun(ctx context.Context, id uuid.UUID) (*run.Run, error) {
+	if r.armed && !r.failed && !r.stages {
+		r.failed = true
+		return nil, errors.New("transient classification fault")
+	}
+	return r.Repository.GetRun(ctx, id)
+}
+
+func (r *traceClassificationFault) ListStagesForRun(ctx context.Context, id uuid.UUID) ([]*run.Stage, error) {
+	if r.armed && !r.failed && r.stages {
+		r.failed = true
+		return nil, errors.New("transient stage fault")
+	}
+	return r.Repository.ListStagesForRun(ctx, id)
+}
+
+func TestShipTrace_UnclassifiedRepair(t *testing.T) {
+	for _, name := range []string{"parent", "ordinary", "ordinary_reject", "stage_fault", "child_fault"} {
+		t.Run(name, func(t *testing.T) {
+			p := newRecoveryParent(t, fanInVerifySpec)
+			ordinary := strings.HasPrefix(name, "ordinary")
+			if ordinary {
+				for id := range p.rr.runs {
+					if id != p.parent.ID {
+						delete(p.rr.runs, id)
+					}
+				}
+			} else {
+				p.seedRepair()
+			}
+			want := run.StageStateSucceeded
+			if name == "ordinary_reject" {
+				p.reviewer.verdict.Verdict = planreview.VerdictReject
+				want = run.StageStateFailed
+			}
+			p.impl.State, p.impl.RequiresApproval = run.StageStateDispatched, false
+			p.s.cfg.TraceStore = newTraceStoreFake()
+			// Observe the trace independently of the next recovery walk.
+			o := p.s.cfg.Orchestrator
+			p.s.cfg.Orchestrator = nil
+			fault := &traceClassificationFault{Repository: p.rr, stages: name == "stage_fault"}
+			p.s.cfg.RunRepo = fault
+			if name == "child_fault" {
+				fault.Repository = &listErrRepo{p.rr.orchestratorRepo, errors.New("unreadable children")}
+			}
+			raw := implementDiffBundleWithGateEvidence(t, []map[string]string{{"path": "wip.go", "status": "M"}})
+			w := shipRequest(t, p.s, p.parent.ID, p.impl.ID, "raw", p.priv, raw, "")
+			p.s.waitBackgroundReviews()
+			if w.Code != 202 || p.state(p.impl.ID) != want || !fault.failed {
+				t.Fatalf("trace %d %s, state=%s want %s, fault=%t", w.Code, w.Body, p.state(p.impl.ID), want, fault.failed)
+			}
+			n := 0
+			if ordinary {
+				n = 1
+			}
+			if len(p.reviewerPrompts()) != n || p.count("implement_review_started") != n {
+				t.Fatalf("got %d prompts %d starts, want %d%s", len(p.reviewerPrompts()), p.count("implement_review_started"), n, firstFanInDocHint)
+			}
+			if !ordinary {
+				p.s.cfg.RunRepo, p.s.cfg.Orchestrator = p.rr, o
+				p.appendRow(&p.impl.ID, CategoryFixupPushed, map[string]string{"head_sha": repairedHead})
+				p.move(repairedHead)
+				p.advance()
+				p.reviewed(repairedHead)
+			}
+		})
+	}
+}
+
+func TestFirstFanInReview_VerifyAfterRepair(t *testing.T) {
+	for _, name := range []string{"trace", "backstop", "late_push"} {
+		t.Run(name, func(t *testing.T) {
+			f, _, _ := newRepairReviewFixture(t, specRerunFanInAdvisory)
+			f.recordFirstRepairPush()
+			f.seedVerdict(mcvOtherHead, mergeCandidateResultNotExecuted)
+			switch name {
+			case "trace":
+				f.s.firstRepairTrace(t.Context(), f.parent.ID, f.impl.ID, nil)
+			case "backstop":
+				f.startRepairReview(false)
+			case "late_push":
+				f.recordFirstRepairPush()
+				f.dispatch()
+			}
+			f.s.waitBackgroundReviews()
+			if f.count("implement_review_started") != 0 || len(f.reviewerPrompts()) != 0 {
+				t.Fatal("verify-only pass borrowed a repair receipt" + firstFanInDocHint)
+			}
+		})
 	}
 }

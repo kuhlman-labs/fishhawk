@@ -2333,6 +2333,9 @@ func runServe(args []string, logSink io.Writer) int {
 	externalURL := fs.String("external-url",
 		envOr("FISHHAWKD_EXTERNAL_URL", ""),
 		"operator-facing root URL for the SPA, e.g. https://app.fishhawk.example.com; used to build links in surfaces that escape the backend (today: GitHub Check Runs). Empty disables the publish-to-GitHub paths cleanly.")
+	webDir := fs.String("web-dir",
+		envOr("FISHHAWKD_WEB_DIR", ""),
+		"directory with the built Web UI (frontend/dist); when set, fishhawkd serves it for every page address the API doesn't own, so the UI and the API share one port. Empty serves the API only")
 	anthropicAPIKey := fs.String("anthropic-api-key",
 		envOr("FISHHAWKD_ANTHROPIC_API_KEY", ""),
 		"Anthropic API key for plan-review agent invocations; when empty, plan review is gateless regardless of spec config")
@@ -2794,7 +2797,11 @@ func runServe(args []string, logSink io.Writer) int {
 	// region-endpoint fetcher when FISHHAWKD_MODEL_BASE_URL is set.
 	modelOracle := newModelOracle(modelProviders, *modelBaseURL, *modelAPIKey, *modelsStalenessThreshold, logger)
 
-	cfg := server.Config{Addr: *addr, StartNonce: *startNonce, Logger: logger, ExternalURL: *externalURL, SpendAlertMultiple: *spendAlertMultiple, BudgetLocation: budgetLocation, BudgetLimitOverrideUSD: *budgetLimitOverrideUSD, BudgetAckMultiple: *budgetAckMultiple, BudgetPageMultiple: *budgetPageMultiple, ReviewBudget: reviewBudget, MaxParallelChildren: *maxParallelChildren, ImplementModelDefault: *implementModelDefault, ImplementAllowedModels: server.ParseAllowedModels(*implementAllowedModels), PlanAllowedModels: server.ParseAllowedModels(*planAllowedModels), ReviewAllowedModels: server.ParseAllowedModels(*reviewAllowedModels), ReviewResolution: *reviewResolution, ModelOracle: modelOracle, MCPRoute: mcpRouteMode, IssueSetResolutionBudget: *issueSetResolutionBudget}
+	if err := server.CheckWebDir(*webDir); err != nil {
+		logger.Error("--web-dir can't be served", slog.String("error", err.Error()))
+		return 1
+	}
+	cfg := server.Config{Addr: *addr, StartNonce: *startNonce, Logger: logger, ExternalURL: *externalURL, WebDir: *webDir, SpendAlertMultiple: *spendAlertMultiple, BudgetLocation: budgetLocation, BudgetLimitOverrideUSD: *budgetLimitOverrideUSD, BudgetAckMultiple: *budgetAckMultiple, BudgetPageMultiple: *budgetPageMultiple, ReviewBudget: reviewBudget, MaxParallelChildren: *maxParallelChildren, ImplementModelDefault: *implementModelDefault, ImplementAllowedModels: server.ParseAllowedModels(*implementAllowedModels), PlanAllowedModels: server.ParseAllowedModels(*planAllowedModels), ReviewAllowedModels: server.ParseAllowedModels(*reviewAllowedModels), ReviewResolution: *reviewResolution, ModelOracle: modelOracle, MCPRoute: mcpRouteMode, IssueSetResolutionBudget: *issueSetResolutionBudget}
 	cfg.DivergenceConfig = divergenceConfig
 	cfg.DefaultHostCapacity = defaultHostCapacityResolved
 	cfg.DefaultHostImplementLimit = defaultHostImplementLimitResolved
@@ -3094,6 +3101,8 @@ func runServe(args []string, logSink io.Writer) int {
 		captainRequestEvaluator = captainrequest.NewEvaluator(captainRequestDesk, captainrequest.EvaluatorOptions{Logger: logger})
 		captainrequest.InstallRetirementHooks(cfg.RunRepo, cfg.CampaignRepo, captainRequestEvaluator, logger)
 		cfg.CaptainRequestRetirer = captainRequestEvaluator
+		// The captain-request routes (#5934) serve on the SAME Desk.
+		cfg.CaptainRequestDesk = captainRequestDesk
 		cfg.ConcernRepo = concern.NewPostgresRepository(pool)
 		// Host-dispatcher heartbeats (#5489): POST /v0/host-dispatchers/heartbeat
 		// writes, the campaign status awaiting block reads. Nil (no pool) keeps

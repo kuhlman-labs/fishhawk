@@ -158,17 +158,24 @@ helm upgrade <release> deploy/helm/fishhawk -n <namespace> [ -f <your-values> ]
 With the `pre-upgrade` hook the Job migrates before the Deployments are
 applied, and the upgrade restores their replica counts on the new image.
 With the `post-upgrade` hook the new pods start before the Job, so the
-window lasts until the Job completes. Rolling back is the mirror image: scale
-to 0, migrate down through 0118, then `helm rollback`. Before rolling back,
-(1) drain every multi-group stage the header's query lists (0118's down
-migration refuses, naming one such stage, while any is held; a refused attempt
-leaves the version dirty at 117, so clear it with `migrate force 118`, not
-117, before retrying), and (2) confirm that no non-terminal
-run's captured workflow spec declares `concurrency.groups`, or cancel those
+window lasts until the Job completes. Production repairs are forward-only.
+For a disposable local rollback, follow the
+[0139 reversal checks](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#disposable-reversal-only),
+[0138 reversal checks](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#disposable-reversal-only),
+[0137 reversal checks](../../../backend/internal/postgres/README.md#disposable-0137-reversal)
+and [0136 reversal checks](../../../backend/internal/postgres/README.md#disposable-local-reversal-only)
+in that order for the boundaries crossed. Before rolling back through
+0118, drain every multi-group stage the header's query lists and confirm
+that no non-terminal run's captured workflow spec declares
+`concurrency.groups`, or cancel those
 runs, because a reverted binary cannot parse such a spec and falls back to the
-default group. The queries for both are in the header of
+default group. Scale incompatible binaries to 0, migrate down through 0118,
+then `helm rollback`. The queries for both checks are in the header of
 `backend/internal/postgres/migrations/0118_stage_concurrency_slots_multi_group.up.sql`
 and in `backend/internal/concurrency/README.md`.
+The specific 0118 held-stage refusal leaves dirty 117 with 118 still applied.
+Verify that schema before considering the historical `migrate force 118`
+advice. It never determines the recovery version for 0136 through 0139.
 
 **Chart 0.5.0 adds the `checksum/config` / `checksum/secret` pod-template
 annotations** ([#3577](https://github.com/kuhlman-labs/fishhawk/issues/3577)).
@@ -718,11 +725,39 @@ commented split-mode example.
 
 ## DB-migration hook Job ([#848](https://github.com/kuhlman-labs/fishhawk/issues/848))
 
-Gated by `migrate.enabled`; runs `fishhawkd migrate up`, reusing the
-same image with `args: [migrate, up]` overriding the `serve` CMD —
-`serve` does NOT auto-migrate, so this is the sole migration path —
-before serve handles traffic against an unmigrated DB. The k8s analog
-of the ECS one-shot migrate Fargate task.
+Before installing or upgrading, rehearse the
+[0136 checks](../../../backend/internal/postgres/README.md#before-crossing-0136),
+[0137 preflight](../../../backend/internal/postgres/README.md#before-crossing-0137),
+[0138 preflight](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#before-crossing-0138)
+and [0139 preflight](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#before-crossing-0139)
+in order for each boundary crossed, using the Job's image, connection settings and
+effective identity. Check public names, schema and journal rights, creator
+defaults and REFERENCES on `accounts(id)`, `runs(id)` and `audit_entries(id)`.
+For 0138 and 0139 check PL/pgSQL USAGE and function defaults too. Extra table
+grants, named EXECUTE grants or lost owner rights can stop the hook
+after dirty marking.
+`serve` cannot repair a failed Job.
+
+At clean 136 record the TRUE/NULL progress row and its `xmin`. At
+[clean 137](../../../backend/internal/postgres/README.md#verify-0137)
+verify the unchanged seed, empty table, validated false check, forced RLS,
+owner-only access and internal FK triggers on both ends. At
+[clean 138](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#verify-0138)
+verify the same progress row and receipt barrier, the empty protected
+clock table and the unattached owner-only function. At
+[clean 139](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#verify-0139)
+verify the empty owner-only observation table, validated false check,
+forced RLS and ALWAYS statement guard. Both earlier barriers and the
+`runs` triggers must remain unchanged. A filtered zero
+cannot prove emptiness. Stop if complete visibility is unavailable. The Job
+neither enables receipts nor starts observation or cleanup. Before activation,
+#6466 and #6233 must address the
+[five-code limit, tested route mapping and refusal audit requirements](../../../backend/internal/postgres/README.md#before-lifting-the-barrier).
+
+When `migrate.enabled` is set, the Job runs `fishhawkd migrate up`, reusing
+the same image with `args: [migrate, up]` overriding the `serve` CMD.
+`serve` does NOT auto-migrate. This Job is the chart's sole migration path
+and corresponds to the ECS one-shot migrate Fargate task.
 
 The hook phase is conditional on `postgres.enabled`:
 
@@ -793,8 +828,18 @@ turns this model into evidence.
 generous enough for a slow but legitimate migration cannot also be
 tight enough to beat the failure path, and when it fires it reports
 `DeadlineExceeded`, hiding the migration error. The trade-off is
-explicit: an unset deadline means a migration blocked on a lock runs
-until Helm's own `--timeout` rather than being killed at a fixed point.
+explicit. Without a Job deadline, an unbounded lock wait can outlast
+Helm's `--timeout`. Inside 0136 through 0139 the two-second limit applies to
+each lock wait, preserves tighter positive settings and leaves statement
+timeouts unchanged. It does not bound serialization, journal writes,
+commit, physical lock release or total Job time. Schedule a quiet window.
+0137 FK installation can wait on writes to any of the three parents.
+0138 FK installation can wait on writes to `runs`. For those two files,
+disposable down locks the respective heap exclusively before inspection.
+Removing FK triggers at DROP can then wait on readers of each parent.
+0139 has no foreign key. Up can wait on a competing same-name CREATE.
+Local down takes SHARE UPDATE EXCLUSIVE on `runs` before ACCESS EXCLUSIVE
+on the observation table. These waits give no cutover timing guarantee.
 An operator who LOWERS `--timeout` below the derived time-to-Failed
 sees a Helm timeout instead of the migration error; `--timeout` is a
 client-side flag the chart cannot observe at render time, so that is
@@ -813,7 +858,21 @@ does not exist), which is a stronger invariant than
 `schema_migrations.dirty` plus a refusal. golang-migrate additionally
 marks the version dirty, so the NEXT run refuses rather than proceeding;
 `MigrateUp` enriches that refusal with the dirty version and the
-recovery step instead of golang-migrate's bare text.
+recovery suggestion instead of golang-migrate's bare text. A final journal
+write can fail after the SQL commits. Stop promotion and save the first
+failing pod's logs before another hook replaces the Job. Verify completion,
+the actual schema and the durable journal independently using the
+[0136](../../../backend/internal/postgres/README.md#failure-and-recovery),
+[0137](../../../backend/internal/postgres/README.md#0137-waits-and-recovery),
+[0138](../../../backend/internal/postgres/docs/0138-run-terminal-clocks.md#waits-and-recovery)
+or [0139 recovery matrix](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#waits-and-recovery).
+For 0137, dirty 137 after up and dirty 136 after down can each accompany
+either applied prefix. For 0138 the corresponding destinations are 138
+and 137. For 0139 they are 139 and 138. Identify the file and direction
+from the logs. Never blindly force the retry's version. Keep compatible
+writers and repair production forward. Helm rollback does not reverse
+the database. Only consider down on an exclusive disposable copy
+after checking all dependents, including identity and ordinary owned sequences.
 
 ## Optional in-cluster Postgres + RustFS
 
@@ -859,7 +918,7 @@ An out-of-tree values file written against 0.3.0 must be updated:
 |---|---|
 | `minio.enabled` | `rustfs.enabled` |
 | `minio.image` | `rustfs.image` (`rustfs/rustfs:1.0.7`) |
-| `minio.mcImage` | `rustfs.bootstrapImage` (`amazon/aws-cli:2.42.4`) |
+| `minio.mcImage` | `rustfs.bootstrapImage` (`amazon/aws-cli:2.44.3`) |
 | `minio.rootUser` / `minio.rootPassword` | `rustfs.accessKey` / `rustfs.secretKey` |
 | `minio.{pullPolicy,apiPort,consolePort,bucket,createBucket,persistence,resources}` | same keys under `rustfs.` |
 | Service / PVC / Deployment `<fullname>-minio` | `<fullname>-rustfs` (`config.s3Endpoint` must follow) |

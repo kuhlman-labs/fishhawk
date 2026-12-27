@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/orchestrator"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -48,10 +50,9 @@ const rebaseMechanismNote = "fishhawk_rebase_run_branch merges the declared base
 // operator note recorded on the audit entry.
 //
 // RerunFailedVerify (#4391) asks for a verify-only RE-RUN of a FAILED
-// merge-candidate head: on the already-up-to-date arm, with the implement
-// stage parked at its review gate, the failed verdict is voided by an operator
-// merge_candidate_verified{not_executed} row and a fresh pass is started
-// through the unchanged start path. Reason is REQUIRED with it (400
+// merge-candidate head. On the already-current arm we preview admission
+// before voiding a failure at the gate, before the first review or beside
+// a queued D6 repair. Reason is REQUIRED with it (400
 // validation_failed otherwise): it is the operator's recorded attestation that
 // the failure was not the change's.
 type rebaseBranchRequest struct {
@@ -160,15 +161,10 @@ type rebaseBranchResponse struct {
 
 	// --- merge-candidate verify (ADR-090 D3 / #4018) ---
 	//
-	// A performed base merge produces a head no runner gated on the
-	// committed tree, so the 200 authorizes a verify-only pass for it; an
-	// already-up-to-date invocation re-triggers one when the live head is a
-	// base-advance or conflict-resolution head with no passing verdict. A
-	// pass that cannot start never fails the rebase: the refusal rides on
-	// this 200 and the merge gate later answers merge_candidate_unverified.
-
+	// A refused start does not fail a completed branch advance. The
+	// response distinguishes a preserved failure from a committed void.
 	// MergeCandidateVerifyState is the live head's merge-candidate state
-	// after this call: not_required, unverified, in_flight, passed or failed.
+	// after this call, or the serializer's held or not_queued answer.
 	MergeCandidateVerifyState string `json:"merge_candidate_verify_state,omitempty"`
 	// MergeCandidateVerifyTriggered is true when THIS call appended a
 	// verify-only pass trigger and re-opened the implement stage.
@@ -293,7 +289,7 @@ type rebaseRerunRequest struct {
 // verify-only pass for the resolved new head — unless, in ENFORCE transfer
 // mode, the prior head's passed verdict transfers to it (ADR-096, E87.2 /
 // #4293) — and an already-up-to-date call
-// re-triggers one for an unverified base-advance or conflict-resolution head.
+// can retry an unverified head or advance a passed first-round parent.
 // The pass re-opens the implement stage but writes nothing to the branch, and
 // a pass that cannot start rides on the 200 as merge_candidate_verify_refusal.
 //
@@ -800,7 +796,7 @@ func (s *Server) advanceRunBranch(ctx context.Context, runRow *run.Run,
 		republished, pubErr := s.recomputeAndPublishAuditCompleteAtHead(ctx, runID, out.NewHeadSHA)
 		out.AuditCheckRepublished = republished
 		if pubErr != nil {
-			out.AuditCheckRepublishWarning = "the base advance is recorded and durable, but re-posting the fishhawk_audit_complete check at the new head failed; the required check may be absent from the merge head — re-invoke fishhawk_rebase_run_branch to retry the re-post: " + pubErr.Error()
+			out.AuditCheckRepublishWarning = "the base advance is recorded and durable, but re-posting the fishhawk_audit_complete check at the new head failed; the required check may be absent from the merge head — re-invoke fishhawk_rebase_run_branch to retry the re-post."
 		}
 	}
 
@@ -860,8 +856,8 @@ func mergeParentsAre(parents []string, first, second string) bool {
 
 // rebaseMergeCandidateVerify is the rebase verb's merge-candidate producer.
 //
-//   - A PERFORMED merge triggers a pass for the resolved new head (cause
-//     base_advance): the decoded merge sha, or the observed head on a genuine
+//   - A PERFORMED merge requests verification for the resolved new head
+//     (classification base_advance): the decoded merge sha, or the observed head on a genuine
 //     concurrent push (#4199). Only when the merge sha did not decode AND the
 //     post-merge re-read returned no new head is nothing anchored; the retry
 //     then takes the already-up-to-date arm below. In ENFORCE transfer mode
@@ -876,10 +872,10 @@ func mergeParentsAre(parents []string, first, second string) bool {
 //   - An ALREADY-UP-TO-DATE invocation reads mergeCandidateVerifyState for
 //     the live head and re-triggers only when it is unverified (a
 //     conflict-resolution push, or a base advance whose pass never reported
-//     a verdict); passed, failed, in_flight and not_required start nothing.
-//     The one exception is an operator rerun_failed_verify on a FAILED head
-//     (#4391, rebaseRerunFailedMergeCandidateVerify): the failed verdict is
-//     voided and a fresh pass started.
+//     a verdict). A flagged failure must pass preflight before a void.
+//   - A proven first round runs required verification directly as fan_in.
+//     Plain re-entry can resume review through Advance on a passed or
+//     runner-gated head with a declared verify command.
 //
 // rerun_failed_verify on any other state, or on a PERFORMED merge (whose new
 // head gets its own pass), changes nothing; the note says it had no effect.
@@ -903,7 +899,7 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 	if mergePerformed && newHead == "" {
 		return rebaseMergeCandidateFields{Refusal: mergeCandidateUnreadableHeadNote}
 	}
-	head, cause := newHead, mergeCandidateCauseBaseAdvance
+	head := newHead
 	if mergePerformed {
 		// ADR-096 verdict transfer (E87.2 / #4293). ONLY a performed merge
 		// with a resolved new head reaches here; the already-up-to-date arm
@@ -931,41 +927,116 @@ func (s *Server) rebaseMergeCandidateVerify(r *http.Request, runRow *run.Run,
 		// shadow).
 		defer s.scheduleMergeCandidateTransferShadow(req)
 	}
+	failure := func(op string, err error) string {
+		return s.rebaseVerifyFailure(ctx, runRow.ID, op, err)
+	}
+	command, err := s.fanInVerifyCommand(ctx, runRow)
+	if err != nil {
+		return rebaseMergeCandidateFields{Refusal: failure("cannot determine verify declaration", err) + "; restore the pinned workflow and retry rebase-branch"}
+	}
+	if command == "" {
+		return rebaseMergeCandidateFields{State: mergeCandidateStateNotRequired}
+	}
+	// With a declared command, a runner-gated push is as ready for
+	// first review as a recorded pass. Neither needs another verify.
+	settled := func(state string) bool {
+		return state == mergeCandidateStatePassed || state == mergeCandidateStateNotRequired
+	}
+	st := mergeCandidateState{State: mergeCandidateStateUnverified, Cause: mergeCandidateCauseBaseAdvance}
 	if !mergePerformed {
 		head = priorHead
-		st, err := s.mergeCandidateVerifyState(ctx, runRow, head)
+		st, err = s.mergeCandidateVerifyStateForCommand(ctx, runRow, head, command)
 		if err != nil {
-			return rebaseMergeCandidateFields{Refusal: "the merge-candidate verify state of " + head +
-				" could not be read (" + err.Error() + "), so no pass was triggered; re-invoke fishhawk_rebase_run_branch to retry"}
+			return rebaseMergeCandidateFields{Refusal: failure("the merge-candidate verify state could not be read", err) +
+				", so no pass was triggered; re-invoke fishhawk_rebase_run_branch to retry"}
 		}
-		if rerun.Requested && st.State == mergeCandidateStateFailed {
-			rerunAttempted = true
-			return s.rebaseRerunFailedMergeCandidateVerify(ctx, runRow, branch, baseRef, head, st.Cause, rerun.Reason)
+		rerunAttempted = rerun.Requested && st.State == mergeCandidateStateFailed
+		if st.State == mergeCandidateStateInFlight {
+			return rebaseMergeCandidateFields{State: st.State, StageID: st.StageID.String(), Note: mergeCandidateVerifyTriggeredNote}
 		}
-		if st.State != mergeCandidateStateUnverified {
-			out := rebaseMergeCandidateFields{State: st.State}
-			if st.State == mergeCandidateStateInFlight {
-				out.StageID = st.StageID.String()
-				out.Note = mergeCandidateVerifyTriggeredNote
+		resumeReview := settled(st.State) && !rerun.Requested
+		if !rerunAttempted && !resumeReview && st.State != mergeCandidateStateUnverified {
+			return rebaseMergeCandidateFields{State: st.State}
+		}
+	}
+
+	// Classification establishes the obligation. Only a proven first round
+	// changes how we execute it, before ADR-092 can enqueue the head.
+	p := mergeCandidateVerifyParams{Branch: branch, BaseRef: baseRef, HeadSHA: head, Cause: st.Cause}
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runRow.ID)
+	if err != nil {
+		return rebaseVerifyRefused(st.State, failure("stages read failed", err))
+	}
+	impl := consolidatedImplementStage(stages)
+	if rerunAttempted && impl != nil && (impl.State == run.StageStatePending || impl.State == run.StageStateAwaitingHostDispatch) {
+		return s.rerunQueuedMergeCandidateFixup(ctx, runRow, impl, branch, baseRef, head, st.Cause, rerun.Reason)
+	}
+	acc, err := s.firstRebaseAcceptance(ctx, runRow, stages)
+	if err != nil {
+		return rebaseVerifyRefused(st.State, failure("first review proof unavailable: child lookup failed or review history unreadable", err))
+	}
+	if acc != nil {
+		p.Cause = mergeCandidateCauseFanIn
+	}
+	if rerunAttempted {
+		return s.rebaseRerunFailedMergeCandidateVerify(ctx, runRow, impl, acc, p, st, command, rerun.Reason)
+	}
+	if acc != nil {
+		prep, refusal := s.prepareMergeCandidateVerify(ctx, runRow.ID, impl.ID, acc)
+		if refusal != nil {
+			return rebaseVerifyRefused(st.State, refusal.Reason)
+		}
+		if err := s.validateRebaseRoute(prep, acc, p, command); err != nil {
+			prep.release()
+			return rebaseVerifyRefused(st.State, err.Error())
+		}
+		current, err := s.firstFanInVerifyState(prep.ctx, prep.run, prep.impl.ID, head, command, nil)
+		if err != nil {
+			prep.release()
+			return rebaseVerifyRefused(st.State, failure("verify state read failed", err))
+		}
+		if current.State != mergeCandidateStateUnverified {
+			prep.release()
+			out.State = current.State
+			if current.State == mergeCandidateStateInFlight {
+				out.StageID, out.Note = current.StageID.String(), mergeCandidateVerifyTriggeredNote
+			}
+			// Advance can dispatch D5 and re-enter both locks. Pass the
+			// original unmarked context, only on a plain confirmed retry.
+			if settled(current.State) && !mergePerformed && !rerun.Requested && s.cfg.Orchestrator != nil {
+				if _, err := s.cfg.Orchestrator.Advance(ctx, runRow.ID); err != nil {
+					out.Refusal = failure("verify settled but advancing the first review failed", err) + "; retry plain rebase-branch"
+				}
 			}
 			return out
 		}
-		cause = st.Cause
+		defer prep.release()
+		ctx = prep.ctx
+	} else if settled(st.State) {
+		// A retry can observe implement already reopened for this tip.
+		// Report its pass without granting another start or Advance.
+		if st.State == mergeCandidateStateNotRequired && impl != nil && impl.State != run.StageStateSucceeded {
+			first, err := orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, runRow, stages)
+			if err == nil && first {
+				st, err = s.firstFanInVerifyState(ctx, runRow, impl.ID, head, command, nil)
+			}
+			if err != nil {
+				return rebaseVerifyRefused(st.State, failure("verify state read failed", err))
+			}
+			if st.State == mergeCandidateStateInFlight {
+				return rebaseMergeCandidateFields{State: st.State, StageID: st.StageID.String(), Note: mergeCandidateVerifyTriggeredNote}
+			}
+		}
+		return rebaseMergeCandidateFields{State: st.State}
 	}
-
-	start, refusal := s.startMergeCandidateVerifyPass(ctx, runRow.ID, mergeCandidateVerifyParams{
-		Branch:  branch,
-		BaseRef: baseRef,
-		HeadSHA: head,
-		Cause:   cause,
-	}, rebaseOperatorActor(ctx))
+	start, refusal := s.startMergeCandidateVerifyPass(ctx, runRow.ID, p, rebaseOperatorActor(ctx))
 	if refusal != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"branch rebase: merge-candidate verify pass could not be started",
 			slog.String("run_id", runRow.ID.String()),
 			slog.String("head_sha", head),
 			slog.String("reason", refusal.Reason))
-		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Refusal: refusal.Reason}
+		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Refusal: cmp.Or(refusal.Public, "the verify pass could not be started or its admission could not be written; check run status and retry fishhawk_rebase_run_branch")}
 	}
 	if start.State == mergeCandidateStateNotQueued {
 		return s.rebaseNotQueuedFields(ctx, runRow, head, false)
@@ -992,61 +1063,209 @@ func (s *Server) rebaseNotQueuedFields(ctx context.Context, runRow *run.Run, hea
 	return rebaseMergeCandidateFields{State: mergeCandidateStateNotQueued, Note: note, Rerun: rerun}
 }
 
-// rebaseRerunFailedMergeCandidateVerify is the operator's verify-only re-run
-// of a FAILED merge-candidate head (#4391), reached only on the
-// already-up-to-date arm with rerun_failed_verify set. In order:
-//
-//  1. PRE-CHECK the implement stage's state. At its review gate (succeeded
-//     or awaiting_approval) the steps below run. Pending or
-//     awaiting_host_dispatch (a queued ADR-090 D6 fix-up, E86.54) goes to
-//     rerunQueuedMergeCandidateFixup, which converts the fix-up in place
-//     under the stage's admission fence. Any other state refuses, naming the
-//     stage, its state and the path, having written NO verdict and NO
-//     trigger (the shared tail's branch_rebased row already stands).
-//  2. voidFailedMergeCandidateVerdict appends the operator's
-//     merge_candidate_verified{not_executed} row. Its error is a refusal with
-//     nothing triggered and the verdict still failed.
-//  3. startMergeCandidateVerifyPass, UNCHANGED: direct for fan_in, the
-//     ADR-092 queue for base_advance and conflict_resolution, so a re-run
-//     behind another run's live pass is held, never started out of turn.
-//
-// The pre-check is TOCTOU: a stage that leaves its gate between 1 and 3 leaves
-// the head voided (unverified) with no pass — a coherent state the merge gate
-// already routes back to this verb, never a stuck one.
-func (s *Server) rebaseRerunFailedMergeCandidateVerify(ctx context.Context, runRow *run.Run,
-	branch, baseRef, head, cause, reason string) rebaseMergeCandidateFields {
-	impl := s.findImplementStage(ctx, runRow.ID)
+// firstRebaseAcceptance is also the forge-free route proof for GET run.
+func (s *Server) firstRebaseAcceptance(ctx context.Context, r *run.Run, stages []*run.Stage) (*run.Stage, error) {
+	impl, acc := run.FirstFanInStages(stages)
+	if impl == nil || impl.State != run.StageStateSucceeded {
+		return nil, nil
+	}
+	first, err := orchestrator.FirstConsolidatedReviewPending(ctx, s.cfg.RunRepo, s.cfg.AuditRepo, r, stages)
+	if err != nil || !first {
+		return nil, err
+	}
+	return acc, nil
+}
+
+// Keep store and forge diagnostics in the log. fanInReadError carries
+// a server-defined operation separately from its wrapped cause.
+func (s *Server) rebaseVerifyFailure(ctx context.Context, id uuid.UUID, op string, err error) string {
+	var read *fanInReadError
+	if errors.As(err, &read) {
+		op = read.op
+	}
+	s.cfg.Logger.WarnContext(ctx, "branch rebase: verify admission failed", "run_id", id, "operation", op, "error", err)
+	return op
+}
+
+// Keep the chosen route fixed across fence acquisition. A review start
+// invalidates a first-round route even when the head has not moved.
+func (s *Server) validateRebaseRoute(prep *mergeCandidatePreparation, acc *run.Stage, p mergeCandidateVerifyParams, command string) error {
+	fresh, err := s.firstRebaseAcceptance(prep.ctx, prep.run, prep.stages)
+	if err != nil {
+		return errors.New(s.rebaseVerifyFailure(prep.ctx, prep.run.ID, "first review proof unavailable", err))
+	}
+	if (acc == nil) != (fresh == nil) {
+		return errors.New("first review or stage layout changed during admission")
+	}
+	// The initial snapshot had a command. Losing it under the fences
+	// invalidates admission even on the ordinary route.
+	decl, err := firstFanInSpec(prep.run)
+	if err != nil {
+		return errors.New(s.rebaseVerifyFailure(prep.ctx, prep.run.ID, "verify command changed or missing", err))
+	}
+	if command == "" || fanInCommand(decl) != command {
+		return errors.New("verify command changed or missing")
+	}
+	if acc != nil {
+		err := s.validateFirstFanInTip(prep.ctx, prep.run, p)
+		var read *fanInReadError
+		if errors.As(err, &read) {
+			return errors.New(s.rebaseVerifyFailure(prep.ctx, prep.run.ID, read.op, err))
+		}
+		return err
+	}
+	return nil
+}
+
+func rebaseVerifyRefused(state, why string) rebaseMergeCandidateFields {
+	if state == mergeCandidateStateFailed {
+		return rebaseMergeCandidateFields{State: state, Refusal: "rerun_failed_verify refused: the failed verdict was NOT voided; " + why +
+			"; check the current run before retrying fishhawk_rebase_run_branch with rerun_failed_verify:true and a reason for an infrastructure failure"}
+	}
+	return rebaseMergeCandidateFields{State: state, Refusal: why + "; check the current run and retry fishhawk_rebase_run_branch"}
+}
+
+// Re-read the tracked PR under admission. A changed PR, branch, base or
+// tip requires a new operator judgement, even for the same failure row.
+func (s *Server) validateRerunPR(prep *mergeCandidatePreparation, original *run.Run, p mergeCandidateVerifyParams) error {
+	r := prep.run
+	number := parsePRNumberFromURL(r.PullRequestURL)
+	repo, err := parseRepoOwnerName(r.Repo)
+	if err != nil || number <= 0 || number != parsePRNumberFromURL(original.PullRequestURL) || original.Repo != r.Repo ||
+		r.InstallationID == nil || *r.InstallationID == 0 || original.InstallationID == nil || *r.InstallationID != *original.InstallationID {
+		return errors.New("tracked pull request or installation changed or missing")
+	}
+	pr, err := s.cfg.GitHub.GetPullRequest(prep.ctx, forge.FromGitHubInstallationID(*r.InstallationID), repo, number)
+	if err != nil {
+		return errors.New(s.rebaseVerifyFailure(prep.ctx, r.ID, "could not re-read tracked pull request", err))
+	}
+	if pr == nil || pr.HeadSHA != p.HeadSHA || pr.HeadRef != p.Branch || pr.BaseRef != p.BaseRef {
+		return errors.New("tracked pull request head, branch or base changed")
+	}
+	return nil
+}
+
+// Match serializeMergeCandidateVerifyPass: an active entry re-anchors
+// without a new eligibility decision. A different run may hold the line.
+func (s *Server) previewRerunQueueAdmission(ctx context.Context, r *run.Run, head string) error {
+	return s.checkRerunQueueAdmission(ctx, r, head, "queued repair: active queue lookup failed")
+}
+
+func (s *Server) checkRerunQueueAdmission(ctx context.Context, r *run.Run, head, readFailure string) error {
+	active, err := s.mergeCandidateQueueForRun(ctx, r.ID)
+	if err != nil {
+		return errors.New(s.rebaseVerifyFailure(ctx, r.ID, readFailure, err))
+	}
+	if active == nil {
+		if elig := s.mergeQueueAdmissionEligibility(ctx, r, head); !elig.Eligible {
+			return fmt.Errorf("not_queued: %s", mergeQueueReasonsText(elig.Reasons))
+		}
+	}
+	return nil
+}
+
+// Preview only. The start still owns the atomic window barrier and the
+// serializer still rechecks eligibility at enqueue and admission.
+func (s *Server) previewRerunStart(prep *mergeCandidatePreparation, first bool, p mergeCandidateVerifyParams, actor mergeCandidateActor) error {
+	ctx, r := prep.ctx, prep.run
+	live, err := s.liveMergeCandidateTrigger(ctx, r.ID, prep.impl.ID)
+	if err != nil {
+		return errors.New(s.rebaseVerifyFailure(ctx, r.ID, "could not read outstanding verify pass", err))
+	}
+	if live != nil {
+		return errors.New("an outstanding verify pass must settle first")
+	}
+	// #4785 alone permits an initial start, never an early operator void.
+	if _, _, err := s.previewMergeCandidateVerify(ctx, prep.impl.ID, first, false); err != nil {
+		if errors.Is(err, run.ErrFixupNotApplicable) {
+			return err
+		}
+		return errors.New(s.rebaseVerifyFailure(ctx, r.ID, "verify admission preview failed", err))
+	}
+	if s.mergeCandidateQueueRoutes(p, actor) {
+		return s.checkRerunQueueAdmission(ctx, r, p.HeadSHA, "verify retry: merge queue read failed")
+	}
+	if p.Cause != mergeCandidateCauseFanIn {
+		window, err := s.mergeWindowStandsFor(ctx, mergequeue.Base{AccountID: r.AccountID, Repo: r.Repo, BaseRef: p.BaseRef})
+		if err != nil {
+			return errors.New(s.rebaseVerifyFailure(ctx, r.ID, "standing merge window lookup failed", err))
+		}
+		if window != nil {
+			return fmt.Errorf("wait for standing merge window %s on %s to close", window.ID, p.BaseRef)
+		}
+	}
+	return nil
+}
+
+// For a gate retry, keep the exact failure sequence and pass parameters
+// through preparation, checked void and start. #4391 conversions take
+// their own marker path before this point.
+func (s *Server) rebaseRerunFailedMergeCandidateVerify(ctx context.Context, runRow *run.Run, impl, acc *run.Stage,
+	p mergeCandidateVerifyParams, st mergeCandidateState, command, reason string) rebaseMergeCandidateFields {
+	refuse := func(why string) rebaseMergeCandidateFields { return rebaseVerifyRefused(st.State, why) }
 	if impl == nil {
-		return rebaseMergeCandidateFields{State: mergeCandidateStateFailed,
-			Refusal: "rerun_failed_verify refused: the run has no implement stage to re-open, so the failed merge-candidate verdict for " + head + " was NOT voided and no pass was started"}
+		return refuse("the run has no implement stage to re-open")
 	}
-	switch impl.State {
-	case run.StageStateSucceeded, run.StageStateAwaitingApproval:
-	case run.StageStatePending, run.StageStateAwaitingHostDispatch:
-		return s.rerunQueuedMergeCandidateFixup(ctx, runRow, impl, branch, baseRef, head, cause, reason)
-	default:
-		return rebaseMergeCandidateFields{State: mergeCandidateStateFailed, Refusal: mergeCandidateRerunNotAtGateRefusal(impl, head)}
+	actor := mergeCandidateActor{Kind: audit.ActorUser, Subject: IdentityFrom(ctx).Subject}
+	if strings.TrimSpace(actor.Subject) == "" || strings.TrimSpace(reason) == "" ||
+		p.HeadSHA == "" || p.Branch == "" || p.BaseRef == "" || !validMergeCandidateCause(p.Cause) || p.isTrain() {
+		return refuse("missing operator, reason, head, branch, base or valid depth-one cause")
 	}
-	actor := rebaseOperatorActor(ctx)
-	if err := s.voidFailedMergeCandidateVerdict(ctx, runRow.ID, head, actor, reason); err != nil {
-		return rebaseMergeCandidateFields{State: mergeCandidateStateFailed,
-			Refusal: "rerun_failed_verify refused: voiding the failed merge-candidate verdict for " + head + " failed (" + err.Error() +
-				"), so no pass was started and the head's verdict is still failed; re-invoke fishhawk_rebase_run_branch with rerun_failed_verify:true to retry"}
+	prep, refusal := s.prepareMergeCandidateVerify(ctx, runRow.ID, impl.ID, acc)
+	if refusal != nil {
+		return refuse(refusal.Reason)
 	}
-	start, refusal := s.startMergeCandidateVerifyPass(ctx, runRow.ID, mergeCandidateVerifyParams{
-		Branch: branch, BaseRef: baseRef, HeadSHA: head, Cause: cause,
-	}, actor)
+	defer prep.release()
+	ctx = prep.ctx
+	head := p.HeadSHA
+	if prep.impl.State != run.StageStateSucceeded && prep.impl.State != run.StageStateAwaitingApproval {
+		return rebaseMergeCandidateFields{State: st.State, Refusal: mergeCandidateRerunNotAtGateRefusal(prep.impl, head)}
+	}
+	if err := s.validateRerunPR(prep, runRow, p); err != nil {
+		return refuse(err.Error())
+	}
+	if err := s.validateRebaseRoute(prep, acc, p, command); err != nil {
+		return refuse(err.Error())
+	}
+	current, err := s.mergeCandidateVerifyStateForCommand(ctx, prep.run, head, command)
+	if err != nil {
+		return refuse(s.rebaseVerifyFailure(ctx, runRow.ID, "could not re-read verify state", err))
+	}
+	if current.State != mergeCandidateStateFailed || current.Cause != st.Cause || current.VerdictSequence != st.VerdictSequence {
+		return rebaseVerifyRefused(current.State, "the failure or classification changed before admission")
+	}
+	_, failed, err := s.newestRecordedVerdict(ctx, runRow.ID, head)
+	if err != nil {
+		return refuse(s.rebaseVerifyFailure(ctx, runRow.ID, "could not read failed verdict", err))
+	}
+	if !validMergeCandidateCause(failed.Cause) || failed.Cause == mergeCandidateCauseTrainCandidate {
+		return refuse("invalid depth-one failed verdict cause")
+	}
+	if err := s.previewRerunStart(prep, acc != nil, p, actor); err != nil {
+		return refuse(err.Error())
+	}
+	if err := s.checkedVerifyVoid(ctx, runRow.ID, prep.impl.ID, head, st.VerdictSequence, actor, reason); err != nil {
+		why := "voiding the failed merge-candidate verdict failed"
+		if errors.Is(err, errMergeCandidateVoidNotFailed) {
+			why += ": failed sequence or implement stage changed"
+		}
+		return refuse(s.rebaseVerifyFailure(ctx, runRow.ID, why, err) + "; no pass was started; check whether the head is still failed")
+	}
+	start, refusal := s.startMergeCandidateVerifyPass(ctx, runRow.ID, p, actor)
 	if refusal != nil {
 		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
 			"branch rebase: verify re-run voided the failed verdict but its pass could not be started",
 			slog.String("run_id", runRow.ID.String()),
 			slog.String("head_sha", head),
 			slog.String("reason", refusal.Reason))
+		why := cmp.Or(refusal.Public, "the verify pass could not be started")
 		return rebaseMergeCandidateFields{State: mergeCandidateStateUnverified, Rerun: true,
-			Refusal: refusal.Reason + "; the failed verdict WAS voided, so the head is now unverified — re-invoke fishhawk_rebase_run_branch (no flag needed) to start its pass"}
+			Refusal: why + "; the failed verdict WAS voided, so the head is now unverified — re-invoke fishhawk_rebase_run_branch (no flag needed) to start its pass"}
 	}
 	if start.State == mergeCandidateStateNotQueued {
-		return s.rebaseNotQueuedFields(ctx, runRow, head, true)
+		out := s.rebaseNotQueuedFields(ctx, prep.run, head, true)
+		out.Note = joinRebaseNote(out.Note, "The failed verdict WAS voided before queue eligibility changed. Retry plain rebase-branch when eligible.")
+		return out
 	}
 	out := rebaseMergeCandidateFields{State: start.State, Triggered: start.Triggered, Rerun: true}
 	if start.State == mergeCandidateStateInFlight {
@@ -1362,7 +1581,7 @@ func (s *Server) writeRebaseLineageAttribution(ctx context.Context, actor mergeC
 		// The merge already happened, so this does not unwind the response —
 		// but it is NOT reported as a clean success either.
 		appendWarning := "the base merge SUCCEEDED, but persisting the operator_commit_vouched lineage attribution for " + sha +
-			" FAILED (" + err.Error() + "), so the ADR-035 ledger still classifies the merge commit as FOREIGN and the run stays wedged." + rebaseVouchRequiredNote
+			" FAILED, so the ADR-035 ledger still classifies the merge commit as FOREIGN and the run stays wedged." + rebaseVouchRequiredNote
 		if warning != "" {
 			return warning + " " + appendWarning
 		}

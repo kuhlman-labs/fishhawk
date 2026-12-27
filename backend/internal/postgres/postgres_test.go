@@ -23,6 +23,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -691,6 +692,8 @@ func duplicateMigrationPrefixes(entries []string) []string {
 // the embed silently empties.
 func TestMigrations_EmbeddedFiles(t *testing.T) {
 	t.Parallel()
+	checkClockPair(t)
+	checkCutoverPair(t)
 	mfs := postgres.Migrations()
 	var entries []string
 	if err := fs.WalkDir(mfs, ".", func(path string, d fs.DirEntry, err error) error {
@@ -5433,6 +5436,93 @@ func TestStagesDispatchedAt_InsertDirectlyDispatched(t *testing.T) {
 	if !dispatchedAt.Equal(*createdAt) {
 		t.Errorf("dispatched_at %v != created_at %v after a direct-dispatched INSERT; the trigger did not stamp now() at insert time", dispatchedAt, createdAt)
 	}
+}
+
+// TestMigrate_StagesStateEnteredAt pins 0140 (#6519): a row parked before the
+// migration keeps NULL rather than a made-up time, a write that leaves state
+// alone never stamps, a transition does, an INSERT takes the arm with no OLD,
+// and the rollback removes the column, function and trigger while the 0001 and
+// 0072 triggers survive.
+func TestMigrate_StagesStateEnteredAt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	url := startContainer(t)
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("MigrateUp: %v", err)
+	}
+	downThrough(t, url, "0140")
+	pool, err := postgres.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer pool.Close()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	stageIDs := []uuid.UUID{uuid.New(), uuid.New()}
+	runID := uuid.New()
+	const insert = `INSERT INTO stages (id, run_id, sequence, stage_type, executor_kind, executor_ref, state)
+		 VALUES ($1, $2, $3, 'plan', 'agent', 'claude-code', 'awaiting_approval')`
+	exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind)
+		 VALUES ($1, 'r', 'feature_change', 'sha', 'cli', 'running', 'local')`, runID)
+	exec(insert, stageIDs[0], runID, 0)
+
+	if err := postgres.MigrateUp(url); err != nil {
+		t.Fatalf("re-apply 0140: %v", err)
+	}
+	// read returns state_entered_at and whether it equals updated_at, both
+	// stamped by triggers from the same transaction's now().
+	read := func(id uuid.UUID) (*time.Time, bool) {
+		t.Helper()
+		var at *time.Time
+		var same *bool
+		if err := pool.QueryRow(ctx, `SELECT state_entered_at, state_entered_at = updated_at FROM stages WHERE id = $1`, id).Scan(&at, &same); err != nil {
+			t.Fatalf("read stage: %v", err)
+		}
+		return at, same != nil && *same
+	}
+	const heartbeat = `UPDATE stages SET progress = '{"last_event":"assistant"}' WHERE id = $1`
+	exec(heartbeat, stageIDs[0])
+	if at, _ := read(stageIDs[0]); at != nil {
+		t.Errorf("a stage parked before 0140 reads %v, want NULL until its next transition", at)
+	}
+	exec(`UPDATE stages SET state = 'pending' WHERE id = $1`, stageIDs[0])
+	if at, same := read(stageIDs[0]); at == nil || !same {
+		t.Errorf("after a transition state_entered_at = %v (equal to updated_at: %v), want the transition's now()", at, same)
+	}
+
+	exec(insert, stageIDs[1], runID, 1)
+	inserted, _ := read(stageIDs[1])
+	if inserted == nil {
+		t.Fatal("state_entered_at is NULL after an INSERT")
+	}
+	exec(heartbeat, stageIDs[1])
+	exec(`UPDATE stages SET state = state WHERE id = $1`, stageIDs[1])
+	if at, same := read(stageIDs[1]); at == nil || !at.Equal(*inserted) || same {
+		t.Errorf("state_entered_at moved from %v to %v on writes that kept the state", inserted, at)
+	}
+
+	const objects = `SELECT
+		(SELECT count(*) FROM information_schema.columns WHERE table_name = 'stages' AND column_name = 'state_entered_at'),
+		(SELECT count(*) FROM pg_proc WHERE proname = 'fishhawk_stamp_stage_state_entered_at'),
+		(SELECT count(*) FROM pg_trigger WHERE tgname = 'stages_stamp_state_entered_at'),
+		(SELECT count(*) FROM pg_trigger WHERE tgname IN ('stages_set_updated_at', 'stages_stamp_dispatched_at'))`
+	check := func(when string, want [4]int) {
+		t.Helper()
+		var got [4]int
+		if err := pool.QueryRow(ctx, objects).Scan(&got[0], &got[1], &got[2], &got[3]); err != nil {
+			t.Fatalf("count objects: %v", err)
+		}
+		if got != want {
+			t.Errorf("%s: column, function, trigger, older triggers = %v, want %v", when, got, want)
+		}
+	}
+	check("after MigrateUp", [4]int{1, 1, 1, 2})
+	downThrough(t, url, "0140")
+	check("after the rollback", [4]int{0, 0, 0, 2})
 }
 
 // TestMigrateDown_ConcernNewEvidenceReversal pins 0069 (#2353, E60.8) in BOTH
@@ -11857,23 +11947,96 @@ func appendMigrationAudit(t *testing.T, db *pgx.Conn, id, stage uuid.UUID, categ
 }
 
 // Compare the old schema and populated rows across 0134 in both directions.
+// A5/A6: omitting either 0137 exclusion exposes the new indexes or
+// constraints as a change to the populated 0133 snapshot on upgrade.
 // Compute the expected downgrade independently of PostgreSQL array_remove.
 func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) string {
 	t.Helper()
 	return repositoryValue[string](t, read, `SELECT jsonb_build_array(
 		(SELECT jsonb_agg(indexdef ORDER BY indexname) FROM pg_indexes
-		 WHERE schemaname='public' AND tablename NOT IN ('plan_defects','child_pr_evidence')),
+		 WHERE schemaname='public' AND tablename NOT IN ('plan_defects','child_pr_evidence')
+		 AND NOT (tablename='receipt_expiry_progress' AND indexname='receipt_expiry_progress_pkey'
+		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
+		         AND indrelid=to_regclass('public.receipt_expiry_progress')
+		         AND indexrelid=to_regclass('public.receipt_expiry_progress_pkey')))
+		 AND NOT (tablename='receipt_cutover_observation' AND indexname='receipt_cutover_observation_pkey'
+		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary AND indkey='1'::int2vector
+		         AND indrelid=to_regclass('public.receipt_cutover_observation')
+		         AND indexrelid=to_regclass('public.receipt_cutover_observation_pkey')))
+		 AND NOT (tablename='run_terminal_clocks' AND indexname='run_terminal_clocks_pkey'
+		     AND EXISTS (SELECT FROM pg_index WHERE indisprimary
+		         AND indrelid=to_regclass('public.run_terminal_clocks')
+		         AND indexrelid=to_regclass('public.run_terminal_clocks_pkey')))
+		 AND NOT (tablename='operator_action_receipts' AND indexname IN (
+		     'operator_action_receipts_pkey', 'operator_action_receipts_caller_key_idx',
+		     'operator_action_receipts_key_target_idx', 'operator_action_receipts_target_id_idx',
+		     'operator_action_receipts_expiry_idx', 'operator_action_receipts_attempt_idx')
+		     AND EXISTS (SELECT FROM pg_index WHERE indrelid=to_regclass('public.operator_action_receipts')
+		         AND indexrelid=to_regclass('public.' || quote_ident(indexname))))),
 		(SELECT jsonb_agg(pg_get_triggerdef(oid) ORDER BY oid) FROM pg_trigger
-		 WHERE NOT tgisinternal AND tgrelid<>coalesce(to_regclass('child_pr_evidence'),0)),
+		 WHERE NOT tgisinternal AND tgrelid<>coalesce(to_regclass('child_pr_evidence'),0)
+		 AND (tgrelid IS DISTINCT FROM to_regclass('public.receipt_cutover_observation')
+		      OR tgname<>'receipt_cutover_observation_immutable'
+		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_reject_cutover_observation_change()')
+		      OR tgtype<>58 OR tgenabled<>'A' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)
+		 AND (tgrelid<>'public.stages'::regclass
+		      OR tgname<>'stages_stamp_state_entered_at'
+		      OR tgfoid IS DISTINCT FROM to_regprocedure('public.fishhawk_stamp_stage_state_entered_at()')
+		      OR tgtype<>23 OR tgenabled<>'O' OR tgnargs<>0 OR tgattr<>''::int2vector OR tgqual IS NOT NULL)),
 		(SELECT jsonb_agg(pg_get_constraintdef(oid) ORDER BY oid) FROM pg_constraint
 		 WHERE connamespace='public'::regnamespace AND conrelid<>coalesce(to_regclass('plan_defects'),0)
 		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_expiry_progress')
+		      OR (contype,conname) NOT IN (('p','receipt_expiry_progress_pkey'),
+		          ('c','receipt_expiry_progress_singleton_true'),('c','receipt_expiry_progress_cursor_null')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_cutover_observation')
+		      OR (contype,conname) NOT IN (
+		          ('p','receipt_cutover_observation_pkey'),('c','receipt_cutover_observation_singleton'),
+		          ('c','receipt_cutover_observation_service'),('c','receipt_cutover_observation_version'),
+		          ('c','receipt_cutover_observation_id'),('c','receipt_cutover_observation_instant'),
+		          ('c','receipt_cutover_observation_pid'),('c','receipt_cutover_observation_start'),
+		          ('c','receipt_cutover_observation_inert')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.run_terminal_clocks')
+		      OR (contype,conname) NOT IN (('p','run_terminal_clocks_pkey'),('f','run_terminal_clocks_run_id_fkey'),
+		          ('c','run_terminal_clocks_finite'),('c','run_terminal_clocks_inert')))
+		 AND (conrelid IS DISTINCT FROM to_regclass('public.operator_action_receipts')
+		      OR (contype,conname) NOT IN (
+		          ('p','operator_action_receipts_pkey'),
+		          ('f','operator_action_receipts_caller_account_id_fkey'),
+		          ('f','operator_action_receipts_target_run_id_fkey'),
+		          ('f','operator_action_receipts_audit_entry_id_fkey'),
+		          ('c','operator_action_receipts_inert'),
+		          ('c','operator_action_receipts_id'),
+		          ('c','operator_action_receipts_decided'),
+		          ('c','operator_action_receipts_caller'),
+		          ('c','operator_action_receipts_key'),
+		          ('c','operator_action_receipts_target'),
+		          ('c','operator_action_receipts_verb'),
+		          ('c','operator_action_receipts_actor_kind'),
+		          ('c','operator_action_receipts_actor_subject'),
+		          ('c','operator_action_receipts_head'),
+		          ('c','operator_action_receipts_version'),
+		          ('c','operator_action_receipts_fingerprint'),
+		          ('c','operator_action_receipts_audit'),
+		          ('c','operator_action_receipts_sequence'),
+		          ('c','operator_action_receipts_stage_id'),
+		          ('c','operator_action_receipts_result_id'),
+		          ('c','operator_action_receipts_attempt_id'),
+		          ('c','operator_action_receipts_disposition'),
+		          ('c','operator_action_receipts_queue'),
+		          ('c','operator_action_receipts_stage'),
+		          ('c','operator_action_receipts_state'),
+		          ('c','operator_action_receipts_result'),
+		          ('c','operator_action_receipts_transition'),
+		          ('c','operator_action_receipts_refusal'),
+		          ('c','operator_action_receipts_attempt'),
+		          ('c','operator_action_receipts_outcome')))
 		 AND conname NOT IN ('mcp_tokens_plan_defect_binding','mcp_tokens_plan_defect_grant')),
 		(SELECT jsonb_agg(ARRAY[relname::text,relrowsecurity::text,relforcerowsecurity::text] ORDER BY relname)
 		 FROM pg_class WHERE relname IN ('repositories','repository_names')),
 		(SELECT count(*) FROM pg_policies WHERE tablename IN ('repositories','repository_names')),
 		(SELECT to_jsonb(r) FROM repositories r), (SELECT to_jsonb(n) FROM repository_names n),
-		(SELECT to_jsonb(r) FROM runs r), (SELECT to_jsonb(s) FROM stages s),
+		(SELECT to_jsonb(r) FROM runs r), (SELECT to_jsonb(s)-'state_entered_at' FROM stages s),
 		(SELECT jsonb_agg(a ORDER BY sequence) FROM audit_entries a),
 		(SELECT jsonb_agg((to_jsonb(m)-'stage_id'-'stage_attempt'-'base_sha') ||
 		 CASE WHEN $1 THEN jsonb_build_object('scopes',to_jsonb(scopes)-'write:plan-defects')
@@ -12597,4 +12760,440 @@ func TestMigrateDown_ChildPREvidenceReversal(t *testing.T) {
 	if repositoryValue[int](t, read, "SELECT count(*) FROM child_pr_evidence") != 0 {
 		t.Fatal("unexpected backfill")
 	}
+}
+
+// Keep the journal rows separate. SetVersion truncates the journal, so compare
+// logical relation properties and identities, not storage files or statistics.
+// Only the reversal's 136 side omits the separately checked additions.
+func receiptCatalog(t *testing.T, db *pgx.Conn, omitProgress bool) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `WITH rels AS (
+		SELECT * FROM pg_class WHERE relnamespace='public'::regnamespace
+		AND NOT ($1 AND relname IN ('receipt_expiry_progress','receipt_expiry_progress_pkey'))
+	)
+	SELECT jsonb_build_array(
+		(SELECT jsonb_agg(jsonb_build_array(oid,relname,relkind,relowner,relacl,relam,relpersistence,
+			relrowsecurity,relforcerowsecurity,reloptions) ORDER BY oid) FROM rels),
+		(SELECT jsonb_agg(t ORDER BY oid) FROM pg_type t WHERE typnamespace='public'::regnamespace
+			AND NOT ($1 AND typname IN ('receipt_expiry_progress','_receipt_expiry_progress'))),
+		(SELECT jsonb_agg(a ORDER BY attrelid,attnum) FROM pg_attribute a WHERE attrelid IN (SELECT oid FROM rels)),
+		(SELECT jsonb_agg(d ORDER BY oid) FROM pg_attrdef d WHERE adrelid IN (SELECT oid FROM rels)),
+		(SELECT jsonb_agg(i ORDER BY indexrelid) FROM pg_index i WHERE indexrelid IN (SELECT oid FROM rels)),
+		(SELECT jsonb_agg(c ORDER BY oid) FROM pg_constraint c WHERE connamespace='public'::regnamespace
+			AND NOT ($1 AND conrelid IS NOT DISTINCT FROM to_regclass('public.receipt_expiry_progress'))),
+		(SELECT jsonb_agg(v ORDER BY viewname) FROM pg_views v WHERE schemaname='public'),
+		(SELECT jsonb_agg(p ORDER BY oid) FROM pg_proc p WHERE pronamespace='public'::regnamespace),
+		(SELECT jsonb_agg(t ORDER BY t.oid) FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid
+			WHERE r.relnamespace='public'::regnamespace),
+		(SELECT jsonb_agg(p ORDER BY p.oid) FROM pg_policy p JOIN pg_class r ON r.oid=p.polrelid
+			WHERE r.relnamespace='public'::regnamespace)
+	)::text`, omitProgress)
+}
+
+func receiptLegacyRows(t *testing.T, db *pgx.Conn) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `SELECT jsonb_build_array(
+		(SELECT jsonb_agg(jsonb_build_array(xmin,r) ORDER BY id) FROM runs r),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,s) ORDER BY id) FROM stages s),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,m) ORDER BY id) FROM mcp_tokens m),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,a) ORDER BY sequence) FROM audit_entries a),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,p) ORDER BY source_sequence) FROM plan_defects p),
+		(SELECT jsonb_agg(jsonb_build_array(xmin,e) ORDER BY id) FROM child_pr_evidence e)
+	)::text`)
+}
+
+func receiptJournal(t *testing.T, db *pgx.Conn) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `SELECT coalesce(string_agg(version||'/'||dirty, ',' ORDER BY version,dirty),'')
+		FROM public.schema_migrations`)
+}
+
+func checkReceiptVersion(t *testing.T, url string, db *pgx.Conn, version uint, dirty bool) {
+	t.Helper()
+	rows := receiptJournal(t, db)
+	got, marked, err := postgres.MigrateVersion(url)
+	if rows != fmt.Sprintf("%d/%t", version, dirty) || got != version || marked != dirty || err != nil {
+		t.Fatalf("journal %q, MigrateVersion %d/%t err=%v, want %d/%t", rows, got, marked, err, version, dirty)
+	}
+}
+
+// Read all committed rows before inspecting definitions or attempting down.
+func receiptSeed(t *testing.T, db *pgx.Conn) string {
+	t.Helper()
+	var count int
+	var xmin string
+	err := db.QueryRow(t.Context(), `SELECT count(*), coalesce(string_agg(xmin::text, ',')
+		FILTER (WHERE singleton IS TRUE AND cursor_id IS NULL),'') FROM public.receipt_expiry_progress`).Scan(&count, &xmin)
+	if err != nil || count != 1 || xmin == "" {
+		t.Fatalf("progress rows=%d TRUE/NULL xmin=%q err=%v, want one seed", count, xmin, err)
+	}
+	return xmin
+}
+
+func checkReceiptAdditions(t *testing.T, db *pgx.Conn) {
+	t.Helper()
+	if !repositoryValue[bool](t, db, `SELECT c.relkind='r' AND c.relpersistence='p' AND am.amname='heap'
+		AND c.relrowsecurity AND NOT c.relforcerowsecurity AND c.relowner=current_user::regrole
+		AND t.oid='public.receipt_expiry_progress'::regtype AND t.typrelid=c.oid
+		AND t.typarray='public._receipt_expiry_progress'::regtype
+		FROM pg_class c JOIN pg_am am ON am.oid=c.relam JOIN pg_type t ON t.oid=c.reltype
+		WHERE c.oid='public.receipt_expiry_progress'::regclass`) {
+		t.Fatal("wrong progress heap, owner, RLS or composite/array types")
+	}
+	if !repositoryValue[bool](t, db, `SELECT array_agg(attname||':'||atttypid::regtype||':'||attnotnull ORDER BY attnum)
+		= ARRAY['singleton:boolean:true','cursor_id:uuid:false'] AND NOT bool_or(atthasdef)
+		FROM pg_attribute WHERE attrelid='public.receipt_expiry_progress'::regclass AND attnum>0 AND NOT attisdropped`) {
+		t.Fatal("unexpected progress columns")
+	}
+	if !repositoryValue[bool](t, db, `SELECT count(*)=1 AND bool_and(indisprimary AND indisunique
+		AND indexrelid='public.receipt_expiry_progress_pkey'::regclass)
+		FROM pg_index WHERE indrelid='public.receipt_expiry_progress'::regclass`) {
+		t.Fatal("expected precisely the progress primary index")
+	}
+	if !repositoryValue[bool](t, db, `SELECT array_agg(conname||':'||pg_get_constraintdef(oid) ORDER BY conname) = ARRAY[
+		'receipt_expiry_progress_cursor_null:CHECK ((cursor_id IS NULL))',
+		'receipt_expiry_progress_pkey:PRIMARY KEY (singleton)',
+		'receipt_expiry_progress_singleton_true:CHECK ((singleton IS TRUE))']
+		FROM pg_constraint WHERE conrelid='public.receipt_expiry_progress'::regclass`) {
+		t.Fatal("unexpected progress constraints")
+	}
+}
+
+func TestMigrateDown_ReceiptExpiryProgressReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	files, err := fs.Glob(postgres.Migrations(), "0136_*")
+	if err != nil || !reflect.DeepEqual(files, []string{"0136_receipt_expiry_progress.down.sql", "0136_receipt_expiry_progress.up.sql"}) {
+		t.Fatalf("unexpected 0136 pair: %v, err=%v", files, err)
+	}
+	url := startContainer(t)
+	historicalPrefix(t, url, "0135")
+	db := historicalOpen(t, timer, url, 135)
+	checkReceiptVersion(t, url, db.reader, 135, false)
+	f := newChildPRFixture(t, db.writer, nil)
+	repositoryExec(t, db.writer, insertPlanDefectToken, f.run, []string{"write:plan-defects"}, f.stage, "attempt", strings.Repeat("a", 40))
+	report := appendMigrationAudit(t, db.writer, f.run, f.stage, "plan_defect", `{"report":{"assumption":"fixture"}}`)
+	repositoryExec(t, db.writer, insertPlanDefectIndex, report.Sequence, report.EntryHash, nil, f.run, f.stage)
+	upload := f.source(t, db.writer, "trace_uploaded")
+	proof, err := auditdb.New(db.writer).InsertChildPREvidence(t.Context(), childPRParams(upload, "upload", "A", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, rows := receiptCatalog(t, db.reader, false), receiptLegacyRows(t, db.reader)
+	check := func(read *pgx.Conn, applied bool) {
+		t.Helper()
+		checkPlanDefectCatalog(t, read, true)
+		got, err := auditdb.New(read).GetChildPREvidence(t.Context(), childPRLookup(proof))
+		if err != nil || !reflect.DeepEqual(auditdb.ChildPrEvidence(got), proof) {
+			t.Fatalf("0135 evidence binding changed: %v", err)
+		}
+		if receiptLegacyRows(t, read) != rows {
+			t.Fatal("0136 changed earlier rows or xmin")
+		}
+		if receiptCatalog(t, read, applied) != catalog {
+			t.Fatal("0136 changed earlier public catalog or left unexpected objects")
+		}
+	}
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, url, "0136")
+		read := migrationConn(t, url)
+		checkReceiptVersion(t, url, read, 136, false)
+		receiptSeed(t, read)
+		checkReceiptAdditions(t, read)
+		check(read, true)
+	}
+	up()
+	downThrough(t, url, "0137")
+	if err := postgres.MigrateDown(url); err != nil {
+		t.Fatal(err)
+	}
+	read := migrationConn(t, url)
+	checkReceiptVersion(t, url, read, 135, false)
+	if repositoryValue[bool](t, read, "SELECT to_regclass('public.receipt_expiry_progress') IS NOT NULL") {
+		t.Fatal("progress table survived clean 135")
+	}
+	check(read, false)
+	up()
+}
+
+func receiptJournalIdentity(t *testing.T, db *pgx.Conn) string {
+	t.Helper()
+	return repositoryValue[string](t, db, `SELECT coalesce(jsonb_agg(jsonb_build_array(version,dirty,xmin)
+		ORDER BY version,dirty,xmin::text)::text,'[]') FROM public.schema_migrations`)
+}
+
+func TestReceiptProgressMarker(t *testing.T) {
+	sql, err := fs.ReadFile(postgres.Migrations(), "0136_receipt_expiry_progress.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, setup, journal string
+	}{
+		{"clean-136", "", "136/false"},
+		{"clean-135", "UPDATE public.schema_migrations SET version=135", "135/false"},
+		{"dirty-136", "UPDATE public.schema_migrations SET dirty=true", "136/true"},
+		{"multiple", "INSERT INTO public.schema_migrations VALUES (135,true)", "135/true,136/false"},
+		{"empty", "DELETE FROM public.schema_migrations", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timer := pg16StartTiming(t)
+			defer timer.done()
+			url := startContainer(t)
+			historicalPrefix(t, url, "0136")
+			db := historicalOpen(t, timer, url, 136)
+			if tc.setup != "" {
+				repositoryExec(t, db.writer, tc.setup)
+			}
+			if got := receiptJournal(t, db.reader); got != tc.journal {
+				t.Fatalf("arranged journal %q, want %q", got, tc.journal)
+			}
+			before := receiptJournalIdentity(t, db.reader)
+			catalog, xmin := receiptCatalog(t, db.reader, false), receiptSeed(t, db.reader)
+			_, err := db.writer.Exec(t.Context(), string(sql), pgx.QueryExecModeSimpleProtocol)
+			read := migrationConn(t, url)
+			after := receiptJournalIdentity(t, read)
+			present := repositoryValue[bool](t, read, "SELECT to_regclass('public.receipt_expiry_progress') IS NOT NULL")
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Code != "P0001" ||
+				pg.Message != "0136 down: expected exactly one dirty 135 migration marker" ||
+				!strings.Contains(pg.Detail, "Stop and check the actual schema and migration journal separately") {
+				t.Errorf("want 0136 marker refusal with recovery advice, got %v, journal %s -> %s, table present=%t", err, before, after, present)
+			} else {
+				t.Logf("%s %s: %s", pg.Code, pg.Message, pg.Detail)
+			}
+			if after != before || !present || receiptSeed(t, read) != xmin || receiptCatalog(t, read, false) != catalog {
+				t.Fatalf("direct down changed journal %s -> %s, table present=%t or seed/catalog changed", before, after, present)
+			}
+			switch tc.name {
+			case "clean-136":
+				checkReceiptVersion(t, url, read, 136, false)
+			case "clean-135":
+				checkReceiptVersion(t, url, read, 135, false)
+			case "dirty-136":
+				checkReceiptVersion(t, url, read, 136, true)
+			}
+		})
+	}
+}
+
+func TestReceiptProgressDependentView(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	url := startContainer(t)
+	historicalPrefix(t, url, "0136")
+	db := historicalOpen(t, timer, url, 136)
+	downThrough(t, url, "0137")
+	checkReceiptVersion(t, url, db.reader, 136, false)
+	repositoryExec(t, db.writer, `CREATE VIEW public.progress_reader AS
+		SELECT singleton,cursor_id FROM public.receipt_expiry_progress`)
+	checkView := func(read *pgx.Conn) {
+		t.Helper()
+		if !repositoryValue[bool](t, read, `SELECT count(*)=1 AND bool_and(singleton IS TRUE AND cursor_id IS NULL)
+			FROM public.progress_reader`) {
+			t.Fatal("dependent view must return the seed")
+		}
+	}
+	checkView(db.reader)
+	catalog, xmin := receiptCatalog(t, db.reader, false), receiptSeed(t, db.reader)
+	err := postgres.MigrateDown(url)
+	read := migrationConn(t, url)
+	var body database.Error
+	var pg *pgconn.PgError
+	if !errors.As(err, &body) || !errors.As(body.OrigErr, &pg) || pg.Code != "2BP01" ||
+		!strings.Contains(pg.Message, "receipt_expiry_progress") || !strings.Contains(pg.Detail, "progress_reader") {
+		objects := repositoryValue[string](t, read, `SELECT jsonb_build_array(to_regclass('public.receipt_expiry_progress'),
+			to_regclass('public.progress_reader'))::text`)
+		t.Fatalf("want 2BP01 naming dependent view, got %v, journal=%s table/view=%s", pg, receiptJournal(t, read), objects)
+	}
+	t.Logf("%s %s: %s", pg.Code, pg.Message, pg.Detail)
+	journal := receiptJournalIdentity(t, read)
+	check := func(read *pgx.Conn) {
+		t.Helper()
+		checkReceiptVersion(t, url, read, 135, true)
+		checkView(read)
+		if receiptJournalIdentity(t, read) != journal || receiptSeed(t, read) != xmin || receiptCatalog(t, read, false) != catalog {
+			t.Fatal("refusal or retry rewrote the dirty marker, seed, table or view")
+		}
+	}
+	check(read)
+	for _, retry := range []func(string) error{postgres.MigrateUp, postgres.MigrateDown} {
+		var dirty migrate.ErrDirty
+		if err := retry(url); !errors.As(err, &dirty) || dirty.Version != 135 {
+			t.Fatalf("retry: want ErrDirty at 135, got %v", err)
+		}
+		check(migrationConn(t, url))
+	}
+}
+
+func TestReceiptProgressSnapshotExclusions(t *testing.T) {
+	for _, tc := range []struct{ name, ddl, witness string }{
+		{"near-index", "CREATE INDEX receipt_expiry_progress_pkey_extra ON public.receipt_expiry_progress(cursor_id)",
+			"SELECT to_regclass('public.receipt_expiry_progress_pkey_extra') IS NOT NULL"},
+		{"other-relation", "ALTER TABLE public.runs ADD CONSTRAINT receipt_expiry_progress_cursor_null CHECK (repo IS NOT NULL)",
+			`SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.runs'::regclass
+				AND contype='c' AND conname='receipt_expiry_progress_cursor_null')`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timer := pg16StartTiming(t)
+			defer timer.done()
+			url := startContainer(t)
+			historicalPrefix(t, url, "0135")
+			db := historicalOpen(t, timer, url, 135)
+			repositoryExec(t, db.writer, insertRepositoryRun, uuid.New())
+			before := planDefectLegacySnapshot(t, db.reader, false)
+			historicalPrefix(t, url, "0136")
+			read := migrationConn(t, url)
+			checkReceiptVersion(t, url, read, 136, false)
+			checkReceiptAdditions(t, read)
+			if planDefectLegacySnapshot(t, read, false) != before {
+				t.Fatal("the progress PK index or its three constraints leaked into the legacy snapshot")
+			}
+			repositoryExec(t, db.writer, tc.ddl)
+			after := migrationConn(t, url)
+			if !repositoryValue[bool](t, after, tc.witness) {
+				t.Fatalf("missing committed object after %s", tc.ddl)
+			}
+			if planDefectLegacySnapshot(t, after, false) == before {
+				t.Fatalf("legacy snapshot hid committed %s", tc.ddl)
+			}
+		})
+	}
+}
+
+// A3/A4: a no-op up or an omitted final DROP advances the journal but
+// leaves the wrong physical schema. Verify both independently at each step.
+func TestMigrateDown_OperatorActionReceiptsReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	files, err := fs.Glob(postgres.Migrations(), "0137_*")
+	if err != nil || !reflect.DeepEqual(files, []string{op137Down, op137Up}) {
+		t.Fatalf("unexpected 0137 pair: %v, err=%v", files, err)
+	}
+	url := startContainer(t)
+	historicalPrefix(t, url, "0136")
+	db := historicalOpen(t, timer, url, 136)
+	checkReceiptVersion(t, url, db.reader, 136, false)
+	populateProgressHistory(t, db)
+	before, rows, seed := receiptCatalog(t, db.reader, false), receiptLegacyRows(t, db.reader), receiptSeed(t, db.reader)
+	check := func(version uint, applied bool) {
+		t.Helper()
+		read := migrationConn(t, url)
+		checkReceiptVersion(t, url, read, version, false)
+		present := repositoryValue[bool](t, read, "SELECT to_regclass('public.operator_action_receipts') IS NOT NULL")
+		t.Logf("journal=%s heap=%t cursor xmin=%s", receiptJournal(t, read), present, receiptSeed(t, read))
+		if present != applied {
+			t.Fatalf("operator_action_receipts present=%t at clean %d, want %t", present, version, applied)
+		}
+		if receiptLegacyRows(t, read) != rows || receiptSeed(t, read) != seed {
+			t.Fatal("0137 changed earlier data, audit chain or progress xmin")
+		}
+		after := receiptCatalog(t, read, false)
+		if !applied {
+			if after != before {
+				t.Fatal("0137 objects survived reversal or earlier catalog changed")
+			}
+			return
+		}
+		op137CheckInert(t, read)
+		// The new FKs add internal triggers on earlier relations too. Each
+		// original catalog entry must still be present in its original group.
+		if repositoryValue[bool](t, read, `SELECT EXISTS (
+			SELECT ordinality, jsonb_array_elements(nullif(value, 'null')) FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY
+			EXCEPT ALL
+			SELECT ordinality, jsonb_array_elements(nullif(value, 'null')) FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY
+		)`, before, after) {
+			t.Fatal("0137 changed earlier public catalog")
+		}
+	}
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, url, "0137")
+		downThrough(t, url, "0138")
+		check(137, true)
+	}
+	up()
+	if err := postgres.MigrateDown(url); err != nil {
+		t.Fatal(err)
+	}
+	check(136, false)
+	up()
+}
+
+func checkClockPair(t *testing.T) {
+	t.Helper()
+	files, err := fs.Glob(postgres.Migrations(), "0138_*")
+	if err != nil || !reflect.DeepEqual(files, []string{clockDown, clockUp}) {
+		t.Fatalf("unexpected 0138 pair: %v, err=%v", files, err)
+	}
+}
+
+func TestMigrateDown_RunTerminalClocksReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	checkClockPair(t)
+	dsn := startContainer(t)
+	historicalPrefix(t, dsn, "0137")
+	db := historicalOpen(t, timer, dsn, 137)
+	before := clockPrefix(t, db)
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, dsn, "0138")
+		read := clockRead(t, dsn)
+		checkReceiptVersion(t, dsn, read, 138, false)
+		clockPrevious(t, read, before)
+	}
+	up()
+	if err := postgres.MigrateDown(dsn); err != nil {
+		t.Fatal(err)
+	}
+	read := clockRead(t, dsn)
+	checkReceiptVersion(t, dsn, read, 137, false)
+	after := opCatSnapshot(t, read)
+	before.journal = after.journal
+	if after != before {
+		t.Fatalf("clean 137 failed to restore prefix: clock=%d routine=%d", after.clockOID, after.trackerOID)
+	}
+	up()
+}
+
+func checkCutoverPair(t *testing.T) {
+	t.Helper()
+	files, err := fs.Glob(postgres.Migrations(), "0139_*")
+	if err != nil || !reflect.DeepEqual(files, []string{cutoverDown, cutoverUp}) {
+		t.Fatalf("unexpected 0139 pair: %v, err=%v", files, err)
+	}
+}
+
+func TestMigrateDown_ReceiptCutoverObservationReversal(t *testing.T) {
+	timer := pg16StartTiming(t)
+	defer timer.done()
+	checkCutoverPair(t)
+	db := clockClone(t, timer)
+	populateProgressHistory(t, db)
+	db.boundRun(t)
+	repositoryExec(t, db.writer, clockInsertRun, uuid.New(), "succeeded")
+	before := opCatSnapshot(t, db.reader)
+	up := func() {
+		t.Helper()
+		if err := op137Step(db.url, cutoverPairs(t), true); err != nil {
+			t.Fatal(err)
+		}
+		read := clockRead(t, db.url)
+		checkReceiptVersion(t, db.url, read, 139, false)
+		cutoverPrevious(t, read, before)
+	}
+	up()
+	if err := postgres.MigrateDown(db.url); err != nil {
+		t.Fatal(err)
+	}
+	read := clockRead(t, db.url)
+	checkReceiptVersion(t, db.url, read, 138, false)
+	after := clockCheck(t, read)
+	before.journal = after.journal
+	if after != before {
+		t.Fatalf("0139 down changed the clean 138 prefix: heap=%d guard=%d trigger=%d", after.cutoverOID, after.guardOID, after.triggerOID)
+	}
+	up()
 }

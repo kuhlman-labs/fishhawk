@@ -326,6 +326,7 @@ func TestCost_PricesLiveModelIDs(t *testing.T) {
 		"claude-opus-4-8",
 		"claude-opus-5",
 		"claude-opus-5-5",
+		"claude-opus-5-6",
 		"claude-fable-5",
 		"claude-fable-5-1",
 		"claude-fable-5-2",
@@ -333,6 +334,7 @@ func TestCost_PricesLiveModelIDs(t *testing.T) {
 		"claude-sonnet-4-6",
 		"claude-sonnet-5",
 		"claude-sonnet-5-5",
+		"claude-sonnet-5-6",
 		"claude-haiku-4-5",
 		"gpt-5.5",
 		"gpt-5.6-terra",
@@ -396,7 +398,7 @@ func TestCost_NegativeTokensClamped(t *testing.T) {
 
 // TestCacheRates_Multipliers is the values/drift guard for the cache-aware
 // rates (#1343): a wrong constant fails CI here rather than silently
-// mispricing cached tokens. The Anthropic families price cache READ at 0.1x
+// mispricing cached tokens. Most Anthropic families price cache READ at 0.1x
 // the family input rate and cache WRITE at 1.25x the family input rate (the
 // 5-minute-TTL baseline), verified against the Anthropic prompt-caching
 // pricing. gpt-5.5 prices cache READ at OpenAI's published cached-input
@@ -416,9 +418,10 @@ func TestCacheRates_Multipliers(t *testing.T) {
 		{family: "claude-haiku", wantReadMultiplier: 0.1, wantReadPerToken: 0.1 / 1_000_000, wantWritePerToken: 1.25 / 1_000_000},
 		{family: "claude-sonnet-5", wantReadMultiplier: 0.1, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 2.5 / 1_000_000},
 		{family: "claude-mythos-5", wantReadMultiplier: 0.1, wantReadPerToken: 1.0 / 1_000_000, wantWritePerToken: 12.5 / 1_000_000},
-		// The read-discount exceptions: Opus 5.5 reads at 0.05x, Fable 5.1 /
-		// Mythos 5.1 and Fable 5.2 / Mythos 5.2 at 0.025x; write stays 1.25x input.
+		// Discounted reads still carry the standard 1.25x write rate.
 		{family: "claude-opus-5-5", wantReadMultiplier: 0.05, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 5.0 / 1_000_000},
+		{family: "claude-opus-5-6", wantReadMultiplier: 0.05, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 5.0 / 1_000_000},
+		{family: "claude-sonnet-5-6", wantReadMultiplier: 0.05, wantReadPerToken: 0.1 / 1_000_000, wantWritePerToken: 2.5 / 1_000_000},
 		{family: "claude-fable-5-1", wantReadMultiplier: 0.025, wantReadPerToken: 0.25 / 1_000_000, wantWritePerToken: 12.5 / 1_000_000},
 		{family: "claude-mythos-5-1", wantReadMultiplier: 0.025, wantReadPerToken: 0.25 / 1_000_000, wantWritePerToken: 12.5 / 1_000_000},
 		{family: "claude-fable-5-2", wantReadMultiplier: 0.025, wantReadPerToken: 0.2 / 1_000_000, wantWritePerToken: 10.0 / 1_000_000},
@@ -467,7 +470,7 @@ func TestCacheRates_Multipliers(t *testing.T) {
 	// Anthropic write is 1.25x input; pin the multiplier directly too.
 	// The whole gpt-5.6 family and gpt-6-astra carry the same 1.25x write
 	// premium (unlike gpt-5.5).
-	for _, family := range []string{"claude-opus", "claude-opus-5-5", "claude-fable", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2", "claude-sonnet", "claude-sonnet-5", "claude-haiku", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"} {
+	for _, family := range []string{"claude-opus", "claude-opus-5-5", "claude-opus-5-6", "claude-fable", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2", "claude-sonnet", "claude-sonnet-5", "claude-sonnet-5-6", "claude-haiku", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"} {
 		r := familyRates[family]
 		approx(t, r.cacheWritePerToken, 1.25*r.inputPerToken)
 	}
@@ -478,7 +481,7 @@ func TestCacheRates_Multipliers(t *testing.T) {
 // for every live model id, so a non-cache-aware caller routed through the new
 // entry point is unaffected.
 func TestCostWithCache_ReducesToCost(t *testing.T) {
-	for _, model := range []string{"claude-opus-4-8", "claude-opus-5-5", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-sonnet-4-6", "claude-sonnet-5-5", "claude-haiku-4-5", "gpt-5.5", "gpt-5.6-terra", "gpt-6-astra", "gpt-6.3-astra", "gemini-4-neon-high", "gemini-4-carbon-low", "gemini-4-hydrogen-medium", "gemini-pro-orchestrator-neon", "gemini-2.5-pro"} {
+	for _, model := range []string{"claude-opus-4-8", "claude-opus-5-5", "claude-opus-5-6", "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-sonnet-4-6", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-haiku-4-5", "gpt-5.5", "gpt-5.6-terra", "gpt-6-astra", "gpt-6.3-astra", "gemini-4-neon-high", "gemini-4-carbon-low", "gemini-4-hydrogen-medium", "gemini-pro-orchestrator-neon", "gemini-2.5-pro"} {
 		t.Run(model, func(t *testing.T) {
 			wantUSD, wantOK := Cost(model, 1_234_567, 89_012)
 			gotUSD, gotOK := CostWithCache(model, 1_234_567, 0, 0, 89_012)
@@ -524,6 +527,30 @@ func costOneDimension(model string, dim int) (float64, bool) {
 	var args [4]int
 	args[dim] = 1_000_000
 	return CostWithCache(model, args[0], args[1], args[2], args[3])
+}
+
+func TestCostWithCache_Claude56Rates(t *testing.T) {
+	for _, tc := range []struct {
+		model string
+		want  [4]float64 // fresh, cache read, 5-minute cache write, output per 1M
+	}{
+		{"claude-opus-5-6", [4]float64{4, 0.20, 5, 20}},
+		{"claude-sonnet-5-6", [4]float64{2, 0.10, 2.50, 10}},
+		{"claude-opus-5-5", [4]float64{4, 0.20, 5, 20}},
+		{"claude-sonnet-5-5", [4]float64{2, 0.20, 2.50, 10}},
+	} {
+		for _, model := range []string{tc.model, tc.model + "-high"} {
+			t.Run(model, func(t *testing.T) {
+				for dim, want := range tc.want {
+					got, ok := costOneDimension(model, dim)
+					if !ok {
+						t.Fatal("model is unpriced")
+					}
+					approx(t, got, want)
+				}
+			})
+		}
+	}
 }
 
 // TestCostWithCache_GPT63AstraRatesIndividually pins each of the four
@@ -604,17 +631,15 @@ func TestCost_GPT63UnpublishedSiblingsUnpriced(t *testing.T) {
 	}
 }
 
-// TestAsOf_VintageCoversGPT63Astra pins that the price vintage is not older
-// than the GPT-6.3 Astra release the table prices, and that the README's
-// documented vintage is the constant — so the two cannot drift apart.
-func TestAsOf_VintageCoversGPT63Astra(t *testing.T) {
+// Keep the table and README in sync with the latest priced release.
+func TestAsOf_VintageCoversClaude56(t *testing.T) {
 	asOf, err := time.Parse("2006-01-02", AsOf)
 	if err != nil {
 		t.Fatalf("AsOf %q is not a 2006-01-02 date: %v", AsOf, err)
 	}
-	release := time.Date(2026, time.December, 11, 0, 0, 0, 0, time.UTC)
+	release := time.Date(2026, time.December, 21, 0, 0, 0, 0, time.UTC)
 	if asOf.Before(release) {
-		t.Errorf("AsOf %s predates the GPT-6.3 Astra release %s the table prices", AsOf, release.Format("2006-01-02"))
+		t.Errorf("AsOf %s predates the Claude 5.6 release %s the table prices", AsOf, release.Format("2006-01-02"))
 	}
 	readme, err := os.ReadFile("README.md")
 	if err != nil {

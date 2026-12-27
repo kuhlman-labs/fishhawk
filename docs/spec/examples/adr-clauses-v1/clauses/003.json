@@ -1,0 +1,16 @@
+{
+  "schema_version": "adr-clauses-v1",
+  "adr_id": "ADR-003",
+  "scope": ["src/**"],
+  "clauses": [
+    {"id": "ADR-003.pack", "kind": "rule", "paths": ["src/**"], "heading_path": ["Decision", "Amendment"],
+     "quote": "- **Storage.** Pack records together using the encoding from ADR-001.", "qualifies": []}
+  ],
+  "relationships": [
+    {"id": "ADR-003.extend", "kind": "amends", "from": "ADR-003.pack", "to": "ADR-001.store"},
+    {"id": "ADR-003.encoding", "kind": "incorporates", "from": "ADR-003.pack", "to": "ADR-001.format"},
+    {"id": "ADR-003.replace", "kind": "supersedes", "from": "ADR-003.pack", "to": "ADR-002.legacy"}
+  ],
+  "exclusions": [],
+  "deviations": []
+}

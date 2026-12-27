@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { api, ApiClientError } from '@/api/client';
 import { AuthContext } from './auth-context';
 import type { AuthStatus, User } from './types';
 
@@ -48,11 +49,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     try {
-      await fetch('/v0/auth/logout', { method: 'POST', credentials: 'include' });
-    } catch {
-      // The server may already consider us signed out (network
-      // partition, expired session). Either way, drop local state
-      // so the UI matches the user's intent.
+      await api.signOut();
+    } catch (error) {
+      // An ended session is what was asked for. Anything else leaves the person
+      // signed in, so the page must not say otherwise.
+      if (!(error instanceof ApiClientError && error.status === 401)) throw error;
     }
     setState({ status: 'unauthenticated', user: null });
   }, []);

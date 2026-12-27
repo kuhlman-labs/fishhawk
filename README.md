@@ -32,6 +32,8 @@ The Web UI (plan review, approvals, per-run audit log) is optional:
 make dev-frontend           # in another terminal: http://localhost:5173 (proxies /v0)
 ```
 
+To serve the UI and the API on one port instead, run `make build-frontend`, then start fishhawkd with `FISHHAWKD_WEB_DIR=frontend/dist` and open http://localhost:8080. `scripts/dev up` does both.
+
 Without a GitHub App configured, the OAuth and webhook endpoints respond 503 — runs, plans, and the audit log still work. Trace storage is opt-in: run `make s3-init` once (it creates the `fishhawk-traces` bucket in the RustFS container and is safe to rerun), then uncomment the trace-storage block in `.env`. A stack created before RustFS replaced MinIO (#3386) keeps its old `fishhawk-minio` container and `fishhawk-minio-data` volume: `make up` creates the new `fishhawk-rustfs` service alongside them; remove the leftovers with `docker rm -f fishhawk-minio && docker volume rm fishhawk_fishhawk-minio-data`. To wire up sign-in and GitHub events, see [`docs/github-app/README.md`](docs/github-app/README.md).
 
 ### A sample workflow

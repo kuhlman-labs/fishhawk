@@ -208,21 +208,21 @@ A pictorial mark can come later (v1 or v2). When it does:
 - **If a mark is desired, prefer abstract.** A geometric form that suggests precision, focus, dive, or watching — without being a bird. A triangular dive arc, a focused crosshair, an abstract wing form. Symbolism, not illustration.
 - **Avoid the obvious shield/lock/checkmark security tropes.** Fishhawk is not a security product in visual identity, even though governance is part of what it does.
 
-### Color direction
+### Color
 
-The color system should signal *technical seriousness with a hint of place.*
+Fishhawk uses its own palette, **Blackwater**: tannin brown, mist and water blue, after Florida's dark, slow rivers. The captain chose it on 2026-12-26. It belongs to Fishhawk only; other Pandion Labs products keep their own palette.
 
-**Recommended palette direction (for a designer to refine):**
+- **Brown and mist** carry almost everything: text, backgrounds and primary buttons.
+- **Water blue** means one thing in the product: something is waiting for you.
+- **Red, amber and olive** report failure, warning and success. They are muted to sit with the palette, and always appear with a word.
+- **Work that is going well has no color.**
 
-- **Primary:** A deep, slightly desaturated blue-green. Not navy (too corporate). Not teal (too consumer-tech). Something closer to a deep cypress green or a slate blue with green undertones — earned from the Florida natural-world reference without being on-the-nose.
-- **Secondary / accent:** A warm neutral — sand, oat, parchment — for backgrounds and quiet surfaces. Provides warmth and prevents the brand from feeling clinical.
-- **Functional accent:** A single bright color used sparingly for calls-to-action and approvals. Suggested direction: a warm amber or rust-orange, drawn from sunset/clay tones rather than the typical SaaS-bright orange. Used for *approval* states specifically — the affirmative human action that makes Fishhawk go.
-- **Status colors:** Standard semantic palette (red for errors, amber for warnings, green for success), but desaturated to match the overall palette.
+Exact light and dark values, contrast ratios and usage rules are in the [Web UI style guide](../frontend/STYLE_GUIDE.md#color).
 
 What to avoid:
 
 - Bright tech blues (#0066FF and family) — over-used, feels like every SaaS product.
-- Pure black on pure white — feels stark and inhuman. Use very dark blue-black or warm-gray blacks against off-white.
+- Pure black on pure white — feels stark and inhuman.
 - Gradients as a primary visual treatment — feels dated and decorative.
 - "Compliance vendor purple" or "security vendor red" — Fishhawk is not those products.
 
@@ -249,9 +249,9 @@ Limited use of photography for v0. When used:
 
 ### Product UI principles
 
-The application UI should match the brand voice: direct, technical, calm. Specific principles:
+The application UI should match the brand voice: direct, technical, calm. The [Web UI style guide](../frontend/STYLE_GUIDE.md) turns these principles into rules:
 
-- **Information density appropriate to the user.** Senior engineers can handle dense information; don't over-simplify.
+- **Less, chosen well.** Agents produce more than a person can absorb. Show what needs a decision and the evidence that decides it, and keep full detail one step away.
 - **Restraint with color.** Color is used to communicate state (approved, pending, failed), not to decorate.
 - **Typographic hierarchy over decorative dividers.** Whitespace, type weight, and scale do most of the work.
 - **The audit log is a first-class surface.** It should feel substantial and queryable, not buried in a settings menu. The audit log is the product's most distinctive surface; design it like a tool, not like a side feature.
@@ -316,10 +316,9 @@ This methodology should land as a feature of the brand, not as a gimmick. The ho
 These are real branding decisions that should not be made yet:
 
 - **Pictorial logo / mark.** Defer until v1 or until a designer with the right taste is engaged. Wordmark-only is correct for v0.
-- **Full color system with hex codes and accessibility ratings.** A designer should produce this once the wordmark is set.
 - **Custom typography.** Use open-source defaults (Inter + a monospace) until and unless a designer recommends licensed type. Don't license type prematurely.
 - **Brand photography style guide.** Defer until photography is actually being used.
-- **Motion / animation guidelines.** Defer until the product or marketing site needs motion in a meaningful way.
+- **Brand motion / animation guidelines.** Defer until the marketing site needs motion in a meaningful way. Product motion is covered by the Web UI style guide.
 - **Sub-brand or product-line naming.** Defer until there's a second product or tier worth naming. Premature sub-branding fragments attention.
 - **Mascot or brand character.** Recommended: never. The osprey is referenced; it does not need a Fishhawk mascot named "Ozzie."
 
@@ -330,7 +329,7 @@ These are real branding decisions that should not be made yet:
 When a designer is engaged to produce the actual brand guide, they will need answers to these questions. Founders should think through them before the kickoff:
 
 1. **Wordmark casing:** "fishhawk" (all lowercase) or "Fishhawk" (sentence case) or "FISHHAWK" (all caps)? Recommended: lowercase wordmark, sentence-case in prose.
-2. **Primary color:** approximate direction is Florida-cypress-green / slate-blue with warm-neutral support. Designer will refine to exact values.
+2. **Primary color:** decided. Fishhawk uses Blackwater (§6).
 3. **Typography:** open-source defaults (Inter, JetBrains Mono) for v0, or licensed type? Recommended: open-source for v0.
 4. **Domain and TLD:** which is canonical? `.com`, `.dev`, `.ai`, `.io`? Recommended: `.dev` or `.ai` for the primary product surface; acquire `.com` if available at reasonable cost for redirect.
 5. **OSS vs. hosted brand split:** is the OSS project branded the same as the hosted product, or differently? Recommended: same brand, with hosted product distinguished by `app.fishhawk.[tld]` or similar.
@@ -342,7 +341,7 @@ When a designer is engaged to produce the actual brand guide, they will need ans
 
 - A finished brand guide. (That comes after design work.)
 - A logo. (No logo exists yet.)
-- A color system. (Direction only; exact values come from a designer.)
+- A color system. (Exact values live in the [Web UI style guide](../frontend/STYLE_GUIDE.md#color).)
 - A copywriting standard. (Voice principles only; full copy guidelines come later.)
 - A locked-in commitment. (Decisions in this document may change as the brand develops; this document is updated when they do.)
 

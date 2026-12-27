@@ -59,6 +59,52 @@ Bring up Postgres locally:
 
     docker compose up -d postgres
 
+Before a fresh install or upgrade, rehearse each boundary you cross with
+the effective migration identity. Follow the
+[0136 progress checks](internal/postgres/README.md#before-crossing-0136),
+[0137 receipt preflight](internal/postgres/README.md#before-crossing-0137),
+[0138 clock preflight](internal/postgres/docs/0138-run-terminal-clocks.md#before-crossing-0138)
+and [0139 observation preflight](internal/postgres/docs/0139-receipt-cutover-observation.md#before-crossing-0139)
+in order.
+At clean 136 record the TRUE/NULL cursor and its `xmin`. Check public names,
+creator defaults, schema and journal privileges and REFERENCES on the
+`id` columns of `accounts`, `runs` and `audit_entries`. Schedule a quiet window.
+FK creation can block writers. The two-second ceiling applies per lock
+and preserves tighter limits.
+
+At [clean 137](internal/postgres/README.md#verify-0137) expect an empty,
+write-blocked table with forced RLS, only internal FK triggers and an
+unchanged cursor. Stop if visibility is incomplete. The
+[five refusal codes and audit link](internal/postgres/README.md#before-lifting-the-barrier)
+do not enable a writer. #6466 and #6233 still need a tested mapping of
+route decisions. Audit every receipted refusal in the same transaction
+or first review and migrate the schema.
+
+For 0138 and 0139 check PL/pgSQL USAGE and function defaults too. At
+[clean 138](internal/postgres/docs/0138-run-terminal-clocks.md#verify-0138)
+verify the same seed and receipt barrier, empty protected clocks and an
+unattached owner-only function. The new FK adds internal triggers on
+`runs` and the clock. No observation or cleanup begins.
+
+At [clean 139](internal/postgres/docs/0139-receipt-cutover-observation.md#verify-0139)
+verify an empty, owner-only observation table with a validated false check,
+forced RLS and an ALWAYS statement guard. Both earlier barriers and all
+`runs` triggers must be unchanged. No installer is present. Tracking stays off.
+
+On failure, stop before starting the server. Save the first error,
+identify the file and direction and use the recovery matrix for
+[0136](internal/postgres/README.md#failure-and-recovery),
+[0137](internal/postgres/README.md#0137-waits-and-recovery),
+[0138](internal/postgres/docs/0138-run-terminal-clocks.md#waits-and-recovery)
+or [0139](internal/postgres/docs/0139-receipt-cutover-observation.md#waits-and-recovery).
+For 0137, dirty 137 on up or dirty 136 on down can accompany either
+prefix. For 0138 the corresponding destinations are 138 and 137.
+For 0139 they are 139 and 138. Verify schema and journal separately. Never
+force based on retry text. Production repairs go forward only.
+[Local reversal](internal/postgres/docs/0139-receipt-cutover-observation.md#disposable-reversal-only)
+requires exclusive disposable use. Check 0139, 0138, 0137 and 0136 in that
+order, including attachments, identity sequences and other owned sequences.
+
 Apply migrations and start the server:
 
     export FISHHAWKD_DATABASE_URL='postgres://fishhawk:fishhawk@localhost:5432/fishhawk?sslmode=disable'
@@ -91,6 +137,7 @@ Optional flags:
 - `--oauth-operator-repo` (or `FISHHAWKD_OPERATOR_REPO`) — the `owner/name` repository the OAuth token-mint gate (`POST /v0/tokens/login`, E39.3 / #1708) reads a verified subject's permission tier on. A subject must hold at least `--operator-min-permission` on this repo to mint a token. Empty leaves the mint endpoint at `503 tokens_unconfigured` (fail closed — with no repo to gate against, an OAuth mint would authorize any GitHub user).
 - `--operator-min-permission` (or `FISHHAWKD_OPERATOR_MIN_PERMISSION`, default `write`) — the minimum repository permission (`none|read|triage|write|maintain|admin`) a verified subject must hold on `--oauth-operator-repo` to mint an OAuth token. An unrecognized value fails startup (fail closed) rather than silently under-gating.
 - `--external-url` (or `FISHHAWKD_EXTERNAL_URL`) — operator-facing root URL of the SPA, e.g. `https://app.fishhawk.example.com`. Used to build links in surfaces that escape the backend (today: GitHub Check Runs, #231 — `details_url` on the published `fishhawk_audit_complete` check points back here so a reviewer who clicks the check on github.com lands in Fishhawk). Empty disables the publish-to-GitHub paths cleanly; the in-Fishhawk gate enforcement still works without it.
+- `--web-dir` (or `FISHHAWKD_WEB_DIR`) — directory with the built Web UI (`frontend/dist`, from `make build-frontend`). fishhawkd then serves the UI and the API on one port: GET and HEAD requests whose first path segment no API route uses get the UI, and everything else is answered exactly as without it. A directory with no `index.html` fails startup. Empty (the default) serves the API only. Code: `internal/server/webui.go` (#6531).
 - `--spend-alert-multiple` (or `FISHHAWKD_SPEND_ALERT_MULTIPLE`, default `3`) — warn-only spend-anomaly threshold (#649). The trace upload handler writes a `spend_alert` audit entry when the current hour's estimated model spend exceeds this multiple of the rolling average of prior hours (24h window). It never gates or fails a run; the detector stays quiet until a baseline of prior hours with spend exists.
 
 - **Per-stage allowed-model policies** (#1013, #1416) — the approval gate validates the RESOLVED model for each agent stage against an optional per-adapter allow-list. Format is `adapter=model1,model2;adapter2=model3` (e.g. `claudecode=claude-opus-4-8,claude-sonnet-4-6;codex=gpt-6.2-astra`); an unset policy — or an adapter/provider with no configured set — **fails open** (any model accepted, byte-identical to today). A disallowed resolved model is rejected `422` at the gate, naming the resolved source.

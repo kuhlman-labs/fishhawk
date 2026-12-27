@@ -198,6 +198,8 @@ func newRunHoldFixture(t *testing.T) *runHoldFixture {
 	t.Helper()
 	f := &runHoldFixture{rr: newOrchestratorRepo(), aud: newHoldAudit()}
 	f.s = New(Config{Addr: "127.0.0.1:0", RunRepo: f.rr, AuditRepo: f.aud})
+	// Some fixtures replace the server during setup. Drain the one they used.
+	t.Cleanup(func() { f.s.waitHoldNotices() })
 	return f
 }
 

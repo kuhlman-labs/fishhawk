@@ -4,7 +4,11 @@ import { DECISION_VERBS, isDrivePlaneVerb } from './decision-verbs';
 
 const ALL_KINDS: AttentionItemKind[] = [
   'plan_gate',
+  'clarification',
   'scope_amendment',
+  'scope_completeness',
+  'deploy_approval',
+  'review_gate',
   'acceptance_disposition',
   'split_verdict',
   'paged_concern',
@@ -12,7 +16,7 @@ const ALL_KINDS: AttentionItemKind[] = [
 ];
 
 describe('DECISION_VERBS', () => {
-  it('is exhaustive over all six attention-item kinds', () => {
+  it('is exhaustive over every attention-item kind', () => {
     expect(Object.keys(DECISION_VERBS).sort()).toEqual([...ALL_KINDS].sort());
   });
 
@@ -37,7 +41,7 @@ describe('isDrivePlaneVerb', () => {
   });
 
   it('does NOT match the decision verbs the panels render', () => {
-    for (const label of ['Approve', 'Reject', 'Deny', 'Waive', 'Defer', 'Record arbitration']) {
+    for (const label of ['Approve', 'Reject', 'Deny', 'Waive', 'Defer', 'Accept']) {
       expect(isDrivePlaneVerb(label), `"${label}" should not match`).toBe(false);
     }
   });

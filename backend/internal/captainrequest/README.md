@@ -1,12 +1,13 @@
 # captainrequest
 
-The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-requests.md) captain requests: typed asks (a `decision` or an `action`) addressed to a repository's captain, each with a server-assigned ID, a state, typed blockers, retirement predicates and one reply, and their retirement evaluator. Epic E119; this package is #5933 and #5935.
+The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-requests.md) captain requests: typed asks (a `decision` or an `action`) addressed to a repository's captain, each with a server-assigned ID, a state, typed blockers, retirement predicates and one reply, and their retirement evaluator. Epic E119; this package is #5933 and #5935, plus the listing of #5934.
 
 ## Boundary
 
-- **In this package:** the record and its validation (D1); the audit-chain categories, the derived `captain_requests` projection and its rebuild (D1 storage); the Desk; and the retirement evaluator (D4). The Desk raises with ID allocation, collapse, topic, cap, supersession and the "already met" refusal (D1, D2's cap, D4), and runs the terminal transitions: answer, withdraw, dismiss and the `Retire` primitive (D3, D4). The evaluator (`evaluate.go`) owns the predicate sources, the run, merge-evidence and campaign hooks, the post-commit `request_closed` cascade, the bounded sweep and the display-only `Stale` helper.
+- **In this package:** the record and its validation (D1); the audit-chain categories, the derived `captain_requests` projection and its rebuild (D1 storage); the Desk; and the retirement evaluator (D4). The Desk raises with ID allocation, collapse, topic, cap, supersession and the "already met" refusal (D1, D2's cap, D4), and runs the terminal transitions: answer, withdraw, dismiss and the `Retire` primitive (D3, D4). `Desk.List` and `SortListed` (`list.go`) are the D5 listing and order (§ Listing). The evaluator (`evaluate.go`) owns the predicate sources, the run, merge-evidence and campaign hooks, the post-commit `request_closed` cascade, the bounded sweep and the display-only `Stale` helper.
 - **Also in this package (#5936, ADR-159 D6):** the renderer (`render.go`) and the agent-facing response contract (`envelope.go`: `AgentView`, `LedgerView`, `ContainAuditPayload`). The `CAPTAIN REQUEST` envelope writer itself is `prompt.RenderCaptainRequest` in `backend/internal/prompt`.
-- **Not in this package:** routes and authorization (#5934), the hook wiring in `run`, `campaign`, `server` and fishhawkd (#5935), the MCP tools (#5938), the CLI (#5939) and the Web UI (#5940). Until #5934 lands, the only production callers are fishhawkd's evaluator wiring and sweeper.
+- **Not in this package:** routes and authorization, the hook wiring in `run`, `campaign`, `server` and fishhawkd (#5935), the MCP tools (#5938), the CLI (#5939) and the Web UI (#5940).
+- **Production callers:** the captain-request routes in `backend/internal/server/captain_request*.go` (#5934), and fishhawkd's evaluator wiring and sweeper (#5935). Every agent-facing consumer of those routes reads a request only through `View` / `Ledger` (§ Agent-facing responses).
 - **One Desk per process.** `NewEvaluator` installs the cascade observer on the Desk it is given. fishhawkd builds ONE Desk (`captainRequestDesk`) and the Evaluator on it; the routes (#5934) must reuse that Desk, because a second Desk without an Evaluator fires no cascade (the sweep still repairs within one interval).
 - **No authority.** An answer is an instruction to the raiser within the raiser's existing authority (ADR-159 D3). The schema declares no authority vocabulary, and `schema_test.go` walks it.
 - **No authorization in the store.** The store performs NO authorization for `Answer`, `Dismiss` or `Retire`. Callers (#5934) must refuse agent, run-bound, seat and dispatcher subjects, and must derive `NotSittingCaptain`, `Confirmed` and `CredentialKind` server-side. `Withdraw`'s raiser check is the only identity check inside the package.
@@ -24,6 +25,7 @@ The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-reques
 | [`docs/evaluate.md`](docs/evaluate.md) | the evaluator: hooks, evidence, the cascade order, the sweep bound and cursor, revival, stale |
 | `render.go`, [`docs/render.md`](docs/render.md) | the D6 renderer: block, expanded view and Open ledger, both forms, the escaping rules and the golden files |
 | `envelope.go` | `AgentView`, `LedgerView` and `ContainAuditPayload`: the agent-facing response contract (§ Agent-facing responses) |
+| `list.go` | `Desk.List`, `Listed` and `SortListed`: the D5 listing and total order (§ Listing) |
 
 The canonical raise schema is [`docs/spec/captain-request-v1.schema.json`](../../../docs/spec/captain-request-v1.schema.json), with its field reference in [`captain-request-v1.md`](../../../docs/spec/captain-request-v1.md). It has no embedded mirror. `ParseRaise` is the runtime enforcement, and `schema_test.go` reads the canonical file to pin closure, the absence of authority vocabulary, field and enum parity with the Go types, and the default bounds.
 
@@ -85,7 +87,7 @@ After trimming, a label is refused when it contains any `crewmessage.AllRoles` n
   - `View` checks the repository once against the raise grammar. For a valid path (including nested paths up to 255 bytes), it sets `repository` and builds `reference` (`QualifiedRef`) from that value and the typed ID. Both envelopes use `Captain request · <reference>`.
   - For a malformed or empty repository, both fields stay empty and both JSON keys are absent. Each attribution reads `Captain request · unresolved reference`. The original record still renders inside each envelope, and the other metadata is unchanged. See [rendering](docs/render.md) for header and option boundaries.
 - **`LedgerView`** (`Ledger(repository, open, closed)`) is the Open ledger the same way, each form inside `prompt.RenderCaptainRequestLedger`, attributed `Captain request ledger · <repository>`.
-- **`ContainAuditPayload(payload)`** rewrites a stored `captain_request_*` audit payload for an agent-reachable read as `{repository, kind, number, id, reference, captain_request}`. `captain_request` is the WHOLE stored payload inside the envelope. The reference members are emitted only when the payload decodes to a valid `PayloadRef` whose repository matches the raise grammar, and `id` and `reference` are derived from `kind` and `number`, never copied. It is total over the five categories and over malformed payloads, and it fails closed: a payload that names no valid reference yields only the envelope, attributed `unresolved reference`. `GET /v0/audit` applies it for every caller (`backend/internal/server/docs/crew.md` § Captain-request audit containment).
+- **`ContainAuditPayload(payload)`** rewrites a stored `captain_request_*` audit payload for an agent-reachable read as `{repository, kind, number, id, reference, captain_request}`. `captain_request` is the WHOLE stored payload inside the envelope. The reference members are emitted only when the payload decodes to a valid `PayloadRef` whose repository matches the raise grammar, and `id` and `reference` are derived from `kind` and `number`, never copied. It is total over the five categories and over malformed payloads, and it fails closed: a payload that names no valid reference yields only the envelope, attributed `unresolved reference`. `GET /v0/audit` applies it for every caller holding `read:audit`; a caller without it sees no `captain_request_*` entry (`backend/internal/server/docs/crew.md` § Captain-request audit containment).
 
 Rules for the callers:
 
@@ -95,6 +97,29 @@ Rules for the callers:
 4. A raise-valid command is byte-identical inside the code span of both delivered forms, because raise refuses the backtick and the delimiter run (`TestView_CommandBytesPreservedThroughEnvelope`).
 
 **The export refuses agents.** `GET /v0/audit/export` and `.csv` (`read:audit-export`) return these payloads raw, so both refuse every agent identity with 403 `audit_export_requires_human` before the scope check and any read (#6009, Captain ruling D25 A); a human token or session keeps the complete chain. **Residual:** ADR-040's: an agent session presenting a human operator's token is treated as that human.
+
+## Listing (ADR-159 D5)
+
+`Desk.List(ctx, ListParams)` returns `[]Listed{Request, OpenBlocks, Stale}` in raised-sequence order, from ONE read-only transaction scoped to `ListParams.Account`. It writes nothing and retires nothing.
+
+1. **Tenant-scoped.** `Account` is the readers' tri-state without `AnyAccount`: a nil `Account` lists only untenanted requests, and a set one lists that account's. `List` never sets `ListFilter.AnyAccount`, because the runtime role bypasses row-level security (`postgres/tenant.go`).
+2. **Candidates without state.** `Store.List` reads candidates with the account, repository, kind and raiser filters, and NO state filter and no limit. The projection is an index; state is never read from it.
+3. **Visibility before the cap.** `Visible(ctx, repository)` is required (a nil one is refused) and is called once per distinct candidate repository. A denied repository's candidates are dropped before anything is counted, folded or sorted, so hidden requests cannot shape the result or reach `ErrListTooBroad`. A `Visible` error is returned wrapped, never read as allow or deny.
+4. **Chain re-check.** Each visible repository's chain is folded with the shared fold. A candidate takes its FOLDED request; the raiser filter is re-checked against the raised entry's actor and the state filter applies only to the folded state. A candidate absent from the fold is dropped.
+5. **State words.** A `State`, `closed` (every terminal state) or `all`; `""` selects `open`, D5's default. Anything else, and an unknown kind, is `ErrInvalid`.
+6. **Cap.** More than `Limits.ListScanMax` visible, state-matching requests is `ErrListTooBroad` (`captain_request_list_too_broad`); the caller narrows by repository, kind, raiser or state. A non-positive `ListScanMax` selects the default.
+7. **Open blocks** (D5 Order, key 1). A run or campaign block counts when its row, read in the request's account AND repository, is in a known non-terminal state (`runStateTerminal`, `campaignStateTerminal`). A request block counts when the referenced request folds open in the same repository. Issue and pull-request blocks never count. A missing, unparseable, out-of-scope or unknown-state reference does not count.
+8. **Stale** is `Request.Stale(now, StaleAge)`: display only (D4).
+
+`SortListed` applies D5's total key restricted to requests: open blocks descending, raise time ascending, source kind (`ListSource`, `captain_request`, so #5937 can merge escalation references), then the kind word and number ascending. The route pages the sorted list with `ListPageDefault` and `ListPageMax`.
+
+**Residuals.**
+
+- (a) **Scan cost.** `ListScanMax` bounds the RESULT, not the scan: the candidate read and the per-repository chain folds are unbounded in cost. Follow-up #6064 (keyset paging).
+- **Closed history.** Once one repository's closed history exceeds `ListScanMax`, `state=closed` and `state=all` answer 422 until narrowed (#6064).
+- **No projection row.** A chain request with no projection row is invisible to listing until `Rebuild`. The Desk projects in the append transaction, so this needs out-of-band corruption.
+- (b) **Run-bound audit reads.** Callers without `read:audit` (anonymous, or a bearer lacking it) see no `captain_request_*` entry in `GET /v0/audit`, `captain_request_refused` included. Callers holding it, run-bound included, see the enveloped entries of their account plus untenanted ones, and an untenanted caller is not account-filtered. So run-bound tokens, though refused on the captain-request routes, can read their account's enveloped entries, including other repositories and runs and the run IDs named in `blocks` and `retire_when` (K3: no withhold beyond the `read:audit` check is stacked on the containment). A `captain_request_refused` row's `actor_subject` names the refused identity, which for a run-bound token is another run's id; the payload carries none. The envelope covers injection, not confidentiality. INTERIM pending the ADR-106 amendment (K8).
+- (c) **Refusal volume.** `captain_request_refused` rows are not deduplicated: each repeated refused call appends one, beside #6010.
 
 ## Errors
 
@@ -110,6 +135,7 @@ Rules for the callers:
 | `ErrPredicateMet` | `captain_request_predicate_met` |
 | `ErrReferenceNotFound` | `captain_request_reference_not_found` |
 | `ErrDuplicateID` (rebuild only) | `captain_request_duplicate_id` |
+| `ErrListTooBroad` | `captain_request_list_too_broad` |
 
 `ErrNotFound` covers both an unknown ID and an ID whose repository differs from the qualifier, with the same refusal for each (ADR-159 D5).
 
@@ -138,8 +164,11 @@ ADR-159 delegates these numbers to this README. D1 says "the bounds are defaults
 | `RecheckTimeout`: the deadline on a `Retire` `Recheck` | 5 s | D4 "re-reads the predicate's source under the request lock"; an expiry retires nothing |
 | `SweepBatch`: open requests one sweep examines | 200 | D4 bounded periodic sweep; the latency bound is ceil(open-with-predicates / `SweepBatch`) × `SweepInterval` |
 | `HookTimeout`: one evaluator hook's total deadline, cascade included; also each sweep `Retire` call's deadline | 2 s | D4 Evaluation; bounds the latency a hook adds to a transition caller, and how long a held request lock can stall a sweep |
+| `ListScanMax`: visible, state-matching requests one list may return (injectable through `Options.Limits`) | 2000 | D5 "Pagination is bounded"; bounds the result, not the scan (§ Listing) |
+| `ListPageDefault`: list page size when `limit` is absent | 50 | D5 "Pagination is bounded" (a constant, not a `Limits` field) |
+| `ListPageMax`: largest list `limit` accepted | 200 | D5 "Pagination is bounded" (a constant, not a `Limits` field) |
 
-`StaleAge`, `LedgerWindow` and `WaitMax` are consumed by #5934 and #5936; `SweepInterval`, `SweepBatch` and `HookTimeout` by the evaluator, which replaces each non-positive one with its default (`NewDesk` defaults `Limits` only when the whole struct is zero; [`docs/evaluate.md`](docs/evaluate.md)). They are documented here so one place owns every number.
+`StaleAge` is consumed by `Desk.List` and `View`, `LedgerWindow` by `Ledger` (#5936), `WaitMax` by the read route's bounded `wait` (#5934), and `ListScanMax` by `Desk.List`, which replaces a non-positive one with the default; `SweepInterval`, `SweepBatch` and `HookTimeout` by the evaluator, which replaces each non-positive one with its default (`NewDesk` defaults `Limits` only when the whole struct is zero; [`docs/evaluate.md`](docs/evaluate.md)). They are documented here so one place owns every number.
 
 ## Controls
 
@@ -179,4 +208,13 @@ The table lists each control, its test and the mutation used to check it. The PR
 | stale, `closed_at`, nil request | `TestView_StaleClosedAtAndNil` | drop `Open()` from stale; `>` to `>=`; never set `ClosedAt`; drop the nil guard (panic) |
 | audit payload containment | `TestContainAuditPayload_EveryCategory` | return the payload unchanged; copy the payload's own `id` |
 | malformed payload fails closed | `TestContainAuditPayload_MalformedFailsClosed` | drop the repository-grammar check (newline, one-segment and too-long rows red); drop `valid()` (kind and number rows red) |
+| list tenant scope (never `AnyAccount`) | `TestDeskList_TenantScoped` | list with `AnyAccount` |
+| list state from the chain, raiser re-check, fold-absent drop | `TestDeskList_ChainAuthoritative` | push the state into `ListFilter.State`; drop the raiser re-check; list a row the fold lacks |
+| list visibility before the cap; the cap at and one over | `TestDeskList_VisibilityBeforeCap` | skip no denied repository; `== scanMax-1`; delete the cap |
+| list `ListScanMax` default | `TestDeskList_ScanMaxDefault` | delete the non-positive default |
+| list requires `Visible`; a `Visible` error propagates | `TestDeskList_NilVisibleRefused`, `TestDeskList_VisibleErrorPropagated` | treat nil as allow-all; skip on error |
+| list state and kind words; `""` is open | `TestDeskList_Filters` | skip either validation; default to `all` |
+| open blocks per block kind | `TestDeskList_OpenBlocks` | count any run state; count not-found or unparseable; count a closed request; count issue or pull-request blocks |
+| list stale | `TestDeskList_Stale` | drop `Stale` |
+| D5 order, one key per case | `TestSortListed` | invert a key; compare the ID as text |
 | cross-layer: Desk to wire, and the stored payload | `TestView_FromDeskRaise_Contained` (pgtest) | bypass seat or option substitution to add a second attribution or a third option after a raise and read. Returning raw audit data exposes the stored probes |

@@ -305,10 +305,12 @@ the packaged install and the hosted control plane.
 
 ### What `local` means for you
 
-Under `runner_kind=local` the backend **never spawns anything**. It cannot: the
-local runner is host-spawned by design, so every agent stage parks at
-`awaiting_host_dispatch` and waits for you. `fishhawk runner start` is the
-spawn — a per-stage subprocess, not a daemon you leave running. It resolves the
+You start each local runner on your machine. The first plan can be
+`pending`. Once local routing is confirmed, the backend normally parks the
+next agent stage at `awaiting_host_dispatch`. Until then, `local` is a hint.
+Check for hosted work too, especially after a human approval.
+
+`fishhawk runner start` launches one stage at a time. It resolves the
 runner binary in this order: `--runner-binary`, then `$FISHHAWK_RUNNER_BIN`,
 then a `PATH` lookup of `fishhawk-runner`. Putting `bin/` on `PATH` earlier
 already satisfies the third.
@@ -346,20 +348,36 @@ curl -s -H "Authorization: Bearer $FISHHAWK_TOKEN" \
   "$FISHHAWK_BACKEND_URL/v0/runs/<run-id>/stages"
 ```
 
-Two `curl` calls below post to the host-dispatch marker. That endpoint is what
-flips a parked stage from `awaiting_host_dispatch` to `dispatched`, so
-`dispatched` reliably means "a spawn attempt exists". The CLI's `runner start`
-does not post it — the MCP host-spawn verbs do — so on a pure-CLI path you post
-it yourself immediately before spawning.
+At Gates 1 and 3, request admission **once** for the stage you're about to
+run. The MCP dispatch tools do this for you. On the CLI path below,
+`fishhawk runner start` skips that check, so read the HTTP status and JSON
+from the separate marker request before you start it.
+
+If the stage is already `dispatched` before your request, stop and
+[inspect the attempt](#the-run-looks-stuck-and-no-runner-log-exists).
+The stage can reach that state before a runner starts. A marker that returns
+`transitioned: false` can still confirm local routing while a hosted job is
+outstanding. It gives you no permission to start a runner. Never repeat the
+marker to recover a missing or uncertain result. If a start fails or a
+runner exits before reporting, inspect the run and its slot before doing
+anything else.
 
 ### Gate 1 — run the plan stage
 
-Mark the plan stage dispatched, then spawn the runner against it:
+Check that the plan is `pending` or `awaiting_host_dispatch`, with no
+competing work, waiter or stop. Request admission for that plan stage.
 
 ```sh
-curl -s -X POST -H "Authorization: Bearer $FISHHAWK_TOKEN" \
+curl -sS -X POST -w '\nHTTP %{http_code}\n' \
+  -H "Authorization: Bearer $FISHHAWK_TOKEN" \
   "$FISHHAWK_BACKEND_URL/v0/runs/<run-id>/stages/<plan-stage-id>/host-dispatch"
+```
 
+**Start the plan runner only if this request returned HTTP 200 and
+`"transitioned": true`.** Otherwise stop and
+[inspect the attempt](#the-run-looks-stuck-and-no-runner-log-exists).
+
+```sh
 fishhawk runner start \
   --run-id <run-id> \
   --stage-id <plan-stage-id> \
@@ -399,12 +417,21 @@ scope.
 
 ### Gate 3 — dispatch the implement stage
 
-Same two-step shape as the plan stage, against the implement stage id:
+Refresh the run and stages after approval. Check that the implement stage
+is ready for local dispatch, normally `awaiting_host_dispatch`, with no
+competing work, waiter or stop. Request its own admission.
 
 ```sh
-curl -s -X POST -H "Authorization: Bearer $FISHHAWK_TOKEN" \
+curl -sS -X POST -w '\nHTTP %{http_code}\n' \
+  -H "Authorization: Bearer $FISHHAWK_TOKEN" \
   "$FISHHAWK_BACKEND_URL/v0/runs/<run-id>/stages/<implement-stage-id>/host-dispatch"
+```
 
+**Start the implement runner only if this request returned HTTP 200 and
+`"transitioned": true`.** Otherwise stop and
+[inspect the attempt](#the-run-looks-stuck-and-no-runner-log-exists).
+
+```sh
 fishhawk runner start \
   --run-id <run-id> \
   --stage-id <implement-stage-id> \
@@ -558,20 +585,25 @@ repository does not need the gate, you stay informed and unblocked.
 
 ### The run looks stuck and no runner log exists
 
-Almost always the parked-stage case, and the failure mode this guide's own
-`--runner-kind local` choice makes likeliest: the stage is sitting at
-`awaiting_host_dispatch` waiting for a `fishhawk runner start` you have not
-issued. Check the raw stage state:
+Read the run and stages first. A missing log can mean the marker committed
+before a process started or that another host owns the work.
 
 ```sh
-curl -s -H "Authorization: Bearer $FISHHAWK_TOKEN" \
+curl -sS -H "Authorization: Bearer $FISHHAWK_TOKEN" \
+  "$FISHHAWK_BACKEND_URL/v0/runs/<run-id>"
+curl -sS -H "Authorization: Bearer $FISHHAWK_TOKEN" \
   "$FISHHAWK_BACKEND_URL/v0/runs/<run-id>/stages"
 ```
 
-A `"state": "awaiting_host_dispatch"` means the backend wants that stage
-executed but cannot spawn it. Post the host-dispatch marker and spawn the runner
-as in [Gate 1](#gate-1--run-the-plan-stage). This is not an error state — it is
-the local runner working as designed.
+Check `runner_kind`, `runner_kind_resolved`, the stage's concurrency slot
+and waiter, the original host, logs, other sessions and hosted jobs. Wait
+while work may still be active. Escalate if ownership or liveness is unclear.
+A timeout or retry does not guarantee a fresh park. Use the appropriate
+gate above only for a fresh, eligible local stage with no competing work.
+
+Coordinate upgrades across sessions. Older tools and raw clients can still
+act on a false response. Stale runner recovery cannot rule out work starting
+late or on another host. See [#6234](https://github.com/kuhlman-labs/fishhawk/issues/6234).
 
 ### Missing or invalid token
 

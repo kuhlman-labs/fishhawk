@@ -1,0 +1,17 @@
+fishhawk-adr-ratification v2
+account: 0b9c8d7e-6f5a-4b3c-8d2e-1f0a9b8c7d6e
+forge: gitlab:gitlab.example.com
+forge_repo_id: 4711
+repo: platform/governance/adrs
+issue: 17
+adr: ADR-999
+verdict: accept
+subject: gitlab:jdoe
+subject_id: 4096
+approvals_sha256: 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b
+base_body_sha256: 770423513bd0765c18e500000baec91976bcd8267a245437b32572665c6ac370
+final_body_sha256: 770423513bd0765c18e500000baec91976bcd8267a245437b32572665c6ac370
+prior_final_body_sha256: 9f2e813b5986f8c130d12544d87c621a1d0c12ecb5ab0120c88f448e4e36ab2d
+date: 2026-12-13
+nonce: ZWRpdG9yaWFsLXBhc3M=
+expires: 2026-12-13T14:15:00.5+00:00
