@@ -937,17 +937,17 @@ components:
                 non-sensitive keys (product-owned enums / identifiers /
                 booleans / integers, caller-echoed request fields, static
                 literals). The raw error cause is NEVER placed under
-                `details` on a 5xx — it is recorded only in the operator's
-                server log, keyed by `error_ref`. On a 4xx `details` is
-                returned verbatim.
+                `details` on a 5xx. The server log holds the full cause keyed
+                by `error_ref`. Device login is the exception and records
+                only classified causes.
+                On a 4xx `details` is returned verbatim.
             error_ref:
               type: string
               description: |
                 Correlation handle set on 5xx responses only (E67.15 /
-                #2587). Equal to the response `X-Request-ID`. The full error
-                cause is redacted from a 5xx body and kept in the operator's
-                server log under this reference, so a caller pairs `error_ref`
-                with the operator to recover the cause. Omitted on 4xx. NOTE:
+                #2587). Equal to the response `X-Request-ID`. Give this value
+                to the operator to locate the corresponding server log
+                records. Omitted on 4xx. NOTE:
                 it echoes the caller's own `X-Request-ID` when supplied, so it
                 is a correlation handle, not a server-authenticated identifier.
               example: 9f8c2a1b7d3e4f56
@@ -15200,8 +15200,8 @@ components:
           description: |
             The provider-qualified identity the token is bound to (e.g.
             `github:<login>`), the verified subject stamped at issue time.
-            The mint 201 echoes it so `fishhawk token login` / `token list`
-            can show which identity was authenticated. Omitted for legacy
+            The mint 201 echoes it so `fishhawk token login` can show
+            which identity was authenticated. Omitted for legacy
             rows whose subject is empty.
 
     Digest:
@@ -17938,7 +17938,11 @@ paths:
       tags: [auth]
       responses:
         '200':
-          description: Active tokens. Token strings are NOT returned.
+          description: |
+            Active tokens for the caller's subject, including dedicated ADR
+            credentials. Returns metadata only, without bearer strings, hashes,
+            `forge_host` or `forge_user_id`. The local `fishhawk token list`
+            command reads only the ordinary credential file.
           content:
             application/json:
               schema:
@@ -17952,7 +17956,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
     post:
       operationId: createToken
-      summary: Mint a new scoped API token
+      summary: Mint a scoped child token excluding adr:ratify
       description: |
         Returns the freshly-minted token string ONCE in the response body.
         The token is not retrievable later; if lost, revoke and re-issue.
@@ -17966,17 +17970,16 @@ paths:
         agent token, #4503) is refused `403 run_bound_cannot_mint_tokens`
         before any token is issued, whatever scopes it requests.
 
-        **Scope ceiling (#4503).** Every requested scope must already be in
-        the caller's own scope set; otherwise the request is refused
-        `403 scope_escalation_refused` before any token is issued, with
-        `details.excess_scopes` naming every excess scope (de-duplicated,
-        request order) and `details.ceiling` naming the ceiling applied:
-        `token_scopes` for a bearer (bounded by the presenting token's own
-        resolved scopes, so an AS-issued `fho_` token cannot widen its
-        grant), `operator_default_scopes` for a cookie session (bounded by
-        the deployment's operator default scope set, the same set
-        `POST /v0/tokens/login` mints within; an unwired set admits no
-        explicit scope). An empty `scopes` list is always admitted.
+        **Scope ceiling (#4503, #6355).** A bearer can delegate only its
+        resolved scopes (`token_scopes`). A cookie session can delegate only
+        the operator defaults (`operator_default_scopes`). Both ceilings
+        exclude `adr:ratify` even when the caller holds it or the deployment
+        includes it in defaults. Only device login can mint a dedicated
+        credential. An empty or unwired ceiling allows only an empty list.
+
+        Any excess scope causes `403 scope_escalation_refused` before issuance.
+        `error.details.excess_scopes` lists all excess scopes once in request
+        order. `error.details.ceiling` names the ceiling applied.
 
         **Tenancy (#4506).** The minted token inherits the caller's
         workspace account: a tenanted caller (a tenanted bearer, or a cookie
@@ -18083,22 +18086,20 @@ paths:
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     post:
       operationId: tokenLoginMint
-      summary: Mint a user-bound token from an OAuth device-flow access token
+      summary: Use device login to mint an ordinary token or a separate forge-bound adr:ratify token
       description: |
-        The CLI drives the forge's device flow itself (using the per-provider
-        `client_id` from the discovery endpoint) and posts the resulting user
-        access token here. The backend re-verifies the token server-side
-        against the SELECTED provider to a provider-qualified subject
-        (`github:<login>` or `gitlab:<username>`), enforces mint authz — the
-        subject must hold at least the configured minimum permission on the
-        operator repo AND request only scopes within the operator default set
-        — then mints a token stamped `auth_method=oauth` and the RESOLVED
-        `provider`, and returns the plaintext ONCE (E39.3, forge-agnostic in
-        E66.4). The access token in the body IS the credential; the endpoint
-        is unauthenticated at the bearer layer.
+        The forge device access token in the body authenticates this request.
+        Both modes require a verified subject on the selected provider
+        (`github:<login>` or `gitlab:<username>`) and at least the configured
+        minimum permission on the operator repository.
 
-        A verified subject whose provider qualifier disagrees with the
-        selected provider is refused `401` rather than minted.
+        Only `scopes: ["adr:ratify"]` selects dedicated issuance (#6355).
+        The verified owner and the independently observed permission holder
+        must agree exactly on provider, qualified subject, canonical forge
+        host including any explicit port, and positive numeric user ID.
+        The server binds the credential to that identity. It never retries
+        as ordinary login. This credential grants no workspace membership
+        and activates no ratification routes.
 
         CLIENT BINDING (#4627). Verification is not owner-only: before the
         subject is resolved, the token must have been issued to the
@@ -18135,15 +18136,20 @@ paths:
                     a client that never sends the field), and to `github`
                     otherwise.
                 scopes:
-                  type: array
+                  type: [array, "null"]
                   items: { type: string }
                   description: |
-                    Requested scopes. Each must fall within the operator
-                    default set or the request is rejected. An empty/omitted
-                    list defaults to the operator default set.
+                    Omitted, `null` or `[]` selects the operator defaults in
+                    order with `adr:ratify` removed. A nonempty list must be
+                    a subset of those ordinary scopes or exactly
+                    `["adr:ratify"]`. If no ordinary defaults remain, no
+                    nonempty list is allowed, including the singleton.
       responses:
         '201':
-          description: Token created. The plaintext value is in the response.
+          description: |
+            Accountless token with `auth_method=oauth`, resolved provider,
+            verified subject, ID and granted scopes. The plaintext bearer is
+            returned once. The forge host and user ID stay server-side.
           content:
             application/json:
               schema:
@@ -18157,38 +18163,63 @@ paths:
                         description: |
                           The bearer token. Store immediately — not
                           retrievable later.
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400':
+          description: |
+            `validation_failed` for malformed JSON, missing or empty access
+            token, an unsupported provider or unknown fields, including
+            client-supplied subject, forge host or user ID.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '401':
           description: |
             The presented access token could not be verified, or the token was
             not issued to the deployment's configured device OAuth client, or
             its issuing client could not be determined, or the verified
-            subject's provider qualifier disagrees with the selected provider
-            (`error: token_verification_failed`). The response does not say
-            which check failed.
+            subject's provider qualifier disagrees with the selected provider.
+            Missing or conflicting identity evidence for a dedicated token
+            produces the same generic `token_verification_failed`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '403':
           description: |
-            The verified subject lacks the minimum repository permission
-            (`error: insufficient_permission`) or requested a scope outside
-            the operator default set (`error: scope_not_allowed`).
+            `insufficient_permission` for a tier below the configured minimum.
+            `scope_not_allowed` for excess scopes, mixed or repeated
+            `adr:ratify`, or any explicit scope without ordinary defaults.
+            `error.details.scope` names the first excess scope, even if blank.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            Both modes return `internal_error` when the permission check
+            or token issuance fails operationally. `error.details.reason` is one of
+            `rate_limited` (takes precedence), `forge_refused_NNN` (HTTP
+            300–599), `transport_failure`, `credential_accessor_failure`,
+            `invalid_permission_response`, `permission_check_failed` (unknown
+            cause) or `issuance_failed`. Use `error.error_ref` to correlate
+            the server log. Both omit the raw forge cause.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
           description: |
-            Token login is not configured (`error: tokens_unconfigured`): no
-            token repository, a repository that cannot mint OAuth tokens, no
-            operator repo, no configured identity provider, or a selected
-            provider missing the credential its client-binding check needs —
-            then `details.provider` names it and the message names the env
-            var (`FISHHAWKD_OAUTH_CLIENT_SECRET` with
-            `FISHHAWKD_OAUTH_CLIENT_ID` for github,
-            `FISHHAWKD_GITLAB_DEVICE_CLIENT_ID` for gitlab). Also the
-            auth-boundary `service_unavailable` when the database is
-            unreachable.
+            `tokens_unconfigured` if the token repository lacks OAuth
+            issuance support or the deployment lacks a token repository,
+            operator repository, identity provider or client credential.
+            For missing credentials, `error.details.provider` identifies
+            the provider. Set `FISHHAWKD_OAUTH_CLIENT_SECRET` with
+            `FISHHAWKD_OAUTH_CLIENT_ID` for GitHub or
+            `FISHHAWKD_GITLAB_DEVICE_CLIENT_ID` for GitLab.
+
+            Dedicated login also requires provider and issuer support for
+            forge binding. Malformed or non-HTTPS roots, unsupported residency
+            hosts and mismatched GitHub API and OAuth authorities yield
+            `tokens_unconfigured` before any forge credential is sent.
+            Configure a supported HTTPS root with matching authorities.
+            At the auth boundary an unreachable database yields
+            `service_unavailable`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

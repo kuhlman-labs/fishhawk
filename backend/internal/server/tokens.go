@@ -3,12 +3,15 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
@@ -43,11 +46,9 @@ type tokenLoginDiscoveryResponse struct {
 	Providers []tokenLoginProviderEntry `json:"providers"`
 }
 
-// tokenLoginRequest is the POST /v0/tokens/login body: the GitHub user
-// access token the CLI obtained by driving the device flow itself, plus
-// the scopes to mint. An empty scopes list defaults to the operator
-// default set (mirroring `fishhawkd token issue`); any explicitly listed
-// scope must fall within that set.
+// tokenLoginRequest carries the device access token and optional scopes.
+// Only a singleton adr:ratify opts into immutable forge identity verification.
+// Ordinary logins default to the operator scopes, excluding adr:ratify.
 //
 // Provider selects which configured federated provider verifies the token
 // (E66.4 / #2392). It must name a CONFIGURED provider; an unknown or
@@ -117,6 +118,7 @@ const (
 	// the provider has none) but resolving the subject failed — every
 	// refusal not matched above.
 	tokenLoginReasonSubjectResolutionFailed = "subject_resolution_failed"
+	tokenLoginReasonIdentityMismatch        = "identity_mismatch"
 )
 
 // tokenLoginRefusalReason maps a VerifyAccessToken error onto the closed
@@ -153,36 +155,11 @@ func tokenLoginCredentialUnconfiguredMessage(provider string) string {
 	return "OAuth token login cannot bind the access token to the deployment's device OAuth client: configure the provider's device OAuth client credential"
 }
 
-// handleTokenLoginMint implements POST /v0/tokens/login. It verifies the
-// posted forge access token to a provider-qualified subject
-// server-side, enforces mint authz — the subject must hold at least the
-// configured minimum permission on the operator repo AND request only
-// scopes within the operator default set — then mints an OAuth token
-// (auth_method='oauth', provider=<the selected forge>) via the APITokenRepo's
-// OAuthIssuer capability. This is the "server-side re-verify" mint half
-// of the CLI-driven device flow (E39.3 / #1708).
-//
-// CLIENT BINDING (#4627). Verification is not owner-only: the selected
-// provider's VerifyAccessToken first binds the token to the deployment's
-// OWN device OAuth client through the forge's introspection surface
-// (GitHub check-a-token, GitLab token-info), so a token the same human
-// obtained through any other client cannot mint. Every refusal — a
-// foreign or undeterminable issuer, a failed introspection, a failed
-// subject lookup — is one generic 401 token_verification_failed; the
-// server log gets the provider and a closed-set reason class
-// (tokenLoginRefusalReason), never the error text.
-//
-// Fail-closed config gates (each 503 tokens_unconfigured): a nil
-// APITokenRepo, a repo that does not implement OAuthIssuer, an
-// unconfigured OperatorRepo, an unconfigured identity provider
-// (VerifyAccessToken returns ErrNotConfigured on the NoOp), or a provider
-// missing its client-binding credential
-// (identity.ErrClientCredentialUnconfigured; the message names the env var). The mint is
-// deliberately UNAUTHENTICATED at the bearer layer — the access token in
-// the body IS the credential the backend re-verifies. Its tokens stay
-// UNTENANTED by design (#4506): the request carries no account context and
-// the operator-repo permission gate authorizes it, so an IssueOAuth token
-// is an operator-class credential.
+// handleTokenLoginMint implements POST /v0/tokens/login. The posted device
+// token is the credential. Both paths bind it to the deployment's OAuth
+// client (#4627) and require operator repository permission. The resulting
+// tokens are accountless (#4506). Dedicated credentials additionally bind
+// the verified owner to the independently observed permission holder.
 func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.APITokenRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "tokens_unconfigured",
@@ -204,10 +181,9 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 	var req tokenLoginRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
+	if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
-			"request body is not valid JSON or contains unknown fields",
-			map[string]any{"error": err.Error()})
+			"request body is not valid JSON or contains unknown fields", nil)
 		return
 	}
 	if req.AccessToken == "" {
@@ -244,58 +220,72 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Server-side re-verify: turn the CLI-obtained access token into a
-	// verified provider-qualified subject. Never trust a client-supplied
-	// login. A provider missing its client-binding credential and
-	// ErrNotConfigured (the NoOp provider) degrade to 503; any other failure
-	// means the presented token is bad or not bound to the deployment's
-	// device client → 401, not a mint.
-	subject, err := idp.VerifyAccessToken(r.Context(), req.AccessToken)
+	ceiling := ordinaryTokenScopes(s.cfg.OperatorDefaultScopes)
+	scopes := req.Scopes
+	ratify := len(scopes) == 1 && scopes[0] == apitoken.RatificationScope
+	if len(scopes) == 0 {
+		scopes = ceiling
+	} else if !ratify || len(ceiling) == 0 {
+		if excess := scopesExceeding(scopes, ceiling); len(excess) > 0 {
+			s.writeError(w, r, http.StatusForbidden, "scope_not_allowed",
+				"requested scope is outside the operator default set",
+				map[string]any{"scope": excess[0]})
+			return
+		}
+	}
+
+	var (
+		device    identity.DeviceIdentityProvider
+		dedicated apitoken.RatificationIssuer
+		owner     identity.ForgeUser
+		subject   string
+		err       error
+	)
+	if ratify {
+		device, _ = idp.(identity.DeviceIdentityProvider)
+		dedicated, _ = issuer.(apitoken.RatificationIssuer)
+		if device == nil || dedicated == nil {
+			s.writeError(w, r, http.StatusServiceUnavailable, "tokens_unconfigured",
+				"configure a provider and token repository supporting forge-bound device credentials", nil)
+			return
+		}
+		owner, err = device.VerifyDeviceIdentity(r.Context(), req.AccessToken)
+		subject = owner.Subject
+		if err == nil && owner.Provider != provider {
+			s.tokenVerificationRefused(w, r, provider, tokenLoginReasonIdentityMismatch)
+			return
+		}
+		if err == nil && !owner.Valid() {
+			err = identity.ErrInvalidForgeUser
+		}
+	} else {
+		subject, err = idp.VerifyAccessToken(r.Context(), req.AccessToken)
+		if err == nil && identity.ProviderOf(subject) != provider {
+			err = identity.ErrInvalidForgeUser
+		}
+	}
 	if err != nil {
-		if errors.Is(err, identity.ErrClientCredentialUnconfigured) {
-			s.writeError(w, r, http.StatusServiceUnavailable, "tokens_unconfigured",
-				tokenLoginCredentialUnconfiguredMessage(provider),
-				map[string]any{"provider": provider})
-			return
-		}
-		if errors.Is(err, identity.ErrNotConfigured) {
-			s.writeError(w, r, http.StatusServiceUnavailable, "tokens_unconfigured",
-				"OAuth token login requires an identity provider to be configured", nil)
-			return
-		}
-		// C1 (#4627): provider + closed-set reason only. err.Error() can embed
-		// a forge response body that echoes the submitted token, so it never
-		// reaches this log, the response, or an audit row.
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "token-login verification refused",
-			slog.String("provider", provider),
-			slog.String("reason", tokenLoginRefusalReason(err)))
-		s.writeError(w, r, http.StatusUnauthorized, "token_verification_failed",
-			"the presented access token could not be verified", nil)
+		s.tokenVerificationFailure(w, r, provider, err)
 		return
 	}
 
-	// Defence in depth: the row's provider must agree with the subject the
-	// selected provider actually returned. A provider implementation that
-	// returned a foreign-qualified subject (or an unqualified one) must
-	// never produce a mis-stamped row, so this refuses rather than mints.
-	if identity.ProviderOf(subject) != provider {
-		s.writeError(w, r, http.StatusUnauthorized, "token_verification_failed",
-			"the presented access token could not be verified", nil)
-		return
+	var perm identity.Permission
+	if ratify {
+		var holder identity.ForgeUser
+		holder, perm, err = device.PermissionIdentity(r.Context(), s.cfg.OperatorRepo, subject)
+		if err == nil && !owner.Matches(holder) {
+			s.tokenVerificationRefused(w, r, provider, tokenLoginReasonIdentityMismatch)
+			return
+		}
+	} else {
+		perm, err = idp.PermissionLevel(r.Context(), s.cfg.OperatorRepo, subject)
 	}
-
-	// Mint authz: the verified subject must hold at least the configured
-	// minimum permission on the operator repo.
-	perm, err := idp.PermissionLevel(r.Context(), s.cfg.OperatorRepo, subject)
 	if err != nil {
-		// Log the wrapped cause server-side so the underlying failure mode
-		// (401 anonymous read, rate-limit, network) is visible in fishhawkd
-		// logs, not only in the response details (E39.10 / #1753).
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelError, "token-login permission check failed",
-			slog.String("error", err.Error()),
-			slog.String("repo", s.cfg.OperatorRepo))
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"permission check failed", map[string]any{"error": err.Error()})
+		if errors.Is(err, identity.ErrInvalidForgeUser) || isTokenConfigError(err) {
+			s.tokenVerificationFailure(w, r, provider, err)
+			return
+		}
+		s.tokenLoginError(w, r, provider, "permission check failed", permissionFailureReason(err))
 		return
 	}
 	if !perm.AtLeast(s.cfg.OperatorMinPermission) {
@@ -310,24 +300,14 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Scope rejection: an explicit scopes list may not exceed the operator
-	// default set; an empty list defaults to that set (mirroring
-	// `fishhawkd token issue`).
-	scopes := req.Scopes
-	if len(scopes) == 0 {
-		scopes = append([]string(nil), s.cfg.OperatorDefaultScopes...)
-	} else if bad := scopesOutside(scopes, s.cfg.OperatorDefaultScopes); bad != "" {
-		s.writeError(w, r, http.StatusForbidden, "scope_not_allowed",
-			"requested scope is outside the operator default set",
-			map[string]any{"scope": bad})
-		return
+	var tok *apitoken.Token
+	if ratify {
+		tok, err = dedicated.IssueRatificationOAuth(r.Context(), owner)
+	} else {
+		tok, err = issuer.IssueOAuth(r.Context(), subject, scopes, provider)
 	}
-
-	// The RESOLVED provider — not a constant — is what the minted row records.
-	tok, err := issuer.IssueOAuth(r.Context(), subject, scopes, provider)
 	if err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"issue token failed", map[string]any{"error": err.Error()})
+		s.tokenLoginError(w, r, provider, "issue token failed", "issuance_failed", tokenDatabaseAttrs(err)...)
 		return
 	}
 
@@ -341,25 +321,82 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// scopesOutside returns the first requested scope not present in the
-// allow set, or "" when every requested scope is allowed. It is
-// deny-by-default: an empty allow set admits no explicit scope, so the
-// first requested scope is reported as outside. This matches the rest of
-// the mint handler's fail-closed gates — a deployment that wires OAuth but
-// leaves OperatorDefaultScopes empty cannot mint an arbitrary explicit
-// scope. serve.go always wires a non-empty operator default set, so the
-// production path never relies on this posture.
-func scopesOutside(requested, allow []string) string {
-	allowed := make(map[string]bool, len(allow))
-	for _, s := range allow {
-		allowed[s] = true
+// PostgreSQL messages and Detail can contain the failing row.
+func tokenDatabaseAttrs(err error) []slog.Attr {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code != "" {
+		return []slog.Attr{slog.String("sqlstate", pg.Code), slog.String("constraint", pg.ConstraintName)}
 	}
-	for _, s := range requested {
-		if !allowed[s] {
-			return s
+	return []slog.Attr{slog.String("database", "database_unavailable")}
+}
+
+func isTokenConfigError(err error) bool {
+	_, endpoint := errors.AsType[*identity.EndpointError](err)
+	return endpoint || errors.Is(err, identity.ErrNotConfigured) || errors.Is(err, identity.ErrClientCredentialUnconfigured)
+}
+
+func (s *Server) tokenVerificationFailure(w http.ResponseWriter, r *http.Request, provider string, err error) {
+	if isTokenConfigError(err) {
+		message := "OAuth token login requires an identity provider to be configured"
+		if errors.Is(err, identity.ErrClientCredentialUnconfigured) {
+			message = tokenLoginCredentialUnconfiguredMessage(provider)
+		} else if _, ok := errors.AsType[*identity.EndpointError](err); ok {
+			message = "configure a supported HTTPS forge root with matching API and OAuth authorities"
+		}
+		s.writeError(w, r, http.StatusServiceUnavailable, "tokens_unconfigured", message, map[string]any{"provider": provider})
+		return
+	}
+	s.tokenVerificationRefused(w, r, provider, tokenLoginRefusalReason(err))
+}
+
+func (s *Server) tokenVerificationRefused(w http.ResponseWriter, r *http.Request, provider, reason string) {
+	logger := s.cfg.Logger
+	if reason == tokenLoginReasonIdentityMismatch {
+		logger = logger.With("repo", s.cfg.OperatorRepo)
+	}
+	logger.LogAttrs(r.Context(), slog.LevelWarn, "token-login verification refused",
+		slog.String("provider", provider), slog.String("reason", reason))
+	s.writeError(w, r, http.StatusUnauthorized, "token_verification_failed",
+		"the presented access token could not be verified", nil)
+}
+
+// Use typed failures only. Even writeError logs the original details (#1753).
+func permissionFailureReason(err error) string {
+	status, ok := errors.AsType[*identity.ForgeStatusError](err)
+	switch {
+	case errors.Is(err, identity.ErrRateLimited):
+		return tokenLoginReasonRateLimited
+	case ok && status.StatusCode >= 300 && status.StatusCode <= 599:
+		return "forge_refused_" + strconv.Itoa(status.StatusCode)
+	case errors.Is(err, identity.ErrTransport):
+		return "transport_failure"
+	case errors.Is(err, identity.ErrCredentialAccessor):
+		return "credential_accessor_failure"
+	case errors.Is(err, identity.ErrInvalidPermissionResponse):
+		return "invalid_permission_response"
+	default:
+		return "permission_check_failed"
+	}
+}
+
+func (s *Server) tokenLoginError(w http.ResponseWriter, r *http.Request, provider, message, reason string, extra ...slog.Attr) {
+	attrs := []slog.Attr{
+		slog.String("provider", provider), slog.String("repo", s.cfg.OperatorRepo),
+		slog.String("reason", reason), slog.String("error_ref", RequestIDFrom(r.Context())),
+	}
+	s.cfg.Logger.LogAttrs(r.Context(), slog.LevelError, "token-login "+message, append(attrs, extra...)...)
+	s.writeError(w, r, http.StatusInternalServerError, "internal_error", message, map[string]any{"reason": reason})
+}
+
+// Never grant the reserved scope by default or by delegation. Preserve the
+// order and backing arrays of the configured scopes and authenticated identity.
+func ordinaryTokenScopes(scopes []string) []string {
+	out := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		if scope != apitoken.RatificationScope {
+			out = append(out, scope)
 		}
 	}
-	return ""
+	return out
 }
 
 // isRunBoundSubject reports whether subject is a run-bound agent subject.
@@ -374,9 +411,7 @@ func isRunBoundSubject(subject string) bool {
 }
 
 // scopesExceeding returns EVERY requested scope absent from ceiling,
-// de-duplicated and in request order, or nil when all are present. Unlike
-// scopesOutside (the /login mint's first-excess helper) it names the full
-// excess so a refused caller sees every scope it lacks. It is
+// de-duplicated and in request order, or nil when all are present. It is
 // deny-by-default: an empty or nil ceiling admits no explicit scope.
 func scopesExceeding(requested, ceiling []string) []string {
 	held := make(map[string]bool, len(ceiling))
@@ -454,17 +489,9 @@ func toTokenResponse(t *apitoken.Token) apiTokenResponse {
 //     the caller's scope CEILING; details.excess_scopes names every excess
 //     scope, de-duplicated, in request order.
 //
-// The ceiling is the caller's CURRENT effective scope set. For a bearer
-// (Identity.TokenID set: fhk_, fho_, a clamped seat) it is the bearer's
-// own resolved Identity.Scopes, so an fho_ token is bounded by its
-// AS-granted set and a seat by its clamp. For a cookie session (TokenID
-// empty) it is the deployment's operator default scope set
-// (Config.OperatorDefaultScopes): a cookie identity carries no scope list
-// (requireWriteScope exempts it), no role-to-scope mapping exists, and the
-// operator default set is exactly what POST /v0/tokens/login lets the
-// same humans mint. An unwired default set admits no explicit scope
-// (deny-by-default). An empty scopes list stays legal: it is a subset of
-// any ceiling.
+// A bearer is bounded by its resolved Identity.Scopes and a cookie by
+// Config.OperatorDefaultScopes. Neither may delegate adr:ratify, even
+// when present. An empty scopes list stays legal under any ceiling.
 //
 // TENANCY (#4506): the minted token inherits the caller's workspace
 // account. A tenanted caller (Identity.AccountID set, from a tenanted
@@ -529,9 +556,9 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		ceiling = s.cfg.OperatorDefaultScopes
 		ceilingKind = "operator_default_scopes"
 	}
-	if excess := scopesExceeding(req.Scopes, ceiling); len(excess) > 0 {
+	if excess := scopesExceeding(req.Scopes, ordinaryTokenScopes(ceiling)); len(excess) > 0 {
 		s.writeError(w, r, http.StatusForbidden, "scope_escalation_refused",
-			"requested scopes exceed the caller's own scope set; a token can only be minted with scopes the caller already holds",
+			"requested scopes exceed the scopes the caller can delegate",
 			map[string]any{"excess_scopes": excess, "ceiling": ceilingKind})
 		return
 	}
@@ -640,8 +667,8 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 
 // logTokenEvent emits both a structured slog line and a chained
 // audit entry on the global chain (E2.7) for token issuance /
-// revocation. The plaintext is NEVER included — only the token id,
-// subject, and scopes.
+// revocation. Only bound issuance records the forge identity. Neither
+// event includes the bearer or hash.
 //
 // Audit append failures log a warning but don't unwind the token
 // state change: by this point the row is already created or
@@ -659,14 +686,19 @@ func (s *Server) logTokenEvent(r *http.Request, event string, tok *apitoken.Toke
 	if s.cfg.AuditRepo == nil {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"token_id":       tok.ID.String(),
 		"subject":        tok.Subject,
 		"scopes":         tok.Scopes,
 		"actor":          actor.Subject,
 		"actor_token_id": actor.TokenID,
 		"request_id":     RequestIDFrom(r.Context()),
-	})
+	}
+	if event == "api_token_issued" && tok.ForgeHost != "" && tok.ForgeUserID > 0 {
+		fields["forge_host"] = tok.ForgeHost
+		fields["forge_user_id"] = tok.ForgeUserID
+	}
+	payload, _ := json.Marshal(fields)
 	actorKind := audit.ActorUser
 	actorSubject := actor.Subject
 	if _, err := s.cfg.AuditRepo.AppendGlobalChained(r.Context(), audit.GlobalChainAppendParams{
@@ -677,11 +709,12 @@ func (s *Server) logTokenEvent(r *http.Request, event string, tok *apitoken.Toke
 		Payload:      payload,
 		AccountID:    identityAccountID(r.Context()),
 	}); err != nil {
-		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn,
-			"audit append failed for token event",
+		attrs := []slog.Attr{
 			slog.String("event", event),
 			slog.String("token_id", tok.ID.String()),
-			slog.String("error", err.Error()),
-		)
+			slog.String("request_id", RequestIDFrom(r.Context())),
+		}
+		s.cfg.Logger.LogAttrs(r.Context(), slog.LevelWarn, "audit append failed for token event",
+			append(attrs, tokenDatabaseAttrs(err)...)...)
 	}
 }

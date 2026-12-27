@@ -83,8 +83,8 @@ type GitHubIdentityProvider struct {
 	clientID string
 
 	// clientSecret is the OAuth client secret. It is used ONLY as the Basic
-	// credential of the check-a-token introspection call VerifyAccessToken
-	// makes (#4627), sent on a redirect-refusing client; it is never logged,
+	// credential of the check-a-token introspection call for both device
+	// login paths (#4627), sent on a redirect-refusing client; it is never logged,
 	// never put in an error string and never sent anywhere else.
 	clientSecret string
 
@@ -94,7 +94,7 @@ type GitHubIdentityProvider struct {
 	oauthBaseURL string
 
 	// token, when non-nil, returns a bearer token for authenticated
-	// REST reads (PermissionLevel / ResolveMembership). Nil → the
+	// REST reads (permissions and membership). Nil → the
 	// reads go out anonymously.
 	token func(context.Context) (string, error)
 
@@ -115,10 +115,9 @@ type GitHubIdentityProvider struct {
 // two-arg callers pass no options and are unchanged.
 type Option func(*GitHubIdentityProvider)
 
-// WithBaseURLs overrides the REST API and OAuth base URLs. Intended for
-// tests that exercise the real provider end-to-end against an httptest mock
-// server (E39.5 / #1710) — production callers omit it and keep the GitHub
-// hosts.
+// WithBaseURLs overrides the deployment REST API and OAuth roots. Empty
+// values retain the public GitHub defaults. Strict device identity checks
+// both effective roots before it sends credentials.
 func WithBaseURLs(apiBase, oauthBase string) Option {
 	return func(p *GitHubIdentityProvider) {
 		p.apiBaseURL = apiBase
@@ -128,7 +127,7 @@ func WithBaseURLs(apiBase, oauthBase string) Option {
 
 // WithClientSecret sets the OAuth client secret that authenticates the
 // check-a-token call binding a presented access token to clientID (#4627).
-// Without it VerifyAccessToken returns ErrClientCredentialUnconfigured;
+// Without it both token verification paths return ErrClientCredentialUnconfigured.
 // fishhawkd threads FISHHAWKD_OAUTH_CLIENT_SECRET here.
 func WithClientSecret(secret string) Option {
 	return func(p *GitHubIdentityProvider) {
@@ -160,9 +159,36 @@ func NewGitHubIdentityProvider(clientID string, token func(context.Context) (str
 	return p
 }
 
-// Compile-time assertion that GitHubIdentityProvider satisfies the
-// interface.
 var _ IdentityProvider = (*GitHubIdentityProvider)(nil)
+var _ DeviceIdentityProvider = (*GitHubIdentityProvider)(nil)
+
+// WithTransport returns an independent provider and client, preserving the
+// configured timeout and redirect policy.
+func (p GitHubIdentityProvider) WithTransport(transport http.RoundTripper) *GitHubIdentityProvider {
+	client := *p.client()
+	client.Transport = transport
+	p.httpClient = &client
+	return &p
+}
+
+// deviceProvider pins both the validated API prefix and the no-redirect policy
+// on a request-local copy. Only the API authority gets the public host mapping.
+func (p GitHubIdentityProvider) deviceProvider() (*GitHubIdentityProvider, string, error) {
+	host, root, err := IdentityEndpoint(ProviderGitHub, p.apiBase())
+	if err != nil {
+		return nil, "", err
+	}
+	oauth, err := parseIdentityBase(ProviderGitHub, p.oauthBase())
+	if err != nil {
+		return nil, "", err
+	}
+	if oauth.Host != host {
+		return nil, "", ErrUnsafeBase
+	}
+	p.apiBaseURL = root
+	p.httpClient = p.noRedirectClient()
+	return &p, host, nil
+}
 
 // sleepCtx waits d honoring ctx cancellation; the default poll wait.
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -285,22 +311,36 @@ func (p *GitHubIdentityProvider) VerifyUser(ctx context.Context, prompt DeviceCo
 // no binding check: its token comes from p's own device flow by
 // construction. An empty token is rejected before any HTTP call.
 func (p *GitHubIdentityProvider) VerifyAccessToken(ctx context.Context, accessToken string) (string, error) {
-	if accessToken == "" {
-		return "", fmt.Errorf("identity: access token is empty")
-	}
-	if p.clientID == "" || p.clientSecret == "" {
-		return "", ErrClientCredentialUnconfigured
-	}
 	if err := p.verifyTokenClient(ctx, accessToken); err != nil {
 		return "", err
 	}
 	return p.resolveLogin(ctx, accessToken)
 }
 
-// githubCheckTokenMaxBytes caps how much of the check-a-token reply is
-// decoded: the documented body is a small object, so anything larger is
-// refused rather than buffered.
-const githubCheckTokenMaxBytes = 1 << 20
+// VerifyDeviceIdentity binds the submitted token to this OAuth client before
+// reading the login and numeric ID from the same authenticated user response.
+func (p *GitHubIdentityProvider) VerifyDeviceIdentity(ctx context.Context, accessToken string) (ForgeUser, error) {
+	device, host, err := p.deviceProvider()
+	if err != nil {
+		return ForgeUser{}, err
+	}
+	if err := device.verifyTokenClient(ctx, accessToken); err != nil {
+		return ForgeUser{}, err
+	}
+	user, err := device.readUser(ctx, accessToken)
+	if err != nil {
+		return ForgeUser{}, err
+	}
+	return user.forgeUser(host)
+}
+
+// These are small, single-object replies. Reject trailing data and oversized
+// replies even if a valid object fits inside the prefix.
+func decodeGitHubJSON(body io.Reader, dst any) bool {
+	const maxBytes = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	return err == nil && len(b) <= maxBytes && json.Unmarshal(b, dst) == nil
+}
 
 // verifyTokenClient performs GitHub's check-a-token call (#4627):
 //
@@ -320,6 +360,12 @@ const githubCheckTokenMaxBytes = 1 << 20
 // redirect (refuseAnyRedirect), so a 3xx comes back as a non-200 and is
 // refused, and the Basic credential never follows a hop.
 func (p *GitHubIdentityProvider) verifyTokenClient(ctx context.Context, accessToken string) error {
+	if accessToken == "" {
+		return ErrInvalidForgeUser
+	}
+	if p.clientID == "" || p.clientSecret == "" {
+		return ErrClientCredentialUnconfigured
+	}
 	body, err := json.Marshal(map[string]string{"access_token": accessToken})
 	if err != nil {
 		return fmt.Errorf("%w: marshal check request", ErrIntrospectionFailed)
@@ -334,13 +380,13 @@ func (p *GitHubIdentityProvider) verifyTokenClient(ctx context.Context, accessTo
 	req.Header.Set("Content-Type", "application/json")
 	req.SetBasicAuth(p.clientID, p.clientSecret)
 
-	resp, err := p.introspectionClient().Do(req)
+	resp, err := p.noRedirectClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("%w: check request transport error", ErrIntrospectionFailed)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if rlErr := rateLimitError(resp); rlErr != nil {
-		return rlErr
+	if rateLimitError(resp) != nil {
+		return ErrRateLimited
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%w: check-a-token answered %d", ErrIntrospectionRefused, resp.StatusCode)
@@ -350,7 +396,7 @@ func (p *GitHubIdentityProvider) verifyTokenClient(ctx context.Context, accessTo
 			ClientID string `json:"client_id"`
 		} `json:"app"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, githubCheckTokenMaxBytes)).Decode(&out); err != nil {
+	if !decodeGitHubJSON(resp.Body, &out) {
 		return fmt.Errorf("%w: undecodable check-a-token reply", ErrIntrospectionFailed)
 	}
 	if out.App.ClientID != p.clientID {
@@ -359,16 +405,16 @@ func (p *GitHubIdentityProvider) verifyTokenClient(ctx context.Context, accessTo
 	return nil
 }
 
-// introspectionClient returns a per-call copy of the configured client
+// noRedirectClient returns a per-call copy of the configured client
 // whose redirect policy refuses every hop. The struct copy shares the
 // Transport (and its pool) and Timeout; only CheckRedirect differs.
-func (p *GitHubIdentityProvider) introspectionClient() *http.Client {
+func (p *GitHubIdentityProvider) noRedirectClient() *http.Client {
 	c := *p.client()
 	c.CheckRedirect = refuseAnyRedirect
 	return &c
 }
 
-// refuseAnyRedirect is the check-a-token redirect policy: never follow.
+// refuseAnyRedirect protects introspection and strict identity reads: never follow.
 // http.ErrUseLastResponse hands the 3xx itself back to the caller, which
 // refuses it as a non-200, so the Basic client credential and the token in
 // the body never reach a redirect target.
@@ -444,9 +490,35 @@ func (p *GitHubIdentityProvider) pollAccessToken(ctx context.Context, deviceCode
 // resolveLogin performs GET {api}/user with the device-flow token and
 // returns the provider-qualified subject.
 func (p *GitHubIdentityProvider) resolveLogin(ctx context.Context, accessToken string) (string, error) {
+	user, err := p.readUser(ctx, accessToken)
+	if err != nil {
+		return "", err
+	}
+	login := canonicalGitHubLogin(user.Login)
+	if login == "" {
+		return "", ErrInvalidForgeUser
+	}
+	return subjectPrefix + login, nil
+}
+
+type githubUser struct {
+	Login string          `json:"login"`
+	ID    json.RawMessage `json:"id"` // ordinary device login needs only the login
+}
+
+func (u githubUser) forgeUser(host string) (ForgeUser, error) {
+	login := canonicalGitHubLogin(u.Login)
+	var id int64
+	if login == "" || json.Unmarshal(u.ID, &id) != nil || id <= 0 {
+		return ForgeUser{}, ErrInvalidForgeUser
+	}
+	return ForgeUser{Provider: ProviderGitHub, Subject: subjectPrefix + login, Host: host, UserID: id}, nil
+}
+
+func (p *GitHubIdentityProvider) readUser(ctx context.Context, accessToken string) (githubUser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.apiBase()+"/user", nil)
 	if err != nil {
-		return "", fmt.Errorf("identity: build user request: %w", err)
+		return githubUser{}, ErrTransport
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -454,23 +526,17 @@ func (p *GitHubIdentityProvider) resolveLogin(ctx context.Context, accessToken s
 
 	resp, err := p.client().Do(req)
 	if err != nil {
-		return "", fmt.Errorf("identity: get user: %w", err)
+		return githubUser{}, ErrTransport
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if err := classify("get user", resp); err != nil {
-		return "", err
+	if rateLimitError(resp) != nil {
+		return githubUser{}, ErrRateLimited
 	}
-	var out struct {
-		Login string `json:"login"`
+	var user githubUser
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !decodeGitHubJSON(resp.Body, &user) {
+		return githubUser{}, ErrInvalidForgeUser
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("identity: decode user: %w", err)
-	}
-	login := canonicalGitHubLogin(out.Login)
-	if login == "" {
-		return "", fmt.Errorf("identity: user response carried no login")
-	}
-	return subjectPrefix + login, nil
+	return user, nil
 }
 
 // canonicalGitHubLogin returns the canonical Fishhawk login for a raw GitHub
@@ -493,32 +559,77 @@ func canonicalGitHubLogin(login string) string {
 //
 // 404 (no access) → PermissionNone. A rate-limit signal → ErrRateLimited.
 func (p *GitHubIdentityProvider) PermissionLevel(ctx context.Context, repo, subject string) (Permission, error) {
+	out, err := p.permission(ctx, repo, subject)
+	if err != nil || out == nil {
+		return PermissionNone, err
+	}
+	return mapRoleName(out.RoleName), nil
+}
+
+// PermissionIdentity obtains the holder independently of the owner lookup.
+// The requested subject selects the resource and supplies no response fields.
+func (p *GitHubIdentityProvider) PermissionIdentity(ctx context.Context, repo, subject string) (ForgeUser, Permission, error) {
+	device, host, err := p.deviceProvider()
+	if err != nil {
+		return ForgeUser{}, PermissionNone, err
+	}
+	login, ok := strings.CutPrefix(subject, subjectPrefix)
+	if !ok || strings.TrimSpace(login) == "" {
+		return ForgeUser{}, PermissionNone, ErrInvalidForgeUser
+	}
+	out, err := device.permission(ctx, repo, subject)
+	if err != nil {
+		return ForgeUser{}, PermissionNone, err
+	}
+	if out == nil { // A 404 supplies no holder.
+		return ForgeUser{}, PermissionNone, ErrInvalidForgeUser
+	}
+	if strings.TrimSpace(out.RoleName) == "" {
+		if out.Permission == "none" {
+			return ForgeUser{}, PermissionNone, nil
+		}
+		return ForgeUser{}, PermissionNone, ErrInvalidPermissionResponse
+	}
+	var user githubUser
+	if json.Unmarshal(out.User, &user) != nil {
+		return ForgeUser{}, PermissionNone, ErrInvalidForgeUser
+	}
+	holder, err := user.forgeUser(host)
+	if err != nil {
+		return ForgeUser{}, PermissionNone, err
+	}
+	return holder, mapRoleName(out.RoleName), nil
+}
+
+type githubPermission struct {
+	Permission string          `json:"permission"`
+	RoleName   string          `json:"role_name"`
+	User       json.RawMessage `json:"user"`
+}
+
+func (p *GitHubIdentityProvider) permission(ctx context.Context, repo, subject string) (*githubPermission, error) {
 	login := strings.TrimPrefix(subject, subjectPrefix)
 	endpoint := p.apiBase() + "/repos/" + repo + "/collaborators/" + url.PathEscape(login) + "/permission"
-
 	resp, err := p.get(ctx, endpoint)
 	if err != nil {
-		return PermissionNone, err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if rlErr := rateLimitError(resp); rlErr != nil {
-		return PermissionNone, rlErr
+	if rateLimitError(resp) != nil {
+		return nil, ErrRateLimited
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return PermissionNone, nil
+		return nil, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return PermissionNone, fmt.Errorf("identity: permission: %d: %s", resp.StatusCode, readBrief(resp.Body))
+		return nil, &ForgeStatusError{StatusCode: resp.StatusCode}
 	}
-
-	var out struct {
-		RoleName string `json:"role_name"`
+	var out githubPermission
+	if !decodeGitHubJSON(resp.Body, &out) {
+		return nil, ErrInvalidPermissionResponse
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return PermissionNone, fmt.Errorf("identity: decode permission: %w", err)
-	}
-	return mapRoleName(out.RoleName), nil
+	return &out, nil
 }
 
 // mapRoleName maps GitHub's role_name to the forge-neutral Permission.
@@ -610,14 +721,14 @@ func (p *GitHubIdentityProvider) teamMembership(ctx context.Context, org, team, 
 func (p *GitHubIdentityProvider) get(ctx context.Context, endpoint string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("identity: build request: %w", err)
+		return nil, ErrTransport
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	if p.token != nil {
 		tok, err := p.token(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("identity: resolve token: %w", err)
+			return nil, ErrCredentialAccessor
 		}
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
@@ -625,7 +736,7 @@ func (p *GitHubIdentityProvider) get(ctx context.Context, endpoint string) (*htt
 	}
 	resp, err := p.client().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("identity: do request: %w", err)
+		return nil, ErrTransport
 	}
 	return resp, nil
 }

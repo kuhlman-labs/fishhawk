@@ -97,8 +97,8 @@ const (
 // short-lived installation token per call.
 //
 // CREDENTIAL SEPARATION (E66.4 binding condition 1). The deployment
-// credential is confined to PermissionLevel and ResolveMembership — the
-// reads that ask "what may this OTHER person do". VerifyAccessToken, whose
+// credential is confined to project and group membership reads — the
+// reads that ask "what may this OTHER person do". Device verification, whose
 // only job is to verify the caller's OWN token, sends ONLY that submitted
 // token — on BOTH of its requests, the token-info binding check and the
 // user lookup — and never the deployment credential: putting two credentials on
@@ -107,13 +107,12 @@ const (
 // submitted token resolves as the deployment-token user and the mint
 // issues a fishhawkd token for an identity the caller never proved.
 type GitLabIdentityProvider struct {
-	// baseURL is the GitLab instance root (no trailing slash). Both the
-	// OAuth device endpoints and the /api/v4 REST endpoints hang off it.
+	// Keep the configured instance root intact for strict validation.
+	// Only ordinary reads use the legacy normalization in base().
 	baseURL string
 
 	// deviceClientID is the client_id of the NON-Confidential GitLab
-	// application registered for the device flow. It is used ONLY by the
-	// device-flow POSTs. This provider never holds or sends a
+	// application registered for the device flow. This provider never sends a
 	// client_secret: RFC 8628 §3.4 specifies the device access-token
 	// request as client_id-only for a public client, and a GitLab
 	// application marked Confidential (which the browser sign-in leg
@@ -121,15 +120,14 @@ type GitLabIdentityProvider struct {
 	// it. Hence the separate FISHHAWKD_GITLAB_DEVICE_CLIENT_ID with no
 	// fallback to the browser leg's client id.
 	//
-	// It is ALSO the binding credential of VerifyAccessToken (#4627): a
+	// It is ALSO the binding credential of both verification methods (#4627): a
 	// presented token is accepted only when GitLab's token-info endpoint
 	// names exactly this id as the issuing application. Empty →
-	// VerifyAccessToken returns ErrClientCredentialUnconfigured.
+	// verification returns ErrClientCredentialUnconfigured.
 	deviceClientID string
 
 	// token, when non-nil, returns the DEPLOYMENT credential for the
-	// members reads (PermissionLevel / ResolveMembership) — never for
-	// VerifyAccessToken. Nil → those reads go out anonymously, a real and
+	// members reads only. Nil → those reads go out anonymously, a real and
 	// stated degrade: GitLab answers an unauthenticated caller 404 on a
 	// private project's members endpoint, which maps to PermissionNone,
 	// which the token-mint gate denies. Fail-closed, but non-functional
@@ -149,9 +147,16 @@ type GitLabIdentityProvider struct {
 	now          func() time.Time
 }
 
-// Compile-time assertion that GitLabIdentityProvider satisfies the
-// interface.
 var _ IdentityProvider = (*GitLabIdentityProvider)(nil)
+var _ DeviceIdentityProvider = (*GitLabIdentityProvider)(nil)
+
+// WithTransport replaces only the transport on an independent client and provider.
+func (p GitLabIdentityProvider) WithTransport(transport http.RoundTripper) *GitLabIdentityProvider {
+	client := *p.client()
+	client.Transport = transport
+	p.httpClient = &client
+	return &p
+}
 
 // NewGitLabIdentityProvider constructs a GitLab identity provider from the
 // instance base URL, the NON-Confidential device application's client_id,
@@ -160,15 +165,18 @@ var _ IdentityProvider = (*GitLabIdentityProvider)(nil)
 // idiom; the production defaults (a 30s HTTP client, a ctx-aware sleep,
 // time.Now) are filled in here.
 //
-// An empty baseURL falls back to GitLab SaaS. Trailing slashes are
-// trimmed so endpoint concatenation never produces a double slash.
+// An empty baseURL falls back to GitLab SaaS. Strict reads validate the
+// original instance root before any trimming or credential use.
 //
 // No functional-option variadic is offered: in-package tests construct
 // the struct directly (as github_test.go's newTestProvider does), so an
 // exported Option type with no implementations would be dead routing.
 func NewGitLabIdentityProvider(baseURL, deviceClientID string, token func(context.Context) (string, error)) IdentityProvider {
+	if baseURL == "" {
+		baseURL = DefaultGitLabBaseURL
+	}
 	return &GitLabIdentityProvider{
-		baseURL:        normalizeGitLabBaseURL(baseURL),
+		baseURL:        baseURL,
 		deviceClientID: deviceClientID,
 		token:          token,
 		httpClient:     &http.Client{Timeout: 30 * time.Second},
@@ -177,10 +185,9 @@ func NewGitLabIdentityProvider(baseURL, deviceClientID string, token func(contex
 	}
 }
 
-// normalizeGitLabBaseURL trims whitespace and trailing slashes, falling
-// back to GitLab SaaS for an empty value.
-func normalizeGitLabBaseURL(raw string) string {
-	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+// base retains the ordinary login fallback and trimming rules.
+func (p *GitLabIdentityProvider) base() string {
+	base := strings.TrimRight(strings.TrimSpace(p.baseURL), "/")
 	if base == "" {
 		return DefaultGitLabBaseURL
 	}
@@ -292,7 +299,7 @@ func (p *GitLabIdentityProvider) requestDeviceCode(ctx context.Context) (*gitLab
 	form.Set("client_id", p.deviceClientID)
 	form.Set("scope", gitLabDeviceFlowScope)
 
-	resp, err := p.postForm(ctx, p.baseURL+"/oauth/authorize_device", form)
+	resp, err := p.postForm(ctx, p.base()+"/oauth/authorize_device", form)
 	if err != nil {
 		return nil, fmt.Errorf("identity: request gitlab device code: %w", err)
 	}
@@ -325,7 +332,7 @@ func (p *GitLabIdentityProvider) pollDeviceToken(ctx context.Context, deviceCode
 	form.Set("device_code", deviceCode)
 	form.Set("grant_type", gitLabDeviceGrantType)
 
-	resp, err := p.postForm(ctx, p.baseURL+"/oauth/token", form)
+	resp, err := p.postForm(ctx, p.base()+"/oauth/token", form)
 	if err != nil {
 		return nil, fmt.Errorf("identity: poll gitlab device token: %w", err)
 	}
@@ -378,16 +385,27 @@ func (p *GitLabIdentityProvider) pollDeviceToken(ctx context.Context, deviceCode
 // otherwise compare equal to a null issuer). Then resolveUser derives the
 // subject exactly as VerifyUser does.
 func (p *GitLabIdentityProvider) VerifyAccessToken(ctx context.Context, accessToken string) (string, error) {
-	if accessToken == "" {
-		return "", fmt.Errorf("identity: access token is empty")
-	}
-	if p.deviceClientID == "" {
-		return "", ErrClientCredentialUnconfigured
-	}
-	if err := p.verifyTokenApplication(ctx, accessToken); err != nil {
+	if err := p.verifyTokenApplication(ctx, p.base(), accessToken); err != nil {
 		return "", err
 	}
 	return p.resolveUser(ctx, accessToken)
+}
+
+// VerifyDeviceIdentity binds the token and reads its owner at the same
+// validated instance root. Only the submitted bearer goes to these endpoints.
+func (p *GitLabIdentityProvider) VerifyDeviceIdentity(ctx context.Context, accessToken string) (ForgeUser, error) {
+	host, root, err := IdentityEndpoint(ProviderGitLab, p.baseURL)
+	if err != nil {
+		return ForgeUser{}, err
+	}
+	if err := p.verifyTokenApplication(ctx, root, accessToken); err != nil {
+		return ForgeUser{}, err
+	}
+	user, err := p.readUser(ctx, root, accessToken)
+	if err != nil {
+		return ForgeUser{}, err
+	}
+	return user.forgeUser(host)
 }
 
 // gitLabTokenInfo is the subset of GET /oauth/token/info we read. The
@@ -419,8 +437,14 @@ type gitLabTokenInfoApplication struct {
 // the uid comparison runs on the FINAL response; a CROSS-origin hop —
 // including an https→http downgrade on the same host — is refused before
 // the target is contacted, so the bearer is never sent after it.
-func (p *GitLabIdentityProvider) verifyTokenApplication(ctx context.Context, accessToken string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/oauth/token/info", nil)
+func (p *GitLabIdentityProvider) verifyTokenApplication(ctx context.Context, root, accessToken string) error {
+	if accessToken == "" {
+		return fmt.Errorf("identity: access token is empty")
+	}
+	if p.deviceClientID == "" {
+		return ErrClientCredentialUnconfigured
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/oauth/token/info", nil)
 	if err != nil {
 		return fmt.Errorf("%w: build gitlab token-info request", ErrIntrospectionFailed)
 	}
@@ -432,8 +456,8 @@ func (p *GitLabIdentityProvider) verifyTokenApplication(ctx context.Context, acc
 		return fmt.Errorf("%w: gitlab token-info transport error", ErrIntrospectionFailed)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if rlErr := gitLabRateLimitError(resp); rlErr != nil {
-		return rlErr
+	if gitLabRateLimitError(resp) != nil {
+		return ErrRateLimited
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("%w: gitlab token-info answered %d", ErrIntrospectionRefused, resp.StatusCode)
@@ -460,9 +484,41 @@ func (p *GitLabIdentityProvider) verifyTokenApplication(ctx context.Context, acc
 	return nil
 }
 
-// resolveUser performs GET {base}/api/v4/user with the access token and
-// returns the provider-qualified subject ("gitlab:<username>"). It is the
-// single subject derivation VerifyUser and VerifyAccessToken share.
+// Decode the ID only for identity reads. Ordinary membership checks
+// also use this struct but require only the username and access level.
+type gitLabUser struct {
+	Username string          `json:"username"`
+	ID       json.RawMessage `json:"id"`
+}
+
+func (u gitLabUser) userID() (int64, error) {
+	var id int64
+	if json.Unmarshal(u.ID, &id) != nil || id <= 0 {
+		return 0, ErrInvalidForgeUser
+	}
+	return id, nil
+}
+
+func (u gitLabUser) forgeUser(host string) (ForgeUser, error) {
+	id, err := u.userID()
+	if err != nil {
+		return ForgeUser{}, err
+	}
+	return ForgeUser{Provider: ProviderGitLab, Subject: subjectPrefixGitLab + u.Username, Host: host, UserID: id}, nil
+}
+
+func (p *GitLabIdentityProvider) resolveUser(ctx context.Context, accessToken string) (string, error) {
+	user, err := p.readUser(ctx, p.base(), accessToken)
+	if err != nil {
+		return "", err
+	}
+	if _, err := user.userID(); err != nil {
+		return "", err
+	}
+	return subjectPrefixGitLab + strings.TrimSpace(user.Username), nil
+}
+
+// readUser performs GET {base}/api/v4/user for both verification modes.
 //
 // BINDING CONDITION 1 (E66.4). This request carries EXACTLY ONE
 // credential: the submitted token, as Authorization: Bearer. The
@@ -476,38 +532,38 @@ func (p *GitLabIdentityProvider) verifyTokenApplication(ctx context.Context, acc
 // TestGitLabVerifyAccessToken_DeploymentCredentialNotSent, whose
 // discriminating case answers 401 to the submitted token and 200 to the
 // deployment credential and requires the call to FAIL.
-func (p *GitLabIdentityProvider) resolveUser(ctx context.Context, accessToken string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/api/v4/user", nil)
+func (p *GitLabIdentityProvider) readUser(ctx context.Context, root, accessToken string) (gitLabUser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/api/v4/user", nil)
 	if err != nil {
-		return "", fmt.Errorf("identity: build gitlab user request: %w", err)
+		return gitLabUser{}, ErrTransport
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
 	resp, err := p.credentialClient().Do(req)
 	if err != nil {
-		return "", fmt.Errorf("identity: get gitlab user: %w", err)
+		return gitLabUser{}, ErrTransport
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if rlErr := gitLabRateLimitError(resp); rlErr != nil {
-		return "", rlErr
+	if gitLabRateLimitError(resp) != nil {
+		return gitLabUser{}, ErrRateLimited
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("identity: gitlab get user: %d: %s", resp.StatusCode, readBrief(resp.Body))
+		return gitLabUser{}, fmt.Errorf("%w: gitlab get user: %d", ErrInvalidForgeUser, resp.StatusCode)
 	}
 
-	var out struct {
-		ID       int64  `json:"id"`
-		Username string `json:"username"`
+	var user gitLabUser
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, gitLabMaxMemberPageBytes+1))
+	if err != nil {
+		return gitLabUser{}, ErrTransport
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("identity: decode gitlab user: %w", err)
+	if len(raw) > gitLabMaxMemberPageBytes || json.Unmarshal(raw, &user) != nil {
+		return gitLabUser{}, fmt.Errorf("%w: decode gitlab user", ErrInvalidForgeUser)
 	}
-	username := strings.TrimSpace(out.Username)
-	if out.ID == 0 || username == "" {
-		return "", fmt.Errorf("identity: gitlab user response carried no id/username")
+	if strings.TrimSpace(user.Username) == "" {
+		return gitLabUser{}, ErrInvalidForgeUser
 	}
-	return subjectPrefixGitLab + username, nil
+	return user, nil
 }
 
 // PermissionLevel maps GitLab's project member access_level onto the
@@ -531,16 +587,42 @@ func (p *GitLabIdentityProvider) PermissionLevel(ctx context.Context, repo, subj
 		// wrong authorization question.
 		return PermissionNone, nil
 	}
-	endpoint := p.baseURL + "/api/v4/projects/" + url.PathEscape(repo) + "/members/all"
-
-	level, found, err := p.findMemberExact(ctx, endpoint, login)
-	if err != nil {
+	member, err := p.projectMember(ctx, p.base(), repo, login)
+	if err != nil || member == nil {
 		return PermissionNone, err
 	}
-	if !found {
-		return PermissionNone, nil
+	return mapGitLabAccessLevel(*member.AccessLevel), nil
+}
+
+// PermissionIdentity derives the holder and tier from one exact member row.
+// A hidden project or exhausted walk provides no independent identity proof.
+func (p *GitLabIdentityProvider) PermissionIdentity(ctx context.Context, repo, subject string) (ForgeUser, Permission, error) {
+	host, root, err := IdentityEndpoint(ProviderGitLab, p.baseURL)
+	if err != nil {
+		return ForgeUser{}, PermissionNone, err
 	}
-	return mapGitLabAccessLevel(level), nil
+	// Keep the observed username byte-exact across the two strict reads.
+	login, ok := strings.CutPrefix(subject, subjectPrefixGitLab)
+	if !ok || strings.TrimSpace(login) == "" {
+		return ForgeUser{}, PermissionNone, ErrInvalidForgeUser
+	}
+	member, err := p.projectMember(ctx, root, repo, login)
+	if err != nil {
+		return ForgeUser{}, PermissionNone, err
+	}
+	if member == nil {
+		return ForgeUser{}, PermissionNone, ErrInvalidForgeUser
+	}
+	holder, err := member.forgeUser(host)
+	if err != nil {
+		return ForgeUser{}, PermissionNone, err
+	}
+	return holder, mapGitLabAccessLevel(*member.AccessLevel), nil
+}
+
+func (p *GitLabIdentityProvider) projectMember(ctx context.Context, root, repo, login string) (*gitLabMember, error) {
+	endpoint := root + "/api/v4/projects/" + url.PathEscape(repo) + "/members/all"
+	return p.findMemberExact(ctx, endpoint, login)
 }
 
 // ResolveMembership reports whether subject belongs to the GitLab group
@@ -554,14 +636,14 @@ func (p *GitLabIdentityProvider) ResolveMembership(ctx context.Context, ref, sub
 	if !ok {
 		return false, nil
 	}
-	endpoint := p.baseURL + "/api/v4/groups/" + url.PathEscape(ref) + "/members/all"
+	endpoint := p.base() + "/api/v4/groups/" + url.PathEscape(ref) + "/members/all"
 
-	level, found, err := p.findMemberExact(ctx, endpoint, login)
+	member, err := p.findMemberExact(ctx, endpoint, login)
 	if err != nil {
 		return false, err
 	}
 	// A member row with a non-positive access level is not a membership.
-	return found && level > 0, nil
+	return member != nil && *member.AccessLevel > 0, nil
 }
 
 // gitLabLoginFromSubject strips the "gitlab:" qualification, reporting
@@ -601,13 +683,13 @@ func mapGitLabAccessLevel(level int) Permission {
 
 // gitLabMember is the subset of a members-endpoint row we read.
 type gitLabMember struct {
-	Username    string `json:"username"`
-	AccessLevel int    `json:"access_level"`
+	gitLabUser
+	AccessLevel *int `json:"access_level"`
 }
 
 // findMemberExact walks a GitLab members endpoint page by page until an
 // EXACT username match is found or the pages are exhausted. It is the
-// single implementation both PermissionLevel and ResolveMembership use, so
+// shared implementation for both permission methods and ResolveMembership, so
 // the pagination rule, the byte cap, the page bound, the Link handling and
 // the exact-match comparison exist in exactly ONE place and any fix reaches
 // both (E66.4 binding constraint 9).
@@ -621,40 +703,35 @@ type gitLabMember struct {
 // happens client-side on every page, so a GitLab that widens or ignores
 // `query` changes only how many pages are walked, never the verdict.
 //
-// Outcomes:
-//
-//	(level, true, nil)  exact match found
-//	(0, false, nil)     walked to exhaustion with no match, OR 404 (the
-//	                    resource is not visible to this caller — including
-//	                    the anonymous-read degrade on a private project)
-//	(0, false, err)     transport/decode failure, an oversized page, a
-//	                    rate-limit signal (ErrRateLimited), or the page
-//	                    bound exceeded
+// A nil member and nil error means no exact match or a hidden resource.
 //
 // The page bound returns an ERROR rather than a silent not-found on
 // purpose: a truncated walk that denies is exactly the invisible
 // wrong-authorization answer this walk exists to prevent, so it must be
 // loud (the mint handler surfaces it as a 500) rather than look like a
 // clean "not a member".
-func (p *GitLabIdentityProvider) findMemberExact(ctx context.Context, membersEndpoint, login string) (int, bool, error) {
+func (p *GitLabIdentityProvider) findMemberExact(ctx context.Context, membersEndpoint, login string) (*gitLabMember, error) {
 	for page := 1; ; page++ {
 		if page > gitLabMaxMemberPages {
-			return 0, false, fmt.Errorf("identity: gitlab members walk exceeded %d pages", gitLabMaxMemberPages)
+			return nil, fmt.Errorf("%w: gitlab members walk exceeded %d pages", ErrInvalidPermissionResponse, gitLabMaxMemberPages)
 		}
 		members, more, visible, err := p.memberPage(ctx, membersEndpoint, login, page)
 		if err != nil {
-			return 0, false, err
+			return nil, err
 		}
 		if !visible {
-			return 0, false, nil
+			return nil, nil
 		}
 		for _, m := range members {
 			if m.Username == login {
-				return m.AccessLevel, true, nil
+				if m.AccessLevel == nil {
+					return nil, ErrInvalidPermissionResponse
+				}
+				return &m, nil
 			}
 		}
 		if !more {
-			return 0, false, nil
+			return nil, nil
 		}
 	}
 }
@@ -680,14 +757,14 @@ func (p *GitLabIdentityProvider) memberPage(ctx context.Context, membersEndpoint
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if rlErr := gitLabRateLimitError(resp); rlErr != nil {
-		return nil, false, false, rlErr
+	if gitLabRateLimitError(resp) != nil {
+		return nil, false, false, ErrRateLimited
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, false, false, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, false, false, fmt.Errorf("identity: gitlab members: %d: %s", resp.StatusCode, readBrief(resp.Body))
+		return nil, false, false, &ForgeStatusError{StatusCode: resp.StatusCode}
 	}
 
 	// Read at most gitLabMaxMemberPageBytes (+1 byte, purely to distinguish
@@ -698,15 +775,15 @@ func (p *GitLabIdentityProvider) memberPage(ctx context.Context, membersEndpoint
 	// is the same silent wrong answer the page walk exists to prevent.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, gitLabMaxMemberPageBytes+1))
 	if err != nil {
-		return nil, false, false, fmt.Errorf("identity: read gitlab members: %w", err)
+		return nil, false, false, ErrTransport
 	}
 	if len(raw) > gitLabMaxMemberPageBytes {
-		return nil, false, false, fmt.Errorf("identity: gitlab members response exceeded %d bytes", gitLabMaxMemberPageBytes)
+		return nil, false, false, fmt.Errorf("%w: gitlab members response exceeded %d bytes", ErrInvalidPermissionResponse, gitLabMaxMemberPageBytes)
 	}
 
 	var members []gitLabMember
-	if err := json.Unmarshal(raw, &members); err != nil {
-		return nil, false, false, fmt.Errorf("identity: decode gitlab members: %w", err)
+	if json.Unmarshal(raw, &members) != nil || members == nil {
+		return nil, false, false, ErrInvalidPermissionResponse
 	}
 	if link := resp.Header.Get("Link"); link != "" {
 		return members, gitLabHasNextLink(link), true, nil
@@ -738,19 +815,18 @@ func gitLabHasNextLink(header string) bool {
 // anonymous: a broken deployment credential must be loud, not a silent
 // permission downgrade to whatever the anonymous view happens to show.
 //
-// Only PermissionLevel and ResolveMembership reach this method.
-// VerifyAccessToken (token-info and user lookup alike) deliberately does
-// not (binding condition 1).
+// Both permission methods and ResolveMembership use this method. Neither
+// token-info nor user lookup can access the deployment credential here.
 func (p *GitLabIdentityProvider) get(ctx context.Context, endpoint string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("identity: build gitlab request: %w", err)
+		return nil, ErrTransport
 	}
 	req.Header.Set("Accept", "application/json")
 	if p.token != nil {
 		tok, err := p.token(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("identity: resolve gitlab token: %w", err)
+			return nil, ErrCredentialAccessor
 		}
 		if tok != "" {
 			req.Header.Set("PRIVATE-TOKEN", tok)
@@ -758,7 +834,7 @@ func (p *GitLabIdentityProvider) get(ctx context.Context, endpoint string) (*htt
 	}
 	resp, err := p.credentialClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("identity: do gitlab request: %w", err)
+		return nil, ErrTransport
 	}
 	return resp, nil
 }
@@ -817,7 +893,7 @@ func (p *GitLabIdentityProvider) client() *http.Client {
 // Refusing the hop is the fail-closed answer: a members read is an
 // authorization question, so a redirected one must ERROR (surfaced as a
 // 500 by the mint handler) rather than be answered by an unverified
-// origin. The same refusal covers VerifyAccessToken's two requests, where a
+// origin. The same refusal covers both token verification methods, where a
 // cross-origin hop would let the redirect target dictate the caller's
 // IDENTITY (or, on the token-info check, the issuing application) even
 // though the stdlib had dropped the bearer.
@@ -835,8 +911,8 @@ func (p *GitLabIdentityProvider) credentialClient() *http.Client {
 }
 
 // refuseCrossOriginRedirect is the CheckRedirect policy above: same-origin
-// hops proceed (bounded by gitLabMaxRedirects, restoring the cap that
-// setting CheckRedirect displaces), any other origin is an error.
+// hops are bounded by gitLabMaxRedirects. Reject userinfo even on the
+// same origin so a redirect cannot introduce a second credential.
 func refuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= gitLabMaxRedirects {
 		return fmt.Errorf("identity: gitlab request exceeded %d redirects", gitLabMaxRedirects)
@@ -845,8 +921,8 @@ func refuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
 		return nil
 	}
 	origin := gitLabOrigin(via[0].URL)
-	if target := gitLabOrigin(req.URL); target != origin {
-		return fmt.Errorf("identity: gitlab request refused cross-origin redirect from %s to %s", origin, target)
+	if target := gitLabOrigin(req.URL); req.URL.User != nil || target != origin {
+		return fmt.Errorf("identity: gitlab request refused unsafe redirect from %s to %s", origin, target)
 	}
 	return nil
 }

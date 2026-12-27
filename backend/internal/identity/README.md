@@ -17,6 +17,34 @@ The `IdentityProvider` interface (`identity.go`) speaks provider-qualified subje
 
 `NoOpIdentityProvider` (`noop.go`) is the deny-by-default fallback: `VerifyUser`/`VerifyAccessToken` fail closed with `ErrNotConfigured`.
 
+### Device identity for ADR credentials (#6355)
+
+GitHub and GitLab implement the optional `DeviceIdentityProvider`. Ordinary device login uses `VerifyAccessToken` and `PermissionLevel`. GitHub needs only the login for ordinary verification. GitLab requires a nonblank username and a positive integer `id` from `/api/v4/user` for both `VerifyAccessToken` and `VerifyUser`. The dedicated, accountless `adr:ratify` credential requires two independent observations.
+
+1. `VerifyDeviceIdentity` checks the issuing application [before resolving the owner](#client-binding-4627). It reads the login and positive signed 64-bit integer ID together using the submitted bearer.
+2. `PermissionIdentity` looks up the subject in the configured operator repository. It returns the observed holder and permission tier together. Only permission and membership reads use the deployment repository credential.
+
+| Provider | Authenticated owner | Independent permission holder and tier |
+|---|---|---|
+| GitHub | `GET /user` returns `login` and `id` | `GET /repos/{repo}/collaborators/{login}/permission` returns `user.login`, `user.id` and `role_name`. Keep the full Enterprise Managed User suffix. |
+| GitLab | `GET /api/v4/user` returns `username` and `id` | The exact project member row supplies `username`, `id` and `access_level` in the bounded walk below. |
+
+The caller checks the selected provider, compares both observations with `ForgeUser.Matches` and enforces the minimum tier. Matching requires a known provider, fully qualified subject with a nonblank login, canonical host including any explicit port, and positive numeric user ID. Every field must agree exactly. A recycled login can resolve to a different ID. A later authorization must compare a fresh forge observation with the active credential row. These reads make no approval decision and do not change `evaluateApprover`.
+
+Both strict methods call `IdentityEndpoint` before sending credentials. They use its HTTPS root, retaining the deployment path prefix and explicit port, and record its lowercase authority. GitHub maps only the exact public API authority `api.github.com` to `github.com`, requires the effective OAuth authority to agree and refuses residency API hosts. GitHub follows no redirect on any strict read. GitLab uses one configured root and checks every redirect as described below. An unusable root yields an `*EndpointError` for `503 tokens_unconfigured`. The request host, redirect and login supply no authority. Each provider's `WithTransport` copies the provider and HTTP client, replacing only the transport.
+
+A hidden repository (404) yields `ErrInvalidForgeUser` for strict permission reads. Ordinary reads return `PermissionNone` for 404 or a blank or missing GitHub `role_name`. A strict GitHub read accepts a blank role only with `permission: "none"`, returning `PermissionNone` with no holder. This cannot establish a binding. A missing or invalid ID cannot prove identity, even when the tier is high. Both permission paths distinguish `ErrRateLimited` first, then HTTP refusal (`*ForgeStatusError`), `ErrTransport`, `ErrCredentialAccessor` and `ErrInvalidPermissionResponse`. The mint can report a closed reason without logging raw forge causes, credentials or response bodies.
+
+The closed errors also reach callers outside device login.
+
+- **Quorum.** GitHub's no-access reply remains a denial. A GitLab null member page or an exact match with missing or null `access_level` now makes the permission or membership check unavailable. Approval submission returns `503 forge_unavailable` and quorum cannot count that evidence.
+- **repoacl.** A forge error means unknown visibility. The mirror warns and hides the repository without caching a denial.
+- **Forge approvals.** A membership error leaves the candidate undetermined. If the decision depends on that candidate, the caller can retry.
+
+The shared GET helpers discard DNS, TLS, cancellation and installation-token acquisition errors. Permission errors also omit response bodies, decoder details and rate-limit hints. Callers retain the error class and, for HTTP refusals, the status.
+
+`TestGitHubDeviceIdentity`, `TestGitLabDeviceIdentity`, `TestDeviceIdentityOrigins`, `TestGitLabDeviceIdentityOrigins` and each provider's permission failure tests exercise these contracts.
+
 ### Forge-neutral seam helpers (E66.4 / #2392)
 
 - `ProviderGitHub` / `ProviderGitLab` — the provider names that qualify a subject. Callers use the constants rather than re-spelling the discriminator as a string literal.
@@ -43,7 +71,7 @@ An empty list or empty subject returns `false`; "empty list = no restriction" is
 | Kind | Constant | Source | Forge-verified |
 |---|---|---|---|
 | `session` | `CredentialSession` | browser session; `auth.SignIn` is called only from the forge OAuth callback | yes |
-| `oauth` | `CredentialDeviceFlow` | api token with `auth_method='oauth'` (`IssueOAuth`, device-flow mint only) | yes |
+| `oauth` | `CredentialDeviceFlow` | api token with `auth_method='oauth'` (`IssueOAuth` or `IssueRatificationOAuth`, device-flow mint only) | yes |
 | `oauth_as` | `CredentialOAuthAS` | authorization-server `fho_` token; consent refuses without a forge session | yes |
 | `static` | `CredentialStatic` | `fishhawkd token issue`, or a child token from `POST /v0/tokens` | no |
 | `unrecorded` | `CredentialUnrecorded` | api token with an empty `auth_method` | no |
@@ -54,7 +82,7 @@ It is an ALLOW-LIST: the default branch refuses, so the empty string, an unrecog
 
 ## GitLab implementation (`gitlab.go`, E66.4 / #2392)
 
-`GitLabIdentityProvider` is the co-equal sibling of the GitHub one against a configurable GitLab base URL (SaaS or self-managed). Unlike GitHub, the OAuth endpoints and the REST API hang off the SAME host, so the provider carries one `baseURL` rather than an api/oauth pair. Constructed with `NewGitLabIdentityProvider(baseURL, deviceClientID, token)`; an empty base URL falls back to `DefaultGitLabBaseURL` and trailing slashes are trimmed. Concurrent use is safe — the struct holds only immutable config, and the production `token` accessor is a closure over an immutable captured string (no round-trip, no lock), deliberately unlike GitHub's `operatorRepoToken`.
+`GitLabIdentityProvider` is the co-equal sibling of the GitHub one against a configurable GitLab base URL (SaaS or self-managed). Unlike GitHub, the OAuth endpoints and the REST API hang off the SAME host, so the provider carries one `baseURL` rather than an api/oauth pair. Constructed with `NewGitLabIdentityProvider(baseURL, deviceClientID, token)`; an empty base URL falls back to `DefaultGitLabBaseURL`. Ordinary reads trim whitespace and trailing slashes. Strict reads validate the original root before trimming so repeated slashes cannot disappear. Concurrent use is safe — the struct holds only immutable config, and the production `token` accessor is a closure over an immutable captured string (no round-trip, no lock), deliberately unlike GitHub's `operatorRepoToken`.
 
 No functional-option variadic is offered: in-package tests construct the struct directly (as `github_test.go`'s `newTestProvider` does), so an exported `Option` type with no implementations would be dead routing.
 
@@ -67,21 +95,21 @@ No functional-option variadic is offered: in-package tests construct the struct 
 
 ### Subject shape and the foreign-provider guard
 
-Every subject is `<provider>:<login>`. `PermissionLevel` and `ResolveMembership` accept ONLY a `gitlab:`-qualified subject; a `github:` subject, an unqualified bare login, and an empty login all deny **with zero network calls**. A `github:alice` and a `gitlab:alice` are distinct accounts, so resolving one against the other's forge would answer an authorization question about the wrong human.
+Every subject is `<provider>:<login>`. Both permission methods and `ResolveMembership` require the `gitlab:` qualifier. They refuse foreign, unqualified or blank logins before any network call. Strict reads preserve the observed username byte for byte. Ordinary reads retain their whitespace trimming. A `github:alice` and a `gitlab:alice` are distinct accounts, so resolving one against the other's forge would answer an authorization question about the wrong human.
 
 ### Credential separation (binding condition 1)
 
-The deployment credential (`FISHHAWKD_GITLAB_TOKEN`, sent as `PRIVATE-TOKEN`) is **confined to `PermissionLevel` and `ResolveMembership`** — the reads that ask "what may this OTHER person do".
+The deployment credential (`FISHHAWKD_GITLAB_TOKEN`, sent as `PRIVATE-TOKEN`) is confined to `PermissionLevel`, `PermissionIdentity` and `ResolveMembership`.
 
-`VerifyAccessToken` sends **only** the submitted `Authorization: Bearer` and never the deployment credential, on any status — on both its token-info binding check and its user lookup. Two credentials on a request whose only job is to verify the caller's own token is an authentication-bypass shape: if the forge honours the deployment credential, an invalid or revoked submitted token resolves as the deployment-token user and the mint issues a fishhawkd token for an identity the caller never proved. Pinned by `TestGitLabVerifyAccessToken_DeploymentCredentialNotSent`, whose discriminating case answers 401 to the submitted token and 200 to the deployment credential and requires the call to FAIL.
+`VerifyAccessToken` and `VerifyDeviceIdentity` send only the submitted bearer on both token-info and user lookup. Sending the deployment credential as well could let a revoked bearer resolve to the deployment user. `TestGitLabVerifyAccessToken_DeploymentCredentialNotSent` serves 401 for the submitted token and 200 for the deployment credential and requires verification to fail.
 
-A **nil** accessor sends no auth header — the anonymous-read degrade. It fails CLOSED (GitLab answers an unauthenticated caller 404 on a private project's members endpoint → `PermissionNone` → the mint gate denies) but is non-functional for the common private-repo case, so the fishhawkd wiring WARNs at boot. An accessor that **errors** propagates rather than falling back to anonymous: a broken credential must be loud, not a silent permission downgrade.
+A nil accessor allows anonymous membership reads. On private projects GitLab answers 404, so ordinary login sees `PermissionNone` and strict login lacks a holder. The server warns at boot if the deployment credential is missing. An accessor failure returns `ErrCredentialAccessor` before any request. There is no anonymous retry.
 
 ### Credential-bearing requests refuse cross-origin redirects
 
-Every request that carries a credential — the members reads (`PRIVATE-TOKEN`) and both `VerifyAccessToken` requests (the submitted bearer: token-info and the user lookup) — goes out on a client copy whose `CheckRedirect` **refuses any hop that leaves the original request's origin** (`credentialClient` / `refuseCrossOriginRedirect`). Same-origin hops are still followed, bounded by `gitLabMaxRedirects = 10` (restating the cap that setting `CheckRedirect` displaces).
+The member reads and both verification methods use a client copy whose `CheckRedirect` refuses userinfo or any hop that leaves the original origin (`credentialClient` / `refuseCrossOriginRedirect`). Same-origin hops are still followed, bounded by `gitLabMaxRedirects = 10` (restating the cap that setting `CheckRedirect` displaces).
 
-Go's redirect handling strips only a known set of sensitive headers (`Authorization`, `Cookie`, `WWW-Authenticate`) on a cross-host hop; a **nonstandard** header is copied verbatim — and GitLab's credential header, `PRIVATE-TOKEN`, is exactly that. Without the refusal, a GitLab instance or any proxy in front of it that answers a members read with a `302` to a host it controls receives `FISHHAWKD_GITLAB_TOKEN` in full, and that host's reply is accepted as the authorization answer. On `VerifyAccessToken` the stdlib would have dropped the bearer, but the redirect target would still dictate the **subject** the mint issues a token for.
+Go's redirect handling strips only a known set of sensitive headers (`Authorization`, `Cookie`, `WWW-Authenticate`) on a cross-host hop; a **nonstandard** header is copied verbatim — and GitLab's credential header, `PRIVATE-TOKEN`, is exactly that. Without the refusal, a GitLab instance or any proxy in front of it that answers a members read with a `302` to a host it controls receives `FISHHAWKD_GITLAB_TOKEN` in full, and that host's reply is accepted as the authorization answer. A redirect target could also dictate the issuing client or subject, even if the HTTP client stripped the submitted bearer.
 
 Origin comparison is scheme + host, lowercased, with the default port normalized away; a scheme downgrade (`https` → `http`) is a **different** origin and is refused, because sending the deployment credential in clear is a leak too. Pinned by `TestGitLabMembers_CrossOriginRedirect_RefusedAndCredentialNotLeaked` (the redirect target is a real in-test server that grants Owner and records the header, so a followed redirect shows up as both a leaked credential and a wrong `admin` verdict), `TestGitLabVerifyAccessToken_CrossOriginRedirect_Refused`, `TestGitLabMembers_SameOriginRedirect_Followed`, and `TestGitLabOrigin`.
 
@@ -108,13 +136,13 @@ Deny-by-default: any value not listed maps to `PermissionNone` — including new
 
 ### The members walk is COMPLETE, not first-page (binding constraint 9)
 
-`PermissionLevel` and `ResolveMembership` share ONE unexported helper, `findMemberExact`, so the pagination rule, the byte cap, the page bound, the `Link` handling and the exact-match comparison exist in exactly one place and any fix reaches both. It mirrors the pattern this repo already ships and tests at `backend/internal/auth/gitlab_membership.go`:
+`PermissionLevel`, `PermissionIdentity` and `ResolveMembership` share `findMemberExact`. It returns the entire matching row. A missing or null access level on that row is an invalid response. It mirrors the pattern this repo already ships and tests at `backend/internal/auth/gitlab_membership.go`:
 
-- `per_page=100`, `page=N`; next page decided by an RFC 5988 `Link rel="next"` header when present, falling back to "the page was full" when the deployment or a proxy strips Link headers.
+- `per_page=100`, `page=N`; next page decided by an RFC 5988 `Link rel="next"` header when present, falling back to "the page was full" when the deployment or a proxy strips Link headers. The walk uses only the relation and builds the next request from the same endpoint with an incremented page number.
 - **`query=` is never authoritative.** GitLab's `query` is a PARTIAL filter, so it is sent only as a server-side NARROWING optimization; the exact, case-sensitive username comparison happens client-side on every page. A GitLab that widens or ignores `query` changes only how many pages are walked, never the verdict.
 - **Per-page byte cap** `gitLabMaxMemberPageBytes` (4 MiB): an oversized body is REJECTED, never truncated-and-parsed. A truncated page is a partial member set, and answering an authorization question from one is the same silent wrong answer the walk exists to prevent.
 - **Page bound** `gitLabMaxMemberPages = 50` × `gitLabMembersPerPage = 100` = 5000 members. Exceeding it returns an **error** (the mint surfaces a 500), never a silent `PermissionNone`/`false`: a truncated walk that denies is an invisible wrong-authorization answer, so it must be loud.
-- A **404** is a clean deny (`PermissionNone` / `false`, nil error): GitLab returns 404 rather than 403 for a resource the caller cannot see, which is also the anonymous-read degrade.
+- A **404** is a clean deny for ordinary reads (`PermissionNone` / `false`, nil error). Strict reads return `ErrInvalidForgeUser` because no holder was observed.
 - Rate limiting → `ErrRateLimited` so the caller backs off. GitLab's headers are the un-prefixed `RateLimit-*` family; a **429** is unambiguously the rate limiter and counts with or without headers, while an ambiguous **403** counts only when it carries `Retry-After` or `RateLimit-Remaining: 0`.
 
 `/members/all` — not `/members` — is deliberate: it includes members INHERITED from an ancestor group, so a user granted Developer on the parent group but never added directly to the project is not denied. That direction is over-permissive relative to `/members`, and the mint's `OperatorMinPermission` gate (default `write`) is the backstop.
@@ -137,7 +165,7 @@ Shipping a per-installation construction path exercised only by tests would be d
 
 ## Client binding (#4627)
 
-`VerifyAccessToken` does not stop at "who owns this token". Owner resolution alone accepts a token the same human obtained through ANY client — another OAuth app, a personal access token, an automation credential — so before the subject is resolved, each provider binds the token to the deployment's OWN device OAuth client through the forge's introspection surface, fail-closed:
+`VerifyAccessToken` and `VerifyDeviceIdentity` both check who issued the token. Owner resolution alone accepts a token the same human obtained through ANY client — another OAuth app, a personal access token, an automation credential — so before the subject is resolved, each provider binds the token to the deployment's OWN device OAuth client through the forge's introspection surface, fail-closed:
 
 | Provider | Introspection call | Accepted only when | Credential |
 |---|---|---|---|
@@ -151,4 +179,4 @@ Shipping a per-installation construction path exercised only by tests would be d
 - **GitLab mapping of the "App/installation token" class**: project/group access tokens and CI job tokens (no OAuth application), refused like a personal access token.
 - **Counterfactual vehicles**: `TestVerifyAccessToken_RefusesTokenNotIssuedToClient` / `_RefusesForeignOrMissingIssuer` / `_UnconfiguredClientCredential` / `_IntrospectionRedirectRefused` / `_IntrospectionFailureRefuses` and their `TestGitLabVerifyAccessToken_*` twins plus `_TokenInfoSameOriginRedirectFollowed` / `_TokenInfoSchemeDowngradeRedirectRefused`. Each fake forge's user lookup resolves EVERY token in its table, so only the binding refuses.
 
-**First consumer (E39.3 / #1708):** the token-login mint handler (`server/tokens.go::handleTokenLoginMint`, `POST /v0/tokens/login`) calls `VerifyAccessToken` (client binding, then subject) then gates the mint on `PermissionLevel(OperatorRepo, subject).AtLeast(OperatorMinPermission)` plus an operator-default-scope ceiling; `GET /v0/tokens/login` advertises the OAuth `client_id` for the CLI's device flow.
+**Ordinary device login (E39.3 / #1708)** uses the token-login mint handler (`server/tokens.go::handleTokenLoginMint`, `POST /v0/tokens/login`). It calls `VerifyAccessToken` and gates issuance on `PermissionLevel(OperatorRepo, subject).AtLeast(OperatorMinPermission)` and the operator scope ceiling. `GET /v0/tokens/login` advertises the OAuth `client_id` for the CLI device flow.

@@ -4,11 +4,41 @@ Shared credential-store module (#2389 / ADR-076) — persists minted Fishhawk be
 
 ## File location
 
-A single JSON file under the XDG config directory: `$XDG_CONFIG_HOME/fishhawk/credentials`, falling back to `~/.config/fishhawk/credentials`. `Path()` returns the resolved absolute path.
+Each file is a JSON map keyed by normalized backend URL. `Path()` returns the ordinary file, `${XDG_CONFIG_HOME:-$HOME/.config}/fishhawk/credentials`. CLI defaults, `fishhawk doctor`, refresh and `fishhawk-mcp` use only that file.
+
+### ADR ratification credentials (#6355)
+
+`fishhawk token login --provider <github|gitlab> --adr-ratify` requests a separate, accountless device credential bound on the server to the verified forge host and immutable user ID. Keep the token ID and path printed at login. **`fishhawk token list` does not show dedicated credentials.** The selected provider fixes the file independently of the mint response.
+
+| Provider | File |
+|---|---|
+| GitHub | `${XDG_CONFIG_HOME:-$HOME/.config}/fishhawk/credentials-adr-ratify-github` |
+| GitLab | `${XDG_CONFIG_HOME:-$HOME/.config}/fishhawk/credentials-adr-ratify-gitlab` |
+
+`StoreRatification` and `LoadRatification` require an `fhk_` bearer with more than eight bytes after the prefix, the selected provider, a matching provider-qualified subject with a nonblank login, exactly `["adr:ratify"]`, no refresh token and no elapsed expiry. These local checks cannot establish server-side identity or revocation status. Re-login replaces only the selected entry. It does not revoke a previous token.
+
+### Revoke and remove a dedicated credential
+
+1. Stop credential writers, including CLI logins and CLI or MCP refreshes. Match the path from login to the provider above and confirm the backend.
+2. As the owning subject, send `DELETE /v0/tokens/{token_id}` to that backend using the ID printed at login. Confirm HTTP 204. Repeat for each credential being retired. **Deleting a file alone does not revoke a token.**
+3. If keeping any backend in that provider file, use a private editor with backups and swap files disabled. Delete only the normalized backend key and its value, retain valid JSON and mode `0600`, and keep secrets out of terminal output. Leave `credentials`, `credentials.lock` and the other provider file intact.
+4. Only when retiring **all** entries in the selected provider file, run the matching command instead of editing the map.
+
+GitHub only
+
+```sh
+rm -- "${XDG_CONFIG_HOME:-$HOME/.config}/fishhawk/credentials-adr-ratify-github"
+```
+
+GitLab only
+
+```sh
+rm -- "${XDG_CONFIG_HOME:-$HOME/.config}/fishhawk/credentials-adr-ratify-gitlab"
+```
 
 ## Permission posture
 
-The file holds live bearer secrets, so it is written `0600` (owner read/write only) and its containing directory `0700`. A wider mode would let a co-tenant read a live token.
+Each file holds live bearer secrets, so writers use `0600` (owner read/write only) and create the containing directory with mode `0700`. A wider mode would let a co-tenant read a live token.
 
 ## Key normalization
 
@@ -16,14 +46,17 @@ Each credential is keyed by its backend URL, canonicalized by `normalizeURL` (tr
 
 ## Atomic write
 
-`Store` writes to a temp file in the same directory and `rename`s it into place, so a crash mid-write never truncates an existing credential set. `Store` merges into any existing store — re-storing one backend leaves the others untouched.
+Both writers take the same bounded `credentials.lock` once, read the selected map, merge one backend and rename a private temporary file in the same directory into place. A missing file can be created. A read or parse failure stops the write. A crash mid-write leaves the previous map intact.
 
 ## API
 
 - `Load(backendURL) (Credential, error)` — the credential for a backend, or `ErrNotFound` if none is stored. A present-but-corrupt store surfaces the wrapped parse error (distinct from `ErrNotFound`) so a corrupt store is loud rather than silently read as "no credential".
-- `List() (map[string]Credential, error)` — every stored credential keyed by normalized backend URL. A missing file is an empty map, not an error.
+- `List() (map[string]Credential, error)` — every ordinary credential keyed by normalized backend URL. A missing file is an empty map, not an error.
 - `Store(backendURL, Credential) error` — persist a credential (atomic, merging). The read-merge-write runs under the SAME exclusive `credentials.lock` the refresh path takes (see *Multi-process serialization*), so a `token login` write cannot clobber a concurrent rotation.
-- `Path() (string, error)` — the credentials file path.
+- `Path() (string, error)` — the ordinary credentials file path.
+- `RatificationPath(provider) (string, error)` — the dedicated path for `github` or `gitlab`. Any other provider fails.
+- `StoreRatification(backendURL, provider, Credential) error` — validate and merge a dedicated credential in the selected file.
+- `LoadRatification(backendURL, provider) (Credential, error)` — validate and return the dedicated credential. A missing file or key returns `ErrNotFound`. There is no fallback to ordinary credentials or another provider.
 - `RefreshStored(ctx, *http.Client, backendURL) (Credential, error)` / `Refresh(ctx, *http.Client, Credential) (Credential, error)` / `NeedsRefresh` / `RefreshSkew` — the refresh contract below.
 - `RefuseRedirect` / `*RedirectRefusedError` — the `http.Client` `CheckRedirect` policy every secret-bearing OAuth request uses, exported so the CLI's authorization-code exchange installs the SAME policy (see *Redirect refusal*).
 
@@ -53,9 +86,9 @@ The AS consumes the presented refresh token the moment the rotation commits. A r
 
 ### Multi-process serialization
 
-The CLI and `fishhawk-mcp` (and two concurrent CLI invocations) share one store. Without serialization both would read the same refresh token, both would present it, and the loser would trip reuse detection. `RefreshStored` takes an exclusive `flock` on a sibling `credentials.lock` file — NOT on the credentials file itself, because `Store` replaces that file by rename and a lock on the old inode would not survive a sibling's write — and only then loads the credential. The loser of the race re-reads the winner's freshly stored credential, finds it outside its skew, and uses it without dialing; exactly one rotation happens. `flock` is advisory and unix-only, which matches the release matrix (darwin/linux). `TestRefreshStored_TwoConsumersRotateOnce` pins it: deleting the lock, or moving the load ahead of it, makes the loser present the consumed token.
+The CLI and `fishhawk-mcp` (and two concurrent CLI invocations) share one ordinary store. Without serialization both would read the same refresh token, both would present it, and the loser would trip reuse detection. `RefreshStored` takes an exclusive `flock` on a sibling `credentials.lock` file — NOT on the credentials file itself, because `Store` replaces that file by rename and a lock on the old inode would not survive a sibling's write — and only then loads the credential. The loser of the race re-reads the winner's freshly stored credential, finds it outside its skew, and uses it without dialing; exactly one rotation happens. `flock` is advisory and unix-only, which matches the release matrix (darwin/linux). `TestRefreshStored_TwoConsumersRotateOnce` pins it: deleting the lock, or moving the load ahead of it, makes the loser present the consumed token.
 
-**Every writer participates, not just refreshers.** `Store` takes the same lock around its own read-merge-write. A `token login` write is a read-merge-write over ONE shared JSON file, so a login racing a refresh would otherwise read the pre-rotation map and rename its stale merge over the rotation — restoring a refresh token the AS has already consumed, so the next use trips reuse detection and revokes the lineage. That race is cross-BACKEND too: a login for one backend URL can clobber another backend's rotation, because both live in the same file. `TestStore_SerializesWithRefreshRotation` pins it in COMMITTED STATE (a `storeMergeBarrier` test seam holds the writer inside the read-merge-write window so the interleaving is deterministic rather than clock-raced); with the lock removed from `Store` the rotated token is replaced by the consumed seed. `RefreshStored` calls the internal `storeLocked` rather than `Store`, since `flock` would block on a second descriptor for a lock this goroutine already holds.
+**Every writer participates, not just refreshers.** `Store` takes the same lock around its own read-merge-write. An ordinary `token login` write is a read-merge-write over one shared JSON file, so a login racing a refresh would otherwise read the pre-rotation map and rename its stale merge over the rotation — restoring a refresh token the AS has already consumed, so the next use trips reuse detection and revokes the lineage. That race is cross-BACKEND too: a login for one backend URL can clobber another backend's rotation, because both live in the same file. `TestStore_SerializesWithRefreshRotation` pins it in COMMITTED STATE (a `storeMergeBarrier` test seam holds the writer inside the read-merge-write window so the interleaving is deterministic rather than clock-raced); with the lock removed from `Store` the rotated token is replaced by the consumed seed. `RefreshStored` calls the internal `storeLocked` rather than `Store`, since `flock` would block on a second descriptor for a lock this goroutine already holds.
 
 **The wait is BOUNDED and CANCELLABLE.** `syscall.Flock` has no timeout and no way to abort, so a blocking `LOCK_EX` behind a SUSPENDED peer (SIGSTOP, a debugger, a swapped-out process) would ignore `ctx` entirely and outlive the CLI/MCP 30-second refresh deadline. The acquire is therefore `LOCK_EX|LOCK_NB` retried every 20ms against `ctx`, capped at `lockWait` (10s), and the failure wraps `ctx.Err()` so `errors.Is(err, context.DeadlineExceeded)` holds. `Store`, which takes no `ctx`, uses the same 10s bound. `TestRefreshStored_LockWaitIsBoundedAndCancellable` holds the lock on an INDEPENDENT descriptor for longer than the caller's deadline and asserts the call returns the deadline error without dialing the token endpoint; restoring the blocking `LOCK_EX` makes it hang until the test binary's timeout.
 
@@ -73,9 +106,9 @@ When a stored credential needs refresh and the refresh fails, every consumer lad
 
 ## Consumers
 
-- **CLI** — `cli/cmd/fishhawk/token.go` (`token login` writes, `token list` reads), `cli/cmd/fishhawk/run.go` (the `newClient` fallback when no `--token`/env is set, refreshing via `RefreshStored` when the stored credential is inside its skew) and `cli/cmd/fishhawk/doctor.go` (the same ladder, reporting a refresh or a refresh failure on the `token valid` rung).
+- **CLI** — `cli/cmd/fishhawk/token.go` (`token login` writes to the selected store, `token list` reads only ordinary entries), `cli/cmd/fishhawk/run.go` (the `newClient` fallback when no `--token`/env is set, refreshing via `RefreshStored` when the stored credential is inside its skew) and `cli/cmd/fishhawk/doctor.go` (the same ladder, reporting a refresh or a refresh failure on the `token valid` rung).
+- **fishhawk-mcp** — `backend/cmd/fishhawk-mcp/main.go`'s startup token-resolution ladder: `FISHHAWK_API_TOKEN` wins when set; when empty, the credential keyed by the resolved backend URL is loaded and refreshed if inside its skew; a not-usable credential (including one whose refresh failed) fails startup rather than degrading to an empty or stale bearer.
+
 ### How each consumer resolves this module
 
-The **CLI** module (`cli/go.mod`) requires credstore by **pseudo-version** with NO `replace` directive, so `go install github.com/kuhlman-labs/fishhawk/cli/cmd/fishhawk@…` works (#4117); a credstore change the CLI consumes is not picked up by a `go install` until that pin is bumped (procedure: `cli/README.md` § "Install"). The **backend** module still resolves credstore through a filesystem `replace`. Inside the repo, `go.work`'s `use ./credstore` overrides both, so every local, CI and gate build compiles THIS tree.
-
-- **fishhawk-mcp** — `backend/cmd/fishhawk-mcp/main.go`'s startup token-resolution ladder: `FISHHAWK_API_TOKEN` wins when set; when empty, the credential keyed by the resolved backend URL is loaded and refreshed if inside its skew; a not-usable credential (including one whose refresh failed) fails startup rather than degrading to an empty or stale bearer.
+The **CLI** module (`cli/go.mod`) pins credstore by **pseudo-version** without a `replace` directive (#4117). Standalone `go install` uses that pin. A CLI revision that calls new credstore APIs cannot build standalone until the pin includes them (see `cli/README.md` § "Install"). The **backend** module still resolves credstore through a filesystem `replace`. Inside the repo, `go.work`'s `use ./credstore` overrides both, so every local, CI and gate build compiles THIS tree.

@@ -10,9 +10,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/credstore"
 )
@@ -25,7 +29,8 @@ import (
 // --oauth` (E66.5 / #2393) instead logs in as an OAuth 2.1 public
 // client against the fishhawkd authorization server and stores a
 // short-lived, refreshable credential (oauthlogin.go); `token list`
-// shows the stored credentials.
+// shows only ordinary credentials. Device login with --adr-ratify
+// writes a separate credential for the selected provider.
 func runToken(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		_, _ = fmt.Fprintln(stderr, `fishhawk token: subcommand required (login|list)`)
@@ -118,12 +123,14 @@ type tokenLoginRequest struct {
 // minted Fishhawk bearer token plus its recorded identity. ExpiresAt
 // is nil in v0 (no token TTL yet).
 type tokenLoginResponse struct {
-	Token      string     `json:"token"`
-	Subject    string     `json:"subject"`
-	Scopes     []string   `json:"scopes"`
-	AuthMethod string     `json:"auth_method"`
-	Provider   string     `json:"provider"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	ID           string     `json:"id"`
+	Token        string     `json:"token"`
+	RefreshToken string     `json:"refresh_token,omitempty"`
+	Subject      string     `json:"subject"`
+	Scopes       []string   `json:"scopes"`
+	AuthMethod   string     `json:"auth_method"`
+	Provider     string     `json:"provider"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 }
 
 // Test seams. Production points the device flow at github.com and
@@ -150,8 +157,9 @@ const (
 	// server-side are not authorized by read_user.
 	gitLabDeviceFlowScope = "read_api"
 
-	providerGitHub = "github"
-	providerGitLab = "gitlab"
+	providerGitHub    = "github"
+	providerGitLab    = "gitlab"
+	ratificationScope = "adr:ratify"
 )
 
 // supportedProviders is the set `--provider` accepts, in the order the
@@ -174,12 +182,13 @@ func tokenLogin(args []string, stdout, stderr io.Writer) int {
 	clientID := fs.String("client-id",
 		envOr("FISHHAWK_OAUTH_CLIENT_ID", ""),
 		"OAuth App client_id; overrides backend discovery")
+	adrRatify := fs.Bool("adr-ratify", false, "request only adr:ratify and store the credential separately for this provider")
 	oauth := fs.Bool("oauth", false,
 		"log in as an OAuth 2.1 public client against the backend's authorization server (PKCE + loopback redirect + browser) instead of the forge device flow")
 	oauthClientID := fs.String("oauth-client-id", defaultOAuthClientID,
 		"client_id registered with `fishhawkd oauth client register` for the --oauth path")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "Usage: fishhawk token login [--provider github|gitlab] [--client-id ID]")
+		_, _ = fmt.Fprintln(stderr, "Usage: fishhawk token login [--provider github|gitlab] [--client-id ID] [--adr-ratify]")
 		_, _ = fmt.Fprintln(stderr, "       fishhawk token login --oauth [--oauth-client-id ID]")
 		_, _ = fmt.Fprintln(stderr, "")
 		_, _ = fmt.Fprintln(stderr, "Log in via the forge's OAuth device flow and mint a user-bound Fishhawk token.")
@@ -191,14 +200,18 @@ func tokenLogin(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "callback, exchanges the code, and stores a short-lived access token plus its")
 		_, _ = fmt.Fprintln(stderr, "refresh token; later commands refresh it automatically. --oauth-client-id names")
 		_, _ = fmt.Fprintln(stderr, "the client the operator registered once with `fishhawkd oauth client register`.")
-		_, _ = fmt.Fprintln(stderr, "--oauth cannot be combined with the device-flow flags --provider / --client-id.")
+		_, _ = fmt.Fprintln(stderr, "--oauth cannot be combined with --provider, --client-id or --adr-ratify.")
 		_, _ = fmt.Fprintln(stderr, "")
-		_, _ = fmt.Fprintln(stderr, "The command prints a short user code and a verification URL, waits")
+		_, _ = fmt.Fprintln(stderr, "Device login prints a short user code and a verification URL, waits")
 		_, _ = fmt.Fprintln(stderr, "for you to authorize in the browser, then hands the resulting access token to")
-		_, _ = fmt.Fprintln(stderr, "the backend, which re-verifies it server-side and mints a token scoped to the")
-		_, _ = fmt.Fprintln(stderr, "operator default set. The minted token is saved in the local credential store")
+		_, _ = fmt.Fprintln(stderr, "the backend for verification. By default you get the operator scopes.")
+		_, _ = fmt.Fprintln(stderr, "This token is saved in the local credential store")
 		_, _ = fmt.Fprintln(stderr, "(see `fishhawk token list`) and used automatically when --token / FISHHAWK_TOKEN")
 		_, _ = fmt.Fprintln(stderr, "is empty.")
+		_, _ = fmt.Fprintln(stderr, "")
+		_, _ = fmt.Fprintln(stderr, "With --adr-ratify, request only adr:ratify in a separate provider file.")
+		_, _ = fmt.Fprintln(stderr, "Keep the printed token ID for revocation. Ordinary commands ignore this file.")
+		_, _ = fmt.Fprintln(stderr, "fishhawk token list does not show dedicated credentials.")
 		_, _ = fmt.Fprintln(stderr, "")
 		_, _ = fmt.Fprintln(stderr, "--provider selects which forge verifies you; the backend advertises the")
 		_, _ = fmt.Fprintln(stderr, "configured set (and each one's device client_id + instance base URL) from")
@@ -274,22 +287,44 @@ func tokenLogin(args []string, stdout, stderr io.Writer) int {
 	// Mint the user-bound Fishhawk token: the backend re-verifies the
 	// access token server-side and applies the operator-permission
 	// gate before issuing.
-	minted, err := mintToken(context.Background(), backend, *cf.timeout, tokenLoginRequest{
+	req := tokenLoginRequest{
 		Provider:    *provider,
 		AccessToken: accessToken,
-	})
+	}
+	if *adrRatify {
+		req.Scopes = []string{ratificationScope}
+	}
+	minted, err := mintToken(context.Background(), backend, *cf.timeout, req)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", name, err)
 		return exitFailure
 	}
 
-	if err := credstore.Store(backend, credstore.Credential{
+	cred := credstore.Credential{
 		Token:     minted.Token,
 		Subject:   minted.Subject,
 		Scopes:    minted.Scopes,
 		Provider:  minted.Provider,
 		ExpiresAt: minted.ExpiresAt,
-	}); err != nil {
+	}
+	if *adrRatify {
+		id, err := uuid.Parse(minted.ID)
+		if err != nil || id == uuid.Nil {
+			_, _ = fmt.Fprintln(stderr, name+": mint token: invalid token ID")
+			return exitFailure
+		}
+		// The selected provider chooses the file. The store independently
+		// checks the response's provider, subject, scope and bearer.
+		cred.RefreshToken = minted.RefreshToken
+		if err := credstore.StoreRatification(backend, req.Provider, cred); err != nil {
+			_, _ = fmt.Fprintf(stderr, "%s: cannot store ADR credential. Revoke it with DELETE /v0/tokens/%s and check the local credential file.\n", name, id)
+			return exitFailure
+		}
+		path, _ := credstore.RatificationPath(req.Provider)
+		_, _ = fmt.Fprintf(stdout, "token ID: %s\nscope:    %s\nstored:   %s\n", id, ratificationScope, path)
+		return exitOK
+	}
+	if err := credstore.Store(backend, cred); err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: store credential: %v\n", name, err)
 		return exitFailure
 	}
@@ -306,13 +341,13 @@ func tokenLogin(args []string, stdout, stderr io.Writer) int {
 }
 
 // checkOAuthFlagCombination refuses --oauth together with an explicitly
-// set device-flow-only flag (--provider, --client-id), and
+// set device-flow-only flag (--provider, --client-id, --adr-ratify), and
 // --oauth-client-id without --oauth. Each message names the flags.
 func checkOAuthFlagCombination(fs *flag.FlagSet, oauth bool) error {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	if oauth {
-		for _, deviceOnly := range []string{"provider", "client-id"} {
+		for _, deviceOnly := range []string{"provider", "client-id", "adr-ratify"} {
 			if set[deviceOnly] {
 				return fmt.Errorf("--oauth cannot be combined with --%s (a device-flow flag); the OAuth 2.1 login is verified by the backend's authorization server, not by a forge", deviceOnly)
 			}
@@ -354,10 +389,7 @@ func tokenLoginOAuth(backend, clientID string, timeout time.Duration, stdout, st
 	return exitOK
 }
 
-// tokenList implements `fishhawk token list`. It renders the stored
-// credentials (one line per backend URL) without contacting any
-// backend — the store is the source of truth for what the operator
-// is logged in to.
+// tokenList renders ordinary credentials by backend URL without a network call.
 func tokenList(args []string, stdout, stderr io.Writer) int {
 	const name = "fishhawk token list"
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
@@ -673,14 +705,86 @@ func isSupportedProvider(p string) bool {
 func mintToken(ctx context.Context, backend string, timeout time.Duration, req tokenLoginRequest) (*tokenLoginResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	b, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("mint token: marshal request: %w", err)
+	}
+	post, err := http.NewRequestWithContext(ctx, http.MethodPost, backend+"/v0/tokens/login", bytes.NewReader(b))
+	if err != nil {
+		return nil, errors.New("mint token: invalid backend URL")
+	}
+	post.Header.Set("Content-Type", "application/json")
+	post.Header.Set("Accept", "application/json")
+	resp, err := tokenHTTPClient.Do(post)
+	if err != nil {
+		// Only the redirect policy's origin-only diagnostic is safe.
+		var refused *tokenRedirectError
+		if errors.As(err, &refused) {
+			return nil, fmt.Errorf("mint token: request: %w", refused)
+		}
+		return nil, errors.New("mint token: request failed, check backend connectivity")
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	dedicated := slices.Contains(req.Scopes, ratificationScope)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (dedicated && resp.StatusCode != http.StatusCreated) {
+		return nil, mintResponseError(resp)
+	}
 	var out tokenLoginResponse
-	if err := postJSONForJSON(ctx, backend+"/v0/tokens/login", req, &out); err != nil {
-		return nil, fmt.Errorf("mint token: %w", err)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || json.Unmarshal(raw, &out) != nil {
+		return nil, fmt.Errorf("mint token: HTTP %d: invalid response", resp.StatusCode)
 	}
 	if out.Token == "" {
-		return nil, fmt.Errorf("mint token: backend returned an empty token")
+		return nil, errors.New("mint token: backend returned an empty token")
+	}
+	if dedicated && out.AuthMethod != "oauth" {
+		return nil, errors.New("mint token: expected oauth device authentication")
+	}
+	if !dedicated && slices.Contains(out.Scopes, ratificationScope) {
+		return nil, errors.New("mint token: unexpected adr:ratify scope on ordinary login")
 	}
 	return &out, nil
+}
+
+// Mint responses can echo credentials in messages, URLs or legacy details.
+// Keep #1753's useful distinctions with closed codes and local remedies.
+var forgeRefusal = regexp.MustCompile(`^forge_refused_[3-5][0-9]{2}$`)
+
+func mintResponseError(resp *http.Response) error {
+	status := fmt.Sprintf("mint token: HTTP %d", resp.StatusCode)
+	var env apiErrorEnvelope
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil || json.Unmarshal(raw, &env) != nil {
+		return errors.New(status)
+	}
+	var remedy string
+	switch env.Error.Code {
+	case "validation_failed":
+		remedy = "check the provider and device login settings"
+	case "token_verification_failed":
+		remedy = "check the deployment's device client and sign in again"
+	case "scope_not_allowed":
+		remedy = "ask the operator to check the permitted scopes"
+	case "insufficient_permission":
+		remedy = "check your permission on the operator repository"
+	case "tokens_unconfigured":
+		remedy = "ask the operator to check the forge URL, device client and token configuration"
+	case "internal_error":
+		remedy = "ask the operator to check the backend logs"
+	default:
+		return errors.New(status)
+	}
+	reason := env.Error.Details.Reason
+	switch reason {
+	case "rate_limited", "transport_failure", "credential_accessor_failure",
+		"invalid_permission_response", "permission_check_failed", "issuance_failed":
+	default:
+		if !forgeRefusal.MatchString(reason) {
+			return fmt.Errorf("%s (%s): %s", status, env.Error.Code, remedy)
+		}
+	}
+	return fmt.Errorf("%s (%s): %s: %s", status, env.Error.Code, reason, remedy)
 }
 
 // --- small HTTP + formatting helpers ------------------------------
@@ -797,17 +901,16 @@ func tokenRequestError(err error) error {
 	return fmt.Errorf("request: %w", err)
 }
 
-// apiErrorEnvelope mirrors the backend's error wire shape so a failed
-// mint/discovery surfaces the server's code + message.
+// Discovery keeps its legacy message and details.error rendering. Only the
+// mint reads the nested error.details.reason, subject to its allowlist.
 type apiErrorEnvelope struct {
 	Error struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
+		Details struct {
+			Reason string `json:"reason"`
+		} `json:"details"`
 	} `json:"error"`
-	// Details mirrors the backend's map[string]any{"error": ...} detail
-	// payload. On a failed mint the backend puts the underlying cause (e.g.
-	// the wrapped permission-check error) here; surfacing it gives the
-	// operator the real reason a `token login` 500'd (E39.10 / #1753).
 	Details struct {
 		Error string `json:"error"`
 	} `json:"details"`
@@ -882,33 +985,6 @@ func getForJSON(ctx context.Context, url string, out any) error {
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := tokenHTTPClient.Do(req)
-	if err != nil {
-		return tokenRequestError(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if err := checkAPIStatus(resp); err != nil {
-		return err
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decode response: %w", err)
-	}
-	return nil
-}
-
-// postJSONForJSON POSTs a JSON body to a backend endpoint and decodes
-// JSON, translating a non-2xx into the backend's error envelope.
-func postJSONForJSON(ctx context.Context, url string, body any, out any) error {
-	b, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("marshal request: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	resp, err := tokenHTTPClient.Do(req)
 	if err != nil {

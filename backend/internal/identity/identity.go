@@ -13,13 +13,16 @@
 // co-equal sibling (E66.4 / #2392): the RFC 8628 device flow against a
 // configurable GitLab base URL, server-side access-token re-verification,
 // and a bounded paginated exact-match members walk. The server depends
-// only on IdentityProvider; every forge specific lives in this package
+// on forge-neutral interfaces; every forge specific lives in this package
 // and its _test.go files.
 package identity
 
 import (
 	"context"
 	"errors"
+	"net/url"
+	"path"
+	"strconv"
 	"strings"
 )
 
@@ -120,6 +123,100 @@ func isForgeProvider(provider string) bool {
 	return provider == ProviderGitHub || provider == ProviderGitLab
 }
 
+// EndpointError identifies unusable deployment configuration before any
+// credential is sent. It never includes the supplied URL.
+type EndpointError struct{ reason string }
+
+func (e *EndpointError) Error() string { return e.reason }
+
+var (
+	// ErrUnsafeBase indicates an unsafe root or disagreeing API and OAuth authorities.
+	ErrUnsafeBase = &EndpointError{"unsafe repository API base"}
+	// ErrResidency identifies a GitHub data residency authority without a supported mapping.
+	ErrResidency = &EndpointError{"unsupported GitHub residency authority"}
+)
+
+// IdentityEndpoint returns the forge authority and the HTTPS request prefix.
+// Preserve explicit ports and enterprise API paths. Only the public GitHub
+// API has a different identity authority.
+//
+//nolint:revive // shared identity.IdentityEndpoint contract
+func IdentityEndpoint(provider, base string) (host, root string, err error) {
+	u, err := parseIdentityBase(provider, base)
+	if err != nil {
+		return "", "", err
+	}
+	host = u.Host
+	if provider == ProviderGitHub && host == "api.github.com" {
+		host = "github.com"
+	}
+	return host, u.String(), nil
+}
+
+func parseIdentityBase(provider, base string) (*url.URL, error) {
+	// Keep the baseline in sync with account.ValidateResolvedBaseURL.
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return nil, ErrUnsafeBase
+	}
+	if u.User != nil || strings.HasSuffix(u.Host, ":") || strings.Contains(u.Path, "//") ||
+		strings.ContainsAny(base, "?#%\\") || u.EscapedPath() != u.Path ||
+		(u.Path != "" && u.Path != "/" && path.Clean(u.Path) != strings.TrimSuffix(u.Path, "/")) {
+		return nil, ErrUnsafeBase
+	}
+	if port := u.Port(); port != "" {
+		n, _ := strconv.ParseUint(port, 10, 16)
+		if n == 0 || strconv.FormatUint(n, 10) != port {
+			return nil, ErrUnsafeBase
+		}
+	}
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	dns := strings.TrimSuffix(u.Hostname(), ".")
+	if provider == ProviderGitHub && strings.HasPrefix(dns, "api.") && strings.HasSuffix(dns, ".ghe.com") {
+		return nil, ErrResidency
+	}
+	return u, nil
+}
+
+// ForgeUser binds a full provider-qualified subject to the immutable numeric
+// user ID observed on one forge authority. A login alone can be reassigned.
+type ForgeUser struct {
+	Provider, Subject, Host string
+	UserID                  int64
+}
+
+// Valid rejects incomplete observations and noncanonical stored authorities.
+func (u ForgeUser) Valid() bool {
+	provider, login, _ := strings.Cut(u.Subject, ":")
+	if !isForgeProvider(u.Provider) || provider != u.Provider || strings.TrimSpace(login) == "" || u.UserID <= 0 {
+		return false
+	}
+	host, _, err := IdentityEndpoint(u.Provider, "https://"+u.Host)
+	return err == nil && host == u.Host
+}
+
+// Matches requires complete, byte-exact evidence. Equality transfers the
+// validity of the receiver to the other observation, including its provider.
+func (u ForgeUser) Matches(other ForgeUser) bool {
+	return u.Valid() && u == other
+}
+
+// DeviceIdentityProvider is an optional capability for device credentials
+// that require immutable identity. PermissionIdentity returns the independently
+// observed holder and tier together. The caller must match it to the owner.
+type DeviceIdentityProvider interface {
+	VerifyDeviceIdentity(ctx context.Context, accessToken string) (ForgeUser, error)
+	PermissionIdentity(ctx context.Context, repo, subject string) (ForgeUser, Permission, error)
+}
+
+// ForgeStatusError exposes only the status of a refused permission read.
+type ForgeStatusError struct{ StatusCode int }
+
+func (e *ForgeStatusError) Error() string {
+	return "identity: permission: " + strconv.Itoa(e.StatusCode)
+}
+
 // CanonicalMember returns the canonical form of one approvals.members entry
 // (#4116). A member that already carries a provider prefix
 // (ProviderOf(member) != "", e.g. "github:kuhlman-labs") is returned
@@ -213,6 +310,13 @@ type DeviceCodePrompt func(userCode, verificationURI string)
 
 // Errors callers may switch on.
 var (
+	// ErrInvalidForgeUser distinguishes missing proof from an operational
+	// failure reading permissions. These errors carry no upstream text.
+	ErrInvalidForgeUser          = errors.New("identity: missing or invalid forge user")
+	ErrTransport                 = errors.New("identity: forge transport failure")
+	ErrCredentialAccessor        = errors.New("identity: failed to resolve token")
+	ErrInvalidPermissionResponse = errors.New("identity: invalid permission response")
+
 	// ErrVerificationTimeout means the device-flow authorization did
 	// not complete before the device code expired or the context was
 	// cancelled. The forge returns an expired-token / pending loop;
@@ -258,7 +362,7 @@ var (
 	ErrIntrospectionFailed = errors.New("identity: token introspection failed")
 )
 
-// IdentityProvider is the forge-neutral identity contract. All three
+// IdentityProvider is the forge-neutral identity contract. All four
 // methods take a context and speak provider-qualified subject strings;
 // no github.com/* forge type appears in any signature. The name is
 // deliberate (ADR / #1706): the server's Config field is

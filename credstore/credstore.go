@@ -2,14 +2,14 @@
 // local filesystem so `fishhawk` subcommands can authenticate
 // without re-passing --token on every call.
 //
-// The store is a single JSON file under the XDG config directory
+// Ordinary credentials share a JSON file under the XDG config directory
 // (`$XDG_CONFIG_HOME/fishhawk/credentials`, falling back to
 // `~/.config/fishhawk/credentials`). It maps a backend URL to the
 // credential minted for it, so an operator can hold tokens for
 // several backends at once and the CLI picks the one matching
-// `--backend-url`. The file is written 0600 (owner read/write only)
-// because it holds live bearer secrets; the containing directory is
-// 0700 for the same reason.
+// `--backend-url`. ADR ratification credentials use separate files per
+// provider and require explicit lookup. Each file is written 0600 and
+// the containing directory is created 0700 to protect live bearers.
 package credstore
 
 import (
@@ -41,9 +41,8 @@ const (
 var ErrNotFound = errors.New("credstore: no credential for backend URL")
 
 // Credential is the record stored per backend URL. Token is the live
-// bearer secret; Subject/Scopes/Provider are display metadata captured
-// at login so `token list` can show who the token belongs to without a
-// backend round-trip.
+// bearer secret. Subject, Scopes and Provider are display metadata for
+// ordinary logins and are checked on dedicated saves and loads.
 //
 // The refresh fields (#2393 / ADR-076) are what let a consumer perform
 // an RFC 6749 §6 refresh on its own: RefreshToken is the rotating
@@ -159,15 +158,32 @@ func configDir() (string, error) {
 	return filepath.Join(home, ".config", dirName), nil
 }
 
-// Path returns the absolute path of the credentials file. Exposed so
+// Path returns the path of the ordinary credentials file. Exposed so
 // `token login` / `token list` can tell the operator where the
 // secret lives.
 func Path() (string, error) {
+	return storePath(fileName)
+}
+
+// RatificationPath returns the dedicated file for an explicit forge.
+// Never interpolate a caller-supplied provider into a filename.
+func RatificationPath(provider string) (string, error) {
+	switch provider {
+	case "github":
+		return storePath("credentials-adr-ratify-github")
+	case "gitlab":
+		return storePath("credentials-adr-ratify-gitlab")
+	default:
+		return "", errors.New("credstore: ratification requires provider github or gitlab")
+	}
+}
+
+func storePath(name string) (string, error) {
 	d, err := configDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(d, fileName), nil
+	return filepath.Join(d, name), nil
 }
 
 // normalizeURL canonicalizes a backend URL for use as a store key so
@@ -177,7 +193,7 @@ func normalizeURL(u string) string {
 	return strings.TrimRight(strings.TrimSpace(u), "/")
 }
 
-// List returns every stored credential keyed by (normalized) backend
+// List returns every ordinary credential keyed by (normalized) backend
 // URL. A missing store file is not an error — it returns an empty
 // map. A present-but-corrupt file IS an error.
 func List() (map[string]Credential, error) {
@@ -185,6 +201,10 @@ func List() (map[string]Credential, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readStore(p)
+}
+
+func readStore(p string) (map[string]Credential, error) {
 	b, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]Credential{}, nil
@@ -197,15 +217,27 @@ func List() (map[string]Credential, error) {
 		return nil, fmt.Errorf("credstore: parse %s: %w", p, err)
 	}
 	if store == nil {
+		// Only the ordinary store historically treats JSON null as empty.
+		if filepath.Base(p) != fileName {
+			return nil, fmt.Errorf("credstore: parse %s: expected a credential map", p)
+		}
 		store = map[string]Credential{}
 	}
 	return store, nil
 }
 
-// Load returns the credential stored for backendURL, or ErrNotFound
+// Load returns the ordinary credential for backendURL, or ErrNotFound
 // if none is stored. A corrupt store surfaces the parse error.
 func Load(backendURL string) (Credential, error) {
-	all, err := List()
+	p, err := Path()
+	if err != nil {
+		return Credential{}, err
+	}
+	return loadAt(p, backendURL)
+}
+
+func loadAt(p, backendURL string) (Credential, error) {
+	all, err := readStore(p)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -214,6 +246,54 @@ func Load(backendURL string) (Credential, error) {
 		return Credential{}, ErrNotFound
 	}
 	return c, nil
+}
+
+var errInvalidRatification = errors.New("credstore: invalid or expired ADR ratification credential")
+
+func validRatification(provider string, c Credential) bool {
+	// Match backend/internal/apitoken.HashPlaintext's minimum secret length.
+	secret, prefixed := strings.CutPrefix(c.Token, "fhk_")
+	login, qualified := strings.CutPrefix(c.Subject, provider+":")
+	return prefixed && len(secret) > 8 &&
+		c.Provider == provider && qualified && strings.TrimSpace(login) != "" &&
+		len(c.Scopes) == 1 && c.Scopes[0] == "adr:ratify" &&
+		c.RefreshToken == "" && !c.Expired(time.Now())
+}
+
+// LoadRatification reads only the requested provider's dedicated file.
+// A missing file or backend returns ErrNotFound, with no ordinary fallback.
+func LoadRatification(backendURL, provider string) (Credential, error) {
+	p, err := RatificationPath(provider)
+	if err != nil {
+		return Credential{}, err
+	}
+	cred, err := loadAt(p, backendURL)
+	if err != nil {
+		return Credential{}, err
+	}
+	if !validRatification(provider, cred) {
+		return Credential{}, errInvalidRatification
+	}
+	return cred, nil
+}
+
+// StoreRatification stores a dedicated device-flow credential. The provider
+// selected at login determines the file independently of the mint response.
+func StoreRatification(backendURL, provider string, cred Credential) error {
+	p, err := RatificationPath(provider)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockStore(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// Check expiry after the potentially contended wait.
+	if !validRatification(provider, cred) {
+		return errInvalidRatification
+	}
+	return storeAtLocked(p, backendURL, cred)
 }
 
 // Store persists cred for backendURL, merging into any existing
@@ -241,7 +321,7 @@ func Store(backendURL string, cred Credential) error {
 	return storeLocked(backendURL, cred)
 }
 
-// storeMergeBarrier is a TEST SEAM, nil in production. storeLocked calls
+// storeMergeBarrier is a TEST SEAM, nil in production. storeAtLocked calls
 // it (with the backend URL being written) between reading the existing
 // store and writing the merged result, which is exactly the window the
 // lock closes — it lets the credstore tests hold a writer inside that
@@ -251,28 +331,32 @@ var storeMergeBarrier func(backendURL string)
 // storeLocked is Store's body with the caller responsible for holding
 // the credential-store lock.
 func storeLocked(backendURL string, cred Credential) error {
-	d, err := configDir()
+	p, err := Path()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(d, dirPerm); err != nil {
-		return fmt.Errorf("credstore: create %s: %w", d, err)
-	}
-	all, err := List()
+	return storeAtLocked(p, backendURL, cred)
+}
+
+// lockStore has created the directory and locked credentials.lock.
+// Use the same destination for the read, temporary file and replacement.
+func storeAtLocked(p, backendURL string, cred Credential) error {
+	all, err := readStore(p)
 	if err != nil {
 		return err
 	}
+	key := normalizeURL(backendURL)
 	if storeMergeBarrier != nil {
-		storeMergeBarrier(normalizeURL(backendURL))
+		storeMergeBarrier(key)
 	}
-	all[normalizeURL(backendURL)] = cred
+	all[key] = cred
 
 	b, err := json.MarshalIndent(all, "", "  ")
 	if err != nil {
 		return fmt.Errorf("credstore: encode: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(d, fileName+".tmp-*")
+	tmp, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("credstore: create temp: %w", err)
 	}
@@ -284,14 +368,14 @@ func storeLocked(backendURL string, cred Credential) error {
 		_ = tmp.Close()
 		return fmt.Errorf("credstore: write temp: %w", err)
 	}
+	if err := tmp.Chmod(filePerm); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("credstore: chmod temp: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("credstore: close temp: %w", err)
 	}
-	if err := os.Chmod(tmpName, filePerm); err != nil {
-		return fmt.Errorf("credstore: chmod temp: %w", err)
-	}
 
-	p := filepath.Join(d, fileName)
 	if err := os.Rename(tmpName, p); err != nil {
 		return fmt.Errorf("credstore: rename into place: %w", err)
 	}

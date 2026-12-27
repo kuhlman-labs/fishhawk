@@ -1,0 +1,14 @@
+id: scenario:issue-6355/no-ratification-routes
+statement: GET /v0/adr/1/ratification and POST requests to /v0/adr/1/ratification-challenge, /v0/adr/1/ratification and /v0/adr/1/ratification/apply all return HTTP 404.
+verify_hint: Check the four unauthenticated HTTP response statuses on the localhost preview without cookies. No request should produce a challenge or a decision.
+steps: Without authorization or cookies GET /v0/adr/1/ratification and POST {} as JSON to /v0/adr/1/ratification-challenge, /v0/adr/1/ratification and /v0/adr/1/ratification/apply on http://localhost:8090.
+assertions:
+    expected: All four requests return 404.
+    observed_at_record: Four HTTP 404 page not found responses, no decision or challenge.
+    repro_handle: Without authorization or cookies GET /v0/adr/1/ratification and POST {} as JSON to /v0/adr/1/ratification-challenge, /v0/adr/1/ratification and /v0/adr/1/ratification/apply on http://localhost:8090.
+origin:
+    issue: 6355
+    pr: 6550
+    run_id: 1a80a6a7-224c-48cd-9842-5425c8b377fe
+    head_sha: ce5a44b9eec73897ca4f50662b95ac6ec0b5a8d2
+    recorded_at: 2026-12-27T15:52:49Z

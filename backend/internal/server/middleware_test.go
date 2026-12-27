@@ -3,11 +3,13 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +20,9 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -966,4 +970,329 @@ func TestBearerAuth_CookieSession_SubjectCarriesUserProvider(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Return the configured row even for a wrong key. The caller must both
+// look up the presenting UUID and verify the UUID it gets back.
+type ratificationLookup struct {
+	apitoken.Repository
+	row  *apitoken.Token
+	err  error
+	keys []uuid.UUID
+}
+
+func (r *ratificationLookup) GetByID(_ context.Context, id uuid.UUID) (*apitoken.Token, error) {
+	r.keys = append(r.keys, id)
+	return r.row, r.err
+}
+
+func ratificationTestUser() identity.ForgeUser {
+	return identity.ForgeUser{
+		Provider: "github", Subject: "github:Alice_emu", Host: "forge.example:8443", UserID: 9007199254740993,
+	}
+}
+
+func ratificationTestRow(user identity.ForgeUser) apitoken.Token {
+	return apitoken.Token{
+		ID: uuid.New(), AuthMethod: "oauth", Scopes: []string{"adr:ratify"},
+		Subject: user.Subject, Provider: user.Provider, ForgeHost: user.Host, ForgeUserID: user.UserID,
+	}
+}
+
+func checkRatification(t *testing.T, s *Server, ctx context.Context, current identity.ForgeUser, want bool, wantErr error) {
+	t.Helper()
+	ok, err := s.RatificationCredential(ctx, current)
+	if ok != want || !errors.Is(err, wantErr) {
+		t.Errorf("RatificationCredential = (%t, %v), want (%t, %v)", ok, err, want, wantErr)
+	}
+}
+
+func TestBearerAuth_RatificationSnapshot(t *testing.T) {
+	user := ratificationTestUser()
+	row := ratificationTestRow(user)
+	lookup := &ratificationLookup{row: &row}
+	s := &Server{cfg: Config{APITokenRepo: lookup}}
+	const bearer = "fhk_synthetic_device_token"
+
+	t.Run("device", func(t *testing.T) {
+		authenticated := ratificationTestRow(user)
+		authenticated.ID = row.ID
+		id, status, _ := driveBearerToken(s, stubAPITokenAuth{tok: &authenticated}, nil, bearer)
+		// Changing the authenticator's result must not change the snapshot.
+		authenticated.Scopes[0] = "read:runs"
+		authenticated = apitoken.Token{}
+		if status != http.StatusOK || id.TokenID != row.ID.String() || id.AuthMethod != "oauth" ||
+			id.UserID != "" || id.SessionID != "" || id.AccountID != "" || !slices.Equal(id.Scopes, row.Scopes) ||
+			id.Subject != user.Subject || id.forgeProvider != user.Provider || id.forgeHost != user.Host || id.forgeUserID != user.UserID {
+			t.Error("device bearer lost its authenticated identity or forge binding")
+		}
+		checkRatification(t, s, context.WithValue(t.Context(), ctxKeyIdentity, id), user, true, nil)
+	})
+
+	refuse := func(t *testing.T, id Identity, kind string) {
+		t.Helper()
+		if approvalCredentialKind(id) != kind {
+			t.Fatalf("credential kind = %q, want %q", approvalCredentialKind(id), kind)
+		}
+		lookup.keys = nil
+		checkRatification(t, s, context.WithValue(t.Context(), ctxKeyIdentity, id), user, false, nil)
+		if len(lookup.keys) != 0 {
+			t.Error("non-device credential reached the token lookup")
+		}
+	}
+	t.Run("cookie_wins", func(t *testing.T) {
+		sessions := stubSessionAuth{
+			user: &auth.User{ID: "local-user", Provider: "gitlab", GitHubLogin: "alice"},
+			sess: &auth.Session{ID: "browser", AccountID: uuid.NewString()},
+		}
+		var id Identity
+		h := s.bearerAuth(stubAPITokenAuth{tok: &row}, nil, sessions)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			id = IdentityFrom(r.Context())
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "synthetic-session"})
+		h.ServeHTTP(httptest.NewRecorder(), req)
+		if id.Subject != "gitlab:alice" || id.UserID != "local-user" || id.SessionID != "browser" ||
+			id.AccountID != sessions.sess.AccountID || id.TokenID != "" || id.forgeProvider != "" || id.forgeHost != "" || id.forgeUserID != 0 {
+			t.Error("cookie identity was lost or inherited bearer evidence")
+		}
+		refuse(t, id, identity.CredentialSession)
+	})
+	for name, method := range map[string]string{"static": "static", "unrecorded": ""} {
+		t.Run(name, func(t *testing.T) {
+			token := row
+			token.AuthMethod = method
+			id, _, _ := driveBearerToken(s, stubAPITokenAuth{tok: &token}, nil, bearer)
+			refuse(t, id, name)
+		})
+	}
+	t.Run("fhm", func(t *testing.T) {
+		runs := newFakeRepo()
+		runID := uuid.New()
+		runs.runs[runID] = &run.Run{ID: runID}
+		mcp := &stubMCPAuthenticator{token: &mcptoken.Token{ID: row.ID, RunID: runID, Scopes: row.Scopes}}
+		id, _, _ := driveBearerToken(newServer(t, runs), nil, mcp, "fhm_synthetic_run_token")
+		refuse(t, id, identity.CredentialMCPRun)
+	})
+	t.Run("fho", func(t *testing.T) {
+		store := newFakeOAuthStore()
+		store.seedAccessToken(testFhoToken, user.Subject, testResource, "", row.Scopes)
+		id, _, _ := driveBearerToken(newOAuthEnabledServerForBearer(store), nil, nil, testFhoToken)
+		refuse(t, id, identity.CredentialOAuthAS)
+	})
+}
+
+func TestRatificationCredential_Recheck(t *testing.T) {
+	user := ratificationTestUser()
+	row := ratificationTestRow(user)
+	id := Identity{
+		TokenID: row.ID.String(), AuthMethod: "oauth", Scopes: []string{"adr:ratify"},
+		Subject: user.Subject, forgeProvider: user.Provider, forgeHost: user.Host, forgeUserID: user.UserID,
+	}
+
+	// Keep all other evidence valid, including a successful lookup behind
+	// each early refusal. A malformed last byte leaves a nonzero partial UUID.
+	for name, change := range map[string]func(*Identity){
+		"request_account":        func(i *Identity) { i.AccountID = uuid.NewString() },
+		"request_method":         func(i *Identity) { i.AuthMethod = "static" },
+		"request_audience":       func(i *Identity) { i.OAuthAudience = testResource },
+		"request_no_scope":       func(i *Identity) { i.Scopes = nil },
+		"request_wrong_scope":    func(i *Identity) { i.Scopes = []string{"read:runs"} },
+		"request_extra_scope":    func(i *Identity) { i.Scopes = []string{"adr:ratify", "read:runs"} },
+		"request_repeated_scope": func(i *Identity) { i.Scopes = []string{"adr:ratify", "adr:ratify"} },
+		"malformed_uuid":         func(i *Identity) { i.TokenID = "11111111-1111-1111-1111-1111111111xx" },
+		"zero_uuid":              func(i *Identity) { i.TokenID = uuid.Nil.String() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			lookup := &ratificationLookup{row: &row}
+			s := &Server{cfg: Config{APITokenRepo: lookup}}
+			request := id
+			change(&request)
+			checkRatification(t, s, context.WithValue(t.Context(), ctxKeyIdentity, request), user, false, nil)
+			if len(lookup.keys) != 0 {
+				t.Error("invalid request reached GetByID")
+			}
+		})
+	}
+
+	ctx := context.WithValue(t.Context(), ctxKeyIdentity, id)
+	t.Run("both_tenanted", func(t *testing.T) {
+		request, stored := id, row
+		request.AccountID = uuid.NewString()
+		stored.AccountID = request.AccountID
+		s := &Server{cfg: Config{APITokenRepo: &ratificationLookup{row: &stored}}}
+		checkRatification(t, s, context.WithValue(t.Context(), ctxKeyIdentity, request), user, false, nil)
+	})
+	t.Run("absent_context", func(t *testing.T) {
+		s := &Server{}
+		var absent context.Context
+		checkRatification(t, s, absent, user, false, nil)
+		checkRatification(t, s, t.Context(), user, false, nil)
+	})
+	t.Run("nil_repository", func(t *testing.T) {
+		checkRatification(t, &Server{}, ctx, user, false, errRatificationLookup)
+	})
+	recheck := func(t *testing.T, request Identity, stored *apitoken.Token, lookupErr error, current identity.ForgeUser, want bool, wantErr error) {
+		t.Helper()
+		lookup := &ratificationLookup{row: stored, err: lookupErr}
+		s := &Server{cfg: Config{APITokenRepo: lookup}}
+		checkRatification(t, s, context.WithValue(t.Context(), ctxKeyIdentity, request), current, want, wantErr)
+		if !slices.Equal(lookup.keys, []uuid.UUID{row.ID}) {
+			t.Errorf("GetByID keys = %v, want just %s", lookup.keys, row.ID)
+		}
+	}
+	t.Run("match", func(t *testing.T) { recheck(t, id, &row, nil, user, true, nil) })
+	t.Run("nil_row", func(t *testing.T) { recheck(t, id, nil, nil, user, false, errRatificationLookup) })
+	t.Run("unknown_id", func(t *testing.T) { recheck(t, id, nil, apitoken.ErrNotFound, user, false, nil) })
+	t.Run("row_with_error", func(t *testing.T) {
+		recheck(t, id, &row, errors.New("lookup failed"), user, false, errRatificationLookup)
+	})
+
+	// A changed row and a fresh observation can agree with each other
+	// while disagreeing with the bearer that started the request.
+	for name, change := range map[string]func(*Identity){
+		"request_subject":  func(i *Identity) { i.Subject = "github:alice_emu" },
+		"request_provider": func(i *Identity) { i.forgeProvider = "gitlab" },
+		"request_host":     func(i *Identity) { i.forgeHost = "other.example:8443" },
+		"request_id":       func(i *Identity) { i.forgeUserID-- },
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := id
+			change(&request)
+			recheck(t, request, &row, nil, user, false, nil)
+		})
+	}
+
+	for name, change := range map[string]func(*apitoken.Token){
+		"row_uuid":           func(r *apitoken.Token) { r.ID = uuid.New() },
+		"row_method":         func(r *apitoken.Token) { r.AuthMethod = "static" },
+		"row_revoked":        func(r *apitoken.Token) { r.RevokedAt = new(time.Time) },
+		"row_no_scope":       func(r *apitoken.Token) { r.Scopes = nil },
+		"row_wrong_scope":    func(r *apitoken.Token) { r.Scopes = []string{"read:runs"} },
+		"row_extra_scope":    func(r *apitoken.Token) { r.Scopes = []string{"adr:ratify", "read:runs"} },
+		"row_repeated_scope": func(r *apitoken.Token) { r.Scopes = []string{"adr:ratify", "adr:ratify"} },
+		"row_account":        func(r *apitoken.Token) { r.AccountID = uuid.NewString() },
+		"row_subject":        func(r *apitoken.Token) { r.Subject = "github:alice_emu" },
+		"row_provider":       func(r *apitoken.Token) { r.Provider = "gitlab" },
+		"row_host":           func(r *apitoken.Token) { r.ForgeHost = "other.example:8443" },
+		"row_port":           func(r *apitoken.Token) { r.ForgeHost = "forge.example:443" },
+		"row_id":             func(r *apitoken.Token) { r.ForgeUserID-- },
+	} {
+		t.Run(name, func(t *testing.T) {
+			stored := row
+			change(&stored)
+			recheck(t, id, &stored, nil, user, false, nil)
+		})
+	}
+
+	// The mint-time wrong-host stub is defence in depth. current_wrong_host
+	// is the post-issuance evidence for #6355. Only the fresh observation
+	// differs, so relying on the request and database alone would accept it.
+	for name, change := range map[string]func(*identity.ForgeUser){
+		"current_wrong_host":       func(u *identity.ForgeUser) { u.Host = "other.example:8443" },
+		"current_wrong_port":       func(u *identity.ForgeUser) { u.Host = "forge.example:443" },
+		"current_foreign_provider": func(u *identity.ForgeUser) { u.Provider = "gitlab" },
+		"current_subject":          func(u *identity.ForgeUser) { u.Subject = "github:alice_emu" },
+		"current_reused_login":     func(u *identity.ForgeUser) { u.UserID-- },
+		"current_unavailable":      func(u *identity.ForgeUser) { *u = identity.ForgeUser{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			current := user
+			change(&current)
+			recheck(t, id, &row, nil, current, false, nil)
+		})
+	}
+}
+
+// Keep the actual middleware context across a committed database change.
+func authenticatedRatificationContext(t *testing.T, s *Server, token *apitoken.Token) context.Context {
+	t.Helper()
+	var ctx context.Context
+	h := s.bearerAuth(s.cfg.APITokenRepo, nil, nil)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		ctx = r.Context()
+	}))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+token.PlainText)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if ctx == nil || IdentityFrom(ctx).TokenID != token.ID.String() {
+		t.Fatal("bearerAuth did not authenticate the presenting credential")
+	}
+	return ctx
+}
+
+func TestRatificationCredential_Stale(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := apitoken.NewPostgresRepository(pool)
+	s := &Server{cfg: Config{APITokenRepo: repo}}
+	user := ratificationTestUser()
+	issue := func(t *testing.T) *apitoken.Token {
+		t.Helper()
+		token, err := repo.(apitoken.RatificationIssuer).IssueRatificationOAuth(t.Context(), user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	for _, tc := range []struct {
+		name, change     string
+		deleted, revoked bool
+		userID           int64
+	}{
+		{name: "revoked_after_auth", change: "UPDATE api_tokens SET revoked_at = now() WHERE id = $1", revoked: true, userID: user.UserID},
+		{name: "deleted_after_auth", change: "DELETE FROM api_tokens WHERE id = $1", deleted: true},
+		{name: "binding_changed_after_auth", change: "UPDATE api_tokens SET forge_user_id = forge_user_id + 1 WHERE id = $1", userID: user.UserID + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, sibling := issue(t), issue(t)
+			ctx := authenticatedRatificationContext(t, s, first)
+			checkRatification(t, s, ctx, user, true, nil)
+			tag, err := pool.Exec(t.Context(), tc.change, first.ID)
+			if err != nil || tag.RowsAffected() != 1 {
+				t.Fatalf("change presenting token: %v, %v", tag, err)
+			}
+			checkRatification(t, s, ctx, user, false, nil)
+
+			row, err := repo.GetByID(t.Context(), first.ID)
+			if tc.deleted {
+				if !errors.Is(err, apitoken.ErrNotFound) || row != nil {
+					t.Errorf("deleted credential still present or lookup failed: %v", err)
+				}
+			} else if err != nil || row == nil || row.ID != first.ID || row.IsRevoked() != tc.revoked || row.ForgeUserID != tc.userID {
+				t.Errorf("committed revocation or binding differs from fixture: %v", err)
+			}
+			other, err := repo.GetByID(t.Context(), sibling.ID)
+			if err != nil || other == nil || other.ID != sibling.ID || other.IsRevoked() || other.ForgeUserID != user.UserID {
+				t.Fatalf("active sibling changed: %v", err)
+			}
+			checkRatification(t, s, authenticatedRatificationContext(t, s, sibling), user, true, nil)
+		})
+	}
+}
+
+func TestRatificationCredential_LegacyUnbound(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := apitoken.NewPostgresRepository(pool)
+	s := &Server{cfg: Config{APITokenRepo: repo}}
+	user := ratificationTestUser()
+	token, err := repo.(apitoken.OAuthIssuer).IssueOAuth(t.Context(), user.Subject, []string{"adr:ratify"}, user.Provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unbound bool
+	err = pool.QueryRow(t.Context(), `SELECT forge_host IS NULL AND forge_user_id IS NULL
+		FROM api_tokens WHERE id = $1 AND revoked_at IS NULL`, token.ID).Scan(&unbound)
+	if err != nil || !unbound {
+		t.Fatalf("expected an active legacy token with NULL binding: %v", err)
+	}
+	ctx := authenticatedRatificationContext(t, s, token)
+	id := IdentityFrom(ctx)
+	if approvalCredentialKind(id) != identity.CredentialDeviceFlow || !slices.Equal(id.Scopes, []string{"adr:ratify"}) ||
+		id.Subject != user.Subject || id.forgeProvider != user.Provider || id.forgeHost != "" || id.forgeUserID != 0 {
+		t.Fatal("legacy bearer did not retain the unbound OAuth identity")
+	}
+	checkRatification(t, s, ctx, user, false, nil)
+	// Equality alone would accept three identically missing bindings.
+	user.Host, user.UserID = "", 0
+	checkRatification(t, s, ctx, user, false, nil)
 }

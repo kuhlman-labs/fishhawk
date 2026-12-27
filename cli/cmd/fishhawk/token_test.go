@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,7 +54,10 @@ type tokenTestServer struct {
 	mintErr    string // when set, mint answers an error envelope
 
 	// mintRequests records what the CLI POSTed to the mint endpoint.
-	mintRequests []tokenLoginRequest
+	mintRequests   []tokenLoginRequest
+	mintWire       []map[string]json.RawMessage
+	mintReply      func(http.ResponseWriter, int)
+	ghCode, ghPoll map[string]string
 
 	// ghDeviceCodeCalls counts POSTs to GitHub's device-code endpoint,
 	// so a test can assert the GitHub leg was NOT driven.
@@ -112,6 +117,7 @@ func newTokenTestServer(t *testing.T) *tokenTestServer {
 	mux.HandleFunc("/login/device/code", func(w http.ResponseWriter, r *http.Request) {
 		ts.mu.Lock()
 		ts.ghDeviceCodeCalls++
+		_ = json.NewDecoder(r.Body).Decode(&ts.ghCode)
 		ts.mu.Unlock()
 		if ts.deviceCodeStatus != 0 {
 			writeJSON(w, ts.deviceCodeStatus, ts.deviceCodeBody)
@@ -122,6 +128,7 @@ func newTokenTestServer(t *testing.T) *tokenTestServer {
 	mux.HandleFunc("/login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
 		ts.mu.Lock()
 		defer ts.mu.Unlock()
+		_ = json.NewDecoder(r.Body).Decode(&ts.ghPoll)
 		st := ts.pollStates[ts.pollIdx]
 		if ts.pollIdx < len(ts.pollStates)-1 {
 			ts.pollIdx++
@@ -165,10 +172,19 @@ func newTokenTestServer(t *testing.T) *tokenTestServer {
 			writeJSON(w, http.StatusOK, ts.discovery)
 		case http.MethodPost:
 			var req tokenLoginRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			var wire map[string]json.RawMessage
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			_ = json.Unmarshal(body, &wire)
 			ts.mu.Lock()
+			n := len(ts.mintRequests)
 			ts.mintRequests = append(ts.mintRequests, req)
+			ts.mintWire = append(ts.mintWire, wire)
 			ts.mu.Unlock()
+			if ts.mintReply != nil {
+				ts.mintReply(w, n)
+				return
+			}
 			if ts.mintStatus != 0 {
 				writeAPIError(w, ts.mintStatus, ts.mintErr, "mint rejected")
 				return
@@ -193,7 +209,8 @@ func readForm(r *http.Request) url.Values {
 func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	data, _ := json.Marshal(body)
+	_, _ = w.Write(append(data, '\n'))
 }
 
 func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
@@ -280,6 +297,304 @@ func TestTokenLogin_ClientIDOverrideSkipsDiscovery(t *testing.T) {
 	}
 	if _, err := credstore.Load(ts.srv.URL); err != nil {
 		t.Fatalf("credential not stored: %v", err)
+	}
+}
+
+const (
+	dedicatedID     = "07d77677-554e-48f0-aea6-648794bb39c2"
+	dedicatedBearer = "fhk_dedicated-secret"
+	ordinaryBearer  = "fhk_ordinary-secret"
+)
+
+// Keep the wire keys independent of the CLI decoder, including the ID
+// needed to revoke a credential that token list deliberately omits.
+func dedicatedReply(provider string) map[string]any {
+	return map[string]any{
+		"id": dedicatedID, "token": dedicatedBearer, "auth_method": "oauth",
+		"subject": provider + ":alex", "provider": provider, "scopes": []string{"adr:ratify"},
+	}
+}
+
+func TestTokenLogin_Ratification(t *testing.T) {
+	for _, provider := range []string{"github", "gitlab"} {
+		for _, order := range [][]bool{{true, false}, {false, true}} {
+			t.Run(fmt.Sprintf("%s/dedicated_first_%t", provider, order[0]), func(t *testing.T) {
+				ts := newTokenTestServer(t)
+				setupTokenTest(t, ts)
+				ts.discovery = gitlabDiscovery(ts)
+				ts.mintReply = func(w http.ResponseWriter, n int) {
+					if n < len(order) && order[n] {
+						writeJSON(w, http.StatusCreated, dedicatedReply(provider))
+						return
+					}
+					writeJSON(w, http.StatusCreated, map[string]any{
+						"token": ordinaryBearer, "scopes": []string{"read:runs"},
+						"provider": provider, "subject": provider + ":alex", "auth_method": "oauth",
+					})
+				}
+				backend := ts.srv.URL
+				timeout := time.Second
+				empty, wantDefault := "", ""
+				haveDedicated := false
+				for i, dedicated := range order {
+					flag := "--adr-ratify=false"
+					if dedicated {
+						flag = "--adr-ratify"
+						haveDedicated = true
+					} else {
+						wantDefault = ordinaryBearer
+					}
+					var stdout, stderr strings.Builder
+					code := run([]string{"token", "login", "--backend-url", backend + "/", "--provider", provider, flag}, &stdout, &stderr)
+					if len(ts.mintWire) != i+1 {
+						t.Fatalf("mint count = %d, want %d", len(ts.mintWire), i+1)
+					}
+					wire := ts.mintWire[i]
+					scope, present := wire["scopes"]
+					if present != dedicated || (dedicated && string(scope) != `["adr:ratify"]`) {
+						t.Errorf("dedicated=%t: unexpected scopes on mint", dedicated)
+					}
+					wantFields := 2
+					if dedicated {
+						wantFields++
+					}
+					if string(wire["provider"]) != `"`+provider+`"` || len(wire) != wantFields {
+						t.Error("mint must send only selected provider, access_token and optional scopes")
+					}
+					const grant = "urn:ietf:params:oauth:grant-type:device_code"
+					if provider == "github" {
+						if string(wire["access_token"]) != `"gho_useraccess"` || ts.ghCode["scope"] != "read:user" ||
+							ts.ghPoll["grant_type"] != grant || len(ts.glDeviceForms) != 0 {
+							t.Error("GitHub device grant changed")
+						}
+					} else if string(wire["access_token"]) != `"glpat_useraccess"` || len(ts.glDeviceForms) != i+1 || len(ts.glPollForms) != i+1 ||
+						ts.glDeviceForms[i].Get("scope") != "read_api" || ts.glPollForms[i].Get("grant_type") != grant || ts.ghDeviceCodeCalls != 0 {
+						t.Error("GitLab device grant changed")
+					}
+					if code != exitOK {
+						t.Fatalf("login exit %d, want success", code)
+					}
+					if strings.Contains(stdout.String()+stderr.String(), "fhk_") || strings.Contains(stdout.String()+stderr.String(), "_useraccess") {
+						t.Error("login printed a secret")
+					}
+					if dedicated {
+						wantPath := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "fishhawk", "credentials-adr-ratify-"+provider)
+						for _, want := range []string{dedicatedID, wantPath, "adr:ratify"} {
+							if !strings.Contains(stdout.String(), want) {
+								t.Errorf("dedicated login missing %q (check cli/README.md and credstore/README.md)", want)
+							}
+						}
+					}
+					if haveDedicated {
+						c, err := credstore.LoadRatification(backend, provider)
+						if err != nil || c.Token != dedicatedBearer || c.Subject != provider+":alex" || !slices.Equal(c.Scopes, []string{"adr:ratify"}) {
+							t.Error("dedicated credential missing or changed")
+						}
+					}
+					client := newClient(commonFlags{backendURL: &backend, token: &empty, timeout: &timeout})
+					if client.Token != wantDefault {
+						t.Error("ordinary client picked the wrong bearer")
+					}
+					var list strings.Builder
+					if run([]string{"token", "list"}, &list, io.Discard) != exitOK || strings.Contains(list.String(), "adr:ratify") || strings.Contains(list.String(), "read:runs") != (wantDefault != "") {
+						t.Error("token list must show ordinary credentials only (check cli/README.md, credstore/README.md and CLI reference)")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestTokenLogin_RatificationRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		value       any
+		want        string
+	}{
+		{"status_200", "", nil, "HTTP 200"},
+		{"method", "auth_method", "static", "expected oauth"},
+		{"foreign_provider", "provider", "gitlab", "cannot store"},
+		{"wrong_provider_field", "provider", "gitlab", "cannot store"},
+		{"wrong_subject", "subject", "gitlab:alex", "cannot store"},
+		{"blank_login", "subject", "github:  ", "cannot store"},
+		{"empty_token", "token", "", "empty token"},
+		{"wrong_prefix", "token", "fho_invalid-secret", "cannot store"},
+		{"short_token", "token", "fhk_12345678", "cannot store"},
+		{"refresh", "refresh_token", "refresh-marker", "cannot store"},
+		{"missing_scope", "scopes", nil, "cannot store"},
+		{"wrong_scope", "scopes", []string{"read:runs"}, "cannot store"},
+		{"mixed_scope", "scopes", []string{"adr:ratify", "read:runs"}, "cannot store"},
+		{"repeated_scope", "scopes", []string{"adr:ratify", "adr:ratify"}, "cannot store"},
+		{"expired", "expires_at", "2000-01-01T00:00:00Z", "cannot store"},
+		{"missing_id", "id", nil, "invalid token ID"},
+		{"unsafe_id", "id", "unsafe-marker", "invalid token ID"},
+		{"zero_id", "id", "00000000-0000-0000-0000-000000000000", "invalid token ID"},
+		{"ordinary_singleton", "", nil, "unexpected adr:ratify"},
+		{"ordinary_reserved", "scopes", []string{"read:runs", "adr:ratify"}, "unexpected adr:ratify"},
+		{"storage_error", "", nil, "cannot store"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := newTokenTestServer(t)
+			setupTokenTest(t, ts)
+			reply := dedicatedReply("github")
+			status := http.StatusCreated
+			if tc.field != "" {
+				reply[tc.field] = tc.value
+			}
+			switch tc.name {
+			case "status_200":
+				status = http.StatusOK
+			case "foreign_provider":
+				reply["subject"] = "gitlab:alex" // valid if the response chooses the file
+			}
+			ts.mintReply = func(w http.ResponseWriter, _ int) { writeJSON(w, status, reply) }
+			dir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "fishhawk")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			// Seed both destinations directly. A corrupt map forces a real
+			// storage error even with an otherwise usable 201.
+			const oldOrdinary, oldDedicated = "fhk_old-ordinary", "fhk_old-dedicated"
+			fixture := func(entry map[string]any) string {
+				data, err := json.Marshal(map[string]any{ts.srv.URL: entry})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(data)
+			}
+			before := map[string]string{
+				"credentials": fixture(map[string]any{"token": oldOrdinary}),
+				"credentials-adr-ratify-github": fixture(map[string]any{
+					"token": oldDedicated, "provider": "github", "subject": "github:alex", "scopes": []string{"adr:ratify"},
+				}),
+				"credentials.lock": "",
+			}
+			if tc.name == "storage_error" {
+				before["credentials-adr-ratify-github"] = "{"
+			}
+			for name, body := range before {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := []string{"token", "login", "--backend-url", ts.srv.URL}
+			if !strings.HasPrefix(tc.name, "ordinary_") {
+				args = append(args, "--adr-ratify")
+			}
+			var stdout, stderr strings.Builder
+			code := run(args, &stdout, &stderr)
+			if code != exitFailure || !strings.Contains(stderr.String(), tc.want) || stdout.Len() != 0 || strings.Contains(stderr.String(), "marker") || strings.Contains(stderr.String(), "fhk_") {
+				t.Errorf("exit %d, want refusal containing %q and no secret or success output", code, tc.want)
+			}
+			if tc.want == "cannot store" && (!strings.Contains(stderr.String(), "DELETE /v0/tokens/"+dedicatedID) ||
+				strings.Contains(stderr.String(), reply["token"].(string))) {
+				t.Error("storage refusal must give a revocation path with the validated ID and omit the bearer")
+			}
+			if len(ts.mintRequests) != 1 {
+				t.Errorf("mint attempts = %d, want 1", len(ts.mintRequests))
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != len(before) {
+				t.Error("unexpected file set after refusal")
+			}
+			for name, body := range before {
+				if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != body {
+					t.Errorf("%s changed on refusal", name)
+				}
+			}
+		})
+	}
+}
+
+func TestTokenLogin_MintDiagnostics(t *testing.T) {
+	// A known code is not permission to display server prose, even when
+	// it looks like a useful #1753 cause.
+	envelope := func(code, reason string) string {
+		return fmt.Sprintf(`{"error":{"code":%q,"message":"https://marker.example","details":{"reason":%q,"error":"nested-marker"}},"details":{"error":"legacy-marker","reason":"issuance_failed"}}`, code, reason)
+	}
+	for _, mode := range []string{"ordinary", "dedicated"} {
+		check := func(t *testing.T, status int, body, want, excluded string) {
+			t.Helper()
+			ts := newTokenTestServer(t)
+			setupTokenTest(t, ts)
+			body, truncated := strings.CutPrefix(body, "truncated:")
+			ts.mintReply = func(w http.ResponseWriter, _ int) {
+				if status == 307 {
+					// net/http includes the invalid Location in its transport error.
+					w.Header().Set("Location", "https://marker.example/%zz?gho_useraccess")
+				}
+				if truncated {
+					w.Header().Set("Content-Length", fmt.Sprint(len(body)+1))
+				}
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, body)
+			}
+			args := []string{"token", "login", "--backend-url", ts.srv.URL}
+			if mode == "dedicated" {
+				args = append(args, "--adr-ratify")
+			}
+			var stdout, stderr strings.Builder
+			code := run(args, &stdout, &stderr)
+			msg := stderr.String()
+			if code != exitFailure || len(ts.mintRequests) != 1 || stdout.Len() != 0 || !strings.Contains(msg, want) {
+				t.Errorf("exit %d, expected one refusal containing %q", code, want)
+			}
+			for _, unsafe := range []string{"marker", "gho_useraccess", ts.srv.URL, excluded} {
+				if unsafe != "" && strings.Contains(msg, unsafe) {
+					t.Error("unsafe or unrecognized mint detail rendered")
+				}
+			}
+		}
+		t.Run(mode, func(t *testing.T) {
+			for _, reason := range []string{"rate_limited", "forge_refused_300", "forge_refused_401", "forge_refused_502", "forge_refused_599", "transport_failure", "credential_accessor_failure", "invalid_permission_response", "permission_check_failed", "issuance_failed"} {
+				t.Run(reason, func(t *testing.T) {
+					check(t, 500, envelope("internal_error", reason), "HTTP 500 (internal_error): "+reason+": ask the operator", "")
+				})
+			}
+			for _, reason := range []string{"forge_refused_299", "forge_refused_600", "forge_refused_40", "forge_refused_4000", "forge_refused_4xx", "forge_refused_401\n", "rate_limited marker", "https://marker.example", ""} {
+				t.Run("invalid_"+reason, func(t *testing.T) {
+					check(t, 500, envelope("internal_error", reason), "HTTP 500 (internal_error): ask the operator", "issuance_failed")
+				})
+			}
+			for _, tc := range []struct {
+				status       int
+				code, remedy string
+			}{
+				{400, "validation_failed", "check the provider"},
+				{401, "token_verification_failed", "check the deployment"},
+				{403, "insufficient_permission", "check your permission"},
+				{403, "scope_not_allowed", "ask the operator"},
+				{503, "tokens_unconfigured", "ask the operator"},
+			} {
+				t.Run(tc.code, func(t *testing.T) {
+					check(t, tc.status, envelope(tc.code, ""), fmt.Sprintf("HTTP %d (%s): %s", tc.status, tc.code, tc.remedy), "issuance_failed")
+				})
+			}
+			t.Run("unknown_code", func(t *testing.T) {
+				check(t, 500, envelope("internal_error_marker", "rate_limited"), "HTTP 500\n", "rate_limited")
+			})
+			t.Run("bad_error", func(t *testing.T) {
+				check(t, 502, "<html>marker</html>", "HTTP 502\n", "")
+			})
+			t.Run("bad_success", func(t *testing.T) {
+				check(t, 201, `{"expires_at":"marker"}`, "HTTP 201: invalid response", "")
+			})
+			t.Run("truncated", func(t *testing.T) {
+				body, _ := json.Marshal(dedicatedReply("github"))
+				check(t, 201, "truncated:"+string(body), "HTTP 201: invalid response", "")
+				check(t, 500, "truncated:"+envelope("internal_error", "rate_limited"), "HTTP 500\n", "rate_limited")
+			})
+			t.Run("transport", func(t *testing.T) {
+				check(t, 307, "marker", "request failed", "")
+			})
+		})
+	}
+}
+
+func TestMintToken_InvalidBackend(t *testing.T) {
+	_, err := mintToken(t.Context(), "http://marker.example/%zz", time.Second, tokenLoginRequest{})
+	if err == nil || err.Error() != "mint token: invalid backend URL" {
+		t.Error("invalid backend must be refused without echoing its URL")
 	}
 }
 
@@ -1005,7 +1320,7 @@ func TestTokenLogin_HelpDescribesDeviceFlow(t *testing.T) {
 			t.Fatalf("%s: exit = %d, want %d; stderr=%s", arg, code, exitOK, stderr.String())
 		}
 		out := stderr.String()
-		for _, want := range []string{"device flow", "authorize", "--provider", "--client-id"} {
+		for _, want := range []string{"device flow", "authorize", "--provider", "--client-id", "--adr-ratify", "adr:ratify", "separate", "fishhawk token list", "does not show dedicated", "token ID"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%s: help missing %q:\n%s", arg, want, out)
 			}
@@ -1027,11 +1342,13 @@ func neverDialedBackend(t *testing.T) (*httptest.Server, *int32) {
 }
 
 // TestTokenLogin_OAuthRefusesDeviceFlowFlags pins the flag-combination
-// refusal: --oauth with an explicitly set --provider or --client-id is a
+// refusal: --oauth with an explicitly set device-flow flag is a
 // usage error naming the offending flag, and NOTHING is dialed.
 func TestTokenLogin_OAuthRefusesDeviceFlowFlags(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("FISHHAWK_OAUTH_CLIENT_ID", "")
+	const secret = "fhk_conflict-marker"
+	t.Setenv("FISHHAWK_TOKEN", secret)
 	srv, calls := neverDialedBackend(t)
 	prev := oauthOpenBrowser
 	oauthOpenBrowser = func(string) error { t.Error("browser launched despite a refused flag combination"); return nil }
@@ -1042,6 +1359,9 @@ func TestTokenLogin_OAuthRefusesDeviceFlowFlags(t *testing.T) {
 		args []string
 		want string
 	}{
+		{"ratify", []string{"--oauth", "--adr-ratify"}, "--adr-ratify"},
+		{"ratify-true", []string{"--oauth", "--adr-ratify=true"}, "--adr-ratify"},
+		{"ratify-false", []string{"--oauth", "--adr-ratify=false"}, "--adr-ratify"},
 		{"provider", []string{"--oauth", "--provider", "gitlab"}, "--provider"},
 		{"provider-default-value-still-explicit", []string{"--oauth", "--provider", "github"}, "--provider"},
 		{"client-id", []string{"--oauth", "--client-id", "Iv1.device"}, "--client-id"},
@@ -1056,8 +1376,11 @@ func TestTokenLogin_OAuthRefusesDeviceFlowFlags(t *testing.T) {
 			if got != exitUsage {
 				t.Fatalf("exit=%d, want exitUsage\nstderr=%s", got, stderr.String())
 			}
-			if !strings.Contains(stderr.String(), tc.want) {
-				t.Errorf("stderr does not name %q:\n%s", tc.want, stderr.String())
+			if !strings.Contains(stderr.String(), tc.want) || !strings.Contains(stderr.String(), "--oauth") {
+				t.Errorf("expected stderr to name --oauth and %q", tc.want)
+			}
+			if stdout.Len() != 0 || strings.Contains(stderr.String(), "://") || strings.Contains(stderr.String(), secret) {
+				t.Error("flag conflict printed a URL, credential or success output")
 			}
 		})
 	}
@@ -1243,11 +1566,8 @@ func TestNewClient_TokenPrecedence(t *testing.T) {
 	}
 }
 
-// TestCheckAPIStatus_SurfacesDetailsError exercises the E39.10 / #1753
-// change: a failed mint's response body carries the underlying cause under
-// details.error (the backend's map[string]any{"error": ...}), and
-// checkAPIStatus appends it to the returned error so the operator sees WHY
-// the mint 500'd, not just "permission check failed".
+// Discovery retains the legacy #1753 details.error rendering. Mint
+// responses have their own stricter diagnostic policy.
 func TestCheckAPIStatus_SurfacesDetailsError(t *testing.T) {
 	body := `{"error":{"code":"internal_error","message":"permission check failed"},` +
 		`"details":{"error":"identity: do request: 401 Unauthorized"}}`

@@ -16,7 +16,7 @@ untenanted: the identity resolves accountless (the operator view).
 |---|---|---|---|
 | `POST /v0/tokens`, tenanted caller | `IssueForAccount` | caller's account | the minted bearer must not leave the caller's account |
 | `POST /v0/tokens`, untenanted caller | `Issue` | NULL | operator caller; unchanged |
-| `POST /v0/tokens/login` | `IssueOAuth` | NULL, by design | unauthenticated at the bearer layer, no account context; authorized by the operator-repo permission gate, so operator-class |
+| `POST /v0/tokens/login` | `IssueOAuth` or `IssueRatificationOAuth` | NULL | both device-login paths check operator-repo permission without a bearer account |
 | `fishhawkd token issue` | `Issue` | NULL, by design | operator bootstrap credential; its holder already has database access |
 | first-officer seat attach | `Issue` | NULL at the row | bearerAuth binds a seat identity to its anchor's account at auth time (`resolveFirstOfficerSeat`) |
 
@@ -32,14 +32,100 @@ untenanted: the identity resolves accountless (the operator view).
   Postgres, committed rows read back by SQL); the handler side is in
   `backend/internal/server/README.md` § "`POST /v0/tokens` mint ceiling".
 
-## sqlc asymmetry
+## Dedicated ADR credentials (#6355)
 
-`db/queries.sql.go` is sqlc output, hand-kept in step with `queries.sql`.
-`GetTokenByHash` and `CreateToken` select `account_id`; `CreateOAuthToken`,
-`GetTokenByID`, `ListTokensForSubject` and `RevokeToken` still list the
-pre-0055 columns, so `rowToToken` maps their `AccountID` to `""`. Those paths
-do not consume the account. A later `sqlc generate` adds the column to them
-too, which is harmless.
+`RatificationIssuer.IssueRatificationOAuth` accepts a verified
+`identity.ForgeUser` by value. The caller must first match the device owner
+to the independently observed permission holder and check the required
+permission. The issuer validates that observation before generating a secret.
+One `CreateOAuthToken` insert stores the hash, fully qualified subject, provider,
+`oauth` method, canonical forge authority (including any explicit port),
+positive numeric forge user ID and exactly `["adr:ratify"]`. Ordinary OAuth
+and static issuance leave both forge columns NULL, even if a custom token
+spells the reserved scope.
+
+**The `api_tokens` row is authoritative.** Appending `api_token_issued` is
+best effort. Its absence cannot invalidate a committed credential, and an
+event cannot establish current authority. Later authorization must re-read
+that exact ID, check revocation (`GetByID` includes revoked rows), method,
+sole scope and account, and match provider, subject, host and ID against the
+request and a fresh independent forge observation. The binding alone grants
+no approval. Manual ratification and the human plan gate remain unchanged.
+
+### Inventory and rotation
+
+After 0141, operators can find dedicated credentials by scope and binding
+with this read-only query. A NULL `revoked_at` means the row is active.
+
+```sql
+SELECT id, subject, provider, forge_host, forge_user_id, created_at, revoked_at
+  FROM api_tokens
+ WHERE auth_method = 'oauth'
+   AND account_id IS NULL
+   AND scopes = ARRAY['adr:ratify']::text[]
+   AND forge_host IS NOT NULL AND forge_user_id IS NOT NULL
+ ORDER BY created_at, id;
+```
+
+Keep the ID printed at opt-in login. `fishhawk token list` reads the ordinary
+credential store and omits dedicated credentials. To rotate, the owner
+revokes the reviewed ID with `DELETE /v0/tokens/{token_id}` and runs
+`fishhawk token login --provider <github|gitlab> --adr-ratify` with the
+chosen provider. A non-owner cannot revoke through the API. Removing a
+local file leaves the server token active. Preserve ordinary credentials,
+other backend entries and the other provider's file.
+
+### Rollout and rollback
+
+Before merge, the operator records the dry-run summary from
+`fishhawkd token migrate --db "$FISHHAWKD_DATABASE_URL"` without `--apply`.
+Review active unbound OAuth tokens and literal reserved scopes separately.
+On 0140 every row is unbound. This read-only inventory can flag an ID in
+both groups.
+
+```sql
+SELECT id, auth_method IS NOT DISTINCT FROM 'oauth' AS oauth,
+       'adr:ratify' = ANY(scopes) AS reserved
+  FROM api_tokens
+ WHERE revoked_at IS NULL
+   AND (auth_method = 'oauth' OR 'adr:ratify' = ANY(scopes))
+ ORDER BY id;
+```
+
+0141 adds no defaults or backfill. Immediately after migration, before
+enabling issuance, confirm this count is zero.
+
+```sql
+SELECT count(*) AS unexpected_bindings
+  FROM api_tokens
+ WHERE forge_host IS NOT NULL OR forge_user_id IS NOT NULL;
+```
+
+Scope promotion only widens eligible
+subsets of the operator defaults. Those defaults exclude `adr:ratify`, so
+neither a dedicated credential nor a custom literal scope is promoted.
+Promotion cannot create proof. Review, revoke or reissue affected custom
+tokens. Only fresh opt-in login obtains a binding. Missing inventory leaves
+impact unknown. Shipping without operator migration requires `migrated=0`
+and no unresolved impact.
+
+Quiesce issuance for rollback, revoke affected IDs and verify ordinary
+siblings still work. Keep 0141 for a binary rollback. If schema reversal
+is necessary, rehearse on a disposable database, back up and stop new
+readers and writers. From clean 0141 reverse only that migration to clean
+0140, retaining the stage clock. This permanently discards bindings.
+Reapply 0141 before restarting new readers and require fresh opt-in login.
+
+## sqlc projections
+
+Run `sqlc generate` in a disposable copy of `backend/` using the full config.
+Compare only `internal/apitoken/db/queries.sql.go` and the `ApiToken` model
+in `db/models.go`. Keep unrelated generated models out of this package's
+change. All six row-returning queries project `account_id`, `forge_host` and
+`forge_user_id`. `TestPostgres_RatificationTokenRoundTrip` checks issuance,
+authentication, lookup, listing and revocation against committed rows.
+`TestOperatorDefaultScopes_RatificationIsolation` in `cmd/fishhawkd` checks
+the shipped defaults and both migration modes.
 
 ## Inventory: OAuth-login tokens minted before the client binding (#4627)
 
@@ -61,8 +147,9 @@ SELECT id, subject, provider, scopes, created_at, last_used_at
 - Owner path: `DELETE /v0/tokens/{token_id}` as the token's subject.
 - Operator path, for a reviewed id only:
   `UPDATE api_tokens SET revoked_at = now() WHERE id = '<reviewed-id>' AND revoked_at IS NULL;`
-- The holder re-mints with `fishhawk token login` against the deployment's
-  own device client.
+- For ordinary credentials the holder re-mints with `fishhawk token login`
+  against the deployment's own device client. For a dedicated credential
+  use the opt-in login above.
 
 ## Inventory: pre-existing untenanted tokens held by tenanted members
 

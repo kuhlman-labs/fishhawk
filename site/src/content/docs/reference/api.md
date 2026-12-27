@@ -390,9 +390,9 @@ The v0 REST API exposes **213 operations** across the paths below, generated fro
 | `GET` | `/v0/onboarding/readiness` | First-run readiness for a repository |
 | `GET` | `/v0/onboarding/start` | Cell entry point for a directory-routed caller |
 | `GET` | `/v0/tokens` | List API tokens for the current user |
-| `POST` | `/v0/tokens` | Mint a new scoped API token |
+| `POST` | `/v0/tokens` | Mint a scoped child token excluding adr:ratify |
 | `GET` | `/v0/tokens/login` | OAuth token-login discovery |
-| `POST` | `/v0/tokens/login` | Mint a user-bound token from an OAuth device-flow access token |
+| `POST` | `/v0/tokens/login` | Use device login to mint an ordinary token or a separate forge-bound adr:ratify token |
 | `DELETE` | `/v0/tokens/{token_id}` | Revoke an API token |
 | `GET` | `/v0/runs` | List workflow runs |
 | `POST` | `/v0/runs` | Create a workflow run |

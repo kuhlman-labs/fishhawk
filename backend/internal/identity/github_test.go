@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -743,9 +745,7 @@ func TestGet_AuthenticatedToken(t *testing.T) {
 	}
 }
 
-// TestGet_TokenAccessorError covers the token-accessor error-wrap branch:
-// a failing accessor aborts the request with an "identity: resolve token" wrap
-// before any HTTP call.
+// A failing accessor aborts the request with a safe error before any HTTP call.
 func TestGet_TokenAccessorError(t *testing.T) {
 	f := newFakeGitHub(t)
 	f.mux.HandleFunc("/orgs/acme/members/octocat", func(http.ResponseWriter, *http.Request) {
@@ -755,8 +755,8 @@ func TestGet_TokenAccessorError(t *testing.T) {
 	p.token = func(context.Context) (string, error) { return "", errors.New("boom") }
 
 	_, err := p.ResolveMembership(context.Background(), "acme", "github:octocat")
-	if err == nil || !strings.Contains(err.Error(), "resolve token") {
-		t.Fatalf("err = %v, want an 'identity: resolve token' wrap", err)
+	if !errors.Is(err, ErrCredentialAccessor) {
+		t.Fatalf("err = %v, want ErrCredentialAccessor", err)
 	}
 }
 
@@ -929,5 +929,532 @@ func TestResolveMembership_BadRef(t *testing.T) {
 	_, err := p.ResolveMembership(context.Background(), "a/b/c", "github:octocat")
 	if err == nil {
 		t.Fatal("ResolveMembership with a 3-part ref: want error, got nil")
+	}
+}
+
+func TestForgeUserMatch(t *testing.T) {
+	want := ForgeUser{ProviderGitHub, "github:Alice_acme", "gh.example:443", 9007199254740993}
+	for name, other := range map[string]ForgeUser{
+		"same":     want,
+		"provider": {ProviderGitLab, "gitlab:Alice_acme", want.Host, want.UserID},
+		"login":    {want.Provider, "github:Bob_acme", want.Host, want.UserID},
+		"case":     {want.Provider, "github:alice_acme", want.Host, want.UserID},
+		"suffix":   {want.Provider, "github:Alice", want.Host, want.UserID},
+		"host":     {want.Provider, want.Subject, "other.example:443", want.UserID},
+		"port":     {want.Provider, want.Subject, "gh.example", want.UserID},
+		"id":       {want.Provider, want.Subject, want.Host, want.UserID - 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !other.Valid() || !other.Matches(other) {
+				t.Fatalf("valid observation rejected: %+v", other)
+			}
+			if want.Matches(other) != (name == "same") || other.Matches(want) != (name == "same") {
+				t.Fatalf("incorrect exact match for %+v", other)
+			}
+		})
+	}
+	for name, bad := range map[string]ForgeUser{
+		"unknown":       {"other", "other:Alice", want.Host, 1},
+		"provider_only": {ProviderGitLab, want.Subject, want.Host, want.UserID},
+		"unqualified":   {want.Provider, "Alice", want.Host, 1},
+		"foreign":       {want.Provider, "gitlab:Alice", want.Host, 1},
+		"empty_login":   {want.Provider, "github:", want.Host, 1},
+		"blank_login":   {want.Provider, "github: \t", want.Host, 1},
+		"empty_host":    {want.Provider, want.Subject, "", 1},
+		"host_case":     {want.Provider, want.Subject, "GH.example", 1},
+		"api_alias":     {want.Provider, want.Subject, "api.github.com", 1},
+		"path":          {want.Provider, want.Subject, "gh.example/api", 1},
+		"bad_port":      {want.Provider, want.Subject, "gh.example:0443", 1},
+		"zero":          {want.Provider, want.Subject, want.Host, 0},
+		"negative":      {want.Provider, want.Subject, want.Host, -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if bad.Valid() || bad.Matches(bad) || want.Matches(bad) || bad.Matches(want) {
+				t.Fatalf("incomplete or inconsistent evidence accepted: %+v", bad)
+			}
+		})
+	}
+}
+
+type githubRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f githubRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+const (
+	ghCheck          = `{"app":{"client_id":"test-client"}}`
+	ghOwner          = `{"login":"Alice_acme","id":9007199254740993}`
+	ghPermission     = `{"role_name":"admin","user":{"login":"Bob_org","id":9007199254740995}}`
+	ghPermissionPath = "/repos/acme/widgets/collaborators/Alice_acme/permission"
+)
+
+func ghReply(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func ghSuccess(path string) string {
+	switch {
+	case strings.HasSuffix(path, checkTokenPath):
+		return ghCheck
+	case strings.HasSuffix(path, "/user"):
+		return ghOwner
+	default:
+		return ghPermission
+	}
+}
+
+func deviceGitHub(api, oauth string, transport http.RoundTripper) *GitHubIdentityProvider {
+	p := NewGitHubIdentityProvider("test-client", nil, WithClientSecret(testClientSecret), WithBaseURLs(api, oauth)).(*GitHubIdentityProvider)
+	p.httpClient.Transport = transport
+	return p
+}
+
+func TestDeviceIdentityOrigins(t *testing.T) {
+	for _, tc := range []struct{ provider, base, host, root string }{
+		{"github", "https://API.GitHub.com/", "github.com", "https://api.github.com"},
+		{"github", "https://api.github.com:443", "api.github.com:443", "https://api.github.com:443"},
+		{"github", "https://GH.Example:8443/api/v3/", "gh.example:8443", "https://gh.example:8443/api/v3"},
+		{"github", "https://api.gh.example/v3", "api.gh.example", "https://api.gh.example/v3"},
+		{"github", "https://[::1]:443/", "[::1]:443", "https://[::1]:443"},
+		{"github", "https://tenant.ghe.com", "tenant.ghe.com", "https://tenant.ghe.com"},
+		{"gitlab", "https://api.github.com", "api.github.com", "https://api.github.com"},
+		{"gitlab", "https://Lab.Example:65535/Prefix/", "lab.example:65535", "https://lab.example:65535/Prefix"},
+	} {
+		host, root, err := IdentityEndpoint(tc.provider, tc.base)
+		if err != nil || host != tc.host || root != tc.root {
+			t.Errorf("%s %q: host=%q root=%q err=%v, want %q %q", tc.provider, tc.base, host, root, err, tc.host, tc.root)
+		}
+	}
+	for _, base := range []string{
+		"://bad", "http://gh.example", "https:///api", "https://:443", "https://user@gh.example",
+		"https://gh.example:", "https://gh.example:0", "https://gh.example:65536", "https://gh.example:0443",
+		"https://gh.example:443:443", "https://[gh.example]", "https://::1", "https://[127.0.0.1]",
+		"https://gh.example:bad", "https://gh.example?", "https://gh.example?a", "https://gh.example#",
+		"https://gh.example#frag", "https://%E2%98%83.example", "https://gh.example/a%2fb", "https://gh.example/a b", "https://gh.example/a\\b",
+		"https://gh.example//", "https://gh.example/a/../api", "https://gh.example/./api",
+		"https://api.tenant.ghe.com:888", "https://API.TENANT.GHE.COM.",
+	} {
+		want := ErrUnsafeBase
+		if strings.Contains(strings.ToLower(base), ".ghe.com") {
+			want = ErrResidency
+		}
+		if host, root, err := IdentityEndpoint(ProviderGitHub, base); err != want || host != "" || root != "" {
+			t.Errorf("unsafe %q: host=%q root=%q err=%v, want %v", base, host, root, err, want)
+		}
+	}
+	for _, tc := range []struct{ name, api, oauth string }{
+		{"http_api", "http://gh.example", "https://gh.example"},
+		{"http_oauth", "https://gh.example", "http://gh.example"},
+		{"malformed_api", "https://gh.example//", "https://gh.example"},
+		{"malformed_oauth", "https://gh.example", "https://gh.example?"},
+		{"residency", "https://api.tenant.ghe.com", "https://api.tenant.ghe.com"},
+		{"host_mismatch", "https://gh.example", "https://other.example"},
+		{"port_mismatch", "https://gh.example:443", "https://gh.example"},
+		{"default_oauth", "https://gh.example", ""},
+		{"api_as_oauth", DefaultAPIBaseURL, DefaultAPIBaseURL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls, accesses int
+			p := deviceGitHub(tc.api, tc.oauth, githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return ghReply(200, ghSuccess(r.URL.Path)), nil
+			}))
+			p.token = func(context.Context) (string, error) { accesses++; return "deployment", nil }
+			_, ownerErr := p.VerifyDeviceIdentity(t.Context(), "submitted")
+			_, _, permErr := p.PermissionIdentity(t.Context(), "acme/widgets", "github:Alice_acme")
+			var config *EndpointError
+			if !errors.As(ownerErr, &config) || !errors.As(permErr, &config) || calls != 0 || accesses != 0 {
+				t.Fatalf("unsafe roots: owner=%v permission=%v requests=%d accessor=%d", ownerErr, permErr, calls, accesses)
+			}
+		})
+	}
+	for _, leg := range []string{checkTokenPath, "/user", ghPermissionPath} {
+		for _, origin := range []string{"same", "cross"} {
+			t.Run("redirect/"+origin+leg, func(t *testing.T) {
+				var hits, redirects atomic.Int32
+				target := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					_, _ = io.WriteString(w, ghSuccess(leg))
+				})
+				other := httptest.NewTLSServer(target)
+				defer other.Close()
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/target":
+						target.ServeHTTP(w, r)
+					case leg:
+						redirects.Add(1)
+						location := "/target"
+						if origin == "cross" {
+							location = other.URL + location
+						}
+						http.Redirect(w, r, location, http.StatusTemporaryRedirect)
+					default:
+						_, _ = io.WriteString(w, ghSuccess(r.URL.Path))
+					}
+				}))
+				defer server.Close()
+				p := deviceGitHub(server.URL, server.URL, server.Client().Transport)
+				p.token = func(context.Context) (string, error) { return "deployment", nil }
+				var err error
+				switch leg {
+				case ghPermissionPath:
+					_, _, err = p.PermissionIdentity(t.Context(), "acme/widgets", "github:Alice_acme")
+					var status *ForgeStatusError
+					if !errors.As(err, &status) || status.StatusCode != http.StatusTemporaryRedirect {
+						t.Errorf("permission redirect: %v", err)
+					}
+				default:
+					_, err = p.VerifyDeviceIdentity(t.Context(), "submitted")
+					want := ErrInvalidForgeUser
+					if leg == checkTokenPath {
+						want = ErrIntrospectionRefused
+					}
+					if !errors.Is(err, want) {
+						t.Errorf("verification redirect: %v, want %v", err, want)
+					}
+				}
+				if redirects.Load() != 1 || hits.Load() != 0 {
+					t.Fatalf("redirects=%d target hits=%d", redirects.Load(), hits.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestGitHubDeviceIdentity(t *testing.T) {
+	t.Run("observations", func(t *testing.T) {
+		const root = "https://gh.example:8443/api/v3"
+		var calls []string
+		var accesses int
+		p := deviceGitHub("https://GH.Example:8443/api/v3/", "https://Gh.Example:8443/", githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+			calls = append(calls, r.Method+" "+r.URL.String())
+			if len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Private-Token") != "" {
+				t.Error("unexpected credential headers")
+			}
+			switch r.URL.Path {
+			case "/api/v3" + checkTokenPath:
+				id, secret, ok := r.BasicAuth()
+				var body map[string]string
+				if !ok || id != "test-client" || secret != testClientSecret || r.Body == nil ||
+					json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body["access_token"] != "submitted" {
+					t.Error("check-a-token needs only client Basic auth and submitted token body")
+				}
+			case "/api/v3/user":
+				if r.Header.Get("Authorization") != "Bearer submitted" {
+					t.Error("owner must use the submitted bearer")
+				}
+			case "/api/v3" + ghPermissionPath:
+				if r.Header.Get("Authorization") != "Bearer deployment" {
+					t.Error("permission must use the deployment credential")
+				}
+			}
+			return ghReply(200, ghSuccess(r.URL.Path)), nil
+		}))
+		p.token = func(context.Context) (string, error) { accesses++; return "deployment", nil }
+		want := ForgeUser{ProviderGitHub, "github:Alice_acme", "gh.example:8443", 9007199254740993}
+		owner, err := p.VerifyDeviceIdentity(t.Context(), "submitted")
+		if err != nil || owner != want || accesses != 0 {
+			t.Fatalf("owner=%+v err=%v accesses=%d", owner, err, accesses)
+		}
+		// The forge deliberately returns a different login and ID than the
+		// requested user. Substitution would hide this mismatch at mint.
+		holder, tier, err := p.PermissionIdentity(t.Context(), "acme/widgets", owner.Subject)
+		wantHolder := ForgeUser{ProviderGitHub, "github:Bob_org", want.Host, 9007199254740995}
+		if err != nil || holder != wantHolder || tier != PermissionAdmin || accesses != 1 {
+			t.Fatalf("holder=%+v tier=%s err=%v accesses=%d", holder, tier, err, accesses)
+		}
+		wantCalls := []string{"POST " + root + checkTokenPath, "GET " + root + "/user", "GET " + root + ghPermissionPath}
+		if !slices.Equal(calls, wantCalls) {
+			t.Errorf("requests=%v want %v", calls, wantCalls)
+		}
+	})
+
+	t.Run("holder/read", func(t *testing.T) {
+		p := deviceGitHub("", "", githubRoundTrip(func(*http.Request) (*http.Response, error) {
+			return ghReply(200, `{"role_name":"read","user":`+ghOwner+`}`), nil
+		}))
+		want := ForgeUser{ProviderGitHub, "github:Alice_acme", "github.com", 9007199254740993}
+		holder, tier, err := p.PermissionIdentity(t.Context(), "acme/widgets", want.Subject)
+		if err != nil || holder != want || tier != PermissionRead {
+			t.Fatalf("holder=%+v tier=%s err=%v", holder, tier, err)
+		}
+	})
+
+	t.Run("ordinary_blank", func(t *testing.T) {
+		p := deviceGitHub("", "", githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == checkTokenPath {
+				return ghReply(200, ghCheck), nil
+			}
+			return ghReply(200, `{"login":" "}`), nil
+		}))
+		if subject, err := p.VerifyAccessToken(t.Context(), "submitted"); !errors.Is(err, ErrInvalidForgeUser) || subject != "" {
+			t.Fatalf("blank ordinary login: subject=%q err=%v", subject, err)
+		}
+	})
+
+	t.Run("request_build", func(t *testing.T) {
+		// Ordinary reads don't have the strict endpoint preflight. Even here
+		// a malformed request must fail without disclosing its URL or dialing.
+		p := deviceGitHub("https://gh.example/%", "", githubRoundTrip(func(*http.Request) (*http.Response, error) {
+			t.Error("attempted malformed request")
+			return ghReply(200, ghPermission), nil
+		}))
+		if _, err := p.resolveLogin(t.Context(), "submitted"); err != ErrTransport {
+			t.Errorf("build owner request: %v", err)
+		}
+		if _, err := p.PermissionLevel(t.Context(), "acme/widgets", "github:Alice_acme"); err != ErrTransport {
+			t.Errorf("build permission request: %v", err)
+		}
+		if _, err := p.VerifyAccessToken(t.Context(), "submitted"); !errors.Is(err, ErrIntrospectionFailed) {
+			t.Errorf("build check-a-token request: %v", err)
+		}
+	})
+
+	t.Run("transport_copy", func(t *testing.T) {
+		var calls [2]int
+		transport := func(i int) githubRoundTrip {
+			return func(r *http.Request) (*http.Response, error) {
+				calls[i]++
+				if r.URL.Host != "api.github.com" {
+					t.Error("public API request did not use api.github.com")
+				}
+				return ghReply(200, ghSuccess(r.URL.Path)), nil
+			}
+		}
+		first := deviceGitHub("", "", transport(0))
+		first.httpClient.Timeout = 42 * time.Second
+		second := first.WithTransport(transport(1))
+		if first == second || first.client() == second.client() || second.client().Timeout != 42*time.Second {
+			t.Fatal("WithTransport must preserve configuration on a private client")
+		}
+		for i, p := range []*GitHubIdentityProvider{first, second} {
+			owner, err := p.VerifyDeviceIdentity(t.Context(), "submitted")
+			if err != nil || owner.Host != "github.com" || calls[i] != 2 || p.client().CheckRedirect != nil {
+				t.Fatalf("provider %d host=%s err=%v calls=%v or redirect policy changed", i, owner.Host, err, calls)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"foreign", 200, `{"app":{"client_id":"Test-client"}}`, ErrTokenClientMismatch},
+		{"absent", 200, `{"app":{}}`, ErrTokenClientMismatch},
+		{"null", 200, `{"app":{"client_id":null}}`, ErrTokenClientMismatch},
+		{"refused", 401, ghCheck, ErrIntrospectionRefused},
+		{"malformed", 200, ghCheck + "{}", ErrIntrospectionFailed},
+		{"unreadable", 200, ghCheck, ErrIntrospectionFailed},
+		{"oversized", 200, ghCheck + strings.Repeat(" ", 1<<20), ErrIntrospectionFailed},
+	} {
+		t.Run("issuer/"+tc.name, func(t *testing.T) {
+			calls := 0
+			p := deviceGitHub("", "", githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Path == checkTokenPath {
+					resp := ghReply(tc.status, tc.body)
+					if tc.name == "unreadable" {
+						resp.Body = io.NopCloser(io.MultiReader(resp.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
+					}
+					return resp, nil
+				}
+				return ghReply(200, ghSuccess(r.URL.Path)), nil
+			}))
+			got, err := p.VerifyDeviceIdentity(t.Context(), "submitted")
+			if !errors.Is(err, tc.want) || got != (ForgeUser{}) || calls != 1 {
+				t.Fatalf("owner=%+v error=%v want %v after only introspection, calls=%d", got, err, tc.want, calls)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"unavailable", 502, ghOwner, ErrInvalidForgeUser},
+		{"oversized", 200, ghOwner + strings.Repeat(" ", 1<<20), ErrInvalidForgeUser},
+		{"trailing", 200, ghOwner + " {}", ErrInvalidForgeUser},
+		{"refused", 401, ghOwner, ErrInvalidForgeUser},
+		{"limited", 403, ghOwner, ErrRateLimited},
+		{"transport", 0, "", ErrTransport},
+	} {
+		t.Run("owner/"+tc.name, func(t *testing.T) {
+			calls := 0
+			p := deviceGitHub("", "", githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Path == checkTokenPath {
+					return ghReply(200, ghCheck), nil
+				}
+				if tc.status == 0 {
+					return nil, errors.New("private-marker")
+				}
+				resp := ghReply(tc.status, tc.body)
+				resp.Header.Set("Retry-After", "private-marker")
+				return resp, nil
+			}))
+			got, err := p.VerifyDeviceIdentity(t.Context(), "submitted")
+			if !errors.Is(err, tc.want) || strings.Contains(err.Error(), "private-marker") || got != (ForgeUser{}) || calls != 2 {
+				t.Fatalf("owner=%+v err=%v calls=%d want %v after owner read", got, err, calls, tc.want)
+			}
+		})
+	}
+
+	t.Run("preflight", func(t *testing.T) {
+		calls := 0
+		p := deviceGitHub("", "", githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return ghReply(200, ghSuccess(r.URL.Path)), nil
+		}))
+		for _, subject := range []string{"gitlab:Alice_acme", "Alice_acme", "github: "} {
+			_, _, err := p.PermissionIdentity(t.Context(), "acme/widgets", subject)
+			if !errors.Is(err, ErrInvalidForgeUser) || calls != 0 {
+				t.Errorf("subject=%q err=%v calls=%d", subject, err, calls)
+			}
+		}
+		if _, err := p.VerifyDeviceIdentity(t.Context(), ""); !errors.Is(err, ErrInvalidForgeUser) || calls != 0 {
+			t.Errorf("empty bearer: err=%v calls=%d", err, calls)
+		}
+		for _, credentials := range [][2]string{{"", testClientSecret}, {"test-client", ""}} {
+			p.clientID, p.clientSecret = credentials[0], credentials[1]
+			if _, err := p.VerifyDeviceIdentity(t.Context(), "submitted"); !errors.Is(err, ErrClientCredentialUnconfigured) || calls != 0 {
+				t.Errorf("missing credential: err=%v calls=%d", err, calls)
+			}
+		}
+	})
+
+	for name, body := range map[string]string{
+		"missing_id":       `{"login":"Alice"}`,
+		"null_id":          `{"login":"Alice","id":null}`,
+		"string_id":        `{"login":"Alice","id":"123"}`,
+		"fraction":         `{"login":"Alice","id":1.5}`,
+		"overflow":         `{"login":"Alice","id":9223372036854775808}`,
+		"zero":             `{"login":"Alice","id":0}`,
+		"negative":         `{"login":"Alice","id":-1}`,
+		"missing_login":    `{"id":1}`,
+		"null_login":       `{"login":null,"id":1}`,
+		"empty_login":      `{"login":"","id":1}`,
+		"blank_login":      `{"login":" ","id":1}`,
+		"wrong_login_type": `{"login":true,"id":1}`,
+		"null_user":        `null`,
+		"malformed":        `{`,
+	} {
+		for _, leg := range []string{"owner", "holder"} {
+			t.Run(leg+"/"+name, func(t *testing.T) {
+				calls := 0
+				p := deviceGitHub("", "", githubRoundTrip(func(r *http.Request) (*http.Response, error) {
+					calls++
+					switch r.URL.Path {
+					case "/user":
+						return ghReply(200, body), nil
+					case ghPermissionPath:
+						return ghReply(200, `{"role_name":"admin","user":`+body+`}`), nil
+					default:
+						return ghReply(200, ghCheck), nil
+					}
+				}))
+				want, wantCalls := ErrInvalidForgeUser, 2
+				var got ForgeUser
+				var err error
+				tier := PermissionNone
+				if leg == "owner" {
+					got, err = p.VerifyDeviceIdentity(t.Context(), "submitted")
+				} else {
+					wantCalls = 1
+					if name == "malformed" {
+						want = ErrInvalidPermissionResponse
+					}
+					got, tier, err = p.PermissionIdentity(t.Context(), "acme/widgets", "github:Alice_acme")
+				}
+				if got != (ForgeUser{}) || tier != PermissionNone || !errors.Is(err, want) || calls != wantCalls {
+					t.Fatalf("user=%+v tier=%s err=%v calls=%d, want %v after %d calls", got, tier, err, calls, want, wantCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestGitHubPermissionFailureClass(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"limited403", 403, ghPermission, ErrRateLimited},
+		{"limited429", 429, ghPermission, ErrRateLimited},
+		{"unauthorized", 401, "private-marker", nil},
+		{"unavailable", 502, ghPermission, nil},
+		{"oversized", 200, ghPermission + strings.Repeat(" ", 1<<20), ErrInvalidPermissionResponse},
+		{"trailing", 200, ghPermission + " {}", ErrInvalidPermissionResponse},
+		{"no_access", 200, `{"permission":"none","role_name":""}`, nil},
+		{"inconsistent_role", 200, `{"permission":"write","role_name":"","user":` + ghOwner + `}`, ErrInvalidPermissionResponse},
+		{"transport", 0, "", ErrTransport},
+		{"accessor", 200, ghPermission, ErrCredentialAccessor},
+		{"invalid", 200, "private-marker", ErrInvalidPermissionResponse},
+		{"missing_role", 200, `{"user":` + ghOwner + `}`, ErrInvalidPermissionResponse},
+		{"blank_role", 200, `{"role_name":" "}`, ErrInvalidPermissionResponse},
+		{"wrong_role_type", 200, `{"role_name":42}`, ErrInvalidPermissionResponse},
+		{"missing_holder", 200, `{"role_name":"write"}`, ErrInvalidForgeUser},
+		{"not_found", 404, ghPermission, ErrInvalidForgeUser},
+	} {
+		for _, mode := range []string{"ordinary", "strict"} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				calls := 0
+				p := deviceGitHub("", "", githubRoundTrip(func(*http.Request) (*http.Response, error) {
+					calls++
+					if tc.status == 0 {
+						return nil, errors.New("private-marker")
+					}
+					resp := ghReply(tc.status, tc.body)
+					switch tc.status {
+					case 403:
+						resp.Header.Set("X-RateLimit-Remaining", "0")
+						resp.Header.Set("X-RateLimit-Reset", "private-marker")
+					case 429:
+						resp.Header.Set("Retry-After", "private-marker")
+					}
+					return resp, nil
+				}))
+				wantCalls := 1
+				if tc.name == "accessor" {
+					wantCalls = 0
+					p.token = func(context.Context) (string, error) { return "", errors.New("private-marker") }
+				}
+				want, wantTier := tc.want, PermissionNone
+				var holder ForgeUser
+				var tier Permission
+				var err error
+				if mode == "strict" {
+					holder, tier, err = p.PermissionIdentity(t.Context(), "acme/widgets", "github:Alice_acme")
+				} else {
+					tier, err = p.PermissionLevel(t.Context(), "acme/widgets", "github:Alice_acme")
+					switch tc.name {
+					case "not_found", "missing_holder", "blank_role", "missing_role", "inconsistent_role":
+						want = nil
+						if tc.name == "missing_holder" {
+							wantTier = PermissionWrite
+						}
+					}
+				}
+				if calls != wantCalls || holder != (ForgeUser{}) || tier != wantTier {
+					t.Errorf("calls=%d holder=%+v tier=%s, want %d calls and tier=%s", calls, holder, tier, wantCalls, wantTier)
+				}
+				if err != nil && strings.Contains(err.Error(), "private-marker") {
+					t.Fatal("permission error exposed upstream detail")
+				}
+				if tc.want == nil && tc.status != 200 {
+					var refused *ForgeStatusError
+					if !errors.As(err, &refused) || refused.StatusCode != tc.status {
+						t.Errorf("got %v, want typed refusal %d", err, tc.status)
+					}
+				} else if !errors.Is(err, want) {
+					t.Errorf("got %v, want %v", err, want)
+				}
+			})
+		}
 	}
 }

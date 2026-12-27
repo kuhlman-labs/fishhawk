@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/tokenmigrate"
 )
 
 // TestOperatorDefaultScopes_IncludesWriteDeploy pins #1390: the deploy gate
@@ -167,5 +170,65 @@ func TestRunTokenIssue_RefusesBadDispatcherBeforeDB(t *testing.T) {
 		"--scopes", "read:runs,write:approvals"}, &logSink)
 	if code != exitUsage || !strings.Contains(logSink.String(), "write:approvals") {
 		t.Fatalf("exit = %d, log = %q; want usage exit naming write:approvals", code, logSink.String())
+	}
+}
+
+// Promotion must neither create a ratification credential nor widen one.
+// Seed the three rows independently of the issuers and the shipped defaults.
+func TestOperatorDefaultScopes_RatificationIsolation(t *testing.T) {
+	wantDefaults := []string{
+		"read:runs", "read:audit", "write:runs", "write:approvals", "write:stages",
+		"write:deploy", "write:campaigns", "read:audit-export",
+	}
+	if !slices.Equal(operatorDefaultScopes, wantDefaults) {
+		t.Errorf("operator defaults = %v, want %v. Review backend/internal/apitoken/README.md and backend/internal/server/docs/auth.md", operatorDefaultScopes, wantDefaults)
+	}
+
+	ctx := t.Context()
+	pool := pgtest.NewPool(t)
+	_, err := pool.Exec(ctx, `INSERT INTO api_tokens
+		(id, subject, token_hash, scopes, auth_method, provider, forge_host, forge_user_id) VALUES
+		(gen_random_uuid(), 'github:legacy', 'legacy', '{read:runs}', NULL, NULL, NULL, NULL),
+		(gen_random_uuid(), 'github:custom', 'custom', '{adr:ratify}', 'static', NULL, NULL, NULL),
+		(gen_random_uuid(), 'github:bound', 'bound', '{adr:ratify}', 'oauth', 'github', 'github.com', 9007199254740993)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dryRun := range []bool{true, false} {
+		got, err := tokenmigrate.MigrateScopes(ctx, pool, operatorDefaultScopes, dryRun, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := (tokenmigrate.Summary{Scanned: 3, Migrated: 1, Skipped: 2}); got != want {
+			t.Errorf("dryRun=%t summary = %+v, want %+v", dryRun, got, want)
+		}
+		legacy := []string{"read:runs"}
+		if !dryRun {
+			legacy = wantDefaults
+		}
+		for subject, want := range map[string][]string{
+			"github:legacy": legacy,
+			"github:custom": {"adr:ratify"},
+			"github:bound":  {"adr:ratify"},
+		} {
+			var scopes []string
+			var host *string
+			var id *int64
+			err := pool.QueryRow(ctx, `SELECT scopes, forge_host, forge_user_id FROM api_tokens WHERE subject = $1`, subject).
+				Scan(&scopes, &host, &id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(scopes, want) {
+				t.Errorf("dryRun=%t %s scopes = %v, want %v", dryRun, subject, scopes, want)
+			}
+			if subject == "github:bound" {
+				if host == nil || *host != "github.com" || id == nil || *id != 9007199254740993 {
+					t.Errorf("dryRun=%t dedicated binding changed", dryRun)
+				}
+			} else if host != nil || id != nil {
+				t.Errorf("dryRun=%t %s acquired a binding", dryRun, subject)
+			}
+		}
 	}
 }
