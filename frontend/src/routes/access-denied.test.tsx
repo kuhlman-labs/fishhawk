@@ -26,49 +26,39 @@ function renderPage(query = '', signOut = vi.fn(async () => {})) {
 }
 
 describe('AccessDenied', () => {
-  it('explains the denial and names the remedy with no reason parameter', () => {
+  const SETUP = /This is a setup problem/;
+  const NOT_ADMITTED = /No workspace here includes your account/;
+
+  it('says what is wrong and who can fix it, with no reason given', () => {
     renderPage();
-    expect(screen.getByRole('heading', { name: /access denied/i })).toBeInTheDocument();
-    expect(screen.getByText(/isn't a member of any workspace/i)).toBeInTheDocument();
-    expect(screen.getByText(/ask a workspace admin to invite you/i)).toBeInTheDocument();
-    expect(screen.queryByText(/no membership resolver wired/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: "You don't have access" })).toBeInTheDocument();
+    expect(screen.getByText(/isn't a member of any workspace/)).toBeInTheDocument();
+    expect(screen.getByText(/Ask a workspace admin to invite you/)).toBeInTheDocument();
+    expect(screen.queryByText(SETUP)).toBeNull();
   });
 
-  it('names the no_admitting_account branch and its two remedies', () => {
+  it('names both ways in when no workspace includes the account', () => {
     renderPage('?reason=no_admitting_account');
-    expect(
-      screen.getByText(/no workspace account on this deployment admits your login/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY/)).toBeInTheDocument();
-    expect(screen.getByText(/ask an existing workspace admin to invite you/i)).toBeInTheDocument();
-    expect(screen.queryByText(/no membership resolver wired/i)).not.toBeInTheDocument();
+    expect(screen.getByText(NOT_ADMITTED)).toBeInTheDocument();
+    expect(screen.getByText(/Ask a workspace admin to invite you/)).toHaveTextContent(
+      'FISHHAWKD_SINGLE_TENANT_ACCOUNT_KEY',
+    );
+    expect(screen.queryByText(SETUP)).toBeNull();
   });
 
-  it('names the no_membership_resolver branch as a deployment fault', () => {
+  it('says when the server, not the account, is the problem', () => {
     renderPage('?reason=no_membership_resolver');
-    expect(
-      screen.getByText(/no membership resolver wired on this deployment/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/deployment-configuration fault/i)).toBeInTheDocument();
-    expect(
-      screen.queryByText(/no workspace account on this deployment admits your login/i),
-    ).not.toBeInTheDocument();
+    expect(screen.getByText(SETUP)).toBeInTheDocument();
+    expect(screen.queryByText(NOT_ADMITTED)).toBeNull();
   });
 
-  // The closed allow-list: an unrecognized code renders the generic body and
-  // the raw parameter appears nowhere on the page. Deleting parseReason (so
-  // the raw value indexes EXPLANATION) reddens this — the lookup yields
-  // undefined and the render throws.
-  it('falls back to the generic body for an unrecognized reason and never echoes it', () => {
-    renderPage('?reason=totally-not-a-branch-code');
+  it.each(['totally-not-a-branch-code', 'constructor'])('never shows the reason %s', (reason) => {
+    renderPage(`?reason=${reason}`);
     expect(screen.getByText(/isn't a member of any workspace/i)).toBeInTheDocument();
-    expect(screen.queryByText(/totally-not-a-branch-code/)).not.toBeInTheDocument();
-    expect(document.body.textContent).not.toContain('totally-not-a-branch-code');
+    expect(document.body.textContent).not.toContain(reason);
   });
 
-  // The login is deliberately NOT rendered here: this page cannot verify it
-  // (see the component comment). A crafted URL must not produce a
-  // "you signed in as X" claim on the deployment's own denial page.
+  // Anyone can write a query, so a name from it could be false.
   it('never renders a login carried on the query', () => {
     renderPage('?reason=no_admitting_account&login=attacker-chosen&provider=github');
     expect(document.body.textContent).not.toContain('attacker-chosen');

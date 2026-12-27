@@ -1,27 +1,21 @@
 import { decodeAcceptanceArtifact, type AcceptanceArtifactBody } from '@/api/acceptance';
 import { api } from '@/api/client';
 import type { Artifact, AuditEntry, GateView, PaginatedList, Run, Stage } from '@/api/types';
-import { useAsync, type AsyncState } from '@/api/use-async';
 import {
   MERGE_CATEGORIES,
   REVIEW_CATEGORIES,
-  TRANSITION_CATEGORIES,
   decodePolicyDiff,
   decodeReviewVerdicts,
   derivePlan,
   deriveAcceptanceRows,
   deriveApprovals,
-  deriveGateTimeline,
   deriveMerge,
   deriveScopeDivergence,
-  evidenceRefFor,
   joinConcernLifecycle,
   latestAcceptanceOutcome,
   type AcceptanceOutcome,
   type AcceptanceRow,
   type ApprovalRow,
-  type EvidenceRef,
-  type GateTimeline,
   type JoinedVerdict,
   type MergeModel,
   type PlanModel,
@@ -49,7 +43,7 @@ export type NarrativeClient = Pick<
 >;
 
 export type NarrativeSectionId =
-  'plan' | 'verdicts' | 'diff' | 'acceptance' | 'approvals' | 'merge' | 'timeline';
+  'plan' | 'verdicts' | 'diff' | 'acceptance' | 'approvals' | 'merge';
 
 export type DegradeKind =
   /** The read itself rejected (network, 4xx/5xx, unconfigured). */
@@ -83,14 +77,17 @@ export interface AcceptanceModel {
   /** The newest recorded outcome, or null when acceptance has not recorded one. */
   outcome: AcceptanceOutcome | null;
   /**
+   * Set when `outcome` is from an earlier round: the checks are running again,
+   * or they ran again and no result arrived.
+   */
+  earlier?: 'running_again' | 'no_new_result';
+  /**
    * One row per plan criterion (pending when unrecorded), or null when the
    * per-criterion evidence could not be read — the outcome's verdict and
    * tallies still render from the audit payload in that case.
    */
   rows: AcceptanceRow[] | null;
   body: AcceptanceArtifactBody | null;
-  /** The acceptance artifact backing the rows, when it was read. */
-  artifact: EvidenceRef | null;
 }
 
 export interface MergeSectionModel {
@@ -120,10 +117,9 @@ export interface RunNarrativeSections {
 
 export interface RunNarrative {
   run: Run;
-  /** The run's stages, or [] when the stages read failed (see the timeline section's note). */
-  stages: Stage[];
+  /** The run's stages, or null when they couldn't be read. */
+  stages: Stage[] | null;
   sections: RunNarrativeSections;
-  timeline: SectionState<GateTimeline>;
   /** Every section's notes, flattened, in section order. */
   degraded: DegradeNote[];
 }
@@ -134,12 +130,54 @@ export const NARRATIVE_AUDIT_CATEGORIES: readonly string[] = [
     ...REVIEW_CATEGORIES,
     'policy_evaluated',
     ...MERGE_CATEGORIES,
-    // The full classifyTransition set (approval condition 3): gate AND
-    // auto-advance categories, including run_auto_driven and
-    // approval_predicate_rejected, so every classified transition is reachable.
-    ...TRANSITION_CATEGORIES,
+    'approval_submitted',
+    'acceptance_outcome_recorded',
+    'acceptance_verdict_unshipped',
   ]),
 ];
+
+// Old entries don't name their step.
+const BUILT_BY = new Set<unknown>(['implement', undefined]);
+
+const ENDED = new Set<string>(['succeeded', 'failed', 'cancelled', 'superseded']);
+
+/**
+ * The outcome that speaks for the run. Each acceptance stage counts by its
+ * newest outcome, and a failure in one is never hidden by a pass in another.
+ */
+function decidingOutcome(
+  entries: readonly AuditEntry[],
+  stages: readonly Stage[] | null,
+): AcceptanceOutcome | null {
+  const dropped = new Set(
+    stages?.filter((s) => s.state === 'superseded' || s.state === 'cancelled').map((s) => s.id),
+  );
+  const byStage = new Map<string | null, AuditEntry[]>();
+  for (const e of entries) {
+    const id = e.stage_id ?? null;
+    byStage.set(id, [...(byStage.get(id) ?? []), e]);
+  }
+  const newest = [...byStage]
+    .filter(([id]) => byStage.size === 1 || id === null || !dropped.has(id))
+    .map(([, group]) => latestAcceptanceOutcome(group))
+    .filter((o) => o !== null)
+    .sort((a, b) => b.sequence - a.sequence);
+  return newest.find((o) => o.verdict === 'failed') ?? newest.at(0) ?? null;
+}
+
+/** Whether `outcome` is from before the round that is running or ran last. */
+function earlierRound(
+  outcome: AcceptanceOutcome,
+  stages: readonly Stage[] | null,
+  unshipped: readonly AuditEntry[],
+): AcceptanceModel['earlier'] {
+  const stage = stages?.find((s) => s.id === outcome.stageId);
+  if (stage && !ENDED.has(stage.state)) return 'running_again';
+  const missing = unshipped.some(
+    (e) => e.sequence > outcome.sequence && (!e.stage_id || e.stage_id === outcome.stageId),
+  );
+  return missing || stage?.state === 'failed' ? 'no_new_result' : undefined;
+}
 
 /** listRunAudit's server cap. */
 export const AUDIT_PAGE_LIMIT = 500;
@@ -227,7 +265,6 @@ export async function loadRunNarrative(
     acceptance: [],
     approvals: [],
     merge: [],
-    timeline: [],
   };
   const note = (section: NarrativeSectionId, kind: DegradeKind, read: string, message: string) => {
     notes[section].push({ section, kind, read, message });
@@ -263,10 +300,10 @@ export async function loadRunNarrative(
 
   // Phase 2: the two artifact reads that depend on phase-1 results.
   const acceptanceEntries = entriesFor('acceptance_outcome_recorded', ['acceptance']);
-  const outcome = acceptanceEntries ? latestAcceptanceOutcome(acceptanceEntries) : null;
+  const outcome = acceptanceEntries ? decidingOutcome(acceptanceEntries, stages) : null;
   const [planR, acceptanceArtifactR] = await Promise.allSettled([
     stages ? readPlanArtifact(client, stages) : Promise.reject(new Error('run stages unavailable')),
-    outcome ? client.getArtifact(outcome.artifactId) : Promise.resolve(null),
+    outcome?.artifactId ? client.getArtifact(outcome.artifactId) : Promise.resolve(null),
   ]);
 
   // --- plan -------------------------------------------------------------
@@ -276,7 +313,7 @@ export async function loadRunNarrative(
   } else if (planR.value.artifact === null) {
     note('plan', 'absent', 'plan artifact', `no plan artifact (${planR.value.absent})`);
   } else {
-    plan = derivePlan(planR.value.artifact, runId);
+    plan = derivePlan(planR.value.artifact);
     if (plan === null) {
       note(
         'plan',
@@ -338,7 +375,10 @@ export async function loadRunNarrative(
   // --- diff summary -----------------------------------------------------
   let policyPayload: unknown = undefined;
   {
-    if (plan === null) note('diff', 'absent', 'plan artifact', 'declared scope unavailable');
+    const planGap = notes.plan.find((n) => n.read === 'plan artifact');
+    if (plan === null) {
+      note('diff', planGap?.kind ?? 'absent', 'plan artifact', 'declared scope unavailable');
+    }
     const policyEntries = entriesFor('policy_evaluated', ['diff']);
     if (policyEntries === null) {
       note(
@@ -348,17 +388,20 @@ export async function loadRunNarrative(
         `staged scope unavailable: ${failedRead('policy_evaluated')}`,
       );
     } else {
-      const newest = [...policyEntries]
+      // An older check is about an older change, so it can't stand in for the newest.
+      // Every step's upload is checked, but only building changes files.
+      const newest = policyEntries
+        .filter((e) => BUILT_BY.has((e.payload as { stage_type?: unknown } | null)?.stage_type))
         .sort((a, b) => b.sequence - a.sequence)
-        .find((e) => decodePolicyDiff(e.payload) !== null);
-      if (newest) {
+        .at(0);
+      if (newest && decodePolicyDiff(newest.payload) !== null) {
         policyPayload = newest.payload;
-      } else if (policyEntries.length > 0) {
+      } else if (newest) {
         note(
           'diff',
           'unreadable',
           'audit:policy_evaluated',
-          'staged scope unreadable: no policy_evaluated diff could be decoded',
+          'staged scope unreadable: the newest policy_evaluated entry has no diff',
         );
       } else {
         note('diff', 'absent', 'audit:policy_evaluated', 'staged scope not yet evaluated');
@@ -377,6 +420,15 @@ export async function loadRunNarrative(
       `acceptance outcome unavailable: ${failedRead('acceptance_outcome_recorded')}`,
     );
   } else {
+    const unshipped = entriesFor('acceptance_verdict_unshipped', ['acceptance']);
+    if (unshipped === null) {
+      note(
+        'acceptance',
+        'read_failed',
+        'audit:acceptance_verdict_unshipped',
+        `newer acceptance rounds unavailable: ${failedRead('acceptance_verdict_unshipped')}`,
+      );
+    }
     const planCriteria = plan ? plan.acceptanceCriteria : [];
     if (plan === null) {
       note(
@@ -391,8 +443,9 @@ export async function loadRunNarrative(
         outcome: null,
         rows: deriveAcceptanceRows(planCriteria, null),
         body: null,
-        artifact: null,
       };
+    } else if (outcome.artifactId === undefined) {
+      acceptance = { outcome, rows: [], body: null };
     } else if (acceptanceArtifactR.status === 'rejected') {
       note(
         'acceptance',
@@ -400,7 +453,7 @@ export async function loadRunNarrative(
         'acceptance artifact',
         `per-criterion evidence unavailable: ${errorText(acceptanceArtifactR.reason)}`,
       );
-      acceptance = { outcome, rows: null, body: null, artifact: null };
+      acceptance = { outcome, rows: null, body: null };
     } else {
       const artifact = acceptanceArtifactR.value as Artifact | null;
       const body = artifact ? decodeAcceptanceArtifact(artifact.content) : null;
@@ -415,16 +468,29 @@ export async function loadRunNarrative(
           outcome,
           rows: null,
           body: null,
-          artifact: artifact ? evidenceRefFor(artifact, runId) : null,
         };
       } else {
         acceptance = {
           outcome,
           rows: deriveAcceptanceRows(planCriteria, body),
           body,
-          artifact: evidenceRefFor(artifact, runId),
         };
       }
+    }
+    if (outcome) acceptance.earlier = earlierRound(outcome, stages, unshipped ?? []);
+    if (
+      acceptanceEntries.some(
+        (e) =>
+          e.sequence > (outcome?.sequence ?? -1) &&
+          (e.stage_id ?? null) === (outcome?.stageId ?? null),
+      )
+    ) {
+      note(
+        'acceptance',
+        'unreadable',
+        'audit:acceptance_outcome_recorded',
+        'the newest acceptance outcome could not be decoded',
+      );
     }
   }
 
@@ -463,33 +529,6 @@ export async function loadRunNarrative(
     if (readable > 0) merge = { merge: deriveMerge(mergeEntries), unavailable };
   }
 
-  // --- gate timeline ----------------------------------------------------
-  let timeline: GateTimeline | null = null;
-  if (stages === null) {
-    note(
-      'timeline',
-      'read_failed',
-      'listRunStages',
-      `stages unavailable: ${stagesR.status === 'rejected' ? errorText(stagesR.reason) : 'read failed'}`,
-    );
-  } else {
-    const transitionEntries: AuditEntry[] = [];
-    for (const c of TRANSITION_CATEGORIES) {
-      const es = entriesFor(c, ['timeline']);
-      if (es === null) {
-        note(
-          'timeline',
-          'read_failed',
-          `audit:${c}`,
-          `${c} transitions unavailable: ${failedRead(c)}`,
-        );
-      } else {
-        transitionEntries.push(...es);
-      }
-    }
-    timeline = deriveGateTimeline(stages, transitionEntries);
-  }
-
   const sections: RunNarrativeSections = {
     plan: { model: plan, notes: notes.plan },
     verdicts: { model: verdicts, notes: notes.verdicts },
@@ -500,43 +539,8 @@ export async function loadRunNarrative(
   };
   return {
     run,
-    stages: stages ?? [],
+    stages,
     sections,
-    timeline: { model: timeline, notes: notes.timeline },
     degraded: (Object.keys(notes) as NarrativeSectionId[]).flatMap((s) => notes[s]),
   };
-}
-
-/** Load the narrative for `runId`; refetches when the id changes. */
-export function useRunNarrative(runId: string): AsyncState<RunNarrative> {
-  return useAsync(() => loadRunNarrative(runId), [runId]);
-}
-
-/**
- * Resolve the single audit entry at `sequence` INDEPENDENTLY of list
- * pagination (approval condition 1): `since_sequence = sequence - 1` with
- * `limit = 1` returns the first entry strictly after N-1. The returned entry
- * is accepted only when its sequence IS N — the next entry after a gap is
- * not the one the link named — so a missing sequence resolves to null (the
- * render's "entry not found" state).
- */
-export async function loadAuditEntry(
-  runId: string,
-  sequence: number,
-  client: Pick<NarrativeClient, 'listRunAudit'> = api,
-): Promise<AuditEntry | null> {
-  const res = await client.listRunAudit(runId, { sinceSequence: sequence - 1, limit: 1 });
-  const entry = res.items[0];
-  return entry && entry.sequence === sequence ? entry : null;
-}
-
-/** Hook form of loadAuditEntry; `sequence === null` resolves to null without a read. */
-export function useAuditEntry(
-  runId: string,
-  sequence: number | null,
-): AsyncState<AuditEntry | null> {
-  return useAsync(
-    () => (sequence === null ? Promise.resolve(null) : loadAuditEntry(runId, sequence)),
-    [runId, sequence],
-  );
 }

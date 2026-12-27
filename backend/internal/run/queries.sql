@@ -67,6 +67,25 @@ SELECT * FROM runs
  ORDER BY created_at DESC, id DESC
  LIMIT sqlc.arg('lim') OFFSET sqlc.arg('off');
 
+-- name: ListRunsOldestFirst :many
+-- ListRuns with the order reversed (#6518): created_at ASC, id ASC, so a
+-- LIMIT keeps the OLDEST matching runs. The filter arms and parameters must
+-- stay identical to ListRuns; run/postgres.go converts one params struct to
+-- the other, so a drifted arm fails to compile.
+SELECT * FROM runs
+ WHERE (sqlc.arg('repo')::text = '' OR repo = sqlc.arg('repo'))
+   AND (sqlc.arg('workflow_id')::text = '' OR workflow_id = sqlc.arg('workflow_id'))
+   AND (sqlc.arg('state')::text = '' OR state = sqlc.arg('state'))
+   AND (sqlc.narg('pull_request_url')::text IS NULL OR pull_request_url = sqlc.narg('pull_request_url'))
+   AND (sqlc.narg('trigger_ref')::text IS NULL OR trigger_ref = sqlc.narg('trigger_ref'))
+   AND (sqlc.narg('runner_kind')::text IS NULL OR runner_kind = sqlc.narg('runner_kind'))
+   AND (sqlc.narg('decomposed_from')::uuid IS NULL OR decomposed_from = sqlc.narg('decomposed_from'))
+   AND (sqlc.narg('parent_run_id')::uuid IS NULL OR parent_run_id = sqlc.narg('parent_run_id'))
+   AND (sqlc.narg('account_id')::uuid IS NULL OR account_id = sqlc.narg('account_id') OR account_id IS NULL)
+   AND (NOT sqlc.arg('non_terminal')::boolean OR state NOT IN ('succeeded', 'failed', 'cancelled'))
+ ORDER BY created_at ASC, id ASC
+ LIMIT sqlc.arg('lim') OFFSET sqlc.arg('off');
+
 -- name: LockRunForUpdate :one
 SELECT * FROM runs WHERE id = $1 FOR UPDATE;
 
@@ -364,3 +383,111 @@ SELECT progress FROM stages WHERE id = $1;
 -- so the run-stages list handler pays one query rather than N. id + progress
 -- only — no SELECT * expansion.
 SELECT id, progress FROM stages WHERE run_id = $1;
+
+-- name: ListWorkRuns :many
+-- The unfinished pieces of work behind GET /v0/work (E40.22 / #6522), oldest
+-- first and one row each: README.md, "Work list reads". Every rule is applied
+-- BEFORE the LIMIT, so a bite drops the newest work, never the oldest.
+--
+-- A run is listed when it is not terminal, or it failed inside the window, or
+-- it succeeded inside the window with a pull request that is neither merged
+-- nor closed. "Inside the window" compares settled_after with the newest stage
+-- end, not with updated_at, which any later write or migration bumps.
+--
+-- A merged run is finished unless a deploy stage is still open. A
+-- decomposition child is never listed. A run with a newer attempt (a run made
+-- from it, or a later run on the same repo and trigger_ref) is not listed, but
+-- only once it is itself terminal: an open run is never hidden, whatever came
+-- after it. A succeeded run is replaced only by an attempt that is open,
+-- succeeded or recent, so a cancelled one does not hide its open pull request.
+--
+-- The columns are listed, not SELECT *: workflow_spec and the issue body are
+-- large and unused here.
+WITH work AS (
+  SELECT r.id, r.repo, r.trigger_ref, r.parent_run_id, r.state, r.created_at,
+         r.state NOT IN ('succeeded', 'failed', 'cancelled') AS is_open,
+         r.state IN ('succeeded', 'failed')
+           AND COALESCE((SELECT max(s.ended_at) FROM stages s WHERE s.run_id = r.id), r.updated_at)
+               >= sqlc.arg('settled_after')::timestamptz AS is_recent
+    FROM runs r
+   WHERE r.decomposed_from IS NULL
+     AND (sqlc.narg('account_id')::uuid IS NULL OR r.account_id = sqlc.narg('account_id') OR r.account_id IS NULL)
+)
+SELECT r.id, r.repo, r.trigger_ref, r.state, r.pull_request_url, r.runner_kind,
+       r.auto_dispatch, r.account_id, r.created_at,
+       COALESCE(r.issue_context->>'title', '')::text AS issue_title,
+       EXISTS (SELECT 1 FROM audit_entries a
+                WHERE a.run_id = r.id AND a.category = ANY(sqlc.arg('merge_categories')::text[])) AS merged
+  FROM work w
+  JOIN runs r ON r.id = w.id
+ WHERE (w.is_open
+        OR (w.is_recent
+            AND (w.state = 'failed'
+                 OR (COALESCE(r.pull_request_url, '') <> ''
+                     AND NOT EXISTS (SELECT 1 FROM audit_entries a
+                                      WHERE a.run_id = r.id
+                                        AND a.category = sqlc.arg('closed_category')::text)))))
+   AND (NOT EXISTS (SELECT 1 FROM audit_entries a
+                     WHERE a.run_id = r.id AND a.category = ANY(sqlc.arg('merge_categories')::text[]))
+        OR EXISTS (SELECT 1 FROM stages s
+                    WHERE s.run_id = r.id AND s.stage_type = 'deploy'
+                      AND s.state NOT IN ('succeeded', 'cancelled', 'superseded')))
+   -- Two anti-joins, not one with an OR, so each can hash.
+   AND NOT EXISTS (
+     SELECT 1 FROM work n
+      WHERE n.parent_run_id = w.id AND n.repo = w.repo AND n.created_at > w.created_at
+        AND NOT w.is_open
+        AND (w.state = 'failed' OR n.is_open OR n.state = 'succeeded' OR n.is_recent))
+   AND NOT EXISTS (
+     SELECT 1 FROM work n
+      WHERE n.trigger_ref = w.trigger_ref AND n.trigger_ref <> ''
+        AND n.repo = w.repo AND n.created_at > w.created_at
+        AND NOT w.is_open
+        AND (w.state = 'failed' OR n.is_open OR n.state = 'succeeded' OR n.is_recent))
+ ORDER BY r.created_at ASC, r.id ASC
+ LIMIT sqlc.arg('lim');
+
+-- name: ListWorkChildren :many
+-- Every decomposition child of the given parents in one read (E40.22 / #6522).
+SELECT r.id, r.decomposed_from, r.slice_index, r.repo, r.trigger_ref, r.state,
+       r.runner_kind, r.auto_dispatch, r.account_id, r.created_at
+  FROM runs r
+ WHERE r.decomposed_from = ANY(sqlc.arg('parent_ids')::uuid[])
+   AND (sqlc.narg('account_id')::uuid IS NULL OR r.account_id = sqlc.narg('account_id') OR r.account_id IS NULL)
+ ORDER BY r.created_at ASC, r.id ASC;
+
+-- name: ListWorkStages :many
+-- Every stage of the given runs in one read, with its last heartbeat payload
+-- (E40.22 / #6522).
+SELECT id, run_id, sequence, stage_type, state, started_at, ended_at,
+       dispatched_at, updated_at, state_entered_at, progress
+  FROM stages
+ WHERE run_id = ANY(sqlc.arg('run_ids')::uuid[])
+ ORDER BY run_id ASC, sequence ASC, id ASC;
+
+-- name: ListShippedWork :many
+-- The merge-evidence rows of the runs that gained one since `since`, newest
+-- merge first (E40.22 / #6522). The LIMIT counts runs, and every evidence row
+-- of a kept run is returned, so the caller can take the EARLIEST merge time:
+-- a repeated observation never makes an old merge look new.
+WITH recent AS (
+  SELECT a.run_id, max(a.ts)::timestamptz AS newest
+    FROM audit_entries a
+    JOIN runs r ON r.id = a.run_id
+   WHERE a.category = ANY(sqlc.arg('merge_categories')::text[])
+     AND a.ts >= sqlc.arg('since')::timestamptz
+     AND r.decomposed_from IS NULL
+     AND (sqlc.narg('account_id')::uuid IS NULL OR r.account_id = sqlc.narg('account_id') OR r.account_id IS NULL)
+   GROUP BY a.run_id
+   ORDER BY newest DESC, a.run_id ASC
+   LIMIT sqlc.arg('lim')
+)
+SELECT r.id, r.repo, r.trigger_ref, r.pull_request_url, r.created_at,
+       COALESCE(r.issue_context->>'title', '')::text AS issue_title,
+       e.ts, COALESCE(e.payload->>'merged_at', '')::text AS payload_merged_at,
+       COALESCE(e.payload->>'pr_url', e.payload->>'pull_request_url', '')::text AS payload_pr_url
+  FROM recent
+  JOIN runs r ON r.id = recent.run_id
+  JOIN audit_entries e ON e.run_id = recent.run_id
+                      AND e.category = ANY(sqlc.arg('merge_categories')::text[])
+ ORDER BY recent.newest DESC, r.id ASC, e.sequence ASC;

@@ -3,6 +3,7 @@ import globals from 'globals';
 import reactHooks from 'eslint-plugin-react-hooks';
 import reactRefresh from 'eslint-plugin-react-refresh';
 import tseslint from 'typescript-eslint';
+import noRawColor from './eslint-rules/no-raw-color.js';
 
 export default tseslint.config(
   {
@@ -39,5 +40,10 @@ export default tseslint.config(
       // already enforces `import type` where needed at the type-check layer.
       '@typescript-eslint/consistent-type-imports': 'error',
     },
+  },
+  {
+    files: ['src/**/*.{ts,tsx}'],
+    plugins: { fishhawk: { rules: { 'no-raw-color': noRawColor } } },
+    rules: { 'fishhawk/no-raw-color': 'error' },
   },
 );

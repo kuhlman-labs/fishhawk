@@ -1565,8 +1565,8 @@ Notes:
   only** — deliberately NOT in `activityCategories` and never marked
   operator-visible: the run stays cancelled, which the anchor already shows,
   and `get_run_status` names the fresh-run fallback under `cancelled_pr_closed`.
-  Residual: the SPA run narrative (`frontend/src/run-narrative/narrative.ts`
-  `MERGE_CATEGORIES`) still renders a revived run as "closed without merge"
+  Residual: the Web UI's evidence page (`frontend/src/run-narrative/narrative.ts`
+  `MERGE_CATEGORIES`) still shows a revived run as "Closed without merging"
   until it merges, so the anchor is the authoritative surface meanwhile.
 - The slice-integration audit kinds — `slices_integrated` and
   `slice_integration_conflict` (ADR-041 / #1142) — are **system-actor audit

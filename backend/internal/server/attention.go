@@ -43,34 +43,46 @@ const (
 	// entry names how many; their open server-check concerns are still listed
 	// directly (ADR-143 D1 / #5228).
 	attentionGateViewBudget = 25
-	// attentionCampaignScanLimit bounds the awaiting_human campaigns scanned. A
-	// bite appends the campaign_scan_truncated degraded reason.
+	// attentionCampaignScanLimit bounds the campaigns scanned in EACH state of
+	// attentionCampaignScanStates, one item read per campaign. A bite appends
+	// the campaign_scan_truncated degraded reason.
 	attentionCampaignScanLimit = 50
 
 	attentionDefaultLimit = 100
 	attentionMaxLimit     = 500
 )
 
-// Attention item kinds — a closed six-member set mirrored by the OpenAPI
-// AttentionItem.kind enum.
+// Attention item kinds — a closed set mirrored by the OpenAPI
+// AttentionItem.kind enum. attention_coverage.go maps every stage state and
+// campaign awaiting reason to one of them, or to why it is not listed.
 const (
 	attentionKindPlanGate              = "plan_gate"
+	attentionKindClarification         = "clarification"
 	attentionKindScopeAmendment        = "scope_amendment"
+	attentionKindScopeCompleteness     = "scope_completeness"
+	attentionKindDeployApproval        = "deploy_approval"
 	attentionKindAcceptanceDisposition = "acceptance_disposition"
 	attentionKindSplitVerdict          = "split_verdict"
 	attentionKindPagedConcern          = "paged_concern"
+	attentionKindReviewGate            = "review_gate"
 	attentionKindAttendHumanLed        = "attend_human_led_campaign"
 )
 
 // attentionPriority is the fixed rank table (1 = most urgent). Items sort by
-// (priority ASC, since ASC, id ASC), so the order is total and stable.
+// (priority ASC, since ASC, id ASC), so the order is total and stable. The
+// kinds that hold up an agent mid-work come before the ones that hold up
+// finished work.
 var attentionPriority = map[string]int{
 	attentionKindPlanGate:              1,
-	attentionKindScopeAmendment:        2,
-	attentionKindAcceptanceDisposition: 3,
-	attentionKindSplitVerdict:          4,
-	attentionKindPagedConcern:          5,
-	attentionKindAttendHumanLed:        6,
+	attentionKindClarification:         2,
+	attentionKindScopeAmendment:        3,
+	attentionKindScopeCompleteness:     4,
+	attentionKindDeployApproval:        5,
+	attentionKindAcceptanceDisposition: 6,
+	attentionKindSplitVerdict:          7,
+	attentionKindPagedConcern:          8,
+	attentionKindReviewGate:            9,
+	attentionKindAttendHumanLed:        10,
 }
 
 // Degraded reasons — machine-readable names for a contribution the response
@@ -90,6 +102,9 @@ const (
 	attentionDegradedCampaignReadFailed         = "campaign_read_failed"
 	attentionDegradedCampaignScanTruncated      = "campaign_scan_truncated"
 	attentionDegradedCampaignItemsUnreadable    = "campaign_items_unreadable"
+	attentionDegradedClarificationUnreadable    = "clarification_unreadable"
+	attentionDegradedScopeParkUnreadable        = "scope_park_unreadable"
+	attentionDegradedReviewGateUndetermined     = "review_gate_undetermined"
 )
 
 // attentionResponse is the GET /v0/attention body.
@@ -128,10 +143,12 @@ type attentionItem struct {
 	Title       string           `json:"title"`
 	Context     attentionContext `json:"context"`
 	// DetailPath is the SPA-relative link target: /runs/{id},
-	// /runs/{id}/stages/{id} or /campaigns/{id}. Emitted server-side so the six
+	// /runs/{id}/stages/{id} or /campaigns/{id}. Emitted server-side so the
 	// link rules live in one place.
-	DetailPath string    `json:"detail_path"`
-	Since      time.Time `json:"since"`
+	DetailPath string `json:"detail_path"`
+	// Since is when the wait began (#6519). Nil, and absent on the wire, when
+	// that time was never recorded; no other time is ever put in its place.
+	Since *time.Time `json:"since,omitempty"`
 }
 
 // attentionContext is the one-screen decision context. Which fields are set
@@ -143,6 +160,17 @@ type attentionContext struct {
 	// scope_amendment
 	Reason         string                     `json:"reason,omitempty"`
 	RequestedPaths []scopeamendment.PathEntry `json:"requested_paths,omitempty"`
+	// clarification: the agent's parked questions, in declared order.
+	Questions []attentionQuestion `json:"questions,omitempty"`
+	// scope_completeness: the shortfall that parked the stage. At most one of
+	// the three is set (run.ScopeCompletenessPark).
+	MissingPaths          []string                   `json:"missing_paths,omitempty"`
+	UnsatisfiedAssertions []run.UnsatisfiedAssertion `json:"unsatisfied_assertions,omitempty"`
+	BuildRequiredPaths    []string                   `json:"build_required_paths,omitempty"`
+	// review_gate
+	PullRequestURL string `json:"pull_request_url,omitempty"`
+	// AnsweredOn is where the gate takes its answer (attentionAnsweredOn*).
+	AnsweredOn string `json:"answered_on,omitempty"`
 	// acceptance_disposition
 	Verdict         string `json:"verdict,omitempty"`
 	CriteriaFailed  *int   `json:"criteria_failed,omitempty"`
@@ -154,7 +182,8 @@ type attentionContext struct {
 	// transcript (a legacy verdict, or a transcript suppressed for disagreeing
 	// with the verdict rows).
 	FailedCriteria []attentionFailedCriterion `json:"failed_criteria,omitempty"`
-	// split_verdict / paged_concern
+	// split_verdict / paged_concern; StageKind also on deploy_approval and
+	// review_gate
 	StageKind      string   `json:"stage_kind,omitempty"`
 	Severity       string   `json:"severity,omitempty"`
 	Category       string   `json:"category,omitempty"`
@@ -185,11 +214,21 @@ type attentionContext struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// attentionQuestion is one question an agent parked on.
+type attentionQuestion struct {
+	ID                 string `json:"id"`
+	Question           string `json:"question"`
+	RecommendedDefault string `json:"recommended_default,omitempty"`
+}
+
 // attentionReviewVerdict is one recorded plan-review verdict.
 type attentionReviewVerdict struct {
 	ReviewerModel string `json:"reviewer_model,omitempty"`
-	Verdict       string `json:"verdict"`
-	ConcernCount  int    `json:"concern_count"`
+	// Persona is empty for a standard reviewer. A persona can run on the same
+	// model as one, so the model alone does not tell two verdicts apart.
+	Persona      string `json:"persona,omitempty"`
+	Verdict      string `json:"verdict"`
+	ConcernCount int    `json:"concern_count"`
 }
 
 // attentionFailedCriterion is one failed acceptance criterion: its id and the
@@ -248,13 +287,17 @@ func (s *Server) handleListAttention(w http.ResponseWriter, r *http.Request) {
 
 	// ListRunsFilter.State is a single string, so the non-terminal candidate
 	// set costs two scans. Each asks for one row past the cap so a bite is
-	// observable without a COUNT.
+	// observable without a COUNT, and asks for the OLDEST rows (#6518): the
+	// longest-waiting runs must be the ones a bite keeps.
 	var candidates []*run.Run
 	for _, st := range []run.State{run.StatePending, run.StateRunning} {
 		rows, lerr := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{
 			State:     string(st),
 			AccountID: accountFilter,
-			Limit:     attentionRunScanLimit + 1,
+			// Newest-first here would drop the longest-parked runs in SQL,
+			// where the merge below cannot get them back.
+			OldestFirst: true,
+			Limit:       attentionRunScanLimit + 1,
 		})
 		if lerr != nil {
 			s.writeError(w, r, http.StatusInternalServerError, "internal_error",
@@ -263,7 +306,7 @@ func (s *Server) handleListAttention(w http.ResponseWriter, r *http.Request) {
 		}
 		candidates = append(candidates, rows...)
 	}
-	// Oldest first: the longest-parked runs win the bounded scan.
+	// Oldest first across both states, then the same bound over the merge.
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if !candidates[i].CreatedAt.Equal(candidates[j].CreatedAt) {
 			return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
@@ -321,8 +364,8 @@ func (s *Server) handleListAttention(w http.ResponseWriter, r *http.Request) {
 		if a.Priority != b.Priority {
 			return a.Priority < b.Priority
 		}
-		if !a.Since.Equal(b.Since) {
-			return a.Since.Before(b.Since)
+		if c := compareAttentionSince(a.Since, b.Since); c != 0 {
+			return c < 0
 		}
 		return a.ID < b.ID
 	})
@@ -356,17 +399,27 @@ func (s *Server) collectRunAttention(ctx context.Context, ru *run.Run, col *atte
 	}
 
 	var reviewGate *run.Stage
+	var scopeParks []*run.Stage
 	for _, st := range stages {
-		if st.State != run.StageStateAwaitingApproval {
-			continue
-		}
-		switch st.Type {
-		case run.StageTypePlan:
-			col.add(s.planGateItem(ctx, ru, st, title, col))
-		case run.StageTypeImplement, run.StageTypeReview:
-			if reviewGate == nil {
-				reviewGate = st
+		switch st.State {
+		case run.StageStateAwaitingApproval:
+			switch st.Type {
+			case run.StageTypePlan:
+				col.add(s.planGateItem(ctx, ru, st, title, col))
+			case run.StageTypeImplement, run.StageTypeReview:
+				if reviewGate == nil {
+					reviewGate = st
+				}
 			}
+		case run.StageStateAwaitingInput:
+			col.add(s.clarificationItem(ctx, ru, st, title, col))
+		case run.StageStateAwaitingDeployApproval:
+			it := attentionStageItem(attentionKindDeployApproval, ru, st, title)
+			it.Context.StageKind = string(st.Type)
+			col.add(it)
+		case run.StageStateAwaitingScopeDecision:
+			// Decided below, once the pending amendments are known.
+			scopeParks = append(scopeParks, st)
 		}
 	}
 
@@ -378,16 +431,25 @@ func (s *Server) collectRunAttention(ctx context.Context, ru *run.Run, col *atte
 		col.add(s.acceptanceItem(ctx, ru, stages, title, col))
 	}
 
-	// (c) pending scope amendments.
+	// (c) pending scope amendments, then the scope-decision parks. A park that
+	// is only a pending amendment (#5412) is listed as that amendment, never
+	// twice; with the amendments unreadable the degraded entry stands for it.
+	// Such a park with NO amendment left pending should have resumed on its
+	// own, so it is listed rather than left out of sight.
+	amendmentsRead := false
+	pendingAmendment := map[uuid.UUID]bool{}
 	if s.cfg.ScopeAmendmentRepo != nil {
 		rows, lerr := s.cfg.ScopeAmendmentRepo.ListByRun(ctx, ru.ID)
 		if lerr != nil {
 			col.degrade(attentionDegradedAmendmentReadFailed, runID, "", lerr.Error())
 		}
+		amendmentsRead = lerr == nil
 		for _, a := range rows {
 			if a.Status != scopeamendment.StatusPending {
 				continue
 			}
+			pendingAmendment[a.StageID] = true
+			requested := a.RequestedAt
 			col.add(attentionItem{
 				ID:          a.ID.String(),
 				Kind:        attentionKindScopeAmendment,
@@ -398,9 +460,15 @@ func (s *Server) collectRunAttention(ctx context.Context, ru *run.Run, col *atte
 				Title:       title,
 				Context:     attentionContext{Reason: a.Reason, RequestedPaths: a.Paths},
 				DetailPath:  "/runs/" + runID + "/stages/" + a.StageID.String(),
-				Since:       a.RequestedAt,
+				Since:       &requested,
 			})
 		}
+	}
+	for _, st := range scopeParks {
+		if st.ScopeCompletenessPark.IsAmendmentPark() && (!amendmentsRead || pendingAmendment[st.ID]) {
+			continue
+		}
+		col.add(scopeCompletenessItem(ru, st, title, col))
 	}
 
 	// (d) open concerns. The read runs for EVERY scanned run (ADR-143 D1 /
@@ -418,6 +486,12 @@ func (s *Server) collectRunAttention(ctx context.Context, ru *run.Run, col *atte
 		return
 	}
 	if len(open) == 0 {
+		// (e) a parked review gate with nothing open against it: listed only
+		// when a person is really next. An unreadable acceptance state was
+		// already degraded above and leaves that undecidable.
+		if reviewGate != nil && aerr == nil {
+			s.collectReviewGate(ctx, ru, reviewGate, stages, gate, title, col)
+		}
 		return
 	}
 	if reviewGate != nil {
@@ -449,10 +523,11 @@ func (s *Server) collectGateViewConcerns(ctx context.Context, ru *run.Run, revie
 	if gv.HistoryIncomplete {
 		col.degrade(attentionDegradedGateViewHistoryIncomplete, runID, "", strings.Join(gv.HistoryGaps, ","))
 	}
-	since := map[uuid.UUID]time.Time{}
+	since := map[uuid.UUID]*time.Time{}
 	provenance := map[uuid.UUID]string{}
 	for _, c := range open {
-		since[c.ID] = c.CreatedAt
+		created := c.CreatedAt
+		since[c.ID] = &created
 		provenance[c.ID] = c.Provenance
 	}
 	for _, c := range gv.Open {
@@ -522,6 +597,7 @@ func (s *Server) collectServerCheckConcerns(ctx context.Context, ru *run.Run, ti
 			v := p.view()
 			proposal = &v
 		}
+		created := c.CreatedAt
 		col.add(attentionItem{
 			ID:         c.ID.String(),
 			Kind:       attentionKindPagedConcern,
@@ -531,7 +607,7 @@ func (s *Server) collectServerCheckConcerns(ctx context.Context, ru *run.Run, ti
 			Repo:       ru.Repo,
 			Title:      title,
 			DetailPath: "/runs/" + runID + "/stages/" + c.StageID.String(),
-			Since:      c.CreatedAt,
+			Since:      &created,
 			Context: attentionContext{
 				StageKind:     c.StageKind,
 				Severity:      c.Severity,
@@ -550,16 +626,7 @@ func (s *Server) collectServerCheckConcerns(ctx context.Context, ru *run.Run, ti
 // item — a parked plan gate is shown even when its context is unreadable.
 func (s *Server) planGateItem(ctx context.Context, ru *run.Run, st *run.Stage, title string, col *attentionCollector) attentionItem {
 	runID := ru.ID.String()
-	it := attentionItem{
-		ID:         st.ID.String(),
-		Kind:       attentionKindPlanGate,
-		RunID:      runID,
-		StageID:    st.ID.String(),
-		Repo:       ru.Repo,
-		Title:      title,
-		DetailPath: "/runs/" + runID + "/stages/" + st.ID.String(),
-		Since:      attentionStageSince(st, ru),
-	}
+	it := attentionStageItem(attentionKindPlanGate, ru, st, title)
 	summary, err := s.attentionPlanSummary(ctx, st.ID)
 	if err != nil {
 		col.degrade(attentionDegradedPlanSummaryUnavailable, runID, "", err.Error())
@@ -579,6 +646,7 @@ func (s *Server) planGateItem(ctx context.Context, ru *run.Run, st *run.Stage, t
 		for _, e := range entries {
 			var p struct {
 				ReviewerModel string            `json:"reviewer_model"`
+				Persona       string            `json:"persona"`
 				Verdict       string            `json:"verdict"`
 				Concerns      []json.RawMessage `json:"concerns"`
 			}
@@ -586,7 +654,7 @@ func (s *Server) planGateItem(ctx context.Context, ru *run.Run, st *run.Stage, t
 				continue
 			}
 			it.Context.ReviewVerdicts = append(it.Context.ReviewVerdicts, attentionReviewVerdict{
-				ReviewerModel: p.ReviewerModel, Verdict: p.Verdict, ConcernCount: len(p.Concerns),
+				ReviewerModel: p.ReviewerModel, Persona: p.Persona, Verdict: p.Verdict, ConcernCount: len(p.Concerns),
 			})
 		}
 	}
@@ -635,14 +703,15 @@ func (s *Server) acceptanceItem(ctx context.Context, ru *run.Run, stages []*run.
 		Repo:       ru.Repo,
 		Title:      title,
 		DetailPath: "/runs/" + runID,
-		Since:      ru.UpdatedAt,
 		ID:         runID,
 	}
 	if acc := acceptanceStageOf(stages); acc != nil {
 		it.ID = acc.ID.String()
 		it.StageID = acc.ID.String()
 		it.DetailPath = "/runs/" + runID + "/stages/" + acc.ID.String()
-		it.Since = attentionStageSince(acc, ru)
+		// The wait on a disposition began when the acceptance stage ended; the
+		// stage is not itself parked.
+		it.Since = acc.EndedAt
 	}
 	// acceptanceGateState just read this outcome successfully. A second read
 	// failing here thins the context to nothing (no verdict, no criteria) —
@@ -678,71 +747,162 @@ func (s *Server) acceptanceItem(ctx context.Context, ru *run.Run, stages []*run.
 	return it
 }
 
+// attentionCampaignScanStates are the campaign states whose ready human-led
+// work is listed: every non-terminal one (attentionCampaignStates). They are
+// read in the order a campaign moves through them, so one that moves between
+// two reads is seen twice (and listed once), not missed.
+var attentionCampaignScanStates = []campaign.State{
+	campaign.StatePending, campaign.StateRunning, campaign.StatePaused, campaign.StateAwaitingHuman,
+}
+
 // collectCampaignAttention appends one attend_human_led_campaign item per
-// visible awaiting_human campaign. The campaign's persisted state is the
-// durable signal; the human-led refs come from the item partition. Returns
-// false when it already wrote the 503 repo-filter envelope.
+// visible campaign with work only a person can do. An awaiting_human campaign
+// is listed on its persisted state alone; any other non-terminal campaign,
+// which still has agent work, is listed when campaign.NextEligible finds a
+// ready human-led item in it. Returns false when it already wrote the 503
+// repo-filter envelope.
 func (s *Server) collectCampaignAttention(ctx context.Context, w http.ResponseWriter, r *http.Request, filter *repoFilter, accountFilter string, col *attentionCollector) bool {
 	if s.cfg.CampaignRepo == nil {
 		col.degrade(attentionDegradedCampaignStoreUnconfigured, "", "", "")
 		return true
 	}
-	rows, err := s.cfg.CampaignRepo.ListCampaigns(ctx, campaign.ListCampaignsFilter{
-		State:     string(campaign.StateAwaitingHuman),
-		AccountID: accountFilter,
-		Limit:     attentionCampaignScanLimit + 1,
-	})
-	if err != nil {
-		col.degrade(attentionDegradedCampaignReadFailed, "", "", err.Error())
-		return true
-	}
-	if len(rows) > attentionCampaignScanLimit {
-		rows = rows[:attentionCampaignScanLimit]
-		col.degrade(attentionDegradedCampaignScanTruncated, "", "",
-			fmt.Sprintf("more than %d campaigns are awaiting a human; only the first %d are listed", attentionCampaignScanLimit, attentionCampaignScanLimit))
-	}
-	for _, c := range rows {
-		allowed, ferr := filter.allows(ctx, c.Repo)
-		if ferr != nil {
-			s.writeRepoFilterUnavailable(w, r)
-			return false
-		}
-		if !allowed {
+	listed := map[uuid.UUID]bool{}
+	for _, state := range attentionCampaignScanStates {
+		rows, err := s.cfg.CampaignRepo.ListCampaigns(ctx, campaign.ListCampaignsFilter{
+			State:     string(state),
+			AccountID: accountFilter,
+			Limit:     attentionCampaignScanLimit + 1,
+		})
+		if err != nil {
+			col.degrade(attentionDegradedCampaignReadFailed, "", "", fmt.Sprintf("%s campaigns: %v", state, err))
 			continue
 		}
-		cid := c.ID.String()
-		it := attentionItem{
-			ID:         cid,
-			Kind:       attentionKindAttendHumanLed,
-			CampaignID: cid,
-			Repo:       c.Repo,
-			Title:      attentionCampaignTitle(c),
-			DetailPath: "/campaigns/" + cid,
-			Since:      c.UpdatedAt,
-			Context:    attentionContext{EpicRef: c.EpicRef},
+		if len(rows) > attentionCampaignScanLimit {
+			rows = rows[:attentionCampaignScanLimit]
+			col.degrade(attentionDegradedCampaignScanTruncated, "", "",
+				fmt.Sprintf("more than %d campaigns are %s; only the newest %d were read", attentionCampaignScanLimit, state, attentionCampaignScanLimit))
 		}
-		items, ierr := s.cfg.CampaignRepo.ListCampaignItemsForCampaign(ctx, c.ID)
-		if ierr != nil {
-			col.degrade(attentionDegradedCampaignItemsUnreadable, "", cid, ierr.Error())
-		} else {
-			elig := campaign.NextEligible(items)
-			it.Context.HumanLedRefs = elig.HumanLed
-			it.Context.Detail = computeCampaignNextAction(c.State, elig).Detail
+		for _, c := range rows {
+			allowed, ferr := filter.allows(ctx, c.Repo)
+			if ferr != nil {
+				s.writeRepoFilterUnavailable(w, r)
+				return false
+			}
+			if !allowed || listed[c.ID] {
+				continue
+			}
+			if it, ok := s.campaignAttentionItem(ctx, c, col); ok {
+				listed[c.ID] = true
+				col.add(it)
+			}
 		}
-		col.add(it)
 	}
 	return true
 }
 
-// attentionStageSince is when a stage parked: its end if recorded, else its
-// start or dispatch, else the run's last update.
-func attentionStageSince(st *run.Stage, ru *run.Run) time.Time {
-	for _, t := range []*time.Time{st.EndedAt, st.StartedAt, st.DispatchedAt} {
-		if t != nil {
-			return *t
-		}
+// campaignAttentionItem builds the campaign's one item; false when nothing in
+// it waits on a person. Unreadable items degrade: an awaiting_human campaign
+// keeps its item, any other cannot be told to need one.
+func (s *Server) campaignAttentionItem(ctx context.Context, c *campaign.Campaign, col *attentionCollector) (attentionItem, bool) {
+	cid := c.ID.String()
+	it := attentionItem{
+		ID:         cid,
+		Kind:       attentionKindAttendHumanLed,
+		CampaignID: cid,
+		Repo:       c.Repo,
+		Title:      attentionCampaignTitle(c),
+		DetailPath: "/campaigns/" + cid,
+		Context:    attentionContext{EpicRef: c.EpicRef},
 	}
-	return ru.UpdatedAt
+	awaitingHuman := c.State == campaign.StateAwaitingHuman
+	if awaitingHuman {
+		// The last write to a campaign that still has agent work says nothing
+		// about when its human-led item became ready, so only this state
+		// reports a time.
+		updated := c.UpdatedAt
+		it.Since = &updated
+	}
+	items, err := s.cfg.CampaignRepo.ListCampaignItemsForCampaign(ctx, c.ID)
+	if err != nil {
+		col.degrade(attentionDegradedCampaignItemsUnreadable, "", cid, err.Error())
+		return it, awaitingHuman
+	}
+	elig := campaign.NextEligible(items)
+	it.Context.HumanLedRefs = elig.HumanLed
+	if len(elig.HumanLed) > 0 {
+		it.Context.Detail = attendHumanLedDetail(elig.HumanLed)
+		return it, true
+	}
+	it.Context.Detail = computeCampaignNextAction(c.State, elig).Detail
+	return it, awaitingHuman
+}
+
+// attentionStageItem is the common shape of an item that IS a parked stage: its
+// identity, its link, and the time the stage entered the parked state. That
+// time is the stage's own StateEnteredAt or nothing: when the stage started
+// working, or was last written, is not when the wait began (#6519).
+func attentionStageItem(kind string, ru *run.Run, st *run.Stage, title string) attentionItem {
+	return attentionItem{
+		ID:         st.ID.String(),
+		Kind:       kind,
+		RunID:      ru.ID.String(),
+		StageID:    st.ID.String(),
+		Repo:       ru.Repo,
+		Title:      title,
+		DetailPath: "/runs/" + ru.ID.String() + "/stages/" + st.ID.String(),
+		Since:      st.StateEnteredAt,
+	}
+}
+
+// clarificationItem builds the clarification item with the questions the agent
+// parked on. Unreadable questions degrade visibly and keep the item.
+func (s *Server) clarificationItem(ctx context.Context, ru *run.Run, st *run.Stage, title string, col *attentionCollector) attentionItem {
+	it := attentionStageItem(attentionKindClarification, ru, st, title)
+	if s.cfg.AuditRepo == nil {
+		col.degrade(attentionDegradedClarificationUnreadable, it.RunID, "", "audit store unconfigured")
+		return it
+	}
+	questions, err := s.loadParkedQuestions(ctx, ru.ID)
+	switch {
+	case err != nil:
+		col.degrade(attentionDegradedClarificationUnreadable, it.RunID, "", err.Error())
+	case len(questions) == 0:
+		col.degrade(attentionDegradedClarificationUnreadable, it.RunID, "", "no recorded question for the parked stage")
+	}
+	for _, q := range questions {
+		it.Context.Questions = append(it.Context.Questions, attentionQuestion(q))
+	}
+	return it
+}
+
+// scopeCompletenessItem builds the scope_completeness item from the park the
+// stage row carries. A row without a readable park keeps the item and degrades.
+func scopeCompletenessItem(ru *run.Run, st *run.Stage, title string, col *attentionCollector) attentionItem {
+	it := attentionStageItem(attentionKindScopeCompleteness, ru, st, title)
+	park := st.ScopeCompletenessPark
+	if park == nil {
+		col.degrade(attentionDegradedScopeParkUnreadable, it.RunID, "", "the stage carries no readable scope-completeness park")
+		return it
+	}
+	it.Context.MissingPaths = park.MissingPaths
+	it.Context.UnsatisfiedAssertions = park.UnsatisfiedAssertions
+	it.Context.BuildRequiredPaths = park.BuildRequiredPaths
+	return it
+}
+
+// compareAttentionSince orders oldest first. An item with no recorded time
+// sorts before every timed one, so an unknown wait is never buried: a stage has
+// none only when it parked before the time was recorded at all.
+func compareAttentionSince(a, b *time.Time) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return -1
+	case b == nil:
+		return 1
+	}
+	return a.Compare(*b)
 }
 
 func attentionRunTitle(ru *run.Run) string {

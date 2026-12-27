@@ -1,18 +1,18 @@
 import { Link } from 'react-router';
+import { QuietFrame } from '@/components/quiet-frame';
 import { Button } from '@/components/ui/button';
+import { PageTitle } from '@/components/ui/page-title';
 
 export function NotFound() {
   return (
-    <div className="flex min-h-full items-center justify-center px-4 py-16">
-      <div className="space-y-4 text-center">
-        <h1 className="text-2xl font-semibold tracking-tight">Not found</h1>
-        <p className="text-sm text-neutral-600 dark:text-neutral-400">
-          That URL doesn&apos;t resolve to anything in Fishhawk.
-        </p>
-        <Button asChild variant="outline">
-          <Link to="/">Back to runs</Link>
+    <QuietFrame>
+      <div className="space-y-6">
+        <PageTitle>Page not found</PageTitle>
+        <p>Nothing in Fishhawk has this address. It may be mistyped, or the page may have moved.</p>
+        <Button asChild variant="primary">
+          <Link to="/">Go to Now</Link>
         </Button>
       </div>
-    </div>
+    </QuietFrame>
   );
 }

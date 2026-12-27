@@ -760,6 +760,10 @@ type Config struct {
 	// in-Fishhawk gates still work without it.
 	ExternalURL string
 
+	// WebDir holds the built Web UI. When set, the server answers page
+	// addresses the API doesn't own with it (webui.go). Empty serves the API only.
+	WebDir string
+
 	// RoleResolver expands `@org/team` references in the workflow
 	// spec to a GitHub-login allowlist and decides whether an
 	// approver subject is authorized for a gate. Wired by the
@@ -2206,6 +2210,7 @@ func (s *Server) buildHandler() http.Handler {
 	var h http.Handler = mux
 	h = s.csrf(h)
 	h = s.bearerAuth(s.cfg.APITokenRepo, s.cfg.MCPTokenRepo, s.cfg.AuthRepo)(h)
+	h = s.webUI(h)
 	h = logging(s.cfg.Logger)(h)
 	h = requestID(h)
 	h = recovery(s.cfg.Logger)(h)
@@ -2631,6 +2636,15 @@ type implementRoundState struct {
 	// nil/erroring ConcernRepo takes, so Known cannot stay true on the
 	// strength of the concern read alone while the verdict read is broken.
 	verdictsUnreadable bool
+	// startedSequence is the audit sequence of the round's started entry; 0
+	// when no round was dispatched.
+	startedSequence int64
+}
+
+// outstanding reports whether configured agent reviewers still owe the round a
+// terminal entry. A configured round that never started is outstanding (#1060).
+func (r implementRoundState) outstanding() bool {
+	return r.configured > 0 && (!r.started || r.terminal < r.configured)
 }
 
 // implementReviewRound reports the run's LATEST implement-review
@@ -2672,7 +2686,7 @@ func (s *Server) implementReviewRound(ctx context.Context, runRow *run.Run) impl
 		}
 	}
 
-	st := implementRoundState{started: true, ok: true}
+	st := implementRoundState{started: true, ok: true, startedSequence: latest.Sequence}
 	var startedPayload planreview.ReviewStartedPayload
 	if uerr := json.Unmarshal(latest.Payload, &startedPayload); uerr == nil {
 		st.configured = startedPayload.ConfiguredAgents

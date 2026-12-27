@@ -29,6 +29,8 @@ export interface Run {
    * its follow-up (#216).
    */
   parent_run_id?: string | null;
+  /** The run whose plan was split to make this one. */
+  decomposed_from?: string | null;
   /**
    * Set when the implement stage produced a pull_request artifact
    * (#216). The threaded-runs view groups by this column to render
@@ -49,8 +51,57 @@ export interface Run {
    * as "Retry N/M" on the run-detail header.
    */
   max_retries_snapshot: number;
+  /** The issue as it was when the work started. Absent for other triggers. */
+  issue_context?: { title: string; body: string; url: string; number: number };
+  cost_usd_total?: number;
   created_at: string;
   updated_at: string;
+}
+
+/** A step a person recognizes. One can cover several stages. */
+export type WorkStep = 'plan' | 'build' | 'check' | 'merge' | 'deploy' | 'unknown';
+export type WorkState =
+  | 'not_started'
+  | 'starting'
+  | 'moving'
+  | 'waiting'
+  | 'needs_person'
+  | 'quiet'
+  | 'failed'
+  | 'unknown';
+
+/** One unfinished piece of work. Child runs are folded into their parent. */
+export interface WorkItem {
+  run_id: string;
+  campaign_id?: string;
+  repo: string;
+  title: string;
+  issue_ref?: string;
+  step: WorkStep;
+  steps_done: number;
+  steps_total: number;
+  state: WorkState;
+  state_since?: string;
+  last_report_at?: string;
+  started_at: string;
+}
+
+export interface ShippedWork {
+  run_id: string;
+  repo: string;
+  title: string;
+  merged_at: string;
+  pull_request_url?: string;
+}
+
+/** GET /v0/work. `total` is absent when the read was incomplete. */
+export interface WorkList {
+  items: WorkItem[];
+  shipped: ShippedWork[];
+  total?: number;
+  truncated: boolean;
+  degraded: { reason: string; run_id?: string; detail?: string }[];
+  checked_at: string;
 }
 
 export type StageState =
@@ -388,6 +439,8 @@ export interface CampaignRollup {
   paused: string[];
   /** Items whose plan an approver rejected (#5379); never folded into failed. */
   replanning: string[];
+  /** Items only a person may do. */
+  human_led?: string[];
 }
 
 export interface CampaignNextAction {
@@ -414,13 +467,17 @@ export interface CampaignStatus {
  * docs/api/v0.openapi.yaml (GET /v0/attention) field-for-field.
  */
 
-/** The closed six-member item-kind set, in priority order (1 = most urgent). */
+/** The closed item-kind set, in priority order (1 = most urgent). */
 export type AttentionItemKind =
   | 'plan_gate'
+  | 'clarification'
   | 'scope_amendment'
+  | 'scope_completeness'
+  | 'deploy_approval'
   | 'acceptance_disposition'
   | 'split_verdict'
   | 'paged_concern'
+  | 'review_gate'
   | 'attend_human_led_campaign';
 
 export type AttentionDegradedReason =
@@ -434,6 +491,9 @@ export type AttentionDegradedReason =
   | 'gate_view_history_incomplete'
   | 'gate_view_budget_exhausted'
   | 'plan_summary_unavailable'
+  | 'clarification_unreadable'
+  | 'scope_park_unreadable'
+  | 'review_gate_undetermined'
   | 'plan_reviews_unreadable'
   | 'campaign_read_failed'
   | 'campaign_scan_truncated'
@@ -441,6 +501,8 @@ export type AttentionDegradedReason =
 
 export interface AttentionReviewVerdict {
   reviewer_model?: string;
+  /** The reviewer persona; absent for a standard reviewer, which can share its model. */
+  persona?: string;
   verdict: string;
   concern_count: number;
 }
@@ -473,12 +535,25 @@ export interface AttentionContext {
   // scope_amendment
   reason?: string;
   requested_paths?: AttentionRequestedPath[];
+  // clarification
+  questions?: { id: string; question: string; recommended_default?: string }[];
+  // scope_completeness
+  missing_paths?: string[];
+  unsatisfied_assertions?: { type: string; path: string; literal: string }[];
+  build_required_paths?: string[];
+  // review_gate
+  pull_request_url?: string;
+  /**
+   * Where the gate is answered: 'github' (approve the pull request) or
+   * 'fishhawk' (POST /v0/stages/{id}/approvals). Always set on review_gate.
+   */
+  answered_on?: 'github' | 'fishhawk';
   // acceptance_disposition
   verdict?: string;
   criteria_failed?: number;
   criteria_skipped?: number;
   failed_criteria?: AttentionFailedCriterion[];
-  // split_verdict / paged_concern
+  // split_verdict / paged_concern (stage_kind: also deploy_approval, review_gate)
   stage_kind?: string;
   severity?: string;
   category?: string;
@@ -532,6 +607,13 @@ export interface AttentionWaiveProposal {
   agent_authored: boolean;
 }
 
+export interface ScopeCompletenessDecision {
+  decision: 'exempt' | 'amend' | 'fail';
+  reason: string;
+  /** Only with `amend`. */
+  paths?: AttentionRequestedPath[];
+}
+
 export interface AttentionItem {
   /** Stable identity of the decision's subject (stage, amendment, concern or campaign id). */
   id: string;
@@ -547,7 +629,8 @@ export interface AttentionItem {
   context: AttentionContext;
   /** SPA-relative link target: /runs/{id}, /runs/{id}/stages/{id} or /campaigns/{id}. */
   detail_path: string;
-  since: string;
+  /** When the wait began. Absent when that was never recorded: say so, never show another time. */
+  since?: string;
 }
 
 export interface AttentionDegraded {
@@ -850,25 +933,23 @@ export interface RepoPosture {
 /** GET /v0/repos/{owner}/{name}/posture body: `{}` when no run carries a cached spec. */
 export type RepoPostureResponse = RepoPosture | Record<string, never>;
 
-/** GET /healthz body (backend/internal/server/handlers.go healthResponse). */
-export interface HealthStatus {
-  status: string;
-  version: string;
-  git_sha: string;
-  min_runner_version: string;
-  /** Embedded schema hashes keyed by id, e.g. `workflow-v2`. */
-  schemas: Record<string, string>;
-  start_nonce?: string;
-  process_start?: string;
-  dev_mode?: boolean;
-  push_sinks: string[];
-}
-
 export type ApprovalDecision = 'approve' | 'reject';
 
 export interface ApprovalRequest {
   decision: ApprovalDecision;
   comment?: string;
+}
+
+/**
+ * The 200 body of POST /v0/stages/{id}/approvals: the stage, plus labels for a
+ * repeat submission. On a repeat the earlier answer stands and this one was
+ * not recorded. A stage still in `awaiting_approval` after a first submission
+ * needs more approvals.
+ */
+export interface ApprovalResult extends Stage {
+  duplicate_submission?: boolean;
+  prior_decision?: ApprovalDecision;
+  prior_submitted_at?: string;
 }
 
 /*
@@ -1097,3 +1178,45 @@ export interface AuditExportEntry {
   prev_hash: string | null;
   entry_hash: string;
 }
+
+/**
+ * One question or task for the captain (ADR-159), as a signed-in person receives
+ * it. Every text field was written by the asker: render it only as text.
+ */
+export interface CaptainRequest {
+  /** "owner/name D1" */
+  reference: string;
+  repository: string;
+  /** D1 for a decision, A1 for an action. Unique within the account. */
+  id: string;
+  kind: 'decision' | 'action';
+  state: 'open' | 'answered' | 'done' | 'declined' | 'withdrawn' | 'dismissed' | 'retired';
+  /** Open for longer than the server's limit. */
+  stale: boolean;
+  raised_by: string;
+  raised_by_actor_kind: string;
+  raised_at: string;
+  question?: string;
+  step?: string;
+  options?: { key: string; label: string; recommended?: boolean }[];
+  command?: string;
+  detail?: string;
+  blocks?: { kind: string; ref: string }[];
+  /** A name the asker gave itself. It proves nothing. */
+  seat_label?: { value: string; self_declared: boolean };
+}
+
+export interface CaptainRequestList {
+  items: CaptainRequest[];
+  next_cursor?: string;
+}
+
+/** An option key or `other` for a decision, `done` or `declined` for an action. */
+export interface CaptainRequestAnswer {
+  choice: string;
+  text?: string;
+  reason?: string;
+}
+
+export type CaptainRequestCloseReason =
+  'moot' | 'duplicate' | 'answered_elsewhere' | 'misaddressed';

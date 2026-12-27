@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { App } from './App';
 import type { User } from './auth/types';
@@ -67,44 +67,67 @@ describe('App routing + auth', () => {
       mockAuth({ ok: true, user: sampleUser });
     });
 
-    it('renders the attention queue as the index', async () => {
+    it('opens Now, and marks it in the navigation', async () => {
       renderAt('/');
-      expect(await screen.findByRole('heading', { name: 'Needs You' })).toBeInTheDocument();
-      expect(screen.queryByRole('heading', { name: 'Runs' })).not.toBeInTheDocument();
+      expect(
+        await screen.findByRole('heading', { name: "Couldn't check what needs you" }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Now' })).toHaveAttribute('aria-current', 'page');
     });
 
-    it('still renders the runs list at /runs', async () => {
+    it('has three places in the main navigation', async () => {
       renderAt('/runs');
-      expect(await screen.findByRole('heading', { name: 'Runs' })).toBeInTheDocument();
-      expect(screen.queryByRole('heading', { name: 'Needs You' })).not.toBeInTheDocument();
+      const nav = await screen.findByRole('navigation', { name: 'Main' });
+      const links = within(nav).getAllByRole('link');
+      expect(links.map((l) => [l.textContent, l.getAttribute('href')])).toEqual([
+        ['Now', '/'],
+        ['Record', '/record'],
+        ['Repositories', '/repos'],
+      ]);
+      expect(links[0]).not.toHaveAttribute('aria-current');
     });
 
-    it('renders the Needs You nav entry first, pointing at the index', async () => {
-      renderAt('/runs');
-      const links = await screen.findAllByRole('link');
-      const needsYou = screen.getByRole('link', { name: /^needs you$/i });
-      expect(needsYou).toHaveAttribute('href', '/');
-      expect(links[0]).toBe(needsYou);
-      // `end` keeps the index entry from staying active on a child route.
-      expect(needsYou).not.toHaveAttribute('aria-current');
-      expect(screen.getByRole('link', { name: /^runs$/i })).toHaveAttribute('aria-current', 'page');
+    it.each(['/runs', '/campaigns'])('still opens all work at %s', async (path) => {
+      renderAt(path);
+      expect(await screen.findByRole('heading', { name: 'All work' })).toBeInTheDocument();
     });
 
-    it('renders the audit route', async () => {
+    it('sends old audit links to the record', async () => {
       renderAt('/audit');
-      expect(await screen.findByRole('heading', { name: 'Audit log' })).toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.getByRole('link', { name: 'Record' })).toHaveAttribute(
+          'aria-current',
+          'page',
+        ),
+      );
     });
 
-    it('renders the campaigns route', async () => {
-      renderAt('/campaigns');
-      expect(await screen.findByRole('heading', { name: 'Campaigns' })).toBeInTheDocument();
+    it.each([
+      ['/repos/acme/app?tab=bridge', '/v0/captain?repo=acme%2Fapp'],
+      ['/repos/acme/app/command', '/v0/captain?repo=acme%2Fapp'],
+      ['/repos/acme/app/limits', '/v0/repos/acme/app/delegation/confirmation'],
+    ])('opens %s', async (path, read) => {
+      const fetchMock = mockAuth({ ok: true, user: sampleUser });
+      renderAt(path);
+      await waitFor(() => expect(fetchMock.mock.calls.map(([u]) => String(u))).toContain(read));
+      expect(await screen.findByRole('link', { name: 'Back to acme/app' })).toBeInTheDocument();
     });
 
-    it('renders the Campaigns nav entry in the shell', async () => {
-      renderAt('/');
-      expect(await screen.findByRole('link', { name: /^campaigns$/i })).toHaveAttribute(
-        'href',
-        '/campaigns',
+    it('sends the old record tab to the record', async () => {
+      renderAt('/repos/acme/app?tab=record');
+      await waitFor(() =>
+        expect(screen.getByRole('link', { name: 'Record' })).toHaveAttribute(
+          'aria-current',
+          'page',
+        ),
+      );
+    });
+
+    it('opens the work for a published link with no stage id', async () => {
+      const fetchMock = mockAuth({ ok: true, user: sampleUser });
+      renderAt('/runs/abc-123/stages');
+      await waitFor(() =>
+        expect(fetchMock.mock.calls.map(([u]) => String(u))).toContain('/v0/runs/abc-123'),
       );
     });
 
@@ -117,7 +140,7 @@ describe('App routing + auth', () => {
     it('redirects /login → / when already signed in', async () => {
       renderAt('/login');
       // Lands on the attention-queue index (rendered inside Root) after the redirect.
-      expect(await screen.findByRole('heading', { name: 'Needs You' })).toBeInTheDocument();
+      expect(await screen.findByRole('link', { name: 'Now' })).toBeInTheDocument();
     });
 
     it('signs out via POST /v0/auth/logout and routes to /login', async () => {
@@ -156,7 +179,7 @@ describe('App routing + auth', () => {
         name: /continue with github/i,
       });
       expect(link).toHaveAttribute('href', '/v0/auth/github/login');
-      expect(screen.queryByRole('link', { name: /^runs$/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'Now' })).not.toBeInTheDocument();
     });
 
     it('redirects protected routes to /login', async () => {
