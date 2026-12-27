@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { AuthProvider } from './auth-provider';
 import { useAuth } from './use-auth';
 import type { User } from './types';
@@ -82,5 +82,47 @@ describe('AuthProvider /v0/auth/me status mapping', () => {
     });
     renderProvider();
     expect(await screen.findByTestId('status')).toHaveTextContent('unauthenticated');
+  });
+});
+
+describe('signing out', () => {
+  function Leave() {
+    const { status, signOut } = useAuth();
+    return (
+      <button onClick={() => signOut().catch(() => {})} data-testid="leave">
+        {status}
+      </button>
+    );
+  }
+  async function leave(status: number) {
+    document.cookie = '__Host-csrf=tok; Secure; Path=/';
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      return String(input).endsWith('/me')
+        ? new Response(JSON.stringify(sampleUser), { status: 200 })
+        : new Response(status === 204 ? null : '{}', { status });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <AuthProvider>
+        <Leave />
+      </AuthProvider>,
+    );
+    await screen.findByText('authenticated');
+    fireEvent.click(screen.getByTestId('leave'));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    return fetchMock.mock.calls[1][1];
+  }
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('sends the token the server requires', async () => {
+    expect((await leave(204))?.headers).toMatchObject({ 'X-CSRF-Token': 'tok' });
+    expect(await screen.findByText('unauthenticated')).toBeInTheDocument();
+  });
+
+  it('never looks signed out while the session is open', async () => {
+    await leave(503);
+    await Promise.resolve();
+    expect(screen.getByTestId('leave')).toHaveTextContent(/^authenticated$/);
   });
 });

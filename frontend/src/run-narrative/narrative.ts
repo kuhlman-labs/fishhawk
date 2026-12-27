@@ -7,8 +7,6 @@ import type {
   GateViewFixup,
   GateViewResolution,
   GateViewStageKind,
-  Stage,
-  StageState,
 } from '@/api/types';
 
 /*
@@ -19,56 +17,8 @@ import type {
  * The loader that feeds these lives in use-run-narrative.ts.
  */
 
-// ---------------------------------------------------------------------------
-// Evidence references
-// ---------------------------------------------------------------------------
-
-/**
- * What a rendered claim links to. An audit-backed claim carries the entry's
- * SEQUENCE so the link resolves to that exact entry (approval condition 1:
- * `/runs/:runId?entry=<sequence>` + an in-page anchor, never a bare #audit);
- * an artifact-backed claim links to the stage page that renders the artifact.
- */
-export type EvidenceRef =
-  | {
-      kind: 'audit';
-      runId: string;
-      sequence: number;
-      /**
-       * The entry's hash and category, when the claim was derived from the
-       * entry itself. A claim derived from a SECONDARY record that carries
-       * only the sequence — a gate-view fix-up or resolution row, which
-       * names its audit sequence but neither hash nor category — leaves both
-       * undefined; the link still resolves the entry, and the evidence panel
-       * shows the hash and category it reads back.
-       */
-      entryHash?: string;
-      category?: string;
-    }
-  | {
-      kind: 'artifact';
-      runId: string;
-      stageId: string;
-      artifactId: string;
-      artifactKind: string;
-      contentHash: string;
-    };
-
-/** The query parameter the run-detail page resolves to one audit entry. */
+/** Published links name one entry of a run's record with this parameter. */
 export const ENTRY_QUERY_PARAM = 'entry';
-
-/** The in-page anchor id of the evidence panel showing entry `sequence`. */
-export function evidenceAnchorId(sequence: number): string {
-  return `entry-${sequence}`;
-}
-
-/** The SPA-relative href for an evidence reference. */
-export function evidenceHref(ref: EvidenceRef): string {
-  if (ref.kind === 'audit') {
-    return `/runs/${encodeURIComponent(ref.runId)}?${ENTRY_QUERY_PARAM}=${ref.sequence}#${evidenceAnchorId(ref.sequence)}`;
-  }
-  return `/runs/${encodeURIComponent(ref.runId)}/stages/${encodeURIComponent(ref.stageId)}`;
-}
 
 /**
  * Parse a `?entry=` value into a positive integer sequence, or null when the
@@ -79,16 +29,6 @@ export function parseEntryParam(raw: string | null): number | null {
   if (raw === null || !/^[1-9][0-9]*$/.test(raw)) return null;
   const n = Number(raw);
   return Number.isSafeInteger(n) ? n : null;
-}
-
-/**
- * The evidence reference for a claim whose backing record names only an
- * audit SEQUENCE (a gate-view fix-up or resolution row). The link resolves
- * the entry through the same `?entry=<sequence>` path as every other
- * audit-backed claim (approval condition 1).
- */
-export function sequenceEvidenceRef(runId: string, sequence: number): EvidenceRef {
-  return { kind: 'audit', runId, sequence };
 }
 
 /**
@@ -109,27 +49,6 @@ export function safeExternalHref(raw: string | null | undefined): string | null 
     return null;
   }
   return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? raw : null;
-}
-
-/** Build the evidence reference backing a claim read from `source`. */
-export function evidenceRefFor(source: AuditEntry | Artifact, runId: string): EvidenceRef {
-  if ('entry_hash' in source) {
-    return {
-      kind: 'audit',
-      runId: source.run_id || runId,
-      sequence: source.sequence,
-      entryHash: source.entry_hash,
-      category: source.category,
-    };
-  }
-  return {
-    kind: 'artifact',
-    runId,
-    stageId: source.stage_id,
-    artifactId: source.id,
-    artifactKind: source.kind,
-    contentHash: source.content_hash,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -177,7 +96,6 @@ export interface PlanModel {
   scopeFiles: ScopeFile[];
   approachStepCount: number;
   acceptanceCriteria: PlanAcceptanceCriterion[];
-  evidence: EvidenceRef;
 }
 
 /**
@@ -204,7 +122,7 @@ export function readPlanAcceptanceCriteria(planContent: unknown): PlanAcceptance
 }
 
 /** Derive the plan block model, or null when the artifact is not a standard_v1 plan. */
-export function derivePlan(artifact: Artifact, runId: string): PlanModel | null {
+export function derivePlan(artifact: Artifact): PlanModel | null {
   const content = artifact.content;
   if (!isStandardV1Plan(content)) return null;
   const files = Array.isArray(content.scope?.files) ? content.scope.files : [];
@@ -215,7 +133,6 @@ export function derivePlan(artifact: Artifact, runId: string): PlanModel | null 
     scopeFiles: files.filter((f) => isRecord(f) && typeof f.path === 'string'),
     approachStepCount: Array.isArray(content.approach) ? content.approach.length : 0,
     acceptanceCriteria: readPlanAcceptanceCriteria(content),
-    evidence: evidenceRefFor(artifact, runId),
   };
 }
 
@@ -235,6 +152,7 @@ export interface ReviewVerdictRow {
   stageKind: GateViewStageKind;
   reviewerKind: string;
   reviewerModel: string;
+  persona?: string;
   authority: string;
   verdict: string;
   concerns: ReviewConcern[];
@@ -243,7 +161,6 @@ export interface ReviewVerdictRow {
   stageId: string | null;
   ts: string;
   entryHash: string;
-  evidence: EvidenceRef;
 }
 
 /** Decode one plan_reviewed / implement_reviewed entry, or null. */
@@ -270,6 +187,7 @@ export function decodeReviewVerdict(entry: AuditEntry): ReviewVerdictRow | null 
     stageKind,
     reviewerKind: str(p.reviewer_kind) ?? '',
     reviewerModel: str(p.reviewer_model) ?? '',
+    persona: nonEmpty(p.persona),
     authority: str(p.authority) ?? '',
     verdict: p.verdict,
     concerns,
@@ -278,7 +196,6 @@ export function decodeReviewVerdict(entry: AuditEntry): ReviewVerdictRow | null 
     stageId: entry.stage_id,
     ts: entry.ts,
     entryHash: entry.entry_hash,
-    evidence: evidenceRefFor(entry, entry.run_id),
   };
 }
 
@@ -430,10 +347,12 @@ export interface PolicyDiffEntry {
 
 /**
  * Decode a policy_evaluated payload's `diff` (backend/internal/policy
- * EvaluationPayload.Diff). null when the payload has no readable diff array.
+ * EvaluationPayload.Diff). null when the payload has no readable diff array, or
+ * when the check was skipped: its empty diff means unread, not unchanged.
  */
 export function decodePolicyDiff(payload: unknown): PolicyDiffEntry[] | null {
   if (!isRecord(payload) || !Array.isArray(payload.diff)) return null;
+  if (nonEmpty(payload.skip_reason) !== undefined) return null;
   const out: PolicyDiffEntry[] = [];
   for (const d of payload.diff) {
     if (!isRecord(d) || typeof d.path !== 'string') return null;
@@ -508,24 +427,30 @@ export interface AcceptanceTallies {
 
 export interface AcceptanceOutcome {
   verdict: string;
+  sequence: number;
+  /** Replayed scenarios that failed. The tallies count only the plan's checks. */
+  failedScenarios: string[];
   failureMode?: string;
-  artifactId: string;
+  /** Absent when Fishhawk skipped the run because nothing could be checked. */
+  artifactId?: string;
   contentHash: string;
   stageId: string | null;
   tallies: AcceptanceTallies;
-  evidence: EvidenceRef;
 }
 
 /** Decode an acceptance_outcome_recorded entry, or null. */
 export function decodeAcceptanceOutcome(entry: AuditEntry): AcceptanceOutcome | null {
   if (entry.category !== 'acceptance_outcome_recorded') return null;
   const p = entry.payload;
-  if (!isRecord(p) || typeof p.verdict !== 'string' || typeof p.artifact_id !== 'string') {
-    return null;
-  }
+  if (!isRecord(p) || typeof p.verdict !== 'string') return null;
+  const artifactId = nonEmpty(p.artifact_id);
+  if (artifactId === undefined && p.verdict !== 'not_validated') return null;
   const out: AcceptanceOutcome = {
     verdict: p.verdict,
-    artifactId: p.artifact_id,
+    sequence: entry.sequence,
+    failedScenarios: Array.isArray(p.failed_scenario_ids)
+      ? p.failed_scenario_ids.filter((id): id is string => typeof id === 'string')
+      : [],
     contentHash: str(p.content_hash) ?? '',
     stageId: entry.stage_id ?? str(p.stage_id) ?? null,
     tallies: {
@@ -535,8 +460,8 @@ export function decodeAcceptanceOutcome(entry: AuditEntry): AcceptanceOutcome | 
       undecidable: num(p.criteria_undecidable) ?? 0,
       total: num(p.criteria_total) ?? 0,
     },
-    evidence: evidenceRefFor(entry, entry.run_id),
   };
+  if (artifactId !== undefined) out.artifactId = artifactId;
   const failureMode = nonEmpty(p.failure_mode);
   if (failureMode !== undefined) out.failureMode = failureMode;
   return out;
@@ -618,7 +543,6 @@ export interface ApprovalRow {
   stageId: string | null;
   ts: string;
   sequence: number;
-  evidence: EvidenceRef;
 }
 
 /**
@@ -637,7 +561,6 @@ export function decodeApproval(entry: AuditEntry): ApprovalRow | null {
     stageId: entry.stage_id,
     ts: entry.ts,
     sequence: entry.sequence,
-    evidence: evidenceRefFor(entry, entry.run_id),
   };
   const approver = nonEmpty(p.approver);
   if (approver !== undefined) row.approver = approver;
@@ -691,7 +614,6 @@ export interface MergeOutcome {
   commitSha?: string;
   actor?: string;
   ts: string;
-  evidence: EvidenceRef;
 }
 
 export interface MergeVerdict {
@@ -699,7 +621,6 @@ export interface MergeVerdict {
   prUrl?: string;
   actor?: string;
   ts: string;
-  evidence: EvidenceRef;
 }
 
 export interface MergeModel {
@@ -712,7 +633,6 @@ export interface MergeModel {
 function decodeMergeOutcome(entry: AuditEntry): MergeOutcome | null {
   const p = entry.payload;
   if (!isRecord(p)) return null;
-  const evidence = evidenceRefFor(entry, entry.run_id);
   const actor = entry.actor_subject ?? undefined;
   switch (entry.category) {
     case 'pr_merged':
@@ -723,7 +643,6 @@ function decodeMergeOutcome(entry: AuditEntry): MergeOutcome | null {
         commitSha: nonEmpty(p.head_sha),
         actor: nonEmpty(p.merger) ?? actor,
         ts: entry.ts,
-        evidence,
       };
     case 'merge_observation_recorded':
       return {
@@ -733,7 +652,6 @@ function decodeMergeOutcome(entry: AuditEntry): MergeOutcome | null {
         commitSha: nonEmpty(p.merge_commit_sha),
         actor,
         ts: nonEmpty(p.merged_at) ?? entry.ts,
-        evidence,
       };
     case 'pr_closed_without_merge':
       return {
@@ -742,7 +660,6 @@ function decodeMergeOutcome(entry: AuditEntry): MergeOutcome | null {
         prUrl: nonEmpty(p.pr_url),
         actor: nonEmpty(p.closer) ?? actor,
         ts: entry.ts,
-        evidence,
       };
     default:
       return null;
@@ -769,118 +686,10 @@ export function deriveMerge(entries: readonly AuditEntry[]): MergeModel | null {
           prUrl: nonEmpty(e.payload.pr_url),
           actor: e.actor_subject ?? undefined,
           ts: e.ts,
-          evidence: evidenceRefFor(e, e.run_id),
         };
       }
     }
   }
   if (outcome === null && verdict === null) return null;
   return { outcome, verdict };
-}
-
-// ---------------------------------------------------------------------------
-// Gate vs auto-advance classification + the gate timeline
-// ---------------------------------------------------------------------------
-
-export type TransitionTreatment = 'gate' | 'auto_advance' | 'other';
-
-export const GATE_CATEGORIES = [
-  'approval_submitted',
-  'acceptance_outcome_recorded',
-  'approval_predicate_rejected',
-] as const;
-
-export const AUTO_ADVANCE_CATEGORIES = ['run_auto_advanced', 'run_auto_driven'] as const;
-
-/** Every audit category classifyTransition treats as non-`other`. The loader fetches all of them. */
-export const TRANSITION_CATEGORIES = [...GATE_CATEGORIES, ...AUTO_ADVANCE_CATEGORIES] as const;
-
-const GATE_SET: ReadonlySet<string> = new Set(GATE_CATEGORIES);
-const AUTO_ADVANCE_SET: ReadonlySet<string> = new Set(AUTO_ADVANCE_CATEGORIES);
-
-/**
- * Classify an audit entry: a human/verdict decision point is a `gate`; a
- * mechanical drive-engine step is an `auto_advance`; everything else `other`.
- * This drives the distinct visual treatment in the narrative timeline.
- */
-export function classifyTransition(entry: Pick<AuditEntry, 'category'>): TransitionTreatment {
-  if (GATE_SET.has(entry.category)) return 'gate';
-  if (AUTO_ADVANCE_SET.has(entry.category)) return 'auto_advance';
-  return 'other';
-}
-
-const PARKED_GATE_STATES: ReadonlySet<StageState> = new Set<StageState>([
-  'awaiting_approval',
-  'awaiting_deploy_approval',
-]);
-
-/**
- * Classify a stage from its STATE (approval condition 3): a stage parked at a
- * human gate is a `gate` even before any audit entry records a decision.
- */
-export function classifyStage(stage: Pick<Stage, 'state'>): TransitionTreatment {
-  return PARKED_GATE_STATES.has(stage.state) ? 'gate' : 'other';
-}
-
-export interface TimelineTransition {
-  category: string;
-  treatment: TransitionTreatment;
-  sequence: number;
-  ts: string;
-  evidence: EvidenceRef;
-}
-
-export interface TimelineStage {
-  stage: Stage;
-  /** From the stage's own state: `gate` while parked at an approval gate. */
-  treatment: TransitionTreatment;
-  transitions: TimelineTransition[];
-}
-
-export interface GateTimeline {
-  stages: TimelineStage[];
-  /** Transitions not tagged with any listed stage (run-level auto-advances, etc.). */
-  runTransitions: TimelineTransition[];
-}
-
-/**
- * Annotate the run's stages (by sequence) with their state-derived treatment
- * and attach each classified transition entry to its stage, oldest first.
- * Entries classified `other` are omitted — the raw #audit list keeps them.
- */
-export function deriveGateTimeline(
-  stages: readonly Stage[],
-  entries: readonly AuditEntry[],
-): GateTimeline {
-  const byStage = new Map<string, TimelineTransition[]>();
-  const runTransitions: TimelineTransition[] = [];
-  const stageIds = new Set(stages.map((s) => s.id));
-  for (const e of [...entries].sort((a, b) => a.sequence - b.sequence)) {
-    const treatment = classifyTransition(e);
-    if (treatment === 'other') continue;
-    const t: TimelineTransition = {
-      category: e.category,
-      treatment,
-      sequence: e.sequence,
-      ts: e.ts,
-      evidence: evidenceRefFor(e, e.run_id),
-    };
-    if (e.stage_id && stageIds.has(e.stage_id)) {
-      const list = byStage.get(e.stage_id) ?? [];
-      list.push(t);
-      byStage.set(e.stage_id, list);
-    } else {
-      runTransitions.push(t);
-    }
-  }
-  return {
-    stages: [...stages]
-      .sort((a, b) => a.sequence - b.sequence)
-      .map((stage) => ({
-        stage,
-        treatment: classifyStage(stage),
-        transitions: byStage.get(stage.id) ?? [],
-      })),
-    runTransitions,
-  };
 }
