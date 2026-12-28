@@ -3,8 +3,14 @@ package captain
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 const testRepo = "kuhlman-labs/fishhawk"
@@ -310,5 +316,146 @@ func TestEventPayload_BriefKeysOnlyOnOffer(t *testing.T) {
 				t.Errorf("%s: key %s present=%v, want %v (payload %s)", kind, k, present, want, raw)
 			}
 		}
+	}
+}
+
+type evidenceEventCase struct {
+	name     string
+	event    Event
+	legacy   string
+	eligible bool
+}
+
+func evidenceEvents() []evidenceEventCase {
+	v := true
+	return []evidenceEventCase{
+		{"claim", Event{Kind: CategoryClaimed, Repo: "org/demo", Subject: "github:a", IdentityVerified: true, ClaimVerified: &v, PredicateBasis: "min_permission:write", PagePending: true},
+			`{"repo":"org/demo","subject":"github:a","identity_verified":true,"claim_verified":true,"predicate_basis":"min_permission:write","page_pending":true}`, true},
+		{"offer", Event{Kind: CategoryHandoverOffered, Repo: "org/demo", Subject: "github:a", IdentityVerified: true, Successor: "github:b", SuccessorIdentityVerified: true, Brief: OfferBrief{Hash: "bh", FromSequence: 1, ToSequence: 2}},
+			`{"repo":"org/demo","subject":"github:a","identity_verified":true,"successor":"github:b","successor_identity_verified":true,"brief_hash":"bh","brief_from_sequence":1,"brief_to_sequence":2}`, true},
+		{"withdrawal", Event{Kind: CategoryHandoverWithdrawn, Repo: "org/demo", Subject: "github:a", IdentityVerified: true, Successor: "github:b", OfferEntryHash: "h2"},
+			`{"repo":"org/demo","subject":"github:a","identity_verified":true,"successor":"github:b","offer_entry_hash":"h2"}`, false},
+		{"acceptance", Event{Kind: CategoryAssigned, Repo: "org/demo", Subject: "github:b", IdentityVerified: true, PreviousCaptain: "github:a", OfferEntryHash: "h2"},
+			`{"repo":"org/demo","subject":"github:b","identity_verified":true,"offer_entry_hash":"h2","previous_captain":"github:a"}`, true},
+		{"relinquishment", Event{Kind: CategoryRelinquished, Repo: "org/demo", Subject: "github:b", IdentityVerified: true},
+			`{"repo":"org/demo","subject":"github:b","identity_verified":true}`, false},
+	}
+}
+
+func TestCaptainEvidencePayload(t *testing.T) {
+	const stamp = "2026-12-01T02:03:04.123456789Z"
+	const tuple = `{"provider":"github","host":"forge.example:8443","user_id":"9007199254740993"}`
+	wantTime := time.Date(2026, 12, 1, 2, 3, 4, 123456789, time.UTC)
+	for _, tc := range evidenceEvents() {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := tc.event.Payload()
+			if err != nil || string(raw) != tc.legacy {
+				t.Fatalf("legacy bytes = %s, %v", raw, err)
+			}
+			for _, withProof := range []bool{false, true} {
+				t.Run(fmt.Sprintf("proof=%t", withProof), func(t *testing.T) {
+					ev := tc.event
+					acct := uuid.New()
+					p := applyParams(&acct, ev.Repo, ev.Subject)
+					user := identity.ForgeUser{Provider: "github", Host: "forge.example:8443", UserID: 9007199254740993, Subject: ev.Subject}
+					if withProof {
+						p.VerifiedForgeUser = user
+					}
+					ev.bindSeatEvidence(p)
+					ev.seatPrecommitAt = stamp
+					want := strings.TrimSuffix(tc.legacy, "}")
+					if withProof && tc.eligible {
+						want += `,"verified_forge_identity":` + tuple
+					}
+					want += `,"seat_precommit_at":"` + stamp + `"}`
+					b, err := ev.Payload()
+					if err != nil || string(b) != want {
+						t.Fatalf("payload = %s, %v, want %s (check captain/README.md, server/docs/{auth,crew}.md, docs/api/v0.{md,openapi.yaml} and regenerate site reference)", b, err, want)
+					}
+					var m map[string]json.RawMessage
+					if err := json.Unmarshal(b, &m); err != nil {
+						t.Fatal(err)
+					}
+					evidence := decodeSeatEvidence(m, ev.Subject)
+					if !evidence.TimeValid || evidence.PrecommitAt != wantTime {
+						t.Fatalf("time = %v, valid=%v", evidence.PrecommitAt, evidence.TimeValid)
+					}
+					if evidence.IdentityValid != (withProof && tc.eligible) || (evidence.IdentityValid && evidence.User != user) {
+						t.Fatalf("identity = %+v, valid=%v", evidence.User, evidence.IdentityValid)
+					}
+				})
+			}
+		})
+	}
+
+	legacy := evidenceEvents()[0].legacy
+	live := func(raw string) State {
+		return Derive("org/demo", []ChainEntry{{Sequence: 1, Category: CategoryClaimed, Payload: json.RawMessage(raw)}})
+	}
+	check := func(t *testing.T, user, sample string, validUser, validTime bool) {
+		t.Helper()
+		raw := strings.TrimSuffix(legacy, "}")
+		if user != "" {
+			raw += `,"verified_forge_identity":` + user
+		}
+		if sample != "" {
+			raw += `,"seat_precommit_at":` + sample
+		}
+		raw += "}"
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatal(err)
+		}
+		evidence := decodeSeatEvidence(m, "github:a")
+		got, ok := evidence.User, evidence.IdentityValid
+		if ok != validUser {
+			t.Errorf("identity valid=%v, want %v", ok, validUser)
+		}
+		want := identity.ForgeUser{}
+		if validUser {
+			want = identity.ForgeUser{Provider: "github", Subject: "github:a", Host: "forge.example:8443", UserID: 9007199254740993}
+		}
+		if got != want {
+			t.Errorf("identity = %+v, want %+v", got, want)
+		}
+		at, ok := evidence.PrecommitAt, evidence.TimeValid
+		if ok != validTime || (validTime && at != wantTime) || (!validTime && !at.IsZero()) {
+			t.Errorf("time = %v valid=%v, want valid=%v", at, ok, validTime)
+		}
+		if state := live(raw); state.Current == nil || !reflect.DeepEqual(state, live(legacy)) {
+			t.Errorf("extension changed live state: %+v", state)
+		}
+	}
+	t.Run("unsupported-subject", func(t *testing.T) {
+		fields := map[string]json.RawMessage{"verified_forge_identity": json.RawMessage(strings.Replace(tuple, "github", "other", 1))}
+		if e := decodeSeatEvidence(fields, "other:a"); e.IdentityValid || e.User != (identity.ForgeUser{}) {
+			t.Errorf("unsupported provider with matching subject: %+v", e)
+		}
+	})
+	for name, raw := range map[string]string{
+		"absent": "", "null": "null", "empty": "{}", "wrong-type": "true", "malformed": `"bad"`,
+		"missing-provider":     `{"host":"forge.example","user_id":"71"}`,
+		"missing-host":         `{"provider":"github","user_id":"71"}`,
+		"missing-id":           `{"provider":"github","host":"forge.example"}`,
+		"unsupported-provider": strings.Replace(tuple, "github", "other", 1),
+		"provider-mismatch":    strings.Replace(tuple, "github", "gitlab", 1),
+		"invalid-host":         strings.Replace(tuple, "forge.example", "FORGE.example", 1),
+		"extra-member":         strings.Replace(tuple, "{", `{"extra":"x",`, 1),
+	} {
+		t.Run(name, func(t *testing.T) { check(t, raw, `"`+stamp+`"`, false, true) })
+	}
+	for name, id := range map[string]string{
+		"numeric": "71", "noncanonical": `"071"`, "sign": `"+71"`, "negative": `"-71"`, "fraction": `"7.1"`,
+		"zero": `"0"`, "overflow": `"9223372036854775808"`, "null-id": "null", "empty-id": `""`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			check(t, strings.Replace(tuple, `"9007199254740993"`, id, 1), `"`+stamp+`"`, false, true)
+		})
+	}
+	for name, raw := range map[string]string{
+		"missing": "", "null": "null", "empty": `""`, "wrong-type": "42", "malformed": `"bad"`,
+		"noncanonical": `"2026-12-01T02:03:04.100Z"`, "offset": `"2026-12-01T02:03:04+00:00"`, "zero": `"0001-01-01T00:00:00Z"`,
+	} {
+		t.Run("time-"+name, func(t *testing.T) { check(t, tuple, raw, true, false) })
 	}
 }
