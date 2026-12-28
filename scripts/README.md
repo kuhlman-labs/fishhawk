@@ -1347,6 +1347,12 @@ apt retries and an `archive.ubuntu.com` mirror fallback if
 `azure.archive.ubuntu.com` fails to resolve, #5177) for `test-dev`. The
 `backend-rest` Go leg uses the same install for the MCP shim's real .env
 evaluator tests and logs each shim test result with `go test -v`.
+`ci.yml` and the four release workflows download the pinned golangci-lint
+installer to a file, with up to five retries in about two minutes, and then run
+it. Never pipe a download into a shell or `tar`: a step without `shell: bash`
+has no `pipefail`, so a failed download would pass the step (#6506).
+`test-ci-workflows.py` refuses the usual forms in every workflow and action
+`run` step under `.github/`; it does not read script files that a step calls.
 The prompt check uses the PR base SHA or the push's BEFORE SHA, with full
 history; comparing a main push to `origin/main` would compare the commit to
 itself and incorrectly skip evidence validation. No model key is needed.
