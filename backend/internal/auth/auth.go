@@ -34,6 +34,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // Cookie names. The session cookie is HttpOnly + Secure +
@@ -117,6 +119,20 @@ type Session struct {
 	AccountID string
 
 	PlainText string
+
+	observation identity.ForgeUser
+}
+
+// VerifiedForgeUser returns the sign-in observation, or the zero value if
+// absent or no longer bound to this user. Current user data can invalidate
+// the stored observation but cannot supply any of its fields.
+func (s Session) VerifiedForgeUser(user *User) identity.ForgeUser {
+	o := s.observation
+	if user == nil || s.UserID == "" || s.UserID != user.ID || !o.Valid() ||
+		o.Provider != user.Provider || o.Subject != user.Provider+":"+user.GitHubLogin || o.UserID != user.GitHubUserID {
+		return identity.ForgeUser{}
+	}
+	return o
 }
 
 // IsExpired reports whether the session is past either of its
