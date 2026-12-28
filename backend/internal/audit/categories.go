@@ -857,6 +857,7 @@ var KnownCategories = map[string]struct{}{
 	"fixup_report_obligations_declared":       {},
 	"fixup_reporting_obligation_undelivered":  {},
 	"installation_token_issued":               {},
+	"signing_key_issued":                      {}, // a run signing key was issued: auth_method, caller kind and subject, peer address and the public key's sha256, never the private half (server/signing_admission.go) — INTERNAL, not an issue-comment surface
 	"integration_commit_recorded":             {},
 	"invariant_violation":                     {},
 	"issue_commented":                         {},

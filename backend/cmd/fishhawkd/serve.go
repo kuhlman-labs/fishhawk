@@ -2267,7 +2267,7 @@ func runServe(args []string, logSink io.Writer) int {
 	registerOpsMonitorDispatchHoldFlag(fs, opsMonitorFlagSet)
 	oidcAudience := fs.String("oidc-audience",
 		envOr("FISHHAWKD_OIDC_AUDIENCE", ""),
-		"GitHub Actions OIDC audience the signing-key endpoint requires; when set, callers must present a valid id_token whose aud matches this value")
+		"GitHub Actions OIDC audience the signing-key endpoint requires; when set, callers must present a valid id_token whose aud matches this value. The runner sends none yet, so setting this stops it from getting a key")
 	oidcJWKSURL := fs.String("oidc-jwks-url",
 		envOr("FISHHAWKD_OIDC_JWKS_URL", ""),
 		"override the JWKS URL (defaults to GitHub's published endpoint); useful for testing")
@@ -3562,8 +3562,8 @@ func runServe(args []string, logSink io.Writer) int {
 	}
 
 	// OIDC verification on the signing-key endpoint. Off when no
-	// audience is configured — that's the v0 self-execution
-	// posture. With an audience, every signing-key request must
+	// audience is configured; the endpoint then serves only direct
+	// local requests. With an audience, every signing-key request must
 	// carry a GitHub-signed JWT whose claims bind to the run's
 	// repo + workflow_id.
 	if *oidcAudience != "" {
@@ -3579,7 +3579,7 @@ func runServe(args []string, logSink io.Writer) int {
 		}
 		cfg.OIDCAudience = *oidcAudience
 	} else {
-		logger.Warn("FISHHAWKD_OIDC_AUDIENCE not set; signing-key endpoint accepts unauthenticated requests")
+		logger.Warn("FISHHAWKD_OIDC_AUDIENCE not set; signing keys are issued without authentication, to requests that look local; block POST /v0/runs/{run_id}/signing-key at any proxy on this machine")
 	}
 
 	// Role resolver for the approval handler. Wired only when the

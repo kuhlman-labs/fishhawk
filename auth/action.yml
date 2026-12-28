@@ -82,7 +82,10 @@ runs:
           -H "Authorization: Bearer ${OIDC_JWT}" \
           -H "Content-Type: application/json" \
           --data '{}' \
-          "${ENDPOINT}")"
+          "${ENDPOINT}")" || {
+          echo "::error::The backend gave no installation token. GitHub Actions runners are not supported yet: they get no signing key, with or without OIDC verification on the backend. Use the local runner (fishhawk run start --runner-kind local --repo <owner/name> --workflow feature_change --issue <n>)." >&2
+          exit 1
+        }
         TOKEN="$(printf '%s' "$BACKEND_RESP" | jq -r .token)"
         if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
           echo "::error::Backend response missing token: $BACKEND_RESP" >&2

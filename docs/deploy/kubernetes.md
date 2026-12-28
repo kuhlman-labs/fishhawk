@@ -455,6 +455,9 @@ path applies: a runner executing on a GitHub-hosted CI runner sees its *own*
 loopback, not yours — end-to-end local viewing requires the runner to run on this
 host (the `runner_kind=local` flow).
 
+The local values file sets `config.oidcAudience`. The runner sends no OIDC token
+yet, so it gets no signing key while an audience is set, and stages do not start.
+
 To re-establish the Jaeger forward later:
 
 ```sh

@@ -481,7 +481,8 @@ fishhawk init [--preset low|medium|high] [--shape app|config-only] \
    with `fishhawk run start --runner-kind local` + `fishhawk runner start` —
    with the GitHub Actions path (`.github/workflows/fishhawk.yml`,
    `vars.FISHHAWK_BACKEND_URL`, the reviewer API-key secrets) as the labelled
-   alternative.
+   alternative. That path is not usable yet: a GitHub Actions runner gets no
+   signing key from the backend, with or without OIDC verification configured.
 7. **Runs the `doctor` preflight** so `init` finishes by telling the operator
    exactly which first-run rungs still need attention.
 

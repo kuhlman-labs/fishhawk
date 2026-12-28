@@ -5,6 +5,12 @@
 # or someone comments `/fishhawk run`, the backend creates a run + stages
 # and dispatches this workflow with the run/stage UUIDs as inputs.
 #
+# NOT USABLE YET: the runner sends no OIDC token when it asks for its
+# signing key, so a job here gets no key from the backend, with or without
+# OIDC verification configured. Use the local runner
+# (`fishhawk run start --runner-kind local
+# --repo <owner/name> --workflow feature_change --issue <n>`).
+#
 # Unlike Fishhawk's own in-repo workflow (which references the runner and
 # auth composite actions by local path), this template pins the PUBLISHED,
 # versioned actions so it works in any repository that installs the App.

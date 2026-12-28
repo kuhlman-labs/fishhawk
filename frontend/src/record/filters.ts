@@ -29,6 +29,7 @@ const ROUTINE = new Set([
   'campaign_issue_settled',
   'mcp_token_issued',
   'installation_token_issued',
+  'signing_key_issued',
 ]);
 
 /** The default. It says what it leaves out, and a failure is never routine. */

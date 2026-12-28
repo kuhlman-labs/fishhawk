@@ -295,6 +295,10 @@ the reason but did not carry it — check the same log line.
 
 ## Runner gate isolation (ADR-063)
 
+> **Runners must be on the backend's own machine.** The backend issues signing keys only to direct requests from its own machine, and the runner sends no OIDC token yet. A runner on another host, in CI or behind the ingress gets no key, with or without OIDC verification, and its stages stop at `issue_key`.
+>
+> **Block `POST /v0/runs/{run_id}/signing-key` at every proxy or port forward on the backend's machine.** One that adds no forwarding header makes a remote caller look local, whether it rewrites `Host` or passes the client's through.
+
 The runner executes spec-supplied gate commands (the committed-tree verify gates, the `diff_coverage` measurement, the auto-format absorb) on its own host, and the checkout they run over is agent-authored. ADR-063 ([#2127](https://github.com/kuhlman-labs/fishhawk/issues/2127)) contains that execution; this section is the operator posture for a Mode 1 runner host. It states what to install, what never to do, and what each fallback leaves open. The contract lives in [`runner/internal/gateiso/README.md`](../../runner/internal/gateiso/README.md); the runner-side summary and cleanup commands in [`runner/README.md`](../../runner/README.md) § "Gate isolation".
 
 ### Runtime requirement

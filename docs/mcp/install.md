@@ -62,6 +62,8 @@ fishhawk token login --backend-url http://localhost:8080
 export FISHHAWK_BACKEND_URL="https://app.fishhawk.example.com"
 ```
 
+**Runs need a runner on the backend's own machine.** A remote `FISHHAWK_BACKEND_URL` works for reads and approvals, but not for running stages: `runner_kind=local` spawns the runner on *this* host with that URL, and the backend issues signing keys only to direct requests from its own machine. To run stages, use the backend's plain loopback URL (`http://localhost:8080`) on the machine where `fishhawkd` runs, with OIDC verification off.
+
 The MCP server resolves its bearer through a three-rung ladder at startup: **`FISHHAWK_API_TOKEN` wins when set**; when empty, the credential stored for the resolved backend URL is used; when neither yields a usable token it **fails at startup** with a precise error naming `fishhawk token login` and the backend URL (not-found, empty-token, expired, and corrupt-store are four distinct messages). There is still no "anonymous" mode — every tool round-trips the API. If you would rather keep the token in the environment, `export FISHHAWK_API_TOKEN="<your token>"` before the next step and it takes precedence over the store.
 
 ### 4. Register with Claude Code
@@ -135,7 +137,7 @@ For the local-runner flow ([E22 / #389](https://github.com/kuhlman-labs/fishhawk
 | `spec_file` | Explicit spec path, overrides `working_dir` auto-discovery. | Agent (rare; mostly for test scenarios). |
 | `issue` | GitHub issue number, `#N`, or `https://github.com/owner/repo/issues/N`. The MCP server shells to `gh issue view` and ships the title/body/url/number inline so the prompt builder reads the cache instead of needing an installation_id. Best-effort: a missing `gh` emits a warning on the tool result and the run proceeds without the cache. | Agent. |
 | `issue_context` | Pre-fetched issue payload (alternative to `issue`); only valid with `trigger_source=github_issue`. | Agent — when the agent already fetched the issue itself. |
-| `runner_kind` | `github_actions` (default) or `local`. The local-runner flow uses `local` so the dispatcher skips the workflow_dispatch hop and waits for `fishhawk runner start` to drive each stage. | Agent. |
+| `runner_kind` | `github_actions` (default) or `local`. Pass `local`, with the runner on the backend's own machine (step 3): a GitHub Actions runner gets no signing key from the backend yet, with or without OIDC verification configured. The local-runner flow uses `local` so the dispatcher skips the workflow_dispatch hop and waits for `fishhawk runner start` to drive each stage. | Agent. |
 
 The composition matches the CLI's `fishhawk run start --working-dir … --issue … --runner-kind local`. With `fishhawk_run_stage` ([ADR-024](https://github.com/kuhlman-labs/fishhawk/issues/433) / #434), the dialogue inside Claude Code can be entirely agent-driven — no terminal handoff:
 
@@ -168,6 +170,7 @@ Cancellation: cancelling the `fishhawk_run_stage` tool call sends `SIGTERM` to t
 | `the stored Fishhawk credential for <url> expired at …` on startup | The stored credential's `expires_at` is in the past. Re-run `fishhawk token login --backend-url <url>` (v0 tokens do not expire, so a nil expiry never triggers this). |
 | `cannot read the Fishhawk credential store for <url>` on startup | The store file is corrupt/unreadable. Fix or remove `~/.config/fishhawk/credentials` (path named in the error), then re-run `fishhawk token login`, or set `FISHHAWK_API_TOKEN`. |
 | Claude Code says the tool isn't available | The MCP add step didn't take. Re-run `claude mcp add fishhawk` and verify with `claude mcp list`. After rebuilding the binary, restart Claude Code so it re-spawns the MCP subprocess. |
+| A stage stops at `issue_key`, with `signing key unavailable` or a text about the backend's own machine | The runner got no signing key. It must run on the machine where `fishhawkd` runs and use its plain loopback URL, with OIDC verification off (step 3). |
 | `fishhawk: HTTP 401 (...)` from any tool | Token expired or invalid. Reissue via the backend's API-token surface. |
 | `fishhawk: HTTP 403 (insufficient_scope)` from a write tool | The token doesn't carry the required write scope (see the Write tools table). Reissue with `--scopes` including the right write scopes. |
 | `fishhawk: HTTP 404` from `fishhawk_get_plan` | Run id valid but the plan stage hasn't terminated — the tool returns a structured `no_plan_yet` response, not an error. Other 404s usually mean the run id is wrong. |

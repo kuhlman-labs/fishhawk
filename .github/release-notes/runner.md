@@ -10,7 +10,9 @@
 
 ## Fishhawk Runner
 
-GitHub Action that runs an agent under a Fishhawk workflow stage and ships the signed trace bundle to the backend. Pin via:
+Runs an agent under a Fishhawk workflow stage and ships the signed trace bundle to the backend. Use the standalone binary with the local runner (`fishhawk run start --runner-kind local --repo <owner/name> --workflow feature_change --issue <n>`).
+
+The GitHub Action is **not usable yet**: a GitHub Actions runner gets no signing key from the backend, with or without OIDC verification configured. Its pin, for when that changes:
 
 ```yaml
 - uses: kuhlman-labs/fishhawk/runner@runner/vX.Y.Z

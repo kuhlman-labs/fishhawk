@@ -4,6 +4,8 @@ Helm v3 chart (`apiVersion: v2`) shipping the fishhawkd workload — the
 k8s-deploy keystone (ADR-034 /
 [#846](https://github.com/kuhlman-labs/fishhawk/issues/846)).
 
+> **Runners must be on the backend's own machine.** The backend issues signing keys only to direct requests from its own machine, and the runner sends no OIDC token yet. A runner on another host, in CI or behind the ingress gets no key, with or without OIDC verification, and its stages stop at `issue_key`.
+
 ## Topology (`deployment.mode`, [#851](https://github.com/kuhlman-labs/fishhawk/issues/851))
 
 - **`allInOne`** (default) — a single Deployment of `replicaCount` pods
@@ -924,8 +926,8 @@ An out-of-tree values file written against 0.3.0 must be updated:
 | 0.3.0 (`minio.*`) | 0.4.0 (`rustfs.*`) |
 |---|---|
 | `minio.enabled` | `rustfs.enabled` |
-| `minio.image` | `rustfs.image` (`rustfs/rustfs:1.0.7`) |
-| `minio.mcImage` | `rustfs.bootstrapImage` (`amazon/aws-cli:2.44.3`) |
+| `minio.image` | `rustfs.image` (`rustfs/rustfs:1.1.0`) |
+| `minio.mcImage` | `rustfs.bootstrapImage` (`amazon/aws-cli:2.44.8`) |
 | `minio.rootUser` / `minio.rootPassword` | `rustfs.accessKey` / `rustfs.secretKey` |
 | `minio.{pullPolicy,apiPort,consolePort,bucket,createBucket,persistence,resources}` | same keys under `rustfs.` |
 | Service / PVC / Deployment `<fullname>-minio` | `<fullname>-rustfs` (`config.s3Endpoint` must follow) |

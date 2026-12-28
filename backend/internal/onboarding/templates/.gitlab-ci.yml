@@ -1,5 +1,10 @@
 # Fishhawk self-execution pipeline (GitLab CI/CD).
 #
+# NOT USABLE YET: a pipeline runner cannot prove its identity when it asks for
+# its signing key, so it gets no key from the backend. Use the local runner
+# (`fishhawk run start --forge gitlab --runner-kind local
+# --repo <group/project> --workflow feature_change --issue <n>`).
+#
 # This is the customer-side .gitlab-ci.yml the Fishhawk backend triggers via
 # the GitLab pipelines API (POST /projects/:id/pipeline). When a
 # Fishhawk-labeled issue lands or a merge request drives a stage, the backend
