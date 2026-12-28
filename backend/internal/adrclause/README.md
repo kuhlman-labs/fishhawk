@@ -71,10 +71,10 @@ rule coverage even with an effective claim.
 
 ### Approval evidence
 
-The internal `EvidenceProvider` has only a hermetic test implementation.
+Only hermetic tests implement the sealed `EvidenceProvider` today.
 One authenticated independent snapshot supplies immutable preimages,
-applicable histories, current comment versions and proof of ownership and
-seat assignment at each act. Check the full inventories on each source
+applicable histories, current comment versions and a separate resolver
+for the historical Captain at each act. Check the full inventories on each source
 issue and the independently designated batch issue. A known absence of a
 batch issue differs from missing designation evidence. For `github` on
 `github.com`, repository ID `1225682426`, only
@@ -147,6 +147,76 @@ Exhaustion or cancellation discards partial component proof. Affected
 records retain `history_limit` and original reasons. Independent grants and
 conflicts survive. Bound evidence bytes, act counts, graph size and deadlines
 at the caller in addition to the archive limits below.
+
+### Historical Captain for declaration acts
+
+[Ratified ADR-170, pending transcription](https://github.com/kuhlman-labs/fishhawk/issues/6354)
+amends ADR-083 rules 2 and 5 for identity evidence and rule 6 solely for
+manual declaration provenance. Live admission, predicates and quorum are
+unchanged. The reader has a compile-time dependency on
+[`captain`](../captain/README.md#historical-evidence-for-manual-adr-declarations).
+It never calls the forge or asks for the current Captain.
+
+After validating the envelope, pin comment versions and discard any
+prefilled ownership, seat or gap on the copies. Resolve each approval,
+withdrawal, replacement and edit at its own current version time. Only
+the example provider restores synthetic pairs by occurrence. The ordinary
+snapshot retains no handles, resolver or loaded histories. Issue-body
+placements still use the provider-attested `Rulings.Captains` inventory
+independently. Reconsider that boundary in #6366.
+
+1. Use the ADR-105 provider, host and immutable repository ID. One
+   ownership epoch must cover the entire act range, including forge
+   precision and clock error. Only then load the owning workspace's
+   ADR-057 chain through its authenticated head, once per snapshot.
+   A current account match, name observation or stray report cannot
+   establish historical ownership.
+2. Bind the case-folded name throughout each event's possible time
+   range. Continuous same-owner renames preserve proof. Gaps, reuse and
+   contradictory bindings interrupt it. A transfer starts a fresh epoch
+   even within the same workspace. Tenures are half-open and clipped to
+   ownership, name and ADR-148 mark evidence through the cut.
+3. Require contemporaneous identity and affirmative evidence of an
+   unmarked or inapplicable seat. Match the actor's verified numeric ID
+   on the same provider and host. The acting cookie's observation comes
+   from the OAuth profile read before session creation. The seven-day
+   session limit and subsequent event write allow an observation slightly
+   older than seven days. After a rename and login reuse, the person
+   using a login can differ from the sign-in identity.
+4. Pending a Captain decision, require the matching offer to identify
+   the independently proven outgoing holder at offer time. Acceptance
+   ends that tenure. A verified successor cannot repair an unproven offer.
+   Dependent acts retain `seat_offer_unproven` with the comment ID.
+
+For an offline example, `TestDeclarationSeatSnapshot/offer-gap` checks
+a claim followed by a proofless offer and verified acceptance. Earlier
+approvals still support their clauses. Only conclusions depending on
+the successor's approval become `INCOMPLETE`. For each relevant change,
+an act must end strictly before the pre-commit sample minus writer error
+or start strictly after the independent committed read plus observer
+error. Ties and overlaps withhold proof.
+
+### Before the pilot
+
+This repository's workflow declares neither `min_permission` nor `member_of`.
+claim_verified alone is not sufficient proof; see #6561 and #6562.
+
+Three Captain decisions remain open in
+[#6561](https://github.com/kuhlman-labs/fishhawk/issues/6561). They concern
+whether an unproven offer may count, how the first proven tenure begins,
+and whether `claim_verified` may count as proof.
+
+Every production manual declaration act remains `INCOMPLETE` until
+[#6366](https://github.com/kuhlman-labs/fishhawk/issues/6366) supplies
+independent evidence. #6366 must not count any act before #6561 is
+answered. Its collector owns authentication and retention of the
+provisional ownership, visibility, clock error and resolution, continuous
+observer coverage and mark inputs. Only controlled fixtures supply them
+here. Writes before collection have a permanent gap. A later read cannot
+recover the missing observation. A subject, flag, later sign-in, current
+account match or operator assertion cannot repair missing identity,
+ownership, timing or mark evidence. Any new attestation, authority or
+live transition requires a separate Captain decision.
 
 ## Reading one revision
 
