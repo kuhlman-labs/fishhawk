@@ -107,9 +107,10 @@ func (d driver) run(ctx context.Context, dsn string, in attemptInput, proof trus
 		return r, fmt.Errorf("commit: %w", pgx.ErrTxCommitRollback)
 	case tag.String() != "COMMIT":
 		return r, errors.New("commit: missing positive acknowledgment")
-	case !b.acknowledgeCommit():
-		return r, errors.New("commit: watchdog expired before acknowledgment")
 	}
+	// pgx received COMMIT. Expiry or cancellation while returning the
+	// tag cannot undo that evidence or establish when locks were released.
+	b.stop()
 	r.Outcome = committed
 	return r, nil
 }

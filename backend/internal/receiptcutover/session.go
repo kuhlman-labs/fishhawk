@@ -84,9 +84,9 @@ func parseMigrationURL(dsn string) (*url.URL, string, error) {
 	if host == "" || strings.Contains(host, ",") || (u.Port() != "" && q.Has("port")) {
 		return nil, "", errTarget
 	}
-	// Use the same canonical query encoding as migrate.FilterCustomQuery
-	// after excluding all custom keys above.
-	u.RawQuery = q.Encode()
+	// pgx keeps literal plus signs. Encode spaces as %20 while leaving
+	// escaped plus signs (%2B) and all other escapes intact.
+	u.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
 	return u, host, nil
 }
 
@@ -343,6 +343,14 @@ func (s *ownerSession) recheck(tx pgx.Tx) error {
 	if err := s.check(row); err != nil {
 		return err
 	}
+	// Tighten the observation floor on the locked session without
+	// granting any more time than the startup sample allowed.
+	now := row.Now
+	if !now.Valid || now.InfinityModifier != pgtype.Finite ||
+		now.Time.Before(s.server.sample) || !now.Time.Before(s.server.cutoff) {
+		return errServerTime
+	}
+	s.server.sample = now.Time
 	if err := s.claim.recheck(ctx, s.identity); err != nil {
 		return err
 	}
@@ -386,7 +394,7 @@ func (s *ownerSession) before(q sessionSQL, phase func() (budgetWindow, error)) 
 }
 
 // Only teardown may use an independent context. Never extend a statement
-// or COMMIT. Leave the watchdog armed until the connection is discarded.
+// or COMMIT. Keep the watchdog armed through the COMMIT reply.
 const teardownLimit = 5 * time.Second
 
 func rollbackSession(tx pgx.Tx) error {

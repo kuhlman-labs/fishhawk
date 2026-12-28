@@ -43,6 +43,7 @@ func TestCutoverKeys(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				checkRIMultiplicity(t, keys, rows, keyCount)
 				checkKeyInventory(t, rows)
 				checkKeyFields(t, rows)
 			})
@@ -185,6 +186,29 @@ func checkKeyFields(t *testing.T, rows []catalogRow) {
 		seen[row.Section] = true
 	}
 }
+
+// PG16 generates RI triggers in pairs. Exercise a single missing or
+// duplicated projected row without modifying system catalogs.
+func checkRIMultiplicity(t *testing.T, p catalogProjection, rows []catalogRow, count func(int) string) {
+	t.Helper()
+	i := slices.IndexFunc(rows, func(r catalogRow) bool { return r.Section == "ri" })
+	t.Run("ri-missing", func(t *testing.T) {
+		requireCatalogError(t, compareCatalog(p.reference, slices.Delete(slices.Clone(rows), i, i+1)), count(-1))
+	})
+	t.Run("ri-duplicate", func(t *testing.T) {
+		requireCatalogError(t, compareCatalog(p.reference, slices.Insert(slices.Clone(rows), i, rows[i])), count(1))
+	})
+}
+
+// Rebuild the two runs FKs in reverse migration order. The new trigger
+// OIDs must not enter either reference.
+var reorderedFKs = relationDrift{"ri-recreated",
+	`ALTER TABLE public.run_terminal_clocks DROP CONSTRAINT run_terminal_clocks_run_id_fkey,
+		ADD CONSTRAINT run_terminal_clocks_run_id_fkey FOREIGN KEY(run_id) REFERENCES public.runs(id) ON DELETE CASCADE;
+	ALTER TABLE public.operator_action_receipts DROP CONSTRAINT operator_action_receipts_target_run_id_fkey,
+		ADD CONSTRAINT operator_action_receipts_target_run_id_fkey FOREIGN KEY(target_run_id) REFERENCES public.runs(id) ON DELETE CASCADE`,
+	`SELECT a.oid < b.oid FROM pg_constraint a, pg_constraint b
+	 WHERE a.conname='run_terminal_clocks_run_id_fkey' AND b.conname='operator_action_receipts_target_run_id_fkey'`, ""}
 
 func keyCount(delta int) string {
 	return fmt.Sprintf("catalog row count %d, expected 74", 74+delta)
@@ -345,9 +369,9 @@ func foreignKeyDrifts() []relationDrift {
 			ADD CONSTRAINT operator_action_receipts_audit_entry_id_fkey FOREIGN KEY(audit_entry_id) REFERENCES public.audit_entries(id) ON DELETE RESTRICT`,
 			`SELECT i.indisunique AND NOT i.indisprimary FROM pg_constraint k JOIN pg_index i ON k.conindid=i.indexrelid
 			WHERE k.conname='operator_action_receipts_audit_entry_id_fkey' AND i.indrelid='public.audit_entries'::regclass`, keyMismatch("binding", 1)},
-		// Move the clock DELETE before the receipt actions on runs. The
-		// first refusal must be the earlier receipt row's changed rank,
-		// before reaching the renamed clock trigger itself (row 72).
+		reorderedFKs,
+		// Moving the clock DELETE before the receipt actions invalidates
+		// only the renamed trigger's own generated name.
 		{"ri-order", `DO $$ DECLARE n text; BEGIN
 			SELECT tgname INTO STRICT n FROM pg_trigger WHERE tgrelid='public.runs'::regclass
 				AND tgconstrrelid='public.run_terminal_clocks'::regclass AND tgtype=9;
@@ -355,7 +379,7 @@ func foreignKeyDrifts() []relationDrift {
 			END $$`,
 			`SELECT a.tgname>b.tgname FROM pg_trigger a,pg_trigger b WHERE a.tgrelid='public.runs'::regclass
 			AND b.tgrelid=a.tgrelid AND a.tgtype=9 AND b.tgtype=9 AND a.tgconstrrelid='public.operator_action_receipts'::regclass
-			AND b.tgconstrrelid='public.run_terminal_clocks'::regclass`, keyMismatch("ri", 67)},
+			AND b.tgconstrrelid='public.run_terminal_clocks'::regclass`, keyMismatch("ri", 72)},
 	}
 	// Preserve the generated-looking prefix and relative ordering. Only the
 	// suffix's local link to the actual trigger OID is broken.

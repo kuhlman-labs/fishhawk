@@ -174,7 +174,8 @@ type outcomeSocket struct {
 	net.Conn
 	mode                    string
 	commit, wrote, received atomic.Bool
-	expiredBeforeReturn     bool
+	closedAfterTag          bool
+	serverError             bool
 }
 
 func (c *outcomeSocket) Write(p []byte) (int, error) {
@@ -213,18 +214,24 @@ func (p *outcomeTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.C
 		// Leave a real failed transaction for the server to roll back.
 		_, _ = p.Conn().PgConn().Exec(ctx, "SELECT 1/0").ReadAll()
 	}
+	if c.mode == "server-error" {
+		// Violate a deferred constraint so COMMIT itself returns an error.
+		_, _ = p.Conn().PgConn().Exec(ctx, "CREATE TEMP TABLE conflict (n int UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO conflict VALUES (1),(1)").ReadAll()
+	}
 	c.commit.Store(true)
 	tag, err := p.Tx.Exec(ctx, sql, args...)
+	var pgErr *pgconn.PgError
+	c.serverError = errors.As(err, &pgErr) && pgErr.Code == "23505"
 	if err == nil && tag.String() == "COMMIT" {
 		switch c.mode {
 		case "wrong-tag":
 			return pgconn.NewCommandTag("SELECT 1"), nil
-		case "expiry-first":
+		case "watchdog-scheduled-first":
 			// Hold the reply at the transaction boundary until the original
 			// watchdog has closed the underlying socket.
 			time.Sleep(a.want.Total)
 			synctest.Wait()
-			c.expiredBeforeReturn = a.closes.Load() == 1 && errors.Is(a.b.ctx.Err(), context.Canceled)
+			c.closedAfterTag = a.closes.Load() == 1 && errors.Is(a.b.ctx.Err(), context.Canceled)
 		case "reply-first":
 			// The transport has supplied the positive reply. Advance only
 			// the reading, keeping timer dispatch frozen until acceptance.
@@ -353,10 +360,11 @@ func TestCutoverOutcome(t *testing.T) {
 	}{
 		{"confirmed", committed, "", true},
 		{"server-rollback", aborted, "commit: " + pgx.ErrTxCommitRollback.Error(), false},
+		{"server-error", unknown, "commit: unconfirmed submission or reply", false},
 		{"ambiguous-send", unknown, "commit: unconfirmed submission or reply", false},
 		{"missing-reply", unknown, "commit: unconfirmed submission or reply", true},
 		{"wrong-tag", unknown, "commit: missing positive acknowledgment", true},
-		{"expiry-first", unknown, "commit: watchdog expired before acknowledgment", true},
+		{"watchdog-scheduled-first", committed, "", true},
 		{"reply-first", committed, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,7 +393,8 @@ func TestCutoverOutcome(t *testing.T) {
 			run := func(t *testing.T) {
 				r, err := a.run(t.Context())
 				requireOutcome(t, r, err, tc.want, tc.problem)
-				if !socket.wrote.Load() || socket.received.Load() != (tc.name != "ambiguous-send") || socket.expiredBeforeReturn != (tc.name == "expiry-first") {
+				if !socket.wrote.Load() || socket.received.Load() != (tc.name != "ambiguous-send") || socket.closedAfterTag != (tc.name == "watchdog-scheduled-first") ||
+					socket.serverError != (tc.name == "server-error") {
 					t.Fatal("missing distinct commit transport evidence")
 				}
 				a.checkExit(t, db, r, true, 1, 0)
@@ -615,6 +624,7 @@ func checkTransitions(t *testing.T, db *fixture, read *pgx.Conn, historical uuid
 		}
 	})
 	t.Run("re-entry", func(t *testing.T) {
+		setState(terminal.ID, "running")
 		lower := value[time.Time](t, read, "SELECT clock_timestamp()")
 		setState(terminal.ID, "failed")
 		if value[string](t, read, clock, terminal.ID) == first || !value[bool](t, read, sameWrite, terminal.ID) ||

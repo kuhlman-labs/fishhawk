@@ -32,6 +32,16 @@ func (p catalogProjection) read(ctx context.Context, q sessionSQL, args ...any) 
 	if err != nil {
 		return nil, errors.New("unreadable catalog rows")
 	}
+	// Refuse these tracking faults even during reference capture. Never
+	// include candidate identifiers or ACL text in the diagnostic.
+	for _, row := range got {
+		switch row.Section {
+		case "public_execute":
+			return nil, errors.New("PUBLIC can EXECUTE a private routine. Restore the REVOKEs on public.fishhawk_track_run_terminal_clock() and public.fishhawk_reject_cutover_observation_change()")
+		case "tracker_order":
+			return nil, errors.New("track_terminal must fire after all RI triggers on public.runs")
+		}
+	}
 	return got, nil
 }
 

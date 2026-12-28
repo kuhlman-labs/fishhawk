@@ -75,7 +75,7 @@ func witnessOverlap(t *testing.T, reader *pgx.Conn, blocker uint32, key lockSamp
 	defer release()
 	w := waitForLock(t, ctx, reader, blocker, key.mode, call.done)
 	migrator := w.pid
-	phase := "pgx5 Open/ensureVersionTable"
+	phase := "pgx5 Open/ensureVersionTable (inferred from golang-migrate v4.20.1 call order)"
 	if dirty {
 		migrator = blocker
 		phase = "cutover behind Migrate.lock during up"

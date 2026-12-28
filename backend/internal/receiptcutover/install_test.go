@@ -224,6 +224,61 @@ func TestCutoverInstallFaults(t *testing.T) {
 		})
 	}
 
+	for _, name := range []string{"before-start", "at-cutoff", "null", "infinite", "regression"} {
+		t.Run("recheck/"+name, func(t *testing.T) {
+			before := snapshot(t, db)
+			f := newClaimFixture(t, db, tip)
+			a := lockedPreflight(t, db, f)
+			if name == "null" || name == "infinite" {
+				// pgx leaves Time zero for both. Put that instant inside
+				// the window so the bounds cannot mask the validity check.
+				var zero time.Time
+				a.s.server = serverWindow{sample: zero.Add(-time.Second), cutoff: zero.Add(time.Second)}
+			}
+			window := a.s.server
+			stamp := func(v time.Time) string { return "'" + v.Format(time.RFC3339Nano) + "'::timestamptz" }
+			locked := map[string]string{
+				"before-start": stamp(window.sample.Add(-time.Microsecond)),
+				"at-cutoff":    stamp(window.cutoff),
+				"null":         "NULL::timestamptz",
+				"infinite":     "'infinity'::timestamptz",
+				"regression":   stamp(window.sample.Add(4 * time.Second)),
+			}
+			p := &installProbe{Tx: a.tx}
+			p.change = func(sql string) string {
+				// Return the actual inserted instant. Keep the final read
+				// healthy so it cannot mask a lost intermediate sample.
+				var instant string
+				switch sql {
+				case sessionQuery:
+					instant = locked[name]
+				case insertObservation:
+					instant = stamp(window.sample.Add(3 * time.Second))
+				case installedQuery:
+					instant = stamp(window.sample.Add(5 * time.Second))
+				default:
+					return sql
+				}
+				return strings.Replace(sql, "pg_catalog.clock_timestamp()", instant, 1)
+			}
+			checked, err := a.s.preflight(p, f.src)
+			if name == "regression" {
+				if err != nil || a.s.server.cutoff != window.cutoff {
+					t.Fatalf("locked reading failed or extended cutoff: %v", err)
+				}
+				offset := len(p.queries)
+				if err = checked.install(); !errors.Is(err, errServerTime) {
+					t.Fatalf("expected server time refusal at insert, got %v", err)
+				}
+				requireInstallTrace(t, &p.sessionProbe, offset, insertObservation)
+			} else if !errors.Is(err, errServerTime) || checked != nil || len(p.queries) != 1 || p.queries[0] != sessionQuery || f.auth.reads.Load() != 0 {
+				t.Fatalf("expected server time refusal before preflight, got %v after %d statements", err, len(p.queries))
+			}
+			a.finish(t, db)
+			before.requireChanges(t, snapshot(t, db))
+		})
+	}
+
 	for _, tc := range []struct{ name, sql, witness, want string }{
 		{"observation", permitObservation, `SELECT NOT EXISTS (SELECT FROM pg_constraint
 			WHERE conname='receipt_cutover_observation_inert')`, "cutover observation barrier change failed"},

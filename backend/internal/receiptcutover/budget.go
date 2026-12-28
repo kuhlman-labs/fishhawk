@@ -201,7 +201,7 @@ func (b *budget) installing() (budgetWindow, error) {
 }
 
 // Pair one early database reading with the total remaining AFTER its
-// reply. Retain both instants for the final SQL predicate and readback.
+// reply. The locked recheck advances only sample, never cutoff.
 // PostgreSQL timestamps have microsecond precision.
 type serverWindow struct {
 	sample, cutoff time.Time
@@ -260,24 +260,14 @@ func (b *budget) watch() {
 	}
 }
 
-// Record a positive COMMIT reply immediately, before any further time
-// evaluation. If expiry won, even a later reply cannot resolve this
-// invocation. A winning reply says nothing about the time of release.
-func (b *budget) acknowledgeCommit() bool {
-	return b.stop()
-}
-
 // Join an in-flight close even if the caller is already canceled.
-// Only acknowledgeCommit uses the result.
-func (b *budget) stop() bool {
+func (b *budget) stop() {
 	b.mu.Lock()
-	active := b.ctx.Err() == nil
-	if active {
+	if b.ctx.Err() == nil {
 		b.stopped = true
 		b.cancel()
 	}
 	b.timer.Stop()
 	b.mu.Unlock()
 	<-b.done
-	return active
 }

@@ -590,7 +590,7 @@ func TestCutoverWatchdog(t *testing.T) {
 				// No positive reply by the original total deadline.
 				time.Sleep(unit)
 				synctest.Wait()
-				if p.closes.Load() != 1 || b.acknowledgeCommit() {
+				if p.closes.Load() != 1 || b.failure != errTotal {
 					t.Fatalf("expiry lost to late reply: closes=%d", p.closes.Load())
 				}
 				return
@@ -601,13 +601,14 @@ func TestCutoverWatchdog(t *testing.T) {
 				t.Fatalf("commit reply=%v err=%v", reply, err)
 			}
 			if name == "reply_before_late_evaluation" {
-				// Advance the sample past total after receipt, with the timer
-				// deliberately undispatched. Do not reclassify a known commit.
-				atElapsed(b, limits.Total+unit)
+				time.Sleep(unit)
+				synctest.Wait()
+				if p.closes.Load() != 1 || b.failure != errTotal {
+					t.Fatal("watchdog did not expire after reply")
+				}
+				return
 			}
-			if !b.acknowledgeCommit() {
-				t.Fatal("positive reply discarded")
-			}
+			b.stop()
 			time.Sleep(2 * unit)
 			synctest.Wait()
 			if p.closes.Load() != 0 {

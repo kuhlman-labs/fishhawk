@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -128,10 +129,10 @@ func (in attemptInput) validate(src releaseSource) (attempt, error) {
 	if err != nil {
 		return attempt{}, err
 	}
-	// 0139 uses the Unicode White_Space set at both edges and C
-	// collation's ASCII controls anywhere. Never rewrite a service name.
+	// Preserve the exact service bytes. Reject Unicode whitespace at
+	// either edge and all C0, DEL and C1 controls before consumption.
 	if in.Service == "" || !utf8.ValidString(in.Service) || strings.TrimSpace(in.Service) != in.Service ||
-		strings.ContainsFunc(in.Service, func(r rune) bool { return r < 32 || r == 127 }) {
+		strings.ContainsFunc(in.Service, unicode.IsControl) {
 		return attempt{}, errors.New("invalid database service")
 	}
 	id, err := uuid.Parse(in.ObservationID)

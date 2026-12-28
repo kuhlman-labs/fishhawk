@@ -570,6 +570,17 @@ func checkFallback(t *testing.T, db *fixture, tls bool) {
 
 func TestCutoverOneConnection(t *testing.T) {
 	db := newFixture(t)
+	t.Run("escaped-values", func(t *testing.T) {
+		const dsn = "postgres://owner:p%20%2B%25@127.0.0.1/clone?search_path=public&application_name=a%20b%2Bc%25&default_transaction_isolation=read%20committed"
+		cfg, _, err := migrationConfig(dsn)
+		if err != nil || cfg.Password != "p +%" || cfg.RuntimeParams["application_name"] != "a b+c%" ||
+			cfg.RuntimeParams["default_transaction_isolation"] != "read committed" {
+			t.Fatal("pgx did not receive exact escaped settings and password")
+		}
+		if _, _, err := migrationConfig(dsn + "&connect_timeout=private%20value"); err != errConfig {
+			t.Fatal("expected fixed settings error without URL, password or parameter values")
+		}
+	})
 	for name, dsn := range map[string]string{
 		"unix": "postgres://owner@/clone?host=/pgsock&sslmode=disable&search_path=public",
 		"tcp":  "postgresql://owner@127.0.0.1:5432/clone?sslmode=disable&search_path=public",

@@ -65,10 +65,7 @@ WITH functions AS (
 ), ri AS (
 	-- Validate the generated suffix before discarding it. Self-referencing
 	-- FKs on runs have both check and action triggers on the same heap.
-	-- Compare their actual firing order. The required RI_ prefix sorts
-	-- before track_terminal, including on changed-id reopens (#6508).
-	SELECT row_number() OVER (ORDER BY t.tgname COLLATE "C") AS position,
-		t.tgname='RI_ConstraintTrigger_' || CASE WHEN t.tgfoid IN (
+	SELECT t.tgname='RI_ConstraintTrigger_' || CASE WHEN t.tgfoid IN (
 			'pg_catalog."RI_FKey_check_ins"()'::regprocedure,
 			'pg_catalog."RI_FKey_check_upd"()'::regprocedure) THEN 'c_' ELSE 'a_' END || t.oid AS generated_name,
 		t.tgfoid::regprocedure::text AS routine, t.tgtype, t.tgenabled, t.tgparentid=0 AS root,
@@ -85,10 +82,23 @@ WITH functions AS (
 	LEFT JOIN pg_catalog.pg_attribute c ON c.attrelid=k.conrelid AND k.conkey=ARRAY[c.attnum]
 	LEFT JOIN pg_catalog.pg_attribute p ON p.attrelid=k.confrelid AND k.confkey=ARRAY[p.attnum]
 	WHERE t.tgrelid='public.runs'::regclass AND t.tgisinternal
-), projection(section, position, relation, name, item) AS (
-	SELECT 'binding', 0, relation, tgname::text, to_jsonb(b) FROM bindings b
-	UNION ALL SELECT 'ri', position, '', '', to_jsonb(i) FROM ri i
-	UNION ALL SELECT 'routine', 0, '', routine, to_jsonb(r) FROM routines r
+), projection(section, relation, name, item) AS (
+	SELECT 'binding', relation, tgname::text, to_jsonb(b) FROM bindings b
+	UNION ALL SELECT 'ri', '', conname, to_jsonb(i) FROM ri i
+	UNION ALL SELECT 'routine', '', routine, to_jsonb(r) FROM routines r
+	-- Only runs mixes an application AFTER ROW trigger with RI triggers.
+	-- The observation guard is BEFORE STATEMENT and the other protected
+	-- heaps have no application triggers. Check the actual or proposed
+	-- tracker name against every RI name in PostgreSQL firing order (#6508).
+	UNION ALL SELECT 'tracker_order', '', '', '{}'::jsonb WHERE EXISTS (
+		SELECT FROM bindings b JOIN pg_catalog.pg_trigger t ON t.tgrelid='public.runs'::regclass
+		WHERE b.relation='public.runs' AND b.routine='public.fishhawk_track_run_terminal_clock()'
+			AND t.tgisinternal AND t.tgname COLLATE "C" >= b.tgname COLLATE "C")
+	UNION ALL SELECT 'public_execute', '', '', '{}'::jsonb WHERE EXISTS (
+		SELECT FROM functions p, pg_catalog.aclexplode(coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
+		WHERE p.proname IN ('fishhawk_track_run_terminal_clock','fishhawk_reject_cutover_observation_change')
+			AND p.pronargs=0 AND p.prorettype='trigger'::regtype
+			AND a.grantee=0 AND a.privilege_type='EXECUTE')
 )
 SELECT section, item::text FROM projection
-ORDER BY section COLLATE "C", position, relation COLLATE "C", name COLLATE "C", item::text COLLATE "C"`
+ORDER BY section COLLATE "C", relation COLLATE "C", name COLLATE "C", item::text COLLATE "C"`

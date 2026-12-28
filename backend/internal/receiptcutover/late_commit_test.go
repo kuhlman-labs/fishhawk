@@ -167,8 +167,9 @@ func submitLatchedCommit(t *testing.T, ctx context.Context, c *checkedCutover, f
 		if err != nil || tag.String() != "COMMIT" {
 			return fmt.Errorf("late COMMIT tag=%q error=%v", tag, err)
 		}
-		if b.acknowledgeCommit() {
-			return fmt.Errorf("expired watchdog accepted the late reply")
+		b.stop()
+		if b.failure != errTotal {
+			return fmt.Errorf("late reply lost watchdog expiry: %v", b.failure)
 		}
 		return nil
 	})

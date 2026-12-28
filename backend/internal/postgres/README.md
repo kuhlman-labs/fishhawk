@@ -19,6 +19,9 @@ Numbered migrations never perform the [ADR-179 cutover](docs/0139-receipt-cutove
 At the same version, a database can be inert or already tracking terminal
 transitions. Consult the [two migration waits](docs/0139-receipt-cutover-observation.md#waits-and-recovery)
 and [cutover recovery](docs/0139-receipt-cutover-observation.md#cutover-failure-and-recovery).
+After a restore without grants, cutover refuses until the 0138 and 0139
+REVOKEs again remove PUBLIC EXECUTE from both
+[private routines](../receiptcutover/README.md#later-migrations).
 Later migration authors must [test both states and review the release catalog](../receiptcutover/README.md#later-migrations).
 
 ## 0136 receipt expiry progress

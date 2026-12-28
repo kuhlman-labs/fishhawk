@@ -28,6 +28,8 @@ type commitWire struct {
 	pending, withheld, expired atomic.Bool
 	cleanup                    <-chan struct{}
 	ack                        bool
+	cancel                     context.CancelFunc
+	closedAfterTag             bool
 }
 
 func (w *commitWire) wrap(cfg *pgx.ConnConfig) {
@@ -99,6 +101,19 @@ func (w *commitWire) TraceQueryEnd(_ context.Context, c *pgx.Conn, d pgx.TraceQu
 		}
 	case "COMMIT":
 		w.ack = d.Err == nil && d.CommandTag.String() == "COMMIT"
+		if w.ack && (w.mode == "expire-after-tag" || w.mode == "cancel-after-tag") {
+			if w.mode == "cancel-after-tag" {
+				w.cancel()
+			} else {
+				time.Sleep(w.want.Total)
+			}
+			synctest.Wait()
+			select {
+			case <-w.b.done:
+				w.closedAfterTag = w.closes.Load() == 1 && (w.b.failure == errTotal) == (w.mode == "expire-after-tag")
+			default:
+			}
+		}
 		if w.mode == "ack-first" && w.ack {
 			// pgx has decoded the positive reply. Move the next elapsed
 			// reading past total without dispatching the watchdog first.
@@ -121,6 +136,8 @@ func TestCutoverLostReply(t *testing.T) {
 		{"send-failure", unknown, uncertain, 1, 0},
 		{"lost-reply", unknown, uncertain, 1, 1},
 		{"watchdog-first", unknown, uncertain, 1, 1},
+		{"expire-after-tag", committed, "", 1, 1},
+		{"cancel-after-tag", committed, "", 1, 1},
 		{"ack-first", committed, "", 1, 1},
 		{"acknowledged", committed, "", 1, 1},
 	} {
@@ -140,7 +157,10 @@ func TestCutoverLostReply(t *testing.T) {
 			before := snapshot(t, db)
 			lower := value[time.Time](t, db.reader, "SELECT clock_timestamp()")
 			run := func(t *testing.T) {
-				r, err := a.run(t.Context())
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				w.cancel = cancel
+				r, err := a.run(ctx)
 				requireOutcome(t, r, err, tc.want, tc.problem)
 				// pgx may attempt a CancelRequest during asynchronous close.
 				// Include it in the physical dial count.
@@ -164,12 +184,16 @@ func TestCutoverLostReply(t *testing.T) {
 					t.Fatal("positive acknowledgment did not precede a late clock reading")
 				}
 			}
-			if tc.name == "watchdog-first" || tc.name == "ack-first" {
+			afterTag := tc.name == "expire-after-tag" || tc.name == "cancel-after-tag"
+			if tc.name == "watchdog-first" || tc.name == "ack-first" || afterTag {
 				a.driver.start = trialBudget
 				a.afterConnect = func() { time.Sleep(timescale.D(time.Second)) }
 				synctest.Test(t, run)
 			} else {
 				run(t)
+			}
+			if w.closedAfterTag != afterTag {
+				t.Fatal("missing watchdog close between pgx COMMIT tag and Exec return")
 			}
 			if w.writes.Load() != tc.writes || w.forwarded.Load() != tc.forwarded {
 				t.Fatalf("wire COMMIT attempts=%d forwarded=%d, want %d/%d", w.writes.Load(), w.forwarded.Load(), tc.writes, tc.forwarded)

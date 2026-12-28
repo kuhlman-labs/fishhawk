@@ -250,7 +250,7 @@ func TestCutoverClaim(t *testing.T) {
 			f := newClaimFixture(t, db, tip)
 			f.input.Acquisition, f.input.Total = tc.acq, tc.total
 			f.want.Acquisition, f.want.Total = tc.a, tc.b
-			f.seedService(t, "région  EU\u0085east")
+			f.seedService(t, "région  EU\u00a0east")
 			f.check(t, db, "", 1)
 		})
 	}
@@ -265,6 +265,7 @@ func TestCutoverClaim(t *testing.T) {
 	}
 	for name, service := range map[string]string{
 		"empty": "", "blank": "  ", "leading": " west", "trailing": "west ", "control": "w\x1fest",
+		"c1-start": "\u0080west", "c1-next-line": "région  EU\u0085east", "c1-end": "w\u009fest",
 		"nul": "w\x00est", "delete": "w\x7fest", "utf8": "w\xffest",
 	} {
 		t.Run("service/"+name, func(t *testing.T) {

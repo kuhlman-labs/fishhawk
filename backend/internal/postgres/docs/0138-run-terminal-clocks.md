@@ -235,8 +235,10 @@ With `track_terminal` attached, an ID-only update or an ID change combined
 with reopening fails with `23503` on `run_terminal_clocks_run_id_fkey` for a
 run that holds a clock row. The reopening refusal depends on the foreign key's
 internal trigger firing before `track_terminal` because PostgreSQL fires
-same-event row triggers in name order. Preserve that order and retest
-changed IDs after any trigger or FK change (#6508). A clockless running or
+same-event row triggers in name order. Every internal FK trigger on
+`runs` must sort before `track_terminal`. Their order relative to each
+other can change as trigger OIDs change. Retest changed IDs after any
+trigger or FK change (#6508). A clockless running or
 historical terminal run can change its ID alone and stay clockless, and a
 clockless run that changes its ID on terminal entry gets a clock under the new ID.
 

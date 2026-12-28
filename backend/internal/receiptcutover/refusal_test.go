@@ -434,8 +434,7 @@ func refusalDatabase(t *testing.T) {
 		t.Run("isolation/"+level, func(t *testing.T) {
 			db := newFixture(t)
 			a := newDriverTrial(t, db)
-			// Supply the literal multiword value in the startup packet.
-			a.startup = func(params map[string]string) { params["default_transaction_isolation"] = level }
+			a.dsn = migrationURL(t, db) + "&default_transaction_isolation=" + strings.ReplaceAll(level, " ", "%20")
 			checkRefusal(t, db, a, "connect: cutover requires read committed", "startup")
 		})
 	}
@@ -610,10 +609,8 @@ func firstMismatch(p catalogProjection, tc relationDrift) (catalogProjection, st
 			return edge(145)
 		case "receipt_cutover_observation_immutable/update-of", "extra-observation":
 			return count(1)
-		case "ri-order", "ri-suffix":
+		case "ri-order", "ri-suffix", "ri-displaced":
 			return keys, keyMismatch("ri", 71)
-		case "ri-displaced":
-			return keys, keyMismatch("ri", 67)
 		}
 	}
 	return p, tc.want

@@ -52,6 +52,7 @@ func TestCutoverTracking(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				checkRIMultiplicity(t, tracking, rows, trackingCount)
 				checkTrackingInventory(t, rows)
 				checkTrackingFields(t, rows)
 			})
@@ -128,6 +129,7 @@ func checkTrackingInventory(t *testing.T, rows []catalogRow) {
 		for _, name := range strings.Fields(names) {
 			want = append(want, name+"_fkey", name+"_fkey")
 		}
+		slices.Sort(want)
 		return want
 	}
 	if !slices.Equal(actions, pairs(`stages_run_id audit_entries_run_id signing_keys_run_id runs_parent_run_id
@@ -188,6 +190,8 @@ func trackingDrifts(installed bool) []relationDrift {
 	return append(cases, trackingUseDrifts(installed)...)
 }
 
+const restoreRevokes = "PUBLIC can EXECUTE a private routine. Restore the REVOKEs on " + trackerRoutine + " and " + guardRoutine
+
 func routineDrifts(installed bool) []relationDrift {
 	role := pgx.Identifier{"Tracking.owner-" + uuid.NewString()}.Sanitize()
 	createRole := "CREATE ROLE " + role + " NOLOGIN; "
@@ -232,8 +236,8 @@ func routineDrifts(installed bool) []relationDrift {
 			continue
 		}
 
-		add("public-execute", "GRANT EXECUTE ON FUNCTION "+r+" TO PUBLIC",
-			"EXISTS(SELECT FROM aclexplode(proacl) WHERE grantee=0 AND privilege_type='EXECUTE')")
+		cases = append(cases, relationDrift{label + "public-execute", "GRANT EXECUTE ON FUNCTION " + r + " TO PUBLIC",
+			"SELECT EXISTS(SELECT FROM aclexplode(proacl) WHERE grantee=0 AND privilege_type='EXECUTE')" + where, restoreRevokes})
 		add("named-execute", createRole+"GRANT EXECUTE ON FUNCTION "+r+" TO "+role,
 			"EXISTS(SELECT FROM aclexplode(proacl) WHERE grantee NOT IN (0,proowner) AND privilege_type='EXECUTE')")
 		add("reference", "CREATE VIEW public.routine_ref AS SELECT '"+r+"'::regprocedure AS fn",
@@ -360,6 +364,9 @@ func trackingUseDrifts(installed bool) []relationDrift {
 		clockUpdate = runs + " AND tgconstrrelid='public.run_terminal_clocks'::regclass AND tgtype=17"
 	)
 	cases := []relationDrift{
+		reorderedFKs,
+		{"restore-without-grants", "GRANT EXECUTE ON FUNCTION " + trackerRoutine + ", " + guardRoutine + " TO PUBLIC",
+			"SELECT count(*)=2 FROM pg_proc p, aclexplode(coalesce(proacl,acldefault('f',proowner))) a WHERE p.oid IN ('" + trackerRoutine + "'::regprocedure,'" + guardRoutine + "'::regprocedure) AND a.grantee=0 AND a.privilege_type='EXECUTE'", restoreRevokes},
 		{"unrelated-runs-column", "ALTER TABLE public.runs ADD COLUMN unrelated text",
 			"SELECT atttypid='text'::regtype FROM pg_attribute WHERE attrelid='public.runs'::regclass AND attname='unrelated'", ""},
 		{"extra-runs", "CREATE TRIGGER extra BEFORE UPDATE ON public.runs FOR EACH ROW EXECUTE FUNCTION " + setterRoutine,
@@ -373,22 +380,28 @@ func trackingUseDrifts(installed bool) []relationDrift {
 		{"ri-missing", repo, "SELECT count(*)=0" + runs + " AND tgconstrrelid='public.repositories'::regclass", trackingCount(-2)},
 		{"ri-source", "ALTER TABLE public.runs RENAME COLUMN account_id TO moved",
 			`SELECT conkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=conrelid AND attname='moved')]
-			FROM pg_constraint WHERE conrelid='public.runs'::regclass AND conname='runs_account_id_fkey'`, keyMismatch("ri", 55)},
+			FROM pg_constraint WHERE conrelid='public.runs'::regclass AND conname='runs_account_id_fkey'`, keyMismatch("ri", 37)},
 		{"ri-target", "ALTER TABLE public.repositories RENAME COLUMN id TO moved",
 			`SELECT confkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=confrelid AND attname='moved')]
-			FROM pg_constraint WHERE conrelid='public.runs'::regclass AND conname='runs_repository_id_fkey'`, keyMismatch("ri", 57)},
+			FROM pg_constraint WHERE conrelid='public.runs'::regclass AND conname='runs_repository_id_fkey'`, keyMismatch("ri", 47)},
 		{"ri-order", `DO $$ DECLARE n text; BEGIN SELECT tgname INTO STRICT n` + clockUpdate + `;
 			EXECUTE format('ALTER TRIGGER %I ON public.runs RENAME TO zz_late',n); END $$`,
-			`SELECT tgname COLLATE "C">'track_terminal'` + clockUpdate, keyMismatch("ri", 48)},
-		// Move the clock update to the head of the actions. Sorting by
-		// expected names instead would first complain at its old row 48.
+			`SELECT tgname COLLATE "C">'track_terminal'` + clockUpdate, "track_terminal must fire after all RI triggers on public.runs"},
+		// A displaced generated name still fails the local OID check.
 		{"ri-displaced", `DO $$ DECLARE n text; BEGIN SELECT tgname INTO STRICT n` + clockUpdate + `;
 			EXECUTE format('ALTER TRIGGER %I ON public.runs RENAME TO %I',n,'RI_ConstraintTrigger_a_0'); END $$`,
-			"SELECT tgname='RI_ConstraintTrigger_a_0'" + clockUpdate, keyMismatch("ri", 5)},
+			"SELECT tgname='RI_ConstraintTrigger_a_0'" + clockUpdate, keyMismatch("ri", 35)},
 		{"ri-suffix", `DO $$ DECLARE n text; BEGIN SELECT tgname INTO STRICT n` + clockUpdate + `;
 			EXECUTE format('ALTER TRIGGER %I ON public.runs RENAME TO %I',n,n||'0'); END $$`,
-			"SELECT tgname='RI_ConstraintTrigger_a_'||oid||'0'" + clockUpdate, keyMismatch("ri", 48)},
+			"SELECT tgname='RI_ConstraintTrigger_a_'||oid||'0'" + clockUpdate, keyMismatch("ri", 35)},
 	}
+	early := strings.Replace(attachTracker, "track_terminal", `"0early"`, 1)
+	if installed {
+		early = "ALTER TRIGGER track_terminal ON public.runs RENAME TO \"0early\""
+	}
+	cases = append(cases, relationDrift{"early-tracker", early,
+		`SELECT tgname COLLATE "C" < ALL (SELECT tgname FROM pg_trigger WHERE tgrelid='public.runs'::regclass AND tgisinternal)` + runs + " AND tgname='0early'",
+		"track_terminal must fire after all RI triggers on public.runs"})
 	for _, fn := range []struct{ name, routine string }{{"tracker", trackerRoutine}, {"guard", guardRoutine}} {
 		ddl := "CREATE SCHEMA other; CREATE TABLE other.runs(id uuid); CREATE TRIGGER disguised AFTER UPDATE ON other.runs FOR EACH ROW EXECUTE FUNCTION " + fn.routine
 		where := " FROM pg_trigger WHERE tgrelid='other.runs'::regclass AND tgfoid='" + fn.routine + "'::regprocedure"

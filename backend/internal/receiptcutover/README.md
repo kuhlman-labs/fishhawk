@@ -21,7 +21,9 @@ no permission to deploy, activate, attach receipts or clean up.
    and `GitSHA`, and highest numeric embedded migration version. Require
    unambiguous up/down pairs and a tip above 139. Compare durations exactly
    before conversion to server milliseconds. Each limit must be exactly
-   representable in nanoseconds and at least 1 ms. Before any dial the external
+   representable in nanoseconds and at least 1 ms. Reject leading or trailing
+   Unicode whitespace and any C0, DEL or C1 control in the service name
+   before consuming the claim. Before any dial the external
    authority must durably consume the authorization, designate the observer
    and grant this invocation alone the right to submit the unresolved attempt.
    Both authority and owner must attest complete unused history and exclusive
@@ -76,8 +78,9 @@ The last required lock reply must land inside both original limits. Only
 then may installation proceed on total time alone. Any later required lock
 or upgrade needs fresh acquisition evidence against both original limits.
 The server cutoff uses an early database sample plus at most the total
-time remaining **after** its reply. The final database clock must still
-be finite, nonregressing and strictly before that cutoff.
+time remaining **after** its reply. The locked session reading, observation
+and final database clock must each be finite, no earlier than the preceding
+sample and strictly before that original cutoff.
 
 The [driver](driver.go) checks the client budget again before sending COMMIT
 at most once. The independent watchdog stays armed between calls and through
@@ -88,8 +91,8 @@ start, elapsed upper bound and completion flag when available.
 | --- | --- |
 | `refused` | No submission. A denied repeat says nothing about the first attempt. |
 | `aborted` | No commit is possible, for example after confirmed rollback or a definitive ROLLBACK tag on COMMIT. |
-| `unknown` | Rollback or commit is uncertain. If expiry wins before positive acknowledgment the watchdog closes the transport. The server may still commit. |
-| `committed` | A positive COMMIT reply already received when expiry is evaluated stands, even if late. It proves no release time. |
+| `unknown` | The watchdog closes the transport on expiry. Without a definitive reply the server may still commit. A COMMIT error also leaves the outcome unknown. |
+| `committed` | A positive COMMIT tag from pgx stands even if the watchdog closes the connection or the caller cancels before the driver returns. It proves no release time. |
 
 Roll back on the original session while possible. Never reconnect or replay.
 Only the deployment authority can [reconcile the attempt](../postgres/docs/0139-receipt-cutover-observation.md#cutover-failure-and-recovery).
@@ -112,10 +115,23 @@ checks and their dependencies and the one new trigger. For `public.runs`
 pin only relation identity, kind, persistence and owner, the names, types
 and nullability of `id`, `state` and `repository_id`, the complete trigger
 inventory including internal FK triggers, and tracker bindings. An unrelated
-column is allowed. A new FK **to** `public.runs` adds parent triggers.
-Update the tracking reference, independent trigger inventory, counts and
-order tests in the same change. Review the other projections and update
-affected queries, references, drift cases and both state expectations.
+column is allowed. Check each generated RI name against its local trigger
+OID. Compare RI rows by content in byte order, preserving duplicates.
+Restores may change their relative name order. On `public.runs` every RI
+trigger must still sort before `track_terminal` for changed-ID reopens.
+
+A restore without grants leaves PUBLIC able to execute the private routines.
+Cutover refuses until both migration REVOKEs are restored on
+`public.fishhawk_track_run_terminal_clock()` and
+`public.fishhawk_reject_cutover_observation_change()`.
+
+A new FK **to** `public.runs` adds parent triggers. Update the tracking
+reference, independent inventory, counts and order tests in the same
+change. Review the other projections and both state expectations. After
+re-recording, update affected row numbers in the drift tables in
+[relations_test.go](relations_test.go), [keys_test.go](keys_test.go) and
+[tracking_test.go](tracking_test.go) and in `firstMismatch` in
+[refusal_test.go](refusal_test.go).
 
 To refresh deliberately, use a disposable source copy and pristine pgtest
 clones from the release migrations. From the repository root run
@@ -169,7 +185,9 @@ the COMMIT reply and `TestCutoverLateCommit` simulating ineffective
 cancellation at a test barrier outside the driver. For the latter,
 timestamp **before** the confirming lock read to prove continuous ownership
 through expiry and **after** the successful release check for an upper bound.
-In `TestCutoverMigrationOrder` record which side waited and the phase.
+In `TestCutoverMigrationOrder` record which side waited. Infer the
+migrator's open phase from golang-migrate v4.20.1 call order. The
+advisory wait alone cannot distinguish the two acquisitions.
 The deliberate overlap is capped at `min(timescale.D(5s), 8s)`.
 The test's 12-second migrator settings and the later 15-second migration
 timer stay fixed. Recheck the key and both waits on golang-migrate upgrades.

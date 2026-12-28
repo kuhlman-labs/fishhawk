@@ -60,13 +60,12 @@ WITH heaps AS (
 	JOIN pg_catalog.pg_roles u ON u.rolname=current_user
 	WHERE i.indrelid IN (SELECT oid FROM heaps)
 ), ri AS (
-	-- Generated suffixes are the trigger's own OID. Retain the actual
-	-- firing order among these triggers, including those sharing runs.
+	-- Validate each generated name locally. OID allocation and hence
+	-- relative name order can change on restore.
 	SELECT k.conname, t.tgrelid::regclass::text AS relation, t.tgconstrrelid::regclass::text AS peer,
 		t.tgconstrindid=k.conindid AS key_matches, t.tgfoid::regprocedure::text AS routine,
 		t.tgname='RI_ConstraintTrigger_' ||
 			CASE WHEN t.tgrelid=k.conrelid THEN 'c_' ELSE 'a_' END || t.oid AS generated_name,
-		row_number() OVER (PARTITION BY t.tgrelid ORDER BY t.tgname COLLATE "C") AS position,
 		t.tgtype, t.tgenabled, t.tgisinternal, t.tgparentid=0 AS root,
 		t.tgdeferrable, t.tginitdeferred, t.tgnargs, t.tgargs=''::bytea AS empty_args,
 		t.tgattr::text, t.tgqual IS NULL AS unconditional, t.tgoldtable, t.tgnewtable,
