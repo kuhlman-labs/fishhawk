@@ -554,6 +554,10 @@ Cross-component done-means seam: `backend/internal/integration/mcp/revise_test.g
 
 ## Caller-owned run transactions (#6453)
 
+The [dormant receipt lock protocol](docs/receipt-locks.md) would supply the
+transaction to a keyed writer. Adoption requires a Captain-ratified encoding
+ADR and the activation checks in #6467. No writer uses it today.
+
 The caller begins a transaction, sets tenant scope with `postgres.SetTenant`
 before the first operation, and owns commit and rollback. This applies to
 `CreateRunTx`, `GetRunTx`, `GetRunByIdempotencyKeyTx`, `ListRunsTx`,
