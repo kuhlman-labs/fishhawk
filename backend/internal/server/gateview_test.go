@@ -5611,7 +5611,7 @@ func TestShipPullRequest_SupplementalTerminalFence_PG(t *testing.T) {
 			_, _ = w.Write([]byte(`{"number":42,"state":"closed","head":{"sha":"abc"},"id":1}`))
 		}))
 		t.Cleanup(closeSrv.Close)
-		p.s.cfg.GitHub = &githubclient.Client{BaseURL: closeSrv.URL, Tokens: &ghTokensStub{tok: "ghs_test"}, HTTP: &http.Client{Timeout: 5 * time.Second}, AppJWT: func() (string, error) { return "gha_app_jwt_test", nil }}
+		p.s.cfg.GitHub = &githubclient.Client{BaseURL: closeSrv.URL, WebBaseURL: testGitHubWebBaseURL, Tokens: &ghTokensStub{tok: "ghs_test"}, HTTP: &http.Client{Timeout: 5 * time.Second}, AppJWT: func() (string, error) { return "gha_app_jwt_test", nil }}
 		if w := p.post(t, p.body(t)); w.Code != http.StatusCreated {
 			t.Fatalf("upload = %d:\n%s", w.Code, w.Body.String())
 		}

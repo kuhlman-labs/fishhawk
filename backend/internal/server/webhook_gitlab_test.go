@@ -564,7 +564,7 @@ func TestHandleWebhookGitLab_MergeRequestMerged_TransitionsReview(t *testing.T) 
 	// /-/ infix — the iid-keyed resolver must still match (binding cond 1).
 	storedURL := "https://gitlab.com/group/project/merge_requests/7"
 	rr := &prEventsRunRepo{
-		listResult: []*run.Run{{ID: runID, Repo: "group/project", PullRequestURL: &storedURL}},
+		listResult: []*run.Run{{ID: runID, Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &storedURL}},
 		stages: map[uuid.UUID][]*run.Stage{
 			runID: {{ID: reviewStageID, RunID: runID, Type: run.StageTypeReview, State: run.StageStateAwaitingApproval}},
 		},
@@ -597,7 +597,7 @@ func TestHandleWebhookGitLab_MergeRequestClosed_CancelsReview(t *testing.T) {
 	reviewStageID := uuid.New()
 	storedURL := "https://gitlab.com/group/project/-/merge_requests/7"
 	rr := &prEventsRunRepo{
-		listResult: []*run.Run{{ID: runID, Repo: "group/project", PullRequestURL: &storedURL}},
+		listResult: []*run.Run{{ID: runID, Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &storedURL}},
 		stages: map[uuid.UUID][]*run.Stage{
 			runID: {{ID: reviewStageID, RunID: runID, Type: run.StageTypeReview, State: run.StageStateAwaitingApproval}},
 		},
@@ -639,8 +639,8 @@ func TestFindRunByGitLabMR_ResolvesByIIDNotURL(t *testing.T) {
 	url9 := "https://gitlab.com/group/project/merge_requests/9"
 	rr := &prEventsRunRepo{
 		listResult: []*run.Run{
-			{ID: uuid.New(), Repo: "group/project", PullRequestURL: &url9},
-			{ID: uuid.New(), Repo: "group/project", PullRequestURL: &url7},
+			{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &url9},
+			{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &url7},
 		},
 	}
 	s := prEventsTestServer(t, rr, &prEventsAuditRepo{})
@@ -661,7 +661,7 @@ func TestFindRunByGitLabMR_NoMatch_WarnsAndReturnsNil(t *testing.T) {
 	// there is no reconciler backstop to catch this.
 	url9 := "https://gitlab.com/group/project/merge_requests/9"
 	rr := &prEventsRunRepo{
-		listResult: []*run.Run{{ID: uuid.New(), Repo: "group/project", PullRequestURL: &url9}},
+		listResult: []*run.Run{{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &url9}},
 	}
 	lh := &recordingLogHandler{}
 	s := New(Config{
@@ -694,10 +694,10 @@ func TestFindRunByGitLabMR_ResolvesByExactURLBeyondWindow(t *testing.T) {
 	// URLs neither iid-match nor normalize-match the incoming MR — modeling
 	// the target having aged out of the 50-run window.
 	urlOther := "https://gitlab.com/group/project/-/merge_requests/999"
-	windowed := []*run.Run{{ID: uuid.New(), Repo: "group/project", PullRequestURL: &urlOther}}
+	windowed := []*run.Run{{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &urlOther}}
 	// The exact-URL DB filter is not recency-windowed and resolves the
 	// aged-out target because its stored URL byte-matches the webhook URL.
-	target := &run.Run{ID: uuid.New(), Repo: "group/project", PullRequestURL: &mrURL}
+	target := &run.Run{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &mrURL}
 	rr := &prEventsRunRepo{
 		listResult:     windowed,
 		exactURLResult: []*run.Run{target},
@@ -747,13 +747,13 @@ func TestFindRunByGitLabMR_AgedOutURLVariant_DeferredToProjectPersistedLookup(t 
 	// The aged-out target's stored URL differs from the webhook's only by
 	// that infix (legacy form, no /-/).
 	legacyURL := "https://gitlab.com/group/project/merge_requests/7"
-	target := &run.Run{ID: uuid.New(), Repo: "group/project", PullRequestURL: &legacyURL}
+	target := &run.Run{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &legacyURL}
 	// The windowed project-scoped scan models the target having aged past
 	// the 50-recent-runs window: it is absent from listResult, so neither
 	// the iid nor the normalized-URL pass (both windowed) can see it.
 	urlOther := "https://gitlab.com/group/project/-/merge_requests/999"
 	rr := &prEventsRunRepo{
-		listResult: []*run.Run{{ID: uuid.New(), Repo: "group/project", PullRequestURL: &urlOther}},
+		listResult: []*run.Run{{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &urlOther}},
 		// The exact-URL DB filter is not recency-windowed and DOES surface
 		// this row — modeling that the target still exists in the runs
 		// table — but its stored URL is the legacy variant, not byte-
@@ -958,4 +958,10 @@ func TestGitLabMergeRequest_MembersPollResolvesFromForgeMerger(t *testing.T) {
 	if rows := refusalRows(t, ar.appended); len(rows) != 0 {
 		t.Errorf("refusal rows = %+v, want none", rows)
 	}
+}
+
+// gitLabTestRef is the credential ref every GitLab run carries.
+func gitLabTestRef() *string {
+	ref := "gitlab:5"
+	return &ref
 }

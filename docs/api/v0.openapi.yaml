@@ -39759,6 +39759,14 @@ paths:
             `missing_count` and, on a variant, `outcome`. Recording or opening a
             pull request is never evidence that the review completed.
 
+            `pull_request_target_mismatch`: on a GitHub run, `pr_url` is not
+            exactly `<forge host>/<owner>/<name>/pull/<pr_number>` for the run's
+            own repository (host, owner and name compare without regard to
+            case). Nothing is stored and the stage does not transition.
+            `details` carry `run_id`, `repo`, `forge_host`, `pr_url` and
+            `pr_number`. After a repository rename, start a new run under the
+            current name.
+
             `reported_head_mismatch` (ADR-141, #5053): an
             `acceptance_scenarios_pushed` report, or a `fixup_pushed` or
             `conflict_resolution_pushed` report on a non-implement or settled

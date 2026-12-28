@@ -3412,9 +3412,10 @@ func runServe(args []string, logSink io.Writer) int {
 		st := stub.New()
 		cfg.GitHubTokens = stub.StaticTokens{Value: stub.InstallationToken}
 		cfg.GitHub = &githubclient.Client{
-			BaseURL: stub.GitHubBaseURL,
-			Tokens:  cfg.GitHubTokens,
-			HTTP:    st.HTTPClient(),
+			BaseURL:    stub.GitHubBaseURL,
+			WebBaseURL: githubWebBaseURL, // the stub serves github.com links
+			Tokens:     cfg.GitHubTokens,
+			HTTP:       st.HTTPClient(),
 		}
 		cfg.GateMerger = newForgeMerger(cfg.GitHub)
 		forge.Register(forgegitlab.New(stub.GitLabBaseURL,
@@ -5562,6 +5563,9 @@ func mergeReconcilerPollSources(gh *githubclient.Client) (mergereconciler.PRGett
 	return prGetter, forge.Get
 }
 
+// githubWebBaseURL is the public GitHub browser origin.
+const githubWebBaseURL = "https://github.com"
+
 // githubAutoMerger also implements the optional server.HeadPinnedMerger the
 // merge queue's merge-on-pass consumes (ADR-093 D3, E87.5 / #4296).
 var _ server.HeadPinnedMerger = githubAutoMerger{}
@@ -5576,7 +5580,7 @@ var _ server.MergeMethodPolicyReader = githubAutoMerger{}
 // fails before any HTTP call on the same missing installation id / PR url
 // mergeTarget refuses.
 func (m githubAutoMerger) AllowedMergeMethods(ctx context.Context, runRow *runpkg.Run) (forge.AllowedMergeMethods, error) {
-	scope, repo, _, err := m.mergeTarget(runRow)
+	scope, repo, _, err := m.mergeTarget(ctx, runRow)
 	if err != nil {
 		return forge.AllowedMergeMethods{}, err
 	}
@@ -5585,20 +5589,26 @@ func (m githubAutoMerger) AllowedMergeMethods(ctx context.Context, runRow *runpk
 
 // mergeTarget resolves the run's GitHub merge target — the installation scope,
 // repo and PR number — failing closed before any HTTP call when the run lacks
-// the installation id or a parseable PR url. Shared by MergePullRequest and
+// the installation id or a PR url that names the run's own repository on its
+// own forge host (server.GitHubPullRequestTarget). Shared by MergePullRequest and
 // MergePullRequestAtHead.
-func (githubAutoMerger) mergeTarget(runRow *runpkg.Run) (forge.CredentialScope, forge.RepoRef, int, error) {
+func (m githubAutoMerger) mergeTarget(ctx context.Context, runRow *runpkg.Run) (forge.CredentialScope, forge.RepoRef, int, error) {
 	if runRow.InstallationID == nil || *runRow.InstallationID == 0 {
 		return forge.CredentialScope{}, forge.RepoRef{}, 0, fmt.Errorf("campaign auto-merge: run %s has no installation id", runRow.ID)
 	}
 	if runRow.PullRequestURL == nil || *runRow.PullRequestURL == "" {
 		return forge.CredentialScope{}, forge.RepoRef{}, 0, fmt.Errorf("campaign auto-merge: run %s has no pull request url", runRow.ID)
 	}
-	repo, number, err := parseCampaignPRURL(*runRow.PullRequestURL)
+	scope := forge.FromGitHubInstallationID(*runRow.InstallationID)
+	webHost, err := m.gh.WebHost(ctx, scope)
 	if err != nil {
 		return forge.CredentialScope{}, forge.RepoRef{}, 0, fmt.Errorf("campaign auto-merge: %w", err)
 	}
-	return forge.FromGitHubInstallationID(*runRow.InstallationID), repo, number, nil
+	repo, number, err := server.GitHubPullRequestTarget(runRow, *runRow.PullRequestURL, webHost)
+	if err != nil {
+		return forge.CredentialScope{}, forge.RepoRef{}, 0, fmt.Errorf("campaign auto-merge: %w", err)
+	}
+	return scope, repo, number, nil
 }
 
 // MergePullRequestAtHead is the head-pinned merge-on-pass leaf (ADR-093 D3,
@@ -5614,7 +5624,7 @@ func (m githubAutoMerger) MergePullRequestAtHead(ctx context.Context, runRow *ru
 	if err != nil {
 		return err
 	}
-	scope, repo, number, err := m.mergeTarget(runRow)
+	scope, repo, number, err := m.mergeTarget(ctx, runRow)
 	if err != nil {
 		return err
 	}
@@ -5644,7 +5654,7 @@ func (m githubAutoMerger) MergePullRequest(ctx context.Context, runRow *runpkg.R
 	if err != nil {
 		return err
 	}
-	scope, repo, number, err := m.mergeTarget(runRow)
+	scope, repo, number, err := m.mergeTarget(ctx, runRow)
 	if err != nil {
 		return err
 	}
@@ -5903,29 +5913,6 @@ func parseReviewerEnvPassthrough(raw string) []string {
 		out = append(out, entry)
 	}
 	return out
-}
-
-// parseCampaignPRURL splits a GitHub PR html_url into its repo ref and number.
-// Mirrors mergereconciler.parsePRURL (kept local to avoid importing that
-// package for one helper).
-func parseCampaignPRURL(prURL string) (forge.RepoRef, int, error) {
-	s := strings.TrimSpace(prURL)
-	for _, prefix := range []string{"https://github.com/", "http://github.com/"} {
-		s = strings.TrimPrefix(s, prefix)
-	}
-	parts := strings.Split(strings.Trim(s, "/"), "/")
-	if len(parts) != 4 || parts[2] != "pull" {
-		return forge.RepoRef{}, 0, fmt.Errorf("not a github PR html_url: %q", prURL)
-	}
-	owner, name, num := parts[0], parts[1], parts[3]
-	if owner == "" || name == "" {
-		return forge.RepoRef{}, 0, fmt.Errorf("PR url missing owner/name: %q", prURL)
-	}
-	n, err := strconv.Atoi(num)
-	if err != nil || n <= 0 {
-		return forge.RepoRef{}, 0, fmt.Errorf("PR url has non-numeric number %q: %q", num, prURL)
-	}
-	return forge.RepoRef{Owner: owner, Name: name}, n, nil
 }
 
 // campaignGateActor adapts *server.Server to campaigndriver.GateActor: it drives
