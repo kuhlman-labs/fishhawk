@@ -217,6 +217,8 @@ func NewServer(cfg Config) *mcp.Server {
 	registerTools(srv, &runResolver{
 		api:           newAPIClient(c),
 		getenv:        os.Getenv,
+		lookupEnv:     os.LookupEnv,
+		gateProbe:     newDoctorGateProbe().measure,
 		httpTransport: c.httpTransport,
 		allowedRoots:  c.allowedRoots,
 
