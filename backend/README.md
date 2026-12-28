@@ -15,6 +15,7 @@ multi-module rationale.
 
 - `cmd/fishhawkd/` — the binary entrypoint with `serve` and `migrate` subcommands.
 - `internal/postgres/` — pgx pool wrapper and embedded `golang-migrate` runner. Migrations live under `internal/postgres/migrations/`.
+- [`internal/receiptcutover/`](internal/receiptcutover/README.md) — ADR-179 owner transaction and release catalog. Only tests supply authority or invoke it.
 - `internal/run/` — workflow run / stage state machine. Domain types in `run.go`, transition tables in `transition.go`, `Repository` interface in `repository.go`, Postgres adapter in `postgres.go`. sqlc-generated code under `internal/run/db/`.
 - `internal/server/` — HTTP server, middleware, handlers.
 - `internal/version/` — build version exposed via `-ldflags`.
@@ -89,7 +90,14 @@ unattached owner-only function. The new FK adds internal triggers on
 At [clean 139](internal/postgres/docs/0139-receipt-cutover-observation.md#verify-0139)
 verify an empty, owner-only observation table with a validated false check,
 forced RLS and an ALWAYS statement guard. Both earlier barriers and all
-`runs` triggers must be unchanged. No installer is present. Tracking stays off.
+`runs` triggers must be unchanged on this upgrade.
+
+Neither `migrate up` nor `serve` initiates tracking. There is no registered
+cutover command. Above 139 the journal version alone cannot distinguish
+[inert and installed databases](internal/postgres/docs/0139-receipt-cutover-observation.md#cutover-states).
+Preserve any committed observation and continuous tracking. If evidence
+is missing or inconsistent, follow [cutover recovery](internal/postgres/docs/0139-receipt-cutover-observation.md#cutover-failure-and-recovery).
+Test later migrations on both states using the [two-profile matrix](internal/receiptcutover/README.md#integrated-verification).
 
 On failure, stop before starting the server. Save the first error,
 identify the file and direction and use the recovery matrix for

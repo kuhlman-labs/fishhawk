@@ -57,7 +57,7 @@ choose a different array name. Check global table and function defaults
 Require full ordinary owner table rights and no other grants. Up revokes
 PUBLIC function execution in the same transaction. Only the owner's own
 EXECUTE may remain. A named grant or a lost owner right can abort up
-after dirty marking, even when the installer owns both new objects.
+after dirty marking, even when the migration creator owns both new objects.
 
 At the immediate boundary require one clean 137 row in the driver's journal,
 all four privileges below and the verified [0137 prefix](../README.md#verify-0137).
@@ -187,6 +187,14 @@ and compatible clients in place for reviewed forward repair under
 
 ## Disposable reversal only
 
+These steps apply only to the inert prefix. On an installed clone,
+[0139 down](0139-receipt-cutover-observation.md#disposable-reversal-only)
+refuses the attached tracker with P0001 and leaves dirty 138. Stop there.
+Test 0138 down separately. On clean 138 fixtures with the installed
+clock changes, 0138 down refuses nonempty
+clocks or, if empty, the missing barrier (P0001, dirty 137). Discard those
+fixtures. Preserve real tracking and use [forward recovery](0139-receipt-cutover-observation.md#cutover-failure-and-recovery).
+
 1. Exclude all other users and DDL, including routine replacement. As the
    controlled owner verify clean 138, exact definitions, unfiltered emptiness,
    no attachment and no extra dependencies. Inspect relation and column
@@ -205,12 +213,17 @@ and compatible clients in place for reviewed forward repair under
    disposable reversal check [0137](../README.md#disposable-0137-reversal)
    and then [0136](../README.md#disposable-local-reversal-only).
 
-## Still required before use
+## Tracking after cutover
 
-The dormant function requires `public.runs` and an AFTER row trigger firing
-for INSERT or UPDATE. It cannot see a column list or a WHEN clause.
-The attachment increment (#6466) must verify the exact trigger definition,
-including both events and the absence of either filter.
+Numbered migrations never attach the tracker. Under
+[ADR-179](../../../../docs/adr/179-receipt-cutover-administrative-command.md)
+the [owner transaction](../../receiptcutover/README.md) lifts the clock
+barrier and attaches tracking atomically with the immutable observation.
+Only tests call it. The installed state requires exactly one origin-enabled
+`track_terminal` on `public.runs`, AFTER INSERT OR UPDATE FOR EACH ROW,
+calling `public.fishhawk_track_run_terminal_clock()`. The driver checks
+both events and excludes arguments, UPDATE OF and WHEN filters. The
+function alone cannot detect those filters.
 
 The function samples database wall time on terminal insert or entry into
 succeeded, failed or cancelled. With the run ID unchanged, edits and switches
@@ -222,10 +235,14 @@ With `track_terminal` attached, an ID-only update or an ID change combined
 with reopening fails with `23503` on `run_terminal_clocks_run_id_fkey` for a
 run that holds a clock row. The reopening refusal depends on the foreign key's
 internal trigger firing before `track_terminal` because PostgreSQL fires
-same-event row triggers in name order. #6466 must keep `track_terminal` or
-recheck this case under the name it attaches. A clockless running or
+same-event row triggers in name order. Every internal FK trigger on
+`runs` must sort before `track_terminal`. Their order relative to each
+other can change as trigger OIDs change. Retest changed IDs after any
+trigger or FK change (#6508). A clockless running or
 historical terminal run can change its ID alone and stay clockless, and a
 clockless run that changes its ID on terminal entry gets a clock under the new ID.
+
+## Still required before use
 
 Keep the [ADR-164 D1 and ADR-175–176 prerequisites](../README.md#before-lifting-the-barrier),
 including decision mapping and audit, authorization before lookup,
@@ -235,10 +252,7 @@ across rollback and restore. Empty storage proves no installation history.
 
 [ADR-177](../../../../docs/adr/177-receipt-retention-clock-and-database-privileges.md)
 and [ADR-178](../../../../docs/adr/178-receipt-cutover-timeouts.md) still
-require independent proof of unused history, a consumed single-use external
-authorization, exclusion of writers and atomic observation with continuous
-tracking. Prove acquisition and physical release strictly before their
-separate deadlines and independently confirm the committed observation.
+require [independent cutover evidence](0139-receipt-cutover-observation.md#write-pause-and-evidence).
 An unresolved attempt blocks retry. Never replace a committed observation,
 even after an overrun. Require timely installation, separate activation
 and uninterrupted tracking before attachment or expiry. Never infer elapsed

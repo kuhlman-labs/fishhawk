@@ -13,6 +13,16 @@ disposable copy when one up command will cross several versions.
 
 For exclusive disposable reversal, check these boundaries in reverse order.
 Identify the attempted file and direction before interpreting a dirty marker.
+Stop at the first refusal.
+
+Numbered migrations never perform the [ADR-179 cutover](docs/0139-receipt-cutover-observation.md#cutover-states).
+At the same version, a database can be inert or already tracking terminal
+transitions. Consult the [two migration waits](docs/0139-receipt-cutover-observation.md#waits-and-recovery)
+and [cutover recovery](docs/0139-receipt-cutover-observation.md#cutover-failure-and-recovery).
+After a restore without grants, cutover refuses until the 0138 and 0139
+REVOKEs again remove PUBLIC EXECUTE from both
+[private routines](../receiptcutover/README.md#later-migrations).
+Later migration authors must [test both states and review the release catalog](../receiptcutover/README.md#later-migrations).
 
 ## 0136 receipt expiry progress
 
@@ -23,7 +33,7 @@ can continue. This migration provides no evidence of prior use or authority
 to activate receipts. Installation exclusion, exact identity, single-use
 authorization, session handoff and cutover timing remain prerequisites for
 [#6466](https://github.com/kuhlman-labs/fishhawk/issues/6466) under ADR-164
-D1 and ADR-175 through ADR-178.
+D1 and ADR-175 through ADR-179.
 
 ### Before crossing 0136
 
@@ -355,7 +365,8 @@ row checks alone cannot establish those relationships.
   proven admission and a durable compatibility floor across rollback,
   restart and restore.
 - Under [ADR-177](../../../docs/adr/177-receipt-retention-clock-and-database-privileges.md)
-  and [ADR-178](../../../docs/adr/178-receipt-cutover-timeouts.md), require
+  and [ADR-178](../../../docs/adr/178-receipt-cutover-timeouts.md) as amended
+  by [ADR-179](../../../docs/adr/179-receipt-cutover-administrative-command.md), require
   independent history, single-use authorization, writer exclusion and atomic
   observation with continuous tracking. Prove acquisition and total blocking
   through physical release against separate deadlines. Require externally
