@@ -2,6 +2,7 @@ package auth_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -346,7 +347,10 @@ func sessionGitHubProfile(t *testing.T, login string) (auth.GitHubProfile, ident
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /token", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"access_token":"private-test-token"}`)
+		accessToken := "private-test-token"
+		if err := json.NewEncoder(w).Encode(map[string]string{"access_token": accessToken}); err != nil {
+			t.Error(err)
+		}
 	})
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, `{"id":9007199254740993,"login":%q}`, login)

@@ -228,6 +228,10 @@ func (s orchardServer) login(t *testing.T, code string, accountID uuid.UUID, log
 }
 
 type orchardResponse struct {
+	History []struct {
+		Hash    string `json:"entry_hash"`
+		Payload json.RawMessage
+	}
 	Event struct {
 		Hash string `json:"entry_hash"`
 	}
@@ -735,6 +739,18 @@ func recordOrchard(t *testing.T) (orchardSuccession, orchardHistory, orchardHist
 		history.recordTimes(h.claim.after)
 		return history
 	}
+	checkClaim := func(client orchardBrowser) {
+		t.Helper()
+		items := s.request(t, client, "get").History
+		var committed bytes.Buffer
+		if err := json.Compact(&committed, claim.payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 1 || items[0].Hash != claim.row.EntryHash || !bytes.Equal(items[0].Payload, committed.Bytes()) {
+			t.Fatalf("GET history differs from committed claim %s: %+v", claim.row.EntryHash, items)
+		}
+	}
+	checkClaim(old)
 	before := freeze()
 	fresh := s.login(t, "a", id, "alice", 71)
 	repo := auth.NewPostgresRepository(s.pool)
@@ -747,6 +763,7 @@ func recordOrchard(t *testing.T) (orchardSuccession, orchardHistory, orchardHist
 		oldSession.VerifiedForgeUser(oldUser) != (identity.ForgeUser{}) || !newSession.VerifiedForgeUser(newUser).Valid() {
 		t.Fatalf("expected distinct sessions with only the new one verified: %v", err)
 	}
+	checkClaim(fresh)
 	return h, before, freeze()
 }
 
@@ -865,6 +882,19 @@ func TestDeclarationCaptainHistory_Postgres(t *testing.T) {
 		decision.owner = uuid.Nil
 		history.check(t, nil, orchardMissing(decision), decision)
 	})
+	t.Run("no-collector-with-act-time", func(t *testing.T) {
+		history := h.changeEvidence(b.owner, func(p *seatPartition) {
+			p.Observations, p.Marks = nil, nil
+		})
+		decision := b.withoutSeat(captain.SeatOrderUnknown)
+		history.check(t, &c, orchardMissing(decision), decision)
+	})
+	t.Run("other-author", func(t *testing.T) {
+		decision := old
+		decision.Current.Author.ID = 72
+		decision.Attested = decision.Current
+		legacyAfter.check(t, nil, orchardMissing(decision), decision)
+	})
 	t.Run("fresh-login", func(t *testing.T) {
 		if !legacyBefore.cut.Before(legacyAfter.cut) || !reflect.DeepEqual(legacyBefore.rows, legacyAfter.rows) ||
 			!bytes.Equal(legacyBefore.rows[old.owner][0].Payload, legacyAfter.rows[old.owner][0].Payload) {
@@ -883,7 +913,12 @@ func TestDeclarationCaptainHistory_Postgres(t *testing.T) {
 	})
 	x, y := alternate(Catalog{}, "a"), alternate(Catalog{}, "b")
 	competing := orchardDecision("other", "approve", x, "", 71, h.offer.after, h.claim)
+	absent := orchardOutcome{gaps: []Reason{missingExact()}}
 	t.Run("ownership-change", func(t *testing.T) {
+		t.Run("withdrawal", func(t *testing.T) {
+			withdraw := orchardDecision("new-owner", "withdraw", toolsDigest, "", 73, h.transfer.after, h.transfer)
+			h.check(t, &a, absent, a, withdraw)
+		})
 		replace := orchardDecision("new-owner", "replace", x, toolsDigest, 73, h.transfer.after, h.transfer)
 		t.Run("replacement", func(t *testing.T) { h.check(t, &a, orchardGrant(), competing, replace) })
 		t.Run("fresh-claim", func(t *testing.T) { h.check(t, &a, orchardGrant(), c) })
@@ -908,7 +943,6 @@ func TestDeclarationCaptainHistory_Postgres(t *testing.T) {
 			h.check(t, &a, orchardOutcome{gaps: []Reason{missingExact(), {code, decision.Current.ID}}}, decision)
 		})
 	}
-	absent := orchardOutcome{gaps: []Reason{missingExact()}}
 	t.Run("reused-login-author", func(t *testing.T) {
 		outsider := orchardApproval("reused", 91, h.renamed, h.claim)
 		h.check(t, &a, absent, outsider)

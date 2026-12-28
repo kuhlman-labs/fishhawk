@@ -682,6 +682,7 @@ type captainHTTP struct {
 	host        string
 	srv         *Server
 	permissions *captainPermissions
+	rules       map[string][]byte
 	secrets     []string
 	briefHead   int64
 }
@@ -732,7 +733,10 @@ func newCaptainHTTP(t *testing.T) *captainHTTP {
 		if r.FormValue("client_secret") != secret {
 			t.Error("missing client secret")
 		}
-		fmt.Fprintf(w, `{"access_token":"private-token-%s"}`, r.FormValue("code"))
+		accessToken := "private-token-" + r.FormValue("code")
+		if err := json.NewEncoder(w).Encode(map[string]string{"access_token": accessToken}); err != nil {
+			t.Error(err)
+		}
 	})
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("Authorization") {
@@ -764,7 +768,15 @@ func newCaptainHTTP(t *testing.T) *captainHTTP {
 		IdentityProvider: perms, RunRepo: run.NewPostgresRepository(pool), CaptainStore: captain.NewStore(pool),
 		AuditRepo: audit.NewPostgresRepository(pool), DigestStore: digest.NewStore(pool), DigestIndex: decisionindex.NewStore(pool),
 	})
-	return &captainHTTP{pool: pool, reader: read, account: acct, host: forge.Listener.Addr().String(), srv: srv, permissions: perms, secrets: []string{secret}}
+	f := &captainHTTP{pool: pool, reader: read, account: acct, host: forge.Listener.Addr().String(), srv: srv,
+		permissions: perms, secrets: []string{secret}, rules: make(map[string][]byte)}
+	srv.readRepoRule = func(_ context.Context, repo string) ([]byte, string, error) {
+		if spec := f.rules[repo]; spec != nil {
+			return spec, f.host, nil
+		}
+		return nil, "", errRepoRuleMissing
+	}
+	return f
 }
 
 func (f *captainHTTP) login(t *testing.T, who string) captainClient {
@@ -842,12 +854,7 @@ func (f *captainHTTP) noCredentials(t *testing.T, raw []byte) {
 // account to repo by one run that caches no spec.
 func (f *captainHTTP) seed(t *testing.T, repo string, spec []byte, account *uuid.UUID) {
 	t.Helper()
-	f.srv.readRepoRule = func(context.Context, string) ([]byte, string, error) {
-		if spec == nil {
-			return nil, "", errRepoRuleMissing
-		}
-		return spec, f.host, nil
-	}
+	f.rules[repo] = spec
 	runID := uuid.New()
 	if _, err := f.pool.Exec(t.Context(), `INSERT INTO runs
 		(id,account_id,repo,workflow_id,workflow_sha,trigger_source,state,runner_kind)
@@ -895,17 +902,35 @@ func (f *captainHTTP) count(t *testing.T) int {
 	return n
 }
 
-func (f *captainHTTP) refuse(t *testing.T, c captainClient, verb, repo, extra string, status int, code string) *httptest.ResponseRecorder {
+func (f *captainHTTP) refuse(t *testing.T, c, reader captainClient, verb, repo, extra string, status int, code string) errorEnvelope {
 	t.Helper()
-	before := f.count(t)
+	total := func() int {
+		t.Helper()
+		w := f.request(t, reader, "get", repo, "")
+		var get struct {
+			Total *int `json:"history_total"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &get) != nil || get.Total == nil {
+			t.Fatalf("GET history_total = %d %s", w.Code, w.Body)
+		}
+		return *get.Total
+	}
+	before, history := f.count(t), total()
 	w := f.request(t, c, verb, repo, extra)
-	if w.Code != status || captainErrCode(t, w) != code {
+	var env errorEnvelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != status || env.Error.Code != code {
 		t.Errorf("%s = %d %s, want %d %s", verb, w.Code, w.Body, status, code)
 	}
 	if after := f.count(t); after != before {
 		t.Errorf("refusal changed Captain row count %d -> %d", before, after)
 	}
-	return w
+	if after := total(); after != history {
+		t.Errorf("refusal changed history_total %d -> %d", history, after)
+	}
+	return env
 }
 
 func (f *captainHTTP) committed(t *testing.T, repo string, account *uuid.UUID) []captain.ChainEntry {
@@ -1138,6 +1163,12 @@ func TestCaptainSessionEvidence_Postgres(t *testing.T) {
 			claim(t, f, a, repo, id, acct, name != "trivial-claim" && name != "unbound-bearer")
 			if name == "trivial-claim" {
 				f.seed(t, "acme/positive", spec, acct)
+				if got, _, err := f.srv.readRepoRule(t.Context(), repo); err != nil || !reflect.DeepEqual(got, workflow) {
+					t.Errorf("second seed changed rule for %s: %s, %v", repo, got, err)
+				}
+				if _, _, err := f.srv.readRepoRule(t.Context(), "acme/unseeded"); !errors.Is(err, errRepoRuleMissing) {
+					t.Errorf("unseeded rule: got %v, want errRepoRuleMissing", err)
+				}
 				claim(t, f, a, "acme/positive", "71", acct, true)
 			}
 		})
@@ -1198,14 +1229,18 @@ func TestCaptainSessionEvidence_Postgres(t *testing.T) {
 					f.success(t, c, repo, "offer", "71", &f.account)
 				}
 			}
-			w := f.refuse(t, c, tc.verb, repo, tc.extra, tc.status, tc.code)
+			reader := c
+			if acct != nil {
+				reader = f.bearer(t, "alice")
+			}
+			env := f.refuse(t, c, reader, tc.verb, repo, tc.extra, tc.status, tc.code)
 			if basis := map[string]string{
 				"missing-rule":                    repoRuleMissing,
 				"bearer-under-permission":         repoRuleIdentityUnproven,
 				"unbound-bearer-under-permission": repoRuleIdentityUnproven,
 				"login-reuse-at-permission":       repoRuleIdentityMismatch,
-			}[tc.name]; basis != "" && !strings.Contains(w.Body.String(), `"predicate_basis":"`+basis+`"`) {
-				t.Errorf("claim = %s, want basis %s", w.Body, basis)
+			}[tc.name]; basis != "" && env.Error.Details["predicate_basis"] != basis {
+				t.Errorf("predicate_basis = %v, want %s", env.Error.Details["predicate_basis"], basis)
 			}
 			if p := f.permissions; tc.name == "login-reuse-at-permission" &&
 				(p.permCalls != 1 || p.repo != repo || p.subject != "github:alice" || p.checkedID != 93) {

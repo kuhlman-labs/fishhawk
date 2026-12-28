@@ -227,9 +227,8 @@ qualified `subject` binds the tuple to the user actor. Only the acting
 workspace's verified browser session can supply it. The observation comes
 from the direct OAuth sign-in profile read before session creation. The
 session has a seven-day absolute limit and the write follows authentication,
-so the observation may be slightly older than seven days. A rename and login
-reuse can leave a different person using that login at event time. Never
-look up a numeric ID later by login.
+so the observation may be slightly older than seven days. Never look up a
+numeric ID later by login.
 
 ### Independent order and scope
 
@@ -273,8 +272,10 @@ Fold structural changes separately from authority. A claim needs vacancy.
 Keep only the latest pending offer. A withdrawal must match its hash,
 offerer and successor. Neither offering nor withdrawing moves the seat.
 Acceptance must match the pending offer and previous holder. It ends A's
-tenure even if B cannot qualify. Relinquishment vacates the seat. A clean
-vacancy and a fresh qualifying claim can restore proof.
+tenure even if B cannot qualify. A relinquishment by another subject
+cannot vacate an occupied seat. An uncertain release leaves a gap and
+never installs a holder. A clean vacancy and a fresh qualifying claim
+can restore proof.
 
 The conservative default checks A's own offer against A's independently
 established tenure at offer time, including provider, canonical host and
@@ -289,11 +290,11 @@ for this repository, account and assignment sequence and hash throughout
 the relevant range. An enabled tier-1 claim needs this holder's proof-bearing
 confirmation after the claim and before the act. A plain
 `delegation_confirmed` row, a D6 exception and a later confirmation cannot
-clear the mark for that act. An offer-only mark does not transfer to B.
+clear the mark for that act. The mark input has no field for a D6 exception.
+An offer-only mark does not transfer to B.
 
 ### Before the pilot
 
-This repository's workflow declares neither `min_permission` nor `member_of`.
 claim_verified alone is not sufficient proof; see #6561 and #6562.
 
 Three Captain decisions remain open in

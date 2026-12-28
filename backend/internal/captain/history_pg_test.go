@@ -237,10 +237,32 @@ func TestHistoryTenure(t *testing.T) {
 		f.gap(t, 45, SeatTransitionUnknown)
 	})
 	t.Run("vacant-relinquish", func(t *testing.T) {
-		f := historyFixture(t, loss(ann), seatClaim(ben))
+		f := historyFixture(t, loss(ann), seatClaim(ben), loss(ben), seatClaim(cy))
 		f.gap(t, 5, SeatVacant)
 		f.gap(t, 15, SeatTransitionUnknown)
 		f.gap(t, 25, SeatTransitionUnknown)
+		f.gap(t, 35, SeatVacant)
+		f.seated(t, 45, cy, 3)
+	})
+	t.Run("untimed-vacant-relinquish", func(t *testing.T) {
+		release := loss(ann)
+		release.untimed = true
+		f := historyFixture(t, release, seatClaim(ben), loss(ben), seatClaim(cy))
+		f.gap(t, 15, SeatOrderUnknown)
+		f.gap(t, 25, SeatTransitionUnknown)
+		f.gap(t, 35, SeatVacant)
+		f.seated(t, 45, cy, 3)
+	})
+	t.Run("ambiguous-relinquish", func(t *testing.T) {
+		f := historyFixture(t, seatClaim(ann), loss(ann), seatClaim(ben), loss(ben), seatClaim(cy))
+		other := f.in.Repository
+		other.RepoID = "48"
+		f.in.Names = append(f.in.Names, HistoryName{HistoryWindow{historyTime(20), historyTime(22)}, other, seatRepo})
+		f.seated(t, 15, ann, 0)
+		f.gap(t, 25, SeatBindingUnknown)
+		f.gap(t, 35, SeatTransitionUnknown)
+		f.gap(t, 45, SeatVacant)
+		f.seated(t, 55, cy, 4)
 	})
 	t.Run("fresh-claim-after-vacancy", func(t *testing.T) {
 		f := historyFixture(t, seatClaim(ann), offer(ann, ben).without("verified_forge_identity"), accept(ann, ben, 1), loss(ben), seatClaim(cy))
@@ -341,7 +363,7 @@ func TestHistoryEvidence(t *testing.T) {
 		"wrong-assignment", "wrong-hash", "wrong-repository", "wrong-account",
 		"overlap", "unrelated-tenure", "plain-delegation", "clearance-before",
 		"clearance-after", "confirmation-at-claim", "confirmation-at-act", "wrong-confirming-actor",
-		"missing-confirmation-proof", "D6",
+		"missing-confirmation-proof",
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := historyFixture(t, seatClaim(ann), step("delegation_confirmed", ann))
@@ -398,9 +420,6 @@ func TestHistoryEvidence(t *testing.T) {
 				m.ConfirmedBy = seatUser(ben)
 			case "missing-confirmation-proof":
 				m.ProofBearing = false
-			case "D6":
-				m.Status = MarkUnproven
-				m.ProofBearing = false
 			}
 			f.gap(t, 25, SeatMarkUnproven)
 		})
@@ -412,10 +431,6 @@ func TestHistoryEvidence(t *testing.T) {
 		f.in.Marks = append(f.in.Marks, m)
 		f.seated(t, 25, ann, 0)
 		f.seated(t, 35, ben, 2)
-	})
-	t.Run("D6-no-identity", func(t *testing.T) {
-		f := historyFixture(t, seatClaim(ann), offer(ann, ben).without("verified_forge_identity"), accept(ann, ben, 1))
-		f.gap(t, 35, SeatOfferUnproven)
 	})
 	t.Run("matching-offer-unproven-outgoing", func(t *testing.T) {
 		f := historyFixture(t, seatClaim(ann).without("verified_forge_identity"), offer(ann, ben), accept(ann, ben, 1))
@@ -435,11 +450,32 @@ func TestHistoryEvidence(t *testing.T) {
 }
 
 func TestHistoryOfferProof(t *testing.T) {
+	t.Run("unproven-ancestor", func(t *testing.T) {
+		f := historyFixture(t, seatClaim(ann), offer(ann, ben).without("verified_forge_identity"), accept(ann, ben, 1),
+			offer(ben, cy), accept(ben, cy, 3), offer(cy, ann), accept(cy, ann, 5), loss(ann), seatClaim(ann))
+		f.seated(t, 25, ann, 0)
+		for _, at := range []int{35, 45, 55, 65, 75} {
+			f.gap(t, at, SeatOfferUnproven)
+		}
+		f.gap(t, 85, SeatVacant)
+		f.seated(t, 95, ann, 8)
+	})
+	t.Run("fresh-claim", func(t *testing.T) {
+		f := historyFixture(t, seatClaim(ann), offer(ann, ben).without("verified_forge_identity"), accept(ann, ben, 1),
+			offer(ben, cy), accept(ben, cy, 3), loss(cy), seatClaim(cy), offer(cy, ben), accept(cy, ben, 7))
+		f.seated(t, 25, ann, 0)
+		f.gap(t, 35, SeatOfferUnproven)
+		f.gap(t, 45, SeatOfferUnproven)
+		f.gap(t, 55, SeatOfferUnproven)
+		f.gap(t, 65, SeatVacant)
+		f.seated(t, 75, cy, 6)
+		f.seated(t, 95, ben, 8)
+	})
 	for _, name := range []string{
 		"matching", "bearer-no-tuple", "reused-login-id", "different-host-same-id",
 		"provider", "malformed", "unqualified", "false-flag",
 		"actor", "legacy-outgoing", "trivial-outgoing", "marked-outgoing",
-		"unproven-ancestor", "fresh-claim", "proofless-acceptance",
+		"proofless-acceptance",
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, o, b := seatClaim(ann), offer(ann, ben), accept(ann, ben, 1)
@@ -448,7 +484,7 @@ func TestHistoryOfferProof(t *testing.T) {
 			switch name {
 			case "matching":
 				after = ""
-			case "bearer-no-tuple", "unproven-ancestor", "fresh-claim":
+			case "bearer-no-tuple":
 				o.without("verified_forge_identity")
 			case "reused-login-id":
 				o.tuple("user_id", "171")
@@ -533,14 +569,47 @@ func TestHistoryNameOverlap(t *testing.T) {
 	}
 }
 
+func (f seatFixture) seenAt(index, second int) {
+	seq := f.rows[index].Sequence
+	o := f.in.Observations[seq]
+	o.SeenAt = historyTime(second)
+	f.in.Observations[seq] = o
+}
+
 func TestHistoryContradictoryRows(t *testing.T) {
+	t.Run("outside-ownership", func(t *testing.T) {
+		f := historyFixture(t, seatClaim(ann), loss(ann).with("seat_precommit_at", historyTime(5).Format(time.RFC3339Nano)))
+		f.in.Ownership.From = historyTime(8)
+		f.seenAt(1, 6)
+		f.gap(t, 15, SeatOrderUnknown)
+	})
+	t.Run("earliest-lower-bound", func(t *testing.T) {
+		f := historyFixture(t, seatClaim(ann), loss(ann), seatClaim(ben),
+			loss(ben).with("seat_precommit_at", historyTime(15).Format(time.RFC3339Nano)))
+		f.seenAt(3, 25)
+		if got := f.seated(t, 14, ann, 0); !got.Until.Equal(historyTime(15)) {
+			t.Fatalf("tenure ends at %s, want %s (check captain/README.md)", got.Until, historyTime(15))
+		}
+	})
+	t.Run("later-change-overlaps-act", func(t *testing.T) {
+		f := historyFixture(t, seatClaim(ann), loss(ann),
+			seatClaim(ben).with("seat_precommit_at", historyTime(15).Format(time.RFC3339Nano)))
+		f.gap(t, 15, SeatOrderUnknown)
+	})
+	t.Run("recovery-requires-vacancy", func(t *testing.T) {
+		f := historyFixture(t, seatClaim(ann), loss(ann),
+			seatClaim(ben).with("seat_precommit_at", historyTime(15).Format(time.RFC3339Nano)),
+			seatClaim(cy), loss(ben), seatClaim(cy))
+		f.seenAt(2, 16)
+		f.gap(t, 35, SeatOrderUnknown)
+		f.gap(t, 45, SeatOrderUnknown)
+		f.gap(t, 55, SeatVacant)
+		f.seated(t, 65, cy, 5)
+	})
 	for _, change := range []seatStep{seatClaim(ben), accept(ann, ben, -1)} {
 		t.Run(change.kind, func(t *testing.T) {
 			f := historyFixture(t, seatClaim(ann), loss(ann), change.with("seat_precommit_at", historyTime(15).Format(time.RFC3339Nano)))
-			seq := f.rows[2].Sequence
-			o := f.in.Observations[seq]
-			o.SeenAt = historyTime(16)
-			f.in.Observations[seq] = o
+			f.seenAt(2, 16)
 			f.gap(t, 18, SeatOrderUnknown)
 			f.gap(t, 35, SeatOrderUnknown)
 			if got := f.seated(t, 14, ann, 0); !got.Until.Equal(historyTime(15)) {
@@ -551,10 +620,7 @@ func TestHistoryContradictoryRows(t *testing.T) {
 	t.Run("assignment-before-loss", func(t *testing.T) {
 		f := historyFixture(t, seatClaim(ann), offer(ann, ben), accept(ann, ben, 1),
 			loss(ben).with("seat_precommit_at", historyTime(25).Format(time.RFC3339Nano)))
-		seq := f.rows[3].Sequence
-		o := f.in.Observations[seq]
-		o.SeenAt = historyTime(26)
-		f.in.Observations[seq] = o
+		f.seenAt(3, 26)
 		f.gap(t, 28, SeatOrderUnknown)
 		f.gap(t, 45, SeatOrderUnknown)
 	})
@@ -748,7 +814,7 @@ func TestHistoryOrder(t *testing.T) {
 	for _, name := range []string{
 		"precision-overlap", "precision-after", "missing-precision", "missing-clock-error",
 		"act-resolution", "act-clock", "writer-error", "observer-error",
-		"act-error", "no-inputs", "missing-history", "wrong-partition",
+		"act-error", "no-inputs", "no-observations", "foreign-name-host", "missing-history", "wrong-partition",
 		"invalid-repo-id", "ownership-end", "ownership-span", "overlap-offer-acceptance",
 		"overlap-claim-offer", "partial-mark",
 	} {
@@ -779,6 +845,11 @@ func TestHistoryOrder(t *testing.T) {
 				a.At = historyTime(33)
 			case "act-error":
 				a.Clock.Error = time.Second
+			case "no-observations":
+				f.in.Observations = nil
+			case "foreign-name-host":
+				f.in.Names[0].Repository.Host = "other.example"
+				want = SeatBindingUnknown
 			case "no-inputs":
 				f.in = HistoryEvidence{}
 				want = SeatBindingUnknown

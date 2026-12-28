@@ -426,12 +426,6 @@ func (s *succession) apply(in HistoryEvidence, kind string, e historyEvent, bind
 	switch {
 	case e.when.lo.IsZero():
 		gap = SeatOrderUnknown
-		// A matching release ends structural occupancy in chain order,
-		// but without timing it cannot prove vacancy at any act.
-		if kind == CategoryRelinquished && outgoing != "" && e.subject == outgoing {
-			s.install(tenure{gap: gap}, e.when)
-			return
-		}
 	case !binding:
 		gap = SeatBindingUnknown
 	case e.subject == "" || conflict:
@@ -442,8 +436,7 @@ func (s *succession) apply(in HistoryEvidence, kind string, e historyEvent, bind
 		if s.current.gap == SeatVacant && !s.priorEpoch {
 			gap = SeatTransitionUnknown
 		} else {
-			s.install(tenure{gap: SeatVacant}, e.when)
-			return
+			gap = SeatVacant
 		}
 	case claim:
 		if s.current.gap != SeatVacant {
@@ -460,6 +453,11 @@ func (s *succession) apply(in HistoryEvidence, kind string, e historyEvent, bind
 		s.install(s.current, e.when)
 		return
 	}
+	if kind == CategoryRelinquished {
+		// A release can leave a gap, but never installs a holder.
+		s.install(tenure{gap: gap}, e.when)
+		return
+	}
 	if gap == "" && !e.eligible(in.Repository, claim) {
 		gap = SeatIdentityUnproven
 	}
@@ -467,7 +465,7 @@ func (s *succession) apply(in HistoryEvidence, kind string, e historyEvent, bind
 }
 
 // SeatAt projects only the checked partition. Sequence orders the fold,
-// never an external act. The first subsequent seat change bounds the result.
+// never an external act. The earliest possible subsequent loss bounds the result.
 // No reader, current view or handler timestamp participates in this lookup.
 func (h *History) SeatAt(act HistoryAct, in HistoryEvidence) (HistorySeat, SeatGap) {
 	lo, hi, ok := act.Bounds()
@@ -503,6 +501,15 @@ func (h *History) SeatAt(act HistoryAct, in HistoryEvidence) (HistorySeat, SeatG
 			s.apply(in, r.Category, e, false)
 			continue
 		}
+		// Keep checking bounds past the first future change. A later
+		// observation can contradict any earlier lower bound.
+		reversed := e.when.hi.Before(latestLower)
+		if e.when.lo.After(latestLower) {
+			latestLower = e.when.lo
+		}
+		if reversed && !at.hi.Before(e.when.lo) {
+			contradicted = true
+		}
 		// A new epoch inherits no offer or proof, but its first
 		// observed relinquishment can establish vacancy.
 		if s.lastChange.IsZero() && obs.Coverage.Start.Snapshot.Before(in.Ownership.From) {
@@ -515,21 +522,10 @@ func (h *History) SeatAt(act HistoryAct, in HistoryEvidence) (HistorySeat, SeatG
 		if known && repo != in.Repository {
 			continue
 		}
-		// Keep checking bounds past the first future change. A later
-		// observation can contradict any earlier lower bound.
-		reversed := e.when.hi.Before(latestLower)
-		if e.when.lo.After(latestLower) {
-			latestLower = e.when.lo
-		}
-		if reversed && !at.hi.Before(e.when.lo) {
-			contradicted = true
-		}
 		if r.Category != CategoryHandoverOffered && r.Category != CategoryHandoverWithdrawn {
 			if at.hi.Before(e.when.lo) {
-				if until.IsZero() || e.when.hi.Before(until) {
-					until = e.when.lo
-				}
-			} else if until.IsZero() && !at.lo.After(e.when.hi) {
+				until = earlierEnd(until, e.when.lo)
+			} else if !at.lo.After(e.when.hi) {
 				return HistorySeat{}, SeatOrderUnknown
 			}
 		}

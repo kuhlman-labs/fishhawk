@@ -181,8 +181,7 @@ independently. Reconsider that boundary in #6366.
    on the same provider and host. The acting cookie's observation comes
    from the OAuth profile read before session creation. The seven-day
    session limit and subsequent event write allow an observation slightly
-   older than seven days. After a rename and login reuse, the person
-   using a login can differ from the sign-in identity.
+   older than seven days.
 4. Pending a Captain decision, require the matching offer to identify
    the independently proven outgoing holder at offer time. Acceptance
    ends that tenure. A verified successor cannot repair an unproven offer.
@@ -198,7 +197,6 @@ error. Ties and overlaps withhold proof.
 
 ### Before the pilot
 
-This repository's workflow declares neither `min_permission` nor `member_of`.
 claim_verified alone is not sufficient proof; see #6561 and #6562.
 
 Three Captain decisions remain open in

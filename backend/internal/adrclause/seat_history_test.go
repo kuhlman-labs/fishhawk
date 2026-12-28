@@ -169,7 +169,7 @@ func TestDeclarationSeatOwnership(t *testing.T) {
 	for _, name := range []string{
 		"missing", "unverified", "empty", "invalid", "malformed-wrapper", "nil-partition", "zero-start", "inverted", "overlap",
 		"partial-overlap", "expired", "future", "repository-id-reuse", "provider-collision", "host-collision",
-		"stray-only", "missing-time", "beyond-cut", "precision-over-cut",
+		"stray-only", "missing-time", "non-UTC-time-key", "beyond-cut", "precision-over-cut",
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, _, b := declarationFixture(t)
@@ -213,7 +213,10 @@ func TestDeclarationSeatOwnership(t *testing.T) {
 			case "stray-only":
 				owner.Workspace = uuid.UUID{3}.String()
 				gap = "seat_history_unavailable"
-			case "missing-time":
+			case "missing-time", "non-UTC-time-key":
+				if name == "non-UTC-time-key" {
+					p.timeline.Times[at.In(time.FixedZone("east", 3600))] = p.timeline.Times[at]
+				}
 				delete(p.timeline.Times, at)
 				gap = captain.SeatOrderUnknown
 			case "beyond-cut":
@@ -235,7 +238,7 @@ func TestDeclarationSeatOwnership(t *testing.T) {
 		"wrong-account", "wrong-head-account", "ambiguous-alias", "reused-name", "expired-alias",
 		"future-alias", "missing-alias-start", "inverted-alias", "spanning-bindings", "case-only", "continuous-rename", "interrupted-rename",
 		"past-overlap", "future-overlap", "selected", "intervening-reuse", "overlapping-rename",
-		"reuse-after-rename", "future-reuse",
+		"reuse-after-rename", "future-reuse", "prior-reuse", "missing-reuse-start", "inverted-reuse",
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, a, b := declarationFixture(t)
@@ -253,6 +256,17 @@ func TestDeclarationSeatOwnership(t *testing.T) {
 				read, gap = false, "seat_history_unavailable"
 			case "ambiguous-alias":
 				next.Repository.RepoID, next.Name = "43", "Orchard/ARCHIVE"
+				p.timeline.Names = append(p.timeline.Names, next)
+			case "prior-reuse", "missing-reuse-start", "inverted-reuse":
+				next.Repository.RepoID, next.Name = "43", "Orchard/ARCHIVE"
+				switch name {
+				case "prior-reuse":
+					next.Until, gap = instant(0).Add(9*time.Second), ""
+				case "missing-reuse-start":
+					next.From, next.Until = time.Time{}, instant(3)
+				case "inverted-reuse":
+					next.From, next.Until = instant(3), instant(2)
+				}
 				p.timeline.Names = append(p.timeline.Names, next)
 			case "intervening-reuse", "overlapping-rename", "future-reuse":
 				next.Repository.RepoID, next.Name = "43", "Orchard/ARCHIVE"
@@ -327,7 +341,7 @@ func TestDeclarationSeatOwnership(t *testing.T) {
 	}
 
 	for _, transfer := range []string{"same-workspace-transfer", "cross-workspace-transfer"} {
-		for _, point := range []string{"before", "boundary", "after", "fresh", "straddling"} {
+		for _, point := range []string{"before", "boundary", "after", "fresh", "straddling", "one-snapshot"} {
 			t.Run(transfer+"/"+point, func(t *testing.T) {
 				p, a, b := declarationFixture(t)
 				next := a
@@ -344,6 +358,21 @@ func TestDeclarationSeatOwnership(t *testing.T) {
 				}
 				resolve := p.timeline.bind(t.Context(), p.At, p)
 				switch point {
+				case "one-snapshot":
+					old := resolve(0, p.Repo, before)
+					p.expectSeat(t, old, a, 0)
+					boundary := resolve(1, p.Repo, instant(10))
+					expectSeatGap(t, boundary, captain.SeatVacant)
+					fresh := resolve(2, p.Repo, instant(15))
+					p.expectSeat(t, fresh, next, 1)
+					if old.seat.Until != instant(10) || boundary.owner != p.timeline.Owners[1] || fresh.seat.From.Before(instant(10)) {
+						t.Errorf("transfer crossed windows: %+v, %+v, %+v", old, boundary, fresh)
+					}
+					if next == a {
+						p.expectReads(t, a)
+					} else {
+						p.expectReads(t, a, b)
+					}
 				case "before":
 					got := resolve(0, p.Repo, before)
 					p.expectSeat(t, got, a, 0)

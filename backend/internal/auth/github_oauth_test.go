@@ -525,7 +525,10 @@ func newSessionForge(t *testing.T) *sessionForge {
 			http.Redirect(w, r, other.URL+"/issue", http.StatusTemporaryRedirect)
 			return
 		}
-		fmt.Fprintf(w, `{"access_token":"token-%s"}`, code)
+		accessToken := "token-" + code
+		if err := json.NewEncoder(w).Encode(map[string]string{"access_token": accessToken}); err != nil {
+			t.Error(err)
+		}
 	}
 	mux.HandleFunc("/token", token)
 	mux.HandleFunc("/issue", token)
