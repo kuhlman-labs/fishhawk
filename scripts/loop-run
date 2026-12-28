@@ -55,7 +55,8 @@ if [[ -z "$repo" ]]; then
   repo="${repo#git@github.com:}"
   repo="${repo%.git}"
 
-  [[ "$repo" == */* ]] || _die "could not parse repo from remote URL '${origin_url}'; pass --repo owner/name"
+  # Never print the URL: it can carry a token.
+  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || _die "could not parse owner/name from the origin remote; pass --repo owner/name"
 fi
 
 # Fetch issue title

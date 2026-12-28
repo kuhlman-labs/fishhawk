@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/redaction"
 	"github.com/kuhlman-labs/fishhawk/runner/internal/upload"
 )
 
@@ -179,38 +179,12 @@ func shadowedHostProvisionerNames(environ []string) []string {
 }
 
 // originRepoPath extracts the repository path (owner/name, or a nested group
-// path) from a git remote URL: a scheme URL (userinfo and host discarded) or
-// scp-like [user@]host:path. A local path, a file:// URL or an empty remote is
-// rejected. A leading '/', a trailing '/' and one trailing ".git" are trimmed.
+// path) from a git remote URL. redaction.GitOrigin decides what is one: a
+// remote it refuses (a local path, a file:// URL, or anything a password could
+// have shifted) is rejected here, so the path is safe to show.
 func originRepoPath(remote string) (string, bool) {
-	remote = strings.TrimSpace(remote)
-	if remote == "" {
-		return "", false
-	}
-	var path string
-	if strings.Contains(remote, "://") {
-		u, err := url.Parse(remote)
-		if err != nil || strings.EqualFold(u.Scheme, "file") || u.Host == "" {
-			return "", false
-		}
-		path = u.Path
-	} else {
-		// git's rule: a ':' before any '/' makes the remote scp-like;
-		// otherwise it is a local path.
-		colon := strings.IndexByte(remote, ':')
-		slash := strings.IndexByte(remote, '/')
-		if colon <= 0 || (slash >= 0 && slash < colon) {
-			return "", false
-		}
-		path = remote[colon+1:]
-	}
-	path = strings.Trim(path, "/")
-	path = strings.TrimSuffix(path, ".git")
-	path = strings.Trim(path, "/")
-	if path == "" {
-		return "", false
-	}
-	return path, true
+	_, path, ok := redaction.GitOrigin(remote)
+	return path, ok
 }
 
 // provisionCheckoutGitStripped are the git variables removed from the
@@ -263,8 +237,8 @@ func provisionCheckoutGit(ctx context.Context, dir string, args ...string) (stri
 // work tree whose origin remote names repo (case-folded, host ignored). It
 // returns the ABSOLUTE directory it checked, which the caller must use as the
 // hooks' working directory, and a failure detail ("" = ok). The detail names
-// the expected repository and at most the parsed origin path, never the raw
-// remote URL.
+// the expected repository and at most the origin path GitOrigin accepted, never
+// the raw remote URL.
 func checkProvisionCheckout(ctx context.Context, dir, repo string) (absDir, detail string) {
 	const remedy = "dispatch the acceptance stage with working_dir set to a checkout of that repository"
 	if dir == "" {
@@ -289,7 +263,7 @@ func checkProvisionCheckout(ctx context.Context, dir, repo string) (absDir, deta
 	}
 	got, ok := originRepoPath(remote)
 	if !ok {
-		return "", fmt.Sprintf("working_dir %q has an origin remote that is not a repository URL (a local path or an unrecognised form); expected a checkout of %s; %s", abs, repo, remedy)
+		return "", fmt.Sprintf("working_dir %q has an unrecognized origin, not a repository URL (a local path or another form); expected a checkout of %s; %s", abs, repo, remedy)
 	}
 	if !strings.EqualFold(got, repo) {
 		return "", fmt.Sprintf("working_dir %q is a checkout whose origin names %q, not the run's repository %s; %s", abs, got, repo, remedy)
