@@ -2058,8 +2058,8 @@ func TestNotifyStatusUpdateForRun_AnchorEndToEnd(t *testing.T) {
 	au.preSeedWithStage(runID, planStageID, "plan_reviewed", map[string]any{"reviewer_model": "claude-opus-4-8", "verdict": "approve"})
 	au.preSeedWithStage(runID, planStageID, "plan_reviewed", map[string]any{
 		"reviewer_model": "gpt-5.5", "verdict": "reject",
-		"concerns":  []map[string]any{{"severity": "high", "category": "correctness", "note": "boom"}},
-		"free_form": "the codex note",
+		"concerns":  []map[string]any{{"severity": "high", "category": "PRIVATE_category", "note": "PRIVATE_note", "new_evidence": "PRIVATE_evidence"}},
+		"free_form": "PRIVATE_free_form",
 	})
 	au.preSeedWithStage(runID, planStageID, "approval_submitted", map[string]any{
 		"decision": "reject", "approver_github_login": "alice",
@@ -2092,6 +2092,9 @@ func TestNotifyStatusUpdateForRun_AnchorEndToEnd(t *testing.T) {
 
 	anchorCreates, pingCreates := 0, 0
 	for _, c := range gh.calls {
+		if strings.Contains(c.body, "PRIVATE") {
+			t.Errorf("review prose in create: %s", c.body)
+		}
 		if strings.Contains(c.body, "Fishhawk run") {
 			anchorCreates++
 		} else {
@@ -2113,6 +2116,11 @@ func TestNotifyStatusUpdateForRun_AnchorEndToEnd(t *testing.T) {
 		t.Errorf("expected the anchor to edit in place on later transitions; got %d edits", len(gh.updateCalls))
 	}
 
+	for _, c := range gh.updateCalls {
+		if strings.Contains(c.body, "PRIVATE") || !strings.Contains(c.body, "scoped the wrong fork") || !strings.Contains(c.body, "Plan Reviewer (gpt-5.5): reject (1 high)") {
+			t.Errorf("historical edit must preserve the operator reason and review counts only: %s", c.body)
+		}
+	}
 	body := gh.updateCalls[len(gh.updateCalls)-1].body
 	if !strings.Contains(body, "Plan Reviewer (claude-opus-4-8): approve") || !strings.Contains(body, "Plan Reviewer (gpt-5.5): reject (1 high)") {
 		t.Errorf("anchor missing inline reviewer verdicts:\n%s", body)
@@ -2876,6 +2884,12 @@ func prStatusAuditCount(au *fakeAudit) int {
 func TestPRStatusComment_CreatesThenEditsSameComment(t *testing.T) {
 	runID, _, runRow, gh, au, _, n := prStatusDeps(t)
 
+	// A historical row predating persona and review_round_sequence is
+	// projected on both creates and edits, and relayed just once.
+	au.preSeed(runID, "implement_reviewed", map[string]any{
+		"reviewer_model": "m-legacy", "verdict": "approve_with_concerns", "free_form": "PRIVATE_prose",
+		"concerns": []map[string]any{{"severity": "medium", "category": "PRIVATE_category", "note": "PRIVATE_note", "new_evidence": "PRIVATE_evidence"}},
+	})
 	if err := n.NotifyStatusUpdateForRun(context.Background(), runID); err != nil {
 		t.Fatalf("first rebuild: %v", err)
 	}
@@ -2897,6 +2911,20 @@ func TestPRStatusComment_CreatesThenEditsSameComment(t *testing.T) {
 	}
 	if got := prUpdateCount(gh, 2); got != 1 {
 		t.Errorf("expected 1 PR edit on comment id 2; got %d", got)
+	}
+	const line = "**Implement review** — PR Reviewer (m-legacy): approve_with_concerns (1 medium)\n"
+	for _, c := range gh.calls {
+		if strings.Contains(c.body, "PRIVATE") || !strings.Contains(c.body, line) {
+			t.Errorf("unexpected create: %s", c.body)
+		}
+	}
+	for _, c := range gh.updateCalls {
+		if strings.Contains(c.body, "PRIVATE") || !strings.Contains(c.body, line) {
+			t.Errorf("unexpected edit: %s", c.body)
+		}
+	}
+	if len(gh.reviewCalls) != 1 || prReviewAuditCount(au) != 1 || strings.Contains(gh.reviewCalls[0].body, "PRIVATE") || !strings.Contains(gh.reviewCalls[0].body, "`approve_with_concerns` (1 medium)") {
+		t.Errorf("expected one metadata-only advisory: %+v", gh.reviewCalls)
 	}
 }
 
@@ -3332,22 +3360,36 @@ func TestPRReview_FailOpen_AuditError(t *testing.T) {
 	}
 }
 
-// TestPRReview_UndecodablePayloadSkipped: an implement_reviewed entry whose
-// payload does not decode to a verdict posts no review (RenderPRReviewBody
-// returns "") — proves the render-empty skip.
 func TestPRReview_UndecodablePayloadSkipped(t *testing.T) {
-	runID, _, _, gh, au, _, n := prStatusDeps(t)
-	// A verdictless implement_reviewed payload → RenderPRReviewBody returns "".
-	au.preSeed(runID, "implement_reviewed", map[string]any{"reviewer_model": "x"})
-
-	if err := n.NotifyStatusUpdateForRun(context.Background(), runID); err != nil {
-		t.Fatalf("rebuild: %v", err)
-	}
-	if got := prReviewCount(gh, 7); got != 0 {
-		t.Errorf("verdictless payload should post no review; got %d", got)
-	}
-	if got := prReviewAuditCount(au); got != 0 {
-		t.Errorf("no dedup row for a skipped verdict; got %d", got)
+	for _, tc := range []struct {
+		name, wire  string
+		verdictless bool
+	}{
+		{"no bytes", "", false}, {"null", "null", false}, {"malformed", "{", false}, {"non-object", "[]", false},
+		{"type error", `{"reviewer_model":"m-bad","verdict":"approve","concerns":"PRIVATE_type"}`, false},
+		{"missing verdict", `{"reviewer_model":"m0","persona":"security","concerns":[{"severity":"high"},{}]}`, true},
+		{"null verdict", `{"reviewer_model":"m0","persona":"security","verdict":null,"concerns":[{"severity":"high"},{}]}`, true},
+		{"empty verdict", `{"reviewer_model":"m0","persona":"security","verdict":"","concerns":[{"severity":"high"},{}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runID, _, _, gh, au, _, n := prStatusDeps(t)
+			au.preSeeds = []*audit.Entry{{ID: uuid.New(), RunID: &runID, Category: "implement_reviewed", Sequence: 1, Payload: json.RawMessage(tc.wire)}}
+			if err := n.NotifyStatusUpdateForRun(context.Background(), runID); err != nil {
+				t.Fatal(err)
+			}
+			if len(gh.reviewCalls) != 0 || prReviewAuditCount(au) != 0 {
+				t.Errorf("skipped row posted %d reviews and %d dedup rows", len(gh.reviewCalls), prReviewAuditCount(au))
+			}
+			if prCreateCount(gh, 42) != 1 || prCreateCount(gh, 7) != 1 {
+				t.Fatalf("expected both sticky comments: %+v", gh.calls)
+			}
+			for _, c := range gh.calls {
+				const summary = "**Implement review** — Security Reviewer (m0): unknown (1 high · 1 unknown)\n"
+				if strings.Contains(c.body, "**Implement review**") != tc.verdictless || strings.Contains(c.body, summary) != tc.verdictless || strings.Contains(c.body, "m-bad") || strings.Contains(c.body, "PRIVATE") {
+					t.Errorf("unexpected sticky summary: %s", c.body)
+				}
+			}
+		})
 	}
 }
 

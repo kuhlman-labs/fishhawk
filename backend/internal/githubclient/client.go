@@ -3887,8 +3887,8 @@ type CreateReviewResult struct {
 // hard-block merge under branch protection.
 //
 // v2 deferral (#1785): mapping file/line-located concerns to inline review
-// comments (this endpoint's `comments` array) is out of scope here — the body
-// carries the full verdict as prose.
+// comments (this endpoint's `comments` array) is out of scope here. Fishhawk
+// sends only review metadata in the advisory body (#6607).
 //
 // Returns ErrValidation when GitHub rejects the request (422 — e.g. an
 // invalid event), ErrNotFound when the repo/PR isn't visible to the

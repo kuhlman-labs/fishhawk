@@ -50,8 +50,8 @@ func TestRenderPRReviewBody(t *testing.T) {
 		if !strings.Contains(got, "`approve`") {
 			t.Errorf("missing verdict token; got:\n%s", got)
 		}
-		if !strings.Contains(got, "Looks correct and well tested.") {
-			t.Errorf("missing free_form; got:\n%s", got)
+		if strings.Contains(got, "Looks correct and well tested.") {
+			t.Errorf("unexpected free_form; got:\n%s", got)
 		}
 		// Attribution line names the reviewer model + a run link.
 		if !strings.Contains(got, "claude-opus-4-8") {
@@ -79,33 +79,10 @@ func TestRenderPRReviewBody(t *testing.T) {
 		if !strings.Contains(got, "(1 high · 1 low)") {
 			t.Errorf("missing severity-bucketed count suffix; got:\n%s", got)
 		}
-		// Concern list rows reuse the anchor shape.
-		if !strings.Contains(got, "- **high** (correctness): off-by-one in the loop") {
-			t.Errorf("missing high concern row; got:\n%s", got)
-		}
-		if !strings.Contains(got, "- **low** (style): rename foo") {
-			t.Errorf("missing low concern row; got:\n%s", got)
-		}
-	})
-
-	t.Run("post-fixup round renders concern-resolutions arc", func(t *testing.T) {
-		entry := implementReviewedEntry(t, 9, planreview.ImplementReviewedPayload{
-			ReviewerModel: "claude-opus-4-8",
-			Verdict:       planreview.VerdictApprove,
-			ConcernResolutions: []planreview.ConcernResolution{
-				{ID: "11111111-2222-3333-4444-555555555555", Resolution: "confirmed", Note: "the fix-up resolves it"},
-				{ID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", Resolution: "reopened"},
-			},
-		})
-		got := issuecomment.RenderPRReviewBody(entry, runRow, externalURL)
-		if !strings.Contains(got, "Prior concerns") {
-			t.Errorf("missing prior-concerns arc header; got:\n%s", got)
-		}
-		if !strings.Contains(got, "`11111111` → **confirmed**: the fix-up resolves it") {
-			t.Errorf("missing confirmed resolution row; got:\n%s", got)
-		}
-		if !strings.Contains(got, "`aaaaaaaa` → **reopened**") {
-			t.Errorf("missing reopened resolution row; got:\n%s", got)
+		for _, private := range []string{"correctness", "style", "off-by-one", "rename foo", "- **"} {
+			if strings.Contains(got, private) {
+				t.Errorf("review exposed %q:\n%s", private, got)
+			}
 		}
 	})
 
@@ -151,47 +128,49 @@ func TestRenderPRReviewBody(t *testing.T) {
 	})
 }
 
-// TestRenderPRReviewBody_ConcernEvidence is the advisory-PR-review leg of
-// #2353. It is the other sticky comment surface the issue names, and it shares
-// the anchor's concern-line shape — so it shared the omission too.
+func TestRenderPRReviewBody_PriorConcernMetadata(t *testing.T) {
+	p := planreview.ImplementReviewedPayload{ReviewerModel: "m-prior", Verdict: "approve"}
+	const header = "### 🤖 PR Reviewer — agent implement review\n\n**Verdict:** `approve`\n\n"
+	const footer = "_Advisory review by `m-prior`._"
+	if got := issuecomment.RenderPRReviewBody(implementReviewedEntry(t, 1, p), nil, ""); got != header+footer {
+		t.Errorf("unexpected first review %q", got)
+	}
+	p.ConcernResolutions = []planreview.ConcernResolution{
+		{ID: "1A2B3C4D-2222-3333-4444-555555555555", Resolution: "confirmed", Note: "PRIVATE_CONFIRMED_NOTE"},
+		{ID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", Resolution: "reopened", Note: "PRIVATE_REOPENED_NOTE"},
+		{ID: "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee", Resolution: "superseded", Note: "PRIVATE_SUPERSEDED_NOTE"},
+		{ID: "cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee", Resolution: "PRIVATE_OUTCOME"},
+		{ID: "dddddddd-bbbb-cccc-dddd-eeeeeeeeeeee", Resolution: ""},
+		{ID: "PRIVATE1-invalid", Resolution: "confirmed"},
+		{ID: "", Resolution: "reopened"},
+	}
+	entry := implementReviewedEntry(t, 2, p)
+	before := string(entry.Payload)
+	got := issuecomment.RenderPRReviewBody(entry, nil, "")
+	want := header + "**Prior concerns**\n\n- `1a2b3c4d` → **confirmed**\n- `aaaaaaaa` → **reopened**\n- `bbbbbbbb` → **superseded**\n" +
+		"- `cccccccc` → **unknown**\n- `dddddddd` → **unknown**\n- `concern` → **confirmed**\n- `concern` → **reopened**\n\n" + footer
+	if got != want {
+		t.Errorf("prior concerns:\n%s\nwant:\n%s", got, want)
+	}
+	if string(entry.Payload) != before {
+		t.Error("mutated resolution payload")
+	}
+	entry.Payload = json.RawMessage(`{"reviewer_model":"m-prior","verdict":"approve","concern_resolutions":[{"resolution":"confirmed"}]}`)
+	if got := issuecomment.RenderPRReviewBody(entry, nil, ""); got != header+"**Prior concerns**\n\n- `concern` → **confirmed**\n\n"+footer {
+		t.Errorf("absent ID must yield fixed label: %s", got)
+	}
+}
+
 func TestRenderPRReviewBody_ConcernEvidence(t *testing.T) {
-	runRow := &run.Run{ID: uuid.New()}
-	const evidence = "the counterfactual was never run: deleting the guard leaves TestFoo green"
-
-	t.Run("renders the evidence sub-line", func(t *testing.T) {
+	for _, evidence := range []string{"", " \n\t", "PRIVATE_evidence"} {
 		entry := implementReviewedEntry(t, 7, planreview.ImplementReviewedPayload{
-			ReviewerModel: "gpt-5.6-sol",
-			Verdict:       planreview.VerdictReject,
-			Concerns: []planreview.Concern{
-				{Severity: planreview.SeverityHigh, Category: "correctness", Note: "unverified control", NewEvidence: evidence},
-			},
+			Verdict:  planreview.VerdictReject,
+			Concerns: []planreview.Concern{{Severity: planreview.SeverityHigh, Category: "PRIVATE_category", Note: "PRIVATE_note", NewEvidence: evidence}},
 		})
-		got := issuecomment.RenderPRReviewBody(entry, runRow, "https://app.example")
-		if !strings.Contains(got, "- **high** (correctness): unverified control\n  - evidence: "+evidence+"\n") {
-			t.Errorf("PR review body missing the indented evidence sub-line:\n%s", got)
+		got := issuecomment.RenderPRReviewBody(entry, nil, "")
+		if got != "### 🤖 PR Reviewer — agent implement review\n\n**Verdict:** `reject` (1 high)\n\n_Advisory review by `agent reviewer`._" {
+			t.Errorf("expected counts only for evidence %q:\n%s", evidence, got)
 		}
-	})
-
-	// Suppression: a concern with no evidence renders NO labelled line. A blank
-	// "evidence:" would read as "the reviewer supplied none" when the truth is
-	// that this concern never had any.
-	for name, blank := range map[string]string{"empty": "", "whitespace_only": " \n\t"} {
-		t.Run("omits blank evidence/"+name, func(t *testing.T) {
-			entry := implementReviewedEntry(t, 8, planreview.ImplementReviewedPayload{
-				ReviewerModel: "gpt-5.6-sol",
-				Verdict:       planreview.VerdictReject,
-				Concerns: []planreview.Concern{
-					{Severity: planreview.SeverityHigh, Category: "correctness", Note: "unverified control", NewEvidence: blank},
-				},
-			})
-			got := issuecomment.RenderPRReviewBody(entry, runRow, "https://app.example")
-			if !strings.Contains(got, "- **high** (correctness): unverified control") {
-				t.Fatalf("concern line missing entirely:\n%s", got)
-			}
-			if strings.Contains(got, "evidence:") {
-				t.Errorf("blank evidence rendered a labelled line:\n%s", got)
-			}
-		})
 	}
 }
 

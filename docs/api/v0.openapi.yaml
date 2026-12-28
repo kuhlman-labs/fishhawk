@@ -38157,7 +38157,9 @@ paths:
 
         A batch that resolved at least one concern refreshes the issue-thread
         status comment, whose activity section renders
-        `Concern <id8> resolved with operator evidence: <evidence>`.
+        `Concern 1a2b3c4d resolved with operator evidence (low)` for a
+        low-severity concern with that ID prefix. The evidence text stays
+        out of the comment.
 
         **Judgement (ADR-117 D1 phase 2, E94.7 / #4840).** The batch REQUIRES
         ONE `judgement` (no reason prefix applies), validated after `evidence`

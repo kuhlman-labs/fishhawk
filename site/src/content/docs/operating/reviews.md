@@ -78,8 +78,8 @@ instead of a question it hands back.
 
 **It ships off on purpose, and the reason is worth reading before you flip it.** A
 grounded reviewer is processing untrusted diff content with read access, and its
-verdict text reaches the audit log and the pull request — so what bounds its reads
-matters. Those bounds are **not the same on both adapters**:
+verdict text reaches the audit log and authorized run reads, so the bounds on
+its reads matter. Those bounds are **not the same on both adapters**:
 
 | Adapter | Bound | What it actually means |
 |---|---|---|
