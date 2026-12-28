@@ -381,7 +381,7 @@ func runlessPageTestGet(t *testing.T, f *watchFixture, bearer, category string) 
 // The direct handler call as the watch seat identity is supplementary.
 //
 // Counterfactuals: remove the three categories from
-// runlessWithheldFromRunBound (the run-less markers return: RED); drop the
+// runlessWithheldCategories (the run-less markers return: RED); drop the
 // RunID == nil condition (the run-anchored push row is withheld: RED).
 func TestRunBoundWithholdsRunlessEscalationPageAndPushRows(t *testing.T) {
 	f, bearerRun := runlessPageTestFixture(t)
@@ -445,7 +445,7 @@ func TestRunBoundWithholdsRunlessEscalationPageAndPushRows(t *testing.T) {
 // the public route; each keeps the run-anchored push row and the unrelated
 // run-less row (the clause is anchor-conditioned, not wholesale).
 //
-// Counterfactual: delete the runlessEscalationPageCategories clause from
+// Counterfactual: delete the isRunlessWithheldEntry clause from
 // withholdRestrictedAuditWithoutScope (the run-less markers return: RED).
 func TestRunlessEscalationPageRows_WithheldWithoutReadAudit(t *testing.T) {
 	f, _ := runlessPageTestFixture(t)
@@ -478,13 +478,13 @@ func TestRunlessEscalationPageRows_WithheldWithoutReadAudit(t *testing.T) {
 // revert leaves them, but the handler reads none of those fields: the
 // property rests on the literal strings, not on the unwiring. Every reader the withholds cover reads none of them
 // through the public route, the global feed and every category-named read:
-// a run-bound bearer (runlessWithheldFromRunBound), an anonymous caller and a
+// a run-bound bearer (runlessWithheldCategories), an anonymous caller and a
 // bearer lacking read:audit (withholdRestrictedAuditWithoutScope); an
 // operator still reads them.
 //
 // Counterfactuals: remove the three categories from
-// runlessWithheldFromRunBound (the run-bound reads return the rows: RED);
-// delete the runlessEscalationPageCategories clause from
+// runlessWithheldCategories (the run-bound reads return the rows: RED);
+// delete the isRunlessWithheldEntry clause from
 // withholdRestrictedAuditWithoutScope (the anonymous and scopeless reads
 // return them: RED).
 func TestRunlessEscalationPageRows_WithheldAfterSimulatedRevert(t *testing.T) {
@@ -504,5 +504,131 @@ func TestRunlessEscalationPageRows_WithheldAfterSimulatedRevert(t *testing.T) {
 	}
 	if n := strings.Count(runlessPageTestGet(t, f, operator, ""), runlessPageTestMarker); n != len(runlessPageTestCategories) {
 		t.Fatalf("after the revert, the operator read %d pre-revert run-less page rows; want %d", n, len(runlessPageTestCategories))
+	}
+}
+
+// TestRunlessCrewRows_WithheldWithoutReadAudit: through the public route, a
+// run-less row of each crew message kind reaches a bearer holding read:audit
+// and a signed-in session, and no caller without a login, without the scope
+// or bound to a run, category-named reads included. The run-anchored row of
+// the same kind stays readable to all of them.
+//
+// Counterfactual: delete the isRunlessWithheldEntry clause from
+// withholdRestrictedAuditWithoutScope (the anonymous and scopeless reads
+// return the rows: RED).
+func TestRunlessCrewRows_WithheldWithoutReadAudit(t *testing.T) {
+	kinds := []string{"crew_message_sent", "crew_message_delivered", "crew_message_disposed", "crew_message_escalated", "crew_work_request_filed"}
+	f := newWatchFixture(t)
+	bearerRun := f.seedRun(watchTestRepo, "")
+	var rows []*audit.Entry
+	for i, c := range kinds {
+		rows = append(rows,
+			&audit.Entry{ID: uuid.New(), Sequence: int64(100 + i), Timestamp: time.Now().UTC(), Category: c,
+				Payload: json.RawMessage(`{"body":"runless-crew-marker"}`)},
+			&audit.Entry{ID: uuid.New(), RunID: &bearerRun, Sequence: int64(200 + i), Timestamp: time.Now().UTC(), Category: c,
+				Payload: json.RawMessage(`{"body":"run-crew-marker"}`)})
+	}
+	f.s.cfg.AuditRepo = runlessPageAuditFake{foAuditFake: f.aud, entries: rows}
+	scopeless, _ := f.mintWatch("github:dev", "", "read:runs")
+	scoped, _ := f.mintWatch("github:ops", "", "read:audit")
+	runBound, _ := f.mintWatch("mcp:run:"+bearerRun.String(), "", "read:audit")
+	runBoundScopeless, _ := f.mintWatch("mcp:run:"+bearerRun.String(), "", "read:runs")
+
+	check := func(t *testing.T, category, body string, visible bool) {
+		t.Helper()
+		all := len(kinds)
+		if category != "" {
+			all = 1
+		}
+		want := 0
+		if visible {
+			want = all
+		}
+		if n := strings.Count(body, "runless-crew-marker"); n != want {
+			t.Errorf("category %q: %d run-less crew rows, want %d", category, n, want)
+		}
+		if n := strings.Count(body, `"run-crew-marker"`); n != all {
+			t.Errorf("category %q: %d run-anchored crew rows, want %d", category, n, all)
+		}
+	}
+	for name, c := range map[string]struct {
+		bearer  string
+		visible bool
+	}{
+		"no login":                     {"", false},
+		"without read:audit":           {scopeless, false},
+		"with read:audit":              {scoped, true},
+		"run-bound with read:audit":    {runBound, false},
+		"run-bound without read:audit": {runBoundScopeless, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, category := range append([]string{""}, kinds...) {
+				check(t, category, runlessPageTestGet(t, f, c.bearer, category), c.visible)
+			}
+		})
+	}
+	// The direct handler call carries no repository filter; with one, a
+	// non-admin session reads no run-less row at all (auditEntryVisible).
+	t.Run("signed-in session without a repository filter", func(t *testing.T) {
+		for _, category := range append([]string{""}, kinds...) {
+			check(t, category, watchClearanceAuditRead(t, f.s, Identity{Subject: "github:web"}, "/v0/audit", uuid.Nil, category), true)
+		}
+	})
+}
+
+// TestRunlessCrewRows_TenantReadsOwnPartitionOnly: a caller signed in to an
+// account, by bearer or session, reads its account's run-less crew and page
+// rows and none that belongs to no account; an untenanted caller holding
+// read:audit reads both. Run-anchored untenanted rows are unaffected.
+//
+// Counterfactual: delete the withholdUntenantedRunlessFromTenanted call.
+func TestRunlessCrewRows_TenantReadsOwnPartitionOnly(t *testing.T) {
+	acct, runID := uuid.New(), uuid.New()
+	kinds := []string{"crew_message_sent", "crew_message_delivered", "crew_message_disposed", "crew_message_escalated",
+		"crew_work_request_filed", "crew_escalation_page", "push_notification_sent", "push_notification_failed"}
+	// Rows are found by id: a run-anchored payload is redacted here, as the
+	// fixture wires no run repository.
+	marker := map[uuid.UUID]string{}
+	var rows []*audit.Entry
+	for i, c := range kinds {
+		for j, r := range []struct {
+			marker  string
+			run     *uuid.UUID
+			account *uuid.UUID
+		}{{"no-account", nil, nil}, {"own-account", nil, &acct}, {"run-anchored", &runID, nil}} {
+			rows = append(rows, &audit.Entry{ID: uuid.New(), RunID: r.run, AccountID: r.account, Sequence: int64(10*i + j),
+				Timestamp: time.Now().UTC(), Category: c, Payload: json.RawMessage(`{}`)})
+			marker[rows[len(rows)-1].ID] = r.marker
+		}
+	}
+	a := newAuditReadFake()
+	a.listAllFn = accountScopedListAll(rows)
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+	for name, c := range map[string]struct {
+		id        Identity
+		noAccount int
+	}{
+		"tenant bearer":     {Identity{Subject: "github:b", TokenID: "t", AccountID: acct.String(), Scopes: []string{scopeGateViewRead}}, 0},
+		"tenant session":    {Identity{Subject: "github:b", UserID: "u", SessionID: "s", AccountID: acct.String()}, 0},
+		"untenanted bearer": {Identity{Subject: "github:root", TokenID: "t", Scopes: []string{scopeGateViewRead}}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, category := range append([]string{""}, kinds...) {
+				query, each := "", len(kinds)
+				if category != "" {
+					query, each = "?category="+category, 1
+				}
+				got := map[string]int{}
+				_, items := readGlobalAuditAs(t, s, c.id, query)
+				for _, it := range items {
+					got[marker[it.ID]]++
+				}
+				for m, want := range map[string]int{"no-account": c.noAccount * each, "own-account": each, "run-anchored": each} {
+					if got[m] != want {
+						t.Errorf("category %q: %d %s rows, want %d", category, got[m], m, want)
+					}
+				}
+			}
+		})
 	}
 }

@@ -25041,14 +25041,17 @@ paths:
         (#6036): withheld from a run-bound caller, still readable by the
         watch seat. RUN-LESS (no `run_id`) `crew_message_sent`,
         `crew_message_delivered`, `crew_message_disposed` and
-        `crew_message_escalated` entries, and the RUN-LESS
+        `crew_message_escalated` entries, the RUN-LESS
+        `crew_work_request_filed` entry (it repeats a message's title), and
+        the RUN-LESS
         `crew_escalation_page`, `push_notification_sent` and
         `push_notification_failed` entries a repository-anchored escalation
         page writes (#5769; they name the captain subject and the
         repository), are also withheld from a run-bound caller,
         category-named reads included; run-anchored rows of these categories
-        are unaffected. The three run-less page entries are also withheld
-        from a caller lacking `read:audit` (anonymous and scopeless bearers).
+        are unaffected. All of these run-less entries are also withheld
+        from a caller lacking `read:audit` (anonymous and scopeless bearers),
+        and those that belong to no account from a caller signed in to one.
         A watch bearer is refused this route `403 watch_route_forbidden`.
 
         **Repository all stop rows (E116.1 / #5710).** The run-less

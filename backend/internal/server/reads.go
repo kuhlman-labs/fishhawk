@@ -887,8 +887,8 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// fishhawk_get_run_status's recent_audit makes (run_id + limit), so a
 	// newest stamp must not cost it a visible row.
 	entries = withholdDelegationShadow(entries, q.Get("category"))
-	// Cross-run and restricted rows (#5637), and the run-less escalation page
-	// rows (#5769): withheld from any caller lacking read:audit (anonymous
+	// Cross-run and restricted rows (#5637), and the run-less crew message
+	// and escalation page rows (#6036, #5769): withheld from any caller lacking read:audit (anonymous
 	// callers and bearer tokens without read:audit), category-named read
 	// included, before pagination.
 	entries = withholdRestrictedAuditWithoutScope(entries, id)
@@ -906,8 +906,10 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// Run-less crew_message_* rows (#6036, V4/L5) and the run-less
 	// crew_escalation_page, push_notification_sent and
 	// push_notification_failed rows of a repository-anchored escalation page
-	// (#5769), interim under ADR-106: withheld from a run-bound subject,
-	// category-named read included; run-anchored rows are unaffected.
+	// (#5769), interim under ADR-106: withheld from a run-bound subject here
+	// and from a caller lacking read:audit above, by one shared rule
+	// (isRunlessWithheldEntry), category-named read included; run-anchored
+	// rows are unaffected.
 	entries = watchClearanceWithholdRunlessCrewFromRunBound(entries, id.Subject)
 	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
 	// anonymous caller, category-named read included.
@@ -918,6 +920,10 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// change: a tenanted read:audit caller no longer reads untenanted HUMAN
 	// all-stop rows either.
 	entries = withholdUntenantedAllStopFromTenanted(entries, id)
+	// Untenanted run-less crew message and escalation page rows: withheld
+	// from a TENANTED caller like the all-stop rows above, category-named
+	// read included.
+	entries = withholdUntenantedRunlessFromTenanted(entries, id)
 	// Captain-request rows (#5934): withheld from a caller lacking read:audit
 	// by withholdRestrictedAuditWithoutScope above, captain_request_refused
 	// included; enveloped below for every caller that passes it.
@@ -1264,14 +1270,17 @@ func isWatchActDetailCategory(cat string) bool {
 // dev-forge acceptance path) stay readable. Returns a NEW slice and never
 // filters in place.
 //
-// It also drops every RUN-LESS (RunID nil) crew_escalation_page,
-// push_notification_sent and push_notification_failed entry
-// (runlessEscalationPageCategories, #5769): a run-less page row names the
-// sitting captain subject and the repository. That clause is
-// ANCHOR-CONDITIONED like the run-bound half
-// (watchClearanceWithholdRunlessCrewFromRunBound): run-anchored push rows
-// keep their readability. Interim under ADR-106 and kept by a revert of
-// #5769 on the same footing; guarded by
+// It also drops every RUN-LESS entry isRunlessWithheldEntry names: the crew
+// message categories (#6036), which carry the message, its disposition or
+// its title and which the crew read route serves to read:audit only, and the
+// escalation
+// page rows (#5769), which name the sitting captain subject and the
+// repository. The run-bound half
+// (watchClearanceWithholdRunlessCrewFromRunBound) applies the same rule, so
+// a category added to it is withheld from both. Run-anchored rows keep their
+// readability. Interim under ADR-106 and kept by a revert of #6036 or #5769
+// on the same footing; guarded by
+// TestRunlessCrewRows_WithheldWithoutReadAudit and
 // TestRunlessEscalationPageRows_WithheldWithoutReadAudit.
 func withholdRestrictedAuditWithoutScope(entries []*audit.Entry, id Identity) []*audit.Entry {
 	if hasAuditReadScope(id) {
@@ -1283,7 +1292,7 @@ func withholdRestrictedAuditWithoutScope(entries []*audit.Entry, id Identity) []
 			isWatchActDetailCategory(e.Category) || isCaptainRequestAuditCategory(e.Category)) {
 			continue
 		}
-		if e != nil && e.RunID == nil && runlessEscalationPageCategories[e.Category] {
+		if isRunlessWithheldEntry(e) {
 			continue
 		}
 		out = append(out, e)
@@ -1378,6 +1387,35 @@ func withholdUntenantedAllStopFromTenanted(entries []*audit.Entry, id Identity) 
 	return out
 }
 
+// withholdUntenantedRunlessFromTenanted drops every UNTENANTED (AccountID
+// nil) entry isRunlessWithheldEntry names for a TENANTED caller (non-empty
+// Identity.AccountID): the row carries a message, a captain subject or a
+// repository that belongs to no account, so nothing shows that it concerns
+// the caller's. It is withholdUntenantedAllStopFromTenanted's rule for the
+// crew and page rows: category and partition only, no payload decoded,
+// before pagination, category-named reads included. An untenanted caller and
+// a tenanted caller's own partition are unchanged. The audit exports already
+// give a tenant its own partition only, and the server's own reads do not
+// pass through here.
+//
+// interim under ADR-106: the #4599 registry flag must carry this
+// tenant-partition rule with the all-stop one. Guarded by
+// TestRunlessCrewRows_TenantReadsOwnPartitionOnly. It returns a NEW slice and
+// never filters in place.
+func withholdUntenantedRunlessFromTenanted(entries []*audit.Entry, id Identity) []*audit.Entry {
+	if id.AccountID == "" {
+		return entries
+	}
+	out := make([]*audit.Entry, 0, len(entries))
+	for _, e := range entries {
+		if isRunlessWithheldEntry(e) && e.AccountID == nil {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // withholdDispatchHoldDetailFromRunBound drops `run_dispatch_hold_set` and
 // `run_dispatch_hold_until_merged_unsatisfiable` entries (#4762), and the
 // watch-hold `run_dispatch_hold_renewed`, `run_dispatch_hold_notice` and
@@ -1460,52 +1498,51 @@ func withholdDispatchHoldDetailFromRunBound(entries []*audit.Entry, subject stri
 // before the revert stay on the chain (approval condition 1 of #5769).
 const runlessCrewEscalationPageCategory = "crew_escalation_page"
 
-// runlessEscalationPageCategories are the three RUN-LESS rows a
-// repository-anchored escalation page writes on the account's global chain
-// (#5769): the crew_escalation_page outcome and the push channel's run-less
-// push_notification_sent claim and push_notification_failed rows. A run-less
-// page row names the captain subject and the repository; it is withheld, when
-// RunID is nil only, from a run-bound subject
+// runlessWithheldCategories is every category whose RUN-LESS (RunID nil)
+// rows the global feed withholds from a run-bound subject
 // (watchClearanceWithholdRunlessCrewFromRunBound) and from a caller lacking
-// read:audit (withholdRestrictedAuditWithoutScope). Run-ANCHORED push rows
-// keep their readability.
-var runlessEscalationPageCategories = map[string]bool{
-	runlessCrewEscalationPageCategory:           true,
-	issuecomment.CategoryPushNotificationSent:   true,
-	issuecomment.CategoryPushNotificationFailed: true,
-}
-
-// runlessWithheldFromRunBound is every category whose RUN-LESS (RunID nil)
-// rows the global feed withholds from a run-bound subject: the four
-// crew_message_* categories (#6036, V4/L5) and the three escalation page
-// rows (runlessEscalationPageCategories, #5769).
-var runlessWithheldFromRunBound = map[string]bool{
+// read:audit (withholdRestrictedAuditWithoutScope), and an untenanted one
+// from a tenanted caller (withholdUntenantedRunlessFromTenanted): the four
+// crew_message_* categories (#6036, V4/L5); crew_work_request_filed, whose
+// issue_title repeats the message's own words; and the three rows a repository-anchored
+// escalation page writes on the account's global chain (#5769), which name
+// the captain subject and the repository.
+var runlessWithheldCategories = map[string]bool{
 	crewmessage.CategorySent:                    true,
 	CategoryCrewMessageDelivered:                true,
 	crewmessage.CategoryDisposed:                true,
 	crewmessage.CategoryEscalated:               true,
+	CategoryCrewWorkRequestFiled:                true,
 	runlessCrewEscalationPageCategory:           true,
 	issuecomment.CategoryPushNotificationSent:   true,
 	issuecomment.CategoryPushNotificationFailed: true,
 }
 
+// isRunlessWithheldEntry is the ONE rule both withholds share, so they cannot
+// drift apart: a RUN-LESS entry of a runlessWithheldCategories category. It
+// reads no payload, so a malformed row cannot leak.
+func isRunlessWithheldEntry(e *audit.Entry) bool {
+	return e != nil && e.RunID == nil && runlessWithheldCategories[e.Category]
+}
+
 // watchClearanceWithholdRunlessCrewFromRunBound drops every RUN-LESS
-// (RunID nil) entry in runlessWithheldFromRunBound when subject is a
+// (RunID nil) entry in runlessWithheldCategories when subject is a
 // run-bound agent token (the isRunBoundSubject prefix match), for the global
 // feed GET /v0/audit: the crew_message_sent, crew_message_delivered,
 // crew_message_disposed and crew_message_escalated rows (#6036, V4/L5), and
 // the crew_escalation_page, push_notification_sent and
 // push_notification_failed rows a repository-anchored escalation page writes
-// (#5769). A run-less crew row is anchored on a repository, an account or a
-// campaign, and the crew read route already refuses every run-less anchor to
+// (#5769). crew_work_request_filed is withheld with
+// them. A run-less crew row is anchored on a repository, an issue or a
+// decision record, and the crew read route already refuses every run-less anchor to
 // a run-bound token (writeCrossRunCrewMessage, cross_run_crew_message); the
 // global feed was the one read that still returned those rows to it. A
 // run-less page row names the sitting captain and the repository, which no
 // run-bound reader reads anywhere else. A run-ANCHORED row of any of these
 // categories is unaffected (the bearer's own run's messages and push rows
-// stay readable), and a watch seat, an operator and an anonymous caller get
-// the input unchanged (the anonymous and no-read:audit half of the page rows
-// is withholdRestrictedAuditWithoutScope). No payload is decoded, so a
+// stay readable), and any other subject gets the input unchanged (the
+// anonymous and no-read:audit half is withholdRestrictedAuditWithoutScope,
+// by the same rule). No payload is decoded, so a
 // malformed row cannot leak (fail closed). Like
 // withholdScopeOverlapFromRunBound it is access control by subject, so
 // naming the category does not bypass it.
@@ -1531,7 +1568,7 @@ func watchClearanceWithholdRunlessCrewFromRunBound(entries []*audit.Entry, subje
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e != nil && e.RunID == nil && runlessWithheldFromRunBound[e.Category] {
+		if isRunlessWithheldEntry(e) {
 			continue
 		}
 		out = append(out, e)
