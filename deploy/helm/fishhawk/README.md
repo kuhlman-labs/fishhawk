@@ -759,6 +759,13 @@ the same image with `args: [migrate, up]` overriding the `serve` CMD.
 `serve` does NOT auto-migrate. This Job is the chart's sole migration path
 and corresponds to the ECS one-shot migrate Fargate task.
 
+The Job never performs the [ADR-179 receipt cutover](../../../backend/internal/postgres/docs/0139-receipt-cutover-observation.md#cutover-states).
+The migration version alone cannot show whether cutover ran. Schedule
+the Job outside the run-write pause. In golang-migrate v4.20.1, pgx5 Open
+can wait on the same advisory lock in `ensureVersionTable` with only the
+connection settings to bound it. Only the later `Migrate.lock` wait has
+a fixed 15-second limit.
+
 The hook phase is conditional on `postgres.enabled`:
 
 - `pre-install,pre-upgrade` for the external-DB baseline (the prod/ECS
