@@ -99,6 +99,12 @@ type Identity struct {
 	forgeHost     string
 	forgeUserID   int64
 
+	// sessionForgeUserID is the numeric forge account ID of a browser
+	// session's user, recorded at sign-in. It is kept apart from the token
+	// binding above and grants nothing alone: repo_rule.go compares it with
+	// the holder the forge reports.
+	sessionForgeUserID int64
+
 	// OAuthAudience is the RFC 8707 resource identifier an AS-issued (`fho_`)
 	// access token was minted for. Set ONLY on the AS-issued bearer path in
 	// bearerAuth, and ONLY after the token's audience validated against THIS
@@ -354,6 +360,8 @@ func (s *Server) bearerAuth(tokens apitokenAuthenticator, mcpTokens mcptokenAuth
 							UserID:    user.ID,
 							SessionID: sess.ID,
 							AccountID: sess.AccountID,
+
+							sessionForgeUserID: user.GitHubUserID,
 						}
 					}
 				}

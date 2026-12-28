@@ -138,3 +138,21 @@ func TestResolveProvider_NilResolverNotFound(t *testing.T) {
 		t.Errorf("nil-lister Resolver = (%q,%v,%v), want (\"\",false,nil)", provider, found, err)
 	}
 }
+
+// OwnerProviders tells an unregistered owner from an ambiguous one.
+func TestOwnerProviders_TellsNoRowFromTwo(t *testing.T) {
+	f := &fakeAccountKeyLister{rows: map[string][]accountdb.Account{
+		"acme": {acctRow("github", "acme"), acctRow("gitlab", "acme")},
+		"solo": {acctRow("github", "solo")},
+	}}
+	for repo, want := range map[string]int{"acme/widget": 2, "solo/widget": 1, "unregistered/widget": 0, "no-slash": 0} {
+		got, err := NewResolver(f).OwnerProviders(context.Background(), repo)
+		if err != nil || len(got) != want {
+			t.Errorf("OwnerProviders(%q) = (%v,%v), want %d providers", repo, got, err, want)
+		}
+	}
+	f.err = errors.New("db down")
+	if _, err := NewResolver(f).OwnerProviders(context.Background(), "acme/widget"); !errors.Is(err, f.err) {
+		t.Errorf("err = %v, want the query error", err)
+	}
+}

@@ -274,7 +274,11 @@ func TestConfirm_ConfirmsAndSurfacesOnBothReads(t *testing.T) {
 	store := &memConfirmStore{}
 	store.seat(t, "acme/app", confirmCaptain)
 	s := confirmServer(confirmSpecA, store)
-	hash := hashOfWorkflow(t, confirmSpecA, "ship")
+	// The hash the delegation read reported is the one confirmed.
+	hash := delegationRespWorkflow(t, readDelegationBody(t, s), "ship").ContentHash
+	if hash != hashOfWorkflow(t, confirmSpecA, "ship") {
+		t.Fatalf("delegation read content_hash = %q", hash)
+	}
 
 	w := serveDelegationConfirm(t, s, "confirm", confirmBody("ship", hash), confirmCaptain)
 	if w.Code != http.StatusOK {

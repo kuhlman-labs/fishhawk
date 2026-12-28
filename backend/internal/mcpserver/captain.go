@@ -115,9 +115,11 @@ Actions (each appends exactly ONE audit chain entry, atomically):
   - relinquish: the sitting captain vacates the seat.
   - claim: a fallback claim of a VACANT seat, gated on the repository's
     approval predicate (strictest min_permission / member_of across its
-    gates). A positively trivial predicate admits the claim with
-    claim_verified=false; an undeterminable one (no run, no or unparseable
-    spec, identity provider unavailable) is REFUSED.
+    gates, read from the default branch). A positively trivial predicate
+    admits the claim with claim_verified=false; an undeterminable one (no run,
+    no, unreadable or unparseable rule, a GitLab repository, a credential with
+    no numeric forge ID under a non-trivial predicate) is REFUSED, and the
+    message says when to try again or use the Web UI.
 
 identity_verified and claim_verified are separate: the first says the subject
 is provider-qualified, the second says a claim was checked against a real

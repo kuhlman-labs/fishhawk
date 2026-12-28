@@ -44,19 +44,31 @@ func NewResolver(q KeyLister) *Resolver {
 // A repo with no "/" or an empty owner segment is malformed and reports
 // not-found without a query (defensive — callers supply "owner/name").
 func (r *Resolver) ResolveProvider(ctx context.Context, repo string) (provider string, found bool, err error) {
+	providers, err := r.OwnerProviders(ctx, repo)
+	if err != nil || len(providers) != 1 {
+		return "", false, err
+	}
+	return providers[0], true, nil
+}
+
+// OwnerProviders returns every provider repo's owner is registered under. It
+// tells an owner with no row (empty) from one registered under two providers,
+// which ResolveProvider reports alike.
+func (r *Resolver) OwnerProviders(ctx context.Context, repo string) ([]string, error) {
 	if r == nil || r.q == nil {
-		return "", false, nil
+		return nil, nil
 	}
 	owner, _, ok := strings.Cut(repo, "/")
 	if !ok || owner == "" {
-		return "", false, nil
+		return nil, nil
 	}
 	rows, err := r.q.ListAccountsByAccountKey(ctx, owner)
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
-	if len(rows) != 1 {
-		return "", false, nil
+	providers := make([]string, 0, len(rows))
+	for _, row := range rows {
+		providers = append(providers, row.Provider)
 	}
-	return rows[0].Provider, true, nil
+	return providers, nil
 }

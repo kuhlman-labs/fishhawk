@@ -1383,6 +1383,11 @@ type Server struct {
 	// watch_seat_identity.go), defaulted from cfg.CaptainStore in New.
 	watchCaptainRead watchCaptainReader
 
+	// readRepoRule reads the workflow file at the head of the repository's
+	// default branch and names the forge host that supplied it
+	// (repo_rule.go). New binds it to fetchRepoRule; tests substitute it.
+	readRepoRule func(ctx context.Context, repo string) (content []byte, host string, err error)
+
 	// promptIssueGetterOverride lets tests substitute a stub for
 	// the GitHub issue lookup the prompt handler depends on without
 	// standing up a fake api.github.com. nil in production; the
@@ -1799,6 +1804,7 @@ func New(cfg Config) *Server {
 		mergeQueueBootAt: cfg.MergeQueueBootAt, mergeInFlight: newMergeInFlightRegistry(),
 		mergeQueueGateHolds: newMergeQueueGateHoldRegistry()}
 	s.watchCaptainRead = newWatchCaptainReader(cfg.CaptainStore)
+	s.readRepoRule = s.fetchRepoRule
 	s.mergeWindows, s.mergeWindowWiringErr = resolveMergeWindowCapability(cfg)
 	if s.mergeWindowWiringErr != nil {
 		cfg.Logger.Error("fishhawkd refuses to start: operator merge-window wiring is invalid",

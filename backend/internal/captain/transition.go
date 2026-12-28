@@ -34,8 +34,8 @@ var (
 	// approval predicate.
 	ErrPredicateRejected = errors.New("captain: the claimant does not satisfy the repository's approval predicate")
 	// ErrPredicateUndeterminable — the repository's predicate could not be
-	// resolved (no run, no cached spec, unparseable spec, identity provider
-	// unavailable). Fails CLOSED: an unreadable predicate is never trivial.
+	// resolved (no run, no readable rule on the default branch, or a caller
+	// whose numeric forge ID is not proven). Fails CLOSED: an unreadable predicate is never trivial.
 	ErrPredicateUndeterminable = errors.New("captain: the repository's approval predicate could not be determined")
 	// ErrPredicateOutcomeInvalid — the caller passed a PredicateOutcome that is
 	// none of the four defined values — a programming error, refused.

@@ -145,8 +145,8 @@ ELIGIBILITY (each refusal is decided before anything is written):
     release it. Anyone else needs captain tier in their OWN partition: the
     sitting captain, or a human meeting the repository's strictest human gate
     predicate (a trivial predicate is recorded identity_verified false, and
-    does not count when the run it was derived from is outside your
-    partition, nor does a captain seat won by a trivial claim when your
+    does not count when only a run outside your partition links you to the
+    repository, nor does a captain seat won by a trivial claim when your
     partition holds no run or campaign of the repository). The stop must bind
     your partition (else 404 all_stop_not_found). A successful release always
     shows the stop's reason and sends the engager a notice; status shows a

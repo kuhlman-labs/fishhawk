@@ -69,14 +69,16 @@ human row.
   - an unverified trivial claim resolved through another partition's rows
     does not count (`ReleaseInput.UnverifiedViaForeignNullRow`, operator
     ruling V3). The server sets it by PROVENANCE for a trivial predicate: the
-    run the predicate was derived from must be in the caller's partition (an
-    untenanted caller's newest visible run may be any account's). The
-    predicate is classified by the claim path's own `classifyRepoPredicate`;
+    run that links the caller to the repository must be in the caller's
+    partition (an untenanted caller's newest visible run may be any
+    account's). The predicate is classified by the claim path's own
+    `classifyRepoPredicate`, which reads the rule from the default branch;
     the run is pinned by reading the newest run before and after it, and a
     newest run that changed in between counts as foreign. For a
     sitting captain seated by a trivial claim it uses `Related` on the
     caller's partition, the untenanted one included. A captain basis or
-    predicate whose read failed (`list_runs_failed`, `identity_unavailable`)
+    predicate whose read failed (`list_runs_failed`, `rule_unavailable`,
+    `identity_unavailable`)
     answers 503, never 403;
   - no captain tier is `ErrReleaseForbidden`. A captain-tier human of
     the untenanted partition can release any stop, and one of any account can

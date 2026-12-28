@@ -133,7 +133,8 @@ func (e *escalationPagePG) claimSequences(seq int64) []int64 {
 // under delivery id global:<sent_sequence>.
 func TestWatchEscalationPage_PagesSittingCaptainEndToEnd(t *testing.T) {
 	e := newEscalationPagePG(t)
-	// The captain claim derives the repository's approval predicate from a run.
+	// The captain claim needs a run of the repository and its default-branch rule.
+	withRepoRule(e.srv, trivialSpec)
 	e.exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec)
 		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'running', 'local', $3)`, uuid.New(), watchPGRepo, trivialSpec)
 	capB := e.bearer("github:captain", "write:approvals", "write:runs", "read:runs")
