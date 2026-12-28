@@ -1,0 +1,14 @@
+id: scenario:issue-6365/untrusted-proof-refused
+statement: Without credentials, GET /v0/captain?repo=orchard/archive and POST requests to /v0/captain/claim, /v0/captain/offer and /v0/captain/accept with a supplied verified_forge_identity all return HTTP 401 authentication_required and disclose no seat evidence.
+verify_hint: On the localhost preview send no cookies or Authorization header. Inspect the HTTP status and error code on GET /v0/captain?repo=orchard/archive and each POST with application/json, repo orchard/archive and a forged provider, host and user_id object. Include successor github:b for the offer. HTTP status 401, authentication_required and no event or history decide the preview check. TestCaptain_RequestValidation covers the same requests.
+steps: Without cookies or Authorization on http://localhost:8090 GET /v0/captain?repo=orchard/archive. POST application/json {"repo":"orchard/archive","verified_forge_identity":{"provider":"github","host":"github.com","user_id":"9007199254740993"}} to /v0/captain/claim, /v0/captain/offer and /v0/captain/accept, adding "successor":"github:b" for offer. Inspect status and full bodies.
+assertions:
+    expected: All four 401 authentication_required without seat evidence.
+    observed_at_record: GET and all three POSTs returned 401. Each body contained only error.code authentication_required and message an authenticated token is required.
+    repro_handle: Without cookies or Authorization on http://localhost:8090 GET /v0/captain?repo=orchard/archive. POST application/json {"repo":"orchard/archive","verified_forge_identity":{"provider":"github","host":"github.com","user_id":"9007199254740993"}} to /v0/captain/claim, /v0/captain/offer and /v0/captain/accept, adding "successor":"github:b" for offer. Inspect status and full bodies.
+origin:
+    issue: 6365
+    pr: 6598
+    run_id: 16ec1309-415e-458b-a374-0d60ea2a003b
+    head_sha: a3d3c0ac01d88dd494194b85d2d0a1cc220fd517
+    recorded_at: 2026-12-28T17:56:28Z
