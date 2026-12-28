@@ -8,13 +8,16 @@ GitHub's queue property (not yet recognized by actionlint 1.7.12).
 """
 import copy
 import fnmatch
+import http.server
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -285,6 +288,155 @@ class WorkflowContracts(unittest.TestCase):
         with self.subTest("persistent apt failure fails closed"):
             res, _, _ = run_script(preinstalled=False, fail_until_fallback=False, always_fail=True)
             self.assertNotEqual(res.returncode, 0)
+
+    GOLANGCI_WORKFLOWS = ("ci", "backend-release", "cli-release", "mcp-release", "runner-release")
+    INSTALLER_URL = re.compile(r"https://raw\.githubusercontent\.com/golangci/golangci-lint/v\d+\.\d+\.\d+/install\.sh")
+    SHELL_OF_DOWNLOAD = re.compile(
+        r"(?:^|[\s/])(?:ba|da|z)?sh\s[^\n]*(?:<\(|\$\(|`)\s*(?:curl|wget)\b", re.M)
+
+    def piped_downloads(self, script):
+        """Commands that feed a curl or wget download straight into a shell or tar.
+
+        A lint for the usual forms, not a shell parser: it splits on operators
+        without reading quotes.
+        """
+        code = re.sub(r"\\\n\s*", " ", script)
+        code = re.sub(r"(?m)(?:^|\s)#.*$", "", code)
+        code = re.sub(r"\|\s*\n\s*", "| ", code)
+        found = self.SHELL_OF_DOWNLOAD.findall(code)
+        for pipeline in re.split(r"&&|\|\||;|\n", code):
+            downloading = False
+            for command in re.split(r"\|&?", pipeline):
+                names = {word.rsplit("/", 1)[-1] for word in re.split(r"[\s(){}]+", command)}
+                if downloading and names & {"sh", "bash", "dash", "zsh", "tar"}:
+                    found.append(pipeline.strip())
+                    break
+                downloading = downloading or bool(names & {"curl", "wget"})
+        return found
+
+    def test_no_download_is_piped_into_a_shell(self):
+        # #6506: `bash -e` without pipefail reports only the last command of a
+        # pipeline, so `curl | sh` passes when the download fails. Download to
+        # a file and run the file instead.
+        for bad in (
+            "curl -f https://x.test/i.sh | sh",
+            "curl -f https://x.test/i.sh \\\n  | sh -s -- v1",
+            "curl -f https://x.test/i.sh |\n  sudo -E bash",
+            "wget -qO- https://x.test/a.tgz | tar xz",
+            "curl -f https://x.test/i.sh |& sh",
+            "curl -f https://x.test/i.sh | tee log | /bin/sh",
+            "curl -f https://x.test/i.sh | env CI=1 sh",
+            "curl -f https://x.test/i.sh | sudo -u runner bash",
+            "curl -f https://x.test/a.tgz | (tar xz)",
+            "bash <(curl -f https://x.test/i.sh)",
+            'sh -c "$(curl -f https://x.test/i.sh)"',
+        ):
+            self.assertTrue(self.piped_downloads(bad), bad)
+        for good in (
+            "curl -o f https://x.test/i.sh\nsh f",
+            "curl -f x || sh fallback",
+            "# curl x | sh",
+            "curl -o f x # never curl x | sh",
+            "curl x | jq .",
+            "curl -o f x && git archive HEAD | tar -x",
+            'scripts/check.sh "$(curl -f x)"',
+        ):
+            self.assertFalse(self.piped_downloads(good), good)
+
+        def run_scripts(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key == "run" and isinstance(value, str):
+                        yield value
+                    else:
+                        yield from run_scripts(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from run_scripts(value)
+
+        paths = [p for ext in ("yml", "yaml") for p in (ROOT / ".github").rglob(f"*.{ext}")]
+        self.assertGreater(len(paths), len(self.GOLANGCI_WORKFLOWS))
+        for path in paths:
+            for script in run_scripts(yaml.load(path.read_text(), Loader=yaml.BaseLoader)):
+                with self.subTest(path=str(path.relative_to(ROOT))):
+                    self.assertFalse(self.piped_downloads(script), script)
+
+    def test_golangci_install_fails_on_a_failed_download(self):
+        # #6506: runs the real step script against a local server, under the
+        # shell GitHub uses for a step with no `shell:` key.
+        scripts = {}
+        for name in self.GOLANGCI_WORKFLOWS:
+            steps = [s for job in workflow(f"{name}.yml")["jobs"].values()
+                     for s in job.get("steps", []) if self.INSTALLER_URL.search(s.get("run", ""))]
+            self.assertEqual(len(steps), 1, name)
+            self.assertNotIn("shell", steps[0], name)
+            self.assertNotIn("continue-on-error", steps[0], name)
+            scripts[name] = "\n".join(
+                l for l in steps[0]["run"].splitlines() if not l.lstrip().startswith("#"))
+        self.assertEqual(len(set(scripts.values())), 1, "the five install steps must stay identical")
+        script = scripts["ci"]
+        retries, = re.findall(r"--retry (\d+)\b", script)
+        self.assertIn(int(retries), range(1, 11))
+
+        def run_step(statuses, retry, headers=()):
+            """Serve one status per request (the last repeats); return the result and request count."""
+            requests = []
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    status = statuses[min(len(requests), len(statuses) - 1)]
+                    requests.append(self.path)
+                    body = b'echo "installed $*"\n' if status == 200 else b"echo ran-error-body\n"
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(body)))
+                    for header in headers:
+                        self.send_header(*header)
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    go = Path(td) / "go"
+                    go.write_text("#!/bin/sh\necho /gopath\n")
+                    go.chmod(0o755)
+                    local = self.INSTALLER_URL.sub(
+                        f"http://127.0.0.1:{server.server_port}/install.sh", script)
+                    # Fewer retries only shorten curl's backoff in this test.
+                    local = local.replace(f"--retry {retries}", f"--retry {retry}")
+                    env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "RUNNER_TEMP": td,
+                           "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+                    result = subprocess.run(["bash", "-e", "-c", local], env=env,
+                                            capture_output=True, text=True, timeout=60)
+                    return result, len(requests)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        with self.subTest("success passes the pinned version to the installer"):
+            result, count = run_step([200], 1)
+            self.assertEqual((result.returncode, count), (0, 1), result.stderr)
+            self.assertRegex(result.stdout, r"^installed -b /gopath/bin v\d+\.\d+\.\d+\n$")
+
+        with self.subTest("one 503 is retried"):
+            result, count = run_step([503, 200], 1)
+            self.assertEqual((result.returncode, count), (0, 2), result.stderr)
+            self.assertIn("installed", result.stdout)
+
+        with self.subTest("a persistent 503 fails with curl's exit code and error"):
+            result, count = run_step([503], 1)
+            self.assertEqual((result.returncode, count), (22, 2), result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertRegex(result.stderr.strip().splitlines()[-1], r"^curl: \(22\).*503")
+
+        with self.subTest("a long Retry-After cannot hold the step"):
+            result, count = run_step([503], 1, [("Retry-After", "3600")])
+            self.assertEqual((result.returncode, count), (22, 1), result.stderr)
+            self.assertIn("503", result.stderr)
 
     # ADR-157 (#5826): the leaf jobs a forge-check declaration may credit. A
     # declaration names them by check-run name, so a rename here strands it.

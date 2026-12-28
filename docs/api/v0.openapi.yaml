@@ -39242,11 +39242,14 @@ paths:
                        awaiting_deployment, succeeded, failed, cancelled, superseded]
                     description: |
                       The stage's state after this upload (#5535), re-read from
-                      the stage row. `running` means the stage is held for the
+                      the stage row. An upload whose bundle was refused is
+                      always answered `failed`, also when a refused fix-up's
+                      stage is already back at its gate. `running` means the stage is held for the
                       runner's `/pull-request` report (a push-gated implement
                       stage). `failed` carries `stage_failure_kind` when the
                       failure is classified. Absent when the stage cannot be
-                      read or `RunRepo` is unwired.
+                      read, unless the bundle was refused, or `RunRepo` is
+                      unwired.
                   stage_failure_kind:
                     type: string
                     enum: [trace_rejected, implement_review_rejected]
@@ -39261,7 +39264,8 @@ paths:
                       `failure_reason` ends with
                       `; verified head <sha> pinned at
                       refs/fishhawk/checkpoints/<run>/<stage>-verify` when the
-                      signed manifest declared `verify_pin_head_sha`.
+                      signed manifest declared `verify_pin_head_sha` and is not
+                      a fix-up's.
                       `implement_review_rejected`: a gating implement review
                       rejected the stage (#877); the runner still pushes and
                       opens the PR, and the `/pull-request` handler closes it.

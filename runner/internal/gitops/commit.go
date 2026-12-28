@@ -234,6 +234,11 @@ func (*BuildRequiredDriftError) Unwrap() error { return ErrCommittedTestsFailed 
 // ErrCommitWouldNotCompile / ErrCommittedTestsFailed.
 var ErrPushedTreeNotVerified = errors.New("gitops: pushed tree was not verified by the committed-tree gates")
 
+// ErrPushNotCleared is returned by a VerifyCommit hook when the backend did not
+// clear a fix-up's push. The commit exists locally, origin stays untouched, and
+// no resume checkpoint is armed for it.
+var ErrPushNotCleared = errors.New("gitops: fix-up push not cleared by the backend")
+
 // ErrPushFailed is the PUSH-TRANSPORT sentinel (E45.86 / #3621): the
 // gate-verified commit exists LOCALLY and every pre-push step succeeded — the
 // stage, the commit, the VerifyCommit hook, the lease observation — and only

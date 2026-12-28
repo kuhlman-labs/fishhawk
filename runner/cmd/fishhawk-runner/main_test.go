@@ -806,6 +806,9 @@ func (f *fakeUploader) ShipTrace(_ context.Context, args upload.ShipArgs) (*uplo
 	state, kind := f.traceStageState, f.traceFailureKind
 	if a, ok := f.traceStateByVariant[args.Variant]; ok {
 		state, kind = a.state, a.kind
+	} else if state == "" && f.promptResp != nil && f.promptResp.Fixup {
+		// The backend holds a fix-up's stage for its push.
+		state = traceStageStateRunning
 	}
 	return &upload.ShipResult{
 		RunID:            args.RunID,
