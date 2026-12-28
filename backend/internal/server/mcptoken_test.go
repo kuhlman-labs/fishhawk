@@ -65,6 +65,13 @@ func (f *fakeMCPTokenRepo) Issue(_ context.Context, p mcptoken.IssueParams) (*mc
 	if f.issueErr != nil {
 		return nil, f.issueErr
 	}
+	// No issuing path may grant read:audit to a run-bound token: GET
+	// /v0/audit closes run-less entries to a caller lacking it, and that is
+	// what keeps them from a run's agent. Refusing here covers every path a
+	// test issues through, the self-retry and plan-defect grants included.
+	if slices.Contains(p.Scopes, scopeGateViewRead) {
+		return nil, fmt.Errorf("run-bound token issued with %s: %v", scopeGateViewRead, p.Scopes)
+	}
 	if p.Binding != nil {
 		pin := *p.Binding
 		p.Binding = &pin
@@ -583,6 +590,23 @@ func TestHandleIssueMCPToken_WriteMessagesGrantTable(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("%s-stage token carries write:messages = %v, want %v", tc.typ, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHandleIssueMCPToken_NeverGrantsReadAudit: a run-bound token, as
+// issued for each stage type, does not clear the read:audit tier (the other
+// issuing paths are covered by the refusal in fakeMCPTokenRepo.Issue). GET
+// /v0/audit relies on it: run-less entries are closed to a caller lacking
+// read:audit, and that is what keeps them from a run's agent.
+func TestHandleIssueMCPToken_NeverGrantsReadAudit(t *testing.T) {
+	for _, typ := range []run.StageType{run.StageTypePlan, run.StageTypeReview, run.StageTypeImplement, run.StageTypeDeploy, run.StageTypeAcceptance} {
+		t.Run(string(typ), func(t *testing.T) {
+			s, sf, mt, _, runRow, _ := scopeAmendmentTokenServer(t, typ)
+			id := Identity{Subject: "mcp:run:" + runRow.ID.String(), TokenID: "t", Scopes: issuedScopes(t, s, sf, mt, runRow)}
+			if hasAuditReadScope(id) {
+				t.Errorf("%s-stage token scopes %v clear read:audit", typ, id.Scopes)
 			}
 		})
 	}

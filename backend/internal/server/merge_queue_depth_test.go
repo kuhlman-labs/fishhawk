@@ -158,7 +158,7 @@ func newDepthFakeGitHub(t *testing.T) (*depthFakeGitHub, *githubclient.Client, *
 	}))
 	t.Cleanup(srv.Close)
 	tokens := &depthTokens{}
-	return f, &githubclient.Client{BaseURL: srv.URL, Tokens: tokens, HTTP: &http.Client{Timeout: 5 * time.Second}}, tokens
+	return f, &githubclient.Client{BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL, Tokens: tokens, HTTP: &http.Client{Timeout: 5 * time.Second}}, tokens
 }
 
 // depthState is a fake trainDepthStateReader with per-read counters.

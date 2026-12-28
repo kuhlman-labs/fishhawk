@@ -2833,14 +2833,24 @@ const pushDestinationRedaction = "<redacted>"
 // the colon before the `@` reads as a scheme separator — and clearing Userinfo
 // on that parse is a no-op, so a scheme-only test returns the credential
 // verbatim. Requiring `://` routes that shape to the scp branch instead.
+//
+// A password may itself hold '@' or '/', which moves where the host seems to
+// begin: `user:p@ss@host:org/repo` and `https://user:12/ss@host/org/repo` (the
+// latter parses, with NO Userinfo). So userinfo ends at the LAST '@'; a URL with
+// an '@', plain or escaped, anywhere after its userinfo is not shown at all; and
+// a query and a fragment are dropped.
 func redactURLUserinfo(raw string) string {
 	if strings.Contains(raw, "://") {
 		if u, err := url.Parse(raw); err == nil && u.Scheme != "" {
-			u.User = nil
-			return u.String()
+			tail := strings.ToLower(u.Host + u.Path + u.RawQuery + u.Fragment)
+			if !strings.Contains(tail, "@") && !strings.Contains(tail, "%40") && u.Opaque == "" {
+				u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
+				return u.String()
+			}
 		}
+		return pushDestinationRedaction
 	}
-	if at := strings.IndexByte(raw, '@'); at > 0 {
+	if at := strings.LastIndexByte(raw, '@'); at > 0 {
 		rest := raw[at+1:]
 		// An scp-like remote is `[user@]host:path` — the colon must follow the
 		// host, and the host itself carries no slash.

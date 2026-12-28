@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
@@ -203,6 +205,85 @@ func TestGetStatusComment_HappyPath_NoExistingComment(t *testing.T) {
 	}
 	if !strings.Contains(resp.Body, "Fishhawk run") {
 		t.Errorf("body should contain rendered status header; got: %s", resp.Body)
+	}
+}
+
+// Read the same run through all three surfaces. Keep UUIDs out of prose
+// and use valid JSON so the audit feed's lineage projection preserves it.
+func TestGetStatusComment_ConcernPrivacy(t *testing.T) {
+	runID, stageID := uuid.New(), uuid.New()
+	row := &run.Run{ID: runID, Repo: "x/y", WorkflowID: "feature", State: run.StateRunning, IssueContext: &run.IssueContext{Number: 42}}
+	stages := []*run.Stage{{ID: stageID, RunID: runID, Type: run.StageTypeImplement, State: run.StageStateRunning}}
+	const note = "PRIVATE_long_note\n" + gateViewLongNote + " PRIVATE_tail"
+	cr := newFakeConcernRepo()
+	open := seedGateConcern(t, cr, runID, stageID, concern.StageKindImplement, "m0", 2, "high", "PRIVATE_category", note, "")
+	rows := []struct {
+		category string
+		payload  map[string]any
+	}{
+		{"plan_reviewed", map[string]any{"reviewer_model": "m-plan", "verdict": "approve", "free_form": "PRIVATE_plan"}},
+		{"implement_reviewed", map[string]any{"reviewer_model": "m0", "persona": "security", "verdict": "reject", "free_form": "PRIVATE_implement",
+			"concerns": []any{map[string]any{"severity": "high", "category": "PRIVATE_category", "note": note, "new_evidence": "PRIVATE_evidence"}}}},
+		{"concern_waived", map[string]any{"severity": "high", "category": "PRIVATE_waiver_category", "reason": "PRIVATE_waiver"}},
+		{"concern_deferred", map[string]any{"severity": "medium", "issue_number": float64(42), "reason": "PRIVATE_deferral", "issue_title": "PRIVATE_title"}},
+		{"concern_resolved_with_evidence", map[string]any{"severity": "low", "concern_id": "1a2b3c4d-0000-4000-8000-000000000001", "evidence": "PRIVATE_operator_evidence"}},
+	}
+	af := &scAuditFake{}
+	for i, r := range rows {
+		payload, err := json.Marshal(r.payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		af.allEntries = append(af.allEntries, &audit.Entry{ID: uuid.New(), RunID: &runID, Sequence: int64(i + 1), Category: r.category, Payload: payload})
+	}
+	s := New(Config{
+		Addr: "127.0.0.1:0", RunRepo: &statusCommentRunRepo{stored: row, stages: stages}, AuditRepo: af,
+		APITokenRepo: writeScopeTokenRepo{}, ConcernRepo: cr, ExternalURL: "https://app.example",
+	})
+	get := func(endpoint string, dst any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v0/runs/"+runID.String()+"/"+endpoint, nil)
+		req.Header.Set("Authorization", "Bearer "+readRunsBearer)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		t.Logf("GET %s %d\n%s", req.URL.Path, w.Code, w.Body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s returned %d", endpoint, w.Code)
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var status statusCommentResponse
+	get("status-comment", &status)
+	for _, line := range []string{"Concern waived (high)", "Concern deferred to #42 (medium)", "Concern 1a2b3c4d resolved with operator evidence (low)"} {
+		if strings.Count(status.Body, "- "+line+" · ") != 1 {
+			t.Errorf("missing activity %q:\n%s", line, status.Body)
+		}
+	}
+	if strings.Contains(status.Body, "PRIVATE") {
+		t.Errorf("public status leaked private text:\n%s", status.Body)
+	}
+
+	var feed struct{ Items []auditEntryResponse }
+	get("audit", &feed)
+	if len(feed.Items) != len(rows) {
+		t.Fatalf("got %d audit rows, want %d", len(feed.Items), len(rows))
+	}
+	for i, item := range feed.Items {
+		var got map[string]any
+		if err := json.Unmarshal(item.Payload, &got); err != nil {
+			t.Fatal(err)
+		}
+		if item.Category != rows[i].category || !reflect.DeepEqual(got, rows[i].payload) {
+			t.Errorf("audit row %d changed: %s %s", i, item.Category, item.Payload)
+		}
+	}
+	w := getGateView(t, s, runID, "")
+	t.Logf("GET /v0/runs/%s/gate-view %d\n%s", runID, w.Code, w.Body)
+	gate := decodeGateView(t, w)
+	if len(gate.Open) != 1 || gate.Open[0].ID != open.ID || gate.Open[0].Note != note {
+		t.Errorf("gate-view lost the full original note: %+v", gate.Open)
 	}
 }
 

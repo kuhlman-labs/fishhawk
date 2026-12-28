@@ -542,7 +542,7 @@ unchanged.
 - An existing spec is reported `skipped-existing` and init exits 0 (the #3718 relaxation, so a re-run is uniformly
   idempotent); `--force` regenerates the spec only (`writeInitSpec`).
 - `resolveForgeTarget` derives the work-management provider from `gitRemoteOriginURL`: `parseGitHubRemote` →
-  `github_projects` + owner; `parseGitLabRemote` (a host containing `gitlab`) or `--gitlab-project` → `gitlab`; an
+  `github_projects` + owner; `parseGitLabRemote` (a host containing `gitlab`, in an origin that parses cleanly) or `--gitlab-project` → `gitlab`; an
   absent/unrecognised origin degrades to `github_projects` with a fill-me-in owner and prints a `forge:` line saying so.
 - `scaffold.EnsureFiles` (E74.3, `cli/internal/scaffold`) writes `.fishhawk/charter.md` (skeleton),
   `.fishhawk/operator.yaml` and `.fishhawk/work-management.yaml` only when absent (`O_EXCL`), one

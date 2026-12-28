@@ -1,0 +1,14 @@
+id: scenario:issue-6607/audit-keeps-detail
+statement: After comment rendering, authorized GET /v0/runs/{run_id}/audit and GET /v0/runs/{run_id}/gate-view reads still return HTTP 200. Audit payloads retain the original review and concern details, and the gate view returns the full concern note for both open and settled concerns.
+verify_hint: Use the repository-local TestGetStatusComment_ConcernPrivacy in backend/internal/server/status_comment_test.go. Compare the unfiltered GET /v0/runs/{run_id}/audit HTTP 200 response items[].payload against the seeded notes, free_form, reasons and evidence after the status-comment read. Check the same run’s gate-view HTTP 200 response against the complete marked note. For open and settled coverage also use the repository-local TestGateView_FullNoteByteIdentical in backend/internal/server/gateview_test.go. Compare open[].note and settled[].note in the GET /v0/runs/{run_id}/gate-view HTTP 200 response with the entire seeded note, including the tail beyond 96 bytes.
+steps: GET /v0/dev/fixtures and GET /v0/dev/forge on the preview. In the designated candidate d7d888e9b4e4a9b5bacc462e313e4d123492e07c from backend export GOPROXY=off GOFLAGS=-buildvcs=false and run go test -count=1 -v -run '^(TestGetStatusComment_ConcernPrivacy|TestGateView_FullNoteByteIdentical)$' ./internal/server. Inspect the ordered GET /v0/runs/{run_id}/status-comment, /audit and /gate-view captures for one run. Compare all five audit payloads and the complete open note through its tail. Check TestGateView_FullNoteByteIdentical for open and settled coverage.
+assertions:
+    expected: After public rendering authorized reads retain valid marked payload details and full open and settled notes.
+    observed_at_record: All three in-process responses were 200. Five audit items retained both free-form values, note, category, new evidence, waiver and deferral reasons, issue title and operator evidence. The gate open note matched all 198 bytes including the tail. The separate open and settled byte-identity test passed. Its settled response was not printed.
+    repro_handle: go test -count=1 -v -run '^(TestGetStatusComment_ConcernPrivacy|TestGateView_FullNoteByteIdentical)$' ./internal/server
+origin:
+    issue: 6607
+    pr: 6616
+    run_id: 5690cbba-d0ad-4c64-b3d8-f170c470e6ec
+    head_sha: d7d888e9b4e4a9b5bacc462e313e4d123492e07c
+    recorded_at: 2026-12-28T19:56:24Z

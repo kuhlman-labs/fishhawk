@@ -264,7 +264,7 @@ func resolveForgeTarget(root, projectOwner string, projectNumber int, gitlabProj
 	case originErr != nil:
 		t.notes = append(t.notes, fmt.Sprintf("no git origin remote; defaulting to %s (pass --gitlab-project for GitLab)", scaffold.ProviderGitHubProjects))
 	default:
-		t.notes = append(t.notes, fmt.Sprintf("origin %q is not a github.com or GitLab remote; defaulting to %s (pass --gitlab-project for GitLab)", raw, scaffold.ProviderGitHubProjects))
+		t.notes = append(t.notes, fmt.Sprintf("origin (%s) is not a plain github.com or GitLab remote; defaulting to %s (pass --gitlab-project for GitLab)", describeGitOrigin(raw), scaffold.ProviderGitHubProjects))
 	}
 	owner := ghOwner
 	if projectOwner != "" {
@@ -279,35 +279,16 @@ func resolveForgeTarget(root, projectOwner string, projectNumber int, gitlabProj
 // namespaced project path. Forms: https://host/g/p(.git),
 // git@host:g/p(.git), ssh://git@host[:port]/g/p(.git). A self-managed host
 // without "gitlab" in its name is not recognised — pass --gitlab-project.
+//
+// The path is shown to the operator, so a remote gitOrigin refuses is not
+// recognised either: a password can shift where the path seems to begin.
 func parseGitLabRemote(raw string) (string, bool) {
-	s := strings.TrimSpace(raw)
-	var host, path string
-	switch {
-	case strings.HasPrefix(s, "https://"), strings.HasPrefix(s, "ssh://"), strings.HasPrefix(s, "http://"):
-		rest := s[strings.Index(s, "://")+3:]
-		var ok bool
-		host, path, ok = strings.Cut(rest, "/")
-		if !ok {
-			return "", false
-		}
-		if i := strings.LastIndex(host, "@"); i >= 0 {
-			host = host[i+1:]
-		}
-	case strings.Contains(s, "@") && strings.Contains(s, ":"):
-		at := strings.Index(s, "@")
-		var ok bool
-		host, path, ok = strings.Cut(s[at+1:], ":")
-		if !ok {
-			return "", false
-		}
-	default:
+	host, path, ok := gitOrigin(raw)
+	if !ok || !strings.Contains(strings.ToLower(host), "gitlab") {
 		return "", false
 	}
-	if !strings.Contains(strings.ToLower(host), "gitlab") {
-		return "", false
-	}
-	path = strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git")
-	if !strings.Contains(path, "/") || strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") {
+	// host:path without a user is not a form this recognises.
+	if !strings.Contains(raw, "://") && !strings.Contains(raw, "@") {
 		return "", false
 	}
 	return path, true

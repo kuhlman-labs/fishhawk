@@ -1,0 +1,14 @@
+id: scenario:issue-6607/optional-run-link
+statement: The HTTP comment and review bodies link to the correct run when the external URL is configured. With no base URL they contain no substitute link, placeholder or dangling separator.
+verify_hint: Use the repository-local TestNotifyStatusUpdateForRun_PublicReviewProjection in backend/internal/issuecomment/notifier_forge_test.go. Compare the configured and unset HTTP captures for the same run ID. Check the existing plain short ID in sticky headers and model-only advisory attribution when unset.
+steps: GET /v0/dev/fixtures and GET /v0/dev/forge on the preview. In the designated candidate d7d888e9b4e4a9b5bacc462e313e4d123492e07c from backend export GOPROXY=off GOFLAGS=-buildvcs=false and run go test -count=1 -v -run '^TestNotifyStatusUpdateForRun_PublicReviewProjection$' ./internal/issuecomment. Compare linked=true and linked=false headers, footers, reject pings and both COMMENT attributions for run 8c06dded-1d68-447d-a672-ee20b7db032f.
+assertions:
+    expected: Link to the exact run only when configured. No placeholder or dangling separator when unset.
+    observed_at_record: All 15 configured bodies used https://app.example/runs/8c06dded-1d68-447d-a672-ee20b7db032f. The 15 unset bodies omitted it. Sticky headers had plain 8c06dded and advisory footers ended after the model, with no empty link or extra separator.
+    repro_handle: go test -count=1 -v -run '^TestNotifyStatusUpdateForRun_PublicReviewProjection$' ./internal/issuecomment
+origin:
+    issue: 6607
+    pr: 6616
+    run_id: 5690cbba-d0ad-4c64-b3d8-f170c470e6ec
+    head_sha: d7d888e9b4e4a9b5bacc462e313e4d123492e07c
+    recorded_at: 2026-12-28T19:56:24Z

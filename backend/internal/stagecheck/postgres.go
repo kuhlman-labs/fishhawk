@@ -76,13 +76,23 @@ func (r *postgresRepo) LatestForStageAndName(ctx context.Context, stageID uuid.U
 	return rowToCheck(row), nil
 }
 
-func (r *postgresRepo) FindMatchingStages(ctx context.Context, prNumber int, headSHA, checkName string) ([]uuid.UUID, error) {
+func (r *postgresRepo) FindMatchingStages(ctx context.Context, m GitHubCheckRunMatch) ([]uuid.UUID, error) {
+	params := stagecheckdb.FindRunStagesForCheckRunParams{
+		PrNumber:  int32(m.PRNumber),
+		HeadSha:   m.HeadSHA,
+		Repo:      m.Repo,
+		CheckName: m.CheckName,
+	}
+	// InstallationID stays 0 when the event named none.
+	if !m.Scope.IsZero() {
+		id, err := m.Scope.GitHubInstallationID()
+		if err != nil {
+			return nil, fmt.Errorf("find matching stages: %w", err)
+		}
+		params.InstallationID = id
+	}
 	q := stagecheckdb.New(r.pool)
-	rows, err := q.FindRunStagesForCheckRun(ctx, stagecheckdb.FindRunStagesForCheckRunParams{
-		PrNumber:  int32(prNumber),
-		HeadSha:   headSHA,
-		CheckName: checkName,
-	})
+	rows, err := q.FindRunStagesForCheckRun(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("find matching stages: %w", err)
 	}

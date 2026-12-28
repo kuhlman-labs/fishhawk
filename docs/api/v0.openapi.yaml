@@ -18641,9 +18641,10 @@ paths:
                     lineage link. Because it controls a safety-critical
                     deploy gate, the gate validates the reference's
                     provenance at evaluation time: the upstream must be a
-                    `feature_change` run in the SAME REPO as the deploy
-                    run; a cross-repo or non-`feature_change` reference is
-                    treated as unresolved and fails the gate closed.
+                    `feature_change` run in the SAME REPO, on the same
+                    forge, as the deploy run; a cross-repo, cross-forge or
+                    non-`feature_change` reference is treated as
+                    unresolved and fails the gate closed.
                     Persisted on the run row and echoed
                     back as `upstream_run_id` on the Run resource.
       responses:
@@ -25040,15 +25041,27 @@ paths:
         (#6036): withheld from a run-bound caller, still readable by the
         watch seat. RUN-LESS (no `run_id`) `crew_message_sent`,
         `crew_message_delivered`, `crew_message_disposed` and
-        `crew_message_escalated` entries, and the RUN-LESS
+        `crew_message_escalated` entries, the RUN-LESS
+        `crew_work_request_filed` entry (it repeats a message's title), and
+        the RUN-LESS
         `crew_escalation_page`, `push_notification_sent` and
         `push_notification_failed` entries a repository-anchored escalation
         page writes (#5769; they name the captain subject and the
         repository), are also withheld from a run-bound caller,
         category-named reads included; run-anchored rows of these categories
-        are unaffected. The three run-less page entries are also withheld
-        from a caller lacking `read:audit` (anonymous and scopeless bearers).
+        are unaffected. All of these run-less entries are also withheld
+        from a caller lacking `read:audit` (anonymous and scopeless bearers),
+        and those that belong to no account from a caller signed in to one.
         A watch bearer is refused this route `403 watch_route_forbidden`.
+
+        **Run-less entries need `read:audit`.** An entry without a `run_id`
+        is withheld from a caller lacking `read:audit` (anonymous and
+        scopeless bearers), whatever its category, category-named reads
+        included, BEFORE pagination. The one exception is
+        `split_parent_closed`. Read the others, such as
+        `ops_probe_failed`, with a token holding `read:audit` or a
+        signed-in session (an admin one where repo-scoped visibility
+        applies). Run-anchored entries are unaffected.
 
         **Repository all stop rows (E116.1 / #5710).** The run-less
         global-chain categories `repository_all_stop_engaged` and
@@ -38157,7 +38170,9 @@ paths:
 
         A batch that resolved at least one concern refreshes the issue-thread
         status comment, whose activity section renders
-        `Concern <id8> resolved with operator evidence: <evidence>`.
+        `Concern 1a2b3c4d resolved with operator evidence (low)` for a
+        low-severity concern with that ID prefix. The evidence text stays
+        out of the comment.
 
         **Judgement (ADR-117 D1 phase 2, E94.7 / #4840).** The batch REQUIRES
         ONE `judgement` (no reason prefix applies), validated after `evidence`
@@ -39756,6 +39771,14 @@ paths:
             obligation stands. `details` carry `run_id`, `stage_id`,
             `missing_count` and, on a variant, `outcome`. Recording or opening a
             pull request is never evidence that the review completed.
+
+            `pull_request_target_mismatch`: on a GitHub run, `pr_url` is not
+            exactly `<forge host>/<owner>/<name>/pull/<pr_number>` for the run's
+            own repository (host, owner and name compare without regard to
+            case). Nothing is stored and the stage does not transition.
+            `details` carry `run_id`, `repo`, `forge_host`, `pr_url` and
+            `pr_number`. After a repository rename, start a new run under the
+            current name.
 
             `reported_head_mismatch` (ADR-141, #5053): an
             `acceptance_scenarios_pushed` report, or a `fixup_pushed` or

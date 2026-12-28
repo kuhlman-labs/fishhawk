@@ -1,0 +1,14 @@
+id: scenario:issue-6607/concern-activity
+statement: GET /v0/runs/{run_id}/status-comment returns 200 with distinct waiver, deferral and evidence-resolution lines in body. The lines keep severity and the deferred issue number without category, reason or evidence text.
+verify_hint: Use the repository-local TestGetStatusComment_ConcernPrivacy in backend/internal/server/status_comment_test.go. Inspect the HTTP 200 response body from GET /v0/runs/{run_id}/status-comment for three positive activity lines and absence of all marked values. Compare with both issue timelines captured by TestNotifyStatusUpdateForRun_PublicReviewProjection.
+steps: GET /v0/dev/fixtures and GET /v0/dev/forge on the preview. In the designated candidate d7d888e9b4e4a9b5bacc462e313e4d123492e07c from backend export GOPROXY=off GOFLAGS=-buildvcs=false and run go test -count=1 -v -run '^TestNotifyStatusUpdateForRun_PublicReviewProjection$' ./internal/issuecomment && go test -count=1 -v -run '^(TestGetStatusComment_ConcernPrivacy|TestGateView_FullNoteByteIdentical)$' ./internal/server. Read the captured GET /v0/runs/{run_id}/status-comment body and compare all three activity lines to the GitHub issue and GitLab note timelines.
+assertions:
+    expected: Status returns 200 and shows waiver, deferred issue and evidence resolution with severity and no private fields.
+    observed_at_record: 'Local HTTP 200. Concern waived (high), Concern deferred to #42 (medium) and Concern 1a2b3c4d resolved with operator evidence (low) appeared in the status and both forge timelines. No category, reason or evidence content.'
+    repro_handle: go test -count=1 -v -run '^TestNotifyStatusUpdateForRun_PublicReviewProjection$' ./internal/issuecomment && go test -count=1 -v -run '^(TestGetStatusComment_ConcernPrivacy|TestGateView_FullNoteByteIdentical)$' ./internal/server
+origin:
+    issue: 6607
+    pr: 6616
+    run_id: 5690cbba-d0ad-4c64-b3d8-f170c470e6ec
+    head_sha: d7d888e9b4e4a9b5bacc462e313e4d123492e07c
+    recorded_at: 2026-12-28T19:56:24Z

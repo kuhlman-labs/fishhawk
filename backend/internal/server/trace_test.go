@@ -5213,10 +5213,10 @@ func cannedComparePatchClient(t *testing.T, body string) *githubclient.Client {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{
-		BaseURL: srv.URL,
-		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
-		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+		BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
+		AppJWT: func() (string, error) { return "ghs_jwt", nil },
 	}
 }
 

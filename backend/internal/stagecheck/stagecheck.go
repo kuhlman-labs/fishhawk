@@ -4,8 +4,9 @@
 // external checks, and GitLab Pipeline Hook events recorded under
 // the `gitlab/pipeline` check name (E45.55 / #3490); the backend's
 // own audit-completeness derivation (#229) is the unfilled third.
-// Two readers consume it: the review-stage detail page (read-only
-// render) and the deploy gate's ci_green verdict.
+// Its readers are the review-stage detail page (read-only render), the
+// deploy gate's ci_green verdict, the post-CI policy re-evaluation and
+// the drive's required-checks state.
 //
 // Rows are append-only — every status update writes a new row, and
 // the latest per (stage_id, check_name) is what consumers see. The
@@ -26,6 +27,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 )
 
 // ErrNotFound signals the requested check has never been observed
@@ -93,6 +96,19 @@ type StageRef struct {
 	RunID   uuid.UUID
 }
 
+// GitHubCheckRunMatch is the repository-scoped key the GitHub check_run
+// ingester resolves to review stages. Repo is required: another repository
+// can carry the same commit under the same pull request number.
+// A zero Scope means the event named no App installation; the predicate
+// then does not apply, nor does it for a run that recorded none.
+type GitHubCheckRunMatch struct {
+	Repo      string
+	Scope     forge.CredentialScope
+	PRNumber  int
+	HeadSHA   string
+	CheckName string
+}
+
 // GitLabPipelineMatch is the project-scoped key the GitLab pipeline
 // ingester resolves to review stages. Repo AND InstallationRef are
 // BOTH required: a fork of the same project can carry the same
@@ -129,14 +145,15 @@ type Repository interface {
 	// exists. Used by the approval handler to enforce the gate.
 	LatestForStageAndName(ctx context.Context, stageID uuid.UUID, name string) (*Check, error)
 
-	// FindMatchingStages walks the artifacts table to locate every
-	// stage whose run has a `pull_request` artifact with the given
-	// (pr_number, head_sha) AND whose gate's blocking_checks
-	// contain the given check name. Returns the stage ids the
-	// ingest path should write rows for. Empty slice when no run
-	// matches — the check_run event is for a non-Fishhawk PR or a
-	// PR that doesn't gate on this check.
-	FindMatchingStages(ctx context.Context, prNumber int, headSHA, checkName string) ([]uuid.UUID, error)
+	// FindMatchingStages walks the artifacts table to locate the
+	// review stages of every GitHub run of the match's repository
+	// (and installation, when both sides name one) that has a
+	// `pull_request` artifact with the match's pull request number
+	// and head_sha. Returns the stage ids the ingest path should
+	// write rows for. Empty slice when no run matches — the
+	// check_run event is for a non-Fishhawk PR or for another
+	// repository.
+	FindMatchingStages(ctx context.Context, m GitHubCheckRunMatch) ([]uuid.UUID, error)
 
 	// FindMatchingStagesForGitLabPipeline is the GitLab Pipeline Hook
 	// sibling of FindMatchingStages (E45.55 / #3490): it walks the

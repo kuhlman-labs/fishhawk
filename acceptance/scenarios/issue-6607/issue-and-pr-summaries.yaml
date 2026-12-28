@@ -1,0 +1,14 @@
+id: scenario:issue-6607/issue-and-pr-summaries
+statement: The HTTP issue-comment and issue-note bodies summarize current plan and implement reviews by role, model, verdict and severity counts. The PR status body does the same for implement reviews only. A skipped or failed reviewer renders as today, with the existing persona labels and no standard-reviewer skip or failure row. No reviewer details block, prose, evidence or category appears.
+verify_hint: Use the repository-local TestNotifyStatusUpdateForRun_PublicReviewProjection in backend/internal/issuecomment/notifier_forge_test.go. Inspect the recorded HTTP bodies in verbose output. Compare the anchor and pr-status bodies received at POST /repos/x/y/issues/{number}/comments and the anchor at POST /api/v4/projects/5/issues/7/notes with the marked input. Check each expected reviewer once per section and unchanged persona skips and failures.
+steps: GET /v0/dev/fixtures and GET /v0/dev/forge on the preview. In the designated candidate d7d888e9b4e4a9b5bacc462e313e4d123492e07c from backend export GOPROXY=off GOFLAGS=-buildvcs=false and run go test -count=1 -v -run '^TestNotifyStatusUpdateForRun_PublicReviewProjection$' ./internal/issuecomment. Compare the mixed POST bodies for /repos/x/y/issues/42/comments, /api/v4/projects/5/issues/7/notes and /repos/x/y/issues/7/comments in both URL modes. Count model labels per section and inspect details blocks.
+assertions:
+    expected: Issue anchors summarize both stages once per reviewer. PR status summarizes implement only. Keep persona labels and suppress private fields and standard failure rows.
+    observed_at_record: Four mixed issue anchors each had five plan entries and eight implement entries. Both PR status captures had only the same eight implement entries. Architect skipped (persona_remit_unavailable), Compliance failed and Ops failed (timeout) appeared once each. No standard failure row, reviewer details or marked prose. The only details block was Timeline.
+    repro_handle: go test -count=1 -v -run '^TestNotifyStatusUpdateForRun_PublicReviewProjection$' ./internal/issuecomment
+origin:
+    issue: 6607
+    pr: 6616
+    run_id: 5690cbba-d0ad-4c64-b3d8-f170c470e6ec
+    head_sha: d7d888e9b4e4a9b5bacc462e313e4d123492e07c
+    recorded_at: 2026-12-28T19:56:24Z

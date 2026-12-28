@@ -2103,7 +2103,7 @@ func (f *fakeStageCheckRepo) LatestForStageAndName(_ context.Context, stageID uu
 	}
 	return nil, stagecheck.ErrNotFound
 }
-func (f *fakeStageCheckRepo) FindMatchingStages(context.Context, int, string, string) ([]uuid.UUID, error) {
+func (f *fakeStageCheckRepo) FindMatchingStages(context.Context, stagecheck.GitHubCheckRunMatch) ([]uuid.UUID, error) {
 	return nil, errors.New("not used")
 }
 func (f *fakeStageCheckRepo) FindMatchingStagesForGitLabPipeline(context.Context, stagecheck.GitLabPipelineMatch) ([]stagecheck.StageRef, error) {
@@ -6859,6 +6859,57 @@ func TestDeployGate_UpstreamWrongRepo_Refuses(t *testing.T) {
 	up.Repo = "other-org/other-repo" // cross-repo reference → unresolved → fail closed
 	w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
 	assertDeployRefused(t, w, rr, au, stage, "deploy_upstream_not_satisfied")
+}
+
+// The upstream is fully green and has the same repository path, but is on the
+// other forge or is another GitLab project: unresolved, so the gate refuses.
+func TestDeployGate_UpstreamOtherForge_Refuses(t *testing.T) {
+	for name, c := range map[string]struct {
+		deploy, upstream string
+		refused          bool
+	}{
+		"GitLab deploy, GitHub upstream": {"gitlab:5", "77", true},
+		"GitHub deploy, GitLab upstream": {"77", "gitlab:5", true},
+		"another GitLab project":         {"gitlab:5", "gitlab:6", true},
+		"same GitLab project":            {"gitlab:5", "gitlab:5", false},
+		"another App installation":       {"77", "78", false},
+		"no reference on either side":    {"", "", false},
+		"GitLab upstream by runner kind": {"gitlab:5", "gitlab_ci", true},
+		"GitLab deploy by runner kind":   {"gitlab_ci", "gitlab:5", true},
+		"both GitLab by runner kind":     {"gitlab_ci", "gitlab_ci", true},
+		"GitHub deploy, GitLab runner":   {"", "gitlab_ci", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, rr, au := newApprovalServer(t)
+			scs := newFakeStageCheckRepo()
+			s.cfg.StageCheckRepo = scs
+			stage, deployRun := seedDeployRun(rr, "release", deploySpecUpstreamCIGreen)
+			up := seedUpstreamRun(rr, deployRun)
+			for r, ref := range map[*run.Run]string{deployRun: c.deploy, up: c.upstream} {
+				switch ref {
+				case "": // no reference recorded
+				case run.RunnerKindGitLabCI:
+					r.RunnerKind = ref
+				default:
+					r.InstallationRef = &ref
+				}
+			}
+			up.RequiredChecksSnapshot = &run.RequiredChecksSnapshot{Contexts: []string{"ci/build"}}
+			reviewStage := rr.seedStageOnRun(up.ID, run.StageTypeReview, run.StageStateSucceeded)
+			success := "success"
+			scs.byKey[scs.keyFor(reviewStage.ID, "ci/build")] = &stagecheck.Check{
+				StageID: reviewStage.ID, Name: "ci/build", Status: "completed", Conclusion: &success,
+			}
+			if !c.refused {
+				if v := s.deployCIGreenVerdict(context.Background(), deployRun); !v.Satisfied {
+					t.Errorf("not satisfied: %s", v.Reason)
+				}
+				return
+			}
+			w := submitApproval(t, s, stage.ID, `{"decision":"approve"}`)
+			assertDeployRefused(t, w, rr, au, stage, "deploy_upstream_not_satisfied")
+		})
+	}
 }
 
 // FAIL-CLOSED mode (f) — WRONG WORKFLOW (#1417 review): the upstream resolves,

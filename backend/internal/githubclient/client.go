@@ -166,6 +166,11 @@ type Client struct {
 	// BaseURL is the API root. Empty → DefaultBaseURL.
 	BaseURL string
 
+	// WebBaseURL is the browser origin of the deployment's default GitHub
+	// instance. Empty derives it from the API base (WebHost); set it only
+	// where the API host does not tell, as on the dev stub.
+	WebBaseURL string
+
 	// UploadBaseURL is the release-asset upload host. Empty →
 	// DefaultUploadBaseURL. Release asset uploads (UploadReleaseAsset)
 	// target this host, not BaseURL — GitHub serves asset uploads from
@@ -3887,8 +3892,8 @@ type CreateReviewResult struct {
 // hard-block merge under branch protection.
 //
 // v2 deferral (#1785): mapping file/line-located concerns to inline review
-// comments (this endpoint's `comments` array) is out of scope here — the body
-// carries the full verdict as prose.
+// comments (this endpoint's `comments` array) is out of scope here. Fishhawk
+// sends only review metadata in the advisory body (#6607).
 //
 // Returns ErrValidation when GitHub rejects the request (422 — e.g. an
 // invalid event), ErrNotFound when the repo/PR isn't visible to the

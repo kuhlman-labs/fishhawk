@@ -100,7 +100,7 @@ A waive, bulk waive (`fishhawk_waive_concerns`), resolve (`fishhawk_resolve_conc
 
 | Surface | What | Notes |
 |---|---|---|
-| global audit chain | one `ops_probe_failed` row per failing condition and subject per quiet window | readable by every tenant member on `GET /v0/audit` (rows carry `category: ops_probe_failed`); carries observed value, threshold and remedy, never host paths or argv |
+| global audit chain | one `ops_probe_failed` row per failing condition and subject per quiet window | readable by every tenant member on `GET /v0/audit` with a token holding `read:audit` or in a signed-in session (an admin one when repository visibility is enabled) (rows carry `category: ops_probe_failed`); carries observed value, threshold and remedy, never host paths or argv |
 | issue comment | one comment on the `--ops-monitor-notify-issue` issue, with a hidden `fishhawk-ops-monitor:v1` marker | optional; unset means audit-only. The issue must be access-controlled because comments name pids and run ids |
 | global audit chain | one `ops_monitor_alert` row per tick that has a host-health crossing | the trigger record the future seat standing watch will read; not a comment surface; written only on a clear-to-failing edge, so a steady pressured host writes none |
 

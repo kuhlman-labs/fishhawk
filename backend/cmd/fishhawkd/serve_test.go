@@ -1911,16 +1911,17 @@ func newMergeFallbackClient(t *testing.T, fg *mergeFallbackGitHub) *githubclient
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{
-		BaseURL: srv.URL,
-		Tokens:  fakeTokenProvider{},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		BaseURL:    srv.URL,
+		WebBaseURL: githubWebBaseURL,
+		Tokens:     fakeTokenProvider{},
+		HTTP:       &http.Client{Timeout: 5 * time.Second},
 	}
 }
 
 func mergeFallbackRun() *runpkg.Run {
 	inst := int64(42)
 	pr := "https://github.com/x/y/pull/7"
-	return &runpkg.Run{ID: uuid.New(), InstallationID: &inst, PullRequestURL: &pr}
+	return &runpkg.Run{ID: uuid.New(), Repo: "x/y", InstallationID: &inst, PullRequestURL: &pr}
 }
 
 // TestGithubAutoMerger_CleanStatus_RESTFallback is the binding-condition-3
@@ -2051,19 +2052,44 @@ func TestGithubAutoMerger_UnrelatedEnableError_NoFallback(t *testing.T) {
 	}
 }
 
-// TestParseCampaignPRURL covers the PR-url parser's accept + reject branches.
-func TestParseCampaignPRURL(t *testing.T) {
-	repo, n, err := parseCampaignPRURL("https://github.com/owner/name/pull/123")
-	if err != nil {
-		t.Fatalf("valid url: unexpected error %v", err)
-	}
-	if repo.Owner != "owner" || repo.Name != "name" || n != 123 {
-		t.Errorf("parsed = %+v #%d, want owner/name #123", repo, n)
-	}
-	for _, bad := range []string{"", "https://github.com/owner/name", "https://github.com/owner/name/issues/1", "https://github.com/owner/name/pull/abc"} {
-		if _, _, err := parseCampaignPRURL(bad); err == nil {
-			t.Errorf("parseCampaignPRURL(%q) = nil error, want a reject", bad)
+// TestGithubAutoMerger_RefusesForeignLink pins that both merge dispatches
+// refuse, with nothing sent, a run whose link names another repository or
+// another host than the run's own forge.
+func TestGithubAutoMerger_RefusesForeignLink(t *testing.T) {
+	for _, link := range []string{
+		"https://github.com/x/other/pull/7",
+		"https://ghes.example/x/y/pull/7",
+		"https://github.com/x/y/pull/7\n",
+	} {
+		fg := &mergeFallbackGitHub{graphqlBody: `{"data":{"enablePullRequestAutoMerge":{"pullRequest":{"number":7,"state":"OPEN"}}}}`}
+		m := githubAutoMerger{gh: newMergeFallbackClient(t, fg)}
+		row := mergeFallbackRun()
+		row.PullRequestURL = &link
+		for name, err := range map[string]error{
+			"unpinned": m.MergePullRequest(context.Background(), row, ""),
+			"pinned":   m.MergePullRequest(context.Background(), row, "abc"),
+			"on pass":  m.MergePullRequestAtHead(context.Background(), row, "abc"),
+		} {
+			if !errors.Is(err, forge.ErrPullRequestNotMergeable) {
+				t.Errorf("%s %q: err = %v, want ErrPullRequestNotMergeable", name, link, err)
+			}
 		}
+		if fg.graphqlHits != 0 || fg.mergeHits != 0 {
+			t.Errorf("%q: %d graphql and %d merge calls reached the forge, want none", link, fg.graphqlHits, fg.mergeHits)
+		}
+	}
+}
+
+// TestGithubAutoMerger_TargetIsTheRunsRepository pins the forge target itself:
+// the run's own spelling of its repository, and the link's number.
+func TestGithubAutoMerger_TargetIsTheRunsRepository(t *testing.T) {
+	m := githubAutoMerger{gh: newMergeFallbackClient(t, &mergeFallbackGitHub{})}
+	row := mergeFallbackRun()
+	link := "https://GitHub.com/X/Y/pull/9"
+	row.PullRequestURL = &link
+	_, repo, number, err := m.mergeTarget(context.Background(), row)
+	if err != nil || repo.String() != row.Repo || number != 9 {
+		t.Errorf("mergeTarget = %s#%d, %v, want %s#9", repo, number, err, row.Repo)
 	}
 }
 
@@ -8750,7 +8776,7 @@ func newMMWireClient(t *testing.T, fg *mmWireGitHub) *githubclient.Client {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return &githubclient.Client{BaseURL: srv.URL, Tokens: fakeTokenProvider{}, HTTP: &http.Client{Timeout: 5 * time.Second}}
+	return &githubclient.Client{BaseURL: srv.URL, WebBaseURL: githubWebBaseURL, Tokens: fakeTokenProvider{}, HTTP: &http.Client{Timeout: 5 * time.Second}}
 }
 
 // mmWireSpec is a minimal non-Fishhawk workflow-v2 admission spec; decl, when
@@ -8783,7 +8809,7 @@ workflows:
 func mmWireRun(specBytes []byte) *runpkg.Run {
 	inst := int64(42)
 	pr := "https://github.com/acme/widgets/pull/7"
-	return &runpkg.Run{ID: uuid.New(), InstallationID: &inst, PullRequestURL: &pr, WorkflowSpec: specBytes}
+	return &runpkg.Run{ID: uuid.New(), Repo: "acme/widgets", InstallationID: &inst, PullRequestURL: &pr, WorkflowSpec: specBytes}
 }
 
 const (

@@ -236,10 +236,10 @@ func (g *driftGH) client(t *testing.T) *githubclient.Client {
 	srv := httptest.NewServer(http.HandlerFunc(g.serve))
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{
-		BaseURL: srv.URL,
-		Tokens:  driftTokens{},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
-		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+		BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: driftTokens{},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
+		AppJWT: func() (string, error) { return "ghs_jwt", nil },
 	}
 }
 

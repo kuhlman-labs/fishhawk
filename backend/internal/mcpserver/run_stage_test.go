@@ -1236,6 +1236,24 @@ func TestRunStageParseGitHubRemote(t *testing.T) {
 	}
 }
 
+// TestRunStageParseGitHubRemote_ErrorShowsNoCredential: the error reaches the
+// tool result, so it names the origin only when that parsed cleanly.
+func TestRunStageParseGitHubRemote_ErrorShowsNoCredential(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://user:S3CRET@github.com/acme/widgets.git":         "(github.com/acme/widgets)",
+		"user:S3CRET@example.invalid:acme/widgets.git":            "(unrecognized origin)",
+		"https://github.com/acme/widgets?private_token=S3CRET":    "(unrecognized origin)",
+		"git@github.com:S3CRET@example.invalid:acme/widgets.git":  "(unrecognized origin)",
+		"https://github.com/S3CRET-one-segment":                   "(unrecognized origin)",
+		"https://user:12/S3CRET@example.invalid/acme/widgets.git": "(unrecognized origin)",
+	} {
+		_, _, err := runStageParseGitHubRemote(in)
+		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "S3CRET") {
+			t.Errorf("%q: err = %v, want it to say %s and no secret", in, err, want)
+		}
+	}
+}
+
 func TestRunStageEventMessage_PrefersKind(t *testing.T) {
 	m := map[string]any{"kind": "runner_started", "foo": "bar"}
 	if got := runStageEventMessage(m); got != "runner_started" {

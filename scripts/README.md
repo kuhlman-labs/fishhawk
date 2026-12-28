@@ -2335,7 +2335,8 @@ under critical memory pressure (E85.11 / #4330).
 
 - **Audit-only.** The ops monitor runs with no notify issue, because this
   repository is public and a notification comment names pids and run ids.
-  A failing probe is an `ops_probe_failed` row on `GET /v0/audit`; see
+  A failing probe is an `ops_probe_failed` row on `GET /v0/audit` (a token
+  needs `read:audit`); see
   `docs/OPERATING_MODEL.md` § 3 for the condition-to-action table.
 - **Opting out.** `FISHHAWK_DEV_OPS_MONITOR=0` drops both ops-monitor flags.
 - **Dry check.** `bin/fishhawkd ops-probe` is the same sweep, run once, and it

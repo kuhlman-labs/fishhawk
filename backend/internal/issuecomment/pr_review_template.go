@@ -1,12 +1,12 @@
 package issuecomment
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
-	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -21,95 +21,39 @@ import (
 // dedicated test asserting it can never be "APPROVE" or "REQUEST_CHANGES".
 const PRReviewEventComment = "COMMENT"
 
-// RenderPRReviewBody renders ONE reviewer's implement_reviewed verdict as the
-// body of an advisory COMMENT-type PR review (E42.2 / #1785). It decodes the
-// entry's planreview.ImplementReviewedPayload and renders: a heading naming
-// the reviewer's role (reviewerRole: "PR Reviewer" for a standard reviewer, the
-// declared persona's role otherwise, E89.33 / #4669), a header line naming the
-// verdict token (with a severity-bucketed concern-count suffix), a
-// severity-bucketed concern list reusing the anchor's
-// `- **<severity>** (<category>): <note>` shape, the free_form block, a
-// concern-resolutions arc when the reviewer judged prior concerns (a
-// post-fixup re-review round), and an attribution line naming the reviewer
-// model plus a link back to the run. Pure (no I/O).
-//
-// Returns "" when the entry is nil, carries no payload, does not decode, or
-// carries no verdict — the caller then posts nothing.
+// RenderPRReviewBody projects a recorded implement verdict as an advisory
+// COMMENT review. An undecodable or verdictless row produces no post.
 func RenderPRReviewBody(entry *audit.Entry, runRow *run.Run, externalURL string) string {
-	if entry == nil || len(entry.Payload) == 0 {
+	if entry == nil {
 		return ""
 	}
-	var p planreview.ImplementReviewedPayload
-	if err := json.Unmarshal(entry.Payload, &p); err != nil {
+	review, ok := decodeAnchorVerdict("implement", entry.Payload)
+	if !ok || !review.hasVerdict {
 		return ""
 	}
-	if p.Verdict == "" {
-		// A payload with no verdict is degenerate — nothing meaningful to post.
-		return ""
-	}
-
-	// Reuse the anchor's concern shape + severity ordering so the PR review
-	// reads identically to the issue anchor's per-reviewer <details>.
-	concerns := make([]anchorReviewConcern, 0, len(p.Concerns))
-	for _, c := range p.Concerns {
-		concerns = append(concerns, anchorReviewConcern{
-			severity: string(c.Severity),
-			category: c.Category,
-			note:     c.Note,
-			evidence: c.NewEvidence,
-		})
-	}
-
+	v := review.summary
 	var b strings.Builder
-	fmt.Fprintf(&b, "### 🤖 %s — agent implement review\n\n", reviewerRole("implement", p.Persona))
+	fmt.Fprintf(&b, "### 🤖 %s — agent implement review\n\n", v.role)
+	fmt.Fprintf(&b, "**Verdict:** `%s`%s\n", v.verdict, v.severityCountSuffix())
 
-	header := fmt.Sprintf("**Verdict:** `%s`", p.Verdict)
-	if suffix := severityCountSuffix(concerns); suffix != "" {
-		header += " " + suffix
-	}
-	b.WriteString(header + "\n")
-
-	if len(concerns) > 0 {
-		b.WriteString("\n")
-		for _, c := range concerns {
-			sev := c.severity
-			if sev == "" {
-				sev = "concern"
-			}
-			cat := c.category
-			if cat == "" {
-				cat = "general"
-			}
-			fmt.Fprintf(&b, "- **%s** (%s): %s\n", sev, cat, c.note)
-			writeConcernEvidence(&b, c.evidence)
-		}
-	}
-
-	if strings.TrimSpace(p.FreeForm) != "" {
-		fmt.Fprintf(&b, "\n%s\n", strings.TrimRight(p.FreeForm, "\n"))
-	}
-
-	// Concern-resolutions arc: the reviewer's delta verdicts on prior concerns
-	// threaded into a re-review prompt (a post-fixup round). Rendered only when
-	// present so a first review carries no arc.
-	if len(p.ConcernResolutions) > 0 {
+	if len(review.resolutions) > 0 {
 		b.WriteString("\n**Prior concerns**\n\n")
-		for _, r := range p.ConcernResolutions {
-			res := r.Resolution
-			if res == "" {
-				res = "unknown"
+		for _, r := range review.resolutions {
+			id := shortConcernID(r.ID)
+			if id == "" {
+				id = "concern"
 			}
-			line := fmt.Sprintf("- `%s` → **%s**", shortConcernID(r.ID), res)
-			if strings.TrimSpace(r.Note) != "" {
-				line += ": " + oneLine(r.Note)
+			outcome := r.Resolution
+			switch outcome {
+			case "confirmed", "reopened", "superseded":
+			default:
+				outcome = "unknown"
 			}
-			b.WriteString(line + "\n")
+			fmt.Fprintf(&b, "- `%s` → **%s**\n", id, outcome)
 		}
 	}
 
-	// Attribution line: reviewer model + a link back to the run, so the PR
-	// review makes clear which reviewer (and which run) produced the verdict.
-	model := p.ReviewerModel
+	model := v.reviewerModel
 	if model == "" {
 		model = "agent reviewer"
 	}
@@ -126,15 +70,11 @@ func RenderPRReviewBody(entry *audit.Entry, runRow *run.Run, externalURL string)
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// shortConcernID renders a concern's UUID compactly for the resolutions arc —
-// the first segment of a hyphenated UUID, or the whole id when it carries no
-// hyphen (or is empty, rendered as "concern").
+// shortConcernID returns only a canonical UUID prefix, never raw input.
 func shortConcernID(id string) string {
-	if id == "" {
-		return "concern"
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return ""
 	}
-	if i := strings.IndexByte(id, '-'); i > 0 {
-		return id[:i]
-	}
-	return id
+	return shortID(parsed)
 }
