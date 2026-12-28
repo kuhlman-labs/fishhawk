@@ -155,7 +155,7 @@ func TestHistoryChain(t *testing.T) {
 		"wrong-account", "nil-row-account", "nil-row", "run-row", "wrong-head-sequence", "wrong-head-hash",
 		"non-nil-genesis-prev", "nil-interior-prev", "broken-link", "missing-middle", "missing-tail", "empty",
 		"nonpositive-sequence", "negative-sequence", "duplicate-sequence", "decreasing-sequence",
-		"altered-unrelated-payload", "invalid-json", "altered-actor", "altered-actor-kind", "altered-stage",
+		"duplicate-key", "trailing-value", "altered-unrelated-payload", "invalid-json", "altered-actor", "altered-actor-kind", "altered-stage",
 		"altered-time", "altered-category", "altered-genesis", "altered-head",
 		"ambiguous-suffix", "disconnected-suffix", "foreign-suffix", "nil-suffix",
 	} {
@@ -204,6 +204,12 @@ func TestHistoryChain(t *testing.T) {
 				entries[1].Sequence = entries[0].Sequence
 			case "decreasing-sequence":
 				entries[1].Sequence = entries[0].Sequence - 1
+			case "duplicate-key":
+				entries[1].Payload = json.RawMessage(`{"items":[{"id":2}]}`)
+				rebuild(1)
+				entries[1].Payload = json.RawMessage(`{"items":[{"id":1,"\u0069d":2}]}`)
+			case "trailing-value":
+				entries[1].Payload = append(entries[1].Payload, ` {}`...)
 			case "altered-unrelated-payload":
 				entries[1].Payload = json.RawMessage(`{"position":9007199254740992}`)
 			case "invalid-json":
@@ -288,10 +294,12 @@ func TestHistoryChain(t *testing.T) {
 		checkPrefix(t, got, head, rows[:3])
 	})
 
-	for _, name := range []string{"gapped-sequence", "proven-suffix", "immutable-copies", "offline-replay"} {
+	for _, name := range []string{"gapped-sequence", "proven-suffix", "changed-suffix", "immutable-copies", "offline-replay"} {
 		t.Run(name, func(t *testing.T) {
 			input := historyRows(t, account, at)
-			if name != "proven-suffix" {
+			if name == "changed-suffix" {
+				input[3].Payload = json.RawMessage(`{"changed":true}`)
+			} else if name != "proven-suffix" {
 				input = input[:3]
 			}
 			reader := &recordingHistoryReader{rows: input}

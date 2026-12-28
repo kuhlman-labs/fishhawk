@@ -223,6 +223,19 @@ func TestHistoryTenure(t *testing.T) {
 		f.gap(t, 25, SeatOrderUnknown)
 		f.gap(t, 35, SeatOfferUnproven)
 	})
+	t.Run("untimed-relinquish", func(t *testing.T) {
+		release := loss(ann)
+		release.untimed = true
+		f := historyFixture(t, seatClaim(ann), release, seatClaim(ben), loss(ben), seatClaim(cy))
+		f.gap(t, 25, SeatOrderUnknown)
+		f.gap(t, 35, SeatTransitionUnknown)
+		f.gap(t, 45, SeatVacant)
+		f.seated(t, 55, cy, 4)
+
+		// Ann's untimed release cannot clear a different holder.
+		f = historyFixture(t, seatClaim(cy), release, seatClaim(ben), loss(ben))
+		f.gap(t, 45, SeatTransitionUnknown)
+	})
 	t.Run("vacant-relinquish", func(t *testing.T) {
 		f := historyFixture(t, loss(ann), seatClaim(ben))
 		f.gap(t, 5, SeatVacant)
@@ -501,6 +514,111 @@ func TestHistoryOfferProof(t *testing.T) {
 			f := historyFixture(t, steps...)
 			f.seated(t, 10*(n+1)+5, ann, 0)
 			f.seated(t, 10*(n+2)+5, ben, n+1)
+		})
+	}
+}
+
+func TestHistoryNameOverlap(t *testing.T) {
+	f := historyFixture(t, seatClaim(ann))
+	other := f.in.Repository
+	other.RepoID = "48"
+	w := HistoryWindow{historyTime(20), historyTime(30)}
+	f.in.Names = append(f.in.Names, HistoryName{w, other, strings.ToUpper(seatRepo)})
+	got := f.expect(t, testAct(w.From.Add(-time.Nanosecond)), ann, 0, "")
+	if !got.Until.Equal(w.From) {
+		t.Errorf("tenure ends at %s, want %s", got.Until, w.From)
+	}
+	for _, at := range []time.Time{w.From, historyTime(25), w.Until.Add(-time.Nanosecond), w.Until} {
+		f.expect(t, testAct(at), "", -1, SeatBindingUnknown)
+	}
+}
+
+func TestHistoryContradictoryRows(t *testing.T) {
+	for _, change := range []seatStep{seatClaim(ben), accept(ann, ben, -1)} {
+		t.Run(change.kind, func(t *testing.T) {
+			f := historyFixture(t, seatClaim(ann), loss(ann), change.with("seat_precommit_at", historyTime(15).Format(time.RFC3339Nano)))
+			seq := f.rows[2].Sequence
+			o := f.in.Observations[seq]
+			o.SeenAt = historyTime(16)
+			f.in.Observations[seq] = o
+			f.gap(t, 18, SeatOrderUnknown)
+			f.gap(t, 35, SeatOrderUnknown)
+			if got := f.seated(t, 14, ann, 0); !got.Until.Equal(historyTime(15)) {
+				t.Fatalf("tenure crosses contradictory rows: %+v", got.HistoryWindow)
+			}
+		})
+	}
+	t.Run("assignment-before-loss", func(t *testing.T) {
+		f := historyFixture(t, seatClaim(ann), offer(ann, ben), accept(ann, ben, 1),
+			loss(ben).with("seat_precommit_at", historyTime(25).Format(time.RFC3339Nano)))
+		seq := f.rows[3].Sequence
+		o := f.in.Observations[seq]
+		o.SeenAt = historyTime(26)
+		f.in.Observations[seq] = o
+		f.gap(t, 28, SeatOrderUnknown)
+		f.gap(t, 45, SeatOrderUnknown)
+	})
+}
+
+func TestHistoryMarkOverlap(t *testing.T) {
+	f := historyFixture(t, seatClaim(ann))
+	f.in.Marks[0].Until = historyTime(40)
+	m := f.in.Marks[0]
+	m.From, m.Until, m.Status = historyTime(20), historyTime(30), MarkUnproven
+	f.in.Marks = append(f.in.Marks, m)
+	before := f.seated(t, 19, ann, 0)
+	if !before.From.Equal(historyTime(12).Add(time.Nanosecond)) || !before.Until.Equal(m.From) {
+		t.Errorf("window before overlap = %+v", before.HistoryWindow)
+	}
+	f.gap(t, 20, SeatMarkUnproven)
+	after := f.seated(t, 30, ann, 0)
+	if !after.From.Equal(m.Until) || !after.Until.Equal(historyTime(40)) {
+		t.Errorf("window after overlap = %+v", after.HistoryWindow)
+	}
+}
+
+func TestHistoryUntimedOtherRepository(t *testing.T) {
+	local, foreign := seatClaim(ann), seatClaim(ben).with("repo", "other/repo")
+	local.untimed, foreign.untimed = true, true
+	f := historyFixture(t, local, foreign, loss(ann), seatClaim(cy))
+	f.gap(t, 25, SeatOrderUnknown)
+	f.gap(t, 35, SeatVacant)
+	f.seated(t, 45, cy, 3)
+
+	// Isolate name applicability from the occupied-seat check.
+	f = historyFixture(t, foreign, loss(ann), seatClaim(cy))
+	f.seated(t, 35, cy, 2)
+}
+
+func TestHistoryNewOwnership(t *testing.T) {
+	f := historyFixture(t, seatClaim(ann), offer(ann, ben), loss(ann), seatClaim(cy))
+	f.in.Ownership.From = historyTime(25)
+	f.gap(t, 35, SeatVacant)
+	f.seated(t, 45, cy, 3)
+
+	f = historyFixture(t, loss(ann), seatClaim(ben))
+	f.in.Ownership.From = historyTime(5)
+	f.seated(t, 25, ben, 1)
+
+	f = historyFixture(t, seatClaim(ann), offer(ann, ben), accept(ann, ben, 1))
+	f.in.Ownership.From = historyTime(25)
+	f.gap(t, 35, SeatTransitionUnknown)
+
+	f = historyFixture(t, seatClaim(ann), seatClaim(ben))
+	f.in.Ownership.From = historyTime(15)
+	f.seated(t, 25, ben, 1)
+}
+
+func TestHistoryConflictingHolder(t *testing.T) {
+	for _, change := range []seatStep{seatClaim(ben), accept(cy, ben, -1), loss(ben)} {
+		t.Run(change.kind, func(t *testing.T) {
+			f := historyFixture(t, seatClaim(ann), change, loss(ben), seatClaim(ben), loss(ann), seatClaim(cy))
+			f.seated(t, 15, ann, 0)
+			for _, at := range []int{25, 35, 45} {
+				f.gap(t, at, SeatTransitionUnknown)
+			}
+			f.gap(t, 55, SeatVacant)
+			f.seated(t, 65, cy, 5)
 		})
 	}
 }

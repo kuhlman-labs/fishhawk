@@ -208,6 +208,7 @@ func (in HistoryEvidence) binding(name string, when bounds) (HistoryRepository, 
 // certification at the first gap in the authenticated timeline.
 func (in HistoryEvidence) nameWindow(when bounds) (HistoryWindow, bool) {
 	var window HistoryWindow
+	var conflict time.Time
 	for _, n := range in.Names {
 		if n.Repository != in.Repository || n.Name == "" || (!n.Until.IsZero() && !n.From.Before(n.Until)) {
 			continue
@@ -216,18 +217,32 @@ func (in HistoryEvidence) nameWindow(when bounds) (HistoryWindow, bool) {
 			if !n.covers(bounds{when.lo, when.lo}) {
 				continue
 			}
-			window = n.HistoryWindow
-			continue
-		}
-		if window.Until.IsZero() || n.From.Before(window.Until) {
+			window.From = n.From
+		} else if window.Until.IsZero() || n.From.Before(window.Until) {
 			window.Until = n.From
 			break
-		}
-		if !n.From.Equal(window.Until) {
+		} else if !n.From.Equal(window.Until) {
 			break
 		}
 		window.Until = n.Until
+		// A competing binding breaks continuity even between seat events.
+		for _, other := range in.Names {
+			if !n.Until.IsZero() && !other.From.Before(n.Until) {
+				break
+			}
+			if other.Repository == in.Repository || !strings.EqualFold(other.Name, n.Name) ||
+				(!other.Until.IsZero() && (!other.Until.After(when.lo) || !other.Until.After(n.From))) {
+				continue
+			}
+			start := other.From
+			if start.Before(n.From) {
+				start = n.From
+			}
+			conflict = earlierEnd(conflict, start)
+			break
+		}
 	}
+	window.Until = earlierEnd(window.Until, conflict)
 	return window, window.covers(when)
 }
 
@@ -274,9 +289,17 @@ func (e historyEvent) eligible(repo HistoryRepository, claim bool) bool {
 }
 
 func (in HistoryEvidence) clearance(t tenure, at bounds) (HistoryWindow, bool) {
-	var window HistoryWindow
+	var window, limits HistoryWindow
 	for _, mark := range in.Marks {
-		if mark.Repository != in.Repository || mark.Assignment != t.assignment.row || mark.outside(at) {
+		if mark.Repository != in.Repository || mark.Assignment != t.assignment.row {
+			continue
+		}
+		if mark.outside(at) {
+			if at.hi.Before(mark.From) {
+				limits.Until = earlierEnd(limits.Until, mark.From)
+			} else if mark.Until.After(limits.From) {
+				limits.From = mark.Until
+			}
 			continue
 		}
 		if !window.From.IsZero() || !mark.covers(at) {
@@ -299,7 +322,14 @@ func (in HistoryEvidence) clearance(t tenure, at bounds) (HistoryWindow, bool) {
 			return HistoryWindow{}, false
 		}
 	}
-	return window, !window.From.IsZero()
+	if window.From.IsZero() {
+		return HistoryWindow{}, false
+	}
+	if limits.From.After(window.From) {
+		window.From = limits.From
+	}
+	window.Until = earlierEnd(window.Until, limits.Until)
+	return window, true
 }
 
 func (in HistoryEvidence) prove(t tenure, at bounds, until time.Time) (HistorySeat, SeatGap) {
@@ -339,6 +369,7 @@ type succession struct {
 	pending    historyEvent
 	lastChange time.Time
 	orderLost  bool
+	priorEpoch bool
 }
 
 func (s *succession) install(t tenure, when bounds) {
@@ -390,17 +421,25 @@ func (s *succession) apply(in HistoryEvidence, kind string, e historyEvent, bind
 
 	gap := SeatGap("")
 	claim := kind == CategoryClaimed
+	conflict := outgoing != "" && (claim || (kind == CategoryAssigned && e.previous != outgoing) ||
+		(kind == CategoryRelinquished && e.subject != outgoing))
 	switch {
 	case e.when.lo.IsZero():
 		gap = SeatOrderUnknown
+		// A matching release ends structural occupancy in chain order,
+		// but without timing it cannot prove vacancy at any act.
+		if kind == CategoryRelinquished && outgoing != "" && e.subject == outgoing {
+			s.install(tenure{gap: gap}, e.when)
+			return
+		}
 	case !binding:
 		gap = SeatBindingUnknown
-	case e.subject == "":
+	case e.subject == "" || conflict:
 		gap = SeatTransitionUnknown
 	case kind == CategoryRelinquished:
 		// A definite vacancy can re-establish a starting point even if
 		// an earlier assignment was unreadable or lacked evidence.
-		if s.current.gap == SeatVacant || (outgoing != "" && outgoing != e.subject) {
+		if s.current.gap == SeatVacant && !s.priorEpoch {
 			gap = SeatTransitionUnknown
 		} else {
 			s.install(tenure{gap: SeatVacant}, e.when)
@@ -414,6 +453,12 @@ func (s *succession) apply(in HistoryEvidence, kind string, e historyEvent, bind
 		}
 	case kind == CategoryAssigned:
 		gap = s.handover(in, e)
+	}
+	if conflict {
+		// A conflicting subject cannot take the seat or vacate it.
+		s.current.gap = gap
+		s.install(s.current, e.when)
+		return
 	}
 	if gap == "" && !e.eligible(in.Repository, claim) {
 		gap = SeatIdentityUnproven
@@ -434,33 +479,69 @@ func (h *History) SeatAt(act HistoryAct, in HistoryEvidence) (HistorySeat, SeatG
 		return HistorySeat{}, SeatBindingUnknown
 	}
 	s := succession{current: tenure{gap: SeatVacant}}
+	var latestLower, until time.Time
+	var contradicted bool
 	for i := range h.entries {
 		r := &h.entries[i]
 		if !isCategory(r.Category) {
 			continue
 		}
 		e, name, sample := readHistoryEvent(r)
-		e.when = h.visibility(e.row, sample, in.Observations[r.Sequence])
-		bound := false
-		if !e.when.lo.IsZero() {
-			if in.Ownership.outside(e.when) {
+		obs := in.Observations[r.Sequence]
+		e.when = h.visibility(e.row, sample, obs)
+		if e.when.lo.IsZero() {
+			if !until.IsZero() {
 				continue
 			}
-			repo, known := in.binding(name, e.when)
-			if known && repo != in.Repository {
+			if !slices.ContainsFunc(in.Names, func(n HistoryName) bool {
+				return n.Repository == in.Repository && strings.EqualFold(n.Name, name)
+			}) {
+				s.current.gap = SeatOrderUnknown
+				s.orderLost = true
 				continue
 			}
-			bound = known && in.Ownership.covers(e.when)
-			if r.Category != CategoryHandoverOffered && r.Category != CategoryHandoverWithdrawn {
-				if at.hi.Before(e.when.lo) {
-					return in.prove(s.current, at, e.when.lo)
+			s.apply(in, r.Category, e, false)
+			continue
+		}
+		// A new epoch inherits no offer or proof, but its first
+		// observed relinquishment can establish vacancy.
+		if s.lastChange.IsZero() && obs.Coverage.Start.Snapshot.Before(in.Ownership.From) {
+			s.priorEpoch = true
+		}
+		if in.Ownership.outside(e.when) {
+			continue
+		}
+		repo, known := in.binding(name, e.when)
+		if known && repo != in.Repository {
+			continue
+		}
+		// Keep checking bounds past the first future change. A later
+		// observation can contradict any earlier lower bound.
+		reversed := e.when.hi.Before(latestLower)
+		if e.when.lo.After(latestLower) {
+			latestLower = e.when.lo
+		}
+		if reversed && !at.hi.Before(e.when.lo) {
+			contradicted = true
+		}
+		if r.Category != CategoryHandoverOffered && r.Category != CategoryHandoverWithdrawn {
+			if at.hi.Before(e.when.lo) {
+				if until.IsZero() || e.when.hi.Before(until) {
+					until = e.when.lo
 				}
-				if !at.lo.After(e.when.hi) {
-					return HistorySeat{}, SeatOrderUnknown
-				}
+			} else if until.IsZero() && !at.lo.After(e.when.hi) {
+				return HistorySeat{}, SeatOrderUnknown
 			}
 		}
-		s.apply(in, r.Category, e, bound)
+		if until.IsZero() {
+			s.apply(in, r.Category, e, known && in.Ownership.covers(e.when))
+			if !reversed && r.Category == CategoryRelinquished && s.current.gap == SeatVacant {
+				contradicted = false
+			}
+		}
 	}
-	return in.prove(s.current, at, time.Time{})
+	if contradicted {
+		return HistorySeat{}, SeatOrderUnknown
+	}
+	return in.prove(s.current, at, until)
 }

@@ -3,6 +3,7 @@ package captain
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"regexp"
 	"time"
@@ -122,6 +123,11 @@ func verifyPrefix(head HistoryHead, rows []*audit.Entry) (*History, error) {
 		e.ActorKind = historyCopy(e.ActorKind)
 		e.ActorSubject = historyCopy(e.ActorSubject)
 		e.Payload = bytes.Clone(e.Payload)
+		// Hashing normalizes JSON. Require one value with unique names
+		// throughout the same bytes we retain for replay.
+		if !jsontext.Value(e.Payload).IsValid() {
+			return nil, ErrHistoryChain
+		}
 		hash, err := audit.ComputeEntryHash(audit.HashInputs{
 			RunID: e.RunID, StageID: e.StageID, Timestamp: e.Timestamp,
 			Category: e.Category, ActorKind: e.ActorKind, ActorSubject: e.ActorSubject,
