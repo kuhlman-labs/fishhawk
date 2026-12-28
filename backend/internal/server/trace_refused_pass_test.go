@@ -144,10 +144,8 @@ func TestShipTrace_RefusedFixup_EveryArm(t *testing.T) {
 	}
 }
 
-// TestShipTrace_GoodFixup_Answers lists every state a fix-up that no rule
-// refuses is answered with. The runner's fixupPushCleared and its
-// TestRun_Fixup_PushFollowsUploadAnswers rely on it: running whenever the
-// bundle's diff holds a file, and only then.
+// TestShipTrace_GoodFixup_Answers: a fix-up that no rule refuses is answered
+// running, whatever its diff holds. The runner pushes on no other answer.
 func TestShipTrace_GoodFixup_Answers(t *testing.T) {
 	changed, empty := modifiedFiles("backend/main.go"), modifiedFiles()
 	for _, tc := range []struct {
@@ -155,20 +153,20 @@ func TestShipTrace_GoodFixup_Answers(t *testing.T) {
 		files    []map[string]string
 		from     run.StageState
 		approval bool
-		want     run.StageState
 	}{
 		// An ordinary run's diff is the whole change, a parent's only what the
-		// pass added to the consolidated branch; both hold a file here.
-		{"changes", changed, run.StageStateRunning, false, run.StageStateRunning},
-		{"changes, stage dispatched", changed, run.StageStateDispatched, false, run.StageStateRunning},
-		{"changes, stage pending", changed, run.StageStatePending, false, run.StageStateRunning},
-		{"changes, stage with its own approval", changed, run.StageStateRunning, true, run.StageStateRunning},
-		// Only a parent's pass that changed nothing has an empty diff.
-		{"parent, no changes", empty, run.StageStateRunning, false, run.StageStateSucceeded},
-		{"parent, no changes, own approval", empty, run.StageStateRunning, true, run.StageStateAwaitingApproval},
-		// A runner without --check-base-ref sends no diff.
-		{"no diff captured", nil, run.StageStateRunning, false, run.StageStateSucceeded},
-		{"no diff captured, own approval", nil, run.StageStateRunning, true, run.StageStateAwaitingApproval},
+		// pass added to the consolidated branch.
+		{"changes", changed, run.StageStateRunning, false},
+		{"changes, stage dispatched", changed, run.StageStateDispatched, false},
+		{"changes, stage pending", changed, run.StageStatePending, false},
+		{"changes, stage with its own approval", changed, run.StageStateRunning, true},
+		// A parent's pass without changes, or an ordinary one that took the
+		// whole change back.
+		{"empty diff", empty, run.StageStateRunning, false},
+		{"empty diff, own approval", empty, run.StageStateRunning, true},
+		// A runner without --check-base-ref, or one whose capture failed.
+		{"no diff captured", nil, run.StageStateRunning, false},
+		{"no diff captured, own approval", nil, run.StageStateRunning, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newFixupPassEnv(t, testWorkflowSpec)
@@ -177,8 +175,8 @@ func TestShipTrace_GoodFixup_Answers(t *testing.T) {
 			e.rr.mu.Unlock()
 			body := fixupPassBundle(t, tc.files)
 			for _, variant := range []string{"raw", "redacted", "redacted"} {
-				if resp := e.ship(t, variant, body); resp.StageState != string(tc.want) || resp.StageFailureKind != "" {
-					t.Errorf("%s: 202 stage_state/stage_failure_kind = %q/%q, want %s without a kind", variant, resp.StageState, resp.StageFailureKind, tc.want)
+				if resp := e.ship(t, variant, body); resp.StageState != string(run.StageStateRunning) || resp.StageFailureKind != "" {
+					t.Errorf("%s: 202 stage_state/stage_failure_kind = %q/%q, want running without a kind", variant, resp.StageState, resp.StageFailureKind)
 				}
 			}
 		})

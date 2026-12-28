@@ -1106,7 +1106,7 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	// The fix-up re-dispatch push (#794) is gated identically: a fix-up stamps
 	// push_fixup (not push_and_open_pr / push_to_shared_branch) and commits onto
 	// the EXISTING PR branch after the trace ships. fixupPushGated mirrors
-	// pushAndOpenPRGated — leave the fix-up stage in `running` and let the
+	// childPushGated — leave the fix-up stage in `running` and let the
 	// /pull-request "fixup_pushed"/"failed" report drive the terminal
 	// transition, so a fix-up commit/push/compile-gate failure lands the stage
 	// `failed` (firing #788 fix-up recovery) instead of reaching terminal
@@ -1253,7 +1253,7 @@ func (*Server) pushAndOpenPRGated(bundleBytes []byte) bool {
 // is set (the runner is a decomposed child that will commit + push onto its
 // slice branch after the trace ships, without opening its own PR).
 //
-// Unlike pushAndOpenPRGated and fixupPushGated there is NO non-empty-diff
+// Unlike pushAndOpenPRGated there is NO non-empty-diff
 // precondition (#4079): every child arm after the trace upload sends a
 // /pull-request report — "pushed"; "failed" via reportPullRequestFailure on a
 // commit/push failure; and the no-changes failed-C report (#1036) — so the
@@ -1276,38 +1276,18 @@ func (*Server) childPushGated(bundleBytes []byte) bool {
 
 // fixupPushGated reports whether a fix-up re-dispatch implement-stage trace
 // upload should DEFER its terminal transition to the /pull-request upload
-// (#794). It mirrors pushAndOpenPRGated/childPushGated for the fix-up case.
-// True only when BOTH hold:
-//
-//   - the bundle manifest's push_fixup flag is set (the runner is a fix-up
-//     re-dispatch that will commit onto the EXISTING PR branch after the trace
-//     ships, updating the open PR rather than opening a new one), and
-//   - the bundle carries a non-empty git_diff (a commit + push will actually
-//     follow, so a /pull-request "fixup_pushed"/"failed" report is guaranteed).
-//
-// A false flag — every non-fix-up stage and every older bundle — returns false
-// so the prior trace-driven transition is byte-identical. Only a READABLE
-// manifest plus a genuine ErrNoDiffEvent (an absent git_diff) or an empty
-// diff is the no-changes path: the fix-up made no edits, so the runner pushes
-// nothing and never POSTs to /pull-request; gating it would hang the stage in
-// running, so it returns false and the caller advances the stage as before
-// (matching the push_and_open_pr empty-diff case; a decomposed child's
-// childPushGated deliberately has no such carve-out, #4079). An unreadable
-// bundle (#5535) fails closed and HOLDS the stage, exactly like
-// pushAndOpenPRGated.
+// (#794). True exactly when the manifest's push_fixup flag is set. Like
+// childPushGated it asks for no diff (#4079): every fix-up arm after the upload
+// reports (fixup_pushed, fixup_no_changes or failed), and an empty or absent
+// git_diff does not mean that nothing will be committed: a pass that takes the
+// whole change back has an empty diff too. An unreadable bundle (#5535) fails
+// closed and HOLDS the stage, exactly like pushAndOpenPRGated.
 func (*Server) fixupPushGated(bundleBytes []byte) bool {
 	manifest, err := bundle.ExtractManifest(bundleBytes)
 	if err != nil {
 		return bundleDiffUnreadable(err)
 	}
-	if !manifest.PushFixup {
-		return false
-	}
-	diff, err := bundle.ExtractDiff(bundleBytes)
-	if err != nil {
-		return bundleDiffUnreadable(err)
-	}
-	return len(diff.ChangedFiles) > 0
+	return manifest.PushFixup
 }
 
 // notifyPlanReady fires the plan-ready comment-back hook after a

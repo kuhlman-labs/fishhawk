@@ -3816,9 +3816,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// or writeTraceAccepted's best-effort GetStage miss) reports
 		// nothing, so it never clears an earlier answer.
 		var traceStageState, traceFailureKind string
-		// fixupCleared: every upload was answered with a state that lets a
-		// fix-up be pushed.
-		fixupCleared := true
+		// fixupNotCleared says why a fix-up must not be pushed. Its push lands on
+		// a branch that is already under review, so only a known good answer to
+		// every upload lets it through: the stage is running, held for the push.
+		fixupNotCleared := ""
 		for _, v := range []traceVariant{
 			{name: "raw", bytes: rawBundle},
 			{name: "redacted", bytes: redactedBundle},
@@ -3828,7 +3829,14 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				(traceStageState != traceStageStateFailed || shipRes.StageFailureKind == traceFailureKindRejected) {
 				traceStageState, traceFailureKind = shipRes.StageState, shipRes.StageFailureKind
 			}
-			fixupCleared = fixupCleared && shipRes != nil && fixupPushCleared(shipRes.StageState, cfg.checkBaseRef)
+			if err == nil && shipRes != nil {
+				switch {
+				case shipRes.StageFailureKind == traceFailureKindRejected:
+					fixupNotCleared = "the backend refused this fix-up's trace (" + traceFailureKindRejected + ")"
+				case shipRes.StageState != traceStageStateRunning && fixupNotCleared == "":
+					fixupNotCleared = fmt.Sprintf("the backend answered this fix-up's %s trace upload with stage state %q instead of running", v.name, shipRes.StageState)
+				}
+			}
 			if err != nil {
 				// The pass's own failure, before the upload's C is stamped over
 				// an OK result: the held report below keeps it.
@@ -4211,11 +4219,8 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// standalone no-changes arm can report a held stage instead of
 			// returning nil over it.
 			prCheckpoint.traceHeldForPush = heldForPush
-			if willPushFixup && !fixupCleared {
-				prCheckpoint.pushNotCleared = fmt.Sprintf("the backend answered a trace upload of this fix-up with stage state %q", traceStageState)
-				if traceFailureKind == traceFailureKindRejected {
-					prCheckpoint.pushNotCleared = "the backend refused this fix-up's trace (" + traceFailureKind + ")"
-				}
+			if willPushFixup {
+				prCheckpoint.pushNotCleared = fixupNotCleared
 			}
 			// Preserve the one-shot child snapshot through commit and report.
 			if cfg.handoff == nil {
@@ -4409,10 +4414,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				// failPullRequestStage → maybeRecoverFixupFailure (#788) then
 				// restores the run to its pre-fix-up review gate. Best-effort —
 				// the failure exit stands regardless of whether the report lands.
-				// Not for a fix-up the backend already settled: its stage is back
-				// at the gate, and a second failure would count against that.
-				settled := errors.Is(err, gitops.ErrPushNotCleared) && traceStageState != "" && !heldForPush
-				if (willOpenPR || willPushChild || willPushFixup) && !settled {
+				// Not for a refused fix-up: the backend has recorded that failure
+				// and put the stage back at its gate.
+				refusedFixup := willPushFixup && traceFailureKind == traceFailureKindRejected
+				if (willOpenPR || willPushChild || willPushFixup) && !refusedFixup {
 					// Best-effort here: this path already returns exitFailure, so the
 					// detached reaper backstop engages regardless of whether the report
 					// landed. The report error is logged inside reportPullRequestFailure.
@@ -6024,21 +6029,6 @@ func runVerifyGate(ctx context.Context, cfg config, _ io.Writer) (agent.Event, e
 // the second in-place attempt would fail identically, so the loop breaks after
 // the first.
 const maxFixInvokeInfraRetries = 2
-
-// fixupPushCleared reports whether a trace 202's stage_state lets a fix-up be
-// pushed. A fix-up's push lands on a branch that is already under review, so
-// only a known good answer counts. The backend holds the stage running while the
-// push of a non-empty diff is due. Without --check-base-ref the bundle carries
-// no diff to hold it for, and the stage has moved on by then.
-func fixupPushCleared(stageState, checkBaseRef string) bool {
-	switch stageState {
-	case traceStageStateRunning:
-		return true
-	case "succeeded", "awaiting_approval":
-		return checkBaseRef == ""
-	}
-	return false
-}
 
 // pushFailureCategory maps a failed implement push to its MVP_SPEC §6 failure
 // category. It is the extracted form of the classification chain the push call
@@ -12784,6 +12774,13 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 			// left its work stranded. Fail CLOSED (category C, retryable) when
 			// the pre-push snapshot was unavailable — without a baseline the
 			// runner cannot prove the work landed.
+			// A commit the agent made itself is work too: a pass that may not be
+			// pushed keeps it instead of reporting no changes.
+			if pushNotCleared != "" {
+				if clause := pinStrandedFixupCommit(ctx, cfg, logSink, repoDir, cfg.fixupCheckoutTipSHA); clause != "" {
+					return fmt.Errorf("%w: %s%s", gitops.ErrPushNotCleared, pushNotCleared, clause)
+				}
+			}
 			if fixupSnapshotErr != nil {
 				return fmt.Errorf("%w: fix-up pre-push snapshot unavailable, cannot prove work landed: %v",
 					gitops.ErrVerifyInfraFailure, fixupSnapshotErr)
