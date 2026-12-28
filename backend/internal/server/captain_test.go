@@ -280,6 +280,8 @@ func TestCaptain_RequestValidation(t *testing.T) {
 		wantCode                   string
 	}{
 		{"anonymous verb", http.MethodPost, "/v0/captain/claim", `{"repo":"a/b"}`, nil, 401, "authentication_required"},
+		{"anonymous offer", http.MethodPost, "/v0/captain/offer", `{"repo":"a/b","successor":"github:bob"}`, nil, 401, "authentication_required"},
+		{"anonymous accept", http.MethodPost, "/v0/captain/accept", `{"repo":"a/b"}`, nil, 401, "authentication_required"},
 		{"anonymous read", http.MethodGet, "/v0/captain?repo=a/b", "", nil, 401, "authentication_required"},
 		{"verb without write:approvals", http.MethodPost, "/v0/captain/claim", `{"repo":"a/b"}`, readOnly, 403, "insufficient_scope"},
 		{"read missing repo", http.MethodGet, "/v0/captain", "", human, 400, "validation_failed"},
@@ -288,6 +290,24 @@ func TestCaptain_RequestValidation(t *testing.T) {
 		{"missing repo", http.MethodPost, "/v0/captain/claim", `{}`, human, 400, "validation_failed"},
 		{"successor on claim", http.MethodPost, "/v0/captain/claim", `{"repo":"a/b","successor":"github:bob"}`, human, 400, "validation_failed"},
 		{"successor on accept", http.MethodPost, "/v0/captain/accept", `{"repo":"a/b","successor":"github:bob"}`, human, 400, "validation_failed"},
+	}
+	for _, verb := range []string{"claim", "offer", "accept"} {
+		for key, value := range map[string]string{
+			"verified_forge_identity": `{"provider":"github","host":"github.com","user_id":"71"}`,
+			"seat_precommit_at":       `"2026-12-01T00:00:00Z"`,
+		} {
+			t.Run(verb+"/"+key, func(t *testing.T) {
+				body := `{"repo":"a/b",`
+				if verb == "offer" {
+					body += `"successor":"github:bob",`
+				}
+				body += fmt.Sprintf(`%q:%s}`, key, value)
+				w := serveCaptain(t, s, http.MethodPost, "/v0/captain/"+verb, body, human)
+				if w.Code != 400 || captainErrCode(t, w) != "validation_failed" {
+					t.Fatalf("forged %s: %d %s", key, w.Code, w.Body)
+				}
+			})
+		}
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

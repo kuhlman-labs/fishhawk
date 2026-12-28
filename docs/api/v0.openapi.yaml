@@ -15909,6 +15909,20 @@ components:
             also carries `brief_hash` + `brief_from_sequence` +
             `brief_to_sequence`, or `brief_unavailable` +
             `brief_unavailable_reason` (E76.4 / #3767).
+            POST `event.payload` and GET `history[].payload` expose two optional
+            response-only fields covered by the entry hash. Older entries may
+            lack both. `seat_precommit_at` is a canonical UTC RFC3339Nano
+            string sampled before encoding all five event kinds, even without
+            identity. Subtracting known clock error gives only a lower bound
+            on commit. Visibility and ordering require independent evidence.
+            `verified_forge_identity` is an object for the acting `subject`
+            with `provider` (`github` or `gitlab`), canonical `host` including
+            any explicit port, and `user_id` as a canonical positive int64
+            decimal string. The account-bound cookie sign-in observation
+            can be slightly older than seven days. `captain_claimed` can show
+            the claimant, `captain_handover_offered` the incumbent and
+            `captain_assigned` the accepting successor. Withdrawal and
+            relinquishment carry timing only. Neither field grants authority.
 
     CaptainResponse:
       type: object
@@ -26127,7 +26141,7 @@ paths:
   /v0/captain:
     get:
       operationId: getCaptain
-      summary: The captain record for one repository
+      summary: Get the current captain and recent seat history for a repository
       description: |
         E76.2 / #3765 (ADR-083 #3751 rules 2-5). The current captain, any
         pending handover offer, the last captain to leave the seat, and the
@@ -26137,6 +26151,11 @@ paths:
         table. Retrieval never writes. `claim_verified` is rendered separately
         from `identity_verified`. Nothing here is read by approval quorum or
         eligibility. Long-form contract: `backend/internal/captain/README.md`.
+
+        `history[].payload` can include the same response-only
+        `seat_precommit_at` and `verified_forge_identity` fields as POST
+        `event.payload`. See `CaptainHistoryItem` for their encodings and
+        applicability. Neither field affects the live record.
 
         **Unconfirmed delegation (E76.5 / #3768).** When the
         delegation-confirmation store is wired the body (and every verb's 200
@@ -26200,6 +26219,10 @@ paths:
         brief is composed outside the captain lock, so the hash describes what
         was composed at (or just before) the offer's own sequence.
 
+        The response's `event.payload` includes `seat_precommit_at` and
+        may include the offering captain's `verified_forge_identity`.
+        Both are response-only. See `CaptainHistoryItem`.
+
         Appends exactly one global-chain entry inside ONE advisory-locked
         transaction (read -> derive -> validate -> append); a refusal appends
         nothing. **Auth.** The existing `write:approvals` scope; agent and
@@ -26257,6 +26280,9 @@ paths:
         The captain who made the pending offer withdraws it. `captain_not_offerer`
         is the ONE withdraw-authorization check.
 
+        Of the two optional seat evidence fields, `event.payload` includes
+        only the response-only `seat_precommit_at`. See `CaptainHistoryItem`.
+
         Appends exactly one global-chain entry inside ONE advisory-locked
         transaction (read -> derive -> validate -> append); a refusal appends
         nothing. **Auth.** The existing `write:approvals` scope; agent and
@@ -26313,6 +26339,10 @@ paths:
         The named successor accepts and becomes captain; the entry records
         `offer_entry_hash` and `previous_captain`.
 
+        The response's `event.payload` includes `seat_precommit_at` and
+        may include the accepting successor's `verified_forge_identity`.
+        Both are response-only. See `CaptainHistoryItem`.
+
         Appends exactly one global-chain entry inside ONE advisory-locked
         transaction (read -> derive -> validate -> append); a refusal appends
         nothing. **Auth.** The existing `write:approvals` scope; agent and
@@ -26368,6 +26398,9 @@ paths:
       description: |
         The sitting captain vacates the seat; the record then reports
         `last_captain`.
+
+        Of the two optional seat evidence fields, `event.payload` includes
+        only the response-only `seat_precommit_at`. See `CaptainHistoryItem`.
 
         Appends exactly one global-chain entry inside ONE advisory-locked
         transaction (read -> derive -> validate -> append); a refusal appends
@@ -26432,6 +26465,10 @@ paths:
         `previous_captain` (when one exists — including after a relinquish) and
         `page_pending: true` (the recorded obligation to page, delivered by
         E77.6 #3740 / E60.3 #2292).
+
+        The response's `event.payload` includes `seat_precommit_at` and
+        may include the claimant's `verified_forge_identity`.
+        Both are response-only. See `CaptainHistoryItem`.
 
         Appends exactly one global-chain entry inside ONE advisory-locked
         transaction (read -> derive -> validate -> append); a refusal appends

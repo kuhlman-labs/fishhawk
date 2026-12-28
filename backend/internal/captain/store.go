@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 )
 
@@ -56,6 +58,9 @@ type ApplyParams struct {
 	Actor     string
 	ActorKind audit.ActorKind
 	Timestamp time.Time
+	// VerifiedForgeUser is the acting cookie's observation for AccountID.
+	// Its absence never changes the live decision.
+	VerifiedForgeUser identity.ForgeUser
 }
 
 // Applied is the outcome of a successful Apply: the event recorded, the
@@ -154,6 +159,21 @@ func (s *Store) Read(ctx context.Context, accountID *uuid.UUID, repo string) (*S
 	return &Snapshot{State: Derive(repo, entries), Entries: entries}, nil
 }
 
+func (ev *Event) bindSeatEvidence(p ApplyParams) {
+	// Discard any evidence supplied by decide. An offer records its
+	// author, while assignment records the accepting successor.
+	ev.verifiedForgeIdentity = nil
+	ev.seatPrecommitAt = ""
+	user := p.VerifiedForgeUser
+	if p.AccountID != nil && *p.AccountID != uuid.Nil && p.ActorKind == audit.ActorUser &&
+		p.Actor == ev.Subject && user.Subject == ev.Subject && user.Valid() &&
+		(ev.Kind == CategoryClaimed || ev.Kind == CategoryHandoverOffered || ev.Kind == CategoryAssigned) {
+		ev.verifiedForgeIdentity = &forgeIdentityPayload{
+			Provider: user.Provider, Host: user.Host, UserID: strconv.FormatInt(user.UserID, 10),
+		}
+	}
+}
+
 // Apply runs one verb atomically: inside ONE WithTenant transaction it
 // (a) takes the repository's captain advisory lock, (b) reads the
 // repository's captain entries, (c) derives State, (d) calls decide — the
@@ -194,6 +214,9 @@ func (s *Store) Apply(ctx context.Context, p ApplyParams, decide func(State) (Ev
 		if ev.Repo != p.Repo {
 			return fmt.Errorf("%w: event %q, applied %q", ErrEventRepoMismatch, ev.Repo, p.Repo)
 		}
+		ev.bindSeatEvidence(p)
+		// Overwrite on every verb. This is a lower-bound sample only.
+		ev.seatPrecommitAt = time.Now().UTC().Format(time.RFC3339Nano)
 		body, err := ev.Payload()
 		if err != nil {
 			return err
