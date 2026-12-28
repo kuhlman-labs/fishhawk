@@ -841,6 +841,7 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 				t.Fatalf("issue B's signing key: %v", err)
 			}
 			if releaser == "human" {
+				withRepoRule(f.s, trivialSpec)
 				if _, err := f.pool.Exec(context.Background(), `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec)
 					VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'succeeded', 'local', $3)`, uuid.New(), watchAllStopE2ERepo, trivialSpec); err != nil {
 					t.Fatalf("seed spec run: %v", err)

@@ -786,7 +786,7 @@ func TestAllStopRelease_ForbiddenOwnerGatedOnRepoVisibility(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newAllStopPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
 			f.seedAccount(t, acct)
-			f.seedRunIn(t, allStopVerbRepo, &acct, captainApprovalSpec([2]string{"admin", ""}))
+			f.seedRuleIn(t, allStopVerbRepo, &acct, captainApprovalSpec([2]string{"admin", ""}))
 			s, fake := f.srv, f.store
 			vis := newFakeRepoVisibility(map[string]bool{allStopVerbRepo: tc.allowed})
 			vis.err = tc.err

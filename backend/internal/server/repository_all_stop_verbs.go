@@ -453,10 +453,10 @@ type allStopAuthority struct {
 	// PredicateUnverified authority, or a sitting captain seated by a trivial
 	// claim (claim_verified false).
 	unverifiedTrivial bool
-	// viaForeignRun is set on a PredicateUnverified authority whose trivial
-	// predicate was derived from a run in ANOTHER partition than the
-	// caller's (the provenance of the authority, not the existence of an own
-	// run or campaign): such a claim does not count (V3).
+	// viaForeignRun is set on a PredicateUnverified authority whose caller is
+	// linked to the repository only through a run in ANOTHER partition (the
+	// newest visible run's, not the existence of an own run or campaign):
+	// such a claim does not count (V3).
 	viaForeignRun bool
 	// predicateBasis is the strictest gate predicate's basis string.
 	predicateBasis string
@@ -466,19 +466,9 @@ type allStopAuthority struct {
 // release answers 503, never 403 (operator ruling V3).
 var errAllStopCaptainUnavailable = errors.New("all stop: the captain basis could not be read")
 
-// allStopPredicateReadFailed is the set of classifyRepoPredicate bases that
-// mean the predicate could not be READ (a transient failure), as opposed to
-// one that was read and grants nothing: a release answers these 503
-// repository_all_stop_unavailable (retry), never 403 (V3). Every other
-// undeterminable basis stays 403.
-var allStopPredicateReadFailed = map[string]bool{
-	"undeterminable:list_runs_failed":     true,
-	"undeterminable:identity_unavailable": true,
-}
-
 // errAllStopNewestRunMoved reports that the repository's newest visible run
-// changed across the classification, so the run the trivial predicate was
-// derived from is not pinned; the release treats it as foreign (fail closed).
+// changed across the classification, so the run that links the caller to the
+// repository is not pinned; the release treats it as foreign (fail closed).
 var errAllStopNewestRunMoved = errors.New("the repository's newest run changed during the predicate read")
 
 // allStopNewestRunFilter is the newest-run read classifyRepoPredicate makes
@@ -492,28 +482,27 @@ func allStopNewestRunFilter(ctx context.Context, repo string) run.ListRunsFilter
 
 // allStopClassifyPredicate classifies through classifyRepoPredicate itself:
 // the ONE ADR-083 rule-4 classification, no copy, so any tightening of the
-// claim path applies to the release (operator ruling 1332dc8e; the shared
-// helper inside captain.go was out of this pass's scope). For a TRIVIAL
-// outcome it also reports the partition of the run the classification was
-// derived from. That run is pinned by bracketing: the newest run is read with
-// the same filter immediately before and after the classification, and the
-// classification counts as derived from it only when both reads name the
-// same run (runs are appended, so a run created in between shows in the
-// second read). A changed newest run, or an unparseable account id, is
-// derivingErr, which the release treats as foreign. A failed bracketing read
-// is undeterminable:list_runs_failed (a 503, as the classification's own
-// read failure is). Non-trivial outcomes carry no provenance: the release
-// does not use it for them.
-func (s *Server) allStopClassifyPredicate(ctx context.Context, repo, subject string) (outcome captain.PredicateOutcome, basis string, deriving *uuid.UUID, derivingErr error) {
+// claim path applies to the release (operator ruling 1332dc8e). The rule
+// comes from the default branch, never from a run. For a TRIVIAL outcome it
+// also reports the partition that links the caller to the repository: the one
+// of the newest visible run. That run is pinned by bracketing: it is read with
+// the classification's own filter immediately before and after, and counts
+// only when both reads name the same run (runs are appended, so a run created
+// in between shows in the second read). A changed newest run, or an
+// unparseable account id, is derivingErr, which the release treats as
+// foreign. A failed bracketing read is undeterminable:list_runs_failed (a
+// 503, as the classification's own read failure is). Non-trivial outcomes
+// carry no partition: the release does not use it for them.
+func (s *Server) allStopClassifyPredicate(ctx context.Context, repo string, id Identity) (outcome captain.PredicateOutcome, basis string, deriving *uuid.UUID, derivingErr error) {
 	if s.cfg.RunRepo == nil {
-		outcome, basis = s.classifyRepoPredicate(ctx, repo, subject)
+		outcome, basis = s.classifyRepoPredicate(ctx, repo, id)
 		return outcome, basis, nil, nil
 	}
 	before, err := s.cfg.RunRepo.ListRuns(ctx, allStopNewestRunFilter(ctx, repo))
 	if err != nil {
 		return captain.PredicateUndeterminable, "undeterminable:list_runs_failed", nil, nil
 	}
-	outcome, basis = s.classifyRepoPredicate(ctx, repo, subject)
+	outcome, basis = s.classifyRepoPredicate(ctx, repo, id)
 	if outcome != captain.PredicateTrivial {
 		return outcome, basis, nil, nil
 	}
@@ -532,10 +521,10 @@ func (s *Server) allStopClassifyPredicate(ctx context.Context, repo, subject str
 // captain of (partition, repo) (ADR-083 rule 2), else the strictest human
 // gate predicate (rule 4: NonTrivialSatisfied is verified, Trivial is
 // unverified, Rejected and Undeterminable are none). An unreadable captain
-// record, or a predicate whose run list or identity read failed, is
-// errAllStopCaptainUnavailable. A trivial predicate derived from a run
-// outside partition is marked viaForeignRun.
-func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UUID, repo, subject string) (allStopAuthority, error) {
+// record, or a predicate whose run list, rule or identity read failed, is
+// errAllStopCaptainUnavailable. A trivial predicate of a caller linked to the
+// repository only through a run outside partition is marked viaForeignRun.
+func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UUID, repo string, id Identity) (allStopAuthority, error) {
 	if s.cfg.CaptainStore == nil {
 		return allStopAuthority{}, errAllStopCaptainUnavailable
 	}
@@ -544,14 +533,14 @@ func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UU
 		s.cfg.Logger.Warn("all stop: captain read failed; refusing the release 503", "repo", repo, "error", err.Error())
 		return allStopAuthority{}, errAllStopCaptainUnavailable
 	}
-	if snap != nil && snap.State.Current != nil && snap.State.Current.Subject == subject {
+	if snap != nil && snap.State.Current != nil && snap.State.Current.Subject == id.Subject {
 		cur := snap.State.Current
 		return allStopAuthority{
 			authority:         allstop.AuthoritySittingCaptain,
 			unverifiedTrivial: cur.ClaimVerified != nil && !*cur.ClaimVerified,
 		}, nil
 	}
-	outcome, basis, deriving, derivingErr := s.allStopClassifyPredicate(ctx, repo, subject)
+	outcome, basis, deriving, derivingErr := s.allStopClassifyPredicate(ctx, repo, id)
 	switch outcome {
 	case captain.PredicateNonTrivialSatisfied:
 		return allStopAuthority{authority: allstop.AuthorityPredicateVerified, predicateBasis: basis}, nil
@@ -561,7 +550,7 @@ func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UU
 			viaForeignRun: derivingErr != nil || !allstop.SamePartition(deriving, partition),
 		}, nil
 	default:
-		if allStopPredicateReadFailed[basis] {
+		if repoRuleRetryable(basis) {
 			s.cfg.Logger.Warn("all stop: strictest gate predicate unreadable; refusing the release 503", "repo", repo, "basis", basis)
 			return allStopAuthority{}, errAllStopCaptainUnavailable
 		}
@@ -574,12 +563,12 @@ func (s *Server) resolveAllStopAuthority(ctx context.Context, partition *uuid.UU
 // engaged it, from its own partition, may release it. Any other release
 // needs captain tier resolved in the caller's own partition; an unverified
 // trivial claim resolved through another partition's rows does not count.
-// For a trivial predicate that is decided by PROVENANCE: the run the
-// predicate was derived from must be in the caller's partition (an
+// For a trivial predicate that is decided by PROVENANCE: the run that links
+// the caller to the repository must be in the caller's partition (an
 // untenanted caller's newest visible run may be any account's). For a
 // sitting captain seated by a trivial claim it is Store.Related (strict) on
 // the caller's partition, the untenanted partition included. A predicate
-// whose run list or identity read failed answers 503. The release row is
+// whose run list, rule or identity read failed answers 503. The release row is
 // written into the stop's partition; the 200 body always carries
 // stop_reason and notice_to (operator ruling). After it commits, every active
 // merge-queue base of the repository is pumped.
@@ -656,7 +645,7 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	predicateBasis := ""
 	owner := target.OwnerSubject == id.Subject && allstop.SamePartition(target.Partition, partition)
 	if !owner {
-		auth, err := s.resolveAllStopAuthority(ctx, partition, req.Repo, id.Subject)
+		auth, err := s.resolveAllStopAuthority(ctx, partition, req.Repo, id)
 		if err != nil {
 			s.writeRepositoryAllStopUnavailable(w, r, req.Repo, err)
 			return
@@ -665,8 +654,8 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case auth.authority == allstop.AuthorityPredicateUnverified:
 			// Provenance: the trivial predicate counts only when the run
-			// it was derived from is in the caller's own partition (a nil
-			// caller partition included).
+			// that links the caller to the repository is in the caller's
+			// own partition (a nil caller partition included).
 			in.UnverifiedViaForeignNullRow = auth.viaForeignRun
 		case auth.unverifiedTrivial:
 			// A sitting captain seated by a trivial claim: the claim
@@ -756,13 +745,16 @@ func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, r
 			idsOnly := s.allStopReadAuthz(r, repo) != allStopReadGranted
 			rb = allStopReleaseByFor(IdentityFrom(r.Context()), []allstop.Stop{*target}, idsOnly)
 		}
+		details := map[string]any{
+			"predicate_basis": predicateBasis,
+			"release_by":      rb,
+			"next_step":       allStopNextStep,
+		}
+		if remedy := repoRuleRemedy(predicateBasis, false); remedy != "" {
+			details["remedy"] = remedy
+		}
 		s.writeError(w, r, http.StatusForbidden, "all_stop_release_forbidden",
-			"releasing a stop you did not engage needs captain tier in your own partition",
-			map[string]any{
-				"predicate_basis": predicateBasis,
-				"release_by":      rb,
-				"next_step":       allStopNextStep,
-			})
+			"releasing a stop you did not engage needs captain tier in your own partition", details)
 	case errors.Is(err, allstop.ErrWatchStopNotOwned):
 		s.writeError(w, r, http.StatusForbidden, "watch_all_stop_not_owned",
 			"the officer of the watch may release only a stop its own grant generation engaged, from the stop's own partition",

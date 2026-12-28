@@ -12,7 +12,7 @@ package server
 //   - POST /v0/captain/accept         the named successor accepts.
 //   - POST /v0/captain/relinquish     the sitting captain vacates the seat.
 //   - POST /v0/captain/claim          a fallback claim of a VACANT seat, gated
-//     on the repository's approval predicate (classifyRepoPredicate).
+//     on the repository's approval predicate (classifyRepoRule, repo_rule.go: the default branch's rule).
 //
 // Every POST runs through captain.Store.Apply, which serializes read ->
 // derive -> validate -> append inside ONE advisory-locked transaction. The
@@ -36,6 +36,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -296,8 +297,8 @@ const (
 //
 // The workflow SET is the delegation view's, projected from the spec cached
 // on the repository's NEWEST run (Source is always run_cache): the hand-off
-// surface never fetches the spec live from the forge, the
-// classifyRepoPredicate precedent. InventoryUnavailable names why the set
+// surface never fetches the spec live from the forge, unlike the
+// claim's rule (classifyRepoRule). InventoryUnavailable names why the set
 // could not be read (the list is then empty and must not be read as
 // confirmed); Unavailable names a chain read failure.
 type captainDelegationUnconfirmed struct {
@@ -547,7 +548,7 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 		Successor:        req.Successor,
 	}
 	if verb.name == captainVerbClaim.name {
-		params.Predicate, params.PredicateBasis = s.classifyRepoPredicate(ctx, req.Repo, subject)
+		params.Predicate, params.PredicateBasis = s.classifyRepoPredicate(ctx, req.Repo, IdentityFrom(ctx))
 	}
 	if verb.name == captainVerbOffer.name {
 		// The handover brief (E76.4 / #3767) is composed HERE, before Apply:
@@ -569,6 +570,13 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 		details := map[string]any{"verb": verb.name, "repo": req.Repo}
 		if verb.name == captainVerbClaim.name {
 			details["predicate_basis"] = params.PredicateBasis
+			if errors.Is(err, captain.ErrPredicateUndeterminable) {
+				details["retryable"] = repoRuleRetryable(params.PredicateBasis)
+				if remedy := repoRuleRemedy(params.PredicateBasis, true); remedy != "" {
+					details["remedy"] = remedy
+					err = fmt.Errorf("%w; %s", err, remedy)
+				}
+			}
 		}
 		s.writeCaptainError(w, r, err, details)
 		return
@@ -596,69 +604,11 @@ func captainActorIsAgent(subject string) bool {
 	return isAgentSubject(subject)
 }
 
-// classifyRepoPredicate resolves a claim's predicate as an explicit
-// trichotomy that FAILS CLOSED:
-//
-//   - Undeterminable: no run repository wired, the run list failed, no run,
-//     no cached WorkflowSpec bytes, a spec that does not parse, a legacy
-//     GitHub-handle `approvers` gate (a predicate this path cannot evaluate),
-//     or an identity provider that is unavailable/unconfigured. An unreadable
-//     predicate is NEVER trivial.
-//   - Trivial: the spec cached on the repository's NEWEST run parses and,
-//     folded strictest-per-dimension across every approval gate of every
-//     workflow, declares no min_permission and no member_of.
-//   - NonTrivialSatisfied / NonTrivialRejected: the fold declares one or
-//     both, and resolvePredicates (the approval quorum's own forge seam)
-//     resolved the claimant against it.
-//
-// The newest run's cached spec is the handleGetRepoPosture precedent: the
-// claim path never fetches the spec live from the forge.
-func (s *Server) classifyRepoPredicateNewest(ctx context.Context, repo, subject string) (captain.PredicateOutcome, string, *run.Run) {
-	if s.cfg.RunRepo == nil {
-		return captain.PredicateUndeterminable, "undeterminable:no_run_repository", nil
-	}
-	rows, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{
-		Repo: repo, AccountID: IdentityFrom(ctx).AccountID, Limit: 1,
-	})
-	if err != nil {
-		return captain.PredicateUndeterminable, "undeterminable:list_runs_failed", nil
-	}
-	if len(rows) == 0 {
-		return captain.PredicateUndeterminable, "undeterminable:no_run", nil
-	}
-	newest := rows[0]
-	if len(bytes.TrimSpace(newest.WorkflowSpec)) == 0 {
-		return captain.PredicateUndeterminable, "undeterminable:no_cached_spec", newest
-	}
-	parsed, err := spec.ParseBytes(newest.WorkflowSpec)
-	if err != nil {
-		return captain.PredicateUndeterminable, "undeterminable:spec_unparseable", newest
-	}
-	folded, legacy := foldRepoApprovals(parsed)
-	if legacy {
-		return captain.PredicateUndeterminable, "undeterminable:legacy_approvers_gate", newest
-	}
-	if folded.minPermission == "" && len(folded.memberOf) == 0 {
-		return captain.PredicateTrivial, captainTrivialBasis, newest
-	}
-	basis := captainPredicateBasis(folded)
-	outcome, _, _ := s.resolvePredicates(ctx, observationForgeID(newest.InstallationRef), repo, subject, folded)
-	switch outcome {
-	case predicateSatisfied:
-		return captain.PredicateNonTrivialSatisfied, basis, newest
-	case predicateRejected:
-		return captain.PredicateNonTrivialRejected, basis, newest
-	case predicateUnconfigured:
-		return captain.PredicateUndeterminable, "undeterminable:identity_unconfigured", newest
-	default: // predicateUnavailable
-		return captain.PredicateUndeterminable, "undeterminable:identity_unavailable", newest
-	}
-}
-
-// classifyRepoPredicate is classifyRepoPredicateNewest without the newest run (the captain claim path).
-func (s *Server) classifyRepoPredicate(ctx context.Context, repo, subject string) (captain.PredicateOutcome, string) {
-	o, b, _ := s.classifyRepoPredicateNewest(ctx, repo, subject)
-	return o, b
+// classifyRepoPredicate is classifyRepoRule without the rule it read (the
+// captain claim and the all-stop release).
+func (s *Server) classifyRepoPredicate(ctx context.Context, repo string, id Identity) (captain.PredicateOutcome, string) {
+	outcome, basis, _ := s.classifyRepoRule(ctx, repo, id)
+	return outcome, basis
 }
 
 // foldRepoApprovals folds every approval gate's *spec.Approvals block of

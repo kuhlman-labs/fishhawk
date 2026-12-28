@@ -34,3 +34,13 @@ retired:
       run_id: fe268c80-eb0e-44f4-b1a2-5788c958a7cc
       pr: 6438
       retired_at: "2026-12-19T13:09:45Z"
+    - id: scenario:issue-3768/confirm-records-content-hash
+      reason: 'Its steps seat a captain. Since #6562 a claim reads the approval rule from the default branch through the GitHub App, and an acceptance preview has no GitHub App, so the claim answers 422 there. The behaviour stays pinned in backend/internal/server by TestConfirm_ConfirmsAndSurfacesOnBothReads, TestConfirm_StaleHashRefused and TestDelegationConfirmPG_EndToEnd.'
+      run_id: ""
+      pr: 0
+      retired_at: "2026-12-27T22:55:00Z"
+    - id: scenario:issue-3768/handoff-carries-unconfirmed-flag
+      reason: 'Its steps seat a captain. Since #6562 a claim reads the approval rule from the default branch through the GitHub App, and an acceptance preview has no GitHub App, so the claim answers 422 there. The behaviour stays pinned in backend/internal/server by TestCaptainDelegationUnconfirmed_AcceptResponseListsEveryWorkflow, TestCaptainDelegationUnconfirmed_FirstHandoverListsEveryWorkflow and TestDelegationConfirmation_FirstHandoverListsEveryWorkflow.'
+      run_id: ""
+      pr: 0
+      retired_at: "2026-12-27T22:55:00Z"

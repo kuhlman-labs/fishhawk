@@ -661,19 +661,19 @@ INTERNAL categories only.
   legacy approvers list, and `not`: `not: author` refuses the change author,
   mirroring the gate's own fail-open on an unresolved author; a count-only gate
   is met by any human passing the credential gate); (3) CAPTAIN TIER via
-  `classifyRepoPredicateNewest`, mapped outcome by outcome; a Trivial tier
-  admits unverified EXCEPT when the spec that tier folded (the repository's
-  newest run's cached spec, from the same single read) declares any
-  `approvals.members` gate. The held run's own spec never decides that
-  exception, and an unreadable one fails closed. Result: admitted (stamped
+  `classifyRepoRule` (crew.md § "Captain record"), mapped outcome by outcome; a
+  Trivial tier admits unverified EXCEPT when the rule that tier folded (the
+  default branch's, from the same single read) declares any
+  `approvals.members` gate. No run's spec decides that exception, and an
+  unreadable rule fails closed. Result: admitted (stamped
   as `authority {kind, basis, unverified}` on the row), 403
   `dispatch_hold_clear_forbidden` / `dispatch_hold_renew_forbidden` with the
   remedy, or 503 `dispatch_hold_clear_unevaluable` ONLY when nothing admitted
   and some leg was transient (nothing recorded). Each 403 appends ONE
   deduplicated `run_dispatch_hold_clear_refused {set_sequence, setter_kind,
   actor, code, action}` per (set_sequence, actor, code). **Accepted
-  trade-off (#5714 Q9):** on a repository with no members-declaring gate the
-  captain tier is TRIVIALLY met, so any human with `write:approvals` or a
+  trade-off (#5714 Q9):** on a repository whose rule declares no `members`,
+  `min_permission` or `member_of` the captain tier is TRIVIALLY met, so any human with `write:approvals` or a
   session may clear a watch-protected episode.
 - **Supersede.** A non-watch set while the active episode S is watch-protected
   does not no-op: it appends S2 `{setter operator|human,

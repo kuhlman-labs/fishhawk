@@ -52,6 +52,13 @@ func allStopHuman(subject, account string) Identity {
 	return Identity{Subject: subject, TokenID: "tok-" + subject, AccountID: account, Scopes: []string{"read:runs", "write:runs"}}
 }
 
+// allStopSession is a browser session in account, bound to repoRuleUserID.
+func allStopSession(subject, account string) Identity {
+	id := *repoRuleSession(subject)
+	id.AccountID = account
+	return id
+}
+
 func engageBody(repo, reason string) string {
 	return `{"repo":"` + repo + `","reason":"` + reason + `"}`
 }
@@ -471,6 +478,13 @@ func newAllStopPG(t *testing.T, idp *fakeIdentityProvider) *allStopPG {
 	return &allStopPG{captainPG: cp, store: store}
 }
 
+// seedRuleIn is seedRule for a run in account.
+func (f *allStopPG) seedRuleIn(t *testing.T, repo string, account *uuid.UUID, specBytes []byte) {
+	t.Helper()
+	f.seedRunIn(t, repo, account, nil)
+	withRepoRule(f.srv, specBytes)
+}
+
 func (f *allStopPG) seedRunIn(t *testing.T, repo string, account *uuid.UUID, specBytes []byte) {
 	t.Helper()
 	if _, err := f.pool.Exec(context.Background(), `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec, account_id)
@@ -494,17 +508,18 @@ func (f *allStopPG) seedAccount(t *testing.T, id uuid.UUID) {
 	}
 }
 
-// TestAllStopRelease_NonOwnerNonCaptainRefused: the newest run's cached spec
+// TestAllStopRelease_NonOwnerNonCaptainRefused: the default branch's rule
 // declares min_permission admin, the identity resolver rejects the caller,
 // and no captain is seated: 403 all_stop_release_forbidden with next_step
 // and release_by, and the stop is still listed.
 func TestAllStopRelease_NonOwnerNonCaptainRefused(t *testing.T) {
 	f := newAllStopPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
-	f.seedRunSpec(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
+	f.seedRule(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
 	stop := engageAllStopForTest(t, f.store, nil, allStopVerbRepo, "github:owner", "maintenance")
-	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:other", ""))
+	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopSession("github:other", allStopAccountA.String()))
 	if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_release_forbidden" ||
-		!strings.Contains(w.Body.String(), `"next_step":"fishhawk_all_stop"`) || !strings.Contains(w.Body.String(), `"release_by"`) {
+		!strings.Contains(w.Body.String(), `"next_step":"fishhawk_all_stop"`) || !strings.Contains(w.Body.String(), `"release_by"`) ||
+		!strings.Contains(w.Body.String(), `"predicate_basis":"min_permission:admin"`) {
 		t.Fatalf("release = %d %s; want 403 all_stop_release_forbidden", w.Code, w.Body.String())
 	}
 	if got := allStopEngagedIn(t, f.store, nil, allStopVerbRepo); len(got) != 1 {
@@ -518,7 +533,7 @@ func TestAllStopRelease_NonOwnerNonCaptainRefused(t *testing.T) {
 func TestAllStopRelease_SittingCaptainReleases(t *testing.T) {
 	f := newAllStopPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
 	f.seedAccount(t, allStopAccountA)
-	f.seedRunSpec(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
+	f.seedRule(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
 	f.seedCaptain(t, allStopVerbRepo, "github:cap")
 	stop := engageAllStopForTest(t, f.store, uuidPtr(allStopAccountA), allStopVerbRepo, "github:owner", "maintenance")
 	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:cap", ""))
@@ -540,7 +555,7 @@ func TestAllStopRelease_SittingCaptainReleases(t *testing.T) {
 // false on the read-back row.
 func TestAllStopRelease_TrivialPredicateRecordedUnverified(t *testing.T) {
 	f := newAllStopPG(t, nil)
-	f.seedRunSpec(t, allStopVerbRepo, trivialSpec)
+	f.seedRule(t, allStopVerbRepo, trivialSpec)
 	stop := engageAllStopForTest(t, f.store, nil, allStopVerbRepo, "github:owner", "maintenance")
 	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:other", ""))
 	if w.Code != http.StatusOK {
@@ -560,13 +575,12 @@ func TestAllStopRelease_TrivialPredicateRecordedUnverified(t *testing.T) {
 
 // TestAllStopRelease_TrivialViaForeignNullRowRefused (V3): a NULL-partition
 // stop; the caller is in B, which holds no run or campaign of the
-// repository; the only run is untenanted and its cached spec is trivial, so
-// B's PredicateUnverified rests on another partition's NULL-row visibility.
+// repository; the only run is untenanted and the rule is trivial, so B's PredicateUnverified rests on another partition's NULL-row visibility.
 // 403 all_stop_release_forbidden and the stop stays engaged.
 func TestAllStopRelease_TrivialViaForeignNullRowRefused(t *testing.T) {
 	f := newAllStopPG(t, nil)
 	f.seedAccount(t, allStopAccountB)
-	f.seedRunSpec(t, allStopVerbRepo, trivialSpec)
+	f.seedRule(t, allStopVerbRepo, trivialSpec)
 	stop := engageAllStopForTest(t, f.store, nil, allStopVerbRepo, "github:owner", "maintenance")
 	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:b", allStopAccountB.String()))
 	if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_release_forbidden" {
@@ -576,8 +590,8 @@ func TestAllStopRelease_TrivialViaForeignNullRowRefused(t *testing.T) {
 		t.Fatalf("stop not kept: %+v", got)
 	}
 	// (a) Provenance, not existence (f9656585): B now holds a campaign of the
-	// repository but still no run, so the run B's trivial predicate is
-	// derived from is still the NULL-partition one. Still refused.
+	// repository but still no run, so the run that links B to it is
+	// still the NULL-partition one. Still refused.
 	f.seedCampaignIn(t, allStopVerbRepo, uuidPtr(allStopAccountB))
 	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:b", allStopAccountB.String()))
 	if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "all_stop_release_forbidden" {
@@ -587,9 +601,9 @@ func TestAllStopRelease_TrivialViaForeignNullRowRefused(t *testing.T) {
 		t.Fatalf("stop not kept after the campaign-only release: %+v", got)
 	}
 	// (c) Positive pin: once B holds its own run of the repository (the
-	// newest run B can see), the same trivial claim is derived from B's own
+	// newest run B can see), the same trivial claim rests on B's own
 	// partition and counts.
-	f.seedRunIn(t, allStopVerbRepo, uuidPtr(allStopAccountB), trivialSpec)
+	f.seedRuleIn(t, allStopVerbRepo, uuidPtr(allStopAccountB), trivialSpec)
 	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:b", allStopAccountB.String()))
 	if w.Code != http.StatusOK {
 		t.Fatalf("related release = %d %s; want 200", w.Code, w.Body.String())
@@ -740,7 +754,7 @@ func TestAllStopGet_VisibilityFiltered(t *testing.T) {
 func TestAllStopRelease_TrivialClaimCaptainViaForeignNullRowRefused(t *testing.T) {
 	f := newAllStopPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
 	f.seedAccount(t, allStopAccountB)
-	f.seedRunSpec(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
+	f.seedRule(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
 	unverified := false
 	raw, _ := json.Marshal(map[string]any{"repo": allStopVerbRepo, "subject": "github:bcap",
 		"identity_verified": captain.IdentityVerified("github:bcap"), "claim_verified": unverified})
@@ -760,7 +774,7 @@ func TestAllStopRelease_TrivialClaimCaptainViaForeignNullRowRefused(t *testing.T
 	if got := allStopEngagedIn(t, f.store, nil, allStopVerbRepo); len(got) != 1 {
 		t.Fatalf("stop not kept: %+v", got)
 	}
-	f.seedRunIn(t, allStopVerbRepo, uuidPtr(allStopAccountB), captainApprovalSpec([2]string{"admin", ""}))
+	f.seedRuleIn(t, allStopVerbRepo, uuidPtr(allStopAccountB), captainApprovalSpec([2]string{"admin", ""}))
 	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), caller)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"release_basis":"captain"`) {
 		t.Fatalf("related captain release = %d %s; want 200 basis captain", w.Code, w.Body.String())
@@ -797,7 +811,7 @@ func TestAllStopRelease_QueueResumeListErrorReportsFalse(t *testing.T) {
 func TestAllStopRelease_UntenantedTrivialViaTenantedRunRefused(t *testing.T) {
 	f := newAllStopPG(t, nil)
 	f.seedAccount(t, allStopAccountA)
-	f.seedRunIn(t, allStopVerbRepo, uuidPtr(allStopAccountA), trivialSpec)
+	f.seedRuleIn(t, allStopVerbRepo, uuidPtr(allStopAccountA), trivialSpec)
 	stop := engageAllStopForTest(t, f.store, uuidPtr(allStopAccountA), allStopVerbRepo, "github:owner", "maintenance")
 	caller := allStopHuman("github:u", "")
 	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), caller)
@@ -807,7 +821,7 @@ func TestAllStopRelease_UntenantedTrivialViaTenantedRunRefused(t *testing.T) {
 	if got := allStopEngagedIn(t, f.store, uuidPtr(allStopAccountA), allStopVerbRepo); len(got) != 1 {
 		t.Fatalf("A's stop not kept: %+v", got)
 	}
-	f.seedRunSpec(t, allStopVerbRepo, trivialSpec) // untenanted, newest
+	f.seedRule(t, allStopVerbRepo, trivialSpec) // untenanted, newest
 	w = serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), caller)
 	if w.Code != http.StatusOK {
 		t.Fatalf("own-partition trivial release = %d %s; want 200", w.Code, w.Body.String())
@@ -823,7 +837,7 @@ func TestAllStopRelease_UntenantedTrivialViaTenantedRunRefused(t *testing.T) {
 func TestAllStopRelease_UntenantedTrivialClaimCaptainUnrelatedRefused(t *testing.T) {
 	f := newAllStopPG(t, nil)
 	f.seedAccount(t, allStopAccountA)
-	f.seedRunIn(t, allStopVerbRepo, uuidPtr(allStopAccountA), trivialSpec)
+	f.seedRuleIn(t, allStopVerbRepo, uuidPtr(allStopAccountA), trivialSpec)
 	f.seedEntry(t, captain.CategoryClaimed, map[string]any{"repo": allStopVerbRepo, "subject": "github:ucap",
 		"identity_verified": captain.IdentityVerified("github:ucap"), "claim_verified": false})
 	stop := engageAllStopForTest(t, f.store, uuidPtr(allStopAccountA), allStopVerbRepo, "github:owner", "maintenance")
@@ -844,7 +858,8 @@ func TestAllStopRelease_UntenantedTrivialClaimCaptainUnrelatedRefused(t *testing
 
 // TestAllStopRelease_PredicateUnreadable503 (7cd24409, V3): a non-owner
 // release whose strictest-gate predicate could not be READ (the run list
-// failed, or the identity resolver is unavailable) answers 503
+// failed, the default branch could not be read, or the identity resolver is
+// unavailable) answers 503
 // repository_all_stop_unavailable, not 403, and the stop stays engaged.
 func TestAllStopRelease_PredicateUnreadable503(t *testing.T) {
 	for name, setup := range map[string]func(t *testing.T) *allStopPG{
@@ -855,14 +870,20 @@ func TestAllStopRelease_PredicateUnreadable503(t *testing.T) {
 		},
 		"identity resolver fails": func(t *testing.T) *allStopPG {
 			f := newAllStopPG(t, &fakeIdentityProvider{permErr: errors.New("forge down")})
-			f.seedRunSpec(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
+			f.seedRule(t, allStopVerbRepo, captainApprovalSpec([2]string{"admin", ""}))
+			return f
+		},
+		"default branch read fails": func(t *testing.T) *allStopPG {
+			f := newAllStopPG(t, nil)
+			f.seedRule(t, allStopVerbRepo, trivialSpec)
+			f.srv.readRepoRule = func(context.Context, string) ([]byte, string, error) { return nil, "", errors.New("forge down") }
 			return f
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t)
 			stop := engageAllStopForTest(t, f.store, nil, allStopVerbRepo, "github:owner", "maintenance")
-			w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:other", ""))
+			w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopSession("github:other", allStopAccountA.String()))
 			if w.Code != http.StatusServiceUnavailable || allStopErrCode(t, w) != allStopUnavailableCode {
 				t.Fatalf("release = %d %s; want 503 %s", w.Code, w.Body.String(), allStopUnavailableCode)
 			}
@@ -930,19 +951,20 @@ func (r *allStopSeqRunRepo) ListRuns(_ context.Context, f run.ListRunsFilter) ([
 func TestAllStopClassifyPredicate_ProvenancePinnedByBracketReads(t *testing.T) {
 	trivial := captainApprovalSpec([2]string{})
 	row := func(account *uuid.UUID) *run.Run {
-		r := captainRunRow(trivial)
+		r := captainRunRow(nil)
 		r.ID = uuid.New()
 		if account != nil {
 			r.AccountID = account.String()
 		}
 		return r
 	}
-	ctx := context.WithValue(context.Background(), ctxKeyIdentity, allStopHuman("github:claimant", allStopAccountA.String()))
+	caller := allStopHuman("github:claimant", allStopAccountA.String())
+	ctx := context.WithValue(context.Background(), ctxKeyIdentity, caller)
 	a1, a2 := row(uuidPtr(allStopAccountA)), row(uuidPtr(allStopAccountA))
 
 	stable := &allStopSeqRunRepo{rows: []*run.Run{a1}}
-	s := New(Config{RunRepo: stable})
-	got, basis, deriving, derr := s.allStopClassifyPredicate(ctx, captainUnitRepo, "github:claimant")
+	s := withRepoRule(New(Config{RunRepo: stable}), trivial)
+	got, basis, deriving, derr := s.allStopClassifyPredicate(ctx, captainUnitRepo, caller)
 	if got != captain.PredicateTrivial || basis != captainTrivialBasis || derr != nil || !allstop.SamePartition(deriving, uuidPtr(allStopAccountA)) {
 		t.Fatalf("stable = (%d, %q, %v, %v), want trivial from A", got, basis, deriving, derr)
 	}
@@ -956,14 +978,14 @@ func TestAllStopClassifyPredicate_ProvenancePinnedByBracketReads(t *testing.T) {
 	}
 
 	moved := &allStopSeqRunRepo{rows: []*run.Run{a1, a1, a2}}
-	got, _, deriving, derr = New(Config{RunRepo: moved}).allStopClassifyPredicate(ctx, captainUnitRepo, "github:claimant")
+	got, _, deriving, derr = withRepoRule(New(Config{RunRepo: moved}), trivial).allStopClassifyPredicate(ctx, captainUnitRepo, caller)
 	if got != captain.PredicateTrivial || !errors.Is(derr, errAllStopNewestRunMoved) || deriving != nil {
 		t.Fatalf("moved = (%d, %v, %v), want trivial with errAllStopNewestRunMoved", got, deriving, derr)
 	}
 
 	for _, failAt := range []int{1, 3} {
 		failing := &allStopSeqRunRepo{rows: []*run.Run{a1}, failAt: failAt}
-		got, basis, _, _ = New(Config{RunRepo: failing}).allStopClassifyPredicate(ctx, captainUnitRepo, "github:claimant")
+		got, basis, _, _ = withRepoRule(New(Config{RunRepo: failing}), trivial).allStopClassifyPredicate(ctx, captainUnitRepo, caller)
 		if got != captain.PredicateUndeterminable || basis != "undeterminable:list_runs_failed" {
 			t.Fatalf("bracket read %d failing = (%d, %q), want undeterminable:list_runs_failed", failAt, got, basis)
 		}

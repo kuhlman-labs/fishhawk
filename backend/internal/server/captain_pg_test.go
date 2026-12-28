@@ -22,8 +22,8 @@ import (
 )
 
 // captainPG drives the REAL captain handlers against a pgtest database: the
-// production captain.Store, the Postgres run repository the claim's
-// predicate reads, and a fake identity provider for the forge predicate.
+// production captain.Store, the Postgres run repository that links a caller
+// to the repository, a fake default branch and a fake identity provider.
 type captainPG struct {
 	pool  *pgxpool.Pool
 	audit audit.Repository
@@ -39,9 +39,17 @@ func newCaptainPG(t *testing.T, idp *fakeIdentityProvider) *captainPG {
 		CaptainStore: captain.NewStore(pool),
 	}
 	if idp != nil {
-		cfg.IdentityProvider = idp
+		cfg.IdentityProvider = &repoRuleIDP{fakeIdentityProvider: idp}
 	}
 	return &captainPG{pool: pool, audit: audit.NewPostgresRepository(pool), srv: New(cfg)}
+}
+
+// seedRule puts specBytes on the default branch (nil = no file there) and
+// seeds one untenanted run of repo that caches no spec.
+func (f *captainPG) seedRule(t *testing.T, repo string, specBytes []byte) {
+	t.Helper()
+	f.seedRunSpec(t, repo, nil)
+	withRepoRule(f.srv, specBytes)
 }
 
 // seedRunSpec seeds one run for repo carrying specBytes (nil = no cached
@@ -125,7 +133,7 @@ func (f *captainPG) get(t *testing.T, repo string) (captainResponse, string) {
 // status + body.
 func (f *captainPG) verb(t *testing.T, name, subject, body string) (int, string) {
 	t.Helper()
-	w := serveCaptain(t, f.srv, http.MethodPost, "/v0/captain/"+name, body, &Identity{Subject: subject})
+	w := serveCaptain(t, f.srv, http.MethodPost, "/v0/captain/"+name, body, repoRuleSession(subject))
 	return w.Code, w.Body.String()
 }
 
@@ -245,7 +253,7 @@ func TestCaptain_OfferByNonCaptainLeavesChainUnchanged(t *testing.T) {
 func TestCaptain_ClaimWhileCaptainExistsRefused(t *testing.T) {
 	f := newCaptainPG(t, &fakeIdentityProvider{perm: identity.PermissionAdmin})
 	const repo = "acme/held"
-	f.seedRunSpec(t, repo, captainApprovalSpec([2]string{"admin", ""}))
+	f.seedRule(t, repo, captainApprovalSpec([2]string{"admin", ""}))
 	f.seedCaptain(t, repo, "github:alice")
 	code, body := f.verb(t, "claim", "github:bob", captainBody(repo))
 	if code != http.StatusConflict || captainCode(t, body) != "captain_exists" {
@@ -294,7 +302,7 @@ func TestCaptain_RelinquishByNonCaptainRefused(t *testing.T) {
 func TestCaptain_TrivialPredicateClaimIsUnverified(t *testing.T) {
 	f := newCaptainPG(t, nil)
 	const repo = "acme/trivial"
-	f.seedRunSpec(t, repo, trivialSpec)
+	f.seedRule(t, repo, trivialSpec)
 	if code, body := f.verb(t, "claim", "github:qualified", captainBody(repo)); code != 200 {
 		t.Fatalf("claim = %d %s", code, body)
 	}
@@ -318,7 +326,7 @@ func TestCaptain_TrivialPredicateClaimIsUnverified(t *testing.T) {
 func TestCaptain_ReadRendersClaimVerifiedSeparately(t *testing.T) {
 	f := newCaptainPG(t, nil)
 	const repo = "acme/separate"
-	f.seedRunSpec(t, repo, trivialSpec)
+	f.seedRule(t, repo, trivialSpec)
 	if code, body := f.verb(t, "claim", "github:qualified", captainBody(repo)); code != 200 {
 		t.Fatalf("claim = %d %s", code, body)
 	}
@@ -336,7 +344,7 @@ func TestCaptain_ReadRendersClaimVerifiedSeparately(t *testing.T) {
 func TestCaptain_NonTrivialSatisfiedClaimIsVerified(t *testing.T) {
 	f := newCaptainPG(t, &fakeIdentityProvider{perm: identity.PermissionAdmin})
 	const repo = "acme/verified"
-	f.seedRunSpec(t, repo, captainApprovalSpec([2]string{"admin", ""}))
+	f.seedRule(t, repo, captainApprovalSpec([2]string{"admin", ""}))
 	if code, body := f.verb(t, "claim", "github:bob", captainBody(repo)); code != 200 {
 		t.Fatalf("claim = %d %s", code, body)
 	}
@@ -354,7 +362,7 @@ func TestCaptain_NonTrivialSatisfiedClaimIsVerified(t *testing.T) {
 func TestCaptain_ClaimFailingStrictestPredicateRefused(t *testing.T) {
 	f := newCaptainPG(t, &fakeIdentityProvider{perm: identity.PermissionRead})
 	const repo = "acme/rejected"
-	f.seedRunSpec(t, repo, captainApprovalSpec([2]string{}, [2]string{"admin", ""}))
+	f.seedRule(t, repo, captainApprovalSpec([2]string{}, [2]string{"admin", ""}))
 	code, body := f.verb(t, "claim", "github:bob", captainBody(repo))
 	if code != http.StatusForbidden || captainCode(t, body) != "captain_predicate_rejected" {
 		t.Errorf("claim = %d %s, want 403 captain_predicate_rejected", code, body)
@@ -378,7 +386,7 @@ func TestCaptain_ClaimWithUndeterminablePredicateRefused(t *testing.T) {
 		wantBasis string
 	}{
 		{"no run", nil, nil, false, "undeterminable:no_run"},
-		{"no cached spec", nil, nil, true, "undeterminable:no_cached_spec"},
+		{"no rule on the default branch", nil, nil, true, "undeterminable:rule_missing"},
 		{"malformed spec", nil, []byte("version: [broken"), true, "undeterminable:spec_unparseable"},
 		{"identity provider erroring", &fakeIdentityProvider{permErr: errors.New("forge down")}, captainApprovalSpec([2]string{"admin", ""}), true, "undeterminable:identity_unavailable"},
 		{"identity provider unwired", nil, captainApprovalSpec([2]string{"admin", ""}), true, "undeterminable:identity_unconfigured"},
@@ -388,7 +396,7 @@ func TestCaptain_ClaimWithUndeterminablePredicateRefused(t *testing.T) {
 			f := newCaptainPG(t, tc.idp)
 			const repo = "acme/undeterminable"
 			if tc.seedRun {
-				f.seedRunSpec(t, repo, tc.spec)
+				f.seedRule(t, repo, tc.spec)
 			}
 			code, body := f.verb(t, "claim", "github:bob", captainBody(repo))
 			if code != http.StatusUnprocessableEntity || captainCode(t, body) != "captain_predicate_undeterminable" {
@@ -415,7 +423,7 @@ func TestCaptain_ClaimWithUndeterminablePredicateRefused(t *testing.T) {
 func TestCaptain_ClaimAfterRelinquishRecordsPreviousCaptain(t *testing.T) {
 	f := newCaptainPG(t, nil)
 	const repo = "acme/previous"
-	f.seedRunSpec(t, repo, trivialSpec)
+	f.seedRule(t, repo, trivialSpec)
 	f.seedCaptain(t, repo, "github:alice")
 	if code, body := f.verb(t, "relinquish", "github:alice", captainBody(repo)); code != 200 {
 		t.Fatalf("relinquish = %d %s", code, body)
@@ -436,7 +444,7 @@ func TestCaptain_ClaimAfterRelinquishRecordsPreviousCaptain(t *testing.T) {
 func TestCaptain_StaticSubjectCarriesIdentityUnverified(t *testing.T) {
 	f := newCaptainPG(t, nil)
 	const repo = "acme/static"
-	f.seedRunSpec(t, repo, trivialSpec)
+	f.seedRule(t, repo, trivialSpec)
 	if code, body := f.verb(t, "claim", "brett@local-mcp", captainBody(repo)); code != 200 {
 		t.Fatalf("claim = %d %s", code, body)
 	}
@@ -472,7 +480,7 @@ func TestCaptain_AgentSubjectRefusedOnEveryVerb(t *testing.T) {
 		verb, repo, body string
 		seed             func(repo string)
 	}{
-		{"claim", "acme/agent-claim", "", func(repo string) { f.seedRunSpec(t, repo, trivialSpec) }},
+		{"claim", "acme/agent-claim", "", func(repo string) { f.seedRule(t, repo, trivialSpec) }},
 		{"offer", "acme/agent-offer", `,"successor":"github:bob"`, func(repo string) { f.seedCaptain(t, repo, agent) }},
 		{"relinquish", "acme/agent-relinquish", "", func(repo string) { f.seedCaptain(t, repo, agent) }},
 		{"accept", "acme/agent-accept", "", func(repo string) {
@@ -503,7 +511,7 @@ func TestCaptain_AgentSubjectRefusedOnEveryVerb(t *testing.T) {
 	}
 	t.Run("delegated human claim", func(t *testing.T) {
 		const repo = "acme/delegated-claim"
-		f.seedRunSpec(t, repo, trivialSpec)
+		f.seedRule(t, repo, trivialSpec)
 		code, body := f.verb(t, "claim", "github:alice", `{"repo":"`+repo+`","delegated":true}`)
 		if code != http.StatusForbidden || captainCode(t, body) != "captain_agent_identity_refused" {
 			t.Errorf("delegated claim = %d %s, want 403 captain_agent_identity_refused", code, body)
