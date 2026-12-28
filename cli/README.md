@@ -561,7 +561,7 @@ unchanged.
   inspected. Every interpolated word goes through `shellQuote`, so a root or backend URL holding a space or a shell
   metacharacter is printed as ONE literal argument rather than split or executed when the line is pasted.
 - The printed checklist is local-path first (`fishhawkd`, token, App install on GitHub targets, `fishhawk run start
-  --runner-kind local` + `fishhawk runner start`) with GitHub Actions as the labelled alternative; the App-install URL
+  --runner-kind local` + `fishhawk runner start`) with GitHub Actions as the labelled alternative, marked not usable yet; the App-install URL
   (`https://github.com/apps/fishhawk/installations/new`) is the same URL `doctor_onboarding.go` emits.
 - Closes by calling `runDoctor` with the equivalent flags (soft — a doctor failure is reported but does not fail
   `init`, because the scaffold succeeded).

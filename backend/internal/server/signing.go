@@ -49,40 +49,30 @@ const (
 const signingKeyTTLBuffer = 5 * time.Minute
 
 // resolveSigningKeyTTL returns the TTL to use when issuing a signing
-// key for runID. It resolves the stage via the active-or-next rule
+// key for runRow, the row the account check just passed. It resolves
+// the stage via the active-or-next rule
 // (first dispatched/running stage, else first non-terminal — the
 // #1030 local-runner first-stage fallback, so a run whose first
 // stage is a still-pending implement stage resolves that stage's
 // budget instead of the default), then resolves that stage's budget
 // via resolveAgentTimeout and returns max(DefaultTTL, budget +
-// buffer). Falls back to DefaultTTL when RunRepo is unconfigured,
-// the run cannot be fetched, the spec is absent, or every stage is
-// terminal.
-func (s *Server) resolveSigningKeyTTL(ctx context.Context, runID uuid.UUID) time.Duration {
-	if s.cfg.RunRepo == nil {
-		return signing.DefaultTTL
+// buffer). Falls back to DefaultTTL when the spec is absent or every
+// stage is terminal. A failed stage lookup is an error: a silently
+// shorter key would expire before the stage's upload.
+func (s *Server) resolveSigningKeyTTL(ctx context.Context, runRow *run.Run) (time.Duration, error) {
+	if runRow.WorkflowSpec == nil {
+		return signing.DefaultTTL, nil
 	}
-	runRow, err := s.cfg.RunRepo.GetRun(ctx, runID)
-	if err != nil || runRow.WorkflowSpec == nil {
-		return signing.DefaultTTL
-	}
-	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runID)
+	stages, err := s.cfg.RunRepo.ListStagesForRun(ctx, runRow.ID)
 	if err != nil {
-		return signing.DefaultTTL
+		return 0, err
 	}
 	activeStage := activeOrNextStage(stages)
 	if activeStage == nil {
-		return signing.DefaultTTL
+		return signing.DefaultTTL, nil
 	}
 	budgetSeconds := s.resolveAgentTimeout(ctx, runRow, activeStage.Type)
-	if budgetSeconds == 0 {
-		return signing.DefaultTTL
-	}
-	candidate := time.Duration(budgetSeconds)*time.Second + signingKeyTTLBuffer
-	if candidate > signing.DefaultTTL {
-		return candidate
-	}
-	return signing.DefaultTTL
+	return max(signing.DefaultTTL, time.Duration(budgetSeconds)*time.Second+signingKeyTTLBuffer), nil
 }
 
 // handleIssueSigningKey implements POST /v0/runs/{run_id}/signing-key.
@@ -91,14 +81,15 @@ func (s *Server) resolveSigningKeyTTL(ctx context.Context, runID uuid.UUID) time
 // Actions OIDC token (E3.10). The configured Verifier validates
 // the JWT signature against GitHub's JWKS and binds the token's
 // `repository` + `workflow` claims to the path's run_id. When no
-// Verifier is wired (cfg.OIDCVerifier == nil) the endpoint falls
-// back to "the run_id is a UUIDv7 the caller had to learn from
-// the dispatch path" — the v0 self-execution posture. Operators
-// flip OIDC on for any non-toy deploy.
+// Verifier is wired (cfg.OIDCVerifier == nil) the endpoint admits
+// only direct requests from this machine (admitSigningKeyRequest).
+//
+// Every issuance is audited (signing_key_issued). If the row cannot
+// be written, the key is not returned.
 func (s *Server) handleIssueSigningKey(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.SigningRepo == nil {
+	if s.cfg.SigningRepo == nil || s.cfg.AuditRepo == nil || s.cfg.RunRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "signing_repo_unconfigured",
-			"signing-key endpoint requires a configured repository", nil)
+			"signing-key endpoint requires configured signing, audit and run repositories", nil)
 		return
 	}
 
@@ -110,14 +101,24 @@ func (s *Server) handleIssueSigningKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.verifyOIDC(w, r, runID) {
+	caller, ok := s.admitSigningKeyRequest(w, r, runID)
+	if !ok {
+		return
+	}
+	runRow, ok := s.authorizeSigningKeyRun(w, r, runID)
+	if !ok {
 		return
 	}
 
 	// Body is optional. An empty / missing body uses the spec-resolved
 	// TTL (max of DefaultTTL and the active stage budget + buffer);
 	// a present body must parse cleanly.
-	ttl := s.resolveSigningKeyTTL(r.Context(), runID)
+	ttl, err := s.resolveSigningKeyTTL(r.Context(), runRow)
+	if err != nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, "service_unavailable",
+			"stage lookup failed; retry shortly", map[string]any{internalCauseKey: err.Error()})
+		return
+	}
 	if r.ContentLength != 0 {
 		var req signingKeyRequest
 		dec := json.NewDecoder(r.Body)
@@ -145,6 +146,11 @@ func (s *Server) handleIssueSigningKey(w http.ResponseWriter, r *http.Request) {
 			"issue signing key failed", map[string]any{"error": err.Error()})
 		return
 	}
+	if err := s.recordSigningKeyIssued(r.Context(), r, issued, caller); err != nil {
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
+			"append audit entry failed", map[string]any{"error": err.Error()})
+		return
+	}
 
 	s.writeJSON(w, r, http.StatusCreated, signingKeyResponse{
 		RunID:      issued.RunID,
@@ -159,39 +165,42 @@ func (s *Server) handleIssueSigningKey(w http.ResponseWriter, r *http.Request) {
 // against the configured Verifier. Binds the token's repository +
 // workflow claims to the path's run_id by looking up the run.
 //
-// Returns true on success. On failure writes the appropriate 401
-// or 503 response and returns false so the caller short-circuits.
+// Returns the verified claims and true on success. On failure writes
+// the appropriate 401 or 503 response and returns false so the caller
+// short-circuits.
 //
-// When cfg.OIDCVerifier is nil the check is skipped — that's the
-// v0 self-execution posture where the only auth is "the run_id is
-// hard to guess." Operators wiring OIDC also wire RunRepo so the
-// claim-binding lookup is available.
-func (s *Server) verifyOIDC(w http.ResponseWriter, r *http.Request, runID uuid.UUID) bool {
+// A nil cfg.OIDCVerifier is refused: nothing was verified, so a caller
+// that accepts requests without OIDC must decide that itself.
+// Operators wiring OIDC also wire RunRepo so the claim-binding lookup
+// is available.
+func (s *Server) verifyOIDC(w http.ResponseWriter, r *http.Request, runID uuid.UUID) (*githuboidc.Claims, bool) {
 	if s.cfg.OIDCVerifier == nil {
-		return true
+		s.writeError(w, r, http.StatusUnauthorized, "oidc_invalid",
+			"OIDC verification is not configured on this deployment", nil)
+		return nil, false
 	}
 	if s.cfg.OIDCAudience == "" {
 		s.writeError(w, r, http.StatusServiceUnavailable, "oidc_misconfigured",
 			"OIDCVerifier set without OIDCAudience", nil)
-		return false
+		return nil, false
 	}
 	if s.cfg.RunRepo == nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "oidc_misconfigured",
 			"OIDC verification requires RunRepo to be configured for claim binding", nil)
-		return false
+		return nil, false
 	}
 
 	authHeader := r.Header.Get("Authorization")
 	if authHeader == "" {
 		s.writeError(w, r, http.StatusUnauthorized, "oidc_missing",
 			"Authorization: Bearer <github-oidc-token> required", nil)
-		return false
+		return nil, false
 	}
 	const bearerPrefix = "Bearer "
 	if !strings.HasPrefix(authHeader, bearerPrefix) {
 		s.writeError(w, r, http.StatusUnauthorized, "oidc_invalid",
 			"Authorization header must use Bearer scheme", nil)
-		return false
+		return nil, false
 	}
 	rawToken := strings.TrimPrefix(authHeader, bearerPrefix)
 
@@ -200,11 +209,11 @@ func (s *Server) verifyOIDC(w http.ResponseWriter, r *http.Request, runID uuid.U
 		if errors.Is(err, run.ErrNotFound) {
 			s.writeError(w, r, http.StatusNotFound, "run_not_found",
 				"no run with that id", map[string]any{"run_id": runID.String()})
-			return false
+			return nil, false
 		}
-		s.writeError(w, r, http.StatusInternalServerError, "internal_error",
-			"get run failed", map[string]any{"error": err.Error()})
-		return false
+		s.writeError(w, r, http.StatusServiceUnavailable, "service_unavailable",
+			"run lookup failed; retry shortly", map[string]any{internalCauseKey: err.Error()})
+		return nil, false
 	}
 
 	exp := githuboidc.Expectations{
@@ -218,7 +227,8 @@ func (s *Server) verifyOIDC(w http.ResponseWriter, r *http.Request, runID uuid.U
 			"pull_request",
 		},
 	}
-	if _, err := s.cfg.OIDCVerifier.Verify(r.Context(), rawToken, exp); err != nil {
+	claims, err := s.cfg.OIDCVerifier.Verify(r.Context(), rawToken, exp)
+	if err != nil {
 		switch {
 		case errors.Is(err, githuboidc.ErrTokenExpired):
 			s.writeError(w, r, http.StatusUnauthorized, "oidc_invalid",
@@ -237,7 +247,7 @@ func (s *Server) verifyOIDC(w http.ResponseWriter, r *http.Request, runID uuid.U
 				"OIDC token verification failed",
 				map[string]any{"error": err.Error()})
 		}
-		return false
+		return nil, false
 	}
-	return true
+	return claims, true
 }

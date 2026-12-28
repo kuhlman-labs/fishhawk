@@ -639,7 +639,7 @@ The per-criterion TRANSCRIPT recorded beside the boolean verdict: every request 
 `POST /v0/runs/{run_id}/installation-token?stage_id=…` (`backend/internal/server/installationtoken.go`) mints a fresh installation token for the run's repo.
 
 - **Dual auth** as of #201: the runner's runtime fallback signs with the per-run Ed25519 key (`X-Fishhawk-Signature`); the canonical pre-checkout flow presents a GitHub Actions OIDC token via `Authorization: Bearer <jwt>` (verified through the same `githuboidc` machinery the signing-key endpoint uses, with audience + repository + workflow claims bound to the run row).
-  OIDC wins when both are presented; the audit payload's `auth_method` field records which path was taken.
+  OIDC wins when both are presented and a verifier is configured; without one the bearer is ignored and the signature is required; the audit payload's `auth_method` field records which path was taken.
 - Implementation reads the run row's `installation_id` and calls `cfg.GitHubTokens.Token(ctx, installationID)`; production wiring is the cached `githubapp.NewCachedProvider` in `serve.go`.
 - Audit category `installation_token_issued` records sha256 of the token, never the raw token.
 - **Installation attribution for local/MCP runs (#713)**: webhook-dispatched runs get their `installation_id` from the delivery; MCP/local runs (which `POST /v0/runs` with the workflow spec inline) had it left nil and so hit `400 no_installation_for_run` here.

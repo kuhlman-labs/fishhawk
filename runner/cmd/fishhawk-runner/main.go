@@ -761,8 +761,16 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		client = newUploadClient(cfg.backendURL)
 		key, fetchErr := issueSigningKey(ctx, client, cfg, logSink)
 		if fetchErr != nil {
-			_, _ = fmt.Fprintln(logSink,
-				`{"event":"runner_failed","reason":"issue_key","detail":"signing key unavailable"}`)
+			// The response text stays out of the log; only our own fixed
+			// diagnostic is printed.
+			detail := "signing key unavailable"
+			for _, known := range []error{upload.ErrSigningKeyLocalOnly, upload.ErrSigningKeyOIDCRequired} {
+				if errors.Is(fetchErr, known) {
+					detail = known.Error()
+				}
+			}
+			_, _ = fmt.Fprintf(logSink,
+				`{"event":"runner_failed","reason":"issue_key","detail":%q}`+"\n", detail)
 			return exitFailure
 		}
 		issuedKey = key

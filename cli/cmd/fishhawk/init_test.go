@@ -658,6 +658,13 @@ func TestInit_ChecklistNamesLocalPathFirst(t *testing.T) {
 	if local < 0 || actions < 0 || local > actions {
 		t.Errorf("local path (%d) must precede the GitHub Actions alternative (%d):\n%s", local, actions, out)
 	}
+	_, start, _ := strings.Cut(out, "fishhawk runner start ")
+	start, _, _ = strings.Cut(start, "\n")
+	for _, flag := range []string{"--run-id ", "--stage-id ", "--workflow ", "--stage "} {
+		if !strings.Contains(start, flag) {
+			t.Errorf("runner start command misses the required %s: %q", flag, start)
+		}
+	}
 	known := map[string]bool{}
 	for _, c := range cmdinfo.Commands() {
 		known[c.Key] = true

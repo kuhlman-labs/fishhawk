@@ -53,6 +53,9 @@ func (r *auditReadScopeGuardRepo) ListAll(_ context.Context, params audit.ListAl
 //     merge_queue_overlap_refused, scope_amendment_refused,
 //     run_dispatch_hold_set) withheld on BOTH GET /v0/runs/{run_id}/audit and
 //     GET /v0/audit — on unfiltered reads AND on category-named reads — while
+//     the compliance exports, which show these rows under their own
+//     read:audit-export scope (ADR-054; ADR-106 A1 decisions 2 and 3), are not
+//     covered here;
 //     ordinary non-restricted rows (e.g. stage_started, split_parent_closed)
 //     stay readable (preserving the dev-forge anonymous read).
 //   - GET /v0/runs/{run_id}/audit?chain=true refuses anonymous callers with
@@ -71,6 +74,7 @@ func TestAuditReads_WithoutReadAuditScopeWithholdCrossRunAndRefuseChain(t *testi
 		CategoryMergeQueueOverlapRefused,
 		CategoryScopeAmendmentRefused,
 		CategoryRunDispatchHoldSet,
+		CategorySigningKeyIssued,
 	}
 
 	au := &auditReadScopeGuardRepo{}

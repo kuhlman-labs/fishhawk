@@ -191,8 +191,43 @@ before signature verification, stage reads, issuance and `mcp_token_issued`.
 `mcp-token` use `adminWrite`. A matching bearer still needs the run key
 at mint. A cookie write also needs CSRF, a bound account and admin where
 configured. Runner bootstrap adds no operator or session identity. OIDC
-verification at key issuance, where configured, is independent. Restrict
-access to local key issuance when OIDC is off.
+verification at key issuance, where configured, is independent.
+
+**Signing-key issuance without OIDC** (`signing_admission.go`). With no
+verifier configured nobody can be identified, so `signing-key` serves only a
+direct request from this machine and answers anything else
+`403 signing_key_local_only`.
+
+- The decision uses `RemoteAddr`. An unparseable address is refused.
+- `Host` must be `localhost` or a loopback address, and `Origin` or
+  `Sec-Fetch-Site` refuses the request: a web page open on this machine, or a
+  DNS name rebound to it, is not a local caller.
+- Any forwarding header (`Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`)
+  refuses the request, even when it names a loopback client. Runners behind
+  the `scripts/dev` TLS front end therefore need the plain loopback URL.
+- Limits: any port forward or proxy on this machine that adds no forwarding
+  header looks like a local process, whether it rewrites `Host` (the nginx
+  `proxy_pass` default) or passes the client's through, because the client
+  chooses `Host`. Block this route at every such proxy. So does a container that sends a local
+  `Host`, because Docker Desktop relays its traffic from loopback.
+- Remote runners get no key yet, with or without a verifier: the runner sends
+  no OIDC token on its key request. Setting `FISHHAWKD_OIDC_AUDIENCE` is not a
+  remedy.
+- In either mode the handler reads the run itself and checks its account. A
+  failed run or stage lookup is a retryable `503 service_unavailable`, never
+  an issued key.
+- `installation-token` ignores `Authorization` in this mode and requires the
+  run-key signature.
+
+Every issuance appends `signing_key_issued` before the key is returned:
+`auth_method` (`oidc` or `local_unverified`), `caller_kind`,
+`caller_subject`, `remote_addr`, the verified `oidc_*` claims and `public_key_sha256`. A failed append is a
+500 without the key. Refusals are logged, not audited. The row is withheld
+from run-bound subjects and from callers without `read:audit` on
+`GET /v0/audit` and `GET /v0/runs/{run_id}/audit`. The compliance exports are
+the exception: they show the row under their own `read:audit-export` scope
+(ADR-054; ADR-106 A1 decisions 2 and 3) and refuse agents. Only the JSON
+export carries the complete chain; the CSV shortens payloads.
 
 `X-Fishhawk-Signature` is the hex Ed25519 signature over SHA-256 of the
 exact body (0–4,096 bytes). Decode only those verified bytes. Zero bytes,

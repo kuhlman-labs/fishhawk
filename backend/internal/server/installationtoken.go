@@ -93,13 +93,15 @@ func (s *Server) handleIssueInstallationToken(w http.ResponseWriter, r *http.Req
 	// auth action presents a GitHub Actions OIDC token via
 	// `Authorization: Bearer <jwt>` — the same scheme the
 	// signing-key endpoint uses. We pick the path based on which
-	// header is present; OIDC wins when both are supplied.
+	// header is present; OIDC wins when both are supplied. Without a
+	// configured verifier a bearer proves nothing, so the header is
+	// ignored and the run-key signature is required.
 	authMethod := "ed25519"
 	bearerHeader := r.Header.Get("Authorization")
-	if strings.HasPrefix(bearerHeader, "Bearer ") {
+	if s.cfg.OIDCVerifier != nil && strings.HasPrefix(bearerHeader, "Bearer ") {
 		// OIDC path. verifyOIDC handles 401/404/503 responses
 		// internally and returns false on any failure.
-		if !s.verifyOIDC(w, r, runID) {
+		if _, ok := s.verifyOIDC(w, r, runID); !ok {
 			return
 		}
 		authMethod = "oidc"
@@ -107,7 +109,7 @@ func (s *Server) handleIssueInstallationToken(w http.ResponseWriter, r *http.Req
 		sigHeader := r.Header.Get("X-Fishhawk-Signature")
 		if sigHeader == "" {
 			s.writeError(w, r, http.StatusUnauthorized, "auth_required",
-				"either X-Fishhawk-Signature (Ed25519) or Authorization: Bearer <oidc-jwt> required", nil)
+				"X-Fishhawk-Signature (Ed25519) required, or Authorization: Bearer <oidc-jwt> where OIDC verification is configured", nil)
 			return
 		}
 		signature, err := hex.DecodeString(sigHeader)

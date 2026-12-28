@@ -2,7 +2,9 @@
 
 Composite action that mints a Fishhawk App installation token via GitHub Actions OIDC and outputs it for use by `actions/checkout` and the Fishhawk runner action.
 
-Used as the first step in a Fishhawk workflow — before `actions/checkout` — so every git operation against the customer's repo (clone, fetch, push, PR creation) authenticates as the Fishhawk App. There is exactly one App-token issuance per stage, recorded in the audit log with `auth_method=oidc` and bound to the OIDC claims for repository + workflow.
+Used as the first step in a Fishhawk workflow — before `actions/checkout` — so every git operation against the customer's repo (clone, fetch, push, PR creation) authenticates as the Fishhawk App. This action makes one App-token issuance per stage, recorded in the audit log with `auth_method=oidc` and bound to the OIDC claims for repository + workflow.
+
+> **Not usable yet.** The runner sends no OIDC token when it asks for its signing key, so a GitHub Actions runner gets no key from the backend, with or without OIDC verification configured, and the stage stops before the agent starts. Use the local runner (`--runner-kind local`).
 
 ## Usage
 
@@ -58,7 +60,7 @@ The alternative (workflow's `GITHUB_TOKEN`) would force customers to enable the 
 
 ## Token TTL and long-running stages
 
-App installation tokens have a ~1-hour TTL. The token this action mints is used by `actions/checkout` for the initial clone; the Fishhawk runner action then mints a **second** App token at the top of its push path and **re-mints** it after the committed-tree verify, immediately before its `git push` (#3443 — the verify can hold a token for 25-30 minutes), so an agent run that takes longer than ~55 minutes doesn't fail at the push step on a stale credential. The audit log records three issuances per implement stage: the OIDC one (this step) and the two Ed25519 ones (signed by the per-run signing key — the top-of-push mint and the post-verify refresh), each with `auth_method` recorded so the trail is unambiguous about which credential authenticated which git operation.
+App installation tokens have a ~1-hour TTL. The token this action mints is used by `actions/checkout` for the initial clone; the Fishhawk runner action then mints a **second** App token at the top of its push path and **re-mints** it after the committed-tree verify, immediately before its `git push` (#3443 — the verify can hold a token for 25-30 minutes), so an agent run that takes longer than ~55 minutes doesn't fail at the push step on a stale credential. GitHub Actions does not reach that point yet: without OIDC verification on the backend this step is refused, and with it, it succeeds only if the token's `workflow` claim equals the run's workflow id, and the runner then still stops without a signing key. Once Actions runners get a key, the audit log records three issuances per implement stage: the OIDC one (this step) and the two Ed25519 ones (signed by the per-run signing key — the top-of-push mint and the post-verify refresh), each with `auth_method` recorded so the trail is unambiguous about which credential authenticated which git operation.
 
 ## Failure modes
 

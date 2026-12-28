@@ -1214,6 +1214,9 @@ func isRestrictedScopeOverlapCategory(cat string) bool {
 		cat == CategoryMergeWindowOpened || cat == CategoryMergeWindowInEffect ||
 		cat == CategoryMergeWindowWaitOverdue || cat == CategoryMergeWindowClosed ||
 		cat == CategoryMergeQueueExternalAdvance ||
+		// interim under ADR-106 (#4599 registry flag follow-up): names the
+		// caller and its peer address.
+		cat == CategorySigningKeyIssued ||
 		cat == "watch_action_refused" || cat == "watch_seat_attached" || cat == "watch_seat_retired" ||
 		cat == allstop.CategoryEngaged || cat == allstop.CategoryReleased ||
 		cat == categoryCampaignDependenciesDropped || cat == categoryPlanDefect

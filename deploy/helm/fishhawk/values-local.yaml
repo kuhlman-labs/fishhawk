@@ -44,6 +44,8 @@ config:
   oauthClientId: "dev-oauth-client-id"
   oauthCallbackUrl: "http://localhost:8080/v0/auth/github/callback"
   oauthRedirectAfterLogin: "http://localhost:5173/"
+  # With an audience set, no runner gets a signing key: it sends no OIDC token
+  # yet.
   oidcAudience: "fishhawkd-local"
   oidcJwksUrl: ""
   # GitHub App OFF for the local profile (#2914). serve.go requires

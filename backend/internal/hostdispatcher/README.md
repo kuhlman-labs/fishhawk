@@ -300,11 +300,18 @@ is three intervals with the interval clamped to [1, 300] s, or 30 s when it is
 absent or not positive. A `received_at` more than `FutureSkew` (60 s) ahead of
 the reader's clock reads stale. These are the status.json reader's constants.
 
+## Backend URL
+
+The dispatcher passes its own backend URL to every runner it spawns. The
+signing-key route serves only direct requests from the backend's own machine,
+so the dispatcher must run there and use the plain loopback URL, with OIDC
+verification off. Against a remote backend every stage stops at `issue_key`.
+
 ## Runner credential custody (narrower than ADR-104 Q4)
 
 The dispatcher never forwards its own bearer to a runner it spawns. The runner
 environment has every `FISHHAWK_API_TOKEN` entry removed. The runner needs no
-bearer: the signing-key route is OIDC-or-open, prompt fetch and uploads are
+bearer: the signing-key route is OIDC-or-local, prompt fetch and uploads are
 Ed25519-signed, and the agent's bearer is the run-bound `fhm_` token the runner
 mints itself. This fits ADR-104 Q1, where the runner credential "may be the
 forwarded token", and it narrows Q4's description of the dispatcher token
