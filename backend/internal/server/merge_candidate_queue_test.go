@@ -517,8 +517,8 @@ func (g *mcqGitHub) client(t *testing.T) *githubclient.Client {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{
-		BaseURL: srv.URL,
-		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
+		BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &fakeTokenProvider{tok: "ghs_t"},
 		// Scaled, so a merge request a test deliberately holds open (the
 		// Shutdown drain tests) is never cut by the client's own timeout.
 		HTTP:   &http.Client{Timeout: timescale.D(30 * time.Second)},

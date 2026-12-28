@@ -20,6 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/prompt"
+	"github.com/kuhlman-labs/fishhawk/redaction"
 )
 
 // runStageCommand is the subprocess fishhawk_run_stage spawns.
@@ -2451,13 +2452,15 @@ func runStageParseGitHubRemote(raw string) (owner, name string, err error) {
 	case strings.HasPrefix(s, "ssh://git@github.com/"):
 		s = strings.TrimPrefix(s, "ssh://git@github.com/")
 	default:
-		return "", "", fmt.Errorf("remote %q is not a github.com URL", raw)
+		return "", "", fmt.Errorf("remote (%s) is not a plain github.com URL (https://github.com/owner/name or git@github.com:owner/name, without a user name or token)", redaction.DescribeGitOrigin(raw))
 	}
 	s = strings.TrimSuffix(s, "/")
 	s = strings.TrimSuffix(s, ".git")
 	parts := strings.SplitN(s, "/", 2)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", fmt.Errorf("remote %q is not owner/name", raw)
+	// The name is shown and passed on, so all of the remote must parse: a
+	// "?private_token=…" would otherwise become part of it.
+	if _, _, ok := redaction.GitOrigin(raw); !ok || len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("remote (%s) is not owner/name", redaction.DescribeGitOrigin(raw))
 	}
 	return parts[0], parts[1], nil
 }

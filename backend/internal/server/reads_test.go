@@ -1921,8 +1921,10 @@ func makeGlobalAuditEntries(n int) []*audit.Entry {
 		var stageID *uuid.UUID
 		category := "trace_uploaded"
 		if i%2 == 1 {
-			// Odd entries are global-chain (token issuance, etc.).
-			category = "installation_token_issued"
+			// Odd entries are global-chain. The category is one whose
+			// run-less rows a caller without a login may read
+			// (runlessOpenCategories): the callers here send none.
+			category = splitParentClosedCategory
 		} else {
 			runID = &rid
 			sid := uuid.New()

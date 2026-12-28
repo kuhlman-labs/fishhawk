@@ -262,7 +262,7 @@ func newMQMWorld(t *testing.T) *mqmWorld {
 	}
 	ps := httptest.NewServer(proxy)
 	t.Cleanup(ps.Close)
-	w.srv.cfg.GitHub = &githubclient.Client{BaseURL: ps.URL, Tokens: mqmTokens{}, HTTP: orig.HTTP, AppJWT: orig.AppJWT}
+	w.srv.cfg.GitHub = &githubclient.Client{BaseURL: ps.URL, WebBaseURL: testGitHubWebBaseURL, Tokens: mqmTokens{}, HTTP: orig.HTTP, AppJWT: orig.AppJWT}
 	w.srv.cfg.GateMerger = w.merger
 	w.audit = &mqmAudit{Repository: w.mcqFixture.audit}
 	w.srv.cfg.AuditRepo = w.audit

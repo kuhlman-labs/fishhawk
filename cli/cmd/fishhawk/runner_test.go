@@ -557,6 +557,35 @@ func TestParseGitHubRemote_Variants(t *testing.T) {
 	}
 }
 
+// TestOriginMessages_ShowNoCredential: the detection error, the doctor row and
+// the init note name an origin only when it parsed cleanly.
+func TestOriginMessages_ShowNoCredential(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://user:S3CRET@github.com/acme/widgets.git":        "github.com/acme/widgets",
+		"user:S3CRET@example.invalid:acme/widgets.git":           unrecognizedOrigin,
+		"user:S3CRET@gitlab.invalid:acme/widgets.git":            unrecognizedOrigin,
+		"https://github.com/S3CRET-one-segment":                  unrecognizedOrigin,
+		"https://github.com/acme/widgets?private_token=S3CRET":   unrecognizedOrigin,
+		"git@github.com:S3CRET@example.invalid:acme/widgets.git": unrecognizedOrigin,
+	} {
+		stubOrigin(t, in, nil)
+		_, err := detectGitHubRepo("")
+		if err == nil {
+			t.Fatalf("detectGitHubRepo(%q) succeeded, want a refusal", in)
+		}
+		target := resolveForgeTarget("", "", 0, "")
+		for where, got := range map[string]string{
+			"detection": err.Error(),
+			"doctor":    checkGitOrigin("").detail,
+			"init":      strings.Join(target.notes, "\n") + target.repo,
+		} {
+			if strings.Contains(got, "S3CRET") || !strings.Contains(got, want) {
+				t.Errorf("%s for %q = %q, want %q and no secret", where, in, got, want)
+			}
+		}
+	}
+}
+
 // fakeRunnerClientToken is the bearer withFakeHTTPClient's client carries, so
 // a test can assert the client's resolved token reached the sticky-comment
 // seam (#4483).

@@ -606,9 +606,9 @@ func newGitHubSweepStub(t *testing.T, branches ...string) (*githubSweepStub, *gi
 	srv := httptest.NewServer(http.HandlerFunc(st.serve))
 	t.Cleanup(srv.Close)
 	return st, &githubclient.Client{
-		BaseURL: srv.URL,
-		Tokens:  stub.StaticTokens{Value: "tok"},
-		HTTP:    srv.Client(),
+		BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: stub.StaticTokens{Value: "tok"},
+		HTTP:   srv.Client(),
 	}
 }
 

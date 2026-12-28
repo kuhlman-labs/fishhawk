@@ -96,9 +96,9 @@ func newPartialMergeGitHubClient(t *testing.T, stub *partialMergeGitHub) *github
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{
-		BaseURL: srv.URL,
-		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
 	}
 }
 
@@ -123,7 +123,7 @@ type partialMergeFixture struct {
 	implStg *run.Stage
 }
 
-const partialMergePRURL = "https://github.com/kuhlman-labs/fishhawk/pull/42"
+const partialMergePRURL = "https://github.com/x/y/pull/42"
 
 func newPartialMergeFixture(t *testing.T, delivery string, implState run.StageState, withReview bool) *partialMergeFixture {
 	t.Helper()

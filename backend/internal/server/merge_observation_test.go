@@ -1586,7 +1586,7 @@ func newGHFallbackMux(t *testing.T, installStatus int, installID int64) *ghFallb
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	m.client = &githubclient.Client{BaseURL: srv.URL, Tokens: m.tokens,
+	m.client = &githubclient.Client{BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL, Tokens: m.tokens,
 		HTTP: srv.Client(), AppJWT: func() (string, error) { return "jwt", nil }}
 	return m
 }
