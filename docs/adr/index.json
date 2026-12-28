@@ -400,7 +400,8 @@
       "supersedes": [],
       "superseded_by": [],
       "amended_by": [
-        "ADR-141"
+        "ADR-141",
+        "ADR-180"
       ],
       "applies_to": []
     },
@@ -1896,6 +1897,9 @@
       "status": "accepted",
       "supersedes": [],
       "superseded_by": [],
+      "amended_by": [
+        "ADR-180"
+      ],
       "applies_to": []
     },
     {
@@ -2327,6 +2331,19 @@
       "amends": [
         "ADR-177",
         "ADR-178"
+      ],
+      "applies_to": []
+    },
+    {
+      "id": "ADR-180",
+      "title": "Operator publication of a human-led pull request as the app",
+      "path": "docs/adr/180-operator-publication-as-the-app.md",
+      "status": "accepted",
+      "supersedes": [],
+      "superseded_by": [],
+      "amends": [
+        "ADR-035",
+        "ADR-146"
       ],
       "applies_to": []
     }

@@ -139,9 +139,9 @@ produces it):
 | Outcome | Result |
 |---|---|
 | `PredicateNonTrivialSatisfied` | admitted, `claim_verified: true` |
-| `PredicateTrivial` (spec parsed, declares no `min_permission` and no `member_of`) | admitted, `claim_verified: false` |
+| `PredicateTrivial` (rule parsed, declares no `min_permission` and no `member_of`) | admitted, `claim_verified: false` |
 | `PredicateNonTrivialRejected` | `ErrPredicateRejected` |
-| `PredicateUndeterminable` (no run, no cached spec, unparseable spec, identity provider unavailable/unconfigured) | `ErrPredicateUndeterminable` — fails CLOSED; an unreadable predicate is never trivial |
+| `PredicateUndeterminable` (no run, no readable rule on the default branch, a caller whose numeric forge ID is not proven, identity provider unavailable/unconfigured) | `ErrPredicateUndeterminable` — fails CLOSED; an unreadable predicate is never trivial |
 | any other value (incl. the zero value) | `ErrPredicateOutcomeInvalid` |
 
 ## Atomicity (`Store.Apply`)

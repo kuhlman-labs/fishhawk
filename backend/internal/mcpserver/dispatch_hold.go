@@ -211,9 +211,10 @@ WHO MAY CLEAR A WATCH-PROTECTED EPISODE (a watch set, or a supersede of one):
   - a human meeting EVERY declared leg of one approval gate of the held run
     (members, min_permission, member_of, approvers and not, including
     not:author)
-  - a captain-tier human. On a repository with no members-declaring gate the
-    captain tier is trivially met, so ANY human passing the credential gate
-    may clear: an accepted trade-off
+  - a captain-tier human (the repository's rule on its default branch). When
+    that rule declares no members, min_permission or member_of and carries no
+    legacy approvers gate, the captain tier is trivially met, so ANY human
+    passing the credential gate may clear: an accepted trade-off
   - every human leg needs a write:approvals token or a browser session; a
     write:runs-only token is refused (dispatch_hold_clear_forbidden,
     details.required_scope write:approvals)

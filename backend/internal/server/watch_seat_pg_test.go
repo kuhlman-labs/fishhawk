@@ -160,6 +160,7 @@ func (f *watchPG) requireRetiredBy(seat watchSeatAttachResponse, category string
 
 func TestWatchSeatPG_EndToEnd(t *testing.T) {
 	f := newWatchPG(t)
+	withRepoRule(f.srv, trivialSpec)
 	runID := uuid.New()
 	f.exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec)
 		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'running', 'local', $3)`, runID, watchPGRepo, trivialSpec)
@@ -324,7 +325,8 @@ func TestWatchSeatPG_CrewMessagesEndToEnd(t *testing.T) {
 		WatchSeatRepo: f.seats,
 		CrewMailbox:   crewmessage.NewMailbox(f.pool, 0),
 	})
-	// The captain claim derives the repository's approval predicate from a run.
+	// The captain claim reads the approval rule from the default branch.
+	withRepoRule(f.srv, trivialSpec)
 	f.exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec)
 		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'running', 'local', $3)`, uuid.New(), watchPGRepo, trivialSpec)
 	capB := f.bearer("github:captain", "write:approvals", "write:runs", "read:runs")
@@ -511,7 +513,8 @@ func TestWatchSeat_ReadsOverMCPHTTPCrewRoundTrip(t *testing.T) {
 	ts.Start()
 	mf := &mcpFixture{ts: ts, server: f.srv}
 
-	// The captain claim derives the repository's approval predicate from a run.
+	// The captain claim reads the approval rule from the default branch.
+	withRepoRule(f.srv, trivialSpec)
 	f.exec(`INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, workflow_spec)
 		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'running', 'local', $3)`, uuid.New(), watchPGRepo, trivialSpec)
 	capB := f.bearer("github:captain", "write:approvals", "write:runs", "read:runs")

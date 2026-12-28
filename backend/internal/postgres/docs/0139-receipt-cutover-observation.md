@@ -1,10 +1,15 @@
 # 0139 dormant receipt cutover observation
 
-[0139 up](../migrations/0139_receipt_cutover_observation.up.sql) reserves
-one private record for a later migration. **The table must remain empty.**
-There is no installer, observation, backfill, change to `runs` triggers,
-receipt writer, activation or cleanup. Existing run clients can continue
-writing. Even a completely empty database cannot establish unused history.
+[0139 up](../migrations/0139_receipt_cutover_observation.up.sql) creates
+an empty, write-blocked observation table. Its comment about a “later
+authorized migration” predates [ADR-179](../../../../docs/adr/179-receipt-cutover-administrative-command.md).
+Numbered migrations leave a fresh database inert. Existing run clients
+can keep writing. No deployment Job or server startup performs a cutover.
+
+The checks through [disposable reversal](#disposable-reversal-only) describe
+the **numbered boundary**. At a later version the same clean journal can
+accompany two different schemas. See [cutover states](#cutover-states)
+before interpreting evidence or planning recovery.
 
 ## Before crossing 0139
 
@@ -109,7 +114,7 @@ btree `receipt_cutover_observation_pkey` on `singleton` is expected.
 | --- | --- | --- |
 | `singleton` | boolean | `singleton` requires TRUE |
 | `database_service` | text | `service` requires nonempty text already trimmed using the explicit 0137 whitespace set, without ASCII controls under C collation |
-| `migration_version` | bigint | `version` requires greater than 139, the later migration |
+| `migration_version` | bigint | `version` requires > 139. Record the exact clean, authorized release migration version at cutover. Later migrations leave it unchanged. |
 | `observation_id` | uuid | `id` excludes the nil UUID |
 | `observed_at` | timestamptz | `instant` requires a finite observation |
 | `backend_pid` | integer | `pid` requires a positive PID |
@@ -167,6 +172,14 @@ Lock timeout gives 55P03. A shorter inherited statement timeout can win
 bound driver startup, advisory locking, journal writes, commit, physical
 release or total time. They cannot establish timely cutover.
 
+In golang-migrate v4.20.1 the migrator takes the same session advisory
+key twice at different stages. During pgx5 Open, `ensureVersionTable`
+calls `pg_advisory_lock` without a timer of its own. If the cutover holds
+the key, this first wait is bounded only by the migration connection's
+settings and can be indefinite. Only the later `Migrate.lock` call has
+the fixed 15-second limit. Neither wait uses the cutover owner's budgets.
+Avoid scheduling migrations during the run-write pause.
+
 Stop promotion. Preserve release, direction, first SQLSTATE, message,
 detail, context and Job logs. Prove the backend has exited. Check durable
 journal and physical objects independently on fresh connections. The
@@ -193,6 +206,12 @@ Preserve any observation or tracking for deployment authority reconciliation.
 
 ## Disposable reversal only
 
+On an installed clone, reversing later pairs to clean 139 preserves
+tracking. The 0139 down then refuses the attached tracker with P0001
+and leaves dirty 138. Stop there and discard the clone. The
+[0138 refusal tests](0138-run-terminal-clocks.md#disposable-reversal-only)
+use separate fixtures. The steps below apply to the inert boundary only.
+
 1. Exclude users and concurrent administration, including routine changes
    and unrelated trigger DDL. Verify clean 139 and the entire inert catalog
    above. Require the controlled owner with existing rights to take both
@@ -214,59 +233,84 @@ Preserve any observation or tracking for deployment authority reconciliation.
    disposable rollback continue with [0138](0138-run-terminal-clocks.md#disposable-reversal-only)
    then 0137 and 0136.
 
-## Installer still open
+## Cutover states
 
-[#6504](https://github.com/kuhlman-labs/fishhawk/issues/6504) still
-requires a separately reviewed, owner-only installer with PUBLIC execution
-revoked, no new grants and object resolution fixed to trusted objects.
-It needs its own later numbered migration and a local down that removes
-the installer or refuses. The [ADR-177 §2](../../../../docs/adr/177-receipt-retention-clock-and-database-privileges.md)
-question remains open. How will one numbered migration receive the
-authorized inputs and pre-armed timeouts? A separate call after a committed
-unlock would break atomicity.
+ADR-179 makes one exception to ADR-006. The “one atomic migration” of
+[ADR-177 §2](../../../../docs/adr/177-receipt-retention-clock-and-database-privileges.md)
+becomes **one owner transaction** run by an explicit `fishhawkd`
+administrative command using release SQL outside the numbered files.
+An ordinary up file has no attempt inputs. Its separate dirty and clean
+markers cannot enforce single use and can leave an aborted attempt
+blocking subsequent migrations.
+The [driver](../../receiptcutover/README.md) has only test callers and test
+authorities. There is no registered command, callable installer routine,
+cutover migration or journal update. This grants no deployment authority.
 
-- Schedule a quiet period and announce the run-write pause. Require
-  independent proof of no activation, receipt bindings, previous observation
-  or unresolved attempt. Before submission the deployment authority must
-  reserve a unique ID and durably consume a single-use authorization outside
-  the database. Record the unresolved attempt, service, migration, ID,
-  finite positive acquisition and total limits and designated observer.
-  The migration owner must validate this evidence, arm bounded lock and
-  statement waits and enforce an independent external deadline.
-- In **one transaction** exclude run writers, drain prior writes, then
-  recheck history, visibility, empty heaps, untouched protections and
-  absence of attachments at READ COMMITTED. Lift the 0138 and 0139 false
-  checks, record one database wall-clock instant with validated service,
-  migration, reserved ID and actual backend PID and session start, and
-  attach the exact enabled 0138 AFTER INSERT OR UPDATE FOR EACH ROW tracker
-  to `public.runs` without UPDATE OF or WHEN. Keep FORCE RLS and owner-only
-  access throughout. Refuse masked or missing backend identity. Only
-  `observed_at` marks the observation. No backfill or replacement. Leave
-  0137 blocked until separate receipt-writer authorization.
-- Under [ADR-178](../../../../docs/adr/178-receipt-cutover-timeouts.md)
-  start one unreset elapsed measurement before submission and any exclusion.
-  Count queueing and drain. Check both remaining budgets during acquisition.
-  The owner must prove the last required lock, including any later lock,
-  strictly before the acquisition deadline. After timely acquisition,
-  installation may continue within the total budget. Recheck total time
-  before statement return. Cancel promptly on exhaustion or uncertainty
-  and roll back while possible. Allow no extra time for commit.
-- Require physical release of every writer-blocking lock strictly before
-  the total deadline. Equality fails either bound. Neither final SQL nor
-  commit visibility proves release. Require the designated observer's
-  independent conservative upper bound through release, including pauses,
-  uncertainty and any probe release, matched to this attempt and backend.
-  Only the deployment authority can record timely installation after
-  independently confirming the committed service, migration, ID, instant,
-  backend, both bounds and continuous tracking. The row stores no
-  authorization, deadline verdict, admission or activation.
-- Reconcile against independent durable history across restart, outage,
-  restore or promotion. Retry only with proof the old attempt never
-  committed and cannot commit, fresh authorization and a new ID. Preserve
-  every committed observation and continuous tracking even after overrun.
-  Never repeat installation after commit. Unresolved history blocks retry
-  and use. Missing timing proof or late release blocks activation, attachment
-  and cleanup. Never reset the baseline.
+| State at the same migration version above 139 | Expected evidence |
+| --- | --- |
+| Inert, including after a proven abort from this state | All three false checks intact, all three heaps empty, tracker unattached |
+| Committed | Only the 0139 and 0138 false checks removed, one immutable observation, exact [tracking trigger](0138-run-terminal-clocks.md#tracking-after-cutover) attached. Clocks start on subsequent terminal transitions. |
+
+In both states retain the ALWAYS guard, owner-only rights, FORCE RLS and
+the 0137 receipt barrier. No old run, key, receipt, audit entry or progress
+row is rewritten. Later migrations must work and be tested in both states,
+preserving the observation and uninterrupted tracking. A mixed state,
+filtered read or missing external history requires investigation. Even a
+pristine snapshot cannot prove that a previous attempt never committed.
+
+### Write pause and evidence
+
+Schedule a quiet window and announce that run writes can queue through
+drain, checks, installation and transaction end. Decline cutover if a hard
+physical release deadline is required. An irreversible commit or slow
+rollback can hold writers beyond the authorized pause.
+
+Before any submission the authority must durably consume the exact
+single-use authorization outside PostgreSQL, reserve the ID as unresolved
+and name the observer and sole submitter. Bind the service, observation
+UUID, both finite positive limits, release version and Git SHA, and exact
+migration version. Require independent owner proof of the connected service
+and complete histories from both parties excluding activation, bindings,
+prior observation and unresolved predecessors. Fence competing privileged
+changes. After writer drain recheck all evidence, the clean release journal,
+unfiltered emptiness and the intact catalog with fresh READ COMMITTED
+statements under migration exclusion.
+
+Under [ADR-178 §§2–3](../../../../docs/adr/178-receipt-cutover-timeouts.md)
+measure both limits from one start before submission. The owner records
+the last required lock reply, including any later acquisition, strictly
+inside both limits. Installation may then pass the acquisition deadline.
+There is no extra time for COMMIT. The designated observer must independently
+bound **physical release of every writer-blocking lock** strictly before
+the total deadline. Match the attempt and PID/start. End the measurement
+after a successful independent check returns and any probe locks are
+released. Include pauses, gaps and uncertainty. Equality fails. Neither
+final SQL, a visible commit nor writer latency establishes timely release.
+
+### Cutover failure and recovery
+
+Stop on failure or uncertainty. Cancel outstanding work and roll back on
+the original session while possible. Preserve the claim, phase, error,
+release, backend identity, timing and lock evidence. Do not reconnect,
+resubmit COMMIT, force the journal or attempt a production down. Check
+durable state independently. Only the deployment authority can reconcile
+against complete external history under ADR-178 §4, including after
+restart, outage, restore or promotion.
+
+| Evidence | Required response |
+| --- | --- |
+| Refusal before submission | Do not infer the outcome of any earlier attempt or reuse a consumed authorization. |
+| Proven terminal abort | Require independent proof that the attempt never committed and cannot commit. Only then could a new ID and fresh authorization meet the original prerequisites. |
+| Unknown, including loss of the COMMIT reply | Keep the attempt unresolved. Block repeat installation, activation, receipt attachment and cleanup. A missing row, even after restore, cannot prove abort. |
+| Committed, even late | Never repeat or replace. Preserve the observation and continuous tracking. Use reviewed forward repair under ADR-006. |
+
+Only the authority can confirm timely installation, matching the committed
+service, migration version, ID, `observed_at`, PID/start and tracking to
+the external build record and both original bounds. Missing proof or an
+overrun blocks activation, attachment and cleanup. A delayed reply requires
+independent evidence of both bounds. A known overrun cannot be waived or
+remeasured. Using a late observation or relaxing either limit requires
+another ADR. Timely installation alone grants no admission or activation.
 
 [#6466](https://github.com/kuhlman-labs/fishhawk/issues/6466) retains
 external authorization, release evidence and admission. Keep the
@@ -291,19 +335,9 @@ commit. Missing proof blocks expiry.
 
 ## Integrated verification
 
-The operator runs the integrated head on disposable PostgreSQL 16.16
-fixtures under both the bootstrap superuser and the gate's non-superuser
-CREATEDB CREATEROLE BYPASSRLS login. Record route, server version 160016
-and actual role flags from `TestPG16PrincipalProfile`. Require the
-`TestReceiptCutover` suites, historical clients, PG16, operator receipts,
-terminal clocks, embedded files, partial migration and reversals for
-0136–0139 and plan defects on both routes. Record fixture and uncached
-whole-package race times and investigate skips or regressions. An external
-fixture or a skip cannot substitute for either profile.
-
-Compare separate disposable backend exports of merged 0138 and the
-integrated head. Record the same sqlc version for both and regenerate
-all 18 entries of `backend/sqlc.yaml` in each export, never in the checkout.
-Compare regenerated outputs to each other. Allow only an unused observation
-model in `models.go` or no difference. Reject changes to queries, existing
-models, interfaces or callers.
+Run the [two-profile matrix](../../receiptcutover/README.md#integrated-verification)
+at the integrated SHA. The original 0139 sqlc comparison applies only to
+the 0138 → 0139 schema change. For that comparison regenerate all entries
+with the same sqlc version in separate disposable exports of those two
+revisions. Allow only an unused observation model in `models.go` or no
+difference. The administrative transaction adds no numbered schema input.

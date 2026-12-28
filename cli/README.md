@@ -587,7 +587,7 @@ Device login accepts `--adr-ratify` (off by default), `--provider` (`github` by 
 
     go install github.com/kuhlman-labs/fishhawk/cli/cmd/fishhawk@latest
 
-Standalone installation requires a published `credstore` pin with the APIs used by the CLI, including `StoreRatification` and `RatificationPath`. Until the post-merge pin update for #6355, build from the workspace with `go build ./cli/cmd/fishhawk` from the repository root.
+Standalone installation requires a published `credstore` pin with the APIs used by the CLI, including `StoreRatification` and `RatificationPath`.
 
 `cli/go.mod` carries NO `replace` directive — `go install` refuses a module with one ([go.dev/ref/mod#go-install](https://go.dev/ref/mod#go-install)) — and requires the sibling `credstore` module by **pseudo-version** instead (#4117). `cmd/fishhawk/gomod_test.go`'s `TestCLIModuleIsGoInstallable` pins that precondition: no `replace` (single-line or block), a pseudo-version credstore require, and both `go.sum` hashes for exactly that version. A plain `go build` cannot catch a regression there, because workspace mode ignores both.
 

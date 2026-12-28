@@ -16,7 +16,6 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/delegationconfirm"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/digest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/handoverbrief"
-	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
 )
@@ -76,67 +75,6 @@ workflows:
 
 func captainRunRow(specBytes []byte) *run.Run {
 	return &run.Run{Repo: captainUnitRepo, WorkflowID: "feature_change", WorkflowSpec: specBytes}
-}
-
-// TestClassifyRepoPredicate_Trichotomy pins one case per outcome AND per
-// undeterminable basis: an unreadable predicate is NEVER trivial.
-func TestClassifyRepoPredicate_Trichotomy(t *testing.T) {
-	cases := []struct {
-		name      string
-		runs      run.Repository
-		idp       *fakeIdentityProvider
-		want      captain.PredicateOutcome
-		wantBasis string
-	}{
-		{"no run repository", nil, nil, captain.PredicateUndeterminable, "undeterminable:no_run_repository"},
-		{"list runs failed", &captainRunRepo{err: errors.New("db down")}, nil, captain.PredicateUndeterminable, "undeterminable:list_runs_failed"},
-		{"no run", &captainRunRepo{}, nil, captain.PredicateUndeterminable, "undeterminable:no_run"},
-		{"no cached spec", &captainRunRepo{rows: []*run.Run{captainRunRow(nil)}}, nil, captain.PredicateUndeterminable, "undeterminable:no_cached_spec"},
-		{"malformed spec", &captainRunRepo{rows: []*run.Run{captainRunRow([]byte("version: [not yaml"))}}, nil, captain.PredicateUndeterminable, "undeterminable:spec_unparseable"},
-		{"legacy approvers gate", &captainRunRepo{rows: []*run.Run{captainRunRow([]byte(dashSpec))}}, nil, captain.PredicateUndeterminable, "undeterminable:legacy_approvers_gate"},
-		{"trivial", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{}))}}, nil, captain.PredicateTrivial, captainTrivialBasis},
-		{"non-trivial satisfied", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}},
-			&fakeIdentityProvider{perm: identity.PermissionAdmin}, captain.PredicateNonTrivialSatisfied, "min_permission:admin"},
-		{"non-trivial rejected", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}},
-			&fakeIdentityProvider{perm: identity.PermissionRead}, captain.PredicateNonTrivialRejected, "min_permission:admin"},
-		{"identity unavailable", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}},
-			&fakeIdentityProvider{permErr: identity.ErrRateLimited}, captain.PredicateUndeterminable, "undeterminable:identity_unavailable"},
-		{"identity unconfigured", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"admin", ""}))}},
-			nil, captain.PredicateUndeterminable, "undeterminable:identity_unconfigured"},
-		{"member_of satisfied", &captainRunRepo{rows: []*run.Run{captainRunRow(captainApprovalSpec([2]string{"", "acme/leads"}))}},
-			&fakeIdentityProvider{member: true}, captain.PredicateNonTrivialSatisfied, "member_of:acme/leads"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{RunRepo: tc.runs}
-			if tc.idp != nil {
-				cfg.IdentityProvider = tc.idp
-			}
-			s := New(cfg)
-			got, basis := s.classifyRepoPredicate(context.Background(), captainUnitRepo, "github:claimant")
-			if got != tc.want || basis != tc.wantBasis {
-				t.Errorf("classifyRepoPredicate = (%d, %q), want (%d, %q)", got, basis, tc.want, tc.wantBasis)
-			}
-		})
-	}
-}
-
-// TestClassifyRepoPredicate_UsesNewestRunSpec: the predicate is read from
-// the repo's NEWEST run only (Limit 1, repo-filtered) — an older run's
-// stricter spec does not apply.
-func TestClassifyRepoPredicate_UsesNewestRunSpec(t *testing.T) {
-	rr := &captainRunRepo{rows: []*run.Run{
-		captainRunRow(captainApprovalSpec([2]string{})),
-		captainRunRow(captainApprovalSpec([2]string{"admin", ""})),
-	}}
-	s := New(Config{RunRepo: rr})
-	got, _ := s.classifyRepoPredicate(context.Background(), captainUnitRepo, "github:claimant")
-	if got != captain.PredicateTrivial {
-		t.Errorf("outcome = %d, want trivial from the newest run's spec", got)
-	}
-	if len(rr.filters) != 1 || rr.filters[0].Limit != 1 || rr.filters[0].Repo != captainUnitRepo {
-		t.Errorf("ListRuns filters = %+v, want one Limit-1 call for %s", rr.filters, captainUnitRepo)
-	}
 }
 
 // TestFoldRepoApprovals_StrictestPerDimension: every approval gate of every

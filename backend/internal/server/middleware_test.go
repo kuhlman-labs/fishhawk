@@ -1042,7 +1042,7 @@ func TestBearerAuth_RatificationSnapshot(t *testing.T) {
 	}
 	t.Run("cookie_wins", func(t *testing.T) {
 		sessions := stubSessionAuth{
-			user: &auth.User{ID: "local-user", Provider: "gitlab", GitHubLogin: "alice"},
+			user: &auth.User{ID: "local-user", Provider: "gitlab", GitHubUserID: 77, GitHubLogin: "alice"},
 			sess: &auth.Session{ID: "browser", AccountID: uuid.NewString()},
 		}
 		var id Identity
@@ -1054,7 +1054,8 @@ func TestBearerAuth_RatificationSnapshot(t *testing.T) {
 		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: "synthetic-session"})
 		h.ServeHTTP(httptest.NewRecorder(), req)
 		if id.Subject != "gitlab:alice" || id.UserID != "local-user" || id.SessionID != "browser" ||
-			id.AccountID != sessions.sess.AccountID || id.TokenID != "" || id.forgeProvider != "" || id.forgeHost != "" || id.forgeUserID != 0 {
+			id.AccountID != sessions.sess.AccountID || id.TokenID != "" || id.forgeProvider != "" || id.forgeHost != "" || id.forgeUserID != 0 ||
+			id.sessionForgeUserID != 77 {
 			t.Error("cookie identity was lost or inherited bearer evidence")
 		}
 		refuse(t, id, identity.CredentialSession)

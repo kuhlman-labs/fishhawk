@@ -598,7 +598,7 @@ func (c *Client) GetFile(ctx context.Context, scope forge.CredentialScope, repo 
 		Encoding string `json:"encoding"` // "base64"
 		Type     string `json:"type"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxFileResponse)).Decode(&body); err != nil {
 		return nil, fmt.Errorf("githubclient: decode file: %w", err)
 	}
 	if body.Type != "" && body.Type != "file" {
@@ -619,6 +619,39 @@ func (c *Client) GetFile(ctx context.Context, scope forge.CredentialScope, repo 
 		Content: decoded,
 		SHA:     body.SHA,
 	}, nil
+}
+
+// ErrInstallationBase means an installation's configured API base is unusable:
+// a configuration fault that no retry clears.
+var ErrInstallationBase = errors.New("githubclient: unusable installation base")
+
+// installationBaseError marks a cause as ErrInstallationBase and keeps its text,
+// which callers match on.
+type installationBaseError struct{ error }
+
+func (e installationBaseError) Unwrap() []error { return []error{ErrInstallationBase, e.error} }
+
+// maxFileResponse bounds a contents or installation reply. The Contents API
+// inlines at most 1 MiB of file, so a longer reply is cut and fails to decode.
+const maxFileResponse = 8 << 20
+
+// GetDefaultBranchWorkflowSpec reads `.fishhawk/workflows.yaml` at the head of
+// repo's default branch and returns the REST base it was read from, so a
+// caller can tell which GitHub instance supplied it. The base is resolved
+// once: one installation override serves the whole read. ErrNotInstalled means
+// the App is not installed, ErrNotFound that the file is absent.
+func (c *Client) GetDefaultBranchWorkflowSpec(ctx context.Context, repo RepoRef) (*FileContent, string, error) {
+	installation, err := c.GetRepoInstallation(ctx, repo)
+	if err != nil {
+		return nil, "", err
+	}
+	base, err := c.applyInstallationBaseURL(ctx, c.endpoint(""), installation)
+	if err != nil {
+		return nil, "", err
+	}
+	pinned := &Client{BaseURL: base, Tokens: c.Tokens, HTTP: c.HTTP}
+	file, err := pinned.GetWorkflowSpec(ctx, forge.FromGitHubInstallationID(installation), repo, "")
+	return file, base, err
 }
 
 // GetWorkflowSpec is the canonical wrapper around GetFile for
@@ -4060,7 +4093,7 @@ func (c *Client) GetRepoInstallation(ctx context.Context, repo RepoRef) (int64, 
 	var body struct {
 		ID int64 `json:"id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxFileResponse)).Decode(&body); err != nil {
 		return 0, fmt.Errorf("githubclient: decode installation: %w", err)
 	}
 	if body.ID == 0 {
@@ -4295,12 +4328,12 @@ func (c *Client) applyInstallationBaseURL(ctx context.Context, rawURL string, in
 	// Validate BEFORE the token ships: an override that is not a well-formed
 	// https URL fails closed rather than transmitting to an unvalidated host.
 	if err := account.ValidateResolvedBaseURL(resolved); err != nil {
-		return "", err
+		return "", installationBaseError{err}
 	}
 	// Optional host allowlist: a configured allowlist pins the resolved host
 	// before the token ships. Empty allowlist = scheme/parse validation only.
 	if len(c.AllowedInstallationHosts) > 0 && !account.HostAllowed(resolved, c.AllowedInstallationHosts) {
-		return "", fmt.Errorf("githubclient: installation base url host not in configured allowlist: %q", resolved)
+		return "", installationBaseError{fmt.Errorf("githubclient: installation base url host not in configured allowlist: %q", resolved)}
 	}
 	// Swap the API base for the resolved base, preserving the path+query built
 	// by endpoint(). A trailing slash on the resolved base is trimmed so a

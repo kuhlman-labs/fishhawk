@@ -3,7 +3,9 @@ package adrclause
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -27,6 +29,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/repodoc"
@@ -54,9 +57,49 @@ type orchardPermissions struct {
 	checked []string
 }
 
-func (p *orchardPermissions) PermissionLevel(_ context.Context, repo, subject string) (identity.Permission, error) {
+// PermissionIdentity names the current holder of each login that claims.
+func (p *orchardPermissions) PermissionIdentity(_ context.Context, repo, subject string) (identity.ForgeUser, identity.Permission, error) {
 	p.checked = append(p.checked, repo+"/"+subject)
-	return identity.PermissionWrite, nil
+	id := map[string]int64{"github:alice": 71, "github:carol": 73}[subject]
+	return identity.ForgeUser{Provider: "github", Subject: subject, Host: "forge.example", UserID: id}, identity.PermissionWrite, nil
+}
+
+func (p *orchardPermissions) VerifyDeviceIdentity(context.Context, string) (identity.ForgeUser, error) {
+	return identity.ForgeUser{}, errors.New("not used")
+}
+
+type orchardToken struct{}
+
+func (orchardToken) Token(context.Context, int64) (string, error) { return "installation", nil }
+
+// orchardAPI answers the forge's REST requests in memory.
+type orchardAPI struct{ http.Handler }
+
+func (a orchardAPI) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
+// orchardRepository serves rule as the workflow file of the default branch.
+func orchardRepository(t *testing.T, rule *string) *githubclient.Client {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v3/repos/"+orchard+"/installation", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"id":1}`)
+	})
+	mux.HandleFunc("GET /api/v3/repos/"+orchard+"/contents/"+githubclient.WorkflowSpecPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("ref") {
+			t.Errorf("the rule was read at %s, not at the default branch", r.URL)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"type": "file", "encoding": "base64", "sha": "rule",
+			"content": base64.StdEncoding.EncodeToString([]byte(*rule))})
+	})
+	client := githubclient.New(orchardToken{})
+	client.BaseURL = "https://forge.example/api/v3"
+	client.AppJWT = func() (string, error) { return "app", nil }
+	client.HTTP = &http.Client{Transport: orchardAPI{mux}}
+	return client
 }
 
 // Keep the configured forge authority on every request. The private TLS
@@ -116,6 +159,7 @@ type orchardServer struct {
 	handler     http.Handler
 	observer    pgx.Tx
 	permissions *orchardPermissions
+	rule        *string
 }
 
 func (s orchardServer) tenant(t *testing.T, key string, trivial bool, members ...string) uuid.UUID {
@@ -130,13 +174,14 @@ func (s orchardServer) tenant(t *testing.T, key string, trivial bool, members ..
 			t.Fatal(err)
 		}
 	}
-	spec := orchardWorkflow + "              min_permission: write\n"
+	*s.rule = orchardWorkflow + "              min_permission: write\n"
 	if trivial {
-		spec = orchardWorkflow + "              members: [alice]\n"
+		*s.rule = orchardWorkflow + "              members: [alice]\n"
 	}
+	// The run links the workspace to the repository and caches no rule.
 	if _, err := s.pool.Exec(t.Context(), `INSERT INTO runs
-		(id,account_id,repo,workflow_id,workflow_sha,trigger_source,state,runner_kind,workflow_spec)
-		VALUES (gen_random_uuid(),$1,$2,'feature_change','sha','cli','succeeded','local',$3)`, id, orchard, []byte(spec)); err != nil {
+		(id,account_id,repo,workflow_id,workflow_sha,trigger_source,state,runner_kind)
+		VALUES (gen_random_uuid(),$1,$2,'feature_change','sha','cli','succeeded','local')`, id, orchard); err != nil {
 		t.Fatal(err)
 	}
 	return id
@@ -315,12 +360,12 @@ func newOrchardServer(t *testing.T) (orchardServer, func()) {
 	t.Helper()
 	pool := pgtest.NewPool(t)
 	oauth, stop := orchardOAuth(t)
-	permissions := &orchardPermissions{}
+	permissions, rule := &orchardPermissions{}, new(string)
 	h := server.New(server.Config{
 		Addr: "127.0.0.1:0", AuthRepo: auth.NewPostgresRepository(pool), AuthRedirectAfterLogin: "/app",
 		AuthMembership: auth.NewMembershipResolver(auth.NewAccountMembershipStore(accountdb.New(pool)), nil),
 		AccountRoles:   account.NewStore(accountdb.New(pool)), APITokenRepo: apitoken.NewPostgresRepository(pool),
-		GitHubOAuth: oauth, IdentityProvider: permissions, RunRepo: run.NewPostgresRepository(pool),
+		GitHub: orchardRepository(t, rule), GitHubOAuth: oauth, IdentityProvider: permissions, RunRepo: run.NewPostgresRepository(pool),
 		CaptainStore: captain.NewStore(pool), AuditRepo: audit.NewPostgresRepository(pool),
 	}).Handler()
 	observer, err := pool.BeginTx(t.Context(), pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly})
@@ -328,7 +373,7 @@ func newOrchardServer(t *testing.T) (orchardServer, func()) {
 		stop()
 		t.Fatal(err)
 	}
-	return orchardServer{pool, h, observer, permissions}, func() {
+	return orchardServer{pool, h, observer, permissions, rule}, func() {
 		stop()
 		_ = observer.Rollback(t.Context())
 		pool.Close()

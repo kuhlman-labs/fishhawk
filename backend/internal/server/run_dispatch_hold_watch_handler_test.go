@@ -95,6 +95,9 @@ func newWatchHoldHandlerFixtureIDP(t *testing.T, generation int, idp identity.Id
 	cfg := Config{Addr: "127.0.0.1:0", RunRepo: f.rr, AuditRepo: &watchHoldHandlerAudit{f.aud}, CampaignRepo: f.cmp, WatchSeatRepo: f.seats}
 	if idp != nil {
 		cfg.IdentityProvider = idp
+		if fake, ok := idp.(*fakeIdentityProvider); ok {
+			cfg.IdentityProvider = &repoRuleIDP{fakeIdentityProvider: fake}
+		}
 	}
 	f.s = New(cfg)
 	return f
@@ -349,11 +352,12 @@ func TestWatchHold_WatchClearOfForeignEpisodeRefused(t *testing.T) {
 }
 
 // watchHoldHandlerGateRun stamps r with the policy fixture's repository,
-// workflow and spec.
+// workflow and spec, and puts the same spec on the default branch.
 func (f *watchHoldHandlerFixture) gateRun(r *run.Run, spec []byte) {
 	f.rr.mu.Lock()
 	r.Repo, r.WorkflowID, r.WorkflowSpec = watchHoldPolicyRepo, "feature_change", spec
 	f.rr.mu.Unlock()
+	withRepoRule(f.s, spec)
 }
 
 // H9 / H10: a human clears a watch-set episode only by meeting a gate (H9) or,

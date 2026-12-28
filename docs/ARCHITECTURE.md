@@ -34,7 +34,7 @@ Consolidated from the resolved ADRs (#65–#73, #78). Each row links to the issu
 | HTTP server / router | stdlib `net/http` + Go 1.22 method-aware `ServeMux` | session decision (CLAUDE.md) |
 | Logger | `log/slog` (stdlib) with JSON handler | (E3.2 #42) |
 | DB driver / access | `pgx/v5` + `sqlc` codegen; queries in `*.sql`, generated Go in `internal/<feature>/db/` | #66 |
-| DB migrations | `golang-migrate/migrate` v4; `.up.sql/.down.sql` files; deploy-time application via `fishhawkd migrate` subcommand. Data migrations (operations that can't be expressed in idempotent SQL) ship as `fishhawkd` subcommands — e.g. `audit-rehash` in `backend/internal/auditrehash` rewrites `entry_hash` + `prev_hash` under the canonical hash algorithm (#302). The append-only triggers on `audit_entries` get temporarily disabled inside the rehash transaction so the operation is safely scoped — rollback restores the trigger if anything fails. | #70 |
+| DB migrations | `golang-migrate/migrate` v4 applies numbered `.up.sql/.down.sql` files at deploy time via `fishhawkd migrate`. [ADR-179](adr/179-receipt-cutover-administrative-command.md) permits only the receipt cutover to change schema outside those files in one administrative transaction. Migration version alone cannot establish cutover state. Data migrations (operations that can't be expressed in idempotent SQL) ship as `fishhawkd` subcommands — e.g. `audit-rehash` in `backend/internal/auditrehash` rewrites `entry_hash` + `prev_hash` under the canonical hash algorithm (#302). The append-only triggers on `audit_entries` get temporarily disabled inside the rehash transaction so the operation is safely scoped — rollback restores the trigger if anything fails. | #70 |
 | Object storage | AWS S3 (prod) + RustFS via docker-compose (dev; replaced MinIO after its Docker Hub images were deleted, #3386) | #67 |
 | Trace bundle format | JSON Lines + gzip (`*.jsonl.gz`); one event per line with manifest + trailer | #71 |
 | Trace signing | Ed25519 over `sha256(raw_bundle_bytes)`; per-run ephemeral keys, 30-min TTL | #72 |
@@ -519,6 +519,7 @@ Resolution is PER RUN FORGE (#3466): the run row's `InstallationRef` → `observ
 |---|---|
 | Agent context budgets and navigation | `scripts/check-agent-context` — root instruction, skill and task-guide budgets plus local link and mirror checks; contract: `docs/agents/README.md` (#4886). |
 | What does v0 ship? | `docs/MVP_SPEC.md` §9, §13 |
+| Receipt cutover (ADR-179) | [`backend/internal/receiptcutover/README.md`](../backend/internal/receiptcutover/README.md) covers the owner transaction, release catalog and two-profile tests. |
 | 5xx error-cause redaction (E67.15 / #2587) | `backend/internal/server/errors.go` — `writeError` redacts 5xx `details` to a default-deny allow-list, sets `error_ref` (= `X-Request-ID`), and logs the full cause keyed by that ref; 4xx unchanged. Long form: `backend/internal/server/README.md`. |
 | Why a decision was made | `docs/adr/` (`docs/adr/index.json` for machines) for backfilled ADRs; the corresponding closed ADR issue (`gh issue list --label adr --state closed`) for ADRs not yet backfilled |
 | ADR record + gate (E78.1 / #3722) | `docs/adr/` — one `NNN-slug.md` per ADR (front matter + tracker body verbatim) plus `index.json`, checked by `scripts/check-adr` in `scripts/test verify`; contract: `docs/adr/README.md` |

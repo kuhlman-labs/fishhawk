@@ -26456,12 +26456,17 @@ paths:
       summary: Claim a vacant captain seat
       description: |
         A fallback claim of a VACANT seat, gated on the repository's approval
-        predicate: the spec cached on the repository's NEWEST run, folded
-        strictest-per-dimension across every approval gate (strictest
+        predicate: the workflow file at the head of the repository's DEFAULT
+        BRANCH, read from the forge when the claim is made (never a run's
+        cached spec), folded strictest-per-dimension across every approval gate
+        (strictest
         `min_permission`, union of `member_of`). A positively trivial predicate
         (neither declared) admits the claim with `claim_verified: false`; a
         non-trivial predicate the claimant satisfies admits it with
-        `claim_verified: true`. Every claim records `predicate_basis`,
+        `claim_verified: true`. A non-trivial predicate counts only when the
+        forge reports the numeric account ID the credential is bound to; a
+        browser session carries one, a static token does not. On a GitLab
+        repository the rule cannot be read yet, so every claim is refused. Every claim records `predicate_basis`,
         `previous_captain` (when one exists — including after a relinquish) and
         `page_pending: true` (the recorded obligation to page, delivered by
         E77.6 #3740 / E60.3 #2292).
@@ -26510,10 +26515,16 @@ paths:
         '422':
           description: |
             `captain_predicate_undeterminable` — the repository's approval
-            predicate could not be resolved (no run, no cached spec, an
-            unparseable spec, a legacy `approvers` gate, or an identity provider
-            that is unavailable/unconfigured); `details.predicate_basis` names
-            which. Fails CLOSED: an unreadable predicate is never trivial.
+            predicate could not be resolved (no run, no rule on the default
+            branch, a rule or forge that could not be read, an unparseable rule,
+            a legacy `approvers` gate, a missing or different numeric forge
+            account ID, a GitLab repository, an owner registered here on two
+            forges, or an identity provider that is
+            unavailable/unconfigured); `details.predicate_basis` names which,
+            `details.retryable` is true when only a read failed and trying again
+            may help, and `details.remedy` says what to do when there is
+            something to do. Fails CLOSED: an unreadable predicate is never
+            trivial.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -36637,8 +36648,9 @@ paths:
         is cleared or renewed by another caller only with the clear
         authority: the forge-verified sitting captain, a human meeting every
         leg of one of the run's approval gates (`not: author` included), or a
-        captain-tier human, each on a `write:approvals` token or a browser
-        session; an agent never. A refused act is 403
+        captain-tier human (the repository's rule read from its default
+        branch; not available on a GitLab repository yet), each on a
+        `write:approvals` token or a browser session; an agent never. A refused act is 403
         `dispatch_hold_clear_forbidden` / `dispatch_hold_renew_forbidden`
         with one deduplicated `run_dispatch_hold_clear_refused` row per
         (set sequence, actor, code); an unevaluable one is 503
@@ -36904,13 +36916,17 @@ paths:
         subject and same partition), may release it. Any other release needs
         captain tier computed in the caller's own partition: the sitting
         captain (ADR-083 rule 2), or a caller meeting the repository's
-        strictest human gate predicate (rule 4), recorded `identity_verified:
-        false` when the predicate is trivial. A trivial predicate derived
-        from a run outside the caller's partition, or a captain seated by a
-        trivial claim whose partition holds no run or campaign of the
+        strictest human gate predicate (rule 4), read from the repository's
+        default branch by the captain claim's own rules and recorded
+        `identity_verified: false` when the predicate is trivial. On a GitLab
+        repository the rule cannot be read yet, so only the engager and the
+        sitting captain can release. A trivial predicate of a caller linked to
+        the repository only by a run outside its partition, or a captain
+        seated by a trivial claim whose partition holds no run or campaign of the
         repository, does not count. Without captain tier the release is `403
-        all_stop_release_forbidden`. When the captain basis cannot be read,
-        or the predicate's run list or identity read failed, the release
+        all_stop_release_forbidden`, with `details.remedy` when there is one.
+        When the captain basis cannot be read, or the predicate's run list,
+        rule or identity read failed, the release
         answers `503 repository_all_stop_unavailable`, never 403. A captain-tier human of
         the untenanted partition can release any stop, and one of any account
         can release an untenanted stop (a bound-side release,

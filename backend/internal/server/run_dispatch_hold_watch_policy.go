@@ -411,10 +411,10 @@ func (o clearLegOutcome) String() string {
 //     min_permission and member_of, the legacy approvers list, and not:
 //     author). A count-only gate is met by any human past the credential
 //     gate.
-//  3. Captain tier (classifyRepoPredicateNewest): non-trivial satisfied
-//     admits; trivial admits unverified unless the spec that tier folded (the
-//     repository's newest run's, read once) declares any approvals.members
-//     gate. The held run's own spec never decides this exception.
+//  3. Captain tier (classifyRepoRule): non-trivial satisfied admits; trivial
+//     admits unverified unless the rule that tier folded (the default
+//     branch's, read once) declares any approvals.members gate. No run's spec
+//     decides this exception.
 //
 // Nothing admitted: 503 dispatch_hold_clear_unevaluable when some leg was
 // transient, else 403 dispatch_hold_clear_forbidden with each leg's result.
@@ -473,14 +473,14 @@ func (s *Server) dispatchHoldClearAuthority(ctx context.Context, id Identity, ru
 		note(fmt.Sprintf("%s[%d]", dispatchHoldAuthorityApprovalGate, i), o, basis)
 	}
 
-	// 3. Captain tier. The members exception reads the SAME spec the tier
-	// folded (the repository's newest run, one read), never the held run's.
-	outcome, basis, newest := s.classifyRepoPredicateNewest(ctx, runRow.Repo, id.Subject)
+	// 3. Captain tier. The members exception reads the SAME rule the tier
+	// folded (the default branch's, one read), never a run's.
+	outcome, basis, rule := s.classifyRepoRule(ctx, runRow.Repo, id, runRow)
 	switch outcome {
 	case captain.PredicateNonTrivialSatisfied:
 		return &dispatchHoldAuthority{Kind: dispatchHoldAuthorityCaptainTier, Basis: basis}, nil
 	case captain.PredicateTrivial:
-		if watchHoldNewestDeclaresMembers(newest) {
+		if rule == nil || watchHoldSpecDeclaresMembers(rule) {
 			note(dispatchHoldAuthorityCaptainTier, clearLegNotMet, "trivial_excluded:members_gate")
 		} else {
 			return &dispatchHoldAuthority{Kind: dispatchHoldAuthorityCaptainTier, Basis: basis, Unverified: true}, nil
@@ -488,13 +488,17 @@ func (s *Server) dispatchHoldClearAuthority(ctx context.Context, id Identity, ru
 	case captain.PredicateNonTrivialRejected:
 		note(dispatchHoldAuthorityCaptainTier, clearLegNotMet, basis)
 	default:
-		if basis == "undeterminable:list_runs_failed" || basis == "undeterminable:identity_unavailable" {
+		if repoRuleRetryable(basis) {
 			note(dispatchHoldAuthorityCaptainTier, clearLegTransient, basis)
 		} else {
 			note(dispatchHoldAuthorityCaptainTier, clearLegNotMet, basis)
 		}
 	}
 
+	remedy := "ask the sitting captain (on a forge-verified credential), or a human meeting every leg of one of the run's approval gates, to clear it"
+	if r := repoRuleRemedy(basis, false); r != "" {
+		remedy += "; for the captain tier: " + r
+	}
 	if transient {
 		return nil, &watchHoldRefusal{Status: http.StatusServiceUnavailable, Code: dispatchHoldCodeClearUnevaluable,
 			Message: "no clear-authority leg admitted the caller and at least one could not be evaluated; retry",
@@ -503,7 +507,7 @@ func (s *Server) dispatchHoldClearAuthority(ctx context.Context, id Identity, ru
 	return nil, &watchHoldRefusal{Status: http.StatusForbidden, Code: dispatchHoldCodeClearForbidden,
 		Message: "the caller is not the forge-verified sitting captain, meets none of the run's approval gates, and is not captain tier",
 		Details: map[string]any{"run_id": runRow.ID.String(), "reason": "no_authority", "legs": legs,
-			"remedy": "ask the sitting captain (on a forge-verified credential), or a human meeting every leg of one of the run's approval gates, to clear it"}}
+			"remedy": remedy}}
 }
 
 // watchHoldRunApprovalGates returns the approval gates of runRow's cached
@@ -530,21 +534,6 @@ func watchHoldRunApprovalGates(runRow *run.Run) ([]spec.Gate, string) {
 		}
 	}
 	return out, ""
-}
-
-// watchHoldNewestDeclaresMembers parses the spec cached on newest, the run
-// classifyRepoPredicateNewest folded, and reports whether it declares any
-// approvals.members gate. A trivial outcome implies newest's spec parsed; a
-// nil or unparseable one still FAILS CLOSED (reads as declaring members).
-func watchHoldNewestDeclaresMembers(newest *run.Run) bool {
-	if newest == nil {
-		return true
-	}
-	parsed, err := spec.ParseBytes(newest.WorkflowSpec)
-	if err != nil {
-		return true
-	}
-	return watchHoldSpecDeclaresMembers(parsed)
 }
 
 // watchHoldSpecDeclaresMembers reports whether any approval gate of any

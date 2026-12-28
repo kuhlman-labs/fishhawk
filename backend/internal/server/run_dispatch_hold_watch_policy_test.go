@@ -66,9 +66,9 @@ func newWatchHoldPolicyFixture(t *testing.T, specBytes []byte, idp *fakeIdentity
 	f.runs = &captainRunRepo{rows: []*run.Run{f.held}}
 	cfg := Config{Addr: "127.0.0.1:0", RunRepo: f.runs, AuditRepo: f.aud}
 	if idp != nil {
-		cfg.IdentityProvider = idp
+		cfg.IdentityProvider = &repoRuleIDP{fakeIdentityProvider: idp}
 	}
-	f.s = New(cfg)
+	f.s = withRepoRule(New(cfg), specBytes)
 	return f
 }
 
@@ -93,7 +93,7 @@ func (f *watchHoldPolicyFixture) authorize(id Identity) (*dispatchHoldAuthority,
 }
 
 func watchHoldSession(subject string) Identity {
-	return Identity{Subject: subject, SessionID: "sess-" + subject}
+	return Identity{Subject: subject, SessionID: "sess-" + subject, sessionForgeUserID: repoRuleUserID}
 }
 
 func watchHoldStaticToken(subject string, scopes ...string) Identity {
@@ -174,30 +174,29 @@ func TestWatchHoldPolicy_MembersOnlyGateAdmitsOnlySittingCaptain(t *testing.T) {
 }
 
 // P3b (#5714 concern 43365c35): the trivial captain tier's members exception
-// reads the SAME spec the tier folded, the repository's newest run's, never
-// the held run's. The held run is not the newest here, so the two specs
-// disagree on members and the decision follows the newest one each way.
+// reads the SAME rule the tier folded, the default branch's, never a run's.
+// The held run and the default branch disagree on members here, and the
+// decision follows the default branch each way.
 func TestWatchHoldPolicy_MembersExceptionReadsTheTierFoldsSpec(t *testing.T) {
 	membersOnly := watchHoldPolicySpec([]string{"count: 1\nmembers: [github:carol]"}, nil)
 	cases := []struct {
 		name      string
 		heldSpec  []byte
-		newest    []byte
+		rule      []byte
 		wantAdmit bool
 	}{
 		// The held run's own gate is one bob fails and declares no members.
-		{name: "newest members-only, held min_permission", heldSpec: watchHoldPolicySpec([]string{"count: 1\nmin_permission: admin"}, nil), newest: membersOnly},
-		{name: "newest members-only, held no cached spec", heldSpec: nil, newest: membersOnly},
-		{name: "newest members-only, held spec unparseable", heldSpec: []byte("version: ["), newest: membersOnly},
+		{name: "default branch members-only, held min_permission", heldSpec: watchHoldPolicySpec([]string{"count: 1\nmin_permission: admin"}, nil), rule: membersOnly},
+		{name: "default branch members-only, held no cached spec", heldSpec: nil, rule: membersOnly},
+		{name: "default branch members-only, held spec unparseable", heldSpec: []byte("version: ["), rule: membersOnly},
 		// The held run's own gate lists only carol; the repository's current
 		// policy declares no members, so the trivial tier admits.
-		{name: "newest no members, held members-only", heldSpec: membersOnly, newest: watchHoldPolicySpec(nil, []string{"count: 1"}), wantAdmit: true},
+		{name: "default branch no members, held members-only", heldSpec: membersOnly, rule: watchHoldPolicySpec(nil, []string{"count: 1"}), wantAdmit: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWatchHoldPolicyFixture(t, tc.heldSpec, &fakeIdentityProvider{perm: identity.PermissionRead})
-			newest := &run.Run{ID: uuid.New(), Repo: watchHoldPolicyRepo, WorkflowID: "feature_change", WorkflowSpec: tc.newest}
-			f.runs.rows = []*run.Run{newest, f.held}
+			withRepoRule(f.s, tc.rule)
 			auth, ref := f.authorize(watchHoldSession("github:bob"))
 			if tc.wantAdmit {
 				watchHoldWantAdmitted(t, auth, ref, dispatchHoldAuthorityCaptainTier)
@@ -212,15 +211,9 @@ func TestWatchHoldPolicy_MembersExceptionReadsTheTierFoldsSpec(t *testing.T) {
 			}
 		})
 	}
-	if got := watchHoldNewestDeclaresMembers(nil); !got {
-		t.Error("a nil newest run reads as declaring no members; want fail-closed")
-	}
-	if got := watchHoldNewestDeclaresMembers(&run.Run{WorkflowSpec: []byte("version: [")}); !got {
-		t.Error("an unparseable newest spec reads as declaring no members; want fail-closed")
-	}
 }
 
-// P4: one row per classifyRepoPredicate outcome. The held workflow declares
+// P4: one row per classifyRepoRule outcome. The held workflow declares
 // no approval gate, so the captain tier is the only leg that can admit.
 func TestWatchHoldPolicy_TierOutcomes(t *testing.T) {
 	gated := watchHoldPolicySpec(nil, []string{"count: 1\nmin_permission: write"})
@@ -230,6 +223,7 @@ func TestWatchHoldPolicy_TierOutcomes(t *testing.T) {
 		specBytes  []byte
 		runs       func(held *run.Run) run.Repository
 		idp        *fakeIdentityProvider
+		ruleErr    error
 		wantStatus int // 0: admitted
 		unverified bool
 	}{
@@ -241,7 +235,8 @@ func TestWatchHoldPolicy_TierOutcomes(t *testing.T) {
 		{name: "list runs failed", specBytes: trivial, runs: func(*run.Run) run.Repository { return &captainRunRepo{err: errors.New("db down")} }, wantStatus: http.StatusServiceUnavailable},
 		{name: "no run", specBytes: trivial, runs: func(*run.Run) run.Repository { return &captainRunRepo{} }, wantStatus: http.StatusForbidden},
 		{name: "no run repository", specBytes: trivial, runs: func(*run.Run) run.Repository { return nil }, wantStatus: http.StatusForbidden},
-		{name: "no cached spec", specBytes: nil, wantStatus: http.StatusForbidden},
+		{name: "no rule on the default branch", specBytes: nil, wantStatus: http.StatusForbidden},
+		{name: "default branch unreadable", specBytes: trivial, ruleErr: errors.New("forge down"), wantStatus: http.StatusServiceUnavailable},
 		{name: "spec unparseable", specBytes: []byte("version: ["), wantStatus: http.StatusForbidden},
 	}
 	for _, tc := range cases {
@@ -249,6 +244,9 @@ func TestWatchHoldPolicy_TierOutcomes(t *testing.T) {
 			f := newWatchHoldPolicyFixture(t, tc.specBytes, tc.idp)
 			if tc.runs != nil {
 				f.s.cfg.RunRepo = tc.runs(f.held)
+			}
+			if tc.ruleErr != nil {
+				f.s.readRepoRule = func(context.Context, string) ([]byte, string, error) { return nil, "", tc.ruleErr }
 			}
 			auth, ref := f.authorize(watchHoldSession("github:bob"))
 			switch tc.wantStatus {
