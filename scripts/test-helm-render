@@ -260,6 +260,17 @@ pod_labels_block() {
   yaml_block "$tmpl" "labels"
 }
 
+# _r15_extract_refs <render-output> — every third-party `image:` value at YAML
+# key position, dropping the locally-built fishhawkd image (no published
+# dev-local tag). Image refs carry no whitespace, so the value match is safe.
+_r15_extract_refs() {
+  printf '%s' "$1" \
+    | grep -oE '^[[:space:]]*image:[[:space:]]*"?[^"[:space:]]+"?[[:space:]]*$' \
+    | sed -E 's/^[[:space:]]*image:[[:space:]]*//; s/"//g; s/[[:space:]]*$//' \
+    | grep -v '^ghcr\.io/kuhlman-labs/fishhawkd' \
+    | sort -u
+}
+
 # r1–r14 are the render/lint suite. When re-invoked as the r15e degraded-network
 # SELF-TEST (FISHHAWK_HELM_RENDER_SELFTEST=1), skip them and re-enter only the r15
 # registry block below — the self-test exercises the r15b sentinel skip branch and
@@ -2120,7 +2131,19 @@ r17_assertions split fishhawk-api api -f "$CHART/values-local.yaml" --set deploy
 #              addressing config (with a custom --endpoint-url the CLI would
 #              otherwise address `<bucket>.<service>:9000`, unresolvable in
 #              cluster DNS).
-#       r18c — no `minio/` image ref survives in the values-local render.
+#       r18c — require successful image extraction and both `amazon/aws-cli:`
+#              and `rustfs/rustfs:` refs before checking for `minio/` refs in
+#              the values-local render. Check resource names independently.
+#              Observed mutations (exit 1): an undefined extractor and the
+#              MinIO fixture at the normal call each reddened r18c-normal.
+#              Removing the status guard or its return reddened r18c-status.
+#              Removing both prefix checks or the missing-ref return reddened
+#              r18c-empty, r18c-no-aws and r18c-no-rustfs. Removing just the AWS
+#              CLI or RustFS check reddened r18c-empty and its corresponding
+#              r18c-no-aws or r18c-no-rustfs case. Removing the MinIO ref
+#              rejection reddened r18c-minio. Altering the fixture's render
+#              status, image tag, resource names, or nested MinIO name each
+#              reddened the corresponding r18c-minio setup assertion.
 #       r18d — the renamed dev-only guard fails closed: `profile=prod` +
 #              `rustfs.enabled` with the default secretKey renders non-zero naming
 #              `rustfs.secretKey`; overriding the key renders. Deleting the guard
@@ -2141,6 +2164,59 @@ r17_assertions split fishhawk-api api -f "$CHART/values-local.yaml" --set deploy
 #              template turns (c) GREEN in the old sense (exit 0 from the trailing
 #              echo) and so reddens r18e-c — the deletion-observed control.
 # ---------------------------------------------------------------------------
+
+# _r18_assert_images <render-output> [fixture-extractor] — the optional
+# extractor is private to the offline fixtures below.
+_r18_assert_images() {
+  local refs rc prefix missing=""
+  refs="$("${2:-_r15_extract_refs}" "$1")"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fail "r18c image extraction failed (status $rc)"
+    return
+  fi
+
+  for prefix in amazon/aws-cli: rustfs/rustfs:; do
+    if ! grep -q "^$prefix" <<< "$refs"; then
+      missing="$missing${missing:+ }$prefix"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    fail "r18c image extraction missing expected refs: $missing"
+    return
+  fi
+
+  pass "r18c extracted amazon/aws-cli: and rustfs/rustfs: image refs"
+  assert_absent "r18c no minio/ image ref remains in the values-local render" "$refs" "minio/"
+}
+
+# Check the complete transcript, including the child FAIL count and any PASS
+# lines. Keep the expected failure private unless the test itself fails.
+_r18_expect_image_failure() {
+  local label="$1" rendered="$2" expected="$3" transcript
+  transcript="$(
+    exec 2>&1
+    PASS=0 FAIL=0
+    _r18_assert_images "$rendered" "${4:-_r15_extract_refs}"
+    printf 'Counted image failures: %s\n' "$FAIL"
+  )"
+  assert_equals "$label counts one image failure with the expected transcript" \
+    "$transcript" "$expected"$'\nCounted image failures: 1'
+}
+
+# Top-level metadata.name entries, including duplicates across resource kinds.
+_r18_resource_names() {
+  awk '
+    /^metadata:$/ { metadata = 1; next }
+    /^[^[:space:]]/ { metadata = 0 }
+    metadata && /^  name:/ { print }
+  ' <<< "$1" | sort
+}
+
+_r18c_status() { printf '%s\n' amazon/aws-cli:r18c-test rustfs/rustfs:r18c-test; return 23; }
+_r18c_empty() { return 0; }
+_r18c_no_aws() { printf '%s\n' rustfs/rustfs:r18c-test; }
+_r18c_no_rustfs() { printf '%s\n' amazon/aws-cli:r18c-test; }
 
 # _r18_job_script <job-doc> — the inline shell script of the Job's
 # `command: [/bin/sh, -c, |]` block, de-indented so it runs as written. Captures
@@ -2259,10 +2335,28 @@ else
   r18_script=""
 fi
 
-# r18c — no MinIO image ref survives.
-r18_refs="$(_r15_extract_refs "$out")"
-assert_absent "r18c no minio/ image ref remains in the values-local render" "$r18_refs" "minio/"
+# r18c-normal — extract both expected refs before asserting MinIO is absent.
+_r18_assert_images "$out"
 assert_absent "r18c no minio Deployment/Service/Job name remains in the values-local render" "$out" "name: fishhawk-minio"
+
+# Change only the Postgres image so any rejection must come from its ref.
+r18_normal="$out"
+render -f "$CHART/values-local.yaml" --set-string postgres.image=minio/minio:r18c-test
+assert_render_ok "r18c-minio values-local renders with the Postgres image override"
+assert_contains "r18c-minio the override injects a MinIO image" "$out" 'image: "minio/minio:r18c-test"'
+assert_equals "r18c-minio the override preserves resource names" \
+  "$(_r18_resource_names "$out")" "$(_r18_resource_names "$r18_normal")"
+assert_absent "r18c-minio the override leaves the fishhawk-minio name absent" "$out" "name: fishhawk-minio"
+_r18_expect_image_failure r18c-minio "$out" \
+  $'PASS: r18c extracted amazon/aws-cli: and rustfs/rustfs: image refs\nFAIL: r18c no minio/ image ref remains in the values-local render (unexpectedly found: minio/)'
+_r18_expect_image_failure r18c-status "$r18_normal" \
+  'FAIL: r18c image extraction failed (status 23)' _r18c_status
+_r18_expect_image_failure r18c-empty "$r18_normal" \
+  'FAIL: r18c image extraction missing expected refs: amazon/aws-cli: rustfs/rustfs:' _r18c_empty
+_r18_expect_image_failure r18c-no-aws "$r18_normal" \
+  'FAIL: r18c image extraction missing expected refs: amazon/aws-cli:' _r18c_no_aws
+_r18_expect_image_failure r18c-no-rustfs "$r18_normal" \
+  'FAIL: r18c image extraction missing expected refs: rustfs/rustfs:' _r18c_no_rustfs
 
 # r18d — the renamed dev-only guard.
 render --set profile=prod --set rustfs.enabled=true
@@ -2690,17 +2784,6 @@ _registry_probe() {
     -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
     "$base_url/v2/${repo}/manifests/${tag}" 2>/dev/null)
   _registry_verdict "$code"
-}
-
-# _r15_extract_refs <render-output> — every third-party `image:` value at YAML
-# key position, dropping the locally-built fishhawkd image (no published
-# dev-local tag). Image refs carry no whitespace, so the value match is safe.
-_r15_extract_refs() {
-  printf '%s' "$1" \
-    | grep -oE '^[[:space:]]*image:[[:space:]]*"?[^"[:space:]]+"?[[:space:]]*$' \
-    | sed -E 's/^[[:space:]]*image:[[:space:]]*//; s/"//g; s/[[:space:]]*$//' \
-    | grep -v '^ghcr\.io/kuhlman-labs/fishhawkd' \
-    | sort -u
 }
 
 # _r15_probe_refs <render-output> — the LOAD-BEARING detector r15c asserts passes

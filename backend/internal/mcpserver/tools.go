@@ -4896,6 +4896,30 @@ retry. Returns a tool error on:
 	}, resolver.retryStage)
 }
 
+// The retry route checks identity, input, lookup and eligibility before a
+// transition; after reopening it treats orchestrator errors as best effort.
+// For these refusals, this call reopened nothing. Any nonempty code on 401 or
+// 403 counts: the route returns those statuses only before a stage transition.
+// Revisit this rule if it ever returns either status after a transition.
+func isRetryPreWriteRefusal(err error) bool {
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.Code == "" {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	case http.StatusBadRequest:
+		return apiErr.Code == "validation_failed"
+	case http.StatusNotFound:
+		return apiErr.Code == "stage_not_found"
+	case http.StatusUnprocessableEntity:
+		return apiErr.Code == "retry_not_applicable"
+	default:
+		return false
+	}
+}
+
 // retryStage is the tool handler.
 func (r *runResolver) retryStage(ctx context.Context, _ *mcp.CallToolRequest, in RetryStageInput) (*mcp.CallToolResult, RetryStageOutput, error) {
 	stageID, err := uuid.Parse(in.StageID)
@@ -4904,7 +4928,11 @@ func (r *runResolver) retryStage(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 	retried, err := r.api.RetryStage(ctx, stageID)
 	if err != nil {
-		return nil, RetryStageOutput{}, fmt.Errorf("retry stage: %w. Check fishhawk_get_run_status. "+retryHandoffErr, err)
+		suffix := ". " + retryHandoffErr
+		if isRetryPreWriteRefusal(err) {
+			suffix = ""
+		}
+		return nil, RetryStageOutput{}, fmt.Errorf("retry stage: %w. Check fishhawk_get_run_status%s", err, suffix)
 	}
 	out := RetryStageOutput{Stage: *retried}
 	// The extra run read is paid ONLY on a park (E45.89 / #3624): the
