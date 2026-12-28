@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1340,6 +1341,113 @@ func TestWithTxAttemptBusy(t *testing.T) {
 			}
 			checkCapacity(t, pool)
 			assertKeyFree(t, probe, 41)
+		})
+	}
+}
+
+func TestWithTxAttemptJitter(t *testing.T) {
+	const poll = 25 * time.Millisecond
+	draw := defaultTxOps().draw
+	for range 100 {
+		if d := draw(); d < 0 || d >= poll {
+			t.Fatalf("draw = %v, want [0, 25ms) (pglock.go and pglock/README.md)", d)
+		}
+	}
+
+	url := pgtest.NewURL(t)
+	pool := newPool(t, url, 4)
+	b := BudgetFor(pool)
+	probe, err := pgx.Connect(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close(t.Context())
+
+	fault := errors.New("injected fault")
+	for _, tc := range []struct {
+		name   string
+		jitter bool
+		waits  []time.Duration
+		want   error
+	}{
+		{"jitter", true, []time.Duration{poll, 2*poll - time.Nanosecond}, nil},
+		{"default", false, []time.Duration{poll}, nil},
+		{"backoff-cancel", true, []time.Duration{poll}, context.Canceled},
+		{"wait-error", true, []time.Duration{poll}, fault},
+		{"try-error", true, nil, fault},
+		{"rollback-error", true, nil, fault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := &txTrace{t: t, fault: tc.name, cancel: cancel}
+			if tc.name == "rollback-error" {
+				s.rollbackErr = fault
+			}
+			ops := s.ops()
+			ops.draw = func() time.Duration {
+				s.step("draw")
+				if s.checkouts == 1 {
+					return 0
+				}
+				return poll - time.Nanosecond
+			}
+			var waits []time.Duration
+			wait := ops.wait
+			ops.wait = func(overall context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				if pool.Stat().AcquiredConns() != 0 || len(b.slots) != 0 {
+					t.Fatal("busy wait began with a checkout or slot held")
+				}
+				assertKeyFree(t, probe, 41)
+				if tc.name == "backoff-cancel" {
+					return wait(overall, d) // trace cancels the caller at wait entry
+				}
+				s.step("wait")
+				if tc.name == "wait-error" && len(waits) == 1 {
+					return fault
+				}
+				return nil
+			}
+			o := opts(tc.name)
+			o.JitterTxPoll = tc.jitter
+			err := withTxAttempt(ctx, pool, b, o, func(work context.Context, tx pgx.Tx) (bool, error) {
+				s.step("try")
+				s.work = work
+				if got, err := tryKey(work, tx, 41); err != nil || !got {
+					t.Fatalf("first key=%v err=%v", got, err)
+				}
+				if tc.name == "try-error" && s.checkouts == 1 {
+					return false, fault
+				}
+				// A fresh attempt after any one-shot fault would succeed.
+				return s.checkouts > max(1, len(tc.waits)), nil
+			}, func(context.Context, pgx.Tx) error {
+				s.step("effect")
+				return nil
+			}, ops)
+			if !errors.Is(err, tc.want) || !slices.Equal(waits, tc.waits) {
+				t.Errorf("err=%v waits=%v, want %v %v (pglock.go and pglock/README.md)", err, waits, tc.want, tc.waits)
+			}
+			const miss = "acquire begin setup try rollback "
+			retry := miss + "release "
+			if tc.jitter {
+				retry += "draw "
+			}
+			switch tc.name {
+			case "try-error":
+				s.checkSteps(miss + "release")
+			case "rollback-error":
+				s.checkSteps(miss + "close release")
+			case "backoff-cancel", "wait-error":
+				if err == nil || !strings.Contains(err.Error(), "wait:") {
+					t.Errorf("expected failure at wait, got %v", err)
+				}
+				s.checkSteps(retry + "wait")
+			default:
+				s.checkSteps(strings.Repeat(retry+"wait ", len(tc.waits)) + "acquire begin setup try effect commit release")
+			}
+			checkCapacity(t, pool)
 		})
 	}
 }

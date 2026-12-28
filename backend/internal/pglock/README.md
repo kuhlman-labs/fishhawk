@@ -78,8 +78,11 @@ The following limits and callback rules apply only to this API.
   `try(ctx, tx) (ready bool, err error)` may take several sequential
   `pg_try_advisory_xact_lock` locks. Only `(false, nil)` with a live
   context and successful rollback requests a retry. After releasing the
-  connection and then the slot, wait for `Poll` (25ms) or overall cancellation.
-  A fresh attempt starts with no locks from the previous one.
+  connection and then the slot, wait for `Poll` (25ms) by default.
+  `Options.JitterTxPoll` spreads competing retries by adding a fresh uniform
+  delay in `[0, Poll)` on each miss, for a total in `[25ms, 50ms)`.
+  Overall cancellation interrupts either wait. A fresh attempt starts with
+  no locks from the previous one. `WithSessionLock` ignores this option.
 - On `(true, nil)`, `effect(ctx, tx) error` runs once on the same transaction.
   A nil result permits commit. Errors retain their phase and wrapped cause.
   **Never replay on error.** In particular, a commit error can mean the
@@ -102,7 +105,7 @@ The helper waits for callbacks to return before releasing their locks.
 
 ## Session acquisition
 
-`WithSessionLock(ctx, pool, b, key, Options{Name, FnTimeout}, fn)`. Refused
+`WithSessionLock(ctx, pool, b, key, opts, fn)`. Refused
 before any slot or connection (fn never run): a marked ctx
 (`ErrNestedLock`), a nil pool or `FnTimeout <= 0` (`ErrInvalidOptions`), a
 nil budget or one built for another pool (`ErrBudgetMismatch`), a pool below
@@ -155,6 +158,8 @@ pool, and admits nothing.
 `TestWithTxAttemptValidation`, `TestWithTxAttemptLimits`,
 `TestWithTxAttemptBusy` and `TestWithTxAttemptOutcome` exercise PostgreSQL
 and per-call faults, including a real commit followed by a lost reply.
+`TestWithTxAttemptJitter` pins the default and opt-in delays, release
+before waiting and terminal failures during retry.
 `TestSharedBudget_MixedTxAndSession` checks checkout order, progress and
 reserved headroom with both APIs on the same six-connection pool.
 
