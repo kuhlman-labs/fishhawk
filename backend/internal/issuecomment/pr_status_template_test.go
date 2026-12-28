@@ -310,18 +310,20 @@ func TestRenderPRStatusBody_CurrentRoundReviewsOnly(t *testing.T) {
 		prAuditEntry(2, "implement_reviewed", map[string]any{"reviewer_model": "stale-model", "verdict": "reject"}),
 		// Round 2 (current): floor + a fresh verdict above it.
 		prAuditEntry(3, "implement_review_started", map[string]any{}),
-		prAuditEntry(4, "implement_reviewed", map[string]any{"reviewer_model": "claude-opus-4-8", "verdict": "approve"}),
+		prAuditEntry(4, "implement_reviewed", map[string]any{"reviewer_model": "claude-opus-4-8", "verdict": "approve", "free_form": "PRIVATE_current"}),
+		roleSkippedEntry(t, 5, "implement", "architect", "persona_remit_unavailable"),
+		roleFailedEntry(t, 6, "implement", "m-timeout", "security", "PRIVATE_failure", true),
 	}
 	body := RenderPRStatusBody(PRStatusInput{
 		Run:   prStatusRun(),
 		Audit: entries,
 		Now:   time.Unix(1000, 0).UTC(),
 	})
-	if !strings.Contains(body, "PR Reviewer (claude-opus-4-8): approve") {
+	if !strings.Contains(body, "**Implement review** — PR Reviewer (claude-opus-4-8): approve · Architect Reviewer: skipped (persona_remit_unavailable) · Security Reviewer (m-timeout): failed (timeout)\n") {
 		t.Errorf("current-round verdict missing:\n%s", body)
 	}
-	if strings.Contains(body, "stale-model") {
-		t.Errorf("stale earlier-round verdict leaked into PR comment:\n%s", body)
+	if strings.Contains(body, "PRIVATE") || strings.Contains(body, "<details><summary>PR Reviewer") || strings.Contains(body, "stale-model") {
+		t.Errorf("private text or stale earlier-round verdict leaked into PR comment:\n%s", body)
 	}
 }
 

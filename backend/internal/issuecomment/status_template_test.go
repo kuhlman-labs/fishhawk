@@ -817,16 +817,16 @@ func TestRenderStatusBody_DecisionClassActivity(t *testing.T) {
 			want:     "Fix-up pushed (1 file changed)",
 		},
 		{
-			name:     "concern waived carries severity/category tag and reason",
+			name:     "concern waived carries severity only",
 			category: "concern_waived",
 			payload:  map[string]any{"severity": "high", "category": "correctness", "reason": "acceptable risk here"},
-			want:     "Concern waived (high correctness): acceptable risk here",
+			want:     "Concern waived (high) · ",
 		},
 		{
-			name:     "concern deferred carries issue number and reason",
+			name:     "concern deferred carries issue number only",
 			category: "concern_deferred",
 			payload:  map[string]any{"issue_number": 1790, "reason": "tracked as follow-up"},
-			want:     "Concern deferred to #1790: tracked as follow-up",
+			want:     "Concern deferred to #1790 · ",
 		},
 		{
 			name:     "scope amendment approved carries reason",
@@ -919,8 +919,8 @@ func TestRenderStatusBody_DecisionClassActivity_NotFilteredAsNoise(t *testing.T)
 	}
 	body := issuecomment.RenderStatusBody(r, stages, entries, "https://x", now)
 	for _, want := range []string{
-		"Concern waived (low style): cosmetic",
-		"Concern deferred to #99: later",
+		"Concern waived (low) · ",
+		"Concern deferred to #99 · ",
 		"Scope amendment approved: ok",
 	} {
 		if !strings.Contains(body, want) {
@@ -936,7 +936,7 @@ func TestRenderStatusBody_DecisionClassActivity_NotFilteredAsNoise(t *testing.T)
 // activity line: concern_resolved_with_evidence survives the noise filter (it
 // is an activityCategories member — RendersActivity, which the server's
 // notifyOperatorVisible gate consults, reports it) and renders "Concern <id8>
-// resolved with operator evidence: <evidence>" — RESOLVED, never "waived". Its
+// resolved with operator evidence" — RESOLVED, never "waived". Its
 // corrective sibling concern_resolve_failed stays filtered as noise. Each
 // degrade branch falls back field-by-field to the bare verb.
 func TestRenderStatusBody_ConcernResolvedWithEvidence(t *testing.T) {
@@ -959,7 +959,7 @@ func TestRenderStatusBody_ConcernResolvedWithEvidence(t *testing.T) {
 			map[string]any{"concern_id": cid, "actual_state": "addressed"}),
 	}
 	body := issuecomment.RenderStatusBody(r, stages, entries, "https://x", now)
-	if want := "Concern 1a2b3c4d resolved with operator evidence: re-ran the reproduction"; !strings.Contains(body, want) {
+	if want := "Concern 1a2b3c4d resolved with operator evidence · "; !strings.Contains(body, want) {
 		t.Errorf("expected %q in the activity section\n---\n%s", want, body)
 	}
 	if strings.Contains(body, "waived") {
@@ -974,9 +974,9 @@ func TestRenderStatusBody_ConcernResolvedWithEvidence(t *testing.T) {
 		payload json.RawMessage
 		want    string
 	}{
-		{"no id keeps evidence", json.RawMessage(`{"evidence":"checked"}`), "Concern resolved with operator evidence: checked"},
+		{"no id omits evidence", json.RawMessage(`{"evidence":"checked"}`), "Concern resolved with operator evidence · "},
 		{"no evidence drops clause", json.RawMessage(`{"concern_id":"` + cid + `"}`), "Concern 1a2b3c4d resolved with operator evidence · "},
-		{"short id kept whole", json.RawMessage(`{"concern_id":"abc"}`), "Concern abc resolved with operator evidence · "},
+		{"short id omitted", json.RawMessage(`{"concern_id":"abc"}`), "Concern resolved with operator evidence · "},
 		{"empty payload bare verb", json.RawMessage(`{}`), "Concern resolved with operator evidence · "},
 		{"malformed json bare verb", json.RawMessage("{not json"), "Concern resolved with operator evidence · "},
 	} {
@@ -1764,5 +1764,64 @@ func TestRenderActivityLine_ConcernRolledUp(t *testing.T) {
 	}
 	if !issuecomment.RendersActivity("concern_rolled_up") {
 		t.Error("RendersActivity(concern_rolled_up) = false, want true")
+	}
+}
+
+func TestPublicConcernActivity(t *testing.T) {
+	id := uuid.New()
+	r, stages := statusRun(t, id)
+	now := time.Date(2026, 7, 9, 23, 36, 0, 0, time.UTC)
+	const resolved = "Concern resolved with operator evidence"
+	const withID = "Concern 1a2b3c4d resolved with operator evidence"
+	const metadata = `"issue_number":42,"concern_id":"1A2B3C4D-0000-4000-8000-000000000001"`
+	for _, tc := range []struct {
+		name    string
+		payload [3]string
+		want    [3]string
+	}{
+		{"writer rows", [3]string{
+			`{"severity":"high","reason":"PRIVATE_WAIVER_REASON","category":"PRIVATE_WAIVER_CATEGORY"}`,
+			`{"severity":"medium","issue_number":42,"reason":"PRIVATE_DEFERRAL_REASON","category":"PRIVATE_DEFERRAL_CATEGORY"}`,
+			`{"severity":"low","concern_id":"1A2B3C4D-0000-4000-8000-000000000001","evidence":"PRIVATE_RESOLVE_EVIDENCE","category":"PRIVATE_RESOLVE_CATEGORY"}`,
+		}, [3]string{"Concern waived (high)", "Concern deferred to #42 (medium)", withID + " (low)"}},
+		{"invalid", [3]string{`{"severity":"PRIVATE_SEV"}`, `{"severity":"MEDIUM","issue_number":-1}`, `{"severity":"PRIVATE_VALUE","concern_id":"PRIVATE1-invalid"}`},
+			[3]string{"Concern waived (unknown)", "Concern deferred (unknown)", resolved + " (unknown)"}},
+		{"empty", [3]string{`{"severity":""}`, `{"severity":"","issue_number":0}`, `{"severity":"","concern_id":""}`},
+			[3]string{"Concern waived (unknown)", "Concern deferred (unknown)", resolved + " (unknown)"}},
+		{"null severity", [3]string{`{"severity":null}`, `{"severity":null}`, `{"severity":null}`},
+			[3]string{"Concern waived (unknown)", "Concern deferred (unknown)", resolved + " (unknown)"}},
+		{"absent severity", [3]string{`{}`, `{"issue_number":42}`, `{` + metadata + `}`},
+			[3]string{"Concern waived", "Concern deferred to #42", withID}},
+		{"absent metadata", [3]string{`{}`, `{"severity":"low"}`, `{"severity":"medium"}`},
+			[3]string{"Concern waived", "Concern deferred (low)", resolved + " (medium)"}},
+		{"malformed ID", [3]string{`{}`, `{}`, `{"severity":"low","concern_id":"PRIVATE1-invalid"}`},
+			[3]string{"Concern waived", "Concern deferred", resolved + " (low)"}},
+		{"broken syntax", [3]string{`{"severity":"high",`, `{"issue_number":42,`, `{` + metadata + `,`},
+			[3]string{"Concern waived", "Concern deferred", resolved}},
+		{"discard partial decode", [3]string{`{"severity":"high","concern_id":12}`, `{"severity":"medium","issue_number":"PRIVATE_NUMBER"}`, `{` + metadata + `,"severity":12}`},
+			[3]string{"Concern waived", "Concern deferred", resolved}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rows []*audit.Entry
+			for i, category := range []string{"concern_waived", "concern_deferred", "concern_resolved_with_evidence"} {
+				rows = append(rows, &audit.Entry{Sequence: int64(i + 1), Category: category, Timestamp: now, Payload: json.RawMessage(tc.payload[i])})
+			}
+			for stamp, body := range map[string]string{
+				"2026-07-09 23:36Z": issuecomment.RenderAnchorBody(issuecomment.AnchorInput{Run: r, Stages: stages, Audit: rows, Now: now}),
+				"just now":          issuecomment.RenderStatusBody(r, stages, rows, "", now),
+			} {
+				for _, verb := range tc.want {
+					want := "- " + verb + " · " + stamp + "\n"
+					if strings.Count(body, want) != 1 || strings.Contains(body, "PRIVATE") {
+						t.Errorf("want exact activity %q without private text:\n%s", want, body)
+					}
+				}
+			}
+			for i, e := range rows {
+				if string(e.Payload) != tc.payload[i] {
+					t.Errorf("mutated %s", e.Category)
+				}
+			}
+		})
 	}
 }

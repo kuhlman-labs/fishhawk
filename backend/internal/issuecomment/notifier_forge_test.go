@@ -16,9 +16,14 @@ package issuecomment
 // every other test here still drives an EXPORTED Notify* entry point.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +33,8 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
+	forgegitlab "github.com/kuhlman-labs/fishhawk/backend/internal/forge/gitlab"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge/stub"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -1012,16 +1019,9 @@ func seedRoleRound(t *testing.T, au *forgeTestAudit, runID uuid.UUID) {
 // ahead of its model.
 func assertRoleAnchor(t *testing.T, body string) {
 	t.Helper()
-	for _, want := range []string{
-		"**Plan review** — Plan Reviewer (claude-opus-5-5): approve · Compliance Reviewer (gpt-6-astra): approve_with_concerns (1 medium) · Architect Reviewer: skipped (persona_remit_unavailable)",
-		"<details><summary>Compliance Reviewer (gpt-6-astra): approve_with_concerns (1 medium)</summary>",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("anchor body missing %q:\n%s", want, body)
-		}
-	}
-	if strings.Contains(body, "reviewer_unavailable") {
-		t.Errorf("a standard reviewer's skip must stay unrendered:\n%s", body)
+	const want = "**Plan review** — Plan Reviewer (claude-opus-5-5): approve · Compliance Reviewer (gpt-6-astra): approve_with_concerns (1 medium) · Architect Reviewer: skipped (persona_remit_unavailable)\n"
+	if !strings.Contains(body, want) || strings.Contains(body, "<details><summary>Compliance Reviewer") || strings.Contains(body, "retention policy unstated") || strings.Contains(body, "reviewer_unavailable") {
+		t.Errorf("expected only the public reviewer tokens %q:\n%s", want, body)
 	}
 }
 
@@ -1115,5 +1115,317 @@ func TestNotifyPageClassForRun_GitHub_PersonaRejectPing(t *testing.T) {
 	}
 	if !strings.Contains(h.gh.creates[0].body, wantPersonaRejectPing) {
 		t.Errorf("ping body = %q; want it to contain %q", h.gh.creates[0].body, wantPersonaRejectPing)
+	}
+}
+
+const (
+	ghAnchorPath = "/repos/x/y/issues/42/comments"
+	glAnchorPath = "/api/v4/projects/5/issues/7/notes"
+	ghStatusPath = "/repos/x/y/issues/7/comments"
+	ghReviewPath = "/repos/x/y/pulls/7/reviews"
+)
+
+// Capture the complete Markdown on the wire, including hidden HTML. The stub
+// serves both issue threads but has no PR review endpoint.
+func projectionNotifier(t *testing.T, row *run.Run, au *forgeTestAudit, base string) (*Notifier, map[string][]string) {
+	t.Helper()
+	f := stub.New()
+	for _, issue := range []stub.Issue{
+		{Forge: stub.ForgeGitHub, Repo: "x/y", Number: 42, State: "open"},
+		{Forge: stub.ForgeGitHub, Repo: "x/y", Number: 7, State: "open"},
+		{Forge: stub.ForgeGitLab, Repo: "group/sub/proj", ProjectID: 5, Number: 7, State: "open"},
+	} {
+		if _, err := f.SeedIssue(issue); err != nil {
+			t.Fatal(err)
+		}
+	}
+	posts := make(map[string][]string)
+	handler := f.Handler()
+	client := &http.Client{Transport: stub.Transport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var p struct{ Body, Event string }
+			if err := json.Unmarshal(raw, &p); err != nil {
+				t.Fatal(err)
+			}
+			path := r.URL.Path
+			t.Logf("POST %s %s\n%s", path, p.Event, p.Body)
+			posts[path] = append(posts[path], p.Body)
+			for _, forbidden := range []string{"PRIVATE", "security", "correctness", "m-bad", "reviewer_unavailable", "m-standard-fail"} {
+				if strings.Contains(p.Body, forbidden) {
+					t.Errorf("%s exposed %q. Check docs/issue-comment-surfaces.md, backend/internal/concern/README.md, "+
+						"backend/internal/server/docs/review.md, backend/internal/githubclient/client.go, docs/api/v0.md, "+
+						"docs/api/v0.openapi.yaml and site/src/content/docs/operating/reviews.md:\n%s", path, forbidden, p.Body)
+				}
+			}
+			if path == ghReviewPath {
+				if p.Event != "COMMENT" {
+					t.Errorf("review event = %q", p.Event)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprintf(w, `{"id":%d}`, len(posts[path]))
+				return
+			}
+		} else if r.Method != http.MethodGet {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		handler.ServeHTTP(w, r)
+	}))}
+	gl := forgegitlab.New(stub.GitLabBaseURL, forgegitlab.NewStaticCredentialProvider(stub.InstallationToken), forgegitlab.WithHTTPClient(client))
+	return New(Deps{
+		GitHub: &githubclient.Client{BaseURL: stub.GitHubBaseURL, Tokens: stub.StaticTokens{Value: stub.InstallationToken}, HTTP: client},
+		ForgeIssueOps: func(id string) forge.IssueOperations {
+			if id != "gitlab" {
+				t.Errorf("unexpected forge %s", id)
+			}
+			return gl
+		},
+		Runs: &forgeTestRuns{row: row, stages: []*run.Stage{
+			{ID: uuid.New(), RunID: row.ID, Type: run.StageTypePlan, State: run.StageStateRunning},
+			{ID: uuid.New(), RunID: row.ID, Type: run.StageTypeImplement, State: run.StageStateRunning},
+		}},
+		Audit: au, ExternalURL: base,
+	}), posts
+}
+
+func seedPublicReviewRound(t *testing.T, au *forgeTestAudit, id uuid.UUID) {
+	t.Helper()
+	// Mark every non-public string, including ingest metadata. Check each
+	// marker survived marshaling, before testing its absence on the wire.
+	var markers []string
+	mark := func(field string) string {
+		m := "PRIVATE_" + field
+		markers = append(markers, m)
+		return m
+	}
+	findings := func(prefix string) []planreview.Concern {
+		return []planreview.Concern{
+			{Severity: "low", Category: "security", Note: mark(prefix + "security_note")},
+			{Severity: "high", Category: mark(prefix + "category"), Note: mark(prefix + "note"), NewEvidence: mark(prefix + "evidence"),
+				SuggestedPatch: mark(prefix + "patch"), SettledRef: mark(prefix + "ref"), Provenance: mark(prefix + "provenance"),
+				Convention: mark(prefix + "convention"), QuotedPassage: mark(prefix + "passage"), DocumentRef: mark(prefix + "document"),
+				SeverityClampedFrom: planreview.ConcernSeverity(mark(prefix + "clamp")), QuoteVerifiedContentHash: mark(prefix + "hash"),
+				PersonaSeverityCap: planreview.ConcernSeverity(mark(prefix + "cap")), ReviewerRole: mark(prefix + "role")},
+			{Severity: planreview.ConcernSeverity(mark(prefix + "severity")), Category: "correctness"},
+			{Severity: "medium", Category: "correctness"},
+		}
+	}
+	au.seedPayload(t, id, "plan_review_started", planreview.ReviewStartedPayload{})
+	au.seedPayload(t, id, "plan_reviewed", planreview.PlanReviewedPayload{
+		ReviewerModel: "m-plan", ReviewerKind: mark("plan_kind"), Authority: planreview.AuthorityMode(mark("plan_authority")),
+		Verdict: "approve_with_concerns", Concerns: findings("plan_"), FreeForm: mark("plan_free_form"),
+		ReviewerBinary: mark("plan_binary"), ReviewerVersion: mark("plan_version"), VerdictClampedFrom: planreview.Verdict(mark("plan_verdict_from")),
+	})
+	au.seedPayload(t, id, "plan_reviewed", planreview.PlanReviewedPayload{
+		Persona: "compliance", ReviewerModel: "m-other", Verdict: "approve", FreeForm: mark("compliance_free_form"),
+	})
+	au.seedPayload(t, id, "implement_review_started", planreview.ReviewStartedPayload{})
+	au.seedPayload(t, id, "implement_reviewed", planreview.ImplementReviewedPayload{
+		ReviewerModel: "m-first", Verdict: "approve", FreeForm: mark("first_free_form"),
+	})
+	for _, stage := range []string{"plan", "implement"} {
+		au.seedPayload(t, id, stage+"_reviewed", json.RawMessage(`{"persona":"security","reviewer_model":"m-bad","verdict":"approve","concerns":"PRIVATE_TYPE"}`))
+		for i, field := range []string{"", `"verdict":null,`, `"verdict":"",`} {
+			au.seedPayload(t, id, stage+"_reviewed", json.RawMessage(fmt.Sprintf(`{%s"persona":"security","reviewer_model":"m%d","concerns":[{"severity":"high"},{}]}`, field, i)))
+		}
+	}
+	au.seedPayload(t, id, "implement_reviewed", planreview.ImplementReviewedPayload{
+		Persona: "security", ReviewerModel: "m-next", ReviewerKind: mark("kind"), Authority: planreview.AuthorityMode(mark("authority")),
+		Verdict: planreview.Verdict(mark("verdict")), Concerns: findings("impl_"), FreeForm: mark("free_form"),
+		ReviewerBinary: mark("binary"), ReviewerVersion: mark("version"), VerdictClampedFrom: planreview.Verdict(mark("verdict_from")),
+		VerdictRaisedFrom: planreview.Verdict(mark("raised")), Origin: mark("origin"), HeadSHA: mark("head"),
+		ConcernResolutions: []planreview.ConcernResolution{
+			{ID: "1a2b3c4d-1111-2222-3333-444444444444", Resolution: "confirmed", Note: mark("resolution_note")},
+			{ID: "aaaaaaaa-1111-2222-3333-444444444444", Resolution: mark("outcome")},
+			{ID: mark("id"), Resolution: "reopened"},
+		},
+	})
+	au.seedPayload(t, id, "implement_review_skipped", planreview.ReviewSkippedPayload{Persona: "architect", Reason: planreview.ReasonPersonaRemitUnavailable})
+	au.seedPayload(t, id, "implement_review_failed", planreview.ReviewFailedPayload{Persona: "compliance", ReviewerModel: "m-fail", Reason: mark("failure")})
+	au.seedPayload(t, id, "implement_review_failed", planreview.ReviewFailedPayload{Persona: "ops", Timeout: true, Reason: mark("timeout")})
+	au.seedPayload(t, id, "implement_review_skipped", planreview.ReviewSkippedPayload{Reason: planreview.ReasonReviewerUnavailable})
+	au.seedPayload(t, id, "implement_review_failed", planreview.ReviewFailedPayload{ReviewerModel: "m-standard-fail", Reason: mark("standard_failure")})
+	for category, severity := range map[string]string{"concern_waived": "high", "concern_deferred": "medium", "concern_resolved_with_evidence": "low"} {
+		fields := map[string]any{"severity": severity}
+		for _, key := range []string{"prior_state", "stage_kind", "category", "judgement", "tradeoff_cost"} {
+			fields[key] = mark(category + "_" + key)
+		}
+		switch category {
+		case "concern_waived":
+			fields["concern_id"] = mark("waiver_id")
+			fields["reason"], fields["delegated"], fields["provenance"] = mark("waiver"), mark("delegated"), mark("waiver_source")
+		case "concern_deferred":
+			fields["concern_id"] = mark("deferred_id")
+			fields["issue_number"] = 42
+			for _, key := range []string{"reason", "issue_url", "issue_title", "issue_type", "issue_provider"} {
+				fields[key] = mark(key)
+			}
+		case "concern_resolved_with_evidence":
+			fields["evidence"], fields["provenance"] = mark("operator_evidence"), mark("resolved_source")
+			fields["concern_id"] = "1a2b3c4d-1111-2222-3333-444444444444"
+		}
+		au.seedPayload(t, id, category, fields)
+	}
+	var source strings.Builder
+	for _, e := range au.seeded {
+		source.Write(e.Payload)
+	}
+	for _, m := range markers {
+		if !strings.Contains(source.String(), m+`"`) {
+			t.Fatalf("missing source marker %s", m)
+		}
+	}
+}
+
+func TestNotifyStatusUpdateForRun_PublicReviewProjection(t *testing.T) {
+	id := uuid.New()
+	for _, family := range []string{"github", "gitlab"} {
+		for _, base := range []string{"", "https://app.example"} {
+			for _, reject := range []string{"", "plan", "implement"} {
+				t.Run(fmt.Sprintf("%s/linked=%t/reject=%s", family, base != "", reject), func(t *testing.T) {
+					checkPublicReviewProjection(t, id, family, base, reject)
+				})
+			}
+		}
+	}
+}
+
+func checkPublicReviewProjection(t *testing.T, id uuid.UUID, family, base, reject string) {
+	t.Helper()
+	row, path := gitlabRun(), glAnchorPath
+	if family == "github" {
+		row, path = githubRun(), ghAnchorPath
+		row.PullRequestURL = strPtr("https://github.com/x/y/pull/7")
+	}
+	row.ID = id
+	au := &forgeTestAudit{}
+	n, posts := projectionNotifier(t, row, au, base)
+	ctx := context.Background()
+	link := base + "/runs/" + id.String()
+	wantPosts := map[string]int{path: 1}
+	if family == "github" {
+		wantPosts[ghStatusPath] = 1
+	}
+	if reject == "" {
+		seedPublicReviewRound(t, au, id)
+		if family == "github" {
+			wantPosts[ghReviewPath] = 2
+		}
+	} else {
+		wantPosts[path]++
+		au.seedPayload(t, id, reject+"_review_started", planreview.ReviewStartedPayload{})
+		au.seedPayload(t, id, reject+"_reviewed", json.RawMessage(`{"persona":"security","reviewer_model":"m-alert","verdict":"reject","concerns":"PRIVATE_BAD_CONCERNS","free_form":"PRIVATE_ALERT"}`))
+		want := "🚫 Security Reviewer (m-alert) flagged a blocking concern on the " + reject + " (advisory reject) — awaiting operator arbitration."
+		if base != "" {
+			want += " [View the run →](" + link + ")"
+		}
+		for range 2 {
+			if err := n.NotifyPageClassForRun(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+			if len(posts[path]) != 1 || posts[path][0] != want {
+				t.Errorf("want one exact ping %q, got %q", want, posts[path])
+			}
+			assertSingleRejectPing(t, au)
+		}
+		if reject == "plan" {
+			au.seed(id, "approval_submitted", map[string]any{"decision": "approve", "approver_github_login": "alice"})
+		}
+	}
+	before := make([]string, len(au.seeded))
+	for i, e := range au.seeded {
+		before[i] = string(e.Payload)
+	}
+	// Exactly one rebuild per fresh stub. No edit route is needed.
+	if err := n.NotifyStatusUpdateForRun(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	for i, e := range au.seeded {
+		if string(e.Payload) != before[i] {
+			t.Errorf("mutated source %d", i)
+		}
+	}
+	gotPosts := make(map[string]int)
+	for route, bodies := range posts {
+		gotPosts[route] = len(bodies)
+	}
+	if !maps.Equal(gotPosts, wantPosts) {
+		t.Fatalf("POST counts %v, want %v", gotPosts, wantPosts)
+	}
+	if rows := au.rowsFor(CategoryPRReviewPosted); len(rows) != wantPosts[ghReviewPath] {
+		t.Errorf("review audit = %v, want one row per review", rows)
+	}
+	anchor := posts[path][wantPosts[path]-1]
+	if !strings.Contains(anchor, "fishhawk-sticky locus=anchor") {
+		t.Errorf("missing anchor: %s", anchor)
+	}
+	if family == "github" && !strings.Contains(posts[ghStatusPath][0], "fishhawk-sticky locus=pr-status") {
+		t.Error("missing sticky PR status")
+	}
+	for _, body := range append([]string{anchor}, posts[ghStatusPath]...) {
+		if strings.Contains(body, "/runs/") != (base != "") || base != "" && !strings.Contains(body, link) {
+			t.Errorf("bad run link: %s", body)
+		}
+		if reject != "" && (strings.Contains(body, "review**") || strings.Contains(body, "Security Reviewer") || strings.Contains(body, "m-alert")) {
+			t.Errorf("partial attribution or review heading: %s", body)
+		}
+		for line := range strings.SplitSeq(body, "\n") {
+			if strings.Contains(line, "<summary>") && strings.Contains(line, "Reviewer") {
+				t.Errorf("unexpected reviewer details: %s", body)
+			}
+		}
+	}
+	if reject != "" {
+		assertSingleRejectPing(t, au)
+		if reject == "plan" && strings.Count(anchor, "approved the plan (over 1 advisory reject)") != 1 {
+			t.Errorf("missing approval over malformed reject: %s", anchor)
+		}
+		return
+	}
+	assertPublicReviewPosts(t, anchor, posts, base, link)
+}
+
+func assertSingleRejectPing(t *testing.T, au *forgeTestAudit) {
+	t.Helper()
+	if rows := au.rowsFor(CategoryAnchorPingPosted); len(rows) != 1 || rows[0]["source_sequence"] != float64(2) {
+		t.Errorf("ping audit = %+v, want one for source 2", rows)
+	}
+}
+
+func assertPublicReviewPosts(t *testing.T, anchor string, posts map[string][]string, base, link string) {
+	t.Helper()
+	const counts = " (1 high · 1 medium · 1 low · 1 unknown)"
+	const absent = " · Security Reviewer (m0): unknown (1 high · 1 unknown) · Security Reviewer (m1): unknown (1 high · 1 unknown) · Security Reviewer (m2): unknown (1 high · 1 unknown)"
+	const planLine = "**Plan review** — Plan Reviewer (m-plan): approve_with_concerns" + counts + " · Compliance Reviewer (m-other): approve" + absent
+	const implLine = "**Implement review** — PR Reviewer (m-first): approve" + absent + " · Security Reviewer (m-next): unknown" + counts +
+		" · Architect Reviewer: skipped (persona_remit_unavailable) · Compliance Reviewer (m-fail): failed · Ops Reviewer: failed (timeout)"
+	for _, want := range []string{planLine + "\n", implLine + "\n", "- Concern waived (high) · ", "- Concern deferred to #42 (medium) · ", "- Concern 1a2b3c4d resolved with operator evidence (low) · "} {
+		if strings.Count(anchor, want) != 1 {
+			t.Errorf("anchor missing unique %q", want)
+		}
+	}
+	for _, status := range posts[ghStatusPath] {
+		if strings.Count(status, implLine+"\n") != 1 || strings.Contains(status, "**Plan review**") {
+			t.Errorf("unexpected PR summary: %s", status)
+		}
+	}
+	suffix := "._"
+	if base != "" {
+		suffix = " · [view run →](" + link + ")._"
+	}
+	want := []string{
+		"### 🤖 PR Reviewer — agent implement review\n\n**Verdict:** `approve`\n\n_Advisory review by `m-first`" + suffix,
+		"### 🤖 Security Reviewer — agent implement review\n\n**Verdict:** `unknown`" + counts +
+			"\n\n**Prior concerns**\n\n- `1a2b3c4d` → **confirmed**\n- `aaaaaaaa` → **unknown**\n- `concern` → **reopened**\n\n_Advisory review by `m-next`" + suffix,
+	}
+	for i, body := range posts[ghReviewPath] {
+		if body != want[i] {
+			t.Errorf("advisory %d = %q, want %q", i, body, want[i])
+		}
 	}
 }
