@@ -371,3 +371,48 @@ func TestRun_Fixup_DecomposedParent_PolicyBoundedToIncrement(t *testing.T) {
 		})
 	}
 }
+
+// TestComputeAndEmitDiff_FixupCountsLeftOverFiles: files an earlier pass left
+// in the worktree are staged by the same call the commit uses, so a fix-up that
+// takes them up is judged on them too, whichever base its diff starts from.
+func TestComputeAndEmitDiff_FixupCountsLeftOverFiles(t *testing.T) {
+	const leftOver = "infra/left.tf"
+	for _, parent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent=%t", parent), func(t *testing.T) {
+			repo, _, tipSHA := initConsolidatedRepo(t)
+			gitRunnerFor(t, repo)("checkout", "-q", "consolidated")
+			writeRepoFile(t, repo, leftOver)
+			writeRepoFile(t, repo, fixupIncrementFile)
+			cfg := config{workingDir: repo, checkBaseRef: "main", stageID: "s"}
+			if parent {
+				cfg.fixupIncrementBaseSHA = tipSHA
+			}
+			for _, p := range []string{leftOver, fixupIncrementFile} {
+				cfg.scopeFiles = append(cfg.scopeFiles, upload.ScopeFile{Path: p, Operation: "create"})
+			}
+			var log strings.Builder
+			d, _, err := computeAndEmitDiff(cfg, &log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v := constraint.Evaluate(d, constraint.Constraints{ForbiddenPaths: []string{"infra/**"}}); len(v) != 1 {
+				t.Errorf("violations = %v, want one for the left-over file; diff %v", v, changedPaths(d))
+			}
+			// What the commit would hold is what was judged.
+			judged := changedPaths(d)
+			out, err := exec.Command("git", "-C", repo, "diff", "--cached", "--name-only").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			staged := strings.Fields(string(out))
+			for _, p := range staged {
+				if !slices.Contains(judged, p) {
+					t.Errorf("staged but not judged: %s", p)
+				}
+			}
+			if !slices.Contains(staged, leftOver) {
+				t.Fatalf("fixture: %s was not staged: %v", leftOver, staged)
+			}
+		})
+	}
+}

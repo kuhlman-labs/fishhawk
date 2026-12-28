@@ -609,7 +609,7 @@ type ShipArgs struct {
 // gating implement-review reject; the runner still pushes and the backend
 // closes the PR). Both are empty from an older backend, or when the backend
 // could not read the stage, and an empty value keeps the runner's existing
-// behaviour.
+// behaviour, except that a fix-up is then not pushed.
 //
 // CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to
 // backend/internal/server.traceUploadResponse. Pinned by the shared golden
