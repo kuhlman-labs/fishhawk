@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -328,7 +329,7 @@ func (a runlessPageAuditFake) ListAll(_ context.Context, p audit.ListAllParams) 
 // runlessPageTestRows returns one run-less row per page category (payload
 // naming the captain and the repository, as the page rows do), the bearer
 // run's run-ANCHORED push_notification_sent row, and one unrelated run-less
-// row that no withhold touches.
+// row that no withhold touches (its category is in runlessOpenCategories).
 func runlessPageTestRows(bearerRun uuid.UUID) []*audit.Entry {
 	now := time.Now().UTC()
 	var rows []*audit.Entry
@@ -339,7 +340,7 @@ func runlessPageTestRows(bearerRun uuid.UUID) []*audit.Entry {
 	rows = append(rows,
 		&audit.Entry{ID: uuid.New(), RunID: &bearerRun, Sequence: 110, Timestamp: now, Category: runlessPageTestPushSent,
 			Payload: json.RawMessage(`{"source_sequence":7,"note":"` + runlessPageTestOwnRunMarker + `"}`)},
-		&audit.Entry{ID: uuid.New(), Sequence: 111, Timestamp: now, Category: "token_issued",
+		&audit.Entry{ID: uuid.New(), Sequence: 111, Timestamp: now, Category: splitParentClosedCategory,
 			Payload: json.RawMessage(`{"note":"` + runlessPageTestUnrelated + `"}`)})
 	return rows
 }
@@ -443,9 +444,9 @@ func TestRunBoundWithholdsRunlessEscalationPageAndPushRows(t *testing.T) {
 // read:audit reach GET /v0/audit (the dev-forge anonymous read) and get none
 // of the three run-less page rows, category-named reads included, through
 // the public route; each keeps the run-anchored push row and the unrelated
-// run-less row (the clause is anchor-conditioned, not wholesale).
+// run-less row (its category is on the allow list).
 //
-// Counterfactual: delete the isRunlessWithheldEntry clause from
+// Counterfactual: delete the isRunlessClosedEntry clause from
 // withholdRestrictedAuditWithoutScope (the run-less markers return: RED).
 func TestRunlessEscalationPageRows_WithheldWithoutReadAudit(t *testing.T) {
 	f, _ := runlessPageTestFixture(t)
@@ -484,7 +485,7 @@ func TestRunlessEscalationPageRows_WithheldWithoutReadAudit(t *testing.T) {
 //
 // Counterfactuals: remove the three categories from
 // runlessWithheldCategories (the run-bound reads return the rows: RED);
-// delete the isRunlessWithheldEntry clause from
+// delete the isRunlessClosedEntry clause from
 // withholdRestrictedAuditWithoutScope (the anonymous and scopeless reads
 // return them: RED).
 func TestRunlessEscalationPageRows_WithheldAfterSimulatedRevert(t *testing.T) {
@@ -513,7 +514,7 @@ func TestRunlessEscalationPageRows_WithheldAfterSimulatedRevert(t *testing.T) {
 // or bound to a run, category-named reads included. The run-anchored row of
 // the same kind stays readable to all of them.
 //
-// Counterfactual: delete the isRunlessWithheldEntry clause from
+// Counterfactual: delete the isRunlessClosedEntry clause from
 // withholdRestrictedAuditWithoutScope (the anonymous and scopeless reads
 // return the rows: RED).
 func TestRunlessCrewRows_WithheldWithoutReadAudit(t *testing.T) {
@@ -631,4 +632,74 @@ func TestRunlessCrewRows_TenantReadsOwnPartitionOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRunlessEntries_ClosedByDefaultWithoutReadAudit: a caller without a
+// login or without read:audit reads a RUN-LESS entry of no category except
+// the ones spelled out here. It walks every registered category plus one that
+// is not registered, so a category added later is closed without anybody
+// listing it, and opening one fails here until this list changes on purpose.
+// A caller holding read:audit still reads them.
+//
+// Counterfactuals: delete the isRunlessClosedEntry clause from
+// withholdRestrictedAuditWithoutScope (RED); add a category to
+// runlessOpenCategories (RED); empty runlessOpenCategories (RED); drop the
+// RunID == nil condition (the run-anchored row is lost: RED).
+func TestRunlessEntries_ClosedByDefaultWithoutReadAudit(t *testing.T) {
+	open := map[string]bool{"split_parent_closed": true}
+	if !maps.Equal(runlessOpenCategories, open) {
+		t.Errorf("runlessOpenCategories = %v, want %v; opening a category needs a reader without a credential", runlessOpenCategories, open)
+	}
+	names := map[uuid.UUID]string{}
+	rid := uuid.New()
+	anchored := &audit.Entry{ID: uuid.New(), RunID: &rid, Sequence: 1, Timestamp: time.Now().UTC(), Category: "trace_uploaded", Payload: json.RawMessage(`{}`)}
+	rows := []*audit.Entry{anchored}
+	add := func(category string) {
+		e := &audit.Entry{ID: uuid.New(), Sequence: int64(len(rows) + 1), Timestamp: time.Now().UTC(), Category: category, Payload: json.RawMessage(`{}`)}
+		names[e.ID] = category
+		rows = append(rows, e)
+	}
+	for category := range audit.KnownCategories {
+		add(category)
+	}
+	add("not_a_registered_category")
+	a := newAuditReadFake()
+	a.all = rows
+	s := New(Config{Addr: "127.0.0.1:0", AuditRepo: a})
+
+	for name, id := range map[string]Identity{
+		"no login":                     {},
+		"token without read:audit":     {Subject: "github:dev", TokenID: "t", Scopes: []string{"read:runs"}},
+		"run-bound token as issued":    {Subject: "mcp:run:" + rid.String(), TokenID: "t", Scopes: []string{"mcp:read"}},
+		"tenanted, without read:audit": {Subject: "github:dev", TokenID: "t", Scopes: []string{"read:runs"}, AccountID: uuid.NewString()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, items := readGlobalAuditAs(t, s, id, "?limit=500")
+			got := map[string]bool{}
+			for _, it := range items {
+				if it.RunID == nil {
+					got[names[it.ID]] = true
+				}
+			}
+			for category := range got {
+				if !open[category] {
+					t.Errorf("reads a run-less %s entry; run-less entries are closed to it unless listed in this test", category)
+				}
+			}
+			for category := range open {
+				if !got[category] {
+					t.Errorf("lost the run-less %s entry", category)
+				}
+			}
+			if !auditItemsHaveID(items, anchored.ID) {
+				t.Error("lost the run-anchored trace_uploaded entry")
+			}
+		})
+	}
+	t.Run("with read:audit", func(t *testing.T) {
+		operator := Identity{Subject: "github:ops", TokenID: "t", Scopes: []string{"read:audit"}}
+		if got := withholdRestrictedAuditWithoutScope(rows, operator); len(got) != len(rows) {
+			t.Errorf("an operator keeps %d of %d entries, want all", len(got), len(rows))
+		}
+	})
 }
