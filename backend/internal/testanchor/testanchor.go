@@ -8,8 +8,8 @@
 // used — or that sits in a context the scan cannot prove discards it. The one
 // allowed form discards the file explicitly: `pc, _, _, ok := runtime.Caller(1)`.
 //
-// Like wirecontract, this package is production code consumed only by its own
-// test, and it REQUIRES the full repository tree: every resolution failure
+// Both this package’s test and run.TestReceiptLockDormant use Modules.
+// The guards require the full repository tree. Every resolution failure
 // (no go.work, an empty or dangling `use`, an unparseable test file, a module
 // that scanned nothing) is an error, never a silent empty result, because a
 // guard that can cover nothing passes vacuously. Contract: README.md.
