@@ -21,21 +21,35 @@ SELECT s.id, s.run_id, s.sequence, s.stage_type, s.executor_kind, s.executor_ref
  WHERE a.kind = 'pull_request'
    AND (a.content->>'pr_number')::int = $1::int
    AND (a.content->>'head_sha') = $2::text
+   AND lower(r.repo) = lower($3::text)
+   AND ($4::bigint = 0 OR NULLIF(r.installation_id, 0) IS NULL OR r.installation_id = $4::bigint)
+   AND r.runner_kind <> 'gitlab_ci'
+   AND (r.installation_ref IS NULL OR r.installation_ref NOT LIKE 'gitlab:%')
    AND s.stage_type = 'review'
-   AND $3::text != ''
+   AND $5::text != ''
  ORDER BY s.sequence ASC
 `
 
 type FindRunStagesForCheckRunParams struct {
-	PrNumber  int32  `json:"pr_number"`
-	HeadSha   string `json:"head_sha"`
-	CheckName string `json:"check_name"`
+	PrNumber       int32  `json:"pr_number"`
+	HeadSha        string `json:"head_sha"`
+	Repo           string `json:"repo"`
+	InstallationID int64  `json:"installation_id"`
+	CheckName      string `json:"check_name"`
 }
 
-// Locate the review stage of every run whose pull_request artifact
-// matches the given (pr_number, head_sha). Used by the GitHub
-// check_run webhook ingest path: one event arrives, this query
-// returns every review stage that should record a row.
+// Locate the review stage of every GitHub run of the event's repository
+// whose pull_request artifact matches the given (pr_number, head_sha).
+// Used by the GitHub check_run webhook ingest path: one event arrives,
+// this query returns every review stage that should record a row.
+//
+// The repository is part of the key: two repositories can carry the same
+// commit under the same pull request number. GitHub names are compared
+// without regard to case. The App installation must match as well when
+// both sides carry one (a run created without the App has NULL or 0, and
+// a repository webhook sends 0). A GitLab run never
+// matches; it is one by its runner kind or its installation_ref, as in the
+// server's runForge.
 //
 // Walks artifacts → implement-stage → run → review-stage. Pre-#254
 // this filtered on the spec-level gate's blocking_checks list; that
@@ -48,7 +62,13 @@ type FindRunStagesForCheckRunParams struct {
 // don't need to change shape; v0 records every observed check
 // against the review stage regardless of declared list.
 func (q *Queries) FindRunStagesForCheckRun(ctx context.Context, arg FindRunStagesForCheckRunParams) ([]Stage, error) {
-	rows, err := q.db.Query(ctx, findRunStagesForCheckRun, arg.PrNumber, arg.HeadSha, arg.CheckName)
+	rows, err := q.db.Query(ctx, findRunStagesForCheckRun,
+		arg.PrNumber,
+		arg.HeadSha,
+		arg.Repo,
+		arg.InstallationID,
+		arg.CheckName,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -157,9 +177,15 @@ func (q *Queries) FindRunStagesForGitLabPipeline(ctx context.Context, arg FindRu
 }
 
 const getStageCheckLatest = `-- name: GetStageCheckLatest :one
-SELECT id, stage_id, check_name, status, conclusion, head_sha, github_check_run_id, ts, payload, gitlab_pipeline_id FROM stage_checks
- WHERE stage_id = $1 AND check_name = $2
- ORDER BY gitlab_pipeline_id DESC NULLS LAST, ts DESC
+SELECT sc.id, sc.stage_id, sc.check_name, sc.status, sc.conclusion, sc.head_sha, sc.github_check_run_id, sc.ts, sc.payload, sc.gitlab_pipeline_id
+  FROM stage_checks sc
+  JOIN stages s ON s.id = sc.stage_id
+  JOIN runs r ON r.id = s.run_id
+ WHERE sc.stage_id = $1 AND sc.check_name = $2
+   AND (sc.payload->'repository'->>'full_name' IS NULL OR lower(sc.payload->'repository'->>'full_name') = lower(r.repo))
+   AND (sc.payload->'installation'->>'id' IS NULL OR NULLIF(r.installation_id, 0) IS NULL OR sc.payload->'installation'->>'id' = r.installation_id::text)
+   AND (sc.github_check_run_id IS NULL OR (r.runner_kind <> 'gitlab_ci' AND (r.installation_ref IS NULL OR r.installation_ref NOT LIKE 'gitlab:%')))
+ ORDER BY sc.gitlab_pipeline_id DESC NULLS LAST, sc.ts DESC
  LIMIT 1
 `
 
@@ -178,7 +204,8 @@ type GetStageCheckLatestParams struct {
 // Same structural precedence as ListStageChecksLatest: the highest
 // gitlab_pipeline_id wins within (stage, check_name) regardless of ts
 // or delivery order; NULL-id GitHub rows sort last on that key and
-// keep pure ts ordering. Mirrored verbatim in db/queries.sql.go.
+// keep pure ts ordering. Mirrored verbatim in db/queries.sql.go. Rows from
+// another repository or installation are excluded as in ListStageChecksLatest.
 func (q *Queries) GetStageCheckLatest(ctx context.Context, arg GetStageCheckLatestParams) (StageCheck, error) {
 	row := q.db.QueryRow(ctx, getStageCheckLatest, arg.StageID, arg.CheckName)
 	var i StageCheck
@@ -255,10 +282,15 @@ func (q *Queries) InsertStageCheck(ctx context.Context, arg InsertStageCheckPara
 }
 
 const listStageChecksLatest = `-- name: ListStageChecksLatest :many
-SELECT DISTINCT ON (check_name) id, stage_id, check_name, status, conclusion, head_sha, github_check_run_id, ts, payload, gitlab_pipeline_id
-  FROM stage_checks
- WHERE stage_id = $1
- ORDER BY check_name, gitlab_pipeline_id DESC NULLS LAST, ts DESC
+SELECT DISTINCT ON (sc.check_name) sc.id, sc.stage_id, sc.check_name, sc.status, sc.conclusion, sc.head_sha, sc.github_check_run_id, sc.ts, sc.payload, sc.gitlab_pipeline_id
+  FROM stage_checks sc
+  JOIN stages s ON s.id = sc.stage_id
+  JOIN runs r ON r.id = s.run_id
+ WHERE sc.stage_id = $1
+   AND (sc.payload->'repository'->>'full_name' IS NULL OR lower(sc.payload->'repository'->>'full_name') = lower(r.repo))
+   AND (sc.payload->'installation'->>'id' IS NULL OR NULLIF(r.installation_id, 0) IS NULL OR sc.payload->'installation'->>'id' = r.installation_id::text)
+   AND (sc.github_check_run_id IS NULL OR (r.runner_kind <> 'gitlab_ci' AND (r.installation_ref IS NULL OR r.installation_ref NOT LIKE 'gitlab:%')))
+ ORDER BY sc.check_name, sc.gitlab_pipeline_id DESC NULLS LAST, sc.ts DESC
 `
 
 // Return one row per (stage_id, check_name) — the most recent state
@@ -274,6 +306,13 @@ SELECT DISTINCT ON (check_name) id, stage_id, check_name, status, conclusion, he
 // key, so their ts ordering is unchanged. DISTINCT ON requires the
 // ORDER BY to lead with check_name. Mirrored verbatim in
 // db/queries.sql.go (the Go const is what executes).
+//
+// A row whose stored event names another repository or App installation than
+// the run, or a GitHub row on a GitLab run, is not a result for that run and
+// is never returned. The writer does
+// not record such a row; this covers rows stored before it checked. A value
+// missing on either side does not exclude a row (GitLab payloads carry
+// neither; their match is project-scoped).
 func (q *Queries) ListStageChecksLatest(ctx context.Context, stageID uuid.UUID) ([]StageCheck, error) {
 	rows, err := q.db.Query(ctx, listStageChecksLatest, stageID)
 	if err != nil {

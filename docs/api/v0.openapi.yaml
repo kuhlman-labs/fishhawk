@@ -18641,9 +18641,10 @@ paths:
                     lineage link. Because it controls a safety-critical
                     deploy gate, the gate validates the reference's
                     provenance at evaluation time: the upstream must be a
-                    `feature_change` run in the SAME REPO as the deploy
-                    run; a cross-repo or non-`feature_change` reference is
-                    treated as unresolved and fails the gate closed.
+                    `feature_change` run in the SAME REPO, on the same
+                    forge, as the deploy run; a cross-repo, cross-forge or
+                    non-`feature_change` reference is treated as
+                    unresolved and fails the gate closed.
                     Persisted on the run row and echoed
                     back as `upstream_run_id` on the Run resource.
       responses:

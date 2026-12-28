@@ -6,7 +6,7 @@ Stage blocking-check ingestion (#228): typed surface over the `stage_checks` tab
 
 The `stage_checks` table (migration 0015) records every observed state of every blocking check declared on a stage's gate. Append-only; the latest row per `(stage_id, check_name)` is what consumers see.
 
-This package exposes the typed surface: `Append`, `LatestForStage`, `LatestForStageAndName`, `FindMatchingStages` (the (PR, head_sha, check_name) → stage_id lookup the GitHub ingester uses) and `FindMatchingStagesForGitLabPipeline` (the project-scoped `GitLabPipelineMatch` → `[]StageRef` lookup the GitLab ingester uses, below).
+This package exposes the typed surface: `Append`, `LatestForStage`, `LatestForStageAndName`, `FindMatchingStages` (the repository-scoped `GitHubCheckRunMatch` → stage_id lookup the GitHub ingester uses, below) and `FindMatchingStagesForGitLabPipeline` (the project-scoped `GitLabPipelineMatch` → `[]StageRef` lookup the GitLab ingester uses, below).
 
 **Two writers** feed the table (E45.55 / #3490): the GitHub `check_run` ingester (`server/checkrun.go`) and the GitLab Pipeline Hook ingester (`server/gitlab_pipeline.go`), which records every pipeline event under the check name `gitlab/pipeline`. GitLab rows carry the pipeline's instance-global `object_attributes.id` in `stage_checks.gitlab_pipeline_id` (migration 0084, nullable BIGINT, `Check.GitLabPipelineID *int64`); GitHub rows carry NULL there.
 
@@ -33,6 +33,16 @@ This is a property of the SQL, **not a guard in the writer**. The ingester's `la
 
 `FindMatchingStagesForGitLabPipeline(ctx, GitLabPipelineMatch{Repo, InstallationRef, HeadSHA, MergeRequestIID})` (`queries.sql::FindRunStagesForGitLabPipeline`) walks `pull_request` artifact → implement stage → run → review stage(s) like `FindMatchingStages`, and returns `StageRef{StageID, RunID}` pairs (the ingester appends to the stage and re-runs the post-CI policy evaluation for the run). It requires **BOTH** `runs.repo = Repo` AND `runs.installation_ref = InstallationRef`: GitLab pipeline hooks are delivered per project, and a fork can carry the same `head_sha` and the same merge-request iid, so either predicate alone admits a decoy sharing the other. `MergeRequestIID` 0 disables the `pr_number` predicate (a branch pipeline still matches by sha). `TestFindMatchingStagesForGitLabPipeline_ProjectScoped` seeds one decoy per predicate — (same repo, different ref), (different repo, same ref) — plus a both-different decoy, so deleting either predicate reddens on the decoy only it excludes.
 
+### Repository-scoped match (GitHub)
+
+`FindMatchingStages(ctx, GitHubCheckRunMatch{Repo, Scope, PRNumber, HeadSHA, CheckName})` matches only runs of the event's own repository (`lower(runs.repo)`, as GitHub names ignore case). Two repositories can carry the same commit under the same pull request number, so those two alone do not identify a run. When the event and the run both name an App installation, the two must be equal; a zero `Scope` (a repository webhook) and a run without one (NULL or 0) skip that comparison. A scope that is not a GitHub installation id is an error, never "none". A GitLab run (`runner_kind` `gitlab_ci` or `installation_ref` `gitlab:…`, the server's `runForge` rule) never matches. `TestFindMatchingStages_RepositoryScoped` seeds one decoy per predicate.
+
+Both latest-row readers apply the same rule to the stored event: a row whose payload names another repository or installation than the run, or a GitHub row on a GitLab run, is never returned. This covers rows stored before the ingester compared them; a payload that names neither is read as before (`TestLatestReaders_SkipRowsOfAnotherRepository`).
+
+After a repository is renamed, new events no longer match the runs started before. The same holds after the App is reinstalled, for runs that recorded the old installation id. Their new results are not recorded; results recorded earlier stay in force. Start a new run.
+
+The comparison uses the repository's name, not its immutable id (ADR-105): a different repository that takes over a name within the same installation is not told apart.
+
 ### RedVerdict vs StateFail (#3414)
 
 `DeriveState` maps `cancelled` and `stale` to `StateFail` — a check superseded by a newer head reads not-green, keeping the SPA fail rendering and the conservative approval/merge-gate posture unchanged. But a superseded conclusion carries **no verdict about the code**: `cancelled` is what `ci.yml`'s `concurrency: cancel-in-progress` assigns to the in-flight run's check runs when a new push lands, and `stale` is what GitHub assigns when a check run is superseded.
@@ -53,7 +63,7 @@ The current head is Fishhawk's **recorded** head — the audit-ledger head `audi
 
 ## Ingest and read paths
 
-- Ingest (GitHub): `backend/internal/server/checkrun.go::ingestCheckRun` parses the `check_run` event, walks `pull_requests[]`, asks the repo for matching stages via `(pr_number, head_sha, check_name)`, and appends a row per match.
+- Ingest (GitHub): `backend/internal/server/checkrun.go::ingestCheckRun` parses the `check_run` event, walks `pull_requests[]`, asks the repo for matching stages via the repository-scoped `GitHubCheckRunMatch`, and appends a row per match.
 - Ingest (GitLab): `backend/internal/server/gitlab_pipeline.go::ingestGitLabPipeline` parses the Pipeline Hook, asks the repo for matching stages via the project-scoped `GitLabPipelineMatch`, appends a `gitlab/pipeline` row per match carrying the pipeline id, and re-runs the post-CI policy evaluation per run (contract: `backend/internal/server/README.md`).
 - Read: `GET /v0/stages/{id}/checks` returns the gate's declared list + the latest observed state per name.
 

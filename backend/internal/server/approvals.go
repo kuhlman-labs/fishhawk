@@ -6229,7 +6229,8 @@ func lastWinsAllowedEnvironments(st spec.Stage) []string {
 // PROVENANCE VALIDATION (#1417 review): the FK guarantees upstream_run_id names
 // a real run, but not an APPROPRIATE one. The deploy safety gate keys off this
 // run's ci_green / review_merged, so the resolved upstream must be the kind of
-// run the plan/docs describe — a feature_change run IN THE SAME REPO. Without
+// run the plan/docs describe — a feature_change run IN THE SAME REPO ON THE SAME
+// FORGE (a GitHub and a GitLab project can share a path). Without
 // these checks a release run in repo A could be pointed at an unrelated green/
 // merged run in repo B (or a non-feature_change workflow whose ci_green means
 // something else), satisfying a safety-critical gate against the wrong run's CI
@@ -6254,6 +6255,18 @@ func (s *Server) deployEvalRun(ctx context.Context, runRow *run.Run) *run.Run {
 			slog.String("upstream_run_id", up.ID.String()),
 			slog.String("repo", runRow.Repo),
 			slog.String("upstream_repo", up.Repo),
+		)
+		return nil
+	}
+	// A GitLab deploy needs both project references: a run that is GitLab by
+	// its runner kind alone names no project, so it proves nothing.
+	if forgeID := runForge(runRow); runForge(up) != forgeID ||
+		(forgeID == observationForgeGitLab && (up.InstallationRef == nil || runRow.InstallationRef == nil || *up.InstallationRef != *runRow.InstallationRef)) {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn, "deploy gate: upstream run is on a different forge or GitLab project; treating as unresolved (fail-closed)",
+			slog.String("run_id", runRow.ID.String()),
+			slog.String("upstream_run_id", up.ID.String()),
+			slog.String("forge", forgeID),
+			slog.String("upstream_forge", runForge(up)),
 		)
 		return nil
 	}
@@ -6331,7 +6344,7 @@ func (s *Server) deployCIGreenVerdict(ctx context.Context, runRow *run.Run) depl
 	evalRun := s.deployEvalRun(ctx, runRow)
 	if evalRun == nil {
 		return refuse("upstream_unresolvable",
-			"required upstream ci_green cannot be evaluated: the referenced upstream run could not be resolved (not found, a different repository, or not a feature_change run); an unevaluable upstream denies the deploy (fail-closed)",
+			"required upstream ci_green cannot be evaluated: the referenced upstream run could not be resolved (not found, a different repository or forge, or not a feature_change run); an unevaluable upstream denies the deploy (fail-closed)",
 			nil)
 	}
 	// Branch (2): the permanent one, evaluated before any stage/check I/O.

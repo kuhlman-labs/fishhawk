@@ -369,7 +369,7 @@ The drive observer (`ObserveParkedReviewForDrive`) and the CI-aggregate helper (
 
 | # | `branch` | Condition | Extra details |
 |---|---|---|---|
-| 1 | `upstream_unresolvable` | `deployEvalRun` nil (not found / other repo / not `feature_change`) | — |
+| 1 | `upstream_unresolvable` | `deployEvalRun` nil (not found / other repo or forge / not `feature_change`) | — |
 | 2 | `snapshot_absent` | evaluated run's `RequiredChecksSnapshot == nil` | `snapshot_present: false`, `evaluated_run_id` |
 | 3 | `stage_checks_unavailable` | `StageCheckRepo` unwired | — |
 | 4 | `no_ci_signal_stage` | `findCISignalStage` nil (the evaluated run has no review stage, #3489) | `evaluated_run_id` |
