@@ -8625,14 +8625,23 @@ components:
             Amendment A6: `verify` (`local-verify:<host>`) and
             `preview-target` (`host:<host>:preview-target`) always, then every
             other name in the fresh declaration or fishhawkd's
-            `--default-host-group-limit`, sorted. #5746 adds the implement
-            group. Consumers find an entry by `kind` and ignore unknown kinds.
+            `--default-host-group-limit`, sorted. A single `kind: implement`
+            entry follows when `implement_ceiling_configured` is true. Consumers
+            find an entry by `kind` and ignore unknown kinds.
           items: { $ref: '#/components/schemas/HostGoverningGroup' }
         host_implement_limit:
           type: integer
           minimum: 1
           maximum: 64
-          description: A fresh valid DECLARED `host_implement_limit`, the ceiling on `local-implement:<host>`. Absent when none is declared; fishhawkd's `--default-host-implement-limit` (ADR-154 D2) is not reported here (#5746 adds the implement group with its source).
+          description: A fresh valid DECLARED `host_implement_limit`, the ceiling on `local-implement:<host>`. Absent when none is declared.
+        implement_ceiling_configured:
+          type: boolean
+          description: Always emitted since issue 5746. True for a fresh implement declaration or fishhawkd implement default, false for no host ceiling. Older servers omit it, leaving the ceiling unknown.
+        ignored_implement_limit:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: Stale implement declaration when there is no governing implement entry to carry it.
         heartbeat:
           type: string
           enum: [fresh, stale, absent, not_configured]
@@ -8666,10 +8675,10 @@ components:
       properties:
         kind:
           type: string
-          description: Open string. Current values `capacity` (`host:<host>:capacity`) and `host_group` (a host group sized by ADR-094 A6); #5746 adds more.
+          description: Open string. Current values `capacity` (`host:<host>:capacity`), `host_group` (ADR-094 A6) and `implement` (host ceiling for `local-implement:<host>`).
         name:
           type: string
-          description: On `kind` `host_group`, the group's `host_group_limits` name (`verify`, `preview-target` or `<n>`); absent on `capacity`.
+          description: On `kind` `host_group`, the group's `host_group_limits` name (`verify`, `preview-target` or `<n>`); absent on `capacity` and `implement`.
         group:
           type: string
           description: The concurrency group key, e.g. `host:<host>:capacity`, `local-verify:<host>` or `host:<host>:preview-target`.
@@ -8679,10 +8688,11 @@ components:
           maximum: 64
         source:
           type: string
-          description: Open string. Current values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity` for capacity, `--default-host-group-limit` for a host group) and `default` (the built-in value, 3 for capacity and 1 for a host group).
+          description: Open string. Current values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity` for capacity, `--default-host-implement-limit` for implement, `--default-host-group-limit` for a host group) and `default` (the built-in value, 3 for capacity and 1 for a host group).
         declaring_token_id:
           type: string
           description: The declaring heartbeat's token id; present only on `source` `declaration`.
+        ignored_declaration: { $ref: '#/components/schemas/ConcurrencyIgnoredDeclaration' }
     HostDispatcherHeartbeatResponse:
       type: object
       required: [dropped_refusals]
@@ -10708,7 +10718,7 @@ components:
         `dropped` — a fresh row's whole declaration was cleared at ingest
         (ADR-094 A6 item 1). Never on a repository-scoped group, and never
         on a group whose `source` is `declaration`. Omitted when no
-        declaration was ignored; Stage block entries only.
+        declaration was ignored. Used on stage and host governing group entries.
       type: object
       required: [reason]
       properties:
@@ -25752,7 +25762,7 @@ paths:
   /v0/host-dispatchers/{host}/capacity:
     get:
       operationId: getHostCapacity
-      summary: A host's governing admission limits for the caller's account
+      summary: Host group limits and implement ceiling for the caller's account
       description: |
         ADR-094 Amendment A5 item 3 / #5615. The limits the host-dispatch
         marker would admit `host:<host>:capacity` against, computed through
@@ -25760,8 +25770,10 @@ paths:
         FRESH heartbeat row of the caller's EXACT account and this label
         (`source: declaration`), else fishhawkd's `--default-host-capacity`
         (`fishhawkd_default`), else 3 (`default`). A fresh valid declared
-        `host_implement_limit` is reported independently; fishhawkd's
-        `--default-host-implement-limit` is not reported here. Every other host
+        `host_implement_limit` is reported independently. The implement ceiling
+        (#5746, ADR-154 D3) uses that declaration, else fishhawkd's
+        `--default-host-implement-limit`, else no host ceiling. Each stage
+        takes the lesser of its spec limit and any ceiling. Every other host
         group (ADR-094 Amendment A6) is reported as a `kind: host_group`
         entry with its `name`, governing `limit` and `source`, through the
         marker's own ladder: the fresh row's `host_group_limits` entry
@@ -25788,9 +25800,10 @@ paths:
         `groups` is extensible: this release returns one `kind: capacity`
         entry, then one `kind: host_group` entry each for `verify` and
         `preview-target` and for every other name in the fresh declaration
-        or the fishhawkd default, sorted; #5746 adds the implement group as
-        a new entry. A consumer finds an entry by `kind` and ignores kinds
-        it does not know.
+        or the fishhawkd default, sorted. A final `kind: implement` entry
+        appears exactly when `implement_ceiling_configured` is true.
+        Entries report ignored declarations alongside their fallbacks. Consumers
+        find entries by `kind` and ignore unknown kinds.
 
         Auth: the limits describe other runs' admission, so a run-bound
         `mcp:run:<uuid>` token is refused `403 run_token_forbidden`. Every
