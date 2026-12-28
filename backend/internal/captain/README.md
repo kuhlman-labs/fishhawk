@@ -1,10 +1,10 @@
 # backend/internal/captain
 
 The captain record for a repository (E76.2 / #3765), implementing ADR-083
-(#3751) rules 2-5. The chain is the **sole authority**: there is no derived
-table and no migration. The current captain, any pending handover offer and the
+(#3751) rules 2-5. The chain is the **sole authority for live state**.
+There is no derived seat table. The current captain, any pending handover offer and the
 last captain before a vacancy are recomputed from global-chain entries on every
-read. Nothing here is read by approval quorum or eligibility (ADR-083 rule 1).
+read. Product gate predicates and quorum are unchanged (ADR-083 rule 1).
 
 ## Files
 
@@ -13,13 +13,15 @@ read. Nothing here is read by approval quorum or eligibility (ADR-083 rule 1).
 | `captain.go` | The five categories, `Event` + `Payload()`, `ChainEntry`, `Record`, `HandoverOffer`, `State`, the pure fold `Derive`, `IdentityVerified` |
 | `transition.go` | The five pure verbs `Offer`/`Withdraw`/`Accept`/`Relinquish`/`Claim`, the `PredicateOutcome` enum, one sentinel per refusal mode |
 | `store.go` | `Store.Apply` (the atomic write path), `Store.Read`/`Entries` (the lock-free read path) |
+| `history.go` | `LoadHistory` and offline `VerifyHistory` check and copy a pinned workspace prefix |
+| `history_interval.go` | `History.SeatAt` checks one act against that prefix and independent evidence |
 
 ## Events
 
 Each verb appends exactly one run-less (global-chain, `run_id IS NULL`) entry to
 the acting account's partition, keyed by `payload.repo`:
 
-| Category | Written by | Payload keys beyond `repo`, `subject`, `identity_verified` |
+| Category | Written by | Base payload keys beyond `repo`, `subject`, `identity_verified` |
 |---|---|---|
 | `captain_handover_offered` | `Offer` (sitting captain) | `successor`, `successor_identity_verified`; the handover brief: `brief_hash` + `brief_from_sequence` + `brief_to_sequence`, or `brief_unavailable` + `brief_unavailable_reason` |
 | `captain_handover_withdrawn` | `Withdraw` (the offering captain) | `successor`, `offer_entry_hash` |
@@ -53,7 +55,7 @@ page the previous captain; delivery is E77.6 #3740 / E60.3 #2292.
 
 ## Consumers: the current-captain read contract (E76.3 / #3766)
 
-Every surface that is ENRICHED by the captain (ADR-083 rule 6) reads it through
+Every live surface enriched by the current captain (ADR-083 rule 6) reads it through
 ONE server helper, `(*server.Server).currentCaptain(ctx, accountID, repo)
 (subject, identityVerified, basis)` in `backend/internal/server/captain.go`,
 which wraps `Store.Read` and folds the outcome into a trichotomy every consumer
@@ -154,7 +156,8 @@ produces it):
 2. Read the repo's captain entries inside the tx; `Derive`.
 3. `decide(state)` — the transition — on state that cannot change before the
    append. A decide error returns and the tx ROLLS BACK: nothing is appended.
-4. `audit.AppendGlobalChainedTx` in the SAME tx.
+4. Bind eligible cookie evidence, sample `seat_precommit_at` immediately before
+   encoding, then call `audit.AppendGlobalChainedTx` in the same transaction.
 
 Lock order is fixed — captain key, then the global-chain partition key inside
 `AppendGlobalChainedTx` — and no other path takes the captain key, so no
@@ -195,3 +198,115 @@ remedy if a deployment's captain rows ever reach the tens of thousands.
 
 The whole history is folded on every read (no limit), because `Derive` needs
 every entry to be correct.
+
+## Historical evidence for manual ADR declarations
+
+[Ratified ADR-170, pending transcription](https://github.com/kuhlman-labs/fishhawk/issues/6354)
+amends ADR-083 rules 2 and 5 for contemporaneous identity and rule 6 solely
+for manual declaration provenance. Check each approval, withdrawal,
+replacement and relevant edit at the time of that act. Live admission,
+paging, delegation, product eligibility and quorum keep their existing rules.
+
+### Response-only payload extensions
+
+Both optional fields are part of the hashed audit payload exposed by POST
+`event.payload` and GET `history[].payload`. Legacy entries retain their
+original bytes and hashes. New writes use this matrix.
+
+| Category | `verified_forge_identity` when eligible | `seat_precommit_at` |
+|---|---|---|
+| `captain_claimed` | Claimant A | Always |
+| `captain_handover_offered` | Offering incumbent A | Always |
+| `captain_handover_withdrawn` | Absent | Always |
+| `captain_assigned` | Accepting successor B | Always |
+| `captain_relinquished` | Absent | Always |
+
+The tuple contains `provider`, canonical `host` (including an explicit port)
+and `user_id` (positive int64 as a canonical decimal string). The event's
+qualified `subject` binds the tuple to the user actor. Only the acting
+workspace's verified browser session can supply it. The observation comes
+from the direct OAuth sign-in profile read before session creation. The
+session has a seven-day absolute limit and the write follows authentication,
+so the observation may be slightly older than seven days. A rename and login
+reuse can leave a different person using that login at event time. Never
+look up a numeric ID later by login.
+
+### Independent order and scope
+
+`Derive` tolerates malformed extensions and `Store.Read` folds current state
+by literal repo name. GET returns at most 50 recent events. For history, first
+establish the unique ADR-105 repository and ownership epoch across the full
+act range. `LoadHistory` checks the owning workspace's entire ADR-057 global
+chain from genesis through an authenticated head, including unrelated rows.
+`VerifyHistory` checks the same inputs offline. Reuse the checked copy across
+acts in that snapshot. Current routing, a stray report and the latest owner
+cannot establish past ownership.
+
+`HistoryAct.Bounds` includes forge precision and clock error. `SeatAt` uses
+chain order, never handler `ts` or `AssignedAt`. The writer samples
+`seat_precommit_at` as canonical UTC RFC3339Nano. An independent observer
+must already be covering the partition from an authenticated earlier head
+(or observed empty genesis), read the committed row on a separate read-only
+connection and immediately sample `seen_at`. Match account, sequence and
+entry hash. Require continuous coverage through the read and comparable
+clocks with proven errors including resolution.
+
+For each change, L is the writer sample minus writer error and U is the
+observer sample plus observer error. The act must end strictly before L or
+start strictly after U. For example, if B accepts within [10:00:02, 10:00:04],
+A can qualify at 10:00:01 and B at 10:00:05. Both endpoints and any act
+whose precision overlaps that window are uncertain. A missing observation
+cannot be reconstructed from a later read, the next timestamp or the cut.
+A write before collection has a permanent evidence gap.
+
+The returned half-open interval starts after the uncertain assumption
+window and ends at the earliest possible loss, clipped to ownership, names,
+marks and the cut. An open end lasts only through the snapshot. Bind each
+event's case-folded name over its whole change window. Continuous same-owner
+renames preserve tenure. A change of owner starts a new epoch even within
+one workspace. Exclude another repository only with proof. Ambiguous
+applicability or order leaves a local gap.
+
+### Succession and marks
+
+Fold structural changes separately from authority. A claim needs vacancy.
+Keep only the latest pending offer. A withdrawal must match its hash,
+offerer and successor. Neither offering nor withdrawing moves the seat.
+Acceptance must match the pending offer and previous holder. It ends A's
+tenure even if B cannot qualify. Relinquishment vacates the seat. A clean
+vacancy and a fresh qualifying claim can restore proof.
+
+The conservative default checks A's own offer against A's independently
+established tenure at offer time, including provider, canonical host and
+numeric ID. A bearer offer, a reused login with a different ID or an
+unproven grantor yields `seat_offer_unproven` for B and dependent handovers.
+B's verified acceptance cannot repair it. A proven offer still requires B's
+own evidence on assignment.
+
+Check external ADR-148 D3/D4/D6 seat marks for A at the offer and for each
+holder at each act. Require affirmative clearance or proven inapplicability
+for this repository, account and assignment sequence and hash throughout
+the relevant range. An enabled tier-1 claim needs this holder's proof-bearing
+confirmation after the claim and before the act. A plain
+`delegation_confirmed` row, a D6 exception and a later confirmation cannot
+clear the mark for that act. An offer-only mark does not transfer to B.
+
+### Before the pilot
+
+This repository's workflow declares neither `min_permission` nor `member_of`.
+claim_verified alone is not sufficient proof; see #6561 and #6562.
+
+Three Captain decisions remain open in
+[#6561](https://github.com/kuhlman-labs/fishhawk/issues/6561). They concern
+whether an unproven offer may count, how the first proven tenure begins,
+and whether `claim_verified` may count as proof.
+
+Every production manual declaration act remains `INCOMPLETE` until
+[#6366](https://github.com/kuhlman-labs/fishhawk/issues/6366) supplies the
+independent inputs. #6366 must not count any act before #6561 is answered.
+The visibility, clock, coverage, ownership and mark inputs here are
+provisional. Only controlled fixtures supply them. #6366 owns live
+collection, authentication and retention. A subject, a flag, a later
+sign-in, a current account match or an operator assertion cannot repair
+missing contemporaneous evidence. Any new attestation, authority or live
+transition requires a separate Captain decision.
