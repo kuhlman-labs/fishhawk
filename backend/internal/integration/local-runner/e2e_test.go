@@ -147,7 +147,7 @@ func newLocalRunnerBackend(t *testing.T, withTokenProvider bool, recorder *accep
 	// 3. Wire repos + backend server with an in-memory trace store.
 	// No Orchestrator, no notifier, no GitHub integration — all nil-
 	// guarded by the server. OIDCVerifier is nil so the signing-key
-	// endpoint is open (v0 self-execution posture per server.go doc).
+	// endpoint serves direct loopback requests only.
 	runRepo := runpkg.NewPostgresRepository(pool)
 	signingRepo := signing.NewPostgresRepository(pool)
 	auditRepo := audit.NewPostgresRepository(pool)

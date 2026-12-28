@@ -65,7 +65,7 @@ It seeds the files a repository needs to run changes through Fishhawk:
 - ` + "`.fishhawk/workflows.yaml`" + ` — the workflow spec (default: the medium autonomy preset). Change the tier before merging if you want more or less automation.
 - ` + "`AGENTS.md`" + ` — the canonical, cross-agent instruction file. Fishhawk owns the marker-delimited block; edit the text outside the markers.
 - ` + "`CLAUDE.md`" + ` — imports AGENTS.md so Claude Code picks up the same instructions.
-- ` + "`.github/workflows/fishhawk.yml`" + ` — the GitHub Actions workflow Fishhawk dispatches to run a stage. It references the published ` + "`kuhlman-labs/fishhawk/runner`" + ` action.
+- ` + "`.github/workflows/fishhawk.yml`" + ` — the GitHub Actions workflow Fishhawk dispatches to run a stage. It references the published ` + "`kuhlman-labs/fishhawk/runner`" + ` action. Not usable yet: a GitHub Actions runner gets no signing key from the backend, with or without OIDC verification. Use the local runner (` + "`fishhawk run start --runner-kind local --repo <owner/name> --workflow feature_change --issue <n>`" + `).
 
 One step this pull request cannot perform for you: making the audit check
 enforce. Fishhawk posts a ` + "`fishhawk_audit_complete`" + ` Check Run on every run's

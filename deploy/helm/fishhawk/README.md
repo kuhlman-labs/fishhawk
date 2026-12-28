@@ -4,6 +4,8 @@ Helm v3 chart (`apiVersion: v2`) shipping the fishhawkd workload — the
 k8s-deploy keystone (ADR-034 /
 [#846](https://github.com/kuhlman-labs/fishhawk/issues/846)).
 
+> **Runners must be on the backend's own machine.** The backend issues signing keys only to direct requests from its own machine, and the runner sends no OIDC token yet. A runner on another host, in CI or behind the ingress gets no key, with or without OIDC verification, and its stages stop at `issue_key`.
+
 ## Topology (`deployment.mode`, [#851](https://github.com/kuhlman-labs/fishhawk/issues/851))
 
 - **`allInOne`** (default) — a single Deployment of `replicaCount` pods

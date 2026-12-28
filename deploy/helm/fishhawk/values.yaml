@@ -172,8 +172,10 @@ config:
   # value wins. With no client id the callback is NOT derived (OAuth is off).
   oauthCallbackUrl: ""
   oauthRedirectAfterLogin: "/"
-  # Runner OIDC verification. Empty audience accepts unauthenticated callers
-  # (v0 self-execution posture).
+  # Runner OIDC verification. With an empty audience, callers through the
+  # Service or Ingress get no signing key (403 signing_key_local_only); a
+  # kubectl port-forward reaches the pod from loopback and counts as local. The
+  # runner sends no OIDC token yet, so with an audience it gets no key at all.
   oidcAudience: ""
   oidcJwksUrl: ""
   # GitHub App id (the private key is a secret, supplied by #849).

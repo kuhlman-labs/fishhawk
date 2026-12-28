@@ -89,7 +89,7 @@ func (f *fakeSigningRepo) Verify(_ context.Context, _ uuid.UUID, _ []byte, _ []b
 
 func newSigningServer(t *testing.T, repo signing.Repository) *Server {
 	t.Helper()
-	return New(Config{Addr: "127.0.0.1:0", SigningRepo: repo})
+	return New(Config{Addr: "127.0.0.1:0", SigningRepo: repo, AuditRepo: newAuditFake(), RunRepo: &anyRunRepo{}})
 }
 
 func issueRequest(t *testing.T, s *Server, runID uuid.UUID, body any) *httptest.ResponseRecorder {
@@ -107,6 +107,7 @@ func issueRequest(t *testing.T, s *Server, runID uuid.UUID, body any) *httptest.
 	} else {
 		req = httptest.NewRequest(http.MethodPost, url, nil)
 	}
+	req.RemoteAddr, req.Host = devLoopbackPeer, "localhost:8080"
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	return w
@@ -203,6 +204,7 @@ func TestIssueSigningKey_BadJSONBody(t *testing.T) {
 	url := fmt.Sprintf("/v0/runs/%s/signing-key", uuid.New())
 	req := httptest.NewRequest(http.MethodPost, url, strings.NewReader("{not json"))
 	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr, req.Host = devLoopbackPeer, "localhost:8080"
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -320,9 +322,10 @@ func (s *stubOIDCVerifier) Verify(_ context.Context, token string, exp githuboid
 // ListStagesForRun for TTL resolution. Other run.Repository methods
 // return errors so accidental calls are loud.
 type fakeOIDCRunRepo struct {
-	runRow *run.Run
-	getErr error
-	stages []*run.Stage
+	runRow    *run.Run
+	getErr    error
+	stages    []*run.Stage
+	stagesErr error
 }
 
 func (r *fakeOIDCRunRepo) GetRun(_ context.Context, id uuid.UUID) (*run.Run, error) {
@@ -334,6 +337,14 @@ func (r *fakeOIDCRunRepo) GetRun(_ context.Context, id uuid.UUID) (*run.Run, err
 	}
 	return nil, run.ErrNotFound
 }
+
+// anyRunRepo resolves every run ID to an unowned run without a workflow spec.
+type anyRunRepo struct{ fakeOIDCRunRepo }
+
+func (anyRunRepo) GetRun(_ context.Context, id uuid.UUID) (*run.Run, error) {
+	return &run.Run{ID: id}, nil
+}
+
 func (r *fakeOIDCRunRepo) CreateRun(context.Context, run.CreateRunParams) (*run.Run, error) {
 	return nil, errors.New("not used")
 }
@@ -359,7 +370,7 @@ func (r *fakeOIDCRunRepo) GetStage(context.Context, uuid.UUID) (*run.Stage, erro
 	return nil, errors.New("not used")
 }
 func (r *fakeOIDCRunRepo) ListStagesForRun(_ context.Context, _ uuid.UUID) ([]*run.Stage, error) {
-	return r.stages, nil
+	return r.stages, r.stagesErr
 }
 func (r *fakeOIDCRunRepo) ListStagesAwaitingApproval(context.Context) ([]*run.Stage, error) {
 	return nil, errors.New("not used")
@@ -388,6 +399,7 @@ func newOIDCSigningServer(t *testing.T, verifier githuboidc.Verifier, runRepo ru
 	return New(Config{
 		Addr:         "127.0.0.1:0",
 		SigningRepo:  newFakeSigningRepo(),
+		AuditRepo:    newAuditFake(),
 		RunRepo:      runRepo,
 		OIDCVerifier: verifier,
 		OIDCAudience: "https://fishhawk.example.com",
@@ -539,23 +551,12 @@ func TestIssueSigningKey_OIDC_RunNotFound(t *testing.T) {
 	}
 }
 
-func TestIssueSigningKey_OIDC_NoVerifier_FallsBackOpen(t *testing.T) {
-	// Without a configured verifier the endpoint is unauthenticated
-	// (v0 self-execution posture). Useful for the demo and for dev,
-	// the operator opts into OIDC by wiring it.
-	repo := newFakeSigningRepo()
-	s := New(Config{Addr: "127.0.0.1:0", SigningRepo: repo})
-	w := issueRequest(t, s, uuid.New(), nil)
-	if w.Code != http.StatusCreated {
-		t.Errorf("status = %d, want 201 (no verifier → unauthenticated)", w.Code)
-	}
-}
-
 func TestIssueSigningKey_OIDC_VerifierWithoutAudience(t *testing.T) {
 	runRepo := &fakeOIDCRunRepo{runRow: &run.Run{ID: uuid.New(), Repo: "x/y", WorkflowID: "w"}}
 	s := New(Config{
 		Addr:         "127.0.0.1:0",
 		SigningRepo:  newFakeSigningRepo(),
+		AuditRepo:    newAuditFake(),
 		RunRepo:      runRepo,
 		OIDCVerifier: &stubOIDCVerifier{},
 		// OIDCAudience deliberately empty — config error
@@ -564,19 +565,24 @@ func TestIssueSigningKey_OIDC_VerifierWithoutAudience(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want 503", w.Code)
 	}
+	if !strings.Contains(w.Body.String(), "oidc_misconfigured") {
+		t.Errorf("body = %s, want oidc_misconfigured", w.Body.String())
+	}
 }
 
-func TestIssueSigningKey_OIDC_VerifierWithoutRunRepo(t *testing.T) {
+func TestVerifyOIDC_VerifierWithoutRunRepo(t *testing.T) {
 	s := New(Config{
 		Addr:         "127.0.0.1:0",
-		SigningRepo:  newFakeSigningRepo(),
 		OIDCVerifier: &stubOIDCVerifier{},
 		OIDCAudience: "https://fishhawk.example.com",
 		// RunRepo deliberately nil — config error
 	})
-	w := issueRequestWithAuth(t, s, uuid.New(), "Bearer x")
-	if w.Code != http.StatusServiceUnavailable {
-		t.Errorf("status = %d, want 503", w.Code)
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set("Authorization", "Bearer x")
+	w := httptest.NewRecorder()
+	if _, ok := s.verifyOIDC(w, req, uuid.New()); ok || w.Code != http.StatusServiceUnavailable ||
+		!strings.Contains(w.Body.String(), "oidc_misconfigured") {
+		t.Errorf("ok = %v, status = %d, want 503 oidc_misconfigured:\n%s", ok, w.Code, w.Body.String())
 	}
 }
 
@@ -622,6 +628,7 @@ workflows:
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
 		SigningRepo: newFakeSigningRepo(),
+		AuditRepo:   newAuditFake(),
 		RunRepo:     runRepo,
 	})
 
@@ -680,6 +687,7 @@ workflows:
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
 		SigningRepo: newFakeSigningRepo(),
+		AuditRepo:   newAuditFake(),
 		RunRepo:     runRepo,
 	})
 
@@ -726,6 +734,7 @@ func issueAndDecodeTTL(t *testing.T, runRepo *fakeOIDCRunRepo, runID uuid.UUID) 
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
 		SigningRepo: newFakeSigningRepo(),
+		AuditRepo:   newAuditFake(),
 		RunRepo:     runRepo,
 	})
 	w := issueRequest(t, s, runID, nil)
@@ -853,6 +862,7 @@ func TestIssueSigningKey_NoSpecFallsBackToDefault(t *testing.T) {
 	s := New(Config{
 		Addr:        "127.0.0.1:0",
 		SigningRepo: newFakeSigningRepo(),
+		AuditRepo:   newAuditFake(),
 		RunRepo:     runRepo,
 	})
 

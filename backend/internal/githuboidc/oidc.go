@@ -3,8 +3,8 @@
 // and binds them to a Fishhawk run.
 //
 // The signing-key endpoint is the auth gateway for the entire
-// runner → backend trace flow. Without OIDC the run_id is the only
-// secret a caller needs; with OIDC, a caller must additionally hold
+// runner → backend trace flow. Without OIDC it serves only direct
+// requests from its own machine; with OIDC, a caller must additionally hold
 // a valid GitHub-signed token whose claims match the run's repo +
 // workflow_id.
 //

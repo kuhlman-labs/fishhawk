@@ -9,8 +9,9 @@
 //     (body))).
 //
 // Auth on /trace IS the signature itself per the OpenAPI spec; auth
-// on /signing-key is GitHub OIDC in production, not yet enforced
-// (tracked as E3.10 / #112 on the backend side).
+// on /signing-key is GitHub OIDC where the backend configures it, which
+// IssueKey does not send yet; otherwise only the backend's own machine
+// is served.
 //
 // Retries: ShipTrace retries on transient failures (5xx + network
 // errors) with exponential backoff up to maxRetries. The endpoint
@@ -167,7 +168,18 @@ var (
 	// from the runner log alone.
 	ErrAcceptanceBodyTooLarge = errors.New("upload: acceptance verdict rejected as too large")
 	ErrAlreadyIssued          = errors.New("upload: signing key already issued for this run")
-	ErrNotFound               = errors.New("upload: run or signing key not found")
+	// ErrSigningKeyLocalOnly means the backend issues signing keys only to
+	// callers on its own machine. The text is fixed, so a caller may log it
+	// without exposing the response.
+	ErrSigningKeyLocalOnly = errors.New("the backend issues signing keys only to a runner on its own machine; " +
+		"use its plain loopback URL (http://localhost:<port>) without a proxy; " +
+		"GitHub Actions and other remote runners get no key yet, with or without OIDC verification")
+	// ErrSigningKeyOIDCRequired means the backend verifies OIDC tokens on key
+	// requests, and IssueKey sends none. Fixed text, as above.
+	ErrSigningKeyOIDCRequired = errors.New("the backend requires an OIDC token for a signing key and this runner sends none yet; " +
+		"run it on the backend's own machine, against a backend without OIDC verification; " +
+		"GitHub Actions and other remote runners get no key yet, with or without OIDC verification")
+	ErrNotFound = errors.New("upload: run or signing key not found")
 	// ErrUnsupportedStage means the backend has no prompt template
 	// for this stage type. Non-retryable; the runner should fail
 	// the stage rather than guess.
@@ -541,7 +553,15 @@ func (c *Client) IssueKey(ctx context.Context, runID string, ttl time.Duration) 
 	case http.StatusNotFound:
 		return nil, ErrNotFound
 	default:
-		return nil, statusError("issue key", resp)
+		brief, full := readClassifiableBody(resp)
+		code, _ := errorEnvelopeCode(full)
+		switch {
+		case resp.StatusCode == http.StatusForbidden && code == "signing_key_local_only":
+			return nil, ErrSigningKeyLocalOnly
+		case resp.StatusCode == http.StatusUnauthorized && code == "oidc_missing":
+			return nil, ErrSigningKeyOIDCRequired
+		}
+		return nil, statusErrorFromBody("issue key", resp, brief)
 	}
 
 	var out signingKeyResponse

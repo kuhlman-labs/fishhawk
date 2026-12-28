@@ -5,6 +5,10 @@ forwards to the **unmodified** plain-http `fishhawkd` on `127.0.0.1:8080`, so th
 OAuth 2.1 authorization server (E66 / #2436) can be exercised over `https` on a
 workstation. It is **off by default** and touches no Go code.
 
+Keep `FISHHAWK_BACKEND_URL` on `http://localhost:8080` for runners. Without OIDC
+verification `fishhawkd` issues signing keys only to direct local requests, so a
+runner pointed at the TLS address gets `403 signing_key_local_only`.
+
 ## Why a front proxy, not in-process TLS
 
 `fishhawkd` stays on `http://127.0.0.1:8080`. Terminating TLS *inside* `fishhawkd`

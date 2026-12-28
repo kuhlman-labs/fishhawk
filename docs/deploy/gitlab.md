@@ -18,6 +18,11 @@ pipelines API and the pipeline invokes the published, backend-agnostic
 > also live and can create and drive a GitLab run with a local runner
 > (E45.46 / #3463, closed).
 
+> **Pipeline runners are not usable yet.** A runner outside the backend's own
+> machine cannot prove its identity when it asks for its signing key: the
+> backend verifies GitHub Actions tokens only. It gets no key, and the stage
+> stops before the agent starts. Drive GitLab runs with a local runner.
+
 ## What the template does
 
 The `fishhawk` job runs only when the backend triggered the pipeline with the

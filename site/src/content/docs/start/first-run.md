@@ -286,7 +286,7 @@ it passes or fails on your spec alone. A non-zero exit prints which rung failed.
 
 `fishhawk run start` takes `--runner-kind`, documented as
 `github_actions | local`. Use `local`. The `github_actions` value is not usable
-from a repository other than Fishhawk's own today, for two independent reasons:
+from a repository other than Fishhawk's own today, for three independent reasons:
 
 1. **There is no published runner action.** Fishhawk's own dispatch workflow
    invokes the runner as `uses: ./runner` — a repository-local path that
@@ -298,8 +298,11 @@ from a repository other than Fishhawk's own today, for two independent reasons:
    `http://localhost:8080` and calls it from a GitHub-hosted runner, where
    `localhost` is the runner itself — not your machine. The backend you stood
    up above is not reachable from there.
+3. **A GitHub Actions runner gets no signing key.** It does not yet prove its
+   identity when it asks for one, so the backend refuses, with or without OIDC
+   verification configured.
 
-Both gaps are tracked under
+The first two gaps are tracked under
 [E36 / #1638](https://github.com/kuhlman-labs/fishhawk/issues/1638), alongside
 the packaged install and the hosted control plane.
 

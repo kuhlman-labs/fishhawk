@@ -29,6 +29,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -1241,7 +1242,38 @@ func newMintDatabase(t *testing.T, pool *pgxpool.Pool, owner string) *mintDataba
 	if err != nil || len(d.key) != ed25519.PrivateKeySize || d.counts(t) != (mintCounts{keys: 1}) {
 		t.Fatal("signing-key bootstrap failed")
 	}
+	d.checkKeyAudit(t, issued)
 	return d
+}
+
+// checkKeyAudit checks that the signing_key_issued row names the caller that
+// asked: the account's operator, or nobody.
+func (d *mintDatabase) checkKeyAudit(t *testing.T, issued signingKeyResponse) {
+	t.Helper()
+	kind, subject := identity.CredentialUnknown, "anonymous"
+	if d.owner != "" {
+		tok, err := d.api.Authenticate(t.Context(), d.owner)
+		if err != nil {
+			t.Fatal("authenticate the operator")
+		}
+		kind, subject = identity.CredentialStatic, tok.Subject
+	}
+	rows, err := d.events.ListForRunByCategory(t.Context(), d.row.ID, CategorySigningKeyIssued)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("signing-key audit rows = %d, err = %v, want 1", len(rows), err)
+	}
+	var row map[string]any
+	if err := json.Unmarshal(rows[0].Payload, &row); err != nil {
+		t.Fatal(err)
+	}
+	for field, want := range map[string]string{
+		"auth_method": "local_unverified", "caller_kind": kind, "caller_subject": subject,
+		"remote_addr": devLoopbackPeer, "public_key_sha256": publicKeyFingerprint(t, issued.PublicKey),
+	} {
+		if row[field] != want {
+			t.Errorf("signing-key audit %s = %v, want %q", field, row[field], want)
+		}
+	}
 }
 
 func (d *mintDatabase) operator(t *testing.T, acct string) string {
@@ -1256,6 +1288,7 @@ func (d *mintDatabase) operator(t *testing.T, acct string) string {
 func (d *mintDatabase) postKey(t *testing.T, bearer string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/v0/runs/"+d.row.ID.String()+"/signing-key", strings.NewReader("{}"))
+	r.RemoteAddr, r.Host = devLoopbackPeer, "localhost:8080"
 	if bearer != "" {
 		r.Header.Set("Authorization", "Bearer "+bearer)
 	}
