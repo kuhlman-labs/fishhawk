@@ -89,8 +89,8 @@ const implementReviewGatingRejectPrefix = "implement_review_rejected"
 // the backend refused the stage at trace time (the runner keeps its verify
 // pin and does not push); `failed` with implement_review_rejected is the
 // gating implement-review reject (the runner still pushes and the PR is
-// closed, #877). Both are omitted when the stage cannot be read or does not
-// belong to the URL's run (writeTraceAccepted).
+// closed, #877). Both are omitted when the stage does not belong to the URL's
+// run, and, unless the bundle was refused, when it cannot be read.
 //
 // CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to
 // runner/internal/upload.ShipResult. Pinned by the shared golden
@@ -169,6 +169,27 @@ func (s *Server) writeTraceAccepted(w http.ResponseWriter, r *http.Request, runI
 			resp.StageState = string(stage.State)
 			resp.StageFailureKind = traceStageFailureKind(stage)
 		}
+	}
+	s.writeJSON(w, r, http.StatusAccepted, resp)
+}
+
+// writeTraceRefused writes the 202 body of an upload whose bundle a trace-time
+// arm refused: failed and trace_rejected, whatever state the stage has now. A
+// fix-up recovery puts the stage back to its gate inside the same request, so
+// the stage row can no longer tell the runner that this pass must not be
+// pushed; nor can it when the transition to failed did not land. A stage
+// positively read as another run's gets neither field, as in writeTraceAccepted.
+func (s *Server) writeTraceRefused(w http.ResponseWriter, r *http.Request, runID, stageID uuid.UUID, variant tracestore.Variant, contentHash string) {
+	resp := traceUploadResponse{
+		RunID:            runID,
+		StageID:          stageID,
+		Variant:          string(variant),
+		ContentHash:      contentHash,
+		StageState:       string(run.StageStateFailed),
+		StageFailureKind: traceFailureKindTraceRejected,
+	}
+	if stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID); err == nil && stage != nil && stage.RunID != runID {
+		resp.StageState, resp.StageFailureKind = "", ""
 	}
 	s.writeJSON(w, r, http.StatusAccepted, resp)
 }
@@ -585,6 +606,8 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 				s.writeReviewRoundInterrupted(w, r, runID, stageID, "implement")
 				return
 			}
+			s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
+			return
 		case s.noDiffCaptured(r.Context(), stageID, body, violations):
 			// #691/#692: an implement stage whose bundle carries a
 			// present-but-empty diff is a staging/capture miss, not a
@@ -624,6 +647,11 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if s.cfg.RunRepo != nil {
+		// Every arm above except the clean one refused the bundle.
+		s.writeTraceRefused(w, r, runID, stageID, variant, contentHash)
+		return
+	}
 	s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
 }
 
@@ -1895,9 +1923,8 @@ var verifyPinRefPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 // names its pin. The SHA must match verifyPinRefPattern and the ref is built
 // from the URL's run and stage ids, so no other runner-chosen bytes reach
 // the reason. It returns "" when the manifest cannot be read, declares no
-// pin or an invalid one, or is a fix-up (PushFixup): an in-request fix-up
-// recovery pushes and releases the ref, so naming it would point at a ref
-// that no longer exists. The clause text is pinned by the `verify` entry of
+// pin or an invalid one, or is a fix-up (PushFixup): its stage goes back
+// to the gate, and the next pushed pass releases the ref. The clause text is pinned by the `verify` entry of
 // testdata/wire/implement_failure_reason_clauses.json.
 func verifyPinClause(bundleBytes []byte, runID, stageID uuid.UUID) string {
 	m, err := bundle.PeekManifest(bundleBytes)

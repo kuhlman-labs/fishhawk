@@ -39242,7 +39242,9 @@ paths:
                        awaiting_deployment, succeeded, failed, cancelled, superseded]
                     description: |
                       The stage's state after this upload (#5535), re-read from
-                      the stage row. `running` means the stage is held for the
+                      the stage row. An upload whose bundle was refused is
+                      always answered `failed`, also when a refused fix-up's
+                      stage is already back at its gate. `running` means the stage is held for the
                       runner's `/pull-request` report (a push-gated implement
                       stage). `failed` carries `stage_failure_kind` when the
                       failure is classified. Absent when the stage cannot be
