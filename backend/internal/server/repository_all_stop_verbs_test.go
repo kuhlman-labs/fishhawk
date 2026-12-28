@@ -406,9 +406,9 @@ func allStopAuditServer(t *testing.T) *Server {
 	t.Helper()
 	au := audit.NewPostgresRepository(pgtest.NewPool(t))
 	for cat, payload := range map[string]string{
-		allstop.CategoryEngaged:  `{"repo":"` + allStopVerbRepo + `","reason":"` + allStopTestReason + `"}`,
-		allstop.CategoryReleased: `{"repo":"` + allStopVerbRepo + `","stop_reason":"` + allStopTestReason + `"}`,
-		"run_created":            `{"repo":"` + allStopVerbRepo + `"}`,
+		allstop.CategoryEngaged:   `{"repo":"` + allStopVerbRepo + `","reason":"` + allStopTestReason + `"}`,
+		allstop.CategoryReleased:  `{"repo":"` + allStopVerbRepo + `","stop_reason":"` + allStopTestReason + `"}`,
+		splitParentClosedCategory: `{"repo":"` + allStopVerbRepo + `"}`,
 	} {
 		if _, err := au.AppendGlobalChained(context.Background(), audit.GlobalChainAppendParams{
 			Timestamp: time.Now().UTC(), Category: cat, Payload: json.RawMessage(payload),
@@ -458,7 +458,7 @@ func TestListGlobalAudit_AnonymousWithholdsAllStopRows(t *testing.T) {
 			t.Fatalf("anonymous read %q leaks stop rows: %s", q, got)
 		}
 	}
-	if got := listGlobalAuditAs(t, s, Identity{}, ""); !strings.Contains(got, "run_created") {
+	if got := listGlobalAuditAs(t, s, Identity{}, ""); !strings.Contains(got, splitParentClosedCategory) {
 		t.Fatalf("anonymous read lost an unrelated row: %s", got)
 	}
 }

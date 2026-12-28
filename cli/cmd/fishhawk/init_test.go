@@ -503,7 +503,7 @@ func TestInit_UnknownOriginDegradesAndReports(t *testing.T) {
 		want string
 	}{
 		"absent":       {"", fmt.Errorf("no origin"), "forge: no git origin remote; defaulting to github_projects"},
-		"unrecognised": {"https://example.org/x/y.git", nil, `forge: origin "https://example.org/x/y.git" is not a github.com or GitLab remote; defaulting to github_projects`},
+		"unrecognised": {"https://example.org/x/y.git", nil, `forge: origin (example.org/x/y) is not a plain github.com or GitLab remote; defaulting to github_projects`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stubDoctorSeams(t)
@@ -759,6 +759,7 @@ func TestParseGitLabRemote(t *testing.T) {
 		"https://gitlab.com/solo":                 "",
 		"https://gitlab.com":                      "",
 		"git@gitlab.com":                          "",
+		"gitlab.com:g/p":                          "",
 		"/local/path/to/repo":                     "",
 	} {
 		got, ok := parseGitLabRemote(raw)

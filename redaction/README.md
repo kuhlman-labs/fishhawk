@@ -21,6 +21,14 @@ Patterns redact by shape; `KnownValues` redacts by value, for credentials a call
 - **Structure.** Replacing a value inside a JSON string leaves valid JSON. A value inside a grammar-constrained field (a URL's userinfo, a request path) becomes a `[`-bearing marker the field's grammar refuses — `TestKnownValues_TargetURLUserinfo` pins that the redacted `https://user:[REDACTED:credential:NAME]@host` no longer parses — so a consumer that re-validates after redaction must drop or refuse such a payload rather than ship it. A value occurring outside a JSON string can make the payload invalid; pathological for an 8-byte-plus credential.
 - **Consumer.** The runner's acceptance stage (E72.41 / #3793) threads one set through every acceptance evidence surface — the shipped verdict, the shipped transcript, and both trace bundles; see `runner/README.md`. The values come from the credential-binding slice (#3795); until it lands the set is empty and every surface is byte-identical to `RedactDefault`.
 
+## Git origins
+
+A git remote URL can carry a password, and a password holding `:`, `/` or `@` moves where the host and the path seem to begin. Never put a raw remote into a message, log line or audit entry.
+
+- **`GitOrigin(remote)`** returns the host and the repository path, and refuses (`ok == false`) every remote that is not wholly an https/http/ssh/git URL or `[user@]host:path` with plain name characters, no query and no fragment. Limit: a secret used as a plain path segment looks like a nested group and is not caught.
+- **`DescribeGitOrigin(remote)`** returns `host/owner/name`, or `unrecognized origin`.
+- **Consumers:** the runner's provision checkout check and the MCP server's repository detection. The CLI keeps a copy (`cli/cmd/fishhawk/gitorigin.go`), because it is installed with `go install` and pins in-repo modules by version. `testdata/wire/git_origins.json` is the shared table both tests read; add a case there.
+
 ## Consumers
 
 Three `RedactDefault` consumers (the runner's acceptance stage additionally uses `RedactDefaultKnown`, above):

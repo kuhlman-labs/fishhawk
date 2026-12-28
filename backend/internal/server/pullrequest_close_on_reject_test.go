@@ -98,10 +98,10 @@ func newPRServerWithGitHub(t *testing.T, runID, stageID uuid.UUID, ghSrv *httpte
 	rr := newPromptRunRepo()
 	rr.getStages[stageID] = &run.Stage{ID: stageID, RunID: runID}
 	gh := &githubclient.Client{
-		BaseURL: ghSrv.URL,
-		Tokens:  &ghTokensStub{tok: "ghs_test"},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
-		AppJWT:  func() (string, error) { return "gha_app_jwt_test", nil },
+		BaseURL: ghSrv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &ghTokensStub{tok: "ghs_test"},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
+		AppJWT: func() (string, error) { return "gha_app_jwt_test", nil },
 	}
 	s := New(Config{
 		Addr:         "127.0.0.1:0",
@@ -130,7 +130,7 @@ func gatingRejectStage(runID, stageID uuid.UUID) *run.Stage {
 func seedGitHubRun(rr *promptRunRepo, runID uuid.UUID, installationID *int64) {
 	rr.getRuns[runID] = &run.Run{
 		ID:             runID,
-		Repo:           "o/r",
+		Repo:           "x/y",
 		State:          run.StateRunning,
 		InstallationID: installationID,
 	}

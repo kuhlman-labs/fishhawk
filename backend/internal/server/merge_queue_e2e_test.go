@@ -109,7 +109,7 @@ func newMQEWorld(t *testing.T) (*mqmWorld, *mqeMerger) {
 	}
 	ps := httptest.NewServer(proxy)
 	t.Cleanup(ps.Close)
-	w.srv.cfg.GitHub = &githubclient.Client{BaseURL: ps.URL, Tokens: mqmTokens{}, HTTP: orig.HTTP, AppJWT: orig.AppJWT}
+	w.srv.cfg.GitHub = &githubclient.Client{BaseURL: ps.URL, WebBaseURL: testGitHubWebBaseURL, Tokens: mqmTokens{}, HTTP: orig.HTTP, AppJWT: orig.AppJWT}
 	return w, m
 }
 

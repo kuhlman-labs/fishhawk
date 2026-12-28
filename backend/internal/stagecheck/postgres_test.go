@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/artifact"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/stagecheck"
@@ -224,7 +226,7 @@ func TestFindMatchingStages_FiltersByPRAndCheck(t *testing.T) {
 	_ = prArt
 
 	// Match by (pr=42, sha=abc123, check=ci_pass) → review stage.
-	stages, err := scRepo.FindMatchingStages(context.Background(), 42, "abc123", "ci_pass")
+	stages, err := scRepo.FindMatchingStages(context.Background(), stagecheck.GitHubCheckRunMatch{Repo: "x/y", PRNumber: 42, HeadSHA: "abc123", CheckName: "ci_pass"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,18 +235,18 @@ func TestFindMatchingStages_FiltersByPRAndCheck(t *testing.T) {
 	}
 
 	// Wrong PR number: no match.
-	stages, _ = scRepo.FindMatchingStages(context.Background(), 99, "abc123", "ci_pass")
+	stages, _ = scRepo.FindMatchingStages(context.Background(), stagecheck.GitHubCheckRunMatch{Repo: "x/y", PRNumber: 99, HeadSHA: "abc123", CheckName: "ci_pass"})
 	if len(stages) != 0 {
 		t.Errorf("expected empty, got %v", stages)
 	}
 	// Wrong head_sha: no match.
-	stages, _ = scRepo.FindMatchingStages(context.Background(), 42, "ffffff", "ci_pass")
+	stages, _ = scRepo.FindMatchingStages(context.Background(), stagecheck.GitHubCheckRunMatch{Repo: "x/y", PRNumber: 42, HeadSHA: "ffffff", CheckName: "ci_pass"})
 	if len(stages) != 0 {
 		t.Errorf("expected empty, got %v", stages)
 	}
 	// Empty check name is a no-op (the SQL guard against the empty
 	// string from the migrated-away gate.blocking_checks shape).
-	stages, _ = scRepo.FindMatchingStages(context.Background(), 42, "abc123", "")
+	stages, _ = scRepo.FindMatchingStages(context.Background(), stagecheck.GitHubCheckRunMatch{Repo: "x/y", PRNumber: 42, HeadSHA: "abc123", CheckName: ""})
 	if len(stages) != 0 {
 		t.Errorf("empty check_name should match nothing, got %v", stages)
 	}
@@ -254,7 +256,7 @@ func TestFindMatchingStages_FiltersByPRAndCheck(t *testing.T) {
 	// name reported against a review stage's PR head_sha records,
 	// since branch protection is now the authority on which checks
 	// matter — Fishhawk just records what GitHub tells us.
-	stages, _ = scRepo.FindMatchingStages(context.Background(), 42, "abc123", "some_other")
+	stages, _ = scRepo.FindMatchingStages(context.Background(), stagecheck.GitHubCheckRunMatch{Repo: "x/y", PRNumber: 42, HeadSHA: "abc123", CheckName: "some_other"})
 	if len(stages) != 1 || stages[0] != reviewStage.ID {
 		t.Errorf("post-#254 the check_name no longer filters; got %v want [%v]",
 			stages, reviewStage.ID)
@@ -421,6 +423,192 @@ func TestLatestForStageAndName_GitLabPipelineIDPrecedence(t *testing.T) {
 			}
 		default:
 			t.Errorf("unexpected check name %q", c.Name)
+		}
+	}
+}
+
+// seedGitHubRun seeds a run with a pull_request artifact (number 7, commit
+// abc123) and returns its review stage. ref nil and inst nil leave the
+// columns NULL, as for a run created without the App. The ref "gitlab_ci" is
+// the runner kind instead: a GitLab run that recorded no reference.
+func seedGitHubRun(t *testing.T, pool *pgxpool.Pool, repo string, inst *int64, ref *string) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	runRepo := run.NewPostgresRepository(pool)
+	params := run.CreateRunParams{
+		Repo: repo, WorkflowID: "feature_change", WorkflowSHA: "deadbeef",
+		TriggerSource: run.TriggerCLI, InstallationID: inst, InstallationRef: ref,
+	}
+	if ref != nil && *ref == run.RunnerKindGitLabCI {
+		params.RunnerKind, params.InstallationRef = *ref, nil
+	}
+	r, err := runRepo.CreateRun(ctx, params)
+	if err != nil {
+		t.Fatalf("create run %s: %v", repo, err)
+	}
+	impl, err := runRepo.CreateStage(ctx, run.CreateStageParams{
+		RunID: r.ID, Sequence: 0, Type: run.StageTypeImplement,
+		ExecutorKind: run.ExecutorAgent, ExecutorRef: "claude-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, err := runRepo.CreateStage(ctx, run.CreateStageParams{
+		RunID: r.ID, Sequence: 1, Type: run.StageTypeReview,
+		ExecutorKind: run.ExecutorHuman, ExecutorRef: "human",
+		Gate: &run.Gate{Kind: run.GateKindApproval},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifact.NewPostgresRepository(pool).Create(ctx, artifact.CreateParams{
+		StageID: impl.ID, Kind: artifact.KindPullRequest, ContentHash: "hashpr-" + r.ID.String(),
+		Content: json.RawMessage(`{"pr_number":7,"head_sha":"abc123","branch":"feat","base_sha":"def456","title":"x","files_changed_count":1}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return review.ID
+}
+
+// TestFindMatchingStages_RepositoryScoped: runs that share the commit and the
+// pull request number, each excluded by one predicate only.
+func TestFindMatchingStages_RepositoryScoped(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := stagecheck.NewPostgresRepository(pool)
+	names := map[uuid.UUID]string{
+		seedGitHubRun(t, pool, "Acme/Widgets", ptr(int64(1)), nil):             "own",
+		seedGitHubRun(t, pool, "acme/widgets", nil, nil):                       "no installation",
+		seedGitHubRun(t, pool, "acme/widgets", ptr(int64(0)), nil):             "installation 0",
+		seedGitHubRun(t, pool, "acme/widgets", ptr(int64(2)), nil):             "other installation",
+		seedGitHubRun(t, pool, "fork/widgets", ptr(int64(1)), nil):             "other repository",
+		seedGitHubRun(t, pool, "acme/widgets", nil, ptr("gitlab:4242")):        "GitLab",
+		seedGitHubRun(t, pool, "acme/widgets", nil, ptr("gitlab_ci")):          "GitLab by runner kind",
+		seedGitHubRun(t, pool, "acme/widgets", ptr(int64(1)), ptr("github:1")): "own with ref",
+	}
+	for _, c := range []struct {
+		repo string
+		inst int64
+		want []string
+	}{
+		{"acme/widgets", 1, []string{"installation 0", "no installation", "own", "own with ref"}},
+		{"acme/widgets", 0, []string{"installation 0", "no installation", "other installation", "own", "own with ref"}},
+		{"fork/widgets", 1, []string{"other repository"}},
+		{"acme/gadgets", 1, nil},
+		{"", 1, nil},
+	} {
+		ids, err := repo.FindMatchingStages(context.Background(), stagecheck.GitHubCheckRunMatch{
+			Repo: c.repo, Scope: forge.FromGitHubInstallationID(c.inst), PRNumber: 7, HeadSHA: "abc123", CheckName: "ci",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, id := range ids {
+			got = append(got, names[id])
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("repo %q, installation %d: matched %q, want %q", c.repo, c.inst, got, c.want)
+		}
+	}
+	if ids, err := repo.FindMatchingStages(context.Background(), stagecheck.GitHubCheckRunMatch{
+		Repo: "acme/widgets", Scope: forge.FromRef("gitlab:4242"), PRNumber: 7, HeadSHA: "abc123", CheckName: "ci",
+	}); err == nil {
+		t.Errorf("a GitLab scope matched %d stages, want an error", len(ids))
+	}
+}
+
+func TestLatestReaders_InstallationZeroIsNone(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := stagecheck.NewPostgresRepository(pool)
+	ctx := context.Background()
+	stage := seedGitHubRun(t, pool, "acme/widgets", ptr(int64(0)), nil)
+	appendGitHubCheck(t, repo, stage, "ci")
+	if _, err := repo.LatestForStageAndName(ctx, stage, "ci"); err != nil {
+		t.Errorf("LatestForStageAndName: %v", err)
+	}
+	if all, err := repo.LatestForStage(ctx, stage); err != nil || len(all) != 1 {
+		t.Errorf("LatestForStage = %v, %v, want the row", all, err)
+	}
+}
+
+// TestLatestReaders_SkipGitHubRowOnGitLabRun: a GitHub and a GitLab project
+// can share a path. A GitHub result stored on the GitLab run, under the name
+// the GitLab ingester uses, is not read.
+func TestLatestReaders_SkipGitHubRowOnGitLabRun(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := stagecheck.NewPostgresRepository(pool)
+	ctx := context.Background()
+	for _, ref := range []string{"gitlab:4242", "gitlab_ci"} {
+		stage := seedGitHubRun(t, pool, "acme/widgets", nil, &ref)
+		appendGitHubCheck(t, repo, stage, "gitlab/pipeline")
+		if got, err := repo.LatestForStageAndName(ctx, stage, "gitlab/pipeline"); !errors.Is(err, stagecheck.ErrNotFound) {
+			t.Errorf("%s: LatestForStageAndName = %+v, %v, want ErrNotFound", ref, got, err)
+		}
+		if all, err := repo.LatestForStage(ctx, stage); err != nil || len(all) != 0 {
+			t.Errorf("%s: LatestForStage = %v, %v, want no row", ref, all, err)
+		}
+	}
+}
+
+// appendGitHubCheck stores a successful check_run row as the GitHub ingester
+// writes it, for acme/widgets and installation 77.
+func appendGitHubCheck(t *testing.T, repo stagecheck.Repository, stage uuid.UUID, name string) {
+	t.Helper()
+	if _, err := repo.Append(context.Background(), stagecheck.AppendParams{
+		StageID: stage, Name: name, Status: "completed", Conclusion: ptr("success"), HeadSHA: "abc123",
+		GitHubCheckRunID: ptr(int64(9)), Timestamp: time.Now().UTC(),
+		Payload: json.RawMessage(`{"repository":{"full_name":"acme/widgets"},"installation":{"id":77}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLatestReaders_SkipRowsOfAnotherRepository: a stored row whose event
+// names another repository or installation is not the latest result, although
+// it is the newest row; a row that names neither, or the run's own in other
+// letter case, is.
+func TestLatestReaders_SkipRowsOfAnotherRepository(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	repo := stagecheck.NewPostgresRepository(pool)
+	ctx := context.Background()
+	stage := seedGitHubRun(t, pool, "acme/widgets", ptr(int64(1)), nil)
+	base := time.Now().UTC().Truncate(time.Second)
+	for name, c := range map[string]struct {
+		payload string
+		read    bool
+	}{
+		"other-repository":   {`{"repository":{"full_name":"fork/widgets"},"installation":{"id":1}}`, false},
+		"other-installation": {`{"repository":{"full_name":"acme/widgets"},"installation":{"id":2}}`, false},
+		"own":                {`{"repository":{"full_name":"Acme/Widgets"},"installation":{"id":1}}`, true},
+		"neither":            {`{}`, true},
+	} {
+		for i, p := range []struct{ conclusion, payload string }{
+			{"failure", `{"repository":{"full_name":"acme/widgets"},"installation":{"id":1}}`},
+			{"success", c.payload},
+		} {
+			if _, err := repo.Append(ctx, stagecheck.AppendParams{
+				StageID: stage, Name: name, Status: "completed", Conclusion: ptr(p.conclusion),
+				HeadSHA: "abc123", Timestamp: base.Add(time.Duration(i) * time.Second), Payload: json.RawMessage(p.payload),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := stagecheck.StateFail
+		if c.read {
+			want = stagecheck.StatePass
+		}
+		one, err := repo.LatestForStageAndName(ctx, stage, name)
+		if err != nil || one.State != want {
+			t.Errorf("%s: LatestForStageAndName = %+v, %v, want state %q", name, one, err, want)
+		}
+		all, err := repo.LatestForStage(ctx, stage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(all, func(k *stagecheck.Check) bool { return k.Name == name })
+		if i < 0 || all[i].State != want {
+			t.Errorf("%s: LatestForStage does not read state %q", name, want)
 		}
 	}
 }

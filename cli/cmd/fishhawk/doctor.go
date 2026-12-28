@@ -887,12 +887,13 @@ func mcpRemediation(backendURL string) string {
 // Reuses gitRemoteOriginURL seam defined in runner.go.
 func checkGitOrigin(workingDir string) checkResult {
 	label := "git remote origin"
-	url, err := gitRemoteOriginURL(workingDir)
+	raw, err := gitRemoteOriginURL(workingDir)
 	if err != nil {
 		return checkResult{label: label, detail: "no origin remote", status: "fail",
 			remediate: "git remote add origin <url>"}
 	}
-	return checkResult{label: label, detail: url, status: "ok"}
+	// Never the raw URL: it can carry a token, and doctor output gets pasted.
+	return checkResult{label: label, detail: describeGitOrigin(raw), status: "ok"}
 }
 
 // checkGitWorkingTree reports whether the working tree is clean.

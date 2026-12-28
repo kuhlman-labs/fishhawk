@@ -71,7 +71,7 @@ func validPRBytes(t *testing.T) []byte {
 	t.Helper()
 	body, err := json.Marshal(pullRequestBody{
 		PRNumber:          42,
-		PRURL:             "https://github.com/kuhlman-labs/fishhawk/pull/42",
+		PRURL:             "https://github.com/x/y/pull/42",
 		Branch:            "fishhawk/run-aaa/stage-bbb",
 		HeadSHA:           "1111111111111111111111111111111111111111",
 		BaseSHA:           "2222222222222222222222222222222222222222",
@@ -92,6 +92,7 @@ func newPRServer(t *testing.T, runID, stageID uuid.UUID) (*Server, *signingFake,
 	au := newAuditFake()
 	rr := newPromptRunRepo()
 	rr.getStages[stageID] = &run.Stage{ID: stageID, RunID: runID}
+	rr.getRuns[runID] = &run.Run{ID: runID, Repo: "x/y"}
 	s := New(Config{
 		Addr:         "127.0.0.1:0",
 		SigningRepo:  sf,
@@ -298,7 +299,7 @@ func TestShipPullRequest_RotationToleratesInFlightUpload(t *testing.T) {
 	au := newAuditFake()
 	rr := newPromptRunRepo()
 	rr.getStages[stageID] = &run.Stage{ID: stageID, RunID: runID}
-	rr.getRuns[runID] = &run.Run{ID: runID, Repo: "kuhlman-labs/fishhawk", State: run.StateRunning}
+	rr.getRuns[runID] = &run.Run{ID: runID, Repo: "x/y", State: run.StateRunning}
 	s := New(Config{
 		Addr:         "127.0.0.1:0",
 		SigningRepo:  signingRepo,
@@ -3184,7 +3185,7 @@ func successPRBytesWithSupplemental(t *testing.T, exemptions []scopeExemption) [
 	t.Helper()
 	body, err := json.Marshal(pullRequestBody{
 		PRNumber:                    42,
-		PRURL:                       "https://github.com/kuhlman-labs/fishhawk/pull/42",
+		PRURL:                       "https://github.com/x/y/pull/42",
 		Branch:                      "fishhawk/run-aaa/stage-bbb",
 		HeadSHA:                     "1111111111111111111111111111111111111111",
 		BaseSHA:                     "2222222222222222222222222222222222222222",
@@ -3320,6 +3321,7 @@ func TestShipPullRequest_SupplementalScopeExemptions_BestEffortOnAuditError(t *t
 	au := newAuditFake()
 	rr := newPromptRunRepo()
 	rr.getStages[stageID] = &run.Stage{ID: stageID, RunID: runID}
+	rr.getRuns[runID] = &run.Run{ID: runID, Repo: "x/y"}
 	s := New(Config{
 		Addr:         "127.0.0.1:0",
 		SigningRepo:  sf,
@@ -3363,6 +3365,7 @@ func newSupplementalReviewPRServer(t *testing.T, reviewer PlanReviewer, spec []b
 	t.Helper()
 	s, sf, au, rr, runRow, implStage := newImplementReviewServer(t, reviewer, spec)
 	implStage.State = run.StageStateRunning
+	runRow.Repo = "x/y" // the repository the bodies' link names
 	return s, sf, au, rr, runRow, implStage
 }
 
@@ -3374,7 +3377,7 @@ func runnerShapedSupplementalPRBody(t *testing.T, headSHA, path, reason string) 
 	t.Helper()
 	body := fmt.Sprintf(`{
 		"pr_number": 42,
-		"pr_url": "https://github.com/kuhlman-labs/example/pull/42",
+		"pr_url": "https://github.com/x/y/pull/42",
 		"branch": "fishhawk/run-aaa/stage-bbb",
 		"head_sha": %q,
 		"base_sha": "2222222222222222222222222222222222222222",
@@ -3540,10 +3543,10 @@ func TestShipPullRequest_SupplementalReinvokeReview_GatingReject_FailsAndClosesP
 	rec := &closeRecorder{}
 	ghSrv := rec.server(t)
 	s.cfg.GitHub = &githubclient.Client{
-		BaseURL: ghSrv.URL,
-		Tokens:  &ghTokensStub{tok: "ghs_test"},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
-		AppJWT:  func() (string, error) { return "gha_app_jwt_test", nil },
+		BaseURL: ghSrv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &ghTokensStub{tok: "ghs_test"},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
+		AppJWT: func() (string, error) { return "gha_app_jwt_test", nil },
 	}
 	inst := int64(12345)
 	runRow.InstallationID = &inst
@@ -3641,10 +3644,10 @@ func TestShipPullRequest_SupplementalReinvokeReview_GatingReject_FailStageError(
 	rec := &closeRecorder{}
 	ghSrv := rec.server(t)
 	s.cfg.GitHub = &githubclient.Client{
-		BaseURL: ghSrv.URL,
-		Tokens:  &ghTokensStub{tok: "ghs_test"},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
-		AppJWT:  func() (string, error) { return "gha_app_jwt_test", nil },
+		BaseURL: ghSrv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &ghTokensStub{tok: "ghs_test"},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
+		AppJWT: func() (string, error) { return "gha_app_jwt_test", nil },
 	}
 	inst := int64(12345)
 	runRow.InstallationID = &inst
@@ -5749,7 +5752,7 @@ func successPRBytesWithIdentity(t *testing.T, headSHA, treeSHA, changeID string)
 	t.Helper()
 	body, err := json.Marshal(pullRequestBody{
 		PRNumber:         42,
-		PRURL:            "https://github.com/kuhlman-labs/fishhawk/pull/42",
+		PRURL:            "https://github.com/x/y/pull/42",
 		Branch:           "fishhawk/run-aaa/stage-bbb",
 		HeadSHA:          headSHA,
 		BaseSHA:          "2222222222222222222222222222222222222222",
@@ -6088,6 +6091,7 @@ func TestShipPullRequest_ReviewHeadMismatch_BundleToShipEndToEnd(t *testing.T) {
 				model:   "claude-opus-4-7",
 			}
 			s, sf, au, _, runRow, implStage := newImplementReviewServer(t, reviewer, specImplementAdvisoryReviewers)
+			runRow.Repo = "x/y" // the repository the body's link names
 			priv, _ := sf.issue(t, runRow.ID)
 
 			bundleBytes := implementBundleWithVerifyIdentities(t, [][3]string{
@@ -7197,6 +7201,7 @@ func newPRSeamWithSet(t *testing.T, set ReviewerSet, workflowSpec []byte, rev *s
 	s, sf, au, rr, runRow, stage := newImplementReviewServerWithSet(t, set, workflowSpec)
 	au.stampSequence = true
 	stage.State = run.StageStateRunning
+	runRow.Repo = "x/y" // the repository the bodies' link names
 	wrapped := newTGTAudit(au)
 	repo := &stageCopyRepo{orchestratorRepo: rr}
 	s.cfg.AuditRepo = wrapped
@@ -7205,10 +7210,10 @@ func newPRSeamWithSet(t *testing.T, set ReviewerSet, workflowSpec []byte, rev *s
 	closes := &closeRecorder{}
 	ghSrv := closes.reportedHeadAdmittingServer(t)
 	s.cfg.GitHub = &githubclient.Client{
-		BaseURL: ghSrv.URL,
-		Tokens:  &ghTokensStub{tok: "ghs_test"},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
-		AppJWT:  func() (string, error) { return "gha_app_jwt_test", nil },
+		BaseURL: ghSrv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &ghTokensStub{tok: "ghs_test"},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
+		AppJWT: func() (string, error) { return "gha_app_jwt_test", nil },
 	}
 	inst := int64(12345)
 	runRow.InstallationID = &inst

@@ -5908,6 +5908,17 @@ func TestRedactURLUserinfo(t *testing.T) {
 		{"scp-like", "git@host:org/repo.git", "<redacted>@host:org/repo.git"},
 		{"scp-like with password", "user:" + token + "@host:org/repo.git", "<redacted>@host:org/repo.git"},
 		{"neither shape", "user:" + token + "@ nonsense", "<redacted>"},
+		{"scp-like, @ in password", "user:p@" + token + "@host:org/repo.git", "<redacted>@host:org/repo.git"},
+		{"scp-like, @ and : in password", "user:p@x:" + token + "@host:org/repo.git", "<redacted>@host:org/repo.git"},
+		{"https, @ in password", "https://user:p@" + token + "@host/p", "https://host/p"},
+		{"https, / in password", "https://user:12/" + token + "@host/p", "<redacted>"},
+		{"https, / and ? in password", "https://user:12/" + token + "?x@host/p", "<redacted>"},
+		{"https, / and # in password", "https://user:12/" + token + "#x@host/p", "<redacted>"},
+		{"https, / and escaped @ in the query", "https://user:12/" + token + "?x%40host/p", "<redacted>"},
+		{"https, escaped @ in the path", "https://user:12/a%40" + token + "/p", "<redacted>"},
+		{"https, unparseable", "https://user:x y@" + token + "@host:1/p", "<redacted>"},
+		{"https, token in query", "https://host/p?private_token=" + token, "https://host/p"},
+		{"https, token in fragment", "https://host/p#" + token, "https://host/p"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

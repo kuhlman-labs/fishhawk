@@ -1005,6 +1005,11 @@ func (s *Server) handleShipPullRequest(w http.ResponseWriter, r *http.Request) {
 
 	contentHash := sha256Hex(body)
 
+	// The link must name this run's own repository before anything is stored.
+	if s.refusePullRequestTarget(w, r, runID, stageID, contentHash, &pr) {
+		return
+	}
+
 	// Admission on a running implement stage (ADR-140 (#5047) D8, D9), before
 	// anything is persisted. The terminal edge cannot be taken without its guarded
 	// capability, and an upload missing a recorded required path is refused unless

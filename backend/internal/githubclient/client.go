@@ -166,6 +166,11 @@ type Client struct {
 	// BaseURL is the API root. Empty → DefaultBaseURL.
 	BaseURL string
 
+	// WebBaseURL is the browser origin of the deployment's default GitHub
+	// instance. Empty derives it from the API base (WebHost); set it only
+	// where the API host does not tell, as on the dev stub.
+	WebBaseURL string
+
 	// UploadBaseURL is the release-asset upload host. Empty →
 	// DefaultUploadBaseURL. Release asset uploads (UploadReleaseAsset)
 	// target this host, not BaseURL — GitHub serves asset uploads from
