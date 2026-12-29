@@ -1375,10 +1375,10 @@ func TestResolveReviewOnMerge_NoReviewStage_EmitsRunMergedBoardTransition(t *tes
 	})
 	s.handlePullRequestClosed(context.Background(), payload)
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want exactly 1 (the run_merged/Done board move)", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want exactly 1 (the run_merged/Done board move)", len(fp.calls()))
 	}
-	got := fp.calls[0]
+	got := fp.calls()[0]
 	if got.Trigger != lifecycleRunMerged {
 		t.Errorf("trigger = %q, want %q", got.Trigger, lifecycleRunMerged)
 	}

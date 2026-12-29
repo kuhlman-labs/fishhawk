@@ -50,10 +50,10 @@ func TestHandleIssueLifecycle_ClosedCompleted_Moves(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 1817, "completed"))
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 	}
-	got := fp.calls[0]
+	got := fp.calls()[0]
 	if got.Trigger != lifecycleIssueClosed || got.CanonicalState != workmgmt.CanonicalStateDone {
 		t.Errorf("call = trigger %q canonical %q, want issue_closed/done", got.Trigger, got.CanonicalState)
 	}
@@ -122,8 +122,8 @@ func TestHandleIssueLifecycle_ClosedAlreadyDone_AuditedSkip(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 1817, "completed"))
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1 (provider decides the skip)", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1 (provider decides the skip)", len(fp.calls()))
 	}
 	audits := campaignTransitionAudits(au)
 	if len(audits) != 1 {
@@ -156,8 +156,8 @@ func TestHandleIssueLifecycle_NotApplicableAppendsNothing(t *testing.T) {
 
 			s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 2494, "completed"))
 
-			if len(fp.calls) != 1 {
-				t.Fatalf("Transition calls = %d, want 1 — the move is still attempted", len(fp.calls))
+			if len(fp.calls()) != 1 {
+				t.Fatalf("Transition calls = %d, want 1 — the move is still attempted", len(fp.calls()))
 			}
 			if got := campaignTransitionAudits(au); len(got) != 0 {
 				t.Errorf("work_item_transitioned audits = %d, want 0: %v", len(got), got)
@@ -175,8 +175,8 @@ func TestHandleIssueLifecycle_ClosedNotPlanned_LeftInPlace(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 1817, "not_planned"))
 
-	if len(fp.calls) != 0 {
-		t.Fatalf("Transition called %d times for not_planned close, want 0 (leave in place)", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Fatalf("Transition called %d times for not_planned close, want 0 (leave in place)", len(fp.calls()))
 	}
 	audits := campaignTransitionAudits(au)
 	if len(audits) != 1 {
@@ -199,8 +199,8 @@ func TestHandleIssueLifecycle_ClosedDuplicate_LeftInPlace(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 1817, "duplicate"))
 
-	if len(fp.calls) != 0 {
-		t.Fatalf("Transition called %d times for duplicate close, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Fatalf("Transition called %d times for duplicate close, want 0", len(fp.calls()))
 	}
 	audits := campaignTransitionAudits(au)
 	if len(audits) != 1 || audits[0]["skipped"] != true || audits[0]["state_reason"] != "duplicate" {
@@ -226,10 +226,10 @@ func TestHandleIssueLifecycle_ClosedNullStateReason_Moves(t *testing.T) {
 	}
 	s.handleIssueLifecycleBoardSync(context.Background(), ev)
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1 (null state_reason advances like completed)", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1 (null state_reason advances like completed)", len(fp.calls()))
 	}
-	if got := fp.calls[0]; got.Trigger != lifecycleIssueClosed || got.CanonicalState != workmgmt.CanonicalStateDone {
+	if got := fp.calls()[0]; got.Trigger != lifecycleIssueClosed || got.CanonicalState != workmgmt.CanonicalStateDone {
 		t.Errorf("call = trigger %q canonical %q, want issue_closed/done", got.Trigger, got.CanonicalState)
 	}
 	audits := campaignTransitionAudits(au)
@@ -249,10 +249,10 @@ func TestHandleIssueLifecycle_Reopened_MovesToBacklog(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("reopened", 1817, ""))
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 	}
-	got := fp.calls[0]
+	got := fp.calls()[0]
 	if got.Trigger != lifecycleIssueReopened || got.CanonicalState != workmgmt.CanonicalStateBacklog {
 		t.Errorf("call = trigger %q canonical %q, want issue_reopened/backlog", got.Trigger, got.CanonicalState)
 	}
@@ -279,11 +279,11 @@ func TestHandleIssueLifecycle_ReopenedElsewhere_Skip(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("reopened", 1817, ""))
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 	}
-	if !sameSet(fp.calls[0].ExpectedSourceStates, []string{workmgmt.CanonicalStateDone}) {
-		t.Errorf("expected sources = %v, want [done] only (reopen pulls from done only)", fp.calls[0].ExpectedSourceStates)
+	if !sameSet(fp.calls()[0].ExpectedSourceStates, []string{workmgmt.CanonicalStateDone}) {
+		t.Errorf("expected sources = %v, want [done] only (reopen pulls from done only)", fp.calls()[0].ExpectedSourceStates)
 	}
 	audits := campaignTransitionAudits(au)
 	if len(audits) != 1 || audits[0]["skipped"] != true {
@@ -299,8 +299,8 @@ func TestHandleIssueLifecycle_UnmappedAction_NoOp(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("opened", 1817, ""))
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times for unmapped action, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times for unmapped action, want 0", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written for unmapped action, want none")
@@ -324,8 +324,8 @@ func TestHandleIssueLifecycle_UnmappedTransition_NoOp(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 1817, "completed"))
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times for an unmapped transition key, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times for an unmapped transition key, want 0", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written for an unmapped transition key, want none")
@@ -348,8 +348,8 @@ func TestHandleIssueLifecycle_EmptyStates_NoOp(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 1817, "completed"))
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times with empty states map, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times with empty states map, want 0", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written with empty states map, want none")
@@ -368,8 +368,8 @@ func TestHandleIssueLifecycle_MalformedPayload_NoOp(t *testing.T) {
 	ev2 := webhook.Event{Type: "issues", Action: "closed", Repo: "kuhlman-labs/fishhawk", RawBody: []byte(`{"action":"closed"}`)}
 	s.handleIssueLifecycleBoardSync(context.Background(), ev2)
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times for malformed payload, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times for malformed payload, want 0", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written for malformed payload, want none")
@@ -384,8 +384,8 @@ func TestHandleIssueLifecycle_ProviderError_Swallowed(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 1817, "completed"))
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written despite provider error, want none")
@@ -394,8 +394,8 @@ func TestHandleIssueLifecycle_ProviderError_Swallowed(t *testing.T) {
 
 // (i) a provider that does not implement Transitioner is a silent no-op.
 func TestHandleIssueLifecycle_NonTransitioner_NoOp(t *testing.T) {
+	restoreProviderAfter(t, workmgmt.Default().Provider)
 	workmgmt.Register(&fileOnlyProvider{name: workmgmt.Default().Provider})
-	t.Cleanup(func() { registerTransitionProvider(t, &fakeTransitionProvider{}) })
 	au := &campaignAuditRecorder{}
 	prev := conventionsLoader
 	conventionsLoader = func(context.Context, string) (workmgmt.Conventions, error) { return workmgmt.Default(), nil }
@@ -426,8 +426,8 @@ func TestHandleIssueLifecycle_ConventionsError_NoOp(t *testing.T) {
 
 	s.handleIssueLifecycleBoardSync(context.Background(), issuesEvent("closed", 1817, "completed"))
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times after a conventions-load error, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times after a conventions-load error, want 0", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written after a conventions-load error, want none")
@@ -452,8 +452,8 @@ func TestHandleIssueLifecycle_UnsplittableRepo_NoOp(t *testing.T) {
 	}
 	s.handleIssueLifecycleBoardSync(context.Background(), ev)
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times for an unsplittable repo, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times for an unsplittable repo, want 0", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written for an unsplittable repo, want none")

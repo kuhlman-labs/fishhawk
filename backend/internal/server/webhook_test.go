@@ -267,10 +267,10 @@ func TestWebhook_IssueClosedBoardSync(t *testing.T) {
 		t.Fatalf("status = %d, want 202:\n%s", w.Code, w.Body.String())
 	}
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1 (routing reached the reconciler?)", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1 (routing reached the reconciler?)", len(fp.calls()))
 	}
-	got := fp.calls[0]
+	got := fp.calls()[0]
 	if got.Trigger != lifecycleIssueClosed {
 		t.Errorf("trigger = %q, want %q", got.Trigger, lifecycleIssueClosed)
 	}
