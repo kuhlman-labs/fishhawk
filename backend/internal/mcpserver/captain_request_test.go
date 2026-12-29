@@ -254,6 +254,21 @@ func TestCaptainRequestList(t *testing.T) {
 		args["cursor"] = got["next_cursor"]
 		q.Set("cursor", opaque)
 	}
+	t.Run("exact sequence", func(t *testing.T) {
+		row := crRefRow(1, "repository", crRepository)
+		row["sent_sequence"] = int64(9007199254740993)
+		rec := &crRecorder{reply: func(int, crDial) (int, string) {
+			return 200, crEncode(crPage([]crMap{row}, "", 0, false))
+		}}
+		res := fixupCall(t, rec.session(t, 0), crTool, crMap{"action": "list"}, false)
+		var page struct {
+			Items []map[string]json.RawMessage `json:"items"`
+		}
+		text := rejectResultText(t, res)
+		if err := json.Unmarshal([]byte(text), &page); err != nil || len(page.Items) != 1 || string(page.Items[0]["sent_sequence"]) != "9007199254740993" {
+			t.Errorf("lost exact sent_sequence: %s", text)
+		}
+	})
 }
 
 func TestCaptainRequestEnvelopes(t *testing.T) {
@@ -574,6 +589,45 @@ func TestCaptainRequestBudget(t *testing.T) {
 		})
 	}
 	t.Run("walk", testCaptainPageWalk)
+	t.Run("changed mixed page", func(t *testing.T) {
+		first := crPage([]crMap{small, small, small, small, small, worst}, "old", 4, false)
+		rows := []crMap{
+			crDecode(t, crEncode(mid)), crRefRow(8, "repository", crRepository),
+			crFixture(t, 2, "Second?", strings.Repeat("&", 2400), true), crRefRow(9, "issue_ref", "o/r#44"),
+			crFixture(t, 3, "Third?", "", true),
+		}
+		want := crPage(rows, "replacement", 7, true)
+		replacement := crEncode(want)
+		rec := &crRecorder{reply: func(i int, _ crDial) (int, string) {
+			if i == 0 {
+				return 200, crEncode(first)
+			}
+			return 200, replacement
+		}}
+		got := crCall(t, rec.session(t, 0), crMap{"action": "list", "cursor": "start"})
+		if calls := rec.calls(); len(calls) != 2 || calls[1].query.Get("limit") != "5" || calls[1].query.Get("cursor") != "start" {
+			t.Fatalf("expected replacement of five rows from start: %+v", calls)
+		}
+		fields := got["elisions"].(crMap)["fields"].([]any)
+		paths := []string{"items[0].request.rendered.text", "items[2].request.rendered.text", "items[4].request.rendered.text", "items[0].request.rendered.markdown"}
+		if len(fields) != len(paths) || len(crEncode(got)) > 32768 {
+			t.Fatalf("unexpected mixed page omissions: %v", fields)
+		}
+		for i, path := range paths {
+			if fields[i].(crMap)["field"] != path {
+				t.Errorf("omission %d: want %s, got %v", i, path, fields[i])
+			}
+		}
+		delete(got, "elisions")
+		want["skipped"] = 0
+		for _, i := range []int{0, 2, 4} {
+			delete(rows[i]["request"].(crMap)["rendered"].(crMap), "text")
+		}
+		delete(rows[0]["request"].(crMap)["rendered"].(crMap), "markdown")
+		if crEncode(got) != crEncode(want) {
+			t.Error("replacement changed row order, retained forms, references or pagination")
+		}
+	})
 	t.Run("cursor reserve", func(t *testing.T) {
 		// Two entries fit exactly without the cursor, but would push the
 		// continuation beyond the limit. The backend must re-page at one.

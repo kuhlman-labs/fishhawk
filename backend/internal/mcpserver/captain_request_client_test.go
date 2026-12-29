@@ -8,11 +8,13 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -255,4 +257,27 @@ func TestCaptainRequestAwait(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("lost cancellation: %v", err)
 	}
+	t.Run("cancel held GET", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Method != http.MethodGet || r.URL.Path != crCollection+"/D1" || r.URL.Query().Get("wait") != "30" {
+				t.Errorf("unexpected await: %s %s", r.Method, r.URL)
+			}
+			cancel()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+				t.Error("held GET was not cancelled")
+			}
+		}))
+		defer srv.Close()
+		client := &apiClient{baseURL: srv.URL, http: srv.Client(), httpLong: srv.Client()}
+		out, err := client.captainRequest(ctx, captainRequestCall{Action: "await", Repository: crRepository, ID: "D1"}, responseBudget{})
+		if !errors.Is(err, context.Canceled) || out["await_status"] != nil || hits.Load() != 1 {
+			t.Errorf("held GET: error=%v status=%v calls=%d", err, out["await_status"], hits.Load())
+		}
+	})
 }

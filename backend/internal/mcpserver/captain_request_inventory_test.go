@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,15 +19,18 @@ import (
 type crSite struct{ file, decl, kind, value string }
 type crInventory map[crSite]int
 
+var crHumanRoute = regexp.MustCompile(`/(answer|dismiss)($|[?/#%])`)
+
 func crInteresting(v string) bool {
-	return strings.Contains(v, "captain-requests") || strings.HasSuffix(v, "/answer") || strings.HasSuffix(v, "/dismiss")
+	return strings.Contains(v, "captain-requests") || crHumanRoute.MatchString(v)
 }
 
 // Scan the complete production package, including functions unreachable from
-// today's registry. Local string constants are folded across files. No
-// general data-flow analysis: paths assembled at runtime from smaller pieces
-// or built in another package are blind spots. REST refuses agent subjects on
-// answer and dismiss (ADR-159 D3/D4). It does not refuse all bearer subjects.
+// today's registry. Fold local constants across files and catch bare action
+// names appended even to a dynamic path. Splitting a segment across runtime
+// values or building it in another package remains a blind spot.
+// REST refuses agent subjects on answer and dismiss (ADR-159 D3/D4).
+// Other bearer subjects may be eligible.
 func (inv crInventory) scan(files map[string]string) error {
 	fs := token.NewFileSet()
 	var parsed []*ast.File
@@ -95,6 +99,11 @@ func (inv crInventory) inspect(file, decl string, n ast.Node, info *types.Info) 
 				}
 			}
 		case *ast.BinaryExpr:
+			// An existing path use can grow a suffix without adding an
+			// identifier or a literal containing the leading slash.
+			if tail := folded(x.Y); x.Op == token.ADD && (tail == "answer" || tail == "dismiss") {
+				inv[crSite{file, decl, "appended", tail}]++
+			}
 			// Catch an unnamed compile-time concatenation at the first
 			// expression that forms a route. An operand already naming it
 			// is counted at its own literal, declaration or identifier.
@@ -182,6 +191,7 @@ func TestCaptainRequestRouteInventory(t *testing.T) {
 		count             int
 	}{
 		{`func ok(){ post("/withdraw") }`, "", "", 0},
+		{`func prose(){ log("answers/dismissals") }`, "", "", 0},
 		{`func alias(){ register("unrelated", "/v0/captain-requests/%s") }`, "literal", "/v0/captain-requests/%s", 1},
 		{`func helper(){ post("/dismiss") }`, "literal", "/dismiss", 1},
 		{`func alias(){ post("/ans\x77er");post("/answer") }`, "literal", "/answer", 2},
@@ -216,7 +226,17 @@ func TestCaptainRequestRouteInventory(t *testing.T) {
 		return inv
 	}
 	base := scan(string(src))
-	for _, suffix := range []string{"/answer", "/dismiss"} {
+	const item = `captainRequestPath+"/"+in.ID`
+	extended := scan(strings.Replace(string(src), item, item+`+"/"+"answer"`, 1))
+	appended := crSite{client, "*apiClient.captainRequest", "appended", "answer"}
+	if extended[appended] != 1 {
+		t.Error("missed bare answer appended to the existing item path")
+	}
+	delete(extended, appended)
+	if !maps.Equal(base, extended) {
+		t.Error("bare answer fixture changed other route pins")
+	}
+	for _, suffix := range []string{"/answer", "/dismiss", "/answer?", "/dismiss?repository=", "%s/answer?%s", "/dismiss/more", "/answer%s", "/dismiss#section"} {
 		delta := scan(strings.Replace(string(src), `"/withdraw"`, strconv.Quote(suffix), 1))
 		extra := crSite{client, "*apiClient.captainRequest", "literal", suffix}
 		if delta[extra] != 1 {

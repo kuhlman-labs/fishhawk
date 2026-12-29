@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
@@ -37,8 +39,9 @@ const (
 
 type crMCP struct {
 	*mcpFixture
-	pg        *crPG
-	transport string
+	pg           *crPG
+	transport    string
+	deskAcquires <-chan struct{}
 }
 
 // Both transports dial the same authenticated listener with the production
@@ -48,12 +51,27 @@ func crTransports(t *testing.T, test func(*testing.T, *crMCP)) {
 	for _, transport := range []string{"stdio", "http"} {
 		t.Run(transport, func(t *testing.T) {
 			pool := pgtest.NewPool(t)
+			// Isolate Desk transactions from authentication and audit queries.
+			acquires := make(chan struct{}, 2)
+			cfg := pool.Config()
+			cfg.PrepareConn = func(context.Context, *pgx.Conn) (bool, error) {
+				select {
+				case acquires <- struct{}{}:
+				default:
+				}
+				return true, nil
+			}
+			deskPool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(deskPool.Close)
 			limits := captainrequest.DefaultLimits()
 			limits.EscalationListMax = 2
 			pg := &crPG{
 				pool:  pool,
 				audit: audit.NewPostgresRepository(pool),
-				desk:  captainrequest.NewDesk(pool, captainrequest.Options{Limits: limits, Now: func() time.Time { return crInstant }}),
+				desk:  captainrequest.NewDesk(deskPool, captainrequest.Options{Limits: limits, Now: func() time.Time { return crInstant }}),
 			}
 			pg.account = pg.newAccount(t)
 			f := newMCPFixture(t, func(c *Config) {
@@ -66,7 +84,7 @@ func crTransports(t *testing.T, test func(*testing.T, *crMCP)) {
 				c.WatchSeatRepo = watchseat.NewMemoryRepository()
 			})
 			pg.srv = f.server
-			test(t, &crMCP{f, pg, transport})
+			test(t, &crMCP{f, pg, transport, acquires})
 		})
 	}
 }
@@ -225,6 +243,7 @@ func (c crCaller) refused(t *testing.T, args map[string]any, status int, code st
 		t.Errorf("%s: want REST refusal %s, got %.160s", args["action"], want, text)
 	}
 	crNoContent(t, crJSON(t, res))
+	crNoContent(t, text)
 	return text
 }
 
@@ -289,8 +308,8 @@ func TestCaptainRequestMCPWithdrawOwnership(t *testing.T) {
 	})
 }
 
-// Resume against the same reference. Wait for the listener to observe the
-// held GET before sending the withdrawal on a different session.
+// Each Desk.Get takes one transaction. Only an open first read leads to a
+// second poll on the same GET. No other Desk calls run until withdrawal.
 func crResume(t *testing.T, reader, writer crCaller, id string) {
 	t.Helper()
 	await := crItem("await", id)
@@ -317,17 +336,20 @@ func crResume(t *testing.T, reader, writer crCaller, id string) {
 	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(30*time.Second))
 	defer cancel()
 	before := len(reader.recorder.snapshot())
+	for len(reader.deskAcquires) > 0 {
+		<-reader.deskAcquires
+	}
 	go func() {
 		res, err := reader.cs.CallTool(ctx, &mcp.CallToolParams{Name: crTool, Arguments: await})
 		done <- result{res, err}
 	}()
-	for len(reader.recorder.snapshot()) == before {
+	for range 2 {
 		select {
 		case <-ctx.Done():
-			t.Fatal("await GET never arrived")
+			t.Fatal("await GET never re-polled the open request")
 		case early := <-done:
-			t.Fatalf("await finished before GET: %v", early.err)
-		case <-time.After(10 * time.Millisecond):
+			t.Fatalf("await finished before re-poll: %v", early.err)
+		case <-reader.deskAcquires:
 		}
 	}
 	reader.checkDial(t, reader.recorder.snapshot()[before:], await)
@@ -511,6 +533,15 @@ func TestCaptainRequestMCPWorkflow(t *testing.T) {
 		if missing != wrongRepo || missing != wrongAccount {
 			t.Error("unknown, mismatched and foreign references gave distinguishable errors")
 		}
+		notFound := func(c crCaller, id, repo string) string {
+			return c.rest(t, http.MethodGet, crCollection+"/"+id+"?repository="+url.QueryEscape(repo), "", 404).Body.String()
+		}
+		missing = notFound(reader, "D99999", crRepo)
+		wrongRepo = notFound(reader, id, crHidden)
+		wrongAccount = notFound(other, id, crRepo)
+		if missing != wrongRepo || missing != wrongAccount {
+			t.Errorf("distinguishable REST 404 bodies: %q, %q, %q", missing, wrongRepo, wrongAccount)
+		}
 		invalid := crAsk(crProbeQuestion)
 		delete(invalid, "options")
 		text := both.refused(t, invalid, 422, "captain_request_invalid")
@@ -540,6 +571,11 @@ func TestCaptainRequestMCPWorkflow(t *testing.T) {
 		other.rest(t, http.MethodPost, crCollection, crDecision(crRepo, crProbeMember), 201)
 		both.mixed(t, id, second, &foreign)
 		crOversized(t, writer, reader)
+		action := writer.record(t, map[string]any{
+			"action": "raise", "repository": crRepo, "kind": "action",
+			"step": crProbeStep, "command": "echo " + crProbeCommand,
+		}, crProbeStep, crProbeCommand)
+		reader.record(t, crItem("read", action.Request.ID), crProbeStep, crProbeCommand)
 	})
 }
 
@@ -577,7 +613,8 @@ func (f *crMCP) refusalCounts(t *testing.T) crRefusalCounts {
 	}
 }
 
-// The run grant stops at /mcp, but stdio goes directly to REST. The
+// The ordinary run grant stops at /mcp. With both tool scopes it reaches
+// the REST identity check, as does stdio with the ordinary grant. The
 // lookout's read:audit admits every action through the HTTP any-of gate.
 // Watch and dispatcher fences precede the captain-request handlers.
 func TestCaptainRequestMCPIdentityRefusals(t *testing.T) {
@@ -604,15 +641,30 @@ func TestCaptainRequestMCPIdentityRefusals(t *testing.T) {
 			crAsk("New " + crProbeQuestion), crItem("read", id), await, {"action": "list"}, crItem("withdraw", id),
 		}
 		const identityCode = "captain_request_identity_refused"
-		for _, tc := range []struct {
+		type refusalCase struct {
 			actor, subject, bearer, outer, inner string
-		}{
+		}
+		cases := []refusalCase{
 			{"run_token", "mcp:run:" + runID.String(), runToken.PlainText, "insufficient_scope", identityCode},
 			{"first_officer_seat", lookout.Subject, lookout.PlainText, "", identityCode},
 			{"watch_seat", watch.Subject, watch.PlainText, "watch_tool_forbidden", "watch_route_forbidden"},
 			{"host_dispatcher", host.Subject, host.PlainText, "host_dispatcher_route_forbidden", "host_dispatcher_route_forbidden"},
-		} {
-			t.Run(tc.actor, func(t *testing.T) {
+		}
+		if f.transport == "http" {
+			scoped, err := f.server.cfg.MCPTokenRepo.Issue(t.Context(), mcptoken.IssueParams{
+				RunID: runID, AccountID: f.pg.account.String(), Scopes: []string{"mcp:read", "read:audit", "write:stages"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cases = append(cases, refusalCase{"run_token", "mcp:run:" + runID.String(), scoped.PlainText, "", identityCode})
+		}
+		for _, tc := range cases {
+			name := tc.actor
+			if name == "run_token" && tc.outer == "" {
+				name = "scoped_run_token"
+			}
+			t.Run(name, func(t *testing.T) {
 				outer := f.transport == "http" && tc.outer != ""
 				var caller crCaller
 				if !outer {
