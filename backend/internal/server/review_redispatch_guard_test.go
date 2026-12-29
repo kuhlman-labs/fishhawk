@@ -2464,6 +2464,7 @@ func TestShutdown_GatingRoundInterrupted_NothingStranded_PullRequest(t *testing.
 	reviewer := &groundingFakeReviewer{blockOnCtx: true, started: started}
 	s, sf, _, rr, runRow, stage := newImplementReviewServer(t, reviewer, specImplementGatingReviewers)
 	runRow.WorkingDir = repo
+	runRow.Repo = "x/y" // the repository runnerShapedSupplementalPRBody links to
 	stage.State = run.StageStateRunning
 	copies := &stageCopyRepo{orchestratorRepo: rr}
 	s.cfg.RunRepo = copies
@@ -2758,7 +2759,7 @@ func newPGRouteSeam(t *testing.T, workflowSpec []byte, requiresApproval bool, st
 	inst := int64(12345)
 	ref := "issue:7"
 	created, err := realRuns.CreateRun(ctx, run.CreateRunParams{
-		Repo: "kuhlman-labs/example", WorkflowID: "feature_change", WorkflowSHA: "deadbeef",
+		Repo: "x/y", WorkflowID: "feature_change", WorkflowSHA: "deadbeef",
 		TriggerSource: run.TriggerCLI, RunnerKind: run.RunnerKindLocal, WorkflowSpec: workflowSpec,
 		InstallationID: &inst, TriggerRef: &ref,
 	})
@@ -2794,7 +2795,7 @@ func newPGRouteSeam(t *testing.T, workflowSpec []byte, requiresApproval bool, st
 		pool: pool, realRuns: realRuns, edge: newEdgeParkRepo(t, realRuns), audits: audit.NewPostgresRepository(pool), arts: arts,
 		sf: newSigningFake(), runID: created.ID, stageID: stage.ID, rev: &scriptedReviewer{steps: steps},
 		closes: closes, notes: &prStatusRecorder{}, boards: boards, walks: &atomic.Int32{},
-		gitHub: &githubclient.Client{BaseURL: ghSrv.URL, Tokens: &ghTokensStub{tok: "ghs_test"}, HTTP: &http.Client{Timeout: 5 * time.Second}, AppJWT: func() (string, error) { return "gha_app_jwt_test", nil }},
+		gitHub: &githubclient.Client{BaseURL: ghSrv.URL, WebBaseURL: testGitHubWebBaseURL, Tokens: &ghTokensStub{tok: "ghs_test"}, HTTP: &http.Client{Timeout: 5 * time.Second}, AppJWT: func() (string, error) { return "gha_app_jwt_test", nil }},
 	}
 	p.set = singleReviewerSet{p.rev}
 	p.priv, _ = p.sf.issue(t, created.ID)

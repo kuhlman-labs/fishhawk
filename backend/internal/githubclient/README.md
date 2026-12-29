@@ -54,6 +54,8 @@ Every exported installation-scoped `*Client` method takes a `forge.CredentialSco
 - **Backward-compatible.** A nil resolver or an empty resolved base (NULL column / unknown installation) keeps the deployment default (`BaseURL`, else `DefaultBaseURL`).
 - **Rewrite gate is URL-prefix, not caller.** Only requests prefixed by the REST API base are rewritten (scheme+host+base-path swapped, path+query preserved). Release-asset uploads (`UploadBaseURL`/`DefaultUploadBaseURL`) and the static-token user-Projects GraphQL path (`buildStaticTokenRequest`, not installation-scoped) are left untouched; installation-scoped GraphQL issued via `buildRequest` IS rewritten because it targets the API base.
 
+`WebHost(ctx, scope)` returns the browser host the same installation's pull request links carry, through the same override. `api.github.com` and `api.<slug>.ghe.com` drop the `api.` label; `WebBaseURL` names the origin where the API base cannot (the dev stub).
+
 ## Offline repository identity
 
 ADR-105 D1/D2 and D7 step 2 (#5327) use concrete reads in `repository_identity.go`. The `RepoRef` alias gains optional decimal `ID` and authority `Host` fields. Empty fields are omitted from JSON and `String()` remains `Owner/Name`. Neither field routes requests. The `Forge` interface and serving readers are unchanged.

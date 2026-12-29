@@ -2331,8 +2331,8 @@ func TestFixupPushGated(t *testing.T) {
 	if !s.fixupPushGated(makeFixupPushBundle(t, true, 2, t0, t1)) {
 		t.Error("flag set + non-empty diff → want gated (true)")
 	}
-	if s.fixupPushGated(makeFixupPushBundle(t, true, 0, t0, t1)) {
-		t.Error("flag set + empty diff → want NOT gated (false): no-changes fix-up POSTs no report")
+	if !s.fixupPushGated(makeFixupPushBundle(t, true, 0, t0, t1)) {
+		t.Error("flag set + empty diff → want gated (true): a no-changes fix-up reports too")
 	}
 	if s.fixupPushGated(makeFixupPushBundle(t, false, 2, t0, t1)) {
 		t.Error("flag unset + non-empty diff → want NOT gated (false): a non-fix-up / older bundle")
@@ -2390,11 +2390,10 @@ func TestShipTrace_FixupPush_ImplementStaysRunning(t *testing.T) {
 	}
 }
 
-// TestShipTrace_FixupPush_EmptyDiffAdvances pins the no-changes carve-out for
-// the fix-up gate: an empty-diff fix-up POSTs no /pull-request report, so gating
-// it would hang the stage in running — the gate must NOT fire and the stage
-// advances as before.
-func TestShipTrace_FixupPush_EmptyDiffAdvances(t *testing.T) {
+// TestShipTrace_FixupPush_EmptyDiffStaysRunning: the runner reports an
+// empty-diff fix-up as well (fixup_no_changes, or fixup_pushed when it took the
+// whole change back), so the stage waits for that report.
+func TestShipTrace_FixupPush_EmptyDiffStaysRunning(t *testing.T) {
 	rr := newOrchestratorRepo()
 	art := newFakeArtifactRepo()
 	sf := newSigningFake()
@@ -2432,9 +2431,9 @@ func TestShipTrace_FixupPush_EmptyDiffAdvances(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetStage: %v", err)
 	}
-	if got.State != run.StageStateAwaitingApproval {
-		t.Errorf("stage.State = %q, want %q (empty-diff fix-up must NOT be gated)",
-			got.State, run.StageStateAwaitingApproval)
+	if got.State != run.StageStateRunning {
+		t.Errorf("stage.State = %q, want %q (empty-diff fix-up waits for its report)",
+			got.State, run.StageStateRunning)
 	}
 }
 
@@ -5214,10 +5213,10 @@ func cannedComparePatchClient(t *testing.T, body string) *githubclient.Client {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{
-		BaseURL: srv.URL,
-		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
-		AppJWT:  func() (string, error) { return "ghs_jwt", nil },
+		BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
+		AppJWT: func() (string, error) { return "ghs_jwt", nil },
 	}
 }
 
@@ -16496,7 +16495,7 @@ func TestPushAndOpenPRGated_UnreadableDiffHolds(t *testing.T) {
 }
 
 // TestFixupPushGated_UnreadableDiffHolds extends TestFixupPushGated with the
-// #5535 unreadable shapes and the no-event carve-out.
+// #5535 unreadable shapes and the absent git_diff event.
 func TestFixupPushGated_UnreadableDiffHolds(t *testing.T) {
 	s := &Server{}
 	for name, b := range unreadableGateFixtures(t, bundle.Manifest{BundleSchema: "v1", PushFixup: true}) {
@@ -16504,8 +16503,8 @@ func TestFixupPushGated_UnreadableDiffHolds(t *testing.T) {
 			t.Errorf("%s: want held (true) on an unreadable bundle", name)
 		}
 	}
-	if s.fixupPushGated(gateBundle(t, bundle.Manifest{BundleSchema: "v1", PushFixup: true}, "")) {
-		t.Error("no git_diff event: want NOT gated (false)")
+	if !s.fixupPushGated(gateBundle(t, bundle.Manifest{BundleSchema: "v1", PushFixup: true}, "")) {
+		t.Error("no git_diff event: want gated (true)")
 	}
 }
 

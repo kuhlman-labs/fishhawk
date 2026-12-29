@@ -34,6 +34,7 @@ type stageCheckRepoFake struct {
 	// gitlabMatches is what FindMatchingStagesForGitLabPipeline returns;
 	// gitlabMatchCalls records every match it was asked to resolve so a
 	// test can assert the project-scoped key the ingester passed.
+	matchCalls       []stagecheck.GitHubCheckRunMatch
 	gitlabMatches    []stagecheck.StageRef
 	gitlabMatchCalls []stagecheck.GitLabPipelineMatch
 }
@@ -66,7 +67,8 @@ func (f *stageCheckRepoFake) LatestForStageAndName(_ context.Context, stageID uu
 	}
 	return nil, stagecheck.ErrNotFound
 }
-func (f *stageCheckRepoFake) FindMatchingStages(_ context.Context, _ int, _, _ string) ([]uuid.UUID, error) {
+func (f *stageCheckRepoFake) FindMatchingStages(_ context.Context, m stagecheck.GitHubCheckRunMatch) ([]uuid.UUID, error) {
+	f.matchCalls = append(f.matchCalls, m)
 	if f.matchingErr != nil {
 		return nil, f.matchingErr
 	}

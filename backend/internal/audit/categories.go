@@ -792,14 +792,14 @@ var KnownCategories = map[string]struct{}{
 	"cost_recorded":                           {},
 	"counterfactual_observed":                 {}, // E85.3 / #4143: one runner-executed plan-declared counterfactual, recorded at raw trace upload from the signed bundle (server/counterfactual_observed.go) — INTERNAL, a GREEN one raises a server_check control_unpinned concern
 	"crew_escalation_decision_refused":        {}, // #5927 (ADR-081 rule 2): the crew-escalation ruling verb refused an agent identity (crew_escalation_requires_human, or self_decision for a run-bound token), global chain (server/crewmessage.go) — INTERNAL, not an issue-comment surface; payload {refused_actor, code, method, verb, sent_sequence?} stores no raw request value. ADR-106 interim note: intended run-bound READABLE, taking ADR-106's mandatory per-category flag when that registry lands (E89 #4537); the payload names no other run, so no interim server/reads.go deny-list entry. On the run-bound arm the row's actor subject names the refused run; it stays run-bound readable on the precedent of first_officer_action_refused, which carries a seat subject and is not withheld
-	"crew_escalation_page":                    {}, // E116.16 / #5769 (ADR-151 D10): the outcome of paging the sitting captain on a repository-anchored ROOT crew escalation (paged | claim_failed | queue_full | vacant | unavailable | no_channel). A RUN-LESS global-chain row written by server/crew_escalation_page.go after the page is handed to the push channel — INTERNAL, not an issue-comment surface; withheld from run-bound (mcp:run:) readers on GET /v0/audit, interim under ADR-106 / #4599
+	"crew_escalation_page":                    {}, // E116.16 / #5769 (ADR-151 D10): the outcome of paging the sitting captain on a repository-anchored ROOT crew escalation (paged | claim_failed | queue_full | vacant | unavailable | no_channel). A RUN-LESS global-chain row written by server/crew_escalation_page.go after the page is handed to the push channel — INTERNAL, not an issue-comment surface; withheld from run-bound (mcp:run:) readers and callers lacking read:audit, and an untenanted row from tenanted readers, on GET /v0/audit, interim under ADR-106 / #4599
 	"crew_finding_convert_failed":             {},
 	"crew_finding_converted":                  {},
-	"crew_message_delivered":                  {},
-	"crew_message_disposed":                   {},
-	"crew_message_escalated":                  {},
-	"crew_message_sent":                       {},
-	"crew_work_request_filed":                 {},
+	"crew_message_delivered":                  {}, // a RUN-LESS row is withheld on GET /v0/audit as crew_escalation_page is
+	"crew_message_disposed":                   {}, // a RUN-LESS row is withheld on GET /v0/audit as crew_escalation_page is
+	"crew_message_escalated":                  {}, // a RUN-LESS row is withheld on GET /v0/audit as crew_escalation_page is
+	"crew_message_sent":                       {}, // a RUN-LESS row is withheld on GET /v0/audit as crew_escalation_page is
+	"crew_work_request_filed":                 {}, // a RUN-LESS row is withheld on GET /v0/audit as crew_escalation_page is
 	"decomposition_child_cancelled":           {}, // #4186: a parent cancel or the orphan backfill cancelled this decomposition child (childcancel) — INTERNAL, not in issuecomment activityCategories
 	"delegated_merge_overlap_refused":         {}, // E89.9 / #4582: the delegated may_merge arm was refused by the merge overlap guard; counts only, no other run's ids or paths (server/merge_overlap_guard.go) — INTERNAL, not an issue-comment surface
 	"delegation_confirmed":                    {},
@@ -857,6 +857,7 @@ var KnownCategories = map[string]struct{}{
 	"fixup_report_obligations_declared":       {},
 	"fixup_reporting_obligation_undelivered":  {},
 	"installation_token_issued":               {},
+	"signing_key_issued":                      {}, // a run signing key was issued: auth_method, caller kind and subject, peer address and the public key's sha256, never the private half (server/signing_admission.go) — INTERNAL, not an issue-comment surface
 	"integration_commit_recorded":             {},
 	"invariant_violation":                     {},
 	"issue_commented":                         {},
@@ -987,8 +988,8 @@ var KnownCategories = map[string]struct{}{
 	"product_report_filed":                    {},
 	"pull_request_closed_after_review_reject": {},
 	"pull_request_failed":                     {},
-	"push_notification_failed":                {}, // run-anchored rows chain on their run (unchanged); the RUN-LESS variant (a repository-anchored escalation page, #5769) chains on the account global chain and is withheld from run-bound (mcp:run:) readers on GET /v0/audit, interim under ADR-106 / #4599
-	"push_notification_sent":                  {}, // as push_notification_failed: a run-less claim row (#5769) chains globally and is withheld from run-bound readers; run-anchored claim rows are unchanged
+	"push_notification_failed":                {}, // run-anchored rows chain on their run (unchanged); the RUN-LESS variant (a repository-anchored escalation page, #5769) chains on the account global chain and is withheld from run-bound (mcp:run:) readers and callers lacking read:audit, and an untenanted row from tenanted readers, on GET /v0/audit, interim under ADR-106 / #4599
+	"push_notification_sent":                  {}, // as push_notification_failed: a run-less claim row (#5769) chains globally and is withheld from the same readers; run-anchored claim rows are unchanged
 	"push_resume_checkpoint":                  {},
 	"pull_request_opened":                     {},
 	"refinement_draft_approved":               {},

@@ -558,10 +558,9 @@ func watchClearanceStatusDocsTParagraph(t *testing.T, text, marker, where string
 // name them: GET /v0/runs/{run_id}/audit names watch_clearance_answered
 // (withheld from a run-bound caller, still seat-readable); GET /v0/audit
 // names it too, plus every RUN-LESS category the global feed withholds from
-// a run-bound caller (iterated from runlessWithheldFromRunBound, so a new
+// a run-bound caller (iterated from runlessWithheldCategories, so a new
 // entry needs its doc), says run-anchored rows are unaffected, and says the
-// three run-less escalation page rows (#5769) are also withheld from a
-// caller lacking read:audit. It also pins reads.go's persisted page
+// same run-less rows are withheld from a caller lacking read:audit. It also pins reads.go's persisted page
 // categories to the emitters' constants (crew_escalation_page.go,
 // issuecomment/push.go), so a renamed emitter category cannot silently
 // escape the withhold.
@@ -580,18 +579,13 @@ func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
 		t.Fatalf("reads.go withholds %q but crew_escalation_page.go writes %q", runlessCrewEscalationPageCategory, CategoryCrewEscalationPage)
 	}
 	for _, cat := range []string{crewmessage.CategorySent, CategoryCrewMessageDelivered, crewmessage.CategoryDisposed, crewmessage.CategoryEscalated,
-		CategoryCrewEscalationPage, issuecomment.CategoryPushNotificationSent, issuecomment.CategoryPushNotificationFailed} {
-		if !runlessWithheldFromRunBound[cat] {
-			t.Errorf("runlessWithheldFromRunBound lacks the run-less %s", cat)
-		}
-	}
-	for _, cat := range []string{CategoryCrewEscalationPage, issuecomment.CategoryPushNotificationSent, issuecomment.CategoryPushNotificationFailed} {
-		if !runlessEscalationPageCategories[cat] {
-			t.Errorf("runlessEscalationPageCategories lacks the run-less %s", cat)
+		CategoryCrewWorkRequestFiled, CategoryCrewEscalationPage, issuecomment.CategoryPushNotificationSent, issuecomment.CategoryPushNotificationFailed} {
+		if !runlessWithheldCategories[cat] {
+			t.Errorf("runlessWithheldCategories lacks the run-less %s", cat)
 		}
 	}
 	var withheld []string
-	for cat := range runlessWithheldFromRunBound {
+	for cat := range runlessWithheldCategories {
 		withheld = append(withheld, cat)
 	}
 	sort.Strings(withheld)
@@ -608,7 +602,7 @@ func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
 		crew = append(crew, cat)
 	}
 	anonymous := Identity{}
-	for cat := range runlessEscalationPageCategories {
+	for cat := range runlessWithheldCategories {
 		if got := withholdRestrictedAuditWithoutScope([]*audit.Entry{{Category: cat}}, anonymous); len(got) != 0 {
 			t.Errorf("the code no longer withholds a run-less %s from a caller lacking read:audit; the docs say it does", cat)
 		}
@@ -622,7 +616,7 @@ func TestOpenAPI_RunBoundWithholdNamesClearanceRows(t *testing.T) {
 	}{
 		{"/v0/runs/{run_id}/audit", []string{"`" + CategoryWatchClearanceAnswered + "`", "withheld from a run-bound caller", "readable by the watch seat"}},
 		{"/v0/audit", append([]string{"`" + CategoryWatchClearanceAnswered + "`", "withheld from a run-bound caller", "readable by the watch seat",
-			"RUN-LESS", "run-anchored rows of these categories are unaffected", "lacking `read:audit`"}, func() []string {
+			"RUN-LESS", "run-anchored rows of these categories are unaffected", "All of these run-less entries are also withheld from a caller lacking `read:audit`"}, func() []string {
 			var out []string
 			for _, cat := range crew {
 				out = append(out, "`"+cat+"`")

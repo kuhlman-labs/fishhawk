@@ -528,8 +528,8 @@ type Config struct {
 
 	// OIDCVerifier authenticates GitHub Actions OIDC tokens on
 	// the signing-key endpoint per `githubOIDC` in the OpenAPI
-	// spec. Nil leaves the endpoint open (the v0 self-execution
-	// posture); the operator opts in by wiring githuboidc.New().
+	// spec. Nil limits the endpoint to direct requests from this
+	// machine; the operator opts in by wiring githuboidc.New().
 	// When set, OIDCAudience MUST also be set.
 	OIDCVerifier githuboidc.Verifier
 

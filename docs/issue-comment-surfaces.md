@@ -14,7 +14,7 @@ it.
 |---|---|---|---|---|---|
 | Living anchor | `status_comment_posted` | `status_update` | `Dispatcher.Handle` (run create); `Server.notifyStatusUpdate` (every stage transition); `Server.notifyPlanReady` (plan-stage terminal) | run dispatch | Yes — one comment per run, every transition rebuilds + edits the same comment id |
 | PR status comment | `pr_status_comment_posted` | `pr_status_update` | `Server.notifyStatusUpdate` via `issuecomment.Notifier.NotifyStatusUpdateForRun` (folded in after the anchor edit) | PR first observed / `pull_request_url` stamped | Yes — one comment per PR, rebuilt on every transition + edited in place (identical body skips the edit) |
-| Agent-review PR review | `pr_review_posted` | _(source `implement_reviewed`)_ | `Notifier.maybePostAgentReviewPRReviews` via `NotifyStatusUpdateForRun` (folded in after the anchor edit) | each terminal agent `implement_reviewed` verdict on a PR-owning run EXCEPT one whose review round a later stage retry superseded (#3593) | No — a NEW advisory COMMENT-type PR review per verdict round (deduped on the source `implement_reviewed` audit `Sequence`); a post-fixup re-review round posts a new review; a retry-superseded verdict is skipped and writes no row |
+| Agent-review PR review | `pr_review_posted` | _(source `implement_reviewed`)_ | `Notifier.maybePostAgentReviewPRReviews` via `NotifyStatusUpdateForRun` (folded in after the anchor edit) | each decoded `implement_reviewed` row with a nonempty verdict on a PR-owning GitHub run EXCEPT one whose review round a later stage retry superseded (#3593) | No — a NEW advisory COMMENT-type PR review per eligible verdict (deduped on the source `implement_reviewed` audit `Sequence`); a post-fixup re-review round posts a new review; a retry-superseded verdict is skipped and writes no row |
 | Page-class ping | `anchor_ping_posted` | _(payload `event`)_ | `Notifier.firePings` from `NotifyStatusUpdateForRun` AND the pings-only immediate `NotifyPageClassForRun` invoked at each batched append site (#1786) | first crossing of a page-class event (plan gate awaiting human approval, advisory reviewer reject, must_page_human, clarification request / awaiting_input park, CI failure, acceptance triage paged, campaign gate hand-off, crew escalation sent, crew escalation round-bound exhausted, fix-up re-open awaiting an operator dispatch, a dispatch hold `until_merged` target that can no longer merge) | No — a one-line NEW comment per source event (deduped on the source audit `Sequence`) linking back to the anchor, addressed to the repo's captain when `Deps.Captain` is wired (#3766); an already-resolved reviewer-reject, acceptance-dispatch or `until_merged` page is recorded-and-skipped |
 | CI-failure retry | `issue_commented` | `ci_retry` | `Dispatcher.handleCIFailureRetry` (#279) | retry dispatch | No (per-attempt dedup; new attempts post new comments) |
 | Budget alert (advisory) | `issue_commented` | `budget_alert` | `Server.checkBudgetAlerts` → `NotifyBudgetAlert` (#688, #1371) | crossing of an advisory periodic-budget ladder rung — `warn` / `over` / `ack_required` (≥2x) / `page` (≥3x) | No (per-`(period_start, tier)` dedup; each tier posts once per calendar period) |
@@ -72,14 +72,10 @@ Notes:
 - **The living anchor (#1054) subsumes the old plan-on-issue full/summary
   comments.** There is now ONE comment per run (the `status_comment_posted`
   surface), rebuilt from the run's audit chain on every transition by
-  `RenderAnchorBody` and edited in place. It projects: a distilled header +
-  a next_actions-style "what now" line; the stage list; a collapsed
-  `<details>` timeline of interesting audit rows; surfaced reviewer verdicts
-  (severity-tagged concern counts inline, free_form in an expandable
-  `<details>`); the current plan as a collapsed `<details>` with its summary
-  visible; and any superseded plans kept collapsed with the rejection reason
-  that retired them. `NotifyPlanReady` no
-  longer posts its own comment — it routes to the same anchor rebuild. The
+  `RenderAnchorBody` and edited in place. It shows the header, next action,
+  stages, collapsed timeline, inline review summaries and current plan. The
+  plan summary stays visible. Superseded plans remain collapsed with the
+  operator's rejection reason. `NotifyPlanReady` routes to the same rebuild. The
   deleted paths (`notifyFullPlan` / `renderFullPlanBody` / `renderPlanBody`
   and the `plan` / `plan_full` / `plan_updated` posting) are gone;
   `KindPlanFull` / `KindPlanUpdated` are retained only as recognized
@@ -136,6 +132,32 @@ Notes:
   `gitlab:<project_id>`) receives the same anchor through
   `forge.IssueOperations`, edited in place when the forge implements
   `forge.IssueCommentEditor` (the GitLab adapter does) — see "Routing" below.
+- **Public review summaries (#6607).** For every role and category, the
+  GitHub and GitLab issue anchors show role, model when known, verdict and
+  finding counts. The GitHub PR status uses the same implement line. Neither
+  sticky surface has reviewer details. Advisory GitHub PR reviews use the same
+  verdict and count rules. GitLab has no PR status or MR review relay here.
+  Reviewer prose, categories, notes, patches and evidence stay out of all
+  three bodies, including hidden Markdown.
+  - This is a partial step toward ADR-126 D3. For security findings every
+    public projection must render only the class and the public issue link.
+    Severity counts for security findings do not yet meet D3. #4772 closes
+    that gap.
+  - The final recorded `approve`, `approve_with_concerns` and `reject` values
+    render literally. Other strings render as `unknown`. Count every finding
+    once, even without a category. Show nonzero buckets in `high`, `medium`,
+    `low`, `unknown` order and omit the suffix for zero findings. Missing,
+    null, empty and unrecognized severities share the unknown bucket.
+  - Empty input, JSON null and any error decoding the stage's typed payload
+    drop the entire row, including attribution. A decoded object with a missing,
+    null or empty verdict still appears on the applicable sticky surfaces,
+    e.g. `**Implement review** — Security Reviewer (m0): unknown (1 high · 1 unknown)`.
+    Only a nonempty recorded verdict qualifies for an advisory PR review,
+    including an unfamiliar string displayed as `unknown`.
+  - Rebuilds apply these rules to historical rows in audit sequence order.
+    They neither rewrite audit payloads nor scrub previously posted reviews.
+    Authorized audit and gate-view reads, MCP reads and review prompts keep
+    their existing data and access rules. Run links remain optional as above.
 - **Reviewer-verdict isolation (binding condition 1).** The anchor counts
   only the verdicts of the MOST-RECENT review dispatch per stage: it floors
   verdict counting at the latest `*_review_started` audit `Sequence` (the
@@ -159,11 +181,11 @@ Notes:
 - **Gate-decision timeline projection (#1070).** The anchor timeline renders
   each `approval_submitted` row as a first-class gate-decision entry instead
   of a bare activity line: the approver identity (#1053), a precise decision
-  phrase distinguishing approve / approve-with-conditions / reject, an
+  phrase distinguishing approve / approve-with-conditions / reject, and an
   explicit "(over N advisory reject(s))" marker when the operator approved
-  over reviewer reject verdicts in the same round (bounded to the arbitrated
-  round via `advisoryRejectCountBefore`, mirroring the reviewer-verdict
-  isolation above), and — for an approve carrying binding conditions — the
+  over plan reviewer rejects in the same round. `advisoryRejectCountBefore`
+  counts these independently even when concerns fail to decode. An approval
+  carrying binding conditions also includes the
   verbatim conditions text (`approval_submitted` payload `comment`) in a
   nested collapsed `<details>`. Reject decisions carry no override marker.
 - **Anchor timeline class curation (E42.6 / #1789).** The anchor timeline is
@@ -185,10 +207,13 @@ Notes:
   retained rows are trimmed and no informational row is shown. The existing
   most-recent-first (by audit `Sequence`) render order is preserved. This
   curates the ANCHOR timeline only; the sticky status comment keeps pure-recency
-  selection over its 3 slots. The four decision-class categories above are the
-  same rows now recognized by the shared `activityCategories` set and rendered
-  data-drivenly by `renderActivityLine` (with the operator's audited reason),
-  none carrying a dedicated Notifier method.
+  selection over its 3 slots. Both use `renderActivityLine` for concern
+  decisions. Waivers, deferrals and resolutions show only the event, optional
+  severity and the applicable issue number or short ID. An absent severity
+  omits the tag. A supplied null, empty or unknown value renders `(unknown)`.
+  A decode error drops all metadata and leaves the fixed event phrase.
+  Reasons, categories and evidence stay off both timelines for these events.
+  Scope-amendment reasons and plan approval conditions remain visible.
 - **Per-change economics block (#1702).** The anchor renders a compact
   `**Economics**` section just above the footer: the total cost with the
   per-stage breakdown (`agent` / `plan_review` / `implement_review`), the
@@ -234,8 +259,8 @@ Notes:
 - **Sticky PR status comment (E42.1 / #1784).** The PR-locus sibling of the
   living anchor: ONE system-owned comment per PR, edited in place, projecting
   the subset a human deciding the merge needs on the PR page itself — a
-  merge-scoped "what now" line, the CURRENT-round `implement` review verdicts
-  (reusing the anchor's `renderStageReviews` / current-round isolation), the
+  merge-scoped "what now" line, the current round's inline `implement` review
+  summaries (role, model, verdict and counts via `renderStageReviews`), the
   acceptance outcome with a **per-criterion table** (id, pass/fail/skip, basis)
   + validated target URL + head SHA (see the head-line rule below) + triage
   disposition, the diff-secrets suppression section (below), and fix-up history
@@ -338,19 +363,18 @@ Notes:
   row and NO new audit kind — it is discovery hardening on the two existing
   sticky surfaces; the extra list call fires only in the rare
   post-succeeded/audit-failed double-failure case, off the hot path.
-- **Agent-review PR reviews (E42.2 / #1785).** Each terminal agent
-  `implement_reviewed` verdict (the opus-4-8 + gpt-5.5 heterogeneous pair) is
-  ALSO posted as an actual GitHub pull-request review, so the verdict lands in
-  the PR merge box — not only in the issue anchor and audit chain. Rendered by
-  the pure `RenderPRReviewBody` (`pr_review_template.go`, reusing the anchor's
-  severity-bucketed concern shape + a `concern_resolutions` arc + a
-  reviewer-model / run attribution line, under a heading naming the reviewer's
-  role, `### 🤖 <Role> — agent implement review` — see "Reviewer-role
-  attribution" below) and posted by a best-effort
-  `maybePostAgentReviewPRReviews` folded into `NotifyStatusUpdateForRun` AFTER
-  the anchor edit, mirroring the E42.1 `maybeUpdatePRStatusComment` plumbing —
-  the single fan-out point every rebuild hook already calls, so no new
-  `Channel` method. Discipline:
+- **Agent-review PR reviews (E42.2 / #1785).** After the anchor edit,
+  `NotifyStatusUpdateForRun` calls `maybePostAgentReviewPRReviews` to relay
+  eligible `implement_reviewed` entries to GitHub. `RenderPRReviewBody`
+  returns an empty body for nil, undecodable or verdictless entries. These
+  produce neither a POST nor a `pr_review_posted` row. Otherwise a role
+  heading precedes the verdict and counts, with model attribution and an
+  optional run link at the end.
+  - When `concern_resolutions` is nonempty, one **Prior concerns** section
+    lists each parsed UUID's first eight canonical characters and its outcome.
+    Missing or malformed IDs read `concern`. Only `confirmed`, `reopened` and
+    `superseded` render literally. Every other outcome reads `unknown`.
+    Resolution notes stay private.
   - **Always COMMENT-type — advisory, never hard-block.** Reviews are ALWAYS
     posted with `event=COMMENT` (`PRReviewEventComment`), never
     `APPROVE`/`REQUEST_CHANGES`: agent verdicts are advisory and the operator
@@ -393,8 +417,7 @@ Notes:
     `activityCategories` — it is PR-locus review bookkeeping, not an
     issue-anchor timeline activity (same posture as `pr_status_comment_posted`).
   - **v2 deferral.** Mapping file/line-located concerns to inline PR review
-    comments (the create-review endpoint's `comments` array) is out of scope;
-    the review body carries the full verdict as prose.
+    comments (the create-review endpoint's `comments` array) is out of scope.
 - **Page-class pings (`anchor_ping_posted`).** GitHub does not notify on
   comment EDITS, so a state change that needs a human is announced by a
   one-line NEW comment linking to the anchor. Page-class events are derived
@@ -409,7 +432,10 @@ Notes:
     a blocking concern on the `<stage>` (advisory reject) — awaiting operator
     arbitration." (naming the reviewer's role ahead of its `reviewer_model`,
     and the role alone when the model is unknown — see "Reviewer-role
-    attribution" below) and never reads as a gate rejection. The kind token stays
+    attribution" below). Both forges read the reject metadata independently
+    of the full review decode. Even a wrong-typed `concerns` field leaves
+    this warning intact. The run link appears only when configured.
+    The kind token stays
     `<stage>_review_rejected` for dedup parity. **Skipped once resolved
     (#1786):** if a later `approval_submitted` (plan or implement) or
     `stage_fixup_triggered` (implement) has landed by the time the page would
@@ -738,28 +764,21 @@ Notes:
   `implement_review_started` (the #600 dispatch proxy emitted only when
   `reviewers.agent>0` AND a `PlanReviewer` is wired), and `plan_review_failed` /
   `implement_review_failed` (the #664 terminal entry written when a wired
-  reviewer errors or times out) — are **internal audit
-  kinds, not issue-comment surfaces**. Nothing in `issuecomment` posts them
-  to the issue thread. They are written by the plan/trace upload handlers
-  and read back by the MCP surface (`fishhawk_get_run_status` /
-  `fishhawk_get_plan` `review_status`, and `fishhawk_await_review`) to
-  derive the none/pending/complete/skipped/**failed** lifecycle (the
-  `*_review_failed` categories feed `fishhawk_await_review`'s terminal
-  `failed` resolution). Listed here only so a
-  future reader grepping for `*_reviewed` doesn't mistake them for a comment
-  surface.
+  reviewer errors or times out) — are audit inputs. Starts set the summary
+  floor. Decoded reviews supply public metadata, implement verdicts can
+  trigger advisory PR reviews and rejects can page the operator. Persona
+  skips and failures appear inline. The raw rows stay in the audit log.
+  `fishhawk_get_run_status`, `fishhawk_get_plan` and `fishhawk_await_review`
+  still derive review state from these rows, including terminal failures.
 - The reviewer-capability audit kinds (#1495) — `reviewer_capability_unavailable`
   (global-chain, written by `handleCreateRun` when a spec-declared reviewer's
   provider is unavailable on the deployment but a backend IS wired, so the run
   degrades and proceeds instead of hard-failing) and the capability-framed
   `plan_review_skipped` / `implement_review_skipped` **reason** `reviewer_unavailable`
-  (the runtime degradation point, carrying `provider` + `optional`) — are
-  **internal, degrade-record audit kinds, not issue-comment surfaces**. Nothing
-  in `issuecomment` posts them to the issue thread. The coarse no-backend-at-all
-  gate still emits `run_rejected_misconfigured` + a customer comment via
-  `NotifyRunRejected` (below); the finer per-reviewer capability gap does not
-  reject and posts no comment. Listed here so a reader grepping for reviewer
-  audit kinds sees the full non-comment set.
+  (the runtime degradation point, carrying `provider` + `optional`) trigger
+  no separate comment. Only a persona skip can show the reason slug in the
+  review summary. The coarse no-backend-at-all gate still emits
+  `run_rejected_misconfigured` and a comment via `NotifyRunRejected`.
 - The gate precedent audit kind — `precedent_surfaced` (E75.4 / #3732,
   ADR-082 decision (c)), written by `server/gate_precedent.go` when a
   captain-facing read surface (the gate view or the single-run read) first
@@ -2102,8 +2121,8 @@ Notes:
   companion `concern_waive_failed` (#984) — have **no dedicated Notifier
   method**, but as of E42.6 (#1789) `concern_waived` renders **data-drivenly**
   on the living-anchor / status timeline through the `activityCategories` set +
-  `renderActivityLine` in `status_template.go` (as "Concern waived (`<severity>`
-  `<category>`): `<reason>`"), surfacing the operator's audited reason; the
+  `renderActivityLine` in `status_template.go` as `Concern waived (high)`
+  for a high-severity waiver. The reason stays in the audit log. The
   corrective `concern_waive_failed` stays an internal-only kind. Nothing in
   `issuecomment` POSTS either (same posture as the acceptance/deploy kinds — a
   timeline render, not a comment surface). The waive handler
@@ -2129,9 +2148,10 @@ Notes:
   `concern_resolve_failed` — have **no dedicated Notifier method**.
   `concern_resolved_with_evidence` renders **data-drivenly** on the
   living-anchor / status timeline through `activityCategories` +
-  `renderActivityLine` (`status_template.go`) as "Concern `<id8>` resolved
-  with operator evidence: `<evidence>`" (the verb says RESOLVED, never
-  waived — the concern lands in `addressed`), and its writer
+  `renderActivityLine` (`status_template.go`), for example
+  `Concern 1a2b3c4d resolved with operator evidence (low)`. Only a parsed
+  UUID supplies the short ID. The verb identifies the transition to
+  `addressed` without publishing the evidence. The writer
   (`server/resolve_concerns.go::handleResolveConcerns`,
   `POST /v0/runs/{run_id}/concerns/resolve`) marks it with
   `notifyOperatorVisible` once per batch that resolved at least one concern,
@@ -2373,8 +2393,9 @@ Notes:
   companion `concern_defer_failed` (#1202) — have **no dedicated Notifier
   method**, but as of E42.6 (#1789) `concern_deferred` renders **data-drivenly**
   on the living-anchor / status timeline through the `activityCategories` set +
-  `renderActivityLine` (as "Concern deferred to #`<issue_number>`: `<reason>`"),
-  surfacing the filed follow-up + the operator's reason; the corrective
+  `renderActivityLine`, for example `Concern deferred to #42 (medium)`.
+  Only a positive `issue_number` adds the follow-up reference. The
+  reason and issue text stay out of the activity line. The corrective
   `concern_defer_failed` stays an internal-only kind. Nothing in `issuecomment`
   POSTS either (a timeline render, not a comment surface). The defer handler
   (`server/defer_concern.go::handleDeferConcern`,
@@ -3573,8 +3594,8 @@ audit payload's `persona` field (`reviewer_role.go`):
 | Surface | Forge | Role attribution |
 |---|---|---|
 | Agent-review PR review | GitHub only (no MR-review surface on GitLab) | heading `### 🤖 <Role> — agent implement review`; the attribution line still names the model |
-| Living anchor review section | GitHub + GitLab | each summary token and per-reviewer `<details><summary>` reads `<Role> (<model>): <verdict>`; the current round's persona-naming `*_review_skipped` / `*_review_failed` rows render as `<Role>: skipped (<reason slug>)` / `<Role> (<model>): failed[ (timeout)]` with no `<details>` (a standard reviewer's skip/fail row still renders nothing; a failure's reason prose never renders) |
-| PR status comment | GitHub | the same review section, through the shared `renderStageReviews` |
+| Living anchor review section | GitHub + GitLab | One inline token per reviewer, e.g. `Security Reviewer (m0): reject (1 high)`. Persona skips show `skipped` with a valid reason slug when available. Persona failures show `failed` or `failed (timeout)` without error text. Standard skips and failures are omitted. |
+| PR status comment | GitHub | Same inline tokens for implement review only, through `renderStageReviews` |
 | Reviewer-reject ping | GitHub + GitLab | `🚫 <Role> (<model>) flagged …`, or `🚫 <Role> flagged …` with no model |
 
 Every other surface (plan echo, CI-failure retry, budget alert, slash-command

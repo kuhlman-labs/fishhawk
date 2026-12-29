@@ -83,9 +83,22 @@ type prEventsTransition struct {
 	To      run.StageState
 }
 
+// defaultRepo gives a seeded run without a repository the one these tests'
+// links name. The caller holds r.mu.
+func (r *prEventsRunRepo) defaultRepo() {
+	for _, runs := range [][]*run.Run{r.listResult, r.exactURLResult} {
+		for _, rn := range runs {
+			if rn != nil && rn.Repo == "" {
+				rn.Repo = "x/y"
+			}
+		}
+	}
+}
+
 func (r *prEventsRunRepo) ListRuns(_ context.Context, f run.ListRunsFilter) ([]*run.Run, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.defaultRepo()
 	if f.DecomposedFrom != nil {
 		// Decomposition lineage walk (#2100): return the seeded children (nil by
 		// default, so the single-run economics path is preserved).
@@ -105,6 +118,7 @@ func (r *prEventsRunRepo) ListRuns(_ context.Context, f run.ListRunsFilter) ([]*
 func (r *prEventsRunRepo) GetRun(_ context.Context, id uuid.UUID) (*run.Run, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.defaultRepo()
 	for _, rn := range r.listResult {
 		if rn.ID == id {
 			return rn, nil
@@ -1456,9 +1470,9 @@ func newStampGitHubClient(t *testing.T, stub *stampGitHub) *githubclient.Client 
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return &githubclient.Client{
-		BaseURL: srv.URL,
-		Tokens:  &fakeTokenProvider{tok: "ghs_t"},
-		HTTP:    &http.Client{Timeout: 5 * time.Second},
+		BaseURL: srv.URL, WebBaseURL: testGitHubWebBaseURL,
+		Tokens: &fakeTokenProvider{tok: "ghs_t"},
+		HTTP:   &http.Client{Timeout: 5 * time.Second},
 	}
 }
 

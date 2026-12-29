@@ -1,5 +1,5 @@
 name: 'Fishhawk Runner'
-description: 'Run an agent under a Fishhawk workflow stage and ship the signed trace bundle to the backend.'
+description: 'Run an agent under a Fishhawk workflow stage and ship the signed trace bundle to the backend. Not usable yet: a GitHub Actions runner gets no signing key.'
 author: 'Fishhawk'
 branding:
   icon: 'play-circle'

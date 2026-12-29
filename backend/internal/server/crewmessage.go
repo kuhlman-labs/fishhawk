@@ -207,9 +207,10 @@ func parseCrewMessageWaitSeconds(raw string) int {
 	return n
 }
 
-// crewAccountVisible is the run-less account predicate, mirroring the audit
-// list's NULL-allow window: an identity without an account is unconstrained,
-// and an untenanted row stays visible.
+// crewAccountVisible is the run-less account predicate: an identity without an
+// account is unconstrained, and an untenanted row stays visible. GET /v0/audit
+// is stricter: it withholds an untenanted run-less crew row from a tenanted
+// caller (withholdUntenantedRunlessFromTenanted).
 func crewAccountVisible(identityAccount, rowAccount *uuid.UUID) bool {
 	if identityAccount == nil || rowAccount == nil {
 		return true

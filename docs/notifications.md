@@ -119,7 +119,7 @@ Sinks are operator-owned, deployment-scoped destinations, and a run-less page ca
 | `push_notification_sent` | Request path, BEFORE enqueue (the claim) | `source_sequence`, `event`, `sinks` (target kinds); `suppressed: "resolved"` for a stale reject claimed without sending; run-less: `repository`, `captain_subject` |
 | `push_notification_failed` | Worker, per failed sink; or request path on queue-full | `source_sequence`, `event`, `sink`, `error` (sanitized: sink, host, classified reason), `timed_out`; run-less: `repository` |
 
-Run events chain both on the run. Run-less (repository page) rows chain on the account's global chain, and GET /v0/audit withholds them from run-bound (`mcp:run:`) readers. Neither category is anchor-timeline activity. Delivery errors never carry a URL path, query, userinfo, secret or SMTP password — only `push sink "<kind>": <host>: <reason>` (`timeout`, `connection refused`, `dns`, `tls`, `http status N`, …).
+Run events chain both on the run. Run-less (repository page) rows chain on the account's global chain, and GET /v0/audit withholds them from run-bound (`mcp:run:`) readers and from callers lacking `read:audit`, and the ones that belong to no account from a caller signed in to one. Neither category is anchor-timeline activity. Delivery errors never carry a URL path, query, userinfo, secret or SMTP password — only `push sink "<kind>": <host>: <reason>` (`timeout`, `connection refused`, `dns`, `tls`, `http status N`, …).
 
 ## Residuals
 

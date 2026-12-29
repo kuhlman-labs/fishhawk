@@ -221,6 +221,8 @@ func TestOriginRepoPath(t *testing.T) {
 		{"file:///abs/repo.git", "", false},
 		{"", "", false},
 		{"https://example.invalid/", "", false},
+		{"user:S3CRET@example.invalid:other/widgets.git", "", false},
+		{"https://user:12/S3CRET@example.invalid/other/widgets.git", "", false},
 	}
 	for _, tc := range cases {
 		got, ok := originRepoPath(tc.remote)
@@ -268,6 +270,17 @@ func TestCheckProvisionCheckout(t *testing.T) {
 			}
 		})
 	}
+	t.Run("password_that_shifts_the_path_never_in_detail", func(t *testing.T) {
+		for _, origin := range []string{
+			"user:S3CRET@example.invalid:other/widgets.git",
+			"https://user:12/S3CRET@example.invalid/other/widgets.git",
+		} {
+			_, detail := checkProvisionCheckout(ctx, newCheckout(t, origin), specTestRepo)
+			if !strings.Contains(detail, "unrecognized origin") || strings.Contains(detail, "S3CRET") {
+				t.Errorf("detail for %q = %q, want an unrecognized origin and no secret", origin, detail)
+			}
+		}
+	})
 	t.Run("token_never_in_detail", func(t *testing.T) {
 		dir := newCheckout(t, "https://x-access-token:ghs_TOKENSENTINEL@example.invalid/other/widgets.git")
 		_, detail := checkProvisionCheckout(ctx, dir, specTestRepo)

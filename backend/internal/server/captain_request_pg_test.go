@@ -1017,7 +1017,9 @@ func (f *crPG) crFeed(t *testing.T, who Identity, query string) []string {
 // COUNTERFACTUAL (run by hand; restored byte-identically): removing
 // `|| isCaptainRequestAuditCategory(e.Category)` from
 // withholdRestrictedAuditWithoutScope (reads.go) turned the anonymous and
-// no-read:audit arms RED (both entries served on every query).
+// no-read:audit arms RED (both entries served on every query). Since run-less
+// rows are closed by default (isRunlessClosedEntry), the feed arms need BOTH
+// clauses removed; the run-anchored entries below pin the category clause.
 func TestCaptainRequestAuditFeed_NoReadAuditSeesNone(t *testing.T) {
 	f := newCRPG(t, captainrequest.Limits{}, nil)
 	f.raise(t, f.alice(), crRepo, "Feed?")
@@ -1026,6 +1028,12 @@ func TestCaptainRequestAuditFeed_NoReadAuditSeesNone(t *testing.T) {
 	}
 	if f.count(t, captainrequest.CategoryRaised) != 1 || f.count(t, CategoryCaptainRequestRefused) != 1 {
 		t.Fatalf("fixture: raised %d refused %d, want 1 each", f.count(t, captainrequest.CategoryRaised), f.count(t, CategoryCaptainRequestRefused))
+	}
+	anchor := uuid.New()
+	for _, c := range []string{captainrequest.CategoryRaised, CategoryCaptainRequestRefused} {
+		if got := withholdRestrictedAuditWithoutScope([]*audit.Entry{{Category: c, RunID: &anchor}}, Identity{}); len(got) != 0 {
+			t.Errorf("a run-anchored %s entry reaches a caller lacking read:audit", c)
+		}
 	}
 	queries := []string{"", "category=" + captainrequest.CategoryRaised, "category=" + CategoryCaptainRequestRefused}
 	for name, who := range map[string]Identity{

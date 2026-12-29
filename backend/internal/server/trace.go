@@ -89,8 +89,8 @@ const implementReviewGatingRejectPrefix = "implement_review_rejected"
 // the backend refused the stage at trace time (the runner keeps its verify
 // pin and does not push); `failed` with implement_review_rejected is the
 // gating implement-review reject (the runner still pushes and the PR is
-// closed, #877). Both are omitted when the stage cannot be read or does not
-// belong to the URL's run (writeTraceAccepted).
+// closed, #877). Both are omitted when the stage does not belong to the URL's
+// run, and, unless the bundle was refused, when it cannot be read.
 //
 // CROSS-MODULE WIRE CONTRACT: the json tags MUST stay byte-identical to
 // runner/internal/upload.ShipResult. Pinned by the shared golden
@@ -169,6 +169,27 @@ func (s *Server) writeTraceAccepted(w http.ResponseWriter, r *http.Request, runI
 			resp.StageState = string(stage.State)
 			resp.StageFailureKind = traceStageFailureKind(stage)
 		}
+	}
+	s.writeJSON(w, r, http.StatusAccepted, resp)
+}
+
+// writeTraceRefused writes the 202 body of an upload whose bundle a trace-time
+// arm refused: failed and trace_rejected, whatever state the stage has now. A
+// fix-up recovery puts the stage back to its gate inside the same request, so
+// the stage row can no longer tell the runner that this pass must not be
+// pushed; nor can it when the transition to failed did not land. A stage
+// positively read as another run's gets neither field, as in writeTraceAccepted.
+func (s *Server) writeTraceRefused(w http.ResponseWriter, r *http.Request, runID, stageID uuid.UUID, variant tracestore.Variant, contentHash string) {
+	resp := traceUploadResponse{
+		RunID:            runID,
+		StageID:          stageID,
+		Variant:          string(variant),
+		ContentHash:      contentHash,
+		StageState:       string(run.StageStateFailed),
+		StageFailureKind: traceFailureKindTraceRejected,
+	}
+	if stage, err := s.cfg.RunRepo.GetStage(r.Context(), stageID); err == nil && stage != nil && stage.RunID != runID {
+		resp.StageState, resp.StageFailureKind = "", ""
 	}
 	s.writeJSON(w, r, http.StatusAccepted, resp)
 }
@@ -585,6 +606,8 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 				s.writeReviewRoundInterrupted(w, r, runID, stageID, "implement")
 				return
 			}
+			s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
+			return
 		case s.noDiffCaptured(r.Context(), stageID, body, violations):
 			// #691/#692: an implement stage whose bundle carries a
 			// present-but-empty diff is a staging/capture miss, not a
@@ -624,6 +647,11 @@ func (s *Server) handleShipTrace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if s.cfg.RunRepo != nil {
+		// Every arm above except the clean one refused the bundle.
+		s.writeTraceRefused(w, r, runID, stageID, variant, contentHash)
+		return
+	}
 	s.writeTraceAccepted(w, r, runID, stageID, variant, contentHash)
 }
 
@@ -1078,7 +1106,7 @@ func (s *Server) advanceStageAfterTrace(r *http.Request, runID, stageID uuid.UUI
 	// The fix-up re-dispatch push (#794) is gated identically: a fix-up stamps
 	// push_fixup (not push_and_open_pr / push_to_shared_branch) and commits onto
 	// the EXISTING PR branch after the trace ships. fixupPushGated mirrors
-	// pushAndOpenPRGated — leave the fix-up stage in `running` and let the
+	// childPushGated — leave the fix-up stage in `running` and let the
 	// /pull-request "fixup_pushed"/"failed" report drive the terminal
 	// transition, so a fix-up commit/push/compile-gate failure lands the stage
 	// `failed` (firing #788 fix-up recovery) instead of reaching terminal
@@ -1225,7 +1253,7 @@ func (*Server) pushAndOpenPRGated(bundleBytes []byte) bool {
 // is set (the runner is a decomposed child that will commit + push onto its
 // slice branch after the trace ships, without opening its own PR).
 //
-// Unlike pushAndOpenPRGated and fixupPushGated there is NO non-empty-diff
+// Unlike pushAndOpenPRGated there is NO non-empty-diff
 // precondition (#4079): every child arm after the trace upload sends a
 // /pull-request report — "pushed"; "failed" via reportPullRequestFailure on a
 // commit/push failure; and the no-changes failed-C report (#1036) — so the
@@ -1248,38 +1276,18 @@ func (*Server) childPushGated(bundleBytes []byte) bool {
 
 // fixupPushGated reports whether a fix-up re-dispatch implement-stage trace
 // upload should DEFER its terminal transition to the /pull-request upload
-// (#794). It mirrors pushAndOpenPRGated/childPushGated for the fix-up case.
-// True only when BOTH hold:
-//
-//   - the bundle manifest's push_fixup flag is set (the runner is a fix-up
-//     re-dispatch that will commit onto the EXISTING PR branch after the trace
-//     ships, updating the open PR rather than opening a new one), and
-//   - the bundle carries a non-empty git_diff (a commit + push will actually
-//     follow, so a /pull-request "fixup_pushed"/"failed" report is guaranteed).
-//
-// A false flag — every non-fix-up stage and every older bundle — returns false
-// so the prior trace-driven transition is byte-identical. Only a READABLE
-// manifest plus a genuine ErrNoDiffEvent (an absent git_diff) or an empty
-// diff is the no-changes path: the fix-up made no edits, so the runner pushes
-// nothing and never POSTs to /pull-request; gating it would hang the stage in
-// running, so it returns false and the caller advances the stage as before
-// (matching the push_and_open_pr empty-diff case; a decomposed child's
-// childPushGated deliberately has no such carve-out, #4079). An unreadable
-// bundle (#5535) fails closed and HOLDS the stage, exactly like
-// pushAndOpenPRGated.
+// (#794). True exactly when the manifest's push_fixup flag is set. Like
+// childPushGated it asks for no diff (#4079): every fix-up arm after the upload
+// reports (fixup_pushed, fixup_no_changes or failed), and an empty or absent
+// git_diff does not mean that nothing will be committed: a pass that takes the
+// whole change back has an empty diff too. An unreadable bundle (#5535) fails
+// closed and HOLDS the stage, exactly like pushAndOpenPRGated.
 func (*Server) fixupPushGated(bundleBytes []byte) bool {
 	manifest, err := bundle.ExtractManifest(bundleBytes)
 	if err != nil {
 		return bundleDiffUnreadable(err)
 	}
-	if !manifest.PushFixup {
-		return false
-	}
-	diff, err := bundle.ExtractDiff(bundleBytes)
-	if err != nil {
-		return bundleDiffUnreadable(err)
-	}
-	return len(diff.ChangedFiles) > 0
+	return manifest.PushFixup
 }
 
 // notifyPlanReady fires the plan-ready comment-back hook after a
@@ -1895,9 +1903,8 @@ var verifyPinRefPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 // names its pin. The SHA must match verifyPinRefPattern and the ref is built
 // from the URL's run and stage ids, so no other runner-chosen bytes reach
 // the reason. It returns "" when the manifest cannot be read, declares no
-// pin or an invalid one, or is a fix-up (PushFixup): an in-request fix-up
-// recovery pushes and releases the ref, so naming it would point at a ref
-// that no longer exists. The clause text is pinned by the `verify` entry of
+// pin or an invalid one, or is a fix-up (PushFixup): its stage goes back
+// to the gate, and the next pushed pass releases the ref. The clause text is pinned by the `verify` entry of
 // testdata/wire/implement_failure_reason_clauses.json.
 func verifyPinClause(bundleBytes []byte, runID, stageID uuid.UUID) string {
 	m, err := bundle.PeekManifest(bundleBytes)

@@ -8,10 +8,15 @@
 # Stages, then dispatches this workflow with the run/stage UUIDs
 # as inputs.
 #
+# NOT USABLE YET: the runner sends no OIDC token when it asks for its
+# signing key, so a job here gets no key from the backend, with or without
+# OIDC verification configured. Use the local runner
+# (`fishhawk run start --runner-kind local
+# --repo <owner/name> --workflow feature_change --issue <n>`).
+#
 # Per docs/METHODOLOGY.md, starting Day 21 every change to this
-# repository must flow through Fishhawk itself — this workflow IS
-# the path. Until Day 21 it's also a useful smoke test of the
-# end-to-end demo loop.
+# repository must flow through Fishhawk itself. The local runner is
+# the working path today; this workflow is the Actions one.
 #
 # References:
 #   - runner/action.yml — the composite action this workflow calls
@@ -125,7 +130,10 @@ jobs:
             -H "Authorization: Bearer ${OIDC_JWT}" \
             -H "Content-Type: application/json" \
             --data '{}' \
-            "${ENDPOINT}")"
+            "${ENDPOINT}")" || {
+            echo "::error::The backend gave no installation token. GitHub Actions runners are not supported yet: they get no signing key, with or without OIDC verification on the backend. Use the local runner (fishhawk run start --runner-kind local --repo <owner/name> --workflow feature_change --issue <n>)." >&2
+            exit 1
+          }
           TOKEN="$(printf '%s' "$BACKEND_RESP" | jq -r .token)"
           if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
             echo "::error::Backend response missing token: $BACKEND_RESP" >&2
@@ -171,9 +179,9 @@ jobs:
           github-token: ${{ steps.fishhawk-auth.outputs.token }}
           # fetch-prompt: runner pulls the constructed prompt from
           # GET /v0/stages/{stage-id}/prompt and writes it to a
-          # temp file before invoking Claude Code. The signing-key
-          # endpoint is one-shot per run, so the runner reuses the
-          # key issued here for the trace and plan uploads below.
+          # temp file before invoking Claude Code. The runner reuses
+          # the key issued here and requests a further one before its
+          # terminal uploads.
           fetch-prompt: 'true'
           upload-trace: 'true'
           # plan-out: matches prompt.PlanArtifactPath in the backend.

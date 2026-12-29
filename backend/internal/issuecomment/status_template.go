@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -362,12 +363,8 @@ func renderActivityLine(e *audit.Entry, r actorRenderers) string {
 		return renderAcceptanceTriageLine(e.Payload)
 	case "fixup_pushed":
 		return renderFixupPushedLine(e.Payload)
-	case "concern_waived":
-		return renderConcernWaivedLine(e.Payload)
-	case "concern_deferred":
-		return renderConcernDeferredLine(e.Payload)
-	case "concern_resolved_with_evidence":
-		return renderConcernResolvedWithEvidenceLine(e.Payload)
+	case "concern_waived", "concern_deferred", "concern_resolved_with_evidence":
+		return renderConcernActivity(e)
 	case "scope_amendment_decided":
 		return renderScopeAmendmentDecidedLine(e.Payload)
 	case "acceptance_scenario_retirement_dropped":
@@ -1074,64 +1071,25 @@ func renderFixupPushedLine(payload json.RawMessage) string {
 	return fmt.Sprintf("Fix-up pushed (%d file%s changed)", n, plural(n))
 }
 
-// renderConcernWaivedLine renders a concern_waived activity row (E42.6 /
-// #1789): "Concern waived (high correctness): <reason>". Surfaces the
-// operator's audited reason (oneLine-capped so a long rationale stays one
-// row). Degrades field-by-field: an absent severity/category drops the tag,
-// an absent reason drops the reason clause, and an empty/undecodable payload
-// degrades to the bare verb.
-func renderConcernWaivedLine(payload json.RawMessage) string {
-	c := decodeConcernResolution(payload)
+// renderConcernActivity shares the same public metadata on both timelines.
+// Decode errors discard even fields the decoder populated before the error.
+func renderConcernActivity(e *audit.Entry) string {
+	c := decodeConcernResolution(e.Payload)
 	verb := "Concern waived"
-	if tag := severityCategoryTag(c.severity, c.category); tag != "" {
-		verb += " " + tag
-	}
-	if c.reason != "" {
-		return fmt.Sprintf("%s: %s", verb, oneLine(c.reason))
-	}
-	return verb
-}
-
-// renderConcernDeferredLine renders a concern_deferred activity row (E42.6 /
-// #1789): "Concern deferred to #123: <reason>". Degrades field-by-field: an
-// absent issue_number drops the "to #N" clause, an absent reason drops the
-// reason clause, and an empty/undecodable payload degrades to the bare verb.
-func renderConcernDeferredLine(payload json.RawMessage) string {
-	c := decodeConcernResolution(payload)
-	verb := "Concern deferred"
-	if c.issueNumber > 0 {
-		verb = fmt.Sprintf("Concern deferred to #%d", c.issueNumber)
-	}
-	if c.reason != "" {
-		return fmt.Sprintf("%s: %s", verb, oneLine(c.reason))
-	}
-	return verb
-}
-
-// renderConcernResolvedWithEvidenceLine renders a
-// concern_resolved_with_evidence activity row (E83.53 / #4086): "Concern
-// 1a2b3c4d resolved with operator evidence: <evidence>". The verb says
-// RESOLVED, never waived, because the concern lands in `addressed`. Degrades
-// field-by-field: an absent concern_id drops the short id, an absent evidence
-// drops the clause, and an empty/undecodable payload degrades to the bare
-// verb. The evidence is oneLine-capped so a long note stays one row.
-func renderConcernResolvedWithEvidenceLine(payload json.RawMessage) string {
-	var p struct {
-		ConcernID string `json:"concern_id"`
-		Evidence  string `json:"evidence"`
-	}
-	if len(payload) > 0 {
-		_ = json.Unmarshal(payload, &p)
-	}
-	verb := "Concern resolved with operator evidence"
-	if id := strings.TrimSpace(p.ConcernID); id != "" {
-		if len(id) > 8 {
-			id = id[:8]
+	switch e.Category {
+	case "concern_deferred":
+		verb = "Concern deferred"
+		if c.issueNumber > 0 {
+			verb = fmt.Sprintf("Concern deferred to #%d", c.issueNumber)
 		}
-		verb = fmt.Sprintf("Concern %s resolved with operator evidence", id)
+	case "concern_resolved_with_evidence":
+		verb = "Concern resolved with operator evidence"
+		if id := shortConcernID(c.id); id != "" {
+			verb = fmt.Sprintf("Concern %s resolved with operator evidence", id)
+		}
 	}
-	if p.Evidence != "" {
-		return fmt.Sprintf("%s: %s", verb, oneLine(p.Evidence))
+	if c.severity != "" {
+		verb += " (" + c.severity + ")"
 	}
 	return verb
 }
@@ -1157,49 +1115,32 @@ func renderScopeAmendmentDecidedLine(payload json.RawMessage) string {
 	return verb
 }
 
-// concernResolution carries the fields a concern_waived / concern_deferred
-// audit payload (server/waive.go, server/defer_concern.go) contributes to its
-// rendered activity line (#1789).
 type concernResolution struct {
-	reason      string
+	id          string
 	severity    string
-	category    string
 	issueNumber int
 }
 
-// decodeConcernResolution reads {reason, severity, category, issue_number} out
-// of a concern_waived / concern_deferred payload. Returns the zero value on
-// any decode failure so the line degrades to its bare verb. issue_number is
-// present only on concern_deferred.
 func decodeConcernResolution(payload json.RawMessage) concernResolution {
-	if len(payload) == 0 {
-		return concernResolution{}
-	}
 	var p struct {
-		Reason      string `json:"reason"`
-		Severity    string `json:"severity"`
-		Category    string `json:"category"`
-		IssueNumber int    `json:"issue_number"`
+		ID          string          `json:"concern_id"`
+		Severity    json.RawMessage `json:"severity"`
+		IssueNumber int             `json:"issue_number"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return concernResolution{}
 	}
-	return concernResolution{reason: p.Reason, severity: p.Severity, category: p.Category, issueNumber: p.IssueNumber}
-}
-
-// severityCategoryTag renders the compact "(high correctness)" tag from a
-// concern's severity + category, degrading to just one when the other is
-// empty and to "" when both are absent.
-func severityCategoryTag(severity, category string) string {
-	switch {
-	case severity != "" && category != "":
-		return fmt.Sprintf("(%s %s)", severity, category)
-	case severity != "":
-		return fmt.Sprintf("(%s)", severity)
-	case category != "":
-		return fmt.Sprintf("(%s)", category)
+	c := concernResolution{id: p.ID, issueNumber: p.IssueNumber}
+	// Historical rows can omit severity. A supplied null or empty value
+	// belongs to the same unknown bucket as any other invalid severity.
+	if p.Severity != nil {
+		var severity planreview.ConcernSeverity
+		if err := json.Unmarshal(p.Severity, &severity); err != nil {
+			return concernResolution{}
+		}
+		c.severity = publicSeverity(severity)
 	}
-	return ""
+	return c
 }
 
 // scopeAmendmentDecision carries the fields a scope_amendment_decided payload

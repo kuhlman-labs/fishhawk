@@ -9,8 +9,9 @@ info:
     1. **The Web UI and CLI** — humans driving plan review, approval, audit
        search, and run management.
     2. **The runner** — `kuhlman-labs/fishhawk/runner@vX.Y` running on the
-       customer's CI, requesting per-run signing keys and shipping signed
-       trace bundles.
+       backend's own machine, requesting per-run signing keys and shipping
+       signed trace bundles. Runners on the customer's CI get no signing
+       key yet, with or without OIDC verification.
     3. **GitHub webhooks** — the customer's GitHub App installation pushing
        issue / PR / check events that drive workflow dispatch.
 
@@ -86,7 +87,16 @@ components:
       description: |
         GitHub Actions OIDC token for runner authentication. Verified
         by the backend against GitHub's JWKS per request; no server-
-        side state. Required by `POST /v0/runs/{run_id}/signing-key`.
+        side state. Required by `POST /v0/runs/{run_id}/signing-key`
+        where OIDC verification is configured.
+
+    runSignature:
+      type: apiKey
+      in: header
+      name: X-Fishhawk-Signature
+      description: |
+        Hex-encoded Ed25519 signature over the sha256 of the request body,
+        made with the run's signing key.
 
   # -------------------------------------------------------------------------
   # Shared schemas. Detailed property schemas grow as endpoints are
@@ -18645,9 +18655,10 @@ paths:
                     lineage link. Because it controls a safety-critical
                     deploy gate, the gate validates the reference's
                     provenance at evaluation time: the upstream must be a
-                    `feature_change` run in the SAME REPO as the deploy
-                    run; a cross-repo or non-`feature_change` reference is
-                    treated as unresolved and fails the gate closed.
+                    `feature_change` run in the SAME REPO, on the same
+                    forge, as the deploy run; a cross-repo, cross-forge or
+                    non-`feature_change` reference is treated as
+                    unresolved and fails the gate closed.
                     Persisted on the run row and echoed
                     back as `upstream_run_id` on the Run resource.
       responses:
@@ -25044,15 +25055,27 @@ paths:
         (#6036): withheld from a run-bound caller, still readable by the
         watch seat. RUN-LESS (no `run_id`) `crew_message_sent`,
         `crew_message_delivered`, `crew_message_disposed` and
-        `crew_message_escalated` entries, and the RUN-LESS
+        `crew_message_escalated` entries, the RUN-LESS
+        `crew_work_request_filed` entry (it repeats a message's title), and
+        the RUN-LESS
         `crew_escalation_page`, `push_notification_sent` and
         `push_notification_failed` entries a repository-anchored escalation
         page writes (#5769; they name the captain subject and the
         repository), are also withheld from a run-bound caller,
         category-named reads included; run-anchored rows of these categories
-        are unaffected. The three run-less page entries are also withheld
-        from a caller lacking `read:audit` (anonymous and scopeless bearers).
+        are unaffected. All of these run-less entries are also withheld
+        from a caller lacking `read:audit` (anonymous and scopeless bearers),
+        and those that belong to no account from a caller signed in to one.
         A watch bearer is refused this route `403 watch_route_forbidden`.
+
+        **Run-less entries need `read:audit`.** An entry without a `run_id`
+        is withheld from a caller lacking `read:audit` (anonymous and
+        scopeless bearers), whatever its category, category-named reads
+        included, BEFORE pagination. The one exception is
+        `split_parent_closed`. Read the others, such as
+        `ops_probe_failed`, with a token holding `read:audit` or a
+        signed-in session (an admin one where repo-scoped visibility
+        applies). Run-anchored entries are unaffected.
 
         **Repository all stop rows (E116.1 / #5710).** The run-less
         global-chain categories `repository_all_stop_engaged` and
@@ -38184,7 +38207,9 @@ paths:
 
         A batch that resolved at least one concern refreshes the issue-thread
         status comment, whose activity section renders
-        `Concern <id8> resolved with operator evidence: <evidence>`.
+        `Concern 1a2b3c4d resolved with operator evidence (low)` for a
+        low-severity concern with that ID prefix. The evidence text stays
+        out of the comment.
 
         **Judgement (ADR-117 D1 phase 2, E94.7 / #4840).** The batch REQUIRES
         ONE `judgement` (no reason prefix applies), validated after `evidence`
@@ -39080,19 +39105,39 @@ paths:
         is never persisted server-side and never returned to anyone
         else. The route applies `adminWrite` when it resolves the run.
         A configured verifier also requires GitHub Actions OIDC on every
-        request (ADR-008). With verification off, restrict access to key
-        issuance. A local key holder can sign mint requests for an
-        untenanted run, including a claim about the prepared checkout.
+        request (ADR-008). With verification off, only a direct request
+        from the server's own machine is served; any other caller, and
+        any request that carries a proxy or browser header or a non-local
+        Host, gets 403
+        `signing_key_local_only`. A process or container on that machine
+        can still obtain a key. So can a caller behind any proxy or port
+        forward there that adds no forwarding header, whether it rewrites
+        Host or passes the client's through, because the client chooses
+        Host: block this route at every such proxy. A local key holder
+        can sign mint requests for an untenanted run, including a claim
+        about the prepared checkout. GitHub Actions and other remote
+        runners get no key
+        yet in either mode: the runner sends no OIDC token.
+
+        Every issuance is audited (`signing_key_issued`) with the auth
+        method, caller kind and subject, peer address and a sha256 of the
+        public key. If the row cannot be written, no key is returned.
+        `GET /v0/audit` and `GET /v0/runs/{run_id}/audit` withhold the
+        row from run-bound subjects and from callers without
+        `read:audit`. The compliance exports show it under their own
+        `read:audit-export` scope; only the JSON export carries the
+        complete chain.
 
         Multi-call: each invocation appends a new row so each stage's
-        fresh GitHub Actions runner process can issue its own key
-        without coordinating with prior stages. `Verify` (used by the
+        fresh runner process can issue its own key without
+        coordinating with prior stages. `Verify` (used by the
         trace, plan, and pull-request upload endpoints) accepts a
         signature from ANY unexpired key for the run (newest-first),
         so a sibling stage's key rotation does not invalidate an
-        in-flight runner's still-open upload (#1872); older rows remain
-        so the standalone audit verifier can replay any signature that
-        was valid at upload time. Migration 0012.
+        in-flight runner's still-open upload (#1872). The server keeps
+        the older rows, but an audit export carries only the run's latest
+        public key, so a signature made with an earlier key cannot be
+        checked from the export alone. Migration 0012.
 
         TTL: the server sets `expires_at` to
         `max(30m, resolved_stage_budget + 5m)`, where
@@ -39100,12 +39145,13 @@ paths:
         stage currently in `dispatched` or `running` state (sourced
         from `spec.ResolveStageTimeout`). This ensures a stage that
         runs its full budget still holds a valid key when it uploads
-        its trace. Runs without a workflow spec, or with no active
-        stage, default to 30m.
+        its trace. With no such stage, the first stage that has not
+        finished is used. Runs without a workflow spec, or with every
+        stage finished, default to 30m.
       tags: [runner]
       security:
         - githubOIDC: []
-        - {}  # Only where OIDC is disabled and account policy permits.
+        - {}  # Only where OIDC is disabled, for direct local requests, and account policy permits.
       parameters:
         - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
       requestBody:
@@ -39149,12 +39195,30 @@ paths:
                     format: date-time
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: Account or cookie policy refused issuance, including `account_forbidden`.
+          description: |
+            Account or cookie policy refused issuance, including
+            `account_forbidden`; or OIDC verification is off and the
+            request is not a direct local one (`signing_key_local_only`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: Run does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: |
+            The key could not be stored or its audit row could not be
+            written. No key is returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            A run or stage lookup failed (`service_unavailable`, retryable), or a
+            required repository or the OIDC setup is not configured. No key
+            is issued.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -39230,11 +39294,14 @@ paths:
                        awaiting_deployment, succeeded, failed, cancelled, superseded]
                     description: |
                       The stage's state after this upload (#5535), re-read from
-                      the stage row. `running` means the stage is held for the
+                      the stage row. An upload whose bundle was refused is
+                      always answered `failed`, also when a refused fix-up's
+                      stage is already back at its gate. `running` means the stage is held for the
                       runner's `/pull-request` report (a push-gated implement
                       stage). `failed` carries `stage_failure_kind` when the
                       failure is classified. Absent when the stage cannot be
-                      read or `RunRepo` is unwired.
+                      read, unless the bundle was refused, or `RunRepo` is
+                      unwired.
                   stage_failure_kind:
                     type: string
                     enum: [trace_rejected, implement_review_rejected]
@@ -39249,7 +39316,8 @@ paths:
                       `failure_reason` ends with
                       `; verified head <sha> pinned at
                       refs/fishhawk/checkpoints/<run>/<stage>-verify` when the
-                      signed manifest declared `verify_pin_head_sha`.
+                      signed manifest declared `verify_pin_head_sha` and is not
+                      a fix-up's.
                       `implement_review_rejected`: a gating implement review
                       rejected the stage (#877); the runner still pushes and
                       opens the PR, and the `/pull-request` handler closes it.
@@ -39740,6 +39808,14 @@ paths:
             obligation stands. `details` carry `run_id`, `stage_id`,
             `missing_count` and, on a variant, `outcome`. Recording or opening a
             pull request is never evidence that the review completed.
+
+            `pull_request_target_mismatch`: on a GitHub run, `pr_url` is not
+            exactly `<forge host>/<owner>/<name>/pull/<pr_number>` for the run's
+            own repository (host, owner and name compare without regard to
+            case). Nothing is stored and the stage does not transition.
+            `details` carry `run_id`, `repo`, `forge_host`, `pr_url` and
+            `pr_number`. After a repository rename, start a new run under the
+            current name.
 
             `reported_head_mismatch` (ADR-141, #5053): an
             `acceptance_scenarios_pushed` report, or a `fixup_pushed` or
@@ -40357,14 +40433,18 @@ paths:
           runtime fallback path when no auth pre-step ran (local
           dev, non-Actions environments).
 
-        OIDC wins when both are present. Audit payload's
+        OIDC wins when both are present. Where OIDC verification is not
+        configured, the Authorization header is ignored and the
+        signature is required. Audit payload's
         `auth_method` field records which path was taken. Backend
         reads the run row's `installation_id` and calls the cached
         `githubapp.TokenProvider`; tokens are GitHub-default
         ~1 hour. Issuance is audited (`installation_token_issued`)
         with a sha256 of the token, never the token itself.
       tags: [runner]
-      security: []
+      security:
+        - githubOIDC: []   # Only where OIDC verification is configured.
+        - runSignature: []
       parameters:
         - { name: run_id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
         - { name: stage_id, in: query, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -40375,8 +40455,8 @@ paths:
             type: string
             description: |
               `Bearer <github-actions-oidc-jwt>`. Required for the
-              OIDC auth path. Mutually exclusive with
-              X-Fishhawk-Signature; OIDC wins when both are sent.
+              OIDC auth path. Where OIDC verification is configured it
+              wins over X-Fishhawk-Signature; otherwise it is ignored.
         - name: X-Fishhawk-Signature
           in: header
           required: false
@@ -40385,8 +40465,8 @@ paths:
             description: |
               Hex-encoded 64-byte Ed25519 signature over sha256 of
               the request body (typically empty). Required for the
-              Ed25519 auth path. Mutually exclusive with
-              Authorization.
+              Ed25519 auth path, which is the only one where OIDC
+              verification is not configured.
       requestBody:
         required: false
         content:
@@ -40420,11 +40500,23 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '401':
-          description: Signature invalid or no signing key for this run.
+          description: |
+            No usable credential: the signature is missing, invalid or made
+            with an expired key, or the OIDC token was refused
+            (`oidc_invalid`). Where OIDC verification is not configured, a
+            bearer alone gets this response.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503':
+          description: |
+            The endpoint or its OIDC setup is not configured, or the run
+            lookup for OIDC verification failed (`service_unavailable`,
+            retryable).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '502':
           description: |
             Backend's App JWT was rejected, or the installation no

@@ -10,6 +10,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/operatorrole"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/plan"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/planreview"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -593,15 +594,8 @@ func hasStageType(stages []*run.Stage, stageType string) bool {
 	return false
 }
 
-// renderStageReviews renders one stage's current-round reviewer verdicts:
-// an inline summary line ("Plan Reviewer (claude-opus-4-8): approve ·
-// Architect Reviewer (gpt-5.5): reject (1 high)") naming each reviewer's role
-// ahead of its model (E89.33 / #4669), plus the full free_form text per
-// verdict in an expandable <details>. The current round's persona-naming
-// skip/fail rows ("Security Reviewer: skipped (persona_remit_unavailable)")
-// join the summary line but open no <details>. Empty when the current round
-// has no landed verdict and no persona skip/fail row. The PR status comment
-// reuses this renderer, so it names the same roles.
+// renderStageReviews is shared by the anchor and the sticky PR status.
+// Keep the entire public review section on one metadata-only line.
 func renderStageReviews(stageType string, entries []*audit.Entry) string {
 	verdicts := currentRoundReviewVerdicts(stageType, entries)
 	if len(verdicts) == 0 {
@@ -611,29 +605,7 @@ func renderStageReviews(stageType string, entries []*audit.Entry) string {
 	for _, v := range verdicts {
 		summaries = append(summaries, v.summaryToken())
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "**%s review** — %s\n", capitalize(stageType), strings.Join(summaries, " · "))
-	// A reviewer with concerns or free_form gets its own per-reviewer
-	// <details> so a two-reviewer round can never read as one (#1073). A
-	// verdict with NEITHER has nothing to expand, so it emits no block at all
-	// rather than a content-free "(no additional notes)" one (#1788) — the
-	// inline summary line above already lists every reviewer, preserving the
-	// per-reviewer legibility #1073 was about.
-	for _, v := range verdicts {
-		if v.freeForm == "" && len(v.concerns) == 0 {
-			continue
-		}
-		fmt.Fprintf(&b, "<details><summary>%s</summary>\n\n", v.summaryToken())
-		for _, c := range v.concerns {
-			fmt.Fprintf(&b, "- **%s** (%s): %s\n", c.severity, c.category, c.note)
-			writeConcernEvidence(&b, c.evidence)
-		}
-		if v.freeForm != "" {
-			fmt.Fprintf(&b, "\n%s\n", v.freeForm)
-		}
-		b.WriteString("\n</details>\n")
-	}
-	return strings.TrimRight(b.String(), "\n")
+	return fmt.Sprintf("**%s review** — %s", capitalize(stageType), strings.Join(summaries, " · "))
 }
 
 // renderCurrentPlan renders the current plan with the summary VISIBLE as
@@ -881,96 +853,38 @@ func renderAnchorFooter(r *run.Run, externalURL string) string {
 // Reviewer-verdict projection — binding condition 1 (#1054 / #1060).
 // ---------------------------------------------------------------------
 
-type anchorReviewConcern struct {
-	severity string
-	category string
-	note     string
-	// evidence is the reviewer's supporting evidence (planreview.Concern's
-	// new_evidence, #1913), rendered as an indented sub-line under the concern
-	// (E60.8 / #2353) so a well-backed concern does not read as a bare
-	// assertion on the markdown surfaces. Empty for most concerns.
-	evidence string
-}
-
-// writeConcernEvidence appends the indented `  - evidence: …` sub-line for one
-// concern to b, and appends NOTHING when the evidence is blank after trimming.
-// A blank labelled line is worse than omission — it reads as "the reviewer
-// supplied no evidence" when the truth may be that this concern never had any.
-// Shared by the issue anchor's per-reviewer verdict block and the advisory PR
-// review body so the two surfaces cannot drift.
-//
-// The prose is whitespace-collapsed (never truncated): a multi-line evidence
-// rendered verbatim would break out of the markdown list item.
-func writeConcernEvidence(b *strings.Builder, evidence string) {
-	if strings.TrimSpace(evidence) == "" {
-		return
-	}
-	fmt.Fprintf(b, "  - evidence: %s\n", strings.Join(strings.Fields(evidence), " "))
-}
-
+// Keep prose and resolution data out of the sticky comment view.
 type anchorReviewVerdict struct {
-	// role is the reviewer's role label (reviewerRole): the stage's standard
-	// role, or the declared persona's (E89.33 / #4669).
 	role          string
 	reviewerModel string
 	verdict       string
-	concerns      []anchorReviewConcern
-	freeForm      string
+	counts        map[string]int
 	sequence      int64
 }
 
-// summaryToken renders the inline summary form for one verdict, e.g.
-// "Architect Reviewer (gpt-5.5): reject (1 high)": the reviewer's role, its
-// model when known, then the verdict (E89.33 / #4669). Concern counts are
-// severity-tagged.
 func (v anchorReviewVerdict) summaryToken() string {
-	tok := roleWithModel(v.role, v.reviewerModel) + ": " + v.verdict
-	if c := severityCountSuffix(v.concerns); c != "" {
-		tok += " " + c
-	}
-	return tok
+	return roleWithModel(v.role, v.reviewerModel) + ": " + v.verdict + v.severityCountSuffix()
 }
 
-// severityCountSuffix renders "(1 high · 2 medium)" from a concern set.
-// Empty when there are no concerns.
-func severityCountSuffix(concerns []anchorReviewConcern) string {
-	if len(concerns) == 0 {
+// Include the leading space only when there are findings.
+func (v anchorReviewVerdict) severityCountSuffix() string {
+	var parts []string
+	for _, severity := range []string{"high", "medium", "low", "unknown"} {
+		if n := v.counts[severity]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, severity))
+		}
+	}
+	if len(parts) == 0 {
 		return ""
 	}
-	bySev := map[string]int{}
-	var order []string
-	for _, c := range concerns {
-		sev := c.severity
-		if sev == "" {
-			sev = "concern"
-		}
-		if _, ok := bySev[sev]; !ok {
-			order = append(order, sev)
-		}
-		bySev[sev]++
-	}
-	// Stable, severity-priority ordering so the line is deterministic.
-	sort.SliceStable(order, func(i, j int) bool {
-		return severityRank(order[i]) < severityRank(order[j])
-	})
-	var parts []string
-	for _, sev := range order {
-		parts = append(parts, fmt.Sprintf("%d %s", bySev[sev], sev))
-	}
-	return "(" + strings.Join(parts, " · ") + ")"
+	return " (" + strings.Join(parts, " · ") + ")"
 }
 
-func severityRank(sev string) int {
-	switch strings.ToLower(sev) {
-	case "high":
-		return 0
-	case "medium":
-		return 1
-	case "low":
-		return 2
-	default:
-		return 3
+func publicSeverity(severity planreview.ConcernSeverity) string {
+	if !severity.Valid() {
+		return "unknown"
 	}
+	return string(severity)
 }
 
 // currentRoundReviewVerdicts returns the verdicts for stageType that
@@ -1014,8 +928,11 @@ func currentRoundReviewVerdicts(stageType string, entries []*audit.Entry) []anch
 			continue
 		}
 		if e.Category == reviewedCat {
-			v := decodeAnchorVerdict(e.Payload)
-			v.role = reviewerRole(stageType, reviewerPersonaOf(e.Payload))
+			review, ok := decodeAnchorVerdict(stageType, e.Payload)
+			if !ok {
+				continue
+			}
+			v := review.summary
 			v.sequence = e.Sequence
 			out = append(out, v)
 			continue
@@ -1034,45 +951,61 @@ func currentRoundReviewVerdicts(stageType string, entries []*audit.Entry) []anch
 	return out
 }
 
-func decodeAnchorVerdict(payload []byte) anchorReviewVerdict {
-	var p struct {
-		ReviewerModel string `json:"reviewer_model"`
-		Verdict       string `json:"verdict"`
-		FreeForm      string `json:"free_form"`
-		Concerns      []struct {
-			Severity    string `json:"severity"`
-			Category    string `json:"category"`
-			Note        string `json:"note"`
-			NewEvidence string `json:"new_evidence"`
-		} `json:"concerns"`
-	}
-	v := anchorReviewVerdict{}
-	if len(payload) == 0 {
-		return v
-	}
+type decodedReview struct {
+	summary     anchorReviewVerdict
+	hasVerdict  bool
+	resolutions []planreview.ConcernResolution
+}
+
+// Decode a fresh pointer so JSON null is distinct from a verdictless object.
+// A type error may leave even a valid-looking verdict partially decoded.
+func decodeReviewPayload[T any](payload []byte) *T {
+	var p *T
 	if err := json.Unmarshal(payload, &p); err != nil {
-		return v
+		return nil
 	}
-	v.reviewerModel = p.ReviewerModel
-	v.verdict = p.Verdict
-	if v.verdict == "" {
-		v.verdict = "?"
+	return p
+}
+
+// Only the advisory PR review requires a nonempty recorded verdict.
+func decodeAnchorVerdict(stageType string, payload []byte) (decodedReview, bool) {
+	var persona, model string
+	var verdict planreview.Verdict
+	var concerns []planreview.Concern
+	var review decodedReview
+	if stageType == "plan" {
+		p := decodeReviewPayload[planreview.PlanReviewedPayload](payload)
+		if p == nil {
+			return decodedReview{}, false
+		}
+		persona, model, verdict, concerns = p.Persona, p.ReviewerModel, p.Verdict, p.Concerns
+	} else {
+		p := decodeReviewPayload[planreview.ImplementReviewedPayload](payload)
+		if p == nil {
+			return decodedReview{}, false
+		}
+		persona, model, verdict, concerns = p.Persona, p.ReviewerModel, p.Verdict, p.Concerns
+		review.resolutions = p.ConcernResolutions
 	}
-	v.freeForm = p.FreeForm
-	for _, c := range p.Concerns {
-		v.concerns = append(v.concerns, anchorReviewConcern{
-			severity: c.Severity, category: c.Category, note: c.Note, evidence: c.NewEvidence,
-		})
+	review.hasVerdict = verdict != ""
+	if !verdict.Valid() {
+		verdict = "unknown"
 	}
-	return v
+	counts := make(map[string]int)
+	for _, c := range concerns {
+		counts[publicSeverity(c.Severity)]++
+	}
+	review.summary = anchorReviewVerdict{
+		role: reviewerRole(stageType, persona), reviewerModel: model, verdict: string(verdict), counts: counts,
+	}
+	return review, true
 }
 
 // decodeAnchorTerminalRow renders a persona's *_review_skipped (failed=false)
 // or *_review_failed (failed=true) row as a summary-only verdict: "skipped
 // (<reason>)" or "failed" / "failed (timeout)". A skip reason renders only when
 // it is a machine slug; a failure's reason is unbounded error prose and never
-// renders. The row carries no concerns and no free_form, so it opens no
-// <details>.
+// renders.
 func decodeAnchorTerminalRow(failed bool, payload []byte) anchorReviewVerdict {
 	var p struct {
 		Reason        string `json:"reason"`

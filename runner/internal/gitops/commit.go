@@ -234,6 +234,11 @@ func (*BuildRequiredDriftError) Unwrap() error { return ErrCommittedTestsFailed 
 // ErrCommitWouldNotCompile / ErrCommittedTestsFailed.
 var ErrPushedTreeNotVerified = errors.New("gitops: pushed tree was not verified by the committed-tree gates")
 
+// ErrPushNotCleared is returned by a VerifyCommit hook when the backend did not
+// clear a fix-up's push. The commit exists locally, origin stays untouched, and
+// no resume checkpoint is armed for it.
+var ErrPushNotCleared = errors.New("gitops: fix-up push not cleared by the backend")
+
 // ErrPushFailed is the PUSH-TRANSPORT sentinel (E45.86 / #3621): the
 // gate-verified commit exists LOCALLY and every pre-push step succeeded — the
 // stage, the commit, the VerifyCommit hook, the lease observation — and only
@@ -2828,14 +2833,24 @@ const pushDestinationRedaction = "<redacted>"
 // the colon before the `@` reads as a scheme separator — and clearing Userinfo
 // on that parse is a no-op, so a scheme-only test returns the credential
 // verbatim. Requiring `://` routes that shape to the scp branch instead.
+//
+// A password may itself hold '@' or '/', which moves where the host seems to
+// begin: `user:p@ss@host:org/repo` and `https://user:12/ss@host/org/repo` (the
+// latter parses, with NO Userinfo). So userinfo ends at the LAST '@'; a URL with
+// an '@', plain or escaped, anywhere after its userinfo is not shown at all; and
+// a query and a fragment are dropped.
 func redactURLUserinfo(raw string) string {
 	if strings.Contains(raw, "://") {
 		if u, err := url.Parse(raw); err == nil && u.Scheme != "" {
-			u.User = nil
-			return u.String()
+			tail := strings.ToLower(u.Host + u.Path + u.RawQuery + u.Fragment)
+			if !strings.Contains(tail, "@") && !strings.Contains(tail, "%40") && u.Opaque == "" {
+				u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
+				return u.String()
+			}
 		}
+		return pushDestinationRedaction
 	}
-	if at := strings.IndexByte(raw, '@'); at > 0 {
+	if at := strings.LastIndexByte(raw, '@'); at > 0 {
 		rest := raw[at+1:]
 		// An scp-like remote is `[user@]host:path` — the colon must follow the
 		// host, and the host itself carries no slash.

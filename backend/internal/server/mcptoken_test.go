@@ -29,6 +29,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcptoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
@@ -63,6 +64,13 @@ func (f *fakeMCPTokenRepo) Issue(_ context.Context, p mcptoken.IssueParams) (*mc
 	f.issueCalls++
 	if f.issueErr != nil {
 		return nil, f.issueErr
+	}
+	// No issuing path may grant read:audit to a run-bound token: GET
+	// /v0/audit closes run-less entries to a caller lacking it, and that is
+	// what keeps them from a run's agent. Refusing here covers every path a
+	// test issues through, the self-retry and plan-defect grants included.
+	if slices.Contains(p.Scopes, scopeGateViewRead) {
+		return nil, fmt.Errorf("run-bound token issued with %s: %v", scopeGateViewRead, p.Scopes)
 	}
 	if p.Binding != nil {
 		pin := *p.Binding
@@ -582,6 +590,23 @@ func TestHandleIssueMCPToken_WriteMessagesGrantTable(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("%s-stage token carries write:messages = %v, want %v", tc.typ, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHandleIssueMCPToken_NeverGrantsReadAudit: a run-bound token, as
+// issued for each stage type, does not clear the read:audit tier (the other
+// issuing paths are covered by the refusal in fakeMCPTokenRepo.Issue). GET
+// /v0/audit relies on it: run-less entries are closed to a caller lacking
+// read:audit, and that is what keeps them from a run's agent.
+func TestHandleIssueMCPToken_NeverGrantsReadAudit(t *testing.T) {
+	for _, typ := range []run.StageType{run.StageTypePlan, run.StageTypeReview, run.StageTypeImplement, run.StageTypeDeploy, run.StageTypeAcceptance} {
+		t.Run(string(typ), func(t *testing.T) {
+			s, sf, mt, _, runRow, _ := scopeAmendmentTokenServer(t, typ)
+			id := Identity{Subject: "mcp:run:" + runRow.ID.String(), TokenID: "t", Scopes: issuedScopes(t, s, sf, mt, runRow)}
+			if hasAuditReadScope(id) {
+				t.Errorf("%s-stage token scopes %v clear read:audit", typ, id.Scopes)
 			}
 		})
 	}
@@ -1241,7 +1266,38 @@ func newMintDatabase(t *testing.T, pool *pgxpool.Pool, owner string) *mintDataba
 	if err != nil || len(d.key) != ed25519.PrivateKeySize || d.counts(t) != (mintCounts{keys: 1}) {
 		t.Fatal("signing-key bootstrap failed")
 	}
+	d.checkKeyAudit(t, issued)
 	return d
+}
+
+// checkKeyAudit checks that the signing_key_issued row names the caller that
+// asked: the account's operator, or nobody.
+func (d *mintDatabase) checkKeyAudit(t *testing.T, issued signingKeyResponse) {
+	t.Helper()
+	kind, subject := identity.CredentialUnknown, "anonymous"
+	if d.owner != "" {
+		tok, err := d.api.Authenticate(t.Context(), d.owner)
+		if err != nil {
+			t.Fatal("authenticate the operator")
+		}
+		kind, subject = identity.CredentialStatic, tok.Subject
+	}
+	rows, err := d.events.ListForRunByCategory(t.Context(), d.row.ID, CategorySigningKeyIssued)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("signing-key audit rows = %d, err = %v, want 1", len(rows), err)
+	}
+	var row map[string]any
+	if err := json.Unmarshal(rows[0].Payload, &row); err != nil {
+		t.Fatal(err)
+	}
+	for field, want := range map[string]string{
+		"auth_method": "local_unverified", "caller_kind": kind, "caller_subject": subject,
+		"remote_addr": devLoopbackPeer, "public_key_sha256": publicKeyFingerprint(t, issued.PublicKey),
+	} {
+		if row[field] != want {
+			t.Errorf("signing-key audit %s = %v, want %q", field, row[field], want)
+		}
+	}
 }
 
 func (d *mintDatabase) operator(t *testing.T, acct string) string {
@@ -1256,6 +1312,7 @@ func (d *mintDatabase) operator(t *testing.T, acct string) string {
 func (d *mintDatabase) postKey(t *testing.T, bearer string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/v0/runs/"+d.row.ID.String()+"/signing-key", strings.NewReader("{}"))
+	r.RemoteAddr, r.Host = devLoopbackPeer, "localhost:8080"
 	if bearer != "" {
 		r.Header.Set("Authorization", "Bearer "+bearer)
 	}

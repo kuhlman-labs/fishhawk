@@ -761,8 +761,16 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		client = newUploadClient(cfg.backendURL)
 		key, fetchErr := issueSigningKey(ctx, client, cfg, logSink)
 		if fetchErr != nil {
-			_, _ = fmt.Fprintln(logSink,
-				`{"event":"runner_failed","reason":"issue_key","detail":"signing key unavailable"}`)
+			// The response text stays out of the log; only our own fixed
+			// diagnostic is printed.
+			detail := "signing key unavailable"
+			for _, known := range []error{upload.ErrSigningKeyLocalOnly, upload.ErrSigningKeyOIDCRequired} {
+				if errors.Is(fetchErr, known) {
+					detail = known.Error()
+				}
+			}
+			_, _ = fmt.Fprintf(logSink,
+				`{"event":"runner_failed","reason":"issue_key","detail":%q}`+"\n", detail)
 			return exitFailure
 		}
 		issuedKey = key
@@ -3802,18 +3810,32 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// downstream consumers that want the redacted variant can
 		// follow the second audit entry.
 		// traceStageState / traceFailureKind are what the trace 202 reported
-		// about the stage (#5535): from the first variant that reports failed,
-		// otherwise from the last variant that reports a state. An absent
-		// stage_state (an older backend, or writeTraceAccepted's best-effort
-		// GetStage miss) reports nothing, so it never clears an earlier answer.
+		// about the stage (#5535): from a variant that reports trace_rejected,
+		// else from the first that reports failed, otherwise from the last
+		// variant that reports a state. An absent stage_state (an older backend,
+		// or writeTraceAccepted's best-effort GetStage miss) reports
+		// nothing, so it never clears an earlier answer.
 		var traceStageState, traceFailureKind string
+		// fixupNotCleared says why a fix-up must not be pushed. Its push lands on
+		// a branch that is already under review, so only a known good answer to
+		// every upload lets it through: the stage is running, held for the push.
+		fixupNotCleared := ""
 		for _, v := range []traceVariant{
 			{name: "raw", bytes: rawBundle},
 			{name: "redacted", bytes: redactedBundle},
 		} {
 			shipRes, err := uploadTrace(ctx, cfg, v.name, v.bytes, logSink, client, issuedKey)
-			if err == nil && shipRes != nil && shipRes.StageState != "" && traceStageState != traceStageStateFailed {
+			if err == nil && shipRes != nil && shipRes.StageState != "" &&
+				(traceStageState != traceStageStateFailed || shipRes.StageFailureKind == traceFailureKindRejected) {
 				traceStageState, traceFailureKind = shipRes.StageState, shipRes.StageFailureKind
+			}
+			if err == nil && shipRes != nil {
+				switch {
+				case shipRes.StageFailureKind == traceFailureKindRejected:
+					fixupNotCleared = "the backend refused this fix-up's trace (" + traceFailureKindRejected + ")"
+				case shipRes.StageState != traceStageStateRunning && fixupNotCleared == "":
+					fixupNotCleared = fmt.Sprintf("the backend answered this fix-up's %s trace upload with stage state %q instead of running", v.name, shipRes.StageState)
+				}
 			}
 			if err != nil {
 				// The pass's own failure, before the upload's C is stamped over
@@ -3921,8 +3943,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 		// is a no-op on a stage that is no longer running. A positive list, and
 		// only for an OK pass: implement_review_rejected still pushes (#877's
 		// close needs the PR), an absent kind keeps today's push, and a failed
-		// committed gate (res.OK false) keeps its #4190 report below.
-		if res.OK && pushGated && traceStageState == traceStageStateFailed && traceFailureKind == traceFailureKindRejected {
+		// committed gate (res.OK false) keeps its #4190 report below. A fix-up is
+		// stopped later, between its commit and the push (pushNotCleared): a pass
+		// that changed nothing must still report fixup_no_changes.
+		if res.OK && pushGated && !willPushFixup && traceStageState == traceStageStateFailed && traceFailureKind == traceFailureKindRejected {
 			pinRef := ""
 			if preTracePinned {
 				pinRef = preTracePin.ref
@@ -4195,6 +4219,9 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 			// standalone no-changes arm can report a held stage instead of
 			// returning nil over it.
 			prCheckpoint.traceHeldForPush = heldForPush
+			if willPushFixup {
+				prCheckpoint.pushNotCleared = fixupNotCleared
+			}
 			// Preserve the one-shot child snapshot through commit and report.
 			if cfg.handoff == nil {
 				cfg.handoff = &agentHandoff{}
@@ -4387,7 +4414,10 @@ func run(args []string, logSink io.Writer) (exitCode int) {
 				// failPullRequestStage → maybeRecoverFixupFailure (#788) then
 				// restores the run to its pre-fix-up review gate. Best-effort —
 				// the failure exit stands regardless of whether the report lands.
-				if willOpenPR || willPushChild || willPushFixup {
+				// Not for a refused fix-up: the backend has recorded that failure
+				// and put the stage back at its gate.
+				refusedFixup := willPushFixup && traceFailureKind == traceFailureKindRejected
+				if (willOpenPR || willPushChild || willPushFixup) && !refusedFixup {
 					// Best-effort here: this path already returns exitFailure, so the
 					// detached reaper backstop engages regardless of whether the report
 					// landed. The report error is logged inside reportPullRequestFailure.
@@ -11354,6 +11384,10 @@ type pushCheckpoint struct {
 	// assignment that drops it changes nothing.
 	traceHeldForPush bool
 
+	// pushNotCleared is a caller-set INPUT too: when set, a fix-up's commit is
+	// made but not pushed (gitops.ErrPushNotCleared), and this says why.
+	pushNotCleared string
+
 	// prTitle and prBody are the agent-authored pull-request text this pass
 	// resolved (#2570), carried so the failure report persists it and the RESUME
 	// opens a real pull request instead of the
@@ -11590,6 +11624,10 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 	// Captured here because the post-push arm below assigns the whole struct.
 	supportsPushResume := checkpoint != nil && checkpoint.backendSupportsPushResume
 	traceHeldForPush := checkpoint != nil && checkpoint.traceHeldForPush
+	pushNotCleared := ""
+	if checkpoint != nil {
+		pushNotCleared = checkpoint.pushNotCleared
+	}
 	// #5825: the deciding verify's patch-coverage attestation, copied so the
 	// #969 rebind below can reset it. Shipped only to a backend that
 	// advertised supports_patch_coverage_outcome.
@@ -11899,6 +11937,10 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 	// SIBLING slice), and a fix-up pass is byte-for-byte unchanged.
 	parkOnBuildRequiredDrift := isDecomposed && !isFixup
 	verifyCommit := func(ctx context.Context, headSHA string, drift []string) error {
+		// First, so that no later gate or park can let the commit through.
+		if pushNotCleared != "" {
+			return fmt.Errorf("%w: %s", gitops.ErrPushNotCleared, pushNotCleared)
+		}
 		// Scope-completeness park deferral (#1231, generalized to a second
 		// shortfall class by #2501). The missing-declared-scope-file gate AND the
 		// binding-assertion gate are both checked at their usual positions below
@@ -12732,6 +12774,13 @@ func openPRAndShipArtifact(ctx context.Context, cfg config, logSink io.Writer, c
 			// left its work stranded. Fail CLOSED (category C, retryable) when
 			// the pre-push snapshot was unavailable — without a baseline the
 			// runner cannot prove the work landed.
+			// A commit the agent made itself is work too: a pass that may not be
+			// pushed keeps it instead of reporting no changes.
+			if pushNotCleared != "" {
+				if clause := pinStrandedFixupCommit(ctx, cfg, logSink, repoDir, cfg.fixupCheckoutTipSHA); clause != "" {
+					return fmt.Errorf("%w: %s%s", gitops.ErrPushNotCleared, pushNotCleared, clause)
+				}
+			}
 			if fixupSnapshotErr != nil {
 				return fmt.Errorf("%w: fix-up pre-push snapshot unavailable, cannot prove work landed: %v",
 					gitops.ErrVerifyInfraFailure, fixupSnapshotErr)

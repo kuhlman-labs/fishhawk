@@ -58,7 +58,7 @@ func newDevServer(t *testing.T, applier DevFixtureApplier) *Server {
 func devRequest(t *testing.T, s *Server, method, path string, body []byte, remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, bytes.NewReader(body))
-	req.RemoteAddr = remoteAddr
+	req.RemoteAddr, req.Host = remoteAddr, "localhost:8080"
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

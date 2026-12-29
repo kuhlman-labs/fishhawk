@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/stagecheck"
 )
 
@@ -32,9 +33,23 @@ func makeCheckRunPayload(action, checkName, headSHA, status string, conclusion *
 				return out
 			}(),
 		},
+		"repository":   map[string]any{"full_name": "x/y"},
+		"installation": map[string]any{"id": 77},
 	}
 	b, _ := json.Marshal(body)
 	return b
+}
+
+// TestIngestCheckRun_MatchesByRepositoryAndInstallation pins the key the
+// ingester hands the store; the store's own tests pin what each part excludes.
+func TestIngestCheckRun_MatchesByRepositoryAndInstallation(t *testing.T) {
+	scs := newStageCheckRepoFake()
+	s := New(Config{Addr: "127.0.0.1:0", StageCheckRepo: scs})
+	s.ingestCheckRun(context.Background(), makeCheckRunPayload("completed", "ci_pass", "abc123", "completed", ptrStr("success"), []int{42}, 999))
+	want := stagecheck.GitHubCheckRunMatch{Repo: "x/y", Scope: forge.FromGitHubInstallationID(77), PRNumber: 42, HeadSHA: "abc123", CheckName: "ci_pass"}
+	if len(scs.matchCalls) != 1 || scs.matchCalls[0] != want {
+		t.Errorf("match calls = %+v, want [%+v]", scs.matchCalls, want)
+	}
 }
 
 func TestIngestCheckRun_AppendsRowForEveryMatchingStage(t *testing.T) {

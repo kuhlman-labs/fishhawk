@@ -542,7 +542,7 @@ unchanged.
 - An existing spec is reported `skipped-existing` and init exits 0 (the #3718 relaxation, so a re-run is uniformly
   idempotent); `--force` regenerates the spec only (`writeInitSpec`).
 - `resolveForgeTarget` derives the work-management provider from `gitRemoteOriginURL`: `parseGitHubRemote` →
-  `github_projects` + owner; `parseGitLabRemote` (a host containing `gitlab`) or `--gitlab-project` → `gitlab`; an
+  `github_projects` + owner; `parseGitLabRemote` (a host containing `gitlab`, in an origin that parses cleanly) or `--gitlab-project` → `gitlab`; an
   absent/unrecognised origin degrades to `github_projects` with a fill-me-in owner and prints a `forge:` line saying so.
 - `scaffold.EnsureFiles` (E74.3, `cli/internal/scaffold`) writes `.fishhawk/charter.md` (skeleton),
   `.fishhawk/operator.yaml` and `.fishhawk/work-management.yaml` only when absent (`O_EXCL`), one
@@ -561,7 +561,7 @@ unchanged.
   inspected. Every interpolated word goes through `shellQuote`, so a root or backend URL holding a space or a shell
   metacharacter is printed as ONE literal argument rather than split or executed when the line is pasted.
 - The printed checklist is local-path first (`fishhawkd`, token, App install on GitHub targets, `fishhawk run start
-  --runner-kind local` + `fishhawk runner start`) with GitHub Actions as the labelled alternative; the App-install URL
+  --runner-kind local` + `fishhawk runner start`) with GitHub Actions as the labelled alternative, marked not usable yet; the App-install URL
   (`https://github.com/apps/fishhawk/installations/new`) is the same URL `doctor_onboarding.go` emits.
 - Closes by calling `runDoctor` with the equivalent flags (soft — a doctor failure is reported but does not fail
   `init`, because the scaffold succeeded).

@@ -257,6 +257,15 @@ type reviewMergeMeta struct {
 // state-machine transition reject logs without rolling back the audit;
 // a sweep failure logs and never unwinds the merge resolution.
 func (s *Server) resolveReviewStageOnMerge(ctx context.Context, target *run.Run, merged bool, meta reviewMergeMeta) {
+	if s.foreignPullRequestLink(ctx, target, meta.prURL) {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"pull_request closed: the link does not name the run's repository on its forge; run not settled. After a repository rename, cancel this run and start a new one under the current name",
+			slog.String("run_id", target.ID.String()),
+			slog.String("repo", target.Repo),
+			slog.String("pr_url", meta.prURL))
+		return
+	}
+
 	// The STRICT lookup (#4132 approval condition C1): a stage-list read
 	// failure must stay distinguishable from "the run has no review stage",
 	// because the merged arm below would otherwise take the no-review-stage

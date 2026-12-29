@@ -23,17 +23,13 @@ func anchorRun() *run.Run {
 	}
 }
 
-func reviewedEntry(t *testing.T, seq int64, stageType, model, verdict string, concerns []anchorReviewConcern, freeForm string) *audit.Entry {
+func reviewedEntry(t *testing.T, seq int64, stageType, model, verdict string, concerns []planreview.Concern, freeForm string) *audit.Entry {
 	t.Helper()
-	cs := make([]map[string]string, 0, len(concerns))
-	for _, c := range concerns {
-		cs = append(cs, map[string]string{"severity": c.severity, "category": c.category, "note": c.note})
-	}
 	payload, _ := json.Marshal(map[string]any{
 		"reviewer_model": model,
 		"verdict":        verdict,
 		"free_form":      freeForm,
-		"concerns":       cs,
+		"concerns":       concerns,
 	})
 	return &audit.Entry{Sequence: seq, Category: stageType + "_reviewed", Payload: payload, Timestamp: time.Unix(seq, 0).UTC()}
 }
@@ -391,7 +387,7 @@ func TestRenderAnchorBody_ReviewVerdictsInline(t *testing.T) {
 		startedEntry(10, "plan"),
 		reviewedEntry(t, 11, "plan", "claude-opus-4-8", "approve", nil, ""),
 		reviewedEntry(t, 12, "plan", "gpt-5.5", "reject",
-			[]anchorReviewConcern{{severity: "high", category: "correctness", note: "boom"}}, "see the note"),
+			[]planreview.Concern{{Severity: "high", Category: "correctness", Note: "boom"}}, "see the note"),
 	}
 	body := RenderAnchorBody(AnchorInput{
 		Run:         anchorRun(),
@@ -406,14 +402,14 @@ func TestRenderAnchorBody_ReviewVerdictsInline(t *testing.T) {
 	if !strings.Contains(body, "Plan Reviewer (gpt-5.5): reject (1 high)") {
 		t.Errorf("codex verdict with severity-tagged concern count missing: %q", body)
 	}
-	if !strings.Contains(body, "see the note") {
-		t.Errorf("free_form should be in the expandable details: %q", body)
+	if strings.Contains(body, "see the note") || strings.Contains(body, "boom") || strings.Contains(body, "correctness") {
+		t.Errorf("private review text in anchor: %q", body)
 	}
 }
 
 // TestRenderAnchorBody_PersonaRoleNamed pins the anchor review section's role
-// attribution (E89.33 / #4669): each reviewer's summary token and its
-// <details><summary> name the role ahead of the model — the stage's standard
+// attribution (E89.33 / #4669): each reviewer's summary token names
+// the role ahead of the model — the stage's standard
 // role for a standard reviewer, the persona's role for a persona — and a
 // verdict recorded before #3753 (no persona key at all) reads as the standard
 // role.
@@ -438,8 +434,8 @@ func TestRenderAnchorBody_PersonaRoleNamed(t *testing.T) {
 		if !strings.Contains(body, "**Plan review** — Plan Reviewer (m1): approve · Architect Reviewer (m2): reject (1 high)\n") {
 			t.Errorf("plan summary line must name both roles ahead of the models:\n%s", body)
 		}
-		if !strings.Contains(body, "<details><summary>Architect Reviewer (m2): reject (1 high)</summary>") {
-			t.Errorf("persona <details> summary must name the persona role:\n%s", body)
+		if strings.Contains(body, "<details><summary>Architect Reviewer (m2): reject (1 high)</summary>") {
+			t.Errorf("unexpected persona details:\n%s", body)
 		}
 	})
 
@@ -452,8 +448,8 @@ func TestRenderAnchorBody_PersonaRoleNamed(t *testing.T) {
 		if !strings.Contains(body, "**Implement review** — PR Reviewer (m1): reject (1 high) · Security Reviewer (m2): approve\n") {
 			t.Errorf("implement summary line must name both roles ahead of the models:\n%s", body)
 		}
-		if !strings.Contains(body, "<details><summary>PR Reviewer (m1): reject (1 high)</summary>") {
-			t.Errorf("standard <details> summary must name the PR Reviewer role:\n%s", body)
+		if strings.Contains(body, "<details><summary>PR Reviewer (m1): reject (1 high)</summary>") {
+			t.Errorf("unexpected standard reviewer details:\n%s", body)
 		}
 	})
 
@@ -588,10 +584,10 @@ func TestRenderAnchorBody_PerReviewerBlocks(t *testing.T) {
 // the latest *_review_started) must NOT read as the current round.
 func TestRenderAnchorBody_StaleVerdictExcluded(t *testing.T) {
 	entries := []*audit.Entry{
-		// Round 1: opus rejected.
+		// Round 1: a different model rejected.
 		startedEntry(5, "implement"),
-		reviewedEntry(t, 6, "implement", "claude-opus-4-8", "reject",
-			[]anchorReviewConcern{{severity: "high", category: "correctness", note: "round-1 problem"}}, "stale free-form"),
+		reviewedEntry(t, 6, "implement", "stale-model", "reject",
+			[]planreview.Concern{{Severity: "high", Category: "correctness", Note: "round-1 problem"}}, "stale free-form"),
 		// A fixup re-opened the stage; round 2 dispatched anew.
 		startedEntry(20, "implement"),
 		reviewedEntry(t, 21, "implement", "claude-opus-4-8", "approve", nil, "now good"),
@@ -611,7 +607,7 @@ func TestRenderAnchorBody_StaleVerdictExcluded(t *testing.T) {
 		ExternalURL: "https://app.example",
 		Now:         time.Now(),
 	})
-	if strings.Contains(body, "round-1 problem") || strings.Contains(body, "stale free-form") {
+	if strings.Contains(body, "stale-model") || strings.Contains(body, "round-1 problem") || strings.Contains(body, "stale free-form") {
 		t.Errorf("stale round-1 verdict leaked into the anchor: %q", body)
 	}
 	if !strings.Contains(body, "PR Reviewer (claude-opus-4-8): approve") {
@@ -711,8 +707,8 @@ func TestRenderAnchorBody_TimelineCuration(t *testing.T) {
 				"`alice` approved the plan",
 				"Fix-up pushed (2 files changed)",
 				"Fix-up pushed (5 files changed)",
-				"Concern waived (high correctness): acceptable in this slice",
-				"Concern deferred to #1790: tracked as follow-up",
+				"Concern waived (high) · ",
+				"Concern deferred to #1790 · ",
 				"Scope amendment approved: coupled test sibling",
 				"merged the PR",
 			},
@@ -761,8 +757,8 @@ func TestRenderAnchorBody_TimelineCuration(t *testing.T) {
 				activityEntry(3, "scope_amendment_decided", map[string]any{"decision": "deny", "reason": "belongs elsewhere"}),
 			},
 			wantContain: []string{
-				"Concern waived (medium style): cosmetic only",
-				"Concern deferred to #42: separate PR",
+				"Concern waived (medium) · ",
+				"Concern deferred to #42 · ",
 				"Scope amendment rejected: belongs elsewhere",
 			},
 			wantRows: 3,
@@ -921,13 +917,22 @@ func TestRenderAnchorBody_GateDecisionTimeline(t *testing.T) {
 				startedEntry(10, "plan"),
 				reviewedEntry(t, 11, "plan", "claude-opus-4-8", "approve", nil, ""),
 				reviewedEntry(t, 12, "plan", "gpt-5.5", "reject",
-					[]anchorReviewConcern{{severity: "high", category: "correctness", note: "boom"}}, "see note"),
+					[]planreview.Concern{{Severity: "high", Category: "correctness", Note: "boom"}}, "see note"),
 				approvalEntry(t, 13, "alice", "approve", ""),
 			},
 			wantContain: []string{"`alice` approved the plan (over 1 advisory reject)"},
 			wantAbsent:  []string{"Approval conditions", "over 2 advisory", "@alice"},
 		},
 		{
+			name: "wrong-typed concerns still count as one advisory reject",
+			entries: []*audit.Entry{
+				startedEntry(10, "plan"),
+				{Sequence: 11, Category: "plan_reviewed", Payload: json.RawMessage(`{"reviewer_model":"m-alert","verdict":"reject","concerns":"PRIVATE_BAD_CONCERNS"}`)},
+				approvalEntry(t, 12, "alice", "approve", ""),
+			},
+			wantContain: []string{"`alice` approved the plan (over 1 advisory reject)"},
+			wantAbsent:  []string{"**Plan review**", "m-alert", "PRIVATE"},
+		}, {
 			name: "clean approve",
 			entries: []*audit.Entry{
 				approvalEntry(t, 5, "alice", "approve", ""),
@@ -1254,82 +1259,26 @@ func TestAssembleAnchor_LadderOrder(t *testing.T) {
 	}
 }
 
-// evidencedReviewedEntry builds a *_reviewed audit entry whose concerns carry
-// the reviewer's new_evidence (#1913) on the wire. reviewedEntry above emits
-// only severity/category/note, so a local builder is used rather than widening
-// that shared helper's signature.
-func evidencedReviewedEntry(t *testing.T, seq int64, stageType string, concerns []anchorReviewConcern) *audit.Entry {
-	t.Helper()
-	cs := make([]map[string]string, 0, len(concerns))
-	for _, c := range concerns {
-		cs = append(cs, map[string]string{
-			"severity": c.severity, "category": c.category, "note": c.note, "new_evidence": c.evidence,
-		})
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"reviewer_model": "gpt-5.6-sol",
-		"verdict":        "reject",
-		"concerns":       cs,
-	})
-	return &audit.Entry{Sequence: seq, Category: stageType + "_reviewed", Payload: payload, Timestamp: time.Unix(seq, 0).UTC()}
-}
-
-func evidenceAnchorBody(t *testing.T, concerns []anchorReviewConcern) string {
+func evidenceAnchorBody(t *testing.T, concerns []planreview.Concern) string {
 	t.Helper()
 	return RenderAnchorBody(AnchorInput{
 		Run:    anchorRun(),
 		Stages: []*run.Stage{{Type: run.StageTypePlan, State: run.StageStateAwaitingApproval}},
 		Audit: []*audit.Entry{
 			startedEntry(10, "plan"),
-			evidencedReviewedEntry(t, 11, "plan", concerns),
+			reviewedEntry(t, 11, "plan", "gpt-5.6-sol", "reject", concerns, ""),
 		},
 		ExternalURL: "https://app.example",
 		Now:         time.Now(),
 	})
 }
 
-// TestRenderAnchorBody_ConcernEvidenceSubLine is the issue-anchor leg of #2353:
-// the sticky issue comment's per-reviewer verdict block rendered `note` alone,
-// so the same well-evidenced rejection read as contentless there too.
-func TestRenderAnchorBody_ConcernEvidenceSubLine(t *testing.T) {
-	const evidence = "backend/internal/issuecomment/anchor_template.go:500 formats severity/category/note and nothing else"
-	body := evidenceAnchorBody(t, []anchorReviewConcern{
-		{severity: "high", category: "correctness", note: "boom", evidence: evidence},
-	})
-	if !strings.Contains(body, "- **high** (correctness): boom\n  - evidence: "+evidence+"\n") {
-		t.Errorf("anchor missing the indented evidence sub-line under the concern:\n%s", body)
-	}
-}
-
-// TestRenderAnchorBody_OmitsBlankConcernEvidence pins the suppression: a
-// concern with no evidence (or whitespace-only evidence) must render NOTHING —
-// never a dangling "evidence:" label, which reads as "the reviewer supplied no
-// evidence" when the truth is that this concern never had any.
-func TestRenderAnchorBody_OmitsBlankConcernEvidence(t *testing.T) {
-	for name, evidence := range map[string]string{"empty": "", "whitespace_only": "  \n\t "} {
-		t.Run(name, func(t *testing.T) {
-			body := evidenceAnchorBody(t, []anchorReviewConcern{
-				{severity: "high", category: "correctness", note: "boom", evidence: evidence},
-			})
-			if !strings.Contains(body, "- **high** (correctness): boom") {
-				t.Fatalf("concern line missing entirely:\n%s", body)
-			}
-			if strings.Contains(body, "evidence:") {
-				t.Errorf("blank evidence rendered a labelled line:\n%s", body)
-			}
-		})
-	}
-}
-
-// TestRenderAnchorBody_ConcernEvidenceCollapsesNewlines pins the one shaping
-// rule: multi-line evidence is whitespace-collapsed so it stays inside the
-// markdown list item instead of breaking out of it. Nothing is truncated.
-func TestRenderAnchorBody_ConcernEvidenceCollapsesNewlines(t *testing.T) {
-	body := evidenceAnchorBody(t, []anchorReviewConcern{
-		{severity: "high", category: "correctness", note: "boom", evidence: "line one\nline two\n\nline three"},
-	})
-	if !strings.Contains(body, "  - evidence: line one line two line three\n") {
-		t.Errorf("multi-line evidence not collapsed onto one list line:\n%s", body)
+func TestRenderAnchorBody_ConcernEvidencePrivate(t *testing.T) {
+	for _, evidence := range []string{"", " \t\n", "PRIVATE_evidence", "PRIVATE_first\nPRIVATE_second"} {
+		body := evidenceAnchorBody(t, []planreview.Concern{{Severity: "high", Category: "PRIVATE_category", Note: "PRIVATE_note", NewEvidence: evidence}})
+		if !strings.Contains(body, "**Plan review** — Plan Reviewer (gpt-5.6-sol): reject (1 high)\n") || strings.Contains(body, "PRIVATE") || strings.Contains(body, "evidence:") || strings.Contains(body, "<details><summary>Plan Reviewer") {
+			t.Errorf("expected counts only for evidence %q:\n%s", evidence, body)
+		}
 	}
 }
 
@@ -1769,5 +1718,107 @@ func TestRenderCurrentPlan_PartialDelivery_FullIsByteIdentical(t *testing.T) {
 	superseded.RemainingScope = "left for later"
 	if got := renderSupersededPlans([]AnchorPlanView{superseded}); got != wantSuperseded {
 		t.Errorf("superseded plan render changed by a partial declaration:\n got: %q\nwant: %q", got, wantSuperseded)
+	}
+}
+
+// Compare complete lines so extra tokens, even empty ones, fail the check.
+func assertStickyReviewLines(t *testing.T, stage string, entries []*audit.Entry, want string) {
+	t.Helper()
+	r := anchorRun()
+	bodies := []string{RenderAnchorBody(AnchorInput{Run: r, Stages: []*run.Stage{{Type: run.StageType(stage)}}, Audit: entries})}
+	if stage == "implement" {
+		bodies = append(bodies, RenderPRStatusBody(PRStatusInput{Run: r, Audit: entries}))
+	}
+	for _, body := range bodies {
+		var lines []string
+		for line := range strings.SplitSeq(body, "\n") {
+			if strings.Contains(line, " review**") {
+				lines = append(lines, line)
+			}
+		}
+		if strings.Join(lines, "\n") != want || strings.Contains(body, "m-partial") || strings.Contains(body, "PRIVATE") || strings.Contains(body, "<summary>Security Reviewer") {
+			t.Errorf("want review %q, got %q in:\n%s", want, lines, body)
+		}
+	}
+}
+
+func TestPublicReviewClosedSets(t *testing.T) {
+	const mixed = `[{"severity":"low"},{"severity":"PRIVATE_A"},{"severity":"medium"},{"severity":"high"},{"severity":"PRIVATE_B"},{"severity":"PRIVATE_A"},{"severity":"HIGH"},{},{"severity":null},{"severity":""},{"severity":"medium"}]`
+	const counts = " (1 high · 2 medium · 1 low · 7 unknown)"
+	for _, tc := range []struct{ verdict, concerns, want, suffix string }{
+		{"approve", "[]", "approve", ""},
+		{"approve_with_concerns", mixed, "approve_with_concerns", counts},
+		{"reject", mixed, "reject", counts},
+		{"PRIVATE_VERDICT", `[{"severity":"low"}]`, "unknown", " (1 low)"},
+		{"Approve", "[]", "unknown", ""},
+	} {
+		t.Run(tc.verdict, func(t *testing.T) {
+			wire := `{"persona":"security","reviewer_model":"m0","verdict":"` + tc.verdict + `","concerns":` + tc.concerns + `}`
+			for stage, label := range map[string]string{"plan": "Plan", "implement": "Implement"} {
+				e := &audit.Entry{Category: stage + "_reviewed", Sequence: 1, Payload: json.RawMessage(wire)}
+				assertStickyReviewLines(t, stage, []*audit.Entry{e}, "**"+label+" review** — Security Reviewer (m0): "+tc.want+tc.suffix)
+				if stage == "implement" {
+					got := RenderPRReviewBody(e, anchorRun(), "")
+					want := "### 🤖 Security Reviewer — agent implement review\n\n**Verdict:** `" + tc.want + "`" + tc.suffix + "\n\n_Advisory review by `m0`._"
+					if got != want {
+						t.Errorf("got %q, want %q", got, want)
+					}
+				}
+				if string(e.Payload) != wire {
+					t.Fatal("review renderer changed audit payload")
+				}
+			}
+		})
+	}
+}
+
+func TestPublicReviewDecodeFailures(t *testing.T) {
+	for stage, label := range map[string]string{"plan": "Plan", "implement": "Implement"} {
+		role := "Plan Reviewer"
+		if stage == "implement" {
+			role = "PR Reviewer"
+		}
+		for name, wire := range map[string]string{
+			"empty": "", "null": "null", "syntax": `{"reviewer_model":"PRIVATE_bad",`, "array": "[]", "string": `"PRIVATE_string"`,
+			"partial":  `{"persona":"security","reviewer_model":"m-partial","verdict":"reject","concerns":"PRIVATE_BAD_CONCERNS"}`,
+			"nested":   `{"persona":"security","reviewer_model":"m-partial","verdict":"reject","concerns":[{"note":42}]}`,
+			"metadata": `{"reviewer_model":"m-partial","verdict":"approve","input_tokens":"PRIVATE_wrong_type"}`,
+			"persona":  `{"reviewer_model":"m-partial","verdict":"approve","persona":123}`,
+		} {
+			t.Run(stage+"/"+name, func(t *testing.T) {
+				e := &audit.Entry{Category: stage + "_reviewed", Sequence: 2, Payload: json.RawMessage(wire)}
+				assertStickyReviewLines(t, stage, []*audit.Entry{e}, "")
+				peers := []*audit.Entry{reviewedEntry(t, 3, stage, "last", "approve", nil, ""), e, reviewedEntry(t, 1, stage, "first", "reject", nil, "")}
+				assertStickyReviewLines(t, stage, peers, "**"+label+" review** — "+role+" (first): reject · "+role+" (last): approve")
+				if stage == "implement" {
+					if got := RenderPRReviewBody(e, anchorRun(), ""); got != "" {
+						t.Errorf("failed decode yielded advisory %q", got)
+					}
+				}
+				if string(e.Payload) != wire {
+					t.Error("changed malformed audit payload")
+				}
+			})
+		}
+		for name, field := range map[string]string{"absent": "", "null": `"verdict":null,`, "empty": `"verdict":"",`} {
+			t.Run(stage+"/verdict_"+name, func(t *testing.T) {
+				wire := `{` + field + `"persona":"security","reviewer_model":"m0","concerns":[{"severity":"high"},{}]}`
+				e := &audit.Entry{Category: stage + "_reviewed", Sequence: 1, Payload: json.RawMessage(wire)}
+				assertStickyReviewLines(t, stage, []*audit.Entry{e}, "**"+label+" review** — Security Reviewer (m0): unknown (1 high · 1 unknown)")
+				if stage == "implement" {
+					if got := RenderPRReviewBody(e, anchorRun(), ""); got != "" {
+						t.Errorf("verdictless advisory %q", got)
+					}
+				}
+				if string(e.Payload) != wire {
+					t.Error("changed verdictless audit payload")
+				}
+			})
+		}
+	}
+	e := &audit.Entry{Category: "implement_reviewed", Sequence: 1, Payload: json.RawMessage(`{"reviewer_model":"m-partial","verdict":"reject","concern_resolutions":[{"note":42}]}`)}
+	assertStickyReviewLines(t, "implement", []*audit.Entry{e}, "")
+	if got := RenderPRReviewBody(e, anchorRun(), ""); got != "" {
+		t.Errorf("mistyped resolution yielded advisory %q", got)
 	}
 }

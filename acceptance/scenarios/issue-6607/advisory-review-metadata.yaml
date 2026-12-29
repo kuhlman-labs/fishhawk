@@ -1,0 +1,14 @@
+id: scenario:issue-6607/advisory-review-metadata
+statement: The HTTP pull-request review body carries the reviewer’s role, model, verdict and counts. Prior concerns show only a short identifier and confirmed, reopened, superseded or unknown. The event remains COMMENT.
+verify_hint: Use the repository-local TestNotifyStatusUpdateForRun_PublicReviewProjection in backend/internal/issuecomment/notifier_forge_test.go. Inspect event and body at the in-process POST /repos/x/y/pulls/7/reviews capture. Check a first review and a re-review with distinct marked notes, outcomes and IDs.
+steps: GET /v0/dev/fixtures and GET /v0/dev/forge on the preview. In the designated candidate d7d888e9b4e4a9b5bacc462e313e4d123492e07c from backend export GOPROXY=off GOFLAGS=-buildvcs=false and run go test -count=1 -v -run '^TestNotifyStatusUpdateForRun_PublicReviewProjection$' ./internal/issuecomment && go test -count=1 -v -run '^(TestRenderPRReviewBody_PriorConcernMetadata|TestPublicReviewClosedSets|TestPublicReviewDecodeFailures)$' ./internal/issuecomment. Inspect POST /repos/x/y/pulls/7/reviews events, headings, verdicts, counts, prior rows and attributions. Check the dedicated prior metadata test.
+assertions:
+    expected: Advisories use COMMENT, reviewer metadata and counts with only short IDs and closed outcomes for prior concerns.
+    observed_at_record: Two COMMENT posts per mixed GitHub case. PR Reviewer m-first approved. Security Reviewer m-next showed unknown with one each high, medium, low and unknown. Prior rows were 1a2b3c4d confirmed, aaaaaaaa unknown and concern reopened, without notes. The prior metadata test passed. No superseded example appeared in the HTTP captures.
+    repro_handle: go test -count=1 -v -run '^TestNotifyStatusUpdateForRun_PublicReviewProjection$' ./internal/issuecomment && go test -count=1 -v -run '^(TestRenderPRReviewBody_PriorConcernMetadata|TestPublicReviewClosedSets|TestPublicReviewDecodeFailures)$' ./internal/issuecomment
+origin:
+    issue: 6607
+    pr: 6616
+    run_id: 5690cbba-d0ad-4c64-b3d8-f170c470e6ec
+    head_sha: d7d888e9b4e4a9b5bacc462e313e4d123492e07c
+    recorded_at: 2026-12-28T19:56:24Z

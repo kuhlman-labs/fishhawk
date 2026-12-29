@@ -239,6 +239,8 @@ Installing the App does more than register the webhook: the backend opens a **re
 - `CLAUDE.md` — a bridge file importing `AGENTS.md` so Claude Code picks up the same instructions.
 - `.github/workflows/fishhawk.yml` — the customer-side execution workflow, referencing the **published** `kuhlman-labs/fishhawk/runner` + `kuhlman-labs/fishhawk/auth` actions (not local paths). Committing this file is why the App needs `workflows: write` (already granted).
 
+The scaffolded `fishhawk.yml` is not usable yet: a GitHub Actions runner gets no signing key from the backend, with or without OIDC verification configured. Use the local runner.
+
 The human is the author/reviewer of record (autonomy:low): the scaffold lands as a PR they review and merge, never a direct push to the default branch. The content is byte-identical to what `fishhawk init` generates for the same preset.
 
 Idempotency: the scaffolder skips a repo that already carries `.fishhawk/workflows.yaml` (already onboarded) and treats an already-open scaffold PR as success. If a prior attempt left a stale `fishhawk/onboarding` branch, it is **force-updated** to the freshly-generated scaffold commit so the PR always reflects the current scaffold. Scaffolding is best-effort per repo — one repo's failure logs and moves on without failing the webhook.

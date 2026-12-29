@@ -256,6 +256,45 @@ func TestIssueKey_NotFound(t *testing.T) {
 	}
 }
 
+// Only the backend's own code on its own status selects a fixed diagnostic,
+// and a diagnostic carries nothing from the response.
+func TestIssueKey_FixedDiagnostics(t *testing.T) {
+	const canary = "response-canary"
+	fixed := []error{ErrSigningKeyLocalOnly, ErrSigningKeyOIDCRequired}
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   string
+		want   error
+	}{
+		{"local only", http.StatusForbidden, "signing_key_local_only", ErrSigningKeyLocalOnly},
+		{"OIDC required", http.StatusUnauthorized, "oidc_missing", ErrSigningKeyOIDCRequired},
+		{"other refusal", http.StatusForbidden, "account_forbidden", nil},
+		{"local only, other status", http.StatusInternalServerError, "signing_key_local_only", nil},
+		{"OIDC required, other status", http.StatusForbidden, "oidc_missing", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"error":{"code":%q,"message":%q}}`, tc.code, canary+strings.Repeat("x", 400))
+			}))
+			t.Cleanup(srv.Close)
+			_, err := quickClient(srv).IssueKey(context.Background(), "run-x", 0)
+			if err == nil {
+				t.Fatal("err = nil")
+			}
+			for _, f := range fixed {
+				if errors.Is(err, f) != (f == tc.want) {
+					t.Fatalf("err = %v, want %v", err, tc.want)
+				}
+			}
+			if tc.want != nil && (strings.Contains(err.Error(), canary) || !strings.Contains(err.Error(), "with or without OIDC")) {
+				t.Errorf("diagnostic = %q", err)
+			}
+		})
+	}
+}
+
 func TestIssueKey_TTLForwarded(t *testing.T) {
 	fb, srv := newFakeBackend(t)
 	makeKey(t, fb)

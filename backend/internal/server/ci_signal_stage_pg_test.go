@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -232,5 +234,46 @@ func TestCISignalStage_PG_NonMatchingHeadSHA_NothingRecorded(t *testing.T) {
 	defer fx.audit.mu.Unlock()
 	if n := len(fx.audit.appended); n != 0 {
 		t.Errorf("appended audit rows = %d, want 0 (no check landed)", n)
+	}
+}
+
+// TestCISignalStage_PG_OtherRepositoryNeverTurnsDeployGreen: a successful
+// check of another repository, with the same commit, pull request number and
+// check name, satisfies the deploy gate neither when its event arrives nor
+// when such a row was stored before the ingester compared repositories.
+func TestCISignalStage_PG_OtherRepositoryNeverTurnsDeployGreen(t *testing.T) {
+	fx := newCISignalPGFixture(t)
+	ctx := context.Background()
+	foreign := bytes.Replace(
+		makeCheckRunPayload("completed", "ci/build", "abc123", "completed", ptrStr("success"), []int{42}, 999),
+		[]byte(`"x/y"`), []byte(`"other/y"`), 1)
+	runRow, err := fx.runRepo.GetRun(ctx, fx.runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertNotGreen := func(when string) {
+		t.Helper()
+		if _, rev := fx.rowCounts(t); rev != 0 {
+			t.Errorf("%s: the review stage reads %d checks, want 0", when, rev)
+		}
+		if v := fx.s.deployCIGreenVerdict(ctx, runRow); v.Satisfied {
+			t.Errorf("%s: deployCIGreenVerdict is satisfied", when)
+		}
+	}
+
+	fx.s.ingestCheckRun(ctx, foreign)
+	assertNotGreen("after the event")
+
+	if _, err := fx.checkRepo.Append(ctx, stagecheck.AppendParams{
+		StageID: fx.revStageID, Name: "ci/build", Status: "completed", Conclusion: ptrStr("success"),
+		HeadSHA: "abc123", Timestamp: time.Now().UTC(), Payload: foreign,
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	assertNotGreen("with an old row")
+
+	fx.ingest(t, "abc123")
+	if v := fx.s.deployCIGreenVerdict(ctx, runRow); !v.Satisfied {
+		t.Errorf("the run's own check does not satisfy the gate: %s", v.Reason)
 	}
 }

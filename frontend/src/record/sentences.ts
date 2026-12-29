@@ -310,6 +310,7 @@ const DESCRIBE: Record<string, Describe> = {
   api_token_revoked: () => 'Revoked an API token',
   mcp_token_issued: () => 'Gave an agent a token for its work',
   installation_token_issued: () => 'Gave the runner a repository token',
+  signing_key_issued: () => 'Issued a key for signing the work of the run',
   oauth_signin: () => 'Signed in',
   permission_drift_detected: () => 'A check found that the change widens permissions',
 
