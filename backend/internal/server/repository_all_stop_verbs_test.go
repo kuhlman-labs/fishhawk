@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -251,6 +253,109 @@ func TestAllStopEngage_Validation(t *testing.T) {
 	}
 }
 
+// requireAllStopUnconfirmed asserts act's 503: the shared code, act's own text,
+// the repository, and neither the admission points' text nor the logged cause.
+func requireAllStopUnconfirmed(t *testing.T, w *httptest.ResponseRecorder, act allStopAct, cause string) {
+	t.Helper()
+	code, details := decodeAllStopError(t, w)
+	if w.Code != http.StatusServiceUnavailable || code != allStopUnavailableCode || details["repo"] != allStopVerbRepo {
+		t.Fatalf("%s = %d %s; want 503 %s naming the repo", act, w.Code, w.Body.String(), allStopUnavailableCode)
+	}
+	want := map[allStopAct][]string{
+		allStopActStatus:  {"it is unknown whether this repository is stopped", "Retry", "read the backend log", "do not rely on a stop"},
+		allStopActEngage:  {"could not be confirmed", "do not assume that this repository is stopped", "action=status", "engage again if none is listed with you as its owner and with your reason", "the stop is still unconfirmed"},
+		allStopActRelease: {"could not be confirmed", "do not assume that the all stop is released", "action=status", "release again", "the release is still unconfirmed"},
+	}[act]
+	for _, text := range want {
+		if !strings.Contains(w.Body.String(), text) {
+			t.Errorf("%s 503 = %s; want it to contain %q", act, w.Body.String(), text)
+		}
+	}
+	if strings.Contains(w.Body.String(), "nothing is admitted") {
+		t.Errorf("%s 503 carries the admission points' text: %s", act, w.Body.String())
+	}
+	if cause != "" && strings.Contains(w.Body.String(), cause) {
+		t.Errorf("%s 503 renders its cause: %s", act, w.Body.String())
+	}
+}
+
+// allStopRelatedErrStore fails only Related, the release's partition check.
+type allStopRelatedErrStore struct {
+	AllStopStore
+	err error
+}
+
+func (s allStopRelatedErrStore) Related(context.Context, *uuid.UUID, string) (bool, error) {
+	return false, s.err
+}
+
+// TestAllStopVerbs_UnconfirmedText (#6631): every path on which engage or
+// release answers 503 repository_all_stop_unavailable says that the act is
+// unconfirmed and what to do, and logs the cause without rendering it.
+// Counterfactual: any path back on writeRepositoryAllStopUnavailable is RED.
+func TestAllStopVerbs_UnconfirmedText(t *testing.T) {
+	const cause = "SECRET-dsn-detail"
+	owner, other := allStopHuman("github:owner", ""), allStopHuman("github:other", "")
+	for name, tc := range map[string]struct {
+		act    allStopAct
+		id     Identity
+		fail   func(*Server, *fakeAllStopStore)
+		logged string
+	}{
+		"engage, no store":          {allStopActEngage, owner, func(s *Server, _ *fakeAllStopStore) { s.cfg.AllStopStore = nil }, errAllStopStoreMissing.Error()},
+		"engage, apply fails":       {allStopActEngage, owner, func(_ *Server, f *fakeAllStopStore) { f.applyErr = errors.New(cause) }, cause},
+		"release, no store":         {allStopActRelease, owner, func(s *Server, _ *fakeAllStopStore) { s.cfg.AllStopStore = nil }, errAllStopStoreMissing.Error()},
+		"release, admission read":   {allStopActRelease, owner, func(_ *Server, f *fakeAllStopStore) { f.readErr = errors.New(cause) }, cause},
+		"release, authority unread": {allStopActRelease, other, func(*Server, *fakeAllStopStore) {}, errAllStopCaptainUnavailable.Error()},
+		"release, apply fails":      {allStopActRelease, owner, func(_ *Server, f *fakeAllStopStore) { f.applyErr = errors.New(cause) }, cause},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, fake := newAllStopVerbServer(t)
+			var logs bytes.Buffer
+			s.cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			stop := engageAllStopForTest(t, fake, nil, allStopVerbRepo, "github:owner", "maintenance")
+			tc.fail(s, fake)
+			body := engageBody(allStopVerbRepo, "x")
+			if tc.act == allStopActRelease {
+				body = releaseBody(allStopVerbRepo, stop.StopID)
+			}
+			w := serveAllStop(t, s, http.MethodPost, "/v0/all-stop/"+string(tc.act), body, tc.id)
+			requireAllStopUnconfirmed(t, w, tc.act, tc.logged)
+			// The cause sits on the answer's own record, the one that carries
+			// error_ref, not on a line of its own.
+			var found bool
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				var rec map[string]any
+				if err := json.Unmarshal([]byte(line), &rec); err != nil {
+					t.Fatalf("log line %q: %v", line, err)
+				}
+				_, hasRef := rec["error_ref"]
+				if rec["code"] == allStopUnavailableCode && rec["cause"] == tc.logged && hasRef {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("log = %s; want the answer's record with the cause %q", logs.String(), tc.logged)
+			}
+		})
+	}
+}
+
+// TestAllStopRelease_PartitionCheckUnreadable503 (#6631): the release's
+// partition check of a captain seated by a trivial claim fails to read.
+func TestAllStopRelease_PartitionCheckUnreadable503(t *testing.T) {
+	f := newAllStopPG(t, nil)
+	f.seedEntry(t, captain.CategoryClaimed, map[string]any{"repo": allStopVerbRepo, "subject": "github:ucap",
+		"identity_verified": captain.IdentityVerified("github:ucap"), "claim_verified": false})
+	stop := engageAllStopForTest(t, f.store, nil, allStopVerbRepo, "github:owner", "maintenance")
+	f.srv.cfg.AllStopStore = allStopRelatedErrStore{AllStopStore: f.srv.cfg.AllStopStore, err: errors.New("SECRET-dsn-detail")}
+	w := serveAllStop(t, f.srv, http.MethodPost, "/v0/all-stop/release", releaseBody(allStopVerbRepo, stop.StopID), allStopHuman("github:ucap", ""))
+	requireAllStopUnconfirmed(t, w, allStopActRelease, "SECRET-dsn-detail")
+	if got := allStopEngagedIn(t, f.store, nil, allStopVerbRepo); len(got) != 1 {
+		t.Fatalf("stop not kept: %+v", got)
+	}
+}
+
 // TestAllStopVerbs_NoStoreAndApplyError503: no store wired, and a store write
 // failure, answer 503 repository_all_stop_unavailable.
 func TestAllStopVerbs_NoStoreAndApplyError503(t *testing.T) {
@@ -395,9 +500,14 @@ func TestAllStopGet_ValidationAndReadError(t *testing.T) {
 	}
 	fake.readErr = context.DeadlineExceeded
 	w := serveAllStop(t, s, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", allStopHuman("github:h", ""))
-	if w.Code != http.StatusServiceUnavailable || allStopErrCode(t, w) != allStopUnavailableCode {
-		t.Fatalf("read error = %d %s; want 503", w.Code, w.Body.String())
-	}
+	requireAllStopUnconfirmed(t, w, allStopActStatus, context.DeadlineExceeded.Error())
+	s.cfg.AllStopStore = nil
+	w = serveAllStop(t, s, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", allStopHuman("github:h", ""))
+	requireAllStopUnconfirmed(t, w, allStopActStatus, errAllStopStoreMissing.Error())
+	// An account id that is no uuid has no partition to read.
+	w = serveAllStop(t, New(Config{Addr: "127.0.0.1:0", AllStopStore: newFakeAllStopStore()}), http.MethodGet,
+		"/v0/all-stop?repo="+allStopVerbRepo, "", allStopHuman("github:h", "not-a-uuid"))
+	requireAllStopUnconfirmed(t, w, allStopActStatus, "not-a-uuid")
 }
 
 // --- the audit feed withholding ----------------------------------------------

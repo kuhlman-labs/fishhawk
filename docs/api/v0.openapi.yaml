@@ -36808,7 +36808,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record could not be read, or no all stop store is wired.'
+          description: '`repository_all_stop_unavailable` — the stop record could not be read, or no all stop store is wired. It is unknown whether the repository is stopped: retry, and do not rely on a stop until the read succeeds.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -36853,7 +36853,8 @@ paths:
         receives makes exactly one `watch_action_refused` append attempt; the
         row persists whenever the audit store accepts it (a nil audit store
         and the RLS-enforced-role case, residual H2 #6191, log only). A
-        refused act records no stop event.
+        refused act records no stop event; after `503
+        repository_all_stop_unavailable` the act is unconfirmed instead.
       tags: [runs]
       requestBody:
         required: true
@@ -36878,7 +36879,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
+          description: '`repository_all_stop_unavailable` — the stop record could not be read or written, or no all stop store is wired. The stop is unconfirmed: do not assume that the repository is stopped; read `GET /v0/all-stop` and engage again if no stop is listed with you as its owner and with your reason. `watch_notice_audience_unverifiable` (an officer-of-the-watch engage, #6185) — the decision-point notice audience could not read every account in scope; no stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -36944,7 +36945,8 @@ paths:
         receives makes exactly one `watch_action_refused` append attempt; the
         row persists whenever the audit store accepts it (a nil audit store
         and the RLS-enforced-role case, residual H2 #6191, log only). A
-        refused act records no stop event.
+        refused act records no stop event; after `503
+        repository_all_stop_unavailable` the act is unconfirmed instead.
       tags: [runs]
       requestBody:
         required: true
@@ -36979,7 +36981,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`repository_all_stop_unavailable` — the stop record, the captain basis or the strictest-gate predicate could not be read, or no all stop store is wired. `watch_notice_audience_unverifiable` (an officer-of-the-watch release, #6185) — the decision-point notice audience could not read every account in scope. No stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
+          description: '`repository_all_stop_unavailable` — the stop record, the captain basis or the strictest-gate predicate could not be read, the release could not be written, or no all stop store is wired. The release is unconfirmed: do not assume that the stop is released; read `GET /v0/all-stop` and release again if it is still engaged. `watch_notice_audience_unverifiable` (an officer-of-the-watch release, #6185) — the decision-point notice audience could not read every account in scope; no stop event was written. A watch seat''s refusal makes one `watch_action_refused` append attempt, persisted when the audit store accepts it.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
