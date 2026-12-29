@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -89,6 +90,25 @@ func (r *postgresRepo) IssueOAuth(ctx context.Context, subject string, scopes []
 	}
 	return r.issueOAuth(ctx, tokendb.CreateOAuthTokenParams{
 		Subject: subject, Scopes: scopes, Provider: &provider,
+	})
+}
+
+func (r *postgresRepo) IssueIdentifiedOAuth(ctx context.Context, user identity.ForgeUser, scopes []string) (*Token, error) {
+	if !user.Valid() {
+		return nil, identity.ErrInvalidForgeUser
+	}
+	if slices.Contains(scopes, RatificationScope) {
+		return nil, fmt.Errorf("apitoken: an ordinary sign-in token cannot carry %s", RatificationScope)
+	}
+	if scopes == nil {
+		scopes = []string{}
+	}
+	return r.issueOAuth(ctx, tokendb.CreateOAuthTokenParams{
+		Subject:     user.Subject,
+		Scopes:      scopes,
+		Provider:    &user.Provider,
+		ForgeHost:   &user.Host,
+		ForgeUserID: &user.UserID,
 	})
 }
 

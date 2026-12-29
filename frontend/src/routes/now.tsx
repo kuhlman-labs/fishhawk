@@ -54,12 +54,13 @@ function Lists() {
 
   // What the page claims comes from the newest answer, even while the rows wait.
   const count = latest?.items.length ?? 0;
+  const partial = !latest?.complete;
   useEffect(() => {
-    document.title = count > 0 ? `(${count}) Fishhawk` : 'Fishhawk';
+    document.title = count > 0 ? `(${count}${partial ? '+' : ''}) Fishhawk` : 'Fishhawk';
     return () => {
       document.title = 'Fishhawk';
     };
-  }, [count]);
+  }, [count, partial]);
 
   if (!list || !latest) {
     return decisions.error ? (
@@ -76,7 +77,6 @@ function Lists() {
     );
   }
 
-  const partial = !latest.complete;
   const offline = decisions.error !== null;
   const at = decisions.checkedAt ? shortTime(decisions.checkedAt) : 'an unknown time';
 
@@ -104,10 +104,18 @@ function Lists() {
         )}
         {partial && !offline && (
           <Notice tone="warning">
-            Part of the list didn&apos;t load, so something that needs you may be missing.{' '}
-            <Link to="/runs" className="underline underline-offset-4">
-              See all work
-            </Link>
+            {latest.skippedOnly ? (
+              <>
+                Some entries for the captain can&apos;t be shown here yet. The list is incomplete.
+              </>
+            ) : (
+              <>
+                Part of the list didn&apos;t load, so something that needs you may be missing.{' '}
+                <Link to="/runs" className="underline underline-offset-4">
+                  See all work
+                </Link>
+              </>
+            )}
           </Notice>
         )}
         <PageTitle>{title}</PageTitle>

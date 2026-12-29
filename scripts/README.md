@@ -560,8 +560,8 @@ of `cmd_test_with_patch_coverage`) — Go's own default is a silent 10m
 panic, and the runner package alone sits near that under load (#3475).
 `FISHHAWK_TEST_TIMEOUT` is a DEV-ONLY override: the runner's gate env
 is a default-deny allow-list, so the verify gate always runs with the
-20m default. `scripts/test single` stays a raw passthrough — a caller
-passes its own `-timeout`.
+20m default. `scripts/test single` passes its arguments through unchanged — a
+caller passes its own `-timeout`.
 Restricting `-coverpkg` (rather than accepting Go's default per-package
 attribution) is load-bearing: the module's FULL test set then credits
 the changed packages, so a function exercised only by a SIBLING
@@ -626,13 +626,53 @@ first overlapped gate hit a wall-clock flake and measured the peak below, so
 every gate on a host turning overlapped at once needs a watched burn-in first.
 
 Each module keeps its exact `go test` argv; only `-p` differs. When the lanes
-are off, the sequential loop's argv is byte-identical to the old loop's.
+are off, the sequential loop's argv is byte-identical to the old loop's. The
+runner module is the exception in both loops (§ "The runner package in two
+halves (#6573)" below).
 `cmd_test_scoped` and `cmd_coverage` stay sequential. One stderr note names
 the split:
 
 ```
 scripts/test: module lanes: ./backend at -p 4; concurrently at -p 1: ./cli ./credstore ./directory ./pricing ./redaction ./runner ./verifier
 ```
+
+**The runner package in two halves (#6573).** As one process,
+`runner/cmd/fishhawk-runner` came close to the 20m package timeout on a loaded
+host, and once passed it. In both full loops `_loop_argv` therefore runs the
+runner module through `scripts/go-test-split`, with the `RUNNER_SPLIT` regex
+that `scripts/ci-test-leg` uses for the same package:
+
+- Part 1 is the package with `-run '^TestRun'`, part 2 the package with `-skip`
+  of the same regex, part 3 every other package of the module from `go list
+  ./...`. So each test, example and fuzz seed runs in exactly one part, and a new
+  package needs no edit. The docker sentinel of the package's `TestMain` reads
+  only `-test.run`, so it stays armed in part 2, where the docker tests are.
+- When macOS reports memory pressure level 1 (normal) at the start, part 1 runs
+  beside parts 2 and 3. At a higher level, or where `sysctl
+  kern.memorystatus_vm_pressure_level` does not exist (Linux, so every gate
+  container), the parts run one after another. `FISHHAWK_TEST_OVERLAP` does not
+  change this: it decides about modules.
+- Part 1 prints live; the other output is replayed after it. The log has one
+  `ok` or `FAIL` line per half, so two for this package, and one `scripts/test:
+  split <part>: exit <status>, <n>s` line per part on stderr. The gate's failure
+  parser counts a package once. A part that fails without a `FAIL` package line
+  (killed, or an error of go itself) prints `scripts/test: split <part>: failed
+  without a package result`. The absorb attest then classes the module `other`,
+  and it does the same unless all three parts left their exit line, so a flake in
+  another part cannot hide a lost one.
+- A SIGKILL of the whole group loses the buffered output of parts 2 and 3 and
+  leaves the `fishhawk-go-split.*` temp dir.
+- Every flag applies per part, `-timeout` included: the limit per process stays
+  20m, but the package as a whole can now take longer than that. Any failed or
+  timed-out part fails the module.
+- With patch coverage each part writes its own profile. They are joined into the
+  module's one profile, whose repeated blocks `check-coverage.py` merges
+  ([#3881](#merging-overlapping-profiles-3881)). A part without a profile fails
+  the module and leaves none.
+- `cmd_test_scoped` and `cmd_coverage` still run the package as one process.
+
+`scripts/test-verify-scope` S1–S12 cover it: the calls through `verify`, then the
+script with the real `go` on a small module.
 
 **Why two lanes, not one `go test` (Option A, rejected).** One invocation
 across every module's patterns takes one `-coverpkg` and one `-coverprofile`.
@@ -642,7 +682,8 @@ failure attribution, the `test <module>` phase lines and #4229's
 Two lanes keep each module's own invocation.
 
 **The peak is TEST_P + 1 test binaries (operator decision).** The wide lane at
-`-p TEST_P` and the narrow lane at `-p 1`. The C11 operator (the first
+`-p TEST_P` and the narrow lane at `-p 1` (one more on macOS while the runner's
+halves run side by side, #6573). The C11 operator (the first
 officer, on the Captain's delegation) and the fleet coordinator decided this
 bound as a MEASURED ASSUMPTION, conditioned on the operator switch below and
 on the memory measurement #5819 records. `gateiso` sizes about 1 GiB and 3
@@ -753,7 +794,7 @@ guarded, so it never fails the run:
 
 1. `kill -STOP` the lane, so it can neither start its next module nor fork.
 2. Enumerate its children while it is stopped: `pgrep -P <lane>`, plus their
-   descendants to depth 4. The descendant collection is best effort: those
+   descendants to depth 8. The descendant collection is best effort: those
    processes are not stopped. `LANE_PGREP` is set only when a source-time
    probe proves pgrep WORKS (it must return a known stopped child's pid); a
    pgrep that is absent, fails or returns nothing selects the `current.pid`
@@ -919,7 +960,7 @@ reads the same file.
 | | `fail` | `_verify_patch_coverage` exited non-zero: below the threshold, or a fail-closed integrity branch (snapshot digest mismatch, profiles deleted) |
 | | `pass` | `_verify_patch_coverage` exited 0 with no non-floor `SKIP:` |
 | `failed_modules` | `<mod>:build` | the module's log carries go's `[build failed]` or `[setup failed]` marker |
-| | `<mod>:other` | no `FAIL<TAB>` package line at all: a module-level error (go.mod, toolchain) where no package ran |
+| | `<mod>:other` | no `FAIL<TAB>` package line at all: a module-level error (go.mod, toolchain) where no package ran; or a part of `scripts/go-test-split` that failed without one or left no exit line (#6573) |
 | | `<mod>:tests` | otherwise |
 | | `<mod>:unclassified` | no log (the nonce-mode log dir could not be created), or a failed NARROW-lane module with the module lanes on (#5819): its log is never classified, so flake absorption is OFF for the narrow modules (§ "Module lanes (#5819)") |
 | | `undecodable` | any failed module name the encoding cannot carry |
@@ -984,7 +1025,7 @@ each after every `go test` child of the run has exited:
 summary, so § "Phase timing lines (#5818)" ordering holds) or the EXIT
 trap (after `_stop_module_lane`, before `_phase_at_exit`). The EXIT trap
 cannot prove that: `_stop_module_lane` is best effort (descendants to
-depth 4, or `current.pid` alone without `pgrep`, and a child forked after
+depth 8, or `current.pid` alone without `pgrep`, and a child forked after
 its enumeration can outlive it). So when it had to stop a LIVE narrow
 lane it sets `LANE_STOPPED_LIVE=1` and the trap prints NO patchcov line.
 That abort exits non-zero: a merge-candidate pass then records `skipped`
@@ -1869,7 +1910,7 @@ was displaced out from under it, is never removed.
 
 `scripts/test-verify-scope` (bash, hermetic: temp-dir git fixtures with stubbed
 `go`, `golangci-lint`, `sleep` and `docker` on PATH; no network, no real Docker,
-no Go toolchain) is wired into `_verify_gate_harnesses`, so a regression fails
+and no Go toolchain except in S3–S12, which skip without one) is wired into `_verify_gate_harnesses`, so a regression fails
 `scripts/test verify` in-loop rather than only when a human runs the harness.
 
 - **a1–a12** cover the scoped form: one `go test` in the owning module and NONE
@@ -1993,7 +2034,8 @@ LEASE GENERATION:
   `rmdir` succeeding, and `rmdir` requires an EMPTY directory — a file inside
   `$LEASE_DIR` would make it fail and silently disable BOTH the shared-container
   reap and the sweep. It is written atomically (temp sibling then `mv`).
-- **Last holder sweeps, INSIDE the lock.** The last-holder branch removes every
+- **Last holder sweeps, INSIDE the lock.** A `scripts/test single` only deletes
+  the snapshot (#6597, below). Otherwise the last-holder branch removes every
   labelled container ABSENT from the snapshot (created DURING the generation,
   including by an overlapping invocation that exited ref-held) and then deletes
   the snapshot — both held under the lease lock across `rmdir` → sweep → removal,
@@ -2049,7 +2091,8 @@ reaped it — one leaked volume per invocation, which reached ~1,150 volumes
 lease generation is reaped by the last holder — including one created by an
 overlapping invocation that exited ref-held and swept nothing, and one whose test
 binary was SIGKILLed before its `t.Cleanup` ran. It does NOT reap a container that
-predates the generation (spared by design, reported by the preflight instead), one
+predates the generation (spared by design, reported by the preflight instead), any
+container when the last holder is a `scripts/test single` (#6597, below), one
 created after the last holder's comparison, or anything when the sweep degrades.
 
 **Residuals, stated not papered over.** (1) The preflight fires ONLY for the
@@ -2124,8 +2167,8 @@ advisory-locked, tolerating SQLSTATE 42P04). The template is named
 trees carrying different migrations (two worktrees, or main against a feature
 branch) each bootstrap and clone their OWN template on the one container instead
 of the first bootstrapper's set winning (`no migration found for version N` for
-the older tree); distinct templates accumulate only until the lease drains and
-the container is removed. Consumers call `pgtest.NewPool(t)`
+the older tree); distinct templates accumulate only until the container is
+removed. Consumers call `pgtest.NewPool(t)`
 / `pgtest.NewURL(t)` — do NOT hand-roll a per-package `tcpostgres.Run`. The
 Go-side hazards and their classifiers are documented in the `pgtest.go` package
 comment.
@@ -2173,7 +2216,7 @@ pins `FISHHAWK_TEST_P` and `GOMAXPROCS` from the bound, never above this default
 (`gateiso.DefaultTestParallelism` mirrors the 4, so change both together).
 With the module lanes on (#5819) the full loops run backend at that `-p`
 beside one `-p 1` lane of the other modules, so the peak is TEST_P + 1 test
-binaries, and `directory`'s tests start their own Postgres container on host
+binaries (TEST_P + 2 while the runner's halves run side by side, #6573), and `directory`'s tests start their own Postgres container on host
 paths, beside this one (§ "Module lanes (#5819)"). Every loop also passes an explicit `-timeout "${FISHHAWK_TEST_TIMEOUT:-20m}"`
 (see "One test loop, not two" above, #3475).
 
@@ -2193,7 +2236,8 @@ The reuse design supports concurrent PROCESSES within one invocation but not
 concurrent INVOCATIONS: a first invocation's trap would `docker rm` the shared
 container out from under a second invocation whose `go test` loop still held
 live connections (the #1587/#1589 spurious verify failure). So each
-container-using invocation (`cmd_test`/`cmd_coverage`, and thus `cmd_verify`)
+container-using invocation (`cmd_test`/`cmd_coverage`, and thus `cmd_verify`,
+and since #6597 `cmd_single`)
 registers a per-invocation lease file (named by its PID) in a shared lease dir
 (`${FISHHAWK_TEST_LEASE_DIR:-${TMPDIR:-/tmp}/fishhawk-test-postgres.leases}`)
 under an atomic symlink lock, and the trap removes only its OWN lease and
@@ -2203,6 +2247,17 @@ an ESRCH-only PID liveness check (`_pid_alive`, #4858; see "Liveness contract:
 ESRCH-only" under `scripts/dev`) so a crashed run never permanently pins the
 container. A lease whose pid reads EPERM is kept and named on stderr. A single-invocation `scripts/test verify` is unaffected — the lease
 logic reduces to prior behavior when only one lease exists.
+
+`scripts/test single` takes its lease before `go test` and releases it in the
+same `EXIT` trap, so it ends with `go test`'s exit status. As the last holder it
+closes the generation but removes NO container and sweeps no orphans
+(`LEASE_KEEP_CONTAINER`): a `single` from a checkout older than #6597, or a
+direct `go test`, takes no lease and could still be using the database. The
+container then stays for the next run, until another subcommand ends as the last
+holder and removes it; orphans of a generation that a `single` closes count as
+pre-existing in the next one. When Docker is present but no lease could be
+recorded, `single` warns on stderr and runs unprotected. A SIGTERM to the wrapper
+alone releases the lease at once, while its `go test` child may still run.
 
 The lock (`_lease_lock`) is an atomically-created SYMLINK whose target IS the
 holder's owner PID (`ln -s "$$"` is one `symlink(2)` syscall that fails `EEXIST`
@@ -2236,7 +2291,9 @@ with a fake `docker` stub and injectable lease tokens to lock the refcount
 contract (ref-held → no rm, last-holder → one rm, stale-lease pruned,
 stale-lock-broken dead-owner, live-delayed-acquire → a live holder's atomic lock
 never broken, live-stuck-lock fail-safe, register-timeout → no lease + reap
-unarmed; plus the #3122 generation-sweep cases above).
+unarmed; plus the #3122 generation-sweep cases above). Cases s1–s8 run the real
+`single` subcommand with a stub `go`: a peer that ends, failure, SIGTERM, a
+killed run's stale lease, two at once, the usage refusal, no docker and a stuck lease lock.
 
 ## `scripts/dev` lifecycle: `up` / `reload` / `post-merge` / `sweep` / `gocache`
 
@@ -2775,8 +2832,15 @@ What it runs:
   independently. `scripts/dev` does not feed that fishhawkd default from this
   variable. It has the `FISHHAWK_HOST_CAPACITY` parse rules: an invalid
   value (outside 1 to 64, or not a whole number) makes the dispatcher exit at
-  start, and an empty `.env` value is not carried, so it reads as unset. No
-  runner and no stdio `fishhawk-mcp` reads it.
+  start, and an empty `.env` value is not carried, so it reads as unset. The
+  runner does not read it.
+
+  Only the dispatcher declares these settings. On operator stdio,
+  `fishhawk_doctor` compares `FISHHAWK_HOST_IMPLEMENT_LIMIT` and
+  `FISHHAWK_HOST_GROUP_LIMITS` from this MCP process only. The shim does
+  not read either from a checkout `.env`. The dispatcher may still declare
+  them when doctor reports `not_set` or `invalid` locally. A run-bound
+  token or the `/mcp` route skips both local reads and runtime sizing.
 
   **Startup prerequisite (ADR-104 A3 item 2, A4).** With any of
   `FISHHAWK_HOST_CAPACITY`, `FISHHAWK_HOST_IMPLEMENT_LIMIT` or
@@ -4462,7 +4526,9 @@ done-means assertion (bare `:8443` site, `bind 127.0.0.1 ::1`,
 `tls`/`reverse_proxy`, `auto_https off`, `admin off`), the non-vacuity
 through-the-proxy gate, one case per `_tls_up` failure branch
 (proxy-binary-absent, openssl-absent, port-occupied, spawn-then-die,
-readiness-timeout), `_tls_down` idempotency + live-kill, the call-site
+readiness-timeout; the stub-proxy cases use a free high port through
+`FISHHAWK_DEV_TLS_PORT`, so a running front end on 8443 neither skips them nor
+is touched, #5443), `_tls_down` idempotency + live-kill, the call-site
 wiring, and — gated on real `openssl`/`s_server` — the cert path end to
 end (idempotency, chain-mismatch self-repair, leaf-only renewal, and a
 dual-SAN handshake served by `openssl s_server` verified with

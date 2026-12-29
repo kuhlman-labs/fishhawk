@@ -61,16 +61,49 @@ func gitHubPullRequestTarget(runRow *run.Run, prURL, webHost string) (_ forge.Re
 	return repo, number, ""
 }
 
+// gitLabMergeRequestTarget reads a GitLab run's merge request link:
+// <instance>/<project path>[/-]/merge_requests/<iid> over http or https and
+// nothing else, naming runRow's own project. The host is not compared: the
+// server may know the instance only by an internal address, and the merge and
+// the poll reach the forge by its configured address and the run's project id.
+// refusal is empty on success.
+func gitLabMergeRequestTarget(runRow *run.Run, prURL string) (iid int, refusal string) {
+	want := "https://<gitlab host>/" + runRow.Repo + "/-/merge_requests/<iid>"
+	u, err := url.Parse(prURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || strings.ContainsAny(prURL, "?#%\\") {
+		return 0, fmt.Sprintf("the merge request link %q is not %s", prURL, want)
+	}
+	family, _, project, iid, _ := classifyPRURL(prURL)
+	if family != observationForgeGitLab || !strings.HasSuffix(u.Path, "/merge_requests/"+strconv.Itoa(iid)) {
+		return 0, fmt.Sprintf("the merge request link %q is not %s", prURL, want)
+	}
+	if !gitLabLinkNamesProject(project, runRow.Repo) {
+		return 0, fmt.Sprintf("if the project was renamed or moved, start a new run under its current path: "+
+			"the merge request link names %s, but this run belongs to %s", project, runRow.Repo)
+	}
+	return iid, ""
+}
+
+// gitLabLinkNamesProject reports whether the project path read from a merge
+// request link is repo, without regard to case. A longer path that ends in repo
+// passes too: an instance served under a path (https://host/gitlab/group/project)
+// reads the same as a parent group, and the server does not always know which it
+// is. That is safe because the link supplies only the number: a webhook settles
+// by project id, and the merge and the poll compare the whole path.
+func gitLabLinkNamesProject(project, repo string) bool {
+	return repo != "" && strings.HasSuffix("/"+strings.ToLower(project), "/"+strings.ToLower(repo))
+}
+
 // refusePullRequestTarget checks an opened-pull-request upload before anything
-// is stored: a GitHub run's link must pass GitHubPullRequestTarget and carry
-// the reported number. The answer is a 409, not a 400 pull_request_invalid:
-// the runner fails a 400 as category B, while a 409 stays category C with its
-// pull request checkpoint, so a retry does not repeat the agent's work. Other
-// forges merge through resolveObservationTarget, which already compares the
-// link with the run's repository, so their uploads are unchanged. A replay
-// of an upload this stage already stored passes unjudged: it must stay
-// idempotent when the forge host changed or cannot be resolved. It reports true
-// when it wrote the response.
+// is stored: a GitHub run's link must pass GitHubPullRequestTarget, a GitLab
+// run's gitLabMergeRequestTarget, and each must carry the reported number. A
+// run of any other forge is not judged: no link of it can be merged
+// (resolveObservationTarget). The answer is a 409,
+// not a 400 pull_request_invalid: the runner fails a 400 as category B, while a
+// 409 stays category C with its pull request checkpoint, so a retry does not
+// repeat the agent's work. A replay of an upload this stage already stored
+// passes unjudged: it must stay idempotent when the forge host changed or
+// cannot be resolved. It reports true when it wrote the response.
 func (s *Server) refusePullRequestTarget(w http.ResponseWriter, r *http.Request, runID, stageID uuid.UUID, contentHash string, pr *pullRequestBody) bool {
 	runRow, err := s.cfg.RunRepo.GetRun(r.Context(), runID)
 	if err != nil {
@@ -78,14 +111,20 @@ func (s *Server) refusePullRequestTarget(w http.ResponseWriter, r *http.Request,
 			"load the run for the pull request link check failed", map[string]any{"error": err.Error()})
 		return true
 	}
-	if observationForgeID(runRow.InstallationRef) != observationForgeGitHub {
+	var webHost, refusal string
+	var hostErr error
+	var number int
+	switch observationForgeID(runRow.InstallationRef) {
+	case observationForgeGitHub:
+		if webHost, hostErr = s.gitHubWebHost(r.Context(), runRow); hostErr == nil {
+			_, number, refusal = gitHubPullRequestTarget(runRow, pr.PRURL, webHost)
+		}
+	case observationForgeGitLab:
+		number, refusal = gitLabMergeRequestTarget(runRow, pr.PRURL)
+	default:
 		return false
 	}
-	webHost, hostErr := s.gitHubWebHost(r.Context(), runRow)
-	refusal := ""
 	if hostErr == nil {
-		var number int
-		_, number, refusal = gitHubPullRequestTarget(runRow, pr.PRURL, webHost)
 		if refusal == "" && number != pr.PRNumber {
 			refusal = fmt.Sprintf("the pull request link names number %d, but pr_number is %d", number, pr.PRNumber)
 		}

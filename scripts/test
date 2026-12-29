@@ -52,7 +52,8 @@
 #                             $FISHHAWK_TEST_GATE_IMAGE, default
 #                             ghcr.io/kuhlman-labs/fishhawk-gate:main. Long form:
 #                             deploy/gate-image/README.md.
-#   scripts/test single ARGS  pass-through to `go test -race ARGS`
+#   scripts/test single ARGS  pass-through to `go test -race ARGS`, under a
+#                             container lease (#6597)
 #                             example:
 #                             scripts/test single -run TestX ./backend/internal/version/...
 #
@@ -178,6 +179,8 @@ export TESTCONTAINERS_RYUK_DISABLED=true
 # overridable to make the refcount contract hermetically testable
 # (scripts/test-container-lease).
 LEASE_DIR="${FISHHAWK_TEST_LEASE_DIR:-${TMPDIR:-/tmp}/fishhawk-test-postgres.leases}"
+# 1 only in `single`: hold a lease, but never remove a container (#6597).
+LEASE_KEEP_CONTAINER=0
 
 # Generation-keyed orphan snapshot + sweep (#3122). backend/internal/postgres/
 # postgres_test.go is the documented pgtest exemption: it needs raw, un-migrated
@@ -196,7 +199,8 @@ LEASE_DIR="${FISHHAWK_TEST_LEASE_DIR:-${TMPDIR:-/tmp}/fishhawk-test-postgres.lea
 # testcontainers-labelled containers that PREDATE the generation into a SIBLING
 # snapshot file ($LEASE_DIR.snapshot — a sibling, NEVER inside $LEASE_DIR, whose
 # emptiness the last-holder rmdir depends on); later holders reuse it unchanged.
-# The last holder removes every labelled container ABSENT from that snapshot
+# The last holder, unless it is a `single` (#6597), removes every labelled
+# container ABSENT from that snapshot
 # (i.e. created DURING the generation) and deletes the snapshot — all INSIDE the
 # lock, so a concurrent invocation cannot arm between rmdir and the removal and
 # have its fresh snapshot deleted. Pre-generation containers are SPARED by design
@@ -737,10 +741,10 @@ _patchcov_mktemp() {
 
 # _arm_container_lease: register this invocation's lease and arm the reap trap
 # ONLY if the lease was actually recorded. Replaces the bare EXIT trap at the top
-# of cmd_test / cmd_coverage. If registration failed (no Docker, or a live-stuck
-# lock), we hold no lease and deliberately do NOT arm the reap — the container is
-# left for a lease-holding invocation to reap, never removed under an uncertain
-# lease state.
+# of cmd_test / cmd_coverage; cmd_single arms it too (#6597). If registration
+# failed (no Docker, or a live-stuck lock), we hold no lease and deliberately do
+# NOT arm the reap — the container is left for a lease-holding invocation to
+# reap, never removed under an uncertain lease state.
 _arm_container_lease() {
   if _register_lease; then
     LEASE_ARMED=1
@@ -749,7 +753,8 @@ _arm_container_lease() {
 }
 
 # _reap_shared_container: EXIT-trap teardown. Remove ONLY this invocation's lease
-# and docker-rm the shared container only when no leases remain. Fails SAFE on an
+# and docker-rm the shared container only when no leases remain, and never for a
+# `single` (LEASE_KEEP_CONTAINER, #6597). Fails SAFE on an
 # unacquirable lock (a live-but-stuck owner): skip docker rm and leave the
 # container for the next invocation's attach-reuse, never removing it under an
 # uncertain lease state. Guarded to be a no-op when Docker is absent and to never
@@ -761,7 +766,12 @@ _reap_shared_container() {
   fi
   rm -f "$LEASE_DIR/$(_lease_token)" 2>/dev/null || true
   _prune_dead_leases
-  if rmdir "$LEASE_DIR" 2>/dev/null; then
+  if ! rmdir "$LEASE_DIR" 2>/dev/null; then
+    :  # another lease is live, or there was none to release
+  elif [ "$LEASE_KEEP_CONTAINER" = "1" ]; then
+    # A `single` closes the generation but removes no container (#6597).
+    rm -f "$LEASE_DIR.snapshot" "$LEASE_DIR.snapshot.tmp."* 2>/dev/null || true
+  else
     # `-v` removes the anonymous volumes of THIS REMOVED CONTAINER only
     # (postgres:16.16-alpine declares `VOLUME /var/lib/postgresql/data`, so every
     # container we create gets one). Without it each invocation leaked one
@@ -829,7 +839,8 @@ NO_MODULES_MSG="scripts/test: could not enumerate go.work modules (go/jq unavail
 # gateiso.DefaultTestParallelism mirrors the 4 below, so change both together.
 # With module lanes on (#5819, below) the full loops run backend at -p TEST_P
 # and, concurrently, one other module at -p 1: the peak is TEST_P + 1 test
-# binaries, a measured assumption, not TEST_P.
+# binaries, a measured assumption, not TEST_P. While the runner package's two
+# halves run side by side (#6573, macOS only) it is TEST_P + 2.
 TEST_P="${FISHHAWK_TEST_P:-4}"
 
 # Go's per-package default is 10m ("go test -timeout d" panics the binary past
@@ -839,6 +850,12 @@ TEST_P="${FISHHAWK_TEST_P:-4}"
 # runner's gate env is a default-deny allow-list (gateenv.go), so the verify
 # gate always runs with the 20m default. `single` stays a raw passthrough.
 TEST_TIMEOUT="${FISHHAWK_TEST_TIMEOUT:-20m}"
+
+# The runner's main package is tested in two halves, `-run X` and `-skip X` of
+# this one regex: in CI by scripts/ci-test-leg (#3882), in the full loops by
+# scripts/go-test-split (#6573). It must stay free of spaces and '|'.
+RUNNER_MAIN="./cmd/fishhawk-runner"
+RUNNER_SPLIT='^TestRun'
 
 # --------------------------------------------------------------------------
 # Module lanes (#5819)
@@ -989,9 +1006,21 @@ _lane_cleanup() {
 }
 
 # _loop_argv <i> <p>: set LOOP_ARGV to module i's exact go test argv at -p <p>.
-# Both modes share it, so the sequential argv is today's, byte for byte.
+# Both modes share it, so the sequential argv is today's, byte for byte. The
+# runner module goes through scripts/go-test-split (#6573), which replaces
+# ./... and joins the parts' profiles into the module's one LOOP_PROF file.
 _loop_argv() {
   local i="$1" p="$2"
+  if [ "$(_absorb_norm_dir "${LOOP_MODS[$i]}")" = "runner" ]; then
+    LOOP_ARGV=("$ROOT/scripts/go-test-split" "$RUNNER_MAIN" "$RUNNER_SPLIT")
+    if [ "$LOOP_KIND" = "cov" ] && [ -n "${LOOP_PKGS[$i]:-}" ]; then
+      LOOP_ARGV+=("${LOOP_PROF[$i]}" -race -p "$p" -timeout "$TEST_TIMEOUT" -covermode=atomic \
+        "-coverpkg=${LOOP_PKGS[$i]}")
+    else
+      LOOP_ARGV+=(- -race -p "$p" -timeout "$TEST_TIMEOUT")
+    fi
+    return 0
+  fi
   if [ "$LOOP_KIND" != "cov" ]; then
     LOOP_ARGV=(go test -race -p "$p" -timeout "$TEST_TIMEOUT" ./...)
   elif [ -n "${LOOP_PKGS[$i]:-}" ]; then
@@ -1089,7 +1118,7 @@ _lane_grace_steps() {
 
 # _stop_module_lane: EXIT-trap step 1. Stops a live narrow lane: STOP the lane
 # (it can neither start its next module nor fork), enumerate its children while
-# it is stopped (pgrep -P plus descendants to depth 4, best effort; without a
+# it is stopped (pgrep -P plus descendants to depth 8, best effort; without a
 # working pgrep, current.pid only — a declared best-effort arm), TERM them,
 # KILL survivors after LANE_STOP_GRACE, then KILL and reap the lane. Processes
 # a child forks after the enumeration (go's compile and test binaries) are
@@ -1111,7 +1140,7 @@ _stop_module_lane() {
     front="$("$LANE_PGREP" -P "$LANE_PID" 2>/dev/null)" || front=""
     kids="$front"
     # One pgrep per depth level: -P takes a comma-separated parent list.
-    while [ -n "$front" ] && [ "$depth" -lt 4 ]; do
+    while [ -n "$front" ] && [ "$depth" -lt 8 ]; do
       depth=$((depth + 1))
       c="$(printf '%s,' $front)"
       next="$("$LANE_PGREP" -P "${c%,}" 2>/dev/null)" || next=""
@@ -2390,9 +2419,11 @@ _absorb_attest_token_ok() {
 # File greps only — never a pipe into a quiet grep (#4233). `build`: go test's
 # own `[build failed]` / `[setup failed]` marker. `other`: no `FAIL<TAB>` package
 # line at all, i.e. a module-level error (go.mod, toolchain) where no package
-# ran. `tests`: otherwise. `unclassified`: no log (no nonce-mode log dir).
+# ran; or a scripts/go-test-split run (#6573) in which a part failed without one,
+# or whose three parts did not all report an exit status: another part's flake
+# must not hide a lost one. `tests`: otherwise. `unclassified`: no log (no nonce-mode log dir).
 _absorb_classify_log() {
-  local log="$1"
+  local log="$1" parts
   if [ -z "$log" ] || [ ! -f "$log" ]; then
     echo unclassified
     return 0
@@ -2401,9 +2432,17 @@ _absorb_classify_log() {
     echo build
     return 0
   fi
-  if ! grep -q $'^FAIL\t' "$log" 2>/dev/null; then
+  if ! grep -q $'^FAIL\t' "$log" 2>/dev/null \
+     || grep -q '^scripts/test: split .*: failed without a package result$' "$log" 2>/dev/null; then
     echo other
     return 0
+  fi
+  if grep -q '^scripts/test: split ' "$log" 2>/dev/null; then
+    parts="$(grep -c '^scripts/test: split .*: exit [0-9][0-9]*, [0-9][0-9]*s$' "$log" 2>/dev/null)" || parts=0
+    if [ "$parts" != "3" ]; then
+      echo other
+      return 0
+    fi
   fi
   echo tests
 }
@@ -3820,6 +3859,15 @@ usage: scripts/test single <args>
 example: scripts/test single -run TestNotifyPlanReady ./backend/internal/issuecomment/...
 EOF
     exit 1
+  fi
+  # The focused test may use the shared Postgres container: without a lease, any
+  # other invocation that ends would remove it under this one (#6597).
+  # As the last holder it leaves the container: a `single` from an older checkout
+  # takes no lease and could still be using it.
+  LEASE_KEEP_CONTAINER=1
+  _arm_container_lease
+  if command -v docker >/dev/null 2>&1 && [ ! -e "$LEASE_DIR/$(_lease_token)" ]; then
+    echo "scripts/test: WARNING: no container lease recorded in $LEASE_DIR (its lock is held or it is not writable); another scripts/test run that ends may remove the test database under this one" >&2
   fi
   go test -race "$@"
 }

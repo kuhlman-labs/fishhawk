@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/firstofficer"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/hostdispatcher"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
@@ -55,9 +59,14 @@ type crPG struct {
 // opt edits the Config, over the fixture's pool, before New.
 func newCRPG(t *testing.T, limits captainrequest.Limits, vis RepoVisibility, opts ...func(*Config, *pgxpool.Pool)) *crPG {
 	t.Helper()
+	return newCRPGWithNow(t, limits, vis, nil, opts...)
+}
+
+func newCRPGWithNow(t *testing.T, limits captainrequest.Limits, vis RepoVisibility, now func() time.Time, opts ...func(*Config, *pgxpool.Pool)) *crPG {
+	t.Helper()
 	pool := pgtest.NewPool(t)
 	ar := audit.NewPostgresRepository(pool)
-	desk := captainrequest.NewDesk(pool, captainrequest.Options{Limits: limits})
+	desk := captainrequest.NewDesk(pool, captainrequest.Options{Limits: limits, Now: now})
 	acct := uuid.New()
 	if _, err := pool.Exec(context.Background(), `INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, acct, "acct-"+acct.String()[:8]); err != nil {
 		t.Fatalf("seed account: %v", err)
@@ -164,13 +173,17 @@ func (f *crPG) raise(t *testing.T, who Identity, repo, question string) string {
 func crRequestID(t *testing.T, body []byte) string {
 	t.Helper()
 	var v struct {
-		ID      string `json:"id"`
-		Request struct {
+		SentSequence *int64 `json:"sent_sequence"`
+		ID           string `json:"id"`
+		Request      struct {
 			ID string `json:"id"`
 		} `json:"request"`
 	}
 	if err := json.Unmarshal(body, &v); err != nil {
 		t.Fatalf("decode: %v (%s)", err, body)
+	}
+	if v.SentSequence != nil || (v.ID == "") == (v.Request.ID == "") {
+		t.Fatalf("expected one request variant, got %s", body)
 	}
 	if v.ID != "" {
 		return v.ID
@@ -1294,9 +1307,14 @@ func TestCaptainRequestRoutes_HandlerChain(t *testing.T) {
 // id, an OPEN run block for a request that names it.
 func (f *crPG) crSeedOpenRun(t *testing.T) string {
 	t.Helper()
+	return f.crRun(t, crRepo, "running")
+}
+
+func (f *crPG) crRun(t *testing.T, repo, state string) string {
+	t.Helper()
 	id := uuid.New()
 	if _, err := f.pool.Exec(context.Background(), `INSERT INTO runs (id, repo, workflow_id, workflow_sha, trigger_source, state, runner_kind, account_id)
-		VALUES ($1, $2, 'feature_change', 'sha', 'cli', 'running', 'local', $3)`, id, crRepo, f.account); err != nil {
+		VALUES ($1, $2, 'feature_change', 'sha', 'cli', $4, 'local', $3)`, id, repo, f.account, state); err != nil {
 		t.Fatalf("seed run: %v", err)
 	}
 	return id.String()
@@ -1361,4 +1379,442 @@ func TestCaptainRequestList_OpenBlocksOrderAndDefault(t *testing.T) {
 	if ids, _ := list(""); !slices.Equal(ids, []string{two, none}) {
 		t.Errorf("default list after withdraw = %v, want [%s %s] (closed omitted)", ids, two, none)
 	}
+}
+
+// A fixed instant far from wall time makes a second clock observable.
+var crInstant = time.Date(2024, 1, 15, 12, 0, 0, 0, time.UTC)
+
+func crEscalation(anchor crewmessage.Anchor) crewmessage.Message {
+	return crewmessage.Message{
+		SchemaVersion: crewmessage.SchemaVersion, Type: crewmessage.TypeEscalation,
+		SenderRole: crewmessage.RolePlanner, RecipientRole: crewmessage.RoleCaptain, Anchor: anchor,
+		Payload:  crewmessage.Payload{Summary: "CREW-SUMMARY", RecommendedDefault: "CREW-DEFAULT", Tradeoffs: "CREW-TRADEOFFS"},
+		Evidence: []crewmessage.EvidenceReference{{Kind: crewmessage.EvidenceURL, Ref: "https://example.org/CREW-EVIDENCE"}},
+	}
+}
+
+func (f *crPG) crSend(t *testing.T, msg crewmessage.Message, root *int64) int64 {
+	t.Helper()
+	row, err := crewmessage.NewMailbox(f.pool, 0).Send(t.Context(), crewmessage.SendParams{
+		RawMessage: []byte(crJSON(t, msg)), AccountID: &f.account, ThreadRootSequence: root,
+		Actor: crewmessage.Actor{Kind: audit.ActorAgent, Subject: operatorAgentSubject},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return row.SentSequence
+}
+
+// Use the chain appenders for exact times and deliberately unrelated rulings.
+func (f *crPG) crAppend(t *testing.T, runID, category string, at time.Time, body any) int64 {
+	t.Helper()
+	payload := json.RawMessage(crJSON(t, body))
+	k, subject := audit.ActorUser, "github:alice"
+	var e *audit.Entry
+	var err error
+	if runID == "" {
+		e, err = f.audit.AppendGlobalChained(t.Context(), audit.GlobalChainAppendParams{
+			AccountID: &f.account, Category: category, Timestamp: at, Payload: payload, ActorKind: &k, ActorSubject: &subject,
+		})
+	} else {
+		e, err = f.audit.AppendChained(t.Context(), audit.ChainAppendParams{
+			RunID: uuid.MustParse(runID), Category: category, Timestamp: at, Payload: payload, ActorKind: &k, ActorSubject: &subject,
+		})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e.Sequence
+}
+
+func (f *crPG) crRoot(t *testing.T, anchor crewmessage.Anchor, at time.Time) int64 {
+	t.Helper()
+	return f.crAppend(t, anchor.RunID, crewmessage.CategorySent, at, map[string]any{"message": crEscalation(anchor)})
+}
+
+func (f *crPG) crRule(t *testing.T, runID string, seq int64, word string, at time.Time) {
+	t.Helper()
+	f.crAppend(t, runID, crewmessage.CategoryDisposed, at, map[string]any{
+		"disposition": word, "sent_sequence": seq, "thread_root_sequence": seq, "reason": "CREW-REASON",
+	})
+}
+
+func crRef(seq int64) string { return fmt.Sprintf("crew-%d", seq) }
+
+// Validate the closed reference shape before using its identity.
+func crItemID(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["sent_sequence"]; !ok {
+		return crRequestID(t, raw)
+	}
+	var ref escalationReference
+	var anchor map[string]string
+	if len(fields) != 4 || fields["age_seconds"] == nil || json.Unmarshal(raw, &ref) != nil || ref.SentSequence <= 0 || ref.SenderRole != "planner" ||
+		json.Unmarshal(fields["anchor"], &anchor) != nil || len(anchor) != 1 || (ref.Anchor.RunID == "" && ref.Anchor.Repository == "" && ref.Anchor.IssueRef == "") {
+		t.Fatalf("unexpected reference: %s", raw)
+	}
+	return crRef(ref.SentSequence)
+}
+
+// Compare every one-item page, including its metadata, with the unpaged result.
+func (f *crPG) crWalk(t *testing.T, q string, closed int, truncated bool, want ...string) []json.RawMessage {
+	t.Helper()
+	get := func(query string) crListPage {
+		t.Helper()
+		return crCheckPage(t, f.do(t, "list", "", query, "", f.session("github:alice"), nil), closed, truncated)
+	}
+	full := get(q)
+	var ids []string
+	for _, item := range full.Items {
+		ids = append(ids, crItemID(t, item))
+	}
+	if full.Next != "" || !slices.Equal(ids, want) {
+		t.Fatalf("%q: got %v, want %v", q, ids, want)
+	}
+	cursor := ""
+	for i, item := range full.Items {
+		page := get(q + "&limit=1&cursor=" + url.QueryEscape(cursor))
+		if len(page.Items) != 1 || !bytes.Equal(page.Items[0], item) || (page.Next == "") != (i == len(full.Items)-1) {
+			t.Fatalf("%q page %d: %+v, want %s", q, i, page, item)
+		}
+		cursor = page.Next
+	}
+	return full.Items
+}
+
+func (f *crPG) crHeads(t *testing.T) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := f.pool.QueryRow(t.Context(), `SELECT jsonb_build_object(
+ 'heads',(SELECT jsonb_agg(h ORDER BY run_id) FROM (SELECT run_id,max(sequence) FROM audit_entries GROUP BY run_id) h),
+ 'crew',(SELECT jsonb_agg(c ORDER BY sent_sequence) FROM crew_messages c),
+ 'requests',(SELECT jsonb_agg(c ORDER BY raised_sequence) FROM captain_requests c))`).Scan(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestCaptainRequestList_MixedPages(t *testing.T) {
+	now := crInstant
+	f := newCRPGWithNow(t, captainrequest.Limits{}, nil, func() time.Time { return now })
+	repo := crewmessage.Anchor{Repository: crRepo}
+	issue := crewmessage.Anchor{IssueRef: crRepo + "#17"}
+	live, done := f.crSeedOpenRun(t), f.crRun(t, crRepo, "succeeded")
+	tied := f.crSend(t, crEscalation(repo), nil)
+	if err := f.pool.QueryRow(t.Context(), `SELECT ts FROM audit_entries WHERE sequence=$1`, tied).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	decision := f.raise(t, f.alice(), crRepo, "Release?")
+	closed := f.raise(t, f.alice(), crRepo, "Defer?")
+	if w := f.do(t, "withdraw", closed, "repository="+crRepo, crCloseBody, f.alice(), nil); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	now = now.Add(2500 * time.Millisecond)
+	running := f.crRoot(t, crewmessage.Anchor{RunID: live}, now.Add(time.Second))
+	ended := f.crRoot(t, crewmessage.Anchor{RunID: done}, now.Add(-time.Hour))
+	old := f.crRoot(t, repo, now.Add(-10*24*time.Hour))
+	recent := f.crRoot(t, issue, now.Add(-5*time.Second))
+	f.crRule(t, live, running, "expired", now.Add(2*time.Second))
+	f.crRule(t, done, ended, "expired", now)
+	f.crRule(t, "", old, "expired", now.Add(-8*24*time.Hour))
+	f.crRule(t, "", recent, "expired", now)
+	for _, word := range []string{"accepted", "rejected"} {
+		f.crRule(t, "", f.crRoot(t, repo, now), word, now)
+	}
+	foreign := crewmessage.Anchor{Repository: crHidden}
+	extra := f.crRoot(t, foreign, now)
+	f.crRule(t, "", f.crRoot(t, foreign, now.Add(-12*24*time.Hour)), "expired", now.Add(-9*24*time.Hour))
+	before := f.crHeads(t)
+	q := "repository=" + crRepo
+	open := f.crWalk(t, q, 2, false, crRef(running), crRef(recent), decision, crRef(tied))
+	f.crWalk(t, q+"&state=closed", 2, false, crRef(old), crRef(ended), closed)
+	f.crWalk(t, q+"&state=all", 2, false, crRef(running), crRef(old), crRef(ended), crRef(recent), decision, closed, crRef(tied))
+	f.crWalk(t, "", 3, false, crRef(running), crRef(recent), decision, crRef(tied), crRef(extra))
+	for i, age := range map[int]int64{0: 0, 1: 5, 3: 2} {
+		var e escalationReference
+		if json.Unmarshal(open[i], &e) != nil || e.AgeSeconds != age {
+			t.Fatalf("want age %d: %s", age, open[i])
+		}
+	}
+	for _, filter := range []string{"kind=decision", "raised_by=github:alice"} {
+		f.crWalk(t, filter, 0, false, decision)
+	}
+	f.crWalk(t, "kind=action", 0, false)
+	for _, state := range captainrequest.AllStates[1:] {
+		var want []string
+		if state == captainrequest.StateWithdrawn {
+			want = []string{closed}
+		}
+		f.crWalk(t, "state="+string(state), 0, false, want...)
+	}
+	if !reflect.DeepEqual(before, f.crHeads(t)) {
+		t.Fatal("list changed audit heads or projections")
+	}
+}
+
+func TestCaptainRequestList_ChainAuthority(t *testing.T) {
+	f := newCRPGWithNow(t, captainrequest.Limits{}, nil, func() time.Time { return crInstant })
+	runA, runB := f.crSeedOpenRun(t), f.crSeedOpenRun(t)
+	send := func(run string) int64 {
+		anchor := crewmessage.Anchor{RunID: run}
+		if run == "" {
+			anchor.Repository = crRepo
+		}
+		return f.crSend(t, crEscalation(anchor), nil)
+	}
+	a, b, c, d := send(runA), send(runA), send(""), send("")
+	if _, err := f.pool.Exec(t.Context(), `DELETE FROM crew_messages WHERE sent_sequence=$1`, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE crew_messages SET state='accepted' WHERE sent_sequence=$1`, b); err != nil {
+		t.Fatal(err)
+	}
+	f.crRule(t, runB, a, "accepted", crInstant)
+	f.crRule(t, "", b, "rejected", crInstant)
+	f.crRule(t, runA, c, "accepted", crInstant)
+	other := *f
+	other.account = f.newAccount(t)
+	other.crRule(t, "", d, "rejected", crInstant)
+	f.crWalk(t, "state=all", 0, false, crRef(a), crRef(b), crRef(c), crRef(d))
+	f.crRule(t, runA, a, "accepted", crInstant)
+	f.crRule(t, runA, b, "rejected", crInstant)
+	f.crRule(t, "", c, "rejected", crInstant)
+	f.crRule(t, "", d, "accepted", crInstant)
+	f.crWalk(t, "state=all", 0, false)
+}
+
+func TestCaptainRequestList_SeparateLimits(t *testing.T) {
+	limits := captainrequest.DefaultLimits()
+	limits.ListScanMax, limits.EscalationListMax = 3, 2
+	f := newCRPGWithNow(t, limits, nil, func() time.Time { return crInstant })
+	var baseline []string
+	for _, question := range []string{"First?", "Second?", "Third?"} {
+		baseline = append(baseline, f.raise(t, f.alice(), crRepo, question))
+	}
+	f.crWalk(t, "", 0, false, baseline...)
+	repo, other := crewmessage.Anchor{Repository: crRepo}, crewmessage.Anchor{Repository: crHidden}
+	first := f.crRoot(t, repo, crInstant.Add(-2*time.Hour))
+	second := f.crRoot(t, repo, crInstant.Add(-time.Hour))
+	with := func(a, b int64) []string { return append([]string{crRef(a), crRef(b)}, baseline...) }
+	f.crWalk(t, "", 0, false, with(first, second)...)
+	var old []int64
+	for i := range 3 {
+		seq := f.crRoot(t, other, crInstant.Add(time.Duration(i-15)*24*time.Hour))
+		f.crRule(t, "", seq, "expired", crInstant.Add(-8*24*time.Hour))
+		old = append(old, seq)
+	}
+	// Count-only history does not compete for open slots.
+	f.crWalk(t, "", 3, false, with(first, second)...)
+	// The newest root has a live run block and outranks both earlier sends.
+	live := f.crRoot(t, crewmessage.Anchor{RunID: f.crRun(t, crHidden, "running")}, crInstant.Add(time.Hour))
+	f.crWalk(t, "", 3, true, with(live, first)...)
+	f.crWalk(t, "state=closed", 3, true, crRef(old[0]), crRef(old[1]))
+	f.crWalk(t, "state=all", 3, true, with(live, old[0])...)
+	f.crWalk(t, "repository="+crRepo, 0, false, with(first, second)...)
+	f.crWalk(t, "kind=decision", 0, false, baseline...)
+	f.raise(t, f.alice(), crRepo, "Fourth?")
+	for _, q := range []string{"", "kind=decision"} {
+		w := f.do(t, "list", "", q, "", f.alice(), nil)
+		var env errorEnvelope
+		if w.Code != 422 || json.Unmarshal(w.Body.Bytes(), &env) != nil || env.Error.Code != "captain_request_list_too_broad" ||
+			!reflect.DeepEqual(env.Error.Details["narrow_by"], []any{"state", "kind", "repository", "raised_by"}) {
+			t.Errorf("four requests %q: want 422 and narrowing filters, got %d %s", q, w.Code, w.Body)
+		}
+	}
+}
+
+func TestCaptainRequestList_SingleClock(t *testing.T) {
+	limits := captainrequest.DefaultLimits()
+	expiry := crInstant.Add(-limits.StaleAge)
+	now, calls, step := expiry, 0, false
+	f := newCRPGWithNow(t, limits, nil, func() time.Time {
+		calls++
+		if step && calls > 1 {
+			return now.Add(2 * time.Second)
+		}
+		return now
+	})
+	id := f.raise(t, f.alice(), crRepo, "Choose a date?")
+	old := f.crRoot(t, crewmessage.Anchor{Repository: crRepo}, crInstant.Add(-20*24*time.Hour))
+	f.crRule(t, "", old, "expired", expiry)
+	recent := f.crRoot(t, crewmessage.Anchor{IssueRef: crRepo + "#17"}, crInstant.Add(-3500*time.Millisecond))
+	for _, who := range []Identity{f.session("github:alice"), f.alice()} {
+		for _, q := range []string{"", "state=all"} {
+			read := func(seconds int, stepped bool) string {
+				t.Helper()
+				now, calls, step = crInstant.Add(time.Duration(seconds)*time.Second), 0, stepped
+				w := f.do(t, "list", "", q, "", who, nil)
+				if calls != 1 {
+					t.Errorf("list clock sampled %d times, want once", calls)
+				}
+				stale := seconds > 0
+				count := 0
+				ages := map[int64]int64{recent: int64(3 + seconds), old: int64(20*86400 + seconds)}
+				if stale {
+					count = 1
+					if q == "" {
+						delete(ages, old)
+					}
+				}
+				p := crCheckPage(t, w, count, false)
+				requests := 0
+				for _, item := range p.Items {
+					var row struct {
+						Seq     int64                     `json:"sent_sequence"`
+						Age     int64                     `json:"age_seconds"`
+						Stale   *bool                     `json:"stale"`
+						Request *captainrequest.AgentView `json:"request"`
+					}
+					if err := json.Unmarshal(item, &row); err != nil {
+						t.Fatal(err)
+					}
+					if row.Seq != 0 {
+						if age, ok := ages[row.Seq]; !ok || row.Age != age {
+							t.Errorf("sequence %d: age %d, expected %v", row.Seq, row.Age, ages)
+						}
+						delete(ages, row.Seq)
+						continue
+					}
+					requests++
+					if crRequestID(t, item) != id {
+						t.Fatal(string(item))
+					}
+					if who.SessionID != "" {
+						if row.Stale == nil || *row.Stale != stale {
+							t.Errorf("session stale should be %t at +%ds: %s", stale, seconds, item)
+						}
+					} else {
+						view := row.Request
+						if view == nil || view.Stale != stale || view.Rendered.Text == "" || view.Rendered.Markdown == "" ||
+							strings.Contains(view.Rendered.Text, "stale") != stale || strings.Contains(view.Rendered.Markdown, "stale") != stale {
+							t.Errorf("D6 stale should be %t in both forms at +%ds: %s", stale, seconds, item)
+						}
+					}
+				}
+				if len(ages) != 0 || requests != 1 {
+					t.Errorf("missing ages %v, requests %d: %s", ages, requests, w.Body)
+				}
+				return w.Body.String()
+			}
+			fixed := read(0, false)
+			if read(0, true) != fixed {
+				t.Error("stepping clock changed list bytes at T")
+			}
+			if read(2, false) == fixed {
+				t.Error("T+2s did not change response")
+			}
+		}
+	}
+}
+
+func TestCaptainRequestList_HiddenEscalations(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mixed=%t", mixed), func(t *testing.T) {
+			limits := captainrequest.DefaultLimits()
+			limits.ListScanMax, limits.EscalationListMax = 2, 2
+			mirror := newFakeRepoVisibility(map[string]bool{crRepo: true})
+			f := newCRPGWithNow(t, limits, mirror, func() time.Time { return crInstant })
+			session := f.session("github:alice")
+			if mixed {
+				for _, question := range []string{"Ship?", "Wait?"} {
+					f.raise(t, f.alice(), crRepo, question)
+					f.crRoot(t, crewmessage.Anchor{Repository: crRepo}, crInstant)
+				}
+			}
+			read := func() map[string]string {
+				t.Helper()
+				pages := map[string]string{}
+				for _, state := range []string{"", "state=closed", "state=all"} {
+					cursor := ""
+					for i := 0; i < 4; i++ {
+						query := state + "&limit=1&cursor=" + url.QueryEscape(cursor)
+						w := f.do(t, "list", "", query, "", session, nil)
+						page := crCheckPage(t, w, 0, false)
+						pages[query] = w.Body.String()
+						cursor = page.Next
+						if cursor == "" {
+							break
+						}
+					}
+					if cursor != "" {
+						t.Fatal("unexpected fifth page")
+					}
+				}
+				return pages
+			}
+			before := read()
+			old := crInstant.Add(-10 * 24 * time.Hour)
+			for _, anchor := range []crewmessage.Anchor{{Repository: crHidden}, {IssueRef: crHidden + "#23"}, {RunID: f.crRun(t, crHidden, "failed")}} {
+				f.crRule(t, anchor.RunID, f.crRoot(t, anchor, old), "expired", old)
+			}
+			if !reflect.DeepEqual(read(), before) {
+				t.Fatal("hidden history changed page bytes")
+			}
+			for _, anchor := range []crewmessage.Anchor{{Repository: crHidden}, {IssueRef: crHidden + "#23"}, {RunID: f.crRun(t, crHidden, "running")}, {DecisionRecordID: uuid.NewString()}, {IssueRef: "23"}} {
+				f.crRoot(t, anchor, old)
+			}
+			if !reflect.DeepEqual(read(), before) {
+				t.Fatal("hidden or unsupported entries changed page bytes")
+			}
+			mirror.visible[crHidden] = true
+			for _, q := range []string{"", "state=closed", "state=all"} {
+				p := crCheckPage(t, f.do(t, "list", "", q, "", session, nil), 3, true)
+				if len(p.Items) < 2 || !strings.HasPrefix(crItemID(t, p.Items[0]), "crew-") {
+					t.Fatalf("grant did not expose roots: %+v", p)
+				}
+			}
+		})
+	}
+}
+
+func crListFailure(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	if w.Code != status || crCode(t, w) != code {
+		t.Fatalf("want %d %s, got %d %s", status, code, w.Code, w.Body)
+	}
+	for _, key := range []string{"items", "next_cursor", "closed_escalation_count", "escalations_truncated", "escalation_completeness_notice", "sent_sequence", "CREW-", "PRIVATE-", "runs.state", "r.state", "mirror down", crHidden} {
+		if strings.Contains(w.Body.String(), key) {
+			t.Errorf("leaked %q: %s", key, w.Body)
+		}
+	}
+}
+
+func TestCaptainRequestList_EscalationFaults(t *testing.T) {
+	f := newCRPG(t, captainrequest.Limits{}, fakeErrOnRepoVisibility{allowed: crRepo, failing: crHidden})
+	id := f.raise(t, f.alice(), crRepo, "PRIVATE-request?")
+	f.crRoot(t, crewmessage.Anchor{Repository: crHidden}, crInstant)
+	session := f.session("github:alice")
+	crListFailure(t, f.do(t, "list", "", "", "", session, nil), 503, "service_unavailable")
+	// The block-free request needs no run lookup. Break only the crew read.
+	if _, err := f.pool.Exec(t.Context(), `ALTER TABLE runs RENAME COLUMN state TO missing_state`); err != nil {
+		t.Fatal(err)
+	}
+	crListFailure(t, f.do(t, "list", "", "", "", f.alice(), nil), 500, "internal_error")
+	f.crWalk(t, "kind=decision", 0, false, id)
+	f.crWalk(t, "raised_by=github:alice", 0, false, id)
+	f.crWalk(t, "state=done", 0, false)
+}
+
+func TestCaptainRequestList_Guards(t *testing.T) {
+	f := newCRPG(t, captainrequest.Limits{}, fakeErrOnRepoVisibility{allowed: crRepo})
+	f.crRoot(t, crewmessage.Anchor{Repository: crRepo}, crInstant)
+	for _, tc := range []struct {
+		who    Identity
+		query  string
+		status int
+		code   string
+	}{
+		{Identity{}, "", 401, "authentication_required"},
+		{f.bearer("mcp:run:"+uuid.NewString(), "read:audit"), "", 403, "captain_request_identity_refused"},
+		{f.bearer("github:bob", "write:stages"), "", 403, "insufficient_scope"},
+		{f.session("github:alice"), "repository=" + crHidden, 403, "repo_forbidden"},
+	} {
+		crListFailure(t, f.do(t, "list", "", tc.query, "", tc.who, nil), tc.status, tc.code)
+	}
+	f.srv.cfg.CaptainRequestDesk = nil
+	crListFailure(t, f.do(t, "list", "", "", "", f.alice(), nil), 503, "captain_requests_unconfigured")
 }

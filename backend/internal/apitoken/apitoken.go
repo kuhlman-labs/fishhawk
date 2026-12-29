@@ -84,9 +84,9 @@ type Token struct {
 	// token (e.g. "github"). Empty for static tokens.
 	Provider string
 
-	// ForgeHost and ForgeUserID bind a dedicated device credential to
-	// its issuer's canonical authority and immutable user ID. Both are
-	// zero for ordinary and legacy tokens.
+	// ForgeHost and ForgeUserID name the account that signed in: the forge's
+	// canonical authority and the immutable user ID. Both are zero for static
+	// and legacy tokens, and when the sign-in verified no number.
 	ForgeHost   string
 	ForgeUserID int64
 
@@ -171,6 +171,15 @@ type OAuthIssuer interface {
 	// account context, and is authorized by the operator-repo permission
 	// gate, so its tokens are operator-class credentials.
 	IssueOAuth(ctx context.Context, subject string, scopes []string, provider string) (*Token, error)
+}
+
+// IdentifiedIssuer is IssueOAuth for a user whose numeric forge account the
+// sign-in verified. The row stores that number and its host, so that a later
+// holder of the same login is not taken for this user. It refuses
+// RatificationScope: a dedicated credential comes from RatificationIssuer only.
+type IdentifiedIssuer interface {
+	Repository
+	IssueIdentifiedOAuth(ctx context.Context, user identity.ForgeUser, scopes []string) (*Token, error)
 }
 
 // RatificationIssuer mints an accountless, single-scope credential for

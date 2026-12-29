@@ -30,10 +30,13 @@ import (
 type driverTrial struct {
 	*claimFixture
 	sessionProbe
-	driver driver
-	dsn    string
-	b      *budget
-	id     sessionIdentity
+	driver   driver
+	dsn      string
+	b        *budget
+	id       sessionIdentity
+	proofs   int
+	started  time.Time
+	verified func(sessionIdentity, time.Time)
 }
 
 func newDriverTrial(t *testing.T, db *fixture) *driverTrial {
@@ -51,8 +54,16 @@ func (a *driverTrial) History(ctx context.Context, service string) (history, err
 }
 
 func (a *driverTrial) VerifyService(ctx context.Context, service string, id sessionIdentity) error {
+	if err := a.owner.VerifyService(ctx, service, id); err != nil {
+		return err
+	}
 	a.id = id
-	return a.owner.VerifyService(ctx, service, id)
+	a.proofs++
+	if a.verified != nil {
+		a.verified(id, a.started)
+		a.verified = nil // The locked recheck is a separate proof.
+	}
+	return nil
 }
 
 func (a *driverTrial) run(ctx context.Context) (result, error) {
@@ -60,6 +71,7 @@ func (a *driverTrial) run(ctx context.Context) (result, error) {
 	start := d.start
 	d.start = func(ctx context.Context, v attempt) *budget {
 		a.b = start(ctx, v)
+		a.started = a.b.acquisitionEvidence().Started
 		return a.b
 	}
 	return d.run(ctx, a.dsn, a.input, a.proof)
@@ -134,6 +146,7 @@ func (a *driverTrial) checkPublished(t *testing.T, db *fixture, lower time.Time)
 func TestCutoverAbort(t *testing.T) {
 	db := newFixture(t)
 	a := newDriverTrial(t, db)
+	obs := receiptObsFollow(t, db, a)
 	files, tip := migrationSource(t)
 	args := seedProbes(t, db.writer, createOldRun(t, db.writer, "failed").ID, tip)
 	before := snapshot(t, db)
@@ -155,8 +168,12 @@ func TestCutoverAbort(t *testing.T) {
 		t.Fatal("installation did not stop at completed insert")
 	}
 	a.checkExit(t, db, r, true, 0, 1)
-	before.requireChanges(t, checkInert(t, db, args, tip))
 	requireOutcome(t, r, err, aborted, "install: cutover observation insert failed")
+	obs.open(t)
+	ev := finishReceiptObserver(obs.o, obs.binding, receiptObsTerminal{result: r})
+	obs.check(t, db, a, r, ev, receiptObsMissing)
+	before.requireChanges(t, checkInert(t, db, args, tip))
+	replayDenied(t, db, a, a.want.ObservationID)
 	name := fmt.Sprintf("%04d_after_abort", tip+1)
 	files[name+".up.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE public.after_abort(id integer)")}
 	files[name+".down.sql"] = &fstest.MapFile{Data: []byte("DROP TABLE public.after_abort")}
@@ -289,11 +306,19 @@ func TestCutoverOutcome(t *testing.T) {
 			a := newDriverTrial(t, db)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			var startup sessionIdentity
 			var tracer *lockTrial
 			var advanced bool
 			switch tc.name {
 			case "startup":
 				a.owner.reader = newFixture(t).reader
+				// VerifyService will fail. Witness exit independently of its handoff.
+				a.configure = func(cfg *pgx.ConnConfig) {
+					cfg.AfterConnect = func(ctx context.Context, c *pgconn.PgConn) error {
+						startup.PID = c.PID()
+						return db.reader.QueryRow(ctx, "SELECT backend_start FROM pg_stat_activity WHERE pid=$1", c.PID()).Scan(&startup.BackendStart)
+					}
+				}
 			case "partial":
 				tracer = &lockTrial{cancelAt: 9}
 				a.configure = func(cfg *pgx.ConnConfig) { cfg.Tracer = tracer }
@@ -336,6 +361,12 @@ func TestCutoverOutcome(t *testing.T) {
 			}
 			before := snapshot(t, db)
 			r, err := a.run(ctx)
+			if tc.name == "startup" {
+				if a.id != (sessionIdentity{}) || a.proofs != 0 {
+					t.Fatalf("published unverified owner pid=%d proofs=%d", a.id.PID, a.proofs)
+				}
+				a.id = startup
+			}
 			if tracer != nil {
 				if advanced || len(tracer.queries) != 10 || tracer.queries[9] != "rollback" {
 					t.Fatal("continued after partial acquisition")
@@ -464,6 +495,7 @@ func seedDriverHistory(t *testing.T, c *pgx.Conn, parent uuid.UUID) {
 func TestCutoverAtomic(t *testing.T) {
 	db := newFixture(t)
 	a := newDriverTrial(t, db)
+	obs := receiptObsFollow(t, db, a)
 	observe := db.connect(t)
 	want := expectedLocks(t, db)
 	tip := int(a.want.Release.Migration)
@@ -531,6 +563,15 @@ func TestCutoverAtomic(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("missing final installation check")
 	}
+	// Never hold the writer barrier for observer I/O. The live sample
+	// can race COMMIT, so the independent grant witness stays mandatory.
+	live := startSQL(func() error {
+		if err := obs.connect(t); err != nil {
+			return err
+		}
+		return sampleReceiptObserver(obs.o)
+	})
+	defer live.join(t)
 	checkGranted(t, observe, w.pid, true, want)
 	var transitioned rundb.Run
 	writer := startSQL(func() error {
@@ -565,6 +606,20 @@ func TestCutoverAtomic(t *testing.T) {
 		t.Fatal("wrong installing session or queued transition")
 	}
 	a.checkExit(t, db, r, true, 1, 0)
+	exit := receiptObsExit(t, observe, w.pid, r.Acquisition.Started)
+	if err := live.join(t); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(obs.probe.queries, receiptObsLocksSQL) {
+		t.Fatal("missing passive lock sample before finish")
+	}
+	terminal := receiptObsTerminal{r, a.observed}
+	status := obs.publishedStatus()
+	ev := finishReceiptObserver(obs.o, obs.binding, terminal)
+	obs.check(t, db, a, r, ev, status)
+	if ev.released && (!ev.readback.row.Observed.Equal(terminal.inserted) || ev.releaseUpper < exit || ev.releaseUpper >= a.want.Total) {
+		t.Fatalf("insert=%v observed=%v exit=%s release=%s total=%s", terminal.inserted, ev.readback.row.Observed, exit, ev.releaseUpper, a.want.Total)
+	}
 	a.checkPublished(t, db, lower)
 	before.requireChanges(t, snapshot(t, db), "constraints", "dependencies", "receipt_cutover_observation", "run_terminal_clocks", "runs", "triggers")
 	c := db.connect(t)

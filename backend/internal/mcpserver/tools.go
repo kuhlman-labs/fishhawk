@@ -25,8 +25,10 @@ import (
 // reaching into os.Getenv directly. Tests substitute an envFunc
 // backed by a literal map; production passes os.Getenv.
 type runResolver struct {
-	api    *apiClient
-	getenv func(string) string
+	api       *apiClient
+	getenv    func(string) string
+	lookupEnv func(string) (string, bool)
+	gateProbe func(context.Context) doctorGateRuntime
 
 	// httpTransport marks the registry as served over an HTTP transport
 	// (fishhawkd's /mcp route, or `fishhawk-mcp --transport http`). When

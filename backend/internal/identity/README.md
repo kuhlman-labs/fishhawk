@@ -19,7 +19,7 @@ The `IdentityProvider` interface (`identity.go`) speaks provider-qualified subje
 
 ### Device identity for ADR credentials (#6355)
 
-GitHub and GitLab implement the optional `DeviceIdentityProvider`. Ordinary device login uses `VerifyAccessToken` and `PermissionLevel`. GitHub needs only the login for ordinary verification. GitLab requires a nonblank username and a positive integer `id` from `/api/v4/user` for both `VerifyAccessToken` and `VerifyUser`. The dedicated, accountless `adr:ratify` credential requires two independent observations.
+GitHub and GitLab implement the optional `DeviceIdentityProvider`. Ordinary device login uses `VerifyDeviceIdentity`, or `VerifyAccessToken` when that read cannot give a number, and `PermissionLevel`. GitHub needs only the login for ordinary verification. GitLab requires a nonblank username and a positive integer `id` from `/api/v4/user` for both `VerifyAccessToken` and `VerifyUser`. The dedicated, accountless `adr:ratify` credential requires two independent observations.
 
 1. `VerifyDeviceIdentity` checks the issuing application [before resolving the owner](#client-binding-4627). It reads the login and positive signed 64-bit integer ID together using the submitted bearer.
 2. `PermissionIdentity` looks up the subject in the configured operator repository. It returns the observed holder and permission tier together. Only permission and membership reads use the deployment repository credential.
@@ -179,4 +179,4 @@ Shipping a per-installation construction path exercised only by tests would be d
 - **GitLab mapping of the "App/installation token" class**: project/group access tokens and CI job tokens (no OAuth application), refused like a personal access token.
 - **Counterfactual vehicles**: `TestVerifyAccessToken_RefusesTokenNotIssuedToClient` / `_RefusesForeignOrMissingIssuer` / `_UnconfiguredClientCredential` / `_IntrospectionRedirectRefused` / `_IntrospectionFailureRefuses` and their `TestGitLabVerifyAccessToken_*` twins plus `_TokenInfoSameOriginRedirectFollowed` / `_TokenInfoSchemeDowngradeRedirectRefused`. Each fake forge's user lookup resolves EVERY token in its table, so only the binding refuses.
 
-**Ordinary device login (E39.3 / #1708)** uses the token-login mint handler (`server/tokens.go::handleTokenLoginMint`, `POST /v0/tokens/login`). It calls `VerifyAccessToken` and gates issuance on `PermissionLevel(OperatorRepo, subject).AtLeast(OperatorMinPermission)` and the operator scope ceiling. `GET /v0/tokens/login` advertises the OAuth `client_id` for the CLI device flow.
+**Ordinary device login (E39.3 / #1708)** uses the token-login mint handler (`server/tokens.go::handleTokenLoginMint`, `POST /v0/tokens/login`). It verifies the token's owner as described above and gates issuance on `PermissionLevel(OperatorRepo, subject).AtLeast(OperatorMinPermission)` and the operator scope ceiling. `GET /v0/tokens/login` advertises the OAuth `client_id` for the CLI device flow.

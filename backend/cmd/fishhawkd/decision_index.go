@@ -39,7 +39,7 @@ func runDecisionIndex(args []string, logSink io.Writer) int {
 
 	fs := flag.NewFlagSet("fishhawkd decision-index "+mode, flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	rebuild := fs.Bool("rebuild", false, "backfill: truncate the index before reconstructing it")
 	dryRun := fs.Bool("dry-run", false, "backfill: extract and count without writing")
 	pageSize := fs.Int("page-size", decisionindex.DefaultPageSize, "backfill: audit entries per keyset page")

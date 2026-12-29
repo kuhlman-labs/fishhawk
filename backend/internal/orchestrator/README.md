@@ -52,7 +52,7 @@ is owned by server/docs/review.md § Review-first human lifecycle.
 
 ## Auto-merge stages (#255 / ADR-017)
 
-Review stages with a check-only gate (`gate.Kind == 'check'`) take a third path — `dispatchAutoMergeStage` calls `githubclient.EnableAutoMerge` (REST GET `/pulls/{n}` for the node id, then GraphQL `enablePullRequestAutoMerge` mutation, default `SQUASH`) against the run's `pull_request_url` and walks the stage straight to `succeeded`.
+Review stages with a check-only gate (`gate.Kind == 'check'`) take a third path — `dispatchAutoMergeStage` calls `githubclient.EnableAutoMerge` (REST GET `/pulls/{n}` for the node id, then GraphQL `enablePullRequestAutoMerge` mutation, default `SQUASH`) against the run's `pull_request_url` and walks the stage straight to `succeeded`. `AutoMergeHold`, wired by `server.New`, is asked first: a pull request another run published is not handed to auto-merge (ADR-180, #5444), and the stage stays `dispatched`, as after a failed forge call: reap it, then retry it.
 
 Fishhawk's role is "queue and step out of the way"; GitHub's auto-merge machinery handles the actual merge once branch protection clears. Failure to enable (auto-merge disabled on the repo, etc.) leaves the stage in `dispatched` and surfaces the error so a fresh `Advance` call retries — same idempotency posture as `workflow_dispatch`.
 

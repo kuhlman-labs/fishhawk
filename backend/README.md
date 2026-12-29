@@ -123,6 +123,11 @@ Apply migrations and start the server:
 
 Override the listen address with `--addr` or `FISHHAWKD_ADDR`.
 
+Flags for credentials (the database URL, tokens, secrets, API keys and the Jira
+account email) take their value from the environment, but `-h` and the text after a
+mistyped flag do not show it. In `fishhawkd`, register such a flag with
+`credentialFlag`.
+
 Optional flags:
 
 - `--start-nonce` (or `FISHHAWKD_START_NONCE`) — per-start opaque identity token echoed by `GET /healthz` as `start_nonce`; unset omits the field. `scripts/dev` sets one per spawn and requires the round-trip in its readiness gate (and consults it in `down`'s port fallback), so it can prove the listener on the port is the daemon it started even across OS pid reuse (#1018).
@@ -209,7 +214,7 @@ The CLI prints the bearer to stdout once. The server stores only its SHA-256 has
 
 **Dedicated ADR credential (#6355).** Run `fishhawk token login --provider github --adr-ratify` or select `--provider gitlab`. The flag requests exactly `["adr:ratify"]` from Fishhawk. The device owner and repository permission holder must match on provider, qualified subject, canonical forge host (including any explicit port) and immutable numeric user ID. The CLI prints the token ID and separate provider file path. Keep both for rotation. `fishhawk token list` shows only ordinary local credentials.
 
-Migration 0141 leaves existing tokens unbound. Only fresh opt-in login can establish the binding. Revoke the old ID as its owner with `DELETE /v0/tokens/{token_id}` before replacing the local entry. Manual ratification and human approval remain unchanged. No ratification routes are active. See [inventory and rollback](internal/apitoken/README.md#inventory-and-rotation), [server checks and diagnostics](internal/server/docs/auth.md#ordinary-and-dedicated-login-6355) and [local cleanup](../credstore/README.md#revoke-and-remove-a-dedicated-credential).
+Migration 0141 leaves existing tokens unbound. Only a fresh `--adr-ratify` login issues a dedicated credential. Ordinary login stores the verified account on its token too, so a stored account alone does not mark a dedicated credential. Revoke the old ID as its owner with `DELETE /v0/tokens/{token_id}` before replacing the local entry. Manual ratification and human approval remain unchanged. No ratification routes are active. See [inventory and rollback](internal/apitoken/README.md#inventory-and-rotation), [server checks and diagnostics](internal/server/docs/auth.md#ordinary-and-dedicated-login-6355) and [local cleanup](../credstore/README.md#revoke-and-remove-a-dedicated-credential).
 
 A token for an operator-agent role instance (ADR-040 D4) uses the subject convention `operator-agent/<role-spec-version>` — e.g. `fishhawkd token issue --subject operator-agent/operator-role-v0` — and gets the same default operator scope set. Issuance rejects an `operator-agent/` subject naming an unrecognized role-spec version; delegated-action audit entries written under such a token record `actor_kind=agent` with the full subject. See `docs/spec/operator-role.md` "Identity and token issuance".
 

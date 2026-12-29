@@ -3486,7 +3486,8 @@ components:
         an operator merge re-invoke forces the probe) a fresh forge snapshot no
         longer reports review required, changes requested or `BLOCKED`.
         `vetoed`, `provider_unsupported` and `identity_provider_unconfigured`
-        yield at once; the other `forge_approval_*` reasons wait at the head for
+        yield at once, as does `operator_publication_held` (the ADR-180 hold,
+        for a reason waiting cannot clear); the other `forge_approval_*` reasons wait at the head for
         the approval window first; `forge_review_required` is precedence row 4
         (the forge refused the pinned merge and reports the pull request still
         needs review or is blocked). The merge-gate reasons (A3.1/A3.2,
@@ -3507,6 +3508,7 @@ components:
         - forge_approval_reviews_truncated
         - forge_approval_provider_unsupported
         - forge_approval_identity_provider_unconfigured
+        - operator_publication_held
         - forge_review_required
         - merge_checks_red
         - merge_checks_pending
@@ -8624,15 +8626,25 @@ components:
             one `kind: host_group` entry per host group sized by ADR-094
             Amendment A6: `verify` (`local-verify:<host>`) and
             `preview-target` (`host:<host>:preview-target`) always, then every
-            other name in the fresh declaration or fishhawkd's
-            `--default-host-group-limit`, sorted. #5746 adds the implement
-            group. Consumers find an entry by `kind` and ignore unknown kinds.
+            other name in the fresh or stale declaration or fishhawkd's
+            `--default-host-group-limit`, sorted. Stale values never govern.
+            A single `kind: implement` entry follows when
+            `implement_ceiling_configured` is true. Consumers
+            find an entry by `kind` and ignore unknown kinds.
           items: { $ref: '#/components/schemas/HostGoverningGroup' }
         host_implement_limit:
           type: integer
           minimum: 1
           maximum: 64
-          description: A fresh valid DECLARED `host_implement_limit`, the ceiling on `local-implement:<host>`. Absent when none is declared; fishhawkd's `--default-host-implement-limit` (ADR-154 D2) is not reported here (#5746 adds the implement group with its source).
+          description: A fresh valid DECLARED `host_implement_limit`, the ceiling on `local-implement:<host>`. Absent when none is declared.
+        implement_ceiling_configured:
+          type: boolean
+          description: Always emitted since issue 5746. True for a fresh implement declaration or fishhawkd implement default, false for no host ceiling. Older servers omit it, leaving the ceiling unknown.
+        ignored_implement_limit:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: Stale implement declaration when there is no governing implement entry to carry it.
         heartbeat:
           type: string
           enum: [fresh, stale, absent, not_configured]
@@ -8666,10 +8678,10 @@ components:
       properties:
         kind:
           type: string
-          description: Open string. Current values `capacity` (`host:<host>:capacity`) and `host_group` (a host group sized by ADR-094 A6); #5746 adds more.
+          description: Open string. Current values `capacity` (`host:<host>:capacity`), `host_group` (ADR-094 A6) and `implement` (host ceiling for `local-implement:<host>`).
         name:
           type: string
-          description: On `kind` `host_group`, the group's `host_group_limits` name (`verify`, `preview-target` or `<n>`); absent on `capacity`.
+          description: On `kind` `host_group`, the group's `host_group_limits` name (`verify`, `preview-target` or `<n>`); absent on `capacity` and `implement`.
         group:
           type: string
           description: The concurrency group key, e.g. `host:<host>:capacity`, `local-verify:<host>` or `host:<host>:preview-target`.
@@ -8679,10 +8691,11 @@ components:
           maximum: 64
         source:
           type: string
-          description: Open string. Current values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity` for capacity, `--default-host-group-limit` for a host group) and `default` (the built-in value, 3 for capacity and 1 for a host group).
+          description: Open string. Current values `declaration` (a fresh heartbeat declaration), `fishhawkd_default` (`--default-host-capacity` for capacity, `--default-host-implement-limit` for implement, `--default-host-group-limit` for a host group) and `default` (the built-in value, 3 for capacity and 1 for a host group).
         declaring_token_id:
           type: string
           description: The declaring heartbeat's token id; present only on `source` `declaration`.
+        ignored_declaration: { $ref: '#/components/schemas/ConcurrencyIgnoredDeclaration' }
     HostDispatcherHeartbeatResponse:
       type: object
       required: [dropped_refusals]
@@ -10703,7 +10716,7 @@ components:
         `dropped` — a fresh row's whole declaration was cleared at ingest
         (ADR-094 A6 item 1). Never on a repository-scoped group, and never
         on a group whose `source` is `declaration`. Omitted when no
-        declaration was ignored; Stage block entries only.
+        declaration was ignored. Used on stage and host governing group entries.
       type: object
       required: [reason]
       properties:
@@ -16215,12 +16228,76 @@ components:
         - $ref: '#/components/schemas/CaptainRequestAgentResponse'
     CaptainRequestList:
       type: object
-      required: [items]
+      description: |
+        One mixed page. For stable data every page repeats the history count,
+        overflow flag and fixed notice, including zero and false values.
+      required: [items, closed_escalation_count, escalations_truncated, escalation_completeness_notice]
       properties:
         items:
           type: array
-          items: { $ref: '#/components/schemas/CaptainRequestResponse' }
+          description: |
+            Recognize supported variants positively and skip others. The top-level
+            keys `kind`, `request` and `sent_sequence` are mutually exclusive.
+            Future variants must use a distinct shape.
+          items:
+            oneOf:
+              - allOf:
+                  - $ref: '#/components/schemas/CaptainRequest'
+                  - type: object
+                    required: [open_blocks]
+                    properties:
+                      open_blocks: { type: integer }
+                      request: false
+                      sent_sequence: false
+              - allOf:
+                  - $ref: '#/components/schemas/CaptainRequestAgentResponse'
+                  - type: object
+                    required: [open_blocks]
+                    properties:
+                      open_blocks: { type: integer }
+                      kind: false
+                      sent_sequence: false
+              - type: object
+                additionalProperties: false
+                required: [sent_sequence, sender_role, anchor, age_seconds]
+                properties:
+                  sent_sequence: { type: integer, format: int64, minimum: 1 }
+                  sender_role: { type: string, description: Validated crew sender role. }
+                  age_seconds: { type: integer, format: int64, minimum: 0, description: 'Whole seconds since send, floored at zero.' }
+                  anchor:
+                    type: object
+                    additionalProperties: false
+                    minProperties: 1
+                    maxProperties: 1
+                    properties:
+                      run_id: { type: string, format: uuid }
+                      repository:
+                        type: string
+                        description: Repository path including nested paths.
+                        maxLength: 255
+                        pattern: '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$'
+                      issue_ref:
+                        type: string
+                        description: 'Exactly owner/name#<n> with a positive decimal int64 issue number.'
+                        pattern: '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[1-9][0-9]*$'
         next_cursor: { type: string, description: Absent on the last page. }
+        closed_escalation_count:
+          type: integer
+          minimum: 0
+          description: |
+            Full visible unruled history within the repository filter before state
+            selection and truncation, including on open pages. Zero with `kind`,
+            `raised_by` or an individual terminal state because these filters exclude escalations.
+        escalations_truncated:
+          type: boolean
+          description: |
+            True exactly when more than `EscalationListMax` visible state-matching
+            references qualify before paging. False with `kind`, `raised_by` or an
+            individual terminal state because these filters exclude escalations.
+        escalation_completeness_notice:
+          type: string
+          const: 'Escalations with decision_record_id, issue_ref outside owner/name#<n>, or run_id without a resolvable repository are omitted.'
+          description: Always present, even when no anchors were omitted.
     CrewMessage:
       type: object
       description: |
@@ -21334,12 +21411,31 @@ paths:
             workflow SHA) whose cached copy is absent (a legacy row) or
             empty (`spec_undeterminable`, no forge read). A run that never
             recorded a workflow spec (no workflow SHA and no cached spec), or
-            whose review stage declares no approval gate, makes no forge read
-            and is not refused. BEHAVIOUR CHANGE: a GitLab-family run whose
+            whose review stage declares no approval gate, is refused only by
+            the publication binding below. BEHAVIOUR CHANGE: a GitLab-family run whose
             review stage declares an approval gate is refused with
             `fold: provider_unsupported` (GitLab approvals carry no revision,
             ADR-112 R6); a gate-less GitLab run is unchanged. Nothing is
             recorded. Approve (or have the veto dismissed), then re-invoke.
+            The operator-publication hold (ADR-180, #5444) answers with the
+            same code and `fold: undetermined` when the approval qualifies
+            but the merge must not proceed. `reason` is
+            `publication_bound_to_another_run` (another run published this
+            pull request; judged for every GitHub run, gate or no gate),
+            `publication_commit_undeclared`, `publication_base_changed` or
+            `publication_quorum_unsupported` (judged only for a run whose
+            workflow is one human review with a required pull request input
+            and an approval gate of `count: 1`, `members` and
+            `not: [author, agent]`, and whose pull request was not opened by
+            a person), or `publication_undetermined` (a read failed or was
+            incomplete), or `publication_repository_mismatch` (the pull
+            request URL is not a pull request link of the run's own
+            repository; judged on that same workflow, and for any GitHub run
+            once its repository has a publication, whoever opened the pull
+            request). For `publication_undetermined`
+            `next_step` is `retry_after`; the others carry an
+            empty string.
+            Nothing writes a publication yet.
             (10) A decomposed parent's review coverage is incomplete
             (`review_coverage_incomplete`, #4219): a SUCCEEDED slice child is
             covered by no successful agent review — neither the parent's
@@ -25203,9 +25299,9 @@ paths:
         stage waiting for a retry, a dispatch hold, a stopped host dispatcher,
         and a campaign's run-level decision marker.
 
-        **Not in this list.** Open captain requests: read
-        `GET /v0/captain-requests`, as the Web UI does. Open crew escalations
-        addressed to the captain: not listed anywhere here yet (#5937, #5940).
+        **Outside this queue.** Read `GET /v0/captain-requests` for open captain
+        requests and captain-addressed escalation references. Now skips the
+        references until #5940.
         An empty, complete list says nothing about either.
 
         **Server-check concerns (ADR-143 D1 / #5228).** A concern with
@@ -25780,7 +25876,7 @@ paths:
   /v0/host-dispatchers/{host}/capacity:
     get:
       operationId: getHostCapacity
-      summary: A host's governing admission limits for the caller's account
+      summary: Host group limits and implement ceiling for the caller's account
       description: |
         ADR-094 Amendment A5 item 3 / #5615. The limits the host-dispatch
         marker would admit `host:<host>:capacity` against, computed through
@@ -25788,8 +25884,10 @@ paths:
         FRESH heartbeat row of the caller's EXACT account and this label
         (`source: declaration`), else fishhawkd's `--default-host-capacity`
         (`fishhawkd_default`), else 3 (`default`). A fresh valid declared
-        `host_implement_limit` is reported independently; fishhawkd's
-        `--default-host-implement-limit` is not reported here. Every other host
+        `host_implement_limit` is reported independently. The implement ceiling
+        (#5746, ADR-154 D3) uses that declaration, else fishhawkd's
+        `--default-host-implement-limit`, else no host ceiling. Each stage
+        takes the lesser of its spec limit and any ceiling. Every other host
         group (ADR-094 Amendment A6) is reported as a `kind: host_group`
         entry with its `name`, governing `limit` and `source`, through the
         marker's own ladder: the fresh row's `host_group_limits` entry
@@ -25815,10 +25913,11 @@ paths:
 
         `groups` is extensible: this release returns one `kind: capacity`
         entry, then one `kind: host_group` entry each for `verify` and
-        `preview-target` and for every other name in the fresh declaration
-        or the fishhawkd default, sorted; #5746 adds the implement group as
-        a new entry. A consumer finds an entry by `kind` and ignores kinds
-        it does not know.
+        `preview-target` and for every other name in the fresh or stale
+        declaration or the fishhawkd default, sorted. A final `kind: implement`
+        entry appears exactly when `implement_ceiling_configured` is true.
+        Entries report ignored declarations alongside their fallbacks. Consumers
+        find entries by `kind` and ignore unknown kinds.
 
         Auth: the limits describe other runs' admission, so a run-bound
         `mcp:run:<uuid>` token is refused `403 run_token_forbidden`. Every
@@ -26645,42 +26744,56 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
     get:
       operationId: listCaptainRequests
-      summary: List captain requests
+      summary: List captain requests and crew escalation references
       description: |
-        E119.2 / #5934 (ADR-159 D5). Lists the caller's account's requests,
-        never another account's. Candidates are read without the state
-        filter; repositories the caller cannot see are dropped BEFORE the scan
-        cap; each candidate's state is re-checked against the chain fold; then
-        the matching set is ordered by open blocking references descending,
-        `raised_at` ascending, kind and number, and paged by offset cursor.
-        Appends nothing.
+        ADR-159 D5 (#5934, #5937). Reads the caller's account only. Rechecks
+        request state on the chain and lists captain-addressed root escalations
+        without an accepted or rejected ruling on their own send sequence on
+        the same chain. A run must resolve to its repository in that account.
+        Global anchors require a repository or a qualified issue. The read
+        appends nothing and is independent of notification delivery.
 
-        **Auth.** The identity guard runs first (as on raise). A token needs
-        `read:audit`. Operator-agent tokens may list. Each item is in the
-        caller's response form (D6): a session gets `CaptainRequest`, every
-        other credential the envelope block view.
+        Expired unruled roots enter history on a known terminal run or,
+        without a run, more than seven days after first expiry by default.
+        One instant per response governs history, ages and request staleness.
+        Repository visibility precedes counts, limits and pagination. Hidden
+        entries contribute no diagnostic or pagination metadata.
+
+        Order by open blocks descending (one for a known live anchor run),
+        exact raise or send time ascending, source (`captain_request` before
+        `crew_escalation`), then request kind word and numeric ID or numeric
+        crew sequence. Independently retain up to `EscalationListMax` references
+        in that order (default 2000). Offset cursors page the merged set without
+        a cross-page snapshot.
+
+        **Auth.** The identity guard runs first. Tokens need `read:audit`.
+        Operator-agent tokens may list. Sessions get structured requests.
+        Other credentials get the D6 envelope block under `request`. Both include
+        `open_blocks`. All callers get only the four reference fields for
+        escalations, without crew text or ruling controls.
       tags: [audit]
       parameters:
         - name: state
           in: query
           required: false
-          description: A request state, `closed` (any terminal state) or `all`. Default `open`.
+          description: Use `open` (default), `closed` or `all` for both sources. Specific terminal states select requests only.
           schema:
             type: string
             enum: [open, answered, done, declined, withdrawn, dismissed, retired, closed, all]
         - name: kind
+          description: Select requests of this kind, excluding escalations.
           in: query
           required: false
           schema: { type: string, enum: [decision, action] }
         - name: repository
           in: query
           required: false
-          description: Narrow to one repository (`owner/name`); an invisible repository is 403 `repo_forbidden`.
+          description: Narrow requests, references and history count to one repository. An invisible repository is 403 `repo_forbidden`.
           schema: { type: string }
         - name: raised_by
           in: query
           required: false
-          description: Narrow to one raising subject.
+          description: Select requests from one raising subject, excluding escalations.
           schema: { type: string }
         - name: limit
           in: query
@@ -26711,7 +26824,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '422':
           description: |
-            `captain_request_list_too_broad` — more than the scan cap (2000) of the caller's visible requests match; narrow with `state`, `kind`, `repository` or `raised_by` (`details.narrow_by`).
+            `captain_request_list_too_broad` — more than `ListScanMax` visible requests match (default 2000). References never trigger this error. Narrow with `state`, `kind`, `repository` or `raised_by` (`details.narrow_by`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -39915,10 +40028,12 @@ paths:
             `pull_request_target_mismatch`: on a GitHub run, `pr_url` is not
             exactly `<forge host>/<owner>/<name>/pull/<pr_number>` for the run's
             own repository (host, owner and name compare without regard to
-            case). Nothing is stored and the stage does not transition.
+            case); on a GitLab run, it is not merge request `pr_number` of the
+            run's own project path (the host is not compared). Nothing is stored and the stage does not transition.
             `details` carry `run_id`, `repo`, `forge_host`, `pr_url` and
-            `pr_number`. After a repository rename, start a new run under the
-            current name.
+            `pr_number`; `forge_host` is empty for a GitLab run. After a
+            repository or project rename, start a new run under the current
+            name.
 
             `reported_head_mismatch` (ADR-141, #5053): an
             `acceptance_scenarios_pushed` report, or a `fixup_pushed` or

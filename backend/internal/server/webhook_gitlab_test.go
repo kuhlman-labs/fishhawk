@@ -547,7 +547,7 @@ func gitLabMRBody(action, url string, iid int) []byte {
 	return []byte(fmt.Sprintf(`{
 		"object_kind": "merge_request",
 		"user": {"username": "merger-user"},
-		"project": {"id": 42, "path_with_namespace": "group/project"},
+		"project": {"id": 5, "path_with_namespace": "group/project"},
 		"object_attributes": {
 			"iid": %d,
 			"action": %q,
@@ -644,12 +644,31 @@ func TestFindRunByGitLabMR_ResolvesByIIDNotURL(t *testing.T) {
 		},
 	}
 	s := prEventsTestServer(t, rr, &prEventsAuditRepo{})
-	got, err := s.findRunByGitLabMR(context.Background(), "group/project", 7, "https://gitlab.com/group/project/-/merge_requests/7")
+	got, err := s.findRunByGitLabMR(context.Background(), 5, "group/project", 7, "https://gitlab.com/group/project/-/merge_requests/7")
 	if err != nil {
 		t.Fatalf("findRunByGitLabMR err = %v, want nil", err)
 	}
 	if got == nil || got.PullRequestURL == nil || *got.PullRequestURL != url7 {
 		t.Fatalf("resolved run = %+v, want the iid-7 run", got)
+	}
+}
+
+// TestFindRunByGitLabMR_StoredLink: with project id, path and number all equal,
+// a GitHub link still matches nothing, and a link under another path matches
+// only as the event's own link without the /-/ infix.
+func TestFindRunByGitLabMR_StoredLink(t *testing.T) {
+	for stored, want := range map[string]bool{
+		"https://github.com/group/project/pull/7":            false,
+		"https://gitlab.com/earlier/name/merge_requests/7":   true,
+		"https://gitlab.com/earlier/other/merge_requests/7":  false,
+		"https://gitlab.com/earlier/name/-/merge_requests/8": false,
+	} {
+		rr := &prEventsRunRepo{listResult: []*run.Run{{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &stored}}}
+		s := prEventsTestServer(t, rr, &prEventsAuditRepo{})
+		got, err := s.findRunByGitLabMR(context.Background(), 5, "group/project", 7, "https://gitlab.com/earlier/name/-/merge_requests/7")
+		if err != nil || (got != nil) != want {
+			t.Errorf("%s: run %v, err %v; want a match %v", stored, got, err, want)
+		}
 	}
 }
 
@@ -670,7 +689,7 @@ func TestFindRunByGitLabMR_NoMatch_WarnsAndReturnsNil(t *testing.T) {
 		AuditRepo: &prEventsAuditRepo{},
 		Logger:    slog.New(lh),
 	})
-	got, err := s.findRunByGitLabMR(context.Background(), "group/project", 7,
+	got, err := s.findRunByGitLabMR(context.Background(), 5, "group/project", 7,
 		"https://gitlab.com/group/project/-/merge_requests/7")
 	if err != nil {
 		t.Fatalf("findRunByGitLabMR err = %v, want nil for a genuine no-match", err)
@@ -703,7 +722,7 @@ func TestFindRunByGitLabMR_ResolvesByExactURLBeyondWindow(t *testing.T) {
 		exactURLResult: []*run.Run{target},
 	}
 	s := prEventsTestServer(t, rr, &prEventsAuditRepo{})
-	got, err := s.findRunByGitLabMR(context.Background(), "group/project", 7, mrURL)
+	got, err := s.findRunByGitLabMR(context.Background(), 5, "group/project", 7, mrURL)
 	if err != nil {
 		t.Fatalf("findRunByGitLabMR err = %v, want nil", err)
 	}
@@ -768,7 +787,7 @@ func TestFindRunByGitLabMR_AgedOutURLVariant_DeferredToProjectPersistedLookup(t 
 		AuditRepo: &prEventsAuditRepo{},
 		Logger:    slog.New(lh),
 	})
-	got, err := s.findRunByGitLabMR(context.Background(), "group/project", 7, mrURL)
+	got, err := s.findRunByGitLabMR(context.Background(), 5, "group/project", 7, mrURL)
 	if err != nil {
 		t.Fatalf("findRunByGitLabMR err = %v, want nil", err)
 	}
@@ -788,7 +807,7 @@ func TestFindRunByGitLabMR_LookupError_ReturnsError(t *testing.T) {
 	listErr := errors.New("transient db failure")
 	rr := &prEventsRunRepo{listErr: listErr}
 	s := prEventsTestServer(t, rr, &prEventsAuditRepo{})
-	got, err := s.findRunByGitLabMR(context.Background(), "group/project", 7,
+	got, err := s.findRunByGitLabMR(context.Background(), 5, "group/project", 7,
 		"https://gitlab.com/group/project/-/merge_requests/7")
 	if got != nil {
 		t.Fatalf("resolved run = %+v, want nil on a lookup error", got)
@@ -843,24 +862,73 @@ func TestHandleWebhookGitLab_MergeRequestLookupError_500_Unmarks(t *testing.T) {
 	}
 }
 
-func TestParseGitLabMRIID(t *testing.T) {
-	cases := map[string]int{
-		"https://gitlab.com/g/p/-/merge_requests/7":       7,
-		"https://gitlab.com/g/p/merge_requests/42":        42,
-		"https://gitlab.com/g/p/-/merge_requests/9/diffs": 9,
-		"https://gitlab.com/g/p/-/issues/3":               0, // not an MR
-		"not a url":                                       0,
-	}
-	for in, want := range cases {
-		got, ok := parseGitLabMRIID(in)
-		if want == 0 {
-			if ok {
-				t.Errorf("parseGitLabMRIID(%q) = %d, want no match", in, got)
-			}
-			continue
+// TestFindRunByGitLabMR_OwnProjectOnly: every lookup path needs the event's
+// project id on the run; the iid path also needs the stored link to name the
+// run's own project.
+func TestFindRunByGitLabMR_OwnProjectOnly(t *testing.T) {
+	const event = "https://gitlab.com/group/project/-/merge_requests/7"
+	other := "gitlab:6"
+	for _, c := range []struct {
+		name, stored string
+		ref          *string
+		projectID    int
+		exact, want  bool
+	}{
+		{"iid", "https://gitlab.com/group/project/-/merge_requests/7", gitLabTestRef(), 5, false, true},
+		{"iid, trailing path", "https://gitlab.com/group/project/-/merge_requests/7/diffs", gitLabTestRef(), 5, false, true},
+		{"iid, path now another project's", "https://gitlab.com/group/project/-/merge_requests/7/diffs", &other, 5, false, false},
+		{"iid, run without a project", "https://gitlab.com/group/project/-/merge_requests/7/diffs", nil, 5, false, false},
+		{"iid, link of another project", "https://gitlab.com/group/other/-/merge_requests/7", gitLabTestRef(), 5, false, false},
+		{"normalized link", "https://gitlab.com/group/project/merge_requests/7", gitLabTestRef(), 5, false, true},
+		{"normalized link, another project", "https://gitlab.com/group/project/merge_requests/7", &other, 5, false, false},
+		{"exact link", event, gitLabTestRef(), 5, true, true},
+		{"exact link, another project", event, &other, 5, true, false},
+		{"event without a project id", event, gitLabTestRef(), 0, false, false},
+	} {
+		row := &run.Run{ID: uuid.New(), Repo: "group/project", InstallationRef: c.ref, PullRequestURL: &c.stored}
+		rr := &prEventsRunRepo{listResult: []*run.Run{row}, exactURLResult: []*run.Run{}}
+		if c.exact { // aged out of the windowed scan
+			rr.listResult, rr.exactURLResult = nil, []*run.Run{row}
 		}
-		if !ok || got != want {
-			t.Errorf("parseGitLabMRIID(%q) = %d,%v want %d", in, got, ok, want)
+		s := prEventsTestServer(t, rr, &prEventsAuditRepo{})
+		got, err := s.findRunByGitLabMR(context.Background(), c.projectID, "group/project", 7, event)
+		if err != nil || (got == row) != c.want {
+			t.Errorf("%s: run = %+v, err = %v, want a match: %t", c.name, got, err, c.want)
+		}
+	}
+}
+
+// TestFindRunByGitLabMR_RelativeRoot: on an instance served under a path the
+// iid path still matches, also after the instance's address changed.
+func TestFindRunByGitLabMR_RelativeRoot(t *testing.T) {
+	stored := "https://host.example/gitlab/group/project/merge_requests/7"
+	row := &run.Run{ID: uuid.New(), Repo: "group/project", InstallationRef: gitLabTestRef(), PullRequestURL: &stored}
+	s := prEventsTestServer(t, &prEventsRunRepo{listResult: []*run.Run{row}}, &prEventsAuditRepo{})
+	got, err := s.findRunByGitLabMR(context.Background(), 5, "group/project", 7, "https://new.example/gitlab/group/project/-/merge_requests/7")
+	if err != nil || got != row {
+		t.Errorf("run = %+v, err = %v, want the run", got, err)
+	}
+}
+
+// TestHandleGitLabMergeRequest_AnotherProjectSettlesNothing: the same path and
+// iid under another project id move no stage and write no audit row.
+func TestHandleGitLabMergeRequest_AnotherProjectSettlesNothing(t *testing.T) {
+	for _, action := range []string{"merge", "close"} {
+		runID, ref := uuid.New(), "gitlab:6"
+		link := "https://gitlab.com/group/project/-/merge_requests/7"
+		rr := &prEventsRunRepo{
+			listResult: []*run.Run{{ID: runID, Repo: "group/project", InstallationRef: &ref, PullRequestURL: &link}},
+			stages: map[uuid.UUID][]*run.Stage{runID: {
+				{ID: uuid.New(), RunID: runID, Type: run.StageTypeReview, State: run.StageStateAwaitingApproval},
+			}},
+		}
+		ar := &prEventsAuditRepo{}
+		s := prEventsTestServer(t, rr, ar)
+		if err := s.handleGitLabMergeRequest(context.Background(), gitLabMRBody(action, link, 7)); err != nil {
+			t.Fatal(err)
+		}
+		if len(rr.transitions) != 0 || len(ar.appended) != 0 {
+			t.Errorf("%s: transitions %v, audit rows %v, want none", action, rr.transitions, auditCategories(ar.appended))
 		}
 	}
 }

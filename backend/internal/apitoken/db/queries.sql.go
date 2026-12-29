@@ -28,8 +28,8 @@ type CreateOAuthTokenParams struct {
 	ForgeUserID *int64    `json:"forge_user_id"`
 }
 
-// Device logins are accountless. Only dedicated ratification tokens
-// carry a verified forge host and immutable user ID.
+// Device logins are accountless. The forge host and immutable user ID are
+// set when the sign-in verified them.
 func (q *Queries) CreateOAuthToken(ctx context.Context, arg CreateOAuthTokenParams) (ApiToken, error) {
 	row := q.db.QueryRow(ctx, createOAuthToken,
 		arg.ID,

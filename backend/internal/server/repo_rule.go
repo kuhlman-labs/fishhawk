@@ -14,9 +14,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/forge"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
@@ -69,9 +71,9 @@ func repoRuleRemedy(basis string, claim bool) string {
 	case repoRuleRetryable(basis):
 		return "a read failed; try again"
 	case basis == repoRuleIdentityUnproven && claim:
-		return "this credential carries no numeric forge ID; sign in to the Web UI and claim the seat there"
+		return "this credential does not prove a numeric forge ID; sign in to the Web UI and claim the seat there"
 	case basis == repoRuleIdentityUnproven:
-		return "this credential carries no numeric forge ID; ask the sitting captain, or sign in to the Web UI and claim the seat if it is vacant"
+		return "this credential does not prove a numeric forge ID; ask the sitting captain, or sign in to the Web UI and claim the seat if it is vacant"
 	case basis == repoRuleIdentityMismatch:
 		return "the forge did not confirm this login for the account that signed in; check that the server's GitHub App can read the repository's collaborators, then sign in to the Web UI again"
 	case basis == repoRuleIdentityUnconfig:
@@ -311,7 +313,9 @@ func observeCallerPermission(ctx context.Context, observer identity.DeviceIdenti
 
 // callerForgeID returns the forge account id's credential is bound to. A
 // browser session carries its sign-in ID and host when recorded. A dedicated
-// device credential carries host and ID. No other credential proves one.
+// device credential carries host and ID. No other credential proves one: an
+// ordinary sign-in token may store both, and does not count here, because an
+// agent can hold it.
 func callerForgeID(id Identity, provider string) (identity.ForgeUser, bool) {
 	if identity.ProviderOf(id.Subject) != provider || strings.TrimPrefix(id.Subject, provider+":") == "" {
 		return identity.ForgeUser{}, false
@@ -321,7 +325,8 @@ func callerForgeID(id Identity, provider string) (identity.ForgeUser, bool) {
 	case id.SessionID != "" && id.TokenID == "":
 		user.UserID = id.sessionForgeUserID
 		user.Host = id.cookieForgeUser.Host
-	case id.TokenID != "" && id.forgeProvider == provider && id.forgeHost != "":
+	case id.TokenID != "" && id.forgeProvider == provider && id.forgeHost != "" &&
+		slices.Equal(id.Scopes, []string{apitoken.RatificationScope}):
 		user.Host, user.UserID = id.forgeHost, id.forgeUserID
 	}
 	return user, user.UserID > 0

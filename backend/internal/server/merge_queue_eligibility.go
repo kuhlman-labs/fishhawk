@@ -420,7 +420,9 @@ func (s *Server) mergeQueueReviewLeg(ctx context.Context, runRow *run.Run, headS
 // any other undetermined reason — passes, because merge-on-pass re-judges the
 // approval in-lock.
 func (s *Server) mergeQueueAdmissionVetoLeg(ctx context.Context, runRow *run.Run, headSHA string) (code, detail string, err error) {
-	d, ferr := s.forgeApprovalFold(ctx, runRow, headSHA)
+	// The approval predicate alone: this leg reads only the veto, so the
+	// publication hold would cost reads and change nothing.
+	d, ferr := s.approvalFold(ctx, runRow, headSHA)
 	if ferr != nil {
 		d = d.undetermined(forgeApprovalReasonSnapshotUnreadable, "the forge review snapshot could not be read", ferr)
 		return "", "", errors.New(d.Detail)
@@ -470,6 +472,9 @@ type mergeQueueIntentRecord struct {
 	BaseRef         string
 	AnchoredHeadSHA string
 	Verdict         string
+	// CredentialKind is the requester's (identity.CredentialKind), "" on a
+	// row written before #5444 or by the system.
+	CredentialKind string
 }
 
 // mergeQueueIntentRow reads the merge_queue_entered row anchor names: the row
@@ -495,6 +500,7 @@ func (s *Server) mergeQueueIntentRow(ctx context.Context, runID uuid.UUID, ancho
 			BaseRef         string `json:"base_ref"`
 			AnchoredHeadSHA string `json:"anchored_head_sha"`
 			Verdict         string `json:"verdict"`
+			CredentialKind  string `json:"credential_kind"`
 		}
 		if json.Unmarshal(e.Payload, &p) != nil || p.BaseRef != anchor.BaseRef {
 			continue
@@ -503,7 +509,7 @@ func (s *Server) mergeQueueIntentRow(ctx context.Context, runID uuid.UUID, ancho
 			continue
 		}
 		best = mergeQueueIntentRecord{Entry: e, Sequence: e.Sequence, BaseRef: p.BaseRef,
-			AnchoredHeadSHA: p.AnchoredHeadSHA, Verdict: p.Verdict}
+			AnchoredHeadSHA: p.AnchoredHeadSHA, Verdict: p.Verdict, CredentialKind: p.CredentialKind}
 		found = true
 	}
 	return best, found, nil

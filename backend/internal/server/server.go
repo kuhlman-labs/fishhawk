@@ -1879,6 +1879,9 @@ func New(cfg Config) *Server {
 		// succeeded children's open HIGH/MEDIUM concerns into the parent's
 		// ledger before slices_integrated is written.
 		cfg.Orchestrator.SliceConcerns = s
+		// #5444 (ADR-180): forge auto-merge does not run the approval fold,
+		// so the publication binding reaches it through this hook.
+		cfg.Orchestrator.AutoMergeHold = s
 	}
 	// Channels behind the Router seam (ADR-015 #79), built as a list so a
 	// channel that needs no GitHub client (push, #2292) is still reachable.

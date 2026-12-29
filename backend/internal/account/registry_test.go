@@ -146,6 +146,8 @@ func TestValidateInstallationRef(t *testing.T) {
 		{"gitlab missing prefix", "gitlab", "4242", `"4242"`},
 		{"gitlab non-numeric", "gitlab", "gitlab:abc", `"gitlab:abc"`},
 		{"gitlab zero", "gitlab", "gitlab:0", `"gitlab:0"`},
+		{"gitlab leading zero", "gitlab", "gitlab:05", `"gitlab:05"`},
+		{"gitlab plus sign", "gitlab", "gitlab:+5", `"gitlab:+5"`},
 		{"gitlab negative", "gitlab", "gitlab:-1", `"gitlab:-1"`},
 		{"github wrong prefix", "github", "github:42", `"github:42"`},
 		{"github non-numeric", "github", "abc", `"abc"`},

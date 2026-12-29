@@ -127,7 +127,7 @@ func TestClassifyRepoRule_Outcomes(t *testing.T) {
 		}
 		return *id
 	}
-	device := Identity{Subject: claimant, TokenID: "t", forgeProvider: "github", forgeHost: "github.com", forgeUserID: repoRuleUserID}
+	device := Identity{Subject: claimant, TokenID: "t", Scopes: []string{"adr:ratify"}, forgeProvider: "github", forgeHost: "github.com", forgeUserID: repoRuleUserID}
 	cases := []struct {
 		name      string
 		runs      func() run.Repository
@@ -170,6 +170,7 @@ func TestClassifyRepoRule_Outcomes(t *testing.T) {
 		{name: "identity unconfigured", rule: admin, wantBasis: repoRuleIdentityUnconfig},
 		{name: "provider names no holder", rule: admin, idp: &fakeIdentityProvider{perm: identity.PermissionAdmin}, wantBasis: repoRuleIdentityUnconfig},
 		{name: "credential without a numeric ID", rule: admin, id: Identity{Subject: claimant, TokenID: "t"}, idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin}}, wantBasis: repoRuleIdentityUnproven},
+		{name: "ordinary sign-in token with a numeric ID", rule: admin, id: Identity{Subject: claimant, TokenID: "t", AuthMethod: "oauth", Scopes: []string{"write:runs"}, forgeProvider: "github", forgeHost: "github.com", forgeUserID: repoRuleUserID}, idp: admits(), wantBasis: repoRuleIdentityUnproven},
 		{name: "session without a numeric ID", rule: admin, id: Identity{Subject: claimant, SessionID: "s"}, idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin}}, wantBasis: repoRuleIdentityUnproven},
 		{name: "credential of another forge", rule: admin, id: *repoRuleSession("gitlab:claimant"), idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin}}, wantBasis: repoRuleIdentityUnproven},
 		{name: "session sign-in on another host", rule: admin, id: session("ghe.example"), idp: admits(), wantBasis: repoRuleIdentityMismatch},
@@ -177,7 +178,7 @@ func TestClassifyRepoRule_Outcomes(t *testing.T) {
 		{name: "session sign-in without recorded host", rule: admin, id: session(""), idp: admits(), want: captain.PredicateNonTrivialSatisfied, wantBasis: "min_permission:admin"},
 		{name: "different numeric ID", rule: admin, idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin}, holders: []identity.ForgeUser{repoRuleHolder(claimant, 7)}}, wantBasis: repoRuleIdentityMismatch},
 		{name: "account on another host", rule: admin, idp: admits(identity.ForgeUser{Provider: "github", Host: "ghe.example", Subject: claimant, UserID: repoRuleUserID}), wantBasis: repoRuleIdentityOtherHost},
-		{name: "device credential of another host", rule: admin, id: Identity{Subject: claimant, TokenID: "t", forgeProvider: "github", forgeHost: "ghe.example", forgeUserID: repoRuleUserID},
+		{name: "device credential of another host", rule: admin, id: Identity{Subject: claimant, TokenID: "t", Scopes: []string{"adr:ratify"}, forgeProvider: "github", forgeHost: "ghe.example", forgeUserID: repoRuleUserID},
 			idp: admits(), wantBasis: repoRuleIdentityMismatch},
 		{name: "identity provider misconfigured", rule: admin, idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{permErr: identity.ErrUnsafeBase}}, wantBasis: repoRuleIdentityUnconfig},
 		{name: "permission lowered during the membership read", rule: captainApprovalSpec([2]string{"admin", "acme/leads"}), idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{member: true, perm: identity.PermissionAdmin},

@@ -2277,18 +2277,28 @@ func (c *Client) UploadReleaseAsset(ctx context.Context, scope forge.CredentialS
 // GitHub failure.
 func (c *Client) CompareCommits(ctx context.Context, scope forge.CredentialScope,
 	repo RepoRef, base, head string) ([]string, error) {
+	shas, _, err := c.CompareCommitsComplete(ctx, scope, repo, base, head)
+	return shas, err
+}
+
+// CompareCommitsComplete is CompareCommits for a caller that must not act on a
+// partial list. complete is true only when GitHub's total_commits is present
+// and equals the number of commits listed, with none repeated or empty: the API
+// lists at most 250 per response and this reads one.
+func (c *Client) CompareCommitsComplete(ctx context.Context, scope forge.CredentialScope,
+	repo RepoRef, base, head string) (shas []string, complete bool, err error) {
 	installationID, err := installationIDForScope(scope)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if c.Tokens == nil {
-		return nil, errors.New("githubclient: client missing TokenProvider")
+		return nil, false, errors.New("githubclient: client missing TokenProvider")
 	}
 	if repo.Owner == "" || repo.Name == "" {
-		return nil, errors.New("githubclient: repo owner and name required")
+		return nil, false, errors.New("githubclient: repo owner and name required")
 	}
 	if base == "" || head == "" {
-		return nil, errors.New("githubclient: compare base and head required")
+		return nil, false, errors.New("githubclient: compare base and head required")
 	}
 
 	endpoint := c.endpoint("/repos/" + url.PathEscape(repo.Owner) +
@@ -2296,29 +2306,38 @@ func (c *Client) CompareCommits(ctx context.Context, scope forge.CredentialScope
 		"/compare/" + escapePath(base) + "..." + escapePath(head))
 	req, err := c.buildRequest(ctx, http.MethodGet, endpoint, nil, installationID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("githubclient: compare commits: %w", err)
+		return nil, false, fmt.Errorf("githubclient: compare commits: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if err := classifyStatus("compare commits", resp); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var body struct {
-		Commits []struct {
+		// Raw, so an odd total never fails a caller that ignores it.
+		TotalCommits json.RawMessage `json:"total_commits"`
+		Commits      []struct {
 			SHA string `json:"sha"`
 		} `json:"commits"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, fmt.Errorf("githubclient: decode compare: %w", err)
+		return nil, false, fmt.Errorf("githubclient: decode compare: %w", err)
 	}
-	shas := make([]string, 0, len(body.Commits))
+	shas = make([]string, 0, len(body.Commits))
 	for _, cm := range body.Commits {
 		shas = append(shas, cm.SHA)
 	}
-	return shas, nil
+	distinct := make(map[string]struct{}, len(shas))
+	for _, sha := range shas {
+		if sha != "" {
+			distinct[sha] = struct{}{}
+		}
+	}
+	n := len(distinct)
+	return shas, n == len(shas) && string(body.TotalCommits) == strconv.Itoa(n), nil
 }
 
 // ListPullRequestsForCommit returns the MERGED pull requests associated

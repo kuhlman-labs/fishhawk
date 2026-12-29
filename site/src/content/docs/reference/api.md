@@ -444,7 +444,7 @@ The v0 REST API exposes **213 operations** across the paths below, generated fro
 | `GET` | `/v0/digest` | "Since you last looked" digest for one repository |
 | `POST` | `/v0/digest/mark-read` | Advance the caller's digest read watermark |
 | `POST` | `/v0/host-dispatchers/heartbeat` | Record a host dispatcher's per-tick heartbeat |
-| `GET` | `/v0/host-dispatchers/{host}/capacity` | A host's governing admission limits for the caller's account |
+| `GET` | `/v0/host-dispatchers/{host}/capacity` | Host group limits and implement ceiling for the caller's account |
 | `GET` | `/v0/handover-brief` | Handover brief for one repository |
 | `GET` | `/v0/schedules` | Scheduled workflows and their due windows for one repository |
 | `POST` | `/v0/triggers/alert` | HMAC-authenticated alert ingress — file (or comment on) an incident issue |
@@ -455,7 +455,7 @@ The v0 REST API exposes **213 operations** across the paths below, generated fro
 | `POST` | `/v0/captain/relinquish` | Relinquish the captain seat |
 | `POST` | `/v0/captain/claim` | Claim a vacant captain seat |
 | `POST` | `/v0/captain-requests` | Raise a captain request |
-| `GET` | `/v0/captain-requests` | List captain requests |
+| `GET` | `/v0/captain-requests` | List captain requests and crew escalation references |
 | `GET` | `/v0/captain-requests/{id}` | Read one captain request, optionally waiting for it to close |
 | `POST` | `/v0/captain-requests/{id}/answer` | Answer a captain request |
 | `POST` | `/v0/captain-requests/{id}/withdraw` | Withdraw a captain request (the raiser) |

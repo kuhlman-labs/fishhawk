@@ -58,6 +58,37 @@ func TestGitHubPullRequestTarget(t *testing.T) {
 	}
 }
 
+func TestGitLabMergeRequestTarget(t *testing.T) {
+	row := &run.Run{Repo: "group/project"}
+	for _, c := range []struct {
+		link string
+		iid  int
+	}{
+		{"https://gitlab.example/group/project/-/merge_requests/7", 7},
+		{"http://gitlab.example/group/project/merge_requests/7", 7},
+		{"https://gitlab.example:8443/Group/Project/-/merge_requests/7", 7},
+		{"https://host.example/gitlab/group/project/-/merge_requests/7", 7},
+		{"https://gitlab.example/group/other/-/merge_requests/7", 0},
+		{"https://gitlab.example/topgroup/project/-/merge_requests/7", 0},
+		{"https://gitlab.example/group/project/more/-/merge_requests/7", 0},
+		{"https://gitlab.example/group/project/-/merge_requests/7/diffs", 0},
+		{"https://gitlab.example/group/project/-/merge_requests/07", 0},
+		{"https://gitlab.example/group/project/-/merge_requests/0", 0},
+		{"https://gitlab.example/group/project/-/merge_requests/7?a=b", 0},
+		{"https://gitlab.example/group/project/-/merge_requests/7#note", 0},
+		{"https://user@gitlab.example/group/project/-/merge_requests/7", 0},
+		{"ftp://gitlab.example/group/project/-/merge_requests/7", 0},
+		{"/group/project/-/merge_requests/7", 0},
+		{"https://gitlab.example/group/project/pull/7", 0},
+		{"", 0},
+	} {
+		iid, refusal := gitLabMergeRequestTarget(row, c.link)
+		if iid != c.iid || (refusal == "") != (c.iid != 0) {
+			t.Errorf("gitLabMergeRequestTarget(%q) = %d, %q, want %d", c.link, iid, refusal, c.iid)
+		}
+	}
+}
+
 // TestShipPullRequest_ForeignLinkStoresNothing pins the upload refusal: no
 // artifact, no audit row, no recorded link, no stage change, and a 409 whose
 // code is not pull_request_invalid (the runner fails that one as category B).
@@ -66,6 +97,7 @@ func TestShipPullRequest_ForeignLinkStoresNothing(t *testing.T) {
 		name, link string
 		number     int
 		installRef string
+		repo       string
 		noRun      bool
 		client     *githubclient.Client
 		want       int
@@ -80,7 +112,11 @@ func TestShipPullRequest_ForeignLinkStoresNothing(t *testing.T) {
 		{name: "public link on an enterprise deployment", link: "https://github.com/x/y/pull/42", number: 42, client: &githubclient.Client{BaseURL: "https://ghes.example/api/v3"}, want: http.StatusConflict},
 		{name: "forge host unresolvable", link: "https://github.com/x/y/pull/42", number: 42, client: &githubclient.Client{BaseURL: "nohost"}, want: http.StatusInternalServerError},
 		{name: "run unreadable", link: "https://github.com/x/y/pull/42", number: 42, noRun: true, want: http.StatusInternalServerError},
-		{name: "gitlab link unchanged", link: "https://gitlab.example/group/sub/project/-/merge_requests/42", number: 42, installRef: "gitlab:5", want: http.StatusCreated},
+		{name: "gitlab own project", link: "https://gitlab.example/Group/sub/project/-/merge_requests/42", number: 42, installRef: "gitlab:5", repo: "group/sub/project", want: http.StatusCreated},
+		{name: "gitlab another project", link: "https://gitlab.example/group/other/-/merge_requests/42", number: 42, installRef: "gitlab:5", repo: "group/project", want: http.StatusConflict},
+		{name: "gitlab number differs", link: "https://gitlab.example/group/project/-/merge_requests/42", number: 43, installRef: "gitlab:5", repo: "group/project", want: http.StatusConflict},
+		{name: "gitlab under a path", link: "https://host.example/gitlab/group/project/-/merge_requests/42", number: 42, installRef: "gitlab:5", repo: "group/project", want: http.StatusCreated},
+		{name: "another forge is not judged", link: "https://forge.example/any/42", number: 42, installRef: "gitea:5", want: http.StatusCreated},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,6 +124,9 @@ func TestShipPullRequest_ForeignLinkStoresNothing(t *testing.T) {
 			s, sf, ar, au, rr := newPRServer(t, runID, stageID)
 			s.cfg.GitHub = tc.client
 			row := rr.getRuns[runID]
+			if tc.repo != "" {
+				row.Repo = tc.repo
+			}
 			if tc.installRef != "" {
 				row.InstallationRef = &tc.installRef
 			}

@@ -1206,8 +1206,22 @@ export interface CaptainRequest {
   seat_label?: { value: string; self_declared: boolean };
 }
 
+export interface CaptainEscalationReference {
+  sent_sequence: number;
+  sender_role: string;
+  anchor:
+    | { run_id: string; repository?: never; issue_ref?: never }
+    | { repository: string; run_id?: never; issue_ref?: never }
+    | { issue_ref: string; run_id?: never; repository?: never };
+  age_seconds: number;
+}
+
 export interface CaptainRequestList {
-  items: CaptainRequest[];
+  items: (CaptainRequest | CaptainEscalationReference)[];
+  /** Older servers return only requests and pagination. */
+  closed_escalation_count?: number;
+  escalations_truncated?: boolean;
+  escalation_completeness_notice?: string;
   next_cursor?: string;
 }
 

@@ -1992,13 +1992,11 @@ func runServe(args []string, logSink io.Writer) int {
 	oauthRefreshTokenTTL := fs.Duration("oauth-refresh-token-ttl", envOrDuration("FISHHAWKD_OAUTH_REFRESH_TOKEN_TTL", 336*time.Hour),
 		"refresh-token lifetime for the OAuth AS")
 	oauthLimiterFlags := registerOAuthCIMDLimiterFlags(fs)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""),
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL",
 		"postgres URL; when empty, /v0/runs endpoints respond 503")
-	webhookSecret := fs.String("github-webhook-secret",
-		envOr("FISHHAWKD_GITHUB_WEBHOOK_SECRET", ""),
+	webhookSecret := credentialFlag(fs, "github-webhook-secret", "FISHHAWKD_GITHUB_WEBHOOK_SECRET",
 		"shared secret GitHub uses to HMAC-sign webhook deliveries; when empty, /webhooks/github responds 503")
-	gitlabWebhookSecret := fs.String("gitlab-webhook-secret",
-		envOr("FISHHAWKD_GITLAB_WEBHOOK_SECRET", ""),
+	gitlabWebhookSecret := credentialFlag(fs, "gitlab-webhook-secret", "FISHHAWKD_GITLAB_WEBHOOK_SECRET",
 		"secret token GitLab sends VERBATIM in X-Gitlab-Token (no HMAC); when empty, /webhooks/gitlab responds 503")
 	s3Bucket := fs.String("s3-bucket", envOr("FISHHAWKD_S3_BUCKET", ""),
 		"S3 bucket for trace bundle storage; when empty, /v0/runs/{id}/trace responds 503 "+
@@ -2035,8 +2033,7 @@ func runServe(args []string, logSink io.Writer) int {
 	githubAppKeyFile := fs.String("github-app-private-key-file",
 		envOr("FISHHAWKD_GITHUB_APP_PRIVATE_KEY_FILE", ""),
 		"path to the GitHub App's PEM-encoded RSA private key")
-	projectsToken := fs.String("projects-token",
-		envOr("FISHHAWKD_PROJECTS_TOKEN", ""),
+	projectsToken := credentialFlag(fs, "projects-token", "FISHHAWKD_PROJECTS_TOKEN",
 		"optional user PAT/UAT with the `project` scope; lets fishhawk_file_issue board items on a USER-owned Projects v2 board, which App installation tokens cannot reach")
 	// Configurable GitHub / OAuth endpoints (E44.2 / #1826) for GitHub
 	// Enterprise Server (Mode 1, self-hosted) and data-resident GitHub
@@ -2094,17 +2091,14 @@ func runServe(args []string, logSink io.Writer) int {
 	jiraBaseURL := fs.String("jira-base-url",
 		envOr("FISHHAWKD_JIRA_BASE_URL", ""),
 		"Jira Cloud instance base URL (e.g. https://acme.atlassian.net); with --jira-email + --jira-api-token, enables the jira work-item provider")
-	jiraEmail := fs.String("jira-email",
-		envOr("FISHHAWKD_JIRA_EMAIL", ""),
+	jiraEmail := credentialFlag(fs, "jira-email", "FISHHAWKD_JIRA_EMAIL",
 		"Jira account email for HTTP Basic auth (secret: never logged); required with --jira-base-url + --jira-api-token to enable the jira provider")
-	jiraAPIToken := fs.String("jira-api-token",
-		envOr("FISHHAWKD_JIRA_API_TOKEN", ""),
+	jiraAPIToken := credentialFlag(fs, "jira-api-token", "FISHHAWKD_JIRA_API_TOKEN",
 		"Jira API token for HTTP Basic auth (secret: never logged); required with --jira-base-url + --jira-email to enable the jira provider")
 	gitlabBaseURL := fs.String("gitlab-base-url",
 		envOr("FISHHAWKD_GITLAB_BASE_URL", ""),
 		"GitLab instance base URL (e.g. https://gitlab.com or a self-managed host); with --gitlab-token, enables the gitlab work-item provider")
-	gitlabToken := fs.String("gitlab-token",
-		envOr("FISHHAWKD_GITLAB_TOKEN", ""),
+	gitlabToken := credentialFlag(fs, "gitlab-token", "FISHHAWKD_GITLAB_TOKEN",
 		"GitLab access token for PRIVATE-TOKEN auth (secret: never logged); required with --gitlab-base-url to enable the gitlab provider")
 	// Per-forge Mode-2 host allowlist for GitLab (E44.16 / #2094). Kept SEPARATE
 	// from --github-installation-host-allowlist: a forge-agnostic workspace's
@@ -2274,8 +2268,7 @@ func runServe(args []string, logSink io.Writer) int {
 	oauthClientID := fs.String("oauth-client-id",
 		envOr("FISHHAWKD_OAUTH_CLIENT_ID", ""),
 		"GitHub OAuth App client_id for the /v0/auth/* sign-in flow; empty disables the endpoints")
-	oauthClientSecret := fs.String("oauth-client-secret",
-		envOr("FISHHAWKD_OAUTH_CLIENT_SECRET", ""),
+	oauthClientSecret := credentialFlag(fs, "oauth-client-secret", "FISHHAWKD_OAUTH_CLIENT_SECRET",
 		"GitHub OAuth App client_secret; required when --oauth-client-id is set")
 	oauthCallbackURL := fs.String("oauth-callback-url",
 		envOr("FISHHAWKD_OAUTH_CALLBACK_URL", ""),
@@ -2291,8 +2284,7 @@ func runServe(args []string, logSink io.Writer) int {
 	gitlabOAuthClientID := fs.String("gitlab-oauth-client-id",
 		envOr("FISHHAWKD_GITLAB_OAUTH_CLIENT_ID", ""),
 		"GitLab (group-scoped) OAuth application client_id for the /v0/auth/gitlab/* sign-in flow; empty disables the endpoints (503)")
-	gitlabOAuthClientSecret := fs.String("gitlab-oauth-client-secret",
-		envOr("FISHHAWKD_GITLAB_OAUTH_CLIENT_SECRET", ""),
+	gitlabOAuthClientSecret := credentialFlag(fs, "gitlab-oauth-client-secret", "FISHHAWKD_GITLAB_OAUTH_CLIENT_SECRET",
 		"GitLab OAuth application client_secret; required when --gitlab-oauth-client-id is set")
 	gitlabOAuthCallbackURL := fs.String("gitlab-oauth-callback-url",
 		envOr("FISHHAWKD_GITLAB_OAUTH_CALLBACK_URL", ""),
@@ -2325,8 +2317,7 @@ func runServe(args []string, logSink io.Writer) int {
 			"region-pin surface entirely: a routed request carrying a directory handoff is then REFUSED "+
 			"(503), never served as though the handoff were absent. Requests carrying no fh_* parameters "+
 			"are unaffected, so a single-cell deployment behaves identically with or without this flag")
-	handoffSecret := fs.String("handoff-secret",
-		envOr("FISHHAWKD_HANDOFF_SECRET", ""),
+	handoffSecret := credentialFlag(fs, "handoff-secret", "FISHHAWKD_HANDOFF_SECRET",
 		"HMAC-SHA256 key this cell shares with the directory plane to verify signed handoffs "+
 			"(ADR-062, E44.7 / #1831). Empty disables the region-pin surface on the same fail-closed "+
 			"terms as an empty --home-region; BOTH must be set for the surface to be constructed")
@@ -2336,8 +2327,7 @@ func runServe(args []string, logSink io.Writer) int {
 	webDir := fs.String("web-dir",
 		envOr("FISHHAWKD_WEB_DIR", ""),
 		"directory with the built Web UI (frontend/dist); when set, fishhawkd serves it for every page address the API doesn't own, so the UI and the API share one port. Empty serves the API only")
-	anthropicAPIKey := fs.String("anthropic-api-key",
-		envOr("FISHHAWKD_ANTHROPIC_API_KEY", ""),
+	anthropicAPIKey := credentialFlag(fs, "anthropic-api-key", "FISHHAWKD_ANTHROPIC_API_KEY",
 		"Anthropic API key for plan-review agent invocations; when empty, plan review is gateless regardless of spec config")
 	planReviewModel := fs.String("plan-review-model",
 		envOr("FISHHAWKD_PLAN_REVIEW_MODEL", "claude-sonnet-4-6"),
@@ -2363,8 +2353,7 @@ func runServe(args []string, logSink io.Writer) int {
 	codexEffort := fs.String("codex-reviewer-effort",
 		envOr("FISHHAWKD_CODEX_REASONING_EFFORT", ""),
 		"reasoning effort passed to the Codex reviewer as a model_reasoning_effort config override, e.g. low/medium/high; empty inherits the host ~/.codex config; used only when --enable-codex-reviewer is set")
-	openAIAPIKey := fs.String("openai-api-key",
-		envOr("FISHHAWKD_OPENAI_API_KEY", ""),
+	openAIAPIKey := credentialFlag(fs, "openai-api-key", "FISHHAWKD_OPENAI_API_KEY",
 		"OpenAI API key forwarded as OPENAI_API_KEY to the Codex reviewer subprocess; empty is fine when Codex is authenticated via a ChatGPT login on the host")
 	enableAntigravityReviewer := fs.Bool("enable-antigravity-reviewer",
 		envOr("FISHHAWKD_ENABLE_ANTIGRAVITY_REVIEWER", "false") == "true",
@@ -2378,16 +2367,14 @@ func runServe(args []string, logSink io.Writer) int {
 	antigravityEffort := fs.String("antigravity-reviewer-effort",
 		envOr("FISHHAWKD_ANTIGRAVITY_REASONING_EFFORT", ""),
 		"reasoning effort passed to the Antigravity reviewer via `agy --effort`, e.g. low/medium/high/xhigh/max; empty inherits the host `agy` default; used only when --enable-antigravity-reviewer is set")
-	geminiAPIKey := fs.String("gemini-api-key",
-		envOr("FISHHAWKD_GEMINI_API_KEY", ""),
+	geminiAPIKey := credentialFlag(fs, "gemini-api-key", "FISHHAWKD_GEMINI_API_KEY",
 		"Gemini API key forwarded as GEMINI_API_KEY to the Antigravity reviewer subprocess (enabling modelProvider=gemini); empty is fine when `agy` is authenticated via a host Google login")
 	modelBaseURL := fs.String("model-base-url",
 		envOr("FISHHAWKD_MODEL_BASE_URL", ""),
 		"region-scoped inference endpoint for the Anthropic SDK reviewer (ADR-062, E44.7 / #1831). "+
 			"Empty uses the SDK default (api.anthropic.com), which is the single-cell posture. "+
 			"Selection is process-level: every plan- and implement-review call this cell makes targets this endpoint")
-	modelAPIKey := fs.String("model-api-key",
-		envOr("FISHHAWKD_MODEL_API_KEY", ""),
+	modelAPIKey := credentialFlag(fs, "model-api-key", "FISHHAWKD_MODEL_API_KEY",
 		"API key presented to --model-base-url. Empty falls back to --anthropic-api-key ONLY when "+
 			"--model-base-url is also empty (the single-cell posture, which needs neither flag); with a "+
 			"custom endpoint configured and this key unset the adapter presents no credential rather than "+
