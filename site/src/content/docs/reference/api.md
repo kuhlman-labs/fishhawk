@@ -535,9 +535,9 @@ The v0 REST API exposes **213 operations** across the paths below, generated fro
 | `POST` | `/v0/runs/{run_id}/merge-queue/promote` | Promote a held merge-queue entry or explain why it must wait |
 | `POST` | `/v0/runs/{run_id}/merge-queue/withdraw` | Withdraw the merge intent of a yielded merge-queue entry |
 | `POST` | `/v0/runs/{run_id}/dispatch-hold` | Set (optionally until named runs or PRs merge) or clear an operator dispatch hold on a run |
-| `GET` | `/v0/all-stop` | Read the repository all stops binding runs the caller can see |
-| `POST` | `/v0/all-stop/engage` | Engage a repository all stop |
-| `POST` | `/v0/all-stop/release` | Release a repository all stop |
+| `GET` | `/v0/all-stop` | Read repository all stops and release rules, including watch stops |
+| `POST` | `/v0/all-stop/engage` | Engage a repository all stop with bounded expiry for watch seats |
+| `POST` | `/v0/all-stop/release` | Release a repository all stop with charter lease checks for watch owners |
 | `POST` | `/v0/runs/{run_id}/split-filing/resume` | Resume a stopped split-proposal child filing |
 | `POST` | `/v0/stages/{stage_id}/concurrency/promote` | Promote a queued waiter to the front of its concurrency group |
 | `POST` | `/v0/concerns/{concern_id}/waive` | Waive an open concern with an audited reason and report affected fix-ups |

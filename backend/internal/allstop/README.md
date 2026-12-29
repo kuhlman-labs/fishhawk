@@ -7,7 +7,7 @@ Several stops may bind one repository at once; it stays frozen while any does.
 
 ## Events
 
-Both are run-less global-chain rows keyed by `payload.repo`, registered in
+The two state changes are run-less global-chain rows keyed by `payload.repo`, registered in
 `audit.KnownCategories`. Neither is issue-thread activity. Both carry operator
 prose, so `server/reads.go` withholds them from run-bound callers (an interim
 ADR-106 deny-list entry pending the per-category registry flag, E89 #4537) and,
@@ -40,14 +40,14 @@ human row.
   the partitions are equal, when the stop is untenanted (NULL binds every
   account's runs), or when the run is untenanted (every stop binds the
   untenanted runs).
-- An expired stop still binds. Past its expiry the server escalates; it never
-  releases the stop.
+- An expired stop still binds. Watch expiry can trigger a captain escalation.
+  Only an explicit release clears a stop.
 
 ## Verbs (pure)
 
 - `Engage`: any human credential the route accepts may engage (ADR-151 D5 as
-  ratified; the operator's ruling V2 removed the relation rule). It refuses an
-  agent actor, an empty or over-long reason, and an `expires_at` not in the
+  ratified; the operator's ruling V2 removed the relation rule). It refuses a
+  non-watch agent, an empty or over-long reason, and an `expires_at` not in the
   future. The stop is written into the engager's partition. **Residual:** a
   human holding any credential, including one from another account, may engage
   a stop on any repository name; the follow-up is #5742.
@@ -91,7 +91,10 @@ human row.
 The watch verbs pass `Agent: true` with a `WatchOwner{SeatID, Generation}`. Any
 other agent actor stays `ErrActorIsAgent`; a `WatchOwner` with an empty seat id
 or a generation below 1, or on a non-agent actor, is `ErrWatchOwnerInvalid`.
-The server enables these verbs only through its PENDING allow-list entries.
+The three REST routes and `fishhawk_all_stop` are live under `all_stop`
+(#6186). The seat must name its exact repository and have `read:runs` for
+status or `write:runs` to act. A refusal makes one `watch_action_refused`
+append attempt. Check logs when the audit store cannot persist it.
 
 - **Expiry, refused never clamped.** `CheckWatchExpiry(expiresAt, now, max)` is
   the one predicate: no expiry is `ErrWatchExpiryRequired`; a bound that is not
@@ -109,18 +112,19 @@ The server enables these verbs only through its PENDING allow-list entries.
   not compared. A watch release of a stop it does not own, a human-owned stop
   included, is `ErrWatchStopNotOwned`, whatever captain tier the caller passes:
   the watch never reaches the captain-tier rule. Its release records basis
-  `owner`, `identity_verified: true`.
+  `owner`, `identity_verified: true`. The server also checks charter leases
+  when a reader is configured (below).
 - **A human release of a watch stop** always needs captain tier: a human is
   never the owner of a watch-owned stop, even one naming the same subject. Its
   row carries no watch-only keys.
 
 ## Store
 
-- `Apply` runs one verb in a `WithTenant(stop partition)` transaction under
-  `pg_advisory_xact_lock` on a domain-separated sha256 key over partition and
-  repo, then read, decide and `audit.AppendGlobalChainedTx` into the stop's
-  partition. An event for another repo or partition is refused. The order under
-  the lock is fixed: lock, fold read, `Derive`, `InLock`, decide, append.
+- `Apply` runs one verb in a `WithTenant(stop partition)` transaction or
+  an existing seat transaction. After acquiring the advisory locks below,
+  read the partition, call `Derive`, run `InLock`, decide and append with
+  `audit.AppendGlobalChainedTx`. An event for another repository or
+  partition is refused.
 - `ApplyParams.Tx` (the mergequeue `PromoteRequest.Tx` precedent): with a
   caller's open transaction, `Apply` takes no second connection. It first
   checks that the transaction's `app.account_id` is the stop's partition (unset
@@ -136,12 +140,8 @@ The server enables these verbs only through its PENDING allow-list entries.
   finds it), and it wins over a failing savepoint rollback (a connection pgx
   closed at a deadline). On the `Tx` path that rollback runs on a context
   detached from the caller's cancellation with its own short deadline
-  (`applyCleanupTimeout`, 5s), so a PostgreSQL that stops answering cannot hold
-  the caller, or the record lock, past it. `InLock` may open its own nested
-  savepoint on the tx it is given; rolling that back keeps the record lock,
-  which was taken before it. Apart from that cleanup bound, `Apply` sets no
-  deadline of its own: the record-lock wait and `InLock` are bounded only by
-  the caller's context.
+  (`applyCleanupTimeout`, 5 s). Rolling back a nested audience savepoint
+  retains the record locks acquired before it.
 - `Read(partition, repo)`: one partition, lock-free.
 - `ReadAdmission(AdmissionScope)`: backs every admission point. A tenanted scope
   reads its own partition plus NULL inside `WithTenant`. An untenanted scope
@@ -169,12 +169,116 @@ The server enables these verbs only through its PENDING allow-list entries.
   first admission read precedes the engage COMMIT and whose row is created
   after the audience statement may start work and receives no notice for this
   act. Admission does not close that window.
-- **KNOWN RESIDUAL H2 (#6191; Captain D55 deferred it from #6184):** under an
-  RLS-enforced runtime role, watch-notice delivery for a TENANTED act fails
-  (`AppendChainedGuarded` and `Mailbox.Send` open transactions without the
-  tenant GUC) and stays owed forever, and a tenanted watch refusal row can be
-  refused by the audit WITH CHECK, so a tenanted expiry refusal may write no
-  audit row. It is latent while the runtime role is a superuser.
+
+### Record locks and waiting
+
+For the exact repository, skip unused levels, never reverse this order and
+hold through outer commit or rollback.
+
+1. When fencing the captain, take the captain store advisory transaction
+   lock (`captainLockKey` for the account and repository). Watch release
+   takes no captain lock.
+2. When using the watch seat, take its advisory gate and then its row.
+   Watch acts take shared and `FOR SHARE`, retirement exclusive and
+   `FOR UPDATE`.
+3. Human engage and release, watch engage and page claims and outcomes take
+   only the target partition's exclusive `allStopLockKey` via `lockPartition`.
+   This includes a human release across partitions. Watch release sets
+   `ApplyParams.OrderWithCharter` even without a reader. Its `LockRecord`
+   order also applies to future lease activation and reactivation before
+   publication. Take `allStopLockKey(nil, repo)` shared, then
+   `allStopLockKey(partition, repo)` exclusively for an account. For NULL,
+   take only `allStopLockKey(nil, repo)` exclusively, once.
+4. Take the global audit chain partition lock in `AppendGlobalChainedTx`.
+
+Different accounts' human acts and watch engagements do not wait for each
+other's record locks. Account watch releases can share the common key.
+An act on a stop without an account needs that key exclusively. If it is
+waiting, a later watch release in another account queues behind it. The
+release holds its seat gate and row, so retirement of that seat can wait
+too, up to the outer watch limit plus separate cleanup. Same-partition work
+can queue. One audience scan does not bound a queue.
+
+The interim **15 s** `Apply` acquisition budget covers all required record
+keys together. It excludes prechecks, pool checkout, subsequent work and
+rollback. A watch POST has **23 s** from handler entry through commit,
+including prechecks and seat waits. The record wait and **10 s** audience
+scan each end sooner when less remains. Earlier caller deadlines win.
+With separate **5 s** cleanup this fits under the MCP HTTP client's **30 s**
+timeout. None of these limits guarantees end-to-end response time.
+
+### Charter leases
+
+Until ADR-101 storage ships, a nil `Config.CharterLeases` disables both
+checks and startup warns that watch release proceeds without them. Before
+lease publication require an authoritative reader on every replica, fail
+closed if absent and retire incompatible replicas. After fast ownership
+verification, check for an active lease on this repository in the stop's
+account or NULL. For a NULL stop check **every** partition. Repeat before
+the audience scan as a fresh statement after `LockRecord` on the same
+READ COMMITTED seat transaction and savepoint. A prior publication must
+be visible, a later one must wait through commit. Never use a partial view.
+An active lease gives `403 watch_all_stop_release_charter_lease`. Missing
+transactions, unreadable isolation, any other isolation level or an
+incomplete or failed read give `503 charter_lease_unverifiable`. Neither
+refusal changes the stop, resumes the queue or dispatches notifications.
+
+### Captain pages and recovery
+
+`Categories()` contains only the state changes. `AppendWatchPage` writes
+run-less `repository_all_stop_watch_page` rows on the stop's global chain
+in a fresh READ COMMITTED system transaction with `row_security = off`.
+After locking the partition, read acts and page history separately in
+sequence order for this account, exact repository and stop ID. Decide
+against the fold and append atomically. Send outside the transaction only
+after confirmed claim commit. Reconcile a lost reply by replay.
+
+Each watch engagement owes the captain a repository escalation even with
+no runs, a retired seat or a later release. At expiry the same stop must
+still be engaged for its first expiry claim. Release winning first cancels
+that expiry even if another stop still binds. A committed expiry claim
+survives release. Both reports are historical and may arrive late. Check
+current status before acting. The message references the engage audit row.
+An account-bound caller or watch seat cannot read a NULL-account captain
+message (#6635). A tenanted run recipient of a NULL stop gets ID, expiry
+and guidance but cannot follow the reason reference.
+
+Fold each `all-stop:<engage sequence>:<engage|expiry>` separately. A
+`claimed` row starts a two-minute lease from the pre-lock stamp. Allow
+30 s to claim. Require at least 10 s to send before the 30 s safety margin
+or earlier caller deadline. Keep replica clock skew within the margin.
+A failed send retries from the stamp with exponential backoff from 30 s to
+30 min, without exhaustion. For a missing outcome wait for both lease and
+backoff. Lost outcomes can duplicate delivery with the same key.
+`message_invalid` is terminal (`refused`) and needs incident review.
+
+`sent` means the crew escalation is durable, even on projection failure.
+Push is separate. Join `crew_escalation_page.source_sequence` to the
+returned `crew_sequence` in the payloads. Check `paged` (enqueued, receipt
+unconfirmed), `vacant`, `unavailable`, `no_channel`, `claim_failed` and
+`queue_full`. Check logs for missing outcomes and trace each sink's
+`push_notification_sent` claim and `push_notification_failed` evidence
+separately.
+
+The detached engagement attempt is independent of run notices. At boot
+and every 60 s the page sweep reads from zero in batches of 500 to a short
+page. Incomplete reads abort the pass. Discovery precedes the 45 s execution
+budget (200 starts, 100 per class with spill). Three consecutive discoveries
+of at least 15 s emit one WARN with elapsed time and rows scanned. Revisit
+full replay then, on slipping ticks or under memory or database pressure.
+A high-water cursor alone misses late commits.
+
+**Restricted role (H2, #6191).** Enforced RLS blocks page claims and
+discovery for every partition. Tenanted run notices stay owed and refusal
+auditing may only log. `ReadVisible` starts with an all-partition read.
+A NULL watch engage fails audience verification and a single-pool NULL
+release fails the earlier admission read. Before rollback, daily and at
+each expiry, use authorized read-only `audit_entries` queries with normal
+RLS, `app.account_id` per account and a separate NULL pass. Filter the
+partition explicitly, select run-less acts and pages in sequence order and
+reconcile each `notice_runs` member on its own run chain. Never widen the
+runtime role. Follow the [recovery and rollback procedure](../../../docs/deploy/self-hosted.md#officer-of-the-watch-all-stop-expiry-bound)
+and retain the entire audit protection commit on every replica.
 
 ## Where it binds
 
@@ -184,13 +288,16 @@ The server enables these verbs only through its PENDING allow-list entries.
 | Specialist-job create (every named repository) and admission (queued to running, stale takeover) | 409; a same-nonce heartbeat drains |
 | Inline merge (`POST /v0/runs/{id}/merge`) and delegated `may_merge` | 409 / no claim, before any verdict, intent, ledger claim or forge call |
 | Merge-on-pass | held with `ExpiryYield` |
-| Fresh merge-queue admission (each `AdmitNext` and boot admit) | nothing admitted; live entries keep draining; every release pumps the repository's active bases |
+| Fresh merge-queue admission (each `AdmitNext` and boot admit) | nothing admitted; live entries keep draining; each acknowledged release pumps the repository's active bases |
 | Operator review re-run (`POST /v0/runs/{id}/reviews/rerun`) | 409 before any row |
 
 A read error answers 503 `repository_all_stop_unavailable` at every point.
 The `/v0/all-stop` routes answer the same code with their own texts (#6631): a
 failed status read leaves it unknown whether the repository is stopped, and a
-failed engage or release is unconfirmed, so read the status and repeat it if needed.
+failed engage or release is unconfirmed. A confirmed 15 s lock wait timeout
+precedes the write and requires a retry. A timeout during commit or a lost
+connection can hide success. Read status first, then decide whether to repeat.
+The one-minute queue pump covers a committed release with a lost reply.
 
 **Drain rule.** Running stages and in-flight forge calls continue. By the
 operator's reading of ADR-151 D5, review rounds that complete an admitted stage
