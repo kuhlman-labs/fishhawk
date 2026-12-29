@@ -16,6 +16,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/githubclient"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 )
 
@@ -896,6 +897,9 @@ func TestMergeQueueChecksLeg_A31(t *testing.T) {
 	ctx := context.Background()
 	const snapCI = `UPDATE runs SET required_checks_snapshot = '{"contexts":["ci"]}' WHERE id = $1`
 	listing500 := func(f *mcqFixture) { f.gh.set(func() { f.gh.checksStatus["h0"] = http.StatusInternalServerError }) }
+	truncated := func(f *mcqFixture) {
+		f.gh.set(func() { f.gh.checks["h0"] = mqeChecks("ci", "10:1:completed:success", "10:1:completed:success") })
+	}
 	empty := func(f *mcqFixture) { f.gh.set(func() { f.gh.checks["h0"] = `[]` }) }
 	cancelledLatest := func(f *mcqFixture) {
 		f.gh.set(func() { f.gh.checks["h0"] = mqeChecks("ci", "10:1:completed:success", "11:1:completed:cancelled") })
@@ -929,6 +933,8 @@ func TestMergeQueueChecksLeg_A31(t *testing.T) {
 		{name: "merge: green", variant: mergeQueueVariantMerge, snapshot: true},
 		{name: "entry: check-runs 500 is undeterminable", variant: mergeQueueVariantEntry, setup: listing500,
 			want: []string{mergeQueueReasonUndeterminable}, undet: true, detail: "required checks: "},
+		{name: "entry: truncated listing is undeterminable", variant: mergeQueueVariantEntry, snapshot: true, setup: truncated,
+			want: []string{mergeQueueReasonUndeterminable}, undet: true, detail: "required checks: the check-runs listing was truncated"},
 		{name: "entry: empty listing is undeterminable", variant: mergeQueueVariantEntry, setup: empty,
 			want: []string{mergeQueueReasonUndeterminable}, undet: true, detail: "no check runs are reported"},
 		{name: "entry: cancelled latest attempt is checks_red", variant: mergeQueueVariantEntry, snapshot: true, setup: cancelledLatest,
@@ -941,6 +947,8 @@ func TestMergeQueueChecksLeg_A31(t *testing.T) {
 			want: []string{mergeQueueReasonChecksRed}},
 		{name: "admission: check-runs 500 stays undeterminable", variant: mergeQueueVariantAdmission, setup: listing500,
 			want: []string{mergeQueueReasonUndeterminable}, undet: true},
+		{name: "admission: truncated listing stays undeterminable", variant: mergeQueueVariantAdmission, snapshot: true, setup: truncated,
+			want: []string{mergeQueueReasonUndeterminable}, undet: true, detail: "required checks: the check-runs listing was truncated"},
 		{name: "nil snapshot cancelled: merge is checks_not_green", variant: mergeQueueVariantMerge, setup: cancelledLatest,
 			want: []string{mergeQueueReasonChecksNotGreen}, detail: "no required-checks snapshot"},
 		{name: "nil snapshot cancelled: admission passes", variant: mergeQueueVariantAdmission, setup: cancelledLatest},
@@ -995,6 +1003,90 @@ func TestMergeQueueChecksLeg_A31(t *testing.T) {
 			if err != nil || code != mergeQueueReasonChecksNotGreen || !strings.Contains(detail, "could not be read") {
 				t.Fatalf("%s: code=%q detail=%q err=%v, want checks_not_green naming the read failure", name, code, detail, err)
 			}
+		}
+	})
+}
+
+// The forge reports two successful checks and a matching total. Only the
+// second ID changes when the listing becomes complete.
+func TestMergeQueue_IncompleteCheckListing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repeated := mqeChecks("ci", "10:1:completed:success", "10:1:completed:success")
+	distinct := mqeChecks("ci", "10:1:completed:success", "11:1:completed:success")
+
+	t.Run("Merge", func(t *testing.T) {
+		w := newMQELineWorld(t)
+		a := w.seed("a", "a1", []byte(mcvUndelegatedSpecYAML))
+		w.mqmRequireCI(a)
+		w.mqpHeldIntent(a, "a1", false)
+		w.mqeA3OnVerified(func() { w.gh.set(func() { w.gh.checks["a1"] = repeated }) })
+		w.pumpBase(a)
+		w.requirePuts()
+		e := w.active(a)
+		if e.State != mergequeue.StateLive || e.GateWaitStartedAt == nil || e.ApprovalWaitStartedAt != nil || e.YieldedAt != nil {
+			t.Fatalf("entry = %+v, want live waiting only on the merge gate", e)
+		}
+
+		w.exec(`UPDATE merge_candidate_queue_entries SET gate_wait_started_at = gate_wait_started_at - interval '2 hours' WHERE id = $1`, e.ID)
+		w.pumpBase(a)
+		w.requirePuts()
+		y := w.requireYielded(a, "merge_checks_pending", "retry_after", mergeQueueYieldSiteMergeOnPass)
+		if y.MergeIntentAt == nil || y.ApprovalWaitStartedAt != nil ||
+			!strings.Contains(y.YieldDetail, "checks_not_green: required checks could not be read at a1: the check-runs listing was truncated") {
+			t.Fatalf("yield = %+v, want retained intent and the truncation cause without an approval wait", y)
+		}
+
+		w.gh.set(func() { w.gh.checks["a1"] = distinct })
+		if !w.srv.ReprobeMergeQueueYield(ctx, a.id, false) {
+			t.Fatal("complete listing did not clear the yield")
+		}
+		w.srv.bgMergeQueuePump.Wait()
+		w.requirePuts("a1")
+		w.requireState(a, mergequeue.StateMerged, mergeCandidateQueueReasonMergedByQueue)
+	})
+
+	t.Run("Admission", func(t *testing.T) {
+		f := newMCQFixture(t)
+		a := f.seed("a", "a0", []byte(mqeSpecYAML))
+		b := f.seed("b", "b0", []byte(mqeSpecYAML))
+		f.gh.set(func() {
+			f.gh.reviews[a.pr] = mqeApprovedBy("alice")
+			f.gh.reviews[b.pr] = mqeApprovedBy("alice")
+			f.gh.checks["a0"] = repeated
+		})
+		f.enqueueDirect(a, "a0")
+		f.enqueueDirect(b, "b0")
+		f.srv.PumpMergeCandidateQueues(ctx)
+		f.requireState(a, mergequeue.StateHeld, "")
+		f.requireState(b, mergequeue.StateHeld, "")
+		if st, found, err := f.store.ActiveForRun(ctx, a.id); err != nil || !found || st.Position != 1 {
+			t.Fatalf("A status = %+v found=%v err=%v, want held at position 1", st, found, err)
+		}
+
+		f.gh.set(func() { f.gh.checks["a0"] = distinct })
+		f.srv.PumpMergeCandidateQueues(ctx)
+		f.requireState(a, mergequeue.StateLive, "")
+		f.requireState(b, mergequeue.StateHeld, "")
+	})
+
+	t.Run("Entry", func(t *testing.T) {
+		f, r, merger := mqMergeFixture(t, true)
+		f.gh.set(func() { f.gh.checks["m0"] = repeated })
+		w := f.mergeRun(r)
+		f.srv.bgMergeQueuePump.Wait()
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"merge_queue_ineligible":["undeterminable"]`) {
+			t.Fatalf("merge = %d %s, want 409 with merge_queue_ineligible [undeterminable]", w.Code, w.Body.String())
+		}
+		if entries, intents := f.entries(r), f.rows(r, CategoryMergeQueueEntered); len(entries) != 0 || len(intents) != 0 || merger.called != 0 {
+			t.Fatalf("entries=%d intents=%d merges=%d, want none", len(entries), len(intents), merger.called)
+		}
+
+		f.gh.set(func() { f.gh.checks["m0"] = distinct })
+		w = f.mergeRun(r)
+		f.srv.bgMergeQueuePump.Wait()
+		if w.Code != http.StatusAccepted || len(f.rows(r, CategoryMergeQueueEntered)) != 1 {
+			t.Fatalf("retry = %d %s, want 202 with one recorded intent", w.Code, w.Body.String())
 		}
 	})
 }

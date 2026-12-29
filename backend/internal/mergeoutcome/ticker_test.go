@@ -676,8 +676,9 @@ func TestTick_RedAndTruncatedVerdictsRecorded(t *testing.T) {
 	gid := g.addMergedRun(43, tickNow.Add(-7*time.Hour))
 	g.forge.truncated = true
 	g.tick()
-	if rows := g.ciRows(gid); len(rows) != 1 || rows[0]["conclusion"] != "missing" || rows[0]["checks_truncated"] != true {
-		t.Fatalf("rows = %v, want missing/truncated", rows)
+	if rows := g.ciRows(gid); len(rows) != 1 || rows[0]["conclusion"] != "missing" ||
+		rows[0]["missing_reason"] != "checks_truncated" || rows[0]["checks_truncated"] != true {
+		t.Fatalf("rows = %v, want missing with reason checks_truncated and checks_truncated=true", rows)
 	}
 }
 
@@ -1055,6 +1056,45 @@ func TestCITicker_Run(t *testing.T) {
 // Operator condition 6: ONE pg-backed Tick through a REAL githubclient
 // against an httptest mux, asserting the COMMITTED run_merge_ci_observed row.
 func TestTick_PG_RealClient_RecordsCommittedRow(t *testing.T) {
+	p := tickCommittedRow(t, snap("CI Pass", auditcheckpublisher.CheckName), func(merged time.Time) string {
+		return fmt.Sprintf(`{"total_count":2,"check_runs":[
+			{"id":1,"name":"CI Pass","status":"completed","conclusion":"failure","started_at":%q,"completed_at":%q,"check_suite":{"id":5}},
+			{"id":2,"name":"CI Pass","status":"completed","conclusion":"success","started_at":%q,"completed_at":%q,"check_suite":{"id":5}}]}`,
+			merged.Format(time.RFC3339), merged.Add(20*time.Minute).Format(time.RFC3339),
+			merged.Add(time.Hour).Format(time.RFC3339), merged.Add(90*time.Minute).Format(time.RFC3339))
+	})
+	if p["conclusion"] != "green" || p["merge_commit_sha"] != shaFor(42) || fmt.Sprint(p["excluded_checks"]) != "[fishhawk_audit_complete]" {
+		t.Fatalf("committed payload = %v", p)
+	}
+}
+
+// A repeated ID makes an otherwise green listing incomplete. The ticker
+// records checks_truncated once. With no snapshot, required_checks_unknown
+// takes precedence as the reason, but the truncation flag still survives.
+func TestTick_PG_RealClient_IncompleteCheckListing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		snapshot *run.RequiredChecksSnapshot
+		reason   string
+	}{
+		{"RequiredCI", snap("CI Pass"), "checks_truncated"},
+		{"NilSnapshot", nil, "required_checks_unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tickCommittedRow(t, tc.snapshot, func(merged time.Time) string {
+				row := fmt.Sprintf(`{"id":1,"name":"CI Pass","status":"completed","conclusion":"success","started_at":%q,"completed_at":%q,"check_suite":{"id":5}}`,
+					merged.Format(time.RFC3339), merged.Add(20*time.Minute).Format(time.RFC3339))
+				return fmt.Sprintf(`{"total_count":2,"check_runs":[%s,%s]}`, row, row)
+			})
+			if p["conclusion"] != "missing" || p["missing_reason"] != tc.reason || p["checks_truncated"] != true {
+				t.Fatalf("committed payload = %v, want missing with reason %s and checks_truncated=true", p, tc.reason)
+			}
+		})
+	}
+}
+
+func tickCommittedRow(t *testing.T, snapshot *run.RequiredChecksSnapshot, listing func(time.Time) string) map[string]any {
+	t.Helper()
 	ctx := context.Background()
 	pool := pgtest.NewPool(t)
 	runRepo := run.NewPostgresRepository(pool)
@@ -1063,7 +1103,7 @@ func TestTick_PG_RealClient_RecordsCommittedRow(t *testing.T) {
 	r, err := runRepo.CreateRun(ctx, run.CreateRunParams{
 		Repo: "acme/widgets", WorkflowID: "feature_change", WorkflowSHA: "abc", TriggerSource: run.TriggerCLI,
 		InstallationID:         &inst,
-		RequiredChecksSnapshot: snap("CI Pass", auditcheckpublisher.CheckName),
+		RequiredChecksSnapshot: snapshot,
 	})
 	if err != nil {
 		t.Fatalf("create run: %v", err)
@@ -1078,21 +1118,20 @@ func TestTick_PG_RealClient_RecordsCommittedRow(t *testing.T) {
 		ActorKind: &kind, Payload: json.RawMessage(`{}`)}); err != nil {
 		t.Fatalf("seed pr_merged: %v", err)
 	}
+	var requests atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/acme/widgets/pulls/42", func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
 		_, _ = fmt.Fprintf(w, `{"node_id":"PR_42","state":"closed","merged":true,"merge_commit_sha":%q,"merged_at":%q}`,
 			shaFor(42), merged.Format(time.RFC3339))
 	})
 	mux.HandleFunc("/repos/acme/widgets/commits/"+shaFor(42)+"/check-runs", func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
 		if req.URL.Query().Get("filter") != "all" {
 			http.Error(w, "want filter=all", http.StatusBadRequest)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"total_count":2,"check_runs":[
-			{"id":1,"name":"CI Pass","status":"completed","conclusion":"failure","started_at":%q,"completed_at":%q,"check_suite":{"id":5}},
-			{"id":2,"name":"CI Pass","status":"completed","conclusion":"success","started_at":%q,"completed_at":%q,"check_suite":{"id":5}}]}`,
-			merged.Format(time.RFC3339), merged.Add(20*time.Minute).Format(time.RFC3339),
-			merged.Add(time.Hour).Format(time.RFC3339), merged.Add(90*time.Minute).Format(time.RFC3339))
+		_, _ = fmt.Fprint(w, listing(merged))
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -1112,6 +1151,9 @@ func TestTick_PG_RealClient_RecordsCommittedRow(t *testing.T) {
 	if sum := tk.Tick(ctx); sum.Candidates != 0 {
 		t.Fatalf("second tick = %+v, want the observed run out of the scan", sum)
 	}
+	if n := requests.Load(); n != 2 {
+		t.Fatalf("forge requests = %d, want one PR and one listing across both ticks", n)
+	}
 	rows, err := auditRepo.ListForRunByCategory(ctx, r.ID, CategoryRunMergeCIObserved)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("committed rows = %d err = %v, want 1", len(rows), err)
@@ -1120,9 +1162,7 @@ func TestTick_PG_RealClient_RecordsCommittedRow(t *testing.T) {
 	if err := json.Unmarshal(rows[0].Payload, &p); err != nil {
 		t.Fatalf("payload: %v", err)
 	}
-	if p["conclusion"] != "green" || p["merge_commit_sha"] != shaFor(42) || fmt.Sprint(p["excluded_checks"]) != "[fishhawk_audit_complete]" {
-		t.Fatalf("committed payload = %v", p)
-	}
+	return p
 }
 
 // failFirstCIAppend wraps the Postgres audit repository and fails the FIRST
