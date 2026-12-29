@@ -3486,7 +3486,8 @@ components:
         an operator merge re-invoke forces the probe) a fresh forge snapshot no
         longer reports review required, changes requested or `BLOCKED`.
         `vetoed`, `provider_unsupported` and `identity_provider_unconfigured`
-        yield at once; the other `forge_approval_*` reasons wait at the head for
+        yield at once, as does `operator_publication_held` (the ADR-180 hold,
+        for a reason waiting cannot clear); the other `forge_approval_*` reasons wait at the head for
         the approval window first; `forge_review_required` is precedence row 4
         (the forge refused the pinned merge and reports the pull request still
         needs review or is blocked). The merge-gate reasons (A3.1/A3.2,
@@ -3507,6 +3508,7 @@ components:
         - forge_approval_reviews_truncated
         - forge_approval_provider_unsupported
         - forge_approval_identity_provider_unconfigured
+        - operator_publication_held
         - forge_review_required
         - merge_checks_red
         - merge_checks_pending
@@ -21350,12 +21352,31 @@ paths:
             workflow SHA) whose cached copy is absent (a legacy row) or
             empty (`spec_undeterminable`, no forge read). A run that never
             recorded a workflow spec (no workflow SHA and no cached spec), or
-            whose review stage declares no approval gate, makes no forge read
-            and is not refused. BEHAVIOUR CHANGE: a GitLab-family run whose
+            whose review stage declares no approval gate, is refused only by
+            the publication binding below. BEHAVIOUR CHANGE: a GitLab-family run whose
             review stage declares an approval gate is refused with
             `fold: provider_unsupported` (GitLab approvals carry no revision,
             ADR-112 R6); a gate-less GitLab run is unchanged. Nothing is
             recorded. Approve (or have the veto dismissed), then re-invoke.
+            The operator-publication hold (ADR-180, #5444) answers with the
+            same code and `fold: undetermined` when the approval qualifies
+            but the merge must not proceed. `reason` is
+            `publication_bound_to_another_run` (another run published this
+            pull request; judged for every GitHub run, gate or no gate),
+            `publication_commit_undeclared`, `publication_base_changed` or
+            `publication_quorum_unsupported` (judged only for a run whose
+            workflow is one human review with a required pull request input
+            and an approval gate of `count: 1`, `members` and
+            `not: [author, agent]`, and whose pull request was not opened by
+            a person), or `publication_undetermined` (a read failed or was
+            incomplete), or `publication_repository_mismatch` (the pull
+            request URL is not a pull request link of the run's own
+            repository; judged on that same workflow, and for any GitHub run
+            once its repository has a publication, whoever opened the pull
+            request). For `publication_undetermined`
+            `next_step` is `retry_after`; the others carry an
+            empty string.
+            Nothing writes a publication yet.
             (10) A decomposed parent's review coverage is incomplete
             (`review_coverage_incomplete`, #4219): a SUCCEEDED slice child is
             covered by no successful agent review — neither the parent's

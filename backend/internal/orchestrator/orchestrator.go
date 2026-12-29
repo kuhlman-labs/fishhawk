@@ -154,6 +154,14 @@ type RunCancelledObserver interface {
 	OnRunCancelled(ctx context.Context, runID uuid.UUID, source string)
 }
 
+// AutoMergeHold reports why a run's pull request must not be handed to forge
+// auto-merge (ADR-180 point 5, #5444): another run published it, or that could
+// not be established. Implemented by *server.Server, which owns the
+// publication records.
+type AutoMergeHold interface {
+	AutoMergeHeld(ctx context.Context, r *run.Run) error
+}
+
 // EffectiveAcceptanceResolver resolves the EFFECTIVE acceptance verification
 // for a run (#3181): the approved plan's verification with its
 // acceptance_criteria replaced by the run's effective live set — operator
@@ -226,6 +234,12 @@ type Orchestrator struct {
 	// posture, no observer, no notification. Never fired on a failed or
 	// succeeded resolution.
 	RunCancelled RunCancelledObserver
+
+	// AutoMergeHold, when wired, is asked before forge auto-merge is enabled;
+	// an error stops the call and leaves the stage dispatched, as a failed
+	// forge call does.
+	// Wired by server.New. Nil = the CLI/dev posture.
+	AutoMergeHold AutoMergeHold
 
 	// EffectiveAcceptance, when wired, resolves the EFFECTIVE acceptance
 	// verification (#3181) the three acceptance short-circuit predicates
@@ -4633,6 +4647,11 @@ func (o *Orchestrator) enableAutoMerge(ctx context.Context, r *run.Run) error {
 		return fmt.Errorf("orchestrator: parse pr url %q: %w", *r.PullRequestURL, err)
 	}
 
+	if o.AutoMergeHold != nil {
+		if err := o.AutoMergeHold.AutoMergeHeld(ctx, r); err != nil {
+			return fmt.Errorf("orchestrator: auto-merge held: %w", err)
+		}
+	}
 	return o.GitHub.EnableAutoMerge(ctx, forge.FromGitHubInstallationID(*r.InstallationID), repo, prNumber, method)
 }
 

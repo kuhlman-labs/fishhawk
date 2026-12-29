@@ -83,6 +83,8 @@ const (
 	// REASON, not its provider_unsupported result) so its next step,
 	// configure_identity_provider, is derivable from the reason alone.
 	mergeCandidateQueueReasonForgeApprovalIdentityProviderUnconfigured = "forge_approval_identity_provider_unconfigured"
+	// The ADR-180 publication hold for a reason waiting cannot clear (#5444).
+	mergeQueueYieldOperatorPublicationHeld = "operator_publication_held"
 	// mergeQueueYieldForgeReviewRequired is R3 precedence row 4: the forge
 	// refused the pinned merge (a typed RELEASE outcome) and a fresh snapshot
 	// reads REVIEW_REQUIRED, CHANGES_REQUESTED or mergeStateStatus BLOCKED.
@@ -113,6 +115,7 @@ var mergeQueueYieldReasons = []string{
 	mergeCandidateQueueReasonForgeApprovalReviewsTruncated,
 	mergeCandidateQueueReasonForgeApprovalProviderUnsupported,
 	mergeCandidateQueueReasonForgeApprovalIdentityProviderUnconfigured,
+	mergeQueueYieldOperatorPublicationHeld,
 	mergeQueueYieldForgeReviewRequired,
 	mergeQueueYieldMergeChecksRed,
 	mergeQueueYieldMergeChecksPending,
@@ -132,7 +135,8 @@ func MergeQueueYieldVocabulary() map[string]string {
 }
 
 // mergeQueueYieldNextNone is the next_step of a yield nothing the operator
-// does at the forge clears (provider_unsupported, or an unknown reason).
+// does at the forge clears (provider_unsupported, a publication hold, or an
+// unknown reason).
 const mergeQueueYieldNextNone = "none"
 
 // mergeQueueYieldNextStep is the TOTAL mapping yield_reason → next_step
@@ -273,14 +277,17 @@ func mergeGateYieldFor(legs mergeGateLegs, r mergeQueueEligibilityResult) (merge
 // mergeOnPassFoldYield maps a NON-approved fold to its yield and whether it
 // is IMMEDIATE (ADR-112 R3): vetoed and provider_unsupported (including a
 // member_of gate with no identity provider, keyed on fold.Reason) yield at
-// once; review_required, dismissed, absent, reviews_truncated and
-// undetermined wait at the head first. next_step is always the mapping's,
+// once, as does a publication hold that waiting cannot clear;
+// review_required, dismissed, absent, reviews_truncated and undetermined wait
+// at the head first. next_step is always the mapping's,
 // never the fold's, so the recorded row and every read surface agree.
 func mergeOnPassFoldYield(fold forgeApprovalDecision) (y mergeQueueYield, immediate bool) {
 	reason, row := mergeCandidateQueueReasonForgeApprovalUndetermined, mergeQueueYieldRowApprovalFold
 	switch {
 	case fold.Result == forgeApprovalVetoed:
 		reason, row, immediate = mergeCandidateQueueReasonForgeApprovalVetoed, mergeQueueYieldRowVeto, true
+	case publicationHoldPermanent(fold.Reason):
+		reason, immediate = mergeQueueYieldOperatorPublicationHeld, true
 	case fold.Reason == forgeApprovalReasonNoIdentityProvider:
 		reason, immediate = mergeCandidateQueueReasonForgeApprovalIdentityProviderUnconfigured, true
 	case fold.Result == forgeApprovalProviderUnsupported:

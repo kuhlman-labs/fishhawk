@@ -63,6 +63,7 @@ var completenessNonRefusing = map[string]string{
 	"server.captureDelegationShadow": "records a delegation shadow for non-delegated human actions; refuses nothing",
 	"server.escapeAppendBirth":       "records agent_recorded on an escape birth row; the birth is admitted either way",
 	"server.nonWatchSetter":          "picks a non-watch dispatch hold's setter attribution (operator for an agent subject, human otherwise); refuses nothing",
+	"server.publicationByPerson":     "judges who wrote a recorded publication or vouch audit row (ADR-180), not the caller; refuses no caller",
 }
 
 // completenessCloseVetoes are the NON-HUMAN close paths that retire a concern

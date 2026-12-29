@@ -269,6 +269,11 @@ var activityCategories = map[string]struct{}{
 	// not registered. The yield detail is UNTRUSTED and renders only through
 	// NeutralizeUntrustedInline inside a code span.
 	"merge_queue_yield_posted": {},
+	// Forge auto-merge held (ADR-180, #5444). A system-actor audit kind with NO
+	// dedicated Notifier method: server/operator_publication_hold.go writes it
+	// once per reason in a row and marks it with notifyOperatorVisible. Only
+	// fixed text renders, chosen by the closed reason code.
+	"auto_merge_held": {},
 }
 
 // RendersActivity reports whether category is a member of the
@@ -383,6 +388,8 @@ func renderActivityLine(e *audit.Entry, r actorRenderers) string {
 		return renderVerdictFalseTransferLine(e.Payload)
 	case "merge_queue_yield_posted":
 		return renderMergeQueueYieldPostedLine(e.Payload)
+	case "auto_merge_held":
+		return renderAutoMergeHeldLine(e.Payload)
 	case "run_revived_on_reopen":
 		if actor == "" {
 			return "PR reopened; the run was revived to its review gate"
@@ -1362,6 +1369,35 @@ func relativeAge(ts, now time.Time) string {
 }
 
 // shortID lives in notifier.go; reused here for the comment header.
+
+// AutoMergeHeldText is the fixed text for a run kept from forge auto-merge: why,
+// and the next step for a check-gated review stage that stays dispatched. A
+// merge does not settle that stage by itself, so each step also says how the
+// run ends.
+func AutoMergeHeldText(reason string) (why, next string) {
+	switch reason {
+	case "publication_repository_mismatch":
+		return "the run's pull request link does not name the run's own repository",
+			"if the repository was renamed or moved, cancel this run and start a new run under its current name; otherwise merge the pull request on the forge, then cancel this run"
+	case "publication_bound_to_another_run":
+		return "another run published this pull request", "merge it through that run, then cancel this one"
+	}
+	return "Fishhawk could not establish whether another run published this pull request",
+		"request the merge with fishhawk_merge_run, then settle the run with fishhawk_reconcile_merge and supersede_stranded after 24 hours without activity (fishhawk_record_merge_observation first if the merge is not recorded)"
+}
+
+// renderAutoMergeHeldLine renders AutoMergeHeldText. The row's detail carries
+// the pull request link, so it stays in the audit log.
+func renderAutoMergeHeldLine(payload json.RawMessage) string {
+	var p struct {
+		Reason string `json:"reason"`
+	}
+	if len(payload) > 0 {
+		_ = json.Unmarshal(payload, &p)
+	}
+	why, next := AutoMergeHeldText(p.Reason)
+	return "Auto-merge held: " + why + "; next step: " + next
+}
 
 // mergeQueueYieldPostedRow is the subset of a merge_queue_yield_posted row
 // (server/merge_queue_yield_reprobe.go) the activity line reads. yield_reason

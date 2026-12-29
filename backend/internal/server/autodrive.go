@@ -1387,6 +1387,11 @@ func (s *Server) delegatedForgeApproval(ctx context.Context, runRow *run.Run, li
 	if !d.Declared {
 		return mergeDispatchMerged, nil
 	}
+	if delegatedPublicationMerge(runRow, d) {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelInfo, "auto-drive: an app-opened human-led pull request admits no delegated merge (ADR-180); observe-only",
+			slog.String("run_id", runRow.ID.String()))
+		return mergeDispatchApprovalNotQualified, nil
+	}
 	if _, aerr := s.writeMergeQueueAuthorized(ctx, runRow, d, forgeApprovalAuthorization{Path: mergequeue.DispatchPathDelegated}); aerr != nil {
 		return mergeDispatchAuthorizationUnrecorded, aerr
 	}
