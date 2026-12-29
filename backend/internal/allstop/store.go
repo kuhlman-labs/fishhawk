@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -17,13 +18,17 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 )
 
-// Store is the all-stop record's serialization domain. Apply runs
-// read -> derive -> decide -> append inside ONE postgres.WithTenant
-// transaction holding pg_advisory_xact_lock on a domain-separated
-// (stop partition, repo) key, so two releases of one stop cannot both
-// append. Read, ReadAdmission, ReadVisible and Related are lock-free reads.
+// Store serializes acts and watch page decisions on the stop's partition
+// and exact repository. Apply can additionally order a watch release with
+// charter publication (see LockRecord). Reads remain lock-free.
 type Store struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	lockWait time.Duration
+	// The same pool in production. Tests wrap only page transactions to
+	// distinguish a rejected commit from a lost acknowledgement.
+	pageDB interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	}
 	// afterRead is a TEST-ONLY seam, called immediately after Apply reads and
 	// derives the state and before decide/append. The concurrency test parks
 	// every caller on a barrier here to force overlapping reads when the read
@@ -33,7 +38,7 @@ type Store struct {
 
 // NewStore returns a Store over pool.
 func NewStore(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+	return &Store{pool: pool, pageDB: pool, lockWait: 15 * time.Second}
 }
 
 var (
@@ -79,6 +84,9 @@ type ApplyParams struct {
 	Timestamp time.Time
 	Tx        pgx.Tx
 	InLock    func(ctx context.Context, tx pgx.Tx) error
+	// OrderWithCharter selects LockRecord for watch release, even without
+	// a lease reader. Human acts and watch engage leave it false.
+	OrderWithCharter bool
 }
 
 // Applied is the outcome of a successful Apply: the event recorded, the
@@ -133,12 +141,42 @@ func allStopLockKey(partition *uuid.UUID, repo string) int64 {
 	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // deliberate wrap: advisory-lock keys are opaque int64s
 }
 
+// lockPartition excludes other acts and page writers on this record.
+func lockPartition(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, repo string) error {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", allStopLockKey(partition, repo)); err != nil {
+		return fmt.Errorf("allstop: acquire record lock: %w", err)
+	}
+	return nil
+}
+
+// LockRecord orders watch release with charter lease activation and
+// reactivation. Take these locks in order, skipping unused levels, and hold
+// through outer commit or rollback. Never acquire them in reverse order.
+//
+//  1. Captain fencing when required: captainLockKey for the account and repo.
+//     Watch release takes no captain lock.
+//  2. Watch seat advisory gate, then seat row: shared and FOR SHARE for
+//     watch acts, exclusive and FOR UPDATE for retirement.
+//  3. All-stop record: for a tenant, shared allStopLockKey(nil, repo) then
+//     exclusive allStopLockKey(partition, repo). For NULL, exclusive common
+//     key once. Human engage and release, watch engage and page claims and
+//     outcomes instead take only the stop's exclusive key via lockPartition.
+//  4. Global audit chain partition lock in audit.AppendGlobalChainedTx.
+func LockRecord(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, repo string) error {
+	if partition != nil {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared($1)", allStopLockKey(nil, repo)); err != nil {
+			return fmt.Errorf("allstop: acquire common record lock: %w", err)
+		}
+	}
+	return lockPartition(ctx, tx, partition, repo)
+}
+
 type queryer interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-// The three entry reads. category = ANY is served by
+// The entry reads. category = ANY is served by
 // audit_entries_category_idx (migration 0002); payload->>'repo' is a JSON
 // filter over those rows. Repo keys are exact text (see README, ADR-105).
 const (
@@ -150,6 +188,11 @@ WHERE run_id IS NULL
 	// partitionEntriesSQL reads exactly one partition.
 	partitionEntriesSQL = selectEntries + `
   AND account_id IS NOT DISTINCT FROM $3
+ORDER BY sequence ASC`
+	// stopEntriesSQL restricts both the act fold and page history to one stop.
+	stopEntriesSQL = selectEntries + `
+  AND account_id IS NOT DISTINCT FROM $3
+  AND payload->>'stop_id' = $4
 ORDER BY sequence ASC`
 	// tenantedAdmissionSQL reads an account's own partition plus the
 	// untenanted one: the stops that bind that account's runs.
@@ -312,17 +355,54 @@ func (s *Store) Related(ctx context.Context, partition *uuid.UUID, repo string) 
 	return related, nil
 }
 
-// Apply runs one verb atomically: inside ONE WithTenant(stop partition)
-// transaction (or a savepoint of p.Tx) it (a) takes the record's advisory
-// lock, (b) reads the partition's entries, (c) derives State, (d) runs
-// p.InLock under the lock, (e) calls decide on state that cannot change
-// before the append, (f) returns an InLock or decide error so the
-// transaction ROLLS BACK with nothing appended, and (g) appends the event via
-// audit.AppendGlobalChainedTx into the stop's partition in the SAME
-// transaction. Lock order is fixed (the all-stop key, then the global-chain
-// partition key inside AppendGlobalChainedTx) and no other path takes the
-// all-stop key, so no deadlock cycle exists. The only caller passing p.Tx
-// (WithLiveSeat) takes its seat FOR SHARE lock before both.
+// AppendWatchPage serializes one claim or outcome with the stop's release
+// and other pages. The callback sees fresh, ordered reads of just this stop
+// after acquiring its exclusive key. It must not send under the lock. Only
+// a successful commit returns an entry. On an ambiguous error, reconcile
+// from persisted history before attempting delivery.
+func (s *Store) AppendWatchPage(ctx context.Context, partition *uuid.UUID, repo, stopID string, stamp time.Time,
+	decide func(State, []ChainEntry) (json.RawMessage, error),
+) (*audit.Entry, error) {
+	partition = copyUUID(partition)
+	var entry *audit.Entry
+	err := pgx.BeginTxFunc(ctx, s.pageDB, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL row_security = off"); err != nil {
+			return fmt.Errorf("allstop: page row_security off: %w", err)
+		}
+		if err := lockPartition(ctx, tx, partition, repo); err != nil {
+			return err
+		}
+		acts, err := readEntries(ctx, tx, stopEntriesSQL, Categories(), repo, partition, stopID)
+		if err != nil {
+			return err
+		}
+		pages, err := readEntries(ctx, tx, stopEntriesSQL, []string{CategoryWatchPage}, repo, partition, stopID)
+		if err != nil {
+			return err
+		}
+		payload, err := decide(Derive(repo, acts), pages)
+		if err != nil {
+			return err
+		}
+		kind := audit.ActorSystem
+		entry, err = audit.AppendGlobalChainedTx(ctx, tx, audit.GlobalChainAppendParams{
+			Timestamp: stamp, Category: CategoryWatchPage, ActorKind: &kind, Payload: payload, AccountID: partition,
+		})
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("allstop: append watch page: %w", err)
+	}
+	return entry, nil
+}
+
+// Apply serializes the fold, InLock, decision and chained append inside
+// WithTenant(stop partition) or a savepoint of p.Tx. See LockRecord for
+// lock order. One caller-capped 15s budget covers record acquisition only,
+// including both waits when ordered. Prechecks, pool checkout, work after
+// acquisition and rollback are outside it. A lock failure precedes the fold
+// and decision and leaves no act. A successful savepoint keeps the locks
+// until the caller ends the outer transaction.
 func (s *Store) Apply(ctx context.Context, p ApplyParams, decide func(State) (Event, error)) (*Applied, error) {
 	if p.Repo == "" {
 		return nil, ErrRepoRequired
@@ -402,8 +482,15 @@ func applyInTx(ctx context.Context, tx pgx.Tx, partition *uuid.UUID, body func(p
 func (s *Store) applyLocked(ctx context.Context, tx pgx.Tx, p ApplyParams, decide func(State) (Event, error)) (*Applied, error) {
 	var applied *Applied
 	err := func() error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", allStopLockKey(p.Partition, p.Repo)); err != nil {
-			return fmt.Errorf("allstop: acquire record lock: %w", err)
+		lock := lockPartition
+		if p.OrderWithCharter {
+			lock = LockRecord
+		}
+		wait, cancel := context.WithTimeout(ctx, s.lockWait)
+		err := lock(wait, tx, p.Partition, p.Repo)
+		cancel()
+		if err != nil {
+			return err
 		}
 		entries, err := readEntries(ctx, tx, partitionEntriesSQL, Categories(), p.Repo, p.Partition)
 		if err != nil {

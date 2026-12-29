@@ -330,7 +330,7 @@ func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
 		s.writeAllStopUnconfirmed(w, r, repo, allStopActStatus, err)
 		return
 	}
-	now := time.Now().UTC()
+	now := s.nowFunc().UTC()
 	out := allStopStatusResponse{Repo: repo, Stops: []allStopVisibleStopPayload{}, Notices: []allStopNoticePayload{}}
 	for _, vs := range vis.Stops {
 		b := renderAllStopBlock(id, repo, []allstop.Stop{vs.Stop}, now)
@@ -379,7 +379,7 @@ type allStopVerbResponse struct {
 // applied partition's fold filtered by Binds (the response is informational;
 // every admission point re-reads fail closed).
 func (s *Server) allStopVerbBody(ctx context.Context, id Identity, partition *uuid.UUID, repo string, stop allstop.Stop, applied *allstop.Applied) allStopVerbResponse {
-	now := time.Now().UTC()
+	now := s.nowFunc().UTC()
 	remaining, err := s.repositoryAllStop(ctx, id.AccountID, repo)
 	if err != nil {
 		s.cfg.Logger.Warn("repository all stop re-read after a verb failed; rendering the applied partition",
@@ -444,7 +444,7 @@ func (s *Server) handleAllStopEngage(w http.ResponseWriter, r *http.Request) {
 	}
 	id := IdentityFrom(r.Context())
 	kind := actorKindForSubject(id.Subject)
-	now := time.Now().UTC()
+	now := s.nowFunc().UTC()
 	applied, err := s.cfg.AllStopStore.Apply(r.Context(), allstop.ApplyParams{
 		Partition: partition, Repo: req.Repo, Actor: id.Subject, ActorKind: kind, Timestamp: now,
 	}, func(st allstop.State) (allstop.Event, error) {
@@ -708,7 +708,7 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 
 	applied, err := s.cfg.AllStopStore.Apply(ctx, allstop.ApplyParams{
 		Partition: target.Partition, Repo: req.Repo, Actor: id.Subject, ActorKind: actorKindForSubject(id.Subject),
-		Timestamp: time.Now().UTC(),
+		Timestamp: s.nowFunc().UTC(),
 	}, func(st allstop.State) (allstop.Event, error) {
 		return allstop.Release(st, in)
 	})
@@ -726,11 +726,9 @@ func (s *Server) writeAllStopReleased(w http.ResponseWriter, r *http.Request, id
 	out := s.allStopVerbBody(r.Context(), id, partition, repo, target, applied)
 	ev := applied.Event
 	verified, cross := ev.IdentityVerified, ev.CrossPartition
-	// Operator ruling (#5710 final fix-up): the caller whose release just
-	// succeeded passed captain-tier authority (or ownership) for THIS stop,
-	// is human (allStopVerbGuard) and has just acknowledged the reason, so
-	// the 200 body always carries stop_reason and notice_to, cross-partition
-	// releases included.
+	// The releaser acknowledged this stop as its owner (including the
+	// owning watch generation) or a captain-tier human. Return stop_reason
+	// and notice_to even for a cross-partition human release.
 	out.Acknowledgment, out.ReleaseBasis = ev.Acknowledgment, string(ev.ReleaseBasis)
 	out.StopReason, out.NoticeTo = ev.StopReason, ev.NoticeTo
 	out.IdentityVerified, out.CrossPartition, out.QueueResumeStarted = &verified, &cross, &resumed
@@ -762,6 +760,11 @@ func (s *Server) resumeMergeQueueAfterAllStopRelease(ctx context.Context, repo s
 	return true
 }
 
+var (
+	errWatchAllStopCharterLease = errors.New("watch all stop: active charter lease")
+	errCharterLeaseUnverifiable = errors.New("watch all stop: charter lease status unavailable")
+)
+
 // writeAllStopVerbError maps an allstop verb error to its wire answer. Free
 // text never enters a message string. target, when known, is the stop a
 // release named: all_stop_release_forbidden's release_by is
@@ -772,7 +775,7 @@ func (s *Server) resumeMergeQueueAfterAllStopRelease(ctx context.Context, repo s
 // reads the withheld rule and no owner_subjects. The 403 itself is unchanged.
 // An error with no answer of its own is act's unconfirmed 503.
 func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, repo string, act allStopAct, err error, predicateBasis string, target *allstop.Stop) {
-	if s.writeWatchAllStopExpiryRefusal(w, r, err, time.Now().UTC()) {
+	if s.writeWatchAllStopExpiryRefusal(w, r, err, s.nowFunc().UTC()) {
 		return
 	}
 	switch {
@@ -792,6 +795,13 @@ func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, r
 		}
 		s.writeError(w, r, http.StatusForbidden, "all_stop_release_forbidden",
 			"releasing a stop you did not engage needs captain tier in your own partition", details)
+	case errors.Is(err, errWatchAllStopCharterLease):
+		s.writeError(w, r, http.StatusForbidden, "watch_all_stop_release_charter_lease",
+			"an active charter lease prevents watch release. Ask an authorized human to release the stop", nil)
+	case errors.Is(err, errCharterLeaseUnverifiable):
+		s.writeError(w, r, http.StatusServiceUnavailable, "charter_lease_unverifiable",
+			"charter lease status could not be verified. Check lease status before retrying",
+			map[string]any{internalCauseKey: err.Error()})
 	case errors.Is(err, allstop.ErrWatchStopNotOwned):
 		s.writeError(w, r, http.StatusForbidden, "watch_all_stop_not_owned",
 			"the officer of the watch may release only a stop its own grant generation engaged, from the stop's own partition",

@@ -29,15 +29,18 @@ import (
 // rolls back with nothing appended, and the handler answers 503
 // watch_notice_audience_unverifiable.
 //
-// TIME BOUND: watchAllStopAudienceTimeout bounds the SCAN TIME ONLY, from
-// the moment the audience starts under the record lock. It does not bound
-// the waits that precede it, which are unbounded residuals of the caller:
-// WithLiveSeat's FOR SHARE on the seat row and Apply's record lock (another
-// all-stop verb on the same partition and repository holding it). While a
-// scan runs, a Retire of the acting seat (FOR UPDATE on the seat row) and a
-// human engage or release on the same partition and repository (the record
-// lock) wait for it: each delay is bounded by this timeout plus the append
-// and COMMIT.
+// TIME BOUND: the watch act has 23s from handler entry, including prechecks,
+// seat waits and commit. Record acquisition gets up to 15s in total and
+// the audience scan up to 10s, each capped by the remaining caller budget.
+// Cleanup has its own 5s bound. One scan does not bound a queue.
+//
+// For an exact repo, human acts and watch engagement take only the stop's
+// partition key. They can queue on that partition, independently of other
+// accounts. Tenanted watch releases and lease writers also share the common
+// key compatibly. A NULL act takes it exclusively and can block or wait for
+// those users. Even a queued NULL writer can delay a later watch release in
+// another account. A watch act holds its seat gate and row while waiting,
+// so retirement of that seat can wait too, up to the outer limit plus cleanup.
 //
 // RESIDUAL (admission window): a run whose first admission read precedes
 // the engage COMMIT and whose row is created after the audience's
@@ -64,10 +67,8 @@ type watchAudience struct {
 // the handler and its tests drive the same code path. Tests that change
 // them must not run in parallel.
 var (
-	// watchAllStopAudienceTimeout bounds the scan (scan time only; see the
-	// TIME BOUND note above). Kept well under the seat transaction's other
-	// waits so a human verb or a Retire queued behind a scan is delayed by
-	// seconds, not by a stuck statement.
+	// Bound only the scan under the record lock. Earlier waits consume
+	// the same outer watch budget (see TIME BOUND above).
 	watchAllStopAudienceTimeout = 10 * time.Second
 	// watchAudienceCleanupTimeout bounds the always-run savepoint rollback.
 	// It runs on a context detached from the scan's cancellation (so a scan
