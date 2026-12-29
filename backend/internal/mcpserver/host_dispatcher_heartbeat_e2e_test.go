@@ -401,6 +401,7 @@ func TestHostDispatcherHeartbeatE2E_DeclaresHostGroupLimits(t *testing.T) {
 // unverified.
 func TestHostCapacityDoctorE2E_ReadsGoverningDeclaration(t *testing.T) {
 	h := newAdE2EHarnessWith(t, adE2EPlanSpecYAML, func(cfg *server.Config, pool *pgxpool.Pool) {
+		cfg.DefaultHostImplementLimit = 3
 		cfg.HostDispatcherHeartbeatRepo = dispatcherheartbeat.NewPostgresRepository(pool)
 	})
 	now := time.Now().UTC()
@@ -416,7 +417,11 @@ func TestHostCapacityDoctorE2E_ReadsGoverningDeclaration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("issue doctor token: %v", err)
 		}
-		r := &runResolver{api: newAPIClient(config{backendURL: h.ts.URL, apiToken: tok.PlainText})}
+		r := &runResolver{api: newAPIClient(config{backendURL: h.ts.URL, apiToken: tok.PlainText}), localHostRungs: true,
+			getenv: envFunc(nil), lookupEnv: declEnv(map[string]string{hostImplementLimitEnv: "6"}),
+			gateProbe: func(context.Context) doctorGateRuntime {
+				return doctorGateRuntime{runtime: "docker", memoryBytes: 12 << 30, cpus: 8}
+			}}
 		r.api.hostLabel = fixedHostLabel(adE2EHeartbeatHost)
 		r.api.hostCapacity = fixedHostCapacity(hostCapacityResolution{Capacity: 2, Source: hostCapacitySourceEnv, Raw: "2"}, nil)
 		return r.hostCapacityRung(h.ctx, adE2EHeartbeatHost)
@@ -437,6 +442,9 @@ func TestHostCapacityDoctorE2E_ReadsGoverningDeclaration(t *testing.T) {
 		t.Fatalf("(a) governing_check %q warning %q; want mismatch naming %s=2", rung.GoverningCheck, rung.Warning, hostCapacityEnv)
 	}
 
+	if c := g.ImplementCeiling; c == nil || c.Limit != 2 || c.Source != "declaration" || rung.GroupChecks[0].Check != "mismatch" || rung.GroupChecks[0].LocalLimit != 6 {
+		t.Fatalf("declared ceiling %+v checks %+v", c, rung.GroupChecks)
+	}
 	// (b) an out-of-range host_implement_limit drops the whole declaration.
 	if _, status, err := h.loop.postHeartbeat(h.ctx, hb(4, 65)); err != nil || status != http.StatusOK {
 		t.Fatalf("(b) postHeartbeat: status %d err %v; want 200", status, err)
@@ -450,9 +458,13 @@ func TestHostCapacityDoctorE2E_ReadsGoverningDeclaration(t *testing.T) {
 		t.Fatalf("(b) warning = %q; want the dropped declaration with the server reason", rung.Warning)
 	}
 
+	if c := rung.Governing.ImplementCeiling; c == nil || c.Limit != 3 || c.Source != "fishhawkd_default" || c.IgnoredDeclaration == nil || c.IgnoredDeclaration.Reason != "dropped" || rung.GroupChecks[0].Check != "mismatch" {
+		t.Fatalf("fallback ceiling %+v checks %+v", c, rung.GroupChecks)
+	}
 	// (c) a bearer without read:audit is refused by the real handler.
 	rung = doctorAs("read:runs")
 	if rung.GoverningCheck != governingCheckUnverified || rung.Governing != nil || !strings.Contains(rung.GoverningError, "insufficient_scope") {
 		t.Fatalf("(c) rung = %+v; want unverified on insufficient_scope", rung)
 	}
+	checkDoctorRows(t, rung, "implement/env/6/unverified", "verify/unset/0/unverified", "preview-target/unset/0/unverified")
 }

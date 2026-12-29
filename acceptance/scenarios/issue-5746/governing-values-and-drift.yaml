@@ -1,0 +1,14 @@
+id: scenario:issue-5746/governing-values-and-drift
+statement: The fishhawk_doctor result shows capacity, implement, verify, preview-target and additional served groups with their server values and sources alongside their process settings. A server ceiling of 2 against a local 6 still reads 2 and warns. Empty implement and group-list settings are reported as invalid and do not change served values.
+verify_hint: Compare fishhawk_doctor structuredContent.host_capacity with the GET reply and the injected process settings in the hermetic TestDoctor_HostGroupDrift and TestDoctor_HostGroupInputs harness in backend/internal/mcpserver/doctor_host_groups_test.go. Inspect the individual checks, warning and note.
+steps: Use the designated read-only candidate 6ae568feb with GOPROXY=off and GOFLAGS=-buildvcs=false. From backend run go test -count=1 -v -run '^(TestDoctor_HostGroupDrift|TestDoctor_HostGroupInputs)$' ./internal/mcpserver. Require named tests and subtests to pass with exit 0.
+assertions:
+    expected: Served values and sources prevail across capacity, implement, verify, preview-target and extra groups. Ceiling 2 against local 6 warns. Empty variables invalid and local-only names warned.
+    observed_at_record: TestDoctor_HostGroupDrift and TestDoctor_HostGroupInputs passed including local_only, match, unset, both_empty and individual empty, blank and invalid cases. sha256:0d5b46a5c0ea96342c69c21c38b81bd44b14b5e80d05fd02b449a19d07a3b8a6
+    repro_handle: Use the designated read-only candidate 6ae568feb with GOPROXY=off and GOFLAGS=-buildvcs=false. From backend run go test -count=1 -v -run '^(TestDoctor_HostGroupDrift|TestDoctor_HostGroupInputs)$' ./internal/mcpserver. Require named tests and subtests to pass with exit 0.
+origin:
+    issue: 5746
+    pr: 6628
+    run_id: b34891d8-708a-40f6-87ec-d99f1bf8228a
+    head_sha: 6ae568feba146a31f72b127a0c1bd10d3107e3f7
+    recorded_at: 2026-12-29T07:43:53Z

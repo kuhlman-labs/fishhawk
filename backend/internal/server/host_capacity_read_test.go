@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -122,13 +124,26 @@ func (f *hcrFixture) read(id Identity, host string) (hostGoverningLimitsResponse
 }
 
 // onlyCapacityGroup returns groups[0], which must be the ONE kind=capacity
-// entry; every later entry must be kind=host_group (ADR-094 A6).
+// entry; the A6 sequence may be followed by exactly one host ceiling.
 func onlyCapacityGroup(t *testing.T, body hostGoverningLimitsResponse) hostGoverningGroup {
 	t.Helper()
 	if len(body.Groups) == 0 || body.Groups[0].Kind != hostGoverningGroupKindCapacity {
 		t.Fatalf("groups = %+v, want a leading kind=capacity entry", body.Groups)
 	}
-	for _, g := range body.Groups[1:] {
+	tail := body.Groups[1:]
+	if body.ImplementCeilingConfigured {
+		if len(tail) == 0 || tail[len(tail)-1].Kind != "implement" {
+			t.Fatalf("missing trailing implement: %+v", body.Groups)
+		}
+		tail = tail[:len(tail)-1]
+	}
+	if len(tail) < 2 || tail[0].Name != "verify" || tail[1].Name != "preview-target" {
+		t.Fatalf("A6 order: %+v", tail)
+	}
+	for i, g := range tail {
+		if i > 2 && tail[i-1].Name >= g.Name {
+			t.Fatalf("unsorted groups: %+v", tail)
+		}
 		if g.Kind != hostGoverningGroupKindHostGroup {
 			t.Fatalf("groups = %+v, want exactly one kind=capacity entry, then kind=host_group entries", body.Groups)
 		}
@@ -152,11 +167,11 @@ func wantHostGroups(t *testing.T, body hostGoverningLimitsResponse, want ...host
 	t.Helper()
 	got := hostGroupsOf(body)
 	if len(got) != len(want) {
-		t.Fatalf("host groups = %+v, want %+v", got, want)
+		t.Fatalf("host groups = %+v, want %+v. If the name set changes, update docs/api/v0.openapi.yaml, docs/api/v0.md and backend/internal/mcpserver/{onboard.go,README.md}", got, want)
 	}
 	for i := range want {
 		want[i].Kind = hostGoverningGroupKindHostGroup
-		if got[i] != want[i] {
+		if !reflect.DeepEqual(got[i], want[i]) {
 			t.Errorf("host group %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
@@ -337,11 +352,13 @@ func TestGetHostCapacity_NotConfigured(t *testing.T) {
 // against an untenanted row each read nothing.
 func TestGetHostCapacity_AccountExact(t *testing.T) {
 	f := newHCR(t, 0, dispatcherheartbeat.NewMemoryRepository())
+	f.srv.cfg.DefaultHostImplementLimit = 6
 	acctA, acctB := uuid.NewString(), uuid.NewString()
 	f.declare("h1", acctA, 4, 2)
 	f.declare("h2", "", 5, 1)
 
-	body, _ := f.read(readIdentityIn(acctA), "h1")
+	body, rawA := f.read(readIdentityIn(acctA), "h1")
+	checkCeiling(t, body, rawA, 2, "declaration")
 	if g := onlyCapacityGroup(t, body); g.Limit != 4 || g.Source != hostCapacitySourceDeclaration || body.Heartbeat != hostGoverningHeartbeatFresh {
 		t.Fatalf("A reading A's row = %+v, want declaration 4 fresh", body)
 	}
@@ -357,6 +374,7 @@ func TestGetHostCapacity_AccountExact(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body, raw := f.read(readIdentityIn(tc.account), tc.host)
+			checkCeiling(t, body, raw, 6, "fishhawkd_default")
 			g := onlyCapacityGroup(t, body)
 			if g.Source == hostCapacitySourceDeclaration || body.Heartbeat != hostGoverningHeartbeatAbsent {
 				t.Errorf("body = %+v, want a non-declaration source and heartbeat absent", body)
@@ -441,6 +459,7 @@ func TestOpenAPI_HostCapacityReadDocumented(t *testing.T) {
 	}
 	var doc struct {
 		Paths map[string]map[string]struct {
+			Summary     string         `yaml:"summary"`
 			OperationID string         `yaml:"operationId"`
 			Description string         `yaml:"description"`
 			Responses   map[string]any `yaml:"responses"`
@@ -470,9 +489,17 @@ func TestOpenAPI_HostCapacityReadDocumented(t *testing.T) {
 			t.Errorf("description lacks %q", want)
 		}
 	}
+	limits := doc.Components.Schemas["HostGoverningLimits"]
+	const flag = "implement_ceiling_configured"
+	prop, _ := limits.Properties[flag].(map[string]any)
+	if slices.Contains(limits.Required, flag) || prop["type"] != "boolean" ||
+		!strings.Contains(op.Summary, "implement ceiling") || !strings.Contains(desc, "kind: implement") ||
+		!strings.Contains(mustJSON(t, doc.Components.Schemas["HostGoverningGroup"].Properties["kind"]), "implement") {
+		t.Error("document optional implement flag, kind and ceiling in v0.openapi.yaml, v0.md and generated reference/api.md")
+	}
 	for name, props := range map[string][]string{
-		"HostGoverningLimits": {"host_label", "groups", "host_implement_limit", "heartbeat", "last_heartbeat_at", "dropped_declaration", "dropped_declaration_reason"},
-		"HostGoverningGroup":  {"kind", "name", "group", "limit", "source", "declaring_token_id"},
+		"HostGoverningLimits": {"host_label", "groups", "ignored_implement_limit", "host_implement_limit", "heartbeat", "last_heartbeat_at", "dropped_declaration", "dropped_declaration_reason"},
+		"HostGoverningGroup":  {"kind", "name", "group", "limit", "source", "declaring_token_id", "ignored_declaration"},
 	} {
 		sch, ok := doc.Components.Schemas[name]
 		if !ok {
@@ -534,8 +561,8 @@ func TestGetHostCapacity_HostGroupsFishhawkdDefault(t *testing.T) {
 // TestGetHostCapacity_HostGroupsDeclaration: a fresh declaration is rung
 // (a), source declaration with the declaring token; names from the
 // declaration and the default are merged and sorted after verify and
-// preview-target. The same row read stale, or by another account, falls
-// back to the default and drops the declared-only name.
+// preview-target. A stale row still contributes names and ignored values
+// for its own account only.
 func TestGetHostCapacity_HostGroupsDeclaration(t *testing.T) {
 	f := newHCR(t, 0, dispatcherheartbeat.NewMemoryRepository())
 	f.srv.cfg.DefaultHostGroupLimits = map[string]int{"verify": 2, "alpha": 3}
@@ -556,14 +583,22 @@ func TestGetHostCapacity_HostGroupsDeclaration(t *testing.T) {
 		{Name: "preview-target", Group: "host:h1:preview-target", Limit: 1, Source: hostCapacitySourceDefault},
 		{Name: "alpha", Group: "host:h1:alpha", Limit: 3, Source: hostCapacitySourceFishhawkdDefault},
 	}
-	body, _ = f.read(readIdentityIn(uuid.NewString()), "h1")
+	other := readIdentityIn(uuid.NewString())
+	body, _ = f.read(other, "h1")
 	wantHostGroups(t, body, append([]hostGoverningGroup(nil), fallback...)...)
 	f.now = hcdT0.Add(2 * time.Minute)
+	body, _ = f.read(other, "h1")
+	wantHostGroups(t, body, append([]hostGoverningGroup(nil), fallback...)...)
 	body, _ = f.read(readIdentityIn(acct), "h1")
 	if body.Heartbeat != hostGoverningHeartbeatStale {
 		t.Fatalf("heartbeat = %q, want stale", body.Heartbeat)
 	}
-	wantHostGroups(t, body, append([]hostGoverningGroup(nil), fallback...)...)
+	fallback[0].IgnoredDeclaration = &concurrencyIgnoredDeclaration{Reason: "stale", Limit: 4}
+	fallback[1].IgnoredDeclaration = &concurrencyIgnoredDeclaration{Reason: "stale", Limit: 2}
+	wantHostGroups(t, body, append(fallback, hostGoverningGroup{
+		Name: "zeta", Group: "host:h1:zeta", Limit: 1, Source: hostCapacitySourceDefault,
+		IgnoredDeclaration: &concurrencyIgnoredDeclaration{Reason: "stale", Limit: 5},
+	})...)
 }
 
 // TestGetHostCapacity_DroppedHostGroupLimits (approval condition F3): each
@@ -653,6 +688,96 @@ func TestHostGoverningLimitsBody_DroppedHostGroupLimitsRendering(t *testing.T) {
 			}
 			if tc.wantOut != "" && strings.Contains(body.DroppedDeclarationReason, tc.wantOut) {
 				t.Errorf("dropped_declaration_reason = %q, carries %q", body.DroppedDeclarationReason, tc.wantOut)
+			}
+		})
+	}
+}
+
+func checkCeiling(t *testing.T, body hostGoverningLimitsResponse, raw map[string]any, limit int, source string) {
+	t.Helper()
+	onlyCapacityGroup(t, body)
+	if raw["implement_ceiling_configured"] != (limit > 0) || body.ImplementCeilingConfigured != (limit > 0) {
+		t.Fatalf("ceiling flag = %v, want limit %d", raw["implement_ceiling_configured"], limit)
+	}
+	declared := source == "declaration"
+	if _, ok := raw["host_implement_limit"]; ok != declared || (body.HostImplementLimit != nil) != declared || declared && *body.HostImplementLimit != limit {
+		t.Fatalf("declaration-only field: %v", raw)
+	}
+	if limit == 0 {
+		return
+	}
+	i := len(body.Groups) - 1
+	e := body.Groups[i]
+	if e.Name != "" || e.Group != "local-implement:"+body.HostLabel || e.Limit != limit || e.Source != source {
+		t.Fatalf("ceiling = %+v, want %d %s", e, limit, source)
+	}
+	if _, ok := raw["groups"].([]any)[i].(map[string]any)["declaring_token_id"]; ok != declared || declared && e.DeclaringTokenID != "tok-hd-"+body.HostLabel {
+		t.Fatalf("token provenance: %v", raw)
+	}
+}
+
+func TestGetHostCapacity_ImplementCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		fallback, capacity, impl int
+		move                     time.Duration
+		heartbeat                string
+		want                     int
+		source, ignored          string
+		previous                 int
+	}{
+		{"declared", 2, 6, 4, 0, "fresh", 4, "declaration", "", 0},
+		{"implement only", 0, 0, 4, 0, "fresh", 4, "declaration", "", 0},
+		{"capacity only", 2, 6, 0, 0, "fresh", 2, "fishhawkd_default", "", 0},
+		{"no ceiling", 0, 6, 0, 0, "fresh", 0, "", "", 0},
+		{"absent", 2, 0, 0, 0, "absent", 2, "fishhawkd_default", "", 0},
+		{"another label", 0, 6, 4, 0, "absent", 0, "", "", 0},
+		{"unwired", 2, 0, 0, 0, "not_configured", 2, "fishhawkd_default", "", 0},
+		{"stale", 2, 6, 4, 2 * time.Minute, "stale", 2, "fishhawkd_default", "stale", 4},
+		{"stale absent", 2, 6, 0, 2 * time.Minute, "stale", 2, "fishhawkd_default", "", 0},
+		{"stale uncapped", 0, 6, 4, 2 * time.Minute, "stale", 0, "", "stale", 4},
+		{"future", 2, 6, 4, -hostdispatcher.FutureSkew - time.Minute, "stale", 2, "fishhawkd_default", "stale", 4},
+		{"dropped", 2, 65, 4, 0, "fresh", 2, "fishhawkd_default", "dropped", 0},
+		{"dropped uncapped", 0, 65, 4, 0, "fresh", 0, "", "dropped", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var repo dispatcherheartbeat.Repository
+			if tc.name != "unwired" {
+				repo = dispatcherheartbeat.NewMemoryRepository()
+			}
+			f := newHCR(t, 3, repo)
+			f.srv.cfg.DefaultHostImplementLimit = tc.fallback
+			if tc.capacity != 0 || tc.impl != 0 {
+				label := "h1"
+				if tc.name == "another label" {
+					label = "h2"
+				}
+				f.declareGroups(label, "", tc.capacity, tc.impl, "")
+			}
+			f.now = f.now.Add(tc.move)
+			body, raw := f.read(gateViewReadIdentity(), "h1")
+			checkCeiling(t, body, raw, tc.want, tc.source)
+			if body.Heartbeat != tc.heartbeat || (body.DroppedDeclarationReason != "") != (tc.ignored == "dropped") {
+				t.Fatalf("heartbeat evidence: %+v", body)
+			}
+			if tc.heartbeat == "stale" && (body.Groups[0].IgnoredDeclaration == nil || body.Groups[0].IgnoredDeclaration.Limit != 6 || body.LastHeartbeatAt == nil || !body.LastHeartbeatAt.Equal(hcdT0)) {
+				t.Fatalf("lost stale capacity: %+v", body)
+			}
+			if tc.want == 0 {
+				if tc.ignored == "dropped" && body.DroppedDeclaration != "host_capacity" {
+					t.Fatalf("missing uncapped drop field: %+v", body)
+				}
+				if body.IgnoredImplementLimit != tc.previous {
+					t.Fatalf("ignored uncapped: %+v", body)
+				}
+				return
+			}
+			var want *concurrencyIgnoredDeclaration
+			if tc.ignored != "" {
+				want = &concurrencyIgnoredDeclaration{Reason: tc.ignored, Limit: tc.previous}
+			}
+			if got := body.Groups[len(body.Groups)-1].IgnoredDeclaration; !reflect.DeepEqual(got, want) {
+				t.Fatalf("ignored implement = %+v, want %+v", got, want)
 			}
 		})
 	}

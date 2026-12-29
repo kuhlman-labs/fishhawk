@@ -1,0 +1,14 @@
+id: scenario:issue-5746/legacy-versus-uncapped
+statement: For a valid older response with capacity, verify and preview-target but no implement ceiling indicator, only the implement check in fishhawk_doctor reads unverified. The result retains the other values and reports implement_unverified for gate advice. Only a verified absence says no host ceiling is configured and reports no_host_ceiling.
+verify_hint: Read fishhawk_doctor’s governing, group_checks and gate_container_bound across the older and explicit-false replies supplied in process by TestDoctor_ImplementCompatibility in backend/internal/mcpserver/doctor_host_groups_test.go.
+steps: Use the designated read-only candidate 6ae568feb with GOPROXY=off and GOFLAGS=-buildvcs=false. From backend run go test -count=1 -v -run '^(TestDoctor_ImplementCompatibility)$' ./internal/mcpserver. Require named tests and subtests to pass with exit 0.
+assertions:
+    expected: Missing flag leaves only implement unverified and advice implement_unverified. Explicit absence yields no_host_ceiling.
+    observed_at_record: TestDoctor_ImplementCompatibility passed all 17 cases including absent, absent_legacy, null, false, true and conflicting entries. sha256:02a49561e0d2818df7d4331a53fdcd1737dccc6dd08c1e9c0b1bba3d67433e9d
+    repro_handle: Use the designated read-only candidate 6ae568feb with GOPROXY=off and GOFLAGS=-buildvcs=false. From backend run go test -count=1 -v -run '^(TestDoctor_ImplementCompatibility)$' ./internal/mcpserver. Require named tests and subtests to pass with exit 0.
+origin:
+    issue: 5746
+    pr: 6628
+    run_id: b34891d8-708a-40f6-87ec-d99f1bf8228a
+    head_sha: 6ae568feba146a31f72b127a0c1bd10d3107e3f7
+    recorded_at: 2026-12-29T07:43:53Z

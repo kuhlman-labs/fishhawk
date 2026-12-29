@@ -33,34 +33,38 @@ const (
 // group; hostGoverningGroupKindHostGroup is every other host group sized by
 // ADR-094 A6 item 2 (verify, preview-target and any other declared or
 // defaulted name), carrying its host_group_limits name. kind and source are
-// open strings so #5746 adds the implement group, and its sources, as new
-// entries.
+// open strings. The optional trailing implement entry is a host ceiling
+// independent of any stage spec (ADR-154 D3).
 const (
+	hostGoverningGroupKindImplement = "implement"
 	hostGoverningGroupKindCapacity  = "capacity"
 	hostGoverningGroupKindHostGroup = "host_group"
 )
 
 // hostGoverningGroup is one governed host group. Name is the
 // host_group_limits name of a kind=host_group entry (verify,
-// preview-target, <n>); it is omitted on kind=capacity.
+// preview-target, <n>); it is omitted on capacity and implement.
 type hostGoverningGroup struct {
-	Kind             string `json:"kind"`
-	Name             string `json:"name,omitempty"`
-	Group            string `json:"group"`
-	Limit            int    `json:"limit"`
-	Source           string `json:"source"`
-	DeclaringTokenID string `json:"declaring_token_id,omitempty"`
+	IgnoredDeclaration *concurrencyIgnoredDeclaration `json:"ignored_declaration,omitempty"`
+	Kind               string                         `json:"kind"`
+	Name               string                         `json:"name,omitempty"`
+	Group              string                         `json:"group"`
+	Limit              int                            `json:"limit"`
+	Source             string                         `json:"source"`
+	DeclaringTokenID   string                         `json:"declaring_token_id,omitempty"`
 }
 
 // hostGoverningLimitsResponse is the read's 200 body (HostGoverningLimits).
 type hostGoverningLimitsResponse struct {
-	HostLabel                string               `json:"host_label"`
-	Groups                   []hostGoverningGroup `json:"groups"`
-	HostImplementLimit       *int                 `json:"host_implement_limit,omitempty"`
-	Heartbeat                string               `json:"heartbeat"`
-	LastHeartbeatAt          *time.Time           `json:"last_heartbeat_at,omitempty"`
-	DroppedDeclaration       string               `json:"dropped_declaration,omitempty"`
-	DroppedDeclarationReason string               `json:"dropped_declaration_reason,omitempty"`
+	ImplementCeilingConfigured bool                 `json:"implement_ceiling_configured"`
+	IgnoredImplementLimit      int                  `json:"ignored_implement_limit,omitempty"`
+	HostLabel                  string               `json:"host_label"`
+	Groups                     []hostGoverningGroup `json:"groups"`
+	HostImplementLimit         *int                 `json:"host_implement_limit,omitempty"`
+	Heartbeat                  string               `json:"heartbeat"`
+	LastHeartbeatAt            *time.Time           `json:"last_heartbeat_at,omitempty"`
+	DroppedDeclaration         string               `json:"dropped_declaration,omitempty"`
+	DroppedDeclarationReason   string               `json:"dropped_declaration_reason,omitempty"`
 }
 
 // handleGetHostCapacity implements GET /v0/host-dispatchers/{host}/capacity.
@@ -109,10 +113,28 @@ func hostGoverningLimitsBody(host string, limits hostLimits, read hostLimitsRead
 		Kind: hostGoverningGroupKindCapacity, Group: concurrency.CapacityGroupKey(host),
 		Limit: limits.capacity, Source: limits.source,
 	}
+	capGroup.IgnoredDeclaration = toConcurrencyIgnoredDeclaration(limits.ignoredDeclaration(hostdispatcher.HostGroupLimitKeyCapacity))
 	if limits.source == hostCapacitySourceDeclaration {
 		capGroup.DeclaringTokenID = read.rec.TokenID
 	}
 	out := hostGoverningLimitsResponse{HostLabel: host, Groups: append([]hostGoverningGroup{capGroup}, hostGroupEntries(host, limits, read)...)}
+	ceiling := limits.implementCeiling()
+	out.ImplementCeilingConfigured = ceiling > 0
+	ignored, previous := limits.ignoredDeclaration(hostdispatcher.HostGroupLimitKeyImplement)
+	if out.ImplementCeilingConfigured {
+		e := hostGoverningGroup{
+			Kind: hostGoverningGroupKindImplement, Group: concurrency.DefaultGroupKey(host),
+			Limit: ceiling, Source: limits.implementCeilingSource(),
+			IgnoredDeclaration: toConcurrencyIgnoredDeclaration(ignored, previous),
+		}
+		if e.Source == hostCapacitySourceDeclaration {
+			e.DeclaringTokenID = read.rec.TokenID
+		}
+		out.Groups = append(out.Groups, e)
+	} else {
+		// A stale value still matters when there is no positive group to carry it.
+		out.IgnoredImplementLimit = previous
+	}
 	if limits.implementLimit > 0 {
 		n := limits.implementLimit
 		out.HostImplementLimit = &n
@@ -140,16 +162,18 @@ func hostGoverningLimitsBody(host string, limits hostLimits, read hostLimitsRead
 
 // hostGroupEntries is groups[]'s kind=host_group entries (ADR-094 A6 item 5):
 // verify (local-verify:<host>) and preview-target first, then every other
-// name in the fresh declaration or the fishhawkd default, sorted. Each limit
-// and source is limits.groupLimit, the marker's own ladder; a declaration
-// entry carries the declaring heartbeat's token id. limits.declaredGroups is
-// empty unless the exact-account row is fresh (readHostLimits), so a stale,
-// absent or other-account row contributes no name and no declaration source.
+// name in the exact account's declaration or the fishhawkd default, sorted.
+// A stale row contributes names and ignored values only. groupLimit still
+// selects the governing fallback, without a declaring token.
 func hostGroupEntries(host string, limits hostLimits, read hostLimitsRead) []hostGoverningGroup {
 	names := []string{hostGroupNameVerify, concurrency.PreviewTargetGroupName}
 	seen := map[string]bool{hostGroupNameVerify: true, concurrency.PreviewTargetGroupName: true}
 	var extra []string
-	for _, m := range []map[string]int{limits.declaredGroups, limits.defaultGroups} {
+	declared := limits.declaredGroups
+	if limits.stale != nil {
+		declared = limits.stale.groups
+	}
+	for _, m := range []map[string]int{declared, limits.defaultGroups} {
 		for name := range m {
 			if !seen[name] {
 				seen[name] = true
@@ -167,6 +191,7 @@ func hostGroupEntries(host string, limits hostLimits, read hostLimitsRead) []hos
 		}
 		limit, source := limits.groupLimit(name)
 		e := hostGoverningGroup{Kind: hostGoverningGroupKindHostGroup, Name: name, Group: key, Limit: limit, Source: source}
+		e.IgnoredDeclaration = toConcurrencyIgnoredDeclaration(limits.ignoredDeclaration(name))
 		if source == hostCapacitySourceDeclaration {
 			e.DeclaringTokenID = read.rec.TokenID
 		}

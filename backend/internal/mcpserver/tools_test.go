@@ -2191,7 +2191,9 @@ func newResolver(srv *httptest.Server, env map[string]string) *runResolver {
 			backendURL: srv.URL,
 			apiToken:   "tok-test",
 		}),
-		getenv: envFuncFromMap(env),
+		getenv:    envFuncFromMap(env),
+		lookupEnv: declEnv(env),
+		gateProbe: func(context.Context) doctorGateRuntime { return doctorGateRuntime{} },
 	}
 }
 
