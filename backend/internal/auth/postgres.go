@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	authdb "github.com/kuhlman-labs/fishhawk/backend/internal/auth/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 type postgresRepo struct {
@@ -31,6 +32,14 @@ func NewPostgresRepository(pool *pgxpool.Pool) Repository {
 func (r *postgresRepo) SignIn(ctx context.Context, provider string, p GitHubProfile, accountID uuid.UUID) (*User, *Session, error) {
 	if p.ID == 0 || p.Login == "" {
 		return nil, nil, errors.New("auth: forge profile id + login required")
+	}
+	// Bind only the explicit callback provider. The legacy default below
+	// remains sufficient for sign-in, never for sign-in evidence.
+	o := p.observation
+	var forgeSubject, forgeHost *string
+	var forgeID *int64
+	if o.Valid() && o.Provider == provider && o.Subject == provider+":"+p.Login && o.UserID == p.ID {
+		forgeSubject, forgeHost, forgeID = &o.Subject, &o.Host, &o.UserID
 	}
 	if provider == "" {
 		provider = "github"
@@ -73,6 +82,9 @@ func (r *postgresRepo) SignIn(ctx context.Context, provider string, p GitHubProf
 		SlidingExpiresAt:  pgtype.Timestamptz{Time: now.Add(SessionSlidingTTL), Valid: true},
 		AbsoluteExpiresAt: pgtype.Timestamptz{Time: now.Add(SessionAbsoluteTTL), Valid: true},
 		AccountID:         boundAccount,
+		ForgeSubject:      forgeSubject,
+		ForgeHost:         forgeHost,
+		ForgeUserID:       forgeID,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("auth: create session: %w", err)
@@ -181,6 +193,14 @@ func rowToSession(r authdb.Session) *Session {
 	}
 	if r.AccountID != nil {
 		out.AccountID = r.AccountID.String()
+	}
+	if r.ForgeSubject != nil && r.ForgeHost != nil && r.ForgeUserID != nil {
+		out.observation = identity.ForgeUser{
+			Provider: identity.ProviderOf(*r.ForgeSubject),
+			Subject:  *r.ForgeSubject,
+			Host:     *r.ForgeHost,
+			UserID:   *r.ForgeUserID,
+		}
 	}
 	return out
 }

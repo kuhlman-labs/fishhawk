@@ -22,9 +22,10 @@ SELECT * FROM users WHERE id = $1;
 -- sign-in (E44.3); NULL only where no gate ran.
 INSERT INTO sessions (
     id, user_id, token_hash,
-    sliding_expires_at, absolute_expires_at, account_id
+    sliding_expires_at, absolute_expires_at, account_id,
+    forge_subject, forge_host, forge_user_id
 )
-VALUES ($1, $2, $3, $4, $5, $6)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 RETURNING *;
 
 -- name: GetSessionByHash :one

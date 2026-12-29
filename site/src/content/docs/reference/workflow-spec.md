@@ -141,6 +141,7 @@ The live major — write new specs here.
 | `reviewer_personas` | object | optional |  | Named reviewer personas (ADR-084 / E55.8 / #3753): a map from a snake_case persona name (^[a-z][a-z0-9_]*$, the v2 identifier rule — a non-matching key is refused as an additional property) to a persona declaring a model configuration and a remit document. A plan or implement stage ATTACHES personas by name through its `reviewers.personas` list; each attached persona runs as a SEPARATE reviewer invocation with its OWN prompt (the stage's review prompt plus the persona's remit and, for a persona declaring `decision_record`, the decision-record index and the records selected for the change), in addition to the stage's standard `reviewers.agents`, whose prompt is unchanged. A persona inherits the stage's review authority and counts toward the round's configured reviewers. A persona is DECLARED here and never auto-discovered. Every declared persona must be attached by at least one stage of the RESOLVED document OR required by at least one workflow escalation's `require.reviewers` (ADR-084 D2(c) / E55.9 / #3754) — one declared and attached nowhere is refused as a control that does nothing, and every attached name must resolve to an entry here; both rules, plus the remit path rule and the persona agent's agent_version syntax, are enforced at semantic validation by the backend and `fishhawk validate`. Declared by workflow-v2; accepted whenever present (v2 has no minor chain — a field is accepted because the schema declares it, not because the document declared a high enough minor). |
 | `verdict_transfer` | `verdict_transfer` | optional |  | The repository's merge-candidate verdict-transfer surface (ADR-124 / #4657, amending ADR-098): ONE top-level block per repository, never one per workflow, so no workflow carries a narrower surface. It is read from the run's cached ADMISSION spec, so a pull request cannot change the surface its own transfer decision uses, and an edit applies to runs admitted after it merges. An ABSENT block refuses every transfer (`undecidable:surface_undeclared`). Only the member types and the closed member set are schema-enforced: an empty, incomplete or malformed declaration is a classification refusal, never an admission failure. Members: `$defs/verdict_transfer`. Declared by workflow-v2; accepted whenever present (v2 has no minor chain). |
 | `merge_method` | string | optional | enum: `squash`, `merge`, `rebase` | The repository's forge merge method (ADR-110 portability; E93.2 / #4658): the method every merge path of a run dispatches with — inline merge_run, a delegated merge, merge-on-pass and the check-gated auto-merge stage. ONE top-level declaration per repository, never one per workflow. It is read from the run's cached ADMISSION spec, so a pull request cannot change the method its own merge uses, and an edit applies to runs admitted after it merges. ABSENT means `squash`, the product default, so a repository that declares nothing keeps today's squash merge. Declared by workflow-v2 only: v0 and v1 stay frozen, refuse the key, and always merge with squash. GitHub honours all three values per pull request, subject to the repository's own merge settings; a method those settings disallow is refused by the forge and reported as merge_method_refused. GitLab mapping: `squash` sends squash=true; `merge` sends an explicit squash=false, so a merge request author's squash selection is overridden and the project's merge-method setting decides the commit shape; `rebase` is refused BEFORE the merge-dispatch claim, because a GitLab merge request merge has no per-request merge method. |
+| `forge_checks` | `forge_checks` | optional |  | Declaration only (ADR-157, #5824). No server path acts on it today, even in enforce mode. Later phases #6029, #6030 and #6031 would use only the run's cached admission spec, never a candidate checkout. This block and its #6171 additions are operator-authored tier-I repository policy requiring Captain adoption. |
 | `merge_queue` | `merge_queue` | optional |  | The speculative merge-train block (ADR-150 D1, E115.1 / #5644): declares the train depth; absent means 1. The effective depth is resolved by the merge queue (ADR-150 D1, #5645). Members: `$defs/merge_queue`. |
 
 #### workflow-v2 — definitions
@@ -497,6 +498,52 @@ The repository's declared verdict-transfer surface (ADR-124 / #4657). ADR-096 ve
 | `inert_paths` | array of string | optional |  | Declared-inert patterns (root-anchored doublestar), consulted ONLY for a changed path that no other class covers. They are checked after `global_surface`, `opaque_paths` and the import-graph adapter's coverage, so an inert entry never removes a path from graph reach or from the shared-artifact rule; it only stops an otherwise-unclassified path refusing as `undecidable:unclassified_path`. Inertness is declared, never defaulted. |
 | `opaque_paths` | array of string | optional |  | Root-anchored doublestar patterns naming subtrees whose change the classifier refuses to reason about: a changed path matching one (and no `global_surface` pattern) refuses transfer as `undecidable:opaque_path:<path>`. |
 | `completeness_check` | string | optional |  | A DECLARATIVE reference naming the conformance test or harness that proves this declaration covers every verify input (ADR-124 D4). fishhawkd NEVER executes, evaluates or interpolates it: the value is plain text, and only its presence matters. Enforce mode acts only for a declaration naming one; without it (absent, empty or whitespace only) the repository's transfer decisions stay in shadow. |
+
+##### `forge_checks`
+
+Inactive repository declaration. Incomplete declarations can parse but remain ineligible.
+
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `mode` | string | optional | enum: `shadow`, `enforce`; default: `shadow` | Defaults to shadow. Shadow would retain the local verdict. Enforce would also require server authorization. |
+| `checks` | array of `forge_check` | optional |  | All-of leaf jobs that perform verify work. Each name must occur only once across all three lists, even across Apps and workflows. Repetition makes the declaration ineligible. |
+| `outside_verify` | array of string | optional |  | Jobs outside verify whose skips would be allowed. |
+| `tested_tree` | string | optional | enum: `head_checkout` | The workflow would check out the pull request head SHA. |
+| `disqualifying_paths` | array of string | optional |  | Additional root-relative CI control globs. Local verification would always apply to .fishhawk/workflows.yaml, .github/workflows/** and .github/actions/**. No exclusions. |
+| `wait` | string | optional | default: `15m`; pattern: `^([0-9]+(ns\|us\|ms\|s\|m\|h))+$` | Fallback delay, default 15m. Product validators require 1m through 24h inclusive. This field sets the ceiling independently of ADR-157. |
+| `attestations` | `forge_checks_attestations` | optional |  | Operator assurances. Eligibility requires coverage, check_credentials and tested_tree. |
+| `patch_coverage_check` | string | optional |  | Optional exact checks name for changed-line coverage (#6171). The additional route would also require the patch_coverage attestation and prior local evidence. |
+| `path_filtered_jobs` | array of `forge_path_filtered_job` | optional |  | Separate verify jobs with path filters (#6171). On other heads only listed filtered or outside jobs could skip without forcing local verification. Running filtered jobs could still fail or hold the set. |
+
+##### `forge_check`
+
+A satisfying check would require all three identifiers.
+
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `name` | string | optional |  | Exact check-run name of a job that runs verify work, excluding aggregators. |
+| `app` | string | optional |  | GitHub App slug that produces the check run. |
+| `workflow` | string | optional |  | Repository-relative .yml or .yaml file directly under .github/workflows/. |
+
+##### `forge_path_filtered_job`
+
+An optional path-filtered job declaration under #6171.
+
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `name` | string | optional |  | Exact job name, distinct from satisfying and outside jobs. |
+| `paths` | array of string | optional |  | List every root-relative path pattern that makes verify run the same checks. A match would require local verification. |
+
+##### `forge_checks_attestations`
+
+Declaration only. Missing assurances count as false.
+
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+| `coverage` | boolean | optional |  | Checks cover verify apart from patch coverage on every head excluded by neither D4 nor a listed filtered path. |
+| `check_credentials` | boolean | optional |  | No job running pull-request-controlled code holds credentials able to create or update check runs of a declared App. |
+| `tested_tree` | boolean | optional |  | Every credited job checks out the pull request head SHA. |
+| `patch_coverage` | boolean | optional |  | The named check enforces changed-line coverage with threshold, exclusions and minimum-statement floor at least as strict as verify (#6171). |
 
 ##### `merge_queue`
 
@@ -933,6 +980,28 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/escalation_requirements/properties/approvals` | added | new at the newer major |
 | `/$defs/escalation_requirements/properties/max_autonomy` | added | new at the newer major |
 | `/$defs/escalation_requirements/properties/reviewers` | added | new at the newer major |
+| `/$defs/forge_check` | added | new at the newer major |
+| `/$defs/forge_check/properties/app` | added | new at the newer major |
+| `/$defs/forge_check/properties/name` | added | new at the newer major |
+| `/$defs/forge_check/properties/workflow` | added | new at the newer major |
+| `/$defs/forge_checks` | added | new at the newer major |
+| `/$defs/forge_checks/properties/attestations` | added | new at the newer major |
+| `/$defs/forge_checks/properties/checks` | added | new at the newer major |
+| `/$defs/forge_checks/properties/disqualifying_paths` | added | new at the newer major |
+| `/$defs/forge_checks/properties/mode` | added | new at the newer major |
+| `/$defs/forge_checks/properties/outside_verify` | added | new at the newer major |
+| `/$defs/forge_checks/properties/patch_coverage_check` | added | new at the newer major |
+| `/$defs/forge_checks/properties/path_filtered_jobs` | added | new at the newer major |
+| `/$defs/forge_checks/properties/tested_tree` | added | new at the newer major |
+| `/$defs/forge_checks/properties/wait` | added | new at the newer major |
+| `/$defs/forge_checks_attestations` | added | new at the newer major |
+| `/$defs/forge_checks_attestations/properties/check_credentials` | added | new at the newer major |
+| `/$defs/forge_checks_attestations/properties/coverage` | added | new at the newer major |
+| `/$defs/forge_checks_attestations/properties/patch_coverage` | added | new at the newer major |
+| `/$defs/forge_checks_attestations/properties/tested_tree` | added | new at the newer major |
+| `/$defs/forge_path_filtered_job` | added | new at the newer major |
+| `/$defs/forge_path_filtered_job/properties/name` | added | new at the newer major |
+| `/$defs/forge_path_filtered_job/properties/paths` | added | new at the newer major |
 | `/$defs/gate_container` | added | new at the newer major |
 | `/$defs/gate_container/properties/context` | added | new at the newer major |
 | `/$defs/gate_container/properties/dockerfile` | added | new at the newer major |
@@ -1022,6 +1091,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/workflow/properties/operator_agent` | removed | present in the older major, absent at the newer |
 | `/$defs/workflow/properties/schedule` | added | new at the newer major |
 | `/properties/defaults` | added | new at the newer major |
+| `/properties/forge_checks` | added | new at the newer major |
 | `/properties/merge_method` | added | new at the newer major |
 | `/properties/merge_queue` | added | new at the newer major |
 | `/properties/review_conventions` | added | new at the newer major |
@@ -1072,6 +1142,28 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/escalation_requirements/properties/approvals` | added | new at the newer major |
 | `/$defs/escalation_requirements/properties/max_autonomy` | added | new at the newer major |
 | `/$defs/escalation_requirements/properties/reviewers` | added | new at the newer major |
+| `/$defs/forge_check` | added | new at the newer major |
+| `/$defs/forge_check/properties/app` | added | new at the newer major |
+| `/$defs/forge_check/properties/name` | added | new at the newer major |
+| `/$defs/forge_check/properties/workflow` | added | new at the newer major |
+| `/$defs/forge_checks` | added | new at the newer major |
+| `/$defs/forge_checks/properties/attestations` | added | new at the newer major |
+| `/$defs/forge_checks/properties/checks` | added | new at the newer major |
+| `/$defs/forge_checks/properties/disqualifying_paths` | added | new at the newer major |
+| `/$defs/forge_checks/properties/mode` | added | new at the newer major |
+| `/$defs/forge_checks/properties/outside_verify` | added | new at the newer major |
+| `/$defs/forge_checks/properties/patch_coverage_check` | added | new at the newer major |
+| `/$defs/forge_checks/properties/path_filtered_jobs` | added | new at the newer major |
+| `/$defs/forge_checks/properties/tested_tree` | added | new at the newer major |
+| `/$defs/forge_checks/properties/wait` | added | new at the newer major |
+| `/$defs/forge_checks_attestations` | added | new at the newer major |
+| `/$defs/forge_checks_attestations/properties/check_credentials` | added | new at the newer major |
+| `/$defs/forge_checks_attestations/properties/coverage` | added | new at the newer major |
+| `/$defs/forge_checks_attestations/properties/patch_coverage` | added | new at the newer major |
+| `/$defs/forge_checks_attestations/properties/tested_tree` | added | new at the newer major |
+| `/$defs/forge_path_filtered_job` | added | new at the newer major |
+| `/$defs/forge_path_filtered_job/properties/name` | added | new at the newer major |
+| `/$defs/forge_path_filtered_job/properties/paths` | added | new at the newer major |
 | `/$defs/gate_container` | added | new at the newer major |
 | `/$defs/gate_container/properties/context` | added | new at the newer major |
 | `/$defs/gate_container/properties/dockerfile` | added | new at the newer major |
@@ -1166,6 +1258,7 @@ Shape deltas only — a field whose description changed but whose type, required
 | `/$defs/workflow/properties/operator_agent` | removed | present in the older major, absent at the newer |
 | `/$defs/workflow/properties/schedule` | added | new at the newer major |
 | `/properties/defaults` | added | new at the newer major |
+| `/properties/forge_checks` | added | new at the newer major |
 | `/properties/merge_method` | added | new at the newer major |
 | `/properties/merge_queue` | added | new at the newer major |
 | `/properties/review_conventions` | added | new at the newer major |

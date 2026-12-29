@@ -123,7 +123,7 @@ type crewMessageResponse struct {
 	BlockingConversionError string     `json:"blocking_conversion_error,omitempty"`
 }
 
-// crewMessageAnswer is the first reply in a consulted message's thread, in
+// crewMessageAnswer is the first visible later reply in the thread, in
 // rendered form only.
 type crewMessageAnswer struct {
 	SentSequence int64  `json:"sent_sequence"`
@@ -137,7 +137,7 @@ type crewMessageGetResponse struct {
 	// Rendered is prompt.RenderCrewMessages over this one message — the SAME
 	// bytes the three reviewed prompts embed.
 	Rendered string `json:"rendered"`
-	// Answered reports whether a reply exists in the thread after this
+	// Answered reports whether a visible reply exists in the thread after this
 	// message; Answer carries it, rendered.
 	Answered bool               `json:"answered"`
 	Answer   *crewMessageAnswer `json:"answer,omitempty"`
@@ -207,15 +207,27 @@ func parseCrewMessageWaitSeconds(raw string) int {
 	return n
 }
 
-// crewAccountVisible is the run-less account predicate: an identity without an
-// account is unconstrained, and an untenanted row stays visible. GET /v0/audit
-// is stricter: it withholds an untenanted run-less crew row from a tenanted
-// caller (withholdUntenantedRunlessFromTenanted).
-func crewAccountVisible(identityAccount, rowAccount *uuid.UUID) bool {
-	if identityAccount == nil || rowAccount == nil {
-		return true
+// A crewReader carries the request's resolved authority across wait refreshes
+// and reply selection. Run tokens use only their exact run anchor.
+type crewReader struct {
+	account string
+	seat    *watchseat.Seat
+	runID   *uuid.UUID
+}
+
+// crewAccountVisible follows GET /v0/audit for bound readers: a run-less
+// message must belong to their account. Legacy runs may lack an account.
+// Unbound operators read across partitions. Watch seats always match exactly,
+// including a seat with no account. Compare canonical strings directly so a
+// malformed nonempty identity cannot become an unbound reader.
+func crewAccountVisible(reader crewReader, row crewmessage.Row) bool {
+	if reader.account == "" {
+		return reader.seat == nil || row.AccountID == nil
 	}
-	return *identityAccount == *rowAccount
+	if row.AccountID == nil {
+		return row.RunID != nil
+	}
+	return reader.account == row.AccountID.String()
 }
 
 // crewConfigured answers 503 crew_message_unconfigured unless the mailbox and
@@ -268,61 +280,46 @@ func (s *Server) writeCrossRunCrewMessage(w http.ResponseWriter, r *http.Request
 		"a run-bound token may only send or read crew messages anchored on its own run", details)
 }
 
-// authorizeCrewRead is the read gate every read route applies to ONE row:
-//
-//   - run-bound token: write:messages (insufficient_scope) AND the row's
-//     anchor is the token's own run — another run's message and every
-//     run-less message are refused (cross_run_crew_message);
-//   - watch-seat token (ADR-151 D7, E116.4 / #5713): its resolved seat (401
-//     watch_seat_invalid), read:audit, account visibility, AND the row is
-//     repository-anchored on the seat's repository — every other row is 404
-//     crew_message_not_found, so existence does not leak; each non-403
-//     refusal writes its one watch_action_refused row explicitly;
-//   - any other identity: read:audit, and the row's account must be the
-//     caller's (404 crew_message_not_found, so existence does not leak).
-func (s *Server) authorizeCrewRead(w http.ResponseWriter, r *http.Request, id Identity, row crewmessage.Row) bool {
-	if tokenRunID, runBound := runBoundTokenRunID(id); runBound {
-		if !s.requireCrewMessagesScope(w, r, id) {
-			return false
-		}
-		if row.RunID == nil || *row.RunID != tokenRunID {
-			anchor := ""
-			if row.RunID != nil {
-				anchor = row.RunID.String()
-			}
-			s.writeCrossRunCrewMessage(w, r, tokenRunID, anchor)
-			return false
-		}
-		return true
+// resolveCrewReader checks the route scope before a mailbox read. Watch
+// authority comes from the resolved seat, even if its account is empty.
+func (s *Server) resolveCrewReader(w http.ResponseWriter, r *http.Request, id Identity) (crewReader, bool) {
+	if runID, ok := runBoundTokenRunID(id); ok {
+		return crewReader{runID: &runID}, s.requireCrewMessagesScope(w, r, id)
 	}
+	reader := crewReader{account: id.AccountID}
 	if watchseat.IsSubject(id.Subject) {
 		seat, ok := watchSeatFrom(r.Context())
 		if !ok {
 			s.writeWatchCrewRefusal(w, r, nil, http.StatusUnauthorized, "watch_seat_invalid",
 				"the watch identity reached the crew-message read without a resolved watch seat", nil)
-			return false
+			return crewReader{}, false
 		}
-		if !s.requireWriteScope(w, r, "read:audit") {
-			return false
-		}
-		if !crewAccountVisible(identityAccountID(r.Context()), row.AccountID) {
-			s.writeWatchCrewRefusal(w, r, &seat, http.StatusNotFound, "crew_message_not_found",
-				"no crew message at that sequence", nil)
-			return false
-		}
-		if row.Repository != seat.Repository {
-			s.writeWatchCrewRefusal(w, r, &seat, http.StatusNotFound, "crew_message_not_found",
-				"no crew message at that sequence", nil)
+		reader.seat = &seat
+		reader.account = seat.AccountID
+	}
+	return reader, s.requireWriteScope(w, r, "read:audit")
+}
+
+// authorizeCrewRead checks each fetched row before waiting or rendering.
+// A hidden message has exactly the same response as an absent sequence.
+func (s *Server) authorizeCrewRead(w http.ResponseWriter, r *http.Request, reader crewReader, row crewmessage.Row) bool {
+	if reader.runID != nil {
+		if row.RunID == nil || *row.RunID != *reader.runID {
+			anchor := ""
+			if row.RunID != nil {
+				anchor = row.RunID.String()
+			}
+			s.writeCrossRunCrewMessage(w, r, *reader.runID, anchor)
 			return false
 		}
 		return true
 	}
-	if !s.requireWriteScope(w, r, "read:audit") {
-		return false
-	}
-	if !crewAccountVisible(identityAccountID(r.Context()), row.AccountID) {
-		s.writeError(w, r, http.StatusNotFound, "crew_message_not_found",
-			"no crew message at that sequence", nil)
+	if !crewAccountVisible(reader, row) || (reader.seat != nil && row.Repository != reader.seat.Repository) {
+		if reader.seat != nil {
+			s.writeWatchCrewRefusal(w, r, reader.seat, http.StatusNotFound, "crew_message_not_found", "no crew message at that sequence", nil)
+		} else {
+			s.writeCrewMessageError(w, r, crewmessage.ErrMessageNotFound)
+		}
 		return false
 	}
 	return true
@@ -698,7 +695,7 @@ func (s *Server) notifyRootEscalationPage(ctx context.Context, msg *crewmessage.
 
 // handleGetCrewMessage implements GET /v0/crew-messages/{sequence}: the row's
 // metadata plus ONLY the prompt-rendered form. ?wait=<seconds> (clamped)
-// holds the request until the message leaves open or a reply appears in its
+// holds the request until the message leaves open or a visible reply appears in its
 // thread; on expiry the unchanged single-read envelope is returned.
 func (s *Server) handleGetCrewMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.crewConfigured(w, r) {
@@ -708,9 +705,8 @@ func (s *Server) handleGetCrewMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// A run-bound token without write:messages is refused BEFORE any read, so
-	// an implement-stage token learns nothing — not even existence.
-	if _, runBound := runBoundTokenRunID(id); runBound && !s.requireCrewMessagesScope(w, r, id) {
+	reader, ok := s.resolveCrewReader(w, r, id)
+	if !ok {
 		return
 	}
 	seq, ok := s.parseCrewSequence(w, r)
@@ -719,35 +715,32 @@ func (s *Server) handleGetCrewMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	store := s.cfg.CrewMailbox.Store()
-	row, err := store.Get(ctx, seq)
-	if err != nil {
-		s.writeCrewMessageError(w, r, err)
-		return
-	}
-	if !s.authorizeCrewRead(w, r, id, row) {
-		return
-	}
-
 	wait := parseCrewMessageWaitSeconds(r.URL.Query().Get("wait"))
 	deadline := time.Now().Add(time.Duration(wait) * time.Second)
-	reply, err := s.crewThreadReply(ctx, row)
-	if err != nil {
-		s.writeCrewMessageError(w, r, err)
-		return
-	}
-	for wait > 0 && row.State == crewmessage.StateOpen && reply == nil && time.Now().Before(deadline) {
+	var row crewmessage.Row
+	var reply *crewmessage.Row
+	var err error
+	for {
+		row, err = store.Get(ctx, seq)
+		if err != nil {
+			s.writeCrewMessageError(w, r, err)
+			return
+		}
+		if !s.authorizeCrewRead(w, r, reader, row) {
+			return
+		}
+		reply, err = s.crewThreadReply(ctx, reader, row)
+		if err != nil {
+			s.writeCrewMessageError(w, r, err)
+			return
+		}
+		if wait == 0 || row.State != crewmessage.StateOpen || reply != nil || !time.Now().Before(deadline) {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(crewMessageWaitPollInterval):
-		}
-		if row, err = store.Get(ctx, seq); err != nil {
-			s.writeCrewMessageError(w, r, err)
-			return
-		}
-		if reply, err = s.crewThreadReply(ctx, row); err != nil {
-			s.writeCrewMessageError(w, r, err)
-			return
 		}
 	}
 
@@ -771,10 +764,10 @@ func (s *Server) handleGetCrewMessage(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
 
-// crewThreadReply returns the first message in row's thread sent AFTER row,
+// crewThreadReply returns the first visible message in row's thread sent AFTER row,
 // or nil. Replies share the thread root's anchor, so the anchor list holds
 // every one.
-func (s *Server) crewThreadReply(ctx context.Context, row crewmessage.Row) (*crewmessage.Row, error) {
+func (s *Server) crewThreadReply(ctx context.Context, reader crewReader, row crewmessage.Row) (*crewmessage.Row, error) {
 	rows, err := s.cfg.CrewMailbox.Store().ListByAnchor(ctx, crewmessage.AnchorFilter{
 		RunID: row.RunID, IssueRef: row.IssueRef, DecisionRecordID: row.DecisionRecordID,
 		Repository: row.Repository,
@@ -783,7 +776,7 @@ func (s *Server) crewThreadReply(ctx context.Context, row crewmessage.Row) (*cre
 		return nil, err
 	}
 	for i := range rows {
-		if rows[i].ThreadRootSequence == row.ThreadRootSequence && rows[i].SentSequence > row.SentSequence {
+		if rows[i].ThreadRootSequence == row.ThreadRootSequence && rows[i].SentSequence > row.SentSequence && crewAccountVisible(reader, rows[i]) {
 			return &rows[i], nil
 		}
 	}
@@ -890,10 +883,9 @@ func crewMessageForPrompt(msg *crewmessage.Message) prompt.CrewMessage {
 // handleListCrewMessages implements GET /v0/crew-messages. Exactly one filter
 // family: recipient (?recipient_role, ?state, ?limit) or anchor (?run_id |
 // ?issue_ref | ?decision_record_id | ?repository). A run-bound token may list
-// only its own run's anchor; every returned row still passes
-// authorizeCrewRead's account predicate for an operator. A watch-seat token
-// is bound to ?repository=<seat repository> by the REST fence alone
-// (watchseat BindingRepositoryQuery), so this handler adds no second check.
+// only its own run's anchor. Both families apply crewAccountVisible.
+// For watch seats the REST fence (watchseat.BindingRepositoryQuery) binds
+// the repository query and the handler filters that anchor by seat account.
 func (s *Server) handleListCrewMessages(w http.ResponseWriter, r *http.Request) {
 	if !s.crewConfigured(w, r) {
 		return
@@ -902,12 +894,8 @@ func (s *Server) handleListCrewMessages(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	tokenRunID, runBound := runBoundTokenRunID(id)
-	if runBound {
-		if !s.requireCrewMessagesScope(w, r, id) {
-			return
-		}
-	} else if !s.requireWriteScope(w, r, "read:audit") {
+	reader, ok := s.resolveCrewReader(w, r, id)
+	if !ok {
 		return
 	}
 
@@ -923,27 +911,29 @@ func (s *Server) handleListCrewMessages(w http.ResponseWriter, r *http.Request) 
 	ctx := r.Context()
 	store := s.cfg.CrewMailbox.Store()
 	var (
-		rows []crewmessage.Row
-		err  error
+		items = []crewMessageResponse{}
+		err   error
 	)
 	if anchorFamily {
 		f, ok := s.parseCrewAnchorFilter(w, r)
 		if !ok {
 			return
 		}
-		if runBound && (f.RunID == nil || *f.RunID != tokenRunID) {
+		if reader.runID != nil && (f.RunID == nil || *f.RunID != *reader.runID) {
 			anchor := ""
 			if f.RunID != nil {
 				anchor = f.RunID.String()
 			}
-			s.writeCrossRunCrewMessage(w, r, tokenRunID, anchor)
+			s.writeCrossRunCrewMessage(w, r, *reader.runID, anchor)
 			return
 		}
+		var rows []crewmessage.Row
 		rows, err = store.ListByAnchor(ctx, f)
+		items = appendVisibleCrew(items, reader, rows, 0)
 	} else {
-		if runBound {
+		if reader.runID != nil {
 			// A recipient listing spans every anchor, so it is operator-only.
-			s.writeCrossRunCrewMessage(w, r, tokenRunID, "")
+			s.writeCrossRunCrewMessage(w, r, *reader.runID, "")
 			return
 		}
 		f := crewmessage.ListFilter{
@@ -960,21 +950,48 @@ func (s *Server) handleListCrewMessages(w http.ResponseWriter, r *http.Request) 
 			}
 			f.Limit = n
 		}
-		rows, err = store.ListByRecipient(ctx, f)
+		items, err = listCrewRecipients(ctx, store, reader, f)
 	}
 	if err != nil {
 		s.writeCrewMessageError(w, r, err)
 		return
 	}
-	acct := identityAccountID(ctx)
-	out := crewMessageListResponse{Items: make([]crewMessageResponse, 0, len(rows))}
+	s.writeJSON(w, r, http.StatusOK, crewMessageListResponse{Items: items})
+}
+
+func appendVisibleCrew(items []crewMessageResponse, reader crewReader, rows []crewmessage.Row, limit int) []crewMessageResponse {
 	for _, row := range rows {
-		if !runBound && !crewAccountVisible(acct, row.AccountID) {
+		if !crewAccountVisible(reader, row) {
 			continue
 		}
-		out.Items = append(out.Items, crewRowToResponse(row))
+		items = append(items, crewRowToResponse(row))
+		if len(items) == limit {
+			break
+		}
 	}
-	s.writeJSON(w, r, http.StatusOK, out)
+	return items
+}
+
+// Page only bounded, account-filtered reads. A batch of hidden messages
+// advances the scan without consuming any of the visible limit.
+func listCrewRecipients(ctx context.Context, store *crewmessage.Store, reader crewReader, f crewmessage.ListFilter) ([]crewMessageResponse, error) {
+	limit := f.Limit
+	paged := limit > 0 && (reader.account != "" || reader.seat != nil)
+	if paged {
+		f.Limit = crewMessageListLimitMax
+	}
+	items := []crewMessageResponse{}
+	for {
+		rows, err := store.ListByRecipient(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		items = appendVisibleCrew(items, reader, rows, limit)
+		if !paged || len(items) == limit || len(rows) < f.Limit {
+			return items, nil
+		}
+		f.AfterSequence = rows[len(rows)-1].SentSequence
+	}
 }
 
 // parseCrewAnchorFilter reads exactly one anchor query parameter.
@@ -1260,7 +1277,7 @@ func (s *Server) handleDecideCrewEscalation(w http.ResponseWriter, r *http.Reque
 		s.writeCrewMessageError(w, r, err)
 		return
 	}
-	if !crewAccountVisible(identityAccountID(ctx), row.AccountID) {
+	if !crewAccountVisible(crewReader{account: id.AccountID}, row) {
 		s.writeError(w, r, http.StatusNotFound, "crew_message_not_found",
 			"no crew message at that sequence", nil)
 		return

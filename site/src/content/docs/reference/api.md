@@ -448,7 +448,7 @@ The v0 REST API exposes **213 operations** across the paths below, generated fro
 | `GET` | `/v0/handover-brief` | Handover brief for one repository |
 | `GET` | `/v0/schedules` | Scheduled workflows and their due windows for one repository |
 | `POST` | `/v0/triggers/alert` | HMAC-authenticated alert ingress — file (or comment on) an incident issue |
-| `GET` | `/v0/captain` | The captain record for one repository |
+| `GET` | `/v0/captain` | Get the current captain and recent seat history for a repository |
 | `POST` | `/v0/captain/offer` | Offer the captain seat to a named successor |
 | `POST` | `/v0/captain/withdraw` | Withdraw a pending handover offer |
 | `POST` | `/v0/captain/accept` | Accept a pending handover offer |

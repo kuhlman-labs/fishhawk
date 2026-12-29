@@ -1,0 +1,14 @@
+id: scenario:issue-6028/bounded-wait
+statement: fishhawk validate exits 0 for wait values 1m, 60s, 1m30s and 24h. It exits 1 with /forge_checks/wait on stderr for 59s999999999ns, 24h1ns, 9223372036854775808ns, a bare number, an empty string or an invalid unit.
+verify_hint: CLI exit code and stderr decide for separate temporary files differing only in forge_checks.wait. Supply duration strings as quoted scalars and the numeric case as a number.
+steps: 'Posture B, designated candidate /tmp/fishhawk-acceptance-tree-78ca40d9-393d-41cb-ab16-75737f1829d9-56d25488-643e-4681-af12-b31372ac4044 at 40a048c5c. Export GOPROXY=off GOFLAGS=-buildvcs=false. From cli run go build -o "$TMPDIR/fishhawk" ./cmd/fishhawk. Use this binary. Make separate temporary copies of docs/spec/examples/workflow-v2-antigravity-executor.yaml. Run fishhawk validate FILE on each and capture both streams and status. Append forge_checks: {wait: VALUE} separately with quoted 1m, 60s, 1m30s, 24h, 59s999999999ns, 24h1ns, 9223372036854775808ns, empty string, 1x, 59s, 9223372036854775807ns, -9223372036854775809ns and unquoted 60. Pair 59s separately with mode off and needs: [bogus] replacing needs: [plan]. GET /v0/dev/fixtures. POST /v0/dev/fixtures with scenario trace-upload-target. Use returned target-run or sole run as R. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign using private_key as X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token using signature as X-Fishhawk-Signature. Use token as bearer. POST /mcp JSON-RPC 2.0 with Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28 and Mcp-Method matching method. Set params._meta keys prefixed io.modelcontextprotocol/ for protocolVersion 2026-07-28, clientInfo {name:acceptance,version:"1"} and clientCapabilities {}. Call tools/call with Mcp-Name and params.name fishhawk_validate and arguments.workflow_spec equal to each single-case YAML. Compare valid and diagnostics.'
+assertions:
+    expected: 1m, 60s, 1m30s and 24h pass. Invalid syntax, type, range and overflow fail at /forge_checks/wait.
+    observed_at_record: 'CLI and inline backend agreed on 13 inputs. Four accepted, nine refused. Range stderr was /forge_checks/wait: forge_checks.wait must be a duration from 1m through 24h inclusive. Numeric value got number, want string. Empty and bad unit failed pattern. Mode off surfaced before wait, wait before unresolved needs.'
+    repro_handle: fishhawk validate wait6.yaml and POST /mcp tools/call fishhawk_validate
+origin:
+    issue: 6028
+    pr: 6633
+    run_id: 78ca40d9-393d-41cb-ab16-75737f1829d9
+    head_sha: 40a048c5cf4baa1667000cfe97f6b7cba48e1927
+    recorded_at: 2026-12-29T01:11:32Z

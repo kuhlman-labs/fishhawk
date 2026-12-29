@@ -231,10 +231,12 @@ func TestAllStopTool_RefusalCodesPassThrough(t *testing.T) {
 		{"all_stop_release_forbidden", http.StatusForbidden, AllStopInput{Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "a"}, "captain-tier"},
 		{"all_stop_not_found", http.StatusNotFound, AllStopInput{Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "a"}, "action status"},
 		{"all_stop_already_released", http.StatusConflict, AllStopInput{Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "a"}, "already released"},
-		{"repository_all_stop_unavailable", http.StatusServiceUnavailable, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r"}, "nothing was recorded"},
+		{"repository_all_stop_unavailable", http.StatusServiceUnavailable, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r"}, "do not assume that the repository is stopped"},
+		{"repository_all_stop_unavailable", http.StatusServiceUnavailable, AllStopInput{Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "a"}, "do not assume that the stop is released"},
+		{"repository_all_stop_unavailable", http.StatusServiceUnavailable, AllStopInput{Action: "status", Repo: "acme/widgets"}, "unknown whether the repository is stopped"},
 	}
 	for _, tc := range cases {
-		t.Run(tc.code, func(t *testing.T) {
+		t.Run(tc.code+"/"+tc.in.Action, func(t *testing.T) {
 			_, r := newAllStopFakeBackend(t, tc.status, `{"error":{"code":"`+tc.code+`","message":"refused"}}`)
 			_, _, err := r.allStop(context.Background(), nil, tc.in)
 			var ae *apiError
@@ -243,6 +245,9 @@ func TestAllStopTool_RefusalCodesPassThrough(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.hint) {
 				t.Fatalf("err = %v, want the remedy hint containing %q", err, tc.hint)
+			}
+			if tc.code == allStopUnavailableRefusalCode && strings.Contains(err.Error(), "nothing was recorded") {
+				t.Fatalf("err = %v claims that nothing was recorded; the outcome is unknown", err)
 			}
 		})
 	}
@@ -667,7 +672,7 @@ func TestAllStopRefusalHint_WatchCodes(t *testing.T) {
 		"all_stop_release_forbidden":         "the watch seat whose current grant generation engaged it",
 		"validation_failed":                  "group/sub/project",
 	} {
-		if hint := allStopRefusalHint(code); !strings.Contains(hint, want) {
+		if hint := allStopRefusalHint(code, allStopActionEngage); !strings.Contains(hint, want) {
 			t.Errorf("allStopRefusalHint(%q) = %q, want it to contain %q", code, hint, want)
 		}
 	}

@@ -6,12 +6,15 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
@@ -1205,5 +1208,485 @@ func TestCrewMessageAPI_WatchOwnRepositoryListReturnsOnlyItsRows(t *testing.T) {
 	}
 	if len(list.Items) != 1 || list.Items[0].SentSequence != own.SentSequence || list.Items[0].Anchor.Repository != "kuhlman-labs/fishhawk" {
 		t.Fatalf("watch repository list = %+v, want exactly its own repository row %d", list.Items, own.SentSequence)
+	}
+}
+
+const (
+	crewAccountA        = "10000000-0000-4000-8000-000000000001"
+	crewAccountB        = "10000000-0000-4000-8000-000000000002"
+	crewRepo            = "kuhlman-labs/fishhawk"
+	crewMissingSequence = 999999999
+)
+
+func (f *crewPG) seedAccounts(t *testing.T) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), `INSERT INTO accounts(id,account_key) VALUES ($1,'crew-a'),($2,'crew-b')`, crewAccountA, crewAccountB); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *crewPG) accountRun(t *testing.T, account string) uuid.UUID {
+	t.Helper()
+	id := f.seedRun(t, run.StageTypePlan)
+	if _, err := f.pool.Exec(t.Context(), `UPDATE runs SET account_id=NULLIF($1,'')::uuid WHERE id=$2`, account, id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func crewBearer(account string, scopes ...string) Identity {
+	return Identity{Subject: "github:captain", TokenID: "tok-crew", AccountID: account, Scopes: scopes}
+}
+
+func (f *crewPG) notice(t *testing.T, account, anchor, summary string) int64 {
+	t.Helper()
+	body := crewDoc("notice", "", "captain", anchor, `{"summary":"`+summary+`"}`)
+	return f.send(t, body, asIdentity(crewBearer(account, "write:stages"))).SentSequence
+}
+
+// Check the actual global/run partition and the projection's citation together.
+func (f *crewPG) requireOwnership(t *testing.T, seq int64, account string, runID *uuid.UUID) crewmessage.Row {
+	t.Helper()
+	row, err := f.mailbox.Store().Get(t.Context(), seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var owner, hash string
+	var chainRun *uuid.UUID
+	if err := f.pool.QueryRow(t.Context(), `SELECT coalesce(account_id::text,''),entry_hash,run_id FROM audit_entries
+ WHERE sequence=$1 AND category='crew_message_sent'`, seq).Scan(&owner, &hash, &chainRun); err != nil {
+		t.Fatal(err)
+	}
+	var projected string
+	if row.AccountID != nil {
+		projected = row.AccountID.String()
+	}
+	if owner != account || projected != account || row.SentEntryHash != hash || !reflect.DeepEqual(chainRun, runID) || !reflect.DeepEqual(row.RunID, runID) {
+		t.Fatalf("sequence %d: chain account=%q run=%v hash=%q, projection=%+v, want account=%q run=%v", seq, owner, chainRun, hash, row, account, runID)
+	}
+	return row
+}
+
+type crewDecorator = func(*http.Request) *http.Request
+
+func (f *crewPG) requireList(t *testing.T, as crewDecorator, query string, want ...int64) {
+	t.Helper()
+	w := crewCall(t, f.srv.handleListCrewMessages, http.MethodGet, "/v0/crew-messages?"+query, "", "", as)
+	var list crewMessageListResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || list.Items == nil {
+		t.Fatalf("list %s = %d %s", query, w.Code, w.Body)
+	}
+	var got []int64
+	for _, item := range list.Items {
+		got = append(got, item.SentSequence)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("list %s sequences = %v, want %v", query, got, want)
+	}
+}
+
+func requireCrewMissing(t *testing.T, got, missing *httptest.ResponseRecorder) {
+	t.Helper()
+	for _, w := range []*httptest.ResponseRecorder{missing, got} {
+		requireCrewRefusal(t, w, http.StatusNotFound, "crew_message_not_found")
+	}
+	decode := func(w *httptest.ResponseRecorder) map[string]any {
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		delete(body, "request_id")
+		return body
+	}
+	if !reflect.DeepEqual(decode(got), decode(missing)) || strings.Contains(got.Body.String(), "reason_sequence") || strings.Contains(got.Body.String(), "rendered") {
+		t.Fatalf("hidden response %s differs from missing %s or includes message data", got.Body, missing.Body)
+	}
+}
+
+func (f *crewPG) requirePoint(t *testing.T, as crewDecorator, seq int64, summary string, visible bool) {
+	t.Helper()
+	for _, q := range []string{"", "?wait=1"} {
+		w := f.get(t, seq, q, as)
+		if !visible {
+			requireCrewMissing(t, w, f.get(t, crewMissingSequence, q, as))
+			continue
+		}
+		got := decodeCrewGet(t, w)
+		if got.SentSequence != seq {
+			t.Fatalf("get%s sequence=%d, want %d", q, got.SentSequence, seq)
+		}
+		requireOnlyInsideEnvelope(t, got.Rendered, summary)
+		requireNoRawOutsideRendered(t, w.Body.Bytes(), summary)
+	}
+}
+
+// The audit handler is an independent reference. If this window changes,
+// update server/docs/{crew,endpoints}.md, crewmessage/README.md,
+// docs/spec/crew-message-v1.{md,schema.json} and docs/api/v0.{md,openapi.yaml}.
+func TestCrewMessageAPI_AccountParity(t *testing.T) {
+	f := newCrewPG(t)
+	f.seedAccounts(t)
+	type message struct {
+		seq            int64
+		query, summary string
+		visibleToA     bool
+	}
+	var messages []message
+	for _, a := range []struct{ name, anchor, query string }{
+		{"repository", repoAnchor(crewRepo), "repository=" + crewRepo},
+		{"issue", `{"issue_ref":"kuhlman-labs/fishhawk#1"}`, "issue_ref=" + crewRepo + "%231"},
+		{"decision", `{"decision_record_id":"ADR-081"}`, "decision_record_id=ADR-081"},
+	} {
+		for i, account := range []string{crewAccountA, crewAccountB, ""} {
+			summary := a.name + "-sentinel-" + strconv.Itoa(i)
+			seq := f.notice(t, account, a.anchor, summary)
+			// Make the reason pointer real so a hidden read would disclose it.
+			disposed, err := f.mailbox.Dispose(t.Context(), crewmessage.DisposeParams{
+				SentSequence: seq, Disposition: crewmessage.DispositionAccepted, Reason: "private-" + summary,
+				Actor: crewmessage.Actor{Kind: audit.ActorUser, Subject: "github:captain"},
+			})
+			if err != nil || disposed.ReasonSequence == nil {
+				t.Fatalf("dispose %d: %+v, %v", seq, disposed, err)
+			}
+			f.requireOwnership(t, seq, account, nil)
+			messages = append(messages, message{seq, a.query, summary, account == crewAccountA})
+		}
+	}
+	for _, r := range []struct {
+		name, account string
+		visible       bool
+	}{
+		{"own_run", crewAccountA, true}, {"foreign_run", crewAccountB, false}, {"run_without_account", "", true},
+	} {
+		id := f.accountRun(t, r.account)
+		seq := f.notice(t, r.account, runAnchor(id), r.name)
+		f.requireOwnership(t, seq, r.account, &id)
+		messages = append(messages, message{seq, "run_id=" + id.String(), r.name, r.visible})
+	}
+	for _, reader := range []struct {
+		name string
+		id   Identity
+	}{
+		{"bearer", crewBearer(crewAccountA, "read:audit")},
+		{"session", Identity{Subject: "github:captain", UserID: "user", SessionID: "session", AccountID: crewAccountA}},
+		{"unbound", crewBearer("", "read:audit")},
+	} {
+		t.Run(reader.name, func(t *testing.T) {
+			as := asIdentity(reader.id)
+			var want []int64
+			anchors := map[string][]int64{}
+			for _, m := range messages {
+				visible := reader.id.AccountID == "" || m.visibleToA
+				if _, seen := anchors[m.query]; !seen {
+					anchors[m.query] = nil
+				}
+				if visible {
+					want = append(want, m.seq)
+					anchors[m.query] = append(anchors[m.query], m.seq)
+				}
+				t.Run(m.summary, func(t *testing.T) { f.requirePoint(t, as, m.seq, m.summary, visible) })
+			}
+			for _, q := range []string{"", "?category=crew_message_sent"} {
+				_, items := readGlobalAuditAs(t, f.srv, reader.id, q)
+				var got []int64
+				for _, item := range items {
+					if item.Category == crewmessage.CategorySent {
+						got = append(got, item.Sequence)
+					}
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Fatalf("audit%s sequences = %v, want %v. Review server/docs/{crew,endpoints}.md, crewmessage/README.md, docs/spec/crew-message-v1.{md,schema.json} and docs/api/v0.{md,openapi.yaml}", q, got, want)
+				}
+			}
+			for q, seqs := range anchors {
+				f.requireList(t, as, q, seqs...)
+			}
+			f.requireList(t, as, "recipient_role=captain", want...)
+		})
+	}
+}
+
+func TestCrewMessageAPI_WatchAccountParity(t *testing.T) {
+	f := newCrewPG(t)
+	f.seedAccounts(t)
+	seat := crewWatchSeatPG
+	seat.AccountID = crewAccountA
+	watch := asWatch(seat, "read:audit")
+	seatOnly := func(r *http.Request) *http.Request {
+		r = watch(r)
+		id := IdentityFrom(r.Context())
+		id.AccountID = ""
+		return withIdentity(r, id)
+	}
+	var seqs []int64
+	for i, account := range []string{crewAccountA, crewAccountB, ""} {
+		seqs = append(seqs, f.notice(t, account, repoAnchor(crewRepo), "seat-sentinel-"+strconv.Itoa(i)))
+	}
+	for _, tc := range []struct {
+		name string
+		as   crewDecorator
+		want []int64
+	}{
+		{"bound", watch, seqs[:1]},
+		{"seat_only", seatOnly, seqs[:1]},
+		{"accountless_seat", asWatch(crewWatchSeatPG, "read:audit"), seqs[2:]},
+		{"unbound_operator", operator("read:audit"), seqs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := f.count(t, auditWatchActionRefused)
+			f.requireList(t, tc.as, "repository="+crewRepo, tc.want...)
+			if f.count(t, auditWatchActionRefused) != n {
+				t.Fatal("list omission recorded a refusal")
+			}
+			for i, seq := range seqs {
+				f.requirePoint(t, tc.as, seq, "seat-sentinel-"+strconv.Itoa(i), slices.Contains(tc.want, seq))
+			}
+		})
+	}
+}
+
+func TestCrewMessageAPI_HoldDelayCaptainDelivery(t *testing.T) {
+	f := newCrewPG(t)
+	f.seedAccounts(t)
+	ctx := t.Context()
+	var seqs []int64
+	for _, account := range []string{crewAccountA, ""} {
+		anchor, err := f.srv.cfg.RunRepo.GetRun(ctx, f.accountRun(t, account))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := holdDelayEvaluation{accountID: account, total: 11 * time.Minute, threshold: 10 * time.Minute, thresholdM: 10, active: 1, heldRuns: []string{anchor.ID.String()}}
+		phase, _, err := f.srv.escalateHoldDelayOnAnchor(ctx, anchor, "campaign:c", 1, ev, time.Now().UTC())
+		waitDetachedPages(t, f.srv)
+		if err != nil || phase != holdNoticePhaseSent {
+			t.Fatalf("hold escalation = %s, %v", phase, err)
+		}
+		entries, err := f.audit.ListForRunByCategory(ctx, anchor.ID, CategoryRunDispatchHoldDelayEscalated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seq int64
+		for _, entry := range entries {
+			var outcome dispatchHoldDelayPayload
+			if err := json.Unmarshal(entry.Payload, &outcome); err != nil {
+				t.Fatal(err)
+			}
+			if outcome.Phase == holdNoticePhaseSent {
+				seq = outcome.CrewSequence
+			}
+		}
+		row := f.requireOwnership(t, seq, account, nil)
+		if row.Repository != crewRepo || row.MessageType != crewmessage.TypeEscalation || row.RecipientRole != crewmessage.RoleCaptain {
+			t.Fatalf("hold escalation = %+v", row)
+		}
+		seqs = append(seqs, seq)
+	}
+	for _, tc := range []struct {
+		account string
+		want    []int64
+	}{
+		{crewAccountA, seqs[:1]}, {crewAccountB, nil}, {"", seqs},
+	} {
+		as := asIdentity(crewBearer(tc.account, "read:audit"))
+		f.requireList(t, as, "repository="+crewRepo, tc.want...)
+		for _, seq := range seqs {
+			f.requirePoint(t, as, seq, "watch dispatch holds under campaign:c", slices.Contains(tc.want, seq))
+		}
+	}
+}
+
+// Wrap only the mailbox. The audit repository keeps using the pool directly.
+type crewQueryProbe struct {
+	*pgxpool.Pool
+	calls  int
+	before func(context.Context, string, int) error
+}
+
+func (p *crewQueryProbe) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	p.calls++
+	if err := p.before(ctx, sql, p.calls); err != nil {
+		return nil, err
+	}
+	return p.Pool.Query(ctx, sql, args...)
+}
+
+// Generate ordered projections independently of the read filter. Only the
+// listed sequences belong to A. No list response requires a chain lookup.
+func (f *crewPG) recipientRows(t *testing.T, total int, visible []int64, maxQueries int) *crewQueryProbe {
+	t.Helper()
+	f.seedAccounts(t)
+	_, err := f.pool.Exec(t.Context(), `INSERT INTO crew_messages
+ (sent_sequence,sent_entry_hash,account_id,repository,message_type,sender_role,recipient_role,thread_root_sequence,state,sent_at,last_applied_sequence)
+ SELECT n,'hash-'||n,CASE WHEN n=ANY($2::bigint[]) THEN $3::uuid END,'o/r','notice','watch','captain',n,'open',now(),n
+ FROM generate_series(1,$1::bigint) AS n`, total, visible, crewAccountA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := &crewQueryProbe{Pool: f.pool, before: func(_ context.Context, _ string, n int) error {
+		if n > maxQueries {
+			return errors.New("unexpected recipient page")
+		}
+		return nil
+	}}
+	f.srv.cfg.CrewMailbox = crewmessage.NewMailbox(probe, 0)
+	return probe
+}
+
+func TestCrewMessageAPI_RecipientLimitCountsVisible(t *testing.T) {
+	const batch = crewMessageListLimitMax
+	for _, tc := range []struct {
+		name, account, limit string
+		total                int
+		visible, want        []int64
+		queries              int
+	}{
+		{"within_one_batch", crewAccountA, "1", batch, []int64{batch - 1, batch}, []int64{batch - 1}, 1},
+		{"hidden_batch", crewAccountA, "1", batch + 2, []int64{batch + 1, batch + 2}, []int64{batch + 1}, 2},
+		{"multiple_hidden_batches", crewAccountA, "1", 2*batch + 1, []int64{2*batch + 1}, []int64{2*batch + 1}, 3},
+		{"cap", crewAccountA, "2", 4, []int64{2, 3, 4}, []int64{2, 3}, 1},
+		{"one_from_second_batch", crewAccountA, "2", batch + 2, []int64{2, batch + 1, batch + 2}, []int64{2, batch + 1}, 2},
+		{"all_hidden", crewAccountA, "2", batch + 1, nil, nil, 2},
+		{"partial_final", crewAccountA, "2", batch + 1, []int64{batch + 1}, []int64{batch + 1}, 2},
+		{"unlimited", crewAccountA, "", batch + 1, []int64{1, batch + 1}, []int64{1, batch + 1}, 1},
+		{"unbound", "", "1", batch + 1, nil, []int64{1}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCrewPG(t)
+			probe := f.recipientRows(t, tc.total, tc.visible, tc.queries)
+			q := "recipient_role=captain&state=open"
+			if tc.limit != "" {
+				q += "&limit=" + tc.limit
+			}
+			f.requireList(t, asIdentity(crewBearer(tc.account, "read:audit")), q, tc.want...)
+			if probe.calls != tc.queries {
+				t.Fatalf("queries = %d, want %d", probe.calls, tc.queries)
+			}
+		})
+	}
+}
+
+func TestCrewMessageAPI_RecipientPageError(t *testing.T) {
+	f := newCrewPG(t)
+	probe := f.recipientRows(t, crewMessageListLimitMax, []int64{1}, 1)
+	w := crewCall(t, f.srv.handleListCrewMessages, http.MethodGet, "/v0/crew-messages?recipient_role=captain&limit=2", "", "", asIdentity(crewBearer(crewAccountA, "read:audit")))
+	if probe.calls != 2 || strings.Contains(w.Body.String(), `"items"`) {
+		t.Errorf("queries = %d, response = %s, want second-page failure without items", probe.calls, w.Body)
+	}
+	requireCrewRefusal(t, w, http.StatusInternalServerError, "internal_error")
+}
+
+func TestCrewMessageAPI_WaitRechecksAccount(t *testing.T) {
+	f := newCrewPG(t)
+	f.seedAccounts(t)
+	seq := f.notice(t, crewAccountA, repoAnchor(crewRepo), "refresh-secret")
+	points := 0
+	probe := &crewQueryProbe{Pool: f.pool, before: func(ctx context.Context, sql string, _ int) error {
+		if strings.Contains(sql, "WHERE sent_sequence =") {
+			points++
+			if points == 2 {
+				_, err := f.pool.Exec(ctx, `UPDATE crew_messages SET account_id=NULL WHERE sent_sequence=$1`, seq)
+				return err
+			}
+		}
+		return nil
+	}}
+	f.srv.cfg.CrewMailbox = crewmessage.NewMailbox(probe, 0)
+	reader := asIdentity(crewBearer(crewAccountA, "read:audit"))
+	w := f.get(t, seq, "?wait=1", reader)
+	if points != 2 {
+		t.Errorf("point reads = %d, want 2", points)
+	}
+	requireCrewMissing(t, w, f.get(t, crewMissingSequence, "", reader))
+}
+
+func TestCrewMessageAPI_VisibleThreadReply(t *testing.T) {
+	f := newCrewPG(t)
+	f.seedAccounts(t)
+	anchor := repoAnchor(crewRepo)
+	root := f.notice(t, crewAccountA, anchor, "visible-root")
+	// Mailbox.Send forbids mixed threads. Change only the projected links:
+	// each earlier candidate still has a real hash and renderable document.
+	for _, account := range []string{"", crewAccountB} {
+		seq := f.notice(t, account, anchor, "hidden-reply-"+account)
+		if _, err := f.pool.Exec(t.Context(), `UPDATE crew_messages SET thread_root_sequence=$1 WHERE sent_sequence=$2`, root, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seat := crewWatchSeatPG
+	seat.AccountID = crewAccountA
+	check := func(root, want int64, readers ...crewDecorator) {
+		t.Helper()
+		for _, reader := range readers {
+			for _, q := range []string{"", "?wait=1"} {
+				w := f.get(t, root, q, reader)
+				got := decodeCrewGet(t, w)
+				if strings.Contains(w.Body.String(), "hidden-reply") {
+					t.Errorf("hidden reply rendered: %+v", got.Answer)
+				}
+				if want == 0 {
+					if got.Answered || got.Answer != nil || strings.Contains(w.Body.String(), `"answer":`) {
+						t.Fatalf("hidden replies marked answered: %+v", got.Answer)
+					}
+					continue
+				}
+				if !got.Answered || got.Answer == nil || got.Answer.SentSequence != want {
+					t.Fatalf("answer = %+v, want sequence %d", got.Answer, want)
+				}
+				requireOnlyInsideEnvelope(t, got.Answer.Rendered, "visible-reply")
+				requireNoRawOutsideRendered(t, w.Body.Bytes(), "visible-reply")
+			}
+		}
+	}
+	readers := []crewDecorator{asIdentity(crewBearer(crewAccountA, "read:audit")), asWatch(seat, "read:audit")}
+	check(root, 0, readers...)
+	acct := uuid.MustParse(crewAccountA)
+	reply, err := f.mailbox.Send(t.Context(), crewmessage.SendParams{
+		AccountID: &acct, ThreadRootSequence: &root, Actor: crewmessage.Actor{Kind: audit.ActorUser, Subject: "github:captain"},
+		RawMessage: []byte(crewDoc("notice", "captain", "captain", anchor, `{"summary":"visible-reply"}`)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(root, reply.SentSequence, readers...)
+
+	// An accountless seat cannot use the ordinary unbound operator's window.
+	emptyRoot := f.notice(t, "", anchor, "accountless-root")
+	hidden := f.notice(t, crewAccountA, anchor, "hidden-reply-owned")
+	if _, err := f.pool.Exec(t.Context(), `UPDATE crew_messages SET thread_root_sequence=$1 WHERE sent_sequence=$2`, emptyRoot, hidden); err != nil {
+		t.Fatal(err)
+	}
+	check(emptyRoot, 0, asWatch(crewWatchSeatPG, "read:audit"))
+}
+
+func TestCrewMessageAPI_EscalationAccountGate(t *testing.T) {
+	f := newCrewPG(t)
+	f.seedAccounts(t)
+	decide := func(account string, seq int64) *httptest.ResponseRecorder {
+		s := strconv.FormatInt(seq, 10)
+		return crewCall(t, f.srv.handleDecideCrewEscalation, http.MethodPost, "/v0/crew-messages/"+s+"/escalation-decision", s,
+			`{"decision":"accepted","reason":"take the default"}`, asIdentity(crewBearer(account, "write:stages")))
+	}
+	missing := decide(crewAccountA, crewMissingSequence)
+	for _, tc := range []struct {
+		owner, reader string
+		allowed       bool
+	}{
+		{"", crewAccountA, false}, {crewAccountB, crewAccountA, false}, {crewAccountA, crewAccountA, true}, {"", "", true},
+	} {
+		seq := f.send(t, escalationDoc(repoAnchor(crewRepo), "decision-"+tc.owner), asIdentity(crewBearer(tc.owner, "write:stages"))).SentSequence
+		waitDetachedPages(t, f.srv)
+		before := f.count(t, crewmessage.CategoryDisposed)
+		w := decide(tc.reader, seq)
+		state := crewRowState(t, f, seq)
+		appended := f.count(t, crewmessage.CategoryDisposed) - before
+		if !tc.allowed {
+			if state != crewmessage.StateOpen || appended != 0 {
+				t.Errorf("denied decision left state=%s, dispositions=%d", state, appended)
+			}
+			requireCrewMissing(t, w, missing)
+		} else if w.Code != http.StatusOK || state != crewmessage.StateAccepted || appended != 1 {
+			t.Fatalf("decision = %d %s, state=%s, dispositions=%d", w.Code, w.Body, state, appended)
+		}
 	}
 }

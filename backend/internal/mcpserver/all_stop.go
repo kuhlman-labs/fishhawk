@@ -184,7 +184,9 @@ Tool errors (the backend refusal verbatim, plus a remedy hint):
     account_unresolved (403)
   - all_stop_release_forbidden (403 — not the owner and no captain tier)
   - all_stop_not_found (404) / all_stop_already_released (409)
-  - repository_all_stop_unavailable (503 — nothing recorded)
+  - repository_all_stop_unavailable (503 — status: unknown whether the repo
+    is stopped; engage or release: not confirmed, so read status and repeat
+    the act if needed)
   - the watch's own (each with one watch_action_refused row, nothing
     recorded): watch_verb_unavailable / watch_grant_not_held /
     watch_repository_mismatch / watch_all_stop_not_owned (403),
@@ -339,7 +341,7 @@ func (r *runResolver) allStop(ctx context.Context, _ *mcp.CallToolRequest, in Al
 	case allStopActionStatus:
 		res, err := r.api.GetAllStop(ctx, req.repo)
 		if err != nil {
-			return nil, AllStopOutput{}, allStopToolError(err)
+			return nil, AllStopOutput{}, allStopToolError(req.action, err)
 		}
 		out.Frozen = res.Frozen
 		out.Stops = res.Stops
@@ -348,13 +350,13 @@ func (r *runResolver) allStop(ctx context.Context, _ *mcp.CallToolRequest, in Al
 	case allStopActionEngage:
 		res, err := r.api.EngageAllStop(ctx, req.repo, req.reason, req.expiresAt)
 		if err != nil {
-			return nil, AllStopOutput{}, allStopToolError(err)
+			return nil, AllStopOutput{}, allStopToolError(req.action, err)
 		}
 		applyAllStopVerbResult(&out, res)
 	case allStopActionRelease:
 		res, err := r.api.ReleaseAllStop(ctx, req.repo, req.stopID, req.acknowledgment)
 		if err != nil {
-			return nil, AllStopOutput{}, allStopToolError(err)
+			return nil, AllStopOutput{}, allStopToolError(req.action, err)
 		}
 		applyAllStopVerbResult(&out, res)
 		out.StopReason, out.Acknowledgment = res.StopReason, res.Acknowledgment
@@ -380,11 +382,11 @@ func applyAllStopVerbResult(out *AllStopOutput, res *allStopVerbResult) {
 	out.AuditSequence = res.AuditSequence
 }
 
-// allStopToolError wraps a backend refusal with its remedy hint.
-func allStopToolError(err error) error {
+// allStopToolError wraps a backend refusal of action with its remedy hint.
+func allStopToolError(action string, err error) error {
 	var ae *apiError
 	if errors.As(err, &ae) {
-		if hint := allStopRefusalHint(ae.Code); hint != "" {
+		if hint := allStopRefusalHint(ae.Code, action); hint != "" {
 			return fmt.Errorf("all stop: %w — %s", err, hint)
 		}
 	}
@@ -454,8 +456,9 @@ func allStopNextStep(out AllStopOutput) string {
 // allStopRefusalHint names the move that resolves each backend refusal, so
 // the tool error says what to do instead of only what failed. Empty for a
 // code with no specific remedy (the error passes through verbatim). Pure so
-// a table test pins it.
-func allStopRefusalHint(code string) string {
+// a table test pins it. Only repository_all_stop_unavailable depends on action:
+// a failed engage or release is unconfirmed, not known to be unrecorded (#6631).
+func allStopRefusalHint(code, action string) string {
 	switch code {
 	case "run_token_forbidden":
 		return "a run-bound agent token cannot read, engage or release a repository all stop; use the operator session's human credential"
@@ -484,7 +487,13 @@ func allStopRefusalHint(code string) string {
 	case "watch_all_stop_bound_invalid":
 		return "the server's watch all-stop expiry bound (FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY / --watch-all-stop-max-expiry) is not a positive duration, so nothing was recorded; the host operator must fix the setting"
 	case allStopUnavailableRefusalCode:
-		return "the backend could not read or write the all stop record, so nothing was recorded; retry, and if it keeps failing read the backend log"
+		switch action {
+		case allStopActionEngage:
+			return "do not assume that the repository is stopped; read it with fishhawk_all_stop action status, engage again if no stop is listed with you as its owner and with your reason; if the status cannot be read either, the stop is still unconfirmed: read the status again, and if it keeps failing read the backend log"
+		case allStopActionRelease:
+			return "do not assume that the stop is released; read it with fishhawk_all_stop action status, release again if the stop is still engaged; if the status cannot be read either, the release is still unconfirmed: read the status again, and if it keeps failing read the backend log"
+		}
+		return "the backend could not read the all stop record, so it is unknown whether the repository is stopped; retry, and if it keeps failing read the backend log; until then do not rely on a stop"
 	}
 	return ""
 }

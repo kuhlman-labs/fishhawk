@@ -4,8 +4,10 @@ Repo-level guard that keeps Go test fixtures path-independent (E83.72 / #4179).
 `TestNoRuntimeCallerFileAnchorsInTests` parses every `_test.go` file in every
 `go.work` module with `go/ast` and fails on any `runtime.Caller` call whose FILE
 result is used. It runs in-loop via `go test -race ./...` inside
-`scripts/test verify`, with no shell wiring (the `wirecontract` precedent:
-production code consumed only by its own test).
+`scripts/test verify`, with no shell wiring. Both this guard and
+[`run.TestReceiptLockDormant`](../run/receipt_lock_guard_test.go) use `Modules`
+to discover the workspace. The latter scans non-test Go files for premature
+adoption of the proposed receipt locks.
 
 ## The rule
 

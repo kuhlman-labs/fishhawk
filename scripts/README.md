@@ -3875,7 +3875,9 @@ daemon.
 
 The delimited #4875 section holds the bounded-probe rows, with PATH fully replaced so
 the real `claude` can never run, and only synthetic `.env` files under a temp
-`REPO_ROOT`. The `PURE-*` rows pin the classifier, all 24 `_select_mcp_banner`
+`REPO_ROOT`. By default a row uses a 3 second probe bound (`SRP_BOUND`), because many also
+check what the hanging stub did after it started; at 1 second a stub that started late
+failed the row (#6605). The `PURE-*` rows pin the classifier, all 24 `_select_mcp_banner`
 combinations, the banner bodies, `_normalize_shim_state` and the file-scope bounds.
 The `SRP-*` rows drive the real runner in a real `$( )`, one per failure mode:
 TERM-ignoring trees, exit 0 on TERM, launch failures, unusable `ps` tables, recycled

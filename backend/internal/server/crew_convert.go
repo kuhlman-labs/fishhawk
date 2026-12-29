@@ -194,7 +194,7 @@ func (s *Server) handleConvertCrewFindingToConcern(w http.ResponseWriter, r *htt
 		s.writeCrewMessageError(w, r, err)
 		return
 	}
-	if !crewAccountVisible(identityAccountID(ctx), row.AccountID) {
+	if !crewAccountVisible(crewReader{account: id.AccountID}, row) {
 		s.writeError(w, r, http.StatusNotFound, "crew_message_not_found",
 			"no crew message at that sequence", nil)
 		return

@@ -498,6 +498,10 @@ func TestAllStopUnavailableWriter(t *testing.T) {
 	if strings.Contains(w.Body.String(), "SECRET-dsn-detail") {
 		t.Fatalf("503 renders the read error: %s", w.Body.String())
 	}
+	// The admission points fail closed, so their text stays (#6631).
+	if !strings.Contains(w.Body.String(), "so nothing is admitted; retry, or read the stop") {
+		t.Fatalf("admission 503 = %s; want its own text", w.Body.String())
+	}
 }
 
 // --- GET /v0/runs/{id} --------------------------------------------------------

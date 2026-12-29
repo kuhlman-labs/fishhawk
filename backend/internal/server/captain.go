@@ -537,7 +537,8 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 	// Writes are NOT visibility-filtered (#2071): the repo-ACL mirror is a
 	// read filter, and the digest mark-read precedent leaves writes to scope.
 	ctx := r.Context()
-	subject := IdentityFrom(ctx).Subject
+	id := IdentityFrom(ctx)
+	subject := id.Subject
 	// The two actor booleans are COMPUTED here and REFUSED only in the
 	// captain package's guardActor — the single authoritative check.
 	params := captain.Params{
@@ -557,12 +558,17 @@ func (s *Server) handleCaptainVerb(w http.ResponseWriter, r *http.Request, verb 
 		// as brief_unavailable with a reason, never a refusal.
 		params.Brief = s.composeOfferBrief(ctx, req.Repo, subject, req.Successor)
 	}
+	accountID := id.cookieAccount
+	if accountID == nil {
+		accountID = identityAccountID(ctx)
+	}
 	applied, err := s.cfg.CaptainStore.Apply(ctx, captain.ApplyParams{
-		AccountID: identityAccountID(ctx),
-		Repo:      req.Repo,
-		Actor:     subject,
-		ActorKind: actorKindForSubject(subject),
-		Timestamp: time.Now().UTC(),
+		AccountID:         accountID,
+		VerifiedForgeUser: id.cookieForgeUser,
+		Repo:              req.Repo,
+		Actor:             subject,
+		ActorKind:         actorKindForSubject(subject),
+		Timestamp:         time.Now().UTC(),
 	}, func(st captain.State) (captain.Event, error) {
 		return verb.transition(st, params)
 	})

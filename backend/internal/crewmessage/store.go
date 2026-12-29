@@ -232,6 +232,7 @@ type ListFilter struct {
 	RecipientRole Role
 	State         State
 	Limit         int
+	AfterSequence int64 // Exclusive lower bound. Zero starts at the first message.
 }
 
 // ListByRecipient returns the rows matching f, ordered by sent sequence.
@@ -243,8 +244,9 @@ func (s *Store) ListByRecipient(ctx context.Context, f ListFilter) ([]Row, error
 	return s.list(ctx, "list by recipient", `SELECT `+rowColumns+` FROM crew_messages
 		WHERE ($1 = '' OR recipient_role = $1)
 		  AND ($2 = '' OR state = $2)
+		  AND ($4::bigint = 0 OR sent_sequence > $4)
 		ORDER BY sent_sequence
-		LIMIT $3`, string(f.RecipientRole), string(f.State), limit)
+		LIMIT $3`, string(f.RecipientRole), string(f.State), limit, f.AfterSequence)
 }
 
 // AnchorFilter names ONE anchor. The match is EXACT on all four anchor
