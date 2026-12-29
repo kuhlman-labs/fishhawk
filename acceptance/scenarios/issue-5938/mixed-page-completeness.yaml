@@ -1,0 +1,14 @@
+id: scenario:issue-5938/mixed-page-completeness
+statement: The fishhawk_captain_request list result preserves the server order, continuation, completeness notice, closed escalation count and independent truncation flag. Each escalation contains only its sequence, sender role, anchor and age.
+verify_hint: Compare the MCP items and metadata with the recorded pages, including a truncated last page with no cursor and a page with zero and false values, in the repository-local TestCaptainRequestList in backend/internal/mcpserver/captain_request_client_test.go.
+steps: ' In designated candidate f6d762056 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run ''^TestCaptainRequest(List)$'' ./internal/mcpserver. Require named checks to execute and pass.'
+assertions:
+    expected: Keep order, continuation, completeness notice, closed count and independent truncation flag. Escalations contain sequence, role, anchor and age only.
+    observed_at_record: TestCaptainRequestList passed the scripted page comparisons including final-page and zero-value cases.
+    repro_handle: ' In designated candidate f6d762056 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run ''^TestCaptainRequest(List)$'' ./internal/mcpserver. Require named checks to execute and pass.'
+origin:
+    issue: 5938
+    pr: 6670
+    run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
+    head_sha: f6d762056f724a546f124ffbb055e91891041a00
+    recorded_at: 2026-12-29T21:31:18Z

@@ -1,0 +1,14 @@
+id: scenario:issue-5938/resumable-wait
+statement: On a bounded wait that leaves a request open, fishhawk_captain_request returns a successful timeout result. Another await on that reference reports the terminal state when available.
+verify_hint: Check the returned await_status, qualified ID, state and error flag on successive MCP results in the repository-local scripted transport of TestCaptainRequestAwait in backend/internal/mcpserver/captain_request_client_test.go.
+steps: ' In designated candidate f6d762056 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run ''^TestCaptainRequest(Await)$'' ./internal/mcpserver. Require named checks to execute and pass.'
+assertions:
+    expected: Successful timeout on open reference then terminal result on resumed await.
+    observed_at_record: Scripted TestCaptainRequestAwait passed the successive response checks.
+    repro_handle: ' In designated candidate f6d762056 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run ''^TestCaptainRequest(Await)$'' ./internal/mcpserver. Require named checks to execute and pass.'
+origin:
+    issue: 5938
+    pr: 6670
+    run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
+    head_sha: f6d762056f724a546f124ffbb055e91891041a00
+    recorded_at: 2026-12-29T21:31:18Z

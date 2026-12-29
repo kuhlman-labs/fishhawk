@@ -1,0 +1,14 @@
+id: scenario:issue-5938/whole-form-elision
+statement: An oversized fishhawk_captain_request result omits text before markdown, keeps each returned form whole and provides a qualified GET pointer naming the read:audit requirement for omitted content. Even when neither form fits, a completed write retains its qualified reference and state.
+verify_hint: Inspect the MCP tool result, elisions and decoded retrieval URL for a fitting record, a markdown-only result and a reference-only result in the repository-local TestCaptainRequestBudget in backend/internal/mcpserver/captain_request_client_test.go. Compare retained strings with the bearer GET response.
+steps: Use the supplied fitting, single-form and reference-only fixtures. In designated candidate f6d762056 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(Budget)$' ./internal/mcpserver. Require named checks to execute and pass.
+assertions:
+    expected: Omit whole text before markdown. Qualified read:audit GET pointer for omissions and completed write state and reference retained.
+    observed_at_record: Budget passed floor_fit, floor_ordinary, floor_maximum, raise, withdraw, await, error and list.
+    repro_handle: Use the supplied fitting, single-form and reference-only fixtures. In designated candidate f6d762056 backend run GOPROXY=off GOFLAGS=-buildvcs=false go test -count=1 -v -run '^TestCaptainRequest(Budget)$' ./internal/mcpserver. Require named checks to execute and pass.
+origin:
+    issue: 5938
+    pr: 6670
+    run_id: 6839e59c-7aca-4fb8-a8d3-9116d248ac69
+    head_sha: f6d762056f724a546f124ffbb055e91891041a00
+    recorded_at: 2026-12-29T21:31:18Z
