@@ -529,7 +529,7 @@ type hostCapacityGoverningView struct {
 	LastHeartbeatAt          *time.Time                     `json:"last_heartbeat_at,omitempty" jsonschema:"the heartbeat row's fishhawkd receive time"`
 	DroppedDeclaration       string                         `json:"dropped_declaration,omitempty" jsonschema:"the last heartbeat's dropped declaration field"`
 	DroppedDeclarationReason string                         `json:"dropped_declaration_reason,omitempty" jsonschema:"the server's reason for the dropped declaration"`
-	HostGroups               []hostGroupGoverningView       `json:"host_groups,omitempty" jsonschema:"every other host group's governing limit (ADR-094 A6): verify (local-verify:<label>, which merge-candidate verify passes and specialist jobs hold), preview-target, then each other name in the fresh declaration or fishhawkd's default, in the server's order; at most 34 entries are kept"`
+	HostGroups               []hostGroupGoverningView       `json:"host_groups,omitempty" jsonschema:"every other host group's governing limit (ADR-094 A6): verify (local-verify:<label>, which merge-candidate verify passes and specialist jobs hold), preview-target, then each other name in the fresh or stale declaration or fishhawkd's default, in the server's order; at most 34 entries are kept"`
 	// Include unverified names for group_checks without claiming served values.
 	names []string
 }
@@ -1230,7 +1230,7 @@ also carries the served governing block, read from fishhawkd:
               partition may govern differently. governing.host_groups lists
               each verified named group {name, group, limit, source,
               ignored_declaration?} (ADR-094 A6): verify (local-verify:<label>),
-              preview-target, then each other declared or defaulted name;
+              preview-target, then each other declared (fresh or stale) or defaulted name;
               source is declaration (the dispatcher's host_group_limits, from
               FISHHAWK_HOST_GROUP_LIMITS) | fishhawkd_default
               (--default-host-group-limit) | default (the built-in 1). warning

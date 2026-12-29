@@ -8624,9 +8624,10 @@ components:
             one `kind: host_group` entry per host group sized by ADR-094
             Amendment A6: `verify` (`local-verify:<host>`) and
             `preview-target` (`host:<host>:preview-target`) always, then every
-            other name in the fresh declaration or fishhawkd's
-            `--default-host-group-limit`, sorted. A single `kind: implement`
-            entry follows when `implement_ceiling_configured` is true. Consumers
+            other name in the fresh or stale declaration or fishhawkd's
+            `--default-host-group-limit`, sorted. Stale values never govern.
+            A single `kind: implement` entry follows when
+            `implement_ceiling_configured` is true. Consumers
             find an entry by `kind` and ignore unknown kinds.
           items: { $ref: '#/components/schemas/HostGoverningGroup' }
         host_implement_limit:
@@ -25826,9 +25827,9 @@ paths:
 
         `groups` is extensible: this release returns one `kind: capacity`
         entry, then one `kind: host_group` entry each for `verify` and
-        `preview-target` and for every other name in the fresh declaration
-        or the fishhawkd default, sorted. A final `kind: implement` entry
-        appears exactly when `implement_ceiling_configured` is true.
+        `preview-target` and for every other name in the fresh or stale
+        declaration or the fishhawkd default, sorted. A final `kind: implement`
+        entry appears exactly when `implement_ceiling_configured` is true.
         Entries report ignored declarations alongside their fallbacks. Consumers
         find entries by `kind` and ignore unknown kinds.
 

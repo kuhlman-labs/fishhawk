@@ -127,7 +127,10 @@ func (g *hostGoverningLimits) implementCeiling() *doctorImplementCeiling {
 			return nil
 		}
 		out := &doctorImplementCeiling{Group: hostdispatcher.BoundText(key)}
-		if g.Heartbeat == "stale" && g.IgnoredImplementLimit > 0 && g.IgnoredImplementLimit <= maxHostCapacity {
+		// A fresh drop clears the whole declaration, including implement.
+		if g.Heartbeat == "fresh" && hostdispatcher.ValidDroppedDeclaration(g.DroppedDeclaration) {
+			out.IgnoredDeclaration = &concurrencyIgnoredDeclaration{Reason: "dropped"}
+		} else if g.Heartbeat == "stale" && g.IgnoredImplementLimit > 0 && g.IgnoredImplementLimit <= maxHostCapacity {
 			out.IgnoredDeclaration = &concurrencyIgnoredDeclaration{Reason: "stale", Limit: g.IgnoredImplementLimit}
 		}
 		return out

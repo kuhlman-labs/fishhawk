@@ -167,7 +167,7 @@ func wantHostGroups(t *testing.T, body hostGoverningLimitsResponse, want ...host
 	t.Helper()
 	got := hostGroupsOf(body)
 	if len(got) != len(want) {
-		t.Fatalf("host groups = %+v, want %+v", got, want)
+		t.Fatalf("host groups = %+v, want %+v. If the name set changes, update docs/api/v0.openapi.yaml, docs/api/v0.md and backend/internal/mcpserver/{onboard.go,README.md}", got, want)
 	}
 	for i := range want {
 		want[i].Kind = hostGoverningGroupKindHostGroup
@@ -561,8 +561,8 @@ func TestGetHostCapacity_HostGroupsFishhawkdDefault(t *testing.T) {
 // TestGetHostCapacity_HostGroupsDeclaration: a fresh declaration is rung
 // (a), source declaration with the declaring token; names from the
 // declaration and the default are merged and sorted after verify and
-// preview-target. The same row read stale, or by another account, falls
-// back to the default and drops the declared-only name.
+// preview-target. A stale row still contributes names and ignored values
+// for its own account only.
 func TestGetHostCapacity_HostGroupsDeclaration(t *testing.T) {
 	f := newHCR(t, 0, dispatcherheartbeat.NewMemoryRepository())
 	f.srv.cfg.DefaultHostGroupLimits = map[string]int{"verify": 2, "alpha": 3}
@@ -583,16 +583,22 @@ func TestGetHostCapacity_HostGroupsDeclaration(t *testing.T) {
 		{Name: "preview-target", Group: "host:h1:preview-target", Limit: 1, Source: hostCapacitySourceDefault},
 		{Name: "alpha", Group: "host:h1:alpha", Limit: 3, Source: hostCapacitySourceFishhawkdDefault},
 	}
-	body, _ = f.read(readIdentityIn(uuid.NewString()), "h1")
+	other := readIdentityIn(uuid.NewString())
+	body, _ = f.read(other, "h1")
 	wantHostGroups(t, body, append([]hostGoverningGroup(nil), fallback...)...)
 	f.now = hcdT0.Add(2 * time.Minute)
+	body, _ = f.read(other, "h1")
+	wantHostGroups(t, body, append([]hostGoverningGroup(nil), fallback...)...)
 	body, _ = f.read(readIdentityIn(acct), "h1")
 	if body.Heartbeat != hostGoverningHeartbeatStale {
 		t.Fatalf("heartbeat = %q, want stale", body.Heartbeat)
 	}
 	fallback[0].IgnoredDeclaration = &concurrencyIgnoredDeclaration{Reason: "stale", Limit: 4}
 	fallback[1].IgnoredDeclaration = &concurrencyIgnoredDeclaration{Reason: "stale", Limit: 2}
-	wantHostGroups(t, body, append([]hostGoverningGroup(nil), fallback...)...)
+	wantHostGroups(t, body, append(fallback, hostGoverningGroup{
+		Name: "zeta", Group: "host:h1:zeta", Limit: 1, Source: hostCapacitySourceDefault,
+		IgnoredDeclaration: &concurrencyIgnoredDeclaration{Reason: "stale", Limit: 5},
+	})...)
 }
 
 // TestGetHostCapacity_DroppedHostGroupLimits (approval condition F3): each
@@ -732,6 +738,7 @@ func TestGetHostCapacity_ImplementCeiling(t *testing.T) {
 		{"stale uncapped", 0, 6, 4, 2 * time.Minute, "stale", 0, "", "stale", 4},
 		{"future", 2, 6, 4, -hostdispatcher.FutureSkew - time.Minute, "stale", 2, "fishhawkd_default", "stale", 4},
 		{"dropped", 2, 65, 4, 0, "fresh", 2, "fishhawkd_default", "dropped", 0},
+		{"dropped uncapped", 0, 65, 4, 0, "fresh", 0, "", "dropped", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var repo dispatcherheartbeat.Repository
@@ -757,6 +764,9 @@ func TestGetHostCapacity_ImplementCeiling(t *testing.T) {
 				t.Fatalf("lost stale capacity: %+v", body)
 			}
 			if tc.want == 0 {
+				if tc.ignored == "dropped" && body.DroppedDeclaration != "host_capacity" {
+					t.Fatalf("missing uncapped drop field: %+v", body)
+				}
 				if body.IgnoredImplementLimit != tc.previous {
 					t.Fatalf("ignored uncapped: %+v", body)
 				}

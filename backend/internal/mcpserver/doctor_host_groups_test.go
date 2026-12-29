@@ -375,6 +375,33 @@ func TestDoctor_NamedGroupEvidence(t *testing.T) {
 }
 
 func TestDoctor_IgnoredDeclaration(t *testing.T) {
+	t.Run("stale custom group", func(t *testing.T) {
+		const zeta = `{"kind":"host_group","name":"zeta","group":"host:doc-pin:zeta","limit":1,"source":"default","ignored_declaration":{"reason":"stale","limit":5}}`
+		body := strings.ReplaceAll(doctorReply, "declaration", "fishhawkd_default")
+		body = strings.Replace(body, "fresh", "stale", 1)
+		g := (groupFixture{body: strings.Replace(body, doctorAlpha, zeta, 1)}).call(t)
+		want := hostGroupGoverningView{Name: "zeta", Group: "host:doc-pin:zeta", Limit: 1, Source: "default",
+			IgnoredDeclaration: &concurrencyIgnoredDeclaration{Reason: "stale", Limit: 5}}
+		if groups := g.Governing.HostGroups; len(groups) == 0 || !reflect.DeepEqual(groups[0], want) {
+			t.Fatalf("missing stale zeta and its fallback: %+v", groups)
+		}
+		requireDoctorText(t, g.Note, "host:doc-pin:zeta at 1 (source default) (ignored stale declaration 5)")
+	})
+	t.Run("dropped uncapped", func(t *testing.T) {
+		const body = `{"host_label":"doc-pin","heartbeat":"fresh","dropped_declaration":"host_capacity","implement_ceiling_configured":false,
+			"groups":[{"kind":"capacity","group":"host:doc-pin:capacity","limit":3,"source":"default","ignored_declaration":{"reason":"dropped"}}]}`
+		g := (groupFixture{body: body}).call(t)
+		if c := g.Governing.ImplementCeiling; c == nil || c.Configured || !reflect.DeepEqual(c.IgnoredDeclaration, &concurrencyIgnoredDeclaration{Reason: "dropped"}) {
+			t.Fatalf("uncapped drop: %+v", c)
+		}
+		requireDoctorText(t, g.Note, "no host ceiling configured (declaration dropped)")
+		for _, bad := range []string{strings.Replace(body, "fresh", "stale", 1), strings.Replace(body, "host_capacity", "unknown", 1)} {
+			got := (groupFixture{body: bad}).call(t)
+			if c := got.Governing.ImplementCeiling; c == nil || c.IgnoredDeclaration != nil {
+				t.Fatalf("treated a historical or invalid drop as fresh: %+v", c)
+			}
+		}
+	})
 	for _, tc := range []struct{ name, ignored, want string }{
 		{"absent", "", ""},
 		{"stale", `,"ignored_declaration":{"reason":"stale","limit":4}`, "ignored stale declaration 4"},

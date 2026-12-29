@@ -162,16 +162,18 @@ func hostGoverningLimitsBody(host string, limits hostLimits, read hostLimitsRead
 
 // hostGroupEntries is groups[]'s kind=host_group entries (ADR-094 A6 item 5):
 // verify (local-verify:<host>) and preview-target first, then every other
-// name in the fresh declaration or the fishhawkd default, sorted. Each limit
-// and source is limits.groupLimit, the marker's own ladder; a declaration
-// entry carries the declaring heartbeat's token id. limits.declaredGroups is
-// empty unless the exact-account row is fresh (readHostLimits), so a stale,
-// absent or other-account row contributes no name and no declaration source.
+// name in the exact account's declaration or the fishhawkd default, sorted.
+// A stale row contributes names and ignored values only. groupLimit still
+// selects the governing fallback, without a declaring token.
 func hostGroupEntries(host string, limits hostLimits, read hostLimitsRead) []hostGoverningGroup {
 	names := []string{hostGroupNameVerify, concurrency.PreviewTargetGroupName}
 	seen := map[string]bool{hostGroupNameVerify: true, concurrency.PreviewTargetGroupName: true}
 	var extra []string
-	for _, m := range []map[string]int{limits.declaredGroups, limits.defaultGroups} {
+	declared := limits.declaredGroups
+	if limits.stale != nil {
+		declared = limits.stale.groups
+	}
+	for _, m := range []map[string]int{declared, limits.defaultGroups} {
 		for name := range m {
 			if !seen[name] {
 				seen[name] = true
