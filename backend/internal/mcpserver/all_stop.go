@@ -31,12 +31,9 @@ import (
 // The engage reason and the release acknowledgment are operator free text.
 // They ride only data fields; no next_step or message embeds them.
 //
-// The officer of the watch (#6185, ADR-151 D2(b)/D5) reaches this tool under
-// a watch seat holding all_stop once #6186 flips its allow-list entries live;
-// until then the tool and its three routes are PENDING (watchseat.Tools,
-// watchseat.Routes) and a watch token is refused watch_verb_unavailable. The
-// server decides every watch rule; this tool relays release_by and names the
-// watch refusals' remedies.
+// The watchseat allow-lists govern availability for the officer of the
+// watch (ADR-151 D2(b)/D5). The server decides every watch rule. This tool
+// relays release_by and names the watch refusals' remedies.
 
 // The tool's actions and its text bound (allstop.MaxTextBytes, re-checked
 // server-side).
@@ -92,7 +89,8 @@ type AllStopOutput struct {
 // #5710), beside the per-run dispatch hold.
 //
 // Auth: status needs read:runs; engage and release need write:runs on a
-// HUMAN credential. The backend refuses a run-bound token
+// human credential or a watch seat with all_stop for this repository.
+// The backend refuses a run-bound token
 // (run_token_forbidden) on all three, and every other agent subject
 // (operator-agent, first-officer seat, host dispatcher) on the mutations
 // (all_stop_agent_forbidden).
@@ -121,28 +119,38 @@ run. NOT yet bound (remaining scope): a routine-change auto_merge stage
 retries, and fishhawk runner start --fetch-prompt. This tool never touches
 the host dispatcher's pause file; the two are independent.
 
-ELIGIBILITY (each refusal is decided before anything is written):
+ELIGIBILITY:
   - status: read:runs; a run-bound token is refused (run_token_forbidden)
-  - engage and release: write:runs on a HUMAN credential. A run-bound token
-    is refused (run_token_forbidden); an operator-agent, first-officer seat or
-    host-dispatcher token is refused (all_stop_agent_forbidden); a cookie
-    session with no resolved account is refused (account_unresolved)
+  - engage and release: write:runs on a human credential or the watch seat
+    described below. A run-bound token is refused (run_token_forbidden).
+    An operator-agent, first-officer seat or host-dispatcher token is refused
+    (all_stop_agent_forbidden). A cookie session with no resolved account
+    is refused (account_unresolved).
   - engage: any human credential the route accepts may engage, on any
     repository name (ADR-151 D5; residual tracked by #5742). The stop is
     recorded in your account's partition
-  - officer of the watch: a watch seat token holding the all_stop grant.
-    PENDING: refused watch_verb_unavailable until #6186 enables it. Only the
-    seat's own repository (watch_repository_mismatch). Engage needs an
-    expires_at within the server's bound (FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY,
-    default 24h): missing is watch_all_stop_expiry_required, beyond it
-    watch_all_stop_expiry_too_far, never clamped. Release only a stop the
-    seat's current grant generation engaged (watch_all_stop_not_owned).
-    Each act notifies the operator of every run the stop binds, the reason
-    by reference; a tenanted recipient of an untenanted watch stop reads the
-    stop id, expiry and release rule from that notice and its run's all_stop
-    block, never the act's audit row
-  - release: the human who engaged the stop, from the same partition, may
-    release it. Anyone else needs captain tier in their OWN partition: the
+  - officer of the watch: status, engage and release require the all_stop
+    grant and the seat's own repository (watch_repository_mismatch). The
+    same scopes apply. Engage requires a future expires_at within
+    FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY (--watch-all-stop-max-expiry,
+    default 24h). Missing expiry is watch_all_stop_expiry_required and
+    excess is watch_all_stop_expiry_too_far, never clamped. The watch
+    pages the captain on engagement and again at expiry if still engaged.
+    Expiry never releases a stop. It still blocks admission until released.
+    Each act notifies the operators of affected nonterminal runs with the
+    reason by reference. A tenanted recipient of an untenanted watch stop
+    sees the stop ID, expiry and release rule but cannot read the referenced
+    act's audit row to get the reason.
+    The watch may release only a stop its current grant generation engaged
+    (watch_all_stop_not_owned). A configured charter lease check covers
+    this repository in the stop's account and the untenanted partition,
+    or every partition for an untenanted stop. Without a reader the check
+    is inactive. For an applicable active charter lease
+    (watch_all_stop_release_charter_lease), ask an authorized human with
+    captain tier to release the stop. If the check fails
+    (charter_lease_unverifiable), check lease status before retrying.
+  - human release: the human who engaged the stop may release it from the
+    same partition. Other humans need captain tier in their OWN partition: the
     sitting captain, or a human meeting the repository's strictest human gate
     predicate (a trivial predicate is recorded identity_verified false, and
     does not count when only a run outside your partition links you to the
@@ -150,10 +158,9 @@ ELIGIBILITY (each refusal is decided before anything is written):
     partition holds no run or campaign of the repository). The stop must bind
     your partition (else 404 all_stop_not_found). A successful release always
     shows the stop's reason and sends the engager a notice; status shows a
-    stop's reason only for a stop in your own partition. A watch-engaged
-    stop's owner is the watch seat of the engaging grant generation: that
-    seat, or a captain-tier human, releases it. status names the rule in
-    release_by
+    stop's reason only for a stop in your own partition. A captain-tier
+    human can release a watch stop even during a charter lease. See
+    release_by on status for the applicable rule.
 
 Input:
   - action (required) — status, engage or release.
@@ -174,6 +181,10 @@ fishhawk_get_run_status first. Inspect an already dispatched attempt even
 after release. Consider fishhawk_dispatch_stage only for a fresh eligible
 local park with no competing work.
 
+After a timeout or a lost connection, read the all-stop status first
+(action=status), then decide whether to repeat. The act may have committed
+even if its reply was lost.
+
 Tool errors (the backend refusal verbatim, plus a remedy hint):
   - an unknown action, a repo that is not owner/name or group/sub/project
     (no empty, '.' or '..' segment past the second), a missing or over-long
@@ -187,13 +198,14 @@ Tool errors (the backend refusal verbatim, plus a remedy hint):
   - repository_all_stop_unavailable (503 — status: unknown whether the repo
     is stopped; engage or release: not confirmed, so read status and repeat
     the act if needed)
-  - the watch's own (each with one watch_action_refused row, nothing
-    recorded): watch_verb_unavailable / watch_grant_not_held /
-    watch_repository_mismatch / watch_all_stop_not_owned (403),
+  - watch refusals (one watch_action_refused append attempt per refusal):
+    watch_grant_not_held / watch_repository_mismatch /
+    watch_all_stop_not_owned / watch_all_stop_release_charter_lease (403),
     watch_all_stop_expiry_required / watch_all_stop_expiry_too_far (400),
     watch_seat_invalid / watch_seat_retired (401),
     watch_all_stop_bound_invalid (500 — a server configuration fault),
-    watch_notice_audience_unverifiable / watch_seat_unverifiable (503)
+    watch_notice_audience_unverifiable / watch_seat_unverifiable /
+    charter_lease_unverifiable (503)
 `),
 	}, resolver.allStop)
 }
@@ -476,6 +488,14 @@ func allStopRefusalHint(code, action string) string {
 		return "the stop is already released; read what still binds with fishhawk_all_stop action status"
 	case "validation_failed":
 		return "repo must be owner/name or group/sub/project, reason and acknowledgment 1..1000 bytes after trimming, expires_at a future RFC 3339 time and stop_id a UUID"
+	case "watch_grant_not_held":
+		return "ask the captain for a watch seat with the all_stop grant"
+	case "watch_repository_mismatch":
+		return "use the exact repository bound to this watch seat"
+	case "watch_all_stop_release_charter_lease":
+		return "ask an authorized human with captain tier to release this watch stop while the charter lease is active"
+	case "charter_lease_unverifiable":
+		return "check lease status before retrying the watch release"
 	case "watch_all_stop_expiry_required":
 		return "the officer of the watch must give expires_at within the server's bound (details.max_expiry, setting FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY / --watch-all-stop-max-expiry); add one no later than details.latest_expires_at and retry"
 	case "watch_all_stop_expiry_too_far":

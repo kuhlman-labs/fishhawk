@@ -15,7 +15,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
@@ -490,9 +494,10 @@ const (
 		"strictest human gate predicate) in a partition the stop binds"
 	allStopTestRuleWatch = allStopTestRuleHuman + "; for a stop the officer of the watch engaged: " +
 		"the watch seat whose current grant generation engaged it, from the stop's own partition, " +
-		"in place of the human who engaged it"
+		"in place of the human who engaged it, but only if there is no applicable active charter lease"
 	allStopTestRuleOwnerWithheld = "the owner who engaged the stop, from the stop's own partition " +
-		"(a human, or the watch seat whose current grant generation engaged it); " +
+		"(a human, or, if there is no applicable active charter lease, " +
+		"the watch seat whose current grant generation engaged it); " +
 		"or a captain-tier human (the sitting captain, or a human meeting the repository's " +
 		"strictest human gate predicate) in a partition the stop binds"
 )
@@ -676,12 +681,32 @@ func TestAllStopRefusalHint_WatchCodes(t *testing.T) {
 			t.Errorf("allStopRefusalHint(%q) = %q, want it to contain %q", code, hint, want)
 		}
 	}
-	// Each reaches the caller through the tool error.
-	_, r := newAllStopFakeBackend(t, http.StatusBadRequest, `{"error":{"code":"watch_all_stop_expiry_too_far","message":"refused"}}`)
-	_, _, err := r.allStop(context.Background(), nil, AllStopInput{Action: "engage", Repo: "acme/widgets", Reason: "r", ExpiresAt: time.Now().Add(72 * time.Hour).UTC().Format(time.RFC3339)})
-	var ae *apiError
-	if !errors.As(err, &ae) || ae.Code != "watch_all_stop_expiry_too_far" || !strings.Contains(err.Error(), "never clamped") {
-		t.Fatalf("err = %v, want the 400 watch_all_stop_expiry_too_far with its hint", err)
+	// Use a generic response message so only the tool can supply the remedy.
+	for _, tc := range []struct {
+		status     int
+		code, hint string
+	}{
+		{400, "watch_all_stop_expiry_too_far", "never clamped"},
+		{403, "watch_grant_not_held", "all_stop grant"},
+		{403, "watch_repository_mismatch", "exact repository bound"},
+		{403, "watch_all_stop_release_charter_lease", "authorized human with captain tier"},
+		{503, "charter_lease_unverifiable", "check lease status before retrying"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			f, r := newAllStopFakeBackend(t, tc.status, `{"error":{"code":"`+tc.code+`","message":"refused"}}`)
+			in := AllStopInput{Action: "release", Repo: "acme/widgets", StopID: allStopTestStopID, Acknowledgment: "understood"}
+			if tc.status == 400 {
+				in = AllStopInput{Action: "engage", Repo: in.Repo, Reason: "r", ExpiresAt: time.Now().Add(72 * time.Hour).UTC().Format(time.RFC3339)}
+			}
+			_, _, err := r.allStop(t.Context(), nil, in)
+			var ae *apiError
+			if !errors.As(err, &ae) || ae.Code != tc.code || ae.StatusCode != tc.status || !strings.Contains(err.Error(), tc.hint) {
+				t.Fatalf("err = %v, want %d %s with %q", err, tc.status, tc.code, tc.hint)
+			}
+			if got := f.recorded(); len(got) != 1 || got[0].method != "POST" || got[0].path != "/v0/all-stop/"+in.Action {
+				t.Fatalf("unexpected requests: %+v", got)
+			}
+		})
 	}
 }
 
@@ -698,4 +723,63 @@ func TestAllStopTool_ReleaseGuidance(t *testing.T) {
 	}
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_all_stop")), " ")
 	checkDispatchText(t, desc, "LAST binding stop", "fishhawk_get_run_status", "already dispatched", "only for a fresh eligible local park")
+}
+
+// Serve a real status read to the same human credential used by the listing.
+// An untenanted watch owner's subject and reason must stay off this wire.
+type allStopListingStore struct{ server.AllStopStore }
+
+func (allStopListingStore) ReadVisible(_ context.Context, _ *uuid.UUID, repo string) (*allstop.Visible, error) {
+	return &allstop.Visible{Stops: []allstop.VisibleStop{{Stop: allstop.Stop{
+		Repo: repo, StopID: allStopTestStopID, EngagedAt: time.Now().UTC(),
+		OwnerSubject: "watch/" + repo, OwnerSeatID: "seat", OwnerSeatGeneration: 1, Reason: "private reason",
+	}, BindsAccount: true, BindsUntenanted: true}}}, nil
+}
+
+func TestAllStopTool_WatchLiveDescription(t *testing.T) {
+	token := &apitoken.Token{ID: uuid.New(), AccountID: wsmAcct, Subject: "github:operator",
+		Scopes: []string{"read:runs", "write:runs"}, PlainText: wsmBearer}
+	cs := wsmSessionFor(t, server.New(server.Config{
+		APITokenRepo: &stubMCPAPITokens{tok: token}, AllStopStore: allStopListingStore{},
+	}).Handler())
+	const name = "fishhawk_all_stop"
+	var desc string
+	for tool, err := range cs.Tools(t.Context(), nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tool.Name == name {
+			desc = strings.Join(strings.Fields(tool.Description), " ")
+			break
+		}
+	}
+	if desc == "" || strings.Contains(strings.ToLower(desc), "pending") || strings.Contains(desc, "watch_verb_unavailable") {
+		t.Fatalf("missing or pending %s description: %s", name, desc)
+	}
+	for _, phrase := range []string{
+		"status: read:runs", "engage and release: write:runs", "status, engage and release require the all_stop grant",
+		"seat's own repository", "current grant generation", "future expires_at within",
+		"FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY", "--watch-all-stop-max-expiry", "default 24h",
+		"watch_all_stop_expiry_required", "watch_all_stop_expiry_too_far", "never clamped",
+		"pages the captain on engagement", "again at expiry if still engaged", "Expiry never releases", "still blocks admission",
+		"applicable active charter lease", "Without a reader the check is inactive", "watch_all_stop_release_charter_lease",
+		"authorized human with captain tier", "charter_lease_unverifiable", "check lease status before retrying",
+		"reason by reference", "tenanted recipient of an untenanted watch stop", "cannot read the referenced act's audit row",
+		"timeout or a lost connection", "read the all-stop status first", "decide whether to repeat",
+	} {
+		if !strings.Contains(desc, phrase) {
+			t.Errorf("%s description missing %q (check all_stop.go, MCP README and all-stop API guidance)", name, phrase)
+		}
+	}
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{"action": "status", "repo": wsmRepo}})
+	if err != nil || res.IsError {
+		t.Fatalf("authorized status: %v %+v", err, res)
+	}
+	raw, err := json.Marshal(res.StructuredContent)
+	var out AllStopOutput
+	if err != nil || json.Unmarshal(raw, &out) != nil || !out.Frozen || len(out.Stops) != 1 ||
+		out.Stops[0].StopID != allStopTestStopID || out.ReleaseBy == nil || out.ReleaseBy.Rule != allStopTestRuleOwnerWithheld ||
+		len(out.ReleaseBy.OwnerSubjects) != 0 || strings.Contains(string(raw), "watch/"+wsmRepo) || strings.Contains(string(raw), "private reason") {
+		t.Fatalf("expected conditional guidance without owner or reason: %s", raw)
+	}
 }
