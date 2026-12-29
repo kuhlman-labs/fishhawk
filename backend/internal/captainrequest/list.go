@@ -11,10 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// This file holds the listing (ADR-159 D5 "GET /v0/captain-requests: list.
-// Filters: state (default open), kind, repository and raiser. Pagination is
-// bounded.") and the D5 total order restricted to requests. README.md
-// § Listing is the contract.
+// Listing and mixed order follow ADR-159 D5. See README.md § Listing.
 
 // The two list state words that are not a State. Any State selects exactly
 // that state.
@@ -25,9 +22,7 @@ const (
 	ListStateAll = "all"
 )
 
-// ListSource is the D5 "source kind" every listed request carries. The order
-// key is total over requests and crew-escalation references; #5937 merges
-// escalation references under their own source kind.
+// ListSource is the D5 source kind of a captain request.
 const ListSource = "captain_request"
 
 // errListNoVisibility is a List call with no Visible function. Listing never
@@ -55,10 +50,18 @@ type ListParams struct {
 	Visible func(ctx context.Context, repository string) (bool, error)
 }
 
-// Listed is one listed request: the CHAIN fold's request plus the two
-// display values the listing derives.
+// ListResult carries the observation instant and pre-page metadata.
+type ListResult struct {
+	Items                 []Listed
+	AsOf                  time.Time
+	ClosedEscalationCount int
+	EscalationsTruncated  bool
+}
+
+// Listed has exactly one of Request and Escalation set.
 type Listed struct {
-	Request *Request
+	Request    *Request
+	Escalation *Escalation
 	// OpenBlocks counts the run, campaign and request blocks in a known
 	// non-terminal state (D5 Order, key 1).
 	OpenBlocks int
@@ -66,8 +69,20 @@ type Listed struct {
 	Stale bool
 }
 
-// Source returns the D5 source kind, ListSource.
-func (Listed) Source() string { return ListSource }
+// Source returns the D5 source kind.
+func (l Listed) Source() string {
+	if l.Escalation != nil {
+		return "crew_escalation"
+	}
+	return ListSource
+}
+
+func (l Listed) timestamp() time.Time {
+	if l.Escalation != nil {
+		return l.Escalation.SentAt
+	}
+	return l.Request.RaisedAt
+}
 
 // listStateMatches reports whether a folded state passes the list's state
 // word. The word was validated by List.
@@ -87,9 +102,9 @@ func validListState(word string) bool {
 	return word == ListStateClosed || word == ListStateAll || State(word).Valid()
 }
 
-// List returns the requests matching p, in raised-sequence order; SortListed
-// applies the D5 order. It runs in ONE read-only transaction scoped to
-// p.Account and writes nothing.
+// List returns matching requests in raised-sequence order followed by
+// visible escalation references. It uses one read-only transaction scoped
+// to p.Account. SortListed applies the D5 order.
 //
 //  1. Candidates come from the projection (Store.List) with the account,
 //     repository, kind and raiser filters and NO state filter and no limit:
@@ -101,20 +116,20 @@ func validListState(word string) bool {
 //  3. Each visible repository's chain is folded. A candidate takes its FOLDED
 //     request, is re-checked against the raiser filter and the state filter
 //     on the folded state, and is dropped when the fold has no such request.
-//  4. More than Limits.ListScanMax matching items is ErrListTooBroad.
-//  5. OpenBlocks and Stale are derived per item.
-func (d *Desk) List(ctx context.Context, p ListParams) ([]Listed, error) {
+//  4. More than Limits.ListScanMax matching requests is ErrListTooBroad.
+//  5. References share visibility decisions and have their own ranked limit.
+func (d *Desk) List(ctx context.Context, p ListParams) (ListResult, error) {
 	if p.Visible == nil {
-		return nil, errListNoVisibility
+		return ListResult{}, errListNoVisibility
 	}
 	if p.State == "" {
 		p.State = string(StateOpen)
 	}
 	if !validListState(p.State) {
-		return nil, &FieldError{Field: "state", Rule: RuleUnknown}
+		return ListResult{}, &FieldError{Field: "state", Rule: RuleUnknown}
 	}
 	if p.Kind != "" && !p.Kind.Valid() {
-		return nil, &FieldError{Field: "kind", Rule: RuleUnknown}
+		return ListResult{}, &FieldError{Field: "kind", Rule: RuleUnknown}
 	}
 	now := p.Now
 	if now.IsZero() {
@@ -125,7 +140,18 @@ func (d *Desk) List(ctx context.Context, p ListParams) ([]Listed, error) {
 		scanMax = DefaultLimits().ListScanMax
 	}
 
-	var out []Listed
+	visibleToCaller := p.Visible
+	decisions := make(map[string]bool)
+	p.Visible = func(ctx context.Context, repo string) (bool, error) {
+		if allowed, known := decisions[repo]; known {
+			return allowed, nil
+		}
+		allowed, err := visibleToCaller(ctx, repo)
+		decisions[repo] = allowed
+		return allowed, err
+	}
+
+	out := ListResult{AsOf: now}
 	err := d.withTenantReadOnly(ctx, p.Account, func(tx pgx.Tx) error {
 		rows, err := NewStore(tx).List(ctx, ListFilter{
 			Account: p.Account, Repository: p.Repository, Kind: p.Kind, RaisedBy: p.RaisedBy,
@@ -134,24 +160,21 @@ func (d *Desk) List(ctx context.Context, p ListParams) ([]Listed, error) {
 			return err
 		}
 
-		// Visibility, once per distinct repository, before any count.
-		var repos []string
+		var visible []string
 		byRepo := map[string][]Row{}
 		for _, row := range rows {
-			if _, seen := byRepo[row.Repository]; !seen {
-				repos = append(repos, row.Repository)
-			}
-			byRepo[row.Repository] = append(byRepo[row.Repository], row)
-		}
-		var visible []string
-		for _, repo := range repos {
+			repo := row.Repository
 			ok, err := p.Visible(ctx, repo)
 			if err != nil {
 				return fmt.Errorf("captainrequest: list: repository visibility: %w", err)
 			}
-			if ok {
+			if !ok {
+				continue
+			}
+			if _, seen := byRepo[repo]; !seen {
 				visible = append(visible, repo)
 			}
+			byRepo[repo] = append(byRepo[repo], row)
 		}
 
 		type pending struct {
@@ -181,18 +204,39 @@ func (d *Desk) List(ctx context.Context, p ListParams) ([]Listed, error) {
 		}
 		sort.SliceStable(matched, func(i, j int) bool { return matched[i].req.RaisedSequence < matched[j].req.RaisedSequence })
 
-		out = make([]Listed, 0, len(matched))
+		out.Items = make([]Listed, 0, len(matched))
 		for _, m := range matched {
 			n, err := openBlocks(ctx, tx, m.req, m.folded)
 			if err != nil {
 				return err
 			}
-			out = append(out, Listed{Request: m.req, OpenBlocks: n, Stale: m.req.Stale(now, d.limits.StaleAge)})
+			out.Items = append(out.Items, Listed{Request: m.req, OpenBlocks: n, Stale: m.req.Stale(now, d.limits.StaleAge)})
 		}
+
+		crew, err := readEscalations(ctx, tx, p, now, d.limits.StaleAge)
+		if err != nil {
+			return err
+		}
+		out.ClosedEscalationCount = crew.ClosedEscalationCount
+		refs := make([]Listed, len(crew.Items))
+		for i := range crew.Items {
+			e := &crew.Items[i]
+			refs[i] = Listed{Escalation: e, OpenBlocks: e.OpenBlocks}
+		}
+		limit := d.limits.EscalationListMax
+		if limit <= 0 {
+			limit = DefaultLimits().EscalationListMax
+		}
+		if len(refs) > limit {
+			SortListed(refs)
+			refs = refs[:limit]
+			out.EscalationsTruncated = true
+		}
+		out.Items = append(out.Items, refs...)
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return ListResult{}, err
 	}
 	return out, nil
 }
@@ -269,11 +313,8 @@ func blockStateOpen(ctx context.Context, q queryer, sql, kind string, terminal f
 	return !done, nil
 }
 
-// SortListed orders items by the D5 total key restricted to requests: open
-// blocks descending, then raise time ascending (oldest first), then source
-// kind, then the ID (kind word, then number) ascending. The sort is stable
-// and the key is total over one account's requests, because an ID is unique
-// per account.
+// SortListed orders by open blocks descending, exact raise or send time,
+// source, then request kind and number or numeric crew sequence.
 func SortListed(items []Listed) {
 	sort.SliceStable(items, func(i, j int) bool { return listedLess(items[i], items[j]) })
 }
@@ -282,11 +323,14 @@ func listedLess(a, b Listed) bool {
 	if a.OpenBlocks != b.OpenBlocks {
 		return a.OpenBlocks > b.OpenBlocks
 	}
-	if !a.Request.RaisedAt.Equal(b.Request.RaisedAt) {
-		return a.Request.RaisedAt.Before(b.Request.RaisedAt)
+	if at, bt := a.timestamp(), b.timestamp(); !at.Equal(bt) {
+		return at.Before(bt)
 	}
 	if a.Source() != b.Source() {
 		return a.Source() < b.Source()
+	}
+	if a.Escalation != nil {
+		return a.Escalation.SentSequence < b.Escalation.SentSequence
 	}
 	ak, bk := a.Request.Raised.Kind.Word(), b.Request.Raised.Kind.Word()
 	if ak != bk {

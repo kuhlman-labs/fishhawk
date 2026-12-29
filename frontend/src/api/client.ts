@@ -244,10 +244,27 @@ async function exportFetch(path: string, selection: ExportSelection, accept: str
   return res;
 }
 
+/** Recognize only session requests that can be linked from the mixed list. */
+export function isCaptainRequest(item: unknown): item is CaptainRequest {
+  if (typeof item !== 'object' || item === null || 'request' in item || 'sent_sequence' in item)
+    return false;
+  const { kind, id, repository, reference } = item as Partial<CaptainRequest>;
+  return (
+    (kind === 'decision' || kind === 'action') &&
+    [id, repository, reference].every((part) => typeof part === 'string' && part.trim() !== '')
+  );
+}
+
 export const api = {
-  /** Open requests, most blocking first. */
-  listCaptainRequests(params?: { limit?: number }): Promise<CaptainRequestList> {
-    return request(`/v0/captain-requests${params?.limit ? `?limit=${params.limit}` : ''}`);
+  /** Open requests and escalation references in blocking order. Skip unknown variants. */
+  listCaptainRequests(
+    params?: { limit?: number; cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<CaptainRequestList> {
+    const query = new URLSearchParams();
+    if (params?.limit) query.set('limit', String(params.limit));
+    if (params?.cursor) query.set('cursor', params.cursor);
+    return request(`/v0/captain-requests${query.size ? `?${query}` : ''}`, { signal });
   },
 
   getCaptainRequest(repository: string, id: string): Promise<CaptainRequest> {

@@ -360,9 +360,8 @@ func captainRequestSession(id Identity) bool {
 // captainRequestBody is the D6 choke point for one request: a session
 // credential gets captainRequestResponse, every other credential the View
 // form.
-func (s *Server) captainRequestBody(id Identity, req *captainrequest.Request, echo captainRequestEcho) any {
+func (s *Server) captainRequestBody(id Identity, req *captainrequest.Request, echo captainRequestEcho, now time.Time) any {
 	limits := s.cfg.CaptainRequestDesk.Limits()
-	now := time.Now()
 	if !captainRequestSession(id) {
 		out := captainRequestAgentResponse{
 			Request:    captainrequest.View(req, echo.Expanded, now, limits),
@@ -403,25 +402,52 @@ func (s *Server) captainRequestBody(id Identity, req *captainrequest.Request, ec
 
 // writeCaptainRequest writes one request through the D6 choke point.
 func (s *Server) writeCaptainRequest(w http.ResponseWriter, r *http.Request, status int, req *captainrequest.Request, echo captainRequestEcho) {
-	s.writeJSON(w, r, status, s.captainRequestBody(IdentityFrom(r.Context()), req, echo))
+	s.writeJSON(w, r, status, s.captainRequestBody(IdentityFrom(r.Context()), req, echo, time.Now()))
 }
 
-// captainRequestListResponse is the list body; each item went through the
-// choke point in its block (collapsed View) form.
+const escalationCompletenessNotice = "Escalations with decision_record_id, issue_ref outside owner/name#<n>, or run_id without a resolvable repository are omitted."
+
 type captainRequestListResponse struct {
-	Items      []any  `json:"items"`
-	NextCursor string `json:"next_cursor,omitempty"`
+	Items                        []any  `json:"items"`
+	NextCursor                   string `json:"next_cursor,omitempty"`
+	ClosedEscalationCount        int    `json:"closed_escalation_count"`
+	EscalationsTruncated         bool   `json:"escalations_truncated"`
+	EscalationCompletenessNotice string `json:"escalation_completeness_notice"`
 }
 
-// writeCaptainRequestList writes a list page through the D6 choke point.
-func (s *Server) writeCaptainRequestList(w http.ResponseWriter, r *http.Request, page []captainrequest.Listed, next string) {
+// Keep the response allowlist independent of mailbox and sort fields.
+type escalationAnchor struct {
+	RunID      string `json:"run_id,omitempty"`
+	Repository string `json:"repository,omitempty"`
+	IssueRef   string `json:"issue_ref,omitempty"`
+}
+
+type escalationReference struct {
+	SentSequence int64            `json:"sent_sequence"`
+	SenderRole   string           `json:"sender_role"`
+	Anchor       escalationAnchor `json:"anchor"`
+	AgeSeconds   int64            `json:"age_seconds"`
+}
+
+// writeCaptainRequestList uses the membership instant for both variants.
+func (s *Server) writeCaptainRequestList(w http.ResponseWriter, r *http.Request, page captainrequest.ListResult, next string) {
 	id := IdentityFrom(r.Context())
-	items := make([]any, 0, len(page))
-	for _, l := range page {
-		n := l.OpenBlocks
-		items = append(items, s.captainRequestBody(id, l.Request, captainRequestEcho{OpenBlocks: &n}))
+	items := make([]any, 0, len(page.Items))
+	for _, l := range page.Items {
+		if e := l.Escalation; e != nil {
+			items = append(items, escalationReference{
+				SentSequence: e.SentSequence, SenderRole: string(e.SenderRole),
+				Anchor:     escalationAnchor{RunID: e.Anchor.RunID, Repository: e.Anchor.Repository, IssueRef: e.Anchor.IssueRef},
+				AgeSeconds: max(0, int64(page.AsOf.Sub(e.SentAt)/time.Second)),
+			})
+			continue
+		}
+		items = append(items, s.captainRequestBody(id, l.Request, captainRequestEcho{OpenBlocks: &l.OpenBlocks}, page.AsOf))
 	}
-	s.writeJSON(w, r, http.StatusOK, captainRequestListResponse{Items: items, NextCursor: next})
+	s.writeJSON(w, r, http.StatusOK, captainRequestListResponse{
+		Items: items, NextCursor: next, ClosedEscalationCount: page.ClosedEscalationCount,
+		EscalationsTruncated: page.EscalationsTruncated, EscalationCompletenessNotice: escalationCompletenessNotice,
+	})
 }
 
 // ---- raise, list, read --------------------------------------------------
@@ -476,7 +502,7 @@ func (s *Server) handleRaiseCaptainRequest(w http.ResponseWriter, r *http.Reques
 
 // handleListCaptainRequests is GET /v0/captain-requests (ADR-159 D5):
 // tenant-scoped to the caller's account (never AnyAccount), visibility
-// applied before the Desk's ListScanMax, the D5 order, and bounded offset
+// applied before both list limits, the D5 order, and bounded offset
 // pagination. It appends nothing.
 func (s *Server) handleListCaptainRequests(w http.ResponseWriter, r *http.Request) {
 	id := IdentityFrom(r.Context())
@@ -521,7 +547,7 @@ func (s *Server) handleListCaptainRequests(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var visErr error
-	items, err := s.cfg.CaptainRequestDesk.List(r.Context(), captainrequest.ListParams{
+	result, err := s.cfg.CaptainRequestDesk.List(r.Context(), captainrequest.ListParams{
 		Account: identityAccountID(r.Context()), Repository: repo, Kind: kind,
 		RaisedBy: q.Get("raised_by"), State: state,
 		Visible: func(ctx context.Context, repository string) (bool, error) {
@@ -540,9 +566,10 @@ func (s *Server) handleListCaptainRequests(w http.ResponseWriter, r *http.Reques
 		s.writeCaptainRequestError(w, r, err)
 		return
 	}
-	captainrequest.SortListed(items)
-	page, next := pageOffset(items, offset, limit)
-	s.writeCaptainRequestList(w, r, page, next)
+	captainrequest.SortListed(result.Items)
+	var next string
+	result.Items, next = pageOffset(result.Items, offset, limit)
+	s.writeCaptainRequestList(w, r, result, next)
 }
 
 // captainRequestPollInterval is the read route's re-poll period while a wait
