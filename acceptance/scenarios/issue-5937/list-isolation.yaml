@@ -1,0 +1,13 @@
+id: scenario:issue-5937/list-isolation
+statement: GET /v0/captain-requests returns 401 authentication_required to an anonymous reader and 403 captain_request_identity_refused to a run-bound reader, with neither list items nor escalation metadata.
+verify_hint: On the localhost preview GET /v0/captain-requests and ?state=all with no cookies or Authorization header. Check HTTP 401 and error.code. For HTTP 403 use the credential-free bootstrap documented in docs/acceptance-preview.md and acceptance/scenarios/issue-5934/run-bound-refused-every-route.yaml. POST the trace-upload-target scenario to /v0/dev/fixtures, use target-run and the documented signing-key, dev/sign and mcp-token flow to obtain a disposable run-bound bearer, then repeat both reads. Check captain_request_identity_refused, refused_actor=run_token and absence of items, count, flag, notice and cursor from both refusals. Keep credentials out of evidence.
+steps: 'GET /v0/captain-requests and /v0/captain-requests?state=all without cookies or Authorization. GET /v0/dev/fixtures. POST /v0/dev/fixtures {"scenario": "trace-upload-target"}. Use runs.target-run or the sole returned run as R. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign with private_key in X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. Repeat both GETs. Compare HTTP statuses, error codes, refused_actor and complete response keys.'
+assertions:
+    expected: Anonymous 401 authentication_required and run-bound 403 captain_request_identity_refused with refused_actor run_token. Neither form exposes list or escalation metadata.
+    observed_at_record: Both anonymous reads returned 401 authentication_required. Both bearer reads returned 403 captain_request_identity_refused with details.refused_actor=run_token. All four bodies contained only the error envelope, without items, counts, flags, notice or cursor.
+origin:
+    issue: 5937
+    pr: 6653
+    run_id: 493b1382-f20b-407f-a14f-8c47c17d21e1
+    head_sha: 3d1675b89e31854982c7be59708ac89bec536de0
+    recorded_at: 2026-12-29T12:23:37Z
