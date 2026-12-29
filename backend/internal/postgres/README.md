@@ -10,6 +10,8 @@ disposable copy when one up command will cross several versions.
    and [recovery](docs/0138-run-terminal-clocks.md#waits-and-recovery)
 4. [0139 dormant receipt cutover observation](docs/0139-receipt-cutover-observation.md)
    and [recovery](docs/0139-receipt-cutover-observation.md#waits-and-recovery)
+5. [0143 dormant repository key occupancy checks](docs/0143-receipt-key-occupancy.md)
+   and [recovery](docs/0143-receipt-key-occupancy.md#waits-and-recovery)
 
 For exclusive disposable reversal, check these boundaries in reverse order.
 Identify the attempted file and direction before interpreting a dirty marker.
@@ -22,7 +24,11 @@ and [cutover recovery](docs/0139-receipt-cutover-observation.md#cutover-failure-
 After a restore without grants, cutover refuses until the 0138 and 0139
 REVOKEs again remove PUBLIC EXECUTE from both
 [private routines](../receiptcutover/README.md#later-migrations).
+Restore the two 0143 REVOKEs as well. Cutover does not check those, but the
+[occupancy checks](docs/0143-receipt-key-occupancy.md#after-a-restore) refuse to answer without them.
 Later migration authors must [test both states and review the release catalog](../receiptcutover/README.md#later-migrations).
+A changed policy, owner or row security on `runs` or `operator_action_receipts`
+also requires [replacing both 0143 functions](docs/0143-receipt-key-occupancy.md#changes-to-either-source-table).
 
 ## 0136 receipt expiry progress
 
@@ -171,7 +177,7 @@ For a longer local rollback through 0118, also follow the
 stages, check outstanding workflow specs and stop incompatible binaries.
 The specific held-stage refusal leaves dirty 117 with 118 still applied.
 Only verified 118 explains that historical force-118 advice. It supplies
-no recovery number for 0136 through 0139.
+no recovery number for 0136 or any later migration.
 
 ## 0137 operator action receipts
 
