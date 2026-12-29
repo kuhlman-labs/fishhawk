@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/account"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
@@ -610,12 +611,12 @@ func watchRegisteredWriteRoutes(t *testing.T) []string {
 // write:runs is in the watch profile, so the route fence is the only thing
 // between a watch bearer and every write:runs handler. Over the REGISTERED
 // route table (handlers.go), a seat holding every grant and the full profile
-// is admitted by the fence on exactly five write routes: POST /mcp (the
+// is admitted by the fence on exactly seven write routes: POST /mcp (the
 // transport, fenced per tool), POST /v0/crew-messages (write:messages, bound
-// by its handler) and the three write:runs watch verbs: POST
+// by its handler) and the five write:runs watch verbs: POST
 // /v0/runs/{run_id}/dispatch-hold, POST /v0/runs/{run_id}/merge-queue/promote
-// and POST /v0/stages/{stage_id}/concurrency/promote (the last bound by its
-// handler's watch arm). Every other write route is refused 403 before its
+// POST /v0/stages/{stage_id}/concurrency/promote, POST /v0/all-stop/engage
+// and POST /v0/all-stop/release (the last three handler-bound). Every other write route is refused 403 before its
 // handler with one watch_action_refused row: watch_route_forbidden, or
 // watch_verb_unavailable for a still-pending grant entry.
 func TestWatchSeat_WriteRoutesFencedExceptWatchVerbs(t *testing.T) {
@@ -657,6 +658,8 @@ func TestWatchSeat_WriteRoutesFencedExceptWatchVerbs(t *testing.T) {
 		}
 	}
 	want := map[string]bool{
+		"POST /v0/all-stop/engage":                       true,
+		"POST /v0/all-stop/release":                      true,
 		"POST /mcp":                                      true,
 		"POST /v0/crew-messages":                         true,
 		"POST /v0/runs/{run_id}/dispatch-hold":           true,
@@ -665,7 +668,7 @@ func TestWatchSeat_WriteRoutesFencedExceptWatchVerbs(t *testing.T) {
 	}
 	for route := range admitted {
 		if !want[route] {
-			t.Errorf("the fence admits %s for a watch bearer; the only write:runs routes a watch seat reaches are the dispatch hold and the two promotions", route)
+			t.Errorf("the fence admits %s for a watch bearer; the only write:runs routes a watch seat reaches are the dispatch hold, two promotions and two all-stop verbs", route)
 		}
 	}
 	for route := range want {
@@ -932,5 +935,79 @@ func TestWatchSeat_PreProfileTokenReadsButCannotSend(t *testing.T) {
 	requireWatchRefusal(t, f, 0, f.do(http.MethodPost, "/v0/crew-messages", bearer, body), http.StatusForbidden, "insufficient_scope")
 	if n := db.count(); n != 0 {
 		t.Fatalf("a send without write:messages reached the mailbox (%d DB calls)", n)
+	}
+}
+
+// A handler also checks the grant. Observe the boundary immediately after
+// bearerAuth so that second check cannot mask an open route fence.
+func TestWatchSeat_AllStopGrantAndRepository(t *testing.T) {
+	for _, tc := range []struct {
+		name, repo string
+		granted    bool
+	}{
+		{"missing_grant", watchTestRepo, false},
+		{"other_repository", "kuhlman-labs/other", true},
+		{"nested_repository", "group/sub/project", true},
+		{"own_repository", watchTestRepo, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchFixture(t)
+			var grants []string
+			if tc.granted {
+				grants = []string{watchseat.GrantAllStop}
+			}
+			bearer, seat := f.attach("", grants...)
+			// Give the seat an otherwise releasable target even at the
+			// mismatched coordinate. No missing row can explain a refusal.
+			fixture := newWatchAllStopFixture(t)
+			f.s.cfg.AllStopStore = fixture.store
+			now := time.Now().UTC()
+			exp := now.Add(time.Hour)
+			a, err := fixture.store.Apply(t.Context(), allstop.ApplyParams{Repo: tc.repo, Actor: seat.Subject(), ActorKind: audit.ActorAgent, Timestamp: now}, func(st allstop.State) (allstop.Event, error) {
+				return allstop.Engage(st, allstop.EngageInput{Repo: tc.repo, Actor: seat.Subject(), ActorKind: string(audit.ActorAgent), Agent: true,
+					Watch: &allstop.WatchOwner{SeatID: seat.ID, Generation: seat.Generation}, Reason: "seed", Now: now, ExpiresAt: &exp, WatchMaxExpiry: 24 * time.Hour})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered := 0
+			routes := f.s.routeHandler()
+			h := f.s.bearerAuth(f.tokens, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				entered++
+				routes.ServeHTTP(w, r)
+			}))
+			for i, call := range []struct{ method, path, body string }{
+				{"GET", "/v0/all-stop?repo=" + tc.repo, ""},
+				{"POST", "/v0/all-stop/engage", watchEngageBody(tc.repo, &exp)},
+				{"POST", "/v0/all-stop/release", releaseBody(tc.repo, a.Event.StopID)},
+			} {
+				req := httptest.NewRequest(call.method, call.path, strings.NewReader(call.body))
+				req.Header.Set("Authorization", "Bearer "+bearer)
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				drainWatchAllStop(f.s)
+				switch {
+				case !tc.granted:
+					row := requireWatchRefusal(t, f, i, w, 403, "watch_grant_not_held")
+					if entered != 0 || row["grant"] != "all_stop" {
+						t.Fatalf("%s handler entries=%d, refusal=%v", call.path, entered, row)
+					}
+				case tc.repo != seat.Repository:
+					requireWatchRefusal(t, f, i, w, 403, "watch_repository_mismatch")
+				default:
+					if w.Code != 200 || entered != i+1 || len(f.refusals()) != 0 {
+						t.Fatalf("%s: %d %s", call.path, w.Code, w.Body)
+					}
+				}
+			}
+			if !tc.granted || tc.repo != seat.Repository {
+				if len(fixture.store.entries) != 1 || fixture.audienceCalls != 0 || fixture.store.admissionReads != 0 {
+					t.Fatalf("refused request reached store: acts=%d scans=%d reads=%d", len(fixture.store.entries), fixture.audienceCalls, fixture.store.admissionReads)
+				}
+			} else if len(fixture.store.entries) != 3 || fixture.audienceCalls != 2 {
+				t.Fatal("granted writes did not commit")
+			}
+		})
 	}
 }

@@ -27,8 +27,10 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/mcpserver"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pushnotify"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/signing"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
@@ -38,10 +40,8 @@ import (
 // (#6185, slice 6) on REAL Postgres stores: the seat, all-stop, run, audit,
 // token, signing and crew-message stores, and the REAL Mailbox.Send (the
 // default watchCrewSend), so every recipient-visible observation is read back
-// from what a tenant can actually read. The verbs are PENDING on the watch
-// allow-list, so the acts run with the seat on the request context (the
-// handler-level behaviour #6186 enables) while every READ by a tenant goes
-// through Handler() with a real bearer token.
+// from what a tenant can actually read. The minted journeys use Handler()
+// throughout. Store and restricted-role tests can call a handler directly.
 
 const watchAllStopE2ERepo = "acme/watch-e2e"
 
@@ -71,6 +71,7 @@ func newWatchAllStopE2E(t *testing.T) *watchAllStopE2E {
 	f.runs = newAudiencePGOn(t, pool)
 	f.runs.repo = watchAllStopE2ERepo
 	f.s = New(f.config(pool))
+	t.Cleanup(func() { f.drain() })
 	return f
 }
 
@@ -86,28 +87,13 @@ func (f *watchAllStopE2E) config(pool *pgxpool.Pool) Config {
 // with the plaintext of its minted watch token.
 func (f *watchAllStopE2E) seatWithToken(repo string) (watchseat.Seat, string) {
 	f.t.Helper()
-	return f.seatWithCaptainSeq(repo, 1)
-}
-
-// seatWithLiveCaptain seats github:captain on repo first, so bearer auth's
-// seat check (the attaching captain still sits) admits the minted token.
-func (f *watchAllStopE2E) seatWithLiveCaptain(repo string) (watchseat.Seat, string) {
-	f.t.Helper()
-	cp := &captainPG{pool: f.pool, audit: audit.NewPostgresRepository(f.pool)}
-	e := cp.seedEntry(f.t, captain.CategoryAssigned, map[string]any{
-		"repo": repo, "subject": "github:captain", "identity_verified": captain.IdentityVerified("github:captain")})
-	return f.seatWithCaptainSeq(repo, e.Sequence)
-}
-
-func (f *watchAllStopE2E) seatWithCaptainSeq(repo string, captainSeq int64) (watchseat.Seat, string) {
-	f.t.Helper()
 	tok, err := f.tokens.Issue(context.Background(), watchseat.SubjectPrefix+repo, []string{"read:runs", "write:runs"})
 	if err != nil {
 		f.t.Fatalf("issue: %v", err)
 	}
 	seat, err := f.seats.Attach(context.Background(), watchseat.AttachParams{Repository: repo,
 		Grants: []string{watchseat.GrantAllStop}, TokenID: tok.ID.String(), AttachedBy: "github:captain",
-		CaptainSubject: "github:captain", CaptainSequence: captainSeq, ProofBasis: "test"})
+		CaptainSubject: "github:captain", CaptainSequence: 1, ProofBasis: "test"})
 	if err != nil {
 		f.t.Fatalf("attach: %v", err)
 	}
@@ -115,7 +101,7 @@ func (f *watchAllStopE2E) seatWithCaptainSeq(repo string, captainSeq int64) (wat
 }
 
 // act drives an all-stop verb handler on srv as the seat (seat and identity
-// on the context, because the routes are pending) and waits for the
+// on the context for isolated store tests) and waits for the
 // detached notice delivery.
 func (f *watchAllStopE2E) act(srv *Server, seat watchseat.Seat, target, body string) *httptest.ResponseRecorder {
 	f.t.Helper()
@@ -128,7 +114,7 @@ func (f *watchAllStopE2E) act(srv *Server, seat watchseat.Seat, target, body str
 	} else {
 		srv.handleAllStopRelease(w, req)
 	}
-	srv.waitWatchActNotices()
+	drainWatchAllStop(srv)
 	return w
 }
 
@@ -189,6 +175,10 @@ func (f *watchAllStopE2E) get(path, bearer string) *httptest.ResponseRecorder {
 	return f.do(http.MethodGet, path, bearer, "")
 }
 
+func (f *watchAllStopE2E) drain() {
+	drainWatchAllStop(f.s)
+}
+
 func (f *watchAllStopE2E) do(method, path, bearer, body string) *httptest.ResponseRecorder {
 	f.t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -196,6 +186,7 @@ func (f *watchAllStopE2E) do(method, path, bearer, body string) *httptest.Respon
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	w := httptest.NewRecorder()
 	f.s.Handler().ServeHTTP(w, req)
+	f.drain()
 	return w
 }
 
@@ -275,32 +266,525 @@ func TestWatchAllStopE2E_ConfiguredBoundChangesResult(t *testing.T) {
 	}
 }
 
-// TestWatchAllStopE2E_PendingRoutesRefusedThroughMintedToken: the seat's
-// minted token through bearerAuth and the watch fence reaches no all-stop
-// handler while the entries are pending: each route answers 403
-// watch_verb_unavailable with exactly one refusal row, and no all-stop row
-// is written.
-func TestWatchAllStopE2E_PendingRoutesRefusedThroughMintedToken(t *testing.T) {
+// Mint through the same captain and token endpoints as the launcher. Seed
+// a sitting captain for nested coordinates or an isolated tenant partition.
+func (f *watchAllStopE2E) mint(repo string, acct *uuid.UUID) (watchSeatAttachResponse, string) {
+	t := f.t
+	t.Helper()
+	capToken := f.bearer("github:captain", acct, "write:approvals", "write:runs", "read:runs", "read:audit")
+	if acct == nil && strings.Count(repo, "/") == 1 {
+		withRepoRule(f.s, trivialSpec)
+		cp := &captainPG{pool: f.pool}
+		cp.seedRunSpec(t, repo, trivialSpec)
+		w := f.do("POST", "/v0/captain/claim", capToken, `{"repo":"`+repo+`"}`)
+		if w.Code != 200 {
+			t.Fatalf("claim: %d %s", w.Code, w.Body)
+		}
+	} else {
+		kind, subject := audit.ActorUser, "github:captain"
+		raw, _ := json.Marshal(map[string]any{"repo": repo, "subject": subject, "identity_verified": true})
+		if _, err := audit.NewPostgresRepository(f.pool).AppendGlobalChained(t.Context(), audit.GlobalChainAppendParams{
+			Timestamp: time.Now().UTC(), Category: captain.CategoryAssigned, ActorKind: &kind, ActorSubject: &subject, Payload: raw, AccountID: acct,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f.attach(repo, capToken), capToken
+}
+
+func (f *watchAllStopE2E) attach(repo, capToken string) watchSeatAttachResponse {
+	f.t.Helper()
+	w := f.do("POST", "/v0/watch-seats", capToken, `{"repository":"`+repo+`","grant":["all_stop"]}`)
+	if w.Code != http.StatusCreated {
+		f.t.Fatalf("attach: %d %s", w.Code, w.Body)
+	}
+	var seat watchSeatAttachResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &seat); err != nil || seat.Token == "" || seat.Seat.SeatSubject != "watch/"+repo {
+		f.t.Fatalf("mint seat for %s: %v", repo, err)
+	}
+	return seat
+}
+
+func (f *watchAllStopE2E) mcpHTTP() *mcpFixture {
+	mf := newMCPFixture(f.t, func(cfg *Config) {
+		pg := f.config(f.pool)
+		pg.Addr, pg.MCPSelfURL, pg.MCPServerFactory = cfg.Addr, cfg.MCPSelfURL, cfg.MCPServerFactory
+		*cfg = pg
+	})
+	f.s = mf.server
+	return mf
+}
+
+func (f *watchAllStopE2E) push() (*gatedPushSink, *pushnotify.Dispatcher) {
+	sink := &gatedPushSink{name: "webhook"}
+	d := realPushRouter(f.t, f.s, audit.NewPostgresRepository(f.pool), sink, pushnotify.Options{})
+	f.t.Cleanup(func() {
+		f.drain()
+		if err := d.Close(context.Background()); err != nil {
+			f.t.Error(err)
+		}
+	})
+	return sink, d
+}
+
+func (f *watchAllStopE2E) verb(tok, action, body string) allStopVerbResponse {
+	f.t.Helper()
+	w := f.do("POST", "/v0/all-stop/"+action, tok, body)
+	if w.Code != 200 {
+		f.t.Fatalf("%s = %d %s", action, w.Code, w.Body)
+	}
+	var out allStopVerbResponse
+	e2eDecode(f.t, w, &out)
+	return out
+}
+
+func (f *watchAllStopE2E) status(tok, repo string) allStopStatusResponse {
+	f.t.Helper()
+	w := f.get("/v0/all-stop?repo="+url.QueryEscape(repo), tok)
+	if w.Code != 200 {
+		f.t.Fatalf("status = %d %s", w.Code, w.Body)
+	}
+	var out allStopStatusResponse
+	e2eDecode(f.t, w, &out)
+	return out
+}
+
+// Follow the actual claim -> sent -> crew row -> pager -> push claim links.
+func (f *watchAllStopE2E) assertPage(tok string, acct *uuid.UUID, eng allStopVerbResponse, kind, outcome string) int64 {
+	t := f.t
+	t.Helper()
+	key := fmt.Sprintf("all-stop:%d:%s", eng.AuditSequence, kind)
+	var seq int64
+	var raw []byte
+	err := f.pool.QueryRow(t.Context(), `SELECT crew.sequence, crew.payload->'message'
+		FROM audit_entries c JOIN audit_entries s ON (s.payload->>'claim_sequence')::bigint=c.sequence
+		JOIN audit_entries crew ON (s.payload->>'crew_sequence')::bigint=crew.sequence
+		WHERE c.category=$1 AND s.category=$1 AND crew.category=$2 AND c.payload->>'phase'='claimed'
+		AND s.payload->>'phase'='sent' AND c.payload->>'dedupe_key'=$3 AND s.payload->>'dedupe_key'=$3
+		AND c.run_id IS NULL AND s.run_id IS NULL AND crew.run_id IS NULL
+		AND c.account_id IS NOT DISTINCT FROM $4::uuid AND s.account_id IS NOT DISTINCT FROM $4::uuid
+		AND crew.account_id IS NOT DISTINCT FROM $4::uuid`, allstop.CategoryWatchPage, crewmessage.CategorySent, key, acct).Scan(&seq, &raw)
+	if err != nil {
+		t.Fatalf("%s missing durable handoff: %v", key, err)
+	}
+	msg, err := crewmessage.Parse(raw)
+	if err != nil || msg.SenderRole != "watch" || msg.RecipientRole != "captain" || msg.Type != "escalation" || msg.Anchor.Repository != eng.Repo ||
+		len(msg.Evidence) != 1 || msg.Evidence[0].Kind != "audit_entry" || msg.Evidence[0].Ref != fmt.Sprint(eng.AuditSequence) ||
+		!strings.Contains(msg.Payload.Summary, key) || !strings.Contains(msg.Payload.Summary, eng.Stop.StopID) {
+		t.Fatalf("wrong captain escalation for %s: %s (%v)", key, raw, err)
+	}
+	w := f.get(seqPath(seq), tok)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), key) {
+		t.Fatalf("captain GET %d = %d %s", seq, w.Code, w.Body)
+	}
+	pg := &escalationPagePG{watchPG: &watchPG{t: t, pool: f.pool}}
+	pages, claims := pg.pageRows(seq), pg.claimSequences(seq)
+	if len(pages) != 1 || pages[0].Repository != eng.Repo || pages[0].Outcome != outcome ||
+		(outcome == "paged" && (pages[0].CaptainSubject != "github:captain" || len(claims) != 1 || !slices.Equal(pages[0].ClaimSequences, claims))) {
+		t.Fatalf("page %d = %+v, claims %v, want %s", seq, pages, claims, outcome)
+	}
+	return seq
+}
+
+func (f *watchAllStopE2E) assertAudience(seat watchSeatView, act allStopVerbResponse, category string, exp time.Time, recipients map[uuid.UUID]string) {
+	t := f.t
+	t.Helper()
+	seq, row := f.committedRow(category)
+	runs := noticeRunsOf(row)
+	listed, _ := row["notice_runs"].([]any)
+	if len(listed) != len(recipients) || seq != act.AuditSequence || row["seat_id"] != seat.SeatID || row["seat_generation"] != float64(seat.Generation) || row["stop_id"] != act.Stop.StopID || len(runs) != len(recipients) {
+		t.Fatalf("wrong committed %s: %v", category, row)
+	}
+	rule := allStopReleaseRuleWatch
+	if category == allstop.CategoryReleased {
+		rule = watchAllStopReleasedRule
+		if row["releaser_subject"] != seat.SeatSubject || row["release_basis"] != "owner" || row["identity_verified"] != true || row["acknowledgment"] != act.Acknowledgment || row["stop_expires_at"] != exp.Format(time.RFC3339Nano) {
+			t.Fatalf("release: %v", row)
+		}
+	} else if row["owner_subject"] != seat.SeatSubject || row["expires_at"] != exp.Format(time.RFC3339Nano) {
+		t.Fatalf("engage: %v", row)
+	}
+	for rcpt, tok := range recipients {
+		if !runs[rcpt.String()] {
+			t.Fatalf("%s audience %v misses %s", category, runs, rcpt)
+		}
+		var others []uuid.UUID
+		for other := range recipients {
+			if other != rcpt {
+				others = append(others, other)
+			}
+		}
+		f.assertNoticeAs(tok, rcpt, seq, act.Stop.StopID, exp, rule, "watch hold", others...)
+	}
+}
+
+func TestWatchAllStopE2E_MintedSeatLifecycle(t *testing.T) {
 	f := newWatchAllStopE2E(t)
-	_, tok := f.seatWithLiveCaptain(watchAllStopE2ERepo)
-	calls := []struct{ method, path, body string }{
-		{http.MethodGet, "/v0/all-stop?repo=" + url.QueryEscape(watchAllStopE2ERepo), ""},
-		{http.MethodPost, "/v0/all-stop/engage", watchEngageBody(watchAllStopE2ERepo, inHours(1))},
-		{http.MethodPost, "/v0/all-stop/release", releaseBody(watchAllStopE2ERepo, uuid.NewString())},
+	const repo = watchAllStopE2ERepo
+	seat, capToken := f.mint(repo, nil)
+	sink, d := f.push()
+	a, b := f.account(), f.account()
+	ra := f.runs.createRuns(t, 1, &a, run.StateRunning)[0]
+	rb := f.runs.createRuns(t, 1, &b, run.StatePending)[0]
+	rn := f.runs.createRuns(t, 1, nil, run.StateRunning)[0]
+	f.runs.createRuns(t, 1, nil, run.StateSucceeded)
+	f.runs.createRunsIn(t, "acme/other", 1, nil, run.StateRunning)
+	recipients := map[uuid.UUID]string{ra: f.bearer("github:a", &a, "read:audit"), rb: f.bearer("github:b", &b, "read:audit"), rn: capToken}
+	now := time.Date(2040, 1, 1, 1, 0, 0, 0, time.UTC)
+	f.s.nowFunc = func() time.Time { return now }
+	exp := now.Add(time.Hour)
+	eng := f.verb(seat.Token, "engage", watchEngageBody(repo, &exp))
+	st := f.status(seat.Token, repo)
+	if !eng.Frozen || eng.Repo != repo || !eng.Stop.EngagedAt.Equal(now) || !st.Frozen || len(st.Stops) != 1 || st.Stops[0].StopID != eng.Stop.StopID ||
+		st.Stops[0].Expired || st.Stops[0].ExpiresAt == nil || !st.Stops[0].ExpiresAt.Equal(exp) || st.Stops[0].OwnerSubject != seat.Seat.SeatSubject {
+		t.Fatalf("engage=%+v status=%+v", eng, st)
 	}
-	for i, c := range calls {
-		w := f.do(c.method, c.path, tok, c.body)
-		if w.Code != http.StatusForbidden || allStopErrCode(t, w) != "watch_verb_unavailable" {
-			t.Fatalf("%s %s = %d %s; want 403 watch_verb_unavailable", c.method, c.path, w.Code, w.Body.String())
-		}
-		if n := f.count(`SELECT count(*) FROM audit_entries WHERE category = $1 AND payload->>'code' = 'watch_verb_unavailable'`,
-			auditWatchActionRefused); n != i+1 {
-			t.Fatalf("after %s %s: refusal rows = %d, want %d (one per request)", c.method, c.path, n, i+1)
+	f.assertAudience(seat.Seat, eng, allstop.CategoryEngaged, exp, recipients)
+	page := f.assertPage(capToken, nil, eng, "engage", "paged")
+	f.runs.setState(t, ra, run.StateSucceeded)
+	newRun := f.runs.createRuns(t, 1, &a, run.StateRunning)[0]
+	recipients[newRun] = recipients[ra]
+	delete(recipients, ra)
+	now = now.Add(10 * time.Minute)
+	const ack = "acknowledged after checking the queue"
+	rel := f.verb(seat.Token, "release", `{"repo":"`+repo+`","stop_id":"`+eng.Stop.StopID+`","acknowledgment":"`+ack+`"}`)
+	st = f.status(seat.Token, repo)
+	if rel.Frozen || rel.Stop.StopID != eng.Stop.StopID || rel.Stop.ExpiresAt == nil || !rel.Stop.ExpiresAt.Equal(exp) || rel.StopReason != "watch hold" ||
+		rel.Acknowledgment != ack || rel.NoticeTo != seat.Seat.SeatSubject || rel.ReleaseBasis != "owner" || rel.IdentityVerified == nil || !*rel.IdentityVerified ||
+		rel.CrossPartition == nil || *rel.CrossPartition || st.Frozen || len(st.Stops) != 0 || len(st.Notices) != 1 || !st.Notices[0].ReleasedAt.Equal(now) {
+		t.Fatalf("release=%+v status=%+v", rel, st)
+	}
+	f.assertAudience(seat.Seat, rel, allstop.CategoryReleased, exp, recipients)
+	if err := d.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ev := sink.delivered()
+	if len(ev) != 1 || pushnotify.DeliveryID(ev[0]) != "global:"+fmt.Sprint(page) || ev[0].Repo != repo || ev[0].Captain != "github:captain" ||
+		f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryWatchPage) != 2 ||
+		f.count("SELECT count(*) FROM audit_entries WHERE category=$1", crewmessage.CategorySent) != 7 {
+		t.Fatalf("want one captain engagement and six run notices, pushes=%v", ev)
+	}
+}
+
+func TestWatchAllStopE2E_MintedMCP(t *testing.T) {
+	for _, repo := range []string{watchAllStopE2ERepo, "group/sub/project"} {
+		t.Run(repo, func(t *testing.T) {
+			f := newWatchAllStopE2E(t)
+			mf := f.mcpHTTP()
+			seat, _ := f.mint(repo, nil)
+			// Both validators must allow the exact coordinate on all actions.
+			for _, transport := range []string{"http", "stdio"} {
+				t.Run(transport, func(t *testing.T) {
+					call := func(args map[string]any) mcpserver.AllStopOutput {
+						t.Helper()
+						args["repo"] = repo
+						var raw []byte
+						if transport == "http" {
+							failed, data, text := wpgToolResult(t, mf, seat.Token, callToolBody(1, "fishhawk_all_stop", args))
+							if failed {
+								t.Fatalf("tool %v: %s", args, text)
+							}
+							raw = data
+						} else {
+							raw = allStopOverMCP(t, mf.ts, seat.Token, args)
+						}
+						f.drain()
+						var out mcpserver.AllStopOutput
+						if err := json.Unmarshal(raw, &out); err != nil || out.Repo != repo || out.Action != args["action"] {
+							t.Fatalf("%v result %s: %v", args, raw, err)
+						}
+						return out
+					}
+					eng := call(map[string]any{"action": "engage", "reason": "watch hold", "expires_at": inHours(1).UTC().Format(time.RFC3339)})
+					if !eng.Frozen || eng.Stop == nil || eng.Stop.StopID == "" || eng.AuditSequence == 0 {
+						t.Fatalf("engage: %+v", eng)
+					}
+					st := call(map[string]any{"action": "status"})
+					if !st.Frozen || len(st.Stops) != 1 || st.Stops[0].StopID != eng.Stop.StopID || st.ReleaseBy == nil {
+						t.Fatalf("status: %+v", st)
+					}
+					rel := call(map[string]any{"action": "release", "stop_id": eng.Stop.StopID, "acknowledgment": "reviewed"})
+					if rel.Frozen || rel.Stop == nil || rel.Stop.StopID != eng.Stop.StopID || rel.ReleaseBasis != "owner" || rel.Acknowledgment != "reviewed" || rel.AuditSequence <= eng.AuditSequence {
+						t.Fatalf("release: %+v", rel)
+					}
+					if f.status(seat.Token, repo).Frozen {
+						t.Fatal("stop still engaged")
+					}
+				})
+			}
+			if f.count("SELECT count(*) FROM audit_entries WHERE category='watch_action_refused'") != 0 ||
+				f.count("SELECT count(*) FROM audit_entries WHERE category=$1 AND payload->>'phase'='sent'", allstop.CategoryWatchPage) != 2 {
+				t.Fatal("want two engagement pages and no refusals")
+			}
+		})
+	}
+}
+
+func TestWatchAllStopE2E_MintedLeaseRefusals(t *testing.T) {
+	f := newWatchAllStopE2E(t)
+	mf := f.mcpHTTP()
+	acct := f.account()
+	const repo = watchAllStopE2ERepo
+	f.runs.createRuns(t, 1, &acct, run.StateRunning)
+	seat, capToken := f.mint(repo, &acct)
+	eng := f.verb(seat.Token, "engage", watchEngageBody(repo, inHours(1)))
+	f.assertPage(capToken, &acct, eng, "engage", "no_channel")
+	body := releaseBody(repo, eng.Stop.StopID)
+	queue := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) { return nil, nil }}
+	f.s.cfg.MergeQueue = queue
+	for _, tc := range []struct {
+		code, hint string
+		status     int
+	}{
+		{"watch_all_stop_release_charter_lease", "ask an authorized human with captain tier", 403},
+		{"charter_lease_unverifiable", "check lease status before retrying", 503},
+	} {
+		f.s.cfg.CharterLeases = leaseReadFunc(func(context.Context, pgx.Tx, *uuid.UUID, string) (bool, error) {
+			if tc.status == 403 {
+				return true, nil
+			}
+			return false, fmt.Errorf("private-db lease-secret %s", acct)
+		})
+		for _, transport := range []string{"REST", "MCP"} {
+			before := f.lastSequence()
+			var answer string
+			if transport == "REST" {
+				w := f.do("POST", "/v0/all-stop/release", seat.Token, body)
+				if w.Code != tc.status || allStopErrCode(t, w) != tc.code {
+					t.Fatalf("release: %d %s", w.Code, w.Body)
+				}
+				answer = w.Body.String()
+			} else {
+				failed, data, text := wpgToolResult(t, mf, seat.Token, callToolBody(1, "fishhawk_all_stop", map[string]any{"action": "release", "repo": repo, "stop_id": eng.Stop.StopID, "acknowledgment": "reviewed"}))
+				if !failed || !strings.Contains(text, tc.code) || !strings.Contains(text, tc.hint) {
+					t.Fatalf("want %s with remedy: %s", tc.code, text)
+				}
+				answer = text + string(data)
+			}
+			for _, secret := range []string{acct.String(), "private-db", "lease-secret"} {
+				if strings.Contains(answer, secret) {
+					t.Fatalf("%s disclosed %s", transport, secret)
+				}
+			}
+			f.assertRefusal(before, tc.code)
+			if queue.called("ActiveBases") != 0 || !f.status(seat.Token, repo).Frozen {
+				t.Fatalf("%s refusal resumed queue or released stop", tc.code)
+			}
 		}
 	}
-	if n := f.count(`SELECT count(*) FROM audit_entries WHERE category = ANY($1)`,
-		[]string{allstop.CategoryEngaged, allstop.CategoryReleased}); n != 0 {
-		t.Fatalf("all-stop rows = %d, want 0", n)
+	f.s.cfg.CharterLeases = leaseReadFunc(func(context.Context, pgx.Tx, *uuid.UUID, string) (bool, error) { return false, nil })
+	if rel := f.verb(seat.Token, "release", body); rel.Frozen || queue.called("ActiveBases") != 1 {
+		t.Fatalf("clear lease: %+v", rel)
+	}
+	older := f.verb(seat.Token, "engage", watchEngageBody(repo, inHours(1)))
+	if w := f.do("POST", "/v0/watch-seats/retire", capToken, `{"repository":"`+repo+`","reason":"rotation"}`); w.Code != 200 {
+		t.Fatalf("retire: %d %s", w.Code, w.Body)
+	}
+	replacement := f.attach(repo, capToken)
+	before := f.lastSequence()
+	w := f.do("POST", "/v0/all-stop/release", replacement.Token, releaseBody(repo, older.Stop.StopID))
+	if replacement.Seat.Generation <= seat.Seat.Generation || w.Code != 403 || allStopErrCode(t, w) != "watch_all_stop_not_owned" || !f.status(replacement.Token, repo).Frozen {
+		t.Fatalf("replacement release = %d %s", w.Code, w.Body)
+	}
+	f.assertRefusal(before, "watch_all_stop_not_owned")
+}
+
+// Refusals may add only their own global audit row. Include the two
+// delivery protocols, crew messages, push claims and pager outcomes in the
+// comparison even if an unexpected act would otherwise be hard to see.
+func (f *watchAllStopE2E) assertRefusal(before int64, code string) {
+	f.t.Helper()
+	f.drain()
+	if f.count("SELECT count(*) FROM audit_entries WHERE sequence>$1", before) != 1 ||
+		f.count("SELECT count(*) FROM audit_entries WHERE sequence>$1 AND run_id IS NULL AND category='watch_action_refused' AND payload->>'code'=$2", before, code) != 1 {
+		f.t.Fatalf("want only one global %s refusal after %d", code, before)
+	}
+}
+
+func (f *watchAllStopE2E) lastSequence() int64 {
+	f.t.Helper()
+	var seq int64
+	if err := f.pool.QueryRow(f.t.Context(), "SELECT COALESCE(MAX(sequence),0) FROM audit_entries").Scan(&seq); err != nil {
+		f.t.Fatal(err)
+	}
+	return seq
+}
+
+func TestWatchAllStopE2E_InvalidExpiry(t *testing.T) {
+	const repo = watchAllStopE2ERepo
+	now := time.Date(2040, 1, 1, 1, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ name, value, code string }{
+		{"malformed", "not-a-timestamp", "validation_failed"},
+		{"now", now.Format(time.RFC3339), "validation_failed"},
+		{"past", now.Add(-time.Second).Format(time.RFC3339), "validation_failed"},
+		{"missing", "", "watch_all_stop_expiry_required"},
+		{"excess", now.Add(24*time.Hour + time.Second).Format(time.RFC3339), "watch_all_stop_expiry_too_far"},
+		{"valid", now.Add(time.Hour).Format(time.RFC3339), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchAllStopE2E(t)
+			seat, _ := f.mint(repo, nil)
+			sink, d := f.push()
+			rcpt := f.runs.createRuns(t, 1, nil, run.StateRunning)[0]
+			f.s.nowFunc = func() time.Time { return now }
+			body := map[string]string{"repo": repo, "reason": "valid reason"}
+			if tc.value != "" {
+				body["expires_at"] = tc.value
+			}
+			raw, _ := json.Marshal(body)
+			before := f.lastSequence()
+			w := f.do("POST", "/v0/all-stop/engage", seat.Token, string(raw))
+			f.s.newWatchPageSweep().tick(t.Context())
+			if tick := f.s.sweepWatchActNotices(t.Context(), newWatchActSweepState()); tick.ReadError {
+				t.Fatal("notice sweep read failed")
+			}
+			f.drain()
+			if err := d.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.code == "" {
+				var eng allStopVerbResponse
+				e2eDecode(t, w, &eng)
+				if w.Code != 200 || !eng.Frozen || len(sink.delivered()) != 1 || f.noticeCrewSequence(rcpt, eng.AuditSequence) == 0 {
+					t.Fatalf("control: %d %s", w.Code, w.Body)
+				}
+				return
+			}
+			if w.Code != 400 || allStopErrCode(t, w) != tc.code || len(sink.delivered()) != 0 {
+				t.Fatalf("got %d %s pushes=%d, want 400 %s and no push", w.Code, w.Body, len(sink.delivered()), tc.code)
+			}
+			if tc.code != "validation_failed" {
+				var env struct {
+					Error struct{ Details struct{ Setting string } }
+				}
+				e2eDecode(t, w, &env)
+				if env.Error.Details.Setting != "FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY (--watch-all-stop-max-expiry)" {
+					t.Fatalf("setting = %q", env.Error.Details.Setting)
+				}
+			}
+			f.assertRefusal(before, tc.code)
+		})
+	}
+}
+
+func TestWatchAllStopE2E_ExpiredStopStillBlocks(t *testing.T) {
+	f := newWatchAllStopE2E(t)
+	const repo = "x/y"
+	seat, capToken := f.mint(repo, nil)
+	now := time.Date(2040, 2, 3, 4, 0, 0, 0, time.UTC)
+	f.s.nowFunc = func() time.Time { return now }
+	exp := now.Add(time.Hour)
+	eng := f.verb(seat.Token, "engage", watchEngageBody(repo, &exp))
+	sweep := f.s.newWatchPageSweep()
+	sweep.tick(t.Context())
+	f.drain()
+	if f.count("SELECT count(*) FROM audit_entries WHERE category=$1", crewmessage.CategorySent) != 1 {
+		t.Fatal("want engagement only before expiry")
+	}
+	now = exp
+	for range 2 {
+		sweep.tick(t.Context())
+		f.drain()
+	}
+	st := f.status(seat.Token, repo)
+	if !st.Frozen || len(st.Stops) != 1 || st.Stops[0].StopID != eng.Stop.StopID || !st.Stops[0].Expired {
+		t.Fatalf("at expiry: %+v", st)
+	}
+	if f.count("SELECT count(*) FROM audit_entries WHERE category=$1", crewmessage.CategorySent) != 2 ||
+		f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryWatchPage) != 4 {
+		t.Fatal("want exactly two captain escalations and two claim/outcome pairs")
+	}
+	for _, kind := range []string{"engage", "expiry"} {
+		page := f.assertPage(capToken, nil, eng, kind, "no_channel")
+		if kind == "expiry" {
+			b := f.account()
+			f.assertPageAccounts(b, f.bearer("github:b", &b, "read:audit"), capToken, eng, page)
+		}
+	}
+
+	// Drive the same admissible host marker against the committed Postgres
+	// record both times. Only the watch release changes its admission.
+	m := newAllStopMarkerFixture(t)
+	m.s.cfg.AllStopStore = f.store
+	m.s.nowFunc = f.s.nowFunc
+	stage := m.implStage(run.StageStateAwaitingHostDispatch)
+	w := postHostDispatch(t, m.s, stage.RunID, stage.ID, withHostDispatchOperator)
+	code, details := decodeAllStopError(t, w)
+	if w.Code != 409 || code != "repository_all_stop" || !slices.Equal(allStopStopIDs(t, details), []string{eng.Stop.StopID}) || m.stageState(t, stage.ID) != run.StageStateAwaitingHostDispatch {
+		t.Fatalf("expired stop did not refuse admission: %d %s", w.Code, w.Body)
+	}
+	now = exp.Add(time.Minute)
+	rel := f.verb(seat.Token, "release", releaseBody(repo, eng.Stop.StopID))
+	if !rel.Stop.Expired || rel.Frozen || f.count("SELECT count(*) FROM audit_entries WHERE sequence=$1 AND category=$2 AND ts=$3", rel.AuditSequence, allstop.CategoryReleased, now) != 1 {
+		t.Fatalf("release at %s: %+v", now, rel)
+	}
+	w = postHostDispatch(t, m.s, stage.RunID, stage.ID, withHostDispatchOperator)
+	if w.Code != 200 || !decodeHostDispatch(t, w).Transitioned || m.stageState(t, stage.ID) != run.StageStateDispatched {
+		t.Fatalf("same marker after release = %d %s", w.Code, w.Body)
+	}
+}
+
+// #6635 applies to the actual captain escalation, including direct reads.
+// A visible same-repository message in B distinguishes omission from a
+// broken list or a caller with no read access.
+func (f *watchAllStopE2E) assertUntenantedPage(b uuid.UUID, operator string, eng allStopVerbResponse) {
+	t := f.t
+	t.Helper()
+	unbound := f.bearer("github:ops", nil, "read:audit", "read:runs")
+	seq := f.assertPage(unbound, nil, eng, "engage", "vacant")
+	pageSeq, _ := f.committedRow(allstop.CategoryWatchPage)
+	for _, q := range []string{"", "?category=repository_all_stop_watch_page"} {
+		items := readAuditItems(t, f.get("/v0/audit"+q, unbound))
+		if !slices.ContainsFunc(items, func(e auditEntryResponse) bool {
+			return e.Category == allstop.CategoryWatchPage && e.Sequence == pageSeq && e.RunID == nil
+		}) {
+			t.Fatalf("authorized %q missing page %d", q, pageSeq)
+		}
+	}
+	f.assertPageAccounts(b, operator, unbound, eng, seq)
+}
+
+func (f *watchAllStopE2E) assertPageAccounts(b uuid.UUID, operator, unbound string, eng allStopVerbResponse, seq int64) {
+	t := f.t
+	t.Helper()
+	seat, _ := f.mint(eng.Repo, &b)
+	w := f.do("POST", "/v0/crew-messages", seat.Token, escalationDoc(repoAnchor(eng.Repo), "B control"))
+	if w.Code != 201 {
+		t.Fatalf("B control: %d %s", w.Code, w.Body)
+	}
+	var control crewMessageResponse
+	e2eDecode(t, w, &control)
+	for _, reader := range []struct {
+		name, token string
+		visible     bool
+	}{
+		{"operator B", operator, false}, {"watch B", seat.Token, false}, {"unbound", unbound, true},
+	} {
+		for _, q := range []string{"repository=" + eng.Repo, "recipient_role=captain"} {
+			w := f.get("/v0/crew-messages?"+q, reader.token)
+			if reader.name == "watch B" && q == "recipient_role=captain" {
+				requireCrewRefusal(t, w, 403, "watch_repository_mismatch")
+				continue
+			}
+			var list crewMessageListResponse
+			e2eDecode(t, w, &list)
+			var got []int64
+			for _, item := range list.Items {
+				got = append(got, item.SentSequence)
+			}
+			if w.Code != 200 || !slices.Contains(got, control.SentSequence) || slices.Contains(got, seq) != reader.visible {
+				t.Fatalf("%s %s: %d sequences %v, want control %d and page %d visible=%v", reader.name, q, w.Code, got, control.SentSequence, seq, reader.visible)
+			}
+		}
+		if w := f.get(seqPath(control.SentSequence), reader.token); w.Code != 200 || !strings.Contains(w.Body.String(), "B control") {
+			t.Fatalf("%s control: %d %s", reader.name, w.Code, w.Body)
+		}
+		w := f.get(seqPath(seq), reader.token)
+		if !reader.visible {
+			requireCrewMissing(t, w, f.get(seqPath(seq+100000), reader.token))
+		} else if w.Code != 200 || !strings.Contains(w.Body.String(), eng.Stop.StopID) {
+			t.Fatalf("unbound page = %d %s", w.Code, w.Body)
+		}
 	}
 }
 
@@ -560,7 +1044,7 @@ func (f *watchAllStopE2E) readAsB(bTok, bExportTok string, runB uuid.UUID) e2eTe
 	if raw, has := runResp["all_stop"]; has {
 		_ = json.Unmarshal(raw, &out.runBlock)
 	}
-	for _, q := range []string{"", "?category=" + allstop.CategoryEngaged, "?category=" + allstop.CategoryReleased} {
+	for _, q := range []string{"", "?category=" + allstop.CategoryEngaged, "?category=" + allstop.CategoryReleased, "?category=" + allstop.CategoryWatchPage} {
 		out.globalFeeds = append(out.globalFeeds, ok(f.get("/v0/audit"+q, bTok), "GET /v0/audit"+q))
 	}
 	out.exportJSON = ok(f.get("/v0/audit/export", bExportTok), "GET /v0/audit/export")
@@ -598,11 +1082,13 @@ func (r e2eTenantReads) assertNoForeign(t *testing.T, when string, runA uuid.UUI
 }
 
 // allStopRowsIn counts the audit entries in body whose category is an
-// all-stop act: a JSON entry's "category" field anywhere in the document, or
+// all-stop act or page: a JSON entry's "category" field anywhere in the document, or
 // a CSV row's category column. A notice's act_category is not an act row.
 func allStopRowsIn(t *testing.T, name, body string) int {
 	t.Helper()
-	isAct := func(c string) bool { return c == allstop.CategoryEngaged || c == allstop.CategoryReleased }
+	isAct := func(c string) bool {
+		return c == allstop.CategoryEngaged || c == allstop.CategoryReleased || c == allstop.CategoryWatchPage
+	}
 	if strings.HasSuffix(name, ".csv") {
 		recs, err := csv.NewReader(strings.NewReader(body)).ReadAll()
 		if err != nil || len(recs) == 0 {
@@ -748,7 +1234,7 @@ func noticeDetailLine(t *testing.T, body, label string) string {
 // allStopReleaseRuleWatch for an engage, watchAllStopReleasedRule for a
 // release) and the by-reference pointer, and no foreign run id and no
 // reason.
-func (f *watchAllStopE2E) assertNoticeAs(tok string, rcpt, foreign uuid.UUID, actSeq int64, stopID string, expires time.Time, rule, reason string) {
+func (f *watchAllStopE2E) assertNoticeAs(tok string, rcpt uuid.UUID, actSeq int64, stopID string, expires time.Time, rule, reason string, foreign ...uuid.UUID) {
 	f.t.Helper()
 	crewSeq := f.noticeCrewSequence(rcpt, actSeq)
 	if crewSeq == 0 {
@@ -772,8 +1258,13 @@ func (f *watchAllStopE2E) assertNoticeAs(tok string, rcpt, foreign uuid.UUID, ac
 	if got := noticeDetailLine(f.t, body, "reason"); got != "by reference: read audit entry "+strconv.FormatInt(actSeq, 10) {
 		f.t.Errorf("run %s notice reason line = %q, want the by-reference pointer to act %d", rcpt, got, actSeq)
 	}
-	if strings.Contains(body, foreign.String()) || strings.Contains(body, reason) {
-		f.t.Errorf("run %s notice names the other account's run or the reason: %s", rcpt, body)
+	for _, other := range foreign {
+		if strings.Contains(body, other.String()) {
+			f.t.Errorf("run %s notice names %s", rcpt, other)
+		}
+	}
+	if strings.Contains(body, reason) {
+		f.t.Errorf("run %s notice copies the reason: %s", rcpt, body)
 	}
 	if f.t.Failed() {
 		f.t.FailNow()
@@ -859,6 +1350,8 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 				t.Fatalf("engaged notice_runs = %v; want both A's and B's runs", engRow["notice_runs"])
 			}
 
+			f.assertUntenantedPage(b, bTok, eng)
+
 			// During the engage: reader B, every surface.
 			during := f.readAsB(bTok, bExportTok, runB)
 			if !during.status.Frozen || len(during.status.Stops) != 1 || during.status.Stops[0].StopID != stopID ||
@@ -879,8 +1372,8 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 				t.FailNow()
 			}
 			// The real mailbox delivered the engage to BOTH recipients.
-			f.assertNoticeAs(bTok, runB, runA, engSeq, stopID, exp, allStopReleaseRuleWatch, "is wedged")
-			f.assertNoticeAs(aTok, runA, runB, engSeq, stopID, exp, allStopReleaseRuleWatch, "is wedged")
+			f.assertNoticeAs(bTok, runB, engSeq, stopID, exp, allStopReleaseRuleWatch, "is wedged", runA)
+			f.assertNoticeAs(aTok, runA, engSeq, stopID, exp, allStopReleaseRuleWatch, "is wedged", runB)
 
 			// The release.
 			if releaser == "watch" {
@@ -893,7 +1386,7 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 				if w.Code != http.StatusOK {
 					t.Fatalf("human release = %d %s", w.Code, w.Body.String())
 				}
-				f.s.waitWatchActNotices()
+				f.drain()
 			}
 			relSeq, relRow := f.committedRow(allstop.CategoryReleased)
 			if releaser == "human" && !strings.Contains(fmt.Sprint(relRow["stop_reason"]), "is wedged") {
@@ -918,8 +1411,8 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 				// The real mailbox delivered the release to BOTH recipients,
 				// with the release rule (not the engage rule) and the ORIGINAL
 				// expiry.
-				f.assertNoticeAs(bTok, runB, runA, relSeq, stopID, exp, watchAllStopReleasedRule, "is wedged")
-				f.assertNoticeAs(aTok, runA, runB, relSeq, stopID, exp, watchAllStopReleasedRule, "is wedged")
+				f.assertNoticeAs(bTok, runB, relSeq, stopID, exp, watchAllStopReleasedRule, "is wedged", runA)
+				f.assertNoticeAs(aTok, runA, relSeq, stopID, exp, watchAllStopReleasedRule, "is wedged", runB)
 			} else {
 				for _, rcpt := range []uuid.UUID{runA, runB} {
 					if seq := f.noticeCrewSequence(rcpt, relSeq); seq != 0 {
@@ -933,11 +1426,9 @@ func TestWatchAllStopE2E_UntenantedStopTenantedRecipient(t *testing.T) {
 
 // ---- release_by REST to MCP (constraint 8) ----
 
-// releaseByOverMCP reads release_by through the registered fishhawk_all_stop
-// status tool, over the SDK's in-memory transport, dialing srv with bearer.
-func releaseByOverMCP(t *testing.T, ts *httptest.Server, bearer, repo string) json.RawMessage {
+func allStopOverMCP(t *testing.T, ts *httptest.Server, bearer string, args map[string]any) json.RawMessage {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	mcpSrv := mcpserver.NewServer(mcpserver.Config{BackendURL: ts.URL, APIToken: bearer})
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 	ss, err := mcpSrv.Connect(ctx, serverTransport, nil)
@@ -950,11 +1441,19 @@ func releaseByOverMCP(t *testing.T, ts *httptest.Server, bearer, repo string) js
 		t.Fatalf("mcp client connect: %v", err)
 	}
 	defer func() { _ = cs.Close() }()
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "fishhawk_all_stop", Arguments: map[string]any{"action": "status", "repo": repo}})
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "fishhawk_all_stop", Arguments: args})
 	if err != nil || res.IsError {
-		t.Fatalf("fishhawk_all_stop status: err %v result %s", err, toolText(res))
+		t.Fatalf("fishhawk_all_stop: err %v result %s", err, toolText(res))
 	}
 	raw, _ := json.Marshal(res.StructuredContent)
+	return raw
+}
+
+// releaseByOverMCP reads release_by through the registered fishhawk_all_stop
+// status tool, over the SDK's in-memory transport, dialing srv with bearer.
+func releaseByOverMCP(t *testing.T, ts *httptest.Server, bearer, repo string) json.RawMessage {
+	t.Helper()
+	raw := allStopOverMCP(t, ts, bearer, map[string]any{"action": "status", "repo": repo})
 	var out struct {
 		ReleaseBy json.RawMessage `json:"release_by"`
 	}

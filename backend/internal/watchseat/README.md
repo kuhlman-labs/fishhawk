@@ -49,15 +49,12 @@ or operator, anchored inside the seat's repository
 before E116.4 holds a `read:runs` + `read:audit` token: it is inside the
 profile, so it still reads, but its send is `insufficient_scope` until the
 captain retires the seat and attaches again. `write:runs` (E116.5 / #5714,
-ADR-151 D2(a)) admits only `POST /v0/runs/{run_id}/dispatch-hold` under the
-`hold_dispatch` grant and the two promotion routes under `promotion` (#6019,
-D2(c)): every other `write:runs` route is off the route table and refused
-`watch_route_forbidden` before its handler
-(`TestWatchSeat_WriteRoutesFencedExceptWatchVerbs` walks the registered
-route table). The promotion verbs needed no profile change: `write:runs`
-shipped with #5714. A seat attached before E116.5 holds a token without
-`write:runs`: it still reads and sends, but its hold verb is 403
-`insufficient_scope` until the captain retires the seat and attaches again.
+ADR-151 D2(a)) admits the dispatch hold, the two promotions and all-stop
+engage and release, each under its own grant. Together with the crew send
+and `POST /mcp` these are the seven writes the fence admits
+(`TestWatchSeat_WriteRoutesFencedExceptWatchVerbs`). A seat attached before
+E116.5 can still read. For writes requiring `write:runs` the captain must
+retire and reattach the seat. Its new generation cannot release old stops.
 `ClampScopes(in)` returns `in ∩ Scopes()`. `OutsideProfile` names what a
 stored token holds beyond the profile, which the server refuses as
 over-scoped instead of clamping. Later E116 items widen the profile and flip
@@ -87,9 +84,9 @@ the mux.
 | `POST /v0/runs/{run_id}/dispatch-hold` | `hold_dispatch` | live | `run_path` |
 | `POST /v0/stages/{stage_id}/concurrency/promote` | `promotion` | live | `payload` |
 | `POST /v0/runs/{run_id}/merge-queue/promote` | `promotion` | live | `run_path` |
-| `GET /v0/all-stop` | `all_stop` | pending | `payload` |
-| `POST /v0/all-stop/engage` | `all_stop` | pending | `payload` |
-| `POST /v0/all-stop/release` | `all_stop` | pending | `payload` |
+| `GET /v0/all-stop` | `all_stop` | live | `payload` |
+| `POST /v0/all-stop/engage` | `all_stop` | live | `payload` |
+| `POST /v0/all-stop/release` | `all_stop` | live | `payload` |
 | `POST /v0/specialist-jobs` | `verification_jobs` | pending | `payload` |
 
 - **Status.** The dispatch-hold entry is live since E116.5 (#5714): its
@@ -102,15 +99,13 @@ the mux.
   seat's own transaction (one connection; it commits or rolls back with the
   seat lock) (`backend/internal/server/watch_promotion.go`); the stage route
   is `payload` bound, so that arm binds the stage's run to the seat's
-  repository (403 `watch_repository_mismatch`). `pending` entries are the
-  existing routes of grant verbs that later E116 items ship. They are refused `watch_verb_unavailable` for every
-  seat until that item flips the entry live together with its handler
-  guardrails. The three all-stop entries are pending since #6185, which
-  ships their handlers' watch arm (bounded engage, generation-bound
-  release, the decision-point notice audience:
-  `backend/internal/server/repository_all_stop_watch.go`); #6186 flips them
-  live with the charter-lease ordering, the captain page and the expiry
-  sweep.
+  repository (403 `watch_repository_mismatch`). The three all-stop routes
+  are live under `all_stop` (#6186). Status requires `read:runs` and the
+  two writes require `write:runs`. The server checks the exact `repo`,
+  including nested groups, and commits both acts under the live seat.
+  `verification_jobs` remains pending. Its route refuses a seat holding
+  the grant with `watch_verb_unavailable`. The `maintenance_window` grant
+  still requires `all_stop` and has no live window verb.
 - **Binding.** `run_path`: the `{run_id}` run must be in the seat's account
   and repository. `repository_query`: the `repository` query parameter must
   equal the seat's repository. `repository_path` (#5845): the `{owner}` and
@@ -158,7 +153,7 @@ table is a reviewed contract change: update both pins and this README.
 | `fishhawk_hold_dispatch` | `hold_dispatch` | live |
 | `fishhawk_promote_queued_stage` | `promotion` | live |
 | `fishhawk_promote_merge_queue_entry` | `promotion` | live |
-| `fishhawk_all_stop` | `all_stop` | pending |
+| `fishhawk_all_stop` | `all_stop` | live |
 
 A tool is live only if every REST route it dials is a live route entry.
 `fishhawk_list_audit` dials only `GET /v0/runs/{run_id}/audit`;
@@ -168,10 +163,17 @@ A tool is live only if every REST route it dials is a live route entry.
 dials `POST /v0/stages/{stage_id}/concurrency/promote` and, for its next
 action, `GET /v0/runs/{run_id}/stages` (#6019).
 `fishhawk_all_stop` dials only `GET /v0/all-stop`, `POST
-/v0/all-stop/engage` and `POST /v0/all-stop/release`; it is pending with
-those three routes (#6185), so `/mcp` refuses it `watch_verb_unavailable` to
-a seat holding `all_stop` (`watch_grant_not_held` without it) until #6186
-flips the tool and the routes live together.
+/v0/all-stop/engage` and `POST /v0/all-stop/release`. The tool and routes
+require `all_stop` (`watch_grant_not_held` without it). Engage requires
+a future expiry within `FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY` (default 24h).
+Expiry alerts the captain if still engaged and keeps admission blocked.
+The engagement alert is independent of the run audience. Run notices give
+the reason by reference. A tenant cannot follow that reference to an
+untenanted act or read its captain message (#6635), but sees the stop ID,
+expiry and guidance. Only the owning generation can release as watch.
+A configured applicable lease blocks watch release with 403
+`watch_all_stop_release_charter_lease`. An unverifiable check returns 503
+`charter_lease_unverifiable`. Without a reader the check is inactive.
 `fishhawk_get_watch_status` dials `GET /v0/repos/{owner}/{name}/watch-status`
 and `fishhawk_await_watch_events` dials `.../watch-events` (#5845).
 `fishhawk_send_crew_message` dials `POST /v0/crew-messages`, and
