@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -102,19 +103,80 @@ func TestWatchSeat_MCPHTTPGate(t *testing.T) {
 				c.tool, status, builds, f.mcp.calls.Load(), before, len(f.refusals()), body)
 		}
 	}
+
+	t.Run("all_stop_without_grant", func(t *testing.T) {
+		g := newWatchFixture(t)
+		tok, _ := g.attach("")
+		status, body := mcpGateResult(t, g.s, wmcpToolCall("fishhawk_all_stop", tok, `{"action":"status","repo":"`+watchTestRepo+`"}`))
+		rows := g.refusals()
+		if status != 403 || !strings.Contains(body, "watch_grant_not_held") || g.mcp.calls.Load() != 0 ||
+			len(rows) != 1 || rows[0]["grant"] != "all_stop" || rows[0]["tool"] != "fishhawk_all_stop" || rows[0]["code"] != "watch_grant_not_held" {
+			t.Fatalf("missing grant: %d %s rows=%v", status, body, rows)
+		}
+	})
+	t.Run("all_stop_authorized_listing", func(t *testing.T) {
+		pg := newWatchAllStopE2E(t)
+		mf := pg.mcpHTTP()
+		seat, _ := pg.mint(watchAllStopE2ERepo, nil)
+		// Follow the actual tools/list cursor with the same eligible caller
+		// that subsequently uses the listed tool through its REST dial-back.
+		seen := map[string]bool{}
+		listed := 0
+		for cursor := ""; ; {
+			if seen[cursor] {
+				t.Fatalf("repeated tools/list cursor %q", cursor)
+			}
+			seen[cursor] = true
+			params := map[string]any{"_meta": newProtocolMeta()}
+			if cursor != "" {
+				params["cursor"] = cursor
+			}
+			body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params})
+			code, raw := mf.postMCP(t, seat.Token, "", string(body))
+			for _, line := range strings.Split(raw, "\n") {
+				if data, ok := strings.CutPrefix(line, "data:"); ok {
+					raw = strings.TrimSpace(data)
+					break
+				}
+			}
+			var env struct {
+				Result *mcp.ListToolsResult `json:"result"`
+			}
+			if code != 200 || json.Unmarshal([]byte(raw), &env) != nil || env.Result == nil {
+				t.Fatalf("tools/list: %d %.500s", code, raw)
+			}
+			for _, tool := range env.Result.Tools {
+				if tool.Name != "fishhawk_all_stop" {
+					continue
+				}
+				listed++
+				for _, phrase := range []string{"all_stop", "watch_repository_mismatch", "FISHHAWKD_WATCH_ALL_STOP_MAX_EXPIRY", "default 24h", "generation", "engagement", "expiry", "still blocks admission", "watch_all_stop_release_charter_lease", "charter_lease_unverifiable"} {
+					if !strings.Contains(tool.Description, phrase) {
+						t.Errorf("listed fishhawk_all_stop missing %q", phrase)
+					}
+				}
+			}
+			cursor = env.Result.NextCursor
+			if cursor == "" {
+				break
+			}
+		}
+		if listed != 1 {
+			t.Fatalf("fishhawk_all_stop listed %d times, want once", listed)
+		}
+		failed, raw, detail := wpgToolResult(t, mf, seat.Token, callToolBody(1, "fishhawk_all_stop", map[string]any{"action": "status", "repo": watchAllStopE2ERepo}))
+		var got struct {
+			Action, Repo string
+			Frozen       *bool
+		}
+		if failed || json.Unmarshal(raw, &got) != nil || got.Action != "status" || got.Repo != watchAllStopE2ERepo || got.Frozen == nil || *got.Frozen {
+			t.Fatalf("listed tool unavailable: %s %s", raw, detail)
+		}
+	})
 }
 
-// TestWatchSeat_MCPPendingToolGate (#6019 C9, approval condition L1; #6185
-// C9 rework): every PENDING tool on the watch table is refused
-// watch_verb_unavailable to a seat that holds its grant, with one refusal row
-// naming the tool and grant, and before the registry is built. The real
-// pending set is exactly {fishhawk_all_stop} since #6185 (asserted, so the
-// test is updated when #6186 flips it live or another tool turns pending),
-// and the loop drives every real pending tool plus the
-// watchseat.PresentPendingToolForTest probe through the gate, so
-// authorizeWatchMCPTool's Status != StatusLive branch keeps a behavioural
-// vehicle whatever the real table holds. Counterfactual: deleting that branch
-// lets every pending tool through the gate (the registry builds): RED.
+// With no real pending tools, present one under a held grant to exercise
+// the pending refusal before the registry can be built.
 func TestWatchSeat_MCPPendingToolGate(t *testing.T) {
 	var realPending []string
 	for _, tool := range watchseat.Tools() {
@@ -122,8 +184,8 @@ func TestWatchSeat_MCPPendingToolGate(t *testing.T) {
 			realPending = append(realPending, tool.Name+"/"+tool.Grant)
 		}
 	}
-	if want := []string{"fishhawk_all_stop/" + watchseat.GrantAllStop}; !slices.Equal(realPending, want) {
-		t.Fatalf("real pending watch tools = %v, want exactly %v (#6185). When #6186 flips fishhawk_all_stop live, or another tool turns pending, update this set; the loop below covers every pending tool either way", realPending, want)
+	if len(realPending) != 0 {
+		t.Fatalf("real pending watch tools = %v, want none", realPending)
 	}
 	const probe = "fishhawk_watch_pending_probe"
 	restore, err := watchseat.PresentPendingToolForTest(probe, watchseat.GrantAllStop)
@@ -152,7 +214,7 @@ func TestWatchSeat_MCPPendingToolGate(t *testing.T) {
 			t.Fatalf("%s: a pending tool built the registry %d time(s)", tool.Name, n)
 		}
 	}
-	if want := []string{"fishhawk_all_stop", probe}; !slices.Equal(visited, want) {
+	if want := []string{probe}; !slices.Equal(visited, want) {
 		t.Fatalf("the loop visited %v, want every real pending tool and the presented probe %v", visited, want)
 	}
 }
