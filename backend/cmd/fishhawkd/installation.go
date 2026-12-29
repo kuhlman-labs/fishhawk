@@ -35,7 +35,7 @@ func runInstallation(args []string, logSink io.Writer) int {
 func runInstallationRegister(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd installation register", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	provider := fs.String("provider", "", "forge discriminator (github|gitlab) — required")
 	accountKey := fs.String("account-key", "", "account_key of the owning account (must already exist) — required")
 	installationRef := fs.String("installation-ref", "", "credential-scope ref (gitlab:<project-id> | bare github installation id) — required")
@@ -97,7 +97,7 @@ func runInstallationRegister(args []string, logSink io.Writer) int {
 func runInstallationList(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd installation list", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	provider := fs.String("provider", "", "filter by forge discriminator (github|gitlab); empty lists all")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage

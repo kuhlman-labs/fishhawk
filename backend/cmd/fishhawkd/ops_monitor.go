@@ -654,7 +654,7 @@ func runOpsProbeWith(args []string, out, logSink io.Writer, seams opsMonitorSeam
 	fs.SetOutput(logSink)
 	f := registerOpsMonitorFlags(fs)
 	fs.StringVar(&f.Deployment, "deployment", f.Deployment, "alias of --ops-monitor-deployment")
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""),
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL",
 		"postgres URL; without it the postgres, runners and amendment probes read unknown")
 	asJSON := fs.Bool("json", false, "print the results as a JSON array instead of one line per result")
 	if err := fs.Parse(args); err != nil {

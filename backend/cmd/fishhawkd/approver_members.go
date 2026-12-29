@@ -156,7 +156,7 @@ func runApproverMembersWith(args []string, out, logSink io.Writer, load approver
 	fs := flag.NewFlagSet("fishhawkd approver-members", flag.ContinueOnError)
 	fs.SetOutput(logSink)
 	specPath := fs.String("spec", "", "workflow spec file whose members-declaring approval gates to evaluate (required)")
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	window := fs.String("window", "30d", "look-back window (30d or a Go duration); mutually exclusive with --since")
 	since := fs.String("since", "", "RFC3339 lower bound used verbatim (e.g. 2026-10-08T16:56:00Z); mutually exclusive with --window")
 	repo := fs.String("repo", "", "restrict to one repository (owner/name); default all repositories")

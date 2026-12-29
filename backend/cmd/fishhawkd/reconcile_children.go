@@ -41,7 +41,7 @@ func runReconcileOrphanChildren(args []string, logSink io.Writer) int {
 func runReconcileOrphanChildrenWith(args []string, out, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd reconcile-orphan-children", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	apply := fs.Bool("apply", false, "cancel the listed orphans (default: dry run, writes nothing)")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
