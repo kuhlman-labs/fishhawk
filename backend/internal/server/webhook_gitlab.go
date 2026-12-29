@@ -208,6 +208,7 @@ func (s *Server) dispatchGitLabDelivery(ctx context.Context, ev webhook.Event, d
 // "reopen" | "approved" | ...; only merge / close drive the review gate.
 type gitLabMergeRequestPayload struct {
 	Project struct {
+		ID                int    `json:"id"`
 		PathWithNamespace string `json:"path_with_namespace"`
 	} `json:"project"`
 	User struct {
@@ -254,7 +255,7 @@ func (s *Server) handleGitLabMergeRequest(ctx context.Context, raw []byte) error
 	if action != "merge" && action != "close" {
 		return nil
 	}
-	target, err := s.findRunByGitLabMR(ctx, p.Project.PathWithNamespace, p.ObjectAttributes.IID, p.ObjectAttributes.URL)
+	target, err := s.findRunByGitLabMR(ctx, p.Project.ID, p.Project.PathWithNamespace, p.ObjectAttributes.IID, p.ObjectAttributes.URL)
 	if err != nil {
 		return err
 	}
@@ -280,27 +281,43 @@ func (s *Server) handleGitLabMergeRequest(ctx context.Context, raw []byte) error
 
 // findRunByGitLabMR resolves the Fishhawk run backing a GitLab MR by
 // the durable identity BOTH the webhook and the stored run carry
-// unambiguously: project path + MR iid (E45.6 binding condition 1).
+// unambiguously: project id, project path and MR iid (E45.6 binding condition 1).
 // It deliberately does NOT rely on exact string equality between the
 // webhook's object_attributes.url and the stored runs.pull_request_url
 // — GitLab's webhook and API URL representations are not guaranteed
 // byte-identical across versions (notably the /-/ infix), so a raw URL
 // match would silently drop legitimate merges.
 //
+// Every match also requires the run's installation_ref to be the event's
+// "gitlab:<project id>": a path can be given to another project after a
+// rename, and a stored URL can name one. An event without a project id
+// matches nothing.
+//
 // The run is scoped to the project (Repo == path_with_namespace, which
 // makes the per-project iid unambiguous) and matched on the iid parsed
-// out of each candidate's stored MR URL. A URL-normalization pass
-// SUPPLEMENTS — never replaces — the iid-keyed lookup: it catches a run
-// whose stored URL differs from the webhook's only by the /-/ infix
-// when the iid could not be parsed.
+// out of each candidate's stored MR URL, if that URL names the run's own
+// project. A URL-normalization pass SUPPLEMENTS — never replaces — the
+// iid-keyed lookup: it catches a run whose stored URL differs from the
+// webhook's only by the /-/ infix when the URL names no such project.
 //
 // Returns (nil, nil) on a genuine no-match (warn logged, best-effort) and
 // (nil, err) on a transient RunRepo error from either ListRuns call — the
 // caller propagates that error into a 5xx so GitLab redelivers rather than
 // permanently dropping the merge/close transition (E45.21).
-func (s *Server) findRunByGitLabMR(ctx context.Context, projectPath string, iid int, mrURL string) (*run.Run, error) {
+func (s *Server) findRunByGitLabMR(ctx context.Context, projectID int, projectPath string, iid int, mrURL string) (*run.Run, error) {
 	if projectPath == "" || iid <= 0 {
 		return nil, nil
+	}
+	if projectID <= 0 {
+		s.cfg.Logger.LogAttrs(ctx, slog.LevelWarn,
+			"gitlab merge_request: the event names no project id; no run matched",
+			slog.String("project", projectPath),
+			slog.Int("iid", iid))
+		return nil, nil
+	}
+	wantRef := "gitlab:" + strconv.Itoa(projectID)
+	ownProject := func(r *run.Run) bool {
+		return r.PullRequestURL != nil && r.InstallationRef != nil && *r.InstallationRef == wantRef
 	}
 	runs, err := s.cfg.RunRepo.ListRuns(ctx, run.ListRunsFilter{
 		Repo:  projectPath,
@@ -316,20 +333,22 @@ func (s *Server) findRunByGitLabMR(ctx context.Context, projectPath string, iid 
 	}
 	// Primary: match on the iid parsed out of the stored MR URL.
 	for _, r := range runs {
-		if r.PullRequestURL == nil || *r.PullRequestURL == "" {
+		if !ownProject(r) {
 			continue
 		}
-		if storedIID, ok := parseGitLabMRIID(*r.PullRequestURL); ok && storedIID == iid {
+		// A GitHub link stored on a GitLab run names no merge request.
+		family, _, project, storedIID, _ := classifyPRURL(*r.PullRequestURL)
+		if family == observationForgeGitLab && storedIID == iid && gitLabLinkNamesProject(project, r.Repo) {
 			return r, nil
 		}
 	}
 	// Fallback: normalized-URL equality, for a run whose stored URL
-	// wasn't iid-parseable. Supplements the primary key; never the sole
+	// did not name its project and iid. Supplements the primary key; never the sole
 	// resolution path.
 	if mrURL != "" {
 		want := normalizeGitLabMRURL(mrURL)
 		for _, r := range runs {
-			if r.PullRequestURL != nil && normalizeGitLabMRURL(*r.PullRequestURL) == want {
+			if ownProject(r) && normalizeGitLabMRURL(*r.PullRequestURL) == want {
 				return r, nil
 			}
 		}
@@ -359,7 +378,7 @@ func (s *Server) findRunByGitLabMR(ctx context.Context, projectPath string, iid 
 			return nil, err
 		}
 		for _, r := range exact {
-			if r.PullRequestURL != nil && *r.PullRequestURL == mrURL {
+			if ownProject(r) && *r.PullRequestURL == mrURL {
 				return r, nil
 			}
 		}
@@ -385,28 +404,6 @@ func (s *Server) findRunByGitLabMR(ctx context.Context, projectPath string, iid 
 		slog.Int("iid", iid),
 		slog.String("mr_url", mrURL))
 	return nil, nil
-}
-
-// parseGitLabMRIID extracts the merge-request iid from a GitLab MR web
-// URL. It tolerates both the current "/-/merge_requests/<iid>" form and
-// the legacy "/merge_requests/<iid>" form (the /-/ infix the binding
-// condition flags as version-variable), plus any trailing path / query
-// / fragment. Returns ok=false when no positive iid is present.
-func parseGitLabMRIID(u string) (int, bool) {
-	const marker = "/merge_requests/"
-	idx := strings.LastIndex(u, marker)
-	if idx < 0 {
-		return 0, false
-	}
-	rest := u[idx+len(marker):]
-	if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
-		rest = rest[:cut]
-	}
-	n, err := strconv.Atoi(rest)
-	if err != nil || n <= 0 {
-		return 0, false
-	}
-	return n, true
 }
 
 // normalizeGitLabMRURL collapses the version-variable "/-/" infix and a

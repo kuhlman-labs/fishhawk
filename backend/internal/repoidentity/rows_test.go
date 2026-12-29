@@ -208,7 +208,7 @@ func TestStore_EffectiveHints(t *testing.T) {
 		{"gitlabVsBigint", "local", new("gitlab:7"), new(int64(7)), "", "", "conflicting installations"},
 		{"negative", "local", nil, new(int64(-1)), "", "", "negative installation"},
 		{"alias", "local", new("07"), nil, "", "", "noncanonical installation ref"},
-		{"gitlabAlias", "local", new("gitlab:09"), nil, "", "", "noncanonical installation ref"},
+		{"gitlabAlias", "local", new("gitlab:09"), nil, "", "", "invalid installation ref"},
 		{"signed", "local", new("+7"), nil, "", "", "noncanonical installation ref"},
 		{"space", "local", new("7 "), nil, "", "", "noncanonical installation ref"},
 		{"gitlabZero", "local", new("gitlab:0"), nil, "", "", "invalid installation ref"},

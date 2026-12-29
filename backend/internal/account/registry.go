@@ -150,7 +150,7 @@ func CreateAccount(ctx context.Context, q RegistryQueries, req CreateAccountRequ
 // ValidateInstallationRef checks that ref matches the shape the shipped forge
 // code parses for provider, wrapping ErrValidation on any mismatch:
 //
-//   - gitlab: "gitlab:" + a base-10 POSITIVE integer — the exact form
+//   - gitlab: "gitlab:" + a base-10 POSITIVE integer without sign or leading zeros — the exact form
 //     forge/gitlab's projectIDFromScope parses and runs.installation_ref carries.
 //   - github: a BARE base-10 positive integer with NO "github:" prefix —
 //     forge.FromGitHubInstallationID's canonical form (docs/deploy/gitlab.md's
@@ -169,6 +169,9 @@ func ValidateInstallationRef(provider, ref string) error {
 		}
 		if id <= 0 {
 			return fmt.Errorf("account: gitlab installation ref %q carries a non-positive project id %d: %w", ref, id, ErrValidation)
+		}
+		if strconv.Itoa(id) != rest { // webhooks match runs by the plain form
+			return fmt.Errorf("account: gitlab installation ref %q must spell the project id plainly, gitlab:%d: %w", ref, id, ErrValidation)
 		}
 		return nil
 	case "github":
