@@ -1558,6 +1558,26 @@ func TestGitLabCIRetry_MergeRequestNarrowingFallsBackWhenNothingMatches(t *testi
 	}
 }
 
+// TestGitLabCIRetry_AnotherProjectIDRetriesNothing: a failed pipeline of a
+// project that now has the run's path mints no retry and writes no audit row,
+// although path, branch and commit all match.
+func TestGitLabCIRetry_AnotherProjectIDRetriesNothing(t *testing.T) {
+	d, runs, au, arts := newGitLabRetryDispatcher(t)
+	parent := seedGitLabRun(t, runs, arts, "acme/widgets", "deadbeef", 0, 0)
+	other := "gitlab:4243"
+	parent.InstallationRef = &other
+	if err := d.Handle(context.Background(),
+		gitlabPipelineEvent("failed", gitLabRunBranch(parent), "deadbeef", 9001, 0)); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if got := retryChildren(runs, 1); len(got) != 0 {
+		t.Errorf("retry children = %d, want 0", len(got))
+	}
+	if len(au.appended) != 0 {
+		t.Errorf("audit rows = %d, want none on another project's run", len(au.appended))
+	}
+}
+
 // TestShortRunID pins the 8-character branch-name prefix. The helper's
 // len(s) < 8 arm is structurally UNREACHABLE — uuid.UUID.String() is always
 // 36 characters — and is kept only to stay byte-identical to the

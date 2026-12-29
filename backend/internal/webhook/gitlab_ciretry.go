@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -501,7 +502,10 @@ func (d *Dispatcher) handleGitLabCIRetry(ctx context.Context, ev Event, m Match)
 // pipeline carries one and a candidate records a matching merge-request URL.
 // Narrowing is best-effort by design: a run that has not opened its MR yet
 // carries no URL and stays in the set, because dropping it would make the
-// correlation depend on artifact timing.
+// correlation depend on artifact timing. A run of another project id never
+// qualifies: a renamed project's path can be given to a new one. A run that
+// records no project stays in the set and is refused, with its audit row,
+// before a retry is minted.
 func (d *Dispatcher) gitLabRetryCandidates(ctx context.Context, ev Event, pr *PipelineRef) ([]*run.Run, error) {
 	if d.Runs == nil || ev.Repo == "" {
 		return nil, nil
@@ -515,6 +519,9 @@ func (d *Dispatcher) gitLabRetryCandidates(ctx context.Context, ev Event, pr *Pi
 	if err != nil {
 		return nil, err
 	}
+	runs = slices.DeleteFunc(slices.Clone(runs), func(r *run.Run) bool {
+		return r.InstallationRef != nil && *r.InstallationRef != "" && *r.InstallationRef != ev.CredentialRef
+	})
 	if pr.MergeRequestIID == 0 {
 		return runs, nil
 	}
