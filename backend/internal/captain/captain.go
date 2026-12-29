@@ -14,8 +14,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // The five captain-record audit categories. Each is a run-less (global-chain)
@@ -80,6 +83,10 @@ type Event struct {
 	PredicateBasis            string
 	PagePending               bool
 	Brief                     OfferBrief
+
+	// Only Store.Apply supplies these, after the locked decision.
+	verifiedForgeIdentity *forgeIdentityPayload
+	seatPrecommitAt       string
 }
 
 // OfferBrief is the handover brief an offer records (E76.4 / #3767): the
@@ -119,6 +126,43 @@ type payload struct {
 	BriefUnavailableReason string `json:"brief_unavailable_reason,omitempty"`
 }
 
+// Keep the extensions out of payload. A bad observation must never cause
+// Derive to skip an otherwise readable transition.
+type forgeIdentityPayload struct {
+	Provider string `json:"provider"`
+	Host     string `json:"host"`
+	UserID   string `json:"user_id"`
+}
+
+// Historical readers decode each optional field independently. The enclosing
+// event supplies the subject, including on an offer where the successor is
+// a different person. Invalid fields leave the corresponding value empty.
+type seatEvidence struct {
+	User          identity.ForgeUser
+	IdentityValid bool
+	PrecommitAt   time.Time
+	TimeValid     bool
+}
+
+func decodeSeatEvidence(fields map[string]json.RawMessage, subject string) seatEvidence {
+	var tuple map[string]string
+	tupleErr := json.Unmarshal(fields["verified_forge_identity"], &tuple)
+	id, idErr := strconv.ParseInt(tuple["user_id"], 10, 64)
+	user := identity.ForgeUser{Provider: tuple["provider"], Subject: subject, Host: tuple["host"], UserID: id}
+	var stamp string
+	stampErr := json.Unmarshal(fields["seat_precommit_at"], &stamp)
+	at, timeErr := time.Parse(time.RFC3339Nano, stamp)
+
+	var evidence seatEvidence
+	if tupleErr == nil && len(tuple) == 3 && idErr == nil && strconv.FormatInt(id, 10) == tuple["user_id"] && user.Valid() {
+		evidence.User, evidence.IdentityValid = user, true
+	}
+	if stampErr == nil && timeErr == nil && !at.IsZero() && at.UTC().Format(time.RFC3339Nano) == stamp {
+		evidence.PrecommitAt, evidence.TimeValid = at, true
+	}
+	return evidence
+}
+
 // Payload renders the event as the JSON stored on its chain entry. It refuses
 // an event whose Kind is not a captain category or that names no repo or
 // subject, so a malformed event can never be appended.
@@ -149,7 +193,11 @@ func (e Event) Payload() (json.RawMessage, error) {
 		p.BriefUnavailable = e.Brief.Unavailable
 		p.BriefUnavailableReason = e.Brief.UnavailableReason
 	}
-	b, err := json.Marshal(p)
+	b, err := json.Marshal(struct {
+		payload
+		Identity  *forgeIdentityPayload `json:"verified_forge_identity,omitempty"`
+		Precommit string                `json:"seat_precommit_at,omitempty"`
+	}{p, e.verifiedForgeIdentity, e.seatPrecommitAt})
 	if err != nil {
 		return nil, fmt.Errorf("captain: marshal %s payload: %w", e.Kind, err)
 	}

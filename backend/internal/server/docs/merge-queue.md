@@ -170,7 +170,7 @@ settle carries.
 - **Periodic pump.** fishhawkd pumps every base `mergequeue.Store.ActiveBases`
   reports (a base with a held or live entry) once at boot and then every
   `MergeCandidateQueuePumpInterval` (1 minute) via
-  `RunMergeCandidateQueuePump` / `PumpMergeCandidateQueues`, started from
+  `StartMergeCandidateQueuePump` / `PumpMergeCandidateQueues`, started from
   `backend/cmd/fishhawkd/serve.go`. The signal ctx it runs on gates only the
   ticker and NEW admissions; an admission the loop already claimed runs
   detached to completion. The loop joins `Server.bgMergeQueuePump`, so
@@ -178,10 +178,9 @@ settle carries.
   `Config.ShutdownTimeout` (default 15s, not the 120s admission budget): an
   admission whose tail outlasts the drain window is still cut at process
   exit, as on the webhook/cancel paths `http.Shutdown` drains under the same
-  timeout. Boot-window residual: the `Add` runs inside the goroutine serve.go
-  launches, so a SIGTERM landing between the `go` and that `Add` lets
-  Shutdown miss the loop (no drain, not a panic: `Wait` at zero returns at
-  once), the exposure the other bg groups share. Each tick reuses `pumpMergeCandidateQueue`,
+  timeout. `StartMergeCandidateQueuePump` and `StartMergeQueueYieldReprobe`
+  join the group before their goroutine starts, so a SIGTERM right after the
+  start is drained too (#6017). Each tick reuses `pumpMergeCandidateQueue`,
   which drops a LIVE entry whose run is terminal (`run_terminal`) and re-claims
   a stale admission, then admits the next held entry. So a run that fails or
   is swept by any path other than the REST cancel (which releases at once)
@@ -1389,7 +1388,7 @@ contract (columns, CAS keys, order): `backend/internal/mergequeue/README.md`
   `merge_run` (ADR-109) until a qualifying approval clears the yield, the run
   is cancelled, or the operator withdraws the intent (§ "Withdraw intent
   (ADR-112 R3, #4685)").
-- **Re-probe (`merge_queue_yield_reprobe.go`).** `RunMergeQueueYieldReprobe`
+- **Re-probe (`merge_queue_yield_reprobe.go`).** `StartMergeQueueYieldReprobe`
   ticks at `MergeCandidateQueuePumpInterval` beside the pump. Per base it
   re-probes AT MOST ONE due row under the exponential backoff (points at
   interval·2^k up to 16 intervals, then every 16 intervals). ADR-112
@@ -2348,7 +2347,7 @@ the free-text `phase` column (no migration): `admitted` → `advancing`
 `unverified` → `merging` (in-lock, before the D1 claim) → `settling` (after
 the forge accepts). The phase is NOT a liveness signal. After a restart the
 pump resumes each live entry from its step; the boot pump
-(`resumeMergeCandidateQueues`, called by `RunMergeCandidateQueuePump` instead
+(`resumeMergeCandidateQueues`, called by `runMergeCandidateQueuePump` instead
 of its first plain pump) runs that resume first. Code:
 `merge_queue_resume.go` (merging/settling, boot pass, registries),
 `merge_queue_resume_verifying.go` (verifying/unverified, the shared

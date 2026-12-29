@@ -1,0 +1,13 @@
+id: scenario:issue-6635/own-run-still-readable
+statement: A plan token can read its own run’s notice through GET /v0/crew-messages?run_id={run_id} and GET /v0/crew-messages/{sequence}, while a recipient-wide listing still returns 403 cross_run_crew_message.
+verify_hint: Use the localhost trace-upload-target fixture via POST /v0/dev/fixtures. For target-run use the disposable signing-key and dev/sign recipe in docs/acceptance-preview.md with the ordinary {} body for POST /v0/runs/{run_id}/mcp-token. Keep keys and tokens out of logs. With that bearer POST /v0/crew-messages a crew-message-v1 notice to operator with anchor.run_id set to that run and a distinctive payload.summary. Require 201, the returned sent_sequence in the run list and a 200 point response with that summary inside rendered. Check GET /v0/crew-messages?recipient_role=operator for the 403 code.
+steps: GET /v0/dev/fixtures. POST /v0/dev/fixtures {"scenario":"trace-upload-target"}. Let R be runs.target-run.run_id. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign using private_key in X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature in X-Fishhawk-Signature. Use token as Bearer. POST /v0/crew-messages {"schema_version":"crew-message-v1","type":"notice","recipient_role":"operator","anchor":{"run_id":"R"},"payload":{"summary":"Acceptance 6635 lantern c3cd04ad"}}. GET /v0/crew-messages?run_id=R . GET /v0/crew-messages/{sent_sequence} . GET /v0/crew-messages?recipient_role=operator . Substitute R with the freshly returned run ID and sent_sequence with the POST response value.
+assertions:
+    expected: POST 201, sequence present in run list, point 200 with rendered summary, recipient-wide 403 cross_run_crew_message.
+    observed_at_record: Plan bearer sent sequence 67 as planner (201). Run list 200 contained 67. GET /v0/crew-messages/67 returned 200 with Acceptance 6635 lantern c3cd04ad in rendered. Recipient-wide GET returned 403 cross_run_crew_message.
+origin:
+    issue: 6635
+    pr: 6640
+    run_id: ee36dfe5-46aa-47c1-b7d9-727188797698
+    head_sha: f8587b6022a077c13e5ec76fdfe01b1c72883832
+    recorded_at: 2026-12-29T03:26:05Z

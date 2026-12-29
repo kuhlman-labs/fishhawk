@@ -190,8 +190,8 @@ func formatMajors(majors []int) string {
 	return strings.Join(parts, ", ")
 }
 
-// Parse reads YAML from r, validates it against the workflow-v0 JSON
-// Schema and the semantic rules, and returns the typed *Spec. The
+// Parse reads YAML from r, applies the version-routed schema, duration
+// bounds and semantic rules, and returns the typed *Spec. The
 // returned error is one of *YAMLError (parse-time), *SchemaError
 // (structural), or *ValidationError (semantic). Use errors.As to
 // distinguish them.
@@ -271,6 +271,9 @@ func ParseBytes(data []byte) (*Spec, error) {
 			return nil, schemaErrorFrom(verr)
 		}
 		return nil, &SchemaError{Path: "/", Message: err.Error()}
+	}
+	if !validForgeWait(raw) {
+		return nil, &SchemaError{Path: "/forge_checks/wait", Message: forgeWaitMessage}
 	}
 
 	// Normalize workflow-v2's reshaped surfaces (E52.6 / #2218) into the

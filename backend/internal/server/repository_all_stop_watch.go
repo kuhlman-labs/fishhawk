@@ -355,10 +355,10 @@ func (s *Server) watchAllStopEngage(w http.ResponseWriter, r *http.Request, seat
 	now := time.Now().UTC()
 	max := s.watchAllStopMaxExpiry()
 	if err := allstop.CheckWatchExpiry(req.ExpiresAt, now, max); err != nil {
-		s.writeAllStopVerbError(w, r, req.Repo, err, "", nil)
+		s.writeAllStopVerbError(w, r, req.Repo, allStopActEngage, err, "", nil)
 		return
 	}
-	if !s.allStopStoreOr503(w, r, req.Repo) {
+	if !s.allStopStoreForAct(w, r, req.Repo, allStopActEngage) {
 		return
 	}
 	ctx := r.Context()
@@ -379,7 +379,7 @@ func (s *Server) watchAllStopEngage(w http.ResponseWriter, r *http.Request, seat
 		})
 	})
 	if err != nil {
-		s.writeAllStopVerbError(w, r, req.Repo, err, "", nil)
+		s.writeAllStopVerbError(w, r, req.Repo, allStopActEngage, err, "", nil)
 		return
 	}
 	s.startWatchActNoticeDelivery(ctx, applied.Entry)
@@ -405,7 +405,7 @@ func (s *Server) watchAllStopRelease(w http.ResponseWriter, r *http.Request, sea
 	ctx := r.Context()
 	id := IdentityFrom(ctx)
 	if !allstop.WatchOwns(target, id.Subject, partition, allstop.WatchOwner{SeatID: seat.ID, Generation: seat.Generation}) {
-		s.writeAllStopVerbError(w, r, req.Repo, allstop.ErrWatchStopNotOwned, "", &target)
+		s.writeAllStopVerbError(w, r, req.Repo, allStopActRelease, allstop.ErrWatchStopNotOwned, "", &target)
 		return
 	}
 	kind := actorKindForSubject(id.Subject)
@@ -423,7 +423,7 @@ func (s *Server) watchAllStopRelease(w http.ResponseWriter, r *http.Request, sea
 		})
 	})
 	if err != nil {
-		s.writeAllStopVerbError(w, r, req.Repo, err, "", &target)
+		s.writeAllStopVerbError(w, r, req.Repo, allStopActRelease, err, "", &target)
 		return
 	}
 	resumed := s.resumeMergeQueueAfterAllStopRelease(ctx, req.Repo)

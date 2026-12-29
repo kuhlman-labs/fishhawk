@@ -361,6 +361,8 @@ func TestStore_ListByRecipient(t *testing.T) {
 		{"captain open", ListFilter{RecipientRole: RoleCaptain, State: StateOpen}, []int64{1, 4}},
 		{"rejected", ListFilter{State: StateRejected}, []int64{3}},
 		{"limit", ListFilter{RecipientRole: RoleCaptain, Limit: 2}, []int64{1, 3}},
+		{"after captain open", ListFilter{RecipientRole: RoleCaptain, State: StateOpen, AfterSequence: 1, Limit: 1}, []int64{4}},
+		{"after limited", ListFilter{AfterSequence: 1, Limit: 2}, []int64{2, 3}},
 		{"none", ListFilter{RecipientRole: RoleHistorian}, []int64{}},
 	}
 	for _, tc := range cases {

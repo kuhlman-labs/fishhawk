@@ -1297,3 +1297,96 @@ func TestRatificationCredential_LegacyUnbound(t *testing.T) {
 	user.Host, user.UserID = "", 0
 	checkRatification(t, s, ctx, user, false, nil)
 }
+
+func TestCaptainSessionBinding(t *testing.T) {
+	f := newCaptainHTTP(t)
+	browser := f.login(t, "a")
+	other := f.bearer(t, "bob")
+	u, session, err := f.srv.cfg.AuthRepo.Authenticate(t.Context(), browser.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := identity.ForgeUser{Provider: "github", Subject: "github:alice", Host: f.host, UserID: 71}
+	if session.VerifiedForgeUser(u) != want {
+		t.Fatal("missing sign-in observation")
+	}
+	capture := func(t *testing.T, sessions sessionAuthenticator, bearer string) Identity {
+		t.Helper()
+		var got Identity
+		h := f.srv.bearerAuth(f.srv.cfg.APITokenRepo, nil, sessions)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			got = IdentityFrom(r.Context())
+		}))
+		req := httptest.NewRequest("GET", "/", nil)
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: browser.session})
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 200 || got.SessionID != session.ID || got.UserID != u.ID || got.TokenID != "" || got.Subject != want.Subject {
+			t.Fatalf("cookie authentication = %d %+v", w.Code, got)
+		}
+		return got
+	}
+	for _, tc := range []struct {
+		name, account, bearer string
+		bound                 bool
+	}{
+		{"bound-cookie", f.account.String(), "", true},
+		{"null-account", "", "", false},
+		{"invalid-account", "not-a-uuid", "", false},
+		{"zero-account", uuid.Nil.String(), "", false},
+		{"cookie-vs-bearer", f.account.String(), other.bearer, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := *session
+			s.AccountID = tc.account
+			got := capture(t, stubSessionAuth{user: u, sess: &s}, tc.bearer)
+			if got.AccountID != tc.account {
+				t.Errorf("live account = %q", got.AccountID)
+			}
+			if tc.bound {
+				if got.cookieForgeUser != want || got.cookieAccount == nil || *got.cookieAccount != f.account {
+					t.Errorf("cookie binding = %+v", got)
+				}
+			} else if got.cookieForgeUser != (identity.ForgeUser{}) || got.cookieAccount != nil {
+				t.Errorf("unbound cookie leaked proof: %+v", got.cookieForgeUser)
+			}
+		})
+	}
+	t.Run("real-cookie-vs-bearer", func(t *testing.T) {
+		if got := capture(t, f.srv.cfg.AuthRepo, other.bearer); got.cookieForgeUser != want || got.AccountID != f.account.String() {
+			t.Errorf("cookie lost precedence: %+v", got)
+		}
+	})
+	for name, row := range map[string]apitoken.Token{
+		"static-subject": {ID: uuid.New(), Subject: want.Subject, AccountID: f.account.String(), AuthMethod: "static"},
+		"device-token":   {ID: uuid.New(), Subject: want.Subject, Provider: "github", AuthMethod: "oauth"},
+		"ratification":   ratificationTestRow(want),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, status, _ := driveBearerToken(f.srv, stubAPITokenAuth{tok: &row}, nil, "fhk_synthetic")
+			if status != 200 || got.TokenID != row.ID.String() || got.Subject != want.Subject || got.forgeUserID != row.ForgeUserID ||
+				got.cookieForgeUser != (identity.ForgeUser{}) || got.cookieAccount != nil {
+				t.Errorf("bearer identity = %+v", got)
+			}
+		})
+	}
+	t.Run("oauth-as", func(t *testing.T) {
+		store := newFakeOAuthStore()
+		store.seedAccessToken(testFhoToken, want.Subject, testResource, f.account.String(), []string{scopeCaptainWrite})
+		got, status, _ := driveBearerToken(newOAuthEnabledServerForBearer(store), nil, nil, testFhoToken)
+		if status != 200 || got.Subject != want.Subject || got.OAuthAudience != testResource || got.cookieForgeUser != (identity.ForgeUser{}) || got.cookieAccount != nil {
+			t.Errorf("AS identity = %+v", got)
+		}
+	})
+	t.Run("deleted-account", func(t *testing.T) {
+		if _, err := f.pool.Exec(t.Context(), "DELETE FROM accounts WHERE id=$1", f.account); err != nil {
+			t.Fatal(err)
+		}
+		got := capture(t, f.srv.cfg.AuthRepo, "")
+		if got.AccountID != "" || got.cookieAccount != nil || got.cookieForgeUser != (identity.ForgeUser{}) {
+			t.Errorf("deleted account = %+v", got)
+		}
+	})
+}

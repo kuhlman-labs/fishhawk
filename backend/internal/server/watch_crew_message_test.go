@@ -345,17 +345,16 @@ func TestWatchCrewSend_ScopeAndSeatRequired(t *testing.T) {
 	})
 }
 
-// TestAuthorizeCrewRead_WatchBoundToRepositoryAnchor: the watch reads only
-// repository-anchored rows of its seat's repository. Every other row is 404
-// crew_message_not_found with ONE refusal row (N7). Mutating `if
-// row.Repository != seat.Repository {` to `if false {` admits the
-// other-repository row.
+// The watch must match both the repository anchor and the seat account.
+// Each mismatch returns 404 crew_message_not_found and records one refusal.
+// Keep the account equal when exercising the repository and scope checks.
 func TestAuthorizeCrewRead_WatchBoundToRepositoryAnchor(t *testing.T) {
 	runID := uuid.New()
 	call := func(f *watchCrewFixture, withSeat bool, scopes []string, row crewmessage.Row) (*httptest.ResponseRecorder, bool) {
 		req := f.as(withSeat, scopes...)(httptest.NewRequest(http.MethodGet, "/v0/crew-messages/1", nil))
 		w := httptest.NewRecorder()
-		return w, f.s.authorizeCrewRead(w, req, IdentityFrom(req.Context()), row)
+		reader, ok := f.s.resolveCrewReader(w, req, IdentityFrom(req.Context()))
+		return w, ok && f.s.authorizeCrewRead(w, req, reader, row)
 	}
 	t.Run("own_repository", func(t *testing.T) {
 		f := newWatchCrewFixture(t)
@@ -374,6 +373,8 @@ func TestAuthorizeCrewRead_WatchBoundToRepositoryAnchor(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newWatchCrewFixture(t)
+			acct := uuid.MustParse(f.seat.AccountID)
+			row.AccountID = &acct
 			w, ok := call(f, true, watchCrewScopes, row)
 			if ok {
 				t.Fatal("the watch was admitted to a row outside its repository anchor")
@@ -381,18 +382,24 @@ func TestAuthorizeCrewRead_WatchBoundToRepositoryAnchor(t *testing.T) {
 			f.requireRefusedNothingRecorded(t, w, http.StatusNotFound, "crew_message_not_found", "")
 		})
 	}
-	t.Run("other_account", func(t *testing.T) {
-		f := newWatchCrewFixture(t)
-		other := uuid.New()
-		w, ok := call(f, true, watchCrewScopes, crewmessage.Row{SentSequence: 1, Repository: watchTestRepo, AccountID: &other})
-		if ok {
-			t.Fatal("the watch was admitted to another account's row")
-		}
-		f.requireRefusedNothingRecorded(t, w, http.StatusNotFound, "crew_message_not_found", "")
-	})
+	other := uuid.New()
+	for name, account := range map[string]*uuid.UUID{"other_account": &other, "no_account": nil} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchCrewFixture(t)
+			w, ok := call(f, true, watchCrewScopes, crewmessage.Row{SentSequence: 1, Repository: watchTestRepo, AccountID: account})
+			if ok {
+				t.Fatal("watch read a row outside its seat account")
+			}
+			f.requireRefusedNothingRecorded(t, w, http.StatusNotFound, "crew_message_not_found", "")
+			if got := f.aud.globalOf(auditWatchActionRefused)[0].AccountID; got == nil || got.String() != f.seat.AccountID {
+				t.Fatalf("refusal account = %v, want %s", got, f.seat.AccountID)
+			}
+		})
+	}
 	t.Run("no_read_audit", func(t *testing.T) {
 		f := newWatchCrewFixture(t)
-		w, ok := call(f, true, []string{"read:runs", scopeWriteMessages}, crewmessage.Row{SentSequence: 1, Repository: watchTestRepo})
+		acct := uuid.MustParse(f.seat.AccountID)
+		w, ok := call(f, true, []string{"read:runs", scopeWriteMessages}, crewmessage.Row{SentSequence: 1, Repository: watchTestRepo, AccountID: &acct})
 		if ok {
 			t.Fatal("a watch identity without read:audit was admitted")
 		}
@@ -439,4 +446,16 @@ func TestWatchSendPredicates(t *testing.T) {
 	if !watchEscalationAnchorPermitted(&crewmessage.Message{Type: crewmessage.TypeNotice}) {
 		t.Error("a notice was held to the escalation anchor rule")
 	}
+}
+
+func TestCrewMessageAPI_WatchListNeedsSeat(t *testing.T) {
+	f := newWatchCrewFixture(t)
+	w := crewCall(t, f.s.handleListCrewMessages, http.MethodGet, "/v0/crew-messages?repository="+watchTestRepo, "", "", f.as(false, "read:audit"))
+	if n := f.db.count(); n != 0 {
+		t.Errorf("mailbox calls = %d, want 0", n)
+	}
+	if n := len(f.aud.globalOf(auditWatchActionRefused)); n != 1 {
+		t.Errorf("watch refusals = %d, want 1", n)
+	}
+	requireCrewRefusal(t, w, http.StatusUnauthorized, "watch_seat_invalid")
 }

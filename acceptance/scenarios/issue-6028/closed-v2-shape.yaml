@@ -1,0 +1,14 @@
+id: scenario:issue-6028/closed-v2-shape
+statement: fishhawk validate exits 1 with stderr identifying forge_checks for an unknown member, a null block, wrong field types, mode off, tested_tree merge_ref, or the obsolete wait_minutes spelling.
+verify_hint: CLI exit status and stderr decide. Introduce one defect at a time in an otherwise valid v2 file. Include unknown fields in each nested object, a non-array paths value and a string in place of a boolean attestation.
+steps: Posture B, designated candidate /tmp/fishhawk-acceptance-tree-78ca40d9-393d-41cb-ab16-75737f1829d9-56d25488-643e-4681-af12-b31372ac4044 at 40a048c5c. Export GOPROXY=off GOFLAGS=-buildvcs=false. From cli run go build -o "$TMPDIR/fishhawk" ./cmd/fishhawk. Use this binary. Make separate temporary copies of docs/spec/examples/workflow-v2-antigravity-executor.yaml. Run fishhawk validate FILE on each and capture both streams and status. Append forge_checks as a JSON mapping. Test one at a time with extra:true at block, checks[0], path_filtered_jobs[0] and attestations, null block, mode off, tested_tree merge_ref, wait_minutes 15, paths string, coverage string "true", checks string, numeric app, numeric outside_verify or disqualifying_paths item, boolean patch_coverage_check and object path_filtered_jobs. Start nested mutations from {"mode":"shadow","checks":[{"name":"unit","app":"github-actions","workflow":".github/workflows/test.yml"}],"patch_coverage_check":"unit","outside_verify":["publish"],"path_filtered_jobs":[{"name":"docs","paths":["docs/**"]}],"tested_tree":"head_checkout","disqualifying_paths":["build/**"],"wait":"15m","attestations":{"coverage":true,"check_credentials":true,"tested_tree":true,"patch_coverage":true}}
+assertions:
+    expected: Unknown fields, null block, type errors, off, merge_ref and wait_minutes exit 1 naming forge_checks.
+    observed_at_record: All 16 requested shape and type negatives exited 1 with member-specific diagnostics. A separate missing app probe exited 0. Omission is outside the listed rejection cases.
+    repro_handle: fishhawk validate checkextra.yaml
+origin:
+    issue: 6028
+    pr: 6633
+    run_id: 78ca40d9-393d-41cb-ab16-75737f1829d9
+    head_sha: 40a048c5cf4baa1667000cfe97f6b7cba48e1927
+    recorded_at: 2026-12-29T01:11:32Z

@@ -29,6 +29,10 @@ All schemas are JSON Schema Draft 2020-12.
 
 ## Validating locally
 
+Standalone JSON Schema checks only the syntax of workflow-v2 `forge_checks.wait`.
+Use `fishhawk validate` for the backend's representability and inclusive
+1m–24h bounds. The `--emit-resolved` pipeline below skips that product check.
+
 ```sh
 # install once
 brew install check-jsonschema

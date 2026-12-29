@@ -5981,8 +5981,9 @@ func (c *apiClient) GetAllStop(ctx context.Context, repo string) (*allStopStatus
 //     or account_unresolved; for a watch token watch_verb_unavailable,
 //     watch_grant_not_held or watch_repository_mismatch
 //   - 500 watch_all_stop_bound_invalid (the server's bound is misconfigured)
-//   - 503 repository_all_stop_unavailable, watch_seat_unverifiable or
-//     watch_notice_audience_unverifiable (nothing recorded)
+//   - 503 repository_all_stop_unavailable (the act is unconfirmed),
+//     watch_seat_unverifiable or watch_notice_audience_unverifiable (nothing
+//     recorded)
 func (c *apiClient) EngageAllStop(ctx context.Context, repo, reason string, expiresAt *time.Time) (*allStopVerbResult, error) {
 	body, err := json.Marshal(struct {
 		Repo      string     `json:"repo"`
@@ -6011,8 +6012,9 @@ func (c *apiClient) EngageAllStop(ctx context.Context, repo, reason string, expi
 //   - 404 all_stop_not_found (no engaged stop with that id binds the
 //     caller's partition)
 //   - 409 all_stop_already_released
-//   - 503 repository_all_stop_unavailable, watch_seat_unverifiable or
-//     watch_notice_audience_unverifiable (nothing recorded)
+//   - 503 repository_all_stop_unavailable (the act is unconfirmed),
+//     watch_seat_unverifiable or watch_notice_audience_unverifiable (nothing
+//     recorded)
 func (c *apiClient) ReleaseAllStop(ctx context.Context, repo, stopID, acknowledgment string) (*allStopVerbResult, error) {
 	body, err := json.Marshal(struct {
 		Repo           string `json:"repo"`

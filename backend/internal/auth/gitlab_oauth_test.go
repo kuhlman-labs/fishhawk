@@ -313,3 +313,11 @@ func TestGitLabOAuth_DeploymentDefaultHostOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestGitLabSessionProfile(t *testing.T) {
+	testSessionProfile(t, "gitlab", func(urls OAuthURLs, opts ...OAuthOption) (sessionOAuth, *http.Client) {
+		g := NewGitLabOAuth("https://gitlab.example", "id", "secret", "https://app.example/callback",
+			GitLabOAuthURLs{AuthorizeURL: urls.AuthorizeURL, TokenURL: urls.TokenURL, UserURL: urls.UserURL}, opts...)
+		return g, g.http
+	})
+}

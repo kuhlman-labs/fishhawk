@@ -30,13 +30,15 @@ reviewer_personas:      # optional; named reviewer personas (model config + remi
 verdict_transfer:       # optional; the repository's verdict-transfer surface (ADR-124)
   global_surface: [...]
 merge_method: squash    # optional; the repository's forge merge method (squash | merge | rebase; absent = squash)
+merge_queue: {depth: 1} # optional train depth
+forge_checks: {}        # optional repository declaration (ADR-157)
 workflows:              # required; at least one workflow
   <workflow_id>:
     description: "..."
     stages: [...]
 ```
 
-The document root is closed (`additionalProperties: false`) over exactly these nine keys: `version`, `defaults`, `test_conventions`, `review_conventions`, `reviewer_personas`, `verdict_transfer`, `merge_method`, `merge_queue`, and `workflows`. There is **no top-level `roles` map** at major 2 — approval membership lives on the gate's own `approvals` block.
+The document root is closed (`additionalProperties: false`) over exactly these ten keys: `version`, `defaults`, `test_conventions`, `review_conventions`, `reviewer_personas`, `verdict_transfer`, `merge_method`, `merge_queue`, `forge_checks`, and `workflows`. There is **no top-level `roles` map** at major 2 — approval membership lives on the gate's own `approvals` block.
 
 `<workflow_id>` and every stage `id` are `snake_case` — `^[a-z][a-z0-9_]*$`.
 
@@ -1863,6 +1865,112 @@ merge_queue:
 - **v2 only.** v0 and v1 stay frozen: their closed roots refuse the key.
 - **Not yet acted on.** The declared depth is not the effective depth. No merge-queue path reads the declaration yet: the D1 clamps, train build and landing are later E115 changes, so every repository still runs at depth 1.
 
+## Forge checks (`forge_checks`)
+
+**Declaration only.** No server path acts on this block today, even with
+`mode: enforce`. Verification and merge decisions are unchanged. Under
+[ADR-157](../adr/157-forge-checks-satisfy-merge-candidate.md) D1, D4 and D9,
+later phases of #5824 (#6029, #6030 and #6031) would read only the run's
+cached admission spec, never a candidate checkout.
+
+The block and every nested field are **Repository demand** under ADR-161 D1.
+This is operator-authored tier-I repository policy. Adoption and changes
+require the Captain's approval, including both additions in the
+[ratified #6171 amendment](https://github.com/kuhlman-labs/fishhawk/issues/6171#issuecomment-8159735671).
+Declare it once at the root. Neither `defaults` nor `extends` passes it to stages.
+
+```yaml
+forge_checks:
+  mode: enforce
+  checks:
+    - {name: Unit tests, app: github-actions, workflow: .github/workflows/unit.yml}
+    - {name: Patch, app: ci-2, workflow: .github/workflows/coverage.yaml}
+  outside_verify: [Publish]
+  tested_tree: head_checkout
+  disqualifying_paths: ["scripts/**", "ci/*.sh"]
+  wait: 2m3s
+  attestations: {coverage: true, check_credentials: true, tested_tree: true, patch_coverage: true}
+  patch_coverage_check: Patch
+  path_filtered_jobs:
+    - {name: Web, paths: ["web/**", "shared/**"]}
+    - {name: Docs, paths: ["docs/**"]}
+```
+
+### Admission and effective values
+
+All members are optional. The schema checks types, enumerations, duration
+syntax and the closed keys of the block, each check, each filtered job and
+the attestations. Even `{}` and a filtered job missing paths can parse.
+An explicit null block fails. Frozen v0 and v1 refuse the key.
+
+- `mode` accepts `shadow` (default) or `enforce`. In shadow, local verification
+  would still govern. Enforce would also require an enforce selection and
+  server policy under D9. `EffectiveMode()` reports the declaration alone,
+  returning shadow unless the value is exactly enforce.
+- `wait` is the fallback delay. Use unsigned integer components with units
+  `ns`, `us`, `ms`, `s`, `m` or `h`. The backend and CLI require a representable
+  total from **1m through 24h inclusive**. The 24-hour ceiling is a choice
+  for this field, not a rule of ADR-157. `EffectiveWait()` returns 15m for
+  absence or a zero Go value. An explicit `0s` fails admission.
+
+### Declaration eligibility
+
+A job name can appear only once across `checks`, `outside_verify` and
+`path_filtered_jobs`, even for jobs from different workflow files or Apps.
+A repeated name makes the declaration ineligible. Names are exact,
+case-sensitive, nonblank and free of edge whitespace and control characters.
+
+- `checks` lists all-of leaf jobs. Each job must itself perform part of
+  verify. Aggregating results is insufficient. Each entry gives the exact
+  check-run `name`, a GitHub `app` slug (alphanumeric runs separated by
+  hyphens) and a canonical repository-relative `workflow` file directly
+  under `.github/workflows/` ending in `.yml` or `.yaml`. Every listed check
+  would need a credited success.
+- `outside_verify` lists names of jobs in those workflows outside verify.
+- `path_filtered_jobs` (#6171) lists separate jobs by `name`. Each job's
+  nonempty `paths` must list every path that makes verify run the same checks.
+  A match would require local verification. On other heads only a listed
+  filtered or outside job could skip without forcing local verification.
+  A running filtered job could still fail or hold the check set.
+- `patch_coverage_check` (#6171), when present, must exactly name a member
+  of `checks`, even without a patch attestation.
+- `disqualifying_paths` adds every path controlling CI execution, selection
+  or aggregation. `EffectiveDisqualifyingPaths()` starts with the non-removable
+  D4 set (`.fishhawk/workflows.yaml`, `.github/workflows/**`, `.github/actions/**`)
+  and appends unseen entries in order. Filtered job paths remain separate.
+  Both lists use repository-rooted doublestar globs with canonical relative
+  paths, no surrounding whitespace and no leading `!`. A D4 match on either
+  side of a rename, or an unreadable or truncated diff, would require a local pass.
+- `tested_tree` accepts only `head_checkout`. The workflow would check out
+  the pull request head SHA.
+- `attestations` records operator assurances. Missing booleans count as false.
+  - `coverage` affirms that the checks cover verify apart from patch coverage
+    on every head excluded by neither D4 nor a listed filtered path.
+  - `check_credentials` affirms that no job running pull-request-controlled
+    code holds credentials able to create or update a declared App's check runs.
+  - `tested_tree` affirms that every credited job checks out the head SHA.
+  - Optional `patch_coverage` affirms that the named check enforces changed-line
+    coverage with threshold, exclusions and minimum-statement floor at least
+    as strict as verify.
+
+`Eligible()` returns the first refusal in this order.
+
+1. `forge_checks_undeclared` for absence.
+2. `declaration_invalid:<member>` for malformed `checks`, `outside_verify`,
+   `path_filtered_jobs`, `patch_coverage_check` or `disqualifying_paths`, in
+   that order. A duplicate is charged to the later list.
+3. `checks_empty`, then `tested_tree_undeclared`.
+4. `attestation_missing:coverage`, `attestation_missing:check_credentials`,
+   then `attestation_missing:tested_tree`.
+
+Success returns true and an empty reason in either mode. Only an eligible
+declaration with a matching patch check and true patch attestation yields
+`HasAttestedPatchCoverage()`. Omit either and ordinary eligibility can
+still hold, leaving only the original D2(b) route. The additional route
+would still require prior local evidence and chain safeguards. Neither
+helper proves what a job ran or selects a head. Diff matching (#6029),
+chain evidence and #5944 remain separate work.
+
 ## Identifier namespaces
 
 | Field | Pattern / values | Notes |
@@ -1955,9 +2063,10 @@ The schema enforces structure. Layers above it enforce what JSON Schema cannot e
 - Every `review_conventions` entry's `path` is a canonical repo-relative path, and its `applies_to` is a well-formed predicate declaring no `change_kind`. A stage's `reviewers.conventions` is valid only on a `plan` or `implement` stage, names only declared entries, and requires at least one agent reviewer; every declared entry is selected by at least one stage of the resolved document (see [Review conventions](#review-conventions)).
 - Every `reviewer_personas` entry's `remit.path` — and its `decision_record.index`, when declared — is a canonical repo-relative path and its `agent.agent_version` (when present) a well-formed range. A stage's `reviewers.personas` is valid only on a `plan` or `implement` stage, names only declared personas, and requires at least one agent reviewer; every declared persona is attached by at least one stage of the resolved document or required by at least one escalation's `require.reviewers` (see [Reviewer personas](#reviewer-personas)).
 - `merge_method` carries **no** rule here: the schema's closed enum is the whole check. Whether a forge can apply the declared method is decided at merge time, per run, never at admission (see [Merge method](#merge-method-merge_method)).
+- After schema validation the backend and CLI reject an unrepresentable or out-of-range `forge_checks.wait` at `/forge_checks/wait` before the semantic sweeps. Declaration eligibility does not gate admission.
 - `verdict_transfer` carries **no** rule here, deliberately: an empty, incomplete or malformed declaration still validates, and the merge-candidate classifier refuses transfer for it instead (see [Verdict transfer](#verdict-transfer-verdict_transfer)), so a bad declaration never blocks a repository's unrelated runs.
 
-`fishhawk validate` (the CLI) validates in two tiers. It reports schema errors, the removed-form messages, the reuse-resolution rejections, the workflow/stage semantic sweeps (agent_version, reviewers.authority, applies_to, schedule, escalations, review_conventions, reviewer_personas, the acceptance `target` rules), and — since E52.13 / #2323 — **stage-reference resolution**: duplicate stage ids, the `needs:` shorthand, and `inputs[].from_stage` referent/ordering, reported at the identical paths the backend uses. What remains backend-only is the stage-BINDING class: the ADR-038 type/executor/constraint bindings, the plan `schema: standard_v1` rule, the produces-artifact bindings (deployment / acceptance / grooming_report / upkeep_report / comms_report and the E52.7 post-hoc-constraint↔pull_request rule), the `agent_instruction_paths` implement-only and `writable`-entry rules (E80.12 / #3942), the post-deploy acceptance `deployment`-input bindings (E35.1 / #1598), and the `max_autonomy` no-op check that needs the autonomy resolver the CLI deliberately does not carry — these surface server-side at run creation.
+`fishhawk validate` (the CLI) validates in two tiers. It reports schema errors, the removed-form messages, the reuse-resolution rejections, the `forge_checks.wait` bounds, the workflow/stage semantic sweeps (agent_version, reviewers.authority, applies_to, schedule, escalations, review_conventions, reviewer_personas, the acceptance `target` rules), and — since E52.13 / #2323 — **stage-reference resolution**: duplicate stage ids, the `needs:` shorthand, and `inputs[].from_stage` referent/ordering, reported at the identical paths the backend uses. What remains backend-only is the stage-BINDING class: the ADR-038 type/executor/constraint bindings, the plan `schema: standard_v1` rule, the produces-artifact bindings (deployment / acceptance / grooming_report / upkeep_report / comms_report and the E52.7 post-hoc-constraint↔pull_request rule), the `agent_instruction_paths` implement-only and `writable`-entry rules (E80.12 / #3942), the post-deploy acceptance `deployment`-input bindings (E35.1 / #1598), and the `max_autonomy` no-op check that needs the autonomy resolver the CLI deliberately does not carry — these surface server-side at run creation.
 
 ## Version routing
 
@@ -2006,7 +2115,7 @@ A predicate carries four optional criteria, each a non-empty list:
 
 ## Control surface: what is enforced, and where
 
-The control-surface fields (`reviewers.authority`, `applies_to`, `escalations`, `permissions`, `review_conventions`, `reviewer_personas`, `verdict_transfer`) do **not** share one enforcement status, and reading them as if they did — "declared, therefore guaranteed", or the tidier and equally false "everything here is unenforced" — misstates what the product actually holds. This table is the consolidated per-control account. It states nothing the sections above do not; it keeps the honest split in one place so no reader has to reassemble it. A "declared" control is validated, audited and surfaced, but it is not a guarantee until a seam reads it. The same split, in the same words, governs this repository's own governance in [`docs/METHODOLOGY.md`](../METHODOLOGY.md); the two are written to be read against each other.
+The control-surface fields (`reviewers.authority`, `applies_to`, `escalations`, `permissions`, `review_conventions`, `reviewer_personas`, `verdict_transfer`, `forge_checks`) do **not** share one enforcement status, and reading them as if they did — "declared, therefore guaranteed", or the tidier and equally false "everything here is unenforced" — misstates what the product actually holds. This table is the consolidated per-control account. It states nothing the sections above do not; it keeps the honest split in one place so no reader has to reassemble it. A "declared" control is validated, audited and surfaced, but it is not a guarantee until a seam reads it. The same split, in the same words, governs this repository's own governance in [`docs/METHODOLOGY.md`](../METHODOLOGY.md); the two are written to be read against each other.
 
 | Control | What it constrains | Enforcement status |
 |---|---|---|
@@ -2016,6 +2125,7 @@ The control-surface fields (`reviewers.authority`, `applies_to`, `escalations`, 
 | `escalations` | Raises the approval count, membership conjunction, minimum permission, or autonomy ceiling for a change matching a predicate, or attaches a reviewer persona to its review (`require.reviewers`). | **Enforced where declared**, at the approval gate and in delegation resolution, and — for `require.reviewers` — at the plan- and implement-review loops; a workflow declaring none short-circuits before any extra read. A `match.paths` criterion is **refused at validation on a workflow that declares no plan stage** — no `scope.files` producer, so it could never fire (E53.16 / #2382). The *mechanism* is shipped and tested; whether it holds on any given path depends on a declaration existing there. See [Escalations](#escalations). |
 | `review_conventions` / `reviewers.conventions` | Which repo-declared convention documents a plan or implement stage's agent reviewers are handed, how severely a finding resting on one may be weighed (`severity_cap`), and whether a missing document fails the review (`required`). | **Enforced at the review loop** (E55.3 / #2244): selected conventions are resolved at the run's admission commit and rendered into the review prompt; `severity_cap` is clamped server-side at verdict ingest; a missing required document fails the review closed; an implement diff editing a declared conventions file draws exactly one `conventions_file_modified` concern per round (server-added when no reviewer raised it and none is already open, waived or deferred); a `conventions_override_attempt` concern cannot be routed to a fix-up. Whether a model reports rather than follows an override is **not** enforced — a quality aid under a protected declaration. See [Runtime semantics](#runtime-semantics-e553--2244). |
 | `reviewer_personas` / `reviewers.personas` | Which named personas (a model configuration plus a remit document) review a plan or implement stage as extra reviewer invocations with their own prompts. | **Enforced at the review loop** for attachment and remit injection: each attached persona runs with the stage's authority and counts toward the round, and an unresolvable remit fails closed for that persona only (`persona_remit_unavailable`) — except that, under gating authority, an escalation-attached persona that cannot run fails the reviewed stage with a named `escalation_persona_unavailable` reason (#3913). A persona an escalation's `require.reviewers` names attaches only to a review whose paths match it (E55.9 / #3754). A persona's `decision_record` injects the index and the records whose `applies_to` matches the change, base-pinned and within the injection cap, into that persona's prompt only; an unreadable index or record fails closed for that persona only (E78.5 / #3756). `remit.severity_cap` is **validated only** until E55.10 (#3755). See [Reviewer personas](#reviewer-personas). |
+| `forge_checks` | Declared checks for a merge candidate after a clean base advance. | Declaration only. No server path acts on it, including in enforce mode. |
 | `verdict_transfer` | Whether a merge candidate may keep its verify verdict across a base advance (ADR-124). | **Read from the run's admission spec at the merge-candidate transfer decision**, never at admission: every undecidable case refuses transfer and the pass runs. The daemon's transfer mode decides whether a decision is recorded only (`shadow`, the default) or acted on (`enforce`), and enforce acts only for a declaration naming `completeness_check`. |
 | `permissions.network` | The egress host(s) a stage's agent may reach. | **Enforced on an agent-executor `acceptance` stage**, where it normalizes into `egress` and the runner's default-deny proxy applies it — the pre-existing ADR-050 control. On **every other stage** it is a declaration only, until E51 (#2133). The run-status per-entry `enforced` flag encodes exactly this split. |
 | `permissions.write` | The paths a stage's agent is expected to write. | Declared, audited (`stage_permissions_declared`) and surfaced (`permissions[]`), but **not enforced anywhere**, until E51 (#2133). |
