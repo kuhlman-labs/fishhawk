@@ -5,6 +5,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
+
+	authdb "github.com/kuhlman-labs/fishhawk/backend/internal/auth/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 )
 
 func TestGeneratePlaintext_ProductPrefix(t *testing.T) {
@@ -124,4 +130,104 @@ func TestSession_IsExpired(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSessionForgeUser(t *testing.T) {
+	want := identity.ForgeUser{Provider: "github", Subject: "github:alice", Host: "forge.example:443", UserID: 71}
+	user := User{ID: uuid.NewString(), Provider: "github", GitHubLogin: "alice", GitHubUserID: 71}
+	session := Session{UserID: user.ID, observation: want}
+
+	t.Run("session-lifetime", func(t *testing.T) {
+		if SessionSlidingTTL != 24*time.Hour || SessionAbsoluteTTL != 7*24*time.Hour {
+			t.Error("session lifetime changed, review auth/README.md and ADR-005")
+		}
+	})
+	t.Run("value-copy", func(t *testing.T) {
+		got := session.VerifiedForgeUser(&user)
+		if got != want {
+			t.Fatalf("observation = %+v", got)
+		}
+		got.Host = "other.example"
+		if again := session.VerifiedForgeUser(&user); again != want || again == got {
+			t.Fatal("caller changed session observation")
+		}
+	})
+	t.Run("nil-user", func(t *testing.T) {
+		if got := session.VerifiedForgeUser(nil); got != (identity.ForgeUser{}) {
+			t.Errorf("nil user got %+v", got)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		change func(*Session, *User)
+	}{
+		{"absent", func(s *Session, _ *User) { s.observation = identity.ForgeUser{} }},
+		{"wrong-user", func(_ *Session, u *User) { u.ID = uuid.NewString() }},
+		{"missing-link", func(s *Session, u *User) { s.UserID = ""; u.ID = "" }},
+		{"empty-provider", func(_ *Session, u *User) { u.Provider = "" }},
+		{"provider-mismatch", func(_ *Session, u *User) { u.Provider = "gitlab" }},
+		{"login-drift", func(_ *Session, u *User) { u.GitHubLogin = "bob" }},
+		{"changed-id", func(_ *Session, u *User) { u.GitHubUserID++ }},
+		{"missing-host", func(s *Session, _ *User) { s.observation.Host = "" }},
+		{"bad-host", func(s *Session, _ *User) { s.observation.Host = "FORGE.example" }},
+		{"invalid-provider", func(s *Session, u *User) {
+			u.Provider = "other"
+			s.observation.Provider = u.Provider
+			s.observation.Subject = "other:alice"
+		}},
+		{"invalid-id", func(s *Session, u *User) { s.observation.UserID = -1; u.GitHubUserID = -1 }},
+		{"blank-login", func(s *Session, u *User) { s.observation.Subject = "github: "; u.GitHubLogin = " " }},
+		{"unqualified", func(s *Session, _ *User) { s.observation.Subject = "alice" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, u := session, user
+			tc.change(&s, &u)
+			if got := s.VerifiedForgeUser(&u); got != (identity.ForgeUser{}) {
+				t.Errorf("unexpected sign-in evidence %+v", got)
+			}
+		})
+	}
+}
+
+func TestRowToSessionPartialObservation(t *testing.T) {
+	subject, host, id := "github:alice", "forge.example", int64(71)
+	for name, row := range map[string]authdb.Session{
+		"missing-subject": {ForgeHost: &host, ForgeUserID: &id},
+		"missing-host":    {ForgeSubject: &subject, ForgeUserID: &id},
+		"missing-id":      {ForgeSubject: &subject, ForgeHost: &host},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := rowToSession(row).observation; got != (identity.ForgeUser{}) {
+				t.Errorf("partial row decoded as %+v", got)
+			}
+		})
+	}
+}
+
+// Construct an invalid observation directly so no OAuth guard can mask the
+// persistence check. The host is nonblank and passes the database CHECK.
+func TestSignInInvalidObservation_Postgres(t *testing.T) {
+	t.Run("bad-host", func(t *testing.T) {
+		ctx := t.Context()
+		pool := pgtest.NewPool(t)
+		read, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer read.Release()
+		p := GitHubProfile{ID: 71, Login: "alice", observation: identity.ForgeUser{
+			Provider: "github", Subject: "github:alice", Host: "FORGE.example", UserID: 71,
+		}}
+		u, s, err := NewPostgresRepository(pool).SignIn(ctx, "github", p, uuid.Nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var empty bool
+		if err := read.QueryRow(ctx, `SELECT forge_subject IS NULL AND forge_host IS NULL AND forge_user_id IS NULL FROM sessions WHERE id=$1`, s.ID).Scan(&empty); err != nil || !empty {
+			t.Fatalf("invalid observation must leave three SQL NULLs: empty=%t err=%v", empty, err)
+		}
+		if got := s.VerifiedForgeUser(u); got != (identity.ForgeUser{}) {
+			t.Errorf("invalid observation returned %+v", got)
+		}
+	})
 }

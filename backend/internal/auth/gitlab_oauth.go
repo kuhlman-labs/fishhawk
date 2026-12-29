@@ -8,7 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // GitLabOAuthURLs lets tests substitute httptest.Server URLs for a
@@ -66,7 +67,7 @@ type GitLabOAuth struct {
 // callbackURL is the publicly-reachable URL of /v0/auth/gitlab/callback.
 // A non-empty urls field overrides the derived endpoint (tests point it at
 // an httptest.Server).
-func NewGitLabOAuth(baseURL, clientID, clientSecret, callbackURL string, urls GitLabOAuthURLs) *GitLabOAuth {
+func NewGitLabOAuth(baseURL, clientID, clientSecret, callbackURL string, urls GitLabOAuthURLs, options ...OAuthOption) *GitLabOAuth {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if urls.AuthorizeURL == "" {
 		urls.AuthorizeURL = base + "/oauth/authorize"
@@ -82,7 +83,7 @@ func NewGitLabOAuth(baseURL, clientID, clientSecret, callbackURL string, urls Gi
 		clientSecret: clientSecret,
 		callbackURL:  callbackURL,
 		urls:         urls,
-		http:         &http.Client{Timeout: 30 * time.Second},
+		http:         newOAuthClient(options),
 	}
 }
 
@@ -101,6 +102,37 @@ func (g *GitLabOAuth) AuthorizeURL(state string) string {
 	q.Set("scope", gitLabReadAPIScope)
 	q.Set("state", state)
 	return g.urls.AuthorizeURL + "?" + q.Encode()
+}
+
+// ExchangeForSession exchanges the callback code and remembers whether
+// the token came directly from this client's configured endpoint.
+func (g GitLabOAuth) ExchangeForSession(ctx context.Context, code string) (OAuthExchange, error) {
+	client, hops := observeOAuth(g.http)
+	exchange := OAuthExchange{
+		client: g.http, provider: identity.ProviderGitLab,
+		authorizeURL: g.urls.AuthorizeURL, tokenURL: g.urls.TokenURL,
+	}
+	g.http = client
+	token, err := g.ExchangeCode(ctx, code)
+	if err != nil {
+		return OAuthExchange{}, err
+	}
+	exchange.token, exchange.direct = token, hops.count == 1
+	return exchange, nil
+}
+
+// FetchSessionProfile performs the callback's single profile read. Uncertain
+// provenance leaves the ordinary sign-in profile intact.
+func (g GitLabOAuth) FetchSessionProfile(ctx context.Context, exchange OAuthExchange) (*GitHubProfile, error) {
+	original := g.http
+	client, hops := observeOAuth(original)
+	g.http = client
+	profile, err := g.FetchProfile(ctx, exchange.token)
+	if err != nil {
+		return nil, err
+	}
+	exchange.observeProfile(profile, original, hops, g.urls.UserURL)
+	return profile, nil
 }
 
 // ExchangeCode swaps an authorization code for an access token via

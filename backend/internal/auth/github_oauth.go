@@ -9,7 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // GitHub's published OAuth endpoints. Override via NewGitHubOAuth's
@@ -85,7 +86,7 @@ type GitHubOAuth struct {
 // NewGitHubOAuth returns a configured client. clientID +
 // clientSecret are the GitHub OAuth App credentials; callbackURL
 // is the publicly-reachable URL of /v0/auth/github/callback.
-func NewGitHubOAuth(clientID, clientSecret, callbackURL string, urls OAuthURLs) *GitHubOAuth {
+func NewGitHubOAuth(clientID, clientSecret, callbackURL string, urls OAuthURLs, options ...OAuthOption) *GitHubOAuth {
 	if urls.AuthorizeURL == "" {
 		urls.AuthorizeURL = defaultAuthorizeURL
 	}
@@ -103,7 +104,7 @@ func NewGitHubOAuth(clientID, clientSecret, callbackURL string, urls OAuthURLs) 
 		clientSecret: clientSecret,
 		callbackURL:  callbackURL,
 		urls:         urls,
-		http:         &http.Client{Timeout: 30 * time.Second},
+		http:         newOAuthClient(options),
 	}
 }
 
@@ -120,6 +121,37 @@ func (g *GitHubOAuth) AuthorizeURL(state string) string {
 	q.Set("state", state)
 	q.Set("allow_signup", "false")
 	return g.urls.AuthorizeURL + "?" + q.Encode()
+}
+
+// ExchangeForSession exchanges the callback code and remembers whether
+// the token came directly from this client's configured endpoint.
+func (g GitHubOAuth) ExchangeForSession(ctx context.Context, code string) (OAuthExchange, error) {
+	client, hops := observeOAuth(g.http)
+	exchange := OAuthExchange{
+		client: g.http, provider: identity.ProviderGitHub,
+		authorizeURL: g.urls.AuthorizeURL, tokenURL: g.urls.TokenURL,
+	}
+	g.http = client
+	token, err := g.ExchangeCode(ctx, code)
+	if err != nil {
+		return OAuthExchange{}, err
+	}
+	exchange.token, exchange.direct = token, hops.count == 1
+	return exchange, nil
+}
+
+// FetchSessionProfile performs the callback's single profile read. Uncertain
+// provenance leaves the ordinary sign-in profile intact.
+func (g GitHubOAuth) FetchSessionProfile(ctx context.Context, exchange OAuthExchange) (*GitHubProfile, error) {
+	original := g.http
+	client, hops := observeOAuth(original)
+	g.http = client
+	profile, err := g.FetchProfile(ctx, exchange.token)
+	if err != nil {
+		return nil, err
+	}
+	exchange.observeProfile(profile, original, hops, g.urls.UserURL)
+	return profile, nil
 }
 
 // ExchangeCode swaps an authorization code for an access token.

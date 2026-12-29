@@ -310,7 +310,7 @@ func observeCallerPermission(ctx context.Context, observer identity.DeviceIdenti
 }
 
 // callerForgeID returns the forge account id's credential is bound to. A
-// browser session carries the numeric ID its sign-in recorded and a dedicated
+// browser session carries its sign-in ID and host when recorded. A dedicated
 // device credential carries host and ID. No other credential proves one.
 func callerForgeID(id Identity, provider string) (identity.ForgeUser, bool) {
 	if identity.ProviderOf(id.Subject) != provider || strings.TrimPrefix(id.Subject, provider+":") == "" {
@@ -320,6 +320,7 @@ func callerForgeID(id Identity, provider string) (identity.ForgeUser, bool) {
 	switch {
 	case id.SessionID != "" && id.TokenID == "":
 		user.UserID = id.sessionForgeUserID
+		user.Host = id.cookieForgeUser.Host
 	case id.TokenID != "" && id.forgeProvider == provider && id.forgeHost != "":
 		user.Host, user.UserID = id.forgeHost, id.forgeUserID
 	}
