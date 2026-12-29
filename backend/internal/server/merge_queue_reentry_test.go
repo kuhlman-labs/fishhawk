@@ -512,7 +512,7 @@ func TestRunMergeQueueYieldReprobe_ReentersThroughTheTicker(t *testing.T) {
 	w := newMQMWorld(t)
 	r, ej := w.rentReady("a", mcvDelegatedV0SpecYAML)
 	ctx, cancel := context.WithCancel(context.Background())
-	go w.srv.RunMergeQueueYieldReprobe(ctx, 5*time.Millisecond)
+	w.srv.StartMergeQueueYieldReprobe(ctx, 5*time.Millisecond)
 	deadline := time.Now().Add(timescale.D(10 * time.Second))
 	for !w.reentryCommitted(r, ej) {
 		if time.Now().After(deadline) {

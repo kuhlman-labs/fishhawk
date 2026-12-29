@@ -9187,14 +9187,19 @@ else
 # Probe rows run in a real $( ) with PATH fully replaced by <stubdir>:/usr/bin:/bin,
 # so the real `claude` can never run; .env files are synthetic, under a temp
 # REPO_ROOT. Only pids the fixtures recorded are ever signalled here, by pid, never
-# a process group. Elapsed bounds are margins, not measurements: expiry rows run
-# 1s + 1s against 20s stubs and fast rows run against a bound of 8s or 20s, so
-# SRP_SLOW separates them on a loaded host. The one exception is the issue's own
-# limit, which SRP-d asserts at the default constants.
+# a process group. Elapsed bounds are margins, not measurements: most expiry rows
+# run SRP_BOUND + 1s against 20s stubs and fast rows run against a bound of 8s or
+# 20s, so SRP_SLOW separates them on a loaded host. The one exception is the issue's
+# own limit, which SRP-d asserts at the default constants.
+#
+# SRP_BOUND must outlast a slow start, because these rows also check what the stub
+# did after it started: at 1s a late stub was stopped before its first line and the
+# row failed (#6605).
 # BEGIN #4875 HELPERS
 zmodload zsh/datetime
 zmodload zsh/system
 SRP_SLOW=10
+SRP_BOUND=3
 srp_t_lines=()
 
 _srp_new() {
@@ -9202,7 +9207,7 @@ _srp_new() {
   srp_bin="${srp_dir}/bin"
   srp_tmp="${srp_dir}/tmp"
   srp_klog="${srp_dir}/kill.log"
-  srp_timeout=1
+  srp_timeout=$SRP_BOUND
   srp_grace=1
   srp_merge=0
   srp_rc=0
@@ -9248,12 +9253,14 @@ STUB
 # its own TERM trap. The holder ignores TERM (an ignored signal stays ignored across
 # exec), so the wait ends only through the stub's own trap, whatever order the
 # descendants are signalled in. The holder pid is recorded so _srp_end can reap it.
+# It sleeps longer than the other stubs: in SRP-c2 it must still run after the bound
+# and a full _srp_gone poll, which are slow on a loaded host.
 _srp_stub_clean_term() {
   _srp_stub claude <<'STUB'
 echo $$ > "$SRP_D/stub.pid"
 trap 'echo term > "$SRP_D/term.marker"; exit 0' TERM
 echo "command: fishhawk-mcp-shim"
-(trap "" TERM; exec sleep 20) &
+(trap "" TERM; exec sleep 40) &
 holder=$!
 echo "$holder" > "$SRP_D/holder.pid"
 while kill -0 "$holder" 2>/dev/null; do wait "$holder"; done

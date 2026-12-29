@@ -5,7 +5,7 @@ package server
 // fixup_routed true) rejoins the merge queue at the TAIL (ADR-093 Q2) once
 // that fix-up has pushed and the run is merge-queue eligible again, with no
 // operator action. sweepMergeQueueReentries runs on the yield re-probe ticker
-// (RunMergeQueueYieldReprobe), after sweepMergeQueueYields.
+// (runMergeQueueYieldReprobe), after sweepMergeQueueYields.
 //
 // Each mergequeue.ReentryReader candidate (an ejected verify_failed row with
 // merge intent, still its run's newest row, on a non-terminal run) is
