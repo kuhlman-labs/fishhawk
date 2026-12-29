@@ -2,27 +2,45 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/allstop"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/mergequeue"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
 // The officer of the watch's arm of the all-stop verbs (#6185), on the
 // memory seat store and the fake all-stop store with the decision-point
-// audience stubbed. The Postgres paths are repository_all_stop_watch_pg_test.go.
+// audience stubbed. Lease ordering uses the independent watchLeasePG
+// fixture below. The general act tests live in repository_all_stop_watch_pg_test.go.
 
 // watchAllStopFixture is one server with a watch seat on allStopVerbRepo.
 type watchAllStopFixture struct {
@@ -52,7 +70,10 @@ func newWatchAllStopFixture(t *testing.T, grants ...string) *watchAllStopFixture
 		f.audienceCalls++
 		return watchAudience{Runs: f.audienceRuns}, f.audienceErr
 	}
-	t.Cleanup(func() { watchAllStopAudience = prev })
+	t.Cleanup(func() {
+		drainWatchAllStop(f.s)
+		watchAllStopAudience = prev
+	})
 	return f
 }
 
@@ -83,15 +104,8 @@ func (f *watchAllStopFixture) serveAs(t *testing.T, method, target, body string,
 	}
 	req = req.WithContext(ctx)
 	w := httptest.NewRecorder()
-	switch {
-	case method == http.MethodGet:
-		f.s.handleGetAllStop(w, req)
-	case strings.HasSuffix(target, "/engage"):
-		f.s.handleAllStopEngage(w, req)
-	default:
-		f.s.handleAllStopRelease(w, req)
-	}
-	f.s.waitWatchActNotices()
+	f.s.routeHandler().ServeHTTP(w, req)
+	drainWatchAllStop(f.s)
 	return w
 }
 
@@ -920,5 +934,1220 @@ func TestAllStopVerbs_NestedCoordinate(t *testing.T) {
 				t.Fatalf("denied = %d %s; want 403 repo_forbidden", w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+// Both fixtures inspect committed effects only after all local sinks finish.
+func drainWatchAllStop(s *Server) {
+	s.waitWatchActNotices()
+	s.waitHoldNotices()
+	s.bgMergeQueuePump.Wait()
+}
+
+func TestWatchAllStop_Drain(t *testing.T) {
+	for _, hold := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hold=%t", hold), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newWatchAllStopFixture(t)
+				group := &f.s.bgWatchActNotices
+				if hold {
+					group = &f.s.bgHoldNotices
+				}
+				release, inspected := make(chan struct{}), make(chan struct{})
+				group.Go(func() { <-release })
+				go func() {
+					f.serve(t, http.MethodGet, "/v0/all-stop?repo="+allStopVerbRepo, "", false)
+					close(inspected)
+				}()
+				synctest.Wait()
+				select {
+				case <-inspected:
+					t.Error("inspection reached before worker finished")
+				default:
+				}
+				close(release)
+				<-inspected
+			})
+		})
+	}
+}
+
+type leaseReadFunc func(context.Context, pgx.Tx, *uuid.UUID, string) (bool, error)
+
+func (fn leaseReadFunc) Active(ctx context.Context, tx pgx.Tx, part *uuid.UUID, repo string) (bool, error) {
+	return fn(ctx, tx, part, repo)
+}
+
+// watchLeasePG owns an isolated publication table. Reserve a backend before
+// starting any seat transaction so observations cannot use its connection.
+type watchLeasePG struct {
+	t        *testing.T
+	ctx      context.Context
+	pool     *pgxpool.Pool
+	observer *pgxpool.Conn
+	a, b     uuid.UUID
+	s        *Server
+	handler  http.Handler
+	store    *allstop.Store
+	seats    *watchseat.PostgresRepository
+	queue    *mcqFaultStore
+	mu       sync.Mutex
+	sent     []string
+}
+
+func newWatchLeasePG(t *testing.T) *watchLeasePG {
+	t.Helper()
+	pool := pgtest.NewPool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(45*time.Second))
+	t.Cleanup(cancel)
+	obs, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(obs.Release)
+	f := &watchLeasePG{t: t, ctx: ctx, pool: pool, observer: obs, a: uuid.New(), b: uuid.New(),
+		store: allstop.NewStore(pool), seats: watchseat.NewPostgresRepository(pool)}
+	if _, err := pool.Exec(ctx, `CREATE TABLE test_leases (account_id uuid, repo text NOT NULL, active boolean NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO accounts (id, account_key) VALUES ($1,'A'), ($2,'B')`, f.a, f.b); err != nil {
+		t.Fatal(err)
+	}
+	f.queue = &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) {
+		return []mergequeue.Base{{Repo: allStopVerbRepo, BaseRef: "main", AccountID: f.a.String()}}, nil
+	}, admitNext: func(mergequeue.Base) (mergequeue.Admission, error) { return mergequeue.Admission{}, nil }}
+	f.s = New(Config{Addr: "127.0.0.1:0", AllStopStore: f.store, WatchSeatRepo: f.seats, MergeQueue: f.queue,
+		RunRepo: run.NewPostgresRepository(pool), AuditRepo: audit.NewPostgresRepository(pool),
+		AuditSequence: audit.NewSequenceReader(pool), CaptainStore: captain.NewStore(pool), CharterLeases: leaseReadFunc(f.active)})
+	f.handler = f.s.routeHandler()
+	setVar(t, &watchCrewSendReady, func(*Server) bool { return true })
+	setVar(t, &watchCrewSend, func(_ *Server, _ context.Context, p crewmessage.SendParams) (int64, error) {
+		if _, err := crewmessage.Parse(p.RawMessage); err != nil {
+			return 0, err
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.sent = append(f.sent, string(p.RawMessage))
+		return int64(len(f.sent)), nil
+	})
+	t.Cleanup(func() { drainWatchAllStop(f.s) })
+	return f
+}
+
+func (f *watchLeasePG) attach(part *uuid.UUID, repo string) watchseat.Seat {
+	f.t.Helper()
+	tokens := apitoken.NewPostgresRepository(f.pool)
+	scopes := []string{"read:runs", "write:runs"}
+	var token *apitoken.Token
+	var err error
+	account := ""
+	if part == nil {
+		token, err = tokens.Issue(f.ctx, watchseat.SubjectPrefix+repo, scopes)
+	} else {
+		account = part.String()
+		token, err = tokens.IssueForAccount(f.ctx, watchseat.SubjectPrefix+repo, scopes, account)
+	}
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	seat, err := f.seats.Attach(f.ctx, watchseat.AttachParams{AccountID: account, Repository: repo, Grants: []string{watchseat.GrantAllStop},
+		TokenID: token.ID.String(), AttachedBy: "github:captain", CaptainSubject: "github:captain", CaptainSequence: 1, ProofBasis: "test"})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	newAudiencePGOn(f.t, f.pool).createRunsIn(f.t, repo, 1, part, run.StateRunning)
+	return seat
+}
+
+// Seed the fold directly, without going through the handler or dispatching
+// any notices. Every act under test has a live recipient.
+func (f *watchLeasePG) seed(seat watchseat.Seat) string {
+	f.t.Helper()
+	part := parseAccountUUID(seat.AccountID)
+	now := f.s.nowFunc().UTC()
+	exp := now.Add(time.Hour)
+	applied, err := f.store.Apply(f.ctx, allstop.ApplyParams{
+		Repo: seat.Repository, Actor: seat.Subject(), ActorKind: audit.ActorAgent, Partition: part, Timestamp: now,
+	}, func(st allstop.State) (allstop.Event, error) {
+		return allstop.Engage(st, allstop.EngageInput{Repo: seat.Repository, Partition: part, Actor: seat.Subject(), Agent: true,
+			ActorKind: string(audit.ActorAgent), Reason: "watch hold", ExpiresAt: &exp, Now: now, WatchMaxExpiry: 24 * time.Hour,
+			Watch: &allstop.WatchOwner{SeatID: seat.ID, Generation: seat.Generation}})
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return applied.Event.StopID
+}
+
+func (f *watchLeasePG) serve(ctx context.Context, seat watchseat.Seat, act allStopAct, body string) *httptest.ResponseRecorder {
+	method, path := http.MethodPost, "/v0/all-stop/"+string(act)
+	if act == allStopActStatus {
+		method, path = http.MethodGet, "/v0/all-stop?repo="+seat.Repository
+	}
+	id := Identity{Subject: seat.Subject(), TokenID: seat.TokenID, AccountID: seat.AccountID, Scopes: []string{"read:runs", "write:runs"}}
+	ctx = withWatchSeat(context.WithValue(ctx, ctxKeyIdentity, id), &seat)
+	w := httptest.NewRecorder()
+	f.handler.ServeHTTP(w, httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body)))
+	drainWatchAllStop(f.s)
+	return w
+}
+
+func (f *watchLeasePG) release(seat watchseat.Seat, stop string) *httptest.ResponseRecorder {
+	return f.serve(f.ctx, seat, allStopActRelease, releaseBody(seat.Repository, stop))
+}
+
+func (f *watchLeasePG) active(ctx context.Context, tx pgx.Tx, part *uuid.UUID, repo string) (bool, error) {
+	query := f.pool.QueryRow
+	if tx != nil {
+		query = tx.QueryRow
+	}
+	var found bool
+	err := query(ctx, `SELECT EXISTS(SELECT FROM test_leases WHERE active AND repo=$1
+		AND ($2::uuid IS NULL OR account_id IS NULL OR account_id=$2))`, repo, part).Scan(&found)
+	return found, err
+}
+
+func (f *watchLeasePG) count(sql string, args ...any) int {
+	f.t.Helper()
+	var n int
+	if err := f.observer.QueryRow(f.ctx, sql, args...).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
+func (f *watchLeasePG) check(seat watchseat.Seat, stop string, w *httptest.ResponseRecorder, status int, code string) {
+	f.t.Helper()
+	t := f.t
+	if w.Code != status || (code != "" && allStopErrCode(t, w) != code) {
+		t.Errorf("got %d %s, want %d %s", w.Code, w.Body, status, code)
+	}
+	for _, marker := range []string{f.a.String(), f.b.String(), "lease-secret", "hidden-source", "private-db"} {
+		if strings.Contains(w.Body.String(), marker) {
+			t.Errorf("leaked %q in %s", marker, w.Body)
+		}
+	}
+	state, err := f.store.Read(f.ctx, parseAccountUUID(seat.AccountID), seat.Repository)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acts := func(cat string) int {
+		return f.count(`SELECT count(*) FROM audit_entries WHERE category=$1 AND payload->>'stop_id'=$2`, cat, stop)
+	}
+	refusals := f.count(`SELECT count(*) FROM audit_entries WHERE category='watch_action_refused'`)
+	if status == http.StatusOK {
+		if refusals != 0 || len(state.Engaged) != 0 || len(state.Released) != 1 || acts(allstop.CategoryReleased) != 1 ||
+			f.queue.called("ActiveBases") != 1 || f.queue.called("AdmitNext") != 1 || len(f.sent) != 1 {
+			t.Fatalf("release: refused=%d engaged=%d released=%d pump=%d admits=%d sent=%d", refusals, len(state.Engaged), len(state.Released), f.queue.called("ActiveBases"), f.queue.called("AdmitNext"), len(f.sent))
+		}
+		return
+	}
+	if refusals != 1 || f.count(`SELECT count(*) FROM audit_entries WHERE category='watch_action_refused' AND run_id IS NULL AND payload->>'code'=$1`, code) != 1 {
+		t.Errorf("want one global refusal %s, got %d total refusals", code, refusals)
+	}
+	wantEngaged := 1
+	if stop == "" {
+		wantEngaged = 0
+	}
+	engages := f.count(`SELECT count(*) FROM audit_entries WHERE category=$1`, allstop.CategoryEngaged)
+	effects := f.count(`SELECT count(*) FROM audit_entries WHERE category=ANY($1)`,
+		[]string{allstop.CategoryReleased, allstop.CategoryWatchPage, CategoryWatchActNotice, "crew_message_sent"})
+	if len(state.Engaged) != wantEngaged || (wantEngaged == 1 && state.Engaged[0].StopID != stop) || len(state.Released) != 0 ||
+		engages != wantEngaged || effects != 0 ||
+		f.queue.called("ActiveBases") != 0 || f.queue.called("AdmitNext") != 0 || len(f.sent) != 0 {
+		t.Errorf("refused act changed state: engaged=%d released=%d pump=%d sent=%d engage rows=%d other effects=%d",
+			len(state.Engaged), len(state.Released), f.queue.called("ActiveBases"), len(f.sent), engages, effects)
+	}
+}
+
+const (
+	leaseForbidden   = "watch_all_stop_release_charter_lease"
+	leaseUnavailable = "charter_lease_unverifiable"
+)
+
+func TestWatchAllStopPG_CharterLease(t *testing.T) {
+	for _, tc := range []struct {
+		name, fast, locked string
+		status             int
+		code               string
+	}{
+		{"fast active", "active", "", 403, leaseForbidden},
+		{"fast error", "error", "", 503, leaseUnavailable},
+		{"locked active", "", "active", 403, leaseForbidden},
+		{"locked error", "", "error", 503, leaseUnavailable},
+		{"both clear", "", "", 200, ""},
+		{"nil reader", "", "", 200, ""},
+		{"not owner", "", "", 403, "watch_all_stop_not_owned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWatchLeasePG(t)
+			seat := f.attach(&f.a, allStopVerbRepo)
+			owner := seat
+			if tc.name == "not owner" {
+				owner.Generation++
+			}
+			stop := f.seed(owner)
+			var calls []string
+			if tc.name == "nil reader" {
+				f.s.cfg.CharterLeases = nil
+			} else {
+				f.s.cfg.CharterLeases = leaseReadFunc(func(_ context.Context, tx pgx.Tx, _ *uuid.UUID, _ string) (bool, error) {
+					answer := tc.fast
+					if tx != nil {
+						calls = append(calls, "locked")
+						answer = tc.locked
+					} else {
+						calls = append(calls, "fast")
+					}
+					if answer == "error" {
+						return false, errors.New("private-db lease-secret")
+					}
+					return answer == "active", nil
+				})
+			}
+			setVar(t, &watchAllStopAudience, func(ctx context.Context, tx pgx.Tx, part *uuid.UUID, repo string) (watchAudience, error) {
+				calls = append(calls, "audience")
+				return watchAllStopAudienceTx(ctx, tx, part, repo)
+			})
+			f.check(seat, stop, f.release(seat, stop), tc.status, tc.code)
+			want := "fast locked audience"
+			switch {
+			case tc.name == "not owner":
+				want = ""
+			case tc.name == "nil reader":
+				want = "audience"
+			case tc.fast != "":
+				want = "fast"
+			case tc.locked != "":
+				want = "fast locked"
+			}
+			if strings.Join(calls, " ") != want {
+				t.Fatalf("read order %v, want %s", calls, want)
+			}
+		})
+	}
+}
+
+// Each read gets the whole matrix independently. A forced clear on the
+// other read makes a skipped or mis-scoped query observable at commit.
+func TestWatchAllStopPG_LeaseScope(t *testing.T) {
+	public := map[int]string{}
+	for _, tc := range []struct {
+		stop, lease             string
+		inactive, other, hidden bool
+		want                    int
+	}{
+		{"A", "A", false, false, false, 403},
+		{"A", "NULL", false, false, false, 403},
+		{"A", "B", false, false, false, 200},
+		{"A", "A", true, false, false, 200},
+		{"A", "A", false, true, false, 200},
+		{"NULL", "A", false, false, false, 403},
+		{"NULL", "B", false, false, false, 403},
+		{"NULL", "NULL", false, false, false, 403},
+		{"NULL", "none", false, false, false, 200},
+		{"A", "NULL", false, false, true, 503},
+		{"NULL", "A", false, false, true, 503},
+	} {
+		for _, locked := range []bool{false, true} {
+			name := fmt.Sprintf("stop=%s/lease=%s/inactive=%t/other=%t/hidden=%t/locked=%t", tc.stop, tc.lease, tc.inactive, tc.other, tc.hidden, locked)
+			t.Run(name, func(t *testing.T) {
+				f := newWatchLeasePG(t)
+				parts := map[string]*uuid.UUID{"A": &f.a, "B": &f.b, "NULL": nil}
+				part := parts[tc.stop]
+				seat := f.attach(part, allStopVerbRepo)
+				stop := f.seed(seat)
+				repo := seat.Repository
+				if tc.other {
+					repo = strings.ToUpper(repo)
+				}
+				if tc.lease != "none" {
+					if _, err := f.pool.Exec(f.ctx, "INSERT INTO test_leases VALUES ($1,$2,$3)", parts[tc.lease], repo, !tc.inactive); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var fast, deciding int
+				f.s.cfg.CharterLeases = leaseReadFunc(func(ctx context.Context, tx pgx.Tx, p *uuid.UUID, r string) (bool, error) {
+					if tx == nil {
+						fast++
+					} else {
+						deciding++
+					}
+					if r != seat.Repository || (part == nil) != (p == nil) || (part != nil && p != nil && *p != *part) {
+						t.Errorf("lease query on %v %q, want %v %q", p, r, part, seat.Repository)
+					}
+					if locked != (tx != nil) {
+						return false, nil
+					}
+					if tc.hidden {
+						return false, fmt.Errorf("hidden-source %v lease-secret", parts[tc.lease])
+					}
+					return f.active(ctx, tx, p, r)
+				})
+				w := f.release(seat, stop)
+				f.check(seat, stop, w, tc.want, map[int]string{403: leaseForbidden, 503: leaseUnavailable}[tc.want])
+				wantLocked := 1
+				if !locked && tc.want != 200 {
+					wantLocked = 0
+				}
+				if fast != 1 || deciding != wantLocked {
+					t.Errorf("fast=%d deciding=%d, want 1 and %d", fast, deciding, wantLocked)
+				}
+				if tc.want != 200 {
+					// No request ID middleware here: compare the whole public answer.
+					if prev := public[tc.want]; prev != "" && prev != w.Body.String() {
+						t.Errorf("source-dependent refusal: %s vs %s", prev, w.Body)
+					}
+					public[tc.want] = w.Body.String()
+				}
+			})
+		}
+	}
+
+	t.Run("captain and non-release bypass", func(t *testing.T) {
+		f := newWatchLeasePG(t)
+		seat := f.attach(nil, allStopVerbRepo)
+		f.s.cfg.CharterLeases = leaseReadFunc(func(context.Context, pgx.Tx, *uuid.UUID, string) (bool, error) {
+			t.Error("unexpected lease read")
+			return true, nil
+		})
+		cp := captainPG{pool: f.pool, audit: f.s.cfg.AuditRepo, srv: f.s}
+		cp.seedCaptain(t, seat.Repository, "github:cap")
+		eng := f.serve(f.ctx, seat, allStopActEngage, watchEngageBody(seat.Repository, inHours(1)))
+		var act allStopVerbResponse
+		if eng.Code != 200 || json.Unmarshal(eng.Body.Bytes(), &act) != nil {
+			t.Fatal(eng.Body)
+		}
+		if w := f.serve(f.ctx, seat, allStopActStatus, ""); w.Code != 200 {
+			t.Fatal(w.Body)
+		}
+		w := serveAllStop(t, f.s, http.MethodPost, "/v0/all-stop/release", releaseBody(seat.Repository, act.Stop.StopID), allStopHuman("github:cap", ""))
+		drainWatchAllStop(f.s)
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &act) != nil || act.ReleaseBasis != "captain" || act.Frozen ||
+			f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryReleased) != 1 {
+			t.Fatal(w.Body)
+		}
+		w = serveAllStop(t, f.s, http.MethodPost, "/v0/all-stop/engage", engageBody(seat.Repository, "human hold"), allStopHuman("github:cap", ""))
+		drainWatchAllStop(f.s)
+		if w.Code != 200 {
+			t.Fatal(w.Body)
+		}
+	})
+}
+
+// Keep the real store and seat transaction. Change just the input at the
+// boundary under test or pause before outer commit.
+type leaseSeatRepo struct {
+	watchseat.Repository
+	around func(context.Context, pgx.Tx, watchseat.Seat, func(context.Context, pgx.Tx, watchseat.Seat) error) error
+}
+
+func (r leaseSeatRepo) WithLiveSeat(ctx context.Context, account, id string, fn func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+	return r.Repository.WithLiveSeat(ctx, account, id, func(c context.Context, tx pgx.Tx, s watchseat.Seat) error {
+		return r.around(c, tx, s, fn)
+	})
+}
+
+type leaseApplyStore struct {
+	AllStopStore
+	before func(context.Context, *allstop.ApplyParams)
+}
+
+func (s leaseApplyStore) Apply(ctx context.Context, p allstop.ApplyParams, decide func(allstop.State) (allstop.Event, error)) (*allstop.Applied, error) {
+	s.before(ctx, &p)
+	return s.AllStopStore.Apply(ctx, p, decide)
+}
+
+func TestAllStopWatch_LeaseMissingTx(t *testing.T) {
+	for _, missing := range []string{"seat", "savepoint"} {
+		t.Run(missing, func(t *testing.T) {
+			f := newWatchLeasePG(t)
+			seat := f.attach(&f.a, allStopVerbRepo)
+			stop := f.seed(seat)
+			var reads, applies int
+			f.s.cfg.CharterLeases = leaseReadFunc(func(context.Context, pgx.Tx, *uuid.UUID, string) (bool, error) {
+				reads++
+				return false, nil
+			})
+			f.s.cfg.WatchSeatRepo = leaseSeatRepo{f.seats, func(ctx context.Context, tx pgx.Tx, s watchseat.Seat, fn func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+				if missing == "seat" {
+					tx = nil
+				}
+				return fn(ctx, tx, s)
+			}}
+			f.s.cfg.AllStopStore = leaseApplyStore{f.store, func(_ context.Context, p *allstop.ApplyParams) {
+				applies++
+				if missing == "savepoint" {
+					next := p.InLock
+					p.InLock = func(ctx context.Context, _ pgx.Tx) error { return next(ctx, nil) }
+				}
+			}}
+			f.check(seat, stop, f.release(seat, stop), 503, leaseUnavailable)
+			want := 1
+			if missing == "seat" {
+				want = 0
+			}
+			if applies != want || reads != 1 {
+				t.Fatalf("Apply=%d reads=%d, want %d and 1", applies, reads, want)
+			}
+			if err := checkLockedCharterLease(f.ctx, f.s.cfg.CharterLeases, nil, &f.a, seat.Repository); !errors.Is(err, errCharterLeaseUnverifiable) || reads != 1 {
+				t.Fatalf("nil deciding tx: %v reads=%d", err, reads)
+			}
+		})
+	}
+}
+
+type leaseIsolationFault struct{ pgx.Tx }
+type leaseBrokenRow struct{}
+
+func (leaseBrokenRow) Scan(dest ...any) error {
+	// Leave a plausible value behind, so the isolation level comparison
+	// cannot mask a dropped Scan error check.
+	if level, ok := dest[0].(*string); ok {
+		*level = string(pgx.ReadCommitted)
+	}
+	return errors.New("private-db")
+}
+
+func (tx leaseIsolationFault) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if sql == "SHOW transaction_isolation" {
+		return leaseBrokenRow{}
+	}
+	return tx.Tx.QueryRow(ctx, sql, args...)
+}
+
+func (f *watchLeasePG) seatPool(level pgx.TxIsoLevel, tracer pgx.QueryTracer) {
+	cfg := f.pool.Config()
+	cfg.MaxConns = 2
+	cfg.ConnConfig.Tracer = tracer
+	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = string(level)
+	pool, err := pgxpool.NewWithConfig(f.ctx, cfg)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { drainWatchAllStop(f.s); pool.Close() })
+	f.seats = watchseat.NewPostgresRepository(pool)
+	f.s.cfg.WatchSeatRepo = f.seats
+}
+
+func TestWatchAllStopPG_LeaseIsolation(t *testing.T) {
+	t.Run("pinned snapshot before NULL publication", func(t *testing.T) {
+		f := newWatchLeasePG(t)
+		f.seatPool(pgx.RepeatableRead, nil)
+		f.interleave(nil, &f.a, allStopVerbRepo, true, false, true)
+	})
+	for _, tc := range []struct {
+		level pgx.TxIsoLevel
+		fault bool
+	}{
+		{pgx.ReadCommitted, false}, {pgx.RepeatableRead, false}, {pgx.Serializable, false}, {pgx.ReadCommitted, true},
+	} {
+		t.Run(fmt.Sprintf("%s/fault=%t", tc.level, tc.fault), func(t *testing.T) {
+			f := newWatchLeasePG(t)
+			seat := f.attach(&f.a, allStopVerbRepo)
+			stop := f.seed(seat)
+			f.seatPool(tc.level, nil)
+			if tc.fault {
+				f.s.cfg.AllStopStore = leaseApplyStore{f.store, func(_ context.Context, p *allstop.ApplyParams) {
+					next := p.InLock
+					p.InLock = func(ctx context.Context, sp pgx.Tx) error { return next(ctx, leaseIsolationFault{sp}) }
+				}}
+			}
+			var fast, locked int
+			f.s.cfg.CharterLeases = leaseReadFunc(func(ctx context.Context, tx pgx.Tx, p *uuid.UUID, r string) (bool, error) {
+				if tx == nil {
+					fast++
+				} else {
+					locked++
+				}
+				return f.active(ctx, tx, p, r)
+			})
+			w := f.release(seat, stop)
+			want := 0
+			if tc.level == pgx.ReadCommitted && !tc.fault {
+				f.check(seat, stop, w, 200, "")
+				want = 1
+			} else {
+				f.check(seat, stop, w, 503, leaseUnavailable)
+			}
+			if fast != 1 || locked != want {
+				t.Errorf("reads fast=%d locked=%d, want 1 and %d", fast, locked, want)
+			}
+		})
+	}
+}
+
+func charterName(kind, table, name string) bool {
+	if kind == "category" && name == "run_rejected_missing_charter" || kind == "column" && table == "runs" && name == "requires_charter" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(name), "charter")
+}
+
+// Before ADR-101 adds storage, require a reader everywhere and remove the
+// nil fallback. Deliberately independent of migration numbers.
+func TestCharterLeaseReader_Tripwire(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	ctx := t.Context()
+	find := func(categories []string) []string {
+		var matches []string
+		for _, cat := range categories {
+			if charterName("category", "", cat) {
+				matches = append(matches, cat)
+			}
+		}
+		rows, err := pool.Query(ctx, `WITH relations AS (
+			SELECT oid,relname FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind IN ('r','p','v','m','f')
+		)
+		SELECT 'relation','',relname FROM relations
+		UNION ALL SELECT 'column',relname,attname FROM relations JOIN pg_attribute ON attrelid=relations.oid
+		WHERE attnum>0 AND NOT attisdropped ORDER BY 1,2,3`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var kind, table, name string
+			if err := rows.Scan(&kind, &table, &name); err != nil {
+				t.Fatal(err)
+			}
+			if charterName(kind, table, name) {
+				matches = append(matches, name)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return matches
+	}
+	if got := find(audit.KnownCategoryList()); len(got) != 0 {
+		t.Fatalf("possible charter storage %v: require CharterLeases on every replica and update the daemon, allstop and self-hosted contracts", got)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE charter_leases (id int);
+		CREATE VIEW repo_charter_grant AS SELECT id FROM charter_leases;
+		CREATE TABLE lease_probe (active_charter_id int, requires_charter bool)`); err != nil {
+		t.Fatal(err)
+	}
+	got := find([]string{"charter_issued", "repo_CHARTER_grant", "run_rejected_missing_charter", "run_rejected_missing_charter_v2"})
+	if strings.Join(got, " ") != "charter_issued repo_CHARTER_grant run_rejected_missing_charter_v2 active_charter_id requires_charter charter_leases repo_charter_grant" {
+		t.Fatalf("tripwire did not detect the seeded category, column, table and view: %v", got)
+	}
+	if charterName("column", "runs", "requires_charter") || !charterName("column", "runs", "requires_charter_v2") {
+		t.Fatal("expected only runs.requires_charter to be exempt")
+	}
+}
+
+// Reproduce captainLockKey and allStopLockKey independently. The high and
+// low halves of these bigint keys identify the exact wait in pg_locks.
+func leaseLockKey(namespace string, part *uuid.UUID, repo string) int64 {
+	h := sha256.New()
+	h.Write([]byte("fishhawk:" + namespace + ":"))
+	if part == nil {
+		h.Write([]byte("untenanted"))
+	} else {
+		h.Write(part[:])
+	}
+	h.Write([]byte{0})
+	h.Write([]byte(repo))
+	return int64(binary.BigEndian.Uint64(h.Sum(nil)[:8])) //nolint:gosec // signed advisory key
+}
+
+const leaseLocksSQL = ` FROM pg_locks WHERE locktype='advisory' AND objsubid=1
+	AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND pid=$1
+	AND classid::bigint=(($2::bigint >> 32) & 4294967295) AND objid::bigint=($2::bigint & 4294967295)`
+
+func (f *watchLeasePG) lockMode(pid uint32, key int64, mode string) bool {
+	return f.count("SELECT count(*)"+leaseLocksSQL+" AND granted AND mode=$3", pid, key, mode) == 1
+}
+
+func (f *watchLeasePG) waitBlocked(waiter, holder uint32, key int64) {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, timescale.D(3*time.Second))
+	defer cancel()
+	for {
+		var waiting bool
+		err := f.observer.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+leaseLocksSQL+
+			" AND NOT granted AND $3::int=ANY(pg_blocking_pids(pid)))", waiter, key, holder).Scan(&waiting)
+		if waiting {
+			return
+		}
+		if err != nil || ctx.Err() != nil {
+			f.t.Fatalf("no record wait: PID %d behind %d on %d: %v", waiter, holder, key, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (f *watchLeasePG) beginActivation(part *uuid.UUID, repo string) pgx.Tx {
+	f.t.Helper()
+	tx, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err = tx.Exec(f.ctx, "SELECT pg_advisory_xact_lock($1)", leaseLockKey("captain", part, repo)); err != nil {
+		f.t.Fatal(err)
+	}
+	return tx
+}
+
+func publishLease(ctx context.Context, tx pgx.Tx, part *uuid.UUID, repo string) error {
+	if err := allstop.LockRecord(ctx, tx, part, repo); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, "INSERT INTO test_leases VALUES ($1,$2,true)", part, repo)
+	return err
+}
+
+func TestWatchAllStopPG_LeaseActivationWins(t *testing.T) {
+	for _, pair := range []struct {
+		lease, stop string
+		independent bool
+	}{
+		{"A", "A", false}, {"NULL", "A", false}, {"A", "NULL", false}, {"NULL", "NULL", false},
+		{"B", "NULL", false}, {"NULL", "B", false}, {"B", "A", true}, {"other repo", "A", true},
+	} {
+		for _, first := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s_to_%s/activation_first=%t", pair.lease, pair.stop, first), func(t *testing.T) {
+				f := newWatchLeasePG(t)
+				part := map[string]*uuid.UUID{"A": &f.a, "B": &f.b, "NULL": nil, "other repo": &f.a}
+				repo := allStopVerbRepo
+				if pair.lease == "other repo" {
+					repo = "acme/other"
+				}
+				f.interleave(part[pair.lease], part[pair.stop], repo, first, pair.independent, false)
+			})
+		}
+	}
+	t.Run("pre-BEGIN publication", func(t *testing.T) {
+		f := newWatchLeasePG(t)
+		seat := f.attach(&f.a, allStopVerbRepo)
+		stop := f.seed(seat)
+		called := false
+		setVar(t, &watchAllStopBeforeCommit, func(ctx context.Context, _ watchseat.Seat) {
+			tx := f.beginActivation(nil, seat.Repository)
+			if err := publishLease(ctx, tx, nil, seat.Repository); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			called = true
+		})
+		f.check(seat, stop, f.release(seat, stop), 403, leaseForbidden)
+		if !called {
+			t.Fatal("missing publication between fast read and BEGIN")
+		}
+	})
+	t.Run("nil reader still ordered", func(t *testing.T) {
+		f := newWatchLeasePG(t)
+		seat := f.attach(&f.a, allStopVerbRepo)
+		stop := f.seed(seat)
+		f.s.cfg.CharterLeases = nil
+		checked := false
+		f.s.cfg.AllStopStore = leaseApplyStore{f.store, func(_ context.Context, p *allstop.ApplyParams) {
+			if !p.OrderWithCharter {
+				t.Error("release did not select charter order")
+			}
+			next := p.InLock
+			p.InLock = func(ctx context.Context, sp pgx.Tx) error {
+				pid := sp.Conn().PgConn().PID()
+				if !f.lockMode(pid, leaseLockKey("allstop", nil, seat.Repository), "ShareLock") ||
+					!f.lockMode(pid, leaseLockKey("allstop", &f.a, seat.Repository), "ExclusiveLock") {
+					t.Error("missing shared common or exclusive tenant lock")
+				}
+				checked = true
+				return next(ctx, sp)
+			}
+		}}
+		f.check(seat, stop, f.release(seat, stop), 200, "")
+		if !checked {
+			t.Fatal("missing locked callback")
+		}
+	})
+}
+
+// Hold release after the seat read (publication first), or just after the
+// clear deciding read and again after savepoint release (release first).
+func (f *watchLeasePG) interleave(lease, part *uuid.UUID, repo string, first, independent, repeatable bool) {
+	t := f.t
+	seat := f.attach(part, allStopVerbRepo)
+	stop := f.seed(seat)
+
+	ctx, cancel := context.WithTimeout(f.ctx, timescale.D(10*time.Second))
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	paused, resume := make(chan struct{}), make(chan struct{})
+	applied, commit := make(chan struct{}), make(chan struct{})
+	pause := func(at, proceed chan struct{}) error {
+		close(at)
+		select {
+		case <-proceed:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var pid uint32
+	var xid string
+	var sp pgx.Tx
+	var fast, locked int
+	f.s.cfg.WatchSeatRepo = leaseSeatRepo{f.seats, func(c context.Context, tx pgx.Tx, s watchseat.Seat, fn func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+		pid = tx.Conn().PgConn().PID()
+		if err := tx.QueryRow(c, "SELECT pg_current_xact_id()::text").Scan(&xid); err != nil {
+			return err
+		}
+		if err := fn(c, tx, s); err != nil {
+			return err
+		}
+		if !first {
+			return pause(applied, commit)
+		}
+		return nil
+	}}
+	if first {
+		setVar(t, &watchAllStopInSeatTx, func(context.Context, watchseat.Seat) error { return pause(paused, resume) })
+	}
+	f.s.cfg.AllStopStore = leaseApplyStore{f.store, func(c context.Context, p *allstop.ApplyParams) {
+		if p.Tx == nil || p.Tx.Conn().PgConn().PID() != pid {
+			t.Error("Apply left the seat transaction")
+		}
+		next := p.InLock
+		p.InLock = func(c context.Context, tx pgx.Tx) error { sp = tx; return next(c, tx) }
+	}}
+	f.s.cfg.CharterLeases = leaseReadFunc(func(c context.Context, tx pgx.Tx, p *uuid.UUID, r string) (bool, error) {
+		if tx == nil {
+			fast++
+			return f.active(c, nil, p, r)
+		}
+		locked++
+		var got, level string
+		if err := tx.QueryRow(c, "SELECT pg_current_xact_id()::text,current_setting('transaction_isolation')").Scan(&got, &level); err != nil {
+			return false, err
+		}
+		if tx != sp || tx.Conn().PgConn().PID() != pid || got != xid || level != "read committed" {
+			t.Error("deciding read outside the READ COMMITTED seat savepoint")
+		}
+		active, err := f.active(c, tx, p, r)
+		if !first && err == nil && !active {
+			err = pause(paused, resume)
+		}
+		return active, err
+	})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	wg.Go(func() { done <- f.serve(ctx, seat, allStopActRelease, releaseBody(seat.Repository, stop)) })
+	await := func(at chan struct{}) {
+		t.Helper()
+		select {
+		case <-at:
+		case w := <-done:
+			t.Fatalf("release missed ordering barrier: %d %s", w.Code, w.Body)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	await(paused)
+	if fast != 1 {
+		t.Fatalf("fast reads before publication=%d", fast)
+	}
+	writer := f.beginActivation(lease, repo)
+	writerPID := writer.Conn().PgConn().PID()
+	contended := part
+	if lease == nil {
+		contended = nil
+	}
+	key := leaseLockKey("allstop", contended, seat.Repository)
+	published := make(chan error, 1)
+	if first {
+		if err := publishLease(ctx, writer, lease, repo); err != nil {
+			t.Fatal(err)
+		}
+		close(resume)
+		if !independent {
+			f.waitBlocked(pid, writerPID, key)
+			if err := writer.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		wg.Go(func() {
+			err := publishLease(ctx, writer, lease, repo)
+			if err == nil {
+				err = writer.Commit(ctx)
+			}
+			published <- err
+		})
+		if independent {
+			if err := <-published; err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			f.waitBlocked(writerPID, pid, key)
+		}
+		close(resume)
+		await(applied)
+		if !independent {
+			f.waitBlocked(writerPID, pid, key)
+			if f.count("SELECT count(*) FROM test_leases") != 0 {
+				t.Fatal("published before outer commit")
+			}
+		}
+		close(commit)
+	}
+	w := <-done
+	if first && independent {
+		if err := writer.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !first && !independent {
+		if err := <-published; err != nil {
+			t.Fatal(err)
+		}
+		// Inspect durable state from the independent observer.
+		if f.count("SELECT count(*) FROM audit_entries WHERE category=$1", allstop.CategoryReleased) != 1 {
+			t.Error("publication without committed release")
+		}
+	}
+	if f.count("SELECT count(*) FROM test_leases WHERE active") != 1 {
+		t.Fatal("missing publication")
+	}
+	switch {
+	case repeatable:
+		f.check(seat, stop, w, 503, leaseUnavailable)
+	case first && !independent:
+		f.check(seat, stop, w, 403, leaseForbidden)
+	default:
+		f.check(seat, stop, w, 200, "")
+	}
+	if repeatable && locked != 0 || !repeatable && locked != 1 {
+		t.Errorf("deciding calls=%d", locked)
+	}
+}
+
+func TestWatchAllStopPG_ActClock(t *testing.T) {
+	f := newWatchLeasePG(t)
+	seat := f.attach(&f.a, allStopVerbRepo)
+	now := time.Date(2095, 2, 4, 11, 45, 0, 123000000, time.UTC)
+	f.s.nowFunc = func() time.Time { return now }
+	exp := now.Add(time.Hour)
+	tooFar := now.Add(25 * time.Hour)
+	w := f.serve(f.ctx, seat, allStopActEngage, watchEngageBody(seat.Repository, &tooFar))
+	code, details := decodeAllStopError(t, w)
+	if w.Code != 400 || code != "watch_all_stop_expiry_too_far" || details["latest_expires_at"] != now.Add(24*time.Hour).Format(time.RFC3339Nano) {
+		t.Fatal(w.Body)
+	}
+	stamp := func(seq int64) {
+		t.Helper()
+		var got time.Time
+		if err := f.observer.QueryRow(f.ctx, "SELECT ts FROM audit_entries WHERE sequence=$1", seq).Scan(&got); err != nil || !got.Equal(now) {
+			t.Fatalf("persisted stamp=%v want %v err=%v", got, now, err)
+		}
+	}
+	w = f.serve(f.ctx, seat, allStopActEngage, watchEngageBody(seat.Repository, &exp))
+	var eng, rel allStopVerbResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &eng) != nil || !eng.Frozen || !eng.Stop.EngagedAt.Equal(now) || eng.Stop.Expired ||
+		eng.Stop.ExpiresAt == nil || !eng.Stop.ExpiresAt.Equal(exp) {
+		t.Fatalf("engage: %s", w.Body)
+	}
+	stamp(eng.AuditSequence)
+	now = exp
+	w = f.serve(f.ctx, seat, allStopActStatus, "")
+	var status allStopStatusResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &status) != nil || !status.Frozen || len(status.Stops) != 1 || !status.Stops[0].Expired {
+		t.Fatalf("at expiry: %s", w.Body)
+	}
+	now = exp.Add(time.Hour)
+	w = f.release(seat, eng.Stop.StopID)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &rel) != nil || rel.Frozen || !rel.Stop.Expired || rel.Stop.ExpiresAt == nil || !rel.Stop.ExpiresAt.Equal(exp) {
+		t.Fatalf("release: %s", w.Body)
+	}
+	stamp(rel.AuditSequence)
+	if len(f.sent) != 2 {
+		t.Fatalf("got %d notices, want 2", len(f.sent))
+	}
+	for _, msg := range f.sent {
+		if !strings.Contains(msg, "expires_at: "+exp.Format(time.RFC3339Nano)) {
+			t.Fatalf("missing original expiry: %s", msg)
+		}
+	}
+}
+
+// Lose only the commit acknowledgment after Postgres has made the change
+// durable. A successful response and its inline callbacks are unavailable.
+type leaseLostReply struct{ watchseat.Repository }
+
+func (r leaseLostReply) WithLiveSeat(ctx context.Context, acct, id string, fn func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+	if err := r.Repository.WithLiveSeat(ctx, acct, id, fn); err != nil {
+		return err
+	}
+	return context.DeadlineExceeded
+}
+
+func TestWatchAllStopPG_LostReply(t *testing.T) {
+	f := newWatchLeasePG(t)
+	seat := f.attach(&f.a, allStopVerbRepo)
+	f.s.cfg.WatchSeatRepo = leaseLostReply{f.seats}
+	w := f.serve(f.ctx, seat, allStopActEngage, watchEngageBody(seat.Repository, inHours(1)))
+	requireAllStopUnconfirmed(t, w, allStopActEngage, "deadline exceeded")
+	w = f.serve(f.ctx, seat, allStopActStatus, "")
+	var status allStopStatusResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &status) != nil || !status.Frozen || len(status.Stops) != 1 || status.Stops[0].OwnerSubject != seat.Subject() {
+		t.Fatalf("lost engage: %s", w.Body)
+	}
+	w = f.release(seat, status.Stops[0].StopID)
+	requireAllStopUnconfirmed(t, w, allStopActRelease, "deadline exceeded")
+	w = f.serve(f.ctx, seat, allStopActStatus, "")
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &status) != nil || status.Frozen || len(status.Stops) != 0 || f.queue.called("ActiveBases") != 0 {
+		t.Fatalf("lost release: %s", w.Body)
+	}
+	if f.s.PumpMergeCandidateQueues(f.ctx) != 1 || f.queue.called("AdmitNext") != 1 {
+		t.Fatal("periodic pump failed to resume admission after the lost release reply")
+	}
+}
+
+// Capture the read deadline before the body and observe the actual BEGIN,
+// record acquisition, audience scan and outer COMMIT on the seat backend.
+type leaseDeadlineTrace struct {
+	*httptest.ResponseRecorder
+	read    time.Time
+	queries []leaseStatement
+}
+
+type leaseStatement struct {
+	sql      string
+	key      any
+	deadline time.Time
+}
+
+func (tr *leaseDeadlineTrace) SetReadDeadline(d time.Time) error { tr.read = d; return nil }
+func (tr *leaseDeadlineTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	deadline, _ := ctx.Deadline()
+	stmt := leaseStatement{sql: strings.ToLower(d.SQL), deadline: deadline}
+	if len(d.Args) == 1 && strings.Contains(stmt.sql, "pg_advisory_xact_lock") {
+		stmt.key = d.Args[0]
+	}
+	tr.queries = append(tr.queries, stmt)
+	return ctx
+}
+func (*leaseDeadlineTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestWatchAllStop_ActDeadline(t *testing.T) {
+	client, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "mcpserver", "client.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`\bhttp:\s*&http\.Client\{Timeout: 30 \* time.Second\}`).Match(client) ||
+		watchAllStopActTimeout != 23*time.Second || watchAllStopAudienceTimeout != 10*time.Second ||
+		watchAudienceCleanupTimeout != 5*time.Second || watchAllStopActTimeout+watchAudienceCleanupTimeout >= 30*time.Second {
+		t.Fatal("reconcile watch act, scan, cleanup and MCP HTTP limits in server, allstop and fishhawkd READMEs, API and self-hosted docs")
+	}
+	t.Run("only watch mutations", func(t *testing.T) {
+		for _, tc := range []struct{ subject, method, path string }{
+			{"github:cap", http.MethodPost, "/v0/all-stop/engage"},
+			{"github:cap", http.MethodPost, "/v0/all-stop/release"},
+			{"watch/acme/frozen", http.MethodGet, "/v0/all-stop"},
+			{"watch/acme/frozen", http.MethodPost, "/v0/crew-messages"},
+		} {
+			req := httptest.NewRequestWithContext(context.WithValue(t.Context(), ctxKeyIdentity, Identity{Subject: tc.subject}), tc.method, tc.path, nil)
+			tr := &leaseDeadlineTrace{ResponseRecorder: httptest.NewRecorder()}
+			watchAllStopDeadline(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				if r.Context() != req.Context() || !tr.read.IsZero() {
+					t.Errorf("unexpected deadline on %s %s", tc.subject, tc.path)
+				}
+			})).ServeHTTP(tr, req)
+		}
+	})
+	for _, act := range []allStopAct{allStopActEngage, allStopActRelease} {
+		for _, early := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/earlier=%t", act, early), func(t *testing.T) {
+				f := newWatchLeasePG(t)
+				seat := f.attach(&f.a, allStopVerbRepo)
+				body := watchEngageBody(seat.Repository, inHours(1))
+				if act == allStopActRelease {
+					body = releaseBody(seat.Repository, f.seed(seat))
+				}
+				tr := &leaseDeadlineTrace{ResponseRecorder: httptest.NewRecorder()}
+				f.seatPool(pgx.ReadCommitted, tr)
+				ctx := f.ctx
+				if early {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, timescale.D(4*time.Second))
+					defer cancel()
+					// Keep the earlier-deadline case discriminating at high scales.
+					setVar(t, &watchAllStopActTimeout, timescale.D(23*time.Second))
+				}
+				var reads int
+				f.s.cfg.CharterLeases = leaseReadFunc(func(c context.Context, tx pgx.Tx, part *uuid.UUID, r string) (bool, error) {
+					reads++
+					if d, _ := c.Deadline(); d.IsZero() || !d.Equal(tr.read) {
+						t.Errorf("lease deadline=%v, entry=%v", d, tr.read)
+					}
+					return f.active(c, tx, part, r)
+				})
+				id := allStopHuman(seat.Subject(), seat.AccountID)
+				id.TokenID = seat.TokenID
+				req := httptest.NewRequestWithContext(withWatchSeat(context.WithValue(ctx, ctxKeyIdentity, id), &seat), http.MethodPost, "/v0/all-stop/"+string(act), strings.NewReader(body))
+				start := time.Now()
+				f.handler.ServeHTTP(tr, req)
+				drainWatchAllStop(f.s)
+				if tr.Code != 200 || (act == allStopActRelease && reads != 2) || (act == allStopActEngage && reads != 0) {
+					t.Fatalf("reads=%d: %d %s", reads, tr.Code, tr.Body)
+				}
+				if outer, _ := ctx.Deadline(); early {
+					if !tr.read.Equal(outer) {
+						t.Fatalf("lost earlier caller deadline %v, got %v", outer, tr.read)
+					}
+				} else if tr.read.Before(start.Add(23*time.Second)) || tr.read.After(time.Now().Add(23*time.Second)) {
+					t.Fatalf("wrong entry deadline %v", tr.read)
+				}
+				seen := map[string]bool{}
+				var recordDeadline time.Time
+				for _, stmt := range tr.queries {
+					q, d := stmt.sql, stmt.deadline
+					switch {
+					case q == "begin" || q == "commit" || q == "show transaction_isolation":
+						seen[q] = true
+						if !d.Equal(tr.read) {
+							t.Errorf("%s deadline %v, want %v", q, d, tr.read)
+						}
+					case stmt.key == leaseLockKey("watch-seat", &f.a, seat.Repository):
+						seen["seat"] = true
+						if d != tr.read {
+							t.Errorf("seat deadline %v, want %v", d, tr.read)
+						}
+					case stmt.key == leaseLockKey("allstop", &f.a, seat.Repository), stmt.key == leaseLockKey("allstop", nil, seat.Repository):
+						if stmt.key == leaseLockKey("allstop", nil, seat.Repository) {
+							seen["common"] = true
+						} else {
+							seen["record"] = true
+						}
+						if !recordDeadline.IsZero() && d != recordDeadline {
+							t.Error("record acquisition budget renewed")
+						}
+						recordDeadline = d
+						if d.IsZero() || d.After(tr.read) || d.After(time.Now().Add(15*time.Second)) {
+							t.Errorf("wrong record deadline %v", d)
+						}
+					case strings.Contains(q, "from runs"):
+						seen["scan"] = true
+						if d.IsZero() || d.After(tr.read) || d.After(time.Now().Add(10*time.Second)) {
+							t.Errorf("wrong scan deadline %v", d)
+						}
+					}
+				}
+				if !seen["begin"] || !seen["seat"] || !seen["commit"] || seen["common"] != (act == allStopActRelease) || !seen["record"] || !seen["scan"] || seen["show transaction_isolation"] != (act == allStopActRelease) {
+					t.Fatalf("missing statement: %v", seen)
+				}
+			})
+		}
+		t.Run(string(act)+"/post-lock timeout", func(t *testing.T) { testWatchActLockCleanup(t, act) })
+	}
+	t.Run("precheck timeout", func(t *testing.T) {
+		f := newWatchLeasePG(t)
+		seat := f.attach(&f.a, allStopVerbRepo)
+		stop := f.seed(seat)
+		setVar(t, &watchAllStopActTimeout, timescale.D(400*time.Millisecond))
+		setVar(t, &watchAllStopBeforeCommit, func(context.Context, watchseat.Seat) { t.Error("entered seat after failed precheck") })
+		f.s.cfg.CharterLeases = leaseReadFunc(func(c context.Context, _ pgx.Tx, _ *uuid.UUID, _ string) (bool, error) {
+			select {
+			case <-c.Done():
+				return false, c.Err()
+			case <-time.After(timescale.D(2 * time.Second)):
+				return false, nil
+			}
+		})
+		f.check(seat, stop, f.release(seat, stop), 503, leaseUnavailable)
+	})
+}
+
+func testWatchActLockCleanup(t *testing.T, act allStopAct) {
+	f := newWatchLeasePG(t)
+	seat := f.attach(&f.a, allStopVerbRepo)
+	stop, body := "", watchEngageBody(seat.Repository, inHours(1))
+	if act == allStopActRelease {
+		stop = f.seed(seat)
+		body = releaseBody(seat.Repository, stop)
+	}
+	// Reserve distinct backends for gate and row probes before the act.
+	rowConn, err := f.pool.Acquire(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rowConn.Release()
+	setVar(t, &watchAllStopActTimeout, timescale.D(time.Second))
+	var pid uint32
+	var gate int64
+	record := leaseLockKey("allstop", &f.a, seat.Repository)
+	common := leaseLockKey("allstop", nil, seat.Repository)
+	probe := func(free bool) {
+		t.Helper()
+		keys := []int64{gate, record}
+		if act == allStopActRelease {
+			keys = append(keys, common)
+		}
+		for _, key := range keys {
+			var got bool
+			err := f.observer.QueryRow(f.ctx, "SELECT pg_try_advisory_xact_lock($1)", key).Scan(&got)
+			if err != nil || got != free {
+				t.Errorf("key %d available=%t, want %t, err=%v", key, got, free, err)
+			}
+		}
+		tx, err := rowConn.Begin(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(f.ctx) }()
+		if err := postgres.SetTenant(f.ctx, tx, seat.AccountID); err != nil {
+			t.Fatal(err)
+		}
+		var id string
+		err = tx.QueryRow(f.ctx, "SELECT id::text FROM watch_seats WHERE id=$1 FOR UPDATE NOWAIT", seat.ID).Scan(&id)
+		var pgErr *pgconn.PgError
+		if free {
+			if err != nil || id != seat.ID {
+				t.Errorf("seat row after timeout: id=%q err=%v", id, err)
+			}
+		} else if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			t.Errorf("seat row not locked: %q %v", id, err)
+		}
+	}
+	f.s.cfg.WatchSeatRepo = leaseSeatRepo{f.seats, func(c context.Context, tx pgx.Tx, s watchseat.Seat, fn func(context.Context, pgx.Tx, watchseat.Seat) error) error {
+		pid = tx.Conn().PgConn().PID()
+		err := f.observer.QueryRow(f.ctx, `SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks
+			WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND pid=$1
+			AND locktype='advisory' AND objsubid=1 AND mode='ShareLock' AND granted`, pid).Scan(&gate)
+		if err != nil {
+			return err
+		}
+		return fn(c, tx, s)
+	}}
+	stalled := false
+	setVar(t, &watchAllStopAudience, func(c context.Context, tx pgx.Tx, p *uuid.UUID, r string) (watchAudience, error) {
+		probe(false)
+		stalled = true
+		select {
+		case <-c.Done():
+			return watchAudience{}, errWatchAudienceUnverifiable
+		case <-time.After(timescale.D(3 * time.Second)):
+			return watchAllStopAudienceTx(c, tx, p, r)
+		}
+	})
+	w := f.serve(f.ctx, seat, act, body)
+	f.check(seat, stop, w, 503, "watch_notice_audience_unverifiable")
+	if !stalled {
+		t.Fatal("post-lock barrier not reached")
+	}
+	// An expired pgx context can close the connection asynchronously.
+	until := time.Now().Add(timescale.D(3 * time.Second))
+	for f.lockMode(pid, gate, "ShareLock") {
+		if time.Now().After(until) {
+			t.Fatal("seat gate still held by original backend after timeout")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	probe(true)
+	if live, err := f.seats.GetLive(f.ctx, seat.AccountID, seat.Repository); err != nil || live.ID != seat.ID {
+		t.Fatalf("seat lost after timeout: %v %v", live, err)
 	}
 }
