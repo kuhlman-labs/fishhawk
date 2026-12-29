@@ -1196,6 +1196,35 @@ func TestKnownCategories_DispatchHoldWatch(t *testing.T) {
 	}
 }
 
+// Pin the persisted spelling and read policy independently of any page writer.
+func TestKnownCategories_WatchPage(t *testing.T) {
+	const category = "repository_all_stop_watch_page"
+	if !IsKnownCategory(category) {
+		t.Fatalf("%s missing from KnownCategories", category)
+	}
+	src, err := os.ReadFile("categories.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(src), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), strconv.Quote(category)+":") {
+			continue
+		}
+		for _, want := range []string{
+			"INTERNAL", "WITHHELD from run-bound readers", "watch seats",
+			"anonymous callers", "callers lacking read:audit", "regardless of anchor",
+			"NULL-account rows withheld from tenanted readers",
+			"interim under ADR-106 (#4599 registry flag follow-up)",
+		} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s registry line lacks %q: %s", category, want, line)
+			}
+		}
+		return
+	}
+	t.Fatalf("missing literal registry line for %s", category)
+}
+
 // TestKnownCategories_WatchPromotion pins the #6019 (ADR-151 D2(c)) watch
 // promotion registry lines: merge_queue_promoted and
 // stage_concurrency_promoted (a watch act's payload names other runs) and
