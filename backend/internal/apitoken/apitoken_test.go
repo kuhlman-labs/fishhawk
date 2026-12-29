@@ -182,6 +182,31 @@ func TestIssueOAuth_NilScopes(t *testing.T) {
 	}
 }
 
+func TestIssueIdentifiedOAuth(t *testing.T) {
+	repo := NewPostgresRepository(pgtest.NewPool(t))
+	issuer := repo.(IdentifiedIssuer)
+	user := identity.ForgeUser{Provider: "github", Subject: "github:alice", Host: "github.com", UserID: 9007199254740993}
+	issued, err := issuer.IssueIdentifiedOAuth(t.Context(), user, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.Authenticate(t.Context(), issued.PlainText)
+	if err != nil || got.Subject != user.Subject || got.Provider != "github" || got.AuthMethod != "oauth" || got.AccountID != "" ||
+		got.ForgeHost != user.Host || got.ForgeUserID != user.UserID || got.Scopes == nil || len(got.Scopes) != 0 {
+		t.Fatalf("token = %+v, %v", got, err)
+	}
+	if _, err := issuer.IssueIdentifiedOAuth(t.Context(), user, []string{"read:runs", RatificationScope}); err == nil {
+		t.Error("an ordinary token took the ratification scope")
+	}
+	user.UserID = 0
+	if _, err := issuer.IssueIdentifiedOAuth(t.Context(), user, nil); !errors.Is(err, identity.ErrInvalidForgeUser) {
+		t.Errorf("incomplete account = %v", err)
+	}
+	if all, err := repo.ListForSubject(t.Context(), "github:alice"); err != nil || len(all) != 1 {
+		t.Errorf("rows = %d, %v; a refused mint wrote one", len(all), err)
+	}
+}
+
 func TestIssueRatificationOAuth(t *testing.T) {
 	pool := pgtest.NewPool(t)
 	issuer := NewPostgresRepository(pool).(RatificationIssuer)

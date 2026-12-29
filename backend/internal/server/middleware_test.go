@@ -1298,6 +1298,23 @@ func TestRatificationCredential_LegacyUnbound(t *testing.T) {
 	checkRatification(t, s, ctx, user, false, nil)
 }
 
+// An ordinary sign-in token that stores the same verified account is no
+// ratification credential.
+func TestRatificationCredential_OrdinaryWithNumber(t *testing.T) {
+	repo := apitoken.NewPostgresRepository(pgtest.NewPool(t))
+	s := &Server{cfg: Config{APITokenRepo: repo}}
+	user := ratificationTestUser()
+	token, err := repo.(apitoken.IdentifiedIssuer).IssueIdentifiedOAuth(t.Context(), user, []string{"write:runs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := authenticatedRatificationContext(t, s, token)
+	if id := IdentityFrom(ctx); id.forgeUserID != user.UserID || id.forgeHost != user.Host {
+		t.Fatalf("identity = %+v, want the stored account", id)
+	}
+	checkRatification(t, s, ctx, user, false, nil)
+}
+
 func TestCaptainSessionBinding(t *testing.T) {
 	f := newCaptainHTTP(t)
 	browser := f.login(t, "a")

@@ -11,8 +11,8 @@ VALUES ($1, $2, $3, $4, $5)
 RETURNING *;
 
 -- name: CreateOAuthToken :one
--- Device logins are accountless. Only dedicated ratification tokens
--- carry a verified forge host and immutable user ID.
+-- Device logins are accountless. The forge host and immutable user ID are
+-- set when the sign-in verified them.
 INSERT INTO api_tokens (id, subject, token_hash, scopes, auth_method, provider, forge_host, forge_user_id)
 VALUES ($1, $2, $3, $4, 'oauth', $5, $6, $7)
 RETURNING *;
