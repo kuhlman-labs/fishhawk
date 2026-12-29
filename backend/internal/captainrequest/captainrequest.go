@@ -444,7 +444,8 @@ type Limits struct {
 	RetireWhenMax int
 	// Cap is the open requests one subject may hold per repository (D2).
 	Cap int
-	// StaleAge marks an open request stale in listings; display only (D4).
+	// StaleAge marks an open request stale (D4) and determines when an
+	// expired run-less escalation moves to history (D5).
 	StaleAge time.Duration
 	// ExpiresHorizon bounds how far ahead an expires_at may lie (D4).
 	ExpiresHorizon time.Duration
@@ -470,6 +471,10 @@ type Limits struct {
 	// (README.md § Listing). Desk.List replaces a non-positive value with
 	// the default.
 	ListScanMax int
+	// EscalationListMax independently bounds visible, state-matching
+	// escalation references before paging. A non-positive value selects
+	// its default. The closed count covers the full visible history.
+	EscalationListMax int
 }
 
 // The list page bounds the route applies (ADR-159 D5 "Pagination is
@@ -510,7 +515,9 @@ func DefaultLimits() Limits {
 		RecheckTimeout: 5 * time.Second,
 		SweepBatch:     200,
 		HookTimeout:    2 * time.Second,
-		ListScanMax:    2000,
+
+		ListScanMax:       2000,
+		EscalationListMax: 2000,
 	}
 }
 
