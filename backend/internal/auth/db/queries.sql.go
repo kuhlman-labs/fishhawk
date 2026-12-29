@@ -15,10 +15,11 @@ import (
 const createSession = `-- name: CreateSession :one
 INSERT INTO sessions (
     id, user_id, token_hash,
-    sliding_expires_at, absolute_expires_at, account_id
+    sliding_expires_at, absolute_expires_at, account_id,
+    forge_subject, forge_host, forge_user_id
 )
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, user_id, token_hash, issued_at, last_used_at, sliding_expires_at, absolute_expires_at, revoked_at, account_id
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING id, user_id, token_hash, issued_at, last_used_at, sliding_expires_at, absolute_expires_at, revoked_at, account_id, forge_subject, forge_host, forge_user_id
 `
 
 type CreateSessionParams struct {
@@ -28,6 +29,9 @@ type CreateSessionParams struct {
 	SlidingExpiresAt  pgtype.Timestamptz `json:"sliding_expires_at"`
 	AbsoluteExpiresAt pgtype.Timestamptz `json:"absolute_expires_at"`
 	AccountID         *uuid.UUID         `json:"account_id"`
+	ForgeSubject      *string            `json:"forge_subject"`
+	ForgeHost         *string            `json:"forge_host"`
+	ForgeUserID       *int64             `json:"forge_user_id"`
 }
 
 // account_id is the workspace account the membership gate resolved at
@@ -40,6 +44,9 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) (S
 		arg.SlidingExpiresAt,
 		arg.AbsoluteExpiresAt,
 		arg.AccountID,
+		arg.ForgeSubject,
+		arg.ForgeHost,
+		arg.ForgeUserID,
 	)
 	var i Session
 	err := row.Scan(
@@ -52,6 +59,9 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) (S
 		&i.AbsoluteExpiresAt,
 		&i.RevokedAt,
 		&i.AccountID,
+		&i.ForgeSubject,
+		&i.ForgeHost,
+		&i.ForgeUserID,
 	)
 	return i, err
 }
@@ -73,7 +83,7 @@ func (q *Queries) EvictExpiredSessions(ctx context.Context, absoluteExpiresAt pg
 }
 
 const getSessionByHash = `-- name: GetSessionByHash :one
-SELECT id, user_id, token_hash, issued_at, last_used_at, sliding_expires_at, absolute_expires_at, revoked_at, account_id FROM sessions
+SELECT id, user_id, token_hash, issued_at, last_used_at, sliding_expires_at, absolute_expires_at, revoked_at, account_id, forge_subject, forge_host, forge_user_id FROM sessions
  WHERE token_hash = $1
    AND revoked_at IS NULL
    AND absolute_expires_at > now()
@@ -95,6 +105,9 @@ func (q *Queries) GetSessionByHash(ctx context.Context, tokenHash string) (Sessi
 		&i.AbsoluteExpiresAt,
 		&i.RevokedAt,
 		&i.AccountID,
+		&i.ForgeSubject,
+		&i.ForgeHost,
+		&i.ForgeUserID,
 	)
 	return i, err
 }

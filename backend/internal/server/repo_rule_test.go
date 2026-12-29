@@ -119,6 +119,14 @@ func TestClassifyRepoRule_Outcomes(t *testing.T) {
 	gitlabRow := captainRunRow(nil)
 	gitlabRow.InstallationRef = new("gitlab:12")
 	const claimant = "github:claimant"
+	session := func(host string) Identity {
+		id := repoRuleSession(claimant)
+		if host != "" {
+			id.cookieForgeUser = repoRuleHolder(claimant, repoRuleUserID)
+			id.cookieForgeUser.Host = host
+		}
+		return *id
+	}
 	device := Identity{Subject: claimant, TokenID: "t", forgeProvider: "github", forgeHost: "github.com", forgeUserID: repoRuleUserID}
 	cases := []struct {
 		name      string
@@ -164,6 +172,9 @@ func TestClassifyRepoRule_Outcomes(t *testing.T) {
 		{name: "credential without a numeric ID", rule: admin, id: Identity{Subject: claimant, TokenID: "t"}, idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin}}, wantBasis: repoRuleIdentityUnproven},
 		{name: "session without a numeric ID", rule: admin, id: Identity{Subject: claimant, SessionID: "s"}, idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin}}, wantBasis: repoRuleIdentityUnproven},
 		{name: "credential of another forge", rule: admin, id: *repoRuleSession("gitlab:claimant"), idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin}}, wantBasis: repoRuleIdentityUnproven},
+		{name: "session sign-in on another host", rule: admin, id: session("ghe.example"), idp: admits(), wantBasis: repoRuleIdentityMismatch},
+		{name: "session sign-in on rule host", rule: admin, id: session("github.com"), idp: admits(), want: captain.PredicateNonTrivialSatisfied, wantBasis: "min_permission:admin"},
+		{name: "session sign-in without recorded host", rule: admin, id: session(""), idp: admits(), want: captain.PredicateNonTrivialSatisfied, wantBasis: "min_permission:admin"},
 		{name: "different numeric ID", rule: admin, idp: &repoRuleIDP{fakeIdentityProvider: &fakeIdentityProvider{perm: identity.PermissionAdmin}, holders: []identity.ForgeUser{repoRuleHolder(claimant, 7)}}, wantBasis: repoRuleIdentityMismatch},
 		{name: "account on another host", rule: admin, idp: admits(identity.ForgeUser{Provider: "github", Host: "ghe.example", Subject: claimant, UserID: repoRuleUserID}), wantBasis: repoRuleIdentityOtherHost},
 		{name: "device credential of another host", rule: admin, id: Identity{Subject: claimant, TokenID: "t", forgeProvider: "github", forgeHost: "ghe.example", forgeUserID: repoRuleUserID},
@@ -195,7 +206,7 @@ func TestClassifyRepoRule_Outcomes(t *testing.T) {
 			}
 			got, basis, _ := s.classifyRepoRule(context.Background(), captainUnitRepo, tc.id, tc.subjects...)
 			if got != tc.want || basis != tc.wantBasis {
-				t.Errorf("classifyRepoRule = (%d, %q), want (%d, %q)", got, basis, tc.want, tc.wantBasis)
+				t.Errorf("classifyRepoRule = (%d, %q), want (%d, %q) (check docs/api/v0.md)", got, basis, tc.want, tc.wantBasis)
 			}
 			if repoRuleRetryable(basis) != tc.retryable {
 				t.Errorf("retryable(%q) = %v, want %v", basis, !tc.retryable, tc.retryable)

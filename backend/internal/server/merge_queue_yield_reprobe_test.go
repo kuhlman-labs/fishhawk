@@ -852,7 +852,7 @@ func TestRunMergeQueueYieldReprobe_TicksAndStops(t *testing.T) {
 	// Sequential (#5817): asserts the loop posts a yield inside a timescale.D(10s) wall-clock deadline.
 	w, a, _ := newYieldWorld(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	go w.srv.RunMergeQueueYieldReprobe(ctx, 5*time.Millisecond)
+	w.srv.StartMergeQueueYieldReprobe(ctx, 5*time.Millisecond)
 
 	deadline := time.Now().Add(timescale.D(10 * time.Second))
 	for len(w.rows(a, CategoryMergeQueueYieldPosted)) == 0 {

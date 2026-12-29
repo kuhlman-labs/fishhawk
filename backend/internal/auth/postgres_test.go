@@ -2,7 +2,11 @@ package auth_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 )
@@ -334,5 +339,169 @@ func TestPostgres_SignIn_NoCollisionAcrossProviders(t *testing.T) {
 	}
 	if got.GitHubLogin != "gh-user" || got.Provider != "github" {
 		t.Errorf("github row after gitlab sign-in = %+v, want login=gh-user provider=github (not overwritten)", got)
+	}
+}
+
+// Obtain evidence only through the real paired exchange and profile read.
+func sessionGitHubProfile(t *testing.T, login string) (auth.GitHubProfile, identity.ForgeUser) {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, _ *http.Request) {
+		accessToken := "private-test-token"
+		if err := json.NewEncoder(w).Encode(map[string]string{"access_token": accessToken}); err != nil {
+			t.Error(err)
+		}
+	})
+	mux.HandleFunc("GET /user", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"id":9007199254740993,"login":%q}`, login)
+	})
+	f := httptest.NewTLSServer(mux)
+	defer f.Close()
+	g := auth.NewGitHubOAuth("id", "secret", "https://app.example/callback", auth.OAuthURLs{
+		AuthorizeURL: f.URL + "/authorize", TokenURL: f.URL + "/token", UserURL: f.URL + "/user",
+	}, auth.WithOAuthTransport(f.Client().Transport))
+	e, err := g.ExchangeForSession(t.Context(), "code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := g.FetchSessionProfile(t.Context(), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *p, identity.ForgeUser{Provider: "github", Subject: "github:" + login, Host: f.Listener.Addr().String(), UserID: 9007199254740993}
+}
+
+func TestSessionForgeIdentity_Postgres(t *testing.T) {
+	profile, verified := sessionGitHubProfile(t, "alice")
+	var none identity.ForgeUser
+	for _, name := range []string{
+		"matching", "authenticate", "touch-session", "legacy-nulls", "raw-profile", "empty-provider",
+		"provider-mismatch", "altered-login", "altered-id", "rename", "legacy-after-login",
+		"revocation", "sliding-expiry", "absolute-expiry",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			pool := pgtest.NewPool(t)
+			repo := auth.NewPostgresRepository(pool)
+			account := seedAccount(t, pool, "github", "acme")
+			reader, err := pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Release()
+			stored := func(sess *auth.Session, want identity.ForgeUser) {
+				t.Helper()
+				var subject, host *string
+				var id *int64
+				if err := reader.QueryRow(ctx, `SELECT forge_subject,forge_host,forge_user_id FROM sessions WHERE id=$1`, sess.ID).Scan(&subject, &host, &id); err != nil {
+					t.Fatal(err)
+				}
+				if want == none {
+					if subject != nil || host != nil || id != nil {
+						t.Fatal("expected three SQL NULLs, found committed forge evidence")
+					}
+				} else if subject == nil || host == nil || id == nil || *subject != want.Subject || *host != want.Host || *id != want.UserID {
+					t.Fatal("stored observation does not match direct profile")
+				}
+			}
+			check := func(u *auth.User, s *auth.Session, provider string, p auth.GitHubProfile, want identity.ForgeUser) {
+				t.Helper()
+				if u.Provider != provider || u.GitHubLogin != p.Login || u.GitHubUserID != p.ID || u.ID != s.UserID || s.AccountID != account.String() {
+					t.Fatal("wrong authenticated user or account")
+				}
+				if got := s.VerifiedForgeUser(u); got != want {
+					t.Fatalf("observation = %+v, want %+v", got, want)
+				}
+			}
+			p, provider, want := profile, "github", verified
+			switch name {
+			case "raw-profile", "legacy-after-login":
+				p = auth.GitHubProfile{ID: p.ID, Login: p.Login, Name: p.Name}
+				want = none
+			case "empty-provider":
+				provider, want = "", none
+			case "provider-mismatch":
+				provider, want = "gitlab", none
+			case "altered-login":
+				p.Login, want = "bob", none
+			case "altered-id":
+				p.ID++
+				want = none
+			}
+			u, s, err := repo.SignIn(ctx, provider, p, account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored(s, want)
+			if provider == "" {
+				provider = "github"
+			}
+			check(u, s, provider, p, want)
+			authenticate := func(current auth.GitHubProfile, proof identity.ForgeUser) {
+				t.Helper()
+				user, sess, err := repo.Authenticate(ctx, s.PlainText)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sess.ID != s.ID || user.ID != u.ID || sess.PlainText != "" {
+					t.Fatal("wrong session or returned plaintext")
+				}
+				check(user, sess, provider, current, proof)
+				stored(s, want)
+			}
+			switch name {
+			case "legacy-nulls":
+				if _, err := pool.Exec(ctx, `UPDATE sessions SET forge_subject=NULL, forge_host=NULL, forge_user_id=NULL WHERE id=$1`, s.ID); err != nil {
+					t.Fatal(err)
+				}
+				want = none
+			case "authenticate":
+				repo = auth.NewPostgresRepository(pool)
+			case "touch-session":
+				if _, err := pool.Exec(ctx, `UPDATE sessions SET sliding_expires_at=now()+interval '2 hours', last_used_at=now()-interval '1 day' WHERE id=$1`, s.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			authenticate(p, want)
+			switch name {
+			case "touch-session":
+				var touched bool
+				if err := reader.QueryRow(ctx, `SELECT sliding_expires_at=last_used_at+interval '24 hours' AND absolute_expires_at=$2 FROM sessions WHERE id=$1`, s.ID, s.AbsoluteExpiresAt).Scan(&touched); err != nil || !touched {
+					t.Fatalf("touch TTLs or absolute limit changed: %v", err)
+				}
+			case "rename", "legacy-after-login":
+				next, proof := profile, verified
+				if name == "rename" {
+					next, proof = sessionGitHubProfile(t, "bob")
+				}
+				other, fresh, err := repo.SignIn(ctx, "github", next, account)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if other.ID != u.ID || fresh.ID == s.ID {
+					t.Fatal("expected a new session for the same user")
+				}
+				stored(fresh, proof)
+				check(other, fresh, "github", next, proof)
+				stored(s, want)
+				authenticate(next, none)
+			case "revocation", "sliding-expiry", "absolute-expiry":
+				switch name {
+				case "revocation":
+					err = repo.Revoke(ctx, uuid.MustParse(s.ID))
+				case "sliding-expiry":
+					_, err = pool.Exec(ctx, `UPDATE sessions SET sliding_expires_at=now()-interval '1 day' WHERE id=$1`, s.ID)
+				case "absolute-expiry":
+					_, err = pool.Exec(ctx, `UPDATE sessions SET absolute_expires_at=now()-interval '1 day' WHERE id=$1`, s.ID)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if user, sess, err := repo.Authenticate(ctx, s.PlainText); !errors.Is(err, auth.ErrSessionNotFound) || user != nil || sess != nil {
+					t.Errorf("expected no user or session and ErrSessionNotFound, got %v", err)
+				}
+				stored(s, want)
+			}
+		})
 	}
 }

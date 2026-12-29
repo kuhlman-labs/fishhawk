@@ -3,8 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"go/ast"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -1867,4 +1870,264 @@ func TestGitLabCallback_MembershipGate_PostgresE2E(t *testing.T) {
 			t.Errorf("github row = %q/%q, want gh-collide/github (not overwritten)", ghLogin, ghProvider)
 		}
 	})
+}
+
+func TestOAuthTransportProductionWiring(t *testing.T) {
+	want := map[string]int{"NewGitHubOAuth": 4, "NewGitLabOAuth": 5}
+	found := map[string]int{}
+	walkBackendNonTest(t, func(rel string, f *ast.File) {
+		// Exempt only the defining identifier. References include bare
+		// identifiers inside auth and aliases assigned at package scope.
+		var definition *ast.Ident
+		if rel == "internal/auth/profile_evidence.go" {
+			for _, decl := range f.Decls {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "WithOAuthTransport" {
+					definition = fn.Name
+				}
+			}
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "WithOAuthTransport" && id != definition {
+				t.Errorf("%s: production transport option reference (auth/README.md)", rel)
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok || !strings.HasPrefix(rel, "cmd/fishhawkd/") {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if argc, ok := want[sel.Sel.Name]; ok {
+				found[sel.Sel.Name]++
+				if len(call.Args) != argc || call.Ellipsis.IsValid() {
+					t.Errorf("%s: %s must keep %d arguments without options or expansion (auth/README.md)", rel, sel.Sel.Name, argc)
+				}
+			}
+			return true
+		})
+	})
+	for name := range want {
+		if found[name] != 1 {
+			t.Errorf("cmd/fishhawkd: found %d calls to %s, want one", found[name], name)
+		}
+	}
+}
+
+func TestForgeCallbackSessionIdentity_Postgres(t *testing.T) {
+	const secret = "fake-client-secret-39e2"
+	const code = "fake-auth-code-ea63"
+	const token = "fake-access-token-ed91"
+	const display = "Distinctive Profile Name"
+	const email = "profile-private@example.invalid"
+	for _, name := range []string{
+		"github", "gitlab", "redirect", "denied-membership", "no-credentials",
+		"second-browser", "exchange-failure", "profile-failure",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			provider := "github"
+			if name == "gitlab" {
+				provider = "gitlab"
+			}
+			pool := pgtest.NewPool(t)
+			acct := uuid.New()
+			if _, err := pool.Exec(ctx, `INSERT INTO accounts (id,provider,account_key) VALUES ($1,$2,'acme')`, acct, provider); err != nil {
+				t.Fatal(err)
+			}
+			if name != "denied-membership" {
+				if _, err := pool.Exec(ctx, `INSERT INTO account_members (id,account_id,provider,member_ref,origin,role)
+					VALUES (gen_random_uuid(),$1,$2,'alice','invited','member')`, acct, provider); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read, err := pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer read.Release()
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+				if r.FormValue("code") != code || r.FormValue("client_secret") != secret {
+					t.Error("wrong callback code or client secret")
+				}
+				if name == "exchange-failure" {
+					http.Error(w, "rejected", http.StatusBadRequest)
+					return
+				}
+				fmt.Fprintf(w, `{"access_token":%q}`, token)
+			})
+			mux.HandleFunc("GET /redirect", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/user", http.StatusFound) })
+			mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+token {
+					t.Error("wrong profile credential")
+				}
+				if name == "profile-failure" {
+					http.Error(w, "profile unavailable", http.StatusForbidden)
+					return
+				}
+				fmt.Fprintf(w, `{"login":"alice","username":"alice","id":9007199254740993,"name":%q,"email":%q}`, display, email)
+			})
+			forge := httptest.NewTLSServer(mux)
+			defer forge.Close()
+			opt := auth.WithOAuthTransport(forge.Client().Transport)
+			repo := auth.NewPostgresRepository(pool)
+			var logs, bodies bytes.Buffer
+			var h http.Handler
+			callback := func(redirect bool) *httptest.ResponseRecorder {
+				t.Helper()
+				userURL := forge.URL + "/user"
+				if redirect {
+					userURL = forge.URL + "/redirect"
+				}
+				cfg := Config{
+					Logger: slog.New(slog.NewTextHandler(&logs, nil)), AuthRepo: repo, AuthRedirectAfterLogin: "/app",
+					AuthMembership: auth.NewMembershipResolver(auth.NewAccountMembershipStore(accountdb.New(pool)), nil),
+				}
+				base := "/v0/auth/" + provider
+				cb := "https://app.example" + base + "/callback"
+				if provider == "gitlab" {
+					cfg.GitLabOAuth = auth.NewGitLabOAuth(forge.URL, "client", secret, cb, auth.GitLabOAuthURLs{TokenURL: forge.URL + "/token", UserURL: userURL}, opt)
+				} else {
+					cfg.GitHubOAuth = auth.NewGitHubOAuth("client", secret, cb, auth.OAuthURLs{AuthorizeURL: forge.URL + "/authorize", TokenURL: forge.URL + "/token", UserURL: userURL}, opt)
+				}
+				h = New(cfg).Handler()
+				start := httptest.NewRecorder()
+				h.ServeHTTP(start, httptest.NewRequest(http.MethodGet, base+"/login", nil))
+				bodies.Write(start.Body.Bytes())
+				location, err := url.Parse(start.Header().Get("Location"))
+				if err != nil || start.Code != http.StatusFound {
+					t.Fatal("expected login redirect")
+				}
+				state := location.Query().Get("state")
+				if state == "" {
+					t.Fatal("missing OAuth state")
+				}
+				req := httptest.NewRequest(http.MethodGet, base+"/callback?code="+code+"&state="+url.QueryEscape(state), nil)
+				for _, c := range start.Result().Cookies() {
+					if c.Name == auth.StateCookieName {
+						req.AddCookie(c)
+					}
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				bodies.Write(w.Body.Bytes())
+				return w
+			}
+			credentials := []string{secret, code, token}
+			defer func() {
+				for _, v := range credentials {
+					digest := fmt.Sprintf("%x", sha256.Sum256([]byte(v)))
+					if strings.Contains(logs.String(), v) || strings.Contains(bodies.String(), v) ||
+						strings.Contains(logs.String(), digest) || strings.Contains(bodies.String(), digest) {
+						t.Error("credential leaked into logs or public response body")
+					}
+				}
+			}()
+			count := func(want int) {
+				t.Helper()
+				var n int
+				if err := read.QueryRow(ctx, "SELECT count(*) FROM sessions").Scan(&n); err != nil || n != want {
+					t.Fatalf("committed sessions = %d, want %d, err=%v", n, want, err)
+				}
+			}
+			if name == "denied-membership" || name == "exchange-failure" || name == "profile-failure" {
+				w := callback(false)
+				assertNoAuthCookies(t, w)
+				count(0)
+				if name == "denied-membership" {
+					if w.Code != http.StatusFound {
+						t.Errorf("membership denial status = %d", w.Code)
+					}
+					assertAccessDeniedLocation(t, w, accessDeniedNoAccount)
+				} else {
+					status, reason := http.StatusBadRequest, "oauth_exchange_failed"
+					if name == "profile-failure" {
+						status, reason = http.StatusBadGateway, "oauth_profile_fetch_failed"
+					}
+					var body errorEnvelope
+					if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != status || body.Error.Code != reason {
+						t.Errorf("got %d %q, want %d %q", w.Code, body.Error.Code, status, reason)
+					}
+				}
+				return
+			}
+			login := func(redirect bool) string {
+				t.Helper()
+				w := callback(redirect)
+				if w.Code != http.StatusFound || w.Header().Get("Location") != "/app" {
+					t.Fatalf("expected successful callback, got %d", w.Code)
+				}
+				var cookie, csrf *http.Cookie
+				for _, c := range w.Result().Cookies() {
+					switch c.Name {
+					case auth.SessionCookieName:
+						cookie = c
+					case CSRFCookieName:
+						csrf = c
+					}
+				}
+				if cookie == nil || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode || csrf == nil || csrf.Value == "" {
+					t.Fatal("missing session or CSRF protection")
+				}
+				credentials = append(credentials, cookie.Value, csrf.Value)
+				return cookie.Value
+			}
+			verify := func(cookie string, verified bool) string {
+				t.Helper()
+				hash := fmt.Sprintf("%x", sha256.Sum256([]byte(cookie)))
+				credentials = append(credentials, hash)
+				var subject, host *string
+				var id *int64
+				var uid, sid uuid.UUID
+				if err := read.QueryRow(ctx, `SELECT forge_subject,forge_host,forge_user_id,user_id,id FROM sessions WHERE token_hash=$1 AND account_id=$2`, hash, acct).Scan(&subject, &host, &id, &uid, &sid); err != nil {
+					t.Fatalf("session hash or account binding: %v", err)
+				}
+				var want identity.ForgeUser
+				if verified {
+					want = identity.ForgeUser{Provider: provider, Subject: provider + ":alice", Host: forge.Listener.Addr().String(), UserID: 9007199254740993}
+					if subject == nil || host == nil || id == nil || *subject != want.Subject || *host != want.Host || *id != want.UserID {
+						t.Fatal("expected only exact sign-in subject, host and numeric ID")
+					}
+					extensions := fmt.Sprintf("%s\n%s\n%d", *subject, *host, *id)
+					for _, v := range append([]string{display, email}, credentials...) {
+						if strings.Contains(extensions, v) || strings.Contains(extensions, fmt.Sprintf("%x", sha256.Sum256([]byte(v)))) {
+							t.Error("credential, hash or profile data in observation")
+						}
+					}
+				} else if subject != nil || host != nil || id != nil {
+					t.Fatal("redirected sign-in acquired evidence")
+				}
+				u, s, err := repo.Authenticate(ctx, cookie)
+				if err != nil || u.ID != uid.String() || s.ID != sid.String() || s.UserID != u.ID || s.AccountID != acct.String() ||
+					u.Provider != provider || u.GitHubLogin != "alice" || u.GitHubUserID != 9007199254740993 || s.VerifiedForgeUser(u) != want || s.PlainText != "" {
+					t.Fatalf("wrong member or sign-in evidence on re-read: %v", err)
+				}
+				me := httptest.NewRequest(http.MethodGet, "/v0/auth/me", nil)
+				me.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookie})
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, me)
+				bodies.Write(w.Body.Bytes())
+				var body userResponse
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.ID != u.ID || body.AccountID == nil || *body.AccountID != acct.String() {
+					t.Fatalf("cookie failed to resolve the same member via /v0/auth/me, status %d", w.Code)
+				}
+				return u.ID
+			}
+			if name == "second-browser" {
+				old := login(true)
+				uid := verify(old, false)
+				fresh := login(false)
+				count(2)
+				if fresh == old || verify(fresh, true) != uid || verify(old, false) != uid {
+					t.Fatal("expected two cookies for one member with independent observations")
+				}
+				return
+			}
+			cookie := login(name == "redirect")
+			count(1)
+			verify(cookie, name != "redirect")
+		})
+	}
 }

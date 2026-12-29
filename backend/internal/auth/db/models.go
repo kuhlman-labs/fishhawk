@@ -95,6 +95,9 @@ type Session struct {
 	AbsoluteExpiresAt pgtype.Timestamptz `json:"absolute_expires_at"`
 	RevokedAt         pgtype.Timestamptz `json:"revoked_at"`
 	AccountID         *uuid.UUID         `json:"account_id"`
+	ForgeSubject      *string            `json:"forge_subject"`
+	ForgeHost         *string            `json:"forge_host"`
+	ForgeUserID       *int64             `json:"forge_user_id"`
 }
 
 type SigningKey struct {

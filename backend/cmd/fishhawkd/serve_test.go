@@ -1396,19 +1396,23 @@ func TestServeGo_WiresWatchEventsAuditFeed(t *testing.T) {
 	}
 }
 
-// TestServeGo_StartsMergeCandidateQueuePump pins the ADR-092 held-pass queue's
-// liveness wiring (#4302, M3): runServe must START the periodic pump, in its own
-// goroutine, as `go srv.RunMergeCandidateQueuePump(ctx,
-// server.MergeCandidateQueuePumpInterval)` inside `if cfg.MergeQueue != nil`.
-// Without it the queue loses its boot sweep and its one-tick liveness bound — a
-// base stalled behind a terminal live run waits for a manual rebase — and no
-// server-package test can see it, because the loop itself is exercised directly.
+// TestServeGo_StartsMergeQueueLoops pins the ADR-092 held-pass queue's liveness
+// wiring (#4302, M3) and its yield re-probe (ADR-112): runServe must START both
+// loops, as `srv.StartMergeCandidateQueuePump(ctx,
+// server.MergeCandidateQueuePumpInterval)` and `srv.StartMergeQueueYieldReprobe(...)`
+// inside `if cfg.MergeQueue != nil`. Without the pump the queue loses its boot
+// sweep and its one-tick liveness bound — a base stalled behind a terminal live
+// run waits for a manual rebase — and no server-package test can see it, because
+// the loops themselves are exercised directly.
 //
 // It walks the PARSED runServe body rather than grepping text, so the
-// explanatory comment above the call cannot satisfy it, a synchronous (non-go)
-// call cannot satisfy it, and neither can the statement moved into an uncalled
-// helper (M3c) or out from under the MergeQueue guard.
-func TestServeGo_StartsMergeCandidateQueuePump(t *testing.T) {
+// explanatory comment above the call cannot satisfy it, and neither can the
+// statement moved into an uncalled helper (M3c) or out from under the MergeQueue
+// guard, or into a function literal, which could run on its own goroutine or not
+// at all. A bare `go srv.X(...)` is refused for every server method: a starter
+// registers with the server's drain on the caller's goroutine, and `go` would
+// move that registration into a race with Shutdown (#6017).
+func TestServeGo_StartsMergeQueueLoops(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "serve.go", nil, 0)
 	if err != nil {
 		t.Fatalf("parse serve.go: %v", err)
@@ -1424,28 +1428,36 @@ func TestServeGo_StartsMergeCandidateQueuePump(t *testing.T) {
 		t.Fatal("serve.go has no runServe function body to inspect")
 	}
 
-	var found bool
+	started := map[string]bool{}
 	var stack []ast.Node
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if n == nil {
 			stack = stack[:len(stack)-1]
 			return true
 		}
-		if gs, ok := n.(*ast.GoStmt); ok && isMergeQueuePumpGo(gs) && guardedByMergeQueueNonNil(stack, gs) {
-			found = true
+		switch n := n.(type) {
+		case *ast.GoStmt:
+			if name, ok := srvMethod(n.Call); ok {
+				t.Errorf("runServe runs `go srv.%s(...)`; call a Start method without `go`, so it joins the drain before its goroutine starts", name)
+			}
+		case *ast.ExprStmt:
+			if name, ok := mergeQueueLoopStart(n); ok && guardedByMergeQueueNonNil(stack, n) && !insideFuncLit(stack) {
+				started[name] = true
+			}
 		}
 		stack = append(stack, n)
 		return true
 	})
-	if !found {
-		t.Error("runServe has no `go srv.RunMergeCandidateQueuePump(ctx, server.MergeCandidateQueuePumpInterval)` " +
-			"inside `if cfg.MergeQueue != nil`; the held-pass queue would lose its boot sweep and its one-tick liveness bound")
+	for _, name := range []string{"StartMergeCandidateQueuePump", "StartMergeQueueYieldReprobe"} {
+		if !started[name] {
+			t.Errorf("runServe has no `srv.%s(ctx, server.MergeCandidateQueuePumpInterval)` statement inside `if cfg.MergeQueue != nil`", name)
+		}
 	}
 }
 
 // TestServeGo_StartsWatchActNoticeSweep pins the #6019 (ADR-151 D2(c)) watch
 // act-notice wiring in runServe, following
-// TestServeGo_StartsMergeCandidateQueuePump's AST precedent: runServe assigns
+// TestServeGo_StartsMergeQueueLoops's AST precedent: runServe assigns
 // cfg.AuditSequence = audit.NewSequenceReader(pool) (the sweep's act and
 // notice reads) and calls srv.StartWatchActNoticeSweep(ctx,
 // server.WatchActNoticeSweepInterval) as a plain statement, never a bare `go`
@@ -1508,7 +1520,7 @@ func TestServeGo_StartsWatchActNoticeSweep(t *testing.T) {
 
 // TestServeGo_WiresCaptainRequestRetirement pins the ADR-159 D4 retirement
 // wiring in runServe (#5935, approval conditions C2 and C3), following
-// TestServeGo_StartsMergeCandidateQueuePump's AST precedent. In source order:
+// TestServeGo_StartsMergeQueueLoops's AST precedent. In source order:
 //  1. captainrequest.InstallRetirementHooks is called AFTER
 //     scopeamendment.InstallLapseHooks (the lapse hook keeps the run
 //     observer's Set slot; the retirement hook is appended beside it);
@@ -1649,35 +1661,60 @@ func TestServeGo_WiresCaptainRequestRetirement(t *testing.T) {
 	}
 }
 
-// isMergeQueuePumpGo reports whether gs is `go srv.RunMergeCandidateQueuePump(
-// <ctx>, server.MergeCandidateQueuePumpInterval)`.
-func isMergeQueuePumpGo(gs *ast.GoStmt) bool {
-	sel, ok := gs.Call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "RunMergeCandidateQueuePump" || len(gs.Call.Args) != 2 {
-		return false
+// srvMethod returns the method name when call is `srv.<method>(...)`.
+func srvMethod(call *ast.CallExpr) (string, bool) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return "", false
 	}
-	if recv, ok := sel.X.(*ast.Ident); !ok || recv.Name != "srv" {
-		return false
-	}
-	interval, ok := gs.Call.Args[1].(*ast.SelectorExpr)
-	if !ok || interval.Sel.Name != "MergeCandidateQueuePumpInterval" {
-		return false
-	}
-	pkg, ok := interval.X.(*ast.Ident)
-	return ok && pkg.Name == "server"
+	recv, ok := sel.X.(*ast.Ident)
+	return sel.Sel.Name, ok && recv.Name == "srv"
 }
 
-// guardedByMergeQueueNonNil reports whether the nearest IfStmt enclosing gs (gs
-// inside its Body) has the condition `cfg.MergeQueue != nil`. stack is gs's
+// insideFuncLit reports whether any of the ancestors in stack is a function
+// literal.
+func insideFuncLit(stack []ast.Node) bool {
+	for _, n := range stack {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeQueueLoopStart returns the method name when stmt is `srv.<method>(ctx,
+// server.MergeCandidateQueuePumpInterval)`.
+func mergeQueueLoopStart(stmt *ast.ExprStmt) (string, bool) {
+	call, ok := stmt.X.(*ast.CallExpr)
+	if !ok || len(call.Args) != 2 {
+		return "", false
+	}
+	name, ok := srvMethod(call)
+	if !ok {
+		return "", false
+	}
+	if ctx, ok := call.Args[0].(*ast.Ident); !ok || ctx.Name != "ctx" {
+		return "", false
+	}
+	interval, ok := call.Args[1].(*ast.SelectorExpr)
+	if !ok || interval.Sel.Name != "MergeCandidateQueuePumpInterval" {
+		return "", false
+	}
+	pkg, ok := interval.X.(*ast.Ident)
+	return name, ok && pkg.Name == "server"
+}
+
+// guardedByMergeQueueNonNil reports whether the nearest IfStmt enclosing stmt (stmt
+// inside its Body) has the condition `cfg.MergeQueue != nil`. stack is stmt's
 // ancestors, outermost first.
-func guardedByMergeQueueNonNil(stack []ast.Node, gs *ast.GoStmt) bool {
+func guardedByMergeQueueNonNil(stack []ast.Node, stmt ast.Stmt) bool {
 	for i := len(stack) - 1; i >= 0; i-- {
 		ifs, ok := stack[i].(*ast.IfStmt)
 		if !ok {
 			continue
 		}
-		if gs.Pos() < ifs.Body.Pos() || gs.End() > ifs.Body.End() {
-			continue // gs sits in this if's init/cond/else, not its guarded body
+		if stmt.Pos() < ifs.Body.Pos() || stmt.End() > ifs.Body.End() {
+			continue // stmt sits in this if's init/cond/else, not its guarded body
 		}
 		cond, ok := ifs.Cond.(*ast.BinaryExpr)
 		if !ok || cond.Op != token.NEQ {

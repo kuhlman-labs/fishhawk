@@ -4,7 +4,7 @@ package server
 // yielded entry is held with a marker AdmitNext skips, and "clearing a marker
 // is the only way back in". This file is what clears one:
 //
-//   - RunMergeQueueYieldReprobe is a sibling ticker of the queue pump
+//   - runMergeQueueYieldReprobe is a sibling ticker of the queue pump
 //     (MergeCandidateQueuePumpInterval). Each tick sweeps every active base:
 //     every yielded row older than one tick is SURFACED (its missing
 //     merge_queue_yielded row re-appended, approval condition C7, and one
@@ -195,15 +195,23 @@ func (s *Server) pruneYieldReprobeServiced(seen map[uuid.UUID]struct{}) {
 	}
 }
 
-// RunMergeQueueYieldReprobe sweeps every active base on every interval tick
+// StartMergeQueueYieldReprobe starts the re-probe loop on its own goroutine and
+// returns. It joins bgMergeQueuePump BEFORE the goroutine starts, for the reason
+// StartMergeCandidateQueuePump gives (#6017).
+func (s *Server) StartMergeQueueYieldReprobe(ctx context.Context, interval time.Duration) {
+	s.bgMergeQueuePump.Add(1)
+	go func() {
+		defer s.bgMergeQueuePump.Done()
+		s.runMergeQueueYieldReprobe(ctx, interval)
+	}()
+}
+
+// runMergeQueueYieldReprobe sweeps every active base on every interval tick
 // (sweepMergeQueueYields), then runs the ADR-093 D4 automatic re-entry sweep
 // (sweepMergeQueueReentries, merge_queue_reentry.go) on its own
 // process-local previous-sweep clock and keyset pager, returning when ctx is
-// cancelled. It joins bgMergeQueuePump, so Server.Shutdown drains it; the
-// boot-window residual is RunMergeCandidateQueuePump's.
-func (s *Server) RunMergeQueueYieldReprobe(ctx context.Context, interval time.Duration) {
-	s.bgMergeQueuePump.Add(1)
-	defer s.bgMergeQueuePump.Done()
+// cancelled. StartMergeQueueYieldReprobe owns its bgMergeQueuePump registration.
+func (s *Server) runMergeQueueYieldReprobe(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var reentry mergeQueueReentryClock

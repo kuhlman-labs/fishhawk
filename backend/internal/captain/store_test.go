@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 )
 
@@ -449,4 +451,135 @@ func TestCaptainLockKey_DomainSeparated(t *testing.T) {
 	if captainLockKey(&a, "r1") != captainLockKey(&a2, "r1") {
 		t.Error("lock key is not deterministic")
 	}
+}
+
+func TestApplyCaptainEvidence_Postgres(t *testing.T) {
+	ctx := t.Context()
+	pool := pgtest.NewPool(t)
+	readPool, err := pgxpool.NewWithConfig(ctx, pool.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readPool.Close()
+	reader := audit.NewPostgresRepository(readPool)
+	store := NewStore(pool)
+	zero := uuid.Nil
+	if _, err := pool.Exec(ctx, "INSERT INTO accounts (id, account_key) VALUES ($1,'zero')", zero); err != nil {
+		t.Fatal(err)
+	}
+	stale := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	events := evidenceEvents()
+	type adjust func(*ApplyParams, *Event)
+	run := func(t *testing.T, index int, change adjust, wantID string) {
+		t.Helper()
+		tc := events[index]
+		ev := tc.event
+		account := makeAccount(t, pool)
+		p := applyParams(&account, ev.Repo, ev.Subject)
+		p.Timestamp = stale
+		p.VerifiedForgeUser = identity.ForgeUser{Provider: "github", Host: "forge.example", Subject: ev.Subject, UserID: 71}
+		if ev.Subject == "github:b" {
+			p.VerifiedForgeUser.UserID = 82
+		}
+		if change != nil {
+			change(&p, &ev)
+		}
+		prev, err := audit.NewPostgresRepository(pool).AppendGlobalChained(ctx, audit.GlobalChainAppendParams{
+			AccountID: p.AccountID, Category: "digest_marked_read", Timestamp: stale, Payload: json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decision time.Time
+		applied := mustApply(t, store, p, func(State) (Event, error) {
+			ev.seatPrecommitAt = stale.Format(time.RFC3339Nano)
+			decision = time.Now().UTC()
+			// Separate ticks on the writer clock without a fixed sleep.
+			for !time.Now().UTC().After(decision) {
+				runtime.Gosched()
+			}
+			return ev, nil
+		})
+		returned := time.Now().UTC()
+		rows, err := reader.ListGlobalByAccount(ctx, p.AccountID)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("committed count = %d, want 2: %v", len(rows), err)
+		}
+		e := rows[1]
+		if e.Category != ev.Kind || e.RunID != nil || !reflect.DeepEqual(e.AccountID, p.AccountID) ||
+			e.PrevHash == nil || *e.PrevHash != prev.EntryHash || rows[0].EntryHash != prev.EntryHash ||
+			e.EntryHash != applied.Entry.EntryHash || !e.Timestamp.Equal(stale) {
+			t.Fatalf("wrong committed entry: %+v", e)
+		}
+		if (e.ActorKind == nil) != (p.ActorKind == "") || (e.ActorKind != nil && *e.ActorKind != p.ActorKind) ||
+			(e.ActorSubject == nil) != (p.Actor == "") || (e.ActorSubject != nil && *e.ActorSubject != p.Actor) {
+			t.Fatalf("actor = %v/%v want %q/%q", e.ActorKind, e.ActorSubject, p.ActorKind, p.Actor)
+		}
+		hash, err := audit.ComputeEntryHash(audit.HashInputs{
+			RunID: e.RunID, StageID: e.StageID, Timestamp: e.Timestamp, Category: e.Category,
+			ActorKind: e.ActorKind, ActorSubject: e.ActorSubject, Payload: e.Payload, PrevHash: e.PrevHash,
+		})
+		if err != nil || hash != e.EntryHash {
+			t.Fatalf("recomputed hash = %q, want %q: %v", hash, e.EntryHash, err)
+		}
+		var got, want map[string]any
+		if err := json.Unmarshal(e.Payload, &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(tc.legacy), &want); err != nil {
+			t.Fatal(err)
+		}
+		stamp, _ := got["seat_precommit_at"].(string)
+		at, err := time.Parse(time.RFC3339Nano, stamp)
+		if err != nil || !at.After(decision) || at.After(returned) || stamp != at.UTC().Format(time.RFC3339Nano) {
+			t.Fatalf("seat_precommit_at = %q outside (%v, %v]", stamp, decision, returned)
+		}
+		want["seat_precommit_at"] = stamp
+		if wantID != "" {
+			want["verified_forge_identity"] = map[string]any{"provider": "github", "host": "forge.example", "user_id": wantID}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("committed payload = %s, want %v", e.Payload, want)
+		}
+		if ev.Kind == CategoryClaimed || ev.Kind == CategoryAssigned {
+			if r := applied.State.Current; r == nil || !r.AssignedAt.Equal(stale) || r.Subject != ev.Subject || !reflect.DeepEqual(r.ClaimVerified, ev.ClaimVerified) {
+				t.Errorf("live record = %+v", r)
+			}
+		}
+	}
+	noProof := func(p *ApplyParams, _ *Event) { p.VerifiedForgeUser = identity.ForgeUser{} }
+	for i, tc := range events {
+		t.Run(tc.name, func(t *testing.T) {
+			want := map[string]string{"claim": "71", "offer": "71", "acceptance": "82"}[tc.name]
+			run(t, i, nil, want)
+		})
+		t.Run(tc.name+"-without-proof", func(t *testing.T) { run(t, i, noProof, "") })
+	}
+	t.Run("prefilled-offer", func(t *testing.T) {
+		run(t, 1, func(p *ApplyParams, ev *Event) {
+			noProof(p, ev)
+			ev.verifiedForgeIdentity = &forgeIdentityPayload{"github", "forge.example", "99"}
+		}, "")
+	})
+	t.Run("foreign-proof", func(t *testing.T) {
+		run(t, 0, func(p *ApplyParams, _ *Event) {
+			p.VerifiedForgeUser.Subject = "github:b"
+			p.VerifiedForgeUser.UserID = 82
+		}, "")
+	})
+	t.Run("ineligible-actor", func(t *testing.T) {
+		for name, change := range map[string]adjust{
+			"absent":           func(p *ApplyParams, _ *Event) { p.Actor = "" },
+			"missing-kind":     func(p *ApplyParams, _ *Event) { p.ActorKind = "" },
+			"non-user":         func(p *ApplyParams, _ *Event) { p.ActorKind = audit.ActorAgent },
+			"wrong-actor":      func(p *ApplyParams, _ *Event) { p.Actor = "github:b" },
+			"absent-partition": func(p *ApplyParams, _ *Event) { p.AccountID = nil },
+			"zero-partition":   func(p *ApplyParams, _ *Event) { p.AccountID = &zero },
+			"invalid-tuple":    func(p *ApplyParams, _ *Event) { p.VerifiedForgeUser.Host = "forge.example/path" },
+		} {
+			t.Run(name, func(t *testing.T) { run(t, 0, change, "") })
+		}
+		t.Run("withdrawal", func(t *testing.T) { run(t, 2, nil, "") })
+		t.Run("relinquishment", func(t *testing.T) { run(t, 4, nil, "") })
+	})
 }

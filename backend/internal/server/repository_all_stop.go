@@ -253,8 +253,9 @@ func (s *Server) writeRepositoryAllStop(w http.ResponseWriter, r *http.Request, 
 }
 
 // writeRepositoryAllStopUnavailable is the shared 503 writer for a failed
-// stop read: the admission point fails closed. The read error is logged,
-// never rendered (writeError's 5xx allow-list keeps only repo).
+// stop read: the admission point fails closed. The /v0/all-stop
+// routes answer through writeAllStopUnconfirmed instead. The read error is logged, never
+// rendered (writeError's 5xx allow-list keeps only repo).
 func (s *Server) writeRepositoryAllStopUnavailable(w http.ResponseWriter, r *http.Request, repo string, err error) {
 	s.cfg.Logger.Warn("repository all stop read failed; refusing admission",
 		"repo", repo, "error", err.Error())

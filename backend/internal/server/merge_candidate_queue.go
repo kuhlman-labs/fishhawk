@@ -797,17 +797,25 @@ func (s *Server) PumpMergeCandidateQueues(ctx context.Context) int {
 	return len(bases)
 }
 
-// RunMergeCandidateQueuePump pumps every active base once at boot and then on
+// StartMergeCandidateQueuePump starts the periodic pump on its own goroutine
+// and returns. It joins bgMergeQueuePump BEFORE the goroutine starts, so
+// Server.Shutdown drains the loop, bounded by the shutdown context (#4303),
+// even when it follows at once: an Add from a zero counter inside the
+// goroutine would race Shutdown's Wait (#6017).
+func (s *Server) StartMergeCandidateQueuePump(ctx context.Context, interval time.Duration) {
+	s.bgMergeQueuePump.Add(1)
+	go func() {
+		defer s.bgMergeQueuePump.Done()
+		s.runMergeCandidateQueuePump(ctx, interval)
+	}()
+}
+
+// runMergeCandidateQueuePump pumps every active base once at boot and then on
 // every interval tick, returning when ctx is cancelled. ctx (fishhawkd's
 // signal context) gates only the ticker and NEW admissions: an admission the
 // loop already claimed runs detached to completion (pumpMergeCandidateQueue).
-// The loop joins bgMergeQueuePump, so Server.Shutdown drains it, bounded by
-// the shutdown context (#4303). The Add runs inside the goroutine serve.go
-// launches, so a shutdown landing before it is not drained (the boot-window
-// residual the other bg groups share); Wait at zero returns at once.
-func (s *Server) RunMergeCandidateQueuePump(ctx context.Context, interval time.Duration) {
-	s.bgMergeQueuePump.Add(1)
-	defer s.bgMergeQueuePump.Done()
+// StartMergeCandidateQueuePump owns its bgMergeQueuePump registration.
+func (s *Server) runMergeCandidateQueuePump(ctx context.Context, interval time.Duration) {
 	// ADR-156 approval condition C3: with the window wiring refused the
 	// daemon refuses to boot (Start), so the pump never starts a pass that
 	// could not honour a standing window.

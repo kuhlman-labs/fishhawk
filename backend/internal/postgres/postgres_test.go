@@ -9,9 +9,12 @@ package postgres_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -28,19 +31,25 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	auditdb "github.com/kuhlman-labs/fishhawk/backend/internal/audit/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/auth"
+	authdb "github.com/kuhlman-labs/fishhawk/backend/internal/auth/db"
 	campaigndb "github.com/kuhlman-labs/fishhawk/backend/internal/campaign/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	refinementdb "github.com/kuhlman-labs/fishhawk/backend/internal/refinement/db"
 	repoacldb "github.com/kuhlman-labs/fishhawk/backend/internal/repoacl/db"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
 	rundb "github.com/kuhlman-labs/fishhawk/backend/internal/run/db"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
@@ -11988,6 +11997,8 @@ func planDefectLegacySnapshot(t *testing.T, read *pgx.Conn, stripGrant bool) str
 		 AND conrelid<>coalesce(to_regclass('child_pr_evidence'),0)
 		 AND NOT (conrelid='public.api_tokens'::regclass AND contype='c'
 		          AND conname='api_tokens_forge_identity_check')
+		 AND NOT (conrelid='public.sessions'::regclass AND contype='c'
+		          AND conname='sessions_forge_identity_check')
 		 AND (conrelid IS DISTINCT FROM to_regclass('public.receipt_expiry_progress')
 		      OR (contype,conname) NOT IN (('p','receipt_expiry_progress_pkey'),
 		          ('c','receipt_expiry_progress_singleton_true'),('c','receipt_expiry_progress_cursor_null')))
@@ -13318,4 +13329,299 @@ func TestMigrateDown_APITokensForgeIdentityReversal(t *testing.T) {
 		t.Fatal("0141 rollback broke the 0140 stage clock")
 	}
 	up()
+}
+
+// Freeze the compiled 9a834ac4 auth/db statements and positional scan.
+// The stars in the sqlc input are expanded before binaries ship.
+const oldCreateSession = `-- name: CreateSession :one
+INSERT INTO sessions (
+    id, user_id, token_hash,
+    sliding_expires_at, absolute_expires_at, account_id
+)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, user_id, token_hash, issued_at, last_used_at, sliding_expires_at, absolute_expires_at, revoked_at, account_id
+`
+const oldGetSessionByHash = `-- name: GetSessionByHash :one
+SELECT id, user_id, token_hash, issued_at, last_used_at, sliding_expires_at, absolute_expires_at, revoked_at, account_id FROM sessions
+ WHERE token_hash = $1
+   AND revoked_at IS NULL
+   AND absolute_expires_at > now()
+`
+
+type oldSession struct {
+	ID                uuid.UUID
+	UserID            uuid.UUID
+	TokenHash         string
+	IssuedAt          pgtype.Timestamptz
+	LastUsedAt        pgtype.Timestamptz
+	SlidingExpiresAt  pgtype.Timestamptz
+	AbsoluteExpiresAt pgtype.Timestamptz
+	RevokedAt         pgtype.Timestamptz
+	AccountID         *uuid.UUID
+}
+
+func scanOldSession(t *testing.T, row pgx.Row) oldSession {
+	t.Helper()
+	var i oldSession
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.TokenHash,
+		&i.IssuedAt,
+		&i.LastUsedAt,
+		&i.SlidingExpiresAt,
+		&i.AbsoluteExpiresAt,
+		&i.RevokedAt,
+		&i.AccountID,
+	)
+	if err != nil {
+		t.Fatalf("9a834ac4 session scan: %v", err)
+	}
+	return i
+}
+
+func sessionMember(t *testing.T, write *pgx.Conn) (account, user uuid.UUID) {
+	t.Helper()
+	account, user = uuid.New(), uuid.New()
+	repositoryExec(t, write, `INSERT INTO accounts (id,provider,account_key) VALUES ($1,'github','acme')`, account)
+	repositoryExec(t, write, `INSERT INTO account_members (id,account_id,provider,member_ref,origin,role)
+		VALUES (gen_random_uuid(),$1,'github','alice','invited','member')`, account)
+	repositoryExec(t, write, `INSERT INTO users (id,provider,github_user_id,github_login,name)
+		VALUES ($1,'github',71,'alice','Alice')`, user)
+	return account, user
+}
+
+func insertOldSession(t *testing.T, write *pgx.Conn, account, user uuid.UUID) (string, oldSession) {
+	t.Helper()
+	cookie := auth.SessionTokenPrefix + uuid.NewString()
+	hash, err := auth.HashPlaintext(cookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.New()
+	now := repositoryValue[time.Time](t, write, "SELECT now()")
+	sliding := pgtype.Timestamptz{Time: now.Add(2 * time.Hour), Valid: true}
+	absolute := pgtype.Timestamptz{Time: now.Add(7 * 24 * time.Hour), Valid: true}
+	s := scanOldSession(t, write.QueryRow(t.Context(), oldCreateSession, id, user, hash, sliding, absolute, &account))
+	if s.ID != id || s.UserID != user || s.TokenHash != hash || !s.IssuedAt.Valid || !s.LastUsedAt.Valid ||
+		s.SlidingExpiresAt != sliding || s.AbsoluteExpiresAt != absolute || s.RevokedAt.Valid || s.AccountID == nil || *s.AccountID != account {
+		t.Fatal("old RETURNING projection changed")
+	}
+	return cookie, s
+}
+
+func TestMigrateDown_SessionForgeIdentityReversal(t *testing.T) {
+	url := pgtest.NewURL(t)
+	write, read := migrationConn(t, url), migrationConn(t, url)
+	down := func() {
+		t.Helper()
+		downThrough(t, url, "0142")
+		checkReceiptVersion(t, url, read, 141, false)
+		if repositoryValue[bool](t, read, `SELECT EXISTS (
+			SELECT FROM information_schema.columns WHERE table_schema='public' AND table_name='sessions'
+			AND column_name IN ('forge_subject','forge_host','forge_user_id')
+		) OR EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.sessions'::regclass
+			AND conname='sessions_forge_identity_check')`) {
+			t.Fatal("0142 columns or check survived rollback")
+		}
+		if !repositoryValue[bool](t, read, `SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.api_tokens'::regclass
+			AND contype='c' AND conname='api_tokens_forge_identity_check' AND convalidated)`) {
+			t.Fatal("0141 check missing")
+		}
+	}
+	down()
+	account, user := sessionMember(t, write)
+	_, old := insertOldSession(t, write, account, user)
+	prior := func() string {
+		t.Helper()
+		return repositoryValue[string](t, read, `SELECT (to_jsonb(s)-'forge_subject'-'forge_host'-'forge_user_id')::text FROM sessions s WHERE id=$1`, old.ID)
+	}
+	before := prior()
+	up := func() {
+		t.Helper()
+		historicalPrefix(t, url, "0142")
+		checkReceiptVersion(t, url, read, 142, false)
+		if !repositoryValue[bool](t, read, `SELECT count(*)=3 FROM information_schema.columns WHERE table_schema='public'
+			AND table_name='sessions' AND is_nullable='YES' AND column_default IS NULL
+			AND (column_name,data_type) IN (('forge_subject','text'),('forge_host','text'),('forge_user_id','bigint'))`) {
+			t.Fatal("expected three nullable columns without defaults")
+		}
+		if !repositoryValue[bool](t, read, `SELECT forge_subject IS NULL AND forge_host IS NULL AND forge_user_id IS NULL FROM sessions WHERE id=$1`, old.ID) || prior() != before {
+			t.Fatal("upgrade changed an existing session or backfilled evidence")
+		}
+	}
+	up()
+	const update = `UPDATE sessions SET forge_subject=$2, forge_host=$3, forge_user_id=$4 WHERE id=$1`
+	const subject, host, id = "github:alice", "forge.example", int64(9007199254740993)
+	full := func(t *testing.T) {
+		t.Helper()
+		repositoryExec(t, write, update, old.ID, subject, host, id)
+		if !repositoryValue[bool](t, read, `SELECT forge_subject=$2 AND forge_host=$3 AND forge_user_id=$4 FROM sessions WHERE id=$1`, old.ID, subject, host, id) {
+			t.Fatal("full observation not stored")
+		}
+	}
+	t.Run("all-null", func(t *testing.T) {
+		full(t)
+		repositoryExec(t, write, update, old.ID, nil, nil, nil)
+		if !repositoryValue[bool](t, read, `SELECT forge_subject IS NULL AND forge_host IS NULL AND forge_user_id IS NULL FROM sessions WHERE id=$1`, old.ID) {
+			t.Fatal("all-null tuple not stored")
+		}
+	})
+	t.Run("full", full)
+	for _, tc := range []struct {
+		name              string
+		subject, host, id any
+	}{
+		{"one-missing/subject", nil, host, id},
+		{"one-missing/host", subject, nil, id},
+		{"one-missing/id", subject, host, nil},
+		{"one-present/subject", subject, nil, nil},
+		{"one-present/host", nil, host, nil},
+		{"one-present/id", nil, nil, id},
+		{"empty-subject", "", host, id},
+		{"empty-host", subject, "", id},
+		{"blank-subject", " \t\n", host, id},
+		{"blank-host", subject, " \t\n", id},
+		{"unicode-subject", "\u00a0\u2003", host, id},
+		{"unicode-host", subject, "\u00a0\u2003", id},
+		{"zero-id", subject, host, 0},
+		{"negative-id", subject, host, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full(t)
+			const row = `SELECT to_jsonb(s)::text FROM sessions s WHERE id=$1`
+			want := repositoryValue[string](t, read, row, old.ID)
+			_, err := write.Exec(t.Context(), update, old.ID, tc.subject, tc.host, tc.id)
+			var pg *pgconn.PgError
+			if !errors.As(err, &pg) || pg.Code != "23514" || pg.ConstraintName != "sessions_forge_identity_check" {
+				t.Errorf("want 23514 sessions_forge_identity_check, got %v", err)
+			}
+			if repositoryValue[string](t, read, row, old.ID) != want {
+				t.Error("invalid tuple committed on writer and visible to independent reader")
+			}
+		})
+	}
+	full(t)
+	down()
+	if prior() != before || !reflect.DeepEqual(scanOldSession(t, read.QueryRow(t.Context(), oldGetSessionByHash, old.TokenHash)), old) {
+		t.Fatal("rollback changed original active session")
+	}
+	repositoryReject(t, write, "23514", "api_tokens_forge_identity_check", `INSERT INTO api_tokens
+		(id,subject,token_hash,scopes,forge_host) VALUES (gen_random_uuid(),'github:alice','partial','{}','forge.example')`)
+	up()
+}
+
+func TestSession0142Compatibility_Postgres(t *testing.T) {
+	for _, name := range []string{"old-sql", "pre-deploy"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			url := pgtest.NewURL(t)
+			write, read := migrationConn(t, url), migrationConn(t, url)
+			downThrough(t, url, "0142")
+			account, user := sessionMember(t, write)
+			if name == "old-sql" {
+				historicalPrefix(t, url, "0142")
+			}
+			cookie, old := insertOldSession(t, write, account, user)
+			if name == "pre-deploy" {
+				historicalPrefix(t, url, "0142")
+			}
+			checkReceiptVersion(t, url, read, 142, false)
+			oldRead := func(t *testing.T) oldSession {
+				t.Helper()
+				return scanOldSession(t, read.QueryRow(t.Context(), oldGetSessionByHash, old.TokenHash))
+			}
+			noProof := func(t *testing.T) {
+				t.Helper()
+				if !repositoryValue[bool](t, read, `SELECT forge_subject IS NULL AND forge_host IS NULL AND forge_user_id IS NULL FROM sessions WHERE id=$1`, old.ID) {
+					t.Fatal("old cookie acquired evidence")
+				}
+			}
+			noProof(t)
+			if !reflect.DeepEqual(oldRead(t), old) {
+				t.Fatal("old active SELECT disagrees with old RETURNING")
+			}
+			if name == "old-sql" {
+				subject, host, id := "github:alice", "forge.example", int64(71)
+				fresh, err := authdb.New(write).CreateSession(ctx, authdb.CreateSessionParams{
+					ID: uuid.New(), UserID: user, TokenHash: "new-writer", AccountID: &account,
+					SlidingExpiresAt: old.SlidingExpiresAt, AbsoluteExpiresAt: old.AbsoluteExpiresAt,
+					ForgeSubject: &subject, ForgeHost: &host, ForgeUserID: &id,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !repositoryValue[bool](t, read, `SELECT forge_subject=$2 AND forge_host=$3 AND forge_user_id=$4 FROM sessions WHERE id=$1`, fresh.ID, subject, host, id) {
+					t.Fatal("new writer omitted evidence")
+				}
+				got := scanOldSession(t, read.QueryRow(ctx, oldGetSessionByHash, fresh.TokenHash))
+				want := oldSession{fresh.ID, user, fresh.TokenHash, fresh.IssuedAt, fresh.LastUsedAt, old.SlidingExpiresAt, old.AbsoluteExpiresAt, fresh.RevokedAt, &account}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatal("old active SELECT misread new proof-bearing session")
+				}
+			}
+
+			pool, err := pgxpool.New(ctx, url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			repo := auth.NewPostgresRepository(pool)
+			handler := server.New(server.Config{AuthRepo: repo}).Handler()
+			me := func() *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodGet, "/v0/auth/me", nil)
+				req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: cookie})
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				return w
+			}
+			u, s, err := repo.Authenticate(ctx, cookie)
+			if err != nil || u.ID != user.String() || u.Provider != "github" || u.GitHubLogin != "alice" ||
+				s.ID != old.ID.String() || s.AccountID != account.String() || s.VerifiedForgeUser(u) != (identity.ForgeUser{}) {
+				t.Fatalf("old cookie must resolve original member without proof: %v", err)
+			}
+			checkRefresh := func() {
+				t.Helper()
+				active := oldRead(t)
+				if !active.SlidingExpiresAt.Time.After(old.SlidingExpiresAt.Time) ||
+					active.SlidingExpiresAt.Time.Sub(active.LastUsedAt.Time) != 24*time.Hour ||
+					active.AbsoluteExpiresAt != old.AbsoluteExpiresAt {
+					t.Fatal("expected 24h sliding refresh with original absolute limit (auth/README.md)")
+				}
+				noProof(t)
+			}
+			checkRefresh()
+			repositoryExec(t, write, `UPDATE sessions SET sliding_expires_at=$2 WHERE id=$1`, old.ID, old.SlidingExpiresAt)
+			w := me()
+			var body map[string]any
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || body["id"] != user.String() ||
+				body["github_login"] != "alice" || body["account_id"] != account.String() {
+				t.Fatalf("GET /v0/auth/me: status=%d, expected original member and account", w.Code)
+			}
+			checkRefresh()
+			if name != "pre-deploy" {
+				return
+			}
+			for _, tc := range []struct{ name, sql string }{
+				{"sliding-expiry", `UPDATE sessions SET sliding_expires_at=now()-interval '1 day' WHERE id=$1`},
+				{"absolute-expiry", `UPDATE sessions SET absolute_expires_at=now()-interval '1 day' WHERE id=$1`},
+				{"revocation", `UPDATE sessions SET revoked_at=now() WHERE id=$1`},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					repositoryExec(t, write, `UPDATE sessions SET sliding_expires_at=$2,absolute_expires_at=$3,revoked_at=NULL WHERE id=$1`, old.ID, old.SlidingExpiresAt, old.AbsoluteExpiresAt)
+					repositoryExec(t, write, tc.sql, old.ID)
+					const snapshot = `SELECT to_jsonb(s)::text FROM sessions s WHERE id=$1`
+					before := repositoryValue[string](t, read, snapshot, old.ID)
+					w := me()
+					var denied struct{ Error struct{ Code string } }
+					if w.Code != http.StatusUnauthorized || json.Unmarshal(w.Body.Bytes(), &denied) != nil || denied.Error.Code != "auth_required" {
+						t.Errorf("got %d %q, want 401 auth_required", w.Code, denied.Error.Code)
+					}
+					if repositoryValue[string](t, read, snapshot, old.ID) != before {
+						t.Error("denied request changed session")
+					}
+				})
+			}
+		})
+	}
 }
