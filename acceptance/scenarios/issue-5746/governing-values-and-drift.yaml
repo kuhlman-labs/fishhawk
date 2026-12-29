@@ -1,0 +1,14 @@
+id: scenario:issue-5746/governing-values-and-drift
+statement: The fishhawk_doctor result shows capacity, implement, verify, preview-target and additional served groups with their server values and sources alongside their process settings. A server ceiling of 2 against a local 6 still reads 2 and warns. Empty implement and group-list settings are reported as invalid and do not change served values.
+verify_hint: Compare fishhawk_doctor structuredContent.host_capacity with the GET reply and the injected process settings in the hermetic TestDoctor_HostGroupDrift and TestDoctor_HostGroupInputs harness in backend/internal/mcpserver/doctor_host_groups_test.go. Inspect the individual checks, warning and note.
+steps: In candidate 17a87d795 with GOPROXY=off and GOFLAGS=-buildvcs=false, from backend run go test -count=1 -v -run '^(TestDoctor_HostGroupDrift|TestDoctor_HostGroupInputs)$' ./internal/mcpserver. Check verbose subtest outcomes and exit status.
+assertions:
+    expected: Retain served values and sources including ceiling 2 against local 6. Warn on drift and local-only groups. Report empty inputs invalid.
+    observed_at_record: Both fixture tests passed, including local_only, escaped_GET, match, unset, both_empty and separate empty, blank and invalid cases for implement and groups. Evidence sha256:5887ce96543a3831dcd61a61a3169e4758b6e8f81012983db6bfeccb3fa77bca.
+    repro_handle: In candidate 17a87d795 with GOPROXY=off and GOFLAGS=-buildvcs=false, from backend run go test -count=1 -v -run '^(TestDoctor_HostGroupDrift|TestDoctor_HostGroupInputs)$' ./internal/mcpserver. Check verbose subtest outcomes and exit status.
+origin:
+    issue: 5746
+    pr: 6628
+    run_id: b34891d8-708a-40f6-87ec-d99f1bf8228a
+    head_sha: 17a87d795eaaaebf1ae741b4f52371e8e50fc87c
+    recorded_at: 2026-12-29T05:50:23Z

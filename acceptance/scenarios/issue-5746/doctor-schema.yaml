@@ -1,0 +1,14 @@
+id: scenario:issue-5746/doctor-schema
+statement: The fishhawk_doctor tool’s advertised output schema places the implement ceiling, group checks and gate-container suggestion under host_capacity, separate from report. Its description distinguishes the host ceiling from a stage limit.
+verify_hint: Inspect the fishhawk_doctor entry in the localhost POST /mcp tools/list result, resolving nested outputSchema references. The preview fixture used in acceptance/scenarios/issue-5886/merge-window-tool-listed.yaml supports discovery.
+steps: 'GET /v0/dev/fixtures then POST /v0/dev/fixtures {"scenario": "plan-gate-parked"}. Use returned run_id R. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign with private_key as X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature as X-Fishhawk-Signature. Use token as Bearer. POST /mcp JSON-RPC 2.0 with id 1, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method matching method and Mcp-Name matching params.name on calls. Prefix params._meta keys with io.modelcontextprotocol/ for protocolVersion 2026-07-28, clientInfo {name:acceptance,version:"1"} and clientCapabilities {}. Use tools/list. Inspect fishhawk_doctor description and outputSchema.properties, descending into host_capacity and report.'
+assertions:
+    expected: Host ceiling, groups and gate suggestion reside under host_capacity, separate from report. Description distinguishes stage limits.
+    observed_at_record: Inline sibling objects. host_capacity contains governing.implement_ceiling, group_checks and gate_container_bound. Description states min(spec, ceiling), process-only scope, checkout .env exclusions for both variables and possible dispatcher declarations. Evidence sha256:3406df53d9ba09a6da0416f9c8b2a82e3ce3dbe541d62ceef2b5e68a4df96850.
+    repro_handle: 'GET /v0/dev/fixtures then POST /v0/dev/fixtures {"scenario": "plan-gate-parked"}. Use returned run_id R. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign with private_key as X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature as X-Fishhawk-Signature. Use token as Bearer. POST /mcp JSON-RPC 2.0 with id 1, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method matching method and Mcp-Name matching params.name on calls. Prefix params._meta keys with io.modelcontextprotocol/ for protocolVersion 2026-07-28, clientInfo {name:acceptance,version:"1"} and clientCapabilities {}. Use tools/list. Inspect fishhawk_doctor description and outputSchema.properties, descending into host_capacity and report.'
+origin:
+    issue: 5746
+    pr: 6628
+    run_id: b34891d8-708a-40f6-87ec-d99f1bf8228a
+    head_sha: 17a87d795eaaaebf1ae741b4f52371e8e50fc87c
+    recorded_at: 2026-12-29T05:50:23Z

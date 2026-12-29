@@ -1,0 +1,14 @@
+id: scenario:issue-5746/unavailable-runtime
+statement: If neither runtime yields an allotment, fishhawk_doctor returns its other checks and gives an unavailable reason without any guessed bound, raw command output or credentials.
+verify_hint: Read the fishhawk_doctor result from TestDoctor_GateContainerBound’s in-process missing, timeout, failing and malformed runtime cases in backend/internal/mcpserver/doctor_host_groups_test.go. Check gate_container_bound.status, diagnostic text and omission of the suggested numbers.
+steps: In candidate 17a87d795 with GOPROXY=off and GOFLAGS=-buildvcs=false, from backend run go test -count=1 -v -run '^(TestDoctor_GateContainerBound)$' ./internal/mcpserver. Check verbose subtest outcomes and exit status.
+assertions:
+    expected: Keep other checks, report unavailable with safe diagnostic and omit guesses, raw output and credentials.
+    observed_at_record: CLI_unavailable, timed_out, command_failed (permission denied), output_exceeded_1024_bytes, invalid_allotment, canceled and minimum-resource cases all passed. Evidence sha256:d9032d51dacd347069ec22a6d35be697b945a80d542f5fff4b898c4828dd1222.
+    repro_handle: In candidate 17a87d795 with GOPROXY=off and GOFLAGS=-buildvcs=false, from backend run go test -count=1 -v -run '^(TestDoctor_GateContainerBound)$' ./internal/mcpserver. Check verbose subtest outcomes and exit status.
+origin:
+    issue: 5746
+    pr: 6628
+    run_id: b34891d8-708a-40f6-87ec-d99f1bf8228a
+    head_sha: 17a87d795eaaaebf1ae741b4f52371e8e50fc87c
+    recorded_at: 2026-12-29T05:50:23Z
