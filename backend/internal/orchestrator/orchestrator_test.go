@@ -950,6 +950,39 @@ func TestAdvance_AutoMergeStage_FailureLeavesStageDispatched(t *testing.T) {
 	}
 }
 
+type stubAutoMergeHold struct {
+	err   error
+	asked uuid.UUID
+}
+
+func (h *stubAutoMergeHold) AutoMergeHeld(_ context.Context, r *run.Run) error {
+	h.asked = r.ID
+	return h.err
+}
+
+// TestAdvance_AutoMergeStage_Held pins the #5444 hook: a hold stops the forge
+// call and leaves the stage dispatched, as a failed forge call does; no hold
+// changes nothing.
+func TestAdvance_AutoMergeStage_Held(t *testing.T) {
+	for _, held := range []error{errors.New("published by another run"), nil} {
+		o, rs, gh := newOrchestrator(t)
+		hold := &stubAutoMergeHold{err: held}
+		o.AutoMergeHold = hold
+		r, stages := seedAutoMergeRun(t, rs, mmSpecDoc(""), nil)
+		_, err := o.Advance(context.Background(), r.ID)
+		if hold.asked != r.ID {
+			t.Fatal("the hold was not asked")
+		}
+		if held != nil {
+			if !errors.Is(err, held) || len(gh.autoMergeCalls) != 0 || stages[1].State != run.StageStateDispatched {
+				t.Fatalf("held: err=%v calls=%d state=%s", err, len(gh.autoMergeCalls), stages[1].State)
+			}
+		} else if err != nil || len(gh.autoMergeCalls) != 1 {
+			t.Fatalf("not held: err=%v calls=%d", err, len(gh.autoMergeCalls))
+		}
+	}
+}
+
 // mmSpecDoc is a minimal non-Fishhawk workflow-v2 admission spec; a non-empty
 // decl is appended as the top-level merge_method declaration (E93.2 / #4658).
 func mmSpecDoc(decl string) []byte {

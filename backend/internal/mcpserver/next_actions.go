@@ -303,6 +303,7 @@ var mergeQueueYieldReasons = map[string]bool{
 	"forge_approval_reviews_truncated":              true,
 	"forge_approval_provider_unsupported":           true,
 	"forge_approval_identity_provider_unconfigured": true,
+	"operator_publication_held":                     true,
 	"forge_review_required":                         true,
 	"merge_checks_red":                              true,
 	"merge_checks_pending":                          true,

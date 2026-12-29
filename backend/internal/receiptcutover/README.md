@@ -3,7 +3,8 @@
 [ADR-179](../../../docs/adr/179-receipt-cutover-administrative-command.md)
 reserves one exception to ADR-006 for an explicit administrative command.
 The release supplies the SQL for one owner transaction outside the numbered
-migrations. **Only tests call the driver or implement its trust contracts.**
+migrations. **Only tests call the driver and passive observer or implement
+their trust contracts.**
 There is no registered command, production authority, database installer
 routine, grant or automatic path from migration, startup, HTTP or MCP.
 This package reads `postgres.Migrations()`. The migrator never imports
@@ -99,6 +100,71 @@ Only the deployment authority can [reconcile the attempt](../postgres/docs/0139-
 The designated observer measures release independently. No result proves
 timely installation.
 
+## Independent release evidence
+
+The private [observer](observer.go) implements the measurement in
+[ADR-178 §3](../../../docs/adr/178-receipt-cutover-timeouts.md). It is dormant.
+The tests copy the first accepted reservation, the verified owner identity,
+the original pre-dial epoch and the terminal result. The observer checks
+the attempt and trusted names independently. It has a separate verifier,
+read-only connection and finite budget. Cancellation, a slow read or loss
+of that connection cannot stop the owner or extend its deadlines.
+
+**Login assumption.** Guard S18 in [receiptObsAccept](observer_session.go)
+requires the observer's login to equal the migration owner's. Only the
+authority's designation and the separate session distinguish the observer
+in these tests. ADR-177, ADR-178 and ADR-179 leave its login unspecified.
+Reconsider S18 and decide the login with the deployment authority **before
+any production caller**. Missing peer or row visibility prevents proof.
+Do not grant a right, change roles or substitute a service to obtain it.
+
+Each catalog or observation read is a separate autocommit statement.
+A shared transaction could keep the first activity snapshot even at READ
+COMMITTED. While the owner holds exclusion, read only catalogs. Bracket
+one complete lock inventory with two fresh activity reads by PID. Check
+the database, login and finite backend start on every present row.
+Count every owner lock, including waits, upgrades, unrelated objects and
+the session migration key, even when activity is absent.
+
+- **Held interval.** Bound completion of the first grant from above and
+  timestamp before the confirming activity read for a lower bound. Both
+  checks must find the same granted `ShareRowExclusiveLock` on
+  `public.runs`, backend, relation OID, virtual transaction and top-level
+  XID with its exclusive grant. This depends on one top-level transaction
+  without savepoint rollback. Samples before acquisition do not start
+  the interval. Once a grant is seen, loss or change ends continuity
+  permanently but preserves the first grant's PID, start and XID.
+- **Release upper bound.** After a terminal result require owner absence
+  on both sides of an empty inventory. Exit during a check, a live owner
+  or remaining locks mean pending. Only pending permits another check on
+  the same connection and timeline. Read the unfiltered singleton from
+  `ONLY public.receipt_cutover_observation`, matching the attempt and
+  backend and the insert instant if supplied. A release requires a
+  witnessed grant whose pinned XID equals the row's `xmin`. If the
+  cutover ends before the first look, an otherwise fitting row is
+  `unwitnessed` and supplies no release evidence. Recheck full clearance
+  and timestamp after the final reply drains. Missing, mismatched or
+  unavailable data also yields no release bound.
+
+Both bounds use elapsed time from the same unmodified owner start. Charge
+the larger of wall and monotonic deltas plus both endpoint errors for
+each upper interval. For the lower bound subtract both errors from the
+smaller delta and floor at zero. Include setup, idle gaps, reads and drains.
+An uncovered interval or unreliable clock invalidates the chain. Compare
+database instants only to database instants. Keep late measurements.
+Only the authority can judge timeliness or reconcile the attempt.
+
+| Fixture | Driver outcome | Readback after clearance | Release upper |
+| --- | --- | --- | --- |
+| Confirmed rollback | aborted | missing | withheld even if a row matches |
+| Failed send or watchdog during INSERT | unknown | missing | absent |
+| Lost reply, grant sampled before COMMIT | unknown | matched | measured |
+| Acknowledged COMMIT, observer opened after exit | committed | unwitnessed | absent |
+| Latched COMMIT, grant sampled twice | committed | matched | measured late |
+
+A refusal produces no evidence about another invocation. No measurement
+changes the outcome, retries the operation or authorizes admission.
+
 ## Later migrations
 
 Test every later migration on inert and installed databases and after an
@@ -162,9 +228,16 @@ on **each** disposable PostgreSQL 16.16 route. Leave
 `scripts/test single` supplies `-race`. Record the verbose principal line
 including route, `server_version_num=160016` and actual flags. Treat a missing
 service, wrong profile, `external` route or skipped case as a failed check.
-Never include connection strings in evidence.
+Never include connection strings in evidence. Require passing postgres,
+daemon and cutover tests including the catalog, installer, boundary,
+outcome and observer cases, with no incomplete fixtures. Check the live
+peer PID and start in `TestObserverSession/profile`, the top XID in
+`TestObserverLocks` and the row in `TestObserverReadback`. Hidden values
+fail the profile even without superuser or `pg_read_all_stats`.
 
 ```sh
+git rev-parse HEAD
+export FISHHAWK_TEST_TIME_SCALE=1
 scripts/test single -count=1 -v -timeout 20m -run '^Test(PG16|Migrations_EmbeddedFiles|HistoricalClient|OperatorReceipt|RunTerminalClock|ReceiptCutover|ReceiptProgress|PlanDefect|MigrateUp_(PartialMigration|FailingMigration)|MigrateDown_(ReceiptExpiryProgress|OperatorActionReceipts|RunTerminalClocks|ReceiptCutoverObservation|PlanDefects)Reversal)' ./backend/internal/postgres/
 scripts/test single -count=1 -v -timeout 20m -run '^TestServe_ReceiptCutoverInert$' ./backend/cmd/fishhawkd/
 scripts/test single -count=1 -v -timeout 20m -covermode=atomic -cover ./backend/internal/receiptcutover/
@@ -192,12 +265,30 @@ The deliberate overlap is capped at `min(timescale.D(5s), 8s)`.
 The test's 12-second migrator settings and the later 15-second migration
 timer stay fixed. Recheck the key and both waits on golang-migrate upgrades.
 
-Measure the whole package and the incremental daemon test at CI scale.
+At CI scale the operator runs the package command on the same-host
+pre-observer base (`71db0057`) then immediately at the integrated SHA.
+Keep the profile, toolchain, embedded tip, warm cache and load comparable.
+Record both times, coverage and delta as observations. Run the daemon and
+verbose evidence checks on the integrated tree.
 
 ```sh
 FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -timeout 20m -covermode=atomic -cover ./backend/internal/receiptcutover/
 FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^TestServe_ReceiptCutoverInert$' ./backend/cmd/fishhawkd/
+FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^Test(ObserverSession|ObserverTime|CutoverAtomic|CutoverLateCommit|CutoverTotalTimeout)$' ./backend/internal/receiptcutover/
 ```
+
+At scales 1 and 5 the tests assume 1 ms per endpoint and a maximum
+charged gap of 4 and 20 s respectively. The observer has 12 or 60 s
+independently. These are test assumptions only. Check the first and largest
+gaps and the actual fuse times. The atomic sample can race
+COMMIT. Check for a release before total if it witnessed the grant,
+or `unwitnessed` with no release otherwise.
+For the latch require first upper < total (3 or 15 s) ≤ confirming lower
+≤ release upper, pending while the migration key survives, then a matching
+row and XID. Log the interval count and accumulated positive monotonic
+minus wall differences through the confirming stamp. Confirm by twice
+the original total, join COMMIT by three times and finish by four times.
+The stalled INSERT case must return unknown without publication.
 
 Check both packages appear in `backend-rest` and report actual job headroom
 against 30 minutes. The package target is four minutes within the 20-minute
@@ -209,6 +300,31 @@ include race detection and atomic coverage for the package.
 | `e5d031ef` | 1 | 192.793 s | 0.46 s |
 | `225e5452` | 5 | 269.595 s | 0.38 s |
 
-The scale-5 run exceeded the target by 29.595 s. Recheck at integration
-and investigate excess cost without increasing timeouts or dropping
-either profile.
+That scale-5 run exceeded the target by 29.595 s. The same day's
+269.595 s versus 352.609 s difference is unexplained. Even unchanged
+`71db0057` took both 352.609 s and 265.774 s. Track the four-minute
+target in [#6578](https://github.com/kuhlman-labs/fishhawk/issues/6578)
+without raising timeouts or dropping a profile.
+
+### Observer test cost
+
+At scale 5 use verbose top-level test times with race and atomic coverage.
+Sum all new `TestObserver*` times and positive growth of each extended
+test over the base. Count each test once, excluding nested rows. Include
+the startup rejection witness in `TestCutoverOutcome`. The limit is
+**+6.00 s**. Keep whole-package observations separate. Reuse existing
+writer waits and add only 100 ms (500 ms at scale 5) past the latch
+deadline to cover clock error. Three short trials exercise independence
+under a blocked reply, cancellation and a read error.
+
+```sh
+FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -covermode=atomic -cover -run '^Test(Observer.*|Cutover(Atomic|Abort|LostReply|LateCommit|TotalTimeout|Boundary|Outcome))$' ./backend/internal/receiptcutover/
+```
+
+| Date and profile | Base → candidate | New tests | Extended test growth | Added |
+| --- | --- | ---: | ---: | ---: |
+| 2026-12-28 Docker bootstrap, tip 141 | `71db0057` → `4f5cc561` + slice 3 (Go digest `6944e8774b9b`) | 1.85 s | 2.55 s | **+4.40 s** |
+| 2026-12-29 Docker bootstrap, tip 141 | `71db0057` → review fix (Go digest `55889d332e99`) | 2.03 s | 2.00 s | **+4.03 s** |
+
+The digest is the SHA-256 prefix of the concatenated package Go files
+in filename order. Both runs used the same host and `GOFLAGS=-trimpath`.

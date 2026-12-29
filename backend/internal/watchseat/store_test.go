@@ -17,6 +17,7 @@ import (
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 )
 
 const (
@@ -671,18 +672,72 @@ const repoS = "kuhlman-labs/other"
 // mask the advisory lock.
 func clearancePool(t *testing.T, dbURL string, maxConns int32) *pgxpool.Pool {
 	t.Helper()
+	return probedClearancePool(t, dbURL, maxConns, nil)
+}
+
+// probedClearancePool is clearancePool watched by probe when probe is non-nil.
+func probedClearancePool(t *testing.T, dbURL string, maxConns int32, probe *checkoutProbe) *pgxpool.Pool {
+	t.Helper()
 	cfg, err := pgxpool.ParseConfig(dbURL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.MaxConns = maxConns
+	if probe != nil {
+		cfg.ConnConfig.Tracer = probe
+	}
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("open pool: %v", err)
 	}
-	t.Cleanup(pool.Close)
+	t.Cleanup(func() {
+		// Close waits for every checkout, so a leaked one would hang the package
+		// and hide the test's own failure. A caller still finishing gets time.
+		if probe != nil {
+			for deadline := time.Now().Add(timescale.D(5 * time.Second)); probe.held.Load() != 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Errorf("pool not closed: %d checkouts were never released", probe.held.Load())
+					return
+				}
+			}
+		}
+		pool.Close()
+	})
 	return pool
 }
+
+// checkoutProbe watches a pool from the CALLER's side: held falls when Release
+// is called. The pool's own AcquiredConns falls later for a closed connection,
+// because puddle drops it on a goroutine after Release returned, so that count
+// alone cannot tell a caller that kept a connection from a pool still cleaning up.
+type checkoutProbe struct {
+	held, lockTries atomic.Int64
+	// onSecondTry, when set, runs in the caller's goroutine as its second lock
+	// try starts: the first try found the lock held, and a connection is checked
+	// out.
+	onSecondTry func()
+}
+
+func (p *checkoutProbe) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, "pg_try_advisory_lock") && p.lockTries.Add(1) == 2 && p.onSecondTry != nil {
+		p.onSecondTry()
+	}
+	return ctx
+}
+
+func (p *checkoutProbe) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (p *checkoutProbe) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
+	return ctx
+}
+
+func (p *checkoutProbe) TraceAcquireEnd(_ context.Context, _ *pgxpool.Pool, d pgxpool.TraceAcquireEndData) {
+	if d.Err == nil {
+		p.held.Add(1)
+	}
+}
+
+func (p *checkoutProbe) TraceRelease(*pgxpool.Pool, pgxpool.TraceReleaseData) { p.held.Add(-1) }
 
 // inSection counts fn bodies running at once and keeps the maximum.
 type inSection struct {
@@ -901,14 +956,15 @@ func TestWithLiveSeatClearance_LockRefusals(t *testing.T) {
 }
 
 // TestWithLiveSeatClearance_CancelledWaiterReleases (U3): a waiter on pool B
-// queued behind a holder on pool A returns within 1s of its caller's cancel,
-// holding no connection afterwards, and the next waiter proceeds once the
+// queued behind a holder on pool A, cancelled during a lock try, returns within
+// 1s of the cancel holding no connection, and the next waiter proceeds once the
 // holder commits.
 func TestWithLiveSeatClearance_CancelledWaiterReleases(t *testing.T) {
 	dbURL := pgtest.NewURL(t)
-	poolA, poolB := clearancePool(t, dbURL, 10), clearancePool(t, dbURL, 10)
+	var holderProbe, probe checkoutProbe
+	poolA, poolB := probedClearancePool(t, dbURL, 10, &holderProbe), probedClearancePool(t, dbURL, 10, &probe)
 	a, b := NewPostgresRepository(poolA), NewPostgresRepository(poolB)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timescale.D(60*time.Second))
 	defer cancel()
 	seat, err := a.Attach(ctx, attachParams(acctX, repoR))
 	if err != nil {
@@ -925,30 +981,45 @@ func TestWithLiveSeatClearance_CancelledWaiterReleases(t *testing.T) {
 			return nil
 		})
 	}()
-	<-held
+	select {
+	case <-held:
+	case err := <-holdErr:
+		t.Fatalf("the holder ended before it held the lock: %v", err)
+	}
 	baseline := poolB.Stat().AcquiredConns()
 
+	type waiterResult struct {
+		err         error
+		sinceCancel time.Duration
+		held        int64
+	}
 	wctx, wcancel := context.WithCancel(ctx)
-	waitErr := make(chan error, 1)
+	defer wcancel()
+	var cancelledAt time.Time
+	probe.onSecondTry = func() { cancelledAt = time.Now(); wcancel() }
+	waited := make(chan waiterResult, 1)
 	var waiterRan atomic.Bool
 	go func() {
-		waitErr <- b.WithLiveSeatClearance(wctx, acctX, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error {
+		err := b.WithLiveSeatClearance(wctx, acctX, seat.ID, repoR, func(context.Context, pgx.Tx, Seat) error {
 			waiterRan.Store(true)
 			return nil
 		})
+		waited <- waiterResult{err, time.Since(cancelledAt), probe.held.Load()}
 	}()
-	time.Sleep(200 * time.Millisecond) // the waiter is polling the held lock
-	wcancel()
 	select {
-	case err := <-waitErr:
-		if !errors.Is(err, ErrClearanceLockUnavailable) || !errors.Is(err, context.Canceled) || waiterRan.Load() {
-			t.Fatalf("cancelled waiter = %v, ran = %v; want ErrClearanceLockUnavailable wrapping context.Canceled, not run", err, waiterRan.Load())
+	case w := <-waited:
+		if !errors.Is(w.err, ErrClearanceLockUnavailable) || !errors.Is(w.err, context.Canceled) || waiterRan.Load() {
+			t.Fatalf("cancelled waiter = %v, ran = %v; want ErrClearanceLockUnavailable wrapping context.Canceled, not run", w.err, waiterRan.Load())
 		}
-	case <-time.After(time.Second):
-		t.Fatal("cancelled waiter did not return within 1s")
-	}
-	if got := poolB.Stat().AcquiredConns(); got != baseline {
-		t.Errorf("pool B acquired connections after the cancel = %d, want baseline %d", got, baseline)
+		if w.sinceCancel > timescale.D(time.Second) {
+			t.Errorf("cancelled waiter returned %v after its cancel, want within 1s", w.sinceCancel)
+		}
+		// Read as the call returned, so this needs no wait.
+		if w.held != 0 {
+			t.Errorf("the cancelled waiter returned holding %d checkouts, want 0", w.held)
+		}
+	case <-time.After(timescale.D(10 * time.Second)):
+		t.Fatal("the waiter did not return")
 	}
 
 	thirdErr := make(chan error, 1)
@@ -966,6 +1037,15 @@ func TestWithLiveSeatClearance_CancelledWaiterReleases(t *testing.T) {
 	}
 	if err := <-thirdErr; err != nil || !thirdRan.Load() {
 		t.Fatalf("third waiter = %v, ran = %v; want nil, run", err, thirdRan.Load())
+	}
+
+	// The pool drops the cancelled waiter's closed connection on its own
+	// goroutine (#6315). This waits last, because the holder's budget runs while
+	// it is blocked. A connection that is never given back stays counted.
+	for deadline := time.Now().Add(timescale.D(5 * time.Second)); poolB.Stat().AcquiredConns() != baseline; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("pool B acquired connections after the cancel = %d, want baseline %d", poolB.Stat().AcquiredConns(), baseline)
+		}
 	}
 }
 

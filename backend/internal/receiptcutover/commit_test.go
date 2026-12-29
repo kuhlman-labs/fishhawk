@@ -30,6 +30,7 @@ type commitWire struct {
 	ack                        bool
 	cancel                     context.CancelFunc
 	closedAfterTag             bool
+	beforeCommit               func() error
 }
 
 func (w *commitWire) wrap(cfg *pgx.ConnConfig) {
@@ -53,6 +54,11 @@ func (w *commitWire) Write(p []byte) (int, error) {
 	w.writes.Add(1)
 	if w.mode == "send-failure" {
 		return 0, io.ErrUnexpectedEOF
+	}
+	if w.beforeCommit != nil {
+		if err := w.beforeCommit(); err != nil {
+			return 0, err
+		}
 	}
 	w.pending.Store(w.mode == "lost-reply" || w.mode == "watchdog-first")
 	n, err := w.Conn.Write(p)
@@ -130,16 +136,18 @@ func TestCutoverLostReply(t *testing.T) {
 		want              outcome
 		problem           string
 		writes, forwarded int32
+		readback          receiptObsStatus
+		released          bool
 	}{
-		{"refused-refresh", aborted, refreshFailed, 0, 0},
-		{"disconnect", unknown, refreshFailed + "\ncutover rollback unconfirmed", 0, 0},
-		{"send-failure", unknown, uncertain, 1, 0},
-		{"lost-reply", unknown, uncertain, 1, 1},
-		{"watchdog-first", unknown, uncertain, 1, 1},
-		{"expire-after-tag", committed, "", 1, 1},
-		{"cancel-after-tag", committed, "", 1, 1},
-		{"ack-first", committed, "", 1, 1},
-		{"acknowledged", committed, "", 1, 1},
+		{"refused-refresh", aborted, refreshFailed, 0, 0, "", false},
+		{"disconnect", unknown, refreshFailed + "\ncutover rollback unconfirmed", 0, 0, "", false},
+		{"send-failure", unknown, uncertain, 1, 0, receiptObsMissing, false},
+		{"lost-reply", unknown, uncertain, 1, 1, receiptObsMatched, true},
+		{"watchdog-first", unknown, uncertain, 1, 1, "", false},
+		{"expire-after-tag", committed, "", 1, 1, "", false},
+		{"cancel-after-tag", committed, "", 1, 1, "", false},
+		{"ack-first", committed, "", 1, 1, "", false},
+		{"acknowledged", committed, "", 1, 1, receiptObsUnwitnessed, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := newFixture(t)
@@ -148,7 +156,20 @@ func TestCutoverLostReply(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var obs *receiptObsTrial
+			switch tc.name {
+			case "send-failure", "lost-reply", "acknowledged":
+				obs = receiptObsFollow(t, db, a)
+			}
 			w := &commitWire{driverTrial: a, mode: tc.name, query: query}
+			if obs != nil && tc.name == "lost-reply" {
+				w.beforeCommit = func() error {
+					if err := obs.connect(t); err != nil {
+						return err
+					}
+					return sampleReceiptObserver(obs.o)
+				}
+			}
 			a.configure = w.wrap
 			if tc.name == "refused-refresh" {
 				a.driver.transaction = func(tx pgx.Tx) pgx.Tx { return &failRefresh{tx, a} }
@@ -180,6 +201,17 @@ func TestCutoverLostReply(t *testing.T) {
 					refusalTrace(t, a, "COMMIT", sessionQuery)
 				}
 				a.checkExit(t, db, r, true, int(tc.writes), 1-int(tc.writes))
+				var ev receiptObsEvidence
+				if obs != nil {
+					if obs.o == nil {
+						obs.open(t)
+					}
+					ev = finishReceiptObserver(obs.o, obs.binding, receiptObsTerminal{r, a.observed})
+					obs.check(t, db, a, r, ev, tc.readback)
+				}
+				if ev.readback.status != tc.readback || ev.released != tc.released {
+					t.Fatalf("observation readback=%q released=%t, want %q/%t", ev.readback.status, ev.released, tc.readback, tc.released)
+				}
 				if tc.name == "ack-first" && !a.b.read().instant.After(r.Acquisition.Started.Add(a.want.Total)) {
 					t.Fatal("positive acknowledgment did not precede a late clock reading")
 				}

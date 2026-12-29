@@ -48,6 +48,8 @@ type mcqPR struct {
 	// base is served as GET /pulls/{n}'s base.ref ("" serves mcqBase); a
 	// non-empty value is a PR retargeted to another base.
 	base string
+	// headRepo is served as head.repo.full_name.
+	headRepo string
 	// mergeableState is served as GET /pulls/{n}'s mergeable_state ("" by
 	// default, which merge-on-pass reads as not a positive answer).
 	mergeableState string
@@ -71,9 +73,16 @@ type mcqGitHub struct {
 	prs           map[int]*mcqPR
 	behind        map[string][]string
 	compareStatus map[string]int
-	mergeSHA      map[string]string
-	mergeStatus   map[string]int
-	merges        []rebaseMergeCall
+	// compareBody answers one exact {base}...{head} compare verbatim, ahead of
+	// behind/compareStatus; compareCalls counts those answers.
+	compareBody  map[string]string
+	compareCalls int
+	// prReads counts GET pulls/{n}; prStatus fails them.
+	prReads     int
+	prStatus    int
+	mergeSHA    map[string]string
+	mergeStatus map[string]int
+	merges      []rebaseMergeCall
 	// onMerge, when set, runs on every POST /merges (outside the lock)
 	// before the response is written.
 	onMerge func(base string)
@@ -297,6 +306,12 @@ func (g *mcqGitHub) client(t *testing.T) *githubclient.Client {
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.PathValue("number"))
 		g.mu.Lock()
+		g.prReads++
+		if st := g.prStatus; st != 0 {
+			g.mu.Unlock()
+			w.WriteHeader(st)
+			return
+		}
 		pr, ok := g.prs[n]
 		var body string
 		if ok {
@@ -304,8 +319,8 @@ func (g *mcqGitHub) client(t *testing.T) *githubclient.Client {
 			if pr.base != "" {
 				base = pr.base
 			}
-			body = fmt.Sprintf(`{"node_id":"PR_%d","state":%q,"merged":%t,"mergeable_state":%q,"head":{"sha":%q,"ref":%q},"base":{"ref":%q}}`,
-				n, pr.state, pr.merged, pr.mergeableState, pr.head, pr.branch, base)
+			body = fmt.Sprintf(`{"node_id":"PR_%d","state":%q,"merged":%t,"mergeable_state":%q,"head":{"sha":%q,"ref":%q,"repo":{"full_name":%q}},"base":{"ref":%q}}`,
+				n, pr.state, pr.merged, pr.mergeableState, pr.head, pr.branch, pr.headRepo, base)
 		}
 		g.mu.Unlock()
 		if !ok {
@@ -318,6 +333,13 @@ func (g *mcqGitHub) client(t *testing.T) *githubclient.Client {
 	mux.HandleFunc("GET /repos/{owner}/{repo}/compare/{basehead...}", func(w http.ResponseWriter, r *http.Request) {
 		head, _, _ := strings.Cut(r.PathValue("basehead"), "...")
 		g.mu.Lock()
+		if raw, ok := g.compareBody[r.PathValue("basehead")]; ok {
+			g.compareCalls++
+			g.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(raw))
+			return
+		}
 		status := g.compareStatus[head]
 		commits := append([]string(nil), g.behind[head]...)
 		g.mu.Unlock()

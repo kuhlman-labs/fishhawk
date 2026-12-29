@@ -2213,6 +2213,16 @@ Notes:
   transition) and `merge_queue_yield_cleared` (the resolution) rows are
   DELIBERATELY not registered.
 
+- The auto-merge hold audit kind `auto_merge_held` (ADR-180, #5444) has **no
+  dedicated Notifier method**. It renders **data-drivenly** on the run's ISSUE
+  thread through `activityCategories` + `renderActivityLine`, and its writer,
+  `recordAutoMergeHeld` in `server/operator_publication_hold.go`, marks it with
+  `notifyOperatorVisible` after the append. It is written when Fishhawk does
+  not enable forge auto-merge, and again only when the reason changes. The line
+  is fixed text chosen by the closed reason code: "Auto-merge held: <why>;
+  next step: <next step>" (`AutoMergeHeldText`). The detail, which carries the pull request link, stays in the
+  audit row. No line names an actor.
+
 - The merge-queue ejection, promote, withdraw-intent, train-invalidation and
   train-build audit kinds `merge_queue_ejected` (ADR-093 D4, E87.6 / #4297),
   `merge_queue_promoted` (ADR-093 D7, same issue; forward-registered, its

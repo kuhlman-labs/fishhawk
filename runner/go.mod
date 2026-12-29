@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/kuhlman-labs/fishhawk/pricing v0.0.0-20261116012739-a1acfdb4c7b4
-	github.com/kuhlman-labs/fishhawk/redaction v0.0.0-20261116012739-a1acfdb4c7b4
+	github.com/kuhlman-labs/fishhawk/redaction v0.0.0-20261228224248-5697fe72f205
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0

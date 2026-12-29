@@ -140,7 +140,8 @@ func (r rowFacts) runHints() rowHints {
 		if account.ValidateInstallationRef(h.Provider, ref) != nil {
 			return rowHints{Reason: "invalid installation ref"}
 		}
-		// The account validator permits whitespace, signs and leading zeroes.
+		// The account validator permits whitespace, signs and leading zeroes
+		// in a GitHub ref.
 		digits := strings.TrimPrefix(ref, "gitlab:")
 		n, err := strconv.ParseInt(digits, 10, 64)
 		if err != nil || strconv.FormatInt(n, 10) != digits {

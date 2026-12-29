@@ -727,6 +727,8 @@ func (s *Server) handleMergeRun(w http.ResponseWriter, r *http.Request) {
 				"verdict":   verdict,
 				"pr_url":    prURL,
 				"delegated": false,
+				// The requester's credential, beside the row's actor (#5444).
+				"credential_kind": approvalCredentialKind(id),
 			})
 			entry, aerr := s.cfg.AuditRepo.AppendChained(r.Context(), audit.ChainAppendParams{
 				RunID:        runID,
@@ -1070,7 +1072,8 @@ func (s *Server) writeBlockingHoldAlreadyMerged(w http.ResponseWriter, r *http.R
 // merge-intent lock: handled=true means the response was written (409
 // forge_approval_required or 503 merge_authorization_unrecorded) and nothing
 // was recorded. A run whose review stage declares no approval gate (or that
-// never recorded a spec) makes no fold read. The fold judges gate.HeadSHA, the
+// never recorded a spec) makes no fold read; only the ADR-180 publication
+// binding is judged for it. The fold judges gate.HeadSHA, the
 // head the merge-candidate gate verified (H1); an EMPTY gate head on a merged
 // PR (the gate's merged-PR admit) skips the fold so the observe path answers
 // already_merged, and otherwise folds undetermined (head_unknown).
@@ -1079,7 +1082,13 @@ func (s *Server) inlineForgeApproval(w http.ResponseWriter, r *http.Request, run
 	ctx := r.Context()
 	declared, _, gerr := forgeApprovalGateFor(runRow)
 	if gerr == nil && !declared {
-		return false
+		d := forgeApprovalDecision{VerifiedHead: gate.HeadSHA}
+		h := s.operatorPublicationHold(ctx, runRow, d)
+		if h == nil || s.observeMergeAlreadyLanded(ctx, runID, runRow, subject, true).Landed {
+			return false
+		}
+		s.writeMergeReadinessRefusal(w, r, runID, prURL, forgeApprovalRefusal(h.apply(d), runRow))
+		return true
 	}
 	if gate.HeadSHA == "" && gerr == nil && runForge(runRow) == forgeApprovalProviderGitHub &&
 		s.observeMergeAlreadyLanded(ctx, runID, runRow, subject, true).Landed {
@@ -2364,6 +2373,7 @@ func (s *Server) recordMergeQueueIntent(w http.ResponseWriter, r *http.Request, 
 			"verdict":           verdict,
 			"pr_url":            prURL,
 			"delegated":         false,
+			"credential_kind":   approvalCredentialKind(IdentityFrom(r.Context())),
 		}
 		if sameBase {
 			fields["entry_id"] = prior.Entry.ID.String()
