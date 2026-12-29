@@ -19,7 +19,7 @@ require (
 	github.com/kuhlman-labs/fishhawk/credstore v0.0.0
 	github.com/kuhlman-labs/fishhawk/directory v0.0.0
 	github.com/kuhlman-labs/fishhawk/pricing v0.0.0-20261116012739-a1acfdb4c7b4
-	github.com/kuhlman-labs/fishhawk/redaction v0.0.0-20261116012739-a1acfdb4c7b4
+	github.com/kuhlman-labs/fishhawk/redaction v0.0.0-20261228224248-5697fe72f205
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/testcontainers/testcontainers-go v0.45.0
