@@ -191,6 +191,70 @@ func TestCutoverPastAcquisition(t *testing.T) {
 	waitAfterObservation(t, true)
 }
 
+// budgetCharge adds up the budget's clock readings independently of the budget:
+// the longer of the wall and the monotonic step at each one. The budget reads
+// under its mutex and never again once it has failed, so sum is safe to use
+// after the driver returned.
+type budgetCharge struct {
+	last clockSample
+	sum  time.Duration
+}
+
+func chargeBudget(a *driverTrial) *budgetCharge {
+	c, start := &budgetCharge{}, a.driver.start
+	a.driver.start = func(ctx context.Context, v attempt) *budget {
+		b := start(ctx, v)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		c.last, c.sum = b.last, b.elapsed
+		read := b.read
+		b.read = func() clockSample {
+			now := read()
+			c.sum += max(now.instant.Sub(c.last.instant), now.wall.Sub(c.last.wall))
+			c.last = now
+			return now
+		}
+		return b
+	}
+	return c
+}
+
+// The lower bound of waitAfterObservation, without a database: a wall clock that
+// runs slightly ahead ends the budget early in monotonic time and still meets
+// it. A budget that ends before its total does not.
+func TestCutoverBudgetCharge(t *testing.T) {
+	const total = 3 * time.Second
+	for _, tc := range []struct {
+		name  string
+		ahead time.Duration // wall gain per second
+		early time.Duration
+	}{
+		{name: "wall ahead", ahead: time.Millisecond},
+		{name: "ends early", early: time.Millisecond},
+	} {
+		budgetTrial(t, tc.name, func(t *testing.T) {
+			a := &driverTrial{}
+			a.driver.start = func(ctx context.Context, v attempt) *budget {
+				v.Total -= tc.early
+				start := time.Now()
+				return startBudgetWithClock(ctx, v, func() clockSample {
+					now := time.Now()
+					gain := time.Duration(now.Sub(start).Seconds() * float64(tc.ahead))
+					return clockSample{certain: true, instant: now, wall: now.Add(gain)}
+				})
+			}
+			charge := chargeBudget(a)
+			b := a.driver.start(t.Context(), attempt{Acquisition: 4 * total, Total: total})
+			defer b.stop()
+			<-b.done
+			elapsed := time.Since(b.evidence.Started)
+			if !errors.Is(b.failure, errTotal) || elapsed >= total || (charge.sum >= total) != (tc.early == 0) {
+				t.Fatalf("elapsed=%s charged=%s total=%s err=%v", elapsed, charge.sum, total, b.failure)
+			}
+		})
+	}
+}
+
 // Hold the successful INSERT reply on the client. In the positive control
 // only acquisition expires. Otherwise wait for the watchdog to close
 // the transport before returning control to the driver.
@@ -217,6 +281,7 @@ func waitAfterObservation(t *testing.T, pastAcquisition bool) {
 	lower := value[time.Time](t, reader, "SELECT clock_timestamp()")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*window)
 	trace.stop = ctx.Done()
+	charge := chargeBudget(a)
 	var r result
 	call := startSQL(func() error {
 		var err error
@@ -271,8 +336,15 @@ func waitAfterObservation(t *testing.T, pastAcquisition bool) {
 	close(resume)
 	err := call.join(t)
 	elapsed := time.Since(ev.Started)
-	if r.Acquisition != ev || ctx.Err() != nil || elapsed < window || elapsed >= 3*window {
-		t.Fatalf("lost acquisition or wrong stop time: elapsed=%s evidence=%+v err=%v", elapsed, r.Acquisition, err)
+	// The budget charges the longer of wall and monotonic time at every reading,
+	// so it may expire a little before elapsed, which is monotonic, reaches the
+	// total (#6644). Hold it to what its own readings add up to.
+	reached := elapsed
+	if !pastAcquisition {
+		reached = charge.sum
+	}
+	if r.Acquisition != ev || ctx.Err() != nil || reached < window || elapsed >= 3*window {
+		t.Fatalf("lost acquisition or wrong stop time: elapsed=%s charged=%s evidence=%+v err=%v", elapsed, charge.sum, r.Acquisition, err)
 	}
 	t.Logf("acquired=%s returned=%s outcome=%s", ev.Elapsed, elapsed, r.Outcome)
 	if pastAcquisition {

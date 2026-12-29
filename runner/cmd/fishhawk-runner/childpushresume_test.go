@@ -683,9 +683,10 @@ func TestHeldCommitFilesChanged_Unavailable(t *testing.T) {
 
 // holdRefLock creates ref's loose-ref lockfile in repo's common dir — the
 // file a sibling worktree's in-flight `git update-ref` holds — and removes it
-// after releaseAfter (0 = never). The returned channel closes once the lock is
-// gone.
-func holdRefLock(t *testing.T, repo, ref string, releaseAfter time.Duration) <-chan struct{} {
+// once an update-ref attempt has failed. So the first attempt always meets the
+// lock, however late it starts (#6660). Nothing waits for the release: code that
+// does not retry returns the lock error.
+func holdRefLock(t *testing.T, repo, ref string) {
 	t.Helper()
 	common := cprGit(t, repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	lock := filepath.Join(common, filepath.FromSlash(ref)+".lock")
@@ -695,18 +696,18 @@ func holdRefLock(t *testing.T, repo, ref string, releaseAfter time.Duration) <-c
 	if err := os.WriteFile(lock, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	if releaseAfter == 0 {
-		t.Cleanup(func() { _ = os.Remove(lock) })
-		return done
+	orig := checkpointGitRun
+	checkpointGitRun = func(ctx context.Context, repoDir string, args ...string) ([]byte, error) {
+		out, err := orig(ctx, repoDir, args...)
+		if err != nil && len(args) > 0 && args[0] == "update-ref" {
+			_ = os.Remove(lock)
+		}
+		return out, err
 	}
-	go func() {
-		defer close(done)
-		time.Sleep(releaseAfter)
+	t.Cleanup(func() {
+		checkpointGitRun = orig
 		_ = os.Remove(lock)
-	}()
-	t.Cleanup(func() { <-done })
-	return done
+	})
 }
 
 // countCheckpointGitRuns wraps checkpointGitRun for t, counting the attempts
@@ -737,7 +738,7 @@ func TestPinCheckpointRef_RetriesLockContention(t *testing.T) {
 	calls := recordGitChildren(t)
 	attempts := countCheckpointGitRuns(t, "update-ref")
 	ref := checkpointRef("run-lock", "stage-lock")
-	holdRefLock(t, repo, ref, 300*time.Millisecond)
+	holdRefLock(t, repo, ref)
 
 	if err := pinCheckpointRef(context.Background(), repo, ref, headSHA); err != nil {
 		t.Fatalf("pinCheckpointRef under a briefly-held ref lock: %v", err)
@@ -761,7 +762,7 @@ func TestReleaseCheckpointRefs_RetriesLockContention(t *testing.T) {
 	ref := checkpointRef("run-rel", "stage-rel")
 	cprGit(t, repo, "update-ref", ref, headSHA)
 	attempts := countCheckpointGitRuns(t, "update-ref")
-	holdRefLock(t, repo, ref, 300*time.Millisecond)
+	holdRefLock(t, repo, ref)
 
 	var logSink strings.Builder
 	releaseCheckpointRefs(context.Background(), repo, "run-rel", "stage-rel", &logSink)
