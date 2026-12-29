@@ -4469,7 +4469,9 @@ done-means assertion (bare `:8443` site, `bind 127.0.0.1 ::1`,
 `tls`/`reverse_proxy`, `auto_https off`, `admin off`), the non-vacuity
 through-the-proxy gate, one case per `_tls_up` failure branch
 (proxy-binary-absent, openssl-absent, port-occupied, spawn-then-die,
-readiness-timeout), `_tls_down` idempotency + live-kill, the call-site
+readiness-timeout; the stub-proxy cases use a free high port through
+`FISHHAWK_DEV_TLS_PORT`, so a running front end on 8443 neither skips them nor
+is touched, #5443), `_tls_down` idempotency + live-kill, the call-site
 wiring, and — gated on real `openssl`/`s_server` — the cert path end to
 end (idempotency, chain-mismatch self-repair, leaf-only renewal, and a
 dual-SAN handshake served by `openssl s_server` verified with

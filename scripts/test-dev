@@ -5541,6 +5541,19 @@ else
   fail "rendered Caddyfile should carry 'admin off' (got: $caddy_text)"
 fi
 
+# The stub-proxy cases below run _tls_up on a port this harness picked, never on
+# the default 8443: a developer's own TLS front end usually holds that one, and
+# these cases must neither skip because of it nor touch it (#5443). The stubs
+# never listen; the port only has to pass _tls_up's preflight. They `exec` their
+# sleep, so killing the stub leaves no orphan.
+_tls_fixture_port() {
+  if ! tls_fx_port="$(_free_high_port 8443)"; then
+    tls_fx_port=""
+    fail "could not find a free high port for the $1 case"
+    return 1
+  fi
+}
+
 # 16d. NON-VACUITY of the scope-item-2 control: the readiness gate goes THROUGH
 # the proxy. Drive _tls_up with a stub proxy bin (sleeps → a live pid), a stub
 # curl FIRST on PATH that captures its full argv and exits 0, and a stubbed cert
@@ -5548,25 +5561,25 @@ fi
 # NOT at the plain-http upstream — so repointing the gate at fishhawkd goes red.
 # (During implementation the gate was repointed at http://127.0.0.1:8080 and
 # this case went RED as required; restored — see PR notes.)
-if [[ -n "$(_port_listeners 8443)" ]]; then
-  print "skip: port 8443 already has a listener — skipping the through-the-proxy non-vacuity case"
-else
+if _tls_fixture_port "through-the-proxy non-vacuity"; then
   nv_wd="$(mktemp -d -t test-dev-tlsnv.XXXXXX)"
-  print '#!/bin/sh\nsleep 30\n' > "$nv_wd/proxy"; chmod +x "$nv_wd/proxy"
+  print '#!/bin/sh\nexec sleep 30\n' > "$nv_wd/proxy"; chmod +x "$nv_wd/proxy"
   mkdir -p "$nv_wd/bin"
   print "#!/bin/sh\nprintf '%s\\\\n' \"\$*\" >> \"$nv_wd/curl.argv\"\nexit 0\n" > "$nv_wd/bin/curl"; chmod +x "$nv_wd/bin/curl"
   (
     TLS_DIR="$nv_wd/tls"; TLS_PID_FILE="$nv_wd/tls.pid"; TLS_LOG_FILE="$nv_wd/tls.log"; LOG_DIR="$nv_wd"
-    export FISHHAWK_DEV_TLS_PROXY_BIN="$nv_wd/proxy"
+    export FISHHAWK_DEV_TLS_PROXY_BIN="$nv_wd/proxy" FISHHAWK_DEV_TLS_PORT="$tls_fx_port"
     _tls_ensure_certs() { mkdir -p "$1"; : > "$1/ca.pem"; : > "$1/server.pem"; : > "$1/server.key"; return 0 }
     PATH="$nv_wd/bin:$PATH" _tls_up >/dev/null 2>&1
+    print "$?" > "$nv_wd/rc"
     [[ -f "$TLS_PID_FILE" ]] && kill "$(cat "$TLS_PID_FILE")" 2>/dev/null
   )
+  if [[ "$(cat "$nv_wd/rc" 2>/dev/null)" == 0 ]]; then pass "_tls_up succeeds once the gate answers"; else fail "_tls_up should succeed once the gate answers (rc=$(cat "$nv_wd/rc" 2>/dev/null))"; fi
   nv_cap="$(cat "$nv_wd/curl.argv" 2>/dev/null)"
-  if [[ "$nv_cap" == *"https://localhost:8443/healthz"* ]]; then
+  if [[ "$nv_cap" == *"https://localhost:${tls_fx_port}/healthz"* ]]; then
     pass "_tls_up gates on the https proxy URL (through-the-proxy readiness)"
   else
-    fail "_tls_up gate should curl https://localhost:8443/healthz (got: $nv_cap)"
+    fail "_tls_up gate should curl https://localhost:${tls_fx_port}/healthz (got: $nv_cap)"
   fi
   if [[ "$nv_cap" == *"--cacert $nv_wd/tls/ca.pem"* ]]; then
     pass "_tls_up gate passes --cacert with the derived ca.pem path"
@@ -5592,23 +5605,23 @@ fi
 # spaces — never one physical `print` line — so wrapping the banner text
 # across multiple lines cannot make a phrase spuriously pass or fail for the
 # wrong reason.
-if [[ -n "$(_port_listeners 8443)" ]]; then
-  print "skip: port 8443 already has a listener — skipping the banner-content case"
-else
+if _tls_fixture_port "banner-content"; then
   bc_wd="$(mktemp -d -t test-dev-tlsbc.XXXXXX)"
-  print '#!/bin/sh\nsleep 30\n' > "$bc_wd/proxy"; chmod +x "$bc_wd/proxy"
+  print '#!/bin/sh\nexec sleep 30\n' > "$bc_wd/proxy"; chmod +x "$bc_wd/proxy"
   mkdir -p "$bc_wd/bin"
   print "#!/bin/sh\nexit 0\n" > "$bc_wd/bin/curl"; chmod +x "$bc_wd/bin/curl"
   bc_cap="$(
     TLS_DIR="$bc_wd/tls"; TLS_PID_FILE="$bc_wd/tls.pid"; TLS_LOG_FILE="$bc_wd/tls.log"; LOG_DIR="$bc_wd"
-    export FISHHAWK_DEV_TLS_PROXY_BIN="$bc_wd/proxy"
+    export FISHHAWK_DEV_TLS_PROXY_BIN="$bc_wd/proxy" FISHHAWK_DEV_TLS_PORT="$tls_fx_port"
     _tls_ensure_certs() { mkdir -p "$1"; : > "$1/ca.pem"; : > "$1/server.pem"; : > "$1/server.key"; return 0 }
     PATH="$bc_wd/bin:$PATH" _tls_up 2>/dev/null
+    print "$?" > "$bc_wd/rc"
     if [[ -f "$TLS_PID_FILE" ]]; then
       kill "$(cat "$TLS_PID_FILE")" 2>/dev/null
     fi
     :
   )"
+  if [[ "$(cat "$bc_wd/rc" 2>/dev/null)" == 0 ]]; then pass "_tls_up succeeds when it prints the banner"; else fail "_tls_up should succeed when it prints the banner (rc=$(cat "$bc_wd/rc" 2>/dev/null))"; fi
   bc_flat="$(print -r -- "$bc_cap" | tr '\n' ' ')"
   if [[ "$bc_flat" == *"export NODE_EXTRA_CA_CERTS=$bc_wd/tls/ca.pem"* ]]; then
     pass "_tls_up banner still carries the NODE_EXTRA_CA_CERTS export with the derived ca.pem path (no regression)"
@@ -5628,20 +5641,23 @@ else
   rm -rf "$bc_wd"
 fi
 
+# In 16e-16i only _tls_up runs in a subshell. The checks stay outside it: a
+# `fail` counted inside a subshell is lost, and the harness would exit 0 (#5443).
+
 # 16e. Failure mode: proxy binary absent. FISHHAWK_DEV_TLS_PROXY_BIN unset and a
 # PATH with no caddy → non-zero, stderr names 'brew install caddy', NO pid file
 # written (the never-silently-skip proof). _tls_resolve_proxy_bin uses only
 # builtins, so scoping PATH to the _tls_up call is safe.
 fm_wd="$(mktemp -d -t test-dev-tlsfm.XXXXXX)"
 mkdir -p "$fm_wd/empty"
-(
+out="$(
   TLS_PID_FILE="$fm_wd/tls.pid"; TLS_DIR="$fm_wd/tls"; TLS_LOG_FILE="$fm_wd/tls.log"
   unset FISHHAWK_DEV_TLS_PROXY_BIN
-  out="$(PATH="$fm_wd/empty" _tls_up 2>&1)"; rc=$?
-  if (( rc != 0 )); then pass "_tls_up fails (non-zero) when no proxy binary resolves"; else fail "_tls_up should fail when no proxy binary resolves"; fi
-  if [[ "$out" == *"brew install caddy"* ]]; then pass "_tls_up names 'brew install caddy' when the proxy binary is absent"; else fail "_tls_up should name 'brew install caddy' (got: $out)"; fi
-  if [[ ! -f "$TLS_PID_FILE" ]]; then pass "_tls_up writes NO pid file when the proxy binary is absent (never silently skips)"; else fail "_tls_up must not write a pid file on proxy-binary-absent"; fi
-)
+  PATH="$fm_wd/empty" _tls_up 2>&1
+)"; rc=$?
+if (( rc != 0 )); then pass "_tls_up fails (non-zero) when no proxy binary resolves"; else fail "_tls_up should fail when no proxy binary resolves"; fi
+if [[ "$out" == *"brew install caddy"* ]]; then pass "_tls_up names 'brew install caddy' when the proxy binary is absent"; else fail "_tls_up should name 'brew install caddy' (got: $out)"; fi
+if [[ ! -f "$fm_wd/tls.pid" ]]; then pass "_tls_up writes NO pid file when the proxy binary is absent (never silently skips)"; else fail "_tls_up must not write a pid file on proxy-binary-absent"; fi
 rm -rf "$fm_wd"
 
 # 16f. Failure mode: openssl absent. A resolvable proxy bin but no openssl on
@@ -5649,114 +5665,96 @@ rm -rf "$fm_wd"
 fm_wd="$(mktemp -d -t test-dev-tlsfm.XXXXXX)"
 mkdir -p "$fm_wd/empty"
 print '#!/bin/sh\nsleep 5\n' > "$fm_wd/proxy"; chmod +x "$fm_wd/proxy"
-(
+out="$(
   TLS_PID_FILE="$fm_wd/tls.pid"; TLS_DIR="$fm_wd/tls"; TLS_LOG_FILE="$fm_wd/tls.log"
   export FISHHAWK_DEV_TLS_PROXY_BIN="$fm_wd/proxy"
-  out="$(PATH="$fm_wd/empty" _tls_up 2>&1)"; rc=$?
-  if (( rc != 0 )); then pass "_tls_up fails (non-zero) when openssl is absent"; else fail "_tls_up should fail when openssl is absent"; fi
-  if [[ "$out" == *"openssl not found"* ]]; then pass "_tls_up names openssl as the missing prerequisite"; else fail "_tls_up should name the missing openssl (got: $out)"; fi
-  if [[ ! -f "$TLS_PID_FILE" ]]; then pass "_tls_up writes NO pid file when openssl is absent"; else fail "_tls_up must not write a pid file on openssl-absent"; fi
-)
+  PATH="$fm_wd/empty" _tls_up 2>&1
+)"; rc=$?
+if (( rc != 0 )); then pass "_tls_up fails (non-zero) when openssl is absent"; else fail "_tls_up should fail when openssl is absent"; fi
+if [[ "$out" == *"openssl not found"* ]]; then pass "_tls_up names openssl as the missing prerequisite"; else fail "_tls_up should name the missing openssl (got: $out)"; fi
+if [[ ! -f "$fm_wd/tls.pid" ]]; then pass "_tls_up writes NO pid file when openssl is absent"; else fail "_tls_up must not write a pid file on openssl-absent"; fi
 rm -rf "$fm_wd"
 
-# 16g. Failure mode: TLS port already occupied. Bind the TLS port with an nc
-# one-shot listener (the section-13 fixture family) → non-zero and the message
-# names the squatting pid. Requires lsof + nc (skip cleanly otherwise).
+# 16g. Failure mode: TLS port already occupied. Hold a port with an nc listener
+# → non-zero and the message names the squatting pid. Requires lsof + nc (skip
+# cleanly otherwise).
+_check_tls_port_occupied() {
+  local occ_port="$1" occ_nc_pid="$2" fm_wd out rc
+  fm_wd="$(mktemp -d -t test-dev-tlsfm.XXXXXX)"
+  print '#!/bin/sh\nexec sleep 5\n' > "$fm_wd/proxy"; chmod +x "$fm_wd/proxy"
+  out="$(
+    TLS_PID_FILE="$fm_wd/tls.pid"; TLS_DIR="$fm_wd/tls"; TLS_LOG_FILE="$fm_wd/tls.log"
+    export FISHHAWK_DEV_TLS_PROXY_BIN="$fm_wd/proxy" FISHHAWK_DEV_TLS_PORT="$occ_port"
+    _tls_up 2>&1
+  )"; rc=$?
+  if (( rc != 0 )); then pass "_tls_up fails (non-zero) when the TLS port is occupied"; else fail "_tls_up should fail when the TLS port is occupied"; fi
+  # Match the whole pid field: a bare pid could also match inside the port.
+  if [[ "$out" == *"TLS port ${occ_port} already has a listener:"*"pid ${occ_nc_pid} ("* ]]; then pass "_tls_up port-preflight names the squatting pid"; else fail "_tls_up should name squatter pid ${occ_nc_pid} (got: $out)"; fi
+  if [[ ! -f "$fm_wd/tls.pid" ]]; then pass "_tls_up writes NO pid file when the port is occupied"; else fail "_tls_up must not write a pid file on port-occupied"; fi
+  rm -rf "$fm_wd"
+}
 if ! command -v nc &>/dev/null || ! command -v lsof &>/dev/null; then
   print "skip: nc or lsof not found — skipping the TLS port-occupied failure-mode case"
 else
-  occ_port=""
-  for _try in 1 2 3 4 5; do
-    cand=$(( 20000 + (RANDOM % 20000) ))
-    if [[ -z "$(_port_listeners "$cand")" ]]; then occ_port="$cand"; break; fi
-  done
-  if [[ -z "$occ_port" ]]; then
-    fail "could not find a free high port for the TLS port-occupied fixture"
-  else
-    nc -l 127.0.0.1 "$occ_port" >/dev/null 2>&1 &
-    occ_nc_pid=$!
-    i=0
-    while (( i < 20 )); do
-      if [[ -n "$(_port_listeners "$occ_port")" ]]; then break; fi
-      sleep 0.1
-      (( ++i ))
-    done
-    fm_wd="$(mktemp -d -t test-dev-tlsfm.XXXXXX)"
-    print '#!/bin/sh\nsleep 5\n' > "$fm_wd/proxy"; chmod +x "$fm_wd/proxy"
-    (
-      TLS_PID_FILE="$fm_wd/tls.pid"; TLS_DIR="$fm_wd/tls"; TLS_LOG_FILE="$fm_wd/tls.log"
-      export FISHHAWK_DEV_TLS_PROXY_BIN="$fm_wd/proxy"
-      export FISHHAWK_DEV_TLS_PORT="$occ_port"
-      out="$(_tls_up 2>&1)"; rc=$?
-      if (( rc != 0 )); then pass "_tls_up fails (non-zero) when the TLS port is occupied"; else fail "_tls_up should fail when the TLS port is occupied"; fi
-      if [[ "$out" == *"$occ_nc_pid"* ]]; then pass "_tls_up port-preflight names the squatting pid"; else fail "_tls_up should name squatter pid ${occ_nc_pid} (got: $out)"; fi
-      if [[ ! -f "$TLS_PID_FILE" ]]; then pass "_tls_up writes NO pid file when the port is occupied"; else fail "_tls_up must not write a pid file on port-occupied"; fi
-    )
-    rm -rf "$fm_wd"
-    kill "$occ_nc_pid" 2>/dev/null
-    wait "$occ_nc_pid" 2>/dev/null
-  fi
+  _with_foreign_nc _check_tls_port_occupied "" \
+    "could not find a free high port for the TLS port-occupied fixture" 8443
 fi
 
 # 16h. Failure mode: proxy spawn-then-die. A stub bin that exits immediately →
 # the gate's kill -0 fails → _tls_up returns non-zero, tails the log, and
 # removes the pid file. A stub curl that fails keeps the loop bounded.
-if [[ -n "$(_port_listeners 8443)" ]]; then
-  print "skip: port 8443 busy — skipping the spawn-then-die failure-mode case"
-else
+if _tls_fixture_port "spawn-then-die"; then
   fm_wd="$(mktemp -d -t test-dev-tlsfm.XXXXXX)"
   print '#!/bin/sh\nexit 0\n' > "$fm_wd/proxy"; chmod +x "$fm_wd/proxy"
   mkdir -p "$fm_wd/bin"
-  print '#!/bin/sh\nexit 1\n' > "$fm_wd/bin/curl"; chmod +x "$fm_wd/bin/curl"
-  (
+  print "#!/bin/sh\necho call >> \"$fm_wd/curl.calls\"\nexit 1\n" > "$fm_wd/bin/curl"; chmod +x "$fm_wd/bin/curl"
+  out="$(
     TLS_DIR="$fm_wd/tls"; TLS_PID_FILE="$fm_wd/tls.pid"; TLS_LOG_FILE="$fm_wd/tls.log"; LOG_DIR="$fm_wd"
-    export FISHHAWK_DEV_TLS_PROXY_BIN="$fm_wd/proxy"
+    export FISHHAWK_DEV_TLS_PROXY_BIN="$fm_wd/proxy" FISHHAWK_DEV_TLS_PORT="$tls_fx_port"
     _tls_ensure_certs() { mkdir -p "$1"; : > "$1/ca.pem"; : > "$1/server.pem"; : > "$1/server.key"; return 0 }
     print "proxy exited (fixture marker)" > "$fm_wd/tls.log"
-    out="$(PATH="$fm_wd/bin:$PATH" _tls_up 2>&1)"; rc=$?
-    if (( rc != 0 )); then pass "_tls_up fails (non-zero) on proxy spawn-then-die"; else fail "_tls_up should fail when the proxy dies immediately"; fi
-    if [[ "$out" == *"fixture marker"* ]]; then pass "_tls_up tails the proxy log on spawn-then-die"; else fail "_tls_up should tail the log on spawn-then-die (got: $out)"; fi
-    if [[ ! -f "$TLS_PID_FILE" ]]; then pass "_tls_up removes the pid file on spawn-then-die"; else fail "_tls_up should remove the pid file on spawn-then-die"; fi
-  )
+    PATH="$fm_wd/bin:$PATH" _tls_up 2>&1
+  )"; rc=$?
+  if (( rc != 0 )); then pass "_tls_up fails (non-zero) on proxy spawn-then-die"; else fail "_tls_up should fail when the proxy dies immediately"; fi
+  # The gate polls up to 15 times; only noticing the dead proxy ends it sooner.
+  curl_calls="$(grep -c . "$fm_wd/curl.calls" 2>/dev/null)"
+  if (( ${curl_calls:-0} < 15 )); then pass "_tls_up stops polling when the proxy has died"; else fail "_tls_up should stop polling when the proxy has died (${curl_calls} polls)"; fi
+  if [[ "$out" == *"fixture marker"* ]]; then pass "_tls_up tails the proxy log on spawn-then-die"; else fail "_tls_up should tail the log on spawn-then-die (got: $out)"; fi
+  if [[ ! -f "$fm_wd/tls.pid" ]]; then pass "_tls_up removes the pid file on spawn-then-die"; else fail "_tls_up should remove the pid file on spawn-then-die"; fi
   rm -rf "$fm_wd"
 fi
 
 # 16i. Failure mode: readiness-gate timeout with a LIVE proxy. Redefine the gate
 # to always time out (return 1) so the test is fast and deterministic; the point
 # is _tls_up's failure HANDLING — kill the live proxy AND remove the pid file.
-if [[ -n "$(_port_listeners 8443)" ]]; then
-  print "skip: port 8443 busy — skipping the readiness-timeout failure-mode case"
-else
+if _tls_fixture_port "readiness-timeout"; then
   fm_wd="$(mktemp -d -t test-dev-tlsfm.XXXXXX)"
-  print '#!/bin/sh\nsleep 30\n' > "$fm_wd/proxy"; chmod +x "$fm_wd/proxy"
-  captured_pid=""
-  (
+  print '#!/bin/sh\nexec sleep 30\n' > "$fm_wd/proxy"; chmod +x "$fm_wd/proxy"
+  out="$(
     TLS_DIR="$fm_wd/tls"; TLS_PID_FILE="$fm_wd/tls.pid"; TLS_LOG_FILE="$fm_wd/tls.log"; LOG_DIR="$fm_wd"
-    export FISHHAWK_DEV_TLS_PROXY_BIN="$fm_wd/proxy"
+    export FISHHAWK_DEV_TLS_PROXY_BIN="$fm_wd/proxy" FISHHAWK_DEV_TLS_PORT="$tls_fx_port"
     _tls_ensure_certs() { mkdir -p "$1"; : > "$1/ca.pem"; : > "$1/server.pem"; : > "$1/server.key"; return 0 }
-    _await_tls_healthz() { return 1 }
-    out="$(_tls_up 2>&1)"; rc=$?
-    print -r -- "$rc" > "$fm_wd/rc"
-    if [[ -f "$fm_wd/lastpid" ]]; then :; fi
-  )
-  # Reconstruct: after _tls_up returns, the pid file must be gone and the proxy
-  # process killed. The pid file was removed by _tls_up, so read it from the log
-  # is not possible; instead assert the pid file is gone and no stub proxy of
-  # this fixture survives.
-  fm_rc="$(cat "$fm_wd/rc" 2>/dev/null)"
-  if [[ "$fm_rc" != "0" && -n "$fm_rc" ]]; then pass "_tls_up fails (non-zero) on readiness-gate timeout"; else fail "_tls_up should fail on readiness-gate timeout (rc=$fm_rc)"; fi
-  if [[ ! -f "$fm_wd/tls.pid" ]]; then pass "_tls_up removes the pid file on readiness-gate timeout"; else fail "_tls_up should remove the pid file on readiness-gate timeout"; fi
-  # The stub proxy must have been killed; if any 'sleep 30' from our stub path
-  # survives, this leaks. Best-effort: pgrep by the fixture proxy path.
-  if command -v pgrep &>/dev/null; then
-    if [[ -z "$(pgrep -f "$fm_wd/proxy" 2>/dev/null)" ]]; then
-      pass "_tls_up killed the live proxy on readiness-gate timeout"
-    else
-      fail "_tls_up should kill the live proxy on readiness-gate timeout"
-      pkill -f "$fm_wd/proxy" 2>/dev/null
-    fi
+    # Record the proxy's pid, and that it was alive, before timing out.
+    _await_tls_healthz() { if kill -0 "$1"; then print -r -- "$1" > "$fm_wd/gate.pid"; fi; return 1 }
+    _tls_up 2>&1
+  )"; rc=$?
+  if (( rc != 0 )); then pass "_tls_up fails (non-zero) on readiness-gate timeout"; else fail "_tls_up should fail on readiness-gate timeout (rc=$rc)"; fi
+  # Reaching the gate rules out an earlier refusal, such as a port taken since
+  # the draw, which also returns non-zero with no pid file.
+  if [[ "$out" == *"did not answer https://localhost:${tls_fx_port}/healthz"* ]]; then
+    pass "_tls_up reached the readiness gate on the fixture port"
   else
-    print "skip: pgrep not found — skipping the proxy-killed assertion (pid file removal already asserted)"
+    fail "_tls_up should fail at the readiness gate on port ${tls_fx_port} (got: $out)"
+  fi
+  if [[ ! -f "$fm_wd/tls.pid" ]]; then pass "_tls_up removes the pid file on readiness-gate timeout"; else fail "_tls_up should remove the pid file on readiness-gate timeout"; fi
+  gate_pid="$(cat "$fm_wd/gate.pid" 2>/dev/null)"
+  if [[ -z "$gate_pid" ]]; then
+    fail "the readiness-timeout fixture never had a live proxy at the gate"
+  elif ! kill -0 "$gate_pid" 2>/dev/null; then
+    pass "_tls_up killed the live proxy on readiness-gate timeout"
+  else
+    fail "_tls_up should kill the live proxy on readiness-gate timeout"
+    kill "$gate_pid" 2>/dev/null
   fi
   rm -rf "$fm_wd"
 fi

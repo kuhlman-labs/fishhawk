@@ -24,6 +24,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pglock"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
@@ -267,6 +268,8 @@ func TestWatchClearanceCommit_CancelledCallerReleases_PG(t *testing.T) {
 	sB := f.server(poolB)
 	subject, peer := f.seedRun(poolA), f.seedRun(poolA)
 	release := make(chan struct{})
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseAll) // a failed assertion never strands the holder
 	holding := make(chan struct{})
 	holderDone := make(chan error, 1)
 	go func() {
@@ -286,10 +289,10 @@ func TestWatchClearanceCommit_CancelledCallerReleases_PG(t *testing.T) {
 		t.Fatalf("cancelled caller returned after %v, want within 2s", elapsed)
 	}
 	wantCommit(t, got, watchClearanceOutcomeUnknown, "", watchClearanceEvidenceLockUnavailable)
-	if f.sets(poolA, subject.ID) != 0 || poolB.Stat().AcquiredConns() != 0 {
-		t.Fatalf("cancelled caller: rows %d, pool B acquired %d; want 0, 0", f.sets(poolA, subject.ID), poolB.Stat().AcquiredConns())
+	if n := f.sets(poolA, subject.ID); n != 0 {
+		t.Fatalf("cancelled caller: rows %d, want 0", n)
 	}
-	close(release)
+	releaseAll()
 	if err := <-holderDone; err != nil {
 		t.Fatalf("holder: %v", err)
 	}
@@ -297,6 +300,14 @@ func TestWatchClearanceCommit_CancelledCallerReleases_PG(t *testing.T) {
 	wantCommit(t, got, watchClearanceOutcomeHoldSet, "")
 	if f.sets(poolA, subject.ID) != 1 || f.posts.Load() != 1 {
 		t.Fatalf("next caller: rows %d post-commit %d; want 1, 1", f.sets(poolA, subject.ID), f.posts.Load())
+	}
+	// The pool drops a cancelled caller's closed connection on its own goroutine,
+	// after the caller released it (#6315), so wait for it, and only once the
+	// holder's budget no longer runs.
+	for deadline := time.Now().Add(timescale.D(5 * time.Second)); poolB.Stat().AcquiredConns() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("pool B acquired %d after both callers returned, want 0", poolB.Stat().AcquiredConns())
+		}
 	}
 }
 
