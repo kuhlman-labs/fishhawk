@@ -481,6 +481,7 @@ func registerTools(srv *mcp.Server, resolver *runResolver) {
 	registerValidateSpec(srv, resolver)
 	registerDigest(srv, resolver)
 	registerCaptain(srv, resolver)
+	registerCaptainRequest(srv, resolver)
 	registerCrewMessages(srv, resolver)
 	registerHandoverBrief(srv, resolver)
 	registerDelegationConfirm(srv, resolver)

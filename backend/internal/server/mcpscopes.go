@@ -452,6 +452,9 @@ var mcpToolScopes = map[string]mcpToolScopeRule{
 	// identity the captain record refuses, so runBoundSubjectOK stays false.
 	"fishhawk_captain": {anyOf: []string{scopeCaptainRead, scopeCaptainWrite}},
 
+	// REST checks each action's scope and identity, including withdrawal ownership.
+	"fishhawk_captain_request": {anyOf: []string{"read:audit", "write:stages"}},
+
 	// fishhawk_handover_brief (E76.4 / #3767) dials ONE endpoint: GET
 	// /v0/handover-brief (handover_brief.go handleGetHandoverBrief:
 	// requireWriteScope(scopeHandoverBriefRead) = scopeDigestRead =

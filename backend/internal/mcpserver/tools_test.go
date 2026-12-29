@@ -3757,7 +3757,10 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	// operator-agent token is admitted); a run-bound token is refused
 	// run_token_forbidden. Its own tool, not an append mode: it removes an edge
 	// the monotone refresh never removes. 93 -> 94.
-	const wantToolCount = 94
+	//
+	// E119.6 (#5938) adds fishhawk_captain_request for operator requests
+	// (read:audit for reads, write:stages for raise and withdrawal). 94 -> 95.
+	const wantToolCount = 95
 
 	if len(res.Tools) != wantToolCount {
 		t.Errorf("registered tool count = %d, want %d (a new tool must be added here with a when/eligibility-leading description)",
@@ -4054,6 +4057,16 @@ func TestToolDescriptions_ConformToHouseStyle(t *testing.T) {
 	}
 	if !sawCaptain {
 		t.Error("fishhawk_captain is not in the registered tool list — the captain record is unreachable over MCP")
+	}
+	var sawCaptainRequest bool
+	for _, tool := range res.Tools {
+		if tool.Name == "fishhawk_captain_request" {
+			sawCaptainRequest = true
+			break
+		}
+	}
+	if !sawCaptainRequest {
+		t.Error("fishhawk_captain_request missing from the registered tool list")
 	}
 	// fishhawk_handover_brief (#3767) must be wire-visible by NAME, for the
 	// same reason as fishhawk_digest above.
