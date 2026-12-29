@@ -7,7 +7,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -23,13 +25,30 @@ import (
 // fakeTransitionProvider is a workmgmt.Provider + Transitioner test double
 // that records the TransitionRequest the board-sync hook dispatched (the
 // lifecycle->provider seam the cross-boundary test asserts) and returns a
-// canned TransitionResult or a configured error.
+// canned TransitionResult or a configured error. The registry it sits in is
+// process-global, so parallel tests can reach it: mu guards reqs (#6665).
 type fakeTransitionProvider struct {
 	name     string
-	calls    []workmgmt.TransitionRequest
 	result   *workmgmt.TransitionResult
 	transErr error
 	fileErr  error
+
+	mu   sync.Mutex
+	reqs []workmgmt.TransitionRequest
+}
+
+// calls returns a copy of the requests recorded so far.
+func (f *fakeTransitionProvider) calls() []workmgmt.TransitionRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.reqs)
+}
+
+// reset forgets the recorded requests.
+func (f *fakeTransitionProvider) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reqs = nil
 }
 
 func (f *fakeTransitionProvider) Name() string { return f.name }
@@ -39,7 +58,9 @@ func (f *fakeTransitionProvider) File(_ context.Context, _ workmgmt.ProviderRequ
 }
 
 func (f *fakeTransitionProvider) Transition(_ context.Context, req workmgmt.TransitionRequest) (*workmgmt.TransitionResult, error) {
-	f.calls = append(f.calls, req)
+	f.mu.Lock()
+	f.reqs = append(f.reqs, req)
+	f.mu.Unlock()
 	if f.transErr != nil {
 		return nil, f.transErr
 	}
@@ -50,13 +71,55 @@ func (f *fakeTransitionProvider) Transition(_ context.Context, req workmgmt.Tran
 }
 
 // registerTransitionProvider registers p under the default conventions'
-// provider id (github_projects) so the hook's workmgmt.Get resolves it.
+// provider id (github_projects) so the hook's workmgmt.Get resolves it, until t
+// ends: the provider registered before it comes back then, so a later or
+// parallel test never resolves another test's fake.
 func registerTransitionProvider(t *testing.T, p *fakeTransitionProvider) {
 	t.Helper()
 	if p.name == "" {
 		p.name = workmgmt.Default().Provider
 	}
+	restoreProviderAfter(t, p.name)
 	workmgmt.Register(p)
+}
+
+// TestFakeTransitionProvider_ConcurrentTransitions: every concurrent call is
+// recorded, and under -race an unguarded append fails here.
+func TestFakeTransitionProvider_ConcurrentTransitions(t *testing.T) {
+	const n = 50
+	fp := &fakeTransitionProvider{}
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = fp.Transition(context.Background(), workmgmt.TransitionRequest{IssueNumber: i})
+			_ = fp.calls()
+		}()
+	}
+	wg.Wait()
+	if got := len(fp.calls()); got != n {
+		t.Errorf("recorded calls = %d, want %d", got, n)
+	}
+}
+
+// TestRegisterTransitionProvider_RestoresPrevious: the fake is resolved during
+// its own test only.
+func TestRegisterTransitionProvider_RestoresPrevious(t *testing.T) {
+	id := workmgmt.Default().Provider
+	restoreProviderAfter(t, id)
+	before := &fakeWorkProvider{name: id}
+	workmgmt.Register(before)
+	t.Run("registered", func(t *testing.T) {
+		fp := &fakeTransitionProvider{}
+		registerTransitionProvider(t, fp)
+		if got, err := workmgmt.Get(id); err != nil || got != workmgmt.Provider(fp) {
+			t.Fatalf("provider during the test = %T, %v, want the fake", got, err)
+		}
+	})
+	if got, err := workmgmt.Get(id); err != nil || got != workmgmt.Provider(before) {
+		t.Errorf("provider after the test = %T, %v, want the one registered before it", got, err)
+	}
 }
 
 // boardSyncRun seeds a run repo + audit fake wired to a Server with the
@@ -122,10 +185,10 @@ func TestNotifyBoardTransition_LifecycleSeam(t *testing.T) {
 
 			s.notifyBoardTransition(context.Background(), rn.ID, tc.event)
 
-			if len(fp.calls) != 1 {
-				t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+			if len(fp.calls()) != 1 {
+				t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 			}
-			got := fp.calls[0]
+			got := fp.calls()[0]
 			if got.CanonicalState != tc.wantCanonical {
 				t.Errorf("canonical state = %q, want %q", got.CanonicalState, tc.wantCanonical)
 			}
@@ -261,10 +324,10 @@ func TestBoardTransitionForCampaignItem_MovesBacklogToUpNext(t *testing.T) {
 
 	s.boardTransitionForCampaignItem(context.Background(), c, 1816, lifecycleCampaignStarted)
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 	}
-	got := fp.calls[0]
+	got := fp.calls()[0]
 	if got.CanonicalState != workmgmt.CanonicalStateUpNext {
 		t.Errorf("canonical state = %q, want %q", got.CanonicalState, workmgmt.CanonicalStateUpNext)
 	}
@@ -358,8 +421,8 @@ func TestBoardTransitionForCampaignItem_ProviderError_Swallowed(t *testing.T) {
 
 	s.boardTransitionForCampaignItem(context.Background(), c, 1816, lifecycleCampaignStarted)
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written despite provider error, want none")
@@ -382,8 +445,8 @@ func TestBoardTransitionForCampaignItem_NilGitHub_NoOp(t *testing.T) {
 
 	s.boardTransitionForCampaignItem(context.Background(), c, 1816, lifecycleCampaignStarted)
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times with nil GitHub client, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times with nil GitHub client, want 0", len(fp.calls()))
 	}
 	if len(campaignTransitionAudits(au)) != 0 {
 		t.Errorf("audit written with nil GitHub client, want none")
@@ -443,8 +506,8 @@ func TestAuditBoardTransition_NotApplicableAppendsNothing(t *testing.T) {
 
 				s.notifyBoardTransition(context.Background(), rn.ID, lifecycleRunStarted)
 
-				if len(fp.calls) != 1 {
-					t.Fatalf("Transition calls = %d, want 1 — the move is still attempted", len(fp.calls))
+				if len(fp.calls()) != 1 {
+					t.Fatalf("Transition calls = %d, want 1 — the move is still attempted", len(fp.calls()))
 				}
 				if got := transitionAudits(au); len(got) != 0 {
 					t.Errorf("work_item_transitioned audits = %d, want 0: %v", len(got), got)
@@ -463,8 +526,8 @@ func TestAuditBoardTransition_NotApplicableAppendsNothing(t *testing.T) {
 
 				s.boardTransitionForCampaignItem(context.Background(), c, 2494, lifecycleCampaignStarted)
 
-				if len(fp.calls) != 1 {
-					t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+				if len(fp.calls()) != 1 {
+					t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 				}
 				if got := campaignTransitionAudits(au); len(got) != 0 {
 					t.Errorf("work_item_transitioned audits = %d, want 0: %v", len(got), got)
@@ -591,11 +654,11 @@ func (f *boardSyncGHAPI) UpdateIssue(_ context.Context, _ forge.CredentialScope,
 func TestBoardTransition_RealProviderNotApplicable_SuppressesAudit(t *testing.T) {
 	// registerRealProvider swaps the REAL github provider (backed by the
 	// in-memory API above) into the registry under the default conventions'
-	// provider id, then restores a fake for the tests that follow.
+	// provider id, then restores the one before it.
 	registerRealProvider := func(t *testing.T, api *boardSyncGHAPI) {
 		t.Helper()
+		restoreProviderAfter(t, workmgmt.Default().Provider)
 		workmgmt.Register(workmgmtgithub.New(api))
-		t.Cleanup(func() { registerTransitionProvider(t, &fakeTransitionProvider{}) })
 	}
 	// The shipped default declares NO project (ADR-110), so a subtest that
 	// needs a board installs a TEST-LOCAL, non-Fishhawk project through the
@@ -712,8 +775,8 @@ func TestNotifyBoardTransition_NonIssueTrigger_NoOp(t *testing.T) {
 
 	s.notifyBoardTransition(context.Background(), rn.ID, lifecycleRunStarted)
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times for non-issue trigger, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times for non-issue trigger, want 0", len(fp.calls()))
 	}
 	if len(transitionAudits(au)) != 0 {
 		t.Errorf("audit written for non-issue trigger, want none")
@@ -730,7 +793,7 @@ func TestNotifyBoardTransition_UnmappedEvent_NoOp(t *testing.T) {
 
 	s.notifyBoardTransition(context.Background(), rn.ID, "child_pushed")
 
-	if len(fp.calls) != 0 {
+	if len(fp.calls()) != 0 {
 		t.Errorf("Transition called for unmapped event, want 0")
 	}
 	if len(transitionAudits(au)) != 0 {
@@ -748,8 +811,8 @@ func TestNotifyBoardTransition_ProviderError_Swallowed(t *testing.T) {
 
 	s.notifyBoardTransition(context.Background(), rn.ID, lifecycleRunStarted)
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 	}
 	if len(transitionAudits(au)) != 0 {
 		t.Errorf("audit written despite provider error, want none")
@@ -795,10 +858,10 @@ func TestCreateRun_EmitsRunStartedBoardTransition(t *testing.T) {
 		t.Fatalf("status = %d, want 201:\n%s", w.Code, w.Body.String())
 	}
 
-	if len(fp.calls) != 1 {
-		t.Fatalf("Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("Transition calls = %d, want 1", len(fp.calls()))
 	}
-	got := fp.calls[0]
+	got := fp.calls()[0]
 	if got.Trigger != lifecycleRunStarted {
 		t.Errorf("trigger = %q, want %q", got.Trigger, lifecycleRunStarted)
 	}
@@ -859,8 +922,8 @@ func TestCreateRun_NonIssueRun_NoBoardTransition(t *testing.T) {
 		t.Fatalf("status = %d, want 201:\n%s", w.Code, w.Body.String())
 	}
 
-	if len(fp.calls) != 0 {
-		t.Errorf("Transition called %d times for non-issue run, want 0", len(fp.calls))
+	if len(fp.calls()) != 0 {
+		t.Errorf("Transition called %d times for non-issue run, want 0", len(fp.calls()))
 	}
 	if len(transitionAudits(au)) != 0 {
 		t.Errorf("work_item_transitioned audit written for non-issue run, want none")

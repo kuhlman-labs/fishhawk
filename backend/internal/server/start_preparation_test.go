@@ -351,15 +351,15 @@ func TestStartCompletion(t *testing.T) {
 				gh := newFakeGitHubForRuns(doc)
 				s.cfg.GitHub = newServerWithGitHub(t, repo, gh.server(t)).cfg.GitHub
 				row, err := startCampaignRun(t, s, id)
-				if err != nil || repo.inserts != 1 || len(repo.stagesFor(row.ID)) != 2 || len(fp.calls) != 1 || countRunScopedAppends(au.auditFake, row.ID, "stage_permissions_declared") != 1 {
-					t.Fatalf("campaign: %v inserts=%d board=%v audits=%v", err, repo.inserts, fp.calls, au.runCalls)
+				if err != nil || repo.inserts != 1 || len(repo.stagesFor(row.ID)) != 2 || len(fp.calls()) != 1 || countRunScopedAppends(au.auditFake, row.ID, "stage_permissions_declared") != 1 {
+					t.Fatalf("campaign: %v inserts=%d board=%v audits=%v", err, repo.inserts, fp.calls(), au.runCalls)
 				}
 				return
 			}
 			params := s.prepareStartRow(ctx, p, run.CreateRunParams{Repo: p.Repo, WorkflowID: id, WorkflowSHA: "abc", TriggerSource: p.TriggerSource, TriggerRef: p.TriggerRef})
 			row, err := insertStart(ctx, repo, params)
-			if repo.inserts != 1 || len(repo.stagesByRun)+repo.getRunCalls+len(fp.calls)+len(au.runCalls) != 0 {
-				t.Fatalf("insert crossed finish boundary: inserts=%d stages=%v reads=%d board=%v audit=%v", repo.inserts, repo.stagesByRun, repo.getRunCalls, fp.calls, au.runCalls)
+			if repo.inserts != 1 || len(repo.stagesByRun)+repo.getRunCalls+len(fp.calls())+len(au.runCalls) != 0 {
+				t.Fatalf("insert crossed finish boundary: inserts=%d stages=%v reads=%d board=%v audit=%v", repo.inserts, repo.stagesByRun, repo.getRunCalls, fp.calls(), au.runCalls)
 			}
 			if name == "insert-error" {
 				if !errors.Is(err, fault) || row != nil || len(repo.runs) != 0 {
@@ -411,11 +411,11 @@ func TestStartCompletion(t *testing.T) {
 						}
 					}
 					if name == "board" {
-						if len(fp.calls) != 1 || fp.calls[0].Trigger != lifecycleRunStarted || fp.calls[0].IssueNumber != 42 {
-							t.Fatalf("board=%v", fp.calls)
+						if len(fp.calls()) != 1 || fp.calls()[0].Trigger != lifecycleRunStarted || fp.calls()[0].IssueNumber != 42 {
+							t.Fatalf("board=%v", fp.calls())
 						}
-					} else if len(fp.calls) != 0 {
-						t.Fatalf("unexpected board %v", fp.calls)
+					} else if len(fp.calls()) != 0 {
+						t.Fatalf("unexpected board %v", fp.calls())
 					}
 					if name == "permissions" || name == "permission-error" || name == "board" {
 						wantStored := 1
@@ -432,8 +432,8 @@ func TestStartCompletion(t *testing.T) {
 			body := charterRunBody(id, doc)
 			body["trigger_ref"] = "issue:42"
 			w := createRunViaHandler(t, s, body)
-			if w.Code != 500 || decodeEnvelope(t, w).Code != "internal_error" || strings.Contains(w.Body.String(), fault.Error()) || len(fp.calls)+len(au.runCalls)+repo.getRunCalls != 0 {
-				t.Fatalf("failure %d %s board=%v audit=%v", w.Code, w.Body, fp.calls, au.runCalls)
+			if w.Code != 500 || decodeEnvelope(t, w).Code != "internal_error" || strings.Contains(w.Body.String(), fault.Error()) || len(fp.calls())+len(au.runCalls)+repo.getRunCalls != 0 {
+				t.Fatalf("failure %d %s board=%v audit=%v", w.Code, w.Body, fp.calls(), au.runCalls)
 			}
 		})
 	}

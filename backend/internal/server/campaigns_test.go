@@ -5531,11 +5531,11 @@ func TestDeriveCampaignAfterChange_CampaignStart_SweepsToUpNext_CrossBoundary(t 
 
 	// (1)+(2): both still-pending items (101, 102) fired campaign_started -> Up
 	// Next; the already-running item (100) was excluded.
-	if len(fp.calls) != 2 {
-		t.Fatalf("Transition calls = %d, want 2 (only the two pending items)", len(fp.calls))
+	if len(fp.calls()) != 2 {
+		t.Fatalf("Transition calls = %d, want 2 (only the two pending items)", len(fp.calls()))
 	}
 	fired := map[int]bool{}
-	for _, call := range fp.calls {
+	for _, call := range fp.calls() {
 		if call.Trigger != lifecycleCampaignStarted {
 			t.Errorf("trigger = %q, want campaign_started", call.Trigger)
 		}
@@ -5559,19 +5559,19 @@ func TestDeriveCampaignAfterChange_CampaignStart_SweepsToUpNext_CrossBoundary(t 
 
 	// (3) run_started advances an Up Next card: firing the run_started edge for a
 	// now-Up-Next card dispatches In Progress with up_next in the expected source.
-	fp.calls = nil
+	fp.reset()
 	inst := int64(99)
 	ref := "issue:101"
 	rn := &run.Run{ID: uuid.New(), Repo: "kuhlman-labs/fishhawk", State: run.StateRunning, TriggerRef: &ref, InstallationID: &inst}
 	s.boardTransitionForRun(context.Background(), rn, lifecycleRunStarted)
-	if len(fp.calls) != 1 {
-		t.Fatalf("run_started Transition calls = %d, want 1", len(fp.calls))
+	if len(fp.calls()) != 1 {
+		t.Fatalf("run_started Transition calls = %d, want 1", len(fp.calls()))
 	}
-	if fp.calls[0].CanonicalState != workmgmt.CanonicalStateInProgress {
-		t.Errorf("run_started canonical = %q, want in_progress", fp.calls[0].CanonicalState)
+	if fp.calls()[0].CanonicalState != workmgmt.CanonicalStateInProgress {
+		t.Errorf("run_started canonical = %q, want in_progress", fp.calls()[0].CanonicalState)
 	}
-	if !containsState(fp.calls[0].ExpectedSourceStates, workmgmt.CanonicalStateUpNext) {
-		t.Errorf("run_started expected sources = %v, want to contain up_next", fp.calls[0].ExpectedSourceStates)
+	if !containsState(fp.calls()[0].ExpectedSourceStates, workmgmt.CanonicalStateUpNext) {
+		t.Errorf("run_started expected sources = %v, want to contain up_next", fp.calls()[0].ExpectedSourceStates)
 	}
 }
 

@@ -1239,11 +1239,11 @@ func TestCreateCampaign_GroomingSource_BoardSweepFiresOverTheRatifiedQueue(t *te
 
 	// One move per STILL-QUEUED item (the dispatched rank-1 item is naturally
 	// excluded), each to Up Next under the existing campaign_started trigger.
-	if len(fp.calls) != 2 {
-		t.Fatalf("board moves = %d, want 2 (one per still-queued item)", len(fp.calls))
+	if len(fp.calls()) != 2 {
+		t.Fatalf("board moves = %d, want 2 (one per still-queued item)", len(fp.calls()))
 	}
 	var gotNumbers []int
-	for _, call := range fp.calls {
+	for _, call := range fp.calls() {
 		if call.Trigger != lifecycleCampaignStarted {
 			t.Errorf("trigger = %q, want %q — this change adds no board write path of its own", call.Trigger, lifecycleCampaignStarted)
 		}

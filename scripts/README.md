@@ -626,13 +626,53 @@ first overlapped gate hit a wall-clock flake and measured the peak below, so
 every gate on a host turning overlapped at once needs a watched burn-in first.
 
 Each module keeps its exact `go test` argv; only `-p` differs. When the lanes
-are off, the sequential loop's argv is byte-identical to the old loop's.
+are off, the sequential loop's argv is byte-identical to the old loop's. The
+runner module is the exception in both loops (§ "The runner package in two
+halves (#6573)" below).
 `cmd_test_scoped` and `cmd_coverage` stay sequential. One stderr note names
 the split:
 
 ```
 scripts/test: module lanes: ./backend at -p 4; concurrently at -p 1: ./cli ./credstore ./directory ./pricing ./redaction ./runner ./verifier
 ```
+
+**The runner package in two halves (#6573).** As one process,
+`runner/cmd/fishhawk-runner` came close to the 20m package timeout on a loaded
+host, and once passed it. In both full loops `_loop_argv` therefore runs the
+runner module through `scripts/go-test-split`, with the `RUNNER_SPLIT` regex
+that `scripts/ci-test-leg` uses for the same package:
+
+- Part 1 is the package with `-run '^TestRun'`, part 2 the package with `-skip`
+  of the same regex, part 3 every other package of the module from `go list
+  ./...`. So each test, example and fuzz seed runs in exactly one part, and a new
+  package needs no edit. The docker sentinel of the package's `TestMain` reads
+  only `-test.run`, so it stays armed in part 2, where the docker tests are.
+- When macOS reports memory pressure level 1 (normal) at the start, part 1 runs
+  beside parts 2 and 3. At a higher level, or where `sysctl
+  kern.memorystatus_vm_pressure_level` does not exist (Linux, so every gate
+  container), the parts run one after another. `FISHHAWK_TEST_OVERLAP` does not
+  change this: it decides about modules.
+- Part 1 prints live; the other output is replayed after it. The log has one
+  `ok` or `FAIL` line per half, so two for this package, and one `scripts/test:
+  split <part>: exit <status>, <n>s` line per part on stderr. The gate's failure
+  parser counts a package once. A part that fails without a `FAIL` package line
+  (killed, or an error of go itself) prints `scripts/test: split <part>: failed
+  without a package result`. The absorb attest then classes the module `other`,
+  and it does the same unless all three parts left their exit line, so a flake in
+  another part cannot hide a lost one.
+- A SIGKILL of the whole group loses the buffered output of parts 2 and 3 and
+  leaves the `fishhawk-go-split.*` temp dir.
+- Every flag applies per part, `-timeout` included: the limit per process stays
+  20m, but the package as a whole can now take longer than that. Any failed or
+  timed-out part fails the module.
+- With patch coverage each part writes its own profile. They are joined into the
+  module's one profile, whose repeated blocks `check-coverage.py` merges
+  ([#3881](#merging-overlapping-profiles-3881)). A part without a profile fails
+  the module and leaves none.
+- `cmd_test_scoped` and `cmd_coverage` still run the package as one process.
+
+`scripts/test-verify-scope` S1–S12 cover it: the calls through `verify`, then the
+script with the real `go` on a small module.
 
 **Why two lanes, not one `go test` (Option A, rejected).** One invocation
 across every module's patterns takes one `-coverpkg` and one `-coverprofile`.
@@ -642,7 +682,8 @@ failure attribution, the `test <module>` phase lines and #4229's
 Two lanes keep each module's own invocation.
 
 **The peak is TEST_P + 1 test binaries (operator decision).** The wide lane at
-`-p TEST_P` and the narrow lane at `-p 1`. The C11 operator (the first
+`-p TEST_P` and the narrow lane at `-p 1` (one more on macOS while the runner's
+halves run side by side, #6573). The C11 operator (the first
 officer, on the Captain's delegation) and the fleet coordinator decided this
 bound as a MEASURED ASSUMPTION, conditioned on the operator switch below and
 on the memory measurement #5819 records. `gateiso` sizes about 1 GiB and 3
@@ -753,7 +794,7 @@ guarded, so it never fails the run:
 
 1. `kill -STOP` the lane, so it can neither start its next module nor fork.
 2. Enumerate its children while it is stopped: `pgrep -P <lane>`, plus their
-   descendants to depth 4. The descendant collection is best effort: those
+   descendants to depth 8. The descendant collection is best effort: those
    processes are not stopped. `LANE_PGREP` is set only when a source-time
    probe proves pgrep WORKS (it must return a known stopped child's pid); a
    pgrep that is absent, fails or returns nothing selects the `current.pid`
@@ -919,7 +960,7 @@ reads the same file.
 | | `fail` | `_verify_patch_coverage` exited non-zero: below the threshold, or a fail-closed integrity branch (snapshot digest mismatch, profiles deleted) |
 | | `pass` | `_verify_patch_coverage` exited 0 with no non-floor `SKIP:` |
 | `failed_modules` | `<mod>:build` | the module's log carries go's `[build failed]` or `[setup failed]` marker |
-| | `<mod>:other` | no `FAIL<TAB>` package line at all: a module-level error (go.mod, toolchain) where no package ran |
+| | `<mod>:other` | no `FAIL<TAB>` package line at all: a module-level error (go.mod, toolchain) where no package ran; or a part of `scripts/go-test-split` that failed without one or left no exit line (#6573) |
 | | `<mod>:tests` | otherwise |
 | | `<mod>:unclassified` | no log (the nonce-mode log dir could not be created), or a failed NARROW-lane module with the module lanes on (#5819): its log is never classified, so flake absorption is OFF for the narrow modules (§ "Module lanes (#5819)") |
 | | `undecodable` | any failed module name the encoding cannot carry |
@@ -984,7 +1025,7 @@ each after every `go test` child of the run has exited:
 summary, so § "Phase timing lines (#5818)" ordering holds) or the EXIT
 trap (after `_stop_module_lane`, before `_phase_at_exit`). The EXIT trap
 cannot prove that: `_stop_module_lane` is best effort (descendants to
-depth 4, or `current.pid` alone without `pgrep`, and a child forked after
+depth 8, or `current.pid` alone without `pgrep`, and a child forked after
 its enumeration can outlive it). So when it had to stop a LIVE narrow
 lane it sets `LANE_STOPPED_LIVE=1` and the trap prints NO patchcov line.
 That abort exits non-zero: a merge-candidate pass then records `skipped`
@@ -1869,7 +1910,7 @@ was displaced out from under it, is never removed.
 
 `scripts/test-verify-scope` (bash, hermetic: temp-dir git fixtures with stubbed
 `go`, `golangci-lint`, `sleep` and `docker` on PATH; no network, no real Docker,
-no Go toolchain) is wired into `_verify_gate_harnesses`, so a regression fails
+and no Go toolchain except in S3–S12, which skip without one) is wired into `_verify_gate_harnesses`, so a regression fails
 `scripts/test verify` in-loop rather than only when a human runs the harness.
 
 - **a1–a12** cover the scoped form: one `go test` in the owning module and NONE
@@ -2179,7 +2220,7 @@ pins `FISHHAWK_TEST_P` and `GOMAXPROCS` from the bound, never above this default
 (`gateiso.DefaultTestParallelism` mirrors the 4, so change both together).
 With the module lanes on (#5819) the full loops run backend at that `-p`
 beside one `-p 1` lane of the other modules, so the peak is TEST_P + 1 test
-binaries, and `directory`'s tests start their own Postgres container on host
+binaries (TEST_P + 2 while the runner's halves run side by side, #6573), and `directory`'s tests start their own Postgres container on host
 paths, beside this one (§ "Module lanes (#5819)"). Every loop also passes an explicit `-timeout "${FISHHAWK_TEST_TIMEOUT:-20m}"`
 (see "One test loop, not two" above, #3475).
 

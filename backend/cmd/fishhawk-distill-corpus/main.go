@@ -120,6 +120,9 @@ Flags:
 		diffPath       = fs.String("diff", "", "with --severity-calibration: path to the unified diff the implement stage produced (no audit payload carries it)")
 		planSummary    = fs.String("plan-summary", "", "with --severity-calibration: path to the approved-plan summary the reviewer read")
 	)
+	// The flag package prints a non-empty default in -h output and after every
+	// parse error. Clear what is printed; the token itself still applies.
+	fs.Lookup("token").DefValue = ""
 
 	if err := fs.Parse(args); err != nil {
 		return 2

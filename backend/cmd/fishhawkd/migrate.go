@@ -24,7 +24,7 @@ func runMigrate(args []string, logSink io.Writer) int {
 
 	fs := flag.NewFlagSet("fishhawkd migrate", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	if err := fs.Parse(rest); err != nil {
 		return exitFailure
 	}

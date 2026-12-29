@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# scripts/go-test-split — test one go.work module with one slow package split
+# into two halves (#6573). scripts/test's full loops call it for the runner
+# module, whose cmd/fishhawk-runner nears the package timeout as one process.
+#
+# usage (from the module's directory):
+#   scripts/go-test-split <package> <regex> <profile|-> <go test flag>...
+#
+#   part 1  <package>, -run <regex>
+#   part 2  <package>, -skip <regex>, the exact complement: tests, examples and
+#           fuzz seeds each land in one half (TestMain runs in both)
+#   part 3  every other package of the module, computed from `go list ./...`
+#
+# Part 1 runs beside parts 2 and 3. When the host reports memory pressure at the
+# start, or reports none this script can read (any system but macOS), all parts
+# run one after another. Part 1 prints live; the other output is buffered and
+# replayed, so no two parts mix. The flags, -timeout included, apply per part.
+#
+# Exit 0 only when every part passed. With a profile path each part writes its
+# own profile and they are joined into that one file; if one is missing or has
+# no `mode:` header, no file is left and the exit status is non-zero.
+#
+# A part that fails without a `FAIL<TAB><package>` line of its own (killed, or
+# an error of go itself) prints a "failed without a package result" line on
+# stdout. scripts/test's _absorb_classify_log reads it: another part's test
+# failure in the same log must not make such a run look like a mere flake. It
+# also counts the parts' three "exit" lines, so a killed half is seen as well.
+#
+# No `set -e`: every status is checked. bash 3.2.
+if [ "$#" -lt 3 ]; then
+  echo "usage: scripts/go-test-split <package> <regex> <profile|-> <go test flag>..." >&2
+  exit 2
+fi
+PKG="$1"
+RE="$2"
+PROFILE="$3"
+shift 3
+
+die() { echo "scripts/go-test-split: $1" >&2; exit 1; }
+
+# The tests' own flags decide which files a package has, so -race applies here
+# too. -e keeps a broken package in the list: go test then reports it.
+LIST=(go list -e)
+for f in "$@"; do
+  if [ "$f" = "-race" ]; then LIST+=(-race); fi
+done
+self="$("${LIST[@]}" "$PKG")" && [ -n "$self" ] || die "go list $PKG failed"
+all="$("${LIST[@]}" ./...)" || die "go list ./... failed"
+rest=()
+found=0
+while IFS= read -r p; do
+  if [ "$p" = "$self" ]; then found=1; elif [ -n "$p" ]; then rest+=("$p"); fi
+done <<< "$all"
+[ "$found" = 1 ] || die "go list ./... does not name $self"
+[ "${#rest[@]}" -gt 0 ] || die "go list ./... names no package besides $self"
+
+DIR="$(mktemp -d "${TMPDIR:-/tmp}/fishhawk-go-split.XXXXXX")" && [ -d "$DIR" ] || die "mktemp failed"
+trap 'rm -rf "$DIR"' EXIT
+
+# run_part <n> <label> <go test argument>...: one part. The flags are in FLAGS.
+# go runs in the background so that a TERM reaches the trap at once.
+FLAGS=("$@")
+run_part() {
+  local n="$1" label="$2" t0=$SECONDS rc cov=()
+  shift 2
+  if [ "$PROFILE" != "-" ]; then cov=("-coverprofile=$DIR/$n.out"); fi
+  ( go test ${FLAGS[@]+"${FLAGS[@]}"} ${cov[@]+"${cov[@]}"} "$@" | tee "$DIR/$n.log"
+    exit "${PIPESTATUS[0]}" ) &
+  wait "$!"
+  rc=$?
+  # go test exits 1 for failed packages; any other failure has no full result.
+  if [ "$rc" -ne 0 ] && { [ "$rc" -ne 1 ] || ! grep -q $'^FAIL\t' "$DIR/$n.log"; }; then
+    printf 'scripts/test: split %s: failed without a package result\n' "$label"
+  fi
+  printf 'scripts/test: split %s: exit %s, %ss\n' "$label" "$rc" "$((SECONDS - t0))" >&2
+  return "$rc"
+}
+first_half() { run_part 1 "$PKG -run $RE" -run "$RE" "$PKG"; }
+# second_half: parts 2 and 3; exit bit 1 for part 2, bit 2 for part 3.
+second_half() {
+  local mask=0
+  run_part 2 "$PKG -skip $RE" -skip "$RE" "$PKG" || mask=1
+  run_part 3 "other packages" "${rest[@]}" || mask=$((mask + 2))
+  return "$mask"
+}
+
+# tree <pid>: the pid and its descendants.
+# shellcheck disable=SC2329 # called by the trap
+tree() {
+  local c
+  echo "$1"
+  for c in $(pgrep -P "$1" 2>/dev/null); do tree "$c"; done
+}
+replay() {
+  [ -f "$DIR/b.out" ] && cat "$DIR/b.out"
+  [ -f "$DIR/b.err" ] && cat "$DIR/b.err" >&2
+  return 0
+}
+# stopped <signal>: stop both halves, then die of the same signal, so that a
+# caller interrupted by Ctrl-C stops too instead of starting its next module.
+# A half is only this script's subshell: it is STOPped first, so it cannot start
+# its next part, and KILLed. Everything below it gets a TERM. The halves
+# come from bash's own job list: it names a half from its start, and one that
+# has ended, whose pid may now belong to a foreign process, no more.
+# Best effort like _stop_module_lane: no pgrep, no descendants.
+# shellcheck disable=SC2329 # called by the trap
+stopped() {
+  local p pids="" halves
+  trap '' TERM INT HUP
+  halves="$(jobs -rp)"
+  for p in $halves; do kill -STOP "$p" 2>/dev/null; done
+  for p in $halves; do pids="$pids $(tree "$p")"; done
+  for p in $halves; do kill -KILL "$p" 2>/dev/null; done
+  for p in $pids; do kill -TERM "$p" 2>/dev/null; done
+  wait
+  replay
+  echo "scripts/test: split run stopped by SIG$1" >&2
+  rm -rf "$DIR"
+  trap - EXIT "$1"
+  kill -s "$1" "$$"
+}
+trap 'stopped TERM' TERM
+trap 'stopped INT' INT
+trap 'stopped HUP' HUP
+
+pressure="$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)"
+if [ "$pressure" = 1 ]; then
+  echo "scripts/test: split $PKG: two halves at the same time (-run and -skip $RE)" >&2
+  first_half &
+  A=$!
+  second_half > "$DIR/b.out" 2> "$DIR/b.err" &
+  B=$!
+  wait "$A"
+  a_rc=$?
+  wait "$B"
+  b_rc=$?
+  replay
+else
+  echo "scripts/test: split $PKG: two halves one after the other (memory pressure level: ${pressure:-unknown})" >&2
+  first_half &
+  A=$!
+  wait "$A"
+  a_rc=$?
+  second_half &
+  B=$!
+  wait "$B"
+  b_rc=$?
+fi
+
+rc=0
+if [ "$a_rc" -ne 0 ] || [ "$b_rc" -ne 0 ]; then rc=1; fi
+
+if [ "$PROFILE" != "-" ]; then
+  rm -f "$PROFILE"
+  mode=""
+  for n in 1 2 3; do
+    line=""
+    { IFS= read -r line < "$DIR/$n.out"; } 2>/dev/null
+    case "$line" in
+      mode:*) ;;
+      *) die "part $n left no coverage profile" ;;
+    esac
+    [ -z "$mode" ] || [ "$mode" = "$line" ] || die "the parts' coverage modes differ"
+    mode="$line"
+  done
+  if ! { printf '%s\n' "$mode" && for n in 1 2 3; do tail -n +2 "$DIR/$n.out" || exit 1; done; } > "$DIR/joined" \
+     || ! mv "$DIR/joined" "$PROFILE"; then
+    die "could not write $PROFILE"
+  fi
+fi
+exit "$rc"

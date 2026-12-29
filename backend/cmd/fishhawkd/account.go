@@ -35,7 +35,7 @@ func runAccount(args []string, logSink io.Writer) int {
 func runAccountCreate(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd account create", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	// --provider is REQUIRED with no default: a GitLab namespace silently
 	// created as a github account would pass every local check and then be
 	// invisible to the GitLab authorization gate.
@@ -88,7 +88,7 @@ func runAccountCreate(args []string, logSink io.Writer) int {
 func runAccountList(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd account list", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	provider := fs.String("provider", "", "filter by forge discriminator (github|gitlab); empty lists all")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage

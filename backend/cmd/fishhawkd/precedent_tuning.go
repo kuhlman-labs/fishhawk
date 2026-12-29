@@ -43,7 +43,7 @@ func runPrecedentTuning(args []string, logSink io.Writer) int {
 func runPrecedentTuningWith(args []string, out, logSink io.Writer, load tuningRowLoader) int {
 	fs := flag.NewFlagSet("fishhawkd precedent-tuning", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	repo := fs.String("repo", "", "repository (owner/name) whose decision history to replay (required)")
 	minDecisions := fs.String("min-decisions", "3,5,8", "comma-separated candidate N values (fewest prior human decisions)")
 	minAgreement := fs.String("min-agreement", "0.7,0.8,0.9", "comma-separated candidate X values in (0, 1] (modal outcome's least share)")

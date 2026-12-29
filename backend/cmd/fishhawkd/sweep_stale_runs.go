@@ -41,7 +41,7 @@ func runSweepStaleRuns(args []string, logSink io.Writer) int {
 func runSweepStaleRunsWith(args []string, out, logSink io.Writer, probe stalesweep.RunnerProbe) int {
 	fs := flag.NewFlagSet("fishhawkd sweep-stale-runs", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	days := fs.Int("days", 14, "inactivity threshold in days; a run with any activity newer than this is skipped")
 	apply := fs.Bool("apply", false, "transition the listed candidates (default: dry run, writes nothing)")
 	cancelUnobserved := fs.Bool("cancel-unobserved-pr", false, "cancel runs whose PR was opened but never observed merged or closed (default: skip them)")
