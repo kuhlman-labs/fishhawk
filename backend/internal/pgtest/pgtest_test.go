@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -16,6 +19,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/testcontainers/testcontainers-go"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/postgres"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
@@ -39,6 +44,121 @@ func TestIsContainerNameConflict(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := isContainerNameConflict(tt.err); got != tt.want {
 				t.Errorf("isContainerNameConflict() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// containerIdentity applies opts to an empty request and returns what decides
+// whose container it is.
+func containerIdentity(t *testing.T, opts []testcontainers.ContainerCustomizer) string {
+	t.Helper()
+	var req testcontainers.GenericContainerRequest
+	for _, o := range opts {
+		if err := o.Customize(&req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return fmt.Sprintf("name=%q reuse=%t", req.Name, req.Reuse)
+}
+
+const (
+	sharedIdentity = `name="fishhawk-test-postgres" reuse=true`
+	ownIdentity    = `name="" reuse=false`
+)
+
+// Ryuk removes the containers of its run, so a process with Ryuk on must
+// neither create nor attach to the shared container (#6597).
+func TestContainerOptions_SharedOnlyWithoutRyuk(t *testing.T) {
+	if got := containerIdentity(t, containerOptions(true)); got != sharedIdentity {
+		t.Errorf("Ryuk off: %s, want %s", got, sharedIdentity)
+	}
+	if got := containerIdentity(t, containerOptions(false)); got != ownIdentity {
+		t.Errorf("Ryuk on: %s, want %s", got, ownIdentity)
+	}
+}
+
+// A failed start discards the process's own container, never the shared one.
+func TestRunBase_DiscardsOnlyOwnFailedStart(t *testing.T) {
+	boom := errors.New("connect to Ryuk")
+	for _, tc := range []struct {
+		name    string
+		ryukOff bool
+		err     error
+		want    string
+	}{
+		{"own, failed", false, boom, "c1"},
+		{"own, started", false, nil, ""},
+		{"shared, failed", true, boom, ""},
+		{"shared, started", true, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			discarded := ""
+			got, err := runBase(tc.ryukOff,
+				func() (string, error) { return "c1", tc.err },
+				func(c string) { discarded += c })
+			if got != "c1" || !errors.Is(err, tc.err) {
+				t.Errorf("runBase = %q, %v, want c1, %v", got, err, tc.err)
+			}
+			if discarded != tc.want {
+				t.Errorf("discarded %q, want %q", discarded, tc.want)
+			}
+		})
+	}
+	// A start that failed before it created anything.
+	discardContainer(nil)
+	discardContainer(&tcpostgres.PostgresContainer{})
+}
+
+const identityHelperEnv = "PGTEST_IDENTITY_HELPER"
+
+// TestContainerOptions_FollowsTestcontainersConfig pins the setting's sources.
+// testcontainers reads them once per process, so each case is a process of its
+// own, with an empty home directory in place of the developer's.
+func TestContainerOptions_FollowsTestcontainersConfig(t *testing.T) {
+	if os.Getenv(identityHelperEnv) != "" {
+		_, opts := baseContainer()
+		fmt.Printf("\nidentity: %s\n", containerIdentity(t, opts))
+		return
+	}
+	for _, tc := range []struct {
+		name  string
+		env   string // TESTCONTAINERS_RYUK_DISABLED, "" is unset
+		props string // ~/.testcontainers.properties, "" is absent
+		want  string
+	}{
+		{"nothing set", "", "", ownIdentity},
+		{"environment off", "true", "", sharedIdentity},
+		{"file off", "", "ryuk.disabled=true\n", sharedIdentity},
+		{"environment on beats file off", "false", "ryuk.disabled=true\n", ownIdentity},
+		{"environment off beats file on", "true", "ryuk.disabled=false\n", sharedIdentity},
+		{"invalid environment", "maybe", "", ownIdentity},
+		{"invalid environment, file off", "maybe", "ryuk.disabled=true\n", sharedIdentity},
+		{"invalid file", "", "ryuk.disabled=maybe\n", ownIdentity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			if tc.props != "" {
+				if err := os.WriteFile(filepath.Join(home, ".testcontainers.properties"), []byte(tc.props), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestContainerOptions_FollowsTestcontainersConfig$")
+			for _, kv := range os.Environ() {
+				if !strings.HasPrefix(kv, "TESTCONTAINERS_") && !strings.HasPrefix(kv, "HOME=") {
+					cmd.Env = append(cmd.Env, kv)
+				}
+			}
+			cmd.Env = append(cmd.Env, identityHelperEnv+"=1", "HOME="+home)
+			if tc.env != "" {
+				cmd.Env = append(cmd.Env, "TESTCONTAINERS_RYUK_DISABLED="+tc.env)
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("helper process: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "\nidentity: "+tc.want+"\n") {
+				t.Errorf("want %s, got:\n%s", tc.want, out)
 			}
 		})
 	}

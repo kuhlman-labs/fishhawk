@@ -66,6 +66,29 @@ func resolvePlanOut(cfg *config, logSink io.Writer) {
 	}
 }
 
+// legacyPlanLook is what lay at the legacy path before the agent ran: info is
+// nil when nothing did, and err is set when that could not be determined.
+type legacyPlanLook struct {
+	info fs.FileInfo
+	err  error
+}
+
+// lookAtLegacyPlan looks at the armed legacy path. claimLegacyPlanArtifact
+// compares the file with this look, not with a start time: Linux stamps files
+// from a coarse clock that can lag time.Now() by some milliseconds, so a plan
+// written just after a second boundary looked older than its own invocation
+// (#4362).
+func lookAtLegacyPlan(cfg config) legacyPlanLook {
+	if cfg.planOutLegacy == "" {
+		return legacyPlanLook{}
+	}
+	info, err := os.Lstat(cfg.planOutLegacy)
+	if errors.Is(err, fs.ErrNotExist) {
+		return legacyPlanLook{}
+	}
+	return legacyPlanLook{info: info, err: err}
+}
+
 // claimLegacyPlanArtifact is the BOUNDED deprecation fallback (#4067) for an
 // older backend whose prompt still names the legacy fixed path while this
 // runner reads the keyed one. It moves the legacy file onto cfg.planOut only
@@ -73,20 +96,21 @@ func resolvePlanOut(cfg *config, logSink io.Writer) {
 //
 //   - the fallback is armed (cfg.planOutLegacy set by resolvePlanOut) AND the
 //     prompt text does NOT name cfg.planOut — an up-to-date prompt names the
-//     keyed path, and then the fixed path is never read, which is what closes
-//     the cross-run contamination;
+//     keyed path, and then the file at the fixed path is never read or claimed,
+//     which is what closes the cross-run contamination;
 //   - the keyed file is positively absent (the agent did not write it);
 //   - the legacy path is a REGULAR file (a symlink or directory is refused)
-//     modified at or after invokedAt truncated to the second (1s-granularity
-//     filesystems), so a stale leftover from an earlier run is never adopted.
+//     that differs from what lookAtLegacyPlan saw there just before the agent
+//     ran. Same file, mtime and size are taken to mean a leftover from an
+//     earlier run or attempt. When that look failed, nothing is claimed.
 //
 // The claim is os.Rename, atomic within one filesystem, so two runners racing
 // for one legacy file cannot both consume it: the loser sees ENOENT and stays
 // silent. Any other rename error (EXDEV, permissions) is logged as
-// plan_artifact_legacy_unclaimable and the plan is then simply missing — the
-// existing category-B path — never a silent copy. Best-effort: it returns
+// plan_artifact_legacy_unclaimable, never a silent copy. After any refusal the
+// plan is missing, unless structured output supplies it. Best-effort: it returns
 // nothing and never fails the stage itself.
-func claimLegacyPlanArtifact(cfg config, promptText string, invokedAt time.Time, logSink io.Writer) {
+func claimLegacyPlanArtifact(cfg config, promptText string, before legacyPlanLook, logSink io.Writer) {
 	if cfg.planOutLegacy == "" || strings.Contains(promptText, cfg.planOut) {
 		return
 	}
@@ -106,9 +130,15 @@ func claimLegacyPlanArtifact(cfg config, promptText string, invokedAt time.Time,
 		logEvent(logSink, "plan_artifact_legacy_unclaimable", fields)
 		return
 	}
-	if info.ModTime().Before(invokedAt.Truncate(time.Second)) {
+	if before.err != nil {
+		fields["reason"] = "unknown_before_invocation"
+		fields["error"] = before.err.Error()
+		logEvent(logSink, "plan_artifact_legacy_unclaimable", fields)
+		return
+	}
+	if old := before.info; old != nil && os.SameFile(old, info) &&
+		info.ModTime().Equal(old.ModTime()) && info.Size() == old.Size() {
 		fields["mtime"] = info.ModTime().UTC().Format(time.RFC3339Nano)
-		fields["invoked_at"] = invokedAt.UTC().Format(time.RFC3339Nano)
 		logEvent(logSink, "plan_artifact_legacy_stale", fields)
 		return
 	}

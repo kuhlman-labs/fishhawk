@@ -39,6 +39,15 @@
 //     CREATE DATABASE ... TEMPLATE can fail with SQLSTATE 55006; a bounded
 //     retry rides it out.
 //
+// Direct go test (#6597). The shared container is only for processes whose
+// testcontainers cleaner (Ryuk) is off. With Ryuk on, which is the library's
+// default, Ryuk removes every container of the run about 10 seconds after the
+// run ends, also one that other runs have attached to by name. Such a process
+// therefore starts a container of its own, with a random name, and neither
+// creates nor attaches to the shared one (containerOptions). That is one
+// container per test binary, and Ryuk may keep them all until the whole go test
+// has ended, also with -p 1: for more than a few packages use scripts/test.
+//
 // When Docker is unreachable (isDockerUnavailable) the helpers Skip so devs
 // without Docker still pass the rest of the suite — preserving the old
 // per-package skip behavior at the shared level.
@@ -413,25 +422,75 @@ func sharedContainerBaseURL() (string, error) {
 	return sharedBase, sharedErr
 }
 
+// ryukDisabled reports whether testcontainers runs this process without its
+// cleaner. It asks the library, so the environment and
+// ~/.testcontainers.properties count exactly as they do there, and values that
+// the library ignores are ignored here. With no valid setting Ryuk is on.
+func ryukDisabled() bool {
+	return testcontainers.ReadConfig().Config.RyukDisabled
+}
+
+// containerOptions returns the options of the base container: the shared,
+// reused one with Ryuk off, one of this process's own with Ryuk on.
+func containerOptions(ryukOff bool) []testcontainers.ContainerCustomizer {
+	opts := []testcontainers.ContainerCustomizer{
+		tcpostgres.WithDatabase(baseDB),
+		tcpostgres.WithUsername(baseUser),
+		tcpostgres.WithPassword(basePass),
+		tcpostgres.BasicWaitStrategies(),
+	}
+	if ryukOff {
+		opts = append(opts, testcontainers.WithReuseByName(containerName))
+	}
+	return opts
+}
+
+// baseContainer is the one place where this process's Ryuk setting picks its
+// base container.
+func baseContainer() (ryukOff bool, opts []testcontainers.ContainerCustomizer) {
+	ryukOff = ryukDisabled()
+	return ryukOff, containerOptions(ryukOff)
+}
+
+// runBase calls run once. When the start of a container of this process's own
+// fails, it discards what run returned: testcontainers creates the container
+// before it connects to Ryuk, so after an error Ryuk may not know it. The
+// shared container is never discarded, other processes may use it.
+func runBase[T any](ryukOff bool, run func() (T, error), discard func(T)) (T, error) {
+	v, err := run()
+	if err != nil && !ryukOff {
+		discard(v)
+	}
+	return v, err
+}
+
+// discardContainer removes c, if there is one, within a deadline of its own.
+// The start error is the one to report, so an error here is dropped.
+func discardContainer(c *tcpostgres.PostgresContainer) {
+	if c == nil || c.Container == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = c.Terminate(ctx)
+}
+
 func startSharedContainer() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
 	defer cancel()
 
+	ryukOff, opts := baseContainer()
 	container, err := attachWithRetry(attachAttempts, attachRetryDelay, func() (*tcpostgres.PostgresContainer, error) {
-		return tcpostgres.Run(ctx,
-			"postgres:16.16-alpine",
-			tcpostgres.WithDatabase(baseDB),
-			tcpostgres.WithUsername(baseUser),
-			tcpostgres.WithPassword(basePass),
-			tcpostgres.BasicWaitStrategies(),
-			testcontainers.WithReuseByName(containerName),
-		)
+		return runBase(ryukOff, func() (*tcpostgres.PostgresContainer, error) {
+			return tcpostgres.Run(ctx, "postgres:16.16-alpine", opts...)
+		}, discardContainer)
 	})
 	if err != nil {
 		return "", err
 	}
-	// Intentionally NOT terminated: the container is shared across package
-	// processes (ryuk disabled) and reaped by slice 1's scripts/test teardown.
+	// Intentionally NOT terminated: the shared container serves other package
+	// processes and is reaped by slice 1's scripts/test teardown; a container
+	// of this process's own is reaped by Ryuk.
 
 	baseURL, err := container.ConnectionString(ctx, "sslmode=disable")
 	if err != nil {
