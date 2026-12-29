@@ -614,9 +614,10 @@ func TestCutoverAtomic(t *testing.T) {
 		t.Fatal("missing passive lock sample before finish")
 	}
 	terminal := receiptObsTerminal{r, a.observed}
+	status := obs.publishedStatus()
 	ev := finishReceiptObserver(obs.o, obs.binding, terminal)
-	obs.check(t, db, a, r, ev, receiptObsMatched)
-	if !ev.readback.row.Observed.Equal(terminal.inserted) || ev.releaseUpper < exit || ev.releaseUpper >= a.want.Total {
+	obs.check(t, db, a, r, ev, status)
+	if ev.released && (!ev.readback.row.Observed.Equal(terminal.inserted) || ev.releaseUpper < exit || ev.releaseUpper >= a.want.Total) {
 		t.Fatalf("insert=%v observed=%v exit=%s release=%s total=%s", terminal.inserted, ev.readback.row.Observed, exit, ev.releaseUpper, a.want.Total)
 	}
 	a.checkPublished(t, db, lower)

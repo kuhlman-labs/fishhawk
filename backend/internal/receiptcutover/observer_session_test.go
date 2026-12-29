@@ -617,6 +617,9 @@ func receiptObsInterrupted(t *testing.T) {
 }
 
 func TestObserverRedaction(t *testing.T) {
+	db := &fixture{dsn: pgtest.NewURL(t)}
+	b := receiptObsTestBinding(t, db.connect(t))
+	dsn := migrationURL(t, db)
 	var logs bytes.Buffer
 	old := log.Writer()
 	log.SetOutput(&logs)
@@ -627,7 +630,6 @@ func TestObserverRedaction(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			s := receiptObsSession{ctx: ctx, cancel: cancel, timeline: receiptObsLiveTimeline(t)}
 			var err error
-			var span receiptObsInterval
 			switch stage {
 			case "close":
 				cancel()
@@ -657,17 +659,21 @@ func TestObserverRedaction(t *testing.T) {
 					dsn = marker + "%XX"
 				}
 				var got *receiptObsSession
-				got, err = f.receiptObsOpen(ctx, time.Second, dsn, receiptObsBinding{}, s.timeline, receiptObsReject{cause: cause})
+				got, err = f.receiptObsOpen(ctx, time.Second, dsn, receiptObsBinding{}, s.timeline, &receiptObsReject{cause: cause})
 				if got != nil {
 					t.Errorf("%s returned session", stage)
 				}
 			case "verifier":
 				v := receiptObsReject{cause: cause}
-				span, err = s.receiptObsBracket(func() error { return v.VerifyService(ctx, "primary EU", sessionIdentity{}) })
+				var got *receiptObsSession
+				got, err = (receiptObsFactory{}).receiptObsOpen(ctx, timescale.D(12*time.Second), dsn, b, s.timeline, &v)
+				if got != nil || v.calls != 1 {
+					t.Errorf("verifier calls=%d returned session=%t", v.calls, got != nil)
+				}
 			}
 			cancel()
-			if err == nil || err.Error() != "receipt observer unavailable" || errors.Unwrap(err) != nil || errors.Is(err, cause) || span != (receiptObsInterval{}) ||
-				strings.Contains(fmt.Sprintf("%+v %#v %v %s", err, err, span, &logs), marker) {
+			if err == nil || err.Error() != "receipt observer unavailable" || errors.Unwrap(err) != nil || errors.Is(err, cause) ||
+				strings.Contains(fmt.Sprintf("%+v %#v %s", err, err, &logs), marker) {
 				t.Errorf("%s leaked cause=%t diagnostic=%v", stage, errors.Is(err, cause), err)
 			}
 		}
@@ -677,9 +683,11 @@ func TestObserverRedaction(t *testing.T) {
 type receiptObsReject struct {
 	ownerVerifier
 	cause error
+	calls int
 }
 
-func (v receiptObsReject) VerifyService(context.Context, string, sessionIdentity) error {
+func (v *receiptObsReject) VerifyService(context.Context, string, sessionIdentity) error {
+	v.calls++
 	return v.cause
 }
 

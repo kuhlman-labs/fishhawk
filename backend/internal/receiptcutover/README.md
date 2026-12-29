@@ -131,15 +131,20 @@ the session migration key, even when activity is absent.
   checks must find the same granted `ShareRowExclusiveLock` on
   `public.runs`, backend, relation OID, virtual transaction and top-level
   XID with its exclusive grant. This depends on one top-level transaction
-  without savepoint rollback. A break ends continuity.
+  without savepoint rollback. Samples before acquisition do not start
+  the interval. Once a grant is seen, loss or change ends continuity
+  permanently but preserves the first grant's PID, start and XID.
 - **Release upper bound.** After a terminal result require owner absence
   on both sides of an empty inventory. Exit during a check, a live owner
   or remaining locks mean pending. Only pending permits another check on
   the same connection and timeline. Read the unfiltered singleton from
   `ONLY public.receipt_cutover_observation`, matching the attempt and
-  backend plus the insert instant and installation XID when witnessed.
-  Recheck full clearance and timestamp after the final reply drains.
-  Missing, mismatched or unavailable data yields no release bound.
+  backend and the insert instant if supplied. A release requires a
+  witnessed grant whose pinned XID equals the row's `xmin`. If the
+  cutover ends before the first look, an otherwise fitting row is
+  `unwitnessed` and supplies no release evidence. Recheck full clearance
+  and timestamp after the final reply drains. Missing, mismatched or
+  unavailable data also yields no release bound.
 
 Both bounds use elapsed time from the same unmodified owner start. Charge
 the larger of wall and monotonic deltas plus both endpoint errors for
@@ -153,8 +158,9 @@ Only the authority can judge timeliness or reconcile the attempt.
 | --- | --- | --- | --- |
 | Confirmed rollback | aborted | missing | withheld even if a row matches |
 | Failed send or watchdog during INSERT | unknown | missing | absent |
-| Lost COMMIT reply | unknown | matched | measured |
-| Acknowledged or latched COMMIT | committed | matched | measured, possibly late |
+| Lost reply, grant sampled before COMMIT | unknown | matched | measured |
+| Acknowledged COMMIT, observer opened after exit | committed | unwitnessed | absent |
+| Latched COMMIT, grant sampled twice | committed | matched | measured late |
 
 A refusal produces no evidence about another invocation. No measurement
 changes the outcome, retries the operation or authorizes admission.
@@ -274,7 +280,9 @@ FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -run '^T
 At scales 1 and 5 the tests assume 1 ms per endpoint and a maximum
 charged gap of 4 and 20 s respectively. The observer has 12 or 60 s
 independently. These are test assumptions only. Check the first and largest
-gaps and the actual fuse times. The normal upper must precede its total.
+gaps and the actual fuse times. The atomic sample can race
+COMMIT. Check for a release before total if it witnessed the grant,
+or `unwitnessed` with no release otherwise.
 For the latch require first upper < total (3 or 15 s) ≤ confirming lower
 ≤ release upper, pending while the migration key survives, then a matching
 row and XID. Log the interval count and accumulated positive monotonic
@@ -316,6 +324,7 @@ FISHHAWK_TEST_TIME_SCALE=5 scripts/test single -count=1 -v -timeout 20m -covermo
 | Date and profile | Base → candidate | New tests | Extended test growth | Added |
 | --- | --- | ---: | ---: | ---: |
 | 2026-12-28 Docker bootstrap, tip 141 | `71db0057` → `4f5cc561` + slice 3 (Go digest `6944e8774b9b`) | 1.85 s | 2.55 s | **+4.40 s** |
+| 2026-12-29 Docker bootstrap, tip 141 | `71db0057` → review fix (Go digest `55889d332e99`) | 2.03 s | 2.00 s | **+4.03 s** |
 
 The digest is the SHA-256 prefix of the concatenated package Go files
 in filename order. Both runs used the same host and `GOFLAGS=-trimpath`.

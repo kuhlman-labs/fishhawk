@@ -93,9 +93,13 @@ func sampleReceiptObserver(o *receiptObserver) error {
 
 func (o *receiptObserver) receiptObsRecord(c receiptObsCheck) {
 	switch {
-	case o.broken || c.grant == (receiptObsGrant{}):
-		o.broken = true
+	case o.broken:
+		return
 	case o.held.grant == (receiptObsGrant{}):
+		// Acquisition may still be in progress. Pin only the first grant.
+		if c.grant == (receiptObsGrant{}) {
+			return
+		}
 		o.held = receiptObsHeldEvidence{grant: c.grant, firstUpper: c.interval.after.upper}
 	case o.held.grant.receiptObsContinuous(c.grant):
 		o.held.confirmingLower = c.interval.before.lower

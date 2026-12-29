@@ -22,6 +22,7 @@ const (
 	receiptObsUnavailable receiptObsStatus = "unavailable"
 	receiptObsMissing     receiptObsStatus = "missing"
 	receiptObsMismatch    receiptObsStatus = "mismatch"
+	receiptObsUnwitnessed receiptObsStatus = "unwitnessed"
 	receiptObsMatched     receiptObsStatus = "matched"
 )
 
@@ -78,7 +79,13 @@ func (s *receiptObsSession) receiptObsReadback(b receiptObsBinding, inserted tim
 	want := observationRow{Singleton: true, Service: b.Attempt.Service, Version: b.Attempt.Release.Migration,
 		ID: b.Attempt.ObservationID, PID: b.owner.PID, Start: b.owner.BackendStart.UTC()}
 	if count != 1 || row != want || !receiptObsFinite(start) || !receiptObsFinite(observed) ||
-		(!inserted.IsZero() && !observed.Time.Equal(inserted)) || (xid != "" && xmin != xid) {
+		(!inserted.IsZero() && !observed.Time.Equal(inserted)) {
+		return receiptObsReadback{status: receiptObsMismatch}
+	}
+	if xid == "" {
+		return receiptObsReadback{status: receiptObsUnwitnessed}
+	}
+	if xmin != xid {
 		return receiptObsReadback{status: receiptObsMismatch}
 	}
 	row.Observed = observed.Time

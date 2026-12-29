@@ -97,6 +97,16 @@ func (q *receiptObsScript) sample(t *testing.T) {
 	}
 }
 
+// Start the finish trace after a real scripted grant. Keep elapsed time
+// and stamp sequence continuous across the sample and finish.
+func (q *receiptObsScript) witness(t *testing.T) {
+	t.Helper()
+	q.live, q.locked = true, true
+	q.sample(t)
+	q.live, q.locked = false, false
+	q.calls = nil
+}
+
 func (q *receiptObsScript) finish() receiptObsEvidence {
 	return finishReceiptObserver(q.o, q.b, q.terminal)
 }
@@ -118,6 +128,7 @@ func (q *receiptObsScript) requireStopped(t *testing.T) {
 func TestObserverEvidence(t *testing.T) {
 	t.Run("setup", receiptObsSetupTest)
 	t.Run("read-order", receiptObsOrderTest)
+	t.Run("first-grant", receiptObsFirstGrantTest)
 	t.Run("continuity", receiptObsContinuityTest)
 	t.Run("terminal", receiptObsTerminalTest)
 	t.Run("pending-then-clear", receiptObsPendingTest)
@@ -208,15 +219,49 @@ func receiptObsOrderTest(t *testing.T) {
 	}
 	for n := 1; n <= 10; n++ {
 		q := receiptObsNewScript(t)
+		q.witness(t)
 		q.onRead = func(i int, r *receiptObsRows) {
 			if i == n {
 				r.drain = func() { q.now += q.b.Attempt.Total + 2 }
 			}
 		}
 		ev := q.finish()
-		if !ev.released || ev.releaseUpper != q.b.Attempt.Total+30 {
+		if !ev.released || ev.releaseUpper != q.b.Attempt.Total+42 {
 			t.Fatalf("pause on read %d: released=%t upper=%s", n, ev.released, ev.releaseUpper)
 		}
+	}
+}
+
+func receiptObsFirstGrantTest(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		locks          []bool
+		xmin           string
+		status         receiptObsStatus
+		held, released bool
+	}{
+		{"before-acquisition", []bool{false, true, true}, "71", receiptObsMatched, true, true},
+		{"before-other-xmin", []bool{false, true}, "72", receiptObsMismatch, false, false},
+		{"never-granted", []bool{false}, "71", receiptObsUnwitnessed, false, false},
+		{"lost-other-xmin", []bool{true, false}, "72", receiptObsMismatch, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := receiptObsNewScript(t)
+			q.live = true
+			for _, locked := range tc.locks {
+				q.locked = locked
+				q.sample(t)
+			}
+			q.live, q.locked = false, false
+			q.heap.data[0][7] = tc.xmin
+			ev := q.finish()
+			if ev.held.confirmed != tc.held || ev.readback.status != tc.status || ev.released != tc.released ||
+				(ev.releaseUpper > 0) != tc.released || (tc.status == receiptObsUnwitnessed && ev.held != (receiptObsHeldEvidence{})) ||
+				(tc.held && (ev.held.firstUpper != 24 || ev.held.confirmingLower != 27)) {
+				t.Fatalf("held=%t first=%s lower=%s xid=%q status=%s released=%t upper=%s (check receiptcutover/README.md and postgres/docs/0139-receipt-cutover-observation.md)",
+					ev.held.confirmed, ev.held.firstUpper, ev.held.confirmingLower, ev.held.grant.xid, ev.readback.status, ev.released, ev.releaseUpper)
+			}
+		})
 	}
 }
 
@@ -340,6 +385,10 @@ func receiptObsPendingTest(t *testing.T) {
 	for _, name := range []string{"live", "residual", "grant", "departed", "changed-result", "changed-instant", "canceled"} {
 		t.Run(name, func(t *testing.T) {
 			q := receiptObsNewScript(t)
+			if name != "grant" {
+				q.witness(t)
+			}
+			stamps := q.sequence
 			q.live, q.locked = name != "residual", name == "residual" || name == "grant"
 			if name == "departed" {
 				q.onRead = func(n int, _ *receiptObsRows) {
@@ -350,7 +399,7 @@ func receiptObsPendingTest(t *testing.T) {
 			}
 			session, timeline := q.o.session, q.o.session.timeline
 			ev := q.finish()
-			if !ev.pending || ev.released || ev.releaseUpper != 0 || len(q.calls) != 4 || q.sequence != 8 || ev.readback.status != receiptObsUnavailable {
+			if !ev.pending || ev.released || ev.releaseUpper != 0 || len(q.calls) != 4 || q.sequence != stamps+8 || ev.readback.status != receiptObsUnavailable {
 				t.Fatalf("pending=%t released=%t reads=%d stamps=%d", ev.pending, ev.released, len(q.calls), q.sequence)
 			}
 			if err := sampleReceiptObserver(q.o); err == nil || len(q.calls) != 4 {
@@ -382,7 +431,7 @@ func receiptObsPendingTest(t *testing.T) {
 					t.Fatalf("forgot pending grant: release=%t status=%s", ev.released, ev.readback.status)
 				}
 			default:
-				if ev.pending || !ev.released || ev.releaseUpper != q.b.Attempt.Total+42 || len(q.calls) != 14 || q.sequence != 28 || q.o.session != session || q.o.session.timeline != timeline {
+				if ev.pending || !ev.released || ev.releaseUpper != q.b.Attempt.Total+54 || len(q.calls) != 14 || q.sequence != stamps+28 || q.o.session != session || q.o.session.timeline != timeline {
 					t.Fatalf("continued: pending=%t release=%t upper=%s reads=%d stamps=%d sameSession=%t sameTimeline=%t", ev.pending, ev.released, ev.releaseUpper, len(q.calls), q.sequence, q.o.session == session, q.o.session.timeline == timeline)
 				}
 			}
@@ -423,6 +472,7 @@ func receiptObsClearanceTest(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := receiptObsNewScript(t)
+			q.witness(t)
 			q.onRead = func(n int, r *receiptObsRows) {
 				at := tc.read
 				if tc.name == "last-lock" || tc.name == "last-live" {
@@ -457,6 +507,8 @@ func receiptObsOutcomesTest(t *testing.T) {
 	} {
 		t.Run(string(tc.outcome)+"-"+string(tc.status), func(t *testing.T) {
 			q := receiptObsNewScript(t)
+			q.witness(t)
+			held := q.o.held
 			q.terminal.result.Outcome = tc.outcome
 			check := []string{receiptObsInventorySQL, receiptObsActivitySQL, receiptObsLocksSQL, receiptObsActivitySQL}
 			want := slices.Concat(check, []string{receiptObsVisibilitySQL, receiptObsObservationSQL}, check)
@@ -472,7 +524,7 @@ func receiptObsOutcomesTest(t *testing.T) {
 			original := q.terminal
 			ev := q.finish()
 			if ev.pending || ev.released != tc.release || (!tc.release && ev.releaseUpper != 0) || ev.readback.status != tc.status ||
-				q.terminal != original || ev.binding != q.b || ev.held != (receiptObsHeldEvidence{}) || !slices.Equal(q.calls, want) {
+				q.terminal != original || ev.binding != q.b || ev.held != held || !slices.Equal(q.calls, want) {
 				t.Fatalf("pending=%t release=%t upper=%s row=%s reads=%d first=%s", ev.pending, ev.released, ev.releaseUpper, ev.readback.status, len(q.calls), ev.held.firstUpper)
 			}
 			q.requireStopped(t)

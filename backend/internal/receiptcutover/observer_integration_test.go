@@ -131,6 +131,14 @@ func receiptObsExit(t *testing.T, reader *pgx.Conn, pid uint32, started time.Tim
 	return time.Since(started)
 }
 
+// A passive sample can lose the race with COMMIT.
+func (trial *receiptObsTrial) publishedStatus() receiptObsStatus {
+	if trial.o.held.grant.xid == "" {
+		return receiptObsUnwitnessed
+	}
+	return receiptObsMatched
+}
+
 // Inspect driver state only after join. Pin the binding to the external
 // ledger and the original result independently of the observer's inputs.
 func (trial *receiptObsTrial) check(t *testing.T, db *fixture, a *driverTrial, r result, ev receiptObsEvidence, want receiptObsStatus) {
@@ -297,7 +305,7 @@ func TestObserverIndependence(t *testing.T) {
 				if err := p.call.join(t); err != nil {
 					t.Fatal(err)
 				}
-				want = receiptObsMatched
+				want = obs.publishedStatus()
 			}
 			a.checkExit(t, db, r, true, 1, 0)
 			last := a.deadlines[len(a.deadlines)-1]

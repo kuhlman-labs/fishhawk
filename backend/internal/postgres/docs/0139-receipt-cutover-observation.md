@@ -304,14 +304,19 @@ statement, including both PID-only activity reads around one complete
 lock inventory. A shared transaction can cache activity. Require the same
 owner, database, `public.runs` OID, granted SHARE ROW EXCLUSIVE mode,
 virtual transaction, top-level XID and transaction grant across samples.
-This relies on one transaction without savepoint rollback. The first
-upper includes its reply. The confirming lower precedes the activity read.
+This relies on one transaction without savepoint rollback. Ignore empty
+samples before acquisition. The first grant pins the PID, backend start
+and XID even if a later loss or change ends continuity. The first upper
+includes its reply. The confirming lower precedes the activity read.
 
 After a terminal result require owner exit and zero locks for that PID,
 including the session migration key. A live owner, exit between reads
 or a remaining lock means pending. Only then may the observer repeat a
 check on the same session. After clearance match the sole unfiltered
-committed row, including the inserted instant and `xmin` when witnessed.
+committed row, including the inserted instant if supplied. Release requires
+a witnessed grant and a row `xmin` equal to its pinned XID. If the cutover
+ends before the observer's first look, an otherwise fitting row is
+`unwitnessed` and supplies no release evidence.
 Repeat full clearance before ending the release upper bound. Include all
 setup, wait and read intervals from the original pre-dial start. Charge
 the larger wall or monotonic delta plus both errors for each upper step.
@@ -324,8 +329,9 @@ separate. Only the deployment authority decides whether the bounds suffice.
 | Refusal | refused, no read | none |
 | Confirmed rollback | aborted, missing | withheld even for a match |
 | Failed send or stalled INSERT at total expiry | unknown, missing | none |
-| Lost reply after server commit | unknown, matched | measured |
-| Acknowledged COMMIT | committed, matched | measured even if late |
+| Lost reply, grant sampled before COMMIT | unknown, matched | measured |
+| Acknowledged COMMIT, observer opened after exit | committed, unwitnessed | none |
+| Latched COMMIT, grant sampled twice | committed, matched | measured late |
 
 Missing, mismatched or unavailable data never supplies a release bound.
 An observer cannot change the driver result or authorize another submission.

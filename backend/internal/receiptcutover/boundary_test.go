@@ -49,15 +49,34 @@ func (s cutoverScan) checkInventory() error {
 // Match identifiers, including captures and method expressions. Exempt
 // only the actual declaration node, never its signature or body.
 func (s cutoverScan) checkObserver(name string, file *ast.File) error {
+	allowed := path.Dir(name) == cutoverDir && slices.Contains(observerFiles(), path.Base(name))
 	definitions := make(map[*ast.Ident]bool)
-	if name == cutoverDir+"/observer.go" {
+	if allowed {
 		for _, decl := range file.Decls {
-			if f, ok := decl.(*ast.FuncDecl); ok && f.Recv == nil {
-				definitions[f.Name] = true
+			var names []*ast.Ident
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				names = append(names, d.Name)
+				if name == cutoverDir+"/observer.go" && d.Recv == nil {
+					definitions[d.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch v := spec.(type) {
+					case *ast.TypeSpec:
+						names = append(names, v.Name)
+					case *ast.ValueSpec:
+						names = append(names, v.Names...)
+					}
+				}
+			}
+			for _, id := range names {
+				if _, entry := s.entries[id.Name]; !entry && !strings.HasPrefix(id.Name, "receiptObs") {
+					return fmt.Errorf("unprefixed observer declaration %s", id)
+				}
 			}
 		}
 	}
-	allowed := path.Dir(name) == cutoverDir && slices.Contains(observerFiles(), path.Base(name))
 	for node := range ast.Preorder(file) {
 		id, ok := node.(*ast.Ident)
 		if !ok {
@@ -260,6 +279,15 @@ func testObserverBoundary(t *testing.T) {
 			reject(t, "observer.go", "func (x T) "+name+"() {}", want)
 			reject(t, "observer_time.go", def, want)
 		})
+	}
+	for _, src := range []string{
+		"func wrapper() { receiptObsHelper() }",
+		"func (o *receiptObserver) wrapper() { o.receiptObsCheck() }",
+		"type wrapper = receiptObserver",
+		"var receiptObsOK, wrapper int",
+		"const wrapper = 1",
+	} {
+		reject(t, "observer.go", src, "unprefixed observer declaration wrapper")
 	}
 	for _, src := range []string{"func receiptObsHelper() {}", "func f(){ _ = x.receiptObsHelper }"} {
 		reject(t, "driver.go", src, "observer helper outside observer files")

@@ -62,8 +62,9 @@ func receiptObsCommitted(t *testing.T) {
 		t.Fatalf("dials=%d proofs=%d bound=%t stamps=%d", probe.dials.Load(), proof.calls, o.binding == b, o.session.timeline.last.sequence)
 	}
 	ev := finishReceiptObserver(o, b, receiptObsTerminal{r, inserted})
-	want := observationRow{true, a.want.Service, a.want.Release.Migration, a.want.ObservationID, inserted, a.id.PID, a.id.BackendStart.UTC()}
-	if !ev.released || ev.binding != b || ev.readback != (receiptObsReadback{receiptObsMatched, want, xmin}) {
+	// This observer opened after the owner exited. Even the exact insert
+	// instant cannot substitute for a witnessed grant.
+	if ev.released || ev.binding != b || ev.readback != (receiptObsReadback{status: receiptObsUnwitnessed}) {
 		t.Fatalf("committed readback=%+v release=%t bound=%t", ev.readback, ev.released, ev.binding == b)
 	}
 	check := []string{receiptObsInventorySQL, receiptObsActivitySQL, receiptObsLocksSQL, receiptObsActivitySQL}
@@ -141,7 +142,7 @@ func receiptObsDecoder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			q := receiptObsNewScript(t)
 			tc.change(q)
-			got := q.o.session.receiptObsReadback(q.b, time.Time{}, "")
+			got := q.o.session.receiptObsReadback(q.b, time.Time{}, q.xid)
 			if got.status != tc.want || !slices.Equal(q.calls, []string{receiptObsVisibilitySQL, receiptObsObservationSQL}[:tc.reads]) ||
 				(got.status != receiptObsMatched && got != (receiptObsReadback{status: tc.want})) {
 				t.Fatalf("status=%s reads=%d row=%+v", got.status, len(q.calls), got.row)
@@ -179,7 +180,7 @@ func receiptObsDecoder(t *testing.T) {
 		xid      string
 		want     receiptObsStatus
 	}{
-		{"both", instant, "71", receiptObsMatched}, {"instant", instant, "", receiptObsMatched},
+		{"both", instant, "71", receiptObsMatched}, {"instant", instant, "", receiptObsUnwitnessed},
 		{"xid", time.Time{}, "71", receiptObsMatched}, {"other-xid", instant, "72", receiptObsMismatch},
 		{"other-instant", instant.Add(time.Microsecond), "71", receiptObsMismatch},
 	} {
