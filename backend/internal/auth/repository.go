@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
 // GitHubProfile is the slice of a GitHub user we persist on
@@ -14,6 +16,9 @@ type GitHubProfile struct {
 	Login string
 	Name  string
 	Email *string
+
+	// Only a paired callback exchange and profile read can supply this.
+	observation identity.ForgeUser
 }
 
 // Repository persists the user + session state. v0 has a single

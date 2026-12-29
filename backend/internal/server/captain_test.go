@@ -211,13 +211,16 @@ func TestCaptain_RequestValidation(t *testing.T) {
 	s := New(Config{Addr: "127.0.0.1:0", CaptainStore: captain.NewStore(nil)})
 	human := &Identity{Subject: "github:alice"}
 	readOnly := &Identity{Subject: "github:alice", TokenID: "t", Scopes: []string{scopeCaptainRead}}
+	const forged = `,"verified_forge_identity":{"provider":"github","host":"github.com","user_id":"71"}`
 	cases := []struct {
 		name, method, target, body string
 		id                         *Identity
 		wantStatus                 int
 		wantCode                   string
 	}{
-		{"anonymous verb", http.MethodPost, "/v0/captain/claim", `{"repo":"a/b"}`, nil, 401, "authentication_required"},
+		{"anonymous verb", http.MethodPost, "/v0/captain/claim", `{"repo":"a/b"` + forged + `}`, nil, 401, "authentication_required"},
+		{"anonymous offer", http.MethodPost, "/v0/captain/offer", `{"repo":"a/b","successor":"github:bob"` + forged + `}`, nil, 401, "authentication_required"},
+		{"anonymous accept", http.MethodPost, "/v0/captain/accept", `{"repo":"a/b"` + forged + `}`, nil, 401, "authentication_required"},
 		{"anonymous read", http.MethodGet, "/v0/captain?repo=a/b", "", nil, 401, "authentication_required"},
 		{"verb without write:approvals", http.MethodPost, "/v0/captain/claim", `{"repo":"a/b"}`, readOnly, 403, "insufficient_scope"},
 		{"read missing repo", http.MethodGet, "/v0/captain", "", human, 400, "validation_failed"},
@@ -227,11 +230,38 @@ func TestCaptain_RequestValidation(t *testing.T) {
 		{"successor on claim", http.MethodPost, "/v0/captain/claim", `{"repo":"a/b","successor":"github:bob"}`, human, 400, "validation_failed"},
 		{"successor on accept", http.MethodPost, "/v0/captain/accept", `{"repo":"a/b","successor":"github:bob"}`, human, 400, "validation_failed"},
 	}
+	for _, verb := range []string{"claim", "offer", "accept"} {
+		for key, value := range map[string]string{
+			"verified_forge_identity": `{"provider":"github","host":"github.com","user_id":"71"}`,
+			"seat_precommit_at":       `"2026-12-01T00:00:00Z"`,
+		} {
+			t.Run(verb+"/"+key, func(t *testing.T) {
+				body := `{"repo":"a/b",`
+				if verb == "offer" {
+					body += `"successor":"github:bob",`
+				}
+				body += fmt.Sprintf(`%q:%s}`, key, value)
+				w := serveCaptain(t, s, http.MethodPost, "/v0/captain/"+verb, body, human)
+				if w.Code != 400 || captainErrCode(t, w) != "validation_failed" {
+					t.Fatalf("forged %s: %d %s", key, w.Code, w.Body)
+				}
+			})
+		}
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w := serveCaptain(t, s, tc.method, tc.target, tc.body, tc.id)
 			if w.Code != tc.wantStatus || captainErrCode(t, w) != tc.wantCode {
 				t.Errorf("= %d %s, want %d %s", w.Code, w.Body.String(), tc.wantStatus, tc.wantCode)
+			}
+			var response map[string]json.RawMessage
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"event", "history", "history_total"} {
+				if _, present := response[key]; present {
+					t.Errorf("refusal exposed %s: %s", key, w.Body)
+				}
 			}
 		})
 	}

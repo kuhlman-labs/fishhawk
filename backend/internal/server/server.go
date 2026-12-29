@@ -1544,10 +1544,11 @@ type Server struct {
 	// defaultMergeCandidateTransferInputs.
 	transferInputs mergeCandidateTransferInputsFunc
 	// bgMergeQueuePump tracks the periodic merge-candidate queue pump loop
-	// (RunMergeCandidateQueuePump, #4303). Shutdown drains it alongside
-	// bgRefinementFiling, bounded by the shutdown context, so an admission
-	// the loop claimed before SIGTERM finishes inside the drain window rather
-	// than being cut at process exit.
+	// (StartMergeCandidateQueuePump, #4303), the yield re-probe loop
+	// (StartMergeQueueYieldReprobe) and their detached admissions and probes.
+	// Shutdown drains it alongside bgRefinementFiling, bounded by the shutdown
+	// context, so an admission the loop claimed before SIGTERM finishes inside
+	// the drain window rather than being cut at process exit.
 	bgMergeQueuePump sync.WaitGroup
 	// mergeWindows is the ADR-156 operator merge-window capability New()
 	// resolves once (resolveMergeWindowCapability, X8b); nil for a queue

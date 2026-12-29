@@ -4555,13 +4555,13 @@ func runServe(args []string, logSink io.Writer) int {
 	// entry whose run went terminal and re-claims a stale admission, so a base
 	// stalled by a path no event hook releases recovers within one tick.
 	if cfg.MergeQueue != nil {
-		go srv.RunMergeCandidateQueuePump(ctx, server.MergeCandidateQueuePumpInterval)
+		srv.StartMergeCandidateQueuePump(ctx, server.MergeCandidateQueuePumpInterval)
 		logger.Info("merge-candidate queue pump started",
 			slog.Duration("interval", server.MergeCandidateQueuePumpInterval))
 		// ADR-112 R3/R5 (#4632): the yield re-probe, a sibling ticker at the
 		// pump interval: it surfaces a yield once per episode and re-probes
 		// at most one due yielded entry per base per tick.
-		go srv.RunMergeQueueYieldReprobe(ctx, server.MergeCandidateQueuePumpInterval)
+		srv.StartMergeQueueYieldReprobe(ctx, server.MergeCandidateQueuePumpInterval)
 		logger.Info("merge-queue yield re-probe started",
 			slog.Duration("interval", server.MergeCandidateQueuePumpInterval),
 			slog.Duration("approval_wait", approvalWait), slog.Duration("gate_wait", gateWait))

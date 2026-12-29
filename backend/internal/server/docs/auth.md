@@ -2026,6 +2026,30 @@ dedup JOIN key, so on a deployment that already had GitLab sign-in live a
 user's pre-change `github:` vote and post-change `gitlab:` vote occupy two
 approver slots.
 
+### Captain event identity
+
+After cookie authentication, `bearerAuth` carries the parsed, nonzero workspace
+UUID and a value copy of `Session.VerifiedForgeUser` on the request identity.
+A missing, deleted, malformed or zero account yields no observation. Neither
+a provider prefix nor a later sign-in fills a legacy session's missing data.
+Cookie precedence, roles, CSRF and scopes are unchanged. Static, device and
+OAuth AS bearer credentials never supply this observation. The separate
+`adr:ratify` binding grants no Captain write scope.
+
+The [Captain handler](crew.md) passes the observation to the same partition.
+POST `event.payload` and GET `history[].payload` can show two response-only
+fields. A claim, offer or acceptance can record `verified_forge_identity` for
+the claimant, incumbent or accepting successor respectively. The object holds
+`provider` (`github` or `gitlab`), canonical `host` with any explicit port, and
+`user_id` as a positive int64 in canonical decimal string form. The profile
+read precedes session creation and the event follows authentication, so the
+observation can be slightly older than seven days.
+
+All five actions record `seat_precommit_at` in canonical UTC RFC3339Nano.
+Withdrawal and relinquishment carry timing only. Older entries may lack both
+fields. Commit visibility requires independent evidence. Neither field changes
+authorization.
+
 ## Membership-gate denial page (`accessdenied.go`, E44.31 / [#2467](https://github.com/kuhlman-labs/fishhawk/issues/2467))
 
 `handleForgeCallback` denies a sign-in on two named branches and 302s the

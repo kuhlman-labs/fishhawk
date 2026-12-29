@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
@@ -112,19 +113,25 @@ func TestFetch_RefusesOversizeBody(t *testing.T) {
 	}
 }
 
+// docWedge is how long newWedgedDocServer holds its document back. It is a
+// liveness bound, not a measurement: a correct Fetch gives up long before it on
+// any host, and one that never gives up gets the document, so its test fails
+// instead of hanging.
+const docWedge = 10 * time.Second
+
 // newWedgedDocServer starts a TLS doc server whose handler serves a valid
-// self-referential document only after wedge. When the client gives up first, the
+// self-referential document only after docWedge. When the client gives up first, the
 // handler aborts the connection with http.ErrAbortHandler instead of returning.
 // Returning normally makes net/http send an implicit empty 200 with no
 // Content-Type, and on a loaded runner that response can race the client's
 // cancellation back into Fetch (the 2026-11-15 "non-JSON content type" failure in
 // #4578). An aborted connection can never produce a parseable response.
-func newWedgedDocServer(t *testing.T, wedge time.Duration) *httptest.Server {
+func newWedgedDocServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	var clientID string
 	srv := newDocServer(t, func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case <-time.After(wedge):
+		case <-time.After(timescale.D(docWedge)):
 			writeJSON(w, http.StatusOK, validDocJSON(clientID))
 		case <-r.Context().Done():
 			panic(http.ErrAbortHandler)
@@ -142,20 +149,18 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { r
 
 func TestFetch_RefusesOnTimeout(t *testing.T) {
 	t.Parallel()
-	handlerWedge := timescale.D(400 * time.Millisecond)
-	srv := newWedgedDocServer(t, handlerWedge)
+	srv := newWedgedDocServer(t)
 	f := &Fetcher{HTTPClient: srv.Client(), Timeout: timescale.D(80 * time.Millisecond)}
-	start := time.Now()
 	_, err := f.Fetch(context.Background(), srv.URL)
-	elapsed := time.Since(start)
+	// Pin the timeout behavior, not merely "some error": the failure must carry
+	// ErrFetchTimeout. Without the Fetcher applying its own Timeout the handler
+	// responds after docWedge with a valid document and Fetch succeeds; a
+	// non-timeout error would also slip past a bare err != nil check. How long
+	// Fetch took is not checked here, because a loaded host can delay a correct one
+	// (#6612); TestFetch_EndsAtItsTimeout pins that on a fake clock.
 	if err == nil {
 		t.Fatalf("Fetch = nil, want timeout error")
 	}
-	// Pin the timeout behavior, not merely "some error": the failure must carry
-	// ErrFetchTimeout, and it must return well before the handler would have
-	// completed. Without the Fetcher applying its own Timeout the handler responds
-	// after handlerWedge with a valid document and Fetch succeeds; a non-timeout
-	// error would also slip past a bare err != nil check.
 	if !errors.Is(err, ErrFetchTimeout) {
 		t.Fatalf("Fetch error = %v, want it to carry ErrFetchTimeout", err)
 	}
@@ -163,8 +168,40 @@ func TestFetch_RefusesOnTimeout(t *testing.T) {
 		t.Fatalf("Fetch error = %v, want it to wrap context.DeadlineExceeded", err)
 	}
 	assertCode(t, err, ErrCodeInvalidClient)
-	if elapsed >= handlerWedge {
-		t.Fatalf("Fetch took %v, want it to return before the handler wedge %v (its Timeout must fire first); err=%v", elapsed, handlerWedge, err)
+}
+
+func TestFetch_EndsAtItsTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		configured, end time.Duration
+	}{
+		{"configured", 80 * time.Millisecond, 80 * time.Millisecond},
+		{"default", 0, defaultFetchTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// The bubble's clock moves only when every goroutine in it waits, so the
+			// comparison is exact on any host and needs no timescale.
+			synctest.Test(t, func(t *testing.T) {
+				transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					select {
+					case <-req.Context().Done():
+					case <-time.After(time.Hour): // a Fetcher with no Timeout fails, not hangs
+					}
+					return nil, errors.New("transport: request canceled")
+				})
+				f := &Fetcher{HTTPClient: &http.Client{Transport: transport}, Timeout: tc.configured}
+				start := time.Now()
+				_, err := f.Fetch(context.Background(), "https://client.example/id")
+				if elapsed := time.Since(start); elapsed != tc.end {
+					t.Fatalf("Fetch ended after %v, want exactly %v; err=%v", elapsed, tc.end, err)
+				}
+				if !errors.Is(err, ErrFetchTimeout) {
+					t.Fatalf("Fetch error = %v, want it to carry ErrFetchTimeout", err)
+				}
+			})
+		})
 	}
 }
 
@@ -197,7 +234,7 @@ func TestFetch_TimeoutSentinelIndependentOfTransportError(t *testing.T) {
 
 func TestFetch_CallerDeadlineIsNotFetchTimeout(t *testing.T) {
 	t.Parallel()
-	srv := newWedgedDocServer(t, timescale.D(400*time.Millisecond))
+	srv := newWedgedDocServer(t)
 	f := &Fetcher{HTTPClient: srv.Client(), Timeout: timescale.D(5 * time.Second)}
 	ctx, cancel := context.WithTimeout(context.Background(), timescale.D(80*time.Millisecond))
 	defer cancel()

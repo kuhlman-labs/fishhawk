@@ -1,0 +1,14 @@
+id: scenario:issue-6028/semantic-problems-admit
+statement: fishhawk validate exits 0 for structurally valid declarations with empty checks, missing or false attestations, an unmatched patch_coverage_check, a job in two categories, a filtered job with no paths, or malformed or negated disqualifying glob strings.
+verify_hint: CLI exit status and OK line decide each case. Vary one member at a time on the same accepted v2 file, quoting the glob strings. No eligibility diagnostic is required from this command.
+steps: 'Posture B, designated candidate /tmp/fishhawk-acceptance-tree-78ca40d9-393d-41cb-ab16-75737f1829d9-56d25488-643e-4681-af12-b31372ac4044 at 40a048c5c. Export GOPROXY=off GOFLAGS=-buildvcs=false. From cli run go build -o "$TMPDIR/fishhawk" ./cmd/fishhawk. Use this binary. Make separate temporary copies of docs/spec/examples/workflow-v2-antigravity-executor.yaml. Run fishhawk validate FILE on each and capture both streams and status. Append forge_checks: {"mode":"shadow","checks":[{"name":"unit","app":"github-actions","workflow":".github/workflows/test.yml"}],"patch_coverage_check":"unit","outside_verify":["publish"],"path_filtered_jobs":[{"name":"docs","paths":["docs/**"]}],"tested_tree":"head_checkout","disqualifying_paths":["build/**"],"wait":"15m","attestations":{"coverage":true,"check_credentials":true,"tested_tree":true,"patch_coverage":true}}. Separately remove attestations, omit or set false each boolean, empty checks, use unmatched patch name, put unit or docs in outside_verify, repeat unit across different App and file, omit paths or use []. For each path list separately try "[", "!build/**", " docs/**", "docs/** ", "/absolute" and "../parent".'
+assertions:
+    expected: Semantic defects admit with exit 0 and OK.
+    observed_at_record: All 27 matrix variants and an additional omitted-paths case exited 0 with OK. No helper eligibility result inferred.
+    repro_handle: fishhawk validate nopaths.yaml
+origin:
+    issue: 6028
+    pr: 6633
+    run_id: 78ca40d9-393d-41cb-ab16-75737f1829d9
+    head_sha: 40a048c5cf4baa1667000cfe97f6b7cba48e1927
+    recorded_at: 2026-12-29T01:11:32Z

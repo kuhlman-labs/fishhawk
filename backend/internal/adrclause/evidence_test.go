@@ -30,13 +30,20 @@ type exampleProvider struct {
 	when           time.Time
 }
 
-func (p *exampleProvider) snapshot(_ context.Context, r Repository, at time.Time) (evidenceSnapshot, error) {
+func (p *exampleProvider) snapshot(_ context.Context, r Repository, at time.Time) (evidenceSnapshot, seatAdapter, error) {
 	p.requests++
 	p.requested, p.when = r, at
 	if p.changeOnRepeat && p.requests > 1 {
-		return evidenceSnapshot{}, errors.New("different snapshot on second lookup")
+		return evidenceSnapshot{}, nil, errors.New("different snapshot on second lookup")
 	}
-	return p.evidenceSnapshot, p.err
+	pairs := make([]seatResolution, len(p.Acts))
+	for i, a := range p.Acts {
+		a = a.observation()
+		pairs[i] = seatResolution{owner: a.Owner, seat: a.Seat}
+	}
+	return p.evidenceSnapshot, func(slot actHandle, _ Repository, _ time.Time) seatResolution {
+		return pairs[slot]
+	}, p.err
 }
 
 // Fixed independently of the candidate files. Each test may change its own
@@ -90,6 +97,67 @@ func toolsProof(t *testing.T, a Archive, p EvidenceProvider) Authority {
 
 func missingExact() Reason            { return Reason{"missing_exact", "ADR-004"} }
 func exactTools() map[string]UseClass { return map[string]UseClass{toolsDigest: Exact} }
+
+func TestExampleProviderActHandles(t *testing.T) {
+	archive := loadExample(t)
+	for _, name := range []string{"simultaneous", "repeated-id", "changed-time", "conflicting-version", "duplicate", "negative"} {
+		for _, order := range []string{"forward", "reverse"} {
+			t.Run(name+"/"+order, func(t *testing.T) {
+				p := approvedExample(t)
+				first := approval(toolsDigest, 1)
+				second := first
+				second.Owner.Workspace, second.Seat.Workspace = "other", "other"
+				second.Seat.Subject = "github:other"
+				second.Seat.Holder.ID++
+				switch name {
+				case "simultaneous":
+					second.Current.ID += "-other"
+				case "changed-time":
+					second.Current.At = instant(2)
+				case "conflicting-version":
+					second.Current.Body += " edited"
+				case "duplicate":
+					second = first
+				case "negative":
+					second.Seat.Verified = false
+					second.Owner.Until = time.Time{}
+				}
+				second.Attested = second.Current
+				normalized := []act{first, second}
+				zone := time.FixedZone("delivery", 3600)
+				second.Current.At = second.Current.At.In(zone)
+				second.Attested = second.Current
+				second.Owner.From, second.Seat.Until = second.Owner.From.In(zone), second.Seat.Until.In(zone)
+				p.Acts = []act{first, second}
+				if order == "reverse" {
+					slices.Reverse(p.Acts)
+					slices.Reverse(normalized)
+				}
+				before := slices.Clone(p.Acts)
+				got, s, gaps := verifySnapshot(t.Context(), p.Repo, p.At, p, archive, productionLimits())
+				want := p.evidenceSnapshot
+				want.Acts = normalized
+				want.conflicting = map[string]bool{}
+				if name == "conflicting-version" || name == "changed-time" {
+					want.conflicting[first.Current.ID] = true
+				}
+				if p.requests != 1 || !slices.Equal(p.Acts, before) || len(gaps) != 0 || !reflect.DeepEqual(s, want) {
+					t.Fatalf("occurrences crossed or delivery changed: calls=%d gaps=%v acts=%+v conflicts=%v", p.requests, gaps, s.Acts, s.conflicting)
+				}
+				switch name {
+				case "conflicting-version", "changed-time":
+					checkProof(t, got["ADR-004"], false, nil, Reason{"comment_mismatch", first.Current.ID}, missingExact())
+				case "negative":
+					if s.Acts[0].Seat.Verified == s.Acts[1].Seat.Verified {
+						t.Error("missing negative observation")
+					}
+				default:
+					checkProof(t, got["ADR-004"], true, exactTools())
+				}
+			})
+		}
+	}
+}
 
 func TestEvidenceSet(t *testing.T) {
 	a := loadExample(t)

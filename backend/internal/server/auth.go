@@ -25,12 +25,12 @@ type userResponse struct {
 
 // forgeOAuth is the provider-agnostic slice of a forge OAuth client the
 // shared login + callback helpers consume. *auth.GitHubOAuth and
-// *auth.GitLabOAuth both satisfy it (their FetchProfile returns the same
+// *auth.GitLabOAuth both satisfy it (their FetchSessionProfile returns the same
 // shared *auth.GitHubProfile shape).
 type forgeOAuth interface {
 	AuthorizeURL(state string) string
-	ExchangeCode(ctx context.Context, code string) (string, error)
-	FetchProfile(ctx context.Context, accessToken string) (*auth.GitHubProfile, error)
+	ExchangeForSession(ctx context.Context, code string) (auth.OAuthExchange, error)
+	FetchSessionProfile(ctx context.Context, exchange auth.OAuthExchange) (*auth.GitHubProfile, error)
 }
 
 // handleGitHubLogin implements GET /v0/auth/github/login.
@@ -170,14 +170,14 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 		return
 	}
 
-	accessToken, err := oauth.ExchangeCode(r.Context(), code)
+	exchange, err := oauth.ExchangeForSession(r.Context(), code)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "oauth_exchange_failed",
 			"forge rejected the authorization code",
 			map[string]any{"error": err.Error(), "provider": provider})
 		return
 	}
-	profile, err := oauth.FetchProfile(r.Context(), accessToken)
+	profile, err := oauth.FetchSessionProfile(r.Context(), exchange)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadGateway, "oauth_profile_fetch_failed",
 			"could not fetch forge profile",
@@ -197,7 +197,7 @@ func (s *Server) handleForgeCallback(w http.ResponseWriter, r *http.Request, pro
 		http.Redirect(w, r, s.accessDeniedRedirect(accessDeniedNoResolver), http.StatusFound)
 		return
 	}
-	accountIDs, err := s.cfg.AuthMembership.ResolveAccounts(r.Context(), provider, accessToken, *profile)
+	accountIDs, err := s.cfg.AuthMembership.ResolveAccounts(r.Context(), provider, exchange.AccessToken(), *profile)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadGateway, "membership_resolution_failed",
 			"could not resolve workspace membership; sign-in denied",

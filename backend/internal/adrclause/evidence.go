@@ -7,6 +7,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/kuhlman-labs/fishhawk/backend/internal/captain"
 )
 
 // EvidenceProvider is the independent offline boundary for #6366. Only the
@@ -16,8 +18,13 @@ import (
 // https://github.com/kuhlman-labs/fishhawk/issues/6354
 // https://github.com/kuhlman-labs/fishhawk/issues/6354#issuecomment-7672984634
 type EvidenceProvider interface {
-	snapshot(context.Context, Repository, time.Time) (evidenceSnapshot, error)
+	snapshot(context.Context, Repository, time.Time) (evidenceSnapshot, seatAdapter, error)
 }
+
+// Only the synthetic example distinguishes occurrences. The historical
+// adapter uses the same bound resolver for every slot in this delivery.
+type actHandle int
+type seatAdapter func(actHandle, Repository, time.Time) seatResolution
 
 // Authentication covers the entire immutable inventory, including the
 // repository of each issue URL, catalog, applicability and #6365 history.
@@ -101,6 +108,7 @@ type act struct {
 	Explicit, EditsVerified, TimeProven, Applicable bool
 	Owner                                           interval
 	Seat                                            captainSeat
+	seatGap                                         captain.SeatGap
 }
 
 // observation compares the full evidence by instant. Work on a value copy
@@ -130,7 +138,7 @@ func fetchEvidence(ctx context.Context, repo Repository, at time.Time, provider 
 	if len(gaps) != 0 {
 		return evidenceSnapshot{}, gaps
 	}
-	s, err := provider.snapshot(ctx, repo, at)
+	s, adapter, err := provider.snapshot(ctx, repo, at)
 	if err != nil {
 		return evidenceSnapshot{}, []string{"snapshot_unavailable"}
 	}
@@ -147,7 +155,21 @@ func fetchEvidence(ctx context.Context, repo Repository, at time.Time, provider 
 		gaps = append(gaps, "wrong_snapshot")
 	}
 	if len(gaps) == 0 {
+		handles := make([]actHandle, len(s.Acts))
+		for i := range handles {
+			handles[i] = actHandle(i)
+		}
+		// pinComments clones in delivery order. Neither a comment ID
+		// nor its timestamp identifies a unique occurrence.
 		s.pinComments()
+		for i := range s.Acts {
+			a := &s.Acts[i]
+			a.Owner, a.Seat, a.seatGap = interval{}, captainSeat{}, ""
+			if adapter != nil {
+				proof := adapter(handles[i], repo, a.Current.At)
+				a.Owner, a.Seat, a.seatGap = proof.owner, proof.seat, proof.gap
+			}
+		}
 	}
 	return s, gaps
 }
@@ -248,6 +270,7 @@ func (s evidenceSnapshot) verifyAct(a act) actProof {
 	// Classify uncertainty at the boundary between act/actor proof and
 	// seat proof. A coincident act can settle only the latter.
 	intact := len(gaps) == 0
+	require(a.seatGap != captain.SeatOfferUnproven, string(captain.SeatOfferUnproven))
 	if !c.At.IsZero() {
 		require(a.Seat.covers(s.Repo, c.At), "seat_interval")
 	}

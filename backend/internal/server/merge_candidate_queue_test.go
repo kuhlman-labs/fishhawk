@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1327,8 +1328,8 @@ func TestMergeCandidateQueue_PeriodicPumpListErrorPumpsNothing(t *testing.T) {
 // TestMergeCandidateQueue_PeriodicPumpSweepsOnceAtBootBeforeAnyTick pins the
 // loop's BOOT sweep. The interval is an hour, so no tick can fire inside the
 // test: the only thing that can reach ActiveBases is the sweep before the
-// ticker. Counterfactual: deleting the `s.PumpMergeCandidateQueues(ctx)` that
-// opens RunMergeCandidateQueuePump → `swept` never receives and the test fails
+// ticker. Counterfactual: deleting the `s.resumeMergeCandidateQueues(ctx)` that
+// opens runMergeCandidateQueuePump → `swept` never receives and the test fails
 // at its deadline with "no boot sweep". The exact count also catches a doubled
 // boot sweep. TestMergeCandidateQueue_PeriodicPumpRunsAtBootAndOnTick cannot
 // pin this: its 5ms ticker makes its >= 2 wait satisfiable by two ticks alone.
@@ -1347,7 +1348,7 @@ func TestMergeCandidateQueue_PeriodicPumpSweepsOnceAtBootBeforeAnyTick(t *testin
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.RunMergeCandidateQueuePump(ctx, time.Hour)
+		srv.runMergeCandidateQueuePump(ctx, time.Hour)
 	}()
 	select {
 	case <-swept:
@@ -1378,7 +1379,7 @@ func TestMergeCandidateQueue_PeriodicPumpRunsAtBootAndOnTick(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.RunMergeCandidateQueuePump(ctx, 5*time.Millisecond)
+		srv.runMergeCandidateQueuePump(ctx, 5*time.Millisecond)
 	}()
 	deadline := time.Now().Add(10 * time.Second)
 	for fs.called("ActiveBases") < 2 {
@@ -1393,6 +1394,53 @@ func TestMergeCandidateQueue_PeriodicPumpRunsAtBootAndOnTick(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("pump loop did not return after cancel")
+	}
+}
+
+// doneAskedContext records whether anything asked for its Done channel, which
+// each background loop does in the select of its first iteration.
+type doneAskedContext struct {
+	context.Context
+	asked atomic.Bool
+}
+
+func (c *doneAskedContext) Done() <-chan struct{} {
+	c.asked.Store(true)
+	return c.Context.Done()
+}
+
+// Each merge-queue loop registers with bgMergeQueuePump before its goroutine
+// starts, so a drain that follows at once (serve.go's Shutdown after an early
+// cancel) waits for the loop's first iteration instead of racing an Add from
+// zero (#6017). Counterfactual: an Add inside the goroutine lets the drain
+// return first, or the race detector flags the Add/Wait pair.
+func TestMergeCandidateQueue_LoopsRegisterBeforeDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(*Server, context.Context, time.Duration)
+		// bootSweeps is how often the loop lists the bases before its first tick.
+		bootSweeps int
+	}{
+		{"pump", (*Server).StartMergeCandidateQueuePump, 1},
+		{"yield re-probe", (*Server).StartMergeQueueYieldReprobe, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range 100 {
+				fs := &mcqFaultStore{activeBases: func() ([]mergequeue.Base, error) { return []mergequeue.Base{}, nil }}
+				srv := New(Config{Addr: "127.0.0.1:0", MergeQueue: fs})
+				cancelled, cancel := context.WithCancel(context.Background())
+				cancel()
+				ctx := &doneAskedContext{Context: cancelled}
+				tc.start(srv, ctx, time.Hour)
+				srv.bgMergeQueuePump.Wait()
+				if !ctx.asked.Load() {
+					t.Fatalf("iteration %d: the drain returned before the loop's first iteration", i)
+				}
+				if n := fs.called("ActiveBases"); n != tc.bootSweeps {
+					t.Fatalf("iteration %d: the drain returned after %d boot sweeps, want %d", i, n, tc.bootSweeps)
+				}
+			}
+		})
 	}
 }
 
@@ -1979,7 +2027,7 @@ func TestMergeCandidateQueue_PeriodicPumpSurvivesSignalCancellation(t *testing.T
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		f.srv.RunMergeCandidateQueuePump(ctx, time.Hour)
+		f.srv.runMergeCandidateQueuePump(ctx, time.Hour)
 	}()
 	select {
 	case <-done:
@@ -2084,12 +2132,12 @@ func TestMergeCandidateQueue_CancelledPumpAdmitsNothingNew(t *testing.T) {
 // blockedPumpAdmission starts the periodic pump loop over a wave whose live
 // run A failed and whose held B is behind b1->b2, with the fake's merge into
 // B's branch held open. It returns once B's admission is INSIDE that merge:
-// the loop's bgMergeQueuePump.Add precedes the request whose handler closes
-// entered, so the Add happens-before any Shutdown the caller makes next.
+// the loop is registered with bgMergeQueuePump before it starts, so the Add
+// happens-before any Shutdown the caller makes next.
 // release unblocks the merge (idempotent, and run in t.Cleanup together with
 // a bounded wait for the loop, so a failing test never wedges httptest Close
 // or the pool); cancel is the loop's signal context; done closes when the
-// loop returns.
+// loop has left bgMergeQueuePump.
 func (f *mcqFixture) blockedPumpAdmission(shutdownTimeout time.Duration) (b *mcqRun, cancel context.CancelFunc, release func(), done <-chan struct{}) {
 	f.t.Helper()
 	a, b := f.wave()
@@ -2110,9 +2158,10 @@ func (f *mcqFixture) blockedPumpAdmission(shutdownTimeout time.Duration) (b *mcq
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	loopDone := make(chan struct{})
+	f.srv.StartMergeCandidateQueuePump(ctx, time.Hour)
 	go func() {
 		defer close(loopDone)
-		f.srv.RunMergeCandidateQueuePump(ctx, time.Hour)
+		f.srv.bgMergeQueuePump.Wait()
 	}()
 	f.t.Cleanup(func() {
 		release()
@@ -2134,7 +2183,7 @@ func (f *mcqFixture) blockedPumpAdmission(shutdownTimeout time.Duration) (b *mcq
 // pump's in-flight admission (it has not returned while the merge is held),
 // and the admission, detached from the cancelled signal context, completes
 // inside the drain: B ends live and verifying at b2. Counterfactual: deleting
-// the bgMergeQueuePump Wait (or its Add/Done) returns Shutdown at once.
+// the bgMergeQueuePump Wait (or the starter's Add/Done) returns Shutdown at once.
 func TestShutdown_DrainsMergeCandidateQueuePump(t *testing.T) {
 	// Sequential (#5817): asserts Shutdown stays blocked for time.After(timescale.D(300ms)), then returns within 10s and the loop exits within 5s.
 	f := newMCQFixture(t)
@@ -2154,10 +2203,9 @@ func TestShutdown_DrainsMergeCandidateQueuePump(t *testing.T) {
 	case <-time.After(timescale.D(10 * time.Second)):
 		t.Fatal("Shutdown did not return after the pump admission finished")
 	}
-	// Bounded, not non-blocking: the loop's deferred bgMergeQueuePump.Done()
-	// runs inside RunMergeCandidateQueuePump, but the fixture closes done only
-	// after that call returns, so Shutdown's Wait can return a moment before
-	// done closes. The drain itself is pinned by the first select above.
+	// Bounded, not non-blocking: Shutdown and the fixture each wait on
+	// bgMergeQueuePump, so Shutdown can return a moment before done closes. The
+	// drain itself is pinned by the first select above.
 	select {
 	case <-done:
 	case <-time.After(timescale.D(5 * time.Second)):

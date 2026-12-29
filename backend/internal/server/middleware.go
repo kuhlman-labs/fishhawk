@@ -83,6 +83,11 @@ type Identity struct {
 	// device login, and sessions whose account binding is gone.
 	AccountID string
 
+	// Pin the cookie's partition with its sign-in observation. Bearer
+	// bindings (including ratification credentials) never populate these.
+	cookieAccount   *uuid.UUID
+	cookieForgeUser identity.ForgeUser
+
 	// AuthMethod records how a bearer api_token was authenticated at
 	// issue time: "static" for operator-minted tokens, "oauth" for tokens
 	// minted through the OAuth device flow (E39.3 / #1708). Populated only
@@ -362,6 +367,10 @@ func (s *Server) bearerAuth(tokens apitokenAuthenticator, mcpTokens mcptokenAuth
 							AccountID: sess.AccountID,
 
 							sessionForgeUserID: user.GitHubUserID,
+						}
+						if acct, err := uuid.Parse(sess.AccountID); err == nil && acct != uuid.Nil {
+							id.cookieAccount = &acct
+							id.cookieForgeUser = sess.VerifiedForgeUser(user)
 						}
 					}
 				}
