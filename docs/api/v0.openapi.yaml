@@ -16031,8 +16031,8 @@ components:
           type: string
           description: |
             The ADR-151 D7 repository anchor (E116.4 / #5713): `owner/name`
-            (two or more `/`-separated segments), addressed to everyone on a
-            repository and recorded on the account's global chain like the
+            (two or more `/`-separated segments), addressed to the repository
+            and recorded on the account's global chain like the
             other run-less anchors.
     CaptainRequestRaise:
       type: object
@@ -16355,7 +16355,7 @@ components:
                 `prompt.RenderCrewMessages` over this one message — the SAME bytes
                 the three reviewed prompts embed, inside the
                 `<<<BEGIN UNTRUSTED CREW MESSAGE>>>` envelope.
-            answered: { type: boolean, description: A reply exists in the thread after this message. }
+            answered: { type: boolean, description: A visible reply exists in the thread after this message. }
             answer: { $ref: '#/components/schemas/CrewMessageAnswer' }
     CrewMessageList:
       type: object
@@ -27030,8 +27030,11 @@ paths:
         watch_seat_unverifiable`. Every refusal writes ONE
         `watch_action_refused` row. A message to `operator` must be
         run-anchored (the schema rule); a repository-anchored watch notice or
-        escalation is addressed to `captain`, and any `read:audit` operator
-        lists it with `?repository=`. A captain ruling on a watch escalation
+        escalation is addressed to `captain`. Operators list it within their
+        account window using `?repository=`. Hold-delay escalations carry
+        the anchor run's account on the global chain and message row. The
+        captain lookup uses that account and repository.
+        A captain ruling on a watch escalation
         is advice to the watch: it is never folded into binding plan text. A
         watch escalation (always repository-anchored, addressed to `captain`)
         pages the sitting captain through every configured push sink and
@@ -27105,22 +27108,28 @@ paths:
       description: |
         Exactly ONE filter family: recipient (`recipient_role`, `state`,
         `limit`) or anchor (exactly one of `run_id`, `issue_ref`,
-        `decision_record_id`, `repository`). Metadata only — no message text.
+        `decision_record_id`, `repository`). Metadata only. Lists silently omit
+        hidden messages. A recipient `limit` counts visible rows in ascending
+        sent sequence.
 
         **Watch seat (E116.4 / #5713).** A watch-seat token lists only its
         own repository anchor: the REST fence requires exactly
         `?repository=<seat repository>` (`403 watch_repository_mismatch`
-        otherwise, one `watch_action_refused` row), and that value is also
-        the anchor filter.
+        otherwise, one `watch_action_refused` row). The account must match
+        the resolved seat exactly. A seat without an account sees only
+        messages without an account. An unresolved seat gets 401
+        `watch_seat_invalid`.
 
         **Auth (the read gate, identical on every read route).** A run-bound
         token must hold `write:messages` (minted for plan and review stages
         ONLY, so an implement-stage token is refused `insufficient_scope`) AND
         the message's anchor must be the token's own run — another run's
         message and every run-less message are refused
-        `cross_run_crew_message`. Any other identity needs `read:audit` and
-        reads within its account (another account's message is
-        `crew_message_not_found`). This preserves ARCHITECTURE.md §6
+        `cross_run_crew_message`. Other tokens need `read:audit`. Bound
+        bearers and sessions see only their account's repository, issue
+        and decision-record messages, as on `GET /v0/audit`. They see
+        their own runs and runs without an account. Unbound operators
+        retain cross-account reads. This preserves ARCHITECTURE.md §6
         invariant #8: no crew message text reaches an implement agent.
         A recipient listing spans every anchor, so it is refused to a
         run-bound token (`cross_run_crew_message`).
@@ -27138,7 +27147,7 @@ paths:
           schema: { type: string }
       responses:
         '200':
-          description: The matching messages, ordered by sent sequence.
+          description: The visible matching messages, ordered by sent sequence.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CrewMessageList' }
@@ -27175,27 +27184,30 @@ paths:
       description: |
         Returns the metadata plus ONLY the prompt-rendered form
         (`rendered`); the raw message text is never returned. `?wait=<seconds>`
-        (clamped to 30) holds the request until the message leaves `open` or a
-        reply appears in its thread (`answered: true`, the reply in `answer`,
-        rendered); on EXPIRY the unchanged single read is returned — the
-        message stays open, an expiry is never a denial.
+        (clamped to 30) rechecks visibility on every refresh and waits until
+        the message leaves `open` or a visible reply appears. Only the first
+        visible later reply on the same anchor and thread sets `answered: true`
+        and supplies `answer.rendered`. Hidden replies alone leave
+        `answered: false` with no `answer`. On expiry the unchanged read returns.
 
         **Auth (the read gate, identical on every read route).** A run-bound
         token must hold `write:messages` (minted for plan and review stages
         ONLY, so an implement-stage token is refused `insufficient_scope`) AND
         the message's anchor must be the token's own run — another run's
         message and every run-less message are refused
-        `cross_run_crew_message`. Any other identity needs `read:audit` and
-        reads within its account (another account's message is
-        `crew_message_not_found`). This preserves ARCHITECTURE.md §6
+        `cross_run_crew_message`. Other tokens need `read:audit`. Bound
+        bearers and sessions see only their account's repository, issue
+        and decision-record messages, as on `GET /v0/audit`. They see
+        their own runs and runs without an account. Unbound operators
+        retain cross-account reads. This preserves ARCHITECTURE.md §6
         invariant #8: no crew message text reaches an implement agent.
 
         **Watch seat (E116.4 / #5713).** A watch-seat token needs
         `read:audit`, and the message must be repository-anchored on the
-        seat's repository; every other message (another repository, a run,
-        issue or decision anchor, another account) is `404
-        crew_message_not_found`, with one `watch_action_refused` row, so
-        existence does not leak.
+        seat's repository with exactly the seat's account. An accountless
+        seat reads only accountless messages. A hidden message returns
+        `404 crew_message_not_found` with one `watch_action_refused` row.
+        An unresolved seat gets `401 watch_seat_invalid`.
       tags: [runs]
       parameters:
         - name: sequence
@@ -27229,7 +27241,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: |
-            `crew_message_not_found` — no crew message at that sequence (including a sequence naming an entry of another category), or another account's message.
+            `crew_message_not_found` — no crew message at that sequence (including a sequence naming an entry of another category), or the message is outside the caller's account or watch repository window.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -27324,7 +27336,9 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: |
-            `crew_message_not_found` — no crew message at that sequence, or another account's.
+            `crew_message_not_found` — missing or hidden by the crew read
+            account rule. This includes a run-less message with no account
+            for an account-bound caller, before type or state checks or writes.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -27417,7 +27431,9 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: |
-            `crew_message_not_found` — no crew message at that sequence, or another account's.
+            `crew_message_not_found` — missing or hidden by the crew read
+            account rule. This includes a run-less message with no account
+            for an account-bound caller, before type or state checks or writes.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

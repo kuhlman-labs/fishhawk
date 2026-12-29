@@ -112,7 +112,7 @@
       }
     },
     {
-      "description": "A message to 'operator' is read by the driver of one run, so it must be run-anchored (ADR-151 D7). A notice for everyone on a repository is addressed to the captain on a repository anchor, which any read:audit operator also lists.",
+      "description": "A message to 'operator' is read by the driver of one run, so it must be run-anchored (ADR-151 D7). A repository-wide notice is addressed to the captain on a repository anchor. Operators with read:audit list it subject to account visibility.",
       "if": {
         "required": ["recipient_role"],
         "properties": { "recipient_role": { "const": "operator" } }
