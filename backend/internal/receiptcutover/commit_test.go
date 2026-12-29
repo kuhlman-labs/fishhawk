@@ -148,6 +148,11 @@ func TestCutoverLostReply(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var obs *receiptObsTrial
+			switch tc.name {
+			case "send-failure", "lost-reply", "acknowledged":
+				obs = receiptObsFollow(t, db, a)
+			}
 			w := &commitWire{driverTrial: a, mode: tc.name, query: query}
 			a.configure = w.wrap
 			if tc.name == "refused-refresh" {
@@ -180,6 +185,15 @@ func TestCutoverLostReply(t *testing.T) {
 					refusalTrace(t, a, "COMMIT", sessionQuery)
 				}
 				a.checkExit(t, db, r, true, int(tc.writes), 1-int(tc.writes))
+				if obs != nil {
+					obs.open(t)
+					want := receiptObsMissing
+					if tc.forwarded == 1 {
+						want = receiptObsMatched
+					}
+					ev := finishReceiptObserver(obs.o, obs.binding, receiptObsTerminal{r, a.observed})
+					obs.check(t, db, a, r, ev, want)
+				}
 				if tc.name == "ack-first" && !a.b.read().instant.After(r.Acquisition.Started.Add(a.want.Total)) {
 					t.Fatal("positive acknowledgment did not precede a late clock reading")
 				}
