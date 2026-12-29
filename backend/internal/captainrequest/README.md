@@ -1,6 +1,6 @@
 # captainrequest
 
-The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-requests.md) captain requests: typed asks (a `decision` or an `action`) addressed to a repository's captain, each with a server-assigned ID, a state, typed blockers, retirement predicates and one reply, and their retirement evaluator. Epic E119; this package is #5933 and #5935, plus the listing of #5934.
+The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-requests.md) captain requests: typed asks (a `decision` or an `action`) addressed to a repository's captain, each with a server-assigned ID, a state, typed blockers, retirement predicates and one reply, and their retirement evaluator. Epic E119; this package is #5933 and #5935, plus the mixed list of #5934 and #5937.
 
 ## Boundary
 
@@ -25,7 +25,7 @@ The chain-authoritative store for [ADR-159](../../../docs/adr/159-captain-reques
 | [`docs/evaluate.md`](docs/evaluate.md) | the evaluator: hooks, evidence, the cascade order, the sweep bound and cursor, revival, stale |
 | `render.go`, [`docs/render.md`](docs/render.md) | the D6 renderer: block, expanded view and Open ledger, both forms, the escaping rules and the golden files |
 | `envelope.go` | `AgentView`, `LedgerView` and `ContainAuditPayload`: the agent-facing response contract (§ Agent-facing responses) |
-| `list.go` | `Desk.List`, `Listed` and `SortListed`: the D5 listing and total order (§ Listing) |
+| `list.go`, `escalations.go` | `Desk.List`, `readEscalations` and `SortListed` implement the D5 listing and total order (§ Listing) |
 
 The canonical raise schema is [`docs/spec/captain-request-v1.schema.json`](../../../docs/spec/captain-request-v1.schema.json), with its field reference in [`captain-request-v1.md`](../../../docs/spec/captain-request-v1.md). It has no embedded mirror. `ParseRaise` is the runtime enforcement, and `schema_test.go` reads the canonical file to pin closure, the absence of authority vocabulary, field and enum parity with the Go types, and the default bounds.
 
@@ -100,23 +100,30 @@ Rules for the callers:
 
 ## Listing (ADR-159 D5)
 
-`Desk.List(ctx, ListParams)` returns `[]Listed{Request, OpenBlocks, Stale}` in raised-sequence order, from ONE read-only transaction scoped to `ListParams.Account`. It writes nothing and retires nothing.
+`Desk.List(ctx, ListParams)` returns a `ListResult` from one read-only transaction scoped to `ListParams.Account`. Its `Items` contain folded requests in raised-sequence order followed by escalation references. Each `Listed` has exactly one of `Request` and `Escalation` set. `AsOf` is `ListParams.Now` or one sample of the Desk clock for membership, request staleness and reference ages. An error returns the zero result. The read writes nothing and retires nothing.
 
-1. **Tenant-scoped.** `Account` is the readers' tri-state without `AnyAccount`: a nil `Account` lists only untenanted requests, and a set one lists that account's. `List` never sets `ListFilter.AnyAccount`, because the runtime role bypasses row-level security (`postgres/tenant.go`).
+1. **Tenant-scoped.** `Account` is the readers' tri-state without `AnyAccount`: a nil `Account` lists only untenanted entries, and a set one lists that account's. `List` never sets `ListFilter.AnyAccount`, because the runtime role bypasses row-level security (`postgres/tenant.go`).
 2. **Candidates without state.** `Store.List` reads candidates with the account, repository, kind and raiser filters, and NO state filter and no limit. The projection is an index; state is never read from it.
 3. **Visibility before the cap.** `Visible(ctx, repository)` is required (a nil one is refused) and is called once per distinct candidate repository. A denied repository's candidates are dropped before anything is counted, folded or sorted, so hidden requests cannot shape the result or reach `ErrListTooBroad`. A `Visible` error is returned wrapped, never read as allow or deny.
-4. **Chain re-check.** Each visible repository's chain is folded with the shared fold. A candidate takes its FOLDED request; the raiser filter is re-checked against the raised entry's actor and the state filter applies only to the folded state. A candidate absent from the fold is dropped.
+4. **Chain re-check.** Only visible repositories with request candidates need a request chain fold. A candidate takes its FOLDED request; the raiser filter is re-checked against the raised entry's actor and the state filter applies only to the folded state. A candidate absent from the fold is dropped.
 5. **State words.** A `State`, `closed` (every terminal state) or `all`; `""` selects `open`, D5's default. Anything else, and an unknown kind, is `ErrInvalid`.
 6. **Cap.** More than `Limits.ListScanMax` visible, state-matching requests is `ErrListTooBroad` (`captain_request_list_too_broad`); the caller narrows by repository, kind, raiser or state. A non-positive `ListScanMax` selects the default.
 7. **Open blocks** (D5 Order, key 1). A run or campaign block counts when its row, read in the request's account AND repository, is in a known non-terminal state (`runStateTerminal`, `campaignStateTerminal`). A request block counts when the referenced request folds open in the same repository. Issue and pull-request blocks never count. A missing, unparseable, out-of-scope or unknown-state reference does not count.
 8. **Stale** is `Request.Stale(now, StaleAge)`: display only (D4).
 
-`SortListed` applies D5's total key restricted to requests: open blocks descending, raise time ascending, source kind (`ListSource`, `captain_request`, so #5937 can merge escalation references), then the kind word and number ascending. The route pages the sorted list with `ListPageDefault` and `ListPageMax`.
+**Escalation references.** `readEscalations` reads captain-addressed root escalations from `crew_message_sent` on the account's global or run chain. A matching accepted or rejected disposition on that same chain rules out the send in every state. The disposition must name the send's own integer sequence. The projection, paging events, deadlines, replies and exhausted non-escalation threads do not decide membership.
+
+A run anchor must match the chain and resolve to a repository in the same account. A global anchor needs a repository (nested paths allowed) or an exact `owner/name#<positive decimal int64>` issue reference. The repository filter and the same cached visibility decision apply to both sources before counts or limits. Unsupported anchors contribute nothing. The list exposes only the sequence, sender role, validated anchor and whole seconds since send, floored at zero. Crew text and rulings stay on the crew routes.
+
+An unruled root stays open until it has expired and either its run is known terminal or, without a run, more than `StaleAge` has passed since its first expiry. A known live run counts as one open block. An unknown state counts as zero blocks and does not establish terminality. `open`, `closed` and `all` select unresolved, historical or both sets. `ClosedEscalationCount` counts all visible historical roots before selection and truncation. A kind, raiser or individual terminal state excludes escalations, so the count is zero and `EscalationsTruncated` is false.
+
+**Ranking and limits.** `SortListed` orders by open blocks descending, exact raise or send time ascending, source (`captain_request` before `crew_escalation`), then request kind word and numeric ID or numeric send sequence. Only when visible, state-matching references exceed `EscalationListMax` does the Desk rank them and retain the first `EscalationListMax`, setting `EscalationsTruncated`. This consumes no request slots. The route sorts and pages the combined result once with `ListPageDefault` and `ListPageMax`.
 
 **Residuals.**
 
-- (a) **Scan cost.** `ListScanMax` bounds the RESULT, not the scan: the candidate read and the per-repository chain folds are unbounded in cost. Follow-up #6064 (keyset paging).
-- **Closed history.** Once one repository's closed history exceeds `ListScanMax`, `state=closed` and `state=all` answer 422 until narrowed (#6064).
+- (a) **Scan cost.** The bounds limit results. Reading candidates, scanning account audit history and folding visible request repositories can still cost more (#6064). The read makes one visibility decision per distinct candidate repository across both sources, including denials.
+- **Current validation.** A stored send that no longer passes the current message validation is not listed.
+- **Closed requests.** Once one repository's closed request history exceeds `ListScanMax`, `state=closed` and `state=all` answer 422 until narrowed (#6064).
 - **No projection row.** A chain request with no projection row is invisible to listing until `Rebuild`. The Desk projects in the append transaction, so this needs out-of-band corruption.
 - (b) **Run-bound audit reads.** Callers without `read:audit` (anonymous, or a bearer lacking it) see no `captain_request_*` entry in `GET /v0/audit`, `captain_request_refused` included. Callers holding it, run-bound included, see the enveloped entries of their account plus untenanted ones, and an untenanted caller is not account-filtered. So run-bound tokens, though refused on the captain-request routes, can read their account's enveloped entries, including other repositories and runs and the run IDs named in `blocks` and `retire_when` (K3: no withhold beyond the `read:audit` check is stacked on the containment). A `captain_request_refused` row's `actor_subject` names the refused identity, which for a run-bound token is another run's id; the payload carries none. The envelope covers injection, not confidentiality. INTERIM pending the ADR-106 amendment (K8).
 - (c) **Refusal volume.** `captain_request_refused` rows are not deduplicated: each repeated refused call appends one, beside #6010.
@@ -165,10 +172,11 @@ ADR-159 delegates these numbers to this README. D1 says "the bounds are defaults
 | `SweepBatch`: open requests one sweep examines | 200 | D4 bounded periodic sweep; the latency bound is ceil(open-with-predicates / `SweepBatch`) × `SweepInterval` |
 | `HookTimeout`: one evaluator hook's total deadline, cascade included; also each sweep `Retire` call's deadline | 2 s | D4 Evaluation; bounds the latency a hook adds to a transition caller, and how long a held request lock can stall a sweep |
 | `ListScanMax`: visible, state-matching requests one list may return (injectable through `Options.Limits`) | 2000 | D5 "Pagination is bounded"; bounds the result, not the scan (§ Listing) |
+| `EscalationListMax`: visible, state-matching escalation references retained before paging | 2000 | D5 independent reference limit (§ Listing) |
 | `ListPageDefault`: list page size when `limit` is absent | 50 | D5 "Pagination is bounded" (a constant, not a `Limits` field) |
 | `ListPageMax`: largest list `limit` accepted | 200 | D5 "Pagination is bounded" (a constant, not a `Limits` field) |
 
-`StaleAge` is consumed by `Desk.List` and `View`, `LedgerWindow` by `Ledger` (#5936), `WaitMax` by the read route's bounded `wait` (#5934), and `ListScanMax` by `Desk.List`, which replaces a non-positive one with the default; `SweepInterval`, `SweepBatch` and `HookTimeout` by the evaluator, which replaces each non-positive one with its default (`NewDesk` defaults `Limits` only when the whole struct is zero; [`docs/evaluate.md`](docs/evaluate.md)). They are documented here so one place owns every number.
+`StaleAge` is consumed by `Desk.List` and `View`, `LedgerWindow` by `Ledger` (#5936), `WaitMax` by the read route's bounded `wait` (#5934), and `ListScanMax` and `EscalationListMax` by `Desk.List`, which replaces each non-positive bound with its own default; `SweepInterval`, `SweepBatch` and `HookTimeout` by the evaluator, which replaces each non-positive one with its default (`NewDesk` defaults `Limits` only when the whole struct is zero; [`docs/evaluate.md`](docs/evaluate.md)). They are documented here so one place owns every number.
 
 ## Controls
 
@@ -216,5 +224,8 @@ The table lists each control, its test and the mutation used to check it. The PR
 | list state and kind words; `""` is open | `TestDeskList_Filters` | skip either validation; default to `all` |
 | open blocks per block kind | `TestDeskList_OpenBlocks` | count any run state; count not-found or unparseable; count a closed request; count issue or pull-request blocks |
 | list stale | `TestDeskList_Stale` | drop `Stale` |
-| D5 order, one key per case | `TestSortListed` | invert a key; compare the ID as text |
+| D5 order, one key per case | `TestSortListed`, `TestSortListed_Mixed` | ignore source, truncate the send time or ignore numeric sequence |
+| escalation roots, anchors and same-chain rulings | `TestDeskList_EscalationRoots`, `_EscalationAnchors`, `_EscalationPartitions`, `TestEscalationIssueRef` | drop a partition or accept a non-integer sequence |
+| history and visibility | `TestDeskList_EscalationExpiry`, `_EscalationVisibilityBeforeCount`, `_EscalationFilters` | age from send, count denied history or repeat the visibility lookup |
+| independent limits and observation time | `TestDeskList_EscalationLimitDefault`, server `TestCaptainRequestList_SeparateLimits` and `_SingleClock` | share or remove a limit, resample the clock or render at wall time |
 | cross-layer: Desk to wire, and the stored payload | `TestView_FromDeskRaise_Contained` (pgtest) | bypass seat or option substitution to add a second attribution or a third option after a raise and read. Returning raw audit data exposes the stored probes |

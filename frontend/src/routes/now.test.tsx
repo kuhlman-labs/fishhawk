@@ -7,12 +7,17 @@ import type { AttentionItem, AttentionList, WorkItem, WorkList } from '@/api/typ
 import { DECISION_VERBS, isDrivePlaneVerb } from '@/attention/decision-verbs';
 import { countWordCap } from '@/lib/words';
 import { decisionPath } from '@/decisions/decision-path';
+import { MAX_REQUEST_PAGES } from '@/now/needs';
 import { movingTitle } from '@/now/work-state';
 import { Now } from './now';
 
 const golden = JSON.parse(
   readFileSync(resolve(__dirname, '../../../testdata/wire/attention_list.json'), 'utf8'),
 ) as AttentionList;
+
+const captainPage = JSON.parse(
+  readFileSync(resolve(__dirname, '../../../testdata/wire/captain_request_list.json'), 'utf8'),
+);
 
 const decisions = (items: AttentionItem[] = [], over = {}): AttentionList => ({
   items,
@@ -74,7 +79,9 @@ beforeEach(() => {
       const answer = url.startsWith('/v0/work')
         ? answers.work
         : url.startsWith('/v0/captain-requests')
-          ? (requests ?? { items: [] })
+          ? typeof requests === 'function'
+            ? await requests(new URL(url, location.href).searchParams.get('cursor'))
+            : (requests ?? { items: [] })
           : answers.attention;
       if (answer instanceof Response) return answer.clone();
       if (answer === 'hangs') return new Promise<Response>(() => {});
@@ -204,6 +211,143 @@ describe('requests to the captain', () => {
     raised_at: '2026-12-26T10:00:00Z',
   };
 
+  const reference = captainPage.items[1];
+  const future = { ...ask, kind: 'future' };
+  const skipped = "Some entries for the captain can't be shown here yet";
+  const failed = "Part of the list didn't load";
+  const links = () => within(screen.getByRole('list', { name: 'Needs you' })).getAllByRole('link');
+
+  it('renders only known requests on a mixed captain page', async () => {
+    requests = { ...captainPage, items: [...captainPage.items, future] };
+    await open(decisions());
+    expect(title()).toBe('At least one thing needs you');
+    expect(document.title).toBe('(1+) Fishhawk');
+    expect(links()).toHaveLength(1);
+    expect(links()[0]).toHaveTextContent('Release the migration?');
+    expect(links()[0]).toHaveAttribute('href', '/requests/acme/app/D7');
+    expect(screen.getByRole('alert')).toHaveTextContent(skipped);
+  });
+
+  it('renders a known action and treats the fixed notice alone as complete', async () => {
+    requests = {
+      ...captainPage,
+      items: [
+        { ...ask, kind: 'action', id: 'A2', reference: 'acme/app A2', step: 'Run the export' },
+      ],
+    };
+    await open(decisions());
+    expect(title()).toBe('One thing needs you');
+    expect(links()[0]).toHaveTextContent('Run the export');
+    expect(links()[0]).toHaveAttribute('href', '/requests/acme/app/A2');
+  });
+
+  it.each([
+    ['reference', reference],
+    ['unknown kind', future],
+    ['missing kind', { ...ask, kind: undefined }],
+    ['conflicting sequence', { ...ask, sent_sequence: 42 }],
+    ['conflicting envelope', { ...ask, request: null }],
+    ['missing id', { ...ask, id: undefined }],
+    ['blank repository', { ...ask, repository: ' ' }],
+    ['invalid reference', { ...ask, reference: 2 }],
+    ['null', null],
+    ['primitive', 'future'],
+  ])('skips %s without claiming a read failed', async (_, item) => {
+    requests = { items: [item] };
+    await open(decisions());
+    expect(title()).toBe("Couldn't check everything");
+    expect(screen.getByRole('alert')).toHaveTextContent(skipped);
+    expect(screen.getByRole('alert')).not.toHaveTextContent(failed);
+    expect(screen.queryByRole('list', { name: 'Needs you' })).toBeNull();
+    expect(screen.queryByText('Nothing needs you')).toBeNull();
+    expect(screen.getByText(/Total unknown/)).toBeInTheDocument();
+  });
+
+  it('follows the opaque cursor past a page with no requests and checks each page', async () => {
+    const pages = vi.fn((cursor) =>
+      cursor === null ? { items: [reference], next_cursor: 'offset+/=' } : { items: [future, ask] },
+    );
+    requests = pages;
+    await open(decisions());
+    expect(pages.mock.calls).toEqual([[null], ['offset+/=']]);
+    expect(links()).toHaveLength(1);
+    expect(links()[0]).toHaveAttribute('href', '/requests/acme/app/D7');
+    expect(title()).toBe('At least one thing needs you');
+    expect(screen.getByRole('alert')).toHaveTextContent(skipped);
+  });
+
+  it('keeps requests in page order and finishes on the last allowed page', async () => {
+    requests = (cursor: string | null) => {
+      const page = Number(cursor) + 1;
+      if (page === MAX_REQUEST_PAGES)
+        return { items: [{ ...ask, id: 'D1', reference: 'acme/app D1' }] };
+      return { items: page === 1 ? [ask] : [], next_cursor: String(page) };
+    };
+    await open(decisions());
+    expect(title()).toBe('Two things need you');
+    expect(links().map((link) => link.getAttribute('href'))).toEqual([
+      '/requests/acme/app/D7',
+      '/requests/acme/app/D1',
+    ]);
+  });
+
+  it('stops at the page maximum and reports the incomplete list', async () => {
+    const pages = vi.fn((cursor) =>
+      Number(cursor) < MAX_REQUEST_PAGES
+        ? { items: [], next_cursor: String(Number(cursor) + 1) }
+        : { items: [ask] },
+    );
+    requests = pages;
+    await open(decisions());
+    expect(pages).toHaveBeenCalledTimes(MAX_REQUEST_PAGES);
+    expect(title()).toBe("Couldn't check everything");
+    expect(screen.getByRole('alert')).toHaveTextContent(failed);
+    expect(screen.queryByRole('list', { name: 'Needs you' })).toBeNull();
+  });
+
+  it.each([
+    'down',
+    new Response(JSON.stringify({ error: { code: 'captain_requests_unconfigured' } }), {
+      status: 503,
+    }),
+  ])('keeps earlier requests when a later page fails (%s)', async (failure) => {
+    requests = (cursor: string | null) =>
+      cursor ? failure : { items: [ask, reference], next_cursor: 'more' };
+    await open(decisions());
+    expect(title()).toBe('At least one thing needs you');
+    expect(links()[0]).toHaveAttribute('href', '/requests/acme/app/D7');
+    expect(screen.getByRole('alert')).toHaveTextContent(failed);
+    expect(screen.getByRole('alert')).not.toHaveTextContent(skipped);
+  });
+
+  it('uses one timeout for all pages and cancels the outstanding read', async () => {
+    requests = async (cursor: string | null) => {
+      if (cursor) return 'hangs';
+      await new Promise((resolve) => setTimeout(resolve, 6000));
+      return { items: [ask], next_cursor: 'more' };
+    };
+    await open(decisions());
+    await act(() => vi.advanceTimersByTimeAsync(8000));
+    const second = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes('cursor=more'));
+    expect(second?.[1]?.signal?.aborted).toBe(true);
+    expect(title()).toBe('At least one thing needs you');
+    expect(links()[0]).toHaveAttribute('href', '/requests/acme/app/D7');
+    expect(screen.getByRole('alert')).toHaveTextContent(failed);
+  });
+
+  it('reports an incomplete queue even with a skipped reference', async () => {
+    requests = { items: [reference] };
+    await open(decisions([], { truncated: true }));
+    expect(screen.getByRole('alert')).toHaveTextContent(failed);
+  });
+
+  it('keeps an early truncation flag through the last page', async () => {
+    requests = (cursor: string | null) =>
+      cursor ? { items: [ask] } : { items: [], next_cursor: 'more', escalations_truncated: true };
+    await open(decisions());
+    expect(title()).toBe('At least one thing needs you');
+  });
+
   it('come after the decisions, and count', async () => {
     requests = { items: [ask] };
     await open(decisions(copies(1)));
@@ -218,10 +362,13 @@ describe('requests to the captain', () => {
   it.each([
     ['a failed read', new Response('{}', { status: 500 })],
     ['a list cut short', { items: [], next_cursor: 'x' }],
+    ['truncated references', { items: [], escalations_truncated: true }],
+    ['truncated and skipped entries', { items: [reference], escalations_truncated: true }],
   ])('never read as "nothing" after %s', async (_, reply) => {
     requests = reply;
     await open(decisions());
     expect(title()).toBe("Couldn't check everything");
+    expect(screen.getByRole('alert')).toHaveTextContent(failed);
   });
 
   it('are not missing from a server that has none', async () => {

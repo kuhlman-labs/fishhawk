@@ -16220,12 +16220,76 @@ components:
         - $ref: '#/components/schemas/CaptainRequestAgentResponse'
     CaptainRequestList:
       type: object
-      required: [items]
+      description: |
+        One mixed page. For stable data every page repeats the history count,
+        overflow flag and fixed notice, including zero and false values.
+      required: [items, closed_escalation_count, escalations_truncated, escalation_completeness_notice]
       properties:
         items:
           type: array
-          items: { $ref: '#/components/schemas/CaptainRequestResponse' }
+          description: |
+            Recognize supported variants positively and skip others. The top-level
+            keys `kind`, `request` and `sent_sequence` are mutually exclusive.
+            Future variants must use a distinct shape.
+          items:
+            oneOf:
+              - allOf:
+                  - $ref: '#/components/schemas/CaptainRequest'
+                  - type: object
+                    required: [open_blocks]
+                    properties:
+                      open_blocks: { type: integer }
+                      request: false
+                      sent_sequence: false
+              - allOf:
+                  - $ref: '#/components/schemas/CaptainRequestAgentResponse'
+                  - type: object
+                    required: [open_blocks]
+                    properties:
+                      open_blocks: { type: integer }
+                      kind: false
+                      sent_sequence: false
+              - type: object
+                additionalProperties: false
+                required: [sent_sequence, sender_role, anchor, age_seconds]
+                properties:
+                  sent_sequence: { type: integer, format: int64, minimum: 1 }
+                  sender_role: { type: string, description: Validated crew sender role. }
+                  age_seconds: { type: integer, format: int64, minimum: 0, description: 'Whole seconds since send, floored at zero.' }
+                  anchor:
+                    type: object
+                    additionalProperties: false
+                    minProperties: 1
+                    maxProperties: 1
+                    properties:
+                      run_id: { type: string, format: uuid }
+                      repository:
+                        type: string
+                        description: Repository path including nested paths.
+                        maxLength: 255
+                        pattern: '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$'
+                      issue_ref:
+                        type: string
+                        description: 'Exactly owner/name#<n> with a positive decimal int64 issue number.'
+                        pattern: '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[1-9][0-9]*$'
         next_cursor: { type: string, description: Absent on the last page. }
+        closed_escalation_count:
+          type: integer
+          minimum: 0
+          description: |
+            Full visible unruled history within the repository filter before state
+            selection and truncation, including on open pages. Zero with `kind`,
+            `raised_by` or an individual terminal state because these filters exclude escalations.
+        escalations_truncated:
+          type: boolean
+          description: |
+            True exactly when more than `EscalationListMax` visible state-matching
+            references qualify before paging. False with `kind`, `raised_by` or an
+            individual terminal state because these filters exclude escalations.
+        escalation_completeness_notice:
+          type: string
+          const: 'Escalations with decision_record_id, issue_ref outside owner/name#<n>, or run_id without a resolvable repository are omitted.'
+          description: Always present, even when no anchors were omitted.
     CrewMessage:
       type: object
       description: |
@@ -25202,9 +25266,9 @@ paths:
         stage waiting for a retry, a dispatch hold, a stopped host dispatcher,
         and a campaign's run-level decision marker.
 
-        **Not in this list.** Open captain requests: read
-        `GET /v0/captain-requests`, as the Web UI does. Open crew escalations
-        addressed to the captain: not listed anywhere here yet (#5937, #5940).
+        **Outside this queue.** Read `GET /v0/captain-requests` for open captain
+        requests and captain-addressed escalation references. Now skips the
+        references until #5940.
         An empty, complete list says nothing about either.
 
         **Server-check concerns (ADR-143 D1 / #5228).** A concern with
@@ -26644,42 +26708,56 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
     get:
       operationId: listCaptainRequests
-      summary: List captain requests
+      summary: List captain requests and crew escalation references
       description: |
-        E119.2 / #5934 (ADR-159 D5). Lists the caller's account's requests,
-        never another account's. Candidates are read without the state
-        filter; repositories the caller cannot see are dropped BEFORE the scan
-        cap; each candidate's state is re-checked against the chain fold; then
-        the matching set is ordered by open blocking references descending,
-        `raised_at` ascending, kind and number, and paged by offset cursor.
-        Appends nothing.
+        ADR-159 D5 (#5934, #5937). Reads the caller's account only. Rechecks
+        request state on the chain and lists captain-addressed root escalations
+        without an accepted or rejected ruling on their own send sequence on
+        the same chain. A run must resolve to its repository in that account.
+        Global anchors require a repository or a qualified issue. The read
+        appends nothing and is independent of notification delivery.
 
-        **Auth.** The identity guard runs first (as on raise). A token needs
-        `read:audit`. Operator-agent tokens may list. Each item is in the
-        caller's response form (D6): a session gets `CaptainRequest`, every
-        other credential the envelope block view.
+        Expired unruled roots enter history on a known terminal run or,
+        without a run, more than seven days after first expiry by default.
+        One instant per response governs history, ages and request staleness.
+        Repository visibility precedes counts, limits and pagination. Hidden
+        entries contribute no diagnostic or pagination metadata.
+
+        Order by open blocks descending (one for a known live anchor run),
+        exact raise or send time ascending, source (`captain_request` before
+        `crew_escalation`), then request kind word and numeric ID or numeric
+        crew sequence. Independently retain up to `EscalationListMax` references
+        in that order (default 2000). Offset cursors page the merged set without
+        a cross-page snapshot.
+
+        **Auth.** The identity guard runs first. Tokens need `read:audit`.
+        Operator-agent tokens may list. Sessions get structured requests.
+        Other credentials get the D6 envelope block under `request`. Both include
+        `open_blocks`. All callers get only the four reference fields for
+        escalations, without crew text or ruling controls.
       tags: [audit]
       parameters:
         - name: state
           in: query
           required: false
-          description: A request state, `closed` (any terminal state) or `all`. Default `open`.
+          description: Use `open` (default), `closed` or `all` for both sources. Specific terminal states select requests only.
           schema:
             type: string
             enum: [open, answered, done, declined, withdrawn, dismissed, retired, closed, all]
         - name: kind
+          description: Select requests of this kind, excluding escalations.
           in: query
           required: false
           schema: { type: string, enum: [decision, action] }
         - name: repository
           in: query
           required: false
-          description: Narrow to one repository (`owner/name`); an invisible repository is 403 `repo_forbidden`.
+          description: Narrow requests, references and history count to one repository. An invisible repository is 403 `repo_forbidden`.
           schema: { type: string }
         - name: raised_by
           in: query
           required: false
-          description: Narrow to one raising subject.
+          description: Select requests from one raising subject, excluding escalations.
           schema: { type: string }
         - name: limit
           in: query
@@ -26710,7 +26788,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '422':
           description: |
-            `captain_request_list_too_broad` — more than the scan cap (2000) of the caller's visible requests match; narrow with `state`, `kind`, `repository` or `raised_by` (`details.narrow_by`).
+            `captain_request_list_too_broad` — more than `ListScanMax` visible requests match (default 2000). References never trigger this error. Narrow with `state`, `kind`, `repository` or `raised_by` (`details.narrow_by`).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

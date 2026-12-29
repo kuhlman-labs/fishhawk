@@ -16,8 +16,8 @@ import (
 // and this queue does not list them:
 //   - Open captain requests (ADR-159). The Web UI reads GET /v0/captain-requests
 //     itself, beside this queue.
-//   - Open crew escalations addressed to the captain. Nothing lists them here
-//     yet: #5937 (the read) and #5940 (the queue kind).
+//   - Captain-addressed crew escalations appear by reference on that same
+//     route. Now skips them until #5940 and marks its list incomplete.
 
 // attentionDisposition is one table entry: exactly one of the two is set.
 type attentionDisposition struct {

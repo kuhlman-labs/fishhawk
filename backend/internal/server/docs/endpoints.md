@@ -15,7 +15,7 @@ The deploy record's `environment` label — the `environment` field of the KindD
 
 ## Captain-request routes (`captain_request.go`, `captain_request_answer.go`, E119.2 / #5934)
 
-`POST /v0/captain-requests` (raise), `GET /v0/captain-requests` (list), `GET /v0/captain-requests/{id}` (read, optional `wait`), and `POST /v0/captain-requests/{id}/answer`, `/withdraw` and `/dismiss` (ADR-159 D2, D3, D5, D6). Run-bound, first-officer-seat, watch-seat and host-dispatcher identities are refused on every route; operator agents are refused on answer and dismiss only. The authorization matrix, the one guard ladder, the uniform 404, the D6 response contract, the server-side derivations and the residuals are in [crew.md](crew.md) § Captain-request routes.
+`POST /v0/captain-requests` (raise), `GET /v0/captain-requests` (list requests and captain-addressed crew escalation references, #5937), `GET /v0/captain-requests/{id}` (read, optional `wait`), and `POST /v0/captain-requests/{id}/answer`, `/withdraw` and `/dismiss` (ADR-159 D2, D3, D5, D6). Run-bound, first-officer-seat, watch-seat and host-dispatcher identities are refused on every route; operator agents are refused on answer and dismiss only. The authorization matrix, the one guard ladder, the uniform 404, the D6 response contract, the server-side derivations and the residuals are in [crew.md](crew.md) § Captain-request routes.
 
 ## Run lifecycle endpoints
 

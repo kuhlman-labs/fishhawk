@@ -7,12 +7,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/concern"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/delegationconfirm"
 )
 
@@ -352,5 +354,54 @@ func TestCaptainRequestAnswer_LeavesRunGateConcernDelegationUnchanged(t *testing
 	}
 	if st := f.chainState(t, crRepo, reqID); st != captainrequest.StateAnswered {
 		t.Errorf("request state = %s, want answered", st)
+	}
+}
+
+func TestCaptainRequestList_ReferenceOnly(t *testing.T) {
+	now := crInstant
+	f := newCRPGWithNow(t, captainrequest.Limits{}, nil, func() time.Time { return now })
+	id := f.raise(t, f.alice(), crRepo, "Choose "+crProbeQuestion+"?")
+	msg := crEscalation(crewmessage.Anchor{Repository: crRepo})
+	root := f.crSend(t, msg, nil)
+	if err := f.pool.QueryRow(t.Context(), `SELECT ts FROM audit_entries WHERE sequence=$1`, root).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+	f.crSend(t, msg, &root)
+	f.crRule(t, "", root, "expired", now)
+	f.crRule(t, "", f.crSend(t, msg, nil), "accepted", now)
+	msg.RecipientRole = crewmessage.RoleReviewer
+	f.crSend(t, msg, nil)
+	msg.RecipientRole = crewmessage.RoleCaptain
+	msg.Type, msg.Payload = crewmessage.TypeNotice, crewmessage.Payload{Summary: "CREW-NOTICE"}
+	notice := f.crSend(t, msg, nil)
+	f.crAppend(t, "", crewmessage.CategoryEscalated, now, map[string]int64{"thread_root_sequence": notice})
+
+	for _, who := range []Identity{f.session("github:alice"), f.alice(), f.bearer(operatorAgentSubject, "read:audit")} {
+		w := f.do(t, "list", "", "state=all", "", who, nil)
+		p := crCheckPage(t, w, 0, false)
+		for _, marker := range []string{"CREW-SUMMARY", "CREW-DEFAULT", "CREW-TRADEOFFS", "CREW-EVIDENCE", "CREW-REASON", "CREW-NOTICE", "disposition", "ruling", "decide_crew_escalation"} {
+			if strings.Contains(w.Body.String(), marker) {
+				t.Errorf("leaked %q in %s", marker, w.Body)
+			}
+		}
+		if len(p.Items) != 2 || crItemID(t, p.Items[0]) != id || crItemID(t, p.Items[1]) != crRef(root) {
+			t.Fatalf("unexpected mixed body %s", w.Body)
+		}
+		var ref escalationReference
+		if json.Unmarshal(p.Items[1], &ref) != nil || ref.Anchor.Repository != crRepo || ref.AgeSeconds != 10 {
+			t.Fatalf("reference: %s", p.Items[1])
+		}
+		var request map[string]any
+		if json.Unmarshal(p.Items[0], &request) != nil || request["open_blocks"] != float64(0) {
+			t.Fatalf("request: %s", p.Items[0])
+		}
+		if who.SessionID != "" {
+			if request["kind"] != "decision" || request["question"] != "Choose "+crProbeQuestion+"?" || request["request"] != nil {
+				t.Fatal(request)
+			}
+		} else if len(request) != 2 || request["request"] == nil || crAssertEnveloped(t, who.Subject, w.Body.Bytes()) == 0 {
+			t.Fatalf("expected D6 request and open_blocks: %s", w.Body)
+		}
 	}
 }

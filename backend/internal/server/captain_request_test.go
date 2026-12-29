@@ -1,15 +1,21 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/captainrequest"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/identity"
 )
 
@@ -149,5 +155,79 @@ func TestCaptainRequestSession_RendererSelection(t *testing.T) {
 		if got := captainRequestSession(c.id); got != c.want {
 			t.Errorf("%+v = %v, want %v", c.id, got, c.want)
 		}
+	}
+}
+
+const crWantNotice = "Escalations with decision_record_id, issue_ref outside owner/name#<n>, or run_id without a resolvable repository are omitted."
+
+type crListPage struct {
+	Items     []json.RawMessage `json:"items"`
+	Closed    *int              `json:"closed_escalation_count"`
+	Truncated *bool             `json:"escalations_truncated"`
+	Notice    string            `json:"escalation_completeness_notice"`
+	Next      string            `json:"next_cursor"`
+}
+
+func crCheckPage(t *testing.T, w *httptest.ResponseRecorder, count int, truncated bool) crListPage {
+	t.Helper()
+	var p crListPage
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Items == nil ||
+		p.Closed == nil || *p.Closed != count || p.Truncated == nil || *p.Truncated != truncated || p.Notice != crWantNotice ||
+		(p.Next == "") == bytes.Contains(w.Body.Bytes(), []byte(`"next_cursor"`)) {
+		t.Fatalf("want 200 list with closed=%d truncated=%v, got %d %s", count, truncated, w.Code, w.Body)
+	}
+	return p
+}
+
+func TestCaptainRequestList_PageContract(t *testing.T) {
+	s := New(Config{Addr: "127.0.0.1:0", CaptainRequestDesk: captainrequest.NewDesk(nil, captainrequest.Options{})})
+	r := withIdentity(httptest.NewRequest("GET", "/v0/captain-requests", nil), Identity{Subject: "github:alice", SessionID: "session"})
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	req := captainrequest.Listed{Request: &captainrequest.Request{
+		Raised: captainrequest.NewRaisedPayload(captainrequest.ID{Kind: captainrequest.KindDecision, Number: 7}, &captainrequest.RaiseInput{
+			Repository: crRepo, Kind: captainrequest.KindDecision, Question: "Release the migration?",
+			Options: []captainrequest.Option{{Label: "Release", Recommended: true}, {Label: "Wait"}},
+		}),
+		RaisedAt: now.Add(-time.Hour), State: captainrequest.StateOpen, RaisedBySubject: "github:alice", RaisedByActorKind: "user",
+	}}
+	ref := captainrequest.Listed{Escalation: &captainrequest.Escalation{
+		SentSequence: 42, SenderRole: crewmessage.RolePlanner, Anchor: crewmessage.Anchor{IssueRef: "acme/app#17"}, SentAt: now.Add(-2500 * time.Millisecond),
+	}}
+	for _, tc := range []struct {
+		name, next string
+		items      []captainrequest.Listed
+		closed     int
+		truncated  bool
+	}{
+		{"empty", "", nil, 0, false},
+		{"mixed", "", []captainrequest.Listed{req, ref}, 0, false},
+		{"truncated", "offset", []captainrequest.Listed{ref}, 3, true},
+		{"final", "", []captainrequest.Listed{ref}, 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			s.writeCaptainRequestList(w, r, captainrequest.ListResult{Items: tc.items, AsOf: now, ClosedEscalationCount: tc.closed, EscalationsTruncated: tc.truncated}, tc.next)
+			page := crCheckPage(t, w, tc.closed, tc.truncated)
+			if page.Next != tc.next || len(page.Items) != len(tc.items) {
+				t.Fatal(w.Body)
+			}
+			if len(tc.items) > 0 {
+				var fields map[string]any
+				if json.Unmarshal(page.Items[len(tc.items)-1], &fields) != nil || len(fields) != 4 || fields["sent_sequence"] != float64(42) ||
+					fields["age_seconds"] != float64(2) || fields["sender_role"] != "planner" || crJSON(t, fields["anchor"]) != `{"issue_ref":"acme/app#17"}` {
+					t.Fatalf("reference fields: %v", fields)
+				}
+			}
+			if tc.name == "mixed" {
+				golden, err := os.ReadFile(filepath.Join(pkgSrcDir, "..", "..", "..", "testdata", "wire", "captain_request_list.json"))
+				var pretty bytes.Buffer
+				if e := json.Indent(&pretty, bytes.TrimSpace(w.Body.Bytes()), "", "  "); e != nil {
+					t.Fatal(e)
+				}
+				if err != nil || !bytes.Equal(bytes.TrimSpace(golden), pretty.Bytes()) {
+					t.Fatalf("mixed wire fixture (%v), got %s", err, w.Body)
+				}
+			}
+		})
 	}
 }
