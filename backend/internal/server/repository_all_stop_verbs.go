@@ -89,13 +89,49 @@ func (s *Server) allStopVerbGuard(w http.ResponseWriter, r *http.Request) (*uuid
 	return partition, nil, true
 }
 
-// allStopStoreOr503 answers 503 repository_all_stop_unavailable when no store
-// is wired: the verbs never pretend a stop was recorded.
-func (s *Server) allStopStoreOr503(w http.ResponseWriter, r *http.Request, repo string) bool {
+// allStopAct names the /v0/all-stop request a 503 answer is about.
+type allStopAct string
+
+const (
+	allStopActStatus  allStopAct = "status"
+	allStopActEngage  allStopAct = "engage"
+	allStopActRelease allStopAct = "release"
+)
+
+// allStopUnconfirmedMessages are the 503 texts of the all-stop requests
+// (#6631). The admission points' text ("nothing is admitted") is wrong here:
+// they fail closed while the record is unreadable, but after a failed engage, or
+// once the record is readable again, the repository may not be stopped at all.
+var allStopUnconfirmedMessages = map[allStopAct]string{
+	allStopActStatus: "the all stop record could not be read: it is unknown whether this repository is stopped. " +
+		"Retry; if it keeps failing, read the backend log. Until then do not rely on a stop",
+	allStopActEngage: "the all stop could not be confirmed: do not assume that this repository is stopped. " +
+		"Read the stops with fishhawk_all_stop action=status, and engage again if none is listed with you as its owner and with your reason. " +
+		"If the status cannot be read either, the stop is still unconfirmed",
+	allStopActRelease: "the release could not be confirmed: do not assume that the all stop is released. " +
+		"Read the stops with fishhawk_all_stop action=status, and release again if it is still engaged. " +
+		"If the status cannot be read either, the release is still unconfirmed",
+}
+
+// writeAllStopUnconfirmed answers 503 repository_all_stop_unavailable for a
+// failed status read, and for an engage or a release that failed or whose
+// outcome is unknown. writeError logs
+// the cause beside the answer's error_ref and never renders it.
+func (s *Server) writeAllStopUnconfirmed(w http.ResponseWriter, r *http.Request, repo string, act allStopAct, err error) {
+	s.writeError(w, r, http.StatusServiceUnavailable, allStopUnavailableCode,
+		allStopUnconfirmedMessages[act], map[string]any{"repo": repo, internalCauseKey: err.Error()})
+}
+
+// errAllStopStoreMissing is the cause logged when no all stop store is wired.
+var errAllStopStoreMissing = errors.New("no all stop store is wired")
+
+// allStopStoreForAct answers the act's 503 when no store is wired: the verbs
+// never pretend a stop was recorded.
+func (s *Server) allStopStoreForAct(w http.ResponseWriter, r *http.Request, repo string, act allStopAct) bool {
 	if s.cfg.AllStopStore != nil {
 		return true
 	}
-	s.writeRepositoryAllStopUnavailable(w, r, repo, errors.New("no all stop store is wired"))
+	s.writeAllStopUnconfirmed(w, r, repo, act, errAllStopStoreMissing)
 	return false
 }
 
@@ -277,7 +313,7 @@ func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
 		s.writeAllStopReadRefusal(w, r, repo, v)
 		return
 	}
-	if !s.allStopStoreOr503(w, r, repo) {
+	if !s.allStopStoreForAct(w, r, repo, allStopActStatus) {
 		return
 	}
 	accountID := id.AccountID
@@ -286,12 +322,12 @@ func (s *Server) handleGetAllStop(w http.ResponseWriter, r *http.Request) {
 	}
 	partition, err := allStopPartition(accountID)
 	if err != nil {
-		s.writeRepositoryAllStopUnavailable(w, r, repo, err)
+		s.writeAllStopUnconfirmed(w, r, repo, allStopActStatus, err)
 		return
 	}
 	vis, err := s.cfg.AllStopStore.ReadVisible(r.Context(), partition, repo)
 	if err != nil {
-		s.writeRepositoryAllStopUnavailable(w, r, repo, err)
+		s.writeAllStopUnconfirmed(w, r, repo, allStopActStatus, err)
 		return
 	}
 	now := time.Now().UTC()
@@ -403,7 +439,7 @@ func (s *Server) handleAllStopEngage(w http.ResponseWriter, r *http.Request) {
 		s.watchAllStopEngage(w, r, *seat, partition, req)
 		return
 	}
-	if !s.allStopStoreOr503(w, r, req.Repo) {
+	if !s.allStopStoreForAct(w, r, req.Repo, allStopActEngage) {
 		return
 	}
 	id := IdentityFrom(r.Context())
@@ -421,7 +457,7 @@ func (s *Server) handleAllStopEngage(w http.ResponseWriter, r *http.Request) {
 		})
 	})
 	if err != nil {
-		s.writeAllStopVerbError(w, r, req.Repo, err, "", nil)
+		s.writeAllStopVerbError(w, r, req.Repo, allStopActEngage, err, "", nil)
 		return
 	}
 	stop := allstop.Stop{
@@ -603,7 +639,7 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 			"acknowledgment is required: 1..1000 bytes acknowledging the stop's reason", map[string]any{"field": "acknowledgment"})
 		return
 	}
-	if !s.allStopStoreOr503(w, r, req.Repo) {
+	if !s.allStopStoreForAct(w, r, req.Repo, allStopActRelease) {
 		return
 	}
 	ctx := r.Context()
@@ -612,7 +648,7 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	// Resolve the stop among those binding the caller's partition.
 	scope, err := s.cfg.AllStopStore.ReadAdmission(ctx, allstop.AdmissionScope{AccountID: partition, Repo: req.Repo})
 	if err != nil {
-		s.writeRepositoryAllStopUnavailable(w, r, req.Repo, err)
+		s.writeAllStopUnconfirmed(w, r, req.Repo, allStopActRelease, err)
 		return
 	}
 	var target *allstop.Stop
@@ -625,11 +661,11 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	if target == nil {
 		for _, rel := range scope.Released {
 			if rel.Stop.StopID == req.StopID {
-				s.writeAllStopVerbError(w, r, req.Repo, allstop.ErrStopAlreadyReleased, "", nil)
+				s.writeAllStopVerbError(w, r, req.Repo, allStopActRelease, allstop.ErrStopAlreadyReleased, "", nil)
 				return
 			}
 		}
-		s.writeAllStopVerbError(w, r, req.Repo, allstop.ErrStopNotFound, "", nil)
+		s.writeAllStopVerbError(w, r, req.Repo, allStopActRelease, allstop.ErrStopNotFound, "", nil)
 		return
 	}
 	if seat != nil {
@@ -647,7 +683,7 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 	if !owner {
 		auth, err := s.resolveAllStopAuthority(ctx, partition, req.Repo, id)
 		if err != nil {
-			s.writeRepositoryAllStopUnavailable(w, r, req.Repo, err)
+			s.writeAllStopUnconfirmed(w, r, req.Repo, allStopActRelease, err)
 			return
 		}
 		in.Authority, predicateBasis = auth.authority, auth.predicateBasis
@@ -663,7 +699,7 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 			// one included) holds a run or campaign of the repository.
 			related, err := s.cfg.AllStopStore.Related(ctx, partition, req.Repo)
 			if err != nil {
-				s.writeRepositoryAllStopUnavailable(w, r, req.Repo, err)
+				s.writeAllStopUnconfirmed(w, r, req.Repo, allStopActRelease, err)
 				return
 			}
 			in.UnverifiedViaForeignNullRow = !related
@@ -677,7 +713,7 @@ func (s *Server) handleAllStopRelease(w http.ResponseWriter, r *http.Request) {
 		return allstop.Release(st, in)
 	})
 	if err != nil {
-		s.writeAllStopVerbError(w, r, req.Repo, err, predicateBasis, target)
+		s.writeAllStopVerbError(w, r, req.Repo, allStopActRelease, err, predicateBasis, target)
 		return
 	}
 	resumed := s.resumeMergeQueueAfterAllStopRelease(ctx, req.Repo)
@@ -734,7 +770,8 @@ func (s *Server) resumeMergeQueueAfterAllStopRelease(ctx context.Context, repo s
 // (allStopReadAuthz: read:runs AND the repository-visibility mirror): a
 // caller GET refuses (a write:runs-only bearer, a mirror denial or fault)
 // reads the withheld rule and no owner_subjects. The 403 itself is unchanged.
-func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, repo string, err error, predicateBasis string, target *allstop.Stop) {
+// An error with no answer of its own is act's unconfirmed 503.
+func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, repo string, act allStopAct, err error, predicateBasis string, target *allstop.Stop) {
 	if s.writeWatchAllStopExpiryRefusal(w, r, err, time.Now().UTC()) {
 		return
 	}
@@ -795,6 +832,6 @@ func (s *Server) writeAllStopVerbError(w http.ResponseWriter, r *http.Request, r
 		s.writeError(w, r, http.StatusBadRequest, "validation_failed",
 			"stop_id is required", map[string]any{"field": "stop_id"})
 	default:
-		s.writeRepositoryAllStopUnavailable(w, r, repo, err)
+		s.writeAllStopUnconfirmed(w, r, repo, act, err)
 	}
 }

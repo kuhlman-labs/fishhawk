@@ -188,6 +188,9 @@ The server enables these verbs only through its PENDING allow-list entries.
 | Operator review re-run (`POST /v0/runs/{id}/reviews/rerun`) | 409 before any row |
 
 A read error answers 503 `repository_all_stop_unavailable` at every point.
+The `/v0/all-stop` routes answer the same code with their own texts (#6631): a
+failed status read leaves it unknown whether the repository is stopped, and a
+failed engage or release is unconfirmed, so read the status and repeat it if needed.
 
 **Drain rule.** Running stages and in-flight forge calls continue. By the
 operator's reading of ADR-151 D5, review rounds that complete an admitted stage

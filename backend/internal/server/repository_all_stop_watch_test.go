@@ -640,6 +640,38 @@ func TestAllStopEngage_WatchAudienceDeadline503(t *testing.T) {
 	}
 }
 
+// TestAllStopWatch_UnconfirmedText (#6631): the watch arm's failed engage and
+// release carry the act's own 503 text too, with one refusal row each.
+func TestAllStopWatch_UnconfirmedText(t *testing.T) {
+	const cause = "SECRET-dsn-detail"
+	for name, tc := range map[string]struct {
+		act   allStopAct
+		fail  func(*watchAllStopFixture)
+		cause string
+	}{
+		"engage, no store":        {allStopActEngage, func(f *watchAllStopFixture) { f.s.cfg.AllStopStore = nil }, errAllStopStoreMissing.Error()},
+		"engage, apply fails":     {allStopActEngage, func(f *watchAllStopFixture) { f.store.applyErr = errors.New(cause) }, cause},
+		"release, no store":       {allStopActRelease, func(f *watchAllStopFixture) { f.s.cfg.AllStopStore = nil }, errAllStopStoreMissing.Error()},
+		"release, admission read": {allStopActRelease, func(f *watchAllStopFixture) { f.store.readErr = errors.New(cause) }, cause},
+		"release, apply fails":    {allStopActRelease, func(f *watchAllStopFixture) { f.store.applyErr = errors.New(cause) }, cause},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newWatchAllStopFixture(t)
+			stop := f.engageWatchStop(t, f.seat.Generation)
+			tc.fail(f)
+			body := watchEngageBody(allStopVerbRepo, inHours(1))
+			if tc.act == allStopActRelease {
+				body = releaseBody(allStopVerbRepo, stop.StopID)
+			}
+			w := f.serve(t, http.MethodPost, "/v0/all-stop/"+string(tc.act), body, false)
+			requireAllStopUnconfirmed(t, w, tc.act, tc.cause)
+			if got := f.refusalRows(t); len(got) != 1 || got[0] != allStopUnavailableCode {
+				t.Fatalf("refusal rows = %v, want one %s", got, allStopUnavailableCode)
+			}
+		})
+	}
+}
+
 // TestAllStopWatch_ReleaseOwnStop: the watch releases the stop its own
 // generation engaged: 200, release_basis owner, the release row carries
 // notice_runs and the original expiry, the stop clears.
@@ -731,7 +763,7 @@ func TestAllStopReleaseForbidden_ReleaseByUsesTargetVisibility(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/v0/all-stop/release", nil)
 			req = req.WithContext(context.WithValue(req.Context(), ctxKeyIdentity, tc.id))
 			w := httptest.NewRecorder()
-			f.s.writeAllStopVerbError(w, req, allStopVerbRepo, allstop.ErrReleaseForbidden, "none", &target)
+			f.s.writeAllStopVerbError(w, req, allStopVerbRepo, allStopActRelease, allstop.ErrReleaseForbidden, "none", &target)
 			var env struct {
 				Error struct {
 					Details struct {
