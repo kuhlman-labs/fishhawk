@@ -1,0 +1,39 @@
+{
+  "items": [
+    {
+      "reference": "acme/app D7",
+      "repository": "acme/app",
+      "id": "D7",
+      "kind": "decision",
+      "state": "open",
+      "stale": false,
+      "raised_by": "github:alice",
+      "raised_by_actor_kind": "user",
+      "raised_at": "2026-01-02T11:00:00Z",
+      "question": "Release the migration?",
+      "options": [
+        {
+          "key": "A",
+          "label": "Release",
+          "recommended": true
+        },
+        {
+          "key": "B",
+          "label": "Wait"
+        }
+      ],
+      "open_blocks": 0
+    },
+    {
+      "sent_sequence": 42,
+      "sender_role": "planner",
+      "anchor": {
+        "issue_ref": "acme/app#17"
+      },
+      "age_seconds": 2
+    }
+  ],
+  "closed_escalation_count": 0,
+  "escalations_truncated": false,
+  "escalation_completeness_notice": "Escalations with decision_record_id, issue_ref outside owner/name#\u003cn\u003e, or run_id without a resolvable repository are omitted."
+}

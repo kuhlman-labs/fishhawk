@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
 )
 
 // listSeed appends a raised entry for in on account's chain at the given
@@ -60,17 +62,26 @@ func (f *deskFixture) list(t *testing.T, p ListParams) []ID {
 	if p.Visible == nil {
 		p.Visible = allowAll
 	}
-	items, err := f.desk.List(context.Background(), p)
+	result, err := f.desk.List(context.Background(), p)
 	if err != nil {
 		t.Fatalf("list %+v: %v", p, err)
 	}
-	return listedIDs(items)
+	return listedIDs(t, result.Items)
 }
 
-func listedIDs(items []Listed) []ID {
+func listedRequest(t *testing.T, it Listed) *Request {
+	t.Helper()
+	if it.Request == nil || it.Escalation != nil {
+		t.Fatalf("expected request only, got %+v", it)
+	}
+	return it.Request
+}
+
+func listedIDs(t *testing.T, items []Listed) []ID {
+	t.Helper()
 	out := []ID{}
 	for _, it := range items {
-		out = append(out, it.Request.ID())
+		out = append(out, listedRequest(t, it).ID())
 	}
 	return out
 }
@@ -114,12 +125,12 @@ func TestDeskList_TenantScoped(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if ids := listedIDs(got); !reflect.DeepEqual(ids, tc.want) {
+		if ids := listedIDs(t, got.Items); !reflect.DeepEqual(ids, tc.want) {
 			t.Errorf("%s: listed %v, want %v", tc.name, ids, tc.want)
 		}
-		for _, it := range got {
-			if !reflect.DeepEqual(it.Request.AccountID, tc.account) {
-				t.Errorf("%s: %s belongs to account %v", tc.name, it.Request.ID(), it.Request.AccountID)
+		for _, it := range got.Items {
+			if req := listedRequest(t, it); !reflect.DeepEqual(req.AccountID, tc.account) {
+				t.Errorf("%s: %s belongs to account %v", tc.name, req.ID(), req.AccountID)
 			}
 		}
 	}
@@ -163,10 +174,10 @@ func TestDeskList_Filters(t *testing.T) {
 	}
 	for _, p := range []ListParams{{State: "bogus"}, {State: "Open"}, {Kind: "fyi"}} {
 		p.Account, p.Visible = f.acct, allowAll
-		items, err := f.desk.List(ctx, p)
+		result, err := f.desk.List(ctx, p)
 		var fe *FieldError
-		if !errors.As(err, &fe) || Code(err) != CodeInvalid || items != nil {
-			t.Errorf("%+v: (%v, %v), want ErrInvalid and no items", p, items, err)
+		if !errors.As(err, &fe) || Code(err) != CodeInvalid || !reflect.DeepEqual(result, ListResult{}) {
+			t.Errorf("%+v: (%v, %v), want ErrInvalid and no items", p, result, err)
 		}
 	}
 }
@@ -216,9 +227,12 @@ func TestDeskList_ChainAuthoritative(t *testing.T) {
 			t.Errorf("%s: listed %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	items, err := f.desk.List(ctx, ListParams{Account: f.acct, Visible: allowAll})
-	if err != nil || len(items) != 1 || items[0].Request.State != StateOpen || items[0].Request.Terminal != nil {
-		t.Fatalf("open list = (%+v, %v), want the FOLDED open request", items, err)
+	result, err := f.desk.List(ctx, ListParams{Account: f.acct, Visible: allowAll})
+	if err != nil || len(result.Items) != 1 {
+		t.Fatalf("open list = (%+v, %v), want one request", result, err)
+	}
+	if req := listedRequest(t, result.Items[0]); req.State != StateOpen || req.Terminal != nil {
+		t.Fatalf("open list = (%+v, %v), want the FOLDED open request", result, err)
 	}
 }
 
@@ -247,11 +261,11 @@ func TestDeskList_VisibilityBeforeCap(t *testing.T) {
 	}
 	for _, state := range []string{"open", ListStateAll} {
 		clear(calls)
-		items, err := f.desk.List(ctx, ListParams{Account: f.acct, State: state, Visible: visible})
+		result, err := f.desk.List(ctx, ListParams{Account: f.acct, State: state, Visible: visible})
 		if err != nil {
 			t.Fatalf("%s: %v, want one item (hidden requests must not count toward the cap)", state, err)
 		}
-		if ids := listedIDs(items); !reflect.DeepEqual(ids, []ID{shown}) {
+		if ids := listedIDs(t, result.Items); !reflect.DeepEqual(ids, []ID{shown}) {
 			t.Fatalf("%s: listed %v, want [%s]", state, ids, shown)
 		}
 		if !reflect.DeepEqual(calls, map[string]int{"o/hidden": 1, "o/shown": 1}) {
@@ -261,13 +275,13 @@ func TestDeskList_VisibilityBeforeCap(t *testing.T) {
 
 	listSeed(t, f, f.acct, raiserSubject, qBody("o/shown", "Shown two?"), testBase)
 	listSeed(t, f, f.acct, raiserSubject, qBody("o/shown", "Shown three?"), testBase)
-	if items, err := f.desk.List(ctx, ListParams{Account: f.acct, Visible: visible}); err != nil || len(items) != 3 {
-		t.Fatalf("three visible at ListScanMax 3 = (%d items, %v), want 3 and no error", len(items), err)
+	if result, err := f.desk.List(ctx, ListParams{Account: f.acct, Visible: visible}); err != nil || len(result.Items) != 3 {
+		t.Fatalf("three visible at ListScanMax 3 = (%d items, %v), want 3 and no error", len(result.Items), err)
 	}
 	listSeed(t, f, f.acct, raiserSubject, qBody("o/shown", "Shown four?"), testBase)
-	items, err := f.desk.List(ctx, ListParams{Account: f.acct, Visible: visible})
-	if !errors.Is(err, ErrListTooBroad) || Code(err) != CodeListTooBroad || items != nil {
-		t.Fatalf("four visible = (%v, %v), want ErrListTooBroad", items, err)
+	result, err := f.desk.List(ctx, ListParams{Account: f.acct, Visible: visible})
+	if !errors.Is(err, ErrListTooBroad) || Code(err) != CodeListTooBroad || !reflect.DeepEqual(result, ListResult{}) {
+		t.Fatalf("four visible = (%v, %v), want ErrListTooBroad", result, err)
 	}
 	// Narrowing to the hidden repository's state lists nothing, still no
 	// refusal: the hidden five are never counted.
@@ -294,9 +308,9 @@ func TestDeskList_ScanMaxDefault(t *testing.T) {
 func TestDeskList_NilVisibleRefused(t *testing.T) {
 	f := newDeskFixture(t, Options{})
 	listSeed(t, f, f.acct, raiserSubject, qBody("o/r", "Visible?"), testBase)
-	items, err := f.desk.List(context.Background(), ListParams{Account: f.acct})
-	if !errors.Is(err, errListNoVisibility) || items != nil {
-		t.Fatalf("nil Visible = (%v, %v), want errListNoVisibility and no items", items, err)
+	result, err := f.desk.List(context.Background(), ListParams{Account: f.acct})
+	if !errors.Is(err, errListNoVisibility) || !reflect.DeepEqual(result, ListResult{}) {
+		t.Fatalf("nil Visible = (%v, %v), want errListNoVisibility and no items", result, err)
 	}
 }
 
@@ -308,11 +322,11 @@ func TestDeskList_VisibleErrorPropagated(t *testing.T) {
 	f := newDeskFixture(t, Options{})
 	listSeed(t, f, f.acct, raiserSubject, qBody("o/r", "Visible?"), testBase)
 	probe := errors.New("visibility mirror unavailable")
-	items, err := f.desk.List(context.Background(), ListParams{
+	result, err := f.desk.List(context.Background(), ListParams{
 		Account: f.acct, Visible: func(context.Context, string) (bool, error) { return true, probe },
 	})
-	if !errors.Is(err, probe) || items != nil {
-		t.Fatalf("Visible error = (%v, %v), want the probe error and no items", items, err)
+	if !errors.Is(err, probe) || !reflect.DeepEqual(result, ListResult{}) {
+		t.Fatalf("Visible error = (%v, %v), want the probe error and no items", result, err)
 	}
 }
 
@@ -375,19 +389,20 @@ func TestDeskList_OpenBlocks(t *testing.T) {
 	all.Blocks = []Block{{BlockRun, runOpen}, {BlockCampaign, campOpen}, {BlockRequest, reqOpen.String()}, {BlockRun, runDone}, {BlockIssue, "1"}}
 	want[listSeed(t, f, f.acct, raiserSubject, all, testBase)] = 3
 
-	items, err := f.desk.List(ctx, ListParams{Account: f.acct, Repository: "o/r", Visible: allowAll})
+	result, err := f.desk.List(ctx, ListParams{Account: f.acct, Repository: "o/r", Visible: allowAll})
 	if err != nil {
 		t.Fatal(err)
 	}
 	seen := 0
-	for _, it := range items {
-		w, ok := want[it.Request.ID()]
+	for _, it := range result.Items {
+		req := listedRequest(t, it)
+		w, ok := want[req.ID()]
 		if !ok {
 			continue
 		}
 		seen++
 		if it.OpenBlocks != w {
-			t.Errorf("%s (%v): OpenBlocks = %d, want %d", it.Request.ID(), it.Request.Raised.Blocks, it.OpenBlocks, w)
+			t.Errorf("%s (%v): OpenBlocks = %d, want %d", req.ID(), req.Raised.Blocks, it.OpenBlocks, w)
 		}
 	}
 	if seen != len(want) {
@@ -408,13 +423,13 @@ func TestDeskList_Stale(t *testing.T) {
 	closed := listSeed(t, f, f.acct, raiserSubject, qBody("o/r", "Closed old?"), now.Add(-2*age))
 	f.answer(t, f.acct, "o/r", closed)
 
-	items, err := f.desk.List(context.Background(), ListParams{Account: f.acct, State: ListStateAll, Now: now, Visible: allowAll})
+	result, err := f.desk.List(context.Background(), ListParams{Account: f.acct, State: ListStateAll, Now: now, Visible: allowAll})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := map[ID]bool{}
-	for _, it := range items {
-		got[it.Request.ID()] = it.Stale
+	for _, it := range result.Items {
+		got[listedRequest(t, it).ID()] = it.Stale
 	}
 	if want := map[ID]bool{atAge: false, over: true, closed: false}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("stale = %v, want %v", got, want)
@@ -470,7 +485,7 @@ func TestSortListed(t *testing.T) {
 			[]ID{{KindDecision, 9}, {KindDecision, 10}}},
 	} {
 		SortListed(tc.in)
-		if got := listedIDs(tc.in); !reflect.DeepEqual(got, tc.want) {
+		if got := listedIDs(t, tc.in); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: order %v, want %v", tc.name, got, tc.want)
 		}
 		for _, it := range tc.in {
@@ -478,5 +493,131 @@ func TestSortListed(t *testing.T) {
 				t.Fatalf("source kind %q, want captain_request", it.Source())
 			}
 		}
+	}
+}
+
+func TestDeskList_EscalationFilters(t *testing.T) {
+	f := newDeskFixture(t, Options{Now: func() time.Time { t.Fatal("Desk clock sampled despite override"); return time.Time{} }})
+	now := testBase.Add(10 * 24 * time.Hour)
+	listSeed(t, f, f.acct, raiserSubject, qBody(escalationRepo, "Release?"), testBase)
+	other := "orchard/other"
+	var roots []int64
+	for _, repo := range []string{escalationRepo, other} {
+		anchor := crewmessage.Anchor{Repository: repo}
+		old := f.escalation(t, "", anchor, testBase)
+		f.disposition(t, "", old.Sequence, "expired", testBase)
+		if repo == other {
+			anchor = crewmessage.Anchor{RunID: seedRunIn(t, f.pool, f.acct, repo, "running")}
+		}
+		roots = append(roots, f.escalation(t, anchor.RunID, anchor, testBase).Sequence)
+	}
+	calls := map[string]int{}
+	deny := false
+	read := func(p ListParams, count, requests int, want ...int64) {
+		t.Helper()
+		clear(calls)
+		p.Account, p.Now = f.acct, now
+		p.Visible = func(_ context.Context, repo string) (bool, error) {
+			calls[repo]++
+			if calls[repo] > 1 {
+				return false, errors.New("second lookup changed")
+			}
+			return !deny || repo != escalationRepo, nil
+		}
+		got, err := f.desk.List(t.Context(), p)
+		if err != nil || got.AsOf != now || got.ClosedEscalationCount != count || got.EscalationsTruncated {
+			t.Fatalf("filters %+v: result %+v, err %v, want closed %d", p, got, err, count)
+		}
+		var seqs []int64
+		var reqs []Listed
+		for _, item := range got.Items {
+			if item.Escalation != nil {
+				if item.Request != nil || item.Source() != "crew_escalation" {
+					t.Fatalf("mixed variant %+v", item)
+				}
+				seq := item.Escalation.SentSequence
+				if (seq == roots[1] && item.OpenBlocks != 1) || (seq == roots[0] && item.OpenBlocks != 0) {
+					t.Fatalf("open blocks for sequence %d = %d, want one for live run and zero for repository", seq, item.OpenBlocks)
+				}
+				seqs = append(seqs, seq)
+			} else {
+				reqs = append(reqs, item)
+			}
+		}
+		slices.Sort(seqs)
+		if !slices.Equal(seqs, want) || len(listedIDs(t, reqs)) != requests {
+			t.Fatalf("filters %+v: got %d requests and %v, want %d and %v", p, len(reqs), seqs, requests, want)
+		}
+	}
+	read(ListParams{}, 2, 1, roots...)
+	if !reflect.DeepEqual(calls, map[string]int{escalationRepo: 1, other: 1}) {
+		t.Fatal(calls)
+	}
+	deny = true
+	read(ListParams{}, 1, 0, roots[1])
+	deny = false
+	read(ListParams{Repository: escalationRepo}, 1, 1, roots[0])
+	if !reflect.DeepEqual(calls, map[string]int{escalationRepo: 1}) {
+		t.Fatal(calls)
+	}
+	read(ListParams{Repository: other}, 1, 0, roots[1])
+	read(ListParams{Kind: KindAction}, 0, 0)
+	read(ListParams{Kind: KindDecision}, 0, 1)
+	read(ListParams{RaisedBy: raiserSubject}, 0, 1)
+	for _, state := range AllStates[1:] {
+		read(ListParams{State: string(state)}, 0, 0)
+	}
+
+	probe := errors.New("crew visibility")
+	got, err := f.desk.List(t.Context(), ListParams{Account: f.acct, Now: now, Visible: func(_ context.Context, repo string) (bool, error) {
+		if repo == other {
+			return false, probe
+		}
+		return true, nil
+	}})
+	if !errors.Is(err, probe) || !reflect.DeepEqual(got, ListResult{}) {
+		t.Fatalf("crew visibility: %+v, %v", got, err)
+	}
+}
+
+func TestDeskList_EscalationLimitDefault(t *testing.T) {
+	f := newDeskFixture(t, Options{})
+	want := DefaultLimits().EscalationListMax
+	msg := escalationMessage(crewmessage.Anchor{Repository: escalationRepo})
+	if _, err := f.pool.Exec(t.Context(), `
+		INSERT INTO audit_entries (id, account_id, ts, category, payload, entry_hash)
+		SELECT gen_random_uuid(), $1, $2, $3, jsonb_build_object('message', $4::jsonb), lpad(to_hex(i), 64, '0')
+		FROM generate_series(1, $5::int) AS i`,
+		f.acct, testBase, crewmessage.CategorySent, mustJSON(t, msg), want+1); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{0, -1} {
+		limits := DefaultLimits()
+		limits.ListScanMax, limits.EscalationListMax = 1, limit
+		desk := NewDesk(f.pool, Options{Limits: limits})
+		got, err := desk.List(t.Context(), ListParams{Account: f.acct, Visible: allowAll})
+		if err != nil || len(got.Items) != want || !got.EscalationsTruncated {
+			t.Errorf("limit %d: got %d items, truncated %t, err %v, want %d and truncated",
+				limit, len(got.Items), got.EscalationsTruncated, err, want)
+		}
+	}
+}
+
+func TestSortListed_Mixed(t *testing.T) {
+	ref := func(seq int64, at time.Time, n int) Listed {
+		return Listed{Escalation: &Escalation{SentSequence: seq, SentAt: at, OpenBlocks: n}, OpenBlocks: n}
+	}
+	later := testBase.Add(time.Microsecond)
+	want := []Listed{
+		listed(KindDecision, 1, later, 2), ref(13, later, 1),
+		ref(12, testBase, 0), listed(KindAction, 9, later, 0), listed(KindAction, 10, later, 0),
+		listed(KindDecision, 9, later, 0), listed(KindDecision, 10, later, 0),
+		ref(9, later, 0), ref(10, later, 0),
+	}
+	got := slices.Clone(want)
+	slices.Reverse(got)
+	SortListed(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("D5 mixed order: got %+v want %+v", got, want)
 	}
 }

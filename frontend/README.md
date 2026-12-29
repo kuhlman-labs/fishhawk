@@ -159,8 +159,9 @@ segment, and never in a normal checkout.
 
 ## Now, the home page
 
-`/` renders `src/routes/now.tsx` from `GET /v0/attention` (decisions) and
-`GET /v0/work` (work in progress and shipped work). `useLive` checks both every
+`/` renders `src/routes/now.tsx` from `GET /v0/attention` (decisions),
+`GET /v0/captain-requests` (captain requests and escalation references) and
+`GET /v0/work` (work in progress and shipped work). `useLive` checks these every
 30 seconds while the tab is visible.
 
 - **Never a false all-clear.** "Nothing needs you" needs a complete, current
@@ -168,12 +169,12 @@ segment, and never in a normal checkout.
   and a failed check labels the old data with its time and pauses decisions.
 - **Nothing moves while someone reads.** A changed list waits behind "Show 2
   new".
-- **The server ranks and names.** Rows keep the server's order. A kind or state
-  this client doesn't know is shown as unknown, never as healthy.
+- **The server ranks and names.** Rows keep the server's order. Unknown work
+  states are shown as unknown. See Captain requests for skipped list entries.
 - **Work with a waiting decision is listed once**, so the sections add up to the
   total. The total is left out when either list is incomplete.
-- **One wire fixture.** The tests read `testdata/wire/attention_list.json`, which
-  the backend's end-to-end test pins. Don't write a second copy.
+- **Shared wire fixtures.** The backend pins `testdata/wire/attention_list.json`
+  and `testdata/wire/captain_request_list.json`. Now tests read both directly.
 
 `/runs` and `/campaigns` are the two lists under "All work"
 (`src/routes/all-work.tsx`). Published GitHub comments link to `/runs/...` and
@@ -219,14 +220,22 @@ Now lists the open ones after the decisions (`src/now/needs.ts`), and each has a
 screen at `/requests/<repository>/<number>` (`src/requests/`); the repository can have
 more than two parts.
 
-- **They aren't in the attention queue yet.** Now reads
-  `GET /v0/captain-requests` itself. If that read fails, Now never says that
-  nothing needs you. A server without the feature has none to miss.
+- **Pagination.** Now follows `next_cursor` even past pages with no requests.
+  It reads up to 20 pages of 200 entries within one eight-second deadline.
+  A remaining cursor, `escalations_truncated`, a timeout or a failed page
+  keeps earlier requests visible with an incomplete check. Only an unconfigured
+  first response means the server has no requests.
+- **Interim display until #5940.** Now links only recognized session decisions
+  and actions, in server order. It skips escalation references and unfamiliar
+  or conflicting shapes without adding rows, links or controls. When both
+  reads finish and Now skips entries, it says it cannot show them yet.
+  A read failure keeps the loading warning. Either way, Now shows a lower
+  bound or an incomplete check and never an all-clear. The fixed escalation
+  notice alone does not affect completeness.
 - **All of it is the asker's text**, including the command, which Fishhawk never
   runs, and the name an asker gives itself, which proves nothing.
 - **An answer is an instruction to the asker.** It approves no work and changes
   no step, and the screen says so.
-- Crew escalations aren't shown yet (#5937, #5940).
 
 ## Work pages
 

@@ -455,7 +455,7 @@ The v0 REST API exposes **213 operations** across the paths below, generated fro
 | `POST` | `/v0/captain/relinquish` | Relinquish the captain seat |
 | `POST` | `/v0/captain/claim` | Claim a vacant captain seat |
 | `POST` | `/v0/captain-requests` | Raise a captain request |
-| `GET` | `/v0/captain-requests` | List captain requests |
+| `GET` | `/v0/captain-requests` | List captain requests and crew escalation references |
 | `GET` | `/v0/captain-requests/{id}` | Read one captain request, optionally waiting for it to close |
 | `POST` | `/v0/captain-requests/{id}/answer` | Answer a captain request |
 | `POST` | `/v0/captain-requests/{id}/withdraw` | Withdraw a captain request (the raiser) |
