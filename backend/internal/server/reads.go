@@ -906,10 +906,11 @@ func (s *Server) handleListGlobalAudit(w http.ResponseWriter, r *http.Request) {
 	// Run-less crew_message_* rows (#6036, V4/L5) and the run-less
 	// crew_escalation_page, push_notification_sent and
 	// push_notification_failed rows of a repository-anchored escalation page
-	// (#5769), interim under ADR-106: withheld here from a run-bound subject,
+	// (#5769) and watch all-stop page history (#6186), interim under
+	// ADR-106: withheld here from a run-bound subject,
 	// also one holding read:audit, by the rule the tenant withhold below
 	// shares (isRunlessWithheldEntry), category-named read included;
-	// run-anchored rows are unaffected.
+	// the subject filter above already dropped any misanchored watch page.
 	entries = watchClearanceWithholdRunlessCrewFromRunBound(entries, id.Subject)
 	// Repository all stop rows (E116.1 / #5710, V4): withheld from an
 	// anonymous caller, category-named read included.
@@ -1228,6 +1229,14 @@ func isRestrictedScopeOverlapCategory(cat string) bool {
 		cat == categoryCampaignDependenciesDropped || cat == categoryPlanDefect
 }
 
+// Watch all-stop pages belong on the global chain. The run-less rules
+// below cover those rows. Also reject a page incorrectly anchored to a
+// run on both list reads, where the run-less rules cannot protect it.
+func isRestrictedScopeOverlapEntry(e *audit.Entry) bool {
+	return isRestrictedScopeOverlapCategory(e.Category) ||
+		(e.RunID != nil && e.Category == runlessWatchPageCategory)
+}
+
 // isDispatchHoldDetailCategory reports whether cat carries cross-run dispatch
 // hold targets or hold-renewal/delay details withheld from run-bound subjects
 // and callers lacking read:audit.
@@ -1286,7 +1295,7 @@ func withholdRestrictedAuditWithoutScope(entries []*audit.Entry, id Identity) []
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e != nil && (isRestrictedScopeOverlapCategory(e.Category) || isDispatchHoldDetailCategory(e.Category) ||
+		if e != nil && (isRestrictedScopeOverlapEntry(e) || isDispatchHoldDetailCategory(e.Category) ||
 			isWatchActDetailCategory(e.Category) || isCaptainRequestAuditCategory(e.Category)) {
 			continue
 		}
@@ -1299,12 +1308,14 @@ func withholdRestrictedAuditWithoutScope(entries []*audit.Entry, id Identity) []
 }
 
 func withholdScopeOverlapFromRunBound(entries []*audit.Entry, subject string) []*audit.Entry {
-	if !isRunBoundSubject(subject) && !watchseat.IsSubject(subject) {
+	watch := watchseat.IsSubject(subject)
+	if !isRunBoundSubject(subject) && !watch {
 		return entries
 	}
 	out := make([]*audit.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e != nil && isRestrictedScopeOverlapCategory(e.Category) {
+		// Keep watch page history private even without the global route fence.
+		if e != nil && (isRestrictedScopeOverlapEntry(e) || (watch && e.Category == runlessWatchPageCategory)) {
 			continue
 		}
 		out = append(out, e)
@@ -1496,6 +1507,11 @@ func withholdDispatchHoldDetailFromRunBound(entries []*audit.Entry, subject stri
 // before the revert stay on the chain (approval condition 1 of #5769).
 const runlessCrewEscalationPageCategory = "crew_escalation_page"
 
+// Keep this persisted spelling and its read policy on rollback (#6186).
+// Page history outlives its producers. TestWatchPageAudit_AfterRevert pins
+// it to allstop.CategoryWatchPage without requiring any delivery code.
+const runlessWatchPageCategory = "repository_all_stop_watch_page"
+
 // runlessOpenCategories is the allow list of categories whose RUN-LESS
 // (RunID nil) rows GET /v0/audit returns to a caller lacking read:audit, an
 // anonymous one included. Every other run-less row is withheld from that
@@ -1526,6 +1542,8 @@ func isRunlessClosedEntry(e *audit.Entry) bool {
 // issue_title repeats the message's own words; and the three rows a
 // repository-anchored escalation page writes on the account's global chain
 // (#5769), which carry the captain subject, the repository or the outcome.
+// Watch all-stop page history (#6186) shares the run-less policy and
+// also has an independent restriction on run-anchored rows.
 var runlessWithheldCategories = map[string]bool{
 	crewmessage.CategorySent:                    true,
 	CategoryCrewMessageDelivered:                true,
@@ -1533,6 +1551,7 @@ var runlessWithheldCategories = map[string]bool{
 	crewmessage.CategoryEscalated:               true,
 	CategoryCrewWorkRequestFiled:                true,
 	runlessCrewEscalationPageCategory:           true,
+	runlessWatchPageCategory:                    true,
 	issuecomment.CategoryPushNotificationSent:   true,
 	issuecomment.CategoryPushNotificationFailed: true,
 }
@@ -1571,7 +1590,8 @@ func isRunlessWithheldEntry(e *audit.Entry) bool {
 // the anchor-conditioned run-less rules into the registry). It is an input
 // to the #4599 registry design: this withhold is ANCHOR-CONDITIONED, and a
 // category-only readability flag cannot say "withhold only when run_id is
-// nil": the same eight categories are run-bound readable on a run anchor.
+// nil": the crew and push categories stay readable on a run anchor.
+// A watch all-stop page is withheld on either anchor (#6186).
 // The registry needs a per-anchor rule (or this filter stays beside it).
 // Guarded by TestWatchClearanceGlobalFeed_RunBoundWithholdsRunlessCrew and
 // TestRunBoundWithholdsRunlessEscalationPageAndPushRows. A revert of #6036

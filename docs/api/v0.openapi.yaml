@@ -24988,7 +24988,7 @@ paths:
   /v0/audit:
     get:
       operationId: listGlobalAudit
-      summary: Search the cross-chain audit log
+      summary: Search the cross-chain audit log (watch all-stop page history requires read:audit and excludes run-bound callers and watch seats)
       description: |
         Cross-chain feed for the audit-log search surface (#211): returns
         per-run rows AND global-chain rows (token issuance, OAuth sign-in,
@@ -25066,6 +25066,12 @@ paths:
         are unaffected. All of these run-less entries are also withheld
         from a caller lacking `read:audit` (anonymous and scopeless bearers),
         and those that belong to no account from a caller signed in to one.
+        Watch all-stop page history (`repository_all_stop_watch_page`)
+        is run-less. Even if a row has a run anchor, the feed omits it
+        for run-bound callers, watch seats and callers lacking `read:audit`,
+        before pagination and even when the request names the category.
+        An authorized operator bound to an account sees only that account's
+        pages. An unpartitioned operator can also read pages without an account.
         A watch bearer is refused this route `403 watch_route_forbidden`.
 
         **Run-less entries need `read:audit`.** An entry without a `run_id`
@@ -25075,7 +25081,7 @@ paths:
         `split_parent_closed`. Read the others, such as
         `ops_probe_failed`, with a token holding `read:audit` or a
         signed-in session (an admin one where repo-scoped visibility
-        applies). Run-anchored entries are unaffected.
+        applies). Run-anchored entries remain subject to category restrictions.
 
         **Repository all stop rows (E116.1 / #5710).** The run-less
         global-chain categories `repository_all_stop_engaged` and
