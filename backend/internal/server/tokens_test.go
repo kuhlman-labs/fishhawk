@@ -1584,6 +1584,8 @@ type loginDevice struct {
 	fakeIdentityProvider
 	owner, holder              identity.ForgeUser
 	verifications, permissions int
+	// strictErr fails only the numbered read. verifyErr fails both.
+	strictErr error
 }
 
 func newLoginDevice() *loginDevice {
@@ -1596,6 +1598,9 @@ func newLoginDevice() *loginDevice {
 
 func (d *loginDevice) VerifyDeviceIdentity(context.Context, string) (identity.ForgeUser, error) {
 	d.verifications++
+	if d.strictErr != nil {
+		return identity.ForgeUser{}, d.strictErr
+	}
 	return d.owner, d.verifyErr
 }
 
@@ -1617,6 +1622,14 @@ func (i *loginIssuer) IssueOAuth(ctx context.Context, subject string, scopes []s
 		return nil, i.fail
 	}
 	return i.OAuthIssuer.IssueOAuth(ctx, subject, scopes, provider)
+}
+
+func (i *loginIssuer) IssueIdentifiedOAuth(ctx context.Context, user identity.ForgeUser, scopes []string) (*apitoken.Token, error) {
+	i.ordinary++
+	if i.fail != nil {
+		return nil, i.fail
+	}
+	return i.OAuthIssuer.(apitoken.IdentifiedIssuer).IssueIdentifiedOAuth(ctx, user, scopes)
 }
 
 func (i *loginIssuer) IssueRatificationOAuth(ctx context.Context, user identity.ForgeUser) (*apitoken.Token, error) {
@@ -1795,6 +1808,67 @@ func TestTokenLoginRatification_NoRoutes(t *testing.T) {
 		if w := tokenRequest(t, s, method, path, "", nil); w.Code != 404 {
 			t.Errorf("%s = %d, want 404", route, w.Code)
 		}
+	}
+}
+
+// TestTokenLogin_AccountNumber: an ordinary sign-in stores the verified number,
+// and still works without one when the provider cannot verify it.
+func TestTokenLogin_AccountNumber(t *testing.T) {
+	user := ratificationTestUser()
+	for _, tc := range []struct {
+		name   string
+		change func(*loginDevice, *Config)
+		status int
+		bound  bool
+	}{
+		{"stored", func(*loginDevice, *Config) {}, 201, true},
+		{"provider without the capability", func(d *loginDevice, c *Config) {
+			c.IdentityProviders["github"] = struct{ identity.IdentityProvider }{d}
+		}, 201, false},
+		{"unsupported forge root", func(d *loginDevice, _ *Config) { d.strictErr = identity.ErrUnsafeBase }, 201, false},
+		{"answer without a number", func(d *loginDevice, _ *Config) { d.strictErr = identity.ErrInvalidForgeUser }, 201, false},
+		{"incomplete owner", func(d *loginDevice, _ *Config) { d.owner.UserID = 0 }, 201, false},
+		{"padded login", func(d *loginDevice, _ *Config) { d.owner.Subject = "github:  alice  " }, 201, false},
+		{"issuer without the capability", func(_ *loginDevice, c *Config) {
+			c.APITokenRepo = struct{ apitoken.OAuthIssuer }{c.APITokenRepo.(apitoken.OAuthIssuer)}
+		}, 201, false},
+		{"token of another client", func(d *loginDevice, _ *Config) { d.strictErr = identity.ErrTokenClientMismatch }, 401, false},
+		{"owner of another forge", func(d *loginDevice, _ *Config) {
+			d.owner = identity.ForgeUser{Provider: "gitlab", Subject: "gitlab:alice", Host: "forge.example", UserID: 1}
+		}, 401, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := pgtest.NewPool(t)
+			var logs bytes.Buffer
+			d := newLoginDevice()
+			cfg, _ := ratifyConfig(pool, "github", d, &logs)
+			tc.change(d, &cfg)
+			w := rawLogin(New(cfg), loginJSON(t, loginSecret, `["read:runs"]`))
+			if w.Code != tc.status {
+				t.Fatalf("login = %d: %s", w.Code, w.Body.String())
+			}
+			if tc.status != 201 {
+				checkLoginCounts(t, pool, 0, 0)
+				return
+			}
+			if strings.Contains(w.Body.String(), "forge_") {
+				t.Fatal("the answer names the account number")
+			}
+			var created apiTokenCreatedResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+				t.Fatal(err)
+			}
+			host, uid := "", int64(0)
+			if tc.bound {
+				host, uid = user.Host, user.UserID
+			}
+			// Without a number the login-only read names the subject.
+			if fallback := d.verifyCalls == 1; fallback == (tc.bound || tc.name == "issuer without the capability") || created.Subject != d.subject {
+				t.Fatalf("fallback read ran = %v, subject = %q", fallback, created.Subject)
+			}
+			checkLoginRow(t, pool, created, host, uid)
+			checkLoginAudit(t, pool, "api_token_issued", w.Header().Get("X-Request-ID"), "", created, host, uid)
+		})
 	}
 }
 
@@ -2153,10 +2227,10 @@ func checkLoginRow(t *testing.T, pool *pgxpool.Pool, created apiTokenCreatedResp
 	}
 	if host == "" {
 		if dbHost != nil || dbID != nil {
-			t.Error("ordinary token has forge binding")
+			t.Error("token has a forge binding")
 		}
 	} else if dbHost == nil || *dbHost != host || dbID == nil || *dbID != uid {
-		t.Error("dedicated token missing exact forge binding")
+		t.Error("token missing exact forge binding")
 	}
 	return hash
 }
@@ -2187,9 +2261,9 @@ func TestTokenLoginRatification_Postgres(t *testing.T) {
 						c.Token == "" || strings.Count(w.Body.String(), c.Token) != 1 || strings.Contains(w.Body.String(), `"forge_`) {
 						t.Fatal("bad mint response")
 					}
-					host, uid, want := "", int64(0), cfg.OperatorDefaultScopes
+					host, uid, want := strings.TrimPrefix(f.root, "https://"), f.owner.Load(), cfg.OperatorDefaultScopes
 					if dedicated {
-						host, uid, want = strings.TrimPrefix(f.root, "https://"), f.owner.Load(), []string{"adr:ratify"}
+						want = []string{"adr:ratify"}
 					}
 					if !slices.Equal(c.Scopes, want) {
 						t.Fatalf("mint scopes = %v, want %v", c.Scopes, want)

@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -259,7 +261,7 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 			err = identity.ErrInvalidForgeUser
 		}
 	} else {
-		subject, err = idp.VerifyAccessToken(r.Context(), req.AccessToken)
+		owner, subject, err = verifyOrdinaryLogin(r.Context(), idp, req.AccessToken)
 		if err == nil && identity.ProviderOf(subject) != provider {
 			err = identity.ErrInvalidForgeUser
 		}
@@ -303,6 +305,8 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 	var tok *apitoken.Token
 	if ratify {
 		tok, err = dedicated.IssueRatificationOAuth(r.Context(), owner)
+	} else if identified, ok := issuer.(apitoken.IdentifiedIssuer); ok && owner.Valid() && !slices.Contains(scopes, apitoken.RatificationScope) {
+		tok, err = identified.IssueIdentifiedOAuth(r.Context(), owner, scopes)
 	} else {
 		tok, err = issuer.IssueOAuth(r.Context(), subject, scopes, provider)
 	}
@@ -319,6 +323,29 @@ func (s *Server) handleTokenLoginMint(w http.ResponseWriter, r *http.Request) {
 		apiTokenResponse: toTokenResponse(tok),
 		Token:            tok.PlainText,
 	})
+}
+
+// verifyOrdinaryLogin returns the token owner's subject, and the numeric
+// account with its host when the provider can verify one. An ordinary sign-in
+// does not need the number: a forge root or an answer the stricter read refuses
+// falls back to the login alone, and that token stores no number. Both reads
+// check first that the deployment's own client issued the token.
+func verifyOrdinaryLogin(ctx context.Context, idp identity.IdentityProvider, token string) (identity.ForgeUser, string, error) {
+	if device, ok := idp.(identity.DeviceIdentityProvider); ok {
+		owner, err := device.VerifyDeviceIdentity(ctx, token)
+		// The login-only read trims the name, and a subject must not depend on
+		// which read produced it.
+		_, login, _ := strings.Cut(owner.Subject, ":")
+		if err == nil && owner.Valid() && login == strings.TrimSpace(login) {
+			return owner, owner.Subject, nil
+		}
+		_, endpoint := errors.AsType[*identity.EndpointError](err)
+		if err != nil && !endpoint && !errors.Is(err, identity.ErrInvalidForgeUser) {
+			return identity.ForgeUser{}, "", err
+		}
+	}
+	subject, err := idp.VerifyAccessToken(ctx, token)
+	return identity.ForgeUser{}, subject, err
 }
 
 // PostgreSQL messages and Detail can contain the failing row.

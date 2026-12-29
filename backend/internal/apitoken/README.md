@@ -16,7 +16,7 @@ untenanted: the identity resolves accountless (the operator view).
 |---|---|---|---|
 | `POST /v0/tokens`, tenanted caller | `IssueForAccount` | caller's account | the minted bearer must not leave the caller's account |
 | `POST /v0/tokens`, untenanted caller | `Issue` | NULL | operator caller; unchanged |
-| `POST /v0/tokens/login` | `IssueOAuth` or `IssueRatificationOAuth` | NULL | both device-login paths check operator-repo permission without a bearer account |
+| `POST /v0/tokens/login` | `IssueIdentifiedOAuth`, `IssueOAuth` or `IssueRatificationOAuth` | NULL | every device-login path checks operator-repo permission without a bearer account |
 | `fishhawkd token issue` | `Issue` | NULL, by design | operator bootstrap credential; its holder already has database access |
 | first-officer seat attach | `Issue` | NULL at the row | bearerAuth binds a seat identity to its anchor's account at auth time (`resolveFirstOfficerSeat`) |
 
@@ -40,9 +40,17 @@ to the independently observed permission holder and check the required
 permission. The issuer validates that observation before generating a secret.
 One `CreateOAuthToken` insert stores the hash, fully qualified subject, provider,
 `oauth` method, canonical forge authority (including any explicit port),
-positive numeric forge user ID and exactly `["adr:ratify"]`. Ordinary OAuth
-and static issuance leave both forge columns NULL, even if a custom token
+positive numeric forge user ID and exactly `["adr:ratify"]`. Static issuance
+and `IssueOAuth` leave both forge columns NULL, even if a custom token
 spells the reserved scope.
+
+**Ordinary sign-ins store the account too.** `IssueIdentifiedOAuth` writes the
+same two columns for an ordinary `fishhawk token login`, so that a later holder
+of the same login is not taken for the user who signed in. It refuses
+`adr:ratify`. A dedicated credential therefore needs both: the columns
+and the sole scope `adr:ratify`. Ordinary tokens issued before this change, and sign-ins
+whose provider could not verify the number, keep NULL. Signing in again stores
+it. Tokens of the OAuth server (`fho_`) have no such columns.
 
 **The `api_tokens` row is authoritative.** Appending `api_token_issued` is
 best effort. Its absence cannot invalidate a committed credential, and an
@@ -93,7 +101,8 @@ SELECT id, auth_method IS NOT DISTINCT FROM 'oauth' AS oauth,
 ```
 
 0141 adds no defaults or backfill. Immediately after migration, before
-enabling issuance, confirm this count is zero.
+enabling issuance, confirm this count is zero. Later it also counts ordinary
+sign-ins.
 
 ```sql
 SELECT count(*) AS unexpected_bindings
@@ -105,9 +114,22 @@ Scope promotion only widens eligible
 subsets of the operator defaults. Those defaults exclude `adr:ratify`, so
 neither a dedicated credential nor a custom literal scope is promoted.
 Promotion cannot create proof. Review, revoke or reissue affected custom
-tokens. Only fresh opt-in login obtains a binding. Missing inventory leaves
+tokens. Only a fresh login obtains a binding. Missing inventory leaves
 impact unknown. Shipping without operator migration requires `migrated=0`
 and no unresolved impact.
+
+A server version from before ordinary sign-ins stored the account takes any
+stored account as proof for a repository rule, so an ordinary token could claim
+a vacant captain seat there. Do not run such a version beside the new one, and
+before a rollback to it revoke the ordinary tokens that store an account. Their
+owners sign in again afterwards. This read-only query lists them.
+
+```sql
+SELECT id, subject, provider, created_at FROM api_tokens
+ WHERE forge_user_id IS NOT NULL AND revoked_at IS NULL
+   AND scopes <> ARRAY['adr:ratify']::text[]
+ ORDER BY created_at, id;
+```
 
 Quiesce issuance for rollback, revoke affected IDs and verify ordinary
 siblings still work. Keep 0141 for a binary rollback. If schema reversal
