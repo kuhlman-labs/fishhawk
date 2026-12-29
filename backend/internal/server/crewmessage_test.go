@@ -354,19 +354,23 @@ func TestCrewSenderRoleForStage(t *testing.T) {
 }
 
 func TestCrewAccountVisible(t *testing.T) {
-	a, b := uuid.New(), uuid.New()
+	a, b, runID := uuid.New(), uuid.New(), uuid.New()
 	for _, tc := range []struct {
-		name     string
-		id, row  *uuid.UUID
-		expected bool
+		name, account string
+		row           crewmessage.Row
+		want          bool
 	}{
-		{"no_identity_account", nil, &a, true},
-		{"untenanted_row", &a, nil, true},
-		{"same", &a, &a, true},
-		{"other", &a, &b, false},
+		{"unbound_null", "", crewmessage.Row{}, true},
+		{"unbound_owned", "", crewmessage.Row{AccountID: &a}, true},
+		{"own", a.String(), crewmessage.Row{AccountID: &a}, true},
+		{"foreign", a.String(), crewmessage.Row{AccountID: &b}, false},
+		{"bound_null", a.String(), crewmessage.Row{}, false},
+		{"malformed", "invalid", crewmessage.Row{AccountID: &a}, false},
+		{"null_run", a.String(), crewmessage.Row{RunID: &runID}, true},
+		{"foreign_run", a.String(), crewmessage.Row{RunID: &runID, AccountID: &b}, false},
 	} {
-		if got := crewAccountVisible(tc.id, tc.row); got != tc.expected {
-			t.Errorf("%s: crewAccountVisible = %v, want %v", tc.name, got, tc.expected)
+		if got := crewAccountVisible(crewReader{account: tc.account}, tc.row); got != tc.want {
+			t.Errorf("%s: crewAccountVisible = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

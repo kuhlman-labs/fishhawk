@@ -453,33 +453,50 @@ func TestCrewConvert_RefusalLadder(t *testing.T) {
 	requireNothingConverted(t, f, runID, seq)
 }
 
-// TestCrewConvert_AccountGate: a run-less finding in account A is not found
-// for an identity in account B — and reaches the type gate for account A.
+// A hidden finding must reach neither the anchor diagnostic nor a write.
 func TestCrewConvert_AccountGate(t *testing.T) {
 	f := newCrewPG(t)
-	ctx := context.Background()
-	acctA, acctB := uuid.New(), uuid.New()
-	for i, a := range []uuid.UUID{acctA, acctB} {
-		if _, err := f.pool.Exec(ctx, `INSERT INTO accounts (id, account_key) VALUES ($1, $2)`, a, "crew-convert-"+strconv.Itoa(i)+"-"+a.String()); err != nil {
-			t.Fatalf("seed account: %v", err)
-		}
-	}
-	row, err := f.mailbox.Send(ctx, crewmessage.SendParams{
-		RawMessage: []byte(crewDoc("finding", "architect", "planner", `{"issue_ref":"kuhlman-labs/fishhawk#2"}`, `{"summary":"ACCT"}`)),
-		Actor:      crewmessage.Actor{Kind: audit.ActorSystem, Subject: "test:architect"},
-		AccountID:  &acctA,
-	})
-	if err != nil {
-		t.Fatalf("seed: %v", err)
-	}
+	f.seedAccounts(t)
 	s := newConvertServer(f, concern.NewPostgresRepository(f.pool))
-	as := func(acct uuid.UUID) func(*http.Request) *http.Request {
-		return func(r *http.Request) *http.Request {
-			return injectIdentity(r, Identity{Subject: "github:op", TokenID: "tok", Scopes: []string{"write:stages"}, AccountID: acct.String()})
-		}
+	writer := func(account string) crewDecorator { return asIdentity(crewBearer(account, "write:stages")) }
+	missing := convertFinding(t, s, crewMissingSequence, "", writer(crewAccountA))
+	runID := f.accountRun(t, crewAccountB)
+	for _, tc := range []struct{ name, account string }{
+		{"no_account", ""}, {"foreign", crewAccountB}, {"own", crewAccountA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seq := f.send(t, crewDoc("finding", "", "planner", `{"issue_ref":"kuhlman-labs/fishhawk#2"}`, `{"summary":"ACCT"}`), writer(tc.account)).SentSequence
+			for _, reader := range []string{crewAccountA, ""} {
+				w := convertFinding(t, s, seq, "", writer(reader))
+				if reader != "" && tc.account != reader {
+					requireCrewMissing(t, w, missing)
+				} else {
+					requireCrewRefusal(t, w, http.StatusUnprocessableEntity, "crew_message_not_finding")
+					var env errorEnvelope
+					if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil || env.Error.Details["reason"] != "run_less_anchor" {
+						t.Fatalf("anchor validation = %s", w.Body)
+					}
+				}
+				requireNothingConverted(t, f, runID, seq)
+				if n := f.count(t, crewmessage.CategoryDisposed); n != 0 {
+					t.Fatalf("run-less dispositions = %d", n)
+				}
+			}
+		})
 	}
-	requireCrewRefusal(t, convertFinding(t, s, row.SentSequence, "", as(acctB)), http.StatusNotFound, "crew_message_not_found")
-	requireCrewRefusal(t, convertFinding(t, s, row.SentSequence, "", as(acctA)), http.StatusUnprocessableEntity, "crew_message_not_finding")
+	t.Run("convertible_foreign_run", func(t *testing.T) {
+		seq := seedCrewMail(t, f, runID, crewmessage.TypeFinding, crewmessage.RolePlanner, "foreign finding")
+		denied := convertFinding(t, s, seq, "", writer(crewAccountA))
+		requireNothingConverted(t, f, runID, seq)
+		if n := f.count(t, crewmessage.CategoryDisposed); n != 0 {
+			t.Errorf("foreign dispositions = %d", n)
+		}
+		requireCrewMissing(t, denied, missing)
+		decodeConvert(t, convertFinding(t, s, seq, "", writer(crewAccountB)))
+		if len(concernsOn(t, f, runID)) != 1 || f.count(t, crewmessage.CategoryDisposed) != 1 || f.count(t, CategoryCrewFindingConverted) != 1 || f.count(t, CategoryCrewFindingConvertFailed) != 0 || crewRowState(t, f, seq) != crewmessage.StateAccepted {
+			t.Fatal("owner did not convert the finding exactly once")
+		}
+	})
 }
 
 // TestCrewConvert_NoConcernStage: a run with no plan or implement stage has
