@@ -70,14 +70,15 @@ func (c *observedSocket) Close() error {
 }
 
 type sessionProbe struct {
-	dials, closes atomic.Int32
-	params        map[string]string
-	queries       []string
-	deadlines     []time.Time
-	configure     func(*pgx.ConnConfig)
-	startup       func(map[string]string)
-	afterConnect  func()
-	afterQuery    func()
+	dials, closes       atomic.Int32
+	firstDial, observed time.Time
+	params              map[string]string
+	queries             []string
+	deadlines           []time.Time
+	configure           func(*pgx.ConnConfig)
+	startup             func(map[string]string)
+	afterConnect        func()
+	afterQuery          func()
 }
 
 func (p *sessionProbe) factory() sessionFactory {
@@ -88,7 +89,9 @@ func (p *sessionProbe) factory() sessionFactory {
 		}
 		dial := cfg.DialFunc
 		cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
-			p.dials.Add(1)
+			if p.dials.Add(1) == 1 {
+				p.firstDial = time.Now()
+			}
 			c, err := dial(ctx, network, address)
 			if err != nil {
 				return nil, err
@@ -113,6 +116,12 @@ func (p *sessionProbe) TraceConnectEnd(_ context.Context, _ pgx.TraceConnectEndD
 }
 
 func (p *sessionProbe) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if d.SQL == installedQuery {
+		p.observed = time.Time{}
+		if len(d.Args) > 5 {
+			p.observed, _ = d.Args[5].(time.Time)
+		}
+	}
 	p.queries = append(p.queries, d.SQL)
 	deadline, _ := ctx.Deadline()
 	p.deadlines = append(p.deadlines, deadline)
@@ -123,6 +132,37 @@ func (p *sessionProbe) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.Trace
 	if p.afterQuery != nil {
 		p.afterQuery()
 	}
+}
+
+func TestObserverProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), timescale.D(time.Second))
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	now := time.Now()
+	args := []any{"service", 141, nil, 123, now.Add(-time.Second), now, now.Add(time.Second)}
+	var p sessionProbe
+	trace := func(sql string, args []any, want time.Time) {
+		t.Helper()
+		i := len(p.queries)
+		defer func() {
+			if failure := recover(); failure != nil {
+				t.Fatalf("trace %d panicked: %v", i, failure)
+			}
+		}()
+		got := p.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: sql, Args: args})
+		if got != ctx || len(p.queries) != i+1 || p.queries[i] != sql ||
+			len(p.deadlines) != i+1 || !p.deadlines[i].Equal(deadline) || !p.observed.Equal(want) {
+			t.Fatalf("trace %d observed=%v want=%v", i, p.observed, want)
+		}
+	}
+	trace(insertObservation, args, time.Time{})
+	for _, bad := range [][]any{nil, args[:5], {nil, nil, nil, nil, nil, "time"}} {
+		trace(installedQuery, args[:6], now)
+		trace(installedQuery, bad, time.Time{})
+	}
+	trace(installedQuery, args, now)
+	args[5] = now.Add(time.Second)
+	trace(refreshQuery, args, now)
 }
 
 func requireSessionExit(t *testing.T, db *fixture, s *ownerSession) {

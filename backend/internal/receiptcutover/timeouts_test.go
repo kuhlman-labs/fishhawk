@@ -206,6 +206,10 @@ func waitAfterObservation(t *testing.T, pastAcquisition bool) {
 		acquisition, total = total, acquisition
 	}
 	a := timedDriver(t, db, acquisition, total)
+	var obs *receiptObsTrial
+	if !pastAcquisition {
+		obs = receiptObsFollow(t, db, a)
+	}
 	resume := make(chan struct{})
 	trace := &timeoutTrace{sessionProbe: &a.sessionProbe, inserted: make(chan struct{}), resume: resume}
 	a.configure = func(cfg *pgx.ConnConfig) { cfg.Tracer = trace }
@@ -245,6 +249,11 @@ func waitAfterObservation(t *testing.T, pastAcquisition bool) {
 		}
 		checkGranted(t, reader, a.id.PID, true, locks)
 	} else {
+		pause := obs.stall(t)
+		obs.outstanding(t, pause, reader)
+		if a.closes.Load() != 0 || time.Since(ev.Started) >= window {
+			t.Fatal("observer read started too late to witness watchdog expiry")
+		}
 		select {
 		case <-a.b.done:
 			if a.closes.Load() != 1 || !errors.Is(a.b.failure, errTotal) {
@@ -252,6 +261,11 @@ func waitAfterObservation(t *testing.T, pastAcquisition bool) {
 			}
 		case <-ctx.Done():
 			t.Fatal("watchdog did not stop stalled installation")
+		}
+		obs.outstanding(t, pause, reader)
+		pause.resume <- nil
+		if err := pause.call.join(t); err != nil {
+			t.Fatal(err)
 		}
 	}
 	close(resume)
@@ -270,6 +284,8 @@ func waitAfterObservation(t *testing.T, pastAcquisition bool) {
 		requireOutcome(t, r, err, unknown, "install: "+errTotal.Error()+"\ncutover rollback unconfirmed")
 		refusalTrace(t, a, insertObservation, sessionQuery)
 		a.checkExit(t, db, r, true, 0, 1)
+		ev := finishReceiptObserver(obs.o, obs.binding, receiptObsTerminal{result: r})
+		obs.check(t, db, a, r, ev, receiptObsMissing)
 		if trace.rollback.Err == nil {
 			t.Fatal("unknown despite successful rollback")
 		}

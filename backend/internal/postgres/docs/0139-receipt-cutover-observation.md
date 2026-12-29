@@ -287,6 +287,55 @@ after a successful independent check returns and any probe locks are
 released. Include pauses, gaps and uncertainty. Equality fails. Neither
 final SQL, a visible commit nor writer latency establishes timely release.
 
+### Passive release check
+
+Only tests call the dormant [observer](../../receiptcutover/README.md#independent-release-evidence).
+It has its own read-only session, verifier and deadline. **Guard S18** in
+[receiptObsAccept](../../receiptcutover/observer_session.go) requires its
+login to equal the migration owner's. This is an open test assumption.
+Only the authority's designation and a separate session distinguish the
+observer. ADR-177, ADR-178 and ADR-179 leave the login unspecified.
+Reconsider S18 and settle the login with the deployment authority before
+any production caller. Refuse evidence on insufficient visibility. Do not
+add privileges, switch roles or use another service.
+
+During exclusion use catalogs only. Each read runs in its own autocommit
+statement, including both PID-only activity reads around one complete
+lock inventory. A shared transaction can cache activity. Require the same
+owner, database, `public.runs` OID, granted SHARE ROW EXCLUSIVE mode,
+virtual transaction, top-level XID and transaction grant across samples.
+This relies on one transaction without savepoint rollback. Ignore empty
+samples before acquisition. The first grant pins the PID, backend start
+and XID even if a later loss or change ends continuity. The first upper
+includes its reply. The confirming lower precedes the activity read.
+
+After a terminal result require owner exit and zero locks for that PID,
+including the session migration key. A live owner, exit between reads
+or a remaining lock means pending. Only then may the observer repeat a
+check on the same session. After clearance match the sole unfiltered
+committed row, including the inserted instant if supplied. Release requires
+a witnessed grant and a row `xmin` equal to its pinned XID. If the cutover
+ends before the observer's first look, an otherwise fitting row is
+`unwitnessed` and supplies no release evidence.
+Repeat full clearance before ending the release upper bound. Include all
+setup, wait and read intervals from the original pre-dial start. Charge
+the larger wall or monotonic delta plus both errors for each upper step.
+Use the smaller delta less both errors, floored at zero, for each lower
+step. An uncovered gap invalidates timing. Keep database and client clocks
+separate. Only the deployment authority decides whether the bounds suffice.
+
+| Event | Result and readback in the fixture | Release bound |
+| --- | --- | --- |
+| Refusal | refused, no read | none |
+| Confirmed rollback | aborted, missing | withheld even for a match |
+| Failed send or stalled INSERT at total expiry | unknown, missing | none |
+| Lost reply, grant sampled before COMMIT | unknown, matched | measured |
+| Acknowledged COMMIT, observer opened after exit | committed, unwitnessed | none |
+| Latched COMMIT, grant sampled twice | committed, matched | measured late |
+
+Missing, mismatched or unavailable data never supplies a release bound.
+An observer cannot change the driver result or authorize another submission.
+
 ### Cutover failure and recovery
 
 Stop on failure or uncertainty. Cancel outstanding work and roll back on
@@ -336,7 +385,21 @@ commit. Missing proof blocks expiry.
 ## Integrated verification
 
 Run the [two-profile matrix](../../receiptcutover/README.md#integrated-verification)
-at the integrated SHA. The original 0139 sqlc comparison applies only to
+at the same integrated SHA on PostgreSQL 16.16 Docker bootstrap and
+the runner gate socket. Require peer start, XID and row visibility on both,
+including gate without superuser or all-stats access. Reject skips and
+external substitutions. At scales 1 and 5 check the late grant through
+3 and 15 s, pending with the migration key, then release with a matching
+row. Test-only coverage assumes 1 ms endpoint errors and charged gaps
+at most 4 and 20 s respectively. The stalled INSERT must time out
+without publishing. The late test adds only 100 or 500 ms to its
+existing wait. Three short trials separately stall, cancel and interrupt
+the observer while the original owner proceeds.
+Limit [added scale-5 test time](../../receiptcutover/README.md#observer-test-cost)
+to 6 s using new test times plus growth per extended test. Track the
+four-minute package target separately in #6578.
+
+The original 0139 sqlc comparison applies only to
 the 0138 → 0139 schema change. For that comparison regenerate all entries
 with the same sqlc version in separate disposable exports of those two
 revisions. Allow only an unused observation model in `models.go` or no
