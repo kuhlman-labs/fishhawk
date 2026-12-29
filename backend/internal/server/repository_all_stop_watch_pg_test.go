@@ -3,11 +3,15 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,8 +20,10 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/apitoken"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/audit"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/crewmessage"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/issuecomment"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/pgtest"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/run"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/watchseat"
 )
 
@@ -63,6 +69,7 @@ func newWatchAllStopPG(t *testing.T) *watchAllStopPG {
 	}
 	watchCrewSendReady = func(*Server) bool { return true }
 	t.Cleanup(func() { watchCrewSend, watchCrewSendReady = prevSend, prevReady })
+	t.Cleanup(f.drain)
 	return f
 }
 
@@ -107,8 +114,13 @@ func (f *watchAllStopPG) serve(seat watchseat.Seat, target, body string) *httpte
 	} else {
 		f.s.handleAllStopRelease(w, req)
 	}
-	f.s.waitWatchActNotices()
+	f.drain()
 	return w
+}
+
+func (f *watchAllStopPG) drain() {
+	f.s.waitWatchActNotices()
+	f.s.waitHoldNotices()
 }
 
 func (f *watchAllStopPG) sends(id uuid.UUID) int {
@@ -278,5 +290,556 @@ func TestWatchAllStopPG_SeatRetiredBeforeCommit(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM audit_entries WHERE category = $1 AND payload->>'code' = $2`,
 		auditWatchActionRefused, "watch_seat_retired"); n != 1 {
 		t.Fatalf("persisted refusal rows = %d, want 1", n)
+	}
+}
+
+// Page fixtures write acts directly so they stay independent of the request
+// trigger, the run audience and the periodic sweep.
+func newWatchPagePG(t *testing.T) *watchAllStopPG {
+	f := newWatchAllStopPG(t)
+	f.s.cfg.CrewMailbox = crewmessage.NewMailbox(f.pool, 0)
+	f.s.nowFunc = func() time.Time { return time.Date(2040, 5, 6, 7, 8, 9, 0, time.UTC) }
+	return f
+}
+
+func (f *watchAllStopPG) pageEngage(part *uuid.UUID, expiry time.Time, runs ...uuid.UUID) *allstop.Applied {
+	f.t.Helper()
+	now := expiry.Add(-time.Hour)
+	p := allstop.ApplyParams{Partition: part, Repo: watchAllStopPGRepo, Actor: f.seat.Subject(), ActorKind: audit.ActorAgent, Timestamp: now}
+	a, err := f.store.Apply(f.t.Context(), p, func(st allstop.State) (allstop.Event, error) {
+		return allstop.Engage(st, allstop.EngageInput{Repo: p.Repo, Actor: p.Actor, ActorKind: string(p.ActorKind),
+			Partition: part, Agent: true, Watch: &allstop.WatchOwner{SeatID: f.seat.ID, Generation: f.seat.Generation},
+			Reason: "private-reason-canary", Now: now, ExpiresAt: &expiry, WatchMaxExpiry: 24 * time.Hour, NoticeRuns: runs})
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return a
+}
+
+func (f *watchAllStopPG) pageRelease(a *allstop.Applied) allstop.State {
+	f.t.Helper()
+	p := allstop.ApplyParams{Partition: a.Event.Partition, Repo: a.Event.Repo, Actor: "github:captain", ActorKind: audit.ActorUser, Timestamp: f.s.nowFunc()}
+	r, err := f.store.Apply(f.t.Context(), p, func(st allstop.State) (allstop.Event, error) {
+		return allstop.Release(st, allstop.ReleaseInput{Repo: p.Repo, StopID: a.Event.StopID, Actor: p.Actor, ActorKind: string(p.ActorKind),
+			Partition: p.Partition, Authority: allstop.AuthoritySittingCaptain, Acknowledgment: "private-ack-canary"})
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return r.State
+}
+
+func pageIDFor(a *allstop.Applied, kind string) watchPageID {
+	return watchPageID{Partition: a.Event.Partition, Repo: a.Event.Repo, StopID: a.Event.StopID, ActSequence: a.Entry.Sequence, PageKind: kind}
+}
+
+// Seed history independently of the decoder and engine.
+func (f *watchAllStopPG) seedPage(id watchPageID, phase string, attempt int, claim int64, at time.Time) int64 {
+	f.t.Helper()
+	p := map[string]any{"repo": id.Repo, "stop_id": id.StopID, "act_sequence": id.ActSequence, "page_kind": id.PageKind,
+		"phase": phase, "attempt": attempt, "dedupe_key": fmt.Sprintf("all-stop:%d:%s", id.ActSequence, id.PageKind)}
+	if phase != "claimed" {
+		p["claim_sequence"] = claim
+	}
+	if phase == "failed" {
+		p["error_class"], p["retry_at"] = "send_failed", at.Add(30*time.Second)
+	}
+	if phase == "sent" {
+		p["crew_sequence"] = 1234
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	kind := audit.ActorSystem
+	e, err := f.s.cfg.AuditRepo.AppendGlobalChained(f.t.Context(), audit.GlobalChainAppendParams{
+		Timestamp: at, Category: allstop.CategoryWatchPage, AccountID: id.Partition, ActorKind: &kind, Payload: raw})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return e.Sequence
+}
+
+func (f *watchAllStopPG) pageEntries(category string) []*audit.Entry {
+	f.t.Helper()
+	rows, err := f.s.cfg.AuditSequence.ReadAfterSequence(f.t.Context(), audit.SequenceReadParams{Categories: []string{category}, Limit: 100})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return rows
+}
+
+type watchPageAppendFunc func(context.Context, *uuid.UUID, string, string, time.Time,
+	func(allstop.State, []allstop.ChainEntry) (json.RawMessage, error)) (*audit.Entry, error)
+
+func (fn watchPageAppendFunc) AppendWatchPage(ctx context.Context, part *uuid.UUID, repo, stop string, stamp time.Time,
+	decide func(allstop.State, []allstop.ChainEntry) (json.RawMessage, error)) (*audit.Entry, error) {
+	return fn(ctx, part, repo, stop, stamp, decide)
+}
+
+type watchPageSendFunc func(context.Context, crewmessage.SendParams) (*crewmessage.Row, error)
+
+func (fn watchPageSendFunc) Send(ctx context.Context, p crewmessage.SendParams) (*crewmessage.Row, error) {
+	return fn(ctx, p)
+}
+
+func TestWatchPage_ReleaseWins(t *testing.T) {
+	f := newWatchPagePG(t)
+	now := f.s.nowFunc()
+	a := f.pageEngage(nil, now)
+	engage := pageIDFor(a, "engage")
+	seq := f.seedPage(engage, "claimed", 1, 0, a.Entry.Timestamp)
+	f.seedPage(engage, "sent", 1, seq, a.Entry.Timestamp)
+	second := f.pageEngage(nil, now.Add(time.Hour))
+	var history []allstop.ChainEntry
+	for _, e := range f.pageEntries(allstop.CategoryWatchPage) {
+		history = append(history, allstop.ChainEntry{Category: e.Category, Sequence: e.Sequence, AccountID: e.AccountID,
+			Timestamp: e.Timestamp, Payload: e.Payload})
+	}
+	var stale watchPageID
+	for _, c := range watchPageCandidates(second.State, history, now) {
+		if c.id.ActSequence == a.Entry.Sequence && c.id.PageKind == "expiry" {
+			stale = c.id
+		}
+	}
+	if stale.StopID != a.Event.StopID {
+		t.Fatal("did not discover first stop's due expiry")
+	}
+
+	// Pause the first append before it takes the lock. Let the release
+	// commit synchronously, then allow the real store to take a fresh read.
+	var released bool
+	store := watchPageAppendFunc(func(ctx context.Context, part *uuid.UUID, repo, stop string, stamp time.Time,
+		decide func(allstop.State, []allstop.ChainEntry) (json.RawMessage, error)) (*audit.Entry, error) {
+		if !released {
+			st := f.pageRelease(a)
+			if len(st.Engaged) != 1 || st.Engaged[0].StopID != second.Event.StopID || len(st.Released) != 1 {
+				t.Fatalf("expected the second stop to keep the repository frozen: %+v", st)
+			}
+			released = true
+		}
+		return f.store.AppendWatchPage(ctx, part, repo, stop, stamp, decide)
+	})
+	if err := f.s.deliverWatchPage(t.Context(), store, f.s.cfg.CrewMailbox, stale); err != nil {
+		t.Fatal(err)
+	}
+	f.drain()
+	if !released {
+		t.Fatal("stale candidate did not reach locked decision")
+	}
+	if n := len(f.pageEntries(allstop.CategoryWatchPage)); n != 2 {
+		t.Errorf("release won but expiry wrote %d extra protocol rows", n-2)
+	}
+	if n := len(f.pageEntries(crewmessage.CategorySent)); n != 0 {
+		t.Errorf("release won but expiry sent %d escalations", n)
+	}
+	// An orphan failed outcome is not evidence that expiry was claimed.
+	f.seedPage(stale, "failed", 1, 99999, now.Add(-time.Hour))
+	if _, err := f.s.claimWatchPage(t.Context(), f.store, stale); !errors.Is(err, errNoticeClaimLost) {
+		t.Errorf("orphan outcome admitted a released expiry: %v", err)
+	}
+	if n := len(f.pageEntries(allstop.CategoryWatchPage)); n != 3 {
+		t.Fatalf("orphan outcome admitted a new claim: %d rows", n)
+	}
+}
+
+func TestWatchPage_LockedEligibility(t *testing.T) {
+	f := newWatchPagePG(t)
+	now := f.s.nowFunc()
+	a := f.pageEngage(nil, now)
+	id := pageIDFor(a, "expiry")
+	other := uuid.New()
+	future := now.Add(time.Microsecond)
+	// A human can also set an expiry. Exercise that actual source as well
+	// as the isolated ownership marker below.
+	p := allstop.ApplyParams{Repo: id.Repo, Actor: "github:owner", ActorKind: audit.ActorUser, Timestamp: now.Add(-time.Hour)}
+	human, err := f.store.Apply(t.Context(), p, func(st allstop.State) (allstop.Event, error) {
+		return allstop.Engage(st, allstop.EngageInput{Repo: p.Repo, Actor: p.Actor, ActorKind: string(p.ActorKind),
+			Reason: "human freeze", Now: p.Timestamp, ExpiresAt: &now})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"engage", "expiry"} {
+		if _, err := f.s.claimWatchPage(t.Context(), f.store, pageIDFor(human, kind)); !errors.Is(err, errNoticeClaimLost) {
+			t.Errorf("accepted a human %s: %v", kind, err)
+		}
+	}
+	if n := len(f.pageEntries(allstop.CategoryWatchPage)); n != 0 {
+		t.Fatalf("human stop wrote %d pages", n)
+	}
+	// Replace just the callback's view, retaining the real transaction and
+	// append. In particular SQL cannot mask the engine's partition guard.
+	for name, alter := range map[string]func(*allstop.State){
+		"absent":    func(st *allstop.State) { st.Engaged = nil },
+		"future":    func(st *allstop.State) { st.Engaged[0].ExpiresAt = &future },
+		"human":     func(st *allstop.State) { st.Engaged[0].OwnerSeatID, st.Engaged[0].OwnerSeatGeneration = "", 0 },
+		"sequence":  func(st *allstop.State) { st.Engaged[0].Sequence++ },
+		"stop":      func(st *allstop.State) { st.Engaged[0].StopID = uuid.NewString() },
+		"partition": func(st *allstop.State) { st.Engaged[0].Partition = &other },
+		"repo":      func(st *allstop.State) { st.Engaged[0].Repo += "-other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := watchPageAppendFunc(func(ctx context.Context, part *uuid.UUID, repo, stop string, stamp time.Time,
+				decide func(allstop.State, []allstop.ChainEntry) (json.RawMessage, error)) (*audit.Entry, error) {
+				return f.store.AppendWatchPage(ctx, part, repo, stop, stamp, func(st allstop.State, pages []allstop.ChainEntry) (json.RawMessage, error) {
+					alter(&st)
+					return decide(st, pages)
+				})
+			})
+			if _, err := f.s.claimWatchPage(t.Context(), store, id); !errors.Is(err, errNoticeClaimLost) {
+				t.Errorf("%s source authorized claim: %v", name, err)
+			}
+			if n := len(f.pageEntries(allstop.CategoryWatchPage)); n != 0 {
+				t.Fatalf("%s source wrote %d pages", name, n)
+			}
+		})
+	}
+
+	second := f.pageEngage(nil, now)
+	decoy := id
+	decoy.ActSequence = second.Entry.Sequence
+	f.seedPage(decoy, "sent", 1, 123, now)
+	keys := map[string]bool{}
+	for _, src := range []*allstop.Applied{a, second} {
+		for _, kind := range []string{"engage", "expiry"} {
+			c, err := f.s.claimWatchPage(t.Context(), f.store, pageIDFor(src, kind))
+			if err != nil || c.attempt != 1 || c.released {
+				t.Fatalf("%s at expiry with other history: claim %+v, err %v", kind, c, err)
+			}
+			row := f.lastRow(allstop.CategoryWatchPage)
+			want := fmt.Sprintf("all-stop:%d:%s", src.Entry.Sequence, kind)
+			if row["dedupe_key"] != want || keys[want] || row["stop_id"] != src.Event.StopID || row["page_kind"] != kind ||
+				row["act_sequence"] != float64(src.Entry.Sequence) || row["phase"] != "claimed" {
+				t.Fatalf("wrong or colliding identity for %s: %v", want, row)
+			}
+			keys[want] = true
+		}
+	}
+
+	// The previous expiry claim committed before this release. It stays
+	// owed, but only once its lease ends, and carries the locked release.
+	f.pageRelease(a)
+	f.s.nowFunc = func() time.Time { return now.Add(2*time.Minute - time.Microsecond) }
+	if _, err := f.s.claimWatchPage(t.Context(), f.store, id); !errors.Is(err, errNoticeClaimLost) {
+		t.Errorf("reclaimed a released expiry inside the lease: %v", err)
+	}
+	f.s.nowFunc = func() time.Time { return now.Add(2 * time.Minute) }
+	for _, kind := range []string{"engage", "expiry"} {
+		c, err := f.s.claimWatchPage(t.Context(), f.store, pageIDFor(a, kind))
+		if err != nil || !c.released || c.attempt != 2 {
+			t.Fatalf("lost historical %s claim: %+v, err %v", kind, c, err)
+		}
+	}
+}
+
+func TestWatchPage_ConcurrentClaims(t *testing.T) {
+	for _, prior := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry=%t", prior), func(t *testing.T) {
+			f := newWatchPagePG(t)
+			now := f.s.nowFunc()
+			a := f.pageEngage(nil, now)
+			// Both contenders discovered this before any previous attempts.
+			id := pageIDFor(a, "expiry")
+			base, attempt := 0, 1
+			if prior {
+				claim := f.seedPage(id, "claimed", 1, 0, now)
+				f.seedPage(id, "failed", 1, claim, now)
+				base, attempt = 2, 2
+				f.s.nowFunc = func() time.Time { return now.Add(30*time.Second - time.Microsecond) }
+				if _, err := f.s.claimWatchPage(t.Context(), f.store, id); !errors.Is(err, errNoticeClaimLost) || len(f.pageEntries(allstop.CategoryWatchPage)) != base {
+					t.Fatalf("early retry admitted before retry_at: %v", err)
+				}
+				f.s.nowFunc = func() time.Time { return now.Add(30 * time.Second) }
+			}
+
+			entered, resume := make(chan struct{}), make(chan struct{})
+			var sends atomic.Int32
+			sender := watchPageSendFunc(func(ctx context.Context, p crewmessage.SendParams) (*crewmessage.Row, error) {
+				if sends.Add(1) == 1 {
+					close(entered)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return f.s.cfg.CrewMailbox.Send(ctx, p)
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			var workers sync.WaitGroup
+			workers.Go(func() { done <- f.s.deliverWatchPage(ctx, f.store, sender, id) })
+			defer workers.Wait()
+			defer cancel()
+			unblock := sync.OnceFunc(func() { close(resume) })
+			defer unblock()
+			select {
+			case <-entered:
+			case err := <-done:
+				t.Fatalf("first contender never reached the mailbox: %v", err)
+			case <-time.After(timescale.D(5 * time.Second)):
+				t.Fatal("first contender stalled")
+			}
+			rows := f.pageEntries(allstop.CategoryWatchPage)
+			if len(rows) != base+1 || len(f.pageEntries(crewmessage.CategorySent)) != 0 {
+				t.Fatalf("claim not committed before send: %d rows", len(rows))
+			}
+			row := f.lastRow(allstop.CategoryWatchPage)
+			if row["phase"] != "claimed" || row["attempt"] != float64(attempt) {
+				t.Errorf("locked attempt = %v, want %d", row, attempt)
+			}
+			if err := f.s.deliverWatchPage(ctx, f.store, sender, id); err != nil {
+				t.Error(err)
+			}
+			if n := len(f.pageEntries(allstop.CategoryWatchPage)); n != base+1 || sends.Load() != 1 {
+				t.Errorf("second contender inside lease: %d rows, %d sends", n, sends.Load())
+			}
+			unblock()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(timescale.D(5 * time.Second)):
+				t.Fatal("delivery did not complete")
+			}
+			f.drain()
+			f.s.nowFunc = func() time.Time { return now.Add(48 * time.Hour) }
+			if err := f.s.deliverWatchPage(ctx, f.store, sender, id); err != nil {
+				t.Fatal(err)
+			}
+			f.drain()
+			row = f.lastRow(allstop.CategoryWatchPage)
+			if len(f.pageEntries(allstop.CategoryWatchPage)) != base+2 || sends.Load() != 1 || len(f.pageEntries(crewmessage.CategorySent)) != 1 ||
+				row["phase"] != "sent" || row["attempt"] != float64(attempt) || row["claim_sequence"] != float64(rows[base].Sequence) {
+				t.Fatalf("settled obligation repeated or miscorrelated: %d sends, last row %v", sends.Load(), row)
+			}
+		})
+	}
+}
+
+func TestWatchPage_CommittedHandoff(t *testing.T) {
+	for _, want := range []string{"paged", "vacant", "no_channel"} {
+		t.Run(want, func(t *testing.T) {
+			f := newWatchPagePG(t)
+			var account *uuid.UUID
+			if want != "vacant" {
+				acct := uuid.New()
+				account = &acct
+				if _, err := f.pool.Exec(t.Context(), "INSERT INTO accounts (id, account_key) VALUES ($1, $2)", acct, "acct-"+acct.String()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			captain := &captainStub{}
+			if want != "vacant" {
+				captain.seat(account, watchAllStopPGRepo, "github:captain", true)
+			}
+			pager := &stubRepositoryPager{pageClassRecorder: &pageClassRecorder{}}
+			if want != "no_channel" {
+				pager.sinks = []string{"local"}
+				pager.res = issuecomment.RepositoryPageResult{Sinks: pager.sinks, ClaimSequences: []int64{42}}
+			}
+			f.s.issueNotifier, f.s.watchCaptainRead = pager, captain.read
+			runID := uuid.New()
+			a := f.pageEngage(account, f.s.nowFunc(), runID)
+			id := pageIDFor(a, "engage")
+			key := fmt.Sprintf("all-stop:%d:engage", a.Entry.Sequence)
+			// Reserve a different connection for the pre-send observation.
+			observer, err := f.pool.Acquire(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer observer.Release()
+			sends := 0
+			sender := watchPageSendFunc(func(ctx context.Context, p crewmessage.SendParams) (*crewmessage.Row, error) {
+				sends++
+				var n int
+				err := observer.QueryRow(ctx, `SELECT count(*) FROM audit_entries WHERE category=$1 AND run_id IS NULL
+					AND account_id IS NOT DISTINCT FROM $2 AND payload->>'phase'='claimed' AND payload->>'dedupe_key'=$3`,
+					allstop.CategoryWatchPage, account, key).Scan(&n)
+				if err != nil || n != 1 {
+					t.Fatalf("at Send: %d committed claims, err %v", n, err)
+				}
+				return f.s.cfg.CrewMailbox.Send(ctx, p)
+			})
+			if err := f.s.deliverWatchPage(t.Context(), f.store, sender, id); err != nil {
+				t.Fatal(err)
+			}
+			f.drain()
+			protocol, crew, pages := f.pageEntries(allstop.CategoryWatchPage), f.pageEntries(crewmessage.CategorySent), f.pageEntries(CategoryCrewEscalationPage)
+			if sends != 1 || len(protocol) != 2 || len(crew) != 1 || len(pages) != 1 {
+				t.Fatalf("handoff: sends=%d protocol=%d crew=%d pager=%d", sends, len(protocol), len(crew), len(pages))
+			}
+			for _, e := range []*audit.Entry{protocol[0], crew[0], protocol[1], pages[0]} {
+				if e.RunID != nil || !allstop.SamePartition(e.AccountID, account) || e.ActorKind == nil || *e.ActorKind != audit.ActorSystem {
+					t.Fatalf("wrong chain or actor: %+v", e)
+				}
+				for _, secret := range []string{"private-reason-canary", "private-ack-canary", runID.String(), "notice_runs", "acknowledgment"} {
+					if strings.Contains(string(e.Payload), secret) {
+						t.Errorf("copied %q into %s", secret, e.Category)
+					}
+				}
+			}
+			for i, phase := range []string{"claimed", "sent"} {
+				var p map[string]any
+				err := json.Unmarshal(protocol[i].Payload, &p)
+				if err != nil || p["repo"] != id.Repo || p["stop_id"] != id.StopID || p["act_sequence"] != float64(id.ActSequence) ||
+					p["page_kind"] != "engage" || p["phase"] != phase || p["dedupe_key"] != key || p["attempt"] != float64(1) {
+					t.Fatalf("wrong %s payload: %v, err %v", phase, p, err)
+				}
+				if phase == "sent" && (p["claim_sequence"] != float64(protocol[0].Sequence) || p["crew_sequence"] != float64(crew[0].Sequence)) {
+					t.Fatalf("uncorrelated outcome: %v", p)
+				}
+			}
+			row, err := f.s.cfg.CrewMailbox.Store().Get(t.Context(), crew[0].Sequence)
+			if err != nil || row.ThreadRootSequence != crew[0].Sequence || row.Repository != id.Repo || !allstop.SamePartition(row.AccountID, account) ||
+				row.RunID != nil || row.SenderRole != "watch" || row.RecipientRole != "captain" || row.MessageType != "escalation" {
+				t.Fatalf("wrong projected root: %+v, err %v", row, err)
+			}
+			var wire struct {
+				Message json.RawMessage `json:"message"`
+			}
+			if err := json.Unmarshal(crew[0].Payload, &wire); err != nil {
+				t.Fatal(err)
+			}
+			msg, err := crewmessage.Parse(wire.Message)
+			if err != nil || msg.SchemaVersion != crewmessage.SchemaVersion || msg.Payload.RecommendedDefault == "" || msg.Payload.Tradeoffs == "" ||
+				len(msg.Evidence) != 1 || msg.Evidence[0].Kind != "audit_entry" || msg.Evidence[0].Ref != fmt.Sprint(a.Entry.Sequence) {
+				t.Fatalf("invalid escalation: %+v, err %v", msg, err)
+			}
+			for _, text := range []string{key, id.Repo, id.StopID, "engagement", "reason", "This stop may since have been released. Check current status before acting."} {
+				if !strings.Contains(msg.Payload.Summary, text) {
+					t.Errorf("summary missing %q: %s", text, msg.Payload.Summary)
+				}
+			}
+			p := f.lastRow(CategoryCrewEscalationPage)
+			if p["source_sequence"] != float64(row.SentSequence) || p["repository"] != id.Repo || p["outcome"] != want || len(captain.lookups()) != 1 {
+				t.Fatalf("expected %s for crew sequence %d: %v", want, row.SentSequence, p)
+			}
+			calls := pager.calls()
+			if want == "paged" {
+				if len(calls) != 1 || calls[0].SourceSequence != row.SentSequence || !calls[0].OccurredAt.Equal(row.SentAt) ||
+					!allstop.SamePartition(calls[0].AccountID, account) || calls[0].Repository != id.Repo {
+					t.Fatalf("pager did not receive the committed row: %+v", calls)
+				}
+			} else if len(calls) != 0 {
+				t.Fatalf("unexpected push: %+v", calls)
+			}
+
+			// Use a second open claim. A terminal fold cannot mask the
+			// correlation check, and a real claim exists for the wrong kind.
+			c, err := f.s.claimWatchPage(t.Context(), f.store, pageIDFor(a, "expiry"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrongSequence, wrongAttempt, wrongPhase := c, c, c
+			wrongSequence.sequence = protocol[0].Sequence
+			wrongAttempt.attempt++
+			wrongPhase.id, wrongPhase.sequence = id, protocol[1].Sequence
+			for _, bad := range []watchPageClaim{wrongSequence, wrongAttempt, wrongPhase} {
+				if err := f.s.recordWatchPageOutcome(t.Context(), f.store, bad, row.SentSequence, ""); !errors.Is(err, errNoticeClaimLost) {
+					t.Errorf("outcome for mismatched claim %+v: %v", bad, err)
+				}
+			}
+			if n := len(f.pageEntries(allstop.CategoryWatchPage)); n != 3 {
+				t.Fatalf("wrong-claim outcome committed, got %d rows", n)
+			}
+		})
+	}
+}
+
+func TestWatchPage_DetachedMissingDependencies(t *testing.T) {
+	f := newWatchPagePG(t)
+	a := f.pageEngage(nil, f.s.nowFunc())
+	mailbox := f.s.cfg.CrewMailbox
+	prev := watchPageRegistered
+	t.Cleanup(func() {
+		f.drain()
+		watchPageRegistered = prev
+	})
+	var starts, appends atomic.Int32
+	store := struct {
+		AllStopStore
+		watchPageStore
+	}{f.store, watchPageAppendFunc(func(ctx context.Context, part *uuid.UUID, repo, stop string, stamp time.Time,
+		decide func(allstop.State, []allstop.ChainEntry) (json.RawMessage, error)) (*audit.Entry, error) {
+		appends.Add(1)
+		return f.store.AppendWatchPage(ctx, part, repo, stop, stamp, decide)
+	})}
+	watchPageRegistered = func(context.Context) { starts.Add(1) }
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, missing := range []string{"page store", "mailbox"} {
+		f.s.cfg.AllStopStore, f.s.cfg.CrewMailbox = store, mailbox
+		if missing == "page store" {
+			f.s.cfg.AllStopStore = struct{ AllStopStore }{f.store}
+		} else {
+			f.s.cfg.CrewMailbox = nil
+		}
+		f.s.startWatchAllStopPage(ctx, a.Entry)
+		waitDetachedPages(t, f.s)
+		f.drain()
+		if starts.Load() != 0 || appends.Load() != 0 || len(f.pageEntries(allstop.CategoryWatchPage)) != 0 ||
+			len(f.pageEntries(crewmessage.CategorySent)) != 0 || len(f.pageEntries(CategoryCrewEscalationPage)) != 0 {
+			t.Errorf("without %s: %d starts and %d appends, want no work", missing, starts.Load(), appends.Load())
+		}
+	}
+	f.s.cfg.AllStopStore, f.s.cfg.CrewMailbox = store, mailbox
+	for _, invalid := range []func(*audit.Entry){
+		func(e *audit.Entry) { e.Category = allstop.CategoryReleased },
+		func(e *audit.Entry) { e.RunID = &e.ID },
+		func(e *audit.Entry) { e.ActorSubject = nil },
+		func(e *audit.Entry) { human := "github:captain"; e.ActorSubject = &human },
+		func(e *audit.Entry) { e.Payload = json.RawMessage(`{"repo":"acme/watch-stop"}`) },
+		func(e *audit.Entry) { e.Payload = json.RawMessage(`{"stop_id":"s"}`) },
+		func(e *audit.Entry) { e.Payload = json.RawMessage(`{`) },
+	} {
+		e := *a.Entry
+		invalid(&e)
+		f.s.startWatchAllStopPage(ctx, &e)
+	}
+	f.s.startWatchAllStopPage(ctx, nil)
+	f.drain()
+	if starts.Load() != 0 {
+		t.Fatalf("registered %d workers for invalid sources", starts.Load())
+	}
+
+	// The caller must already own the registration when the hook runs.
+	// Start draining here, before a worker could register for itself.
+	drained := make(chan struct{})
+	start := time.Now()
+	watchPageRegistered = func(worker context.Context) {
+		starts.Add(1)
+		end, ok := worker.Deadline()
+		if !ok || worker.Err() != nil || end.Before(start.Add(30*time.Second)) || end.After(time.Now().Add(30*time.Second)) {
+			t.Errorf("detached deadline %v, start %v, err %v", end, start, worker.Err())
+		}
+		// Re-resolution in the worker would now lose both capabilities.
+		f.s.cfg.AllStopStore, f.s.cfg.CrewMailbox = nil, nil
+		waiting := make(chan struct{})
+		go func() {
+			close(waiting)
+			f.s.waitHoldNotices()
+			close(drained)
+		}()
+		<-waiting
+		select {
+		case <-drained:
+			t.Error("drain returned before detached goroutine launch")
+		case <-time.After(timescale.D(50 * time.Millisecond)):
+		}
+	}
+	f.s.startWatchAllStopPage(ctx, a.Entry)
+	select {
+	case <-drained:
+	case <-time.After(timescale.D(5 * time.Second)):
+		t.Fatal("detached page failed to drain")
+	}
+	f.drain()
+	if starts.Load() != 1 || appends.Load() != 2 || len(f.pageEntries(allstop.CategoryWatchPage)) != 2 ||
+		len(f.pageEntries(crewmessage.CategorySent)) != 1 || len(f.pageEntries(CategoryCrewEscalationPage)) != 1 {
+		t.Fatalf("valid zero-recipient act: %d starts and %d appends, expected one complete delivery", starts.Load(), appends.Load())
 	}
 }
