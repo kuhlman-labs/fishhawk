@@ -35,7 +35,7 @@
 #      the runner can tell "not judged" from "failed" by exit code alone.
 #
 # Hermetic: temp-dir git fixtures with stubbed `go`, `golangci-lint`, `sleep` and
-# `docker` on PATH. No network, no real Docker, no real Go toolchain. Bash (no
+# `docker` on PATH. No network, no real Docker, no real Go toolchain (except S3-S12). Bash (no
 # zsh guard needed). Wired into scripts/test's _verify_gate_harnesses, so a
 # regression fails verify in-loop rather than only when a human runs this.
 #
@@ -137,6 +137,13 @@ if [ "\$1" = "work" ]; then
   else
     cat "\$FX/modules.json"
   fi
+  exit 0
+fi
+if [ "\$1" = "list" ]; then
+  case "\${!#}" in
+    ./...) printf 'example.com/runner\nexample.com/runner/cmd/fishhawk-runner\nexample.com/runner/internal/x\n' ;;
+    *) printf 'example.com/runner/%s\n' "\$(printf '%s' "\${!#}" | sed 's|^\./||')" ;;
+  esac
   exit 0
 fi
 if [ "\$1" = "test" ]; then
@@ -869,6 +876,374 @@ if [ -n "$lane_cli_n" ] && [ "$lane_cli_n" -ge 1 ]; then
   pass "L7 the narrow lane's 2s cli test reports N >= 1 (got ${lane_cli_n}s)"
 else
   fail "L7 the narrow lane's 2s cli test reports N >= 1 (got '${lane_cli_n}')"
+fi
+
+echo "=== S. the runner package in two halves (#6573) ==="
+
+# S1/S2 — the REAL scripts/test through `verify`, with a runner module beside
+# backend and cli: the runner's one `go test ./...` becomes three calls, in the
+# lanes and in the sequential loop; the other modules keep theirs. A failure in
+# any part fails exactly the runner module.
+SFX="$tmproot/split-fixture"
+build_fixture "$SFX"
+cp "$REPO_ROOT/scripts/go-test-split" "$SFX/scripts/go-test-split"
+mkdir -p "$SFX/runner"
+printf 'module example.com/runner\n\ngo 1.25\n' > "$SFX/runner/go.mod"
+printf '{"Use":[{"DiskPath":"./backend"},{"DiskPath":"./cli"},{"DiskPath":"./runner"}]}\n' > "$SFX/modules.json"
+split_calls() { grep "^runner	" "$SFX/logs/go.log" | sort; }
+for split_ov in 1 0; do
+  split_p=1; [ "$split_ov" = 1 ] || split_p=4
+  RV_ENV=(FISHHAWK_TEST_OVERLAP="$split_ov" FISHHAWK_TEST_TIMEOUT=20m)
+  run_verify "$SFX"
+  rc=$?
+  assert_eq "S1 overlap=$split_ov: verify exits 0" "0" "$rc"
+  assert_eq "S1 overlap=$split_ov: the runner module runs exactly the two halves and the rest" \
+    "$(printf '%s\n' \
+      "runner	test -race -p $split_p -timeout 20m -run ^TestRun ./cmd/fishhawk-runner" \
+      "runner	test -race -p $split_p -timeout 20m -skip ^TestRun ./cmd/fishhawk-runner" \
+      "runner	test -race -p $split_p -timeout 20m example.com/runner example.com/runner/internal/x" | sort)" \
+    "$(split_calls)"
+  assert_contains "S1 overlap=$split_ov: cli keeps ./..." "$SFX/logs/go.log" "cli	test -race -p $split_p ./... -timeout 20m"
+done
+RV_ENV=(FIXTURE_GO_FAIL=runner)
+run_verify "$SFX"
+rc=$?
+assert_eq "S2 a failing runner module: verify exits 1" "1" "$rc"
+assert_contains "S2 it is the one failed module" "$SFX/logs/stderr.log" "scripts/test: 1 of 3 modules failed:"
+assert_contains "S2 and it is named" "$SFX/logs/stderr.log" "  - ./runner"
+
+# S3-S9 — scripts/go-test-split on a real module with the real go. Every test
+# appends its name to $SPLIT_LOG; sysctl is a stub that prints $SPLIT_PRESSURE.
+if command -v go >/dev/null 2>&1; then
+  SM="$tmproot/split-module"
+  mkdir -p "$SM/cmd/fishhawk-runner" "$SM/lib" "$tmproot/split-bin"
+  printf '#!/bin/sh\n[ -n "$SPLIT_PRESSURE" ] || exit 1\necho "$SPLIT_PRESSURE"\n' > "$tmproot/split-bin/sysctl"
+  chmod +x "$tmproot/split-bin/sysctl"
+  printf 'module example.com/split\n\ngo 1.25\n' > "$SM/go.mod"
+  cat > "$SM/cmd/fishhawk-runner/m.go" <<'EOF'
+package main
+
+import "example.com/split/lib"
+
+func main() {}
+
+func fromRun() int { return 1 }
+
+func fromSkip() int { return lib.M() }
+EOF
+  cat > "$SM/cmd/fishhawk-runner/m_test.go" <<'EOF'
+package main
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"time"
+)
+
+func note(s string) {
+	f, err := os.OpenFile(os.Getenv("SPLIT_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		panic(err)
+	}
+	defer f.Close()
+	fmt.Fprintln(f, s)
+}
+
+func step(t *testing.T, name string) {
+	note(name)
+	if os.Getenv("SPLIT_FAIL") == name {
+		t.Error("asked to fail")
+	}
+	if h := os.Getenv("SPLIT_HANG"); h == name || h == "all" {
+		note(fmt.Sprintf("pid %d", os.Getpid()))
+		time.Sleep(time.Minute)
+	}
+}
+
+// meet waits for the other half to start and notes that it did.
+func meet(own, other string) {
+	d := os.Getenv("SPLIT_MEET")
+	if d == "" {
+		return
+	}
+	os.WriteFile(d+"/"+own, nil, 0o644)
+	for i := 0; i < 2400; i++ {
+		if _, err := os.Stat(d + "/" + other); err == nil {
+			note("met " + own)
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestRun(t *testing.T)       { step(t, "TestRun"); meet("a", "b"); fromRun() }
+func TestRunner_X(t *testing.T)  { step(t, "TestRunner_X") }
+func TestOther(t *testing.T)     { step(t, "TestOther"); meet("b", "a"); fromSkip() }
+func TestXTestRun(t *testing.T)  { step(t, "TestXTestRun") }
+func FuzzRun(f *testing.F)       { f.Add(1); f.Fuzz(func(t *testing.T, _ int) { note("FuzzRun") }) }
+
+func Example() {
+	note("Example")
+	fmt.Println("x")
+	// Output: x
+}
+EOF
+  printf 'package lib\n\nfunc L() int { return 3 }\n\nfunc M() int { return 4 }\n' > "$SM/lib/l.go"
+  cat > "$SM/lib/l_test.go" <<'EOF'
+package lib
+
+import (
+	"os"
+	"testing"
+)
+
+func TestLib(t *testing.T) {
+	f, err := os.OpenFile(os.Getenv("SPLIT_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	f.WriteString("TestLib\n")
+	if L() != 3 || os.Getenv("SPLIT_FAIL") == "TestLib" {
+		t.Error("asked to fail")
+	}
+}
+EOF
+  SO="$tmproot/split.out"; SE="$tmproot/split.err"; SL="$tmproot/split.log"
+  # run_split <profile|-> <flag>...; SPLIT_* come from the caller's environment.
+  run_split() {
+    local prof="$1"; shift
+    : > "$SL"
+    ( cd "$SM" && env GOWORK=off GOFLAGS= SPLIT_LOG="$SL" PATH="$tmproot/split-bin:$PATH" \
+        bash "$REPO_ROOT/scripts/go-test-split" ./cmd/fishhawk-runner '^TestRun' "$prof" -count=1 "$@" ) > "$SO" 2> "$SE"
+  }
+  SALL="$(printf '%s\n' Example FuzzRun TestLib TestOther TestRun TestRunner_X TestXTestRun)"
+
+  mkdir -p "$tmproot/meet1"
+  SPLIT_PRESSURE=1 SPLIT_MEET="$tmproot/meet1" run_split "$tmproot/split-cov" -covermode=atomic -coverpkg=./cmd/fishhawk-runner,./lib
+  rc=$?
+  assert_eq "S3 both halves green: exit 0" "0" "$rc"
+  assert_eq "S3 every test, example and fuzz seed ran exactly once" "$SALL" "$(grep -v '^met' "$SL" | sort)"
+  assert_eq "S3 pressure level 1: the halves ran at the same time" "$(printf 'met a\nmet b')" "$(grep '^met' "$SL" | sort)"
+  assert_eq "S3 one result line per part" "3" "$(grep -c '^ok  	example.com/split/' "$SO")"
+  assert_eq "S3 one exit line per part" "3" "$(grep -c '^scripts/test: split .*: exit 0, [0-9]*s$' "$SE")"
+  assert_eq "S4 the joined profile has one mode line" "1" "$(grep -c '^mode:' "$tmproot/split-cov")"
+  python3 "$REPO_ROOT/scripts/check-coverage.py" --threshold 100 --exclude 'nothing' "$tmproot/split-cov" > "$tmproot/split-gate" 2>&1
+  split_gate=$?
+  # Each part alone covers one function: fromRun, fromSkip with lib.M, lib.L.
+  assert_eq "S4 the joined profile credits the lines of all three parts (100%)" "0" "$split_gate"
+
+  # S5 — the go on PATH notes the start and the end of every `go test`.
+  mkdir -p "$tmproot/split-wrapgo"
+  cat > "$tmproot/split-wrapgo/go" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = test ] || exec "$(command -v go)" "\$@"
+case " \$* " in *" -run "*) n=1 ;; *" -skip "*) n=2 ;; *) n=3 ;; esac
+echo "start \$n" >> "\$SPLIT_LOG"
+"$(command -v go)" "\$@"
+rc=\$?
+echo "end \$n" >> "\$SPLIT_LOG"
+exit "\$rc"
+EOF
+  chmod +x "$tmproot/split-wrapgo/go"
+  for split_level in 2 4 ""; do
+    PATH="$tmproot/split-wrapgo:$PATH" SPLIT_PRESSURE="$split_level" run_split -
+    rc=$?
+    assert_eq "S5 pressure '$split_level': exit 0" "0" "$rc"
+    assert_eq "S5 pressure '$split_level': every test ran exactly once" "$SALL" "$(grep -Ev '^(start|end) ' "$SL" | sort)"
+    assert_eq "S5 pressure '$split_level': each part ended before the next began" \
+      "$(printf 'start %s\nend %s\n' 1 1 2 2 3 3)" "$(grep -E '^(start|end) ' "$SL")"
+    assert_contains "S5 pressure '$split_level': it says so" "$SE" \
+      "two halves one after the other (memory pressure level: ${split_level:-unknown})"
+  done
+
+  for split_level in 1 2; do
+    for split_bad in TestRun TestOther TestLib; do
+      SPLIT_PRESSURE="$split_level" SPLIT_FAIL="$split_bad" run_split "$tmproot/split-cov" -covermode=atomic
+      rc=$?
+      assert_eq "S6 pressure $split_level, $split_bad fails: exit 1" "1" "$rc"
+      assert_contains "S6 pressure $split_level, $split_bad fails: the test is named" "$SO" "--- FAIL: $split_bad"
+      assert_eq "S6 pressure $split_level, $split_bad fails: one FAIL package line, two ok lines" "1 2" \
+        "$(grep -c '^FAIL	example.com/split/' "$SO") $(grep -c '^ok  	' "$SO")"
+      assert_eq "S6 pressure $split_level, $split_bad fails: every test still ran" "$SALL" "$(sort "$SL")"
+      assert_eq "S6 pressure $split_level, $split_bad fails: the profile is there for the attest" "1" \
+        "$(grep -c '^mode:' "$tmproot/split-cov")"
+    done
+  done
+
+  for split_bad in TestRun TestOther; do
+    SPLIT_PRESSURE=1 SPLIT_HANG="$split_bad" run_split - -timeout 3s
+    rc=$?
+    assert_eq "S7 $split_bad hangs: the timeout of its half makes the run red" "1" "$rc"
+    assert_contains "S7 $split_bad hangs: the timeout is readable" "$SO" "panic: test timed out after 3s"
+  done
+
+  # split_alive <pid>: a zombie counts as ended. In a container whose first
+  # process reaps nothing, a killed orphan stays one.
+  split_alive() {
+    local st=""
+    kill -0 "$1" 2>/dev/null || return 1
+    { IFS= read -r st < "/proc/$1/stat"; } 2>/dev/null || return 0
+    case "${st##*) }" in Z*) return 1 ;; esac
+    return 0
+  }
+  # The stops are best effort without a working pgrep; so is this check of them.
+  "$REAL_SLEEP" 30 &
+  split_probe=$!
+  split_kids="$(pgrep -P "$$" 2>/dev/null)"
+  kill "$split_probe" 2>/dev/null
+  wait "$split_probe" 2>/dev/null
+  split_pgrep=""
+  if printf '%s\n' "$split_kids" | grep -x "$split_probe" >/dev/null; then split_pgrep=1; fi
+  if [ -n "$split_pgrep" ]; then
+  # S8 — a TERM stops both halves, test binaries included, and exits non-zero.
+  : > "$SL"
+  ( cd "$SM" && exec env GOWORK=off GOFLAGS= SPLIT_LOG="$SL" SPLIT_PRESSURE=1 SPLIT_HANG=all PATH="$tmproot/split-bin:$PATH" \
+      bash "$REPO_ROOT/scripts/go-test-split" ./cmd/fishhawk-runner '^TestRun' - -count=1 ) > "$SO" 2> "$SE" &
+  split_pid=$!
+  split_i=0
+  while [ "$(grep -c '^pid ' "$SL")" -lt 2 ] && [ "$split_i" -lt 300 ]; do "$REAL_SLEEP" 0.1; split_i=$((split_i + 1)); done
+  assert_eq "S8 both halves hang before the TERM" "2" "$(grep -c '^pid ' "$SL")"
+  split_i=$SECONDS
+  kill -TERM "$split_pid"
+  wait "$split_pid"
+  rc=$?
+  split_i=$((SECONDS - split_i))
+  assert_eq "S8 a TERM exits 143" "143" "$rc"
+  # A script that only waits for the hanging tests also ends, after a minute.
+  if [ "$split_i" -lt 30 ]; then pass "S8 the stop does not wait for the tests"; else fail "S8 the stop does not wait for the tests (${split_i}s)"; fi
+  split_left=2; split_i=0
+  while [ "$split_left" -gt 0 ] && [ "$split_i" -lt 50 ]; do
+    split_left=0
+    for split_p in $(sed -n 's/^pid //p' "$SL"); do split_alive "$split_p" && split_left=$((split_left + 1)); done
+    "$REAL_SLEEP" 0.1; split_i=$((split_i + 1))
+  done
+  assert_eq "S8 no test binary is left" "0" "$split_left"
+
+  # S8b — the narrow lane's own stop, through the measurer: the lane, the
+  # measurer and two halves deep, no test binary is left.
+  for split_time in on off; do
+    : > "$SL"
+    ( cd "$SFX" && export GOWORK=off GOFLAGS= SPLIT_LOG="$SL" SPLIT_PRESSURE=1 SPLIT_HANG=all \
+        PATH="$tmproot/split-bin:$PATH" FISHHAWK_TEST_LEASE_DIR="$SFX/leases" FISHHAWK_TEST_LANE_TIME="$split_time"
+      FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"
+      set +eu
+      trap - EXIT
+      ROOT="$REPO_ROOT"
+      LANE_DIR="$(mktemp -d "$tmproot/split-lane.XXXXXX")"
+      LOOP_KIND=plain; LOOP_MODS=(./backend ./runner); LOOP_PKGS=("" ""); LOOP_PROF=("" ""); LOOP_LOG=("" "")
+      LANE_WIDE_IDX=0
+      rm -rf "$tmproot/split-root"; mkdir -p "$tmproot/split-root"; ln -s "$SM" "$tmproot/split-root/runner"
+      _lane_run_narrow "$tmproot/split-root" &
+      LANE_PID=$!
+      i=0
+      while [ "$(grep -c '^pid ' "$SL")" -lt 2 ] && [ "$i" -lt 600 ]; do "$REAL_SLEEP" 0.1; i=$((i + 1)); done
+      _stop_module_lane ) > "$SO" 2> "$SE"
+    assert_eq "S8b measurer $split_time: both halves hang before the stop" "2" "$(grep -c '^pid ' "$SL")"
+    split_left=2; split_i=0
+    while [ "$split_left" -gt 0 ] && [ "$split_i" -lt 50 ]; do
+      split_left=0
+      for split_p in $(sed -n 's/^pid //p' "$SL"); do split_alive "$split_p" && split_left=$((split_left + 1)); done
+      "$REAL_SLEEP" 0.1; split_i=$((split_i + 1))
+    done
+    assert_eq "S8b measurer $split_time: no test binary is left" "0" "$split_left"
+  done
+
+  else
+    echo "SKIP: S8, S8b, S12 (no working pgrep)"
+  fi
+
+  # S10 — a half killed without a package result beside a flaky test in another
+  # part: the run is red and the absorb attest may not class it as `tests`.
+  mkdir -p "$tmproot/split-killgo"
+  cat > "$tmproot/split-killgo/go" <<EOF
+#!/usr/bin/env bash
+case " \$* " in *" -run "*) kill -KILL \$\$ ;; esac
+exec "$(command -v go)" "\$@"
+EOF
+  chmod +x "$tmproot/split-killgo/go"
+  split_class() { ( FISHHAWK_TEST_LIB_ONLY=1 source "$REPO_ROOT/scripts/test"; set +eu; trap - EXIT; cat "$SO" "$SE" > "$SO.log"; _absorb_classify_log "$SO.log" ); }
+  PATH="$tmproot/split-killgo:$PATH" SPLIT_PRESSURE=1 SPLIT_FAIL=TestLib run_split -
+  rc=$?
+  assert_eq "S10 a killed half exits 1" "1" "$rc"
+  assert_contains "S10 the other part's failure is in the same log" "$SO" "--- FAIL: TestLib"
+  assert_eq "S10 the module is classed other, never tests" "other" "$(split_class)"
+  if [ -n "$(ps -o ppid= -p "$$" 2>/dev/null)" ]; then
+  # The shell of the second half killed during part 2: part 3 never runs and
+  # nothing prints the marker; the first half's flake is all the log shows.
+  cat > "$tmproot/split-killgo/go" <<EOF
+#!/usr/bin/env bash
+case " \$* " in *" -skip "*)
+  part="\$(ps -o ppid= -p "\$PPID" | tr -d ' ')"
+  kill -KILL "\$part"; exit 0 ;;
+esac
+exec "$(command -v go)" "\$@"
+EOF
+  PATH="$tmproot/split-killgo:$PATH" SPLIT_PRESSURE=1 SPLIT_FAIL=TestRun run_split -
+  rc=$?
+  assert_eq "S10 a killed half shell exits 1" "1" "$rc"
+  assert_eq "S10 only the first half left an exit line" "1" "$(grep -c '^scripts/test: split .*: exit ' "$SE")"
+  assert_eq "S10 a lost part is classed other, never tests" "other" "$(split_class)"
+  else
+    echo "SKIP: S10 killed half shell (ps cannot run here)"
+  fi
+  SPLIT_PRESSURE=1 SPLIT_FAIL=TestLib run_split -
+  assert_eq "S10 control: a plain test failure is still classed tests" "tests" "$(split_class)"
+
+  # S11 — a package whose files need the race tag, and one that cannot be set up,
+  # stay in the list.
+  mkdir -p "$SM/raceonly" "$SM/broken"
+  printf '//go:build race\n\npackage raceonly\n\nimport "testing"\n\nfunc TestRaceOnly(t *testing.T) {}\n' > "$SM/raceonly/r_test.go"
+  printf 'package broken\n\nimport _ "example.com/absent"\n' > "$SM/broken/b.go"
+  SPLIT_PRESSURE=1 run_split - -race
+  rc=$?
+  assert_eq "S11 a package with a broken import: exit 1" "1" "$rc"
+  assert_contains "S11 it is named as a setup failure" "$SO" "[setup failed]"
+  assert_contains "S11 the race-only package was tested" "$SO" "ok  	example.com/split/raceonly"
+  assert_eq "S11 every other test still ran" "$SALL" "$(sort "$SL")"
+  rm -rf "$SM/raceonly" "$SM/broken"
+
+  # S12 — an INT ends the script by that signal, so an interrupted caller stops.
+  if [ -n "$split_pgrep" ] && command -v python3 >/dev/null 2>&1; then
+    : > "$SL"
+    split_sig="$(cd "$SM" && env GOWORK=off GOFLAGS= SPLIT_LOG="$SL" SPLIT_PRESSURE=1 SPLIT_HANG=all PATH="$tmproot/split-bin:$PATH" \
+      python3 - "$REPO_ROOT/scripts/go-test-split" "$SL" <<'EOF'
+import signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.default_int_handler)
+p = subprocess.Popen(["bash", sys.argv[1], "./cmd/fishhawk-runner", "^TestRun", "-", "-count=1"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(600):
+    if open(sys.argv[2]).read().count("pid ") >= 2:
+        break
+    time.sleep(0.1)
+p.send_signal(signal.SIGINT)
+print(p.wait())
+EOF
+)"
+    assert_eq "S12 an INT ends the script by SIGINT" "-2" "$split_sig"
+  fi
+
+  # S9 — fail closed: a package the module does not have, and a part that exits
+  # 0 without its profile (a go that ignores -coverprofile for the -skip half).
+  ( cd "$SM" && GOWORK=off GOFLAGS='' bash "$REPO_ROOT/scripts/go-test-split" ./cmd/gone '^TestRun' - ) > "$SO" 2> "$SE"
+  rc=$?
+  assert_eq "S9 a missing package exits 1" "1" "$rc"
+  mkdir -p "$tmproot/split-badgo"
+  cat > "$tmproot/split-badgo/go" <<EOF
+#!/usr/bin/env bash
+case " \$* " in *" -skip "*) echo "ok  	stub"; exit 0 ;; esac
+exec "$(command -v go)" "\$@"
+EOF
+  chmod +x "$tmproot/split-badgo/go"
+  echo stale > "$tmproot/split-cov"
+  PATH="$tmproot/split-badgo:$PATH" SPLIT_PRESSURE=1 run_split "$tmproot/split-cov" -covermode=atomic
+  rc=$?
+  assert_eq "S9 a part without its profile exits 1 although every part passed" "1" "$rc"
+  assert_contains "S9 and names the part" "$SE" "part 2 left no coverage profile"
+  if [ -e "$tmproot/split-cov" ]; then fail "S9 no profile, not even a stale one, is left"; else pass "S9 no profile, not even a stale one, is left"; fi
+else
+  echo "SKIP: S3-S12 (go not on PATH)"
 fi
 
 echo "=== B. verify lock ==="
