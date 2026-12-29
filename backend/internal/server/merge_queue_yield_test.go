@@ -120,6 +120,7 @@ func TestMergeQueueYieldNextStep_AgreesWithFold(t *testing.T) {
 		mergeCandidateQueueReasonForgeApprovalReviewsTruncated:             forgeApprovalNextRetryAfter,
 		mergeCandidateQueueReasonForgeApprovalProviderUnsupported:          mergeQueueYieldNextNone,
 		mergeCandidateQueueReasonForgeApprovalIdentityProviderUnconfigured: forgeApprovalNextConfigureIdentityProvider,
+		mergeQueueYieldOperatorPublicationHeld:                             mergeQueueYieldNextNone,
 		mergeQueueYieldForgeReviewRequired:                                 forgeApprovalNextApprovePR,
 		mergeQueueYieldMergeChecksRed:                                      mergeQueueYieldNextRetriggerCI,
 		mergeQueueYieldMergeChecksPending:                                  forgeApprovalNextRetryAfter,

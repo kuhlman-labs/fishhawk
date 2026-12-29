@@ -1518,6 +1518,22 @@ func TestServeGo_StartsWatchActNoticeSweep(t *testing.T) {
 	}
 }
 
+// TestServeGo_WiresPublicationAuditReaders pins that runServe assigns both
+// audit readers of the operator-publication hold (ADR-180, #5444). Without
+// cfg.AuditSequence the hold falls back to a reader that row-level security
+// can narrow without an error.
+func TestServeGo_WiresPublicationAuditReaders(t *testing.T) {
+	src, err := os.ReadFile("serve.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"\n\t\tcfg.AuditRepo = auditRepo\n", "\n\t\tcfg.AuditSequence = audit.NewSequenceReader(pool)\n"} {
+		if strings.Count(string(src), line) != 1 {
+			t.Errorf("serve.go does not assign %q exactly once", strings.TrimSpace(line))
+		}
+	}
+}
+
 // TestServeGo_WiresCaptainRequestRetirement pins the ADR-159 D4 retirement
 // wiring in runServe (#5935, approval conditions C2 and C3), following
 // TestServeGo_StartsMergeQueueLoops's AST precedent. In source order:

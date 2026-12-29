@@ -62,6 +62,31 @@ func TestCompareCommits_HappyPath(t *testing.T) {
 	}
 }
 
+func TestCompareCommitsComplete(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"total matches", `{"total_commits":2,"commits":[{"sha":"a"},{"sha":"b"}]}`, true},
+		{"none", `{"total_commits":0,"commits":[]}`, true},
+		{"capped", `{"total_commits":251,"commits":[{"sha":"a"},{"sha":"b"}]}`, false},
+		{"total absent", `{"commits":[{"sha":"a"}]}`, false},
+		{"total not a number", `{"total_commits":"1","commits":[{"sha":"a"}]}`, false},
+		{"commit repeated", `{"total_commits":3,"commits":[{"sha":"a"},{"sha":"b"},{"sha":"b"}]}`, false},
+		{"commit without an id", `{"total_commits":2,"commits":[{"sha":"a"},{}]}`, false},
+	} {
+		c, _ := compareClient(t, http.StatusOK, tc.body)
+		_, complete, err := c.CompareCommitsComplete(context.Background(), forge.FromGitHubInstallationID(42), RepoRef{Owner: "x", Name: "y"}, "main", "b")
+		if err != nil || complete != tc.want {
+			t.Errorf("%s: complete = %v, %v; want %v", tc.name, complete, err, tc.want)
+		}
+	}
+	c, _ := compareClient(t, http.StatusForbidden, `{}`)
+	if _, complete, err := c.CompareCommitsComplete(context.Background(), forge.FromGitHubInstallationID(42), RepoRef{Owner: "x", Name: "y"}, "main", "b"); err == nil || complete {
+		t.Errorf("failed read: complete = %v, err = %v", complete, err)
+	}
+}
+
 func TestCompareCommits_EmptyCommits(t *testing.T) {
 	c, _ := compareClient(t, http.StatusOK, `{"commits":[]}`)
 	shas, err := c.CompareCommits(context.Background(), forge.FromGitHubInstallationID(42),

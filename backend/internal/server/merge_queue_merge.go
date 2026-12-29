@@ -1225,6 +1225,7 @@ func (s *Server) mergeOnPassLocked(ctx context.Context, req mergeOnPassRequest, 
 	if ferr != nil {
 		return yield(mergeOnPassAwaitApproval, mergeOnPassSnapshotUndeterminedYield(ferr))
 	}
+	fold = s.publicationQueueFold(ctx, runRow, e, fold, head)
 	basis = fold.Basis
 	switch {
 	case fold.Merged:
@@ -1629,6 +1630,7 @@ func (s *Server) recordMergeOnPassVerdict(ctx context.Context, runRow *run.Run, 
 		"intent_sequence": intent.Sequence,
 		"head_sha":        head,
 		"entry_id":        e.ID.String(),
+		"credential_kind": intent.CredentialKind,
 	})
 	if err != nil {
 		return 0, "", err

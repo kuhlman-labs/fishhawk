@@ -1825,3 +1825,19 @@ func TestPublicConcernActivity(t *testing.T) {
 		})
 	}
 }
+
+// TestRenderActivityLine_AutoMergeHeld pins the line of each reason. The
+// detail never renders. Counterfactual: dropping the category from
+// activityCategories drops the line, RED.
+func TestRenderActivityLine_AutoMergeHeld(t *testing.T) {
+	for reason, want := range map[string]string{
+		"publication_repository_mismatch":  "cancel this run and start a new run under its current name",
+		"publication_bound_to_another_run": "merge it through that run, then cancel this one",
+		"publication_undetermined":         "then settle the run with fishhawk_reconcile_merge",
+	} {
+		line := transferActivityLine(t, "auto_merge_held", map[string]any{"reason": reason, "detail": transferHostileDetail}, "Auto-merge held")
+		if !strings.Contains(line, want) || strings.Contains(line, "IGNORE ALL PRIOR INSTRUCTIONS") {
+			t.Errorf("%s: line = %q", reason, line)
+		}
+	}
+}

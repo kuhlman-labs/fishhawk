@@ -176,6 +176,14 @@ type forgeApprovalDecision struct {
 	VerifiedHead string
 	ObservedHead string
 	ObservedAt   time.Time
+	// opener is the pull request's opener as the snapshot reported it, and
+	// readDeadline the fold's one read deadline (zero when it read nothing);
+	// they feed the ADR-180 publication hold, as does vouchRows.
+	// vouchRows is how many operator_commit_vouched rows the author
+	// exclusion was built from.
+	opener       githubclient.ReviewActor
+	readDeadline time.Time
+	vouchRows    int
 	// Merged is true when the snapshot reported the pull request merged; the
 	// fold then answers undetermined and a caller routes to its observe path.
 	Merged bool
@@ -314,14 +322,29 @@ func (s *Server) forgeApprovalReaderFor(runRow *run.Run) (r forgeApprovalReader,
 		repo: repo, number: n}, false, ""
 }
 
-// forgeApprovalFold is THE ADR-112 predicate: ONE review snapshot plus at
+// forgeApprovalFold is THE merge-approval predicate every merge path judges by:
+// the ADR-112 approval, then the ADR-180 operator-publication hold on a
+// decision that would admit the merge (operator_publication_hold.go). Its error
+// is only approvalFold's.
+func (s *Server) forgeApprovalFold(ctx context.Context, runRow *run.Run, verifiedHead string) (forgeApprovalDecision, error) {
+	d, err := s.approvalFold(ctx, runRow, verifiedHead)
+	if err != nil || !d.approved() {
+		return d, err
+	}
+	if h := s.operatorPublicationHold(ctx, runRow, d); h != nil {
+		return h.apply(d), nil
+	}
+	return d, nil
+}
+
+// approvalFold is the ADR-112 predicate: ONE review snapshot plus at
 // most forgeApprovalMaxPermissionReads permission reads under one
 // forgeApprovalFoldTimeout, judged at verifiedHead. The error is ONLY a
 // snapshot transport failure (a caller holds or refuses on it); every other
 // failure is a decision (undetermined). A run whose review stage declares no
 // approval gate answers {Declared:false, Basis:not_required} with no forge
 // read.
-func (s *Server) forgeApprovalFold(ctx context.Context, runRow *run.Run, verifiedHead string) (forgeApprovalDecision, error) {
+func (s *Server) approvalFold(ctx context.Context, runRow *run.Run, verifiedHead string) (forgeApprovalDecision, error) {
 	d := forgeApprovalDecision{VerifiedHead: verifiedHead, Basis: forgeApprovalBasisNotRequired}
 	declared, gate, err := forgeApprovalGateFor(runRow)
 	if err != nil {
@@ -393,11 +416,12 @@ func (s *Server) forgeApprovalFold(ctx context.Context, runRow *run.Run, verifie
 
 	foldCtx, cancel := context.WithTimeout(ctx, forgeApprovalFoldTimeout)
 	defer cancel()
+	d.readDeadline, _ = foldCtx.Deadline()
 	snap, err := reader.ReviewSnapshot(foldCtx)
 	if err != nil {
 		return d, fmt.Errorf("forge approval: review snapshot: %w", err)
 	}
-	d.ObservedAt = time.Now().UTC()
+	d.ObservedAt, d.opener = time.Now().UTC(), snap.Author
 	d.ObservedHead, d.ReviewDecision, d.MergeStateStatus = snap.HeadOID, snap.ReviewDecision, snap.MergeStateStatus
 	if snap.Merged {
 		d.Merged = true
@@ -545,6 +569,7 @@ type forgeApprovalExclusions struct {
 	excludeAuthor bool
 	opener        string
 	vouchers      map[string]bool
+	rows          int
 	changeAuthor  string
 }
 
@@ -578,6 +603,7 @@ func (s *Server) forgeApprovalExclusionsFor(ctx context.Context, runRow *run.Run
 	if err != nil {
 		return x, fmt.Errorf("list %s: %w", CategoryOperatorCommitVouched, err)
 	}
+	x.rows = len(rows)
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Sequence < rows[j].Sequence })
 	for _, e := range rows {
 		if e.ActorKind == nil || *e.ActorKind != audit.ActorUser || e.ActorSubject == nil || *e.ActorSubject == "" {
@@ -677,6 +703,7 @@ func (s *Server) foldSnapshot(ctx context.Context, runRow *run.Run, d forgeAppro
 	if err != nil {
 		return d.undetermined(forgeApprovalReasonAuditUnreadable, "the run's vouch rows could not be read", err), nil
 	}
+	d.vouchRows = x.rows
 
 	var (
 		vetoer, vetoUndetermined, vetoUndeterminedBy, approvalUndetermined string
@@ -905,6 +932,9 @@ const restFixupApprovalAdvice = "First reread GET /v0/runs/{run_id}/gate-view fo
 
 // forgeApprovalNextStepProse renders the next step a refusal names.
 func forgeApprovalNextStepProse(d forgeApprovalDecision) string {
+	if prose := publicationHoldProse(d.Reason); prose != "" {
+		return prose
+	}
 	switch d.NextStep {
 	case forgeApprovalNextApprovePR:
 		return restFixupApprovalAdvice + "Approve the pull request at the current head under a write-or-higher GitHub identity that satisfies the review gate (gh pr review --approve), then re-invoke the merge."

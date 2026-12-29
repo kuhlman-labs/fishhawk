@@ -958,7 +958,8 @@ surfaces) landed with #4632: § "ADR-112 R3 yield and R5 visibility".
   reason (§ "ADR-112 R3 yield and R5 visibility").
 - **Spec postures (C4).** A run that NEVER recorded a spec (an empty
   `WorkflowSHA` AND no cached `WorkflowSpec`: an ad-hoc run), or whose review
-  stage declares no approval gate → no gate (R6): no fold read, admit. A spec
+  stage declares no approval gate → no gate (R6): no fold read, admit (the
+  ADR-180 publication binding below still applies). A spec
   that WAS recorded (`WorkflowSHA` set) but whose cached bytes are absent (the
   legacy row shape that predates the `workflow_spec` column), read back empty,
   do not parse, or lack the run's workflow → undetermined
@@ -1245,6 +1246,26 @@ surfaces) landed with #4632: § "ADR-112 R3 yield and R5 visibility".
   `merge_not_ready_test.go` (the server pre-read and the inline and delegated
   answers).
 
+### Operator-publication merge hold (`operator_publication_hold.go`, ADR-180, [#5444](https://github.com/kuhlman-labs/fishhawk/issues/5444))
+
+`forgeApprovalFold` is the ADR-112 fold (`approvalFold`) followed by this hold. The hold runs only on a decision that would admit the merge, so it can refuse a merge and never allow one. It covers the inline merge, the delegated merge, merge-on-pass, the yield re-probe and train membership. The queue admission's veto leg uses `approvalFold` alone, because it reads only the veto. **It is the reader half: nothing writes the two publication categories yet.**
+
+- **Binding, for every GitHub run, with or without an approval gate.** A pull request that another run published merges only through that run (`publication_bound_to_another_run`).
+  - Every attempt is judged on its own. A `human_led_publication_settled` row settles the one started row its `publication_sequence` names. It finishes the attempt only with a `pr_number`, or with `outcome: not_created` when the forge is known to hold no pull request. Every number recorded for an attempt counts, whatever a later row says. A result that cannot be read in full, or that names no attempt of its run, leaves every attempt of that run unfinished, and a pull request number it names counts for the whole run.
+  - A finished attempt is compared by pull request number. An unfinished one may have opened a pull request before it stopped, so a pull request on its branch, in the same repository, is held as `publication_undetermined`. A pull request whose own branch name `validPersistBranch` refuses is held then too. A row whose branch cannot be a git branch matches every branch of its repository, and one that names no valid repository belongs to its run's.
+  - The audit log is read once per decision, in pages of 1,000 publication rows, through the fail-closed sequence reader. The pull request is read only when this repository has an unfinished attempt and this run did not publish the pull request itself.
+  - The hold reads the run's pull request URL with the mergers' own reading (`gitHubPullRequestTarget`), once a publication of the repository exists. A URL that reading refuses is held as `publication_repository_mismatch`.
+  - Forge auto-merge on a check-gated review stage does not run the fold, and reads only the number from the URL, so the URL is judged there for every run. The orchestrator asks `Server.AutoMergeHeld` there through its `AutoMergeHold` hook. A failed read is tried three times; a lasting hold leaves the stage `dispatched`, as a failed forge call does, and the run says why: an `auto_merge_held` row with `reason`, `detail` and `next_step`, shown on the issue timeline of a run that has an issue, once per reason in a row. When the audit log cannot be written, only the server log says it. A merge does not settle a stage left `dispatched`: cancel the run, or use `reconcile-merge` with `supersede_stranded` once the merge is recorded and the stage has been idle for 24 hours.
+- **Declared commits, for a publication-shaped run whose pull request was not opened by a person.** The shape is `operatorPublicationShape`: one human review stage with a required pull request input and one approval gate with `members`, `count: 1` and `not: [author, agent]`. Only an opener that `forgeReviewIdentityValid` accepts counts as a person. This also holds a pull request that any other app opened, such as a dependency bot, when a run of this shape carries it: merge it on the forge under the repository's own rules.
+  - Each commit in base...head must be listed by a `human_led_publication_started` row of this run for the same repository, branch and base, and be named by a later `operator_commit_vouched` row from the same person that carries that row's sequence as `publication_sequence`. The vouch route never writes that key. The other way in is a clean recorded advance from a declared head (`cleanChainReaches`, ADR-112 R1(a)).
+  - A vouch recorded after the fold read its authors answers `publication_undetermined`, so an approval is never judged against fewer authors than the hold saw.
+  - No delegated merge (ADR-180 point 1): `delegatedForgeApproval` stays observe-only, whatever a workflow or campaign delegates. A queued merge proceeds only when a caller requested it for that very head (`publicationQueueFold`, `publication_merge_not_requested`): a head the queue moved to, or a re-entered intent, needs a new request. The two other automatic paths cannot take this shape: a train needs an implement-stage verify command, and forge auto-merge needs a check gate.
+  - An agent credential may request the merge. It cannot supply the listed person's approval of the head, nor publish. `merge_verdict_recorded` and `merge_queue_entered` name the requester's `credential_kind` beside the actor.
+  - Refusals: `publication_commit_undeclared`, `publication_base_changed`, `publication_repository_mismatch` when the pull request URL is not a pull request link of the run's own repository, whoever opened the pull request, and `publication_quorum_unsupported` when the effective count is above one.
+- **A failed read holds.** An audit read error, a failed or partial pull request read, a moved head, and a commit list that is truncated, repeats a commit, has no total or lacks the head all answer `publication_undetermined`. It is the only reason with a `next_step` (`retry_after`); the others carry an empty one.
+- **Result and time.** A held decision is `undetermined`. In the queue `publication_undetermined` waits at its head like any other undetermined approval; the other reasons yield at once as `operator_publication_held`, because waiting clears none of them. The hold shares the fold's one `forgeApprovalFoldTimeout` deadline.
+- **Known limits.** The forge pins only the head of a merge, so a pull request retargeted after the hold read its base is not caught. The binding compares repository names, so it does not follow a rename.
+
 ### ADR-112 R3 yield and R5 visibility ([#4632](https://github.com/kuhlman-labs/fishhawk/issues/4632))
 
 ADR-112 (#4622, ratified v4.1) R3 and R5 replace #4619's interim DROP/EJECT
@@ -1259,7 +1280,8 @@ contract (columns, CAS keys, order): `backend/internal/mergequeue/README.md`
   `forge_approval_vetoed`, `_review_required`, `_dismissed`, `_absent`,
   `_undetermined`, `_reviews_truncated`, `_provider_unsupported`,
   `_identity_provider_unconfigured` (a `member_of` gate with no identity
-  provider, keyed on the fold's REASON), `forge_review_required` (row 4),
+  provider, keyed on the fold's REASON), `operator_publication_held` (the
+  ADR-180 hold), `forge_review_required` (row 4),
   and the docs/adr/112 A3 merge-gate reasons (row 1) `merge_checks_red`,
   `merge_checks_pending` and `merge_review_pending` (the yield_reason
   `merge_checks_pending` is distinct from the merge endpoint's 409 error
@@ -1280,7 +1302,8 @@ contract (columns, CAS keys, order): `backend/internal/mergequeue/README.md`
   redacted, first line only, control characters dropped, bounded) runs at
   the queue write and at every read sink.
 - **Wait, then yield (merge-on-pass).** `mergeOnPassFoldYield`: vetoed,
-  provider_unsupported and identity_provider_unconfigured yield at once;
+  provider_unsupported, identity_provider_unconfigured and
+  `operator_publication_held` yield at once;
   review_required, dismissed, absent, undetermined and reviews_truncated
   WAIT. A wait is `Store.ApprovalWaitPassed(entry, epoch, window)` OUTSIDE
   the merge-intent lock (#5154: refused, stamping nothing, once another pump
@@ -1574,7 +1597,8 @@ contract (columns, CAS keys, `GateWait`, budget): `backend/internal/mergequeue/R
   `REVIEW_REQUIRED`, `CHANGES_REQUESTED` or `BLOCKED`. PR-head discovery is
   gate-independent: the probe reads the PR first and re-anchors a moved head
   (`ReanchorYielded`), so a gate-less repair push is found even though a
-  gate-less fold is always approved. That read is a HARD precondition: a run
+  gate-less fold is approved unless another run published the pull request
+  (ADR-180). That read is a HARD precondition: a run
   with no GitHub client, no installation or no tracked PR, or a failed read,
   does nothing (marker kept, nothing written), so its yield never clears
   automatically, the operator's `merge_run` re-invoke included (it runs the

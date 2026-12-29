@@ -503,6 +503,7 @@ func (s *Server) reprobeMergeQueueYield(ctx context.Context, e mergequeue.Entry,
 			return reprobeReanchored
 		}
 	}
+	fold = s.publicationQueueFold(ctx, runRow, e, fold, e.AnchoredHeadSHA)
 
 	// (3) The merge-gate legs at the anchored head (merge variant).
 	elig := s.mergeQueueMergeEligibility(ctx, runRow, e.AnchoredHeadSHA,
