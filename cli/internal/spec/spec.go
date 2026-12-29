@@ -19,8 +19,8 @@
 // .github/workflows/ci.yml catches drift between this copy, the
 // backend's copy, and the canonical docs/spec/ copy.
 //
-// Scope: two tiers, matching the backend. ValidateBytes runs the JSON
-// Schema, resolves workflow-v2 same-document reuse, then mirrors the
+// Scope: two tiers, matching the backend. ValidateBytes resolves v2 reuse,
+// applies the JSON Schema and forge_checks.wait bounds, then mirrors the
 // backend's semantic sweeps the schema can't express — agent_version
 // ranges, reviewers.authority, applies_to, escalations, the
 // review_conventions family (ADR-068 / E55.2 / #2243) and the
@@ -288,10 +288,9 @@ func decodeAndResolve(data []byte) (raw any, schema *jsonschema.Schema, major in
 }
 
 // ValidateBytes parses data as YAML and validates the resulting
-// document against the version-routed workflow schema (v0 or v1, by
-// the spec's version major; ADR-046). Returns a *ParseError for
-// empty / malformed YAML, a *ValidationError for schema failures
-// (including an unsupported version major), and nil on success.
+// document against the version-routed workflow schema (ADR-046), wait
+// bounds and local semantic rules. Returns a *ParseError for empty or
+// malformed YAML, a *ValidationError for validation failures and nil on success.
 func ValidateBytes(data []byte) error {
 	raw, schema, major, err := decodeAndResolve(data)
 	if err != nil {
@@ -307,8 +306,14 @@ func ValidateBytes(data []byte) error {
 			{Path: "/", Message: err.Error()},
 		}}
 	}
+	// Range errors stop validation before the combined semantic diagnostics.
+	if !validForgeWait(raw) {
+		return &ValidationError{Errors: []ValidationErrorEntry{
+			{Path: "/forge_checks/wait", Message: forgeWaitMessage},
+		}}
+	}
 	// Semantic sweeps the schema can't express, run in a FIXED order that
-	// mirrors the backend (schema.Validate → workflow/stage sweeps → needs
+	// mirrors the backend (schema.Validate → wait bounds → workflow/stage sweeps → needs
 	// expansion → graph-shape). validateAgentVersions covers agent_version
 	// ranges (#1743), reviewers.authority, applies_to, escalations, the
 	// review_conventions family (E55.2 / #2243, review_conventions.go) and

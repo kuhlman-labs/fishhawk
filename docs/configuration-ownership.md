@@ -56,6 +56,7 @@ These spec fields sit outside the environment variable counts below.
 
 | Spec and fields | Reader | Owner | Meaning |
 |---|---|---|---|
+| [workflow-v2](spec/workflow-v2.md#forge-checks-forge_checks) · `forge_checks` and all nested fields | `spec.ParseBytes` | Repository demand | Operator-authored tier-I policy requiring Captain adoption (ADR-157, #6171). No server decision reads it today. |
 | [adr-clauses-v1](spec/adr-clauses-v1.md) · `schema_version`, `adr_id`, `scope`, `clauses`, `relationships`, `exclusions`, `deviations` and all nested fields | `adrclause.ParseDeclaration` | Repository demand | Non-executable policy beside the declared index. A closure check names evidence to verify and grants no execution or approval authority. |
 
 ## Counts

@@ -1199,3 +1199,61 @@ func TestRunValidate_HotfixChangeExample_OK(t *testing.T) {
 		t.Errorf("stdout = %q, want it to open with %q", stdout.String(), path+": OK\n")
 	}
 }
+
+func TestRunValidate_ForgeChecks(t *testing.T) {
+	const base = `version: "2"
+workflows:
+  release_tools:
+    stages:
+      - id: build
+        type: implement
+        executor: {agent: claude-code}
+        produces: [{artifact: pull_request}]
+`
+	doc, err := os.ReadFile(filepath.Join(pkgSrcDir, "../../../docs/spec/workflow-v2.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(string(doc), "## Forge checks (`forge_checks`)")
+	_, example, fenced := strings.Cut(section, "```yaml\n")
+	block, _, closed := strings.Cut(example, "```")
+	if !found || !fenced || !closed || !strings.HasPrefix(block, "forge_checks:") {
+		t.Fatal("missing forge_checks example in docs/spec/workflow-v2.md")
+	}
+	const waitError = "/forge_checks/wait: forge_checks.wait must be a duration from 1m through 24h inclusive"
+	const badGraph = "        needs: [missing]\n"
+	for _, tc := range []struct{ name, addition, diagnostic string }{
+		{"documented", block, ""},
+		{"ineligible", "forge_checks: {path_filtered_jobs: [{name: Docs}]}", ""},
+		{"mode", "forge_checks: {mode: off}", "/forge_checks/mode: value must be one of 'shadow', 'enforce'"},
+		{"short", "forge_checks: {wait: 59s}", waitError},
+		{"long", "forge_checks: {wait: 24h1ns}", waitError},
+		{"overflow", "forge_checks: {wait: 9223372036854775808ns}", waitError},
+		{"wait before graph", badGraph + "forge_checks: {wait: 59s}", waitError},
+		{"schema before wait", "forge_checks: {mode: off, wait: 59s}", "/forge_checks/mode: value must be one of 'shadow', 'enforce'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTempSpec(t, base+tc.addition)
+			var out, stderr strings.Builder
+			status := runValidate([]string{path}, &out, &stderr)
+			if tc.diagnostic == "" {
+				if status != 0 || !strings.HasPrefix(out.String(), path+": OK\n") || stderr.Len() != 0 {
+					t.Fatalf("status %d stdout %q stderr %q", status, out.String(), stderr.String())
+				}
+			} else if status != 1 || stderr.String() != path+tc.diagnostic+"\n" || out.Len() != 0 {
+				t.Fatalf("status %d stdout %q stderr %q, want status 1 with %s", status, out.String(), stderr.String(), tc.diagnostic)
+			}
+		})
+	}
+	var out, stderr strings.Builder
+	path := writeTempSpec(t, base+badGraph)
+	if status := runValidate([]string{path}, &out, &stderr); status != 1 || !strings.Contains(stderr.String(), "/inputs/0/from_stage:") {
+		t.Fatalf("missing graph-only refusal: %d %s", status, stderr.String())
+	}
+	out.Reset()
+	stderr.Reset()
+	path = writeTempSpec(t, base+"forge_checks: {wait: 59s}")
+	if status := runValidate([]string{"--emit-resolved", path}, &out, &stderr); status != 0 || !strings.Contains(out.String(), "wait: 59s") {
+		t.Fatalf("emit must resolve without validating: %d %s %s", status, out.String(), stderr.String())
+	}
+}
