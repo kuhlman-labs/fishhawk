@@ -73,6 +73,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"runtime"
 	"sync"
@@ -90,7 +91,7 @@ const (
 	// MinPoolConns is the smallest pool a holder may run on: the reserve
 	// plus one lock connection and one fn connection.
 	MinPoolConns = ReservedConns + 2
-	// Poll is the interval between busy attempts.
+	// Poll is the session retry interval and the base transaction retry delay.
 	Poll = 25 * time.Millisecond
 	// UnlockTimeout bounds session unlock or transaction cleanup.
 	UnlockTimeout = 5 * time.Second
@@ -178,6 +179,9 @@ type Options struct {
 	// FnTimeout bounds the session fn or the combined transaction callbacks.
 	// Required (> 0).
 	FnTimeout time.Duration
+	// JitterTxPoll adds a fresh uniform [0, Poll) delay to Poll after each
+	// clean busy transaction. WithSessionLock ignores it.
+	JitterTxPoll bool
 }
 
 // heldKey is the context key marking a context as inside a pglock fn.
@@ -349,6 +353,7 @@ type txConn interface {
 
 type txOps struct {
 	acquire func(context.Context, *pgxpool.Pool) (txConn, error)
+	draw    func() time.Duration
 	wait    func(context.Context, time.Duration) error
 	close   func(*pgx.Conn, context.Context) error
 }
@@ -358,6 +363,7 @@ func defaultTxOps() txOps {
 		acquire: func(ctx context.Context, pool *pgxpool.Pool) (txConn, error) {
 			return pool.Acquire(ctx)
 		},
+		draw: func() time.Duration { return time.Duration(rand.Int64N(int64(Poll))) },
 		wait: func(ctx context.Context, d time.Duration) error {
 			select {
 			case <-ctx.Done():
@@ -389,7 +395,11 @@ func withTxAttempt(ctx context.Context, pool *pgxpool.Pool, b *Budget, opts Opti
 		if !busy {
 			return nil
 		}
-		if err := ops.wait(overall, Poll); err != nil {
+		delay := Poll
+		if opts.JitterTxPoll {
+			delay += ops.draw()
+		}
+		if err := ops.wait(overall, delay); err != nil {
 			return fmt.Errorf("%s: wait: %w", opts.Name, err)
 		}
 	}
