@@ -32,6 +32,7 @@ import (
 	"github.com/kuhlman-labs/fishhawk/backend/internal/scaffold"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/server"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/spec"
+	"github.com/kuhlman-labs/fishhawk/backend/internal/timescale"
 	"github.com/kuhlman-labs/fishhawk/backend/internal/workmgmt"
 )
 
@@ -2333,6 +2334,7 @@ func TestDoctor_HostCapacityRung(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fb, srv := newDoctorFakeBackend(t)
 			fb.rawBody = served
+			fb.capStatus, fb.capBody = http.StatusOK, governingBody(tc.wantGroup, 3, "default", "")
 			r := newResolver(srv, nil)
 			r.api.hostLabel = fixedHostLabel(tc.label)
 			r.api.hostCapacity = fixedHostCapacity(tc.res, tc.err)
@@ -2341,8 +2343,8 @@ func TestDoctor_HostCapacityRung(t *testing.T) {
 				t.Fatalf("doctor: %v", err)
 			}
 			hc := out.HostCapacity
-			if hc == nil {
-				t.Fatal("host_capacity is absent")
+			if hc == nil || hc.Governing == nil || hc.Governing.ImplementCeiling == nil || hc.Governing.ImplementCeiling.Configured {
+				t.Fatal("host_capacity or explicit uncapped evidence is absent")
 			}
 			if hc.Source != tc.wantSource || hc.CapacityGroup != tc.wantGroup || hc.Variable != hostCapacityEnv {
 				t.Errorf("host_capacity = %+v, want source %s group %s", hc, tc.wantSource, tc.wantGroup)
@@ -2393,7 +2395,8 @@ func TestDoctorToolDescription_DescribesHostCapacity(t *testing.T) {
 	desc := strings.Join(strings.Fields(registeredToolDescription(t, "fishhawk_doctor")), " ")
 	for _, want := range []string{
 		"host_capacity —", hostCapacityEnv, "host:<label>:capacity", "env (", "default (", "invalid (",
-		"reads it lazily",
+		"reads it lazily", "governing.implement_ceiling", "group_checks", "gate_container_bound",
+		"this MCP process only", "shim does not read FISHHAWK_HOST_IMPLEMENT_LIMIT or FISHHAWK_HOST_GROUP_LIMITS from a checkout .env", "dispatcher may still declare them",
 		// #5615: the served governing value is primary.
 		"governing is the server's value", "governing_check is match | mismatch | not_sent | unverified",
 		"read:audit", "runs in another account partition may govern differently",
@@ -2475,8 +2478,19 @@ func stubHostLabel(t *testing.T) {
 
 // doctorViaNewServer calls fishhawk_doctor through a REAL NewServer(cfg) and
 // returns the decoded output plus its raw JSON.
-func doctorViaNewServer(t *testing.T, cfg Config, repo string) (DoctorOutput, string) {
+func doctorViaNewServer(t *testing.T, cfg Config, repo string, settings ...map[string]string) (DoctorOutput, string) {
 	t.Helper()
+	for _, key := range []string{hostImplementLimitEnv, hostGroupLimitsEnv} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, env := range settings {
+		for key, value := range env {
+			t.Setenv(key, value)
+		}
+	}
 	stubHostLabel(t)
 	res := callToolViaNewServer(t, cfg, "fishhawk_doctor", map[string]any{"repo": repo})
 	if res.IsError {
@@ -3135,14 +3149,23 @@ func TestDoctor_HostDispatchRungsShareOneProbe(t *testing.T) {
 
 // --- host_capacity governing read (#5615, ADR-094 A5 item 3) ---
 
-// governingBody is a 200 HostGoverningLimits body with one capacity group.
+// governingBody includes the A6 pair and an explicit implement decision.
 func governingBody(group string, limit int, source, extra string) string {
 	tok := ""
 	if source == "declaration" {
 		tok = `,"declaring_token_id":"tok-hd"`
 	}
-	return fmt.Sprintf(`{"host_label":"doc-pin","groups":[{"kind":"capacity","group":%q,"limit":%d,"source":%q%s}],"heartbeat":"fresh","last_heartbeat_at":"2026-11-28T12:00:00Z"%s}`,
-		group, limit, source, tok, extra)
+	label := strings.Split(group, ":")[1]
+	ceiling := ""
+	configured := strings.Contains(extra, `"host_implement_limit":2`)
+	if configured {
+		ceiling = fmt.Sprintf(`,{"kind":"implement","group":"local-implement:%s","limit":2,"source":"declaration"}`, label)
+	}
+	return fmt.Sprintf(`{"host_label":%q,"groups":[{"kind":"capacity","group":%q,"limit":%d,"source":%q%s},`+
+		`{"kind":"host_group","name":"verify","group":"local-verify:%s","limit":1,"source":"default"},`+
+		`{"kind":"host_group","name":"preview-target","group":"host:%s:preview-target","limit":1,"source":"default"}%s],`+
+		`"implement_ceiling_configured":%t,"heartbeat":"fresh","last_heartbeat_at":"2026-11-28T12:00:00Z"%s}`,
+		label, group, limit, source, tok, label, label, ceiling, configured, extra)
 }
 
 // TestDoctor_HostCapacityServerCheck: one arm per governing mode. The server
@@ -3189,7 +3212,7 @@ func TestDoctor_HostCapacityServerCheck(t *testing.T) {
 		{name: "dropped declaration", label: "doc-pin", res: defaultRes, status: 200,
 			body:      governingBody(grp, 3, "default", `,"dropped_declaration":"host_implement_limit","dropped_declaration_reason":"`+longReason+`"`),
 			wantCheck: governingCheckNotSent, wantGov: 3,
-			wantWarn: []string{"dropped its declaration (host_implement_limit)", hostdispatcher.BoundText(decodedReason), "No declared limit governs: host_capacity, host_implement_limit and host_group_limits all fall back", "fix the dispatcher's " + hostImplementLimitEnv + " and restart it"}, wantHost: "doc-pin"},
+			wantWarn: []string{"dropped its declaration (host_implement_limit)", hostdispatcher.BoundText(decodedReason), "No declared limit governs: host_capacity, host_implement_limit and host_group_limits all fall back. Implement has only the fishhawkd default or no host ceiling", "fix the dispatcher's " + hostImplementLimitEnv + " and restart it"}, wantHost: "doc-pin"},
 		{name: "not sent", label: "doc-pin", res: defaultRes, status: 200, body: governingBody(grp, 3, "default", ""),
 			wantCheck: governingCheckNotSent, wantGov: 3, noWarn: true, wantNoteLed: "The server admits " + grp + " at 3 (source default)", wantHost: "doc-pin"},
 		{name: "invalid env", label: "doc-pin", res: invalidRes, resErr: invalidErr, status: 200, body: governingBody(grp, 5, "fishhawkd_default", ""),
@@ -3202,7 +3225,7 @@ func TestDoctor_HostCapacityServerCheck(t *testing.T) {
 			wantCheck: governingCheckUnverified, wantWarn: []string{"does not claim a match", "FISHHAWK_BACKEND_URL"}, wantHost: "doc-pin"},
 		{name: "older server 404", label: "doc-pin", res: envRes(4), status: 0,
 			wantCheck: governingCheckUnverified, wantWarn: []string{"does not claim a match", "predates the governing read"}, wantHost: "doc-pin"},
-		{name: "unknown kind only", label: "doc-pin", res: envRes(4), status: 200, body: `{"host_label":"doc-pin","groups":[{"kind":"implement","group":"local-implement:doc-pin","limit":4,"source":"declaration"}],"heartbeat":"fresh"}`,
+		{name: "unknown kind only", label: "doc-pin", res: envRes(4), status: 200, body: `{"host_label":"doc-pin","groups":[{"kind":"future","group":"future:doc-pin","limit":4,"source":"declaration"}],"heartbeat":"fresh"}`,
 			wantCheck: governingCheckUnverified, wantWarn: []string{"does not claim a match", "no kind=capacity group"}, wantHost: "doc-pin"},
 		{name: "empty label reads unknown", label: "", res: envRes(4), status: 200, body: governingBody("host:unknown:capacity", 4, "declaration", ""),
 			wantCheck: governingCheckMatch, wantGov: 4, noWarn: true, wantHost: "unknown"},
@@ -3298,7 +3321,7 @@ func TestDoctor_HostCapacityServerCheck_HungBackend(t *testing.T) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(3 * time.Second):
+		case <-time.After(timescale.D(3 * time.Second)):
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(governingBody("host:doc-pin:capacity", 4, "declaration", "")))
@@ -3307,15 +3330,16 @@ func TestDoctor_HostCapacityServerCheck_HungBackend(t *testing.T) {
 	r.api.hostLabel = fixedHostLabel("doc-pin")
 	r.api.hostCapacity = fixedHostCapacity(hostCapacityResolution{Capacity: 4, Source: hostCapacitySourceEnv, Raw: "4"}, nil)
 	start := time.Now()
-	rung := r.hostCapacityRungWithin(context.Background(), "doc-pin", 50*time.Millisecond)
+	rung := r.hostCapacityRungWithin(context.Background(), "doc-pin", timescale.D(50*time.Millisecond))
 	elapsed := time.Since(start)
 	if rung.GoverningCheck != governingCheckUnverified || rung.Governing != nil {
 		t.Errorf("rung = %+v, want unverified with no governing block", rung)
 	}
+	checkDoctorRows(t, rung, "implement//0/unverified", "verify//0/unverified", "preview-target//0/unverified")
 	if !strings.Contains(rung.Warning, "did not answer within") {
 		t.Errorf("warning = %q, want the slow-or-hung remedy", rung.Warning)
 	}
-	if elapsed > 2*time.Second {
+	if elapsed > timescale.D(2*time.Second) {
 		t.Errorf("rung took %s, want the 50ms bound to cut the read", elapsed)
 	}
 }
@@ -3327,11 +3351,11 @@ func TestGoverningReadTimeout(t *testing.T) {
 	}
 }
 
-// TestHostGoverningLimits_CapacityGroupIgnoresUnknownKinds: #5746's later
+// TestHostGoverningLimits_CapacityGroupIgnoresUnknownKinds: future
 // kinds are skipped, and the capacity entry is found among them.
 func TestHostGoverningLimits_CapacityGroupIgnoresUnknownKinds(t *testing.T) {
 	g := &hostGoverningLimits{Groups: []hostGoverningGroup{
-		{Kind: "implement", Group: "local-implement:h", Limit: 2},
+		{Kind: "future", Group: "future:h", Limit: 2},
 		{Kind: "capacity", Group: "host:h:capacity", Limit: 5, Source: "declaration"},
 	}}
 	if e, ok := g.capacityGroup(); !ok || e.Limit != 5 {
@@ -3354,7 +3378,7 @@ func hostGroupsGoverningBody(verifyLimit int, verifySource string) string {
 		`{"kind":"capacity","group":"host:doc-pin:capacity","limit":3,"source":"default"},`+
 		`{"kind":"host_group","name":"verify","group":"local-verify:doc-pin","limit":%d,"source":%q%s},`+
 		`{"kind":"host_group","name":"preview-target","group":"host:doc-pin:preview-target","limit":1,"source":"default"}`+
-		`],"heartbeat":"fresh","last_heartbeat_at":"2026-11-28T12:00:00Z"}`, verifyLimit, verifySource, tok)
+		`],"implement_ceiling_configured":false,"heartbeat":"fresh","last_heartbeat_at":"2026-11-28T12:00:00Z"}`, verifyLimit, verifySource, tok)
 }
 
 // TestDoctor_HostGroupsGoverningAndGateImageWarning (approval condition F5)
@@ -3465,7 +3489,7 @@ func TestApplyGoverningHostCapacity_VerifyAboveOneWithoutGateImageWarns(t *testi
 		{"verify 64, no image", hostGroupsGoverningBody(64, "declaration"), false, true},
 		{"verify 2, image set", hostGroupsGoverningBody(2, "fishhawkd_default"), true, false},
 		{"verify 1, no image", hostGroupsGoverningBody(1, "default"), false, false},
-		{"no verify entry (older server)", governingBody("host:doc-pin:capacity", 3, "default", ""), false, false},
+		{"no verify entry (older server)", `{"host_label":"doc-pin","groups":[{"kind":"capacity","group":"host:doc-pin:capacity","limit":3,"source":"default"}]}`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rung := newHostCapacityRung(res, nil, "doc-pin")
@@ -3505,7 +3529,7 @@ func TestApplyGoverningHostCapacity_DroppedDeclarationNamesInput(t *testing.T) {
 			}
 			rung := newHostCapacityRung(res, nil, "doc-pin")
 			applyGoverningHostCapacity(rung, res, gov, nil, true)
-			for _, want := range []string{"dropped its declaration (" + tc.field + "): the reason", "host_capacity, host_implement_limit and host_group_limits all fall back", "fix the dispatcher's " + tc.want + " and restart it"} {
+			for _, want := range []string{"dropped its declaration (" + tc.field + "): the reason", "host_capacity, host_implement_limit and host_group_limits all fall back. Implement has only the fishhawkd default or no host ceiling", "fix the dispatcher's " + tc.want + " and restart it"} {
 				if !strings.Contains(rung.Warning, want) {
 					t.Errorf("warning = %q, want it to contain %q", rung.Warning, want)
 				}
@@ -3543,7 +3567,7 @@ func TestHostGoverningLimits_HostGroupsIgnoresUnknownKinds(t *testing.T) {
 	g := &hostGoverningLimits{Groups: []hostGoverningGroup{
 		{Kind: "capacity", Group: "host:h:capacity", Limit: 5},
 		{Kind: "host_group", Name: "verify", Group: "local-verify:h", Limit: 2},
-		{Kind: "implement", Group: "local-implement:h", Limit: 2},
+		{Kind: "future", Group: "future:h", Limit: 2},
 		{Kind: "host_group", Name: "preview-target", Group: "host:h:preview-target", Limit: 1},
 	}}
 	got := g.hostGroups()
