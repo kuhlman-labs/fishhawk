@@ -291,6 +291,38 @@ describe('requests to the captain', () => {
     ]);
   });
 
+  it('keeps the first row and later new requests when pages overlap', async () => {
+    const pages = vi.fn((cursor) =>
+      cursor
+        ? {
+            items: [
+              { ...ask, question: 'Updated question?' },
+              { ...ask, id: 'D1', reference: 'acme/app D1' },
+            ],
+          }
+        : { items: [ask], next_cursor: 'more' },
+    );
+    requests = pages;
+    await open(decisions());
+    expect(pages.mock.calls).toEqual([[null], ['more']]);
+    expect(links().map((link) => link.getAttribute('href'))).toEqual([
+      '/requests/acme/app/D7',
+      '/requests/acme/app/D1',
+    ]);
+    expect(links()[0]).toHaveTextContent(ask.question);
+    expect(title()).toBe('At least two things need you');
+    expect(screen.getByRole('alert')).toHaveTextContent(failed);
+  });
+
+  it('reports an incomplete read when the last page only repeats a request', async () => {
+    requests = (cursor: string | null) =>
+      cursor ? { items: [ask] } : { items: [reference, ask], next_cursor: 'more' };
+    await open(decisions());
+    expect(links()).toHaveLength(1);
+    expect(title()).toBe('At least one thing needs you');
+    expect(screen.getByRole('alert')).toHaveTextContent(failed);
+  });
+
   it('stops at the page maximum and reports the incomplete list', async () => {
     const pages = vi.fn((cursor) =>
       Number(cursor) < MAX_REQUEST_PAGES

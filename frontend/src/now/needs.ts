@@ -14,7 +14,7 @@ export interface Need extends QuestionRow {
 
 export interface Needs {
   items: Need[];
-  /** False when a list was cut short or part of it couldn't be read. */
+  /** False when pages overlap or a list couldn't be read in full. */
   complete: boolean;
   /** Both reads finished, but this client cannot display every entry. */
   skippedOnly?: boolean;
@@ -43,6 +43,7 @@ const REQUESTS_TIMEOUT_MS = 8_000;
 
 async function readRequests(): Promise<Needs> {
   const items: Need[] = [];
+  const seen = new Set<string>();
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -53,7 +54,7 @@ async function readRequests(): Promise<Needs> {
   });
   let cursor: string | undefined;
   let skipped = false;
-  let truncated = false;
+  let incomplete = false;
   try {
     for (let page = 0; page < MAX_REQUEST_PAGES; page++) {
       const list = await Promise.race([
@@ -61,22 +62,29 @@ async function readRequests(): Promise<Needs> {
         deadline,
       ]);
       for (const item of list.items) {
-        if (isCaptainRequest(item)) items.push(requestRow(item));
-        else skipped = true;
+        if (!isCaptainRequest(item)) {
+          skipped = true;
+        } else if (seen.has(item.reference)) {
+          // Offset pages can overlap after an insertion we never saw.
+          incomplete = true;
+        } else {
+          seen.add(item.reference);
+          items.push(requestRow(item));
+        }
       }
-      truncated ||= !!list.escalations_truncated;
+      incomplete ||= !!list.escalations_truncated;
       cursor = list.next_cursor;
       if (!cursor)
-        return { items, complete: !truncated && !skipped, skippedOnly: skipped && !truncated };
+        return { items, complete: !incomplete && !skipped, skippedOnly: skipped && !incomplete };
     }
-    return { items, complete: false };
+    return { items, complete: false, skippedOnly: false };
   } catch (error) {
     // Only an unconfigured first read establishes that there are no requests.
     const none =
       !cursor &&
       error instanceof ApiClientError &&
       error.body?.error === 'captain_requests_unconfigured';
-    return { items, complete: none };
+    return { items, complete: none, skippedOnly: false };
   } finally {
     clearTimeout(timer);
   }

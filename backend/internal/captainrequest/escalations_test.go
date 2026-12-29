@@ -228,6 +228,31 @@ func TestDeskList_EscalationPartitions(t *testing.T) {
 	f.checkCrew(t, p, testBase, 0, nullRoot.Sequence, nullRunRoot)
 }
 
+func TestDeskList_EscalationPartitions_Expiry(t *testing.T) {
+	f := newDeskFixture(t, Options{})
+	b := newAccounts(t, f.pool, 1)[0]
+	// A live run would keep its roots open even if a foreign expiry matched.
+	run := seedRunIn(t, f.pool, f.acct, escalationRepo, "succeeded")
+	other := seedRunIn(t, f.pool, f.acct, escalationRepo, "running")
+	global := crewmessage.Anchor{Repository: escalationRepo}
+	onRun := crewmessage.Anchor{RunID: run}
+	crossAccount := f.escalation(t, "", global, testBase).Sequence
+	crossRun := f.escalation(t, run, onRun, testBase).Sequence
+	globalToRun := f.escalation(t, run, onRun, testBase).Sequence
+	runToGlobal := f.escalation(t, "", global, testBase).Sequence
+
+	expiry := testBase.Add(time.Minute)
+	seedEntry(t, f.pool, &b, crewmessage.CategoryDisposed, raiserSubject, expiry,
+		fmt.Sprintf(`{"sent_sequence":%d,"disposition":"expired"}`, crossAccount))
+	f.disposition(t, other, crossRun, "expired", expiry)
+	f.disposition(t, "", globalToRun, "expired", expiry)
+	f.disposition(t, run, runToGlobal, "expired", expiry)
+
+	now := expiry.Add(f.desk.Limits().StaleAge + time.Second)
+	f.checkCrew(t, ListParams{Account: f.acct, Visible: allowAll, State: "open"}, now, 0,
+		crossAccount, crossRun, globalToRun, runToGlobal)
+}
+
 func TestDeskList_EscalationAnchors(t *testing.T) {
 	f := newDeskFixture(t, Options{})
 	run := seedRunIn(t, f.pool, f.acct, "orchard/live", "pending")

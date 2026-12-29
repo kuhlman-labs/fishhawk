@@ -581,16 +581,24 @@ func TestDeskList_EscalationFilters(t *testing.T) {
 }
 
 func TestDeskList_EscalationLimitDefault(t *testing.T) {
+	f := newDeskFixture(t, Options{})
+	want := DefaultLimits().EscalationListMax
+	msg := escalationMessage(crewmessage.Anchor{Repository: escalationRepo})
+	if _, err := f.pool.Exec(t.Context(), `
+		INSERT INTO audit_entries (id, account_id, ts, category, payload, entry_hash)
+		SELECT gen_random_uuid(), $1, $2, $3, jsonb_build_object('message', $4::jsonb), lpad(to_hex(i), 64, '0')
+		FROM generate_series(1, $5::int) AS i`,
+		f.acct, testBase, crewmessage.CategorySent, mustJSON(t, msg), want+1); err != nil {
+		t.Fatal(err)
+	}
 	for _, limit := range []int{0, -1} {
 		limits := DefaultLimits()
 		limits.ListScanMax, limits.EscalationListMax = 1, limit
-		f := newDeskFixture(t, Options{Limits: limits})
-		for range 2 {
-			f.escalation(t, "", crewmessage.Anchor{Repository: escalationRepo}, testBase)
-		}
-		got, err := f.desk.List(t.Context(), ListParams{Account: f.acct, Visible: allowAll})
-		if err != nil || len(got.Items) != 2 || got.EscalationsTruncated {
-			t.Fatalf("limit %d: %+v, %v", limit, got, err)
+		desk := NewDesk(f.pool, Options{Limits: limits})
+		got, err := desk.List(t.Context(), ListParams{Account: f.acct, Visible: allowAll})
+		if err != nil || len(got.Items) != want || !got.EscalationsTruncated {
+			t.Errorf("limit %d: got %d items, truncated %t, err %v, want %d and truncated",
+				limit, len(got.Items), got.EscalationsTruncated, err, want)
 		}
 	}
 }
