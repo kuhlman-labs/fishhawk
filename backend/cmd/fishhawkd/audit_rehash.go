@@ -28,7 +28,7 @@ import (
 func runAuditRehash(args []string, logSink io.Writer) int {
 	fs := flag.NewFlagSet("fishhawkd audit-rehash", flag.ContinueOnError)
 	fs.SetOutput(logSink)
-	dbURL := fs.String("db", envOr("FISHHAWKD_DATABASE_URL", ""), "postgres URL")
+	dbURL := credentialFlag(fs, "db", "FISHHAWKD_DATABASE_URL", "postgres URL")
 	dryRun := fs.Bool("dry-run", false,
 		"report per-chain/per-account-partition changes without writing")
 	if err := fs.Parse(args); err != nil {

@@ -22,6 +22,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -143,6 +144,19 @@ func printUsage(w io.Writer) {
 	} {
 		_, _ = fmt.Fprintln(w, line)
 	}
+}
+
+// credentialFlag registers a string flag whose default is the value of the
+// environment variable envKey, for values that must not be shown: database
+// URLs, tokens, secrets and API keys. The flag package prints a non-empty
+// default in -h output and after every parse error, so the printed default is
+// cleared. The flag's value is not affected: the environment still applies, and
+// a flag given on the command line, also an empty one, still wins. The usage
+// text names the variable instead.
+func credentialFlag(fs *flag.FlagSet, name, envKey, usage string) *string {
+	p := fs.String(name, os.Getenv(envKey), usage+" (env "+envKey+"; a configured value is not shown)")
+	fs.Lookup(name).DefValue = ""
+	return p
 }
 
 func envOr(key, def string) string {

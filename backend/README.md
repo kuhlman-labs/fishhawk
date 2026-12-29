@@ -123,6 +123,11 @@ Apply migrations and start the server:
 
 Override the listen address with `--addr` or `FISHHAWKD_ADDR`.
 
+Flags for credentials (the database URL, tokens, secrets, API keys and the Jira
+account email) take their value from the environment, but `-h` and the text after a
+mistyped flag do not show it. In `fishhawkd`, register such a flag with
+`credentialFlag`.
+
 Optional flags:
 
 - `--start-nonce` (or `FISHHAWKD_START_NONCE`) — per-start opaque identity token echoed by `GET /healthz` as `start_nonce`; unset omits the field. `scripts/dev` sets one per spawn and requires the round-trip in its readiness gate (and consults it in `down`'s port fallback), so it can prove the listener on the port is the daemon it started even across OS pid reuse (#1018).
