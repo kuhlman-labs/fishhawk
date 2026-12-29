@@ -1,0 +1,14 @@
+id: scenario:issue-6028/v2-accepts-declaration
+statement: On an otherwise valid workflow-v2 file, fishhawk validate exits 0 and prints the file's OK line with no declaration, an empty block, or a complete forge_checks block in either shadow or enforce mode.
+verify_hint: CLI exit status and stdout decide. Use temporary copies of an already valid v2 document. For the full case include one named satisfying job with app and workflow, the same patch_coverage_check name, separate outside_verify and path_filtered_jobs names with paths, tested_tree head_checkout, additional disqualifying_paths, wait 15m and all four attestations true.
+steps: 'Posture B, designated candidate /tmp/fishhawk-acceptance-tree-78ca40d9-393d-41cb-ab16-75737f1829d9-56d25488-643e-4681-af12-b31372ac4044 at 40a048c5c. Export GOPROXY=off GOFLAGS=-buildvcs=false. From cli run go build -o "$TMPDIR/fishhawk" ./cmd/fishhawk. Use this binary. Make separate temporary copies of docs/spec/examples/workflow-v2-antigravity-executor.yaml. Run fishhawk validate FILE on each and capture both streams and status. Test unmodified, append forge_checks: {}, then append forge_checks: {"mode":"shadow","checks":[{"name":"unit","app":"github-actions","workflow":".github/workflows/test.yml"}],"patch_coverage_check":"unit","outside_verify":["publish"],"path_filtered_jobs":[{"name":"docs","paths":["docs/**"]}],"tested_tree":"head_checkout","disqualifying_paths":["build/**"],"wait":"15m","attestations":{"coverage":true,"check_credentials":true,"tested_tree":true,"patch_coverage":true}} on a fresh copy and repeat changing shadow to enforce.'
+assertions:
+    expected: 'Exit 0 and FILE: OK for absent, empty, shadow and enforce.'
+    observed_at_record: All four exited 0 with the correct OK line.
+    repro_handle: fishhawk validate shadow.yaml
+origin:
+    issue: 6028
+    pr: 6633
+    run_id: 78ca40d9-393d-41cb-ab16-75737f1829d9
+    head_sha: 40a048c5cf4baa1667000cfe97f6b7cba48e1927
+    recorded_at: 2026-12-29T01:11:32Z

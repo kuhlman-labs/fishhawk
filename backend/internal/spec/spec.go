@@ -155,6 +155,8 @@ type Spec struct {
 	// ParseBytes' DisallowUnknownFields decode, so this field MUST stay in
 	// lockstep with the schema's top-level merge_method property.
 	MergeMethod string `json:"merge_method,omitempty" yaml:"merge_method,omitempty"`
+	// ForgeChecks is repository policy only. Nil distinguishes absence from {}.
+	ForgeChecks *ForgeChecks `json:"forge_checks,omitempty" yaml:"forge_checks,omitempty"`
 	// MergeQueue declares the speculative merge-train depth (ADR-150 D1,
 	// E115.1 / #5644); absent means 1. The effective depth is resolved by
 	// the merge queue (ADR-150 D1, #5645). A v2-only surface: no v0/v1
@@ -162,6 +164,40 @@ type Spec struct {
 	// DisallowUnknownFields decode, so this field MUST stay in lockstep with
 	// the schema's top-level merge_queue property ($defs/merge_queue).
 	MergeQueue *MergeQueue `json:"merge_queue,omitempty" yaml:"merge_queue,omitempty"`
+}
+
+// ForgeChecks declares repository-wide forge check policy (ADR-157).
+type ForgeChecks struct {
+	Mode               string                   `json:"mode,omitempty" yaml:"mode,omitempty"`
+	Checks             []ForgeCheck             `json:"checks,omitempty" yaml:"checks,omitempty"`
+	OutsideVerify      []string                 `json:"outside_verify,omitempty" yaml:"outside_verify,omitempty"`
+	TestedTree         string                   `json:"tested_tree,omitempty" yaml:"tested_tree,omitempty"`
+	DisqualifyingPaths []string                 `json:"disqualifying_paths,omitempty" yaml:"disqualifying_paths,omitempty"`
+	Wait               Duration                 `json:"wait,omitempty" yaml:"wait,omitempty"`
+	Attestations       *ForgeChecksAttestations `json:"attestations,omitempty" yaml:"attestations,omitempty"`
+	PatchCoverageCheck *string                  `json:"patch_coverage_check,omitempty" yaml:"patch_coverage_check,omitempty"`
+	PathFilteredJobs   []ForgePathFilteredJob   `json:"path_filtered_jobs,omitempty" yaml:"path_filtered_jobs,omitempty"`
+}
+
+// ForgeCheck identifies a leaf job that performs verify work.
+type ForgeCheck struct {
+	Name     string `json:"name,omitempty" yaml:"name,omitempty"`
+	App      string `json:"app,omitempty" yaml:"app,omitempty"`
+	Workflow string `json:"workflow,omitempty" yaml:"workflow,omitempty"`
+}
+
+// ForgePathFilteredJob keeps a conditional job with its own verify paths.
+type ForgePathFilteredJob struct {
+	Name  string   `json:"name,omitempty" yaml:"name,omitempty"`
+	Paths []string `json:"paths,omitempty" yaml:"paths,omitempty"`
+}
+
+// ForgeChecksAttestations records the operator’s assurances.
+type ForgeChecksAttestations struct {
+	Coverage         bool `json:"coverage,omitempty" yaml:"coverage,omitempty"`
+	CheckCredentials bool `json:"check_credentials,omitempty" yaml:"check_credentials,omitempty"`
+	TestedTree       bool `json:"tested_tree,omitempty" yaml:"tested_tree,omitempty"`
+	PatchCoverage    bool `json:"patch_coverage,omitempty" yaml:"patch_coverage,omitempty"`
 }
 
 // MergeQueue is the workflow-v2 `merge_queue` block.

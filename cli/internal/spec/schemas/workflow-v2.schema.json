@@ -88,6 +88,10 @@
       ],
       "description": "The repository's forge merge method (ADR-110 portability; E93.2 / #4658): the method every merge path of a run dispatches with — inline merge_run, a delegated merge, merge-on-pass and the check-gated auto-merge stage. ONE top-level declaration per repository, never one per workflow. It is read from the run's cached ADMISSION spec, so a pull request cannot change the method its own merge uses, and an edit applies to runs admitted after it merges. ABSENT means `squash`, the product default, so a repository that declares nothing keeps today's squash merge. Declared by workflow-v2 only: v0 and v1 stay frozen, refuse the key, and always merge with squash. GitHub honours all three values per pull request, subject to the repository's own merge settings; a method those settings disallow is refused by the forge and reported as merge_method_refused. GitLab mapping: `squash` sends squash=true; `merge` sends an explicit squash=false, so a merge request author's squash selection is overridden and the project's merge-method setting decides the commit shape; `rebase` is refused BEFORE the merge-dispatch claim, because a GitLab merge request merge has no per-request merge method."
     },
+    "forge_checks": {
+      "$ref": "#/$defs/forge_checks",
+      "description": "Declaration only (ADR-157, #5824). No server path acts on it today, even in enforce mode. Later phases #6029, #6030 and #6031 would use only the run's cached admission spec, never a candidate checkout. This block and its #6171 additions are operator-authored tier-I repository policy requiring Captain adoption."
+    },
     "merge_queue": {
       "$ref": "#/$defs/merge_queue",
       "description": "The speculative merge-train block (ADR-150 D1, E115.1 / #5644): declares the train depth; absent means 1. The effective depth is resolved by the merge queue (ADR-150 D1, #5645). Members: `$defs/merge_queue`."
@@ -1661,6 +1665,131 @@
         "completeness_check": {
           "type": "string",
           "description": "A DECLARATIVE reference naming the conformance test or harness that proves this declaration covers every verify input (ADR-124 D4). fishhawkd NEVER executes, evaluates or interpolates it: the value is plain text, and only its presence matters. Enforce mode acts only for a declaration naming one; without it (absent, empty or whitespace only) the repository's transfer decisions stay in shadow."
+        }
+      }
+    },
+    "forge_checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Inactive repository declaration. Incomplete declarations can parse but remain ineligible.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "shadow",
+            "enforce"
+          ],
+          "default": "shadow",
+          "description": "Defaults to shadow. Shadow would retain the local verdict. Enforce would also require server authorization."
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/forge_check"
+          },
+          "description": "All-of leaf jobs that perform verify work. Each name must occur only once across all three lists, even across Apps and workflows. Repetition makes the declaration ineligible."
+        },
+        "outside_verify": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Jobs outside verify whose skips would be allowed."
+        },
+        "tested_tree": {
+          "type": "string",
+          "enum": [
+            "head_checkout"
+          ],
+          "description": "The workflow would check out the pull request head SHA."
+        },
+        "disqualifying_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Additional root-relative CI control globs. Local verification would always apply to .fishhawk/workflows.yaml, .github/workflows/** and .github/actions/**. No exclusions."
+        },
+        "wait": {
+          "type": "string",
+          "pattern": "^([0-9]+(ns|us|ms|s|m|h))+$",
+          "default": "15m",
+          "description": "Fallback delay, default 15m. Product validators require 1m through 24h inclusive. This field sets the ceiling independently of ADR-157."
+        },
+        "attestations": {
+          "$ref": "#/$defs/forge_checks_attestations",
+          "description": "Operator assurances. Eligibility requires coverage, check_credentials and tested_tree."
+        },
+        "patch_coverage_check": {
+          "type": "string",
+          "description": "Optional exact checks name for changed-line coverage (#6171). The additional route would also require the patch_coverage attestation and prior local evidence."
+        },
+        "path_filtered_jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/forge_path_filtered_job"
+          },
+          "description": "Separate verify jobs with path filters (#6171). On other heads only listed filtered or outside jobs could skip without forcing local verification. Running filtered jobs could still fail or hold the set."
+        }
+      }
+    },
+    "forge_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A satisfying check would require all three identifiers.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Exact check-run name of a job that runs verify work, excluding aggregators."
+        },
+        "app": {
+          "type": "string",
+          "description": "GitHub App slug that produces the check run."
+        },
+        "workflow": {
+          "type": "string",
+          "description": "Repository-relative .yml or .yaml file directly under .github/workflows/."
+        }
+      }
+    },
+    "forge_path_filtered_job": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "An optional path-filtered job declaration under #6171.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Exact job name, distinct from satisfying and outside jobs."
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "List every root-relative path pattern that makes verify run the same checks. A match would require local verification."
+        }
+      }
+    },
+    "forge_checks_attestations": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declaration only. Missing assurances count as false.",
+      "properties": {
+        "coverage": {
+          "type": "boolean",
+          "description": "Checks cover verify apart from patch coverage on every head excluded by neither D4 nor a listed filtered path."
+        },
+        "check_credentials": {
+          "type": "boolean",
+          "description": "No job running pull-request-controlled code holds credentials able to create or update check runs of a declared App."
+        },
+        "tested_tree": {
+          "type": "boolean",
+          "description": "Every credited job checks out the pull request head SHA."
+        },
+        "patch_coverage": {
+          "type": "boolean",
+          "description": "The named check enforces changed-line coverage with threshold, exclusions and minimum-statement floor at least as strict as verify (#6171)."
         }
       }
     },
