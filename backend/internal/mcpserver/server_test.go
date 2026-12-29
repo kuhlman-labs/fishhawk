@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -343,4 +344,68 @@ func TestConfigInternal_PlumbsHostRungFields(t *testing.T) {
 	if !isRunBoundToken("fhm_abc") || isRunBoundToken("fhk_abc") || isRunBoundToken("") {
 		t.Error("isRunBoundToken must be true for fhm_ only")
 	}
+}
+
+func TestNewServer_DoctorHostChecks(t *testing.T) {
+	clearDoctorGateContext(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv(hostDispatchStateDirEnv, t.TempDir())
+	t.Setenv(gateImageEnv, "")
+	t.Setenv("FISHHAWK_API_TOKEN", "sentinel")
+	for name, script := range map[string]string{
+		"claude": `echo '{"loggedIn":true}'`,
+		"docker": `[ -z "${FISHHAWK_API_TOKEN+x}" ] || exit 1
+echo '12884901888 8'`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fb, srv := newDoctorFakeBackend(t)
+	fb.capStatus = 200
+	fb.capBody = strings.ReplaceAll(doctorReply, "doc-pin", "unknown")
+	cfg := Config{BackendURL: srv.URL, APIToken: doctorSentinelBearer, LocalHostRungs: true}
+	out, raw := doctorViaNewServer(t, cfg, "x/y", map[string]string{hostImplementLimitEnv: "", hostGroupLimitsEnv: "verify=3"})
+	hc := out.HostCapacity
+	if hc == nil || hc.Governing == nil || hc.Governing.CapacityGroup != "host:unknown:capacity" || hc.GateContainerBound.Memory != "2576980377" || hc.GateContainerBound.Runtime != "docker" {
+		t.Fatalf("missing production doctor suggestion: %s", raw)
+	}
+	checkDoctorRows(t, hc, "implement/invalid/0/invalid", "verify/env/3/match", "preview-target/unset/0/not_set", "alpha/unset/0/not_set")
+	out, _ = doctorViaNewServer(t, cfg, "x/y")
+	checkDoctorRows(t, out.HostCapacity, "implement/unset/0/not_set", "verify/unset/0/not_set", "preview-target/unset/0/not_set", "alpha/unset/0/not_set")
+}
+
+func TestDoctorHostChecksSchema(t *testing.T) {
+	for _, tool := range listRegisteredTools(t) {
+		if tool.Name != "fishhawk_doctor" {
+			continue
+		}
+		data, err := json.Marshal(tool.OutputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type node struct {
+			Properties map[string]node `json:"properties"`
+			Items      *node           `json:"items"`
+			Type       any             `json:"type"` // Nullable fields may list several types.
+		}
+		var schema node
+		if err := json.Unmarshal(data, &schema); err != nil {
+			t.Fatal(err)
+		}
+		props := schema.Properties["host_capacity"].Properties
+		checks := props["group_checks"].Items
+		governing := props["governing"].Properties
+		bound := props["gate_container_bound"].Properties
+		if len(schema.Properties) != 8 || checks == nil || checks.Properties["local_source"].Type != "string" || checks.Properties["local_limit"].Type != "integer" ||
+			governing["implement_ceiling"].Properties["configured"].Type != "boolean" || governing["ignored_declaration"].Properties["reason"].Type != "string" ||
+			governing["ignored_declaration"].Properties["limit"].Type != "integer" ||
+			bound["suggested_memory"].Type != "string" || bound["suggested_cpus"].Type != "string" {
+			t.Fatalf("doctor schema lost host evidence or changed its seven rungs: %+v", props)
+		}
+		return
+	}
+	t.Fatal("doctor missing from ListTools")
 }

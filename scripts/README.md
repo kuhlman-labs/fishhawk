@@ -2775,8 +2775,15 @@ What it runs:
   independently. `scripts/dev` does not feed that fishhawkd default from this
   variable. It has the `FISHHAWK_HOST_CAPACITY` parse rules: an invalid
   value (outside 1 to 64, or not a whole number) makes the dispatcher exit at
-  start, and an empty `.env` value is not carried, so it reads as unset. No
-  runner and no stdio `fishhawk-mcp` reads it.
+  start, and an empty `.env` value is not carried, so it reads as unset. The
+  runner does not read it.
+
+  Only the dispatcher declares these settings. On operator stdio,
+  `fishhawk_doctor` compares `FISHHAWK_HOST_IMPLEMENT_LIMIT` and
+  `FISHHAWK_HOST_GROUP_LIMITS` from this MCP process only. The shim does
+  not read either from a checkout `.env`. The dispatcher may still declare
+  them when doctor reports `not_set` or `invalid` locally. A run-bound
+  token or the `/mcp` route skips both local reads and runtime sizing.
 
   **Startup prerequisite (ADR-104 A3 item 2, A4).** With any of
   `FISHHAWK_HOST_CAPACITY`, `FISHHAWK_HOST_IMPLEMENT_LIMIT` or

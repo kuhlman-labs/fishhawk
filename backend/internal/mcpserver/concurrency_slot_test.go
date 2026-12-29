@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -896,6 +897,11 @@ func newE2ESlotFixtureWith(t *testing.T, wrap func(concurrency.Store) concurrenc
 // resolver_unconfigured.
 func newE2ESlotFixtureWithDefaultBranch(t *testing.T, wrap func(concurrency.Store) concurrency.Store, src defaultbranch.Source) *e2eSlotFixture {
 	t.Helper()
+	return newSlotFixtureWithHostChecks(t, wrap, src, false)
+}
+
+func newSlotFixtureWithHostChecks(t *testing.T, wrap func(concurrency.Store) concurrency.Store, src defaultbranch.Source, doctor bool) *e2eSlotFixture {
+	t.Helper()
 	ctx := context.Background()
 	pool := pgtest.NewPool(t)
 	runRepo := runpkg.NewPostgresRepository(pool)
@@ -904,13 +910,20 @@ func newE2ESlotFixtureWithDefaultBranch(t *testing.T, wrap func(concurrency.Stor
 		store = wrap(store)
 	}
 	const bearer = "fhk_slot_waiter_e2e"
+	scopes := []string{"read:runs", "write:runs", "write:approvals"}
+	var capacity, ceiling int
+	if doctor {
+		scopes = append(scopes, "read:audit")
+		capacity, ceiling = 8, 2
+	}
 	s := server.New(server.Config{
+		DefaultHostCapacity: capacity, DefaultHostImplementLimit: ceiling,
 		RunRepo:       runRepo,
 		AuditRepo:     audit.NewPostgresRepository(pool),
 		Concurrency:   store,
 		DefaultBranch: src,
 		APITokenRepo: &stubMCPAPITokens{tok: &apitoken.Token{
-			ID: uuid.New(), Subject: "github:op", Scopes: []string{"read:runs", "write:runs", "write:approvals"}, PlainText: bearer,
+			ID: uuid.New(), Subject: "github:op", Scopes: scopes, PlainText: bearer,
 		}},
 	})
 	ts := httptest.NewServer(s.Handler())
@@ -1764,4 +1777,69 @@ func TestConcurrencySlot_E2E_ConfirmedAbandonmentThenFreshAdmission(t *testing.T
 		t.Fatalf("want exactly one admitted launch: %+v spawns=%d", out, f.spawnCount(st))
 	}
 	check("dispatched", true)
+}
+
+// The same current host decision must coexist with two different recorded
+// stage decisions. Use markers directly so the waiter never spawns a runner.
+func TestConcurrencySlot_E2E_DoctorOneCeiling(t *testing.T) {
+	f := newSlotFixtureWithHostChecks(t, nil, defaultbranch.Static("main"), true)
+	const key = "local-implement:e2e-host"
+	park := func(n int) *runpkg.Stage {
+		return f.park(t, fmt.Appendf(nil, `version: "2"
+workflows:
+  feature_change:
+    stages:
+      - id: implement
+        type: implement
+        executor:
+          agent: claude-code
+        concurrency:
+          limit: %d
+`, n))
+	}
+	a, b := park(3), park(1)
+	assertDoctor := func() {
+		t.Helper()
+		rung := f.r.hostCapacityRung(f.ctx, "e2e-host")
+		wire, err := json.Marshal(rung)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(string(wire), `"implement_ceiling":`) != 1 || rung.Governing == nil || rung.Governing.Capacity != 8 {
+			t.Fatalf("doctor: %s", wire)
+		}
+		requireDoctorText(t, string(wire), `"implement_ceiling":{"configured":true,"group":"local-implement:e2e-host","limit":2,"source":"fishhawkd_default"}`)
+	}
+	assertDoctor()
+	api := f.r.api
+	if _, err := api.HostDispatchStage(f.ctx, a.RunID, a.ID); err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	_, err := api.HostDispatchStage(f.ctx, b.RunID, b.ID)
+	if q, ok := asConcurrencySlotQueued(err); !ok || q.Group != key || q.Limit != 1 {
+		t.Fatalf("want waiter at 1, got %v", err)
+	}
+	for _, tc := range []struct {
+		stage  *runpkg.Stage
+		limit  int
+		source string
+	}{{a, 2, "fishhawkd_default"}, {b, 1, "spec"}} {
+		stages, err := api.ListRunStages(f.ctx, tc.stage.RunID)
+		if err != nil || len(stages) != 1 || stages[0].ID != tc.stage.ID.String() || stages[0].Concurrency == nil {
+			t.Fatalf("ListRunStages: %+v %v", stages, err)
+		}
+		var seen int
+		for _, g := range stages[0].Concurrency.Groups {
+			if g.Group == key {
+				seen++
+				if g.Limit != tc.limit || g.Source != tc.source {
+					t.Fatalf("stage group %+v, want %d %s", g, tc.limit, tc.source)
+				}
+			}
+		}
+		if seen != 1 {
+			t.Fatalf("found %d implement groups", seen)
+		}
+	}
+	assertDoctor()
 }
