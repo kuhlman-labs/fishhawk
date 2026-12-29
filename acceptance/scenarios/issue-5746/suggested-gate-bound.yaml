@@ -1,14 +1,14 @@
 id: scenario:issue-5746/suggested-gate-bound
 statement: With server verify 1 and implement 2, a runtime reporting 12 GiB and 8 CPUs yields a fishhawk_doctor suggestion of 4294967296 bytes and 2.66 CPUs per gate container. The result identifies the runtime, explains that the runner may select another, and warns that each Postgres service consumes an additional independent bound.
 verify_hint: Inspect fishhawk_doctor’s host_capacity.gate_container_bound with the in-process runtime and HTTP fixtures in TestDoctor_GateContainerBound in backend/internal/mcpserver/doctor_host_groups_test.go. Compare both limits and the named runtime with the supplied values.
-steps: In candidate 17a87d795 with GOPROXY=off and GOFLAGS=-buildvcs=false, from backend run go test -count=1 -v -run '^(TestDoctor_GateContainerBound)$' ./internal/mcpserver. Check verbose subtest outcomes and exit status.
+steps: Use the designated read-only candidate 6ae568feb with GOPROXY=off and GOFLAGS=-buildvcs=false. From backend run go test -count=1 -v -run '^(TestDoctor_GateContainerBound)$' ./internal/mcpserver. Require named tests and subtests to pass with exit 0.
 assertions:
-    expected: Verify 1 and implement 2 with 12 GiB and 8 CPUs give 4294967296 bytes and 2.66 CPUs. Identify runtime, fallback causes, runner selection caveat, additional Postgres bounds and runner inputs.
-    observed_at_record: Gate fixture suite passed including declaration, fishhawkd_default, default, remote and run_bound. Arithmetic cross-check gives 12884901888 / 3 = 4294967296 and 8 / 3 truncated to 2.66. Evidence sha256:d9032d51dacd347069ec22a6d35be697b945a80d542f5fff4b898c4828dd1222.
-    repro_handle: In candidate 17a87d795 with GOPROXY=off and GOFLAGS=-buildvcs=false, from backend run go test -count=1 -v -run '^(TestDoctor_GateContainerBound)$' ./internal/mcpserver. Check verbose subtest outcomes and exit status.
+    expected: Verify 1 and implement 2 divide 12 GiB and 8 CPUs into 4294967296 bytes and 2.66 CPUs. Name runtime, earlier failure, selection caveat, extra Postgres service bounds and runner inputs.
+    observed_at_record: TestDoctor_GateContainerBound passed all 16 subtests including declaration, fishhawkd_default and default. Evidence is the harness result. The preview did not calculate a bound. sha256:3dff19afb6b5a015f374535a8ffd5381408cb885d8e3e17acbef074cbbac2d12
+    repro_handle: Use the designated read-only candidate 6ae568feb with GOPROXY=off and GOFLAGS=-buildvcs=false. From backend run go test -count=1 -v -run '^(TestDoctor_GateContainerBound)$' ./internal/mcpserver. Require named tests and subtests to pass with exit 0.
 origin:
     issue: 5746
     pr: 6628
     run_id: b34891d8-708a-40f6-87ec-d99f1bf8228a
-    head_sha: 17a87d795eaaaebf1ae741b4f52371e8e50fc87c
-    recorded_at: 2026-12-29T05:50:23Z
+    head_sha: 6ae568feba146a31f72b127a0c1bd10d3107e3f7
+    recorded_at: 2026-12-29T07:43:53Z

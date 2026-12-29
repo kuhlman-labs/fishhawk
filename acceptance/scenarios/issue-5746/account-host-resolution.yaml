@@ -1,14 +1,14 @@
 id: scenario:issue-5746/account-host-resolution
 statement: GET /v0/host-dispatchers/{host}/capacity returns the exact caller account’s host limits and sources. A fresh implement declaration takes precedence over the daemon default. Stale, dropped, absent or other-account declarations leave the configured fallback in effect. With neither value the response explicitly reports no ceiling and omits a numeric implement group.
 verify_hint: Compare the HTTP 200 groups, implement_ceiling_configured, declaration-only host_implement_limit and heartbeat evidence. The same-process handler fixtures TestGetHostCapacity_ImplementCeiling and TestGetHostCapacity_AccountExact in backend/internal/server/host_capacity_read_test.go supply the scoped identities and declarations without needing operator access.
-steps: GET /v0/host-dispatchers/unknown/capacity without authorization. In candidate 17a87d795 with GOPROXY=off and GOFLAGS=-buildvcs=false, from backend run go test -count=1 -v -run '^(TestGetHostCapacity_ImplementCeiling|TestGetHostCapacity_AccountExact)$' ./internal/server. Check verbose subtest outcomes and exit status.
+steps: GET /v0/host-dispatchers/unknown/capacity anonymously. Use the designated read-only candidate 6ae568feb with GOPROXY=off and GOFLAGS=-buildvcs=false. From backend run go test -count=1 -v -run '^(TestGetHostCapacity_ImplementCeiling|TestGetHostCapacity_AccountExact)$' ./internal/server. Require named tests and subtests to pass with exit 0.
 assertions:
-    expected: Exact account and host, fresh declarations override defaults, stale and dropped values do not govern, no numeric implement group when explicitly uncapped.
-    observed_at_record: Anonymous GET 401. Both handler tests passed, including all three account boundaries and twelve ceiling cases covering declared, implement-only, capacity-only, absent, another label, unwired, no ceiling, stale with and without value, stale uncapped, future and dropped. Evidence sha256:4a2002cc0703d30b634d0403299082782a9fe268e86c3e34e95987be9dee09a8.
-    repro_handle: GET /v0/host-dispatchers/unknown/capacity without authorization. In candidate 17a87d795 with GOPROXY=off and GOFLAGS=-buildvcs=false, from backend run go test -count=1 -v -run '^(TestGetHostCapacity_ImplementCeiling|TestGetHostCapacity_AccountExact)$' ./internal/server. Check verbose subtest outcomes and exit status.
+    expected: Exact account and label. Fresh implement overrides default. Stale, dropped, absent or foreign values fall back. Explicit uncapped omits numeric implement.
+    observed_at_record: Anonymous GET 401 authentication_required. Both named handler tests passed, including all three account cases, declared, another_label, stale, stale_absent, dropped and no_ceiling. sha256:4ae9d132f2ff16ad703c513e5f667565b208f854395b8dcc6c3820c78440f24f
+    repro_handle: GET /v0/host-dispatchers/unknown/capacity anonymously. Use the designated read-only candidate 6ae568feb with GOPROXY=off and GOFLAGS=-buildvcs=false. From backend run go test -count=1 -v -run '^(TestGetHostCapacity_ImplementCeiling|TestGetHostCapacity_AccountExact)$' ./internal/server. Require named tests and subtests to pass with exit 0.
 origin:
     issue: 5746
     pr: 6628
     run_id: b34891d8-708a-40f6-87ec-d99f1bf8228a
-    head_sha: 17a87d795eaaaebf1ae741b4f52371e8e50fc87c
-    recorded_at: 2026-12-29T05:50:23Z
+    head_sha: 6ae568feba146a31f72b127a0c1bd10d3107e3f7
+    recorded_at: 2026-12-29T07:43:53Z

@@ -2,13 +2,14 @@ id: scenario:issue-5746/failed-read-retains-checks
 statement: When the capacity read is refused, fishhawk_doctor still returns readiness. The host_capacity result has no governing block, has governing_check unverified for capacity, and contains exactly three group_checks named implement, verify and preview-target, all unverified. Gate advice is unavailable because implement is unverified.
 verify_hint: Use the preview’s plan-gate-parked fixture and its run-bound bearer as in acceptance/scenarios/issue-5615/doctor-rung-refused-arm-reads-unverified.yaml. Compare GET /v0/host-dispatchers/unknown/capacity (403 run_token_forbidden) with POST /mcp tools/call fishhawk_doctor for kuhlman-labs/fishhawk. Read structuredContent.host_capacity, including the nonempty name set and gate_container_bound.reason.
 steps: 'GET /v0/dev/fixtures then POST /v0/dev/fixtures {"scenario": "plan-gate-parked"}. Use returned run_id R. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign with private_key as X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature as X-Fishhawk-Signature. Use token as Bearer. GET /v0/host-dispatchers/unknown/capacity. POST /mcp JSON-RPC 2.0 with id 1, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method matching method and Mcp-Name matching params.name on calls. Prefix params._meta keys with io.modelcontextprotocol/ for protocolVersion 2026-07-28, clientInfo {name:acceptance,version:"1"} and clientCapabilities {}. Use tools/call fishhawk_doctor with arguments {"repo":"kuhlman-labs/fishhawk"}. Inspect structuredContent.report and host_capacity.'
+steps_carried_from: head 17a87d795eaaaebf1ae741b4f52371e8e50fc87c recorded_at 2026-12-29T05:50:23Z
 assertions:
-    expected: Refusal preserves readiness and three named unverified checks, with no governing block or guessed gate advice.
-    observed_at_record: 403 run_token_forbidden. Doctor returned 200 and report.repo. No governing object. Capacity and exactly implement, verify and preview-target unverified. Gate unavailable with implement_unverified. Local settings skipped for not_local_stdio_process. Evidence sha256:8112d1cf43574f6fb363e81e8d643a9ddf59fefad9cb3d661717023a9a9b8ce8.
-    repro_handle: 'GET /v0/dev/fixtures then POST /v0/dev/fixtures {"scenario": "plan-gate-parked"}. Use returned run_id R. POST {} to /v0/runs/R/signing-key. POST {} to /v0/dev/sign with private_key as X-Fishhawk-Dev-Private-Key. POST identical {} to /v0/runs/R/mcp-token with signature as X-Fishhawk-Signature. Use token as Bearer. GET /v0/host-dispatchers/unknown/capacity. POST /mcp JSON-RPC 2.0 with id 1, Accept application/json, text/event-stream, Mcp-Protocol-Version 2026-07-28, Mcp-Method matching method and Mcp-Name matching params.name on calls. Prefix params._meta keys with io.modelcontextprotocol/ for protocolVersion 2026-07-28, clientInfo {name:acceptance,version:"1"} and clientCapabilities {}. Use tools/call fishhawk_doctor with arguments {"repo":"kuhlman-labs/fishhawk"}. Inspect structuredContent.report and host_capacity.'
+    expected: 403 run_token_forbidden preserves readiness. No governing block. Capacity and exactly implement, verify and preview-target unverified. Gate advice unavailable for implement_unverified.
+    observed_at_record: GET 403 run_token_forbidden. Doctor 200 with report, no governing, governing_check unverified and exactly three unverified rows for implement, verify and preview-target. Bound unavailable, reason implement_unverified. Local reads skipped for not_local_stdio_process.
+    repro_handle: GET /v0/host-dispatchers/unknown/capacity then POST /mcp tools/call fishhawk_doctor
 origin:
     issue: 5746
     pr: 6628
     run_id: b34891d8-708a-40f6-87ec-d99f1bf8228a
-    head_sha: 17a87d795eaaaebf1ae741b4f52371e8e50fc87c
-    recorded_at: 2026-12-29T05:50:23Z
+    head_sha: 6ae568feba146a31f72b127a0c1bd10d3107e3f7
+    recorded_at: 2026-12-29T07:43:53Z
