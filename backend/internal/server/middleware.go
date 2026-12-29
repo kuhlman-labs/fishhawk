@@ -99,7 +99,8 @@ type Identity struct {
 
 	// Together with Subject these are the API token's forge binding at
 	// authentication time. Keep the numeric forge ID separate from the
-	// session's local UserID. The snapshot alone grants no authority.
+	// session's local UserID. Ordinary sign-in tokens can carry it too. The
+	// snapshot alone grants no authority.
 	forgeProvider string
 	forgeHost     string
 	forgeUserID   int64

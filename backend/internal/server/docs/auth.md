@@ -1869,8 +1869,8 @@ repository or token store without OAuth issuance yields
 
 | Requested `scopes` | Result |
 |---|---|
-| Omitted, `null` or `[]` | `IssueOAuth` uses a copy of the operator defaults in order, excluding every `adr:ratify`. |
-| Nonempty ordinary subset | `IssueOAuth` grants the requested scopes. Ordinary GitLab login requires a positive integer owner ID. GitHub needs only the login. |
+| Omitted, `null` or `[]` | `IssueIdentifiedOAuth` (`IssueOAuth` without a verified number) uses a copy of the operator defaults in order, excluding every `adr:ratify`. |
+| Nonempty ordinary subset | The same call grants the requested scopes. Ordinary GitLab login requires a positive integer owner ID. GitHub needs only the login. |
 | Exactly `["adr:ratify"]` | With nonempty ordinary defaults, use `IssueRatificationOAuth` only. Never retry as ordinary login. |
 | Mixed or repeated `adr:ratify`, excess scopes or any nonempty list with no ordinary defaults | `403 scope_not_allowed` before verification. `error.details.scope` identifies the first excess scope, even if blank. |
 
@@ -1907,6 +1907,12 @@ upstream bodies out of diagnostics and audit.
 The 201 response returns the bearer once. `GET /v0/tokens` lists the subject's
 active tokens, including dedicated ones. Neither response exposes the forge
 host or numeric user ID.
+An ordinary sign-in also stores the verified host and numeric user ID on its
+row. It falls back to the login alone when the provider cannot verify them (an
+unsupported forge root, or a GitHub answer without a number; a GitLab answer
+without one refuses the sign-in, as before). The binding grants an
+ordinary token nothing: `RatificationCredential` and the repository rule
+(`callerForgeID`) both require the sole scope `["adr:ratify"]`.
 The best-effort global audit events `api_token_issued` and `api_token_revoked`
 carry token ID, subject, scopes, actor, actor token ID and request ID. Only
 bound issuance adds `forge_host` and an exact integer `forge_user_id`.
